@@ -290,10 +290,11 @@ pub const SCALAR_REFUSAL: Str = "Lean extraction requires a checked CFG for inli
 // The checked IR folds these calls to their value. The structured
 // translator must never reference their omitted function declarations.
 pub fn scalar_constant(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> bool {
-    builder.names.is_constant(func.name)
-        && types.kind(func.result) == TyKind::Named
-        && types.node(func.result).n == 0
-        && ctx.env.world.lookup(types.name(func.result)) == NONE32
+    (func.constant || builder.names.is_constant(func.name))
+        && (types.kind(func.result) == TyKind::Infer
+            || (types.kind(func.result) == TyKind::Named
+                && types.node(func.result).n == 0
+                && ctx.env.world.lookup(types.name(func.result)) == NONE32))
 }
 
 pub copy struct Local {
@@ -1504,7 +1505,24 @@ fn literal(inout builder: B, in types: Types, kind: u64, lo: u64, hi: u64, sym: 
 // The CFG folds a scalar constant through empty blocks to its literal.
 // The structured fallback must produce the same typed value because
 // scalar constant declarations are omitted from the extracted module.
-fn scalar_value(inout builder: B, in types: Types, in ctx: Y, inout gen: G, func: SrcFn) -> T {
+fn scalar_value(
+    inout builder: B,
+    in types: Types,
+    in ctx: Y,
+    in gen: G,
+    func: SrcFn,
+    use_ty: u32,
+) -> T {
+    // Enum variants declared with `_` have a type at each checked use.
+    let value_ty = if types.kind(func.result) == TyKind::Infer {
+        use_ty
+    } else {
+        func.result
+    };
+    if gen.fuel || !known_type(in types, value_ty) {
+        builder.fail(in SCALAR_REFUSAL);
+        return unit(inout builder);
+    }
     let mut value = func.body;
     while value != NONE && ctx.ast.kind(value) == X_BLOCK {
         value = counter_tail(in ctx.ast, value);
@@ -1520,9 +1538,9 @@ fn scalar_value(inout builder: B, in types: Types, in ctx: Y, inout gen: G, func
         ctx.ast.x(value, 1),
         ctx.ast.x(value, 2),
         ctx.ast.xs(value, 1),
-        func.result,
+        value_ty,
     );
-    let result = ty(inout builder, in types, in ctx, in gen, func.result);
+    let result = ty(inout builder, in types, in ctx, in gen, value_ty);
     ascribe(inout builder, term, result)
 }
 
@@ -2294,7 +2312,7 @@ fn expr_inner(
         return term;
     }
     if kind == X_NAME {
-        return name_expr(inout builder, in types, in ctx, in gen, ctx.ast.xs(expr_id, 0));
+        return name_expr(inout builder, in types, in ctx, in gen, expr_id);
     }
     if kind == X_TUPLE {
         let n = ctx.ast.x(expr_id, 0);
@@ -2431,7 +2449,8 @@ fn expr_inner(
     unit(inout builder)
 }
 
-fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, name: u32) -> T {
+fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, expr_id: u64) -> T {
+    let name = ctx.ast.xs(expr_id, 0);
     let resumption = gen.cont(name);
     if resumption.key != NONE32 {
         if resumption.fallback == NONE32 {
@@ -2453,6 +2472,22 @@ fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, name: u32)
     }
     let recursive = gen.in_family(name);
     let func_index = ctx.ast.fn_index(name);
+    if func_index != NONE {
+        let func = ctx.ast.function(func_index);
+        if scalar_constant(in builder, in types, in ctx, func) {
+            return scalar_value(
+                inout builder,
+                in types,
+                in ctx,
+                in gen,
+                func,
+                type_of(in ctx, expr_id),
+            );
+        }
+        if func.constant {
+            return sref(inout builder, name);
+        }
+    }
     let sig_index = ctx.env.fns.find(name);
     if sig_index == NONE32 {
         return sref(inout builder, name);
@@ -4045,7 +4080,7 @@ fn call(
     if func_index != NONE
         && scalar_constant(in builder, in types, in ctx, ctx.ast.function(func_index))
     {
-        if gen.fuel || !args.is_empty() {
+        if !args.is_empty() {
             builder.fail(in SCALAR_REFUSAL);
             return unit(inout builder);
         }
@@ -4053,8 +4088,9 @@ fn call(
             inout builder,
             in types,
             in ctx,
-            inout gen,
+            in gen,
             ctx.ast.function(func_index),
+            type_of(in ctx, expr_id),
         );
     }
     // Beta-reduce only a transparent, single-use pure callback. Never

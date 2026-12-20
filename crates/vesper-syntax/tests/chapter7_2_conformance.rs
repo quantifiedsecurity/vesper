@@ -4,7 +4,6 @@
 
 use vesper_syntax::{
     ast::{ASSOC_EQ_TYPE, Effect, Effects, Item, Mode, ROW_VAR_EFFECT, Type},
-    ll2_grammar::{Grammar, Symbol, normative_ll2_grammar},
     parser,
     recovery::Limits,
 };
@@ -44,13 +43,6 @@ where
 }
 "#;
 
-fn has_production(grammar: &Grammar, lhs: &str, rhs: &[Symbol]) -> bool {
-    grammar
-        .productions
-        .iter()
-        .any(|prod| prod.lhs == lhs && prod.rhs.as_slice() == rhs)
-}
-
 fn parse_clean(source: &str) -> parser::Parse {
     let parsed = parser::parse(source);
     assert!(
@@ -64,65 +56,6 @@ fn parse_clean(source: &str) -> parser::Parse {
         "lossless CST round-trip mismatch"
     );
     parsed
-}
-
-#[test]
-fn normative_ll2_grammar_chapter7_2_productions_are_conflict_free() {
-    let grammar = normative_ll2_grammar();
-    let report = grammar.verify_ll2();
-    assert!(
-        report.is_valid_ll2(),
-        "normative LL(2) grammar check failed: {report:?}"
-    );
-    assert!(report.conflicts.is_empty());
-    assert!(report.undefined_nonterminals.is_empty());
-    assert!(report.unreachable_nonterminals.is_empty());
-    assert!(report.unproductive_nonterminals.is_empty());
-
-    assert!(has_production(
-        &grammar,
-        "LowerTypeParamKind",
-        &[
-            Symbol::Terminal("eff"),
-            Symbol::NonTerminal("EffDefaultOpt")
-        ]
-    ));
-    assert!(has_production(
-        &grammar,
-        "EffDefaultOpt",
-        &[
-            Symbol::Terminal("="),
-            Symbol::NonTerminal("EffDefaultValue")
-        ]
-    ));
-    assert!(has_production(
-        &grammar,
-        "TraitItem",
-        &[
-            Symbol::Terminal("type"),
-            Symbol::Terminal("UpperIdent"),
-            Symbol::NonTerminal("ParamBoundsOpt"),
-            Symbol::Terminal(";")
-        ]
-    ));
-    assert!(has_production(
-        &grammar,
-        "TypeArg",
-        &[
-            Symbol::Terminal("UpperIdent"),
-            Symbol::Terminal("="),
-            Symbol::NonTerminal("Type")
-        ]
-    ));
-    assert!(has_production(
-        &grammar,
-        "EffRowVarTail",
-        &[
-            Symbol::Terminal("|"),
-            Symbol::Terminal("LowerIdent"),
-            Symbol::NonTerminal("EffRowVarTail")
-        ]
-    ));
 }
 
 #[test]

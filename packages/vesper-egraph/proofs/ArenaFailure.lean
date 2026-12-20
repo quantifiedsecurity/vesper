@@ -25,7 +25,7 @@ theorem status_commit (b : Builder) (d : InstData) (vals : I)
   rw [recd.blocks]
   let next := ensure (withArgs b vals)
   obtain ⟨size,inside⟩ := status_bound (withArgs b vals) b.f.blocks.size room.inside ok
-  let out := place next (operandRow b d vals)
+  let out := Transfer.place next (operandRow b d vals)
   have small : out.status.size ≤ b.f.blocks.size := size
   have pos : next.position.toNat < b.f.blocks.size := inside
   unfold commit installed
@@ -185,9 +185,26 @@ theorem failure_calls (lit : SessionBuilder → Ty → Int64 → Binding)
     (exit : SessionBuilder → Value → Int32 → Int64 → UInt64 → Value → Bool → Placement)
     (b : SessionBuilder) (ctx : Value) (index : UInt64) :
     openFailure lit exit b ctx index =
-      let tag := lit b ty_i64 (instanceCode index)
-      let out := exit tag.2 ctx failureOffset failureStatus wordPayload tag.1 true
-      lit out.2 ty_i64 0 := rfl
+      let tag := rawResult b (lit b ty_i64 (instanceCode index))
+      let out := rawResult tag.2 (exit tag.2 ctx failureOffset failureStatus wordPayload tag.1 true)
+      rawResult out.2 (lit out.2 ty_i64 0) := rfl
+
+theorem raw_chain {b c d : SessionBuilder} (one : { b with raw := c.raw } = c)
+    (two : { c with raw := d.raw } = d) : { b with raw := d.raw } = d :=
+  (congrArg (fun p : SessionBuilder => { p with raw := d.raw }) one).trans two
+
+private theorem exit_frame {k : Nat} {b : SessionBuilder} {ctx : Value} {off : Int32} {code : Int64}
+    {kind : UInt64} {v : Value} {dead : Bool} {out : Placement}
+    (run : «emit_session_exit$fuel» k b ctx off code kind v dead = some out) :
+    { b with raw := out.2.raw } = out.2 := by
+  cases k with
+  | zero => cases run
+  | succ k =>
+    cases dead <;> by_cases wh : (kind == wide) = true <;> by_cases nh : (kind == narrow) = true <;>
+      simp only [wide,narrow] at wh nh <;>
+      simp only [«emit_session_exit$fuel», wh, nh, ↓reduceIte, Bool.false_eq_true, Option.bind_eq_bind,
+        Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at run <;>
+      grind
 
 theorem failure_path (k : Nat) (b : SessionBuilder) (ctx : Value) (index : UInt64)
     (tag : Binding) (out : Placement) (result : Binding)
@@ -195,9 +212,12 @@ theorem failure_path (k : Nat) (b : SessionBuilder) (ctx : Value) (index : UInt6
     (exit : «emit_session_exit$fuel» k tag.2 ctx failureOffset failureStatus wordPayload tag.1 true = some out)
     (last : «ins_iconst$fuel» k out.2 ty_i64 0 = some result) :
     «session_failure$fuel» (k+2) b ctx index = some result := by
+  have fst := ins_iconst_frame _ _ _ _ _ first
+  have mid := raw_chain fst (exit_frame exit)
+  have endLit := raw_chain mid (ins_iconst_frame _ _ _ _ _ last)
   unfold instanceCode at first
   unfold failureOffset failureStatus wordPayload at exit
-  simp only [«session_failure$fuel»,«$block_session_failure_0$fuel»,first,exit,last,
+  simp only [«session_failure$fuel»,«$block_session_failure_0$fuel»,first,fst,exit,mid,last,endLit,
     Option.bind_eq_bind,Option.bind_some,Option.pure_def]
 
 theorem failure_exact (seed : ArithmeticSeeds) (base : Declare) (b : SessionBuilder)
@@ -225,7 +245,11 @@ theorem failure_exact (seed : ArithmeticSeeds) (base : Declare) (b : SessionBuil
     dsimp only at lit endLit
     simp only [tag] at mid
     refine (failure_calls (nativeAt seed base k).calls.lit (runExit seed base k) b ctx index).trans ?_
-    simp only [lit,mid,endLit]
+    have tagged : rawResult b (literal b (instanceCode index)) = tag := rfl
+    have done : rawResult tag.2 (failureBlock b ctx index) = failureBlock b ctx index := rfl
+    simp only [tag] at tagged done
+    simp only [lit,tagged,mid,done,endLit]
+    rfl
   · refine failure_path k b ctx index tag (failureBlock b ctx index) _
       (first k (by omega)).2 ?_ (last k (by omega)).2
     obtain ⟨n,rfl⟩ : ∃ n, k = n+1 := ⟨k-1,by omega⟩

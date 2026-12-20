@@ -21,6 +21,24 @@ only the history checker, encoder and nemesis modules. This keeps the
 Chorus source graph out of the Tempest package check and links one copy
 of the replication engine.
 
+## Vesper coordinator
+
+`packages/vesper-tempest-coordinator` (`@vesper-test/tempest-coordinator`) is
+the same coordinator written in Vesper: process spawn, loopback TCP with
+4-byte length-prefixed JSON frames, the epoch schedule, the Raft checker and
+the Elle check. It drives the replica processes of this crate, so it takes the
+replica executable as its first argument.
+
+```text
+vesper build packages/vesper-tempest-coordinator -o vesper-tempest-coordinator
+vesper-tempest-coordinator target/debug/vesper-tempest 5 1 history.bin
+```
+
+`tests/vesper_swarm.rs` runs both coordinators over the same replicas for all
+three cluster sizes and seeds 0 through 63 and `u64::MAX`, and requires equal
+reports and byte-equal histories. The replica stays here because it uses the
+Rust Chorus `DurableLog<FsDisk>` and Quarry `Store<FsDevice>`.
+
 ## Recovery schedule
 
 Each run drives three epochs against the same directories, Raft checker

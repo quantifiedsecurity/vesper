@@ -33,7 +33,7 @@ use @vesper/driver::{
 use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
 use @vesper/driver::triple::{WASIP2, WASIP3, is_wasip3};
 use @vesper/optimize::optimize_checked;
-use @vesper/stage2::{GRANT_END, wasm_package};
+use @vesper/stage2::{GRANT_END, wasm_library_package, wasm_package};
 use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_target};
 use @vesper/wasm-input::{WasmInputStatus, build_options, wasm_input_source};
 use @vesper/wit-component::wit_component_command;
@@ -50,6 +50,13 @@ const DEFAULT_OUTPUT: Str = "a.wasm";
 // crates/vesper-stage2-runner runs it. Unset, empty or 0 builds the component.
 const THREADS_VARIABLE: Str = "VESPER_WASM_THREADS";
 const THREADS_NOT_A_COUNT: Str = "VESPER_WASM_THREADS must be a count of worker threads";
+// `VESPER_WASM_LIBRARY=1` builds a package as a library module: a core module
+// with no imports that exports `memory` and the functions the `--entry`
+// option lists, separated by commas (@vesper/wasm-backend component.ves
+// `library_exports`). Unset or empty builds the component.
+const LIBRARY_VARIABLE: Str = "VESPER_WASM_LIBRARY";
+const LIBRARY_BUILT: Str = " (wasm32 library core module)\n";
+const LIBRARY_NOT_P3: Str = "wasm32-wasip3 requires a component and cannot use VESPER_WASM_LIBRARY";
 const THREADED_BUILT: Str = " (wasm32-wasip2 threaded core module)\n";
 const COMPONENT_BUILT: Str = " (wasm32-wasip2 component)\n";
 const P3_BUILT: Str = " (wasm32-wasip3 component)\n";
@@ -348,7 +355,7 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
             return Option::Some(target_error(p3, in WASM_WRAP_DECLINED.as_bytes()));
         }
     }
-    Option::Some(write_component(in o, in component, threaded, p3))
+    Option::Some(write_component(in o, in component, threaded, false, p3))
 }
 
 const PACKAGE_KEY: Str = "package";
@@ -421,6 +428,25 @@ fn compile_root(
     };
     let p3 = preview_three(in o);
     let mut bytes = ChunkSeq::new[u8]();
+    let library = match var_bytes(in LIBRARY_VARIABLE) {
+        Option::Some(named) => !named.is_empty(),
+        Option::None => false,
+    };
+    if library {
+        if p3 {
+            return error(in LIBRARY_NOT_P3.as_bytes());
+        }
+        if !wasm_library_package(
+            in root_text.as_str(),
+            in entry.as_str(),
+            restricted,
+            in ceiling,
+            inout bytes,
+        ) {
+            return error(in bytes.as_slice());
+        }
+        return write_component(in o, in bytes, false, true, false);
+    }
     if !wasm_package(
         in root_text.as_str(),
         in entry.as_str(),
@@ -431,11 +457,16 @@ fn compile_root(
     ) {
         return error(in bytes.as_slice());
     }
-    write_component(in o, in bytes, false, p3)
+    write_component(in o, in bytes, false, false, p3)
 }
 
-fn write_component(in o: Options, in component: ChunkSeq[u8], threaded: bool, p3: bool) -> i64
-    eff [Ffi[StdFs]] {
+fn write_component(
+    in o: Options,
+    in component: ChunkSeq[u8],
+    threaded: bool,
+    library: bool,
+    p3: bool,
+) -> i64 eff [Ffi[StdFs]] {
     let mut path = value(in o, slot_output());
     if !has(in o, slot_output()) {
         path.extend(in DEFAULT_OUTPUT.as_bytes());
@@ -496,6 +527,8 @@ fn write_component(in o: Options, in component: ChunkSeq[u8], threaded: bool, p3
         write_str(
             in if threaded {
                 THREADED_BUILT
+            } else if library {
+                LIBRARY_BUILT
             } else if p3 {
                 P3_BUILT
             } else {

@@ -1,6 +1,5 @@
 //! The Vesper slot-plan verifier against the Rust one, on random plans that
-//! hit every rule (both builds are in the crate under `vesper-port`).
-#![cfg(feature = "vesper-port")]
+//! hit every rule in both build configurations.
 
 use vesper_aether::slot_plan::{
     KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KvmHostLimits, KvmSlotPlan, PlannedRegion,

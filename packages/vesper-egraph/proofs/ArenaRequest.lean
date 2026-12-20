@@ -130,8 +130,8 @@ theorem build_tables (b : Builder) (d : InstData) (ty : UInt32) :
 
 theorem place_tables (b : Builder) (d : InstData) :
     tables (installed b d).2.f = tables b.f := by
-  have h : tables (place b d).f = tables b.f := by
-    simp only [place,locate_tables,append_tables]
+  have h : tables (Transfer.place b d).f = tables b.f := by
+    simp only [Transfer.place,locate_tables,append_tables]
     rfl
   simp only [installed]
   split

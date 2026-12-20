@@ -108,6 +108,7 @@ use self::ast_lower::{
     build_lint_ir_ast,
     contains_byte_strings,
     contains_pattern_rests,
+    entry_symbols,
 };
 use self::byte_views::byte_views_valid;
 use self::collect::{
@@ -2793,6 +2794,7 @@ pub fn stage2_compile_dir(in root_dir: Str, in out_wasm: Str, in entry_name: Str
         false,
         0,
         false,
+        false,
     )
 }
 
@@ -3189,6 +3191,7 @@ fn stage2_compile_dir_impl(
     heap_profile: bool,
     threads: u64,
     wasip3: bool,
+    library: bool,
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     let mut log = ChunkSeq::new[u8]();
     let ceiling = ChunkSeq::new[u8]();
@@ -3205,6 +3208,7 @@ fn stage2_compile_dir_impl(
         wasip3,
         false,
         in ceiling,
+        library,
         inout log,
     )
 }
@@ -3231,6 +3235,37 @@ pub fn wasm_package(
         wasip3,
         restricted,
         in ceiling,
+        false,
+        inout output,
+    );
+    status == 0
+}
+
+/// A library module: the core module of the package at `root` with the
+/// functions `exports` lists (names separated by commas, each a `pub fn` of
+/// the root module with scalar parameters and result) exported under their
+/// own names, and `memory`. The module has no entry and imports nothing.
+pub fn wasm_library_package(
+    in root: Str,
+    in exports: Str,
+    restricted: bool,
+    in ceiling: ChunkSeq[u8],
+    inout output: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let (status, _) = compile_package(
+        in root,
+        in "",
+        in exports,
+        false,
+        true,
+        in "",
+        DEFAULT_HEAP_PAGES,
+        false,
+        0,
+        false,
+        restricted,
+        in ceiling,
+        true,
         inout output,
     );
     status == 0
@@ -3311,10 +3346,11 @@ fn compile_package(
     wasip3: bool,
     restricted: bool,
     in ceiling: ChunkSeq[u8],
+    library: bool,
     inout stage_log: ChunkSeq[u8],
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     // A threaded module imports its memory, which no component wraps.
-    let want_core = want_core || threads != 0;
+    let want_core = want_core || threads != 0 || library;
     if want_core && !sandbox_wit_path.is_empty() {
         write_err_header(
             in out_wasm,
@@ -3344,6 +3380,13 @@ fn compile_package(
         Option::None => return fault,
     };
     let mut facts = empty_facts(entry_sym, heap_pages, 65536, 50000000);
+    if library {
+        facts.exports = entry_symbols(inout low.ctx.names, in entry_name);
+        match facts.exports.try_get(0) {
+            Option::Some(first) => facts.entry = first,
+            Option::None => {},
+        }
+    }
     facts.builder_heap = heap_pages == EXE_BUILDER_PAGES
         && same_bytes(in root_dir.as_bytes(), in EXE_BUILDER_PACKAGE.as_bytes());
     facts.wasip3 = wasip3;
@@ -3546,7 +3589,13 @@ fn compile_package(
     }
     if want_core {
         // A core module for hosts without the component model, such as a
-        // browser: the canonical-ABI exports, `cabi_realloc` and `memory`.
+        // browser: the canonical-ABI exports, `cabi_realloc` and `memory`. With
+        // no output path the module is the answer, as a component is.
+        if out_wasm.is_empty() {
+            let size = core.len();
+            stage_log = core;
+            return (0, size);
+        }
         return write_wasm(in out_wasm, in core.as_slice());
     }
     write_stage(want_syms, in out_wasm, in "wit_component", inout stage_log);
@@ -3669,6 +3718,11 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::Some(v) => v.as_bytes().len() > 0,
         Option::None => false,
     };
+    // The entry argument lists a library module's exports, separated by commas.
+    let library = match var(in "VESPER_STAGE2_LIBRARY") {
+        Option::Some(v) => v.as_bytes().len() > 0,
+        Option::None => false,
+    };
     let heap_profile = match var(in "VESPER_STAGE2_HEAP_PROFILE") {
         Option::Some(v) => v.as_bytes().len() > 0,
         Option::None => false,
@@ -3707,6 +3761,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                 heap_profile,
                 threads,
                 wasip3,
+                library,
             ),
             Option::None => stage2_compile_dir_impl(
                 in root_dir.as_str(),
@@ -3719,6 +3774,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                 heap_profile,
                 threads,
                 wasip3,
+                library,
             ),
         }
     } else {
@@ -3733,6 +3789,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             heap_profile,
             threads,
             wasip3,
+            library,
         )
     };
     if code == 0 {

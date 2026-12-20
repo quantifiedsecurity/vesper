@@ -76,6 +76,39 @@ def checkedArgs (b : Builder) : _root_.List UInt32 → Bool × Builder
     let (ok,b') := «Builder::valid» b i
     if ok then checkedArgs b' xs else (false,b')
 
+-- A projected inout call writes back exactly the selected fields.
+theorem valid_frame (b : Builder) (i : UInt32) :
+    let out := («Builder::valid» b i).2
+    { b with f := out.f, error := out.error } = out := by
+  cases id : i == 4294967295 <;> cases bound : decide (w i ≥ «Func::nvalues» b.f) <;>
+    simp only [«Builder::valid»,«$block_Builder::valid_0»,«$block_Builder::valid_2»,id,bound] <;> rfl
+
+theorem block_frame (b : Builder) (i : UInt32) :
+    let out := («Builder::valid_block» b i).2
+    { b with f := out.f, error := out.error } = out := by
+  cases id : i == 4294967295 <;> cases bound : decide (w i ≥ «Func::nblocks» b.f) <;>
+    simp only [«Builder::valid_block»,«$block_Builder::valid_block_0»,«$block_Builder::valid_block_2»,id,bound] <;> rfl
+
+theorem arguments_frame (b : Builder) (xs : _root_.List UInt32) :
+    let out := (checkedArgs b xs).2
+    { b with f := out.f, error := out.error } = out := by
+  induction xs generalizing b with
+  | nil => rfl
+  | cons x xs ih =>
+    have frame := valid_frame b x
+    obtain ⟨⟨ok,next⟩,result⟩ : ∃ r, «Builder::valid» b x = r := ⟨_,rfl⟩
+    rw [result] at frame
+    dsimp only at frame ⊢
+    rw [checkedArgs,result]
+    cases ok
+    · exact frame
+    · have tail := ih next
+      dsimp only at tail
+      have project (out : Builder) :
+          { b with f := out.f, error := out.error } = { next with f := out.f, error := out.error } := by
+        rw [← frame]
+      exact (project _).trans tail
+
 theorem argument_loop (base : Checks) (vals : I) (count i : UInt64) (b : Builder)
     (rest : _root_.List UInt32) (len : i.toNat + rest.length = count.toNat)
     (contents : ∀ j (h : j < rest.length), vals[i.toNat+j]? = some rest[j]) :
@@ -100,6 +133,9 @@ theorem argument_loop (base : Checks) (vals : I) (count i : UInt64) (b : Builder
     have head : vals[i.toNat]? = some a := contents 0 (by simp)
     obtain ⟨⟨ok,b'⟩,result⟩ : ∃ r, «Builder::valid» b a = r := ⟨_,rfl⟩
     have unwrap : «Option::unwrap_or» (some a) 4294967295 = a := rfl
+    have frame := valid_frame b a
+    rw [result] at frame
+    dsimp only at frame
     cases ok with
     | false =>
       refine ⟨3,?_⟩
@@ -107,7 +143,7 @@ theorem argument_loop (base : Checks) (vals : I) (count i : UInt64) (b : Builder
       obtain ⟨m,rfl⟩ : ∃ m, n = m+3 := ⟨n-3,by omega⟩
       rw [checkedArgs,result]
       simp only [checksAt,openX1,«$block_Builder::valid_all_1$fuel»,
-        «$block_Builder::valid_all_2$fuel»,decide_eq_true yes,head,unwrap,result]
+        «$block_Builder::valid_all_2$fuel»,decide_eq_true yes,head,unwrap,result,frame]
       exact ⟨rfl,rfl⟩
     | true =>
       obtain ⟨q,run⟩ := ih (i+1) b' (by omega) (by
@@ -118,10 +154,12 @@ theorem argument_loop (base : Checks) (vals : I) (count i : UInt64) (b : Builder
       intro n h
       obtain ⟨m,rfl⟩ : ∃ m, n = m+5 := ⟨n-5,by omega⟩
       rw [checkedArgs,result]
-      simp only [checksAt,openX1,«$block_Builder::valid_all_1$fuel»,
+      dsimp only
+      rw [checksAt]
+      simp only [openX1,«$block_Builder::valid_all_1$fuel»,
         «$block_Builder::valid_all_2$fuel»,«$block_Builder::valid_all_5$fuel»,
         «$block_Builder::valid_all_6$fuel»,«$block_Builder::valid_all_8$fuel»,
-        decide_eq_true yes,head,unwrap,result]
+        decide_eq_true yes,head,unwrap,result,frame]
       exact ⟨(run (m+4) (by omega)).1,(run m (by omega)).2⟩
 
 theorem all_checked (base : Checks) (vals : I) (b : Builder) (fits : vals.size < 2^64) :

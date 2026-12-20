@@ -1,0 +1,513 @@
+// The checkpoint store: one private directory that holds one opaque
+// checkpoint and one lock file. An open store owns the directory's
+// exclusive OS lock until `store_close` (or the process ends); loading and
+// committing go through the checkpoint's wire form. The directory must be
+// owned by the caller with no group or world access, and nothing the store
+// opens is followed through a link.
+//
+// Commits write a private temporary file in the directory, sync it, rename it
+// over the checkpoint and sync the directory. A write failure poisons the
+// store: reopen it to see what was recovered. The persistent lock file must
+// never be deleted.
+use self::{tuf_publish_checkpoint, tuf_read_checkpoint, tuf_staging_name};
+use @vesper-std/fs::{error_of as io_error_of, error_text, kind_dir, kind_symlink};
+use @vesper-std/fs::sys::{
+    LIST_TOO_MANY,
+    os_close,
+    os_create_dir_mode,
+    os_create_private,
+    os_error_word,
+    os_file_id,
+    os_list_limited,
+    os_metadata,
+    os_open_nofollow,
+    os_remove_file,
+    os_sync,
+    os_sync_dir,
+};
+use self::ck::ck_normalize;
+use self::errors::{TufError, error_of, error_with, fail};
+use self::snapshot::{absolute_path, join};
+
+const LOCK_NAME: Str = "checkpoint.lock";
+const STATE_NAME: Str = "checkpoint.json";
+// Name prefix of a staging file, followed by `PID-COUNTER`.
+const TEMPORARY_PREFIX: Str = ".checkpoint-tmp-";
+const PRIVATE_DIR_MODE: u32 = 448;
+const GROUP_OTHER_BITS: u32 = 63;
+// Most entries a state directory may hold before `store_open` refuses it.
+const MAX_STATE_ENTRIES: u64 = 4096;
+// Staging names tried before a write gives up on collisions.
+const MAX_TEMPORARY_ATTEMPTS: u64 = 128;
+const ERRNO_SHIFT: u64 = 4294967296;
+const ERROR_WRITE_ZERO: u64 = 10;
+const KIND_EXISTS: u64 = 3;
+const KIND_MASK: u64 = 255;
+const BYTE_DOT: u8 = 46;
+const UID_MASK: u64 = 4294967295;
+const BYTE_SLASH: u8 = 47;
+const BYTE_DASH: u8 = 45;
+const BYTE_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+// `err` word of a path that is not valid text.
+const ERROR_INVALID_PATH: u64 = 7;
+
+pub struct Store {
+    pub directory: ChunkSeq[u8],
+    pub lock_fd: i32,
+    pub fresh: bool,
+    pub usable: bool,
+    pub counter: u64,
+}
+
+fn store_error(in detail: Slice[u8]) -> TufError {
+    error_with(in "checkpoint store: ", in detail)
+}
+
+fn store_text(in detail: Str) -> TufError {
+    store_error(in detail.as_bytes())
+}
+
+fn io_failure(word: u64) -> TufError eff [Ffi[StdFs]] {
+    let text = error_text(io_error_of(word));
+    store_error(in text.as_slice())
+}
+
+fn fd_owner(fd: i32, inout err: u64) -> u64 eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut st = Stat {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0,
+        w8: 0,
+        w9: 0,
+        w10: 0,
+        w11: 0,
+        w12: 0,
+        w13: 0,
+        w14: 0,
+        w15: 0,
+        w16: 0,
+        w17: 0,
+    };
+    let (r, e) = StdFs::fstat(fd, inout st);
+    if r < 0 {
+        err = os_error_word(e);
+        return 0;
+    }
+    err = 0;
+    let word = match TufSys::STAT_UID_WORD {
+        2 => st.w2,
+        3 => st.w3,
+        4 => st.w4,
+        _ => st.w5,
+    };
+    wrapping_shr_u64(word, wrapping_u32(TufSys::STAT_UID_SHIFT)) & UID_MASK
+}
+
+fn path_owner(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut st = Stat {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0,
+        w8: 0,
+        w9: 0,
+        w10: 0,
+        w11: 0,
+        w12: 0,
+        w13: 0,
+        w14: 0,
+        w15: 0,
+        w16: 0,
+        w17: 0,
+    };
+    match StdFs::lstat(in path, inout st) {
+        Result::Ok((r, e)) => {
+            if r < 0 {
+                err = os_error_word(e);
+                return 0;
+            }
+            err = 0;
+            let word = match TufSys::STAT_UID_WORD {
+                2 => st.w2,
+                3 => st.w3,
+                4 => st.w4,
+                _ => st.w5,
+            };
+            wrapping_shr_u64(word, wrapping_u32(TufSys::STAT_UID_SHIFT)) & UID_MASK
+        },
+        Result::Err(_) => {
+            err = ERROR_INVALID_PATH;
+            0
+        },
+    }
+}
+
+fn effective_uid() -> u64 eff [Ffi[TufSys]] {
+    widen_u64(TufSys::geteuid())
+}
+
+// A file must be the caller's and closed to everyone else.
+fn private_state_error() -> TufError {
+    store_text(in "state must be owned by this user with no group/other permissions")
+}
+
+// Open `path` as a private regular file: created exclusively when `create`,
+// never through a link, owned by this user, with no group or world bits.
+fn open_private(in path: Slice[u8], create: bool) -> Result[i32, TufError]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut err: u64 = 0;
+    let fd = if create {
+        os_create_private(in path, inout err)
+    } else {
+        os_open_nofollow(in path, inout err)
+    };
+    if fd < 0 {
+        return Result::Err(io_failure(err));
+    }
+    let id = os_file_id(fd, inout err);
+    if err != 0 {
+        os_close(fd);
+        return Result::Err(io_failure(err));
+    }
+    if !id.regular {
+        os_close(fd);
+        return Result::Err(store_text(in "state entry is not a regular file"));
+    }
+    let owner = fd_owner(fd, inout err);
+    if err != 0 {
+        os_close(fd);
+        return Result::Err(io_failure(err));
+    }
+    if owner != effective_uid() || (id.perm & GROUP_OTHER_BITS) != 0 {
+        os_close(fd);
+        return Result::Err(private_state_error());
+    }
+    Result::Ok(fd)
+}
+
+fn sync_directory(in directory: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    if os_sync_dir(in directory, inout err) != 0 {
+        return Result::Err(io_failure(err));
+    }
+    Result::Ok(true)
+}
+
+// Whether `name` is the staging file of a (dead) writer.
+fn is_temporary(in name: Slice[u8]) -> bool {
+    tuf_staging_name(in name, in TEMPORARY_PREFIX)
+}
+
+fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut err: u64 = 0;
+    let info = os_metadata(in directory, false, inout err);
+    if err != 0 {
+        return Result::Err(io_failure(err));
+    }
+    if info.kind != kind_dir() {
+        return Result::Err(store_text(in "state path must be a real directory"));
+    }
+    let owner = path_owner(in directory, inout err);
+    if err != 0 {
+        return Result::Err(io_failure(err));
+    }
+    if owner != effective_uid() || (info.mode & GROUP_OTHER_BITS) != 0 {
+        return Result::Err(private_state_error());
+    }
+    let lock_path = join(in directory, in LOCK_NAME.as_bytes());
+    let fd = open_private(in lock_path.as_slice(), create)?;
+    loop {
+        let (r, e) = TufSys::flock(fd, TufSys::LOCK_EX | TufSys::LOCK_NB);
+        if r == 0 {
+            break;
+        }
+        if e == TufSys::EINTR {
+            continue;
+        }
+        os_close(fd);
+        if e == TufSys::EAGAIN {
+            return Result::Err(store_text(
+                in "cannot acquire exclusive lock: try_lock failed because the operation would block",
+            ));
+        }
+        let text = error_text(io_error_of(os_error_word(e)));
+        let mut detail = ChunkSeq::new[u8]();
+        detail.extend(in "cannot acquire exclusive lock: ".as_bytes());
+        detail.extend(in text.as_slice());
+        return Result::Err(store_error(in detail.as_slice()));
+    }
+    if !create {
+        let mut names = ChunkSeq::new[u8]();
+        let mut ends = ChunkSeq::new[u64]();
+        let mut kinds = ChunkSeq::new[u32]();
+        let listed = os_list_limited(
+            in directory,
+            in "".as_bytes(),
+            MAX_STATE_ENTRIES,
+            inout names,
+            inout ends,
+            inout kinds,
+            inout err,
+        );
+        if listed == LIST_TOO_MANY {
+            release(fd);
+            return Result::Err(store_text(in "state directory entry limit exceeded"));
+        }
+        if listed != 0 {
+            release(fd);
+            return Result::Err(io_failure(err));
+        }
+        let mut removed = false;
+        let mut start: u64 = 0;
+        for i in 0..ends.len() {
+            let end = ends.try_get(i).unwrap_or(0);
+            let name = names[start..end];
+            start = end;
+            if is_temporary(in name) {
+                // Only a dead earlier writer leaves staging files while this
+                // process holds the lock. Never follow a link or remove a
+                // directory through the cleanup path.
+                let path = join(in directory, in name);
+                match open_private(in path.as_slice(), false) {
+                    Result::Ok(probe) => os_close(probe),
+                    Result::Err(failure) => {
+                        release(fd);
+                        return Result::Err(failure);
+                    },
+                }
+                if os_remove_file(in path.as_slice(), inout err) != 0 {
+                    release(fd);
+                    return Result::Err(io_failure(err));
+                }
+                removed = true;
+            }
+        }
+        if removed {
+            match sync_directory(in directory) {
+                Result::Ok(_) => {},
+                Result::Err(failure) => {
+                    release(fd);
+                    return Result::Err(failure);
+                },
+            }
+        }
+    }
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in directory);
+    Result::Ok(Store { directory: copy, lock_fd: fd, fresh: create, usable: true, counter: 0 })
+}
+
+// Unlock and close the lock descriptor. A process that spawns children
+// can briefly leak the open description to them, so the lock is ended
+// explicitly rather than by the last descriptor closing.
+fn release(fd: i32) eff [Ffi[StdFs], Ffi[TufSys]] {
+    let _ = TufSys::flock(fd, TufSys::LOCK_UN);
+    os_close(fd);
+}
+
+// End the transaction: the exclusive lock is released.
+pub fn store_close(inout store: Store) eff [Ffi[StdFs], Ffi[TufSys]] {
+    if store.lock_fd >= 0 {
+        release(store.lock_fd);
+        store.lock_fd = -1;
+        store.usable = false;
+    }
+}
+
+fn parent_directory(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = path.len();
+    while end > 0 && path.try_get(end -% 1).unwrap_or(0) != BYTE_SLASH {
+        end = end -% 1;
+    }
+    let mut parent = ChunkSeq::new[u8]();
+    if end > 1 {
+        parent.extend(in path[0..(end -% 1)]);
+    } else {
+        parent.push(BYTE_SLASH);
+    }
+    parent
+}
+
+// Explicit initialization; fails if the directory already exists, even if
+// empty. An interrupted initialization never silently becomes fresh state
+// through `store_open`.
+pub fn store_create(in directory: Slice[u8]) -> Result[Store, TufError]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    let path = match absolute_path(in directory) {
+        Result::Ok(p) => p,
+        Result::Err(failure) => return Result::Err(store_error(in failure.message.as_slice())),
+    };
+    let mut err: u64 = 0;
+    if os_create_dir_mode(in path.as_slice(), PRIVATE_DIR_MODE, inout err) != 0 {
+        return Result::Err(io_failure(err));
+    }
+    let mut store = acquire(in path.as_slice(), true)?;
+    if os_sync(store.lock_fd, inout err) != 0 {
+        store_close(inout store);
+        return Result::Err(io_failure(err));
+    }
+    match sync_directory(in path.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(failure) => {
+            store_close(inout store);
+            return Result::Err(failure);
+        },
+    }
+    let parent = parent_directory(in path.as_slice());
+    match sync_directory(in parent.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(failure) => {
+            store_close(inout store);
+            return Result::Err(failure);
+        },
+    }
+    Result::Ok(store)
+}
+
+// Missing lock or checkpoint files are errors, never initialization.
+pub fn store_open(in directory: Slice[u8]) -> Result[Store, TufError]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    let path = match absolute_path(in directory) {
+        Result::Ok(p) => p,
+        Result::Err(failure) => return Result::Err(store_error(in failure.message.as_slice())),
+    };
+    let mut store = acquire(in path.as_slice(), false)?;
+    let state = join(in path.as_slice(), in STATE_NAME.as_bytes());
+    match open_private(in state.as_slice(), false) {
+        Result::Ok(probe) => os_close(probe),
+        Result::Err(failure) => {
+            store_close(inout store);
+            return Result::Err(failure);
+        },
+    }
+    Result::Ok(store)
+}
+
+// Decode bounded state; the verifier must validate its binding and its
+// authenticated chain. `None` for a store created and never committed to.
+pub fn store_load(in store: Store, checkpoint_bytes: u64) -> Result[Option[ChunkSeq[u8]], TufError]
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    if !store.usable {
+        return Result::Err(store_text(in "transaction failed; reopen the store"));
+    }
+    if store.fresh {
+        return Result::Ok(Option::None);
+    }
+    let path = join(in store.directory.as_slice(), in STATE_NAME.as_bytes());
+    let fd = open_private(in path.as_slice(), false)?;
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut exceeded = false;
+    let word = tuf_read_checkpoint(fd, checkpoint_bytes, inout bytes, inout exceeded);
+    os_close(fd);
+    if word != 0 {
+        return Result::Err(io_failure(word));
+    }
+    if exceeded {
+        return Result::Err(store_text(in "checkpoint exceeds limit"));
+    }
+    let wire = ck_normalize(in bytes.as_slice(), checkpoint_bytes)?;
+    Result::Ok(Option::Some(wire))
+}
+
+fn temporary_name(pid: u64, counter: u64) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in TEMPORARY_PREFIX.as_bytes());
+    push_decimal(inout name, pid);
+    name.push(BYTE_DASH);
+    push_decimal(inout name, counter);
+    name
+}
+
+fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
+    if value == 0 {
+        text.push(BYTE_ZERO);
+        return;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    while rest > 0 {
+        digits.push(BYTE_ZERO +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        text.push(digits.try_get(k).unwrap_or(0));
+    }
+}
+
+// Atomically replace and sync a verified checkpoint before target bytes
+// are released. A failure while writing makes the store unusable; reopen it
+// to inspect what was recovered. A size failure does not start a write.
+pub fn store_commit(
+    inout store: Store,
+    in wire: Slice[u8],
+    checkpoint_bytes: u64,
+) -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    if !store.usable {
+        return Result::Err(store_text(in "transaction failed; reopen the store"));
+    }
+    if wire.len() > checkpoint_bytes {
+        return Result::Err(store_text(in "checkpoint exceeds limit"));
+    }
+    store.usable = false;
+    let pid = widen_u64(wrapping_u32(StdFs::getpid()));
+    let mut staging = ChunkSeq::new[u8]();
+    let mut fd: i32 = -1;
+    let mut attempt: u64 = 0;
+    while attempt < MAX_TEMPORARY_ATTEMPTS && fd < 0 {
+        let name = temporary_name(pid, store.counter);
+        store.counter = store.counter +% 1;
+        let candidate = join(in store.directory.as_slice(), in name.as_slice());
+        match open_private(in candidate.as_slice(), true) {
+            Result::Ok(opened) => {
+                fd = opened;
+                staging = candidate;
+            },
+            Result::Err(failure) => {
+                // A name another writer left is skipped; anything else ends.
+                let mut err: u64 = 0;
+                let probe = os_metadata(in candidate.as_slice(), false, inout err);
+                if err != 0 {
+                    return Result::Err(failure);
+                }
+            },
+        }
+        attempt = attempt +% 1;
+    }
+    if fd < 0 {
+        return Result::Err(store_text(in "temporary file collision limit exceeded"));
+    }
+    let destination = join(in store.directory.as_slice(), in STATE_NAME.as_bytes());
+    let word = tuf_publish_checkpoint(
+        fd,
+        in wire,
+        in staging.as_slice(),
+        in destination.as_slice(),
+        in store.directory.as_slice(),
+    );
+    os_close(fd);
+    let mut err: u64 = 0;
+    // A temporary that was not renamed is removed; a renamed one is gone.
+    let _ = os_remove_file(in staging.as_slice(), inout err);
+    if word != 0 {
+        if word == ERROR_WRITE_ZERO {
+            return Result::Err(store_text(in "failed to write whole buffer"));
+        }
+        return Result::Err(io_failure(word));
+    }
+    store.fresh = false;
+    store.usable = true;
+    Result::Ok(true)
+}

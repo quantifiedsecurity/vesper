@@ -70,7 +70,7 @@ def loopStep (labels : LabelPass) (skip : Skipping) (base : Shifter)
   let gate := gateIndex rest step.cast
   let cast := castLoop labels skip n next
   let ordinary := readOperand labels skip entry step.right_expr (returnOperand labels skip base n next)
-  infixDispatch (infixGate labels skip gate (openz61 cast ordinary))
+  infixDispatch (infixGate labels skip gate (openz73 cast ordinary))
 
 def RunsIteration (labels : LabelPass) (skip : Skipping) (base : Shifter)
     (p : P) (lhs : Ex) (r : InfixInputs) (floor : UInt8) (action : LoopAction) : Prop :=
@@ -78,13 +78,13 @@ def RunsIteration (labels : LabelPass) (skip : Skipping) (base : Shifter)
   let step := binary_step (kind p) 0 floor
   ∃ (budget cost : Nat) (entry : Nat → Nat), 0 < cost ∧
     ∀ n ≥ budget, ∀ (next : InfixLoop) (cp : UInt64),
-    loopStep labels skip base n (entry n) step next cp lhs
+    loopStep labels skip base n (entry n) step next lhs cp
       r.recursive r.consume r.error r.expr r.report min p r.op r.place =
-      loopReply id (fun out => let q := out.2; next cp out.1
+      loopReply id (fun out => let q := out.2; next out.1 cp
         r.recursive r.consume r.error r.expr r.report min q r.op r.place) action ∧
-    «$block_parse_binary_inner_25$fuel» (m := Option) (n+cost) cp lhs
+    «$block_parse_binary_inner_37$fuel» (m := Option) (n+cost) lhs cp
       r.recursive r.consume r.error r.expr r.report min p r.op r.place =
-      loopReply some (fun out => let q := out.2; «$block_parse_binary_inner_25$fuel» n cp out.1
+      loopReply some (fun out => let q := out.2; «$block_parse_binary_inner_37$fuel» n out.1 cp
         r.recursive r.consume r.error r.expr r.report min q r.op r.place) action
 
 def operandWork (step : BinaryStep) := operandCost step.right_expr + readCost
@@ -190,13 +190,13 @@ theorem surface_assemble (base : Shifter) (cp custom : UInt64) (lhs rhs : Ex)
   let value := leftResult lhs rhs right opt simple k
   let checked := checkedWrite right k lhs
   let q := markedResult p before after custom
-  ∃ budget, ∀ n ≥ budget, ∀ (next : InfixLoop) (min : UInt64),
-    assembled base n next opt simple right cp lhs custom k
+  ∃ budget, ∀ n ≥ budget, ∀ (next : Infix141) (min : UInt64),
+    assembled base n next lhs custom k opt simple cp right
       r.recursive r.consume r.error r.expr r.report min p r.op r.place rhs =
       next cp value r.recursive r.consume r.error r.expr r.report min q r.op r.place ∧
-    «$block_parse_binary_inner_96$fuel» (m := Option) (n+assembleCost custom checked) opt simple right cp lhs custom k
+    «$block_parse_binary_inner_108$fuel» (m := Option) (n+assembleCost custom checked) lhs custom k opt simple cp right
       r.recursive r.consume r.error r.expr r.report min p r.op r.place rhs =
-      «$block_parse_binary_inner_129$fuel» n cp value
+      «$block_parse_binary_inner_141$fuel» n cp value
         r.recursive r.consume r.error r.expr r.report min q r.op r.place := by
   obtain ⟨⟨a, exec⟩, ⟨b, fuel⟩⟩ := checkpoint_exact base p cp (insertionKind custom)
     before after events pos width

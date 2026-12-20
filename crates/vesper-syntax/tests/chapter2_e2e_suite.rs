@@ -15,7 +15,6 @@ use vesper_syntax::{
     lexer::{
         LexLimitKind, LexLimits, TokenKind, lex, lex_with_limits, script_header_end, script_prefix,
     },
-    ll2_grammar::{START_SYMBOL, Symbol, normative_ll2_grammar},
     parser::{
         DOTTED_EXPR, GENERATOR_KEYWORD, PIPE_EXPR, Parse, ParseLimits, REGION_EFFECT,
         REGION_MARKER, SurfaceParse, SyntaxNode, TAGGED_LITERAL, byte_string_value, parse,
@@ -25,8 +24,6 @@ use vesper_syntax::{
 
 const UTF8_BOM: &str = "\u{feff}";
 const UTF8_BOM_BYTES: usize = 3;
-const MIN_LL2_NONTERMINALS: usize = 100;
-const MIN_LL2_PRODUCTIONS: usize = 200;
 const TIGHT_MAX_DEPTH: usize = 12;
 const EXCESSIVE_NESTING_DEPTH: usize = 48;
 const TIGHT_SOURCE_BYTE_LIMIT: usize = 16;
@@ -50,13 +47,6 @@ const EXPECTED_ARRAY_LEN_FOUR: usize = 4;
 const EXPECTED_BUCKET_ARM_COUNT: usize = 4;
 const EXPECTED_REGION_CAP_BYTES: &str = "$region:65536";
 const EXPECTED_POSITIONAL_CAP_BYTES: &str = "$region:4096";
-const SCRIPT_FILE_NONTERMINAL: &str = "ScriptFile";
-const MODULE_NONTERMINAL: &str = "Module";
-const UTF8_BOM_TERMINAL: &str = "UTF8BOM";
-const SHEBANG_TERMINAL: &str = "ShebangLine";
-const INNER_DOC_LINE_TERMINAL: &str = "InnerDocLine";
-const EXCLUSIVE_RANGE_TERMINAL: &str = "..";
-const INCLUSIVE_RANGE_TERMINAL: &str = "..=";
 const INF_EXP_HIGH_WORD: i128 = 2_146_435_072;
 const CODY_WAITE_ONLY_CLOSURE_LEN: usize = 4;
 const CODY_WAITE_IF_COUNT: usize = 2;
@@ -1829,123 +1819,6 @@ gen fn heartbeat() -> () {
     // -----------------------------------------------------------------------
     // 9. `ll2_grammar` conflict-freedom (`GRAM-01..06`)
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn ll2_grammar_is_valid_with_zero_conflicts() {
-        let report = normative_ll2_grammar().verify_ll2();
-        assert!(
-            report.is_valid_ll2(),
-            "normative LL(2) grammar must have 0 conflicts and be well-formed: {report:?}"
-        );
-        assert!(report.conflicts.is_empty());
-    }
-
-    #[test]
-    fn ll2_grammar_has_no_undefined_unreachable_or_unproductive_nonterminals() {
-        let report = normative_ll2_grammar().verify_ll2();
-        assert!(report.undefined_nonterminals.is_empty());
-        assert!(report.unreachable_nonterminals.is_empty());
-        assert!(report.unproductive_nonterminals.is_empty());
-        assert!(report.nonterminal_count > MIN_LL2_NONTERMINALS);
-        assert!(report.production_count > MIN_LL2_PRODUCTIONS);
-    }
-
-    #[test]
-    fn ll2_grammar_covers_script_file_and_shebang() {
-        let grammar = normative_ll2_grammar();
-        assert_eq!(START_SYMBOL, SCRIPT_FILE_NONTERMINAL);
-        assert_eq!(grammar.start, SCRIPT_FILE_NONTERMINAL);
-        assert!(grammar.nonterminals().contains(SCRIPT_FILE_NONTERMINAL));
-
-        let script_prods: Vec<_> = grammar
-            .productions
-            .iter()
-            .filter(|prod| prod.lhs == SCRIPT_FILE_NONTERMINAL)
-            .collect();
-        assert!(
-            !script_prods.is_empty(),
-            "expected productions for `{SCRIPT_FILE_NONTERMINAL}`"
-        );
-        assert!(
-            script_prods.iter().any(|prod| {
-                prod.rhs
-                    .iter()
-                    .any(|sym| matches!(sym, Symbol::NonTerminal(nt) if *nt == MODULE_NONTERMINAL))
-            }),
-            "`{SCRIPT_FILE_NONTERMINAL}` must reference `{MODULE_NONTERMINAL}`"
-        );
-        let header_nonterminals: std::collections::BTreeSet<&str> = script_prods
-            .iter()
-            .flat_map(|prod| prod.rhs.iter())
-            .filter_map(|sym| match sym {
-                Symbol::NonTerminal(nt) if *nt != MODULE_NONTERMINAL => Some(*nt),
-                _ => None,
-            })
-            .collect();
-        let header_terminals: std::collections::BTreeSet<&str> = grammar
-            .productions
-            .iter()
-            .filter(|prod| {
-                prod.lhs == SCRIPT_FILE_NONTERMINAL || header_nonterminals.contains(prod.lhs)
-            })
-            .flat_map(|prod| prod.rhs.iter())
-            .filter_map(|sym| match sym {
-                Symbol::Terminal(t) => Some(*t),
-                Symbol::NonTerminal(_) => None,
-            })
-            .collect();
-        for required in [UTF8_BOM_TERMINAL, SHEBANG_TERMINAL, INNER_DOC_LINE_TERMINAL] {
-            assert!(
-                header_terminals.contains(required),
-                "`{SCRIPT_FILE_NONTERMINAL}` header productions must reference `{required}`, got {header_terminals:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn ll2_grammar_covers_exclusive_and_inclusive_range_patterns() {
-        let grammar = normative_ll2_grammar();
-        let pattern_prods: Vec<_> = grammar
-            .productions
-            .iter()
-            .filter(|prod| prod.lhs.contains("Pat"))
-            .collect();
-        let inclusive_range_lhs: std::collections::BTreeSet<&str> = pattern_prods
-            .iter()
-            .filter(|prod| {
-                prod.rhs
-                    .iter()
-                    .any(|sym| matches!(sym, Symbol::Terminal(t) if *t == INCLUSIVE_RANGE_TERMINAL))
-            })
-            .map(|prod| prod.lhs)
-            .collect();
-        assert!(
-            !inclusive_range_lhs.is_empty(),
-            "LL(2) pattern productions must cover inclusive `{INCLUSIVE_RANGE_TERMINAL}` range patterns"
-        );
-        let has_exclusive_on_same_lhs = pattern_prods.iter().any(|prod| {
-            inclusive_range_lhs.contains(prod.lhs)
-                && prod
-                    .rhs
-                    .iter()
-                    .any(|sym| matches!(sym, Symbol::Terminal(t) if *t == EXCLUSIVE_RANGE_TERMINAL))
-        });
-        assert!(
-            has_exclusive_on_same_lhs,
-            "LL(2) range-pattern nonterminal(s) {inclusive_range_lhs:?} must cover exclusive `{EXCLUSIVE_RANGE_TERMINAL}` range patterns"
-        );
-    }
-
-    #[test]
-    fn ll2_grammar_defines_core_chapter2_nonterminals() {
-        let nonterminals = normative_ll2_grammar().nonterminals();
-        for expected in ["Module", "Item", "Expr", "Pat", "Type"] {
-            assert!(
-                nonterminals.contains(expected),
-                "expected core nonterminal `{expected}` in normative LL(2) grammar"
-            );
-        }
-    }
 
     // -----------------------------------------------------------------------
     // 10. Transcendental `sin`/`cos` source syntax

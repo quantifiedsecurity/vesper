@@ -1,0 +1,452 @@
+// A bounded snapshot of a repository's two local trees. Every file is opened
+// without following links and read once against its ceiling; metadata files
+// are kept for the update loop, target files are only counted (the loop reads
+// the one file it needs when the signed metadata names it). A link anywhere on
+// the way in, a special file, an unsafe name or an unlisted kind refuses the
+// whole snapshot.
+use self::tuf_safe_component;
+use @vesper-std/fs::{error_of as io_error_of, error_text, kind_dir, kind_file, kind_symlink};
+use @vesper-std/fs::sys::{
+    LIST_TOO_MANY,
+    os_canonicalize,
+    os_close,
+    os_error_word,
+    os_file_id,
+    os_list_limited,
+    os_metadata,
+    os_open_nofollow,
+    os_read,
+};
+use self::errors::{TufError, error_of, error_with, fail};
+
+// The superuser's uid, and the group and world write bits of a mode.
+const ROOT_UID: u64 = 0;
+const GROUP_OTHER_WRITE_BITS: u32 = 18;
+const BYTE_SLASH: u8 = 47;
+const BYTE_DOT: u8 = 46;
+const READ_STEP: u64 = 65536;
+const MAX_BYTES: u64 = 18446744073709551615;
+const UID_MASK: u64 = 4294967295;
+
+// The metadata files of a snapshot: names and contents, in listing order.
+pub struct Tree {
+    pub names: ChunkSeq[u8],
+    pub name_ends: ChunkSeq[u64],
+    pub docs: ChunkSeq[u8],
+    pub doc_ends: ChunkSeq[u64],
+}
+
+pub fn new_tree() -> Tree {
+    Tree {
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        docs: ChunkSeq::new[u8](),
+        doc_ends: ChunkSeq::new[u64](),
+    }
+}
+
+// The message of an OS error word, as Rust's `io::Error` prints it.
+pub fn io_error(word: u64) -> TufError eff [Ffi[StdFs]] {
+    let text = error_text(io_error_of(word));
+    TufError { message: text }
+}
+
+// `path/name`.
+pub fn join(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    if dir.len() == 0 || dir.try_get(dir.len() -% 1).unwrap_or(0) != BYTE_SLASH {
+        path.push(BYTE_SLASH);
+    }
+    path.extend(in name);
+    path
+}
+
+// The effective uid of the owner of `path`, without following a link.
+fn owner_of(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut st = Stat {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0,
+        w8: 0,
+        w9: 0,
+        w10: 0,
+        w11: 0,
+        w12: 0,
+        w13: 0,
+        w14: 0,
+        w15: 0,
+        w16: 0,
+        w17: 0,
+    };
+    match StdFs::lstat(in path, inout st) {
+        Result::Ok((r, e)) => {
+            if r < 0 {
+                err = os_error_word(e);
+                return 0;
+            }
+            err = 0;
+            let word = match TufSys::STAT_UID_WORD {
+                2 => st.w2,
+                3 => st.w3,
+                4 => st.w4,
+                _ => st.w5,
+            };
+            wrapping_shr_u64(word, wrapping_u32(TufSys::STAT_UID_SHIFT)) & UID_MASK
+        },
+        Result::Err(_) => {
+            err = 7;
+            0
+        },
+    }
+}
+
+// The directory part of `path` (everything before the last `/`).
+fn parent_of(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = path.len();
+    while end > 0 && path.try_get(end -% 1).unwrap_or(0) != BYTE_SLASH {
+        end = end -% 1;
+    }
+    let mut parent = ChunkSeq::new[u8]();
+    if end > 1 {
+        parent.extend(in path[0..(end -% 1)]);
+    } else if end == 1 {
+        parent.push(BYTE_SLASH);
+    }
+    parent
+}
+
+// A symbolic link an unprivileged process cannot create or replace: the link
+// and its parent directory are owned by root and the parent is a real
+// directory that is not group- or world-writable. This admits operating
+// system links such as macOS's `/var`, `/tmp` and `/etc` and still rejects
+// links planted in caller-writable directories.
+fn trusted_system_link(in link: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    let parent = parent_of(in link);
+    if parent.len() == 0 {
+        return Result::Ok(false);
+    }
+    let mut err: u64 = 0;
+    let owner = owner_of(in link, inout err);
+    if err != 0 {
+        return Result::Err(io_error(err));
+    }
+    let info = os_metadata(in parent.as_slice(), false, inout err);
+    if err != 0 {
+        return Result::Err(io_error(err));
+    }
+    let parent_owner = owner_of(in parent.as_slice(), inout err);
+    if err != 0 {
+        return Result::Err(io_error(err));
+    }
+    Result::Ok(
+        owner == ROOT_UID
+            && info.kind == kind_dir()
+            && parent_owner == ROOT_UID
+            && (info.mode & GROUP_OTHER_WRITE_BITS) == 0,
+    )
+}
+
+// The path as an absolute, normalized byte string, or the reason it cannot
+// be used: parent traversal is refused outright.
+pub fn absolute_path(in path: Slice[u8]) -> Result[ChunkSeq[u8], TufError] eff [Ffi[StdFs]] {
+    let mut full = ChunkSeq::new[u8]();
+    if path.try_get(0).unwrap_or(0) == BYTE_SLASH {
+        full.extend(in path);
+    } else {
+        let mut err: u64 = 0;
+        let here = os_canonicalize(in ".".as_bytes(), inout err);
+        if err != 0 {
+            return Result::Err(io_error(err));
+        }
+        full.extend(in here.as_slice());
+        full.push(BYTE_SLASH);
+        full.extend(in path);
+    }
+    // Drop empty and `.` segments as `Path::components` does.
+    let mut normal = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    let n = full.len();
+    while start <= n {
+        let mut end = start;
+        while end < n && full.try_get(end).unwrap_or(0) != BYTE_SLASH {
+            end = end +% 1;
+        }
+        let seg = full[start..end];
+        if seg.len() == 0 || (seg.len() == 1 && seg.try_get(0).unwrap_or(0) == BYTE_DOT) {
+            // nothing
+        } else if seg.len() == 2
+            && seg.try_get(0).unwrap_or(0) == BYTE_DOT
+            && seg.try_get(1).unwrap_or(0) == BYTE_DOT
+        {
+            return fail(in "repository directory contains parent traversal");
+        } else {
+            normal.push(BYTE_SLASH);
+            normal.extend(in seg);
+        }
+        start = end +% 1;
+    }
+    if normal.len() == 0 {
+        normal.push(BYTE_SLASH);
+    }
+    Result::Ok(normal)
+}
+
+// Refuse a link on the way to `source` or as `source`.
+fn check_ancestors(in source: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut current = ChunkSeq::new[u8]();
+    current.extend(in source);
+    let mut index: u64 = 0;
+    loop {
+        let mut err: u64 = 0;
+        let info = os_metadata(in current.as_slice(), false, inout err);
+        if err != 0 {
+            return Result::Err(io_error(err));
+        }
+        if info.kind == kind_symlink() {
+            // The source directory itself is never a link; a proper
+            // ancestor may be a system-managed one.
+            let trusted = if index == 0 {
+                false
+            } else {
+                trusted_system_link(in current.as_slice())?
+            };
+            if !trusted {
+                return fail(in "symlink directory ancestor");
+            }
+        }
+        if current.len() <= 1 {
+            break;
+        }
+        current = parent_of(in current.as_slice());
+        index = index +% 1;
+    }
+    Result::Ok(true)
+}
+
+// One file, opened without following links, read against `ceiling`.
+// `keep` retains the bytes; otherwise they are counted and dropped.
+fn read_entry(
+    in path: Slice[u8],
+    ceiling: u64,
+    keep: bool,
+    inout bytes: ChunkSeq[u8],
+    inout size: u64,
+) -> Result[bool, TufError] eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let fd = os_open_nofollow(in path, inout err);
+    if fd < 0 {
+        return Result::Err(io_error(err));
+    }
+    let id = os_file_id(fd, inout err);
+    if err != 0 {
+        os_close(fd);
+        return Result::Err(io_error(err));
+    }
+    if !id.regular {
+        os_close(fd);
+        return fail(in "repository entry is not a regular file");
+    }
+    // One byte past the ceiling shows that the file is too long; a ceiling of
+    // every byte needs no probe.
+    let limit = if ceiling == MAX_BYTES {
+        ceiling
+    } else {
+        ceiling +% 1
+    };
+    let mut total: u64 = 0;
+    let mut chunk = ChunkSeq::new[u8]();
+    loop {
+        let room = limit -% total;
+        if room == 0 {
+            break;
+        }
+        let step = if room < READ_STEP { room } else { READ_STEP };
+        chunk.resize(step, 0);
+        let got = os_read(fd, inout chunk, 0, inout err);
+        if err != 0 {
+            os_close(fd);
+            return Result::Err(io_error(err));
+        }
+        if keep {
+            bytes.extend(in chunk[0..got]);
+        }
+        total = total +% got;
+        if got < step {
+            break;
+        }
+    }
+    os_close(fd);
+    if total > ceiling {
+        return fail(in "repository file exceeds limit");
+    }
+    size = total;
+    Result::Ok(true)
+}
+
+pub struct SnapshotLimits {
+    pub files: u64,
+    pub directory_depth: u64,
+    pub file_bytes: u64,
+    pub total_bytes: u64,
+}
+
+// Copy `dir`'s entries, then its subdirectories' (target trees only), into
+// the counters and, for metadata, the tree.
+fn walk_directory(
+    in dir: Slice[u8],
+    in limits: SnapshotLimits,
+    metadata: bool,
+    inout files: u64,
+    inout total: u64,
+    inout tree: Tree,
+    depth: u64,
+) -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    if depth > limits.directory_depth {
+        return fail(in "directory depth exceeds limit");
+    }
+    let mut err: u64 = 0;
+    let info = os_metadata(in dir, false, inout err);
+    if err != 0 {
+        return Result::Err(io_error(err));
+    }
+    if info.kind != kind_dir() {
+        return fail(in "snapshot source must be a real directory");
+    }
+    let mut names = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut kinds = ChunkSeq::new[u32]();
+    // Enumeration stops once the entry budget is spent, so an oversized
+    // directory is never listed whole.
+    let room = if files < limits.files {
+        limits.files -% files
+    } else {
+        0
+    };
+    let listed = os_list_limited(
+        in dir,
+        in "".as_bytes(),
+        room,
+        inout names,
+        inout ends,
+        inout kinds,
+        inout err,
+    );
+    if listed == LIST_TOO_MANY {
+        return fail(in "repository entry count exceeds limit");
+    }
+    if listed != 0 {
+        return Result::Err(io_error(err));
+    }
+    let mut start: u64 = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        let name = names[start..end];
+        start = end;
+        files = files +% 1;
+        if files > limits.files {
+            return fail(in "repository entry count exceeds limit");
+        }
+        let path = join(in dir, in name);
+        let linked = os_metadata(in path.as_slice(), false, inout err);
+        if err != 0 {
+            return Result::Err(io_error(err));
+        }
+        if linked.kind == kind_symlink() {
+            return fail(in "symlink in repository snapshot");
+        }
+        let text = match String::from_utf8(in name) {
+            Option::Some(t) => t,
+            Option::None => return fail(in "non-UTF8 repository filename"),
+        };
+        if !tuf_safe_component(in text.as_str()) {
+            return fail(in "unsafe repository filename");
+        }
+        let kind = kinds.try_get(i).unwrap_or(0);
+        if kind == kind_dir() {
+            if metadata {
+                return fail(in "metadata directory must be flat");
+            }
+            walk_directory(
+                in path.as_slice(),
+                in limits,
+                metadata,
+                inout files,
+                inout total,
+                inout tree,
+                depth +% 1,
+            )?;
+        } else if kind == kind_file() {
+            let mut bytes = ChunkSeq::new[u8]();
+            let mut size: u64 = 0;
+            read_entry(in path.as_slice(), limits.file_bytes, metadata, inout bytes, inout size)?;
+            let sum = total +% size;
+            if sum < total {
+                return fail(in "snapshot size overflow");
+            }
+            total = sum;
+            if total > limits.total_bytes {
+                return fail(in "repository total bytes exceed limit");
+            }
+            if metadata {
+                tree.names.extend(in name);
+                tree.name_ends.push(tree.names.len());
+                tree.docs.extend(in bytes.as_slice());
+                tree.doc_ends.push(tree.docs.len());
+            }
+        } else {
+            return fail(in "nonregular repository entry");
+        }
+    }
+    Result::Ok(true)
+}
+
+// Snapshot one tree: `source` is walked once, `files` counts entries across
+// both trees of a request.
+pub fn snapshot_tree(
+    in source: Slice[u8],
+    in limits: SnapshotLimits,
+    metadata: bool,
+    inout files: u64,
+    inout tree: Tree,
+) -> Result[ChunkSeq[u8], TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    let absolute = absolute_path(in source)?;
+    check_ancestors(in absolute.as_slice())?;
+    let mut total: u64 = 0;
+    walk_directory(
+        in absolute.as_slice(),
+        in limits,
+        metadata,
+        inout files,
+        inout total,
+        inout tree,
+        0,
+    )?;
+    Result::Ok(absolute)
+}
+
+// One target file: its bytes, or `None` when it does not exist. A link, a
+// special file or a file over `ceiling` is an error.
+pub fn read_target(in path: Slice[u8], ceiling: u64) -> Result[Option[ChunkSeq[u8]], TufError]
+    eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let probe = os_metadata(in path, false, inout err);
+    if err != 0 {
+        if (err & 255) == 1 {
+            return Result::Ok(Option::None);
+        }
+        return Result::Err(io_error(err));
+    }
+    if probe.kind == kind_symlink() {
+        return fail(in "symlink in repository snapshot");
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut size: u64 = 0;
+    read_entry(in path, ceiling, true, inout bytes, inout size)?;
+    Result::Ok(Option::Some(bytes))
+}

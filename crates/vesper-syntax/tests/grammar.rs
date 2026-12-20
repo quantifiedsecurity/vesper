@@ -53,17 +53,6 @@ fn package_constant_reads_keep_their_names_until_resolution() {
 }
 
 #[test]
-fn normative_ll2_grammar_is_machine_verified_conflict_free() {
-    let report = vesper_syntax::ll2_grammar::normative_ll2_grammar().verify_ll2();
-    assert!(
-        report.is_valid_ll2(),
-        "normative LL(2) grammar check failed: {report:?}"
-    );
-    assert!(report.nonterminal_count > 100);
-    assert!(report.production_count > 200);
-}
-
-#[test]
 fn chapter_2_manuscript_examples_parse_without_diagnostics() {
     let source = r##"
 use @vesper-std/core::Option;

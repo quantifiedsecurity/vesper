@@ -119,29 +119,70 @@ pub trait QuantumScheduler {
 }
 
 /// FIFO round robin: a preempted job goes to the back of the queue.
+#[cfg(vesper_port)]
 #[derive(Debug)]
 pub struct RoundRobin {
-    queue: std::collections::VecDeque<usize>,
+    queue: crate::binding::RunnableQueue,
 }
+#[cfg(vesper_port)]
 impl RoundRobin {
     pub fn with_capacity(n: usize) -> Self {
+        assert!(
+            n <= isize::MAX as usize / size_of::<usize>(),
+            "capacity overflow"
+        );
         Self {
-            queue: std::collections::VecDeque::with_capacity(n),
+            queue: crate::binding::runnable_queue(n as u64),
         }
     }
 }
+#[cfg(vesper_port)]
 impl QuantumScheduler for RoundRobin {
     type Token = usize;
-    fn admit(&mut self, job: usize, _tenant: TenantId) {
-        self.queue.push_back(job);
+    fn admit(&mut self, job: usize, tenant: TenantId) {
+        crate::binding::runnable_admit(&mut self.queue, job as u64, tenant);
     }
     fn next_job(&mut self) -> Option<(usize, usize)> {
-        self.queue.pop_front().map(|j| (j, j))
+        crate::binding::runnable_next(&mut self.queue).map(|job| (job as usize, job as usize))
     }
     fn preempted(&mut self, token: usize) {
-        self.queue.push_back(token);
+        crate::binding::runnable_preempt(&mut self.queue, token as u64);
     }
     fn finished(&mut self, _token: usize) {}
+}
+
+#[cfg(not(vesper_port))]
+pub use reference::RoundRobin;
+
+#[cfg(any(not(vesper_port), test))]
+mod reference {
+    use super::*;
+
+    /// FIFO scheduler for targets without the native port and the differential oracle.
+    #[derive(Debug)]
+    pub struct RoundRobin {
+        queue: std::collections::VecDeque<usize>,
+    }
+    impl RoundRobin {
+        pub fn with_capacity(n: usize) -> Self {
+            Self {
+                queue: std::collections::VecDeque::with_capacity(n),
+            }
+        }
+    }
+    impl QuantumScheduler for RoundRobin {
+        type Token = usize;
+        fn admit(&mut self, job: usize, _tenant: TenantId) {
+            self.queue.push_back(job);
+        }
+        fn next_job(&mut self) -> Option<(usize, usize)> {
+            self.queue.pop_front().map(|j| (j, j))
+        }
+        fn preempted(&mut self, token: usize) {
+            self.queue.push_back(token);
+        }
+        fn finished(&mut self, _token: usize) {}
+    }
 }
 
 /// One entry of the deterministic schedule trace.
@@ -166,6 +207,107 @@ pub struct TenantUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn round_robin_matches_fifo_across_growth_and_zero_admission() {
+        const TENANT: TenantId = 42;
+        #[derive(Clone, Copy)]
+        enum Action {
+            AdmitZero,
+            AdmitNext,
+            AdmitMax,
+            Preempt,
+            Finish,
+        }
+        const ACTIONS: [Action; 5] = [
+            Action::AdmitZero,
+            Action::AdmitNext,
+            Action::AdmitMax,
+            Action::Preempt,
+            Action::Finish,
+        ];
+        const DEPTH: u32 = 6;
+        let mut cases = 0;
+        for capacity in [0, 1, 3, 16] {
+            for mut sequence in 0..ACTIONS.len().pow(DEPTH) {
+                let mut rust = reference::RoundRobin::with_capacity(capacity);
+                let mut port = RoundRobin::with_capacity(capacity);
+                for step in 0..DEPTH {
+                    let action = ACTIONS[sequence % ACTIONS.len()];
+                    sequence /= ACTIONS.len();
+                    let job = match action {
+                        Action::AdmitZero => 0,
+                        Action::AdmitNext => step as usize + 1,
+                        Action::AdmitMax => usize::MAX,
+                        Action::Preempt | Action::Finish => {
+                            let expected = rust.next_job();
+                            let actual = port.next_job();
+                            assert_eq!(actual, expected);
+                            if let Some((token, _)) = expected {
+                                if matches!(action, Action::Preempt) {
+                                    rust.preempted(token);
+                                    port.preempted(token);
+                                } else {
+                                    rust.finished(token);
+                                    port.finished(token);
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    rust.admit(job, TENANT);
+                    port.admit(job, TENANT);
+                }
+                while let Some((token, job)) = rust.next_job() {
+                    assert_eq!(port.next_job(), Some((token, job)));
+                    rust.finished(token);
+                    port.finished(token);
+                }
+                assert_eq!(port.next_job(), None);
+                cases += 1;
+            }
+        }
+        println!("flip-gate differential differences=0 cases={cases}");
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "release ABBA for the runnable queue"]
+    fn abba_runnable_queue() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const JOBS: usize = 256;
+        const SLICES: usize = 8192;
+        const PAIRS: usize = 30;
+        fn run(mut queue: impl QuantumScheduler<Token = usize>) -> usize {
+            for job in 0..JOBS {
+                queue.admit(black_box(job), 0);
+            }
+            for _ in 0..SLICES {
+                let (token, job) = queue.next_job().unwrap();
+                black_box(job);
+                queue.preempted(token);
+            }
+            queue.next_job().unwrap().1
+        }
+        let rust = || run(reference::RoundRobin::with_capacity(JOBS));
+        let port = || run(RoundRobin::with_capacity(JOBS));
+        assert_eq!(rust(), port());
+        let time = |run: fn() -> usize| {
+            let start = Instant::now();
+            black_box(run());
+            start.elapsed().as_nanos()
+        };
+        let mut pairs = Vec::with_capacity(PAIRS);
+        for _ in 0..PAIRS {
+            let first = time(rust);
+            let candidate = time(port) + time(port);
+            let reference = first + time(rust);
+            pairs.push(format!("{reference}:{candidate}"));
+        }
+        println!("flip-gate pairs runnable_queue {}", pairs.join(" "));
+    }
 
     #[test]
     fn charge_drains_on_overrun() {

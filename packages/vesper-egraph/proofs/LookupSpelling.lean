@@ -29,7 +29,7 @@ structure Base where
 
 def byteTest (init : Base) : Nat → ByteTest
   | 0 => init.bytes
-  | n+1 => openS20 (byteTest init n)
+  | n+1 => openS14 (byteTest init n)
 
 def wordTest (init : Base) : Nat → ByteTest
   | 0 => init.words
@@ -39,7 +39,7 @@ def spelling (init : Base) (n : Nat) := openS (wordTest init n)
 
 def hashTail (init : Base) : Nat → HashLoop
   | 0 => init.tail
-  | n+1 => openH10 (hashTail init n)
+  | n+1 => openH7 (hashTail init n)
 
 def hashMain (init : Base) : Nat → HashLoop
   | 0 => init.head
@@ -111,7 +111,7 @@ def MatchFrom (t q : Array UInt8) (a i : Nat) : Prop :=
 
 theorem byte_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : UInt64)
     (limit : a.toNat + q.size ≤ t.size) (top : t.size < 2^64) :
-    ∃ ok, Settles (fun n => «$block_Interner::spells_20$fuel» n t i q.size.toUInt64 a q self)
+    ∃ ok, Settles (fun n => «$block_Interner::spells_14$fuel» n t i q.size.toUInt64 a q self)
       ok ∧ Settles (fun n => some (byteTest init n t i q.size.toUInt64 a q)) ok ∧
       (ok = true ↔ MatchFrom t q a.toNat i.toNat) := by
   have len : q.size.toUInt64.toNat = q.size := Nat.mod_eq_of_lt (by omega)
@@ -123,13 +123,13 @@ theorem byte_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
       cases n with
       | zero => omega
       | succ n =>
-        simp only [byteTest, openS20, show decide (i ≥ q.size.toUInt64) = true from decide_eq_true stop,
+        simp only [byteTest, openS14, show decide (i ≥ q.size.toUInt64) = true from decide_eq_true stop,
           ↓reduceIte]
         rfl
     intro n ge
     obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le ge
     dsimp only
-    rw [Nat.add_comm, «$block_Interner::spells_20$fuel»]
+    rw [Nat.add_comm, «$block_Interner::spells_14$fuel»]
     simp only [show decide (i ≥ q.size.toUInt64) = true from decide_eq_true stop, ↓reduceIte]
     rfl
   have lt : i.toNat < q.size := by
@@ -145,12 +145,12 @@ theorem byte_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
   let y := q[i.toNat]'lt
   let wide := fun (b : UInt8) => UInt32.ofInt (Int.ofNat b.toNat)
   have step (n : Nat) :
-      («$block_Interner::spells_20$fuel» (n+6) t i q.size.toUInt64 a q self : Option Bool) =
-      «$block_Interner::spells_29$fuel» n t i q.size.toUInt64 a (wide x) q self (wide y) := by
-    simp only [«$block_Interner::spells_20$fuel», show decide (i ≥ q.size.toUInt64) = false from
-      decide_eq_false stop, Bool.false_eq_true, ↓reduceIte, «$block_Interner::spells_23$fuel»,
-      «$block_Interner::spells_24$fuel», left, «$block_Interner::spells_27$fuel»,
-      «$block_Interner::spells_26$fuel», right, «$block_Interner::spells_30$fuel»]
+      («$block_Interner::spells_14$fuel» (n+6) t i q.size.toUInt64 a q self : Option Bool) =
+      «$block_Interner::spells_23$fuel» n t i q.size.toUInt64 a (wide x) q self (wide y) := by
+    simp only [«$block_Interner::spells_14$fuel», show decide (i ≥ q.size.toUInt64) = false from
+      decide_eq_false stop, Bool.false_eq_true, ↓reduceIte, «$block_Interner::spells_17$fuel»,
+      «$block_Interner::spells_18$fuel», left, «$block_Interner::spells_21$fuel»,
+      «$block_Interner::spells_20$fuel», right, «$block_Interner::spells_24$fuel»]
     rfl
   have byte : t[a.toNat+i.toNat]? = q[i.toNat]? ↔ x = y := by
     rw [← pos, left, right, Option.some.injEq]
@@ -160,7 +160,7 @@ theorem byte_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
     · intro n ge
       obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ n = m + 9 from ⟨n-9, by omega, by omega⟩
       dsimp only
-      rw [step (m+3), «$block_Interner::spells_29$fuel»]
+      rw [step (m+3), «$block_Interner::spells_23$fuel»]
       simp only [same, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
       exact tail m lower
     · intro n ge
@@ -168,7 +168,7 @@ theorem byte_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
       | zero => omega
       | succ n =>
         have eq : t[(a+i).toNat]? = q[i.toNat]? := by rw [pos]; exact byte.mpr same
-        simp only [byteTest, openS20,
+        simp only [byteTest, openS14,
           show decide (i ≥ q.size.toUInt64) = false from decide_eq_false stop,
           Bool.false_eq_true, ↓reduceIte, eq, right, bne_self_eq_false]
         exact cont n (by omega)
@@ -190,7 +190,7 @@ theorem byte_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
     · intro n ge
       obtain ⟨m, rfl⟩ := show ∃ m, n = m + 10 from ⟨n-10, by omega⟩
       dsimp only
-      rw [step (m+4), «$block_Interner::spells_29$fuel»]
+      rw [step (m+4), «$block_Interner::spells_23$fuel»]
       simp only [show (wide x != wide y) = true from by simp [ne], ↓reduceIte]
       rfl
     · intro n ge
@@ -200,7 +200,7 @@ theorem byte_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
         have different : (UInt32.ofInt (Int.ofNat x.toNat) != UInt32.ofInt (Int.ofNat y.toNat)) = true :=
           show (wide x != wide y) = true by simp [ne]
         unfold x y at different
-        simp only [byteTest, openS20,
+        simp only [byteTest, openS14,
           show decide (i ≥ q.size.toUInt64) = false from decide_eq_false stop,
           Bool.false_eq_true, ↓reduceIte, left, right, different]
         rfl
@@ -208,6 +208,9 @@ theorem byte_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
 termination_by q.size - i.toNat
 decreasing_by omega
 
+
+private theorem unwrap_some {α : Type} (x fallback : α) :
+    «Option::unwrap_or» (some x) fallback = x := rfl
 
 theorem word_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : UInt64)
     (limit : a.toNat + q.size ≤ t.size) (top : t.size < 2^64)
@@ -237,28 +240,25 @@ theorem word_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
   have lt := mt UInt64.lt_iff_toNat_lt.mpr stop
   have offset : (a+i).toNat = a.toNat + i.toNat := by
     rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
-  have left : (a+i).toNat + 8 ≤ t.size := by omega
   have right : i.toNat + 8 ≤ q.size := by omega
   let x := word t (a.toNat + i.toNat)
   let y := word q i.toNat
   have step (n : Nat) :
-      («$block_Interner::spells_4$fuel» (n+6) t i q.size.toUInt64 a q self : Option Bool) =
-      «$block_Interner::spells_13$fuel» n t i q.size.toUInt64 a x q self y := by
+      («$block_Interner::spells_4$fuel» (n+2) t i q.size.toUInt64 a q self : Option Bool) =
+      «$block_Interner::spells_8$fuel» n t i q.size.toUInt64 a q self := by
     simp only [«$block_Interner::spells_4$fuel», show decide (i + 8 > q.size.toUInt64) = false from
-      decide_eq_false stop, Bool.false_eq_true, ↓reduceIte, «$block_Interner::spells_7$fuel»,
-      «$block_Interner::spells_8$fuel», decide_eq_true left, «$block_Interner::spells_11$fuel»,
-      «$block_Interner::spells_10$fuel», decide_eq_true right, «$block_Interner::spells_14$fuel»]
-    rw [offset]
-    rfl
+      decide_eq_false stop, Bool.false_eq_true, ↓reduceIte, «$block_Interner::spells_7$fuel»]
   by_cases same : x = y
   · obtain ⟨b, ⟨bound, tail⟩, ⟨d, cont⟩, exactMatch⟩ :=
       word_suffix init self t q a (i+8) limit top small (by omega)
-    refine ⟨b, ⟨bound + 9, ?_⟩, ⟨d+1, ?_⟩, exactMatch.trans ?_⟩
+    refine ⟨b, ⟨bound + 5, ?_⟩, ⟨d+1, ?_⟩, exactMatch.trans ?_⟩
     · intro n ge
-      obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ n = m + 9 from ⟨n-9, by omega, by omega⟩
+      obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ n = m + 5 from ⟨n-5, by omega, by omega⟩
       dsimp only
-      rw [step (m+3), «$block_Interner::spells_13$fuel»]
-      simp only [same, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      rw [step (m+3), «$block_Interner::spells_8$fuel»]
+      unfold x y word at same
+      simp only [decide_eq_true (show a.toNat + i.toNat + 8 ≤ t.size by omega),
+        decide_eq_true right, unwrap_some, offset, same, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
       exact tail m lower
     · intro n ge
       cases n with
@@ -270,7 +270,7 @@ theorem word_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
         simp only [wordTest, openS4,
           show decide (i + 8 > q.size.toUInt64) = false from decide_eq_false stop,
           Bool.false_eq_true, ↓reduceIte, decide_eq_true (show a.toNat + i.toNat + 8 ≤ t.size by omega),
-          decide_eq_true right, offset, fact]
+          decide_eq_true right, offset, unwrap_some, fact]
         exact cont n (by omega)
     · rw [inc]
       constructor
@@ -282,7 +282,7 @@ theorem word_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
           exact byte
       · exact fun h j lower upper => h j (by omega) upper
   · obtain ⟨ok, ⟨bound, tail⟩, ⟨d, cont⟩, exactMatch⟩ := byte_suffix init self t q a i limit top
-    refine ⟨ok, ⟨bound + 9, ?_⟩, ⟨d+1, ?_⟩, exactMatch⟩
+    refine ⟨ok, ⟨bound + 5, ?_⟩, ⟨d+1, ?_⟩, exactMatch⟩
     case refine_2 =>
       intro n ge
       cases n with
@@ -294,13 +294,16 @@ theorem word_suffix (init : Base) (self : Interner) (t q : Array UInt8) (a i : U
         simp only [wordTest, openS4,
           show decide (i + 8 > q.size.toUInt64) = false from decide_eq_false stop,
           Bool.false_eq_true, ↓reduceIte, decide_eq_true (show a.toNat + i.toNat + 8 ≤ t.size by omega),
-          decide_eq_true right, offset, fact]
+          decide_eq_true right, offset, unwrap_some, fact]
         exact cont n (by omega)
     intro n ge
-    obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ n = m + 9 from ⟨n-9, by omega, by omega⟩
+    obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ n = m + 5 from ⟨n-5, by omega, by omega⟩
     dsimp only
-    rw [step (m+3), «$block_Interner::spells_13$fuel»]
-    simp only [show (x != y) = true from by simp [same], ↓reduceIte]
+    rw [step (m+3), «$block_Interner::spells_8$fuel»]
+    have ne : (x != y) = true := by simp [same]
+    unfold x y word at ne
+    simp only [decide_eq_true (show a.toNat + i.toNat + 8 ≤ t.size by omega),
+        decide_eq_true right, unwrap_some, offset, ne, ↓reduceIte]
     exact tail m lower
 termination_by q.size - i.toNat
 decreasing_by omega
@@ -325,7 +328,7 @@ theorem spells_exact (init : Base) (self : Interner) (q : Array UInt8) (i : UInt
   have read : «Interner::range» self i = (a, b) := by
     have pos : (i + 1).toNat = i.toNat + 1 := by
       rw [UInt64.toNat_add, show (1 : UInt64).toNat = 1 by rfl, Nat.mod_eq_of_lt inc]
-    simp [«Interner::range», Id.run, pure, start, pos, stop, -UInt64.toNat_add]
+    simp [«Interner::range», Id.run, pure, start, pos, stop, unwrap_some, -UInt64.toNat_add]
   have target : Spelled self q i.toNat ↔
       b.toNat = a.toNat + q.size ∧ MatchFrom self.text.toUTF8.data q a.toNat 0 := by
     simp [Spelled, start, stop]

@@ -524,7 +524,7 @@ theorem fresh_path (seed : EditLoop) (growth : Ssa → Unit × Ssa) (s : Ssa)
   exact ⟨rfl,rfl⟩
 
 theorem resized_path (seed : EditLoop) (growth : Ssa → Unit × Ssa) (s t : Ssa)
-    (more : needsGrowth s) (var val block : UInt32) (n : Nat)
+    (more : needsGrowth s) (copy : Rehashed s t) (var val block : UInt32) (n : Nat)
     (changed : growth s = ((),t)) (fuel : «Ssa::grow$fuel» (m := Option) (n+1) s = some ((),t)) :
     let k := key var block
     let size := capacity t
@@ -535,7 +535,7 @@ theorem resized_path (seed : EditLoop) (growth : Ssa → Unit × Ssa) (s t : Ssa
   unfold needsGrowth capacity percent loadPercent at more
   simp only [openU,«Ssa::def_var$fuel»,«$block_Ssa::def_var_0$fuel»,
     «$block_Ssa::def_var_1$fuel»,«$block_Ssa::def_var_3$fuel»,decide_eq_true more,
-    changed,fuel,Option.bind_eq_bind,Option.bind_some]
+    changed,fuel,← copy.kept,Option.bind_eq_bind,Option.bind_some]
   exact ⟨rfl,rfl⟩
 
 theorem define_exact (seeds : TableSeeds) (s t : Ssa) (prior : Prepared s t)
@@ -545,7 +545,7 @@ theorem define_exact (seeds : TableSeeds) (s t : Ssa) (prior : Prepared s t)
     Stable (fun k => defineAt seeds k s var val block)
       (fun k => «Ssa::def_var$fuel» k s var val block) ((),install t (key var block) target val) := by
   obtain ⟨q,run⟩ := edit_exact seeds.edit t (key var block) (capacity t) target val _ _ found
-  rcases prior.route with ⟨small,rfl⟩ | ⟨more,_⟩
+  rcases prior.route with ⟨small,rfl⟩ | ⟨more,copy⟩
   · refine ⟨q+4,?_⟩
     intro k h
     obtain ⟨m,rfl⟩ : ∃ m, k = m+4 := ⟨k-4,by omega⟩
@@ -555,7 +555,7 @@ theorem define_exact (seeds : TableSeeds) (s t : Ssa) (prior : Prepared s t)
     refine ⟨max p q+4,?_⟩
     intro k h
     obtain ⟨m,rfl⟩ : ∃ m, k = m+4 := ⟨k-4,by omega⟩
-    obtain ⟨a,b⟩ := resized_path (editAt seeds.edit (m+4)) (growAt seeds.grow (m+4)) s t more var val block m
+    obtain ⟨a,b⟩ := resized_path (editAt seeds.edit (m+4)) (growAt seeds.grow (m+4)) s t more copy var val block m
       (resize (m+4) (by omega)).1 (resize (m+1) (by omega)).2
     exact ⟨a.trans (run (m+4) (by omega)).1,b.trans (run m (by omega)).2⟩
 
@@ -571,6 +571,16 @@ structure Defined (s out : Ssa) (var block val : UInt32) : Prop where
     valueAt out (key x y) = valueAt s (key x y)
   placed : ∃ t slot, Prepared s t ∧ find t (key var block) = some slot ∧ slot.toNat < t.keys.size ∧
     out = install t (key var block) slot val
+
+theorem Defined.frame {s out : Ssa} {var block val : UInt32} (stored : Defined s out var block val) :
+    { s with keys := out.keys, defs := out.defs, used := out.used } = out := by
+  obtain ⟨t,p,prior,_,_,rfl⟩ := stored.placed
+  rcases prior.route with ⟨_,rfl⟩ | ⟨_,copy⟩
+  · unfold install
+    split <;> rfl
+  · rw [copy.kept]
+    unfold install
+    split <;> rfl
 
 theorem define_read (seeds : TableSeeds) (s : Ssa) (good : ReadyTable s)
     (var val block : UInt32) (present : block ≠ invalid) :

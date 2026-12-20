@@ -17,25 +17,28 @@ structure Calls where
 abbrev wide : UInt64 := 1
 abbrev narrow : UInt64 := 2
 
+def rawResult {α : Type} (b : SessionBuilder) (out : α × SessionBuilder) : α × SessionBuilder :=
+  (out.1, { b with raw := out.2.raw })
+
 def pack (c : Calls) (b : SessionBuilder) (kind : UInt64) (v : Value) : Binding :=
-  if kind == wide then c.cast b ty_i64 v
+  if kind == wide then rawResult b (c.cast b ty_i64 v)
   else if kind == narrow then
-    let bits := c.cast b ty_i32 v
-    c.extend bits.2 ty_i64 bits.1
+    let bits := rawResult b (c.cast b ty_i32 v)
+    rawResult bits.2 (c.extend bits.2 ty_i64 bits.1)
   else (v,b)
 
 def finish (c : Calls) (b : SessionBuilder) (dead : Bool) : Placement :=
   if dead then
-    let next := c.fresh b
+    let next := rawResult b (c.fresh b)
     (next.1, (switch_to_block next.2 next.1).2)
   else (block_of_word 0, b)
 
 def emit (c : Calls) (b : SessionBuilder) (ctx : Value) (off : Int32) (status : Int64)
     (kind : UInt64) (v : Value) (dead : Bool) : Placement :=
   let word := pack c b kind v
-  let stored := c.store word.2 mem_trusted word.1 ctx off
-  let code := c.lit stored.2 ty_i64 status
-  finish c (c.ret code.2 code.1).2 dead
+  let stored := rawResult word.2 (c.store word.2 mem_trusted word.1 ctx off)
+  let code := rawResult stored.2 (c.lit stored.2 ty_i64 status)
+  finish c (rawResult code.2 (c.ret code.2 code.1)).2 dead
 
 theorem order (c : Calls) (b : SessionBuilder) (ctx : Value) (off : Int32) (status : Int64)
     (kind : UInt64) (v : Value) (dead : Bool) :
@@ -47,8 +50,9 @@ theorem order (c : Calls) (b : SessionBuilder) (ctx : Value) (off : Int32) (stat
 
 theorem violation (c : Calls) (b : SessionBuilder) (block : Block) (code : Int64) :
     openv c.lit c.ret b block code =
-      let status := c.lit (switch_to_block b block).2 ty_i64 code
-      c.ret status.2 status.1 := by
+      let next := (switch_to_block b block).2
+      let status := rawResult next (c.lit next ty_i64 code)
+      rawResult status.2 (c.ret status.2 status.1) := by
   rfl
 
 -- Only calls actually visited by this invocation require fuel. In particular
@@ -74,6 +78,60 @@ def Trace (k : Nat) (b : SessionBuilder) (ctx : Value) (off : Int32) (status : I
     «ins_return1$fuel» k code.2 code.1 = some returned ∧
     Finished k returned.2 dead out
 
+private theorem ins_bitcast_frame (k : Nat) (b : SessionBuilder) (t : Ty) (v : Value) (out : Binding)
+    (run : «ins_bitcast$fuel» k b t v = some out) :
+    { b with raw := out.2.raw } = out.2 := by
+  cases k <;> simp only [«ins_bitcast$fuel», Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  · cases run
+  obtain ⟨r, _, rfl⟩ := run
+  rfl
+
+private theorem ins_uextend_frame (k : Nat) (b : SessionBuilder) (t : Ty) (v : Value) (out : Binding)
+    (run : «ins_uextend$fuel» k b t v = some out) :
+    { b with raw := out.2.raw } = out.2 := by
+  cases k <;> simp only [«ins_uextend$fuel», Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  · cases run
+  obtain ⟨r, _, rfl⟩ := run
+  rfl
+
+theorem ins_iconst_frame (k : Nat) (b : SessionBuilder) (t : Ty) (x : Int64) (out : Binding)
+    (run : «ins_iconst$fuel» k b t x = some out) :
+    { b with raw := out.2.raw } = out.2 := by
+  cases k <;> simp only [«ins_iconst$fuel», Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  · cases run
+  obtain ⟨r, _, rfl⟩ := run
+  rfl
+
+private theorem ins_store_frame (k : Nat) (b : SessionBuilder) (flags : UInt32) (x y : Value) (off : Int32) (out : Sink)
+    (run : «ins_store$fuel» k b flags x y off = some out) :
+    { b with raw := out.2.raw } = out.2 := by
+  cases k <;> simp only [«ins_store$fuel», Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  · cases run
+  obtain ⟨r, _, rfl⟩ := run
+  rfl
+
+private theorem ins_return1_frame (k : Nat) (b : SessionBuilder) (v : Value) (out : Sink)
+    (run : «ins_return1$fuel» k b v = some out) :
+    { b with raw := out.2.raw } = out.2 := by
+  cases k <;> simp only [«ins_return1$fuel», Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  · cases run
+  obtain ⟨r, _, rfl⟩ := run
+  rfl
+
+private theorem create_block_frame (k : Nat) (b : SessionBuilder) (out : Placement)
+    (run : «create_block$fuel» k b = some out) :
+    { b with raw := out.2.raw } = out.2 := by
+  cases k <;> simp only [«create_block$fuel», Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  · cases run
+  obtain ⟨r, _, rfl⟩ := run
+  rfl
+
 theorem trace_iff (k : Nat) (b : SessionBuilder) (ctx : Value) (off : Int32) (status : Int64)
     (kind : UInt64) (v : Value) (dead : Bool) (out : Placement) :
     «emit_session_exit$fuel» (k+1) b ctx off status kind v dead = some out ↔
@@ -81,9 +139,11 @@ theorem trace_iff (k : Nat) (b : SessionBuilder) (ctx : Value) (off : Int32) (st
   rw [«emit_session_exit$fuel»]
   unfold Trace Packed Finished wide narrow
   cases dead <;> by_cases wh : (kind == 1) = true <;> by_cases nh : (kind == 2) = true <;>
-    simp only [wh, nh, ↓reduceIte, Bool.false_eq_true, Option.bind_eq_bind, Option.bind_eq_some_iff,
+    simp only [switch_to_block, «$block_switch_to_block_0», Id.run, wh, nh, ↓reduceIte, Bool.false_eq_true, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.pure_def, Option.some.injEq, exists_eq_left', and_assoc, ← exists_and_left, ← exists_and_right]
-  all_goals grind
+  all_goals try simp only [pure]
+  all_goals grind [→ ins_bitcast_frame, → ins_uextend_frame, → ins_iconst_frame,
+    → ins_store_frame, → ins_return1_frame, → create_block_frame]
 
 abbrev bitcastOp : UInt32 := 4
 abbrev unsignedOp : UInt32 := 1
@@ -153,7 +213,8 @@ theorem violation_path (k : Nat) (b : SessionBuilder) (block : Block) (code : In
       «ins_return1$fuel» k status.2 status.1 = some out := by
   rw [«emit_session_violation$fuel»]
   simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq]
-  grind
+  simp only [switch_to_block, «$block_switch_to_block_0», Id.run, pure]
+  grind [→ ins_iconst_frame, → ins_return1_frame]
 
 theorem block_path (k : Nat) (b : SessionBuilder) :
     «create_block$fuel» (m := Option) (k+1) b =
@@ -270,9 +331,10 @@ def noResults (push : Push) (build : Many) (check : Valid)
     (b : Builder) (d : InstData) (args : Array UInt32) : UInt32 × Builder :=
   if !«Builder::ok» b then (invalid,b) else
   let valid := check b args
-  if !valid.1 then (invalid,valid.2) else
-  let added := push valid.2.f args
-  build { valid.2 with f := added.2 } (attach d args added.1) #[]
+  let next := { b with f := valid.2.f, error := valid.2.error }
+  if !valid.1 then (invalid,next) else
+  let added := push next.f args
+  build { next with f := { next.f with args := added.2.args } } (attach d args added.1) #[]
 
 theorem arguments (push : Push) (build : Many) (check : Valid)
     (b : Builder) (d : InstData) (args : Array UInt32) :
@@ -294,7 +356,7 @@ theorem accepted (b next : Builder) (d : InstData) (args : Array UInt32)
     (check : «Builder::valid_all$fuel» (k+checkDepth) b args = some (true,next)) :
     «Builder::none$fuel» (m := Option) (k+noneDepth) b d args =
       (do let added ← «Func::push_args$fuel» k next.f args
-          «Builder::build$fuel» k { next with f := added.2 } (attach d args added.1) #[]) := by
+          «Builder::build$fuel» k { b with f := { next.f with args := added.2.args }, error := next.error } (attach d args added.1) #[]) := by
   change «Builder::valid_all$fuel» k.succ.succ.succ b args = some (true,next) at check
   simp only [Nat.add_succ,Nat.add_zero,«Builder::none$fuel»,«$block_Builder::none_0$fuel»,
     ready,Bool.not_true,Bool.false_eq_true,↓reduceIte,«$block_Builder::none_2$fuel»,

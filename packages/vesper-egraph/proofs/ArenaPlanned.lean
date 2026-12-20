@@ -116,6 +116,8 @@ theorem kept_value {b c : SessionBuilder} (saved : KeptWords b c) (env : UInt32 
 structure Inputs (s : Seeds) (b last : SessionBuilder) (x y : Value) (opt : Bool) : Prop where
   kept : KeptWords b last
   steps : ∃ (fst snd : Var) (mid result after : SessionBuilder),
+    mid.helpers = b.helpers ∧ result.helpers = b.helpers ∧
+    after.helpers = b.helpers ∧ last.helpers = b.helpers ∧
     Stable (tempAt s.tables b x) (fun n => «temp$fuel» n b x) (fst,mid) ∧
     Stable (tempAt s.tables mid y) (fun n => «temp$fuel» n mid y) (snd,result) ∧
     Stable (fun n => operandAt s n result fst wordKind opt)
@@ -141,13 +143,13 @@ theorem inputs_ready (s : Seeds) (b : SessionBuilder) (free : Space b)
     omega
   have lx : Live b.raw x.id := ⟨left.valid,by rw [show «Func::value_type» b.raw.f x.id = scalar64 from left.ty]; decide⟩
   have ly : Live b.raw y.id := ⟨right.valid,by rw [show «Func::value_type» b.raw.f y.id = scalar64 from right.ty]; decide⟩
-  obtain ⟨fst,snd,mid,result,_,_,_,pos,ctx,f,a,e,lhs,rhs⟩ :=
+  obtain ⟨fst,snd,mid,result,_,_,_,pos,ctx,f,midCtx,a,e,lhs,rhs⟩ :=
     local_declarations s.tables b cap.ready cap.writable free.idle free.stack small free.slots free.room x y lx ly
   have preserved : KeptWords b result :=
     ⟨by rw [f]; exact Kept.self _,pos,by rw [f],by rw [f],lhs.ready,lhs.writable,ctx⟩
   have first := kept_after result lhs.ready lhs.writable
   have second := kept_after (afterUse result) first.ready first.writable
-  exact ⟨_,preserved.trans (first.trans second),fst,snd,mid,result,afterUse result,a,e,
+  exact ⟨_,preserved.trans (first.trans second),fst,snd,mid,result,afterUse result,midCtx,ctx,ctx,ctx,a,e,
     operand_word s result fst x lhs opt,
     operand_word s (afterUse result) snd y (still_local result _ _ rhs) opt⟩
 
@@ -157,12 +159,19 @@ def combine (b : SessionBuilder) (out : UInt32 × Builder) : Value × SessionBui
 def rawBinary (s : Seeds) (n : Nat) (b : SessionBuilder) (op : WordOp) (x y : Value) :=
   combine b (binaryAt s.emit n b.raw op.source x.id y.id)
 
+def commitRaw (b out : SessionBuilder) : SessionBuilder := { b with raw := out.raw }
+
+theorem commit_helpers (b out : SessionBuilder) (same : out.helpers = b.helpers) :
+    { b with raw := out.raw } = out := by
+  rw [← same]
+
+
 def plannedInputs (s : Seeds) (n : Nat) (b : SessionBuilder) (x y : Value) (opt : Bool) :=
   let (fst,mid) := tempAt s.tables b x n
-  let (snd,result) := tempAt s.tables mid y n
-  let (lhs,after) := operandAt s n result fst wordKind opt
-  let (rhs,last) := operandAt s n after snd wordKind opt
-  (last,lhs,rhs)
+  let (snd,result) := tempAt s.tables (commitRaw b mid) y n
+  let (lhs,after) := operandAt s n (commitRaw b result) fst wordKind opt
+  let (rhs,last) := operandAt s n (commitRaw b after) snd wordKind opt
+  (commitRaw b last,lhs,rhs)
 
 theorem binary_path (s : Seeds) (n : Nat) (b : SessionBuilder) (op : WordOp) (x y : Value) (opt : Bool) :
     planAt s n b binaryPlan (request op) wordKind opt x y =
@@ -193,22 +202,22 @@ theorem comparison_path (s : Seeds) (n : Nat) (b : SessionBuilder) (op : GuardOp
 noncomputable def reportedInputs (b : SessionBuilder) (x y : Value) (opt : Bool) (n : Nat) :
     Option (SessionBuilder × Value × Value) := do
   let (fst,mid) ← «temp$fuel» n b x
-  let (snd,result) ← «temp$fuel» n mid y
-  let (lhs,after) ← «operand$fuel» n result fst wordKind opt
-  let (rhs,last) ← «operand$fuel» n after snd wordKind opt
-  pure (last,lhs,rhs)
+  let (snd,result) ← «temp$fuel» n (commitRaw b mid) y
+  let (lhs,after) ← «operand$fuel» n (commitRaw b result) fst wordKind opt
+  let (rhs,last) ← «operand$fuel» n (commitRaw b after) snd wordKind opt
+  pure (commitRaw b last,lhs,rhs)
 
 theorem inputs_exact {s : Seeds} {b last : SessionBuilder} {x y : Value} {opt : Bool}
     (live : Inputs s b last x y opt) :
     Stable (fun k => plannedInputs s k b x y opt) (reportedInputs b x y opt) (last,x,y) := by
-  obtain ⟨fst,snd,mid,result,after,⟨p,a⟩,⟨q,c⟩,⟨u,e⟩,⟨v,f⟩⟩ := live.steps
+  obtain ⟨fst,snd,mid,result,after,hmid,hresult,hafter,hlast,⟨p,a⟩,⟨q,c⟩,⟨u,e⟩,⟨v,f⟩⟩ := live.steps
   refine ⟨max p (max q (max u v)),?_⟩
   intro k h
   obtain ⟨a1,a2⟩ := a k (by omega)
   obtain ⟨c1,c2⟩ := c k (by omega)
   obtain ⟨e1,e2⟩ := e k (by omega)
   obtain ⟨f1,f2⟩ := f k (by omega)
-  simp only [plannedInputs,reportedInputs,a1,a2,c1,c2,e1,e2,f1,f2,Option.bind_eq_bind,Option.bind_some]
+  simp only [plannedInputs,reportedInputs,commitRaw,a1,a2,c1,c2,e1,e2,f1,f2,commit_helpers b mid hmid,commit_helpers b result hresult,commit_helpers b after hafter,commit_helpers b last hlast,Option.bind_eq_bind,Option.bind_some]
   exact ⟨trivial,rfl⟩
 
 noncomputable def binaryTail (n : Nat) (op : WordOp) (opt : Bool) (last : SessionBuilder) (x y : Value) :
@@ -219,18 +228,18 @@ noncomputable def binaryTail (n : Nat) (op : WordOp) (opt : Bool) (last : Sessio
 noncomputable def compareTail (n : Nat) (op : GuardOp) (opt : Bool) (last : SessionBuilder) (x y : Value) :
     Option (Value × SessionBuilder) := do
   let (cmp,mid) ← «ins_icmp$fuel» n last (cc_of op.tag) x y
-  let (bit,post) ← «ins_uextend$fuel» n mid ty_i64 cmp
-  let (value,b) ← «coerce$fuel» n post bit wordKind opt
-  «$block_planned_12$fuel» n b value
+  let (bit,post) ← «ins_uextend$fuel» n (commitRaw last mid) ty_i64 cmp
+  let (value,b) ← «coerce$fuel» n (commitRaw last post) bit wordKind opt
+  «$block_planned_12$fuel» n (commitRaw last b) value
 
 noncomputable def afterInputs (n : Nat) (b : SessionBuilder) (x y : Value) (opt : Bool)
     (finish : SessionBuilder → Value → Value → Option (Value × SessionBuilder)) :
     Option (Value × SessionBuilder) := do
   let (fst,mid) ← «temp$fuel» n b x
-  let (snd,result) ← «temp$fuel» n mid y
-  let (lhs,after) ← «operand$fuel» n result fst wordKind opt
-  let (rhs,last) ← «operand$fuel» n after snd wordKind opt
-  finish last lhs rhs
+  let (snd,result) ← «temp$fuel» n (commitRaw b mid) y
+  let (lhs,after) ← «operand$fuel» n (commitRaw b result) fst wordKind opt
+  let (rhs,last) ← «operand$fuel» n (commitRaw b after) snd wordKind opt
+  finish (commitRaw b last) lhs rhs
 
 theorem reported_binary (n : Nat) (b : SessionBuilder) (op : WordOp) (x y : Value) (opt : Bool) :
     «planned$fuel» (n+7) b binaryPlan (request op) wordKind opt x y =
@@ -305,7 +314,7 @@ theorem compare_done (n : Nat) (op : GuardOp) (b : SessionBuilder) (x y : Value)
     compareTail (n+5) op opt b x y = some (combine b out) := by
   have cc : cc_of op.tag = op.code := by cases op <;> rfl
   have extend : «Builder::convert$fuel» (n+3) cmp.2 1 ty_i64.code cmp.1 = some out := extended
-  simp only [compareTail,«ins_icmp$fuel»,cc,compared,Option.bind_eq_bind,Option.bind_some,
+  simp only [compareTail,commitRaw,«ins_icmp$fuel»,cc,compared,Option.bind_eq_bind,Option.bind_some,
     «ins_uextend$fuel»,«ins_convert$fuel»,Option.pure_def,extend]
   rfl
 

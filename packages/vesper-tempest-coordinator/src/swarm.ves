@@ -1,0 +1,963 @@
+// The live swarm: the Vesper twin of crates/vesper-tempest/src/swarm.rs.
+// It starts one replica process per node, relays the encoded Chorus frames
+// between them over loopback TCP in an order and at logical times of its own
+// choosing, crashes and restarts replicas mid-write and checks the observed
+// history with Elle and the Raft invariants with the Chorus checker.
+use @vesper/chorus::simnet::{sm_next, sm_range};
+use @vesper/chorus::wire::{
+    CheckerCore,
+    RaftEntry,
+    checker_core_checks,
+    checker_core_committed,
+    checker_core_leader_elected,
+    checker_core_logs_changed_arena,
+    checker_core_new,
+    checker_core_violated,
+    quorum_size,
+};
+use self::json::{
+    Snapshot,
+    acknowledge,
+    append,
+    apply,
+    begin_read,
+    campaign,
+    elect,
+    finish_read,
+    inspect,
+    prepare,
+    propose,
+    vote,
+};
+use self::observe::{Observation, Plan, consistent, majority_ring, plan, wire_event};
+use self::os::{SwarmError, error, push_number};
+use self::worker::{
+    Startup,
+    Worker,
+    call_bool,
+    call_bytes,
+    call_prepared,
+    call_snapshot,
+    call_u64,
+    call_u64s,
+    call_vote,
+    cut,
+    release,
+    start,
+    stop,
+    stopped,
+};
+
+// Replica counts the swarm accepts.
+const MIN_NODES: u32 = 3;
+const MID_NODES: u32 = 5;
+const MAX_NODES: u32 = 7;
+const MAX_APPENDS_PER_PHASE: u64 = 3;
+// Consecutive seeds sweep all byte positions in the fault window.
+pub const MAX_PREFIX_BYTES: u64 = 64;
+const ROUND_NS: u64 = 50000;
+const SECOND_CRASH_DELAY_NS: u64 = 1000000;
+// `QuorumRule::Majority` of the Chorus quorum sizes.
+const QUORUM_MAJORITY: u64 = 0;
+// Reads of the leader in every epoch: the one inside the epoch before
+// its fault, the one across a concurrent append and the one after failover.
+const LEADER_READS_PER_EPOCH: u64 = 3;
+
+// What happened to one crashed replica.
+pub struct Recovery {
+    pub node: u32,
+    pub torn_bytes: u32,
+    pub reused_wal: bool,
+    pub cut_ns: u64,
+    pub reopened_ns: u64,
+    pub recovered_prefix: ChunkSeq[u64],
+}
+
+pub struct Epoch {
+    pub previous_leader: u32,
+    pub new_leader: u32,
+    pub recoveries: ChunkSeq[Recovery],
+    pub quorum_lost: bool,
+    pub elected_ns: u64,
+    pub quiesced_ns: u64,
+    pub committed_len: u64,
+}
+
+// What a run observed. The times and the seeded choices do not depend on
+// process ids, scheduling, temporary paths or ephemeral ports.
+pub struct Report {
+    pub seed: u64,
+    pub nodes: u32,
+    pub epochs: ChunkSeq[Epoch],
+    pub blocked_rpcs: u64,
+    pub checks: u64,
+    pub committed: ChunkSeq[u64],
+    pub final_reads: ChunkSeq[ChunkSeq[u64]],
+    // Tempest invoke and outcome records in time order, paired by op index.
+    pub wire_history: ChunkSeq[u8],
+}
+
+// One isolation and WAL cut. Tempest schedules relative to the start of
+// the fault cycle. Two staggered cycles can be active at the same time.
+struct Cycle {
+    plan: Plan,
+    links: ChunkSeq[bool],
+}
+
+// A replica that was cut: what it held, and how it will start again.
+affine struct Outage {
+    before: Snapshot,
+    startup: Startup,
+}
+
+struct Swarm {
+    exe: ChunkSeq[u8],
+    environment: ChunkSeq[u8],
+    root: ChunkSeq[u8],
+    workers: ChunkSeq[Worker],
+    checker: CheckerCore,
+    ops: ChunkSeq[Observation],
+    values: ChunkSeq[u64],
+    rng: u64,
+    now: u64,
+    term: u64,
+    nodes: u32,
+    client_base: u32,
+    blocked: u64,
+    links: ChunkSeq[bool],
+    has_links: bool,
+    committed: ChunkSeq[u64],
+}
+
+fn ensure(condition: bool, in message: Str) -> Result[bool, SwarmError] {
+    if !condition {
+        return Result::Err(error(in message));
+    }
+    Result::Ok(true)
+}
+
+fn valid_nodes(nodes: u32) -> bool {
+    nodes == MIN_NODES || nodes == MID_NODES || nodes == MAX_NODES
+}
+
+// Whether `a` starts with all of `b`.
+fn starts_with(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    if b.len() > a.len() {
+        return false;
+    }
+    for i in 0..b.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_values(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    a.len() == b.len() && starts_with(in a, in b)
+}
+
+fn copy_values(in values: Slice[u64]) -> ChunkSeq[u64] {
+    let mut copy = ChunkSeq::new[u64]();
+    copy.extend(in values);
+    copy
+}
+
+fn voted_alike(a: Option[u32], b: Option[u32]) -> bool {
+    match (a, b) {
+        (Option::None, Option::None) => true,
+        (Option::Some(x), Option::Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn node(in s: Swarm, id: u32) -> Worker {
+    s.workers.try_get(widen_u64(id)).unwrap_or(stopped(id))
+}
+
+fn set_node(inout workers: ChunkSeq[Worker], w: Worker) {
+    let _ = workers.try_set(widen_u64(w.id), w);
+}
+
+fn node_dir(in s: Swarm, id: u32) -> ChunkSeq[u8] {
+    let mut dir = ChunkSeq::new[u8]();
+    dir.extend(in s.root.as_slice());
+    dir.push(PATH_SEPARATOR);
+    push_number(inout dir, widen_u64(id));
+    dir
+}
+
+const PATH_SEPARATOR: u8 = 47;
+
+// `now` moved by `offset` nanoseconds, or `None` when the clock overflows.
+fn add_signed(now: u64, offset: i64) -> Option[u64] {
+    if offset >= 0 {
+        let sum = now +% wrapping_u64(offset);
+        if sum < now {
+            return Option::None;
+        }
+        return Option::Some(sum);
+    }
+    let back = 0 -% wrapping_u64(offset);
+    if back > now {
+        return Option::None;
+    }
+    Option::Some(now -% back)
+}
+
+// Whether the link from `src` to `dst` delivers; a blocked one is counted.
+fn deliver(
+    inout blocked: u64,
+    in links: Slice[bool],
+    has_links: bool,
+    nodes: u32,
+    src: u32,
+    dst: u32,
+) -> bool {
+    let mut allowed = true;
+    if has_links {
+        allowed = links.try_get(widen_u64(src) *% widen_u64(nodes) +% widen_u64(dst))
+            .unwrap_or(false);
+    }
+    if !allowed {
+        blocked = blocked +% 1;
+    }
+    allowed
+}
+
+// ---------------------------------------------------------------------------
+// The history of the clients.
+
+fn history_append(
+    inout ops: ChunkSeq[Observation],
+    process: u32,
+    invoke: u64,
+    finish: u64,
+    value: u64,
+) {
+    ops.push(Observation {
+        process,
+        invoke,
+        finish,
+        read: false,
+        interrupted_at: 0,
+        value_or_start: value,
+        count: 0,
+    });
+}
+
+fn history_read(
+    inout ops: ChunkSeq[Observation],
+    inout stored: ChunkSeq[u64],
+    process: u32,
+    invoke: u64,
+    finish: u64,
+    in values: Slice[u64],
+) {
+    ops.push(Observation {
+        process,
+        invoke,
+        finish,
+        read: true,
+        interrupted_at: 0,
+        value_or_start: stored.len(),
+        count: values.len(),
+    });
+    stored.extend(in values);
+}
+
+// One invoke or outcome record of an operation, as sorted into time order.
+copy struct Event {
+    time: u64,
+    index: u64,
+    outcome: bool,
+}
+
+// Whether `a` sorts after `b`: by time, then operation, then invoke first.
+fn after(a: Event, b: Event) -> bool {
+    if a.time != b.time {
+        return a.time > b.time;
+    }
+    if a.index != b.index {
+        return a.index > b.index;
+    }
+    a.outcome && !b.outcome
+}
+
+fn wire_history(in s: Swarm) -> ChunkSeq[u8] {
+    let mut events = ChunkSeq::new[Event]();
+    for index in 0..s.ops.len() {
+        let op = s.ops.try_get(index).unwrap_or(empty_observation());
+        // The client stopped at the crash. Only Elle sees the longer
+        // interval ending when the new leader observed the append.
+        let outcome = if op.interrupted_at == 0 {
+            op.finish
+        } else {
+            op.interrupted_at
+        };
+        events.push(Event { time: op.invoke, index, outcome: false });
+        events.push(Event { time: outcome, index, outcome: true });
+    }
+    // Insertion sort: the records of one run are few.
+    for i in 1..events.len() {
+        let mut at = i;
+        while at > 0 {
+            let before = events.try_get(at -% 1)
+                .unwrap_or(Event { time: 0, index: 0, outcome: false });
+            let here = events.try_get(at).unwrap_or(Event { time: 0, index: 0, outcome: false });
+            if !after(before, here) {
+                break;
+            }
+            let _ = events.try_set(at -% 1, here);
+            let _ = events.try_set(at, before);
+            at = at -% 1;
+        }
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..events.len() {
+        let event = events.try_get(i).unwrap_or(Event { time: 0, index: 0, outcome: false });
+        let op = s.ops.try_get(event.index).unwrap_or(empty_observation());
+        wire_event(in op, event.index, event.outcome, inout bytes);
+    }
+    bytes
+}
+
+fn empty_observation() -> Observation {
+    Observation {
+        process: 0,
+        invoke: 0,
+        finish: 0,
+        read: false,
+        interrupted_at: 0,
+        value_or_start: 0,
+        count: 0,
+    }
+}
+
+fn verify(in s: Swarm) -> Result[bool, SwarmError] {
+    ensure(consistent(in s.ops.as_slice(), in s.values.as_slice()), in "Elle rejected the history")
+}
+
+// Stable sort of the operations by invocation time.
+fn sort_ops(inout ops: ChunkSeq[Observation]) {
+    for i in 1..ops.len() {
+        let mut at = i;
+        while at > 0 {
+            let before = ops.try_get(at -% 1).unwrap_or(empty_observation());
+            let here = ops.try_get(at).unwrap_or(empty_observation());
+            if before.invoke <= here.invoke {
+                break;
+            }
+            let _ = ops.try_set(at -% 1, here);
+            let _ = ops.try_set(at, before);
+            at = at -% 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Faults.
+
+fn cycle(nodes: u32, victim: u32, seed: u64, base: u64) -> Result[Cycle, SwarmError] {
+    let mut links = ChunkSeq::new[bool]();
+    let tear = wrapping_u32(1 +% (seed % MAX_PREFIX_BYTES));
+    let mut chosen = plan(nodes, victim, tear, inout links);
+    ensure(
+        links.len() == widen_u64(nodes) *% widen_u64(nodes)
+            && chosen.victim == victim
+            && chosen.torn == tear
+            && chosen.start < chosen.heal
+            && chosen.heal < chosen.quiesced,
+        in "invalid Tempest plan",
+    )?;
+    chosen.start = chosen.start +% base;
+    chosen.heal = chosen.heal +% base;
+    chosen.quiesced = chosen.quiesced +% base;
+    Result::Ok(Cycle { plan: chosen, links })
+}
+
+fn no_cycle() -> Cycle {
+    Cycle {
+        plan: Plan { start: 0, heal: 0, quiesced: 0, offset: 0, victim: 0, torn: 0 },
+        links: ChunkSeq::new[bool](),
+    }
+}
+
+fn no_snapshot() -> Snapshot {
+    Snapshot {
+        term: 0,
+        voted_for: Option::None,
+        log_terms: ChunkSeq::new[u64](),
+        log_cmds: ChunkSeq::new[u64](),
+        committed: 0,
+        values: ChunkSeq::new[u64](),
+    }
+}
+
+fn no_outage() -> Outage {
+    Outage { before: no_snapshot(), startup: Startup::Fresh }
+}
+
+// ---------------------------------------------------------------------------
+// The protocol.
+
+fn do_elect(inout s: Swarm, candidate: u32, offset: i64) -> Result[bool, SwarmError]
+    eff [Ffi[TempestOs]] {
+    s.term = s.term +% 1;
+    let term = s.term;
+    let frame = call_bytes(node(in s, candidate), in campaign(term))?;
+    let mut votes: u64 = 1;
+    for peer in 0..s.nodes {
+        if peer != candidate
+            && deliver(
+                inout s.blocked,
+                in s.links.as_slice(),
+                s.has_links,
+                s.nodes,
+                candidate,
+                peer,
+            )
+        {
+            let reply = call_vote(node(in s, peer), in vote(in frame.as_slice()))?;
+            if deliver(
+                inout s.blocked,
+                in s.links.as_slice(),
+                s.has_links,
+                s.nodes,
+                peer,
+                candidate,
+            ) {
+                ensure(reply.term == term, in "unexpected vote term")?;
+                if reply.granted {
+                    votes = votes +% 1;
+                }
+            }
+        }
+    }
+    let now = match add_signed(s.now, offset) {
+        Option::Some(now) => now,
+        Option::None => return Result::Err(error(in "local clock overflow")),
+    };
+    let won = call_bool(node(in s, candidate), in elect(votes, now))?;
+    if won {
+        let at = s.now;
+        let _ = checker_core_leader_elected(inout s.checker, at, term, widen_u64(candidate));
+    }
+    Result::Ok(won)
+}
+
+// Relay the encoded frames unchanged. Only the leader interprets ACKs
+// and advances its match indices and commit index.
+fn round(inout s: Swarm, leader: u32) -> Result[u64, SwarmError] eff [Ffi[TempestOs]] {
+    s.now = s.now +% ROUND_NS;
+    let now = s.now;
+    let mut committed: u64 = 0;
+    for peer in 0..s.nodes {
+        if peer == leader
+            || !deliver(inout s.blocked, in s.links.as_slice(), s.has_links, s.nodes, leader, peer)
+        {
+            continue;
+        }
+        let prepared = call_prepared(node(in s, leader), in prepare(peer))?;
+        let frame = call_bytes(node(in s, peer), in append(in prepared.batch.as_slice()))?;
+        if deliver(inout s.blocked, in s.links.as_slice(), s.has_links, s.nodes, peer, leader) {
+            committed = call_u64(
+                node(in s, leader),
+                in acknowledge(peer, prepared.last, now, in frame.as_slice()),
+            )?;
+        }
+    }
+    Result::Ok(committed)
+}
+
+fn replicate(inout s: Swarm, leader: u32, value: u64) -> Result[bool, SwarmError]
+    eff [Ffi[TempestOs]] {
+    let index = call_u64(node(in s, leader), in propose(value))?;
+    ensure(index == s.committed.len() +% 1, in "unexpected proposal index")?;
+    let reached = round(inout s, leader)?;
+    ensure(reached == index, in "proposal did not reach a majority")?;
+    s.committed.push(value);
+    Result::Ok(true)
+}
+
+fn write(inout s: Swarm, leader: u32, value: u64) -> Result[bool, SwarmError] eff [Ffi[TempestOs]] {
+    let invoke = s.now;
+    replicate(inout s, leader, value)?;
+    let applied = call_u64(node(in s, leader), in apply())?;
+    ensure(applied == s.committed.len(), in "leader acknowledged before application")?;
+    let process = s.client_base +% leader;
+    let finished = s.now;
+    history_append(inout s.ops, process, invoke, finished, value);
+    s.now = finished +% 1;
+    Result::Ok(true)
+}
+
+fn read(inout s: Swarm, id: u32) -> Result[ChunkSeq[u64], SwarmError] eff [Ffi[TempestOs]] {
+    let snapshot = call_snapshot(node(in s, id), in inspect())?;
+    let process = s.client_base +% id;
+    let invoke = s.now;
+    history_read(
+        inout s.ops,
+        inout s.values,
+        process,
+        invoke,
+        invoke +% 1,
+        in snapshot.values.as_slice(),
+    );
+    s.now = invoke +% ROUND_NS;
+    Result::Ok(snapshot.values)
+}
+
+// Hold a real serializable Quarry transaction across another client's
+// quorum append. Both scans must return the same pre-append prefix.
+fn read_across_write(
+    inout s: Swarm,
+    leader: u32,
+    reader: u32,
+    value: u64,
+) -> Result[bool, SwarmError] eff [Ffi[TempestOs]] {
+    let invoke = s.now;
+    let first = call_u64s(node(in s, leader), in begin_read())?;
+    ensure(
+        same_values(in first.as_slice(), in s.committed.as_slice()),
+        in "stale initial snapshot",
+    )?;
+    s.now = s.now +% 1;
+    write(inout s, leader, value)?;
+    let second = call_u64s(node(in s, leader), in finish_read())?;
+    ensure(
+        same_values(in second.as_slice(), in first.as_slice()),
+        in "snapshot changed across concurrent append",
+    )?;
+    let process = s.client_base +% reader;
+    let finished = s.now;
+    history_read(inout s.ops, inout s.values, process, invoke, finished, in second.as_slice());
+    s.now = finished +% 1;
+    Result::Ok(true)
+}
+
+// Keep the checker across elections and restarts. Its committed prefix
+// includes entries for which the client never received a response.
+fn inspect_all(inout s: Swarm) -> Result[bool, SwarmError] eff [Ffi[TempestOs]] {
+    // One arena of every log, with where each log starts and how long it is.
+    let mut arena = ChunkSeq::new[RaftEntry]();
+    let mut offsets = ChunkSeq::new[u64]();
+    let mut lengths = ChunkSeq::new[u64]();
+    let mut converged = true;
+    for id in 0..s.nodes {
+        let snapshot = call_snapshot(node(in s, id), in inspect())?;
+        let log_len = snapshot.log_cmds.len();
+        ensure(
+            snapshot.values.len() <= snapshot.committed && snapshot.committed <= log_len,
+            in "invalid commit or applied index on a node",
+        )?;
+        ensure(
+            starts_with(in s.committed.as_slice(), in snapshot.values.as_slice())
+                && same_prefix(
+                    in snapshot.log_cmds.as_slice(),
+                    in s.committed.as_slice(),
+                    snapshot.committed,
+                ),
+            in "unexpected committed log or rows on a node",
+        )?;
+        let first = arena.len();
+        for i in 0..log_len {
+            arena.push(RaftEntry {
+                term: snapshot.log_terms.try_get(i).unwrap_or(0),
+                cmd: snapshot.log_cmds.try_get(i).unwrap_or(0),
+            });
+        }
+        offsets.push(first);
+        lengths.push(log_len);
+        let last = arena.len();
+        let at = s.now;
+        checker_core_committed(
+            inout s.checker,
+            at,
+            widen_u64(id),
+            in arena[first..last],
+            snapshot.committed,
+        );
+        converged = converged
+            && same_values(in snapshot.values.as_slice(), in s.committed.as_slice())
+            && log_len == s.committed.len();
+    }
+    for i in 0..widen_u64(s.nodes) {
+        checker_core_logs_changed_arena(
+            inout s.checker,
+            s.now,
+            i,
+            in arena.as_slice(),
+            in offsets.as_slice(),
+            in lengths.as_slice(),
+        );
+    }
+    ensure(!checker_core_violated(in s.checker), in "Chorus violation")?;
+    Result::Ok(converged)
+}
+
+// Whether the first `count` commands of `log` are the first `count`
+// entries of `committed`.
+fn same_prefix(in log: Slice[u64], in committed: Slice[u64], count: u64) -> bool {
+    if count > log.len() || count > committed.len() {
+        return false;
+    }
+    for i in 0..count {
+        if log.try_get(i).unwrap_or(0) != committed.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn settle(inout s: Swarm, leader: u32, deadline: u64) -> Result[bool, SwarmError]
+    eff [Ffi[TempestOs]] {
+    loop {
+        ensure(s.now +% ROUND_NS <= deadline, in "no convergence by the deadline")?;
+        round(inout s, leader)?;
+        for id in 0..s.nodes {
+            call_u64(node(in s, id), in apply())?;
+        }
+        if inspect_all(inout s)? {
+            return Result::Ok(true);
+        }
+    }
+}
+
+// Isolate the victim, check that it cannot win, and cut its WAL write
+// while it applies the one entry it has not applied.
+fn cut_victim(inout s: Swarm, in fault: Cycle) -> Result[Outage, SwarmError] eff [Ffi[TempestOs]] {
+    let chosen = fault.plan;
+    ensure(s.now <= chosen.start, in "missed fault deadline")?;
+    s.now = chosen.start;
+    // A link must be permitted by every active partition.
+    if s.has_links {
+        for i in 0..s.links.len() {
+            let allowed = s.links.try_get(i).unwrap_or(false)
+                && fault.links.try_get(i).unwrap_or(false);
+            let _ = s.links.try_set(i, allowed);
+        }
+    } else {
+        s.links = copy_bools(in fault.links.as_slice());
+        s.has_links = true;
+    }
+    let won = do_elect(inout s, chosen.victim, chosen.offset)?;
+    ensure(!won, in "isolated node elected")?;
+    let snapshot = call_snapshot(node(in s, chosen.victim), in inspect())?;
+    ensure(
+        snapshot.committed == s.committed.len()
+            && snapshot.values.len() +% 1 == snapshot.committed
+            && starts_with(in s.committed.as_slice(), in snapshot.values.as_slice())
+            && same_values(in snapshot.log_cmds.as_slice(), in s.committed.as_slice()),
+        in "expected exactly one pending application on the victim",
+    )?;
+    let mut victim = node(in s, chosen.victim);
+    let cut_result = cut(inout victim, chosen.torn);
+    set_node(inout s.workers, victim);
+    let startup = cut_result?;
+    Result::Ok(Outage { before: snapshot, startup })
+}
+
+fn copy_bools(in values: Slice[bool]) -> ChunkSeq[bool] {
+    let mut copy = ChunkSeq::new[bool]();
+    copy.extend(in values);
+    copy
+}
+
+fn reopen(inout s: Swarm, in fault: Cycle, sink outage: Outage) -> Result[Recovery, SwarmError]
+    eff [Ffi[TempestOs]] {
+    let Outage { before, startup } = outage;
+    let chosen = fault.plan;
+    ensure(s.now <= chosen.heal, in "missed recovery deadline")?;
+    s.now = chosen.heal;
+    let id = chosen.victim;
+    let dir = node_dir(in s, id);
+    let fresh = start(
+        in s.exe.as_slice(),
+        in dir.as_slice(),
+        in s.environment.as_slice(),
+        id,
+        s.nodes,
+        startup,
+    )?;
+    set_node(inout s.workers, fresh);
+    // Inspect before any catch-up traffic could conceal a lost term,
+    // vote, log entry or already-acknowledged Quarry transaction.
+    let after = call_snapshot(node(in s, id), in inspect())?;
+    ensure(
+        after.term == before.term
+            && voted_alike(after.voted_for, before.voted_for)
+            && same_values(in after.log_terms.as_slice(), in before.log_terms.as_slice())
+            && same_values(in after.log_cmds.as_slice(), in before.log_cmds.as_slice())
+            && same_values(in after.values.as_slice(), in before.values.as_slice())
+            && after.committed == after.values.len(),
+        in "wrong state on cold restart of a node",
+    )?;
+    Result::Ok(Recovery {
+        node: id,
+        torn_bytes: chosen.torn,
+        reused_wal: startup == Startup::Overwrite,
+        cut_ns: chosen.start,
+        reopened_ns: s.now,
+        recovered_prefix: after.values,
+    })
+}
+
+fn random_value(inout rng: u64) -> u64 {
+    sm_next(inout rng)
+}
+
+fn random_range(inout rng: u64, low: u64, high: u64) -> u64 {
+    sm_range(inout rng, low, high)
+}
+
+fn is_follower(follower: Option[u32], id: u32) -> bool {
+    match follower {
+        Option::Some(f) => f == id,
+        Option::None => false,
+    }
+}
+
+// One failover: elect the leader, write, crash it mid-write (and, in the
+// overlapping epoch, a follower too), fail over, recover the crashed
+// replicas and settle. Returns what happened.
+fn epoch(inout s: Swarm, leader: u32, follower: Option[u32], seed: u64) -> Result[Epoch, SwarmError]
+    eff [Ffi[TempestOs]] {
+    let primary = cycle(s.nodes, leader, seed, s.now)?;
+    let mut secondary = no_cycle();
+    let mut has_secondary = false;
+    match follower {
+        Option::Some(id) => {
+            secondary = cycle(s.nodes, id, seed +% 1, s.now +% SECOND_CRASH_DELAY_NS)?;
+            has_secondary = true;
+        },
+        Option::None => {},
+    }
+    let mut eligible = ChunkSeq::new[u32]();
+    for id in 0..s.nodes {
+        if id != leader && !is_follower(follower, id) {
+            eligible.push(id);
+        }
+    }
+    let pick = random_range(inout s.rng, 0, eligible.len() -% 1);
+    let replacement = eligible.try_get(pick).unwrap_or(0);
+
+    // In a directional majority ring grants cannot get back. Probe
+    // this again after recovery, without resetting votes or terms.
+    let mut ring = ChunkSeq::new[bool]();
+    majority_ring(s.nodes, inout ring);
+    ensure(ring.len() == primary.links.len(), in "missing majority ring")?;
+    s.links = ring;
+    s.has_links = true;
+    let ring_won = do_elect(inout s, leader, 0)?;
+    ensure(!ring_won, in "one-way votes elected a leader")?;
+    s.has_links = false;
+    let first_won = do_elect(inout s, leader, 0)?;
+    ensure(first_won, in "initial election failed")?;
+    let appends = random_range(inout s.rng, 1, MAX_APPENDS_PER_PHASE);
+    for _ in 0..appends {
+        let value = random_value(inout s.rng);
+        write(inout s, leader, value)?;
+    }
+    let across = random_value(inout s.rng);
+    read_across_write(inout s, leader, replacement, across)?;
+    settle(inout s, leader, primary.plan.start)?;
+    let leader_read = read(inout s, leader)?;
+    ensure(
+        same_values(in leader_read.as_slice(), in s.committed.as_slice()),
+        in "inconsistent leader read",
+    )?;
+
+    let pending = random_value(inout s.rng);
+    let invoked = s.now;
+    replicate(inout s, leader, pending)?;
+    // Advertise the new commit index before interrupting a follower's
+    // application of the same entry in the overlapping schedule.
+    if has_secondary {
+        round(inout s, leader)?;
+    }
+    inspect_all(inout s)?;
+    let primary_state = cut_victim(inout s, in primary)?;
+    let interrupted = s.ops.len();
+    let process = s.client_base +% leader;
+    let cut_at = s.now;
+    history_append(inout s.ops, process, invoked, cut_at, pending);
+    let mut interrupted_op = s.ops.try_get(interrupted).unwrap_or(empty_observation());
+    interrupted_op.interrupted_at = cut_at;
+    let _ = s.ops.try_set(interrupted, interrupted_op);
+    let mut second_state = no_outage();
+    if has_secondary {
+        second_state = cut_victim(inout s, in secondary)?;
+    }
+
+    let mut down: u32 = 1;
+    if has_secondary {
+        down = 2;
+    }
+    let quorum_lost = s.nodes -% down
+        < wrapping_u32(quorum_size(QUORUM_MAJORITY, widen_u64(s.nodes)));
+    let mut recoveries = ChunkSeq::new[Recovery]();
+    if quorum_lost {
+        let minority_won = do_elect(inout s, replacement, 0)?;
+        ensure(!minority_won, in "minority elected a leader")?;
+        // The first restart restores a majority. Keep the second
+        // process down and its links blocked through failover.
+        recoveries.push(reopen(inout s, in primary, sink primary_state)?);
+        if has_secondary {
+            s.links = copy_bools(in secondary.links.as_slice());
+            s.has_links = true;
+        } else {
+            s.has_links = false;
+        }
+    }
+    let survivors_won = do_elect(inout s, replacement, 0)?;
+    ensure(survivors_won, in "surviving majority failed to elect")?;
+    let elected_ns = s.now;
+    let failover_appends = random_range(inout s.rng, 1, MAX_APPENDS_PER_PHASE);
+    for _ in 0..failover_appends {
+        let value = random_value(inout s.rng);
+        write(inout s, replacement, value)?;
+    }
+    let observed = read(inout s, replacement)?;
+    ensure(
+        same_values(in observed.as_slice(), in s.committed.as_slice()),
+        in "lost a quorum write after failover",
+    )?;
+    // Resolve only after a different client observes the value. The
+    // wire history keeps the indeterminate response and retires its client.
+    let mut resolved = s.ops.try_get(interrupted).unwrap_or(empty_observation());
+    resolved.finish = s.now;
+    let _ = s.ops.try_set(interrupted, resolved);
+    if !quorum_lost {
+        recoveries.push(reopen(inout s, in primary, sink primary_state)?);
+    }
+    let mut quiesced_ns = primary.plan.quiesced;
+    if has_secondary {
+        recoveries.push(reopen(inout s, in secondary, sink second_state)?);
+        quiesced_ns = secondary.plan.quiesced;
+    }
+    s.has_links = false;
+    settle(inout s, replacement, quiesced_ns)?;
+    s.now = quiesced_ns;
+    s.client_base = s.client_base +% s.nodes;
+    sort_ops(inout s.ops);
+    verify(in s)?;
+    Result::Ok(Epoch {
+        previous_leader: leader,
+        new_leader: replacement,
+        recoveries,
+        quorum_lost,
+        elected_ns,
+        quiesced_ns,
+        committed_len: s.committed.len(),
+    })
+}
+
+// The leader reads per epoch, for callers that compare a history with its
+// report.
+pub fn leader_reads_per_epoch() -> u64 {
+    LEADER_READS_PER_EPOCH
+}
+
+// Release every replica that is still running.
+fn release_all(in s: Swarm) eff [Ffi[TempestOs]] {
+    for i in 0..s.workers.len() {
+        release(s.workers.try_get(i).unwrap_or(stopped(0)));
+    }
+}
+
+// Run three recovery epochs over the same durable stores, with fresh
+// client identities each time. The middle epoch also crashes the node
+// recovered in the first, while the new leader is down. `exe` runs as the
+// replicas and `root` is a new directory for their stores.
+pub fn run(
+    in exe: Slice[u8],
+    in root: Slice[u8],
+    in environment: Slice[u8],
+    nodes: u32,
+    seed: u64,
+) -> Result[Report, SwarmError] eff [Ffi[TempestOs]] {
+    ensure(valid_nodes(nodes), in "expected 3, 5 or 7 nodes")?;
+    let mut s = Swarm {
+        exe: ChunkSeq::new[u8](),
+        environment: ChunkSeq::new[u8](),
+        root: ChunkSeq::new[u8](),
+        workers: ChunkSeq::new[Worker](),
+        checker: checker_core_new(),
+        ops: ChunkSeq::new[Observation](),
+        values: ChunkSeq::new[u64](),
+        rng: seed,
+        now: 0,
+        term: 0,
+        nodes,
+        client_base: 0,
+        blocked: 0,
+        links: ChunkSeq::new[bool](),
+        has_links: false,
+        committed: ChunkSeq::new[u64](),
+    };
+    s.exe.extend(in exe);
+    s.environment.extend(in environment);
+    s.root.extend(in root);
+    let initial = wrapping_u32(random_range(inout s.rng, 0, widen_u64(nodes -% 1)));
+    let result = drive(inout s, initial, seed);
+    release_all(in s);
+    result
+}
+
+fn drive(inout s: Swarm, initial: u32, seed: u64) -> Result[Report, SwarmError]
+    eff [Ffi[TempestOs]] {
+    for id in 0..s.nodes {
+        let dir = node_dir(in s, id);
+        let w = start(
+            in s.exe.as_slice(),
+            in dir.as_slice(),
+            in s.environment.as_slice(),
+            id,
+            s.nodes,
+            Startup::Fresh,
+        )?;
+        s.workers.push(w);
+    }
+    let first = epoch(inout s, initial, Option::None, seed)?;
+    let overlap = epoch(inout s, first.new_leader, Option::Some(initial), seed +% 1)?;
+    let last_seed = random_value(inout s.rng);
+    let last = epoch(inout s, overlap.new_leader, Option::None, last_seed)?;
+    let mut final_reads = ChunkSeq::new[ChunkSeq[u64]]();
+    for id in 0..s.nodes {
+        final_reads.push(read(inout s, id)?);
+    }
+    verify(in s)?;
+    let history = wire_history(in s);
+    for i in 0..final_reads.len() {
+        match final_reads.try_get(i) {
+            Option::Some(values) => {
+                ensure(
+                    same_values(in values.as_slice(), in s.committed.as_slice()),
+                    in "replicas disagree",
+                )?;
+            },
+            Option::None => {},
+        }
+    }
+    for id in 0..s.nodes {
+        let mut w = node(in s, id);
+        let stopped_ok = stop(inout w);
+        set_node(inout s.workers, w);
+        stopped_ok?;
+    }
+    let mut epochs = ChunkSeq::new[Epoch]();
+    epochs.push(sink first);
+    epochs.push(sink overlap);
+    epochs.push(sink last);
+    Result::Ok(Report {
+        seed,
+        nodes: s.nodes,
+        epochs,
+        blocked_rpcs: s.blocked,
+        checks: checker_core_checks(in s.checker),
+        committed: copy_values(in s.committed.as_slice()),
+        final_reads,
+        wire_history: history,
+    })
+}

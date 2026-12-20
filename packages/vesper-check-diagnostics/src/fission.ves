@@ -176,6 +176,7 @@ struct Proof {
     worker: Option[FnNode],
     resumed: bool,
     next: u32,
+    post_exprs: ChunkSeq[u32],
 }
 
 fn finding(inout p.{invalid, more}: Proof, at: ExprNode, why: GateReason) {
@@ -1619,7 +1620,7 @@ fn resume_value_with_buffers(
 // callable later by the generated step, with all arguments in the cell.
 fn post_batch(
     in a: Ast,
-    inout p.{work.ids, next, ast}: Proof,
+    inout p.{work.ids, next, ast, post_exprs}: Proof,
     f: FnNode,
     in jobs: ChunkSeq[u32],
 ) -> u32 {
@@ -1643,7 +1644,7 @@ fn post_batch(
 
 fn post_batch_with_buffers(
     in a: Ast,
-    inout p.{next, ast}: Proof,
+    inout p.{next, ast, post_exprs}: Proof,
     f: FnNode,
     in jobs: ChunkSeq[u32],
     inout ps: ChunkSeq[u32],
@@ -1657,6 +1658,7 @@ fn post_batch_with_buffers(
     let cell = p.ast.names.intern(in CELL_NAME).id();
     let ptr = fresh(inout p, EX_NAME, cell, none(), none());
     args.push(argument(inout p, TyPass::In, ptr));
+    let first = p.ast.exprs.len();
     for i in 0..jobs.len() {
         let call = expr_at(in p.ast, u32_at(in jobs, i));
         let name = expr_at(in p.ast, call.a);
@@ -1693,6 +1695,9 @@ fn post_batch_with_buffers(
     post.params = p.ast.append_list(in ps.as_slice());
     let stmts = p.ast.append_list(in body.as_slice());
     post.body = fresh(inout p, EX_BLOCK, stmts, result, none());
+    for i in first..p.ast.exprs.len() {
+        p.post_exprs.push(n32(i));
+    }
     let value = helper_call(inout p, post, in args);
     p.ast.stmts
         .alloc(StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value, mutable: false })
@@ -3662,6 +3667,35 @@ fn anchor_tails(in a: Ast) -> Ast {
     t
 }
 
+// Expression types are keyed by source span. Two checkpoints can roll
+// back the same oldest ticket, so their outlined bodies cannot reuse
+// the ticket's cursor. Allocate their spans after all other expressions.
+// Leave the ticket moves at the caller inside its lexical scope.
+fn place_post_bodies(inout p.{ast, invalid, post_exprs}: Proof) {
+    if p.post_exprs.is_empty() {
+        return;
+    }
+    let mut start: u64 = 0;
+    for i in 0..p.ast.exprs.len() {
+        let x = expr_at(in p.ast, n32(i));
+        if widen_u64(x.end) >= start {
+            start = widen_u64(x.end) +% 1;
+        }
+    }
+    for i in 0..p.post_exprs.len() {
+        let id = u32_at(in p.post_exprs, i);
+        let mut x = expr_at(in p.ast, id);
+        if start +% 1 >= widen_u64(none()) {
+            fail(inout p, x, GateReason::FissionChoice);
+            return;
+        }
+        x.start = n32(start);
+        x.end = n32(start +% 1);
+        p.ast.exprs.set(idx_from_raw[ExprNode](id), x);
+        start = start +% widen_u64(FRESH_STRIDE);
+    }
+}
+
 fn elaborate_ast(in a: Ast, after: u64, check_only: bool, native: bool) -> Fission {
     let mut p = Proof {
         work: work_vectors(),
@@ -3677,6 +3711,7 @@ fn elaborate_ast(in a: Ast, after: u64, check_only: bool, native: bool) -> Fissi
         worker: Option::None,
         resumed: false,
         next: n32(after) +% FRESH_STRIDE,
+        post_exprs: ChunkSeq::new[u32](),
     };
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
@@ -3696,6 +3731,10 @@ fn elaborate_ast(in a: Ast, after: u64, check_only: bool, native: bool) -> Fissi
             p.views.truncate(0);
             p.origins.truncate(0);
         }
+    }
+    place_post_bodies(inout p);
+    if let Option::Some(d) = p.invalid {
+        return Fission::FissionRejected(d, p.more);
     }
     discharge(in a, inout p);
     Fission::FissionChecked(p.ast)

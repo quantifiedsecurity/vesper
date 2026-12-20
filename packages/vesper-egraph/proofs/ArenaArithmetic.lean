@@ -26,6 +26,15 @@ theorem one_result (f : Func) (i ty : UInt32) (seed : Results) (k : Nat) :
     «Func::make_results$fuel» (k+7) f i #[ty] = some ((),singleResult f i ty) := by
   exact ⟨rfl,rfl⟩
 
+theorem direct_result (f : Func) (i ty : UInt32) :
+    «Func::make_result» f i ty = ((),singleResult f i ty) := rfl
+
+theorem result_agreement (f : Func) (i ty : UInt32) (seed : Results) (k : Nat) :
+    openR (openR1 (openR1 seed)) f i #[ty] = «Func::make_result» f i ty ∧
+    «Func::make_results$fuel» (k+7) f i #[ty] = some («Func::make_result» f i ty) := by
+  rw [direct_result]
+  exact one_result f i ty seed k
+
 def builtOne (b : Builder) (d : InstData) (ty : UInt32) :=
   let (i,f) := «Func::make_inst» b.f d
   let placed := («Func::append_inst» (singleResult f i ty) i b.position).2
@@ -47,7 +56,7 @@ theorem straight_run (b next : Builder) (d : InstData) (straight : Straight d) (
   unfold tableCat at table
   cases loc : next.srcloc != invalid <;>
     simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
-    simp only [buildOne,actualBuild,openB,enter,Bool.not_true,empty,loc,jump,cond,table,straight.fall]
+    simp (config := { implicitDefEqProofs := false }) only [buildOne,actualBuild,openB,enter,Bool.not_true,make_inst_frame,empty,loc,jump,cond,table,straight.fall]
   all_goals
     simp only [builtOne,invalid,«$block_invalid_0»,Id.run,pure,loc]
     rfl
@@ -65,12 +74,12 @@ theorem straight_report (b next : Builder) (d : InstData) (straight : Straight d
   unfold tableCat at table
   cases loc : next.srcloc != invalid <;>
     simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
-    simp only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,«$block_Builder::build_2$fuel»,
+    simp (config := { implicitDefEqProofs := false }) only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,«$block_Builder::build_2$fuel»,
       «$block_Builder::build_3$fuel»,«$block_Builder::build_5$fuel»,«$block_Builder::build_6$fuel»,
       «$block_Builder::build_7$fuel»,«$block_Builder::build_9$fuel»,«$block_Builder::build_12$fuel»,
       «$block_Builder::build_18$fuel»,«$block_Builder::build_19$fuel»,«$block_Builder::build_13$fuel»,
       «$block_Builder::build_10$fuel»,«$block_Builder::build_35$fuel»,«$block_Builder::build_36$fuel»,
-      enter,Bool.not_true,result,loc,jump,cond,table,straight.fall,Option.bind_eq_bind,Option.bind_some]
+      enter,Bool.not_true,make_inst_frame,result,loc,jump,cond,table,straight.fall,Option.bind_eq_bind,Option.bind_some]
   all_goals
     simp only [builtOne,invalid,«$block_invalid_0»,Id.run,pure,loc]
     rfl
@@ -93,6 +102,10 @@ structure ArithmeticSeeds where
 
 def oneAt (s : ArithmeticSeeds) (k : Nat) :=
   openO (openX (checksAt s.checks k)) (openA (args s.operands k)) (buildOne s.build k)
+    (openH (openF (updateAt s.build.status k)))
+
+theorem packed_frame (f : Func) (vals : I) :
+    { f with args := (packed f vals).2.args } = (packed f vals).2 := rfl
 
 def withArgs (b : Builder) (vals : I) := { b with f := (packed b.f vals).2 }
 
@@ -105,34 +118,37 @@ def builtArgs (b : Builder) (d : InstData) (vals : I) (ty : UInt32) :=
 def oneAnswer (out : UInt32 × Builder) :=
   (if out.1 == invalid then invalid else «Func::result» out.2.f out.1 0,out.2)
 
-theorem single_run (b : Builder) (ready : Ready b) (d : InstData) (ty : UInt32) (vals : I)
-    (s : ArithmeticSeeds) (k : Nat)
+theorem single_run (b next : Builder) (ready : Ready b) (d : InstData) (straight : Straight d)
+    (ty : UInt32) (vals : I) (s : ArithmeticSeeds) (k : Nat)
     (check : openX (checksAt s.checks k) b vals = (true,b))
     (pack : openA (args s.operands k) b.f vals = packed b.f vals)
-    (build : buildOne s.build k (withArgs b vals) (operandRow b d vals) #[ty] = builtArgs b d vals ty) :
-    oneAt s k b d vals ty = oneAnswer (builtArgs b d vals ty) := by
-  have eq : (Array.emptyWithCapacity 0).push ty = #[ty] := rfl
-  simp only [withArgs,operandRow] at build
-  simp only [oneAt,openO,no_error _ ready,check,pack,eq,build,Bool.not_true]
-  cases test : (builtArgs b d vals ty).1 == invalid <;>
-    simp only [oneAnswer,invalid,«$block_invalid_0»,Id.run,pure] at test ⊢ <;>
-    simp only [test] <;> rfl
+    (enter : openH (openF (updateAt s.build.status k)) (withArgs b vals) = (true,next)) :
+    oneAt s k b d vals ty = oneAnswer (builtOne next (operandRow b d vals) ty) := by
+  unfold withArgs at enter
+  cases loc : next.srcloc != invalid <;>
+    simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
+    simp (config := { implicitDefEqProofs := false }) only [oneAt,openO,no_error _ ready,check,pack,packed_frame,straight.fall,
+      enter,Bool.not_true,make_inst_frame,direct_result,loc,Bool.false_eq_true,ite_false,ite_true,
+      oneAnswer,builtOne,operandRow,invalid,«$block_invalid_0»,Id.run,pure] <;>
+    split <;> rfl
 
-theorem single_report (b : Builder) (ready : Ready b) (d : InstData) (ty : UInt32) (vals : I)
-    (k : Nat)
-    (check : «Builder::valid_all$fuel» (k+5) b vals = some (true,b))
-    (pack : «Func::push_args$fuel» (k+2) b.f vals = some (packed b.f vals))
-    (build : «Builder::build$fuel» (k+2) (withArgs b vals) (operandRow b d vals) #[ty] =
-      some (builtArgs b d vals ty)) :
-    «Builder::one$fuel» (k+8) b d vals ty = some (oneAnswer (builtArgs b d vals ty)) := by
-  have eq : (Array.emptyWithCapacity 0).push ty = #[ty] := rfl
-  simp only [withArgs,operandRow] at build
-  simp only [«Builder::one$fuel»,«$block_Builder::one_0$fuel»,«$block_Builder::one_2$fuel»,
-    «$block_Builder::one_3$fuel»,«$block_Builder::one_5$fuel»,«$block_Builder::one_6$fuel»,
-    no_error _ ready,check,pack,eq,build,Bool.not_true,Option.bind_eq_bind,Option.bind_some]
-  cases test : (builtArgs b d vals ty).1 == invalid <;>
-    simp only [oneAnswer,invalid,«$block_invalid_0»,Id.run,pure] at test ⊢ <;>
-    simp only [test] <;> rfl
+theorem single_report (b next : Builder) (ready : Ready b) (d : InstData) (straight : Straight d)
+    (ty : UInt32) (vals : I) (k : Nat)
+    (check : «Builder::valid_all$fuel» (k+11) b vals = some (true,b))
+    (pack : «Func::push_args$fuel» (k+8) b.f vals = some (packed b.f vals))
+    (enter : «Builder::ensure_inserted_block$fuel» (k+7) (withArgs b vals) = some (true,next)) :
+    «Builder::one$fuel» (k+14) b d vals ty = some (oneAnswer (builtOne next (operandRow b d vals) ty)) := by
+  unfold withArgs at enter
+  cases loc : next.srcloc != invalid <;>
+    simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
+    simp (config := { implicitDefEqProofs := false }) only [«Builder::one$fuel»,«$block_Builder::one_0$fuel»,«$block_Builder::one_2$fuel»,
+      «$block_Builder::one_3$fuel»,«$block_Builder::one_5$fuel»,«$block_Builder::one_6$fuel»,
+      «$block_Builder::one_9$fuel»,«$block_Builder::one_12$fuel»,«$block_Builder::one_13$fuel»,
+      «$block_Builder::one_15$fuel»,«$block_Builder::one_16$fuel»,«$block_Builder::one_17$fuel»,
+      «$block_Builder::one_10$fuel»,no_error _ ready,check,pack,packed_frame,straight.fall,
+      enter,Bool.not_true,make_inst_frame,direct_result,loc,Bool.false_eq_true,ite_false,ite_true,
+      Option.bind_eq_bind,Option.bind_some,oneAnswer,builtOne,operandRow,invalid,«$block_invalid_0»,Id.run,pure] <;>
+    split <;> rfl
 
 theorem single_exact (b : Builder) (ok : Writable b) (ready : Ready b)
     (small : b.f.vals.size < 2^64) (d : InstData) (straight : Straight d)
@@ -147,16 +163,36 @@ theorem single_exact (b : Builder) (ok : Writable b) (ready : Ready b)
   rw [argsOK] at check
   obtain ⟨p,pack⟩ := pack_exact s.operands b.f vals bounded
   have writable : Writable (withArgs b vals) := ⟨ok.position,ok.openBlock,ok.fits⟩
+  obtain ⟨r,enter⟩ := ensure_layout _ writable s.build.status
+  refine ⟨max p (max q r) + 14,?_⟩
+  intro k h
+  obtain ⟨m,rfl⟩ : ∃ m, k = m+14 := ⟨k-14,by omega⟩
+  exact ⟨single_run _ _ ready _ straight _ _ s _ (check (m+14) (by omega)).1
+    (pack (m+14) (by omega)).1 (enter (m+14) (by omega)).1,
+    single_report _ _ ready _ straight _ _ m (check (m+11) (by omega)).2
+    (pack (m+8) (by omega)).2 (enter (m+7) (by omega)).2⟩
+
+-- Both paths reach the same instruction, result, layout and builder state.
+theorem single_build_agreement (b : Builder) (ok : Writable b) (ready : Ready b)
+    (small : b.f.vals.size < 2^64) (d : InstData) (straight : Straight d)
+    (ty : UInt32) (vals : I) (bounded : vals.size < 2^64)
+    (good : ∀ v ∈ vals.toList, InRange v b.f.vals.size) (s : ArithmeticSeeds) :
+    ∃ bound, ∀ k ≥ bound,
+      oneAt s k b d vals ty =
+        oneAnswer (buildOne s.build k (withArgs b vals) (operandRow b d vals) #[ty]) ∧
+      «Builder::one$fuel» (m := Option) k b d vals ty =
+        Option.map oneAnswer («Builder::build$fuel» k (withArgs b vals) (operandRow b d vals) #[ty]) := by
+  obtain ⟨p,direct⟩ := single_exact b ok ready small d straight ty vals bounded good s
+  have writable : Writable (withArgs b vals) := ⟨ok.position,ok.openBlock,ok.fits⟩
   have fall : Straight (operandRow b d vals) :=
     ⟨straight.jump,straight.conditional,straight.table,straight.fall⟩
-  obtain ⟨r,build⟩ := straight_build _ writable _ fall ty s.build
-  refine ⟨max p (max q r) + 8,?_⟩
-  intro k h
-  obtain ⟨m,rfl⟩ : ∃ m, k = m+8 := ⟨k-8,by omega⟩
-  exact ⟨single_run _ ready _ _ _ s _ (check (m+8) (by omega)).1
-    (pack (m+8) (by omega)).1 (build (m+8) (by omega)).1,
-    single_report _ ready _ _ _ m (check (m+5) (by omega)).2
-    (pack (m+2) (by omega)).2 (build (m+2) (by omega)).2⟩
+  obtain ⟨q,general⟩ := straight_build _ writable _ fall ty s.build
+  refine ⟨max p q,?_⟩
+  intro k hk
+  obtain ⟨opened,fuel⟩ := general k (by omega)
+  dsimp only at opened fuel
+  rw [opened,fuel]
+  exact direct k (by omega)
 
 def binData (b : Builder) (op x : UInt32) := row binaryCat op («Builder::ty_of» b x)
 

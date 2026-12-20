@@ -185,7 +185,7 @@ structure InstructionTrace (s : Transport) (i : Index) (p : Place) (a : Request)
       ⟨(past (operandPlace pre x y) code arg).args,pre.words.size.toUInt64⟩
   packetRead : let pre := instructionPlace p a post
     Stable (streamAt s i pre a) (streamFuel i pre a)
-      ((2,#[x,y]),packet (operandPlace pre x y).words pre.after code arg wordKind)
+      (2,packet (operandPlace pre x y).words pre.after code arg wordKind,#[x,y])
 
 theorem instruction_trace (s : Transport) (i : Index) (p : Place) (a : Request)
     (key : UInt32) (post x y code arg : UInt64) (ok : RowInputs i p a key x y)

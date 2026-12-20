@@ -9,14 +9,14 @@ structure Growth where
 
 def growth (init : Growth) : Nat → Growth
   | 0 => init
-  | n+1 => ⟨openG1 (growth init n).inner, openG10 (growth init n).outer (growth init n).inner⟩
+  | n+1 => ⟨openG1 (growth init n).inner, openG7 (growth init n).outer (growth init n).inner⟩
 
 def Outer (init : Growth) (n id mask : UInt64) (t u : Interner) : Prop :=
   Settles (fun k => «$block_Interner::grow_1$fuel» k n id mask t) ((), u) ∧
   Settles (fun k => some ((growth init k).outer n id mask t)) ((), u)
 
 def Inner (init : Growth) (n id i mask : UInt64) (t u : Interner) : Prop :=
-  Settles (fun k => «$block_Interner::grow_10$fuel» k n id i mask t) ((), u) ∧
+  Settles (fun k => «$block_Interner::grow_7$fuel» k n id i mask t) ((), u) ∧
   Settles (fun k => some ((growth init k).inner n id i mask t)) ((), u)
 
 def placed (t : Interner) (i id : UInt64) :=
@@ -27,16 +27,16 @@ theorem grow_inner_empty (init : Growth) (n id i mask : UInt64) (t u : Interner)
     (next : Outer init n (id+1) mask (placed t i id) u) :
     Inner init n id i mask t u := by
   obtain ⟨⟨b, tail⟩, ⟨d, cont⟩⟩ := next
-  refine ⟨⟨b+5, ?_⟩, ⟨d+1, ?_⟩⟩
+  refine ⟨⟨b+3, ?_⟩, ⟨d+1, ?_⟩⟩
   · intro k ge
-    obtain ⟨m, lower, rfl⟩ := show ∃ m, b ≤ m ∧ k = m+5 from ⟨k-5, by omega, by omega⟩
-    simp only [«$block_Interner::grow_10$fuel», empty]
+    obtain ⟨m, lower, rfl⟩ := show ∃ m, b ≤ m ∧ k = m+3 from ⟨k-3, by omega, by omega⟩
+    simp only [«$block_Interner::grow_7$fuel», empty]
     exact tail m lower
   · intro k ge
     cases k with
     | zero => omega
     | succ k =>
-      simp only [growth, openG10, empty]
+      simp only [growth, openG7, empty]
       exact cont k (by omega)
 
 theorem grow_inner_busy (init : Growth) (n id i mask : UInt64) (t u : Interner)
@@ -44,17 +44,16 @@ theorem grow_inner_busy (init : Growth) (n id i mask : UInt64) (t u : Interner)
     (next : Inner init n id ((i+1) &&& mask) mask t u) :
     Inner init n id i mask t u := by
   obtain ⟨⟨b, tail⟩, ⟨d, cont⟩⟩ := next
-  refine ⟨⟨b+5, ?_⟩, ⟨d+1, ?_⟩⟩
+  refine ⟨⟨b+3, ?_⟩, ⟨d+1, ?_⟩⟩
   · intro k ge
-    obtain ⟨m, lower, rfl⟩ := show ∃ m, b ≤ m ∧ k = m+5 from ⟨k-5, by omega, by omega⟩
-    simp only [«$block_Interner::grow_10$fuel», get, «$block_Interner::grow_13$fuel»,
-      «$block_Interner::grow_12$fuel», beq_iff_eq, nz, ↓reduceIte]
+    obtain ⟨m, lower, rfl⟩ := show ∃ m, b ≤ m ∧ k = m+3 from ⟨k-3, by omega, by omega⟩
+    simp only [«$block_Interner::grow_7$fuel», get, unwrap_some, beq_iff_eq, nz, ↓reduceIte]
     exact tail m lower
   · intro k ge
     cases k with
     | zero => omega
     | succ k =>
-      simp only [growth, openG10, get, beq_iff_eq, nz, ↓reduceIte]
+      simp only [growth, openG7, get, unwrap_some, beq_iff_eq, nz, ↓reduceIte]
       exact cont k (by omega)
 
 theorem grow_outer_read (init : Growth) (n id mask h : UInt64) (t u : Interner)
@@ -63,9 +62,9 @@ theorem grow_outer_read (init : Growth) (n id mask h : UInt64) (t u : Interner)
     Outer init n id mask t u := by
   obtain ⟨⟨b, tail⟩, ⟨d, cont⟩⟩ := next
   have test : decide (id ≥ n) = false := decide_eq_false (fun ge => Nat.not_le_of_lt (UInt64.lt_iff_toNat_lt.mp pos) (UInt64.le_iff_toNat_le.mp ge))
-  refine ⟨⟨b+5, ?_⟩, ⟨d+1, ?_⟩⟩
+  refine ⟨⟨b+3, ?_⟩, ⟨d+1, ?_⟩⟩
   · intro k ge
-    obtain ⟨m, lower, rfl⟩ := show ∃ m, b ≤ m ∧ k = m+5 from ⟨k-5, by omega, by omega⟩
+    obtain ⟨m, lower, rfl⟩ := show ∃ m, b ≤ m ∧ k = m+3 from ⟨k-3, by omega, by omega⟩
     simp only [«$block_Interner::grow_1$fuel», test, Bool.false_eq_true, ↓reduceIte,
       «$block_Interner::grow_4$fuel», «$block_Interner::grow_5$fuel», get]
     exact tail m lower

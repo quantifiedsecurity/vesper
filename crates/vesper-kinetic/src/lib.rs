@@ -53,6 +53,9 @@ pub mod soft;
 pub mod tile;
 pub mod world;
 
+#[cfg(test)]
+mod k2;
+
 // The Vesper package in vesper/ holds the kernels; build.rs links it and
 // the modules forward to it through the generated binding (port/binding.rs).
 // See "Crates the compiler links" in docs/maintenance/porting-a-crate.md.

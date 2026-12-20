@@ -65,7 +65,9 @@ theorem byte_copy (s : ParkSeeds) (seed : ByteLoop) (body : Body)
     have load := (hp j (by omega)).2
     have save := (hq j (by omega)).2
     simp only [atOff,plainFlags] at read write load save
-    simp only [read,write,load,save,Option.bind_eq_bind,Option.bind_some]
+    have loadedFrame := load_frame load
+    have storedFrame := raw_chain loadedFrame (ins_store_frame _ _ _ _ _ _ _ save)
+    simp only [read,loadedFrame,write,storedFrame,load,save,Option.bind_eq_bind,Option.bind_some]
     exact ⟨(hu (j+copyInner) (by omega)).1,(hu j (by omega)).2⟩
 
 def copyPairs (remaining : Nat) := remaining % copyWidth + remaining / copyWidth
@@ -124,7 +126,9 @@ theorem word_copy (s : ParkSeeds) (tail : ByteLoop) (seed : WordLoop) (body : Bo
     have load := (hp j (by omega)).2
     have save := (hq j (by omega)).2
     simp only [atOff,plainFlags] at read write load save
-    simp only [read,write,load,save,Option.bind_eq_bind,Option.bind_some]
+    have loadedFrame := load_frame load
+    have storedFrame := raw_chain loadedFrame (ins_store_frame _ _ _ _ _ _ _ save)
+    simp only [read,loadedFrame,write,storedFrame,load,save,Option.bind_eq_bind,Option.bind_some]
     exact ⟨(hu (j+copyInner) (by omega)).1,(hu j (by omega)).2⟩
 
 theorem copy_ready (s : ParkSeeds) (tail : ByteLoop) (seed : WordLoop) (body : Body)

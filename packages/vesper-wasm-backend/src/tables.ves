@@ -80,6 +80,16 @@ const TABLE_PREFIX: Str = "$table$";
 const NEGATION_OPERATOR: Str = "-";
 const F32_SIGN_BIT: u64 = 2147483648;
 const F64_SIGN_BIT: u64 = 9223372036854775808;
+// @vesper-std/wasm: the call's argument words (a call's operands start at
+// `op_pos`: the callee, the argument count, then four words an argument), the
+// low 32 bits an address or length keeps, the state cells a library module
+// has, and the refusals of its functions.
+const MEMORY_FIRST_ARGUMENT: u64 = 3;
+const MEMORY_SECOND_ARGUMENT: u64 = 7;
+const MEMORY_THIRD_ARGUMENT: u64 = 11;
+const MEMORY_LOW_WORD: u64 = 4294967295;
+pub const MEMORY_CELL_COUNT: u64 = 4;
+const E_MEMORY_WIDE: u64 = 280;
 
 fn lookup_word(in dests: ChunkSeq[u64], in vals: ChunkSeq[u64], value: u64) -> u64
     eff [Fail[WErr]] {
@@ -492,6 +502,34 @@ impl L {
             || sym_ends_with(in self.ctx.names, callee, in "stage2_heap_reset".as_bytes())
             || sym_ends_with(in self.ctx.names, callee, in "stage2_1heap_1swap".as_bytes())
             || sym_ends_with(in self.ctx.names, callee, in "stage2_heap_swap".as_bytes())
+            || self.is_memory_heap_move(callee)
+    }
+
+    // The functions of @vesper-std/wasm that move the heap, or keep it where
+    // it is when their caller returns a scalar: a function that calls one of
+    // them does not rewind the heap on return (`emit_scalar_return_rewind`),
+    // so what a library export allocated is still there for the host.
+    fn is_memory_heap_move(in self, callee: u32) -> bool {
+        sym_ends_with(in self.ctx.names, callee, in "wasm_memory_reset".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1reset".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_memory_retain".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1retain".as_bytes())
+    }
+
+    // Whether `callee` is one of the functions the wasm backend replaces by
+    // its own code (`try_memory_intrinsic`), so a call to it is no call.
+    pub fn is_memory_intrinsic(in self, callee: u32) -> bool {
+        self.is_memory_heap_move(callee)
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_memory_copy".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1copy".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_memory_address".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1address".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_memory_mark".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1mark".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_memory_cell".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1cell".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_memory_set_cell".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1set_1cell".as_bytes())
     }
 
     pub fn emit_return_rewind(inout self, ret_val: u32) eff [Fail[WErr]] {
@@ -1061,7 +1099,143 @@ impl L {
             self.cur_fn.code.op(OP_END);
             return true;
         }
+        self.try_memory_intrinsic(callee, dest_val, op_pos)
+    }
+
+    // The raw linear-memory functions of @vesper-std/wasm, which a wasm32
+    // module lowers in place of their bodies (a native build keeps the
+    // bodies: address 0, no copy, no state). A view is `address | length <<
+    // view_shift`, so reading its address is an `and`.
+    fn try_memory_intrinsic(inout self, callee: u32, dest_val: u64, op_pos: u64) -> bool
+        eff [Fail[WErr]] {
+        if sym_ends_with(in self.ctx.names, callee, in "wasm_memory_copy".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1copy".as_bytes())
+        {
+            self.refuse_wide_memory(callee);
+            let from = self.value(self.ctx.ir.word(add(op_pos, MEMORY_FIRST_ARGUMENT)));
+            let to = self.value(self.ctx.ir.word(add(op_pos, MEMORY_SECOND_ARGUMENT)));
+            let length = self.value(self.ctx.ir.word(add(op_pos, MEMORY_THIRD_ARGUMENT)));
+            self.cur_fn.code.get(to);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.get(from);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.get(length);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.memory_copy();
+            let unit = self.const_local(0);
+            self.set_value(dest_val, unit);
+            return true;
+        }
+        if sym_ends_with(in self.ctx.names, callee, in "wasm_memory_address".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1address".as_bytes())
+        {
+            self.refuse_wide_memory(callee);
+            let view = self.value(self.ctx.ir.word(add(op_pos, MEMORY_FIRST_ARGUMENT)));
+            let dest = self.dest(dest_val);
+            let mask = self.cur_fn.code.view_addr_mask();
+            self.cur_fn.code.get(view);
+            self.cur_fn.code.u64_const(mask);
+            self.cur_fn.code.op(OP_I64_AND);
+            self.cur_fn.code.set(dest);
+            return true;
+        }
+        if sym_ends_with(in self.ctx.names, callee, in "wasm_memory_retain".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1retain".as_bytes())
+        {
+            let unit = self.const_local(0);
+            self.set_value(dest_val, unit);
+            return true;
+        }
+        if sym_ends_with(in self.ctx.names, callee, in "wasm_memory_mark".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1mark".as_bytes())
+        {
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.global_get(self.heap);
+            self.cur_fn.code.set(dest);
+            return true;
+        }
+        if sym_ends_with(in self.ctx.names, callee, in "wasm_memory_reset".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1reset".as_bytes())
+        {
+            let mark = self.value(self.ctx.ir.word(add(op_pos, MEMORY_FIRST_ARGUMENT)));
+            self.cur_fn.code.get(mark);
+            self.cur_fn.code.i64_const(0);
+            self.cur_fn.code.op(OP_I64_NE);
+            self.cur_fn.code.open(OP_IF);
+            self.cur_fn.code.get(mark);
+            self.cur_fn.code.global_set(self.heap);
+            self.cur_fn.code.op(OP_END);
+            let unit = self.const_local(0);
+            self.set_value(dest_val, unit);
+            return true;
+        }
+        if sym_ends_with(in self.ctx.names, callee, in "wasm_memory_cell".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1cell".as_bytes())
+        {
+            let cell = self.value(self.ctx.ir.word(add(op_pos, MEMORY_FIRST_ARGUMENT)));
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.i64_const(0);
+            self.cur_fn.code.set(dest);
+            self.cell_select(cell, false, dest);
+            return true;
+        }
+        if sym_ends_with(in self.ctx.names, callee, in "wasm_memory_set_cell".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "wasm_1memory_1set_1cell".as_bytes())
+        {
+            let cell = self.value(self.ctx.ir.word(add(op_pos, MEMORY_FIRST_ARGUMENT)));
+            let value = self.value(self.ctx.ir.word(add(op_pos, MEMORY_SECOND_ARGUMENT)));
+            self.cell_select(cell, true, value);
+            let unit = self.const_local(0);
+            self.set_value(dest_val, unit);
+            return true;
+        }
         false
+    }
+
+    // The module's state cells are `MEMORY_CELL_COUNT` globals created at the
+    // first use: `cell` picks one at run time (a ladder of `if`s, as the cells are few).
+    fn cell_select(
+        inout self.{builder.globals, cur_fn.code.bytes, cur_fn.code.count, memory_cells},
+        cell: u32,
+        store: bool,
+        slot: u32,
+    ) {
+        if self.memory_cells == NONE32 {
+            for i in 0..MEMORY_CELL_COUNT {
+                let created = self.builder.global(0);
+                if i == 0 {
+                    self.memory_cells = created;
+                }
+            }
+        }
+        for i in 0..MEMORY_CELL_COUNT {
+            self.cur_fn.code.get(cell);
+            self.cur_fn.code.u64_const(i);
+            self.cur_fn.code.op(OP_I64_EQ);
+            self.cur_fn.code.open(OP_IF);
+            if store {
+                self.cur_fn.code.get(slot);
+                self.cur_fn.code.global_set(self.memory_cells +% wrapping_u32(i));
+            } else {
+                self.cur_fn.code.global_get(self.memory_cells +% wrapping_u32(i));
+                self.cur_fn.code.set(slot);
+            }
+            self.cur_fn.code.op(OP_END);
+        }
+    }
+
+    // A wide heap's views and addresses are not the 32-bit linear-memory
+    // addresses a host sees.
+    fn refuse_wide_memory(in self, callee: u32) eff [Fail[WErr]] {
+        if self.cur_fn.code.is_wide() {
+            Fail::raise(werr_syms(
+                K_UNSUPPORTED,
+                U_OPERATION,
+                E_MEMORY_WIDE,
+                self.cur_fn.inst.base,
+                callee,
+            ));
+        }
     }
 
     pub fn write_index_place(inout self, root: u32, in segs: ChunkSeq[u32], op_sym: u32, pair: u32)
@@ -1167,6 +1341,7 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         prof_site,
         prof_n,
         prof_peak_n,
+        memory_cells,
         prof_log,
         prof_peak,
         abort,
@@ -1279,6 +1454,7 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         prof_site,
         prof_n,
         prof_peak_n,
+        memory_cells,
         prof_log,
         prof_peak,
         abort,

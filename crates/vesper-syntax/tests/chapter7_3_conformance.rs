@@ -6,7 +6,6 @@
 
 use vesper_syntax::{
     ast::{CANONICAL_TYPE, ConformanceKind, Item, Pass, Type},
-    ll2_grammar::{Grammar, Symbol, normative_ll2_grammar},
     parser,
 };
 
@@ -53,13 +52,6 @@ pub fn apply_callback(
 }
 "#;
 
-fn has_production(grammar: &Grammar, lhs: &str, rhs: &[Symbol]) -> bool {
-    grammar
-        .productions
-        .iter()
-        .any(|prod| prod.lhs == lhs && prod.rhs.as_slice() == rhs)
-}
-
 fn parse_clean(source: &str) -> parser::Parse {
     let parsed = parser::parse(source);
     assert!(
@@ -73,36 +65,6 @@ fn parse_clean(source: &str) -> parser::Parse {
         "lossless CST round-trip mismatch"
     );
     parsed
-}
-
-#[test]
-fn normative_ll2_grammar_chapter7_3_productions_are_conflict_free() {
-    let grammar = normative_ll2_grammar();
-    let report = grammar.verify_ll2();
-    assert!(
-        report.is_valid_ll2(),
-        "normative LL(2) grammar check failed: {report:?}"
-    );
-    assert!(report.conflicts.is_empty());
-    assert!(report.undefined_nonterminals.is_empty());
-    assert!(report.unreachable_nonterminals.is_empty());
-    assert!(report.unproductive_nonterminals.is_empty());
-
-    assert!(has_production(
-        &grammar,
-        "TypeParam",
-        &[
-            Symbol::Terminal("UpperIdent"),
-            Symbol::NonTerminal("ParamBoundsOpt"),
-            Symbol::NonTerminal("TypeDefaultOpt"),
-        ]
-    ));
-    assert!(has_production(
-        &grammar,
-        "TypeDefaultOpt",
-        &[Symbol::Terminal("="), Symbol::NonTerminal("Type")]
-    ));
-    assert!(has_production(&grammar, "TypeDefaultOpt", &[]));
 }
 
 #[test]

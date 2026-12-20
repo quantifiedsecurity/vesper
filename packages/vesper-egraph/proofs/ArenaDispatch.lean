@@ -221,7 +221,7 @@ theorem park_returns (s : ParkSeeds) (tail : EffectTail) (r : Request) (b : Sess
   refine ⟨out,returned,fun {_} live => last (first live),p+q+3,?_⟩
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+3 := ⟨k-3,by omega⟩
-  simp only [park_calls,(decode m (by omega)).1,(decode m (by omega)).2]
+  simp only [park_calls,park_fields,(decode m (by omega)).1,(decode m (by omega)).2]
   exact ⟨(dispatch (m+3) (by omega)).1,(dispatch m (by omega)).2⟩
 
 theorem park_ready (s : ParkSeeds) (tail : EffectTail) (r : Request) (b : SessionBuilder)

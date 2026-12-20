@@ -17,7 +17,7 @@ import AppKit
 import Observation
 import SwiftUI
 
-// Codes shared with @vesper/aura (crates/vesper-aura/vesper/src/codes.ves).
+// Codes shared with @vesper/aura (packages/vesper-aura/src/codes.ves).
 enum WidgetKind: UInt64 { case container, text, button, input }
 enum Prop: UInt64 { case text, value, enabled, visible, width }
 enum EventKind: UInt64 { case click, changed, focused }

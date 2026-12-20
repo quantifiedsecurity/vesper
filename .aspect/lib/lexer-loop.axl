@@ -15,7 +15,7 @@ _CAST_TOKENS = [_SATURATING_CAST, "k_cast_wrap", "k_cast_check"]
 _LOWER_TOKENS = _LINE_TOKENS + _CAST_TOKENS
 _LOWER = "lower"
 _IDENTIFIER_TOKENS = _LOWER_TOKENS + [_LOWER]
-_BYTE_TABLE = "const$BYTE_INFO"
+LEXER_BYTE_TABLE = "BYTE_INFO"
 _BYTE_PARAMETER = "byteTable"
 _NARROW_TO_BYTE = "wrapping_u8"
 _CAST_WIDTH = 3
@@ -27,8 +27,22 @@ _DIAG_PUSH_LIMIT = "diag_push_limit"
 _DIAG_CODE = "d.code"
 _LIMIT_KIND = ".limit_kind"
 _INTERN = "intern"
-_MUTATORS = [_INTERN, "intern_new", "slot_insert", "slots_grow"]
-_SYMBOL_FIELDS = ["slots", "slot_shift", "sym_start", "sym_end", "sym_hash"]
+_INTERN_NEW = "intern_new"
+_SLOT_INSERT = "slot_insert"
+_SLOTS_GROW = "slots_grow"
+_PUSH_TOKEN = "push_token"
+_MUTATORS = [_INTERN, _INTERN_NEW, _SLOT_INSERT, _SLOTS_GROW]
+_SLOT_SHIFT_FIELD = "slot_shift"
+_SLOTS_FIELD = "slots"
+_HASH_FIELD = "sym_hash"
+_SYMBOL_FIELDS = [_SLOT_SHIFT_FIELD, _SLOTS_FIELD, "sym_end", _HASH_FIELD, "sym_start"]
+_PROJECTED_WRITES = {
+    _INTERN_NEW: _SYMBOL_FIELDS,
+    _SLOT_INSERT: [_SLOTS_FIELD, _SLOT_SHIFT_FIELD],
+    _SLOTS_GROW: [_SLOT_SHIFT_FIELD, _SLOTS_FIELD, _HASH_FIELD],
+    _PUSH_TOKEN: ["kind", "start"],
+    _DIAG_PUSH: ["at", "code", "end", "start", "text"],
+}
 _MUTABLE = "Inout"
 
 _OP_CONSTANT = "Constant"
@@ -129,6 +143,7 @@ def _effects(functions, block):
     # Include every mutable argument, even for a callee whose result is dead.
     writes = []
     reads = {}
+    projected = {}
     for item in block["instructions"]:
         op, a = _operation(item)
         if op in _PURE_OPS + _NULLARY_OPS + [_OP_EXIT]:
@@ -138,7 +153,9 @@ def _effects(functions, block):
             for part in pattern["kind"].get(_OP_TUPLE, [pattern]):
                 writes.append((_EFFECT_BIND, part["kind"][_OP_BIND]))
         elif op == _OP_READ:
-            _check(not a["projections"], str(a))
+            if a["projections"]:
+                _check(a["pass"] == _MUTABLE and not a["path"], str(a))
+                projected[item["dest"]] = a["projections"]
             reads[item["dest"]] = (_place(a), a["pass"])
         elif op == _OP_WRITE:
             writes.append((_EFFECT_SET, a["place"]))
@@ -158,9 +175,13 @@ def _effects(functions, block):
                 if arg["pass"] == _MUTABLE:
                     place = _place(arg["place"])
                     _check(index == 0 and reads.get(arg["value"]) == (place, _MUTABLE), name)
+                    if op == _OP_CALL:
+                        expected = [[field] for field in _PROJECTED_WRITES.get(name, [])]
+                        _check(projected.pop(arg["value"], []) == expected and params[index]["projections"] == expected, name)
                     writes.append((name, place))
         else:
             fail("Unknown effect " + op)
+    _check(not projected, "unconsumed projected read")
     return writes
 
 def _intern_frame(functions):
@@ -257,7 +278,7 @@ def _subgraph(cfg, entry, sink, named):
 
 def _call(cfg, slots, name, args):
     t = cfg.slots["t"]
-    if name == _BYTE_TABLE:
+    if name == LEXER_BYTE_TABLE:
         _check(not args, name)
         return _BYTE_PARAMETER
     if name in [_LOWER, "tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", _PUNCTUATION, "add", "byte", "byte_of", _PREFIX_WORD, "shl", _INCREMENT]:
@@ -279,7 +300,7 @@ def _call(cfg, slots, name, args):
             return "(reader " + " ".join(args) + ")"
         _check(args == ["b", slots[cfg.slots["at"]], _WORD_BYTES], name)
         return "loaded"
-    if name in ["push_token", _PUSH]:
+    if name in [_PUSH_TOKEN, _PUSH]:
         _check(args[0] == slots[t], name)
         call = "(" + name + " " + " ".join(args) + ")"
         slots[t] = call + ".2"
@@ -398,7 +419,7 @@ def _short_circuit(cfg, slots, test, branch):
         for item in block["instructions"]:
             op, payload = _operation(item)
             if op == _OP_CALL:
-                helpers = _RAW_HELPERS if slots.get(_SYMBOL) else [_BYTE_TABLE]
+                helpers = _RAW_HELPERS if slots.get(_SYMBOL) else [LEXER_BYTE_TABLE]
                 if payload["callee"] not in helpers:
                     return None
             elif op not in [_OP_READ, _OP_CONSTANT, _OP_BINARY, _OP_INDEX, _OP_UNARY]:
@@ -518,7 +539,7 @@ def _compile(cfg, phase, capture_exit = False, tokens = [], constants = None):
                 _check(phase == _WRITE or (phase == _LINE and place == cfg.line_cursor), place)
             if op in [_DIAG_PUSH, _DIAG_PUSH_LIMIT]:
                 _check(place == "d" and phase == _WRITE, place)
-            if op in ["push_token", _PUSH]:
+            if op in [_PUSH_TOKEN, _PUSH]:
                 _check(place == t and phase in [_WRITE, _FINISH], place)
         values = dict(zip(block["params"], incoming))
         for item in block["instructions"]:
@@ -623,7 +644,16 @@ def _controls(functions, program):
         _control(functions, program, width[0], _LITERAL_INT, expected - 1, False)
     _check(len(scan_block) == 1, "read width")
     _control(functions, program, scan_block[0], _LITERAL_INT, int(_WORD_BYTES) - 1, True)
-    tag = [i["op"][_OP_WRITE] for block in functions["slots_grow"]["blocks"] for i in block["instructions"] if _operation(i)[0] == _OP_WRITE and i["op"][_OP_WRITE]["place"] == "t.slot_shift"]
+    _control(functions, program, functions[_INTERN_NEW]["params"][0], "projections", [], True)
+    borrowed = [
+        item["op"][_OP_READ]
+        for block in functions[_INTERN]["blocks"]
+        for item in block["instructions"]
+        if _operation(item)[0] == _OP_READ and item["op"][_OP_READ]["projections"]
+    ]
+    _check(len(borrowed) == 1, "intern borrow")
+    _control(functions, program, borrowed[0], "projections", [["kind"]], True)
+    tag = [i["op"][_OP_WRITE] for block in functions[_SLOTS_GROW]["blocks"] for i in block["instructions"] if _operation(i)[0] == _OP_WRITE and i["op"][_OP_WRITE]["place"] == "t.slot_shift"]
     _check(len(tag) == 1, "growth write")
     _control(functions, program, tag[0], "place", "t.kind", True)
     cursor = [i["op"][_OP_WRITE] for i in cfg.blocks[cfg.write]["instructions"] if _operation(i)[0] == _OP_WRITE]

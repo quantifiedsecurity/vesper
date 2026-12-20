@@ -168,7 +168,7 @@ theorem expression_dispatch (r : ExpressionCalls) (p : P) :
     let w := if k == k_lower then tword q cur else 0
     emitExpr r p = finishedExpr (exprFirst r q k w cur) := by
   simp only [emitExpr, parse_expr_inner, «$block_parse_expr_inner_0», «$block_parse_expr_inner_1»,
-    «$block_parse_expr_inner_2», openedExpr, expressionKind,
+    «$block_parse_expr_inner_2», openedExpr, expressionKind, start_node, «$block_start_node_0»,
     expr_first, Id.run, pure]
   split <;> simp_all only [ite_true, Bool.false_eq_true, ite_false]
 

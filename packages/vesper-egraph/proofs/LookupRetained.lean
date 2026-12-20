@@ -82,15 +82,19 @@ structure IndexCalls (entry : P) (t : Tokens) (r : InfixInputs) : Prop where
   binary : ∀ p min pipe, SavedIndex p entry t → SavedIndex (r.recursive p min pipe).2 entry t
 
 theorem saved_first {p q : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostfix}
-    {lhs : Ex} (calls : IndexCalls entry t r)
+    {lhs : Ex} (labels : LabelPass) (skip : Skipping) (calls : IndexCalls entry t r)
     (suffixes : ∀ u flag, SavedIndex u entry t → SavedIndex (post u flag).2 entry t)
     (saved : SavedIndex p entry t) (first : FirstOperand p pipe r post lhs q) :
     SavedIndex q entry t := by
   unfold FirstOperand at first
   split at first
-  · obtain ⟨cursor, value, walk, _, _, result, _⟩ := first
-    exact saved_wrap (key := .binary unaryPower false r.recursive) (saved_bump walk saved)
+  · obtain ⟨cursor, value, body, walk, _, _, result, rfl, _⟩ := first
+    have kept := saved_wrap (key := .binary unaryPower false r.recursive) (saved_bump walk saved)
       (calls.binary _ _ _) result
+    unfold afterWide
+    split
+    · exact saved_error labels skip calls.error wideMessage kept
+    · exact kept
   · exact saved_wrap (key := .postfix pipe post) saved (suffixes _ pipe) first
 
 theorem saved_after_cast {p : P} {r : InfixInputs} {k : UInt8} {lhs : Ex} {out : Ex × P}
@@ -168,7 +172,7 @@ theorem saved_binary {labels : LabelPass} {skip : Skipping} {base : Shifter}
     (path : CoreBinaryResult labels skip base p floor pipe r post out) :
     SavedIndex out.2 entry t := by
   obtain ⟨lhs, q, first, trace⟩ := path
-  exact saved_trace calls (saved_first calls suffixes saved first) trace
+  exact saved_trace calls (saved_first labels skip calls suffixes saved first) trace
 
 theorem bump_position {v u : P} {i : UInt64} (path : ToOperator i v u) :
     (advance u).pos = i + 1 := by
@@ -299,7 +303,7 @@ theorem saved_prefix {labels : LabelPass} {skip : Skipping} {base : Shifter}
     (path : LoopPrefix labels skip base r post pipe floor p v x) :
     SavedIndex v entry t := by
   induction path with
-  | first operand => exact saved_first calls suffixes saved operand
+  | first operand => exact saved_first labels skip calls suffixes saved operand
   | next _ step _ ih => exact saved_step labels skip calls ih step
 
 /-- Prefixes rooted at a generated parser initializer. Re-entering an

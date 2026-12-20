@@ -679,6 +679,7 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_checked_delta(result: *mut u64, start_cycles: i64, start_instructions: i64, cycles: i64, instructions: i64, elapsed: i64) -> i64;
     fn vesper_bench_pmu_pmu_core_device(name: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_decode_group(result: *mut u64, bytes: *mut u64, ids: *mut u64, values: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_decode_pair(result: *mut u64, bytes: *mut u64, ids: *mut u64, values: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_encode_event(result: *mut u64, text: *mut u64, names: *mut u64, name_ends: *mut u64, words: *mut u64, range_ends: *mut u64, lows: *mut u64, highs: *mut u64, legacy_prefix: i64) -> i64;
     fn vesper_bench_pmu_pmu_end_status(state: *mut u64, token: *mut u64, owner: i64) -> i64;
     fn vesper_bench_pmu_pmu_event_attr(result: *mut u64, event_type: i64, config: i64, config1: i64, leader: i64) -> i64;
@@ -794,6 +795,16 @@ pub fn pmu_decode_group(bytes: &[u8], ids: &[u64], values: &mut [u64]) -> repr::
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice_mut(values, |view_values| unsafe { vesper_bench_pmu_pmu_decode_group(result.as_mut_ptr(), view_bytes, view_ids, view_values) })));
+    vesper_port_abi::mirror_from_words::<repr::GroupHeader>(&result[0..])
+}
+
+/// Calls `pmu_decode_pair` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_decode_pair`).
+pub fn pmu_decode_pair(bytes: &[u8], ids: &[u64], values: &mut [u64]) -> repr::GroupHeader {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_bench_pmu_pmu_decode_pair` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice_mut(values, |view_values| unsafe { vesper_bench_pmu_pmu_decode_pair(result.as_mut_ptr(), view_bytes, view_ids, view_values) })));
     vesper_port_abi::mirror_from_words::<repr::GroupHeader>(&result[0..])
 }
 

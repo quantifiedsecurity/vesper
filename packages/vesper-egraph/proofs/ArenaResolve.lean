@@ -17,7 +17,7 @@ def relay (ops : U) (state : ReadResult) : ReadResult :=
   ((),receivers ops ops.size 0 state.2.1,state.2.2)
 
 theorem resolve_read (s : Transport) (body : Body) (b : SessionBuilder) (kind : UInt64)
-    (ops : U) (state : ReadResult) (enabled : kind &&& noReadMask = 0)
+    (ops : U) (state : ReadResult) (same : state.2.2.helpers = b.helpers) (enabled : kind &&& noReadMask = 0)
     (fits : ops.size < 2^64)
     (used : Stable (fun n => refreshAt s.refresh n body b ops)
       (fun n => «Body::read_operands$fuel» n body b ops) state) :
@@ -37,7 +37,7 @@ theorem resolve_read (s : Transport) (body : Body) (b : SessionBuilder) (kind : 
   unfold noReadMask at enabled
   simp only [resolving,openResolveOps,«Body::resolve_operands$fuel»,
     «$block_Body::resolve_operands_0$fuel»,«$block_Body::resolve_operands_1$fuel»,
-    «$block_Body::resolve_operands_3$fuel»,enabled,beq_self_eq_true,ite_true,ra,rb,
+    «$block_Body::resolve_operands_3$fuel»,enabled,beq_self_eq_true,ite_true,ra,rb,commit_helpers b state.2.2 same,
     Option.bind_eq_bind,Option.bind_some,sa,sb]
   exact ⟨rfl,rfl⟩
 
@@ -83,7 +83,7 @@ theorem resolve_values (s : Transport) (a : Request) (kind x y : UInt64) (val : 
   have fits : (#[x,y] : U).size < 2^64 := by change 2 < 2^64; decide
   by_cases enabled : kind &&& noReadMask = 0 <;>
     simp only [Current,out,relayed,enabled,ite_true,ite_false] at current ⊢
-  · refine ⟨resolve_read s _ _ _ _ _ enabled fits
+  · refine ⟨resolve_read s _ _ _ _ _ (walk_helpers _ _ _ _ _ _) enabled fits
       (refresh_exact s.refresh _ _ _ _ current.paired current.capacity current.live),?_⟩
     intro j member
     obtain ⟨valid,registered⟩ := current.covered j member
@@ -238,16 +238,16 @@ def fetchRequest (i : Index) (p : Place) (a : Request) :=
 def resolvedAt (s : Transport) (i : Index) (p : Place) (a : Request)
     (flags : HeaderWords) (gen : Seeds) (k : Nat) :=
   let data := streamAt s i p (fetchRequest i p a) k
-  let r := resolving s k a.body a.builder flags.kind data.1.2
-  let args := «Body::operand_values» r.2.1 r.2.2 flags.kind flags.dest flags.loc data.1.1 data.1.2
-  packetAt gen k args.2.2 data.2 args.2.1.optimize args.1.1 args.1.2.1
+  let r := resolving s k a.body a.builder flags.kind data.2.2
+  let args := «Body::operand_values» r.2.1 r.2.2 flags.kind flags.dest flags.loc data.1 data.2.2
+  packetAt gen k args.2.2 data.2.1 args.2.1.optimize args.1.1 args.1.2.1
 
 noncomputable def resolvedFuel (i : Index) (p : Place) (a : Request) (flags : HeaderWords)
     (k : Nat) : Option (Value × SessionBuilder × Words) := do
   let data ← streamFuel i p (fetchRequest i p a) k
-  let r ← «Body::resolve_operands$fuel» k a.body a.builder flags.kind data.1.2
-  let args := «Body::operand_values» r.2.1 r.2.2 flags.kind flags.dest flags.loc data.1.1 data.1.2
-  «planned_packet$fuel» k args.2.2 data.2 args.2.1.optimize args.1.1 args.1.2.1
+  let r ← «Body::resolve_operands$fuel» k a.body a.builder flags.kind data.2.2
+  let args := «Body::operand_values» r.2.1 r.2.2 flags.kind flags.dest flags.loc data.1 data.2.2
+  «planned_packet$fuel» k args.2.2 data.2.1 args.2.1.optimize args.1.1 args.1.2.1
 
 theorem resolved_dispatch (s : Transport) (i : Index) (p : Place) (a : Request)
     (flags : HeaderWords) (gen : Seeds) (val : UInt64 → Value) (key : UInt32) (x y code arg : UInt64)

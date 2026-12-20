@@ -306,13 +306,7 @@ pub fn capture_command_vesper(
     {
         return Err(BAD_RING_SIZE);
     }
-    linux_vesper::capture(
-        &probe,
-        program,
-        args,
-        config,
-        linux_vesper::Collector::Vesper,
-    )
+    linux_vesper::capture(&probe, program, args, config)
 }
 
 /// Trace `program args...` from its `exec` to its exit.
@@ -328,7 +322,7 @@ pub fn capture_command(
     }
     #[cfg(vesper_perf)]
     {
-        linux_vesper::capture(&probe, program, args, config, linux_vesper::Collector::Host)
+        linux_vesper::capture(&probe, program, args, config)
     }
     #[cfg(all(target_os = "linux", not(vesper_perf)))]
     {
@@ -520,11 +514,11 @@ pub(crate) mod linux {
             let head = self.read_u64(DATA_HEAD);
             fence(Ordering::Acquire);
             let mut at = self.read_u64(DATA_TAIL);
-            while at + PERF_EVENT_HEADER_BYTES <= head {
+            while head.saturating_sub(at) >= PERF_EVENT_HEADER_BYTES {
                 let header = self.data_u64(at);
                 let kind = header as u32;
                 let size = u64::from((header >> PERF_EVENT_HEADER_SIZE_SHIFT) as u16);
-                if size < PERF_EVENT_HEADER_BYTES {
+                if size < PERF_EVENT_HEADER_BYTES || size > head - at {
                     break;
                 }
                 // PERF_RECORD_AUX: aux_offset, aux_size, flags.
@@ -709,35 +703,21 @@ pub(crate) mod linux {
 /// result allocation and error conversion.
 #[cfg(vesper_perf)]
 pub(crate) mod linux_vesper {
-    use super::linux::{open_error, release_child, spawn_child};
+    use super::linux::{open_error, spawn_child};
     use super::{CaptureConfig, CaptureError, CapturedTrace, PmuProbe};
     use crate::port::perf;
     use std::os::fd::IntoRawFd;
 
-    struct Capture(perf::repr::Capture);
-
-    #[derive(Clone, Copy)]
-    pub(crate) enum Collector {
-        Host,
-        Vesper,
-    }
-
-    impl Drop for Capture {
-        fn drop(&mut self) {
-            perf::perf_end(&self.0);
-        }
-    }
-
-    /// The result allocation belongs to the host. Vesper chooses the exact
-    /// extent and consumes both rings in one call, even across the wrap.
+    /// Reference collector for comparing the host loop with perf_collect.
+    #[cfg(test)]
     #[derive(Default)]
     pub(crate) struct Rings {
         pub(crate) bytes: Vec<u8>,
         pub(crate) truncated: bool,
     }
 
+    #[cfg(test)]
     impl Rings {
-        #[cfg(test)]
         pub(crate) fn drain(&mut self, map: &perf::repr::RingMap) {
             self.consume(map, &perf::perf_snapshot(map));
         }
@@ -783,10 +763,9 @@ pub(crate) mod linux_vesper {
         program: &str,
         args: &[&str],
         config: CaptureConfig,
-        collector: Collector,
     ) -> Result<CapturedTrace, CaptureError> {
         let mut child = spawn_child(program, args)?;
-        let result = trace_child(probe, &mut child, config, collector);
+        let result = trace_child(probe, &mut child, config);
         if result.is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -798,7 +777,6 @@ pub(crate) mod linux_vesper {
         probe: &PmuProbe,
         child: &mut std::process::Child,
         config: CaptureConfig,
-        collector: Collector,
     ) -> Result<CapturedTrace, CaptureError> {
         let capture = match perf::perf_start(
             u64::from(probe.event_type),
@@ -826,59 +804,43 @@ pub(crate) mod linux_vesper {
                 });
             }
         };
-        collect_session(capture, child, probe.pmu, collector)
+        collect_session(capture, child, probe.pmu)
     }
 
     pub(crate) fn collect_session(
         capture: perf::repr::Capture,
         child: &mut std::process::Child,
         pmu: super::TracePmu,
-        collector: Collector,
     ) -> Result<CapturedTrace, CaptureError> {
-        let mut ring = Rings::default();
-        let status = match collector {
-            Collector::Host => {
-                let capture = Capture(capture);
-                release_child(child)?;
-                ring.collect(&capture.0, child)?
+        let Some(pipe) = child.stdin.take() else {
+            perf::perf_end(&capture);
+            return Err(CaptureError::Child {
+                detail: "child stdin missing".into(),
+            });
+        };
+        // The call consumes both the release pipe and the session.
+        let mut aux = Vec::new();
+        let wrapped = match perf::perf_collect(&capture, child.id(), pipe.into_raw_fd(), &mut aux) {
+            perf::CaptureResult::Complete(lost) => lost,
+            perf::CaptureResult::ReleaseError(code) | perf::CaptureResult::WaitError(code) => {
+                return Err(CaptureError::Child {
+                    detail: std::io::Error::from_raw_os_error((-code) as i32).to_string(),
+                });
             }
-            Collector::Vesper => {
-                let Some(pipe) = child.stdin.take() else {
-                    perf::perf_end(&capture);
-                    return Err(CaptureError::Child {
-                        detail: "child stdin missing".into(),
-                    });
-                };
-                // The call consumes both the release pipe and the session.
-                ring.truncated = match perf::perf_collect(
-                    &capture,
-                    child.id(),
-                    pipe.into_raw_fd(),
-                    &mut ring.bytes,
-                ) {
-                    perf::CaptureResult::Complete(lost) => lost,
-                    perf::CaptureResult::ReleaseError(code)
-                    | perf::CaptureResult::WaitError(code) => {
-                        return Err(CaptureError::Child {
-                            detail: std::io::Error::from_raw_os_error((-code) as i32).to_string(),
-                        });
-                    }
-                    perf::CaptureResult::DrainError(code) => {
-                        return Err(CaptureError::Os {
-                            call: "drain(perf aux)",
-                            errno: (-code) as i32,
-                        });
-                    }
-                };
-                child.wait().map_err(|error| CaptureError::Child {
-                    detail: error.to_string(),
-                })?
+            perf::CaptureResult::DrainError(code) => {
+                return Err(CaptureError::Os {
+                    call: "drain(perf aux)",
+                    errno: (-code) as i32,
+                });
             }
         };
+        let status = child.wait().map_err(|error| CaptureError::Child {
+            detail: error.to_string(),
+        })?;
         Ok(CapturedTrace {
             pmu,
-            aux: ring.bytes,
-            wrapped: ring.truncated,
+            aux,
+            wrapped,
             exit_code: status.code(),
         })
     }

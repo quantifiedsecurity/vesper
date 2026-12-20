@@ -34,25 +34,52 @@ def prepare (get : ReadCall) (plus : AddCall) (b : SessionBuilder) (ptr : Ty) (c
     (⟨tag.1,true,staged.1⟩,staged.2)
   else (⟨tag.1,false,value_of_word 0⟩,state.2)
 
+def readFields (get : ReadCall) : ReadCall :=
+  fun b t flags ptr off => rawResult b (get b t flags ptr off)
+
+def addFields (plus : AddCall) : AddCall :=
+  fun b x off => rawResult b (plus b x off)
+
 theorem address_calls (get : ReadCall) (plus : AddCall) (b : SessionBuilder) (ptr : Ty)
     (ctx : Value) (off : Int64) :
-    openDataV (openData get plus) b ptr ctx off = address get plus b ptr ctx off := by
+    openDataV (openData get plus) b ptr ctx off = address (readFields get) (addFields plus) b ptr ctx off := by
   rfl
 
 theorem preparation_calls (get : ReadCall) (plus : AddCall) (b : SessionBuilder) (ptr : Ty)
     (ctx : Value) (depth : UInt64) (buffer : Bool) (off : Int64) :
     openPrepV (openPrep get plus) b ptr ctx depth buffer off =
-      prepare get plus b ptr ctx depth buffer off := by
+      prepare (readFields get) (addFields plus) b ptr ctx depth buffer off := by
   cases buffer <;> rfl
+
+private theorem load_frame {k : Nat} {b : SessionBuilder} {ptr : Ty}
+    {flags : UInt32} {x : Value} {off : Int32} {out : Binding}
+    (run : «ins_load$fuel» k b ptr flags x off = some out) :
+    { b with raw := out.2.raw } = out.2 := by
+  cases k <;> simp only [«ins_load$fuel», Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  · cases run
+  obtain ⟨_, _, rfl⟩ := run
+  rfl
+
+private theorem plus_frame {k : Nat} {b : SessionBuilder} {x : Value} {off : Int64} {out : Binding}
+    (run : «ins_iadd_imm$fuel» k b x off = some out) :
+    { b with raw := out.2.raw } = out.2 := by
+  cases k <;> simp only [«ins_iadd_imm$fuel», Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  · cases run
+  obtain ⟨_, _, rfl⟩ := run
+  rfl
 
 theorem address_path (k : Nat) (b : SessionBuilder) (ptr : Ty) (ctx : Value)
     (off : Int64) (base out : Binding)
     (get : «ins_load$fuel» k b ptr mem_trusted ctx dataOffset = some base)
     (plus : «ins_iadd_imm$fuel» k base.2 base.1 off = some out) :
     «session_data_addr_v2$fuel» (k+3) b ptr ctx off = some out := by
+  have baseFrame := load_frame get
+  have outFrame := raw_chain baseFrame (plus_frame plus)
   unfold dataOffset at get
   simp only [«session_data_addr_v2$fuel»,«$block_session_data_addr_v2_0$fuel»,
-    «emit_session_data_offset$fuel»,get,plus,Option.bind_eq_bind,Option.bind_some,Option.pure_def]
+    «emit_session_data_offset$fuel»,get,baseFrame,plus,outFrame,Option.bind_eq_bind,Option.bind_some,Option.pure_def]
 
 theorem preparation_path (k : Nat) (b : SessionBuilder) (ptr : Ty) (ctx : Value)
     (depth : UInt64) (buffer : Bool) (off : Int64) (vector slots slot tag handler state : Binding)
@@ -69,6 +96,12 @@ theorem preparation_path (k : Nat) (b : SessionBuilder) (ptr : Ty) (ctx : Value)
         out = (⟨tag.1,true,staged.1⟩,staged.2)
       else out = (⟨tag.1,false,value_of_word 0⟩,state.2)) :
     «session_park_prep_v2$fuel» (k+3) b ptr ctx depth buffer off = some out := by
+  have fv := load_frame ev
+  have ft := raw_chain fv (load_frame table)
+  have fl := raw_chain ft (plus_frame loc)
+  have fk := raw_chain fl (load_frame key)
+  have ff := raw_chain fk (load_frame fn)
+  have fe := raw_chain ff (load_frame env)
   unfold evidenceOffset at ev
   unfold slotsOffset at table
   unfold displacement slotBytes at loc
@@ -78,14 +111,16 @@ theorem preparation_path (k : Nat) (b : SessionBuilder) (ptr : Ty) (ctx : Value)
   cases buffer
   · simp only [Bool.false_eq_true,ite_false] at finish
     simp only [«session_park_prep_v2$fuel»,«$block_session_park_prep_v2_0$fuel»,
-      «emit_session_park_prep$fuel»,ev,table,loc,key,fn,env,Option.bind_eq_bind,Option.bind_some,
+      «emit_session_park_prep$fuel»,ev,fv,table,ft,loc,fl,key,fk,fn,ff,env,fe,Option.bind_eq_bind,Option.bind_some,
       Option.pure_def,Bool.false_eq_true,ite_false,finish]
   · simp only [ite_true] at finish
     obtain ⟨base,staged,get,plus,rfl⟩ := finish
+    have fb := raw_chain fe (load_frame get)
+    have fs := raw_chain fb (plus_frame plus)
     unfold dataOffset at get
     simp only [«session_park_prep_v2$fuel»,«$block_session_park_prep_v2_0$fuel»,
-      «emit_session_park_prep$fuel»,ev,table,loc,key,fn,env,Option.bind_eq_bind,Option.bind_some,
-      Option.pure_def,ite_true,get,plus]
+      «emit_session_park_prep$fuel»,ev,fv,table,ft,loc,fl,key,fk,fn,ff,env,fe,Option.bind_eq_bind,Option.bind_some,
+      Option.pure_def,ite_true,get,fb,plus,fs]
 
 
 abbrev loadCat : UInt32 := 13
@@ -103,6 +138,12 @@ def readAt (s : ArithmeticSeeds) (k : Nat) := openInsLoad (openLoad (oneAt s k))
 
 def plusAt (s : ArithmeticSeeds) (k : Nat) :=
   openPlus (openInsBinaryImm (openRawBinaryImm (oneAt s k)))
+
+private theorem read_fields (s : ArithmeticSeeds) (k : Nat) :
+    readFields (readAt s k) = readAt s k := rfl
+
+private theorem add_fields (s : ArithmeticSeeds) (k : Nat) :
+    addFields (plusAt s k) = plusAt s k := rfl
 
 def unaryResult (b : SessionBuilder) (x : Value) (d : InstData) (ty : UInt32) :=
   bindValue b (oneAnswer (builtArgs b.raw d #[x.id] ty))
@@ -294,7 +335,7 @@ theorem address_exact (s : ArithmeticSeeds) (b : SessionBuilder) (ctx : Value) (
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+3 := ⟨k-3,by omega⟩
   refine ⟨?_,address_path m b ptr ctx off base dest (r m (by omega)).2 (a m (by omega)).2⟩
-  simp only [dataAt,address_calls,address,(r (m+3) (by omega)).1,(a (m+3) (by omega)).1]
+  simp only [dataAt,address_calls,read_fields,add_fields,address,(r (m+3) (by omega)).1,(a (m+3) (by omega)).1]
 
 def stageCount (buffer : Bool) : Nat := if buffer then 2 else 0
 
@@ -329,7 +370,7 @@ theorem park_exact (s : ArithmeticSeeds) (b : SessionBuilder) (ctx : Value) (ptr
     refine ⟨?_,preparation_path o b ptr ctx depth false off vec tab slot tag fn env
       (r o (by omega)).2 (t o (by omega)).2 (a o (by omega)).2 (d o (by omega)).2
       (e o (by omega)).2 (i o (by omega)).2 _ (by simp only [Bool.false_eq_true,ite_false])⟩
-    simp only [parkAt,preparation_calls,prepare,(r (o+3) (by omega)).1,(t (o+3) (by omega)).1,
+    simp only [parkAt,preparation_calls,read_fields,add_fields,prepare,(r (o+3) (by omega)).1,(t (o+3) (by omega)).1,
       (a (o+3) (by omega)).1,(d (o+3) (by omega)).1,(e (o+3) (by omega)).1,(i (o+3) (by omega)).1,
       Bool.false_eq_true,ite_false]
   · obtain ⟨base,jb,db,br,rb⟩ := read_step s env.2 ctx (n+1) ptr ctx dataOffset g.capacity g.capacity.context
@@ -341,7 +382,7 @@ theorem park_exact (s : ArithmeticSeeds) (b : SessionBuilder) (ctx : Value) (ptr
     refine ⟨?_,preparation_path o b ptr ctx depth true off vec tab slot tag fn env
       (r o (by omega)).2 (t o (by omega)).2 (a o (by omega)).2 (d o (by omega)).2
       (e o (by omega)).2 (i o (by omega)).2 _ ?_⟩
-    · simp only [parkAt,preparation_calls,prepare,(r (o+3) (by omega)).1,(t (o+3) (by omega)).1,
+    · simp only [parkAt,preparation_calls,read_fields,add_fields,prepare,(r (o+3) (by omega)).1,(t (o+3) (by omega)).1,
         (a (o+3) (by omega)).1,(d (o+3) (by omega)).1,(e (o+3) (by omega)).1,(i (o+3) (by omega)).1,
         ite_true,address,(rb (o+3) (by omega)).1,(rd (o+3) (by omega)).1]
     · simp only [ite_true]

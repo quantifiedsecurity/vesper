@@ -12,6 +12,7 @@ Device-free logic of the Ignis Vulkan backend, written in Vesper.
 | `ownership.ves` | queue-family ownership transfer planning |
 | `schedule.ves` | submission segmentation and in-order batch scheduling over timeline fences |
 | `stream.ves` | the flat command and barrier records the last four consume |
+| `shader.ves` | WGSL to SPIR-V through `@vesper/ignis-wgsl`, descriptor reflection, layout checks |
 
 Bit sets cross module boundaries as the planner's raw `u32` patterns and layouts as its enum positions, so the modules need no dependency on the planner package. The `*_tests.ves` files hold the unit tests.
 

@@ -1,0 +1,307 @@
+// Checkpoint values: the decoded columns of one wire checkpoint, the
+// bounded decoder and the encoder. The wire form is what the store holds and
+// what every verifier call takes as its previous state.
+use self::{
+    tuf_checkpoint_strings,
+    tuf_encode_checkpoint_json,
+    tuf_parse_checkpoint_json,
+    tuf_root_header,
+};
+use self::checkpoint::{
+    CK_ERR_OK,
+    CK_OUT_BOOT_END,
+    CK_OUT_BOOT_START,
+    CK_OUT_CSUM_END,
+    CK_OUT_CSUM_START,
+    CK_OUT_LEN,
+    CK_OUT_REPO_END,
+    CK_OUT_REPO_START,
+    CK_OUT_ROLE_COUNT,
+    CK_OUT_ROOT_COUNT,
+    CK_OUT_SCHEMA_VER,
+    CK_OUT_SNAP_VER,
+    CK_OUT_TS_VER,
+    CK_OUT_VER_AT_END,
+    CK_OUT_VER_AT_START,
+};
+use self::errors::{TufError, fail};
+
+// `parse_checkpoint_json`'s answer when a fixed buffer was too small.
+const CK_ERR_CAPACITY: u64 = 2;
+// Room the decoder starts with, doubled until the document fits.
+const CK_STACK_ROOTS_FLAT: u64 = 8192;
+const CK_STACK_ROOTS_MAX: u64 = 16;
+const CK_STACK_ROLES_MAX: u64 = 32;
+const CK_ROLE_SPAN_WORDS: u64 = 2;
+const SPILL_GROWTH: u64 = 2;
+// The checkpoint schema this version writes.
+pub const CHECKPOINT_SCHEMA_VERSION: u64 = 2;
+
+// The state a checkpoint records, as parallel columns.
+pub struct Columns {
+    pub schema_version: u64,
+    pub repository_id: ChunkSeq[u8],
+    pub bootstrap_sha256: ChunkSeq[u8],
+    pub roots_flat: ChunkSeq[u8],
+    pub root_lens: ChunkSeq[u64],
+    pub timestamp_version: u64,
+    pub snapshot_version: u64,
+    pub role_names_flat: ChunkSeq[u8],
+    pub role_name_lens: ChunkSeq[u64],
+    pub role_versions: ChunkSeq[u64],
+    pub verified_at: ChunkSeq[u8],
+    pub checksum: ChunkSeq[u8],
+}
+
+fn word(in words: Slice[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+const ORDER_LESS: u64 = 0;
+const ORDER_EQUAL: u64 = 1;
+const ORDER_GREATER: u64 = 2;
+
+// Bytewise order of `strings[a0..a1]` against `strings[b0..b1]`: whether the
+// first sorts before, equal to or after the second.
+fn compare_names(in strings: Slice[u8], a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let na = a1 -% a0;
+    let nb = b1 -% b0;
+    let common = if na < nb { na } else { nb };
+    for i in 0..common {
+        let x = strings.try_get(a0 +% i).unwrap_or(0);
+        let y = strings.try_get(b0 +% i).unwrap_or(0);
+        if x < y {
+            return ORDER_LESS;
+        }
+        if x > y {
+            return ORDER_GREATER;
+        }
+    }
+    if na < nb {
+        ORDER_LESS
+    } else if na > nb {
+        ORDER_GREATER
+    } else {
+        ORDER_EQUAL
+    }
+}
+
+fn span(in bytes: Slice[u8], start: u64, end: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if start <= end && end <= bytes.len() {
+        text.extend(in bytes[start..end]);
+    }
+    text
+}
+
+// Decode only the bounded wire structure. Authenticity, identity and floors
+// are the verifier's to check.
+pub fn ck_decode(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[Columns, TufError] {
+    if bytes.len() > checkpoint_bytes {
+        return fail(in "checkpoint exceeds limit");
+    }
+    let mut has_escape = false;
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(0) == 92 {
+            has_escape = true;
+        }
+    }
+    let mut decoded = ChunkSeq::new[u8]();
+    let mut scan = ChunkSeq::new[u8]();
+    if has_escape {
+        let mut input = ChunkSeq::new[u8]();
+        input.extend(in bytes);
+        if !tuf_checkpoint_strings(in input, inout decoded, inout scan) {
+            return fail(in "invalid checkpoint: malformed string");
+        }
+    } else {
+        decoded.extend(in bytes);
+        scan.extend(in bytes);
+    }
+    let mut header = ChunkSeq::new[u64]();
+    header.resize(CK_OUT_LEN, 0);
+    let mut roots_cap = CK_STACK_ROOTS_FLAT;
+    let mut rcnt_cap = CK_STACK_ROOTS_MAX;
+    let mut role_cap = CK_STACK_ROLES_MAX;
+    let mut roots_flat = ChunkSeq::new[u8]();
+    let mut root_lens = ChunkSeq::new[u64]();
+    let mut role_spans = ChunkSeq::new[u64]();
+    let mut role_vers = ChunkSeq::new[u64]();
+    let mut first = true;
+    loop {
+        if !first {
+            if bytes.len() > roots_cap {
+                roots_cap = bytes.len();
+            }
+        }
+        roots_flat.resize(roots_cap, 0);
+        root_lens.resize(rcnt_cap, 0);
+        role_spans.resize(role_cap *% CK_ROLE_SPAN_WORDS, 0);
+        role_vers.resize(role_cap, 0);
+        let rc = tuf_parse_checkpoint_json(
+            in scan.as_slice(),
+            inout header.as_slice_mut(),
+            inout roots_flat.as_slice_mut(),
+            inout root_lens.as_slice_mut(),
+            inout role_spans.as_slice_mut(),
+            inout role_vers.as_slice_mut(),
+        );
+        if rc == CK_ERR_OK {
+            break;
+        }
+        if rc != CK_ERR_CAPACITY {
+            return fail(in "invalid checkpoint: malformed JSON");
+        }
+        first = false;
+        roots_cap = roots_cap *% SPILL_GROWTH;
+        rcnt_cap = rcnt_cap *% SPILL_GROWTH;
+        role_cap = role_cap *% SPILL_GROWTH;
+    }
+    let strings = decoded.as_slice();
+    let root_count = word(in header.as_slice(), CK_OUT_ROOT_COUNT);
+    let mut roots = ChunkSeq::new[u8]();
+    let mut lens = ChunkSeq::new[u64]();
+    let mut pos: u64 = 0;
+    for k in 0..root_count {
+        let n = word(in root_lens.as_slice(), k);
+        let end = pos +% n;
+        roots.extend(in roots_flat[pos..end]);
+        lens.push(n);
+        pos = pos +% n;
+    }
+    let role_count = word(in header.as_slice(), CK_OUT_ROLE_COUNT);
+    let mut names = ChunkSeq::new[u8]();
+    let mut name_lens = ChunkSeq::new[u64]();
+    let mut versions = ChunkSeq::new[u64]();
+    // Roles are keyed by name, so they are held in name order, as a map keeps
+    // them: a stored checkpoint whose object lists them in another order
+    // decodes to the same checkpoint, and a repeated name keeps its last version.
+    let mut order = ChunkSeq::new[u64]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut ranks = ChunkSeq::new[u64]();
+    for k in 0..role_count {
+        let s = word(in role_spans.as_slice(), k *% CK_ROLE_SPAN_WORDS);
+        let e = word(in role_spans.as_slice(), k *% CK_ROLE_SPAN_WORDS +% 1);
+        starts.push(s);
+        ends.push(e);
+        ranks.push(word(in role_vers.as_slice(), k));
+        let mut at = order.len();
+        let mut replaced = false;
+        // Insertion sort: walk back past every name that sorts after this one.
+        while at > 0 && !replaced {
+            let before = word(in order.as_slice(), at -% 1);
+            let way = compare_names(
+                in strings,
+                word(in starts.as_slice(), before),
+                word(in ends.as_slice(), before),
+                s,
+                e,
+            );
+            if way == ORDER_EQUAL {
+                let _ = ranks.try_set(before, word(in ranks.as_slice(), k));
+                replaced = true;
+            } else if way == ORDER_GREATER {
+                at = at -% 1;
+            } else {
+                break;
+            }
+        }
+        if !replaced {
+            order.push(k);
+            let mut shift = order.len() -% 1;
+            while shift > at {
+                let _ = order.try_set(shift, word(in order.as_slice(), shift -% 1));
+                shift = shift -% 1;
+            }
+            let _ = order.try_set(at, k);
+        }
+    }
+    let mut names = ChunkSeq::new[u8]();
+    let mut name_lens = ChunkSeq::new[u64]();
+    let mut versions = ChunkSeq::new[u64]();
+    for i in 0..order.len() {
+        let k = word(in order.as_slice(), i);
+        let name = span(in strings, word(in starts.as_slice(), k), word(in ends.as_slice(), k));
+        names.extend(in name.as_slice());
+        name_lens.push(name.len());
+        versions.push(word(in ranks.as_slice(), k));
+    }
+    let out_words = header.as_slice();
+    Result::Ok(Columns {
+        schema_version: word(in out_words, CK_OUT_SCHEMA_VER),
+        repository_id: span(
+            in strings,
+            word(in out_words, CK_OUT_REPO_START),
+            word(in out_words, CK_OUT_REPO_END),
+        ),
+        bootstrap_sha256: span(
+            in strings,
+            word(in out_words, CK_OUT_BOOT_START),
+            word(in out_words, CK_OUT_BOOT_END),
+        ),
+        roots_flat: roots,
+        root_lens: lens,
+        timestamp_version: word(in out_words, CK_OUT_TS_VER),
+        snapshot_version: word(in out_words, CK_OUT_SNAP_VER),
+        role_names_flat: names,
+        role_name_lens: name_lens,
+        role_versions: versions,
+        verified_at: span(
+            in strings,
+            word(in out_words, CK_OUT_VER_AT_START),
+            word(in out_words, CK_OUT_VER_AT_END),
+        ),
+        checksum: span(
+            in strings,
+            word(in out_words, CK_OUT_CSUM_START),
+            word(in out_words, CK_OUT_CSUM_END),
+        ),
+    })
+}
+
+// The wire form of decoded columns.
+pub fn ck_encode(in c: Columns) -> ChunkSeq[u8] {
+    tuf_encode_checkpoint_json(
+        c.schema_version,
+        c.timestamp_version,
+        c.snapshot_version,
+        in c.repository_id.as_slice(),
+        in c.bootstrap_sha256.as_slice(),
+        in c.verified_at.as_slice(),
+        in c.checksum.as_slice(),
+        in c.roots_flat.as_slice(),
+        in c.root_lens.as_slice(),
+        in c.role_names_flat.as_slice(),
+        in c.role_name_lens.as_slice(),
+        in c.role_versions.as_slice(),
+    )
+}
+
+// A checkpoint as the verifier loops carry it: decoded, bounded and
+// re-encoded, so the wire form handed on is always the canonical one.
+pub fn ck_normalize(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[ChunkSeq[u8], TufError] {
+    let columns = ck_decode(in bytes, checkpoint_bytes)?;
+    Result::Ok(ck_encode(in columns))
+}
+
+// The root document at `index` in the chain.
+pub fn ck_root(in c: Columns, index: u64) -> ChunkSeq[u8] {
+    let mut start: u64 = 0;
+    for k in 0..index {
+        start = start +% word(in c.root_lens.as_slice(), k);
+    }
+    let n = word(in c.root_lens.as_slice(), index);
+    span(in c.roots_flat.as_slice(), start, start +% n)
+}
+
+// The version of the newest retained root, or 0 for an empty chain.
+pub fn ck_root_version(in c: Columns) -> Result[u64, TufError] eff [Ffi[Crypto]] {
+    let count = c.root_lens.len();
+    if count == 0 {
+        return fail(in "empty root chain");
+    }
+    let last = ck_root(in c, count -% 1);
+    let header = tuf_root_header(in last);
+    Result::Ok(header.version)
+}

@@ -62,10 +62,10 @@ theorem blocked_jump (x : Checks) (a : Args) (b : Builder) (small : Small b)
   · have no := rejected_block b block small.blocks (bad.resolve_left (fun h => h ok))
     refine ⟨(«Builder::valid_block» b block).2,?_,?_⟩
     · intro build
-      simp only [jumpExec,openJ,no_error _ ok,no]
+      simp only [jumpExec,openJ,no_error _ ok,no,block_frame]
       rfl
     · simp only [jumpFuel,«Builder::jump$fuel»,«$block_Builder::jump_0$fuel»,
-        «$block_Builder::jump_2$fuel»,no_error _ ok,no]
+        «$block_Builder::jump_2$fuel»,no_error _ ok,no,block_frame]
       rfl
   · have no : «Builder::ok» b = false :=
       Bool.eq_false_iff.mpr (mt (ready_iff _ small.errors).mp ok)
@@ -93,12 +93,12 @@ theorem invalid_operand (x : Checks) (a : Args) (b : Builder) (small : Small b)
   have target := accepted_block b block small.blocks valid
   constructor
   · intro build
-    simp only [jumpExec,openJ,no_error _ ready,target,(check k h).1,rejected]
+    simp only [jumpExec,openJ,no_error _ ready,target,(check k h).1,rejected,arguments_frame]
     rfl
   · simp only [jumpFuel,«Builder::jump$fuel»,«$block_Builder::jump_0$fuel»,
       «$block_Builder::jump_2$fuel»,«$block_Builder::jump_3$fuel»,«$block_Builder::jump_5$fuel»,
       «$block_Builder::jump_6$fuel»,no_error _ ready,target,(check (k+3) (by omega)).2,
-      Option.bind_eq_bind,Option.bind_some,rejected]
+      Option.bind_eq_bind,Option.bind_some,rejected,arguments_frame]
     rfl
 
 def pending (b : Builder) (r : Route) := { b with f := r.dest.2 }

@@ -1,6 +1,6 @@
 //! Kernels are SPIR-V 1.3 modules. The crate's own kernels are WGSL
-//! (`src/shaders/*.wgsl`) compiled ahead of time with naga by default or
-//! Vesper with the `vesper-wgsl` feature. The acceptance task compares the
+//! (`src/shaders/*.wgsl`) compiled ahead of time with Vesper by default.
+//! The naga oracle disables default features. The acceptance task compares the
 //! Vesper output byte for byte. Before a pipeline is created, the
 //! Vesper library (`spirv_interface` in `vesper/src/lib.ves`) reads the
 //! module's binding interface and refuses one that differs from what the

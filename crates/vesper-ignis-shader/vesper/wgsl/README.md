@@ -78,10 +78,10 @@ to check initialization on the device.
 
 ## Bundled compute kernels
 
-The `vesper-wgsl` Cargo feature on `vesper-gpu-compute` and `vesper-kinetic-gpu`
-selects the six tensor and four broadphase modules in
-`src/shaders/spirv/vesper/` under the compute crate. Both configurations embed
-the modules at build time. The default selects naga output.
+`vesper-gpu-compute` and `vesper-kinetic-gpu` enable `vesper-wgsl` by default.
+They embed the six Tensor and four broadphase modules from the compute crate's
+`src/shaders/spirv/vesper/` directory at build time. Building both packages
+with `--no-default-features` selects the independent naga modules instead.
 
 `aspect acceptance test-wgsl` compares the ten files byte for byte with
 freshly compiled and validated Vesper output. To regenerate them, set
@@ -97,6 +97,19 @@ bazel build //:cli_wasm
 aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm --driver /usr/share/vulkan/icd.d/lvp_icd.json
 ```
 
-Use `--compiler /path/to/vesper` in place of the Stage 2 argument for a native build. Without a driver the task checks 27 modules with spirv-val, compares 14 reflected layouts and rejects 25 malformed or unsupported inputs and seven layout mismatches. The fixtures include standalone vertex and fragment modules, a sparse descriptor set and a three-dimensional workgroup. With a driver it first runs the GPU runtime and SPIR-V tests with naga, including the checked-in byte comparison. The second pass enables `vesper-wgsl` and runs the kernel, broadphase, generation, short-circuit, runtime and interface tests. It retains the naga byte comparison and checks the selected bytes against the Vesper modules. The deliberately unbounded shader and unsupported interface examples come from naga. The task requires evidence of layer insertion and fails on Vulkan validation errors. The checked-in SPIR-V stays unchanged.
+Use `--compiler /path/to/vesper` in place of the Stage 2 argument for a native build.
+The task checks 27 modules with spirv-val, compares 14 reflected layouts and
+rejects 30 malformed or unsupported inputs and seven layout mismatches. The
+fixtures include standalone vertex and fragment modules, a sparse descriptor
+set and a three-dimensional workgroup.
+
+With a driver, the task runs the GPU compute and Kinetic GPU tests with both
+shader selections. It enables only Kinetic's default feature on the Vesper
+pass to verify that Kinetic forwards the selection to GPU compute. It compares
+raw readbacks byte for byte and checks each build against CPU references,
+including the 200-token decoder sequence and the 600-tick Kinetic world hash.
+Private runtime tests exercise freshly generated Vesper modules and keep
+naga for deliberately unbounded shaders and unsupported interfaces. The task
+requires evidence of validation layer insertion and fails on Vulkan errors.
 
 The short-circuit fixture counts storage writes from the right operand of `&&` and `||`. It checks skipped calls, a nested expression and the final condition of a loop. The nested-index fixture uses the maximum unsigned index for a workgroup array, a local array and two levels of a storage record, including a compound assignment.

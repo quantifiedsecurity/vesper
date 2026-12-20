@@ -505,7 +505,7 @@ theorem graph_exact (base : GraphLoop) (seed : Declare) (s : BranchSeeds)
   simp only [graphAt,openGraphBlocks,«Body::graph_blocks$fuel»,«$block_Body::graph_blocks_0$fuel»,
     show Array.emptyWithCapacity (α := UInt32) 0 = #[] from rfl,made,created,
     Option.bind_eq_bind,Option.bind_some,show m+blockDepth+1 = t from rfl,
-    openJump,fuelJump,switched]
+    commit_helpers b (firstBlock b).2 rfl,openJump,fuelJump,commit_helpers b (initialBranch b) rfl,switched,commit_helpers b (branchEntry b) rfl]
   exact ⟨(later (t+2) (by unfold t; omega)).1,(later t (by unfold t; omega)).2⟩
 
 
@@ -644,7 +644,7 @@ theorem graph_registers (base : GraphLoop) (seed : Declare) (s : BranchSeeds)
       InitializedRegisters mid current lanes final last ∧
       Stable (fun k => declareAt init ops k mid current input)
         (fun k => «Body::declare_registers$fuel» k mid current input)
-        (lanes,final,last,⟨input.args,(before.size+1+lanes.size).toUInt64⟩) := by
+        ((lanes.size.toUInt64,(before.size+1).toUInt64),final,last,⟨input.args,(before.size+1+lanes.size).toUInt64⟩) := by
   obtain ⟨mid,current,layout,run⟩ := graph_stream base seed s body b w lanes.size space
   have empty : EmptyRegisters mid := by
     rw [layout.frame.fields]

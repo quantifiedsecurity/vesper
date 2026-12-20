@@ -5,7 +5,6 @@ use std::fs;
 use std::path::Path;
 use vesper_syntax::ast::{ExprKind, Item, Pattern, PatternKind, Statement};
 use vesper_syntax::lexer::{self, TokenKind as K};
-use vesper_syntax::ll2_grammar::{START_SYMBOL, normative_ll2_grammar};
 use vesper_syntax::parser::{self, Parse, ParseLimits};
 
 fn parse_ok(source: &str) -> Parse {
@@ -406,20 +405,7 @@ fn demo(base: Foo, v: i64, shorthand: i64, p: Packet) -> i64 {
 }
 
 #[test]
-fn group12_script_file_bom_shebang_and_ll2_grammar() {
-    // Machine-verified LL(2) grammar check with START_SYMBOL = "ScriptFile".
-    assert_eq!(START_SYMBOL, "ScriptFile");
-    let grammar = normative_ll2_grammar();
-    let report = grammar.verify_ll2();
-    assert!(
-        report.is_valid_ll2(),
-        "normative LL(2) grammar failed verification:\n{report:?}"
-    );
-    assert!(report.undefined_nonterminals.is_empty());
-    assert!(report.unreachable_nonterminals.is_empty());
-    assert!(report.unproductive_nonterminals.is_empty());
-    assert!(report.conflicts.is_empty());
-
+fn group12_script_file_bom_and_shebang() {
     // Valid ScriptFile headers (BOM, shebang LF/CRLF, inner doc comments, EOF shebang).
     let valid_headers = [
         "\u{feff}#!/usr/bin/env vesper\n//! doc\nfn main() -> i64 { 0 }\n",

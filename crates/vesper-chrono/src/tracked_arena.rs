@@ -368,21 +368,57 @@ impl TrackedArena {
                 &watch.take_dirty()?,
             ));
         }
-        let mut dirty = vec![false; self.shards];
-        for &index in &self.pending {
+        #[cfg(vesper_port)]
+        let select = Self::dirty_vesper;
+        #[cfg(not(vesper_port))]
+        let select = Self::dirty_rust;
+        Ok(select(
+            self.shards,
+            per_shard,
+            &self.pending,
+            self.region.take_dirty()?,
+        ))
+    }
+
+    // Both take_dirty and the retry set from checkpoint_shared are ascending.
+    #[cfg(vesper_port)]
+    pub(crate) fn dirty_vesper(
+        shards: usize,
+        per_shard: usize,
+        pending: &[u32],
+        pages: Vec<usize>,
+    ) -> Vec<u32> {
+        let pages: Vec<u64> = pages.into_iter().map(|page| page as u64).collect();
+        crate::port::vesper::chrono_tracked_arena_dirty(
+            shards as u64,
+            per_shard as u64,
+            pending,
+            &pages,
+        )
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    pub(crate) fn dirty_rust(
+        shards: usize,
+        per_shard: usize,
+        pending: &[u32],
+        pages: Vec<usize>,
+    ) -> Vec<u32> {
+        let mut dirty = vec![false; shards];
+        for &index in pending {
             dirty[index as usize] = true;
         }
-        for page in self.region.take_dirty()? {
+        for page in pages {
             if let Some(d) = dirty.get_mut(page / per_shard) {
                 *d = true;
             }
         }
-        Ok(dirty
+        dirty
             .iter()
             .enumerate()
             .filter(|(_, d)| **d)
             .map(|(i, _)| i as u32)
-            .collect())
+            .collect()
     }
     fn discard_writes(&mut self) -> io::Result<()> {
         #[cfg(vesper_watch)]

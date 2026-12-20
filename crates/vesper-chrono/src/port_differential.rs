@@ -1742,10 +1742,13 @@ fn abba_async_wp() {
 
 /// Exhaust all pending and dirty sets in a small mapping. These are
 /// ascending, as returned by TrackedRegion::take_dirty and checkpoint_shared.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn tracked_checkpoint_merges_pending_and_new_dirty_shards() {
-    const PAGE_COUNT: u64 = 8;
-    for per_shard in [1u64, 2, 4, 8] {
+    use crate::tracked_arena::TrackedArena;
+    const PAGE_COUNT: usize = 8;
+    let mut cases = 0;
+    for per_shard in [1usize, 2, 4, 8] {
         let count = PAGE_COUNT / per_shard;
         for old in 0..1u64 << count {
             let pending: Vec<_> = (0..count as u32).filter(|&i| old & (1 << i) != 0).collect();
@@ -1753,17 +1756,9 @@ fn tracked_checkpoint_merges_pending_and_new_dirty_shards() {
                 let pages: Vec<_> = (0..PAGE_COUNT)
                     .filter(|&i| written & (1 << i) != 0)
                     .collect();
-                let mut dirty = vec![false; count as usize];
-                for &index in &pending {
-                    dirty[index as usize] = true;
-                }
-                for &page in &pages {
-                    dirty[(page / per_shard) as usize] = true;
-                }
-                let expected: Vec<_> = (0..count as u32).filter(|&i| dirty[i as usize]).collect();
-                let actual = crate::port::vesper::chrono_tracked_arena_dirty(
-                    count, per_shard, &pending, &pages,
-                );
+                let expected = TrackedArena::dirty_rust(count, per_shard, &pending, pages.clone());
+                let actual = TrackedArena::dirty_vesper(count, per_shard, &pending, pages);
+                cases += 1;
                 assert_eq!(
                     actual, expected,
                     "{per_shard} pages per shard, pending {old}, written {written}"
@@ -1771,6 +1766,49 @@ fn tracked_checkpoint_merges_pending_and_new_dirty_shards() {
             }
         }
     }
+    for per_shard in [1, 2, 4, 16, 64, 256] {
+        for count in [1, 63, 64, 65, 1025] {
+            let end = count * per_shard;
+            let pending = [0, (count - 1) as u32];
+            let pages = vec![0, end - 1, end, usize::MAX];
+            assert_eq!(
+                TrackedArena::dirty_vesper(count, per_shard, &pending, pages.clone()),
+                TrackedArena::dirty_rust(count, per_shard, &pending, pages)
+            );
+            cases += 1;
+        }
+    }
+    println!("flip-gate differential differences=0 cases={cases}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+#[ignore = "release ABBA timing"]
+fn abba_dirty_shards() {
+    use crate::tracked_arena::TrackedArena;
+    const SHARDS: usize = 4096;
+    const PAGES_PER_SHARD: usize = 4;
+    const WRITE_STRIDE: usize = 64;
+    let pages: Vec<_> = (0..SHARDS * PAGES_PER_SHARD)
+        .step_by(WRITE_STRIDE)
+        .collect();
+    let pending = [0, 1, 127];
+    type Select = fn(usize, usize, &[u32], Vec<usize>) -> Vec<u32>;
+    let select = |f: Select| {
+        black_box(f(
+            SHARDS,
+            PAGES_PER_SHARD,
+            &pending,
+            black_box(pages.clone()),
+        ))
+        .len() as u64
+    };
+    report(
+        "dirty_shards",
+        batch_benchmark(),
+        || select(TrackedArena::dirty_rust),
+        || select(TrackedArena::dirty_vesper),
+    );
 }
 
 /// Frozen iced-x86 1.21.0 answers for one glibc .text, with no decoder

@@ -117,8 +117,9 @@ hand (`AGENTS.md`); leave hand dispatches to a maintainer.
 The native jobs run only host-specific coverage, with Cargo:
 
 - macOS: the direct-fiber ABI tests, the Pulse runtime and its kqueue
-  host-driver and pool tests, the temporary-directory symlink regression of
-  `vesper-loom-tuf`, and Mach-O executables built and run on Apple silicon
+  host-driver and pool tests, the host replay of `@vesper/loom-tuf` (snapshots
+  under the system symlinks of the temporary directory, sockets, locks), and
+  Mach-O executables built and run on Apple silicon
   (`aspect ci test-native-executables`).
 - Windows: the direct-fiber and IOCP suites, the Pulse runtime and its IOCP
   host-driver and pool tests, Windows-specific `vesper-alloc` tests, and COFF

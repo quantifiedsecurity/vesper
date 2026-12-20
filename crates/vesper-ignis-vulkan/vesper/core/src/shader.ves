@@ -1,0 +1,164 @@
+// WGSL to SPIR-V compilation and descriptor reflection for the Vulkan backend.
+//
+// The compiler is `@vesper/ignis-wgsl`; this module names its stage models and
+// descriptor codes, turns its answer into typed results and checks reflected
+// descriptors against a declared pipeline layout (set 0 only, push
+// descriptors).
+
+use @vesper/ignis-wgsl::{
+    BYTE_BITS,
+    DESCRIPTOR_SAMPLED_TEXTURE,
+    DESCRIPTOR_STORAGE_BUFFER,
+    DESCRIPTOR_STORAGE_TEXTURE,
+    DESCRIPTOR_UNBOUND,
+    MODEL_COMPUTE,
+    MODEL_FRAGMENT,
+    MODEL_VERTEX,
+    WORD_BYTES,
+    wgsl_positive_viewport,
+};
+
+// A shader stage of a compiled entry point.
+pub copy enum Stage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+// A descriptor kind in set 0. `Unbound` marks a binding index no resource uses.
+pub copy enum BindingKind {
+    Unbound,
+    // `texture_2d<f32>` read with `textureLoad`, no sampler.
+    SampledTexture,
+    // `texture_storage_2d<rgba8unorm, write>` or `read_write`.
+    StorageTexture,
+    // `var<storage, read>` or `var<storage, read_write>`.
+    StorageBuffer,
+}
+
+// Why a compilation or layout check failed.
+pub copy enum ShaderFault {
+    Compiled,
+    // The source is outside the supported WGSL profile, invalid, or uses a
+    // resource the backend does not bind (another group, a uniform, a sampler,
+    // an integer texture). `error_offset` indexes the source.
+    Rejected,
+    // No entry point of the requested stage and name.
+    MissingEntry,
+    // The module bytes are not a whole number of SPIR-V words, or a descriptor
+    // code is unknown.
+    BadModule,
+    // The shader's bindings differ from the declared layout.
+    LayoutMismatch,
+}
+
+// A validated SPIR-V module for one entry point. `spirv` is little-endian
+// words; `bindings[i]` is the kind at `@group(0) @binding(i)`.
+pub struct CompiledShader {
+    pub fault: ShaderFault,
+    pub error_offset: u64,
+    pub stage: Stage,
+    pub spirv: ChunkSeq[u8],
+    pub bindings: ChunkSeq[BindingKind],
+}
+
+fn model(stage: Stage) -> u32 {
+    match stage {
+        Stage::Vertex => MODEL_VERTEX,
+        Stage::Fragment => MODEL_FRAGMENT,
+        Stage::Compute => MODEL_COMPUTE,
+    }
+}
+
+fn failed(fault: ShaderFault, at: u64, stage: Stage) -> CompiledShader {
+    CompiledShader {
+        fault,
+        error_offset: at,
+        stage,
+        spirv: ChunkSeq::new[u8](),
+        bindings: ChunkSeq::new[BindingKind](),
+    }
+}
+
+fn kind_of(code: u8) -> Option[BindingKind] {
+    match code {
+        DESCRIPTOR_UNBOUND => Option::Some(BindingKind::Unbound),
+        DESCRIPTOR_SAMPLED_TEXTURE => Option::Some(BindingKind::SampledTexture),
+        DESCRIPTOR_STORAGE_TEXTURE => Option::Some(BindingKind::StorageTexture),
+        DESCRIPTOR_STORAGE_BUFFER => Option::Some(BindingKind::StorageBuffer),
+        _ => Option::None,
+    }
+}
+
+// Compiles one entry point of `source`, with the positive-height viewport the
+// Vulkan host uses.
+pub fn compile_wgsl(in source: Slice[u8], stage: Stage, in entry: Slice[u8]) -> CompiledShader {
+    let module = wgsl_positive_viewport(in source, model(stage), in entry);
+    if module.missing_entry {
+        return failed(ShaderFault::MissingEntry, 0, stage);
+    }
+    if module.binary.len() == 0 {
+        return failed(ShaderFault::Rejected, module.error_offset, stage);
+    }
+    if module.binary.len() % WORD_BYTES != 0 {
+        return failed(ShaderFault::BadModule, 0, stage);
+    }
+    let mut bindings = ChunkSeq::new[BindingKind]();
+    for code in module.descriptors.as_slice() {
+        match kind_of(code) {
+            Option::Some(kind) => bindings.push(kind),
+            Option::None => return failed(ShaderFault::BadModule, 0, stage),
+        }
+    }
+    CompiledShader {
+        fault: ShaderFault::Compiled,
+        error_offset: 0,
+        stage,
+        spirv: module.binary,
+        bindings,
+    }
+}
+
+fn byte_at(in bytes: Slice[u8], at: u64) -> u64 {
+    match bytes.try_get(at) {
+        Option::Some(value) => widen_u64(value),
+        Option::None => 0,
+    }
+}
+
+// The SPIR-V word at `index`, or `None` past the end.
+pub fn spirv_word(in module: Slice[u8], index: u64) -> Option[u32] {
+    if index >= module.len() / WORD_BYTES {
+        return Option::None;
+    }
+    let at = index *% WORD_BYTES;
+    let mut word: u64 = 0;
+    let mut byte: u64 = 0;
+    while byte < WORD_BYTES {
+        let shift = wrapping_u32(byte) *% BYTE_BITS;
+        word = word | wrapping_shl_u64(byte_at(in module, at +% byte), shift);
+        byte = byte +% 1;
+    }
+    Option::Some(wrapping_u32(word))
+}
+
+// Checks that the shader's bindings fit `declared`: binding `i` has kind
+// `declared[i]`, and the shader may leave a declared binding unused.
+pub fn check_layout(in shader: Slice[BindingKind], in declared: Slice[BindingKind]) -> ShaderFault {
+    if shader.len() > declared.len() {
+        return ShaderFault::LayoutMismatch;
+    }
+    let mut i: u64 = 0;
+    while i < shader.len() {
+        match shader.try_get(i) {
+            Option::Some(have) => {
+                if have != BindingKind::Unbound && Option::Some(have) != declared.try_get(i) {
+                    return ShaderFault::LayoutMismatch;
+                }
+            }
+            Option::None => return ShaderFault::LayoutMismatch,
+        }
+        i = i +% 1;
+    }
+    ShaderFault::Compiled
+}

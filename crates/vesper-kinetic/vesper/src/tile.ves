@@ -1,0 +1,149 @@
+// @vesper/kinetic::tile: AoSoA rigid-body tiles (src/tile.rs `TiledBodies`).
+//
+// A tile holds TILE_WIDTH bodies, one column per field: TILE_COLUMNS columns
+// of TILE_WIDTH lanes, in the order of `RigidBodyTile` (position x, y, z,
+// inverse mass, velocity x, y, z, compliance, collider asset id, collision
+// layer mask). The words are binary32 bit patterns or integers, so tile
+// `t`, column `c`, lane `l` is word `t * TILE_WORDS + c * TILE_WIDTH + l`
+// and unused lanes of the last tile stay zero (a static, maskless body).
+//
+// A body crosses the boundary as a record of BODY_WORDS words, in the order
+// of the canonical world hash (src/snapshot.ves): position (3), velocity
+// (3), inverse mass, compliance, collider asset id, layer mask.
+
+pub const TILE_WIDTH: u64 = 16;
+pub const TILE_COLUMNS: u64 = 10;
+pub const TILE_WORDS: u64 = 160;
+pub const BODY_WORDS: u64 = 10;
+const LANE_SHIFT: u64 = 4;
+const LANE_MASK: u64 = 15;
+const COLUMN_INV_MASS: u64 = 3;
+
+// The tile column of record field `f`: the velocity fields follow the
+// inverse mass in the tile.
+fn column_of(f: u64) -> u64 {
+    if f == FIELD_INV_MASS {
+        return COLUMN_INV_MASS;
+    }
+    if f >= FIELD_VEL_X && f <= FIELD_VEL_Z {
+        return COLUMN_INV_MASS +% 1 +% (f -% FIELD_VEL_X);
+    }
+    f
+}
+
+// Record fields, by name.
+pub const FIELD_POS_X: u64 = 0;
+pub const FIELD_POS_Y: u64 = 1;
+pub const FIELD_POS_Z: u64 = 2;
+pub const FIELD_VEL_X: u64 = 3;
+pub const FIELD_VEL_Y: u64 = 4;
+pub const FIELD_VEL_Z: u64 = 5;
+pub const FIELD_INV_MASS: u64 = 6;
+pub const FIELD_COMPLIANCE: u64 = 7;
+pub const FIELD_COLLIDER: u64 = 8;
+pub const FIELD_LAYER_MASK: u64 = 9;
+
+// A fixed-length sequence of bodies stored as tiles.
+pub struct TiledBodies {
+    words: ChunkSeq[u32],
+    len: u64,
+}
+
+// The tiles that hold `len` bodies.
+pub fn tile_count(len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    ((len -% 1) >> LANE_SHIFT) +% 1
+}
+
+fn word_at(index: u64, field: u64) -> u64 {
+    let tile = index >> LANE_SHIFT;
+    let lane = index & LANE_MASK;
+    (tile *% TILE_WORDS) +% (column_of(field) *% TILE_WIDTH) +% lane
+}
+
+// Packs `records` (BODY_WORDS words per body) into tiles; `None` when the
+// length is not a whole number of records.
+pub fn from_records(in records: Slice[u32]) -> Option[TiledBodies] {
+    if records.len() % BODY_WORDS != 0 {
+        return Option::None;
+    }
+    let len = records.len() / BODY_WORDS;
+    let total = tile_count(len) *% TILE_WORDS;
+    let mut words: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](total);
+    words.resize(total, 0);
+    for i in 0..len {
+        for f in 0..BODY_WORDS {
+            words.try_set(word_at(i, f), records.try_get((i *% BODY_WORDS) +% f).unwrap_or(0));
+        }
+    }
+    Option::Some(TiledBodies { words, len })
+}
+
+impl TiledBodies {
+    // Number of bodies.
+    pub fn len(in self) -> u64 {
+        self.len
+    }
+
+    // Number of tiles (the last one may be partly unused).
+    pub fn tile_count(in self) -> u64 {
+        tile_count(self.len)
+    }
+
+    // One word of body `index`, `None` past the end.
+    pub fn field(in self, index: u64, field: u64) -> Option[u32] {
+        if index >= self.len || field >= BODY_WORDS {
+            return Option::None;
+        }
+        self.words.try_get(word_at(index, field))
+    }
+
+    // Sets one word of body `index`; false past the end.
+    pub fn set_field(inout self, index: u64, field: u64, value: u32) -> bool {
+        if index >= self.len || field >= BODY_WORDS {
+            return false;
+        }
+        self.words.try_set(word_at(index, field), value);
+        true
+    }
+
+    // Body `index` as a record in `dst` (BODY_WORDS words); false past the
+    // end or when `dst` has another length.
+    pub fn read_record(in self, index: u64, inout dst: Slice[u32]) -> bool {
+        if index >= self.len || dst.len() != BODY_WORDS {
+            return false;
+        }
+        for f in 0..BODY_WORDS {
+            dst.try_set(f, self.words.try_get(word_at(index, f)).unwrap_or(0));
+        }
+        true
+    }
+
+    // Word `i` of the tile array (the layout above), 0 past its end.
+    pub fn word(in self, i: u64) -> u32 {
+        self.words.try_get(i).unwrap_or(0)
+    }
+
+    // Sets word `i` of the tile array; false past its end.
+    pub fn set_word(inout self, i: u64, value: u32) -> bool {
+        if i >= self.words.len() {
+            return false;
+        }
+        self.words.try_set(i, value);
+        true
+    }
+
+    // Words in the tile array: tile_count * TILE_WORDS.
+    pub fn word_count(in self) -> u64 {
+        self.words.len()
+    }
+
+    // The whole word array of the tiles, the layout above.
+    pub fn tile_words(in self) -> ChunkSeq[u32] {
+        let mut r#out: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](self.words.len());
+        r#out.extend(in self.words.as_slice());
+        r#out
+    }
+}

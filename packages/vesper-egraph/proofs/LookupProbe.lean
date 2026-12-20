@@ -3,7 +3,7 @@ namespace Vesper.InternerProof
 open LookupEquations
 
 private theorem hash_tail (init : Base) (q : Array UInt8) (n h i : UInt64) :
-    ∃ hash, Settles (fun fuel => «$block_hash_bytes_10$fuel» fuel n h i q) hash ∧
+    ∃ hash, Settles (fun fuel => «$block_hash_bytes_7$fuel» fuel n h i q) hash ∧
       Settles (fun k => some (hashTail init k n h i q)) hash := by
   by_cases stop : n ≤ i
   · let x := (h ^^^ (h >>> (32 : UInt64))) * 13787848793156543929
@@ -13,11 +13,11 @@ private theorem hash_tail (init : Base) (q : Array UInt8) (n h i : UInt64) :
       cases k with
       | zero => omega
       | succ k =>
-        simp only [hashTail, openH10, show decide (i ≥ n) = true from decide_eq_true stop, ↓reduceIte]
+        simp only [hashTail, openH7, show decide (i ≥ n) = true from decide_eq_true stop, ↓reduceIte]
         rfl
     intro k ge
     obtain ⟨m, rfl⟩ := show ∃ m, k = m+3 from ⟨k-3, by omega⟩
-    simp only [«$block_hash_bytes_10$fuel», show decide (i ≥ n) = true from decide_eq_true stop,
+    simp only [«$block_hash_bytes_7$fuel», show decide (i ≥ n) = true from decide_eq_true stop,
       ↓reduceIte]
     rfl
   have lt := mt UInt64.le_iff_toNat_le.mpr stop
@@ -27,21 +27,21 @@ private theorem hash_tail (init : Base) (q : Array UInt8) (n h i : UInt64) :
   let byte := q[i.toNat]?.getD 0
   let next := (h ^^^ UInt64.ofInt byte.toNat) * 1099511628211
   obtain ⟨hash, ⟨bound, tail⟩, ⟨d, cont⟩⟩ := hash_tail init q n next (i+1)
-  refine ⟨hash, ⟨bound+5, ?_⟩, ⟨d+1, ?_⟩⟩
+  refine ⟨hash, ⟨bound+3, ?_⟩, ⟨d+1, ?_⟩⟩
   case refine_2 =>
     intro k ge
     cases k with
     | zero => omega
     | succ k =>
-      simp only [hashTail, openH10, show decide (i ≥ n) = false from decide_eq_false stop,
+      simp only [hashTail, openH7, show decide (i ≥ n) = false from decide_eq_false stop,
         Bool.false_eq_true, ↓reduceIte]
       specialize cont k (by omega)
       unfold next byte at cont
       cases seen : q[i.toNat]? <;> rw [seen] at cont <;> exact cont
   intro k ge
-  obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ k = m + 5 from ⟨k-5, by omega, by omega⟩
-  simp only [«$block_hash_bytes_10$fuel», show decide (i ≥ n) = false from decide_eq_false stop,
-    Bool.false_eq_true, ↓reduceIte, «$block_hash_bytes_13$fuel», «$block_hash_bytes_14$fuel»]
+  obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ k = m + 3 from ⟨k-3, by omega, by omega⟩
+  simp only [«$block_hash_bytes_7$fuel», show decide (i ≥ n) = false from decide_eq_false stop,
+    Bool.false_eq_true, ↓reduceIte, «$block_hash_bytes_10$fuel», «$block_hash_bytes_11$fuel»]
   specialize tail m lower
   unfold next byte at tail
   cases seen : q[i.toNat]? <;> rw [seen] at tail <;> exact tail
@@ -75,7 +75,7 @@ private theorem hash_blocks (init : Base) (q : Array UInt8) (h i : UInt64) (smal
   have right : i.toNat + 8 ≤ q.size := by omega
   let next := (h ^^^ word q i.toNat) * 1099511628211
   obtain ⟨hash, ⟨bound, tail⟩, ⟨d, cont⟩⟩ := hash_blocks init q next (i+8) small (by omega)
-  refine ⟨hash, ⟨bound+5, ?_⟩, ⟨d+1, ?_⟩⟩
+  refine ⟨hash, ⟨bound+3, ?_⟩, ⟨d+1, ?_⟩⟩
   case refine_2 =>
     intro k ge
     cases k with
@@ -85,7 +85,7 @@ private theorem hash_blocks (init : Base) (q : Array UInt8) (h i : UInt64) (smal
         decide_eq_false stop, Bool.false_eq_true, ↓reduceIte, decide_eq_true right]
       exact cont k (by omega)
   intro k ge
-  obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ k = m + 5 from ⟨k-5, by omega, by omega⟩
+  obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ k = m + 3 from ⟨k-3, by omega, by omega⟩
   simp only [«$block_hash_bytes_1$fuel»,
     show decide (i + 8 > q.size.toUInt64) = false from decide_eq_false stop,
     Bool.false_eq_true, ↓reduceIte, «$block_hash_bytes_4$fuel», «$block_hash_bytes_5$fuel»,
@@ -144,11 +144,10 @@ theorem probe_item (init : Base) (t : Interner) (q : Array UInt8) (h i : UInt64)
     (¬ Hit t q h v ∧ ∀ j, Scan init t q h ((i+1) &&& t.mask) j → Scan init t q h i j) := by
   let id := widen (v-1)
   have pos : id.toNat = (v-1).toNat := widen_nat _
-  have pre (n : Nat) : scan t q h i (n+4) =
-      «$block_Interner::probe_8$fuel» n v i h q t := by
-    simp only [scan, «$block_Interner::probe_1$fuel», slot, «$block_Interner::probe_4$fuel»,
-      «$block_Interner::probe_3$fuel», beq_iff_eq, nz, ↓reduceIte]
-    rfl
+  have pre (n : Nat) : scan t q h i (n+2) =
+      «$block_Interner::probe_5$fuel» n v i h q t := by
+    simp only [scan, «$block_Interner::probe_1$fuel», slot, unwrap_some, «$block_Interner::probe_4$fuel»,
+      beq_iff_eq, nz, ↓reduceIte]
   have advance : ∃ d : Nat, ∀ n ≥ d,
       (Hit t q h v → probeLoop init (n+1) i h q t = i) ∧
       (¬ Hit t q h v → probeLoop init (n+1) i h q t =
@@ -164,13 +163,13 @@ theorem probe_item (init : Base) (t : Interner) (q : Array UInt8) (h i : UInt64)
       intro n enough
       have read : spelling init n t id q = ok := Option.some.inj (cont n enough)
       have fact : ok = true ↔ Hit t q h v := by rw [spec, pos, Hit, and_iff_right matchesHash]
-      simp only [probeLoop, openP1, slot, show UInt64.ofInt (Int.ofNat (v-1).toNat) = id from rfl,
+      simp only [probeLoop, openP1, slot, unwrap_some, show UInt64.ofInt (Int.ofNat (v-1).toNat) = id from rfl,
         beq_iff_eq, nz, ↓reduceIte, saved, read, ← fact]
       cases ok <;> simp
     · refine ⟨0, ?_⟩
       intro n _
       refine ⟨fun hit => (matchesHash hit.1).elim, fun _ => ?_⟩
-      simp only [probeLoop, openP1, slot, show UInt64.ofInt (Int.ofNat (v-1).toNat) = id from rfl,
+      simp only [probeLoop, openP1, slot, unwrap_some, show UInt64.ofInt (Int.ofNat (v-1).toNat) = id from rfl,
         beq_iff_eq, nz, ↓reduceIte, pos]
       cases get : t.hashes[(v-1).toNat]? with
       | none => rfl
@@ -179,8 +178,8 @@ theorem probe_item (init : Base) (t : Interner) (q : Array UInt8) (h i : UInt64)
         simp [ne]
   obtain ⟨d, run⟩ := advance
   have decideStep : ∃ ok, (ok = true ↔ Hit t q h v) ∧ ∃ b : Nat, ∀ n ≥ b,
-      scan t q h i (n + 8) =
-        «$block_Interner::probe_15$fuel» n i h q t ok := by
+      scan t q h i (n + 6) =
+        «$block_Interner::probe_12$fuel» n i h q t ok := by
     by_cases matchesHash : t.hashes[(v-1).toNat]? = some h
     · have saved : t.hashes[id.toNat]? = some h := by rw [pos, matchesHash]
       have inc : id.toNat + 1 < 2^64 := by
@@ -193,26 +192,26 @@ theorem probe_item (init : Base) (t : Interner) (q : Array UInt8) (h i : UInt64)
       intro n enough
       have read : («Interner::spells$fuel» n t id q : Option Bool) = some ok := tail n enough
       rw [pre (n+4)]
-      simp only [«$block_Interner::probe_8$fuel», show UInt64.ofInt (Int.ofNat (v-1).toNat) = id from rfl,
-        saved, «$block_Interner::probe_11$fuel», «$block_Interner::probe_10$fuel»,
-        beq_self_eq_true, ↓reduceIte, «$block_Interner::probe_13$fuel», read]
+      simp only [«$block_Interner::probe_5$fuel», show UInt64.ofInt (Int.ofNat (v-1).toNat) = id from rfl,
+        saved, «$block_Interner::probe_8$fuel», «$block_Interner::probe_7$fuel»,
+        beq_self_eq_true, ↓reduceIte, «$block_Interner::probe_10$fuel», read]
       rfl
     · refine ⟨false, iff_of_false (by decide) (fun x => matchesHash x.1), 0, ?_⟩
       intro n _
       rw [pre (n+4)]
-      simp only [«$block_Interner::probe_8$fuel», show UInt64.ofInt (Int.ofNat (v-1).toNat) = id from rfl, pos]
+      simp only [«$block_Interner::probe_5$fuel», show UInt64.ofInt (Int.ofNat (v-1).toNat) = id from rfl, pos]
       cases get : t.hashes[(v-1).toNat]? with
       | none => rfl
       | some h' =>
         have ne : h' ≠ h := fun e => matchesHash (get.trans (congrArg some e))
-        simp only [«$block_Interner::probe_11$fuel», «$block_Interner::probe_10$fuel»,
+        simp only [«$block_Interner::probe_8$fuel», «$block_Interner::probe_7$fuel»,
           show (h' == h) = false by simp [ne], Bool.false_eq_true, ↓reduceIte]
         rfl
   obtain ⟨ok, spec, bound, step⟩ := decideStep
   cases ok
   · refine Or.inr ⟨mt spec.mpr (by decide), ?_⟩
     rintro j ⟨⟨k, next⟩, ⟨e, cont⟩⟩
-    refine ⟨⟨bound+k+11, ?_⟩, ⟨d+e+1, ?_⟩⟩
+    refine ⟨⟨bound+k+9, ?_⟩, ⟨d+e+1, ?_⟩⟩
     case refine_2 =>
       intro n ge
       cases n with
@@ -222,17 +221,17 @@ theorem probe_item (init : Base) (t : Interner) (q : Array UInt8) (h i : UInt64)
         rw [(run n (by omega)).2 (mt spec.mpr (by decide))]
         exact cont n (by omega)
     intro n ge
-    obtain ⟨m, lower, rfl⟩ := show ∃ m, bound+k ≤ m ∧ n = m+11 from ⟨n-11, by omega, by omega⟩
+    obtain ⟨m, lower, rfl⟩ := show ∃ m, bound+k ≤ m ∧ n = m+9 from ⟨n-9, by omega, by omega⟩
     rw [step (m+3) (by omega)]
     exact next m (by omega)
-  · refine Or.inl ⟨spec.mp rfl, ⟨bound+11, ?_⟩, ⟨d+1, ?_⟩⟩
+  · refine Or.inl ⟨spec.mp rfl, ⟨bound+9, ?_⟩, ⟨d+1, ?_⟩⟩
     case refine_2 =>
       intro n ge
       cases n with
       | zero => omega
       | succ n => exact congrArg some ((run n (by omega)).1 (spec.mp rfl))
     intro n ge
-    obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ n = m+11 from ⟨n-11, by omega, by omega⟩
+    obtain ⟨m, lower, rfl⟩ := show ∃ m, bound ≤ m ∧ n = m+9 from ⟨n-9, by omega, by omega⟩
     rw [step (m+3) (by omega)]
     rfl
 

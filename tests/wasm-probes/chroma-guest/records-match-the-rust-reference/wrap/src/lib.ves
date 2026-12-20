@@ -1,0 +1,238 @@
+// Replays data/chroma.golden against the Chroma guest, in this module: the
+// guest's exports are called as functions, and the source is handed to
+// `highlight` at the address of a buffer of this program. Each line of the
+// golden is `kind|name|field|field`:
+//
+//   full|NAME|SOURCE|RECORDS     the source and every wire record, in hex
+//   digest|NAME|COUNT|FNV1A      a 4 KiB source (`base`, or `edit-N`: `base`
+//                                with an `x` inserted) by record count and digest
+//   error|NAME|SOURCE|CODE       the source and the `chroma_error()` code
+use @vesper/chroma-wasm::{chroma_alloc, chroma_error, chroma_output_ptr, highlight};
+use @vesper-std/wasm::{wasm_memory_address, wasm_memory_copy};
+
+const FIELD_SEPARATOR: u8 = 124;
+const LINE_BREAK: u8 = 10;
+const KIND_FULL: u8 = 102;
+const KIND_DIGEST: u8 = 100;
+const NAME_BASE: u8 = 98;
+// The name `edit-` that a digest line may start with, and where its number is.
+const EDIT_PREFIX_BYTES: u64 = 5;
+const FIELD_KIND: u64 = 0;
+const FIELD_NAME: u64 = 1;
+const FIELD_THIRD: u64 = 2;
+const FIELD_FOURTH: u64 = 3;
+// The first line of the golden holds the source the 4 KiB buffer repeats.
+const SAMPLE_BYTES: u64 = 4096;
+const EDIT_STRIDE: u64 = 61;
+const EDIT_BYTE: u8 = 120;
+const CONTINUATION_MASK: u8 = 192;
+const CONTINUATION_BITS: u8 = 128;
+const RECORD_BYTES: u64 = 16;
+const FAILED: u32 = 4294967295;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_A: u8 = 97;
+const DIGIT_LETTER_BASE: u64 = 87;
+const DIGIT_ZERO_BASE: u64 = 48;
+const HEX_RADIX: u64 = 16;
+const DECIMAL_RADIX: u64 = 10;
+const BYTE_HEX_DIGITS: u64 = 2;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+// The fewest cases the golden holds (recorded: 4 samples, `base`, 64 edits and 1 error).
+const LEAST_CASES: u64 = 70;
+
+fn golden() -> Str {
+    include_str("data/chroma.golden")
+}
+
+fn byte_at(in text: Slice[u8], i: u64) -> u8 {
+    text.try_get(i).unwrap_or(0)
+}
+
+fn hex_digit(b: u8) -> u64 {
+    if b >= ASCII_ZERO && b <= ASCII_NINE {
+        widen_u64(b) -% DIGIT_ZERO_BASE
+    } else {
+        widen_u64(b) -% DIGIT_LETTER_BASE
+    }
+}
+
+fn parse_number(in text: Slice[u8], radix: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..text.len() {
+        value = value *% radix +% hex_digit(byte_at(in text, i));
+    }
+    value
+}
+
+// The bytes the hex digits of `text` spell.
+fn decode_hex(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let count = text.len() / BYTE_HEX_DIGITS;
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    for i in 0..count {
+        let pair = hex_digit(byte_at(in text, i *% BYTE_HEX_DIGITS)) *% HEX_RADIX
+            +% hex_digit(byte_at(in text, i *% BYTE_HEX_DIGITS +% 1));
+        bytes.push(wrapping_u8(pair));
+    }
+    bytes
+}
+
+fn fnv1a(in bytes: Slice[u8]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for i in 0..bytes.len() {
+        hash = (hash ^ widen_u64(byte_at(in bytes, i))) *% FNV_PRIME;
+    }
+    hash
+}
+
+// The `index`th field of the line `text[start..end]`, as its start and end.
+fn field(in text: Slice[u8], start: u64, end: u64, index: u64) -> (u64, u64) {
+    let mut from = start;
+    let mut seen: u64 = 0;
+    let mut at = start;
+    while at < end {
+        if byte_at(in text, at) == FIELD_SEPARATOR {
+            if seen == index {
+                return (from, at);
+            }
+            seen = seen +% 1;
+            from = at +% 1;
+        }
+        at = at +% 1;
+    }
+    (from, end)
+}
+
+// The 4 KiB buffer: the first golden sample, repeated and cut at a character.
+fn base_source(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let (a, b) = field(in text, 0, line_end(in text, 0), FIELD_THIRD);
+    let sample = decode_hex(in text[a..b]);
+    let mut bytes = ChunkSeq::with_capacity[u8](SAMPLE_BYTES +% sample.len());
+    while bytes.len() < SAMPLE_BYTES {
+        for i in 0..sample.len() {
+            bytes.push(byte_at(in sample.as_slice(), i));
+        }
+    }
+    let mut cut = SAMPLE_BYTES;
+    while (byte_at(in bytes.as_slice(), cut) & CONTINUATION_MASK) == CONTINUATION_BITS {
+        cut = cut -% 1;
+    }
+    bytes.truncate(cut);
+    bytes
+}
+
+// `base` with an `x` inserted at the `n`th stride, backed to a character.
+fn edit_source(in text: Slice[u8], n: u64) -> ChunkSeq[u8] {
+    let base = base_source(in text);
+    let mut at = (n *% EDIT_STRIDE) % base.len();
+    while (byte_at(in base.as_slice(), at) & CONTINUATION_MASK) == CONTINUATION_BITS {
+        at = at -% 1;
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](base.len() +% 1);
+    for i in 0..base.len() {
+        if i == at {
+            bytes.push(EDIT_BYTE);
+        }
+        bytes.push(byte_at(in base.as_slice(), i));
+    }
+    bytes
+}
+
+fn line_end(in text: Slice[u8], start: u64) -> u64 {
+    let mut at = start;
+    while at < text.len() && byte_at(in text, at) != LINE_BREAK {
+        at = at +% 1;
+    }
+    at
+}
+
+// The `count` records the guest left at `chroma_output_ptr()`, copied out.
+fn output_records(count: u32) -> ChunkSeq[u8] {
+    let length = widen_u64(count) *% RECORD_BYTES;
+    let mut records = ChunkSeq::with_capacity[u8](length);
+    records.resize(length, 0);
+    wasm_memory_copy(
+        chroma_output_ptr(),
+        wasm_memory_address(records.as_slice()),
+        wrapping_u32(length),
+    );
+    records
+}
+
+// 0 when the guest answers the recorded result for the line, else 1. The
+// heap goes back to its base first, as the host's `chroma_alloc` does.
+fn check_line(in text: Slice[u8], start: u64, end: u64) -> u64 {
+    let (ks, ke) = field(in text, start, end, FIELD_KIND);
+    let (ns, ne) = field(in text, start, end, FIELD_NAME);
+    let (as_, ae) = field(in text, start, end, FIELD_THIRD);
+    let (bs, be) = field(in text, start, end, FIELD_FOURTH);
+    let kind = byte_at(in text, ks);
+    chroma_alloc(0);
+    let source = if kind == KIND_DIGEST {
+        if byte_at(in text, ns) == NAME_BASE {
+            base_source(in text)
+        } else {
+            edit_source(
+                in text,
+                parse_number(in text[(ns +% EDIT_PREFIX_BYTES)..ne], DECIMAL_RADIX),
+            )
+        }
+    } else {
+        decode_hex(in text[as_..ae])
+    };
+    let address = wasm_memory_address(source.as_slice());
+    let count = highlight(address, wrapping_u32(source.len()));
+    if kind == KIND_FULL {
+        let expected = decode_hex(in text[bs..be]);
+        if widen_u64(count) *% RECORD_BYTES != expected.len() {
+            return 1;
+        }
+        let records = output_records(count);
+        if fnv1a(in records.as_slice()) != fnv1a(in expected.as_slice()) {
+            return 1;
+        }
+        let mut i: u64 = 0;
+        while i < expected.len() {
+            if byte_at(in records.as_slice(), i) != byte_at(in expected.as_slice(), i) {
+                return 1;
+            }
+            i = i +% 1;
+        }
+        0
+    } else if kind == KIND_DIGEST {
+        if widen_u64(count) != parse_number(in text[as_..ae], DECIMAL_RADIX) {
+            return 1;
+        }
+        let records = output_records(count);
+        if fnv1a(in records.as_slice()) != parse_number(in text[bs..be], HEX_RADIX) {
+            return 1;
+        }
+        0
+    } else {
+        if count != FAILED
+            || widen_u64(chroma_error()) != parse_number(in text[bs..be], DECIMAL_RADIX)
+        {
+            return 1;
+        }
+        0
+    }
+}
+
+pub fn main() -> u64 {
+    let text = golden().as_bytes();
+    chroma_alloc(0);
+    let mut start: u64 = 0;
+    let mut cases: u64 = 0;
+    let mut differ: u64 = 0;
+    while start < text.len() {
+        let end = line_end(in text, start);
+        differ = differ +% check_line(in text, start, end);
+        cases = cases +% 1;
+        start = end +% 1;
+    }
+    if cases < LEAST_CASES {
+        return differ +% 1;
+    }
+    differ
+}

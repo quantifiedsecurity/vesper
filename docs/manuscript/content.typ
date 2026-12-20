@@ -145,13 +145,13 @@ Six research streams inform the calculus and compiler pipeline. Each row identif
     table.header([*Research stream*], [*Source*], [*Application in Vesper*]),
     [Modal ownership],
     [#link("https://oxcaml.org/documentation/modes/intro/")[OxCaml modes]],
-    [Separate usage, portability, contention and release order. Structural strengthening must respect field floors and any evidence required for isolation.],
+    [Like OxCaml, Vesper separates usage, portability and contention. Vesper also tracks release order. Structural strengthening must respect field floors and any evidence required for isolation.],
     [Mutable value semantics],
-    [#link("https://doi.org/10.1145/3735592")[_Tree Borrows_]],
-    [Track access to places. Vesper checks field paths and intervals at calls. Tree Borrows describes a dynamic aliasing model for Rust.],
+    [#link("https://doi.org/10.5381/jot.2022.21.2.a2")[Racordon et al.], #link("https://doi.org/10.1145/3735592")[_Tree Borrows_]],
+    [Mutate part of a value in place while keeping distinct values independent. Vesper checks field paths and intervals at calls. Tree Borrows describes a dynamic aliasing model for Rust.],
     [Lexical effects],
-    [#link("https://doi.org/10.1145/3704841")[_Affect_]],
-    [Restrict reuse of captured continuations. An affine continuation can be discarded, so its capture must also be safe to discard.],
+    [#link("https://doi.org/10.1145/3689770")[Ma et al.], #link("https://doi.org/10.1145/3704841")[_Affect_]],
+    [Ma et al. give handlers lexical scope through capabilities. Affect restricts reuse of captured continuations. An affine continuation can be discarded, so its capture must also be safe to discard.],
     [Liquid refinements],
     [#link("https://doi.org/10.1145/3591283")[_Flux: Liquid Types for Rust_]],
     [Use ownership facts to justify strong updates. A solver must establish the relevant path and alias premises before an old fact can be replaced.],
@@ -160,7 +160,7 @@ Six research streams inform the calculus and compiler pipeline. Each row identif
     [Represent changed state in the function result. Second-class projections let a caller recover the updated place at the call boundary.],
     [Equality saturation],
     [#link("https://doi.org/10.1145/3434304")[_egg_]],
-    [Require evidence that a rewrite preserves observations. Removing an expression can remove an overflow failure even when its numerical result is unused.],
+    [An e-graph groups equivalent terms. Vesper requires evidence that a rewrite preserves observations. Removing an expression can remove an overflow failure even when its numerical result is unused.],
   ),
   kind: table,
 )
@@ -169,18 +169,18 @@ Three distinctions matter when applying these ideas.
 
 - A field path identifies a location. To write through it, the checker also needs exclusive permission. Shared reads can overlap. For slices with unknown endpoints, the caller must establish disjointness before two exclusive loans can coexist.
 - Resuming a continuation twice could duplicate an owner. Resuming it zero times could lose one. A linear continuation rules out both outcomes in the typed model. Compiling it with register evidence requires a separate argument about captured frames, dispatch and unwind.
-- A quantifier-free verification condition in a supported logic can be decided without solving arbitrary invariant inference. A strong update must invalidate stale facts through aliases. An erased `@0` permission must have no observable influence on execution. Neither obligation follows from a successful arithmetic query.
+- A quantifier-free verification condition in a supported decidable fragment such as linear integer arithmetic can be decided without solving arbitrary invariant inference. A strong update must invalidate stale facts through aliases. An erased `@0` permission must have no observable influence on execution. Neither obligation follows from a successful arithmetic query.
 
 === 1.2 Structural Limitations of Prior Affine Systems Languages
 <ch-1-2>
 
 Consider a log writer that owns a buffer until the device finishes reading it. Five design choices determine where the writer must supply evidence.
 
-+ *Finalization.* Rust permits #link("https://doc.rust-lang.org/std/mem/fn.forget.html")[forgetting a value]. A destructor has no ordinary error result and can panic. A consuming method can report an error, but even a call made exactly once needs a storage contract to establish completion.
-+ *Suspension.* A self-referential future may require #link("https://doc.rust-lang.org/std/pin/")[pinning]. Dropping a pending future can leave earlier writes visible. A safe cancellation point needs either a restored invariant or a new owner responsible for completion.
++ *Finalization.* Rust permits #link("https://doc.rust-lang.org/std/mem/fn.forget.html")[forgetting a value]. A #link("https://doc.rust-lang.org/std/ops/trait.Drop.html#method.drop")[destructor] has no ordinary error result and can panic. A consuming method can report an error, but even a call made exactly once needs a storage contract to establish completion.
++ *Suspension.* A self-referential future may require #link("https://doc.rust-lang.org/std/pin/")[pinning]. Cancelling a pending #link("https://docs.rs/tokio/latest/tokio/io/trait.AsyncWriteExt.html#method.write_all")[Tokio `write_all`] can leave a prefix written. A safe cancellation point needs either a restored invariant or a new owner responsible for completion.
 + *Borrowing.* Rust supports #link("https://doc.rust-lang.org/nomicon/borrow-splitting.html")[disjoint field borrows]. A method borrowing the entire receiver may hide that split from its caller. A projected parameter exposes the fields the method needs.
-+ *Build authority.* An unrestricted build script can exercise the host process's permissions. A package ceiling must constrain transitive tools, generated code and editor invocations as well as the final executable.
-+ *Extraction.* A returned mutable reference can delay the point at which an update becomes visible to its original owner. Aeneas uses backward functions to express such updates. Vesper's second-class projections restrict which borrows can escape, making that point explicit for supported calls.
++ *Build authority.* An unrestricted #link("https://doc.rust-lang.org/cargo/reference/build-scripts.html#life-cycle-of-a-build-script")[Cargo build script] can exercise the host process's permissions. A package ceiling must constrain transitive tools, generated code and editor invocations as well as the final executable.
++ *Extraction.* A returned mutable reference can delay the point at which an update becomes visible to its original owner. #link("https://doi.org/10.1145/3547647")[_Aeneas_] uses backward functions to express such updates. Vesper's second-class projections restrict which borrows can escape, making that point explicit for supported calls.
 
 === 1.3 Core Architectural Pillars of Vesper
 <ch-1-3>
@@ -279,12 +279,12 @@ The executable checks seven cases, including competing failures and the last saf
 <ch-2>
 #chapter-deck[Identifier Classes, Generics, Refinement Sigils, and Normative LL(2) Grammar]
 
-Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 encoded. #link(<ch-2-2>)[Section 2.2] specifies the normative LL(2) surface grammar, which is machine-verified conflict-free by `crates/vesper-syntax/src/ll2_grammar.rs`. The self-hosted front end (`packages/vesper-front`) parses `.ves` modules, and a separate parser reads `.vsys` FFI bindings. In `f[k](x)`, a bare lowercase argument is always an index, while effect-row arguments use explicit `eff` (`f[eff r](x)` or `f[eff [Log | r]](x)`) and value arguments use `@` (`@16`, `@weight`), as specified in #link(<ch-2-2>)[Section 2.2].
+Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 encoded. #link(<ch-2-2>)[Section 2.2] specifies the normative LL(2) surface grammar, which is machine-verified conflict-free by `crates/vesper-oracles/tests/ll2_grammar.rs`. The self-hosted front end (`packages/vesper-front`) parses `.ves` modules, and a separate parser reads `.vsys` FFI bindings. In `f[k](x)`, a bare lowercase argument is always an index, while effect-row arguments use explicit `eff` (`f[eff r](x)` or `f[eff [Log | r]](x)`) and value arguments use `@` (`@16`, `@weight`), as specified in #link(<ch-2-2>)[Section 2.2].
 
 === 2.1 Deterministic Lookahead Design Invariants
 <ch-2-1>
 
-These six invariants govern the deterministic two-token lookahead of #link(<ch-2-2>)[Section 2.2], whose left-factored productions are machine-verified to have zero `FIRST_2`/`FOLLOW_2` conflicts by `crates/vesper-syntax/src/ll2_grammar.rs` and exercised by `crates/vesper-syntax/tests/chapter2_conformance.rs` and `crates/vesper-syntax/tests/chapter2_e2e_suite.rs`:
+These six invariants govern the deterministic two-token lookahead of #link(<ch-2-2>)[Section 2.2], whose left-factored productions are machine-verified to have zero `FIRST_2`/`FOLLOW_2` conflicts by `crates/vesper-oracles/tests/ll2_grammar.rs` and exercised by `crates/vesper-syntax/tests/chapter2_conformance.rs` and `crates/vesper-syntax/tests/chapter2_e2e_suite.rs`:
 
 + Type parameters and type arguments use `[...]` in place of `<...>`, and lexical rules partition `UpperIdent` (nominal types, traits, effects, enum variants, named models) from `LowerIdent` (values, functions, fields, lexical capability labels, effect-row variables, clock binders). Case alone does not separate lower-case effect-row or clock arguments from index expressions, so explicit markers handle that boundary.
 + Dependent value and refinement arguments inside `[...]` carry a leading `'@'` sigil (`Slice[u8, @len]`, `BoundedVec[T, @len, @cap]`), separating refinement index expressions from `UpperIdent` type arguments and explicit `eff` row arguments in *LL(1)*.
@@ -298,7 +298,7 @@ These six invariants govern the deterministic two-token lookahead of #link(<ch-2
 
 The expression `r.seq[T]()` uses the ordinary generic method call syntax. The receiver must resolve to a live region capability for the built-in constructor to apply. The result type `RegionSeq[r, T]` names that capability first. For a function declaring `[r: Region]`, the call `enqueue[scratch: Region](inout work, node)` supplies the actual capability explicitly. #link(<ch-12>)[Chapter 13] defines the lifetime and storage rules.
 
-`crates/vesper-syntax/src/ll2_grammar.rs` checks the encoded productions for undefined, unreachable and unproductive nonterminals and overlapping two-token prediction sets. It computes each set to a fixed point. `checked_predictions` then walks the productions from right to left. It checks the end marker, the prefix and suffix constraints at every occurrence and the choice of production for every predicted prefix. For any lookahead depth, `LL.verified_trace` proves that two complete leftmost derivations of the same token sequence choose identical alternatives when both sweeps have stabilized and the prediction sets are disjoint. `Predictions::parse_trace` records the local alternative number at each expansion. It charges one step per expansion or matched terminal, including a step for every empty production. An exhausted budget leaves the input undecided. For tables representing the stabilized prediction sets, `LL.verified_parser` proves that the Lean stack parser returns a trace exactly when it is a complete derivation within budget. The companion certificate checker verifies finite FIRST and FOLLOW facts directly. It checks every prediction against its production number and every recorded decision against its prediction. For every table it accepts, `certified_execution` proves that a reverse stack with the bounded EOF buffer returns a trace exactly when the input has that complete derivation within budget. `aspect manuscript grammar-evidence` exports the Rust tables for this check and compares selected Rust executions with the Lean stack. `Wire.accepted` connects the actual certificate text to the checked productions in source order, the recorded predictions and every tested trace or error. It proves a property of the received text. Establishing that Rust exports its entire internal state faithfully remains a separate obligation. The printed grammar below uses shorthand. The check does not establish equivalence to that shorthand or to either production parser. For bracket suffixes, the first token of an operand can determine whether the parser reads a type or an index. For example, `f[T](x)` instantiates a generic, while `f[(T)](x)` calls the value indexed by the parenthesized expression. The tests compare predictions with parsed calls, including `eff` and `dyn` used as variables. Endian wire spellings such as `u16be` begin type arguments. A bare `f32` or `f64` also begins a type argument, while a `from_bits` constructor qualified by that float kind begins an index expression. The extracted dispatcher checks the significant token kinds and contextual words. Resolving a qualified `dyn` path can inspect a third token. The two-token result for the encoded grammar alone does not justify this contextual classification.
+`crates/vesper-oracles/tests/ll2_grammar.rs` checks the encoded productions for undefined, unreachable and unproductive nonterminals and overlapping two-token prediction sets. It computes each set to a fixed point. `checked_predictions` then walks the productions from right to left. It checks the end marker, the prefix and suffix constraints at every occurrence and the choice of production for every predicted prefix. For any lookahead depth, `LL.verified_trace` proves that two complete leftmost derivations of the same token sequence choose identical alternatives when both sweeps have stabilized and the prediction sets are disjoint. `Predictions::parse_trace` records the local alternative number at each expansion. It charges one step per expansion or matched terminal, including a step for every empty production. An exhausted budget leaves the input undecided. For tables representing the stabilized prediction sets, `LL.verified_parser` proves that the Lean stack parser returns a trace exactly when it is a complete derivation within budget. The companion certificate checker verifies finite FIRST and FOLLOW facts directly. It checks every prediction against its production number and every recorded decision against its prediction. For every table it accepts, `certified_execution` proves that a reverse stack with the bounded EOF buffer returns a trace exactly when the input has that complete derivation within budget. `aspect manuscript grammar-evidence` exports the Rust tables for this check and compares selected Rust executions with the Lean stack. `Wire.accepted` connects the actual certificate text to the checked productions in source order, the recorded predictions and every tested trace or error. It proves a property of the received text. Establishing that Rust exports its entire internal state faithfully remains a separate obligation. The printed grammar below uses shorthand. The check does not establish equivalence to that shorthand or to either production parser. For bracket suffixes, the first token of an operand can determine whether the parser reads a type or an index. For example, `f[T](x)` instantiates a generic, while `f[(T)](x)` calls the value indexed by the parenthesized expression. The test compares predictions with the results the Rust parser recorded for those calls, including `eff` and `dyn` used as variables. Endian wire spellings such as `u16be` begin type arguments. A bare `f32` or `f64` also begins a type argument, while a `from_bits` constructor qualified by that float kind begins an index expression. The extracted dispatcher checks the significant token kinds and contextual words. Resolving a qualified `dyn` path can inspect a third token. The two-token result for the encoded grammar alone does not justify this contextual classification.
 
 The EBNF below summarizes the normative surface grammar whose left-factored core BNF encoding is checked from start symbol `ScriptFile` (covering optional UTF-8 BOM, shebang, inner doc comments, and `Module`, with zero `FIRST_2`/`FOLLOW_2` conflicts across core productions; the production parser in `packages/vesper-front` additionally uses bounded bracket lookahead `bracket_type_ahead` to distinguish nested tensor shape lists `Tensor[DType, [D1, D2]]` from array types `[T; N]` and associated-type projections `[T as Trait]::Assoc`). Key disambiguations include: `PackageRoot` (`@pkg/sub`) as a single root token disjoint from `@index`; `NonEffType` in return positions so trailing `eff [...]` attaches to the enclosing function; `HeaderExpr` excluding bare struct literals before `{`; `LetInitExpr` excluding bare `if` before `let ... else`; comma-separated `MatchArm`/`OpClause` lists; `RefinePat` in `is` refinements; and requiring a `Block` body when a closure specifies `-> T` or `eff [...]`.
 
@@ -704,7 +704,7 @@ ScriptFile   ::= UTF8BOM? ShebangLine? InnerDocLine* Module ;
 ShebangLine  ::= '#!' (![\r\n] ANY)* ('\r'? '\n' | EOF) ;
 ```
 
-`ScriptFile` is the verified start symbol in `crates/vesper-syntax/src/ll2_grammar.rs`. Stage 1 records the BOM and shebang as lossless `TokenKind::Bom` and `TokenKind::Shebang` trivia. Chroma classifies the shebang as `CommentTrivia`, and `vesper fmt` preserves the header bytes. The script loader reads the TOML fence before processing `use` declarations or items. It reports `E0115` for duplicate or malformed fences and misplaced inner doc comments. POSIX kernel launch requires `#!` at byte zero and an LF-terminated interpreter line. The Vesper reader also accepts a BOM and CRLF when invoked explicitly.
+`ScriptFile` is the verified start symbol in `crates/vesper-oracles/tests/ll2_grammar.rs`. Stage 1 records the BOM and shebang as lossless `TokenKind::Bom` and `TokenKind::Shebang` trivia. Chroma classifies the shebang as `CommentTrivia`, and `vesper fmt` preserves the header bytes. The script loader reads the TOML fence before processing `use` declarations or items. It reports `E0115` for duplicate or malformed fences and misplaced inner doc comments. POSIX kernel launch requires `#!` at byte zero and an LF-terminated interpreter line. The Vesper reader also accepts a BOM and CRLF when invoked explicitly.
 
 
 === 2.3 Surface Revisions and Proposals
@@ -3060,6 +3060,10 @@ Within one package, Loom follows nested feature references until no new request 
 A visit marks the package reached. It reuses a previous node only on a repeat visit with a cached node and an unchanged feature row. Otherwise Loom saves the expanded features, clears the package’s requirement row and adds its declared capabilities. `visit_start` proves the saved row agrees with the feature closure in either case. On a refresh, only declared features present in the saved row contribute dependency names, capabilities and system requirements. `visit_requirements` proves the resulting capability row is the union of the package ceiling and the effects of those reachable features.
 
 On a refreshed visit, Loom records mandatory dependencies and the optional dependencies named by reachable features. `visit_dependencies` proves that these indices retain input order, including parallel occurrences. A missing package produces a diagnostic. A version mismatch also produces a diagnostic and still forwards requested features. A transfer to a selected dependency takes the union of the target request row and the dependency’s requested features. `transfer_features` proves that the transfer appends the target to the queue exactly when the package is unreached or its request row grows. `dispatch_rows` and `dispatch_queue` extend these results to the complete dependency list. After dispatch, Loom clears marks for every dependency name in the manifest's features. Repeated names leave the marks clear. Loom sorts the native edge indices by name ID and then requirement text ID. It retains one request per ID pair, checks the selected native versions and reports missing or mismatched versions. `visit_complete` covers one call with valid input tables and enough storage. The final block records the start and length of each of the package's two edge spans.
+
+With enough space for the feature queue and edge buffers, a refresh either reaches a package for the first time or saves another feature. A cache hit consumes a queue entry. A reached package with unsaved requests still has a pending queue entry. Consequently, when the loop ends, each reached package's requested and saved feature rows agree. The proof of `schedule_complete` allows cycles and repeated entries.
+
+Given valid decoded dependency and budget spans, initialized storage and clear work flags, `scheduled_graph` derives the packed forward table and its budget obligations from the visits. A refresh appends a run of dependency indices and preserves every other package's run. Repeated refreshes may leave unused indices in the buffer. With space for nodes and diagnostics, `scheduled_snapshot` composes the generated calls `run_visits` and `complete_snapshot` at a common fuel bound. It relates the committed snapshot and the escalation decision to the graph produced by the queue.
 
 The generated prerelease comparison terminates for any pair of IDs. `prerelease_order` relates equal IDs, absence and the identifier comparison to the generated fuel companion. The emitted version matcher requires all comparators to pass. For a prerelease it also requires a comparator with the same major, minor and patch and a nonempty prerelease. `requirement_match` proves both conditions using the generated identifier order. For valid source intervals and representable pool growth, `mismatch_report` proves the exact bytes and interval of the version mismatch report.
 
@@ -10791,7 +10795,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cast_grows", "combine_grows", "iteration_progress", "trace_exists", "trace_replay", "trace_unique", "loop_total", chapter: 1)],
   [On every live back edge the left height strictly increases. A halted parser has rank zero. These facts give termination, a unique result and sufficient fuel for the actual core infix loop from any left operand and shared minimum, provided error and recursive callbacks preserve the core profile and height condition. The remaining parser, including the imported bodies, still needs verification.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "prefix_decision", "prefix_split", "prefix_postfix", "prefix_unary", "prefix_exact", "start_shape", chapter: 1)],
-  [The generated parser saves the event checkpoint before testing the four unary starts. A unary start consumes its token and calls binary parsing at power 24. Otherwise the postfix wrapper receives the incoming pipeline flag. The proof checks source span, height and purity, including folding a negated integer.],
+  [The generated parser saves the event checkpoint before testing the four unary starts. A unary start consumes its token and calls binary parsing at power 24. A leading minus records the token end if the imported range check flags a wide integer. The parser reports overflow only when the returned operand ends at that recorded position and the position differs from the missing-text sentinel. The imported range check still needs correspondence to integer classification. With no unary start the postfix wrapper receives the incoming pipeline flag. The proof checks source span, height and purity, including folding a negated integer.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "room_wrapper", "prefix_room", "trace_room", "binary_inner_total", "inner_unique", "binary_return_depth", "binary_operand_total", chapter: 1)],
   [The inner binary program reaches a unique result from its opening token. The operand wrapper restores depth and agrees with the generated fuel equations when supplied that program. This uses a shared byte-sized minimum and the core and height conditions above for all imported inner bodies, including postfix. The recursive imports still need correspondence to their concrete bodies.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "error_call", "error_exact", "error_frame", "error_room", "error_handler", "error_bound", "binary_with_errors", chapter: 1)],
@@ -10948,6 +10952,14 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The region, loop and leading alternatives also preserve these fields under the branch contracts. This includes the scoped-item start adjustment and both bumps.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "dispatch_links", "linked_frames", "linked_expression", chapter: 1)],
   [The actual bump and binary entry fuel programs supply the corresponding operations. The other expression variants still require preservation proofs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "expr_mono", "binary_pair_same", "dispatch_same", chapter: 1)],
+  [On deeper core inputs it suffices for both the binary and expression callbacks to agree. Dispatch uses the selected branch and the generated bump and binary programs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "configure_frame", "linked_next", "linked_same", chapter: 1)],
+  [Each unfolding installs the expression dispatch that calls the supplied binary body. Two such unfoldings agree whenever their binary bodies agree on deeper inputs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "joint_layers", "joint_close", "joint_parser", "joint_unique", chapter: 1)],
+  [Binary and expression calls share a fixed point. The binary unfoldings stabilize. At the fixed point both outputs agree across loop seeds for the same remaining branches and postfix body.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "joint_execution", chapter: 1)],
+  [The emitted expression wrapper, binary body and index-preserving calls use that same pair. The result assumes core parsing with height headroom, a byte precedence floor and preservation by the other expression and postfix bodies.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "parser_operator", "update_distinct", "indexed_dispatch", "completed_dispatch", chapter: 1)],
   [The front-end precedence and AST decision for `<=` and `+%` agree for every minimum binding power on the core path. The decision and exact registered source range use the same row. The update `+%=` follows a separate path. This proves the index, consume and decision functions at an operator cursor. The complete parser and surface operators remain outside this result.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "allocate_exact", "read_expr_exact", "narrow_wide", "store_expr_exact", "append_binary_exact", "append_binary_full", chapter: 1)],
@@ -11052,8 +11064,14 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [A direct site starts with two distinct live value identifiers and a writable source block. Allocating a continuation provides the entry, both parameters and an empty predecessor list. The semantic transfer of the linked leaf’s reply updates only those two incoming identifiers.],
   [#_evidence("ArenaCorrespondence", "direct_registration", "direct_link", "direct_total")],
   [Without any intervening clause instructions, the new block has exactly one predecessor, the stored jump. For arbitrary schedules of these direct sites the result, cursor and work agree with linked execution under the stated calling convention. This uses a semantic transfer from the reply to SSA. The machine implementation of that transfer remains to be proved.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "valid_frame", "block_frame", "arguments_frame", "fail_frame", "mark_frame", "make_inst_frame", "packed_frame", "push_frame", chapter: 1)],
+  [The builder writes back only the fields selected by each call. For validation, failure, status changes, instruction creation and operand packing, those writes reconstruct the full returned record.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "prepare_frame", "prepared_fields", "register_frame", "register_pair_frame", chapter: 1)],
+  [Preparing a predecessor row and registering one or two successors preserve the unrelated SSA fields.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "one_result", "straight_run", "straight_report", "straight_build", chapter: 1)],
   [For an open block, the generated single-result path creates one value and appends the defining instruction. This covers arbitrary non-terminating instruction data outside the branch classes, with or without a recorded source location.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "direct_result", "result_agreement", "single_build_agreement", chapter: 1)],
+  [For valid arguments and representable lengths in a writable block with no pending error, the direct path for a straight-line instruction agrees with the general builder given one result type. With sufficient fuel both return the same result and builder state.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "single_run", "single_report", "single_exact", "binary_exact", chapter: 1)],
   [The emitted one-result and binary builders validate and pack the arguments before creating a result. The generated fuel functions agree for every valid argument vector and every supported binary opcode.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "append_results", "allocated_one", "result_reads", "result_type", "mark_ready", "ensure_ready", chapter: 1)],
@@ -11179,7 +11197,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "park_calls", "pair_return", "park_path", "emitted_park", chapter: 1)],
   [The shared park emitter writes the five request fields, calls the imported function, checks the returned pointer and identity and tests the three response kinds in order. The generated fuel equation decomposes at the call and the response loads. The decomposition assumes agreement at each stage. The park emitter proof below derives it from the initial builder and import conditions.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "return_loop", "call_entry", "invoke_calls", "return_path_one", "invoke_path", chapter: 1)],
-  [For a one-result import the signature loop reads the ABI type and builds the call with the supplied function reference and context.],
+  [For a one-result import the builder reads the ABI type directly and builds the call with the supplied function reference and context. Only calls with multiple results borrow a pooled vector for the result types.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "invoke_exact", "fetch_result", "received", chapter: 1)],
   [With room for the call, a valid context and that signature, the emitted call and its fuel companion agree. The builder reports one result and retrieves the fresh SSA identifier. Linking the import to the runtime is a separate obligation.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "constant_path", "make_constant", "save_call", "write_field", chapter: 1)],
@@ -11258,12 +11276,24 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Rehashing starts with an empty table twice the original size. Each old key occurs at most once, and the new linear search reaches a vacancy before placing the old value there.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "row_end", "row_skip", "row_copy", "seek_keys", "same_index", "copy_end", "rows_exact", "fill_complete", "fill_step", "fill_exact", "grow_exact", chapter: 1)],
   [The emitted fill, scan and collision loops for growth finish with all occupied old rows represented. The result includes every loop’s executable and fuel equations.],
-  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "value_read", "value_source", "preserved_growth", "prep", "fresh_path", "resized_path", "define_exact", "define_read", "defined_again", chapter: 1)],
-  [The production load check selects the insertion path with or without growth. For an indexed table with aligned arrays, a vacancy and representable growth, either path preserves existing live definitions and installs the new value.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "value_read", "value_source", "preserved_growth", "prep", "fresh_path", "resized_path", "Defined.frame", "define_exact", "define_read", "defined_again", chapter: 1)],
+  [The production load check selects the insertion path with or without growth. For an indexed table with aligned arrays, a vacancy and representable growth, either path preserves existing live definitions and installs the new value. Only the keys, definitions and usage count can change.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "declaration", "assign", "undeclared", "bind_operand", "temporary_pair", chapter: 1)],
   [For two live operands and a valid current block, the generated builder allocates consecutive temporary identifiers. SSA lookup reads both operands back, even for aliasing inputs. This assumes space for two variables, at least two empty slots and capacity below 2#super[62]. The connection to the nonlocal variable resolver and the surrounding clause traversal remains open.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "operand_type", "temp_stored", "api_pair", chapter: 1)],
   [Under the same bounds, the scalar emitter's public #raw("temp") reads the live operand's type, declares the corresponding variable and defines it at the current block. Two such calls preserve the helper table and function, and the generated local SSA lookup recovers both inputs. This covers the API wrappers through local lookup.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "missing_word", "trace_step", "trace_path", chapter: 1)],
+  [At each single-predecessor step the emitted lookup tests the generation stamp, marks the current block and queries the predecessor with the generated table reader.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "trace_exact", "search_start", "search_exact", chapter: 1)],
+  [The generated search increments the generation and follows the chain to the first live definition. The opened loop and fuel equations agree for sufficiently large fuel.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "cache_room", "cache_done", "cache_step", "cache_cons", "cache_exact", chapter: 1)],
+  [On return the resolver installs the definition along the chain. A reservation for the path length covers table growth and preserves the result and call stacks.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "Reaches.frame", "CacheSpace.transfer", "remote_step", "remote_path", chapter: 1)],
+  [Search preserves the table, predecessor links and pending effects. The generated nonlocal lookup composes search with the cache updates.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "remote_lookup", "remote_resolver", "builder_remote", "use_remote", chapter: 1)],
+  [For a local miss with a live definition on a fresh single-predecessor chain, a declared type, an idle resolver and sufficient table space, the public variable read and its fuel equations return the same value and updated builder.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "stopped_search", "nearest_definition", chapter: 1)],
+  [A missing predecessor or matching generation stamp excludes this path. A live immediate predecessor takes precedence over older definitions. Multiple predecessors and pending block parameters require separate proofs.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "local_hit", "read_last", "pop_local", "local_resolver", "cleared_read", "effects_none", chapter: 1)],
   [When a block already defines the variable, the emitted resolver pushes the stored value and pops it back without disturbing the previous results. This assumes no pending SSA calls and room to address the extra stack element. The nonlocal search and predecessor back edges remain arbitrary on this path.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "marked_types", "ensured_types", "builder_read", "still_local", "use_local", chapter: 1)],
@@ -11304,8 +11334,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The emitted header lookup resolves the two operand cells after the operator symbol and rejects either missing value. For any preceding words and suffix with a representable cursor, the decoder returns the stored indices in order and advances to the plan.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "tag_scan", "tag_latest", "read_local", "tags_finite", chapter: 1)],
   [A backward search of complete tag pairs returns the latest match. A live local read refreshes the SSA value and carries its previous tag only when the replacement has no tag.],
-  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "walk_step", "walk_exact", "refresh_exact", "walk_table", "walk_value", "refreshed_value", chapter: 1)],
-  [Both emitted walks refresh the addressed slots, including repeated indices. The proof requires local SSA definitions for all visited registers, paired tag records and room for the possible tag updates.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "walk_helpers", "walk_step", "walk_exact", "refresh_exact", "walk_table", "walk_value", "refreshed_value", chapter: 1)],
+  [Both emitted walks refresh the addressed slots, including repeated indices, and preserve the session helper table. The proof requires local SSA definitions for all visited registers, paired tag records and room for the possible tag updates.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "receiver_loop", "receiver_exact", "entry_exact", "override_step", "override_pair", "refreshed_operand", chapter: 1)],
   [Entry receivers override the refreshed operands when present and valid. Missing and invalid entries preserve the refreshed value. These conclusions cover both distinct and aliased indices.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "pair_at_row", "stream_exact", "staged_dispatch", "staged_word", "staged_guard", chapter: 1)],
@@ -11346,8 +11376,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The emitted integer and floating-point constant constructors produce a fresh result of the selected type with zero immediate and no operands. They preserve the register declarations and SSA table.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "concat_zero", "wide_steps", "preserved_low", "wide_zero", "lane_zeros", chapter: 1)],
   [Wide initialization emits two word constants and concatenates them. The lower word remains a valid operand across the second insertion. The lane dispatcher initializes all four machine types and uses the word path for the remaining lane codes.],
-  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "initialize_one", "initialize_register", "lane_count", "register_loop", "declare_exact", chapter: 1)],
-  [Each decoded lane declares a fresh variable, emits its initializer and defines the variable at the current block. The register loop appends invalid parameter and value entries, consumes the decoded count and sets the full-refresh flag according to optimization and the count limit.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "initialize_one", "initialize_register", "lane_count", "register_lane", "register_loop", "declare_exact", chapter: 1)],
+  [When the end offset fits in a word, indexed reads recover the packet lanes and yield zero out of range. Each decoded lane declares a fresh variable, emits its initializer and defines the variable at the current block. The register loop appends invalid parameter and value entries, consumes the decoded count and sets the full-refresh flag according to optimization and the count limit.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "next_lane", "lane_slice", "register_header", "first_cell", "next_cell", "keep_cell", "indexed_register", "register_shape", chapter: 1)],
   [With a complete lane vector at a representable cursor, the loop reads every lane in order and stops at the following word. Later declarations preserve all earlier register bindings, including across rehash.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "actual_index", "declared_cells", "lane_valid", "initial_layout", "register_stream", chapter: 1)],
@@ -11378,6 +11408,20 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For a complete packet with accurate counts, bounded cursor and initially empty field table, the emitted lookup returns the offset of the first matching field key or the absent sentinel. The next unread word follows the last path.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "tables_preserve_graph", "graph_homes", "graph_home_lookup", chapter: 1)],
   [These calls consume adjacent block-count and home records. The block layout and register capacity survive the home updates. The nested local declarations and preheader views before register setup still require separate proofs.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "lookup_loop", "lookup_local_exact", "slot_origin", "slot_presence", chapter: 1)],
+  [The emitted local lookup scans backward to the most recent binding. With aligned name and slot arrays and valid indices it returns the absent sentinel exactly when the name is missing.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "new_slot_exact", "slot_installed", "slot_prefix", "slot_resolves", chapter: 1)],
+  [The slot constructor appends the variable, capture size, address, register flag and initial bound flag. Extending the name map shadows any earlier binding of the same name and preserves other lookups.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "local_stop", "decode_local", "graph_local_step", chapter: 1)],
+  [At or beyond the loop bound, the emitted decoder leaves the body, builder, cursor and names unchanged. Otherwise it reads the name, lane and kind. For a field slot it reads the size and tree length and skips the tree using word arithmetic. The binding proof starts from this decoded row and assumes a valid scope and room for any fresh slot.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "spill_path", "spill_test", "drop_test", "spill_report", "graph_local_spill", chapter: 1)],
+  [The decoder and binding step feed the spill decision. A non-product slot spills when its register flag is zero and it has no address. The equations project the spill result back into the body and raw builder and request a drop only for a fresh slot with the drop flag. This step stops at the drop branch and leaves the spill call explicit.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "tree_exact", "finish_local", "graph_local_iteration", chapter: 1)],
+  [A fresh drop slot records its variable, address and index. For a field slot the generated loop copies the indicated words from the original packet, including an empty tree. The iteration passes the resulting state to the next index. The fuel equation propagates failure of the explicit spill call.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "slot_create", "spill_allocation", "spill_start", "slot_report", "spill_start_report", chapter: 1)],
+  [After a variable read, the spill code chooses sixteen bytes for an I128 value and eight otherwise. It requests eight-byte alignment. A healthy builder with room below the invalid slot identifier appends the requested descriptor and preserves all earlier slots. The equations reach the zeroing loop and propagate failed reads and address construction. Physical frame placement remains a separate obligation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "bind_new", "bind_existing", "reused_scope", "graph_binding", chapter: 1)],
+  [At the nested graph binding step, a fresh name initializes a typed zero in a fresh variable given the required capacity. A reused name preserves the builder and may promote an addressless bound slot. The emitted equations agree through transfer to the spill decision.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "settles_unique", "word_eq", "byte_suffix", "word_suffix", "spells_exact", "hash_total", chapter: 1)],
   [With valid offsets and enough index width for the next eight-byte read, hashing terminates and the word and byte comparisons test the exact UTF-8 slice. Opening the emitted loops at arbitrary depth gives the same eventual result as their fuel companions, independently of the values supplied at depth zero.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "widen_nat", "probe_empty", "probe_item", "hit_named", "lookup_finish", "lookup_complete", "lookup_missing", chapter: 1)],
@@ -11720,6 +11764,10 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The full traversal preserves the finite-path closure. Its new diagnostics contain no package or edge escalation exactly when a checked solution exists.],
   [#_evidence("LoomCorrespondence", "native_copy", "dependency_copy", "addIds_cons", "feature_copy", "required_copy", "store_node")],
   [The node writer visits every column, copies set capability and feature IDs in order, processes both edge tables and emits the node record.],
+  [#_evidence("LoomCorrespondence", "commit_step", "commit_check", "node_write", "node_fields", "rest_fields")],
+  [The generated commit loop and its fuel companion copy back the projected fields after each call. These updates preserve the full result of saving a node and the final snapshot metadata.],
+  [#_evidence("LoomCorrespondence", "commit_saved", "commit_fields")],
+  [After commit, projecting the updated fields back into the sorted state yields the entire committed state.],
   [#_evidence("LoomCorrespondence", "save_systems", "save_unused", "save_root", "save_rest", "save_nodes", "save_snapshot")],
   [The emitted commit traverses all package slots, writes the remaining snapshot tables and sets the graph flag from the supplied diagnostic count.],
   [#_evidence("LoomCorrespondence", "kept_step", "kept_member", "picked_range", "picked_length", "selected_nodes", "required_member", "word_gap")],
@@ -11758,6 +11806,28 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The next loop checks each retained native request against the supplied system table. Missing entries and version mismatches append the corresponding diagnostic.],
   [#_evidence("LoomCorrespondence", "installed_visit", "native_keys_for", "visit_complete")],
   [For one reachable package with valid inputs and room for the visit, the emitted entry and its fuel companion agree through return. A refresh installs the actual edge spans and preserves the other packages' span words.],
+  [#_evidence("LoomCorrespondence", "total_mono", "total_strict", "vacancy_le", "before_index", "deficit_mono", "deficit_strict")],
+  [Reaching another package or adding a saved feature lowers the sum of unreached packages and missing saved features.],
+  [#_evidence("LoomCorrespondence", "stable_features", "stable_caps", "stable_inputs", "started_sizes", "cached_frame", "native_frame", "schedule_fixed")],
+  [Every visit preserves the selected manifests, lookup tables and row dimensions needed for subsequent visits.],
+  [#_evidence("LoomCorrespondence", "start_activated", "start_state", "start_update", "changed_grows", "dispatch_inflates")],
+  [Saved feature bits survive refresh. A refreshed package was unreached or gained a saved feature. Forwarding never clears a requested bit.],
+  [#_evidence("LoomCorrespondence", "dispatch_length", "dispatch_storage", "cached_step", "visit_step", "shrink_space", "next_schedule")],
+  [Each refresh appends at most one queue entry per dependency. The initial capacity bounds cover every later visit. A cache hit appends nothing.],
+  [#_evidence("LoomCorrespondence", "changed_decreases", "scheduled_visit", "queue_read", "schedule_loop", "scheduled_visits")],
+  [The emitted queue loop and fuel companion terminate with the same state. Each iteration lowers the deficit or consumes an entry without appending.],
+  [#_evidence("LoomCorrespondence", "quiet_dispatch", "queue_head", "queue_suffix", "start_settles", "covered_next", "queue_settled")],
+  [If a reached package still has an unsaved request, an entry for it remains in the queue. At termination every reached package's requested and saved rows coincide.],
+  [#_evidence("LoomCorrespondence", "visit_reaches", "queue_extension", "queue_reaches", "queue_cost", "schedule_complete")],
+  [Starting with no reached packages, exactly the packages in the final queue have been reached. The initial deficit and maximum dependency count bound its length.],
+  [#_evidence("LoomCorrespondence", "stored_span", "kept_span", "installed_span", "slot_growth", "live_source")],
+  [Refreshing a row sets its start and length to the new run of dependency indices and preserves other rows. Each new index comes from that manifest.],
+  [#_evidence("LoomCorrespondence", "decoded_next", "refresh_links", "retained_next", "before_next")],
+  [Each retained occurrence still names a decoded dependency with a valid budget span. The count of live slots fits in the edge buffer.],
+  [#_evidence("LoomCorrespondence", "retained_initial", "retained_queue", "retained_table", "retained_declarations", "scheduled_graph")],
+  [The table built from an initially unreached queue satisfies the graph checks' input conditions, given valid decoded spans, storage and cleared scratch space.],
+  [#_evidence("LoomCorrespondence", "scheduled_snapshot")],
+  [The generated scheduler and snapshot calls agree with their fuel companions at a common bound. The snapshot decision concerns the graph built by those visits.],
   [#_evidence("LoomCorrespondence", "diag_read", "restore_loop", "codes_next", "codes_skip", "unique_step", "unique_loop")],
   [Restoring the retained diagnostics appends them to the untouched prefix. Dropping a duplicate preserves the set of codes.],
   [#_evidence("LoomCorrespondence", "positions_read", "prepare_loop", "display_unique", "sort_diagnostics")],
@@ -11792,6 +11862,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Feature names and subfeatures belong to the feature pass. Feature and dependency effects belong to the capability pass. Dependency feature requests belong to the feature pass.],
   [#_evidence("LoomCorrespondence", "man_marks_read", "manifest_marks", "root_marks", "selection_end", "selection_marks", "universe_marks")],
   [For valid packed intervals and feature name indices the generated traversal adds manifest ceilings or default requests, includes dependencies and features and visits root requests only in the feature pass.],
+  [#_evidence("LoomCorrespondence", "dense_loop_fields", "dense_fields", "prepare_step", "prepare_check")],
+  [The generated initialization and its fuel companion copy back the fields that dense numbering can change. This projection preserves the entire result for both capability and feature numbering.],
   [#_evidence("LoomCorrespondence", "capped_state", "capped_span", "capped_inputs", "prepare_both", "prepare_indices")],
   [Given fresh indices and valid inputs, the generated initializer builds capability columns, reuses cleared marks for feature columns and initializes the rows.],
   [#_evidence("LoomCorrespondence", "prepared_span", "prepared_root", "prepared_default", "prepared_columns", "prepared_scratch")],
@@ -12972,6 +13044,7 @@ end Vesper.UnifiedTypeTheory
 ```
 ]
 
+#block(breakable: false)[
 === A.4 Operational Ghost Erasure Extension
 <app-a-4>
 
@@ -12992,4 +13065,5 @@ That first extension is a big-step equivalence for a terminating fragment. `lean
 - `recursive_count_with_ghosts`, `stateful_handler_with_ghosts`, and `annotations_cannot_terminate_loop` exercise terminating recursion, linear handler state, and runtime divergence with annotations.
 
 This bridge is a checked operational instrumentation model, not a surface-language elaboration. Captured ghost tokens, dependent heap predicates, clocked ghost recursion, and the production compiler translation remain outside its scope. The earlier `eraseGhostBindings` lemma is only a list-level fact and is not evidence for these operational claims.
+]
 ]

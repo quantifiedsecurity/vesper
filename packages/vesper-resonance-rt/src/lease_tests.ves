@@ -1,0 +1,398 @@
+// The lease cases of crates/vesper-resonance/tests/realtime.rs. Samples are f32 bit patterns.
+test {
+    use self::lease::{
+        BufferLease,
+        CommitKind,
+        OutputPort,
+        PortError,
+        WriteError,
+        abandon,
+        audit,
+        commit,
+        complete,
+        emergency_silence_and_commit,
+        lease,
+        port_new,
+        write_frame,
+        written,
+    };
+    use @vesper/resonance::LeaseFault;
+
+    const ZERO: u32 = 0;
+    const ONE: u32 = 0x3f80_0000;
+    const NEG_ONE: u32 = 0xbf80_0000;
+    const TWO: u32 = 0x4000_0000;
+    const NEG_TWO: u32 = 0xc000_0000;
+    const THREE: u32 = 0x4040_0000;
+    const NEG_THREE: u32 = 0xc040_0000;
+    const HALF: u32 = 0x3f00_0000;
+    const NAN: u32 = 0x7fc0_0000;
+    const SENTINEL: u32 = 0x4110_0000;
+
+    fn pair(a: u32, b: u32) -> ChunkSeq[u32] {
+        let mut s = ChunkSeq::new[u32]();
+        s.push(a);
+        s.push(b);
+        s
+    }
+
+    fn single(a: u32) -> ChunkSeq[u32] {
+        let mut s = ChunkSeq::new[u32]();
+        s.push(a);
+        s
+    }
+
+    fn fault_is(r: Result[Unit, WriteError], want: LeaseFault) -> bool {
+        match r {
+            Result::Err(WriteError::Refused(f)) => f == want,
+            Result::Err(_) => false,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn is_ok(r: Result[Unit, WriteError]) -> bool {
+        match r {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        }
+    }
+
+    // Frame `f` of the reference signal: (f, -f) for f = 1..3.
+    fn ramp(inout l: BufferLease, f: u64) -> bool {
+        let s = if f == 1 {
+            pair(ONE, NEG_ONE)
+        } else if f == 2 {
+            pair(TWO, NEG_TWO)
+        } else {
+            pair(THREE, NEG_THREE)
+        };
+        is_ok(write_frame(inout l, f, in s.as_slice()))
+    }
+
+    fn case_lease_must_be_fully_written_to_commit() -> bool
+        eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+        let mut port = match port_new(1, 2, 4, 2) {
+            Result::Ok(p) => p,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let mut l = match lease(inout port) {
+            Option::Some(l) => l,
+            Option::None => {
+                return false;
+            },
+        };
+        let first = pair(ONE, TWO);
+        let mut ok = is_ok(write_frame(inout l, 0, in first.as_slice()));
+        let zeros = pair(ZERO, ZERO);
+        ok = ok
+            && fault_is(write_frame(inout l, 2, in zeros.as_slice()), LeaseFault::OutOfOrder(1, 2));
+        let short = single(ZERO);
+        ok = ok
+            && fault_is(
+                write_frame(inout l, 1, in short.as_slice()),
+                LeaseFault::ChannelCount(2, 1),
+            );
+        let nan = pair(NAN, ZERO);
+        ok = ok && fault_is(write_frame(inout l, 1, in nan.as_slice()), LeaseFault::NonFinite);
+        // An incomplete lease is handed back unchanged.
+        let mut back = match commit(inout port, sink l) {
+            Result::Err(b) => b,
+            Result::Ok(_) => {
+                return false;
+            },
+        };
+        ok = ok && written(in back) == 1;
+        ok = ok && ramp(inout back, 1) && ramp(inout back, 2) && ramp(inout back, 3);
+        ok = ok && fault_is(write_frame(inout back, 4, in zeros.as_slice()), LeaseFault::Full);
+        let committed = match commit(inout port, sink back) {
+            Result::Ok(_) => true,
+            Result::Err(b) => {
+                abandon(inout port, sink b);
+                false
+            },
+        };
+        let mut dst = ChunkSeq::new[u32]();
+        for _i in 0..8_u64 {
+            dst.push(SENTINEL);
+        }
+        let kind = complete(inout port, inout dst.as_slice_mut());
+        let kind_ok = match kind {
+            Option::Some(CommitKind::Rendered) => true,
+            _ => false,
+        };
+        let want = [ONE, TWO, ONE, NEG_ONE, TWO, NEG_TWO, THREE, NEG_THREE];
+        let mut same = true;
+        for i in 0..8_u64 {
+            same = same && dst[i] == want[i];
+        }
+        ok && committed && kind_ok && same && audit(in port).committed == 1
+    }
+
+    fn buffer_of(in dst: ChunkSeq[u32], want: Slice[u32]) -> bool
+        eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+        let mut same = dst.len() == want.len();
+        if same {
+            for i in 0..want.len() {
+                same = same && dst[i] == want[i];
+            }
+        }
+        same
+    }
+
+    fn filled(n: u64) -> ChunkSeq[u32] {
+        let mut dst = ChunkSeq::new[u32]();
+        for _i in 0..n {
+            dst.push(SENTINEL);
+        }
+        dst
+    }
+
+    fn case_emergency_silence_zeroes_the_rest_and_drops_are_counted() -> bool
+        eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+        let mut port = match port_new(1, 1, 4, 2) {
+            Result::Ok(p) => p,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let mut l = match lease(inout port) {
+            Option::Some(l) => l,
+            Option::None => {
+                return false;
+            },
+        };
+        let half = single(HALF);
+        let wrote = is_ok(write_frame(inout l, 0, in half.as_slice()));
+        let silenced = match emergency_silence_and_commit(inout port, sink l) {
+            Result::Ok(_) => true,
+            Result::Err(b) => {
+                abandon(inout port, sink b);
+                false
+            },
+        };
+        let mut dst = filled(4);
+        let kind_ok = match complete(inout port, inout dst.as_slice_mut()) {
+            Option::Some(CommitKind::Silenced(frames)) => frames == 1,
+            _ => false,
+        };
+        let mut want = ChunkSeq::new[u32]();
+        want.push(HALF);
+        want.push(ZERO);
+        want.push(ZERO);
+        want.push(ZERO);
+        let same = buffer_of(in dst, in want);
+
+        // A lease from another port is refused, never silently accepted.
+        let mut other = match port_new(2, 1, 4, 1) {
+            Result::Ok(p) => p,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let foreign = match lease(inout other) {
+            Option::Some(l) => l,
+            Option::None => {
+                return false;
+            },
+        };
+        let back = match emergency_silence_and_commit(inout port, sink foreign) {
+            Result::Err(b) => b,
+            Result::Ok(_) => {
+                return false;
+            },
+        };
+        let taken = match emergency_silence_and_commit(inout other, sink back) {
+            Result::Ok(_) => true,
+            Result::Err(b) => {
+                abandon(inout other, sink b);
+                false
+            },
+        };
+
+        let dropped = match lease(inout port) {
+            Option::Some(l) => {
+                abandon(inout port, sink l);
+                true
+            },
+            Option::None => false,
+        };
+        let a = audit(in port);
+        let empty = match port_new(3, 0, 4, 1) {
+            Result::Err(PortError::BadShape) => true,
+            Result::Ok(_) => false,
+        };
+        let overflowing = match port_new(3, 18446744073709551615, 2, 1) {
+            Result::Err(PortError::BadShape) => true,
+            Result::Ok(_) => false,
+        };
+        let shapes = empty && overflowing;
+        wrote
+            && silenced
+            && kind_ok
+            && same
+            && taken
+            && dropped
+            && shapes
+            && a.leaked == 1
+            && a.issued == 2
+            && a.silenced == 1
+    }
+
+    fn case_port_runs_out_of_periods_until_the_driver_completes() -> bool
+        eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+        let mut port = match port_new(1, 1, 1, 1) {
+            Result::Ok(p) => p,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let mut l = match lease(inout port) {
+            Option::Some(l) => l,
+            Option::None => {
+                return false;
+            },
+        };
+        let one = single(ONE);
+        let wrote = is_ok(write_frame(inout l, 0, in one.as_slice()));
+        let committed = match commit(inout port, sink l) {
+            Result::Ok(_) => true,
+            Result::Err(b) => {
+                abandon(inout port, sink b);
+                false
+            },
+        };
+        let exhausted = match lease(inout port) {
+            Option::Some(l) => {
+                abandon(inout port, sink l);
+                false
+            },
+            Option::None => true,
+        };
+        let mut dst = filled(1);
+        let drained = match complete(inout port, inout dst.as_slice_mut()) {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        let reissued = match lease(inout port) {
+            Option::Some(l) => match emergency_silence_and_commit(inout port, sink l) {
+                Result::Ok(_) => true,
+                Result::Err(b) => {
+                    abandon(inout port, sink b);
+                    false
+                },
+            },
+            Option::None => false,
+        };
+        wrote && committed && exhausted && drained && reissued
+    }
+
+    fn case_the_driver_takes_periods_in_commit_order() -> bool
+        eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+        let mut port = match port_new(1, 1, 1, 3) {
+            Result::Ok(p) => p,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let mut ok = true;
+        for n in 0..3_u64 {
+            match lease(inout port) {
+                Option::Some(issued) => {
+                    let mut l = issued;
+                    let v = if n == 0 {
+                        ONE
+                    } else if n == 1 {
+                        TWO
+                    } else {
+                        THREE
+                    };
+                    let s = single(v);
+                    ok = ok && is_ok(write_frame(inout l, 0, in s.as_slice()));
+                    match commit(inout port, sink l) {
+                        Result::Ok(_) => {},
+                        Result::Err(b) => {
+                            abandon(inout port, sink b);
+                            ok = false;
+                        },
+                    }
+                },
+                Option::None => {
+                    ok = false;
+                },
+            }
+        }
+        let mut dst = filled(1);
+        let mut got = ChunkSeq::new[u32]();
+        for _k in 0..4_u64 {
+            match complete(inout port, inout dst.as_slice_mut()) {
+                Option::Some(_) => {
+                    got.push(dst[0]);
+                },
+                Option::None => {},
+            }
+        }
+        let mut want = ChunkSeq::new[u32]();
+        want.push(ONE);
+        want.push(TWO);
+        want.push(THREE);
+        ok && buffer_of(in got, in want)
+    }
+
+    fn test_lease_must_be_fully_written_to_commit() -> bool {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                case_lease_must_be_fully_written_to_commit()
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_emergency_silence_zeroes_the_rest_and_drops_are_counted() -> bool {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                case_emergency_silence_zeroes_the_rest_and_drops_are_counted()
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_port_runs_out_of_periods_until_the_driver_completes() -> bool {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                case_port_runs_out_of_periods_until_the_driver_completes()
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_the_driver_takes_periods_in_commit_order() -> bool {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                case_the_driver_takes_periods_in_commit_order()
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    }
+}

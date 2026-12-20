@@ -137,18 +137,13 @@ pub struct KvmSlotPlan {
 }
 impl KvmSlotPlan {
     pub fn from_regions(vm_id: u64, regions: Vec<PlannedRegion>) -> Result<Self, PlanError> {
-        #[cfg(feature = "vesper-port")]
-        {
-            if let Some(error) = crate::binding::slot_plan_count(regions.len() as u64) {
-                return Err(error.into());
-            }
-            Ok(Self { vm_id, regions })
+        if let Some(error) = crate::binding::slot_plan_count(regions.len() as u64) {
+            return Err(error.into());
         }
-        #[cfg(not(feature = "vesper-port"))]
-        Self::from_regions_reference(vm_id, regions)
+        Ok(Self { vm_id, regions })
     }
 
-    #[cfg(any(not(feature = "vesper-port"), test))]
+    #[cfg(test)]
     fn from_regions_reference(vm_id: u64, regions: Vec<PlannedRegion>) -> Result<Self, PlanError> {
         if regions.is_empty() {
             return Err(PlanError::Empty);
@@ -385,39 +380,34 @@ impl SnapshotMap {
         vm_id: u64,
         log_dirty_private: bool,
     ) -> Result<KvmSlotPlan, PlanError> {
-        #[cfg(feature = "vesper-port")]
-        {
-            use crate::port_types::SlotSource;
-            let slots: Vec<_> = self
-                .slots
-                .iter()
-                .map(|s| SlotSource {
-                    vm_id: s.slot.vm_id,
-                    slot: s.slot.slot_id,
-                    guest: s.guest.start(),
-                    host: s.host.start(),
-                    len: s.guest.byte_len(),
-                    shared: matches!(s.slot.permission, Permission::ReadOnlyCas { .. }),
-                })
-                .collect();
-            let empty = PlannedRegion {
-                slot: 0,
-                flags: 0,
-                guest_phys_addr: 0,
-                memory_size: 0,
-                userspace_addr: 0,
-            };
-            let mut regions = vec![empty; slots.len()];
-            let written =
-                crate::binding::slot_plan_restore(vm_id, log_dirty_private, &slots, &mut regions)?;
-            regions.truncate(written as usize);
-            Ok(KvmSlotPlan { vm_id, regions })
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        self.kvm_slot_plan_reference(vm_id, log_dirty_private)
+        use crate::port_types::SlotSource;
+        let slots: Vec<_> = self
+            .slots
+            .iter()
+            .map(|s| SlotSource {
+                vm_id: s.slot.vm_id,
+                slot: s.slot.slot_id,
+                guest: s.guest.start(),
+                host: s.host.start(),
+                len: s.guest.byte_len(),
+                shared: matches!(s.slot.permission, Permission::ReadOnlyCas { .. }),
+            })
+            .collect();
+        let empty = PlannedRegion {
+            slot: 0,
+            flags: 0,
+            guest_phys_addr: 0,
+            memory_size: 0,
+            userspace_addr: 0,
+        };
+        let mut regions = vec![empty; slots.len()];
+        let written =
+            crate::binding::slot_plan_restore(vm_id, log_dirty_private, &slots, &mut regions)?;
+        regions.truncate(written as usize);
+        Ok(KvmSlotPlan { vm_id, regions })
     }
 
-    #[cfg(any(not(feature = "vesper-port"), test))]
+    #[cfg(test)]
     fn kvm_slot_plan_reference(
         &self,
         vm_id: u64,
@@ -446,14 +436,15 @@ impl SnapshotMap {
     }
 }
 
-#[cfg(all(test, feature = "vesper-port"))]
+#[cfg(test)]
 mod construction {
     use super::*;
     use crate::{CasPage, Limits, MemorySlot, PAGE_BYTES, PageMapping, SlotSnapshot};
+    #[cfg(feature = "vesper-port")]
     use std::hint::black_box;
     use vesper_loom_cas::{Domain, blob_id};
 
-    fn snapshot() -> SnapshotMap {
+    fn snapshot(count: u32, vms: u32, first_vm: u64) -> SnapshotMap {
         let object = blob_id(Domain::Artifact, &[7; PAGE_BYTES]);
         let shared = Permission::ReadOnlyCas {
             object,
@@ -465,16 +456,16 @@ mod construction {
             object_len: PAGE_SIZE_4K,
             offset: 0,
         });
-        let slots: Vec<_> = (0..128_u32)
+        let slots: Vec<_> = (0..count)
             .rev()
             .map(|i| {
-                let vm_id = u64::from(i % 4);
-                let guest_start = u64::from(i / 4) * PAGE_SIZE_4K;
-                let private = i / 4 % 2 == 0;
+                let vm_id = first_vm.wrapping_add(u64::from(i % vms));
+                let guest_start = u64::from(i / vms) * PAGE_SIZE_4K;
+                let private = (i / vms).is_multiple_of(2);
                 SlotSnapshot {
                     slot: MemorySlot {
                         vm_id,
-                        slot_id: i,
+                        slot_id: if first_vm == 0 { i } else { u32::MAX - i },
                         guest_start,
                         host_virtual_start: (u64::from(i) + 1) * PAGE_SIZE_4K,
                         byte_len: PAGE_SIZE_4K,
@@ -484,27 +475,49 @@ mod construction {
                 }
             })
             .collect();
-        SnapshotMap::validate(&slots, Limits::default()).unwrap()
+        let limits = Limits {
+            slots: slots.len(),
+            pair_checks: slots.len() * (slots.len() - 1) / 2,
+            ..Limits::default()
+        };
+        SnapshotMap::validate(&slots, limits).unwrap()
     }
 
     #[test]
     fn selection_flags_and_plan_bounds_match_rust() {
-        let map = snapshot();
-        for vm in [0, 1, 2, 3, 4, u64::MAX] {
-            for dirty in [true, false] {
-                assert_eq!(
-                    map.kvm_slot_plan(vm, dirty),
-                    map.kvm_slot_plan_reference(vm, dirty)
-                );
+        let mut cases = 0;
+        for (count, vms, first) in (1..=128)
+            .flat_map(|count| [(count, 4, 0), (count, 7, u64::MAX - 2)])
+            .chain([(MAX_PLAN_REGIONS as u32, 1, u64::MAX)])
+        {
+            let map = snapshot(count, vms, first);
+            for offset in 0..=vms {
+                let vm = first.wrapping_add(u64::from(offset));
+                for dirty in [true, false] {
+                    assert_eq!(
+                        map.kvm_slot_plan(vm, dirty),
+                        map.kvm_slot_plan_reference(vm, dirty),
+                        "count={count}, vm={vm}, dirty={dirty}"
+                    );
+                    cases += 1;
+                }
             }
         }
+        let map = snapshot(128, 4, 0);
         let region = map.kvm_slot_plan(0, false).unwrap().regions[0];
-        for count in [0, 1, MAX_PLAN_REGIONS, MAX_PLAN_REGIONS + 1] {
+        for count in 0..=MAX_PLAN_REGIONS + 1 {
             assert_eq!(
                 KvmSlotPlan::from_regions(0, vec![region; count]),
                 KvmSlotPlan::from_regions_reference(0, vec![region; count])
             );
+            cases += 1;
         }
+        println!("flip-gate differential differences=0 cases={cases}");
+    }
+
+    #[test]
+    fn short_output_preserves_destination() {
+        let region = snapshot(1, 1, 0).kvm_slot_plan(0, false).unwrap().regions[0];
         let slot = crate::port_types::SlotSource {
             vm_id: 1,
             slot: 2,
@@ -521,10 +534,11 @@ mod construction {
         assert_eq!(short, [region]);
     }
 
+    #[cfg(feature = "vesper-port")]
     #[test]
     #[ignore = "benchmark; run in release with --ignored --nocapture"]
     fn abba_slot_construction() {
-        let map = snapshot();
+        let map = snapshot(128, 4, 0);
         let run = |port: bool| {
             let mut total = 0;
             for vm in 0..4 {

@@ -5723,8 +5723,8 @@ theorem enqueue_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : Gr
     (b : Bfs) (result : Words × Bfs)
     (tail : EdgeRun z resume g gi r (i + 1) n pos head parent src
       (runEnqueue z.rules.find b target parent).2 result) :
-    enqueueEdge z resume r i n pos target.pkg #[] target.item head parent src.pkg src.item b g gi = result ∧
-    Sufficient (fun f => «$block_requirements_in_31$fuel» f i n pos target.pkg #[] target.item
+    enqueueEdge z resume r i n pos #[] target.pkg target.item head parent src.pkg src.item b g gi = result ∧
+    Sufficient (fun f => «$block_requirements_in_31$fuel» f i n pos #[] target.pkg target.item
       head parent src.pkg src.item b g gi) result := by
   obtain ⟨run, cost, fuel⟩ := tail
   obtain ⟨start, visit⟩ := (emitted_enqueue z.rules.find b target parent).2

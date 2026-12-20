@@ -1,0 +1,324 @@
+// `vesper-tempest-coordinator WORKER NODES SEED [HISTORY_FILE]`: run the
+// Tempest live swarm (README of crates/vesper-tempest) with the Vesper
+// coordinator. WORKER is the vesper-tempest binary, started once per node
+// in its `--replica` mode. The JSON report goes to standard output as the
+// Rust `vesper-tempest NODES SEED [HISTORY_FILE]` prints it; the optional
+// file receives the Tempest wire history and must not exist yet.
+use @vesper-std/env::{var_at_bytes, var_bytes, var_count};
+use @vesper-std/fs::{IoError, create_dir, create_new, process_id, remove_dir_all, write_stderr};
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
+use self::os::{SwarmError, push_number};
+use self::swarm::{Epoch, Recovery, Report, run};
+
+const ENTRY_END: u8 = 0;
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const LINE_FEED: u8 = 10;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const QUOTE: u8 = 34;
+const LEFT_BRACKET: u8 = 91;
+const RIGHT_BRACKET: u8 = 93;
+const LEFT_BRACE: u8 = 123;
+const RIGHT_BRACE: u8 = 125;
+const PATH_SEPARATOR: u8 = 47;
+const WORKER_ARGUMENT: u64 = 0;
+const NODES_ARGUMENT: u64 = 1;
+const SEED_ARGUMENT: u64 = 2;
+const HISTORY_ARGUMENT: u64 = 3;
+const ARGUMENTS_WITHOUT_HISTORY: u64 = 3;
+const ARGUMENTS_WITH_HISTORY: u64 = 4;
+const DEFAULT_TMPDIR: Str = "/tmp";
+const ROOT_PREFIX: Str = "vesper-tempest-";
+const USAGE: Str = "usage: vesper-tempest-coordinator WORKER NODES SEED [HISTORY_FILE]";
+const NODES_LIMIT: u64 = 4294967295;
+
+fn complain(in message: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in "Error: ".as_bytes());
+    line.extend(in message);
+    line.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The report, in the text `serde_json::to_string` writes for it.
+
+fn key(inout buf: ChunkSeq[u8], in name: Str) {
+    buf.push(QUOTE);
+    buf.extend(in name.as_bytes());
+    buf.push(QUOTE);
+    buf.push(COLON);
+}
+
+fn number_member(inout buf: ChunkSeq[u8], in name: Str, value: u64) {
+    key(inout buf, in name);
+    push_number(inout buf, value);
+}
+
+fn bool_member(inout buf: ChunkSeq[u8], in name: Str, value: bool) {
+    key(inout buf, in name);
+    if value {
+        buf.extend(in "true".as_bytes());
+    } else {
+        buf.extend(in "false".as_bytes());
+    }
+}
+
+fn push_u64s(inout buf: ChunkSeq[u8], in values: Slice[u64]) {
+    buf.push(LEFT_BRACKET);
+    for i in 0..values.len() {
+        if i > 0 {
+            buf.push(COMMA);
+        }
+        push_number(inout buf, values.try_get(i).unwrap_or(0));
+    }
+    buf.push(RIGHT_BRACKET);
+}
+
+fn push_recovery(inout buf: ChunkSeq[u8], in r: Recovery) {
+    buf.push(LEFT_BRACE);
+    number_member(inout buf, in "node", widen_u64(r.node));
+    buf.push(COMMA);
+    number_member(inout buf, in "torn_bytes", widen_u64(r.torn_bytes));
+    buf.push(COMMA);
+    bool_member(inout buf, in "reused_wal", r.reused_wal);
+    buf.push(COMMA);
+    number_member(inout buf, in "cut_ns", r.cut_ns);
+    buf.push(COMMA);
+    number_member(inout buf, in "reopened_ns", r.reopened_ns);
+    buf.push(COMMA);
+    key(inout buf, in "recovered_prefix");
+    push_u64s(inout buf, in r.recovered_prefix.as_slice());
+    buf.push(RIGHT_BRACE);
+}
+
+fn push_epoch(inout buf: ChunkSeq[u8], in e: Epoch) {
+    buf.push(LEFT_BRACE);
+    number_member(inout buf, in "previous_leader", widen_u64(e.previous_leader));
+    buf.push(COMMA);
+    number_member(inout buf, in "new_leader", widen_u64(e.new_leader));
+    buf.push(COMMA);
+    key(inout buf, in "recoveries");
+    buf.push(LEFT_BRACKET);
+    for i in 0..e.recoveries.len() {
+        if i > 0 {
+            buf.push(COMMA);
+        }
+        match e.recoveries.try_get(i) {
+            Option::Some(r) => push_recovery(inout buf, in r),
+            Option::None => {},
+        }
+    }
+    buf.push(RIGHT_BRACKET);
+    buf.push(COMMA);
+    bool_member(inout buf, in "quorum_lost", e.quorum_lost);
+    buf.push(COMMA);
+    number_member(inout buf, in "elected_ns", e.elected_ns);
+    buf.push(COMMA);
+    number_member(inout buf, in "quiesced_ns", e.quiesced_ns);
+    buf.push(COMMA);
+    number_member(inout buf, in "committed_len", e.committed_len);
+    buf.push(RIGHT_BRACE);
+}
+
+fn report_json(in r: Report) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.push(LEFT_BRACE);
+    number_member(inout buf, in "seed", r.seed);
+    buf.push(COMMA);
+    number_member(inout buf, in "nodes", widen_u64(r.nodes));
+    buf.push(COMMA);
+    key(inout buf, in "epochs");
+    buf.push(LEFT_BRACKET);
+    for i in 0..r.epochs.len() {
+        if i > 0 {
+            buf.push(COMMA);
+        }
+        match r.epochs.try_get(i) {
+            Option::Some(e) => push_epoch(inout buf, in e),
+            Option::None => {},
+        }
+    }
+    buf.push(RIGHT_BRACKET);
+    buf.push(COMMA);
+    number_member(inout buf, in "blocked_rpcs", r.blocked_rpcs);
+    buf.push(COMMA);
+    number_member(inout buf, in "checks", r.checks);
+    buf.push(COMMA);
+    key(inout buf, in "committed");
+    push_u64s(inout buf, in r.committed.as_slice());
+    buf.push(COMMA);
+    key(inout buf, in "final_reads");
+    buf.push(LEFT_BRACKET);
+    for i in 0..r.final_reads.len() {
+        if i > 0 {
+            buf.push(COMMA);
+        }
+        match r.final_reads.try_get(i) {
+            Option::Some(values) => push_u64s(inout buf, in values.as_slice()),
+            Option::None => {},
+        }
+    }
+    buf.push(RIGHT_BRACKET);
+    buf.push(RIGHT_BRACE);
+    buf.push(LINE_FEED);
+    buf
+}
+
+// ---------------------------------------------------------------------------
+// The directory of the replicas' stores and the files around it.
+
+fn text(in bytes: Slice[u8]) -> Option[String] {
+    String::from_utf8(in bytes)
+}
+
+fn make_dir(in path: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_dir(in path);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn remove_dir(in path: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in path);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+fn write_history(in path: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_new(in path, in data);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// `$TMPDIR/vesper-tempest-<pid>`, the directory the replicas keep their
+// stores in.
+fn root_path() -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut path = ChunkSeq::new[u8]();
+    match var_bytes(in "TMPDIR") {
+        Option::Some(dir) => {
+            if dir.len() > 0 {
+                path.extend(in dir.as_slice());
+            } else {
+                path.extend(in DEFAULT_TMPDIR.as_bytes());
+            }
+        },
+        Option::None => {
+            path.extend(in DEFAULT_TMPDIR.as_bytes());
+        },
+    }
+    path.push(PATH_SEPARATOR);
+    path.extend(in ROOT_PREFIX.as_bytes());
+    push_number(inout path, widen_u64(process_id()));
+    path
+}
+
+fn parse_number(in argument_bytes: Slice[u8], inout value: u64) -> bool {
+    parse_decimal(in argument_bytes, inout value)
+}
+
+// The environment of this process as `KEY=VALUE` entries, each ended by a
+// NUL byte: what the replicas inherit.
+fn inherited_environment() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    let mut entries = ChunkSeq::new[u8]();
+    for i in 0..var_count() {
+        match var_at_bytes(i) {
+            Option::Some(entry) => {
+                entries.extend(in entry.as_slice());
+                entries.push(ENTRY_END);
+            },
+            Option::None => {},
+        }
+    }
+    entries
+}
+
+fn execute(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[TempestOs]] {
+    let count = argument_count(in args);
+    if count != ARGUMENTS_WITHOUT_HISTORY && count != ARGUMENTS_WITH_HISTORY {
+        complain(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let worker = argument(in args, WORKER_ARGUMENT);
+    let mut nodes: u64 = 0;
+    let mut seed: u64 = 0;
+    let nodes_text = argument(in args, NODES_ARGUMENT);
+    let seed_text = argument(in args, SEED_ARGUMENT);
+    if !parse_number(in nodes_text.as_slice(), inout nodes)
+        || nodes > NODES_LIMIT
+        || !parse_number(in seed_text.as_slice(), inout seed)
+    {
+        complain(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let root_bytes = root_path();
+    let root = match text(in root_bytes.as_slice()) {
+        Option::Some(root) => root,
+        Option::None => {
+            complain(in "temporary directory is not UTF-8".as_bytes());
+            return EXIT_FAILED;
+        },
+    };
+    if !make_dir(in root.as_str()) {
+        complain(in "cannot create the directory of the replicas".as_bytes());
+        return EXIT_FAILED;
+    }
+    let environment = inherited_environment();
+    let outcome = run(
+        in worker.as_slice(),
+        in root_bytes.as_slice(),
+        in environment.as_slice(),
+        wrapping_u32(nodes),
+        seed,
+    );
+    remove_dir(in root.as_str());
+    match outcome {
+        Result::Err(e) => {
+            complain(in e.text.as_slice());
+            EXIT_FAILED
+        },
+        Result::Ok(report) => finish(in args, in report),
+    }
+}
+
+// Write the history file if one was asked for, then the report.
+fn finish(in args: Arguments, in report: Report) -> u64 eff [Ffi[StdFs]] {
+    if argument_count(in args) == ARGUMENTS_WITH_HISTORY {
+        let path_bytes = argument(in args, HISTORY_ARGUMENT);
+        let ok = match text(in path_bytes.as_slice()) {
+            Option::Some(path) =>
+                write_history(in path.as_str(), in report.wire_history.as_slice()),
+            Option::None => false,
+        };
+        if !ok {
+            complain(in "cannot create the history file".as_bytes());
+            return EXIT_FAILED;
+        }
+    }
+    let json = report_json(in report);
+    if !print(in json.as_slice()) {
+        return EXIT_FAILED;
+    }
+    EXIT_OK
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[TempestOs]] {
+    let args = arguments();
+    execute(in args)
+}

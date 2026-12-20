@@ -15,7 +15,7 @@ noncomputable def probeFuel (t : Tokens) (b : Array UInt8) (p stop w h key mask 
 theorem probe_fresh_step (t : Tokens) (b : Array UInt8) (p stop w h key mask i : UInt64)
     (kind : UInt8) (n : Nat) (empty : slotTag t i = 0) :
     probeFuel t b p stop w h key mask i kind (n+probeInsertCost) =
-      «intern_new$fuel» (m := Option) n t b p stop kind w h (slotOffset i) := by
+      («intern_new$fuel» (m := Option) n t b p stop kind w h (slotOffset i)).map (freshFields t) := by
   rw [probeFuel, probeInsertCost, «$block_intern_4$fuel»]
   unfold slotTag slotOffset at empty
   simp only [empty, beq_self_eq_true, ite_true, «$block_intern_6$fuel»]
@@ -98,7 +98,11 @@ theorem probe_settles (r : SymbolCalls) (t : Tokens) (b : Array UInt8) (p stop w
   · rw [step.1 empty]
     apply settles_shift probeInsertCost
     simp only [probe_fresh_step _ _ _ _ _ _ _ _ _ _ _ empty]
-    exact insert i
+    obtain ⟨budget, ok⟩ := insert i
+    refine ⟨budget, fun n hn => ?_⟩
+    dsimp only at ok ⊢
+    rw [ok n hn]
+    exact congrArg some (fresh_fields r.cmp r.grow t b p stop w h (slotOffset i) kind)
   by_cases matched : tagKey (slotTag t i) = key ∧ slotPrefix t i = w
   · apply settles_shift probeCheckedCost
     simp only [probe_compare _ _ _ _ _ _ _ _ _ _ _ empty matched]
@@ -132,7 +136,7 @@ theorem fresh_any_fuel (cmp : WordCompare) (t : Tokens) (b : Array UInt8)
     «intern_new$fuel» (m := Option) (fuel+1) t b p stop kind w h j =
       if fullSlots table then (do
         let result ← «slots_grow$fuel» fuel table
-        pure (tag, result.2))
+        pure (tag, growthFields table result.2))
       else some (tag, table) := by
   cases a : (kind == k_lower) <;> cases z : (kind == k_upper) <;>
     simp only [symCode, «intern_new$fuel», a, z, Bool.false_eq_true,
@@ -149,7 +153,7 @@ theorem insertion_settles (cmp : WordCompare) (base : MoveBase) (t : Tokens) (bi
         t b p stop kind w h (slotOffset i)) := by
   obtain ⟨a, read⟩ := lower
   have context := fresh_any_context cmp b p (freshID t) h (stop-p) w kind fits agree
-  obtain ⟨u, _, _, _, write, growth⟩ := fresh_ready t bits p stop h i _ w ready small context
+  obtain ⟨u, _, _, _, frame, write, growth⟩ := fresh_ready t bits p stop h i _ w ready small context
   have openResult := write base (slotBudget bits) (2^bits+1) (Nat.le_refl _) (Nat.lt_succ_self _)
   rw [fresh_any]
   apply settles_shift (slotEntryCost+1)
@@ -159,7 +163,8 @@ theorem insertion_settles (cmp : WordCompare) (base : MoveBase) (t : Tokens) (bi
   have finished := growth m (by omega)
   split at finished
   · rename_i full
-    rw [ite_eq_left full, finished]; rfl
+    rw [ite_eq_left full, finished]
+    exact congrArg (fun v => some (_,v)) frame
   · rename_i free
     rw [ite_eq_right free]
     rw [← (Prod.mk.inj (Option.some.inj finished)).2]

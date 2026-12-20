@@ -1,0 +1,160 @@
+// @vesper/kinetic::sha256: incremental SHA-256 (FIPS 180-4) over the canonical
+// world state stream (src/snapshot.ves). The compression function is the one
+// of @vesper/check-pact::sha256, which only hashes one slice at a time.
+
+const BLOCK_BYTES: u64 = 64;
+const DIGEST_BYTES: u64 = 32;
+const DIGEST_WORDS: u64 = 8;
+const SCHEDULE_WORDS: u64 = 64;
+const BLOCK_WORDS: u64 = 16;
+const WORD_BYTES: u64 = 4;
+const LENGTH_BYTES: u64 = 8;
+const BITS_PER_BYTE: u64 = 8;
+const PAD_MARKER: u8 = 128;
+
+// Message-schedule look-backs: w[i] mixes w[i-16], w[i-15], w[i-7], w[i-2].
+const SCHEDULE_BACK_SMALL: u64 = 15;
+const SCHEDULE_BACK_LARGE: u64 = 2;
+const SCHEDULE_BACK_SUM_A: u64 = 16;
+const SCHEDULE_BACK_SUM_B: u64 = 7;
+
+// Rotation and shift counts of the four FIPS 180-4 sigma functions.
+const SMALL_SIGMA0_ROT1: u32 = 7;
+const SMALL_SIGMA0_ROT2: u32 = 18;
+const SMALL_SIGMA0_SHIFT: u32 = 3;
+const SMALL_SIGMA1_ROT1: u32 = 17;
+const SMALL_SIGMA1_ROT2: u32 = 19;
+const SMALL_SIGMA1_SHIFT: u32 = 10;
+const BIG_SIGMA0_ROT1: u32 = 2;
+const BIG_SIGMA0_ROT2: u32 = 13;
+const BIG_SIGMA0_ROT3: u32 = 22;
+const BIG_SIGMA1_ROT1: u32 = 6;
+const BIG_SIGMA1_ROT2: u32 = 11;
+const BIG_SIGMA1_ROT3: u32 = 25;
+
+const K: [u32; 64] = [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298,
+];
+
+const H0: [u32; 8] = [
+    1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225,
+];
+
+fn be32(in bytes: Slice[u8], at: u64) -> u32 {
+    bytes.try_read_u32_be(at).unwrap_or(0)
+}
+
+// One 64-byte block of `bytes` starting at `base`, folded into `h`.
+fn compress(h: [u32; 8], in bytes: Slice[u8], base: u64) -> [u32; 8] {
+    let mut w: [u32; 64] = [0; 64];
+    for t in 0..BLOCK_WORDS {
+        w[t] = be32(in bytes, base +% (t *% WORD_BYTES));
+    }
+    for i in BLOCK_WORDS..SCHEDULE_WORDS {
+        let w15 = w[i - SCHEDULE_BACK_SMALL];
+        let w2 = w[i - SCHEDULE_BACK_LARGE];
+        let s0 = rotate_right(w15, SMALL_SIGMA0_ROT1)
+            ^ rotate_right(w15, SMALL_SIGMA0_ROT2)
+            ^ (w15 >> SMALL_SIGMA0_SHIFT);
+        let s1 = rotate_right(w2, SMALL_SIGMA1_ROT1)
+            ^ rotate_right(w2, SMALL_SIGMA1_ROT2)
+            ^ (w2 >> SMALL_SIGMA1_SHIFT);
+        w[i] = (w[i - SCHEDULE_BACK_SUM_A] +% s0) +% (w[i - SCHEDULE_BACK_SUM_B] +% s1);
+    }
+    let mut a = h[0];
+    let mut b = h[1];
+    let mut c = h[2];
+    let mut d = h[3];
+    let mut e = h[4];
+    let mut f = h[5];
+    let mut g = h[6];
+    let mut hh = h[7];
+    for i in 0..SCHEDULE_WORDS {
+        let s1 = rotate_right(e, BIG_SIGMA1_ROT1)
+            ^ rotate_right(e, BIG_SIGMA1_ROT2)
+            ^ rotate_right(e, BIG_SIGMA1_ROT3);
+        let ch = (e & f) ^ (~e & g);
+        let t1 = ((hh +% s1) +% (ch +% K[i])) +% w[i];
+        let s0 = rotate_right(a, BIG_SIGMA0_ROT1)
+            ^ rotate_right(a, BIG_SIGMA0_ROT2)
+            ^ rotate_right(a, BIG_SIGMA0_ROT3);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0 +% maj;
+        hh = g;
+        g = f;
+        f = e;
+        e = d +% t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 +% t2;
+    }
+    [(h[0] +% a), h[1] +% b, h[2] +% c, h[3] +% d, h[4] +% e, h[5] +% f, h[6] +% g, h[7] +% hh]
+}
+
+// A running hash: the chaining state, the bytes of the unfinished block and
+// the byte count so far.
+pub struct Sha256 {
+    state: [u32; 8],
+    pending: ChunkSeq[u8],
+    total: u64,
+}
+
+pub fn sha256_new() -> Sha256 {
+    Sha256 {
+        state: H0,
+        pending: ChunkSeq::with_capacity[u8](BLOCK_BYTES *% 2),
+        total: 0,
+    }
+}
+
+impl Sha256 {
+    // Absorbs `input`.
+    pub fn update(inout self, in input: Slice[u8]) {
+        self.total = self.total +% input.len();
+        self.pending.extend(in input);
+        let full = self.pending.len() / BLOCK_BYTES;
+        for block in 0..full {
+            self.state = compress(self.state, in self.pending.as_slice(), block *% BLOCK_BYTES);
+        }
+        let done = full *% BLOCK_BYTES;
+        let rest = self.pending.len() -% done;
+        let mut tail: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](BLOCK_BYTES *% 2);
+        tail.extend(in self.pending.as_slice()[done..done +% rest]);
+        self.pending = tail;
+    }
+
+    // The digest of the input so far, written to `dst` (32 bytes).
+    pub fn finalize_into(in self, inout dst: Slice[u8]) -> bool {
+        if dst.len() != DIGEST_BYTES {
+            return false;
+        }
+        let rest = self.pending.len();
+        let mut tail: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](BLOCK_BYTES *% 2);
+        tail.extend(in self.pending.as_slice());
+        tail.push(PAD_MARKER);
+        let tail_len = if (rest +% (1 +% LENGTH_BYTES)) > BLOCK_BYTES {
+            BLOCK_BYTES *% 2
+        } else {
+            BLOCK_BYTES
+        };
+        tail.resize(tail_len, 0);
+        let _ = tail.try_write_u64_be(tail_len -% LENGTH_BYTES, self.total *% BITS_PER_BYTE);
+        let mut h = self.state;
+        let blocks = tail_len / BLOCK_BYTES;
+        for block in 0..blocks {
+            h = compress(h, in tail.as_slice(), block *% BLOCK_BYTES);
+        }
+        for i in 0..DIGEST_WORDS {
+            let _ = dst.try_write_u32_be(i *% WORD_BYTES, h[i]);
+        }
+        true
+    }
+}

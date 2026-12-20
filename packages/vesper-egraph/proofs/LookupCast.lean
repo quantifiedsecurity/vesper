@@ -242,17 +242,17 @@ theorem cast_flags (op : Casts.Op) :
     trivia_kind (castKind op) = false ∧ castKind op ≠ k_error := by
   cases op <;> decide
 
-theorem cast_dispatch (next : Infix53) (n : Nat) (cp min : UInt64)
+theorem cast_dispatch (next : Infix65) (n : Nat) (cp min : UInt64)
     (lhs : Ex) (r : InfixInputs) (p : P) (op : Casts.Op)
     (core : p.surface = false) (present : kind p = castKind op) :
   let k := castKind op
   let done := belowPower castPower min
-  infixDispatch next cp lhs r.recursive r.consume r.error r.expr r.report min p r.op r.place =
-    (if done then (lhs,p) else next false true castPower cp lhs 0 0 k
+  infixDispatch next lhs cp r.recursive r.consume r.error r.expr r.report min p r.op r.place =
+    (if done then (lhs,p) else next lhs 0 0 k false true castPower cp
       r.recursive r.consume r.error r.expr r.report min p r.op r.place) ∧
-  «$block_parse_binary_inner_25$fuel» (m := Option) (n+dispatchCost 0 true done) cp lhs
+  «$block_parse_binary_inner_37$fuel» (m := Option) (n+dispatchCost 0 true done) lhs cp
     r.recursive r.consume r.error r.expr r.report min p r.op r.place =
-    (if done then some (lhs,p) else «$block_parse_binary_inner_53$fuel» n false true castPower cp lhs 0 0 k
+    (if done then some (lhs,p) else «$block_parse_binary_inner_65$fuel» n lhs 0 0 k false true castPower cp
       r.recursive r.consume r.error r.expr r.report min p r.op r.place) := by
   have act := infix_dispatch next n cp min lhs r p
   obtain ⟨cast, opt, _⟩ := cast_flags op

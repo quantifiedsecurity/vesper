@@ -3,8 +3,8 @@
 //! [`Transport`] is the small slice of a QUIC connection HTTP/3 needs:
 //! open unidirectional streams, write/finish/read/reset streams, learn
 //! about streams the peer opened, and close the connection with an
-//! application error code. [`crate::warp::WarpTransport`] implements it for
-//! a Warp endpoint connection.
+//! application error code. [`crate::endpoint::ScheduledTransport`] implements it for
+//! a Vesper Warp endpoint connection.
 //!
 //! QUIC DATAGRAM frames (RFC 9221) are optional: the default methods say
 //! the transport has none, and HTTP Datagrams then travel only as DATAGRAM

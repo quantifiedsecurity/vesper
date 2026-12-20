@@ -3384,14 +3384,14 @@ impl Body {
     fn spill(
         inout self.{addresses, kinds, locals, optimize},
         inout b.{raw}: Builder,
-        in m: Module,
+        address_type: Ty,
         l: u64,
     ) {
         let value = use_var(inout b, var_at(in self.locals, l));
         let wide = value_type(inout b, value).code == TyCode::I128;
         let bytes = if wide { WIDE_BYTES } else { WORD_BYTES };
         let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
-        let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+        let ptr = ins_stack_addr(inout b, address_type, slot, 0);
         let mut offset: u32 = 0;
         loop {
             if offset >= bytes {
@@ -10917,6 +10917,78 @@ impl Body {
         }
     }
 
+    fn graph_locals(
+        inout self,
+        inout b.{raw}: Builder,
+        address_type: Ty,
+        inout w: Words,
+        inout local_names: ChunkSeq[u64],
+    ) {
+        let nl = w.next();
+        for k in 0..nl {
+            let name = w.next();
+            local_names.push(name);
+            let lane = w.next();
+            let kind_word = w.next();
+            // A drop slot's storage size and tree follow its kind.
+            let mut slot_size: u64 = 0;
+            let mut tree_start = w.at;
+            let mut tree_len: u64 = 0;
+            if (kind_word & FIELDS_SLOT) != 0 {
+                slot_size = w.next();
+                tree_len = w.next();
+                tree_start = w.at;
+                w.at = w.at +% tree_len;
+            }
+            let mut slot = self.lookup(name);
+            let fresh = slot == NONE64;
+            if slot == NONE64 {
+                let var = zeroed(inout b, lane);
+                let register = self.optimize && (kind_word & NESTED_REGISTER) != 0;
+                slot = self.new_slot(var, 0, invalid(), register);
+                self.snames.push(name);
+                self.sslots.push(slot);
+            } else if at64(in self.sbound.as_slice(), slot) != 0
+                && self.optimize
+                && (kind_word & NESTED_REGISTER) != 0
+                && at32(in self.saddr.as_slice(), slot) == invalid()
+            {
+                // A parameter the call bound for this graph stays a register
+                // when the graph's `register_locals` keep it one (#1278).
+                let _ = self.sreg.try_set(slot, 1);
+            }
+            self.locals.push(at32(in self.svar.as_slice(), slot));
+            self.kinds.push(kind_word & KIND_MASK);
+            self.addresses.push(at32(in self.saddr.as_slice(), slot));
+            // A product (a bound error) is its storage's address: no slot.
+            if lane != LANE_PRODUCT
+                && at64(in self.sreg.as_slice(), slot) == 0
+                && at32(in self.saddr.as_slice(), slot) == invalid()
+            {
+                self.spill(inout b, address_type, k);
+                let ok = self.saddr.try_set(slot, at32(in self.addresses.as_slice(), k));
+            }
+            // A drop slot this graph declares is freed at its exits: the
+            // function's slots stand for it from here (`drop_slot_of`).
+            if fresh && (kind_word & DROP_SLOT) != 0 {
+                let index = self.fn_locals.len();
+                self.fn_locals.push(at32(in self.svar.as_slice(), slot));
+                self.fn_addresses.push(at32(in self.saddr.as_slice(), slot));
+                self.drops.push(index);
+                if (kind_word & FIELDS_SLOT) != 0 {
+                    self.field_slots.push(index);
+                    self.field_slots.push(slot_size);
+                    self.field_slots.push(self.field_trees.len());
+                    self.field_slots.push(tree_len);
+                    self.field_slots.push(widen_u64(invalid()));
+                    for k in 0..tree_len {
+                        self.field_trees.push(w.arg(tree_start +% k));
+                    }
+                }
+            }
+        }
+    }
+
     // `ir_graph_at` of a nested graph: a fresh entry block jumped to; its
     // locals by name (a name in scope shares its slot, else a zeroed
     // variable in a new one; either keeps a home slot unless it is a
@@ -10990,69 +11062,7 @@ impl Body {
         self.join = join.id;
         let nb = self.graph_blocks(inout b, inout w);
         self.graph_homes(inout w);
-        let nl = w.next();
-        for k in 0..nl {
-            let name = w.next();
-            local_names.push(name);
-            let lane = w.next();
-            let kind_word = w.next();
-            // A drop slot's storage size and tree follow its kind.
-            let mut slot_size: u64 = 0;
-            let mut tree_start = w.at;
-            let mut tree_len: u64 = 0;
-            if (kind_word & FIELDS_SLOT) != 0 {
-                slot_size = w.next();
-                tree_len = w.next();
-                tree_start = w.at;
-                w.at = w.at +% tree_len;
-            }
-            let mut slot = self.lookup(name);
-            let fresh = slot == NONE64;
-            if slot == NONE64 {
-                let var = zeroed(inout b, lane);
-                let register = self.optimize && (kind_word & NESTED_REGISTER) != 0;
-                slot = self.new_slot(var, 0, invalid(), register);
-                self.snames.push(name);
-                self.sslots.push(slot);
-            } else if at64(in self.sbound.as_slice(), slot) != 0
-                && self.optimize
-                && (kind_word & NESTED_REGISTER) != 0
-                && at32(in self.saddr.as_slice(), slot) == invalid()
-            {
-                // A parameter the call bound for this graph stays a register
-                // when the graph's `register_locals` keep it one (#1278).
-                let _ = self.sreg.try_set(slot, 1);
-            }
-            self.locals.push(at32(in self.svar.as_slice(), slot));
-            self.kinds.push(kind_word & KIND_MASK);
-            self.addresses.push(at32(in self.saddr.as_slice(), slot));
-            // A product (a bound error) is its storage's address: no slot.
-            if lane != LANE_PRODUCT
-                && at64(in self.sreg.as_slice(), slot) == 0
-                && at32(in self.saddr.as_slice(), slot) == invalid()
-            {
-                self.spill(inout b, in m, k);
-                let ok = self.saddr.try_set(slot, at32(in self.addresses.as_slice(), k));
-            }
-            // A drop slot this graph declares is freed at its exits: the
-            // function's slots stand for it from here (`drop_slot_of`).
-            if fresh && (kind_word & DROP_SLOT) != 0 {
-                let index = self.fn_locals.len();
-                self.fn_locals.push(at32(in self.svar.as_slice(), slot));
-                self.fn_addresses.push(at32(in self.saddr.as_slice(), slot));
-                self.drops.push(index);
-                if (kind_word & FIELDS_SLOT) != 0 {
-                    self.field_slots.push(index);
-                    self.field_slots.push(slot_size);
-                    self.field_slots.push(self.field_trees.len());
-                    self.field_slots.push(tree_len);
-                    self.field_slots.push(widen_u64(invalid()));
-                    for k in 0..tree_len {
-                        self.field_trees.push(w.arg(tree_start +% k));
-                    }
-                }
-            }
-        }
+        self.graph_locals(inout b, module_pointer_type(in m), inout w, inout local_names);
         name_pre_views(inout self.pre_views, in local_names);
         recycle(inout self.free_words, sink local_names);
         let ok = self.graph_rest(inout b, inout m, inout w, nb);
@@ -12612,7 +12622,7 @@ pub fn emit_session_body_words_why(
         s.addresses.push(address);
         // A parameter with an address has no slot or register of its own.
         if spilled && address == invalid() {
-            s.spill(inout b, in m, k);
+            s.spill(inout b, module_pointer_type(in m), k);
         }
     }
     name_pre_views(inout pre_views, in local_names);

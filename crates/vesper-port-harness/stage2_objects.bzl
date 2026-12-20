@@ -20,7 +20,6 @@ STAGE2_OBJECTS = [
     "alloc",
     "arrays",
     "atoms",
-    "aura",
     "beacon",
     "bbr",
     "bench",

@@ -6,8 +6,8 @@ open ResumeEquations Transfer Temporaries
 -- truncated input, invalid codes and wraparound of the read cursor.
 def advance (w : Words) : Words := ⟨w.args,w.«at»+1+1+1⟩
 
-def received (w : Words) (out : Value × SessionBuilder) : Value × SessionBuilder × Words :=
-  (out.1,out.2,advance w)
+def received (b : SessionBuilder) (w : Words) (out : Value × SessionBuilder) : Value × SessionBuilder × Words :=
+  (out.1,commitRaw b out.2,advance w)
 
 def packetAt (s : Seeds) (n : Nat) := openPacket (planAt s n)
 
@@ -15,18 +15,18 @@ theorem packet_open (plan : SessionBuilder → UInt32 → UInt64 → UInt64 →
     Bool → Value → Value → Value × SessionBuilder) (b : SessionBuilder) (w : Words)
     (opt : Bool) (x y : Value) :
     openPacket plan b w opt x y =
-      received w (plan b (n32 (header w).1) (header w).2.1 (header w).2.2 opt x y) := by
-  simp only [openPacket,header,received,advance,«Words::next»,«$block_Words::next_0»,
+      received b w (plan b (n32 (header w).1) (header w).2.1 (header w).2.2 opt x y) := by
+  simp only [openPacket,header,received,commitRaw,advance,«Words::next»,«$block_Words::next_0»,
     Id.run,pure,n32,«$block_n32_0»]
 
 theorem packet_exact (s : Seeds) (n : Nat) (b : SessionBuilder) (w : Words)
     (opt : Bool) (x y : Value) :
     packetAt s n b w opt x y =
-      received w (planAt s n b (n32 (header w).1) (header w).2.1 (header w).2.2 opt x y) ∧
+      received b w (planAt s n b (n32 (header w).1) (header w).2.1 (header w).2.2 opt x y) ∧
     («planned_packet$fuel» (n+1) b w opt x y : Option _) =
       (do
         let result ← «planned$fuel» n b (n32 (header w).1) (header w).2.1 (header w).2.2 opt x y
-        pure (received w result)) := by
+        pure (received b w result)) := by
   constructor
   · exact packet_open (planAt s n) b w opt x y
   · simp only [«planned_packet$fuel»,header,received,advance,«Words::next»,
@@ -39,7 +39,7 @@ theorem packet_stable (s : Seeds) (b : SessionBuilder) (w : Words)
     (run : Stable (fun n => planAt s n b (n32 code) arg pack opt x y)
       (fun n => «planned$fuel» n b (n32 code) arg pack opt x y) out) :
     Stable (fun n => packetAt s n b w opt x y)
-      (fun n => «planned_packet$fuel» n b w opt x y) (received w out) := by
+      (fun n => «planned_packet$fuel» n b w opt x y) (received b w out) := by
   obtain ⟨bound,done⟩ := run
   refine ⟨bound+1,?_⟩
   rintro (_|n) h
@@ -51,7 +51,7 @@ theorem packet_stable (s : Seeds) (b : SessionBuilder) (w : Words)
   dsimp only at fuel reported finished ⊢
   refine ⟨?_,?_⟩
   · rw [(packet_exact s (n+1) b w opt x y).1,words]
-    exact congrArg (received w) finished
+    exact congrArg (received b w) finished
   · rw [fuel,reported]
     rfl
 
@@ -84,8 +84,8 @@ theorem packet_word (s : Seeds) (b : SessionBuilder) (free : Space b) (env : UIn
   intro w
   have step := packet_stable s b w binaryPlan.toUInt64 (request op) wordKind opt x y
     (header_exact before after _ _ _ fits) out run
-  unfold received w at step
-  rw [cursor_after _ _ _ _ _ fits] at step
+  unfold received commitRaw w at step
+  rw [cursor_after _ _ _ _ _ fits,commit_helpers b out.2 helpers] at step
   refine ⟨out,step,?_,helpers,same,read⟩
   change (out.1.id == invalid) = false
   exact beq_eq_false_iff_ne.mpr ok
@@ -110,8 +110,8 @@ theorem packet_guard (s : Seeds) (b : SessionBuilder) (free : Space b) (env : UI
   intro w
   have step := packet_stable s b w comparePlan.toUInt64 op.tag wordKind opt x y
     (header_exact before after _ _ _ fits) (combine last ext) run
-  unfold received w at step
-  rw [cursor_after _ _ _ _ _ fits] at step
+  unfold received commitRaw w at step
+  rw [cursor_after _ _ _ _ _ fits,commit_helpers b (combine last ext).2 helpers] at step
   refine ⟨last,cmp,ext,inputs,saved,wide,step,?_,helpers,same,read⟩
   change (ext.1 == invalid) = false
   exact beq_eq_false_iff_ne.mpr wide.valid.1

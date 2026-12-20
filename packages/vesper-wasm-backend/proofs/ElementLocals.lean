@@ -1,4 +1,6 @@
 -- Joined after ElementTable.lean by the Chapter 1 sweep.
+abbrev Vesper.Code.wide (c : Vesper.Code) : Bool := Vesper.«Code::is_wide» c
+
 namespace Vesper.ElementCorrespondence
 open ArenaCorrespondence TableEquations
 
@@ -237,8 +239,8 @@ theorem immediate_exact (c : Code) (op : UInt8) (v : UInt64) :
 theorem address_value (c : Code) :
     («Code::addr_value» c).2 =
       if c.wide then c else {c with bytes := c.bytes.push i64ExtendI32U, count := c.count + 1} := by
-  rcases c with ⟨bytes, count, wide⟩
-  cases wide <;> rfl
+  cases w : «Code::is_wide» c <;>
+    simp [Code.wide, «Code::addr_value», w, «Code::op», i64ExtendI32U, Id.run, pure]
 
 noncomputable def localCode (c : Code) (save : Bool) (i : UInt32) :=
   if save then
@@ -267,7 +269,7 @@ theorem local_matches (c : Code) (save : Bool) (i : UInt32) :
     omega
   cases save <;>
     simp [localCode, «open_Code::get», «open_Code::set», «open_$block_Code::get_0»,
-      «open_$block_Code::set_0», same, localOperand, localGet, localSet, Id.run, pure]
+      «open_$block_Code::set_0», same, localOperand, localGet, localSet, Id.run, pure] <;> rfl
 
 theorem local_exact (c : Code) (save : Bool) (i : UInt32) :
     let result := (localCode c save i).2
@@ -285,6 +287,7 @@ theorem local_exact (c : Code) (save : Bool) (i : UInt32) :
   · simp [op, imm, eq]
   · rw [eq]
   · rw [eq]
+    rfl
   · intro tail
     change decodeLocal (op :: (imm ++ tail)) = _
     have decoded : decodeLeb (imm ++ tail) = some (i.toNat, tail) := by
@@ -380,7 +383,8 @@ theorem element_fuel (c : Code) (base index : UInt32) (stride : UInt64) (n : Nat
   have p := local_ready c false base n enough
   have i := local_ready (localCode c false base).2 false index n enough
   simp only [localFuel, Bool.false_eq_true, ↓reduceIte] at p i
-  simp only [«Code::element_addr$fuel», p, Option.bind_eq_bind, Option.bind_some, i]
+  simp only [«Code::element_addr$fuel», p, Option.bind_eq_bind, Option.bind_some]
+  erw [i]
   rfl
 
 theorem save_fuel (c : Code) (base index target : UInt32) (byte : Bool) (n : Nat)

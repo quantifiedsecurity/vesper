@@ -4408,7 +4408,7 @@ edition = "2026"
 
         // The TUF graph includes crypto and Unicode dependencies. Its file
         // report fits the function budget even when the joined graph does not.
-        let fetch = lint(&repo(), "crates/vesper-loom-tuf/vesper/src/fetch.ves");
+        let fetch = lint(&repo(), "packages/vesper-loom-tuf/src/fetch.ves");
         assert!(fetch.contains("\"status\": \"checked\""), "{fetch}");
         assert!(fetch.contains("\"skipped\": []"), "{fetch}");
         assert!(fetch.contains("\"unavailable\": []"), "{fetch}");

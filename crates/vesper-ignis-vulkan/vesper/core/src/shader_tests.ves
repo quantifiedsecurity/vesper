@@ -1,0 +1,114 @@
+// Tests of WGSL compilation, reflection and layout checks.
+
+test {
+    use self::shader::{
+        BindingKind,
+        CompiledShader,
+        ShaderFault,
+        Stage,
+        check_layout,
+        compile_wgsl,
+        spirv_word,
+    };
+
+    const SPIRV_MAGIC: u32 = 0x07230203;
+    const SPIRV_MAGIC_WORD: u64 = 0;
+    const BINDING_ZERO: u64 = 0;
+    const BINDING_ONE: u64 = 1;
+    const SPARSE_BINDING: u64 = 5;
+    // An index whose byte offset wraps to zero.
+    const HUGE_INDEX: u64 = 4611686018427387904;
+
+    const COMPUTE_SOURCE: Str = "@group(0) @binding(0) var src: texture_2d<f32>; @group(0) @binding(1) var<storage, read_write> dst: array<u32>; @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) { let size = textureDimensions(src); if (id.x < size.x && id.y < size.y) { dst[id.y * size.x + id.x] = pack4x8unorm(textureLoad(src, vec2<i32>(id.xy), 0)); } }";
+
+    const SPARSE_SOURCE: Str = "@group(0) @binding(5) var<storage, read_write> dst: array<u32>; @compute @workgroup_size(1) fn main() { dst[0] = 1u; }";
+
+    const GROUP_ONE_SOURCE: Str = "@group(1) @binding(0) var<storage, read_write> d: array<u32>; @compute @workgroup_size(1) fn main() { d[0] = 1u; }";
+
+    const INT_TEXTURE_SOURCE: Str = "@group(0) @binding(0) var t: texture_2d<u32>; @compute @workgroup_size(1) fn main() { _ = textureLoad(t, vec2<i32>(0), 0); }";
+
+    const TYPE_ERROR_SOURCE: Str = "@compute @workgroup_size(1) fn main() { let x: u32 = 1.5; }";
+
+    fn compute(source: Str, entry: Str) -> CompiledShader {
+        compile_wgsl(in source.as_bytes(), Stage::Compute, in entry.as_bytes())
+    }
+
+    fn declared_layout() -> ChunkSeq[BindingKind] {
+        let mut declared = ChunkSeq::new[BindingKind]();
+        declared.push(BindingKind::SampledTexture);
+        declared.push(BindingKind::StorageBuffer);
+        declared
+    }
+
+    fn test_a_compute_shader_compiles_and_reflects() -> bool {
+        let shader = compute(COMPUTE_SOURCE, "main");
+        let first = spirv_word(in shader.spirv.as_slice(), SPIRV_MAGIC_WORD);
+        shader.fault == ShaderFault::Compiled
+            && first == Option::Some(SPIRV_MAGIC)
+            && shader.bindings.len() == 2
+            && shader.bindings.try_get(BINDING_ZERO) == Option::Some(BindingKind::SampledTexture)
+            && shader.bindings.try_get(BINDING_ONE) == Option::Some(BindingKind::StorageBuffer)
+    }
+
+    fn test_a_layout_must_match_the_reflected_bindings() -> bool {
+        let shader = compute(COMPUTE_SOURCE, "main");
+        let declared = declared_layout();
+        let mut wrong = ChunkSeq::new[BindingKind]();
+        wrong.push(BindingKind::StorageBuffer);
+        wrong.push(BindingKind::StorageBuffer);
+        let mut short = ChunkSeq::new[BindingKind]();
+        short.push(BindingKind::SampledTexture);
+        check_layout(in shader.bindings.as_slice(), in declared.as_slice()) == ShaderFault::Compiled
+            && check_layout(in shader.bindings.as_slice(), in wrong.as_slice())
+                == ShaderFault::LayoutMismatch
+            && check_layout(in shader.bindings.as_slice(), in short.as_slice())
+                == ShaderFault::LayoutMismatch
+    }
+
+    fn test_a_shader_may_leave_a_declared_binding_unused() -> bool {
+        let shader = compute(SPARSE_SOURCE, "main");
+        let mut declared = ChunkSeq::new[BindingKind]();
+        let mut i: u64 = 0;
+        while i < SPARSE_BINDING {
+            declared.push(BindingKind::StorageTexture);
+            i = i +% 1;
+        }
+        declared.push(BindingKind::StorageBuffer);
+        shader.fault == ShaderFault::Compiled
+            && shader.bindings.len() == SPARSE_BINDING +% 1
+            && shader.bindings.try_get(BINDING_ZERO) == Option::Some(BindingKind::Unbound)
+            && shader.bindings.try_get(SPARSE_BINDING) == Option::Some(BindingKind::StorageBuffer)
+            && check_layout(in shader.bindings.as_slice(), in declared.as_slice())
+                == ShaderFault::Compiled
+    }
+
+    fn test_a_missing_entry_point_is_typed() -> bool {
+        let wrong_stage = compile_wgsl(
+            in COMPUTE_SOURCE.as_bytes(),
+            Stage::Vertex,
+            in "main".as_bytes(),
+        );
+        let absent = compute(COMPUTE_SOURCE, "absent");
+        wrong_stage.fault == ShaderFault::MissingEntry && absent.fault == ShaderFault::MissingEntry
+    }
+
+    fn test_invalid_and_unsupported_sources_are_rejected() -> bool {
+        let syntax = compute("fn (", "main");
+        let types = compute(TYPE_ERROR_SOURCE, "main");
+        let group = compute(GROUP_ONE_SOURCE, "main");
+        let texture = compute(INT_TEXTURE_SOURCE, "main");
+        syntax.fault == ShaderFault::Rejected
+            && types.fault == ShaderFault::Rejected
+            && group.fault == ShaderFault::Rejected
+            && texture.fault == ShaderFault::Rejected
+            && syntax.spirv.len() == 0
+    }
+
+    fn test_a_word_past_the_end_is_none() -> bool {
+        let shader = compute(COMPUTE_SOURCE, "main");
+        let words = shader.spirv.len() / 4;
+        spirv_word(in shader.spirv.as_slice(), words) == Option::None
+            && spirv_word(in shader.spirv.as_slice(), HUGE_INDEX) == Option::None
+            && spirv_word(in shader.spirv.as_slice(), words -% 1) != Option::None
+    }
+}

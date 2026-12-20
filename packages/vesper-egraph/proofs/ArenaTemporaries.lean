@@ -24,7 +24,7 @@ def defineVar (seed : TableSeeds) (n : Nat) := openW (defineAt seed n)
 theorem assign (seed : TableSeeds) (b : Builder) (ready : Ready b) (small : b.f.vals.size < 2^64)
     (position : b.position ≠ invalid) (var x ty : UInt32) (live : InRange x b.f.vals.size)
     (existsTy : b.var_types[(w var).toNat]? = some ty) (valid : ty ≠ invalid)
-    (ok : «Func::value_type» b.f x = ty) (out : Ssa)
+    (ok : «Func::value_type» b.f x = ty) (out : Ssa) (stored : Defined b.ssa out var b.position x)
     (write : Stable (fun k => defineAt seed k b.ssa var x b.position)
       (fun k => «Ssa::def_var$fuel» k b.ssa var x b.position) ((),out)) :
     Stable (fun k => defineVar seed k b var x)
@@ -40,13 +40,13 @@ theorem assign (seed : TableSeeds) (b : Builder) (ready : Ready b) (small : b.f.
   have here : (b.position == 4294967295) = false := beq_eq_false_iff_ne.mpr position
   constructor
   · simp only [defineVar,openW,no_error b ready,arg,existsTy,get,active,ok,matchTy,here,
-      (run (m+12) (by omega)).1]
+      (run (m+12) (by omega)).1,stored.frame]
     rfl
   · simp only [«Builder::def_var$fuel»,«$block_Builder::def_var_0$fuel»,«$block_Builder::def_var_2$fuel»,
       «$block_Builder::def_var_3$fuel»,«$block_Builder::def_var_5$fuel»,«$block_Builder::def_var_6$fuel»,
       «$block_Builder::def_var_9$fuel»,«$block_Builder::def_var_10$fuel»,«$block_Builder::def_var_13$fuel»,
       «$block_Builder::def_var_14$fuel»,«$block_Builder::def_var_17$fuel»,«$block_Builder::def_var_18$fuel»,
-      no_error b ready,arg,existsTy,get,active,ok,matchTy,here,(run m (by omega)).2,
+      no_error b ready,arg,existsTy,get,active,ok,matchTy,here,(run m (by omega)).2,stored.frame,
       Option.bind_eq_bind,Option.bind_some]
     rfl
 
@@ -60,7 +60,7 @@ theorem undeclared (seed : TableSeeds) (b : Builder) (ready : Ready b) (small : 
   simp only [defineVar,openW,«Builder::def_var$fuel»,«$block_Builder::def_var_0$fuel»,
     «$block_Builder::def_var_2$fuel»,«$block_Builder::def_var_3$fuel»,«$block_Builder::def_var_5$fuel»,
     «$block_Builder::def_var_6$fuel»,«$block_Builder::def_var_8$fuel»,no_error b ready,
-    accepted_value b x small live,absent]
+    accepted_value b x small live,absent,fail_frame]
   exact ⟨rfl,rfl⟩
 
 def temporary (seed : TableSeeds) (b : Builder) (x : UInt32) (k : Nat) :=
@@ -88,7 +88,7 @@ theorem bind_operand (seed : TableSeeds) (b : Builder) (ready : Ready b)
   obtain ⟨decl,_,_,type⟩ := declaration b ty ready room
   obtain ⟨out,stored,write⟩ := define_read seed b.ssa table (nextVar b) x b.position position
   obtain ⟨q,run⟩ := assign seed (declared b ty) ready small position (nextVar b) x ty live.valid type
-    live.type rfl out write
+    live.type rfl out stored write
   refine ⟨out,stored,q,?_⟩
   intro k h
   obtain ⟨step,proof⟩ := run k h
@@ -185,7 +185,7 @@ theorem temp_stored (seed : TableSeeds) (b : SessionBuilder) (x : Value) (ready 
   obtain ⟨decl,_,_,type⟩ := declaration b.raw ty ready room
   obtain ⟨out,stored,write⟩ := define_read seed b.raw.ssa table (nextVar b.raw) x.id b.raw.position position
   obtain ⟨q,run⟩ := assign seed (declared b.raw ty) ready small position (nextVar b.raw) x.id ty live.valid type
-    live.type rfl out write
+    live.type rfl out stored write
   have value := operand_type b x ready small live
   have name : declare_var b ⟨ty⟩ = (⟨nextVar b.raw⟩,{ b with raw := declared b.raw ty }) := by
     simp only [declare_var,«$block_declare_var_0»,decl]

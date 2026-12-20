@@ -1,0 +1,1176 @@
+// @vesper/kinetic::rigid_val: the value-only run of the rigid_diff model. It is
+// the model of `rigid_diff` with the dual number replaced by its value part
+// (every operation is the same binary64 operation in the same order), so
+// `simulate` returns the bits the dual run returns without the tangent
+// arithmetic.
+
+use self::bignum::rem64;
+use self::rigid_diff::{
+    ACT_EDGE_PAIR,
+    ACT_FACE,
+    ACT_GROUND,
+    ACT_SEGMENTS,
+    B64,
+    BODY_ANG_VEL,
+    BODY_ORIENTATION,
+    BODY_POS,
+    BODY_VEL,
+    BODY_WORDS,
+    BOUNCE_FLOOR_FACTOR,
+    EDGE_PARALLEL_TOL,
+    FEAT_EDGE,
+    FEAT_EDGE_PAIR,
+    FEAT_FACE,
+    FEAT_GROUND,
+    FEAT_SEGMENTS,
+    HALF,
+    MAX_CONTACTS,
+    Model,
+    NO_BODY,
+    PER_BODY,
+    SAT_ABS_BIAS,
+    SAT_MARGIN_BIAS,
+    SAT_REL_TOL,
+    SEGMENT_EPS,
+    ST_ACT,
+    ST_CODE,
+    ST_NON_FINITE,
+    ST_OK,
+    ST_TOO_MANY_CONTACTS,
+    SU_BODY_FLOATS,
+    TANGENT_MIN,
+    TWO,
+    abs64,
+    add64,
+    b64_get,
+    build,
+    cross64,
+    dot64,
+    dynamic,
+    edge_end,
+    face_count,
+    face_point,
+    fail,
+    fmax,
+    fmin,
+    get3,
+    gf,
+    gw,
+    inf,
+    is_finite,
+    is_round,
+    nedges,
+    nplanes,
+    npoints,
+    pf,
+    plane_d,
+    plane_n,
+    point,
+    pw,
+    radius_of,
+    rot64,
+    shape_of,
+    static_friction,
+    sub64,
+    wp64,
+};
+use self::util::{dec, inc};
+
+fn clamp01_v(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+// ----- vectors and quaternions ----------------------------------------------------
+
+fn vadd_v(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [(a[0] + b[0]), (a[1] + b[1]), (a[2] + b[2])]
+}
+
+fn vsub_v(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [(a[0] - b[0]), (a[1] - b[1]), (a[2] - b[2])]
+}
+
+fn vscale_v(a: [f64; 3], s: f64) -> [f64; 3] {
+    [(a[0] * s), (a[1] * s), (a[2] * s)]
+}
+
+fn vdot_v(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (((a[0] * b[0]) + (a[1] * b[1])) + (a[2] * b[2]))
+}
+
+fn vcross_v(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        ((a[1] * b[2]) - (a[2] * b[1])),
+        ((a[2] * b[0]) - (a[0] * b[2])),
+        ((a[0] * b[1]) - (a[1] * b[0])),
+    ]
+}
+
+fn vc_v(a: [f64; 3]) -> [f64; 3] {
+    [(a[0]), (a[1]), (a[2])]
+}
+
+fn vv_v(a: [f64; 3]) -> [f64; 3] {
+    [a[0], a[1], a[2]]
+}
+
+fn qmul_v(q: [f64; 4], p: [f64; 4]) -> [f64; 4] {
+    let qv = [q[0], q[1], q[2]];
+    let pv = [p[0], p[1], p[2]];
+    let c = vcross_v(qv, pv);
+    let v = vadd_v(vadd_v(vscale_v(pv, q[3]), vscale_v(qv, p[3])), c);
+    [v[0], v[1], v[2], ((q[3] * p[3]) - vdot_v(qv, pv))]
+}
+
+fn conj_v(q: [f64; 4]) -> [f64; 4] {
+    [(-q[0]), (-q[1]), (-q[2]), q[3]]
+}
+
+fn rotate_v(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let uu = [q[0], q[1], q[2]];
+    let t = vscale_v(vcross_v(uu, v), TWO);
+    vadd_v(vadd_v(v, vscale_v(t, q[3])), vcross_v(uu, t))
+}
+
+fn normalize_q_v(q: [f64; 4]) -> [f64; 4] {
+    let n = sqrt(((((q[0] * q[0]) + (q[1] * q[1])) + (q[2] * q[2])) + (q[3] * q[3])));
+    [(q[0] / n), (q[1] / n), (q[2] / n), (q[3] / n)]
+}
+
+// ----- bodies and contact features -------------------------------------------------------
+
+copy struct VBody {
+    x: [f64; 3],
+    q: [f64; 4],
+    vel: [f64; 3],
+    w: [f64; 3],
+}
+
+fn zero_body_v() -> VBody {
+    VBody {
+        x: vc_v([0.0, 0.0, 0.0]),
+        q: [0.0, 0.0, 0.0, 1.0],
+        vel: vc_v([0.0, 0.0, 0.0]),
+        w: vc_v([0.0, 0.0, 0.0]),
+    }
+}
+
+fn bget_v(in b: Slice[VBody], i: u64) -> VBody {
+    match b.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => zero_body_v(),
+    }
+}
+
+fn bput_v(inout b: Slice[VBody], i: u64, x: VBody) {
+    b.try_set(i, x);
+}
+
+fn val_v(b: VBody) -> B64 {
+    B64 { x: vv_v(b.x), q: [b.q[0], b.q[1], b.q[2], b.q[3]] }
+}
+
+copy struct VFeat {
+    kind: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    sign: f64,
+    local: [f64; 3],
+}
+
+fn feat_v(kind: u64, a: u64, b: u64, c: u64, d: u64, sign: f64, local: [f64; 3]) -> VFeat {
+    VFeat { kind, a, b, c, d, sign, local }
+}
+
+fn zero3d_v() -> [f64; 3] {
+    vc_v([0.0, 0.0, 0.0])
+}
+
+fn fget_v(in s: Slice[VFeat], i: u64) -> VFeat {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => feat_v(FEAT_GROUND, 0, 0, 0, 0, 0.0, zero3d_v()),
+    }
+}
+
+fn dget_v(in s: Slice[f64], i: u64) -> f64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0.0,
+    }
+}
+
+copy struct VWP {
+    w: [f64; 3],
+    r: [f64; 3],
+}
+
+fn wpd_v(in m: Model, b: VBody, shape: u64, p: u64) -> VWP {
+    let r = rotate_v(b.q, vc_v(point(in m.g, shape, p)));
+    VWP { w: vadd_v(b.x, r), r }
+}
+
+copy struct VPair {
+    a: [f64; 3],
+    b: [f64; 3],
+}
+
+// Closest points of segments `p0 + s (p1 - p0)` and `q0 + t (q1 - q0)`
+// (Ericson, Real-Time Collision Detection, 5.1.9), with the parameter clamps
+// as value branches.
+fn closest_segments_v(p0: [f64; 3], p1: [f64; 3], q0: [f64; 3], q1: [f64; 3]) -> VPair {
+    let d1 = vsub_v(p1, p0);
+    let d2 = vsub_v(q1, q0);
+    let r = vsub_v(p0, q0);
+    let a = vdot_v(d1, d1);
+    let e = vdot_v(d2, d2);
+    let f = vdot_v(d2, r);
+    if a <= SEGMENT_EPS && e <= SEGMENT_EPS {
+        return VPair { a: p0, b: q0 };
+    }
+    let mut s = 0.0;
+    let mut t = 0.0;
+    if a <= SEGMENT_EPS {
+        s = 0.0;
+        t = clamp01_v((f / e));
+    } else {
+        let c = vdot_v(d1, r);
+        if e <= SEGMENT_EPS {
+            t = 0.0;
+            s = clamp01_v(((-c) / a));
+        } else {
+            let b = vdot_v(d1, d2);
+            let denom = ((a * e) - (b * b));
+            let s0 = if denom > SEGMENT_EPS * a * e {
+                clamp01_v((((b * f) - (c * e)) / denom))
+            } else {
+                0.0
+            };
+            let t0 = (((b * s0) + f) / e);
+            if t0 < 0.0 {
+                t = 0.0;
+                s = clamp01_v(((-c) / a));
+            } else if t0 > 1.0 {
+                t = 1.0;
+                s = clamp01_v(((b - c) / a));
+            } else {
+                t = t0;
+                s = s0;
+            }
+        }
+    }
+    VPair { a: vadd_v(p0, vscale_v(d1, s)), b: vadd_v(q0, vscale_v(d2, t)) }
+}
+
+copy struct VP3 {
+    p: [f64; 3],
+}
+
+fn p3get_v(in s: Slice[VP3], i: u64) -> [f64; 3] {
+    match s.try_get(i) {
+        Option::Some(x) => x.p,
+        Option::None => zero3d_v(),
+    }
+}
+
+// Sutherland-Hodgman: keep the part of polygon `poly` with `m . x <= e`. The
+// plane is fixed geometry of the reference body (constants); the polygon's
+// points carry derivatives, and the inside tests branch on values.
+fn clip_v(in poly: Slice[VP3], mm: [f64; 3], e: f64) -> ChunkSeq[VP3] {
+    let k = poly.len();
+    let mut r#out: ChunkSeq[VP3] = ChunkSeq::with_capacity[VP3](k +% 1);
+    let mc = vc_v(mm);
+    let ec = e;
+    for i in 0..k {
+        let p = p3get_v(in poly, i);
+        let q = p3get_v(in poly, rem64(i +% 1, k));
+        let sp = (vdot_v(mc, p) - ec);
+        let sq = (vdot_v(mc, q) - ec);
+        if sp <= 0.0 {
+            r#out.push(VP3 { p });
+        }
+        // A two-point polygon (a capsule's segment) has one edge.
+        if (sp <= 0.0) != (sq <= 0.0) && (k > 2 || (k == 2 && i == 0)) {
+            let t = (sp / (sp - sq));
+            r#out.push(VP3 { p: vadd_v(p, vscale_v(vsub_v(q, p), t)) });
+        }
+    }
+    r#out
+}
+
+fn push_feat_v(inout r#out: ChunkSeq[VFeat], f: VFeat) -> bool {
+    if r#out.len() == MAX_CONTACTS {
+        return true;
+    }
+    r#out.push(f);
+    false
+}
+
+// The tick's contact features for the pair `i < j`; true when the tick has
+// too many contacts.
+fn detect_pair_v(
+    in m: Model,
+    in bodies: Slice[VBody],
+    in b64: Slice[B64],
+    i: u64,
+    j: u64,
+    inout r#out: ChunkSeq[VFeat],
+) -> bool {
+    let margin = m.sc.margin;
+    let si = shape_of(in m, i);
+    let sj = shape_of(in m, j);
+    let round_i = is_round(in m.g, si);
+    let round_j = is_round(in m.g, sj);
+    if round_i && round_j {
+        let pi = b64_get(in b64, i);
+        let pj = b64_get(in b64, j);
+        let a0 = wp64(in m, pi, si, 0);
+        let a1 = wp64(in m, pi, si, dec(npoints(in m.g, si)));
+        let b0 = wp64(in m, pj, sj, 0);
+        let b1 = wp64(in m, pj, sj, dec(npoints(in m.g, sj)));
+        let cp = closest_segments_v(vc_v(a0), vc_v(a1), vc_v(b0), vc_v(b1));
+        let ca = vv_v(cp.a);
+        let cb = vv_v(cp.b);
+        let d = sqrt(dot64(sub64(ca, cb), sub64(ca, cb)));
+        if d - radius_of(in m.g, si) - radius_of(in m.g, sj) < margin {
+            return push_feat_v(inout r#out, feat_v(FEAT_SEGMENTS, i, j, 0, 0, 0.0, zero3d_v()));
+        }
+        return false;
+    }
+    // Face-only SAT: the face (of either polytope) with the largest
+    // separation against the other's support. The second body's face is the
+    // reference only if it separates clearly more (a tolerance of a tenth of
+    // the margin), so parallel resting faces, which tie, do not switch
+    // reference between ticks.
+    let mut have0 = false;
+    let mut have1 = false;
+    let mut best_s0 = 0.0;
+    let mut best_s1 = 0.0;
+    let mut best_rf0: u64 = 0;
+    let mut best_rf1: u64 = 0;
+    let mut best_f0: u64 = 0;
+    let mut best_f1: u64 = 0;
+    for side in 0..2 {
+        let rf = if side == 0 { i } else { j };
+        let inc = if side == 0 { j } else { i };
+        let sr = shape_of(in m, rf);
+        let s2 = shape_of(in m, inc);
+        let br = b64_get(in b64, rf);
+        let bi = b64_get(in b64, inc);
+        for f in 0..nplanes(in m.g, sr) {
+            let nl = plane_n(in m.g, sr, f);
+            let d = plane_d(in m.g, sr, f);
+            let nw = rot64(br.q, nl);
+            let off = dot64(nw, br.x) + d;
+            let mut lowest = inf();
+            for p in 0..npoints(in m.g, s2) {
+                let w = wp64(in m, bi, s2, p);
+                lowest = fmin(lowest, dot64(nw, w) - off - radius_of(in m.g, s2));
+            }
+            if side == 0 {
+                if !have0 || lowest > best_s0 {
+                    have0 = true;
+                    best_s0 = lowest;
+                    best_rf0 = rf;
+                    best_f0 = f;
+                }
+            } else if !have1 || lowest > best_s1 {
+                have1 = true;
+                best_s1 = lowest;
+                best_rf1 = rf;
+                best_f1 = f;
+            }
+        }
+    }
+    let mut chosen: u64 = 2;
+    if have0 && have1 {
+        chosen = if best_s1 > best_s0 + SAT_MARGIN_BIAS * margin + SAT_ABS_BIAS {
+            1
+        } else {
+            0
+        };
+    } else if have0 {
+        chosen = 0;
+    } else if have1 {
+        chosen = 1;
+    }
+    if chosen == 2 {
+        return false;
+    }
+    let sep = if chosen == 0 { best_s0 } else { best_s1 };
+    let rf = if chosen == 0 { best_rf0 } else { best_rf1 };
+    let face = if chosen == 0 { best_f0 } else { best_f1 };
+    // Edge-pair axes between two polytopes.
+    if !round_i && !round_j {
+        let pi = b64_get(in b64, i);
+        let pj = b64_get(in b64, j);
+        let mut have_e = false;
+        let mut be_es = 0.0;
+        let mut be_ka: u64 = 0;
+        let mut be_kb: u64 = 0;
+        let mut be_sign = 1.0;
+        let mut be_gap = 0.0;
+        for ka in 0..nedges(in m.g, si) {
+            let p = edge_end(in m.g, si, ka, 0);
+            let q = edge_end(in m.g, si, ka, 1);
+            let ea = rot64(pi.q, sub64(q, p));
+            for kb in 0..nedges(in m.g, sj) {
+                let r = edge_end(in m.g, sj, kb, 0);
+                let t = edge_end(in m.g, sj, kb, 1);
+                let eb = rot64(pj.q, sub64(t, r));
+                let axis = cross64(ea, eb);
+                let len = sqrt(dot64(axis, axis));
+                let scale = sqrt(dot64(ea, ea)) * sqrt(dot64(eb, eb));
+                if len > EDGE_PARALLEL_TOL * scale {
+                    let mut n = [axis[0] / len, axis[1] / len, axis[2] / len];
+                    let mut sign = 1.0;
+                    if dot64(n, sub64(pi.x, pj.x)) < 0.0 {
+                        n = [-n[0], -n[1], -n[2]];
+                        sign = -1.0;
+                    }
+                    let mut lo_i = inf();
+                    for k in 0..npoints(in m.g, si) {
+                        lo_i = fmin(lo_i, dot64(n, wp64(in m, pi, si, k)));
+                    }
+                    let mut hi_j = -inf();
+                    for k in 0..npoints(in m.g, sj) {
+                        hi_j = fmax(hi_j, dot64(n, wp64(in m, pj, sj, k)));
+                    }
+                    let es = lo_i - hi_j;
+                    // Parallel edges share an axis and so its separation:
+                    // the contact is the pair on the support planes (both
+                    // ends of `a`'s edge at `lo_i`, of `b`'s at `hi_j`); of
+                    // several such pairs (a supporting face), the nearest.
+                    let a0 = add64(pi.x, rot64(pi.q, p));
+                    let a1 = add64(pi.x, rot64(pi.q, q));
+                    let b0 = add64(pj.x, rot64(pj.q, r));
+                    let b1 = add64(pj.x, rot64(pj.q, t));
+                    let tol = SAT_REL_TOL * (1.0 + abs64(lo_i) + abs64(hi_j));
+                    let off_plane = dot64(n, a0) - lo_i > tol
+                        || dot64(n, a1) - lo_i > tol
+                        || hi_j - dot64(n, b0) > tol
+                        || hi_j - dot64(n, b1) > tol;
+                    if !off_plane {
+                        let cp = closest_segments_v(vc_v(a0), vc_v(a1), vc_v(b0), vc_v(b1));
+                        let ca = vv_v(cp.a);
+                        let cb = vv_v(cp.b);
+                        let gap = dot64(sub64(ca, cb), sub64(ca, cb));
+                        let tie = SAT_REL_TOL * (1.0 + abs64(es));
+                        if !have_e || es > be_es + tie || (es > be_es - tie && gap < be_gap) {
+                            have_e = true;
+                            be_es = es;
+                            be_ka = ka;
+                            be_kb = kb;
+                            be_sign = sign;
+                            be_gap = gap;
+                        }
+                    }
+                }
+            }
+        }
+        if have_e && be_es > sep + SAT_MARGIN_BIAS * margin + SAT_ABS_BIAS {
+            if be_es < margin {
+                return push_feat_v(
+                    inout r#out,
+                    feat_v(FEAT_EDGE_PAIR, i, be_ka, j, be_kb, be_sign, zero3d_v()),
+                );
+            }
+            return false;
+        }
+    }
+    if sep >= margin {
+        return false;
+    }
+    let inc = if rf == i { j } else { i };
+    let sr = shape_of(in m, rf);
+    let s2 = shape_of(in m, inc);
+    let bi = b64_get(in b64, inc);
+    let nl = plane_n(in m.g, sr, face);
+    let d = plane_d(in m.g, sr, face);
+    let nw = rot64(b64_get(in b64, rf).q, nl);
+    let r_inc = radius_of(in m.g, s2);
+    // The incident core polygon in the reference frame: the incident body's
+    // face most opposed to the normal, or its core points (a capsule's
+    // segment, a sphere's centre). Computed on the scalar type, so the
+    // clipped points carry derivatives with respect to the poses at the tick
+    // start.
+    let bri = bget_v(in bodies, rf);
+    let bii = bget_v(in bodies, inc);
+    let mut poly: ChunkSeq[VP3] = ChunkSeq::new[VP3]();
+    if is_round(in m.g, s2) {
+        for k in 0..npoints(in m.g, s2) {
+            let w = vadd_v(bii.x, rotate_v(bii.q, vc_v(point(in m.g, s2, k))));
+            poly.push(VP3 { p: rotate_v(conj_v(bri.q), vsub_v(w, bri.x)) });
+        }
+    } else {
+        let mut pick: u64 = 0;
+        let mut low = inf();
+        for k in 0..nplanes(in m.g, s2) {
+            let dw = dot64(rot64(bi.q, plane_n(in m.g, s2, k)), nw);
+            if dw < low {
+                pick = k;
+                low = dw;
+            }
+        }
+        for k in 0..face_count(in m.g, s2, pick) {
+            let w = vadd_v(bii.x, rotate_v(bii.q, vc_v(face_point(in m.g, s2, pick, k))));
+            poly.push(VP3 { p: rotate_v(conj_v(bri.q), vsub_v(w, bri.x)) });
+        }
+    }
+    // Clip against the reference face's side planes.
+    let k = face_count(in m.g, sr, face);
+    let mut centre = [0.0, 0.0, 0.0];
+    for e in 0..k {
+        centre = add64(centre, face_point(in m.g, sr, face, e));
+    }
+    let kf = nearest_f64(k);
+    centre = [centre[0] / kf, centre[1] / kf, centre[2] / kf];
+    let mut clipped = poly;
+    for e in 0..k {
+        let p = face_point(in m.g, sr, face, e);
+        let q = face_point(in m.g, sr, face, rem64(e +% 1, k));
+        let mut mm = cross64(sub64(q, p), nl);
+        let len = sqrt(dot64(mm, mm));
+        if len > 0.0 {
+            mm = [mm[0] / len, mm[1] / len, mm[2] / len];
+            if dot64(mm, sub64(p, centre)) < 0.0 {
+                mm = [-mm[0], -mm[1], -mm[2]];
+            }
+            if clipped.len() != 0 {
+                clipped = clip_v(in clipped.as_slice(), mm, dot64(mm, p));
+            }
+        }
+    }
+    let mut found = false;
+    for c in 0..clipped.len() {
+        let cp = p3get_v(in clipped.as_slice(), c);
+        let s = dot64(nl, vv_v(cp)) - d - r_inc;
+        if s < margin {
+            // Back to the incident body's frame.
+            let w = vadd_v(bri.x, rotate_v(bri.q, cp));
+            let local = rotate_v(conj_v(bii.q), vsub_v(w, bii.x));
+            found = true;
+            if push_feat_v(inout r#out, feat_v(FEAT_FACE, rf, face, inc, 0, 0.0, local)) {
+                return true;
+            }
+        }
+    }
+    // A rounded body whose core is outside every face's prism touches an
+    // edge or a corner: take the nearest edge.
+    if !found && (round_i || round_j) {
+        let rd = if round_i { i } else { j };
+        let po = if round_i { j } else { i };
+        let sr2 = shape_of(in m, rd);
+        let sp = shape_of(in m, po);
+        let br = b64_get(in b64, rd);
+        let bp = b64_get(in b64, po);
+        let c0 = wp64(in m, br, sr2, 0);
+        let c1 = wp64(in m, br, sr2, dec(npoints(in m.g, sr2)));
+        let mut have_b = false;
+        let mut best_dd = 0.0;
+        let mut best_k: u64 = 0;
+        for e in 0..nedges(in m.g, sp) {
+            let e0 = add64(bp.x, rot64(bp.q, edge_end(in m.g, sp, e, 0)));
+            let e1 = add64(bp.x, rot64(bp.q, edge_end(in m.g, sp, e, 1)));
+            let cq = closest_segments_v(vc_v(c0), vc_v(c1), vc_v(e0), vc_v(e1));
+            let pc = vv_v(cq.a);
+            let pe = vv_v(cq.b);
+            let dd = dot64(sub64(pc, pe), sub64(pc, pe));
+            if !have_b || dd < best_dd {
+                have_b = true;
+                best_dd = dd;
+                best_k = e;
+            }
+        }
+        if have_b && sqrt(best_dd) - radius_of(in m.g, sr2) < margin {
+            return push_feat_v(inout r#out, feat_v(FEAT_EDGE, rd, po, best_k, 0, 0.0, zero3d_v()));
+        }
+    }
+    false
+}
+
+// The tick's contact features from the current values; true when the tick
+// has too many contacts.
+fn detect_v(in m: Model, in bodies: Slice[VBody], inout r#out: ChunkSeq[VFeat]) -> bool {
+    r#out.truncate(0);
+    let n = bodies.len();
+    let mut b64: ChunkSeq[B64] = ChunkSeq::with_capacity[B64](n);
+    for i in 0..n {
+        b64.push(val_v(bget_v(in bodies, i)));
+    }
+    for i in 0..n {
+        if dynamic(in m, i) && m.sc.has_ground {
+            let s = shape_of(in m, i);
+            let bi = b64_get(in b64.as_slice(), i);
+            for p in 0..npoints(in m.g, s) {
+                let w = wp64(in m, bi, s, p);
+                if w[1] - radius_of(in m.g, s) - m.sc.ground < m.sc.margin {
+                    if push_feat_v(inout r#out, feat_v(FEAT_GROUND, i, p, 0, 0, 0.0, zero3d_v())) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        for j in (i +% 1)..n {
+            if dynamic(in m, i) || dynamic(in m, j) {
+                if detect_pair_v(in m, in bodies, in b64.as_slice(), i, j, inout r#out) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// ----- evaluation and projection --------------------------------------------------------------
+
+copy struct VEval {
+    c: f64,
+    n: [f64; 3],
+    arm_a: [f64; 3],
+    arm_b: [f64; 3],
+    a: u64,
+    b: u64,
+}
+
+fn up3_v() -> [f64; 3] {
+    vc_v([0.0, 1.0, 0.0])
+}
+
+// `(C, n, arm_a, arm_b, a, b)` of a feature now: positive `C` is penetration,
+// `n` points from `b` to `a`, `b == NO_BODY` for the ground.
+fn evaluate_v(in m: Model, f: VFeat, in bodies: Slice[VBody]) -> VEval {
+    if f.kind == FEAT_GROUND {
+        let s = shape_of(in m, f.a);
+        let rad = radius_of(in m.g, s);
+        let wp = wpd_v(in m, bget_v(in bodies, f.a), s, f.b);
+        let c = ((if m.sc.has_ground { m.sc.ground } else { 0.0 }) - (wp.w[1] - rad));
+        let n = up3_v();
+        let arm = vsub_v(wp.r, vscale_v(n, rad));
+        return VEval { c, n, arm_a: arm, arm_b: zero3d_v(), a: f.a, b: NO_BODY };
+    }
+    if f.kind == FEAT_FACE {
+        let rf = f.a;
+        let face = f.b;
+        let inc = f.c;
+        let sr = shape_of(in m, rf);
+        let si = shape_of(in m, inc);
+        let nl = plane_n(in m.g, sr, face);
+        let d = plane_d(in m.g, sr, face);
+        let br = bget_v(in bodies, rf);
+        let bc = bget_v(in bodies, inc);
+        let n = rotate_v(br.q, vc_v(nl));
+        let r = rotate_v(bc.q, f.local);
+        let w = vadd_v(bc.x, r);
+        let rad = (radius_of(in m.g, si));
+        let c = (rad - (vdot_v(n, vsub_v(w, br.x)) - d));
+        // Contact point on the incident surface and its arm on the
+        // reference body.
+        let surf = vsub_v(w, vscale_v(n, rad));
+        let arm_inc = vsub_v(r, vscale_v(n, rad));
+        let arm_ref = vsub_v(surf, br.x);
+        return VEval { c, n, arm_a: arm_inc, arm_b: arm_ref, a: inc, b: rf };
+    }
+    if f.kind == FEAT_SEGMENTS {
+        let a = f.a;
+        let b = f.b;
+        let sa = shape_of(in m, a);
+        let sb = shape_of(in m, b);
+        let ba = bget_v(in bodies, a);
+        let bb = bget_v(in bodies, b);
+        let a0 = wpd_v(in m, ba, sa, 0).w;
+        let a1 = wpd_v(in m, ba, sa, dec(npoints(in m.g, sa))).w;
+        let b0 = wpd_v(in m, bb, sb, 0).w;
+        let b1 = wpd_v(in m, bb, sb, dec(npoints(in m.g, sb))).w;
+        let cp = closest_segments_v(a0, a1, b0, b1);
+        let d = vsub_v(cp.a, cp.b);
+        let len = sqrt(vdot_v(d, d));
+        let ra = (radius_of(in m.g, sa));
+        let rb = (radius_of(in m.g, sb));
+        let c = ((ra + rb) - len);
+        let n = if len > 0.0 {
+            vscale_v(d, (1.0 / len))
+        } else {
+            up3_v()
+        };
+        let arm_a = vsub_v(vsub_v(cp.a, vscale_v(n, ra)), ba.x);
+        let arm_b = vsub_v(vadd_v(cp.b, vscale_v(n, rb)), bb.x);
+        return VEval { c, n, arm_a, arm_b, a, b };
+    }
+    if f.kind == FEAT_EDGE {
+        let rd = f.a;
+        let po = f.b;
+        let sr = shape_of(in m, rd);
+        let sp = shape_of(in m, po);
+        let br = bget_v(in bodies, rd);
+        let bp = bget_v(in bodies, po);
+        let c0 = wpd_v(in m, br, sr, 0).w;
+        let c1 = wpd_v(in m, br, sr, dec(npoints(in m.g, sr))).w;
+        let p = edge_end(in m.g, sp, f.c, 0);
+        let q = edge_end(in m.g, sp, f.c, 1);
+        let e0 = vadd_v(bp.x, rotate_v(bp.q, vc_v(p)));
+        let e1 = vadd_v(bp.x, rotate_v(bp.q, vc_v(q)));
+        let cp = closest_segments_v(c0, c1, e0, e1);
+        let d = vsub_v(cp.a, cp.b);
+        let len = sqrt(vdot_v(d, d));
+        let rad = (radius_of(in m.g, sr));
+        let c = (rad - len);
+        let n = if len > 0.0 {
+            vscale_v(d, (1.0 / len))
+        } else {
+            up3_v()
+        };
+        let arm_round = vsub_v(vsub_v(cp.a, vscale_v(n, rad)), br.x);
+        let arm_poly = vsub_v(cp.b, bp.x);
+        return VEval { c, n, arm_a: arm_round, arm_b: arm_poly, a: rd, b: po };
+    }
+    // FEAT_EDGE_PAIR
+    let a = f.a;
+    let b = f.c;
+    let sa = shape_of(in m, a);
+    let sb = shape_of(in m, b);
+    let ba = bget_v(in bodies, a);
+    let bb = bget_v(in bodies, b);
+    let p = edge_end(in m.g, sa, f.b, 0);
+    let q = edge_end(in m.g, sa, f.b, 1);
+    let r = edge_end(in m.g, sb, f.d, 0);
+    let t = edge_end(in m.g, sb, f.d, 1);
+    let a0 = vadd_v(ba.x, rotate_v(ba.q, vc_v(p)));
+    let a1 = vadd_v(ba.x, rotate_v(ba.q, vc_v(q)));
+    let b0 = vadd_v(bb.x, rotate_v(bb.q, vc_v(r)));
+    let b1 = vadd_v(bb.x, rotate_v(bb.q, vc_v(t)));
+    let axis = vcross_v(vsub_v(a1, a0), vsub_v(b1, b0));
+    let len = sqrt(vdot_v(axis, axis));
+    let n = vscale_v(axis, (f.sign / len));
+    let cp = closest_segments_v(a0, a1, b0, b1);
+    let c = (-vdot_v(n, vsub_v(cp.a, cp.b)));
+    VEval { c, n, arm_a: vsub_v(cp.a, ba.x), arm_b: vsub_v(cp.b, bb.x), a, b }
+}
+
+fn inv_inertia_world_v(in m: Model, i: u64, b: VBody, x: [f64; 3]) -> [f64; 3] {
+    let l = rotate_v(conj_v(b.q), x);
+    let ii = get3(in m.inv_inertia.as_slice(), i *% 3);
+    let l2 = [(l[0] * (ii[0])), (l[1] * (ii[1])), (l[2] * (ii[2]))];
+    rotate_v(b.q, l2)
+}
+
+fn weight_v(in m: Model, i: u64, b: VBody, arm: [f64; 3], n: [f64; 3]) -> f64 {
+    if !dynamic(in m, i) {
+        return 0.0;
+    }
+    let rn = vcross_v(arm, n);
+    ((gf(in m.inv_mass.as_slice(), i)) + vdot_v(rn, inv_inertia_world_v(in m, i, b, rn)))
+}
+
+fn push_body_v(in m: Model, i: u64, b0: VBody, arm: [f64; 3], p: [f64; 3]) -> VBody {
+    if !dynamic(in m, i) {
+        return b0;
+    }
+    let mut b = b0;
+    b.x = vadd_v(b.x, vscale_v(p, (gf(in m.inv_mass.as_slice(), i))));
+    let dq = inv_inertia_world_v(in m, i, b, vcross_v(arm, p));
+    let rot = qmul_v([dq[0], dq[1], dq[2], 0.0], b.q);
+    let half = HALF;
+    b.q = [
+        (b.q[0] + (half * rot[0])),
+        (b.q[1] + (half * rot[1])),
+        (b.q[2] + (half * rot[2])),
+        (b.q[3] + (half * rot[3])),
+    ];
+    b
+}
+
+fn apply_impulse_v(in m: Model, i: u64, b0: VBody, arm: [f64; 3], p: [f64; 3]) -> VBody {
+    if !dynamic(in m, i) {
+        return b0;
+    }
+    let mut b = b0;
+    b.vel = vadd_v(b.vel, vscale_v(p, (gf(in m.inv_mass.as_slice(), i))));
+    b.w = vadd_v(b.w, inv_inertia_world_v(in m, i, b, vcross_v(arm, p)));
+    b
+}
+
+fn point_velocity_v(in m: Model, in vel: Slice[VBody], i: u64, arm: [f64; 3]) -> [f64; 3] {
+    if dynamic(in m, i) {
+        let b = bget_v(in vel, i);
+        vadd_v(b.vel, vcross_v(b.w, arm))
+    } else {
+        zero3d_v()
+    }
+}
+
+// Relative velocity (`a` minus `b`) of the material points at the arms, from
+// the velocities in `vel`.
+fn relative_velocity_v(in m: Model, in vel: Slice[VBody], e: VEval) -> [f64; 3] {
+    let mut rel = point_velocity_v(in m, in vel, e.a, e.arm_a);
+    if e.b != NO_BODY {
+        rel = vsub_v(rel, point_velocity_v(in m, in vel, e.b, e.arm_b));
+    }
+    rel
+}
+
+fn weight_pair_v(in m: Model, in bodies: Slice[VBody], e: VEval, dir: [f64; 3]) -> f64 {
+    let mut w = weight_v(in m, e.a, bget_v(in bodies, e.a), e.arm_a, dir);
+    if e.b != NO_BODY {
+        w = (w + weight_v(in m, e.b, bget_v(in bodies, e.b), e.arm_b, dir));
+    }
+    w
+}
+
+fn push_pair_v(in m: Model, inout bodies: Slice[VBody], e: VEval, p: [f64; 3]) {
+    let ba = push_body_v(in m, e.a, bget_v(in bodies, e.a), e.arm_a, p);
+    bput_v(inout bodies, e.a, ba);
+    if e.b != NO_BODY {
+        let bb = push_body_v(in m, e.b, bget_v(in bodies, e.b), e.arm_b, vscale_v(p, -1.0));
+        bput_v(inout bodies, e.b, bb);
+    }
+}
+
+fn impulse_pair_v(in m: Model, inout bodies: Slice[VBody], e: VEval, p: [f64; 3]) {
+    let ba = apply_impulse_v(in m, e.a, bget_v(in bodies, e.a), e.arm_a, p);
+    bput_v(inout bodies, e.a, ba);
+    if e.b != NO_BODY {
+        let bb = apply_impulse_v(in m, e.b, bget_v(in bodies, e.b), e.arm_b, vscale_v(p, -1.0));
+        bput_v(inout bodies, e.b, bb);
+    }
+}
+
+// Motion this substep of the material point now at the contact.
+fn moved_v(
+    in m: Model,
+    in bodies: Slice[VBody],
+    in prev: Slice[VBody],
+    i: u64,
+    arm: [f64; 3],
+) -> [f64; 3] {
+    if !dynamic(in m, i) {
+        return zero3d_v();
+    }
+    let bi = bget_v(in bodies, i);
+    let pi = bget_v(in prev, i);
+    let local = rotate_v(conj_v(bi.q), arm);
+    let then = vadd_v(pi.x, rotate_v(pi.q, local));
+    vsub_v(vadd_v(bi.x, arm), then)
+}
+
+// Positional static friction after a normal projection of `dl`.
+fn static_friction_v(
+    in m: Model,
+    f: VFeat,
+    inout bodies: Slice[VBody],
+    in prev: Slice[VBody],
+    dl: f64,
+) {
+    let e = evaluate_v(in m, f, in bodies);
+    let mut dp = moved_v(in m, in bodies, in prev, e.a, e.arm_a);
+    if e.b != NO_BODY {
+        dp = vsub_v(dp, moved_v(in m, in bodies, in prev, e.b, e.arm_b));
+    }
+    let tan = vsub_v(dp, vscale_v(e.n, vdot_v(dp, e.n)));
+    let lt = sqrt(vdot_v(tan, tan));
+    if !(lt > TANGENT_MIN) {
+        return;
+    }
+    let t = vscale_v(tan, (1.0 / lt));
+    let wt = weight_pair_v(in m, in bodies, e, t);
+    if !(wt > 0.0) {
+        return;
+    }
+    let dlt = (lt / wt);
+    if !(dlt < m.sc.static_friction * dl) {
+        return;
+    }
+    push_pair_v(in m, inout bodies, e, vscale_v(t, (-dlt)));
+}
+
+// Restitution and dynamic friction of one contact after the velocity update.
+fn velocity_pass_v(
+    in m: Model,
+    f: VFeat,
+    inout bodies: Slice[VBody],
+    lam: f64,
+    vn_prev: f64,
+    h: f64,
+    bounce_floor: f64,
+) {
+    let e = evaluate_v(in m, f, in bodies);
+    let w = weight_pair_v(in m, in bodies, e, e.n);
+    if w > 0.0 {
+        let rel = relative_velocity_v(in m, in bodies, e);
+        let vn = vdot_v(rel, e.n);
+        let rest = if abs64(vn_prev) <= bounce_floor {
+            0.0
+        } else {
+            m.sc.restitution
+        };
+        let bounce = (-(rest * vn_prev));
+        let want = if bounce > 0.0 { bounce } else { 0.0 };
+        let dvn = (want - vn);
+        if dvn != 0.0 {
+            impulse_pair_v(in m, inout bodies, e, vscale_v(e.n, (dvn / w)));
+        }
+    }
+    if m.sc.dynamic_friction > 0.0 {
+        let rel = relative_velocity_v(in m, in bodies, e);
+        let vt = vsub_v(rel, vscale_v(e.n, vdot_v(rel, e.n)));
+        let lvt = sqrt(vdot_v(vt, vt));
+        if !(lvt > TANGENT_MIN) {
+            return;
+        }
+        let t = vscale_v(vt, (1.0 / lvt));
+        let wt = weight_pair_v(in m, in bodies, e, t);
+        if !(wt > 0.0) {
+            return;
+        }
+        let stop = (lvt / wt);
+        let limit = ((m.sc.dynamic_friction * lam) / h);
+        let j = if limit < stop { limit } else { stop };
+        impulse_pair_v(in m, inout bodies, e, vscale_v(t, (-j)));
+    }
+}
+
+fn activation_slot_v(kind: u64) -> u64 {
+    if kind == FEAT_GROUND {
+        ACT_GROUND
+    } else if kind == FEAT_FACE || kind == FEAT_EDGE {
+        ACT_FACE
+    } else if kind == FEAT_SEGMENTS {
+        ACT_SEGMENTS
+    } else {
+        ACT_EDGE_PAIR
+    }
+}
+
+fn all_finite_v(b: VBody) -> bool {
+    is_finite(b.x[0])
+        && is_finite(b.x[1])
+        && is_finite(b.x[2])
+        && is_finite(b.vel[0])
+        && is_finite(b.vel[1])
+        && is_finite(b.vel[2])
+        && is_finite(b.w[0])
+        && is_finite(b.w[1])
+        && is_finite(b.w[2])
+}
+
+// Runs the scene's ticks on `bodies`; the status words get the activation
+// counts and, on a refusal, the code. Returns the code.
+fn run_v(in m: Model, inout bodies: ChunkSeq[VBody], alpha: f64, inout st: Slice[u64]) -> u64 {
+    let sc = m.sc;
+    let nb = bodies.len();
+    let subf = nearest_f64(sc.substeps);
+    let h = (sc.dt / subf);
+    let inv_h = (subf / sc.dt);
+    let alpha_t = ((alpha * inv_h) * inv_h);
+    let g = vc_v([sc.gx, sc.gy, sc.gz]);
+    let mut feats: ChunkSeq[VFeat] = ChunkSeq::new[VFeat]();
+    for k in 0..4 {
+        pw(inout st, ST_ACT +% k, 0);
+    }
+    let mut prev: ChunkSeq[VBody] = ChunkSeq::with_capacity[VBody](nb);
+    for i in 0..nb {
+        prev.push(bget_v(in bodies.as_slice(), i));
+    }
+    let frictional = sc.static_friction > 0.0 || sc.dynamic_friction > 0.0 || sc.restitution > 0.0;
+    let g1 = abs64(sc.gx) + abs64(sc.gy) + abs64(sc.gz);
+    let bounce_floor = BOUNCE_FLOOR_FACTOR * g1 * (sc.dt / subf);
+    let mut lam: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    let mut vn_prev: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    let half_h = (HALF * h);
+    for _t in 0..sc.ticks {
+        if detect_v(in m, in bodies.as_slice(), inout feats) {
+            fail(inout st, ST_TOO_MANY_CONTACTS, 0, 0);
+            return ST_TOO_MANY_CONTACTS;
+        }
+        let nf = feats.len();
+        if frictional {
+            lam.truncate(0);
+            vn_prev.truncate(0);
+            for _k in 0..nf {
+                lam.push(0.0);
+                vn_prev.push(0.0);
+            }
+        }
+        for _s in 0..sc.substeps {
+            for i in 0..nb {
+                pbody_v(inout prev.as_slice_mut(), i, bget_v(in bodies.as_slice(), i));
+            }
+            for i in 0..nb {
+                if dynamic(in m, i) {
+                    let mut b = bget_v(in bodies.as_slice(), i);
+                    b.vel = vadd_v(b.vel, vscale_v(g, h));
+                    b.x = vadd_v(b.x, vscale_v(b.vel, h));
+                    let spin = qmul_v([b.w[0], b.w[1], b.w[2], 0.0], b.q);
+                    b.q = normalize_q_v(
+                        [
+                            (b.q[0] + (half_h * spin[0])),
+                            (b.q[1] + (half_h * spin[1])),
+                            (b.q[2] + (half_h * spin[2])),
+                            (b.q[3] + (half_h * spin[3])),
+                        ]
+                    );
+                    bput_v(inout bodies.as_slice_mut(), i, b);
+                }
+            }
+            if frictional {
+                // Pre-substep normal velocities, at the arms after
+                // integration (as in RigidWorld).
+                for k in 0..nf {
+                    let e = evaluate_v(in m, fget_v(in feats.as_slice(), k), in bodies.as_slice());
+                    let rel = relative_velocity_v(in m, in prev.as_slice(), e);
+                    dput_v(inout vn_prev.as_slice_mut(), k, vdot_v(rel, e.n));
+                    dput_v(inout lam.as_slice_mut(), k, 0.0);
+                }
+            }
+            for k in 0..nf {
+                let f = fget_v(in feats.as_slice(), k);
+                let e = evaluate_v(in m, f, in bodies.as_slice());
+                if e.c > 0.0 {
+                    let w = weight_pair_v(in m, in bodies.as_slice(), e, e.n);
+                    let denom = (w + alpha_t);
+                    if denom > 0.0 {
+                        let slot = ST_ACT +% activation_slot_v(f.kind);
+                        pw(inout st, slot, gw(in st, slot) +% 1);
+                        let dl = (e.c / denom);
+                        push_pair_v(in m, inout bodies.as_slice_mut(), e, vscale_v(e.n, dl));
+                        if frictional {
+                            dput_v(inout lam.as_slice_mut(), k, dl);
+                            if sc.static_friction > 0.0 {
+                                static_friction_v(
+                                    in m,
+                                    f,
+                                    inout bodies.as_slice_mut(),
+                                    in prev.as_slice(),
+                                    dl,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..nb {
+                if dynamic(in m, i) {
+                    let mut b = bget_v(in bodies.as_slice(), i);
+                    let pv = bget_v(in prev.as_slice(), i);
+                    b.q = normalize_q_v(b.q);
+                    b.vel = vscale_v(vsub_v(b.x, pv.x), inv_h);
+                    let dq = qmul_v(b.q, conj_v(pv.q));
+                    let s = if dq[3] >= 0.0 { TWO } else { -TWO };
+                    b.w = vscale_v([dq[0], dq[1], dq[2]], (s * inv_h));
+                    bput_v(inout bodies.as_slice_mut(), i, b);
+                }
+            }
+            if frictional {
+                for k in 0..nf {
+                    let l = dget_v(in lam.as_slice(), k);
+                    if l > 0.0 {
+                        velocity_pass_v(
+                            in m,
+                            fget_v(in feats.as_slice(), k),
+                            inout bodies.as_slice_mut(),
+                            l,
+                            dget_v(in vn_prev.as_slice(), k),
+                            h,
+                            bounce_floor,
+                        );
+                    }
+                }
+            }
+        }
+        for i in 0..nb {
+            if !all_finite_v(bget_v(in bodies.as_slice(), i)) {
+                fail(inout st, ST_NON_FINITE, 0, 0);
+                return ST_NON_FINITE;
+            }
+        }
+    }
+    ST_OK
+}
+
+fn pbody_v(inout s: Slice[VBody], i: u64, b: VBody) {
+    s.try_set(i, b);
+}
+
+fn dput_v(inout s: Slice[f64], i: u64, x: f64) {
+    s.try_set(i, x);
+}
+
+pub fn simulate(
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    inout r#out: Slice[f64],
+    inout st: Slice[u64],
+) -> u64 {
+    pw(inout st, ST_CODE, ST_OK);
+    let m = build(in sf, in su, inout st);
+    if gw(in st, ST_CODE) != ST_OK {
+        return gw(in st, ST_CODE);
+    }
+    let n = m.sc.n_bodies;
+    let body_off = gw(in su, SU_BODY_FLOATS);
+    let mut bodies: ChunkSeq[VBody] = ChunkSeq::with_capacity[VBody](n);
+    for i in 0..n {
+        bodies.push(load_body_v(in sf, body_off +% (i *% BODY_WORDS)));
+    }
+    let code = run_v(in m, inout bodies, m.sc.compliance, inout st);
+    if code != ST_OK {
+        return code;
+    }
+    for i in 0..n {
+        let comps = comps_of_v(bget_v(in bodies.as_slice(), i));
+        for k in 0..13 {
+            pf(inout r#out, i *% PER_BODY +% k, comps[k]);
+        }
+    }
+    ST_OK
+}
+
+fn load_body_v(in sf: Slice[f64], at: u64) -> VBody {
+    let mut comps: [f64; 13] = [0.0; 13];
+    for k in 0..13 {
+        let src = if k < 3 {
+            at +% BODY_POS +% k
+        } else if k < 7 {
+            at +% BODY_ORIENTATION +% (k -% 3)
+        } else if k < 10 {
+            at +% BODY_VEL +% (k -% 7)
+        } else {
+            at +% BODY_ANG_VEL +% (k -% 10)
+        };
+        comps[k] = gf(in sf, src);
+    }
+    VBody {
+        x: [comps[0], comps[1], comps[2]],
+        q: [comps[3], comps[4], comps[5], comps[6]],
+        vel: [comps[7], comps[8], comps[9]],
+        w: [comps[10], comps[11], comps[12]],
+    }
+}
+
+fn comps_of_v(b: VBody) -> [f64; 13] {
+    [
+        b.x[0],
+        b.x[1],
+        b.x[2],
+        b.q[0],
+        b.q[1],
+        b.q[2],
+        b.q[3],
+        b.vel[0],
+        b.vel[1],
+        b.vel[2],
+        b.w[0],
+        b.w[1],
+        b.w[2],
+    ]
+}

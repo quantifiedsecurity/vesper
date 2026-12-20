@@ -12,7 +12,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Command;
-use vesper_core::ast::{Expr, ExprKind, Function, Literal, Pass, PatternKind, Statement};
+
+/// The serde types of the facts `vesper tool-facts lint` prints (a copy of the
+/// compiler's checked AST, which no crate of this workspace links any more).
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "a copy: the test reads a few of its types"
+)]
+#[path = "common/core_ast/mod.rs"]
+mod core_ast;
+use core_ast::{Expr, ExprKind, Function, Literal, Pass, PatternKind, Statement};
 
 /// The compiler that answers the facts: `VESPER_COMPILER`, else
 /// `VESPER_PORT_COMPILER`, else `vesper` on `PATH`.
@@ -877,7 +887,7 @@ fn check_boundary_arm(world: &World) {
     else {
         panic!("EOF dispatch")
     };
-    fn args<'a>(e: &'a Expr, name: &str) -> &'a [vesper_core::ast::Arg] {
+    fn args<'a>(e: &'a Expr, name: &str) -> &'a [core_ast::Arg] {
         let ExprKind::Call { callee, args, .. } = &e.kind else {
             panic!("expected {name}")
         };

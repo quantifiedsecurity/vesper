@@ -56,12 +56,16 @@ theorem pop_local (r : Resolver) (s : Ssa) (f : Func) (v ty x : UInt32)
     dispatch r k (pushed s x) f v ty = (x,s,f) ∧
     «Ssa::run_state_machine$fuel» (k+5) (pushed s x) f v ty = some (x,s,f) := by
   have endWork : (s.call_kind.size.toUInt64 == 0) = true := by rw [idle]; rfl
+  have trim : (s.results.push x).extract 0 ((s.results.push x).size.toUInt64 - 1).toNat = s.results := by
+    refine (Array.extract_eq_pop ?_).trans (Array.pop_push ..)
+    rw [Array.size_push,Nat.toUInt64,UInt64.ofNat_add,show UInt64.ofNat 1 = 1 from rfl,
+      UInt64.add_sub_cancel,Nat.add_sub_cancel]; exact Nat.mod_eq_of_lt small
   constructor
-  · simp only [dispatch,openMachine,pushed,endWork,read_last s.results x small,Array.pop_push]
+  · simp only [dispatch,openMachine,pushed,endWork,read_last s.results x small,trim]
     rfl
   · simp only [«Ssa::run_state_machine$fuel»,«$block_Ssa::run_state_machine_0$fuel»,
       «$block_Ssa::run_state_machine_1$fuel»,«$block_Ssa::run_state_machine_3$fuel»,
-      «$block_Ssa::run_state_machine_2$fuel»,pushed,endWork,read_last s.results x small,Array.pop_push]
+      «$block_Ssa::run_state_machine_2$fuel»,pushed,endWork,read_last s.results x small,trim]
     rfl
 
 theorem local_resolver (r : Resolver) (s : Ssa) (f : Func) (v ty block x : UInt32)
@@ -281,7 +285,7 @@ theorem local_declarations (seed : TableSeeds) (b : SessionBuilder)
     ∃ (fst snd : Var) (mid result : SessionBuilder),
       fst.id.toNat = b.raw.var_types.size ∧ snd.id.toNat = b.raw.var_types.size+1 ∧
       fst.id ≠ snd.id ∧ result.raw.position = b.raw.position ∧ result.helpers = b.helpers ∧
-      result.raw.f = b.raw.f ∧
+      result.raw.f = b.raw.f ∧ mid.helpers = b.helpers ∧
       Stable (tempAt seed b x) (fun n => «temp$fuel» n b x) (fst,mid) ∧
       Stable (tempAt seed mid y) (fun n => «temp$fuel» n mid y) (snd,result) ∧
       LocalName result.raw fst.id x.id ∧ LocalName result.raw snd.id y.id := by
@@ -322,7 +326,7 @@ theorem local_declarations (seed : TableSeeds) (b : SessionBuilder)
     exact (declaration b.raw («Func::value_type» b.raw.f x.id) ready (by omega)).2.2.2
   have rhs : LocalName result.raw snd.id y.id :=
     ⟨ready,canWrite,empty,fits,⟨_,(declaration mid.raw («Func::value_type» mid.raw.f y.id) ready cap).2.2.2,right.type⟩,secondRead,right.valid.1⟩
-  exact ⟨fst,snd,mid,result,first,second,diff,rfl,rfl,rfl,⟨q,assignL⟩,⟨p,assignR⟩,lhs,rhs⟩
+  exact ⟨fst,snd,mid,result,first,second,diff,rfl,rfl,rfl,rfl,⟨q,assignL⟩,⟨p,assignR⟩,lhs,rhs⟩
 
 theorem resolved_pair (seed : TableSeeds) (resolver : Resolver) (b : SessionBuilder)
     (ready : Ready b.raw) (writable : Writable b.raw)
@@ -334,7 +338,7 @@ theorem resolved_pair (seed : TableSeeds) (resolver : Resolver) (b : SessionBuil
       first.id ≠ second.id ∧ last.raw.position = b.raw.position ∧ last.helpers = b.helpers ∧
       LocalName last.raw first.id x.id ∧ LocalName last.raw second.id y.id ∧
       Stable (viaAPI seed resolver b x y) (viaFuel b x y) (first,second,x,y,last) := by
-  obtain ⟨fst,snd,mid,result,first,second,diff,pos,ctx,_,a,e,lhs,rhs⟩ :=
+  obtain ⟨fst,snd,mid,result,first,second,diff,pos,ctx,_,_,a,e,lhs,rhs⟩ :=
     local_declarations seed b ready writable idle stack small table room x y left right
   exact two_accesses seed resolver b mid result fst snd x y first second diff pos ctx a e lhs rhs
 

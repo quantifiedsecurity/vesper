@@ -89,7 +89,7 @@ abbrev AbiRows := Array AbiParam
 abbrev AbiLoop := UInt64 → UInt64 → AbiRows → AbiRows → SigData → Func
 
 def initialFunction (sig : SigData) (own : AbiRows) : Func :=
-  { name_ns := invalid, name_index := 0, cold_index := 0
+  { work := work_vectors, name_ns := invalid, name_index := 0, cold_index := 0
     sig := ⟨sig.cc,0,sig.pn,sig.pn,sig.rn⟩, abi := own
     vals := #[], blocks := #[], insts := #[], params := #[], args := #[], results := #[]
     dests := #[], sigs := #[], names := #[], ext_funcs := #[], globals := #[], slots := #[]
@@ -331,7 +331,7 @@ def constructAt (s : ConstructorSeeds) (base : InitLoop) (ops : Seeds)
   declareAt base ops k body active w
 
 noncomputable def constructFuel (sig : SigData) (abi : AbiRows) (helpers : Array Func)
-    (body : Body) (w : Words) (k : Nat) : Option (U × Body × SessionBuilder × Words) := do
+    (body : Body) (w : Words) (k : Nat) : Option ((UInt64 × UInt64) × Body × SessionBuilder × Words) := do
   let raw ← «new_builder$fuel» k sig abi
   let first ← «create_block$fuel» k ⟨raw,helpers⟩
   let active := (switch_to_block first.2 first.1).2
@@ -346,7 +346,7 @@ theorem first_registers (s : ConstructorSeeds) (base : InitLoop) (ops : Seeds)
     let b := enterBlock (blankBuilder sig abi helpers)
     ∃ final last, InitializedRegisters body b lanes final last ∧
       Stable (constructAt s base ops sig abi helpers body w) (constructFuel sig abi helpers body w)
-        (lanes,final,last,⟨w.args,(before.size+1+lanes.size).toUInt64⟩) := by
+        ((lanes.size.toUInt64,(before.size+1).toUInt64),final,last,⟨w.args,(before.size+1+lanes.size).toUInt64⟩) := by
   intro w b
   obtain ⟨q,build⟩ := builder_initial s sig abi
   obtain ⟨make,report,switch⟩ := initial_block s.blocks sig abi helpers

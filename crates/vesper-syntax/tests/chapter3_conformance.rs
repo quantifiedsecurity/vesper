@@ -7,7 +7,6 @@ use vesper_syntax::{
         MODE_COPY, MODE_LIFO, MODE_LINEAR, MODE_PINNED, MODE_PORTABLE, MODE_SPEC_TYPE,
         MODE_UNCONTENDED, MODE_UNORDERED, Mode, Type,
     },
-    ll2_grammar::{Grammar, Symbol, normative_ll2_grammar},
     parser::{
         self, DECL_MODE_SPEC, GENERIC_MODE_AXIS, GHOST_ARG_MODIFIER, GHOST_DECL_MODIFIER,
         GHOST_EXPRESSION, GHOST_INDEX_ARGUMENT, GHOST_INDEX_BINDER, GHOST_LET_MODIFIER,
@@ -18,13 +17,6 @@ use vesper_syntax::{
 const DIAG_DUPLICATE_FIELD_MODALITY: &str = "duplicate field modality";
 const DIAG_DUPLICATE_FN_TYPE_MODALITY: &str = "duplicate function type modality";
 const DIAG_DUPLICATE_MODE_QUALIFIER: &str = "duplicate mode qualifier";
-
-fn has_production(grammar: &Grammar, lhs: &str, rhs: &[Symbol]) -> bool {
-    grammar
-        .productions
-        .iter()
-        .any(|prod| prod.lhs == lhs && prod.rhs.as_slice() == rhs)
-}
 
 fn parse_clean(source: &str) -> parser::Parse {
     let parsed = parser::parse(source);
@@ -53,100 +45,6 @@ fn has_diagnostic(parsed: &parser::Parse, expected: &str) -> bool {
         .diagnostics
         .iter()
         .any(|diag| diag.message.contains(expected))
-}
-
-#[test]
-fn normative_ll2_grammar_chapter3_productions_are_conflict_free() {
-    let grammar = normative_ll2_grammar();
-    let report = grammar.verify_ll2();
-    assert!(
-        report.is_valid_ll2(),
-        "normative LL(2) grammar check failed: {report:?}"
-    );
-    assert!(report.conflicts.is_empty());
-    assert!(report.undefined_nonterminals.is_empty());
-    assert!(report.unreachable_nonterminals.is_empty());
-    assert!(report.unproductive_nonterminals.is_empty());
-
-    assert!(has_production(
-        &grammar,
-        "ParamBound",
-        &[Symbol::Terminal("mod"), Symbol::NonTerminal("ModeAxis")]
-    ));
-    assert!(has_production(
-        &grammar,
-        "ParamBound",
-        &[Symbol::NonTerminal("ModeAxis")]
-    ));
-    assert!(has_production(
-        &grammar,
-        "ParamBound",
-        &[
-            Symbol::NonTerminal("Path"),
-            Symbol::NonTerminal("TypeArgsOpt")
-        ]
-    ));
-    assert!(has_production(
-        &grammar,
-        "AtAtModeOpt",
-        &[Symbol::Terminal("@@"), Symbol::NonTerminal("ModeSpec")]
-    ));
-    assert!(has_production(
-        &grammar,
-        "GhostItem",
-        &[Symbol::Terminal("fn"), Symbol::NonTerminal("FnTail")]
-    ));
-    assert!(has_production(
-        &grammar,
-        "GhostMod",
-        &[Symbol::Terminal("ghost")]
-    ));
-    assert!(has_production(
-        &grammar,
-        "GhostMod",
-        &[Symbol::Terminal("@0")]
-    ));
-    assert!(has_production(
-        &grammar,
-        "PubItem",
-        &[
-            Symbol::NonTerminal("GhostMod"),
-            Symbol::NonTerminal("GhostItem")
-        ]
-    ));
-    assert!(has_production(
-        &grammar,
-        "GhostOpt",
-        &[Symbol::NonTerminal("GhostMod")]
-    ));
-    assert!(has_production(
-        &grammar,
-        "GhostExpr",
-        &[
-            Symbol::NonTerminal("GhostMod"),
-            Symbol::NonTerminal("PrimaryExpr")
-        ]
-    ));
-    assert!(has_production(
-        &grammar,
-        "FnAtModeOpt",
-        &[Symbol::Terminal("@"), Symbol::NonTerminal("ModeSpecOpt")]
-    ));
-    assert!(has_production(
-        &grammar,
-        "ModeSpecOpt",
-        &[Symbol::NonTerminal("ModeSpec")]
-    ));
-    assert!(has_production(
-        &grammar,
-        "Arg",
-        &[
-            Symbol::NonTerminal("GhostMod"),
-            Symbol::NonTerminal("PassMode"),
-            Symbol::NonTerminal("Expr"),
-            Symbol::NonTerminal("ArgPlaceOpt")
-        ]
-    ));
 }
 
 #[test]

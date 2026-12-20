@@ -30,6 +30,7 @@ use @vesper/check-data::names::{
     HANDLER_SELECTION,
     OR_PATTERN,
     PATTERN_REST,
+    RECEIVER_MARKER_PREFIX,
     STRUCT_BASE,
 };
 use @vesper/check-data::types::TyPass;
@@ -339,7 +340,7 @@ use self::{
     type_name,
 };
 use self::effect_aliases::expand_effect_aliases;
-use self::generator_graph::name_at_least;
+use self::generator_graph::{branch_name_has_prefix, name_at_least};
 use self::generators::{
     EX_ASSIGN,
     EX_INDEX,
@@ -349,11 +350,15 @@ use self::generators::{
     INFERRED_TYPE,
     PAT_BIND,
     STMT_EXPR,
+    STMT_LET,
     capture_constructor_type,
     generator_call_result,
+    generator_field_result,
     generator_function,
     generator_inferred_call_result,
     generator_method,
+    generator_method_result,
+    generator_struct_type,
     generator_yield,
     inline_generator,
     single_payload_pattern,
@@ -653,7 +658,7 @@ fn expect(inout l: L, k: u8) {
 }
 
 // Record the last event position for each token before lowering begins.
-fn index_events(inout l: L) {
+fn index_events(inout l.{evpos, p.ev, p.ntok}: L) {
     l.evpos.resize(l.p.ntok, 0);
     for e in 0..l.p.ev.len() {
         let v = u32_at(in l.p.ev, e);
@@ -721,7 +726,7 @@ fn intern_text(inout l.{ast.names, text}: L, a: u64, b: u64) -> u32 {
 }
 
 // The AST symbol of token `i`'s text.
-fn tok_name(inout l: L, i: u64) -> u32 {
+fn tok_name(inout l.{ast.names, text, p.t, symmap}: L, i: u64) -> u32 {
     match token_name(in l.p.t, in l.symmap, i) {
         TokenName::MappedTokenSymbol(sym) => sym,
         TokenName::TokenSourceRange(a, b) => intern_text(inout l, a, b),
@@ -908,6 +913,27 @@ fn inline_capture_type(inout l: L, index: u64, binding: ValueBinding) -> u32 {
     }
 }
 
+const STRUCT_FIELD_PAIR_WORDS: u64 = 2;
+
+fn unwrap_receiver_marker(in l: L, id: u32) -> u32 {
+    let node = ex(in l, id);
+    if node.kind == EX_UNARY && branch_name_has_prefix(in l, node.a, in RECEIVER_MARKER_PREFIX) {
+        node.b
+    } else {
+        id
+    }
+}
+
+fn inline_bool_type(inout l.{ast.names, ast.types}: L) -> u32 {
+    let sym = l.ast.names.intern(in "bool").id();
+    named(inout l, sym, 0)
+}
+
+fn inline_is_unsuffixed_number(in l: L, id: u32) -> bool {
+    let node = ex(in l, id);
+    node.kind == EX_LITERAL && lit_at(in l.ast, node.a).kind != LIT_BOOL
+}
+
 fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
     let node = ex(in l, id);
     if node.kind == EX_NAME {
@@ -940,8 +966,34 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
             return_vector[u32](inout l.scratch.ids, sink actuals);
             return inferred;
         }
+        if callee.kind == EX_FIELD && node.b == 0 {
+            let receiver_expr = unwrap_receiver_marker(in l, callee.a);
+            let receiver_ty = inline_capture_expr_type(inout l, before, receiver_expr);
+            if receiver_ty != none() {
+                let mut method_name = String::new();
+                if l.ast.names.resolve_into(symbol_from_id(callee.b), inout method_name) {
+                    return generator_method_result(inout l, receiver_ty, in method_name.as_str());
+                }
+            }
+        }
+        return none();
+    } else if node.kind == EX_FIELD {
+        let receiver_ty = inline_capture_expr_type(inout l, before, node.a);
+        if receiver_ty == none() {
+            return none();
+        }
+        let ty = type_at(in l.ast, receiver_ty);
+        return generator_field_result(inout l, ty, node.b);
     } else if node.kind == EX_STRUCT {
-        return named(inout l, node.a, 0);
+        let count = list_len(in l.ast, node.b) / STRUCT_FIELD_PAIR_WORDS;
+        let mut actuals = take_vector[u32](inout l.scratch.ids);
+        for i in 0..count {
+            let value_id = list_at(in l.ast, node.b, i *% STRUCT_FIELD_PAIR_WORDS +% 1);
+            actuals.push(inline_capture_expr_type(inout l, before, value_id));
+        }
+        let built = generator_struct_type(inout l, node.a, node.b, in actuals);
+        return_vector[u32](inout l.scratch.ids, sink actuals);
+        return built;
     } else if node.kind == EX_TUPLE {
         let elements = mark(in l);
         for i in 0..list_len(in l.ast, node.a) {
@@ -955,6 +1007,97 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
         }
         let types = list_from(inout l, elements);
         return mkt(inout l, TYPE_TUPLE, types, 0, 0, 0);
+    } else if node.kind == EX_UNARY {
+        let lit_ty = capture_literal_type(inout l, id, node);
+        if lit_ty != none() {
+            return lit_ty;
+        }
+        let op = symbol_from_id(node.a);
+        if l.ast.names.symbol_eq(op, in "!")
+            || l.ast.names.symbol_eq(op, in "-")
+            || l.ast.names.symbol_eq(op, in "~")
+        {
+            return inline_capture_expr_type(inout l, before, node.b);
+        }
+        return none();
+    } else if node.kind == EX_BINARY {
+        let mut name = String::new();
+        if !l.ast.names.resolve_into(symbol_from_id(node.a), inout name) {
+            return none();
+        }
+        let op = name.as_str();
+        if op == "=="
+            || op == "!="
+            || op == "<"
+            || op == "<="
+            || op == ">"
+            || op == ">="
+            || op == "&&"
+            || op == "||"
+        {
+            return inline_bool_type(inout l);
+        }
+        if op == "+"
+            || op == "-"
+            || op == "*"
+            || op == "/"
+            || op == "%"
+            || op == "+%"
+            || op == "-%"
+            || op == "*%"
+            || op == "&"
+            || op == "|"
+            || op == "^"
+            || op == "<<"
+            || op == ">>"
+        {
+            let left = inline_capture_expr_type(inout l, before, node.b);
+            let right = inline_capture_expr_type(inout l, before, node.c);
+            if left != none() && (!inline_is_unsuffixed_number(in l, node.b) || right == none()) {
+                return left;
+            }
+            return right;
+        }
+        return none();
+    } else if node.kind == EX_IF {
+        let yes = inline_capture_expr_type(inout l, before, node.b);
+        if yes != none() {
+            return yes;
+        }
+        if node.c != none() {
+            return inline_capture_expr_type(inout l, before, node.c);
+        }
+        return none();
+    } else if node.kind == EX_BLOCK {
+        if node.b == none() {
+            return none();
+        }
+        let tail = ex(in l, node.b);
+        if tail.kind == EX_NAME {
+            let mut i = list_len(in l.ast, node.a);
+            while i != 0 {
+                i = i -% 1;
+                if let Option::Some(stmt) = l.ast.stmts
+                    .get(idx_from_raw[StmtNode](list_at(in l.ast, node.a, i)))
+                {
+                    if stmt.kind == STMT_LET {
+                        let pat = pat_at(in l.ast, stmt.pat);
+                        if pat.kind == PAT_BIND && pat.a == tail.a {
+                            if stmt.ty != none()
+                                && type_at(in l.ast, stmt.ty).kind != INFERRED_TYPE
+                            {
+                                return stmt.ty;
+                            }
+                            if i == 0 && stmt.value != none() {
+                                return inline_capture_expr_type(inout l, before, stmt.value);
+                            }
+                            return none();
+                        }
+                    }
+                }
+            }
+        }
+        return inline_capture_expr_type(inout l, before, node.b);
     }
     capture_literal_type(inout l, id, node)
 }
@@ -1614,10 +1757,8 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
                 l.pending.push(b.raw());
             } else if row {
                 expect(inout l, k_eff());
-                if eat(inout l, k_eq()) {
-                    if eat(inout l, k_eff()) || at(in l, k_l_bracket()) {
-                        default_effs = effect_row(inout l);
-                    }
+                if eat(inout l, k_eq()) && (eat(inout l, k_eff()) || at(in l, k_l_bracket())) {
+                    default_effs = effect_row(inout l);
                 }
             } else if at_word(in l, 0, w_dim()) {
                 bump(inout l);
@@ -2576,7 +2717,7 @@ fn impl_decl(inout l: L, start: u64) -> u32 {
             if offset != 0 {
                 bump(inout l);
             }
-            let f = generator_method(inout l, start, t, gs != 0);
+            let f = generator_method(inout l, start, t, gs, bounds);
             push(inout l, f);
         } else if at_method(in l) {
             let f = method(inout l, gs);
@@ -4090,7 +4231,7 @@ fn has_nominal_or_alias_decl(in ast: Ast, name: u32) -> bool {
     false
 }
 
-fn register_typed_value_enum_aliases(inout l: L) {
+fn register_typed_value_enum_aliases(inout l.{ast, value_enums}: L) {
     let total = l.value_enums.len() / VALUE_ENUM_WORDS;
     for i in 0..total {
         let base = i *% VALUE_ENUM_WORDS;
@@ -8841,6 +8982,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         tests: false,
         span_base,
         constant_lowering: ConstantLowering::Standalone,
+        value_enums: ChunkSeq::new[u32](),
     }
 }
 

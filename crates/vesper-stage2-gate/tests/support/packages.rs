@@ -546,6 +546,10 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
+        "vesper-chroma-wasm",
+        "the Chroma wasm guest (`vesper-chroma.wasm`): Tier 0 token highlighting as a core module with exported functions, built by Stage 2's library mode and replayed against the Rust reference's wire records by tests/wasm-probes/chroma-guest",
+    ),
+    (
         "vesper-native-lib",
         "both object entry points run in WASI_PROBES with CodegenProgress",
     ),
@@ -1000,6 +1004,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-verify-inventory",
         "@vesper/verify-inventory, built by //:stage2_compiler and run by `aspect ci inventory-native-contracts` (.aspect/native-verifier-inventory.axl)",
+    ),
+    (
+        "vesper-aura",
+        "@vesper/aura, Aura's keyed view reconciler, patch planner, retained recording backend and simulated focus and WCAG audit (manuscript 40.3), built under Stage 2 as a dependency of the native Aura backends; its Rust tests are replayed from tests/goldens/aura (the Rust crate retired)",
+    ),
+    (
+        "vesper-aura-gtk",
+        "@vesper/aura-gtk, Aura's GTK 4 backend over .vsys bindings to GTK, GLib, GObject, GIO and libc (manuscript 40.3): needs GTK 4, Xvfb and a D-Bus session, so its checks are the probe in packages/vesper-aura-gtk/probe (`aspect ci test-gtk-aura`) in the Aura GTK 4 workflow",
     ),
     (
         "vesper-aura-swiftui",

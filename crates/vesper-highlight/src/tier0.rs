@@ -1,9 +1,7 @@
 //! Tier 0: lossless classification of arbitrary or incomplete snippets.
 //!
 //! The classes come from the Vesper classifier (`vesper/src/lib.ves`) over
-//! the token stream and the parse of `@vesper/front`; the Rust reference
-//! lives in `tier0_reference.rs` and is built only without
-//! `cfg(vesper_port)`, by the Rust build in seed/ and the wasm32 guest.
+//! the token stream and the parse of `@vesper/front`.
 #[cfg(vesper_port)]
 use crate::{ChromaError, HighlightSpan, verify_lossless_spans};
 
@@ -13,12 +11,6 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 /// The lexer's hard byte ceiling, the most any byte budget can be.
 #[cfg(vesper_port)]
 const HARD_SOURCE_BYTES: usize = 8 * 1024 * 1024;
-
-#[cfg(not(vesper_port))]
-pub use crate::tier0_reference::{
-    highlight_tier0, highlight_tier0_tokens, highlight_tier0_tokens_with_limit,
-    highlight_tier0_with_limit,
-};
 
 /// The port's classes for `src` under `max_source_bytes`: `Err` when the
 /// source is past the byte budget or the port refuses it (a source over the

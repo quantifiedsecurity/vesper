@@ -30,7 +30,7 @@ theorem layout_exact (a b : Layout) :
 
 theorem read_at (a : Array UInt64) (i : UInt64) (h : i.toNat < a.size) :
     sw a i = a[i.toNat] := by
-  simp [sw, Id.run, pure, getElem?_pos a i.toNat h]
+  simp [sw, «Option::unwrap_or», Id.run, pure, getElem?_pos a i.toNat h]
 
 def step (i n : UInt64) (b a : Array UInt64) (size : UInt64) (again : α)
     (ret : Bool → α) : α :=

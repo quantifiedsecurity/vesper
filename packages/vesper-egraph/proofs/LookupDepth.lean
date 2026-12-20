@@ -15,7 +15,7 @@ def trimLabel (d : Diags) (i : UInt64) (l : DiagnosticLabel) : Diags :=
 
 def labelStep (last : UInt64) (d : Diags) : Option Diags :=
   let n := d.labels.size.toUInt64
-  if n != 0 then
+  if !(n == 0) then
     match d.labels[(n-1).toNat]? with
     | none => none
     | some l => if widened l.diagnostic < last then none else some (trimLabel d (n-1) l)
@@ -38,7 +38,7 @@ theorem label_step (base : LabelPass) (n : Nat) (last : UInt64)
     «$block_diag_push_limit_4$fuel», «$block_diag_push_limit_6$fuel», «$block_diag_push_limit_7$fuel», «$block_diag_push_limit_5$fuel»,
     «$block_diag_push_limit_3$fuel», «$block_diag_push_limit_11$fuel», «$block_diag_push_limit_10$fuel»,
     «$block_diag_push_limit_12$fuel», «$block_diag_push_limit_13$fuel», «$block_diag_push_limit_14$fuel»,
-    «$block_diag_push_limit_9$fuel», «$block_diag_push_limit_8$fuel», Id.run, pure]
+    «$block_diag_push_limit_9$fuel», «$block_diag_push_limit_8$fuel», diag_push, «$block_diag_push_0», Id.run, pure]
   split
   · cases d.labels[(d.labels.size.toUInt64 - 1).toNat]? with
     | none => exact ⟨rfl,rfl⟩

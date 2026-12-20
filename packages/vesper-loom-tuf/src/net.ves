@@ -1,0 +1,784 @@
+// Bounded HTTP/1.1 GET over TCP. Vesper builds the request and decodes the
+// response (http.ves); this module owns the descriptor: name resolution, a
+// connect deadline, a deadline on every read and write, and nothing else.
+// Every descriptor is non-blocking and every wait is a `poll`, so a stalled
+// peer ends in the configured time and never in a hang.
+use self::{HttpDecoder, tuf_http_feed, tuf_http_get};
+use @vesper-std/fs::sys::{os_close, os_error_message};
+use self::errors::{TufError, error_of, error_with, fail};
+
+const HTTP_PORT_DEFAULT: u64 = 80;
+const MAX_PORT: u64 = 65535;
+// http.ves decoder results. Any unrecognized value fails closed.
+const MORE: u64 = 0;
+const COMPLETE: u64 = 1;
+const MISSING: u64 = 2;
+const LIMIT: u64 = 4;
+const BAD_STATUS: u64 = 5;
+const MAX_HEADER_BYTES: u64 = 16384;
+const READ_CHUNK_BYTES: u64 = 8192;
+const MILLIS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MILLI: u64 = 1000000;
+// A deadline longer than `poll` takes in one call is waited out in steps.
+const MAX_POLL_MILLIS: u64 = 2000000000;
+const SOCKADDR_IN_BYTES: u64 = 16;
+const SOCKADDR_FAMILY_V4: u8 = 2;
+const IPV4_BYTES: u64 = 4;
+const BYTE_DOT: u8 = 46;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_COLON: u8 = 58;
+const BYTE_SLASH: u8 = 47;
+const BYTE_UPPER_A: u8 = 65;
+const BYTE_UPPER_Z: u8 = 90;
+const CASE_DIFF: u8 = 32;
+const DECIMAL: u64 = 10;
+const OCTET_MAX: u64 = 255;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u64 = 8;
+// Bytes of a path that a URL carries as `%XX`: controls, space, DEL, non-ASCII
+// and the characters the URL standard's path set encodes.
+const BYTE_SPACE: u8 = 32;
+const BYTE_DEL: u8 = 127;
+const BYTE_QUOTE: u8 = 34;
+const BYTE_LT: u8 = 60;
+const BYTE_GT: u8 = 62;
+const BYTE_BACKTICK: u8 = 96;
+const BYTE_LBRACE: u8 = 123;
+const BYTE_RBRACE: u8 = 125;
+const BYTE_PERCENT: u8 = 37;
+const BYTE_RPAREN: u8 = 41;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+const HEX_DIGITS_BASE: u8 = 10;
+// `'A' - 10`: the offset from a nibble above 9 to its upper-case letter.
+const HEX_LETTER_OFFSET: u8 = 55;
+
+// Where a repository serves its files: `http://host[:port]/path`.
+pub struct BaseUrl {
+    pub host: ChunkSeq[u8],
+    pub port: u64,
+    pub path: ChunkSeq[u8],
+}
+
+fn byte(in data: Slice[u8], i: u64) -> u8 {
+    data.try_get(i).unwrap_or(0)
+}
+
+fn starts_with(in data: Slice[u8], in prefix: Str) -> bool {
+    let want = prefix.as_bytes();
+    if data.len() < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if byte(in data, i) != byte(in want, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn eq_ignore_case(in data: Slice[u8], in word: Str) -> bool {
+    let want = word.as_bytes();
+    if data.len() != want.len() {
+        return false;
+    }
+    for i in 0..data.len() {
+        let b = byte(in data, i);
+        let c = if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
+            b +% CASE_DIFF
+        } else {
+            b
+        };
+        if c != byte(in want, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The first `needle` at or after `from`, or the length.
+fn find(in data: Slice[u8], needle: u8, from: u64) -> u64 {
+    let mut i = from;
+    while i < data.len() {
+        if byte(in data, i) == needle {
+            return i;
+        }
+        i = i +% 1;
+    }
+    data.len()
+}
+
+fn percent_path(in raw: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    for i in 0..raw.len() {
+        let b = byte(in raw, i);
+        if b <= BYTE_SPACE
+            || b >= BYTE_DEL
+            || b == BYTE_QUOTE
+            || b == BYTE_LT
+            || b == BYTE_GT
+            || b == BYTE_BACKTICK
+            || b == BYTE_LBRACE
+            || b == BYTE_RBRACE
+        {
+            path.push(BYTE_PERCENT);
+            path.push(hex_digit(b >> NIBBLE_BITS));
+            path.push(hex_digit(b & NIBBLE_MASK));
+        } else {
+            path.push(b);
+        }
+    }
+    path
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < HEX_DIGITS_BASE {
+        BYTE_ZERO +% n
+    } else {
+        HEX_LETTER_OFFSET +% n
+    }
+}
+
+// Drop `.` and `..` segments of an absolute path, as the URL standard does.
+fn remove_dots(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut segments = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut i: u64 = 1;
+    let n = path.len();
+    let mut trailing = false;
+    while i <= n {
+        let end = find(in path, BYTE_SLASH, i);
+        let seg = path[i..end];
+        trailing = false;
+        if seg.len() == 1 && byte(in seg, 0) == BYTE_DOT {
+            trailing = end >= n;
+        } else if seg.len() == 2 && byte(in seg, 0) == BYTE_DOT && byte(in seg, 1) == BYTE_DOT {
+            // Drop the segment before.
+            let count = ends.len();
+            if count > 0 {
+                let keep = if count == 1 {
+                    0
+                } else {
+                    ends.try_get(count -% 2).unwrap_or(0)
+                };
+                segments.resize(keep, 0);
+                ends.resize(count -% 1, 0);
+            }
+            trailing = end >= n;
+        } else {
+            segments.extend(in seg);
+            ends.push(segments.len());
+        }
+        i = end +% 1;
+    }
+    let mut result = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    for k in 0..ends.len() {
+        let e = ends.try_get(k).unwrap_or(0);
+        result.push(BYTE_SLASH);
+        result.extend(in segments[start..e]);
+        start = e;
+    }
+    if ends.len() == 0 || trailing {
+        result.push(BYTE_SLASH);
+    }
+    result
+}
+
+fn parse_port(in digits: Slice[u8]) -> Option[u64] {
+    if digits.len() == 0 {
+        return Option::Some(HTTP_PORT_DEFAULT);
+    }
+    let mut value: u64 = 0;
+    for i in 0..digits.len() {
+        let b = byte(in digits, i);
+        if b < BYTE_ZERO || b > BYTE_NINE {
+            return Option::None;
+        }
+        value = value *% DECIMAL +% widen_u64(b -% BYTE_ZERO);
+        if value > MAX_PORT {
+            return Option::None;
+        }
+    }
+    Option::Some(value)
+}
+
+// The repository base URL of `text`: scheme `http`, a host, an optional
+// port, no credentials, query or fragment. `Url::parse` normalizations
+// that matter here are kept: the host is lowercased, an empty path is `/`,
+// dot segments are resolved and the path is percent-encoded.
+pub fn parse_base_url(in text: Slice[u8]) -> Result[BaseUrl, TufError] {
+    let colon = find(in text, BYTE_COLON, 0);
+    if colon >= text.len() {
+        return fail(in "invalid repository URL");
+    }
+    let scheme = text[0..colon];
+    let mut lowered = ChunkSeq::new[u8]();
+    for i in 0..scheme.len() {
+        let b = byte(in scheme, i);
+        lowered.push(
+            if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
+                b +% CASE_DIFF
+            } else {
+                b
+            }
+        );
+    }
+    if !eq_ignore_case(in scheme, in "http") {
+        return Result::Err(error_with(
+            in "unsupported TUF transport scheme: ",
+            in lowered.as_slice(),
+        ));
+    }
+    if !starts_with(in text[colon..text.len()], in ":")
+        || colon +% 2 >= text.len()
+        || byte(in text, colon +% 1) != BYTE_SLASH
+        || byte(in text, colon +% 2) != BYTE_SLASH
+    {
+        return fail(in "invalid repository URL");
+    }
+    let authority_start = colon +% 3;
+    let mut authority_end = authority_start;
+    while authority_end < text.len() {
+        let b = byte(in text, authority_end);
+        if b == BYTE_SLASH || b == 63 || b == 35 {
+            break;
+        }
+        authority_end = authority_end +% 1;
+    }
+    let authority = text[authority_start..authority_end];
+    if find(in authority, 64, 0) < authority.len() {
+        return fail(in "TUF URL must not contain credentials");
+    }
+    // A bracketed host keeps its colons.
+    let mut host_end = authority.len();
+    let mut search_from: u64 = 0;
+    if byte(in authority, 0) == 91 {
+        let close = find(in authority, 93, 0);
+        host_end = if close < authority.len() {
+            close +% 1
+        } else {
+            authority.len()
+        };
+        search_from = host_end;
+    }
+    let mut port_start = authority.len();
+    let mut i = search_from;
+    while i < authority.len() {
+        if byte(in authority, i) == BYTE_COLON {
+            port_start = i +% 1;
+            host_end = i;
+            break;
+        }
+        i = i +% 1;
+    }
+    let host_raw = authority[0..host_end];
+    if host_raw.len() == 0 {
+        return fail(in "TUF URL missing host");
+    }
+    let port = match parse_port(in authority[port_start..authority.len()]) {
+        Option::Some(p) => p,
+        Option::None => return fail(in "invalid repository URL"),
+    };
+    let mut host = ChunkSeq::new[u8]();
+    for k in 0..host_raw.len() {
+        let b = byte(in host_raw, k);
+        host.push(
+            if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
+                b +% CASE_DIFF
+            } else {
+                b
+            }
+        );
+    }
+    // Query and fragment of the base are refused.
+    let mut rest_end = text.len();
+    let mut p = authority_end;
+    while p < text.len() {
+        let b = byte(in text, p);
+        if b == 63 || b == 35 {
+            return fail(in "TUF base URL must not contain query or fragment");
+        }
+        p = p +% 1;
+    }
+    let raw_path = text[authority_end..rest_end];
+    let encoded = if raw_path.len() == 0 {
+        let mut slash = ChunkSeq::new[u8]();
+        slash.push(BYTE_SLASH);
+        slash
+    } else {
+        percent_path(in raw_path)
+    };
+    let path = remove_dots(in encoded.as_slice());
+    Result::Ok(BaseUrl { host, port, path })
+}
+
+// The bytes of an IPv4 literal `a.b.c.d`.
+fn parse_ipv4(in host: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut octets = ChunkSeq::new[u8]();
+    let mut value: u64 = 0;
+    let mut digits: u64 = 0;
+    for i in 0..host.len() {
+        let b = byte(in host, i);
+        if b == BYTE_DOT {
+            if digits == 0 || octets.len() >= 3 {
+                return Option::None;
+            }
+            octets.push(wrapping_u8(value));
+            value = 0;
+            digits = 0;
+        } else if b >= BYTE_ZERO && b <= BYTE_NINE {
+            // A leading zero is not a literal for `Ipv4Addr`.
+            if digits > 0 && value == 0 {
+                return Option::None;
+            }
+            value = value *% DECIMAL +% widen_u64(b -% BYTE_ZERO);
+            digits = digits +% 1;
+            if value > OCTET_MAX || digits > 3 {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    if digits == 0 || octets.len() != 3 {
+        return Option::None;
+    }
+    octets.push(wrapping_u8(value));
+    Option::Some(octets)
+}
+
+fn sockaddr_v4(in octets: Slice[u8], port: u64) -> ChunkSeq[u8] {
+    let mut address = ChunkSeq::new[u8]();
+    if TufSys::SOCKADDR_HAS_LENGTH != 0 {
+        address.push(wrapping_u8(SOCKADDR_IN_BYTES));
+        address.push(SOCKADDR_FAMILY_V4);
+    } else {
+        address.push(SOCKADDR_FAMILY_V4);
+        address.push(0);
+    }
+    address.push(wrapping_u8((port >> BYTE_BITS) & BYTE_MASK));
+    address.push(wrapping_u8(port & BYTE_MASK));
+    for k in 0..IPV4_BYTES {
+        address.push(byte(in octets, k));
+    }
+    address.resize(SOCKADDR_IN_BYTES, 0);
+    address
+}
+
+// The first address of a name: the socket address bytes and its family.
+pub struct Resolved {
+    pub address: ChunkSeq[u8],
+    pub family: i32,
+}
+
+fn os_message(e: u32) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    os_error_message(inout text, e);
+    text
+}
+
+// `host:port` for messages.
+fn endpoint_text(in host: Slice[u8], port: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in host);
+    text.push(BYTE_COLON);
+    push_decimal(inout text, port);
+    text
+}
+
+fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
+    if value == 0 {
+        text.push(BYTE_ZERO);
+        return;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    while rest > 0 {
+        digits.push(BYTE_ZERO +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        text.push(digits.try_get(k).unwrap_or(0));
+    }
+}
+
+// Resolve `host`: an IPv4 literal, else the system resolver's first answer
+// (`getaddrinfo` for stream sockets), as `ToSocketAddrs` does.
+pub fn resolve(in host: Slice[u8], port: u64) -> Result[Resolved, TufError]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    match parse_ipv4(in host) {
+        Option::Some(octets) => {
+            return Result::Ok(Resolved {
+                address: sockaddr_v4(in octets.as_slice(), port),
+                family: TufSys::AF_INET,
+            });
+        },
+        Option::None => {},
+    }
+    let hints = Hints {
+        w0: 0,
+        w1: widen_u64(wrapping_u32(TufSys::SOCK_STREAM)),
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+    };
+    let mut head: u64 = 0;
+    let status = match TufSys::getaddrinfo(in host, in "".as_bytes(), in hints, inout head) {
+        Result::Ok(code) => code,
+        Result::Err(_) => -1,
+    };
+    let mut why = ChunkSeq::new[u8]();
+    why.extend(in "failed to lookup address information".as_bytes());
+    if status != 0 || head == 0 {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in "resolve ".as_bytes());
+        let endpoint = endpoint_text(in host, port);
+        text.extend(in endpoint.as_slice());
+        text.extend(in ": ".as_bytes());
+        text.extend(in why.as_slice());
+        return Result::Err(TufError { message: text });
+    }
+    let mut family_word: u64 = 0;
+    let _ = StdFs::read_word(inout family_word, head +% TufSys::AI_FAMILY, 4);
+    let mut length_word: u64 = 0;
+    let _ = StdFs::read_word(inout length_word, head +% TufSys::AI_ADDRLEN, 4);
+    let mut pointer: u64 = 0;
+    let _ = StdFs::read_word(inout pointer, head +% TufSys::AI_ADDR, 8);
+    let size = length_word & 4294967295;
+    let mut address = ChunkSeq::new[u8]();
+    address.resize(size, 0);
+    StdFs::copy_from(pointer, inout address.as_slice_mut());
+    TufSys::freeaddrinfo(head);
+    let family = wrapping_i32(family_word & 4294967295);
+    // Set the port in place: bytes 2 and 3, after the family, on every
+    // family `getaddrinfo` returns; a length byte shifts them on Darwin by
+    // the family field's size only for the length-prefixed layout.
+    let port_at: u64 = 2;
+    if size > port_at +% 1 {
+        let _ = address.try_set(port_at, wrapping_u8((port >> BYTE_BITS) & BYTE_MASK));
+        let _ = address.try_set(port_at +% 1, wrapping_u8(port & BYTE_MASK));
+    }
+    Result::Ok(Resolved { address, family })
+}
+
+fn io_error(in what: Str, in endpoint: Slice[u8], e: u32) -> TufError eff [Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in what.as_bytes());
+    text.extend(in endpoint);
+    text.extend(in ": ".as_bytes());
+    let detail = os_message(e);
+    text.extend(in detail.as_slice());
+    text.extend(in " (os error ".as_bytes());
+    push_decimal(inout text, widen_u64(e));
+    text.push(BYTE_RPAREN);
+    TufError { message: text }
+}
+
+fn timed_out(in what: Str, in endpoint: Slice[u8]) -> TufError {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in what.as_bytes());
+    text.extend(in endpoint);
+    text.extend(in ": timed out".as_bytes());
+    TufError { message: text }
+}
+
+// The poll timeout of `millis`, in the `i32` `poll` takes.
+fn poll_millis(millis: u64) -> i32 {
+    let step = if millis > MAX_POLL_MILLIS {
+        MAX_POLL_MILLIS
+    } else {
+        millis
+    };
+    wrapping_i32(step)
+}
+
+// Wait for `events` on `fd` for at most `millis` (every wait starts a full
+// deadline, as a socket receive timeout does). `Ok(false)` is a timeout.
+fn wait_ready(fd: i32, events: i16, millis: u64) -> Result[bool, u32] eff [Ffi[TufSys]] {
+    loop {
+        let mut entry = PollFd { fd, events, revents: 0 };
+        let (r, e) = TufSys::poll(inout entry, 1, poll_millis(millis));
+        if r < 0 {
+            if e == TufSys::EINTR {
+                continue;
+            }
+            return Result::Err(e);
+        }
+        return Result::Ok(r > 0);
+    }
+}
+
+// Milliseconds on the monotonic clock.
+fn monotonic_millis() -> u64 eff [Ffi[TufSys]] {
+    let mut ts = ClockTime { sec: 0, nsec: 0 };
+    let _ = TufSys::clock_gettime(TufSys::CLOCK_MONOTONIC, inout ts);
+    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
+}
+
+// `wait_ready` with one deadline for the whole wait: a signal that interrupts
+// the poll costs only the time it took, not a fresh timeout.
+fn wait_until(fd: i32, events: i16, millis: u64) -> Result[bool, u32] eff [Ffi[TufSys]] {
+    let started = monotonic_millis();
+    loop {
+        let spent = monotonic_millis() -% started;
+        let left = if spent < millis { millis -% spent } else { 0 };
+        let mut entry = PollFd { fd, events, revents: 0 };
+        let (r, e) = TufSys::poll(inout entry, 1, poll_millis(left));
+        if r < 0 {
+            if e == TufSys::EINTR {
+                continue;
+            }
+            return Result::Err(e);
+        }
+        if r == 0 && spent < millis && left > MAX_POLL_MILLIS {
+            continue;
+        }
+        return Result::Ok(r > 0);
+    }
+}
+
+// A connected, non-blocking descriptor to `resolved`, within `connect_ms`.
+pub fn tcp_connect(
+    in resolved: Resolved,
+    in endpoint: Slice[u8],
+    connect_ms: u64,
+) -> Result[i32, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    let (fd, e) = TufSys::socket(resolved.family, TufSys::SOCK_STREAM, 0);
+    if fd < 0 {
+        return Result::Err(io_error(in "connect ", in endpoint, e));
+    }
+    let _ = TufSys::fcntl(fd, TufSys::F_SETFD, TufSys::FD_CLOEXEC);
+    let (flags, fe) = TufSys::fcntl(fd, TufSys::F_SETFL, widen_i64(StdFs::O_NONBLOCK));
+    if flags < 0 {
+        os_close(fd);
+        return Result::Err(io_error(in "set non-blocking mode ", in endpoint, fe));
+    }
+    if TufSys::SO_NOSIGPIPE != 0 {
+        let mut on = ChunkSeq::new[u8]();
+        on.push(1);
+        on.push(0);
+        on.push(0);
+        on.push(0);
+        let _ = TufSys::setsockopt(
+            fd,
+            TufSys::SOL_SOCKET,
+            TufSys::SO_NOSIGPIPE,
+            in on.as_slice(),
+            4,
+        );
+    }
+    loop {
+        let (r, ce) = TufSys::connect(
+            fd,
+            in resolved.address.as_slice(),
+            wrapping_u32(resolved.address.len()),
+        );
+        if r == 0 {
+            return Result::Ok(fd);
+        }
+        if ce == TufSys::EINTR {
+            continue;
+        }
+        if ce != TufSys::EINPROGRESS {
+            os_close(fd);
+            return Result::Err(io_error(in "connect ", in endpoint, ce));
+        }
+        break;
+    }
+    match wait_until(fd, TufSys::POLLOUT, connect_ms) {
+        Result::Ok(true) => {},
+        Result::Ok(false) => {
+            os_close(fd);
+            return Result::Err(timed_out(in "connect ", in endpoint));
+        },
+        Result::Err(pe) => {
+            os_close(fd);
+            return Result::Err(io_error(in "connect ", in endpoint, pe));
+        },
+    }
+    let mut pending: i32 = 0;
+    let mut size: u32 = 4;
+    let (g, ge) = TufSys::getsockopt(
+        fd,
+        TufSys::SOL_SOCKET,
+        TufSys::SO_ERROR,
+        inout pending,
+        inout size,
+    );
+    if g < 0 {
+        os_close(fd);
+        return Result::Err(io_error(in "connect ", in endpoint, ge));
+    }
+    if pending != 0 {
+        os_close(fd);
+        return Result::Err(io_error(in "connect ", in endpoint, wrapping_u32(pending)));
+    }
+    Result::Ok(fd)
+}
+
+// Send all of `data` within `io_ms` per wait.
+pub fn send_all(
+    fd: i32,
+    in data: Slice[u8],
+    io_ms: u64,
+    in endpoint: Slice[u8],
+) -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    let end = data.len();
+    let mut done: u64 = 0;
+    while done < end {
+        let (n, e) = TufSys::send(fd, in data[done..end], TufSys::MSG_NOSIGNAL);
+        if n > 0 {
+            done = done +% wrapping_u64(n);
+            continue;
+        }
+        if n < 0 && e == TufSys::EINTR {
+            continue;
+        }
+        if n < 0 && e == TufSys::EAGAIN {
+            match wait_ready(fd, TufSys::POLLOUT, io_ms) {
+                Result::Ok(true) => continue,
+                Result::Ok(false) => {
+                    return Result::Err(timed_out(in "write HTTP request ", in endpoint));
+                },
+                Result::Err(pe) => {
+                    return Result::Err(io_error(in "write HTTP request ", in endpoint, pe));
+                },
+            }
+        }
+        return Result::Err(io_error(in "write HTTP request ", in endpoint, e));
+    }
+    Result::Ok(true)
+}
+
+// One read of up to `buf.len()` bytes: the count, 0 at end of stream.
+pub fn recv_some(
+    fd: i32,
+    inout buf: ChunkSeq[u8],
+    io_ms: u64,
+    in endpoint: Slice[u8],
+) -> Result[u64, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    loop {
+        let (n, e) = TufSys::recv(fd, inout buf.as_slice_mut(), 0);
+        if n >= 0 {
+            return Result::Ok(wrapping_u64(n));
+        }
+        if e == TufSys::EINTR {
+            continue;
+        }
+        if e == TufSys::EAGAIN {
+            match wait_ready(fd, TufSys::POLLIN, io_ms) {
+                Result::Ok(true) => continue,
+                Result::Ok(false) => {
+                    return Result::Err(timed_out(in "read HTTP response ", in endpoint));
+                },
+                Result::Err(pe) => {
+                    return Result::Err(io_error(in "read HTTP response ", in endpoint, pe));
+                },
+            }
+        }
+        return Result::Err(io_error(in "read HTTP response ", in endpoint, e));
+    }
+}
+
+pub fn text_of(in bytes: Slice[u8]) -> Option[String] {
+    String::from_utf8(in bytes)
+}
+
+// A complete GET over a connected descriptor: `Some(body)` for 200, `None`
+// for 404, an error for any other status, a malformed or truncated response,
+// a timeout or more than `max_bytes` of body. Each decoder call borrows the
+// fixed header buffer and emits only this read's body bytes.
+pub fn http_exchange(
+    fd: i32,
+    in host: Slice[u8],
+    port: u64,
+    in path: Slice[u8],
+    max_bytes: u64,
+    io_ms: u64,
+) -> Result[Option[ChunkSeq[u8]], TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    let endpoint = endpoint_text(in host, port);
+    let host_text = match text_of(in host) {
+        Option::Some(t) => t,
+        Option::None => return fail(in "invalid HTTP request target"),
+    };
+    let path_text = match text_of(in path) {
+        Option::Some(t) => t,
+        Option::None => return fail(in "invalid HTTP request target"),
+    };
+    let request = tuf_http_get(in path_text.as_str(), in host_text.as_str(), port);
+    if request.len() == 0 {
+        return fail(in "invalid HTTP request target");
+    }
+    let _ = send_all(fd, in request.as_slice(), io_ms, in endpoint.as_slice())?;
+    let mut decoder = HttpDecoder {
+        phase: 0,
+        status: 0,
+        lines: 0,
+        header_bytes: 0,
+        line_len: 0,
+        received: 0,
+        remaining: 0,
+        has_length: false,
+        chunked: false,
+    };
+    let mut scratch = ChunkSeq::new[u8]();
+    scratch.resize(MAX_HEADER_BYTES, 0);
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(READ_CHUNK_BYTES, 0);
+    let mut body = ChunkSeq::new[u8]();
+    loop {
+        let count = recv_some(fd, inout buf, io_ms, in endpoint.as_slice())?;
+        let mut fragment = ChunkSeq::new[u8]();
+        let result = tuf_http_feed(
+            inout decoder,
+            inout scratch.as_slice_mut(),
+            in buf[0..count],
+            max_bytes,
+            inout fragment,
+        );
+        if result == MORE || result == COMPLETE {
+            body.extend(in fragment.as_slice());
+            if result == COMPLETE {
+                return Result::Ok(Option::Some(body));
+            }
+        } else if result == MISSING {
+            return Result::Ok(Option::None);
+        } else if result == LIMIT {
+            return fail(in "HTTP response exceeds limit");
+        } else if result == BAD_STATUS {
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in "unexpected HTTP status ".as_bytes());
+            push_decimal(inout text, decoder.status);
+            return Result::Err(TufError { message: text });
+        } else {
+            return fail(in "malformed or truncated HTTP response");
+        }
+    }
+}
+
+// One bounded GET of `path` on `host:port`: resolve, connect, exchange.
+pub fn http_get(
+    in host: Slice[u8],
+    port: u64,
+    in path: Slice[u8],
+    max_bytes: u64,
+    connect_ms: u64,
+    io_ms: u64,
+) -> Result[Option[ChunkSeq[u8]], TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    let endpoint = endpoint_text(in host, port);
+    let resolved = resolve(in host, port)?;
+    let fd = tcp_connect(in resolved, in endpoint.as_slice(), connect_ms)?;
+    let reply = http_exchange(fd, in host, port, in path, max_bytes, io_ms);
+    os_close(fd);
+    reply
+}
+
+// A timeout in whole milliseconds, as the request types carry it.
+pub fn millis_of(seconds: u64, nanos: u64) -> u64 {
+    seconds *% MILLIS_PER_SECOND +% nanos / NANOS_PER_MILLI
+}

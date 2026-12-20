@@ -4,7 +4,7 @@
 // @vesper/wit-component wraps this core module and WIT text.
 
 use @vesper/check-data::types::{TyKind, TyPass, display};
-use @vesper/check-data::util::{add, inc, w};
+use @vesper/check-data::util::{add, inc, u32_at, w};
 use self::enc::{
     ABI_MEMORY,
     Code,
@@ -27,8 +27,11 @@ use self::err::{
     E_EMPTY_EXPORT_STRUCT,
     E_GENERIC_ENTRY,
     E_INOUT_ENTRY,
+    E_LIBRARY_SCALARS,
+    E_LIBRARY_WIDE,
     E_NEVER_EXPORT,
     E_NO_WIT_TYPE,
+    E_OPEN_ENTRY_ROW,
     E_PLUGIN_ENTRY_SIGNATURE,
     E_PLUGIN_HOST_CAPABILITY,
     E_UNIT_EXPORT,
@@ -1778,6 +1781,109 @@ fn lift_spilled_args(
     }
     recycle(inout lowerer.cur_fn.work.ids, sink param_tys);
     args
+}
+
+// `library_exports`: a library module's export wrappers. Each exported
+// function takes and returns scalars only, so its wrapper is the core
+// signature of the function itself: the parameters widened to the uniform
+// 64-bit values, the call, the abort check and the result narrowed again.
+// The wrapper is exported under the function's name; `memory` is exported
+// by every module. No host capability is available to an export, and the
+// heap, the cells and everything the call leaves in memory stay put until
+// the next call.
+pub fn library_exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) eff [Fail[WErr]] {
+    if lowerer.heap_wide() {
+        refusal.extend(in "wasm32-unknown-unknown: a library module has a 32-bit heap".as_bytes());
+        Fail::raise(werr(K_ENTRY, 0, E_LIBRARY_WIDE));
+    }
+    if !lowerer.plan.host.is_empty() {
+        refusal.extend(
+            in "wasm32-unknown-unknown: an export cannot import host capabilities".as_bytes()
+        );
+        Fail::raise(werr(K_ENTRY, 0, E_PLUGIN_HOST_CAPABILITY));
+    }
+    for index in 0..lowerer.ctx.facts.exports.len() {
+        let function = u32_at(in lowerer.ctx.facts.exports, index);
+        let sig = lowerer.ctx.sig(function);
+        if sig.gen_count != 0 {
+            Fail::raise(werr(K_ENTRY, 0, E_GENERIC_ENTRY));
+        }
+        if sig.eff_count != 0 || sig.tail != NONE32 {
+            refusal.extend(in "wasm32-unknown-unknown: an export must have no effects".as_bytes());
+            Fail::raise(werr(K_ENTRY, 0, E_OPEN_ENTRY_ROW));
+        }
+        let mut core_params = ChunkSeq::new[u8]();
+        for i in 0..sig.pn {
+            let param = lowerer.ctx.facts.param(add(sig.p0, i));
+            if param.pass == TyPass::Inout {
+                Fail::raise(werr(K_ENTRY, 0, E_INOUT_ENTRY));
+            }
+            let shape = lowerer.ctx.shape(param.ty);
+            if shape.kind != SH_SCALAR || shape.scalar == SC_UNIT || shape.scalar == SC_NEVER {
+                refusal.extend(
+                    in "wasm32-unknown-unknown: an export takes and returns scalars only".as_bytes()
+                );
+                Fail::raise(werr(K_ENTRY, 0, E_LIBRARY_SCALARS));
+            }
+            core_params.push(core_scalar(shape.scalar));
+        }
+        let result = lowerer.ctx.default_ty(sig.result);
+        let shape = lowerer.ctx.shape(result);
+        let unit = shape.kind == SH_SCALAR && (shape.scalar == SC_UNIT || shape.scalar == SC_NEVER);
+        if !unit && shape.kind != SH_SCALAR {
+            refusal.extend(
+                in "wasm32-unknown-unknown: an export takes and returns scalars only".as_bytes()
+            );
+            Fail::raise(werr(K_ENTRY, 0, E_LIBRARY_SCALARS));
+        }
+        let mut core_result = ChunkSeq::new[u8]();
+        if !unit {
+            core_result.push(core_scalar(shape.scalar));
+        }
+        let nparams = core_params.len();
+        let mut locals = ChunkSeq::new[ValTy]();
+        let mut code = code_for(false);
+        code.configure_heap(false, lowerer.ctx.facts.builder_heap);
+        let args = lift_flat_args(
+            inout lowerer,
+            inout code,
+            inout locals,
+            nparams,
+            sig,
+            in core_params,
+        );
+        for i in 0..args.len() {
+            match args.try_get(i) {
+                Option::Some(arg) => code.get(arg),
+                Option::None => {},
+            }
+        }
+        let ret_val = temp(inout locals, nparams);
+        code.call(get32(in lowerer.funcs, function) -% 1);
+        code.set(ret_val);
+        abort_pending(inout code, lowerer.abort);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        if !unit {
+            code.get(ret_val);
+            let core_ty = core_scalar(shape.scalar);
+            if core_ty == VT_I32 {
+                code.op(OP_I32_WRAP_I64);
+            } else if core_ty == VT_F32 {
+                code.op(OP_I32_WRAP_I64);
+                code.op(OP_F32_REINTERPRET_I32);
+            } else if core_ty == VT_F64 {
+                code.op(OP_F64_REINTERPRET_I64);
+            }
+        }
+        code.op(OP_END);
+        let wrapper = lowerer.builder.declare(in vts(in core_params), in vts(in core_result));
+        lowerer.builder.define(wrapper, in body_each(in locals, in code));
+        let mut name = ChunkSeq::new[u8]();
+        lowerer.ctx.names.write(function, inout name);
+        lowerer.builder.export_func(in name.as_slice(), wrapper);
+    }
 }
 
 // `component::exports`: add the export wrappers for the entry and return

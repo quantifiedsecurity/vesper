@@ -15,6 +15,18 @@ structure ParkCalls where
   test : SessionBuilder → UInt32 → Value → Int64 → Binding
   plus : AddCall
 
+def ParkCalls.fields (c : ParkCalls) : ParkCalls :=
+  ⟨fun b t i => rawResult b (c.lit b t i),
+   fun b f x p o => rawResult b (c.save b f x p o),
+   fun b ref xs => rawResult b (c.invoke b ref xs),
+   fun b => rawResult b (c.fresh b),
+   fun b x yes no => rawResult b (c.branch b x yes no),
+   fun b block => rawResult b (c.close b block),
+   readFields c.read,
+   fun b cc x y => rawResult b (c.compare b cc x y),
+   fun b cc x i => rawResult b (c.test b cc x i),
+   addFields c.plus⟩
+
 structure Request where
   ptr : Ty
   callee : FuncRef
@@ -100,10 +112,19 @@ def emitPark (c : ParkCalls) (r : Request) (b : SessionBuilder) :=
   openParkV (openPark c.lit c.save c.invoke c.fresh c.branch c.close c.read c.compare c.test c.plus)
     b r.ptr r.callee r.ctx r.evidence r.op r.arg0 r.arg1 r.violation r.buffer r.staging
 
+local macro "check_park_chain" : command => `(set_option maxHeartbeats 2000000)
+
+section
+
+check_park_chain
 theorem park_calls (c : ParkCalls) (r : Request) (b : SessionBuilder) :
-    emitPark c r b = route c r (decodeSignal c r (issue c r b)) := by
+    emitPark c r b = route c.fields r (decodeSignal c.fields r (issue c.fields r b)) := by
   cases r with
-  | mk _ _ _ _ _ _ _ _ buffer _ => cases buffer <;> rfl
+  | mk _ _ _ _ _ _ _ _ buffer _ =>
+    cases buffer <;>
+      simp only [emitPark,openParkV,openPark,route,decodeSignal,guardSignal,issue,ParkCalls.fields,
+        readFields,addFields,rawResult,Id.run,pure,inst_result,«$block_inst_result_0»,switch_to_block,
+        «$block_switch_to_block_0»,Bool.false_eq_true,ite_true,ite_false] <;> rfl
 
 
 noncomputable def issueFuel (k : Nat) (r : Request) (b : SessionBuilder) : Option Binding := do
@@ -167,11 +188,21 @@ theorem pair_return {α β : Type} (v : Option (α × β)) :
 
 theorem park_path (k : Nat) (r : Request) (b : SessionBuilder) :
     parkFuel (k+3) r b = (issueFuel k r b >>= decodeFuel k r >>= routeFuel k r) := by
+  refine Eq.trans ?_ (pair_return (issueFuel k r b >>= decodeFuel k r >>= routeFuel k r))
   simp only [parkFuel,«session_park_emit_v2$fuel»,«$block_session_park_emit_v2_0$fuel»,
     «emit_session_park_emit$fuel»,issueFuel,decodeFuel,guardFuel,routeFuel,
-    pair_return,bind_assoc,pure_bind]
-  rfl
+    bind_assoc,pure_bind]
+  cases k with
+  | zero => rfl
+  | succ k =>
+    cases r.buffer <;>
+      simp only [ «ins_iconst$fuel», «ins_store$fuel», «ins_call$fuel», «create_block$fuel»,
+      «ins_brif0$fuel», «seal_block$fuel», «ins_load$fuel», «ins_icmp$fuel», «ins_icmp_imm$fuel»,
+      «ins_iadd_imm$fuel», inst_result, «$block_inst_result_0», switch_to_block,
+      «$block_switch_to_block_0», Id.run, Bool.false_eq_true, ite_true, ite_false, bind_assoc, pure_bind]
+    all_goals rfl
 
+end
 
 -- These are the arguments of the two generated recursive regions. The
 -- seal loop consults the resolver only for unresolved block parameters.
@@ -189,7 +220,7 @@ structure ParkSeeds where
 
 def returnTypes (s : ParkSeeds) (k : Nat) : Nat → ReturnsLoop
   | 0 => s.returns
-  | n+1 => openInvoke8 (returnTypes s k n) (buildOne s.arithmetic.build k)
+  | n+1 => openInvoke14 (returnTypes s k n) (buildOne s.arithmetic.build k)
 
 def sealParams (s : ParkSeeds) : Nat → UnresolvedLoop
   | 0 => s.unresolved
@@ -198,7 +229,8 @@ def sealParams (s : ParkSeeds) : Nat → UnresolvedLoop
 def callAt (s : ParkSeeds) (k : Nat) :=
   let check := openX (checksAt s.arithmetic.checks k)
   let pack := openA (args s.arithmetic.operands k)
-  openInsCall (openCall (openInvoke check pack (returnTypes s k k)))
+  let build := buildOne s.arithmetic.build k
+  openInsCall (openCall (openInvoke check pack (openInvoke8 build) (openInvoke9 build (returnTypes s k k))))
 
 def closeAt (s : ParkSeeds) (k : Nat) :=
   openSeal (openSealRaw (openSealSsa (openSealOne (sealParams s k))) s.effects)
@@ -213,6 +245,9 @@ def parkOps (s : ParkSeeds) (k : Nat) : ParkCalls :=
   ⟨c.lit,c.store,callAt s k,c.fresh,forkAt a k,closeAt s k,readAt a k,
     openInsIcmp (openI (oneAt a k)),openInsIcmpImm (openRawIcmpImm (oneAt a k)),plusAt a k⟩
 
+theorem park_fields (s : ParkSeeds) (k : Nat) : (parkOps s k).fields = parkOps s k := by
+  rfl
+
 theorem emitted_park (s : ParkSeeds) (k : Nat) (r : Request) (b : SessionBuilder)
     (entry : issueFuel k r b = some (issue (parkOps s (k+3)) r b))
     (readback : decodeFuel k r (issue (parkOps s (k+3)) r b) =
@@ -221,7 +256,7 @@ theorem emitted_park (s : ParkSeeds) (k : Nat) (r : Request) (b : SessionBuilder
                 let signal := decodeSignal c r (issue c r b)
                 routeFuel k r signal = some (route c r signal)) :
     parkFuel (k+3) r b = some (emitPark (parkOps s (k+3)) r b) := by
-  simp only [park_path,park_calls,entry,Option.bind_eq_bind,Option.bind_some,readback]
+  simp only [park_path,park_calls,park_fields,entry,Option.bind_eq_bind,Option.bind_some,readback]
   exact dispatch
 
 end Resumption.Vesper.Session

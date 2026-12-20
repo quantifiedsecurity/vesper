@@ -1,0 +1,276 @@
+// One replica process and its connection: the Vesper twin of `Worker`,
+// `Channel` and `Process` in crates/vesper-tempest/src/transport.rs. A frame
+// is a four-byte big-endian length and that many bytes of JSON.
+use self::json::{Cursor, Hello, Tail, cursor, finish, read_hello, read_unit};
+use self::json::{
+    Prepared,
+    Snapshot,
+    VoteReply,
+    cut_wal,
+    read_bool,
+    read_bytes,
+    read_prepared,
+    read_snapshot,
+    read_u64,
+    read_u64s,
+    read_vote,
+    shutdown,
+};
+use self::os::{
+    SwarmError,
+    accept_from,
+    close_fd,
+    error,
+    listen_loopback,
+    push_number,
+    read_exact,
+    reap,
+    spawn,
+    wait_for_exit,
+    write_all,
+};
+
+// The flag that makes the vesper-tempest binary run as a replica.
+const REPLICA_FLAG: Str = "--replica";
+// Exit codes of a replica that cut its WAL write: the cut left only
+// the written prefix, or the prefix reused old WAL bytes.
+const CUT_EXIT: u64 = 73;
+const OVERWRITE_EXIT: u64 = 74;
+const MAX_MESSAGE: u64 = 65536;
+const LENGTH_BYTES: u64 = 4;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const NUL: u8 = 0;
+const NO_PROCESS: i32 = 0;
+const NO_SOCKET: i32 = -1;
+
+// How a replica starts: on empty directories, after a WAL write cut short,
+// or after one whose prefix reused old bytes.
+pub copy enum Startup {
+    Fresh,
+    ShortWrite,
+    Overwrite,
+}
+
+// A replica: its process, its connection and whether either is still
+// open. A worker that exited has `live` false and nothing to release.
+pub copy struct Worker {
+    pub id: u32,
+    pub pid: i32,
+    pub fd: i32,
+    pub live: bool,
+}
+
+// A worker that is not running (the placeholder of a slot).
+pub fn stopped(id: u32) -> Worker {
+    Worker { id, pid: NO_PROCESS, fd: NO_SOCKET, live: false }
+}
+
+pub fn send(w: Worker, in request: Slice[u8]) -> Result[bool, SwarmError] eff [Ffi[TempestOs]] {
+    if request.len() > MAX_MESSAGE {
+        return Result::Err(error(in "oversized swarm message"));
+    }
+    let mut frame = ChunkSeq::new[u8]();
+    let size = request.len();
+    for i in 0..LENGTH_BYTES {
+        let shift = (LENGTH_BYTES -% 1 -% i) *% BYTE_BITS;
+        frame.push(wrapping_u8(wrapping_shr_u64(size, shift) & BYTE_MASK));
+    }
+    frame.extend(in request);
+    write_all(w.fd, in frame.as_slice())
+}
+
+pub fn recv(w: Worker) -> Result[Cursor, SwarmError] eff [Ffi[TempestOs]] {
+    let header = read_exact(w.fd, LENGTH_BYTES)?;
+    let mut size: u64 = 0;
+    for i in 0..LENGTH_BYTES {
+        size = wrapping_shl_u64(size, BYTE_BITS) | widen_u64(header.try_get(i).unwrap_or(0));
+    }
+    if size > MAX_MESSAGE {
+        return Result::Err(error(in "oversized swarm message"));
+    }
+    let body = read_exact(w.fd, size)?;
+    Result::Ok(cursor(sink body))
+}
+
+// Send `request` and read the reply.
+pub fn call(w: Worker, in request: ChunkSeq[u8]) -> Result[Cursor, SwarmError]
+    eff [Ffi[TempestOs]] {
+    send(w, in request.as_slice())?;
+    recv(w)
+}
+
+// Release the process and the connection (the `Drop` of `Process`).
+pub fn release(w: Worker) eff [Ffi[TempestOs]] {
+    if w.live {
+        close_fd(w.fd);
+        reap(w.pid);
+    }
+}
+
+fn push_argument(inout args: ChunkSeq[u8], in text: Slice[u8]) {
+    args.extend(in text);
+    args.push(NUL);
+}
+
+fn push_number_argument(inout args: ChunkSeq[u8], value: u64) {
+    push_number(inout args, value);
+    args.push(NUL);
+}
+
+// Whether the first reply of a replica is the one `startup` expects.
+fn expected(startup: Startup, hello: Hello) -> bool {
+    match startup {
+        Startup::Fresh => hello.created && hello.tail == Tail::Clean,
+        Startup::ShortWrite => !hello.created && hello.tail == Tail::Incomplete,
+        Startup::Overwrite => {
+            !hello.created && (hello.tail == Tail::Incomplete || hello.tail == Tail::InvalidFrame)
+        },
+    }
+}
+
+// Start replica `id` of `nodes` over the directory `dir` with the binary
+// `exe`, and check how it found its state.
+pub fn start(
+    in exe: Slice[u8],
+    in dir: Slice[u8],
+    in environment: Slice[u8],
+    id: u32,
+    nodes: u32,
+    startup: Startup,
+) -> Result[Worker, SwarmError] eff [Ffi[TempestOs]] {
+    let listener = listen_loopback()?;
+    let mut args = ChunkSeq::new[u8]();
+    push_argument(inout args, in exe);
+    push_argument(inout args, in REPLICA_FLAG.as_bytes());
+    push_number_argument(inout args, widen_u64(listener.port));
+    push_number_argument(inout args, widen_u64(id));
+    push_number_argument(inout args, widen_u64(nodes));
+    push_argument(inout args, in dir);
+    let pid = match spawn(in exe, in args.as_slice(), in environment) {
+        Result::Ok(pid) => pid,
+        Result::Err(e) => {
+            close_fd(listener.fd);
+            return Result::Err(e);
+        },
+    };
+    let accepted = accept_from(listener, pid);
+    close_fd(listener.fd);
+    let fd = match accepted {
+        Result::Ok(fd) => fd,
+        Result::Err(e) => {
+            reap(pid);
+            return Result::Err(e);
+        },
+    };
+    let w = Worker { id, pid, fd, live: true };
+    let hello = match first_reply(w) {
+        Result::Ok(hello) => hello,
+        Result::Err(e) => {
+            release(w);
+            return Result::Err(e);
+        },
+    };
+    if widen_u64(pid) != hello.pid || !expected(startup, hello) {
+        release(w);
+        return Result::Err(error(in "unexpected startup of a node"));
+    }
+    Result::Ok(w)
+}
+
+fn first_reply(w: Worker) -> Result[Hello, SwarmError] eff [Ffi[TempestOs]] {
+    let mut reply = recv(w)?;
+    let hello = read_hello(inout reply)?;
+    finish(in reply)?;
+    Result::Ok(hello)
+}
+
+// Cut the next WAL write of the replica after `bytes` bytes. The replica
+// exits instead of replying: how it ended, and the worker, now stopped.
+pub fn cut(inout w: Worker, bytes: u32) -> Result[Startup, SwarmError] eff [Ffi[TempestOs]] {
+    let request = cut_wal(bytes);
+    send(w, in request.as_slice())?;
+    let code = wait_for_exit(w.pid)?;
+    close_fd(w.fd);
+    w.live = false;
+    if code == CUT_EXIT {
+        return Result::Ok(Startup::ShortWrite);
+    }
+    if code == OVERWRITE_EXIT {
+        return Result::Ok(Startup::Overwrite);
+    }
+    Result::Err(error(in "unexpected exit during WAL cut"))
+}
+
+// Ask the replica to close its stores and wait for it to exit cleanly.
+pub fn stop(inout w: Worker) -> Result[bool, SwarmError] eff [Ffi[TempestOs]] {
+    let request = shutdown();
+    let mut reply = call(w, in request)?;
+    read_unit(inout reply)?;
+    finish(in reply)?;
+    let code = wait_for_exit(w.pid)?;
+    close_fd(w.fd);
+    w.live = false;
+    if code != 0 {
+        return Result::Err(error(in "shutdown failed on a node"));
+    }
+    Result::Ok(true)
+}
+
+// The calls of the swarm, each sending a request and reading one reply
+// of the type the replica answers with.
+pub fn call_u64(w: Worker, in request: ChunkSeq[u8]) -> Result[u64, SwarmError]
+    eff [Ffi[TempestOs]] {
+    let mut reply = call(w, in request)?;
+    let value = read_u64(inout reply)?;
+    finish(in reply)?;
+    Result::Ok(value)
+}
+
+pub fn call_bool(w: Worker, in request: ChunkSeq[u8]) -> Result[bool, SwarmError]
+    eff [Ffi[TempestOs]] {
+    let mut reply = call(w, in request)?;
+    let value = read_bool(inout reply)?;
+    finish(in reply)?;
+    Result::Ok(value)
+}
+
+pub fn call_bytes(w: Worker, in request: ChunkSeq[u8]) -> Result[ChunkSeq[u8], SwarmError]
+    eff [Ffi[TempestOs]] {
+    let mut reply = call(w, in request)?;
+    let value = read_bytes(inout reply)?;
+    finish(in reply)?;
+    Result::Ok(value)
+}
+
+pub fn call_u64s(w: Worker, in request: ChunkSeq[u8]) -> Result[ChunkSeq[u64], SwarmError]
+    eff [Ffi[TempestOs]] {
+    let mut reply = call(w, in request)?;
+    let value = read_u64s(inout reply)?;
+    finish(in reply)?;
+    Result::Ok(value)
+}
+
+pub fn call_vote(w: Worker, in request: ChunkSeq[u8]) -> Result[VoteReply, SwarmError]
+    eff [Ffi[TempestOs]] {
+    let mut reply = call(w, in request)?;
+    let value = read_vote(inout reply)?;
+    finish(in reply)?;
+    Result::Ok(value)
+}
+
+pub fn call_prepared(w: Worker, in request: ChunkSeq[u8]) -> Result[Prepared, SwarmError]
+    eff [Ffi[TempestOs]] {
+    let mut reply = call(w, in request)?;
+    let value = read_prepared(inout reply)?;
+    finish(in reply)?;
+    Result::Ok(value)
+}
+
+pub fn call_snapshot(w: Worker, in request: ChunkSeq[u8]) -> Result[Snapshot, SwarmError]
+    eff [Ffi[TempestOs]] {
+    let mut reply = call(w, in request)?;
+    let value = read_snapshot(inout reply)?;
+    finish(in reply)?;
+    Result::Ok(value)
+}

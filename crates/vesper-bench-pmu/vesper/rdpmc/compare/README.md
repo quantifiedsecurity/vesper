@@ -1,12 +1,17 @@
 # Pinned Linux hardware counter comparison
 
-This test runs one warmed workload under the Rust observer and the Vesper
+This test runs one warmed workload under the Rust host observer and the Vesper
 observer built by two Vesper compilers: the standalone Stage 2 compiler and a
 second reference compiler. All three call the same system zlib
 `crc32_z` function with seed zero on 8 MiB filled with byte 83. Each process
 first checks the checksum without an observer, then measures the call once
 with paired perf events and once with RDPMC. The checksum must equal
 3,897,872,461 every time.
+
+The current Rust host observer calls Vesper for Linux group decoding.
+For an independent comparison of the decoder itself, run the
+[`live_group_parity` test](../../../README.md#group-read-provider), which
+passes identical kernel bytes to Vesper and the Rust test oracle.
 
 ## Run the comparison
 

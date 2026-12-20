@@ -1,0 +1,191 @@
+// The cases of crates/vesper-resonance/tests/spsc_stress.rs that need no second thread, plus
+// the ring protocol of lean/ResonanceSpsc.lean: order, wrap-around, bounds and abandonment.
+test {
+    use self::spsc::{
+        Ring,
+        SpscError,
+        consumer_close,
+        consumer_new,
+        free_slots,
+        janitor_gone,
+        mailbox_swap_in_latest,
+        pending,
+        pop,
+        producer_close,
+        producer_new,
+        retire,
+        ring_new,
+        sink_gone,
+    };
+
+    const FIRST: u64 = 1;
+    const SECOND: u64 = 2;
+    const THIRD: u64 = 3;
+
+    fn build(capacity: u64) -> Result[Unit, SpscError] {
+        handle Fail[SpscError] in {
+            let _r = ring_new(capacity);
+            Result::Ok[Unit, SpscError](())
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, SpscError](e),
+        }
+    }
+
+    fn ring_of(capacity: u64) -> Ring {
+        handle Fail[SpscError] in {
+            ring_new(capacity)
+        } with {
+            return r => r,
+            raise(_, _) => unreachable_ring(),
+        }
+    }
+
+    fn unreachable_ring() -> Ring {
+        Ring {
+            capacity: 0,
+            slots: ChunkSeq::new[Atomic[u64]](),
+            head: Atomic::new(0),
+            tail: Atomic::new(0),
+            producer_gone: Atomic::new(false),
+            consumer_gone: Atomic::new(false),
+        }
+    }
+
+    fn expect_some(v: Option[u64], want: u64) -> bool {
+        match v {
+            Option::Some(x) => x == want,
+            Option::None => false,
+        }
+    }
+
+    fn test_zero_capacity_is_rejected() -> bool {
+        match build(0) {
+            Result::Err(_) => true,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn test_full_sink_hands_the_value_back() -> bool {
+        let r = ring_of(2);
+        let mut p = producer_new();
+        let mut c = consumer_new();
+        let a = retire(in r, inout p, FIRST);
+        let b = retire(in r, inout p, SECOND);
+        let full = retire(in r, inout p, THIRD);
+        let first = pop(in r, inout c);
+        let again = retire(in r, inout p, THIRD);
+        let mut drained: u64 = 0;
+        loop {
+            match pop(in r, inout c) {
+                Option::Some(_) => {
+                    drained = wrapping_add(drained, 1);
+                },
+                Option::None => {
+                    break;
+                },
+            }
+        }
+        a
+            && b
+            && !full
+            && expect_some(first, FIRST)
+            && again
+            && drained == 2
+            && p.retired == 3
+            && c.dropped == 3
+    }
+
+    fn test_words_leave_in_the_order_they_arrive_across_wrap_around() -> bool {
+        let r = ring_of(3);
+        let mut p = producer_new();
+        let mut c = consumer_new();
+        let mut ok = true;
+        for round in 0..40_u64 {
+            let base = wrapping_mul(round, 2);
+            ok = ok && retire(in r, inout p, wrapping_add(base, 1));
+            ok = ok && retire(in r, inout p, wrapping_add(base, 2));
+            ok = ok && expect_some(pop(in r, inout c), wrapping_add(base, 1));
+            ok = ok && expect_some(pop(in r, inout c), wrapping_add(base, 2));
+            ok = ok && pending(in r) == 0 && free_slots(in r) == 3;
+        }
+        ok
+    }
+
+    fn test_free_slots_and_pending_always_sum_to_capacity() -> bool {
+        let r = ring_of(4);
+        let mut p = producer_new();
+        let mut c = consumer_new();
+        let mut ok = true;
+        for i in 0..20_u64 {
+            if i % 3 == 2 {
+                let _ = pop(in r, inout c);
+            } else {
+                let _ = retire(in r, inout p, i);
+            }
+            ok = ok && wrapping_add(free_slots(in r), pending(in r)) == 4;
+        }
+        ok
+    }
+
+    fn test_abandonment_is_visible_to_the_other_end() -> bool {
+        let r = ring_of(2);
+        let before = janitor_gone(in r) || sink_gone(in r);
+        consumer_close(in r);
+        let janitor = janitor_gone(in r) && !sink_gone(in r);
+        producer_close(in r);
+        !before && janitor && sink_gone(in r)
+    }
+
+    fn test_swaps_per_call_are_bounded_by_the_entry_snapshot() -> bool {
+        let mb = ring_of(8);
+        let sk = ring_of(2);
+        let mut tx = producer_new();
+        let mut rx = consumer_new();
+        let mut sink_tx = producer_new();
+        let mut janitor = consumer_new();
+        let mut sent = true;
+        for i in 1..6 {
+            sent = sent && retire(in mb, inout tx, i);
+        }
+        let mut current: u64 = 0;
+        let first = mailbox_swap_in_latest(in mb, inout rx, inout current, in sk, inout sink_tx);
+        let ok_first = first.swapped == 2 && first.deferred == 3 && current == 2;
+        // The sink is full: nothing is swapped until the janitor drains.
+        let blocked = mailbox_swap_in_latest(in mb, inout rx, inout current, in sk, inout sink_tx);
+        let ok_blocked = blocked.swapped == 0;
+        let mut drained: u64 = 0;
+        loop {
+            match pop(in sk, inout janitor) {
+                Option::Some(_) => {
+                    drained = wrapping_add(drained, 1);
+                },
+                Option::None => {
+                    break;
+                },
+            }
+        }
+        let third = mailbox_swap_in_latest(in mb, inout rx, inout current, in sk, inout sink_tx);
+        sent && ok_first && ok_blocked && drained == 2 && third.swapped == 2 && current == 4
+    }
+
+    fn test_a_superseded_word_is_retired_once_in_order() -> bool {
+        let mb = ring_of(4);
+        let sk = ring_of(4);
+        let mut tx = producer_new();
+        let mut rx = consumer_new();
+        let mut sink_tx = producer_new();
+        let mut janitor = consumer_new();
+        let a = retire(in mb, inout tx, 10);
+        let b = retire(in mb, inout tx, 20);
+        let mut current: u64 = 5;
+        let res = mailbox_swap_in_latest(in mb, inout rx, inout current, in sk, inout sink_tx);
+        a
+            && b
+            && res.swapped == 2
+            && res.deferred == 0
+            && current == 20
+            && expect_some(pop(in sk, inout janitor), 5)
+            && expect_some(pop(in sk, inout janitor), 10)
+    }
+}

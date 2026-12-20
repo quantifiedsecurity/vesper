@@ -17,7 +17,7 @@
 #![deny(unsafe_code)]
 
 // Both paths embed validated, ahead-of-time SPIR-V. Missing modules are
-// build errors, so enabling the candidate cannot silently select naga.
+// build errors, so the default cannot silently select naga.
 macro_rules! bundled_shader {
     ($file:literal) => {{
         #[cfg(feature = "vesper-wgsl")]

@@ -1,0 +1,222 @@
+// Wait-free single-producer single-consumer handoff (design §32.1 item 3).
+//
+// The ring is `capacity` atomic word slots and two monotone positions: `tail` (written
+// only by the producer) and `head` (written only by the consumer). The readable region is
+// `[head, tail)`, at most `capacity` apart: the index protocol of lean/ResonanceSpsc.lean.
+// A push or a pop is a bounded number of atomic operations on preallocated memory: no
+// lock, no syscall, no allocation.
+//
+// * A retirement dst moves a retired word (a handle of an old graph or patch bank) into the
+//   ring in O(1); the janitor releases it off the realtime thread.
+// * A mailbox carries new state words from a planner thread to the realtime thread;
+//   `mailbox_swap_in_latest` swaps them in and retires the superseded word through a sink,
+//   only while the dst has room.
+
+pub enum SpscError {
+    ZeroCapacity,
+}
+
+// The shared ring. Both ends borrow it by `in`; only atomics are updated through it.
+pub struct Ring {
+    capacity: u64,
+    slots: ChunkSeq[Atomic[u64]],
+    head: Atomic[u64],
+    tail: Atomic[u64],
+    producer_gone: Atomic[bool],
+    consumer_gone: Atomic[bool],
+}
+
+// The producing end's own counters.
+pub struct Producer {
+    retired: u64,
+}
+
+// The consuming end's own counters and the stash of a mailbox receiver.
+pub struct Consumer {
+    dropped: u64,
+    stash: Option[u64],
+}
+
+// What `mailbox_swap_in_latest` established.
+pub struct SwapOutcome {
+    swapped: u64,
+    deferred: u64,
+}
+
+// A ring with room for `capacity` pending words. Allocates here, once.
+pub fn ring_new(capacity: u64) -> Ring eff [Fail[SpscError]] {
+    if capacity == 0 {
+        Fail::raise(SpscError::ZeroCapacity);
+    }
+    let mut slots: ChunkSeq[Atomic[u64]] = ChunkSeq::new[Atomic[u64]]();
+    for _i in 0..capacity {
+        slots.push(Atomic::new(0));
+    }
+    Ring {
+        capacity,
+        slots,
+        head: Atomic::new(0),
+        tail: Atomic::new(0),
+        producer_gone: Atomic::new(false),
+        consumer_gone: Atomic::new(false),
+    }
+}
+
+pub fn producer_new() -> Producer {
+    Producer { retired: 0 }
+}
+
+pub fn consumer_new() -> Consumer {
+    Consumer { dropped: 0, stash: Option::None }
+}
+
+// The producer is done: the consumer sees `sink_gone`.
+pub fn producer_close(in r: Ring) {
+    r.producer_gone.store(true, MemoryOrder::Release);
+}
+
+// The consumer is done: the producer sees `janitor_gone`.
+pub fn consumer_close(in r: Ring) {
+    r.consumer_gone.store(true, MemoryOrder::Release);
+}
+
+// Values waiting. Exact for the consumer, an upper bound for anyone else.
+pub fn pending(in r: Ring) -> u64 {
+    let h = r.head.load(MemoryOrder::Acquire);
+    let t = r.tail.load(MemoryOrder::Acquire);
+    wrapping_sub(t, h)
+}
+
+// Free slots now. A lower bound for the producer: the consumer can only add slots.
+pub fn free_slots(in r: Ring) -> u64 {
+    let t = r.tail.load(MemoryOrder::Relaxed);
+    let h = r.head.load(MemoryOrder::Acquire);
+    wrapping_sub(r.capacity, wrapping_sub(t, h))
+}
+
+// `true` once the consumer is gone (retired words would never be released).
+pub fn janitor_gone(in r: Ring) -> bool {
+    r.consumer_gone.load(MemoryOrder::Acquire)
+}
+
+// `true` once the producer is gone.
+pub fn sink_gone(in r: Ring) -> bool {
+    r.producer_gone.load(MemoryOrder::Acquire)
+}
+
+// Retire (or send) `v` in O(1). Returns `false` when the ring is full: the caller keeps `v`
+// and retries next period.
+pub fn retire(in r: Ring, inout p: Producer, v: u64) -> bool {
+    let cap = r.capacity;
+    if cap == 0 {
+        return false;
+    }
+    let t = r.tail.load(MemoryOrder::Relaxed);
+    let h = r.head.load(MemoryOrder::Acquire);
+    if wrapping_sub(t, h) >= cap {
+        return false;
+    }
+    match r.slots.try_get(t % cap) {
+        Option::Some(cell) => {
+            cell.store(v, MemoryOrder::Relaxed);
+        },
+        Option::None => {
+            return false;
+        },
+    }
+    r.tail.store(wrapping_add(t, 1), MemoryOrder::Release);
+    p.retired = wrapping_add(p.retired, 1);
+    true
+}
+
+// Pop one word, oldest first, or `None` when the ring is empty.
+pub fn pop(in r: Ring, inout c: Consumer) -> Option[u64] {
+    let cap = r.capacity;
+    if cap == 0 {
+        return Option::None;
+    }
+    let h = r.head.load(MemoryOrder::Relaxed);
+    let t = r.tail.load(MemoryOrder::Acquire);
+    if h == t {
+        return Option::None;
+    }
+    let mut v: u64 = 0;
+    match r.slots.try_get(h % cap) {
+        Option::Some(cell) => {
+            v = cell.load(MemoryOrder::Relaxed);
+        },
+        Option::None => {
+            return Option::None;
+        },
+    }
+    r.head.store(wrapping_add(h, 1), MemoryOrder::Release);
+    c.dropped = wrapping_add(c.dropped, 1);
+    Option::Some(v)
+}
+
+// Release every word retired so far; returns how many. `release` is called with each.
+pub fn drain(in r: Ring, inout c: Consumer, release: fn(u64)) -> u64 {
+    let mut n: u64 = 0;
+    loop {
+        match pop(in r, inout c) {
+            Option::Some(v) => {
+                release(v);
+                n = wrapping_add(n, 1);
+            },
+            Option::None => {
+                return n;
+            },
+        }
+    }
+    n
+}
+
+// Swap in pending states of mailbox `mb`, newest last, retiring each superseded word to the
+// sink ring `dst`. Takes at most `min(queued, free dst slots)` states, both measured once at
+// entry, so the call does bounded work while the sender and the janitor keep running; states
+// that do not fit stay queued for the next period.
+pub fn mailbox_swap_in_latest(
+    in mb: Ring,
+    inout rx: Consumer,
+    inout current: u64,
+    in dst: Ring,
+    inout tx: Producer,
+) -> SwapOutcome {
+    let mut res = SwapOutcome { swapped: 0, deferred: 0 };
+    match rx.stash {
+        Option::Some(old) => {
+            if !retire(in dst, inout tx, old) {
+                res.deferred = pending(in mb);
+                return res;
+            }
+            rx.stash = Option::None;
+        },
+        Option::None => {},
+    }
+    let queued = pending(in mb);
+    let room = free_slots(in dst);
+    let mut budget = queued;
+    if room < budget {
+        budget = room;
+    }
+    for _i in 0..budget {
+        match pop(in mb, inout rx) {
+            Option::Some(new) => {
+                let old = current;
+                current = new;
+                if !retire(in dst, inout tx, old) {
+                    rx.stash = Option::Some(old);
+                    res.swapped = wrapping_add(res.swapped, 1);
+                    res.deferred = pending(in mb);
+                    return res;
+                }
+                res.swapped = wrapping_add(res.swapped, 1);
+            },
+            Option::None => {
+                break;
+            },
+        }
+    }
+    res.deferred = pending(in mb);
+    res
+}

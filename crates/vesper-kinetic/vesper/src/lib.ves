@@ -31,6 +31,7 @@ use self::fastmath::{
     sin as f_sin,
 };
 use self::gjk::separation as g_separation;
+use self::hash::hash_world as k_hash_world;
 use self::lbvh::{build as l_build, pairs as l_pairs};
 use self::manifold::pair_manifold as m_pair_manifold;
 use self::morton::{
@@ -42,6 +43,9 @@ use self::morton::{
     spread as m_spread,
     spread21 as m_spread21,
 };
+use self::rigid_diff::gradients as rd_gradients;
+use self::rigid_val::simulate as rd_simulate;
+use self::rollback::{ConfirmOutcome, RewindOutcome, RollbackTicket, SnapshotRing};
 use self::sap::{
     build as s_build,
     pair_total as s_pair_total,
@@ -51,6 +55,7 @@ use self::sap::{
 use self::sleep::{update_sleep_pass as s_update_sleep_pass, wake_island_pass as s_wake_island_pass};
 use self::soft::substeps as s_substeps;
 use self::solve::solve as r_solve;
+use self::tile::{TiledBodies, from_records as k_tiles_from_records};
 use self::world::substeps as w_substeps;
 
 // ---------------------------------------------------------------------------
@@ -1557,4 +1562,132 @@ pub fn world_joint_check(
         return 3;
     }
     0
+}
+
+// ---------------------------------------------------------------------------
+// rigid_diff.rs: the contact-gradient model over flat scene columns (see
+// module rigid_diff); `st` gets the status words.
+
+pub fn rigid_diff_simulate(
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    inout r#out: Slice[f64],
+    inout st: Slice[u64],
+) -> u64 {
+    rd_simulate(in sf, in su, inout r#out, inout st)
+}
+
+pub fn rigid_diff_gradients(
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    in seeds: Slice[f64],
+    inout r#out: Slice[f64],
+    inout st: Slice[u64],
+) -> u64 {
+    rd_gradients(in sf, in su, in seeds, inout r#out, inout st)
+}
+
+// ---------------------------------------------------------------------------
+// tile.rs `TiledBodies`, snapshot.rs `hash_world` and rollback.rs
+// `SnapshotRing`, as Vesper types (tile.ves, hash.ves, rollback.ves). The
+// Rust types stay until the world moves; src/k2.rs compares the two.
+
+// Typed rollback failures (src/rollback.rs `RollbackError`).
+pub copy enum RollbackError {
+    RingFull,
+    ForeignTicket,
+    WorldShape {
+        expected: usize,
+        found: usize,
+    },
+    ForeignWorld,
+    InvalidCapacity(usize),
+}
+
+pub fn tiled_bodies_from_records(in records: Slice[u32]) -> Option[TiledBodies] {
+    k_tiles_from_records(in records)
+}
+
+pub fn tiled_bodies_len(in t: TiledBodies) -> u64 {
+    t.len()
+}
+
+pub fn tiled_bodies_tile_count(in t: TiledBodies) -> u64 {
+    t.tile_count()
+}
+
+pub fn tiled_bodies_field(in t: TiledBodies, index: u64, field: u64) -> Option[u32] {
+    t.field(index, field)
+}
+
+pub fn tiled_bodies_set_field(inout t: TiledBodies, index: u64, field: u64, value: u32) -> bool {
+    t.set_field(index, field, value)
+}
+
+pub fn tiled_bodies_read_record(in t: TiledBodies, index: u64, inout dst: Slice[u32]) -> bool {
+    t.read_record(index, inout dst)
+}
+
+pub fn tiled_bodies_tile_words(in t: TiledBodies) -> ChunkSeq[u32] {
+    t.tile_words()
+}
+
+pub fn tiled_bodies_hash(in t: TiledBodies, tick: u64, inout dst: Slice[u8]) -> bool {
+    k_hash_world(tick, in t, inout dst)
+}
+
+pub fn snapshot_ring_new(
+    id: u64,
+    world_id: u64,
+    in bodies: TiledBodies,
+    capacity: u64,
+) -> SnapshotRing eff [Fail[RollbackError]] {
+    self::rollback::ring_new(id, world_id, in bodies, capacity)
+}
+
+pub fn snapshot_ring_capture(
+    inout r: SnapshotRing,
+    world_id: u64,
+    in bodies: TiledBodies,
+    tick: u64,
+) -> RollbackTicket eff [Fail[RollbackError]] {
+    r.capture(world_id, in bodies, tick)
+}
+
+pub fn snapshot_ring_confirm(inout r: SnapshotRing, sink ticket: RollbackTicket) -> ConfirmOutcome {
+    r.confirm(sink ticket)
+}
+
+pub fn snapshot_ring_rewind(
+    inout r: SnapshotRing,
+    sink ticket: RollbackTicket,
+    world_id: u64,
+    inout bodies: TiledBodies,
+    inout tick: u64,
+) -> RewindOutcome {
+    r.rewind(sink ticket, world_id, inout bodies, inout tick)
+}
+
+pub fn snapshot_ring_occupied(in r: SnapshotRing) -> u64 {
+    r.occupied()
+}
+
+pub fn snapshot_ring_capacity(in r: SnapshotRing) -> u64 {
+    r.capacity()
+}
+
+pub fn rollback_ticket_saved_tick(in t: RollbackTicket) -> u64 {
+    t.saved_tick()
+}
+
+pub fn rollback_ticket_ring_slot(in t: RollbackTicket) -> u64 {
+    t.ring_slot()
+}
+
+pub fn confirm_outcome_into_ticket(sink o: ConfirmOutcome) -> Option[RollbackTicket] {
+    o.into_ticket()
+}
+
+pub fn rewind_outcome_into_ticket(sink o: RewindOutcome) -> Option[RollbackTicket] {
+    o.into_ticket()
 }

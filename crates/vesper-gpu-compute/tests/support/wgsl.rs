@@ -1,8 +1,8 @@
-//! The WGSL front end the committed SPIR-V is generated with: naga parses and
+//! The independent WGSL oracle for the reference SPIR-V. Naga parses and
 //! validates the WGSL, emits SPIR-V 1.3 with every buffer and array access
 //! bounds-checked (`Restrict`), and the workgroup-layout pass runs on the
 //! result. Tests use it to check (and with `VESPER_SPIRV_BLESS=1` rewrite)
-//! the `.spv` files the crate embeds; the crate itself never compiles WGSL.
+//! only the naga `.spv` files. The crate itself never compiles WGSL.
 #![allow(dead_code)]
 use naga::back::spv;
 use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};

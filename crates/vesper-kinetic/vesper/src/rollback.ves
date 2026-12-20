@@ -1,0 +1,233 @@
+// @vesper/kinetic::rollback: the rollback snapshot ring with linear tickets
+// (src/rollback.rs `SnapshotRing`, §36.2 `KineticRollback`).
+//
+// `capture` copies the tile words of a world into a slot reserved at
+// construction and returns a `RollbackTicket`. The ticket is `linear`, so the
+// compiler requires every path to give it back through `confirm` (retire
+// committed history) or `rewind` (restore it): there is no leaked-ticket
+// counter. A refused consuming call hands the ticket back in its result.
+//
+// A world is named by an id the caller assigns (`world_id`), as is the ring
+// (`id`); a ticket carries the id of its ring.
+
+use self::RollbackError;
+use self::tile::TiledBodies;
+
+pub const RING_MAX_SLOTS: u64 = 65536;
+const NO_SLOT: u64 = 0xffffffffffffffff;
+
+// Proof of a captured checkpoint (`linear struct RollbackCheckpoint`).
+pub linear struct RollbackTicket {
+    saved_tick: u64,
+    ring_slot: u64,
+    ring_id: u64,
+}
+
+// The result of `confirm`: the retired tick, or the refused ticket.
+pub linear enum ConfirmOutcome {
+    Retired(u64),
+    Refused(RollbackTicket, RollbackError),
+}
+
+// The result of `rewind`: the restored tick, or the refused ticket.
+pub linear enum RewindOutcome {
+    Restored(u64),
+    Refused(RollbackTicket, RollbackError),
+}
+
+// Preallocated ring of world snapshots.
+pub struct SnapshotRing {
+    id: u64,
+    world_id: u64,
+    body_count: u64,
+    slot_words: u64,
+    words: ChunkSeq[u32],
+    ticks: ChunkSeq[u64],
+    occupied: ChunkSeq[u8],
+    next: u64,
+}
+
+fn raise_rollback(e: RollbackError) eff [Fail[RollbackError]] {
+    Fail::raise(e);
+}
+
+// A ring of `capacity` snapshots of the world `world_id` whose bodies are
+// `bodies`; it only captures and restores that world.
+pub fn ring_new(id: u64, world_id: u64, in bodies: TiledBodies, capacity: u64) -> SnapshotRing
+    eff [Fail[RollbackError]] {
+    if capacity == 0 || capacity > RING_MAX_SLOTS {
+        raise_rollback(RollbackError::InvalidCapacity(wrapping_usize(capacity)));
+    }
+    let slot_words = bodies.word_count();
+    let total = slot_words *% capacity;
+    let mut words: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](total);
+    words.resize(total, 0);
+    let mut ticks: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](capacity);
+    ticks.resize(capacity, 0);
+    let mut occupied: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](capacity);
+    occupied.resize(capacity, 0);
+    SnapshotRing {
+        id,
+        world_id,
+        body_count: bodies.len(),
+        slot_words,
+        words,
+        ticks,
+        occupied,
+        next: 0,
+    }
+}
+
+// The first free slot from `next` around the ring, `NO_SLOT` when full.
+fn find_free(in occupied: Slice[u8], next: u64) -> u64 {
+    let n = occupied.len();
+    if n == 0 {
+        return NO_SLOT;
+    }
+    let start = if next >= n { 0 } else { next };
+    for s in start..n {
+        if occupied.try_get(s).unwrap_or(1) == 0 {
+            return s;
+        }
+    }
+    for s in 0..start {
+        if occupied.try_get(s).unwrap_or(1) == 0 {
+            return s;
+        }
+    }
+    NO_SLOT
+}
+
+impl SnapshotRing {
+    // Slots currently holding a checkpoint.
+    pub fn occupied(in self) -> u64 {
+        let mut count: u64 = 0;
+        for i in 0..self.occupied.len() {
+            if self.occupied.try_get(i).unwrap_or(0) != 0 {
+                count = count +% 1;
+            }
+        }
+        count
+    }
+
+    // Total slots.
+    pub fn capacity(in self) -> u64 {
+        self.occupied.len()
+    }
+
+    // The error `check_world` finds, `None` when `bodies` of world
+    // `world_id` is the world this ring snapshots.
+    fn world_error(in self, world_id: u64, in bodies: TiledBodies) -> Option[RollbackError] {
+        if world_id != self.world_id {
+            return Option::Some(RollbackError::ForeignWorld);
+        }
+        if bodies.len() != self.body_count {
+            return Option::Some(RollbackError::WorldShape {
+                expected: wrapping_usize(self.body_count),
+                found: wrapping_usize(bodies.len()),
+            });
+        }
+        Option::None
+    }
+
+    // Copies the world into a free slot (`capture_checkpoint`).
+    pub fn capture(inout self, world_id: u64, in bodies: TiledBodies, tick: u64) -> RollbackTicket
+        eff [Fail[RollbackError]] {
+        match self.world_error(world_id, in bodies) {
+            Option::Some(e) => raise_rollback(e),
+            Option::None => (),
+        }
+        let slot = find_free(in self.occupied.as_slice(), self.next);
+        if slot == NO_SLOT {
+            raise_rollback(RollbackError::RingFull);
+        }
+        let base = slot *% self.slot_words;
+        for i in 0..self.slot_words {
+            self.words.try_set(base +% i, bodies.word(i));
+        }
+        self.ticks.try_set(slot, tick);
+        self.occupied.try_set(slot, 1);
+        let n = self.occupied.len();
+        self.next = if slot +% 1 >= n { 0 } else { slot +% 1 };
+        RollbackTicket { saved_tick: tick, ring_slot: slot, ring_id: self.id }
+    }
+
+    // Retires a committed checkpoint and frees its slot (`confirm_and_retire`).
+    pub fn confirm(inout self, sink ticket: RollbackTicket) -> ConfirmOutcome {
+        let RollbackTicket { saved_tick, ring_slot, ring_id } = ticket;
+        if ring_id != self.id {
+            return ConfirmOutcome::Refused(
+                RollbackTicket { saved_tick, ring_slot, ring_id },
+                RollbackError::ForeignTicket,
+            );
+        }
+        self.occupied.try_set(ring_slot, 0);
+        ConfirmOutcome::Retired(self.ticks.try_get(ring_slot).unwrap_or(0))
+    }
+
+    // Restores the world to the checkpoint and frees the slot.
+    pub fn rewind(
+        inout self,
+        sink ticket: RollbackTicket,
+        world_id: u64,
+        inout bodies: TiledBodies,
+        inout tick: u64,
+    ) -> RewindOutcome {
+        let RollbackTicket { saved_tick, ring_slot, ring_id } = ticket;
+        if ring_id != self.id {
+            return RewindOutcome::Refused(
+                RollbackTicket { saved_tick, ring_slot, ring_id },
+                RollbackError::ForeignTicket,
+            );
+        }
+        match self.world_error(world_id, in bodies) {
+            Option::Some(e) => {
+                return RewindOutcome::Refused(
+                    RollbackTicket { saved_tick, ring_slot, ring_id },
+                    e,
+                );
+            },
+            Option::None => (),
+        }
+        let base = ring_slot *% self.slot_words;
+        for i in 0..self.slot_words {
+            let _ = bodies.set_word(i, self.words.try_get(base +% i).unwrap_or(0));
+        }
+        let restored = self.ticks.try_get(ring_slot).unwrap_or(0);
+        tick = restored;
+        self.occupied.try_set(ring_slot, 0);
+        RewindOutcome::Restored(restored)
+    }
+}
+
+impl RollbackTicket {
+    // Tick the checkpoint holds.
+    pub fn saved_tick(in self) -> u64 {
+        self.saved_tick
+    }
+
+    // Ring slot it pins.
+    pub fn ring_slot(in self) -> u64 {
+        self.ring_slot
+    }
+}
+
+impl ConfirmOutcome {
+    // The refused ticket, `None` when the checkpoint was retired.
+    pub fn into_ticket(sink self) -> Option[RollbackTicket] {
+        match self {
+            ConfirmOutcome::Retired(_) => Option::None,
+            ConfirmOutcome::Refused(ticket, _) => Option::Some(ticket),
+        }
+    }
+}
+
+impl RewindOutcome {
+    // The refused ticket, `None` when the world was restored.
+    pub fn into_ticket(sink self) -> Option[RollbackTicket] {
+        match self {
+            RewindOutcome::Restored(_) => Option::None,
+            RewindOutcome::Refused(ticket, _) => Option::Some(ticket),
+        }
+    }
+}

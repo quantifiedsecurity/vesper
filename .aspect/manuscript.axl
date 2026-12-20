@@ -9,7 +9,7 @@ load("./lib/lean-signatures.axl", "lean_headers")
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 load("./logos-sweep.axl", "ARENA_CLIF_REPORT", "ARENA_CLIF_SYNTAX", "ARENA_PROOF", "FISSION_DRIVER", "FISSION_SOURCE", "FISSION_VIEWS", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "DYNAMIC_DRIVER", "arena_exports", "dynamic_arena_exports", "fission_exports", "state_exports")
 load("./model-audit.axl", "audit_artifacts")
-load("./lib/lexer-loop.axl", "LOOP_INPUTS", "LOOP_REPORTS", "lexer_loop")
+load("./lib/lexer-loop.axl", "LEXER_BYTE_TABLE", "LOOP_INPUTS", "LOOP_REPORTS", "lexer_loop")
 load("./lib/string-view.axl", "SLICE_SOURCES", "string_view", "test_string_view")
 
 _PARTS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
@@ -338,6 +338,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/LookupCongruence.lean",
         "packages/vesper-egraph/proofs/LookupRecursive.lean",
         "packages/vesper-egraph/proofs/LookupExprDispatch.lean",
+        "packages/vesper-egraph/proofs/LookupMutual.lean",
     ],
     _INFIX_PROOFS: [
         "packages/vesper-egraph/proofs/LookupDepth.lean",
@@ -380,6 +381,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaRehash.lean",
         "packages/vesper-egraph/proofs/ArenaTemporaries.lean",
         "packages/vesper-egraph/proofs/ArenaResolver.lean",
+        "packages/vesper-egraph/proofs/ArenaRemote.lean",
         "packages/vesper-egraph/proofs/ArenaPlanned.lean",
         "packages/vesper-egraph/proofs/ArenaPacket.lean",
         "packages/vesper-egraph/proofs/ArenaProducer.lean",
@@ -392,6 +394,8 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaConstructors.lean",
         "packages/vesper-egraph/proofs/ArenaGraphBlocks.lean",
         "packages/vesper-egraph/proofs/ArenaGraphHomes.lean",
+        "packages/vesper-egraph/proofs/ArenaGraphBindings.lean",
+        "packages/vesper-egraph/proofs/ArenaGraphSpill.lean",
     ],
     _SESSION_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaSession.lean",
@@ -582,8 +586,8 @@ _PLACE_TAGS = ["X_BINARY", "X_FIELD", "X_INDEX", "X_LITERAL", "X_NAME"]
 
 def _cut_input(ctx, root, artifacts, source):
     body = ctx.std.fs.read_to_string(root + "/" + source)
-    imports = "use @vesper/place-ir::codes::Lit;\n"
-    imports += "use @vesper/place-ir-lower::ast::{Ex, " + ", ".join(_PLACE_TAGS) + "};\n"
+    imports = "use @vesper/place-ir-lower::ast::{Ex, " + ", ".join(_PLACE_TAGS) + "};\n"
+    imports += "use @vesper/place-ir::codes::Lit;\n"
     _require(body.startswith(imports), "Unexpected loan path dependencies")
     codes = ctx.std.fs.read_to_string(root + "/" + _PLACE_CODES)
     marker = "pub enum Lit: _ {\n"
@@ -648,8 +652,8 @@ def _modal_input(ctx, root, artifacts, source):
     # The standalone extractor needs a single source file. Only remove
     # the import lines whose definitions we actually supply.
     getters = ctx.std.fs.read_to_string(root + "/" + _MODAL_ROWS)
-    imports = "use @vesper/ast::{" + ", ".join(_MODAL_TYPES) + "};\n"
-    imports += "use self::modal_transfer::{ModalBits, ITEM_FUNCTION, first_match};\nuse self::modal_state::{Value, Local};\n"
+    imports = "use @vesper/ast::{" + ", ".join(sorted(_MODAL_TYPES)) + "};\n"
+    imports += "use self::modal_state::{Local, Value};\nuse self::modal_transfer::{ITEM_FUNCTION, ModalBits, first_match};\n"
     _require(getters.startswith(imports), "Unexpected modal row dependencies")
     parts = _ast_records(ctx, root, _MODAL_TYPES)
     parts.extend(_copy_records(ctx, root, _MODAL_STATE, ["Value", "Local"]))
@@ -1840,6 +1844,7 @@ def _local_code(ctx, root):
     parts = [
         _checker_piece(enc, "pub const OP_LOCAL_GET:", "pub const OP_LOCAL_TEE:"),
         _checker_piece(enc, "pub const OP_I64_EXTEND_I32_U:", "pub const OP_I64_REINTERPRET_F64:"),
+        _checker_piece(enc, "pub const BUILDER_VIEW_LEN_SHIFT:", "pub const BUILDER_VIEW_ADDR_MASK:"),
         _checker_piece(enc, "const ULEB_SINGLE_MAX:", "const SLEB_SINGLE_MIN:"),
         _checker_piece(enc, "pub fn uleb(", "// `x` as signed LEB128"),
         _checker_piece(enc, "pub struct Code {", "pub fn code_new("),
@@ -1917,6 +1922,7 @@ def _checker_input(ctx, root, artifacts):
     lower = ctx.std.fs.read_to_string(root + "/" + _CHECK_LOWER_INPUT)
     parts = [
         _checker_piece(table, "pub enum TyKind: _ {", "// `Mode`"),
+        _cursor_function(util, "pub struct WorkVectors {"),
         _checker_piece(table, "pub copy struct TypeNode {", "pub fn zero_slots("),
     ]
     parts.extend(_copy_records(ctx, root, _CHECK_DATA + "world.ves", ["SpanRow"]))
@@ -2099,10 +2105,13 @@ _STRING_TOTAL = [
 
 # Str parameters inject the whole string prelude. Its char_count and
 # from_utf8 loops are checked for the precise companion inventory too.
+_FROM_UTF8_BLOCK_COUNT = 56
+_FROM_UTF8_SKIPPED_BLOCKS = [16, 38, 45]
+_FROM_UTF8_LOOP_BLOCKS = [i for i in range(_FROM_UTF8_BLOCK_COUNT) if i not in _FROM_UTF8_SKIPPED_BLOCKS]
 _STRING_OMITTED = _STRING_LOOPS + [
     "$block_" + name + "_" + str(i)
     for name, blocks in [(_STRING_COUNT, range(11)), (_OWNED_COUNT, [0]),
-                         (_FROM_UTF8, [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 14, 15, 16])]
+                         (_FROM_UTF8, _FROM_UTF8_LOOP_BLOCKS)]
     for i in blocks
 ]
 
@@ -2111,23 +2120,17 @@ _STRING_OMITTED = _STRING_LOOPS + [
 # each block, in dependency order after opening those continuations.
 # All argument lists, tests, updates and return expressions are emitted.
 _LOOKUP_REGIONS = [
-    ("H10", "H10", [
-        ("H11", ""),
-        ("H12", "H11"),
-        ("H16", "H10"),
-        ("H17", "H16"),
-        ("H18", "H16"),
-        ("H14", "H17 H18"),
-        ("H13", "H14"),
-        ("H10", "H12 H13"),
+    ("H7", "H7", [
+        ("H8", ""),
+        ("H9", "H8"),
+        ("H11", "H7"),
+        ("H10", "H11"),
+        ("H7", "H9 H10"),
     ]),
-    ("H1", "H1 H10", [
-        ("H2", "H10"),
+    ("H1", "H1 H7", [
+        ("H2", "H7"),
         ("H3", "H2"),
-        ("H7", "H1"),
-        ("H8", "H7"),
-        ("H9", "H7"),
-        ("H5", "H8 H9"),
+        ("H5", "H1"),
         ("H4", "H5"),
         ("H1", "H3 H4"),
     ]),
@@ -2135,36 +2138,30 @@ _LOOKUP_REGIONS = [
         ("H0", "H1"),
         ("H", "H0"),
     ]),
-    ("S20", "S20", [
+    ("S14", "S14", [
         ("S3", ""),
-        ("S21", "S3"),
-        ("S22", "S21"),
-        ("S32", "S21"),
-        ("S34", "S20"),
-        ("S33", "S34"),
-        ("S29", "S32 S33"),
-        ("S30", "S29"),
-        ("S31", "S29"),
-        ("S26", "S30 S31"),
-        ("S27", "S26"),
-        ("S28", "S26"),
-        ("S24", "S27 S28"),
-        ("S23", "S24"),
-        ("S20", "S22 S23"),
-    ]),
-    ("S4", "S4 S20", [
-        ("S5", "S20"),
-        ("S6", "S5"),
-        ("S16", "S5"),
-        ("S18", "S4"),
+        ("S15", "S3"),
+        ("S16", "S15"),
+        ("S26", "S15"),
+        ("S28", "S14"),
+        ("S27", "S28"),
+        ("S23", "S26 S27"),
+        ("S24", "S23"),
+        ("S25", "S23"),
+        ("S20", "S24 S25"),
+        ("S21", "S20"),
+        ("S22", "S20"),
+        ("S18", "S21 S22"),
         ("S17", "S18"),
-        ("S13", "S16 S17"),
-        ("S14", "S13"),
-        ("S15", "S13"),
-        ("S10", "S14 S15"),
-        ("S11", "S10"),
-        ("S12", "S10"),
-        ("S8", "S11 S12"),
+        ("S14", "S16 S17"),
+    ]),
+    ("S4", "S4 S14", [
+        ("S5", "S14"),
+        ("S6", "S5"),
+        ("S10", "S5"),
+        ("S12", "S4"),
+        ("S11", "S12"),
+        ("S8", "S10 S11"),
         ("S7", "S8"),
         ("S4", "S6 S7"),
     ]),
@@ -2177,22 +2174,19 @@ _LOOKUP_REGIONS = [
     ]),
     ("P1", "P1 S", [
         ("P2", ""),
-        ("P6", "P2"),
-        ("P16", "P2"),
-        ("P18", "P1"),
-        ("P17", "P18"),
-        ("P15", "P16 P17"),
-        ("P13", "S P15"),
+        ("P3", "P2"),
+        ("P13", "P2"),
+        ("P15", "P1"),
         ("P14", "P15"),
-        ("P10", "P13 P14"),
-        ("P11", "P10"),
-        ("P12", "P10"),
-        ("P8", "P11 P12"),
-        ("P7", "P8"),
-        ("P3", "P6 P7"),
-        ("P4", "P3"),
-        ("P5", "P3"),
-        ("P1", "P4 P5"),
+        ("P12", "P13 P14"),
+        ("P10", "S P12"),
+        ("P11", "P12"),
+        ("P7", "P10 P11"),
+        ("P8", "P7"),
+        ("P9", "P7"),
+        ("P5", "P8 P9"),
+        ("P4", "P5"),
+        ("P1", "P3 P4"),
     ]),
     ("P", "P1", [
         ("P0", "P1"),
@@ -2221,23 +2215,17 @@ _LOOKUP_REGIONS = [
 ]
 
 _INSERT_REGIONS = [
-    ("G10", "G1 G10", [
-        ("G11", "G1"),
-        ("G15", "G11"),
-        ("G17", "G10"),
-        ("G16", "G17"),
-        ("G12", "G15 G16"),
-        ("G13", "G12"),
-        ("G14", "G12"),
-        ("G10", "G13 G14"),
+    ("G7", "G1 G7", [
+        ("G8", "G1"),
+        ("G9", "G8"),
+        ("G11", "G7"),
+        ("G10", "G11"),
+        ("G7", "G9 G10"),
     ]),
-    ("G1", "G10", [
+    ("G1", "G7", [
         ("G2", ""),
         ("G3", "G2"),
-        ("G7", "G10"),
-        ("G8", "G7"),
-        ("G9", "G7"),
-        ("G5", "G8 G9"),
+        ("G5", "G7"),
         ("G4", "G5"),
         ("G1", "G3 G4"),
     ]),
@@ -2250,16 +2238,13 @@ _INSERT_REGIONS = [
         ("K", "K0"),
     ]),
     ("J", "K P G", [
-        ("J6", ""),
-        ("J4", "J6"),
-        ("J9", "J6"),
-        ("J7", "G J9"),
-        ("J8", "J9"),
-        ("J5", "J7 J8"),
-        ("J1", "J4 J5"),
-        ("J2", "J1"),
-        ("J3", "J1"),
-        ("J0", "K P J2 J3"),
+        ("J3", ""),
+        ("J1", "J3"),
+        ("J6", "J3"),
+        ("J4", "G J6"),
+        ("J5", "J6"),
+        ("J2", "J4 J5"),
+        ("J0", "K P J1 J2"),
         ("J", "J0"),
     ]),
     ("C1", "C1", [
@@ -2314,15 +2299,15 @@ _TOKEN_OPTION = "packages/vesper-preludes/preludes/option.ves"
 _TOKEN_REG = "register_text"
 _TOKEN_INPUT = "token_name"
 _TOKEN_SOURCES = [_TOKEN_BASE + source + ".ves" for source in ["lib", "util", "kinds", "lex"]]
-_TOKEN_TOTAL = [
+_OPTION_TOTAL = ["Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or"]
+_TOKEN_TOTAL = _OPTION_TOTAL + [
     "tokens_new", "tokens_unclassified",
-    "Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or",
     _TOKEN_INPUT, "inc", "w32", "u32_at", "narrow", "w", "k_le", "k_wrap_add", "k_wrap_add_eq",
     "k_eof", "push_token", "token_start", "token_count", "token_kind", "token_end", "token_sym", "token_word",
     "add", "field", "byte_info", "byte_of", "named_kind", "punct", "punctuation",
     "k_cast_widen", "k_sat_add", "k_sat_sub", "k_sat_mul", "k_shl_eq", "k_shr_eq",
     "k_wrap_mul", "k_wrap_mul_eq", "k_wrap_shl", "k_wrap_shr", "k_wrap_sub", "k_wrap_sub_eq",
-    "const$ASCII_EQUALS", "const$BYTE_INFO", "const$NAMED_KIND_BITS",
+    "const$ASCII_EQUALS", "const$" + LEXER_BYTE_TABLE, "const$NAMED_KIND_BITS",
     "const$PUNCTUATION_CLASS", "const$THIRD_BYTE", "const$THREE_BYTE_PUNCT", "const$TILDE_BYTE_INFO",
     "const$TWO_BYTE_PUNCT", "const$SCAN_WORD_BYTES", "byte", "shl",
     "const$ASCII_APOSTROPHE", "const$ASCII_QUESTION", "const$ASCII_BANG", "const$ASCII_HASH",
@@ -2470,10 +2455,12 @@ def _expr_dispatch_parts(parse, words, kinds):
     return parts
 
 _PARSER_INFIX = "parse_binary_inner"
+_NEGATED_WIDE = "negated_int_exceeds_i128"
+_NEGATED_WIDE_CALL = _NEGATED_WIDE + "(in p, idx(in p, 0))"
 _INFIX_X = ["x_int", "x_unary", "x_binary", "x_assign", "x_match", "x_checked_index", "hmax", "at"]
 _INFIX_TOTAL = _INFIX_X + [
     "parse_ex", "parse_tend", "last_end", "surface_operator", "is_cast_target_word",
-    "invoke_err", "invoke_consume_sugar_operator",
+    "invoke_err", "invoke_consume_sugar_operator", "invoke_" + _NEGATED_WIDE, "const$NO_TEXT",
     "const$PARSE_CAST_PRECEDENCE", "const$PARSE_OPTION_PRECEDENCE",
 ]
 
@@ -2527,7 +2514,10 @@ def _infix_parts(parse, words, diag):
     parts.append(_arena_bind(surface, "sugar_operator_at(", "invoke_sugar_operator_at(in sugar_operator_at, "))
     body = _cursor_function(parse, "fn binary_inner(")
     args = [sugar.binding]
-    for name in [_WRAP_PLACE_ENTRY, "consume_sugar_operator", "err"]:
+    parts.append(_checker_piece(parse, "const NO_TEXT:", ""))
+    _require(body.count(_NEGATED_WIDE_CALL) == 1, "Changed negation range reader")
+    body = _arena_bind(body, "tend(in p, idx(in p, 0))", "parse_tend(in p, idx(in p, 0))")
+    for name in [_WRAP_PLACE_ENTRY, "consume_sugar_operator", "err", _NEGATED_WIDE]:
         reader = _function_import(parse, name)
         args.append(reader.binding)
         if name != _WRAP_PLACE_ENTRY:
@@ -2576,9 +2566,9 @@ def _parser_error_parts(parse, message):
     for call in ["2, p.max_diag", "inout p, s, e", "parse_err_open(inout p"]:
         source = _arena_bind(source, call + ")", call + actual)
     # Avoid shadowing the monad parameter of the generated fuel definition.
-    source = _arena_bind(source, "in m: String)", "in message: String)")
+    source = _arena_bind(source, "in m: Str)", "in message: Str)")
     source = _arena_bind(source, "in m.as_bytes()", "in message.as_bytes()")
-    for formal in ["end: u64", "parse_err_open(inout p: P", "in message: String"]:
+    for formal in ["end: u64", "parse_err_open(inout p: P", "in message: Str"]:
         source = _arena_bind(source, formal + ")", formal + ", " + message.binding + ")")
     return source
 
@@ -2635,66 +2625,74 @@ _INFIX_REGIONS = [
         ("z0", "z1 z2"), ("z", "z0"),
     ]),
     ("z9", "z10 z11", [("z9", "z10 z11")]),
-    ("z10", "U y z12", [
-        ("z21", "z12"), ("z24", "z21"), ("z22", "z24"), ("z23", "z24"),
-        ("z19", "z22 z23"), ("z20", "z21"), ("z18", "z19 z20"), ("z16", "z18"),
-        ("z17", "z18"), ("z15", "z16 z17"), ("z13", "z15"), ("z14", "z15"),
-        ("z10", "U y z13 z14"),
+    ("z24", "z12", [
+        ("z33", "z12"), ("z36", "z33"), ("z34", "z36"), ("z35", "z36"),
+        ("z31", "z34 z35"), ("z32", "z33"), ("z30", "z31 z32"), ("z28", "z30"),
+        ("z29", "z30"), ("z27", "z28 z29"), ("z25", "z27"), ("z26", "z27"),
+        ("z24", "z25 z26"),
+    ]),
+    ("z18", "y z24", [
+        ("z22", "z24"), ("z23", "z24"), ("z21", "z22 z23"), ("z19", "z21"),
+        ("z20", "z21"), ("z18", "y z19 z20"),
+    ]),
+    ("z10", "U z18", [
+        ("z16", "z18"), ("z17", "z18"),
+        ("z15", "z16 z17"), ("z13", "z15"), ("z14", "z15"), ("z10", "U z13 z14"),
     ]),
     ("z11", "m z12", [("z11", "m z12")]),
-    ("z12", "z25", [("z12", "z25")]),
-    ("z25", "z29", [("z27", "z29"), ("z28", "z29"), ("z25", "z27 z28")]),
-    ("z29", "z38", [
-        ("z36", "z38"), ("z37", "z38"), ("z35", "z36 z37"), ("z33", "z35"),
-        ("z34", "z35"), ("z32", "z33 z34"), ("z30", "z32"), ("z31", "z32"),
-        ("z29", "z30 z31"),
+    ("z12", "z37", [("z12", "z37")]),
+    ("z37", "z41", [("z39", "z41"), ("z40", "z41"), ("z37", "z39 z40")]),
+    ("z41", "z50", [
+        ("z48", "z50"), ("z49", "z50"), ("z47", "z48 z49"), ("z45", "z47"),
+        ("z46", "z47"), ("z44", "z45 z46"), ("z42", "z44"), ("z43", "z44"),
+        ("z41", "z42 z43"),
     ]),
-    ("z38", "z41", [
-        ("z39", "z41"), ("z44", "z41"), ("z42", "z44"), ("z47", "z44"),
-        ("z45", "z47"), ("z46", "z47"), ("z43", "z45 z46"), ("z40", "z42 z43"),
-        ("z38", "z39 z40"),
+    ("z50", "z53", [
+        ("z51", "z53"), ("z56", "z53"), ("z54", "z56"), ("z59", "z56"),
+        ("z57", "z59"), ("z58", "z59"), ("z55", "z57 z58"), ("z52", "z54 z55"),
+        ("z50", "z51 z52"),
     ]),
-    ("z41", "z50", [("z48", "z50"), ("z49", "z50"), ("z41", "z48 z49")]),
-    ("z50", "z26 z53", [("z51", "z26"), ("z52", "z53"), ("z50", "z51 z52")]),
-    ("z26", "", [("z26", "")]),
-    ("z53", "j z26 z57", [("z55", "j z26"), ("z56", "z57"), ("z53", "z55 z56")]),
-    ("z57", "n z26 z61", [("z59", "z26"), ("z60", "z61"), ("z57", "n z59 z60")]),
-    ("z61", "z63 z65", [("z64", "z65"), ("z61", "z63 z64")]),
-    ("z63", "U p z25", [
-        ("z68", "p z25"), ("z66", "U z68"), ("z74", "z68"), ("z72", "U z74"),
-        ("z73", "z74"), ("z71", "z72 z73"), ("z69", "z71"), ("z70", "z71"),
-        ("z67", "z69 z70"), ("z63", "U z66 z67"),
+    ("z53", "z62", [("z60", "z62"), ("z61", "z62"), ("z53", "z60 z61")]),
+    ("z62", "z38 z65", [("z63", "z38"), ("z64", "z65"), ("z62", "z63 z64")]),
+    ("z38", "", [("z38", "")]),
+    ("z65", "j z38 z69", [("z67", "j z38"), ("z68", "z69"), ("z65", "z67 z68")]),
+    ("z69", "n z38 z73", [("z71", "z38"), ("z72", "z73"), ("z69", "n z71 z72")]),
+    ("z73", "z75 z77", [("z76", "z77"), ("z73", "z75 z76")]),
+    ("z75", "U p z37", [
+        ("z80", "p z37"), ("z78", "U z80"), ("z86", "z80"), ("z84", "U z86"),
+        ("z85", "z86"), ("z83", "z84 z85"), ("z81", "z83"), ("z82", "z83"),
+        ("z79", "z81 z82"), ("z75", "U z78 z79"),
     ]),
-    ("z65", "z87", [
-        ("z85", "z87"), ("z86", "z87"), ("z84", "z85 z86"), ("z82", "z84"),
-        ("z83", "z84"), ("z81", "z82 z83"), ("z79", "z81"), ("z80", "z81"),
-        ("z78", "z79 z80"), ("z76", "z78"), ("z77", "z78"), ("z65", "z76 z77"),
+    ("z77", "z99", [
+        ("z97", "z99"), ("z98", "z99"), ("z96", "z97 z98"), ("z94", "z96"),
+        ("z95", "z96"), ("z93", "z94 z95"), ("z91", "z93"), ("z92", "z93"),
+        ("z90", "z91 z92"), ("z88", "z90"), ("z89", "z90"), ("z77", "z88 z89"),
     ]),
-    ("z87", "z90 U", [("z88", "z90"), ("z89", "U z90"), ("z87", "z88 z89")]),
-    ("z90", "z93", [("z91", "z93"), ("z92", "z93"), ("z90", "z91 z92")]),
-    ("z93", "f z96 y k", [
-        ("z94", "f z96"), ("z99", "z96"), ("z97", "y z99"), ("z98", "k z99"),
-        ("z95", "z97 z98"), ("z93", "z94 z95"),
+    ("z99", "z102 U", [("z100", "z102"), ("z101", "U z102"), ("z99", "z100 z101")]),
+    ("z102", "z105", [("z103", "z105"), ("z104", "z105"), ("z102", "z103 z104")]),
+    ("z105", "f z108 y k", [
+        ("z106", "f z108"), ("z111", "z108"), ("z109", "y z111"), ("z110", "k z111"),
+        ("z107", "z109 z110"), ("z105", "z106 z107"),
     ]),
-    ("z96", "z108", [
-        ("z106", "z108"), ("z111", "z108"), ("z109", "z111"), ("z110", "z111"),
-        ("z107", "z109 z110"), ("z105", "z106 z107"), ("z103", "z105"), ("z104", "z105"),
-        ("z102", "z103 z104"), ("z100", "z102"), ("z101", "z102"), ("z96", "z100 z101"),
+    ("z108", "z120", [
+        ("z118", "z120"), ("z123", "z120"), ("z121", "z123"), ("z122", "z123"),
+        ("z119", "z121 z122"), ("z117", "z118 z119"), ("z115", "z117"), ("z116", "z117"),
+        ("z114", "z115 z116"), ("z112", "z114"), ("z113", "z114"), ("z108", "z112 z113"),
     ]),
-    ("z108", "z114", [
-        ("z112", "z114"), ("z117", "z114"), ("z115", "z117"), ("z116", "z117"),
-        ("z113", "z115 z116"), ("z108", "z112 z113"),
+    ("z120", "z126", [
+        ("z124", "z126"), ("z129", "z126"), ("z127", "z129"), ("z128", "z129"),
+        ("z125", "z127 z128"), ("z120", "z124 z125"),
     ]),
-    ("z114", "z126", [
-        ("z124", "z126"), ("z125", "z126"), ("z123", "z124 z125"), ("z121", "z123"),
-        ("z122", "z123"), ("z120", "z121 z122"), ("z118", "z120"), ("z119", "z120"),
-        ("z114", "z118 z119"),
+    ("z126", "z138", [
+        ("z136", "z138"), ("z137", "z138"), ("z135", "z136 z137"), ("z133", "z135"),
+        ("z134", "z135"), ("z132", "z133 z134"), ("z130", "z132"), ("z131", "z132"),
+        ("z126", "z130 z131"),
     ]),
-    ("z126", "r z129", [
-        ("z132", "r z129"), ("z130", "z132"), ("z131", "z132"), ("z127", "z130 z131"),
-        ("z128", "z129"), ("z126", "z127 z128"),
+    ("z138", "r z141", [
+        ("z144", "r z141"), ("z142", "z144"), ("z143", "z144"), ("z139", "z142 z143"),
+        ("z140", "z141"), ("z138", "z139 z140"),
     ]),
-    ("z129", "p z25", [("z129", "p z25")]),
+    ("z141", "p z37", [("z141", "p z37")]),
 ]
 _CURSOR_REGIONS = _WRAP_PLACE_REGIONS + _DIAG_REGIONS + _CALL_REGIONS + _INFIX_REGIONS + [
     ("l3", "", [("l3", "")]),
@@ -2832,6 +2830,8 @@ _BINARY_TOTAL = [
     "k_tilde", "mk", "negatable", "tok_name", "tstart",
 ] + ["invoke_" + name for name in _BINARY_IMPORTS if name != "note_inline_reference"]
 
+_BINARY_L_BORROWS = {"negate": "l.{ast}", "intern_text": "l.{ast.names, text}"}
+
 def _function_import(text, name):
     parts = text.split("fn " + name + "(")
     _require(len(parts) == 2, "Missing imported function " + name)
@@ -2842,6 +2842,15 @@ def _function_import(text, name):
              "Unexpected imported return type " + name)
     ty = []
     actual = []
+    args = args.strip().removesuffix(",")
+    # Borrowed Str is second-class. The infix parser supplies literal messages
+    # to the callback, whose owning String can be borrowed by the real err.
+    if name == "err":
+        args = _arena_bind(args, "in m: Str", "in m: String")
+    # Function values carry the inout mode. Check the concrete field
+    # restriction before forming the import over the whole L parameter.
+    if name in _BINARY_L_BORROWS:
+        args = _arena_bind(args, "inout " + _BINARY_L_BORROWS[name] + ": L", "inout l: L")
     for arg in args.split(","):
         lhs, colon, row = arg.strip().partition(": ")
         mode, space, param = lhs.rpartition(" ")
@@ -2928,7 +2937,7 @@ def _lex_entries(lex, diag):
                 _require(close and tail in ["", " != 0 {"], "Unexpected lexical dispatch " + key)
                 line = start + ", " + actual + close + tail
             lines.append(line)
-        parts.append(signature.rstrip() + ", " + ", ".join(args) + ")" + "\n".join(lines))
+        parts.append(signature.rstrip().removesuffix(",") + ", " + ", ".join(args) + ")" + "\n".join(lines))
     return parts
 
 def _binary_parts(lower, ast, parse, kinds):
@@ -2969,6 +2978,10 @@ def _binary_parts(lower, ast, parse, kinds):
         _require(binary.count(name + "(") == expected, "Unexpected binary references to " + name)
         binary = binary.replace(name + "(", "ast_" + name + "(")
     token = _cursor_function(lower, "fn tok_name(")
+    # The open callback type accepts a whole L. Check the production borrow
+    # before abstracting the call. ReadsSource proves that the instantiated
+    # reader updates only ast.names, which is within this projection.
+    token = _arena_bind(token, "inout l.{ast.names, text, p.t, symmap}: L", "inout l: L")
     make = _cursor_function(lower, "pub fn mk(")
     parts.extend([
         _checker_piece(ast, "pub const EX_NAME:", ""),
@@ -3115,7 +3128,7 @@ _LOWER_NODES = [
     "ConfNode", "ItemNode", "ModelUseNode", "BoundNode", "UseNode", "UseNameNode", "TypeAliasNode", "ConstantDecl",
 ]
 
-def _lower_parts(ast, lower, generators, util, lex):
+def _lower_parts(ast, lower, generators, util, lex, check_util):
     _require(_cursor_function(lower, "pub fn inc(") == _cursor_function(util, "pub fn inc("),
              "AST and lexer increments differ")
     # Preserve the complete lowering state and every field. Only the four
@@ -3127,6 +3140,8 @@ def _lower_parts(ast, lower, generators, util, lex):
         _cursor_function(ast, "pub struct Ast {"),
         _cursor_function(ast, "pub fn expr_at("),
         _cursor_function(generators, "pub copy struct GeneratorSource {"),
+        _cursor_function(check_util, "pub struct WorkVectors {"),
+        _cursor_function(lower, "copy struct PendingConditional {"),
         _checker_piece(lower, "pub copy struct Syms {", "pub fn inc("),
     ])
     source = "\n".join([_cursor_function(lower, marker) for marker in [
@@ -3140,7 +3155,7 @@ def _lower_parts(ast, lower, generators, util, lex):
     parts.append(source)
     return parts
 
-_PARSER_INPUTS = [_TOKEN_BASE + "parse.ves", _TOKEN_BASE + "tree.ves", _TOKEN_BASE + "diag.ves", _TOKEN_BASE + "recover.ves", _TOKEN_BASE + "source_macro.ves", "packages/vesper-ast/src/lib.ves", "packages/vesper-ast/src/generators.ves"]
+_PARSER_INPUTS = [_TOKEN_BASE + "parse.ves", _TOKEN_BASE + "tree.ves", _TOKEN_BASE + "diag.ves", _TOKEN_BASE + "recover.ves", _TOKEN_BASE + "source_macro.ves", "packages/vesper-ast/src/lib.ves", "packages/vesper-ast/src/generators.ves", "packages/vesper-check-data/src/util.ves"]
 
 def _cursor_function(text, name):
     marker = "\n" + name
@@ -3211,12 +3226,12 @@ def _postfix_decision(postfix):
 _DRAIN_CALL = _CURSOR_ENTRIES["d"] + "(inout p);"
 
 def _range_users(recover, macros):
-    _require(recover.count("let span_end = token_end(in t, wrapping_sub(end, 1));") == 1,
+    _require(recover.count("let span_end = token_end(in t, end -% 1);") == 1,
              "Changed recovery sentinel offset")
     _require(recover.count("""editor_reset(inout p, ranged_tokens(in t, start, end, span_end));
             let exact = parse_item(inout p);""") == 1, "Changed editor range or item dispatch")
     for bound in ["last", "header_end"]:
-        tail = "let eof = token_end(in t, wrapping_sub(" + bound + ", 1));"
+        tail = "let eof = token_end(in t, " + bound + " -% 1);"
         reset = "ranged_reset(inout rp, ranged_tokens(in t, first, " + bound + ", eof));"
         _require(macros.count(tail + "\n    " + reset) == 1, "Changed macro range ending at " + bound)
 
@@ -3239,7 +3254,7 @@ def _event_users(parse, lower):
     _require(postfix.count("} else if index_ahead(in l) {") == 1, "Changed index decision")
 
 def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
-    parse, tree, diag, recover, macros, ast, generators = [ctx.std.fs.read_to_string(root + "/" + src) for src in _PARSER_INPUTS]
+    parse, tree, diag, recover, macros, ast, generators, check_util = [ctx.std.fs.read_to_string(root + "/" + src) for src in _PARSER_INPUTS]
     # Index lookup and the operator plan must still be consumed by the
     # production AST parser. The recursive parse surrounding the calls is
     # outside the extracted decision.
@@ -3341,6 +3356,8 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     parts.extend(_depth_parts(front, parse, diag))
     parts.extend(_limit_message_parts(diag, util))
     parts.extend(_infix_parts(parse, words, diag))
+    error, _ = catch(_infix_parts, parse.replace(_NEGATED_WIDE_CALL, _NEGATED_WIDE + "(in p, idx(in p, 1))"), words, diag)
+    _require(error != None, "Accepted shifted negation range reader")
     parts.extend(_expr_dispatch_parts(parse, words, kinds))
     error, _ = catch(_expr_dispatch_parts, parse.replace(_EXPR_FALLBACK, _PARSER_BINARY + "(inout p, 1)"), words, kinds)
     _require(error != None, "Accepted changed expression precedence floor")
@@ -3374,8 +3391,11 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     ]:
         error, _ = catch(_lex_entries, lex.replace(before, after), diag)
         _require(error != None, "Accepted altered lexer binding " + after)
-    parts.extend(_lower_parts(ast, lower, generators, util, lex))
+    parts.extend(_lower_parts(ast, lower, generators, util, lex, check_util))
     parts.extend(_binary_parts(lower, ast, parse, kinds))
+    for name, restriction in _BINARY_L_BORROWS.items():
+        error, _ = catch(_function_import, lower.replace(restriction, "l"), name)
+        _require(error != None, "Accepted altered field borrow in " + name)
     return parts
 
 def _lookup_input(ctx, root, artifacts):
@@ -3392,7 +3412,7 @@ def _lookup_input(ctx, root, artifacts):
         _checker_piece(intern, "pub fn hash_str(", "// Each scalar sequence"),
         "impl Interner {",
         shared.probe,
-        _checker_piece(intern, _LOOKUP_VIEW_DECL, "    // The byte length"),
+        _checker_piece(intern, _LOOKUP_VIEW_DECL, "    // The symbol for the text"),
         "}",
         shared.ids,
         _checker_piece(intern, "impl Symbol {", "pub struct Interner"),
@@ -3429,15 +3449,56 @@ def _lookup_input(ctx, root, artifacts):
     ctx.std.fs.write(artifacts + "/" + source, "\n".join(parts))
     return source
 
+_LOOKUP_ENUMS = [
+    "ByteIndex::Mask", "Event::NodeFinish", "Event::NodeStartBase",
+    "Index::Missing", "NodeKind::Block", "NodeKind::ClockBinder",
+    "NodeKind::ClockIndexedType", "NodeKind::DeclModeSpec", "NodeKind::DottedExpr",
+    "NodeKind::EffectGrade", "NodeKind::EnsuresClause", "NodeKind::Error",
+    "NodeKind::Expr", "NodeKind::GeneratorKeyword", "NodeKind::GenericModeAxis",
+    "NodeKind::GhostArgModifier", "NodeKind::GhostDeclModifier", "NodeKind::GhostExpression",
+    "NodeKind::GhostIndexArgument", "NodeKind::GhostIndexBinder", "NodeKind::GhostLetModifier",
+    "NodeKind::GhostMeasure", "NodeKind::GhostTypeModifier", "NodeKind::Incomplete",
+    "NodeKind::Item", "NodeKind::LintAttribute", "NodeKind::LintBlock",
+    "NodeKind::Module", "NodeKind::ParamIndex", "NodeKind::Pattern",
+    "NodeKind::PatternRefinement", "NodeKind::PipeExpr", "NodeKind::QuotientDecl",
+    "NodeKind::QuotientMethodAttribute", "NodeKind::ScriptCliAttribute", "NodeKind::ScriptCliRange",
+    "NodeKind::StrongUpdate", "NodeKind::SubsetRefinement", "NodeKind::SugarContinuation",
+    "NodeKind::SugarDecl", "NodeKind::SugarExpr", "NodeKind::SugarGroup",
+    "NodeKind::SugarHole", "NodeKind::SugarItem", "NodeKind::SugarOperator",
+    "NodeKind::SugarPat", "NodeKind::SugarPattern", "NodeKind::SugarRule",
+    "NodeKind::SugarStmt", "NodeKind::SugarTemplate", "NodeKind::SurfaceMacroArg",
+    "NodeKind::SurfaceMacroCall", "NodeKind::SurfaceMacroDecl", "NodeKind::TaggedLiteral",
+    "NodeKind::TypeModeSpec", "NodeKind::TypeNode", "NodeKind::WherePredicate",
+    "PrecedenceIndex::Mask", "ScanRoute::Bom", "ScanRoute::Character",
+    "ScanRoute::Coalesce", "ScanRoute::Lower", "ScanRoute::Other",
+    "ScanRoute::Punctuation", "ScanRoute::RequireSome", "ScanRoute::Shebang",
+    "ScanRoute::Whitespace", "TokenSentinel::Missing",
+]
+_CONSTANT_PREFIX = "const$"
+
+def _report_labels(entries, totals, constants):
+    # The reporter sorts by name before appending the classification.
+    # In particular w precedes w32 even though ':' sorts after '3'.
+    expected = {name: "fuel" for name in entries}
+    constants = constants + [name.removeprefix(_CONSTANT_PREFIX) for name in totals if name.startswith(_CONSTANT_PREFIX)]
+    totals = [name for name in totals if not name.startswith(_CONSTANT_PREFIX)]
+    _require(not any([name in expected for name in totals]), "Ambiguous extracted totality")
+    expected.update({name: "total" for name in totals})
+    labels = [name + ": " + expected[name] for name in sorted(expected.keys())]
+    # The reporter emits sorted constants and enum variants after the functions.
+    _require(not any([name in expected for name in constants]), "Ambiguous extracted constant")
+    labels += [name + ": total" for name in sorted(constants)]
+    return labels
+
 def _lookup_proof_report(report, executable):
     totals = _IDENTIFIER_TOTAL + _SYMBOL_TOTAL + _FOLD_TOTAL + _TOKEN_TOTAL + _LEX_TOTAL + _BRACKET_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + _BINARY_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
     # The decimal recursion and formatter have whole-function fuel definitions.
     direct_keys = ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e", "a", "b", "h"]
     direct_keys += _CALL_FORWARD.keys() + ["ErrOpen", "Error"] + _MESSAGE_ENTRIES.keys() + ["Lower", "Fresh", "SymEq"]
     direct = [_ALL_INDEX_ENTRIES[key] for key in direct_keys]
-    return _string_proof_report(report, executable, _LOOKUP_LOOPS, _ALL_INDEX_ENTRIES.values(), totals, direct)
+    return _string_proof_report(report, executable, _LOOKUP_LOOPS, _ALL_INDEX_ENTRIES.values(), totals, direct, _LOOKUP_ENUMS)
 
-def _string_proof_report(report, executable, omitted_names, entries, totals, direct):
+def _string_proof_report(report, executable, omitted_names, entries, totals, direct, constants = []):
     # Structured control flow may have one whole-function companion.
     # Explicit loop CFGs have companions for all their constituent blocks.
     code, found, rest = report.partition(_REPORT_PROOF)
@@ -3448,13 +3509,7 @@ def _string_proof_report(report, executable, omitted_names, entries, totals, dir
     _require(found and omitted.splitlines() == ["Vesper." + name for name in omitted_names], "Unexpected extracted omissions")
     totality, found, contracts = rest.partition(_REPORT_CONTRACTS)
     _require(found and not contracts.strip(), "Unexpected extracted obligations")
-    # The reporter sorts by name before appending the classification.
-    # In particular w precedes w32 even though ':' sorts after '3'.
-    expected = {name: "fuel" for name in entries + _STRING_LOOPS}
-    totals = _STRING_TOTAL + totals
-    _require(not any([name in expected for name in totals]), "Ambiguous extracted totality")
-    expected.update({name: "total" for name in totals})
-    labels = [name + ": " + expected[name] for name in sorted(expected.keys())]
+    labels = _report_labels(entries + _STRING_LOOPS, _STRING_TOTAL + totals, constants)
     _require(totality.splitlines() == labels, "Unexpected extracted totality")
     original = _arena_definitions(code)
     audited = _arena_definitions(proof)
@@ -3554,6 +3609,7 @@ _LOOM_ENTRIES = {
     "less": "less",
     "tilde": "tilde",
     "caret": "caret",
+    "schedule": "run_visits",
     "visit": "visit",
     "dependencies": "select_dependencies",
     "transfer": "forward_features",
@@ -3801,6 +3857,13 @@ _LOOM_REGIONS = [
     ("dependencies15", "transfer dependencies1", [
         ("dependencies16", "dependencies1"), ("dependencies9", "dependencies16"),
         ("dependencies12", "dependencies9"), ("dependencies15", "transfer dependencies12"),
+    ]),
+    ("schedule", "schedule1", [
+        ("schedule0", "schedule1"), ("schedule", "schedule0"),
+    ]),
+    ("schedule1", "visit schedule1", [
+        ("schedule2", ""), ("schedule3", "schedule2"), ("schedule5", "visit schedule1"), ("schedule4", "schedule5"),
+        ("schedule1", "schedule3 schedule4"),
     ]),
     ("visit", "visitHead effects dependencies visit5", [
         ("visit1", ""), ("visit3", "effects dependencies visit5"), ("visit2", "visit3"),
@@ -4229,6 +4292,9 @@ _DEFAULT_REQUEST = _LOOM_ENTRIES["q"] + "(inout l, base, m.fs_at, m.fs_n);"
 _EXPAND_REQUEST = _LOOM_ENTRIES["expand"] + "(inout l, base, in m);"
 _LOOM_DEP_SCAN = _LOOM_ENTRIES["dependencies"] + "(inout l, name, in m);"
 _LOOM_TRANSFER = _LOOM_ENTRIES["transfer"] + "(inout l, tp, in d);"
+_LOOM_SCHEDULE_CALL = _LOOM_ENTRIES["schedule"] + "(inout l);"
+_LOOM_SNAPSHOT_CALL = _LOOM_ENTRIES["y"] + "(inout l, diag_at);"
+_LOOM_SOLVE_TAIL = "    " + _LOOM_SCHEDULE_CALL + "\n    " + _LOOM_SNAPSHOT_CALL
 _SELECT_EFFECTS = _LOOM_ENTRIES["effects"] + "(inout l, base, cbase, in m);"
 _PREPARE_VISIT = _LOOM_ENTRIES["visitHead"] + "(inout l, p, base, cbase, in m)"
 _REFRESH_ROWS = _LOOM_ENTRIES["refresh"] + "(inout l, p, base, cbase, first, in m)"
@@ -4276,8 +4342,11 @@ def _loom_rows(solve):
     proc = _checker_piece(solve, start, "// Ceilings,")
     calls = "    " + _INDEX + "(inout l);\n    " + _PROPAGATE + "(inout l);\n    final_checks(inout l);"
     calls += "\n    " + _LOOM_ENTRIES["z"] + "(inout l, diag_at);"
-    invocation = _LOOM_ENTRIES["y"] + "(inout l, diag_at);"
-    _require(solve.count("        visit(inout l, p);\n    }\n    " + invocation + "\n}") == 1,
+    solver = _checker_piece(solve, "pub fn solve(inout l: L) {", "}")
+    visit_call = _LOOM_ENTRIES["visit"] + "(inout l, p);"
+    _require(solver.endswith("\n" + _LOOM_SOLVE_TAIL) and
+             solver.count(_LOOM_SCHEDULE_CALL) == 1 and solver.count(_LOOM_SNAPSHOT_CALL) == 1 and
+             _checker_piece(solve, _loom_fn("schedule"), "}").endswith("        " + visit_call + "\n    }"),
              "Changed Loom post-selection call")
     suffix = _checker_piece(solve, _loom_fn("y"), "}")
     _require(suffix.count(calls) == 1, "Changed Loom propagation order")
@@ -4349,6 +4418,7 @@ def _loom_input(ctx, root, artifacts, source):
         _checker_piece(solve, _loom_fn("q"), _loom_fn("h")),
         _checker_piece(solve, _loom_fn("seed"), "// One worklist step"),
         _checker_piece(solve, _loom_fn("visit"), "}") + "\n}",
+        _checker_piece(solve, _loom_fn("schedule"), "}") + "\n}",
         _checker_piece(solve, _loom_fn("h"), "}") + "\n}",
         _checker_piece(solve, _loom_fn("y"), "}") + "\n}",
         _checker_piece(lib, "pub copy struct Cmp {", "}") + "\n}",
@@ -4428,7 +4498,10 @@ def _loom_input(ctx, root, artifacts, source):
         solve.replace(_LOOM_ENTRIES["K"] + "(inout l, k);", "0;"),
         solve.replace(_LOOM_ENTRIES["Z"] + "(inout l, np);", ""),
         solve.replace(_LOOM_ENTRIES["h"] + "(inout l, np);", ""),
-        solve.replace(_LOOM_ENTRIES["y"] + "(inout l, diag_at);", ""),
+        solve.replace(_LOOM_SCHEDULE_CALL, ""),
+        solve.replace(_LOOM_SNAPSHOT_CALL, ""),
+        solve.replace(_LOOM_SOLVE_TAIL, "") + "\nfn decoy(inout l: L, diag_at: u64) {\n" + _LOOM_SOLVE_TAIL + "\n}",
+        solve.replace(_LOOM_SCHEDULE_CALL, _LOOM_SCHEDULE_CALL + "\n    " + _LOOM_SCHEDULE_CALL),
         solve.replace(_LOOM_ENTRIES["g"] + "(inout l, diag_at);", "0;"),
         solve.replace(_LOOM_MANIFEST, "let m = man(in l, 0);"),
         solve.replace(_LOOM_DEPENDENCY, "let d = dep(in l, 0);"),
@@ -4458,17 +4531,37 @@ def _loom_input(ctx, root, artifacts, source):
 def _loom_equations(executable):
     return _open_string_blocks(executable, _LOOM_LOOPS, _LOOM_REGIONS, _loom_label, "Vesper.LoomBlocks")
 
+_LOOM_CONSTANTS = [
+    "Ascii::At", "Ascii::Backslash", "Ascii::Colon", "Ascii::Comma", "Ascii::Cr", "Ascii::Dot",
+    "Ascii::FormFeed", "Ascii::LBracket", "Ascii::LParen", "Ascii::Lf", "Ascii::LowerA",
+    "Ascii::LowerD", "Ascii::LowerS", "Ascii::LowerT", "Ascii::LowerZ", "Ascii::Minus",
+    "Ascii::Nine", "Ascii::Nul", "Ascii::Plus", "Ascii::RBracket", "Ascii::RParen",
+    "Ascii::Slash", "Ascii::Space", "Ascii::Tab", "Ascii::Underscore", "Ascii::UpperA",
+    "Ascii::UpperZ", "Ascii::Zero", "CmpOp::Caret", "CmpOp::Exact", "CmpOp::Greater",
+    "CmpOp::GreaterEq", "CmpOp::Less", "CmpOp::LessEq", "CmpOp::Missing", "CmpOp::Tilde",
+    "CmpOp::Wildcard", "Code::CapabilityEscalation", "Code::DuplicatePackage",
+    "Code::DuplicateSystemPackage", "Code::EdgeCapabilityEscalation", "Code::InvalidCapability",
+    "Code::InvalidFeature", "Code::InvalidSystemRequirement", "Code::ManifestSyntax",
+    "Code::MissingDependency", "Code::MissingRoot", "Code::MissingSystemPackage",
+    "Code::UnknownDependency", "Code::UnknownFeature", "Code::UnsafeFfiForbidden",
+    "Code::UnsupportedBuildPolicy", "Code::VersionMismatch", "NATIVE_EDGE_WORDS",
+    "NODE_NATIVE_AT", "NODE_NATIVE_COUNT", "NODE_SPAN_WORDS", "Order::Equal", "Order::Greater",
+    "Order::Less", "PARENT_COMPONENT_BYTES", "SortKind::AuthorityChanges",
+    "SortKind::Diagnostics", "SortKind::NativeEdges", "SortKind::NativeSelections",
+    "SortKind::Selections", "SortKind::Strings", "SortKind::UpgradeDiagnostics",
+]
+
 def _loom_module(report, executable):
     totals = [
         "capability_char", "feature_char", "system_name_char", "forbidden_path_char",
-        "const$PARENT_COMPONENT_BYTES", "parent_component", "alnum", "digit", "lower", "upper", "sys", "diag", "empty_diag", "feat", "fx", "cx", "req", "min", "okey", "ord", "sedge", "ssel", "ver",
-        "add", "const$NATIVE_EDGE_WORDS", "const$NODE_NATIVE_AT", "const$NODE_NATIVE_COUNT",
-        "const$NODE_SPAN_WORDS", "dep", "edge_target", "emit_at", "gb", "id_at", "inc",
+        "parent_component", "alnum", "digit", "lower", "upper", "sys", "diag", "empty_diag",
+        "feat", "fx", "cx", "req", "min", "okey", "ord", "sedge", "ssel", "ver",
+        "add", "dep", "edge_target", "emit_at", "gb", "id_at", "inc",
         "man", "mark", "missing_capability", "mul", "none", "sbool", "setb", "setw", "since",
         "cmp", "exact", "pre_compatible", "root", "slen", "soff", "sw",
     ]
     direct = [_LOOM_ENTRIES[k] for k in ["D", "H", "c", "z", "y", "x", "Z", "identity", "quoted", "visitHead", "comparator", "version", "mismatch"]]
-    args = [executable, _LOOM_LOOPS, _LOOM_ENTRIES.values(), totals, direct]
+    args = [executable, _LOOM_LOOPS, _LOOM_ENTRIES.values(), totals, direct, _LOOM_CONSTANTS]
     proof = _string_proof_report(report, *args)
     equations = _loom_equations(executable)
     for entry, _, _ in _LOOM_REGIONS:
@@ -4476,6 +4569,11 @@ def _loom_module(report, executable):
         _require(err, "Accepted a changed Loom block " + entry)
     err, _ = catch(_string_proof_report, report.replace(_COLLECT_EXCESS + ": fuel", _COLLECT_EXCESS + ": total"), *args)
     _require(err, "Accepted a changed Loom totality report")
+    err, _ = catch(_string_proof_report, report.replace(_REPORT_OMITTED, _REPORT_OMITTED + "Vesper." + _FROM_UTF8 + "\n"), *args)
+    _require(err, "Accepted an extra string omission in Loom")
+    changed = report.replace(_LOOM_CONSTANTS[0] + ": total", _LOOM_CONSTANTS[0] + ": fuel")
+    err, _ = catch(_string_proof_report, changed, *args)
+    _require(err, "Accepted a changed Loom constant classification")
     return proof + "\n" + equations
 
 _EXPORT_ENTRIES = {"O": "compatible_offsets", "E": "export_compatible"}
@@ -4542,7 +4640,7 @@ def _export_equations(executable):
 
 def _export_report(report, executable):
     return _string_proof_report(report, executable, _EXPORT_LOOPS, _EXPORT_ENTRIES.values(),
-                                ["compatible_layout", "same_identity", "sw"], [_EXPORT_ENTRIES["E"]])
+                                _OPTION_TOTAL + ["compatible_layout", "same_identity", "sw"], [_EXPORT_ENTRIES["E"]])
 
 def _export_module(report, executable):
     proof = _export_report(report, executable)
@@ -4636,7 +4734,7 @@ def _lookup_module(executable, report):
         payload.replace(_CURSOR_ENTRIES["p"] + _ARENA_FUEL, "other"),
         executable.replace("(«" + _lookup_label("k3") + "» ", "(«other» "),
         payload.replace(_CALL_ENTRIES["x"] + _ARENA_FUEL, "other"),
-        executable.replace("(«" + _lookup_label("z25") + "» ", "(«other» "),
+        executable.replace("(«" + _lookup_label("z37") + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("z53") + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("z96") + "» ", "(«other» "),
         payload.replace(_PARSER_INFIX + _ARENA_FUEL, "other"),
@@ -4714,6 +4812,18 @@ _PRODUCER_TAGS = [
 ]
 
 def _producer_wiring(source):
+    _require("""    fn take_words(inout self.{free_words}) -> ChunkSeq[u64] {
+        match self.free_words.pop() {
+            Option::Some(buffer) => buffer,
+            Option::None => ChunkSeq::new[u64](),
+        }
+    }
+
+    fn recycle_words(inout self.{free_words}, sink buffer: ChunkSeq[u64]) {
+        let mut reusable = buffer;
+        reusable.clear();
+        self.free_words.push(sink reusable);
+    }""" in source, "Changed planner operand buffer reuse")
     arm = _resume_part(source, "fn plan_binary(", "\n    }")
     _require("""let coerce_words = widen_u64(result_word | (lhs_word << 8) | (rhs_word << 16));""" in arm and
              arm.endswith("""ops.plan_word(
@@ -4723,20 +4833,60 @@ def _producer_wiring(source):
             inst_index,
             op,
             unsigned,
-            coerce_words
+            coerce_words,
         );""") and arm.count("ops.plan_word(") == 1,
              "Changed checked binary plan dispatch")
     _require("append_record(inout self.plan, func_index, block_index, inst_index, code, a, b);" in
              _resume_part(source, "fn record(", "\n    }"), "Changed scalar record layout")
 
+def _planned_inst(body):
+    wrapper = _resume_part(body, "fn body_inst(", "\n    }")
+    _require(wrapper.endswith("""let mut ops = self.take_words();
+        let mut extra = self.take_words();
+        let ok = self.plan_inst(
+            in h,
+            fname,
+            i,
+            planned,
+            call,
+            inout builtin_calls,
+            inout o,
+            inout ops,
+            inout extra,
+        );
+        self.recycle_words(sink extra);
+        self.recycle_words(sink ops);
+        ok"""), "Changed planner argument order or operand buffers")
+    return _resume_part(body, "fn plan_inst(", "\n    }")
+
 def _copy_wiring(body):
     _require("""if kind == INST_PLANNED {
             append_planned(in self.plan, planned, inout o);
-        }""" in _resume_part(body, "fn body_inst(", "\n    }"), "Changed plan transfer")
+        }""" in _planned_inst(body), "Changed plan transfer")
+
+def _emitted_inst(body):
+    _require("""fn checkout[T](inout pool: ChunkSeq[ChunkSeq[T]]) -> ChunkSeq[T] {
+    match pool.pop() {
+        Option::Some(buffer) => buffer,
+        Option::None => ChunkSeq::new[T](),
+    }
+}
+
+fn recycle[T](inout pool: ChunkSeq[ChunkSeq[T]], sink buffer: ChunkSeq[T]) {
+    let mut cleared = buffer;
+    cleared.clear();
+    pool.push(sink cleared);
+}""" in body, "Changed operand buffer reuse")
+    wrapper = _resume_part(body, "fn inst(inout self, inout b:", "\n    }")
+    _require(wrapper.endswith("""let mut ops = checkout(inout self.free_words);
+        let ok = self.emit_inst(inout b, inout m, inout w, inout ops);
+        recycle(inout self.free_words, sink ops);
+        ok"""), "Changed instruction operand storage or dispatch")
+    return _resume_part(body, "fn emit_inst(", "\n    }")
 
 def _operand_wiring(table, body):
     arm = _resume_part(table, "fn body_binary(", "\n    }")
-    encode = _resume_part(table, "fn body_inst(", "\n    }")
+    encode = _planned_inst(table)
     _require(_resume_part(table, "const INST_PLANNED:", ";") == _resume_part(body, "const INST_PLANNED:", ";"),
              "Planner and emitter disagree on INST_PLANNED")
     _require("""if select_planned_binary(planned, l0, inout kind) {
@@ -4754,7 +4904,7 @@ def _operand_wiring(table, body):
         if kind == INST_PLANNED {
             append_planned(in self.plan, planned, inout o);""" in encode,
              "Changed binary operand selection or serialization")
-    inst = _resume_part(body, "fn inst(inout self, inout b:", "\n    }")
+    inst = _emitted_inst(body)
     resolve = _resume_part(body, "fn resolve_operands(", "\n    }")
     _require("""let head = read_inst_header(inout w);
         let kind_word = head.kind_word;
@@ -4765,7 +4915,7 @@ def _operand_wiring(table, body):
         let dest = head.dest;
         let post = head.post;
         let location = head.location;
-        let (n, ops) = operand_words(inout w);""" in inst and
+        let n = operand_words(inout w, inout ops);""" in inst and
              """self.resolve_operands(inout b, kind_word, in ops);
         if refresh_only {""" in inst and
              """if (kind_word & NO_READ) == 0 {
@@ -4779,7 +4929,14 @@ def _graph_block_wiring(body):
     _require("""self.join = join.id;
         let nb = self.graph_blocks(inout b, inout w);
         self.graph_homes(inout w);
-        let nl = w.next();""" in graph and
+        self.graph_locals(inout b, module_pointer_type(in m), inout w, inout local_names);
+        name_pre_views(inout self.pre_views, in local_names);""" in graph and
+             graph.count("self.graph_locals(") == 1 and
+             graph.count("let mut local_names = checkout(inout self.free_words);") == 1 and
+             graph.count("recycle(inout self.free_words, sink local_names);") == 1 and
+             body.count(".spill(") == 2 and
+             "s.spill(inout b, module_pointer_type(in m), k);" in body and
+             "self.spill(inout b, address_type, k);" in body and
              graph.count("self.graph_homes(") == 1 and
              graph.count("swap(inout homes, inout self.homes);") == 2 and
              graph.count("swap(inout fhomes, inout self.fhomes);") == 2 and
@@ -4791,19 +4948,27 @@ def _graph_block_wiring(body):
 
 def _register_text(body, api, types):
     _graph_block_wiring(body)
+    _require(_resume_part(api, "pub fn module_pointer_type(", "\n}") == "pub fn module_pointer_type(in m: Module) -> Ty {\n    ty_i64()", "Changed module pointer type")
+    error, _ = catch(_graph_block_wiring, body.replace("module_pointer_type(in m)", "ty_i32()"))
+    _require(error, "Accepted wrong spill pointer type")
     error, _ = catch(_graph_block_wiring, body.replace("self.graph_homes(inout w);", ""))
     _require(error, "Accepted missing nested graph homes")
     error, _ = catch(_graph_block_wiring, body.replace("self.graph_rest(inout b, inout m, inout w, nb);", "self.graph_rest(inout b, inout m, inout w, 0);"))
     _require(error, "Accepted a discarded nested graph count")
     graph = _resume_part(body, "fn graph_rest(inout self,", "\n    }")
-    _require("""let lanes = self.declare_registers(inout b, inout w);
+    _require("""let (nv, lanes) = self.declare_registers(inout b, inout w);
         // Block parameters, and where each block's list is.""" in graph and
-             "append_block_param(inout b, self.block(bi), lane_type(at64(in lanes, i)))" in graph,
+             """append_block_param(
+                    inout b,
+                    self.block(bi),
+                    lane_type(if i < nv { w.arg(lanes +% i) } else { 0 }),
+                )""" in graph,
              "Changed scalar register initialization")
     wrappers = [
         _resume_part(types, "pub fn double(", "\n}") + "\n}",
         _resume_part(api, "pub fn ty_f32(", "\n}") + "\n}",
         _resume_part(api, "pub fn ty_f64(", "\n}") + "\n}",
+        _resume_part(body, "fn name_pre_views(", "\n}") + "\n}",
         _resume_part(body, "const FULL_REFRESH_VALUES:", ";") + ";",
         _resume_part(body, "const LANE_F32:", ";") + ";",
         _resume_part(body, "const LANE_F64:", ";") + ";",
@@ -4811,13 +4976,16 @@ def _register_text(body, api, types):
         _resume_part(body, "fn lane_type(", "\n}") + "\n}",
         _resume_part(body, "pub fn wide_const(", "\n}") + "\n}",
         _resume_part(body, "fn zero_of(", "\n}") + "\n}",
-        _resume_part(body, "fn zeroed(inout b:", "\n}") + "\n}",
+        _resume_part(body, "fn zeroed(inout b.{raw}:", "\n}") + "\n}",
     ]
-    return "\n".join(wrappers).replace("inout b: Builder", "inout b: SessionBuilder")
+    return "\n".join(wrappers).replace(": Builder", ": SessionBuilder")
 
 def _publication_text(body, homes, api):
-    inst = _resume_part(body, "fn inst(inout self, inout b:", "\n    }")
+    inst = _emitted_inst(body)
     _require("""if !self.publish_result(inout b, dest, post, replayed, v) {
+            return false;
+        }
+        if (kind_word & TMC_FINISH) != 0 && !self.tmc_finish(inout b) {
             return false;
         }
         if never_call && self.optimize {""" in inst, "Changed publication of scalar results")
@@ -4833,11 +5001,17 @@ def _publication_text(body, homes, api):
         _resume_part(body, "const KIND_WIDE_I128:", ";") + ";",
         _resume_part(body, "pub const KIND_WIDE_U128:", ";") + ";",
         _resume_part(body, "pub fn is_wide_kind(", "\n}") + "\n}",
-        _resume_part(body, "fn body_coerce(", "fn body_operand(").replace("inout b: Builder", "inout b: SessionBuilder"),
+        _resume_part(body, "fn body_coerce(", "fn body_operand(").replace(": Builder", ": SessionBuilder"),
     ])
 
 def _operand_text(table, body, api, ir):
     _operand_wiring(table, body)
+    error, _ = catch(_operand_wiring, table.replace("inout ops,\n            inout extra,", "inout extra,\n            inout ops,"))
+    _require(error, "Accepted swapped planner buffers")
+    error, _ = catch(_operand_wiring, body.replace("cleared.clear();", ""))
+    _require(error, "Accepted reuse of nonempty emitter buffers")
+    error, _ = catch(_operand_wiring, body.replace("recycle(inout self.free_words, sink ops);", ""))
+    _require(error, "Accepted missing operand recycling")
     error, _ = catch(_operand_wiring, table.replace("append_operands(in ops, inout o);", ""), body)
     _require(error, "Accepted missing operand words")
     error, _ = catch(_operand_wiring, table.replace("select_planned_binary(planned, l0,", "select_planned_binary(0, l0,"), body)
@@ -4853,26 +5027,33 @@ def _operand_text(table, body, api, ir):
         for method in [
             "entry_read", "value", "tag_record", "read", "read_operands", "operand_receivers",
             "resolve_operands", "operand_values", "publish_result", "graph_blocks", "graph_homes", "declare_registers",
-            "copy_buf_bytes",
+            "copy_buf_bytes", "spill", "lookup", "new_slot", "graph_locals",
             "park_request",
         ]
     ]
     return "\n".join([
         "\n".join([_resume_part(body, "const " + name + ":", ";") + ";"
-                   for name in ["PLAIN", "WORD_BYTES", "NO_READ", "NO_LOCATION", "ABORT_DROP", "INST_PLANNED", "NEVER_CALL", "REPLAYED", "REFRESH_ONLY"]]),
+                   for name in [
+                       "PLAIN", "KIND_MASK", "WIDE_BYTES", "SLOT_ALIGN_SHIFT", "FIELDS_SLOT", "DROP_SLOT",
+                       "NESTED_REGISTER", "LANE_PRODUCT", "PREHEADER_NAMED", "VIEW_PARAM_MASK", "PRE_VIEW_LOCAL",
+                       "PRE_VIEW_READ_COUNT", "PRE_VIEW_STEP_COUNT", "PRE_VIEW_HEADER_WORDS", "WORD_BYTES",
+                       "NO_READ", "NO_LOCATION", "ABORT_DROP", "INST_PLANNED", "NEVER_CALL", "REPLAYED", "REFRESH_ONLY",
+                   ]]),
         _resume_part(table, "pub const LANE_I64:", ";") + ";",
         _resume_part(table, "const MAX_SRCLOC:", "const PLAN_RECORD_WORDS:"),
         "impl Program {",
         _resume_part(ir, "    pub fn inst(in self,", "    pub fn tag(in self,"),
         "}",
-        _resume_part(table, "pub struct Header {", "impl Gen {"),
+        _resume_part(table, "pub struct Header {", "fn hash_text("),
         _resume_part(body, "copy struct InstHeader {", "fn planned_packet("),
         _resume_part(api, "pub copy struct FuncRef {", "pub copy struct SigRef {"),
         _resume_part(body, "pub copy struct SessionEmit {", "pub fn session_emit_none("),
-        _resume_part(body, "pub struct Body {", "impl Body {"),
+        _resume_part(body, "copy struct PackedU32Argument {", "fn foreign_scratch("),
+        _resume_part(body, "copy struct PackedArraySlice {", "pub struct Body {"),
+        _resume_part(body, "pub struct Body {", "\n}") + "\n}",
         _resume_part(body, "fn var_at(", "fn lane_type("),
         "impl Body {",
-        "\n".join(methods).replace("inout b: Builder", "inout b: SessionBuilder"),
+        "\n".join(methods).replace(": Builder", ": SessionBuilder"),
         "}",
     ])
 
@@ -4884,7 +5065,7 @@ def _record_wiring(body):
             f.b0,
             first,
             u64_at(in self.plan_from, fi),
-            u64_at(in self.plan_to, fi)
+            u64_at(in self.plan_to, fi),
         );""" in _resume_part(body, "pub fn body_blocks(", "\n    }") and
              """let (off, planned) = plan_offset(in record, first, x);
         let call = at(in slots.calls, off);""" in _resume_part(body, "fn body_emit(", "\n    }"),
@@ -4905,6 +5086,7 @@ def _record_text(body, util, ir, codes):
         _resume_part(ir, "    pub fn block(in self,", "    pub fn inst(in self,"),
         "}",
         _resume_part(util, "pub fn inc(", "pub fn add("),
+        _resume_part(util, "pub fn stage2_heap_mark(", "pub fn stage2_heap_swap("),
         _resume_part(body, "fn grow(inout s:", "pub fn grow_set("),
         _resume_part(body, "fn at(in s:", "// One function's header"),
     ])
@@ -4914,6 +5096,8 @@ def _producer_text(source, util, body):
     error, _ = catch(_copy_wiring, body.replace("in self.plan, planned, inout o", "in self.plan, 0, inout o"))
     _require(error, "Accepted the wrong scalar record offset")
     _producer_wiring(source)
+    error, _ = catch(_producer_wiring, source.replace("reusable.clear();", ""))
+    _require(error, "Accepted reuse of nonempty planner buffers")
     bad = source.replace("op,\n            unsigned,\n            coerce_words", "op,\n            true,\n            coerce_words")
     error, _ = catch(_producer_wiring, bad)
     _require(error, "Ignored comparison signedness")
@@ -4946,29 +5130,36 @@ def _resume_wiring(body, handlers, api, builder):
             return session_failure(inout b, self.session.ctx, index);
         }""" in failure, "Changed session failure dispatch " + method)
     _require("""let x = if n >= 1 {
-            self.value(at64(in ops, 0))
+            self.value(at64(in ops.as_slice(), 0))
         } else {
             none
         };
         let y = if n >= 2 {
-            self.value(at64(in ops, 1))
+            self.value(at64(in ops.as_slice(), 1))
         } else {
             none
         };
         let z = if n >= 3 {
-            self.value(at64(in ops, 2))
+            self.value(at64(in ops.as_slice(), 2))
         } else {
             none
         };
         (x, y, z)""" in _resume_part(body, "fn operand_values(", "\n    }") and
              """let (x, y, z) = self.operand_values(inout b, kind_word, dest, location, n, in ops);
+        if kind == INST_TMC_ARGS {
+            self.tmc_args.clear();
+            for k in 0..n {
+                self.tmc_args.push(self.value(at64(in ops.as_slice(), k)).id);
+            }
+            return true;
+        }
         let v = if head.planned {
             let r = planned_packet(inout b, inout w, self.optimize, x, y);
             if is_invalid(r) {
                 return false;
             }
             r
-        } else if kind == INST_READ {""" in _resume_part(body, "fn inst(inout self, inout b:", "\n    }"),
+        } else if kind == INST_READ {""" in _emitted_inst(body),
              "Changed planned instruction operands or request dispatch")
     _require("""extra.push(self.bound_cont);
         extra.push(
@@ -5001,13 +5192,13 @@ def _resume_wiring(body, handlers, api, builder):
         if at == NONE64 {
             return bad;
         }
-        let entry = Block { id: at32(in self.cont_entry, at) };
-        let depth = at64(in self.cont_depth, at);
+        let entry = Block { id: at32(in self.cont_entry.as_slice(), at) };
+        let depth = at64(in self.cont_depth.as_slice(), at);
         // The callee is the first operand, the arguments follow.
-        let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        resume_values(in self.values, in ops, inout values);
+        self.call_args.clear();
+        resume_values(in self.values, in ops, inout self.call_args);
         if tail {
-            ins_jump(inout b, entry, in values.as_slice());""" in _resume_part(body, "fn resume(", "\n    }"),
+            ins_jump(inout b, entry, in self.call_args.as_slice());""" in _resume_part(body, "fn resume(", "\n    }"),
              "Changed tail jump")
     _require("b.raw.jump(blk.id, in args);" in _resume_part(api, "pub fn ins_jump(", "\n}") and
              """if !self.ok() || !self.valid_block(b) || !self.valid_all(in args) {
@@ -5034,7 +5225,9 @@ def _resume_text(emitter, body, handlers, api, codes, machine, operations, types
         ("if stateful { 2 } else { 1 }", "if stateful { 1 } else { 2 }"),
         ("entry, lane_type(lane)", "entry, ty_i64()"),
         ("let next = block_param(inout b, entry, 1);", "let next = block_param(inout b, entry, 0);"),
-        ("resume_values(in self.values, in ops, inout values);", "values.push(0);"),
+        ("resume_values(in self.values, in ops, inout self.call_args);", "self.call_args.push(0);"),
+        ("self.call_args.clear();", "self.call_args.push(0);"),
+        ("if kind == INST_TMC_ARGS {", "if kind != INST_TMC_ARGS {"),
     ]:
         error, _ = catch(_resume_wiring, body.replace(before, after), handlers, api, builder)
         _require(error, "Missed altered continuation metadata or operand order")
@@ -5084,6 +5277,7 @@ def _resume_text(emitter, body, handlers, api, codes, machine, operations, types
         _resume_part(builder, "fn is_terminator(", "impl Builder {"),
         _resume_part(ssa, "fn list_push(", "fn no_list("),
         "impl Func {",
+        _resume_part(func, "    pub fn new_slot(", "\n    }") + "\n    }",
         _resume_part(func, "    pub fn inst(", "    pub fn dest("),
         _resume_part(func, "    pub fn is_inserted(", "    pub fn inst_block("),
         _resume_part(func, "    pub fn put_inst(", "    fn put_val("),
@@ -5282,13 +5476,15 @@ def _park_call_path(body):
 
 def _session_text(control, api, codes, builder, emitter, body, native):
     _park_call_path(body)
-    error, _ = catch(_park_call_path, body.replace("            buf_is_scalar\n        );", "            false\n        );"))
+    error, _ = catch(_park_call_path, body.replace("            buf_is_scalar,\n        );", "            false,\n        );"))
     _require(error, "Accepted a discarded scalar flag")
     _completion_path(native)
     error, _ = catch(_completion_path, native.replace("scalar, res_kind, val, violation", "false, res_kind, val, violation"))
     _require(error, "Accepted changed return convention")
     methods = [_resume_part(builder, header, "\n    }") + "\n    }" for header in [
         "    pub fn seal_block(",
+        "    pub fn stack_slot(",
+        "    pub fn stack_addr(",
         "    fn call_with(",
         "    pub fn call(",
         "    pub fn inst_result(",
@@ -5327,6 +5523,9 @@ def _session_text(control, api, codes, builder, emitter, body, native):
         "pub fn block_of_word(",
         "pub fn create_block(",
         "pub fn ins_jump(",
+        "pub copy struct Slot {",
+        "pub fn create_stack_slot(",
+        "pub fn ins_stack_addr(",
         "pub fn switch_to_block(",
         "pub fn ins_iconst(",
         "pub fn ins_convert(",
@@ -5430,7 +5629,6 @@ _RESOLVER_ENTRIES = {
     "Fetch": "Ssa::use_var",
     "Local": "Ssa::use_var_nonlocal",
     "Zero": "emit_zero",
-    "Place": "place",
     "Use": "use_var",
 }
 
@@ -5491,26 +5689,27 @@ _RESOLVER_REGIONS = [
         ("Search8", "Search9"), ("Search5", "Search7 Search8"), ("Search4", "Search5"),
         ("Search1", "Search3 Search4"), ("Search0", "Search1"), ("Search", "Search0"),
     ]),
-    ("Finish", "Alias Append Finish1 Finish32 Finish35 Finish5 Finish9 Remove Resolve Zero", [
-        ("Finish4", "Finish1"), ("Finish2", "Finish4"), ("Finish8", "Finish5"), ("Finish6", "Finish8"),
-        ("Finish21", "Finish9"), ("Finish14", "Finish21"), ("Finish17", "Finish14"), ("Finish15", "Finish17"),
-        ("Finish20", "Finish17"), ("Finish18", "Finish20"), ("Finish19", "Finish20"),
-        ("Finish16", "Finish18 Finish19"), ("Finish12", "Finish15 Finish16"), ("Finish13", "Finish14"),
-        ("Finish10", "Resolve Finish12 Finish13"), ("Finish28", "Remove Alias"), ("Finish41", "Finish35"),
-        ("Finish40", "Finish41"), ("Finish38", "Append Finish40"), ("Finish39", "Finish40"),
-        ("Finish36", "Finish38 Finish39"), ("Finish42", "Finish32"), ("Finish37", "Finish42"),
-        ("Finish35", "Finish36 Finish37"), ("Finish33", "Finish35"), ("Finish34", ""),
-        ("Finish32", "Finish33 Finish34"), ("Finish30", "Finish32"), ("Finish29", "Finish30"),
-        ("Finish24", "Finish28 Finish29"), ("Finish27", "Zero Finish24"), ("Finish25", "Finish27"),
-        ("Finish26", "Finish27"), ("Finish22", "Finish25 Finish26"), ("Finish23", "Finish24"),
-        ("Finish11", "Finish22 Finish23"), ("Finish9", "Finish10 Finish11"), ("Finish7", "Finish9"),
-        ("Finish5", "Finish6 Finish7"), ("Finish3", "Finish5"), ("Finish1", "Finish2 Finish3"),
+    ("Finish", "Alias Append Finish1 Finish27 Finish30 Remove Resolve Zero", [
+        ("Finish13", "Finish1"), ("Finish6", "Finish13"), ("Finish9", "Finish6"),
+        ("Finish7", "Finish9"), ("Finish12", "Finish9"), ("Finish10", "Finish12"),
+        ("Finish11", "Finish12"), ("Finish8", "Finish10 Finish11"), ("Finish4", "Finish7 Finish8"),
+        ("Finish5", "Finish6"), ("Finish2", "Resolve Finish4 Finish5"), ("Finish23", "Remove Alias"),
+        ("Finish37", "Finish27"), ("Finish32", "Finish37"), ("Finish36", "Finish30"),
+        ("Finish35", "Finish36"), ("Finish33", "Append Finish35"), ("Finish34", "Finish35"),
+        ("Finish31", "Finish33 Finish34"), ("Finish30", "Finish31 Finish32"), ("Finish28", "Finish30"),
+        ("Finish29", ""), ("Finish27", "Finish28 Finish29"), ("Finish25", "Finish27"),
+        ("Finish24", "Finish25"), ("Finish19", "Finish23 Finish24"), ("Finish22", "Zero Finish19"),
+        ("Finish20", "Finish22"), ("Finish21", "Finish22"), ("Finish17", "Finish20 Finish21"),
+        ("Finish18", "Finish19"), ("Finish16", "Finish17 Finish18"), ("Finish14", "Finish16"),
+        ("Finish15", "Finish16"), ("Finish3", "Finish14 Finish15"), ("Finish1", "Finish2 Finish3"),
         ("Finish0", "Finish1"), ("Finish", "Finish0"),
     ]),
     ("Machine", "Finish Local Machine1", [
-        ("Machine2", ""), ("Machine3", "Machine2"), ("Machine9", "Machine1"), ("Machine7", "Local Machine9"),
-        ("Machine8", "Finish Machine9"), ("Machine5", "Machine7 Machine8"), ("Machine4", "Machine5"),
-        ("Machine1", "Machine3 Machine4"), ("Machine0", "Machine1"), ("Machine", "Machine0"),
+        ("Machine2", ""), ("Machine3", "Machine2"), ("Machine15", "Machine1"),
+        ("Machine13", "Local Machine15"), ("Machine14", "Finish Machine15"), ("Machine12", "Machine13 Machine14"),
+        ("Machine10", "Machine12"), ("Machine11", "Machine12"), ("Machine9", "Machine10 Machine11"),
+        ("Machine7", "Machine9"), ("Machine8", "Machine9"), ("Machine5", "Machine7 Machine8"),
+        ("Machine4", "Machine5"), ("Machine1", "Machine3 Machine4"), ("Machine0", "Machine1"), ("Machine", "Machine0"),
     ]),
     ("Fetch", "Local Machine", [("Fetch0", "Local Machine"), ("Fetch", "Fetch0")]),
     ("Local", "G Local5 Search U", [
@@ -5519,18 +5718,13 @@ _RESOLVER_REGIONS = [
         ("Local5", "Local7 Local8"), ("Local3", "Search Local5"), ("Local2", "Local3"),
         ("Local0", "G Local1 Local2"), ("Local", "Local0"),
     ]),
-    ("Zero", "A Insert Place Zero23", [
-        ("Zero1", "Place A Place"), ("Zero8", "Place"), ("Zero12", "Place"), ("Zero16", "Place"),
-        ("Zero26", "Zero23"), ("Zero24", "Zero26"), ("Zero25", "Insert Place"), ("Zero23", "Zero24 Zero25"),
-        ("Zero20", "Zero23"), ("Zero30", "Place A Place"), ("Zero28", "Zero30"), ("Zero29", "Zero30"),
-        ("Zero22", "Zero28 Zero29"), ("Zero21", "Zero22"), ("Zero18", "Zero20 Zero21"), ("Zero17", "Zero18"),
+    ("Zero", "A Insert", [
+        ("Zero1", "A"), ("Zero8", ""), ("Zero12", ""), ("Zero16", ""), ("Zero20", "Insert"),
+        ("Zero26", "A"), ("Zero24", "Zero26"), ("Zero25", "Zero26"), ("Zero22", "Zero24 Zero25"),
+        ("Zero21", "Zero22"), ("Zero18", "Zero20 Zero21"), ("Zero17", "Zero18"),
         ("Zero14", "Zero16 Zero17"), ("Zero13", "Zero14"), ("Zero10", "Zero12 Zero13"), ("Zero9", "Zero10"),
         ("Zero7", "Zero8 Zero9"), ("Zero5", "Zero7"), ("Zero6", "Zero7"), ("Zero3", "Zero5 Zero6"),
         ("Zero2", "Zero3"), ("Zero0", "Zero1 Zero2"), ("Zero", "Zero0"),
-    ]),
-    ("Place", "R", [
-        ("Place3", ""), ("Place1", "Place3"), ("Place2", "Place3"), ("Place0", "R Place1 Place2"),
-        ("Place", "Place0"),
     ]),
     ("Use", "Read", [("Use0", "Read"), ("Use", "Use0")]),
 ]
@@ -5540,7 +5734,8 @@ _RESOLVER_TOTAL = [
     "Func::put_dest", "Func::put_val", "Ssa::is_sealed",
     "Ssa::push_call", "const$CALL_FINISH", "const$CALL_USE_VAR",
     "const$CONVERT_SPLAT", "const$CONVERT_UEXTEND", "const$VECTOR_BYTES",
-    "is_int_lane", "ssa_row",
+    "is_int_lane", "ssa_row", "place", "Func::make_result", "Words::skip_path", "Words::skip_shape",
+    "work_vectors", "take_vector", "return_vector", "stage2_heap_mark", "stage2_heap_reset",
 ]
 
 _PLAN_ENTRIES = {
@@ -5770,6 +5965,11 @@ _SESSION_ENTRIES = {
     "x": "ins_uextend",
 }
 
+_CALL_RESULT = [
+    ("Invoke18", ""), ("Invoke20", ""), ("Invoke19", "Invoke20"), ("Invoke10", "Invoke18 Invoke19"),
+]
+_CALL_OTHER_RESULT = _CALL_RESULT + [("Invoke13", "Invoke10")]
+
 _SESSION_REGIONS = [
     ("ParkRequest", "PrepV Use s CopyBytes ParkV", [
         ("ParkRequest12", "ParkV"), ("ParkRequest10", "ParkRequest12"), ("ParkRequest11", "ParkRequest12"),
@@ -5791,13 +5991,16 @@ _SESSION_REGIONS = [
         ("CopyBytes1", "CopyBytes3 CopyBytes4"),
     ]),
     ("CopyBytes", "CopyBytes1", [("CopyBytes0", "CopyBytes1"), ("CopyBytes", "CopyBytes0")]),
-    ("Invoke8", "Invoke8 B", [
-        ("Invoke12", ""), ("Invoke14", ""), ("Invoke13", "Invoke14"),
-        ("Invoke10", "B Invoke12 Invoke13"), ("Invoke11", "Invoke8"), ("Invoke9", "Invoke11"),
-        ("Invoke8", "Invoke9 Invoke10"),
+    ("Invoke8", "B", _CALL_RESULT + [("Invoke8", "B Invoke10")]),
+    ("Invoke14", "Invoke14 B", _CALL_OTHER_RESULT + [
+        ("Invoke16", "B Invoke13"), ("Invoke17", "Invoke14"), ("Invoke15", "Invoke17"),
+        ("Invoke14", "Invoke15 Invoke16"),
     ]),
-    ("Invoke", "X A Invoke8", [
-        ("Invoke4", ""), ("Invoke6", "A Invoke8"), ("Invoke5", "Invoke6"),
+    ("Invoke9", "B Invoke14", _CALL_OTHER_RESULT + [
+        ("Invoke11", "B Invoke13"), ("Invoke12", "Invoke14"), ("Invoke9", "Invoke11 Invoke12"),
+    ]),
+    ("Invoke", "X A Invoke8 Invoke9", [
+        ("Invoke4", ""), ("Invoke6", "A Invoke8 Invoke9"), ("Invoke5", "Invoke6"),
         ("Invoke3", "Invoke4 Invoke5"), ("Invoke1", "Invoke3"), ("Invoke2", "X Invoke3"),
         ("Invoke0", "Invoke1 Invoke2"), ("Invoke", "Invoke0"),
     ]),
@@ -5927,6 +6130,13 @@ _SESSION_TOTAL = [
 ]
 
 _OPERAND_ENTRIES = {
+    "SlotAddr": "Builder::stack_addr",
+    "InsAddr": "ins_stack_addr",
+    "Spill": "Body::spill",
+    "LookupLocal": "Body::lookup",
+    "LocalViews": "name_pre_views",
+    "GraphLocals": "Body::graph_locals",
+
     "GraphHomes": "Body::graph_homes",
     "GraphBlocks": "Body::graph_blocks",
     "InsJump": "ins_jump",
@@ -5956,6 +6166,83 @@ _OPERAND_ENTRIES = {
 }
 
 _OPERAND_REGIONS = [
+    ("SlotAddr", "O", [
+        ("SlotAddr0", "O"), ("SlotAddr", "SlotAddr0"),
+    ]),
+    ("InsAddr", "SlotAddr", [
+        ("InsAddr0", "SlotAddr"), ("InsAddr", "InsAddr0"),
+    ]),
+    ("LookupLocal1", "LookupLocal1", [
+        ("LookupLocal2", ""), ("LookupLocal3", "LookupLocal2"), ("LookupLocal7", ""), ("LookupLocal9", "LookupLocal1"),
+        ("LookupLocal8", "LookupLocal9"), ("LookupLocal5", "LookupLocal7 LookupLocal8"),
+        ("LookupLocal4", "LookupLocal5"), ("LookupLocal1", "LookupLocal3 LookupLocal4"),
+    ]),
+    ("LookupLocal", "LookupLocal1", [
+        ("LookupLocal0", "LookupLocal1"), ("LookupLocal", "LookupLocal0"),
+    ]),
+    ("Spill4", "Spill4 BodyCoerce s j i", [
+        ("Spill5", "BodyCoerce s j"), ("Spill6", "Spill5"), ("Spill8", "i s Spill4"), ("Spill7", "Spill8"),
+        ("Spill4", "Spill6 Spill7"),
+    ]),
+    ("Spill", "Use InsAddr Spill4", [
+        ("Spill3", "InsAddr Spill4"), ("Spill1", "Spill3"), ("Spill2", "Spill3"), ("Spill0", "Use Spill1 Spill2"),
+        ("Spill", "Spill0"),
+    ]),
+    ("LocalViews9", "LocalViews1", [
+        ("LocalViews9", "LocalViews1"),
+    ]),
+    ("LocalViews10", "LocalViews10 LocalViews9", [
+        ("LocalViews12", "LocalViews9"), ("LocalViews13", "LocalViews12"), ("LocalViews17", "LocalViews10"),
+        ("LocalViews15", "LocalViews17"), ("LocalViews14", "LocalViews15"),
+        ("LocalViews11", "LocalViews13 LocalViews14"), ("LocalViews10", "LocalViews11 LocalViews12"),
+    ]),
+    ("LocalViews1", "LocalViews10 LocalViews9", [
+        ("LocalViews2", ""), ("LocalViews3", "LocalViews2"), ("LocalViews8", "LocalViews9"),
+        ("LocalViews7", "LocalViews10"), ("LocalViews5", "LocalViews7 LocalViews8"), ("LocalViews4", "LocalViews5"),
+        ("LocalViews1", "LocalViews3 LocalViews4"),
+    ]),
+    ("LocalViews", "LocalViews1", [
+        ("LocalViews0", "LocalViews1"), ("LocalViews", "LocalViews0"),
+    ]),
+    ("GraphLocals39", "GraphLocals1", [
+        ("GraphLocals47", "GraphLocals1"), ("GraphLocals39", "GraphLocals47"),
+    ]),
+    ("GraphLocals42", "GraphLocals39", [("GraphLocals42", "GraphLocals39")]),
+    ("GraphLocals43", "GraphLocals43 GraphLocals42", [
+        ("GraphLocals46", "GraphLocals43"), ("GraphLocals44", "GraphLocals46"),
+        ("GraphLocals45", "GraphLocals42"), ("GraphLocals43", "GraphLocals44 GraphLocals45"),
+    ]),
+    ("GraphLocals36", "GraphLocals43 GraphLocals42 GraphLocals39", [
+        ("GraphLocals40", "GraphLocals43"), ("GraphLocals41", "GraphLocals42"),
+        ("GraphLocals37", "GraphLocals40 GraphLocals41"), ("GraphLocals38", "GraphLocals39"),
+        ("GraphLocals36", "GraphLocals37 GraphLocals38"),
+    ]),
+    ("GraphLocals9", "Spill GraphLocals36", [
+        ("GraphLocals35", "GraphLocals36"), ("GraphLocals34", "GraphLocals36"),
+        ("GraphLocals33", "GraphLocals34 GraphLocals35"), ("GraphLocals32", "GraphLocals33"),
+        ("GraphLocals31", "Spill GraphLocals33"), ("GraphLocals30", "GraphLocals31 GraphLocals32"),
+        ("GraphLocals29", "GraphLocals30"), ("GraphLocals28", "GraphLocals30"),
+        ("GraphLocals27", "GraphLocals28 GraphLocals29"), ("GraphLocals26", "GraphLocals27"),
+        ("GraphLocals25", "GraphLocals27"), ("GraphLocals9", "GraphLocals25 GraphLocals26"),
+    ]),
+    ("GraphLocals6", "LookupLocal Zeroed GraphLocals9", [
+        ("GraphLocals12", "GraphLocals9"), ("GraphLocals10", "GraphLocals12"), ("GraphLocals11", "GraphLocals12"),
+        ("GraphLocals7", "Zeroed GraphLocals10 GraphLocals11"), ("GraphLocals24", "GraphLocals9"),
+        ("GraphLocals22", "GraphLocals24"), ("GraphLocals23", "GraphLocals24"),
+        ("GraphLocals21", "GraphLocals22 GraphLocals23"), ("GraphLocals19", "GraphLocals21"),
+        ("GraphLocals20", "GraphLocals21"), ("GraphLocals18", "GraphLocals19 GraphLocals20"),
+        ("GraphLocals16", "GraphLocals18"), ("GraphLocals17", "GraphLocals18"),
+        ("GraphLocals15", "GraphLocals16 GraphLocals17"), ("GraphLocals13", "GraphLocals15"),
+        ("GraphLocals14", "GraphLocals15"), ("GraphLocals8", "GraphLocals13 GraphLocals14"),
+        ("GraphLocals6", "LookupLocal GraphLocals7 GraphLocals8"),
+    ]),
+    ("GraphLocals1", "GraphLocals6", [
+        ("GraphLocals3", ""), ("GraphLocals4", "GraphLocals6"), ("GraphLocals5", "GraphLocals6"),
+        ("GraphLocals2", "GraphLocals4 GraphLocals5"), ("GraphLocals1", "GraphLocals2 GraphLocals3"),
+    ]),
+    ("GraphLocals", "GraphLocals1", [
+        ("GraphLocals0", "GraphLocals1"), ("GraphLocals", "GraphLocals0"),
+    ]),
     ("GraphHomes11", "GraphHomes11 GraphHomes8", [
         ("GraphHomes15", "GraphHomes8"), ("GraphHomes13", "GraphHomes15"),
         ("GraphHomes14", "GraphHomes11"), ("GraphHomes12", "GraphHomes14"),
@@ -6085,6 +6372,10 @@ _OPERAND_REGIONS.extend([
     for op in ["WriteOps", "ReadOps"]
 ])
 _OPERAND_TOTAL = [
+    "const$KIND_MASK", "const$WIDE_BYTES", "const$SLOT_ALIGN_SHIFT", "const$FIELDS_SLOT", "const$DROP_SLOT",
+    "const$NESTED_REGISTER", "const$LANE_PRODUCT", "const$PREHEADER_NAMED", "const$VIEW_PARAM_MASK",
+    "const$PRE_VIEW_LOCAL", "const$PRE_VIEW_READ_COUNT", "const$PRE_VIEW_STEP_COUNT", "const$PRE_VIEW_HEADER_WORDS",
+    "Body::new_slot", "Builder::stack_slot", "Func::new_slot", "create_stack_slot",
     "const$FULL_REFRESH_VALUES", "const$LANE_F32", "const$LANE_F64", "const$LANE_I128",
     "double", "lane_type", "ty_f32", "ty_f64",
     "const$FIELD_HOME_WORDS", "word_at", "const$KIND_WIDE_I128", "const$KIND_WIDE_U128", "is_wide_kind", "ty_i128",
@@ -6232,8 +6523,10 @@ _RESUME_REGIONS = [
         ("B7", "B8 B9"), ("B5", "B7"), ("B6", "B7"), ("B3", "R B5 B6"), ("B2", "B3"), ("B0", "H B1 B2"),
         ("B", "B0"),
     ]),
-    ("O", "X A B", [
-        ("O4", ""), ("O8", ""), ("O10", ""), ("O9", "O10"), ("O6", "A B O8 O9"), ("O5", "O6"),
+    ("O", "X A B H", [
+        ("O4", ""), ("O18", ""), ("O20", ""), ("O19", "O20"), ("O10", "O18 O19"),
+        ("O8", "B O10"), ("O11", ""), ("O17", "O10"), ("O15", "O17"), ("O16", "O17"),
+        ("O13", "O15 O16"), ("O12", "O13"), ("O9", "H O11 O12"), ("O6", "A O8 O9"), ("O5", "O6"),
         ("O3", "O4 O5"), ("O1", "O3"), ("O2", "X O3"), ("O0", "O1 O2"), ("O", "O0"),
     ]),
     ("N", "O", [
@@ -6310,6 +6603,7 @@ _RESUME_FUSED.update({
     for tag in ["Alias0", "Alias1", "Alias2", "Alias3", "Fetch0", "Use0"]
 })
 _RESUME_FUSED.update({_resume_label(tag + "0"): _OPERAND_ENTRIES[tag] for tag in ["InsF32const", "InsIconcat", "WideConst", "Zeroed"]})
+_RESUME_FUSED.update({_resume_label(tag + "0"): _OPERAND_ENTRIES[tag] for tag in ["SlotAddr", "InsAddr"]})
 _RESUME_FUSED[_resume_label("InsJump0")] = _OPERAND_ENTRIES["InsJump"]
 _RESUME_FUSED[_resume_label("Placed0")] = _OPERAND_ENTRIES["Placed"]
 _RESUME_FUSED.update({_resume_label("Reg" + str(i)): _OPERAND_ENTRIES["Reg"] for i in range(7)})
@@ -6319,7 +6613,7 @@ _PRODUCER_TOTAL = ["const$PRODUCER_" + tag for tag in _PRODUCER_TAGS] + [
     "const$PLAN_RECORD_WORDS", "const$PLAN_REQUEST_START", "const$PLAN_REQUEST_END", "u64_at",
     "Ops::is_comparison", "Ops::plan_cc", "Ops::word_request", "Ops::plan_word", "add", "append_record",
 ]
-_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL + _PRODUCER_TOTAL + _OPERAND_TOTAL + [
+_RESUME_TOTAL = _OPTION_TOTAL + _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL + _PRODUCER_TOTAL + _OPERAND_TOTAL + [
     "Builder::declare_var", "const$EMPTY_KEY", "const$FIRST_TABLE", "const$HASH_MULTIPLIER", "const$HASH_SHIFT",
     "const$MAX_LOAD_PERCENT", "const$PERCENT", "key", "slot_of", "wrapping_shr_u64",
     "const$CONVERT_LAST", "const$CV_BITCAST", "const$CV_BITCAST_LE", "const$CV_UEXTEND", "is_cv", "is_unary", "ty_i64",
@@ -6347,25 +6641,77 @@ _RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL +
     "Func::value_inst", "Func::value_type", "no_value", "pair",
     "Func::blk", "Func::dest", "Func::make_block", "Func::nblocks", "Func::new_value",
     "Func::nparams", "Func::nvalues", "Func::param", "Func::put_blk", "no_block",
-    "Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or", "Words::arg", "Words::next",
+    "Words::arg", "Words::next",
     "at32", "at64", "const$NONE", "const$NONE64", "invalid", "is_invalid", "n32", "u32_at", "w",
+]
+
+_RESUME_ENUMS = [
+    "Bin::AvgRound", "Bin::Band", "Bin::BandNot", "Bin::Bor", "Bin::BorNot", "Bin::Bxor", "Bin::BxorNot",
+    "Bin::Fadd", "Bin::Fcopysign", "Bin::Fdiv", "Bin::Fmax", "Bin::Fmin", "Bin::Fmul", "Bin::Fsub",
+    "Bin::Iadd", "Bin::IaddPairwise", "Bin::Imul", "Bin::Ishl", "Bin::Isub", "Bin::Rotl", "Bin::Rotr",
+    "Bin::SaddSat", "Bin::Sdiv", "Bin::Smax", "Bin::Smin", "Bin::Smulhi", "Bin::Srem", "Bin::Sshr",
+    "Bin::SsubSat", "Bin::Swizzle", "Bin::UaddSat", "Bin::Udiv", "Bin::Umax", "Bin::Umin", "Bin::Umulhi",
+    "Bin::Urem", "Bin::Ushr", "Bin::UsubSat", "BinImm::BandImm", "BinImm::BorImm", "BinImm::BxorImm",
+    "BinImm::IaddImm", "BinImm::ImulImm", "BinImm::IrsubImm", "BinImm::IshlImm", "BinImm::RotlImm",
+    "BinImm::RotrImm", "BinImm::SdivImm", "BinImm::SremImm", "BinImm::SshrImm", "BinImm::UdivImm",
+    "BinImm::UremImm", "BinImm::UshrImm", "Cat::AtomicCas", "Cat::AtomicLoad", "Cat::AtomicRmw",
+    "Cat::AtomicStore", "Cat::Binary", "Cat::BinaryImm", "Cat::BrTable", "Cat::Brif", "Cat::Call",
+    "Cat::CallIndirect", "Cat::Convert", "Cat::Extractlane", "Cat::F32const", "Cat::F64const", "Cat::Fcmp",
+    "Cat::FuncAddr", "Cat::GetStackPointer", "Cat::GlobalValue", "Cat::Icmp", "Cat::IcmpImm", "Cat::Iconcat",
+    "Cat::Iconst", "Cat::Insertlane", "Cat::Isplit", "Cat::Jump", "Cat::Load", "Cat::Overflow", "Cat::Return",
+    "Cat::ReturnCall", "Cat::Shuffle", "Cat::StackAddr", "Cat::StackLoad", "Cat::StackStore", "Cat::Store",
+    "Cat::SymbolValue", "Cat::Ternary", "Cat::Trap", "Cat::Trapnz", "Cat::Trapz", "Cat::Unary", "Cat::Vconst",
+    "Cv::Bitcast", "Cv::BitcastLe", "Cv::FcvtFromSint", "Cv::FcvtFromUint", "Cv::FcvtToSint",
+    "Cv::FcvtToSintSat", "Cv::FcvtToUint", "Cv::FcvtToUintSat", "Cv::Fdemote", "Cv::Fpromote", "Cv::Ireduce",
+    "Cv::Sextend", "Cv::Splat", "Cv::Uextend", "Cv::VhighBits", "IntCc::Eq", "IntCc::Ne", "IntCc::Sge",
+    "IntCc::Sgt", "IntCc::Sle", "IntCc::Slt", "IntCc::Uge", "IntCc::Ugt", "IntCc::Ule", "IntCc::Ult",
+    "Lanes::LaneMask", "Lanes::Shift", "Load::Load", "Load::Sload16", "Load::Sload32", "Load::Sload8",
+    "Load::Uload16", "Load::Uload32", "Load::Uload8", "MemFlag::Aligned", "MemFlag::BigEndian",
+    "MemFlag::CanMove", "MemFlag::LittleEndian", "MemFlag::Notrap", "MemFlag::Readonly", "NameKind::LibCall",
+    "NameKind::User", "Op::Binary", "Op::Bind", "Op::Call", "Op::Closure", "Op::Const", "Op::Data",
+    "Op::Exit", "Op::Fip", "Op::Handle", "Op::Index", "Op::Indirect", "Op::Loop", "Op::Project", "Op::Read",
+    "Op::Seq", "Op::Tiled", "Op::Try", "Op::Tuple", "Op::Unary", "Op::Unit", "Op::Vector", "Op::Write",
+    "Store::Istore16", "Store::Istore32", "Store::Istore8", "Store::Store", "Term::Branch", "Term::Jump",
+    "Term::Match", "Term::Return", "Term::Unreachable", "TyCode::F32", "TyCode::F64", "TyCode::I128",
+    "TyCode::I16", "TyCode::I32", "TyCode::I64", "TyCode::I8", "Un::Bitrev", "Un::Bnot", "Un::Bswap",
+    "Un::Ceil", "Un::Cls", "Un::Clz", "Un::Ctz", "Un::Fabs", "Un::Floor", "Un::Fneg", "Un::Fvdemote",
+    "Un::FvpromoteLow", "Un::Iabs", "Un::Ineg", "Un::Nearest", "Un::Popcnt", "Un::Sqrt", "Un::Trunc",
+    "Un::VallTrue", "Un::VanyTrue", "ValKind::Alias", "ValKind::Param", "ValKind::Result",
 ]
 
 def _resume_report(report, executable):
     wanted = sorted([name + ": fuel" for name in _RESUME_ENTRIES.values() + _STRING_LOOPS])
     proof = _proof_report(report, executable, sorted(_RESUME_LOOPS + _STRING_OMITTED), wanted, _RESUME_FUSED)
     totals = report.partition(_REPORT_TOTALITY)[2].partition(_REPORT_CONTRACTS)[0]
-    _require(sorted(totals.splitlines()) == sorted(wanted + [name + ": total" for name in _RESUME_TOTAL]),
+    expected = _report_labels(_RESUME_ENTRIES.values() + _STRING_LOOPS, _RESUME_TOTAL, _RESUME_ENUMS)
+    _require(totals.splitlines() == expected,
              "Unexpected continuation definitions")
     return proof
 
+# Expose each loop at its back edge as well as at the public SSA entry.
+_RESOLVER_HEADS = {"Search": "Search1", "Local": "Local5"}
+
+def _resolver_heads():
+    loops = []
+    for name, outgoing, blocks in _RESOLVER_REGIONS:
+        if name in _RESOLVER_HEADS:
+            head = _RESOLVER_HEADS[name]
+            needed = {head: True}
+            for key, calls in reversed(blocks):
+                if key in needed:
+                    for call in calls.split():
+                        needed[call] = True
+            args = " ".join([arg for arg in outgoing.split() if arg in needed])
+            loops.append((head, args, [block for block in blocks if block[0] in needed]))
+    return loops
+
 def _resume_equations(executable):
-    return _open_string_blocks(executable, _RESUME_LOOPS, _RESUME_REGIONS, _resume_label, "Vesper.ResumeEquations")
+    return _open_string_blocks(executable, _RESUME_LOOPS, _RESUME_REGIONS + _resolver_heads(), _resume_label, "Vesper.ResumeEquations")
 
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "NewFunc2", "NewFunc6", "NewSsa2", "NewBuilder0", "GraphHomes2", "GraphHomes9", "GraphHomes12", "GraphBlocks2", "GraphBlocks0", "InsJump0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0", "CopyBytes5", "CopyBytes11", "ParkRequest4", "ParkRequest5", "ParkRequest12"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Local5", "Local9", "Search1", "Search9", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "NewFunc2", "NewFunc6", "NewSsa2", "NewBuilder0", "GraphLocals4", "GraphLocals5", "GraphLocals6", "GraphLocals11", "GraphLocals35", "Spill8", "LocalViews10", "LookupLocal5", "GraphHomes2", "GraphHomes9", "GraphHomes12", "GraphBlocks2", "GraphBlocks0", "InsJump0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0", "CopyBytes5", "CopyBytes11", "ParkRequest4", "ParkRequest5", "ParkRequest12", "Invoke8", "Invoke11", "Invoke14"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
@@ -6373,6 +6719,7 @@ def _resume_module(report, executable):
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
         report.replace("new_builder: fuel", "new_builder: total"),
+        report.replace("Body::graph_locals: fuel", "Body::graph_locals: total"),
         report.replace("Body::graph_homes: fuel", "Body::graph_homes: total"),
         report.replace("Body::graph_blocks: fuel", "Body::graph_blocks: total"),
         report.replace("Body::declare_registers: fuel", "Body::declare_registers: total"),
@@ -6386,17 +6733,18 @@ def _resume_module(report, executable):
         report.replace("Program::block: total", "Program::block: partial"),
         report.replace("append_planned: fuel", "append_planned: partial"),
         report.replace("Ops::plan_word: total", "Ops::plan_word: partial"),
-        report.replace("const$PRODUCER_CC_SLE: total", "const$PRODUCER_CC_SLE: partial"),
+        report.replace(_RESUME_ENUMS[0] + ": total", _RESUME_ENUMS[0] + ": fuel"),
+        report.replace("PRODUCER_CC_SLE: total", "PRODUCER_CC_SLE: partial"),
         report.replace("planned_packet: fuel", "planned_packet: total"),
         report.replace("emit_session_park_prep: fuel", "emit_session_park_prep: total"),
         report.replace(_SESSION_ENTRIES["CopyBytes"] + ": fuel", _SESSION_ENTRIES["CopyBytes"] + ": total"),
         report.replace(_SESSION_ENTRIES["ParkRequest"] + ": fuel", _SESSION_ENTRIES["ParkRequest"] + ": total"),
         report.replace("session_data_addr_v2: fuel", "session_data_addr_v2: total"),
-        report.replace("const$SLOT_SIZE: total", "const$SLOT_SIZE: partial"),
+        report.replace("SLOT_SIZE: total", "SLOT_SIZE: partial"),
         report.replace("session_failure: fuel", "session_failure: total"),
         report.replace("session_complete: fuel", "session_complete: total"),
         report.replace("operand: fuel", "operand: total"),
-        report.replace("const$SCALAR_BIN_UREM: total", "const$SCALAR_BIN_UREM: partial"),
+        report.replace("SCALAR_BIN_UREM: total", "SCALAR_BIN_UREM: partial"),
         report.replace("Func::inst_block: total", "Func::inst_block: partial"),
         report.replace("Ssa::use_var: fuel", "Ssa::use_var: total"),
         report.replace("Builder::value_type: total", "Builder::value_type: partial"),
@@ -6526,8 +6874,9 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     if !other.planned || other.replayed || !other.never_call || !other.refresh_only || other.location != NO_LOCATION {
         return false;
     }
-    let (n, indices) = operand_words(inout reader);
-    if n != 2 || reader.at != 12 || at64(in indices, 0) != 0 || at64(in indices, 1) != 1 {
+    let mut indices = ChunkSeq::new[u64]();
+    let n = operand_words(inout reader, inout indices);
+    if n != 2 || reader.at != 12 || at64(in indices.as_slice(), 0) != 0 || at64(in indices.as_slice(), 1) != 1 {
         return false;
     }
     let a = temp(inout b, x);
@@ -6573,23 +6922,23 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     binding.push(LANE_I128);
     let mut cursor = Words { args: binding, at: 0 };
     let count = b.raw.var_types.len();
-    let none = locals.declare_registers(inout b, inout cursor);
-    if none.len() != 0 || b.raw.var_types.len() != count || cursor.at != 1 || !locals.refresh_all {
+    let (none, first) = locals.declare_registers(inout b, inout cursor);
+    if none != 0 || first != 1 || b.raw.var_types.len() != count || cursor.at != 1 || !locals.refresh_all {
         return false;
     }
     locals.optimize = true;
-    let lanes = locals.declare_registers(inout b, inout cursor);
-    if lanes.len() != 4 || cursor.at != 6 || locals.refresh_all
+    let (nv, lanes) = locals.declare_registers(inout b, inout cursor);
+    if nv != 4 || lanes != 2 || cursor.at != 6 || locals.refresh_all
         || locals.registers.len() != 4 || locals.params.len() != 4 || locals.values.len() != 4 {
         return false;
     }
     for slot in 0..4 {
         let reg = var_at(in locals.registers, slot);
         let initial = use_var(inout b, reg);
-        let lane = at64(in lanes, slot);
+        let lane = cursor.arg(lanes +% slot);
         if widen_u64(reg.id) != count +% slot || lane != slot +% 1 || is_invalid(initial)
             || value_type(inout b, initial).code != lane_type(lane).code
-            || at32(in locals.params, slot) != invalid() || !is_invalid(locals.value(slot)) {
+            || at32(in locals.params.as_slice(), slot) != invalid() || !is_invalid(locals.value(slot)) {
             return false;
         }
     }
@@ -6642,7 +6991,7 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     if graph.graph_blocks(inout blocks, inout stream) != 0 || blocks.raw.position != 5
         || stream.at != 3 || graph.blocks.len() != 5 || !blocks.raw.ok() { return false; }
     for j in 0..graph.blocks.len() {
-        if widen_u64(at32(in graph.blocks, j)) != j +% 1 { return false; }
+        if widen_u64(at32(in graph.blocks.as_slice(), j)) != j +% 1 { return false; }
     }
     // Decode two field-home records and two places, one with an empty
     // path. The next count wraps to zero words and consumes no rows.
@@ -6665,13 +7014,69 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     graph.graph_homes(inout home_stream);
     if graph.homes.len() != 4 || graph.fhomes.len() != 8 || graph.phomes.len() != 8
         || graph.field_home(11) != 0 || graph.field_home(21) != 4 || graph.field_home(12) != NONE64
-        || home_stream.at != 18 || at64(in graph.homes, 1) != 21 || at64(in graph.homes, 2) != 41
-        || at64(in graph.homes, 3) != 51 || at64(in graph.phomes, 5) != 2
-        || at64(in graph.phomes, 7) != 54 { return false; }
+        || home_stream.at != 18 || at64(in graph.homes.as_slice(), 1) != 21 || at64(in graph.homes.as_slice(), 2) != 41
+        || at64(in graph.homes.as_slice(), 3) != 51 || at64(in graph.phomes.as_slice(), 5) != 2
+        || at64(in graph.phomes.as_slice(), 7) != 54 { return false; }
     graph.graph_homes(inout home_stream);
     graph.graph_homes(inout home_stream);
     if graph.homes.len() != 4 || graph.fhomes.len() != 8 || graph.phomes.len() != 8
         || home_stream.at != 22 || graph.blocks.len() != 5 { return false; }
+    // Local aliases share a variable. Wide spills require a full slot.
+    // Product drop slots carry a tree but never allocate another address.
+    graph.optimize = true;
+    let mut local_words = ChunkSeq::new[u64]();
+    local_words.push(5);
+    for _ in 0..2 {
+        local_words.push(10);
+        local_words.push(LANE_I64);
+        local_words.push(NESTED_REGISTER);
+    }
+    local_words.push(20);
+    local_words.push(LANE_I128);
+    local_words.push(KIND_WIDE_I128);
+    local_words.push(30);
+    local_words.push(LANE_PRODUCT);
+    local_words.push(DROP_SLOT | FIELDS_SLOT);
+    local_words.push(96);
+    local_words.push(2);
+    local_words.push(61);
+    local_words.push(62);
+    // A reused name after a tree checks the exact skip, including an empty tree.
+    local_words.push(10);
+    local_words.push(LANE_I64);
+    local_words.push(FIELDS_SLOT | NESTED_REGISTER);
+    local_words.push(0);
+    local_words.push(0);
+    local_words.push(0);
+    let mut local_stream = Words { args: local_words, at: 0 };
+    let mut local_names = ChunkSeq::new[u64]();
+    graph.graph_locals(inout blocks, ty_i64(), inout local_stream, inout local_names);
+    if local_stream.at != 22 || local_names.len() != 5 || graph.locals.len() != 5
+        || at64(in local_names.as_slice(), 4) != 10 || at32(in graph.locals.as_slice(), 4) != at32(in graph.locals.as_slice(), 0)
+        || graph.snames.len() != 3 || at32(in graph.locals.as_slice(), 0) != at32(in graph.locals.as_slice(), 1)
+        || graph.lookup(10) != 0 || graph.lookup(30) != 2 || graph.lookup(42) != NONE64
+        || blocks.raw.f.slots.len() != 1 || at32(in graph.addresses.as_slice(), 2) == invalid()
+        || at32(in graph.addresses.as_slice(), 0) != invalid() || at32(in graph.addresses.as_slice(), 3) != invalid()
+        || graph.field_slots.len() != 5 || at64(in graph.field_slots.as_slice(), 1) != 96
+        || at64(in graph.field_trees.as_slice(), 1) != 62 || !blocks.raw.ok() { return false; }
+    graph.graph_locals(inout blocks, ty_i64(), inout local_stream, inout local_names);
+    if local_stream.at != 23 || local_names.len() != 5 || graph.locals.len() != 5
+        || graph.field_trees.len() != 2 || at64(in graph.field_trees.as_slice(), 0) != 61 { return false; }
+    match blocks.raw.f.slots.try_get(0) {
+        Option::Some(slot) => if slot.size != WIDE_BYTES || slot.align_shift != SLOT_ALIGN_SHIFT { return false; },
+        Option::None => return false,
+    };
+    graph.snames.push(10);
+    graph.sslots.push(2);
+    if graph.lookup(10) != 2 { return false; }
+    graph.pre_views.push(PREHEADER_NAMED | 10);
+    for _ in 0..4 { graph.pre_views.push(0); }
+    graph.pre_views.push(PREHEADER_NAMED | 42);
+    for _ in 0..4 { graph.pre_views.push(0); }
+    name_pre_views(inout graph.pre_views, in local_names);
+    if at64(in graph.pre_views.as_slice(), 0) != 0 || at64(in graph.pre_views.as_slice(), PRE_VIEW_HEADER_WORDS) != NONE64 {
+        return false;
+    }
     // Refuse unplaced fields before changing either value table.
     state.fhomes.push(0);
     state.fhomes.push(1);
@@ -6763,16 +7168,16 @@ fn record_matches(in ops: Ops, op: u32, unsigned: bool, code: u64, arg: u64) -> 
     let mut plan = ChunkSeq::new[u64]();
     plan.push(42);
     ops.plan_word(inout plan, 17, 21, 31, op, unsigned, 5678);
-    if at64(in plan, 0) != 42 { return false; }
+    if at64(in plan.as_slice(), 0) != 42 { return false; }
     if code == 0 { return plan.len() == 1; }
     let mut payload = ChunkSeq::new[u64]();
     payload.push(80);
     append_planned(in plan, 1, inout payload);
-    if payload.len() != 4 || at64(in payload, 0) != 80 || at64(in payload, 1) != code
-        || at64(in payload, 2) != arg || at64(in payload, 3) != 5678 { return false; }
-    plan.len() == 7 && at64(in plan, 1) == 17 && at64(in plan, 2) == 21 &&
-        at64(in plan, 3) == 31 && at64(in plan, 4) == code && at64(in plan, 5) == arg &&
-        at64(in plan, 6) == 5678
+    if payload.len() != 4 || at64(in payload.as_slice(), 0) != 80 || at64(in payload.as_slice(), 1) != code
+        || at64(in payload.as_slice(), 2) != arg || at64(in payload.as_slice(), 3) != 5678 { return false; }
+    plan.len() == 7 && at64(in plan.as_slice(), 1) == 17 && at64(in plan.as_slice(), 2) == 21 &&
+        at64(in plan.as_slice(), 3) == 31 && at64(in plan.as_slice(), 4) == code && at64(in plan.as_slice(), 5) == arg &&
+        at64(in plan.as_slice(), 6) == 5678
 }
 
 fn producer_probe() -> bool {
@@ -6803,7 +7208,7 @@ fn constructor_probe() -> bool {
     }
     if empty.ssa.keys.len() != FIRST_TABLE || empty.ssa.defs.len() != FIRST_TABLE { return false; }
     for i in 0..FIRST_TABLE {
-        if at64(in empty.ssa.keys, i) != EMPTY_KEY || at32(in empty.ssa.defs, i) != invalid() {
+        if at64(in empty.ssa.keys.as_slice(), i) != EMPTY_KEY || at32(in empty.ssa.defs.as_slice(), i) != invalid() {
             return false;
         }
     }
@@ -6845,9 +7250,9 @@ fn main() -> u64 {
     ops.push(2);
     ops.push(NONE64);
     resume_values(in values, in ops, inout args);
-    if args.len() != 5 || at32(in args, 0) != 3 { return 9; }
-    if at32(in args, 1) != 23 || at32(in args, 2) != 81 { return 10; }
-    if at32(in args, 3) != 23 || at32(in args, 4) != invalid() { return 11; }
+    if args.len() != 5 || at32(in args.as_slice(), 0) != 3 { return 9; }
+    if at32(in args.as_slice(), 1) != 23 || at32(in args.as_slice(), 2) != 81 { return 10; }
+    if at32(in args.as_slice(), 3) != 23 || at32(in args.as_slice(), 4) != invalid() { return 11; }
     let abi = ChunkSeq::new[AbiParam]();
     let sig = SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 0 };
     let mut session = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
@@ -6988,6 +7393,28 @@ fn main() -> u64 {
         || prep.raw.f.inst(15).imm != 81 || prep.raw.f.arg(15, 0) != prep.raw.f.result(14, 0) { return 121; }
     let bad_dest = session_data_addr_v2(inout prep, ty_i64(), missing_value, 0);
     if prep.raw.ok() || bad_dest.id != invalid() || prep.raw.f.insts.len() != 16 { return 122; }
+    let mut calls = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
+    let entry_call = create_block(inout calls);
+    switch_to_block(inout calls, entry_call);
+    let call_args = ChunkSeq::new[u32]();
+    calls.raw.f.abi.push(AbiParam { ty: TyCode::I64, ext: 0 });
+    calls.raw.f.abi.push(AbiParam { ty: TyCode::I32, ext: 0 });
+    calls.raw.f.sigs.push(sig);
+    calls.raw.f.sigs.push(SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 1 });
+    calls.raw.f.sigs.push(SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 2 });
+    calls.raw.f.ext_funcs.push(ExtFunc { kind: NameKind::User, ns: 0, index: 0, sig: 0, colocated: false });
+    calls.raw.f.ext_funcs.push(ExtFunc { kind: NameKind::User, ns: 0, index: 1, sig: 1, colocated: false });
+    calls.raw.f.ext_funcs.push(ExtFunc { kind: NameKind::User, ns: 0, index: 2, sig: 2, colocated: false });
+    if calls.raw.call(0, in call_args.as_slice()) != 0 || calls.raw.f.work.ids.len() != 0 { return 133; }
+    if calls.raw.call(1, in call_args.as_slice()) != 1 || calls.raw.f.work.ids.len() != 0
+        || calls.raw.f.value_type(calls.raw.f.result(1, 0)) != TyCode::I64 { return 134; }
+    if calls.raw.call(2, in call_args.as_slice()) != 2 || calls.raw.f.work.ids.len() != 1
+        || calls.raw.f.value_type(calls.raw.f.result(2, 1)) != TyCode::I32 { return 135; }
+    if calls.raw.call(2, in call_args.as_slice()) != 2 || calls.raw.f.work.ids.len() != 1
+        || calls.raw.f.value_type(calls.raw.f.result(3, 0)) != TyCode::I64 { return 136; }
+    let invalid_calls = single(invalid());
+    if calls.raw.call(1, in invalid_calls.as_slice()) != invalid() || calls.raw.ok()
+        || calls.raw.f.insts.len() != 4 { return 137; }
     let mut park = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
     let parked = create_block(inout park);
     let violation = create_block(inout park);
@@ -7030,8 +7457,8 @@ fn main() -> u64 {
     first.push(7);
     if f.push_dest(3, in first.as_slice()) != 0 { return 12; }
     let mut stateful = ChunkSeq::new[u32]();
-    stateful.push(at32(in args, 1));
-    stateful.push(at32(in args, 2));
+    stateful.push(at32(in args.as_slice(), 1));
+    stateful.push(at32(in args.as_slice(), 2));
     if f.push_dest(8, in stateful.as_slice()) != 1 { return 13; }
     let jump = f.dest(1);
     if jump.block != 8 || jump.a0 != 1 || jump.an != 2 { return 14; }
@@ -7147,7 +7574,14 @@ fn main() -> u64 {
     let pad = arithmetic.binary(Bin::Isub, alignment, rem);
     let addr = arithmetic.binary(Bin::Iadd, cursor, pad);
     let new_cursor = arithmetic.binary(Bin::Iadd, addr, amount);
+    arithmetic.srcloc = 519;
     let cost = arithmetic.binary(Bin::Isub, new_cursor, cursor);
+    if !arithmetic.f.work.ids.is_empty() {
+        return 130;
+    }
+    if arithmetic.f.inst(arithmetic.last).srcloc != 519 {
+        return 131;
+    }
     if !arithmetic.ok() || arithmetic.is_filled(input) || arithmetic.f.insts.len() != 5 {
         return 50;
     }
@@ -7182,6 +7616,11 @@ fn main() -> u64 {
     }
     if arithmetic.ssa.npreds(continuation) != 1 || arithmetic.ssa.pred(continuation, 0) != arithmetic.last {
         return 56;
+    }
+    let before_results = arithmetic.f.results.len();
+    if arithmetic.binary(Bin::Iadd, cursor, amount) != invalid() || arithmetic.ok()
+        || arithmetic.f.insts.len() != 6 || arithmetic.f.results.len() != before_results {
+        return 132;
     }
     let mut bad_code = new_builder(sig, in abi.as_slice());
     if bad_code.binary(0, 0, 0) != invalid() || bad_code.ok() || bad_code.f.insts.len() != 0 {
@@ -7485,8 +7924,12 @@ def _resume_extraction(ctx, root, artifacts, tool, prefix):
     homes = ctx.std.fs.read_to_string(root + "/" + _SCALAR_HOMES)
     source += "\n" + _publication_text(body, homes, api)
     source += "\n" + _register_text(body, api, types)
-    error, _ = catch(_register_text, body.replace("let lanes = self.declare_registers(inout b, inout w);", ""), api, types)
+    error, _ = catch(_register_text, body.replace("let (nv, lanes) = self.declare_registers(inout b, inout w);", ""), api, types)
     _require(error, "Accepted missing register initialization")
+    error, _ = catch(_register_text, body.replace("w.arg(lanes +% i)", "w.arg(i)"), api, types)
+    _require(error, "Accepted an unbased register lane index")
+    error, _ = catch(_publication_text, body.replace("kind_word & TMC_FINISH", "kind_word & NEVER_CALL"), homes, api)
+    _require(error, "Accepted an incorrect tail-call completion flag")
     error, _ = catch(_publication_text, body.replace("post, replayed, v)", "post, false, v)"), homes, api)
     _require(error, "Accepted changed replay flag")
     _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func, body)
@@ -8222,9 +8665,9 @@ def _bfs_signature(name):
     if name in [_BFS_HIT, _BFS_READ, _BFS_EDGES]:
         return [word] + row, result
     if name == _BFS_OTHER:
-        return [word, word, word, word] + row, result
+        return [word, word, word, words, word] + row[1:], result
     if name in [_BFS_ENQUEUE, _BFS_JOIN, _BFS_MATCH, _BFS_FOUND]:
-        return [word, word, word, word, words, word] + row[1:], result
+        return [word, word, word, words, word, word] + row[1:], result
     return [word, word, word] + row, result
 _INDEX_BLOCK = "$block_" + _GRAPH_INDEX + "_"
 _INDEX_INIT = _INDEX_BLOCK + "0"
@@ -8975,7 +9418,7 @@ def _forge_dispatch_calls(operation):
     count = "let n = wd(in x, row +% OpRow::Expansions);"
     keys = _KEYS + "(in reqs, inout s.sorted);"
     order = _RECORD_ORDER + "(in reqs, in s.sorted, inout s.order);"
-    dispatch = _DISPATCH + "(in x, in reqs, in s.order, op, row, n, inout s.ancestors, inout s.denials, inout r#out);"
+    dispatch = _DISPATCH + "(in x, in reqs, in s.order, op, row, n, inout s.ancestors, inout s.denials, inout r#out,);"
     source = operation.replace(" ", "").replace("\n", "")
     _require(source.count(count.replace(" ", "")) == 1, "Unexpected Forge expansion count")
     _require(source.count((keys + order + dispatch).replace(" ", "")) == 1, "Unexpected Forge dispatch arguments")
@@ -9142,15 +9585,15 @@ _BRACKET_TOTAL = _BRACKET_KINDS + _BRACKET_WORDS + [
 ] + ["const$U" + width + order + "_WORD" for width in ["16", "32", "64"] for order in ["LE", "BE"]]
 
 def _bracket_parts(kinds, words, parser):
-    parts = [_checker_piece(kinds, "pub fn " + name + "(", "}") + "\n}" for name in _BRACKET_KINDS]
-    parts += [_checker_piece(words, "pub fn " + name + "(", "}") + "\n}" for name in _BRACKET_WORDS]
+    parts = [_cursor_function(kinds, "pub fn " + name + "(") for name in _BRACKET_KINDS]
+    parts += [_cursor_function(words, "pub fn " + name + "(") for name in _BRACKET_WORDS]
     parts += [
         _checker_piece(words, "pub fn is_float_kind_word(", "// A cast target"),
-        _checker_piece(words, "pub fn lower_word_of(", "}") + "\n}",
-        _checker_piece(parser, "pub fn dyn_trait_start(", "}") + "\n}",
-        _checker_piece(parser, "pub fn pass_marker(", "}") + "\n}",
-        _checker_piece(parser, "fn is_mode_kind(", "}") + "\n}",
-        _checker_piece(parser, "pub fn generic_arguments(", "}") + "\n}",
+        _cursor_function(words, "pub fn lower_word_of("),
+        _cursor_function(parser, "pub fn dyn_trait_start("),
+        _cursor_function(parser, "pub fn pass_marker("),
+        _cursor_function(parser, "fn is_mode_kind("),
+        _cursor_function(parser, "pub fn generic_arguments("),
     ]
     return parts
 
@@ -10110,12 +10553,11 @@ _RESOLVER_RECURSION = {
     "Resolve": [1, 2, 4, 5, 6, 8, 9, 11],
     "Remove": [5, 6, 8],
     "Append": [7, 8, 10],
-    "Finish": [1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42],
+    "Finish": [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37],
     "Equal": [5, 6, 9, 10, 12],
     "Bytes": [1, 2, 4],
     "Insert": [1, 2, 5, 6, 8],
-    "Zero": [23, 24, 26],
-    "Machine": [1, 4, 5, 7, 8, 9],
+    "Machine": [1, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15],
 }
 _RESOLVER_BACK_EDGES = [_resume_label(k + str(i)) for k, rows in _RESOLVER_RECURSION.items() for i in rows]
 _RESOLVER_FUEL_DEPS = [
@@ -10289,11 +10731,12 @@ _RESUME_DEPS = {
     _SESSION + "call_entry": [
         _RESUME_OPEN + "InsCall", _RESUME_OPEN + "Call", _RESUME_OPEN + "Invoke",
         _SESSION + "signature", _SESSION + "returnTypes", _SESSION + "invokeRow",
+        _RESUME_OPEN + "Invoke8", _RESUME_OPEN + "Invoke9", _RESUME_OPEN + "Invoke14",
     ],
     _SESSION + "invoke_calls": [_SESSION + "call_entry", _SESSION + "return_loop", _SESSION + "ParkSignature"],
     _SESSION + "return_path_one": [
-        _RESUME_EMITTED + _resume_label(key) + (_ARENA_FUEL_BODY if key == "Invoke11" else _ARENA_FUEL)
-        for key in ["Invoke8", "Invoke9", "Invoke11", "Invoke10", "Invoke12", "Invoke13", "Invoke14", "B"]
+        _RESUME_EMITTED + _resume_label(key) + _ARENA_FUEL
+        for key in ["Invoke8", "Invoke10", "Invoke18", "Invoke19", "Invoke20", "B"]
     ],
     _SESSION + "invoke_path": [
         _RESUME_EMITTED + _resume_label(key) + _ARENA_FUEL
@@ -10602,9 +11045,11 @@ _RESUME_DEPS = {
     ],
     _SESSION + "request_steps": [
         _RESUME_OPEN + "ParkRequest", _SESSION + "withSource", _SESSION + "sourceAt", _SESSION + "asSigned",
+        _SESSION + "rawResult",
     ],
     _SESSION + "no_buffer_steps": [_RESUME_OPEN + "ParkRequest", _SESSION + "withSource", _SESSION + "asSigned"],
     _SESSION + "buffered_path": [
+        _SESSION + "rawResult",
         _SESSION + "requestFuelAt", _RESUME_EMITTED + _SESSION_ENTRIES["ParkRequest"] + _ARENA_FUEL,
         _RESUME_EMITTED + _SESSION_ENTRIES["PrepV"] + _ARENA_FUEL, _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
         _RESUME_EMITTED + "ins_store" + _ARENA_FUEL, _RESUME_EMITTED + _SESSION_ENTRIES["CopyBytes"] + _ARENA_FUEL,
@@ -10617,6 +11062,7 @@ _RESUME_DEPS = {
         _SESSION + "parkFuel",
     ],
     _SESSION + "request_calls": [
+        _SESSION + "rawResult",
         _SESSION + "request_steps", _SESSION + "requestAt", _SESSION + "stageBuffer", _SESSION + "fromPreparation",
         _SESSION + "emitPark", _RESUME_OPEN + "ParkRequest",
     ],
@@ -10628,6 +11074,7 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + _SESSION_ENTRIES["ParkRequest"] + _ARENA_FUEL, _RESUME_OPEN + "ParkRequest",
     ],
     _SESSION + "buffer_copyback": [
+        _SESSION + "rawResult",
         _SESSION + "buffered_emission", _SESSION + "add_destination", _SESSION + "copy_ready",
         _SESSION + "copyBackAt", _SESSION + "copyBackFuel", _SESSION + "sourceAt",
         _RESUME_EMITTED + _SESSION_ENTRIES["ParkRequest"] + _ARENA_FUEL,
@@ -10635,6 +11082,7 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + "create_block" + _ARENA_FUEL,
     ],
     _SESSION + "buffered_emission": [
+        _SESSION + "rawResult",
         _SESSION + "request_calls", _SESSION + "buffered_path", _SESSION + "prepared_binding",
         _SESSION + "local_stage", _TEMPORARY + "use_local", _SESSION + "staged_request",
         _RESUME_EMITTED + _SESSION_ENTRIES["ParkRequest"] + _ARENA_FUEL, _RESUME_OPEN + "ParkRequest",
@@ -10848,6 +11296,7 @@ _RESUME_DEPS = {
         _TRANSFER + "GuardOp.tag", _TRANSFER + "compareAt", _TRANSFER + "conversionAt",
     ],
     _PLAN_EMISSION + "inputs_exact": [
+        _PLAN_EMISSION + "commit_helpers",
         _PLAN_EMISSION + "plannedInputs", _PLAN_EMISSION + "reportedInputs", _PLAN_EMISSION + "Inputs.steps",
     ],
     _PLAN_EMISSION + "reported_binary": [
@@ -11035,7 +11484,9 @@ _RESUME_DEPS = {
     _PLAN_EMISSION + "tags_finite": [
         _PLAN_EMISSION + "withRead", _PLAN_EMISSION + "carryTag",
     ],
+    _PLAN_EMISSION + "walk_helpers": [_PLAN_EMISSION + "walk", _TEMPORARY + "afterUse"],
     _PLAN_EMISSION + "walk_step": [
+        _PLAN_EMISSION + "commit_helpers",
         _PLAN_EMISSION + "walkAt", _PLAN_EMISSION + "walkFuel", _PLAN_EMISSION + "sourceIndex",
         _PLAN_EMISSION + "readAt", _RESUME_OPEN + "Refresh4", _RESUME_OPEN + "Refresh8", _RESUME_EMITTED + "at64",
     ],
@@ -11103,6 +11554,7 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "RowInputs.row", _PLAN_EMISSION + "targetInst",
     ],
     _PLAN_EMISSION + "resolve_read": [
+        _PLAN_EMISSION + "commit_helpers",
         _PLAN_EMISSION + "receiver_exact", _PLAN_EMISSION + "resolving", _PLAN_EMISSION + "relay",
         _RESUME_OPEN + "ResolveOps", _PLAN_EMISSION + "noReadMask", _RESUME_EMITTED + "Body::resolve_operands" + _ARENA_FUEL,
         _RESUME_EMITTED + "$block_Body::resolve_operands_0" + _ARENA_FUEL,
@@ -11120,6 +11572,7 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "relay", _PLAN_EMISSION + "receivers",
     ],
     _PLAN_EMISSION + "resolve_values": [
+        _PLAN_EMISSION + "walk_helpers",
         _PLAN_EMISSION + "Current", _PLAN_EMISSION + "relayed", _PLAN_EMISSION + "resolve_read",
         _PLAN_EMISSION + "resolve_skipped", _PLAN_EMISSION + "refresh_exact", _PLAN_EMISSION + "projected_pair",
         _PLAN_EMISSION + "refreshed_operand", _PLAN_EMISSION + "override_pair",
@@ -11286,6 +11739,7 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + "$block_Body::publish_result_4" + _ARENA_FUEL,
     ],
     _PLAN_EMISSION + "publish_effect": [
+        _PLAN_EMISSION + "commit_helpers",
         _PLAN_EMISSION + "home_exact", _PLAN_EMISSION + "placed_exact", _PLAN_EMISSION + "publishAt",
         _RESUME_OPEN + "Publish", _PLAN_EMISSION + "cacheResult", _RESUME_EMITTED + "var_at",
     ] + _operand_deps("Publish", [], []),
@@ -11425,6 +11879,7 @@ _RESUME_DEPS = {
         _TRANSFER + "available_next", _RESUME_EMITTED + "double", _RESUME_EMITTED + "ins_iconcat" + _ARENA_FUEL,
     ] + _operand_deps("RawIconcat", [], []),
     _PLAN_EMISSION + "wide_steps": [
+        _PLAN_EMISSION + "commit_helpers",
         _PLAN_EMISSION + "wideAt", _RESUME_OPEN + "WideConst", _RESUME_EMITTED + "wide_const" + _ARENA_FUEL,
         _RESUME_EMITTED + "ins_iconst" + _ARENA_FUEL, _RESUME_EMITTED + "ins_iconcat" + _ARENA_FUEL,
     ],
@@ -11441,6 +11896,7 @@ _RESUME_DEPS = {
         _RESUME_OPEN + "ZeroOf",
     ] + _operand_deps("ZeroOf", [], []),
     _PLAN_EMISSION + "initialize_one": [
+        _PLAN_EMISSION + "commit_helpers",
         _PLAN_EMISSION + "initializedAt", _RESUME_OPEN + "Zeroed", _RESUME_EMITTED + "zeroed" + _ARENA_FUEL,
         _RESUME_EMITTED + "declare_var", _RESUME_EMITTED + "def_var" + _ARENA_FUEL, _RESUME_EMITTED + "zero_of" + _ARENA_FUEL,
     ],
@@ -11452,6 +11908,7 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "takeLanes", _RESUME_EMITTED + "Words::next",
     ],
     _PLAN_EMISSION + "register_loop": [
+        _PLAN_EMISSION + "commit_helpers",
         _PLAN_EMISSION + "declaring", _RESUME_OPEN + "Registers1", _PLAN_EMISSION + "initialize_register",
         _PLAN_EMISSION + "lane_count", _PLAN_EMISSION + "takeLanes", _PLAN_EMISSION + "addRegister",
         _PLAN_EMISSION + "finishRegisters", _RESUME_EMITTED + "$block_Body::declare_registers_1" + _ARENA_FUEL,
@@ -11466,6 +11923,9 @@ _RESUME_DEPS = {
     ],
     _PLAN_EMISSION + "lane_slice": [
         _PLAN_EMISSION + "next_lane", _PLAN_EMISSION + "takeLanes",
+    ],
+    _PLAN_EMISSION + "register_lane": [
+        _PLAN_EMISSION + "registerPacket", _RESUME_EMITTED + "Words::arg", _RESUME_EMITTED + "$block_Words::arg_0",
     ],
     _PLAN_EMISSION + "register_header": [
         _PLAN_EMISSION + "next_lane", _PLAN_EMISSION + "lane_slice", _PLAN_EMISSION + "decodedRegisters",
@@ -11654,6 +12114,7 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "fillBlocks", _PLAN_EMISSION + "BlockFill",
     ],
     _PLAN_EMISSION + "graph_exact": [
+        _PLAN_EMISSION + "commit_helpers",
         _PLAN_EMISSION + "entry_facts", _PLAN_EMISSION + "entry_capacity", _PLAN_EMISSION + "enter_graph",
         _PLAN_EMISSION + "fresh_graph_block", _PLAN_EMISSION + "graph_loop", _PLAN_EMISSION + "graphAt",
         _RESUME_OPEN + "GraphBlocks",
@@ -11762,7 +12223,257 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + "Body::field_home" + _ARENA_FUEL, _RESUME_EMITTED + "Body::graph_blocks" + _ARENA_FUEL,
         _RESUME_EMITTED + "Body::graph_homes" + _ARENA_FUEL,
     ],
+    _PLAN_EMISSION + "lookup_loop": [
+        _PLAN_EMISSION + "recentSlot", _PLAN_EMISSION + "searchPass", _RESUME_OPEN + "LookupLocal1",
+        _RESUME_EMITTED + "at64", _RESUME_EMITTED + "$block_Body::lookup_1" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "lookup_local_exact": [
+        _PLAN_EMISSION + "lookup_loop", _PLAN_EMISSION + "lookupLocalAt", _PLAN_EMISSION + "boundSlot",
+        _RESUME_OPEN + "LookupLocal",
+    ] + _operand_deps("LookupLocal", [5, 9], [1, 4, 8]),
+    _PLAN_EMISSION + "slot_origin": [
+        _PLAN_EMISSION + "recentSlot", _PLAN_EMISSION + "absentOffset",
+    ],
+    _PLAN_EMISSION + "slot_presence": [
+        _PLAN_EMISSION + "slot_origin", _PLAN_EMISSION + "Scoped", _PLAN_EMISSION + "boundSlot",
+    ],
+    _PLAN_EMISSION + "new_slot_exact": [
+        _PLAN_EMISSION + "slotBody", _RESUME_EMITTED + "Body::new_slot", _RESUME_EMITTED + "$block_Body::new_slot_0",
+        _RESUME_EMITTED + "$block_Body::new_slot_1", _RESUME_EMITTED + "$block_Body::new_slot_2",
+        _RESUME_EMITTED + "$block_Body::new_slot_3",
+    ],
+    _PLAN_EMISSION + "slot_installed": [
+        _PLAN_EMISSION + "Scoped", _PLAN_EMISSION + "slotBody", _PLAN_EMISSION + "localBinding",
+    ],
+    _PLAN_EMISSION + "slot_prefix": [
+        _PLAN_EMISSION + "recentSlot", _PLAN_EMISSION + "localBinding",
+    ],
+    _PLAN_EMISSION + "slot_resolves": [
+        _PLAN_EMISSION + "slot_prefix", _PLAN_EMISSION + "boundSlot",
+    ],
+    _PLAN_EMISSION + "bind_new": [
+        _PLAN_EMISSION + "commit_helpers",
+        _PLAN_EMISSION + "lookup_local_exact", _PLAN_EMISSION + "new_slot_exact", _PLAN_EMISSION + "RegisterStep",
+        _PLAN_EMISSION + "zeroBinding", _PLAN_EMISSION + "throughBinding", _PLAN_EMISSION + "throughSlot",
+        _PLAN_EMISSION + "bindingFuel", _PLAN_EMISSION + "slotFuel", _RESUME_OPEN + "GraphLocals6",
+        _RESUME_EMITTED + "zeroed" + _ARENA_FUEL, _RESUME_EMITTED + "$block_Body::graph_locals_6" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_7" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_9" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_10" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_11" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_12" + _ARENA_FUEL_BODY,
+    ],
+    _PLAN_EMISSION + "bind_existing": [
+        _PLAN_EMISSION + "lookup_local_exact", _PLAN_EMISSION + "reusedBinding", _PLAN_EMISSION + "promoteRegister",
+        _PLAN_EMISSION + "throughBinding", _PLAN_EMISSION + "throughSlot", _PLAN_EMISSION + "bindingFuel",
+        _PLAN_EMISSION + "slotFuel", _RESUME_OPEN + "GraphLocals6", _RESUME_EMITTED + "at64",
+        _RESUME_EMITTED + "at32", _RESUME_EMITTED + "$block_Body::graph_locals_6" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_8" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_9" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_13" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_14" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_15" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_16" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_17" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_18" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_19" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_20" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_21" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_22" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_23" + _ARENA_FUEL_BODY,
+        _RESUME_EMITTED + "$block_Body::graph_locals_24" + _ARENA_FUEL_BODY,
+    ],
+    _PLAN_EMISSION + "reused_scope": [
+        _PLAN_EMISSION + "reusedBinding", _PLAN_EMISSION + "Scoped", _PLAN_EMISSION + "boundSlot",
+    ],
+    _PLAN_EMISSION + "decode_local": [
+        _PLAN_EMISSION + "decodedLocal", _PLAN_EMISSION + "applyLocal", _PLAN_EMISSION + "bindingFuel",
+        _RESUME_OPEN + "GraphLocals1", _RESUME_EMITTED + "Words::next",
+        _RESUME_EMITTED + "$block_Body::graph_locals_1" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_2" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_4" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_5" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "local_stop": [
+        _RESUME_OPEN + "GraphLocals1", _RESUME_EMITTED + "$block_Body::graph_locals_1" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_3" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "graph_local_step": [
+        _PLAN_EMISSION + "decode_local", _PLAN_EMISSION + "graph_binding",
+        _PLAN_EMISSION + "InstalledBinding.equations", _RESUME_OPEN + "GraphLocals1",
+        _RESUME_OPEN + "GraphLocals6", _PLAN_EMISSION + "slotFuel",
+    ],
+    _PLAN_EMISSION + "spill_path": [
+        _RESUME_OPEN + "GraphLocals9", _PLAN_EMISSION + "throughSlot", _PLAN_EMISSION + "spillLocal",
+        _PLAN_EMISSION + "toDrop", _PLAN_EMISSION + "needsSpill", _PLAN_EMISSION + "appendLocal",
+        _PLAN_EMISSION + "commitSpill", _PLAN_EMISSION + "dropNeeded",
+        _RESUME_EMITTED + "at32", _RESUME_EMITTED + "at64",
+    ],
+    _PLAN_EMISSION + "spill_test": [
+        _PLAN_EMISSION + "slotFuel", _PLAN_EMISSION + "needsSpill", _PLAN_EMISSION + "appendLocal",
+        _RESUME_EMITTED + "$block_Body::graph_locals_9" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_25" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_26" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_27" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_28" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_29" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_30" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "drop_test": [
+        _PLAN_EMISSION + "dropFuel", _PLAN_EMISSION + "dropNeeded",
+        _RESUME_EMITTED + "$block_Body::graph_locals_33" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_34" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_35" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_36" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "spill_report": [
+        _PLAN_EMISSION + "spill_test", _PLAN_EMISSION + "drop_test",
+        _PLAN_EMISSION + "spillFuel", _PLAN_EMISSION + "dropFuel", _PLAN_EMISSION + "commitSpill",
+        _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_31" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_32" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "graph_local_spill": [
+        _PLAN_EMISSION + "graph_local_step", _PLAN_EMISSION + "spill_path", _PLAN_EMISSION + "spill_report",
+        _RESUME_OPEN + "GraphLocals1", _RESUME_OPEN + "GraphLocals6", _RESUME_OPEN + "GraphLocals9",
+        _RESUME_EMITTED + "$block_Body::graph_locals_1" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "tree_exact": [
+        _PLAN_EMISSION + "treeSteps",
+        _PLAN_EMISSION + "copyTree",
+        _PLAN_EMISSION + "appendTreeWord",
+        _PLAN_EMISSION + "treeDepth",
+        _RESUME_OPEN + "GraphLocals43", _RESUME_EMITTED + "Words::arg",
+        _RESUME_EMITTED + "$block_Body::graph_locals_43" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_44" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_45" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_46" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "finish_local": [
+        _PLAN_EMISSION + "tree_exact",
+        _PLAN_EMISSION + "finishLocal",
+        _PLAN_EMISSION + "finishAt",
+        _PLAN_EMISSION + "finishDepth",
+        _PLAN_EMISSION + "dropFuel",
+        _PLAN_EMISSION + "registerFields",
+        _PLAN_EMISSION + "registerDrop",
+        _RESUME_OPEN + "GraphLocals36", _RESUME_OPEN + "GraphLocals39", _RESUME_OPEN + "GraphLocals42",
+        _RESUME_EMITTED + "$block_Body::graph_locals_36" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_37" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_38" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_39" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_40" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_41" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_42" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::graph_locals_47" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "graph_local_iteration": [
+        _PLAN_EMISSION + "graph_local_spill", _PLAN_EMISSION + "finish_local",
+        _PLAN_EMISSION + "continueLocal", _PLAN_EMISSION + "continueFuel",
+        _PLAN_EMISSION + "spillFuel", _PLAN_EMISSION + "finishDepth",
+        _RESUME_EMITTED + "$block_Body::graph_locals_1" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "slot_create": [
+        _RESUME_EMITTED + "create_stack_slot", _RESUME_EMITTED + "Builder::stack_slot",
+        _RESUME_EMITTED + "Builder::ok", _PLAN_EMISSION + "savedSlot",
+    ],
+    _PLAN_EMISSION + "spill_allocation": [
+        _PLAN_EMISSION + "slot_create", _PLAN_EMISSION + "spillWidth", _TRANSFER + "narrow",
+        _RESUME_EMITTED + "create_stack_slot", _RESUME_EMITTED + "ty_i128",
+    ],
+    _PLAN_EMISSION + "spill_start": [
+        _RESUME_OPEN + "Spill", _PLAN_EMISSION + "startSpill", _PLAN_EMISSION + "planSlot",
+        _PLAN_EMISSION + "spillWidth", _RESUME_EMITTED + "value_type", _RESUME_EMITTED + "create_stack_slot",
+    ],
+    _PLAN_EMISSION + "slot_report": [
+        _PLAN_EMISSION + "allocateFuel", _PLAN_EMISSION + "planSlot",
+        _RESUME_EMITTED + "$block_Body::spill_3" + _ARENA_FUEL,
+        _RESUME_EMITTED + "ins_stack_addr" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::spill_4" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "spill_start_report": [
+        _PLAN_EMISSION + "slot_report", _PLAN_EMISSION + "allocateFuel", _PLAN_EMISSION + "spillWidth",
+        _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL, _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::spill_0" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::spill_1" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::spill_2" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "graph_binding": [
+        _PLAN_EMISSION + "InstalledBinding", _PLAN_EMISSION + "initialize_register", _PLAN_EMISSION + "bind_new",
+        _PLAN_EMISSION + "bind_existing", _PLAN_EMISSION + "reused_scope", _PLAN_EMISSION + "slot_installed",
+        _PLAN_EMISSION + "slot_resolves", _PLAN_EMISSION + "slot_presence",
+        _RESUME_EMITTED + "Body::lookup" + _ARENA_FUEL,
+        _RESUME_EMITTED + "Body::new_slot", _RESUME_EMITTED + "zeroed" + _ARENA_FUEL,
+    ],
     _PLAN_EMISSION + "zero_modulus": [_PLAN_EMISSION + "planned_word", _TRANSFER + "WordOp.value"],
+    _TEMPORARY + "missing_word": [_RESUME_EMITTED + "invalid"],
+    _TEMPORARY + "trace_step": [
+        _TEMPORARY + "traceAt", _RESUME_OPEN + "Search1", _RESUME_EMITTED + "invalid", _TEMPORARY + "Hop",
+        _TEMPORARY + "parent", _TEMPORARY + "marked", _TEMPORARY + "stampBlock",
+    ],
+    _TEMPORARY + "trace_path": [
+        _TEMPORARY + "Hop", _TEMPORARY + "parent", _TEMPORARY + "marked", _RESUME_EMITTED + "invalid",
+        _TEMPORARY + "stampBlock", _RESUME_EMITTED + "Ssa::get_def" + _ARENA_FUEL,
+    ] + [_RESUME_EMITTED + _resume_label("Search" + str(i)) + _ARENA_FUEL_BODY for i in _RESOLVER_RECURSION["Search"]],
+    _TEMPORARY + "trace_exact": [
+        _TEMPORARY + "trace_step", _TEMPORARY + "trace_path", _TEMPORARY + "lookup_exact", _TEMPORARY + "Reaches",
+        _TEMPORARY + "pushed",
+    ],
+    _TEMPORARY + "search_start": [
+        _TEMPORARY + "searchAt", _TEMPORARY + "traceAt", _RESUME_OPEN + "Search", _RESUME_OPEN + "Search1",
+        _TEMPORARY + "nextSearch",
+    ],
+    _TEMPORARY + "search_exact": [
+        _TEMPORARY + "search_start", _TEMPORARY + "trace_exact", _RESUME_EMITTED + "Ssa::find_var" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "cache_room": [
+        _TEMPORARY + "defined_again", _TEMPORARY + "CacheSpace", _TEMPORARY + "Defined", _TEMPORARY + "set_lengths",
+    ],
+    _TEMPORARY + "cache_done": [_TEMPORARY + "cacheAt", _RESUME_OPEN + "Local5"],
+    _TEMPORARY + "cache_step": [
+        _TEMPORARY + "Defined.frame",
+        _TEMPORARY + "cacheAt", _RESUME_OPEN + "Local5", _TEMPORARY + "defineAt", _RESUME_EMITTED + "invalid",
+        _RESUME_EMITTED + "Ssa::def_var" + _ARENA_FUEL,
+    ] + [_RESUME_EMITTED + _resume_label("Local" + str(i)) + _ARENA_FUEL_BODY for i in _RESOLVER_RECURSION["Local"]],
+    _TEMPORARY + "cache_cons": [
+        _TEMPORARY + "cache_done", _TEMPORARY + "cache_room", _TEMPORARY + "cache_step", _TEMPORARY + "define_read",
+        _TEMPORARY + "saved_stacks", _TEMPORARY + "Caches",
+    ],
+    _TEMPORARY + "cache_exact": [_TEMPORARY + "cache_cons", _TEMPORARY + "cache_done", _TEMPORARY + "Reaches"],
+    _TEMPORARY + "Reaches.frame": [_TEMPORARY + "Reaches", _TEMPORARY + "stampBlock"],
+    _TEMPORARY + "CacheSpace.transfer": [_TEMPORARY + "CacheSpace", _TEMPORARY + "seek_keys", _TEMPORARY + "Indexed"],
+    _TEMPORARY + "remote_step": [
+        _TEMPORARY + "checkHere", _TEMPORARY + "Remote.atDepth", _RESUME_OPEN + "Local", _TEMPORARY + "cacheAt",
+        _TEMPORARY + "searchAt", _RESUME_EMITTED + "invalid",
+    ],
+    _TEMPORARY + "remote_path": [
+        _RESUME_EMITTED + "Ssa::use_var_nonlocal" + _ARENA_FUEL, _RESUME_EMITTED + "Ssa::find_var" + _ARENA_FUEL,
+        _RESUME_EMITTED + "invalid",
+    ],
+    _TEMPORARY + "remote_lookup": [
+        _TEMPORARY + "remote_step", _TEMPORARY + "remote_path", _TEMPORARY + "Reaches.frame",
+        _TEMPORARY + "CacheSpace.transfer", _TEMPORARY + "lookup_exact", _TEMPORARY + "search_exact",
+        _TEMPORARY + "cache_exact",
+    ],
+    _TEMPORARY + "remote_resolver": [
+        _TEMPORARY + "remote_lookup", _TEMPORARY + "pop_local", _RESUME_OPEN + "Fetch",
+        _RESUME_EMITTED + "Ssa::use_var" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "builder_remote": [
+        _TEMPORARY + "remote_resolver", _TEMPORARY + "effects_none", _TEMPORARY + "ensured_types",
+        _TRANSFER + "ensure_ready", _TRANSFER + "ensure_layout", _TEMPORARY + "cleared_read", _RESUME_OPEN + "Read",
+        _RESUME_EMITTED + "Builder::use_var" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "use_remote": [
+        _TEMPORARY + "builder_remote", _TEMPORARY + "useAt", _RESUME_OPEN + "Use",
+        _RESUME_EMITTED + "use_var" + _ARENA_FUEL, _TEMPORARY + "afterRemote",
+    ],
+    _TEMPORARY + "stopped_search": [
+        _TEMPORARY + "Reaches", _TEMPORARY + "Hop", _TEMPORARY + "marked", _TEMPORARY + "parent",
+    ],
+    _TEMPORARY + "nearest_definition": [
+        _TEMPORARY + "Reaches", _TEMPORARY + "Hop", _TEMPORARY + "stampBlock", _TEMPORARY + "valueAt",
+    ],
     _TEMPORARY + "local_hit": [
         _TEMPORARY + "lookup_exact", _RESUME_OPEN + "Local", _TEMPORARY + "checkHere", _TEMPORARY + "pushed",
         _RESUME_EMITTED + "Ssa::use_var_nonlocal" + _ARENA_FUEL,
@@ -11923,6 +12634,7 @@ _RESUME_DEPS = {
         _TEMPORARY + "edit_exact", _TEMPORARY + "fresh_path", _TEMPORARY + "resized_path",
         _TEMPORARY + "defineAt",
     ] + _guard_deps("U", ["U8", "U12"]),
+    _TEMPORARY + "Defined.frame": [_TEMPORARY + "Defined.placed", _TEMPORARY + "install", _TEMPORARY + "Rehashed.kept"],
     _TEMPORARY + "define_read": [
         _TEMPORARY + "prep", _TEMPORARY + "define_exact", _TEMPORARY + "find_total", _TEMPORARY + "installed",
         _TEMPORARY + "retained", _TEMPORARY + "set_indexed", _TEMPORARY + "key_identity", _TEMPORARY + "sentinel",
@@ -11935,10 +12647,12 @@ _RESUME_DEPS = {
         _TRANSFER + "no_error",
     ],
     _TEMPORARY + "assign": [
+        _TEMPORARY + "Defined.frame",
         _RESUME_OPEN + "W", _TEMPORARY + "defineVar", _TRANSFER + "accepted_value",
         _RESUME_EMITTED + "Builder::def_var" + _ARENA_FUEL, _RESUME_EMITTED + "Func::value_type",
     ] + _guard_deps("W", []),
     _TEMPORARY + "undeclared": [
+        _TRANSFER + "fail_frame",
         _RESUME_OPEN + "W", _TEMPORARY + "defineVar", _TRANSFER + "accepted_value",
         _RESUME_EMITTED + "Builder::fail",
     ],
@@ -12155,6 +12869,7 @@ _RESUME_DEPS = {
         _TRANSFER + "conversionAt", _RESUME_OPEN + "K", _RESUME_EMITTED + "single",
     ] + _guard_deps("K", []),
     _TRANSFER + "conversion_denied": [
+        _TRANSFER + "fail_frame",
         _TRANSFER + "conversionAt", _RESUME_OPEN + "K", _RESUME_EMITTED + "Builder::fail",
         _RESUME_EMITTED + "Builder::convert" + _ARENA_FUEL,
     ],
@@ -12184,14 +12899,20 @@ _RESUME_DEPS = {
     ],
     _TRANSFER + "emitter_condition": [_RESUME_EMITTED + "cc_of", _TRANSFER + "GuardOp.code"],
     _TRANSFER + "forward_branch": [
+        _TRANSFER + "push_frame",
+        _TRANSFER + "packed_frame",
         _TRANSFER + "accepted_value", _TRANSFER + "accepted_block", _TRANSFER + "dest_exact",
         _TRANSFER + "pack_exact", _TRANSFER + "all_checked", _TRANSFER + "forkExec", _TRANSFER + "forkFuel",
         _RESUME_OPEN + "Q", _RESUME_EMITTED + "single",
     ] + _guard_deps("Q", []),
     _TRANSFER + "branch_run": [
+        _TRANSFER + "mark_frame", _TRANSFER + "register_pair_frame",
+        _TRANSFER + "make_inst_frame", _TRANSFER + "register_frame",
         _TRANSFER + "actualBuild", _TRANSFER + "emitBranch", _TRANSFER + "no_results", _RESUME_OPEN + "B",
     ],
     _TRANSFER + "branch_fuel": [
+        _TRANSFER + "mark_frame", _TRANSFER + "register_pair_frame",
+        _TRANSFER + "make_inst_frame", _TRANSFER + "register_frame",
         _TRANSFER + "no_results", _TRANSFER + "emitBranch", _RESUME_EMITTED + "Builder::build" + _ARENA_FUEL,
         _RESUME_EMITTED + _resume_label("B11") + _ARENA_FUEL, _RESUME_EMITTED + _resume_label("B14") + _ARENA_FUEL,
         _RESUME_EMITTED + _resume_label("B15") + _ARENA_FUEL,
@@ -12223,7 +12944,7 @@ _RESUME_DEPS = {
         _TRANSFER + "branch_stored", _TRANSFER + "branch_rows", _TRANSFER + "mark_fields", _TRANSFER + "recordBoth",
     ],
     _TRANSFER + "branch_denied": [_TRANSFER + "ready_iff", _TRANSFER + "branchAt", _TRANSFER + "forkFuel"],
-    _TRANSFER + "invalid_condition": [_TRANSFER + "rejected_value", _TRANSFER + "branchAt", _TRANSFER + "forkFuel"],
+    _TRANSFER + "invalid_condition": [_TRANSFER + "valid_frame", _TRANSFER + "rejected_value", _TRANSFER + "branchAt", _TRANSFER + "forkFuel"],
     _TRANSFER + "branch_selected": [
         _TRANSFER + "branchDecision", _TRANSFER + "branch_rows", _TRANSFER + "branch_condition",
     ],
@@ -12240,6 +12961,7 @@ _RESUME_DEPS = {
         _RESUME_OPEN + "I", _RESUME_EMITTED + "truthy", _RESUME_EMITTED + "Builder::ty_of",
     ] + _guard_deps("I", []),
     _TRANSFER + "compare_bad_code": [
+        _TRANSFER + "fail_frame",
         _TRANSFER + "compareAt", _RESUME_OPEN + "I", _RESUME_EMITTED + "Builder::fail",
         _RESUME_EMITTED + "Builder::icmp" + _ARENA_FUEL,
     ],
@@ -12323,15 +13045,22 @@ _RESUME_DEPS = {
     ],
     _TRANSFER + "straight_build": [_TRANSFER + "ensure_layout", _TRANSFER + "straight_run", _TRANSFER + "straight_report"],
     _TRANSFER + "single_run": [
+        _TRANSFER + "make_inst_frame", _TRANSFER + "direct_result",
+        _TRANSFER + "packed_frame",
         _TRANSFER + "oneAt", _TRANSFER + "oneAnswer", _RESUME_OPEN + "O", _TRANSFER + "no_error",
     ],
     _TRANSFER + "single_report": [
+        _TRANSFER + "make_inst_frame", _TRANSFER + "direct_result",
+        _TRANSFER + "packed_frame",
         _TRANSFER + "oneAnswer", _TRANSFER + "no_error", _RESUME_EMITTED + "Builder::one" + _ARENA_FUEL,
     ],
     _TRANSFER + "single_exact": [
-        _TRANSFER + "single_run", _TRANSFER + "single_report", _TRANSFER + "straight_build",
+        _TRANSFER + "single_run", _TRANSFER + "single_report", _TRANSFER + "ensure_layout",
         _TRANSFER + "pack_exact", _TRANSFER + "all_checked", _TRANSFER + "arguments_iff",
     ] + _guard_deps("O", []),
+    _TRANSFER + "single_build_agreement": [
+        _TRANSFER + "single_exact", _TRANSFER + "straight_build", _TRANSFER + "oneAnswer",
+    ],
     _TRANSFER + "binary_exact": [
         _TRANSFER + "single_exact", _TRANSFER + "binaryAt", _TRANSFER + "accepted_value",
         _RESUME_EMITTED + "Builder::ty_of", _RESUME_EMITTED + "pair", _RESUME_OPEN + "N",
@@ -12421,7 +13150,21 @@ _RESUME_DEPS = {
     ] + _guard_deps("F", ["F4", "F5"]),
     _TRANSFER + "mark_set": [_TRANSFER + "mark", _TRANSFER + "extraStatus"],
     _TRANSFER + "marked_size": [_TRANSFER + "markAt", _TRANSFER + "mark_fields"],
+    _TRANSFER + "make_inst_frame": [_RESUME_EMITTED + "Func::make_inst"],
+    _TRANSFER + "push_frame": [_TRANSFER + "push"],
+    _TRANSFER + "direct_result": [_TRANSFER + "singleResult", _RESUME_EMITTED + "Func::make_result"],
+    _TRANSFER + "result_agreement": [
+        _TRANSFER + "one_result", _TRANSFER + "direct_result", _RESUME_EMITTED + "Func::make_results" + _ARENA_FUEL,
+    ],
+    _TRANSFER + "packed_frame": [_TRANSFER + "packed"],
+    _TRANSFER + "mark_frame": [_TRANSFER + "markAt", _TRANSFER + "mark", _TRANSFER + "extraStatus"],
+    _TRANSFER + "prepare_frame": [_TRANSFER + "prepare", _TRANSFER + "expand", _TRANSFER + "extendSsa"],
+    _TRANSFER + "prepared_fields": [_TRANSFER + "prepare_frame"],
+    _TRANSFER + "register_pair_frame": [_TRANSFER + "register_frame"],
+    _TRANSFER + "register_frame": [_TRANSFER + "register", _TRANSFER + "prepared_fields"],
+    _TRANSFER + "fail_frame": [_RESUME_EMITTED + "Builder::fail", _RESUME_EMITTED + "$block_Builder::fail_0"],
     _TRANSFER + "ensure_layout": [
+        _TRANSFER + "mark_frame",
         _TRANSFER + "set_status", _RESUME_OPEN + "H", _TRANSFER + "ensure",
         _RESUME_EMITTED + "Func::append_block", _RESUME_EMITTED + "Builder::is_filled",
     ] + _guard_deps("H", []),
@@ -12433,6 +13176,7 @@ _RESUME_DEPS = {
     ] + _guard_deps("L", ["L8", "L10"]),
     _TRANSFER + "declaration_loop": [_TRANSFER + "declared", _TRANSFER + "declare_step", _TRANSFER + "expand"],
     _TRANSFER + "predecessor": [
+        _TRANSFER + "prepared_fields",
         _TRANSFER + "declaration_loop", _TRANSFER + "list_exact", _RESUME_OPEN + "C", _TRANSFER + "register",
         _RESUME_EMITTED + "Ssa::declare_block_predecessor" + _ARENA_FUEL,
     ],
@@ -12440,11 +13184,13 @@ _RESUME_DEPS = {
         _RESUME_OPEN + "R", _RESUME_OPEN + "R1", _RESUME_EMITTED + "Func::put_inst", _TRANSFER + "noResults",
     ] + _guard_deps("R", ["R2", "R4"]),
     _TRANSFER + "build_run": [
+        _TRANSFER + "make_inst_frame", _TRANSFER + "register_frame", _TRANSFER + "mark_frame",
         _RESUME_OPEN + "B", _TRANSFER + "actualBuild", _TRANSFER + "no_results", _TRANSFER + "emitJump",
         _RESUME_EMITTED + "Func::make_inst", _RESUME_EMITTED + "Func::append_inst", _RESUME_EMITTED + "Func::set_srcloc",
         _RESUME_EMITTED + "is_terminator",
     ],
     _TRANSFER + "build_fuel": [
+        _TRANSFER + "make_inst_frame", _TRANSFER + "register_frame", _TRANSFER + "mark_frame",
         _TRANSFER + "no_results", _TRANSFER + "emitJump", _TRANSFER + "recorded", _RESUME_EMITTED + "Func::dest",
     ] + _guard_deps("B", ["B21", "B23", "B24", "B25", "B26", "B27", "B28", "B29", "B30", "B31", "B32", "B33"]),
     _TRANSFER + "build_jump": [
@@ -12479,6 +13225,7 @@ _RESUME_DEPS = {
     ],
     _TRANSFER + "stored_operands": [_TRANSFER + "kept_enter", _TRANSFER + "jumpOperands", _TRANSFER + "placedRow"],
     _TRANSFER + "build_denied": [
+        _TRANSFER + "fail_frame",
         _TRANSFER + "actualBuild", _RESUME_EMITTED + "Builder::fail", _RESUME_EMITTED + "Builder::build" + _ARENA_FUEL,
         _RESUME_EMITTED + "Builder::is_filled", _RESUME_OPEN + "H", _RESUME_OPEN + "B",
     ],
@@ -12497,9 +13244,11 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + "row", _RESUME_EMITTED + "Builder::build" + _ARENA_FUEL,
     ] + _guard_deps("J", []),
     _TRANSFER + "blocked_jump": [
+        _TRANSFER + "block_frame",
         _TRANSFER + "ready_iff", _TRANSFER + "rejected_block", _TRANSFER + "jumpFuel", _RESUME_OPEN + "J",
     ],
     _TRANSFER + "invalid_operand": [
+        _TRANSFER + "arguments_frame",
         _TRANSFER + "all_checked", _TRANSFER + "arguments_iff", _TRANSFER + "jumpFuel", _RESUME_OPEN + "J",
     ],
     _TRANSFER + "state_jump": [_TRANSFER + "forward_jump", _TRANSFER + "pending", _TRANSFER + "jumpData"],
@@ -12525,7 +13274,10 @@ _RESUME_DEPS = {
     _TRANSFER + "rejected_block": [
         _TRANSFER + "valid_index", _RESUME_EMITTED + "Builder::valid_block", _RESUME_EMITTED + "Builder::fail",
     ],
-    _TRANSFER + "argument_loop": [_RESUME_OPEN + "X1", _TRANSFER + "checkedArgs", _RESUME_EMITTED + "Builder::valid"],
+    _TRANSFER + "valid_frame": [_RESUME_EMITTED + "Builder::valid", _RESUME_EMITTED + "$block_Builder::valid_0"],
+    _TRANSFER + "block_frame": [_RESUME_EMITTED + "Builder::valid_block", _RESUME_EMITTED + "$block_Builder::valid_block_0"],
+    _TRANSFER + "arguments_frame": [_TRANSFER + "valid_frame", _TRANSFER + "checkedArgs"],
+    _TRANSFER + "argument_loop": [_TRANSFER + "valid_frame", _RESUME_OPEN + "X1", _TRANSFER + "checkedArgs", _RESUME_EMITTED + "Builder::valid"],
     _TRANSFER + "all_checked": [_RESUME_OPEN + "X", _TRANSFER + "argument_loop"] + _guard_deps("X", ["X6", "X8"]),
     _TRANSFER + "arguments_iff": [_TRANSFER + "accepted_value", _TRANSFER + "rejected_value", _TRANSFER + "checkedArgs"],
     _TRANSFER + "jump_checked": [
@@ -12653,8 +13405,8 @@ _RESUME_DEPS = {
 }
 
 _LOOKUP_DEPS = {
-    _INTER + "grow_inner_empty": [_INTER + "placed", _OPEN_LOOKUP + "G10"],
-    _INTER + "grow_inner_busy": [_INTER + "Inner", _OPEN_LOOKUP + "G10"],
+    _INTER + "grow_inner_empty": [_INTER + "placed", _OPEN_LOOKUP + "G7"],
+    _INTER + "grow_inner_busy": [_INTER + "Inner", _OPEN_LOOKUP + "G7"],
     _INTER + "grow_outer_read": [_INTER + "Outer", _OPEN_LOOKUP + "G1"],
     _INTER + "grow_outer_done": [_INTER + "Outer", _OPEN_LOOKUP + "G1"],
     _INTER + "grow_over_chain": [
@@ -12815,9 +13567,9 @@ _LOOKUP_DEPS = {
     _INTER + "memory_view": [_INTER + "slice_ir_exact", _INTER + "slice_bytes", _INTER + "SourceMemory"],
     _INTER + "memory_accepts": [_INTER + "slice_ir_exact", _INTER + "accepted_iff"],
     _INTER + "memory_registration": [_INTER + "accepted_registration", _INTER + "memory_accepts", _INTER + "memory_view"],
-    _INTER + "read_plus": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + "const$BYTE_INFO"],
-    _INTER + "read_le": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + "const$BYTE_INFO"],
-    _INTER + "read_mask": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + "const$BYTE_INFO"],
+    _INTER + "read_plus": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + LEXER_BYTE_TABLE],
+    _INTER + "read_le": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + LEXER_BYTE_TABLE],
+    _INTER + "read_mask": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + LEXER_BYTE_TABLE],
     _INTER + "field_exact": [_LOOKUP_EMITTED + "field"],
     _INTER + "lead_le": [
         _INTER + "read_le", _LOOKUP_EMITTED + "punctuation", _LOOKUP_EMITTED + "punct", _LOOKUP_EMITTED + "k_le",
@@ -12847,7 +13599,7 @@ _LOOKUP_DEPS = {
     ],
     _INTER + "scanned_registration": [
         _INTER + "arithmetic_scan", _INTER + "pushed_registration", _LOOKUP_EMITTED + "punctuation",
-        _LOOKUP_EMITTED + "const$BYTE_INFO", _LOOKUP_EMITTED + "push_token", _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
+        _LOOKUP_EMITTED + LEXER_BYTE_TABLE, _LOOKUP_EMITTED + "push_token", _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
     ],
     _INTER + "octet_or": [_INTER + "octet"],
     _INTER + "octet_shift": [_INTER + "octet"],
@@ -12880,7 +13632,7 @@ _LOOKUP_DEPS = {
         _INTER + "header_exact", _INTER + "packed_window", _INTER + "read_eight", _INTER + "route_operators",
         _INTER + "arithmetic_scan", _INTER + "operator_profile", _INTER + "dispatch_pair", _INTER + "scannedPair",
         _INTER + "slice_exact", _INTER + "intern_exact", _INTER + "register_text_exact", _INTER + "registered_step",
-        _LOOKUP_EMITTED + "const$BYTE_INFO", _LOOKUP_EMITTED + "punctuation", _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
+        _LOOKUP_EMITTED + LEXER_BYTE_TABLE, _LOOKUP_EMITTED + "punctuation", _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
     ],
     _INTER + "observed_exact": [
         _INTER + "Observed", _INTER + "readIR", _INTER + "sourceIR", _INTER + "header_exact",
@@ -13368,6 +14120,7 @@ _LOOKUP_DEPS = {
         _LOOKUP_EMITTED + _lookup_label("s") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("v") + _ARENA_FUEL,
     ],
     _INTER + "editor_exact": [
+        _INTER + "rowFields", _INTER + "valFields",
         _INTER + "restore_exact", _INTER + "index_exact", _INTER + "contextual_exact", _INTER + "resetInput",
         _INTER + "resetFields", _OPEN_LOOKUP + "e", _LOOKUP_EMITTED + _lookup_label("e") + _ARENA_FUEL,
     ],
@@ -13583,6 +14336,7 @@ _LOOKUP_DEPS = {
         _INTER + "targets_short", _INTER + "target_complete",
     ],
     _INTER + "symbol_step": [
+        _INTER + "fresh_fields",
         _INTER + "symbolProbe", _OPEN_LOOKUP + "Probe4", _OPEN_LOOKUP + "Fresh", _INTER + "SlotMatch",
         _INTER + "slotTag", _INTER + "slotPrefix", _LOOKUP_EMITTED + "u64_at",
     ],
@@ -13642,6 +14396,7 @@ _LOOKUP_DEPS = {
         _LOOKUP_EMITTED + "u64_at",
     ],
     _INTER + "move_used": [
+        _INTER + "slotFields",
         _OPEN_LOOKUP + "Grow1", _LOOKUP_EMITTED + _lookup_label("Grow1") + _ARENA_FUEL,
         _LOOKUP_EMITTED + _lookup_label("Slot") + _ARENA_FUEL, _INTER + "moveLoop", _INTER + "savedHash",
         _INTER + "slotWrite", _LOOKUP_EMITTED + "u64_at",
@@ -13867,6 +14622,7 @@ _LOOKUP_DEPS = {
         _INTER + "lower_count", _INTER + "cast_context", _INTER + "grammar_kind", _GRAMMAR_CAST + "targets",
     ],
     _INTER + "fresh_any": [
+        _INTER + "growthFields",
         _INTER + "symCode", _INTER + "freshID", _INTER + "freshTag", _INTER + "freshTable", _INTER + "fullSlots",
         _OPEN_LOOKUP + "Fresh",
     ],
@@ -13918,6 +14674,7 @@ _LOOKUP_DEPS = {
     ],
     _INTER + "probe_walk": [_INTER + "symbol_free", _INTER + "slotTag", _INTER + "slotMask", _INTER + "visit"],
     _INTER + "probe_fresh_step": [
+        _INTER + "freshFields",
         _INTER + "probeFuel", _LOOKUP_EMITTED + _lookup_label("Probe4") + _ARENA_FUEL,
         _LOOKUP_EMITTED + _lookup_label("Fresh") + _ARENA_FUEL, _INTER + "slotTag", _INTER + "slotOffset",
     ],
@@ -13932,6 +14689,7 @@ _LOOKUP_DEPS = {
     ],
     _INTER + "settles_shift": [_INTER + "Settles"],
     _INTER + "probe_settles": [
+        _INTER + "fresh_fields",
         _INTER + "probe_walk", _INTER + "symbol_step", _INTER + "probe_fresh_step", _INTER + "probe_compare",
         _INTER + "probe_miss", _INTER + "settles_shift", _INTER + "SlotMatch",
     ],
@@ -14024,7 +14782,7 @@ _LOOKUP_DEPS = {
     _INTER + "saved_enter": [_INTER + "enteredDepth", _INTER + "saved_halt"],
     _INTER + "saved_wrap": [_INTER + "WrapperResult", _INTER + "restoreDepth", _INTER + "saved_halt"],
     _INTER + "saved_first": [
-        _INTER + "saved_bump", _INTER + "saved_wrap", _INTER + "FirstOperand", _INTER + "IndexCalls",
+        _INTER + "saved_bump", _INTER + "saved_wrap", _INTER + "saved_error", _INTER + "FirstOperand", _INTER + "IndexCalls",
     ],
     _INTER + "saved_after_cast": [
         _INTER + "saved_bump", _INTER + "saved_error", _INTER + "saved_record", _INTER + "CastPath",
@@ -14070,7 +14828,7 @@ _LOOKUP_DEPS = {
     _INTER + "wrapper_same": [_INTER + "WrapperResult", _INTER + "halt_unique", _INTER + "innerExpr"],
     _INTER + "body_deeper": [_INTER + "bodyState", _LOOKUP_EMITTED + "inc"],
     _INTER + "bump_depth": [_INTER + "afterBump", _INTER + "ToOperator"],
-    _INTER + "first_depth": [_INTER + "FirstOperand", _INTER + "wrapper_depth", _INTER + "bump_depth"],
+    _INTER + "first_depth": [_INTER + "FirstOperand", _INTER + "wrapper_depth", _INTER + "bump_depth", _INTER + "error_depth"],
     _INTER + "first_same": [
         _INTER + "Deeper", _INTER + "FirstOperand", _INTER + "settles_unique", _INTER + "wrapper_same",
         _INTER + "bump_depth", _INTER + "body_deeper", _INTER + "room_skip",
@@ -14096,6 +14854,7 @@ _LOOKUP_DEPS = {
         _INTER + "Iteration", _INTER + "gate_depth", _INTER + "cast_depth", _INTER + "rhs_depth",
     ],
     _INTER + "step_same": [
+        _INTER + "expr_mono",
         _INTER + "Iteration", _INTER + "halt_unique", _INTER + "cast_same", _INTER + "rhs_same",
         _INTER + "deeper_mono", _INTER + "gate_depth",
     ],
@@ -14104,6 +14863,7 @@ _LOOKUP_DEPS = {
         _INTER + "iteration_progress",
     ],
     _INTER + "binary_same": [
+        _INTER + "binary_pair_same",
         _INTER + "CoreBinaryResult", _INTER + "first_same", _INTER + "first_depth", _INTER + "trace_same",
         _INTER + "deeper_mono", _INTER + "prefix_room",
     ],
@@ -14188,6 +14948,43 @@ _LOOKUP_DEPS = {
     ],
     _INTER + "linked_expression": [
         _INTER + "dispatch_links", _INTER + "dispatch_frame", _INTER + "linked_frames", _INTER + "VariantFrames",
+    ],
+    _INTER + "expr_mono": [_INTER + "DeeperExpr"],
+    _INTER + "binary_pair_same": [
+        _INTER + "CoreBinaryResult", _INTER + "first_same", _INTER + "first_depth", _INTER + "trace_same",
+        _INTER + "deeper_mono", _INTER + "prefix_room", _INTER + "expr_mono",
+    ],
+    _INTER + "dispatch_same": [
+        _INTER + "DispatchLinks", _INTER + "Deeper", _INTER + "settles_unique", _INTER + "wrapper_same",
+        _INTER + "body_deeper", _INTER + "expression_dispatch",
+    ],
+    _INTER + "configure_frame": [
+        _INTER + "LinkedImports", _INTER + "ExpressionLayer", _INTER + "BinaryImports", _INTER + "configured",
+    ],
+    _INTER + "linked_next": [
+        _INTER + "LinkedStep", _INTER + "linked_expression", _INTER + "configure_frame", _INTER + "next_body",
+    ],
+    _INTER + "linked_same": [
+        _INTER + "LinkedStep", _INTER + "dispatch_same", _INTER + "imported_frame", _INTER + "configure_frame",
+        _INTER + "binary_pair_same", _INTER + "deeper_mono",
+    ],
+    _INTER + "joint_layers": [
+        _INTER + "JointLayers", _INTER + "linked_same", _INTER + "depth_decreases", _INTER + "depth_room",
+    ],
+    _INTER + "joint_close": [
+        _INTER + "joint_layers", _INTER + "linked_same", _INTER + "linked_next", _INTER + "diagonalBody",
+        _INTER + "depth_room", _INTER + "depth_decreases",
+    ],
+    _INTER + "joint_parser": [
+        _INTER + "LinkedStep", _INTER + "diagonalBody", _INTER + "joint_close", _INTER + "linked_next",
+    ],
+    _INTER + "joint_unique": [
+        _INTER + "joint_layers", _INTER + "dispatch_same", _INTER + "depthRoom", _INTER + "configured",
+    ],
+    _INTER + "joint_execution": [
+        _INTER + "joint_parser", _INTER + "wrapper_total", _INTER + "imported_frame", _INTER + "configure_frame",
+        _INTER + "room_wrapper", _INTER + "saved_wrap", _LOOKUP_EMITTED + _lookup_label("f") + _ARENA_FUEL,
+        _INTER + "CoreBinaryRuns", _INTER + "DispatchLinks", _INTER + "IndexCalls",
     ],
     _INTER + "cast_factor": [
         _INTER + "castIR", _INTER + "shebangIR", _INTER + "castBytes", _INTER + "castChoice",
@@ -14458,29 +15255,29 @@ _LOOKUP_DEPS = {
     _INTER + "halt_order": [_INTER + "Exhausted", _INTER + "drain_order", _INTER + "drain_frame"],
     _INTER + "wrapper_order": [_INTER + "WrapperResult", _INTER + "halt_order", _INTER + "innerExpr", _INTER + "bodyState"],
     _INTER + "select_option": [
-        _INTER + "optionFlag", _OPEN_LOOKUP + "z25", _LOOKUP_EMITTED + "surface_operator",
-        _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z29") + _ARENA_FUEL,
+        _INTER + "optionFlag", _OPEN_LOOKUP + "z37", _LOOKUP_EMITTED + "surface_operator",
+        _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z41") + _ARENA_FUEL,
     ],
     _INTER + "select_cast": [
-        _INTER + "castFlag", _OPEN_LOOKUP + "z29",
-        _LOOKUP_EMITTED + _lookup_label("z29") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z38") + _ARENA_FUEL,
+        _INTER + "castFlag", _OPEN_LOOKUP + "z41",
+        _LOOKUP_EMITTED + _lookup_label("z41") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z50") + _ARENA_FUEL,
     ],
     _INTER + "select_power": [
-        _INTER + "operatorPower", _INTER + "powerCost", _OPEN_LOOKUP + "z38",
-        _LOOKUP_EMITTED + _lookup_label("z38") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z41") + _ARENA_FUEL,
-    ],
-    _INTER + "select_guard": [
-        _INTER + "belowPower", _OPEN_LOOKUP + "z41",
-        _LOOKUP_EMITTED + _lookup_label("z41") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z50") + _ARENA_FUEL,
-    ],
-    _INTER + "guard_split": [
-        _OPEN_LOOKUP + "z50", _OPEN_LOOKUP + "z26",
+        _INTER + "operatorPower", _INTER + "powerCost", _OPEN_LOOKUP + "z50",
         _LOOKUP_EMITTED + _lookup_label("z50") + _ARENA_FUEL,
         _LOOKUP_EMITTED + _lookup_label("z53") + _ARENA_FUEL,
+    ],
+    _INTER + "select_guard": [
+        _INTER + "belowPower", _OPEN_LOOKUP + "z53",
+        _LOOKUP_EMITTED + _lookup_label("z53") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z62") + _ARENA_FUEL,
+    ],
+    _INTER + "guard_split": [
+        _OPEN_LOOKUP + "z62", _OPEN_LOOKUP + "z38",
+        _LOOKUP_EMITTED + _lookup_label("z62") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z65") + _ARENA_FUEL,
     ],
     _INTER + "infix_dispatch": [
         _INTER + "select_option", _INTER + "select_cast", _INTER + "select_power",
@@ -14493,39 +15290,39 @@ _LOOKUP_DEPS = {
     ],
     _INTER + "arithmetic_dispatch": [
         _INTER + "infix_dispatch", _INTER + "arithmetic_guard", _INTER + "core_operator",
-        _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL, _LOOKUP_EMITTED + "binary_step",
+        _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL, _LOOKUP_EMITTED + "binary_step",
     ],
     _INTER + "infix_height": [
-        _INTER + "infixGate", _INTER + "enteredDepth", _INTER + "exhaustion", _OPEN_LOOKUP + "z53",
-        _OPEN_LOOKUP + "z57", _LOOKUP_EMITTED + "exhaust" + _ARENA_FUEL,
+        _INTER + "infixGate", _INTER + "enteredDepth", _INTER + "exhaustion", _OPEN_LOOKUP + "z65",
+        _OPEN_LOOKUP + "z69", _LOOKUP_EMITTED + "exhaust" + _ARENA_FUEL,
         _LOOKUP_EMITTED + "enter" + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z53") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z61") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z65") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z73") + _ARENA_FUEL,
     ],
     _INTER + "infix_kind": [
-        _OPEN_LOOKUP + "z61", _LOOKUP_EMITTED + _lookup_label("z61") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z63") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z65") + _ARENA_FUEL,
+        _OPEN_LOOKUP + "z73", _LOOKUP_EMITTED + _lookup_label("z73") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z75") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z77") + _ARENA_FUEL,
     ],
     _INTER + "infix_gate_exact": [
         _INTER + "infix_height", _INTER + "exhaust_exact", _INTER + "depth_call",
         _INTER + "Exhausted", _INTER + "enteredDepth",
     ],
     _INTER + "infix_place": [
-        _INTER + "checkedPlace", _INTER + "wrappingTest", _OPEN_LOOKUP + "z65",
+        _INTER + "checkedPlace", _INTER + "wrappingTest", _OPEN_LOOKUP + "z77",
         _LOOKUP_EMITTED + "invoke_" + _WRAP_PLACE_ENTRY, _LOOKUP_EMITTED + "invoke_err",
-        _LOOKUP_EMITTED + _lookup_label("z65") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z87") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z77") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z99") + _ARENA_FUEL,
     ],
     _INTER + "infix_consume": [
-        _OPEN_LOOKUP + "z87", _LOOKUP_EMITTED + "invoke_consume_sugar_operator",
-        _LOOKUP_EMITTED + "bump" + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z87") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z90") + _ARENA_FUEL,
+        _OPEN_LOOKUP + "z99", _LOOKUP_EMITTED + "invoke_consume_sugar_operator",
+        _LOOKUP_EMITTED + "bump" + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z99") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z102") + _ARENA_FUEL,
     ],
     _INTER + "infix_direction": [
-        _INTER + "assignRight", _OPEN_LOOKUP + "z90",
-        _LOOKUP_EMITTED + _lookup_label("z90") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z93") + _ARENA_FUEL,
+        _INTER + "assignRight", _OPEN_LOOKUP + "z102",
+        _LOOKUP_EMITTED + _lookup_label("z102") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z105") + _ARENA_FUEL,
     ],
     _INTER + "infix_read": [
         _INTER + "readInfix", _INTER + "infix_place", _INTER + "infix_consume",
@@ -14536,8 +15333,8 @@ _LOOKUP_DEPS = {
     ],
     _INTER + "infix_operand": [
         _INTER + "operandKey", _INTER + "operandCaller", _INTER + "exprCaller", _INTER + "exprFuel",
-        _OPEN_LOOKUP + "z93", _OPEN_LOOKUP + "y", _LOOKUP_EMITTED + _lookup_label("z93") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z96") + _ARENA_FUEL,
+        _OPEN_LOOKUP + "z105", _OPEN_LOOKUP + "y", _LOOKUP_EMITTED + _lookup_label("z105") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z108") + _ARENA_FUEL,
     ],
     _INTER + "infix_operand_total": [
         _INTER + "infix_operand", _INTER + "wrapper_total", _INTER + "wrapper_depth", _INTER + "WrapperResult",
@@ -14570,7 +15367,7 @@ _LOOKUP_DEPS = {
     _INTER + "rhs_entry": [_INTER + "binary_core", _INTER + "rhsEntry", _INTER + "operandKey"],
     _INTER + "core_dispatch": [
         _INTER + "binary_core", _INTER + "core_operator", _INTER + "infix_dispatch",
-        _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL,
     ],
     _INTER + "core_operand": [
         _INTER + "infix_read_total", _INTER + "infix_operand_total", _INTER + "rhs_entry",
@@ -14578,27 +15375,27 @@ _LOOKUP_DEPS = {
     ],
     _INTER + "core_iteration": [
         _INTER + "core_dispatch", _INTER + "infix_gate_exact", _INTER + "infix_kind", _INTER + "core_operand",
-        _INTER + "continueStep", _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z63") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z96") + _ARENA_FUEL,
+        _INTER + "continueStep", _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z75") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z108") + _ARENA_FUEL,
     ],
     _INTER + "bump_ready": [_INTER + "trivia_walk", _INTER + "bump_after", _INTER + "afterBump"],
     _INTER + "infix_result_kind": [
-        _INTER + "checkedWrite", _INTER + "resultKind", _OPEN_LOOKUP + "z96",
-        _LOOKUP_EMITTED + _lookup_label("z96") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z108") + _ARENA_FUEL,
+        _INTER + "checkedWrite", _INTER + "resultKind", _OPEN_LOOKUP + "z108",
+        _LOOKUP_EMITTED + _lookup_label("z108") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z120") + _ARENA_FUEL,
     ],
     _INTER + "infix_height_value": [
-        _INTER + "operandHeight", _INTER + "checkedHeight", _OPEN_LOOKUP + "z108",
-        _LOOKUP_EMITTED + _lookup_label("z108") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z114") + _ARENA_FUEL,
+        _INTER + "operandHeight", _INTER + "checkedHeight", _OPEN_LOOKUP + "z120",
+        _LOOKUP_EMITTED + _lookup_label("z120") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z126") + _ARENA_FUEL,
     ],
     _INTER + "infix_purity": [
-        _INTER + "joinedExpr", _INTER + "resultPure", _OPEN_LOOKUP + "z114",
-        _LOOKUP_EMITTED + _lookup_label("z114") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z126") + _ARENA_FUEL,
+        _INTER + "joinedExpr", _INTER + "resultPure", _OPEN_LOOKUP + "z126",
+        _LOOKUP_EMITTED + _lookup_label("z126") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z138") + _ARENA_FUEL,
     ],
     _INTER + "infix_insert": [
-        _INTER + "insertionKind", _OPEN_LOOKUP + "z126", _OPEN_LOOKUP + "r",
+        _INTER + "insertionKind", _OPEN_LOOKUP + "z138", _OPEN_LOOKUP + "r",
         _LOOKUP_EMITTED + "start_node_at" + _ARENA_FUEL, _LOOKUP_EMITTED + "finish_node",
-        _LOOKUP_EMITTED + _lookup_label("z126") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z129") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z138") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z141") + _ARENA_FUEL,
     ],
     _INTER + "infix_assemble": [
         _INTER + "infix_insert", _INTER + "infix_purity", _INTER + "infix_height_value", _INTER + "infix_result_kind",
@@ -14608,8 +15405,8 @@ _LOOKUP_DEPS = {
         _INTER + "leftResult", _INTER + "narrow_wide", _INTER + "resultKind", _INTER + "resultPure",
     ],
     _INTER + "infix_record": [
-        _INTER + "recordResult", _OPEN_LOOKUP + "z129", _OPEN_LOOKUP + "p", _LOOKUP_EMITTED + "record" + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z129") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL,
+        _INTER + "recordResult", _OPEN_LOOKUP + "z141", _OPEN_LOOKUP + "p", _LOOKUP_EMITTED + "record" + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z141") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL,
     ],
     _INTER + "record_exact": [
         _INTER + "infix_record", _INTER + "depth_exact", _INTER + "recordedDepth", _INTER + "Exhausted",
@@ -14617,13 +15414,13 @@ _LOOKUP_DEPS = {
     _INTER + "record_order": [_INTER + "halt_order", _INTER + "halt_depth", _INTER + "recordedDepth"],
     _INTER + "infix_return": [
         _INTER + "infix_assemble", _INTER + "record_exact", _INTER + "returnOperand",
-        _LOOKUP_EMITTED + _lookup_label("z96") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z108") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL,
     ],
     _INTER + "cast_step": [
         _INTER + "castLoop", _INTER + "castTarget", _INTER + "targetParser", _INTER + "targetResult",
-        _INTER + "castValue", _OPEN_LOOKUP + "z63", _LOOKUP_EMITTED + "bump" + _ARENA_FUEL,
-        _LOOKUP_EMITTED + "record" + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z63") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL,
+        _INTER + "castValue", _OPEN_LOOKUP + "z75", _LOOKUP_EMITTED + "bump" + _ARENA_FUEL,
+        _LOOKUP_EMITTED + "record" + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z75") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL,
     ],
     _INTER + "cast_total": [
         _INTER + "cast_step", _INTER + "bump_ready", _INTER + "depth_exact", _INTER + "Exhausted",
@@ -14668,7 +15465,7 @@ _LOOKUP_DEPS = {
     _INTER + "trace_exists": [_INTER + "core_step", _INTER + "iteration_progress", _INTER + "InfixTrace"],
     _INTER + "trace_replay": [
         _INTER + "InfixTrace", _INTER + "InfixRuns", _INTER + "replayLoop",
-        _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL,
     ],
     _INTER + "trace_unique": [_INTER + "trace_replay", _INTER + "InfixTrace"],
     _INTER + "loop_total": [
@@ -14688,12 +15485,15 @@ _LOOKUP_DEPS = {
     _INTER + "prefix_postfix": [
         _INTER + "postfixEntrance", _INTER + "exprCaller", _INTER + "exprFuel", _OPEN_LOOKUP + "z11",
         _OPEN_LOOKUP + "z12", _LOOKUP_EMITTED + _lookup_label("z11") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL,
     ],
     _INTER + "prefix_unary": [
         _INTER + "unaryEntrance", _INTER + "unaryValue", _OPEN_LOOKUP + "z10", _OPEN_LOOKUP + "z12",
+        _INTER + "afterWide", _INTER + "wideEnd", _OPEN_LOOKUP + "z18", _OPEN_LOOKUP + "z24",
+        _LOOKUP_EMITTED + "invoke_" + _NEGATED_WIDE, _LOOKUP_EMITTED + "invoke_err",
+        _LOOKUP_EMITTED + _lookup_label("z18") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("z24") + _ARENA_FUEL,
         _OPEN_LOOKUP + "U", _OPEN_LOOKUP + "y", _LOOKUP_EMITTED + _lookup_label("z10") + _ARENA_FUEL,
-        _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL, _LOOKUP_EMITTED + "bump" + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z37") + _ARENA_FUEL, _LOOKUP_EMITTED + "bump" + _ARENA_FUEL,
     ],
     _INTER + "prefix_exact": [
         _INTER + "prefix_decision", _INTER + "prefix_split", _INTER + "prefix_postfix", _INTER + "prefix_unary",
@@ -15014,14 +15814,14 @@ _LOOKUP_DEPS = {
     _INTER + "rebuild_total": [_INTER + "reindexed", _INTER + "indexed_available"],
     _INTER + "settles_unique": [_INTER + "Settles"],
     _INTER + "word_eq": [_INTER + "word"],
-    _INTER + "byte_suffix": [_INTER + "MatchFrom", _OPEN_LOOKUP + "S20"],
+    _INTER + "byte_suffix": [_INTER + "MatchFrom", _OPEN_LOOKUP + "S14"],
     _INTER + "word_suffix": [_INTER + "byte_suffix", _INTER + "word_eq", _OPEN_LOOKUP + "S4"],
     _INTER + "spells_exact": [
         _INTER + "word_suffix", _OPEN_LOOKUP + "S", _LOOKUP_EMITTED + _LOOKUP_RANGE,
         _LOOKUP_EMITTED + _LOOKUP_ENTRIES["S"] + _ARENA_FUEL,
     ],
     _INTER + "hash_total": [
-        _OPEN_LOOKUP + "H", _OPEN_LOOKUP + "H1", _OPEN_LOOKUP + "H10",
+        _OPEN_LOOKUP + "H", _OPEN_LOOKUP + "H1", _OPEN_LOOKUP + "H7",
         _LOOKUP_EMITTED + _LOOKUP_ENTRIES["H"] + _ARENA_FUEL,
     ],
     _INTER + "widen_nat": [_INTER + "widen"],
@@ -15681,7 +16481,20 @@ _DEPENDENCIES = {
             _LOOM + "save_unused",
         ],
         _LOOM + "save_rest": ["Vesper.LoomBlocks.openV", "Vesper.commit_rest$fuel", _LOOM + "save_root"],
+        _LOOM + "commit_step": [
+            _LOOM + "commitLoop", "Vesper.LoomBlocks.openJ1", _LOOM + "nodeFields", _LOOM + "restFields",
+        ],
+        _LOOM + "commit_check": [
+            "Vesper.$block_commit_1$fuel", "Vesper.commit_node$fuel", "Vesper.commit_rest$fuel",
+            _LOOM + "nodeFields", _LOOM + "restFields",
+        ],
+        _LOOM + "node_write": [_LOOM + "nodeFields", _LOOM + "withoutEdges"],
+        _LOOM + "node_fields": [_LOOM + "node_write", _LOOM + "store_frame", _LOOM + "snapshotNode"],
+        _LOOM + "rest_fields": [_LOOM + "restFields", _LOOM + "saved"],
+        _LOOM + "commit_saved": [_LOOM + "save_snapshot", _LOOM + "savedRun"],
+        _LOOM + "commit_fields": [_LOOM + "commit_saved", _LOOM + "node_fields", _LOOM + "restFields"],
         _LOOM + "save_nodes": [
+            _LOOM + "commit_step", _LOOM + "commit_check", _LOOM + "node_fields", _LOOM + "rest_fields",
             "Vesper.LoomBlocks.openJ1",
             "Vesper.$block_commit_1$fuel",
             _LOOM + "store_node",
@@ -15806,7 +16619,9 @@ _DEPENDENCIES = {
         ],
         _LOOM + "keep_diags": [_LOOM + "store_frame", _LOOM + "snapshotNode"],
         _LOOM + "commit_diags": [_LOOM + "save_snapshot", _LOOM + "keep_diags"],
-        _LOOM + "finish_both": ["Vesper.LoomBlocks.openz", "Vesper.finish_snapshot$fuel", _LOOM + "runFinish"],
+        _LOOM + "finish_both": [
+            "Vesper.LoomBlocks.openz", "Vesper.finish_snapshot$fuel", _LOOM + "runFinish", _LOOM + "commit_fields",
+        ],
         _LOOM + "no_codes": [_LOOM + "noEscalation", _LOOM + "codes"],
         _LOOM + "empty_codes": [_LOOM + "codes"],
         _LOOM + "display_result": [_LOOM + "shownDiags", _LOOM + "empty_codes"],
@@ -15940,7 +16755,16 @@ _DEPENDENCIES = {
         _LOOM + "capped_state": [_LOOM + "numbered_cleared", _LOOM + "bit_read", _LOOM + "capped"],
         _LOOM + "capped_span": [_LOOM + "ValidSpan", _LOOM + "capped"],
         _LOOM + "capped_inputs": [_LOOM + "capped_span", _LOOM + "UniverseInputs"],
+        _LOOM + "dense_loop_fields": [
+            _LOOM + "denseFields", _LOOM + "denseLoop", "Vesper.LoomBlocks.openn1", _LOOM + "successor",
+        ],
+        _LOOM + "dense_fields": [_LOOM + "dense_loop_fields", _LOOM + "denseCode", "Vesper.dense$fuel"],
+        _LOOM + "prepare_step": ["Vesper.LoomBlocks.openZ", _LOOM + "denseFields"],
+        _LOOM + "prepare_check": [
+            "Vesper.initialize_universes$fuel", "Vesper.dense$fuel", _LOOM + "denseFields",
+        ],
         _LOOM + "prepare_both": [
+            _LOOM + "dense_fields", _LOOM + "prepare_step", _LOOM + "prepare_check",
             _LOOM + "initialize_rows", "Vesper.LoomBlocks.openZ", "Vesper.initialize_universes$fuel",
         ],
         _LOOM + "prepare_indices": [
@@ -16571,6 +17395,109 @@ _DEPENDENCIES = {
         _LOOM + "visit_complete": [
             _LOOM + "visit_prefix", _LOOM + "visit_space", _LOOM + "visit_systems", _LOOM + "installed_visit",
             _LOOM + "native_keys_for", "Vesper.visit$fuel",
+        ],
+        _LOOM + "total_mono": [_LOOM + "totalTo"],
+        _LOOM + "total_strict": [_LOOM + "totalTo", _LOOM + "total_mono"],
+        _LOOM + "vacancy_le": [_LOOM + "vacancy"],
+        _LOOM + "before_index": [],
+        _LOOM + "deficit_mono": [
+            _LOOM + "vacancy_le", _LOOM + "total_mono", _LOOM + "Advanced", _LOOM + "before_index",
+        ],
+        _LOOM + "deficit_strict": [
+            _LOOM + "visitDeficit", _LOOM + "deficit_mono", _LOOM + "total_strict", _LOOM + "Grew",
+        ],
+        _LOOM + "stable_features": [_LOOM + "ScheduleFixed", _LOOM + "FeatureSpan"],
+        _LOOM + "stable_caps": [_LOOM + "ScheduleFixed", _LOOM + "CapabilitySpan"],
+        _LOOM + "stable_inputs": [_LOOM + "stable_features", _LOOM + "stable_caps", _LOOM + "VisitInputs"],
+        _LOOM + "started_sizes": [_LOOM + "VisitInputs", _LOOM + "VisitStart"],
+        _LOOM + "cached_frame": [_LOOM + "VisitStart", _LOOM + "FeatureClosure", _LOOM + "reusable"],
+        _LOOM + "native_frame": [_LOOM + "NativeVisit", _LOOM + "systems_frame", _LOOM + "scheduleState"],
+        _LOOM + "schedule_fixed": [
+            _LOOM + "cached_frame", _LOOM + "started_sizes", _LOOM + "started_frame", _LOOM + "native_frame",
+            _LOOM + "dispatch_indices", _LOOM + "VisitResult",
+        ],
+        _LOOM + "start_activated": [_LOOM + "cached_frame", _LOOM + "started_frame", "Vesper.setb"],
+        _LOOM + "start_state": [_LOOM + "VisitStart", _LOOM + "after_expansion"],
+        _LOOM + "start_update": [
+            _LOOM + "start_activated", _LOOM + "start_state", _LOOM + "SavedRows", _LOOM + "set_read",
+        ],
+        _LOOM + "changed_grows": [_LOOM + "start_update", _LOOM + "after_expansion", _LOOM + "Grew"],
+        _LOOM + "dispatch_inflates": [_LOOM + "dispatch_rows", _LOOM + "started_frame"],
+        _LOOM + "dispatch_length": [_LOOM + "DependencySteps", _LOOM + "forwardedQueue", _LOOM + "successor"],
+        _LOOM + "dispatch_storage": [
+            _LOOM + "dispatch_length", _LOOM + "live_bound", _LOOM + "native_words_len",
+            _LOOM + "dispatch_indices",
+        ],
+        _LOOM + "cached_step": [
+            _LOOM + "cached_frame", _LOOM + "start_update", _LOOM + "bit_read", _LOOM + "VisitStep",
+        ],
+        _LOOM + "visit_step": [
+            _LOOM + "schedule_fixed", _LOOM + "cached_step", _LOOM + "changed_grows", _LOOM + "deficit_strict",
+            _LOOM + "dispatch_inflates", _LOOM + "dispatch_storage",
+        ],
+        _LOOM + "shrink_space": [],
+        _LOOM + "next_schedule": [_LOOM + "stable_inputs", _LOOM + "shrink_space", _LOOM + "ScheduleInputs"],
+        _LOOM + "changed_decreases": [_LOOM + "changed_grows", _LOOM + "deficit_strict", _LOOM + "start_update"],
+        _LOOM + "scheduled_visit": [
+            _LOOM + "changed_decreases", _LOOM + "visit_prefix", _LOOM + "visit_complete", _LOOM + "visit_step",
+            _LOOM + "next_schedule",
+        ],
+        _LOOM + "queue_read": [_LOOM + "word_read", _LOOM + "ScheduleInputs"],
+        _LOOM + "schedule_loop": [
+            _LOOM + "scheduled_visit", _LOOM + "queue_read", "Vesper.LoomBlocks.openschedule1",
+            "Vesper.$block_run_visits_1$fuel",
+            "Vesper.$block_run_visits_5$fuel._f",
+        ],
+        _LOOM + "scheduled_visits": [
+            _LOOM + "schedule_loop", "Vesper.LoomBlocks.openschedule", "Vesper.run_visits$fuel",
+        ],
+        _LOOM + "quiet_dispatch": [_LOOM + "dispatch_rows", _LOOM + "wakeFrom"],
+        _LOOM + "queue_head": [_LOOM + "word_read", "Vesper.inc"],
+        _LOOM + "queue_suffix": ["Vesper.inc"],
+        _LOOM + "start_settles": [_LOOM + "start_activated", _LOOM + "start_state", _LOOM + "FeatureSettled"],
+        _LOOM + "covered_next": [
+            _LOOM + "queue_head", _LOOM + "queue_suffix", _LOOM + "start_settles", _LOOM + "quiet_dispatch",
+        ],
+        _LOOM + "queue_settled": [_LOOM + "covered_next", _LOOM + "QueueVisits"],
+        _LOOM + "visit_reaches": [_LOOM + "start_activated", _LOOM + "set_read", _LOOM + "VisitResult"],
+        _LOOM + "queue_extension": [_LOOM + "QueueVisits", _LOOM + "VisitStep"],
+        _LOOM + "queue_reaches": [
+            _LOOM + "queue_extension", _LOOM + "visit_reaches", _LOOM + "queue_suffix", _LOOM + "queue_head",
+        ],
+        _LOOM + "queue_cost": [_LOOM + "next_schedule", _LOOM + "queue_read", _LOOM + "manifest_read"],
+        _LOOM + "schedule_complete": [
+            _LOOM + "scheduled_visits", _LOOM + "queue_reaches", _LOOM + "queue_settled", _LOOM + "queue_cost",
+            "Vesper.run_visits$fuel",
+        ],
+        _LOOM + "stored_span": [
+            _LOOM + "word_read", _LOOM + "cell_exact", _LOOM + "dependencyStart", _LOOM + "degree",
+        ],
+        _LOOM + "kept_span": [_LOOM + "stored_span", _LOOM + "VisitRows", _LOOM + "ScheduleFixed"],
+        _LOOM + "installed_span": [_LOOM + "stored_span", _LOOM + "first_cell", _LOOM + "VisitRows"],
+        _LOOM + "slot_growth": [_LOOM + "kept_span", _LOOM + "slots"],
+        _LOOM + "live_source": [_LOOM + "liveIndices", _LOOM + "depIndex", _LOOM + "successor"],
+        _LOOM + "decoded_next": [_LOOM + "DecodedEdges", _LOOM + "ScheduleFixed"],
+        _LOOM + "refresh_links": [
+            _LOOM + "installed_span", _LOOM + "kept_span", _LOOM + "live_source", _LOOM + "Slot",
+        ],
+        _LOOM + "retained_next": [
+            _LOOM + "cached_frame", _LOOM + "slot_growth", _LOOM + "installed_span", _LOOM + "refresh_links",
+        ],
+        _LOOM + "before_next": [_LOOM + "decoded_next", _LOOM + "BeforeVisits"],
+        _LOOM + "retained_initial": [_LOOM + "RetainedEdges", _LOOM + "ScheduleInputs", _LOOM + "slots"],
+        _LOOM + "retained_queue": [
+            _LOOM + "queue_read", _LOOM + "manifest_read", _LOOM + "next_schedule", _LOOM + "before_next",
+            _LOOM + "retained_next",
+        ],
+        _LOOM + "retained_table": [_LOOM + "RetainedEdges", _LOOM + "Table"],
+        _LOOM + "retained_declarations": [_LOOM + "retained_table", _LOOM + "manifest_read", _LOOM + "Declarations"],
+        _LOOM + "scheduled_graph": [
+            _LOOM + "schedule_complete", _LOOM + "retained_queue", _LOOM + "retained_initial",
+            _LOOM + "retained_declarations", _LOOM + "actual_edges", "Vesper.run_visits$fuel",
+        ],
+        _LOOM + "scheduled_snapshot": [
+            _LOOM + "scheduled_graph", _LOOM + "checked_complete", _LOOM + "Both.bound", "Vesper.run_visits$fuel",
+            "Vesper.complete_snapshot$fuel",
         ],
     },
     "ExportCorrespondence": {
@@ -19528,11 +20455,11 @@ arena_evidence = task(
 _GRAMMAR_INPUTS = ["LEAN"]
 _GRAMMAR_USAGE = "aspect manuscript grammar-evidence -- " + " ".join(_GRAMMAR_INPUTS)
 _GRAMMAR_EXPORT = "VESPER_GRAMMAR_CERTIFICATE"
-_GRAMMAR_TEST = "ll2_grammar::tests::certificate_covers_every_decision_and_trace_boundary"
-# The unit-test binary of `vesper-syntax`, built by Bazel. The raw binary (not
-# the `cargo_test` launcher) writes the certificate where the task says: a
-# Bazel test sandbox hides every path outside its own directories.
-_GRAMMAR_TEST_BINARY = "//crates/vesper-syntax:_vesper-syntax_unit_test.bin"
+_GRAMMAR_TEST = "tests::certificate_covers_every_decision_and_trace_boundary"
+# The `ll2_grammar` test binary of `vesper-oracles`, built by Bazel. The raw
+# binary (not the `cargo_test` launcher) writes the certificate where the task
+# says: a Bazel test sandbox hides every path outside its own directories.
+_GRAMMAR_TEST_BINARY = "//crates/vesper-oracles:test/_ll2_grammar.bin"
 
 def _grammar_evidence(ctx):
     if len(ctx.args.tool_args) != len(_GRAMMAR_INPUTS):
@@ -19733,6 +20660,7 @@ def _bootstrap_evidence(ctx):
     rebuilt = chain + "/cli_wasm_core.wasm"
     composed = chain + "/vesper-cli.wasm"
     receipt = root + "/tools/receipt-component/vesper-receipt-checker.wasm"
+    foreign_stub = root + "/tools/foreign-denied/vesper-foreign-denied.wasm"
     capture(ctx, wasmtime, [
         "run", "--dir", root + "::.", "--dir", chain + "::/out",
         "--env", _WIDE_HEAP, "--argv0", "stage2", stage, "packages/vesper-cli", "/out/cli_wasm_core.wasm", "main",
@@ -19743,9 +20671,9 @@ def _bootstrap_evidence(ctx):
     _require(supplied_hash == rebuilt_hash,
              "CLI core mismatch between supplied %s and fixed-point %s" % (supplied_hash, rebuilt_hash))
     capture(ctx, "cmp", [core, rebuilt], chain)
-    capture(ctx, wac, ["plug", rebuilt, "--plug", receipt, "-o", composed], chain)
+    capture(ctx, wac, ["plug", rebuilt, "--plug", receipt, "--plug", foreign_stub, "-o", composed], chain)
     inputs = {
-        "wasmtime": wasmtime, "wac": wac, "receipt": receipt,
+        "wasmtime": wasmtime, "wac": wac, "receipt": receipt, "foreign_stub": foreign_stub,
         "cli_wasm_core.wasm": rebuilt, "recomposed.wasm": composed, "cli.wasm": cli,
     }
     for key, path in inputs.items():

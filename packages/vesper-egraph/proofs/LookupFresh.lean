@@ -127,22 +127,39 @@ def symCode (cmp : WordCompare) (b : Array UInt8) (p n w : UInt64) (kind : UInt8
   if kind == k_lower then openLower cmp b p n w
   else if kind == k_upper then upper_word n w else 0
 
+def slotFields (t u : Tokens) : Tokens :=
+  { t with slots := u.slots, slot_shift := u.slot_shift }
+
+def growthFields (t u : Tokens) : Tokens :=
+  { slotFields t u with sym_hash := u.sym_hash }
+
+def freshFields (t : Tokens) (out : UInt64 × Tokens) : UInt64 × Tokens :=
+  (out.1, { growthFields t out.2 with sym_start := out.2.sym_start, sym_end := out.2.sym_end })
+
 theorem fresh_any (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
     (b : Array UInt8) (p stop w h j : UInt64) (kind : UInt8) :
     let tag := freshTag (freshID t) h (stop-p) (symCode cmp b p (stop-p) w kind)
     let table := freshTable t p stop h j tag w
     openFresh (openLower cmp) grow t b p stop kind w h j =
-      (tag, if fullSlots table then (grow table).2 else table) := by
+      (tag, if fullSlots table then growthFields table (grow table).2 else table) := by
   cases a : (kind == k_lower) <;> cases z : (kind == k_upper) <;>
     simp only [symCode, openFresh, Id.run, pure, a, z, Bool.false_eq_true,
       ite_false, ite_true, decide_eq_true_eq, apply_ite (Prod.mk _)] <;> rfl
+
+theorem fresh_fields (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
+    (b : Array UInt8) (p stop w h j : UInt64) (kind : UInt8) :
+    let out := openFresh (openLower cmp) grow t b p stop kind w h j
+    freshFields t out = out := by
+  rw [fresh_any]
+  dsimp only
+  split <;> rfl
 
 theorem fresh_call (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
     (b : Array UInt8) (p stop w h j : UInt64) :
     let tag := freshTag (freshID t) h (stop-p) (openLower cmp b p (stop-p) w)
     let table := freshTable t p stop h j tag w
     openFresh (openLower cmp) grow t b p stop k_lower w h j =
-      (tag, if fullSlots table then (grow table).2 else table) := by
+      (tag, if fullSlots table then growthFields table (grow table).2 else table) := by
   exact fresh_any cmp grow t b p stop w h j k_lower
 
 theorem fresh_fuel (t : Tokens) (b : Array UInt8) (p stop w h j : UInt64)
@@ -153,7 +170,7 @@ theorem fresh_fuel (t : Tokens) (b : Array UInt8) (p stop w h j : UInt64)
     «intern_new$fuel» (m := Option) (fuel+1) t b p stop k_lower w h j =
       if fullSlots table then (do
         let result ← «slots_grow$fuel» fuel table
-        pure (tag, result.2))
+        pure (tag, growthFields table result.2))
       else some (tag, table) := by
   intro tag table
   simp only [«intern_new$fuel», beq_self_eq_true, ite_true, lower, Option.bind_eq_bind,
@@ -259,7 +276,8 @@ theorem symbol_step (r : SymbolCalls) (k : Nat) (t : Tokens) (b : Array UInt8)
     Id.run, pure, beq_iff_eq, decide_eq_true_eq]
   rw [show inc i = i+1 by rfl]
   split
-  · exact ⟨fun _ => rfl, fun h => False.elim (h (by assumption)), fun h => False.elim (h (by assumption))⟩
+  · exact ⟨fun _ => fresh_fields r.cmp r.grow t b p stop w h (slotOffset i) kind, fun h => False.elim (h (by assumption)),
+      fun h => False.elim (h (by assumption))⟩
   · grind
 
 def slotMask (t : Tokens) := (t.slots.size.toUInt64 >>> 1) - 1

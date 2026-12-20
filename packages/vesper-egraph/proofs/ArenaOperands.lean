@@ -28,7 +28,7 @@ theorem operand_pair (h : Header) (p : Program) (i : InstRow) (ops : U)
   split <;> simp_all
 
 abbrev WriteLoop := UInt64 → UInt64 → U → U → Unit × U
-abbrev DecodeLoop := UInt64 → UInt64 → UInt64 → U → Words → (UInt64 × U) × Words
+abbrev DecodeLoop := UInt64 → UInt64 → UInt64 → U → Words → UInt64 × Words × U
 
 def writeSteps (base : WriteLoop) : Nat → WriteLoop
   | 0 => base
@@ -49,11 +49,11 @@ theorem operand_write (base : WriteLoop) (before : U) (x y : UInt64) :
   subst k
   exact ⟨rfl,rfl⟩
 
-theorem operand_decode (base : DecodeLoop) (w : Words) (x y : UInt64)
+theorem operand_decode (base : DecodeLoop) (ops : U) (w : Words) (x y : UInt64)
     (input : header w = (2,x,y)) :
-    Stable (fun n => openReadOps (decodeSteps base n) w)
-      (fun n => «operand_words$fuel» n w)
-      ((2,#[x,y]),advance w) := by
+    Stable (fun n => openReadOps (decodeSteps base n) w ops)
+      (fun n => «operand_words$fuel» n w ops)
+      (2,advance w,(ops.push x).push y) := by
   refine ⟨10,?_⟩
   intro k hk
   obtain ⟨f,h⟩ := Nat.exists_eq_add_of_le hk
@@ -73,11 +73,11 @@ theorem operand_roundtrip (writer : WriteLoop) (reader : DecodeLoop)
       Stable (fun n => openWriteOps (writeSteps writer n) #[x,y] before)
         (fun n => «append_operands$fuel» n #[x,y] before) ((),encoded) ∧
       encoded = before ++ #[2,x,y] ∧
-      Stable (fun n => openReadOps (decodeSteps reader n) ⟨encoded ++ after,before.size.toUInt64⟩)
-        (fun n => «operand_words$fuel» n ⟨encoded ++ after,before.size.toUInt64⟩)
-        ((2,#[x,y]),⟨encoded ++ after,encoded.size.toUInt64⟩) := by
+      Stable (fun n => openReadOps (decodeSteps reader n) ⟨encoded ++ after,before.size.toUInt64⟩ #[])
+        (fun n => «operand_words$fuel» n ⟨encoded ++ after,before.size.toUInt64⟩ #[])
+        (2,⟨encoded ++ after,encoded.size.toUInt64⟩,#[x,y]) := by
   refine ⟨_,operand_write writer before x y,rfl,?_⟩
-  have read := operand_decode reader _ _ _ (header_exact before after 2 x y fits)
+  have read := operand_decode reader #[] _ _ _ (header_exact before after 2 x y fits)
   rw [cursor_after _ _ _ _ _ fits] at read
   rw [Array.size_append]
   exact read
@@ -244,9 +244,17 @@ def walk (src : UInt64 → UInt64) (val : UInt64 → Value) :
     let j := src i
     walk src val n (i+1) (withRead body j (val j)) (afterUse b)
 
+theorem walk_helpers (src : UInt64 → UInt64) (val : UInt64 → Value) (n : Nat) (i : UInt64)
+    (body : Body) (b : SessionBuilder) : (walk src val n i body b).2.2.helpers = b.helpers := by
+  induction n generalizing i body b with
+  | zero => rfl
+  | succ n ih =>
+    rw [walk]
+    exact ih _ _ _
+
 theorem walk_step (s : RefreshSeeds) (all : Bool) (ops : U) (body : Body)
     (b : SessionBuilder) (i stop : UInt64) (more : i < stop) (out : Body)
-    (next : SessionBuilder) (ans : ReadResult)
+    (next : SessionBuilder) (ans : ReadResult) (same : next.helpers = b.helpers)
     (read : Stable (fun n => readAt s.access n body b (sourceIndex all ops i))
       (fun n => «Body::read$fuel» n body b (sourceIndex all ops i)) ((),out,next))
     (tail : Stable (walkAt s all ops out next (i+1) stop)
@@ -266,12 +274,12 @@ theorem walk_step (s : RefreshSeeds) (all : Bool) (ops : U) (body : Body)
   cases all <;>
     simp only [sourceIndex,walkAt,walkFuel,Bool.false_eq_true,ite_true,ite_false] at a c a' c' ⊢
   · rw [operandSteps]
-    simp only [openRefresh8,decide_eq_true more,ite_true,a,
+    simp only [openRefresh8,decide_eq_true more,ite_true,a,commit_helpers b next same,
       «$block_Body::read_operands_8$fuel»,«$block_Body::read_operands_9$fuel»,
       «$block_Body::read_operands_11$fuel»,c,Option.bind_eq_bind,Option.bind_some]
     exact ⟨a',c'⟩
   · rw [registerSteps]
-    simp only [openRefresh4,decide_eq_true more,ite_true,a,
+    simp only [openRefresh4,decide_eq_true more,ite_true,a,commit_helpers b next same,
       «$block_Body::read_operands_4$fuel»,«$block_Body::read_operands_5$fuel»,
       «$block_Body::read_operands_7$fuel»,c,Option.bind_eq_bind,Option.bind_some]
     exact ⟨a',c'⟩
@@ -311,7 +319,7 @@ theorem walk_exact (s : RefreshSeeds) (all : Bool) (ops : U) (body : Body)
     let j := sourceIndex all ops i
     have head := read_local s.access body b j (val j) paired (by omega) (live i (UInt64.le_iff_toNat_le.mpr (Nat.le_refl _)) more)
     obtain ⟨even,bound⟩ := tags_finite body j (val j) paired
-    refine walk_step s all ops body b i stop more _ _ _ head (ih _ _ (i+1) (by omega) even (by omega) ?_)
+    refine walk_step s all ops body b i stop more _ (afterUse b) _ rfl head (ih _ _ (i+1) (by omega) even (by omega) ?_)
     intro k lo hi
     apply still_local b
     exact live k (by rw [UInt64.le_iff_toNat_le] at lo ⊢; omega) hi
@@ -587,16 +595,16 @@ def streamAt (s : Transport) (i : Index) (p : Place) (a : Request) (k : Nat) :=
   let ops := («Header::binary_operands» a.header i.program a.inst #[]).2
   let encoded := openWriteOps (writeSteps s.writer k) ops p.words
   let data := copyAt s.copy k (rowsAt p key) pos.2 encoded.2
-  openReadOps (decodeSteps s.reader k) ⟨data.2 ++ p.after,p.words.size.toUInt64⟩
+  openReadOps (decodeSteps s.reader k) ⟨data.2 ++ p.after,p.words.size.toUInt64⟩ #[]
 
 noncomputable def streamFuel (i : Index) (p : Place) (a : Request) (k : Nat) :
-    Option ((UInt64 × U) × Words) := do
+    Option (UInt64 × Words × U) := do
   let key := rowSymbol i a
   let pos ← locationFuel (mapAt i p key) i.start i.stop (targetInst i p) k
   let ops := («Header::binary_operands» a.header i.program a.inst #[]).2
   let encoded ← «append_operands$fuel» k ops p.words
   let data ← «append_planned$fuel» k (rowsAt p key) pos.2 encoded.2
-  «operand_words$fuel» k ⟨data.2 ++ p.after,p.words.size.toUInt64⟩
+  «operand_words$fuel» k ⟨data.2 ++ p.after,p.words.size.toUInt64⟩ #[]
 
 theorem stream_exact (s : Transport) (i : Index) (p : Place) (a : Request)
     (key : UInt32) (x y code arg : UInt64) (ok : RowInputs i p a key x y)
@@ -605,7 +613,7 @@ theorem stream_exact (s : Transport) (i : Index) (p : Place) (a : Request)
     (move : Transferred s.copy p.ops p.plan p.later (operandPlace p x y).words p.fi p.bi p.ii
       key code arg) :
     Stable (streamAt s i p a) (streamFuel i p a)
-      ((2,#[x,y]),packet (operandPlace p x y).words p.after code arg wordKind) := by
+      (2,packet (operandPlace p x y).words p.after code arg wordKind,#[x,y]) := by
   have entry := pair_at_row i p a key x y ok
   rw [ok.row] at entry
   have ops : «Header::binary_operands» a.header i.program a.inst #[] = (true,#[x,y]) :=
@@ -615,7 +623,7 @@ theorem stream_exact (s : Transport) (i : Index) (p : Place) (a : Request)
   obtain ⟨u,copy⟩ := move
   let later := #[code,arg,wordKind] ++ p.after
   have room : p.words.size+3 < 2^64 := by have := ok.space; omega
-  have read := operand_decode s.reader _ _ _ (header_exact p.words later 2 x y room)
+  have read := operand_decode s.reader #[] _ _ _ (header_exact p.words later 2 x y room)
   rw [cursor_after _ _ _ _ _ room] at read
   have eq : (p.words.size+3).toUInt64 = (operandPlace p x y).words.size.toUInt64 := by
     simp [operandPlace]
@@ -656,19 +664,19 @@ structure LiveInputs (a : Request) (val : UInt64 → Value) (x y : UInt64) : Pro
 def stagedAt (s : Transport) (i : Index) (p : Place) (a : Request)
     (gen : Seeds) (k : Nat) :=
   let data := streamAt s i p a k
-  let ops := data.1.2
+  let ops := data.2.2
   let update := refreshAt s.refresh k a.body a.builder ops
   let body := (openRecv (recvSteps s.receiver k) update.2.1 ops).2
-  packetAt gen k update.2.2 data.2 body.optimize
+  packetAt gen k update.2.2 data.2.1 body.optimize
     («Body::value» body (at64 ops 0)) («Body::value» body (at64 ops 1))
 
 noncomputable def stagedFuel (i : Index) (p : Place) (a : Request) (k : Nat) :
     Option (Value × SessionBuilder × Words) := do
   let data ← streamFuel i p a k
-  let ops := data.1.2
+  let ops := data.2.2
   let update ← «Body::read_operands$fuel» k a.body a.builder ops
   let received ← «Body::operand_receivers$fuel» k update.2.1 ops
-  «planned_packet$fuel» k update.2.2 data.2 received.2.optimize
+  «planned_packet$fuel» k update.2.2 data.2.1 received.2.optimize
     («Body::value» received.2 (at64 ops 0)) («Body::value» received.2 (at64 ops 1))
 
 def readMode (a : Request) (val : UInt64 → Value) (x y : UInt64) :=

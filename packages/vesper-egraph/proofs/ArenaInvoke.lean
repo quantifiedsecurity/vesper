@@ -21,9 +21,9 @@ def ParkSignature (b : Builder) (ctx : Value) (callee : FuncRef) (ty : UInt32) :
   let sig := signature b callee
   («Func::sig_data» f sig).rn = 1 ∧ («Func::sig_return_abi» f sig 0).ty = ty
 
-theorem return_loop (next : ReturnsLoop) (build : Build) (b : Builder) (sig ty : UInt32)
+theorem return_loop (build : Build) (b : Builder) (sig ty : UInt32)
     (d : InstData) (code : («Func::sig_return_abi» b.f sig 0).ty = ty) :
-    openInvoke8 (openInvoke8 next build) build 0 1 d #[] b sig = callResult (build b d #[ty]) := by
+    openInvoke8 build d b sig = callResult (build b d #[ty]) := by
   subst ty
   let out := build b d #[(«Func::sig_return_abi» b.f sig 0).ty]
   change (if out.1 == invalid then (invalid,out.2) else («Func::nresults» out.2.f out.1,out.2)) =
@@ -38,8 +38,11 @@ theorem call_entry (s : ParkSeeds) (k : Nat) (b : SessionBuilder) (callee : Func
     callAt s k b callee #[ctx.id] =
       let sig := signature b.raw callee
       let raw := parameter b.raw ctx
-      let count := w («Func::sig_data» raw.f sig).rn
-      let out := returnTypes s k k 0 count (invokeRow b.raw callee ctx) #[] raw sig
+      let sd := «Func::sig_data» raw.f sig
+      let data := invokeRow b.raw callee ctx
+      let build := buildOne s.arithmetic.build k
+      let out := if sd.rn == 1 then openInvoke8 build data raw sig
+        else openInvoke9 build (returnTypes s k k) data sd raw sig
       (out.1, { b with raw := out.2 }) := by
   simp only [callAt,openInsCall,openCall,openInvoke,no_error _ ok,valid,pack,
     Bool.not_true,Bool.false_eq_true,ite_false]
@@ -55,27 +58,25 @@ theorem invoke_calls (s : ParkSeeds) (k : Nat) (b : SessionBuilder) (callee : Fu
   rw [call_entry s (k+2) b callee ctx ok valid pack]
   dsimp only
   rw [abi.1]
-  have one : w 1 = 1 := rfl
-  rw [one,returnTypes,returnTypes,return_loop _ _ _ _ ty _ abi.2]
+  rw [beq_self_eq_true,ite_eq_left rfl,return_loop _ _ _ ty _ abi.2]
   rfl
 
+
+-- The single-result branch calls the builder one step after pushing the arguments.
+abbrev callBuildSlack : Nat := 6
 
 theorem return_path_one (k : Nat) (b : Builder) (sig ty : UInt32) (d : InstData)
     (code : («Func::sig_return_abi» b.f sig 0).ty = ty)
     (built : UInt32 × Builder)
-    (run : «Builder::build$fuel» (k+2) b d #[ty] = some built) :
-    «$block_Builder::call_with_8$fuel» (k+7) 0 1 d #[] b sig = some (callResult built) := by
-  have next : (0 : UInt64) + 1 = 1 := rfl
-  have first : n32 0 = 0 := rfl
-  have single : (#[] : I).push ty = #[ty] := rfl
-  have take : decide ((0 : UInt64) < 1) = true := rfl
-  have stop : decide ((1 : UInt64) < 1) = false := rfl
+    (run : «Builder::build$fuel» (k+callBuildSlack) b d #[ty] = some built) :
+    «$block_Builder::call_with_8$fuel» (k+7) d b sig = some (callResult built) := by
+  unfold callBuildSlack at run
+  have result : single ty = #[ty] := rfl
   cases h : built.1 == invalid <;>
     simp only [invalid,«$block_invalid_0»,Id.run,pure] at h <;>
-    simp only [«$block_Builder::call_with_8$fuel»,«$block_Builder::call_with_9$fuel»,
-      «$block_Builder::call_with_11$fuel»,«$block_Builder::call_with_10$fuel»,
-      «$block_Builder::call_with_12$fuel»,«$block_Builder::call_with_13$fuel»,
-      «$block_Builder::call_with_14$fuel»,take,stop,next,first,code,single,run,Option.bind_eq_bind,
+    simp only [«$block_Builder::call_with_8$fuel»,«$block_Builder::call_with_10$fuel»,
+      «$block_Builder::call_with_18$fuel»,«$block_Builder::call_with_19$fuel»,
+      «$block_Builder::call_with_20$fuel»,code,result,run,Option.bind_eq_bind,
       Option.bind_some,ite_true,ite_false,Bool.false_eq_true,callResult,invalid,«$block_invalid_0»,Id.run,pure,h]
 
 theorem invoke_path (k : Nat) (b : SessionBuilder) (callee : FuncRef) (ctx : Value) (ty : UInt32)
@@ -83,7 +84,7 @@ theorem invoke_path (k : Nat) (b : SessionBuilder) (callee : FuncRef) (ctx : Val
     (check : «Builder::valid_all$fuel» (k+10) b.raw #[ctx.id] = some (true,b.raw))
     (pack : «Func::push_args$fuel» (k+7) b.raw.f #[ctx.id] = some (packed b.raw.f #[ctx.id]))
     (out : UInt32 × Builder)
-    (build : «Builder::build$fuel» (k+2) (parameter b.raw ctx) (invokeRow b.raw callee ctx) #[ty] = some out) :
+    (build : «Builder::build$fuel» (k+callBuildSlack) (parameter b.raw ctx) (invokeRow b.raw callee ctx) #[ty] = some out) :
     «ins_call$fuel» (k+18) b callee #[ctx.id] = some (delivered b out) := by
   have run := return_path_one k (parameter b.raw ctx) (signature b.raw callee) ty
     (invokeRow b.raw callee ctx) abi.2 out build
@@ -93,12 +94,15 @@ theorem invoke_path (k : Nat) (b : SessionBuilder) (callee : FuncRef) (ctx : Val
     «$block_Builder::call_with_3$fuel»,«$block_Builder::call_with_5$fuel»,
     «$block_Builder::call_with_6$fuel»,no_error _ ok,check,pack,Bool.not_true,
     Bool.false_eq_true,ite_false,Option.bind_eq_bind,Option.bind_some]
-  change (((«$block_Builder::call_with_8$fuel» (k+7) 0
-    (w («Func::sig_data» (parameter b.raw ctx).f (signature b.raw callee)).rn)
-    (invokeRow b.raw callee ctx) #[] (parameter b.raw ctx) (signature b.raw callee)) >>= fun p => pure (p.1,p.2)) >>= fun z =>
+  let raw := parameter b.raw ctx
+  let sig := signature b.raw callee
+  let sd := «Func::sig_data» raw.f sig
+  let data := invokeRow b.raw callee ctx
+  change (((if sd.rn == 1 then «$block_Builder::call_with_8$fuel» (m := Option) (k+7) data raw sig
+      else «$block_Builder::call_with_9$fuel» (k+7) data sd raw sig) >>= fun p => pure (p.1,p.2)) >>= fun z =>
       pure (z.1,{b with raw := z.2})) = some (delivered b out)
-  have one : w 1 = 1 := rfl
-  rw [abi.1,one,run]
+  have one : sd.rn = 1 := abi.1
+  rw [one,beq_self_eq_true,ite_eq_left rfl,run]
   rfl
 
 
@@ -128,7 +132,7 @@ theorem invoke_exact (s : ParkSeeds) (b : SessionBuilder) (ctx : Value) (callee 
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+18 := ⟨k-18,by omega⟩
   refine ⟨?_,invoke_path m b callee ctx ty room.ready abi (check (m+10) (by omega)).2
-    (pack (m+7) (by omega)).2 _ (build (m+2) (by omega)).2⟩
+    (pack (m+7) (by omega)).2 _ (build (m+callBuildSlack) (by omega)).2⟩
   dsimp only
   rw [invoke_calls s (m+16) b callee ctx ty room.ready abi (check (m+18) (by omega)).1
     (pack (m+18) (by omega)).1]

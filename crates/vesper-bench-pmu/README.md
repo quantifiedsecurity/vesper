@@ -44,6 +44,18 @@ Vesper packages under [`vesper/`](vesper):
 
 ## Group-read provider
 
+On supported Linux hosts, `PerfGroup` and `PerfEventSet` send the kernel
+read buffer to `@vesper/bench-pmu-port`. Vesper checks the size, time
+fields and event IDs before publishing values in request order. The fixed
+pair also requires distinct, nonzero requested IDs. Vesper computes the
+extended event deltas. Rust owns the descriptors and window lifecycle.
+
+Run `aspect ci flip-gate -- bench-pmu-group` for deterministic comparisons
+against the Rust test oracles. On a host that permits hardware events,
+`cargo test --locked --release -p vesper-bench-pmu --lib linux::extended_tests::live_group_parity -- --exact --ignored`
+compares both decoders on identical kernel reads over 64 windows. This
+test fails if the hardware counters cannot be opened or fully scheduled.
+
 `PerfGroup::open()` creates one current-thread cycles/instructions perf-event
 group, then the safe `WindowObserver` implementation enables/disables it around
 each actual ABBA window. No external command, privilege adjustment or clock

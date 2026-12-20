@@ -1,0 +1,55 @@
+// @vesper/kinetic::hash: the canonical world hash (src/snapshot.rs
+// `hash_world`): SHA-256 and BLAKE3 of one byte stream, the tick (`u64le`),
+// the body count (`u64le`), then per body in index order the ten words of
+// its record (`u32le`: position, velocity, inverse mass, compliance, collider
+// id, layer mask). Unused tile lanes are not hashed.
+
+use @vesper-std/hash::blake3::{blake3_new, digest_bytes};
+use self::sha256::sha256_new;
+use self::tile::{BODY_WORDS, TiledBodies};
+
+pub const HASH_BYTES: u64 = 32;
+// SHA-256 first, then BLAKE3.
+pub const HASHES_BYTES: u64 = 64;
+const WORD_BYTES: u64 = 4;
+const HEADER_BYTES: u64 = 16;
+// Byte offsets of the header fields: the tick, then the body count.
+const HEADER_TICK_OFFSET: u64 = 0;
+const HEADER_COUNT_OFFSET: u64 = 8;
+const RECORD_BYTES: u64 = 40;
+
+// Writes the SHA-256 and BLAKE3 digests of the world state to `dst`
+// (HASHES_BYTES bytes); false when `dst` has another length.
+pub fn hash_world(tick: u64, in bodies: TiledBodies, inout dst: Slice[u8]) -> bool {
+    if dst.len() != HASHES_BYTES {
+        return false;
+    }
+    let mut sha = sha256_new();
+    let mut b3 = blake3_new();
+    let mut header: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](HEADER_BYTES);
+    header.resize(HEADER_BYTES, 0);
+    let _ = header.try_write_u64_le(HEADER_TICK_OFFSET, tick);
+    let _ = header.try_write_u64_le(HEADER_COUNT_OFFSET, bodies.len());
+    sha.update(in header.as_slice());
+    b3.update(in header.as_slice());
+    let mut record: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](RECORD_BYTES);
+    record.resize(RECORD_BYTES, 0);
+    for i in 0..bodies.len() {
+        for f in 0..BODY_WORDS {
+            let word = bodies.field(i, f).unwrap_or(0);
+            let _ = record.try_write_u32_le(f *% WORD_BYTES, word);
+        }
+        sha.update(in record.as_slice());
+        b3.update(in record.as_slice());
+    }
+    let mut sha_out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](HASH_BYTES);
+    sha_out.resize(HASH_BYTES, 0);
+    let _ = sha.finalize_into(inout sha_out.as_slice_mut());
+    let mut b3_out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](HASH_BYTES);
+    digest_bytes(b3.finalize(), inout b3_out);
+    for i in 0..HASH_BYTES {
+        dst.try_set(i, sha_out.try_get(i).unwrap_or(0));
+        dst.try_set(HASH_BYTES +% i, b3_out.try_get(i).unwrap_or(0));
+    }
+    true
+}

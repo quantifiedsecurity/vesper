@@ -23,6 +23,10 @@ structure Fork.Checked (d : Fork) (b : Builder) : Prop where
   positive : ∀ v ∈ d.positive.toList, InRange v b.f.vals.size
   negative : ∀ v ∈ d.negative.toList, InRange v b.f.vals.size
 
+theorem push_frame (f : Func) (args : I) (block : UInt32) (vals : I) :
+    let out := (push (packed f args).2 block vals).2
+    { f with args := out.args, dests := out.dests } = out := rfl
+
 def Fork.first (d : Fork) (b : Builder) := (packed b.f #[d.condition]).2
 def Fork.second (d : Fork) (b : Builder) := (push (d.first b) d.yes d.positive).2
 def Fork.pending (d : Fork) (b : Builder) := { b with f := (push (d.second b) d.no d.negative).2 }
@@ -67,18 +71,18 @@ theorem forward_branch (s : ArithmeticSeeds) (b : Builder) (small : Small b) (re
     have first := (yes k (by omega)).1
     have second := (no k (by omega)).1
     simp only [Fork.second,Fork.first] at first second
-    simp only [forkExec,openQ,no_error _ ready,predicate,left,right,(c k (by omega)).1,
-      (e k (by omega)).1,one,(guard k (by omega)).1,first,second]
+    simp (config := { implicitDefEqProofs := false }) only [forkExec,openQ,no_error _ ready,predicate,left,right,(c k (by omega)).1,
+      (e k (by omega)).1,one,(guard k (by omega)).1,packed_frame,push_frame,first,second]
     rfl
   · have first := (yes k (by omega)).2
     have second := (no k (by omega)).2
     simp only [Fork.second,Fork.first] at first second
-    simp only [forkFuel,«Builder::brif$fuel»,«$block_Builder::brif_0$fuel»,«$block_Builder::brif_2$fuel»,
+    simp (config := { implicitDefEqProofs := false }) only [forkFuel,«Builder::brif$fuel»,«$block_Builder::brif_0$fuel»,«$block_Builder::brif_2$fuel»,
       «$block_Builder::brif_3$fuel»,«$block_Builder::brif_5$fuel»,«$block_Builder::brif_6$fuel»,
       «$block_Builder::brif_8$fuel»,«$block_Builder::brif_9$fuel»,«$block_Builder::brif_11$fuel»,
       «$block_Builder::brif_12$fuel»,«$block_Builder::brif_15$fuel»,«$block_Builder::brif_16$fuel»,
       «$block_Builder::brif_18$fuel»,«$block_Builder::brif_19$fuel»,no_error _ ready,predicate,left,right,
-      (c (k+4) (by omega)).2,(e (k+3) (by omega)).2,one,(guard k (by omega)).2,first,second,
+      (c (k+4) (by omega)).2,(e (k+3) (by omega)).2,one,(guard k (by omega)).2,packed_frame,push_frame,first,second,
       Option.bind_eq_bind,Option.bind_some]
     change Option.bind («Builder::build$fuel» k (d.pending b) (forkRow b) #[]) (fun built => some ((),built.2)) = _
     cases «Builder::build$fuel» (m := Option) k (d.pending b) (forkRow b) #[] <;> rfl
@@ -91,6 +95,20 @@ def branchLayout (b : Builder) (a d : UInt32) :=
   if b.srcloc != invalid then («Func::set_srcloc» placed i b.srcloc).2 else placed
 
 def branchDest (b : Builder) (a d id : UInt32) := («Func::dest» (branchLayout b a d) id).block
+
+theorem register_pair_frame (s : Ssa) (yes no i : UInt32) :
+    let out := register (register s yes i) no i
+    { s with
+      preds := out.preds
+      pred_pool := out.pred_pool
+      sealed := out.sealed
+      single := out.single
+      stamp := out.stamp
+      undef := out.undef } = out := by
+  dsimp only
+  refine Eq.trans ?_ (register_frame (register s yes i) no i)
+  generalize register (register s yes i) no i = out
+  rw [← register_frame s yes i]
 
 def recordBoth (s : Ssa) (yes no i : UInt32) :=
   let first := register s yes i
@@ -131,12 +149,14 @@ theorem branch_run (b next : Builder) (a d : UInt32) (s : BuildSeeds) (k : Nat)
       at pred again marked same <;>
     simp only [branchMake] at empty <;>
     simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
-    simp only [actualBuild,openB,entered,Bool.not_true,empty,loc,cat,field,skip,yes,term,pred,same,again,marked,
+    simp (config := { implicitDefEqProofs := false }) only [actualBuild,openB,entered,Bool.not_true,make_inst_frame,empty,loc,cat,field,skip,yes,term,pred,same,again,register_frame,register_pair_frame,marked,
       Bool.false_eq_true,ite_false,ite_true]
   all_goals
     simp only [emitBranch,branchRecorded,recordBoth,branchDest,branchLayout,branchMake,invalid,
       «$block_invalid_0»,Id.run,pure,loc]
     simp only [same,Bool.false_eq_true,ite_false,ite_true]
+    conv => rhs; rw [← mark_frame]
+
 
 theorem branch_fuel (b next : Builder) (a d : UInt32) (s : BuildSeeds) (k : Nat)
     (entered : «Builder::ensure_inserted_block$fuel» (k+12) b = some (true,next))
@@ -164,18 +184,20 @@ theorem branch_fuel (b next : Builder) (a d : UInt32) (s : BuildSeeds) (k : Nat)
       at pred again marked same <;>
     simp only [branchMake] at empty <;>
     simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
-    simp only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,«$block_Builder::build_2$fuel»,
+    simp (config := { implicitDefEqProofs := false }) only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,«$block_Builder::build_2$fuel»,
       «$block_Builder::build_3$fuel»,«$block_Builder::build_5$fuel»,«$block_Builder::build_6$fuel»,
       «$block_Builder::build_7$fuel»,«$block_Builder::build_9$fuel»,«$block_Builder::build_11$fuel»,
       «$block_Builder::build_14$fuel»,«$block_Builder::build_15$fuel»,«$block_Builder::build_16$fuel»,
       «$block_Builder::build_13$fuel»,«$block_Builder::build_10$fuel»,«$block_Builder::build_34$fuel»,
       «$block_Builder::build_36$fuel»,Option.bind_eq_bind,Option.bind_some,entered,
-      Bool.not_true,empty,loc,cat,field,skip,yes,term,pred,same,again,marked,
+      Bool.not_true,make_inst_frame,empty,loc,cat,field,skip,yes,term,pred,same,again,register_frame,register_pair_frame,marked,
       Bool.false_eq_true,ite_false,ite_true]
   all_goals
     simp only [emitBranch,branchRecorded,recordBoth,branchDest,branchLayout,branchMake,invalid,
       «$block_invalid_0»,Id.run,pure,loc]
     simp only [same,Bool.false_eq_true,ite_false,ite_true]
+    conv => rhs; rw [← mark_frame]
+
 
 theorem register_size (s : Ssa) (id i : UInt32) (small : s.preds.size < 2^64) :
     (register s id i).preds.size < 2^64 := by
@@ -495,7 +517,7 @@ theorem invalid_condition (s : ArithmeticSeeds) (b : Builder) (d : Fork)
   simp only [branchAt,forkExec,openQ,forkFuel,«Builder::brif$fuel»,«$block_Builder::brif_0$fuel»,
     «$block_Builder::brif_2$fuel»,«$block_Builder::brif_3$fuel»,«$block_Builder::brif_4$fuel»,
     «$block_Builder::brif_6$fuel»,«$block_Builder::brif_7$fuel»,«$block_Builder::brif_9$fuel»,
-    «$block_Builder::brif_10$fuel»,no_error _ ready,rejected]
+    «$block_Builder::brif_10$fuel»,no_error _ ready,rejected,valid_frame]
   exact ⟨rfl,rfl⟩
 
 def branchDecision (read : UInt32 → UInt64) (t : Builder) : Option Dest :=

@@ -1,0 +1,237 @@
+// The output-port and lease owners of crates/vesper-resonance/src/lease.rs. A port owns a fixed
+// set of preallocated period buffers; the realtime side takes a `BufferLease` for one period,
+// writes every frame in order and discharges it with exactly one consuming call. The lease is a
+// `linear struct`, so a lease dropped without a discharge is a compile-time error here and needs
+// no runtime leak counter.
+use @vesper/resonance::{LeaseFault, lease_complete, lease_takes, lease_write};
+
+pub copy enum PortError {
+    BadShape,
+}
+
+pub copy enum CommitKind {
+    Rendered,
+    Silenced(u64),
+}
+
+pub copy struct Audit {
+    pub issued: u64,
+    pub committed: u64,
+    pub silenced: u64,
+    pub leaked: u64,
+}
+
+pub linear struct BufferLease {
+    data: ChunkSeq[u32],
+    port: u64,
+    channels: u64,
+    frames: u64,
+    written: u64,
+}
+
+pub struct Committed {
+    data: ChunkSeq[u32],
+    kind: CommitKind,
+}
+
+pub struct OutputPort {
+    id: u64,
+    channels: u64,
+    frames: u64,
+    free: ChunkSeq[ChunkSeq[u32]],
+    // The driver's queue is two stacks: `arrived` takes commits, `ready` is the reversed batch the
+    // driver pops from, so periods leave in the order they were committed.
+    arrived: ChunkSeq[Committed],
+    ready: ChunkSeq[Committed],
+    audit: Audit,
+}
+
+// Preallocated periods of `channels * frames` zeroed samples. `id` tells ports apart: a lease is
+// only accepted back by the port that issued it.
+pub fn port_new(
+    id: u64,
+    channels: u64,
+    frames: u64,
+    periods: u64,
+) -> Result[OutputPort, PortError] {
+    let len = match checked_mul_u64(channels, frames) {
+        Option::Some(n) => n,
+        Option::None => {
+            return Result::Err[OutputPort, PortError](PortError::BadShape);
+        },
+    };
+    if len == 0 || periods == 0 {
+        return Result::Err[OutputPort, PortError](PortError::BadShape);
+    }
+    let mut free = ChunkSeq::new[ChunkSeq[u32]]();
+    for _p in 0..periods {
+        let mut buf = ChunkSeq::new[u32]();
+        for _i in 0..len {
+            buf.push(0);
+        }
+        free.push(sink buf);
+    }
+    Result::Ok[OutputPort, PortError](OutputPort {
+        id,
+        channels,
+        frames,
+        free,
+        arrived: ChunkSeq::new[Committed](),
+        ready: ChunkSeq::new[Committed](),
+        audit: Audit { issued: 0, committed: 0, silenced: 0, leaked: 0 },
+    })
+}
+
+pub fn audit(in port: OutputPort) -> Audit {
+    port.audit
+}
+
+// Lease the next free period, if the driver has returned one.
+pub fn lease(inout port: OutputPort) -> Option[BufferLease] {
+    match port.free.pop() {
+        Option::Some(data) => {
+            port.audit.issued = wrapping_add(port.audit.issued, 1);
+            Option::Some[BufferLease](BufferLease {
+                data,
+                port: port.id,
+                channels: port.channels,
+                frames: port.frames,
+                written: 0,
+            })
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn written(in l: BufferLease) -> u64 {
+    l.written
+}
+
+// A failed write: the frame discipline refused it, or the shared kernel hit a builtin fault that
+// the buffer sizes rule out (the lease then stays untouched).
+pub copy enum WriteError {
+    Refused(LeaseFault),
+    Internal,
+}
+
+fn raw_write(inout l: BufferLease, frame: u64, in samples: Slice[u32]) -> Result[u64, WriteError] {
+    let written = l.written;
+    let frames = l.frames;
+    let channels = l.channels;
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[LeaseFault] in {
+                Result::Ok[u64, WriteError](lease_write(
+                    inout l.data.as_slice_mut(),
+                    written,
+                    frames,
+                    channels,
+                    frame,
+                    in samples,
+                ))
+            } with {
+                return v => v,
+                raise(e, _) => Result::Err[u64, WriteError](WriteError::Refused(e)),
+            }
+        } with {
+            return v => v,
+            raise(_, _) => Result::Err[u64, WriteError](WriteError::Internal),
+        }
+    } with {
+        return v => v,
+        raise(_, _) => Result::Err[u64, WriteError](WriteError::Internal),
+    }
+}
+
+// Write frame `frame` (must be the next one), one sample per channel.
+pub fn write_frame(
+    inout l: BufferLease,
+    frame: u64,
+    in samples: Slice[u32],
+) -> Result[Unit, WriteError] {
+    match raw_write(inout l, frame, in samples) {
+        Result::Ok(w) => {
+            l.written = w;
+            Result::Ok[Unit, WriteError](())
+        },
+        Result::Err(e) => Result::Err[Unit, WriteError](e),
+    }
+}
+
+// Give a lease up without committing it. The port counts the period as leaked and does not
+// recycle its buffer. A lease cannot be dropped silently: this call is the only way to end one
+// without a commit.
+pub fn abandon(inout port: OutputPort, sink l: BufferLease) {
+    let BufferLease { data: _data, port: _issuer, channels: _c, frames: _f, written: _w } = l;
+    port.audit.leaked = wrapping_add(port.audit.leaked, 1);
+}
+
+// Commit a fully written period; an incomplete one, or one issued by another port, is handed back.
+pub fn commit(inout port: OutputPort, sink l: BufferLease) -> Result[Unit, BufferLease] {
+    if !lease_complete(l.written, l.frames) || l.port != port.id {
+        return Result::Err[Unit, BufferLease](l);
+    }
+    let BufferLease { data, port: _issuer, channels: _c, frames: _f, written: _w } = l;
+    port.audit.committed = wrapping_add(port.audit.committed, 1);
+    port.arrived.push(Committed { data, kind: CommitKind::Rendered });
+    Result::Ok[Unit, BufferLease](())
+}
+
+fn zero_from(inout data: ChunkSeq[u32], start: u64) {
+    let len = data.len();
+    for i in start..len {
+        let _ = data.try_set(i, 0);
+    }
+}
+
+// Zero-fill every unwritten frame and commit. Only a lease of another port is handed back.
+pub fn emergency_silence_and_commit(
+    inout port: OutputPort,
+    sink l: BufferLease,
+) -> Result[Unit, BufferLease] {
+    if l.port != port.id {
+        return Result::Err[Unit, BufferLease](l);
+    }
+    let BufferLease { data, port: _issuer, channels, frames: _f, written } = l;
+    let mut data = data;
+    zero_from(inout data, wrapping_mul(written, channels));
+    port.audit.silenced = wrapping_add(port.audit.silenced, 1);
+    port.arrived.push(Committed { data, kind: CommitKind::Silenced(written) });
+    Result::Ok[Unit, BufferLease](())
+}
+
+fn refill(inout port: OutputPort) {
+    if port.ready.len() != 0 {
+        return;
+    }
+    loop {
+        match port.arrived.pop() {
+            Option::Some(c) => {
+                port.ready.push(sink c);
+            },
+            Option::None => {
+                break;
+            },
+        }
+    }
+}
+
+// Driver side: copy the oldest committed period into `dst` (interleaved, `channels * frames`
+// samples) and recycle its buffer.
+pub fn complete(inout port: OutputPort, inout dst: Slice[u32]) -> Option[CommitKind]
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    refill(inout port);
+    let waiting = port.ready.len();
+    if !lease_takes(waiting, dst.len(), port.channels, port.frames) {
+        return Option::None;
+    }
+    match port.ready.pop() {
+        Option::Some(c) => {
+            let Committed { data, kind } = c;
+            dst.copy_from(0, in data.as_slice());
+            port.free.push(sink data);
+            Option::Some(kind)
+        },
+        Option::None => Option::None,
+    }
+}

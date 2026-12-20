@@ -1,0 +1,132 @@
+// The two-thread protocol of crates/vesper-resonance/tests/spsc_stress.rs: one worker retires
+// counting words, another pops them, and the words must arrive once each and in order. The
+// workers run through `parallel_for`, which the evaluator runs one after the other and the JIT
+// runs on separate threads. Both are valid schedules, so the test asserts only what every
+// schedule keeps: no word is lost, duplicated or reordered, and every word accepted by the
+// producer is either received or still pending.
+test {
+    use self::spsc::{
+        Consumer,
+        Producer,
+        Ring,
+        SpscError,
+        consumer_new,
+        pending,
+        pop,
+        producer_new,
+        retire,
+        ring_new,
+    };
+
+    const CAPACITY: u64 = 8;
+    const WORDS: u64 = 5000;
+    const SPIN_LIMIT: u64 = 200;
+    const PRODUCER: u64 = 0;
+
+    struct Stress {
+        ring: Ring,
+        accepted: Atomic[u64],
+        received: Atomic[u64],
+        ordered_sum: Atomic[u64],
+        violations: Atomic[u64],
+    }
+
+    fn make_ring() -> Ring {
+        handle Fail[SpscError] in {
+            ring_new(CAPACITY)
+        } with {
+            return r => r,
+            raise(_, _) => unreachable_ring(),
+        }
+    }
+
+    fn unreachable_ring() -> Ring {
+        Ring {
+            capacity: 0,
+            slots: ChunkSeq::new[Atomic[u64]](),
+            head: Atomic::new(0),
+            tail: Atomic::new(0),
+            producer_gone: Atomic::new(false),
+            consumer_gone: Atomic::new(false),
+        }
+    }
+
+    fn produce(in s: Stress) {
+        let mut p = producer_new();
+        let mut word: u64 = 1;
+        loop {
+            if word > WORDS {
+                break;
+            }
+            let mut sent = false;
+            let mut spins: u64 = 0;
+            loop {
+                if sent || spins >= SPIN_LIMIT {
+                    break;
+                }
+                sent = retire(in s.ring, inout p, word);
+                spins = wrapping_add(spins, 1);
+            }
+            if !sent {
+                break;
+            }
+            s.accepted.fetch_add(1, MemoryOrder::Relaxed);
+            word = wrapping_add(word, 1);
+        }
+    }
+
+    fn consume(in s: Stress) {
+        let mut c = consumer_new();
+        let mut next: u64 = 1;
+        let mut idle: u64 = 0;
+        loop {
+            if next > WORDS || idle >= SPIN_LIMIT {
+                break;
+            }
+            match pop(in s.ring, inout c) {
+                Option::Some(w) => {
+                    idle = 0;
+                    if w != next {
+                        s.violations.fetch_add(1, MemoryOrder::Relaxed);
+                    }
+                    s.ordered_sum.fetch_add(w, MemoryOrder::Relaxed);
+                    s.received.fetch_add(1, MemoryOrder::Relaxed);
+                    next = wrapping_add(next, 1);
+                },
+                Option::None => {
+                    idle = wrapping_add(idle, 1);
+                },
+            }
+        }
+    }
+
+    fn worker(in s: Stress, i: u64) {
+        if i == PRODUCER {
+            produce(in s);
+        } else {
+            consume(in s);
+        }
+    }
+
+    fn test_words_arrive_once_and_in_order_under_any_schedule() -> bool {
+        let s = Stress {
+            ring: make_ring(),
+            accepted: Atomic::new(0),
+            received: Atomic::new(0),
+            ordered_sum: Atomic::new(0),
+            violations: Atomic::new(0),
+        };
+        parallel_for(in s, 2, worker);
+        let accepted = s.accepted.load(MemoryOrder::SeqCst);
+        let received = s.received.load(MemoryOrder::SeqCst);
+        let left = pending(in s.ring);
+        let sum = s.ordered_sum.load(MemoryOrder::SeqCst);
+        // The received words are 1..=received, so their sum is the triangular number.
+        let triangular = wrapping_mul(received, wrapping_add(received, 1)) / 2;
+        s.violations.load(MemoryOrder::SeqCst) == 0
+            && received <= accepted
+            && wrapping_add(received, left) == accepted
+            && sum == triangular
+            && received > 0
+    }
+}

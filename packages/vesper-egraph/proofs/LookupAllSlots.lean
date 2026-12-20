@@ -83,7 +83,7 @@ theorem fresh_managed (cmp : WordCompare) (base : MoveBase) (t : Tokens) (bits c
   let tag := freshTag (freshID t) h (stop-p) (symCode cmp b p (stop-p) w kind)
   let a := freshTable t p stop h (slotOffset pos) tag w
   have context : SlotContext tag w := fresh_any_context _ _ _ _ _ _ _ _ fit agree
-  obtain ⟨u, post, _, starts, write, _⟩ := fresh_ready t bits p stop h pos tag w ready width context
+  obtain ⟨u, post, _, starts, _, write, _⟩ := fresh_ready t bits p stop h pos tag w ready width context
   have same := write base (slotBudget bits) (2^bits+1) (Nat.le_refl _) (Nat.lt_succ_self _)
   rw [fresh_any]
   change Managed (if fullSlots a then _ else a) _

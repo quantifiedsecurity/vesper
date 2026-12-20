@@ -120,6 +120,14 @@ structure Writable (b : Builder) : Prop where
   fits : b.status.size < 2^64
 
 
+theorem mark_frame (b : Builder) (id what : UInt32) :
+    { b with status := (markAt b id what).status } = markAt b id what := by
+  unfold markAt
+  generalize id.toNat+1-b.status.size = n
+  induction n generalizing b with
+  | zero => rfl
+  | succ n ih => exact ih (extraStatus b)
+
 theorem ensure_layout (b : Builder) (ok : Writable b) (base : StatusLoop) :
     Stable (fun k => openH (openF (updateAt base k)) b)
       (fun k => «Builder::ensure_inserted_block$fuel» k b) (true,ensure b) := by
@@ -146,9 +154,10 @@ theorem ensure_layout (b : Builder) (ok : Writable b) (base : StatusLoop) :
       «$block_Builder::ensure_inserted_block_10$fuel»,«$block_Builder::ensure_inserted_block_6$fuel»,
       «$block_Builder::ensure_inserted_block_12$fuel»,«$block_Builder::ensure_inserted_block_13$fuel»,
       «$block_Builder::ensure_inserted_block_7$fuel»,present,pristine,linked,ok.openBlock,
-      Bool.not_true,Bool.not_false,e,f,Option.bind_eq_bind,Option.bind_some,ensure,inserted,
+      Bool.not_true,Bool.not_false,e,f,Option.bind_eq_bind,Option.bind_some,ensure,inserted,mark_frame,
       Bool.false_eq_true,ite_false,ite_true]
-    rfl
+    first | rfl | (conv => rhs; rw [← mark_frame])
+    all_goals rfl
 
 -- Moving a predecessor list off the middle of its pool uses the original
 -- length as loop bound. The reference step reads from the growing array,
@@ -282,6 +291,46 @@ def register (s : Ssa) (id inst : UInt32) :=
   let written := addPred prior.pred_pool (predRow prior id) inst
   { prior with pred_pool := written.2, preds := prior.preds.setIfInBounds id.toNat written.1 }
 
+theorem prepare_frame (s : Ssa) (id : UInt32) :
+    let out := prepare s id
+    { s with
+      preds := out.preds
+      sealed := out.sealed
+      single := out.single
+      stamp := out.stamp
+      undef := out.undef } = out := by
+  unfold prepare
+  generalize id.toNat+1-s.preds.size = n
+  induction n generalizing s with
+  | zero => rfl
+  | succ n ih => exact ih (extendSsa s)
+
+theorem prepared_fields (s : Ssa) (id : UInt32) :
+    (prepare s id).keys = s.keys ∧
+    (prepare s id).defs = s.defs ∧
+    (prepare s id).used = s.used ∧
+    (prepare s id).pred_pool = s.pred_pool ∧
+    (prepare s id).undef_pool = s.undef_pool ∧
+    (prepare s id).generation = s.generation ∧
+    (prepare s id).call_kind = s.call_kind ∧
+    (prepare s id).call_a = s.call_a ∧
+    (prepare s id).call_b = s.call_b ∧
+    (prepare s id).results = s.results ∧
+    (prepare s id).added = s.added := by
+  rw [← prepare_frame]
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+
+theorem register_frame (s : Ssa) (id inst : UInt32) :
+    let out := register s id inst
+    { s with
+      preds := out.preds
+      pred_pool := out.pred_pool
+      sealed := out.sealed
+      single := out.single
+      stamp := out.stamp
+      undef := out.undef } = out := by
+  simp only [register,prepared_fields]
+
 theorem predecessor (s : Ssa) (id inst : UInt32) (base : Declare) (pool : MovePreds)
     (fits : s.preds.size < 2^64) :
     Stable (fun k => openC (openT (initAt base k)) (openL (moveAt pool k)) s id inst)
@@ -296,14 +345,14 @@ theorem predecessor (s : Ssa) (id inst : UInt32) (base : Declare) (pool : MovePr
   have f : «Ssa::declare_block$fuel» (m+2) s id = some ((),prepare s id) := (grow m (by omega)).2
   have ex := (save (m+3) (by omega)).1
   have fu := (save (m+2) (by omega)).2
-  unfold predRow at ex fu
+  simp only [predRow,prepared_fields] at ex fu
   constructor
   · simp only [openC,e,ex]
-    unfold register
+    simp only [register,prepared_fields]
     rw [← widen id]
     rfl
   · simp only [«Ssa::declare_block_predecessor$fuel»,f,fu,Option.bind_eq_bind,Option.bind_some]
-    unfold register
+    simp only [register,prepared_fields]
     rw [← widen id]
     rfl
 
@@ -345,6 +394,9 @@ def actualBuild (s : BuildSeeds) (k : Nat) : Build :=
   openB s.table (openH status) (openR (openR1 s.results))
     (openC (openT (initAt s.blocks k)) (openL (moveAt s.preds k))) status
 
+theorem make_inst_frame (f : Func) (row : InstData) :
+    { f with insts := («Func::make_inst» f row).2.insts } = («Func::make_inst» f row).2 := rfl
+
 theorem build_run (b next : Builder) (d : UInt32) (s : BuildSeeds) (k : Nat)
     (entered : openH (openF (updateAt s.status k)) b = (true,next))
     (pred : openC (openT (initAt s.blocks k)) (openL (moveAt s.preds k)) next.ssa
@@ -360,9 +412,10 @@ theorem build_run (b next : Builder) (d : UInt32) (s : BuildSeeds) (k : Nat)
     simp only [recorded,layOut,make,loc,filledStatus,Bool.false_eq_true,ite_false,ite_true] at pred marked <;>
     simp only [make] at empty <;>
     simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
-    simp only [actualBuild,openB,entered,Bool.not_true,empty,loc,cat,field,term,pred,marked]
+    simp (config := { implicitDefEqProofs := false }) only [actualBuild,openB,entered,Bool.not_true,make_inst_frame,empty,loc,cat,field,term,pred,register_frame,marked]
   all_goals
     simp only [emitJump,recorded,layOut,invalid,«$block_invalid_0»,Id.run,pure,loc]
+    conv => rhs; rw [← mark_frame]
     rfl
 
 theorem build_fuel (b next : Builder) (d : UInt32) (s : BuildSeeds) (k : Nat)
@@ -380,13 +433,14 @@ theorem build_fuel (b next : Builder) (d : UInt32) (s : BuildSeeds) (k : Nat)
     simp only [recorded,layOut,make,loc,filledStatus,Bool.false_eq_true,ite_false,ite_true] at pred marked <;>
     simp only [make] at empty <;>
     simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
-    simp only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,«$block_Builder::build_2$fuel»,
+    simp (config := { implicitDefEqProofs := false }) only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,«$block_Builder::build_2$fuel»,
       «$block_Builder::build_3$fuel»,«$block_Builder::build_5$fuel»,«$block_Builder::build_6$fuel»,
       «$block_Builder::build_7$fuel»,«$block_Builder::build_8$fuel»,«$block_Builder::build_10$fuel»,
       «$block_Builder::build_34$fuel»,«$block_Builder::build_36$fuel»,entered,Bool.not_true,
-      empty,loc,cat,field,term,pred,marked,Option.bind_eq_bind,Option.bind_some]
+      make_inst_frame,empty,loc,cat,field,term,pred,register_frame,marked,Option.bind_eq_bind,Option.bind_some]
   all_goals
     simp only [emitJump,recorded,layOut,invalid,«$block_invalid_0»,Id.run,pure,loc]
+    conv => rhs; rw [← mark_frame]
     rfl
 
 theorem build_jump (b : Builder) (ok : Writable b) (small : b.ssa.preds.size < 2^64)
@@ -669,6 +723,11 @@ theorem stored_operands {b out : Builder} {d : UInt32} (saved : Stored b d out)
   rw [jumpOperands,saved.start,kept_enter saved.kept]
   rfl
 
+theorem fail_frame (b : Builder) (reason : String) :
+    { b with error := («Builder::fail» b reason).2.error } = («Builder::fail» b reason).2 := by
+  cases empty : b.error.size.toUInt64 == 0 <;>
+    simp only [«Builder::fail»,«$block_Builder::fail_0»,empty] <;> rfl
+
 theorem build_denied (b : Builder) (s : BuildSeeds) (d : UInt32)
     (blocked : b.position = invalid ∨ «Builder::is_filled» b b.position = true) :
     ∃ out, out.f = b.f ∧ out.ssa = b.ssa ∧
@@ -686,10 +745,10 @@ theorem build_denied (b : Builder) (s : BuildSeeds) (d : UInt32)
     intro k h
     obtain ⟨m,rfl⟩ : ∃ m, k = m+5 := ⟨k-5,by omega⟩
     constructor
-    · simp only [actualBuild,openB,openH,absent]
+    · simp (config := { implicitDefEqProofs := false }) only [actualBuild,openB,openH,absent,fail_frame]
       rfl
-    · simp only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,
-        «Builder::ensure_inserted_block$fuel»,«$block_Builder::ensure_inserted_block_0$fuel»,absent]
+    · simp (config := { implicitDefEqProofs := false }) only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,
+        «Builder::ensure_inserted_block$fuel»,«$block_Builder::ensure_inserted_block_0$fuel»,«$block_Builder::ensure_inserted_block_1$fuel»,absent,fail_frame]
       rfl
   · have filled := blocked.resolve_left missing
     have pristine : «Builder::is_pristine» b b.position = false := by
@@ -704,12 +763,12 @@ theorem build_denied (b : Builder) (s : BuildSeeds) (d : UInt32)
     intro k h
     obtain ⟨m,rfl⟩ : ∃ m, k = m+8 := ⟨k-8,by omega⟩
     constructor
-    · simp only [actualBuild,openB,openH,present,pristine,filled]
+    · simp (config := { implicitDefEqProofs := false }) only [actualBuild,openB,openH,present,pristine,filled,fail_frame]
       rfl
-    · simp only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,
+    · simp (config := { implicitDefEqProofs := false }) only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,
         «Builder::ensure_inserted_block$fuel»,«$block_Builder::ensure_inserted_block_0$fuel»,
         «$block_Builder::ensure_inserted_block_2$fuel»,«$block_Builder::ensure_inserted_block_3$fuel»,
-        «$block_Builder::ensure_inserted_block_6$fuel»,present,pristine,filled]
+        «$block_Builder::ensure_inserted_block_6$fuel»,«$block_Builder::ensure_inserted_block_11$fuel»,present,pristine,filled,fail_frame]
       rfl
 
 end Resumption.Vesper.Transfer

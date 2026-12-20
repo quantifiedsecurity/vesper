@@ -53,7 +53,7 @@ theorem compare_bad_code (b : Builder) (cc x y : UInt32) (code : cc > cc_ule)
   intro k h
   obtain ⟨m,rfl⟩ : ∃ m, k = m+3 := ⟨k-3,by omega⟩
   simp only [compareAt,openI,«Builder::icmp$fuel»,«$block_Builder::icmp_0$fuel»,
-    «$block_Builder::icmp_1$fuel»,decide_eq_true code,ite_true]
+    «$block_Builder::icmp_1$fuel»,decide_eq_true code,ite_true,fail_frame]
   exact ⟨rfl,rfl⟩
 
 inductive GuardOp where

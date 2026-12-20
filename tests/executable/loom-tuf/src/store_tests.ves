@@ -1,0 +1,315 @@
+// Checkpoint store host checks: the exclusive lock, private permissions, a
+// commit that fails half way, a process that exits holding the lock and a
+// relative path that outlives a change of working directory.
+use @vesper/loom-tuf::{Store, store_close, store_commit, store_create, store_load, store_open};
+use @vesper-std/fs::sys::os_list;
+use self::check::{Report, check, check_text};
+use self::files::{bytes_of, make_dir, path_of, remove_tree, scratch, write_file};
+
+// Scratch directory number of this suite, apart from the replayed cases'.
+const SCRATCH_NUMBER: u64 = 900000;
+const CHECKPOINT_LIMIT: u64 = 4096;
+// A write past this many bytes fails (the file size limit).
+const WRITE_LIMIT: u64 = 16;
+const BIG_WIRE_BYTES: u64 = 2048;
+const BYTE_FILL: u8 = 120;
+const WAIT_ANY: i32 = 0;
+const CHILD_EXIT: i32 = 0;
+const CHILD_FAILED: i32 = 3;
+const STATUS_SHIFT: i32 = 8;
+const UNLIMITED: u64 = 18446744073709551615;
+
+const LOCKED: Str = "checkpoint store: cannot acquire exclusive lock: try_lock failed because the operation would block";
+const POISONED: Str = "checkpoint store: transaction failed; reopen the store";
+const NOT_PRIVATE: Str = "checkpoint store: state must be owned by this user with no group/other permissions";
+// The name of a writer's staging file: `PREFIX` + `PID-COUNTER`.
+const STALE_STAGING: Str = ".checkpoint-tmp-1-0";
+const TOO_BIG: Str = "checkpoint store: checkpoint exceeds limit";
+
+fn wire_of(len: u64) -> ChunkSeq[u8] {
+    let mut wire = ChunkSeq::new[u8]();
+    for i in 0..len {
+        wire.push(BYTE_FILL);
+    }
+    wire
+}
+
+fn entries(in directory: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut names = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut kinds = ChunkSeq::new[u32]();
+    let mut err: u64 = 0;
+    let _ = os_list(
+        in directory,
+        in "".as_bytes(),
+        inout names,
+        inout ends,
+        inout kinds,
+        inout err,
+    );
+    ends.len()
+}
+
+fn opened(in directory: Slice[u8]) -> Option[Store] eff [Ffi[StdFs], Ffi[TufSys]] {
+    match store_open(in directory) {
+        Result::Ok(store) => Option::Some(store),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Takes the lock and keeps it: the caller ends the process.
+fn can_open(in directory: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[TufSys]] {
+    match store_open(in directory) {
+        Result::Ok(store) => {
+            let held = store;
+            true
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn open_message(in directory: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[TufSys]] {
+    match store_open(in directory) {
+        Result::Ok(store) => {
+            let mut held = store;
+            store_close(inout held);
+            bytes_of(in "<opened>")
+        },
+        Result::Err(error) => error.message,
+    }
+}
+
+fn create_message(in directory: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[TufSys]] {
+    match store_create(in directory) {
+        Result::Ok(store) => {
+            let mut held = store;
+            store_close(inout held);
+            bytes_of(in "<created>")
+        },
+        Result::Err(error) => error.message,
+    }
+}
+
+fn commit_message(inout store: Store, in wire: Slice[u8], limit: u64) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    match store_commit(inout store, in wire, limit) {
+        Result::Ok(_) => bytes_of(in "<committed>"),
+        Result::Err(error) => error.message,
+    }
+}
+
+// A store with one committed checkpoint, closed.
+fn committed(in directory: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[TufSys]] {
+    let created = store_create(in directory);
+    let mut store = match created {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    let wire = wire_of(WRITE_LIMIT);
+    let done = match store_commit(inout store, in wire.as_slice(), CHECKPOINT_LIMIT) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    store_close(inout store);
+    done
+}
+
+fn lock_tests(inout report: Report, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[TufSys]] {
+    let directory = path_of(in root, in "lock");
+    check(inout report, committed(in directory.as_slice()), in "store created and committed");
+    let exists = create_message(in directory.as_slice());
+    check_text(
+        inout report,
+        in "create over an existing directory",
+        in exists.as_slice(),
+        in "checkpoint store: File exists (os error 17)",
+    );
+    match opened(in directory.as_slice()) {
+        Option::Some(store) => {
+            let mut held = store;
+            let second = open_message(in directory.as_slice());
+            check_text(inout report, in "second open is refused", in second.as_slice(), in LOCKED);
+            store_close(inout held);
+        },
+        Option::None => check(inout report, false, in "open takes the lock"),
+    }
+    let third = open_message(in directory.as_slice());
+    check_text(inout report, in "open after close", in third.as_slice(), in "<opened>");
+}
+
+// The staging file of a writer that died is removed when the store opens.
+fn stale_tests(inout report: Report, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[TufSys]] {
+    let directory = path_of(in root, in "stale");
+    check(inout report, committed(in directory.as_slice()), in "stale store committed");
+    let leftover = path_of(in directory.as_slice(), in STALE_STAGING);
+    check(
+        inout report,
+        write_file(in leftover.as_slice(), in "partial".as_bytes()),
+        in "stale file written",
+    );
+    check(inout report, entries(in directory.as_slice()) == 3, in "stale file present");
+    let opened_message = open_message(in directory.as_slice());
+    check_text(
+        inout report,
+        in "open with a stale file",
+        in opened_message.as_slice(),
+        in "<opened>",
+    );
+    check(inout report, entries(in directory.as_slice()) == 2, in "stale file removed on open");
+}
+
+fn missing_tests(inout report: Report, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[TufSys]] {
+    let loose = path_of(in root, in "loose");
+    let _ = make_dir(in loose.as_slice());
+    let absent = path_of(in root, in "absent");
+    let message = open_message(in absent.as_slice());
+    check_text(
+        inout report,
+        in "open of a missing directory",
+        in message.as_slice(),
+        in "checkpoint store: No such file or directory (os error 2)",
+    );
+    // A directory open to the group is refused before anything is read.
+    let shared = open_message(in loose.as_slice());
+    check_text(inout report, in "open of a shared directory", in shared.as_slice(), in NOT_PRIVATE);
+}
+
+fn commit_tests(inout report: Report, in root: Slice[u8])
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let directory = path_of(in root, in "commit");
+    let created = store_create(in directory.as_slice());
+    let mut store = match created {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            check(inout report, false, in "commit store created");
+            return;
+        },
+    };
+    let fresh = match store_load(in store, CHECKPOINT_LIMIT) {
+        Result::Ok(Option::None) => true,
+        _ => false,
+    };
+    check(inout report, fresh, in "a new store has no checkpoint");
+    let big = wire_of(BIG_WIRE_BYTES);
+    let refused = commit_message(inout store, in big.as_slice(), WRITE_LIMIT);
+    check_text(inout report, in "oversized commit", in refused.as_slice(), in TOO_BIG);
+    let wire = wire_of(WRITE_LIMIT);
+    let ok = match store_commit(inout store, in wire.as_slice(), CHECKPOINT_LIMIT) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    check(inout report, ok, in "a size failure leaves the store usable");
+    // Lock file and checkpoint only: staging files are gone.
+    check(inout report, entries(in directory.as_slice()) == 2, in "no staging file after a commit");
+    store_close(inout store);
+    let closed = commit_message(inout store, in wire.as_slice(), CHECKPOINT_LIMIT);
+    check_text(inout report, in "commit after close", in closed.as_slice(), in POISONED);
+}
+
+// A write past the file size limit fails: the store is poisoned, the
+// temporary file removed and the old checkpoint kept.
+fn write_failure_tests(inout report: Report, in root: Slice[u8])
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
+    let directory = path_of(in root, in "poison");
+    check(inout report, committed(in directory.as_slice()), in "poison store committed");
+    let _ = HostTest::signal(HostTest::SIGXFSZ, HostTest::SIG_IGN);
+    let low = Limit { current: WRITE_LIMIT, maximum: UNLIMITED };
+    let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in low);
+    match opened(in directory.as_slice()) {
+        Option::Some(store) => {
+            let mut held = store;
+            let wire = wire_of(BIG_WIRE_BYTES);
+            let failed = match store_commit(inout held, in wire.as_slice(), CHECKPOINT_LIMIT) {
+                Result::Ok(_) => false,
+                Result::Err(_) => true,
+            };
+            let again = commit_message(inout held, in wire.as_slice(), CHECKPOINT_LIMIT);
+            store_close(inout held);
+            let high = Limit { current: UNLIMITED, maximum: UNLIMITED };
+            let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in high);
+            check(inout report, failed, in "a failed write is an error");
+            check_text(
+                inout report,
+                in "a poisoned store refuses commits",
+                in again.as_slice(),
+                in POISONED,
+            );
+        },
+        Option::None => {
+            let high = Limit { current: UNLIMITED, maximum: UNLIMITED };
+            let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in high);
+            check(inout report, false, in "poison store opened");
+        },
+    }
+    check(
+        inout report,
+        entries(in directory.as_slice()) == 2,
+        in "the temporary file of a failed write is removed",
+    );
+    let reopened = open_message(in directory.as_slice());
+    check_text(inout report, in "a poisoned store reopens", in reopened.as_slice(), in "<opened>");
+}
+
+// A child that exits while holding the lock releases it.
+fn exit_tests(inout report: Report, in root: Slice[u8])
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
+    let directory = path_of(in root, in "exit");
+    check(inout report, committed(in directory.as_slice()), in "exit store committed");
+    let (pid, forked_errno) = HostTest::fork();
+    if pid == 0 {
+        let status = if can_open(in directory.as_slice()) {
+            CHILD_EXIT
+        } else {
+            CHILD_FAILED
+        };
+        HostTest::_exit(status);
+    }
+    check(inout report, pid > 0, in "forked");
+    let mut status: i32 = -1;
+    let _ = HostTest::waitpid(pid, inout status, WAIT_ANY);
+    check(inout report, (status >> STATUS_SHIFT) == CHILD_EXIT, in "the child opened the store");
+    let after = open_message(in directory.as_slice());
+    check_text(inout report, in "open after the holder exited", in after.as_slice(), in "<opened>");
+}
+
+// A relative store path stays bound to the locked directory.
+fn relative_tests(inout report: Report, in root: Slice[u8])
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
+    let _ = HostTest::chdir(in root);
+    let relative = bytes_of(in "rel");
+    let created = store_create(in relative.as_slice());
+    let mut store = match created {
+        Result::Ok(s) => s,
+        Result::Err(error) => {
+            check(inout report, false, in "relative store created");
+            return;
+        },
+    };
+    let elsewhere = bytes_of(in "/");
+    let _ = HostTest::chdir(in elsewhere.as_slice());
+    let wire = wire_of(WRITE_LIMIT);
+    let ok = match store_commit(inout store, in wire.as_slice(), CHECKPOINT_LIMIT) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    store_close(inout store);
+    check(inout report, ok, in "a relative store commits after the working directory changed");
+    let inside = path_of(in root, in "rel");
+    check(
+        inout report,
+        entries(in inside.as_slice()) == 2,
+        in "the commit landed in the locked directory",
+    );
+}
+
+pub fn store_tests(inout report: Report) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
+    let root = scratch(SCRATCH_NUMBER);
+    lock_tests(inout report, in root.as_slice());
+    missing_tests(inout report, in root.as_slice());
+    stale_tests(inout report, in root.as_slice());
+    commit_tests(inout report, in root.as_slice());
+    write_failure_tests(inout report, in root.as_slice());
+    exit_tests(inout report, in root.as_slice());
+    relative_tests(inout report, in root.as_slice());
+    remove_tree(in root.as_slice());
+}

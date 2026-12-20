@@ -94,12 +94,12 @@ theorem intern_hit (t : Interner) (s : String) (h i : UInt64) (v : UInt32)
       have hash := hf k (by omega)
       have probe := pf k (by omega)
       dsimp only at hash probe
-      simp only [«Interner::intern$fuel», hash, probe, get, bind, pure, Option.bind,
+      simp only [«Interner::intern$fuel», hash, probe, get, unwrap_some, bind, pure, Option.bind,
         show (v != 0) = true by simp [nz], ↓reduceIte]
   · intro k ge
     have hash := Option.some.inj (he k (by omega))
     have probe := Option.some.inj (pe k (by omega))
-    simp only [runIntern, openJ, hash, probe, get,
+    simp only [runIntern, openJ, hash, probe, get, unwrap_some,
       show (v != 0) = true by simp [nz], ↓reduceIte]
     rfl
 
@@ -128,6 +128,36 @@ theorem finished (t u : Interner) (g : Growth) (complete : Completed t u) :
   · unfold resizeNeeded at test
     exact ⟨0, fun _ _ => by simp only [decide_eq_false test, Bool.false_eq_true, ↓reduceIte, and_self]⟩
 
+private theorem completed_frame {t u : Interner} (complete : Completed t u) :
+    u.text = t.text ∧ u.starts = t.starts := by
+  rcases complete with ⟨_, resized⟩ | ⟨_, rfl⟩
+  · let init : Growth := ⟨fun _ _ _ x => ((), x), fun _ _ _ _ x => ((), x)⟩
+    let keeps := fun (x y : Interner) => y.text = x.text ∧ y.starts = x.starts
+    have frame (n : Nat) :
+        (∀ m j mask x, keeps x ((growth init n).outer m j mask x).2) ∧
+        (∀ m j i mask x, keeps x ((growth init n).inner m j i mask x).2) := by
+      induction n with
+      | zero => exact ⟨fun _ _ _ _ => ⟨rfl, rfl⟩, fun _ _ _ _ _ => ⟨rfl, rfl⟩⟩
+      | succ n ih =>
+        constructor
+        · intro m j mask x
+          simp only [growth, openG1, Id.run, pure]
+          split
+          · exact ⟨rfl, rfl⟩
+          · exact ih.2 _ _ _ _ _
+        · intro m j i mask x
+          simp only [growth, openG7, Id.run, pure]
+          split
+          · exact ih.1 _ _ _ _
+          · exact ih.2 _ _ _ _ _
+    obtain ⟨bound, done⟩ := (resized init).2
+    have result := congrArg Prod.snd (Option.some.inj (done bound (Nat.le_refl _)))
+    dsimp only at result
+    rw [← result]
+    simp only [openG, Id.run, pure]
+    exact (frame bound).1 _ _ _ _
+  · exact ⟨rfl, rfl⟩
+
 theorem intern_new (t : Interner) (s : String) (h i : UInt64) (u : Interner)
     (plan : Plan t s.toUTF8.data h i) (small : s.toUTF8.data.size+8 < 2^64)
     (get : t.slots[i.toNat]? = some 0) (fit : t.hashes.size < 2^32)
@@ -141,6 +171,9 @@ theorem intern_new (t : Interner) (s : String) (h i : UInt64) (u : Interner)
     omega
   intro b g
   obtain ⟨⟨n, hf⟩, ⟨m, pf⟩, ⟨a, he⟩, ⟨c, pe⟩⟩ := planned t s h i b plan small
+  have frame := completed_frame complete
+  have text : u.text = t.text.append s := frame.1
+  have starts : u.starts = t.starts.push (t.text.append s).utf8ByteSize.toUInt64 := frame.2
   obtain ⟨d, done⟩ := finished _ _ g complete
   let temp := candidate t s h i
   refine ⟨⟨n+m+d+1, ?_⟩, ⟨a+c+d, ?_⟩⟩
@@ -152,11 +185,11 @@ theorem intern_new (t : Interner) (s : String) (h i : UInt64) (u : Interner)
       have probe := pf k (by omega)
       dsimp only at hash probe
       have grow := (done k (by omega)).1
-      simp only [«Interner::intern$fuel», hash, probe, get, bind, pure, Option.bind,
+      simp only [«Interner::intern$fuel», hash, probe, get, unwrap_some, bind, pure, Option.bind,
         bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, code]
       split at grow
       · rename_i test
-        erw [ite_eq_left test, grow]
+        erw [ite_eq_left test, grow, ← starts, ← text]
       · rename_i test
         have eq : u = temp := (congrArg Prod.snd (Option.some.inj grow)).symm
         erw [ite_eq_right test, eq]
@@ -165,11 +198,11 @@ theorem intern_new (t : Interner) (s : String) (h i : UInt64) (u : Interner)
     have hash := Option.some.inj (he k (by omega))
     have probe := Option.some.inj (pe k (by omega))
     have grow := (done k (by omega)).2
-    simp only [runIntern, openJ, hash, probe, get, bne_self_eq_false,
+    simp only [runIntern, openJ, hash, probe, get, unwrap_some, bne_self_eq_false,
       Bool.false_eq_true, ↓reduceIte, code]
     split at grow
     · rename_i test
-      erw [ite_eq_left test, grow]
+      erw [ite_eq_left test, grow, ← starts, ← text]
       rfl
     · rename_i test
       have eq : u = temp := (congrArg Prod.snd grow).symm

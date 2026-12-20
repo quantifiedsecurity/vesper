@@ -1399,6 +1399,59 @@ impl<'a> PluginJobRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `RunnableQueue` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_nexus_RunnableQueue_drop`.
+pub struct RunnableQueue {
+    words: [u64; 3],
+}
+
+impl RunnableQueue {
+    /// # Safety
+    /// `words` must hold a `RunnableQueue` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 3];
+        owned.copy_from_slice(&words[..3]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> RunnableQueueRef<'_> {
+        RunnableQueueRef { words: &self.words }
+    }
+}
+
+impl Drop for RunnableQueue {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_nexus_RunnableQueue_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for RunnableQueue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RunnableQueue { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for RunnableQueue {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for RunnableQueue {}
+
+/// A borrowed view of a Vesper `RunnableQueue` value, read in place.
+#[derive(Clone, Copy)]
+pub struct RunnableQueueRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> RunnableQueueRef<'a> {
+    pub fn ready(&self) -> vesper__nexus__batch__RoundRobinRef<'a> {
+        let w: &'a [u64] = self.words;
+        vesper__nexus__batch__RoundRobinRef { words: &w[0..3] }
+    }
+}
+
 /// Owned handle of a Vesper `TenantRings` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_TenantRings_drop`.
 pub struct TenantRings {
@@ -1733,6 +1786,67 @@ impl<'a> vesper__nexus__batch__QueueRef<'a> {
     pub fn progress(&self) -> BatchState {
         let w: &'a [u64] = self.words;
         <BatchState as Abi>::get(&w[2..])
+    }
+}
+
+/// Owned handle of a Vesper `vesper__nexus__batch__RoundRobin` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_nexus_vesper__nexus__batch__RoundRobin_drop`.
+pub struct vesper__nexus__batch__RoundRobin {
+    words: [u64; 3],
+}
+
+impl vesper__nexus__batch__RoundRobin {
+    /// # Safety
+    /// `words` must hold a `vesper__nexus__batch__RoundRobin` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 3];
+        owned.copy_from_slice(&words[..3]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper__nexus__batch__RoundRobinRef<'_> {
+        vesper__nexus__batch__RoundRobinRef { words: &self.words }
+    }
+}
+
+impl Drop for vesper__nexus__batch__RoundRobin {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_nexus_vesper__nexus__batch__RoundRobin_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper__nexus__batch__RoundRobin {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper__nexus__batch__RoundRobin { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper__nexus__batch__RoundRobin {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper__nexus__batch__RoundRobin {}
+
+/// A borrowed view of a Vesper `vesper__nexus__batch__RoundRobin` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper__nexus__batch__RoundRobinRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper__nexus__batch__RoundRobinRef<'a> {
+    pub fn jobs(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn head(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
+    }
+    pub fn length(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[2..])
     }
 }
 
@@ -5407,6 +5521,7 @@ const _: () = assert!(<JournalInspection as Abi>::WORDS == 5);
 const _: () = assert!(<JournalRun as Abi>::WORDS == 3);
 const _: () = assert!(<JournalStep as Abi>::WORDS == 15);
 const _: () = assert!(<KvRun as Abi>::WORDS == 8);
+const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<PluginCall as Abi>::WORDS == 6);
 const _: () = assert!(<PluginEvent as Abi>::WORDS == 6);
 const _: () = assert!(<PluginExit as Abi>::WORDS == 7);
@@ -5458,11 +5573,13 @@ unsafe extern "C" {
     fn vesper_nexus_KvInstance_drop(value: *mut u64) -> i64;
     fn vesper_nexus_PluginHost_drop(value: *mut u64) -> i64;
     fn vesper_nexus_PluginJob_drop(value: *mut u64) -> i64;
+    fn vesper_nexus_RunnableQueue_drop(value: *mut u64) -> i64;
     fn vesper_nexus_TenantRings_drop(value: *mut u64) -> i64;
     fn vesper_nexus_WitDiagnostic_drop(value: *mut u64) -> i64;
     fn vesper_nexus_WitTable_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__batch__Invocation_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__batch__Queue_drop(value: *mut u64) -> i64;
+    fn vesper_nexus_vesper__nexus__batch__RoundRobin_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__blob__Audit_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__blob__Handles_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__heap__Heap_drop(value: *mut u64) -> i64;
@@ -5489,6 +5606,10 @@ unsafe extern "C" {
     fn vesper_nexus_vesper__nexus__validate__Program_drop(value: *mut u64) -> i64;
     fn vesper_nexus_fuel_charge(result: *mut u64, remaining: i64, consumed: i64, cost: i64) -> i64;
     fn vesper_nexus_ring_geometry_pages(result: *mut u64, slots: i64, slot_bytes: i64) -> i64;
+    fn vesper_nexus_runnable_admit(q: *mut u64, job: i64, tenant: i64) -> i64;
+    fn vesper_nexus_runnable_next(result: *mut u64, q: *mut u64) -> i64;
+    fn vesper_nexus_runnable_preempt(q: *mut u64, token: i64) -> i64;
+    fn vesper_nexus_runnable_queue(result: *mut u64, capacity: i64) -> i64;
     fn vesper_nexus_table_begin_borrow(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64) -> i64;
     fn vesper_nexus_table_drop_check(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64, max_generation: i64) -> i64;
     fn vesper_nexus_table_end_borrow(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64) -> i64;
@@ -5630,6 +5751,44 @@ pub fn ring_geometry_pages(slots: u64, slot_bytes: u64) -> repr::RingGeometryRes
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_nexus_ring_geometry_pages(result.as_mut_ptr(), slots as i64, slot_bytes as i64) };
     vesper_port_abi::mirror_from_words::<repr::RingGeometryResult>(&result[0..])
+}
+
+/// Calls `runnable_admit` of the Vesper library `nexus` (`vesper_nexus_runnable_admit`).
+pub fn runnable_admit(q: &mut RunnableQueue, job: u64, tenant: u64) -> () {
+    // SAFETY: `vesper_nexus_runnable_admit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_runnable_admit(q.words.as_mut_ptr(), job as i64, tenant as i64) };
+    { let _ = raw; }
+}
+
+/// Calls `runnable_next` of the Vesper library `nexus` (`vesper_nexus_runnable_next`).
+pub fn runnable_next(q: &mut RunnableQueue) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_nexus_runnable_next` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_runnable_next(result.as_mut_ptr(), q.words.as_mut_ptr()) };
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `runnable_preempt` of the Vesper library `nexus` (`vesper_nexus_runnable_preempt`).
+pub fn runnable_preempt(q: &mut RunnableQueue, token: u64) -> () {
+    // SAFETY: `vesper_nexus_runnable_preempt` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_runnable_preempt(q.words.as_mut_ptr(), token as i64) };
+    { let _ = raw; }
+}
+
+/// Calls `runnable_queue` of the Vesper library `nexus` (`vesper_nexus_runnable_queue`).
+pub fn runnable_queue(capacity: u64) -> RunnableQueue {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_nexus_runnable_queue` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_runnable_queue(result.as_mut_ptr(), capacity as i64) };
+    unsafe { RunnableQueue::from_words(&result[0..]) }
 }
 
 /// Calls `table_begin_borrow` of the Vesper library `nexus` (`vesper_nexus_table_begin_borrow`).

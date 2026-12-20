@@ -1,0 +1,729 @@
+// The recorded verifications of data/*.golden, replayed against
+// @vesper/loom-tuf. A case is a request, the repository it saw and the answer
+// the Rust verifier gave. A local case is rebuilt as real directories (links
+// and FIFOs included) and read through the package's own snapshot; a network
+// case is answered from the requests the recorded run made, in order.
+//
+// A golden is: a header line, `blob <id> <data>` lines (a file's bytes, once),
+// then cases. `<data>` is `x:<hex>` or `f:<hex byte>:<count>`; a case names a
+// blob as `@<id>`. See docs/maintenance/record-and-replay.md.
+use @vesper/loom-tuf::{
+    Attempt,
+    BaseUrl,
+    TufError,
+    Limits,
+    Request,
+    Script,
+    Source,
+    OUTCOME_BODY,
+    OUTCOME_ERROR,
+    OUTCOME_MISSING,
+    SCRIPT_METADATA,
+    SCRIPT_TARGET,
+    ck_decode,
+    ck_encode,
+    new_script,
+    parse_base_url,
+    source_network,
+    script_step,
+    source_local,
+    source_script,
+    store_close,
+    store_create,
+    store_load,
+    store_open,
+    tuf_sha256_hex,
+    update,
+    verify,
+};
+use @vesper-std/fs::sys::{os_close, os_create_dir_mode, os_create_private, os_remove_dir, os_write};
+use self::check::{Report, check, check_text, say};
+use self::serve::{finish_server, start_server};
+use self::files::{bytes_of, make_dir, path_of, remove_tree, scratch, write_file};
+
+const BYTE_NEWLINE: u8 = 10;
+const BYTE_SPACE: u8 = 32;
+const BYTE_COLON: u8 = 58;
+const BYTE_AT: u8 = 64;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_LOWER_A: u8 = 97;
+const BYTE_LOWER_F: u8 = 102;
+const BLOB_ID_BYTES: u64 = 12;
+const HEX_VALUE_A: u8 = 10;
+const NIBBLE_BITS: u8 = 4;
+const DECIMAL: u64 = 10;
+const HEX_RADIX: u64 = 16;
+const DIR_MODE: u32 = 493;
+const BYTE_SLASH: u8 = 47;
+const LOOPBACK_MS: u64 = 5000;
+
+// Where every blob of a golden lives: its id, and the span of its data.
+pub struct Blobs {
+    pub ids: ChunkSeq[u8],
+    pub starts: ChunkSeq[u64],
+    pub ends: ChunkSeq[u64],
+}
+
+fn at(in data: Slice[u8], i: u64) -> u8 {
+    data.try_get(i).unwrap_or(0)
+}
+
+fn starts_with(in data: Slice[u8], in prefix: Str) -> bool {
+    let want = prefix.as_bytes();
+    if data.len() < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if at(in data, i) != at(in want, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The end of the line at `from`, the offset of its newline.
+fn line_end(in text: Slice[u8], from: u64) -> u64 {
+    let mut i = from;
+    while i < text.len() && at(in text, i) != BYTE_NEWLINE {
+        i = i +% 1;
+    }
+    i
+}
+
+// The `n`th space-separated word of `line`, as a span of it.
+pub copy struct Span {
+    pub a: u64,
+    pub b: u64,
+}
+
+fn word_span(in line: Slice[u8], n: u64) -> Span {
+    let mut start: u64 = 0;
+    let mut index: u64 = 0;
+    let mut i: u64 = 0;
+    while i <= line.len() {
+        if i == line.len() || at(in line, i) == BYTE_SPACE {
+            if index == n {
+                return Span { a: start, b: i };
+            }
+            index = index +% 1;
+            start = i +% 1;
+        }
+        i = i +% 1;
+    }
+    Span { a: line.len(), b: line.len() }
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= BYTE_ZERO && b <= BYTE_NINE {
+        return b -% BYTE_ZERO;
+    }
+    if b >= BYTE_LOWER_A && b <= BYTE_LOWER_F {
+        return b -% BYTE_LOWER_A +% HEX_VALUE_A;
+    }
+    0
+}
+
+fn unhex(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    while i +% 1 < text.len() {
+        bytes.push((nibble(at(in text, i)) << NIBBLE_BITS) | nibble(at(in text, i +% 1)));
+        i = i +% 2;
+    }
+    bytes
+}
+
+fn number(in text: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..text.len() {
+        value = value *% DECIMAL +% widen_u64(at(in text, i) -% BYTE_ZERO);
+    }
+    value
+}
+
+// The bytes of a data token.
+fn decode(in token: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if starts_with(in token, in "f:") {
+        let value = (nibble(at(in token, 2)) << NIBBLE_BITS) | nibble(at(in token, 3));
+        let count = number(in token[5..token.len()]);
+        bytes.resize(count, value);
+        return bytes;
+    }
+    unhex(in token[2..token.len()])
+}
+
+pub fn index_blobs(in text: Slice[u8]) -> Blobs {
+    let mut blobs = Blobs { ids: ChunkSeq::new[u8](), starts: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() };
+    let mut pos: u64 = 0;
+    while pos < text.len() {
+        let end = line_end(in text, pos);
+        let line = text[pos..end];
+        if starts_with(in line, in "blob ") {
+            let id = word_span(in line, 1);
+            let data = word_span(in line, 2);
+            blobs.ids.extend(in line[id.a..id.b]);
+            blobs.starts.push(pos +% data.a);
+            blobs.ends.push(pos +% data.b);
+        }
+        pos = end +% 1;
+    }
+    blobs
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if at(in a, i) != at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// A blob reference `@id` or an inline data token, as bytes.
+fn resolve(in text: Slice[u8], in blobs: Blobs, in token: Slice[u8]) -> ChunkSeq[u8] {
+    if at(in token, 0) != BYTE_AT {
+        return decode(in token);
+    }
+    let id = token[1..token.len()];
+    let count = blobs.starts.len();
+    for k in 0..count {
+        let from = k *% BLOB_ID_BYTES;
+        if same(in blobs.ids[from..from +% BLOB_ID_BYTES], in id) {
+            let start = blobs.starts.try_get(k).unwrap_or(0);
+            let end = blobs.ends.try_get(k).unwrap_or(0);
+            return decode(in text[start..end]);
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The hash of a checkpoint's state without its clock: the same bytes the
+// recording wrote for the Rust side's checkpoint.
+fn state_hash(in wire: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    match ck_decode(in wire, limit) {
+        Result::Ok(columns) => {
+            let mut plain = columns;
+            plain.verified_at = ChunkSeq::new[u8]();
+            plain.checksum = ChunkSeq::new[u8]();
+            let encoded = ck_encode(in plain);
+            tuf_sha256_hex(in encoded)
+        },
+        Result::Err(error) => error.message,
+    }
+}
+
+fn progress_hash(in attempt: Attempt, limit: u64) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    match attempt.progress {
+        Option::Some(wire) => state_hash(in wire.as_slice(), limit),
+        Option::None => bytes_of(in "-"),
+    }
+}
+
+// One entry of a recorded tree, rebuilt under `root`.
+fn make_entry(in text: Slice[u8], in blobs: Blobs, in root: Slice[u8], in line: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[HostTest]] {
+    let kind_span = word_span(in line, 1);
+    let kind = line[kind_span.a..kind_span.b];
+    let rel_span = word_span(in line, 2);
+    let rel = unhex(in line[rel_span.a..rel_span.b]);
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in root);
+    path.push(BYTE_SLASH);
+    path.extend(in rel.as_slice());
+    let mut err: u64 = 0;
+    if same(in kind, in "dir".as_bytes()) {
+        return os_create_dir_mode(in path.as_slice(), DIR_MODE, inout err) == 0;
+    }
+    if same(in kind, in "file".as_bytes()) {
+        let data_span = word_span(in line, 3);
+        let data = resolve(in text, in blobs, in line[data_span.a..data_span.b]);
+        return write_file(in path.as_slice(), in data.as_slice());
+    }
+    if same(in kind, in "link".as_bytes()) {
+        let target_span = word_span(in line, 3);
+        let target = unhex(in line[target_span.a..target_span.b]);
+        return match HostTest::symlink(in target.as_slice(), in path.as_slice()) {
+            Result::Ok((ok, e)) => ok == 0,
+            Result::Err(_) => false,
+        };
+    }
+    if same(in kind, in "special".as_bytes()) {
+        return match HostTest::mkfifo(in path.as_slice(), 420) {
+            Result::Ok((ok, e)) => ok == 0,
+            Result::Err(_) => false,
+        };
+    }
+    true
+}
+
+fn num_at(in line: Slice[u8], n: u64) -> u64 {
+    let span = word_span(in line, n);
+    number(in line[span.a..span.b])
+}
+
+fn parse_limits(in line: Slice[u8]) -> Limits {
+    Limits {
+        metadata_file_bytes: num_at(in line, 1),
+        metadata_total_bytes: num_at(in line, 2),
+        target_bytes: num_at(in line, 3),
+        targets_total_bytes: num_at(in line, 4),
+        files: num_at(in line, 5),
+        directory_depth: num_at(in line, 6),
+        json_depth: num_at(in line, 7),
+        roles: num_at(in line, 8),
+        root_updates: num_at(in line, 9),
+        checkpoint_bytes: num_at(in line, 10),
+    }
+}
+
+fn limits_none() -> Limits {
+    Limits {
+        metadata_file_bytes: 0,
+        metadata_total_bytes: 0,
+        target_bytes: 0,
+        targets_total_bytes: 0,
+        files: 0,
+        directory_depth: 0,
+        json_depth: 0,
+        roles: 0,
+        root_updates: 0,
+        checkpoint_bytes: 0,
+    }
+}
+
+// What a case expects.
+struct Expect {
+    ok: bool,
+    length: u64,
+    sha256: ChunkSeq[u8],
+    custom: ChunkSeq[u8],
+    state: ChunkSeq[u8],
+    message: ChunkSeq[u8],
+    progress: ChunkSeq[u8],
+}
+
+fn field(in line: Slice[u8], n: u64) -> ChunkSeq[u8] {
+    let span = word_span(in line, n);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in line[span.a..span.b]);
+    bytes
+}
+
+fn hexf(in line: Slice[u8], n: u64) -> ChunkSeq[u8] {
+    let span = word_span(in line, n);
+    unhex(in line[span.a..span.b])
+}
+
+fn blobf(in text: Slice[u8], in blobs: Blobs, in line: Slice[u8], n: u64) -> ChunkSeq[u8] {
+    let span = word_span(in line, n);
+    resolve(in text, in blobs, in line[span.a..span.b])
+}
+
+fn describe(number: u64, in what: Str) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "case ".as_bytes());
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = number;
+    if rest == 0 {
+        digits.push(BYTE_ZERO);
+    }
+    while rest > 0 {
+        digits.push(BYTE_ZERO +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        text.push(digits.try_get(k).unwrap_or(0));
+    }
+    text.extend(in ": ".as_bytes());
+    text.extend(in what.as_bytes());
+    text
+}
+
+fn failure(inout report: Report, number: u64, in what: Str, in got: Slice[u8], in want: Slice[u8]) eff [Ffi[StdFs]] {
+    check(inout report, false, in "recorded verification");
+    let mut text = describe(number, in what);
+    text.extend(in " got `".as_bytes());
+    text.extend(in got);
+    text.extend(in "` want `".as_bytes());
+    text.extend(in want);
+    text.extend(in "`".as_bytes());
+    say(in text.as_slice());
+}
+
+fn compare(inout report: Report, number: u64, in attempt: Attempt, in expect: Expect, limit: u64) eff [Ffi[StdFs], Ffi[Crypto]] {
+    let progress = progress_hash(in attempt, limit);
+    match attempt.result {
+        Result::Ok(verified) => {
+            if !expect.ok {
+                failure(inout report, number, in "succeeded", in verified.sha256.as_slice(), in expect.message.as_slice());
+                return;
+            }
+            let state = state_hash(in verified.checkpoint.as_slice(), limit);
+            let mut ok = verified.length == expect.length;
+            ok = ok && same(in verified.sha256.as_slice(), in expect.sha256.as_slice());
+            ok = ok && same(in verified.custom.as_slice(), in expect.custom.as_slice());
+            ok = ok && same(in state.as_slice(), in expect.state.as_slice());
+            ok = ok && same(in progress.as_slice(), in expect.progress.as_slice());
+            if !ok {
+                failure(inout report, number, in "result differs", in verified.custom.as_slice(), in expect.custom.as_slice());
+                return;
+            }
+            check(inout report, true, in "recorded verification");
+        },
+        Result::Err(error) => {
+            if expect.ok {
+                failure(inout report, number, in "failed", in error.message.as_slice(), in "success".as_bytes());
+                return;
+            }
+            if !same(in error.message.as_slice(), in expect.message.as_slice()) {
+                failure(inout report, number, in "error differs", in error.message.as_slice(), in expect.message.as_slice());
+                return;
+            }
+            if !same(in progress.as_slice(), in expect.progress.as_slice()) {
+                failure(inout report, number, in "progress differs", in progress.as_slice(), in expect.progress.as_slice());
+                return;
+            }
+            check(inout report, true, in "recorded verification");
+        },
+    }
+}
+
+// A durable network update with a checkpoint of the caller's: its message.
+fn refused_previous(in request: Request, inout source: Source, in root: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let directory = path_of(in root, in "refused");
+    let store = match store_create(in directory.as_slice()) {
+        Result::Ok(opened) => opened,
+        Result::Err(error) => return error.message,
+    };
+    match update(in request, inout source, sink store) {
+        Result::Ok(verified) => bytes_of(in "<updated>"),
+        Result::Err(error) => error.message,
+    }
+}
+
+// The same request through the durable path with a fresh store: the answer
+// is the verifier's, and the store then holds exactly the last progress the
+// verifier reported (nothing when it reported none).
+fn durable_case(
+    inout report: Report,
+    number: u64,
+    in request: Request,
+    inout source: Source,
+    network: bool,
+    in root: Slice[u8],
+    in expect: Expect,
+) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let directory = path_of(in root, in "store");
+    let created = store_create(in directory.as_slice());
+    let store = match created {
+        Result::Ok(opened) => opened,
+        Result::Err(error) => {
+            failure(inout report, number, in "store create", in error.message.as_slice(), in "ok".as_bytes());
+            return;
+        },
+    };
+    let outcome = update(in request, inout source, sink store);
+    match outcome {
+        Result::Ok(verified) => {
+            if !expect.ok {
+                failure(inout report, number, in "durable succeeded", in verified.sha256.as_slice(), in expect.message.as_slice());
+                return;
+            }
+            let state = state_hash(in verified.checkpoint.as_slice(), request.limits.checkpoint_bytes);
+            check(inout report, same(in state.as_slice(), in expect.state.as_slice()) && verified.length == expect.length, in "durable result");
+        },
+        Result::Err(error) => {
+            if expect.ok || !same(in error.message.as_slice(), in expect.message.as_slice()) {
+                failure(inout report, number, in "durable error", in error.message.as_slice(), in expect.message.as_slice());
+                return;
+            }
+            check(inout report, true, in "durable error");
+        },
+    }
+    // A failed network update leaves whatever root stages it committed on
+    // the way; there is no recorded answer for those.
+    if network && !expect.ok {
+        return;
+    }
+    // The lock was released: the store reopens, and holds the progress.
+    let reopened = match store_open(in directory.as_slice()) {
+        Result::Ok(again) => again,
+        Result::Err(error) => {
+            // Nothing was committed: open refuses a store with no checkpoint.
+            check(inout report, same(in expect.progress.as_slice(), in "-".as_bytes()), in "durable store without progress");
+            return;
+        },
+    };
+    let mut held = reopened;
+    let loaded = store_load(in held, request.limits.checkpoint_bytes);
+    store_close(inout held);
+        let mut kept = ChunkSeq::new[u8]();
+    kept.extend(in expect.progress.as_slice());
+    match loaded {
+        Result::Ok(Option::Some(wire)) => {
+            let state = state_hash(in wire.as_slice(), request.limits.checkpoint_bytes);
+            if !same(in state.as_slice(), in kept.as_slice()) {
+                failure(inout report, number, in "durable state", in state.as_slice(), in kept.as_slice());
+            }
+        },
+        Result::Ok(Option::None) => {
+            check(inout report, same(in kept.as_slice(), in "-".as_bytes()), in "durable state absent without progress");
+        },
+        Result::Err(error) => {
+            failure(inout report, number, in "store load", in error.message.as_slice(), in "ok".as_bytes());
+        },
+    }
+}
+
+// Whether some recorded request failed instead of being answered.
+fn has_error_step(in script: Script) -> bool {
+    for i in 0..script.outcomes.len() {
+        if script.outcomes.try_get(i).unwrap_or(0) == OUTCOME_ERROR {
+            return true;
+        }
+    }
+    false
+}
+
+fn base_url(port: u64, in suffix: Str) -> Result[BaseUrl, TufError] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "http://127.0.0.1:".as_bytes());
+    push_port(inout text, port);
+    text.extend(in suffix.as_bytes());
+    parse_base_url(in text.as_slice())
+}
+
+fn push_port(inout text: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    if rest == 0 {
+        digits.push(BYTE_ZERO);
+    }
+    while rest > 0 {
+        digits.push(BYTE_ZERO +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        text.push(digits.try_get(k).unwrap_or(0));
+    }
+}
+
+// The same network case over real loopback sockets: a forked server answers
+// the recorded requests, the verifier fetches them over TCP and gets the
+// recorded answer.
+fn loopback_case(
+    inout report: Report,
+    number: u64,
+    in request: Request,
+    in script: Script,
+    in expect: Expect,
+    limit: u64,
+) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
+    let server = match start_server(in script) {
+        Option::Some(s) => s,
+        Option::None => {
+            failure(inout report, number, in "loopback server", in "".as_bytes(), in "started".as_bytes());
+            return;
+        },
+    };
+    let metadata = match base_url(server.port, in "/m") {
+        Result::Ok(u) => u,
+        Result::Err(error) => {
+            failure(inout report, number, in "metadata url", in error.message.as_slice(), in "ok".as_bytes());
+            return;
+        },
+    };
+    let targets = match base_url(server.port, in "/t") {
+        Result::Ok(u) => u,
+        Result::Err(error) => {
+            failure(inout report, number, in "targets url", in error.message.as_slice(), in "ok".as_bytes());
+            return;
+        },
+    };
+    let mut source = source_network(sink metadata, sink targets, LOOPBACK_MS, LOOPBACK_MS);
+    let attempt = verify(in request, inout source);
+    compare(inout report, number, in attempt, in expect, limit);
+    check(inout report, finish_server(in server), in "loopback server answered every request");
+}
+
+// Replay every case of `text`; the number of cases.
+pub fn replay(inout report: Report, in text: Slice[u8], first: u64) -> u64 eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
+    let blobs = index_blobs(in text);
+    let mut pos: u64 = 0;
+    let mut count: u64 = 0;
+    while pos < text.len() {
+        let end = line_end(in text, pos);
+        if same(in text[pos..end], in "case".as_bytes()) {
+            let next = run_case(inout report, in text, in blobs, end +% 1, first +% count);
+            count = count +% 1;
+            pos = next;
+        } else {
+            pos = end +% 1;
+        }
+    }
+    count
+}
+
+// Run the case whose lines start at `from`; the offset after its `end`.
+fn run_case(inout report: Report, in text: Slice[u8], in blobs: Blobs, from: u64, number: u64) -> u64
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
+    let mut network = false;
+    let mut repo = ChunkSeq::new[u8]();
+    let mut target = ChunkSeq::new[u8]();
+    let mut limits = limits_none();
+    let mut boot = ChunkSeq::new[u8]();
+    let mut previous = ChunkSeq::new[u8]();
+    let mut has_previous = false;
+    let mut absent_metadata = false;
+    let mut absent_targets = false;
+    let mut script = new_script();
+    let mut expect = Expect {
+        ok: false,
+        length: 0,
+        sha256: ChunkSeq::new[u8](),
+        custom: ChunkSeq::new[u8](),
+        state: ChunkSeq::new[u8](),
+        message: ChunkSeq::new[u8](),
+        progress: ChunkSeq::new[u8](),
+    };
+    let root = scratch(number);
+    let metadata_dir = path_of(in root.as_slice(), in "metadata");
+    let targets_dir = path_of(in root.as_slice(), in "targets");
+    let mut steps: u64 = 0;
+    let mut entries = ChunkSeq::new[u64]();
+    let mut pos = from;
+    let mut finished = false;
+    // First pass: the header and the answer; entries are collected by offset.
+    while !finished && pos < text.len() {
+        let stop = line_end(in text, pos);
+        let line = text[pos..stop];
+        let tag = field(in line, 0);
+        if same(in tag.as_slice(), in "end".as_bytes()) {
+            finished = true;
+        } else if same(in tag.as_slice(), in "kind".as_bytes()) {
+            let kind = field(in line, 1);
+            network = same(in kind.as_slice(), in "network".as_bytes());
+        } else if same(in tag.as_slice(), in "repo".as_bytes()) {
+            repo = hexf(in line, 1);
+        } else if same(in tag.as_slice(), in "target".as_bytes()) {
+            target = hexf(in line, 1);
+        } else if same(in tag.as_slice(), in "limits".as_bytes()) {
+            limits = parse_limits(in line);
+        } else if same(in tag.as_slice(), in "boot".as_bytes()) {
+            boot = blobf(in text, in blobs, in line, 1);
+        } else if same(in tag.as_slice(), in "prev".as_bytes()) {
+            let token = field(in line, 1);
+            if !same(in token.as_slice(), in "-".as_bytes()) {
+                previous = resolve(in text, in blobs, in token.as_slice());
+                has_previous = true;
+            }
+        } else if same(in tag.as_slice(), in "m".as_bytes()) || same(in tag.as_slice(), in "t".as_bytes()) {
+            let kind = field(in line, 1);
+            if same(in kind.as_slice(), in "absent".as_bytes()) {
+                if same(in tag.as_slice(), in "m".as_bytes()) {
+                    absent_metadata = true;
+                } else {
+                    absent_targets = true;
+                }
+            } else {
+                entries.push(pos);
+            }
+        } else if same(in tag.as_slice(), in "step".as_bytes()) {
+            let kind = field(in line, 1);
+            let name = hexf(in line, 2);
+            let limit = num_at(in line, 3);
+            let outcome = field(in line, 4);
+            let step_kind = if same(in kind.as_slice(), in "T".as_bytes()) { SCRIPT_TARGET } else { SCRIPT_METADATA };
+            if same(in outcome.as_slice(), in "body".as_bytes()) {
+                let body = blobf(in text, in blobs, in line, 5);
+                script_step(inout script, step_kind, in name.as_slice(), limit, OUTCOME_BODY, in body.as_slice());
+            } else if same(in outcome.as_slice(), in "missing".as_bytes()) {
+                script_step(inout script, step_kind, in name.as_slice(), limit, OUTCOME_MISSING, in "".as_bytes());
+            } else {
+                let message = hexf(in line, 5);
+                script_step(inout script, step_kind, in name.as_slice(), limit, OUTCOME_ERROR, in message.as_slice());
+            }
+            steps = steps +% 1;
+        } else if same(in tag.as_slice(), in "ok".as_bytes()) {
+            expect.ok = true;
+            expect.length = num_at(in line, 1);
+            expect.sha256 = field(in line, 2);
+            expect.custom = hexf(in line, 3);
+            expect.state = field(in line, 4);
+            expect.progress = field(in line, 5);
+        } else if same(in tag.as_slice(), in "err".as_bytes()) {
+            expect.ok = false;
+            expect.message = hexf(in line, 1);
+            expect.progress = field(in line, 2);
+        }
+        pos = stop +% 1;
+    }
+    let request = Request {
+        repository_id: repo,
+        bootstrap_root: boot,
+        target_name: target,
+        previous,
+        has_previous,
+        limits,
+    };
+    if network {
+        let mut source = source_script(sink script);
+        let attempt = verify(in request, inout source);
+        compare(inout report, number, in attempt, in expect, limits.checkpoint_bytes);
+        check(inout report, source.script.mismatch.len() == 0, in "script followed");
+        check(inout report, source.script.next == steps, in "script consumed");
+        if expect.ok && !has_error_step(in source.script) {
+            loopback_case(inout report, number, in request, in source.script, in expect, limits.checkpoint_bytes);
+        }
+        if !has_previous {
+            // The durable path over the same script, from its first step.
+            source.script.next = 0;
+            source.script.mismatch = ChunkSeq::new[u8]();
+            durable_case(inout report, number, in request, inout source, true, in root.as_slice(), in expect);
+        } else {
+            source.script.next = 0;
+            let refused = refused_previous(in request, inout source, in root.as_slice());
+            check_text(inout report, in "durable network update refuses a caller checkpoint", in refused.as_slice(), in "durable network update requires store-owned progress");
+        }
+    } else {
+        if !absent_metadata {
+            let _ = make_dir(in metadata_dir.as_slice());
+        }
+        if !absent_targets {
+            let _ = make_dir(in targets_dir.as_slice());
+        }
+        for k in 0..entries.len() {
+            let offset = entries.try_get(k).unwrap_or(0);
+            let stop = line_end(in text, offset);
+            let line = text[offset..stop];
+            let tag = field(in line, 0);
+            if same(in tag.as_slice(), in "m".as_bytes()) {
+                let _ = make_entry(in text, in blobs, in metadata_dir.as_slice(), in line);
+            } else {
+                let _ = make_entry(in text, in blobs, in targets_dir.as_slice(), in line);
+            }
+        }
+        let mut source = source_local(in metadata_dir.as_slice(), in targets_dir.as_slice());
+        let attempt = verify(in request, inout source);
+        compare(inout report, number, in attempt, in expect, limits.checkpoint_bytes);
+        if !has_previous {
+            let mut durable_source = source_local(in metadata_dir.as_slice(), in targets_dir.as_slice());
+            durable_case(inout report, number, in request, inout durable_source, false, in root.as_slice(), in expect);
+        }
+    }
+    remove_tree(in root.as_slice());
+    pos
+}
+
+fn number_of(in text: Slice[u8]) -> u64 {
+    number(in text)
+}

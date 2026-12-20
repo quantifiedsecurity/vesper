@@ -219,16 +219,181 @@ pub fn contains(in choices: Str, in word: Slice[u8]) -> bool {
     false
 }
 
-fn lex(in b: Slice[u8]) -> ChunkSeq[Token] eff [Fail[u64]] {
+const BOM: u32 = 0xfeff;
+const DELETE: u32 = 0x7f;
+const C1_LAST: u32 = 0x9f;
+const LEFT_TO_RIGHT_EMBEDDING: u32 = 0x202a;
+const RIGHT_TO_LEFT_OVERRIDE: u32 = 0x202e;
+const LEFT_TO_RIGHT_ISOLATE: u32 = 0x2066;
+const POP_DIRECTIONAL_ISOLATE: u32 = 0x2069;
+const LATIN_N_PRECEDED_BY_APOSTROPHE: u32 = 0x0149;
+const ARABIC_ALEF_WITH_WAVY_HAMZA_BELOW: u32 = 0x0673;
+const TIBETAN_VOWEL_RR: u32 = 0x0f77;
+const TIBETAN_VOWEL_LL: u32 = 0x0f79;
+const KHMER_INDEPENDENT_VOWEL_QAQ: u32 = 0x17a3;
+const KHMER_INDEPENDENT_VOWEL_QAA: u32 = 0x17a4;
+const KHMER_VOWEL_INHERENT_AQ: u32 = 0x17b4;
+const KHMER_VOWEL_INHERENT_AA: u32 = 0x17b5;
+
+// WIT excludes control codes, directional formatting and specific
+// discouraged Unicode characters even inside comments.
+fn allowed_scalar(c: u32) -> bool {
+    if c < widen_u32(SPACE) {
+        return c == widen_u32(TAB) || c == widen_u32(LF) || c == widen_u32(CR);
+    }
+    if c < DELETE {
+        return true;
+    }
+    c > C1_LAST
+        && (c < LEFT_TO_RIGHT_EMBEDDING || c > RIGHT_TO_LEFT_OVERRIDE)
+        && (c < LEFT_TO_RIGHT_ISOLATE || c > POP_DIRECTIONAL_ISOLATE)
+        && c != LATIN_N_PRECEDED_BY_APOSTROPHE
+        && c != ARABIC_ALEF_WITH_WAVY_HAMZA_BELOW
+        && c != TIBETAN_VOWEL_RR
+        && c != TIBETAN_VOWEL_LL
+        && c != KHMER_INDEPENDENT_VOWEL_QAQ
+        && c != KHMER_INDEPENDENT_VOWEL_QAA
+        && c != KHMER_VOWEL_INHERENT_AQ
+        && c != KHMER_VOWEL_INHERENT_AA
+}
+
+// Both a source and an explicit selector may start with one UTF-8 BOM.
+// Keep offsets relative to the original bytes for names and documentation.
+fn input_start(in b: Slice[u8]) -> u64 eff [Fail[u64]] {
     if b.len() > MAX_BINARY {
         return Fail::raise(TOO_LARGE);
     }
-    match String::from_utf8(in b) {
-        Option::Some(_) => (),
+    let text = match String::from_utf8(in b) {
+        Option::Some(value) => value,
         Option::None => return Fail::raise(PARSE),
+    };
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    while i < b.len() {
+        let (c, next) = match text.next_char(i) {
+            Option::Some(value) => value,
+            Option::None => return Fail::raise(PARSE),
+        };
+        check(allowed_scalar(c));
+        if i == 0 && c == BOM {
+            start = next;
+        }
+        i = next;
     }
+    start
+}
+
+const QUOTE: u8 = 34;
+const APOSTROPHE: u8 = 39;
+const ESCAPE: u8 = 92;
+const ESCAPE_TAB: u8 = 116;
+const ESCAPE_LF: u8 = 110;
+const ESCAPE_CR: u8 = 114;
+const ESCAPE_UNICODE: u8 = 117;
+const UPPER_F: u8 = 70;
+const LOWER_F: u8 = 102;
+const HEX: u64 = 16;
+const MAX_SCALAR: u64 = 0x10ffff;
+const FIRST_SURROGATE: u64 = 0xd800;
+const LAST_SURROGATE: u64 = 0xdfff;
+
+fn hex_digit(x: u8) -> u64 {
+    if digit(x) {
+        widen_u64(x -% ZERO)
+    } else if x >= LOWER_A && x <= LOWER_F {
+        RADIX +% widen_u64(x -% LOWER_A)
+    } else if x >= UPPER_A && x <= UPPER_F {
+        RADIX +% widen_u64(x -% UPPER_A)
+    } else {
+        NONE
+    }
+}
+
+// A Unicode escape names one scalar. Check the bound at each digit so
+// arbitrarily long runs of leading zeroes cannot wrap an invalid value.
+fn unicode_escape(in b: Slice[u8], inout pos: u64) eff [Fail[u64]] {
+    check(b.try_get(pos).unwrap_or(END) == LBRACE);
+    pos = pos +% 1;
+    let mut value = hex_digit(b.try_get(pos).unwrap_or(END));
+    check(value != NONE);
+    pos = pos +% 1;
+    loop {
+        let x = b.try_get(pos).unwrap_or(END);
+        if x == RBRACE {
+            check(b.try_get(pos -% 1).unwrap_or(END) != UNDERSCORE);
+            pos = pos +% 1;
+            break;
+        }
+        if x != UNDERSCORE {
+            let d = hex_digit(x);
+            check(d != NONE);
+            value = value *% HEX +% d;
+            check(value <= MAX_SCALAR);
+        }
+        pos = pos +% 1;
+    }
+    check(value < FIRST_SURROGATE || value > LAST_SURROGATE);
+}
+
+// Adjacent two-digit escapes can jointly encode a multibyte character.
+// Raw text and the other escapes already begin and end at scalar boundaries.
+fn escaped_bytes(in b: Slice[u8], inout pos: u64) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    loop {
+        let hi = hex_digit(b.try_get(pos).unwrap_or(END));
+        pos = pos +% 1;
+        let lo = hex_digit(b.try_get(pos).unwrap_or(END));
+        check(hi != NONE && lo != NONE);
+        bytes.push(wrapping_u8(hi *% HEX +% lo));
+        pos = pos +% 1;
+        if b.try_get(pos).unwrap_or(END) != ESCAPE
+            || hex_digit(b.try_get(pos +% 1).unwrap_or(END)) == NONE
+        {
+            break;
+        }
+        pos = pos +% 1;
+    }
+    bytes
+}
+
+// The binding model uses WIT names, not external IDs. Validate the
+// literal without storing its decoded text or treating it as WIT tokens.
+fn string_literal(in b: Slice[u8], inout pos: u64) eff [Fail[u64]] {
+    pos = pos +% 1;
+    loop {
+        let x = b.try_get(pos).unwrap_or(END);
+        check(x >= SPACE);
+        pos = pos +% 1;
+        if x == QUOTE {
+            return;
+        }
+        if x != ESCAPE {
+            continue;
+        }
+        let code = b.try_get(pos).unwrap_or(END);
+        if code == ESCAPE_UNICODE {
+            pos = pos +% 1;
+            unicode_escape(in b, inout pos);
+        } else if code == QUOTE
+            || code == ESCAPE
+            || code == APOSTROPHE
+            || code == ESCAPE_TAB
+            || code == ESCAPE_LF
+            || code == ESCAPE_CR
+        {
+            pos = pos +% 1;
+        } else {
+            let bytes = escaped_bytes(in b, inout pos);
+            if let Option::None = String::from_utf8(in bytes.as_slice()) {
+                Fail::raise(PARSE);
+            }
+        }
+    }
+}
+
+fn lex(in b: Slice[u8]) -> ChunkSeq[Token] eff [Fail[u64]] {
+    let mut pos = input_start(in b);
     let mut tokens = ChunkSeq::new[Token]();
-    let mut pos: u64 = 0;
     while pos < b.len() {
         let docs = trivia(in b, inout pos);
         if pos == b.len() {
@@ -237,7 +402,9 @@ fn lex(in b: Slice[u8]) -> ChunkSeq[Token] eff [Fail[u64]] {
         let mut start = pos;
         let first = b.try_get(pos).unwrap_or(END);
         let mut kind = first;
-        if first == PERCENT || letter(first) {
+        if first == QUOTE {
+            string_literal(in b, inout pos);
+        } else if first == PERCENT || letter(first) {
             if first == PERCENT {
                 pos = pos +% 1;
                 start = pos;
@@ -965,14 +1132,14 @@ fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> u64 eff [
     value
 }
 
-fn next_identifier(in b: Slice[u8], inout c: Cursor) -> Cursor {
-    let pos = c.pos;
-    while c.pos < c.end && b.try_get(c.pos).unwrap_or(END) != DOT {
-        c.pos = c.pos +% 1;
+fn next_identifier(in b: Slice[u8], inout at: u64, limit: u64) -> Cursor {
+    let pos = at;
+    while at < limit && b.try_get(at).unwrap_or(END) != DOT {
+        at = at +% 1;
     }
-    let end = c.pos;
-    if c.pos < c.end {
-        c.pos = c.pos +% 1;
+    let end = at;
+    if at < limit {
+        at = at +% 1;
     }
     Cursor { pos, end }
 }
@@ -996,9 +1163,9 @@ fn suffix(in b: Slice[u8], in doc: Document, inout c: Cursor, marker: u8, start:
     check(t.text.pos == start && t.text.end > start +% 1);
     let result = Cursor { pos: start +% 1, end: t.text.end };
     check(b.try_get(result.end -% 1).unwrap_or(END) != DOT);
-    let mut remaining = result;
-    while remaining.pos < remaining.end {
-        let id = next_identifier(in b, inout remaining);
+    let mut at = result.pos;
+    while at < result.end {
+        let id = next_identifier(in b, inout at, result.end);
         check(id.pos < id.end && !contains(in RESERVED, in b[id.pos..id.end]));
         if marker == DASH && numeric(in b, id) && id.end > id.pos +% 1 {
             check(b.try_get(id.pos).unwrap_or(END) != ZERO);
@@ -1063,16 +1230,16 @@ fn identifier_before(in b: Slice[u8], a: Cursor, d: Cursor) -> bool {
 }
 
 fn before(in b: Slice[u8], a: Cursor, d: Cursor) -> bool {
-    let mut x = a;
-    let mut y = d;
-    while x.pos < x.end && y.pos < y.end {
-        let left = next_identifier(in b, inout x);
-        let right = next_identifier(in b, inout y);
+    let mut x = a.pos;
+    let mut y = d.pos;
+    while x < a.end && y < d.end {
+        let left = next_identifier(in b, inout x, a.end);
+        let right = next_identifier(in b, inout y, d.end);
         if !same(in b, left, right) {
             return identifier_before(in b, left, right);
         }
     }
-    x.pos == x.end && y.pos < y.end
+    x == a.end && y < d.end
 }
 
 fn released(in b: Slice[u8], since: Version, current: Version) -> bool {
@@ -1100,9 +1267,16 @@ fn attributes(in b: Slice[u8], in doc: Document, inout c: Cursor) -> bool eff [F
     let mut stable = false;
     let mut gated = false;
     let mut deprecated = false;
+    let mut external_ids: u64 = 0;
     while eat(in doc, inout c, AT) {
         let name = ident(in doc, inout c);
         expect(in doc, inout c, LPAREN);
+        if named(in b, name, in "external-id") {
+            expect(in doc, inout c, QUOTE);
+            expect(in doc, inout c, RPAREN);
+            external_ids = external_ids +% 1;
+            continue;
+        }
         let key = ident(in doc, inout c);
         expect(in doc, inout c, EQUAL);
         if named(in b, name, in "unstable") {
@@ -1124,6 +1298,17 @@ fn attributes(in b: Slice[u8], in doc: Document, inout c: Cursor) -> bool eff [F
         expect(in doc, inout c, RPAREN);
     }
     check(!deprecated || stable || gated);
+    // wit-parser 0.261 ignores this metadata on containers and includes.
+    // On declarations that carry it the ID must be unique.
+    if external_ids > 1 {
+        let target = token(in doc, c);
+        check(
+            target.kind == KEYWORD
+                && (named(in b, target.text, in "world")
+                    || named(in b, target.text, in "interface")
+                    || named(in b, target.text, in "include"))
+        );
+    }
     !gated
 }
 
@@ -1151,29 +1336,13 @@ pub fn full_name(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSe
     }
 }
 
-fn matches(in b: Slice[u8], in doc: Document, s: Scope, in world: Str) -> bool eff [Fail[u64]] {
-    let end = world.as_bytes().len();
-    if end < 1 || named(in b, s.name, in world) {
-        return s.package == ROOT_PACKAGE;
-    }
-    let p = package_name(in doc, s.package);
-    let mut key = ChunkSeq::new[u8]();
-    write_name(in b, p, s.name, inout key);
-    let range = Cursor { pos: 0, end };
-    if end == key.len() {
-        return named(in key.as_slice(), range, in world);
-    }
-    // A versionless selector prefers the exact unversioned package.
-    // Otherwise only a unique matching version is unambiguous.
-    if p.version.pos == p.version.end
-        || key.len() != end +% 1 +% p.version.end -% p.version.pos
-        || !named(in key.as_slice(), range, in world)
-    {
+fn same_text(in b: Slice[u8], a: Cursor, in spec: Slice[u8], d: Cursor) -> bool {
+    let len = a.end -% a.pos;
+    if len != d.end -% d.pos {
         return false;
     }
-    for i in 0..doc.packages.len() {
-        let other = package_name(in doc, i);
-        if i != s.package && same(in b, p.ns, other.ns) && same(in b, p.name, other.name) {
+    for i in 0..len {
+        if b.try_get(a.pos +% i) != spec.try_get(d.pos +% i) {
             return false;
         }
     }
@@ -1202,6 +1371,14 @@ fn visit_dependency(id: u64, in edges: Slice[Edge], inout states: ChunkSeq[u8]) 
         }
     }
     states.try_set(id, RESOLVED);
+}
+
+fn check_dependencies(count: u64, in edges: Slice[Edge]) eff [Fail[u64]] {
+    let mut states = ChunkSeq::with_capacity[u8](count);
+    states.resize(count, UNSEEN);
+    for i in 0..count {
+        visit_dependency(i, in edges, inout states);
+    }
 }
 
 // Resolve names once before world expansion so copied members retain
@@ -1253,32 +1430,83 @@ fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) 
         }
         doc.items.try_set(i, m);
     }
-    let mut states = ChunkSeq::new[u8]();
     for i in 0..doc.packages.len() {
         check(package_name(in doc, i).declared);
-        states.push(UNSEEN);
     }
-    for i in 0..doc.packages.len() {
-        visit_dependency(i, in edges.as_slice(), inout states);
-    }
-    let mut visited = ChunkSeq::new[u8]();
-    for i in 0..doc.scopes.len() {
-        visited.push(UNSEEN);
-    }
-    for i in 0..doc.scopes.len() {
-        visit_dependency(i, in dependencies.as_slice(), inout visited);
-    }
+    check_dependencies(doc.packages.len(), in edges.as_slice());
+    check_dependencies(doc.scopes.len(), in dependencies.as_slice());
 }
 
-pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
-    let mut doc = Document {
+fn document(in b: Slice[u8], current: u64) -> Document eff [Fail[u64]] {
+    Document {
         packages: ChunkSeq::new[PackageName](),
-        current: ROOT_PACKAGE,
+        current,
         tokens: lex(in b),
         items: ChunkSeq::new[Member](),
         scopes: ChunkSeq::new[Scope](),
         selected: NONE,
-    };
+    }
+}
+
+// A versionless selector prefers the exact unversioned package.
+// Otherwise only a unique matching version is unambiguous.
+fn select_package(in b: Slice[u8], in doc: Document, in spec: Slice[u8], p: PackageName) -> u64
+    eff [Fail[u64]] {
+    let mut fallback = NONE;
+    let mut ambiguous = false;
+    for i in 0..doc.packages.len() {
+        let candidate = package_name(in doc, i);
+        if same_text(in b, candidate.ns, in spec, p.ns)
+            && same_text(in b, candidate.name, in spec, p.name)
+        {
+            if same_text(in b, candidate.version, in spec, p.version) {
+                return i;
+            }
+            ambiguous = fallback != NONE;
+            fallback = i;
+        }
+    }
+    if ambiguous || p.version.pos != p.version.end {
+        NONE
+    } else {
+        fallback
+    }
+}
+
+// Parse the WIT use path once and compare spans directly, including
+// escaped identifiers whose source spelling starts with a percent sign.
+fn select_world(in b: Slice[u8], in doc: Document, in world: Str) -> u64 eff [Fail[u64]] {
+    let spec = world.as_bytes();
+    let mut pkg = ROOT_PACKAGE;
+    let mut name = empty();
+    if spec.len() >= 1 {
+        let mut reader = document(in spec, NONE);
+        let mut c = Cursor { pos: 0, end: reader.tokens.len() };
+        let path = use_path(in spec, inout reader, inout c);
+        check(c.pos == c.end);
+        if path.package != NONE {
+            pkg = select_package(in b, in doc, in spec, package_name(in reader, path.package));
+        }
+        name = path.name;
+    }
+    let mut selected = NONE;
+    for i in 0..doc.scopes.len() {
+        let s = scope(in doc, i);
+        if s.world
+            && s.package == pkg
+            && (name.pos == name.end || same_text(in b, s.name, in spec, name))
+        {
+            if selected != NONE {
+                return NONE;
+            }
+            selected = i;
+        }
+    }
+    selected
+}
+
+pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
+    let mut doc = document(in b, ROOT_PACKAGE);
     let mut c = Cursor { pos: 0, end: doc.tokens.len() };
     check(named(in b, keyword(in doc, inout c), in "package"));
     let _ = package_header(in b, inout doc, inout c);
@@ -1379,17 +1607,13 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
             break;
         }
     }
-    let mut ambiguous = false;
-    for i in 0..doc.scopes.len() {
-        let s = scope(in doc, i);
-        if s.world && matches(in b, in doc, s, in world) {
-            ambiguous = ambiguous || doc.selected != NONE;
-            doc.selected = i;
-        }
-    }
-    if ambiguous {
-        doc.selected = NONE;
-    }
+    // A bad selector is a world error only if the source package is valid.
+    doc.selected = handle Fail[u64] in {
+        select_world(in b, in doc, in world)
+    } with {
+        return id => id,
+        raise(_, _) => NONE,
+    };
     validate_package(in b, in doc);
     if doc.selected == NONE {
         return Fail::raise(WORLD);

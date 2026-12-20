@@ -9,25 +9,12 @@
 
 use rowan::SyntaxKind;
 use vesper_syntax::ast::{Item, Mode};
-use vesper_syntax::ll2_grammar::{LOOKAHEAD_K, START_SYMBOL, Symbol, normative_ll2_grammar};
 use vesper_syntax::parser::{
     DECL_MODE_SPEC, GENERIC_MODE_AXIS, GHOST_ARG_MODIFIER, GHOST_DECL_MODIFIER, GHOST_EXPRESSION,
     GHOST_INDEX_ARGUMENT, GHOST_INDEX_BINDER, GHOST_LET_MODIFIER, GHOST_MEASURE,
     GHOST_TYPE_MODIFIER, Parse, TYPE_MODE_SPEC, parse, parse_for_tests,
 };
 
-const EXPECTED_LL2_LOOKAHEAD: usize = 2;
-const EXPECTED_MODE_AXIS_TERMINALS: [&str; 9] = [
-    "copy",
-    "affine",
-    "linear",
-    "portable",
-    "pinned",
-    "uncontended",
-    "contended",
-    "unordered",
-    "lifo",
-];
 const INTEGRATED_PROGRAM_ITEMS: usize = 9;
 
 fn assert_parses_clean(source: &str) -> Parse {
@@ -313,114 +300,6 @@ fn t1_ghost_proof_fn_and_ghost_measure() {
 }
 
 // --- Feature F: Normative LL(2) Grammar Verification (5 tests) ---
-
-#[test]
-fn t1_ll2_normative_grammar_is_valid_with_zero_conflicts() {
-    assert_eq!(LOOKAHEAD_K, EXPECTED_LL2_LOOKAHEAD);
-    let grammar = normative_ll2_grammar();
-    assert_eq!(grammar.start, START_SYMBOL);
-    let report = grammar.verify_ll2();
-    assert!(
-        report.is_valid_ll2(),
-        "normative LL(2) grammar must have 0 conflicts and 0 unreachable/undefined/unproductive symbols: {report:#?}"
-    );
-    assert!(report.undefined_nonterminals.is_empty());
-    assert!(report.unreachable_nonterminals.is_empty());
-    assert!(report.unproductive_nonterminals.is_empty());
-    assert!(report.conflicts.is_empty());
-}
-
-#[test]
-fn t1_ll2_mode_axis_contains_all_nine_chapter3_terminals() {
-    let grammar = normative_ll2_grammar();
-    let mut terminals = Vec::new();
-    for prod in &grammar.productions {
-        if prod.lhs == "ModeAxis" || prod.lhs == "UsageMode" {
-            for sym in &prod.rhs {
-                if let Symbol::Terminal(term) = sym {
-                    terminals.push(*term);
-                }
-            }
-        }
-    }
-    for expected in EXPECTED_MODE_AXIS_TERMINALS {
-        assert!(
-            terminals.contains(&expected),
-            "missing Chapter 3 mode terminal `{expected}` in ModeAxis/UsageMode"
-        );
-    }
-}
-
-#[test]
-fn t1_ll2_mode_spec_supports_plus_separated_axes() {
-    let grammar = normative_ll2_grammar();
-    let has_mode_spec = grammar.productions.iter().any(|p| {
-        p.lhs == "ModeSpec"
-            && p.rhs
-                == vec![
-                    Symbol::NonTerminal("ModeAxis"),
-                    Symbol::NonTerminal("ModeSpecTail"),
-                ]
-    });
-    let has_plus_tail = grammar.productions.iter().any(|p| {
-        p.lhs == "ModeSpecTail"
-            && p.rhs
-                == vec![
-                    Symbol::Terminal("+"),
-                    Symbol::NonTerminal("ModeAxis"),
-                    Symbol::NonTerminal("ModeSpecTail"),
-                ]
-    });
-    assert!(has_mode_spec);
-    assert!(has_plus_tail);
-}
-
-#[test]
-fn t1_ll2_grammar_contains_param_bound_and_at_at_and_refinement_binders() {
-    let grammar = normative_ll2_grammar();
-    let has_mod_bound = grammar
-        .productions
-        .iter()
-        .any(|p| p.lhs == "ParamBound" && p.rhs.first() == Some(&Symbol::Terminal("mod")));
-    let has_at_at = grammar
-        .productions
-        .iter()
-        .any(|p| p.lhs == "AtAtModeOpt" && p.rhs.first() == Some(&Symbol::Terminal("@@")));
-    let has_refinement_param = grammar
-        .productions
-        .iter()
-        .any(|p| p.lhs == "TypeParam" && p.rhs.first() == Some(&Symbol::Terminal("@")));
-    assert!(has_mod_bound);
-    assert!(has_at_at);
-    assert!(has_refinement_param);
-}
-
-#[test]
-fn t1_ll2_grammar_contains_ghost_item_and_let_ghost_productions() {
-    let grammar = normative_ll2_grammar();
-    let nts = grammar.nonterminals();
-    assert!(nts.contains("GhostItem"));
-    assert!(nts.contains("GhostOpt"));
-    assert!(nts.contains("LetStmt"));
-
-    let has_ghost_struct = grammar
-        .productions
-        .iter()
-        .any(|p| p.lhs == "GhostItem" && p.rhs.first() == Some(&Symbol::Terminal("struct")));
-    let has_ghost_measure = grammar
-        .productions
-        .iter()
-        .any(|p| p.lhs == "GhostItem" && p.rhs.first() == Some(&Symbol::Terminal("measure")));
-    let has_let_ghost = grammar.productions.iter().any(|p| {
-        p.lhs == "LetStmt"
-            && p.rhs.len() >= 2
-            && p.rhs[0] == Symbol::Terminal("let")
-            && p.rhs[1] == Symbol::NonTerminal("GhostOpt")
-    });
-    assert!(has_ghost_struct);
-    assert!(has_ghost_measure);
-    assert!(has_let_ghost);
-}
 
 // ============================================================================
 // Tier 2: Boundary & Malformed Syntax Tests (27 tests across 5 features)

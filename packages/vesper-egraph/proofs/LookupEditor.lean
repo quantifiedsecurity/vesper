@@ -340,8 +340,8 @@ theorem names_insert (next : Names) (j z i : UInt64) (k : UInt8)
   | true =>
     refine relay_names checkBound ?_ after
     intro n
-    cases tag : bound p (tsym p i) <;>
-      simp only [v, declareControl, openi39, checkBound, «$block_item_names_39$fuel»,
+    cases tag : bound p (tsym p i) <;> cases symbol : tsym p i != 0 <;>
+      simp only [v, declareControl, openi39, val_insert, «$block_val_insert_0», symbol, checkBound, «$block_item_names_39$fuel»,
         «$block_item_names_40$fuel», «$block_item_names_43$fuel», «$block_item_names_44$fuel»,
         «$block_item_names_45$fuel», «$block_item_names_42$fuel», tag] <;>
       exact ⟨rfl,rfl⟩
@@ -605,6 +605,12 @@ def resetInput (p : P) (t : Tokens) : P :=
   { p with ntok := t.kind.size.toUInt64, t := t, d := diags_new, sig := #[], rank := #[],
            pos := 0, ev := #[], no_struct := false }
 
+def rowFields (p q : P) : P :=
+  { p with rows := q.rows, rows_trail := q.rows_trail }
+
+def valFields (p q : P) : P :=
+  { p with vals := q.vals, vals_trail := q.vals_trail }
+
 def resetFields (p : P) : P :=
   { p with binds := #[], pending := #[], depth := 0, leaves := 1, halted := false, editor := true,
            site_exhausted := false, halt_kind := 0, sites := #[], hdr := #[], hdr_syms := #[] }
@@ -643,10 +649,15 @@ theorem editor_exact (base : EditorLoops) (p : P) (t : Tokens)
   · have first := Option.some.inj (doRows n (by omega))
     have second := Option.some.inj (doVals n (by omega))
     have third := Option.some.inj (doIndex n (by omega))
+    let restoredRows := rowFields initial (restoreEntry .rows base.rows n initial 0).2
     change some (openc (openi (nameLoop base.names n))
-      (openQ (indexLoop base.index n) (resetFields (restoreEntry .vals base.vals n
-        (restoreEntry .rows base.rows n initial 0).2 0).2)).2) = _
-    rw [first,second,third]
+      (openQ (indexLoop base.index n) (resetFields (valFields restoredRows
+        (restoreEntry .vals base.vals n restoredRows 0).2))).2) = _
+    have rowState : restoredRows = r := by unfold restoredRows; rw [first]; rfl
+    rw [rowState, second]
+    change some (openc (openi (nameLoop base.names n))
+      (openQ (indexLoop base.index n) ready).2) = _
+    rw [third]
     exact doNames n (by omega)
   · obtain ⟨n,rfl⟩ : ∃ m, n = m+1 := ⟨n-1,by omega⟩
     have first : «rows_restore$fuel» (m := Option) n initial 0 = some ((),r) := proofRows n (by omega)
@@ -657,14 +668,15 @@ theorem editor_exact (base : EditorLoops) (p : P) (t : Tokens)
         some ((),contextualNames indexedState false) := proofNames n (by omega)
     change (do
       let one ← «rows_restore$fuel» n initial 0
-      let two ← «vals_restore$fuel» n one.2 0
-      let three ← «index_tokens$fuel» n (resetFields two.2)
+      let rows := rowFields initial one.2
+      let two ← «vals_restore$fuel» n rows 0
+      let three ← «index_tokens$fuel» n (resetFields (valFields rows two.2))
       let answer ← «contextual_item_names$fuel» (m := Option) n three.2
       pure ((),answer.2)) = _
     rw [first]
     change (do
       let two ← «vals_restore$fuel» n r 0
-      let three ← «index_tokens$fuel» n (resetFields two.2)
+      let three ← «index_tokens$fuel» n (resetFields (valFields r two.2))
       let answer ← «contextual_item_names$fuel» (m := Option) n three.2
       pure ((),answer.2)) = _
     rw [second]

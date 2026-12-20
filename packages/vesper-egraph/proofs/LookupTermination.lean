@@ -241,9 +241,9 @@ def InfixRuns (labels : LabelPass) (skip : Skipping) (base : Shifter)
   let min := floor.toUInt64
   ∃ (bound : Nat) (plan : Nat → List LoopLayer),
     ∀ n ≥ bound, ∀ (seed : InfixLoop) (cp : UInt64),
-      replayLoop labels skip base seed (plan n) cp lhs
+      replayLoop labels skip base seed (plan n) lhs cp
         r.recursive r.consume r.error r.expr r.report min p r.op r.place = out ∧
-      «$block_parse_binary_inner_25$fuel» (m := Option) n cp lhs
+      «$block_parse_binary_inner_37$fuel» (m := Option) n lhs cp
         r.recursive r.consume r.error r.expr r.report min p r.op r.place = some out
 
 theorem trace_replay {labels : LabelPass} {skip : Skipping} {base : Shifter}
@@ -277,7 +277,7 @@ theorem trace_unique {labels : LabelPass} {skip : Skipping} {base : Shifter}
     one = two := by
   obtain ⟨a, _, left⟩ := trace_replay first
   obtain ⟨b, _, right⟩ := trace_replay second
-  let seed : InfixLoop := fun _ e _ _ _ _ _ _ q _ _ => (e, q)
+  let seed : InfixLoop := fun e _ _ _ _ _ _ _ q _ _ => (e, q)
   exact Option.some.inj ((left (max a b) (by omega) seed 0).2.symm.trans
     (right (max a b) (by omega) seed 0).2)
 

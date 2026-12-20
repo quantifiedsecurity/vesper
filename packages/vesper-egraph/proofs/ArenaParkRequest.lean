@@ -120,12 +120,12 @@ abbrev IssueOp := SessionBuilder → Ty → FuncRef → Value → Value → Int6
 theorem request_steps (prep : PrepOp) (get : LocalOp) (save : WriteOp) (copy : CopyOp)
     (issue : IssueOp) (a : ParkInputs) (b : SessionBuilder) :
     let p := prep b a.ptr a.body.session.ctx a.depth true (asSigned a.offset)
-    let x := get p.2 (var_at a.body.locals a.index)
+    let x := rawResult p.2 (get p.2 (var_at a.body.locals a.index))
     let t := if a.scalar then save x.2 plainFlags x.1 p.1.staged 0
              else copy a.body x.2 x.1 p.1.staged a.len
     openParkRequest prep get save copy issue a.body b a.ptr a.depth a.op true a.len a.offset
       a.index a.scalar =
-      withSource (issue t.2 a.ptr a.body.session.park_fn a.body.session.ctx p.1.identity
+      withSource (issue (rawResult p.2 t).2 a.ptr a.body.session.park_fn a.body.session.ctx p.1.identity
         (asSigned a.op) (asSigned a.len) (asSigned a.offset) a.body.session.violation
         true (asSigned a.offset)) (sourceAt a x.1) := by
   cases a with
@@ -151,14 +151,14 @@ theorem buffered_path (a : ParkInputs) (b : SessionBuilder) (p : Preparation)
     (prep : «session_park_prep_v2$fuel» (k+beforePrep) b a.ptr a.body.session.ctx a.depth true
       (asSigned a.offset) = some p)
     (read : «use_var$fuel» (k+beforeCopy) p.2 (var_at a.body.locals a.index) = some v)
-    (stage : stageFuel a.body a.scalar a.len p.1.staged (k+beforeCopy) v = some t)
-    (emit : parkFuel k (fromPreparation (a.request true) p) t.2 = some out) :
+    (stage : stageFuel a.body a.scalar a.len p.1.staged (k+beforeCopy) (rawResult p.2 v) = some t)
+    (emit : parkFuel k (fromPreparation (a.request true) p) (rawResult p.2 t).2 = some out) :
     requestFuelAt a true b (k+bufferedDepth) = some (withSource out (sourceAt a v.1)) := by
-  simp only [parkFuel,fromPreparation,ParkInputs.request,asSigned,ite_true] at emit
+  simp only [parkFuel,fromPreparation,ParkInputs.request,asSigned,ite_true,rawResult] at emit
   unfold asSigned beforePrep at prep
   unfold beforeCopy at read
   cases eq : a.scalar <;>
-    simp only [stageFuel,eq,plainFlags,Bool.false_eq_true,ite_true,ite_false,beforeCopy] at stage <;>
+    simp only [stageFuel,rawResult,eq,plainFlags,Bool.false_eq_true,ite_true,ite_false,beforeCopy] at stage <;>
     simp only [requestFuelAt,eq,«Body::park_request$fuel»,
     «$block_Body::park_request_0$fuel»,
     «$block_Body::park_request_1$fuel»,
@@ -194,10 +194,10 @@ theorem direct_path (a : ParkInputs) (b : SessionBuilder) (p : Preparation)
 theorem request_calls (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k : Nat) :
     let r := a.request true
     let p := parkAt l.ops.arithmetic k b r.ptr r.ctx a.depth true r.staging
-    let x := useAt l.resolver k p.2 (var_at a.body.locals a.index)
+    let x := rawResult p.2 (useAt l.resolver k p.2 (var_at a.body.locals a.index))
     let t := stageBuffer l.ops l.bytes l.words a.body a.scalar a.len p.1.staged k x
     requestAt l a true b k =
-      withSource (emitPark (parkOps l.ops k) (fromPreparation r p) t.2) (sourceAt a x.1) := by
+      withSource (emitPark (parkOps l.ops k) (fromPreparation r p) (rawResult p.2 t).2) (sourceAt a x.1) := by
   simp only [requestAt,request_steps,emitPark,fromPreparation,ParkInputs.request,stageBuffer,ite_true]
 
 theorem direct_calls (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k : Nat) :
@@ -246,7 +246,10 @@ theorem buffered_emission (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder)
   obtain ⟨t,staged,g,stage⟩ := local_stage l.ops l.bytes l.words a.body a.scalar a.len
     p.1.staged r.ctx p.2 (reserve + parkSpace) l.resolver a.index x h.room addr keep.binding keep.live
   obtain ⟨u,read⟩ := use_local l.resolver p.2 v x keep.binding
-  obtain ⟨out,result,kept,m,emit⟩ := staged_request l.seeds l.effects r ty n reserve p t.2 h staged
+  have projected : Staged p.2 (rawResult p.2 t).2 r.ctx (reserve + parkSpace) :=
+    ⟨⟨staged.room,staged.blocks,staged.imports⟩,staged.keeps⟩
+  obtain ⟨out,result,kept,m,emit⟩ :=
+    staged_request l.seeds l.effects r ty n reserve p (rawResult p.2 t).2 h projected
   refine ⟨out,result,kept (staged.keeps keep.live),q+g+u+m+bufferedDepth,?_⟩
   intro k hk
   obtain ⟨j,rfl⟩ := Nat.exists_eq_add_of_le' (show bufferedDepth ≤ k by omega)
@@ -259,7 +262,8 @@ theorem buffered_emission (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder)
     simp only [v] at load
     simp only [r,ParkInputs.request,← show l.ops = withEffects l.seeds l.effects from rfl] at last
     simp only [load] at save
-    simp only [request_calls,ParkInputs.request,prep,save,load,last]
+    have binding : rawResult p.2 (x,afterUse p.2) = (x,afterUse p.2) := rfl
+    simp only [request_calls,ParkInputs.request,prep,load,binding,save,last]
   · have load := (read (j+beforeCopy) (by omega)).2
     have save := (stage (j+beforeCopy) (by omega)).2
     simp only [v] at load
@@ -269,16 +273,17 @@ theorem buffered_emission (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder)
 
 def copyBackAt (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k : Nat) :=
   let req := requestAt l a true b k
-  let join := (parkOps l.ops k).fresh req.2
+  let join := rawResult req.2 ((parkOps l.ops k).fresh req.2)
   let saved := openCopyBytes (wordAt l.bytes l.words l.ops k) a.body join.2 req.1.1.staged req.1.2 a.len
-  (req.1.1,join.1,saved.2)
+  (req.1.1,join.1,(rawResult join.2 saved).2)
 
 noncomputable def copyBackFuel (a : ParkInputs) (b : SessionBuilder) (k : Nat) :
     Option (SessionParkEmit × Block × SessionBuilder) := do
   let req ← requestFuelAt a true b k
-  let join ← «create_block$fuel» k req.2
+  let block ← «create_block$fuel» k req.2
+  let join := rawResult req.2 block
   let saved ← «Body::copy_buf_bytes$fuel» k a.body join.2 req.1.1.staged req.1.2 a.len
-  return (req.1.1,join.1,saved.2)
+  return (req.1.1,join.1,(rawResult join.2 saved).2)
 
 abbrev copyBackSpace (len : UInt64) (n : Nat) := n + pairCost * copyPairs len.toNat + 1
 
@@ -299,18 +304,26 @@ theorem buffer_copyback (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder)
   obtain ⟨join,hj,q,new⟩ := add_destination l.ops out.2 a.body.session.ctx.id
     (n + pairCost * copyPairs a.len.toNat) h.room
   have keep : Keeps out.2 join.2 := by intro v hv; rw [hj.vals]; exact hv
+  let next := (rawResult out.2 join).2
   obtain ⟨saved,hs,u,copy⟩ := copy_ready l.ops l.bytes l.words a.body a.body.session.ctx
-    out.1.staged x a.len n join.2 hj.space (keep src) (keep live)
-  refine ⟨out.1,join.1,saved.2,hs.room,hs.keeps (keep h.value),hs.keeps (keep live),?_,p+q+u,?_⟩
-  · rw [hs.blocks,hj.size]
+    out.1.staged x a.len n next hj.space (keep src) (keep live)
+  refine ⟨out.1,join.1,(rawResult next saved).2,hs.room,hs.keeps (keep h.value),
+    hs.keeps (keep live),?_,p+q+u,?_⟩
+  · change InRange join.1.id saved.2.raw.f.blocks.size
+    rw [hs.blocks]
+    change InRange join.1.id join.2.raw.f.blocks.size
+    rw [hj.size]
     have idx := hj.index
     have limit := h.room.blocks
     exact ⟨fun eq => by rw [eq] at idx; omega,by omega⟩
   intro k hk
+  have code := (copy k (by omega)).1
+  have fuel := (copy k (by omega)).2
+  unfold next at code fuel
   simp only [copyBackAt,copyBackFuel,(run k (by omega)).1,(run k (by omega)).2,
     withSource,sourceAt,bytes,Bool.false_eq_true,ite_false,(new k (by omega)).1,
-    (new k (by omega)).2,(copy k (by omega)).1,(copy k (by omega)).2,
+    (new k (by omega)).2,code,fuel,
     Option.bind_eq_bind,Option.bind_some]
-  exact ⟨trivial,rfl⟩
+  exact ⟨rfl,rfl⟩
 
 end Resumption.Vesper.Session

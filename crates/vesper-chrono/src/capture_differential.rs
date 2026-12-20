@@ -9,7 +9,7 @@
 use std::hint::black_box;
 use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
 
-use crate::capture::{linux, linux_vesper};
+use crate::capture::{CaptureError, CapturedTrace, TracePmu, linux, linux_vesper};
 use crate::port::perf;
 
 const PAGE: usize = 4096;
@@ -23,6 +23,9 @@ const AUX_SIZE: usize = 1080;
 const PERF_RECORD_LOST: u64 = 2;
 const PERF_RECORD_AUX: u64 = 11;
 const CASES: usize = 20_000;
+// A concurrently spawning child can hold a close-on-exec socket briefly
+// between fork and exec. Still require EOF within a bounded interval.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// A `perf_event_attr` is 14 words; `flags` is word 5.
 const ATTR_WORDS: usize = 14;
 const ATTR_FLAGS_WORD: usize = 5;
@@ -206,6 +209,48 @@ fn drain_port(case: &Case) -> (Vec<u8>, bool) {
 }
 
 #[test]
+fn split_records_wait_for_the_complete_publication() {
+    const HEADER: u64 = 8;
+    const SIZE_SHIFT: u32 = 48;
+    const FLAGS_AT: u64 = 24;
+    const AUX_BYTES: u64 = 32;
+    const LOST_BYTES: u64 = 24;
+    const TRUNCATED: u64 = 1;
+    for drain in [drain_port, drain_rust] {
+        for (kind, size) in [(PERF_RECORD_AUX, AUX_BYTES), (PERF_RECORD_LOST, LOST_BYTES)] {
+            for published in HEADER..size {
+                let case = Case::new(1, 1);
+                // The record body wraps. The unpublished flags slot contains
+                // a stale truncation bit that the producer will clear.
+                let at = case.data_size() - HEADER;
+                write_ring(&case, at, kind | (size << SIZE_SHIFT));
+                let stale_flags = kind == PERF_RECORD_AUX && published <= FLAGS_AT;
+                if stale_flags {
+                    write_ring(&case, at + FLAGS_AT, TRUNCATED);
+                }
+                put_u64(&case.base, DATA_TAIL, at);
+                put_u64(&case.base, DATA_HEAD, at + published);
+                assert_eq!(drain(&case), (vec![], false));
+                let tail = || {
+                    u64::from_le_bytes(
+                        bytes_mut(&case.base)[DATA_TAIL..DATA_TAIL + size_of::<u64>()]
+                            .try_into()
+                            .unwrap(),
+                    )
+                };
+                assert_eq!(tail(), at);
+                if stale_flags {
+                    write_ring(&case, at + FLAGS_AT, 0);
+                }
+                put_u64(&case.base, DATA_HEAD, at + size);
+                assert_eq!(drain(&case), (vec![], kind == PERF_RECORD_LOST));
+                assert_eq!(tail(), at + size);
+            }
+        }
+    }
+}
+
+#[test]
 fn perf_next_watches_only_the_named_child_and_leaves_status_for_its_owner() {
     use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
@@ -343,7 +388,7 @@ fn capture_attach_releases_owned_descriptor_on_setup_errors() {
     );
     for pages in [0, 1] {
         let (socket, mut peer) = UnixStream::pair().unwrap();
-        peer.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(CLOSE_TIMEOUT)).unwrap();
         let result = perf::perf_attach(i64::from(socket.into_raw_fd()), pages, 1);
         if pages == 0 {
             assert_eq!(result, perf::CaptureStart::BadGeometry);
@@ -568,7 +613,7 @@ fn perf_collect_releases_maps_and_descriptors_on_child_errors() {
                 result,
                 perf::CaptureResult::WaitError(-i64::from(libc::ECHILD))
             );
-            peer.set_nonblocking(true).unwrap();
+            peer.set_read_timeout(Some(CLOSE_TIMEOUT)).unwrap();
             let mut sent = vec![];
             peer.read_to_end(&mut sent).unwrap();
             assert_eq!(sent, b"\n");
@@ -800,10 +845,29 @@ const ABBA_DATA_PAGES: usize = 8;
 const ABBA_AUX_PAGES: usize = 256;
 const ABBA_PENDING_BYTES: u64 = 128 * 1024;
 
-fn collect_child(
-    collector: linux_vesper::Collector,
-    program: &str,
-) -> crate::capture::CapturedTrace {
+type Collector = fn(
+    perf::repr::Capture,
+    &mut std::process::Child,
+    TracePmu,
+) -> Result<CapturedTrace, CaptureError>;
+
+fn collect_host(
+    session: perf::repr::Capture,
+    child: &mut std::process::Child,
+    pmu: TracePmu,
+) -> Result<CapturedTrace, CaptureError> {
+    let mut ring = linux_vesper::Rings::default();
+    let status = linux::release_child(child).and_then(|()| ring.collect(&session, child));
+    perf::perf_end(&session);
+    Ok(CapturedTrace {
+        pmu,
+        aux: ring.bytes,
+        wrapped: ring.truncated,
+        exit_code: status?.code(),
+    })
+}
+
+fn collect_child(collector: Collector, program: &str) -> CapturedTrace {
     use std::os::fd::IntoRawFd;
 
     let mapped = Case::new(ABBA_DATA_PAGES, ABBA_AUX_PAGES);
@@ -815,22 +879,60 @@ fn collect_child(
     };
     // Both session owners release the mappings and event descriptor.
     std::mem::forget(mapped);
-    linux_vesper::collect_session(
-        session,
-        &mut child,
-        crate::capture::TracePmu::IntelPt,
-        collector,
-    )
-    .unwrap()
+    collector(session, &mut child, TracePmu::IntelPt).unwrap()
+}
+
+#[test]
+fn session_collectors_agree_on_missing_release_and_wait_errors() {
+    use std::os::fd::{IntoRawFd, OwnedFd};
+    use std::process::{Command, Stdio};
+
+    // Reap first, retaining the write end. A broken release pipe takes
+    // precedence over ECHILD. A writable substitute exposes the wait error.
+    for collector in [collect_host, linux_vesper::collect_session] {
+        for error in [None, Some(libc::EPIPE), Some(libc::ECHILD)] {
+            let mut child = Command::new("/bin/true")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pipe = child.stdin.take().unwrap();
+            assert!(child.wait().unwrap().success());
+            let detail = match error {
+                None => "child stdin missing".to_owned(),
+                Some(code) => {
+                    child.stdin = Some(if code == libc::EPIPE {
+                        pipe
+                    } else {
+                        let sink = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open("/dev/null")
+                            .unwrap();
+                        OwnedFd::from(sink).into()
+                    });
+                    std::io::Error::from_raw_os_error(code).to_string()
+                }
+            };
+            let mapped = Case::new(1, 1);
+            let session = perf::repr::Capture {
+                fd: std::fs::File::open("/dev/null").unwrap().into_raw_fd() as u64,
+                rings: mapped.rings(),
+            };
+            // The selected collector owns both mappings, including on failure.
+            std::mem::forget(mapped);
+            assert_eq!(
+                collector(session, &mut child, TracePmu::IntelPt),
+                Err(CaptureError::Child { detail })
+            );
+            assert!(child.stdin.is_none());
+        }
+    }
 }
 
 #[test]
 fn session_collectors_agree_on_child_status_and_payload() {
-    use linux_vesper::Collector;
-
     for (program, status) in [("/bin/true", 0), ("/bin/false", 1)] {
-        let host = collect_child(Collector::Host, program);
-        let vesper = collect_child(Collector::Vesper, program);
+        let host = collect_child(collect_host, program);
+        let vesper = collect_child(linux_vesper::collect_session, program);
         assert_eq!(host.exit_code, Some(status));
         assert_eq!(host.aux.len() as u64, ABBA_PENDING_BYTES);
         assert!(!host.wrapped);
@@ -843,8 +945,6 @@ fn session_collectors_agree_on_child_status_and_payload() {
 #[test]
 #[ignore = "timing; launches a real child per invocation"]
 fn abba_collect() {
-    use linux_vesper::Collector;
-
     let run = RunConfig {
         epochs: 30,
         warmup_epochs: 2,
@@ -862,8 +962,8 @@ fn abba_collect() {
     report(
         "collect",
         run,
-        || arm(Collector::Host),
-        || arm(Collector::Vesper),
+        || arm(collect_host),
+        || arm(linux_vesper::collect_session),
     );
 }
 

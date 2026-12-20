@@ -11,8 +11,7 @@
 
 use crate::error::Code;
 use crate::transport::{ReadOutcome, Transport, TransportError};
-// Keep the native imports of the Vesper endpoint linked even when the
-// compatibility adapter and its transitive crypto dependency are disabled.
+// Keep the native imports of the Vesper endpoint linked.
 extern crate vesper_crypto_sys;
 
 use binding::vesper__prism_2h3__TransportError as Error;

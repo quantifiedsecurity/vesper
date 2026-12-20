@@ -83,7 +83,7 @@ theorem target_commit (b : Builder) (id : UInt32) (d : InstData) (vals : I)
     unfold commit installed
     dsimp only
     split
-    · exact different_mark (place next (operandRow b d vals)) id next.position filledStatus _ old ne
+    · exact different_mark (Transfer.place next (operandRow b d vals)) id next.position filledStatus _ old ne
     · exact old
 
 

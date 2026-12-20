@@ -47,8 +47,7 @@ instruction decoder, the CoreSight formatter, whole-buffer PT and ETE decoding,
 the PT code-image geometry and parts of the timeline, ring and capture modules. Further Vesper paths
 are opt-in through `*_vesper` functions and `vesper` submodules, described
 below; the Rust versions remain the defaults there. Rust supplies file reads,
-child launch and reaping, the default capture session guard, and the default
-discovery and replay paths.
+child launch and reaping, and the default discovery and replay paths.
 
 ## Lens reverse watchpoints
 
@@ -106,6 +105,10 @@ constructor registers the arena with `@vesper/chrono-watch`. Vesper arms
 the mapping, scans for written pages, rearms it and releases the watch
 before Rust unmaps the region. Rust owns the mapping and immutable page
 snapshots. All three constructors use the same epoch and replay API.
+With the Vesper port linked, all three merge the sorted page indices with
+pending shards from interrupted snapshots in `@vesper/chrono-arena`.
+Run `aspect ci flip-gate -- chrono-dirty-shards` to compare that merge
+with the Rust bitmap scan and exercise the checkpoint and replay tests.
 `arena::probe_write_tracking` exercises the available mechanisms.
 
 To require both asynchronous paths on Linux x86-64 or AArch64, set
@@ -198,11 +201,11 @@ AUX head and copies directly into the caller's result. The Vesper wait
 loop observes only the named child with `waitid(WNOWAIT)`. On exit,
 it disables the event before the final snapshot. It closes the descriptor
 on setup errors and releases both mappings before closing a successful
-session. Rust launches and reaps the child in both paths. In
-`capture_command`, Rust also owns the release pipe, collection loop and
-session guard. In `capture_command_vesper`, Vesper sends the release
-newline, closes the pipe, grows the payload, preserves loss notifications
-across drains and releases the session on success or error.
+session. Rust launches and reaps the child. Both `capture_command` and
+`capture_command_vesper` use Vesper to send the release newline, close
+the pipe, grow the payload, preserve loss notifications across drains and
+release the session on success or error. The data ring reader leaves an
+incomplete record at the tail until its full body is published.
 
 The differential suite uses real child processes with generated rings
 and file-backed mappings to cover data-only loss events, wraps, overruns,

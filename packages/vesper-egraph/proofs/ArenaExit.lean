@@ -8,15 +8,15 @@ structure LocalRow (d : InstData) : Prop where
 
 def installed (b : Builder) (d : InstData) : UInt32 × Builder :=
   let i := («Func::make_inst» b.f d).1
-  let out := place b d
+  let out := Transfer.place b d
   let final := if is_terminator d.cat then markAt out b.position filledStatus else out
   (i,{ final with last := i })
 
 theorem local_run (b next : Builder) (d : InstData) (rowOK : LocalRow d)
     (seed : BuildSeeds) (k : Nat)
     (enter : openH (openF (updateAt seed.status k)) b = (true,next))
-    (marked : openF (updateAt seed.status k) (place next d) next.position filledStatus =
-        ((),markAt (place next d) next.position filledStatus)) :
+    (marked : openF (updateAt seed.status k) (Transfer.place next d) next.position filledStatus =
+        ((),markAt (Transfer.place next d) next.position filledStatus)) :
     actualBuild seed k b d #[] = installed next d := by
   have empty := (no_results («Func::make_inst» next.f d).2 («Func::make_inst» next.f d).1 seed.results k).1
   have jump := beq_eq_false_iff_ne.mpr rowOK.jump
@@ -26,12 +26,13 @@ theorem local_run (b next : Builder) (d : InstData) (rowOK : LocalRow d)
   unfold brifCat at branch
   unfold tableCat at table
   cases loc : next.srcloc != invalid <;>
-    simp only [place,loc,filledStatus,Bool.false_eq_true,ite_false,ite_true] at marked <;>
+    simp only [Transfer.place,loc,filledStatus,Bool.false_eq_true,ite_false,ite_true] at marked <;>
     simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
     cases term : is_terminator d.cat <;>
-    simp only [actualBuild,openB,enter,Bool.not_true,empty,loc,jump,branch,table,term,marked]
+    simp (config := { implicitDefEqProofs := false }) only [actualBuild,openB,enter,Bool.not_true,make_inst_frame,empty,loc,jump,branch,table,term,marked]
   all_goals
-    simp only [installed,place,invalid,«$block_invalid_0»,Id.run,pure,loc,term]
+    simp only [installed,Transfer.place,invalid,«$block_invalid_0»,Id.run,pure,loc,term]
+    try conv => rhs; rw [← mark_frame]
     rfl
 
 abbrev buildDepth : Nat := 14
@@ -41,8 +42,8 @@ abbrev resultDepth : Nat := 6
 theorem local_fuel (b next : Builder) (d : InstData) (rowOK : LocalRow d)
     (seed : BuildSeeds) (k : Nat)
     (enter : «Builder::ensure_inserted_block$fuel» (k+enterDepth) b = some (true,next))
-    (marked : «Builder::set_status$fuel» (k+1) (place next d) next.position filledStatus =
-        some ((),markAt (place next d) next.position filledStatus)) :
+    (marked : «Builder::set_status$fuel» (k+1) (Transfer.place next d) next.position filledStatus =
+        some ((),markAt (Transfer.place next d) next.position filledStatus)) :
     «Builder::build$fuel» (k+buildDepth) b d #[] = some (installed next d) := by
   have empty := (no_results («Func::make_inst» next.f d).2 («Func::make_inst» next.f d).1
     seed.results (k+resultDepth)).2
@@ -53,18 +54,19 @@ theorem local_fuel (b next : Builder) (d : InstData) (rowOK : LocalRow d)
   unfold brifCat at branch
   unfold tableCat at table
   cases loc : next.srcloc != invalid <;>
-    simp only [place,loc,filledStatus,Bool.false_eq_true,ite_false,ite_true] at marked <;>
+    simp only [Transfer.place,loc,filledStatus,Bool.false_eq_true,ite_false,ite_true] at marked <;>
     simp only [invalid,«$block_invalid_0»,Id.run,pure] at loc <;>
     cases term : is_terminator d.cat <;>
-    simp only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,«$block_Builder::build_2$fuel»,
+    simp (config := { implicitDefEqProofs := false }) only [«Builder::build$fuel»,«$block_Builder::build_0$fuel»,«$block_Builder::build_2$fuel»,
       «$block_Builder::build_3$fuel»,«$block_Builder::build_5$fuel»,«$block_Builder::build_6$fuel»,
       «$block_Builder::build_7$fuel»,«$block_Builder::build_9$fuel»,«$block_Builder::build_12$fuel»,
       «$block_Builder::build_18$fuel»,«$block_Builder::build_19$fuel»,«$block_Builder::build_13$fuel»,
       «$block_Builder::build_10$fuel»,«$block_Builder::build_34$fuel»,«$block_Builder::build_35$fuel»,
-      «$block_Builder::build_36$fuel»,enter,Bool.not_true,empty,loc,jump,branch,table,term,marked,
+      «$block_Builder::build_36$fuel»,enter,Bool.not_true,make_inst_frame,empty,loc,jump,branch,table,term,marked,
       Option.bind_eq_bind,Option.bind_some]
   all_goals
-    simp only [installed,place,invalid,«$block_invalid_0»,Id.run,pure,loc,term]
+    simp only [installed,Transfer.place,invalid,«$block_invalid_0»,Id.run,pure,loc,term]
+    try conv => rhs; rw [← mark_frame]
     rfl
 
 
@@ -80,7 +82,7 @@ theorem insertion (b : Builder) (ok : Writable b) (d : InstData) (rowOK : LocalR
       split <;> exact ok.fits
     · exact ok.fits
   obtain ⟨q,run⟩ := ensure_layout b ok seed.status
-  obtain ⟨p,mark⟩ := set_status (place (ensure b) d) (ensure b).position filledStatus seed.status fits
+  obtain ⟨p,mark⟩ := set_status (Transfer.place (ensure b) d) (ensure b).position filledStatus seed.status fits
   refine ⟨max q p + buildDepth,?_⟩
   intro k h
   obtain ⟨m,rfl⟩ : ∃ m, k = m+buildDepth := ⟨k-buildDepth,by omega⟩
@@ -150,7 +152,7 @@ theorem record (b : Builder) (d : InstData) (vals : I) (room : Room b vals.size)
     rw [pos,kept.blocks]
     exact room.inside
   let data := operandRow b d vals
-  let out := place next data
+  let out := Transfer.place next data
   have f : (commit b d vals).2.f = out.f := by
     unfold commit installed
     dsimp only
@@ -173,7 +175,7 @@ theorem record (b : Builder) (d : InstData) (vals : I) (room : Room b vals.size)
   · rw [f]; exact intact.vals.trans kept.vals
   · rw [f]
     have r : out.f.results = next.f.results := by
-      unfold out place
+      unfold out Transfer.place
       dsimp only
       let i := («Func::make_inst» next.f data).1
       let g := Transfer.noResults («Func::make_inst» next.f data).2 i

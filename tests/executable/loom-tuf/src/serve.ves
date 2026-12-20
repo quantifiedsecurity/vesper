@@ -1,0 +1,204 @@
+// A loopback repository: a forked child that answers the requests of a recorded
+// network case over real sockets, one connection per recorded request.
+use @vesper/loom-tuf::{Script, SCRIPT_TARGET, OUTCOME_BODY, recv_some, resolve, send_all, tuf_http_path};
+use @vesper-std/fs::sys::os_close;
+use self::files::bytes_of;
+
+const LISTEN_BACKLOG: i32 = 16;
+const SOCKADDR_BYTES: u64 = 16;
+// The port is bytes 2 and 3 of the address, most significant first.
+const PORT_HIGH_SHIFT: u64 = 16;
+const PORT_LOW_SHIFT: u64 = 24;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u64 = 8;
+const REQUEST_BUFFER: u64 = 8192;
+const IO_MS: u64 = 5000;
+// A server that waits longer than this for a request ends.
+const SERVER_SECONDS: u32 = 30;
+const BYTE_SPACE: u8 = 32;
+const BYTE_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+const BYTE_RETURN: u8 = 13;
+const BYTE_NEWLINE: u8 = 10;
+const CHILD_DONE: i32 = 0;
+
+pub struct Server {
+    pub port: u64,
+    pub pid: i32,
+}
+
+// The path of the request line in `request`: the bytes between the first two spaces.
+fn request_path(in request: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    let mut spaces: u64 = 0;
+    for i in 0..request.len() {
+        let b = request.try_get(i).unwrap_or(0);
+        if b == BYTE_SPACE {
+            spaces = spaces +% 1;
+            if spaces == 2 {
+                break;
+            }
+            continue;
+        }
+        if spaces == 1 {
+            path.push(b);
+        }
+    }
+    path
+}
+
+fn ends_request(in data: Slice[u8]) -> bool {
+    let n = data.len();
+    if n < 4 {
+        return false;
+    }
+    data.try_get(n -% 4).unwrap_or(0) == BYTE_RETURN
+        && data.try_get(n -% 3).unwrap_or(0) == BYTE_NEWLINE
+        && data.try_get(n -% 2).unwrap_or(0) == BYTE_RETURN
+        && data.try_get(n -% 1).unwrap_or(0) == BYTE_NEWLINE
+}
+
+fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
+    if value == 0 {
+        text.push(BYTE_ZERO);
+        return;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    while rest > 0 {
+        digits.push(BYTE_ZERO +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        text.push(digits.try_get(k).unwrap_or(0));
+    }
+}
+
+// The URL path the client asks for step `at`, under the `/m` or `/t` base.
+fn step_path(in script: Script, at: u64) -> ChunkSeq[u8] {
+    let start = if at == 0 { 0 } else { script.name_ends.try_get(at -% 1).unwrap_or(0) };
+    let end = script.name_ends.try_get(at).unwrap_or(0);
+    let name = String::from_utf8(in script.names[start..end]);
+    let target = script.kinds.try_get(at).unwrap_or(0) == SCRIPT_TARGET;
+    let base = if target { "/t" } else { "/m" };
+    match name {
+        Option::Some(text) => tuf_http_path(in base, in text.as_str()),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn answer(fd: i32, in script: Script, in path: Slice[u8]) eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut reply = ChunkSeq::new[u8]();
+    let mut found = false;
+    for at in 0..script.kinds.len() {
+        if found {
+            break;
+        }
+        let candidate = step_path(in script, at);
+        if candidate.len() != path.len() {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..path.len() {
+            if candidate.try_get(k).unwrap_or(0) != path.try_get(k).unwrap_or(1) {
+                same = false;
+            }
+        }
+        if !same {
+            continue;
+        }
+        found = true;
+        let start = if at == 0 { 0 } else { script.body_ends.try_get(at -% 1).unwrap_or(0) };
+        let end = script.body_ends.try_get(at).unwrap_or(0);
+        if script.outcomes.try_get(at).unwrap_or(0) == OUTCOME_BODY {
+            reply.extend(in "HTTP/1.1 200 OK\r\nContent-Length: ".as_bytes());
+            push_decimal(inout reply, end -% start);
+            reply.extend(in "\r\nConnection: close\r\n\r\n".as_bytes());
+            reply.extend(in script.bodies[start..end]);
+        } else {
+            reply.extend(in "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes());
+        }
+    }
+    if !found {
+        reply.extend(in "HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes());
+    }
+    let endpoint = bytes_of(in "loopback");
+    let _ = send_all(fd, in reply.as_slice(), IO_MS, in endpoint.as_slice());
+}
+
+fn serve_one(listener: i32, in script: Script) eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
+    let (fd, e) = HostTest::accept(listener, 0, 0);
+    if fd < 0 {
+        return;
+    }
+    let mut request = ChunkSeq::new[u8]();
+    let endpoint = bytes_of(in "loopback");
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(REQUEST_BUFFER, 0);
+    while !ends_request(in request.as_slice()) {
+        let got = match recv_some(fd, inout buf, IO_MS, in endpoint.as_slice()) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        if got == 0 {
+            break;
+        }
+        request.extend(in buf[0..got]);
+    }
+    let path = request_path(in request.as_slice());
+    answer(fd, in script, in path.as_slice());
+    let _ = HostTest::shutdown(fd, 1);
+    os_close(fd);
+}
+
+// Listen on a free loopback port and fork a child that answers one connection per
+// step of `script`. `None` when the socket cannot be made.
+pub fn start_server(in script: Script) -> Option[Server] eff [Ffi[StdFs], Ffi[TufSys], Ffi[HostTest]] {
+    let host = bytes_of(in "127.0.0.1");
+    let resolved = match resolve(in host.as_slice(), 0) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return Option::None,
+    };
+    let (listener, e) = HostTest::socket(HostTest::AF_INET, HostTest::SOCK_STREAM, 0);
+    if listener < 0 {
+        return Option::None;
+    }
+    let (bound, be) = HostTest::bind(listener, in resolved.address.as_slice(), wrapping_u32(resolved.address.len()));
+    let (listening, le) = HostTest::listen(listener, LISTEN_BACKLOG);
+    if bound != 0 || listening != 0 {
+        os_close(listener);
+        return Option::None;
+    }
+    let mut named = SockAddr { w0: 0, w1: 0 };
+    let mut size: u32 = wrapping_u32(SOCKADDR_BYTES);
+    let (named_ok, ne) = HostTest::getsockname(listener, inout named, inout size);
+    if named_ok != 0 {
+        os_close(listener);
+        return Option::None;
+    }
+    let high = (named.w0 >> PORT_HIGH_SHIFT) & BYTE_MASK;
+    let low = (named.w0 >> PORT_LOW_SHIFT) & BYTE_MASK;
+    let port = (high << BYTE_BITS) | low;
+    let (pid, fe) = HostTest::fork();
+    if pid == 0 {
+        let _ = HostTest::alarm(SERVER_SECONDS);
+        for at in 0..script.kinds.len() {
+            serve_one(listener, in script);
+        }
+        HostTest::_exit(CHILD_DONE);
+    }
+    os_close(listener);
+    if pid < 0 {
+        return Option::None;
+    }
+    Option::Some(Server { port, pid })
+}
+
+// Wait for the child; whether it served every connection and exited cleanly.
+pub fn finish_server(in server: Server) -> bool eff [Ffi[HostTest]] {
+    let mut status: i32 = -1;
+    let _ = HostTest::waitpid(server.pid, inout status, 0);
+    status == CHILD_DONE
+}

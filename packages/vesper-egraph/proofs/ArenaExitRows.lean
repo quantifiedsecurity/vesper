@@ -56,7 +56,7 @@ theorem append_payload (b : Builder) (f : Func) (i j : UInt32)
 
 theorem previous (b : Builder) (d : InstData) (ty j : UInt32)
     (small : b.f.insts.size < invalid.toNat) (valid : j.toNat < b.f.insts.size) :
-    atInst (place b d).f j = atInst b.f j ∧
+    atInst (Transfer.place b d).f j = atInst b.f j ∧
     atInst (builtOne b d ty).2.f j = atInst b.f j := by
   let i := («Func::make_inst» b.f d).1
   let f := («Func::make_inst» b.f d).2
@@ -86,7 +86,7 @@ theorem retains (b : Builder) (d : InstData) (vals : I) (ty j : UInt32)
     simp only [atInst,«Func::inst»,«$block_Func::inst_0»,rows]
   have kept := previous next (operandRow b d vals) ty j (by rw [rows]; exact small) (by rw [rows]; exact valid)
   refine ⟨?_,kept.2.trans prior⟩
-  have eq : (commit b d vals).2.f = (place next (operandRow b d vals)).f := by
+  have eq : (commit b d vals).2.f = (Transfer.place next (operandRow b d vals)).f := by
     unfold commit installed
     dsimp only
     split

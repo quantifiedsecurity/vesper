@@ -1,6 +1,5 @@
 //! The Vesper guest-RAM layout planner and GPA resolver against the Rust
-//! reference (both builds are in the crate under `vesper-port`).
-#![cfg(feature = "vesper-port")]
+//! reference in both the default and `vesper-port` builds.
 
 use vesper_aether::guest_mem::{GuestMemory, MAX_GUEST_RAM_BYTES, MAX_GUEST_REGIONS};
 
@@ -18,7 +17,7 @@ fn layout_and_locate_match_rust() {
         assert_eq!(port.layout(), reference.layout());
         for (gpa, len) in port.layout() {
             assert!(port.contains(gpa, len));
-            assert!(port.locate_reference(gpa, len).is_ok());
+            assert!(reference.locate_reference(gpa, len).is_ok());
             assert!(port.contains(gpa + 16, 64));
         }
     }
@@ -43,7 +42,9 @@ fn layout_and_locate_match_rust() {
 
 #[test]
 fn out_of_bounds_and_overflow_match_rust() {
-    let mem = GuestMemory::new(&[(0x1000, 0x2000), (0x8000, 0x1000)]).unwrap();
+    let layout = [(0x1000, 0x2000), (0x8000, 0x1000)];
+    let mem = GuestMemory::new(&layout).unwrap();
+    let reference = GuestMemory::new_reference(&layout).unwrap();
     let probes = [
         (0x0, 0x1000),
         (0x1000, 0x2000),
@@ -57,7 +58,7 @@ fn out_of_bounds_and_overflow_match_rust() {
     for (gpa, len) in probes {
         assert_eq!(
             mem.contains(gpa, len),
-            mem.locate_reference(gpa, len).is_ok()
+            reference.locate_reference(gpa, len).is_ok()
         );
     }
 }

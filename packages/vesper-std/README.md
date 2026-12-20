@@ -31,6 +31,7 @@ ceiling.
 | `@vesper-std/terminal` | `terminal/` | Terminal access, over `StdTerminal` |
 | `@vesper-std/script` | `script/` | Owned OS strings (uninterpreted bytes on POSIX, WTF-8 on Windows) for scripts |
 | `@vesper-std/cli` | `cli/` | Runtime support for a script's derived command line |
+| `@vesper-std/wasm` | `wasm/` | The linear memory of a library module of a core `wasm32` build, for the modules that export functions: `wasm_memory_copy`, `wasm_memory_address`, the heap `wasm_memory_mark`, `wasm_memory_reset` and `wasm_memory_retain`, and the state cells `wasm_memory_cell` and `wasm_memory_set_cell` |
 
 `tests/` is the `@vesper-std/tests` package: unit tests for every public
 function, and the Strata conformance trace generators.

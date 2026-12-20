@@ -138,7 +138,7 @@ theorem committed (b : Builder) (d : InstData) (vals : I) (room : Room b vals.si
   have w : Writable (withArgs b vals) := ⟨room.writable.position,room.writable.openBlock,room.writable.fits⟩
   obtain ⟨r,_,s,_⟩ := ensure_ready _ w room.ready
   let next := ensure (withArgs b vals)
-  let out := place next (operandRow b d vals)
+  let out := Transfer.place next (operandRow b d vals)
   have ready : Ready out := r
   have pass : Ready (commit b d vals).2 ∧ (commit b d vals).2.ssa = b.ssa := by
     unfold commit installed

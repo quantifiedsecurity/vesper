@@ -255,6 +255,7 @@ theorem move_empty (base : MoveBase) (n k m : Nat) (j old : UInt64)
 
 theorem move_used (base : MoveBase) (n k m : Nat) (j old : UInt64)
     (a : Array UInt64) (t u : Tokens) (go : ¬j ≥ old) (occupied : u64_at a j ≠ 0)
+    (frame : u = {t with slots := u.slots})
     (insert : slotWrite base.slot n t (savedHash t (u64_at a j)) (u64_at a j) (u64_at a (inc j)) = ((),u))
     (fuel : «slot_insert$fuel» (m := Option) (m+moveCall) t (savedHash t (u64_at a j))
       (u64_at a j) (u64_at a (inc j)) = some ((),u)) :
@@ -266,12 +267,14 @@ theorem move_used (base : MoveBase) (n k m : Nat) (j old : UInt64)
     «$block_slots_grow_5$fuel», «$block_slots_grow_7$fuel», «$block_slots_grow_9$fuel»,
     Id.run, pure, go, decide_false, Bool.false_eq_true, ite_false, bne_iff_ne, ite_eq_left occupied]
   change moveLoop base n k (j+2) old a
-    (slotWrite base.slot n t (savedHash t (u64_at a j)) (u64_at a j) (u64_at a (inc j))).2 = _ ∧
+    (slotFields t (slotWrite base.slot n t (savedHash t (u64_at a j)) (u64_at a j) (u64_at a (inc j))).2) = _ ∧
     («slot_insert$fuel» (m := Option) (m+moveCall) t (savedHash t (u64_at a j))
       (u64_at a j) (u64_at a (inc j)) >>= fun pair =>
-       «$block_slots_grow_1$fuel» m (j+2) old a pair.2) = _
+       «$block_slots_grow_1$fuel» m (j+2) old a (slotFields t pair.2)) = _
   rw [insert, fuel]
-  exact ⟨rfl, rfl⟩
+  have saved : slotFields t u = u := by rw [frame]; rfl
+  simp only [Bind.bind, Option.bind, saved]
+  exact ⟨True.intro, True.intro⟩
 
 def slotBudget (bits : Nat) := 2^(bits+1)+1
 
@@ -341,7 +344,7 @@ theorem move_one (src t : Tokens) (bits i : Nat) (layout : SlotLayout src bits)
   have enough : slotBudget bits * collisionCost ≤ m+moveCall-slotEntryCost := by omega
   have out := fuel _ enough
   rw [Nat.sub_add_cancel (by omega)] at out
-  have step := move_used base n k m _ _ src.slots t u go free (run base.slot n hn) out
+  have step := move_used base n k m _ _ src.slots t u go free post.2.2 (run base.slot n hn) out
   rw [next] at step
   exact step
 
@@ -492,8 +495,9 @@ theorem fresh_ready (t : Tokens) (bits : Nat) (p stop h i tag w : UInt64)
     let a := freshTable t p stop h (slotOffset i) tag w
     ∃ u, (SlotReady u bits ∨ SlotReady u (bits+1)) ∧ SlotRoom u ∧
       u.sym_start = t.sym_start.push (narrow p) ∧
+      growthFields a u = u ∧
       (∀ base n k, slotBudget bits ≤ n → 2^bits < k →
-        (if fullSlots a then (slotGrow base n k a).2 else a) = u) ∧
+        (if fullSlots a then growthFields a (slotGrow base n k a).2 else a) = u) ∧
       ∀ m, moveBudget bits (2^bits) ≤ m →
         (if fullSlots a then «slots_grow$fuel» (m := Option) (m+slotEntryCost) a
           else some ((),a)) = some ((),u) := by
@@ -514,16 +518,20 @@ theorem fresh_ready (t : Tokens) (bits : Nat) (p stop h i tag w : UInt64)
     have lower : slotUse u (2^(bits+1)) ≤ u.sym_start.size := by
       rw [copied]
       exact Nat.le_trans post.2.1 bound
-    refine ⟨u, Or.inr ⟨post.1, lower, ?_⟩, room, copied.trans saved, ?_, ?_⟩
+    have frame : growthFields a u = u := by
+      rw [post.2.2]
+      rfl
+    refine ⟨u, Or.inr ⟨post.1, lower, ?_⟩, room, copied.trans saved, frame, ?_, ?_⟩
     · have := Nat.two_pow_pos bits
       rw [copied, Nat.pow_succ]
       omega
     · intro base n k hn hk
       rw [ite_eq_left full, run base n k hn hk]
+      exact frame
     · intro m hm
       rw [ite_eq_left full, fuel m hm]
   · have post : SlotReady a bits := ⟨after, bound, Nat.le_of_not_gt (mt test.mpr full)⟩
-    exact ⟨a, Or.inl post, ready_room a bits post, saved, fun _ _ _ _ _ => ite_eq_right full,
+    exact ⟨a, Or.inl post, ready_room a bits post, saved, rfl, fun _ _ _ _ _ => ite_eq_right full,
       fun _ _ => ite_eq_right full⟩
 
 theorem fresh_stable (cmp : WordCompare) (t : Tokens) (bits : Nat) (b : Array UInt8)
@@ -540,7 +548,7 @@ theorem fresh_stable (cmp : WordCompare) (t : Tokens) (bits : Nat) (b : Array UI
         «intern_new$fuel» (m := Option) (m+slotEntryCost+1) t b p stop k_lower w h (slotOffset i) =
           some (tag,u) := by
   intro code tag
-  obtain ⟨u, layout, room, starts, run, fuel⟩ :=
+  obtain ⟨u, layout, room, starts, frame, run, fuel⟩ :=
     fresh_ready t bits p stop h i tag w ready small (fresh_context cmp b p _ _ _ _ fits)
   refine ⟨u, layout, room, starts, ?_, ?_⟩
   · intro base n k hn hk
@@ -551,7 +559,7 @@ theorem fresh_stable (cmp : WordCompare) (t : Tokens) (bits : Nat) (b : Array UI
     by_cases full : fullSlots (freshTable t p stop h (slotOffset i) tag w)
     · rw [ite_eq_left full] at result
       rw [ite_eq_left full, result]
-      rfl
+      exact congrArg (fun v => some (tag,v)) frame
     · rw [ite_eq_right full] at result
       rw [ite_eq_right full]
       exact congrArg (fun value : Option (Unit × Tokens) => value.map (fun pair => (tag,pair.2))) result

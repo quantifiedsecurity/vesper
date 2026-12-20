@@ -281,31 +281,41 @@ fn locate_run(m: &GuestMemory, q: &[(u64, u64)], port: bool) -> u64 {
 
 #[test]
 fn guest_mem_differential() {
+    const LAYOUT_CASES: usize = 2_000;
     let m = GuestMemory::new(&layout()).unwrap();
+    let reference = GuestMemory::new_reference(&layout()).unwrap();
     let q = locates(53, 200_000);
-    assert_eq!(locate_run(&m, &q, true), locate_run(&m, &q, false));
-    for &(gpa, len) in &q[..5_000] {
-        assert_eq!(m.locate(gpa, len), m.locate_reference(gpa, len));
+    for &(gpa, len) in &q {
+        assert_eq!(m.locate(gpa, len), reference.locate_reference(gpa, len));
     }
     let mut r = Rng(59);
-    for _ in 0..2_000 {
+    for _ in 0..LAYOUT_CASES {
         let n = r.below(5) as usize;
         let l: Vec<(u64, u64)> = (0..n)
             .map(|_| (r.below(1 << 16) * 4096, r.below(4) * 4096 + r.below(2)))
             .collect();
         let (a, b) = (GuestMemory::new(&l), GuestMemory::new_reference(&l));
         assert_eq!(a.as_ref().err(), b.as_ref().err(), "{l:?}");
+        if let (Ok(guest), Ok(rust)) = (a, b) {
+            assert_eq!(guest.layout(), rust.layout());
+            assert_eq!(guest.port_view(), rust.port_view());
+        }
     }
+    println!(
+        "flip-gate differential differences=0 cases={}",
+        q.len() + LAYOUT_CASES
+    );
 }
 
 #[test]
 #[ignore = "benchmark; run in release with --ignored --nocapture"]
 fn port_abba_guest_mem_locate() {
     let m = GuestMemory::new(&layout()).unwrap();
+    let reference = GuestMemory::new_reference(&layout()).unwrap();
     let q = locates(61, 8_192);
     gate(
         "guest_mem_locate",
-        || locate_run(&m, black_box(&q), false),
+        || locate_run(&reference, black_box(&q), false),
         || locate_run(&m, black_box(&q), true),
     );
 }

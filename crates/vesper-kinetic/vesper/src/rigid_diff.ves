@@ -1,0 +1,1993 @@
+use self::bignum::rem64;
+use self::fastmath::atan2 as f_atan2;
+use self::util::{dec, inc, u};
+
+// @vesper/kinetic::rigid_diff: contact gradients for rigid boxes, capsules,
+// spheres and convex hulls (`src/rigid_diff.rs`). The model runs on a dual
+// number: a value and 16 tangents, whose value part performs exactly the
+// binary64 operation of a plain run. `gradients` seeds the tangents in
+// chunks; `simulate` (module `rigid_val`) is the same model on the values
+// alone, with the same operations in the same order, so the two take the same
+// branches and the gradient belongs to exactly the trajectory `simulate`
+// returns. The scene arrives as flat columns (see the layout constants) and
+// the answer leaves the same way.
+
+// Scene columns. `sf` (f64): the header, the shapes' numbers, then the
+// bodies. `su` (u64): the header, one record per shape, one shape index per
+// body.
+pub const SF_DT: u64 = 0;
+pub const SF_GRAVITY: u64 = 1;
+pub const SF_GROUND: u64 = 4;
+pub const SF_COMPLIANCE: u64 = 5;
+pub const SF_MARGIN: u64 = 6;
+pub const SF_STATIC_FRICTION: u64 = 7;
+pub const SF_DYNAMIC_FRICTION: u64 = 8;
+pub const SF_RESTITUTION: u64 = 9;
+
+pub const SU_SUBSTEPS: u64 = 0;
+pub const SU_TICKS: u64 = 1;
+pub const SU_HAS_GROUND: u64 = 2;
+pub const SU_SHAPES: u64 = 3;
+pub const SU_BODIES: u64 = 4;
+pub const SU_BODY_FLOATS: u64 = 5;
+pub const SU_HEADER: u64 = 6;
+pub const SHAPE_RECORD: u64 = 3;
+pub const SHAPE_KIND: u64 = 0;
+pub const SHAPE_FLOATS: u64 = 1;
+pub const SHAPE_COUNT: u64 = 2;
+
+pub const KIND_SPHERE: u64 = 0;
+pub const KIND_CAPSULE: u64 = 1;
+pub const KIND_BOX: u64 = 2;
+pub const KIND_HULL: u64 = 3;
+
+// A body's numbers: position, orientation, velocity, angular velocity,
+// inverse mass, inverse inertia.
+pub const BODY_WORDS: u64 = 17;
+pub const BODY_POS: u64 = 0;
+pub const BODY_ORIENTATION: u64 = 3;
+pub const BODY_VEL: u64 = 7;
+pub const BODY_ANG_VEL: u64 = 10;
+pub const BODY_INV_MASS: u64 = 13;
+pub const BODY_INV_INERTIA: u64 = 14;
+
+// The state of a body in the gradient columns and seeds: position,
+// orientation, velocity, angular velocity.
+pub const PER_BODY: u64 = 13;
+
+// Status words: the code, two details, and the activation counts.
+pub const ST_CODE: u64 = 0;
+pub const ST_A: u64 = 1;
+pub const ST_B: u64 = 2;
+pub const ST_ACT: u64 = 3;
+pub const ST_OK: u64 = 0;
+pub const ST_INVALID_SCENE: u64 = 1;
+pub const ST_INVALID_SHAPE: u64 = 2;
+pub const ST_INVALID_BODY: u64 = 3;
+pub const ST_SEED_LENGTH: u64 = 4;
+pub const ST_TOO_MANY_CONTACTS: u64 = 5;
+pub const ST_NON_FINITE: u64 = 6;
+
+// Reasons of the typed errors, in the order the Rust build checks them.
+pub const SCENE_DT: u64 = 0;
+pub const SCENE_SUBSTEPS: u64 = 1;
+pub const SCENE_FINITE: u64 = 2;
+pub const SCENE_FRICTION: u64 = 3;
+pub const SHAPE_RADIUS: u64 = 0;
+pub const SHAPE_CAPSULE: u64 = 1;
+pub const SHAPE_EXTENTS: u64 = 2;
+pub const SHAPE_HULL_COUNT: u64 = 3;
+pub const SHAPE_HULL_FINITE: u64 = 4;
+pub const SHAPE_HULL_FLAT: u64 = 5;
+pub const BODY_UNKNOWN_SHAPE: u64 = 0;
+pub const BODY_FIELDS: u64 = 1;
+pub const BODY_QUATERNION: u64 = 2;
+
+// Tangents carried by one forward pass, the largest hull, the most contacts
+// in one tick, the most substeps.
+pub const TANGENTS: u64 = 16;
+pub const MAX_HULL_VERTICES: u64 = 32;
+pub const MIN_HULL_VERTICES: u64 = 4;
+pub const MAX_CONTACTS: u64 = 4096;
+pub const MAX_SUBSTEPS: u64 = 64;
+pub const MIN_HULL_PLANES: u64 = 4;
+pub const BOX_CORNERS: u64 = 8;
+
+pub const NO_BODY: u64 = 0xffffffffffffffff;
+pub const NO_SLOT: u64 = 0xffffffffffffffff;
+
+// Tolerances of the geometry (src/rigid_diff.rs).
+pub const HULL_REL_TOL: f64 = 0.000000001;
+pub const HULL_SCALE_FLOOR: f64 = 0.000000000001;
+pub const SEGMENT_EPS: f64 = 0.000000000000000001;
+pub const UNIT_QUAT_TOL: f64 = 0.0001;
+pub const SAT_MARGIN_BIAS: f64 = 0.1;
+pub const SAT_ABS_BIAS: f64 = 0.000000000001;
+pub const SAT_REL_TOL: f64 = 0.000000001;
+pub const EDGE_PARALLEL_TOL: f64 = 0.000001;
+pub const TANGENT_MIN: f64 = 0.000000000001;
+pub const FACE_AXIS_LIMIT: f64 = 0.57;
+pub const HALF: f64 = 0.5;
+pub const TWO: f64 = 2.0;
+pub const BOUNCE_FLOOR_FACTOR: f64 = 2.0;
+
+pub const F64_SIGN: u64 = 0x8000000000000000;
+pub const F64_EXP: u64 = 0x7ff0000000000000;
+pub const F64_ALL: u64 = 0xffffffffffffffff;
+
+// Feature kinds, and the activation slot of each.
+pub const FEAT_GROUND: u64 = 0;
+pub const FEAT_FACE: u64 = 1;
+pub const FEAT_SEGMENTS: u64 = 2;
+pub const FEAT_EDGE: u64 = 3;
+pub const FEAT_EDGE_PAIR: u64 = 4;
+pub const ACT_GROUND: u64 = 0;
+pub const ACT_FACE: u64 = 1;
+pub const ACT_SEGMENTS: u64 = 2;
+pub const ACT_EDGE_PAIR: u64 = 3;
+
+// ----- helpers ------------------------------------------------------------------
+
+pub fn gf(in s: Slice[f64], i: u64) -> f64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0.0,
+    }
+}
+
+pub fn gw(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+pub fn pw(inout s: Slice[u64], i: u64, x: u64) {
+    s.try_set(i, x);
+}
+
+pub fn pf(inout s: Slice[f64], i: u64, x: f64) {
+    s.try_set(i, x);
+}
+
+pub fn is_finite(x: f64) -> bool {
+    (to_bits_f64(x) & F64_EXP) != F64_EXP
+}
+
+pub fn abs64(x: f64) -> f64 {
+    from_bits_f64(to_bits_f64(x) & 0x7fffffffffffffff)
+}
+
+pub fn fmax(a: f64, b: f64) -> f64 {
+    if b > a { b } else { a }
+}
+
+pub fn fmin(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+// f64::total_cmp as an unsigned key.
+pub fn total_key(x: f64) -> u64 {
+    let b = to_bits_f64(x);
+    if (b & F64_SIGN) != 0 {
+        b ^ F64_ALL
+    } else {
+        b | F64_SIGN
+    }
+}
+
+pub fn fin3(in s: Slice[f64], at: u64) -> bool {
+    is_finite(gf(in s, at)) && is_finite(gf(in s, at +% 1)) && is_finite(gf(in s, at +% 2))
+}
+
+// ----- the dual number -------------------------------------------------------------
+
+// A dual number: the value, `TANGENTS` tangents, and whether any tangent can be
+// nonzero. A constant (`live` false, all tangents zero) skips the tangent
+// loops, so `simulate`, whose seeds are all constants, costs about the plain
+// f64 run.
+pub copy struct D {
+    pub v: f64,
+    pub d: [f64; 16],
+    pub live: bool,
+}
+
+pub fn dc(x: f64) -> D {
+    D { v: x, d: [0.0; 16], live: false }
+}
+
+pub fn dseed(x: f64, slot: u64) -> D {
+    let mut d: [f64; 16] = [0.0; 16];
+    for t in 0..16 {
+        if t == slot {
+            d[t] = 1.0;
+        }
+    }
+    D { v: x, d, live: slot != NO_SLOT }
+}
+
+pub fn dadd(a: D, b: D) -> D {
+    let mut d: [f64; 16] = a.d;
+    if a.live || b.live {
+        for k in 0..16 {
+            d[k] = d[k] + b.d[k];
+        }
+    }
+    D { v: a.v + b.v, d, live: a.live || b.live }
+}
+
+pub fn dsub(a: D, b: D) -> D {
+    let mut d: [f64; 16] = a.d;
+    if a.live || b.live {
+        for k in 0..16 {
+            d[k] = d[k] - b.d[k];
+        }
+    }
+    D { v: a.v - b.v, d, live: a.live || b.live }
+}
+
+pub fn dmul(a: D, b: D) -> D {
+    let mut d: [f64; 16] = a.d;
+    if a.live || b.live {
+        for k in 0..16 {
+            d[k] = a.d[k] * b.v + a.v * b.d[k];
+        }
+    }
+    D { v: a.v * b.v, d, live: a.live || b.live }
+}
+
+pub fn ddiv(a: D, b: D) -> D {
+    let v = a.v / b.v;
+    let mut d: [f64; 16] = a.d;
+    if a.live || b.live {
+        for k in 0..16 {
+            d[k] = (a.d[k] - v * b.d[k]) / b.v;
+        }
+    }
+    D { v, d, live: a.live || b.live }
+}
+
+pub fn dneg(a: D) -> D {
+    let mut d: [f64; 16] = a.d;
+    if a.live {
+        for k in 0..16 {
+            d[k] = -a.d[k];
+        }
+    }
+    D { v: -a.v, d, live: a.live }
+}
+
+pub fn dsqrt(a: D) -> D {
+    let s = sqrt(a.v);
+    let k = if s > 0.0 { HALF / s } else { 0.0 };
+    let mut d: [f64; 16] = a.d;
+    if a.live {
+        for t in 0..16 {
+            d[t] = a.d[t] * k;
+        }
+    }
+    D { v: s, d, live: a.live }
+}
+
+pub fn clamp01(x: D) -> D {
+    if x.v < 0.0 {
+        dc(0.0)
+    } else if x.v > 1.0 {
+        dc(1.0)
+    } else {
+        x
+    }
+}
+
+// ----- vectors and quaternions over the dual number --------------------------------
+
+pub fn vadd(a: [D; 3], b: [D; 3]) -> [D; 3] {
+    [dadd(a[0], b[0]), dadd(a[1], b[1]), dadd(a[2], b[2])]
+}
+
+pub fn vsub(a: [D; 3], b: [D; 3]) -> [D; 3] {
+    [dsub(a[0], b[0]), dsub(a[1], b[1]), dsub(a[2], b[2])]
+}
+
+pub fn vscale(a: [D; 3], s: D) -> [D; 3] {
+    [dmul(a[0], s), dmul(a[1], s), dmul(a[2], s)]
+}
+
+pub fn vdot(a: [D; 3], b: [D; 3]) -> D {
+    dadd(dadd(dmul(a[0], b[0]), dmul(a[1], b[1])), dmul(a[2], b[2]))
+}
+
+pub fn vcross(a: [D; 3], b: [D; 3]) -> [D; 3] {
+    [
+        dsub(dmul(a[1], b[2]), dmul(a[2], b[1])),
+        dsub(dmul(a[2], b[0]), dmul(a[0], b[2])),
+        dsub(dmul(a[0], b[1]), dmul(a[1], b[0])),
+    ]
+}
+
+pub fn vc(a: [f64; 3]) -> [D; 3] {
+    [dc(a[0]), dc(a[1]), dc(a[2])]
+}
+
+pub fn vv(a: [D; 3]) -> [f64; 3] {
+    [a[0].v, a[1].v, a[2].v]
+}
+
+pub fn qmul(q: [D; 4], p: [D; 4]) -> [D; 4] {
+    let qv = [q[0], q[1], q[2]];
+    let pv = [p[0], p[1], p[2]];
+    let c = vcross(qv, pv);
+    let v = vadd(vadd(vscale(pv, q[3]), vscale(qv, p[3])), c);
+    [v[0], v[1], v[2], dsub(dmul(q[3], p[3]), vdot(qv, pv))]
+}
+
+pub fn conj(q: [D; 4]) -> [D; 4] {
+    [dneg(q[0]), dneg(q[1]), dneg(q[2]), q[3]]
+}
+
+pub fn rotate(q: [D; 4], v: [D; 3]) -> [D; 3] {
+    let uu = [q[0], q[1], q[2]];
+    let t = vscale(vcross(uu, v), dc(TWO));
+    vadd(vadd(v, vscale(t, q[3])), vcross(uu, t))
+}
+
+pub fn normalize_q(q: [D; 4]) -> [D; 4] {
+    let n = dsqrt(dadd(
+        dadd(dadd(dmul(q[0], q[0]), dmul(q[1], q[1])), dmul(q[2], q[2])),
+        dmul(q[3], q[3]),
+    ));
+    [ddiv(q[0], n), ddiv(q[1], n), ddiv(q[2], n), ddiv(q[3], n)]
+}
+
+// ----- binary64 vectors (geometry and the value-only branch tests) ------------------
+
+pub fn add64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn sub64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn dot64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn cross64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+pub fn scale64(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn rot64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let uu = [q[0], q[1], q[2]];
+    let t = scale64(cross64(uu, v), TWO);
+    add64(add64(v, scale64(t, q[3])), cross64(uu, t))
+}
+
+pub fn get3(in s: Slice[f64], at: u64) -> [f64; 3] {
+    [gf(in s, at), gf(in s, at +% 1), gf(in s, at +% 2)]
+}
+
+// ----- geometry (body frame) --------------------------------------------------------
+
+// Every shape's core points, outward face planes (`n . x <= d`), each plane's
+// face polygon ordered around its normal, and each polytope edge once, in
+// flat columns with per-shape offsets.
+pub struct Geo {
+    pub pts: ChunkSeq[f64],
+    pub pt_off: ChunkSeq[u64],
+    pub radius: ChunkSeq[f64],
+    pub round: ChunkSeq[u64],
+    pub planes: ChunkSeq[f64],
+    pub plane_off: ChunkSeq[u64],
+    pub face_pts: ChunkSeq[f64],
+    pub face_start: ChunkSeq[u64],
+    pub face_len: ChunkSeq[u64],
+    pub edges: ChunkSeq[f64],
+    pub edge_off: ChunkSeq[u64],
+}
+
+pub fn geo_new() -> Geo {
+    let mut g = Geo {
+        pts: ChunkSeq::new[f64](),
+        pt_off: ChunkSeq::new[u64](),
+        radius: ChunkSeq::new[f64](),
+        round: ChunkSeq::new[u64](),
+        planes: ChunkSeq::new[f64](),
+        plane_off: ChunkSeq::new[u64](),
+        face_pts: ChunkSeq::new[f64](),
+        face_start: ChunkSeq::new[u64](),
+        face_len: ChunkSeq::new[u64](),
+        edges: ChunkSeq::new[f64](),
+        edge_off: ChunkSeq::new[u64](),
+    };
+    g.pt_off.push(0);
+    g.plane_off.push(0);
+    g.edge_off.push(0);
+    g
+}
+
+pub fn npoints(in g: Geo, s: u64) -> u64 {
+    gw(in g.pt_off.as_slice(), s +% 1) -% gw(in g.pt_off.as_slice(), s)
+}
+
+pub fn point(in g: Geo, s: u64, p: u64) -> [f64; 3] {
+    get3(in g.pts.as_slice(), (gw(in g.pt_off.as_slice(), s) +% p) *% 3)
+}
+
+pub fn nplanes(in g: Geo, s: u64) -> u64 {
+    gw(in g.plane_off.as_slice(), s +% 1) -% gw(in g.plane_off.as_slice(), s)
+}
+
+// Plane `f` of shape `s` as (normal, offset).
+pub fn plane_n(in g: Geo, s: u64, f: u64) -> [f64; 3] {
+    get3(in g.planes.as_slice(), (gw(in g.plane_off.as_slice(), s) +% f) *% 4)
+}
+
+pub fn plane_d(in g: Geo, s: u64, f: u64) -> f64 {
+    gf(in g.planes.as_slice(), (gw(in g.plane_off.as_slice(), s) +% f) *% 4 +% 3)
+}
+
+pub fn face_count(in g: Geo, s: u64, f: u64) -> u64 {
+    gw(in g.face_len.as_slice(), gw(in g.plane_off.as_slice(), s) +% f)
+}
+
+pub fn face_point(in g: Geo, s: u64, f: u64, k: u64) -> [f64; 3] {
+    let at = gw(in g.face_start.as_slice(), gw(in g.plane_off.as_slice(), s) +% f) +% k;
+    get3(in g.face_pts.as_slice(), at *% 3)
+}
+
+pub fn nedges(in g: Geo, s: u64) -> u64 {
+    gw(in g.edge_off.as_slice(), s +% 1) -% gw(in g.edge_off.as_slice(), s)
+}
+
+pub fn edge_end(in g: Geo, s: u64, e: u64, end: u64) -> [f64; 3] {
+    get3(in g.edges.as_slice(), (gw(in g.edge_off.as_slice(), s) +% e) *% 6 +% (end *% 3))
+}
+
+pub fn is_round(in g: Geo, s: u64) -> bool {
+    gw(in g.round.as_slice(), s) != 0
+}
+
+pub fn radius_of(in g: Geo, s: u64) -> f64 {
+    gf(in g.radius.as_slice(), s)
+}
+
+// Faces of a convex hull from its vertices: every plane through three
+// vertices that has all vertices on one side, deduplicated. Four numbers
+// per plane.
+pub fn hull_planes(in v: Slice[f64]) -> ChunkSeq[f64] {
+    let nv = v.len() / 3;
+    let mut scale = HULL_SCALE_FLOOR;
+    for k in 0..v.len() {
+        scale = fmax(scale, abs64(gf(in v, k)));
+    }
+    let tol = HULL_REL_TOL * scale;
+    let mut planes: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    for i in 0..nv {
+        for j in (i +% 1)..nv {
+            for k in (j +% 1)..nv {
+                let vi = get3(in v, i *% 3);
+                let n0 = cross64(sub64(get3(in v, j *% 3), vi), sub64(get3(in v, k *% 3), vi));
+                let len = sqrt(dot64(n0, n0));
+                if len > HULL_REL_TOL * scale * scale {
+                    let mut n = [n0[0] / len, n0[1] / len, n0[2] / len];
+                    let mut d = dot64(n, vi);
+                    let mut above = false;
+                    let mut below = false;
+                    for p in 0..nv {
+                        let s = dot64(n, get3(in v, p *% 3)) - d;
+                        above = above || s > tol;
+                        below = below || s < -tol;
+                    }
+                    if !(above && below) {
+                        if above {
+                            n = [-n[0], -n[1], -n[2]];
+                            d = -d;
+                        }
+                        let mut dup = false;
+                        let have = planes.len() / 4;
+                        for q in 0..have {
+                            let m = get3(in planes.as_slice(), q *% 4);
+                            let e = gf(in planes.as_slice(), q *% 4 +% 3);
+                            if dot64(m, n) > 1.0 - HULL_REL_TOL && abs64(e - d) <= tol {
+                                dup = true;
+                            }
+                        }
+                        if !dup {
+                            planes.push(n[0]);
+                            planes.push(n[1]);
+                            planes.push(n[2]);
+                            planes.push(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    planes
+}
+
+// The vertices on each plane, ordered by angle about the face centroid
+// (the stable sort of the Rust build, on the deterministic atan2). Writes the
+// polygons' points, their start and their length per plane.
+pub fn face_polygons(
+    in v: Slice[f64],
+    in planes: Slice[f64],
+    inout fp: ChunkSeq[f64],
+    inout fs: ChunkSeq[u64],
+    inout fl: ChunkSeq[u64],
+) {
+    let nv = v.len() / 3;
+    let np = planes.len() / 4;
+    let mut scale = HULL_SCALE_FLOOR;
+    for k in 0..v.len() {
+        scale = fmax(scale, abs64(gf(in v, k)));
+    }
+    for q in 0..np {
+        let n = get3(in planes, q *% 4);
+        let d = gf(in planes, q *% 4 +% 3);
+        let mut idx: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for p in 0..nv {
+            if abs64(dot64(n, get3(in v, p *% 3)) - d) <= HULL_REL_TOL * scale {
+                idx.push(p);
+            }
+        }
+        let cnt = idx.len();
+        let kf = nearest_f64(cnt);
+        let mut c = [0.0, 0.0, 0.0];
+        for a in 0..cnt {
+            let p = get3(in v, gw(in idx.as_slice(), a) *% 3);
+            c = [c[0] + p[0] / kf, c[1] + p[1] / kf, c[2] + p[2] / kf];
+        }
+        let t = if abs64(n[0]) < FACE_AXIS_LIMIT {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let u0 = cross64(n, t);
+        let l = sqrt(dot64(u0, u0));
+        let uu = [u0[0] / l, u0[1] / l, u0[2] / l];
+        let w = cross64(n, uu);
+        // Angles once, then a stable insertion sort by their total order.
+        let mut ang: ChunkSeq[f64] = ChunkSeq::new[f64]();
+        for a in 0..cnt {
+            let r = sub64(get3(in v, gw(in idx.as_slice(), a) *% 3), c);
+            ang.push(f_atan2(dot64(r, w), dot64(r, uu)));
+        }
+        for a in 1..cnt {
+            let mut b = a;
+            loop {
+                if b == 0 {
+                    break;
+                }
+                let left = dec(b);
+                if total_key(gf(in ang.as_slice(), left)) <= total_key(gf(in ang.as_slice(), b)) {
+                    break;
+                }
+                let ta = gf(in ang.as_slice(), left);
+                let tb = gf(in ang.as_slice(), b);
+                pf(inout ang.as_slice_mut(), left, tb);
+                pf(inout ang.as_slice_mut(), b, ta);
+                let ia = gw(in idx.as_slice(), left);
+                let ib = gw(in idx.as_slice(), b);
+                pw(inout idx.as_slice_mut(), left, ib);
+                pw(inout idx.as_slice_mut(), b, ia);
+                b = left;
+            }
+        }
+        fs.push(fp.len() / 3);
+        fl.push(cnt);
+        for a in 0..cnt {
+            let p = get3(in v, gw(in idx.as_slice(), a) *% 3);
+            fp.push(p[0]);
+            fp.push(p[1]);
+            fp.push(p[2]);
+        }
+    }
+}
+
+// Every edge of the face polygons once, in first-seen order (six numbers).
+pub fn polygon_edges(in fp: Slice[f64], in fs: Slice[u64], in fl: Slice[u64]) -> ChunkSeq[f64] {
+    let mut r#out: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    for f in 0..fs.len() {
+        let len = gw(in fl, f);
+        let start = gw(in fs, f);
+        for e in 0..len {
+            let p = get3(in fp, (start +% e) *% 3);
+            let q = get3(in fp, (start +% rem64(e +% 1, len)) *% 3);
+            let mut seen = false;
+            let have = r#out.len() / 6;
+            for k in 0..have {
+                let a = get3(in r#out.as_slice(), k *% 6);
+                let b = get3(in r#out.as_slice(), k *% 6 +% 3);
+                if (a[0] == p[0]
+                    && a[1] == p[1]
+                    && a[2] == p[2]
+                    && b[0] == q[0]
+                    && b[1] == q[1]
+                    && b[2] == q[2])
+                    || (a[0] == q[0]
+                        && a[1] == q[1]
+                        && a[2] == q[2]
+                        && b[0] == p[0]
+                        && b[1] == p[1]
+                        && b[2] == p[2])
+                {
+                    seen = true;
+                }
+            }
+            if !seen {
+                r#out.push(p[0]);
+                r#out.push(p[1]);
+                r#out.push(p[2]);
+                r#out.push(q[0]);
+                r#out.push(q[1]);
+                r#out.push(q[2]);
+            }
+        }
+    }
+    r#out
+}
+
+// Appends shape `kind`'s geometry from its numbers at `sf[at..]` (`count`
+// vertices for a hull); returns the number of planes appended.
+pub fn add_shape(inout g: Geo, in sf: Slice[f64], kind: u64, at: u64, count: u64) -> u64 {
+    let mut pv: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    let mut radius = 0.0;
+    let mut round: u64 = 0;
+    let mut planes: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    let mut have_planes = false;
+    if kind == KIND_SPHERE {
+        pv.push(0.0);
+        pv.push(0.0);
+        pv.push(0.0);
+        radius = gf(in sf, at);
+        round = 1;
+    } else if kind == KIND_CAPSULE {
+        for k in 0..6 {
+            pv.push(gf(in sf, at +% k));
+        }
+        radius = gf(in sf, at +% 6);
+        round = 1;
+    } else if kind == KIND_BOX {
+        let h = get3(in sf, at);
+        for i in 0..BOX_CORNERS {
+            pv.push(if (i & 1) == 0 { -h[0] } else { h[0] });
+            pv.push(if (i & 2) == 0 { -h[1] } else { h[1] });
+            pv.push(if (i & 4) == 0 { -h[2] } else { h[2] });
+        }
+        for k in 0..3 {
+            let mut n = [0.0, 0.0, 0.0];
+            n[k] = 1.0;
+            planes.push(n[0]);
+            planes.push(n[1]);
+            planes.push(n[2]);
+            planes.push(h[k]);
+            n[k] = -1.0;
+            planes.push(n[0]);
+            planes.push(n[1]);
+            planes.push(n[2]);
+            planes.push(h[k]);
+        }
+        have_planes = true;
+    } else {
+        for k in 0..(count *% 3) {
+            pv.push(gf(in sf, at +% k));
+        }
+        planes = hull_planes(in pv.as_slice());
+        have_planes = true;
+    }
+    let mut fp: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    let mut fs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut fl: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ed: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    if have_planes {
+        face_polygons(in pv.as_slice(), in planes.as_slice(), inout fp, inout fs, inout fl);
+        ed = polygon_edges(in fp.as_slice(), in fs.as_slice(), in fl.as_slice());
+    }
+    // Face starts are relative to this shape's polygon points.
+    let base = g.face_pts.len() / 3;
+    for f in 0..fs.len() {
+        g.face_start.push(base +% gw(in fs.as_slice(), f));
+        g.face_len.push(gw(in fl.as_slice(), f));
+    }
+    g.face_pts.extend(in fp.as_slice());
+    g.pts.extend(in pv.as_slice());
+    g.planes.extend(in planes.as_slice());
+    g.edges.extend(in ed.as_slice());
+    g.radius.push(radius);
+    g.round.push(round);
+    let nplane = planes.len() / 4;
+    g.pt_off.push(g.pts.len() / 3);
+    g.plane_off.push(gw(in g.plane_off.as_slice(), g.plane_off.len() -% 1) +% nplane);
+    g.edge_off.push(g.edges.len() / 6);
+    nplane
+}
+
+pub fn inf() -> f64 { from_bits_f64(F64_EXP) }
+
+// ----- the scene ----------------------------------------------------------------------
+
+pub copy struct Sc {
+    pub dt: f64,
+    pub gx: f64,
+    pub gy: f64,
+    pub gz: f64,
+    pub has_ground: bool,
+    pub ground: f64,
+    pub compliance: f64,
+    pub margin: f64,
+    pub static_friction: f64,
+    pub dynamic_friction: f64,
+    pub restitution: f64,
+    pub substeps: u64,
+    pub ticks: u64,
+    pub n_bodies: u64,
+}
+
+pub struct Model {
+    pub sc: Sc,
+    pub g: Geo,
+    pub body_shape: ChunkSeq[u64],
+    pub inv_mass: ChunkSeq[f64],
+    pub inv_inertia: ChunkSeq[f64],
+}
+
+pub fn fail(inout st: Slice[u64], code: u64, a: u64, b: u64) {
+    pw(inout st, ST_CODE, code);
+    pw(inout st, ST_A, a);
+    pw(inout st, ST_B, b);
+}
+
+pub fn coef(x: f64) -> bool {
+    is_finite(x) && x >= 0.0
+}
+
+pub fn pos(x: f64) -> bool {
+    is_finite(x) && x > 0.0
+}
+
+// Reads and checks the scene (the order of `Model::new` in the Rust build);
+// on a refusal the status holds it and the model is partial.
+pub fn build(in sf: Slice[f64], in su: Slice[u64], inout st: Slice[u64]) -> Model {
+    let n_shapes = gw(in su, SU_SHAPES);
+    let n_bodies = gw(in su, SU_BODIES);
+    let sc = Sc {
+        dt: gf(in sf, SF_DT),
+        gx: gf(in sf, SF_GRAVITY),
+        gy: gf(in sf, SF_GRAVITY +% 1),
+        gz: gf(in sf, SF_GRAVITY +% 2),
+        has_ground: gw(in su, SU_HAS_GROUND) != 0,
+        ground: gf(in sf, SF_GROUND),
+        compliance: gf(in sf, SF_COMPLIANCE),
+        margin: gf(in sf, SF_MARGIN),
+        static_friction: gf(in sf, SF_STATIC_FRICTION),
+        dynamic_friction: gf(in sf, SF_DYNAMIC_FRICTION),
+        restitution: gf(in sf, SF_RESTITUTION),
+        substeps: gw(in su, SU_SUBSTEPS),
+        ticks: gw(in su, SU_TICKS),
+        n_bodies,
+    };
+    let mut m = Model {
+        sc,
+        g: geo_new(),
+        body_shape: ChunkSeq::new[u64](),
+        inv_mass: ChunkSeq::new[f64](),
+        inv_inertia: ChunkSeq::new[f64](),
+    };
+    if !(is_finite(sc.dt) && sc.dt > 0.0) {
+        fail(inout st, ST_INVALID_SCENE, SCENE_DT, 0);
+        return m;
+    }
+    if sc.substeps == 0 || sc.substeps > MAX_SUBSTEPS {
+        fail(inout st, ST_INVALID_SCENE, SCENE_SUBSTEPS, 0);
+        return m;
+    }
+    let grav_ok = is_finite(sc.gx) && is_finite(sc.gy) && is_finite(sc.gz);
+    let ground_ok = !sc.has_ground || is_finite(sc.ground);
+    if !(grav_ok && ground_ok && coef(sc.compliance) && coef(sc.margin)) {
+        fail(inout st, ST_INVALID_SCENE, SCENE_FINITE, 0);
+        return m;
+    }
+    if !(coef(sc.static_friction)
+        && coef(sc.dynamic_friction)
+        && coef(sc.restitution)
+        && sc.restitution <= 1.0)
+    {
+        fail(inout st, ST_INVALID_SCENE, SCENE_FRICTION, 0);
+        return m;
+    }
+    for i in 0..n_shapes {
+        let rec = SU_HEADER +% (i *% SHAPE_RECORD);
+        let kind = gw(in su, rec +% SHAPE_KIND);
+        let at = gw(in su, rec +% SHAPE_FLOATS);
+        let count = gw(in su, rec +% SHAPE_COUNT);
+        if kind == KIND_SPHERE {
+            if !pos(gf(in sf, at)) {
+                fail(inout st, ST_INVALID_SHAPE, i, SHAPE_RADIUS);
+                return m;
+            }
+        } else if kind == KIND_CAPSULE {
+            if !(pos(gf(in sf, at +% 6)) && fin3(in sf, at) && fin3(in sf, at +% 3)) {
+                fail(inout st, ST_INVALID_SHAPE, i, SHAPE_CAPSULE);
+                return m;
+            }
+        } else if kind == KIND_BOX {
+            if !(pos(gf(in sf, at)) && pos(gf(in sf, at +% 1)) && pos(gf(in sf, at +% 2))) {
+                fail(inout st, ST_INVALID_SHAPE, i, SHAPE_EXTENTS);
+                return m;
+            }
+        } else {
+            if count < MIN_HULL_VERTICES || count > MAX_HULL_VERTICES {
+                fail(inout st, ST_INVALID_SHAPE, i, SHAPE_HULL_COUNT);
+                return m;
+            }
+            for k in 0..(count *% 3) {
+                if !is_finite(gf(in sf, at +% k)) {
+                    fail(inout st, ST_INVALID_SHAPE, i, SHAPE_HULL_FINITE);
+                    return m;
+                }
+            }
+        }
+        let nplane = add_shape(inout m.g, in sf, kind, at, count);
+        if kind == KIND_HULL && nplane < MIN_HULL_PLANES {
+            fail(inout st, ST_INVALID_SHAPE, i, SHAPE_HULL_FLAT);
+            return m;
+        }
+    }
+    let body_off = gw(in su, SU_BODY_FLOATS);
+    let shape_at = SU_HEADER +% (n_shapes *% SHAPE_RECORD);
+    for i in 0..n_bodies {
+        let shape = gw(in su, shape_at +% i);
+        if shape >= n_shapes {
+            fail(inout st, ST_INVALID_BODY, i, BODY_UNKNOWN_SHAPE);
+            return m;
+        }
+        let at = body_off +% (i *% BODY_WORDS);
+        let im = gf(in sf, at +% BODY_INV_MASS);
+        let i0 = gf(in sf, at +% BODY_INV_INERTIA);
+        let i1 = gf(in sf, at +% BODY_INV_INERTIA +% 1);
+        let i2 = gf(in sf, at +% BODY_INV_INERTIA +% 2);
+        let fields_ok = fin3(in sf, at +% BODY_POS)
+            && is_finite(gf(in sf, at +% BODY_ORIENTATION))
+            && is_finite(gf(in sf, at +% BODY_ORIENTATION +% 1))
+            && is_finite(gf(in sf, at +% BODY_ORIENTATION +% 2))
+            && is_finite(gf(in sf, at +% BODY_ORIENTATION +% 3))
+            && fin3(in sf, at +% BODY_VEL)
+            && fin3(in sf, at +% BODY_ANG_VEL)
+            && coef(im)
+            && coef(i0)
+            && coef(i1)
+            && coef(i2);
+        if !fields_ok {
+            fail(inout st, ST_INVALID_BODY, i, BODY_FIELDS);
+            return m;
+        }
+        let o0 = gf(in sf, at +% BODY_ORIENTATION);
+        let o1 = gf(in sf, at +% BODY_ORIENTATION +% 1);
+        let o2 = gf(in sf, at +% BODY_ORIENTATION +% 2);
+        let o3 = gf(in sf, at +% BODY_ORIENTATION +% 3);
+        let n2 = o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+        if abs64(n2 - 1.0) > UNIT_QUAT_TOL {
+            fail(inout st, ST_INVALID_BODY, i, BODY_QUATERNION);
+            return m;
+        }
+        m.body_shape.push(shape);
+        m.inv_mass.push(im);
+        m.inv_inertia.push(i0);
+        m.inv_inertia.push(i1);
+        m.inv_inertia.push(i2);
+    }
+    m
+}
+
+pub fn shape_of(in m: Model, i: u64) -> u64 {
+    gw(in m.body_shape.as_slice(), i)
+}
+
+pub fn dynamic(in m: Model, i: u64) -> bool {
+    gf(in m.inv_mass.as_slice(), i) > 0.0
+}
+
+// ----- bodies and contact features -------------------------------------------------------
+
+pub copy struct Body {
+    pub x: [D; 3],
+    pub q: [D; 4],
+    pub vel: [D; 3],
+    pub w: [D; 3],
+}
+
+pub copy struct B64 {
+    pub x: [f64; 3],
+    pub q: [f64; 4],
+}
+
+pub fn zero_body() -> Body {
+    Body {
+        x: vc([0.0, 0.0, 0.0]),
+        q: [dc(0.0), dc(0.0), dc(0.0), dc(1.0)],
+        vel: vc([0.0, 0.0, 0.0]),
+        w: vc([0.0, 0.0, 0.0]),
+    }
+}
+
+pub fn bget(in b: Slice[Body], i: u64) -> Body {
+    match b.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => zero_body(),
+    }
+}
+
+pub fn bput(inout b: Slice[Body], i: u64, x: Body) {
+    b.try_set(i, x);
+}
+
+pub fn val(b: Body) -> B64 {
+    B64 { x: vv(b.x), q: [b.q[0].v, b.q[1].v, b.q[2].v, b.q[3].v] }
+}
+
+pub fn b64_get(in s: Slice[B64], i: u64) -> B64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => B64 { x: [0.0, 0.0, 0.0], q: [0.0, 0.0, 0.0, 1.0] },
+    }
+}
+
+pub copy struct Feat {
+    pub kind: u64,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+    pub sign: f64,
+    pub local: [D; 3],
+}
+
+pub fn feat(kind: u64, a: u64, b: u64, c: u64, d: u64, sign: f64, local: [D; 3]) -> Feat {
+    Feat { kind, a, b, c, d, sign, local }
+}
+
+pub fn zero3d() -> [D; 3] {
+    vc([0.0, 0.0, 0.0])
+}
+
+pub fn fget(in s: Slice[Feat], i: u64) -> Feat {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => feat(FEAT_GROUND, 0, 0, 0, 0, 0.0, zero3d()),
+    }
+}
+
+pub fn dget(in s: Slice[D], i: u64) -> D {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => dc(0.0),
+    }
+}
+
+pub copy struct WP {
+    pub w: [D; 3],
+    pub r: [D; 3],
+}
+
+pub fn wpd(in m: Model, b: Body, shape: u64, p: u64) -> WP {
+    let r = rotate(b.q, vc(point(in m.g, shape, p)));
+    WP { w: vadd(b.x, r), r }
+}
+
+pub fn wp64(in m: Model, b: B64, shape: u64, p: u64) -> [f64; 3] {
+    add64(b.x, rot64(b.q, point(in m.g, shape, p)))
+}
+
+pub copy struct Pair {
+    pub a: [D; 3],
+    pub b: [D; 3],
+}
+
+// Closest points of segments `p0 + s (p1 - p0)` and `q0 + t (q1 - q0)`
+// (Ericson, Real-Time Collision Detection, 5.1.9), with the parameter clamps
+// as value branches.
+pub fn closest_segments(p0: [D; 3], p1: [D; 3], q0: [D; 3], q1: [D; 3]) -> Pair {
+    let d1 = vsub(p1, p0);
+    let d2 = vsub(q1, q0);
+    let r = vsub(p0, q0);
+    let a = vdot(d1, d1);
+    let e = vdot(d2, d2);
+    let f = vdot(d2, r);
+    if a.v <= SEGMENT_EPS && e.v <= SEGMENT_EPS {
+        return Pair { a: p0, b: q0 };
+    }
+    let mut s = dc(0.0);
+    let mut t = dc(0.0);
+    if a.v <= SEGMENT_EPS {
+        s = dc(0.0);
+        t = clamp01(ddiv(f, e));
+    } else {
+        let c = vdot(d1, r);
+        if e.v <= SEGMENT_EPS {
+            t = dc(0.0);
+            s = clamp01(ddiv(dneg(c), a));
+        } else {
+            let b = vdot(d1, d2);
+            let denom = dsub(dmul(a, e), dmul(b, b));
+            let s0 = if denom.v > SEGMENT_EPS * a.v * e.v {
+                clamp01(ddiv(dsub(dmul(b, f), dmul(c, e)), denom))
+            } else {
+                dc(0.0)
+            };
+            let t0 = ddiv(dadd(dmul(b, s0), f), e);
+            if t0.v < 0.0 {
+                t = dc(0.0);
+                s = clamp01(ddiv(dneg(c), a));
+            } else if t0.v > 1.0 {
+                t = dc(1.0);
+                s = clamp01(ddiv(dsub(b, c), a));
+            } else {
+                t = t0;
+                s = s0;
+            }
+        }
+    }
+    Pair { a: vadd(p0, vscale(d1, s)), b: vadd(q0, vscale(d2, t)) }
+}
+
+pub copy struct P3 {
+    pub p: [D; 3],
+}
+
+pub fn p3get(in s: Slice[P3], i: u64) -> [D; 3] {
+    match s.try_get(i) {
+        Option::Some(x) => x.p,
+        Option::None => zero3d(),
+    }
+}
+
+// Sutherland-Hodgman: keep the part of polygon `poly` with `m . x <= e`. The
+// plane is fixed geometry of the reference body (constants); the polygon's
+// points carry derivatives, and the inside tests branch on values.
+pub fn clip(in poly: Slice[P3], mm: [f64; 3], e: f64) -> ChunkSeq[P3] {
+    let k = poly.len();
+    let mut r#out: ChunkSeq[P3] = ChunkSeq::with_capacity[P3](k +% 1);
+    let mc = vc(mm);
+    let ec = dc(e);
+    for i in 0..k {
+        let p = p3get(in poly, i);
+        let q = p3get(in poly, rem64(i +% 1, k));
+        let sp = dsub(vdot(mc, p), ec);
+        let sq = dsub(vdot(mc, q), ec);
+        if sp.v <= 0.0 {
+            r#out.push(P3 { p });
+        }
+        // A two-point polygon (a capsule's segment) has one edge.
+        if (sp.v <= 0.0) != (sq.v <= 0.0) && (k > 2 || (k == 2 && i == 0)) {
+            let t = ddiv(sp, dsub(sp, sq));
+            r#out.push(P3 { p: vadd(p, vscale(vsub(q, p), t)) });
+        }
+    }
+    r#out
+}
+
+pub fn push_feat(inout r#out: ChunkSeq[Feat], f: Feat) -> bool {
+    if r#out.len() == MAX_CONTACTS {
+        return true;
+    }
+    r#out.push(f);
+    false
+}
+
+// The tick's contact features for the pair `i < j`; true when the tick has
+// too many contacts.
+pub fn detect_pair(
+    in m: Model,
+    in bodies: Slice[Body],
+    in b64: Slice[B64],
+    i: u64,
+    j: u64,
+    inout r#out: ChunkSeq[Feat],
+) -> bool {
+    let margin = m.sc.margin;
+    let si = shape_of(in m, i);
+    let sj = shape_of(in m, j);
+    let round_i = is_round(in m.g, si);
+    let round_j = is_round(in m.g, sj);
+    if round_i && round_j {
+        let pi = b64_get(in b64, i);
+        let pj = b64_get(in b64, j);
+        let a0 = wp64(in m, pi, si, 0);
+        let a1 = wp64(in m, pi, si, dec(npoints(in m.g, si)));
+        let b0 = wp64(in m, pj, sj, 0);
+        let b1 = wp64(in m, pj, sj, dec(npoints(in m.g, sj)));
+        let cp = closest_segments(vc(a0), vc(a1), vc(b0), vc(b1));
+        let ca = vv(cp.a);
+        let cb = vv(cp.b);
+        let d = sqrt(dot64(sub64(ca, cb), sub64(ca, cb)));
+        if d - radius_of(in m.g, si) - radius_of(in m.g, sj) < margin {
+            return push_feat(inout r#out, feat(FEAT_SEGMENTS, i, j, 0, 0, 0.0, zero3d()));
+        }
+        return false;
+    }
+    // Face-only SAT: the face (of either polytope) with the largest
+    // separation against the other's support. The second body's face is the
+    // reference only if it separates clearly more (a tolerance of a tenth of
+    // the margin), so parallel resting faces, which tie, do not switch
+    // reference between ticks.
+    let mut have0 = false;
+    let mut have1 = false;
+    let mut best_s0 = 0.0;
+    let mut best_s1 = 0.0;
+    let mut best_rf0: u64 = 0;
+    let mut best_rf1: u64 = 0;
+    let mut best_f0: u64 = 0;
+    let mut best_f1: u64 = 0;
+    for side in 0..2 {
+        let rf = if side == 0 { i } else { j };
+        let inc = if side == 0 { j } else { i };
+        let sr = shape_of(in m, rf);
+        let s2 = shape_of(in m, inc);
+        let br = b64_get(in b64, rf);
+        let bi = b64_get(in b64, inc);
+        for f in 0..nplanes(in m.g, sr) {
+            let nl = plane_n(in m.g, sr, f);
+            let d = plane_d(in m.g, sr, f);
+            let nw = rot64(br.q, nl);
+            let off = dot64(nw, br.x) + d;
+            let mut lowest = inf();
+            for p in 0..npoints(in m.g, s2) {
+                let w = wp64(in m, bi, s2, p);
+                lowest = fmin(lowest, dot64(nw, w) - off - radius_of(in m.g, s2));
+            }
+            if side == 0 {
+                if !have0 || lowest > best_s0 {
+                    have0 = true;
+                    best_s0 = lowest;
+                    best_rf0 = rf;
+                    best_f0 = f;
+                }
+            } else if !have1 || lowest > best_s1 {
+                have1 = true;
+                best_s1 = lowest;
+                best_rf1 = rf;
+                best_f1 = f;
+            }
+        }
+    }
+    let mut chosen: u64 = 2;
+    if have0 && have1 {
+        chosen = if best_s1 > best_s0 + SAT_MARGIN_BIAS * margin + SAT_ABS_BIAS {
+            1
+        } else {
+            0
+        };
+    } else if have0 {
+        chosen = 0;
+    } else if have1 {
+        chosen = 1;
+    }
+    if chosen == 2 {
+        return false;
+    }
+    let sep = if chosen == 0 { best_s0 } else { best_s1 };
+    let rf = if chosen == 0 { best_rf0 } else { best_rf1 };
+    let face = if chosen == 0 { best_f0 } else { best_f1 };
+    // Edge-pair axes between two polytopes.
+    if !round_i && !round_j {
+        let pi = b64_get(in b64, i);
+        let pj = b64_get(in b64, j);
+        let mut have_e = false;
+        let mut be_es = 0.0;
+        let mut be_ka: u64 = 0;
+        let mut be_kb: u64 = 0;
+        let mut be_sign = 1.0;
+        let mut be_gap = 0.0;
+        for ka in 0..nedges(in m.g, si) {
+            let p = edge_end(in m.g, si, ka, 0);
+            let q = edge_end(in m.g, si, ka, 1);
+            let ea = rot64(pi.q, sub64(q, p));
+            for kb in 0..nedges(in m.g, sj) {
+                let r = edge_end(in m.g, sj, kb, 0);
+                let t = edge_end(in m.g, sj, kb, 1);
+                let eb = rot64(pj.q, sub64(t, r));
+                let axis = cross64(ea, eb);
+                let len = sqrt(dot64(axis, axis));
+                let scale = sqrt(dot64(ea, ea)) * sqrt(dot64(eb, eb));
+                if len > EDGE_PARALLEL_TOL * scale {
+                    let mut n = [axis[0] / len, axis[1] / len, axis[2] / len];
+                    let mut sign = 1.0;
+                    if dot64(n, sub64(pi.x, pj.x)) < 0.0 {
+                        n = [-n[0], -n[1], -n[2]];
+                        sign = -1.0;
+                    }
+                    let mut lo_i = inf();
+                    for k in 0..npoints(in m.g, si) {
+                        lo_i = fmin(lo_i, dot64(n, wp64(in m, pi, si, k)));
+                    }
+                    let mut hi_j = -inf();
+                    for k in 0..npoints(in m.g, sj) {
+                        hi_j = fmax(hi_j, dot64(n, wp64(in m, pj, sj, k)));
+                    }
+                    let es = lo_i - hi_j;
+                    // Parallel edges share an axis and so its separation:
+                    // the contact is the pair on the support planes (both
+                    // ends of `a`'s edge at `lo_i`, of `b`'s at `hi_j`); of
+                    // several such pairs (a supporting face), the nearest.
+                    let a0 = add64(pi.x, rot64(pi.q, p));
+                    let a1 = add64(pi.x, rot64(pi.q, q));
+                    let b0 = add64(pj.x, rot64(pj.q, r));
+                    let b1 = add64(pj.x, rot64(pj.q, t));
+                    let tol = SAT_REL_TOL * (1.0 + abs64(lo_i) + abs64(hi_j));
+                    let off_plane = dot64(n, a0) - lo_i > tol
+                        || dot64(n, a1) - lo_i > tol
+                        || hi_j - dot64(n, b0) > tol
+                        || hi_j - dot64(n, b1) > tol;
+                    if !off_plane {
+                        let cp = closest_segments(vc(a0), vc(a1), vc(b0), vc(b1));
+                        let ca = vv(cp.a);
+                        let cb = vv(cp.b);
+                        let gap = dot64(sub64(ca, cb), sub64(ca, cb));
+                        let tie = SAT_REL_TOL * (1.0 + abs64(es));
+                        if !have_e || es > be_es + tie || (es > be_es - tie && gap < be_gap) {
+                            have_e = true;
+                            be_es = es;
+                            be_ka = ka;
+                            be_kb = kb;
+                            be_sign = sign;
+                            be_gap = gap;
+                        }
+                    }
+                }
+            }
+        }
+        if have_e && be_es > sep + SAT_MARGIN_BIAS * margin + SAT_ABS_BIAS {
+            if be_es < margin {
+                return push_feat(
+                    inout r#out,
+                    feat(FEAT_EDGE_PAIR, i, be_ka, j, be_kb, be_sign, zero3d()),
+                );
+            }
+            return false;
+        }
+    }
+    if sep >= margin {
+        return false;
+    }
+    let inc = if rf == i { j } else { i };
+    let sr = shape_of(in m, rf);
+    let s2 = shape_of(in m, inc);
+    let bi = b64_get(in b64, inc);
+    let nl = plane_n(in m.g, sr, face);
+    let d = plane_d(in m.g, sr, face);
+    let nw = rot64(b64_get(in b64, rf).q, nl);
+    let r_inc = radius_of(in m.g, s2);
+    // The incident core polygon in the reference frame: the incident body's
+    // face most opposed to the normal, or its core points (a capsule's
+    // segment, a sphere's centre). Computed on the scalar type, so the
+    // clipped points carry derivatives with respect to the poses at the tick
+    // start.
+    let bri = bget(in bodies, rf);
+    let bii = bget(in bodies, inc);
+    let mut poly: ChunkSeq[P3] = ChunkSeq::new[P3]();
+    if is_round(in m.g, s2) {
+        for k in 0..npoints(in m.g, s2) {
+            let w = vadd(bii.x, rotate(bii.q, vc(point(in m.g, s2, k))));
+            poly.push(P3 { p: rotate(conj(bri.q), vsub(w, bri.x)) });
+        }
+    } else {
+        let mut pick: u64 = 0;
+        let mut low = inf();
+        for k in 0..nplanes(in m.g, s2) {
+            let dw = dot64(rot64(bi.q, plane_n(in m.g, s2, k)), nw);
+            if dw < low {
+                pick = k;
+                low = dw;
+            }
+        }
+        for k in 0..face_count(in m.g, s2, pick) {
+            let w = vadd(bii.x, rotate(bii.q, vc(face_point(in m.g, s2, pick, k))));
+            poly.push(P3 { p: rotate(conj(bri.q), vsub(w, bri.x)) });
+        }
+    }
+    // Clip against the reference face's side planes.
+    let k = face_count(in m.g, sr, face);
+    let mut centre = [0.0, 0.0, 0.0];
+    for e in 0..k {
+        centre = add64(centre, face_point(in m.g, sr, face, e));
+    }
+    let kf = nearest_f64(k);
+    centre = [centre[0] / kf, centre[1] / kf, centre[2] / kf];
+    let mut clipped = poly;
+    for e in 0..k {
+        let p = face_point(in m.g, sr, face, e);
+        let q = face_point(in m.g, sr, face, rem64(e +% 1, k));
+        let mut mm = cross64(sub64(q, p), nl);
+        let len = sqrt(dot64(mm, mm));
+        if len > 0.0 {
+            mm = [mm[0] / len, mm[1] / len, mm[2] / len];
+            if dot64(mm, sub64(p, centre)) < 0.0 {
+                mm = [-mm[0], -mm[1], -mm[2]];
+            }
+            if clipped.len() != 0 {
+                clipped = clip(in clipped.as_slice(), mm, dot64(mm, p));
+            }
+        }
+    }
+    let mut found = false;
+    for c in 0..clipped.len() {
+        let cp = p3get(in clipped.as_slice(), c);
+        let s = dot64(nl, vv(cp)) - d - r_inc;
+        if s < margin {
+            // Back to the incident body's frame.
+            let w = vadd(bri.x, rotate(bri.q, cp));
+            let local = rotate(conj(bii.q), vsub(w, bii.x));
+            found = true;
+            if push_feat(inout r#out, feat(FEAT_FACE, rf, face, inc, 0, 0.0, local)) {
+                return true;
+            }
+        }
+    }
+    // A rounded body whose core is outside every face's prism touches an
+    // edge or a corner: take the nearest edge.
+    if !found && (round_i || round_j) {
+        let rd = if round_i { i } else { j };
+        let po = if round_i { j } else { i };
+        let sr2 = shape_of(in m, rd);
+        let sp = shape_of(in m, po);
+        let br = b64_get(in b64, rd);
+        let bp = b64_get(in b64, po);
+        let c0 = wp64(in m, br, sr2, 0);
+        let c1 = wp64(in m, br, sr2, dec(npoints(in m.g, sr2)));
+        let mut have_b = false;
+        let mut best_dd = 0.0;
+        let mut best_k: u64 = 0;
+        for e in 0..nedges(in m.g, sp) {
+            let e0 = add64(bp.x, rot64(bp.q, edge_end(in m.g, sp, e, 0)));
+            let e1 = add64(bp.x, rot64(bp.q, edge_end(in m.g, sp, e, 1)));
+            let cq = closest_segments(vc(c0), vc(c1), vc(e0), vc(e1));
+            let pc = vv(cq.a);
+            let pe = vv(cq.b);
+            let dd = dot64(sub64(pc, pe), sub64(pc, pe));
+            if !have_b || dd < best_dd {
+                have_b = true;
+                best_dd = dd;
+                best_k = e;
+            }
+        }
+        if have_b && sqrt(best_dd) - radius_of(in m.g, sr2) < margin {
+            return push_feat(inout r#out, feat(FEAT_EDGE, rd, po, best_k, 0, 0.0, zero3d()));
+        }
+    }
+    false
+}
+
+// The tick's contact features from the current values; true when the tick
+// has too many contacts.
+pub fn detect(in m: Model, in bodies: Slice[Body], inout r#out: ChunkSeq[Feat]) -> bool {
+    r#out.truncate(0);
+    let n = bodies.len();
+    let mut b64: ChunkSeq[B64] = ChunkSeq::with_capacity[B64](n);
+    for i in 0..n {
+        b64.push(val(bget(in bodies, i)));
+    }
+    for i in 0..n {
+        if dynamic(in m, i) && m.sc.has_ground {
+            let s = shape_of(in m, i);
+            let bi = b64_get(in b64.as_slice(), i);
+            for p in 0..npoints(in m.g, s) {
+                let w = wp64(in m, bi, s, p);
+                if w[1] - radius_of(in m.g, s) - m.sc.ground < m.sc.margin {
+                    if push_feat(inout r#out, feat(FEAT_GROUND, i, p, 0, 0, 0.0, zero3d())) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        for j in (i +% 1)..n {
+            if dynamic(in m, i) || dynamic(in m, j) {
+                if detect_pair(in m, in bodies, in b64.as_slice(), i, j, inout r#out) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// ----- evaluation and projection --------------------------------------------------------------
+
+pub copy struct Eval {
+    pub c: D,
+    pub n: [D; 3],
+    pub arm_a: [D; 3],
+    pub arm_b: [D; 3],
+    pub a: u64,
+    pub b: u64,
+}
+
+pub fn up3() -> [D; 3] {
+    vc([0.0, 1.0, 0.0])
+}
+
+// `(C, n, arm_a, arm_b, a, b)` of a feature now: positive `C` is penetration,
+// `n` points from `b` to `a`, `b == NO_BODY` for the ground.
+pub fn evaluate(in m: Model, f: Feat, in bodies: Slice[Body]) -> Eval {
+    if f.kind == FEAT_GROUND {
+        let s = shape_of(in m, f.a);
+        let rad = radius_of(in m.g, s);
+        let wp = wpd(in m, bget(in bodies, f.a), s, f.b);
+        let c = dsub(dc(if m.sc.has_ground { m.sc.ground } else { 0.0 }), dsub(wp.w[1], dc(rad)));
+        let n = up3();
+        let arm = vsub(wp.r, vscale(n, dc(rad)));
+        return Eval { c, n, arm_a: arm, arm_b: zero3d(), a: f.a, b: NO_BODY };
+    }
+    if f.kind == FEAT_FACE {
+        let rf = f.a;
+        let face = f.b;
+        let inc = f.c;
+        let sr = shape_of(in m, rf);
+        let si = shape_of(in m, inc);
+        let nl = plane_n(in m.g, sr, face);
+        let d = plane_d(in m.g, sr, face);
+        let br = bget(in bodies, rf);
+        let bc = bget(in bodies, inc);
+        let n = rotate(br.q, vc(nl));
+        let r = rotate(bc.q, f.local);
+        let w = vadd(bc.x, r);
+        let rad = dc(radius_of(in m.g, si));
+        let c = dsub(rad, dsub(vdot(n, vsub(w, br.x)), dc(d)));
+        // Contact point on the incident surface and its arm on the
+        // reference body.
+        let surf = vsub(w, vscale(n, rad));
+        let arm_inc = vsub(r, vscale(n, rad));
+        let arm_ref = vsub(surf, br.x);
+        return Eval { c, n, arm_a: arm_inc, arm_b: arm_ref, a: inc, b: rf };
+    }
+    if f.kind == FEAT_SEGMENTS {
+        let a = f.a;
+        let b = f.b;
+        let sa = shape_of(in m, a);
+        let sb = shape_of(in m, b);
+        let ba = bget(in bodies, a);
+        let bb = bget(in bodies, b);
+        let a0 = wpd(in m, ba, sa, 0).w;
+        let a1 = wpd(in m, ba, sa, dec(npoints(in m.g, sa))).w;
+        let b0 = wpd(in m, bb, sb, 0).w;
+        let b1 = wpd(in m, bb, sb, dec(npoints(in m.g, sb))).w;
+        let cp = closest_segments(a0, a1, b0, b1);
+        let d = vsub(cp.a, cp.b);
+        let len = dsqrt(vdot(d, d));
+        let ra = dc(radius_of(in m.g, sa));
+        let rb = dc(radius_of(in m.g, sb));
+        let c = dsub(dadd(ra, rb), len);
+        let n = if len.v > 0.0 {
+            vscale(d, ddiv(dc(1.0), len))
+        } else {
+            up3()
+        };
+        let arm_a = vsub(vsub(cp.a, vscale(n, ra)), ba.x);
+        let arm_b = vsub(vadd(cp.b, vscale(n, rb)), bb.x);
+        return Eval { c, n, arm_a, arm_b, a, b };
+    }
+    if f.kind == FEAT_EDGE {
+        let rd = f.a;
+        let po = f.b;
+        let sr = shape_of(in m, rd);
+        let sp = shape_of(in m, po);
+        let br = bget(in bodies, rd);
+        let bp = bget(in bodies, po);
+        let c0 = wpd(in m, br, sr, 0).w;
+        let c1 = wpd(in m, br, sr, dec(npoints(in m.g, sr))).w;
+        let p = edge_end(in m.g, sp, f.c, 0);
+        let q = edge_end(in m.g, sp, f.c, 1);
+        let e0 = vadd(bp.x, rotate(bp.q, vc(p)));
+        let e1 = vadd(bp.x, rotate(bp.q, vc(q)));
+        let cp = closest_segments(c0, c1, e0, e1);
+        let d = vsub(cp.a, cp.b);
+        let len = dsqrt(vdot(d, d));
+        let rad = dc(radius_of(in m.g, sr));
+        let c = dsub(rad, len);
+        let n = if len.v > 0.0 {
+            vscale(d, ddiv(dc(1.0), len))
+        } else {
+            up3()
+        };
+        let arm_round = vsub(vsub(cp.a, vscale(n, rad)), br.x);
+        let arm_poly = vsub(cp.b, bp.x);
+        return Eval { c, n, arm_a: arm_round, arm_b: arm_poly, a: rd, b: po };
+    }
+    // FEAT_EDGE_PAIR
+    let a = f.a;
+    let b = f.c;
+    let sa = shape_of(in m, a);
+    let sb = shape_of(in m, b);
+    let ba = bget(in bodies, a);
+    let bb = bget(in bodies, b);
+    let p = edge_end(in m.g, sa, f.b, 0);
+    let q = edge_end(in m.g, sa, f.b, 1);
+    let r = edge_end(in m.g, sb, f.d, 0);
+    let t = edge_end(in m.g, sb, f.d, 1);
+    let a0 = vadd(ba.x, rotate(ba.q, vc(p)));
+    let a1 = vadd(ba.x, rotate(ba.q, vc(q)));
+    let b0 = vadd(bb.x, rotate(bb.q, vc(r)));
+    let b1 = vadd(bb.x, rotate(bb.q, vc(t)));
+    let axis = vcross(vsub(a1, a0), vsub(b1, b0));
+    let len = dsqrt(vdot(axis, axis));
+    let n = vscale(axis, ddiv(dc(f.sign), len));
+    let cp = closest_segments(a0, a1, b0, b1);
+    let c = dneg(vdot(n, vsub(cp.a, cp.b)));
+    Eval { c, n, arm_a: vsub(cp.a, ba.x), arm_b: vsub(cp.b, bb.x), a, b }
+}
+
+pub fn inv_inertia_world(in m: Model, i: u64, b: Body, x: [D; 3]) -> [D; 3] {
+    let l = rotate(conj(b.q), x);
+    let ii = get3(in m.inv_inertia.as_slice(), i *% 3);
+    let l2 = [dmul(l[0], dc(ii[0])), dmul(l[1], dc(ii[1])), dmul(l[2], dc(ii[2]))];
+    rotate(b.q, l2)
+}
+
+pub fn weight(in m: Model, i: u64, b: Body, arm: [D; 3], n: [D; 3]) -> D {
+    if !dynamic(in m, i) {
+        return dc(0.0);
+    }
+    let rn = vcross(arm, n);
+    dadd(dc(gf(in m.inv_mass.as_slice(), i)), vdot(rn, inv_inertia_world(in m, i, b, rn)))
+}
+
+pub fn push_body(in m: Model, i: u64, b0: Body, arm: [D; 3], p: [D; 3]) -> Body {
+    if !dynamic(in m, i) {
+        return b0;
+    }
+    let mut b = b0;
+    b.x = vadd(b.x, vscale(p, dc(gf(in m.inv_mass.as_slice(), i))));
+    let dq = inv_inertia_world(in m, i, b, vcross(arm, p));
+    let rot = qmul([dq[0], dq[1], dq[2], dc(0.0)], b.q);
+    let half = dc(HALF);
+    b.q = [
+        dadd(b.q[0], dmul(half, rot[0])),
+        dadd(b.q[1], dmul(half, rot[1])),
+        dadd(b.q[2], dmul(half, rot[2])),
+        dadd(b.q[3], dmul(half, rot[3])),
+    ];
+    b
+}
+
+pub fn apply_impulse(in m: Model, i: u64, b0: Body, arm: [D; 3], p: [D; 3]) -> Body {
+    if !dynamic(in m, i) {
+        return b0;
+    }
+    let mut b = b0;
+    b.vel = vadd(b.vel, vscale(p, dc(gf(in m.inv_mass.as_slice(), i))));
+    b.w = vadd(b.w, inv_inertia_world(in m, i, b, vcross(arm, p)));
+    b
+}
+
+pub fn point_velocity(in m: Model, in vel: Slice[Body], i: u64, arm: [D; 3]) -> [D; 3] {
+    if dynamic(in m, i) {
+        let b = bget(in vel, i);
+        vadd(b.vel, vcross(b.w, arm))
+    } else {
+        zero3d()
+    }
+}
+
+// Relative velocity (`a` minus `b`) of the material points at the arms, from
+// the velocities in `vel`.
+pub fn relative_velocity(in m: Model, in vel: Slice[Body], e: Eval) -> [D; 3] {
+    let mut rel = point_velocity(in m, in vel, e.a, e.arm_a);
+    if e.b != NO_BODY {
+        rel = vsub(rel, point_velocity(in m, in vel, e.b, e.arm_b));
+    }
+    rel
+}
+
+pub fn weight_pair(in m: Model, in bodies: Slice[Body], e: Eval, dir: [D; 3]) -> D {
+    let mut w = weight(in m, e.a, bget(in bodies, e.a), e.arm_a, dir);
+    if e.b != NO_BODY {
+        w = dadd(w, weight(in m, e.b, bget(in bodies, e.b), e.arm_b, dir));
+    }
+    w
+}
+
+pub fn push_pair(in m: Model, inout bodies: Slice[Body], e: Eval, p: [D; 3]) {
+    let ba = push_body(in m, e.a, bget(in bodies, e.a), e.arm_a, p);
+    bput(inout bodies, e.a, ba);
+    if e.b != NO_BODY {
+        let bb = push_body(in m, e.b, bget(in bodies, e.b), e.arm_b, vscale(p, dc(-1.0)));
+        bput(inout bodies, e.b, bb);
+    }
+}
+
+pub fn impulse_pair(in m: Model, inout bodies: Slice[Body], e: Eval, p: [D; 3]) {
+    let ba = apply_impulse(in m, e.a, bget(in bodies, e.a), e.arm_a, p);
+    bput(inout bodies, e.a, ba);
+    if e.b != NO_BODY {
+        let bb = apply_impulse(in m, e.b, bget(in bodies, e.b), e.arm_b, vscale(p, dc(-1.0)));
+        bput(inout bodies, e.b, bb);
+    }
+}
+
+// Motion this substep of the material point now at the contact.
+pub fn moved(
+    in m: Model,
+    in bodies: Slice[Body],
+    in prev: Slice[Body],
+    i: u64,
+    arm: [D; 3],
+) -> [D; 3] {
+    if !dynamic(in m, i) {
+        return zero3d();
+    }
+    let bi = bget(in bodies, i);
+    let pi = bget(in prev, i);
+    let local = rotate(conj(bi.q), arm);
+    let then = vadd(pi.x, rotate(pi.q, local));
+    vsub(vadd(bi.x, arm), then)
+}
+
+// Positional static friction after a normal projection of `dl`.
+pub fn static_friction(
+    in m: Model,
+    f: Feat,
+    inout bodies: Slice[Body],
+    in prev: Slice[Body],
+    dl: D,
+) {
+    let e = evaluate(in m, f, in bodies);
+    let mut dp = moved(in m, in bodies, in prev, e.a, e.arm_a);
+    if e.b != NO_BODY {
+        dp = vsub(dp, moved(in m, in bodies, in prev, e.b, e.arm_b));
+    }
+    let tan = vsub(dp, vscale(e.n, vdot(dp, e.n)));
+    let lt = dsqrt(vdot(tan, tan));
+    if !(lt.v > TANGENT_MIN) {
+        return;
+    }
+    let t = vscale(tan, ddiv(dc(1.0), lt));
+    let wt = weight_pair(in m, in bodies, e, t);
+    if !(wt.v > 0.0) {
+        return;
+    }
+    let dlt = ddiv(lt, wt);
+    if !(dlt.v < m.sc.static_friction * dl.v) {
+        return;
+    }
+    push_pair(in m, inout bodies, e, vscale(t, dneg(dlt)));
+}
+
+// Restitution and dynamic friction of one contact after the velocity update.
+pub fn velocity_pass(
+    in m: Model,
+    f: Feat,
+    inout bodies: Slice[Body],
+    lam: D,
+    vn_prev: D,
+    h: D,
+    bounce_floor: f64,
+) {
+    let e = evaluate(in m, f, in bodies);
+    let w = weight_pair(in m, in bodies, e, e.n);
+    if w.v > 0.0 {
+        let rel = relative_velocity(in m, in bodies, e);
+        let vn = vdot(rel, e.n);
+        let rest = if abs64(vn_prev.v) <= bounce_floor {
+            0.0
+        } else {
+            m.sc.restitution
+        };
+        let bounce = dneg(dmul(dc(rest), vn_prev));
+        let want = if bounce.v > 0.0 { bounce } else { dc(0.0) };
+        let dvn = dsub(want, vn);
+        if dvn.v != 0.0 {
+            impulse_pair(in m, inout bodies, e, vscale(e.n, ddiv(dvn, w)));
+        }
+    }
+    if m.sc.dynamic_friction > 0.0 {
+        let rel = relative_velocity(in m, in bodies, e);
+        let vt = vsub(rel, vscale(e.n, vdot(rel, e.n)));
+        let lvt = dsqrt(vdot(vt, vt));
+        if !(lvt.v > TANGENT_MIN) {
+            return;
+        }
+        let t = vscale(vt, ddiv(dc(1.0), lvt));
+        let wt = weight_pair(in m, in bodies, e, t);
+        if !(wt.v > 0.0) {
+            return;
+        }
+        let stop = ddiv(lvt, wt);
+        let limit = ddiv(dmul(dc(m.sc.dynamic_friction), lam), h);
+        let j = if limit.v < stop.v { limit } else { stop };
+        impulse_pair(in m, inout bodies, e, vscale(t, dneg(j)));
+    }
+}
+
+pub fn activation_slot(kind: u64) -> u64 {
+    if kind == FEAT_GROUND {
+        ACT_GROUND
+    } else if kind == FEAT_FACE || kind == FEAT_EDGE {
+        ACT_FACE
+    } else if kind == FEAT_SEGMENTS {
+        ACT_SEGMENTS
+    } else {
+        ACT_EDGE_PAIR
+    }
+}
+
+pub fn all_finite(b: Body) -> bool {
+    is_finite(b.x[0].v)
+        && is_finite(b.x[1].v)
+        && is_finite(b.x[2].v)
+        && is_finite(b.vel[0].v)
+        && is_finite(b.vel[1].v)
+        && is_finite(b.vel[2].v)
+        && is_finite(b.w[0].v)
+        && is_finite(b.w[1].v)
+        && is_finite(b.w[2].v)
+}
+
+// Runs the scene's ticks on `bodies`; the status words get the activation
+// counts and, on a refusal, the code. Returns the code.
+pub fn run(in m: Model, inout bodies: ChunkSeq[Body], alpha: D, inout st: Slice[u64]) -> u64 {
+    let sc = m.sc;
+    let nb = bodies.len();
+    let subf = nearest_f64(sc.substeps);
+    let h = dc(sc.dt / subf);
+    let inv_h = dc(subf / sc.dt);
+    let alpha_t = dmul(dmul(alpha, inv_h), inv_h);
+    let g = vc([sc.gx, sc.gy, sc.gz]);
+    let mut feats: ChunkSeq[Feat] = ChunkSeq::new[Feat]();
+    for k in 0..4 {
+        pw(inout st, ST_ACT +% k, 0);
+    }
+    let mut prev: ChunkSeq[Body] = ChunkSeq::with_capacity[Body](nb);
+    for i in 0..nb {
+        prev.push(bget(in bodies.as_slice(), i));
+    }
+    let frictional = sc.static_friction > 0.0 || sc.dynamic_friction > 0.0 || sc.restitution > 0.0;
+    let g1 = abs64(sc.gx) + abs64(sc.gy) + abs64(sc.gz);
+    let bounce_floor = BOUNCE_FLOOR_FACTOR * g1 * (sc.dt / subf);
+    let mut lam: ChunkSeq[D] = ChunkSeq::new[D]();
+    let mut vn_prev: ChunkSeq[D] = ChunkSeq::new[D]();
+    let half_h = dmul(dc(HALF), h);
+    for _t in 0..sc.ticks {
+        if detect(in m, in bodies.as_slice(), inout feats) {
+            fail(inout st, ST_TOO_MANY_CONTACTS, 0, 0);
+            return ST_TOO_MANY_CONTACTS;
+        }
+        let nf = feats.len();
+        if frictional {
+            lam.truncate(0);
+            vn_prev.truncate(0);
+            for _k in 0..nf {
+                lam.push(dc(0.0));
+                vn_prev.push(dc(0.0));
+            }
+        }
+        for _s in 0..sc.substeps {
+            for i in 0..nb {
+                pbody(inout prev.as_slice_mut(), i, bget(in bodies.as_slice(), i));
+            }
+            for i in 0..nb {
+                if dynamic(in m, i) {
+                    let mut b = bget(in bodies.as_slice(), i);
+                    b.vel = vadd(b.vel, vscale(g, h));
+                    b.x = vadd(b.x, vscale(b.vel, h));
+                    let spin = qmul([b.w[0], b.w[1], b.w[2], dc(0.0)], b.q);
+                    b.q = normalize_q(
+                        [
+                            dadd(b.q[0], dmul(half_h, spin[0])),
+                            dadd(b.q[1], dmul(half_h, spin[1])),
+                            dadd(b.q[2], dmul(half_h, spin[2])),
+                            dadd(b.q[3], dmul(half_h, spin[3])),
+                        ]
+                    );
+                    bput(inout bodies.as_slice_mut(), i, b);
+                }
+            }
+            if frictional {
+                // Pre-substep normal velocities, at the arms after
+                // integration (as in RigidWorld).
+                for k in 0..nf {
+                    let e = evaluate(in m, fget(in feats.as_slice(), k), in bodies.as_slice());
+                    let rel = relative_velocity(in m, in prev.as_slice(), e);
+                    dput(inout vn_prev.as_slice_mut(), k, vdot(rel, e.n));
+                    dput(inout lam.as_slice_mut(), k, dc(0.0));
+                }
+            }
+            for k in 0..nf {
+                let f = fget(in feats.as_slice(), k);
+                let e = evaluate(in m, f, in bodies.as_slice());
+                if e.c.v > 0.0 {
+                    let w = weight_pair(in m, in bodies.as_slice(), e, e.n);
+                    let denom = dadd(w, alpha_t);
+                    if denom.v > 0.0 {
+                        let slot = ST_ACT +% activation_slot(f.kind);
+                        pw(inout st, slot, gw(in st, slot) +% 1);
+                        let dl = ddiv(e.c, denom);
+                        push_pair(in m, inout bodies.as_slice_mut(), e, vscale(e.n, dl));
+                        if frictional {
+                            dput(inout lam.as_slice_mut(), k, dl);
+                            if sc.static_friction > 0.0 {
+                                static_friction(
+                                    in m,
+                                    f,
+                                    inout bodies.as_slice_mut(),
+                                    in prev.as_slice(),
+                                    dl,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..nb {
+                if dynamic(in m, i) {
+                    let mut b = bget(in bodies.as_slice(), i);
+                    let pv = bget(in prev.as_slice(), i);
+                    b.q = normalize_q(b.q);
+                    b.vel = vscale(vsub(b.x, pv.x), inv_h);
+                    let dq = qmul(b.q, conj(pv.q));
+                    let s = if dq[3].v >= 0.0 { dc(TWO) } else { dc(-TWO) };
+                    b.w = vscale([dq[0], dq[1], dq[2]], dmul(s, inv_h));
+                    bput(inout bodies.as_slice_mut(), i, b);
+                }
+            }
+            if frictional {
+                for k in 0..nf {
+                    let l = dget(in lam.as_slice(), k);
+                    if l.v > 0.0 {
+                        velocity_pass(
+                            in m,
+                            fget(in feats.as_slice(), k),
+                            inout bodies.as_slice_mut(),
+                            l,
+                            dget(in vn_prev.as_slice(), k),
+                            h,
+                            bounce_floor,
+                        );
+                    }
+                }
+            }
+        }
+        for i in 0..nb {
+            if !all_finite(bget(in bodies.as_slice(), i)) {
+                fail(inout st, ST_NON_FINITE, 0, 0);
+                return ST_NON_FINITE;
+            }
+        }
+    }
+    ST_OK
+}
+
+pub fn pbody(inout s: Slice[Body], i: u64, b: Body) {
+    s.try_set(i, b);
+}
+
+pub fn dput(inout s: Slice[D], i: u64, x: D) {
+    s.try_set(i, x);
+}
+
+// ----- entry points ----------------------------------------------------------------------------
+
+pub fn load_body(in sf: Slice[f64], at: u64, seeded: bool, start: u64, index: u64) -> Body {
+    let mut comps: [f64; 13] = [0.0; 13];
+    for k in 0..13 {
+        let src = if k < 3 {
+            at +% BODY_POS +% k
+        } else if k < 7 {
+            at +% BODY_ORIENTATION +% (k -% 3)
+        } else if k < 10 {
+            at +% BODY_VEL +% (k -% 7)
+        } else {
+            at +% BODY_ANG_VEL +% (k -% 10)
+        };
+        comps[k] = gf(in sf, src);
+    }
+    let mut d: [D; 13] = [dc(0.0); 13];
+    for k in 0..13 {
+        let p = index *% PER_BODY +% k;
+        let slot = if seeded && p >= start && p < start +% TANGENTS {
+            p -% start
+        } else {
+            NO_SLOT
+        };
+        d[k] = dseed(comps[k], slot);
+    }
+    Body {
+        x: [d[0], d[1], d[2]],
+        q: [d[3], d[4], d[5], d[6]],
+        vel: [d[7], d[8], d[9]],
+        w: [d[10], d[11], d[12]],
+    }
+}
+
+pub fn comps_of(b: Body) -> [D; 13] {
+    [
+        b.x[0],
+        b.x[1],
+        b.x[2],
+        b.q[0],
+        b.q[1],
+        b.q[2],
+        b.q[3],
+        b.vel[0],
+        b.vel[1],
+        b.vel[2],
+        b.w[0],
+        b.w[1],
+        b.w[2],
+    ]
+}
+
+// Gradients of `loss = sum_i seeds[i] . final[i]` with respect to the initial
+// state of every body and the contact compliance: the gradient columns, then
+// the loss, in `out` (13 n + 2 numbers).
+pub fn gradients(
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    in seeds: Slice[f64],
+    inout r#out: Slice[f64],
+    inout st: Slice[u64],
+) -> u64 {
+    pw(inout st, ST_CODE, ST_OK);
+    let m = build(in sf, in su, inout st);
+    if gw(in st, ST_CODE) != ST_OK {
+        return gw(in st, ST_CODE);
+    }
+    let n = m.sc.n_bodies;
+    if seeds.len() != n *% PER_BODY {
+        fail(inout st, ST_SEED_LENGTH, 0, 0);
+        return ST_SEED_LENGTH;
+    }
+    let body_off = gw(in su, SU_BODY_FLOATS);
+    let params = n *% PER_BODY +% 1;
+    let mut loss = 0.0;
+    let mut start: u64 = 0;
+    for k in 0..params {
+        pf(inout r#out, k, 0.0);
+    }
+    loop {
+        if start >= params {
+            break;
+        }
+        let mut bodies: ChunkSeq[Body] = ChunkSeq::with_capacity[Body](n);
+        for i in 0..n {
+            bodies.push(load_body(in sf, body_off +% (i *% BODY_WORDS), true, start, i));
+        }
+        let aslot = if params -% 1 >= start && params -% 1 < start +% TANGENTS {
+            params -% 1 -% start
+        } else {
+            NO_SLOT
+        };
+        let alpha = dseed(m.sc.compliance, aslot);
+        let code = run(in m, inout bodies, alpha, inout st);
+        if code != ST_OK {
+            return code;
+        }
+        let mut total: [f64; 16] = [0.0; 16];
+        let mut value = 0.0;
+        for i in 0..n {
+            let comps = comps_of(bget(in bodies.as_slice(), i));
+            for k in 0..13 {
+                let s = gf(in seeds, i *% PER_BODY +% k);
+                value = value + comps[k].v * s;
+                for t in 0..16 {
+                    total[t] = total[t] + comps[k].d[t] * s;
+                }
+            }
+        }
+        loss = value;
+        for t in 0..16 {
+            if start +% t < params {
+                pf(inout r#out, start +% t, total[t]);
+            }
+        }
+        start = start +% TANGENTS;
+    }
+    pf(inout r#out, params, loss);
+    ST_OK
+}

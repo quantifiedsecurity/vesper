@@ -1,0 +1,155 @@
+// @vesper/chroma-wasm: the Chroma wasm guest, `vesper-chroma.wasm`
+// (manuscript §43.1 item 4). Built with
+//
+//   VESPER_WASM_LIBRARY=1 vesper build packages/vesper-chroma-wasm --target wasm32-wasip2 \
+//     --entry chroma_alloc,highlight,chroma_output_ptr,chroma_error -o vesper-chroma.wasm
+//
+// it is a core module with no imports and these exports, which it shares
+// with the module the Rust crate vesper-highlight built before (the host
+// protocol is unchanged):
+//
+// 1. `chroma_alloc(length)` returns the address of a `length`-byte input
+//    buffer that the module owns, valid until the next `chroma_alloc`.
+// 2. The host writes UTF-8 source there and calls `highlight(address, length)`,
+//    which runs Tier 0 token mode (`tier0_tokens`) and returns the number of
+//    16-byte `ChromaTokenSpanWire` records, or `u32::MAX` on error with the
+//    code in `chroma_error()`.
+// 3. The records are at `chroma_output_ptr()`, valid until the next
+//    `chroma_alloc`.
+//
+// The module keeps three words of state in its cells: the output address,
+// the last error code and the heap mark that `chroma_alloc` returns to, so
+// that the memory in use does not grow with the number of calls.
+use @vesper/highlight::{Refused, highlight_span_semantic_flags, tier0_tokens, wire_encode};
+use @vesper-std/wasm::{
+    wasm_memory_address,
+    wasm_memory_cell,
+    wasm_memory_copy,
+    wasm_memory_mark,
+    wasm_memory_reset,
+    wasm_memory_retain,
+    wasm_memory_set_cell,
+};
+
+// The state cells.
+const CELL_OUTPUT: u64 = 0;
+const CELL_ERROR: u64 = 1;
+const CELL_BASE: u64 = 2;
+
+// `chroma_error()` codes.
+const ERR_NONE: u32 = 0;
+const ERR_NULL: u32 = 1;
+const ERR_UTF8: u32 = 2;
+const ERR_TOO_LARGE: u32 = 3;
+const ERR_CST: u32 = 4;
+
+// The answer of `highlight` that says it failed.
+const FAILED: u32 = 4294967295;
+// `hover_sym_id` of a span with no hover row.
+const NO_HOVER: u32 = 4294967295;
+// The parser's default source budget (1 MiB), the most a source may be.
+const MAX_SOURCE_BYTES: u64 = 1048576;
+// A `ChromaTokenSpanWire` record.
+const RECORD_BYTES: u64 = 16;
+// `flags::LINEAR_UNDERLINE`, which Tier 0 never sets.
+const LINEAR_UNDERLINE: u16 = 1;
+// A Tier 0 word is `end | class << 32 | flags << 48`.
+const WORD_END_MASK: u64 = 4294967295;
+const WORD_CLASS_SHIFT: u32 = 32;
+const WORD_FLAGS_SHIFT: u32 = 48;
+
+fn fail(code: u32) -> u32 {
+    wasm_memory_set_cell(CELL_ERROR, widen_u64(code));
+    FAILED
+}
+
+// A `length`-byte input buffer; the heap goes back to its base first, so
+// the last exchange's buffers are gone.
+pub fn chroma_alloc(length: u32) -> u32 {
+    let base = wasm_memory_cell(CELL_BASE);
+    if base == 0 {
+        wasm_memory_set_cell(CELL_BASE, wasm_memory_mark());
+    } else {
+        wasm_memory_reset(base);
+    }
+    wasm_memory_set_cell(CELL_OUTPUT, 0);
+    let mut input = ChunkSeq::with_capacity[u8](widen_u64(length));
+    input.resize(widen_u64(length), 0);
+    let address = wasm_memory_address(input.as_slice());
+    address
+}
+
+pub fn highlight(address: u32, length: u32) -> u32 {
+    if address == 0 && length != 0 {
+        return fail(ERR_NULL);
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](widen_u64(length));
+    bytes.resize(widen_u64(length), 0);
+    wasm_memory_copy(address, wasm_memory_address(bytes.as_slice()), length);
+    let text = match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return fail(ERR_UTF8),
+    };
+    if widen_u64(length) > MAX_SOURCE_BYTES {
+        return fail(ERR_TOO_LARGE);
+    }
+    let classified = handle Fail[Refused] in {
+        Option::Some(tier0_tokens(in text.as_str()))
+    } with {
+        return words => words,
+        raise(_, _) => Option::None,
+    };
+    let words = match classified {
+        Option::Some(words) => words,
+        Option::None => return fail(ERR_TOO_LARGE),
+    };
+    let count = words.len();
+    let mut records = ChunkSeq::with_capacity[u8](count *% RECORD_BYTES);
+    records.resize(count *% RECORD_BYTES, 0);
+    let base = widen_u64(wasm_memory_address(records.as_slice()));
+    let mut scratch = ChunkSeq::with_capacity[u8](RECORD_BYTES);
+    scratch.resize(RECORD_BYTES, 0);
+    let mut cursor: u64 = 0;
+    for i in 0..count {
+        let word = words.try_get(i).unwrap_or(0);
+        let end = word & WORD_END_MASK;
+        // The words partition the source, in order.
+        if end < cursor {
+            return fail(ERR_CST);
+        }
+        let class = wrapping_u16(wrapping_shr_u64(word, WORD_CLASS_SHIFT));
+        let flags = wrapping_u16(wrapping_shr_u64(word, WORD_FLAGS_SHIFT));
+        let written = wire_encode(
+            wrapping_u32(cursor),
+            wrapping_u32(end -% cursor),
+            class,
+            highlight_span_semantic_flags(flags, false, LINEAR_UNDERLINE),
+            NO_HOVER,
+            inout scratch.as_slice_mut(),
+        );
+        if !written {
+            return fail(ERR_CST);
+        }
+        wasm_memory_copy(
+            wasm_memory_address(scratch.as_slice()),
+            wrapping_u32(base +% i *% RECORD_BYTES),
+            wrapping_u32(RECORD_BYTES),
+        );
+        cursor = end;
+    }
+    if cursor != widen_u64(length) {
+        return fail(ERR_CST);
+    }
+    wasm_memory_set_cell(CELL_OUTPUT, base);
+    wasm_memory_set_cell(CELL_ERROR, widen_u64(ERR_NONE));
+    wasm_memory_retain();
+    wrapping_u32(count)
+}
+
+pub fn chroma_output_ptr() -> u32 {
+    wrapping_u32(wasm_memory_cell(CELL_OUTPUT))
+}
+
+pub fn chroma_error() -> u32 {
+    wrapping_u32(wasm_memory_cell(CELL_ERROR))
+}

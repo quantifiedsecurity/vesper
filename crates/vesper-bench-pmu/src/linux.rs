@@ -43,8 +43,11 @@ pub(crate) const NO_GROUP: RawFd = -1;
 /// Layout of a `READ_FORMAT` read: the `nr`, `time_enabled` and
 /// `time_running` header words, then one `(value, id)` pair per event.
 const WORD_BYTES: usize = mem::size_of::<u64>();
+#[cfg(test)]
 const NR_WORD: usize = 0;
+#[cfg(test)]
 const TIME_ENABLED_WORD: usize = 1;
+#[cfg(test)]
 const TIME_RUNNING_WORD: usize = 2;
 const GROUP_HEADER_WORDS: usize = 3;
 const WORDS_PER_EVENT: usize = 2;
@@ -206,7 +209,48 @@ fn control(fd: &OwnedFd, request: libc::Ioctl) -> Result<(), Unavailable> {
         Ok(())
     }
 }
+
+// Status codes shared with port/events_port/src/lib.ves.
+const OK: u32 = 0;
+const LENGTH: u32 = 1;
+const METADATA: u32 = 2;
+const UNKNOWN_ID: u32 = 3;
+const DUPLICATE_ID: u32 = 4;
+const SIZE: u32 = 5;
+const NOT_SCHEDULED: u32 = 6;
+const REGRESSION: u32 = 7;
+
 fn decode(bytes: &[u8], ids: [u64; COUNTER_PAIR]) -> Result<Counts, Unavailable> {
+    let mut values = [0; COUNTER_PAIR];
+    let header = binding::pmu_decode_pair(bytes, &ids, &mut values).to_value();
+    if header.status == LENGTH {
+        return Err(Unavailable::new(
+            UnavailableReason::InvalidRead,
+            "group read length",
+        ));
+    }
+    if header.status == METADATA {
+        return Err(Unavailable::new(
+            UnavailableReason::InvalidMetadata,
+            "group read metadata",
+        ));
+    }
+    if header.status != OK {
+        return Err(Unavailable::new(
+            UnavailableReason::InvalidMetadata,
+            "group event IDs",
+        ));
+    }
+    Ok(Counts {
+        cycles: values[CYCLES_SLOT],
+        instructions: values[INSTRUCTIONS_SLOT],
+        enabled: header.enabled,
+        running: header.running,
+    })
+}
+
+#[cfg(test)]
+fn decode_rust(bytes: &[u8], ids: [u64; COUNTER_PAIR]) -> Result<Counts, Unavailable> {
     if bytes.len() != WORD_BYTES * PAIR_READ_WORDS {
         return Err(Unavailable::new(
             UnavailableReason::InvalidRead,
@@ -494,6 +538,28 @@ pub(crate) struct GroupCounts {
 }
 /// Decodes a `PERF_FORMAT_GROUP | ID | TOTAL_TIME_*` read of `ids.len()` events.
 pub(crate) fn decode_group(bytes: &[u8], ids: &[u64]) -> Result<GroupCounts, Unavailable> {
+    let mut values = vec![0; ids.len()];
+    let header = binding::pmu_decode_group(bytes, ids, &mut values).to_value();
+    let invalid = |what| Unavailable::new(UnavailableReason::InvalidMetadata, what);
+    match header.status {
+        OK => Ok(GroupCounts {
+            enabled: header.enabled,
+            running: header.running,
+            values,
+        }),
+        LENGTH => Err(Unavailable::new(
+            UnavailableReason::InvalidRead,
+            "extended group read length",
+        )),
+        METADATA => Err(invalid("extended group metadata")),
+        DUPLICATE_ID => Err(invalid("duplicate extended event ID")),
+        UNKNOWN_ID => Err(invalid("extended group event IDs")),
+        _ => Err(invalid("extended group status")),
+    }
+}
+
+#[cfg(test)]
+fn decode_group_rust(bytes: &[u8], ids: &[u64]) -> Result<GroupCounts, Unavailable> {
     let invalid = |what| Unavailable::new(UnavailableReason::InvalidMetadata, what);
     if ids.is_empty() || bytes.len() != WORD_BYTES * group_read_words(ids.len()) {
         return Err(Unavailable::new(
@@ -534,6 +600,38 @@ pub(crate) fn group_delta(
     before: &GroupCounts,
     after: &GroupCounts,
 ) -> Result<Vec<u64>, Unavailable> {
+    let mut delta = vec![0; before.values.len()];
+    match binding::pmu_group_delta(
+        before.enabled,
+        before.running,
+        &before.values,
+        after.enabled,
+        after.running,
+        &after.values,
+        &mut delta,
+    ) {
+        OK => Ok(delta),
+        NOT_SCHEDULED => Err(Unavailable::new(
+            UnavailableReason::NotFullyScheduled,
+            "extended event enabled/running",
+        )),
+        SIZE => Err(Unavailable::new(
+            UnavailableReason::InvalidMetadata,
+            "extended group size",
+        )),
+        REGRESSION => Err(Unavailable::new(
+            UnavailableReason::CounterRegression,
+            "extended event delta",
+        )),
+        _ => Err(Unavailable::new(
+            UnavailableReason::InvalidMetadata,
+            "extended delta status",
+        )),
+    }
+}
+
+#[cfg(test)]
+fn group_delta_rust(before: &GroupCounts, after: &GroupCounts) -> Result<Vec<u64>, Unavailable> {
     let sub = |a: u64, b: u64| {
         a.checked_sub(b).ok_or(Unavailable::new(
             UnavailableReason::CounterRegression,
@@ -787,19 +885,13 @@ impl Drop for PerfEventSet {
 #[cfg(test)]
 mod extended_tests {
     use super::*;
-    const OK: u32 = 0;
-    const LENGTH: u32 = 1;
-    const METADATA: u32 = 2;
-    const UNKNOWN_ID: u32 = 3;
-    const DUPLICATE_ID: u32 = 4;
-    const SIZE: u32 = 5;
-    const NOT_SCHEDULED: u32 = 6;
-    const REGRESSION: u32 = 7;
 
     fn compare_read(bytes: &[u8], ids: &[u64]) {
         let mut values = vec![u64::MAX; ids.len()];
         let header = binding::pmu_decode_group(bytes, ids, &mut values).to_value();
-        match decode_group(bytes, ids) {
+        let expected = decode_group_rust(bytes, ids);
+        assert_eq!(decode_group(bytes, ids), expected);
+        match expected {
             Ok(read) => {
                 assert_eq!(header.status, OK);
                 assert_eq!(
@@ -825,8 +917,19 @@ mod extended_tests {
     #[test]
     fn vesper_extended_reads_cover_orders_truncation_and_bit_flips() {
         compare_read(&[], &[]);
+        let mut cases = 1;
         for n in 1..=MAX_GROUP_EVENTS {
             let ids: Vec<_> = (1..=n as u64).collect();
+            let mut compare = |data: &[u8]| {
+                compare_read(data, &ids);
+                cases += 1;
+                if n == COUNTER_PAIR {
+                    for requested in [[1, 2], [2, 1], [0, 1], [1, 0], [1, 1], [1, u64::MAX]] {
+                        assert_eq!(decode(data, requested), decode_rust(data, requested));
+                        cases += 1;
+                    }
+                }
+            };
             for offset in 0..n {
                 let mut raw = vec![n as u64, u64::MAX, u64::MAX];
                 for i in 0..n {
@@ -835,19 +938,20 @@ mod extended_tests {
                 }
                 let mut bytes = words(&raw);
                 for len in 0..=bytes.len() {
-                    compare_read(&bytes[..len], &ids);
+                    compare(&bytes[..len]);
                 }
                 for i in 0..bytes.len() {
                     for bit in 0..u8::BITS {
                         bytes[i] ^= 1 << bit;
-                        compare_read(&bytes, &ids);
+                        compare(&bytes);
                         bytes[i] ^= 1 << bit;
                     }
                 }
                 bytes.push(0);
-                compare_read(&bytes, &ids);
+                compare(&bytes);
             }
         }
+        println!("flip-gate differential differences=0 cases={cases}");
     }
 
     #[test]
@@ -879,7 +983,9 @@ mod extended_tests {
                     &b.values,
                     &mut values,
                 );
-                match group_delta(a, b) {
+                let expected = group_delta_rust(a, b);
+                assert_eq!(group_delta(a, b), expected);
+                match expected {
                     Ok(expected) => {
                         assert_eq!(status, OK);
                         assert_eq!(values, expected);
@@ -900,6 +1006,81 @@ mod extended_tests {
     }
     fn words(w: &[u64]) -> Vec<u8> {
         w.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    #[ignore = "requires Linux perf_event_open hardware counters"]
+    fn live_group_parity() {
+        use std::io::Read;
+        const WINDOWS: usize = 64;
+        const WORK: usize = 4096;
+        let group = PerfGroup::open().unwrap();
+        let mut file = std::fs::File::from(group.leader.try_clone().unwrap());
+        let mut sample = || {
+            let mut bytes = [0; WORD_BYTES * PAIR_READ_WORDS];
+            assert_eq!(file.read(&mut bytes).unwrap(), bytes.len());
+            let fixed = decode_rust(&bytes, group.ids).unwrap();
+            assert_eq!(decode(&bytes, group.ids), Ok(fixed));
+            let extended = decode_group_rust(&bytes, &group.ids).unwrap();
+            assert_eq!(decode_group(&bytes, &group.ids).unwrap(), extended);
+            extended
+        };
+        let mut before = sample();
+        for _ in 0..WINDOWS {
+            control(&group.leader, PERF_EVENT_IOC_ENABLE).unwrap();
+            for i in 0..WORK {
+                std::hint::black_box(i);
+            }
+            control(&group.leader, PERF_EVENT_IOC_DISABLE).unwrap();
+            let after = sample();
+            let expected = group_delta_rust(&before, &after).unwrap();
+            assert!(expected.iter().all(|&v| v > 0));
+            assert_eq!(group_delta(&before, &after), Ok(expected));
+            before = after;
+        }
+    }
+
+    #[test]
+    #[ignore = "release ABBA timing"]
+    fn abba_group_read() {
+        use std::{hint::black_box, time::Instant};
+        const PAIRS: usize = 30;
+        const SAMPLES: usize = 20_000;
+        let ids = [11, 22];
+        let bytes = words(&[2, 100, 100, 12, 22, 34, 11]);
+        let before = decode_group_rust(&words(&[2, 10, 10, 3, 11, 1, 22]), &ids).unwrap();
+        let arm = |port: bool| {
+            let start = Instant::now();
+            for _ in 0..SAMPLES {
+                let data = black_box(bytes.as_slice());
+                let ids = black_box(ids);
+                let (pair, delta) = if port {
+                    let after = decode_group(data, &ids).unwrap();
+                    (
+                        decode(data, ids).unwrap(),
+                        group_delta(&before, &after).unwrap(),
+                    )
+                } else {
+                    let after = decode_group_rust(data, &ids).unwrap();
+                    (
+                        decode_rust(data, ids).unwrap(),
+                        group_delta_rust(&before, &after).unwrap(),
+                    )
+                };
+                black_box((pair, delta));
+            }
+            start.elapsed().as_nanos()
+        };
+        arm(false);
+        arm(true);
+        let mut pairs = Vec::with_capacity(PAIRS);
+        for _ in 0..PAIRS {
+            let first = arm(false);
+            let candidate = arm(true) + arm(true);
+            let reference = first + arm(false);
+            pairs.push(format!("{reference}:{candidate}"));
+        }
+        println!("flip-gate pairs group_read {}", pairs.join(" "));
     }
     #[test]
     fn group_reads_decode_in_id_order_and_reject_malformed_metadata() {

@@ -380,6 +380,8 @@ pub fn generator_function(inout l: L, start: u64) -> u32 {
         inout l,
         id,
         constructor,
+        constructor.generics,
+        0,
         closed_body(in l, body_range),
         written_mode,
         false,
@@ -389,20 +391,36 @@ pub fn generator_function(inout l: L, start: u64) -> u32 {
     item
 }
 
-pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: bool) -> u32 {
-    let (id, body_range, written_mode) = parse_generator_function(inout l);
-    if generic_impl {
-        l.generator_children.truncate(body_range.children);
-        diag_push_limit(
-            inout l.p.d,
-            GENERATOR_UNSUPPORTED_CODE,
-            start,
-            l.last,
-            in "standalone generator methods require a non-generic receiver".as_bytes(),
-            l.p.max_diag,
-        );
-        return id;
+fn merge_generator_generics(inout l: L, outer: u32, inner: u32) -> u32 {
+    if outer == 0 {
+        return inner;
     }
+    if inner == 0 {
+        return outer;
+    }
+    let entries = mark(in l);
+    for i in 0..list_len(in l.ast, outer) {
+        push(inout l, list_at(in l.ast, outer, i));
+    }
+    for i in 0..list_len(in l.ast, inner) {
+        push(inout l, list_at(in l.ast, inner, i));
+    }
+    list_from(inout l, entries)
+}
+
+pub fn generator_method(
+    inout l: L,
+    start: u64,
+    receiver_ty: u32,
+    impl_generics: u32,
+    impl_bounds: u32,
+) -> u32 {
+    let previous_generics = l.inline_generics;
+    if impl_generics != 0 {
+        l.inline_generics = impl_generics;
+    }
+    let (id, body_range, written_mode) = parse_generator_function(inout l);
+    l.inline_generics = previous_generics;
     let mut constructor = fn_at(in l, id);
     constructor.start = n32(start);
     l.ast.fns.set(idx_from_raw[FnNode](id), constructor);
@@ -431,10 +449,14 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
         l.generator_children.truncate(body_range.children);
         return id;
     }
+    let constructor_generics = constructor.generics;
+    constructor.generics = merge_generator_generics(inout l, impl_generics, constructor.generics);
     lower_generator(
         inout l,
         id,
         constructor,
+        constructor_generics,
+        impl_bounds,
         closed_body(in l, body_range),
         written_mode,
         true,
@@ -575,6 +597,8 @@ pub fn inline_generator(inout l: L) -> u32 {
         inout l,
         id,
         constructor,
+        constructor.generics,
+        0,
         closed_body(in l, body_range),
         written_mode,
         false,
@@ -688,6 +712,8 @@ fn lower_generator(
     inout l: L,
     id: u32,
     constructor: FnNode,
+    constructor_generics: u32,
+    impl_bounds: u32,
     body_range: GeneratorBody,
     written_mode: u8,
     method: bool,
@@ -1122,7 +1148,7 @@ fn lower_generator(
         constructor.result = item;
     }
     if linear && !generator_copy_capture(in l.ast, constructor.generics, constructor.result)
-        && !generator_linear_item(in l.ast, constructor.result)
+        && !generator_linear_item(in l.ast, constructor.generics, constructor.result)
     {
         diag_push_limit(
             inout l.p.d,
@@ -1142,6 +1168,8 @@ fn lower_generator(
         inout l,
         id,
         constructor,
+        constructor_generics,
+        impl_bounds,
         in steps,
         in locals,
         structured,
@@ -3971,6 +3999,101 @@ pub fn generator_field_result(inout l: L, ty: TypeNode, field: u32) -> u32 {
     generator_item_instance(inout l, member, variables, ty.b)
 }
 
+const STRUCT_LITERAL_PAIR_WORDS: u64 = 2;
+
+pub fn generator_struct_type(
+    inout l: L,
+    name: u32,
+    fields: u32,
+    in actuals: ChunkSeq[u32],
+) -> u32 {
+    let mut found: Option[AdtNode] = Option::None;
+    for i in 0..l.ast.adts.len() {
+        if let Option::Some(decl) = l.ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
+            if decl.name == name {
+                found = Option::Some(decl);
+                break;
+            }
+        }
+    }
+    let decl = match found {
+        Option::Some(decl) => decl,
+        Option::None => return named(inout l, name, 0),
+    };
+    if decl.generics == 0 {
+        return named(inout l, name, 0);
+    }
+    if decl.is_enum
+        || list_len(in l.ast, decl.variants) != 1
+        || !generator_copy_generics(in l.ast, decl.generics, false)
+    {
+        return none();
+    }
+    let variant = match l.ast.variants
+        .get(idx_from_raw[VariantNode](list_at(in l.ast, decl.variants, 0)))
+    {
+        Option::Some(variant) => variant,
+        Option::None => return none(),
+    };
+    let pair_count = list_len(in l.ast, fields) / STRUCT_LITERAL_PAIR_WORDS;
+    if pair_count != actuals.len() {
+        return none();
+    }
+    let variables = generator_named_type_parameters(inout l, decl.generics);
+    let start = mark(in l);
+    for j in 0..list_len(in l.ast, variables) {
+        let variable = type_at(in l.ast, list_at(in l.ast, variables, j)).a;
+        let mut bound = none();
+        let mut fallback = none();
+        for k in 0..pair_count {
+            let actual = u32_at(in actuals, k);
+            if actual == none() {
+                continue;
+            }
+            let field_name = list_at(in l.ast, fields, k *% STRUCT_LITERAL_PAIR_WORDS);
+            let value_id = list_at(in l.ast, fields, k *% STRUCT_LITERAL_PAIR_WORDS +% 1);
+            let mut field_ty = none();
+            for m in 0..list_len(in l.ast, variant.fields) {
+                if let Option::Some(member) = l.ast.fields
+                    .get(idx_from_raw[FieldNode](list_at(in l.ast, variant.fields, m)))
+                {
+                    if member.name == field_name {
+                        field_ty = member.ty;
+                        break;
+                    }
+                }
+            }
+            if field_ty == none() {
+                continue;
+            }
+            let candidate = generator_type_binding(in l.ast, variable, field_ty, actual);
+            if candidate == none() {
+                continue;
+            }
+            let value = ex(in l, value_id);
+            if value.kind == EX_LITERAL && lit_at(in l.ast, value.a).kind != LIT_BOOL {
+                fallback = candidate;
+                continue;
+            }
+            if bound != none() && !same_generator_type(in l.ast, bound, candidate) {
+                l.stk.truncate(start);
+                return none();
+            }
+            bound = candidate;
+        }
+        if bound == none() {
+            bound = fallback;
+        }
+        if bound == none() {
+            l.stk.truncate(start);
+            return none();
+        }
+        push(inout l, bound);
+    }
+    let args = list_from(inout l, start);
+    named(inout l, name, args)
+}
+
 fn generator_record_field(in l: L, ty: TypeNode, field: u32) -> Option[(u32, u32)] {
     for i in 0..l.ast.adts.len() {
         let decl = match l.ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
@@ -5683,7 +5806,7 @@ fn generator_exhaust_slot(in l: L, frame: GeneratorFrame, field: FieldNode) -> b
         return false;
     }
     let owner = list_at(in l.ast, ty.b, 0);
-    if generator_linear_item(in l.ast, owner) {
+    if generator_linear_item(in l.ast, frame.generics, owner) {
         return true;
     }
     if let Option::Some(source) = generator_frame_source(in l, owner) {
@@ -5903,11 +6026,33 @@ fn source_names_try_next(in l: L) -> bool {
 
 // The constructor owns its declared bounds. Their source spans distinguish
 // methods with the same name on different receiver types.
-fn generator_frame_bounds(inout l: L, original: FnNode, frame_name: u32, methods: u32) -> u32 {
-    if original.generics == 0 {
+fn generator_frame_bounds(
+    inout l: L,
+    original: FnNode,
+    frame_name: u32,
+    methods: u32,
+    impl_bounds: u32,
+) -> u32 {
+    if original.generics == 0 && impl_bounds == 0 {
         return 0;
     }
     let wheres = mark(in l);
+    for i in 0..list_len(in l.ast, impl_bounds) {
+        let bound = bound_at(in l, list_at(in l.ast, impl_bounds, i));
+        for j in 0..list_len(in l.ast, methods) {
+            let name = fn_at(in l, list_at(in l.ast, methods, j)).name;
+            let owner = join_names(inout l, frame_name, in "::", name);
+            push_bound(inout l, bound.param, bound.trait_ref, w(bound.start), w(bound.end), owner);
+        }
+        let ty = named(inout l, bound.param, 0);
+        let clause = l.ast.wheres.alloc(WhereNode {
+            ty,
+            trait_ref: bound.trait_ref,
+            start: bound.start,
+            end: bound.end,
+        });
+        push(inout l, clause.raw());
+    }
     let count = l.ast.m_bounds.len();
     for i in 0..count {
         let bound = bound_at(in l, u32_at(in l.ast.m_bounds, i));
@@ -6296,6 +6441,8 @@ fn generator_frame(
     inout l: L,
     id: u32,
     original: FnNode,
+    constructor_generics: u32,
+    impl_bounds: u32,
     in steps: ChunkSeq[GeneratorStep],
     in locals: ChunkSeq[GeneratorLocal],
     structured: bool,
@@ -6500,7 +6647,7 @@ fn generator_frame(
         push(inout l, witness);
     }
     let methods = list_from(inout l, methods);
-    let wheres = generator_frame_bounds(inout l, original, frame_name, methods);
+    let wheres = generator_frame_bounds(inout l, original, frame_name, methods, impl_bounds);
     let implementation = l.ast.impls
         .alloc(ImplNode { ty: state_ty, generics: original.generics, methods });
     let implementation = item_node(inout l, IMPL_ITEM, implementation.raw());
@@ -6572,6 +6719,7 @@ fn generator_frame(
         initial,
         none(),
     );
+    original.generics = constructor_generics;
     l.ast.fns.set(idx_from_raw[FnNode](id), original);
     let mut next = l.span_base;
     if branch_name_has_prefix(in l, original.name, in INLINE_GENERATOR_PREFIX) {
@@ -6987,7 +7135,17 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
             children: l.generator_children.len(),
         };
         let diagnostics = l.p.d.code.len();
-        if !lower_generator(inout l, shell.id, constructor, range, shell.mode, false, false) {
+        if !lower_generator(
+            inout l,
+            shell.id,
+            constructor,
+            constructor.generics,
+            0,
+            range,
+            shell.mode,
+            false,
+            false,
+        ) {
             let infer = l.p.d.code.len() > diagnostics
                 && match l.p.d.code.try_get(l.p.d.code.len() -% 1)
             {

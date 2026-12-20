@@ -185,7 +185,7 @@ theorem local_write (s : Seeds) (b : SessionBuilder) (reg : Var) (v : Value)
         (fun k => «def_var$fuel» k b reg v) ((),updateLocal b out) := by
   obtain ⟨out,stored,write⟩ := define_read s.tables b.raw.ssa table reg.id v.id b.raw.position position
   obtain ⟨q,run⟩ := assign s.tables b.raw ready small position reg.id v.id _ live.valid decl
-    live.type rfl out write
+    live.type rfl out stored write
   refine ⟨out,stored,q+1,?_⟩
   intro k h
   obtain ⟨m,rfl⟩ : ∃ m, k = m+1 := ⟨k-1,by omega⟩
@@ -244,7 +244,7 @@ theorem rejected_field (p : Publication) (body : Body) (b : SessionBuilder)
 theorem publish_effect (p : Publication) (body : Body) (b : SessionBuilder)
     (dest post : UInt64) (replayed : Bool) (v : Value)
     (fits : FitsLookup body) (allowed : permitted body dest)
-    (converted : Value) (middle last : SessionBuilder)
+    (converted : Value) (middle last : SessionBuilder) (midCtx : middle.helpers = b.helpers) (endCtx : last.helpers = b.helpers)
     (postValue : Stable (fun k => bodyCoerceAt p.seeds k b v post body.optimize)
       (fun k => «body_coerce$fuel» k b v post body.optimize) (converted,middle))
     (cached : replayed = true → last = middle)
@@ -282,10 +282,10 @@ theorem publish_effect (p : Publication) (body : Body) (b : SessionBuilder)
       ite_eq_left missed,grant,Bool.not_true,Bool.false_eq_true,ite_false]
   all_goals
     simp only [«$block_Body::publish_result_5$fuel»,«$block_Body::publish_result_6$fuel»,
-      (coerced (m+10) (by omega)).1,(coerced (m+4) (by omega)).2,Option.bind_eq_bind,Option.bind_some]
+      (coerced (m+10) (by omega)).1,(coerced (m+4) (by omega)).2,commit_helpers b middle midCtx,Option.bind_eq_bind,Option.bind_some]
     cases h : replayed
     · simp only [«$block_Body::publish_result_8$fuel»,Bool.not_false,ite_true,
-        (define h (m+10) (by omega)).1,(define h (m+3) (by omega)).2,Option.bind_eq_bind,Option.bind_some]
+        (define h (m+10) (by omega)).1,(define h (m+3) (by omega)).2,commit_helpers middle last (endCtx.trans midCtx.symm),commit_helpers b last endCtx,Option.bind_eq_bind,Option.bind_some]
       exact ⟨rfl,rfl⟩
     · rw [cached h]
       exact ⟨rfl,rfl⟩
@@ -301,7 +301,7 @@ theorem replay_cache (p : Publication) (body : Body) (b : SessionBuilder) (dest 
     (v : Value) (fits : FitsLookup body) (allowed : permitted body dest) :
     Publishes p body b dest wordKind true v (true,cacheResult body dest v,b) :=
   publish_effect p body b dest wordKind true v fits allowed v b b
-    (word_post p.seeds b v body.optimize) (fun _ => rfl) (by simp)
+    rfl rfl (word_post p.seeds b v body.optimize) (fun _ => rfl) (by simp)
 
 structure WriteSpace (b : SessionBuilder) (reg : Var) (v : Value) : Prop where
   ready : Ready b.raw
@@ -331,7 +331,7 @@ theorem ordinary_write (p : Publication) (body : Body) (b : SessionBuilder) (des
   obtain ⟨out,stored,run⟩ := local_write p.seeds b (var_at body.registers dest) v ok.ready ok.small
     ok.writable.position ok.table ok.live ok.decl
   have save := publish_effect p body b dest wordKind false v fits allowed v b (updateLocal b out)
-    (word_post p.seeds b v body.optimize) (by simp) (fun _ => run)
+    rfl rfl (word_post p.seeds b v body.optimize) (by simp) (fun _ => run)
   obtain ⟨calls,results⟩ := saved_stacks stored
   have current : LocalName (updateLocal b out).raw (var_at body.registers dest).id v.id :=
     ⟨ok.ready,⟨ok.writable.position,ok.writable.openBlock,ok.writable.fits⟩,
@@ -506,7 +506,7 @@ theorem prepared_inputs (s : Seeds) (b : SessionBuilder) (free : Space b) (reg :
     omega
   have lx : Live b.raw x.id := ⟨left.valid,by rw [show «Func::value_type» b.raw.f x.id = scalar64 from left.ty]; decide⟩
   have ly : Live b.raw y.id := ⟨right.valid,by rw [show «Func::value_type» b.raw.f y.id = scalar64 from right.ty]; decide⟩
-  obtain ⟨fst,snd,mid,result,_,_,_,pos,ctx,f,a,e,lhs,rhs⟩ :=
+  obtain ⟨fst,snd,mid,result,_,_,_,pos,ctx,f,midCtx,a,e,lhs,rhs⟩ :=
     local_declarations s.tables b cap.ready cap.writable free.idle free.stack small free.slots free.room x y lx ly
   have preserved : KeptWords b result :=
     ⟨by rw [f]; exact Kept.self _,pos,by rw [f],by rw [f],lhs.ready,lhs.writable,ctx⟩
@@ -515,7 +515,7 @@ theorem prepared_inputs (s : Seeds) (b : SessionBuilder) (free : Space b) (reg :
   have good := result_remaining s.tables b reg dest free cap.ready cap.writable.position small x y lx ly
     fst snd mid result a e
   have after := after_read result reg good lhs.ready lhs.writable
-  exact ⟨_,⟨preserved.trans (first.trans second),fst,snd,mid,result,afterUse result,a,e,
+  exact ⟨_,⟨preserved.trans (first.trans second),fst,snd,mid,result,afterUse result,midCtx,ctx,ctx,ctx,a,e,
     operand_word s result fst x lhs opt,
     operand_word s (afterUse result) snd y (still_local result _ _ rhs) opt⟩,
     after_read _ reg after first.ready first.writable⟩
@@ -694,9 +694,9 @@ theorem dispatch_write (t : Transport) (i : Index) (p : Place) (a : Request)
   have same := result_unique resolved (resolved_dispatch t i p a (plannedFlags a) s val key j k code arg ok
     (planned_read a val j k live) selected pos move _ step)
   have ev : v = out.1 := congrArg Prod.fst same
-  have eb : b = out.2 := congrArg (fun r => r.2.1) same
+  have eb : b = commitRaw (beforePacket a (plannedFlags a) val j k) out.2 := congrArg (fun r => r.2.1) same
   rw [ev,eb]
-  exact ready
+  exact ⟨ready.ready,ready.writable,ready.small,ready.table,ready.idle,ready.stack,ready.live,ready.decl⟩
 
 structure PublishedInstruction (t : Transport) (i : Index) (p : Place) (a : Request)
     (pub : Publication) (val : UInt64 → Value) (key : UInt32) (j k code arg : UInt64)

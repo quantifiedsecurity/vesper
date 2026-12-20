@@ -1,0 +1,1351 @@
+// The update loop: one bounded verification of a target against a source of
+// repository files (a directory pair, a network pair or memory), with the
+// authenticated progress of every step reported to an optional durable gate.
+//
+// The planner and the verifier are the `tuf_*` functions of this package;
+// this module only moves bytes between them and the host.
+use self::{
+    FetchPlan,
+    tuf_artifact_plan,
+    tuf_bound_json,
+    tuf_check_progress,
+    tuf_clock_time,
+    tuf_fetch_start,
+    tuf_http_path,
+    tuf_local_depth,
+    tuf_local_edges,
+    tuf_local_graph,
+    tuf_preflight_roles,
+    tuf_relative_path,
+    tuf_reservation_add,
+    tuf_reservation_start,
+    tuf_resume_plan,
+    tuf_stage_diagnose,
+    tuf_stage_next,
+    tuf_target_diagnostic,
+    tuf_update_progress,
+    tuf_valid_name,
+    tuf_validate_limits,
+    tuf_verified_fields,
+};
+use self::ck::{Columns, ck_decode, ck_normalize, ck_root_version};
+use self::errors::{TufError, error_bytes, error_of, error_with, fail};
+use self::net::{BaseUrl, http_get, text_of};
+use self::snapshot::{SnapshotLimits, Tree, join, new_tree, read_target, snapshot_tree};
+use self::store::{Store, store_close, store_commit, store_load};
+
+const MIB: u64 = 1048576;
+const NANOS_PER_SECOND: u64 = 1000000000;
+const SIGN_BIT: u64 = 9223372036854775808;
+const JSON_EXTENSION: Str = "json";
+const BYTE_DOT: u8 = 46;
+const BYTE_SEMICOLON: u8 = 59;
+const BYTE_SPACE: u8 = 32;
+
+// http.ves and fetch.ves results.
+const ACTION_REQUEST_METADATA: u64 = 1;
+const ACTION_REQUEST_TARGET: u64 = 2;
+const ACTION_EXHAUSTED: u64 = 4;
+const ACTION_REQUIRED: u64 = 5;
+const ACTION_RESOLVE_TARGET: u64 = 6;
+
+const GRAPH_OK: u64 = 0;
+const GRAPH_BUDGET: u64 = 1;
+const GRAPH_DEPTH_OR_CYCLE: u64 = 2;
+const GRAPH_LIMIT: u64 = 3;
+const GRAPH_FILENAME: u64 = 5;
+const GRAPH_JSON: u64 = 6;
+const GRAPH_UNSIGNED: u64 = 7;
+const GRAPH_MISSING_ROLE: u64 = 8;
+
+const BOUND_OK: u64 = 0;
+const BOUND_INVALID_JSON: u64 = 1;
+const BOUND_TRAVERSAL_LIMIT: u64 = 2;
+const BOUND_COLLECTION_LIMIT: u64 = 3;
+
+const ADVANCE_OK: u64 = 0;
+const ADVANCE_REGRESSION: u64 = 1;
+const BAD_COMMITTED_CLOCK: u64 = 2;
+const BAD_CANDIDATE_CLOCK: u64 = 3;
+
+const RELATIVE_OK: u64 = 0;
+const RELATIVE_INVALID: u64 = 1;
+
+// Where a request's repository files come from.
+pub const SOURCE_LOCAL: u64 = 0;
+pub const SOURCE_NETWORK: u64 = 1;
+// Network semantics over a script of answers: no socket, no file.
+pub const SOURCE_SCRIPT: u64 = 2;
+
+const KIND_METADATA: u64 = 0;
+const KIND_TARGET: u64 = 1;
+
+// Resource ceilings apply independently of signed metadata lengths.
+pub copy struct Limits {
+    pub metadata_file_bytes: u64,
+    pub metadata_total_bytes: u64,
+    pub target_bytes: u64,
+    pub targets_total_bytes: u64,
+    pub files: u64,
+    pub directory_depth: u64,
+    pub json_depth: u64,
+    pub roles: u64,
+    pub root_updates: u64,
+    pub checkpoint_bytes: u64,
+}
+
+pub fn default_limits() -> Limits {
+    Limits {
+        metadata_file_bytes: 4 * MIB,
+        metadata_total_bytes: 32 * MIB,
+        target_bytes: 64 * MIB,
+        targets_total_bytes: 256 * MIB,
+        files: 4096,
+        directory_depth: 32,
+        json_depth: 32,
+        roles: 256,
+        root_updates: 64,
+        checkpoint_bytes: 16 * MIB,
+    }
+}
+
+// The words every `tuf_*` planner takes: checkpoint bytes, root updates,
+// roles, metadata file bytes, JSON depth, files, directory depth.
+fn limit_words(in limits: Limits) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(limits.checkpoint_bytes);
+    words.push(limits.root_updates);
+    words.push(limits.roles);
+    words.push(limits.metadata_file_bytes);
+    words.push(limits.json_depth);
+    words.push(limits.files);
+    words.push(limits.directory_depth);
+    words
+}
+
+fn check_limits(in limits: Limits) -> Result[bool, TufError] {
+    if !tuf_validate_limits(
+        limits.metadata_file_bytes,
+        limits.metadata_total_bytes,
+        limits.target_bytes,
+        limits.targets_total_bytes,
+        limits.files,
+        limits.directory_depth,
+        limits.json_depth,
+        limits.roles,
+        limits.root_updates,
+        limits.checkpoint_bytes,
+    ) {
+        return fail(in "invalid resource limits");
+    }
+    Result::Ok(true)
+}
+
+// One verification request. `previous` is a checkpoint, as its wire bytes.
+pub struct Request {
+    pub repository_id: ChunkSeq[u8],
+    pub bootstrap_root: ChunkSeq[u8],
+    pub target_name: ChunkSeq[u8],
+    pub previous: ChunkSeq[u8],
+    pub has_previous: bool,
+    pub limits: Limits,
+}
+
+// What a verified target carries. `checkpoint` is the wire of the new
+// checkpoint; `custom` is the signed opaque extension of the target, as JSON.
+pub struct Verified {
+    pub bytes: ChunkSeq[u8],
+    pub target_name: ChunkSeq[u8],
+    pub length: u64,
+    pub sha256: ChunkSeq[u8],
+    pub custom: ChunkSeq[u8],
+    pub checkpoint: ChunkSeq[u8],
+    pub verified_at: ChunkSeq[u8],
+}
+
+// A complete call: the authenticated progress to retain, even when a later
+// step failed, and the result.
+pub struct Attempt {
+    pub progress: Option[ChunkSeq[u8]],
+    pub result: Result[Verified, TufError],
+}
+
+// What a network source answers, request by request: each step names the
+// request it expects (kind, name, limit) and the outcome it gives. A request
+// that differs from the next step is an error and is kept in `mismatch`.
+pub struct Script {
+    pub kinds: ChunkSeq[u8],
+    pub names: ChunkSeq[u8],
+    pub name_ends: ChunkSeq[u64],
+    pub limits: ChunkSeq[u64],
+    pub outcomes: ChunkSeq[u8],
+    pub bodies: ChunkSeq[u8],
+    pub body_ends: ChunkSeq[u64],
+    pub next: u64,
+    pub mismatch: ChunkSeq[u8],
+}
+
+pub const OUTCOME_BODY: u8 = 0;
+pub const OUTCOME_MISSING: u8 = 1;
+pub const OUTCOME_ERROR: u8 = 2;
+pub const SCRIPT_METADATA: u8 = 0;
+pub const SCRIPT_TARGET: u8 = 1;
+
+pub fn new_script() -> Script {
+    Script {
+        kinds: ChunkSeq::new[u8](),
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        limits: ChunkSeq::new[u64](),
+        outcomes: ChunkSeq::new[u8](),
+        bodies: ChunkSeq::new[u8](),
+        body_ends: ChunkSeq::new[u64](),
+        next: 0,
+        mismatch: ChunkSeq::new[u8](),
+    }
+}
+
+// Append a step; `body` is the file for an `OUTCOME_BODY`, the message of an
+// `OUTCOME_ERROR` and unused for `OUTCOME_MISSING`.
+pub fn script_step(inout script: Script, kind: u8, in name: Slice[u8], limit: u64, outcome: u8, in body: Slice[u8]) {
+    script.kinds.push(kind);
+    script.names.extend(in name);
+    script.name_ends.push(script.names.len());
+    script.limits.push(limit);
+    script.outcomes.push(outcome);
+    script.bodies.extend(in body);
+    script.body_ends.push(script.bodies.len());
+}
+
+// The files of a repository and the means to read them.
+pub struct Source {
+    pub mode: u64,
+    pub metadata_dir: ChunkSeq[u8],
+    pub targets_dir: ChunkSeq[u8],
+    pub metadata: Tree,
+    pub script: Script,
+    pub metadata_base: BaseUrl,
+    pub targets_base: BaseUrl,
+    pub connect_ms: u64,
+    pub io_ms: u64,
+    // Every name requested, one per line: what tests observe.
+    pub requested: ChunkSeq[u8],
+}
+
+fn empty_base() -> BaseUrl {
+    BaseUrl { host: ChunkSeq::new[u8](), port: 0, path: ChunkSeq::new[u8]() }
+}
+
+pub fn source_local(in metadata_dir: Slice[u8], in targets_dir: Slice[u8]) -> Source {
+    let mut metadata = ChunkSeq::new[u8]();
+    metadata.extend(in metadata_dir);
+    let mut targets = ChunkSeq::new[u8]();
+    targets.extend(in targets_dir);
+    Source {
+        mode: SOURCE_LOCAL,
+        metadata_dir: metadata,
+        targets_dir: targets,
+        metadata: new_tree(),
+        script: new_script(),
+        metadata_base: empty_base(),
+        targets_base: empty_base(),
+        connect_ms: 0,
+        io_ms: 0,
+        requested: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn source_script(sink script: Script) -> Source {
+    Source {
+        mode: SOURCE_SCRIPT,
+        metadata_dir: ChunkSeq::new[u8](),
+        targets_dir: ChunkSeq::new[u8](),
+        metadata: new_tree(),
+        script,
+        metadata_base: empty_base(),
+        targets_base: empty_base(),
+        connect_ms: 0,
+        io_ms: 0,
+        requested: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn source_network(sink metadata_base: BaseUrl, sink targets_base: BaseUrl, connect_ms: u64, io_ms: u64) -> Source {
+    Source {
+        mode: SOURCE_NETWORK,
+        metadata_dir: ChunkSeq::new[u8](),
+        targets_dir: ChunkSeq::new[u8](),
+        metadata: new_tree(),
+        script: new_script(),
+        metadata_base,
+        targets_base,
+        connect_ms,
+        io_ms,
+        requested: ChunkSeq::new[u8](),
+    }
+}
+
+// ---------------------------------------------------------------- clock
+
+pub copy struct Instant {
+    pub sec: u64,
+    pub nsec: u64,
+}
+
+pub fn instant_now() -> Instant eff [Ffi[TufSys]] {
+    let mut ts = ClockTime { sec: 0, nsec: 0 };
+    let _ = TufSys::clock_gettime(TufSys::CLOCK_REALTIME, inout ts);
+    Instant { sec: ts.sec, nsec: ts.nsec }
+}
+
+fn instant_before(in a: Instant, in b: Instant) -> bool {
+    let left = wrapping_i64(a.sec);
+    let right = wrapping_i64(b.sec);
+    left < right || (left == right && a.nsec < b.nsec)
+}
+
+// The RFC 3339 text of a clock sample; seconds are signed, as bits.
+fn clock_text(in at: Instant) -> Result[String, TufError] {
+    let before = (at.sec & SIGN_BIT) != 0;
+    let mut seconds = at.sec;
+    let mut nanos = at.nsec;
+    if before {
+        seconds = 0 -% at.sec;
+        if nanos != 0 {
+            seconds = seconds -% 1;
+            nanos = NANOS_PER_SECOND -% nanos;
+        }
+    }
+    let text = tuf_clock_time(before, seconds, nanos);
+    if text.len() == 0 {
+        return fail(in "system clock outside supported timestamp range");
+    }
+    match text_of(in text.as_slice()) {
+        Option::Some(string) => Result::Ok(string),
+        Option::None => fail(in "system clock outside supported timestamp range"),
+    }
+}
+
+// ----------------------------------------------------------------- text
+
+fn string_of(in bytes: Slice[u8]) -> Result[String, TufError] {
+    match text_of(in bytes) {
+        Option::Some(text) => Result::Ok(text),
+        Option::None => fail(in "invalid UTF-8"),
+    }
+}
+
+fn byte_at(in data: Slice[u8], i: u64) -> u8 {
+    data.try_get(i).unwrap_or(0)
+}
+
+fn bytes_of(in text: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    bytes
+}
+
+fn span(in data: Slice[u8], start: u64, end: u64) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    if start <= end && end <= data.len() {
+        copy.extend(in data[start..end]);
+    }
+    copy
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn message_of(in lead: Str, in detail: Slice[u8], in tail: Str) -> TufError {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in lead.as_bytes());
+    text.extend(in detail);
+    text.extend(in tail.as_bytes());
+    TufError { message: text }
+}
+
+fn diagnostic_error(in diagnostic: Slice[u8], fallback: Str) -> TufError {
+    if diagnostic.len() == 0 {
+        return error_of(in fallback);
+    }
+    error_bytes(in diagnostic)
+}
+
+// A relative path inside a repository: the message of `tuf_relative_path`.
+fn check_relative(in path: Str) -> Result[bool, TufError] {
+    let verdict = tuf_relative_path(in path);
+    if verdict == RELATIVE_OK {
+        return Result::Ok(true);
+    }
+    if verdict == RELATIVE_INVALID {
+        return Result::Err(message_of(in "invalid relative TUF path: ", in path.as_bytes(), in ""));
+    }
+    Result::Err(message_of(in "invalid path segment in TUF path: ", in path.as_bytes(), in ""))
+}
+
+fn bound_json(in bytes: Slice[u8], in limits: Limits, in prefix: Str) -> Result[bool, TufError] {
+    let max_nodes = limits.files *% limits.roles;
+    let copy = span(in bytes, 0, bytes.len());
+    let verdict = tuf_bound_json(in copy, limits.json_depth, max_nodes, limits.files);
+    if verdict == BOUND_OK {
+        return Result::Ok(true);
+    }
+    if verdict == BOUND_INVALID_JSON {
+        return Result::Err(message_of(in prefix, in ": malformed JSON".as_bytes(), in ""));
+    }
+    if verdict == BOUND_TRAVERSAL_LIMIT {
+        return fail(in "metadata JSON traversal exceeds limit");
+    }
+    if verdict == BOUND_COLLECTION_LIMIT {
+        return fail(in "metadata collection exceeds limit");
+    }
+    fail(in "unexpected JSON validator status")
+}
+
+// -------------------------------------------------------------- durable gate
+
+// Receives each authenticated prefix before the next read. It owns the
+// store for the length of an update and releases it when the update ends.
+pub struct Sink {
+    pub active: bool,
+    pub store: Store,
+    pub limits: Limits,
+    pub committed: Option[ChunkSeq[u8]],
+    pub commit_failed: bool,
+    pub message: Option[ChunkSeq[u8]],
+}
+
+pub fn sink_none(sink store: Store, limits: Limits) -> Sink {
+    Sink {
+        active: false,
+        store,
+        limits,
+        committed: Option::None,
+        commit_failed: false,
+        message: Option::None,
+    }
+}
+
+pub fn sink_open(sink store: Store, limits: Limits, sink committed: Option[ChunkSeq[u8]]) -> Sink {
+    Sink { active: true, store, limits, committed, commit_failed: false, message: Option::None }
+}
+
+// Keep the first message of a failure.
+fn sink_latch(inout gate: Sink, in text: Slice[u8]) {
+    let kept = match gate.message {
+        Option::Some(first) => true,
+        Option::None => false,
+    };
+    if !kept {
+        gate.message = Option::Some(span(in text, 0, text.len()));
+    }
+}
+
+// Does `newer` keep every floor of `older`? The same rule as the verifier's.
+fn progress_ok(in older: Slice[u8], in newer: Slice[u8], checkpoint_bytes: u64) -> Result[bool, TufError] {
+    let prior = ck_decode(in older, checkpoint_bytes)?;
+    let next = ck_decode(in newer, checkpoint_bytes)?;
+    let verdict = tuf_check_progress(
+        prior.timestamp_version,
+        prior.snapshot_version,
+        in prior.repository_id.as_slice(),
+        in prior.bootstrap_sha256.as_slice(),
+        in prior.verified_at.as_slice(),
+        in prior.roots_flat.as_slice(),
+        in prior.root_lens.as_slice(),
+        in prior.role_names_flat.as_slice(),
+        in prior.role_name_lens.as_slice(),
+        in prior.role_versions.as_slice(),
+        next.timestamp_version,
+        next.snapshot_version,
+        in next.repository_id.as_slice(),
+        in next.bootstrap_sha256.as_slice(),
+        in next.verified_at.as_slice(),
+        in next.roots_flat.as_slice(),
+        in next.root_lens.as_slice(),
+        in next.role_names_flat.as_slice(),
+        in next.role_name_lens.as_slice(),
+        in next.role_versions.as_slice(),
+    );
+    if verdict == ADVANCE_OK {
+        return Result::Ok(true);
+    }
+    if verdict == ADVANCE_REGRESSION {
+        return Result::Ok(false);
+    }
+    if verdict == BAD_COMMITTED_CLOCK {
+        return fail(in "invalid committed time");
+    }
+    if verdict == BAD_CANDIDATE_CLOCK {
+        return fail(in "invalid candidate time");
+    }
+    fail(in "unexpected progress verdict")
+}
+
+// Commit one checkpoint: never behind the committed one, synced before the
+// call returns. A failed write stops every later commit.
+pub fn sink_commit(inout gate: Sink, in wire: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    if gate.commit_failed {
+        return match gate.message {
+            Option::Some(text) => Result::Err(error_bytes(in text.as_slice())),
+            Option::None => fail(in "checkpoint commit previously failed"),
+        };
+    }
+    let better = match gate.committed {
+        Option::Some(prior) => progress_ok(in prior.as_slice(), in wire, gate.limits.checkpoint_bytes)?,
+        Option::None => true,
+    };
+    if !better {
+        let error = error_of(in "checkpoint would regress committed root, versions, identity, or time");
+        sink_latch(inout gate, in error.message.as_slice());
+        return Result::Err(error);
+    }
+    match store_commit(inout gate.store, in wire, gate.limits.checkpoint_bytes) {
+        Result::Ok(done) => {
+            gate.committed = Option::Some(span(in wire, 0, wire.len()));
+            Result::Ok(true)
+        },
+        Result::Err(error) => {
+            gate.commit_failed = true;
+            let mut text = ChunkSeq::new[u8]();
+            match gate.message {
+                Option::Some(prior) => {
+                    text.extend(in prior.as_slice());
+                    text.push(BYTE_SEMICOLON);
+                    text.push(BYTE_SPACE);
+                },
+                Option::None => {},
+            }
+            text.extend(in "checkpoint persistence failed: ".as_bytes());
+            text.extend(in error.message.as_slice());
+            gate.message = Option::Some(text);
+            Result::Err(error)
+        },
+    }
+}
+
+// ------------------------------------------------------------ source access
+
+// A metadata file of a tree, by name.
+pub fn tree_find(in tree: Tree, in name: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut start: u64 = 0;
+    let mut doc_start: u64 = 0;
+    for k in 0..tree.name_ends.len() {
+        let end = tree.name_ends.try_get(k).unwrap_or(0);
+        let doc_end = tree.doc_ends.try_get(k).unwrap_or(0);
+        if end -% start == name.len() && same_bytes(in tree.names[start..end], in name) {
+            return Option::Some(span(in tree.docs.as_slice(), doc_start, doc_end));
+        }
+        start = end;
+        doc_start = doc_end;
+    }
+    Option::None
+}
+
+pub fn tree_add(inout tree: Tree, in name: Slice[u8], in doc: Slice[u8]) {
+    tree.names.extend(in name);
+    tree.name_ends.push(tree.names.len());
+    tree.docs.extend(in doc);
+    tree.doc_ends.push(tree.docs.len());
+}
+
+fn note_request(inout source: Source, in name: Slice[u8]) {
+    source.requested.extend(in name);
+    source.requested.push(10);
+}
+
+// The next step of a script, as a request answer.
+fn script_answer(inout script: Script, kind: u64, in name: Slice[u8], limit: u64)
+    -> Result[Option[ChunkSeq[u8]], TufError] {
+    let at = script.next;
+    if at >= script.kinds.len() {
+        return script_mismatch(inout script, in "request past the end of the script");
+    }
+    script.next = at +% 1;
+    let name_start = if at == 0 { 0 } else { script.name_ends.try_get(at -% 1).unwrap_or(0) };
+    let name_end = script.name_ends.try_get(at).unwrap_or(0);
+    let body_start = if at == 0 { 0 } else { script.body_ends.try_get(at -% 1).unwrap_or(0) };
+    let body_end = script.body_ends.try_get(at).unwrap_or(0);
+    let want_kind = widen_u64(script.kinds.try_get(at).unwrap_or(0));
+    if want_kind != kind
+        || !same_bytes(in script.names[name_start..name_end], in name)
+        || script.limits.try_get(at).unwrap_or(0) != limit {
+        return script_mismatch(inout script, in "request differs from the script");
+    }
+    let outcome = script.outcomes.try_get(at).unwrap_or(0);
+    let body = span(in script.bodies.as_slice(), body_start, body_end);
+    if outcome == OUTCOME_BODY {
+        return Result::Ok(Option::Some(body));
+    }
+    if outcome == OUTCOME_MISSING {
+        return Result::Ok(Option::None);
+    }
+    Result::Err(error_bytes(in body.as_slice()))
+}
+
+fn script_mismatch(inout script: Script, in what: Str) -> Result[Option[ChunkSeq[u8]], TufError] {
+    if script.mismatch.len() == 0 {
+        script.mismatch.extend(in what.as_bytes());
+    }
+    fail(in "script mismatch")
+}
+
+// `Some(bytes)` for a file that exists, `None` for one that does not.
+fn fetch(inout source: Source, kind: u64, in name: Slice[u8], limit: u64)
+    -> Result[Option[ChunkSeq[u8]], TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    if source.mode == SOURCE_SCRIPT {
+        return script_answer(inout source.script, kind, in name, limit);
+    }
+    let text = string_of(in name)?;
+    let _ = check_relative(in text.as_str())?;
+    note_request(inout source, in name);
+    if source.mode == SOURCE_NETWORK {
+        let mut host = ChunkSeq::new[u8]();
+        let mut port: u64 = 0;
+        let mut base_path = ChunkSeq::new[u8]();
+        if kind == KIND_METADATA {
+            host.extend(in source.metadata_base.host.as_slice());
+            port = source.metadata_base.port;
+            base_path.extend(in source.metadata_base.path.as_slice());
+        } else {
+            host.extend(in source.targets_base.host.as_slice());
+            port = source.targets_base.port;
+            base_path.extend(in source.targets_base.path.as_slice());
+        }
+        let base_text = string_of(in base_path.as_slice())?;
+        let path = tuf_http_path(in base_text.as_str(), in text.as_str());
+        if path.len() == 0 {
+            return fail(in "invalid repository URL");
+        }
+        return http_get(in host.as_slice(), port, in path.as_slice(), limit, source.connect_ms, source.io_ms);
+    }
+    if kind == KIND_METADATA {
+        return Result::Ok(tree_find(in source.metadata, in name));
+    }
+    let path = join(in source.targets_dir.as_slice(), in name);
+    read_target(in path.as_slice(), limit)
+}
+
+// ------------------------------------------------------------ local staging
+
+// The extension and the stem of a metadata file name: `a.b.json` is `a.b`.
+fn json_stem(in name: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let n = name.len();
+    let mut dot = n;
+    for k in 0..n {
+        if byte_at(in name, k) == BYTE_DOT {
+            dot = k;
+        }
+    }
+    if dot == n || dot == 0 {
+        return Option::None;
+    }
+    if !same_bytes(in name[dot +% 1..n], in JSON_EXTENSION.as_bytes()) {
+        return Option::None;
+    }
+    Option::Some(span(in name, 0, dot))
+}
+
+// Walk both directories into memory. Only the metadata files are kept.
+fn snapshot_local(inout source: Source, in limits: Limits)
+    -> Result[bool, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut files: u64 = 0;
+    let mut unused = new_tree();
+    let meta_limits = SnapshotLimits {
+        files: limits.files,
+        directory_depth: limits.directory_depth,
+        file_bytes: limits.metadata_file_bytes,
+        total_bytes: limits.metadata_total_bytes,
+    };
+    let mut tree = new_tree();
+    let _ = snapshot_tree(in source.metadata_dir.as_slice(), in meta_limits, true, inout files, inout tree)?;
+    source.metadata = tree;
+    let target_limits = SnapshotLimits {
+        files: limits.files,
+        directory_depth: limits.directory_depth,
+        file_bytes: limits.target_bytes,
+        total_bytes: limits.targets_total_bytes,
+    };
+    let absolute = snapshot_tree(in source.targets_dir.as_slice(), in target_limits, false, inout files, inout unused)?;
+    source.targets_dir = absolute;
+    Result::Ok(true)
+}
+
+// The graph of every metadata file must be sound, and the widest checkpoint
+// it could produce must fit, before any network or target access.
+fn preflight_local(in source: Source, in wire: Slice[u8], in columns: Columns, in limits: Limits)
+    -> Result[bool, TufError] eff [Ffi[Crypto]] {
+    let mut graph = tuf_local_graph();
+    let current = ck_root_version(in columns)?;
+    let mut reservation = tuf_reservation_start(in wire, current, limits.root_updates, limits.roles);
+    if reservation.roots == 0 {
+        return fail(in "invalid checkpoint root chain");
+    }
+    // Check the complete graph before reporting checkpoint capacity, as the
+    // offline loader does; stop growing the reservation on failure.
+    let mut reserved = true;
+    let mut start: u64 = 0;
+    let mut doc_start: u64 = 0;
+    for k in 0..source.metadata.name_ends.len() {
+        let end = source.metadata.name_ends.try_get(k).unwrap_or(0);
+        let doc_end = source.metadata.doc_ends.try_get(k).unwrap_or(0);
+        let name = span(in source.metadata.names.as_slice(), start, end);
+        let doc = span(in source.metadata.docs.as_slice(), doc_start, doc_end);
+        start = end;
+        doc_start = doc_end;
+        let stem = match json_stem(in name.as_slice()) {
+            Option::Some(stem) => stem,
+            Option::None => return fail(in "metadata contains a non-JSON file"),
+        };
+        let _ = bound_json(in doc.as_slice(), in limits, in "invalid metadata JSON")?;
+        let verdict = tuf_local_edges(inout graph, in stem, in doc, limits.roles);
+        if verdict == GRAPH_LIMIT {
+            return fail(in "delegation count exceeds limit");
+        }
+        if verdict == GRAPH_FILENAME {
+            return fail(in "invalid encoded metadata filename");
+        }
+        if verdict == GRAPH_JSON {
+            return fail(in "invalid metadata JSON: invalid scalar or nesting");
+        }
+        if verdict == GRAPH_UNSIGNED {
+            return fail(in "metadata missing signed object");
+        }
+        if verdict != GRAPH_OK {
+            return fail(in "invalid delegated role name");
+        }
+        reserved = reserved
+            && tuf_reservation_add(inout reservation, in name, in doc)
+            && reservation.roots <= limits.root_updates;
+    }
+    let depth = tuf_local_depth(inout graph, limits.directory_depth, limits.roles);
+    if depth == GRAPH_BUDGET {
+        return fail(in "delegation graph work limit exceeded");
+    }
+    if depth != GRAPH_OK {
+        return fail(in "delegation graph depth or cycle exceeds policy");
+    }
+    if !reserved {
+        return fail(in "prospective checkpoint collection limit exceeded");
+    }
+    if reservation.wire_bytes > limits.checkpoint_bytes {
+        return fail(in "result checkpoint exceeds limit");
+    }
+    Result::Ok(true)
+}
+
+// -------------------------------------------------------------- the loop
+
+// The newest authenticated checkpoint of one call.
+struct Progress {
+    wire: ChunkSeq[u8],
+    held: bool,
+}
+
+fn keep(inout progress: Progress, in wire: Slice[u8]) {
+    progress.wire = span(in wire, 0, wire.len());
+    progress.held = true;
+}
+
+fn plan_error(action: u64) -> TufError {
+    if action == ACTION_EXHAUSTED {
+        return error_of(in "TUF staging exceeds limits");
+    }
+    if action == ACTION_REQUIRED {
+        return error_of(in "missing required TUF metadata or target");
+    }
+    error_of(in "invalid TUF metadata or target name")
+}
+
+fn graph_error(verdict: u64, in target: Str) -> TufError {
+    if verdict == GRAPH_BUDGET {
+        return error_of(in "delegation graph work limit exceeded");
+    }
+    if verdict == GRAPH_DEPTH_OR_CYCLE {
+        return error_of(in "delegation graph depth or cycle exceeds policy");
+    }
+    if verdict == GRAPH_LIMIT {
+        return error_of(in "delegation count exceeds limit");
+    }
+    if verdict == GRAPH_MISSING_ROLE {
+        return message_of(in "target authorization: Target file not delegated: ", in target.as_bytes(), in "");
+    }
+    error_of(in "invalid delegation metadata")
+}
+
+fn not_found(in target: Str) -> TufError {
+    message_of(in "target not found: ", in target.as_bytes(), in "")
+}
+
+fn clock_back() -> TufError {
+    error_of(in "system clock moved backward during verification")
+}
+
+// Everything one update accumulates between its steps.
+struct Staged {
+    updates: ChunkSeq[u8],
+    update_ends: ChunkSeq[u64],
+    stamp: ChunkSeq[u8],
+    snapshot: ChunkSeq[u8],
+    names: ChunkSeq[u8],
+    name_ends: ChunkSeq[u64],
+    docs: ChunkSeq[u8],
+    doc_ends: ChunkSeq[u64],
+}
+
+fn new_staged() -> Staged {
+    Staged {
+        updates: ChunkSeq::new[u8](),
+        update_ends: ChunkSeq::new[u64](),
+        stamp: ChunkSeq::new[u8](),
+        snapshot: ChunkSeq::new[u8](),
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        docs: ChunkSeq::new[u8](),
+        doc_ends: ChunkSeq::new[u64](),
+    }
+}
+
+// The checkpoint of the authenticated prefix, at `clock`.
+fn checkpoint_at(
+    in request: Request,
+    in previous: Slice[u8],
+    in budget: Slice[u64],
+    in staged: Staged,
+    in clock: Str,
+    in repository: Str,
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    tuf_update_progress(
+        in request.bootstrap_root,
+        in staged.stamp,
+        in staged.snapshot,
+        in clock,
+        in repository,
+        in previous,
+        in budget,
+        in staged.updates.as_slice(),
+        in staged.update_ends.as_slice(),
+    )
+}
+
+// Why the authorized role refuses this target: the verifier's own text.
+fn refusal(
+    in request: Request,
+    in previous: Slice[u8],
+    in budget: Slice[u64],
+    in staged: Staged,
+    in clock: Str,
+    in repository: Str,
+    in target: Str,
+    in data: Slice[u8],
+    downloaded: bool,
+    in fallback: Str,
+) -> TufError eff [Ffi[Crypto]] {
+    let reason = tuf_target_diagnostic(
+        in request.bootstrap_root,
+        in staged.stamp,
+        in staged.snapshot,
+        in clock,
+        in repository,
+        in previous,
+        in budget,
+        in staged.updates.as_slice(),
+        in staged.update_ends.as_slice(),
+        in target,
+        in staged.names.as_slice(),
+        in staged.name_ends.as_slice(),
+        in staged.docs.as_slice(),
+        in staged.doc_ends.as_slice(),
+        in data,
+        downloaded,
+        request.limits.target_bytes,
+    );
+    diagnostic_error(in reason.as_slice(), in fallback)
+}
+
+// Run one update. `progress` ends as the newest checkpoint worth retaining.
+fn run_update(
+    in request: Request,
+    inout source: Source,
+    inout gate: Sink,
+    inout progress: Progress,
+) -> Result[Verified, TufError] eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let limits = request.limits;
+    let _ = check_limits(in limits)?;
+    let local = source.mode == SOURCE_LOCAL;
+    let durable = gate.active;
+    let repository_text = string_of(in request.repository_id.as_slice())?;
+    let repository = repository_text.as_str();
+    let target_text = string_of(in request.target_name.as_slice())?;
+    let target = target_text.as_str();
+    let started = instant_now();
+    let mut initial_size = request.bootstrap_root.len();
+    if request.has_previous {
+        let columns = ck_decode(in request.previous.as_slice(), limits.checkpoint_bytes)?;
+        let count = columns.root_lens.len();
+        if count == 0 {
+            return fail(in "invalid checkpoint root chain");
+        }
+        initial_size = columns.root_lens.try_get(count -% 1).unwrap_or(0);
+    }
+    let planned = tuf_fetch_start(
+        initial_size,
+        limits.metadata_file_bytes,
+        limits.metadata_total_bytes,
+        limits.target_bytes,
+        limits.targets_total_bytes,
+        limits.files,
+        limits.roles,
+        limits.root_updates,
+    );
+    let mut plan = match planned {
+        Option::Some(plan) => plan,
+        Option::None => return fail(in "initial root exceeds metadata limit"),
+    };
+    let budget = limit_words(in limits);
+    let previous = span(in request.previous.as_slice(), 0, request.previous.len());
+    let mut diagnostic = ChunkSeq::new[u8]();
+    let mut wire = ChunkSeq::new[u8]();
+    let start_clock = clock_text(in started)?;
+    let initial = tuf_resume_plan(
+        in request.bootstrap_root,
+        in start_clock.as_str(),
+        in repository,
+        in previous.as_slice(),
+        in budget.as_slice(),
+        local,
+        inout wire,
+        inout diagnostic,
+    );
+    if initial.len() == 0 {
+        return Result::Err(diagnostic_error(in diagnostic.as_slice(), in "invalid trusted root or checkpoint"));
+    }
+    if local {
+        let initial_wire = ck_normalize(in wire.as_slice(), limits.checkpoint_bytes)?;
+        if durable {
+            let _ = sink_commit(inout gate, in initial_wire.as_slice())?;
+        }
+        keep(inout progress, in initial_wire.as_slice());
+        let _ = snapshot_local(inout source, in limits)?;
+        let columns = ck_decode(in initial_wire.as_slice(), limits.checkpoint_bytes)?;
+        let _ = preflight_local(in source, in wire.as_slice(), in columns, in limits)?;
+    }
+    wire = ChunkSeq::new[u8]();
+
+    let mut staged = new_staged();
+    let mut pending = ChunkSeq::new[u8]();
+    let mut document = initial;
+    let mut missing = false;
+    let mut last_sample = started;
+    let mut body = ChunkSeq::new[u8]();
+    let mut have_body = false;
+    let mut done = false;
+    while !done {
+        let mut checkpoint_due = false;
+        let mut path = ChunkSeq::new[u8]();
+        let action = tuf_stage_next(
+            inout plan,
+            in budget.as_slice(),
+            in target,
+            in document,
+            missing,
+            inout checkpoint_due,
+            inout pending,
+            inout path,
+            inout staged.updates,
+            inout staged.update_ends,
+            inout staged.stamp,
+            inout staged.snapshot,
+            inout staged.names,
+            inout staged.name_ends,
+            inout staged.docs,
+            inout staged.doc_ends,
+        );
+        // The planner appended a root or filled a signed top-level document.
+        // Sync its authenticated prefix before any further request.
+        if (durable || local) && checkpoint_due {
+            let now = instant_now();
+            if instant_before(in now, in last_sample) {
+                return Result::Err(clock_back());
+            }
+            last_sample = now;
+            let mut step_wire = ChunkSeq::new[u8]();
+            let mut step_diagnostic = ChunkSeq::new[u8]();
+            let sample = clock_text(in now)?;
+            let accepted = tuf_stage_diagnose(
+                in request.bootstrap_root,
+                in staged.stamp,
+                in staged.snapshot,
+                in sample.as_str(),
+                in repository,
+                in previous.as_slice(),
+                in budget.as_slice(),
+                in staged.updates.as_slice(),
+                in staged.update_ends.as_slice(),
+                inout step_wire,
+                inout step_diagnostic,
+            );
+            if step_wire.len() != 0 {
+                let state = ck_normalize(in step_wire.as_slice(), limits.checkpoint_bytes)?;
+                if durable {
+                    let _ = sink_commit(inout gate, in state.as_slice())?;
+                }
+                if local {
+                    keep(inout progress, in state.as_slice());
+                }
+            }
+            if !accepted {
+                return Result::Err(diagnostic_error(in step_diagnostic.as_slice(), in "TUF metadata verification failed"));
+            }
+        }
+        if action == ACTION_REQUEST_METADATA {
+            match fetch(inout source, KIND_METADATA, in path.as_slice(), plan.max_bytes)? {
+                Option::Some(bytes) => {
+                    document = bytes;
+                    missing = false;
+                },
+                Option::None => {
+                    document = ChunkSeq::new[u8]();
+                    missing = true;
+                },
+            }
+        } else if action == ACTION_REQUEST_TARGET {
+            match fetch(inout source, KIND_TARGET, in path.as_slice(), plan.max_bytes)? {
+                Option::Some(bytes) => {
+                    body = bytes;
+                    have_body = true;
+                    done = true;
+                },
+                Option::None => return Result::Err(not_found(in target)),
+            }
+        } else if action == ACTION_RESOLVE_TARGET {
+            done = true;
+        } else {
+            return Result::Err(plan_error(action));
+        }
+    }
+
+    let staged_at = instant_now();
+    if instant_before(in staged_at, in last_sample) {
+        return Result::Err(clock_back());
+    }
+    let sample_text = clock_text(in staged_at)?;
+    let sample = sample_text.as_str();
+    let graph = tuf_preflight_roles(
+        in budget.as_slice(),
+        in staged.names.as_slice(),
+        in staged.name_ends.as_slice(),
+        in staged.docs.as_slice(),
+        in staged.doc_ends.as_slice(),
+    );
+    if graph != GRAPH_OK {
+        // The offline loader preflights the graph before applying downloaded
+        // metadata, so only the initial state is retained here. A durable
+        // gate has already synced each verified prefix on its own.
+        if !durable && !local {
+            let empty = ChunkSeq::new[u8]();
+            let empty_ends = ChunkSeq::new[u64]();
+            let initial_state = tuf_update_progress(
+                in request.bootstrap_root,
+                in empty,
+                in empty,
+                in sample,
+                in repository,
+                in previous.as_slice(),
+                in budget.as_slice(),
+                in empty.as_slice(),
+                in empty_ends.as_slice(),
+            );
+            let state = ck_normalize(in initial_state.as_slice(), limits.checkpoint_bytes)?;
+            keep(inout progress, in state.as_slice());
+        }
+        return Result::Err(graph_error(graph, in target));
+    }
+
+    let mut data = ChunkSeq::new[u8]();
+    if have_body {
+        let state = checkpoint_at(in request, in previous.as_slice(), in budget.as_slice(), in staged, in sample, in repository);
+        let normal = ck_normalize(in state.as_slice(), limits.checkpoint_bytes)?;
+        keep(inout progress, in normal.as_slice());
+        data = body;
+    } else {
+        let mut prefix = ChunkSeq::new[u8]();
+        let path = tuf_artifact_plan(
+            in request.bootstrap_root,
+            in staged.stamp,
+            in staged.snapshot,
+            in sample,
+            in repository,
+            in previous.as_slice(),
+            in budget.as_slice(),
+            in staged.updates.as_slice(),
+            in staged.update_ends.as_slice(),
+            in target,
+            in staged.names.as_slice(),
+            in staged.name_ends.as_slice(),
+            in staged.docs.as_slice(),
+            in staged.doc_ends.as_slice(),
+            // A signed length has a per-file bound. The transport enforces
+            // the aggregate download budget as well.
+            limits.target_bytes,
+            true,
+            inout prefix,
+        );
+        // A lookup can fail before it reaches signed metadata: recover the
+        // same shorter prefix as the independent checkpoint operation.
+        if prefix.len() == 0 {
+            let state = checkpoint_at(in request, in previous.as_slice(), in budget.as_slice(), in staged, in sample, in repository);
+            let normal = ck_normalize(in state.as_slice(), limits.checkpoint_bytes)?;
+            keep(inout progress, in normal.as_slice());
+        } else {
+            let normal = ck_normalize(in prefix.as_slice(), limits.checkpoint_bytes)?;
+            keep(inout progress, in normal.as_slice());
+        }
+        if path.len() == 0 {
+            let no_bytes = ChunkSeq::new[u8]();
+            return Result::Err(refusal(
+                in request,
+                in previous.as_slice(),
+                in budget.as_slice(),
+                in staged,
+                in sample,
+                in repository,
+                in target,
+                in no_bytes.as_slice(),
+                false,
+                in "TUF target authorization failed",
+            ));
+        }
+        let response = fetch(inout source, KIND_TARGET, in path.as_slice(), plan.target_limit);
+        let found = match response {
+            Result::Ok(Option::Some(bytes)) => Option::Some(bytes),
+            Result::Ok(Option::None) => Option::None,
+            Result::Err(error) => {
+                if !local {
+                    reset_progress(inout progress, in request);
+                }
+                return Result::Err(error);
+            },
+        };
+        match found {
+            Option::Some(bytes) => {
+                data = bytes;
+            },
+            Option::None => {
+                if !local {
+                    reset_progress(inout progress, in request);
+                }
+                return Result::Err(not_found(in target));
+            },
+        }
+    }
+
+    let now = instant_now();
+    if instant_before(in now, in staged_at) {
+        return Result::Err(clock_back());
+    }
+    let verified_text = clock_text(in now)?;
+    let verified_at = verified_text.as_str();
+    let fields = tuf_verified_fields(
+        in request.bootstrap_root,
+        in staged.stamp,
+        in staged.snapshot,
+        in verified_at,
+        in repository,
+        in previous.as_slice(),
+        in budget.as_slice(),
+        in staged.updates.as_slice(),
+        in staged.update_ends.as_slice(),
+        in target,
+        in staged.names.as_slice(),
+        in staged.name_ends.as_slice(),
+        in staged.docs.as_slice(),
+        in staged.doc_ends.as_slice(),
+        in data.as_slice(),
+        plan.target_limit,
+    );
+    if fields.custom.len() == 0 {
+        return Result::Err(refusal(
+            in request,
+            in previous.as_slice(),
+            in budget.as_slice(),
+            in staged,
+            in verified_at,
+            in repository,
+            in target,
+            in data.as_slice(),
+            true,
+            in "TUF artifact verification failed",
+        ));
+    }
+    let checkpoint = ck_normalize(in fields.checkpoint.as_slice(), limits.checkpoint_bytes)?;
+    keep(inout progress, in checkpoint.as_slice());
+    Result::Ok(Verified {
+        length: data.len(),
+        bytes: data,
+        target_name: bytes_of(in target),
+        sha256: fields.sha256,
+        custom: fields.custom,
+        checkpoint,
+        verified_at: bytes_of(in verified_at),
+    })
+}
+
+// A failed artifact response returns the network call to the checkpoint it
+// started from: the retained prefix was only a plan for that download.
+fn reset_progress(inout progress: Progress, in request: Request) {
+    if request.has_previous {
+        progress.wire = span(in request.previous.as_slice(), 0, request.previous.len());
+        progress.held = true;
+    } else {
+        progress.wire = ChunkSeq::new[u8]();
+        progress.held = false;
+    }
+}
+
+// ------------------------------------------------------------- entry points
+
+// The checks a call makes before any file is read: a local call needs a
+// supported target name and a bootstrap root within the metadata bound; a
+// network call needs a relative path. Identity and limits are the planner's.
+fn check_request(in request: Request, local: bool) -> Result[bool, TufError] {
+    let target = string_of(in request.target_name.as_slice())?;
+    if local {
+        if !tuf_valid_name(in target.as_str()) {
+            return fail(in "target name must be a supported ASCII relative path (letters, digits, /._~+@-)");
+        }
+        if request.bootstrap_root.len() > request.limits.metadata_file_bytes {
+            return fail(in "bootstrap root exceeds limit");
+        }
+        return Result::Ok(true);
+    }
+    check_relative(in target.as_str())
+}
+
+fn attempt_of(sink progress: Progress, sink result: Result[Verified, TufError]) -> Attempt {
+    let kept = if progress.held { Option::Some(progress.wire) } else { Option::None };
+    match result {
+        Result::Ok(verified) => Attempt {
+            progress: Option::Some(span(in verified.checkpoint.as_slice(), 0, verified.checkpoint.len())),
+            result: Result::Ok(verified),
+        },
+        Result::Err(error) => Attempt { progress: kept, result: Result::Err(error) },
+    }
+}
+
+fn empty_progress() -> Progress {
+    Progress { wire: ChunkSeq::new[u8](), held: false }
+}
+
+// A store that holds nothing, for calls that persist nothing.
+fn dead_store() -> Store {
+    Store { directory: ChunkSeq::new[u8](), lock_fd: -1, fresh: false, usable: false, counter: 0 }
+}
+
+// Verify one target against `source`. The attempt carries the authenticated
+// progress to retain, also when the result is an error. Nothing is persisted.
+pub fn verify(in request: Request, inout source: Source) -> Attempt eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let mut gate = sink_none(sink dead_store(), request.limits);
+    run_attempt(in request, inout source, inout gate)
+}
+
+fn run_attempt(in request: Request, inout source: Source, inout gate: Sink)
+    -> Attempt eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let mut progress = empty_progress();
+    if source.mode != SOURCE_LOCAL && request.has_previous {
+        keep(inout progress, in request.previous.as_slice());
+    }
+    let checked = check_request(in request, source.mode == SOURCE_LOCAL);
+    let result = match checked {
+        Result::Ok(ok) => run_update(in request, inout source, inout gate, inout progress),
+        Result::Err(error) => Result::Err(error),
+    };
+    attempt_of(sink progress, sink result)
+}
+
+// A durable update. The store supplies the rollback floors and is held, under
+// its lock, until the final checkpoint is persisted; it is released before
+// this returns. Every authenticated prefix is synced before the next request.
+pub fn update(in request: Request, inout source: Source, sink store: Store)
+    -> Result[Verified, TufError] eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let mut held = store;
+    let loaded = store_load(in held, request.limits.checkpoint_bytes);
+    let committed = match loaded {
+        Result::Ok(state) => state,
+        Result::Err(error) => {
+            store_close(inout held);
+            return Result::Err(error);
+        },
+    };
+    let mut asked = Request {
+        repository_id: span(in request.repository_id.as_slice(), 0, request.repository_id.len()),
+        bootstrap_root: span(in request.bootstrap_root.as_slice(), 0, request.bootstrap_root.len()),
+        target_name: span(in request.target_name.as_slice(), 0, request.target_name.len()),
+        previous: ChunkSeq::new[u8](),
+        has_previous: false,
+        limits: request.limits,
+    };
+    if source.mode != SOURCE_LOCAL && request.has_previous {
+        store_close(inout held);
+        return fail(in "durable network update requires store-owned progress");
+    }
+    match committed {
+        Option::Some(wire) => {
+            asked.previous = wire;
+            asked.has_previous = true;
+        },
+        Option::None => {},
+    }
+    let remembered = if asked.has_previous {
+        Option::Some(span(in asked.previous.as_slice(), 0, asked.previous.len()))
+    } else {
+        Option::None
+    };
+    let mut gate = sink_open(sink held, request.limits, sink remembered);
+    let attempt = run_attempt(in asked, inout source, inout gate);
+    let outcome = finish_attempt(sink attempt, inout gate, source.mode != SOURCE_LOCAL);
+    store_close(inout gate.store);
+    outcome
+}
+
+// Commit the last progress even after an ordinary error, a path that
+// requests nothing further, or a partial harvest. A network update has
+// already synced every prefix, and reports a final failure as it is.
+fn finish_attempt(sink attempt: Attempt, inout gate: Sink, network: bool)
+    -> Result[Verified, TufError] eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let Attempt { progress, result } = attempt;
+    if network {
+        return match result {
+            Result::Ok(verified) => {
+                let _ = sink_commit(inout gate, in verified.checkpoint.as_slice())?;
+                Result::Ok(verified)
+            },
+            Result::Err(error) => Result::Err(error),
+        };
+    }
+    match progress {
+        Option::Some(wire) => {
+            match sink_commit(inout gate, in wire.as_slice()) {
+                Result::Ok(done) => {},
+                Result::Err(error) => sink_latch(inout gate, in error.message.as_slice()),
+            }
+        },
+        Option::None => {},
+    }
+    match gate.message {
+        Option::Some(text) => {
+            return Result::Err(error_with(in "durable updater: ", in text.as_slice()));
+        },
+        Option::None => {},
+    }
+    result
+}

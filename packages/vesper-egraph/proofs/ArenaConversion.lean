@@ -52,10 +52,13 @@ theorem conversion_denied (s : ArithmeticSeeds) (b : Builder) (op ty x : UInt32)
   unfold lastConvert at bad
   by_cases zero : op = 0
   · subst op
+    simp only [conversionAt,openK,«Builder::convert$fuel»,«$block_Builder::convert_0$fuel»,
+      «$block_Builder::convert_1$fuel»,«$block_Builder::convert_3$fuel»,«$block_Builder::convert_4$fuel»,
+      beq_self_eq_true,ite_true,fail_frame]
     exact ⟨rfl,rfl⟩
   · simp only [conversionAt,openK,«Builder::convert$fuel»,«$block_Builder::convert_0$fuel»,
       «$block_Builder::convert_2$fuel»,«$block_Builder::convert_3$fuel»,«$block_Builder::convert_4$fuel»,
-      beq_eq_false_iff_ne.mpr zero,decide_eq_true (bad.resolve_left zero),Bool.false_eq_true,ite_false,ite_true]
+      beq_eq_false_iff_ne.mpr zero,decide_eq_true (bad.resolve_left zero),Bool.false_eq_true,ite_false,ite_true,fail_frame]
     exact ⟨rfl,rfl⟩
 
 def observesByte (i : InstData) (source target : UInt32) : Bool :=
