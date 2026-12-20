@@ -69,6 +69,17 @@ use std::{fmt, marker::PhantomData, rc::Rc};
 
 pub mod alloc;
 pub mod events;
+#[cfg(any(
+    all(test, vesper_port),
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod session;
 
 #[cfg(vesper_port)]
 #[rustfmt::skip]
@@ -328,6 +339,53 @@ mod unsupported {
 )))]
 pub use unsupported::{EventSetToken, PerfEventSet, PerfGroup, Snapshot};
 
+#[cfg(not(vesper_port))]
+use rust_checked_delta as checked_delta;
+
+#[cfg(vesper_port)]
+const OK: u32 = 0;
+#[cfg(vesper_port)]
+const UNSCHEDULED: u32 = 6;
+#[cfg(vesper_port)]
+const REGRESSION: u32 = 7;
+#[cfg(vesper_port)]
+const NO_EVENTS: u32 = 8;
+
+#[cfg(vesper_port)]
+fn checked_delta(
+    provider: Provider,
+    before: [u64; COUNTER_PAIR],
+    after: [u64; COUNTER_PAIR],
+    nanos: u64,
+) -> Result<CounterDelta, Unavailable> {
+    let delta = binding::pmu_checked_delta(
+        before[CYCLES_SLOT],
+        before[INSTRUCTIONS_SLOT],
+        after[CYCLES_SLOT],
+        after[INSTRUCTIONS_SLOT],
+        nanos,
+    )
+    .to_value();
+    let (reason, operation) = match delta.status {
+        OK => {
+            return Ok(CounterDelta {
+                provider,
+                cycles: delta.cycles,
+                instructions: delta.instructions,
+                enabled: delta.nanos,
+                running: delta.nanos,
+                _thread_bound: PhantomData,
+            });
+        }
+        REGRESSION => (UnavailableReason::CounterRegression, "counter delta"),
+        UNSCHEDULED => (UnavailableReason::NotFullyScheduled, "window interval"),
+        NO_EVENTS => (UnavailableReason::NoEvents, "window hardware events"),
+        _ => (UnavailableReason::InvalidMetadata, "counter delta"),
+    };
+    Err(Unavailable::new(reason, operation))
+}
+
+#[cfg(any(test, not(vesper_port)))]
 // Used by the RDPMC and kpc providers; neither exists on other targets.
 #[cfg_attr(
     not(any(
@@ -341,7 +399,7 @@ pub use unsupported::{EventSetToken, PerfEventSet, PerfGroup, Snapshot};
     )),
     allow(dead_code)
 )]
-fn checked_delta(
+fn rust_checked_delta(
     provider: Provider,
     before: [u64; COUNTER_PAIR],
     after: [u64; COUNTER_PAIR],
@@ -548,15 +606,11 @@ mod delta_tests {
     #[cfg(vesper_port)]
     mod windows {
         use super::*;
-        const OK: u32 = 0;
         const WRONG_OWNER: u32 = 1;
         const ACTIVE: u32 = 2;
         const EXHAUSTED: u32 = 3;
         const STALE: u32 = 4;
         const READ_FAILED: u32 = 5;
-        const UNSCHEDULED: u32 = 6;
-        const REGRESSION: u32 = 7;
-        const NO_EVENTS: u32 = 8;
         const OWNER: u64 = 17;
 
         fn state(origin: u64, generation: u64) -> binding::repr::WindowState {
@@ -593,8 +647,18 @@ mod delta_tests {
                                         d,
                                     )
                                     .to_value();
-                                    let want = match checked_delta(provider, [a, b], [c, d], nanos)
-                                    {
+                                    let expected =
+                                        rust_checked_delta(provider, [a, b], [c, d], nanos);
+                                    let fields = |d: &CounterDelta| {
+                                        (d.provider, d.cycles, d.instructions, d.enabled, d.running)
+                                    };
+                                    assert_eq!(
+                                        checked_delta(provider, [a, b], [c, d], nanos)
+                                            .as_ref()
+                                            .map(fields),
+                                        expected.as_ref().map(fields)
+                                    );
+                                    let want = match expected {
                                         Ok(delta) => (
                                             OK,
                                             delta.cycles(),
@@ -668,7 +732,8 @@ mod delta_tests {
                         assert_eq!(delta.status, OK);
                         (delta.cycles, delta.instructions, delta.nanos)
                     } else {
-                        let delta = checked_delta(Provider::LinuxRdpmc, before, after, ns).unwrap();
+                        let delta =
+                            rust_checked_delta(Provider::LinuxRdpmc, before, after, ns).unwrap();
                         (delta.cycles(), delta.instructions(), delta.running_nanos())
                     };
                     black_box(result);

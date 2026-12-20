@@ -1,0 +1,238 @@
+// One protection key plus the page-aligned regions tagged with it (the `IsolationDomain` of
+// crates/vesper-ffi/src/isolation.rs). The domain is a linear value: `close` unmaps the regions
+// and then frees the key, so a key is never reused while pages carry it, and a domain that is
+// dropped without `close` does not compile.
+use self::hw::{
+    alloc_key,
+    copy_in,
+    copy_out,
+    free_key,
+    map_tagged,
+    mechanism,
+    monotonic_nanos,
+    read_register,
+    revoked,
+    rights,
+    unmap,
+    write_register,
+};
+use self::types::{
+    DomainError,
+    MAX_REGIONS,
+    MAX_REGION_BYTES,
+    Mechanism,
+    Revoke,
+    Rights,
+    UnavailableReason,
+};
+
+// Bytes of the heap cell whose address is a domain's token.
+const TOKEN_BYTES: u64 = 8;
+
+// Names one region of one domain. It carries the domain's generation and token, not its key: a
+// freed key can be handed to a later domain, and an id from the old domain must not resolve
+// there. The token is the address of a heap cell the domain owns until `domain_close`, so two
+// live domains never share one; the generation (the monotonic clock at creation) tells apart a
+// later domain that reuses the address.
+@derive(Eq)
+pub copy struct RegionId {
+    pub domain: u64,
+    pub owner: u64,
+    pub index: u64,
+}
+
+pub linear struct Domain {
+    key: i32,
+    generation: u64,
+    token: u64,
+    mechanism: Mechanism,
+    bases: ChunkSeq[u64],
+    lens: ChunkSeq[u64],
+    mapped: ChunkSeq[u64],
+}
+
+// Whether this host can isolate, and with which mechanism. It allocates and frees one key to
+// confirm the kernel supports it.
+pub fn probe() -> Result[Mechanism, UnavailableReason] eff [Ffi[Isolation]] {
+    match alloc_key() {
+        Result::Err(reason) => Result::Err[Mechanism, UnavailableReason](reason),
+        Result::Ok(key) => {
+            free_key(key);
+            Result::Ok[Mechanism, UnavailableReason](mechanism())
+        },
+    }
+}
+
+// Allocate a protection key, or report why isolation is unavailable. The generation is the
+// monotonic clock, so two domains of one process never share one.
+pub fn domain_new() -> Result[Domain, UnavailableReason] eff [Ffi[Isolation]] {
+    match alloc_key() {
+        Result::Err(reason) => Result::Err[Domain, UnavailableReason](reason),
+        Result::Ok(key) =>
+            Result::Ok[Domain, UnavailableReason](Domain {
+                key,
+                generation: monotonic_nanos(),
+                token: Isolation::malloc(TOKEN_BYTES),
+                mechanism: mechanism(),
+                bases: ChunkSeq::new[u64](),
+                lens: ChunkSeq::new[u64](),
+                mapped: ChunkSeq::new[u64](),
+            }),
+    }
+}
+
+// Unmap every region, then free the key.
+pub fn domain_close(sink d: Domain) eff [Ffi[Isolation]] {
+    let Domain { key, generation: _, token, mechanism: _, bases, lens: _, mapped } = d;
+    let n = bases.len();
+    for i in 0..n {
+        unmap(bases.try_get(i).unwrap_or(0), mapped.try_get(i).unwrap_or(0));
+    }
+    free_key(key);
+    let _ = Isolation::free(token);
+}
+
+// The key as the hardware numbers it, for work that runs without the domain.
+pub fn domain_key_raw(in d: Domain) -> i32 {
+    d.key
+}
+
+pub fn domain_mechanism(in d: Domain) -> Mechanism {
+    d.mechanism
+}
+
+// The hardware protection key number.
+pub fn domain_key(in d: Domain) -> u64 {
+    widen_u64(wrapping_u32(d.key))
+}
+
+// Map a zeroed region of at least `len` bytes tagged with this domain's key.
+pub fn add_region(inout d: Domain, len: u64) -> Result[RegionId, DomainError] eff [Ffi[Isolation]] {
+    if len == 0 || len > MAX_REGION_BYTES {
+        return Result::Err[RegionId, DomainError](DomainError::RegionLength(len));
+    }
+    if d.bases.len() >= MAX_REGIONS {
+        return Result::Err[RegionId, DomainError](DomainError::RegionBudget);
+    }
+    match map_tagged(len, d.key) {
+        Result::Err(e) => Result::Err[RegionId, DomainError](e),
+        Result::Ok(m) => {
+            d.bases.push(m.base);
+            d.lens.push(len);
+            d.mapped.push(m.mapped);
+            Result::Ok[RegionId, DomainError](RegionId {
+                domain: d.generation,
+                owner: d.token,
+                index: wrapping_sub(d.bases.len(), 1),
+            })
+        },
+    }
+}
+
+fn known(in d: Domain, id: RegionId) -> bool {
+    id.domain == d.generation && id.owner == d.token && id.index < d.bases.len()
+}
+
+// Usable length of a region.
+pub fn region_len(in d: Domain, id: RegionId) -> Result[u64, DomainError] {
+    if !known(in d, id) {
+        return Result::Err[u64, DomainError](DomainError::UnknownRegion);
+    }
+    Result::Ok[u64, DomainError](d.lens.try_get(id.index).unwrap_or(0))
+}
+
+// Base address of a region (page aligned), for passing to foreign code: an integer, not a
+// permission.
+pub fn region_address(in d: Domain, id: RegionId) -> Result[u64, DomainError] {
+    if !known(in d, id) {
+        return Result::Err[u64, DomainError](DomainError::UnknownRegion);
+    }
+    Result::Ok[u64, DomainError](d.bases.try_get(id.index).unwrap_or(0))
+}
+
+fn bounds(in d: Domain, id: RegionId, offset: u64, len: u64) -> Result[u64, DomainError] {
+    if !known(in d, id) {
+        return Result::Err[u64, DomainError](DomainError::UnknownRegion);
+    }
+    let region = d.lens.try_get(id.index).unwrap_or(0);
+    if offset > region || len > wrapping_sub(region, offset) {
+        return Result::Err[u64, DomainError](DomainError::OutOfBounds(offset, len, region));
+    }
+    Result::Ok[u64, DomainError](wrapping_add(d.bases.try_get(id.index).unwrap_or(0), offset))
+}
+
+// Copy region bytes out. Faults (SIGSEGV) under `with_revoked(RevokeAccess, ..)`.
+pub fn region_read(
+    in d: Domain,
+    id: RegionId,
+    offset: u64,
+    inout dst: Slice[u8]
+) -> Result[Unit, DomainError] eff [Ffi[Isolation]] {
+    match bounds(in d, id, offset, dst.len()) {
+        Result::Err(e) => Result::Err[Unit, DomainError](e),
+        Result::Ok(at) => {
+            copy_out(at, inout dst);
+            Result::Ok[Unit, DomainError](())
+        },
+    }
+}
+
+// Copy bytes into a region. Faults (SIGSEGV) under any `with_revoked`.
+pub fn region_write(
+    in d: Domain,
+    id: RegionId,
+    offset: u64,
+    in data: Slice[u8]
+) -> Result[Unit, DomainError] eff [Ffi[Isolation]] {
+    match bounds(in d, id, offset, data.len()) {
+        Result::Err(e) => Result::Err[Unit, DomainError](e),
+        Result::Ok(at) => {
+            copy_in(at, in data);
+            Result::Ok[Unit, DomainError](())
+        },
+    }
+}
+
+// The current thread's rights to this domain's regions.
+pub fn domain_rights(in d: Domain) -> Rights eff [Ffi[Isolation]] {
+    rights(read_register(), d.key)
+}
+
+// Remove this thread's `revoke` rights to the domain's key: the register value to restore, or
+// `None` (with the register restored) when the hardware still reports a revoked right.
+pub fn revoke_now(key: i32, revoke: Revoke) -> Option[u64] eff [Ffi[Isolation]] {
+    let saved = read_register();
+    write_register(revoked(saved, key, revoke));
+    let now = rights(read_register(), key);
+    let applied = !now.write && (revoke == Revoke::RevokeWrite || !now.read);
+    if !applied {
+        write_register(saved);
+        return Option::None;
+    }
+    Option::Some[u64](saved)
+}
+
+// Put back the register value `revoke_now` returned.
+pub fn restore_rights(saved: u64) eff [Ffi[Isolation]] {
+    write_register(saved);
+}
+
+// Run `body` with this thread's `revoke` rights to every region of the domain removed, and
+// restore the previous register value when `body` returns. The body must not abort with a
+// builtin fault (the register stays revoked if it does). `None`, without running the body, when
+// the hardware still reports a revoked right.
+pub fn with_revoked[C, R, e: eff](
+    in d: Domain,
+    revoke: Revoke,
+    in ctx: C,
+    body: fn(in C) -> R eff [e]
+) -> Option[R] eff [Ffi[Isolation] | e] {
+    match revoke_now(d.key, revoke) {
+        Option::None => Option::None,
+        Option::Some(saved) => {
+            let r = body(in ctx);
+            restore_rights(saved);
+            Option::Some[R](r)
+        },
+    }
+}

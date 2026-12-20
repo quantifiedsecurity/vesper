@@ -9,7 +9,6 @@ use @vesper/bench-pmu::{
     perf_group_enable,
     perf_group_disable_and_read,
     perf_group_close,
-    sign_extend_pmc,
 };
 use @vesper-std/cpu::{aarch64_pmccntr, aarch64_pmevcntr, x86_rdpmc};
 pub use self::extended::{
@@ -42,6 +41,8 @@ use @vesper/bench-pmu-port::{
     pmu_before,
     pmu_begin_status,
     pmu_end_status,
+    pmu_page_count,
+    pmu_page_status,
 };
 
 const PID_SHIFT: u64 = 32;
@@ -84,11 +85,8 @@ const TIME_RUNNING: u64 = 32;
 const CAPABILITIES: u64 = 40;
 const COUNTER_WIDTH: u64 = 48;
 const CAP_USER_RDPMC: u64 = 4;
-const MAX_BITS: u16 = 64;
 const WRITING: u32 = 1;
 pub const OK: u32 = 0;
-const DISABLED: u32 = 1;
-const UNSCHEDULED: u32 = 2;
 const INVALID: u32 = 3;
 const CONTENDED: u32 = 4;
 const MAX_ATTEMPTS: u32 = 1024;
@@ -134,24 +132,16 @@ fn decode(in header: Slice[u8], raw: u64, arm: bool) -> PageReading {
         return unavailable(INVALID);
     }
     let flags = header.try_read_u64_le(CAPABILITIES).unwrap_or(0);
-    if (flags & CAP_USER_RDPMC) == 0 {
-        return unavailable(DISABLED);
-    }
     let index = header.try_read_u32_le(INDEX).unwrap_or(0);
-    if arm && index > ARM_CYCLE_INDEX {
-        return unavailable(INVALID);
-    }
-    if index == 0 {
-        return unavailable(UNSCHEDULED);
-    }
     let width = wrapping_u16(header.try_read_u64_le(COUNTER_WIDTH).unwrap_or(0));
-    if width == 0 || width > MAX_BITS {
-        return unavailable(INVALID);
+    let status = pmu_page_status(flags, index, width, arm);
+    if status != OK {
+        return unavailable(status);
     }
     let offset = header.try_read_u64_le(OFFSET).unwrap_or(0);
     PageReading {
         status: OK,
-        count: offset +% wrapping_u64(sign_extend_pmc(raw, width)),
+        count: pmu_page_count(offset, raw, width),
         time_enabled: header.try_read_u64_le(TIME_ENABLED).unwrap_or(0),
         time_running: header.try_read_u64_le(TIME_RUNNING).unwrap_or(0),
     }

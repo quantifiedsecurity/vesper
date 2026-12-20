@@ -6,6 +6,7 @@ pub use @vesper/warp-tls::authenticate::{
     trust_store_anchor,
     trust_store_crl,
 };
+use @vesper/aegis::decode_pem_certificates;
 use @vesper/crypto::{CryptoError, ct_eq, random, wipe, zeros};
 use @vesper/warp-tls::authenticate::verified_key;
 use @vesper/warp-tls::schedule::{
@@ -83,6 +84,11 @@ const CLOSE_NOTIFY: u8 = 0;
 const NEW_TICKET: u64 = 4;
 const KEY_UPDATE: u64 = 24;
 const UPDATE_SIZE: u64 = MESSAGE_HEADER + 1;
+// A PEM bundle that decodes to certificates reports their count above
+// the status bits.
+const PEM_STATUS_BITS: u64 = 3;
+const PEM_SPAN_WORDS: u64 = 2;
+const MAX_PEM_ANCHORS: u64 = 256;
 const P256_BYTES: u64 = 65;
 const ED_BYTES: u64 = 32;
 
@@ -575,4 +581,48 @@ pub fn tls_close(inout client: TlsClient) eff [Ffi[Crypto], Fail[TlsError]] {
         };
     }
     retire(inout client);
+}
+
+// Add every CERTIFICATE block of a PEM bundle as a trust anchor. Report how
+// many were added: zero for an empty, malformed or oversized bundle.
+fn trust_pem(inout trust.{bytes, roots}: TrustStore, in pem: Slice[u8]) -> u64 {
+    let mut der = zeros(pem.len());
+    let mut spans = ChunkSeq::new[u64]();
+    for _ in 0..(MAX_PEM_ANCHORS *% PEM_SPAN_WORDS) {
+        spans.push(0);
+    }
+    let status = decode_pem_certificates(
+        in pem,
+        inout der.as_slice_mut(),
+        inout spans.as_slice_mut(),
+    );
+    let count = status >> PEM_STATUS_BITS;
+    if count == 0 || count > MAX_PEM_ANCHORS {
+        return 0;
+    }
+    let bytes = der.as_slice();
+    for i in 0..count {
+        let start = spans.try_get(i *% PEM_SPAN_WORDS).unwrap_or(0);
+        let end = spans.try_get(i *% PEM_SPAN_WORDS +% 1).unwrap_or(0);
+        if !trust_store_anchor(inout trust, in bytes[start..end]) {
+            return 0;
+        }
+    }
+    count
+}
+
+// The number of trust anchors in a PEM bundle.
+pub fn tls_anchors(in pem: Slice[u8]) -> u64 {
+    let mut trust = trust_store_new(false);
+    trust_pem(inout trust, in pem)
+}
+
+// Verify the broker against the bundle's anchors at Unix time now_secs.
+pub fn tls_client_pem(in host: Slice[u8], in pem: Slice[u8], now_secs: u64) -> TlsClient
+    eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut trust = trust_store_new(false);
+    if trust_pem(inout trust, in pem) == 0 {
+        Fail::raise(TlsError::BadConfiguration);
+    }
+    tls_client_trusted(in host, in "".as_bytes(), inout trust, now_secs)
 }

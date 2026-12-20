@@ -1,13 +1,15 @@
 //! Snapshot metadata adapter. Keep the ABI conversion bounded, including
 //! for a private slot with one million zero pages. Do not read any CAS files
 //! or materialize mappings until both validation passes succeed.
+#[cfg(test)]
+use crate::Permission;
 use crate::binding::{
     snapshot_index_build, snapshot_index_empty, snapshot_index_query, snapshot_limits,
     snapshot_mapping_at, snapshot_mappings_append, snapshot_mappings_new, snapshot_pages,
     snapshot_slot,
 };
 use crate::port_types::{SnapshotBlob, SnapshotLimits, SnapshotPage, SnapshotSlot};
-use crate::{CasPage, Error, Limits, PageMapping, Permission, SlotSnapshot};
+use crate::{CasPage, Error, Limits, PageMapping, SlotSnapshot};
 use vesper_loom_cas::{Domain, ObjectKind};
 
 const BATCH_PAGES: usize = 256;
@@ -27,25 +29,6 @@ impl From<Limits> for SnapshotLimits {
             guest_bytes: limits.guest_bytes,
             blob_bytes: limits.blob_bytes,
             pair_checks: limits.pair_checks as u64,
-        }
-    }
-}
-
-impl From<CasPage> for SnapshotBlob {
-    fn from(page: CasPage) -> Self {
-        let digest = page.object.digest.as_bytes();
-        let [a, b, c, d] = digest.as_chunks::<{ size_of::<u64>() }>().0 else {
-            unreachable!("BLAKE3 identity has four words")
-        };
-        Self {
-            artifact_blob: page.object.domain == Domain::Artifact
-                && page.object.kind == ObjectKind::Blob,
-            length: page.object_len,
-            offset: page.offset,
-            digest0: u64::from_le_bytes(*a),
-            digest1: u64::from_le_bytes(*b),
-            digest2: u64::from_le_bytes(*c),
-            digest3: u64::from_le_bytes(*d),
         }
     }
 }
@@ -71,45 +54,6 @@ impl TryFrom<SnapshotBlob> for CasPage {
             object_len: blob.length,
             offset: blob.offset,
         })
-    }
-}
-
-impl From<PageMapping> for SnapshotPage {
-    fn from(page: PageMapping) -> Self {
-        match page {
-            PageMapping::Zero => Self::Zero,
-            PageMapping::PrivateCow(page) => Self::PrivateCow(page.into()),
-            PageMapping::ReadOnlyCas(page) => Self::ReadOnly(page.into()),
-        }
-    }
-}
-
-impl From<&SlotSnapshot> for SnapshotSlot {
-    fn from(entry: &SlotSnapshot) -> Self {
-        let s = entry.slot;
-        Self {
-            vm_id: s.vm_id,
-            slot_id: s.slot_id,
-            guest: s.guest_start,
-            host: s.host_virtual_start,
-            length: s.byte_len,
-            pages: entry.pages.len() as u64,
-            shared: match s.permission {
-                Permission::Private => None,
-                Permission::ReadOnlyCas {
-                    object,
-                    object_len,
-                    offset,
-                } => Some(
-                    CasPage {
-                        object,
-                        object_len,
-                        offset,
-                    }
-                    .into(),
-                ),
-            },
-        }
     }
 }
 
@@ -196,42 +140,9 @@ impl crate::SnapshotMap {
     }
 }
 
-// Read from the object path supplied by Loom, including non-UTF-8 roots.
-// Only the Vesper reader can expose a page after whole-blob validation.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) fn read_artifact(
-    store: &vesper_loom_cas::Store,
-    page: CasPage,
-    limit: u64,
-) -> Result<Box<[u8; crate::PAGE_BYTES]>, Error> {
-    use crate::artifact_binding::{ArtifactError, read_artifact_page};
-    use std::io::{self, ErrorKind};
-    use std::os::unix::ffi::OsStrExt;
-
-    page.validate(limit)?;
-    let mut output = Box::new([0; crate::PAGE_BYTES]);
-    read_artifact_page(
-        store.object_path(&page.object).as_os_str().as_bytes(),
-        page.object_len,
-        page.offset,
-        limit,
-        page.object.digest.as_bytes(),
-        &mut *output,
-    )
-    .map_err(|error| match error {
-        ArtifactError::UnsafeObject => Error::UnsafeObject,
-        ArtifactError::WrongLength => Error::WrongLength,
-        ArtifactError::CorruptObject => Error::CorruptObject,
-        ArtifactError::InvalidPageRange => Error::InvalidPageRange,
-        ArtifactError::InvalidInput => Error::Io(ErrorKind::InvalidInput),
-        ArtifactError::UnexpectedEof => Error::Io(ErrorKind::UnexpectedEof),
-        ArtifactError::Io(code) => Error::from(io::Error::from_raw_os_error(code as i32)),
-    })?;
-    Ok(output)
-}
-
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "vesper-port")]
     use std::hint::black_box;
 
     use super::*;
@@ -450,6 +361,78 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_differential() {
+        let limits = Limits::default();
+        let mut cases = 0;
+        let object = blob_id(Domain::Artifact, b"snapshot gate");
+        for count in [1, 2, BATCH_PAGES - 1, BATCH_PAGES, BATCH_PAGES + 1] {
+            for backing in [None, Some(object)] {
+                let base = slot(backing, count);
+                let last = base.slot.byte_len - PAGE_SIZE_4K;
+                let aligned_max = u64::MAX - (PAGE_SIZE_4K - 1);
+                for guest in [0, 1, PAGE_SIZE_4K, aligned_max - last, u64::MAX] {
+                    for host in [0, 1, last, aligned_max, u64::MAX] {
+                        for length in [0, 1, base.slot.byte_len, last, u64::MAX] {
+                            let mut current = base.clone();
+                            current.slot.guest_start = guest;
+                            current.slot.host_virtual_start = host;
+                            current.slot.byte_len = length;
+                            compare(&[current], limits);
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let slots = shuffled_slots();
+        let rust = SnapshotMap::rust_validate(&slots, limits).unwrap();
+        let map = SnapshotMap::validate(&slots, limits).unwrap();
+        for vm in [0, 1, 2, 3, 4, u64::MAX] {
+            for entry in &rust {
+                let id = entry.slot.slot_id;
+                let expected = rust
+                    .iter()
+                    .find(|row| row.slot.vm_id == vm && row.slot.slot_id == id);
+                let got = map.locate(vm, SnapshotQuery::SlotId(id));
+                assert_eq!(
+                    got.map(|(row, _, _)| row.slot),
+                    expected.map(|row| row.slot).ok_or(Error::UnknownFault)
+                );
+                cases += 1;
+                for addr in [
+                    entry.guest.start().wrapping_sub(1),
+                    entry.guest.start(),
+                    entry.guest.start() + PAGE_SIZE_4K,
+                    entry.guest.end() - 1,
+                    entry.guest.end(),
+                    u64::MAX,
+                ] {
+                    let expected = rust
+                        .iter()
+                        .find(|row| row.slot.vm_id == vm && row.guest.contains(addr))
+                        .map(|row| {
+                            let index = ((addr - row.guest.start()) / PAGE_SIZE_4K) as usize;
+                            (
+                                row.slot,
+                                index,
+                                addr - addr % PAGE_SIZE_4K,
+                                row.pages[index],
+                            )
+                        })
+                        .ok_or(Error::UnknownFault);
+                    let got = map.locate(vm, SnapshotQuery::Fault(addr)).and_then(
+                        |(row, index, aligned)| Ok((row.slot, index, aligned, row.mapping(index)?)),
+                    );
+                    assert_eq!(got, expected);
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 12_002);
+        println!("\nflip-gate differential differences=0 cases={cases}");
+    }
+
+    #[test]
     fn shuffled_index_preserves_original_rows_for_both_queries() {
         let slots = shuffled_slots();
         let limits = Limits::default();
@@ -522,6 +505,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "vesper-port")]
     #[test]
     #[ignore = "benchmark, run in release with --ignored --nocapture"]
     fn abba_snapshot_fault_lookup() {
@@ -564,6 +548,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "vesper-port")]
     #[test]
     #[ignore = "benchmark, run in release with --ignored --nocapture"]
     fn abba_snapshot_map() {
@@ -589,143 +574,6 @@ mod tests {
                     .unwrap()
                     .slot_count() as u64
             },
-        );
-    }
-}
-
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-mod artifact_tests {
-    use super::*;
-    use crate::artifact_binding::{ArtifactError, read_artifact_page};
-    use crate::{PAGE_BYTES, PAGE_SIZE_4K, rust_read_page};
-    use std::{fs, hint::black_box, os::unix::ffi::OsStrExt};
-    use vesper_loom_cas::Store;
-
-    fn fixture(pages: usize) -> (tempfile::TempDir, Store, CasPage) {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Store::open(temp.path()).unwrap();
-        let mut bytes = vec![0; pages * PAGE_BYTES];
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = (i ^ (i / PAGE_BYTES)) as u8;
-        }
-        let page = CasPage {
-            object: store.put_blob(Domain::Artifact, &bytes).unwrap().id,
-            object_len: bytes.len() as u64,
-            offset: bytes.len() as u64 - PAGE_SIZE_4K,
-        };
-        (temp, store, page)
-    }
-
-    #[test]
-    fn verified_reads_match_on_odd_tree_sizes_and_hard_links() {
-        for pages in [1, 2, 3, 5, 17, 31] {
-            let (temp, store, mut page) = fixture(pages);
-            let limit = page.object_len;
-            for i in 0..pages {
-                page.offset = i as u64 * PAGE_SIZE_4K;
-                let expected = rust_read_page(&store, page, limit).unwrap();
-                let actual = read_artifact(&store, page, limit).unwrap();
-                assert_eq!(expected, actual);
-            }
-            fs::hard_link(store.object_path(&page.object), temp.path().join("alias")).unwrap();
-            assert_eq!(
-                rust_read_page(&store, page, limit),
-                Err(Error::UnsafeObject)
-            );
-            assert_eq!(read_artifact(&store, page, limit), Err(Error::UnsafeObject));
-        }
-    }
-
-    #[test]
-    fn changes_outside_the_requested_page_also_fail_verification() {
-        use std::ffi::OsStr;
-
-        let (temp, store, page) = fixture(3);
-        let file = store.object_path(&page.object);
-        let alias = temp.path().join(OsStr::from_bytes(b"non-utf8-\xff"));
-        fs::rename(file, &alias).unwrap();
-        let path = alias.as_os_str().as_bytes();
-        let id = page.object.digest.as_bytes();
-        let n = page.object_len;
-        let mut output = [0; PAGE_BYTES];
-        read_artifact_page(path, n, page.offset, n, id, &mut output).unwrap();
-        let mut changed = fs::read(&alias).unwrap();
-        assert_eq!(&output, &changed[page.offset as usize..]);
-        changed[0] ^= 1;
-        let wrong = vesper_loom_cas::blob_id(Domain::Artifact, &changed);
-        assert_eq!(
-            read_artifact_page(
-                path,
-                n,
-                page.offset,
-                n,
-                wrong.digest.as_bytes(),
-                &mut output
-            ),
-            Err(ArtifactError::CorruptObject)
-        );
-        assert_eq!(&output, &changed[page.offset as usize..]);
-    }
-
-    #[test]
-    fn failures_never_write_to_the_destination() {
-        let (_temp, store, page) = fixture(3);
-        let file = store.object_path(&page.object);
-        let path = file.as_os_str().as_bytes();
-        let id = *page.object.digest.as_bytes();
-        let n = page.object_len;
-        let initial = [0xa5; PAGE_BYTES];
-        let mut actual = initial;
-        for byte in 0..id.len() {
-            let mut wrong = id;
-            wrong[byte] ^= 1;
-            assert_eq!(
-                read_artifact_page(path, n, page.offset, n, &wrong, &mut actual),
-                Err(ArtifactError::CorruptObject)
-            );
-            assert_eq!(actual, initial);
-        }
-        for (length, offset, limit) in [
-            (n, 0, n - 1),
-            (Limits::MAX_BLOB_BYTES + PAGE_SIZE_4K, 0, u64::MAX),
-            (n, 1, n),
-            (n, n, n),
-            (n, u64::MAX, n),
-            (n - 1, 0, n),
-            (0, 0, 0),
-        ] {
-            assert_eq!(
-                read_artifact_page(path, length, offset, limit, &id, &mut actual),
-                Err(ArtifactError::InvalidPageRange)
-            );
-        }
-        assert_eq!(
-            read_artifact_page(path, n, 0, n, &id, &mut actual[..PAGE_BYTES - 1]),
-            Err(ArtifactError::InvalidPageRange)
-        );
-        assert_eq!(
-            read_artifact_page(path, n, 0, n, &id[1..], &mut actual),
-            Err(ArtifactError::InvalidPageRange)
-        );
-        assert_eq!(
-            read_artifact_page(b"bad\0path", n, 0, n, &id, &mut actual),
-            Err(ArtifactError::InvalidInput)
-        );
-        assert_eq!(actual, initial);
-    }
-
-    #[test]
-    #[ignore = "benchmark, run in release with --ignored --nocapture"]
-    fn abba_artifact_page() {
-        let (_temp, store, page) = fixture(16);
-        let limit = page.object_len;
-        let rust = || rust_read_page(black_box(&store), page, limit).unwrap();
-        let port = || read_artifact(black_box(&store), page, limit).unwrap();
-        assert_eq!(rust(), port());
-        crate::port_abba::gate(
-            "artifact_page",
-            || u64::from(black_box(rust())[0]),
-            || u64::from(black_box(port())[0]),
         );
     }
 }

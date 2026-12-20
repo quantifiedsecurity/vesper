@@ -1,8 +1,6 @@
 //! Page sources a lazy-restore server fills missing pages from.
 #![forbid(unsafe_code)]
 
-#[cfg(not(feature = "vesper-port"))]
-use crate::UffdPageAction;
 use crate::{Error, PAGE_BYTES, SnapshotMap};
 use vesper_loom_cas::Store;
 
@@ -53,12 +51,7 @@ pub trait PageSource {
 pub struct CasSlotSource<'a> {
     map: &'a SnapshotMap,
     store: &'a Store,
-    #[cfg(feature = "vesper-port")]
     slot: &'a crate::ValidatedSlot,
-    #[cfg(not(feature = "vesper-port"))]
-    vm_id: u64,
-    #[cfg(not(feature = "vesper-port"))]
-    guest_start: u64,
     pages: usize,
 }
 impl SnapshotMap {
@@ -68,27 +61,12 @@ impl SnapshotMap {
         vm_id: u64,
         slot_id: u32,
     ) -> Result<CasSlotSource<'a>, Error> {
-        #[cfg(feature = "vesper-port")]
         let (slot, _, _) = self.locate(vm_id, crate::port_types::SnapshotQuery::SlotId(slot_id))?;
-        #[cfg(not(feature = "vesper-port"))]
-        let slot = self
-            .slots
-            .iter()
-            .find(|s| s.slot.vm_id == vm_id && s.slot.slot_id == slot_id)
-            .ok_or(Error::UnknownFault)?;
         Ok(CasSlotSource {
             map: self,
             store,
-            #[cfg(feature = "vesper-port")]
             slot,
-            #[cfg(feature = "vesper-port")]
             pages: usize::try_from(slot.pages.as_ref().received()).map_err(|_| Error::Overflow)?,
-            #[cfg(not(feature = "vesper-port"))]
-            vm_id,
-            #[cfg(not(feature = "vesper-port"))]
-            guest_start: slot.guest.start(),
-            #[cfg(not(feature = "vesper-port"))]
-            pages: slot.pages.len(),
         })
     }
 }
@@ -97,31 +75,11 @@ impl PageSource for CasSlotSource<'_> {
         self.pages
     }
     fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
-        #[cfg(feature = "vesper-port")]
-        {
-            match self.slot.mapping(index)? {
-                crate::PageMapping::Zero => Ok(PageFill::Zero),
-                crate::PageMapping::ReadOnlyCas(page) | crate::PageMapping::PrivateCow(page) => {
-                    crate::read_page(self.store, page, self.map.limits.blob_bytes)
-                        .map(PageFill::Owned)
-                }
+        match self.slot.mapping(index)? {
+            crate::PageMapping::Zero => Ok(PageFill::Zero),
+            crate::PageMapping::ReadOnlyCas(page) | crate::PageMapping::PrivateCow(page) => {
+                crate::read_page(self.store, page, self.map.limits.blob_bytes).map(PageFill::Owned)
             }
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        {
-            if index >= self.pages {
-                return Err(Error::UnknownFault);
-            }
-            let delta = u64::try_from(index)
-                .map_err(|_| Error::Overflow)?
-                .checked_mul(crate::PAGE_SIZE_4K)
-                .ok_or(Error::Overflow)?;
-            let gpa = self.guest_start.checked_add(delta).ok_or(Error::Overflow)?;
-            let page = self.map.resolve(self.store, self.vm_id, gpa)?;
-            Ok(match page.action() {
-                UffdPageAction::ZeroPage4K => PageFill::Zero,
-                _ => PageFill::Owned(page.into_bytes()),
-            })
         }
     }
 }

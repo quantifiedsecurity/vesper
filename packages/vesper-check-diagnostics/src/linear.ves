@@ -1604,7 +1604,7 @@ fn failing_op(in st: Proof, ex: Ex) -> bool {
 // Whether a call around the use `e` of `root` names `root` before it (a
 // loan the move would break, E0301). A call starting before the function
 // (`scope`) is generated code whose span reaches into it.
-fn earlier_in_call(in ck: Ck, e: u32, root: u32, scope: u64) -> bool {
+fn earlier_in_call(in ck: Ck, e: u32, root: u32, scope: u64, scope_end: u64) -> bool {
     let moved = ck.ex(e);
     let mut next = ck.next_enclosing(0, moved.start, moved.end);
     loop {
@@ -1614,7 +1614,11 @@ fn earlier_in_call(in ck: Ck, e: u32, root: u32, scope: u64) -> bool {
         let i = next;
         next = ck.next_enclosing(i +% 1, moved.start, moved.end);
         let around = ck.ex(wrapping_u32(i));
-        if around.kind != E_CALL || wrapping_u32(i) == e || around.start < scope {
+        if around.kind != E_CALL
+            || wrapping_u32(i) == e
+            || around.start < scope
+            || (moved.end <= scope_end && around.end > scope_end)
+        {
             continue;
         }
         if around.start > moved.start || around.end < moved.end {
@@ -1721,7 +1725,7 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     }
     if b.lin == LIN_NO {
         if b.drop == DROP_YES && own && b.owned && !b.consumed {
-            if earlier_in_call(in ck, e, ex.x, st.scope) {
+            if earlier_in_call(in ck, e, ex.x, st.scope, st.scope_end) {
                 st.ok = false;
                 return;
             }
@@ -1780,7 +1784,7 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         set_bound(inout st, i, b);
         return;
     }
-    if !b.owned || earlier_in_call(in ck, e, ex.x, st.scope) {
+    if !b.owned || earlier_in_call(in ck, e, ex.x, st.scope, st.scope_end) {
         st.ok = false;
         return;
     }
@@ -3446,6 +3450,24 @@ fn handled_type(inout ck: Ck, ex: Ex, ty: u32) -> u32 {
 // Whether the pattern `pat` binds `name`.
 pub fn pattern_binds(in ck: Ck, pat: u32, name: u32) -> bool {
     pattern_binds_at(in ck, pat, name, NONE64)
+}
+
+// Whether matching `pat` binds no name: a wildcard, a literal, or a tuple or
+// constructor of such patterns (`Event::Done`, `(_, 0)`).
+pub fn pattern_binds_nothing(in ck: Ck, pat: u32) -> bool {
+    let p = ck.pats.pat(pat);
+    if p.kind == PAT_WILD || p.kind == PAT_TRUE || p.kind == PAT_FALSE || p.kind == PAT_LIT {
+        return true;
+    }
+    if p.kind != PAT_TUPLE && p.kind != PAT_CTOR {
+        return false;
+    }
+    for j in 0..widen_u64(p.kid_count) {
+        if !pattern_binds_nothing(in ck, ck.pats.kid(widen_u64(p.kid_start) +% j)) {
+            return false;
+        }
+    }
+    true
 }
 
 // A nested match may bind the same name as an outer arm. Only the

@@ -6,10 +6,19 @@ use @vesper/chrono-arena::{dirty_shards, is_power_of_two};
 use @vesper/chrono-bundle::ring::{record_effect_digest, record_obligation_internal};
 use self::bundle::{BundleLimits, default_limits, export_bundle, open_bundle_detail};
 use self::formatter::deformat_into as formatter_deformat_into;
-use self::lineage::{HopKind, hop_from_record, hop_mint, hop_to_record, status as obligation_status};
+use self::lineage::{
+    HopKind,
+    hop_from_record,
+    hop_mint,
+    hop_to_record,
+    retained_ancestry,
+    retained_id,
+    status as obligation_status,
+};
 use self::redact::{
     FieldRule,
     ImageRegion,
+    RedactionEntry,
     RedactionPolicy,
     add_pii_field,
     add_secret_region,
@@ -20,11 +29,17 @@ use self::replay::{
     ReplayBundle,
     ReplaySession,
     ReplayWindow,
+    ReverseCursor,
+    cursor_at,
     from_bundle_detail,
+    plan_indexed_replay,
     plan_replay_window,
+    previous_seq,
     query_linear_lineage_into,
+    reverse_cursor,
     reverse_watch_inout,
     seek,
+    seek_cursor,
 };
 use self::ring::{
     FlightRecorder,
@@ -49,8 +64,20 @@ use self::timeline::{
     record_inout_write as index_write,
     record_snapshot,
 };
-use self::wire::TraceCursor;
+use self::wire::{ObligationHopWire, TraceCursor, encode_obligation_hop, obligation_hop_bytes};
 use self::x86::x86_decode as x86_decode_into;
+
+use self::mutable_lineage::{
+    ChainStatus,
+    LineageChange,
+    MintId,
+    RecordFacts,
+    audit_chain,
+    automatic_id,
+    chain_status,
+    change,
+    select_chains,
+};
 
 use self::ete::{EteElementAt, EteError, VmidWidth, decode_configured};
 use self::ipt::{PtError, PtPacketAt, decode_packets, decode_packets_from_psb};
@@ -671,6 +698,34 @@ pub fn chrono_replay_open(
     }
 }
 
+pub fn chrono_replay_cursor_at(in timeline: ChronoTimelineIndex, seq: u64) -> TraceCursor {
+    cursor_at(in timeline, seq)
+}
+
+pub fn chrono_replay_seek_cursor(
+    in timeline: ChronoTimelineIndex,
+    first: u64,
+    next: u64,
+    seq: u64,
+) -> Result[TraceCursor, u32] {
+    seek_cursor(in timeline, first, next, seq)
+}
+
+pub fn chrono_replay_previous(first: u64, current: u64) -> Result[u64, u32] {
+    previous_seq(first, current)
+}
+
+pub fn chrono_replay_window(
+    in timeline: ChronoTimelineIndex,
+    in redactions: Slice[RedactionEntry],
+    first: u64,
+    next: u64,
+    seq: u64,
+    snapshots: bool,
+) -> ReplayWindow {
+    plan_indexed_replay(in timeline, in redactions, first, next, seq, snapshots)
+}
+
 pub fn chrono_replay_cursor(in session: ReplaySession) -> TraceCursor {
     session.cursor
 }
@@ -686,11 +741,61 @@ pub fn chrono_replay_seek(
     seek(inout session, seq)
 }
 
+pub fn chrono_replay_reverse_cursor(
+    in timeline: ChronoTimelineIndex,
+    in writes: Slice[u64],
+    before: u64,
+) -> ReverseCursor {
+    reverse_cursor(in timeline, in writes, before)
+}
+
 pub fn chrono_replay_reverse(
     inout session.{cursor, timeline}: ReplaySession,
     place: u64,
 ) -> Result[TraceCursor, u32] {
     reverse_watch_inout(inout session, place)
+}
+
+pub fn chrono_replay_chain(
+    first: u64,
+    count: u64,
+    in truncated: Slice[u64],
+    id: u64,
+) -> Result[u64, u32] {
+    retained_id(first, count, in truncated, id)
+}
+
+pub fn chrono_replay_ancestry(
+    first: u64,
+    in parents: Slice[u64],
+    in truncated: Slice[u64],
+    id: u64,
+    inout ids: ChunkSeq[u64],
+) -> Result[u64, u32] {
+    retained_ancestry(first, in parents, in truncated, id, inout ids)
+}
+
+// Each batch borrows the unfilled tail. Check the entire remaining chain
+// before the first write, including when the first batch alone would fit.
+pub fn chrono_replay_encode_hops(
+    in hops: Slice[ObligationHopWire],
+    remaining: u64,
+    inout scratch: Slice[u8],
+) -> bool {
+    let width = obligation_hop_bytes();
+    if remaining < hops.len() || remaining > scratch.len() / width {
+        return false;
+    }
+    for i in 0..hops.len() {
+        match hops.try_get(i) {
+            Option::Some(hop) => {
+                let bytes = encode_obligation_hop(hop);
+                scratch.try_copy_from(i *% width, in bytes.as_slice());
+            },
+            Option::None => return false,
+        }
+    }
+    true
 }
 
 pub fn chrono_replay_lineage(in session: ReplaySession, id: u64, capacity: u64) -> ChunkSeq[u8]
@@ -1293,6 +1398,31 @@ pub fn chrono_record_hop(
         return Result::Err(INVALID_HOP);
     }
     record_obligation_internal(inout recorder, fiber, time_ns, record)
+}
+
+pub fn chrono_lineage_change(facts: RecordFacts) -> LineageChange {
+    change(facts)
+}
+
+pub fn chrono_lineage_mint_id(
+    next: u64,
+    base: Option[u64],
+    truncated: bool,
+    largest: u64,
+) -> MintId {
+    automatic_id(next, base, truncated, largest)
+}
+
+pub fn chrono_lineage_status(tag: u8) -> ChainStatus {
+    chain_status(tag)
+}
+
+pub fn chrono_lineage_select(in ids: Slice[u64], in tags: Slice[u8], leaks: bool) -> ChunkSeq[u64] {
+    select_chains(in ids, in tags, leaks)
+}
+
+pub fn chrono_lineage_audit(in tags: Slice[u8]) -> bool {
+    audit_chain(in tags)
 }
 
 pub fn chrono_policy() -> RedactionPolicy {

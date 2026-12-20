@@ -1,0 +1,464 @@
+// `vesper-quarry-tree-probe SCRIPT`: runs the operations of SCRIPT, one per
+// line, on the Vesper B+Tree over an in-memory pager and prints what each one
+// did.
+//
+//   init FIRST FANOUT LEAFMAX TAG..   page ids start at FIRST; type tags 1..6
+//                                     (U64 I64 F64 Bool Text Bytes)
+//   new                               the first, empty leaf
+//   ins ROWID INVTS TOMB VALUE..      insert a version; VALUEs are `-` (null),
+//                                     `w<decimal>` (fixed bits) or `s<hex>`
+//                                     (bytes); none for a tombstone
+//   rem ROWID INVTS                   remove a version
+//   vis LOROW LOTS HIROW HITS LIMIT   visit up to LIMIT versions in a range
+//   pages                             every page of the tree
+//   check                             validate the tree
+//
+// Each line prints `N NAME ok ...` or `N NAME err KIND: MESSAGE`; a digest of
+// every page follows at the end.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/quarry-tree::{Fault, Key, TreeCfg, TreeError};
+use @vesper/quarry-tree::entries::{
+    Entries,
+    entries_new,
+    is_tomb,
+    key_at,
+    stride,
+    word,
+};
+use @vesper/quarry-tree::leaf::{
+    COL_FIRST,
+    COL_FIXED,
+    COL_KIND,
+    COL_LENGTH,
+    COL_NULL,
+    COL_VAR,
+    COL_WORDS,
+    HEAD_WORDS,
+};
+use @vesper/quarry-tree::mem::{MemPager, mem_has, mem_ids, mem_pager};
+use @vesper/quarry-tree::tree::{Visitor, insert, new_leaf, remove, tree_check, tree_pages, visit};
+use @vesper/tool-kit::{
+    Arguments, argument, argument_count, arguments, parse_decimal, print, push_decimal
+};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 1;
+const SCRIPT_ARGUMENT: u64 = 0;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const DASH: u8 = 45;
+const LETTER_S: u8 = 115;
+const LETTER_W: u8 = 119;
+const DIGIT_ZERO: u8 = 48;
+const LETTER_A_LESS_TEN: u8 = 87;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const NIBBLES_PER_WORD: u64 = 16;
+const PAGE_BYTES: u64 = 16384;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const BYTE_MASK: u64 = 255;
+const USAGE: Str = "usage: vesper-quarry-tree-probe SCRIPT\n";
+
+fn push_text(inout text: ChunkSeq[u8], in s: Str) {
+    text.extend(in s.as_bytes());
+}
+
+fn push_hex_byte(inout text: ChunkSeq[u8], byte: u64) {
+    let digits = HEX_DIGITS.as_bytes();
+    text.push(digits.try_get((byte >> NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(digits.try_get(byte & NIBBLE_MASK).unwrap_or(0));
+}
+
+fn push_hex_word(inout text: ChunkSeq[u8], value: u64) {
+    let digits = HEX_DIGITS.as_bytes();
+    let mut shift = NIBBLES_PER_WORD;
+    loop {
+        if shift == 0 {
+            break;
+        }
+        shift = shift -% 1;
+        text.push(
+            digits.try_get(wrapping_shr_u64(value, shift *% NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0)
+        );
+    }
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut cur = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            if cur.len() > 0 {
+                words.push(sink cur);
+                cur = ChunkSeq::new[u8]();
+            }
+        } else {
+            cur.push(b);
+        }
+    }
+    if cur.len() > 0 {
+        words.push(sink cur);
+    }
+    words
+}
+
+fn word_is(in words: Slice[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn word_number(in words: Slice[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut value: u64 = 0;
+            let _ = parse_decimal(in w.as_slice(), inout value);
+            value
+        },
+        Option::None => 0,
+    }
+}
+
+fn hex_value(b: u8) -> u64 {
+    let v = widen_u64(b);
+    if v >= widen_u64(LETTER_A_LESS_TEN) +% 10 {
+        v -% widen_u64(LETTER_A_LESS_TEN)
+    } else {
+        v -% widen_u64(DIGIT_ZERO)
+    }
+}
+
+// One value token of `ins`, as three words `(kind, a, len)`; a byte value is
+// appended to the pool.
+fn push_value(inout e.{flat, pool}: Entries, in token: Slice[u8]) {
+    let first = token.try_get(0).unwrap_or(DASH);
+    if first == LETTER_W {
+        let mut bits: u64 = 0;
+        let _ = parse_decimal(in token[1..token.len()], inout bits);
+        e.flat.push(COL_FIXED);
+        e.flat.push(bits);
+        e.flat.push(0);
+    } else if first == LETTER_S {
+        let digits = token.len() -% 1;
+        let nbytes = digits >> 1;
+        e.flat.push(COL_VAR);
+        e.flat.push(e.pool.len());
+        e.flat.push(nbytes);
+        for i in 0..nbytes {
+            let hi = hex_value(token.try_get(1 +% (i *% 2)).unwrap_or(0));
+            let lo = hex_value(token.try_get(2 +% (i *% 2)).unwrap_or(0));
+            e.pool.push(wrapping_u8((hi << NIBBLE_BITS) | lo));
+        }
+    } else {
+        e.flat.push(COL_NULL);
+        e.flat.push(0);
+        e.flat.push(0);
+    }
+}
+
+// The one-entry set an `ins` line describes.
+fn entry_of(ncols: u64, in words: Slice[ChunkSeq[u8]]) -> Entries {
+    let mut e = entries_new(ncols);
+    e.n = 1;
+    let tomb = word_number(in words, 3);
+    e.flat.push(word_number(in words, 1));
+    e.flat.push(word_number(in words, 2));
+    e.flat.push(tomb);
+    for c in 0..ncols {
+        let mut token = ChunkSeq::new[u8]();
+        if tomb == 0 {
+            match words.try_get(4 +% c) {
+                Option::Some(w) => token.extend(in w.as_slice()),
+                Option::None => {},
+            }
+        }
+        push_value(inout e, in token.as_slice());
+    }
+    e
+}
+
+fn push_error(inout text: ChunkSeq[u8], e: TreeError) {
+    text.extend(in " err ".as_bytes());
+    match e.fault {
+        Fault::Corrupt => push_text(inout text, in "Corrupt"),
+        Fault::Limit => push_text(inout text, in "Limit"),
+    }
+    push_text(inout text, in ": ");
+    text.extend(in e.what.as_bytes());
+    text.push(LINE_FEED);
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    push_decimal(inout text, value);
+}
+
+// `e ROWID INVTS TOMB VALUE..` for entry `i`.
+fn push_entry_line(inout text: ChunkSeq[u8], in e: Entries, i: u64) {
+    let key = key_at(in e, i);
+    push_text(inout text, in "  e ");
+    push_number(inout text, key.rowid);
+    text.push(SPACE);
+    push_number(inout text, key.inv_ts);
+    text.push(SPACE);
+    let tomb = is_tomb(in e, i);
+    push_number(inout text, if tomb { 1 } else { 0 });
+    if !tomb {
+        let at = i *% stride(e.ncols);
+        for c in 0..e.ncols {
+            let col = at +% HEAD_WORDS +% (COL_WORDS *% c);
+            let kind = word(e.flat.as_slice(), col +% COL_KIND);
+            let first = word(e.flat.as_slice(), col +% COL_FIRST);
+            let len = word(e.flat.as_slice(), col +% COL_LENGTH);
+            text.push(SPACE);
+            if kind == COL_FIXED {
+                text.push(LETTER_W);
+                push_number(inout text, first);
+            } else if kind == COL_VAR {
+                text.push(LETTER_S);
+                for k in 0..len {
+                    push_hex_byte(inout text, widen_u64(e.pool.try_get(first +% k).unwrap_or(0)));
+                }
+            } else {
+                text.push(DASH);
+            }
+        }
+    }
+    text.push(LINE_FEED);
+}
+
+// Collects the entries a visit reaches, up to `limit`.
+affine struct Collect {
+    lines: ChunkSeq[u8],
+    seen: u64,
+    limit: u64,
+}
+
+impl Visitor for Collect {
+    fn entry(inout self, in e: Entries, i: u64) -> Result[bool, TreeError] {
+        push_entry_line(inout self.lines, in e, i);
+        self.seen = self.seen +% 1;
+        Result::Ok(self.seen < self.limit)
+    }
+}
+
+fn run_visit(
+    in pager: MemPager,
+    ncols: u64,
+    root: u64,
+    inout text: ChunkSeq[u8],
+    in words: Slice[ChunkSeq[u8]],
+) {
+    let lo = Key { rowid: word_number(in words, 1), inv_ts: word_number(in words, 2) };
+    let hi = Key { rowid: word_number(in words, 3), inv_ts: word_number(in words, 4) };
+    let mut c = Collect { lines: ChunkSeq::new[u8](), seen: 0, limit: word_number(in words, 5) };
+    match visit(in pager, inout c, ncols, root, lo, hi) {
+        Result::Ok(_) => {
+            push_text(inout text, in " ok ");
+            push_number(inout text, c.seen);
+            text.push(LINE_FEED);
+            text.extend(in c.lines.as_slice());
+        },
+        Result::Err(e) => push_error(inout text, e),
+    }
+}
+
+fn run_pages(in pager: MemPager, root: u64, inout text: ChunkSeq[u8]) {
+    let mut ids = ChunkSeq::new[u64]();
+    match tree_pages(in pager, root, inout ids) {
+        Result::Ok(_) => {
+            push_text(inout text, in " ok ");
+            push_number(inout text, ids.len());
+            for i in 0..ids.len() {
+                text.push(if i == 0 { SPACE } else { 44 });
+                push_number(inout text, ids.try_get(i).unwrap_or(0));
+            }
+            text.push(LINE_FEED);
+        },
+        Result::Err(e) => push_error(inout text, e),
+    }
+}
+
+fn run_check(in pager: MemPager, root: u64, in tags: Slice[u8], inout text: ChunkSeq[u8]) {
+    match tree_check(in pager, root, in tags) {
+        Result::Ok(s) => {
+            push_text(inout text, in " ok height=");
+            push_number(inout text, s.height);
+            push_text(inout text, in " leaves=");
+            push_number(inout text, s.leaves);
+            push_text(inout text, in " internal=");
+            push_number(inout text, s.internal);
+            push_text(inout text, in " versions=");
+            push_number(inout text, s.versions);
+            text.push(LINE_FEED);
+        },
+        Result::Err(e) => push_error(inout text, e),
+    }
+}
+
+fn command(
+    inout pager: MemPager,
+    inout root: u64,
+    cfg: TreeCfg,
+    in tags: Slice[u8],
+    inout text: ChunkSeq[u8],
+    in words: Slice[ChunkSeq[u8]],
+) {
+    if word_is(in words, 0, in "new") {
+        push_text(inout text, in "new");
+        match new_leaf(inout pager, in tags, cfg) {
+            Result::Ok(id) => {
+                root = id;
+                push_text(inout text, in " ok ");
+                push_number(inout text, id);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_error(inout text, e),
+        }
+    } else if word_is(in words, 0, in "ins") {
+        push_text(inout text, in "ins");
+        let e = entry_of(tags.len(), in words);
+        match insert(inout pager, cfg, in tags, root, in e, 0) {
+            Result::Ok(r) => {
+                root = r;
+                push_text(inout text, in " ok ");
+                push_number(inout text, r);
+                text.push(LINE_FEED);
+            },
+            Result::Err(err) => push_error(inout text, err),
+        }
+    } else if word_is(in words, 0, in "rem") {
+        push_text(inout text, in "rem");
+        let key = Key { rowid: word_number(in words, 1), inv_ts: word_number(in words, 2) };
+        match remove(inout pager, cfg, in tags, root, key) {
+            Result::Ok(r) => {
+                root = r.root;
+                push_text(inout text, in " ok ");
+                push_number(inout text, r.root);
+                push_text(inout text, in if r.existed { " true\n" } else { " false\n" });
+            },
+            Result::Err(err) => push_error(inout text, err),
+        }
+    } else if word_is(in words, 0, in "vis") {
+        push_text(inout text, in "vis");
+        run_visit(in pager, tags.len(), root, inout text, in words);
+    } else if word_is(in words, 0, in "pages") {
+        push_text(inout text, in "pages");
+        run_pages(in pager, root, inout text);
+    } else if word_is(in words, 0, in "check") {
+        push_text(inout text, in "check");
+        run_check(in pager, root, in tags, inout text);
+    } else {
+        push_text(inout text, in "?");
+        text.extend(in " err Corrupt: unknown operation\n".as_bytes());
+    }
+}
+
+// FNV-1a of page `id`.
+fn page_digest(in pager: MemPager, id: u64) -> u64 {
+    let mut h = FNV_OFFSET;
+    let base = id *% PAGE_BYTES;
+    for i in 0..PAGE_BYTES {
+        h = (h ^ widen_u64(pager.bytes.try_get(base +% i).unwrap_or(0))) *% FNV_PRIME;
+    }
+    h
+}
+
+fn run_script(in script: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    let mut pager = mem_pager(0);
+    let mut cfg = TreeCfg { fanout: 0, leaf_max: 0 };
+    let mut tags = ChunkSeq::new[u8]();
+    let mut root: u64 = 0;
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let split = split_words(in l.as_slice());
+                let words = split.as_slice();
+                if word_is(in words, 0, in "init") {
+                    pager = mem_pager(word_number(in words, 1));
+                    cfg = TreeCfg {
+                        fanout: word_number(in words, 2),
+                        leaf_max: word_number(in words, 3),
+                    };
+                    tags = ChunkSeq::new[u8]();
+                    for k in 4..words.len() {
+                        tags.push(wrapping_u8(word_number(in words, k)));
+                    }
+                    continue;
+                }
+                push_number(inout text, i +% 1);
+                text.push(SPACE);
+                command(inout pager, inout root, cfg, in tags.as_slice(), inout text, in words);
+            },
+            Option::None => {},
+        }
+    }
+    push_text(inout text, in "root ");
+    push_number(inout text, root);
+    text.push(LINE_FEED);
+    for id in 0..mem_ids(in pager) {
+        push_text(inout text, in "page ");
+        push_number(inout text, id);
+        text.push(SPACE);
+        if mem_has(in pager, id) {
+            push_hex_word(inout text, page_digest(in pager, id));
+        } else {
+            push_text(inout text, in "free");
+        }
+        text.push(LINE_FEED);
+    }
+    print(in text.as_slice())
+}
+
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        let _ = print(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_script(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

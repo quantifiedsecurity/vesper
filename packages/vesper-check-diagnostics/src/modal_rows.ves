@@ -1,4 +1,14 @@
-use @vesper/ast::{AdtNode, FnNode, ItemNode, ListRef, ParamNode, TypeAliasNode, TypeNode};
+use @vesper/ast::{
+    AdtNode,
+    FnNode,
+    ImplNode,
+    ItemNode,
+    ListRef,
+    ParamNode,
+    TYPE_NAMED,
+    TypeAliasNode,
+    TypeNode,
+};
 use self::modal_state::{Local, Value};
 use self::modal_transfer::{ITEM_FUNCTION, ModalBits, first_match};
 
@@ -40,6 +50,202 @@ pub fn top_level_entry(
             None => absent,
         },
         None => absent,
+    }
+}
+
+fn method_entry(
+    in pool: Slice[u32],
+    in functions: Slice[FnNode],
+    i: u64,
+    name: u32,
+    absent: u32,
+) -> u32 {
+    match pool.try_get(i) {
+        Some(id) => match functions.try_get(widen_u64(id)) {
+            Some(row) => if row.name == name { id } else { absent },
+            None => absent,
+        },
+        None => absent,
+    }
+}
+
+fn method_probe(
+    in pool: Slice[u32],
+    in functions: Slice[FnNode],
+    name: u32,
+    absent: u32,
+    cursor: TableCursor,
+) -> Option[TableCursor] {
+    if method_entry(in pool, in functions, cursor.position, name, absent) != absent {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position +% 1 })
+    }
+}
+
+fn method_scan(
+    in pool: Slice[u32],
+    in functions: Slice[FnNode],
+    name: u32,
+    absent: u32,
+    remaining: u64,
+    cursor: TableCursor,
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match method_probe(in pool, in functions, name, absent, cursor) {
+            Option::Some(next) =>
+                method_scan(in pool, in functions, name, absent, remaining -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+fn impl_entry(
+    in impls: Slice[ImplNode],
+    in types: Slice[TypeNode],
+    in lists: Slice[ListRef],
+    in pool: Slice[u32],
+    in functions: Slice[FnNode],
+    i: u64,
+    owner: u32,
+    name: u32,
+    absent: u32,
+) -> u32 {
+    match impls.try_get(i) {
+        Some(item) => match types.try_get(widen_u64(item.ty)) {
+            Some(ty) => if ty.kind == TYPE_NAMED && ty.a == owner {
+                match lists.try_get(widen_u64(item.methods)) {
+                    Some(span) => {
+                        let first = widen_u64(span.first);
+                        let length = widen_u64(span.len);
+                        let at = method_scan(
+                            in pool,
+                            in functions,
+                            name,
+                            absent,
+                            length,
+                            TableCursor { position: first },
+                        )
+                            .position;
+                        if at == first +% length {
+                            absent
+                        } else {
+                            method_entry(in pool, in functions, at, name, absent)
+                        }
+                    },
+                    None => absent,
+                }
+            } else {
+                absent
+            },
+            None => absent,
+        },
+        None => absent,
+    }
+}
+
+fn impl_probe(
+    in impls: Slice[ImplNode],
+    in types: Slice[TypeNode],
+    in lists: Slice[ListRef],
+    in pool: Slice[u32],
+    in functions: Slice[FnNode],
+    owner: u32,
+    name: u32,
+    absent: u32,
+    cursor: TableCursor,
+) -> Option[TableCursor] {
+    if impl_entry(
+        in impls,
+        in types,
+        in lists,
+        in pool,
+        in functions,
+        cursor.position,
+        owner,
+        name,
+        absent,
+    )
+        != absent
+    {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position +% 1 })
+    }
+}
+
+fn impl_scan(
+    in impls: Slice[ImplNode],
+    in types: Slice[TypeNode],
+    in lists: Slice[ListRef],
+    in pool: Slice[u32],
+    in functions: Slice[FnNode],
+    owner: u32,
+    name: u32,
+    absent: u32,
+    remaining: u64,
+    cursor: TableCursor,
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match impl_probe(
+            in impls,
+            in types,
+            in lists,
+            in pool,
+            in functions,
+            owner,
+            name,
+            absent,
+            cursor,
+        ) {
+            Option::Some(next) => impl_scan(
+                in impls,
+                in types,
+                in lists,
+                in pool,
+                in functions,
+                owner,
+                name,
+                absent,
+                remaining -% 1,
+                next,
+            ),
+            Option::None => cursor,
+        }
+    }
+}
+
+pub fn method_row(
+    in impls: Slice[ImplNode],
+    in types: Slice[TypeNode],
+    in lists: Slice[ListRef],
+    in pool: Slice[u32],
+    in functions: Slice[FnNode],
+    owner: u32,
+    name: u32,
+    absent: u32,
+) -> u32 {
+    if owner == absent || name == absent {
+        absent
+    } else {
+        let at = impl_scan(
+            in impls,
+            in types,
+            in lists,
+            in pool,
+            in functions,
+            owner,
+            name,
+            absent,
+            impls.len(),
+            TableCursor { position: 0 },
+        )
+            .position;
+        impl_entry(in impls, in types, in lists, in pool, in functions, at, owner, name, absent)
     }
 }
 
@@ -383,4 +589,83 @@ pub fn record_alias(inout rows: ChunkSeq[Local], slot: u64, alias: u32, absent: 
 
 pub fn end_locals(inout rows: ChunkSeq[Local], mark: u64) {
     rows.truncate(mark);
+}
+
+test {
+    fn method_fixture_fn(name: u32) -> FnNode {
+        FnNode {
+            name,
+            fip: false,
+            generics: 0,
+            params: 0,
+            result: 0,
+            effects: 0,
+            body: 0,
+            start: 0,
+            end: 0,
+        }
+    }
+
+    fn probe_method(owner: u32, name: u32) -> u32 {
+        let mut impls = ChunkSeq::new[ImplNode]();
+        let mut types = ChunkSeq::new[TypeNode]();
+        let mut lists = ChunkSeq::new[ListRef]();
+        let mut pool = ChunkSeq::new[u32]();
+        let mut functions = ChunkSeq::new[FnNode]();
+        impls.push(ImplNode { ty: 99, generics: 99, methods: 99 });
+        impls.push(ImplNode { ty: 0, generics: 99, methods: 0 });
+        impls.push(ImplNode { ty: 1, generics: 99, methods: 1 });
+        impls.push(ImplNode { ty: 0, generics: 99, methods: 2 });
+        impls.push(ImplNode { ty: 2, generics: 99, methods: 3 });
+        types.push(TypeNode { kind: TYPE_NAMED, a: 5, b: 0, c: 0, d: 0 });
+        types.push(TypeNode { kind: TYPE_NAMED, a: 6, b: 0, c: 0, d: 0 });
+        types.push(TypeNode { kind: 0, a: 7, b: 0, c: 0, d: 0 });
+        lists.push(ListRef { first: 0, len: 0 });
+        lists.push(ListRef { first: 0, len: 1 });
+        lists.push(ListRef { first: 1, len: 3 });
+        lists.push(ListRef { first: 0, len: 1 });
+        pool.push(0);
+        pool.push(73);
+        pool.push(1);
+        pool.push(2);
+        pool.push(3);
+        functions.push(method_fixture_fn(8));
+        functions.push(method_fixture_fn(8));
+        functions.push(method_fixture_fn(8));
+        functions.push(method_fixture_fn(9));
+        method_row(
+            in impls.as_slice(),
+            in types.as_slice(),
+            in lists.as_slice(),
+            in pool.as_slice(),
+            in functions.as_slice(),
+            owner,
+            name,
+            99,
+        )
+    }
+
+    fn test_method_qualifies() -> bool {
+        probe_method(6, 8) == 0
+    }
+
+    fn test_method_skips_bad_pool_id_and_prefers_first() -> bool {
+        probe_method(5, 8) == 1
+    }
+
+    fn test_method_does_not_cross_span() -> bool {
+        probe_method(5, 9) == 99
+    }
+
+    fn test_method_ignores_unnamed_owner() -> bool {
+        probe_method(7, 8) == 99
+    }
+
+    fn test_method_misses_missing_owner() -> bool {
+        probe_method(99, 8) == 99
+    }
+
+    fn test_method_misses_missing_name() -> bool {
+        probe_method(5, 99) == 99
+    }
 }

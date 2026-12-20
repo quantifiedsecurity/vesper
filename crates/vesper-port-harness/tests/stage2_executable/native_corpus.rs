@@ -19,7 +19,7 @@ const BACKEND_REFUSAL: &str = "stage=native_backend";
 const REMAINDER: &str = "fmod";
 const REJECTED: i32 = 1;
 const WRAP_ENTRY: &str = "-Wl,--wrap=main";
-const ENTRY_DRIVER: &str = "tests/stage2_executable/entry.c";
+const ENTRY_DRIVER: &str = "../../tests/fixtures/stage2_executable/entry.c";
 
 fn emit_command(compiler: &Path, target: &str, source: &Path, output: &Path) -> Command {
     let mut command = Command::new(compiler);

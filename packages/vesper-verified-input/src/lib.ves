@@ -15,14 +15,15 @@
 // reads); the functions' generics and the calls' type arguments come from the
 // checker's call table.
 
-use @vesper/ast::lower::lower_source;
 use @vesper/check-data::input::put_world;
 use @vesper/check-data::names::REGION_OPERATIONS;
 use @vesper/check-data::util::{put_text_words, u64_at, w};
 use @vesper/check-lower-input::{
     TensorModule,
-    lowered_with_calls,
+    lower_source_generators,
+    lowered_with_calls_kind,
     optimizer_types,
+    optimizer_types_lowered,
     tensor_module_of,
 };
 use @vesper/ir-opt-policy::screen::screen_program;
@@ -260,11 +261,19 @@ pub fn verified_input_source(
     inout r#out: ChunkSeq[u8],
     inout code: u64,
 ) -> u64 {
-    let parsed = lower_source(in source).ast;
+    let (parsed, lowered_generators) = match lower_source_generators(in source) {
+        Option::Some(pair) => pair,
+        Option::None => return INPUT_LOWERING_DECLINED,
+    };
     // As the driver, which lowers the AST optimizer's rewrite when it
     // changed an expression (`vesper build` always runs it).
     let module = if ast_optimize {
-        let typed = match optimizer_types(in source, sink parsed) {
+        let typed_opt = if lowered_generators {
+            optimizer_types_lowered(in source, sink parsed)
+        } else {
+            optimizer_types(in source, sink parsed)
+        };
+        let typed = match typed_opt {
             Option::Some(t) => t,
             Option::None => return INPUT_LOWERING_DECLINED,
         };
@@ -276,17 +285,28 @@ pub fn verified_input_source(
         if changed {
             optimized
         } else {
-            lower_source(in source).ast
+            match lower_source_generators(in source) {
+                Option::Some((a, _)) => a,
+                Option::None => return INPUT_LOWERING_DECLINED,
+            }
         }
     } else {
         parsed
     };
-    match tensor_module_of(in module) {
-        TensorModule::NotTensor => {},
-        _ => return INPUT_LOWERING_DECLINED,
+    if !lowered_generators {
+        match tensor_module_of(in module) {
+            TensorModule::NotTensor => {},
+            _ => return INPUT_LOWERING_DECLINED,
+        }
     }
     let mut calls: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut l = match lowered_with_calls(in source, in module, inout code, inout calls) {
+    let mut l = match lowered_with_calls_kind(
+        in source,
+        in module,
+        lowered_generators,
+        inout code,
+        inout calls,
+    ) {
         Option::Some(l) => l,
         Option::None => return INPUT_LOWERING_DECLINED,
     };

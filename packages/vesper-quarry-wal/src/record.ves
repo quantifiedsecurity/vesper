@@ -1,0 +1,242 @@
+// `LogRecord` of crates/vesper-quarry/src/wal.rs: one logged action and its
+// payload codec. The codec is the `encode` and `decode` kernels of
+// @vesper/quarry, so both builds write and read the same bytes. A record is
+// one struct whose `kind` says which fields it uses; slot images include
+// Quarry's one-byte record tag (`1` live, `0` tombstone).
+use self::error::{DbError, DbErrorKind, db_error};
+use @vesper/quarry::wal::{
+    decode as decode_kernel,
+    encode as encode_kernel,
+    wal_record_has_page,
+    wal_record_has_txn,
+};
+
+// Room for a record's fixed fields (tag, ids, slot and length prefixes)
+// beside its byte strings.
+const RECORD_FIXED_BYTES: u64 = 64;
+// Words of the decoder's output: tag, txn, prev, page, undo_next, slot, then
+// offset and length of each of the two byte strings.
+const DECODE_META_WORDS: u64 = 10;
+const META_TAG: u64 = 0;
+const META_TXN: u64 = 1;
+const META_PREV: u64 = 2;
+const META_PAGE: u64 = 3;
+const META_UNDO_NEXT: u64 = 4;
+const META_SLOT: u64 = 5;
+const META_FIRST_OFFSET: u64 = 6;
+const META_FIRST_LENGTH: u64 = 7;
+const META_SECOND_OFFSET: u64 = 8;
+const META_SECOND_LENGTH: u64 = 9;
+
+// Record tags (the first payload byte).
+const TAG_PAGE_IMAGE: u64 = 1;
+const TAG_INSERT: u64 = 2;
+const TAG_UPDATE: u64 = 3;
+const TAG_COMPENSATION: u64 = 4;
+const TAG_COMMIT: u64 = 5;
+const TAG_END: u64 = 6;
+
+// Decoder status codes (0 is success; any other code is a truncated record).
+const DECODE_OK: u64 = 0;
+const DECODE_UNKNOWN_TAG: u64 = 1;
+const DECODE_PAGE_IMAGE_LEN: u64 = 2;
+const DECODE_TRAILING_BYTES: u64 = 3;
+const DECODE_TOO_LONG: u64 = 4;
+
+pub copy enum RecordKind {
+    // Full page image logged before the first change to a page after a
+    // checkpoint (or for a new page). Redo-only; repairs torn page writes.
+    PageImage,
+    Insert,
+    Update,
+    // Redo-only compensation written while undoing; `undo_next` is the next
+    // record of the transaction still to undo (0 when none).
+    Compensation,
+    Commit,
+    // The transaction is finished after a complete rollback.
+    End,
+}
+
+// `first` is the page image, the inserted image, the image before an update
+// or the compensating image; `second` is the image after an update.
+pub affine struct LogRecord {
+    pub kind: RecordKind,
+    pub txn: u64,
+    pub prev: u64,
+    pub page: u64,
+    pub slot: u64,
+    pub undo_next: u64,
+    pub first: ChunkSeq[u8],
+    pub second: ChunkSeq[u8],
+}
+
+fn record(
+    kind: RecordKind,
+    txn: u64,
+    prev: u64,
+    page: u64,
+    slot: u64,
+    undo_next: u64,
+    sink first: ChunkSeq[u8],
+    sink second: ChunkSeq[u8],
+) -> LogRecord {
+    LogRecord { kind, txn, prev, page, slot, undo_next, first, second }
+}
+
+pub fn page_image(page: u64, sink bytes: ChunkSeq[u8]) -> LogRecord {
+    record(RecordKind::PageImage, 0, 0, page, 0, 0, sink bytes, ChunkSeq::new[u8]())
+}
+
+pub fn insert(txn: u64, prev: u64, page: u64, slot: u64, sink after: ChunkSeq[u8]) -> LogRecord {
+    record(RecordKind::Insert, txn, prev, page, slot, 0, sink after, ChunkSeq::new[u8]())
+}
+
+pub fn update(
+    txn: u64,
+    prev: u64,
+    page: u64,
+    slot: u64,
+    sink before: ChunkSeq[u8],
+    sink after: ChunkSeq[u8],
+) -> LogRecord {
+    record(RecordKind::Update, txn, prev, page, slot, 0, sink before, sink after)
+}
+
+pub fn compensation(
+    txn: u64,
+    prev: u64,
+    page: u64,
+    slot: u64,
+    sink image: ChunkSeq[u8],
+    undo_next: u64,
+) -> LogRecord {
+    record(
+        RecordKind::Compensation,
+        txn,
+        prev,
+        page,
+        slot,
+        undo_next,
+        sink image,
+        ChunkSeq::new[u8](),
+    )
+}
+
+pub fn commit(txn: u64, prev: u64) -> LogRecord {
+    record(RecordKind::Commit, txn, prev, 0, 0, 0, ChunkSeq::new[u8](), ChunkSeq::new[u8]())
+}
+
+pub fn end(txn: u64, prev: u64) -> LogRecord {
+    record(RecordKind::End, txn, prev, 0, 0, 0, ChunkSeq::new[u8](), ChunkSeq::new[u8]())
+}
+
+pub fn tag_of(kind: RecordKind) -> u64 {
+    match kind {
+        RecordKind::PageImage => TAG_PAGE_IMAGE,
+        RecordKind::Insert => TAG_INSERT,
+        RecordKind::Update => TAG_UPDATE,
+        RecordKind::Compensation => TAG_COMPENSATION,
+        RecordKind::Commit => TAG_COMMIT,
+        RecordKind::End => TAG_END,
+    }
+}
+
+// The transaction the record belongs to, if it has one.
+pub fn record_txn(in r: LogRecord) -> Option[u64] {
+    if wal_record_has_txn(tag_of(r.kind)) {
+        return Option::Some(r.txn);
+    }
+    Option::None
+}
+
+// The page the record changes, if it has one.
+pub fn record_page(in r: LogRecord) -> Option[u64] {
+    if wal_record_has_page(tag_of(r.kind)) {
+        return Option::Some(r.page);
+    }
+    Option::None
+}
+
+pub fn encode(in r: LogRecord) -> ChunkSeq[u8] {
+    let capacity = (RECORD_FIXED_BYTES +% r.first.len()) +% r.second.len();
+    let mut buf = ChunkSeq::with_capacity[u8](capacity);
+    buf.resize(capacity, 0);
+    let used = encode_kernel(
+        tag_of(r.kind),
+        r.txn,
+        r.prev,
+        r.page,
+        r.undo_next,
+        r.slot,
+        in r.first.as_slice(),
+        in r.second.as_slice(),
+        inout buf.as_slice_mut(),
+    );
+    let mut payload = ChunkSeq::with_capacity[u8](used);
+    payload.extend(in buf[0..used]);
+    payload
+}
+
+fn corrupt(in message: Str) -> DbError {
+    db_error(DbErrorKind::DbCorrupt, in message)
+}
+
+fn range_bytes(in payload: Slice[u8], offset: u64, length: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.extend(in payload[offset..(offset +% length)]);
+    bytes
+}
+
+// Strict decode: trailing bytes, unknown tags and bad lengths are errors.
+pub fn decode(in payload: Slice[u8]) -> Result[LogRecord, DbError] {
+    let mut meta = ChunkSeq::with_capacity[u64](DECODE_META_WORDS);
+    meta.resize(DECODE_META_WORDS, 0);
+    let status = decode_kernel(in payload, inout meta.as_slice_mut());
+    if status == DECODE_UNKNOWN_TAG {
+        return Result::Err(corrupt(in "unknown log record tag"));
+    }
+    if status == DECODE_PAGE_IMAGE_LEN {
+        return Result::Err(corrupt(in "page image length"));
+    }
+    if status == DECODE_TRAILING_BYTES {
+        return Result::Err(corrupt(in "trailing log record bytes"));
+    }
+    if status == DECODE_TOO_LONG {
+        return Result::Err(corrupt(in "log byte string too long"));
+    }
+    if status != DECODE_OK {
+        return Result::Err(corrupt(in "truncated log record"));
+    }
+    let tag = meta.try_get(META_TAG).unwrap_or(0);
+    let txn = meta.try_get(META_TXN).unwrap_or(0);
+    let prev = meta.try_get(META_PREV).unwrap_or(0);
+    let page = meta.try_get(META_PAGE).unwrap_or(0);
+    let undo_next = meta.try_get(META_UNDO_NEXT).unwrap_or(0);
+    let slot = meta.try_get(META_SLOT).unwrap_or(0);
+    let first = range_bytes(
+        in payload,
+        meta.try_get(META_FIRST_OFFSET).unwrap_or(0),
+        meta.try_get(META_FIRST_LENGTH).unwrap_or(0),
+    );
+    if tag == TAG_PAGE_IMAGE {
+        return Result::Ok(page_image(page, sink first));
+    }
+    if tag == TAG_INSERT {
+        return Result::Ok(insert(txn, prev, page, slot, sink first));
+    }
+    if tag == TAG_UPDATE {
+        let second = range_bytes(
+            in payload,
+            meta.try_get(META_SECOND_OFFSET).unwrap_or(0),
+            meta.try_get(META_SECOND_LENGTH).unwrap_or(0),
+        );
+        return Result::Ok(update(txn, prev, page, slot, sink first, sink second));
+    }
+    if tag == TAG_COMPENSATION {
+        return Result::Ok(compensation(txn, prev, page, slot, sink first, undo_next));
+    }
+    if tag == TAG_COMMIT {
+        return Result::Ok(commit(txn, prev));
+    }
+    Result::Ok(end(txn, prev))
+}

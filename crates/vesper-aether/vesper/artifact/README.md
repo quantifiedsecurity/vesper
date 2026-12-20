@@ -1,10 +1,9 @@
 # Verified artifact page reads
 
-On Linux x86-64, `vesper-port` routes the snapshot map's CAS reads to
-`@vesper/aether-artifact`. The Rust caller supplies the object path as
-raw Unix bytes, the validated length and page offset, the blob budget
-and the 32-byte artifact digest. It owns the output buffer. The default
-build and other platforms retain the Rust reader.
+On Linux x86-64, snapshot maps read CAS pages through
+`@vesper/aether-artifact` by default. Rust supplies the raw Unix path,
+validated length, page offset, blob budget and 32-byte artifact digest.
+It owns the output buffer. Other platforms retain the Rust reader.
 
 `read_artifact_page` opens the final path component with `O_NOFOLLOW`,
 `O_NONBLOCK` and `O_CLOEXEC`. It checks the same descriptor before and
@@ -28,7 +27,8 @@ those objects.
 
 ```
 vesper check crates/vesper-aether/vesper/artifact
-cargo +1.100.0 test --locked -p vesper-aether --features vesper-port --lib snapshot_port::artifact_tests
+aspect ci flip-gate -- aether-artifact --portable
+cargo +1.100.0 test --locked -p vesper-aether --lib artifact_port::artifact_tests
 cargo +1.100.0 test --locked -p vesper-aether --features vesper-port --test snapshot
 bazel test --config=stage2-ports //crates/vesper-aether:port_snapshot_test
 ```

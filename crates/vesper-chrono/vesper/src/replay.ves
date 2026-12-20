@@ -18,6 +18,7 @@ use super::timeline::{
     SnapshotEpoch,
     find_last_writer_before_probed,
     nearest_snapshot,
+    nearest_snapshot_probed,
     new_index,
     record_inout_write,
     record_snapshot,
@@ -70,7 +71,13 @@ pub copy struct ReplayWindow {
 // 8 = Malformed
 // 9 = LimitExceeded
 
-fn cursor_at(in timeline: ChronoTimelineIndex, lamport_seq: u64) -> TraceCursor {
+const AT_START: u32 = 4;
+const OUT_OF_RANGE: u32 = 5;
+const HISTORY_EVICTED: u32 = 6;
+const NOT_REPLAYABLE: u32 = 7;
+const SNAPSHOT_TARGET: u8 = 1;
+
+pub fn cursor_at(in timeline: ChronoTimelineIndex, lamport_seq: u64) -> TraceCursor {
     let epoch_id = match nearest_snapshot(in timeline, lamport_seq) {
         Option::Some(s) => s.epoch_id,
         Option::None => 0,
@@ -210,24 +217,83 @@ pub fn build_session(
     Result::Ok(ReplaySession { bundle, timeline, lineage, cursor })
 }
 
+pub fn seek_cursor(
+    in timeline: ChronoTimelineIndex,
+    first: u64,
+    next: u64,
+    seq: u64,
+) -> Result[TraceCursor, u32] {
+    if seq < first || seq > next {
+        return Result::Err(OUT_OF_RANGE);
+    }
+    Result::Ok(cursor_at(in timeline, seq))
+}
+
 pub fn seek(
     inout s.{cursor, bundle.first_seq, bundle.next_seq, timeline}: ReplaySession,
     lamport_seq: u64,
 ) -> Result[TraceCursor, u32] {
-    if lamport_seq < s.bundle.first_seq || lamport_seq > s.bundle.next_seq {
-        return Result::Err(5);
+    let result = seek_cursor(in s.timeline, s.bundle.first_seq, s.bundle.next_seq, lamport_seq);
+    match result {
+        Result::Ok(cursor) => s.cursor = cursor,
+        Result::Err(_) => (),
     }
-    s.cursor = cursor_at(in s.timeline, lamport_seq);
-    Result::Ok(s.cursor)
+    result
+}
+
+pub fn previous_seq(first: u64, current: u64) -> Result[u64, u32] {
+    if current <= first {
+        return Result::Err(AT_START);
+    }
+    Result::Ok(current -% 1)
 }
 
 pub fn step_back(
     inout s.{bundle.first_seq, bundle.next_seq, cursor, timeline}: ReplaySession
 ) -> Result[TraceCursor, u32] {
-    if s.cursor.lamport_seq <= s.bundle.first_seq {
-        return Result::Err(4);
+    match previous_seq(s.bundle.first_seq, s.cursor.lamport_seq) {
+        Result::Err(error) => Result::Err(error),
+        Result::Ok(seq) => seek(inout s, seq),
     }
-    seek(inout s, s.cursor.lamport_seq -% 1)
+}
+
+pub copy struct ReverseCursor {
+    pub found: bool,
+    pub cursor: TraceCursor,
+    pub probes: u32,
+}
+
+// The host lends one place's ordered sequence numbers in place. Count
+// both searches and skip the snapshot lookup when there is no earlier write.
+pub fn reverse_cursor(
+    in timeline: ChronoTimelineIndex,
+    in writes: Slice[u64],
+    before: u64,
+) -> ReverseCursor {
+    let mut lo: u64 = 0;
+    let mut hi = writes.len();
+    let mut probes: u32 = 0;
+    while lo < hi {
+        let mid = lo +% wrapping_shr_u64(hi -% lo, 1);
+        probes = probes +% 1;
+        if writes.try_get(mid).unwrap_or(0) < before {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        let cursor = TraceCursor { epoch_id: 0, lamport_seq: before };
+        return ReverseCursor { found: false, cursor, probes };
+    }
+    let lamport_seq = writes.try_get(lo -% 1).unwrap_or(0);
+    let (found, snapshot, count) = nearest_snapshot_probed(
+        in timeline.snapshots.as_slice(),
+        lamport_seq,
+    );
+    let epoch_id = if found { snapshot.epoch_id } else { 0 };
+    let cursor = TraceCursor { epoch_id, lamport_seq };
+    ReverseCursor { found: true, cursor, probes: probes +% count }
 }
 
 pub fn reverse_watch_inout(
@@ -300,7 +366,7 @@ fn snapshot_is_redacted(in redactions: Slice[RedactionEntry], epoch_id: u32) -> 
         }
         match redactions.try_get(i) {
             Option::Some(e) => {
-                if e.target_tag == 1 && e.target_val == widen_u64(epoch_id) {
+                if e.target_tag == SNAPSHOT_TARGET && e.target_val == widen_u64(epoch_id) {
                     return true;
                 }
             }
@@ -316,9 +382,28 @@ pub fn plan_replay_window(
     lamport_seq: u64,
     use_snapshots: bool,
 ) -> ReplayWindow {
-    if lamport_seq >= s.bundle.next_seq {
+    plan_indexed_replay(
+        in s.timeline,
+        in s.bundle.redactions.as_slice(),
+        s.bundle.first_seq,
+        s.bundle.next_seq,
+        lamport_seq,
+        use_snapshots,
+    )
+}
+
+// Callers retaining their own event and image storage lend just the index.
+pub fn plan_indexed_replay(
+    in timeline: ChronoTimelineIndex,
+    in redactions: Slice[RedactionEntry],
+    first_seq: u64,
+    next_seq: u64,
+    lamport_seq: u64,
+    use_snapshots: bool,
+) -> ReplayWindow {
+    if lamport_seq >= next_seq {
         return ReplayWindow {
-            err_code: 5,
+            err_code: OUT_OF_RANGE,
             err_seq: lamport_seq,
             has_snapshot: false,
             snapshot_idx: 0,
@@ -327,11 +412,11 @@ pub fn plan_replay_window(
         };
     }
     let (has_snap, snap_idx, from_seq): (bool, u64, u64) = if use_snapshots {
-        match nearest_snapshot(in s.timeline, lamport_seq) {
+        match nearest_snapshot(in timeline, lamport_seq) {
             Option::Some(ep) => {
-                if snapshot_is_redacted(in s.bundle.redactions.as_slice(), ep.epoch_id) {
+                if snapshot_is_redacted(in redactions, ep.epoch_id) {
                     return ReplayWindow {
-                        err_code: 7,
+                        err_code: NOT_REPLAYABLE,
                         err_seq: ep.start_lamport_seq,
                         has_snapshot: true,
                         snapshot_idx: ep.arena_cow_offset,
@@ -346,9 +431,9 @@ pub fn plan_replay_window(
     } else {
         (false, 0, 1)
     };
-    if from_seq < s.bundle.first_seq {
+    if from_seq < first_seq {
         return ReplayWindow {
-            err_code: 6,
+            err_code: HISTORY_EVICTED,
             err_seq: from_seq,
             has_snapshot: has_snap,
             snapshot_idx: snap_idx,

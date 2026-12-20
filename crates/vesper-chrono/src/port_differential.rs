@@ -267,7 +267,12 @@ impl<F: FnMut() -> u64> BenchCase for Arm<F> {
     }
 }
 
-fn report(name: &str, run: RunConfig, rust: impl FnMut() -> u64, port: impl FnMut() -> u64) {
+pub(crate) fn report(
+    name: &str,
+    run: RunConfig,
+    rust: impl FnMut() -> u64,
+    port: impl FnMut() -> u64,
+) {
     let report = run_abba(run, &mut Arm(rust), &mut Arm(port)).expect("ABBA run");
     let pairs = report.pairs();
     let line: Vec<String> = pairs
@@ -497,7 +502,7 @@ fn abba_reverse_watch() {
     report("reverse_watch", batch_benchmark(), baseline, candidate);
 }
 
-fn batch_benchmark() -> RunConfig {
+pub(crate) fn batch_benchmark() -> RunConfig {
     RunConfig {
         epochs: 30,
         warmup_epochs: 2,
@@ -511,6 +516,16 @@ fn batch_benchmark() -> RunConfig {
 #[test]
 #[ignore = "benchmark; run in release with --ignored --nocapture"]
 fn abba_checkpoint_replay() {
+    benchmark_replay(false);
+}
+
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn abba_borrowed_replay() {
+    benchmark_replay(true);
+}
+
+fn benchmark_replay(borrowed: bool) {
     use crate::replay::vesper;
     use crate::{
         Bundle, BundleKey, BundleLimits, FlightEvent, FlightRecorder, RecorderConfig,
@@ -564,7 +579,7 @@ fn abba_checkpoint_replay() {
     let baseline = || {
         black_box(&targets)
             .iter()
-            .map(|&seq| rust.state_at(&Total, seq).unwrap())
+            .map(|&seq| rust.state_at_from_reference(&Total, seq, true).unwrap())
             .sum::<u64>()
     };
     let candidate = || {
@@ -575,7 +590,18 @@ fn abba_checkpoint_replay() {
     };
     assert_eq!(baseline(), candidate());
     assert_eq!(port.state_at(&Total, recorder.next_seq() - 1), Ok(total));
-    report("checkpoint_replay", batch_benchmark(), baseline, candidate);
+    if borrowed {
+        let replay = || {
+            black_box(&targets)
+                .iter()
+                .map(|&seq| rust.state_at(&Total, seq).unwrap())
+                .sum::<u64>()
+        };
+        assert_eq!(baseline(), replay());
+        report("borrowed_replay", batch_benchmark(), baseline, replay);
+    } else {
+        report("checkpoint_replay", batch_benchmark(), baseline, candidate);
+    }
     port.close();
     let _ = rust.close();
 }

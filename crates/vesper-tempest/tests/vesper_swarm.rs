@@ -64,6 +64,11 @@ fn package() -> PathBuf {
 
 /// The coordinator built into a scratch directory, or `None` to skip.
 fn build(scratch: &Path) -> Option<PathBuf> {
+    // The coordinator's system bindings are the Linux ones.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: the coordinator binds Linux system calls");
+        return None;
+    }
     let compiler = match compiler() {
         Ok(path) => path,
         Err(why) => {

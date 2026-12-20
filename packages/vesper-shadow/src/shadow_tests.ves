@@ -1,0 +1,474 @@
+// The harness cases of crates/vesper-migrate/tests/shadow.rs that run in one process: the legacy
+// batch-header parser of tests/fixtures/legacy_codec against a replacement with planted bugs,
+// failures as outcomes, and reproducibility from the seed.
+test {
+    use self::{
+        Outcome,
+        PanicKind,
+        ShadowConfig,
+        ShadowReport,
+        SplitMix64,
+        agreed,
+        below_or_eq,
+        bytes,
+        case_input,
+        next_u64,
+        rng_new,
+        run,
+        shrink_bytes,
+    };
+
+    // Wire header: base_offset i64 BE, batch_length i32 BE, leader_epoch i32 BE, magic u8 (must be
+    // 2), crc u32 BE, records_count i32 BE.
+    const HEADER_LEN: u64 = 25;
+    const MAGIC_AT: u64 = 16;
+    const MAGIC: u8 = 2;
+    const CRC_AT: u64 = 17;
+    const COUNT_AT: u64 = 21;
+    const SHORT: u64 = 1;
+    const BAD_MAGIC: u64 = 2;
+    const SEED: u64 = 0xC0DEC;
+    const CASES: u64 = 20000;
+    const BOUNDARY_CASES: u64 = 5;
+    const TAIL_BYTES: u64 = 8;
+    const TAIL_FILL: u8 = 0xff;
+    const BYTE_BITS: u64 = 8;
+    const WORD_MASK: u64 = 0xffff_ffff;
+
+    const BUG_NONE: u64 = 0;
+    const BUG_OFF_BY_ONE: u64 = 1;
+    const BUG_MAGIC: u64 = 2;
+    const BUG_ENDIAN: u64 = 3;
+
+    // What a side returns: the parse result and the decoder statistics it left.
+    @derive(Eq)
+    copy struct Observed {
+        ok: bool,
+        // The base offset, or the error code.
+        value: u64,
+        last_crc: u64,
+        record_count: u64,
+    }
+
+    fn be(in raw: ChunkSeq[u8], at: u64, n: u64) -> u64 {
+        let mut v: u64 = 0;
+        for k in 0..n {
+            let b = match raw.try_get(wrapping_add(at, k)) {
+                Option::Some(x) => widen_u64(x),
+                Option::None => 0,
+            };
+            v = wrapping_add(v << BYTE_BITS, b);
+        }
+        v
+    }
+
+    fn byte_at(in raw: ChunkSeq[u8], at: u64) -> u8 {
+        match raw.try_get(at) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        }
+    }
+
+    // The legacy parser: errors leave the statistics at zero.
+    fn legacy(in raw: ChunkSeq[u8]) -> Observed {
+        if raw.len() < HEADER_LEN {
+            return Observed { ok: false, value: SHORT, last_crc: 0, record_count: 0 };
+        }
+        if byte_at(in raw, MAGIC_AT) != MAGIC {
+            return Observed { ok: false, value: BAD_MAGIC, last_crc: 0, record_count: 0 };
+        }
+        Observed {
+            ok: true,
+            value: be(in raw, 0, 8),
+            last_crc: be(in raw, CRC_AT, 4),
+            record_count: be(in raw, COUNT_AT, 4),
+        }
+    }
+
+    fn swap32(v: u64) -> u64 {
+        let b0 = v & 0xff;
+        let b1 = (v >> 8) & 0xff;
+        let b2 = (v >> 16) & 0xff;
+        let b3 = (v >> 24) & WORD_MASK & 0xff;
+        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+
+    // The migrated replacement, with one planted bug at most.
+    fn migrated(in raw: ChunkSeq[u8], bug: u64) -> Observed {
+        let min = if bug == BUG_OFF_BY_ONE {
+            wrapping_add(HEADER_LEN, 1)
+        } else {
+            HEADER_LEN
+        };
+        if raw.len() < min {
+            return Observed { ok: false, value: SHORT, last_crc: 0, record_count: 0 };
+        }
+        let magic = widen_u64(byte_at(in raw, MAGIC_AT));
+        let magic_ok = if bug == BUG_MAGIC {
+            magic >= widen_u64(MAGIC)
+        } else {
+            magic == widen_u64(MAGIC)
+        };
+        if !magic_ok {
+            return Observed { ok: false, value: BAD_MAGIC, last_crc: 0, record_count: 0 };
+        }
+        let count = be(in raw, COUNT_AT, 4);
+        Observed {
+            ok: true,
+            value: be(in raw, 0, 8),
+            last_crc: be(in raw, CRC_AT, 4),
+            record_count: if bug == BUG_ENDIAN {
+                swap32(count)
+            } else {
+                count
+            },
+        }
+    }
+
+    fn migrated_ok(in raw: ChunkSeq[u8]) -> Observed {
+        migrated(in raw, BUG_NONE)
+    }
+
+    fn migrated_off_by_one(in raw: ChunkSeq[u8]) -> Observed {
+        migrated(in raw, BUG_OFF_BY_ONE)
+    }
+
+    fn migrated_magic(in raw: ChunkSeq[u8]) -> Observed {
+        migrated(in raw, BUG_MAGIC)
+    }
+
+    fn migrated_endian(in raw: ChunkSeq[u8]) -> Observed {
+        migrated(in raw, BUG_ENDIAN)
+    }
+
+    fn zeros(n: u64) -> ChunkSeq[u8] {
+        let mut v = ChunkSeq::new[u8]();
+        for _i in 0..n {
+            v.push(0);
+        }
+        v
+    }
+
+    fn valid_header() -> ChunkSeq[u8] {
+        let mut v = ChunkSeq::new[u8]();
+        for i in 0..HEADER_LEN {
+            v.push(if i == MAGIC_AT { MAGIC } else { 0 });
+        }
+        v
+    }
+
+    fn boundary() -> ChunkSeq[ChunkSeq[u8]] {
+        let mut cases = ChunkSeq::new[ChunkSeq[u8]]();
+        cases.push(ChunkSeq::new[u8]());
+        cases.push(zeros(wrapping_sub(HEADER_LEN, 1)));
+        cases.push(zeros(HEADER_LEN));
+        cases.push(valid_header());
+        let mut padded = valid_header();
+        for _i in 0..TAIL_BYTES {
+            padded.push(TAIL_FILL);
+        }
+        cases.push(sink padded);
+        cases
+    }
+
+    fn generator(inout rng: SplitMix64) -> ChunkSeq[u8] {
+        let prefix = valid_header();
+        bytes(inout rng, wrapping_add(HEADER_LEN, TAIL_BYTES), in prefix.as_slice())
+    }
+
+    fn config() -> ShadowConfig {
+        ShadowConfig { seed: SEED, cases: CASES }
+    }
+
+    fn run_with(bug: u64, with_boundary: bool) -> ShadowReport[Observed] {
+        let cases = if with_boundary {
+            boundary()
+        } else {
+            ChunkSeq::new[ChunkSeq[u8]]()
+        };
+        if bug == BUG_NONE {
+            run(config(), in cases, generator, legacy, migrated_ok)
+        } else if bug == BUG_OFF_BY_ONE {
+            run(config(), in cases, generator, legacy, migrated_off_by_one)
+        } else if bug == BUG_MAGIC {
+            run(config(), in cases, generator, legacy, migrated_magic)
+        } else {
+            run(config(), in cases, generator, legacy, migrated_endian)
+        }
+    }
+
+    fn diverges_off_by_one(in raw: ChunkSeq[u8]) -> bool {
+        legacy(in raw) != migrated(in raw, BUG_OFF_BY_ONE)
+    }
+
+    fn diverges_magic(in raw: ChunkSeq[u8]) -> bool {
+        legacy(in raw) != migrated(in raw, BUG_MAGIC)
+    }
+
+    fn diverges_endian(in raw: ChunkSeq[u8]) -> bool {
+        legacy(in raw) != migrated(in raw, BUG_ENDIAN)
+    }
+
+    // One planted bug: the run finds it, the regenerated input reproduces it, and shrinking keeps
+    // it diverging without growing the input. Returns the shrunk length, or zero on failure.
+    fn caught(bug: u64) -> u64 {
+        let report = run_with(bug, false);
+        let d = match report.divergence {
+            Option::Some(d) => d,
+            Option::None => {
+                return 0;
+            },
+        };
+        if report.cases_run != wrapping_add(d.case, 1) {
+            return 0;
+        }
+        let none = ChunkSeq::new[ChunkSeq[u8]]();
+        let input = match case_input(config(), in none, generator, d.case) {
+            Option::Some(i) => i,
+            Option::None => {
+                return 0;
+            },
+        };
+        if same_outcome_pair(d.legacy, d.replacement) {
+            return 0;
+        }
+        let small = if bug == BUG_OFF_BY_ONE {
+            shrink_bytes(in input, diverges_off_by_one)
+        } else if bug == BUG_MAGIC {
+            shrink_bytes(in input, diverges_magic)
+        } else {
+            shrink_bytes(in input, diverges_endian)
+        };
+        let still = if bug == BUG_OFF_BY_ONE {
+            diverges_off_by_one(in small)
+        } else if bug == BUG_MAGIC {
+            diverges_magic(in small)
+        } else {
+            diverges_endian(in small)
+        };
+        if still && small.len() <= input.len() {
+            small.len()
+        } else {
+            0
+        }
+    }
+
+    fn same_outcome_pair(a: Outcome[Observed], b: Outcome[Observed]) -> bool {
+        match a {
+            Outcome::Returned(x) => match b {
+                Outcome::Returned(y) => x == y,
+                Outcome::Failed(_) => false,
+            },
+            Outcome::Failed(_) => match b {
+                Outcome::Failed(_) => true,
+                Outcome::Returned(_) => false,
+            },
+        }
+    }
+
+    fn test_migrated_parser_agrees_with_legacy_on_generated_inputs() -> bool {
+        let report = run_with(BUG_NONE, true);
+        agreed(in report) && report.cases_run == wrapping_add(CASES, BOUNDARY_CASES)
+    }
+
+    fn test_planted_divergences_are_caught_with_their_input() -> bool {
+        let off_by_one = caught(BUG_OFF_BY_ONE);
+        let magic = caught(BUG_MAGIC);
+        let endian = caught(BUG_ENDIAN);
+        // The minimal witness of the off-by-one is exactly one header.
+        off_by_one == HEADER_LEN && magic > 0 && endian > 0
+    }
+
+    fn test_boundary_cases_find_the_off_by_one_immediately() -> bool {
+        let report = run_with(BUG_OFF_BY_ONE, true);
+        match report.divergence {
+            Option::Some(d) => d.case == 2 && report.cases_run == 3,
+            Option::None => false,
+        }
+    }
+
+    fn sample_generator(inout rng: SplitMix64) -> u8 {
+        wrapping_u8(next_u64(inout rng) % 8)
+    }
+
+    fn double(in x: u8) -> u64 {
+        wrapping_mul(widen_u64(x), 2)
+    }
+
+    // The replacement hits a runtime fault on 3, as a Rust panic would.
+    fn double_unless_three(in x: u8) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+        if x == 3 {
+            let mut empty = ChunkSeq::new[u64]();
+            empty.push(0);
+            return empty[1];
+        }
+        wrapping_mul(widen_u64(x), 2)
+    }
+
+    fn test_failures_are_outcomes_not_harness_failures() -> bool {
+        let mut boundary = ChunkSeq::new[u8]();
+        boundary.push(3);
+        let report = run(
+            ShadowConfig { seed: 1, cases: 100 },
+            in boundary,
+            sample_generator,
+            double,
+            double_unless_three,
+        );
+        match report.divergence {
+            Option::Some(d) => {
+                d.case == 0 && match d.legacy {
+                    Outcome::Returned(v) => v == 6,
+                    Outcome::Failed(_) => false,
+                }
+                && match d.replacement {
+                    Outcome::Failed(PanicKind::RuntimeFault) => true,
+                    _ => false,
+                }
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_runs_are_reproducible_from_the_seed() -> bool {
+        let a = run_with(BUG_ENDIAN, false);
+        let b = run_with(BUG_ENDIAN, false);
+        let same = match a.divergence {
+            Option::Some(x) => match b.divergence {
+                Option::Some(y) => x.case == y.case && same_outcome_pair(x.legacy, y.legacy),
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        let mut r1 = rng_new(7);
+        let mut r2 = rng_new(7);
+        let mut streams = true;
+        for _i in 0.. 64_u64 {
+            streams = streams && next_u64(inout r1) == next_u64(inout r2);
+        }
+        same && streams
+    }
+
+    // Reference values of the SplitMix64 generator (`SplitMix64::new(7)` of the Rust harness).
+    fn test_the_generator_matches_the_reference_stream() -> bool {
+        let mut rng = rng_new(7);
+        next_u64(inout rng) == 7191089600892374487
+            && next_u64(inout rng) == 309689372594955804
+            && next_u64(inout rng) == 16616101746815609346
+            && next_u64(inout rng) == 10753165928301472203
+    }
+
+    // `below_or_eq` and `bytes` against the Rust harness: the largest bound uses the raw draw, and
+    // a generated vector keeps its length and prefix choice.
+    fn test_bounded_draws_and_byte_vectors_match_the_reference() -> bool {
+        let mut rng = rng_new(5);
+        let bounded = below_or_eq(inout rng, 9);
+        let widest = below_or_eq(inout rng, 18446744073709551615);
+        let mut bytes_rng = rng_new(SEED);
+        let prefix = valid_header();
+        let v = bytes(inout bytes_rng, wrapping_add(HEADER_LEN, TAIL_BYTES), in prefix.as_slice());
+        bounded == 8 && widest == 13877614986023876344 && v.len() == 5 && byte_at(in v, 0) == 0
+    }
+
+    fn sum_of(in v: ChunkSeq[u8]) -> u64 {
+        let mut total: u64 = 0;
+        for i in 0..v.len() {
+            total = wrapping_add(total, widen_u64(byte_at(in v, i)));
+        }
+        total
+    }
+
+    // Six vectors of the Rust generator (seed 0xC0DEC, max length 33, the valid-header prefix):
+    // (length, byte sum). A byte copied from the prefix draws nothing, so one prefix choice
+    // changes every later vector.
+    fn test_prefix_bytes_consume_no_draws() -> bool {
+        let mut rng = rng_new(SEED);
+        let prefix = valid_header();
+        let mut ok = true;
+        for i in 0.. 6_u64 {
+            let v = bytes(inout rng, 33, in prefix.as_slice());
+            let want_len = match i {
+                0 => 5,
+                1 => 15,
+                2 => 20,
+                3 => 3,
+                4 => 22,
+                _ => 14,
+            };
+            let want_sum = match i {
+                0 => 0,
+                1 => 1954,
+                2 => 3218,
+                3 => 0,
+                4 => 2681,
+                _ => 1643,
+            };
+            ok = ok && v.len() == want_len && sum_of(in v) == want_sum;
+        }
+        ok
+    }
+
+    const NEEDLE: u8 = 0x42;
+    const LOWER_BOUND: u8 = 10;
+
+    fn has_needle(in raw: ChunkSeq[u8]) -> bool {
+        let mut found = false;
+        for i in 0..raw.len() {
+            found = found || byte_at(in raw, i) == NEEDLE;
+        }
+        found
+    }
+
+    fn first_byte_at_least_bound(in raw: ChunkSeq[u8]) -> bool {
+        raw.len() == 1 && byte_at(in raw, 0) >= LOWER_BOUND
+    }
+
+    // Chunk deletion reaches the single byte that matters, wherever it sits.
+    fn test_shrinking_deletes_chunks_down_to_the_witness() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        for i in 0.. 21_u64 {
+            input.push(if i == 13 { NEEDLE } else { wrapping_u8(i) });
+        }
+        let small = shrink_bytes(in input, has_needle);
+        small.len() == 1 && byte_at(in small, 0) == NEEDLE
+    }
+
+    // Byte lowering binary-searches each byte down to the smallest value that still diverges.
+    fn test_shrinking_lowers_bytes_to_the_boundary() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        input.push(200);
+        let small = shrink_bytes(in input, first_byte_at_least_bound);
+        small.len() == 1 && byte_at(in small, 0) == LOWER_BOUND
+    }
+
+    fn fault_runtime(in x: u8) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+        let mut empty = ChunkSeq::new[u64]();
+        empty.push(0);
+        empty[1]
+    }
+
+    fn fault_overflow(in x: u8) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+        let big: u64 = 18446744073709551615;
+        big + widen_u64(x) + 1
+    }
+
+    // Two failures of different kinds are different outcomes; the same kind agrees.
+    fn test_failure_kinds_are_compared() -> bool {
+        let mut boundary = ChunkSeq::new[u8]();
+        boundary.push(1);
+        let config = ShadowConfig { seed: 1, cases: 0 };
+        let differ = run(config, in boundary, sample_generator, fault_runtime, fault_overflow);
+        let alike = run(config, in boundary, sample_generator, fault_runtime, fault_runtime);
+        let kinds = match differ.divergence {
+            Option::Some(d) => match d.legacy {
+                Outcome::Failed(PanicKind::RuntimeFault) => match d.replacement {
+                    Outcome::Failed(PanicKind::ArithmeticFault) => true,
+                    _ => false,
+                },
+                _ => false,
+            },
+            Option::None => false,
+        };
+        kinds && agreed(in alike) && alike.cases_run == 1
+    }
+}

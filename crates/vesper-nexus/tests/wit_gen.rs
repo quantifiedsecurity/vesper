@@ -10,7 +10,8 @@ use vesper_nexus::wit_gen::{MAX_WIT_BYTES, WitGenError, generate};
 #[cfg(not(target_arch = "wasm32"))]
 use vesper_nexus::wit_gen::{
     WIT_COLLISION, WIT_COMPONENT, WIT_PARSE, WIT_TOO_LARGE, WIT_UNSUPPORTED, WIT_WORLD,
-    WitBindings, wit_bindings, wit_diagnostic, wit_missing_export, wit_rust, wit_vesper,
+    WitBindings, wit_bindings, wit_bindings_for, wit_diagnostic, wit_diagnostic_for,
+    wit_missing_export, wit_rust, wit_vesper,
 };
 use vesper_nexus::{NexusConfig, NexusEngine, PLUGIN_WIT, PluginError, TenantId, WitHandle};
 
@@ -26,8 +27,14 @@ fn compare_diagnostic(wit: &str, world: &str, failure: Option<&WitGenError>) {
     let expected = match failure {
         None => 0,
         Some(WitGenError::TooLarge { .. }) => WIT_TOO_LARGE,
-        Some(WitGenError::Parse(_)) => WIT_PARSE,
-        Some(WitGenError::World(_)) => WIT_WORLD,
+        Some(WitGenError::Parse(detail)) => {
+            assert_eq!(d.message().as_slice(), detail.as_bytes(), "{world}: {wit}");
+            WIT_PARSE
+        }
+        Some(WitGenError::World(detail)) => {
+            assert_eq!(d.message().as_slice(), detail.as_bytes(), "{world}: {wit}");
+            WIT_WORLD
+        }
         Some(WitGenError::Unsupported { item, construct }) => {
             unsupported = (item.as_str(), *construct);
             WIT_UNSUPPORTED
@@ -42,6 +49,15 @@ fn compare_diagnostic(wit: &str, world: &str, failure: Option<&WitGenError>) {
         }
     };
     assert_eq!(d.status(), expected, "{world}: {wit}");
+    if let Some(error @ (WitGenError::Unsupported { .. } | WitGenError::NameCollision { .. })) =
+        failure
+    {
+        assert_eq!(
+            d.message().as_slice(),
+            error.to_string().as_bytes(),
+            "{world}: {wit}"
+        );
+    }
     fn read(bytes: &[u8]) -> &str {
         std::str::from_utf8(bytes).unwrap()
     }
@@ -177,15 +193,32 @@ fn wit_disallowed_codepoints_are_checked_even_inside_comments() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn wit_identifier_limit_counts_the_name_without_its_escape() {
-    const MAX_IDENTIFIER_BYTES: usize = 256;
-    let name = "a".repeat(MAX_IDENTIFIER_BYTES);
-    let source = format!("package ex:test; world %{name} {{}}");
-    compare_port(&source, &name, &generate(&source, Some(&name)).unwrap());
-    let longer = format!("package ex:test; world %{name}a {{}}");
-    assert!(generate(&longer, None).is_ok());
+fn wit_long_identifiers_are_bounded_by_source_and_output_size() {
+    use std::fmt::Write;
+
+    for len in [256, 257, 4096] {
+        let name = "a".repeat(len);
+        let source = format!("package ex:test; world %{name} {{ export %{name}: func(); }}");
+        compare_port(&source, &name, &generate(&source, Some(&name)).unwrap());
+    }
+    let prefix = "package ex:test; world %";
+    let suffix = " {}";
+    let name = "a".repeat(MAX_WIT_BYTES - prefix.len() - suffix.len());
+    let source = format!("{prefix}{name}{suffix}");
+    compare_port(&source, "", &generate(&source, None).unwrap());
+
+    // Each resource repeats the qualified interface name in the guest output.
+    const NAME_BYTES: usize = 65536;
+    const RESOURCES: usize = 129;
+    let interface = "a".repeat(NAME_BYTES);
+    let mut source = format!("package ex:test; interface {interface} {{");
+    for i in 0..RESOURCES {
+        write!(source, " resource r{i};").unwrap();
+    }
+    write!(source, " }} world w {{ import {interface}; }}").unwrap();
+    assert!(source.len() < MAX_WIT_BYTES);
     assert_eq!(
-        wit_bindings(longer.as_bytes(), "").unwrap_err(),
+        wit_bindings(source.as_bytes(), "").unwrap_err(),
         WIT_TOO_LARGE
     );
 }
@@ -280,22 +313,79 @@ fn wit_resources_resolve_through_plain_aliases() {
 #[ignore = "set VESPER_WIT_UI to the wit-parser 0.261.0 tests/ui directory"]
 fn upstream_wit_single_sources() {
     let root = std::env::var_os("VESPER_WIT_UI").expect("wit-parser tests/ui");
-    check_wit_sources(root.into(), 222, (44, 163, 38, 21));
+    check_wit_sources(root.into(), Corpus::ParserUi, 222, (44, 163, 38, 21, 0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "set VESPER_WIT_COMPAT_UI to the wit-parser 0.263.0 tests/ui directory"]
+fn upstream_wit_compat_sources() {
     // The component dependency's fixtures add external IDs. The Nexus
     // resolver remains the oracle, even for inputs under parse-fail.
-    if let Some(root) = std::env::var_os("VESPER_WIT_COMPAT_UI") {
-        check_wit_sources(root.into(), 226, (48, 164, 40, 21));
+    let root = std::env::var_os("VESPER_WIT_COMPAT_UI")
+        .expect("set VESPER_WIT_COMPAT_UI to the wit-parser 0.263.0 tests/ui directory");
+    check_wit_sources(root.into(), Corpus::ParserUi, 226, (48, 164, 40, 21, 0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "set VESPER_WIT_COMPONENT_TESTS to the wit-component 0.263.0 tests directory"]
+fn upstream_wit_component_sources() {
+    let root = std::env::var_os("VESPER_WIT_COMPONENT_TESTS")
+        .expect("set VESPER_WIT_COMPONENT_TESTS to the wit-component 0.263.0 tests directory");
+    check_wit_sources(root.into(), Corpus::Recursive, 362, (267, 108, 47, 163, 6));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "set VESPER_WIT_WASMTIME_SOURCES to the parent of the extracted Wasmtime crates"]
+fn upstream_wit_wasmtime_sources() {
+    const VERSION: &str = "51.0.1";
+    let root =
+        PathBuf::from(std::env::var_os("VESPER_WIT_WASMTIME_SOURCES").expect(
+            "set VESPER_WIT_WASMTIME_SOURCES to the parent of the extracted Wasmtime crates",
+        ));
+    for (name, files, expected) in [
+        ("wasmtime-internal-component-macro", 40, (40, 1, 3, 32, 0)),
+        ("wasmtime-wasi", 14, (0, 9, 1, 8, 0)),
+        ("wasmtime-wasi-io", 2, (0, 1, 0, 2, 0)),
+    ] {
+        check_wit_sources(
+            root.join(format!("{name}-{VERSION}")),
+            Corpus::Recursive,
+            files,
+            expected,
+        );
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize, usize, usize)) {
+enum Corpus {
+    ParserUi,
+    Recursive,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_wit_sources(
+    root: PathBuf,
+    corpus: Corpus,
+    count: usize,
+    expected_counts: (usize, usize, usize, usize, usize),
+) {
     use std::fs;
     let mut files = Vec::new();
-    for dir in [root.clone(), root.join("parse-fail")] {
+    let mut dirs = vec![root.clone()];
+    if matches!(corpus, Corpus::ParserUi) {
+        dirs.push(root.join("parse-fail"));
+    }
+    while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_file() && path.extension().is_some_and(|ext| ext == "wit") {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if matches!(corpus, Corpus::Recursive) && kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "wit") {
                 files.push(path);
             }
         }
@@ -303,6 +393,7 @@ fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize
     files.sort();
     assert_eq!(files.len(), count, "{root:?}");
     let (mut accepted, mut parse, mut world, mut unsupported) = (0, 0, 0, 0);
+    let mut collisions = 0;
     for path in files {
         let source = fs::read_to_string(&path).unwrap();
         let mut resolve = wit_parser::Resolve::default();
@@ -332,6 +423,10 @@ fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize
                     unsupported += 1;
                     WIT_UNSUPPORTED
                 }
+                Err(WitGenError::NameCollision { .. }) => {
+                    collisions += 1;
+                    WIT_COLLISION
+                }
                 Err(error) => panic!("{path:?} {selector:?}: {error}"),
             };
             assert_eq!(
@@ -349,7 +444,7 @@ fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize
         }
     }
     assert_eq!(
-        (accepted, parse, world, unsupported),
+        (accepted, parse, world, unsupported, collisions),
         expected_counts,
         "{root:?}"
     );
@@ -389,6 +484,17 @@ fn wit_external_ids_validate_strings_and_reject_duplicate_function_metadata() {
         r#"@external-id("\q")"#,
         r#"@external-id("\fe")"#,
         r#"@external-id("\c3x\a9")"#,
+        r#"@external-id("x\c3\a9\fe")"#,
+        r#"@external-id("\u{1f980}\e2\82")"#,
+        r#"@external-id("\e2\82x")"#,
+        r#"@external-id("\e0\9f\80")"#,
+        r#"@external-id("\ed\a0\80")"#,
+        r#"@external-id("\f0\8f\80\80")"#,
+        r#"@external-id("\f4\90\80\80")"#,
+        r#"@external-id("\f0\9f\a6x")"#,
+        r#"@external-id("\u0041")"#,
+        r#"@external-id("\u{41g}")"#,
+        r#"@external-id("\0g")"#,
         r#"@external-id("\u{}")"#,
         r#"@external-id("\u{01_}")"#,
         r#"@external-id("\u{d800}")"#,
@@ -434,6 +540,311 @@ fn wit_trailing_tuple_commas_preserve_arity_and_nested_bindings() {
         assert!(matches!(failure, WitGenError::Parse(_)), "{invalid}");
         compare_diagnostic(&source, "", Some(&failure));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_named_interface_paths_resolve_before_world_selection() {
+    let source = "package foo:foo;
+        interface store { read: func(); }
+        world multi-import { import primary: store; import backup: store; }
+        world multi-export { export primary: store; export backup: store; }
+        world mixed { import store; import cache: store; }
+        world qualified { import local: pkg:dep/store@1.0.0; }
+        world valid { import store; }
+        package pkg:dep@1.0.0 { interface store { read: func(); } }";
+    for world in [
+        "",
+        "multi-import",
+        "multi-export",
+        "mixed",
+        "qualified",
+        "valid",
+    ] {
+        let result = generate(source, (!world.is_empty()).then_some(world));
+        match world {
+            "" => assert!(matches!(result, Err(WitGenError::World(_)))),
+            "valid" => compare_port(source, world, result.as_ref().unwrap()),
+            _ => assert!(
+                matches!(result, Err(WitGenError::Unsupported { .. })),
+                "{result:?}"
+            ),
+        }
+        compare_diagnostic(source, world, result.as_ref().err());
+    }
+    for target in ["unknown", "valid", "pkg:dep/missing"] {
+        let source = format!(
+            "package foo:foo; world invalid {{ import local: {target}; }} world valid {{}}"
+        );
+        let error = generate(&source, Some("valid")).unwrap_err();
+        assert!(matches!(error, WitGenError::Parse(_)));
+        compare_diagnostic(&source, "valid", Some(&error));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_wasi_signature_errors_precede_capability_collisions() {
+    let source = "package wasi:io@0.2.0;
+        interface error { resource error { to-debug-string: func() -> string; } }
+        interface poll {
+            resource pollable;
+            poll: func(input: list<borrow<pollable>>) -> list<u32>;
+        }
+        world imports { import error; import poll; }
+        interface fs { resource file; file-drop: func(); }
+        world collision { import error; }
+        world both { import fs; import error; }
+        world unsupported { import fs; import poll; }
+        world destructor { import fs; }";
+    for (world, code) in [
+        ("imports", WIT_UNSUPPORTED),
+        ("collision", WIT_COLLISION),
+        ("both", WIT_COLLISION),
+        ("unsupported", WIT_UNSUPPORTED),
+        ("destructor", WIT_COLLISION),
+    ] {
+        let failure = generate(source, Some(world)).unwrap_err();
+        compare_diagnostic(source, world, Some(&failure));
+        assert_eq!(wit_bindings(source.as_bytes(), world).err(), Some(code));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_interface_diagnostics_keep_the_failing_context() {
+    for (source, status) in [
+        ("package foo:foo; interface maps { resource thing; type index = map<u32, string>; }
+          world w { import maps; export maps; }", WIT_UNSUPPORTED),
+        ("package foo:foo; interface handles { resource thing; }
+          world w { import handles; export handles; }", WIT_UNSUPPORTED),
+        ("package foo:foo; interface dep { record rec { x: u32 } }
+          world w { export local: interface { use dep.{rec}; } }", WIT_UNSUPPORTED),
+        ("package foo:foo; interface dep { resource r; }
+          world w { export dep; export local: interface { use dep.{r}; } }", WIT_UNSUPPORTED),
+        ("package foo:foo; interface dep { flags bits { set } type mask = bits; read: func() -> mask; }
+          world w { export dep; }", WIT_UNSUPPORTED),
+        ("package foo:foo; world w { import first: func() -> future<u32>; export later: async func(); }", WIT_UNSUPPORTED),
+        ("package foo:foo; world w { import a:b/api@0.1.0; import a:b/api@0.1.1; }
+          package a:b@0.1.0 { interface api { resource r; } }
+          package a:b@0.1.1 { interface api { resource r; } }", WIT_COLLISION),
+        ("package foo:foo; world w { import a:b/api@0.1.0; import a:b/api@0.1.1; }
+          package a:b@0.1.0 { interface api {} }
+          package a:b@0.1.1 { interface api {} }", WIT_COLLISION),
+    ] {
+        let failure = generate(source, None).unwrap_err();
+        compare_diagnostic(source, "", Some(&failure));
+        assert_eq!(wit_bindings(source.as_bytes(), "").unwrap_err(), status);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_explicit_empty_selector_preserves_package_validation_and_diagnostics() {
+    let source = "package app:root@1.0.0; world main {}
+        package dep:api@2.0.0 { world w {} }
+        package dep:api@1.0.0 { world w {} }";
+    compare_port(source, "", &generate(source, None).unwrap());
+    let explicit = wit_bindings_for(source.as_bytes(), "main").unwrap();
+    assert_eq!(explicit.as_ref().world().as_slice(), b"app:root/main@1.0.0");
+    for selector in [
+        "",
+        " /* empty */ ",
+        "unknown",
+        "dep:api/w",
+        "dep:api/w@3.0.0",
+        "dep:api/unknown@1.0.0",
+        "missing:pkg/name",
+        "world",
+        "app:",
+        "app:root",
+        "app:root/",
+        "app:root/world",
+        "app:root/main@",
+        "app:root/main@1",
+        "app:root/main@1.a.0",
+        "app:root/main@1.2.03",
+        "main extra",
+        "main /*",
+    ] {
+        let Err(WitGenError::World(detail)) = generate(source, Some(selector)) else {
+            panic!("expected a world selection error for {selector:?}");
+        };
+        assert_eq!(
+            wit_bindings_for(source.as_bytes(), selector).unwrap_err(),
+            WIT_WORLD
+        );
+        let diagnostic = wit_diagnostic_for(source.as_bytes(), selector);
+        assert_eq!(diagnostic.as_ref().status(), WIT_WORLD);
+        assert_eq!(
+            diagnostic.as_ref().message().as_slice(),
+            detail.as_bytes(),
+            "{selector:?}"
+        );
+    }
+    let invalid = b"package app:root; world broken { import invalid: func(; }";
+    assert_eq!(wit_bindings_for(invalid, "").unwrap_err(), WIT_PARSE);
+    assert_eq!(wit_diagnostic_for(invalid, "").as_ref().status(), WIT_PARSE);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_package_resolution_diagnostics_precede_selector_errors() {
+    for source in [
+        "",
+        "world missing-header {}",
+        "not wit",
+        "package a:b; world w {",
+        "package a:b; world w;",
+        "package a:b; world {}",
+        "package a:b; /* unclosed",
+        "package a:b; world w { import bad: func(; }",
+        "package a:b; world w { import bad: func(x: string) }",
+        "package a:b; interface x { f: func() -> u32 }",
+        "package a:b; interface x { f: func() foo: func(); }",
+        "package a:b; interface x { f: func(a: u32 b: u32); }",
+        "package a:b; interface x { f: func(a u32); }",
+        "package a:b; interface api { f: func(a: string, a: u32); }",
+        "package a:b; interface api { resource r; f: func() -> option<borrow<r>>; }",
+        "package a:b; interface api { prop: get(); }",
+        "package a:b; interface api { prop: get() -> u32; prop: get() -> u32; }",
+        "package a:b; interface api { max-size: func(); maxsize: get() -> u32; }",
+        "package a:b; interface api { resource r { r: func(); } }",
+        "package a:b; interface api { resource r { x: get() -> u32; x: static set(v: u32); } }",
+        "package a:b; interface api { resource r { x: get() -> u32; x: static func(); } }",
+        "package a:b; world w { import x: get() -> u32; export x: set(v: u32); }",
+        "package a:b; interface api { enum empty {} }",
+        "package a:b; @deprecated() interface api {}",
+        "package a:b; @since(feature = missing) world w {}",
+        "package a:b@1.1.0; @since(version = 1.2.0) world w {}",
+        "package a:b; interface api { resource r { async constructor(); } }",
+        "package a:b; interface api { prop: async get() -> u32; }",
+        "package a:b; interface api {} world api {}",
+        "package a:b; use api as x; interface api {} interface x {}",
+        "package a:b; world a { include b; } world b { include a; }",
+        "package a:b; interface a { use b.{x}; } interface b { use a.{x}; }",
+        "package a:b; world a { import x: func(); } world b { include a with { y as z } }",
+        "package a:b; package x:y {} package x:y {}",
+        "package a:b; package x:y { package x:z {} }",
+        "package a:b; interface a { type t = missing; }",
+        "package a:b; interface a { type t = u32; }
+            interface b { use a.{t}; } interface c { use b.{t}; }
+            world w { export a; export c; }",
+        "package a:b; interface a { type t = u32; }
+            interface b { use a.{t}; }
+            world w { export a; export anon: interface { use a.{t}; use b.{t as u}; } }",
+        "interface a { type t = list<u32 type next = u8 }",
+        "interface a { type t = list<u32,> }",
+        "package a:b; interface a { type t = list<option<u8>, u32>; }",
+        "package a:b; interface a { type t = u; type u = t; }",
+        "package a:b; interface a { f: func(); x: func() -> f; }",
+        "package a:b; interface a { f: func(x: missing); }",
+        "package a:b; interface a { use b.{f}; } interface b { f: func(); }",
+        "package a:b; interface a { @unstable(feature = off) type x = u32; type y = x; }",
+        "package app:root; world w { import missing; }",
+        "package app:root; world w { import dep:api/missing@1.0.0; }",
+        "package app:root; world w { import dep:api/missing; } package dep:api {}",
+        "package app:root; world w { include dep:api/missing; } package dep:api {}",
+        "package app:root; world w { import dep:api/missing; import unknown; }",
+        "package app:root; world w { import another; } world another {}",
+        "package app:root; interface api {} world w { include api; }",
+        "package app:root; @unstable(feature = disabled) world base {} world w { include base; }",
+    ] {
+        let Err(WitGenError::Parse(detail)) = generate(source, Some("")) else {
+            panic!("expected a package error for {source}");
+        };
+        let diagnostic = wit_diagnostic_for(source.as_bytes(), "");
+        assert_eq!(diagnostic.as_ref().status(), WIT_PARSE);
+        assert_eq!(
+            diagnostic.as_ref().message().as_slice(),
+            detail.as_bytes(),
+            "{source}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_empty_result_setter_is_valid_in_an_unselected_interface() {
+    let source = "package a:b; interface api { p: get() -> u32; p: set(value: u32) -> result; }
+        world using { import api; } world other {}";
+    let error = generate(source, Some("using")).unwrap_err();
+    assert!(matches!(error, WitGenError::Unsupported { .. }));
+    compare_diagnostic(source, "using", Some(&error));
+    compare_port(source, "other", &generate(source, Some("other")).unwrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_validates_explicit_constructor_results_before_selecting_the_world() {
+    for result in ["result<t, string>", "result<own<t>, string>", "reply"] {
+        let source = format!(
+            "package ex:resources; interface api {{
+            type reply = result<t, string>;
+            resource t {{ constructor(key: string) -> {result}; }}
+        }} world other {{}}"
+        );
+        compare_port(&source, "", &generate(&source, None).unwrap());
+    }
+    for result in [
+        "result",
+        "result<_, string>",
+        "result<borrow<t>, string>",
+        "result<other, string>",
+        "result<alias, string>",
+        "indirect",
+        "u32",
+    ] {
+        let source = format!(
+            "package ex:resources; interface api {{
+            resource other;
+            type alias = t;
+            type reply = result<t, string>;
+            type indirect = reply;
+            resource t {{ constructor() -> {result}; }}
+        }} world unused {{}}"
+        );
+        let Err(WitGenError::Parse(detail)) = generate(&source, None) else {
+            panic!("expected a constructor error for {result}");
+        };
+        let diagnostic = wit_diagnostic(source.as_bytes(), "");
+        assert_eq!(diagnostic.as_ref().status(), WIT_PARSE);
+        assert_eq!(
+            diagnostic.as_ref().message().as_slice(),
+            detail.as_bytes(),
+            "{result}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_explicit_constructor_results_keep_owned_handle_bindings() {
+    let fixture = |result: &str| {
+        format!(
+            "package ex:resources; interface api {{
+        type reply = result<t, string>;
+        resource t {{ constructor(key: string){result}; }}
+    }} world using {{ import api; }}"
+        )
+    };
+    // The public generator checks the result but emits only the owned handle.
+    let implicit = generate(&fixture(""), None).unwrap();
+    for result in [
+        " -> result<t, string>",
+        " -> result<own<t>, string>",
+        " -> reply",
+    ] {
+        let source = fixture(result);
+        let expected = generate(&source, None).unwrap();
+        assert_eq!(expected.vesper, implicit.vesper);
+        assert_eq!(expected.rust, implicit.rust);
+        compare_port(&source, "", &expected);
+    }
+    let source = fixture(" -> result<t, list<u8>>");
+    let error = generate(&source, None).unwrap_err();
+    assert!(matches!(error, WitGenError::Unsupported { .. }));
+    compare_diagnostic(&source, "", Some(&error));
 }
 
 fn golden(name: &str) -> PathBuf {
@@ -615,7 +1026,7 @@ fn world_include_rejects_cycles_unknown_targets_and_collisions() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn world_include_limits_apply_after_expansion() {
+fn world_includes_share_declarations_across_expanded_worlds() {
     use std::fmt::Write;
 
     const SCOPES: usize = 256;
@@ -639,26 +1050,73 @@ fn world_include_limits_apply_after_expansion() {
     };
     let full = chain(SCOPES, false);
     compare_port(&full, TARGET, &generate(&full, Some(TARGET)).unwrap());
+    let too_deep = chain(SCOPES + 1, false);
+    assert_eq!(
+        wit_bindings(too_deep.as_bytes(), TARGET).unwrap_err(),
+        WIT_TOO_LARGE
+    );
     let large = chain(EXPANDING, true);
-    generate(&large, Some(TARGET)).unwrap();
-    for emit in [wit_vesper, wit_rust] {
-        assert_eq!(emit(large.as_bytes(), TARGET), Err(WIT_TOO_LARGE));
+    for selector in [TARGET, "w45", "w90"] {
+        compare_port(&large, selector, &generate(&large, Some(selector)).unwrap());
+    }
+
+    // Renames and the new type owner apply only to their own include path.
+    const FORK: &str = "package ex:fork;
+        world base { type handle = string; export read: func(h: handle); }
+        world left { include base with { handle as first, read as fetch } }
+        world right { include base with { handle as second, read as load } }
+        world child { include left; include right; }";
+    for selector in ["base", "left", "right", "child"] {
+        compare_port(FORK, selector, &generate(FORK, Some(selector)).unwrap());
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn wit_reader_enforces_its_source_and_depth_limits() {
-    let nested = format!(
-        "package a:b; world w {{ export f: func(x: {}u8{}); }}",
-        "option<".repeat(64),
-        ">".repeat(64)
+fn independent_scopes_do_not_consume_dependency_depth() {
+    use std::fmt::Write;
+
+    const WIDTH: usize = 257;
+    let mut source = String::from("package ex:root;");
+    for index in 0..WIDTH {
+        write!(source, " world w{index} {{}}").unwrap();
+    }
+    compare_port(&source, "w256", &generate(&source, Some("w256")).unwrap());
+    for index in 0..WIDTH {
+        write!(source, " package ex:p{index} {{ world main {{}} }}").unwrap();
+    }
+    let selector = "ex:p256/main";
+    compare_port(
+        &source,
+        selector,
+        &generate(&source, Some(selector)).unwrap(),
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_reader_enforces_its_source_and_depth_limits() {
+    const TYPE_DEPTH: usize = 100;
+    let nested = |depth| {
+        format!(
+            "package a:b; world w {{ export f: func(x: {}u8{}); }}",
+            "option<".repeat(depth),
+            ">".repeat(depth)
+        )
+    };
+    for depth in [64, TYPE_DEPTH - 1] {
+        let source = nested(depth);
+        compare_port(&source, "", &generate(&source, None).unwrap());
+    }
+    let too_deep = nested(TYPE_DEPTH);
+    let error = generate(&too_deep, None).unwrap_err();
+    assert!(matches!(error, WitGenError::Parse(_)));
+    compare_diagnostic(&too_deep, "", Some(&error));
     let at_limit = "package a:b; world w {}";
     let source = at_limit.to_owned() + &" ".repeat(MAX_WIT_BYTES - at_limit.len());
     compare_port(&source, "", &generate(&source, None).unwrap());
     for emit in [wit_vesper, wit_rust] {
-        assert_eq!(emit(nested.as_bytes(), ""), Err(WIT_TOO_LARGE));
+        assert_eq!(emit(too_deep.as_bytes(), ""), Err(WIT_PARSE));
         assert_eq!(emit(b"package a:b; world w {} // \xff", ""), Err(WIT_PARSE));
         assert_eq!(emit(b"package a:b; world w {} /*", ""), Err(WIT_PARSE));
     }

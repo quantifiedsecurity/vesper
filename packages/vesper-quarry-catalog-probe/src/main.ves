@@ -1,0 +1,409 @@
+// `vesper-quarry-catalog-probe SCRIPT`: runs the operations of SCRIPT, one per
+// line, on the catalog and the free-space map and prints what each one did.
+//
+//   meta LAST_TS PAGES REVISION NEXT_ID      a new catalog with those counters
+//   table NAME ID ROOT NEXT_ROWID NCOLS (COLUMN TYPE NULLABLE)...
+//   index NAME ID TABLE COLUMN ROOT
+//   encode                                   write the catalog to a meta page
+//   decode                                   read the meta page back
+//   corrupt OFFSET XOR                       flip bits of the meta page
+//   fsmset PAGE... | fsmadd PAGE | fsmdel PAGE
+//   fsmencode | fsmdecode | fsmcorrupt OFFSET XOR   the same for the FSM page
+//
+// `table` and `index` replace one of the same name.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/quarry-catalog::{
+    FSM_PAGE,
+    KIND_FSM,
+    KIND_META,
+    META_PAGE,
+    Meta,
+    free_contains,
+    free_insert,
+    free_remove,
+    fsm_decode_pages,
+    fsm_encode_pages,
+    meta_add_column,
+    meta_add_index,
+    meta_add_table,
+    meta_column_count,
+    meta_column_name,
+    meta_column_nullable,
+    meta_column_type,
+    meta_decode,
+    meta_encode,
+    meta_index_column,
+    meta_index_id,
+    meta_index_name,
+    meta_index_order,
+    meta_index_root,
+    meta_index_table,
+    meta_new,
+    meta_table_count,
+    meta_table_id,
+    meta_table_name,
+    meta_table_next_rowid,
+    meta_table_order,
+    meta_table_root,
+    new_page,
+    page_format,
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind};
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 1;
+const SCRIPT_ARGUMENT: u64 = 0;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COLON: u8 = 58;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const BYTE_MASK: u64 = 255;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const USAGE: Str = "usage: vesper-quarry-catalog-probe SCRIPT\n";
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn push_text(inout text: ChunkSeq[u8], in word: Str) {
+    text.extend(in word.as_bytes());
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut value: u64 = 0;
+            let _ = parse_decimal(in w.as_slice(), inout value);
+            value
+        },
+        Option::None => 0,
+    }
+}
+
+fn word_bytes(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    match words.try_get(i) {
+        Option::Some(w) => copy.extend(in w.as_slice()),
+        Option::None => {},
+    }
+    copy
+}
+
+// FNV-1a over `bytes`.
+fn fingerprint(in bytes: Slice[u8]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for b in bytes {
+        hash = (hash ^ widen_u64(b)) *% FNV_PRIME;
+    }
+    hash
+}
+
+fn push_failure(inout text: ChunkSeq[u8], in error: StoreError) {
+    push_text(inout text, in " err ");
+    match error.kind {
+        StoreErrorKind::Corrupt => push_text(inout text, in "Corrupt"),
+        StoreErrorKind::Limit => push_text(inout text, in "Limit"),
+        _ => push_text(inout text, in "?"),
+    }
+    push_text(inout text, in ": ");
+    text.extend(in error.message.as_slice());
+    text.push(LINE_FEED);
+}
+
+fn push_meta(inout text: ChunkSeq[u8], in meta: Meta) {
+    push_text(inout text, in "  meta ");
+    push_number(inout text, meta.last_ts);
+    text.push(SPACE);
+    push_number(inout text, meta.page_count);
+    text.push(SPACE);
+    push_number(inout text, meta.catalog_revision);
+    text.push(SPACE);
+    push_number(inout text, meta.next_table_id);
+    text.push(SPACE);
+    push_number(inout text, meta_table_count(in meta));
+    text.push(SPACE);
+    push_number(inout text, meta_index_order(in meta).len());
+    text.push(LINE_FEED);
+    let tables = meta_table_order(in meta);
+    for k in 0..tables.len() {
+        let t = tables.try_get(k).unwrap_or(0);
+        push_text(inout text, in "  table ");
+        text.extend(in meta_table_name(in meta, t).as_slice());
+        text.push(SPACE);
+        push_number(inout text, meta_table_id(in meta, t));
+        text.push(SPACE);
+        push_number(inout text, meta_table_root(in meta, t));
+        text.push(SPACE);
+        push_number(inout text, meta_table_next_rowid(in meta, t));
+        for c in 0..meta_column_count(in meta, t) {
+            text.push(SPACE);
+            text.extend(in meta_column_name(in meta, t, c).as_slice());
+            text.push(COLON);
+            push_number(inout text, meta_column_type(in meta, t, c));
+            text.push(COLON);
+            if meta_column_nullable(in meta, t, c) {
+                push_number(inout text, 1);
+            } else {
+                push_number(inout text, 0);
+            }
+        }
+        text.push(LINE_FEED);
+    }
+    let indexes = meta_index_order(in meta);
+    for k in 0..indexes.len() {
+        let i = indexes.try_get(k).unwrap_or(0);
+        push_text(inout text, in "  index ");
+        text.extend(in meta_index_name(in meta, i).as_slice());
+        text.push(SPACE);
+        push_number(inout text, meta_index_id(in meta, i));
+        text.push(SPACE);
+        text.extend(in meta_index_table(in meta, i).as_slice());
+        text.push(SPACE);
+        push_number(inout text, meta_index_column(in meta, i));
+        text.push(SPACE);
+        push_number(inout text, meta_index_root(in meta, i));
+        text.push(LINE_FEED);
+    }
+}
+
+fn push_pages(inout text: ChunkSeq[u8], in free: ChunkSeq[u64]) {
+    push_number(inout text, free.len());
+    for i in 0..free.len() {
+        text.push(SPACE);
+        push_number(inout text, free.try_get(i).unwrap_or(0));
+    }
+    text.push(LINE_FEED);
+}
+
+fn flip(inout page: ChunkSeq[u8], offset: u64, xor: u64) {
+    let byte = page.try_get(offset).unwrap_or(0);
+    page.try_set(offset, byte ^ wrapping_u8(xor & BYTE_MASK));
+}
+
+fn command(
+    inout meta: Meta,
+    inout meta_page: ChunkSeq[u8],
+    inout free: ChunkSeq[u64],
+    inout fsm_page: ChunkSeq[u8],
+    inout text: ChunkSeq[u8],
+    in words: ChunkSeq[ChunkSeq[u8]],
+) {
+    if word_is(in words, 0, in "meta") {
+        push_text(inout text, in "meta ok\n");
+        meta = meta_new();
+        meta.last_ts = word_number(in words, 1);
+        meta.page_count = word_number(in words, 2);
+        meta.catalog_revision = word_number(in words, 3);
+        meta.next_table_id = word_number(in words, 4);
+    } else if word_is(in words, 0, in "table") {
+        push_text(inout text, in "table ok\n");
+        let name = word_bytes(in words, 1);
+        meta_add_table(
+            inout meta,
+            in name.as_slice(),
+            word_number(in words, 2),
+            word_number(in words, 3),
+            word_number(in words, 4),
+        );
+        let count = word_number(in words, 5);
+        for k in 0..count {
+            let at = 6 +% k *% 3;
+            let column = word_bytes(in words, at);
+            meta_add_column(
+                inout meta,
+                in column.as_slice(),
+                word_number(in words, at +% 1),
+                word_number(in words, at +% 2) != 0,
+            );
+        }
+    } else if word_is(in words, 0, in "index") {
+        push_text(inout text, in "index ok\n");
+        let name = word_bytes(in words, 1);
+        let table = word_bytes(in words, 3);
+        meta_add_index(
+            inout meta,
+            in name.as_slice(),
+            word_number(in words, 2),
+            in table.as_slice(),
+            word_number(in words, 4),
+            word_number(in words, 5),
+        );
+    } else if word_is(in words, 0, in "encode") {
+        push_text(inout text, in "encode");
+        meta_page = new_page();
+        page_format(inout meta_page, META_PAGE, KIND_META, 0);
+        match meta_encode(in meta, inout meta_page) {
+            Result::Ok(_) => {
+                push_text(inout text, in " ok ");
+                push_number(inout text, fingerprint(in meta_page.as_slice()));
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+    } else if word_is(in words, 0, in "decode") {
+        push_text(inout text, in "decode");
+        match meta_decode(in meta_page.as_slice()) {
+            Result::Ok(decoded) => {
+                push_text(inout text, in " ok\n");
+                push_meta(inout text, in decoded);
+            },
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+    } else if word_is(in words, 0, in "corrupt") {
+        push_text(inout text, in "corrupt ok\n");
+        flip(inout meta_page, word_number(in words, 1), word_number(in words, 2));
+    } else if word_is(in words, 0, in "fsmset") {
+        push_text(inout text, in "fsmset ok\n");
+        free = ChunkSeq::new[u64]();
+        for i in 1..words.len() {
+            let _ = free_insert(inout free, word_number(in words, i));
+        }
+    } else if word_is(in words, 0, in "fsmadd") {
+        push_text(inout text, in "fsmadd");
+        if free_insert(inout free, word_number(in words, 1)) {
+            push_text(inout text, in " ok\n");
+        } else {
+            push_text(inout text, in " present\n");
+        }
+    } else if word_is(in words, 0, in "fsmdel") {
+        push_text(inout text, in "fsmdel");
+        if free_remove(inout free, word_number(in words, 1)) {
+            push_text(inout text, in " ok\n");
+        } else {
+            push_text(inout text, in " absent\n");
+        }
+    } else if word_is(in words, 0, in "fsmencode") {
+        push_text(inout text, in "fsmencode ok ");
+        fsm_page = new_page();
+        page_format(inout fsm_page, FSM_PAGE, KIND_FSM, 0);
+        fsm_encode_pages(inout fsm_page, in free);
+        push_number(inout text, fingerprint(in fsm_page.as_slice()));
+        text.push(LINE_FEED);
+    } else if word_is(in words, 0, in "fsmdecode") {
+        push_text(inout text, in "fsmdecode");
+        match fsm_decode_pages(in fsm_page.as_slice()) {
+            Result::Ok(pages) => {
+                push_text(inout text, in " ok ");
+                push_pages(inout text, in pages);
+            },
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+    } else if word_is(in words, 0, in "fsmcorrupt") {
+        push_text(inout text, in "fsmcorrupt ok\n");
+        flip(inout fsm_page, word_number(in words, 1), word_number(in words, 2));
+    } else {
+        push_text(inout text, in "? err unknown operation\n");
+    }
+}
+
+fn run_script(in script: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    let mut meta = meta_new();
+    let mut meta_page = new_page();
+    let mut free = ChunkSeq::new[u64]();
+    let mut fsm_page = new_page();
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let words = split_words(in l.as_slice());
+                push_number(inout text, i +% 1);
+                text.push(SPACE);
+                command(
+                    inout meta,
+                    inout meta_page,
+                    inout free,
+                    inout fsm_page,
+                    inout text,
+                    in words
+                );
+            },
+            Option::None => {},
+        }
+    }
+    print(in text.as_slice())
+}
+
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        let _ = print(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_script(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

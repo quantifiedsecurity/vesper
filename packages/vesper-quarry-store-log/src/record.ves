@@ -1,0 +1,202 @@
+// `StoreRecord` of crates/vesper-quarry/src/store/log.rs: one logged action
+// of the table store, with its payload encoding and strict decoding.
+use @vesper/quarry::{store_log_record_decode, store_log_record_encode};
+use @vesper/quarry-error::{StoreError, corrupt};
+
+const TAG_PAGE_IMAGE: u64 = 1;
+const TAG_PAGE_DIFF: u64 = 2;
+const TAG_COMMIT: u64 = 3;
+const PAGE_SIZE: u64 = 16384;
+// Where a page image's bytes start: after the tag and the page id.
+const IMAGE_BYTES_AT: u64 = 9;
+// Payload bytes of a page diff before its ranges (tag, page, prev LSN and
+// range count), of one range before its bytes (offset and length), and of a
+// commit.
+const ENC_DIFF_HDR_BYTES: u64 = 19;
+const ENC_RANGE_HDR_BYTES: u64 = 4;
+const ENC_COMMIT_BYTES: u64 = 17;
+const ENC_RANGE_WORDS: u64 = 2;
+// `store_log_record_decode` output: header words (tag, page or txn,
+// prev_lsn or ts, range count), then per diff range its offset, length and
+// position in the payload.
+const DEC_HDR_WORDS: u64 = 4;
+const DEC_TAG: u64 = 0;
+const DEC_PAGE_OR_TXN: u64 = 1;
+const DEC_PREV_LSN_OR_TS: u64 = 2;
+const DEC_RANGE_COUNT: u64 = 3;
+const DEC_RANGE_WORDS: u64 = 3;
+const DEC_RANGE_LEN: u64 = 1;
+const DEC_RANGE_AT: u64 = 2;
+// Diff ranges decoded before the buffer grows to the payload length.
+const DEC_STACK_RANGES: u64 = 64;
+// `store_log_record_decode` status codes (0 is success).
+const DEC_OK: u64 = 0;
+const DEC_TRUNCATED: u64 = 1;
+const DEC_UNKNOWN_TAG: u64 = 2;
+const DEC_DIFF_RANGE: u64 = 3;
+const DEC_TRAILING: u64 = 4;
+const DEC_GROW: u64 = 5;
+
+pub copy enum RecordKind {
+    // The complete page after its change. Logged for a page's first change
+    // after a region switch (repairing torn page writes) and for new pages.
+    PageImage,
+    // Byte ranges of a page that change from the page at `prev_lsn`.
+    PageDiff,
+    // Ends a commit group: a user transaction (`txn > 0`) with commit
+    // timestamp `ts`, or a system group (`txn == 0`).
+    Commit,
+}
+
+// `StoreRecord`: `first` is the page (image, diff) or the transaction
+// (commit), `second` the previous LSN (diff) or the timestamp (commit).
+// `bytes` is the page image, or the bytes of the diff ranges in order;
+// range `i` has offset `offsets[i]` and `lengths[i]` bytes.
+pub affine struct StoreRecord {
+    pub kind: RecordKind,
+    pub first: u64,
+    pub second: u64,
+    pub bytes: ChunkSeq[u8],
+    pub offsets: ChunkSeq[u64],
+    pub lengths: ChunkSeq[u64],
+}
+
+pub fn page_image(page: u64, in bytes: Slice[u8]) -> StoreRecord {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in bytes);
+    StoreRecord {
+        kind: RecordKind::PageImage,
+        first: page,
+        second: 0,
+        bytes: copy,
+        offsets: ChunkSeq::new[u64](),
+        lengths: ChunkSeq::new[u64](),
+    }
+}
+
+// A page diff with no ranges yet; add them with `diff_range`.
+pub fn page_diff(page: u64, prev_lsn: u64) -> StoreRecord {
+    StoreRecord {
+        kind: RecordKind::PageDiff,
+        first: page,
+        second: prev_lsn,
+        bytes: ChunkSeq::new[u8](),
+        offsets: ChunkSeq::new[u64](),
+        lengths: ChunkSeq::new[u64](),
+    }
+}
+
+pub fn diff_range(inout record: StoreRecord, offset: u64, in bytes: Slice[u8]) {
+    record.offsets.push(offset);
+    record.lengths.push(bytes.len());
+    record.bytes.extend(in bytes);
+}
+
+pub fn commit_record(txn: u64, ts: u64) -> StoreRecord {
+    StoreRecord {
+        kind: RecordKind::Commit,
+        first: txn,
+        second: ts,
+        bytes: ChunkSeq::new[u8](),
+        offsets: ChunkSeq::new[u64](),
+        lengths: ChunkSeq::new[u64](),
+    }
+}
+
+fn tag_of(kind: RecordKind) -> u64 {
+    match kind {
+        RecordKind::PageImage => TAG_PAGE_IMAGE,
+        RecordKind::PageDiff => TAG_PAGE_DIFF,
+        RecordKind::Commit => TAG_COMMIT,
+    }
+}
+
+// The payload of `record`.
+pub fn record_encode(in record: StoreRecord) -> ChunkSeq[u8] {
+    let count = record.offsets.len();
+    let mut meta = ChunkSeq::new[u64]();
+    meta.push(tag_of(record.kind));
+    meta.push(record.first);
+    meta.push(record.second);
+    meta.push(count);
+    let mut ranges = ChunkSeq::new[u64]();
+    for i in 0..count {
+        ranges.push(record.offsets.try_get(i).unwrap_or(0));
+        ranges.push(record.lengths.try_get(i).unwrap_or(0));
+    }
+    let size = match record.kind {
+        RecordKind::PageImage => IMAGE_BYTES_AT +% record.bytes.len(),
+        RecordKind::PageDiff => {
+            ENC_DIFF_HDR_BYTES +% count *% ENC_RANGE_HDR_BYTES +% record.bytes.len()
+        },
+        RecordKind::Commit => ENC_COMMIT_BYTES,
+    };
+    let mut payload = ChunkSeq::new[u8]();
+    payload.resize(size, 0);
+    store_log_record_encode(
+        in meta.as_slice(),
+        in ranges.as_slice(),
+        in record.bytes.as_slice(),
+        inout payload.as_slice_mut(),
+    );
+    payload
+}
+
+// Strict decode: unknown tags, bad lengths, overlapping or out-of-page ranges
+// and trailing bytes are `Corrupt`.
+pub fn record_decode(in payload: Slice[u8]) -> Result[StoreRecord, StoreError] {
+    let mut hdr = ChunkSeq::new[u64]();
+    hdr.resize(DEC_HDR_WORDS, 0);
+    let mut ranges = ChunkSeq::new[u64]();
+    ranges.resize(DEC_STACK_RANGES *% DEC_RANGE_WORDS, 0);
+    let mut status = store_log_record_decode(
+        in payload,
+        inout hdr.as_slice_mut(),
+        inout ranges.as_slice_mut(),
+    );
+    if status == DEC_GROW {
+        ranges.resize(payload.len(), 0);
+        status = store_log_record_decode(
+            in payload,
+            inout hdr.as_slice_mut(),
+            inout ranges.as_slice_mut(),
+        );
+    }
+    if status == DEC_TRUNCATED {
+        return Result::Err(corrupt(in "truncated store log record"));
+    }
+    if status == DEC_UNKNOWN_TAG {
+        return Result::Err(corrupt(in "unknown store log record tag"));
+    }
+    if status == DEC_DIFF_RANGE {
+        return Result::Err(corrupt(in "page diff range"));
+    }
+    if status == DEC_TRAILING {
+        return Result::Err(corrupt(in "trailing store log record bytes"));
+    }
+    if status != DEC_OK {
+        return Result::Err(corrupt(in "store log record"));
+    }
+    let tag = hdr.try_get(DEC_TAG).unwrap_or(0);
+    let first = hdr.try_get(DEC_PAGE_OR_TXN).unwrap_or(0);
+    let second = hdr.try_get(DEC_PREV_LSN_OR_TS).unwrap_or(0);
+    if tag == TAG_PAGE_IMAGE {
+        let from = IMAGE_BYTES_AT;
+        let to = IMAGE_BYTES_AT +% PAGE_SIZE;
+        return Result::Ok(page_image(first, in payload[from..to]));
+    }
+    if tag == TAG_PAGE_DIFF {
+        let mut record = page_diff(first, second);
+        let count = hdr.try_get(DEC_RANGE_COUNT).unwrap_or(0);
+        for i in 0..count {
+            let base = i *% DEC_RANGE_WORDS;
+            let offset = ranges.try_get(base).unwrap_or(0);
+            let length = ranges.try_get(base +% DEC_RANGE_LEN).unwrap_or(0);
+            let at = ranges.try_get(base +% DEC_RANGE_AT).unwrap_or(0);
+            let to = at +% length;
+            diff_range(inout record, offset, in payload[at..to]);
+        }
+        return Result::Ok(record);
+    }
+    Result::Ok(commit_record(first, second))
+}

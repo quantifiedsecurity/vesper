@@ -1,0 +1,813 @@
+// `vesper-quarry-durable-probe SCRIPT`: runs the operations of SCRIPT, one per
+// line, on the durable store (`@vesper/quarry-durable`) over a simulated
+// device and prints what each one did. crates/vesper-quarry/tests/
+// vesper_durable.rs builds the script on the Rust `Db` and requires the same
+// transcript.
+//
+//   open POOL PAGES WAL TXNS    open (recovering) the store with these limits
+//   begin                       a new transaction; handles are numbered in
+//                               the order of the live ones
+//   insert T LEN SEED
+//   update T PAGE SLOT LEN SEED
+//   delete T PAGE SLOT
+//   get T|n PAGE SLOT           `n` reads without a transaction
+//   scan | checkpoint | close
+//   commit T | abort T | leak T
+//   crash_after OPS             the device crashes after OPS more operations
+//   crash lose|keep|subset SEED the store is dropped; the medium after the
+//                               crash becomes the device
+//   tear FILE KEEP              the same, tearing the last unsynced write
+//   corrupt FILE OFFSET XOR     flip bits of a file (store closed)
+//
+// A value has LEN bytes; byte i is SEED + 31 * i. Each line prints
+// `N NAME ok ...` or `N NAME err KIND: MESSAGE`, then the state of the store
+// and the device.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/quarry-device::{
+    CrashChoice,
+    Device,
+    FileId,
+    SimStats,
+    device_len,
+    device_of_sim,
+    device_read_at,
+    sim_corrupt,
+    sim_crash,
+    sim_crash_after,
+    sim_crash_tearing,
+    sim_crashed,
+    sim_new,
+    sim_pending,
+    sim_stats,
+};
+use @vesper/quarry-durable::{
+    Db,
+    DbLimits,
+    DbStats,
+    Opening,
+    RecordId,
+    RecoveryReport,
+    Rows,
+    Txn,
+    db_abort,
+    db_begin,
+    db_checkpoint,
+    db_commit,
+    db_delete,
+    db_device_len,
+    db_get,
+    db_get_committed,
+    db_insert,
+    db_into_device,
+    db_leak,
+    db_leaked,
+    db_open,
+    db_poisoned,
+    db_scan,
+    db_sim_crash_after,
+    db_sim_crashed,
+    db_sim_pending,
+    db_sim_stats,
+    db_stats,
+    db_unopened,
+    db_update,
+    txn_id,
+};
+use @vesper/quarry-wal::{DbError, TailDefect, describe};
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 1;
+const SCRIPT_ARGUMENT: u64 = 0;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COMMA: u8 = 44;
+const DASH: u8 = 45;
+const UNKNOWN_LENGTH: u8 = 63;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u64 = 8;
+const BYTES_PER_WORD: u64 = 8;
+const PATTERN_STRIDE: u64 = 31;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const STORE_ID_FIRST: u64 = 1;
+const USAGE: Str = "usage: vesper-quarry-durable-probe SCRIPT\n";
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn push_text(inout text: ChunkSeq[u8], in word: Str) {
+    text.extend(in word.as_bytes());
+}
+
+fn push_bool(inout text: ChunkSeq[u8], value: bool) {
+    if value {
+        push_text(inout text, in "true");
+    } else {
+        push_text(inout text, in "false");
+    }
+}
+
+fn push_field(inout text: ChunkSeq[u8], in name: Str, value: u64) {
+    text.push(SPACE);
+    push_text(inout text, in name);
+    text.push(61);
+    push_number(inout text, value);
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut value: u64 = 0;
+            let _ = parse_decimal(in w.as_slice(), inout value);
+            value
+        },
+        Option::None => 0,
+    }
+}
+
+fn pattern(count: u64, seed: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..count {
+        bytes.push(wrapping_u8((seed +% PATTERN_STRIDE *% i) & BYTE_MASK));
+    }
+    bytes
+}
+
+fn fold_byte(hash: u64, byte: u8) -> u64 {
+    (hash ^ widen_u64(byte)) *% FNV_PRIME
+}
+
+// FNV-1a over `bytes`.
+fn fingerprint(in bytes: Slice[u8]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for b in bytes {
+        hash = fold_byte(hash, b);
+    }
+    hash
+}
+
+// FNV-1a over the eight little-endian bytes of `value`.
+fn fold_word(hash: u64, value: u64) -> u64 {
+    let mut h = hash;
+    let mut i: u64 = 0;
+    while i < BYTES_PER_WORD {
+        h = fold_byte(h, wrapping_u8(wrapping_shr_u64(value, i *% BYTE_BITS) & BYTE_MASK));
+        i = i +% 1;
+    }
+    h
+}
+
+fn push_failure(inout text: ChunkSeq[u8], in error: DbError) {
+    push_text(inout text, in " err ");
+    text.extend(in describe(in error).as_slice());
+    text.push(LINE_FEED);
+}
+
+fn push_list(inout text: ChunkSeq[u8], in values: ChunkSeq[u64]) {
+    if values.len() == 0 {
+        text.push(DASH);
+        return;
+    }
+    for i in 0..values.len() {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        push_number(inout text, values.try_get(i).unwrap_or(0));
+    }
+}
+
+fn tail_name(tail: TailDefect) -> Str {
+    match tail {
+        TailDefect::TornHeader => "TornHeader",
+        TailDefect::TornPayload => "TornPayload",
+        TailDefect::Oversize => "Oversize",
+        TailDefect::BadChecksum => "BadChecksum",
+        TailDefect::OutOfSequence => "OutOfSequence",
+    }
+}
+
+fn push_report(inout text: ChunkSeq[u8], in report: RecoveryReport) {
+    push_text(inout text, in " ok created=");
+    push_bool(inout text, report.created);
+    push_field(inout text, in "base", report.base_lsn);
+    push_field(inout text, in "records", report.records);
+    push_text(inout text, in " tail=");
+    if report.has_tail {
+        push_text(inout text, in tail_name(report.tail));
+    } else {
+        push_text(inout text, in "none");
+    }
+    push_field(inout text, in "images", report.images_restored);
+    push_field(inout text, in "redone", report.redone);
+    push_field(inout text, in "skipped", report.skipped);
+    push_text(inout text, in " committed=");
+    push_list(inout text, in report.committed);
+    push_text(inout text, in " rolled=");
+    push_list(inout text, in report.rolled_back);
+    push_field(inout text, in "compensations", report.compensations);
+    text.push(LINE_FEED);
+}
+
+fn file_of(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> FileId {
+    if word_is(in words, i, in "data") {
+        return FileId::Data;
+    }
+    FileId::Wal
+}
+
+fn choice_of(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> CrashChoice {
+    if word_is(in words, i, in "keep") {
+        return CrashChoice::KeepUnsynced;
+    }
+    if word_is(in words, i, in "subset") {
+        return CrashChoice::Subset;
+    }
+    CrashChoice::LoseUnsynced
+}
+
+// The store, or the device it left behind, and the handles of its live
+// transactions.
+affine struct Probe {
+    open: bool,
+    db: Db,
+    dev: Device,
+    txns: ChunkSeq[Txn],
+    stores: u64,
+}
+
+// Moves the device out of a closed probe.
+fn take_device(inout st: Probe) -> Device {
+    replace(inout st.dev, device_of_sim(sink sim_new()))
+}
+
+// Moves the live transaction `at` out of `txns`, keeping the order of the
+// rest.
+fn take_txn(inout txns: ChunkSeq[Txn], at: u64) -> Option[Txn] {
+    if at >= txns.len() {
+        return Option::None;
+    }
+    let mut later = ChunkSeq::new[Txn]();
+    while txns.len() > (at +% 1) {
+        match txns.pop() {
+            Option::Some(t) => later.push(sink t),
+            Option::None => {},
+        }
+    }
+    let taken = txns.pop();
+    while later.len() > 0 {
+        match later.pop() {
+            Option::Some(t) => txns.push(sink t),
+            Option::None => {},
+        }
+    }
+    taken
+}
+
+fn push_stats(inout text: ChunkSeq[u8], s: DbStats) {
+    push_field(inout text, in "pages", s.pages);
+    push_field(inout text, in "resident", s.resident);
+    push_field(inout text, in "pinned", s.pinned);
+    push_field(inout text, in "wal_bytes", s.wal_bytes);
+    push_field(inout text, in "wal_reserved", s.wal_reserved);
+    push_field(inout text, in "next_lsn", s.next_lsn);
+    push_field(inout text, in "durable_lsn", s.durable_lsn);
+    push_field(inout text, in "evictions", s.evictions);
+    push_field(inout text, in "page_writes", s.page_writes);
+    push_field(inout text, in "active", s.active_txns);
+}
+
+fn push_length(inout text: ChunkSeq[u8], in name: Str, length: Option[u64]) {
+    text.push(SPACE);
+    push_text(inout text, in name);
+    text.push(61);
+    match length {
+        Option::Some(n) => push_number(inout text, n),
+        Option::None => text.push(UNKNOWN_LENGTH),
+    }
+}
+
+fn push_device_counters(
+    inout text: ChunkSeq[u8],
+    stats: SimStats,
+    crashed: bool,
+    data: u64,
+    wal: u64
+) {
+    push_field(inout text, in "ops", stats.ops);
+    push_field(inout text, in "writes", stats.writes);
+    push_field(inout text, in "syncs", stats.syncs);
+    push_text(inout text, in " crashed=");
+    push_bool(inout text, crashed);
+    push_field(inout text, in "pend_data", data);
+    push_field(inout text, in "pend_wal", wal);
+}
+
+fn device_length(in device: Device, file: FileId) -> Option[u64] eff [Ffi[QuarryOs]] {
+    match device_len(in device, file) {
+        Result::Ok(n) => Option::Some(n),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn push_state(inout text: ChunkSeq[u8], in st: Probe) eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "state");
+    if st.open {
+        push_stats(inout text, db_stats(in st.db));
+        push_text(inout text, in " poisoned=");
+        push_bool(inout text, db_poisoned(in st.db));
+        push_field(inout text, in "leaked", db_leaked(in st.db));
+        push_length(inout text, in "data", db_device_len(in st.db, FileId::Data));
+        push_length(inout text, in "wal", db_device_len(in st.db, FileId::Wal));
+        push_device_counters(
+            inout text,
+            db_sim_stats(in st.db),
+            db_sim_crashed(in st.db),
+            db_sim_pending(in st.db, FileId::Data),
+            db_sim_pending(in st.db, FileId::Wal),
+        );
+    } else {
+        push_text(inout text, in " closed");
+        push_length(inout text, in "data", device_length(in st.dev, FileId::Data));
+        push_length(inout text, in "wal", device_length(in st.dev, FileId::Wal));
+        push_device_counters(
+            inout text,
+            sim_stats(in st.dev.sim),
+            sim_crashed(in st.dev.sim),
+            sim_pending(in st.dev.sim, FileId::Data),
+            sim_pending(in st.dev.sim, FileId::Wal),
+        );
+    }
+    text.push(LINE_FEED);
+}
+
+fn do_open(
+    inout st: Probe,
+    inout text: ChunkSeq[u8],
+    in words: ChunkSeq[ChunkSeq[u8]]
+) eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "open");
+    if st.open {
+        push_text(inout text, in " busy\n");
+        return;
+    }
+    let limits = DbLimits {
+        pool_frames: word_number(in words, 1),
+        max_pages: word_number(in words, 2),
+        max_wal_bytes: word_number(in words, 3),
+        max_active_txns: word_number(in words, 4),
+    };
+    let dev = take_device(inout st);
+    st.stores = st.stores +% 1;
+    let opening = db_open(sink dev, limits, st.stores);
+    let Opening { db, ok, error, report } = opening;
+    if ok {
+        push_report(inout text, in report);
+        st.db = db;
+        st.open = true;
+    } else {
+        push_failure(inout text, in error);
+        st.dev = db_into_device(sink db);
+    }
+}
+
+fn do_close(inout st: Probe, inout text: ChunkSeq[u8]) eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "close");
+    match db_checkpoint(inout st.db) {
+        Result::Ok(_) => push_text(inout text, in " ok\n"),
+        Result::Err(e) => push_failure(inout text, in e),
+    }
+    drop_store(inout st);
+}
+
+// The store goes away without writing anything; its device stays.
+fn drop_store(inout st: Probe) {
+    let db = replace(inout st.db, db_unopened());
+    st.dev = db_into_device(sink db);
+    st.open = false;
+    st.txns = ChunkSeq::new[Txn]();
+}
+
+fn push_done(inout text: ChunkSeq[u8], result: Result[bool, DbError]) {
+    match result {
+        Result::Ok(_) => push_text(inout text, in " ok\n"),
+        Result::Err(e) => push_failure(inout text, in e),
+    }
+}
+
+fn do_insert(
+    inout db: Db,
+    in txns: ChunkSeq[Txn],
+    inout text: ChunkSeq[u8],
+    t: u64,
+    length: u64,
+    seed: u64,
+) eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "insert");
+    let value = pattern(length, seed);
+    match txns.try_get(t) {
+        Option::Some(txn) => insert_with(inout db, in txn, inout text, in value.as_slice()),
+        Option::None => push_text(inout text, in " err no such transaction\n"),
+    }
+}
+
+fn insert_with(
+    inout db: Db,
+    in txn: Txn,
+    inout text: ChunkSeq[u8],
+    in value: Slice[u8]
+) eff [Ffi[QuarryOs]] {
+    match db_insert(inout db, in txn, in value) {
+        Result::Ok(id) => {
+            push_text(inout text, in " ok");
+            push_field(inout text, in "page", id.page);
+            push_field(inout text, in "slot", id.slot);
+            text.push(LINE_FEED);
+        },
+        Result::Err(e) => push_failure(inout text, in e),
+    }
+}
+
+fn do_update(
+    inout db: Db,
+    in txns: ChunkSeq[Txn],
+    inout text: ChunkSeq[u8],
+    t: u64,
+    id: RecordId,
+    length: u64,
+    seed: u64,
+) eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "update");
+    let value = pattern(length, seed);
+    match txns.try_get(t) {
+        Option::Some(txn) =>
+            push_done(inout text, db_update(inout db, in txn, id, in value.as_slice())),
+        Option::None => push_text(inout text, in " err no such transaction\n"),
+    }
+}
+
+fn do_delete(
+    inout db: Db,
+    in txns: ChunkSeq[Txn],
+    inout text: ChunkSeq[u8],
+    t: u64,
+    id: RecordId,
+) eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "delete");
+    match txns.try_get(t) {
+        Option::Some(txn) => push_done(inout text, db_delete(inout db, in txn, id)),
+        Option::None => push_text(inout text, in " err no such transaction\n"),
+    }
+}
+
+fn push_value(inout text: ChunkSeq[u8], found: Result[Option[ChunkSeq[u8]], DbError]) {
+    match found {
+        Result::Ok(value) => match value {
+            Option::Some(bytes) => {
+                push_text(inout text, in " ok");
+                push_field(inout text, in "len", bytes.len());
+                push_field(inout text, in "hash", fingerprint(in bytes.as_slice()));
+                text.push(LINE_FEED);
+            },
+            Option::None => push_text(inout text, in " ok none\n"),
+        },
+        Result::Err(e) => push_failure(inout text, in e),
+    }
+}
+
+fn do_get(
+    inout db: Db,
+    in txns: ChunkSeq[Txn],
+    inout text: ChunkSeq[u8],
+    use_txn: bool,
+    t: u64,
+    id: RecordId,
+) eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "get");
+    if use_txn {
+        match txns.try_get(t) {
+            Option::Some(txn) => push_value(inout text, db_get(inout db, in txn, id)),
+            Option::None => push_text(inout text, in " err no such transaction\n"),
+        }
+    } else {
+        push_value(inout text, db_get_committed(inout db, id));
+    }
+}
+
+fn push_rows(inout text: ChunkSeq[u8], rows: Result[Rows, DbError]) {
+    match rows {
+        Result::Ok(r) => {
+            let mut hash = FNV_OFFSET;
+            for i in 0..r.pages.len() {
+                hash = fold_word(hash, r.pages.try_get(i).unwrap_or(0));
+                hash = fold_word(hash, r.slots.try_get(i).unwrap_or(0));
+                match r.values.try_get(i) {
+                    Option::Some(v) => {
+                        hash = fold_word(hash, v.len());
+                        for b in v.as_slice() {
+                            hash = fold_byte(hash, b);
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            push_text(inout text, in " ok");
+            push_field(inout text, in "rows", r.pages.len());
+            push_field(inout text, in "hash", hash);
+            text.push(LINE_FEED);
+        },
+        Result::Err(e) => push_failure(inout text, in e),
+    }
+}
+
+// Finishes the live transaction `t`: 0 commits, 1 aborts, 2 leaks.
+fn finish(inout st: Probe, inout text: ChunkSeq[u8], t: u64, how: u64) eff [Ffi[QuarryOs]] {
+    match take_txn(inout st.txns, t) {
+        Option::Some(txn) => {
+            if how == 0 {
+                push_text(inout text, in "commit");
+                match db_commit(inout st.db, sink txn) {
+                    Result::Ok(lsn) => {
+                        push_text(inout text, in " ok");
+                        push_field(inout text, in "lsn", lsn);
+                        text.push(LINE_FEED);
+                    },
+                    Result::Err(e) => push_failure(inout text, in e),
+                }
+            } else if how == 1 {
+                push_text(inout text, in "abort");
+                push_done(inout text, db_abort(inout st.db, sink txn));
+            } else {
+                push_text(inout text, in "leak");
+                db_leak(inout st.db, sink txn);
+                push_text(inout text, in " ok\n");
+            }
+        },
+        Option::None => push_text(inout text, in "finish err no such transaction\n"),
+    }
+}
+
+fn command(
+    inout st: Probe,
+    inout text: ChunkSeq[u8],
+    in words: ChunkSeq[ChunkSeq[u8]]
+) eff [Ffi[QuarryOs]] {
+    if word_is(in words, 0, in "open") {
+        do_open(inout st, inout text, in words);
+        return;
+    }
+    if word_is(in words, 0, in "crash_after") {
+        push_text(inout text, in "crash_after ok\n");
+        if st.open {
+            db_sim_crash_after(inout st.db, word_number(in words, 1));
+        } else {
+            sim_crash_after(inout st.dev.sim, word_number(in words, 1));
+        }
+        return;
+    }
+    if word_is(in words, 0, in "crash") || word_is(in words, 0, in "tear") {
+        let torn = word_is(in words, 0, in "tear");
+        if st.open {
+            drop_store(inout st);
+        }
+        if torn {
+            push_text(inout text, in "tear ok\n");
+            let medium = sim_crash_tearing(
+                in st.dev.sim,
+                file_of(in words, 1),
+                word_number(in words, 2)
+            );
+            st.dev.sim = medium;
+        } else {
+            push_text(inout text, in "crash ok\n");
+            let medium = sim_crash(in st.dev.sim, choice_of(in words, 1), word_number(in words, 2));
+            st.dev.sim = medium;
+        }
+        st.dev.simulated = true;
+        return;
+    }
+    if word_is(in words, 0, in "corrupt") {
+        push_text(inout text, in "corrupt");
+        if st.open {
+            push_text(inout text, in " busy\n");
+        } else {
+            sim_corrupt(
+                inout st.dev.sim,
+                file_of(in words, 1),
+                word_number(in words, 2),
+                wrapping_u8(word_number(in words, 3) & BYTE_MASK),
+            );
+            push_text(inout text, in " ok\n");
+        }
+        return;
+    }
+    if !st.open {
+        push_text(inout text, in "closed\n");
+        return;
+    }
+    if word_is(in words, 0, in "begin") {
+        push_text(inout text, in "begin");
+        match db_begin(inout st.db) {
+            Result::Ok(txn) => {
+                push_text(inout text, in " ok");
+                push_field(inout text, in "t", st.txns.len());
+                push_field(inout text, in "id", txn_id(in txn));
+                text.push(LINE_FEED);
+                st.txns.push(sink txn);
+            },
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+    } else if word_is(in words, 0, in "insert") {
+        do_insert(
+            inout st.db,
+            in st.txns,
+            inout text,
+            word_number(in words, 1),
+            word_number(in words, 2),
+            word_number(in words, 3),
+        );
+    } else if word_is(in words, 0, in "update") {
+        let id = RecordId { page: word_number(in words, 2), slot: word_number(in words, 3) };
+        do_update(
+            inout st.db,
+            in st.txns,
+            inout text,
+            word_number(in words, 1),
+            id,
+            word_number(in words, 4),
+            word_number(in words, 5),
+        );
+    } else if word_is(in words, 0, in "delete") {
+        let id = RecordId { page: word_number(in words, 2), slot: word_number(in words, 3) };
+        do_delete(inout st.db, in st.txns, inout text, word_number(in words, 1), id);
+    } else if word_is(in words, 0, in "get") {
+        let id = RecordId { page: word_number(in words, 2), slot: word_number(in words, 3) };
+        do_get(
+            inout st.db,
+            in st.txns,
+            inout text,
+            !word_is(in words, 1, in "n"),
+            word_number(in words, 1),
+            id,
+        );
+    } else if word_is(in words, 0, in "scan") {
+        push_text(inout text, in "scan");
+        push_rows(inout text, db_scan(inout st.db));
+    } else if word_is(in words, 0, in "checkpoint") {
+        push_text(inout text, in "checkpoint");
+        push_done(inout text, db_checkpoint(inout st.db));
+    } else if word_is(in words, 0, in "close") {
+        do_close(inout st, inout text);
+    } else if word_is(in words, 0, in "commit") {
+        finish(inout st, inout text, word_number(in words, 1), 0);
+    } else if word_is(in words, 0, in "abort") {
+        finish(inout st, inout text, word_number(in words, 1), 1);
+    } else if word_is(in words, 0, in "leak") {
+        finish(inout st, inout text, word_number(in words, 1), 2);
+    } else {
+        push_text(inout text, in "? err unknown operation\n");
+    }
+}
+
+fn push_file(
+    inout text: ChunkSeq[u8],
+    in device: Device,
+    in name: Str,
+    file: FileId
+) eff [Ffi[QuarryOs]] {
+    push_text(inout text, in "file ");
+    push_text(inout text, in name);
+    text.push(SPACE);
+    match device_len(in device, file) {
+        Result::Ok(n) => {
+            let mut bytes = ChunkSeq::with_capacity[u8](n);
+            bytes.resize(n, 0);
+            match device_read_at(in device, file, 0, inout bytes) {
+                Result::Ok(_) => {
+                    push_number(inout text, n);
+                    text.push(SPACE);
+                    push_number(inout text, fingerprint(in bytes.as_slice()));
+                },
+                Result::Err(e) => text.extend(in e.text.as_slice()),
+            }
+        },
+        Result::Err(e) => text.extend(in e.text.as_slice()),
+    }
+    text.push(LINE_FEED);
+}
+
+fn run_script(in script: Slice[u8]) -> bool eff [Ffi[QuarryOs], Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    let mut st = Probe {
+        open: false,
+        db: db_unopened(),
+        dev: device_of_sim(sink sim_new()),
+        txns: ChunkSeq::new[Txn](),
+        stores: STORE_ID_FIRST,
+    };
+    push_text(inout text, in "0 new ok\n");
+    push_state(inout text, in st);
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let words = split_words(in l.as_slice());
+                push_number(inout text, i +% 1);
+                text.push(SPACE);
+                command(inout st, inout text, in words);
+                push_state(inout text, in st);
+            },
+            Option::None => {},
+        }
+    }
+    if st.open {
+        drop_store(inout st);
+    }
+    push_file(inout text, in st.dev, in "data", FileId::Data);
+    push_file(inout text, in st.dev, in "wal", FileId::Wal);
+    print(in text.as_slice())
+}
+
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        let _ = print(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_script(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

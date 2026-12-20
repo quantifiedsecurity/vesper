@@ -1,0 +1,676 @@
+// The transactional API of `Db` in crates/vesper-quarry/src/durable.rs:
+// begin, insert, update, delete, get, scan, commit, abort and checkpoint.
+use self::core::{
+    Applied,
+    Db,
+    REC_CLR,
+    REC_INSERT,
+    REC_UPDATE,
+    RecSpec,
+    Undo,
+    abort_pin,
+    active_count,
+    allocate,
+    check_usable,
+    ensure_resident,
+    fix_shared_page,
+    free_slot,
+    io_len,
+    io_sync,
+    lock,
+    lock_owner,
+    locked_by_other,
+    locks_release,
+    log_and_apply,
+    new_slot,
+    poison_on_io,
+    slack_add,
+    slack_drop,
+    slack_get,
+    slot_of,
+    tombstone_image,
+    undo_len,
+    undo_pop,
+    undo_push,
+    unpin_shared,
+    write_back,
+};
+use self::errors::{number_error, pool_error};
+use self::seq::{contains, copy_bytes, same_bytes};
+use self::types::{
+    DbStats,
+    FINISH_FRAME,
+    IMAGE_FRAME,
+    LIVE,
+    MAX_VALUE,
+    PAGE_SIZE,
+    RecordId,
+    Rows,
+    SLOT_SIZE,
+    TOMBSTONE,
+    Txn,
+    VALUE_TAG_BYTES,
+};
+use @vesper/quarry-device::{Device, FileId};
+use @vesper/quarry-pool::{
+    PageError,
+    PoolError,
+    PoolFailure,
+    SlottedPage,
+    capacity,
+    free_bytes,
+    pin_count,
+    read_record,
+    resident_count,
+    slot_count,
+    used_bytes,
+    view_shared,
+};
+use @vesper/quarry::wal::{durable_clr_frame, durable_insert_frame, durable_update_frame};
+use @vesper/quarry-wal::{
+    DbError,
+    DbErrorKind,
+    append,
+    base_lsn,
+    commit,
+    db_error,
+    durable_lsn,
+    end,
+    flush,
+    next_lsn,
+    release,
+    reserve,
+    reserved,
+    truncate,
+    used,
+};
+
+const U64_MAX: u64 = 18446744073709551615;
+// The largest value of a signed word.
+const SIGNED_MAX: u64 = 9223372036854775807;
+
+fn page_failure(page: PageError) -> PoolFailure {
+    PoolFailure { kind: PoolError::PoolPage, page }
+}
+
+// Whether the signed word `value` is at most `limit` (a small constant).
+fn signed_at_most(value: u64, limit: u64) -> bool {
+    value > SIGNED_MAX || value <= limit
+}
+
+// ---- begin ----------------------------------------------------------------
+
+pub fn db_begin(inout db: Db) -> Result[Txn, DbError] {
+    check_usable(in db)?;
+    if active_count(in db) >= db.limits.max_active_txns {
+        return Result::Err(db_error(DbErrorKind::DbLimit, in "too many active transactions"));
+    }
+    reserve(inout db.wal, 0, FINISH_FRAME)?;
+    let id = db.next_txn;
+    if id == U64_MAX {
+        return Result::Err(db_error(DbErrorKind::DbOverflow, in "transaction ids"));
+    }
+    db.next_txn = id +% 1;
+    new_slot(inout db, id);
+    Result::Ok(Txn { id, store: db.id })
+}
+
+// `state_of`: the slot of the active transaction.
+fn state_of(in db: Db, in txn: Txn) -> Result[u64, DbError] {
+    if txn.store != db.id {
+        return Result::Err(db_error(DbErrorKind::DbWrongStore, in "transaction of another store"));
+    }
+    match slot_of(in db, txn.id) {
+        Option::Some(slot) => Result::Ok(slot),
+        Option::None => Result::Err(db_error(DbErrorKind::DbState, in "transaction is not active")),
+    }
+}
+
+// ---- insert ---------------------------------------------------------------
+
+fn value_image(in value: Slice[u8]) -> ChunkSeq[u8] {
+    let mut image = ChunkSeq::with_capacity[u8](value.len() +% VALUE_TAG_BYTES);
+    image.push(LIVE);
+    image.extend(in value);
+    image
+}
+
+pub fn db_insert(
+    inout db: Db,
+    in txn: Txn,
+    in value: Slice[u8]
+) -> Result[RecordId, DbError] eff [Ffi[QuarryOs]] {
+    check_usable(in db)?;
+    state_of(in db, in txn)?;
+    if value.len() > MAX_VALUE {
+        return Result::Err(db_error(DbErrorKind::DbLimit, in "record too large"));
+    }
+    match insert_inner(inout db, txn.id, in value) {
+        Result::Ok(id) => Result::Ok(id),
+        Result::Err(e) => {
+            poison_on_io(inout db, in e);
+            Result::Err(e)
+        },
+    }
+}
+
+fn insert_inner(
+    inout db: Db,
+    txn: u64,
+    in value: Slice[u8]
+) -> Result[RecordId, DbError] eff [Ffi[QuarryOs]] {
+    let image = value_image(in value);
+    let slot = slot_of(in db, txn).unwrap_or(0);
+    let has_insert = db.t_has_insert.try_get(slot).unwrap_or(0) != 0;
+    let insert_page = db.t_insert_page.try_get(slot).unwrap_or(0);
+    let mut candidates = ChunkSeq::new[u64]();
+    if has_insert {
+        candidates.push(insert_page);
+    }
+    if db.page_count > 0 {
+        let last = db.page_count -% 1;
+        if !(has_insert && last == insert_page) {
+            candidates.push(last);
+        }
+    }
+    let mut target: u64 = 0;
+    let mut has_target = false;
+    let mut next: u64 = 0;
+    while next < candidates.len() && !has_target {
+        let page = candidates.try_get(next).unwrap_or(0);
+        next = next +% 1;
+        if !locked_by_other(in db, txn, page) {
+            ensure_resident(inout db, page)?;
+            let pin = fix_shared_page(inout db, page)?;
+            let slack = slack_get(in db, txn, page);
+            let viewed = view_shared(in db.pool, in pin);
+            unpin_shared(inout db, sink pin)?;
+            let current = match viewed {
+                Result::Ok(p) => p,
+                Result::Err(f) => return Result::Err(pool_error(f)),
+            };
+            // Rolled back, the page would use `used - slack` bytes; this
+            // insert would add a slot and a one-byte tombstone to that.
+            let after_rollback = ((used_bytes(in current) -% slack) +% SLOT_SIZE)
+                +% VALUE_TAG_BYTES;
+            if free_bytes(in current) >= (image.len() +% SLOT_SIZE)
+                && signed_at_most(after_rollback, PAGE_SIZE)
+            {
+                target = page;
+                has_target = true;
+            }
+        }
+    }
+    let mut frames = durable_insert_frame(image.len());
+    if !(has_target && contains(in db.touched, target)) {
+        frames = frames +% IMAGE_FRAME;
+    }
+    let clr = durable_clr_frame(VALUE_TAG_BYTES);
+    reserve(inout db.wal, frames, clr)?;
+    let mut page = target;
+    if !has_target {
+        match allocate(inout db) {
+            Result::Ok(p) => page = p,
+            Result::Err(e) => {
+                release(inout db.wal, clr);
+                return Result::Err(e);
+            },
+        }
+    }
+    match lock(inout db, txn, page) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            release(inout db.wal, clr);
+            return Result::Err(e);
+        },
+    }
+    let prev = db.t_last.try_get(slot).unwrap_or(0);
+    let spec = RecSpec { kind: REC_INSERT, txn, prev, page, undo_next: 0 };
+    let applied = match log_and_apply(inout db, page, true, 0, in image.as_slice(), in spec) {
+        Result::Ok(a) => a,
+        Result::Err(e) => {
+            release(inout db.wal, clr);
+            return Result::Err(e);
+        },
+    };
+    db.t_last.try_set(slot, applied.lsn);
+    let held = db.t_reserved.try_get(slot).unwrap_or(0);
+    db.t_reserved.try_set(slot, held +% clr);
+    db.t_has_insert.try_set(slot, 1);
+    db.t_insert_page.try_set(slot, page);
+    // Now: payload + slot. After rollback: tombstone + slot.
+    slack_add(inout db, txn, page, image.len() -% VALUE_TAG_BYTES);
+    undo_push(
+        inout db.t_undo,
+        inout db.t_undo_bytes,
+        slot,
+        prev,
+        page,
+        applied.slot,
+        false,
+        in "".as_bytes()
+    );
+    Result::Ok(RecordId { page, slot: applied.slot })
+}
+
+// ---- update and delete ------------------------------------------------------
+
+pub fn db_update(
+    inout db: Db,
+    in txn: Txn,
+    id: RecordId,
+    in value: Slice[u8]
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    check_usable(in db)?;
+    state_of(in db, in txn)?;
+    if value.len() > MAX_VALUE {
+        return Result::Err(db_error(DbErrorKind::DbLimit, in "record too large"));
+    }
+    let image = value_image(in value);
+    set_checked(inout db, txn.id, id, in image.as_slice())
+}
+
+pub fn db_delete(
+    inout db: Db,
+    in txn: Txn,
+    id: RecordId
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    check_usable(in db)?;
+    state_of(in db, in txn)?;
+    let image = tombstone_image();
+    set_checked(inout db, txn.id, id, in image.as_slice())
+}
+
+fn set_checked(
+    inout db: Db,
+    txn: u64,
+    id: RecordId,
+    in image: Slice[u8]
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    match set_inner(inout db, txn, id, in image) {
+        Result::Ok(done) => Result::Ok(done),
+        Result::Err(e) => {
+            poison_on_io(inout db, in e);
+            Result::Err(e)
+        },
+    }
+}
+
+fn set_inner(
+    inout db: Db,
+    txn: u64,
+    id: RecordId,
+    in image: Slice[u8]
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    if locked_by_other(in db, txn, id.page) {
+        return Result::Err(number_error(
+            DbErrorKind::DbConflict,
+            in "page ",
+            id.page,
+            in " is locked by another transaction",
+        ));
+    }
+    let before = read_slot(inout db, id)?;
+    if before.try_get(0).unwrap_or(TOMBSTONE) != LIVE || before.len() == 0 {
+        return Result::Err(db_error(DbErrorKind::DbNotFound, in "record is deleted"));
+    }
+    if same_bytes(in before.as_slice(), in image) {
+        return Result::Ok(true);
+    }
+    let mut frames = durable_update_frame(before.len(), image.len());
+    if !contains(in db.touched, id.page) {
+        frames = frames +% IMAGE_FRAME;
+    }
+    let clr = durable_clr_frame(before.len());
+    reserve(inout db.wal, frames, clr)?;
+    lock(inout db, txn, id.page)?;
+    let slot = slot_of(in db, txn).unwrap_or(0);
+    let prev = db.t_last.try_get(slot).unwrap_or(0);
+    let spec = RecSpec { kind: REC_UPDATE, txn, prev, page: id.page, undo_next: 0 };
+    let applied = match log_and_apply(inout db, id.page, false, id.slot, in image, in spec) {
+        Result::Ok(a) => a,
+        Result::Err(e) => {
+            release(inout db.wal, clr);
+            return Result::Err(e);
+        },
+    };
+    db.t_last.try_set(slot, applied.lsn);
+    let held = db.t_reserved.try_get(slot).unwrap_or(0);
+    db.t_reserved.try_set(slot, held +% clr);
+    let before_len = applied.before.len();
+    slack_add(inout db, txn, id.page, image.len() -% before_len);
+    undo_push(
+        inout db.t_undo,
+        inout db.t_undo_bytes,
+        slot,
+        prev,
+        id.page,
+        applied.slot,
+        applied.has_before,
+        in applied.before.as_slice(),
+    );
+    Result::Ok(true)
+}
+
+// The record bytes of `id`, tag included.
+fn read_slot(inout db: Db, id: RecordId) -> Result[ChunkSeq[u8], DbError] eff [Ffi[QuarryOs]] {
+    ensure_resident(inout db, id.page)?;
+    let pin = fix_shared_page(inout db, id.page)?;
+    let found = match view_shared(in db.pool, in pin) {
+        Result::Ok(p) => match read_record(in p, id.slot) {
+            Result::Ok(bytes) => Result::Ok(bytes),
+            Result::Err(e) => Result::Err(page_failure(e)),
+        },
+        Result::Err(f) => Result::Err(f),
+    };
+    unpin_shared(inout db, sink pin)?;
+    match found {
+        Result::Ok(bytes) => Result::Ok(bytes),
+        Result::Err(f) => Result::Err(pool_error(f)),
+    }
+}
+
+// ---- get and scan -----------------------------------------------------------
+
+// Reads a record: `None` when deleted. With a transaction, its own
+// uncommitted changes are visible; pages locked by any other transaction are
+// a `Conflict` (no dirty reads).
+pub fn db_get(
+    inout db: Db,
+    in txn: Txn,
+    id: RecordId
+) -> Result[Option[ChunkSeq[u8]], DbError] eff [Ffi[QuarryOs]] {
+    check_usable(in db)?;
+    state_of(in db, in txn)?;
+    get_inner(inout db, true, txn.id, id)
+}
+
+pub fn db_get_committed(
+    inout db: Db,
+    id: RecordId
+) -> Result[Option[ChunkSeq[u8]], DbError] eff [Ffi[QuarryOs]] {
+    check_usable(in db)?;
+    get_inner(inout db, false, 0, id)
+}
+
+fn get_inner(
+    inout db: Db,
+    has_me: bool,
+    me: u64,
+    id: RecordId
+) -> Result[Option[ChunkSeq[u8]], DbError] eff [Ffi[QuarryOs]] {
+    match lock_owner(in db, id.page) {
+        Option::Some(owner) => {
+            if !(has_me && owner == me) {
+                return Result::Err(db_error(DbErrorKind::DbConflict, in "page is locked"));
+            }
+        },
+        Option::None => {},
+    }
+    let bytes = match read_slot(inout db, id) {
+        Result::Ok(b) => b,
+        Result::Err(e) => {
+            poison_on_io(inout db, in e);
+            return Result::Err(e);
+        },
+    };
+    if bytes.len() > 0 && bytes.try_get(0).unwrap_or(TOMBSTONE) == LIVE {
+        let rest = bytes.as_slice();
+        return Result::Ok(Option::Some(copy_bytes(in rest[1..bytes.len()])));
+    }
+    Result::Ok(Option::None)
+}
+
+// All live committed records in page and slot order. Fails with `Conflict`
+// while any transaction holds a page lock.
+pub fn db_scan(inout db: Db) -> Result[Rows, DbError] eff [Ffi[QuarryOs]] {
+    check_usable(in db)?;
+    if db.lock_pages.len() > 0 {
+        return Result::Err(db_error(
+            DbErrorKind::DbConflict,
+            in "active transactions hold page locks"
+        ));
+    }
+    match scan_inner(inout db) {
+        Result::Ok(rows) => Result::Ok(rows),
+        Result::Err(e) => {
+            poison_on_io(inout db, in e);
+            Result::Err(e)
+        },
+    }
+}
+
+fn scan_inner(inout db: Db) -> Result[Rows, DbError] eff [Ffi[QuarryOs]] {
+    let mut rows = Rows {
+        pages: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[u64](),
+        values: ChunkSeq::new[ChunkSeq[u8]](),
+    };
+    let mut page: u64 = 0;
+    while page < db.page_count {
+        ensure_resident(inout db, page)?;
+        let pin = fix_shared_page(inout db, page)?;
+        let viewed = view_shared(in db.pool, in pin);
+        unpin_shared(inout db, sink pin)?;
+        let current = match viewed {
+            Result::Ok(p) => p,
+            Result::Err(f) => return Result::Err(pool_error(f)),
+        };
+        collect_rows(in current, page, inout rows)?;
+        page = page +% 1;
+    }
+    Result::Ok(rows)
+}
+
+fn collect_rows(in current: SlottedPage, page: u64, inout rows: Rows) -> Result[bool, DbError] {
+    let mut slot: u64 = 0;
+    let count = slot_count(in current);
+    while slot < count {
+        let bytes = match read_record(in current, slot) {
+            Result::Ok(b) => b,
+            Result::Err(e) => return Result::Err(pool_error(page_failure(e))),
+        };
+        if bytes.len() > 0 && bytes.try_get(0).unwrap_or(TOMBSTONE) == LIVE {
+            let all = bytes.as_slice();
+            rows.pages.push(page);
+            rows.slots.push(slot);
+            rows.values.push(sink copy_bytes(in all[1..bytes.len()]));
+        }
+        slot = slot +% 1;
+    }
+    Result::Ok(true)
+}
+
+// ---- commit and abort -------------------------------------------------------
+
+// A transaction owner dropped without commit or abort.
+pub fn db_leak(inout db: Db, sink txn: Txn) {
+    if txn.store == db.id {
+        db.leaks = db.leaks +% 1;
+    }
+}
+
+// Appends a Commit record and syncs the log. On `Ok` the transaction is
+// durable. On an I/O error its outcome is unknown until reopening.
+pub fn db_commit(inout db: Db, sink txn: Txn) -> Result[u64, DbError] eff [Ffi[QuarryOs]] {
+    let id = txn.id;
+    let store = txn.store;
+    let slot = match finish_checks(inout db, in txn) {
+        Result::Ok(slot) => slot,
+        Result::Err(e) => {
+            if store == db.id {
+                db.leaks = db.leaks +% 1;
+            }
+            return Result::Err(e);
+        },
+    };
+    let prev = db.t_last.try_get(slot).unwrap_or(0);
+    let held = db.t_reserved.try_get(slot).unwrap_or(0);
+    free_slot(inout db, slot);
+    slack_drop(inout db, id);
+    release(inout db.wal, held);
+    locks_release(inout db, id);
+    let lsn = match append(inout db.wal, in commit(id, prev)) {
+        Result::Ok(lsn) => lsn,
+        Result::Err(e) => {
+            db.poisoned = true;
+            return Result::Err(e);
+        },
+    };
+    match flush(inout db.dev, inout db.wal) {
+        Result::Ok(_) => Result::Ok(lsn),
+        Result::Err(e) => {
+            db.poisoned = true;
+            Result::Err(e)
+        },
+    }
+}
+
+fn finish_checks(inout db: Db, in txn: Txn) -> Result[u64, DbError] {
+    check_usable(in db)?;
+    state_of(in db, in txn)
+}
+
+// Rolls the transaction back with compensation records and an End record.
+// The log is not synced: a crash before the next sync makes recovery roll it
+// back again.
+pub fn db_abort(inout db: Db, sink txn: Txn) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    let id = txn.id;
+    let store = txn.store;
+    let slot = match finish_checks(inout db, in txn) {
+        Result::Ok(slot) => slot,
+        Result::Err(e) => {
+            if store == db.id {
+                db.leaks = db.leaks +% 1;
+            }
+            return Result::Err(e);
+        },
+    };
+    let mut last = db.t_last.try_get(slot).unwrap_or(0);
+    let held = db.t_reserved.try_get(slot).unwrap_or(0);
+    db.t_active.try_set(slot, 0);
+    let result = rollback(inout db, id, slot, inout last);
+    free_slot(inout db, slot);
+    slack_drop(inout db, id);
+    release(inout db.wal, held);
+    locks_release(inout db, id);
+    match result {
+        Result::Ok(done) => Result::Ok(done),
+        Result::Err(e) => {
+            // The rollback is incomplete; only recovery can finish it.
+            db.poisoned = true;
+            Result::Err(e)
+        },
+    }
+}
+
+fn rollback(
+    inout db: Db,
+    id: u64,
+    slot: u64,
+    inout last: u64
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    while undo_len(in db.t_undo, slot) > 0 {
+        let undo = undo_pop(inout db.t_undo, inout db.t_undo_bytes, slot);
+        let mut image = tombstone_image();
+        if undo.has_before {
+            image = copy_bytes(in undo.before.as_slice());
+        }
+        let spec = RecSpec {
+            kind: REC_CLR,
+            txn: id,
+            prev: last,
+            page: undo.page,
+            undo_next: undo.prev
+        };
+        let applied = log_and_apply(
+            inout db,
+            undo.page,
+            false,
+            undo.slot,
+            in image.as_slice(),
+            in spec
+        )?;
+        last = applied.lsn;
+    }
+    append(inout db.wal, in end(id, last))?;
+    Result::Ok(true)
+}
+
+// ---- checkpoint ---------------------------------------------------------------
+
+// Sharp checkpoint: requires no active transaction; writes back every
+// resident page, syncs the data file, then truncates the log.
+pub fn db_checkpoint(inout db: Db) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    check_usable(in db)?;
+    if active_count(in db) > 0 {
+        return Result::Err(db_error(
+            DbErrorKind::DbState,
+            in "checkpoint requires no active transactions",
+        ));
+    }
+    match checkpoint_inner(inout db) {
+        Result::Ok(done) => Result::Ok(done),
+        Result::Err(e) => {
+            poison_on_io(inout db, in e);
+            Result::Err(e)
+        },
+    }
+}
+
+pub fn checkpoint_inner(inout db: Db) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    flush(inout db.dev, inout db.wal)?;
+    let resident = copy_words(in db.lru);
+    let mut i: u64 = 0;
+    while i < resident.len() {
+        write_back(inout db, resident.try_get(i).unwrap_or(0))?;
+        i = i +% 1;
+    }
+    io_sync(inout db, FileId::Data)?;
+    truncate(inout db.dev, inout db.wal)?;
+    db.touched.clear();
+    Result::Ok(true)
+}
+
+fn copy_words(in words: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut dup = ChunkSeq::with_capacity[u64](words.len());
+    dup.extend(in words.as_slice());
+    dup
+}
+
+// ---- state ----------------------------------------------------------------------
+
+pub fn db_poisoned(in db: Db) -> bool {
+    db.poisoned
+}
+
+// Transaction owners dropped without commit or abort.
+pub fn db_leaked(in db: Db) -> u64 {
+    db.leaks
+}
+
+pub fn db_base_lsn(in db: Db) -> u64 {
+    base_lsn(in db.wal)
+}
+
+pub fn db_stats(in db: Db) -> DbStats {
+    DbStats {
+        pages: db.page_count,
+        resident: resident_count(in db.pool),
+        pinned: pin_count(in db.pool),
+        wal_bytes: used(in db.wal),
+        wal_reserved: reserved(in db.wal),
+        next_lsn: next_lsn(in db.wal),
+        durable_lsn: durable_lsn(in db.wal),
+        evictions: db.evictions,
+        page_writes: db.page_writes,
+        active_txns: active_count(in db),
+    }
+}
+
+pub fn db_device_len(in db: Db, file: FileId) -> Option[u64] eff [Ffi[QuarryOs]] {
+    match io_len(in db, file) {
+        Result::Ok(n) => Option::Some(n),
+        Result::Err(_) => Option::None,
+    }
+}

@@ -1,0 +1,791 @@
+// @vesper/kinetic::engine: the typed particle world (src/world.rs `World`
+// with the scalar solver and the Morton-cell broadphase, the defaults): the
+// state, the construction checks and the tick, over the kernels of this
+// package (cells.ves contact search, coloring.ves, world.ves substeps).
+//
+// Every f32 is held as its bit pattern in a u32 and every word packing is
+// the one the kernels read (world.ves, cells.ves). The step scratch is
+// reserved at construction (`World::new`), so a step allocates nothing.
+
+use self::cells::detect as search_contacts;
+use self::coloring::color_pairs;
+use self::hash::{HEADER_COUNT_OFFSET, HEADER_TICK_OFFSET, hash_world};
+use self::tile::{
+    FIELD_COLLIDER,
+    FIELD_COMPLIANCE,
+    FIELD_INV_MASS,
+    FIELD_LAYER_MASK,
+    FIELD_POS_X,
+    FIELD_POS_Y,
+    FIELD_POS_Z,
+    FIELD_VEL_X,
+    FIELD_VEL_Y,
+    FIELD_VEL_Z,
+    TiledBodies,
+    from_records,
+};
+use self::rollback::{RewindOutcome, RollbackTicket, SnapshotRing, ring_new};
+use self::world::substeps as run_substeps;
+use self::{
+    ColoringError,
+    RollbackError,
+    ContactSearchError,
+    EngineError,
+    world_apply_velocity_change,
+    world_body_check,
+    world_config_check,
+    world_contact_material_check,
+    world_joint_check,
+    world_scratch_bytes,
+};
+
+const U64_MAX: u64 = 0xffffffffffffffff;
+// The empty sum of f64 in Rust (`Iterator::sum`) is -0.0.
+const F64_NEG_ZERO: u64 = 0x8000000000000000;
+const F32_ABS_MASK: u32 = 0x7fffffff;
+const GROUND: u32 = 4294967295;
+// The colourer's "no second body" value.
+const NO_BODY: u64 = U64_MAX;
+const MAX_COLORS: u64 = 64;
+// Words of a body in the contact search and in the substeps (cells.ves,
+// world.ves `BODY`), of a body's substep start state and of a contact's
+// solver state.
+// Byte offset of the manifold count in the 48-byte header.
+const HEADER_MANIFOLD_OFFSET: u64 = 12;
+const SEARCH_BODY_WORDS: u64 = 5;
+const SUBSTEP_BODY_WORDS: u64 = 5;
+const PREV_WORDS: u64 = 4;
+const CONTACT_STATE_WORDS: u64 = 2;
+// Offsets into the contact search's and the substeps' parameter words.
+const SEARCH_PARAMS: u64 = 11;
+const SUBSTEP_PARAMS: u64 = 8;
+// Words of a joint in the world's joint list: a, b, rest length, compliance.
+const JOINT_WORDS: u64 = 4;
+// Words of a body record (tile.ves) and of a hash pair.
+const BODY_RECORD_WORDS: u64 = 10;
+// Sort-key words per constraint (coloring.ves radix sort ping-pong).
+const SORT_KEY_WORDS: u64 = 2;
+// Header: tick (8), bodies (4), manifolds (4), BLAKE3 (32).
+const HEADER_BYTES: u64 = 48;
+const HASHES_BYTES: u64 = 64;
+const HASH_BYTES: u64 = 32;
+const BLAKE3_OFFSET: u64 = 16;
+
+// The configuration words `new` takes, in order: dt, substeps, gravity (3),
+// ground present (0 or 1), ground y, cell size, grid origin (3), contact
+// margin.
+const CONFIG_WORDS: u64 = 12;
+const CFG_DT: u64 = 0;
+const CFG_SUBSTEPS: u64 = 1;
+const CFG_GRAVITY: u64 = 2;
+const CFG_HAS_GROUND: u64 = 5;
+const CFG_GROUND_Y: u64 = 6;
+const CFG_CELL_SIZE: u64 = 7;
+const CFG_ORIGIN: u64 = 8;
+const CFG_MARGIN: u64 = 11;
+// `InvalidConfig` reason code: the configuration is not CONFIG_WORDS words.
+pub const CONFIG_SHAPE: u8 = 10;
+
+// `InvalidConfig` reason code: `max_contacts` too large (the codes 1 to 8 are
+// those of `world_config_check`).
+pub const CONFIG_MAX_CONTACTS: u8 = 9;
+
+// `InvalidBody` field codes: 1 position or velocity, 2 inverse mass,
+// 3 compliance (the codes of `world_body_check`), then the velocity change:
+// 4 unknown, non-finite or not a body, 5 on a static body, 6 overflows.
+pub const FIELD_VELOCITY_CHANGE: u8 = 4;
+const FIELD_VELOCITY_CHANGE_BASE: u8 = 3;
+
+// A deterministic XPBD world.
+pub struct World {
+    // World parameters (src/world.rs `WorldConfig`), every f32 as its bits.
+    dt: u32,
+    substeps: u32,
+    gravity_x: u32,
+    gravity_y: u32,
+    gravity_z: u32,
+    has_ground: bool,
+    ground_y: u32,
+    cell_size: u32,
+    origin_x: u32,
+    origin_y: u32,
+    origin_z: u32,
+    contact_margin: u32,
+    max_contacts: u64,
+    id: u64,
+    tick: u64,
+    bodies: TiledBodies,
+    // One collider radius per collider asset (bits).
+    radii: ChunkSeq[u32],
+    // JOINT_WORDS words per joint.
+    joints: ChunkSeq[u32],
+    static_friction: u32,
+    dynamic_friction: u32,
+    restitution: u32,
+    layers: u64,
+    manifolds: u64,
+    // Scratch.
+    search: ChunkSeq[u64],
+    search_params: ChunkSeq[u32],
+    sweep: ChunkSeq[u32],
+    cells: ChunkSeq[u64],
+    contacts: ChunkSeq[u64],
+    ca: ChunkSeq[u32],
+    cb: ChunkSeq[u64],
+    masks: ChunkSeq[u64],
+    keys: ChunkSeq[u64],
+    order: ChunkSeq[u32],
+    colors: ChunkSeq[u8],
+    offsets: ChunkSeq[u32],
+    sorted: ChunkSeq[u32],
+    packed: ChunkSeq[u64],
+    prev: ChunkSeq[u64],
+    jf: ChunkSeq[u64],
+    ju: ChunkSeq[u64],
+    state: ChunkSeq[u64],
+    substep_params: ChunkSeq[u32],
+    scratch_hash: ChunkSeq[u8],
+}
+
+fn raise_engine(e: EngineError) eff [Fail[EngineError]] {
+    Fail::raise(e);
+}
+
+fn lanes(lo: u32, hi: u32) -> u64 {
+    widen_u64(lo) | (widen_u64(hi) << 32)
+}
+
+fn lo_lane(w: u64) -> u32 {
+    wrapping_u32(w)
+}
+
+fn hi_lane(w: u64) -> u32 {
+    wrapping_u32(w >> 32)
+}
+
+fn zeros_u32(n: u64) -> ChunkSeq[u32] {
+    let mut s: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    s.resize(n, 0);
+    s
+}
+
+fn zeros_u64(n: u64) -> ChunkSeq[u64] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    s.resize(n, 0);
+    s
+}
+
+fn zeros_u8(n: u64) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+    s.resize(n, 0);
+    s
+}
+
+fn fld(in b: TiledBodies, i: u64, f: u64) -> u32 {
+    b.field(i, f).unwrap_or(0)
+}
+
+// `World::new`: validates the configuration, the bodies (`records`, ten
+// words each, tile.ves), the collider radii and the joints (`joint_words`:
+// a, b, rest length, compliance), then reserves every step buffer.
+pub fn new(
+    in cfg_words: Slice[u32],
+    max_contacts: u64,
+    id: u64,
+    in records: Slice[u32],
+    in radii: Slice[u32],
+    in joint_words: Slice[u32],
+) -> World eff [Fail[EngineError]] {
+    if cfg_words.len() != CONFIG_WORDS {
+        raise_engine(EngineError::InvalidConfig(CONFIG_SHAPE));
+    }
+    let dt = cfg_words.try_get(CFG_DT).unwrap_or(0);
+    let substeps = cfg_words.try_get(CFG_SUBSTEPS).unwrap_or(0);
+    let gravity_x = cfg_words.try_get(CFG_GRAVITY).unwrap_or(0);
+    let gravity_y = cfg_words.try_get(CFG_GRAVITY +% 1).unwrap_or(0);
+    let gravity_z = cfg_words.try_get(CFG_GRAVITY +% 2).unwrap_or(0);
+    let has_ground = cfg_words.try_get(CFG_HAS_GROUND).unwrap_or(0) != 0;
+    let ground_y = cfg_words.try_get(CFG_GROUND_Y).unwrap_or(0);
+    let cell_size = cfg_words.try_get(CFG_CELL_SIZE).unwrap_or(0);
+    let origin_x = cfg_words.try_get(CFG_ORIGIN).unwrap_or(0);
+    let origin_y = cfg_words.try_get(CFG_ORIGIN +% 1).unwrap_or(0);
+    let origin_z = cfg_words.try_get(CFG_ORIGIN +% 2).unwrap_or(0);
+    let contact_margin = cfg_words.try_get(CFG_MARGIN).unwrap_or(0);
+    let max_contacts = max_contacts;
+    let body_count = records.len() / BODY_RECORD_WORDS;
+    let gravity = [gravity_x, gravity_y, gravity_z];
+    let origin = [origin_x, origin_y, origin_z];
+    let mut gravity_words = zeros_u32(3);
+    let mut origin_words = zeros_u32(3);
+    for k in 0..3 {
+        gravity_words.try_set(k, gravity[k]);
+        origin_words.try_set(k, origin[k]);
+    }
+    let code = world_config_check(
+        dt,
+        substeps,
+        in gravity_words.as_slice(),
+        in origin_words.as_slice(),
+        has_ground,
+        ground_y,
+        cell_size,
+        contact_margin,
+        body_count,
+        in radii,
+    );
+    if code != 0 {
+        raise_engine(EngineError::InvalidConfig(code));
+    }
+    let collider_count = radii.len();
+    let mut pv = zeros_u32(6);
+    for i in 0..body_count {
+        let base = i *% BODY_RECORD_WORDS;
+        for k in 0..6 {
+            pv.try_set(k, records.try_get(base +% k).unwrap_or(0));
+        }
+        let inv_mass = records.try_get(base +% FIELD_INV_MASS).unwrap_or(0);
+        let compliance = records.try_get(base +% FIELD_COMPLIANCE).unwrap_or(0);
+        let collider = records.try_get(base +% FIELD_COLLIDER).unwrap_or(0);
+        let c = world_body_check(in pv.as_slice(), inv_mass, compliance, collider, collider_count);
+        if c == 4 {
+            raise_engine(EngineError::UnknownCollider {
+                body: wrapping_usize(i),
+                collider,
+            });
+        }
+        if c != 0 {
+            raise_engine(EngineError::InvalidBody {
+                body: wrapping_usize(i),
+                field: c,
+            });
+        }
+    }
+    let joint_count = joint_words.len() / JOINT_WORDS;
+    for j in 0..joint_count {
+        let base = j *% JOINT_WORDS;
+        let c = world_joint_check(
+            joint_words.try_get(base).unwrap_or(0),
+            joint_words.try_get(base +% 1).unwrap_or(0),
+            joint_words.try_get(base +% 2).unwrap_or(0),
+            joint_words.try_get(base +% 3).unwrap_or(0),
+            body_count,
+        );
+        if c != 0 {
+            raise_engine(EngineError::InvalidJoint {
+                joint: wrapping_usize(j),
+                reason: c,
+            });
+        }
+    }
+    let constraint_capacity = joint_count +% max_contacts;
+    if constraint_capacity < joint_count
+        || max_contacts >= widen_u64(GROUND)
+        || world_scratch_bytes(body_count, max_contacts) == U64_MAX
+    {
+        raise_engine(EngineError::InvalidConfig(CONFIG_MAX_CONTACTS));
+    }
+    let bodies = match from_records(in records) {
+        Option::Some(b) => b,
+        Option::None => {
+            raise_engine(EngineError::InvalidConfig(CONFIG_MAX_CONTACTS));
+            return raise_unreachable();
+        },
+    };
+    let mut radius_copy: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](radii.len());
+    radius_copy.extend(in radii);
+    let mut joints: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](joint_words.len());
+    joints.extend(in joint_words);
+    World {
+        dt,
+        substeps,
+        gravity_x,
+        gravity_y,
+        gravity_z,
+        has_ground,
+        ground_y,
+        cell_size,
+        origin_x,
+        origin_y,
+        origin_z,
+        contact_margin,
+        max_contacts,
+        id,
+        tick: 0,
+        bodies,
+        radii: radius_copy,
+        joints,
+        static_friction: 0,
+        dynamic_friction: 0,
+        restitution: 0,
+        layers: 0,
+        manifolds: 0,
+        search: zeros_u64(SEARCH_BODY_WORDS *% body_count),
+        search_params: zeros_u32(SEARCH_PARAMS),
+        sweep: zeros_u32(body_count),
+        cells: zeros_u64(body_count),
+        contacts: zeros_u64(max_contacts),
+        ca: ChunkSeq::with_capacity[u32](constraint_capacity),
+        cb: ChunkSeq::with_capacity[u64](constraint_capacity),
+        masks: zeros_u64(body_count),
+        keys: zeros_u64(SORT_KEY_WORDS *% constraint_capacity),
+        order: ChunkSeq::with_capacity[u32](constraint_capacity),
+        colors: zeros_u8(constraint_capacity),
+        offsets: ChunkSeq::with_capacity[u32](MAX_COLORS +% 1),
+        sorted: ChunkSeq::with_capacity[u32](constraint_capacity),
+        packed: zeros_u64(SUBSTEP_BODY_WORDS *% body_count),
+        prev: zeros_u64(PREV_WORDS *% body_count),
+        jf: ChunkSeq::with_capacity[u64](joint_count),
+        ju: ChunkSeq::with_capacity[u64](joint_count),
+        state: zeros_u64(CONTACT_STATE_WORDS *% max_contacts),
+        substep_params: zeros_u32(SUBSTEP_PARAMS),
+        scratch_hash: zeros_u8(HASHES_BYTES),
+    }
+}
+
+// Unreachable: `from_records` of whole records.
+fn raise_unreachable() -> World eff [Fail[EngineError]] {
+    Fail::raise(EngineError::TickOverflow);
+}
+
+impl World {
+    pub fn tick(in self) -> u64 {
+        self.tick
+    }
+
+    pub fn id(in self) -> u64 {
+        self.id
+    }
+
+    pub fn body_count(in self) -> u64 {
+        self.bodies.len()
+    }
+
+    pub fn layer_count(in self) -> u64 {
+        self.layers
+    }
+
+    pub fn manifold_count(in self) -> u64 {
+        self.manifolds
+    }
+
+    // Body `index` as a record (tile.ves), false past the end or for another
+    // length.
+    pub fn read_body(in self, index: u64, inout dst: Slice[u32]) -> bool {
+        self.bodies.read_record(index, inout dst)
+    }
+
+    // Friction and restitution for every contact (`set_contact_material`).
+    pub fn set_contact_material(
+        inout self,
+        static_f: u32,
+        dynamic_f: u32,
+        restitution: u32
+    ) eff [Fail[EngineError]] {
+        let c = world_contact_material_check(static_f, dynamic_f, restitution);
+        if c != 0 {
+            raise_engine(EngineError::InvalidMaterial(c));
+        }
+        self.static_friction = static_f;
+        self.dynamic_friction = dynamic_f;
+        self.restitution = restitution;
+    }
+
+    // Adds `dv` to the velocity of a dynamic body (`apply_velocity_change`).
+    pub fn apply_velocity_change(
+        inout self,
+        body: u64,
+        dvx: u32,
+        dvy: u32,
+        dvz: u32
+    ) eff [Fail[EngineError]] {
+        let n = self.bodies.len();
+        if body >= n {
+            raise_engine(EngineError::InvalidBody {
+                body: wrapping_usize(body),
+                field: FIELD_VELOCITY_CHANGE,
+            });
+        }
+        let mut out_vel = zeros_u32(3);
+        let c = world_apply_velocity_change(
+            body,
+            n,
+            fld(in self.bodies, body, FIELD_INV_MASS),
+            fld(in self.bodies, body, FIELD_VEL_X),
+            fld(in self.bodies, body, FIELD_VEL_Y),
+            fld(in self.bodies, body, FIELD_VEL_Z),
+            dvx,
+            dvy,
+            dvz,
+            inout out_vel.as_slice_mut(),
+        );
+        if c != 0 {
+            raise_engine(EngineError::InvalidBody {
+                body: wrapping_usize(body),
+                field: FIELD_VELOCITY_CHANGE_BASE +% c,
+            });
+        }
+        let _ = self.bodies.set_field(body, FIELD_VEL_X, out_vel.try_get(0).unwrap_or(0));
+        let _ = self.bodies.set_field(body, FIELD_VEL_Y, out_vel.try_get(1).unwrap_or(0));
+        let _ = self.bodies.set_field(body, FIELD_VEL_Z, out_vel.try_get(2).unwrap_or(0));
+    }
+
+    // 0.5 * |v|^2 / inv_mass over the dynamic bodies, summed in f64 in body
+    // order (`kinetic_energy`).
+    pub fn kinetic_energy(in self) -> f64 {
+        let mut sum = from_bits_f64(F64_NEG_ZERO);
+        for i in 0..self.bodies.len() {
+            let inv_mass = from_bits_f32(fld(in self.bodies, i, FIELD_INV_MASS));
+            if inv_mass > 0.0 {
+                let vx = widen_f64(from_bits_f32(fld(in self.bodies, i, FIELD_VEL_X)));
+                let vy = widen_f64(from_bits_f32(fld(in self.bodies, i, FIELD_VEL_Y)));
+                let vz = widen_f64(from_bits_f32(fld(in self.bodies, i, FIELD_VEL_Z)));
+                sum = sum + ((0.5 * (((vx * vx) + (vy * vy)) + (vz * vz))) / widen_f64(inv_mass));
+            }
+        }
+        sum
+    }
+
+    // Gravitational potential energy relative to y = 0, assuming gravity
+    // along -y (`potential_energy`).
+    pub fn potential_energy(in self) -> f64 {
+        let g = -widen_f64(from_bits_f32(self.gravity_y));
+        let mut sum = from_bits_f64(F64_NEG_ZERO);
+        for i in 0..self.bodies.len() {
+            let inv_mass = from_bits_f32(fld(in self.bodies, i, FIELD_INV_MASS));
+            if inv_mass > 0.0 {
+                let y = widen_f64(from_bits_f32(fld(in self.bodies, i, FIELD_POS_Y)));
+                sum = sum + ((g * y) / widen_f64(inv_mass));
+            }
+        }
+        sum
+    }
+
+    // Largest |length - rest length| over the distance joints, as f32 bits
+    // (`max_joint_error`).
+    pub fn max_joint_error(in self) -> u32 {
+        let mut worst: f32 = 0.0;
+        let joint_count = self.joints.len() / JOINT_WORDS;
+        for j in 0..joint_count {
+            let base = j *% JOINT_WORDS;
+            let a = widen_u64(self.joints.try_get(base).unwrap_or(0));
+            let b = widen_u64(self.joints.try_get(base +% 1).unwrap_or(0));
+            let rest = from_bits_f32(self.joints.try_get(base +% 2).unwrap_or(0));
+            let dx = from_bits_f32(fld(in self.bodies, a, FIELD_POS_X))
+                - from_bits_f32(fld(in self.bodies, b, FIELD_POS_X));
+            let dy = from_bits_f32(fld(in self.bodies, a, FIELD_POS_Y))
+                - from_bits_f32(fld(in self.bodies, b, FIELD_POS_Y));
+            let dz = from_bits_f32(fld(in self.bodies, a, FIELD_POS_Z))
+                - from_bits_f32(fld(in self.bodies, b, FIELD_POS_Z));
+            let len = sqrt32(((dx * dx) + (dy * dy)) + (dz * dz));
+            let err = abs32((len - rest));
+            if err > worst {
+                worst = err;
+            }
+        }
+        to_bits_f32(worst)
+    }
+
+    // Deepest penetration of any pair or ground contact, 0 if none, as f32
+    // bits (`max_penetration`).
+    pub fn max_penetration(in self) -> u32 {
+        let n = self.bodies.len();
+        let mut worst: f32 = 0.0;
+        for i in 0..n {
+            let ri = self.radius(i);
+            let pix = from_bits_f32(fld(in self.bodies, i, FIELD_POS_X));
+            let piy = from_bits_f32(fld(in self.bodies, i, FIELD_POS_Y));
+            let piz = from_bits_f32(fld(in self.bodies, i, FIELD_POS_Z));
+            if self.has_ground && from_bits_f32(fld(in self.bodies, i, FIELD_INV_MASS)) > 0.0 {
+                let depth = from_bits_f32(self.ground_y) - (piy - ri);
+                if depth > worst {
+                    worst = depth;
+                }
+            }
+            for j in (i +% 1)..n {
+                if (fld(in self.bodies, i, FIELD_LAYER_MASK)
+                    & fld(in self.bodies, j, FIELD_LAYER_MASK))
+                    == 0
+                {
+                    continue;
+                }
+                let dx = pix - from_bits_f32(fld(in self.bodies, j, FIELD_POS_X));
+                let dy = piy - from_bits_f32(fld(in self.bodies, j, FIELD_POS_Y));
+                let dz = piz - from_bits_f32(fld(in self.bodies, j, FIELD_POS_Z));
+                let len = sqrt32(((dx * dx) + (dy * dy)) + (dz * dz));
+                let depth = (ri + self.radius(j)) - len;
+                if depth > worst {
+                    worst = depth;
+                }
+            }
+        }
+        to_bits_f32(worst)
+    }
+
+    // The collider radius of body `i`.
+    fn radius(in self, i: u64) -> f32 {
+        from_bits_f32(
+            self.radii.try_get(widen_u64(fld(in self.bodies, i, FIELD_COLLIDER))).unwrap_or(0)
+        )
+    }
+
+    // A ring of `capacity` snapshots of this world (`SnapshotRing::new`).
+    pub fn new_ring(
+        in self,
+        ring_id: u64,
+        capacity: u64
+    ) -> SnapshotRing eff [Fail[RollbackError]] {
+        ring_new(ring_id, self.id, in self.bodies, capacity)
+    }
+
+    // Copies the world into a free slot of `ring` (`SnapshotRing::capture`).
+    pub fn capture(in self, inout ring: SnapshotRing) -> RollbackTicket eff [Fail[RollbackError]] {
+        ring.capture(self.id, in self.bodies, self.tick)
+    }
+
+    // Restores the world to the checkpoint and frees its slot
+    // (`SnapshotRing::rewind`).
+    pub fn rewind(
+        inout self,
+        inout ring: SnapshotRing,
+        sink ticket: RollbackTicket
+    ) -> RewindOutcome {
+        ring.rewind(sink ticket, self.id, inout self.bodies, inout self.tick)
+    }
+
+    // The 48-byte §36.2 header of the current state into `dst`.
+    pub fn header_into(inout self, inout dst: Slice[u8]) -> bool {
+        if dst.len() != HEADER_BYTES {
+            return false;
+        }
+        let _ = hash_world(self.tick, in self.bodies, inout self.scratch_hash.as_slice_mut());
+        let _ = dst.try_write_u64_le(HEADER_TICK_OFFSET, self.tick);
+        let _ = dst.try_write_u32_le(HEADER_COUNT_OFFSET, wrapping_u32(self.bodies.len()));
+        let _ = dst.try_write_u32_le(HEADER_MANIFOLD_OFFSET, wrapping_u32(self.manifolds));
+        for i in 0..HASH_BYTES {
+            dst.try_set(
+                BLAKE3_OFFSET +% i,
+                self.scratch_hash.try_get(HASH_BYTES +% i).unwrap_or(0)
+            );
+        }
+        true
+    }
+
+    // One fixed tick (`World::step`); returns the contact count. On error
+    // the world is unchanged.
+    pub fn step(inout self) -> u64 eff [Fail[EngineError]] {
+        if self.tick == U64_MAX {
+            raise_engine(EngineError::TickOverflow);
+        }
+        let n = self.bodies.len();
+        // The contact search over the bodies packed once.
+        self.search.clear();
+        for i in 0..n {
+            let radius = self.radii
+                .try_get(widen_u64(fld(in self.bodies, i, FIELD_COLLIDER)))
+                .unwrap_or(0);
+            self.search.push(lanes(
+                fld(in self.bodies, i, FIELD_POS_X),
+                fld(in self.bodies, i, FIELD_POS_Y)
+            ));
+            self.search.push(lanes(
+                fld(in self.bodies, i, FIELD_POS_Z),
+                fld(in self.bodies, i, FIELD_INV_MASS)
+            ));
+            self.search.push(lanes(radius, fld(in self.bodies, i, FIELD_LAYER_MASK)));
+            self.search.push(lanes(
+                fld(in self.bodies, i, FIELD_VEL_X),
+                fld(in self.bodies, i, FIELD_VEL_Y)
+            ));
+            self.search.push(lanes(fld(in self.bodies, i, FIELD_VEL_Z), 0));
+        }
+        zero_u64(inout self.cells);
+        zero_u64(inout self.contacts);
+        // In the order of the PARAM_* offsets of cells.ves.
+        self.search_params.clear();
+        self.search_params.push(self.dt);
+        self.search_params.push(self.gravity_x);
+        self.search_params.push(self.gravity_y);
+        self.search_params.push(self.gravity_z);
+        self.search_params.push(if self.has_ground { 1 } else { 0 });
+        self.search_params.push(self.ground_y);
+        self.search_params.push(self.origin_x);
+        self.search_params.push(self.origin_y);
+        self.search_params.push(self.origin_z);
+        self.search_params.push(self.cell_size);
+        self.search_params.push(self.contact_margin);
+        let found: Result[u64, ContactSearchError] = handle Fail[ContactSearchError] in {
+            search_contacts(
+                in self.search.as_slice(),
+                in self.search_params.as_slice(),
+                inout self.sweep.as_slice_mut(),
+                inout self.cells.as_slice_mut(),
+                inout self.contacts.as_slice_mut(),
+            )
+        } with {
+            return v => Result::Ok(v),
+            raise(e, k) => Result::Err(e),
+        };
+        let count = match found {
+            Result::Ok(c) => c,
+            Result::Err(ContactSearchError::ContactOverflow { capacity }) => {
+                return raise_overflow(capacity);
+            },
+            Result::Err(ContactSearchError::SweepTooLarge { body }) => {
+                return raise_sweep(body);
+            },
+        };
+        // The joints, then the contacts, as constraints to colour.
+        let joint_count = self.joints.len() / JOINT_WORDS;
+        self.ca.clear();
+        self.cb.clear();
+        for j in 0..joint_count {
+            let base = j *% JOINT_WORDS;
+            self.ca.push(self.joints.try_get(base).unwrap_or(0));
+            self.cb.push(widen_u64(self.joints.try_get(base +% 1).unwrap_or(0)));
+        }
+        for c in 0..count {
+            let w = self.contacts.try_get(c).unwrap_or(0);
+            self.ca.push(lo_lane(w));
+            self.cb.push(
+                if hi_lane(w) == GROUND {
+                    NO_BODY
+                } else {
+                    widen_u64(hi_lane(w))
+                }
+            );
+        }
+        let constraints = self.ca.len();
+        self.order.clear();
+        self.order.resize(constraints, 0);
+        self.sorted.clear();
+        self.sorted.resize(constraints, 0);
+        self.offsets.clear();
+        self.offsets.resize(MAX_COLORS +% 1, 0);
+        let capacity = self.colors.len();
+        let colored: Result[u64, ColoringError] = handle Fail[ColoringError] in {
+            color_pairs(
+                in self.ca.as_slice(),
+                in self.cb.as_slice(),
+                capacity,
+                inout self.masks.as_slice_mut(),
+                inout self.keys.as_slice_mut()[0..(SORT_KEY_WORDS *% constraints)],
+                inout self.order.as_slice_mut(),
+                inout self.colors.as_slice_mut(),
+                inout self.offsets.as_slice_mut(),
+                inout self.sorted.as_slice_mut(),
+            )
+        } with {
+            return v => Result::Ok(v),
+            raise(e, k) => Result::Err(e),
+        };
+        let used = match colored {
+            Result::Ok(u) => u,
+            Result::Err(e) => {
+                return raise_coloring(e);
+            },
+        };
+        self.offsets.truncate(used +% 1);
+        // The substeps over the bodies packed once (world.ves).
+        self.packed.clear();
+        for i in 0..n {
+            let radius = self.radii
+                .try_get(widen_u64(fld(in self.bodies, i, FIELD_COLLIDER)))
+                .unwrap_or(0);
+            self.packed.push(lanes(
+                fld(in self.bodies, i, FIELD_POS_X),
+                fld(in self.bodies, i, FIELD_POS_Y)
+            ));
+            self.packed.push(lanes(
+                fld(in self.bodies, i, FIELD_POS_Z),
+                fld(in self.bodies, i, FIELD_INV_MASS)
+            ));
+            self.packed.push(lanes(radius, fld(in self.bodies, i, FIELD_COMPLIANCE)));
+            self.packed.push(lanes(
+                fld(in self.bodies, i, FIELD_VEL_X),
+                fld(in self.bodies, i, FIELD_VEL_Y)
+            ));
+            self.packed.push(lanes(fld(in self.bodies, i, FIELD_VEL_Z), 0));
+        }
+        zero_u64(inout self.prev);
+        self.jf.clear();
+        self.ju.clear();
+        for j in 0..joint_count {
+            let base = j *% JOINT_WORDS;
+            self.ju.push(lanes(
+                self.joints.try_get(base).unwrap_or(0),
+                self.joints.try_get(base +% 1).unwrap_or(0)
+            ));
+            self.jf.push(lanes(
+                self.joints.try_get(base +% 2).unwrap_or(0),
+                self.joints.try_get(base +% 3).unwrap_or(0)
+            ));
+        }
+        self.substep_params.clear();
+        self.substep_params.push(self.dt);
+        self.substep_params.push(self.gravity_x);
+        self.substep_params.push(self.gravity_y);
+        self.substep_params.push(self.gravity_z);
+        self.substep_params.push(self.ground_y);
+        self.substep_params.push(self.static_friction);
+        self.substep_params.push(self.dynamic_friction);
+        self.substep_params.push(self.restitution);
+        zero_u64(inout self.state);
+        run_substeps(
+            self.substeps,
+            inout self.packed.as_slice_mut(),
+            in self.jf.as_slice(),
+            in self.ju.as_slice(),
+            in self.contacts.as_slice()[0..count],
+            in self.offsets.as_slice(),
+            in self.sorted.as_slice(),
+            in self.substep_params.as_slice(),
+            inout self.state.as_slice_mut()[0..(CONTACT_STATE_WORDS *% count)],
+            inout self.prev.as_slice_mut(),
+        );
+        for i in 0..n {
+            let base = i *% SUBSTEP_BODY_WORDS;
+            let w0 = self.packed.try_get(base).unwrap_or(0);
+            let w1 = self.packed.try_get(base +% 1).unwrap_or(0);
+            let w3 = self.packed.try_get(base +% 3).unwrap_or(0);
+            let w4 = self.packed.try_get(base +% 4).unwrap_or(0);
+            let _ = self.bodies.set_field(i, FIELD_POS_X, lo_lane(w0));
+            let _ = self.bodies.set_field(i, FIELD_POS_Y, hi_lane(w0));
+            let _ = self.bodies.set_field(i, FIELD_POS_Z, lo_lane(w1));
+            let _ = self.bodies.set_field(i, FIELD_VEL_X, lo_lane(w3));
+            let _ = self.bodies.set_field(i, FIELD_VEL_Y, hi_lane(w3));
+            let _ = self.bodies.set_field(i, FIELD_VEL_Z, lo_lane(w4));
+        }
+        self.tick = self.tick +% 1;
+        self.layers = used;
+        self.manifolds = count;
+        count
+    }
+}
+
+fn zero_u64(inout s: ChunkSeq[u64]) {
+    for i in 0..s.len() {
+        s.try_set(i, 0);
+    }
+}
+
+fn raise_overflow(capacity: usize) -> u64 eff [Fail[EngineError]] {
+    Fail::raise(EngineError::ContactOverflow { capacity });
+}
+
+fn raise_sweep(body: usize) -> u64 eff [Fail[EngineError]] {
+    Fail::raise(EngineError::SweepTooLarge { body });
+}
+
+fn raise_coloring(e: ColoringError) -> u64 eff [Fail[EngineError]] {
+    Fail::raise(EngineError::Coloring(e));
+}
+
+fn abs32(x: f32) -> f32 {
+    from_bits_f32(to_bits_f32(x) & F32_ABS_MASK)
+}
+
+// Correctly rounded binary32 square root (the f64 square root rounds
+// correctly and a binary32 result needs no second rounding fix).
+fn sqrt32(x: f32) -> f32 {
+    nearest_f32(sqrt(widen_f64(x)))
+}

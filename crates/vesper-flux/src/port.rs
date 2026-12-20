@@ -26,6 +26,18 @@ const LOG_COUNT_BYTES: usize = size_of::<u32>();
 #[path = "../port/binding.rs"]
 pub(crate) mod binding;
 
+// The Kafka client's SASL and TLS libraries, each with its own object and
+// binding.
+#[allow(unsafe_code, missing_docs, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/sasl_binding.rs"]
+pub(crate) mod sasl_binding;
+
+#[allow(unsafe_code, missing_docs, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/tls_binding.rs"]
+pub(crate) mod tls_binding;
+
 use binding::{CdcErr, CircErr, ClErr, CpErr, FrErr, LogErr, SinkErr, ZErr};
 
 fn zset_error(e: ZErr) -> Error {
@@ -229,7 +241,6 @@ impl Acc {
         )
         .map_err(zset_error)
     }
-    #[cfg(any(test, feature = "vesper-spine-policy"))]
     pub(crate) fn durable_batch(
         &mut self,
         set: &ZSet,
@@ -740,6 +751,7 @@ pub(crate) fn sink_decode_record(b: &[u8]) -> Result<(u64, u32), Error> {
     Ok((after_epoch, workers))
 }
 
+#[cfg(test)]
 pub(crate) fn sink_encode_output(
     epoch: u64,
     row: &[i64],
@@ -749,16 +761,19 @@ pub(crate) fn sink_encode_output(
     binding::sk_encode_output(epoch, row, weight, w(max_value)).map_err(sink_error)
 }
 
+#[cfg(test)]
 pub(crate) fn sink_encode_epoch(epoch: u64, width: usize) -> Result<Vec<u8>, Error> {
     binding::sk_encode_epoch(epoch, w(width)).map_err(sink_error)
 }
 
+#[cfg(test)]
 pub(crate) fn sink_decode_epoch(b: &[u8], max_columns: usize) -> Result<(u64, usize), Error> {
     let (epoch, width) = binding::sk_decode_epoch(b, w(max_columns)).map_err(sink_error)?;
     let width = usize::try_from(width).map_err(|_| Error::Overflow)?;
     Ok((epoch, width))
 }
 
+#[cfg(test)]
 pub(crate) fn sink_decode_output(
     b: &[u8],
     max_columns: usize,
@@ -896,14 +911,12 @@ pub(crate) fn kf_cdc_value(header: crate::CdcHeader, row: &[i64]) -> Vec<u8> {
     )
 }
 
-#[cfg(any(test, feature = "vesper-kafka-batches"))]
 pub(crate) struct OutputPlan<'a> {
     set: &'a ZSet,
     parts: usize,
     words: Vec<u64>,
 }
 
-#[cfg(any(test, feature = "vesper-kafka-batches"))]
 impl<'a> OutputPlan<'a> {
     pub(crate) fn new(
         set: &'a ZSet,
@@ -931,17 +944,16 @@ impl<'a> OutputPlan<'a> {
     }
 }
 
-#[cfg(any(test, not(feature = "vesper-kafka-batches")))]
+#[cfg(test)]
 pub(crate) fn kf_splitmix64(key: i64) -> u64 {
     binding::kf_splitmix64(key)
 }
 
-#[cfg(any(test, not(feature = "vesper-kafka-progress")))]
+#[cfg(test)]
 pub(crate) fn kf_hex(b: &[u8]) -> String {
     String::from_utf8(binding::kf_hex(b)).expect("hex is ASCII")
 }
 
-#[cfg(any(test, feature = "vesper-kafka-progress"))]
 pub(crate) fn kf_recover_progress(
     partitions: usize,
     tag: &[u8],
@@ -972,7 +984,7 @@ pub(crate) fn kf_progress_metadata(epoch: u64, tag: &[u8]) -> String {
     String::from_utf8(binding::kf_progress_metadata(epoch, tag)).expect("progress is ASCII")
 }
 
-#[cfg(any(test, not(feature = "vesper-kafka-progress")))]
+#[cfg(test)]
 pub(crate) fn kf_parse_progress(
     meta: &str,
     expected_tag_hex_len: usize,

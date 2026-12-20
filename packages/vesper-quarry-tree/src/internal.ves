@@ -1,0 +1,281 @@
+// @vesper/quarry-tree::internal: B+Tree internal node routing, mutation, and validation (`src/store/pages.rs`).
+use self::page_format::{
+    CHILD_OFF,
+    FSM_PAGE,
+    HDR_COUNT,
+    HDR_FREE_OFFSET,
+    HDR_KIND,
+    HDR_LEVEL,
+    HDR_PAGE_ID,
+    KEY_BYTES,
+    KEY_OFF,
+    KEY_WORDS,
+    KIND_INTERNAL,
+};
+use self::PAGE_SIZE;
+
+use self::steps::{get_u8, rd64};
+
+const INTERNAL_CAP: u64 = 817;
+// (PAGE_SIZE - 32 - 4) / 20
+// 32 + 4 * (INTERNAL_CAP + 1)
+
+fn set_u8(inout b: Slice[u8], idx: u64, v: u64) {
+    b.try_set(idx, wrapping_u8(v & 255));
+}
+
+fn rd16(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u16_le(off) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn rd32(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u32_le(off) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn wr16(inout b: Slice[u8], off: u64, v: u64) {
+    let _ = b.try_write_u16_le(off, wrapping_u16(v));
+}
+
+fn wr32(inout b: Slice[u8], off: u64, v: u64) {
+    let _ = b.try_write_u32_le(off, wrapping_u32(v));
+}
+
+fn wr64(inout b: Slice[u8], off: u64, v: u64) {
+    let _ = b.try_write_u64_le(off, v);
+}
+
+fn key_le(a_r: u64, a_t: u64, b_r: u64, b_t: u64) -> bool {
+    a_r < b_r || (a_r == b_r && a_t <= b_t)
+}
+
+fn key_ge(a_r: u64, a_t: u64, b_r: u64, b_t: u64) -> bool {
+    a_r > b_r || (a_r == b_r && a_t >= b_t)
+}
+
+fn all_zero(in b: Slice[u8], start: u64, end: u64) -> bool {
+    let mut i: u64 = start;
+    loop {
+        if (i +% 8) > end {
+            break;
+        }
+        if rd64(in b, i) != 0 {
+            return false;
+        }
+        i = i +% 8;
+    }
+    loop {
+        if i >= end {
+            break;
+        }
+        if get_u8(in b, i) != 0 {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn zero_range(inout b: Slice[u8], start: u64, end: u64) {
+    let _ = b.try_fill(start, end, 0);
+}
+
+fn move_right(inout b: Slice[u8], src_start: u64, src_end: u64, dst_start: u64) {
+    let _ = b.try_copy_within(src_start, src_end, dst_start);
+}
+
+fn move_left(inout b: Slice[u8], src_start: u64, src_end: u64, dst_start: u64) {
+    let _ = b.try_copy_within(src_start, src_end, dst_start);
+}
+
+pub fn route(in b: Slice[u8], rowid: u64, inv_ts: u64) -> u64 {
+    let n = rd16(in b, 20);
+    let mut lo: u64 = 0;
+    let mut hi: u64 = n;
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo +% ((hi -% lo) >> 1);
+        let koff = KEY_OFF +% (mid << 4);
+        let kr = rd64(in b, koff);
+        let kt = rd64(in b, koff +% 8);
+        if key_le(kr, kt, rowid, inv_ts) {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub fn insert(inout b: Slice[u8], pos: u64, rowid: u64, inv_ts: u64, right: u64) {
+    let n = rd16(in b, 20);
+    let ks = KEY_OFF +% (pos << 4);
+    move_right(inout b, ks, KEY_OFF +% (n << 4), ks +% 16);
+    wr64(inout b, ks, rowid);
+    wr64(inout b, ks +% 8, inv_ts);
+    let cs = CHILD_OFF +% ((pos +% 1) << 2);
+    move_right(inout b, cs, CHILD_OFF +% ((n +% 1) << 2), cs +% 4);
+    wr32(inout b, cs, right);
+    wr16(inout b, 20, n +% 1);
+}
+
+pub fn remove(inout b: Slice[u8], i: u64) {
+    let n = rd16(in b, 20);
+    let k = if i == 0 { 0 } else { i -% 1 };
+    move_left(inout b, KEY_OFF +% ((k +% 1) << 4), KEY_OFF +% (n << 4), KEY_OFF +% (k << 4));
+    zero_range(inout b, KEY_OFF +% ((n -% 1) << 4), KEY_OFF +% (n << 4));
+    move_left(
+        inout b,
+        CHILD_OFF +% ((i +% 1) << 2),
+        CHILD_OFF +% ((n +% 1) << 2),
+        CHILD_OFF +% (i << 2),
+    );
+    zero_range(inout b, CHILD_OFF +% (n << 2), CHILD_OFF +% ((n +% 1) << 2));
+    wr16(inout b, 20, n -% 1);
+}
+
+// Returns 0 = Ok, 1 = header, 2 = keys out of order, 3 = fixed page child, 4 = padding.
+pub fn check(in b: Slice[u8]) -> u64 {
+    let n = rd16(in b, 20);
+    let lvl = get_u8(in b, 25);
+    if lvl == 0 || n > INTERNAL_CAP {
+        return 1;
+    }
+    let mut i: u64 = 1;
+    loop {
+        if i >= n {
+            break;
+        }
+        let p_off = KEY_OFF +% ((i -% 1) << 4);
+        let c_off = KEY_OFF +% (i << 4);
+        let pr = rd64(in b, p_off);
+        let pt = rd64(in b, p_off +% 8);
+        let cr = rd64(in b, c_off);
+        let ct = rd64(in b, c_off +% 8);
+        if key_ge(pr, pt, cr, ct) {
+            return 2;
+        }
+        i = i +% 1;
+    }
+    let mut j: u64 = 0;
+    loop {
+        if j > n {
+            break;
+        }
+        if rd32(in b, CHILD_OFF +% (j << 2)) <= FSM_PAGE {
+            return 3;
+        }
+        j = j +% 1;
+    }
+    if !all_zero(in b, CHILD_OFF +% ((n +% 1) << 2), KEY_OFF)
+        || !all_zero(in b, KEY_OFF +% (n << 4), PAGE_SIZE)
+        || !all_zero(in b, 26, 32)
+        || rd16(in b, HDR_FREE_OFFSET) != 0
+    {
+        return 4;
+    }
+    0
+}
+
+const CHILD_BYTES: u64 = 4;
+const KEY_INV_TS_OFF: u64 = 8;
+
+fn g64(in s: Slice[u64], idx: u64) -> u64 {
+    match s.try_get(idx) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn build(inout b: Slice[u8], id: u64, lvl: u64, in children: Slice[u64], in keys: Slice[u64]) {
+    zero_range(inout b, 0, PAGE_SIZE);
+    wr64(inout b, HDR_PAGE_ID, id);
+    set_u8(inout b, HDR_KIND, KIND_INTERNAL);
+    set_u8(inout b, HDR_LEVEL, lvl);
+    let nc = children.len();
+    let mut i: u64 = 0;
+    let mut coff = CHILD_OFF;
+    loop {
+        if i >= nc {
+            break;
+        }
+        wr32(inout b, coff, g64(in children, i));
+        coff = coff +% CHILD_BYTES;
+        i = i +% 1;
+    }
+    let nk = keys.len() >> 1;
+    let mut j: u64 = 0;
+    let mut kb: u64 = 0;
+    let mut koff = KEY_OFF;
+    loop {
+        if j >= nk {
+            break;
+        }
+        wr64(inout b, koff, g64(in keys, kb));
+        wr64(inout b, koff +% KEY_INV_TS_OFF, g64(in keys, kb +% 1));
+        kb = kb +% KEY_WORDS;
+        koff = koff +% KEY_BYTES;
+        j = j +% 1;
+    }
+    wr16(inout b, HDR_COUNT, nk);
+}
+
+pub fn set_key(inout b: Slice[u8], i: u64, rowid: u64, inv_ts: u64) {
+    let off = KEY_OFF +% (i *% KEY_BYTES);
+    wr64(inout b, off, rowid);
+    wr64(inout b, off +% KEY_INV_TS_OFF, inv_ts);
+}
+
+pub fn parts(in b: Slice[u8]) -> ChunkSeq[u64] {
+    let n = rd16(in b, HDR_COUNT);
+    let nc = n +% 1;
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.reserve(2 +% (n +% (n << 1)));
+    r#out.push(n);
+    let mut i: u64 = 0;
+    let mut coff = CHILD_OFF;
+    loop {
+        if i >= nc {
+            break;
+        }
+        r#out.push(rd32(in b, coff));
+        coff = coff +% CHILD_BYTES;
+        i = i +% 1;
+    }
+    let mut j: u64 = 0;
+    let mut koff = KEY_OFF;
+    loop {
+        if j >= n {
+            break;
+        }
+        r#out.push(rd64(in b, koff));
+        r#out.push(rd64(in b, koff +% KEY_INV_TS_OFF));
+        koff = koff +% KEY_BYTES;
+        j = j +% 1;
+    }
+    r#out
+}
+
+pub fn format_page(inout b: Slice[u8], id: u64, kind: u64, level: u64) {
+    zero_range(inout b, 0, b.len());
+    wr64(inout b, HDR_PAGE_ID, id);
+    set_u8(inout b, HDR_KIND, kind);
+    set_u8(inout b, HDR_LEVEL, level);
+}
+
+pub fn child(in b: Slice[u8], i: u64) -> u64 {
+    rd32(in b, CHILD_OFF +% (i *% CHILD_BYTES))
+}
+
+pub fn key(in b: Slice[u8], i: u64, inout r#out: Slice[u64]) {
+    let off = KEY_OFF +% (i *% KEY_BYTES);
+    r#out.try_set(0, rd64(in b, off));
+    r#out.try_set(1, rd64(in b, off +% KEY_INV_TS_OFF));
+}

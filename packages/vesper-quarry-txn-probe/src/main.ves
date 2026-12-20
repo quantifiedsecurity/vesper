@@ -1,0 +1,810 @@
+// `vesper-quarry-txn-probe SCRIPT`: runs the operations of SCRIPT, one per
+// line, on the transaction table and prints what each one did and the table
+// after it.
+//
+//   limits ACTIVE WRITES        max active transactions, writes per transaction
+//   slack N                     arena growth tolerated before a rebuild
+//   next N                      the next transaction id
+//   visible TS                  the visible timestamp
+//   begin snap|ssi
+//   insert ID TID ROW
+//   write ID TID ROWID put ROW|del  ok OLD|fail    (OLD is a row, `_` for none)
+//   siread ID row TID ROWID | table TID | range TID COL LO HI
+//   edges ID NEWER LOCKED       NEWER `1,2`, LOCKED `tid:row,tid:row`, `-` for none
+//   commit ID TS LSN END ok|fail
+//   abort ID
+//   refresh DURABLE
+//   prune
+//
+// A row is cells joined by commas: `n` null, `u5`, `i-3`, `b1`, `f4611686018427387904`
+// (bits), `tabc` text, `x0aff` bytes; `_` is a row without columns.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/quarry-txn::{
+    Cell,
+    Ent,
+    FLAG_DONE,
+    FLAG_HAS_OLD,
+    FLAG_PUT,
+    FLAG_SSI,
+    TAG_BOOL,
+    TAG_BYTES,
+    TAG_F64,
+    TAG_I64,
+    TAG_NULL,
+    TAG_TEXT,
+    TAG_U64,
+    Outcome,
+    Txns,
+    ERR_CONFLICT,
+    ERR_LIMIT,
+    ERR_NOT_FOUND,
+    ERR_OVERFLOW,
+    ERR_SERIALIZATION,
+    ERR_STATE,
+    LOCK_CHECK,
+    OK,
+    txns_new,
+};
+use @vesper/tool-kit::{
+    Arguments, argument, argument_count, arguments, parse_decimal, print, push_decimal
+};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 1;
+const SCRIPT_ARGUMENT: u64 = 0;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const MINUS: u8 = 45;
+// Script tokens: the first byte of a cell (`n`, `u`, `i`, `b`, `f`, `t`, `x`), the row
+// without columns (`_`) and the `=` of a lock line.
+const KIND_NULL: u8 = 110;
+const KIND_U64: u8 = 117;
+const KIND_I64: u8 = 105;
+const KIND_BOOL: u8 = 98;
+const KIND_F64: u8 = 102;
+const KIND_TEXT: u8 = 116;
+const KIND_BYTES: u8 = 120;
+const EMPTY_ROW: u8 = 95;
+const EQUALS: u8 = 61;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+// Command words and the tags the commands compare their words with.
+const CMD_LIMITS: Str = "limits";
+const CMD_NEXT: Str = "next";
+const CMD_SLACK: Str = "slack";
+const CMD_VISIBLE: Str = "visible";
+const CMD_BEGIN: Str = "begin";
+const CMD_INSERT: Str = "insert";
+const CMD_WRITE: Str = "write";
+const CMD_SIREAD: Str = "siread";
+const CMD_EDGES: Str = "edges";
+const CMD_COMMIT: Str = "commit";
+const CMD_ABORT: Str = "abort";
+const CMD_REFRESH: Str = "refresh";
+const CMD_PRUNE: Str = "prune";
+const MODE_SSI: Str = "ssi";
+const OP_PUT: Str = "put";
+const WORD_OK: Str = "ok";
+const WORD_NONE: Str = "-";
+const TARGET_ROW: Str = "row";
+const TARGET_TABLE: Str = "table";
+// Word positions of the script commands, counted from the command word at 0.
+const ARG_VALUE: u64 = 1;
+const LIMITS_ACTIVE: u64 = 1;
+const LIMITS_WRITES: u64 = 2;
+const BEGIN_MODE: u64 = 1;
+const INSERT_TXN: u64 = 1;
+const INSERT_TABLE: u64 = 2;
+const INSERT_ROW: u64 = 3;
+const SIREAD_TXN: u64 = 1;
+const SIREAD_KIND: u64 = 2;
+const SIREAD_TABLE: u64 = 3;
+const SIREAD_ROW: u64 = 4;
+const SIREAD_COL: u64 = 4;
+const SIREAD_LO: u64 = 5;
+const SIREAD_HI: u64 = 6;
+const EDGES_READER: u64 = 1;
+const EDGES_NEWER: u64 = 2;
+const EDGES_LOCKED: u64 = 3;
+const COMMIT_TXN: u64 = 1;
+const COMMIT_TS: u64 = 2;
+const COMMIT_LSN: u64 = 3;
+const COMMIT_END: u64 = 4;
+const COMMIT_GROUP: u64 = 5;
+const WRITE_TXN: u64 = 1;
+const WRITE_TABLE: u64 = 2;
+const WRITE_ROW: u64 = 3;
+const WRITE_OP: u64 = 4;
+const WRITE_PAYLOAD: u64 = 5;
+const WRITE_CHECK_AFTER_PUT: u64 = 6;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const HEX_LETTER_UPPER_A: u64 = 65;
+const HEX_UPPER_OFFSET: u64 = 55;
+const HEX_LETTER_A: u64 = 97;
+const HEX_LETTER_OFFSET: u64 = 87;
+const HEX_DIGIT_OFFSET: u64 = 48;
+const SIGN_BIT: u64 = 0x8000000000000000;
+const DEFAULT_MAX_ACTIVE: u64 = 64;
+const DEFAULT_MAX_WRITES: u64 = 10000;
+const USAGE: Str = "usage: vesper-quarry-txn-probe SCRIPT\n";
+
+pub affine struct Limits {
+    active: u64,
+    writes: u64,
+}
+
+fn push_signed(inout text: ChunkSeq[u8], word: u64) {
+    if (word & SIGN_BIT) != 0 {
+        text.push(MINUS);
+        push_decimal(inout text, 0 -% word);
+    } else {
+        push_decimal(inout text, word);
+    }
+}
+
+fn push_hex_byte(inout text: ChunkSeq[u8], byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    let wide = widen_u64(byte);
+    text.push(digits.try_get(wrapping_shr_u64(wide, NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(digits.try_get(wide & NIBBLE_MASK).unwrap_or(0));
+}
+
+fn split_on(in line: Slice[u8], sep: u8) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    let mut any = false;
+    for b in line {
+        any = true;
+        if b == sep {
+            words.push(sink word);
+            word = ChunkSeq::new[u8]();
+        } else {
+            word.push(b);
+        }
+    }
+    if any {
+        words.push(sink word);
+    }
+    words
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE || b == TAB || b == CARRIAGE_RETURN {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn number_of(in text: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    let _ = parse_decimal(in text, inout value);
+    value
+}
+
+fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => number_of(in w.as_slice()),
+        Option::None => 0,
+    }
+}
+
+fn hex_value(b: u8) -> u64 {
+    let w = widen_u64(b);
+    if w >= HEX_LETTER_A {
+        w -% HEX_LETTER_OFFSET
+    } else if w >= HEX_LETTER_UPPER_A {
+        w -% HEX_UPPER_OFFSET
+    } else {
+        w -% HEX_DIGIT_OFFSET
+    }
+}
+
+// The cell of the token `text`; its bytes are appended to `bytes`.
+fn parse_cell(in text: ChunkSeq[u8], inout bytes: ChunkSeq[u8]) -> Cell {
+    let kind = text.try_get(0).unwrap_or(KIND_NULL);
+    let n = text.len();
+    let off = bytes.len();
+    let mut cell = Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 };
+    if kind == KIND_U64 {
+        cell.tag = TAG_U64;
+        cell.word = number_of(in text[1..n]);
+    } else if kind == KIND_I64 {
+        cell.tag = TAG_I64;
+        if text.try_get(1).unwrap_or(0) == MINUS {
+            cell.word = 0 -% number_of(in text[2..n]);
+        } else {
+            cell.word = number_of(in text[1..n]);
+        }
+    } else if kind == KIND_BOOL {
+        cell.tag = TAG_BOOL;
+        cell.word = number_of(in text[1..n]);
+    } else if kind == KIND_F64 {
+        cell.tag = TAG_F64;
+        cell.word = number_of(in text[1..n]);
+    } else if kind == KIND_TEXT {
+        cell.tag = TAG_TEXT;
+        cell.off = off;
+        for k in 1..n {
+            bytes.push(text.try_get(k).unwrap_or(0));
+        }
+        cell.len = bytes.len() -% off;
+    } else if kind == KIND_BYTES {
+        cell.tag = TAG_BYTES;
+        cell.off = off;
+        let mut k: u64 = 1;
+        loop {
+            if (k +% 1) >= n {
+                break;
+            }
+            let hi = hex_value(text.try_get(k).unwrap_or(0));
+            let lo = hex_value(text.try_get(k +% 1).unwrap_or(0));
+            bytes.push(wrapping_u8((hi << NIBBLE_BITS) | lo));
+            k = k +% 2;
+        }
+        cell.len = bytes.len() -% off;
+    }
+    cell
+}
+
+// The cells of the row token `text` (`_` is no cells).
+fn parse_row(in text: ChunkSeq[u8], inout cells: ChunkSeq[Cell], inout bytes: ChunkSeq[u8]) {
+    if text.len() == 1 && text.try_get(0).unwrap_or(0) == EMPTY_ROW {
+        return;
+    }
+    let parts = split_on(in text.as_slice(), COMMA);
+    for i in 0..parts.len() {
+        match parts.try_get(i) {
+            Option::Some(p) => {
+                let c = parse_cell(in p, inout bytes);
+                cells.push(c);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn word_row(
+    in words: ChunkSeq[ChunkSeq[u8]],
+    i: u64,
+    inout cells: ChunkSeq[Cell],
+    inout bytes: ChunkSeq[u8],
+) {
+    match words.try_get(i) {
+        Option::Some(w) => parse_row(in w, inout cells, inout bytes),
+        Option::None => {},
+    }
+}
+
+fn push_cell(inout text: ChunkSeq[u8], in c: Cell, in bytes: ChunkSeq[u8]) {
+    if c.tag == TAG_NULL {
+        text.push(KIND_NULL);
+    } else if c.tag == TAG_U64 {
+        text.push(KIND_U64);
+        push_decimal(inout text, c.word);
+    } else if c.tag == TAG_I64 {
+        text.push(KIND_I64);
+        push_signed(inout text, c.word);
+    } else if c.tag == TAG_BOOL {
+        text.push(KIND_BOOL);
+        push_decimal(inout text, c.word);
+    } else if c.tag == TAG_F64 {
+        text.push(KIND_F64);
+        push_decimal(inout text, c.word);
+    } else if c.tag == TAG_TEXT {
+        text.push(KIND_TEXT);
+        for k in 0..c.len {
+            text.push(bytes.try_get(c.off +% k).unwrap_or(0));
+        }
+    } else {
+        text.push(KIND_BYTES);
+        for k in 0..c.len {
+            push_hex_byte(inout text, bytes.try_get(c.off +% k).unwrap_or(0));
+        }
+    }
+}
+
+fn push_row(inout text: ChunkSeq[u8], in t: Txns, first: u64, count: u64) {
+    if count == 0 {
+        text.push(EMPTY_ROW);
+        return;
+    }
+    for k in 0..count {
+        if k > 0 {
+            text.push(COMMA);
+        }
+        let c = match t.cells.try_get(first +% k) {
+            Option::Some(c) => c,
+            Option::None => Cell { tag: 0, word: 0, off: 0, len: 0 },
+        };
+        push_cell(inout text, in c, in t.bytes);
+    }
+}
+
+fn push_outcome(inout text: ChunkSeq[u8], in o: Outcome) {
+    if o.code == OK {
+        text.extend(in "ok".as_bytes());
+    } else if o.code == ERR_STATE {
+        text.extend(in "err state".as_bytes());
+    } else if o.code == ERR_LIMIT {
+        text.extend(in "err limit".as_bytes());
+    } else if o.code == ERR_OVERFLOW {
+        text.extend(in "err overflow".as_bytes());
+    } else if o.code == ERR_CONFLICT {
+        text.extend(in "err conflict ".as_bytes());
+        push_decimal(inout text, o.a);
+    } else if o.code == ERR_NOT_FOUND {
+        text.extend(in "err notfound".as_bytes());
+    } else if o.code == ERR_SERIALIZATION {
+        text.extend(in "err serialization".as_bytes());
+    } else {
+        text.extend(in "err ?".as_bytes());
+    }
+}
+
+fn push_pair(inout text: ChunkSeq[u8], x: u64, y: u64) {
+    push_decimal(inout text, x);
+    text.push(COLON);
+    push_decimal(inout text, y);
+}
+
+// The sorted entries of `t` with first word `owner`, as `b` values.
+fn push_owned(inout text: ChunkSeq[u8], in t: ChunkSeq[Ent], owner: u64) {
+    for i in 0..t.len() {
+        match t.try_get(i) {
+            Option::Some(e) => {
+                if e.a == owner {
+                    text.push(SPACE);
+                    push_decimal(inout text, e.b);
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn push_label(inout text: ChunkSeq[u8], in label: Str) {
+    text.push(SPACE);
+    text.extend(in label.as_bytes());
+}
+
+fn push_digest(inout text: ChunkSeq[u8], in t: Txns) {
+    text.extend(in "  vis=".as_bytes());
+    push_decimal(inout text, t.visible_ts);
+    text.extend(in " next=".as_bytes());
+    push_decimal(inout text, t.next_txn);
+    for i in 0..t.recs.len() {
+        let r = match t.recs.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let done = (r.q & FLAG_DONE) != 0;
+        let ssi = (r.q & FLAG_SSI) != 0;
+        push_label(inout text, in "T");
+        push_decimal(inout text, r.a);
+        text.push(SPACE);
+        if done {
+            text.extend(in "d end=".as_bytes());
+            push_decimal(inout text, r.r);
+        } else {
+            if ssi {
+                text.extend(in "s snap=".as_bytes());
+            } else {
+                text.extend(in "a snap=".as_bytes());
+            }
+            push_decimal(inout text, r.p);
+        }
+        push_label(inout text, in "w{");
+        for k in 0..t.writes.len() {
+            let w = match t.writes.try_get(k) {
+                Option::Some(w) => w,
+                Option::None => continue,
+            };
+            if w.a == r.a {
+                text.push(SPACE);
+                push_pair(inout text, w.b, w.c);
+                if (w.p & FLAG_PUT) != 0 {
+                    text.extend(in "=p:".as_bytes());
+                    push_row(inout text, in t, w.q, w.r);
+                } else {
+                    text.extend(in "=d".as_bytes());
+                }
+                if (w.p & FLAG_HAS_OLD) != 0 {
+                    text.extend(in "/o:".as_bytes());
+                    push_row(inout text, in t, w.s, w.t);
+                }
+            }
+        }
+        text.extend(in " } r{".as_bytes());
+        for k in 0..t.rows.len() {
+            match t.rows.try_get(k) {
+                Option::Some(e) => {
+                    if e.a == r.a {
+                        text.push(SPACE);
+                        push_pair(inout text, e.b, e.c);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        text.extend(in " } t{".as_bytes());
+        push_owned(inout text, in t.tables, r.a);
+        text.extend(in " } g{".as_bytes());
+        for k in 0..t.ranges.len() {
+            match t.ranges.try_get(k) {
+                Option::Some(g) => {
+                    if g.owner == r.a {
+                        text.push(SPACE);
+                        push_pair(inout text, g.tid, g.col);
+                        text.push(COLON);
+                        push_cell(inout text, in g.lo, in t.bytes);
+                        text.extend(in "..".as_bytes());
+                        push_cell(inout text, in g.hi, in t.bytes);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        text.extend(in " } i{".as_bytes());
+        push_owned(inout text, in t.ins, r.a);
+        text.extend(in " } o{".as_bytes());
+        push_owned(inout text, in t.outs, r.a);
+        text.extend(in " }".as_bytes());
+    }
+    text.extend(in " L{".as_bytes());
+    for i in 0..t.locks.len() {
+        match t.locks.try_get(i) {
+            Option::Some(e) => {
+                text.push(SPACE);
+                push_pair(inout text, e.a, e.b);
+                text.push(EQUALS);
+                push_decimal(inout text, e.p);
+            },
+            Option::None => {},
+        }
+    }
+    text.extend(in " } D{".as_bytes());
+    for i in 0..t.done_ts.len() {
+        match t.done_ts.try_get(i) {
+            Option::Some(e) => {
+                text.push(SPACE);
+                push_pair(inout text, e.a, e.p);
+            },
+            Option::None => {},
+        }
+    }
+    text.extend(in " } P{".as_bytes());
+    for i in 0..t.pending.len() {
+        match t.pending.try_get(i) {
+            Option::Some(p) => {
+                text.push(SPACE);
+                push_pair(inout text, p.lsn, p.ts);
+            },
+            Option::None => {},
+        }
+    }
+    text.extend(in " } N{".as_bytes());
+    for i in 0..t.next_row.len() {
+        match t.next_row.try_get(i) {
+            Option::Some(e) => {
+                text.push(SPACE);
+                push_pair(inout text, e.a, e.p);
+            },
+            Option::None => {},
+        }
+    }
+    text.extend(in " } S{".as_bytes());
+    let mut snaps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    t.snapshots(inout snaps);
+    for i in 0..snaps.len() {
+        text.push(SPACE);
+        push_decimal(inout text, snaps.try_get(i).unwrap_or(0));
+    }
+    text.extend(in " }\n".as_bytes());
+}
+
+fn command(
+    inout t: Txns,
+    inout limits: Limits,
+    inout text: ChunkSeq[u8],
+    in words: ChunkSeq[ChunkSeq[u8]]
+) {
+    if word_is(in words, 0, in CMD_LIMITS) {
+        limits.active = word_number(in words, LIMITS_ACTIVE);
+        limits.writes = word_number(in words, LIMITS_WRITES);
+        text.extend(in "ok\n".as_bytes());
+    } else if word_is(in words, 0, in CMD_NEXT) {
+        t.next_txn = word_number(in words, ARG_VALUE);
+        text.extend(in "ok\n".as_bytes());
+    } else if word_is(in words, 0, in CMD_SLACK) {
+        t.compact_slack = word_number(in words, ARG_VALUE);
+        text.extend(in "ok\n".as_bytes());
+    } else if word_is(in words, 0, in CMD_VISIBLE) {
+        t.visible_ts = word_number(in words, ARG_VALUE);
+        text.extend(in "ok\n".as_bytes());
+    } else if word_is(in words, 0, in CMD_BEGIN) {
+        let o = t.begin(word_is(in words, BEGIN_MODE, in MODE_SSI), limits.active);
+        push_outcome(inout text, in o);
+        if o.code == OK {
+            text.push(SPACE);
+            push_pair(inout text, o.a, o.b);
+        }
+        text.push(LINE_FEED);
+    } else if word_is(in words, 0, in CMD_INSERT) {
+        let mut cells = ChunkSeq::new[Cell]();
+        let mut bytes = ChunkSeq::new[u8]();
+        word_row(in words, INSERT_ROW, inout cells, inout bytes);
+        let o = t.insert_row(
+            word_number(in words, INSERT_TXN),
+            word_number(in words, INSERT_TABLE),
+            in cells.as_slice(),
+            in bytes.as_slice(),
+            limits.writes
+        );
+        push_outcome(inout text, in o);
+        if o.code == OK {
+            text.push(SPACE);
+            push_decimal(inout text, o.a);
+        }
+        text.push(LINE_FEED);
+    } else if word_is(in words, 0, in CMD_WRITE) {
+        let id = word_number(in words, WRITE_TXN);
+        let tid = word_number(in words, WRITE_TABLE);
+        let rowid = word_number(in words, WRITE_ROW);
+        let is_put = word_is(in words, WRITE_OP, in OP_PUT);
+        let mut cells = ChunkSeq::new[Cell]();
+        let mut bytes = ChunkSeq::new[u8]();
+        let mut next: u64 = WRITE_PAYLOAD;
+        if is_put {
+            word_row(in words, WRITE_PAYLOAD, inout cells, inout bytes);
+            next = WRITE_CHECK_AFTER_PUT;
+        }
+        let o = t.lock_write(
+            id,
+            tid,
+            rowid,
+            is_put,
+            in cells.as_slice(),
+            in bytes.as_slice(),
+            limits.writes
+        );
+        if o.code != OK {
+            push_outcome(inout text, in o);
+            text.push(LINE_FEED);
+        } else if o.a != LOCK_CHECK {
+            text.extend(in "ok done\n".as_bytes());
+        } else if word_is(in words, next, in WORD_OK) {
+            let mut old_cells = ChunkSeq::new[Cell]();
+            let mut old_bytes = ChunkSeq::new[u8]();
+            word_row(in words, next +% 1, inout old_cells, inout old_bytes);
+            t.finish_write(
+                id,
+                tid,
+                rowid,
+                is_put,
+                in cells.as_slice(),
+                in bytes.as_slice(),
+                in old_cells.as_slice(),
+                in old_bytes.as_slice()
+            );
+            text.extend(in "ok written\n".as_bytes());
+        } else {
+            t.release_lock(tid, rowid);
+            text.extend(in "err check\n".as_bytes());
+        }
+    } else if word_is(in words, 0, in CMD_SIREAD) {
+        let id = word_number(in words, SIREAD_TXN);
+        let o = if word_is(in words, SIREAD_KIND, in TARGET_ROW) {
+            t.siread_row(id, word_number(in words, SIREAD_TABLE), word_number(in words, SIREAD_ROW))
+        } else if word_is(in words, SIREAD_KIND, in TARGET_TABLE) {
+            t.siread_table(id, word_number(in words, SIREAD_TABLE))
+        } else {
+            let mut cells = ChunkSeq::new[Cell]();
+            let mut bytes = ChunkSeq::new[u8]();
+            word_row(in words, SIREAD_LO, inout cells, inout bytes);
+            word_row(in words, SIREAD_HI, inout cells, inout bytes);
+            let lo = cells.try_get(0).unwrap_or(Cell { tag: 0, word: 0, off: 0, len: 0 });
+            let hi = cells.try_get(1).unwrap_or(Cell { tag: 0, word: 0, off: 0, len: 0 });
+            t.siread_range(
+                id,
+                word_number(in words, SIREAD_TABLE),
+                word_number(in words, SIREAD_COL),
+                lo,
+                hi,
+                in bytes.as_slice()
+            )
+        };
+        push_outcome(inout text, in o);
+        if o.code == OK {
+            if o.a != 0 {
+                text.extend(in " ser".as_bytes());
+            } else {
+                text.extend(in " snap".as_bytes());
+            }
+        }
+        text.push(LINE_FEED);
+    } else if word_is(in words, 0, in CMD_EDGES) {
+        let mut newer = ChunkSeq::new[u64]();
+        let mut locked = ChunkSeq::new[u64]();
+        match words.try_get(EDGES_NEWER) {
+            Option::Some(w) => {
+                if !word_is(in words, EDGES_NEWER, in WORD_NONE) {
+                    let parts = split_on(in w.as_slice(), COMMA);
+                    for i in 0..parts.len() {
+                        newer.push(word_number(in parts, i));
+                    }
+                }
+            },
+            Option::None => {},
+        }
+        match words.try_get(EDGES_LOCKED) {
+            Option::Some(w) => {
+                if !word_is(in words, EDGES_LOCKED, in WORD_NONE) {
+                    let parts = split_on(in w.as_slice(), COMMA);
+                    for i in 0..parts.len() {
+                        match parts.try_get(i) {
+                            Option::Some(part) => {
+                                let pair = split_on(in part.as_slice(), COLON);
+                                locked.push(word_number(in pair, 0));
+                                locked.push(word_number(in pair, 1));
+                            },
+                            Option::None => {},
+                        }
+                    }
+                }
+            },
+            Option::None => {},
+        }
+        t.read_edges(
+            word_number(in words, EDGES_READER),
+            in newer.as_slice(),
+            in locked.as_slice()
+        );
+        text.extend(in "ok\n".as_bytes());
+    } else if word_is(in words, 0, in CMD_COMMIT) {
+        let id = word_number(in words, COMMIT_TXN);
+        let ts = word_number(in words, COMMIT_TS);
+        let lsn = word_number(in words, COMMIT_LSN);
+        let end = word_number(in words, COMMIT_END);
+        let group_ok = word_is(in words, COMMIT_GROUP, in WORD_OK);
+        if !t.is_active(id) {
+            text.extend(in "err state\n".as_bytes());
+        } else if t.write_count(id) == 0 {
+            let o = t.commit_read_only(id, end);
+            push_outcome(inout text, in o);
+            if o.code == OK {
+                text.extend(in " ts=".as_bytes());
+                push_decimal(inout text, o.a);
+            }
+            text.push(LINE_FEED);
+        } else {
+            let serializable = t.tracked(id);
+            let o = t.commit_begin(id, ts);
+            if o.code != OK {
+                push_outcome(inout text, in o);
+                text.push(LINE_FEED);
+            } else if group_ok {
+                t.commit_finish(id, lsn, ts);
+                text.extend(in "ok ts=".as_bytes());
+                push_decimal(inout text, ts);
+                text.extend(in " lsn=".as_bytes());
+                push_decimal(inout text, lsn);
+                text.push(LINE_FEED);
+            } else {
+                t.commit_failed(id, serializable);
+                text.extend(in "err group\n".as_bytes());
+            }
+        }
+    } else if word_is(in words, 0, in CMD_ABORT) {
+        let o = t.abort(word_number(in words, ARG_VALUE));
+        push_outcome(inout text, in o);
+        text.push(LINE_FEED);
+    } else if word_is(in words, 0, in CMD_REFRESH) {
+        t.refresh_visible(word_number(in words, ARG_VALUE));
+        text.extend(in "ok\n".as_bytes());
+    } else if word_is(in words, 0, in CMD_PRUNE) {
+        t.prune();
+        text.extend(in "ok\n".as_bytes());
+    } else {
+        text.extend(in "?\n".as_bytes());
+    }
+}
+
+fn run_script(in script: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    let mut table = txns_new();
+    let mut limits = Limits { active: DEFAULT_MAX_ACTIVE, writes: DEFAULT_MAX_WRITES };
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let words = split_words(in l.as_slice());
+                push_decimal(inout text, i +% 1);
+                text.push(SPACE);
+                match words.try_get(0) {
+                    Option::Some(w) => text.extend(in w.as_slice()),
+                    Option::None => {},
+                }
+                text.push(SPACE);
+                command(inout table, inout limits, inout text, in words);
+                push_digest(inout text, in table);
+            },
+            Option::None => {},
+        }
+    }
+    print(in text.as_slice())
+}
+
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        let _ = print(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_script(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

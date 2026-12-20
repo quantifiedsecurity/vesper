@@ -1,0 +1,609 @@
+// `Meta` of crates/vesper-quarry/src/store/pages.rs: the catalog of the table
+// store (tables with their columns, secondary indexes, the timestamp and page
+// counters) and its marshalling to the meta page.
+//
+// Tables and indexes are kept in insertion order; `meta_table_order` and
+// `meta_index_order` give their indexes sorted by name, the order of the
+// `BTreeMap`s of the Rust type and of the page.
+use @vesper/quarry::{
+    meta_decode as meta_decode_page, meta_encode as meta_encode_page, store_pages_format,
+    store_pages_tag_type, store_pages_type_tag
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt, store_error};
+
+pub const PAGE_SIZE: u64 = 16384;
+pub const KIND_META: u64 = 16;
+pub const KIND_FSM: u64 = 17;
+pub const META_PAGE: u64 = 0;
+pub const FSM_PAGE: u64 = 1;
+// Pages every store has: the meta page and the free-space map.
+pub const FIXED_PAGES: u64 = 2;
+
+const NO_TABLE_ID: u64 = 1;
+const MAX_U16: u64 = 65535;
+const NOT_FOUND: u64 = 18446744073709551615;
+
+// `meta_encode` input layout: header words, then strides of the table,
+// column and index arrays.
+const ENC_HDR_WORDS: u64 = 6;
+const ENC_TABLE_STRIDE: u64 = 6;
+const ENC_COL_STRIDE: u64 = 4;
+const ENC_INDEX_STRIDE: u64 = 7;
+// `meta_decode` output layout.
+const DEC_HDR_WORDS: u64 = 7;
+const DEC_TABLE_STRIDE: u64 = 7;
+const DEC_COL_STRIDE: u64 = 4;
+const DEC_INDEX_STRIDE: u64 = 7;
+const DEC_STACK_TABLES: u64 = 16;
+const DEC_STACK_COLS: u64 = 64;
+const DEC_STACK_INDEXES: u64 = 16;
+const HDR_LAST_TS: u64 = 0;
+const HDR_PAGE_COUNT: u64 = 1;
+const HDR_CATALOG_REV: u64 = 2;
+const HDR_NEXT_TABLE_ID: u64 = 3;
+const HDR_NTABLES: u64 = 4;
+const HDR_NCOLS: u64 = 5;
+const HDR_NINDEXES: u64 = 6;
+const STATUS_OK: u64 = 0;
+const STATUS_GROW: u64 = 14;
+
+// The catalog as parallel arrays (the body hook of the bootstrap compiler
+// does not take sequences of structs that hold sequences of structs):
+//   table `t`:  names[t], nums[3t..3t+3] = id, root, next_rowid,
+//               cols[2t..2t+2] = first column, column count
+//   column `c`: col_names[c], col_nums[2c..2c+2] = scalar type code (0 u64,
+//               1 i64, 2 f64, 3 bool, 4 text, 5 bytes), nullable (0 or 1)
+//   index `i`:  index_names[i], index_tables[i], index_nums[3i..3i+3] = id,
+//               column, root
+// Tables and indexes are kept in insertion order; `meta_table_order` and
+// `meta_index_order` give their positions sorted by name, the order of the
+// `BTreeMap`s of the Rust type and of the page.
+pub affine struct Meta {
+    pub last_ts: u64,
+    pub page_count: u64,
+    pub catalog_revision: u64,
+    // Next id for a table or an index (one id space).
+    pub next_table_id: u64,
+    pub table_names: ChunkSeq[ChunkSeq[u8]],
+    pub table_nums: ChunkSeq[u64],
+    pub table_cols: ChunkSeq[u64],
+    pub col_names: ChunkSeq[ChunkSeq[u8]],
+    pub col_nums: ChunkSeq[u64],
+    pub index_names: ChunkSeq[ChunkSeq[u8]],
+    pub index_tables: ChunkSeq[ChunkSeq[u8]],
+    pub index_nums: ChunkSeq[u64],
+}
+
+const TABLE_NUMS: u64 = 3;
+const TABLE_COLS: u64 = 2;
+const COL_NUMS: u64 = 2;
+const INDEX_NUMS: u64 = 3;
+const NUM_ID: u64 = 0;
+const NUM_ROOT: u64 = 1;
+const NUM_NEXT_ROWID: u64 = 2;
+const COLS_FIRST: u64 = 0;
+const COLS_COUNT: u64 = 1;
+const COL_TYPE: u64 = 0;
+const COL_NULLABLE: u64 = 1;
+const INDEX_ID: u64 = 0;
+const INDEX_COLUMN: u64 = 1;
+const INDEX_ROOT: u64 = 2;
+
+pub fn meta_new() -> Meta {
+    Meta {
+        last_ts: 0,
+        page_count: FIXED_PAGES,
+        catalog_revision: 0,
+        next_table_id: NO_TABLE_ID,
+        table_names: ChunkSeq::new[ChunkSeq[u8]](),
+        table_nums: ChunkSeq::new[u64](),
+        table_cols: ChunkSeq::new[u64](),
+        col_names: ChunkSeq::new[ChunkSeq[u8]](),
+        col_nums: ChunkSeq::new[u64](),
+        index_names: ChunkSeq::new[ChunkSeq[u8]](),
+        index_tables: ChunkSeq::new[ChunkSeq[u8]](),
+        index_nums: ChunkSeq::new[u64](),
+    }
+}
+
+fn num(in nums: ChunkSeq[u64], at: u64) -> u64 {
+    nums.try_get(at).unwrap_or(0)
+}
+
+fn copy_name(in names: ChunkSeq[ChunkSeq[u8]], at: u64) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    match names.try_get(at) {
+        Option::Some(name) => copy.extend(in name.as_slice()),
+        Option::None => {},
+    }
+    copy
+}
+
+// Bytewise order: 0 below, 1 equal, 2 above.
+fn compare(in a: Slice[u8], in b: Slice[u8]) -> u64 {
+    let mut i: u64 = 0;
+    while i < a.len() && i < b.len() {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x < y {
+            return 0;
+        }
+        if x > y {
+            return 2;
+        }
+        i = i +% 1;
+    }
+    if a.len() < b.len() {
+        return 0;
+    }
+    if a.len() > b.len() {
+        return 2;
+    }
+    1
+}
+
+fn names_find(in names: ChunkSeq[ChunkSeq[u8]], in name: Slice[u8]) -> u64 {
+    for i in 0..names.len() {
+        let known = copy_name(in names, i);
+        if compare(in known.as_slice(), in name) == 1 {
+            return i;
+        }
+    }
+    NOT_FOUND
+}
+
+// The positions of `names` sorted bytewise.
+fn names_order(in names: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..names.len() {
+        order.push(i);
+        let mut k = order.len() -% 1;
+        while k > 0 {
+            let before = num(in order, k -% 1);
+            let earlier = copy_name(in names, before);
+            let later = copy_name(in names, i);
+            if compare(in earlier.as_slice(), in later.as_slice()) == 2 {
+                order.try_set(k, before);
+                order.try_set(k -% 1, i);
+                k = k -% 1;
+            } else {
+                break;
+            }
+        }
+    }
+    order
+}
+
+// The position of the table `name`, or `u64::MAX`.
+pub fn meta_find_table(in meta: Meta, in name: Slice[u8]) -> u64 {
+    names_find(in meta.table_names, in name)
+}
+
+pub fn meta_find_index(in meta: Meta, in name: Slice[u8]) -> u64 {
+    names_find(in meta.index_names, in name)
+}
+
+// The positions of the tables, and of the indexes, sorted by name.
+pub fn meta_table_order(in meta: Meta) -> ChunkSeq[u64] {
+    names_order(in meta.table_names)
+}
+
+pub fn meta_index_order(in meta: Meta) -> ChunkSeq[u64] {
+    names_order(in meta.index_names)
+}
+
+pub fn meta_table_count(in meta: Meta) -> u64 {
+    meta.table_names.len()
+}
+
+pub fn meta_index_count(in meta: Meta) -> u64 {
+    meta.index_names.len()
+}
+
+pub fn meta_table_name(in meta: Meta, table: u64) -> ChunkSeq[u8] {
+    copy_name(in meta.table_names, table)
+}
+
+pub fn meta_table_id(in meta: Meta, table: u64) -> u64 {
+    num(in meta.table_nums, table *% TABLE_NUMS +% NUM_ID)
+}
+
+pub fn meta_table_root(in meta: Meta, table: u64) -> u64 {
+    num(in meta.table_nums, table *% TABLE_NUMS +% NUM_ROOT)
+}
+
+pub fn meta_table_next_rowid(in meta: Meta, table: u64) -> u64 {
+    num(in meta.table_nums, table *% TABLE_NUMS +% NUM_NEXT_ROWID)
+}
+
+pub fn meta_set_table_root(inout meta: Meta, table: u64, root: u64) {
+    meta.table_nums.try_set(table *% TABLE_NUMS +% NUM_ROOT, root);
+}
+
+pub fn meta_set_table_next_rowid(inout meta: Meta, table: u64, next_rowid: u64) {
+    meta.table_nums.try_set(table *% TABLE_NUMS +% NUM_NEXT_ROWID, next_rowid);
+}
+
+pub fn meta_column_count(in meta: Meta, table: u64) -> u64 {
+    num(in meta.table_cols, table *% TABLE_COLS +% COLS_COUNT)
+}
+
+fn column_at(in meta: Meta, table: u64, column: u64) -> u64 {
+    num(in meta.table_cols, table *% TABLE_COLS +% COLS_FIRST) +% column
+}
+
+pub fn meta_column_name(in meta: Meta, table: u64, column: u64) -> ChunkSeq[u8] {
+    copy_name(in meta.col_names, column_at(in meta, table, column))
+}
+
+pub fn meta_column_type(in meta: Meta, table: u64, column: u64) -> u64 {
+    num(in meta.col_nums, column_at(in meta, table, column) *% COL_NUMS +% COL_TYPE)
+}
+
+pub fn meta_column_nullable(in meta: Meta, table: u64, column: u64) -> bool {
+    num(in meta.col_nums, column_at(in meta, table, column) *% COL_NUMS +% COL_NULLABLE) != 0
+}
+
+pub fn meta_index_name(in meta: Meta, index: u64) -> ChunkSeq[u8] {
+    copy_name(in meta.index_names, index)
+}
+
+pub fn meta_index_table(in meta: Meta, index: u64) -> ChunkSeq[u8] {
+    copy_name(in meta.index_tables, index)
+}
+
+pub fn meta_index_id(in meta: Meta, index: u64) -> u64 {
+    num(in meta.index_nums, index *% INDEX_NUMS +% INDEX_ID)
+}
+
+pub fn meta_index_column(in meta: Meta, index: u64) -> u64 {
+    num(in meta.index_nums, index *% INDEX_NUMS +% INDEX_COLUMN)
+}
+
+pub fn meta_index_root(in meta: Meta, index: u64) -> u64 {
+    num(in meta.index_nums, index *% INDEX_NUMS +% INDEX_ROOT)
+}
+
+pub fn meta_set_index_root(inout meta: Meta, index: u64, root: u64) {
+    meta.index_nums.try_set(index *% INDEX_NUMS +% INDEX_ROOT, root);
+}
+
+fn drop_table(inout meta: Meta, table: u64) {
+    let mut names = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut nums = ChunkSeq::new[u64]();
+    let mut cols = ChunkSeq::new[u64]();
+    let mut col_names = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut col_nums = ChunkSeq::new[u64]();
+    for t in 0..meta.table_names.len() {
+        if t != table {
+            names.push(copy_name(in meta.table_names, t));
+            for k in 0..TABLE_NUMS {
+                nums.push(num(in meta.table_nums, t *% TABLE_NUMS +% k));
+            }
+            cols.push(col_names.len());
+            cols.push(meta_column_count(in meta, t));
+            for c in 0..meta_column_count(in meta, t) {
+                let at = column_at(in meta, t, c);
+                col_names.push(copy_name(in meta.col_names, at));
+                col_nums.push(num(in meta.col_nums, at *% COL_NUMS +% COL_TYPE));
+                col_nums.push(num(in meta.col_nums, at *% COL_NUMS +% COL_NULLABLE));
+            }
+        }
+    }
+    meta.table_names = names;
+    meta.table_nums = nums;
+    meta.table_cols = cols;
+    meta.col_names = col_names;
+    meta.col_nums = col_nums;
+}
+
+// Starts the table `name` (replacing a table of the same name, as
+// `tables.insert` does); add its columns with `meta_add_column`.
+pub fn meta_add_table(inout meta: Meta, in name: Slice[u8], id: u64, root: u64, next_rowid: u64) {
+    let at = meta_find_table(in meta, in name);
+    if at != NOT_FOUND {
+        drop_table(inout meta, at);
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in name);
+    meta.table_names.push(sink bytes);
+    meta.table_nums.push(id);
+    meta.table_nums.push(root);
+    meta.table_nums.push(next_rowid);
+    meta.table_cols.push(meta.col_names.len());
+    meta.table_cols.push(0);
+}
+
+// Appends a column to the table started last.
+pub fn meta_add_column(inout meta: Meta, in name: Slice[u8], ty: u64, nullable: bool) {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in name);
+    meta.col_names.push(sink bytes);
+    meta.col_nums.push(ty);
+    if nullable {
+        meta.col_nums.push(1);
+    } else {
+        meta.col_nums.push(0);
+    }
+    let last = meta.table_names.len() -% 1;
+    let count = meta_column_count(in meta, last);
+    meta.table_cols.try_set(last *% TABLE_COLS +% COLS_COUNT, count +% 1);
+}
+
+fn drop_index(inout meta: Meta, index: u64) {
+    let mut names = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut tables = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut nums = ChunkSeq::new[u64]();
+    for i in 0..meta.index_names.len() {
+        if i != index {
+            names.push(copy_name(in meta.index_names, i));
+            tables.push(copy_name(in meta.index_tables, i));
+            for k in 0..INDEX_NUMS {
+                nums.push(num(in meta.index_nums, i *% INDEX_NUMS +% k));
+            }
+        }
+    }
+    meta.index_names = names;
+    meta.index_tables = tables;
+    meta.index_nums = nums;
+}
+
+// `indexes.insert(name, index)`: replaces an index of the same name.
+pub fn meta_add_index(
+    inout meta: Meta,
+    in name: Slice[u8],
+    id: u64,
+    in table: Slice[u8],
+    column: u64,
+    root: u64,
+) {
+    let at = meta_find_index(in meta, in name);
+    if at != NOT_FOUND {
+        drop_index(inout meta, at);
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in name);
+    meta.index_names.push(sink bytes);
+    let mut owner = ChunkSeq::new[u8]();
+    owner.extend(in table);
+    meta.index_tables.push(sink owner);
+    meta.index_nums.push(id);
+    meta.index_nums.push(column);
+    meta.index_nums.push(root);
+}
+
+pub fn new_page() -> ChunkSeq[u8] {
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE_SIZE, 0);
+    page
+}
+
+// Formats `page` as page `id` of `kind` and `level`.
+pub fn page_format(inout page: ChunkSeq[u8], id: u64, kind: u64, level: u64) {
+    store_pages_format(inout page.as_slice_mut(), id, kind, level);
+}
+
+fn push_name(inout names: ChunkSeq[u8], in name: ChunkSeq[ChunkSeq[u8]], at: u64) -> u64 {
+    let start = names.len();
+    match name.try_get(at) {
+        Option::Some(bytes) => names.extend(in bytes.as_slice()),
+        Option::None => {},
+    }
+    start
+}
+
+fn name_len(in names: ChunkSeq[ChunkSeq[u8]], at: u64) -> u64 {
+    match names.try_get(at) {
+        Option::Some(bytes) => bytes.len(),
+        Option::None => 0,
+    }
+}
+
+// Writes the catalog into `page` (already formatted as the meta page).
+pub fn meta_encode(in meta: Meta, inout page: ChunkSeq[u8]) -> Result[bool, StoreError] {
+    let mut hdr = ChunkSeq::new[u64]();
+    hdr.push(meta.last_ts);
+    hdr.push(meta.page_count);
+    hdr.push(meta.catalog_revision);
+    hdr.push(meta.next_table_id);
+    hdr.push(meta.table_names.len());
+    hdr.push(meta.index_names.len());
+    let mut tables = ChunkSeq::new[u64]();
+    let mut cols = ChunkSeq::new[u64]();
+    let mut indexes = ChunkSeq::new[u64]();
+    let mut names = ChunkSeq::new[u8]();
+    let table_order = meta_table_order(in meta);
+    for k in 0..table_order.len() {
+        let t = num(in table_order, k);
+        let noff = push_name(inout names, in meta.table_names, t);
+        tables.push(noff);
+        tables.push(name_len(in meta.table_names, t));
+        tables.push(meta_table_id(in meta, t));
+        tables.push(meta_table_root(in meta, t));
+        tables.push(meta_table_next_rowid(in meta, t));
+        tables.push(meta_column_count(in meta, t));
+        for c in 0..meta_column_count(in meta, t) {
+            let at = column_at(in meta, t, c);
+            let coff = push_name(inout names, in meta.col_names, at);
+            cols.push(coff);
+            cols.push(name_len(in meta.col_names, at));
+            cols.push(store_pages_type_tag(num(in meta.col_nums, at *% COL_NUMS +% COL_TYPE)));
+            cols.push(num(in meta.col_nums, at *% COL_NUMS +% COL_NULLABLE));
+        }
+    }
+    let index_order = meta_index_order(in meta);
+    for k in 0..index_order.len() {
+        let i = num(in index_order, k);
+        let noff = push_name(inout names, in meta.index_names, i);
+        let toff = push_name(inout names, in meta.index_tables, i);
+        indexes.push(noff);
+        indexes.push(name_len(in meta.index_names, i));
+        indexes.push(meta_index_id(in meta, i));
+        indexes.push(toff);
+        indexes.push(name_len(in meta.index_tables, i));
+        indexes.push(meta_index_column(in meta, i));
+        indexes.push(meta_index_root(in meta, i));
+    }
+    let status = meta_encode_page(
+        inout page.as_slice_mut(),
+        in hdr.as_slice(),
+        in tables.as_slice(),
+        in cols.as_slice(),
+        in indexes.as_slice(),
+        in names.as_slice(),
+    );
+    if status != 0 {
+        return Result::Err(store_error(
+            StoreErrorKind::Limit,
+            in "catalog does not fit the meta page"
+        ));
+    }
+    Result::Ok(true)
+}
+
+// The decoder's failure statuses (0 is success).
+const STATUS_KIND: u64 = 1;
+const STATUS_LENGTH: u64 = 2;
+const STATUS_OVERRUN: u64 = 3;
+const STATUS_MAGIC: u64 = 4;
+const STATUS_NAME: u64 = 5;
+const STATUS_COLUMN_TYPE: u64 = 6;
+const STATUS_NULLABILITY: u64 = 7;
+const STATUS_DUPLICATE_COLUMN: u64 = 8;
+const STATUS_TABLE_ENTRY: u64 = 9;
+const STATUS_DUPLICATE_TABLE: u64 = 10;
+const STATUS_INDEX_ENTRY: u64 = 11;
+const STATUS_DUPLICATE_INDEX: u64 = 12;
+const STATUS_TRAILER: u64 = 13;
+
+fn error_text(status: u64) -> Str {
+    if status == STATUS_KIND {
+        return "meta page kind";
+    }
+    if status == STATUS_LENGTH {
+        return "meta page length";
+    }
+    if status == STATUS_OVERRUN {
+        return "meta page overrun";
+    }
+    if status == STATUS_MAGIC {
+        return "meta page magic or format";
+    }
+    if status == STATUS_NAME {
+        return "meta name is not a normalized identifier";
+    }
+    if status == STATUS_COLUMN_TYPE {
+        return "meta column type";
+    }
+    if status == STATUS_NULLABILITY {
+        return "meta nullability";
+    }
+    if status == STATUS_DUPLICATE_COLUMN {
+        return "duplicate meta column";
+    }
+    if status == STATUS_TABLE_ENTRY {
+        return "meta table entry";
+    }
+    if status == STATUS_DUPLICATE_TABLE {
+        return "duplicate meta table";
+    }
+    if status == STATUS_INDEX_ENTRY {
+        return "meta index entry";
+    }
+    if status == STATUS_DUPLICATE_INDEX {
+        return "duplicate meta index";
+    }
+    if status == STATUS_TRAILER {
+        return "meta page trailer";
+    }
+    "meta page corrupt"
+}
+
+fn name_at(in page: Slice[u8], offset: u64, length: u64) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    let end = offset +% length;
+    name.extend(in page[offset..end]);
+    name
+}
+
+pub fn meta_decode(in page: Slice[u8]) -> Result[Meta, StoreError] {
+    let mut hdr = ChunkSeq::new[u64]();
+    hdr.resize(DEC_HDR_WORDS, 0);
+    let mut tables = ChunkSeq::new[u64]();
+    tables.resize(DEC_STACK_TABLES *% DEC_TABLE_STRIDE, 0);
+    let mut cols = ChunkSeq::new[u64]();
+    cols.resize(DEC_STACK_COLS *% DEC_COL_STRIDE, 0);
+    let mut indexes = ChunkSeq::new[u64]();
+    indexes.resize(DEC_STACK_INDEXES *% DEC_INDEX_STRIDE, 0);
+    let mut status = meta_decode_page(
+        in page,
+        inout hdr.as_slice_mut(),
+        inout tables.as_slice_mut(),
+        inout cols.as_slice_mut(),
+        inout indexes.as_slice_mut(),
+    );
+    // The decoder reports the sizes it needs; they can grow over several
+    // rounds, as it finds the counts only while it walks the page.
+    while status == STATUS_GROW {
+        let need_tables = num(in hdr, HDR_NTABLES) *% DEC_TABLE_STRIDE;
+        if need_tables > tables.len() {
+            tables.resize(need_tables, 0);
+        }
+        let need_cols = num(in hdr, HDR_NCOLS) *% DEC_COL_STRIDE;
+        if need_cols > cols.len() {
+            cols.resize(need_cols, 0);
+        }
+        let need_indexes = num(in hdr, HDR_NINDEXES) *% DEC_INDEX_STRIDE;
+        if need_indexes > indexes.len() {
+            indexes.resize(need_indexes, 0);
+        }
+        status = meta_decode_page(
+            in page,
+            inout hdr.as_slice_mut(),
+            inout tables.as_slice_mut(),
+            inout cols.as_slice_mut(),
+            inout indexes.as_slice_mut(),
+        );
+    }
+    if status != STATUS_OK {
+        return Result::Err(corrupt(in error_text(status)));
+    }
+    let mut meta = meta_new();
+    meta.last_ts = num(in hdr, HDR_LAST_TS);
+    meta.page_count = num(in hdr, HDR_PAGE_COUNT);
+    meta.catalog_revision = num(in hdr, HDR_CATALOG_REV);
+    meta.next_table_id = num(in hdr, HDR_NEXT_TABLE_ID);
+    let ntables = num(in hdr, HDR_NTABLES);
+    for ti in 0..ntables {
+        let tb = ti *% DEC_TABLE_STRIDE;
+        meta.table_names.push(name_at(in page, num(in tables, tb), num(in tables, tb +% 1)));
+        meta.table_nums.push(num(in tables, tb +% 2));
+        meta.table_nums.push(num(in tables, tb +% 3));
+        meta.table_nums.push(num(in tables, tb +% 4));
+        let col_start = num(in tables, tb +% 5);
+        let ncols = num(in tables, tb +% 6);
+        meta.table_cols.push(meta.col_names.len());
+        meta.table_cols.push(ncols);
+        for ci in 0..ncols {
+            let cb = (col_start +% ci) *% DEC_COL_STRIDE;
+            meta.col_names.push(name_at(in page, num(in cols, cb), num(in cols, cb +% 1)));
+            meta.col_nums.push(store_pages_tag_type(num(in cols, cb +% 2)) -% 1);
+            if num(in cols, cb +% 3) != 0 {
+                meta.col_nums.push(1);
+            } else {
+                meta.col_nums.push(0);
+            }
+        }
+    }
+    let nindexes = num(in hdr, HDR_NINDEXES);
+    for ii in 0..nindexes {
+        let ib = ii *% DEC_INDEX_STRIDE;
+        meta.index_names.push(name_at(in page, num(in indexes, ib), num(in indexes, ib +% 1)));
+        meta.index_tables
+            .push(name_at(in page, num(in indexes, ib +% 3), num(in indexes, ib +% 4)));
+        meta.index_nums.push(num(in indexes, ib +% 2));
+        meta.index_nums.push(num(in indexes, ib +% 5));
+        meta.index_nums.push(num(in indexes, ib +% 6));
+    }
+    Result::Ok(meta)
+}

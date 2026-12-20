@@ -7,6 +7,7 @@ test {
         PortError,
         WriteError,
         abandon,
+        forfeit,
         audit,
         commit,
         complete,
@@ -28,6 +29,17 @@ test {
     const HALF: u32 = 0x3f00_0000;
     const NAN: u32 = 0x7fc0_0000;
     const SENTINEL: u32 = 0x4110_0000;
+
+    // End a lease on the port that issued it; a lease of another port is forfeited uncounted.
+    fn give_up(inout port: OutputPort, sink l: BufferLease) -> bool {
+        match abandon(inout port, sink l) {
+            Result::Ok(_) => true,
+            Result::Err(b) => {
+                let _ = forfeit(sink b);
+                false
+            },
+        }
+    }
 
     fn pair(a: u32, b: u32) -> ChunkSeq[u32] {
         let mut s = ChunkSeq::new[u32]();
@@ -109,7 +121,7 @@ test {
         let committed = match commit(inout port, sink back) {
             Result::Ok(_) => true,
             Result::Err(b) => {
-                abandon(inout port, sink b);
+                give_up(inout port, sink b);
                 false
             },
         };
@@ -168,7 +180,7 @@ test {
         let silenced = match emergency_silence_and_commit(inout port, sink l) {
             Result::Ok(_) => true,
             Result::Err(b) => {
-                abandon(inout port, sink b);
+                give_up(inout port, sink b);
                 false
             },
         };
@@ -206,14 +218,14 @@ test {
         let taken = match emergency_silence_and_commit(inout other, sink back) {
             Result::Ok(_) => true,
             Result::Err(b) => {
-                abandon(inout other, sink b);
+                give_up(inout other, sink b);
                 false
             },
         };
 
         let dropped = match lease(inout port) {
             Option::Some(l) => {
-                abandon(inout port, sink l);
+                give_up(inout port, sink l);
                 true
             },
             Option::None => false,
@@ -259,13 +271,13 @@ test {
         let committed = match commit(inout port, sink l) {
             Result::Ok(_) => true,
             Result::Err(b) => {
-                abandon(inout port, sink b);
+                give_up(inout port, sink b);
                 false
             },
         };
         let exhausted = match lease(inout port) {
             Option::Some(l) => {
-                abandon(inout port, sink l);
+                give_up(inout port, sink l);
                 false
             },
             Option::None => true,
@@ -279,7 +291,7 @@ test {
             Option::Some(l) => match emergency_silence_and_commit(inout port, sink l) {
                 Result::Ok(_) => true,
                 Result::Err(b) => {
-                    abandon(inout port, sink b);
+                    give_up(inout port, sink b);
                     false
                 },
             },
@@ -313,7 +325,7 @@ test {
                     match commit(inout port, sink l) {
                         Result::Ok(_) => {},
                         Result::Err(b) => {
-                            abandon(inout port, sink b);
+                            give_up(inout port, sink b);
                             ok = false;
                         },
                     }
@@ -352,6 +364,76 @@ test {
             return v => v,
             raise(_, _) => false,
         }
+    }
+
+    // Two ports that share an id but not a shape: a lease of one is refused by the other.
+    fn case_ports_sharing_an_id_still_refuse_each_others_leases() -> bool {
+        let mut mono = match port_new(9, 1, 4, 1) {
+            Result::Ok(p) => p,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let mut stereo = match port_new(9, 2, 4, 1) {
+            Result::Ok(p) => p,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let l = match lease(inout mono) {
+            Option::Some(l) => l,
+            Option::None => {
+                return false;
+            },
+        };
+        let back = match emergency_silence_and_commit(inout stereo, sink l) {
+            Result::Err(b) => b,
+            Result::Ok(_) => {
+                return false;
+            },
+        };
+        let taken = match emergency_silence_and_commit(inout mono, sink back) {
+            Result::Ok(_) => true,
+            Result::Err(b) => {
+                give_up(inout mono, sink b);
+                false
+            },
+        };
+        taken && audit(in stereo).silenced == 0 && audit(in mono).silenced == 1
+    }
+
+    fn test_abandoning_a_foreign_lease_counts_nothing() -> bool {
+        let mut mono = match port_new(9, 1, 4, 1) {
+            Result::Ok(p) => p,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let mut stereo = match port_new(9, 2, 4, 1) {
+            Result::Ok(p) => p,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let l = match lease(inout mono) {
+            Option::Some(l) => l,
+            Option::None => {
+                return false;
+            },
+        };
+        let back = match abandon(inout stereo, sink l) {
+            Result::Err(b) => b,
+            Result::Ok(_) => {
+                return false;
+            },
+        };
+        let untouched = audit(in stereo).leaked == 0;
+        let home = give_up(inout mono, sink back);
+        untouched && home && audit(in mono).leaked == 1 && audit(in stereo).leaked == 0
+    }
+
+    fn test_ports_sharing_an_id_still_refuse_each_others_leases() -> bool {
+        case_ports_sharing_an_id_still_refuse_each_others_leases()
     }
 
     fn test_emergency_silence_zeroes_the_rest_and_drops_are_counted() -> bool {

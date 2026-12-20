@@ -5,10 +5,34 @@
 #![allow(clippy::needless_range_loop)]
 
 use vesper_kinetic::diff::{
-    DiffConstraint, DiffContacts, DiffError, DiffOptions, DiffOrder, DiffParticle, DiffScene,
-    gradients_with, simulate_with,
+    ContactGradients, DiffConstraint, DiffContacts, DiffError, DiffOptions, DiffOrder,
+    DiffParticle, DiffScene, FinalState, gradients_with as port_gradients_with,
+    simulate_with as port_simulate_with,
 };
 use vesper_kinetic::{Body, DistanceConstraint, SphereCollider, World, WorldConfig};
+
+mod replay_support;
+
+/// The first `simulate_with` and `gradients_with` answer of every test, as
+/// the Rust model returned them.
+const RECORDED: &str = include_str!("data/diff_contacts.golden");
+
+fn simulate_with(scene: &DiffScene, opts: &DiffOptions) -> Result<FinalState, DiffError> {
+    let got = port_simulate_with(scene, opts);
+    replay_support::replay(RECORDED, "simulate", &format!("{got:?}"));
+    got
+}
+
+fn gradients_with(
+    scene: &DiffScene,
+    opts: &DiffOptions,
+    seed_pos: &[[f64; 3]],
+    seed_vel: &[[f64; 3]],
+) -> Result<ContactGradients, DiffError> {
+    let got = port_gradients_with(scene, opts, seed_pos, seed_vel);
+    replay_support::replay(RECORDED, "gradients", &format!("{got:?}"));
+    got
+}
 
 const RADIUS: f64 = 0.25;
 

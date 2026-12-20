@@ -4,6 +4,36 @@
 
 use @vesper-std/unicode::utf8::{byte_len, code_point, decode_at};
 
+const PAGE_USER_RDPMC: u64 = 4;
+const PAGE_ARM_CYCLE_INDEX: u32 = 32;
+const PAGE_COUNTER_BITS: u16 = 64;
+const PAGE_NOT_PERMITTED: u32 = 1;
+const PAGE_NOT_SCHEDULED: u32 = 2;
+const PAGE_INVALID: u32 = 3;
+
+// Validate before issuing a hardware instruction. Linux indexes counters from one.
+pub fn pmu_page_status(caps: u64, index: u32, width: u16, arm: bool) -> u32 {
+    if (caps & PAGE_USER_RDPMC) == 0 {
+        PAGE_NOT_PERMITTED
+    } else if index == 0 {
+        PAGE_NOT_SCHEDULED
+    } else if (arm && index > PAGE_ARM_CYCLE_INDEX) || width == 0 || width > PAGE_COUNTER_BITS {
+        PAGE_INVALID
+    } else {
+        0
+    }
+}
+
+// The kernel adds the signed counter to a wrapping two's-complement offset.
+pub fn pmu_page_count(offset: u64, raw: u64, width: u16) -> u64 {
+    if width == 0 || width > PAGE_COUNTER_BITS {
+        return 0;
+    }
+    let shift = wrapping_u32(widen_u64(PAGE_COUNTER_BITS) -% widen_u64(width));
+    let shifted = wrapping_shl_u64(raw, shift);
+    offset +% wrapping_u64(wrapping_shr_i64(wrapping_i64(shifted), shift))
+}
+
 const PERF_TYPE_HARDWARE: u32 = 0;
 const PERF_TYPE_HW_CACHE: u32 = 3;
 const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
@@ -448,6 +478,55 @@ pub fn pmu_end_status(state: WindowState, token: WindowToken, owner: u64) -> u32
     WINDOW_OK
 }
 
+// Consume a matching token before the host attempts its second hardware read.
+// A failed read must not leave a live window or permit a retry with this token.
+pub fn pmu_take_window(inout state: WindowState, token: WindowToken, owner: u64) -> u32 {
+    let status = pmu_end_status(state, token, owner);
+    if status == WINDOW_OK {
+        state.active = false;
+    }
+    status
+}
+
+// Plan a perf window before any kernel reads. The host commits the returned
+// generation only after acquisition. A poisoned fixed group stays unavailable.
+pub fn pmu_group_begin(state: WindowState, owner: u64, poisoned: bool) -> WindowToken {
+    let mut pending = state;
+    if poisoned {
+        pending.active = true;
+    }
+    pmu_before(inout pending, owner, 0, true, 0, 0)
+}
+
+// Fixed snapshots bind the original process/thread. Extended snapshots bind
+// the number of groups, including any groups that failed their first read.
+pub fn pmu_group_end_status(
+    state: WindowState,
+    owner: u64,
+    token_origin: u64,
+    token_owner: u64,
+    token_generation: u64,
+    groups: u64,
+    samples: u64,
+) -> u32 {
+    let token = WindowToken {
+        status: WINDOW_OK,
+        origin: token_origin,
+        generation: token_generation,
+        cycles: 0,
+        instructions: 0,
+        start: 0,
+    };
+    let status = pmu_end_status(state, token, owner);
+    if status != WINDOW_OK {
+        return status;
+    }
+    if token_owner != state.owner || groups != samples {
+        return STALE_TOKEN;
+    }
+    WINDOW_OK
+}
+
 pub fn pmu_after(
     inout state: WindowState,
     token: WindowToken,
@@ -458,12 +537,10 @@ pub fn pmu_after(
     cycles: u64,
     instructions: u64,
 ) -> WindowDelta {
-    let status = pmu_end_status(state, token, owner);
+    let status = pmu_take_window(inout state, token, owner);
     if status != WINDOW_OK {
         return rejected(status);
     }
-    // A matching token is consumed even when the second read fails.
-    state.active = false;
     if !readable {
         return rejected(READ_FAILED);
     }
@@ -476,6 +553,30 @@ pub fn pmu_after(
         0
     };
     pmu_checked_delta(token.cycles, token.instructions, cycles, instructions, elapsed)
+}
+
+// Fixed perf groups use interval scheduling, even when cumulative enabled
+// and running times differ. Counter regression takes priority over scheduling.
+pub fn pmu_pair_delta(
+    start_cycles: u64,
+    start_instructions: u64,
+    start_enabled: u64,
+    start_running: u64,
+    cycles: u64,
+    instructions: u64,
+    enabled: u64,
+    running: u64,
+) -> WindowDelta {
+    if enabled < start_enabled || running < start_running {
+        return rejected(REGRESSION);
+    }
+    let interval = enabled -% start_enabled;
+    let elapsed = if interval == running -% start_running {
+        interval
+    } else {
+        0
+    };
+    pmu_checked_delta(start_cycles, start_instructions, cycles, instructions, elapsed)
 }
 
 // Mirrors the two hardware providers' shared delta policy. Regression

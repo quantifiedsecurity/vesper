@@ -1,0 +1,784 @@
+// A Raft server's durable state on a directory of files (design §25.3): the
+// Vesper twin of `DurableLog<FsDisk>` in crates/vesper-chorus/src/durable.rs.
+//
+// Files in the directory:
+//
+// * `meta`: term and vote, replaced atomically (write `meta.tmp`, sync,
+//   rename, sync the directory).
+// * `snapshot`: the snapshot point (index and term) and its image, replaced
+//   atomically the same way.
+// * `log`: a header with the base index followed by one record per entry,
+//   each with its own length, CRC-32C and index. New entries are appended;
+//   a conflicting suffix is removed by truncating the file at the first
+//   removed record; compaction and snapshot installation write a new file
+//   and rename it over the old one.
+//
+// `open` reads the three files, drops a torn tail of the log, keeps the log
+// suffix only if it agrees with the snapshot at the snapshot point and
+// rewrites a clean log if anything was dropped. Anything else that does not
+// parse is a typed `StorageError`.
+use self::disk::{
+    Disk,
+    append_file,
+    new_disk,
+    read_file,
+    remove_file,
+    rename_file,
+    sync_dir,
+    sync_file,
+    truncate_file,
+};
+use self::error::{StorageError, corrupt, corrupt_text, invalid, push_number};
+
+const META: Str = "meta";
+const SNAPSHOT: Str = "snapshot";
+const LOG: Str = "log";
+const META_TMP: Str = "meta.tmp";
+const SNAPSHOT_TMP: Str = "snapshot.tmp";
+const LOG_TMP: Str = "log.tmp";
+const MAGIC_LEN: u64 = 4;
+const MAGIC_META: Str = "VRM1";
+const MAGIC_SNAP: Str = "VRS1";
+const MAGIC_LOG: Str = "VRL1";
+const U64_LEN: u64 = 8;
+const CRC_LEN: u64 = 4;
+const META_TERM_AT: u64 = 4;
+const META_VOTE_AT: u64 = 12;
+const META_CRC_AT: u64 = 20;
+const META_LEN: u64 = 24;
+// The meta vote of a server that has not voted this term.
+const NO_VOTE: u64 = 18446744073709551615;
+const SNAP_INDEX_AT: u64 = 4;
+const SNAP_TERM_AT: u64 = 12;
+const SNAP_IMAGE_AT: u64 = 20;
+const SNAP_ENTRY_LEN: u64 = 16;
+const SNAP_ENTRY_CMD_AT: u64 = 8;
+const SNAP_MIN_LEN: u64 = 24;
+const LOG_HEADER_LEN: u64 = 16;
+const LOG_BASE_AT: u64 = 4;
+const LOG_CRC_AT: u64 = 12;
+const RECORD_HEAD: u64 = 8;
+const RECORD_CRC_AT: u64 = 4;
+const ENTRY_PAYLOAD: u64 = 24;
+const PAYLOAD_TERM_AT: u64 = 8;
+const PAYLOAD_CMD_AT: u64 = 16;
+const RECORD_LEN: u64 = 32;
+// Largest snapshot image accepted on recovery, in entries.
+pub const MAX_SNAPSHOT_ENTRIES: u64 = 16777216;
+const CRC32C_POLY: u64 = 2197175160;
+const CRC_MASK: u64 = 4294967295;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const BITS_PER_BYTE: u64 = 8;
+const U32_MAX: u64 = 4294967295;
+
+pub copy struct Entry {
+    pub term: u64,
+    pub cmd: u64,
+}
+
+// The persistent state of one Raft server.
+pub affine struct PersistentState {
+    pub term: u64,
+    pub voted_for: Option[u32],
+    // Entries `1..=snapshot_index` are in the snapshot.
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
+    // The snapshot image: the compacted prefix itself.
+    pub snapshot_image: ChunkSeq[Entry],
+    // Entries `snapshot_index + 1 ..`.
+    pub log: ChunkSeq[Entry],
+}
+
+// What `open` found.
+pub copy struct Recovery {
+    pub fresh: bool,
+    pub records: u64,
+    pub torn_bytes: u64,
+    pub covered_entries: u64,
+    pub conflicting_entries: u64,
+    pub rewrote_log: bool,
+}
+
+pub copy struct DurableStats {
+    pub appended: u64,
+    pub truncations: u64,
+    pub truncated_entries: u64,
+    pub snapshots: u64,
+    pub log_rewrites: u64,
+    pub meta_writes: u64,
+    pub syncs: u64,
+}
+
+pub affine struct DurableLog {
+    pub disk: Disk,
+    pub persisted: PersistentState,
+    // Byte offset in `log` of each entry of `state.log`.
+    pub offsets: ChunkSeq[u64],
+    // Length of the `log` file.
+    pub log_len: u64,
+    // Appends or truncations not yet synced.
+    pub dirty: bool,
+    pub stats: DurableStats,
+}
+
+pub affine struct Opened {
+    pub log: DurableLog,
+    pub recovery: Recovery,
+}
+
+// ---------------------------------------------------------------- bytes
+
+fn no_stats() -> DurableStats {
+    DurableStats {
+        appended: 0,
+        truncations: 0,
+        truncated_entries: 0,
+        snapshots: 0,
+        log_rewrites: 0,
+        meta_writes: 0,
+        syncs: 0,
+    }
+}
+
+fn no_recovery() -> Recovery {
+    Recovery {
+        fresh: false,
+        records: 0,
+        torn_bytes: 0,
+        covered_entries: 0,
+        conflicting_entries: 0,
+        rewrote_log: false,
+    }
+}
+
+fn push_be64(inout buf: ChunkSeq[u8], value: u64) {
+    for i in 0..U64_LEN {
+        let shift = (U64_LEN -% 1 -% i) *% BYTE_BITS;
+        buf.push(wrapping_u8(wrapping_shr_u64(value, shift) & BYTE_MASK));
+    }
+}
+
+fn push_be32(inout buf: ChunkSeq[u8], value: u32) {
+    let wide = widen_u64(value);
+    for i in 0..CRC_LEN {
+        let shift = (CRC_LEN -% 1 -% i) *% BYTE_BITS;
+        buf.push(wrapping_u8(wrapping_shr_u64(wide, shift) & BYTE_MASK));
+    }
+}
+
+// The big-endian `u64` at `at`; the caller checked the bounds.
+fn be64(in b: Slice[u8], at: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..U64_LEN {
+        value = wrapping_shl_u64(value, BYTE_BITS) | widen_u64(b.try_get(at +% i).unwrap_or(0));
+    }
+    value
+}
+
+fn be32(in b: Slice[u8], at: u64) -> u32 {
+    let mut value: u64 = 0;
+    for i in 0..CRC_LEN {
+        value = wrapping_shl_u64(value, BYTE_BITS) | widen_u64(b.try_get(at +% i).unwrap_or(0));
+    }
+    wrapping_u32(value)
+}
+
+fn has_magic(in b: Slice[u8], in magic: Str) -> bool {
+    if b.len() < MAGIC_LEN {
+        return false;
+    }
+    let want = magic.as_bytes();
+    for i in 0..MAGIC_LEN {
+        if b.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// CRC-32C (Castagnoli) of `b`: an integrity check against torn writes.
+pub fn crc32c(in b: Slice[u8]) -> u32 {
+    let mut c = CRC_MASK;
+    for x in b {
+        c = c ^ widen_u64(x);
+        for _bit in 0..BITS_PER_BYTE {
+            if (c & 1) != 0 {
+                c = CRC32C_POLY ^ wrapping_shr_u64(c, 1);
+            } else {
+                c = wrapping_shr_u64(c, 1);
+            }
+        }
+    }
+    wrapping_u32(c ^ CRC_MASK)
+}
+
+// ---------------------------------------------------------------- files
+
+fn encode_meta(term: u64, vote: Option[u32]) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    b.extend(in MAGIC_META.as_bytes());
+    push_be64(inout b, term);
+    match vote {
+        Option::Some(v) => push_be64(inout b, widen_u64(v)),
+        Option::None => push_be64(inout b, NO_VOTE),
+    }
+    let c = crc32c(in b.as_slice());
+    push_be32(inout b, c);
+    b
+}
+
+// Checks the meta file; its term and vote are read with `meta_term` and
+// `meta_vote`.
+fn check_meta(in b: Slice[u8]) -> Result[bool, StorageError] {
+    if b.len() != META_LEN || !has_magic(in b, in MAGIC_META) {
+        return Result::Err(corrupt_text(in META, in "bad length or magic"));
+    }
+    if crc32c(in b[0..META_CRC_AT]) != be32(in b, META_CRC_AT) {
+        return Result::Err(corrupt_text(in META, in "checksum mismatch"));
+    }
+    if be64(in b, META_VOTE_AT) != NO_VOTE && be64(in b, META_VOTE_AT) > U32_MAX {
+        return Result::Err(corrupt_text(in META, in "vote out of range"));
+    }
+    Result::Ok(true)
+}
+
+fn meta_vote(in b: Slice[u8]) -> Option[u32] {
+    let raw = be64(in b, META_VOTE_AT);
+    if raw == NO_VOTE {
+        return Option::None;
+    }
+    Option::Some(wrapping_u32(raw))
+}
+
+fn encode_snapshot(index: u64, term: u64, in image: Slice[Entry]) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    b.extend(in MAGIC_SNAP.as_bytes());
+    push_be64(inout b, index);
+    push_be64(inout b, term);
+    for e in image {
+        push_be64(inout b, e.term);
+        push_be64(inout b, e.cmd);
+    }
+    let c = crc32c(in b.as_slice());
+    push_be32(inout b, c);
+    b
+}
+
+pub affine struct Snapshot {
+    pub index: u64,
+    pub term: u64,
+    pub image: ChunkSeq[Entry],
+}
+
+fn last_term(in image: Slice[Entry]) -> u64 {
+    if image.len() == 0 {
+        return 0;
+    }
+    match image.try_get(image.len() -% 1) {
+        Option::Some(e) => e.term,
+        Option::None => 0,
+    }
+}
+
+fn decode_snapshot(in b: Slice[u8]) -> Result[Snapshot, StorageError] {
+    if b.len() < SNAP_MIN_LEN
+        || !has_magic(in b, in MAGIC_SNAP)
+        || (b.len() -% SNAP_MIN_LEN) % SNAP_ENTRY_LEN != 0
+    {
+        return Result::Err(corrupt_text(in SNAPSHOT, in "bad length or magic"));
+    }
+    let body = b.len() -% CRC_LEN;
+    if crc32c(in b[0..body]) != be32(in b, body) {
+        return Result::Err(corrupt_text(in SNAPSHOT, in "checksum mismatch"));
+    }
+    let index = be64(in b, SNAP_INDEX_AT);
+    let term = be64(in b, SNAP_TERM_AT);
+    let n = (body -% SNAP_IMAGE_AT) / SNAP_ENTRY_LEN;
+    if n != index || n > MAX_SNAPSHOT_ENTRIES {
+        return Result::Err(corrupt_text(in SNAPSHOT, in "image length differs from its index"));
+    }
+    let mut image = ChunkSeq::new[Entry]();
+    for i in 0..n {
+        let at = SNAP_IMAGE_AT +% SNAP_ENTRY_LEN *% i;
+        image.push(Entry { term: be64(in b, at), cmd: be64(in b, at +% SNAP_ENTRY_CMD_AT) });
+    }
+    if last_term(in image.as_slice()) != term {
+        return Result::Err(corrupt_text(
+            in SNAPSHOT,
+            in "term differs from the image's last entry",
+        ));
+    }
+    Result::Ok(Snapshot { index, term, image })
+}
+
+fn log_header(base: u64) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    b.extend(in MAGIC_LOG.as_bytes());
+    push_be64(inout b, base);
+    let c = crc32c(in b.as_slice());
+    push_be32(inout b, c);
+    b
+}
+
+fn encode_record(index: u64, e: Entry, inout out_buf: ChunkSeq[u8]) {
+    let mut payload = ChunkSeq::new[u8]();
+    push_be64(inout payload, index);
+    push_be64(inout payload, e.term);
+    push_be64(inout payload, e.cmd);
+    push_be32(inout out_buf, wrapping_u32(ENTRY_PAYLOAD));
+    push_be32(inout out_buf, crc32c(in payload.as_slice()));
+    out_buf.extend(in payload.as_slice());
+}
+
+// The offset of the payload of a well-formed record at `at`, if there is one.
+fn record_at(in b: Slice[u8], at: u64) -> Option[u64] {
+    if at +% RECORD_HEAD > b.len() {
+        return Option::None;
+    }
+    if widen_u64(be32(in b, at)) != ENTRY_PAYLOAD {
+        return Option::None;
+    }
+    let start = at +% RECORD_HEAD;
+    if start +% ENTRY_PAYLOAD > b.len() {
+        return Option::None;
+    }
+    if crc32c(in b[start..start +% ENTRY_PAYLOAD]) != be32(in b, at +% RECORD_CRC_AT) {
+        return Option::None;
+    }
+    Option::Some(start)
+}
+
+pub copy struct Record {
+    pub index: u64,
+    pub entry: Entry,
+    pub offset: u64,
+}
+
+// The parsed log file: base, the records and the length of the valid prefix.
+// A header torn while the file was being created is `short_header`: an empty
+// log.
+pub affine struct ParsedLog {
+    pub short_header: bool,
+    pub base: u64,
+    pub records: ChunkSeq[Record],
+    pub valid: u64,
+}
+
+fn parse_log(in b: Slice[u8]) -> Result[ParsedLog, StorageError] {
+    if b.len() < LOG_HEADER_LEN {
+        return Result::Ok(ParsedLog {
+            short_header: true,
+            base: 0,
+            records: ChunkSeq::new[Record](),
+            valid: 0,
+        });
+    }
+    if !has_magic(in b, in MAGIC_LOG) || crc32c(in b[0..LOG_CRC_AT]) != be32(in b, LOG_CRC_AT) {
+        return Result::Err(corrupt_text(in LOG, in "bad header"));
+    }
+    let base = be64(in b, LOG_BASE_AT);
+    let mut at = LOG_HEADER_LEN;
+    let mut records = ChunkSeq::new[Record]();
+    loop {
+        let expect = base +% records.len() +% 1;
+        match record_at(in b, at) {
+            Option::None => {
+                // A torn tail ends the log. Media damage in the middle does
+                // not: a well-formed record for a later index anywhere after
+                // the bad one means synced data would be lost, so it is an
+                // error.
+                let mut next = at +% RECORD_LEN;
+                while next +% RECORD_LEN <= b.len() {
+                    match record_at(in b, next) {
+                        Option::Some(p) => {
+                            if be64(in b, p) > expect {
+                                let mut reason = ChunkSeq::new[u8]();
+                                reason.extend(in "damaged record for index ".as_bytes());
+                                push_number(inout reason, expect);
+                                return Result::Err(corrupt(in LOG, in reason.as_slice()));
+                            }
+                        },
+                        Option::None => {},
+                    }
+                    next = next +% RECORD_LEN;
+                }
+                break;
+            },
+            Option::Some(p) => {
+                let index = be64(in b, p);
+                if index != expect {
+                    let mut reason = ChunkSeq::new[u8]();
+                    reason.extend(in "record index ".as_bytes());
+                    push_number(inout reason, index);
+                    reason.extend(in ", expected ".as_bytes());
+                    push_number(inout reason, expect);
+                    return Result::Err(corrupt(in LOG, in reason.as_slice()));
+                }
+                records.push(Record {
+                    index,
+                    entry: Entry {
+                        term: be64(in b, p +% PAYLOAD_TERM_AT),
+                        cmd: be64(in b, p +% PAYLOAD_CMD_AT),
+                    },
+                    offset: at,
+                });
+                at = at +% RECORD_HEAD +% ENTRY_PAYLOAD;
+            },
+        }
+    }
+    Result::Ok(ParsedLog { short_header: false, base, records, valid: at })
+}
+
+// ---------------------------------------------------------------- the log
+
+fn has_vote(vote: Option[u32]) -> bool {
+    match vote {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn same_vote(a: Option[u32], b: Option[u32]) -> bool {
+    match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => x == y,
+            Option::None => false,
+        },
+        Option::None => match b {
+            Option::Some(_) => false,
+            Option::None => true,
+        },
+    }
+}
+
+// Recovers the state in the directory `dir` (an empty directory is a fresh
+// server).
+pub fn open(in dir: Slice[u8]) -> Result[Opened, StorageError] eff [Ffi[DurableOs]] {
+    let disk = new_disk(in dir)?;
+    let mut rec = no_recovery();
+    // Leftovers of an interrupted atomic replacement.
+    remove_file(in disk, in META_TMP)?;
+    remove_file(in disk, in SNAPSHOT_TMP)?;
+    remove_file(in disk, in LOG_TMP)?;
+    let meta_bytes = read_file(in disk, in META)?;
+    let snap_bytes = read_file(in disk, in SNAPSHOT)?;
+    let log_bytes = read_file(in disk, in LOG)?;
+    rec.fresh = !is_some(in meta_bytes) && !is_some(in snap_bytes) && !is_some(in log_bytes);
+    let mut term: u64 = 0;
+    let mut voted_for: Option[u32] = Option::None;
+    match meta_bytes {
+        Option::Some(b) => {
+            check_meta(in b.as_slice())?;
+            term = be64(in b.as_slice(), META_TERM_AT);
+            voted_for = meta_vote(in b.as_slice());
+        },
+        Option::None => {},
+    }
+    let mut snapshot_index: u64 = 0;
+    let mut snapshot_term: u64 = 0;
+    let mut snapshot_image = ChunkSeq::new[Entry]();
+    match snap_bytes {
+        Option::Some(b) => {
+            let snap = decode_snapshot(in b.as_slice())?;
+            snapshot_index = snap.index;
+            snapshot_term = snap.term;
+            snapshot_image = snap.image;
+        },
+        Option::None => {},
+    }
+    let mut entries = ChunkSeq::new[Entry]();
+    let mut rewrite = !is_some(in log_bytes);
+    let mut offsets = ChunkSeq::new[u64]();
+    let mut log_len: u64 = 0;
+    match log_bytes {
+        Option::None => {},
+        Option::Some(b) => {
+            let parsed = parse_log(in b.as_slice())?;
+            if parsed.short_header {
+                // A log whose header never reached the disk holds nothing.
+                rewrite = true;
+            } else {
+                rec.records = parsed.records.len();
+                rec.torn_bytes = b.len() -% parsed.valid;
+                if parsed.base > snapshot_index {
+                    return Result::Err(corrupt_text(
+                        in LOG,
+                        in "log starts after the snapshot point",
+                    ));
+                }
+                // The suffix is kept only if the log agrees with the snapshot
+                // at its point (or the snapshot is empty).
+                let mut at_point = false;
+                for r in parsed.records.as_slice() {
+                    if r.index == snapshot_index && r.entry.term == snapshot_term {
+                        at_point = true;
+                    }
+                }
+                let agrees = snapshot_index == parsed.base || at_point;
+                for r in parsed.records.as_slice() {
+                    if r.index <= snapshot_index {
+                        rec.covered_entries = rec.covered_entries +% 1;
+                    } else if agrees {
+                        entries.push(r.entry);
+                        offsets.push(r.offset);
+                    } else {
+                        rec.conflicting_entries = rec.conflicting_entries +% 1;
+                    }
+                }
+                log_len = parsed.valid;
+                if parsed.base != snapshot_index || !agrees || rec.torn_bytes > 0 {
+                    rewrite = true;
+                }
+            }
+        },
+    }
+    let persisted = PersistentState {
+        term,
+        voted_for,
+        snapshot_index,
+        snapshot_term,
+        snapshot_image,
+        log: entries,
+    };
+    let mut log = DurableLog { disk, persisted, offsets, log_len, dirty: false, stats: no_stats() };
+    if rewrite && !rec.fresh {
+        rewrite_log(inout log)?;
+        rec.rewrote_log = true;
+    } else if rec.fresh {
+        rewrite_log(inout log)?;
+    }
+    Result::Ok(Opened { log, recovery: rec })
+}
+
+fn is_some(in value: Option[ChunkSeq[u8]]) -> bool {
+    match value {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fn last_index(in log: DurableLog) -> u64 {
+    log.persisted.snapshot_index +% log.persisted.log.len()
+}
+
+// Whether appends or truncations await `sync`.
+pub fn dirty(in log: DurableLog) -> bool {
+    log.dirty
+}
+
+// Atomically replaces the file `name` with `bytes` through `tmp`.
+fn replace(
+    in disk: Disk,
+    in name: Str,
+    in tmp: Str,
+    in bytes: Slice[u8],
+) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+    remove_file(in disk, in tmp)?;
+    append_file(in disk, in tmp, in bytes)?;
+    sync_file(in disk, in tmp)?;
+    rename_file(in disk, in tmp, in name)?;
+    sync_dir(in disk)?;
+    Result::Ok(true)
+}
+
+// Writes a fresh log file holding `state.log` after the snapshot point.
+fn rewrite_log(inout log: DurableLog) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+    let mut b = log_header(log.persisted.snapshot_index);
+    let mut offsets = ChunkSeq::new[u64]();
+    let mut k: u64 = 0;
+    for e in log.persisted.log.as_slice() {
+        offsets.push(b.len());
+        encode_record(log.persisted.snapshot_index +% k +% 1, e, inout b);
+        k = k +% 1;
+    }
+    replace(in log.disk, in LOG, in LOG_TMP, in b.as_slice())?;
+    log.offsets = offsets;
+    log.log_len = b.len();
+    log.dirty = false;
+    log.stats.log_rewrites = log.stats.log_rewrites +% 1;
+    Result::Ok(true)
+}
+
+// Durably records the current term and vote (synced on return).
+pub fn set_term_vote(
+    inout log: DurableLog,
+    term: u64,
+    voted_for: Option[u32],
+) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+    if term < log.persisted.term {
+        return Result::Err(invalid(in "the term never decreases"));
+    }
+    if term == log.persisted.term
+        && has_vote(log.persisted.voted_for)
+        && !same_vote(voted_for, log.persisted.voted_for)
+    {
+        return Result::Err(invalid(in "one vote per term"));
+    }
+    if term == log.persisted.term && same_vote(voted_for, log.persisted.voted_for) {
+        return Result::Ok(true);
+    }
+    let bytes = encode_meta(term, voted_for);
+    replace(in log.disk, in META, in META_TMP, in bytes.as_slice())?;
+    log.persisted.term = term;
+    log.persisted.voted_for = voted_for;
+    log.stats.meta_writes = log.stats.meta_writes +% 1;
+    Result::Ok(true)
+}
+
+// Appends entries after the last one (durable after `sync`).
+pub fn append(inout log: DurableLog, in entries: Slice[Entry]) -> Result[bool, StorageError]
+    eff [Ffi[DurableOs]] {
+    if entries.len() == 0 {
+        return Result::Ok(true);
+    }
+    let mut b = ChunkSeq::new[u8]();
+    let mut index = last_index(in log);
+    let mut added = ChunkSeq::new[u64]();
+    for e in entries {
+        index = index +% 1;
+        added.push(log.log_len +% b.len());
+        encode_record(index, e, inout b);
+    }
+    append_file(in log.disk, in LOG, in b.as_slice())?;
+    log.offsets.extend(in added.as_slice());
+    log.log_len = log.log_len +% b.len();
+    log.persisted.log.extend(in entries);
+    log.dirty = true;
+    log.stats.appended = log.stats.appended +% entries.len();
+    Result::Ok(true)
+}
+
+// Removes every entry after `index` (durable after `sync`). Entries in the
+// snapshot cannot be removed.
+pub fn truncate_after(inout log: DurableLog, index: u64) -> Result[bool, StorageError]
+    eff [Ffi[DurableOs]] {
+    if index < log.persisted.snapshot_index {
+        return Result::Err(invalid(in "cannot truncate inside the snapshot"));
+    }
+    if index >= last_index(in log) {
+        return Result::Ok(true);
+    }
+    let keep = index -% log.persisted.snapshot_index;
+    let at = log.offsets.try_get(keep).unwrap_or(0);
+    truncate_file(in log.disk, in LOG, at)?;
+    log.stats.truncations = log.stats.truncations +% 1;
+    log.stats.truncated_entries = log.stats.truncated_entries +% (log.persisted.log.len() -% keep);
+    log.persisted.log.truncate(keep);
+    log.offsets.truncate(keep);
+    log.log_len = at;
+    log.dirty = true;
+    Result::Ok(true)
+}
+
+// Makes appends and truncations durable.
+pub fn sync(inout log: DurableLog) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+    if log.dirty {
+        sync_file(in log.disk, in LOG)?;
+        log.dirty = false;
+        log.stats.syncs = log.stats.syncs +% 1;
+    }
+    Result::Ok(true)
+}
+
+// Moves the snapshot point to `index` and keeps `entries` as the entries after
+// it, writing the snapshot first and then a new log (both synced on return).
+// `image` is the whole prefix `1..=index`.
+pub fn install(
+    inout log: DurableLog,
+    index: u64,
+    term: u64,
+    in image: Slice[Entry],
+    in entries: Slice[Entry],
+) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+    if index > MAX_SNAPSHOT_ENTRIES {
+        // Recovery rejects larger images; never write one it cannot read.
+        return Result::Err(invalid(in "snapshot image exceeds MAX_SNAPSHOT_ENTRIES"));
+    }
+    if image.len() != index || last_term(in image) != term {
+        return Result::Err(invalid(in "the image must end at the snapshot point"));
+    }
+    if index < log.persisted.snapshot_index {
+        return Result::Err(invalid(in "the snapshot point never moves back"));
+    }
+    if log.dirty {
+        sync(inout log)?;
+    }
+    let bytes = encode_snapshot(index, term, in image);
+    replace(in log.disk, in SNAPSHOT, in SNAPSHOT_TMP, in bytes.as_slice())?;
+    log.persisted.snapshot_index = index;
+    log.persisted.snapshot_term = term;
+    let mut copied = ChunkSeq::new[Entry]();
+    copied.extend(in image);
+    log.persisted.snapshot_image = copied;
+    let mut suffix = ChunkSeq::new[Entry]();
+    suffix.extend(in entries);
+    log.persisted.log = suffix;
+    rewrite_log(inout log)?;
+    log.stats.snapshots = log.stats.snapshots +% 1;
+    Result::Ok(true)
+}
+
+fn same_entries(in a: Slice[Entry], in b: Slice[Entry]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let x = a.try_get(i).unwrap_or(Entry { term: 0, cmd: 0 });
+        let y = b.try_get(i).unwrap_or(Entry { term: 1, cmd: 1 });
+        if x.term != y.term || x.cmd != y.cmd {
+            return false;
+        }
+    }
+    true
+}
+
+// Brings the disk to `target` with the fewest writes (meta, snapshot,
+// truncation, appends) and syncs.
+pub fn persist(inout log: DurableLog, in target: PersistentState) -> Result[bool, StorageError]
+    eff [Ffi[DurableOs]] {
+    persist_unsynced(inout log, in target)?;
+    sync(inout log)
+}
+
+// As `persist` without the final log sync: appends and truncations may be
+// lost by a crash (meta and snapshot replacements are synced as they happen).
+pub fn persist_unsynced(
+    inout log: DurableLog,
+    in target: PersistentState,
+) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+    if target.term != log.persisted.term || !same_vote(target.voted_for, log.persisted.voted_for) {
+        set_term_vote(inout log, target.term, target.voted_for)?;
+    }
+    if target.snapshot_index != log.persisted.snapshot_index {
+        return install(
+            inout log,
+            target.snapshot_index,
+            target.snapshot_term,
+            in target.snapshot_image.as_slice(),
+            in target.log.as_slice(),
+        );
+    }
+    if target.snapshot_term != log.persisted.snapshot_term
+        || !same_entries(
+            in target.snapshot_image.as_slice(),
+            in log.persisted.snapshot_image.as_slice(),
+        )
+    {
+        return Result::Err(invalid(in "the snapshot changed at the same point"));
+    }
+    let mut common: u64 = 0;
+    let have = log.persisted.log.len();
+    while common < have && common < target.log.len() {
+        let a = log.persisted.log.try_get(common).unwrap_or(Entry { term: 0, cmd: 0 });
+        let b = target.log.try_get(common).unwrap_or(Entry { term: 1, cmd: 1 });
+        if a.term != b.term || a.cmd != b.cmd {
+            break;
+        }
+        common = common +% 1;
+    }
+    if common < have {
+        truncate_after(inout log, log.persisted.snapshot_index +% common)?;
+    }
+    append(inout log, in target.log[common..target.log.len()])
+}

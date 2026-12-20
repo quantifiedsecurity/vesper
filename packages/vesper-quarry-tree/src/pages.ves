@@ -1,0 +1,463 @@
+// Page headers, PAX leaf layouts and the internal-node parts, over the
+// primitives of `leaf.ves` and `internal.ves` (`store/pages.rs`: `layout_of`,
+// `leaf_decode`, `leaf_build`, `leaf_insert`, `leaf_remove`, `leaf_search`,
+// `internal_parts`).
+use self::page_format::{
+    COL_TRIPLE,
+    HDR_CAPACITY,
+    HDR_COUNT,
+    HDR_FREE_OFFSET,
+    HDR_KIND,
+    HDR_LEVEL,
+    HDR_SIBLING,
+    KEY_WORDS,
+    KIND_LEAF,
+    LAYOUT_COLS,
+    LAYOUT_COL_PAIR,
+    LAYOUT_DIR,
+    LAYOUT_END,
+    LAYOUT_KEYS,
+    LAYOUT_TOMB,
+    LAYOUT_USED,
+    LEAF_LEVEL,
+    LEAF_MAX_COLS,
+};
+use self::{Fault, Key, PAGE_SIZE, TreeError};
+use self::entries::{
+    Entries,
+    entries_new,
+    stride,
+    var_bytes_of,
+    word,
+};
+use self::internal::{
+    build as internal_build_page,
+    child as internal_child_at,
+    insert as internal_insert_at,
+    key as internal_key_at,
+    parts as internal_parts_of,
+    remove as internal_remove_at,
+    route as internal_route_of,
+    set_key as internal_set_key_at,
+};
+use self::leaf::{
+    COL_FIXED,
+    COL_FIRST,
+    COL_KIND,
+    COL_LENGTH,
+    COL_NULL,
+    COL_VAR,
+    COL_WORDS,
+    ENTRY_INV_TS,
+    ENTRY_ROWID,
+    ENTRY_TOMB,
+    HEAD_WORDS,
+    LEAF_CHECK_HEAP_OFFSET,
+    LEAF_CHECK_SIBLING,
+    LEAF_CHECK_DIRECTORY,
+    LEAF_CHECK_OCCUPANCY,
+    LEAF_CHECK_TOMBSTONE_FLAG,
+    LEAF_CHECK_NON_FINITE_FLOAT,
+    LEAF_CHECK_BOOLEAN,
+    LEAF_CHECK_VALUE_OUTSIDE_HEAP,
+    LEAF_CHECK_NOT_UTF8,
+    LEAF_CHECK_KEY_ORDER,
+    LEAF_CHECK_TOMBSTONE_VALUES,
+    LEAF_CHECK_HEAP_OVERLAP,
+    LEAF_CHECK_FREE_SLOT,
+    LEAF_BAD_NCOLS,
+    LEAF_BAD_TYPE,
+    build as leaf_build_page,
+    check as leaf_check_page,
+    entry_bytes as leaf_entry_bytes,
+    insert as leaf_insert_page,
+    layout as leaf_layout_of,
+    max_capacity as leaf_max_capacity,
+    read_entries as leaf_read_entries,
+    read_types as leaf_read_types,
+    remove as leaf_remove_page,
+    search as leaf_search_page,
+    width as leaf_width,
+};
+use self::steps::{get_u8, rd64};
+
+const MASK_WORDS: u64 = 256;
+const SEARCH_FOUND_BIT: u64 = 1;
+const VAR_WIDTH: u64 = 4;
+
+const LEAF_COLUMN_COUNT: Str = "leaf column count";
+const LEAF_COLUMN_TYPE: Str = "leaf column type";
+const LEAF_CAPACITY: Str = "leaf capacity";
+
+pub fn corrupt(what: Str) -> TreeError {
+    TreeError { fault: Fault::Corrupt, what }
+}
+
+fn rd16(in b: Slice[u8], at: u64) -> u64 {
+    match b.try_read_u16_le(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+pub fn kind(in b: Slice[u8]) -> u64 {
+    get_u8(in b, HDR_KIND)
+}
+
+pub fn level(in b: Slice[u8]) -> u64 {
+    get_u8(in b, HDR_LEVEL)
+}
+
+pub fn count(in b: Slice[u8]) -> u64 {
+    rd16(in b, HDR_COUNT)
+}
+
+pub fn sibling(in b: Slice[u8]) -> u64 {
+    match b.try_read_u32_le(HDR_SIBLING) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+pub fn set_sibling(inout b: Slice[u8], id: u64) {
+    let _ = b.try_write_u32_le(HDR_SIBLING, wrapping_u32(id));
+}
+
+// A zeroed page.
+pub fn new_page() -> ChunkSeq[u8] {
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE_SIZE, 0);
+    page
+}
+
+pub fn page_key(rowid: u64, inv_ts: u64) -> Key {
+    Key { rowid, inv_ts }
+}
+
+pub fn key_less(a: Key, b: Key) -> bool {
+    a.rowid < b.rowid || (a.rowid == b.rowid && a.inv_ts < b.inv_ts)
+}
+
+pub fn key_less_eq(a: Key, b: Key) -> bool {
+    !key_less(b, a)
+}
+
+// ---- PAX leaves ------------------------------------------------------------
+
+// A leaf's layout: the byte offsets of its areas for the physical capacity
+// `c`, its column type tags, and per column `(nulls, data, width)`.
+pub affine struct Layout {
+    pub c: u64,
+    pub dir: u64,
+    pub used: u64,
+    pub keys: u64,
+    pub tomb: u64,
+    pub end: u64,
+    pub tags: ChunkSeq[u8],
+    pub cols: ChunkSeq[u64],
+    // `(nulls, data)` of the variable-width columns.
+    pub var_cols: ChunkSeq[u64],
+}
+
+// The layout of a leaf with column tags `tags` and capacity `c`.
+pub fn layout_for(in tags: Slice[u8], c: u64) -> Layout {
+    let n = tags.len();
+    let mut words = ChunkSeq::new[u64]();
+    words.resize(LAYOUT_COLS +% (n *% LAYOUT_COL_PAIR), 0);
+    leaf_layout_of(in tags, c, inout words[0..words.len()]);
+    let mut lay = Layout {
+        c,
+        dir: word(words.as_slice(), LAYOUT_DIR),
+        used: word(words.as_slice(), LAYOUT_USED),
+        keys: word(words.as_slice(), LAYOUT_KEYS),
+        tomb: word(words.as_slice(), LAYOUT_TOMB),
+        end: word(words.as_slice(), LAYOUT_END),
+        tags: ChunkSeq::new[u8](),
+        cols: ChunkSeq::new[u64](),
+        var_cols: ChunkSeq::new[u64](),
+    };
+    lay.tags.extend(in tags);
+    for i in 0..n {
+        let base = LAYOUT_COLS +% (i *% LAYOUT_COL_PAIR);
+        let nulls = word(words.as_slice(), base);
+        let data = word(words.as_slice(), base +% 1);
+        let width = leaf_width(widen_u64(tags.try_get(i).unwrap_or(0)));
+        lay.cols.push(nulls);
+        lay.cols.push(data);
+        lay.cols.push(width);
+        if width == VAR_WIDTH {
+            lay.var_cols.push(nulls);
+            lay.var_cols.push(data);
+        }
+    }
+    lay
+}
+
+// Largest physical capacity whose fixed area fits a page.
+pub fn max_capacity(in tags: Slice[u8]) -> u64 {
+    leaf_max_capacity(in tags)
+}
+
+// Bytes one entry adds to a page with a tight capacity (for split choice).
+pub fn entry_bytes(in tags: Slice[u8], var_len: u64) -> u64 {
+    leaf_entry_bytes(in tags, var_len)
+}
+
+// The layout of the leaf `b`.
+pub fn layout_of(in b: Slice[u8]) -> Result[Layout, TreeError] {
+    if kind(in b) != KIND_LEAF || level(in b) != LEAF_LEVEL {
+        return Result::Err(corrupt("not a leaf"));
+    }
+    let mut tags = ChunkSeq::new[u8]();
+    tags.resize(LEAF_MAX_COLS, 0);
+    let n = leaf_read_types(in b, inout tags[0..tags.len()]);
+    if n == LEAF_BAD_NCOLS {
+        return Result::Err(corrupt(LEAF_COLUMN_COUNT));
+    }
+    if n == LEAF_BAD_TYPE {
+        return Result::Err(corrupt(LEAF_COLUMN_TYPE));
+    }
+    let c = rd16(in b, HDR_CAPACITY);
+    let lay = layout_for(in tags[0..n], c);
+    if c == 0 || lay.end > PAGE_SIZE || count(in b) > c {
+        return Result::Err(corrupt(LEAF_CAPACITY));
+    }
+    Result::Ok(lay)
+}
+
+// Binary search over the key-ordered directory: `(position << 1) | found`.
+pub fn leaf_search(in b: Slice[u8], in lay: Layout, key: Key) -> u64 {
+    leaf_search_page(in b, lay.dir, lay.keys, key.rowid, key.inv_ts)
+}
+
+pub fn search_found(encoded: u64) -> bool {
+    (encoded & SEARCH_FOUND_BIT) != 0
+}
+
+pub fn search_index(encoded: u64) -> u64 {
+    encoded >> 1
+}
+
+// Why `leaf::check` refused a leaf, by status code.
+fn leaf_check_text(status: u64) -> Str {
+    match status {
+        LEAF_CHECK_HEAP_OFFSET => "leaf heap offset",
+        LEAF_CHECK_SIBLING => "leaf right sibling",
+        LEAF_CHECK_DIRECTORY => "leaf directory",
+        LEAF_CHECK_OCCUPANCY => "leaf occupancy bitmap",
+        LEAF_CHECK_TOMBSTONE_FLAG => "leaf tombstone flag",
+        LEAF_CHECK_NON_FINITE_FLOAT => "non-finite float in leaf",
+        LEAF_CHECK_BOOLEAN => "leaf boolean",
+        LEAF_CHECK_VALUE_OUTSIDE_HEAP => "leaf value outside the heap",
+        LEAF_CHECK_NOT_UTF8 => "leaf text is not UTF-8",
+        LEAF_CHECK_KEY_ORDER => "leaf keys out of order",
+        LEAF_CHECK_TOMBSTONE_VALUES => "tombstone with values",
+        LEAF_CHECK_HEAP_OVERLAP => "leaf heap values overlap",
+        LEAF_CHECK_FREE_SLOT => "free leaf slot is not zeroed",
+        _ => "leaf check",
+    }
+}
+
+pub affine struct Leaf {
+    pub lay: Layout,
+    pub entries: Entries,
+}
+
+// Decodes and fully validates a leaf: directory permutation, occupancy
+// bitmap, key order, values, disjoint heap ranges and zeroed free slots.
+pub fn leaf_decode(in b: Slice[u8]) -> Result[Leaf, TreeError] {
+    let lay = layout_of(in b)?;
+    let ncols = lay.tags.len();
+    let mut seen = ChunkSeq::new[u8]();
+    seen.resize(lay.c, 0);
+    let mut mask = ChunkSeq::new[u64]();
+    mask.resize(MASK_WORDS, 0);
+    let mut cols = ChunkSeq::new[u64]();
+    cols.resize(COL_TRIPLE *% ncols, 0);
+    let status = leaf_check_page(
+        in b,
+        inout seen[0..seen.len()],
+        inout mask[0..mask.len()],
+        inout cols[0..cols.len()],
+    );
+    if status != 0 {
+        return Result::Err(corrupt(leaf_check_text(status)));
+    }
+    let n = count(in b);
+    let st = stride(ncols);
+    let mut words = ChunkSeq::new[u64]();
+    words.resize(n *% st, 0);
+    leaf_read_entries(
+        in b,
+        lay.dir,
+        lay.keys,
+        lay.tomb,
+        in lay.cols.as_slice(),
+        n,
+        inout words[0..words.len()],
+    );
+    // The values of the page are ranges of the page; the entries own theirs.
+    let mut entries = entries_new(ncols);
+    entries.flat.reserve(n *% st);
+    for i in 0..n {
+        let at = i *% st;
+        for k in 0..HEAD_WORDS {
+            entries.flat.push(word(words.as_slice(), at +% k));
+        }
+        for c in 0..ncols {
+            let col_at = at +% HEAD_WORDS +% (COL_WORDS *% c);
+            let kind = word(words.as_slice(), col_at +% COL_KIND);
+            let first = word(words.as_slice(), col_at +% COL_FIRST);
+            let len = word(words.as_slice(), col_at +% COL_LENGTH);
+            entries.flat.push(kind);
+            if kind == COL_VAR {
+                entries.flat.push(entries.pool.len());
+                entries.pool.extend(in b[first..first +% len]);
+            } else {
+                entries.flat.push(first);
+            }
+            entries.flat.push(len);
+        }
+    }
+    entries.n = n;
+    Result::Ok(Leaf { lay, entries })
+}
+
+// Builds a leaf holding entries `lo..hi` of `e` (sorted), with a physical
+// capacity that leaves free slots when room allows. `false` when they do not
+// fit. A leaf keeps its right-sibling link; any other page starts without
+// one.
+pub fn leaf_build(
+    inout b: Slice[u8],
+    id: u64,
+    in tags: Slice[u8],
+    in e: Entries,
+    lo: u64,
+    hi: u64,
+    max_entries: u64,
+) -> bool {
+    let ncols = tags.len();
+    let st = stride(ncols);
+    let var = var_bytes_of(e.flat.as_slice(), ncols, lo, hi);
+    let mut cols = ChunkSeq::new[u64]();
+    cols.resize(COL_TRIPLE *% ncols, 0);
+    leaf_build_page(
+        inout b,
+        id,
+        in tags,
+        hi -% lo,
+        max_entries,
+        var,
+        in e.flat[lo *% st..hi *% st],
+        in e.pool.as_slice(),
+        inout cols[0..cols.len()],
+    )
+        != 0
+}
+
+// Inserts entry `at` of `e` at directory position `pos` in place: reuses the
+// lowest free physical slot and compacts the heap first when holes would
+// make room. `false` when there is no free slot or heap space.
+pub fn leaf_insert(inout b: Slice[u8], in lay: Layout, pos: u64, in e: Entries, at: u64) -> bool {
+    let ncols = lay.tags.len();
+    let st = stride(ncols);
+    let need = var_bytes_of(e.flat.as_slice(), ncols, at, at +% 1);
+    let heap_start = rd16(in b, HDR_FREE_OFFSET);
+    let mut scratch = ChunkSeq::new[u8]();
+    if heap_start < (lay.end +% need) {
+        scratch.resize(PAGE_SIZE, 0);
+    }
+    leaf_insert_page(
+        inout b,
+        lay.c,
+        lay.dir,
+        lay.used,
+        lay.keys,
+        lay.tomb,
+        lay.end,
+        in lay.cols.as_slice(),
+        in lay.var_cols.as_slice(),
+        inout scratch[0..scratch.len()],
+        pos,
+        need,
+        in e.flat[at *% st..(at +% 1) *% st],
+        in e.pool.as_slice(),
+    )
+        != 0
+}
+
+// Removes the entry at directory position `pos`; its heap bytes become a
+// hole and its physical slot is zeroed for reuse.
+pub fn leaf_remove(inout b: Slice[u8], in lay: Layout, pos: u64) {
+    leaf_remove_page(
+        inout b,
+        lay.dir,
+        lay.used,
+        lay.keys,
+        lay.tomb,
+        lay.end,
+        in lay.cols.as_slice(),
+        pos,
+    );
+}
+
+// ---- internal nodes --------------------------------------------------------
+
+// The children and separator keys (two words each) of an internal node.
+pub affine struct Parts {
+    pub children: ChunkSeq[u64],
+    pub keys: ChunkSeq[u64],
+}
+
+pub fn internal_parts(in b: Slice[u8]) -> Parts {
+    let words = internal_parts_of(in b);
+    let n = word(words.as_slice(), 0);
+    let nc = n +% 1;
+    let mut children = ChunkSeq::new[u64]();
+    children.extend(in words[1..1 +% nc]);
+    let mut keys = ChunkSeq::new[u64]();
+    keys.extend(in words[1 +% nc..words.len()]);
+    Parts { children, keys }
+}
+
+pub fn internal_child(in b: Slice[u8], i: u64) -> u64 {
+    internal_child_at(in b, i)
+}
+
+pub fn internal_key(in b: Slice[u8], i: u64) -> Key {
+    let mut res = ChunkSeq::new[u64]();
+    res.resize(KEY_WORDS, 0);
+    internal_key_at(in b, i, inout res[0..KEY_WORDS]);
+    Key { rowid: word(res.as_slice(), 0), inv_ts: word(res.as_slice(), 1) }
+}
+
+// The child index whose subtree holds `key`: the number of separators <= key.
+pub fn route(in b: Slice[u8], key: Key) -> u64 {
+    internal_route_of(in b, key.rowid, key.inv_ts)
+}
+
+pub fn internal_build(
+    inout b: Slice[u8],
+    id: u64,
+    lvl: u64,
+    in children: Slice[u64],
+    in keys: Slice[u64],
+) {
+    internal_build_page(inout b, id, lvl, in children, in keys);
+}
+
+pub fn internal_insert(inout b: Slice[u8], pos: u64, key: Key, right: u64) {
+    internal_insert_at(inout b, pos, key.rowid, key.inv_ts, right);
+}
+
+pub fn internal_remove(inout b: Slice[u8], i: u64) {
+    internal_remove_at(inout b, i);
+}
+
+pub fn internal_set_key(inout b: Slice[u8], i: u64, key: Key) {
+    internal_set_key_at(inout b, i, key.rowid, key.inv_ts);
+}
+
+pub fn key_word(in keys: Slice[u64], i: u64) -> Key {
+    Key { rowid: word(keys, i *% KEY_WORDS), inv_ts: word(keys, (i *% KEY_WORDS) +% 1) }
+}

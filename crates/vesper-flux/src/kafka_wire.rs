@@ -1,6 +1,6 @@
 //! A small, synchronous Kafka wire-protocol client: request framing, the
-//! classic and flexible (KIP-482) encodings, TLS (rustls), SASL (PLAIN,
-//! SCRAM-SHA-256/512 through `rsasl`), v2 record batches with CRC-32C and
+//! classic and flexible (KIP-482) encodings, TLS 1.3 and SASL (PLAIN,
+//! SCRAM-SHA-256/512) in Vesper, v2 record batches with CRC-32C and
 //! gzip/snappy/lz4/zstd compression, read-committed fetches that drop
 //! aborted transactions, idempotent and transactional produce, and the
 //! transaction and group coordinator APIs.
@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ----------------------------------------------------------------------
 // Public configuration
@@ -386,13 +386,13 @@ fn version_of(key: i16) -> KResult<(i16, bool)> {
 
 enum Stream {
     Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Tls(Box<TlsStream>),
 }
 impl Stream {
     fn tcp(&self) -> &TcpStream {
         match self {
             Self::Plain(s) => s,
-            Self::Tls(s) => s.get_ref(),
+            Self::Tls(s) => &s.tcp,
         }
     }
 }
@@ -419,6 +419,109 @@ impl Write for Stream {
     }
 }
 
+/// Bytes read from the socket per TLS record batch.
+const TLS_READ_BYTES: usize = 16 * 1024;
+
+/// A TLS 1.3 client over a socket Rust owns. Vesper builds and reads every
+/// record; this moves the bytes.
+struct TlsStream {
+    tcp: TcpStream,
+    client: crate::port::tls_binding::TlsClient,
+    /// Decrypted bytes not yet read.
+    plain: Vec<u8>,
+    plain_at: usize,
+}
+impl TlsStream {
+    /// Run the handshake, so a bad certificate fails when the connection opens.
+    fn connect(tcp: TcpStream, host: &str, pem: &[u8]) -> KResult<Self> {
+        use crate::port::tls_binding as port;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Fail::Local(Error::Kafka("clock")))?
+            .as_secs();
+        let client = port::tls_client_pem(host.as_bytes(), pem, now)
+            .map_err(|e| Fail::Io(format!("tls: {e:?}")))?;
+        let mut stream = Self {
+            tcp,
+            client,
+            plain: Vec::new(),
+            plain_at: 0,
+        };
+        stream.send_pending().map_err(io_fail)?;
+        while !port::tls_connected(&stream.client) {
+            if stream.receive().map_err(io_fail)? {
+                return Err(Fail::Io("tls handshake: connection closed".into()));
+            }
+        }
+        stream.send_pending().map_err(io_fail)?;
+        Ok(stream)
+    }
+
+    /// Write the records Vesper has queued.
+    fn send_pending(&mut self) -> std::io::Result<()> {
+        let out = crate::port::tls_binding::tls_drain(&mut self.client);
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.tcp.write_all(&out)
+    }
+
+    /// Feed one socket read to Vesper; true at end of stream.
+    fn receive(&mut self) -> std::io::Result<bool> {
+        let mut buf = [0u8; TLS_READ_BYTES];
+        let n = self.tcp.read(&mut buf)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        let data = crate::port::tls_binding::tls_feed(&mut self.client, &buf[..n])
+            .map_err(|e| std::io::Error::other(format!("tls: {e:?}")))?;
+        self.plain.extend_from_slice(&data);
+        // Key updates and alerts queue replies of their own.
+        self.send_pending()?;
+        Ok(false)
+    }
+}
+impl Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use crate::port::tls_binding as port;
+        loop {
+            let ready = &self.plain[self.plain_at..];
+            if !ready.is_empty() {
+                let n = ready.len().min(buf.len());
+                buf[..n].copy_from_slice(&ready[..n]);
+                self.plain_at += n;
+                if self.plain_at == self.plain.len() {
+                    self.plain.clear();
+                    self.plain_at = 0;
+                }
+                return Ok(n);
+            }
+            if buf.is_empty() || port::tls_closed(&self.client) || self.receive()? {
+                return Ok(0);
+            }
+        }
+    }
+}
+impl Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        crate::port::tls_binding::tls_send(&mut self.client, buf)
+            .map_err(|e| std::io::Error::other(format!("tls: {e:?}")))?;
+        self.send_pending()?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+impl Drop for TlsStream {
+    fn drop(&mut self) {
+        // Best effort: a close_notify for the broker.
+        if crate::port::tls_binding::tls_close(&mut self.client).is_ok() {
+            let _ = self.send_pending();
+        }
+    }
+}
+
 fn io_fail(e: std::io::Error) -> Fail {
     Fail::Io(e.to_string())
 }
@@ -429,7 +532,8 @@ pub(crate) struct ConnSettings {
     pub(crate) client_id: String,
     pub(crate) timeout: Duration,
     pub(crate) max_response: usize,
-    pub(crate) tls: Option<(Arc<rustls::ClientConfig>, Option<String>)>,
+    /// The PEM trust anchors and the name the broker certificate must carry.
+    pub(crate) tls: Option<(Arc<Vec<u8>>, Option<String>)>,
     pub(crate) sasl: Option<KafkaSasl>,
 }
 impl ConnSettings {
@@ -441,7 +545,7 @@ impl ConnSettings {
     ) -> Result<Self, Error> {
         let tls = match &security.tls {
             None => None,
-            Some(t) => Some((tls_config(&t.ca_pem)?, t.server_name.clone())),
+            Some(t) => Some((trust_anchors(&t.ca_pem)?, t.server_name.clone())),
         };
         Ok(Self {
             client_id: client_id.to_string(),
@@ -453,29 +557,17 @@ impl ConnSettings {
     }
 }
 
-fn tls_config(ca_pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, Error> {
-    use rustls::pki_types::CertificateDer;
-    use rustls::pki_types::pem::PemObject;
-    let mut roots = rustls::RootCertStore::empty();
-    let mut any = false;
-    for cert in CertificateDer::pem_slice_iter(ca_pem) {
-        let cert = cert.map_err(|_| Error::Kafka("tls trust anchors"))?;
-        roots
-            .add(cert)
-            .map_err(|_| Error::Kafka("tls trust anchors"))?;
-        any = true;
-    }
-    if !any {
+/// The trust anchors of a PEM bundle: at least one certificate.
+fn trust_anchors(ca_pem: &[u8]) -> Result<Arc<Vec<u8>>, Error> {
+    if crate::port::tls_binding::tls_anchors(ca_pem) == 0 {
         return Err(Error::Kafka("tls trust anchors"));
     }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::Kafka("tls configuration"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
+    Ok(Arc::new(ca_pem.to_vec()))
 }
+
+/// The most PBKDF2 iterations a SCRAM challenge may ask for. Kafka brokers
+/// accept 4,096 to 16,384.
+const MAX_SCRAM_ROUNDS: u64 = 100_000;
 
 /// One authenticated broker connection.
 pub(crate) struct Conn {
@@ -514,20 +606,9 @@ impl Conn {
             .map_err(io_fail)?;
         let stream = match &settings.tls {
             None => Stream::Plain(tcp),
-            Some((config, name)) => {
+            Some((pem, name)) => {
                 let host = name.clone().unwrap_or_else(|| host_of(addr).to_string());
-                let server = rustls::pki_types::ServerName::try_from(host)
-                    .map_err(|_| Fail::Local(Error::Kafka("tls server name")))?;
-                let conn = rustls::ClientConnection::new(Arc::clone(config), server)
-                    .map_err(|e| Fail::Io(format!("tls: {e}")))?;
-                let mut s = rustls::StreamOwned::new(conn, tcp);
-                // Drive the handshake now so a bad certificate fails here.
-                while s.conn.is_handshaking() {
-                    s.conn
-                        .complete_io(&mut s.sock)
-                        .map_err(|e| Fail::Io(format!("tls handshake: {e}")))?;
-                }
-                Stream::Tls(Box::new(s))
+                Stream::Tls(Box::new(TlsStream::connect(tcp, &host, pem)?))
             }
         };
         let mut conn = Self {
@@ -551,39 +632,45 @@ impl Conn {
         Ok(())
     }
 
+    /// One SaslAuthenticate exchange: send `message`, return the broker's bytes.
+    fn sasl_round(&mut self, message: &[u8]) -> KResult<Vec<u8>> {
+        let body = self.call(api::SASL_AUTHENTICATE, |h| {
+            codec::sasl_authenticate_request(h, message)
+        })?;
+        codec::sasl_authenticate(&body)
+    }
+
     fn authenticate(&mut self, sasl: &KafkaSasl) -> KResult<()> {
-        use rsasl::prelude::{Mechname, SASLClient, SASLConfig};
+        use crate::port::sasl_binding::{self as port, SaslError};
         let body = self.call(api::SASL_HANDSHAKE, |h| {
             codec::sasl_handshake_request(h, sasl.mechanism.name())
         })?;
         codec::sasl_handshake(&body)?;
-        let config =
-            SASLConfig::with_credentials(None, sasl.username.clone(), sasl.password.clone())
-                .map_err(|_| Fail::Local(Error::Kafka("sasl configuration")))?;
-        let client = SASLClient::new(config);
-        let mech = Mechname::parse(sasl.mechanism.name().as_bytes())
-            .map_err(|_| Fail::Local(Error::Kafka("sasl configuration")))?;
-        let mut session = client
-            .start_suggested(&[mech])
-            .map_err(|_| Fail::Local(Error::Kafka("unsupported sasl mechanism")))?;
-        let mut received: Option<Vec<u8>> = None;
-        for _ in 0..8 {
-            let mut out = std::io::Cursor::new(Vec::new());
-            let state = session
-                .step(received.as_deref(), &mut out)
-                .map_err(|e| Fail::Io(format!("sasl: {e}")))?;
-            if state.has_sent_message() {
-                let message = out.into_inner();
-                let body = self.call(api::SASL_AUTHENTICATE, |h| {
-                    codec::sasl_authenticate_request(h, &message)
-                })?;
-                received = Some(codec::sasl_authenticate(&body)?);
+        let failed = |e: SaslError| Fail::Io(format!("sasl: {e:?}"));
+        let (user, password) = (sasl.username.as_bytes(), sasl.password.as_bytes());
+        match sasl.mechanism {
+            SaslMechanism::Plain => {
+                let message = port::plain(user, password).map_err(failed)?;
+                self.sasl_round(&message)?;
             }
-            if state.is_finished() {
-                return Ok(());
+            SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512 => {
+                let nonce = port::scram_nonce().map_err(failed)?;
+                let first = port::scram_first(user, &nonce).map_err(failed)?;
+                let challenge = self.sasl_round(&first)?;
+                let proof = port::scram_respond(
+                    sasl.mechanism == SaslMechanism::ScramSha512,
+                    user,
+                    password,
+                    &nonce,
+                    &challenge,
+                    MAX_SCRAM_ROUNDS,
+                )
+                .map_err(failed)?;
+                let server_final = self.sasl_round(&proof.as_ref().client_final().to_vec())?;
+                port::scram_verify(&proof, &server_final).map_err(failed)?;
             }
         }
-        Err(Fail::Proto("sasl exchange did not finish"))
+        Ok(())
     }
 
     /// Encode a request frame for `key` (header plus body): `encode` is
@@ -1034,10 +1121,6 @@ pub(crate) fn decode_records(
 // Compression
 // ----------------------------------------------------------------------
 
-#[cfg(not(feature = "vesper-kafka-codecs"))]
-pub(crate) use rust_codecs::{compress, decompress};
-
-#[cfg(feature = "vesper-kafka-codecs")]
 pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> {
     use crate::port::binding as port;
     Ok(match codec {
@@ -1051,7 +1134,6 @@ pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> 
     })
 }
 
-#[cfg(feature = "vesper-kafka-codecs")]
 pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<u8>> {
     use crate::port::binding::{
         self as port, vesper__flux_2compression__CompressionError as CodecError,
@@ -1072,8 +1154,9 @@ pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<
     })
 }
 
-// Keep the differential and timing arms independent of the selected client.
-#[cfg(any(test, not(feature = "vesper-kafka-codecs")))]
+// The Rust crates stay as independent oracles for the differential and
+// timing tests.
+#[cfg(test)]
 mod rust_codecs {
     use super::*;
     const XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];

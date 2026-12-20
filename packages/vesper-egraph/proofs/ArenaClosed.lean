@@ -10,6 +10,11 @@ def ExtendsAt {α : Type} (extra : Nat) (a b : Option α) :=
 theorem ExtendsAt.same {α : Type} {extra : Nat} {a : Option α} : ExtendsAt extra a a :=
   ⟨fun _ => rfl, fun _ h => h⟩
 
+theorem ExtendsAt.branch {α : Type} {extra : Nat} {p : Prop} [Decidable p]
+    {a b c d : Option α} (yes : ExtendsAt extra a c) (no : ExtendsAt extra b d) :
+    ExtendsAt extra (if p then a else b) (if p then c else d) := by
+  split <;> assumption
+
 theorem ExtendsAt.bind {α β : Type} {extra : Nat} {a b : Option α} {f g : α → Option β}
     (left : ExtendsAt extra a b) (right : ∀ x, ExtendsAt extra (f x) (g x)) :
     ExtendsAt extra (a.bind f) (b.bind g) := by
@@ -22,22 +27,16 @@ theorem ExtendsAt.bind {α β : Type} {extra : Nat} {a b : Option α} {f g : α 
 indices are the compiler's block identifiers. The two separately emitted
 interners carry identical fields but have distinct nominal types. -/
 structure HashTransfer (extra n : Nat) : Prop where
-  block11 : ∀ a b, ExtendsAt extra («$block_hash_bytes_11$fuel» (m := Option) n a b)
-    (Lookup.Vesper.«$block_hash_bytes_11$fuel» (m := Option) (extra.add n) a b)
-  block12 : ∀ a b, ExtendsAt extra («$block_hash_bytes_12$fuel» (m := Option) n a b)
-    (Lookup.Vesper.«$block_hash_bytes_12$fuel» (m := Option) (extra.add n) a b)
+  block8 : ∀ a b, ExtendsAt extra («$block_hash_bytes_8$fuel» (m := Option) n a b)
+    (Lookup.Vesper.«$block_hash_bytes_8$fuel» (m := Option) (extra.add n) a b)
+  block9 : ∀ a b, ExtendsAt extra («$block_hash_bytes_9$fuel» (m := Option) n a b)
+    (Lookup.Vesper.«$block_hash_bytes_9$fuel» (m := Option) (extra.add n) a b)
+  block7 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_7$fuel» (m := Option) n a b c d)
+    (Lookup.Vesper.«$block_hash_bytes_7$fuel» (m := Option) (extra.add n) a b c d)
   block10 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_10$fuel» (m := Option) n a b c d)
     (Lookup.Vesper.«$block_hash_bytes_10$fuel» (m := Option) (extra.add n) a b c d)
-  block13 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_13$fuel» (m := Option) n a b c d)
-    (Lookup.Vesper.«$block_hash_bytes_13$fuel» (m := Option) (extra.add n) a b c d)
-  block14 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_14$fuel» (m := Option) n a b c d)
-    (Lookup.Vesper.«$block_hash_bytes_14$fuel» (m := Option) (extra.add n) a b c d)
-  block16 : ∀ a b c d e, ExtendsAt extra («$block_hash_bytes_16$fuel» (m := Option) n a b c d e)
-    (Lookup.Vesper.«$block_hash_bytes_16$fuel» (m := Option) (extra.add n) a b c d e)
-  block17 : ∀ a b c d e, ExtendsAt extra («$block_hash_bytes_17$fuel» (m := Option) n a b c d e)
-    (Lookup.Vesper.«$block_hash_bytes_17$fuel» (m := Option) (extra.add n) a b c d e)
-  block18 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_18$fuel» (m := Option) n a b c d)
-    (Lookup.Vesper.«$block_hash_bytes_18$fuel» (m := Option) (extra.add n) a b c d)
+  block11 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_11$fuel» (m := Option) n a b c d)
+    (Lookup.Vesper.«$block_hash_bytes_11$fuel» (m := Option) (extra.add n) a b c d)
   block2 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_2$fuel» (m := Option) n a b c d)
     (Lookup.Vesper.«$block_hash_bytes_2$fuel» (m := Option) (extra.add n) a b c d)
   block3 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_3$fuel» (m := Option) n a b c d)
@@ -48,12 +47,6 @@ structure HashTransfer (extra n : Nat) : Prop where
     (Lookup.Vesper.«$block_hash_bytes_4$fuel» (m := Option) (extra.add n) a b c d)
   block5 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_5$fuel» (m := Option) n a b c d)
     (Lookup.Vesper.«$block_hash_bytes_5$fuel» (m := Option) (extra.add n) a b c d)
-  block7 : ∀ a b c d e, ExtendsAt extra («$block_hash_bytes_7$fuel» (m := Option) n a b c d e)
-    (Lookup.Vesper.«$block_hash_bytes_7$fuel» (m := Option) (extra.add n) a b c d e)
-  block8 : ∀ a b c d e, ExtendsAt extra («$block_hash_bytes_8$fuel» (m := Option) n a b c d e)
-    (Lookup.Vesper.«$block_hash_bytes_8$fuel» (m := Option) (extra.add n) a b c d e)
-  block9 : ∀ a b c d, ExtendsAt extra («$block_hash_bytes_9$fuel» (m := Option) n a b c d)
-    (Lookup.Vesper.«$block_hash_bytes_9$fuel» (m := Option) (extra.add n) a b c d)
   block0 : ∀ a, ExtendsAt extra («$block_hash_bytes_0$fuel» (m := Option) n a)
     (Lookup.Vesper.«$block_hash_bytes_0$fuel» (m := Option) (extra.add n) a)
   entry : ∀ a, ExtendsAt extra («hash_bytes$fuel» (m := Option) n a)
@@ -67,32 +60,23 @@ theorem hash_transfer (extra n : Nat) : HashTransfer extra n := by
   | succ n ih =>
     constructor
     · intros
-      simp only [«$block_hash_bytes_11$fuel», Lookup.Vesper.«$block_hash_bytes_11$fuel»]
+      simp only [«$block_hash_bytes_8$fuel», Lookup.Vesper.«$block_hash_bytes_8$fuel»]
       exact ExtendsAt.same
     · intros
-      simp only [«$block_hash_bytes_12$fuel», Lookup.Vesper.«$block_hash_bytes_12$fuel»]
-      apply ih.block11
+      simp only [«$block_hash_bytes_9$fuel», Lookup.Vesper.«$block_hash_bytes_9$fuel»]
+      apply ih.block8
+    · intros
+      simp only [«$block_hash_bytes_7$fuel», Lookup.Vesper.«$block_hash_bytes_7$fuel»]
+      split <;> first | apply ih.block9 | apply ih.block10
     · intros
       simp only [«$block_hash_bytes_10$fuel», Lookup.Vesper.«$block_hash_bytes_10$fuel»]
-      split <;> first | apply ih.block12 | apply ih.block13
+      apply ih.block11
     · intros
-      simp only [«$block_hash_bytes_13$fuel», Lookup.Vesper.«$block_hash_bytes_13$fuel»]
-      apply ih.block14
-    · intros
-      simp only [«$block_hash_bytes_14$fuel», Lookup.Vesper.«$block_hash_bytes_14$fuel»]
-      split <;> first | apply ih.block17 | apply ih.block18
-    · intros
-      simp only [«$block_hash_bytes_16$fuel», Lookup.Vesper.«$block_hash_bytes_16$fuel»]
-      apply ih.block10
-    · intros
-      simp only [«$block_hash_bytes_17$fuel», Lookup.Vesper.«$block_hash_bytes_17$fuel»]
-      apply ih.block16
-    · intros
-      simp only [«$block_hash_bytes_18$fuel», Lookup.Vesper.«$block_hash_bytes_18$fuel»]
-      apply ih.block16
+      simp only [«$block_hash_bytes_11$fuel», Lookup.Vesper.«$block_hash_bytes_11$fuel»]
+      apply ih.block7
     · intros
       simp only [«$block_hash_bytes_2$fuel», Lookup.Vesper.«$block_hash_bytes_2$fuel»]
-      apply ih.block10
+      apply ih.block7
     · intros
       simp only [«$block_hash_bytes_3$fuel», Lookup.Vesper.«$block_hash_bytes_3$fuel»]
       apply ih.block2
@@ -104,16 +88,7 @@ theorem hash_transfer (extra n : Nat) : HashTransfer extra n := by
       apply ih.block5
     · intros
       simp only [«$block_hash_bytes_5$fuel», Lookup.Vesper.«$block_hash_bytes_5$fuel»]
-      split <;> first | apply ih.block8 | apply ih.block9
-    · intros
-      simp only [«$block_hash_bytes_7$fuel», Lookup.Vesper.«$block_hash_bytes_7$fuel»]
       apply ih.block1
-    · intros
-      simp only [«$block_hash_bytes_8$fuel», Lookup.Vesper.«$block_hash_bytes_8$fuel»]
-      apply ih.block7
-    · intros
-      simp only [«$block_hash_bytes_9$fuel», Lookup.Vesper.«$block_hash_bytes_9$fuel»]
-      apply ih.block7
     · intros
       simp only [«$block_hash_bytes_0$fuel», Lookup.Vesper.«$block_hash_bytes_0$fuel»]
       apply ih.block1
@@ -129,62 +104,50 @@ structure SpellsTransfer (extra n : Nat) : Prop where
     (Lookup.Vesper.«$block_Interner::spells_3$fuel» (m := Option) (extra.add n) (lookupTable t) b)
   block1 : ∀ t, ExtendsAt extra («$block_Interner::spells_1$fuel» (m := Option) n t)
     (Lookup.Vesper.«$block_Interner::spells_1$fuel» (m := Option) (extra.add n) (lookupTable t))
-  block21 : ∀ t b, ExtendsAt extra («$block_Interner::spells_21$fuel» (m := Option) n t b)
-    (Lookup.Vesper.«$block_Interner::spells_21$fuel» (m := Option) (extra.add n) (lookupTable t) b)
-  block22 : ∀ t, ExtendsAt extra («$block_Interner::spells_22$fuel» (m := Option) n t)
-    (Lookup.Vesper.«$block_Interner::spells_22$fuel» (m := Option) (extra.add n) (lookupTable t))
-  block32 : ∀ t, ExtendsAt extra («$block_Interner::spells_32$fuel» (m := Option) n t)
-    (Lookup.Vesper.«$block_Interner::spells_32$fuel» (m := Option) (extra.add n) (lookupTable t))
-  block20 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_20$fuel» (m := Option) n a b c d e t)
-    (Lookup.Vesper.«$block_Interner::spells_20$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block23 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_23$fuel» (m := Option) n a b c d e t)
-    (Lookup.Vesper.«$block_Interner::spells_23$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block24 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_24$fuel» (m := Option) n a b c d e t)
-    (Lookup.Vesper.«$block_Interner::spells_24$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block26 : ∀ a b c d e t g, ExtendsAt extra («$block_Interner::spells_26$fuel» (m := Option) n a b c d e t g)
-    (Lookup.Vesper.«$block_Interner::spells_26$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t) g)
-  block27 : ∀ a b c d e f t, ExtendsAt extra («$block_Interner::spells_27$fuel» (m := Option) n a b c d e f t)
-    (Lookup.Vesper.«$block_Interner::spells_27$fuel» (m := Option) (extra.add n) a b c d e f (lookupTable t))
+  block15 : ∀ t b, ExtendsAt extra («$block_Interner::spells_15$fuel» (m := Option) n t b)
+    (Lookup.Vesper.«$block_Interner::spells_15$fuel» (m := Option) (extra.add n) (lookupTable t) b)
+  block16 : ∀ t, ExtendsAt extra («$block_Interner::spells_16$fuel» (m := Option) n t)
+    (Lookup.Vesper.«$block_Interner::spells_16$fuel» (m := Option) (extra.add n) (lookupTable t))
+  block26 : ∀ t, ExtendsAt extra («$block_Interner::spells_26$fuel» (m := Option) n t)
+    (Lookup.Vesper.«$block_Interner::spells_26$fuel» (m := Option) (extra.add n) (lookupTable t))
+  block14 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_14$fuel» (m := Option) n a b c d e t)
+    (Lookup.Vesper.«$block_Interner::spells_14$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
+  block17 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_17$fuel» (m := Option) n a b c d e t)
+    (Lookup.Vesper.«$block_Interner::spells_17$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
+  block18 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_18$fuel» (m := Option) n a b c d e t)
+    (Lookup.Vesper.«$block_Interner::spells_18$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
+  block20 : ∀ a b c d e t g, ExtendsAt extra («$block_Interner::spells_20$fuel» (m := Option) n a b c d e t g)
+    (Lookup.Vesper.«$block_Interner::spells_20$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t) g)
+  block21 : ∀ a b c d e f t, ExtendsAt extra («$block_Interner::spells_21$fuel» (m := Option) n a b c d e f t)
+    (Lookup.Vesper.«$block_Interner::spells_21$fuel» (m := Option) (extra.add n) a b c d e f (lookupTable t))
+  block22 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_22$fuel» (m := Option) n a b c d e t)
+    (Lookup.Vesper.«$block_Interner::spells_22$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
+  block23 : ∀ a b c d e f t h, ExtendsAt extra («$block_Interner::spells_23$fuel» (m := Option) n a b c d e f t h)
+    (Lookup.Vesper.«$block_Interner::spells_23$fuel» (m := Option) (extra.add n) a b c d e f (lookupTable t) h)
+  block24 : ∀ a b c d e f g t, ExtendsAt extra («$block_Interner::spells_24$fuel» (m := Option) n a b c d e f g t)
+    (Lookup.Vesper.«$block_Interner::spells_24$fuel» (m := Option) (extra.add n) a b c d e f g (lookupTable t))
+  block25 : ∀ a b c d e f t, ExtendsAt extra («$block_Interner::spells_25$fuel» (m := Option) n a b c d e f t)
+    (Lookup.Vesper.«$block_Interner::spells_25$fuel» (m := Option) (extra.add n) a b c d e f (lookupTable t))
+  block27 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_27$fuel» (m := Option) n a b c d e t)
+    (Lookup.Vesper.«$block_Interner::spells_27$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
   block28 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_28$fuel» (m := Option) n a b c d e t)
     (Lookup.Vesper.«$block_Interner::spells_28$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block29 : ∀ a b c d e f t h, ExtendsAt extra («$block_Interner::spells_29$fuel» (m := Option) n a b c d e f t h)
-    (Lookup.Vesper.«$block_Interner::spells_29$fuel» (m := Option) (extra.add n) a b c d e f (lookupTable t) h)
-  block30 : ∀ a b c d e f g t, ExtendsAt extra («$block_Interner::spells_30$fuel» (m := Option) n a b c d e f g t)
-    (Lookup.Vesper.«$block_Interner::spells_30$fuel» (m := Option) (extra.add n) a b c d e f g (lookupTable t))
-  block31 : ∀ a b c d e f t, ExtendsAt extra («$block_Interner::spells_31$fuel» (m := Option) n a b c d e f t)
-    (Lookup.Vesper.«$block_Interner::spells_31$fuel» (m := Option) (extra.add n) a b c d e f (lookupTable t))
-  block33 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_33$fuel» (m := Option) n a b c d e t)
-    (Lookup.Vesper.«$block_Interner::spells_33$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block34 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_34$fuel» (m := Option) n a b c d e t)
-    (Lookup.Vesper.«$block_Interner::spells_34$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
   block5 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_5$fuel» (m := Option) n a b c d e t)
     (Lookup.Vesper.«$block_Interner::spells_5$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
   block6 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_6$fuel» (m := Option) n a b c d e t)
     (Lookup.Vesper.«$block_Interner::spells_6$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block16 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_16$fuel» (m := Option) n a b c d e t)
-    (Lookup.Vesper.«$block_Interner::spells_16$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
+  block10 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_10$fuel» (m := Option) n a b c d e t)
+    (Lookup.Vesper.«$block_Interner::spells_10$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
   block4 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_4$fuel» (m := Option) n a b c d e t)
     (Lookup.Vesper.«$block_Interner::spells_4$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
   block7 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_7$fuel» (m := Option) n a b c d e t)
     (Lookup.Vesper.«$block_Interner::spells_7$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
   block8 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_8$fuel» (m := Option) n a b c d e t)
     (Lookup.Vesper.«$block_Interner::spells_8$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block10 : ∀ a b c d e t g, ExtendsAt extra («$block_Interner::spells_10$fuel» (m := Option) n a b c d e t g)
-    (Lookup.Vesper.«$block_Interner::spells_10$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t) g)
-  block11 : ∀ a b c d e f t, ExtendsAt extra («$block_Interner::spells_11$fuel» (m := Option) n a b c d e f t)
-    (Lookup.Vesper.«$block_Interner::spells_11$fuel» (m := Option) (extra.add n) a b c d e f (lookupTable t))
+  block11 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_11$fuel» (m := Option) n a b c d e t)
+    (Lookup.Vesper.«$block_Interner::spells_11$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
   block12 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_12$fuel» (m := Option) n a b c d e t)
     (Lookup.Vesper.«$block_Interner::spells_12$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block13 : ∀ a b c d e f t h, ExtendsAt extra («$block_Interner::spells_13$fuel» (m := Option) n a b c d e f t h)
-    (Lookup.Vesper.«$block_Interner::spells_13$fuel» (m := Option) (extra.add n) a b c d e f (lookupTable t) h)
-  block14 : ∀ a b c d e f g t, ExtendsAt extra («$block_Interner::spells_14$fuel» (m := Option) n a b c d e f g t)
-    (Lookup.Vesper.«$block_Interner::spells_14$fuel» (m := Option) (extra.add n) a b c d e f g (lookupTable t))
-  block15 : ∀ a b c d e f t, ExtendsAt extra («$block_Interner::spells_15$fuel» (m := Option) n a b c d e f t)
-    (Lookup.Vesper.«$block_Interner::spells_15$fuel» (m := Option) (extra.add n) a b c d e f (lookupTable t))
-  block17 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_17$fuel» (m := Option) n a b c d e t)
-    (Lookup.Vesper.«$block_Interner::spells_17$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block18 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::spells_18$fuel» (m := Option) n a b c d e t)
-    (Lookup.Vesper.«$block_Interner::spells_18$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
   block2 : ∀ a b t, ExtendsAt extra («$block_Interner::spells_2$fuel» (m := Option) n a b t)
     (Lookup.Vesper.«$block_Interner::spells_2$fuel» (m := Option) (extra.add n) a b (lookupTable t))
   block0 : ∀ a b t, ExtendsAt extra («$block_Interner::spells_0$fuel» (m := Option) n a b t)
@@ -206,55 +169,55 @@ theorem spells_transfer (extra n : Nat) : SpellsTransfer extra n := by
       simp only [«$block_Interner::spells_1$fuel», Lookup.Vesper.«$block_Interner::spells_1$fuel»]
       apply ih.block3
     · intros
-      simp only [«$block_Interner::spells_21$fuel», Lookup.Vesper.«$block_Interner::spells_21$fuel»]
+      simp only [«$block_Interner::spells_15$fuel», Lookup.Vesper.«$block_Interner::spells_15$fuel»]
       apply ih.block3
     · intros
-      simp only [«$block_Interner::spells_22$fuel», Lookup.Vesper.«$block_Interner::spells_22$fuel»]
-      apply ih.block21
-    · intros
-      simp only [«$block_Interner::spells_32$fuel», Lookup.Vesper.«$block_Interner::spells_32$fuel»]
-      apply ih.block21
-    · intros
-      simp only [«$block_Interner::spells_20$fuel», Lookup.Vesper.«$block_Interner::spells_20$fuel»]
-      split <;> first | apply ih.block22 | apply ih.block23
-    · intros
-      simp only [«$block_Interner::spells_23$fuel», Lookup.Vesper.«$block_Interner::spells_23$fuel»]
-      apply ih.block24
-    · intros
-      simp only [«$block_Interner::spells_24$fuel», Lookup.Vesper.«$block_Interner::spells_24$fuel»]
-      split <;> first | apply ih.block27 | apply ih.block28
+      simp only [«$block_Interner::spells_16$fuel», Lookup.Vesper.«$block_Interner::spells_16$fuel»]
+      apply ih.block15
     · intros
       simp only [«$block_Interner::spells_26$fuel», Lookup.Vesper.«$block_Interner::spells_26$fuel»]
-      split <;> first | apply ih.block30 | apply ih.block31
+      apply ih.block15
+    · intros
+      simp only [«$block_Interner::spells_14$fuel», Lookup.Vesper.«$block_Interner::spells_14$fuel»]
+      split <;> first | apply ih.block16 | apply ih.block17
+    · intros
+      simp only [«$block_Interner::spells_17$fuel», Lookup.Vesper.«$block_Interner::spells_17$fuel»]
+      apply ih.block18
+    · intros
+      simp only [«$block_Interner::spells_18$fuel», Lookup.Vesper.«$block_Interner::spells_18$fuel»]
+      split <;> first | apply ih.block21 | apply ih.block22
+    · intros
+      simp only [«$block_Interner::spells_20$fuel», Lookup.Vesper.«$block_Interner::spells_20$fuel»]
+      split <;> first | apply ih.block24 | apply ih.block25
+    · intros
+      simp only [«$block_Interner::spells_21$fuel», Lookup.Vesper.«$block_Interner::spells_21$fuel»]
+      apply ih.block20
+    · intros
+      simp only [«$block_Interner::spells_22$fuel», Lookup.Vesper.«$block_Interner::spells_22$fuel»]
+      apply ih.block20
+    · intros
+      simp only [«$block_Interner::spells_23$fuel», Lookup.Vesper.«$block_Interner::spells_23$fuel»]
+      split <;> first | apply ih.block26 | apply ih.block27
+    · intros
+      simp only [«$block_Interner::spells_24$fuel», Lookup.Vesper.«$block_Interner::spells_24$fuel»]
+      apply ih.block23
+    · intros
+      simp only [«$block_Interner::spells_25$fuel», Lookup.Vesper.«$block_Interner::spells_25$fuel»]
+      apply ih.block23
     · intros
       simp only [«$block_Interner::spells_27$fuel», Lookup.Vesper.«$block_Interner::spells_27$fuel»]
-      apply ih.block26
+      apply ih.block28
     · intros
       simp only [«$block_Interner::spells_28$fuel», Lookup.Vesper.«$block_Interner::spells_28$fuel»]
-      apply ih.block26
-    · intros
-      simp only [«$block_Interner::spells_29$fuel», Lookup.Vesper.«$block_Interner::spells_29$fuel»]
-      split <;> first | apply ih.block32 | apply ih.block33
-    · intros
-      simp only [«$block_Interner::spells_30$fuel», Lookup.Vesper.«$block_Interner::spells_30$fuel»]
-      apply ih.block29
-    · intros
-      simp only [«$block_Interner::spells_31$fuel», Lookup.Vesper.«$block_Interner::spells_31$fuel»]
-      apply ih.block29
-    · intros
-      simp only [«$block_Interner::spells_33$fuel», Lookup.Vesper.«$block_Interner::spells_33$fuel»]
-      apply ih.block34
-    · intros
-      simp only [«$block_Interner::spells_34$fuel», Lookup.Vesper.«$block_Interner::spells_34$fuel»]
-      apply ih.block20
+      apply ih.block14
     · intros
       simp only [«$block_Interner::spells_5$fuel», Lookup.Vesper.«$block_Interner::spells_5$fuel»]
-      apply ih.block20
+      apply ih.block14
     · intros
       simp only [«$block_Interner::spells_6$fuel», Lookup.Vesper.«$block_Interner::spells_6$fuel»]
       apply ih.block5
     · intros
-      simp only [«$block_Interner::spells_16$fuel», Lookup.Vesper.«$block_Interner::spells_16$fuel»]
+      simp only [«$block_Interner::spells_10$fuel», Lookup.Vesper.«$block_Interner::spells_10$fuel»]
       apply ih.block5
     · intros
       simp only [«$block_Interner::spells_4$fuel», Lookup.Vesper.«$block_Interner::spells_4$fuel»]
@@ -264,30 +227,14 @@ theorem spells_transfer (extra n : Nat) : SpellsTransfer extra n := by
       apply ih.block8
     · intros
       simp only [«$block_Interner::spells_8$fuel», Lookup.Vesper.«$block_Interner::spells_8$fuel»]
-      split <;> first | apply ih.block11 | apply ih.block12
-    · intros
-      simp only [«$block_Interner::spells_10$fuel», Lookup.Vesper.«$block_Interner::spells_10$fuel»]
-      split <;> first | apply ih.block14 | apply ih.block15
+      apply ExtendsAt.branch
+      · apply ih.block10
+      · apply ih.block11
     · intros
       simp only [«$block_Interner::spells_11$fuel», Lookup.Vesper.«$block_Interner::spells_11$fuel»]
-      apply ih.block10
+      apply ih.block12
     · intros
       simp only [«$block_Interner::spells_12$fuel», Lookup.Vesper.«$block_Interner::spells_12$fuel»]
-      apply ih.block10
-    · intros
-      simp only [«$block_Interner::spells_13$fuel», Lookup.Vesper.«$block_Interner::spells_13$fuel»]
-      split <;> first | apply ih.block16 | apply ih.block17
-    · intros
-      simp only [«$block_Interner::spells_14$fuel», Lookup.Vesper.«$block_Interner::spells_14$fuel»]
-      apply ih.block13
-    · intros
-      simp only [«$block_Interner::spells_15$fuel», Lookup.Vesper.«$block_Interner::spells_15$fuel»]
-      apply ih.block13
-    · intros
-      simp only [«$block_Interner::spells_17$fuel», Lookup.Vesper.«$block_Interner::spells_17$fuel»]
-      apply ih.block18
-    · intros
-      simp only [«$block_Interner::spells_18$fuel», Lookup.Vesper.«$block_Interner::spells_18$fuel»]
       apply ih.block4
     · intros
       simp only [«$block_Interner::spells_2$fuel», Lookup.Vesper.«$block_Interner::spells_2$fuel»]
@@ -302,38 +249,32 @@ theorem spells_transfer (extra n : Nat) : SpellsTransfer extra n := by
 structure ProbeTransfer (extra n : Nat) : Prop where
   block2 : ∀ t b, ExtendsAt extra («$block_Interner::probe_2$fuel» (m := Option) n t b)
     (Lookup.Vesper.«$block_Interner::probe_2$fuel» (m := Option) (extra.add n) (lookupTable t) b)
-  block6 : ∀ a t, ExtendsAt extra («$block_Interner::probe_6$fuel» (m := Option) n a t)
-    (Lookup.Vesper.«$block_Interner::probe_6$fuel» (m := Option) (extra.add n) a (lookupTable t))
-  block16 : ∀ a t, ExtendsAt extra («$block_Interner::probe_16$fuel» (m := Option) n a t)
-    (Lookup.Vesper.«$block_Interner::probe_16$fuel» (m := Option) (extra.add n) a (lookupTable t))
+  block3 : ∀ a t, ExtendsAt extra («$block_Interner::probe_3$fuel» (m := Option) n a t)
+    (Lookup.Vesper.«$block_Interner::probe_3$fuel» (m := Option) (extra.add n) a (lookupTable t))
+  block13 : ∀ a t, ExtendsAt extra («$block_Interner::probe_13$fuel» (m := Option) n a t)
+    (Lookup.Vesper.«$block_Interner::probe_13$fuel» (m := Option) (extra.add n) a (lookupTable t))
   block1 : ∀ a b c t, ExtendsAt extra («$block_Interner::probe_1$fuel» (m := Option) n a b c t)
     (Lookup.Vesper.«$block_Interner::probe_1$fuel» (m := Option) (extra.add n) a b c (lookupTable t))
-  block3 : ∀ a b c t e, ExtendsAt extra («$block_Interner::probe_3$fuel» (m := Option) n a b c t e)
-    (Lookup.Vesper.«$block_Interner::probe_3$fuel» (m := Option) (extra.add n) a b c (lookupTable t) e)
   block4 : ∀ a b c d t, ExtendsAt extra («$block_Interner::probe_4$fuel» (m := Option) n a b c d t)
     (Lookup.Vesper.«$block_Interner::probe_4$fuel» (m := Option) (extra.add n) a b c d (lookupTable t))
-  block5 : ∀ a b c t, ExtendsAt extra («$block_Interner::probe_5$fuel» (m := Option) n a b c t)
-    (Lookup.Vesper.«$block_Interner::probe_5$fuel» (m := Option) (extra.add n) a b c (lookupTable t))
-  block7 : ∀ a b c d t, ExtendsAt extra («$block_Interner::probe_7$fuel» (m := Option) n a b c d t)
-    (Lookup.Vesper.«$block_Interner::probe_7$fuel» (m := Option) (extra.add n) a b c d (lookupTable t))
-  block8 : ∀ a b c d t, ExtendsAt extra («$block_Interner::probe_8$fuel» (m := Option) n a b c d t)
-    (Lookup.Vesper.«$block_Interner::probe_8$fuel» (m := Option) (extra.add n) a b c d (lookupTable t))
-  block10 : ∀ a b c d t f, ExtendsAt extra («$block_Interner::probe_10$fuel» (m := Option) n a b c d t f)
-    (Lookup.Vesper.«$block_Interner::probe_10$fuel» (m := Option) (extra.add n) a b c d (lookupTable t) f)
-  block11 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::probe_11$fuel» (m := Option) n a b c d e t)
-    (Lookup.Vesper.«$block_Interner::probe_11$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
-  block12 : ∀ a b c d t, ExtendsAt extra («$block_Interner::probe_12$fuel» (m := Option) n a b c d t)
-    (Lookup.Vesper.«$block_Interner::probe_12$fuel» (m := Option) (extra.add n) a b c d (lookupTable t))
-  block13 : ∀ a b c d t, ExtendsAt extra («$block_Interner::probe_13$fuel» (m := Option) n a b c d t)
-    (Lookup.Vesper.«$block_Interner::probe_13$fuel» (m := Option) (extra.add n) a b c d (lookupTable t))
+  block5 : ∀ a b c d t, ExtendsAt extra («$block_Interner::probe_5$fuel» (m := Option) n a b c d t)
+    (Lookup.Vesper.«$block_Interner::probe_5$fuel» (m := Option) (extra.add n) a b c d (lookupTable t))
+  block7 : ∀ a b c d t f, ExtendsAt extra («$block_Interner::probe_7$fuel» (m := Option) n a b c d t f)
+    (Lookup.Vesper.«$block_Interner::probe_7$fuel» (m := Option) (extra.add n) a b c d (lookupTable t) f)
+  block8 : ∀ a b c d e t, ExtendsAt extra («$block_Interner::probe_8$fuel» (m := Option) n a b c d e t)
+    (Lookup.Vesper.«$block_Interner::probe_8$fuel» (m := Option) (extra.add n) a b c d e (lookupTable t))
+  block9 : ∀ a b c d t, ExtendsAt extra («$block_Interner::probe_9$fuel» (m := Option) n a b c d t)
+    (Lookup.Vesper.«$block_Interner::probe_9$fuel» (m := Option) (extra.add n) a b c d (lookupTable t))
+  block10 : ∀ a b c d t, ExtendsAt extra («$block_Interner::probe_10$fuel» (m := Option) n a b c d t)
+    (Lookup.Vesper.«$block_Interner::probe_10$fuel» (m := Option) (extra.add n) a b c d (lookupTable t))
+  block11 : ∀ a b c t, ExtendsAt extra («$block_Interner::probe_11$fuel» (m := Option) n a b c t)
+    (Lookup.Vesper.«$block_Interner::probe_11$fuel» (m := Option) (extra.add n) a b c (lookupTable t))
+  block12 : ∀ a b c t e, ExtendsAt extra («$block_Interner::probe_12$fuel» (m := Option) n a b c t e)
+    (Lookup.Vesper.«$block_Interner::probe_12$fuel» (m := Option) (extra.add n) a b c (lookupTable t) e)
   block14 : ∀ a b c t, ExtendsAt extra («$block_Interner::probe_14$fuel» (m := Option) n a b c t)
     (Lookup.Vesper.«$block_Interner::probe_14$fuel» (m := Option) (extra.add n) a b c (lookupTable t))
-  block15 : ∀ a b c t e, ExtendsAt extra («$block_Interner::probe_15$fuel» (m := Option) n a b c t e)
-    (Lookup.Vesper.«$block_Interner::probe_15$fuel» (m := Option) (extra.add n) a b c (lookupTable t) e)
-  block17 : ∀ a b c t, ExtendsAt extra («$block_Interner::probe_17$fuel» (m := Option) n a b c t)
-    (Lookup.Vesper.«$block_Interner::probe_17$fuel» (m := Option) (extra.add n) a b c (lookupTable t))
-  block18 : ∀ a b c t, ExtendsAt extra («$block_Interner::probe_18$fuel» (m := Option) n a b c t)
-    (Lookup.Vesper.«$block_Interner::probe_18$fuel» (m := Option) (extra.add n) a b c (lookupTable t))
+  block15 : ∀ a b c t, ExtendsAt extra («$block_Interner::probe_15$fuel» (m := Option) n a b c t)
+    (Lookup.Vesper.«$block_Interner::probe_15$fuel» (m := Option) (extra.add n) a b c (lookupTable t))
   block0 : ∀ a b t, ExtendsAt extra («$block_Interner::probe_0$fuel» (m := Option) n a b t)
     (Lookup.Vesper.«$block_Interner::probe_0$fuel» (m := Option) (extra.add n) a b (lookupTable t))
   entry : ∀ t b c, ExtendsAt extra («Interner::probe$fuel» (m := Option) n t b c)
@@ -350,54 +291,47 @@ theorem probe_transfer (extra n : Nat) : ProbeTransfer extra n := by
       simp only [«$block_Interner::probe_2$fuel», Lookup.Vesper.«$block_Interner::probe_2$fuel»]
       exact ExtendsAt.same
     · intros
-      simp only [«$block_Interner::probe_6$fuel», Lookup.Vesper.«$block_Interner::probe_6$fuel»]
+      simp only [«$block_Interner::probe_3$fuel», Lookup.Vesper.«$block_Interner::probe_3$fuel»]
       apply ih.block2
     · intros
-      simp only [«$block_Interner::probe_16$fuel», Lookup.Vesper.«$block_Interner::probe_16$fuel»]
+      simp only [«$block_Interner::probe_13$fuel», Lookup.Vesper.«$block_Interner::probe_13$fuel»]
       apply ih.block2
     · intros
       simp only [«$block_Interner::probe_1$fuel», Lookup.Vesper.«$block_Interner::probe_1$fuel», lookupTable]
-      split <;> first | apply ih.block4 | apply ih.block5
-    · intros
-      simp only [«$block_Interner::probe_3$fuel», Lookup.Vesper.«$block_Interner::probe_3$fuel»]
-      split <;> first | apply ih.block6 | apply ih.block7
+      apply ExtendsAt.branch
+      · apply ih.block3
+      · apply ih.block4
     · intros
       simp only [«$block_Interner::probe_4$fuel», Lookup.Vesper.«$block_Interner::probe_4$fuel»]
-      apply ih.block3
+      apply ih.block5
     · intros
-      simp only [«$block_Interner::probe_5$fuel», Lookup.Vesper.«$block_Interner::probe_5$fuel»]
-      apply ih.block3
+      simp only [«$block_Interner::probe_5$fuel», Lookup.Vesper.«$block_Interner::probe_5$fuel», lookupTable]
+      split <;> first | apply ih.block8 | apply ih.block9
     · intros
       simp only [«$block_Interner::probe_7$fuel», Lookup.Vesper.«$block_Interner::probe_7$fuel»]
-      apply ih.block8
+      split <;> first | apply ih.block10 | apply ih.block11
     · intros
-      simp only [«$block_Interner::probe_8$fuel», Lookup.Vesper.«$block_Interner::probe_8$fuel», lookupTable]
-      split <;> first | apply ih.block11 | apply ih.block12
+      simp only [«$block_Interner::probe_8$fuel», Lookup.Vesper.«$block_Interner::probe_8$fuel»]
+      apply ih.block7
+    · intros
+      simp only [«$block_Interner::probe_9$fuel», Lookup.Vesper.«$block_Interner::probe_9$fuel»]
+      apply ih.block7
     · intros
       simp only [«$block_Interner::probe_10$fuel», Lookup.Vesper.«$block_Interner::probe_10$fuel»]
-      split <;> first | apply ih.block13 | apply ih.block14
-    · intros
-      simp only [«$block_Interner::probe_11$fuel», Lookup.Vesper.«$block_Interner::probe_11$fuel»]
-      apply ih.block10
-    · intros
-      simp only [«$block_Interner::probe_12$fuel», Lookup.Vesper.«$block_Interner::probe_12$fuel»]
-      apply ih.block10
-    · intros
-      simp only [«$block_Interner::probe_13$fuel», Lookup.Vesper.«$block_Interner::probe_13$fuel»]
       apply ExtendsAt.bind
       · apply (spells_transfer extra n).entry
-      · intro; apply ih.block15
+      · intro; apply ih.block12
+    · intros
+      simp only [«$block_Interner::probe_11$fuel», Lookup.Vesper.«$block_Interner::probe_11$fuel»]
+      apply ih.block12
+    · intros
+      simp only [«$block_Interner::probe_12$fuel», Lookup.Vesper.«$block_Interner::probe_12$fuel»]
+      split <;> first | apply ih.block13 | apply ih.block14
     · intros
       simp only [«$block_Interner::probe_14$fuel», Lookup.Vesper.«$block_Interner::probe_14$fuel»]
       apply ih.block15
     · intros
       simp only [«$block_Interner::probe_15$fuel», Lookup.Vesper.«$block_Interner::probe_15$fuel»]
-      split <;> first | apply ih.block16 | apply ih.block17
-    · intros
-      simp only [«$block_Interner::probe_17$fuel», Lookup.Vesper.«$block_Interner::probe_17$fuel»]
-      apply ih.block18
-    · intros
-      simp only [«$block_Interner::probe_18$fuel», Lookup.Vesper.«$block_Interner::probe_18$fuel»]
       apply ih.block1
     · intros
       simp only [«$block_Interner::probe_0$fuel», Lookup.Vesper.«$block_Interner::probe_0$fuel»]

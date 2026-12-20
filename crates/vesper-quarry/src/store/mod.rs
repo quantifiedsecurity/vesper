@@ -38,6 +38,11 @@ mod index;
 mod log;
 mod pages;
 mod shared;
+mod txns;
+#[cfg(test)]
+mod txns_diff;
+#[cfg(test)]
+mod vesper_tree;
 
 pub use btree::TreeShape;
 
@@ -151,10 +156,11 @@ use pages::{
     FSM_CAPACITY, FSM_PAGE, INTERNAL_CAP, KIND_FSM, KIND_INTERNAL, KIND_LEAF, KIND_META, LSN_BYTES,
     META_PAGE,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use txns::{Lock, Reads, TxnFault, TxnResult, TxnState, Txns};
 
 /// Largest variable-width payload (text and bytes) of one row, so that any
 /// leaf can always be split into two pages.
@@ -330,67 +336,12 @@ pub enum Isolation {
     Serializable,
 }
 
-/// SIREAD predicates of a serializable transaction: rows read, tables
-/// scanned (any change to the table conflicts) and index ranges looked up
-/// (`(table, column, lo, hi)`: a write whose old or new value is in the
-/// range conflicts).
-#[derive(Clone, Debug, Default)]
-struct Reads {
-    rows: BTreeSet<(u32, u64)>,
-    tables: BTreeSet<u32>,
-    ranges: Vec<(u32, usize, Value, Value)>,
-}
-impl Reads {
-    /// Whether writing `(tid, rowid)` from `old` to `new` changes something
-    /// these predicates read.
-    fn hit(&self, tid: u32, rowid: u64, old: Option<&[Value]>, new: Option<&[Value]>) -> bool {
-        self.tables.contains(&tid)
-            || self.rows.contains(&(tid, rowid))
-            || self.ranges.iter().any(|(t, col, lo, hi)| {
-                *t == tid
-                    && [old, new]
-                        .into_iter()
-                        .flatten()
-                        .any(|row| index::within(&row[*col], lo, hi))
-            })
-    }
-}
-/// Conflict-graph state of a serializable transaction: its predicates and
-/// rw-antidependency edges (`ins`: transactions that read what this one
-/// writes; `outs`: transactions that wrote what this one read).
-#[derive(Clone, Debug, Default)]
-struct Ssi {
-    reads: Reads,
-    ins: BTreeSet<u64>,
-    outs: BTreeSet<u64>,
-}
-/// A committed serializable transaction kept while a transaction that did
-/// not see it may still create an edge to it. `end` is its commit
-/// timestamp (for a read-only one, the newest timestamp at its commit):
-/// a transaction with `snapshot < end` is concurrent with it.
-#[derive(Clone, Debug)]
-struct Done {
-    end: u64,
-    ssi: Ssi,
-}
 impl Drop for Txn {
     fn drop(&mut self) {
         if !self.finished {
             self.leaks.fetch_add(1, Ordering::Relaxed);
         }
     }
-}
-
-#[derive(Debug, Default)]
-struct TxnState {
-    snapshot: u64,
-    /// `Some` for a serializable transaction.
-    ssi: Option<Ssi>,
-    /// Row values this transaction's snapshot saw for rows it updates or
-    /// deletes (for index-range conflicts).
-    old_rows: BTreeMap<(u32, u64), Vec<Value>>,
-    /// (table id, row id) -> new row, or `None` for a delete.
-    writes: BTreeMap<(u32, u64), Option<Vec<Value>>>,
 }
 
 /// Outcome of a commit.
@@ -486,156 +437,6 @@ struct Writer {
     checkpoints_begun: u64,
     checkpoints_done: u64,
     versions_collected: u64,
-}
-
-/// The transaction table, guarded by its own mutex (taken last: nothing
-/// else is acquired while it is held).
-#[derive(Debug, Default)]
-struct Txns {
-    active: BTreeMap<u64, TxnState>,
-    locks: BTreeMap<(u32, u64), u64>,
-    /// Next row id per table id (ahead of the meta page while uncommitted
-    /// inserts exist; aborted ids are never reused).
-    next_rowid: BTreeMap<u32, u64>,
-    next_txn: u64,
-    visible_ts: u64,
-    /// Deferred commits not yet durable: (commit LSN, ts).
-    pending: VecDeque<(u64, u64)>,
-    /// Committed serializable transactions still relevant, by id, and the
-    /// writers among them by commit timestamp.
-    done: BTreeMap<u64, Done>,
-    done_by_ts: BTreeMap<u64, u64>,
-}
-impl Txns {
-    fn ssi_mut(&mut self, id: u64) -> Option<&mut Ssi> {
-        match self.active.get_mut(&id) {
-            Some(s) => s.ssi.as_mut(),
-            None => self.done.get_mut(&id).map(|d| &mut d.ssi),
-        }
-    }
-    /// Records the rw-antidependency `from -> to` (from read what to
-    /// writes) between two serializable transactions.
-    fn edge(&mut self, from: u64, to: u64) {
-        if from == to || self.ssi_mut(from).is_none() || self.ssi_mut(to).is_none() {
-            return;
-        }
-        self.ssi_mut(from).expect("tracked").outs.insert(to);
-        self.ssi_mut(to).expect("tracked").ins.insert(from);
-    }
-    /// Cahill's rule: a pivot (an incoming and an outgoing edge) must not
-    /// commit, and a transaction next to a committed pivot must abort.
-    fn dangerous(&self, ssi: &Ssi) -> bool {
-        let has_in = !ssi.ins.is_empty();
-        let has_out = !ssi.outs.is_empty();
-        if has_in && has_out {
-            return crate::port::binding::store_ssi_dangerous(true, true, &[]);
-        }
-        const SSI_NEIGHBOR_STRIDE: usize = 2;
-        const SSI_STACK_NEIGHBORS: usize = 32;
-        let mut stack = [0u64; SSI_STACK_NEIGHBORS * SSI_NEIGHBOR_STRIDE];
-        let mut heap = Vec::new();
-        let mut count = 0usize;
-        for n in ssi.ins.iter().chain(&ssi.outs) {
-            if let Some(d) = self.done.get(n) {
-                let pair = [
-                    u64::from(!d.ssi.ins.is_empty()),
-                    u64::from(!d.ssi.outs.is_empty()),
-                ];
-                if count < SSI_STACK_NEIGHBORS && heap.is_empty() {
-                    let base = count * SSI_NEIGHBOR_STRIDE;
-                    stack[base] = pair[0];
-                    stack[base + 1] = pair[1];
-                } else {
-                    if heap.is_empty() {
-                        heap.extend_from_slice(&stack[..count * SSI_NEIGHBOR_STRIDE]);
-                    }
-                    heap.extend_from_slice(&pair);
-                }
-                count += 1;
-            }
-        }
-        let edges = if heap.is_empty() {
-            &stack[..count * SSI_NEIGHBOR_STRIDE]
-        } else {
-            heap.as_slice()
-        };
-        crate::port::binding::store_ssi_dangerous(has_in, has_out, edges)
-    }
-    /// Removes an aborted serializable transaction and its edges.
-    fn forget(&mut self, id: u64) {
-        self.done.remove(&id);
-        self.done_by_ts.retain(|_, t| *t != id);
-        for ssi in self
-            .active
-            .values_mut()
-            .filter_map(|s| s.ssi.as_mut())
-            .chain(self.done.values_mut().map(|d| &mut d.ssi))
-        {
-            ssi.ins.remove(&id);
-            ssi.outs.remove(&id);
-        }
-    }
-    fn prunable_ids(&self, visible_ts: u64, oldest: Option<u64>) -> Vec<u64> {
-        const SSI_DONE_STRIDE: usize = 2;
-        const SSI_STACK_DONE: usize = 32;
-        if self.done.is_empty() {
-            return Vec::new();
-        }
-        let (has_oldest, oldest_ts) = match oldest {
-            Some(o) => (true, o),
-            None => (false, 0),
-        };
-        let mut stack = [0u64; SSI_STACK_DONE * SSI_DONE_STRIDE];
-        let mut heap = Vec::new();
-        let n = self.done.len();
-        let pairs: &[u64] = if n <= SSI_STACK_DONE {
-            for (idx, (&id, d)) in self.done.iter().enumerate() {
-                let base = idx * SSI_DONE_STRIDE;
-                stack[base] = id;
-                stack[base + 1] = d.end;
-            }
-            &stack[..n * SSI_DONE_STRIDE]
-        } else {
-            heap.reserve(n * SSI_DONE_STRIDE);
-            for (&id, d) in &self.done {
-                heap.push(id);
-                heap.push(d.end);
-            }
-            heap.as_slice()
-        };
-        crate::port::binding::store_ssi_prunable(visible_ts, has_oldest, oldest_ts, pairs)
-    }
-    /// Drops committed records no transaction can still be concurrent with.
-    fn prune(&mut self) {
-        let oldest = self
-            .active
-            .values()
-            .filter(|s| s.ssi.is_some())
-            .map(|s| s.snapshot)
-            .min();
-        let gone = self.prunable_ids(self.visible_ts, oldest);
-        for id in gone {
-            self.done.remove(&id);
-        }
-        let done = &self.done;
-        self.done_by_ts.retain(|_, id| done.contains_key(id));
-    }
-    /// After a serializable read: edges to the writers of versions newer
-    /// than the snapshot and to serializable holders of write locks.
-    fn read_edges(&mut self, reader: u64, newer: &BTreeSet<u64>, locked: &[(u32, u64)]) {
-        let mut writers: BTreeSet<u64> = newer
-            .iter()
-            .filter_map(|ts| self.done_by_ts.get(ts).copied())
-            .collect();
-        for k in locked {
-            if let Some(&owner) = self.locks.get(k) {
-                writers.insert(owner);
-            }
-        }
-        for w in writers {
-            self.edge(reader, w);
-        }
-    }
 }
 
 /// A durable SQL table store over a [`Device`].
@@ -997,6 +798,26 @@ fn table_types(t: &TableMeta) -> Vec<ScalarType> {
     t.columns.iter().map(|c| c.ty).collect()
 }
 
+/// The store error of a refused transaction-table operation.
+fn fault_error(f: TxnFault) -> StoreError {
+    match f {
+        TxnFault::State => state_error("transaction is not active"),
+        TxnFault::Limit(message) => limit(message),
+        TxnFault::Overflow(message) => overflow(message),
+        TxnFault::Conflict(owner) => StoreError::new(
+            StoreErrorKind::Conflict,
+            format!("row is locked by transaction {owner}"),
+        ),
+        TxnFault::Deleted => {
+            StoreError::new(StoreErrorKind::NotFound, "row deleted by this transaction")
+        }
+        TxnFault::Serialization => serialization_failure(),
+    }
+}
+fn fault<T>(r: TxnResult<T>) -> StoreResult<T> {
+    r.map_err(fault_error)
+}
+
 fn serialization_failure() -> StoreError {
     StoreError::new(
         StoreErrorKind::Serialization,
@@ -1287,22 +1108,11 @@ impl<D: Device> Store<D> {
     /// Commits durable now: advance the visible snapshot.
     fn refresh_visible(&self) {
         let durable = self.core.io().log.durable_lsn();
-        let mut t = self.txns();
-        while let Some(&(lsn, ts)) = t.pending.front() {
-            if lsn > durable {
-                break;
-            }
-            t.visible_ts = ts;
-            t.pending.pop_front();
-        }
-        t.prune();
+        self.txns().refresh_visible(durable);
     }
     /// Every snapshot a present or future transaction can read.
     fn snapshots(&self) -> BTreeSet<u64> {
-        let t = self.txns();
-        let mut out: BTreeSet<u64> = t.active.values().map(|s| s.snapshot).collect();
-        out.insert(t.visible_ts);
-        out
+        self.txns().snapshots()
     }
     fn reader(&self) -> Reader<'_, D> {
         Reader {
@@ -1614,23 +1424,7 @@ impl<D: Device> Store<D> {
     pub fn begin_with(&self, isolation: Isolation) -> StoreResult<Txn> {
         self.check_usable()?;
         self.refresh_visible();
-        let mut t = self.txns();
-        if t.active.len() >= self.limits.max_active_txns {
-            return Err(limit("too many active transactions"));
-        }
-        let id = t.next_txn;
-        t.next_txn = id
-            .checked_add(1)
-            .ok_or_else(|| overflow("transaction ids"))?;
-        let snapshot = t.visible_ts;
-        t.active.insert(
-            id,
-            TxnState {
-                snapshot,
-                ssi: (isolation == Isolation::Serializable).then(Ssi::default),
-                ..TxnState::default()
-            },
-        );
+        let (id, snapshot) = fault(self.txns().begin(isolation, self.limits.max_active_txns))?;
         Ok(Txn {
             id,
             store: self.id,
@@ -1673,21 +1467,10 @@ impl<D: Device> Store<D> {
         let t = view.table(table)?;
         Self::validate_row(t, row)?;
         let tid = t.id;
-        let mut g = self.txns();
-        let st = &mut *g;
-        let state = st
-            .active
-            .get_mut(&txn.id)
-            .ok_or_else(|| state_error("transaction is not active"))?;
-        if state.writes.len() >= self.limits.max_txn_writes {
-            return Err(limit("transaction write limit"));
-        }
-        let next = st.next_rowid.entry(tid).or_insert(1);
-        let rowid = *next;
-        *next = rowid.checked_add(1).ok_or_else(|| overflow("row ids"))?;
-        st.locks.insert((tid, rowid), txn.id);
-        state.writes.insert((tid, rowid), Some(row.to_vec()));
-        Ok(rowid)
+        fault(
+            self.txns()
+                .insert_row(txn.id, tid, row, self.limits.max_txn_writes),
+        )
     }
     /// Replaces a row visible to the transaction.
     pub fn update(&self, txn: &mut Txn, table: &str, rowid: u64, row: &[Value]) -> StoreResult<()> {
@@ -1716,52 +1499,29 @@ impl<D: Device> Store<D> {
         rowid: u64,
         row: Option<Vec<Value>>,
     ) -> StoreResult<()> {
-        let snapshot = {
-            let mut g = self.txns();
-            let st = &mut *g;
-            let state = st
-                .active
-                .get_mut(&txn.id)
-                .ok_or_else(|| state_error("transaction is not active"))?;
-            if let Some(&owner) = st.locks.get(&(tid, rowid)) {
-                if owner != txn.id {
-                    return Err(StoreError::new(
-                        StoreErrorKind::Conflict,
-                        format!("row {rowid} is locked by transaction {owner}"),
-                    ));
-                }
+        let locked = self
+            .txns()
+            .lock_write(txn.id, tid, rowid, &row, self.limits.max_txn_writes);
+        let snapshot = match locked {
+            Ok(Lock::Done) => return Ok(()),
+            Ok(Lock::Check(snapshot)) => snapshot,
+            Err(TxnFault::Conflict(owner)) => {
+                return Err(StoreError::new(
+                    StoreErrorKind::Conflict,
+                    format!("row {rowid} is locked by transaction {owner}"),
+                ));
             }
-            match state.writes.get(&(tid, rowid)).map(Option::is_some) {
-                Some(false) => {
-                    return Err(StoreError::new(
-                        StoreErrorKind::NotFound,
-                        "row deleted by this transaction",
-                    ));
-                }
-                Some(true) => {
-                    state.writes.insert((tid, rowid), row);
-                    return Ok(());
-                }
-                None => {}
-            }
-            if state.writes.len() >= self.limits.max_txn_writes {
-                return Err(limit("transaction write limit"));
-            }
-            st.locks.insert((tid, rowid), txn.id);
-            state.snapshot
+            Err(f) => return Err(fault_error(f)),
         };
         let checked = self.check_writable(tid, rowid, snapshot);
         let mut g = self.txns();
-        let st = &mut *g;
         match checked {
             Ok(old) => {
-                let state = st.active.get_mut(&txn.id).expect("active");
-                state.writes.insert((tid, rowid), row);
-                state.old_rows.insert((tid, rowid), old);
+                g.finish_write(txn.id, tid, rowid, row, old);
                 Ok(())
             }
             Err(e) => {
-                st.locks.remove(&(tid, rowid));
+                g.release_lock(tid, rowid);
                 Err(e)
             }
         }
@@ -1869,18 +1629,7 @@ impl<D: Device> Store<D> {
         // find newer than its snapshot, never neither (an uninstalled
         // insert is in no tree and holds no lock a read would meet).
         let _w = (txn.isolation == Isolation::Serializable).then(|| lock(&self.writer));
-        let mut t = self.txns();
-        let state = t
-            .active
-            .get_mut(&txn.id)
-            .ok_or_else(|| state_error("transaction is not active"))?;
-        match state.ssi.as_mut() {
-            Some(ssi) => {
-                add(&mut ssi.reads);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        fault(self.txns().siread(txn.id, add))
     }
 
     /// Every row the transaction sees, by row id.
@@ -2019,14 +1768,8 @@ impl<D: Device> Store<D> {
     pub fn abort(&self, mut txn: Txn) -> StoreResult<()> {
         self.check_usable()?;
         self.check_store(&txn)?;
-        let mut t = self.txns();
-        if t.active.remove(&txn.id).is_none() {
-            return Err(state_error("transaction is not active"));
-        }
+        fault(self.txns().abort(txn.id))?;
         txn.finished = true;
-        t.locks.retain(|_, owner| *owner != txn.id);
-        t.forget(txn.id);
-        t.prune();
         Ok(())
     }
 
@@ -2048,30 +1791,14 @@ impl<D: Device> Store<D> {
         self.check_usable()?;
         self.check_store(&txn)?;
         let serializable = txn.isolation == Isolation::Serializable;
-        let read_only = {
-            let t = self.txns();
-            let state = t
-                .active
-                .get(&txn.id)
-                .ok_or_else(|| state_error("transaction is not active"))?;
-            state.writes.is_empty()
-        };
+        let read_only = fault(self.txns().is_read_only(txn.id))?;
         if read_only {
             let mut t = self.txns();
-            let state = t.active.remove(&txn.id).expect("active");
+            let end = self.view().meta.last_ts;
+            let snapshot = fault(t.commit_read_only(txn.id, end));
             txn.finished = true;
-            if let Some(ssi) = state.ssi {
-                let end = self.view().meta.last_ts;
-                t.done.insert(txn.id, Done { end, ssi });
-                if t.dangerous(&t.done[&txn.id].ssi) {
-                    t.forget(txn.id);
-                    t.prune();
-                    return Err(serialization_failure());
-                }
-                t.prune();
-            }
             return Ok(Commit {
-                ts: state.snapshot,
+                ts: snapshot?,
                 lsn: 0,
                 durable: true,
             });
@@ -2085,56 +1812,9 @@ impl<D: Device> Store<D> {
             .ok_or_else(|| overflow("commit timestamps"))?;
         let state = {
             let mut t = self.txns();
-            let mut state = t.active.remove(&txn.id).expect("active");
+            let begun = t.commit_begin(txn.id, ts);
             txn.finished = true;
-            if let Some(ssi) = state.ssi.take() {
-                // The committer joins the retained set before its versions
-                // can be seen, so readers find it by timestamp or lock.
-                t.done.insert(txn.id, Done { end: ts, ssi });
-                t.done_by_ts.insert(ts, txn.id);
-                let readers: Vec<u64> = t
-                    .active
-                    .iter()
-                    .filter(|(_, a)| {
-                        a.ssi.as_ref().is_some_and(|ssi| {
-                            state.writes.iter().any(|(&(tid, rowid), new)| {
-                                let old = state.old_rows.get(&(tid, rowid));
-                                ssi.reads
-                                    .hit(tid, rowid, old.map(Vec::as_slice), new.as_deref())
-                            })
-                        })
-                    })
-                    .map(|(&id, _)| id)
-                    .chain(
-                        t.done
-                            .iter()
-                            .filter(|(&id, d)| {
-                                id != txn.id
-                                    && state.snapshot < d.end
-                                    && state.writes.iter().any(|(&(tid, rowid), new)| {
-                                        let old = state.old_rows.get(&(tid, rowid));
-                                        d.ssi.reads.hit(
-                                            tid,
-                                            rowid,
-                                            old.map(Vec::as_slice),
-                                            new.as_deref(),
-                                        )
-                                    })
-                            })
-                            .map(|(&id, _)| id),
-                    )
-                    .collect();
-                for r in readers {
-                    t.edge(r, txn.id);
-                }
-                if t.dangerous(&t.done[&txn.id].ssi) {
-                    t.forget(txn.id);
-                    t.locks.retain(|_, owner| *owner != txn.id);
-                    t.prune();
-                    return Err(serialization_failure());
-                }
-            }
-            state
+            fault(begun)?
         };
         let r = self.commit_group(&mut w, txn.id, ts, &state);
         let r = self.poison_on(r);
@@ -2142,22 +1822,11 @@ impl<D: Device> Store<D> {
             Ok(x) => x,
             Err(e) => {
                 drop(w);
-                let mut t = self.txns();
-                if serializable {
-                    t.forget(txn.id);
-                }
-                t.locks.retain(|_, owner| *owner != txn.id);
-                t.prune();
+                self.txns().commit_failed(txn.id, serializable);
                 return Err(e);
             }
         };
-        // Locks are released only after the versions are installed, so a
-        // later writer of the same row sees this commit's version.
-        {
-            let mut t = self.txns();
-            t.locks.retain(|_, owner| *owner != txn.id);
-            t.pending.push_back((lsn, ts));
-        }
+        self.txns().commit_finish(txn.id, lsn, ts);
         drop(w);
         self.refresh_visible();
         self.txns().prune();
@@ -2784,8 +2453,10 @@ pub fn bench_leaf_rebuild(pages: &[Vec<u8>]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::txns::{Done, Ssi};
     use super::*;
     use crate::device::SimDevice;
+    use std::collections::VecDeque;
 
     /// A walk paused at its first leaf while commits grow the tree follows
     /// the new right-sibling links past the page count it started with.

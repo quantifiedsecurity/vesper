@@ -12,9 +12,8 @@
 //! No syscall runs between the two reads of a window. Hosts without a hardware
 //! PMU, or with RDPMC denied, report a typed [`Unavailable`].
 use crate::linux::{
-    ANY_CPU, ATTR_EXCLUDE_HV, ATTR_EXCLUDE_KERNEL, ATTR_PINNED, Attr, CURRENT_THREAD, NO_GROUP,
-    PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS, PERF_FLAG_FD_CLOEXEC, event_id, identity,
-    next_origin, os_error,
+    ANY_CPU, Attr, CURRENT_THREAD, NO_GROUP, PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS,
+    PERF_FLAG_FD_CLOEXEC, event_id, identity, next_origin, os_error,
 };
 use crate::{
     COUNTER_PAIR, CYCLES_SLOT, CounterDelta, INSTRUCTIONS_SLOT, Provider, Unavailable,
@@ -22,7 +21,6 @@ use crate::{
 };
 use std::{
     marker::PhantomData,
-    mem,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     ptr::NonNull,
     rc::Rc,
@@ -39,8 +37,10 @@ const TIME_ENABLED: usize = 24;
 const TIME_RUNNING: usize = 32;
 const CAPABILITIES: usize = 40;
 const PMC_WIDTH: usize = 48;
+#[cfg(any(test, not(vesper_port)))]
 const CAP_USER_RDPMC: u64 = 1 << 2;
 const MAX_RETRIES: usize = 1024;
+#[cfg(any(test, not(vesper_port), target_arch = "aarch64"))]
 /// arm_pmuv3 hardware number of `PMCCNTR_EL0`; the page reports it as 32
 /// (`index` is the counter number plus one). `PMEVCNTR0..30_EL0` are 0..=30.
 const ARMV8_PMU_CYCLE_IDX: u32 = 31;
@@ -62,10 +62,60 @@ pub(crate) struct Reading {
     pub(crate) time_running: u64,
 }
 
+#[cfg(any(test, not(vesper_port)))]
 pub(crate) fn sign_extend(raw: u64, width: u16) -> i64 {
     let shift = u64::BITS - u32::from(width);
     ((raw << shift) as i64) >> shift
 }
+
+#[cfg(any(test, not(vesper_port)))]
+fn rust_page(
+    caps: u64,
+    index: u32,
+    width: u16,
+    arm: bool,
+    offset: u64,
+    read: impl FnOnce(u32) -> u64,
+) -> Result<u64, UnavailableReason> {
+    if caps & CAP_USER_RDPMC == 0 {
+        Err(UnavailableReason::RdpmcNotPermitted)
+    } else if index == 0 {
+        Err(UnavailableReason::NotScheduled)
+    } else if (arm && index > ARMV8_PMU_CYCLE_IDX + 1) || width == 0 || u32::from(width) > u64::BITS
+    {
+        Err(UnavailableReason::InvalidMetadata)
+    } else {
+        Ok(offset.wrapping_add(sign_extend(read(index - 1), width) as u64))
+    }
+}
+
+#[cfg(vesper_port)]
+fn vesper_page(
+    caps: u64,
+    index: u32,
+    width: u16,
+    arm: bool,
+    offset: u64,
+    read: impl FnOnce(u32) -> u64,
+) -> Result<u64, UnavailableReason> {
+    const NOT_PERMITTED: u32 = 1;
+    const NOT_SCHEDULED: u32 = 2;
+    match crate::binding::pmu_page_status(caps, index, width, arm) {
+        0 => Ok(crate::binding::pmu_page_count(
+            offset,
+            read(index - 1),
+            width,
+        )),
+        NOT_PERMITTED => Err(UnavailableReason::RdpmcNotPermitted),
+        NOT_SCHEDULED => Err(UnavailableReason::NotScheduled),
+        _ => Err(UnavailableReason::InvalidMetadata),
+    }
+}
+
+#[cfg(not(vesper_port))]
+use rust_page as sample_page;
+#[cfg(vesper_port)]
+use vesper_page as sample_page;
 
 /// The kernel's user-space read loop. `rdpmc` receives the hardware counter
 /// number (`index - 1`) and must only be called once the page grants RDPMC.
@@ -79,27 +129,22 @@ pub(crate) fn read_page(
         let caps = page.u64_at(CAPABILITIES);
         let index = page.u32_at(INDEX);
         let width = page.u16_at(PMC_WIDTH);
-        let offset = page.u64_at(OFFSET) as i64;
+        let offset = page.u64_at(OFFSET);
         let enabled = page.u64_at(TIME_ENABLED);
         let running = page.u64_at(TIME_RUNNING);
-        let result = if caps & CAP_USER_RDPMC == 0 {
-            Err(UnavailableReason::RdpmcNotPermitted)
-        } else if index == 0 {
-            Err(UnavailableReason::NotScheduled)
-        } else if cfg!(target_arch = "aarch64") && index > ARMV8_PMU_CYCLE_IDX + 1 {
-            // AArch64 has PMEVCNTR0..30_EL0 (indices 1..=31) and PMCCNTR_EL0 (32).
-            Err(UnavailableReason::InvalidMetadata)
-        } else if width == 0 || u32::from(width) > u64::BITS {
-            Err(UnavailableReason::InvalidMetadata)
-        } else {
-            let pmc = sign_extend(rdpmc(index - 1), width);
-            // The kernel defines the count as this two's-complement sum.
-            Ok(Reading {
-                count: offset.wrapping_add(pmc) as u64,
-                time_enabled: enabled,
-                time_running: running,
-            })
-        };
+        let result = sample_page(
+            caps,
+            index,
+            width,
+            cfg!(target_arch = "aarch64"),
+            offset,
+            &mut rdpmc,
+        )
+        .map(|count| Reading {
+            count,
+            time_enabled: enabled,
+            time_running: running,
+        });
         compiler_fence(Ordering::SeqCst);
         if page.u32_at(LOCK) == seq {
             return result.map_err(|reason| Unavailable::new(reason, "rdpmc page"));
@@ -163,7 +208,14 @@ fn map(fd: &OwnedFd) -> Result<Mapping, Unavailable> {
         .ok_or_else(|| Unavailable::new(UnavailableReason::OsError, "perf mmap"))
 }
 
+pub(super) fn rdpmc_attr_vesper(config: u64, leader: Option<RawFd>) -> Attr {
+    crate::binding::pmu_rdpmc_attr(config, USER_ACCESS_CONFIG1, leader.is_none()).into()
+}
+
+#[cfg(test)]
 pub(super) fn rdpmc_attr(config: u64, leader: Option<RawFd>) -> Attr {
+    use crate::linux::reference_flags::{ATTR_EXCLUDE_HV, ATTR_EXCLUDE_KERNEL, ATTR_PINNED};
+    use std::mem;
     Attr {
         size: mem::size_of::<Attr>() as u32,
         config,
@@ -178,7 +230,7 @@ pub(super) fn rdpmc_attr(config: u64, leader: Option<RawFd>) -> Attr {
 }
 
 fn open(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = rdpmc_attr(config, leader);
+    let attr = rdpmc_attr_vesper(config, leader);
     // SAFETY: as in the group-read provider: initialized v0 attr, current
     // task on any CPU, owned live leader FD, PERF_FLAG_FD_CLOEXEC.
     let fd = unsafe {
@@ -297,20 +349,19 @@ pub struct RdpmcCounters {
     // Mappings drop (unmap) before the FDs close.
     pages: [Mapping; COUNTER_PAIR],
     _fds: [OwnedFd; COUNTER_PAIR],
-    origin: u64,
-    generation: u64,
-    active: Option<u64>,
-    process: libc::pid_t,
-    thread: libc::pid_t,
+    session: crate::session::Session,
     _thread_bound: PhantomData<Rc<()>>,
 }
 /// Authority for one window; neither Clone nor publicly minted.
 pub struct RdpmcSnapshot {
-    origin: u64,
-    generation: u64,
-    counts: [u64; COUNTER_PAIR],
+    ticket: crate::session::Ticket,
     start: Instant,
     _thread_bound: PhantomData<Rc<()>>,
+}
+
+fn current_owner() -> u64 {
+    let (process, thread) = identity();
+    (u64::from(process as u32) << u32::BITS) | u64::from(thread as u32)
 }
 
 impl RdpmcCounters {
@@ -327,34 +378,20 @@ impl RdpmcCounters {
             ));
         }
         let pages = [map(&leader)?, map(&member)?];
-        let (process, thread) = identity();
         let counters = Self {
             pages,
             _fds: [leader, member],
-            origin,
-            generation: 0,
-            active: None,
-            process,
-            thread,
+            session: crate::session::Session::new(origin, current_owner()),
             _thread_bound: PhantomData,
         };
-        counters.read()?;
+        Self::read(&counters.pages)?;
         Ok(counters)
     }
-    fn read(&self) -> Result<[Reading; COUNTER_PAIR], Unavailable> {
+    fn read(pages: &[Mapping; COUNTER_PAIR]) -> Result<[Reading; COUNTER_PAIR], Unavailable> {
         Ok([
-            read_page(&self.pages[CYCLES_SLOT], rdpmc)?,
-            read_page(&self.pages[INSTRUCTIONS_SLOT], rdpmc)?,
+            read_page(&pages[CYCLES_SLOT], rdpmc)?,
+            read_page(&pages[INSTRUCTIONS_SLOT], rdpmc)?,
         ])
-    }
-    fn check_owner(&self) -> Result<(), Unavailable> {
-        if identity() != (self.process, self.thread) {
-            return Err(Unavailable::new(
-                UnavailableReason::WrongProcessOrThread,
-                "owning process/thread",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -374,28 +411,21 @@ impl WindowObserver for RdpmcCounters {
     type Observation = CounterDelta;
     type Error = Unavailable;
     fn before_window(&mut self, _: Invocation, _: usize) -> Result<RdpmcSnapshot, Unavailable> {
-        self.check_owner()?;
-        if self.active.is_some() {
-            return Err(Unavailable::new(
-                UnavailableReason::InvalidState,
-                "before_window",
-            ));
-        }
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Unavailable::new(UnavailableReason::Exhausted, "window generation"))?;
-        let start = Instant::now();
-        let readings = self.read()?;
-        self.generation = generation;
-        self.active = Some(generation);
+        let (start, ticket) =
+            self.session
+                .begin(current_owner(), "owning process/thread", || {
+                    let start = Instant::now();
+                    let readings = Self::read(&self.pages)?;
+                    Ok((
+                        start,
+                        [
+                            readings[CYCLES_SLOT].count,
+                            readings[INSTRUCTIONS_SLOT].count,
+                        ],
+                    ))
+                })?;
         Ok(RdpmcSnapshot {
-            origin: self.origin,
-            generation,
-            counts: [
-                readings[CYCLES_SLOT].count,
-                readings[INSTRUCTIONS_SLOT].count,
-            ],
+            ticket,
             start,
             _thread_bound: PhantomData,
         })
@@ -405,20 +435,13 @@ impl WindowObserver for RdpmcCounters {
         token: RdpmcSnapshot,
         _: WindowCompletion,
     ) -> Result<CounterDelta, Unavailable> {
-        self.check_owner()?;
-        if token.origin != self.origin || self.active != Some(token.generation) {
-            return Err(Unavailable::new(
-                UnavailableReason::ForeignOrStaleToken,
-                "after_window",
-            ));
-        }
-        self.active = None;
-        let readings = self.read()?;
+        self.session.take(Some(current_owner()), &token.ticket)?;
+        let readings = Self::read(&self.pages)?;
         let nanos = u64::try_from(token.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         fully_scheduled(&readings)?;
         checked_delta(
             Provider::LinuxRdpmc,
-            token.counts,
+            token.ticket.counts,
             [
                 readings[CYCLES_SLOT].count,
                 readings[INSTRUCTIONS_SLOT].count,
@@ -432,6 +455,84 @@ impl WindowObserver for RdpmcCounters {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn page_policy_matches_rust() {
+        let mut cases = 0;
+        for arm in [false, true] {
+            for caps in [0, CAP_USER_RDPMC, !CAP_USER_RDPMC, u64::MAX] {
+                for index in [0, 1, 31, 32, 33, u32::MAX] {
+                    for width in (0..=65).chain([u16::MAX]) {
+                        for offset in [0, 1, i64::MAX as u64, u64::MAX] {
+                            for raw in [
+                                0,
+                                1,
+                                1u64 << width.saturating_sub(1).min(63),
+                                0xdead_beef_1357_2468,
+                                u64::MAX,
+                            ] {
+                                let mut expected = None;
+                                let mut actual = None;
+                                let want = rust_page(caps, index, width, arm, offset, |i| {
+                                    expected = Some(i);
+                                    raw
+                                });
+                                let got = vesper_page(caps, index, width, arm, offset, |i| {
+                                    actual = Some(i);
+                                    raw
+                                });
+                                assert_eq!(
+                                    (got, actual),
+                                    (want, expected),
+                                    "arm={arm} caps={caps} index={index} width={width} offset={offset} raw={raw}"
+                                );
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 64320);
+        println!("\nflip-gate differential differences=0 cases={cases}");
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "release ABBA timing excluding volatile reads and hardware instructions"]
+    fn abba_page_policy() {
+        use std::hint::black_box;
+        const ROUNDS: usize = 30;
+        const SAMPLES: u64 = 500_000;
+        fn arm<const VESPER: bool>(samples: u64) -> u128 {
+            let start = Instant::now();
+            for n in 0..samples {
+                let (caps, index, width, arch, offset) =
+                    black_box((CAP_USER_RDPMC, 1, 48, false, n));
+                let read = |i| black_box(n + u64::from(i));
+                let count = if VESPER {
+                    vesper_page(caps, index, width, arch, offset, read)
+                } else {
+                    rust_page(caps, index, width, arch, offset, read)
+                };
+                black_box(count.unwrap());
+            }
+            start.elapsed().as_nanos()
+        }
+        const WARMUP: u64 = 10_000;
+        arm::<false>(WARMUP);
+        arm::<true>(WARMUP);
+        let mut pairs = Vec::new();
+        for _ in 0..ROUNDS {
+            let a = arm::<false>(SAMPLES);
+            let b = arm::<true>(SAMPLES);
+            let c = arm::<true>(SAMPLES);
+            let d = arm::<false>(SAMPLES);
+            pairs.push(format!("{}:{}", a + d, b + c));
+        }
+        println!("\nflip-gate pairs page_policy {}", pairs.join(" "));
+    }
 
     /// A page whose lock advances on a scripted number of reads.
     struct Scripted {

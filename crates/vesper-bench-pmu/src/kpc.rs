@@ -122,18 +122,13 @@ pub struct KpcCounters {
     fixed: u32,
     previous_counting: u32,
     previous_thread_counting: u32,
-    origin: u64,
-    generation: u64,
-    active: Option<u64>,
-    thread: u64,
+    session: crate::session::Session,
     // Released after Drop has restored the saved classes.
     _ownership: Ownership,
     _thread_bound: PhantomData<Rc<()>>,
 }
 pub struct KpcSnapshot {
-    origin: u64,
-    generation: u64,
-    counts: [u64; COUNTER_PAIR],
+    ticket: crate::session::Ticket,
     start: Instant,
     _thread_bound: PhantomData<Rc<()>>,
 }
@@ -200,10 +195,7 @@ impl KpcCounters {
             previous_counting,
             previous_thread_counting,
             _ownership: ownership,
-            origin,
-            generation: 0,
-            active: None,
-            thread: thread_id(),
+            session: crate::session::Session::new(origin, thread_id()),
             _thread_bound: PhantomData,
         };
         // Add the fixed class to whatever was already counting.
@@ -225,16 +217,15 @@ impl KpcCounters {
                 "kpc_set_thread_counting",
             ));
         }
-        counters.read()?;
+        Self::read(&counters.symbols, counters.fixed)?;
         Ok(counters)
     }
-    fn read(&self) -> Result<[u64; COUNTER_PAIR], Unavailable> {
+    fn read(symbols: &Symbols, fixed: u32) -> Result<[u64; COUNTER_PAIR], Unavailable> {
         let mut buffer = [0u64; MAX_COUNTERS];
         // SAFETY: buffer holds MAX_COUNTERS >= fixed entries; tid 0 is the
         // calling thread.
-        let status = unsafe {
-            (self.symbols.get_thread_counters)(CURRENT_THREAD, self.fixed, buffer.as_mut_ptr())
-        };
+        let status =
+            unsafe { (symbols.get_thread_counters)(CURRENT_THREAD, fixed, buffer.as_mut_ptr()) };
         if status != 0 {
             return Err(Unavailable::new(
                 UnavailableReason::OsError,
@@ -259,30 +250,12 @@ impl WindowObserver for KpcCounters {
     type Observation = CounterDelta;
     type Error = Unavailable;
     fn before_window(&mut self, _: Invocation, _: usize) -> Result<KpcSnapshot, Unavailable> {
-        if thread_id() != self.thread {
-            return Err(Unavailable::new(
-                UnavailableReason::WrongProcessOrThread,
-                "owning thread",
-            ));
-        }
-        if self.active.is_some() {
-            return Err(Unavailable::new(
-                UnavailableReason::InvalidState,
-                "before_window",
-            ));
-        }
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Unavailable::new(UnavailableReason::Exhausted, "window generation"))?;
-        let start = Instant::now();
-        let counts = self.read()?;
-        self.generation = generation;
-        self.active = Some(generation);
+        let (start, ticket) = self.session.begin(thread_id(), "owning thread", || {
+            let start = Instant::now();
+            Ok((start, Self::read(&self.symbols, self.fixed)?))
+        })?;
         Ok(KpcSnapshot {
-            origin: self.origin,
-            generation,
-            counts,
+            ticket,
             start,
             _thread_bound: PhantomData,
         })
@@ -292,15 +265,9 @@ impl WindowObserver for KpcCounters {
         token: KpcSnapshot,
         _: WindowCompletion,
     ) -> Result<CounterDelta, Unavailable> {
-        if token.origin != self.origin || self.active != Some(token.generation) {
-            return Err(Unavailable::new(
-                UnavailableReason::ForeignOrStaleToken,
-                "after_window",
-            ));
-        }
-        self.active = None;
-        let after = self.read()?;
+        self.session.take(None, &token.ticket)?;
+        let after = Self::read(&self.symbols, self.fixed)?;
         let nanos = u64::try_from(token.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        checked_delta(Provider::MacosKpc, token.counts, after, nanos)
+        checked_delta(Provider::MacosKpc, token.ticket.counts, after, nanos)
     }
 }

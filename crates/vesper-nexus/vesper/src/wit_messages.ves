@@ -1,0 +1,203 @@
+// Render input errors from original source spans. Ordinary token checks
+// share the same spelling across selector and declaration diagnostics.
+use self::binary::Cursor;
+use self::wit::{
+    Document,
+    IDENT,
+    NUMBER,
+    KEYWORD,
+    PERCENT,
+    UNDERSCORE,
+    QUOTE,
+    APOSTROPHE,
+    DASH,
+    PLUS,
+    STAR,
+    SLASH,
+    AT,
+    CLOSE,
+    ZERO,
+    COLON,
+    DOT,
+    PARSE,
+    HEX,
+    RADIX,
+    eat,
+    token,
+};
+use self::wit_types::{raw, text};
+
+pub fn reject(inout dst: ChunkSeq[u8], in reason: Str) eff [Fail[u64]] {
+    text(inout dst, in reason);
+    Fail::raise(PARSE);
+}
+
+const HEX_DIGITS: Str = "0123456789abcdef";
+const BACKTICK: u8 = 96;
+pub const NAME: Str = "an identifier or string";
+const INTEGER: Str = "an integer";
+const TRAILING: Str = "trailing tokens in path specifier";
+
+pub fn selector_prefix(in spec: Slice[u8], inout dst: ChunkSeq[u8]) {
+    text(inout dst, in "failed to parse world specifier `");
+    dst.extend(in spec);
+    text(inout dst, in "`: ");
+}
+
+pub fn write_scalar(value: u32, inout dst: ChunkSeq[u8]) {
+    text(inout dst, in "'\\u{");
+    write_number(widen_u64(value), HEX, inout dst);
+    text(inout dst, in "}'");
+}
+
+pub fn write_number(scalar: u64, radix: u64, inout dst: ChunkSeq[u8]) {
+    let digits = HEX_DIGITS.as_bytes();
+    let mut place: u64 = 1;
+    let limit = if radix == HEX {
+        scalar / HEX
+    } else {
+        scalar / RADIX
+    };
+    while place <= limit {
+        place = place *% if radix == HEX { HEX } else { RADIX };
+    }
+    while place > 0 {
+        let value = scalar / place;
+        if radix == HEX {
+            dst.push(digits.try_get(value % HEX).unwrap_or(ZERO));
+            place = place / HEX;
+        } else {
+            dst.push(digits.try_get(value % RADIX).unwrap_or(ZERO));
+            place = place / RADIX;
+        }
+    }
+}
+
+pub fn expected(
+    in b: Slice[u8],
+    in doc: Document,
+    c: Cursor,
+    in wanted: Str,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    text(inout dst, in "expected ");
+    text(inout dst, in wanted);
+    text(inout dst, in ", found ");
+    if c.pos >= c.end {
+        text(inout dst, in "eof");
+        return;
+    }
+    let t = token(in doc, c);
+    if t.kind == IDENT {
+        if t.text.pos > 0 && b.try_get(t.text.pos -% 1).unwrap_or(0) == PERCENT {
+            text(inout dst, in "an '%' identifier");
+        } else {
+            text(inout dst, in "an identifier");
+        }
+    } else if t.kind == NUMBER {
+        text(inout dst, in INTEGER);
+    } else if t.kind == QUOTE {
+        text(inout dst, in "a string literal");
+    } else if t.kind == KEYWORD || t.kind == UNDERSCORE {
+        text(inout dst, in "keyword `");
+        raw(in b, t.text, inout dst);
+        dst.push(BACKTICK);
+    } else if t.kind == DASH && b.try_get(t.text.end).unwrap_or(0) == CLOSE {
+        text(inout dst, in "`->`");
+    } else {
+        let delimiter = if t.kind == STAR
+            || t.kind == AT
+            || t.kind == SLASH
+            || t.kind == PLUS
+            || t.kind == DASH
+        {
+            BACKTICK
+        } else {
+            APOSTROPHE
+        };
+        dst.push(delimiter);
+        dst.push(t.kind);
+        dst.push(delimiter);
+    }
+}
+
+pub fn syntax_error(
+    in b: Slice[u8],
+    in doc: Document,
+    c: Cursor,
+    in wanted: Str,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    // A signature span excludes the following semicolon. It is still the
+    // next source token if the parser was expecting another parameter.
+    let source = Cursor { pos: c.pos, end: doc.tokens.len() };
+    expected(in b, in doc, source, in wanted, inout dst);
+    Fail::raise(PARSE);
+}
+
+fn version_number(
+    in b: Slice[u8],
+    in doc: Document,
+    inout c: Cursor,
+    in part: Str,
+    inout dst: ChunkSeq[u8]
+) -> bool eff [Fail[u64]] {
+    let start = c;
+    if !eat(in doc, inout c, NUMBER) {
+        expected(in b, in doc, c, in INTEGER, inout dst);
+        return false;
+    }
+    let span = token(in doc, start).text;
+    if span.end > span.pos +% 1 && b.try_get(span.pos).unwrap_or(ZERO) == ZERO {
+        text(inout dst, in "invalid leading zero in ");
+        text(inout dst, in part);
+        text(inout dst, in " version number");
+        return false;
+    }
+    true
+}
+
+// Only reached after use_path rejected the selector. Leave unrecognised
+// semantic version errors without detail instead of guessing the reason.
+pub fn selector_error(
+    in spec: Slice[u8],
+    in doc: Document,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    selector_prefix(in spec, inout dst);
+    let mut c = Cursor { pos: 0, end: doc.tokens.len() };
+    if !eat(in doc, inout c, IDENT) {
+        return expected(in spec, in doc, c, in NAME, inout dst);
+    }
+    if !eat(in doc, inout c, COLON) {
+        return text(inout dst, in TRAILING);
+    }
+    if !eat(in doc, inout c, IDENT) {
+        return expected(in spec, in doc, c, in NAME, inout dst);
+    }
+    if !eat(in doc, inout c, SLASH) {
+        return expected(in spec, in doc, c, in "`/`", inout dst);
+    }
+    if !eat(in doc, inout c, IDENT) {
+        return expected(in spec, in doc, c, in NAME, inout dst);
+    }
+    if !eat(in doc, inout c, AT) {
+        return text(inout dst, in TRAILING);
+    }
+    if !version_number(in spec, in doc, inout c, in "major", inout dst) {
+        return;
+    }
+    if !eat(in doc, inout c, DOT) {
+        return expected(in spec, in doc, c, in "'.'", inout dst);
+    }
+    if !version_number(in spec, in doc, inout c, in "minor", inout dst) {
+        return;
+    }
+    if !eat(in doc, inout c, DOT) {
+        return expected(in spec, in doc, c, in "'.'", inout dst);
+    }
+    if !version_number(in spec, in doc, inout c, in "patch", inout dst) {
+        return;
+    }
+    dst.clear();
+}

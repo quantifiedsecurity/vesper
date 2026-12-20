@@ -4,10 +4,33 @@
 #![allow(clippy::needless_range_loop)]
 
 use vesper_kinetic::diff::{
-    DiffConstraint, DiffError, DiffParticle, DiffScene, gradients, simulate,
+    DiffConstraint, DiffError, DiffOptions, DiffParticle, DiffScene, FinalState, Gradients,
+    gradients_with, simulate_with,
 };
 use vesper_kinetic::{Body, DistanceConstraint, SphereCollider, World, WorldConfig};
 use vesper_tensor::host::Storage;
+
+mod replay_support;
+
+/// The first `simulate` and `gradients` answer of every test, as the Rust
+/// model returned them.
+const RECORDED: &str = include_str!("data/diff.golden");
+
+fn simulate(scene: &DiffScene) -> Result<FinalState, DiffError> {
+    let got = simulate_with(scene, &DiffOptions::default());
+    replay_support::replay(RECORDED, "simulate", &format!("{got:?}"));
+    got
+}
+
+fn gradients(
+    scene: &DiffScene,
+    seed_pos: &[[f64; 3]],
+    seed_vel: &[[f64; 3]],
+) -> Result<Gradients, DiffError> {
+    let got = gradients_with(scene, &DiffOptions::default(), seed_pos, seed_vel);
+    replay_support::replay(RECORDED, "gradients", &format!("{:?}", got.clone()));
+    got.map(|c| c.gradients)
+}
 
 fn chain() -> DiffScene {
     let mut particles = vec![DiffParticle {
@@ -242,4 +265,51 @@ fn malformed_scenes_are_typed_errors() {
     );
     let s = chain();
     assert_eq!(gradients(&s, &[], &[]), Err(DiffError::SeedLength));
+}
+
+#[test]
+fn a_tape_past_its_limit_is_a_typed_error() {
+    // 6000 ticks of 64 substeps record more than MAX_TAPE operations.
+    let mut s = chain();
+    s.ticks = 6000;
+    s.substeps = 64;
+    assert_eq!(
+        simulate_with(&s, &DiffOptions::default()),
+        Err(DiffError::TapeTooLarge)
+    );
+}
+
+#[test]
+fn the_loss_adds_each_component_pair_before_accumulating() {
+    // `loss += seed_pos * x + seed_vel * v` per component, in this grouping:
+    // the cancelling 1e16 pair must not be absorbed by the running sum.
+    let scene = DiffScene {
+        particles: vec![DiffParticle {
+            pos: [1.0e16, -1.0e16, 0.0],
+            vel: [0.0, 1.0, 0.0],
+            inv_mass: 0.0,
+        }],
+        constraints: Vec::new(),
+        gravity: [0.0; 3],
+        dt: 1.0 / 60.0,
+        substeps: 1,
+        ticks: 0,
+    };
+    let g = gradients_with(
+        &scene,
+        &DiffOptions::default(),
+        &[[1.0, 1.0, 0.0]],
+        &[[0.0, 1.0, 0.0]],
+    )
+    .unwrap();
+    let mut want = 0.0;
+    for (sp, x, sv, v) in [
+        (1.0, 1.0e16, 0.0, 0.0),
+        (1.0, -1.0e16, 1.0, 1.0),
+        (0.0, 0.0, 0.0, 0.0),
+    ] {
+        want += sp * x + sv * v;
+    }
+    assert_eq!(g.gradients.loss.to_bits(), f64::to_bits(want));
+    assert_eq!(want, 0.0);
 }

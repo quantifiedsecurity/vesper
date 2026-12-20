@@ -26,6 +26,6 @@ Native backends built on this core:
 - WinUI 3 on Windows: `winui-probe` and `examples/kitchen-sink` in this
   package.
 
-`tests/goldens/aura` replays the calls the former Rust tests made into the
-package, and `mutants.json` beside it lists the edits the replay must catch.
-Run it with `aspect acceptance test-goldens`.
+`tests/goldens/aura` holds recorded calls into the package with the results each
+must return, and `mutants.json` beside it lists the source edits the replay must
+catch. Run it with `aspect acceptance test-goldens`.

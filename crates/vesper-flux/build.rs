@@ -1,5 +1,5 @@
-//! Compile the Vesper library `flux` (the Loom package in vesper/) into a
-//! static library and check the committed binding (see
+//! Compile the Vesper libraries `flux`, `flux_sasl` and `flux_tls` (the Loom
+//! packages in vesper/) into static libraries and check the committed binding (see
 //! docs/maintenance/porting-a-crate.md).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -19,6 +19,14 @@ fn main() {
         };
         port.build();
     }
+    // The Kafka client's security layers are libraries of their own, so the
+    // main library stays small: SASL and stream TLS 1.3 over the crypto kernels.
+    vesper_port_harness::Port::new("flux_sasl", "vesper/sasl")
+        .binding("port/sasl_binding.rs")
+        .build();
+    vesper_port_harness::Port::new("flux_tls", "vesper/tls")
+        .binding("port/tls_binding.rs")
+        .build();
 }
 
 /// The divergence edits (mirrored in BUILD.bazel): each kernel's name, the

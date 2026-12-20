@@ -381,21 +381,35 @@ theorem Buffer.inside (buf : Buffer base byte count) {i : Nat} (lt : i < count) 
 /-- Every sub-slice is packed and resolved independently. The decoded
 length of the parent feeds the next emitted interval check. No interior
 address, length or index bound is supplied to the relation. -/
-inductive Nested (wide byte : Bool) (base : BitVec (width wide)) (count : Nat) :
-    Nat → Nat → UInt64 → UInt64 → Prop where
+inductive Traced (wide byte : Bool) (base : BitVec (width wide)) (count : Nat) :
+    List UInt64 → Nat → Nat → UInt64 → UInt64 → Prop where
   | root {p n q len : UInt64} : n.toNat = count → (count ≠ 0 → p.toNat = base.toNat) →
-    Decoded wide p n q len → Nested wide byte base count 0 count q len
-  | slice {lo hi p n first last child q len} :
-    Nested wide byte base count lo hi p n →
+    Decoded wide p n q len → Traced wide byte base count [] 0 count q len
+  | slice {starts lo hi p n first last child q len} :
+    Traced wide byte base count starts lo hi p n →
     subSlice first last n →
     emittedAddress wide byte p first = some child.toNat →
     Decoded wide child (last - first) q len →
-    Nested wide byte base count (lo + first.toNat) (lo + last.toNat) q len
+    Traced wide byte base count (first :: starts) (lo + first.toNat) (lo + last.toNat) q len
+
+/-- The logical offset of a view is the sum of its successive parent
+starts, in the same innermost-first order as the source checker. -/
+theorem Traced.offset {starts : List UInt64}
+    (path : Traced wide byte base count starts lo hi p n) :
+    lo = (starts.map UInt64.toNat).sum := by
+  induction path with
+  | root => rfl
+  | slice _ _ _ _ ih => simp [ih, Nat.add_comm]
+
+def Nested (wide byte : Bool) (base : BitVec (width wide)) (count lo hi : Nat)
+    (p n : UInt64) : Prop :=
+  ∃ starts, Traced wide byte base count starts lo hi p n
 
 theorem Nested.exact (buf : Buffer base byte count)
     (path : Nested wide byte base count lo hi p n) :
     lo + n.toNat = hi ∧ hi ≤ count ∧ (lo < hi → View wide byte base count lo hi p) := by
   have countFit := buf.countFits
+  obtain ⟨_, path⟩ := path
   induction path with
   | @root p n q len size start decoded =>
     have ptr (nz : n.toNat ≠ 0) : p.toNat < limit wide := by
@@ -404,7 +418,7 @@ theorem Nested.exact (buf : Buffer base byte count)
     obtain ⟨rfl, exact⟩ := decoded.exact (by omega) ptr
     refine ⟨by omega, Nat.le_refl _, fun pos => View.root ?_⟩
     rw [exact (by omega), start (by omega)]
-  | @slice lo hi p n first last child q len parent passed add decoded ih =>
+  | @slice starts lo hi p n first last child q len parent passed add decoded ih =>
     obtain ⟨ordered, bound⟩ := (subSlice_iff ..).mp passed
     obtain ⟨size, top, active⟩ := ih
     have diff : (last - first).toNat = last.toNat - first.toNat :=
@@ -434,6 +448,32 @@ theorem guarded_coverage (buf : Buffer base byte count)
     InSlice base (stepBytes wide byte) lo hi op ∧ op.writes = write := by
   obtain ⟨view, bound⟩ := guarded_access buf path passed
   exact request_covered view buf.fits bound issued
+
+/-- The emitted interval and element guards yield the absolute checked
+endpoints and a nonwrapping machine access, including each byte lane.
+The pointer of a one-past empty slice need not be representable. -/
+theorem guarded_byte (buf : Buffer base byte count) {parents : List UInt64}
+    (parent : Traced wide byte base count parents lo hi p n)
+    {first last child q len : UInt64} (sliceOk : subSlice first last n)
+    (add : emittedAddress wide byte p first = some child.toNat)
+    (pack : Decoded wide child (last - first) q len)
+    {optional : Bool} {index : UInt64} (passed : passes optional index len)
+    {write : Bool} {value : UInt64} {lane : Nat} {op : Op}
+    (issued : request wide byte q index write value lane = some op) :
+    SliceByte base (stepBytes wide byte) parents first last op ∧ op.writes = write := by
+  have path : Nested wide byte base count (lo + first.toNat) (lo + last.toNat) q len :=
+    ⟨_, .slice parent sliceOk add pack⟩
+  obtain ⟨size, top, _⟩ := path.exact buf
+  obtain ⟨access, mode⟩ := guarded_coverage buf path passed issued
+  have countBound : count < UInt64.size := Nat.lt_trans buf.countFits (by decide)
+  have exact (i : Nat) (fit : i ≤ count) : (UInt64.ofNat i).toNat = i := by
+    exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt fit countBound)
+  refine ⟨⟨UInt64.ofNat (lo + first.toNat), UInt64.ofNat (lo + last.toNat), ?_, ?_, ?_, ?_⟩, mode⟩
+  · rw [exact _ (by omega), parent.offset, Nat.add_comm]
+  · rw [exact _ top, parent.offset, Nat.add_comm]
+  · rw [exact _ top, stride_value]
+    exact Nat.le_trans (Nat.add_le_add_left (Nat.mul_le_mul_right _ top) _) buf.fits
+  · rwa [exact _ (by omega), exact _ top]
 
 variable {ι L : Type} [DecidableEq ι] {code : ScopedMemory.Workers.Code ι L}
     {env : Nat → Nat} {sections : ι → Section → Prop}

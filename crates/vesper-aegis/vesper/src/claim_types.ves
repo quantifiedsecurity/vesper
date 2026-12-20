@@ -1,0 +1,374 @@
+// Module claim_types of @vesper/aegis: the claim values the verifiers
+// produce and the small types they share (design section 33.2): the TEE
+// architecture, the report-data binding, the 128-byte wire claims, the SNP
+// TCB version and Intel's TCB status.
+use self::error::{AttestError, ParseError};
+use self::intel_policy::intel_tcb_converge;
+use self::reader::byte;
+use self::sigs::digest;
+
+pub const ENCLAVE_FLAG_DEBUG_DISABLED: u64 = 1;
+pub const ENCLAVE_FLAG_SMT_MITIGATED: u64 = 2;
+pub const ENCLAVE_FLAG_LEAN_VERIFIED: u64 = 4;
+
+// Size of the wire claims: 2 + 2 + 4 + 48 + 32 + 32 + 8.
+pub const CLAIMS_WIRE_LEN: u64 = 128;
+pub const REPORT_DATA_LEN: u64 = 64;
+pub const SHA256_LEN: u64 = 32;
+pub const SHA384_LEN: u64 = 48;
+pub const SHA512_LEN: u64 = 64;
+pub const CHANNEL_BINDING_LEN: u64 = 48;
+pub const DIGEST_32_LEN: u64 = 32;
+pub const CHAN_BINDING_PREFIX_LEN: u64 = 8;
+
+// The hash codes of `digest` (module sigs).
+const HASH_SHA256: u32 = 1;
+const HASH_SHA384: u32 = 2;
+const HASH_SHA512: u32 = 3;
+
+// The report-data domain separator: `vesper-aegis/report-data/v1` and a zero.
+const REPORT_DATA_DOMAIN: Str = "vesper-aegis/report-data/v1";
+
+// The architecture tags of the wire claims.
+const TAG_TDX: u64 = 1;
+const TAG_SNP: u64 = 2;
+const TAG_CCA: u64 = 3;
+
+// Byte offsets of the wire claims.
+const WIRE_TCB_SVN: u64 = 2;
+const WIRE_ENCLAVE_FLAGS: u64 = 4;
+
+pub copy enum TeeArch {
+    ArchTdx,
+    ArchSnp,
+    ArchCca,
+}
+
+pub fn arch_tag(a: TeeArch) -> u64 {
+    match a {
+        TeeArch::ArchTdx => TAG_TDX,
+        TeeArch::ArchSnp => TAG_SNP,
+        TeeArch::ArchCca => TAG_CCA,
+    }
+}
+
+pub fn arch_from_tag(tag: u64) -> Option[TeeArch] {
+    match tag {
+        TAG_TDX => Option::Some(TeeArch::ArchTdx),
+        TAG_SNP => Option::Some(TeeArch::ArchSnp),
+        TAG_CCA => Option::Some(TeeArch::ArchCca),
+        _ => Option::None,
+    }
+}
+
+pub copy enum SupplyChainEvidence {
+    ScRegisterReplay,
+    ScReportDataOnly,
+}
+
+// A register hash: the digest a measurement register extends with.
+pub copy enum RegisterHash {
+    RhSha256,
+    RhSha384,
+    RhSha512,
+}
+
+pub fn register_hash_len(h: RegisterHash) -> u64 {
+    match h {
+        RegisterHash::RhSha256 => SHA256_LEN,
+        RegisterHash::RhSha384 => SHA384_LEN,
+        RegisterHash::RhSha512 => SHA512_LEN,
+    }
+}
+
+pub fn register_hash_code(h: RegisterHash) -> u32 {
+    match h {
+        RegisterHash::RhSha256 => HASH_SHA256,
+        RegisterHash::RhSha384 => HASH_SHA384,
+        RegisterHash::RhSha512 => HASH_SHA512,
+    }
+}
+
+// `H(0^len || data || 0^(pad_to - data.len))`: the value a register holds
+// after one extension of a zeroed register with `data`.
+pub fn single_extend(h: RegisterHash, pad_to: u64, in data: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto]] {
+    let width = register_hash_len(h);
+    let mut msg = ChunkSeq::new[u8]();
+    for _ in 0..width {
+        msg.push(0);
+    }
+    msg.extend(in data);
+    if pad_to > data.len() {
+        for _ in 0..(pad_to -% data.len()) {
+            msg.push(0);
+        }
+    }
+    let mut digest_out = ChunkSeq::new[u8]();
+    for _ in 0..width {
+        digest_out.push(0);
+    }
+    digest(register_hash_code(h), in msg.as_slice(), inout digest_out.as_slice_mut());
+    digest_out
+}
+
+// Equality of two byte strings that does not stop at the first difference
+// (it does stop at a length difference, which is public).
+pub fn ct_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u64 = 0;
+    for i in 0..a.len() {
+        diff = diff | (byte(in a, i) ^ byte(in b, i));
+    }
+    diff == 0
+}
+
+// The runtime values the guest binds into its report data.
+pub struct GuestRuntimeClaims {
+    channel_binding: ChunkSeq[u8],
+    loom_lock_blake3: ChunkSeq[u8],
+    olean_spec_mif: ChunkSeq[u8],
+}
+
+// `SHA-384(domain || 0 || channel_binding || loom_lock || olean_spec_mif)`
+// followed by sixteen zero bytes: the 64 bytes a TEE report carries.
+pub fn report_data(in c: GuestRuntimeClaims) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut msg = ChunkSeq::new[u8]();
+    msg.extend(in REPORT_DATA_DOMAIN.as_bytes());
+    msg.push(0);
+    msg.extend(in c.channel_binding.as_slice());
+    msg.extend(in c.loom_lock_blake3.as_slice());
+    msg.extend(in c.olean_spec_mif.as_slice());
+    let mut data = ChunkSeq::new[u8]();
+    for _ in 0..SHA384_LEN {
+        data.push(0);
+    }
+    digest(HASH_SHA384, in msg.as_slice(), inout data.as_slice_mut());
+    for _ in SHA384_LEN..REPORT_DATA_LEN {
+        data.push(0);
+    }
+    data
+}
+
+// The four SVNs of an SNP TCB version, from the little-endian word the
+// firmware reports: bootloader (byte 0), TEE (1), SNP (6), microcode (7).
+pub copy struct SnpTcbVersion {
+    bootloader: u64,
+    tee: u64,
+    snp: u64,
+    microcode: u64,
+}
+
+const TCB_BOOTLOADER_SHIFT: u64 = 0;
+const TCB_TEE_SHIFT: u64 = 8;
+const TCB_SNP_SHIFT: u64 = 48;
+const TCB_MICROCODE_SHIFT: u64 = 56;
+const BYTE_MASK: u64 = 255;
+const BITS_PER_BYTE: u64 = 8;
+
+pub fn snp_tcb_from_u64(raw: u64) -> SnpTcbVersion {
+    SnpTcbVersion {
+        bootloader: (raw >> TCB_BOOTLOADER_SHIFT) & BYTE_MASK,
+        tee: (raw >> TCB_TEE_SHIFT) & BYTE_MASK,
+        snp: (raw >> TCB_SNP_SHIFT) & BYTE_MASK,
+        microcode: (raw >> TCB_MICROCODE_SHIFT) & BYTE_MASK,
+    }
+}
+
+pub fn snp_tcb_to_u64(v: SnpTcbVersion) -> u64 {
+    (v.bootloader << TCB_BOOTLOADER_SHIFT)
+        | (v.tee << TCB_TEE_SHIFT)
+        | (v.snp << TCB_SNP_SHIFT)
+        | (v.microcode << TCB_MICROCODE_SHIFT)
+}
+
+// The claims a verified quote, report or token yields.
+pub struct AttestationClaims {
+    arch: TeeArch,
+    tcb_svn: u64,
+    enclave_flags: u64,
+    mr_enclave_sha384: ChunkSeq[u8],
+    loom_lock_blake3: ChunkSeq[u8],
+    olean_spec_mif: ChunkSeq[u8],
+    chan_binding_prefix: ChunkSeq[u8],
+    channel_binding: ChunkSeq[u8],
+    supply_chain_evidence: SupplyChainEvidence,
+    snp_reported_tcb: Option[SnpTcbVersion],
+    snp_vmpl: Option[u64],
+}
+
+fn all_zero(in b: Slice[u8]) -> bool {
+    for i in 0..b.len() {
+        if byte(in b, i) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+// The claims of a verified evidence of `arch`: the Lean-verified flag is set
+// when the runtime carries a specification interface digest, and the
+// channel-binding prefix is the first eight bytes of the binding.
+pub fn claims_from_runtime(
+    arch: TeeArch,
+    tcb_svn: u64,
+    enclave_flags: u64,
+    in mr_enclave_sha384: Slice[u8],
+    in runtime: GuestRuntimeClaims,
+    evidence: SupplyChainEvidence,
+) -> AttestationClaims {
+    let mut flags = enclave_flags;
+    if !all_zero(in runtime.olean_spec_mif.as_slice()) {
+        flags = flags | ENCLAVE_FLAG_LEAN_VERIFIED;
+    }
+    let mut mr = ChunkSeq::new[u8]();
+    mr.extend(in mr_enclave_sha384);
+    let mut lock = ChunkSeq::new[u8]();
+    lock.extend(in runtime.loom_lock_blake3.as_slice());
+    let mut olean = ChunkSeq::new[u8]();
+    olean.extend(in runtime.olean_spec_mif.as_slice());
+    let mut prefix = ChunkSeq::new[u8]();
+    let bound = runtime.channel_binding.as_slice();
+    prefix.extend(in bound[0..CHAN_BINDING_PREFIX_LEN]);
+    let mut binding = ChunkSeq::new[u8]();
+    binding.extend(in runtime.channel_binding.as_slice());
+    AttestationClaims {
+        arch,
+        tcb_svn,
+        enclave_flags: flags,
+        mr_enclave_sha384: mr,
+        loom_lock_blake3: lock,
+        olean_spec_mif: olean,
+        chan_binding_prefix: prefix,
+        channel_binding: binding,
+        supply_chain_evidence: evidence,
+        snp_reported_tcb: Option::None,
+        snp_vmpl: Option::None,
+    }
+}
+
+fn push_le(inout o: ChunkSeq[u8], value: u64, width: u64) {
+    for i in 0..width {
+        o.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% BITS_PER_BYTE)) & BYTE_MASK));
+    }
+}
+
+// The 128-byte wire claims: tag u16, tcb_svn u16, flags u32 (little endian),
+// the SHA-384 enclave measurement, the two 32-byte digests and the binding
+// prefix.
+pub fn claims_to_wire(in c: AttestationClaims) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_le(inout o, arch_tag(c.arch), 2);
+    push_le(inout o, c.tcb_svn, 2);
+    push_le(inout o, c.enclave_flags, 4);
+    o.extend(in c.mr_enclave_sha384.as_slice());
+    o.extend(in c.loom_lock_blake3.as_slice());
+    o.extend(in c.olean_spec_mif.as_slice());
+    o.extend(in c.chan_binding_prefix.as_slice());
+    o
+}
+
+// Intel's TCB status, by the code `intel_tcb_converge` uses.
+pub copy enum TcbStatus {
+    TcbUpToDate,
+    TcbSwHardeningNeeded,
+    TcbConfigurationNeeded,
+    TcbConfigurationAndSwHardeningNeeded,
+    TcbOutOfDate,
+    TcbOutOfDateConfigurationNeeded,
+    TcbRevoked,
+}
+
+pub fn tcb_status_code(s: TcbStatus) -> u64 {
+    match s {
+        TcbStatus::TcbUpToDate => 0,
+        TcbStatus::TcbSwHardeningNeeded => 1,
+        TcbStatus::TcbConfigurationNeeded => 2,
+        TcbStatus::TcbConfigurationAndSwHardeningNeeded => 3,
+        TcbStatus::TcbOutOfDate => 4,
+        TcbStatus::TcbOutOfDateConfigurationNeeded => 5,
+        TcbStatus::TcbRevoked => 6,
+    }
+}
+
+pub fn tcb_status_from_code(code: u64) -> TcbStatus {
+    match code {
+        0 => TcbStatus::TcbUpToDate,
+        1 => TcbStatus::TcbSwHardeningNeeded,
+        2 => TcbStatus::TcbConfigurationNeeded,
+        3 => TcbStatus::TcbConfigurationAndSwHardeningNeeded,
+        4 => TcbStatus::TcbOutOfDate,
+        5 => TcbStatus::TcbOutOfDateConfigurationNeeded,
+        _ => TcbStatus::TcbRevoked,
+    }
+}
+
+pub fn tcb_status_text(s: TcbStatus) -> Str {
+    match s {
+        TcbStatus::TcbUpToDate => "UpToDate",
+        TcbStatus::TcbSwHardeningNeeded => "SWHardeningNeeded",
+        TcbStatus::TcbConfigurationNeeded => "ConfigurationNeeded",
+        TcbStatus::TcbConfigurationAndSwHardeningNeeded => "ConfigurationAndSWHardeningNeeded",
+        TcbStatus::TcbOutOfDate => "OutOfDate",
+        TcbStatus::TcbOutOfDateConfigurationNeeded => "OutOfDateConfigurationNeeded",
+        TcbStatus::TcbRevoked => "Revoked",
+    }
+}
+
+// The status named by `text`, as Intel's collateral spells it.
+pub fn tcb_status_parse(in text: Slice[u8]) -> Option[TcbStatus] {
+    for code in 0..7 {
+        let s = tcb_status_from_code(code);
+        if text.eq(in tcb_status_text(s).as_bytes()) {
+            return Option::Some(s);
+        }
+    }
+    Option::None
+}
+
+// The status of a platform whose own status and another status (the QE
+// identity or TDX module) are combined: the worse of the two.
+pub fn tcb_converge(platform: TcbStatus, other: TcbStatus) -> TcbStatus {
+    tcb_status_from_code(intel_tcb_converge(tcb_status_code(platform), tcb_status_code(other)))
+}
+
+test {
+    fn snp_tcb_keeps_the_four_svn_bytes() -> bool {
+        let raw: u64 = 0x0a0b000000001011;
+        let t = snp_tcb_from_u64(raw);
+        t.bootloader == 0x11 && t.tee == 0x10 && t.snp == 0x0b && t.microcode == 0x0a
+            && snp_tcb_to_u64(t) == raw
+    }
+
+    fn converging_statuses_take_the_worse() -> bool {
+        match tcb_converge(TcbStatus::TcbUpToDate, TcbStatus::TcbOutOfDate) {
+            TcbStatus::TcbOutOfDate => true,
+            _ => false,
+        }
+    }
+
+    fn status_text_round_trips() -> bool {
+        for code in 0..7 {
+            let s = tcb_status_from_code(code);
+            match tcb_status_parse(tcb_status_text(s).as_bytes()) {
+                Option::Some(t) => {
+                    if tcb_status_code(t) != code {
+                        return false;
+                    }
+                },
+                Option::None => {
+                    return false;
+                },
+            }
+        }
+        true
+    }
+
+    fn constant_time_equality_compares_bytes() -> bool {
+        ct_eq(in "ab".as_bytes(), in "ab".as_bytes())
+            && !ct_eq(in "ab".as_bytes(), in "ac".as_bytes())
+            && !ct_eq(in "a".as_bytes(), in "ab".as_bytes())
+    }
+}

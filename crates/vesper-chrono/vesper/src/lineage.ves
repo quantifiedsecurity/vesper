@@ -9,6 +9,8 @@ use super::wire::ObligationRecord;
 // 4 = Projection { place_hash }
 // 5 = Leak
 const HOP_MINT_TAG: u8 = 0;
+const ERR_UNKNOWN: u32 = 1;
+const ERR_EVICTED: u32 = 2;
 const ERR_UNKNOWN_PARENT: u32 = 6;
 const ERR_NON_MONOTONIC_ID: u32 = 3;
 const ERR_OUT_OF_ORDER: u32 = 7;
@@ -288,6 +290,63 @@ pub fn mint(
     } else {
         Result::Ok(id)
     }
+}
+
+// Validated retained mint IDs are consecutive. Before the first mint only
+// IDs actually seen in the truncated prefix report CreationEvicted.
+pub fn retained_id(first: u64, count: u64, in truncated: Slice[u64], id: u64) -> Result[u64, u32] {
+    if id >= first && id -% first < count {
+        return Result::Ok(id);
+    }
+    let mut lo: u64 = 0;
+    let mut hi = truncated.len();
+    while lo < hi {
+        let mid = lo +% wrapping_shr_u64(hi -% lo, 1);
+        let candidate = truncated.try_get(mid).unwrap_or(0);
+        if id == candidate {
+            return Result::Err(ERR_EVICTED);
+        }
+        if id < candidate {
+            hi = mid;
+        } else {
+            lo = mid +% 1;
+        }
+    }
+    Result::Err(ERR_UNKNOWN)
+}
+
+// Parents are strictly older than their child. Return root-first IDs and
+// the missing ancestor, or zero if the root's creation was retained.
+pub fn retained_ancestry(
+    first: u64,
+    in parents: Slice[u64],
+    in truncated: Slice[u64],
+    id: u64,
+    inout ids: ChunkSeq[u64],
+) -> Result[u64, u32] {
+    let mut current = match retained_id(first, parents.len(), in truncated, id) {
+        Result::Err(code) => return Result::Err(code),
+        Result::Ok(found) => found,
+    };
+    let mut left = ids.len();
+    while current != 0 && current >= first {
+        ids.push(current);
+        let parent = parents.try_get(current -% first).unwrap_or(0);
+        if parent >= current {
+            return Result::Err(ERR_UNKNOWN_PARENT);
+        }
+        current = parent;
+    }
+    let mut right = ids.len();
+    while right -% left > 1 {
+        right = right -% 1;
+        let older = ids.try_get(right).unwrap_or(0);
+        let newer = ids.try_get(left).unwrap_or(0);
+        ids.try_set(left, older);
+        ids.try_set(right, newer);
+        left = left +% 1;
+    }
+    Result::Ok(current)
 }
 
 pub fn chain(in l: ObligationLineage, id: u64) -> Result[ChunkSeq[ObligationHop], u32] {

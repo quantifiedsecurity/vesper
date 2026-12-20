@@ -63,7 +63,11 @@ Warp transport test packages.
   in files (atomic replacement, CRC-32C log records, truncation in place,
   torn-tail recovery) on a `Disk`: `FsDisk` (real files) or `SimDisk`, a
   model that loses unsynced data, tears writes and fails between
-  operations.
+  operations. `packages/vesper-chorus-durable` (`@vesper/chorus-durable`)
+  is the same log over real files in Vesper;
+  `tests/vesper_durable.rs` runs generated scripts of operations, crashes
+  and damaged files on both and requires equal results, states, counters
+  and file bytes.
 - `rdma::RdmaFabric` models region registration and `InFlightRdmaWrite`
   leases that keep the source buffer immutable until the completion.
 

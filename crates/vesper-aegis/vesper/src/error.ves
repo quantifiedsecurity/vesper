@@ -1,0 +1,206 @@
+// Module error of @vesper/aegis: the errors of the parsers and verifiers.
+//
+// Every error is a copy enum of numbers. Where a failure names a field, an
+// item or a reason, the number indexes a text table: `names` for the parser
+// fields and CBOR items, and `what_text` for the verifiers, whose codes are
+// split by module:
+//   0..=99     this module (certificate-chain and PEM reasons)
+//   100..=199  what_tee (Intel TDX and SGX)
+//   200..=299  what_snp (AMD SEV-SNP)
+//   300..=399  what_cca (Arm CCA and CoRIM)
+//   400..=499  what_policy (chains, policy, gate, host)
+use self::AErr;
+use self::names::{cbor_field_name, cbor_reason_name, format_name, parse_field_name};
+use self::what_cca::what_cca;
+use self::what_policy::what_policy;
+use self::what_snp::what_snp;
+use self::what_tee::what_tee;
+
+// The wire formats a parser reads (`Format`).
+pub copy enum Format {
+    FmtTdxQuoteV4,
+    FmtSgxQuoteV3,
+    FmtSnpReport,
+    FmtCorim,
+    FmtCcaToken,
+    FmtClaimsWire,
+}
+
+// `AErr.kind` of a parse failure.
+const PARSE_TRUNCATED: u64 = 0;
+const PARSE_TRAILING: u64 = 1;
+const PARSE_UNSUPPORTED: u64 = 2;
+const PARSE_RESERVED: u64 = 3;
+const PARSE_OVER_BUDGET: u64 = 4;
+const PARSE_CBOR: u64 = 5;
+
+// A parse failure. The first number after a `Format` is the index of the
+// field (`parse_field_name`); a CBOR failure carries the item
+// (`cbor_field_name`) and the reason (`cbor_reason_name`).
+pub copy enum ParseError {
+    PeTruncated(Format, u64, u64, u64),
+    PeTrailingBytes(Format, u64),
+    PeUnsupportedValue(Format, u64, u64),
+    PeNonZeroReserved(Format, u64),
+    PeOverBudget(Format, u64, u64, u64),
+    PeCbor(u64, u64),
+    PePem(u64),
+}
+
+// Why PEM input was refused (`PePem`), codes of `what_text`.
+pub const WHAT_PEM_NO_CERTIFICATES: u64 = 0;
+pub const WHAT_PEM_MALFORMED: u64 = 1;
+// A certificate chain that does not end with the configured root.
+pub const WHAT_CHAIN_NOT_ROOTED: u64 = 2;
+
+// An attestation or collateral failure. A payload that names a place or a
+// reason is a `what_text` code; the numbers of a downgrade are the value
+// found, then the floor.
+pub copy enum AttestError {
+    AeParse(ParseError),
+    AeCertificateChain(u64),
+    AeUnexpectedKeyType(u64),
+    AeBadSignature(u64),
+    AeUnsupportedAlgorithm(u64, i64),
+    AeBindingMismatch(u64),
+    AeRegisterReplayMismatch(u64),
+    AeRevoked(u64),
+    AeMissingCollateral(u64),
+    AeCollateralExpired(u64),
+    AeCertificateExpired,
+    AeCertificateNotYetValid,
+    AeCrl(u64),
+    AeCollateral(u64, u64),
+    AeCollateralMismatch(u64),
+    AeTcbLevelNotFound(u64),
+    AePinnedRootDigestMismatch(u64),
+    AeCollateralDowngrade(u64, u64, u64),
+    AeReferenceValueMismatch(u64),
+    AeReferenceValueMissing(u64),
+    AeUnsupportedReferenceValue(u64),
+}
+
+// The `Format` of an index of `AErr.format`.
+pub fn format_of(i: u64) -> Format {
+    match i {
+        0 => Format::FmtTdxQuoteV4,
+        1 => Format::FmtSgxQuoteV3,
+        2 => Format::FmtSnpReport,
+        3 => Format::FmtCorim,
+        4 => Format::FmtCcaToken,
+        _ => Format::FmtClaimsWire,
+    }
+}
+
+// The index of a `Format` (what `AErr.format` and `format_name` use).
+pub fn format_index(f: Format) -> u64 {
+    match f {
+        Format::FmtTdxQuoteV4 => 0,
+        Format::FmtSgxQuoteV3 => 1,
+        Format::FmtSnpReport => 2,
+        Format::FmtCorim => 3,
+        Format::FmtCcaToken => 4,
+        Format::FmtClaimsWire => 5,
+    }
+}
+
+// The `ParseError` of a parser failure.
+pub fn parse_error(e: AErr) -> ParseError {
+    let format = format_of(e.format);
+    match e.kind {
+        PARSE_TRUNCATED => ParseError::PeTruncated(format, e.field, e.a, e.b),
+        PARSE_TRAILING => ParseError::PeTrailingBytes(format, e.a),
+        PARSE_UNSUPPORTED => ParseError::PeUnsupportedValue(format, e.field, e.a),
+        PARSE_RESERVED => ParseError::PeNonZeroReserved(format, e.field),
+        PARSE_OVER_BUDGET => ParseError::PeOverBudget(format, e.field, e.a, e.b),
+        _ => ParseError::PeCbor(e.field, e.a),
+    }
+}
+
+// The `AttestError` of a parser failure.
+pub fn attest_parse(e: AErr) -> AttestError {
+    AttestError::AeParse(parse_error(e))
+}
+
+// The text of a `what` code.
+pub fn what_text(w: u64) -> Str {
+    if w >= 400 {
+        return what_policy(w);
+    }
+    if w >= 300 {
+        return what_cca(w);
+    }
+    if w >= 200 {
+        return what_snp(w);
+    }
+    if w >= 100 {
+        return what_tee(w);
+    }
+    match w {
+        0 => "no certificates",
+        1 => "malformed PEM certificate",
+        2 => "chain does not end with the configured root",
+        _ => "unknown",
+    }
+}
+
+// What a parse error says about its field, item or reason, and its format.
+pub fn parse_error_field(e: ParseError) -> Str {
+    match e {
+        ParseError::PeTruncated(_, f, _, _) => parse_field_name(f),
+        ParseError::PeUnsupportedValue(_, f, _) => parse_field_name(f),
+        ParseError::PeNonZeroReserved(_, f) => parse_field_name(f),
+        ParseError::PeOverBudget(_, f, _, _) => parse_field_name(f),
+        ParseError::PeCbor(f, _) => cbor_field_name(f),
+        ParseError::PePem(w) => what_text(w),
+        ParseError::PeTrailingBytes(_, _) => "trailing bytes",
+    }
+}
+
+// The format a parse error was found in, as text ("" for CBOR and PEM).
+pub fn parse_error_format(e: ParseError) -> Str {
+    match e {
+        ParseError::PeTruncated(f, _, _, _) => format_name(format_index(f)),
+        ParseError::PeTrailingBytes(f, _) => format_name(format_index(f)),
+        ParseError::PeUnsupportedValue(f, _, _) => format_name(format_index(f)),
+        ParseError::PeNonZeroReserved(f, _) => format_name(format_index(f)),
+        ParseError::PeOverBudget(f, _, _, _) => format_name(format_index(f)),
+        _ => "",
+    }
+}
+
+// The reason of a CBOR error ("" for any other).
+pub fn parse_error_reason(e: ParseError) -> Str {
+    match e {
+        ParseError::PeCbor(_, r) => cbor_reason_name(r),
+        _ => "",
+    }
+}
+
+test {
+    fn same_text(in a: Str, in b: Str) -> bool {
+        a.as_bytes().eq(in b.as_bytes())
+    }
+
+    fn truncated_report_names_its_field() -> bool {
+        let e = parse_error(AErr { kind: 0, format: 2, field: 1, a: 4, b: 0 });
+        let named = same_text(in parse_error_field(e), in "version")
+            && same_text(in parse_error_format(e), in "SnpReport");
+        match e {
+            ParseError::PeTruncated(Format::FmtSnpReport, 1, 4, 0) => named,
+            _ => false,
+        }
+    }
+
+    fn cbor_failure_names_item_and_reason() -> bool {
+        let e = parse_error(AErr { kind: 5, format: 4, field: 14, a: 20, b: 0 });
+        same_text(in parse_error_field(e), in "TBB RoTPK")
+            && same_text(in parse_error_reason(e), in "unknown key")
+    }
+
+    fn what_codes_route_by_range() -> bool {
+        same_text(in what_text(2), in "chain does not end with the configured root")
+            && same_text(in what_text(100), in "unknown")
+            && same_text(in what_text(499), in "unknown")
+    }
+}

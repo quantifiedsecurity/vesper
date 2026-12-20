@@ -1,0 +1,713 @@
+// @vesper/kinetic::soft_world: the typed soft-body world (src/soft.rs
+// `SoftWorld` with the one-thread solver, which every thread count equals):
+// construction checks, the tick over the soft.ves substeps, the world hash and
+// the diagnostics, and the tetrahedral box generator.
+//
+// A particle is SOFT_PARTICLE_WORDS u32 words, the order the hash feeds:
+// position (3), velocity (3), inverse mass (bits). A constraint is
+// SOFT_CONSTRAINT_WORDS words: kind (0 distance, 1 volume), four particle
+// words (a, b, 0, 0 or the tetrahedron), rest length or rest volume, and
+// compliance.
+
+use @vesper-std/sort::unstable::sort;
+use self::coloring::color_sets;
+use self::hash::{HASHES_BYTES, HEADER_COUNT_OFFSET, HEADER_TICK_OFFSET, Hashers, hashers_new};
+use self::soft::substeps as soft_substeps;
+use self::{ColoringError, SoftFailure};
+
+// Bytes of the hash header (tick, particle count) and of one hashed word.
+const HASH_HEADER_BYTES: u64 = 16;
+const WORD_BYTES: u64 = 4;
+const SOFT_PARTICLE_WORDS: u64 = 7;
+const SOFT_CONSTRAINT_WORDS: u64 = 7;
+const KIND_DISTANCE: u32 = 0;
+const KIND_VOLUME: u32 = 1;
+const SOFT_MAX_SUBSTEPS: u32 = 64;
+const SOFT_MAX_PARTICLES: u64 = 2147483647;
+const SOFT_MAX_CONSTRAINTS: u64 = 536870911;
+const MAX_COLORS: u64 = 64;
+const SORT_KEY_WORDS: u64 = 2;
+// The packed forms the soft.ves kernel reads.
+const KERNEL_PARTICLE_WORDS: u64 = 4;
+const KERNEL_PREV_WORDS: u64 = 2;
+const KERNEL_CONSTRAINT_WORDS: u64 = 3;
+const KERNEL_DISTANCE_TAG: u32 = 4294967295;
+const KERNEL_PARAMS: u64 = 7;
+const F64_NEG_ZERO: u64 = 0x8000000000000000;
+const F32_FINITE_MASK: u32 = 0x7f800000;
+
+// The tetrahedral box: at most this many cells per axis, five tetrahedra per
+// cell, their corners (bit 0: x, bit 1: y, bit 2: z of the cell) packed three
+// bits each, four per tetrahedron, for the even cells and their mirror.
+const BOX_MAX_CELLS: u32 = 64;
+const BOX_CELL_CORNERS: u64 = 8;
+const BOX_TETS_PER_CELL: u64 = 5;
+const TET_CORNERS: u64 = 4;
+const CORNER_BITS: u64 = 3;
+const CORNER_MASK: u64 = 7;
+const EVEN_SPLIT: u64 = 0xf119baf61e99888;
+const ODD_SPLIT: u64 = 0xd58bf3d28cd0ac1;
+const EDGE_SHIFT: u64 = 32;
+const EDGE_LOW_MASK: u64 = 0xffffffff;
+
+// `InvalidConfig` reason codes.
+pub const SOFT_CONFIG_DT: u8 = 1;
+pub const SOFT_CONFIG_SUBSTEPS: u8 = 2;
+pub const SOFT_CONFIG_VECTORS: u8 = 3;
+pub const SOFT_CONFIG_TOO_MANY: u8 = 4;
+pub const SOFT_CONFIG_BOX: u8 = 5;
+pub const SOFT_CONFIG_SHAPE: u8 = 6;
+// `InvalidConstraint` reason codes.
+pub const SOFT_CONSTRAINT_PAIR: u8 = 1;
+pub const SOFT_CONSTRAINT_LENGTH: u8 = 2;
+pub const SOFT_CONSTRAINT_TET: u8 = 3;
+pub const SOFT_CONSTRAINT_VOLUME: u8 = 4;
+pub const SOFT_CONSTRAINT_COMPLIANCE: u8 = 5;
+
+// The configuration words `new` takes: dt, substeps, gravity (3), ground
+// present (0 or 1), ground y, ground friction.
+const SOFT_CONFIG_WORDS: u64 = 8;
+
+// A deterministic XPBD soft-body world.
+pub struct SoftWorld {
+    dt: u32,
+    substeps: u32,
+    gravity_x: u32,
+    gravity_y: u32,
+    gravity_z: u32,
+    has_ground: bool,
+    ground_y: u32,
+    ground_friction: u32,
+    tick: u64,
+    particles: ChunkSeq[u32],
+    // The constraints as given (SOFT_CONSTRAINT_WORDS words each).
+    constraints: ChunkSeq[u32],
+    // The constraints packed for the kernel, once (the topology is fixed).
+    packed: ChunkSeq[u64],
+    // The colouring: layer offsets (layers + 1) and constraint indices.
+    layer_offsets: ChunkSeq[u32],
+    sorted: ChunkSeq[u32],
+    // Scratch.
+    kernel_particles: ChunkSeq[u64],
+    kernel_prev: ChunkSeq[u64],
+    params: ChunkSeq[u32],
+}
+
+// A generated mesh: particles and constraints in the words `new` takes.
+pub struct SoftMesh {
+    particles: ChunkSeq[u32],
+    constraints: ChunkSeq[u32],
+}
+
+fn raise_soft(e: SoftFailure) eff [Fail[SoftFailure]] {
+    Fail::raise(e);
+}
+
+fn lanes(lo: u32, hi: u32) -> u64 {
+    widen_u64(lo) | (widen_u64(hi) << 32)
+}
+
+fn lo_lane(w: u64) -> u32 {
+    wrapping_u32(w)
+}
+
+fn hi_lane(w: u64) -> u32 {
+    wrapping_u32(w >> 32)
+}
+
+fn finite_bits(bits: u32) -> bool {
+    (bits & F32_FINITE_MASK) != F32_FINITE_MASK
+}
+
+fn f(bits: u32) -> f32 {
+    from_bits_f32(bits)
+}
+
+fn zeros_u32(n: u64) -> ChunkSeq[u32] {
+    let mut s: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    s.resize(n, 0);
+    s
+}
+
+fn zeros_u64(n: u64) -> ChunkSeq[u64] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    s.resize(n, 0);
+    s
+}
+
+fn zeros_u8(n: u64) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+    s.resize(n, 0);
+    s
+}
+
+fn word(in s: Slice[u32], i: u64) -> u32 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn sqrt32(x: f32) -> f32 {
+    nearest_f32(sqrt(widen_f64(x)))
+}
+
+fn abs32(x: f32) -> f32 {
+    from_bits_f32(to_bits_f32(x) & 0x7fffffff)
+}
+
+// `SoftWorld::new`: validates the configuration, the particles (`pw`,
+// SOFT_PARTICLE_WORDS words each) and the constraints (`cw`), colours the
+// constraint graph once and packs the constraints for the kernel.
+pub fn new(
+    in cfg: Slice[u32],
+    in pw: Slice[u32],
+    in cw: Slice[u32]
+) -> SoftWorld eff [Fail[SoftFailure]] {
+    if cfg.len() != SOFT_CONFIG_WORDS
+        || pw.len() % SOFT_PARTICLE_WORDS != 0
+        || cw.len() % SOFT_CONSTRAINT_WORDS != 0
+    {
+        raise_soft(SoftFailure::InvalidConfig(SOFT_CONFIG_SHAPE));
+    }
+    let dt = word(in cfg, 0);
+    let substeps = word(in cfg, 1);
+    if !(finite_bits(dt) && f(dt) > 0.0) {
+        raise_soft(SoftFailure::InvalidConfig(SOFT_CONFIG_DT));
+    }
+    if substeps == 0 || substeps > SOFT_MAX_SUBSTEPS {
+        raise_soft(SoftFailure::InvalidConfig(SOFT_CONFIG_SUBSTEPS));
+    }
+    let has_ground = word(in cfg, 5) != 0;
+    let ground_y = word(in cfg, 6);
+    let ground_friction = word(in cfg, 7);
+    if !(finite_bits(word(in cfg, 2))
+        && finite_bits(word(in cfg, 3))
+        && finite_bits(word(in cfg, 4)))
+        || (has_ground && !finite_bits(ground_y))
+        || !(finite_bits(ground_friction) && f(ground_friction) >= 0.0)
+    {
+        raise_soft(SoftFailure::InvalidConfig(SOFT_CONFIG_VECTORS));
+    }
+    let n = pw.len() / SOFT_PARTICLE_WORDS;
+    let m = cw.len() / SOFT_CONSTRAINT_WORDS;
+    if n > SOFT_MAX_PARTICLES || m > SOFT_MAX_CONSTRAINTS {
+        raise_soft(SoftFailure::InvalidConfig(SOFT_CONFIG_TOO_MANY));
+    }
+    let mut particles: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](pw.len());
+    for i in 0..n {
+        let base = i *% SOFT_PARTICLE_WORDS;
+        let mut ok = true;
+        for k in 0..6 {
+            if !finite_bits(word(in pw, base +% k)) {
+                ok = false;
+            }
+        }
+        let inv_mass = word(in pw, base +% 6);
+        if !(ok && finite_bits(inv_mass) && f(inv_mass) >= 0.0) {
+            raise_soft(SoftFailure::InvalidParticle { particle: wrapping_usize(i) });
+        }
+        for k in 0..SOFT_PARTICLE_WORDS {
+            // A pinned particle starts at rest.
+            let keep = k < 3 || k == 6 || f(inv_mass) != 0.0;
+            particles.push(if keep { word(in pw, base +% k) } else { 0 });
+        }
+    }
+    let mut bodies: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](m *% 4);
+    let mut offsets: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](m +% 1);
+    offsets.push(0);
+    let mut packed: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](m *% KERNEL_CONSTRAINT_WORDS);
+    for c in 0..m {
+        let base = c *% SOFT_CONSTRAINT_WORDS;
+        let kind = word(in cw, base);
+        let t0 = word(in cw, base +% 1);
+        let t1 = word(in cw, base +% 2);
+        let t2 = word(in cw, base +% 3);
+        let t3 = word(in cw, base +% 4);
+        let value = word(in cw, base +% 5);
+        let compliance = word(in cw, base +% 6);
+        if kind == KIND_DISTANCE {
+            if widen_u64(t0) >= n || widen_u64(t1) >= n || t0 == t1 {
+                raise_soft(SoftFailure::InvalidConstraint {
+                    constraint: wrapping_usize(c),
+                    reason: SOFT_CONSTRAINT_PAIR,
+                });
+            }
+            if !(finite_bits(value)
+                && f(value) >= 0.0
+                && finite_bits(compliance)
+                && f(compliance) >= 0.0)
+            {
+                raise_soft(SoftFailure::InvalidConstraint {
+                    constraint: wrapping_usize(c),
+                    reason: SOFT_CONSTRAINT_LENGTH,
+                });
+            }
+            bodies.push(t0);
+            bodies.push(t1);
+            packed.push(lanes(value, compliance));
+            packed.push(lanes(t0, t1));
+            packed.push(lanes(KERNEL_DISTANCE_TAG, 0));
+        } else {
+            let bad_tet = widen_u64(t0) >= n
+                || widen_u64(t1) >= n
+                || widen_u64(t2) >= n
+                || widen_u64(t3) >= n
+                || t1 == t0
+                || t2 == t0
+                || t2 == t1
+                || t3 == t0
+                || t3 == t1
+                || t3 == t2;
+            if bad_tet {
+                raise_soft(SoftFailure::InvalidConstraint {
+                    constraint: wrapping_usize(c),
+                    reason: SOFT_CONSTRAINT_TET,
+                });
+            }
+            if !(finite_bits(value) && f(value) != 0.0) {
+                raise_soft(SoftFailure::InvalidConstraint {
+                    constraint: wrapping_usize(c),
+                    reason: SOFT_CONSTRAINT_VOLUME,
+                });
+            }
+            if !(finite_bits(compliance) && f(compliance) >= 0.0) {
+                raise_soft(SoftFailure::InvalidConstraint {
+                    constraint: wrapping_usize(c),
+                    reason: SOFT_CONSTRAINT_COMPLIANCE,
+                });
+            }
+            bodies.push(t0);
+            bodies.push(t1);
+            bodies.push(t2);
+            bodies.push(t3);
+            packed.push(lanes(value, compliance));
+            packed.push(lanes(t0, t1));
+            packed.push(lanes(t2, t3));
+        }
+        offsets.push(wrapping_u32(bodies.len()));
+    }
+    let mut masks = zeros_u64(n);
+    let mut keys = zeros_u64(SORT_KEY_WORDS *% m);
+    let mut order = zeros_u32(m);
+    let mut colors = zeros_u8(m);
+    let mut layer_offsets = zeros_u32(MAX_COLORS +% 1);
+    let mut sorted = zeros_u32(m);
+    let colored: Result[u64, ColoringError] = handle Fail[ColoringError] in {
+        color_sets(
+            in bodies.as_slice(),
+            in offsets.as_slice(),
+            m,
+            inout masks.as_slice_mut(),
+            inout keys.as_slice_mut(),
+            inout order.as_slice_mut(),
+            inout colors.as_slice_mut(),
+            inout layer_offsets.as_slice_mut(),
+            inout sorted.as_slice_mut(),
+        )
+    } with {
+        return v => Result::Ok(v),
+        raise(e, k) => Result::Err(e),
+    };
+    let used = match colored {
+        Result::Ok(u) => u,
+        Result::Err(e) => {
+            return raise_coloring(e);
+        },
+    };
+    layer_offsets.truncate(used +% 1);
+    let mut stored: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](cw.len());
+    stored.extend(in cw);
+    SoftWorld {
+        dt,
+        substeps,
+        gravity_x: word(in cfg, 2),
+        gravity_y: word(in cfg, 3),
+        gravity_z: word(in cfg, 4),
+        has_ground,
+        ground_y,
+        ground_friction,
+        tick: 0,
+        particles,
+        constraints: stored,
+        packed,
+        layer_offsets,
+        sorted,
+        kernel_particles: zeros_u64(KERNEL_PARTICLE_WORDS *% n),
+        kernel_prev: zeros_u64(KERNEL_PREV_WORDS *% n),
+        params: zeros_u32(KERNEL_PARAMS),
+    }
+}
+
+fn raise_coloring(e: ColoringError) -> SoftWorld eff [Fail[SoftFailure]] {
+    Fail::raise(SoftFailure::Coloring(e));
+}
+
+impl SoftWorld {
+    pub fn tick(in self) -> u64 {
+        self.tick
+    }
+
+    pub fn len(in self) -> u64 {
+        self.particles.len() / SOFT_PARTICLE_WORDS
+    }
+
+    // Colours of the constraint graph.
+    pub fn layer_count(in self) -> u64 {
+        self.layer_offsets.len() -% 1
+    }
+
+    // Particle `i` as SOFT_PARTICLE_WORDS words; false past the end or for
+    // another length.
+    pub fn read_particle(in self, i: u64, inout dst: Slice[u32]) -> bool {
+        if i >= self.len() || dst.len() != SOFT_PARTICLE_WORDS {
+            return false;
+        }
+        for k in 0..SOFT_PARTICLE_WORDS {
+            dst.try_set(k, word(in self.particles.as_slice(), (i *% SOFT_PARTICLE_WORDS) +% k));
+        }
+        true
+    }
+
+    // One tick (`SoftWorld::step`). The particles are packed per tick and
+    // written back only when every lane is finite, so a failed step leaves
+    // the world unchanged.
+    pub fn step(inout self) eff [Fail[SoftFailure]] {
+        if self.tick == 0xffffffffffffffff {
+            raise_soft(SoftFailure::TickOverflow);
+        }
+        let n = self.len();
+        self.kernel_particles.clear();
+        for i in 0..n {
+            let base = i *% SOFT_PARTICLE_WORDS;
+            let p = self.particles.as_slice();
+            self.kernel_particles.push(lanes(word(in p, base), word(in p, base +% 1)));
+            self.kernel_particles.push(lanes(word(in p, base +% 2), word(in p, base +% 6)));
+            self.kernel_particles.push(lanes(word(in p, base +% 3), word(in p, base +% 4)));
+            self.kernel_particles.push(lanes(word(in p, base +% 5), 0));
+        }
+        self.params.clear();
+        self.params.push(self.dt);
+        self.params.push(self.gravity_x);
+        self.params.push(self.gravity_y);
+        self.params.push(self.gravity_z);
+        self.params.push(if self.has_ground { 1 } else { 0 });
+        self.params.push(self.ground_y);
+        self.params.push(self.ground_friction);
+        soft_substeps(
+            self.substeps,
+            inout self.kernel_particles.as_slice_mut(),
+            inout self.kernel_prev.as_slice_mut(),
+            in self.packed.as_slice(),
+            in self.layer_offsets.as_slice(),
+            in self.sorted.as_slice(),
+            in self.params.as_slice(),
+        );
+        for i in 0..n {
+            let at = i *% KERNEL_PARTICLE_WORDS;
+            let w0 = self.kernel_particles.try_get(at).unwrap_or(0);
+            let w1 = self.kernel_particles.try_get(at +% 1).unwrap_or(0);
+            let w2 = self.kernel_particles.try_get(at +% 2).unwrap_or(0);
+            let w3 = self.kernel_particles.try_get(at +% 3).unwrap_or(0);
+            let lanes_ok = finite_bits(lo_lane(w0))
+                && finite_bits(hi_lane(w0))
+                && finite_bits(lo_lane(w1))
+                && finite_bits(lo_lane(w2))
+                && finite_bits(hi_lane(w2))
+                && finite_bits(lo_lane(w3));
+            if !lanes_ok {
+                raise_soft(SoftFailure::NonFinite { particle: wrapping_usize(i) });
+            }
+        }
+        for i in 0..n {
+            let at = i *% KERNEL_PARTICLE_WORDS;
+            let base = i *% SOFT_PARTICLE_WORDS;
+            let w0 = self.kernel_particles.try_get(at).unwrap_or(0);
+            let w1 = self.kernel_particles.try_get(at +% 1).unwrap_or(0);
+            let w2 = self.kernel_particles.try_get(at +% 2).unwrap_or(0);
+            let w3 = self.kernel_particles.try_get(at +% 3).unwrap_or(0);
+            self.particles.try_set(base, lo_lane(w0));
+            self.particles.try_set(base +% 1, hi_lane(w0));
+            self.particles.try_set(base +% 2, lo_lane(w1));
+            self.particles.try_set(base +% 3, lo_lane(w2));
+            self.particles.try_set(base +% 4, hi_lane(w2));
+            self.particles.try_set(base +% 5, lo_lane(w3));
+        }
+        self.tick = self.tick +% 1;
+    }
+
+    // SHA-256 then BLAKE3 of the tick, the particle count and every
+    // particle's position, velocity and inverse mass bits (`u32le`).
+    pub fn hash_into(inout self, inout dst: Slice[u8]) -> bool {
+        if dst.len() != HASHES_BYTES {
+            return false;
+        }
+        let mut h = hashers_new();
+        let mut header = zeros_u8(HASH_HEADER_BYTES);
+        let _ = header.try_write_u64_le(HEADER_TICK_OFFSET, self.tick);
+        let _ = header.try_write_u64_le(HEADER_COUNT_OFFSET, self.len());
+        h.feed(in header.as_slice());
+        let mut bytes = zeros_u8(WORD_BYTES);
+        for i in 0..self.particles.len() {
+            let _ = bytes.try_write_u32_le(0, word(in self.particles.as_slice(), i));
+            h.feed(in bytes.as_slice());
+        }
+        h.finish_into(inout dst)
+    }
+
+    // The sum of the tetrahedra's signed volumes now, in f64 (`volume`).
+    pub fn volume(in self) -> f64 {
+        let mut sum = from_bits_f64(F64_NEG_ZERO);
+        let m = self.constraints.len() / SOFT_CONSTRAINT_WORDS;
+        for c in 0..m {
+            let base = c *% SOFT_CONSTRAINT_WORDS;
+            if word(in self.constraints.as_slice(), base) == KIND_VOLUME {
+                sum = sum
+                    + self.tet_volume(
+                        widen_u64(word(in self.constraints.as_slice(), base +% 1)),
+                        widen_u64(word(in self.constraints.as_slice(), base +% 2)),
+                        widen_u64(word(in self.constraints.as_slice(), base +% 3)),
+                        widen_u64(word(in self.constraints.as_slice(), base +% 4)),
+                    );
+            }
+        }
+        sum
+    }
+
+    fn coord(in self, p: u64, axis: u64) -> f64 {
+        widen_f64(f(word(in self.particles.as_slice(), (p *% SOFT_PARTICLE_WORDS) +% axis)))
+    }
+
+    // Signed volume of a tetrahedron in binary64.
+    fn tet_volume(in self, a: u64, b: u64, c: u64, d: u64) -> f64 {
+        let ux = self.coord(b, 0) - self.coord(a, 0);
+        let uy = self.coord(b, 1) - self.coord(a, 1);
+        let uz = self.coord(b, 2) - self.coord(a, 2);
+        let vx = self.coord(c, 0) - self.coord(a, 0);
+        let vy = self.coord(c, 1) - self.coord(a, 1);
+        let vz = self.coord(c, 2) - self.coord(a, 2);
+        let wx = self.coord(d, 0) - self.coord(a, 0);
+        let wy = self.coord(d, 1) - self.coord(a, 1);
+        let wz = self.coord(d, 2) - self.coord(a, 2);
+        let cx = uy * vz - uz * vy;
+        let cy = uz * vx - ux * vz;
+        let cz = ux * vy - uy * vx;
+        (((cx * wx) + (cy * wy)) + (cz * wz)) / 6.0
+    }
+
+    // The sum of the tetrahedra's rest volumes (`rest_volume`).
+    pub fn rest_volume(in self) -> f64 {
+        let mut sum = from_bits_f64(F64_NEG_ZERO);
+        let m = self.constraints.len() / SOFT_CONSTRAINT_WORDS;
+        for c in 0..m {
+            let base = c *% SOFT_CONSTRAINT_WORDS;
+            if word(in self.constraints.as_slice(), base) == KIND_VOLUME {
+                sum = sum + widen_f64(f(word(in self.constraints.as_slice(), base +% 5)));
+            }
+        }
+        sum
+    }
+
+    // Largest relative distance-constraint error |C| / l0, as f32 bits
+    // (`max_strain`).
+    pub fn max_strain(in self) -> u32 {
+        let mut worst: f32 = 0.0;
+        let m = self.constraints.len() / SOFT_CONSTRAINT_WORDS;
+        for c in 0..m {
+            let base = c *% SOFT_CONSTRAINT_WORDS;
+            let cs = self.constraints.as_slice();
+            if word(in cs, base) == KIND_DISTANCE && f(word(in cs, base +% 5)) > 0.0 {
+                let a = widen_u64(word(in cs, base +% 1));
+                let b = widen_u64(word(in cs, base +% 2));
+                let rest = f(word(in cs, base +% 5));
+                let dx = f(word(in self.particles.as_slice(), a *% SOFT_PARTICLE_WORDS))
+                    - f(word(in self.particles.as_slice(), b *% SOFT_PARTICLE_WORDS));
+                let dy = f(word(in self.particles.as_slice(), (a *% SOFT_PARTICLE_WORDS) +% 1))
+                    - f(word(in self.particles.as_slice(), (b *% SOFT_PARTICLE_WORDS) +% 1));
+                let dz = f(word(in self.particles.as_slice(), (a *% SOFT_PARTICLE_WORDS) +% 2))
+                    - f(word(in self.particles.as_slice(), (b *% SOFT_PARTICLE_WORDS) +% 2));
+                let l = sqrt32(((dx * dx) + (dy * dy)) + (dz * dz));
+                let strain = abs32(l - rest) / rest;
+                if !(worst > strain) {
+                    worst = strain;
+                }
+            }
+        }
+        to_bits_f32(worst)
+    }
+}
+
+impl SoftMesh {
+    pub fn particles(in self) -> ChunkSeq[u32] {
+        let mut r#out: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](self.particles.len());
+        r#out.extend(in self.particles.as_slice());
+        r#out
+    }
+
+    pub fn constraints(in self) -> ChunkSeq[u32] {
+        let mut r#out: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](self.constraints.len());
+        r#out.extend(in self.constraints.as_slice());
+        r#out
+    }
+}
+
+// Corner `slot` (tetrahedron * 4 + vertex) of the five-tetrahedron split.
+fn split_corner(odd: bool, slot: u64) -> u64 {
+    let table = if odd { ODD_SPLIT } else { EVEN_SPLIT };
+    wrapping_shr_u64(table, wrapping_u32(slot *% CORNER_BITS)) & CORNER_MASK
+}
+
+fn to_f32(n: u64) -> f32 {
+    nearest_f32(widen_f64(n))
+}
+
+// Squared-length sum in the deterministic order `det::dot` uses.
+fn dot3(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    ((ax * bx) + (ay * by)) + (az * bz)
+}
+
+// `SoftWorld::tetrahedral_box`: a box of `nx * ny * nz` tetrahedralised
+// cubes (five tetrahedra each, mirrored in a checkerboard so faces match),
+// a distance constraint on every tetrahedron edge (deduplicated) and a volume
+// constraint per tetrahedron. Particles have equal mass `mass / count`.
+pub fn tetrahedral_box(
+    origin_x: u32,
+    origin_y: u32,
+    origin_z: u32,
+    cell: u32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    mass: u32,
+    compliance: u32,
+    volume_compliance: u32,
+) -> SoftMesh eff [Fail[SoftFailure]] {
+    if !(finite_bits(cell) && f(cell) > 0.0 && finite_bits(mass) && f(mass) > 0.0)
+        || nx == 0
+        || ny == 0
+        || nz == 0
+        || nx > BOX_MAX_CELLS
+        || ny > BOX_MAX_CELLS
+        || nz > BOX_MAX_CELLS
+    {
+        raise_soft(SoftFailure::InvalidConfig(SOFT_CONFIG_BOX));
+    }
+    let px = widen_u64(nx) +% 1;
+    let py = widen_u64(ny) +% 1;
+    let pz = widen_u64(nz) +% 1;
+    let count = (px *% py) *% pz;
+    let w = to_f32(count) / f(mass);
+    let mut particles: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](count *% SOFT_PARTICLE_WORDS);
+    for k in 0..pz {
+        for j in 0..py {
+            for i in 0..px {
+                particles.push(to_bits_f32(f(origin_x) + (f(cell) * to_f32(i))));
+                particles.push(to_bits_f32(f(origin_y) + (f(cell) * to_f32(j))));
+                particles.push(to_bits_f32(f(origin_z) + (f(cell) * to_f32(k))));
+                particles.push(0);
+                particles.push(0);
+                particles.push(0);
+                particles.push(to_bits_f32(w));
+            }
+        }
+    }
+    // The tetrahedra of every cell, in cell order.
+    let mut tets: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](
+        ((px -% 1) *% (py -% 1) *% (pz -% 1)) *% BOX_TETS_PER_CELL *% TET_CORNERS,
+    );
+    for k in 0..(pz -% 1) {
+        for j in 0..(py -% 1) {
+            for i in 0..(px -% 1) {
+                let odd = ((i +% j) +% k) % 2 != 0;
+                for t in 0..BOX_TETS_PER_CELL {
+                    for q in 0..TET_CORNERS {
+                        let b = split_corner(odd, (t *% TET_CORNERS) +% q);
+                        let ci = i +% (b & 1);
+                        let cj = j +% ((b >> 1) & 1);
+                        let ck = k +% ((b >> 2) & 1);
+                        tets.push(wrapping_u32((((ck *% py) +% cj) *% px) +% ci));
+                    }
+                }
+            }
+        }
+    }
+    let tet_count = tets.len() / TET_CORNERS;
+    // Every tetrahedron edge once, in (low, high) order.
+    let mut edges: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](tet_count *% 6);
+    for t in 0..tet_count {
+        for a in 0..TET_CORNERS {
+            for b in (a +% 1)..TET_CORNERS {
+                let va = widen_u64(tets.try_get((t *% TET_CORNERS) +% a).unwrap_or(0));
+                let vb = widen_u64(tets.try_get((t *% TET_CORNERS) +% b).unwrap_or(0));
+                let low = if va < vb { va } else { vb };
+                let high = if va < vb { vb } else { va };
+                edges.push((low << EDGE_SHIFT) | high);
+            }
+        }
+    }
+    sort(inout edges.as_slice_mut());
+    let mut constraints: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](
+        (edges.len() +% tet_count) *% SOFT_CONSTRAINT_WORDS,
+    );
+    let mut last: u64 = 0xffffffffffffffff;
+    for e in 0..edges.len() {
+        let key = edges.try_get(e).unwrap_or(0);
+        if key == last {
+            continue;
+        }
+        last = key;
+        let a = key >> EDGE_SHIFT;
+        let b = key & EDGE_LOW_MASK;
+        let at = a *% SOFT_PARTICLE_WORDS;
+        let bt = b *% SOFT_PARTICLE_WORDS;
+        let dx = f(word(in particles.as_slice(), at)) - f(word(in particles.as_slice(), bt));
+        let dy = f(word(in particles.as_slice(), at +% 1))
+            - f(word(in particles.as_slice(), bt +% 1));
+        let dz = f(word(in particles.as_slice(), at +% 2))
+            - f(word(in particles.as_slice(), bt +% 2));
+        let rest = sqrt32(dot3(dx, dy, dz, dx, dy, dz));
+        constraints.push(KIND_DISTANCE);
+        constraints.push(wrapping_u32(a));
+        constraints.push(wrapping_u32(b));
+        constraints.push(0);
+        constraints.push(0);
+        constraints.push(to_bits_f32(rest));
+        constraints.push(compliance);
+    }
+    for t in 0..tet_count {
+        let base = t *% TET_CORNERS;
+        let mut v0 = tets.try_get(base).unwrap_or(0);
+        let mut v1 = tets.try_get(base +% 1).unwrap_or(0);
+        let mut v2 = tets.try_get(base +% 2).unwrap_or(0);
+        let mut v3 = tets.try_get(base +% 3).unwrap_or(0);
+        let ps = particles.as_slice();
+        let o0 = widen_u64(v0) *% SOFT_PARTICLE_WORDS;
+        let o1 = widen_u64(v1) *% SOFT_PARTICLE_WORDS;
+        let o2 = widen_u64(v2) *% SOFT_PARTICLE_WORDS;
+        let o3 = widen_u64(v3) *% SOFT_PARTICLE_WORDS;
+        let ax = f(word(in ps, o1)) - f(word(in ps, o0));
+        let ay = f(word(in ps, o1 +% 1)) - f(word(in ps, o0 +% 1));
+        let az = f(word(in ps, o1 +% 2)) - f(word(in ps, o0 +% 2));
+        let bx = f(word(in ps, o2)) - f(word(in ps, o0));
+        let by = f(word(in ps, o2 +% 1)) - f(word(in ps, o0 +% 1));
+        let bz = f(word(in ps, o2 +% 2)) - f(word(in ps, o0 +% 2));
+        let cx = f(word(in ps, o3)) - f(word(in ps, o0));
+        let cy = f(word(in ps, o3 +% 1)) - f(word(in ps, o0 +% 1));
+        let cz = f(word(in ps, o3 +% 2)) - f(word(in ps, o0 +% 2));
+        let rx = (ay * bz) - (az * by);
+        let ry = (az * bx) - (ax * bz);
+        let rz = (ax * by) - (ay * bx);
+        let mut volume = dot3(rx, ry, rz, cx, cy, cz) / 6.0;
+        if volume < 0.0 {
+            let swap = v2;
+            v2 = v3;
+            v3 = swap;
+            volume = -volume;
+        }
+        constraints.push(KIND_VOLUME);
+        constraints.push(v0);
+        constraints.push(v1);
+        constraints.push(v2);
+        constraints.push(v3);
+        constraints.push(to_bits_f32(volume));
+        constraints.push(volume_compliance);
+    }
+    SoftMesh { particles, constraints }
+}

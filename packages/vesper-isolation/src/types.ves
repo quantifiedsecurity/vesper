@@ -1,0 +1,108 @@
+// The values of the isolation API (design §13.4): what a domain is built on, why it may be
+// unavailable, how a contained child ended, and the typed failures of the operations.
+
+// The hardware mechanism behind a domain.
+pub copy enum Mechanism {
+    // Intel/AMD protection keys: PKRU written with `wrpkru`.
+    IntelPku,
+    // Arm Permission Overlay Extension: `POR_EL0`.
+    ArmPoe,
+}
+
+// Why hardware isolation is not available on this host.
+pub copy enum UnavailableReason {
+    // Not Linux on x86_64 or AArch64.
+    UnsupportedTarget,
+    // The CPU does not report PKU (x86_64), or the kernel no `HWCAP2_POE` (AArch64).
+    CpuLacksFeature,
+    // The CPU has the feature but the kernel has not enabled it, or has no pkey syscalls.
+    KernelLacksSupport,
+    // `pkey_alloc` found no free protection key.
+    KeysExhausted,
+    // Another operating-system error, with its `errno`.
+    OsError(u32),
+}
+
+// Which operating-system call failed.
+pub copy enum OsOperation {
+    Mmap,
+    PkeyMprotect,
+    Pipe2,
+    Fork,
+    Waitpid,
+    TruncatedReport,
+}
+
+// Typed failures of domain operations.
+pub copy enum DomainError {
+    Unavailable(UnavailableReason),
+    // A region length of zero, or above `MAX_REGION_BYTES`.
+    RegionLength(u64),
+    // More than `MAX_REGIONS` regions in one domain.
+    RegionBudget,
+    // The region id does not belong to this domain.
+    UnknownRegion,
+    // `offset + len` lies outside a region of this length: `(offset, len, region)`.
+    OutOfBounds(u64, u64, u64),
+    // An operating-system call failed with this `errno`.
+    OsFailure(OsOperation, u32),
+}
+
+// Which rights `with_revoked` removes.
+pub copy enum Revoke {
+    // Reads stay allowed; writes fault.
+    RevokeWrite,
+    // Reads and writes fault.
+    RevokeAccess,
+}
+
+// The current thread's rights to a domain's regions.
+@derive(Eq)
+pub copy struct Rights {
+    pub read: bool,
+    pub write: bool,
+}
+
+// A synchronous memory fault in a contained child.
+@derive(Eq)
+pub copy struct FaultInfo {
+    pub signal: u64,
+    pub code: u64,
+    pub address: u64,
+    // `true` when the kernel reported a protection-key violation (`SEGV_PKUERR`).
+    pub protection_key: bool,
+}
+
+// How a contained child ended.
+pub copy enum ChildExit {
+    // The child's work returned; it exited 0.
+    ChildReturned,
+    // The child's work failed with a builtin fault.
+    ChildPanicked,
+    // A synchronous memory fault.
+    ChildFault(FaultInfo),
+    // Killed by another signal.
+    ChildSignaled(i32),
+    // Exited with an unexpected status.
+    ChildExited(i32),
+    // Still running at the timeout; it was killed.
+    ChildTimedOut,
+}
+
+// Every value a contained child sent, in order, and how it ended.
+pub struct Contained {
+    pub messages: ChunkSeq[u64],
+    pub exit: ChildExit,
+}
+
+// A fault, an incomplete result, or failure to establish containment.
+pub copy enum CallError {
+    CallSetup(DomainError),
+    CallExit(ChildExit),
+    InvalidReply,
+}
+
+// Largest single region.
+pub const MAX_REGION_BYTES: u64 = 1073741824;
+// Largest number of regions per domain.
+pub const MAX_REGIONS: u64 = 64;

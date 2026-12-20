@@ -193,7 +193,6 @@ fn native_compression_matches_rust_in_both_directions() {
     }
 }
 
-#[cfg(feature = "vesper-kafka-codecs")]
 #[test]
 fn client_codecs_match_oracle_payloads_and_limits() {
     let inputs = corpus();
@@ -216,7 +215,6 @@ fn client_codecs_match_oracle_payloads_and_limits() {
     }
 }
 
-#[cfg(feature = "vesper-kafka-codecs")]
 #[test]
 fn client_matches_xerial_truncation_and_error_precedence() {
     let kind = KafkaCompression::Snappy;

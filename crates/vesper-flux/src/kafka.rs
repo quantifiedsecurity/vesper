@@ -1,8 +1,9 @@
 //! Kafka source, sink, producer and consumer group for the Flux cluster,
 //! over a small synchronous wire client of its own (`kafka_wire.rs`,
-//! `kafka_client.rs`): TLS through rustls, SASL PLAIN and SCRAM through
-//! `rsasl`, v2 record batches with gzip/snappy/lz4/zstd, read-committed
-//! fetches, and the idempotent-producer, transaction and group APIs.
+//! `kafka_client.rs`): TLS 1.3 and SASL PLAIN and SCRAM through Vesper
+//! (`@vesper/flux-tls`, `@vesper/flux-sasl`), v2 record batches with
+//! gzip/snappy/lz4/zstd, read-committed fetches, and the idempotent-producer,
+//! transaction and group APIs.
 //!
 //! # Source: offsets are part of the checkpoint
 //!
@@ -1118,7 +1119,7 @@ const PROGRESS_TAG: &str = "t=";
 /// Leading fingerprint bytes of an output record's circuit tag.
 const CIRCUIT_TAG_BYTES: usize = 16;
 /// Hex digits per tag byte in progress metadata.
-#[cfg(any(test, not(feature = "vesper-kafka-progress")))]
+#[cfg(test)]
 const HEX_DIGITS: usize = 2;
 /// The schema id of output records.
 const OUTPUT_SCHEMA: u16 = 0;
@@ -1210,7 +1211,7 @@ impl<S: CommitSink> std::fmt::Debug for KafkaSink<S> {
     }
 }
 
-#[cfg(any(test, not(feature = "vesper-kafka-batches")))]
+#[cfg(test)]
 fn output_partition(key: i64, partitions: i32) -> i32 {
     // partitions is 1..=1024, so the remainder fits.
     (crate::port::kf_splitmix64(key) % partitions as u64) as i32
@@ -1238,7 +1239,7 @@ fn circuit_identity(circuit: &Circuit) -> Result<[u8; DIGEST_BYTES], Error> {
 fn circuit_tag(fp: &[u8; DIGEST_BYTES]) -> Vec<u8> {
     fp[..CIRCUIT_TAG_BYTES].to_vec()
 }
-#[cfg(any(test, not(feature = "vesper-kafka-progress")))]
+#[cfg(test)]
 fn hex(b: &[u8]) -> String {
     crate::port::kf_hex(b)
 }
@@ -1271,7 +1272,7 @@ fn decode_output(r: &KafkaRecord, width: usize, partition: i32) -> Result<Output
 fn progress_metadata(epoch: u64, tag: &[u8]) -> String {
     crate::port::kf_progress_metadata(epoch, tag)
 }
-#[cfg(any(test, not(feature = "vesper-kafka-progress")))]
+#[cfg(test)]
 fn parse_progress(meta: &str) -> Result<(u64, String), Error> {
     crate::port::kf_parse_progress(meta, HEX_DIGITS * CIRCUIT_TAG_BYTES)
 }
@@ -1305,7 +1306,7 @@ fn parse_progress_ref(meta: &str) -> Result<(u64, String), Error> {
     Ok((e, t))
 }
 
-#[cfg(any(test, not(feature = "vesper-kafka-progress")))]
+#[cfg(test)]
 fn recover_progress_ref(
     partitions: usize,
     tag: &[u8],
@@ -1337,7 +1338,6 @@ fn recover_progress_ref(
     Ok(Progress { epoch, next_lsn })
 }
 
-#[cfg(any(test, feature = "vesper-kafka-progress"))]
 fn recover_progress(
     partitions: usize,
     tag: &[u8],
@@ -1455,10 +1455,7 @@ impl<S: CommitSink> KafkaSink<S> {
         let got = self
             .conn
             .group_offsets(&self.progress_group(), &self.cfg.topic, &parts)?;
-        #[cfg(feature = "vesper-kafka-progress")]
         let progress = recover_progress(parts.len(), tag, &got)?;
-        #[cfg(not(feature = "vesper-kafka-progress"))]
-        let progress = recover_progress_ref(parts.len(), tag, &got)?;
         self.progress = Some(progress);
         Ok(())
     }
@@ -1520,19 +1517,12 @@ impl<S: CommitSink> KafkaSink<S> {
         let mut published = 0u64;
         self.conn.run(|c| -> KResult<()> {
             producer.begin()?;
-            #[cfg(feature = "vesper-kafka-batches")]
             let plan =
                 crate::port::OutputPlan::new(set, key, parts as usize, self.cfg.max_batch_records)
                     .map_err(Fail::Local)?;
             for p in 0..parts {
                 let slot = p as usize;
-                #[cfg(feature = "vesper-kafka-batches")]
                 let rows = plan.partition(slot);
-                #[cfg(not(feature = "vesper-kafka-batches"))]
-                let rows = set
-                    .entries()
-                    .filter(|(row, _)| output_partition(row[key], parts) == p)
-                    .map(|(row, weight)| (row.as_slice(), weight, false));
                 let mut batch: Vec<KafkaRecord> = Vec::new();
                 for (seq, (row, weight, batch_end)) in rows.enumerate() {
                     let seq = u64::try_from(seq).map_err(|_| Fail::Local(Error::Overflow))?;

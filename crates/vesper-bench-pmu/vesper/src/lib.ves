@@ -1,6 +1,12 @@
 // @vesper/bench-pmu: hardware-counter math, event encoding, sysfs format
 // parsing, Linux perf group-read decoding, and perf mmap seqlock reads.
-use @vesper/bench-pmu-port::{pmu_encode_event};
+use @vesper/bench-pmu-port::{
+    pmu_encode_event,
+    pmu_pair_delta,
+    WindowDelta,
+    REGRESSION,
+    NOT_SCHEDULED,
+};
 
 pub copy struct FormatRange {
     pub lo: u32,
@@ -424,24 +430,33 @@ pub const WINDOW_NOT_SCHEDULED: u32 = 8;
 // No cycles or no instructions: NoEvents, "window hardware events".
 pub const WINDOW_NO_EVENTS: u32 = 9;
 
-// `delta`'s checks on two decoded reads, in the Rust crate's order.
+fn pair_delta(before: GroupRead, after: GroupRead) -> WindowDelta {
+    pmu_pair_delta(
+        before.count0,
+        before.count1,
+        before.time_enabled,
+        before.time_running,
+        after.count0,
+        after.count1,
+        after.time_enabled,
+        after.time_running,
+    )
+}
+
+fn group_status(status: u32) -> u32 {
+    if status == REGRESSION {
+        WINDOW_REGRESSION
+    } else if status == NOT_SCHEDULED {
+        WINDOW_NOT_SCHEDULED
+    } else if status == WINDOW_OK {
+        WINDOW_OK
+    } else {
+        WINDOW_NO_EVENTS
+    }
+}
+
 pub fn group_window_status(before: GroupRead, after: GroupRead) -> u32 {
-    if after.count0 < before.count0
-        || after.count1 < before.count1
-        || after.time_enabled < before.time_enabled
-        || after.time_running < before.time_running
-    {
-        return WINDOW_REGRESSION;
-    }
-    let enabled = after.time_enabled -% before.time_enabled;
-    let running = after.time_running -% before.time_running;
-    if enabled == 0 || enabled != running {
-        return WINDOW_NOT_SCHEDULED;
-    }
-    if after.count0 == before.count0 || after.count1 == before.count1 {
-        return WINDOW_NO_EVENTS;
-    }
-    WINDOW_OK
+    group_status(pair_delta(before, after).status)
 }
 
 pub fn decode_group_read2(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {

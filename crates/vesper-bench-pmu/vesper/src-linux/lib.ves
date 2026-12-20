@@ -2,6 +2,12 @@
 // parsing, Linux perf group-read decoding, and perf mmap seqlock reads.
 use @vesper/bench-pmu-port::{
     pmu_encode_event,
+    pmu_page_status,
+    pmu_page_count,
+    pmu_pair_delta,
+    WindowDelta,
+    REGRESSION,
+    NOT_SCHEDULED,
     PerfAttributes,
     pmu_group_attr,
     pmu_rdpmc_attr,
@@ -316,9 +322,7 @@ test {
 
 // Sign-extend `raw` from `width` bits (1..=64) to `i64`.
 pub fn sign_extend_pmc(raw: u64, width: u16) -> i64 {
-    let shift = wrapping_u32((64 -% widen_u64(width)));
-    let shifted = wrapping_shl_u64(raw, shift);
-    wrapping_shr_i64(wrapping_i64(shifted), shift)
+    wrapping_i64(pmu_page_count(0, raw, width))
 }
 
 // Checked monotonic, fully-scheduled 64-bit delta.
@@ -430,24 +434,33 @@ pub const WINDOW_NOT_SCHEDULED: u32 = 8;
 // No cycles or no instructions: NoEvents, "window hardware events".
 pub const WINDOW_NO_EVENTS: u32 = 9;
 
-// `delta`'s checks on two decoded reads, in the Rust crate's order.
+fn pair_delta(before: GroupRead, after: GroupRead) -> WindowDelta {
+    pmu_pair_delta(
+        before.count0,
+        before.count1,
+        before.time_enabled,
+        before.time_running,
+        after.count0,
+        after.count1,
+        after.time_enabled,
+        after.time_running,
+    )
+}
+
+fn group_status(status: u32) -> u32 {
+    if status == REGRESSION {
+        WINDOW_REGRESSION
+    } else if status == NOT_SCHEDULED {
+        WINDOW_NOT_SCHEDULED
+    } else if status == WINDOW_OK {
+        WINDOW_OK
+    } else {
+        WINDOW_NO_EVENTS
+    }
+}
+
 pub fn group_window_status(before: GroupRead, after: GroupRead) -> u32 {
-    if after.count0 < before.count0
-        || after.count1 < before.count1
-        || after.time_enabled < before.time_enabled
-        || after.time_running < before.time_running
-    {
-        return WINDOW_REGRESSION;
-    }
-    let enabled = (after.time_enabled -% before.time_enabled);
-    let running = (after.time_running -% before.time_running);
-    if enabled == 0 || enabled != running {
-        return WINDOW_NOT_SCHEDULED;
-    }
-    if after.count0 == before.count0 || after.count1 == before.count1 {
-        return WINDOW_NO_EVENTS;
-    }
-    WINDOW_OK
+    group_status(pair_delta(before, after).status)
 }
 
 pub fn decode_group_read2(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {
@@ -510,20 +523,11 @@ pub fn read_perf_page_once(in page: Slice[u8], raw_pmc: u64, is_aarch64: bool) -
     if seq != seq2 {
         return PageReading { status: 4, count: 0, time_enabled: 0, time_running: 0 };
     }
-    if (caps & 4) == 0 {
-        return PageReading { status: 1, count: 0, time_enabled: 0, time_running: 0 };
+    let status = pmu_page_status(caps, index, width, is_aarch64);
+    if status != 0 {
+        return page_failed(status);
     }
-    if index == 0 {
-        return PageReading { status: 2, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    if is_aarch64 && index > 32 {
-        return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    if width == 0 || width > 64 {
-        return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    let pmc = sign_extend_pmc(raw_pmc, width);
-    let count = (wrapping_u64(offset) +% wrapping_u64(pmc));
+    let count = pmu_page_count(wrapping_u64(offset), raw_pmc, width);
     PageReading { status: 0, count, time_enabled: enabled, time_running: running }
 }
 
@@ -844,17 +848,18 @@ pub fn perf_end_edge(in g: PerfGroup, before: GroupRead) -> GroupEdge eff [Ffi[P
     if after.status != WINDOW_OK {
         return after;
     }
-    let status = group_window_status(before, after.read);
+    let delta = pair_delta(before, after.read);
+    let status = group_status(delta.status);
     if status != WINDOW_OK {
         return edge_failed(status, 0);
     }
     GroupEdge {
         read: GroupRead {
             ok: true,
-            count0: (after.read.count0 -% before.count0),
-            count1: (after.read.count1 -% before.count1),
-            time_enabled: (after.read.time_enabled -% before.time_enabled),
-            time_running: (after.read.time_running -% before.time_running),
+            count0: delta.cycles,
+            count1: delta.instructions,
+            time_enabled: delta.nanos,
+            time_running: delta.nanos,
         },
         status: WINDOW_OK,
         errno: 0,
@@ -1194,8 +1199,6 @@ const PAGE_WIDTH: u64 = 48;
 const PAGE_HEAD_BYTES: u64 = 56;
 // The lock's low bit: set while the kernel is updating the page.
 const PAGE_LOCK_WRITING: u32 = 1;
-const CAP_USER_RDPMC: u64 = 4;
-const MAX_COUNTER_BITS: u16 = 64;
 // The read loop's attempts at a stable lock (`MAX_RETRIES`).
 const PAGE_RETRIES: u32 = 1024;
 // arm_pmuv3: the page's index of `PMCCNTR_EL0` (the counter number plus one).
@@ -1205,7 +1208,6 @@ const MIN_PAGE_BYTES: i32 = 4096;
 // `PageReading::status` of an unusable page.
 const PAGE_NOT_PERMITTED: u32 = 1;
 const PAGE_NOT_SCHEDULED: u32 = 2;
-const PAGE_INVALID: u32 = 3;
 const PAGE_CONTENDED: u32 = 4;
 
 fn page_failed(status: u32) -> PageReading {
@@ -1353,16 +1355,11 @@ fn page_rdpmc(
         let mut raw: u64 = 0;
         if (seq & PAGE_LOCK_WRITING) != 0 {
             status = PAGE_CONTENDED;
-        } else if (caps & CAP_USER_RDPMC) == 0 {
-            status = PAGE_NOT_PERMITTED;
-        } else if index == 0 {
-            status = PAGE_NOT_SCHEDULED;
-        } else if is_aarch64 && index > ARMV8_CYCLE_INDEX {
-            status = PAGE_INVALID;
-        } else if width == 0 || width > MAX_COUNTER_BITS {
-            status = PAGE_INVALID;
         } else {
-            raw = rdpmc_raw(index, is_aarch64);
+            status = pmu_page_status(caps, index, width, is_aarch64);
+            if status == 0 {
+                raw = rdpmc_raw(index, is_aarch64);
+            }
         }
         PmcSys::pmc_fence();
         PerfSys::copy_header(address, inout tail.as_slice_mut());
@@ -1374,7 +1371,7 @@ fn page_rdpmc(
             }
             return PageReading {
                 status: 0,
-                count: wrapping_u64(offset) +% wrapping_u64(sign_extend_pmc(raw, width)),
+                count: pmu_page_count(wrapping_u64(offset), raw, width),
                 time_enabled: enabled,
                 time_running: running,
             };

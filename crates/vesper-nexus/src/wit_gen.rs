@@ -50,12 +50,12 @@ pub use crate::binding::wit_vesper;
 /// generated texts in one native call. The returned object owns the
 /// bytes exposed by its `as_ref()` view.
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::binding::{GeneratedWit, wit_bindings};
+pub use crate::binding::{GeneratedWit, wit_bindings, wit_bindings_for};
 /// Inspect the generator's status. Unsupported items carry their
 /// construct and context. Name collisions identify both declarations.
-/// Parse and world selection errors return the status alone.
+/// The `_for` entry points treat an empty selector as explicitly supplied.
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::binding::{WitDiagnostic, wit_diagnostic};
+pub use crate::binding::{WitDiagnostic, wit_diagnostic, wit_diagnostic_for};
 
 /// Return the first missing interface or function of the selected world.
 /// An empty result means the export names and kinds matched. This lookup

@@ -1,0 +1,564 @@
+// `FsDevice` of crates/vesper-quarry/src/device.rs in Vesper. Two files in
+// one directory, `quarry.data` and `quarry.wal`, behind an exclusive `flock`
+// on `quarry.lock`; positional reads and writes; `sync` is `fsync`. A
+// directory that did not exist is created with its parents and the names are
+// made durable by syncing the directory and the parent of each directory
+// created.
+//
+// With `DirectMode::Prefer` or `Require`, block-aligned reads and writes of
+// the data file go through a second handle opened with `O_DIRECT`, in page
+// aligned scratch memory; the log and unaligned requests stay buffered.
+use self::types::{
+    DeviceError,
+    ErrorKind,
+    FileId,
+    error_of,
+    io_error,
+    io_text,
+    locked,
+    short_read,
+};
+
+const DATA_FILE: Str = "quarry.data";
+const WAL_FILE: Str = "quarry.wal";
+const LOCK_FILE: Str = "quarry.lock";
+const PROBE_FILE: Str = "quarry.direct-probe";
+const PATH_SEPARATOR: u8 = 47;
+const FILE_MODE: i64 = 438;
+// 0o777: the umask restricts it, as `create_dir_all` does.
+const DIRECTORY_MODE: u32 = 511;
+const NAME_REFUSED: u32 = 22;
+// Buffer address, file offset and length alignment used for `O_DIRECT`.
+const DIRECT_ALIGN: u64 = 4096;
+// The byte the `O_DIRECT` probe writes and expects to read back.
+const PROBE_BYTE: u8 = 90;
+const NO_HANDLE: i32 = -1;
+const PROBE_FAILED: Str = "O_DIRECT probe failed: ";
+const OPEN_FAILED: Str = "O_DIRECT open failed: ";
+const ALIGN_FAILED: Str = "could not align a buffer";
+
+// Whether the device should bypass the OS page cache for the data file.
+pub copy enum DirectMode {
+    // Buffered I/O only (the default).
+    Off,
+    // `O_DIRECT` where the platform and filesystem support it, otherwise
+    // buffered I/O; `direct_io` says which and `direct_reason` why.
+    Prefer,
+    // `O_DIRECT` or an `Io` error from `open_with`.
+    Require,
+}
+
+// What the device does for data-file I/O.
+pub copy enum DirectIo {
+    // Buffered I/O was asked for.
+    Off,
+    // Block-aligned data-file reads and writes use `O_DIRECT`.
+    Active,
+    // `O_DIRECT` was asked for but is unavailable (`direct_reason` says
+    // why); all I/O is buffered.
+    Unavailable,
+}
+
+pub affine struct FsDevice {
+    pub data: i32,
+    pub wal: i32,
+    pub lock: i32,
+    // A second handle to `quarry.data` opened with `O_DIRECT`, or `-1`.
+    pub direct: i32,
+    pub direct_io: DirectIo,
+    pub reason: ChunkSeq[u8],
+}
+
+fn join(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    path.push(PATH_SEPARATOR);
+    path.extend(in name.as_bytes());
+    path
+}
+
+fn open_path(in path: Slice[u8], flags: i32) -> Result[i32, DeviceError] eff [Ffi[QuarryOs]] {
+    match QuarryOs::open(in path, flags | QuarryOs::O_CLOEXEC, FILE_MODE) {
+        Result::Ok((fd, code)) => {
+            if fd < 0 {
+                return Result::Err(io_error(in "open", code));
+            }
+            Result::Ok(fd)
+        },
+        Result::Err(_) => Result::Err(io_error(in "open", NAME_REFUSED)),
+    }
+}
+
+fn open_file(in dir: Slice[u8], in name: Str) -> Result[i32, DeviceError] eff [Ffi[QuarryOs]] {
+    let path = join(in dir, in name);
+    open_path(in path.as_slice(), QuarryOs::O_RDWR | QuarryOs::O_CREAT)
+}
+
+fn close_fd(fd: i32) eff [Ffi[QuarryOs]] {
+    if fd >= 0 {
+        let _ = QuarryOs::close(fd);
+    }
+}
+
+// Whether `mkdir` made the directory (it did not exist).
+fn make_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    match QuarryOs::mkdir(in path, DIRECTORY_MODE) {
+        Result::Ok((made, code)) => {
+            if made >= 0 {
+                return Result::Ok(true);
+            }
+            if code == QuarryOs::EEXIST {
+                return Result::Ok(false);
+            }
+            Result::Err(io_error(in "mkdir", code))
+        },
+        Result::Err(_) => Result::Err(io_error(in "mkdir", NAME_REFUSED)),
+    }
+}
+
+fn sync_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let fd = open_path(in path, QuarryOs::O_RDONLY | QuarryOs::O_DIRECTORY)?;
+    let synced = sync_fd(fd);
+    close_fd(fd);
+    synced
+}
+
+fn sync_fd(fd: i32) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    loop {
+        let (r, code) = QuarryOs::fsync(fd);
+        if r >= 0 {
+            return Result::Ok(true);
+        }
+        if code != QuarryOs::EINTR {
+            return Result::Err(io_error(in "fsync", code));
+        }
+    }
+}
+
+// A zeroed, page aligned scratch buffer of `length` bytes.
+fn aligned(length: u64) -> Option[Aligned] eff [Ffi[QuarryOs]] {
+    let (mapping, _) = QuarryOs::mmap(
+        0,
+        length,
+        QuarryOs::PROT_READ | QuarryOs::PROT_WRITE,
+        QuarryOs::MAP_PRIVATE | QuarryOs::MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    mapping
+}
+
+fn release(sink buffer: Aligned) eff [Ffi[QuarryOs]] {
+    let _ = QuarryOs::munmap(sink buffer);
+}
+
+// Fills `buffer[0..length]` from `fd` at `offset`, or `ShortRead`.
+fn pread_exact(
+    fd: i32,
+    offset: u64,
+    inout buffer: Aligned,
+    length: u64
+) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let mut have: u64 = 0;
+    while have < length {
+        let (n, code) = QuarryOs::pread(
+            fd,
+            inout buffer.data[have..length],
+            wrapping_i64(offset +% have)
+        );
+        if n < 0 {
+            if code == QuarryOs::EINTR {
+                continue;
+            }
+            return Result::Err(io_error(in "read", code));
+        }
+        if n == 0 {
+            return Result::Err(short_read());
+        }
+        have = have +% wrapping_u64(n);
+    }
+    Result::Ok(true)
+}
+
+fn pwrite_all(
+    fd: i32,
+    offset: u64,
+    in buffer: Aligned,
+    length: u64
+) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let mut sent: u64 = 0;
+    while sent < length {
+        let (n, code) = QuarryOs::pwrite(
+            fd,
+            in buffer.data[sent..length],
+            wrapping_i64(offset +% sent)
+        );
+        if n < 0 {
+            if code == QuarryOs::EINTR {
+                continue;
+            }
+            return Result::Err(io_error(in "write", code));
+        }
+        sent = sent +% wrapping_u64(n);
+    }
+    Result::Ok(true)
+}
+
+// The probe: an aligned write and read of a scratch file in `dir` with
+// `O_DIRECT` (some filesystems accept the flag at open and fail at I/O time).
+fn probe_direct(in dir: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let path = join(in dir, in PROBE_FILE);
+    let fd = open_path(
+        in path.as_slice(),
+        QuarryOs::O_RDWR | QuarryOs::O_CREAT | QuarryOs::O_DIRECT
+    )?;
+    let result = probe_io(fd);
+    close_fd(fd);
+    let _ = QuarryOs::unlink(in path.as_slice());
+    result
+}
+
+fn probe_io(fd: i32) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let mut probe = match aligned(DIRECT_ALIGN) {
+        Option::Some(buffer) => buffer,
+        Option::None => return Result::Err(io_text(in ALIGN_FAILED)),
+    };
+    let _ = probe.data.try_set(0, PROBE_BYTE);
+    let written = pwrite_all(fd, 0, in probe, DIRECT_ALIGN);
+    release(sink probe);
+    written?;
+    let mut back = match aligned(DIRECT_ALIGN) {
+        Option::Some(buffer) => buffer,
+        Option::None => return Result::Err(io_text(in ALIGN_FAILED)),
+    };
+    let read = pread_exact(fd, 0, inout back, DIRECT_ALIGN);
+    let same = back.data.try_get(0) == Option::Some(PROBE_BYTE);
+    release(sink back);
+    read?;
+    if !same {
+        return Result::Err(io_text(in "O_DIRECT probe read back wrong bytes"));
+    }
+    Result::Ok(true)
+}
+
+// `O_DIRECT` handle to the data file, or why it is unavailable.
+fn open_direct(in dir: Slice[u8]) -> Result[i32, ChunkSeq[u8]] eff [Ffi[QuarryOs]] {
+    if QuarryOs::O_DIRECT == 0 {
+        return Result::Err(reason_text(in "O_DIRECT is implemented for Linux only here"));
+    }
+    match probe_direct(in dir) {
+        Result::Ok(_) => {},
+        Result::Err(e) => return Result::Err(reason_of(in PROBE_FAILED, sink e)),
+    }
+    let path = join(in dir, in DATA_FILE);
+    match open_path(in path.as_slice(), QuarryOs::O_RDWR | QuarryOs::O_DIRECT) {
+        Result::Ok(fd) => Result::Ok(fd),
+        Result::Err(e) => Result::Err(reason_of(in OPEN_FAILED, sink e)),
+    }
+}
+
+fn reason_text(in text: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    bytes
+}
+
+// `{prefix}{detail}` where the detail is the error text without its
+// `I/O error: ` lead.
+fn reason_of(in prefix: Str, sink error: DeviceError) -> ChunkSeq[u8] {
+    let DeviceError { kind: _, text } = error;
+    let lead = "I/O error: ".as_bytes().len();
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in prefix.as_bytes());
+    for i in lead..text.len() {
+        bytes.push(text.try_get(i).unwrap_or(0));
+    }
+    bytes
+}
+
+// Opens the store directory `dir` with buffered I/O.
+pub fn open(in dir: Slice[u8]) -> Result[FsDevice, DeviceError] eff [Ffi[QuarryOs]] {
+    open_with(in dir, DirectMode::Off)
+}
+
+// Opens the store directory `dir`, creating it and the files; with
+// `DirectMode::Prefer` or `Require` also an `O_DIRECT` handle to the data
+// file.
+pub fn open_with(
+    in dir: Slice[u8],
+    mode: DirectMode
+) -> Result[FsDevice, DeviceError] eff [Ffi[QuarryOs]] {
+    // The directories made here, outermost first, ended by `dir` itself.
+    let mut made = ChunkSeq::new[u64]();
+    let mut prefix = ChunkSeq::new[u8]();
+    for i in 0..dir.len() {
+        let byte = dir.try_get(i).unwrap_or(0);
+        if byte == PATH_SEPARATOR && i > 0 {
+            if make_directory(in prefix.as_slice())? {
+                made.push(prefix.len());
+            }
+        }
+        prefix.push(byte);
+    }
+    if make_directory(in dir)? {
+        made.push(dir.len());
+    }
+    let lock = open_file(in dir, in LOCK_FILE)?;
+    let (locked_now, code) = QuarryOs::flock(lock, QuarryOs::LOCK_EXCLUSIVE_NOWAIT);
+    if locked_now < 0 {
+        close_fd(lock);
+        if code == QuarryOs::EWOULDBLOCK {
+            return Result::Err(locked());
+        }
+        return Result::Err(io_error(in "flock", code));
+    }
+    let data = match open_file(in dir, in DATA_FILE) {
+        Result::Ok(fd) => fd,
+        Result::Err(e) => {
+            close_fd(lock);
+            return Result::Err(e);
+        },
+    };
+    let wal = match open_file(in dir, in WAL_FILE) {
+        Result::Ok(fd) => fd,
+        Result::Err(e) => {
+            close_fd(data);
+            close_fd(lock);
+            return Result::Err(e);
+        },
+    };
+    let mut device = FsDevice {
+        data,
+        wal,
+        lock,
+        direct: NO_HANDLE,
+        direct_io: DirectIo::Off,
+        reason: ChunkSeq::new[u8](),
+    };
+    match sync_names(in dir, in made.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            close(sink device);
+            return Result::Err(e);
+        },
+    }
+    match mode {
+        DirectMode::Off => {},
+        _ => match open_direct(in dir) {
+            Result::Ok(fd) => {
+                device.direct = fd;
+                device.direct_io = DirectIo::Active;
+            },
+            Result::Err(why) => {
+                match mode {
+                    DirectMode::Require => {
+                        close(sink device);
+                        let mut text = ChunkSeq::new[u8]();
+                        text.extend(in "I/O error: ".as_bytes());
+                        text.extend(in why.as_slice());
+                        return Result::Err(DeviceError { kind: ErrorKind::Io, text });
+                    },
+                    _ => {
+                        device.direct_io = DirectIo::Unavailable;
+                        device.reason = why;
+                    },
+                }
+            },
+        },
+    }
+    Result::Ok(device)
+}
+
+// What data-file I/O uses.
+pub fn direct_io(in device: FsDevice) -> DirectIo {
+    device.direct_io
+}
+
+// Why `O_DIRECT` is unavailable (empty otherwise).
+pub fn direct_reason(in device: FsDevice) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in device.reason.as_slice());
+    copy
+}
+
+// Syncs `dir` and the parent of every directory created, where `made` holds
+// the length of each created directory's path.
+fn sync_names(
+    in dir: Slice[u8],
+    in made: Slice[u64]
+) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    sync_directory(in dir)?;
+    for length in made {
+        let mut parent = length;
+        while parent > 0 && dir.try_get(parent -% 1).unwrap_or(0) != PATH_SEPARATOR {
+            parent = parent -% 1;
+        }
+        // The parent is the path before the last separator (`/` for a
+        // top-level directory); a relative path with none has no parent.
+        if parent > 1 {
+            sync_directory(in dir[0..parent -% 1])?;
+        } else if parent == 1 {
+            sync_directory(in dir[0..1])?;
+        }
+    }
+    Result::Ok(true)
+}
+
+// Releases the files and the lock.
+pub fn close(sink device: FsDevice) eff [Ffi[QuarryOs]] {
+    let FsDevice { data, wal, lock, direct, direct_io: _, reason: _ } = device;
+    close_fd(direct);
+    close_fd(data);
+    close_fd(wal);
+    close_fd(lock);
+}
+
+fn fd_of(in device: FsDevice, file: FileId) -> i32 {
+    match file {
+        FileId::Data => device.data,
+        FileId::Wal => device.wal,
+    }
+}
+
+// Whether the request goes through the `O_DIRECT` handle: the data file,
+// and a nonzero length and an offset that are multiples of the alignment.
+fn uses_direct(in device: FsDevice, file: FileId, offset: u64, length: u64) -> bool {
+    if device.direct < 0 {
+        return false;
+    }
+    let on_data = match file {
+        FileId::Data => true,
+        FileId::Wal => false,
+    };
+    on_data && length > 0 && length % DIRECT_ALIGN == 0 && offset % DIRECT_ALIGN == 0
+}
+
+pub fn len(in device: FsDevice, file: FileId) -> Result[u64, DeviceError] eff [Ffi[QuarryOs]] {
+    let (end, code) = QuarryOs::lseek(fd_of(in device, file), 0, QuarryOs::SEEK_END);
+    if end < 0 {
+        return Result::Err(io_error(in "lseek", code));
+    }
+    Result::Ok(wrapping_u64(end))
+}
+
+fn seek(fd: i32, offset: u64) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let (at, code) = QuarryOs::lseek(fd, wrapping_i64(offset), QuarryOs::SEEK_SET);
+    if at < 0 {
+        return Result::Err(io_error(in "lseek", code));
+    }
+    Result::Ok(true)
+}
+
+// Fills `buf` exactly or fails with `ShortRead`.
+pub fn read_at(
+    in device: FsDevice,
+    file: FileId,
+    offset: u64,
+    inout buf: ChunkSeq[u8],
+) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let count = buf.len();
+    if uses_direct(in device, file, offset, count) {
+        return read_direct(in device, offset, inout buf);
+    }
+    let fd = fd_of(in device, file);
+    seek(fd, offset)?;
+    let mut have: u64 = 0;
+    while have < count {
+        let (n, code) = QuarryOs::read(fd, inout buf[have..count]);
+        if n < 0 {
+            if code == QuarryOs::EINTR {
+                continue;
+            }
+            return Result::Err(io_error(in "read", code));
+        }
+        if n == 0 {
+            return Result::Err(short_read());
+        }
+        have = have +% wrapping_u64(n);
+    }
+    Result::Ok(true)
+}
+
+fn read_direct(
+    in device: FsDevice,
+    offset: u64,
+    inout buf: ChunkSeq[u8]
+) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let count = buf.len();
+    let mut scratch = match aligned(count) {
+        Option::Some(buffer) => buffer,
+        Option::None => return Result::Err(io_text(in ALIGN_FAILED)),
+    };
+    match pread_exact(device.direct, offset, inout scratch, count) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            release(sink scratch);
+            return Result::Err(e);
+        },
+    }
+    for i in 0..count {
+        let _ = buf.try_set(i, scratch.data.try_get(i).unwrap_or(0));
+    }
+    release(sink scratch);
+    Result::Ok(true)
+}
+
+pub fn write_at(
+    in device: FsDevice,
+    file: FileId,
+    offset: u64,
+    in data: Slice[u8],
+) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    if uses_direct(in device, file, offset, data.len()) {
+        return write_direct(in device, offset, in data);
+    }
+    let fd = fd_of(in device, file);
+    seek(fd, offset)?;
+    let mut sent: u64 = 0;
+    while sent < data.len() {
+        let (n, code) = QuarryOs::write(fd, in data[sent..data.len()]);
+        if n < 0 {
+            if code == QuarryOs::EINTR {
+                continue;
+            }
+            return Result::Err(io_error(in "write", code));
+        }
+        sent = sent +% wrapping_u64(n);
+    }
+    Result::Ok(true)
+}
+
+fn write_direct(
+    in device: FsDevice,
+    offset: u64,
+    in data: Slice[u8]
+) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let count = data.len();
+    let mut scratch = match aligned(count) {
+        Option::Some(buffer) => buffer,
+        Option::None => return Result::Err(io_text(in ALIGN_FAILED)),
+    };
+    for i in 0..count {
+        let _ = scratch.data.try_set(i, data.try_get(i).unwrap_or(0));
+    }
+    let written = pwrite_all(device.direct, offset, in scratch, count);
+    release(sink scratch);
+    written
+}
+
+pub fn set_len(
+    in device: FsDevice,
+    file: FileId,
+    length: u64
+) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    let (r, code) = QuarryOs::ftruncate(fd_of(in device, file), wrapping_i64(length));
+    if r < 0 {
+        return Result::Err(io_error(in "ftruncate", code));
+    }
+    Result::Ok(true)
+}
+
+// Makes every earlier write and length change of `file` durable.
+pub fn sync(in device: FsDevice, file: FileId) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    sync_fd(fd_of(in device, file))
+}

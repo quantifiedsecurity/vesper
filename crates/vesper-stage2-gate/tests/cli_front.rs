@@ -262,7 +262,7 @@ const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// A package with `.vsys` imports: `build --tee` refuses it as the reference
 /// compiler does (a link and a measurement cannot run under WASI, so the
 /// refusals are what the gate compares).
-const VSYS_PACKAGE: &str = "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout";
+const VSYS_PACKAGE: &str = "tests/fixtures/stage2_executable/vsys_stdout";
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// The programs `build --codegen verified` compiles.

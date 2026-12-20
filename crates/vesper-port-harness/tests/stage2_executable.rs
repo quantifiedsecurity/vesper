@@ -1,5 +1,5 @@
 //! Stage 2's native executables against `vesper build`: each fixture
-//! package under tests/stage2_executable is
+//! package under tests/fixtures/stage2_executable is
 //! built into an object by `vesper-exe-builder.wasm` (packages/vesper-exe-builder
 //! built by Stage 2 and composed with the Cranelift component) under the
 //! pinned wasmtime CLI, and linked as `vesper build` links one
@@ -43,7 +43,7 @@ mod package_jit;
 #[path = "stage2_executable/windows_unwind.rs"]
 mod windows_unwind;
 
-/// The fixtures, by directory under tests/stage2_executable, and whether
+/// The fixtures, by directory under tests/fixtures/stage2_executable, and whether
 /// their exit status is defined (a Unit `main` leaves the return register
 /// as it is, so only its object is compared).
 const FIXTURES: &[(&str, bool)] = &[
@@ -136,19 +136,25 @@ const OBJECT_DECLINES: &[&str] = &[
     "a phase parked its result (the next phase did not run)",
 ];
 
-fn fixtures() -> PathBuf {
-    // Cargo runs tests in the crate directory; Bazel in the package's
-    // runfiles directory.
+/// The fixture packages, from the crate directory.
+const FIXTURES_FROM_CRATE: &str = "../../tests/fixtures/stage2_executable";
+
+/// The crate directory: where Cargo runs the tests, or the package's runfiles
+/// directory under Bazel. Paths such as `../../packages` start here.
+fn crate_dir() -> PathBuf {
     for base in [
         Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(),
         PathBuf::from("."),
     ] {
-        let dir = base.join("tests/stage2_executable");
-        if dir.is_dir() {
-            return std::fs::canonicalize(dir).unwrap();
+        if base.join(FIXTURES_FROM_CRATE).is_dir() {
+            return std::fs::canonicalize(base).unwrap();
         }
     }
-    panic!("no tests/stage2_executable beside the test")
+    panic!("no {FIXTURES_FROM_CRATE} beside the test")
+}
+
+fn fixtures() -> PathBuf {
+    std::fs::canonicalize(crate_dir().join(FIXTURES_FROM_CRATE)).unwrap()
 }
 
 fn bazel() -> bool {
@@ -974,6 +980,8 @@ fn stage2_cross_target_vsys_builds_match_rust() {
 }
 
 /// The Stage 2 `vesper` (packages/vesper-cli), relative to this crate.
+/// The repository's examples, from the crate directory.
+const EXAMPLES: &str = "../../examples";
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 const SH7_CLI_PACKAGE: &str = "../../target/sh7/packages/vesper-cli";
 const SH7_CLI_OUTPUT: &str = "../../target/flip-gate/vesper-sh7";
@@ -1868,9 +1876,8 @@ fn stage2_builds_the_rust_free_vesper() {
         return;
     };
     let wasmtime = stage2::builder_host().unwrap();
-    // The fixtures sit two levels below the crate.
     let sh7 = Backend::from_environment().unwrap() == Backend::Sh7;
-    let root = fixtures().join("../..");
+    let root = crate_dir();
     let package = root.join(if sh7 { SH7_CLI_PACKAGE } else { CLI_PACKAGE });
     let package = std::fs::canonicalize(&package)
         .unwrap_or_else(|e| panic!("cannot find CLI sources {}: {e}", package.display()));
@@ -2140,10 +2147,12 @@ fn continuation_fission_matches_reference() {
     let input = root.join("fission.ves");
     let guest = format!("{GUEST_ROOT}/fission.ves");
     let source =
-        std::fs::read_to_string(fixtures().join("../../../../examples/continuation_fission.ves"))
+        std::fs::read_to_string(crate_dir().join(EXAMPLES).join("continuation_fission.ves"))
             .unwrap();
     let batch = std::fs::read_to_string(
-        fixtures().join("../../../../examples/continuation_fission_batch.ves"),
+        crate_dir()
+            .join(EXAMPLES)
+            .join("continuation_fission_batch.ves"),
     )
     .unwrap();
     let stateful = batch
@@ -2928,7 +2937,7 @@ fn rust_free_vesper_build_matches_rust() {
     report_cli_comparisons(FIXTURES.len());
 }
 
-/// Single source files under tests/stage2_executable/single that the Stage 2
+/// Single source files under tests/fixtures/stage2_executable/single that the Stage 2
 /// `vesper build` builds, and whether their exit status is defined
 /// (a Unit `main` leaves the return register as it is, so only its object is
 /// compared).

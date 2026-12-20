@@ -1,0 +1,349 @@
+// `vesper-quarry-sim-probe SCRIPT`: runs the operations of SCRIPT, one per
+// line, on a simulated device and prints what each one did.
+//
+//   len FILE                       the length of `data` or `wal`
+//   read FILE OFFSET COUNT         the bytes read, in hex
+//   write FILE OFFSET COUNT SEED   write COUNT bytes: byte i is SEED + 31 * i
+//   setlen FILE LENGTH
+//   sync FILE
+//   crash_after OPS                the device crashes after OPS more operations
+//   crash CHOICE SEED              the medium after a crash becomes the device;
+//                                  CHOICE is lose, keep or subset
+//   tear FILE KEEP                 the medium after a crash that tears the last
+//                                  unsynced write of FILE after KEEP bytes
+//   corrupt FILE OFFSET XOR
+//   lastwrite FILE                 the offset and bytes of the last unsynced
+//                                  write of FILE
+//
+// Each line prints `N NAME ok ...` or `N NAME err MESSAGE`, then the lengths,
+// counters and pending operations; the bytes of both files follow at the end.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/quarry-device::{
+    CrashChoice,
+    FileId,
+    SimDevice,
+    sim_bytes,
+    sim_corrupt,
+    sim_crash,
+    sim_crash_after,
+    sim_crash_tearing,
+    sim_crashed,
+    sim_last_pending_write_bytes,
+    sim_last_pending_write_offset,
+    sim_len,
+    sim_new,
+    sim_pending,
+    sim_read_at,
+    sim_set_len,
+    sim_stats,
+    sim_sync,
+    sim_write_at,
+};
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 1;
+const SCRIPT_ARGUMENT: u64 = 0;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const UNKNOWN_LENGTH: u8 = 63;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const BYTE_MASK: u64 = 255;
+const PATTERN_STRIDE: u64 = 31;
+const USAGE: Str = "usage: vesper-quarry-sim-probe SCRIPT\n";
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    let wide = widen_u64(byte);
+    text.push(digits.try_get(wrapping_shr_u64(wide, NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(digits.try_get(wide & NIBBLE_MASK).unwrap_or(0));
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut value: u64 = 0;
+            let _ = parse_decimal(in w.as_slice(), inout value);
+            value
+        },
+        Option::None => 0,
+    }
+}
+
+fn word_file(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> FileId {
+    if word_is(in words, i, in "wal") {
+        return FileId::Wal;
+    }
+    FileId::Data
+}
+
+fn push_failure(inout text: ChunkSeq[u8], in message: Slice[u8]) {
+    text.extend(in " err ".as_bytes());
+    text.extend(in message);
+    text.push(LINE_FEED);
+}
+
+fn push_bool(inout text: ChunkSeq[u8], value: bool) {
+    if value {
+        text.extend(in "true".as_bytes());
+    } else {
+        text.extend(in "false".as_bytes());
+    }
+}
+
+fn push_state(inout text: ChunkSeq[u8], in device: SimDevice) {
+    text.extend(in "lengths data=".as_bytes());
+    match sim_len(in device, FileId::Data) {
+        Result::Ok(n) => push_number(inout text, n),
+        Result::Err(_) => text.push(UNKNOWN_LENGTH),
+    }
+    text.extend(in " wal=".as_bytes());
+    match sim_len(in device, FileId::Wal) {
+        Result::Ok(n) => push_number(inout text, n),
+        Result::Err(_) => text.push(UNKNOWN_LENGTH),
+    }
+    let stats = sim_stats(in device);
+    text.extend(in " ops=".as_bytes());
+    push_number(inout text, stats.ops);
+    text.extend(in " writes=".as_bytes());
+    push_number(inout text, stats.writes);
+    text.extend(in " syncs=".as_bytes());
+    push_number(inout text, stats.syncs);
+    text.extend(in " crashed=".as_bytes());
+    push_bool(inout text, sim_crashed(in device));
+    text.extend(in " pending=".as_bytes());
+    push_number(inout text, sim_pending(in device, FileId::Data));
+    text.push(SPACE);
+    push_number(inout text, sim_pending(in device, FileId::Wal));
+    text.push(LINE_FEED);
+}
+
+fn push_file(inout text: ChunkSeq[u8], in device: SimDevice, file: FileId, in name: Str) {
+    text.extend(in "file ".as_bytes());
+    text.extend(in name.as_bytes());
+    text.push(SPACE);
+    match sim_len(in device, file) {
+        Result::Ok(n) => {
+            push_number(inout text, n);
+            text.push(SPACE);
+            let bytes = sim_bytes(in device, file);
+            for b in bytes.as_slice() {
+                push_hex(inout text, b);
+            }
+        },
+        Result::Err(e) => text.extend(in e.text.as_slice()),
+    }
+    text.push(LINE_FEED);
+}
+
+fn choice_of(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> CrashChoice {
+    if word_is(in words, i, in "keep") {
+        return CrashChoice::KeepUnsynced;
+    }
+    if word_is(in words, i, in "subset") {
+        return CrashChoice::Subset;
+    }
+    CrashChoice::LoseUnsynced
+}
+
+fn command(inout device: SimDevice, inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]]) {
+    let file = word_file(in words, 1);
+    if word_is(in words, 0, in "crash_after") {
+        text.extend(in "crash_after ok\n".as_bytes());
+        sim_crash_after(inout device, word_number(in words, 1));
+    } else if word_is(in words, 0, in "crash") {
+        text.extend(in "crash ok\n".as_bytes());
+        let medium = sim_crash(in device, choice_of(in words, 1), word_number(in words, 2));
+        device = medium;
+    } else if word_is(in words, 0, in "tear") {
+        text.extend(in "tear ok\n".as_bytes());
+        let medium = sim_crash_tearing(in device, file, word_number(in words, 2));
+        device = medium;
+    } else if word_is(in words, 0, in "corrupt") {
+        text.extend(in "corrupt ok\n".as_bytes());
+        sim_corrupt(
+            inout device,
+            file,
+            word_number(in words, 2),
+            wrapping_u8(word_number(in words, 3) & BYTE_MASK),
+        );
+    } else if word_is(in words, 0, in "lastwrite") {
+        text.extend(in "lastwrite".as_bytes());
+        match sim_last_pending_write_offset(in device, file) {
+            Option::Some(offset) => {
+                text.extend(in " some ".as_bytes());
+                push_number(inout text, offset);
+                text.push(SPACE);
+                let bytes = sim_last_pending_write_bytes(in device, file);
+                for b in bytes.as_slice() {
+                    push_hex(inout text, b);
+                }
+            },
+            Option::None => text.extend(in " none".as_bytes()),
+        }
+        text.push(LINE_FEED);
+    } else if word_is(in words, 0, in "len") {
+        text.extend(in "len".as_bytes());
+        match sim_len(in device, file) {
+            Result::Ok(n) => {
+                text.extend(in " ok ".as_bytes());
+                push_number(inout text, n);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_failure(inout text, in e.text.as_slice()),
+        }
+    } else if word_is(in words, 0, in "read") {
+        text.extend(in "read".as_bytes());
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(word_number(in words, 3), 0);
+        match sim_read_at(in device, file, word_number(in words, 2), inout bytes) {
+            Result::Ok(_) => {
+                text.extend(in " ok ".as_bytes());
+                for b in bytes.as_slice() {
+                    push_hex(inout text, b);
+                }
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_failure(inout text, in e.text.as_slice()),
+        }
+    } else if word_is(in words, 0, in "write") {
+        text.extend(in "write".as_bytes());
+        let count = word_number(in words, 3);
+        let seed = word_number(in words, 4);
+        let mut bytes = ChunkSeq::new[u8]();
+        for i in 0..count {
+            bytes.push(wrapping_u8((seed +% PATTERN_STRIDE *% i) & BYTE_MASK));
+        }
+        match sim_write_at(inout device, file, word_number(in words, 2), in bytes.as_slice()) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => push_failure(inout text, in e.text.as_slice()),
+        }
+    } else if word_is(in words, 0, in "setlen") {
+        text.extend(in "setlen".as_bytes());
+        match sim_set_len(inout device, file, word_number(in words, 2)) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => push_failure(inout text, in e.text.as_slice()),
+        }
+    } else if word_is(in words, 0, in "sync") {
+        text.extend(in "sync".as_bytes());
+        match sim_sync(inout device, file) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => push_failure(inout text, in e.text.as_slice()),
+        }
+    } else {
+        text.extend(in "?".as_bytes());
+        push_failure(inout text, in "unknown operation".as_bytes());
+    }
+}
+
+fn run_script(in script: Slice[u8]) -> bool eff [Ffi[QuarryOs], Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    let mut device = sim_new();
+    text.extend(in "0 new ok\n".as_bytes());
+    push_state(inout text, in device);
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let words = split_words(in l.as_slice());
+                push_number(inout text, i +% 1);
+                text.push(SPACE);
+                command(inout device, inout text, in words);
+                push_state(inout text, in device);
+            },
+            Option::None => {},
+        }
+    }
+    push_file(inout text, in device, FileId::Data, in "data");
+    push_file(inout text, in device, FileId::Wal, in "wal");
+    print(in text.as_slice())
+}
+
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        let _ = print(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_script(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

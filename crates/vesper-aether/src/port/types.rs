@@ -25,7 +25,6 @@ pub(crate) enum ForkFault {
     AlreadyReseeded,
 }
 
-#[cfg(feature = "vesper-port")]
 impl From<ForkFault> for crate::fork::ForkError {
     fn from(error: ForkFault) -> Self {
         match error {
@@ -433,6 +432,67 @@ pub(crate) struct BlkStats {
     pub q7: u64,
 }
 
+use crate::{CasPage, PageMapping, Permission, SlotSnapshot};
+use vesper_loom_cas::{Domain, ObjectKind};
+
+impl From<CasPage> for SnapshotBlob {
+    fn from(page: CasPage) -> Self {
+        let digest = page.object.digest.as_bytes();
+        let [a, b, c, d] = digest.as_chunks::<{ size_of::<u64>() }>().0 else {
+            unreachable!("BLAKE3 identity has four words")
+        };
+        Self {
+            artifact_blob: page.object.domain == Domain::Artifact
+                && page.object.kind == ObjectKind::Blob,
+            length: page.object_len,
+            offset: page.offset,
+            digest0: u64::from_le_bytes(*a),
+            digest1: u64::from_le_bytes(*b),
+            digest2: u64::from_le_bytes(*c),
+            digest3: u64::from_le_bytes(*d),
+        }
+    }
+}
+
+impl From<PageMapping> for SnapshotPage {
+    fn from(page: PageMapping) -> Self {
+        match page {
+            PageMapping::Zero => Self::Zero,
+            PageMapping::PrivateCow(page) => Self::PrivateCow(page.into()),
+            PageMapping::ReadOnlyCas(page) => Self::ReadOnly(page.into()),
+        }
+    }
+}
+
+impl From<&SlotSnapshot> for SnapshotSlot {
+    fn from(entry: &SlotSnapshot) -> Self {
+        let s = entry.slot;
+        Self {
+            vm_id: s.vm_id,
+            slot_id: s.slot_id,
+            guest: s.guest_start,
+            host: s.host_virtual_start,
+            length: s.byte_len,
+            pages: entry.pages.len() as u64,
+            shared: match s.permission {
+                Permission::Private => None,
+                Permission::ReadOnlyCas {
+                    object,
+                    object_len,
+                    offset,
+                } => Some(
+                    CasPage {
+                        object,
+                        object_len,
+                        offset,
+                    }
+                    .into(),
+                ),
+            },
+        }
+    }
+}
+
 // Bounded snapshot metadata. Every digest word crosses the ABI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SnapshotFault {
@@ -489,7 +549,6 @@ pub(crate) enum SnapshotPage {
     ReadOnly(SnapshotBlob),
 }
 
-#[cfg(feature = "vesper-port")]
 impl From<SnapshotFault> for crate::Error {
     fn from(fault: SnapshotFault) -> Self {
         match fault {

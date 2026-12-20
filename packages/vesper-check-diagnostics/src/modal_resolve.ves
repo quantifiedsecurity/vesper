@@ -19,6 +19,7 @@ use self::modal_flow::visit;
 use self::modal_graph::facts;
 use self::modal_patterns::field_type;
 use self::modal_projection::place;
+use self::modal_rows::method_row;
 use self::modal_state::{Flow, Value, fail, find_local, plain};
 use self::modal_types::{abstract_bits, conflict};
 use self::modes_4axis::{bound, symbol};
@@ -34,20 +35,16 @@ pub fn function_named(in a: Ast, name: u32) -> u32 {
 }
 
 fn method(in a: Ast, owner: u32, name: u32) -> u32 {
-    for i in 0..a.impls.len() {
-        if let Option::Some(item) = a.impls.at(i) {
-            if type_name(in a, item.ty) != owner {
-                continue;
-            }
-            for j in 0..list_len(in a, item.methods) {
-                let id = list_at(in a, item.methods, j);
-                if fn_node(in a, id).name == name {
-                    return id;
-                }
-            }
-        }
-    }
-    none()
+    method_row(
+        in a.impls.items.as_slice(),
+        in a.types.items.as_slice(),
+        in a.lists.items.as_slice(),
+        in a.pool.as_slice(),
+        in a.fns.items.as_slice(),
+        owner,
+        name,
+        none(),
+    )
 }
 
 const SELF_NAME: Str = "self";
@@ -143,5 +140,56 @@ pub fn check_arguments(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNod
         {
             fail(inout s, GateReason::ModeMismatch, e);
         }
+    }
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+
+    fn test_method_rows_respect_owner_order_and_span() -> bool {
+        let src = "struct A { v: u64 } struct B { v: u64 } impl A { fn left(in self) {} } impl B { fn get(in self) {} } impl A { fn skip(in self) {} fn get(in self) {} fn get(in self) {} } impl A { fn get(in self) {} }";
+        let a = lower_source(in src).ast;
+        let owner = symbol(in a, in "A");
+        let other = symbol(in a, in "B");
+        let key = symbol(in a, in "get");
+        let left = symbol(in a, in "left");
+        let expected = match a.impls.at(2) {
+            Some(item) => list_at(in a, item.methods, 1),
+            None => return false,
+        };
+        let second = match a.impls.at(1) {
+            Some(item) => list_at(in a, item.methods, 0),
+            None => return false,
+        };
+        expected != none()
+            && second != none()
+            && expected != second
+            && method(in a, owner, key) == expected
+            && method(in a, other, key) == second
+            && left != none()
+            && method(in a, other, left) == none()
+            && method(in a, none(), key) == none()
+            && method(in a, owner, none()) == none()
+    }
+
+    fn test_method_rows_empty_and_dangling() -> bool {
+        let a = lower_source(in "struct A { v: u64 } fn get() {}").ast;
+        let b = lower_source(in "struct A { v: u64 } impl A {} impl A { fn get(in self) {} }").ast;
+        let pool = ChunkSeq::new[u32]();
+        let owner = symbol(in b, in "A");
+        let key = symbol(in b, in "get");
+        method(in a, symbol(in a, in "A"), symbol(in a, in "get")) == none()
+            && method(in b, owner, key) != none()
+            && method_row(
+                in b.impls.items.as_slice(),
+                in b.types.items.as_slice(),
+                in b.lists.items.as_slice(),
+                in pool.as_slice(),
+                in b.fns.items.as_slice(),
+                owner,
+                key,
+                none(),
+            )
+                == none()
     }
 }

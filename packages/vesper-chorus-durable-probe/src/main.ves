@@ -1,0 +1,608 @@
+// `vesper-chorus-durable-probe DIR SCRIPT`: runs the operations of SCRIPT, one
+// per line, on the durable log in DIR and prints what each one did.
+//
+//   open                       recover the log (the first line)
+//   term TERM VOTE             set the term and vote (`-` for none)
+//   append T:C ...             append entries
+//   truncate INDEX             remove the entries after INDEX
+//   sync                       make appends durable
+//   install INDEX TERM IMAGE... | LOG...
+//   persist TERM VOTE SNAP_INDEX SNAP_TERM IMAGE... | LOG...
+//   persist_unsynced ...       as persist, without the log sync
+//   corrupt FILE AT XOR        flip bits of one byte of a file
+//   tear FILE LEN              cut a file to LEN bytes
+//   garbage FILE COUNT         append COUNT bytes of 0xAB to a file
+//   stash FILE                 keep a copy of a file
+//   restore FILE               put the kept copy back
+//
+// Each line prints `N NAME ok` or `N NAME err MESSAGE`, then the state and the
+// counters of the log. The files follow at the end.
+use @vesper-std/fs::{IoError, append_path, read_path, write_path};
+use @vesper/chorus-durable::{
+    DurableLog,
+    Entry,
+    PersistentState,
+    Recovery,
+    StorageError,
+    append,
+    install,
+    open,
+    persist,
+    persist_unsynced,
+    set_term_vote,
+    sync,
+    truncate_after,
+};
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 2;
+const DIR_ARGUMENT: u64 = 0;
+const SCRIPT_ARGUMENT: u64 = 1;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COLON: u8 = 58;
+const COMMA: u8 = 44;
+const NO_VOTE_TEXT: Str = "-";
+const SEPARATOR_TEXT: Str = "|";
+const DASH: u8 = 45;
+const BAR: u8 = 124;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const GARBAGE_BYTE: u8 = 171;
+const BYTE_MASK: u64 = 255;
+const FILE_NAMES: [Str; 3] = ["meta", "snapshot", "log"];
+// The commands of a script.
+const CMD_OPEN: Str = "open";
+const CMD_CORRUPT: Str = "corrupt";
+const CMD_TEAR: Str = "tear";
+const CMD_STASH: Str = "stash";
+const CMD_RESTORE: Str = "restore";
+const CMD_GARBAGE: Str = "garbage";
+const CMD_TERM: Str = "term";
+const CMD_APPEND: Str = "append";
+const CMD_TRUNCATE: Str = "truncate";
+const CMD_SYNC: Str = "sync";
+const CMD_INSTALL: Str = "install";
+const CMD_PERSIST_UNSYNCED: Str = "persist_unsynced";
+const VERB_AT: u64 = 0;
+const FILE_AT: u64 = 1;
+const DAMAGE_AT: u64 = 2;
+const XOR_AT: u64 = 3;
+const TERM_AT: u64 = 1;
+const VOTE_AT: u64 = 2;
+const APPEND_ENTRIES_AT: u64 = 1;
+const TRUNCATE_AT: u64 = 1;
+const INSTALL_INDEX_AT: u64 = 1;
+const INSTALL_TERM_AT: u64 = 2;
+const INSTALL_IMAGE_AT: u64 = 3;
+const PERSIST_TERM_AT: u64 = 1;
+const PERSIST_VOTE_AT: u64 = 2;
+const PERSIST_SNAPSHOT_INDEX_AT: u64 = 3;
+const PERSIST_SNAPSHOT_TERM_AT: u64 = 4;
+const PERSIST_IMAGE_AT: u64 = 5;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const PATH_SEPARATOR: u8 = 47;
+const CMD_PERSIST: Str = "persist";
+const CMD_UNKNOWN: Str = "?";
+const NO_SUCH_FILE: Str = "no such file";
+const STASH_SUFFIX: Str = ".stash";
+const USAGE: Str = "usage: vesper-chorus-durable-probe DIR SCRIPT\n";
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn push_entries(inout text: ChunkSeq[u8], in entries: Slice[Entry]) {
+    text.push(OPEN_BRACKET);
+    let mut first = true;
+    for e in entries {
+        if !first {
+            text.push(COMMA);
+        }
+        first = false;
+        push_number(inout text, e.term);
+        text.push(COLON);
+        push_number(inout text, e.cmd);
+    }
+    text.push(CLOSE_BRACKET);
+}
+
+fn push_flag(inout text: ChunkSeq[u8], flag: bool) {
+    if flag {
+        text.push(DIGIT_ZERO +% 1);
+    } else {
+        text.push(DIGIT_ZERO);
+    }
+}
+
+fn push_state(inout text: ChunkSeq[u8], in log: DurableLog) {
+    text.extend(in "state term=".as_bytes());
+    push_number(inout text, log.persisted.term);
+    text.extend(in " vote=".as_bytes());
+    match log.persisted.voted_for {
+        Option::Some(v) => push_number(inout text, widen_u64(v)),
+        Option::None => text.push(DASH),
+    }
+    text.extend(in " snap=".as_bytes());
+    push_number(inout text, log.persisted.snapshot_index);
+    text.push(COMMA);
+    push_number(inout text, log.persisted.snapshot_term);
+    text.extend(in " image=".as_bytes());
+    push_entries(inout text, in log.persisted.snapshot_image.as_slice());
+    text.extend(in " log=".as_bytes());
+    push_entries(inout text, in log.persisted.log.as_slice());
+    text.extend(in " dirty=".as_bytes());
+    push_flag(inout text, log.dirty);
+    text.push(LINE_FEED);
+    text.extend(in "stats appended=".as_bytes());
+    push_number(inout text, log.stats.appended);
+    text.extend(in " truncations=".as_bytes());
+    push_number(inout text, log.stats.truncations);
+    text.extend(in " truncated=".as_bytes());
+    push_number(inout text, log.stats.truncated_entries);
+    text.extend(in " snapshots=".as_bytes());
+    push_number(inout text, log.stats.snapshots);
+    text.extend(in " rewrites=".as_bytes());
+    push_number(inout text, log.stats.log_rewrites);
+    text.extend(in " meta=".as_bytes());
+    push_number(inout text, log.stats.meta_writes);
+    text.extend(in " syncs=".as_bytes());
+    push_number(inout text, log.stats.syncs);
+    text.push(LINE_FEED);
+}
+
+// ---------------------------------------------------------------- words
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> Option[u64] {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut value: u64 = 0;
+            if parse_decimal(in w.as_slice(), inout value) {
+                return Option::Some(value);
+            }
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+// `-` is no vote; a number is the vote.
+fn word_vote(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> Option[Option[u32]] {
+    if word_is(in words, i, in NO_VOTE_TEXT) {
+        return Option::Some(Option::None);
+    }
+    match word_number(in words, i) {
+        Option::Some(v) => Option::Some(Option::Some(wrapping_u32(v))),
+        Option::None => Option::None,
+    }
+}
+
+// The entries `T:C` from word `from` up to a `|` word or the end; `next` is the
+// index after the separator.
+fn word_entries(in words: ChunkSeq[ChunkSeq[u8]], from: u64, inout next: u64) -> ChunkSeq[Entry] {
+    let mut entries = ChunkSeq::new[Entry]();
+    let mut i = from;
+    while i < words.len() {
+        if word_is(in words, i, in SEPARATOR_TEXT) {
+            i = i +% 1;
+            break;
+        }
+        match words.try_get(i) {
+            Option::Some(w) => {
+                let mut term: u64 = 0;
+                let mut cmd: u64 = 0;
+                let mut at: u64 = 0;
+                for k in 0..w.len() {
+                    if w.try_get(k).unwrap_or(0) == COLON {
+                        at = k;
+                    }
+                }
+                let _ = parse_decimal(in w.as_slice()[0..at], inout term);
+                let _ = parse_decimal(in w.as_slice()[at +% 1..w.len()], inout cmd);
+                entries.push(Entry { term, cmd });
+            },
+            Option::None => {},
+        }
+        i = i +% 1;
+    }
+    next = i;
+    entries
+}
+
+// ---------------------------------------------------------------- the files
+
+fn file_name(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    match words.try_get(i) {
+        Option::Some(w) => path.extend(in w.as_slice()),
+        Option::None => {},
+    }
+    path
+}
+
+fn file_path(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    path.push(PATH_SEPARATOR);
+    let name = file_name(in words, i);
+    path.extend(in name.as_slice());
+    path
+}
+
+fn read_bytes(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn write_bytes(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn append_bytes(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        append_path(in path, in data);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn raw_corrupt(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
+    let path = file_path(in dir, in words, FILE_AT);
+    let at = word_number(in words, DAMAGE_AT).unwrap_or(0);
+    let xor = word_number(in words, XOR_AT).unwrap_or(0);
+    match read_bytes(in path.as_slice()) {
+        Option::Some(bytes) => {
+            let mut changed = ChunkSeq::new[u8]();
+            for i in 0..bytes.len() {
+                let b = bytes.try_get(i).unwrap_or(0);
+                if i == at {
+                    changed.push(wrapping_u8(widen_u64(b) ^ xor));
+                } else {
+                    changed.push(b);
+                }
+            }
+            write_bytes(in path.as_slice(), in changed.as_slice())
+        },
+        Option::None => false,
+    }
+}
+
+fn raw_tear(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
+    let path = file_path(in dir, in words, FILE_AT);
+    let keep = word_number(in words, DAMAGE_AT).unwrap_or(0);
+    match read_bytes(in path.as_slice()) {
+        Option::Some(bytes) => {
+            let mut cut = ChunkSeq::new[u8]();
+            for i in 0..bytes.len() {
+                if i < keep {
+                    cut.push(bytes.try_get(i).unwrap_or(0));
+                }
+            }
+            write_bytes(in path.as_slice(), in cut.as_slice())
+        },
+        Option::None => false,
+    }
+}
+
+fn raw_garbage(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
+    let path = file_path(in dir, in words, FILE_AT);
+    let count = word_number(in words, DAMAGE_AT).unwrap_or(0);
+    let mut junk = ChunkSeq::new[u8]();
+    junk.resize(count, GARBAGE_BYTE);
+    append_bytes(in path.as_slice(), in junk.as_slice())
+}
+
+// Copies a file to `FILE.stash` (`stash`) or back (`restore`): what a crash
+// between two writes of an operation leaves.
+fn raw_copy(in dir: Slice[u8], in words: ChunkSeq[ChunkSeq[u8]], restore: bool) -> bool
+    eff [Ffi[StdFs]] {
+    let path = file_path(in dir, in words, FILE_AT);
+    let mut stash = ChunkSeq::new[u8]();
+    stash.extend(in path.as_slice());
+    stash.extend(in STASH_SUFFIX.as_bytes());
+    let mut from = path.as_slice();
+    let mut to = stash.as_slice();
+    if restore {
+        from = stash.as_slice();
+        to = path.as_slice();
+    }
+    match read_bytes(in from) {
+        Option::Some(bytes) => write_bytes(in to, in bytes.as_slice()),
+        Option::None => false,
+    }
+}
+
+// ---------------------------------------------------------------- the commands
+
+fn push_result(inout text: ChunkSeq[u8], ok: bool, in message: Slice[u8]) {
+    if ok {
+        text.extend(in " ok".as_bytes());
+    } else {
+        text.extend(in " err ".as_bytes());
+        text.extend(in message);
+    }
+    text.push(LINE_FEED);
+}
+
+fn push_recovery(inout text: ChunkSeq[u8], r: Recovery) {
+    text.extend(in "recovery fresh=".as_bytes());
+    push_flag(inout text, r.fresh);
+    text.extend(in " records=".as_bytes());
+    push_number(inout text, r.records);
+    text.extend(in " torn=".as_bytes());
+    push_number(inout text, r.torn_bytes);
+    text.extend(in " covered=".as_bytes());
+    push_number(inout text, r.covered_entries);
+    text.extend(in " conflicting=".as_bytes());
+    push_number(inout text, r.conflicting_entries);
+    text.extend(in " rewrote=".as_bytes());
+    push_flag(inout text, r.rewrote_log);
+    text.push(LINE_FEED);
+}
+
+fn command(
+    inout log: DurableLog,
+    inout text: ChunkSeq[u8],
+    in dir: Slice[u8],
+    in words: ChunkSeq[ChunkSeq[u8]],
+) eff [Ffi[DurableOs], Ffi[StdFs]] {
+    if word_is(in words, VERB_AT, in CMD_OPEN) {
+        text.extend(in CMD_OPEN.as_bytes());
+        match open(in dir) {
+            Result::Ok(opened) => {
+                let r = opened.recovery;
+                push_result(inout text, true, in "".as_bytes());
+                push_recovery(inout text, r);
+                log = opened.log;
+            },
+            Result::Err(e) => push_result(inout text, false, in e.text.as_slice()),
+        }
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_CORRUPT) {
+        text.extend(in CMD_CORRUPT.as_bytes());
+        let done = raw_corrupt(in dir, in words);
+        push_result(inout text, done, in NO_SUCH_FILE.as_bytes());
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_TEAR) {
+        text.extend(in CMD_TEAR.as_bytes());
+        let done = raw_tear(in dir, in words);
+        push_result(inout text, done, in NO_SUCH_FILE.as_bytes());
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_STASH) {
+        text.extend(in CMD_STASH.as_bytes());
+        let done = raw_copy(in dir, in words, false);
+        push_result(inout text, done, in NO_SUCH_FILE.as_bytes());
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_RESTORE) {
+        text.extend(in CMD_RESTORE.as_bytes());
+        let done = raw_copy(in dir, in words, true);
+        push_result(inout text, done, in NO_SUCH_FILE.as_bytes());
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_GARBAGE) {
+        text.extend(in CMD_GARBAGE.as_bytes());
+        let done = raw_garbage(in dir, in words);
+        push_result(inout text, done, in NO_SUCH_FILE.as_bytes());
+        return;
+    }
+    let mut name = CMD_UNKNOWN;
+    let mut outcome: Result[bool, StorageError] = Result::Ok(true);
+    if word_is(in words, VERB_AT, in CMD_TERM) {
+        name = CMD_TERM;
+        let term = word_number(in words, TERM_AT).unwrap_or(0);
+        let vote = word_vote(in words, VOTE_AT).unwrap_or(Option::None);
+        outcome = set_term_vote(inout log, term, vote);
+    } else if word_is(in words, VERB_AT, in CMD_APPEND) {
+        name = CMD_APPEND;
+        let mut next: u64 = 0;
+        let entries = word_entries(in words, APPEND_ENTRIES_AT, inout next);
+        outcome = append(inout log, in entries.as_slice());
+    } else if word_is(in words, VERB_AT, in CMD_TRUNCATE) {
+        name = CMD_TRUNCATE;
+        outcome = truncate_after(inout log, word_number(in words, TRUNCATE_AT).unwrap_or(0));
+    } else if word_is(in words, VERB_AT, in CMD_SYNC) {
+        name = CMD_SYNC;
+        outcome = sync(inout log);
+    } else if word_is(in words, VERB_AT, in CMD_INSTALL) {
+        name = CMD_INSTALL;
+        let index = word_number(in words, INSTALL_INDEX_AT).unwrap_or(0);
+        let term = word_number(in words, INSTALL_TERM_AT).unwrap_or(0);
+        let mut next: u64 = 0;
+        let image = word_entries(in words, INSTALL_IMAGE_AT, inout next);
+        let mut end: u64 = 0;
+        let suffix = word_entries(in words, next, inout end);
+        outcome = install(inout log, index, term, in image.as_slice(), in suffix.as_slice());
+    } else if word_is(in words, VERB_AT, in CMD_PERSIST)
+        || word_is(in words, VERB_AT, in CMD_PERSIST_UNSYNCED)
+    {
+        let synced = word_is(in words, VERB_AT, in CMD_PERSIST);
+        if synced {
+            name = CMD_PERSIST;
+        } else {
+            name = CMD_PERSIST_UNSYNCED;
+        }
+        let term = word_number(in words, PERSIST_TERM_AT).unwrap_or(0);
+        let vote = word_vote(in words, PERSIST_VOTE_AT).unwrap_or(Option::None);
+        let snapshot_index = word_number(in words, PERSIST_SNAPSHOT_INDEX_AT).unwrap_or(0);
+        let snapshot_term = word_number(in words, PERSIST_SNAPSHOT_TERM_AT).unwrap_or(0);
+        let mut next: u64 = 0;
+        let image = word_entries(in words, PERSIST_IMAGE_AT, inout next);
+        let mut end: u64 = 0;
+        let suffix = word_entries(in words, next, inout end);
+        let target = PersistentState {
+            term,
+            voted_for: vote,
+            snapshot_index,
+            snapshot_term,
+            snapshot_image: image,
+            log: suffix,
+        };
+        if synced {
+            outcome = persist(inout log, in target);
+        } else {
+            outcome = persist_unsynced(inout log, in target);
+        }
+    }
+    text.extend(in name.as_bytes());
+    match outcome {
+        Result::Ok(_) => push_result(inout text, true, in "".as_bytes()),
+        Result::Err(e) => push_result(inout text, false, in e.text.as_slice()),
+    }
+}
+
+fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    let wide = widen_u64(byte);
+    text.push(digits.try_get(wrapping_shr_u64(wide, NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(digits.try_get(wide & NIBBLE_MASK).unwrap_or(0));
+}
+
+fn push_files(inout text: ChunkSeq[u8], in dir: Slice[u8]) eff [Ffi[StdFs]] {
+    for name in FILE_NAMES {
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in dir);
+        path.push(PATH_SEPARATOR);
+        path.extend(in name.as_bytes());
+        text.extend(in "file ".as_bytes());
+        text.extend(in name.as_bytes());
+        match read_bytes(in path.as_slice()) {
+            Option::Some(bytes) => {
+                text.push(SPACE);
+                push_number(inout text, bytes.len());
+                text.push(SPACE);
+                for b in bytes.as_slice() {
+                    push_hex(inout text, b);
+                }
+            },
+            Option::None => text.extend(in " missing".as_bytes()),
+        }
+        text.push(LINE_FEED);
+    }
+}
+
+fn run_script(in dir: Slice[u8], in script: Slice[u8]) -> bool eff [Ffi[DurableOs], Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    let first = match open(in dir) {
+        Result::Ok(opened) => opened,
+        Result::Err(e) => {
+            text.extend(in "open err ".as_bytes());
+            text.extend(in e.text.as_slice());
+            text.push(LINE_FEED);
+            return print(in text.as_slice());
+        },
+    };
+    let r = first.recovery;
+    text.extend(in "0 open ok\n".as_bytes());
+    push_recovery(inout text, r);
+    let mut log = first.log;
+    push_state(inout text, in log);
+    for i in 1..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let words = split_words(in l.as_slice());
+                push_number(inout text, i);
+                text.push(SPACE);
+                command(inout log, inout text, in dir, in words);
+                push_state(inout text, in log);
+            },
+            Option::None => {},
+        }
+    }
+    push_files(inout text, in dir);
+    print(in text.as_slice())
+}
+
+pub fn main() -> u64 eff [Ffi[DurableOs], Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        let _ = print(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let dir = argument(in args, DIR_ARGUMENT);
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_bytes(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in dir.as_slice(), in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

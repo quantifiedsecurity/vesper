@@ -1,4 +1,5 @@
 import ModalExtracted
+import ScopedMemory
 
 -- The generated verification module supplies total definitions and
 -- fuel-indexed loop companions in Lean's noncomputable section.

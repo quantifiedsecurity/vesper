@@ -147,11 +147,13 @@ use @vesper/check-diagnostics::{
     injected_answers,
     names_beacon_types,
     option_try_module,
+    option_try_plain_module,
     recheck_pact_bodies,
     source_params,
     struct_update_lowering_module,
     telemetry_injected_module,
     use_spans,
+    view_args_first_module,
     view_args_lowering_module,
 };
 use @vesper/check-diagnostics::gate_diagnostic::OUT_CODE;
@@ -429,6 +431,12 @@ pub fn run_lowering_of(in source: Str, in a: Ast) -> RunLowering {
     RunLowering { words: input.words, calls: input.calls }
 }
 
+// `run_lowering_of` for a module whose generators `lower_shells` lowered.
+pub fn run_lowering_lowered_of(in source: Str, in a: Ast) -> RunLowering {
+    let input = lower_input_kind(in source, in a, true);
+    RunLowering { words: input.words, calls: input.calls }
+}
+
 // Gives the effect operation calls of `ast`, read from a run input, the
 // type arguments the checker inferred for them (`calls`, the run input's
 // `RunLowering.calls`), so that each asks for its own instance's handler.
@@ -506,6 +514,11 @@ pub fn emit_ir_input_words(in source: Str) -> ChunkSeq[u64] {
 // graph's merged module), `source` being the text its spans index.
 pub fn emit_ir_input_words_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     emit_ir_words_of(lower_input_of(in source, in a))
+}
+
+// `emit_ir_input_words_of` for a module whose generators `lower_shells` lowered.
+pub fn emit_ir_input_words_lowered_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    emit_ir_words_of(lower_input_kind(in source, in a, true))
 }
 
 // The input of @vesper/lean-extract (`extract_text_bytes_from_lowering`)
@@ -1674,12 +1687,33 @@ fn lower_input(in source: Str) -> LowerInput {
 }
 
 fn lower_input_of(in source: Str, in a: Ast) -> LowerInput {
+    lower_input_kind(in source, in a, false)
+}
+
+fn lower_input_kind(in source: Str, in a: Ast, generators: bool) -> LowerInput {
     let mut code = PRODUCED;
-    let mut t = match typed_lowering_of(in source, in a, inout code) {
+    let typed = if generators {
+        typed_of_kind(in source, in a, true, inout code)
+    } else {
+        typed_lowering_of(in source, in a, inout code)
+    };
+    let mut t = match typed {
         Option::Some(t) => t,
         Option::None => return declined(code),
     };
     lower_typed(inout t)
+}
+
+// Parses `source`, lowering any deferred generator shells when present.
+pub fn lower_source_generators(in source: Str) -> Option[(Ast, bool)] {
+    let parsed = lower_source(in source).ast;
+    if !has_generator(in parsed) {
+        return Option::Some((parsed, false));
+    }
+    match lower_shells(in source, sink parsed) {
+        ShellLowering::Lowered(lowered) => Option::Some((lowered, true)),
+        ShellLowering::Refused(_) => Option::None,
+    }
 }
 
 // `lower_input` of a typed world.
@@ -3517,6 +3551,21 @@ pub fn lowered_with_calls(
     lowered_with_facts(in source, in a, false, inout code, inout calls)
 }
 
+// `lowered_with_calls`, reading lowered generator frames when `generators`.
+pub fn lowered_with_calls_kind(
+    in source: Str,
+    in a: Ast,
+    generators: bool,
+    inout code: u64,
+    inout calls: ChunkSeq[u64],
+) -> Option[L] {
+    if !generators {
+        return lowered_with_facts(in source, in a, false, inout code, inout calls);
+    }
+    let mut t = typed_of_kind(in source, in a, true, inout code)?;
+    finish_with_calls(inout t, false, inout code, inout calls)
+}
+
 // Authority preflight already checked the original AST. Reuse those
 // substitutions and source spans unless lowering rewrites the module.
 pub fn lower_preflight(
@@ -4250,6 +4299,51 @@ fn expression_type_rows_plain(
 
 fn bridge_typing(in source: Str, in a: Ast, first: bool, inout why: u64) -> Option[Typed] {
     let mut code = PRODUCED;
+    match bridge_typing_of(in source, in a, first, inout why, inout code) {
+        Option::Some(t) => return Option::Some(t),
+        Option::None => {},
+    }
+    // The reference checker rewrites the module before it lowers it: a
+    // `ChunkSeq` place passed to a shared `Slice` borrows the whole slice, then
+    // an early-returning `?` on an Option becomes a match. Each round types the
+    // module again and applies the rewrite its decline names.
+    let mut current = bridge_rewritten(in source, in a, first, code)?;
+    for round in 0..BRIDGE_REWRITE_ROUNDS {
+        code = PRODUCED;
+        match bridge_typing_of(in source, in current, first, inout why, inout code) {
+            Option::Some(t) => return Option::Some(t),
+            Option::None => {},
+        }
+        current = bridge_rewritten(in source, in current, first, code)?;
+    }
+    Option::None
+}
+
+// The view arguments and the `?` rewrites the Bridge's typing may ask for.
+const BRIDGE_REWRITE_ROUNDS: u64 = 2;
+
+// The module the typing decline `code` asks for, or None.
+fn bridge_rewritten(in source: Str, in a: Ast, first: bool, code: u64) -> Option[Ast] {
+    if code == DECLINED_VIEW_ARGS {
+        return view_args_first_module(in source, in a, first);
+    }
+    if code != DECLINED_OPTION_TRY {
+        return Option::None;
+    }
+    if first {
+        option_try_plain_module(in source, in a)
+    } else {
+        option_try_module(in source, in a)
+    }
+}
+
+fn bridge_typing_of(
+    in source: Str,
+    in a: Ast,
+    first: bool,
+    inout why: u64,
+    inout code: u64,
+) -> Option[Typed] {
     // The first Bridge pass leaves a call's slice arguments open, so the
     // checker reports them and skips the functions that call them; it still
     // types the arguments it reaches (`check::check`'s `expression_types`

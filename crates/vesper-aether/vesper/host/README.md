@@ -555,7 +555,7 @@ before a missing guest mapping is reported. Only a successful restore
 publication raises a notification, after writing all 16 bytes. A boot
 publication leaves the notification state unchanged.
 
-The portable `vesper-port` implementation also issues fork epochs and
+Vesper issues fork epochs by default, generates
 96-bit nonces and checks snapshot layout and resume tickets. The
 in-memory and mapped clones both validate the ticket before writing
 their generation block. An exhausted epoch or counter stays exhausted
@@ -576,7 +576,7 @@ a zero fill without allocating a page. On Linux x86-64 the
 blob before it copies one page.
 
 The portable hot-set constructors and AHS1 encoder use
-[@vesper/aether-hotset](../hotset/src/lib.ves) with `vesper-port`.
+[@vesper/aether-hotset](../hotset/src/lib.ves) by default.
 For each batch of faults, `hotset_record` keeps the first distinct
 pages up to the requested limit and emits them in ascending order.
 The caller can prepend that result to the next batch. A bitmap tracks

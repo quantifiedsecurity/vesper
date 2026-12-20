@@ -685,7 +685,12 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_event_attr(result: *mut u64, event_type: i64, config: i64, config1: i64, leader: i64) -> i64;
     fn vesper_bench_pmu_pmu_generic_encoding(result: *mut u64, event_id: i64) -> i64;
     fn vesper_bench_pmu_pmu_group_attr(result: *mut u64, config: i64, leader: i64) -> i64;
+    fn vesper_bench_pmu_pmu_group_begin(result: *mut u64, state: *mut u64, owner: i64, poisoned: i64) -> i64;
     fn vesper_bench_pmu_pmu_group_delta(enabled_before: i64, running_before: i64, before: *mut u64, enabled_after: i64, running_after: i64, after: *mut u64, delta: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_group_end_status(state: *mut u64, owner: i64, token_origin: i64, token_owner: i64, token_generation: i64, groups: i64, samples: i64) -> i64;
+    fn vesper_bench_pmu_pmu_page_count(offset: i64, raw: i64, width: i64) -> i64;
+    fn vesper_bench_pmu_pmu_page_status(caps: i64, index: i64, width: i64, arm: i64) -> i64;
+    fn vesper_bench_pmu_pmu_pair_delta(result: *mut u64, start_cycles: i64, start_instructions: i64, start_enabled: i64, start_running: i64, cycles: i64, instructions: i64, enabled: i64, running: i64) -> i64;
     fn vesper_bench_pmu_pmu_parse_event(result: *mut u64, name: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_parse_format(result: *mut u64, text: *mut u64, out_ranges: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_place_bits(result: *mut u64, ranges: *mut u64, value: i64) -> i64;
@@ -693,6 +698,7 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_table_add(table: *mut u64, name: *mut u64, text: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_table_encode(result: *mut u64, table: *mut u64, text: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_table_new(result: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_take_window(state: *mut u64, token: *mut u64, owner: i64) -> i64;
     fn vesper_bench_pmu_ALREADY_ACTIVE() -> i64;
     fn vesper_bench_pmu_EXHAUSTED() -> i64;
     fn vesper_bench_pmu_GROUP_DUPLICATE_ID() -> i64;
@@ -857,6 +863,16 @@ pub fn pmu_group_attr(config: u64, leader: bool) -> repr::PerfAttributes {
     vesper_port_abi::mirror_from_words::<repr::PerfAttributes>(&result[0..])
 }
 
+/// Calls `pmu_group_begin` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_group_begin`).
+pub fn pmu_group_begin(state: &repr::WindowState, owner: u64, poisoned: bool) -> repr::WindowToken {
+    let mut result = [0u64; 6];
+    // SAFETY: `vesper_bench_pmu_pmu_group_begin` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_group_begin(result.as_mut_ptr(), (state as *const repr::WindowState).cast_mut().cast::<u64>(), owner as i64, poisoned as i64) };
+    vesper_port_abi::mirror_from_words::<repr::WindowToken>(&result[0..])
+}
+
 /// Calls `pmu_group_delta` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_group_delta`).
 pub fn pmu_group_delta(enabled_before: u64, running_before: u64, before: &[u64], enabled_after: u64, running_after: u64, after: &[u64], delta: &mut [u64]) -> u32 {
     // SAFETY: `vesper_bench_pmu_pmu_group_delta` has exactly this signature in the export ABI; every
@@ -866,6 +882,42 @@ pub fn pmu_group_delta(enabled_before: u64, running_before: u64, before: &[u64],
     raw as u32
 }
 
+/// Calls `pmu_group_end_status` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_group_end_status`).
+pub fn pmu_group_end_status(state: &repr::WindowState, owner: u64, token_origin: u64, token_owner: u64, token_generation: u64, groups: u64, samples: u64) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_group_end_status` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_group_end_status((state as *const repr::WindowState).cast_mut().cast::<u64>(), owner as i64, token_origin as i64, token_owner as i64, token_generation as i64, groups as i64, samples as i64) };
+    raw as u32
+}
+
+/// Calls `pmu_page_count` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_page_count`).
+pub fn pmu_page_count(offset: u64, raw: u64, width: u16) -> u64 {
+    // SAFETY: `vesper_bench_pmu_pmu_page_count` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = unsafe { vesper_bench_pmu_pmu_page_count(offset as i64, raw as i64, width as i64) };
+    raw_ as u64
+}
+
+/// Calls `pmu_page_status` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_page_status`).
+pub fn pmu_page_status(caps: u64, index: u32, width: u16, arm: bool) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_page_status` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_page_status(caps as i64, index as i64, width as i64, arm as i64) };
+    raw as u32
+}
+
+/// Calls `pmu_pair_delta` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_pair_delta`).
+pub fn pmu_pair_delta(start_cycles: u64, start_instructions: u64, start_enabled: u64, start_running: u64, cycles: u64, instructions: u64, enabled: u64, running: u64) -> repr::WindowDelta {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_bench_pmu_pmu_pair_delta` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_pair_delta(result.as_mut_ptr(), start_cycles as i64, start_instructions as i64, start_enabled as i64, start_running as i64, cycles as i64, instructions as i64, enabled as i64, running as i64) };
+    vesper_port_abi::mirror_from_words::<repr::WindowDelta>(&result[0..])
+}
 /// Calls `pmu_parse_event` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_parse_event`).
 pub fn pmu_parse_event(name: &[u8]) -> Option<u32> {
     let mut result = [0u64; 2];
@@ -933,6 +985,15 @@ pub fn pmu_table_new() -> EventTable {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_bench_pmu_pmu_table_new(result.as_mut_ptr()) };
     unsafe { EventTable::from_words(&result[0..]) }
+}
+
+/// Calls `pmu_take_window` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_take_window`).
+pub fn pmu_take_window(state: &mut repr::WindowState, token: &repr::WindowToken, owner: u64) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_take_window` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_take_window((state as *mut repr::WindowState).cast::<u64>(), (token as *const repr::WindowToken).cast_mut().cast::<u64>(), owner as i64) };
+    raw as u32
 }
 
 /// Calls `ALREADY_ACTIVE` of the Vesper library `bench_pmu` (`vesper_bench_pmu_ALREADY_ACTIVE`).

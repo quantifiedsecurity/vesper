@@ -182,7 +182,8 @@ impl LogRecord {
             Self::Commit { .. } | Self::End { .. } => None,
         }
     }
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    #[doc(hidden)]
+    pub fn encode(&self) -> Vec<u8> {
         let (tag, txn, prev, page, undo_next, slot, b1, b2): (
             u64,
             u64,
@@ -311,8 +312,9 @@ pub enum TailDefect {
     OutOfSequence,
 }
 
+#[doc(hidden)]
 #[derive(Debug)]
-pub(crate) struct Scan {
+pub struct Scan {
     pub seq: u64,
     pub base_lsn: u64,
     pub records: Vec<(u64, LogRecord)>,
@@ -389,7 +391,8 @@ fn scan_frames(file: &[u8], seq: u64, base_lsn: u64) -> Result<Frames, DbError> 
 
 /// Reads the active header and all valid frames. `Ok(None)` means there is
 /// no valid header at all (a never-initialized or destroyed log).
-pub(crate) fn scan(dev: &mut impl Device, max_bytes: u64) -> Result<Option<Scan>, DbError> {
+#[doc(hidden)]
+pub fn scan(dev: &mut impl Device, max_bytes: u64) -> Result<Option<Scan>, DbError> {
     let file_len = dev.len(FileId::Wal)?;
     if file_len < HEADER_BYTES {
         return Ok(None);
@@ -423,8 +426,9 @@ pub(crate) fn scan(dev: &mut impl Device, max_bytes: u64) -> Result<Option<Scan>
 }
 
 /// In-memory log tail plus its durable position.
+#[doc(hidden)]
 #[derive(Debug)]
-pub(crate) struct Wal {
+pub struct Wal {
     seq: u64,
     base_lsn: u64,
     next_lsn: u64,
@@ -603,7 +607,7 @@ impl Wal {
             .checked_add(1)
             .ok_or_else(|| DbError::new(DbErrorKind::Overflow, "log generation"))?;
         // Generation 1 lives in slot 0, 2 in slot 1, 3 in slot 0, ...
-        let slot = ((seq + 1) % HEADER_SLOTS) * HEADER_SLOT as u64;
+        let slot = ((seq % HEADER_SLOTS + 1) % HEADER_SLOTS) * HEADER_SLOT as u64;
         dev.write_at(FileId::Wal, slot, &encode_header(seq, self.next_lsn))?;
         dev.sync(FileId::Wal)?;
         dev.set_len(FileId::Wal, HEADER_BYTES)?;

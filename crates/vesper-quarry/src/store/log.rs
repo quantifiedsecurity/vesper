@@ -1471,3 +1471,6 @@ mod header_differential {
         );
     }
 }
+
+#[cfg(test)]
+mod vesper_differential;

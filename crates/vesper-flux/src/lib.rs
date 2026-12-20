@@ -10,6 +10,9 @@
 //! or range failures can reject a computation whose final mathematical result fits.
 #![deny(unsafe_code)]
 
+// The Vesper port calls the crypto shim (SASL SCRAM).
+extern crate vesper_crypto_sys;
+
 mod circuit;
 #[cfg(test)]
 mod differential;
@@ -17,6 +20,8 @@ mod frontier;
 /// The adapters to the Vesper library `flux` (vesper/), where the Z-set
 /// kernels, the frontier, the accumulator and the CDC decoder run.
 mod port;
+#[cfg(test)]
+mod security_abba;
 mod zset;
 
 pub use circuit::{

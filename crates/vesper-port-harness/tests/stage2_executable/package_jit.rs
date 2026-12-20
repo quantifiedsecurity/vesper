@@ -1,12 +1,12 @@
 //! Compare package JIT results and errors across optimizers and entry types.
-use super::{Backend, OPTIMIZER_FLAGS, fixtures, run};
+use super::{Backend, OPTIMIZER_FLAGS, crate_dir, fixtures, run};
 use std::{path::Path, process::Command};
 
 /// These package entries are supported by the in-process JIT. A refusal,
 /// including one shared by both executables, must fail the switch gate.
 pub(super) fn check(exe: &Path, compiler: &Path) {
     const PACKAGES: &str = "../../tests/fixtures/packages";
-    let packages = std::fs::canonicalize(fixtures().join("../..").join(PACKAGES)).unwrap();
+    let packages = std::fs::canonicalize(crate_dir().join(PACKAGES)).unwrap();
     let scalars = packages.join("jit_scalars");
     let workspace = packages.join("workspace/app");
     let models = packages.join("accept/models_across_modules");

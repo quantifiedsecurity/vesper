@@ -160,9 +160,21 @@ directly through their generated native bindings.
   responses. Start a message at node zero with `otlp_new` and add typed
   fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field
   schema controls packing, presence, oneofs and merge behavior.
+  `otlp_log_rows` projects an OTLP log request into OTAP log, resource
+  attribute, scope attribute and log attribute tables. Each contains a row
+  count, signed cell lengths and concatenated bytes in row order with
+  absolute IDs. Nonempty groups receive IDs in encounter order. Nested
+  arrays and maps use the Vesper CBOR encoder. Zero timestamps and empty
+  optional text or IDs map to null, while an empty string body remains
+  a string. Missing bodies carry the OTAP empty type.
+  The row limit applies to log records. Each table holds at most 65,536
+  rows and the shared byte budget charges eight bytes per length plus
+  cell data. Invalid ID widths, out-of-range times and severities, and
+  missing attribute values fail the projection without returning tables.
   `:otlp_differential` compares the codec with prost across traces, logs,
   all four supported metric families, nested values and exemplars. It also
   checks every truncated prefix and two bit flips at every byte position.
+  Its grouped log fixture compares all four tables with Rust Arrow cells.
 * `vesper/values` reads and writes structured OTAP CBOR cells as preorder
   node pairs plus a byte pool. `:cbor_differential` checks the encoding
   against ciborium, including all half-precision bit patterns.

@@ -118,7 +118,7 @@ pub(crate) fn new_leaf(p: &mut dyn Pager, types: &[ScalarType], cfg: TreeCfg) ->
     Ok(id)
 }
 
-// `descend_step` result codes (vesper/src/btree.ves).
+// `descend_step` result codes (packages/vesper-quarry-tree/src/steps.ves).
 const STEP_DOWN: u64 = 0;
 const STEP_LEAF: u64 = 1;
 const STEP_CHILD_LEVEL: u64 = 2;

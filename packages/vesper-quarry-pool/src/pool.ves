@@ -1,0 +1,646 @@
+// `BufferPool` of crates/vesper-quarry/src/pool.rs: a single-owner bounded
+// pool of page frames. Handles are explicit and not copyable; a pin that is
+// dropped without release leaves its frame pinned until the pool is gone.
+// This is not a durable WAL protocol: it checks LSN sequencing only. The
+// limit, pin and frame-key checks are the `limits` kernels of @vesper/quarry.
+//
+// Frames live in one flat byte block, one `PAGE_SIZE` region per slot; the
+// shared pins of all frames are one list of `(slot, serial)` pairs. The owner
+// id that keeps handles of different pools apart comes from the caller.
+use self::page::{
+    new_page,
+    PAGE_SIZE,
+    PageError,
+    PageHeader,
+    SlottedPage,
+    clone_page,
+    decode_page,
+    insert_record,
+    page_bytes,
+    header_of_bytes,
+    page_header,
+    page_id_of,
+    same_page,
+    set_page_lsn,
+    update_record,
+};
+use @vesper/quarry::limits::{
+    pool_can_evict,
+    pool_fix_check,
+    pool_install_check,
+    pool_limits_validate,
+    pool_release_check,
+    pool_unpin_dirty_check,
+    pool_validate_pin_key,
+};
+
+// The limits `PoolLimits::default()` has.
+pub const DEFAULT_POOL_FRAMES: u64 = 16;
+pub const DEFAULT_POOL_PINS: u64 = 256;
+
+// Outcomes of the kernels.
+const KERNEL_OK: u64 = 0;
+const INSTALL_DUPLICATE: u64 = 1;
+const INSTALL_FULL: u64 = 2;
+const FIX_CONFLICT: u64 = 1;
+const FIX_LIMIT: u64 = 2;
+const RELEASE_STALE: u64 = 1;
+const UNPIN_INVALID_LSN: u64 = 1;
+const UNPIN_UNMODIFIED: u64 = 2;
+const KEY_WRONG_POOL: u64 = 1;
+const GENERATION_WORDS: u64 = 1;
+const FIX_WORDS: u64 = 2;
+const FIX_SERIAL_WORD: u64 = 0;
+const FIX_PINS_WORD: u64 = 1;
+const REMAINING_WORDS: u64 = 1;
+const FIRST_LSN_WORDS: u64 = 1;
+
+pub copy enum PoolError {
+    PoolLimit,
+    PoolFull,
+    PoolDuplicatePage,
+    PoolUnknownPage,
+    PoolPinned,
+    PoolConflict,
+    PoolWrongPool,
+    PoolStalePin,
+    PoolInvalidLsn,
+    PoolUnmodified,
+    PoolOverflow,
+    // A page error; `PoolFailure::page` says which.
+    PoolPage,
+}
+
+pub copy struct PoolFailure {
+    pub kind: PoolError,
+    pub page: PageError,
+}
+
+fn failure(kind: PoolError) -> PoolFailure {
+    PoolFailure { kind, page: PageError::PageOverflow }
+}
+
+fn page_failure(page: PageError) -> PoolFailure {
+    PoolFailure { kind: PoolError::PoolPage, page }
+}
+
+// The name of the variant in the Rust `PoolError`, with its page error.
+pub fn pool_error_name(error: PoolFailure) -> Str {
+    match error.kind {
+        PoolError::PoolLimit => "Limit",
+        PoolError::PoolFull => "Full",
+        PoolError::PoolDuplicatePage => "DuplicatePage",
+        PoolError::PoolUnknownPage => "UnknownPage",
+        PoolError::PoolPinned => "Pinned",
+        PoolError::PoolConflict => "Conflict",
+        PoolError::PoolWrongPool => "WrongPool",
+        PoolError::PoolStalePin => "StalePin",
+        PoolError::PoolInvalidLsn => "InvalidLsn",
+        PoolError::PoolUnmodified => "Unmodified",
+        PoolError::PoolOverflow => "Overflow",
+        PoolError::PoolPage => "Page",
+    }
+}
+
+// An owned page plus the earliest unacknowledged dirty LSN. Eviction returns
+// this complete image; reinstalling it preserves dirty tracking.
+pub affine struct PageImage {
+    pub page: SlottedPage,
+    pub has_dirty_lsn: bool,
+    pub dirty_lsn: u64,
+}
+
+pub fn clean_image(sink page: SlottedPage) -> PageImage {
+    PageImage { page, has_dirty_lsn: false, dirty_lsn: 0 }
+}
+
+pub fn dirty_image(sink page: SlottedPage, dirty_lsn: u64) -> PageImage {
+    PageImage { page, has_dirty_lsn: true, dirty_lsn }
+}
+
+copy struct PinKey {
+    pool: u64,
+    slot: u64,
+    generation: u64,
+    serial: u64,
+    page_id: u64,
+}
+
+// Shared owner of a frame. Release it explicitly with `unpin_clean`.
+pub affine struct SharedPin {
+    key: PinKey,
+}
+
+// Exclusive owner of a frame; mutations live in private staged page bytes
+// until a successful dirty release. An abort discards them.
+pub affine struct ExclusivePin {
+    key: PinKey,
+    staged: SlottedPage,
+}
+
+pub fn shared_page_id(in pin: SharedPin) -> u64 {
+    pin.key.page_id
+}
+
+pub fn exclusive_page_id(in pin: ExclusivePin) -> u64 {
+    pin.key.page_id
+}
+
+// A failed release returns the exact supplied owner.
+pub affine struct SharedRelease {
+    pub error: PoolFailure,
+    pub pin: SharedPin,
+}
+
+pub affine struct ExclusiveRelease {
+    pub error: PoolFailure,
+    pub pin: ExclusivePin,
+}
+
+pub copy struct FrameInfo {
+    pub page_id: u64,
+    pub generation: u64,
+    pub shared_pins: u64,
+    pub exclusive: bool,
+    pub page_lsn: u64,
+    pub has_dirty_lsn: bool,
+    pub dirty_lsn: u64,
+}
+
+pub affine struct BufferPool {
+    owner: u64,
+    max_pins: u64,
+    pins: u64,
+    next_serial: u64,
+    // Per slot: generation, whether a frame is resident, dirty LSN (0 when
+    // none), and the serial of the exclusive pin (0 when none).
+    generations: ChunkSeq[u64],
+    resident: ChunkSeq[u64],
+    dirty: ChunkSeq[u64],
+    exclusive: ChunkSeq[u64],
+    // `PAGE_SIZE` bytes per slot.
+    frames: ChunkSeq[u8],
+    // The shared pins: slot and serial of each.
+    shared_slots: ChunkSeq[u64],
+    shared_serials: ChunkSeq[u64],
+}
+
+fn zeroed_words(count: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::with_capacity[u64](count);
+    words.resize(count, 0);
+    words
+}
+
+// `BufferPool::new`; `owner` must differ between the pools of one process.
+pub fn new_pool(frames: u64, max_pins: u64, owner: u64) -> Result[BufferPool, PoolFailure] {
+    if !pool_limits_validate(frames, max_pins) {
+        return Result::Err(failure(PoolError::PoolLimit));
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](frames *% PAGE_SIZE);
+    bytes.resize(frames *% PAGE_SIZE, 0);
+    Result::Ok(BufferPool {
+        owner,
+        max_pins,
+        pins: 0,
+        next_serial: 0,
+        generations: zeroed_words(frames),
+        resident: zeroed_words(frames),
+        dirty: zeroed_words(frames),
+        exclusive: zeroed_words(frames),
+        frames: bytes,
+        shared_slots: ChunkSeq::new[u64](),
+        shared_serials: ChunkSeq::new[u64](),
+    })
+}
+
+pub fn capacity(in pool: BufferPool) -> u64 {
+    pool.generations.len()
+}
+
+pub fn resident_count(in pool: BufferPool) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..pool.resident.len() {
+        if pool.resident.try_get(i).unwrap_or(0) != 0 {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+pub fn pin_count(in pool: BufferPool) -> u64 {
+    pool.pins
+}
+
+fn word(in words: ChunkSeq[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+fn region_start(slot: u64) -> u64 {
+    slot *% PAGE_SIZE
+}
+
+// The page resident in `slot`, copied out of its frame.
+fn frame_page(in pool: BufferPool, slot: u64) -> SlottedPage {
+    let start = region_start(slot);
+    match decode_page(in pool.frames[start..(start +% PAGE_SIZE)]) {
+        Result::Ok(page) => page,
+        Result::Err(_) => unreachable_page(),
+    }
+}
+
+// Frames only ever hold validated pages, so a frame decodes. This stands in
+// for the impossible failure with an empty page.
+fn unreachable_page() -> SlottedPage {
+    new_page(0, 0)
+}
+
+fn frame_header(in pool: BufferPool, slot: u64) -> PageHeader {
+    let start = region_start(slot);
+    header_of_bytes(in pool.frames[start..(start +% PAGE_SIZE)])
+}
+
+fn is_resident(in pool: BufferPool, slot: u64) -> bool {
+    word(in pool.resident, slot) != 0
+}
+
+fn store_page(inout pool: BufferPool, slot: u64, in page: SlottedPage) {
+    let start = region_start(slot);
+    let copied = pool.frames.as_slice_mut().try_copy_from(start, in page_bytes(in page));
+}
+
+fn shared_len(in pool: BufferPool, slot: u64) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..pool.shared_slots.len() {
+        if word(in pool.shared_slots, i) == slot {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+fn shared_has(in pool: BufferPool, slot: u64, serial: u64) -> bool {
+    for i in 0..pool.shared_slots.len() {
+        if word(in pool.shared_slots, i) == slot && word(in pool.shared_serials, i) == serial {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_shared(inout pool: BufferPool, slot: u64, serial: u64) {
+    let mut slots = ChunkSeq::new[u64]();
+    let mut serials = ChunkSeq::new[u64]();
+    for i in 0..pool.shared_slots.len() {
+        let s = word(in pool.shared_slots, i);
+        let n = word(in pool.shared_serials, i);
+        if !(s == slot && n == serial) {
+            slots.push(s);
+            serials.push(n);
+        }
+    }
+    pool.shared_slots = slots;
+    pool.shared_serials = serials;
+}
+
+fn find(in pool: BufferPool, page_id: u64) -> Result[u64, PoolFailure] {
+    for i in 0..pool.resident.len() {
+        if is_resident(in pool, i) && frame_header(in pool, i).page_id == page_id {
+            return Result::Ok(i);
+        }
+    }
+    Result::Err(failure(PoolError::PoolUnknownPage))
+}
+
+// Borrowed image survives all failures. There is no automatic eviction.
+pub fn install(inout pool: BufferPool, in image: PageImage) -> Result[bool, PoolFailure] {
+    let id = page_id_of(in image.page);
+    let mut duplicate = false;
+    match find(in pool, id) {
+        Result::Ok(_) => duplicate = true,
+        Result::Err(_) => {},
+    }
+    let mut free_slot: u64 = 0;
+    let mut free_found = false;
+    for i in 0..pool.resident.len() {
+        if !free_found && !is_resident(in pool, i) {
+            free_slot = i;
+            free_found = true;
+        }
+    }
+    let mut slot_gen: u64 = 0;
+    if free_found {
+        slot_gen = word(in pool.generations, free_slot);
+    }
+    let mut new_gen = zeroed_words(GENERATION_WORDS);
+    let outcome = pool_install_check(duplicate, free_found, slot_gen, inout new_gen.as_slice_mut());
+    if outcome == INSTALL_DUPLICATE {
+        return Result::Err(failure(PoolError::PoolDuplicatePage));
+    }
+    if outcome == INSTALL_FULL {
+        return Result::Err(failure(PoolError::PoolFull));
+    }
+    if outcome != KERNEL_OK {
+        return Result::Err(failure(PoolError::PoolOverflow));
+    }
+    store_page(inout pool, free_slot, in image.page);
+    pool.resident.try_set(free_slot, 1);
+    pool.generations.try_set(free_slot, word(in new_gen, 0));
+    pool.exclusive.try_set(free_slot, 0);
+    pool.dirty.try_set(free_slot, 0);
+    if image.has_dirty_lsn {
+        pool.dirty.try_set(free_slot, image.dirty_lsn);
+    }
+    Result::Ok(true)
+}
+
+// Returns dirty metadata with the actual owned page; pinned frames cannot be
+// evicted. This operation neither writes nor acknowledges persistence.
+pub fn evict(inout pool: BufferPool, page_id: u64) -> Result[PageImage, PoolFailure] {
+    let i = find(in pool, page_id)?;
+    if !pool_can_evict(shared_len(in pool, i), word(in pool.exclusive, i) != 0) {
+        return Result::Err(failure(PoolError::PoolPinned));
+    }
+    let page = frame_page(in pool, i);
+    let dirty = word(in pool.dirty, i);
+    pool.resident.try_set(i, 0);
+    pool.dirty.try_set(i, 0);
+    pool.exclusive.try_set(i, 0);
+    if dirty != 0 {
+        return Result::Ok(dirty_image(sink page, dirty));
+    }
+    Result::Ok(clean_image(sink page))
+}
+
+pub fn info(in pool: BufferPool, page_id: u64) -> Result[FrameInfo, PoolFailure] {
+    let i = find(in pool, page_id)?;
+    let header = frame_header(in pool, i);
+    let dirty = word(in pool.dirty, i);
+    Result::Ok(FrameInfo {
+        page_id,
+        generation: word(in pool.generations, i),
+        shared_pins: shared_len(in pool, i),
+        exclusive: word(in pool.exclusive, i) != 0,
+        page_lsn: header.page_lsn,
+        has_dirty_lsn: dirty != 0,
+        dirty_lsn: dirty,
+    })
+}
+
+// The pin key and the new pin count of a fix, or why it fails.
+fn fix_prepare(
+    in pool: BufferPool,
+    slot: u64,
+    page_id: u64,
+    is_exclusive: bool,
+    inout serial: u64,
+    inout pins: u64,
+) -> Result[bool, PoolFailure] {
+    let mut next = zeroed_words(FIX_WORDS);
+    let outcome = pool_fix_check(
+        is_exclusive,
+        shared_len(in pool, slot),
+        word(in pool.exclusive, slot) != 0,
+        pool.pins,
+        pool.max_pins,
+        pool.next_serial,
+        inout next.as_slice_mut(),
+    );
+    if outcome == FIX_CONFLICT {
+        return Result::Err(failure(PoolError::PoolConflict));
+    }
+    if outcome == FIX_LIMIT {
+        return Result::Err(failure(PoolError::PoolLimit));
+    }
+    if outcome != KERNEL_OK {
+        return Result::Err(failure(PoolError::PoolOverflow));
+    }
+    serial = word(in next, FIX_SERIAL_WORD);
+    pins = word(in next, FIX_PINS_WORD);
+    Result::Ok(true)
+}
+
+fn key_of(in pool: BufferPool, slot: u64, page_id: u64, serial: u64) -> PinKey {
+    PinKey { pool: pool.owner, slot, generation: word(in pool.generations, slot), serial, page_id }
+}
+
+pub fn fix_shared(inout pool: BufferPool, page_id: u64) -> Result[SharedPin, PoolFailure] {
+    let i = find(in pool, page_id)?;
+    let mut serial: u64 = 0;
+    let mut pins: u64 = 0;
+    fix_prepare(in pool, i, page_id, false, inout serial, inout pins)?;
+    let key = key_of(in pool, i, page_id, serial);
+    pool.shared_slots.push(i);
+    pool.shared_serials.push(serial);
+    pool.next_serial = serial;
+    pool.pins = pins;
+    Result::Ok(SharedPin { key })
+}
+
+pub fn fix_exclusive(inout pool: BufferPool, page_id: u64) -> Result[ExclusivePin, PoolFailure] {
+    let i = find(in pool, page_id)?;
+    let mut serial: u64 = 0;
+    let mut pins: u64 = 0;
+    fix_prepare(in pool, i, page_id, true, inout serial, inout pins)?;
+    let key = key_of(in pool, i, page_id, serial);
+    let staged = frame_page(in pool, i);
+    pool.exclusive.try_set(i, serial);
+    pool.next_serial = serial;
+    pool.pins = pins;
+    Result::Ok(ExclusivePin { key, staged })
+}
+
+// The frame a key names, or why it is not valid for this pool.
+fn check_key(in pool: BufferPool, in key: PinKey) -> Result[u64, PoolFailure] {
+    let slot_count = pool.generations.len();
+    let in_range = key.slot < slot_count;
+    let mut slot_gen: u64 = 0;
+    let mut present = false;
+    let mut frame_page_id: u64 = 0;
+    if in_range {
+        slot_gen = word(in pool.generations, key.slot);
+        present = is_resident(in pool, key.slot);
+        if present {
+            frame_page_id = frame_header(in pool, key.slot).page_id;
+        }
+    }
+    let outcome = pool_validate_pin_key(
+        key.pool,
+        pool.owner,
+        key.slot,
+        slot_count,
+        key.generation,
+        slot_gen,
+        present,
+        key.page_id,
+        frame_page_id,
+    );
+    if outcome == KERNEL_OK {
+        return Result::Ok(key.slot);
+    }
+    if outcome == KEY_WRONG_POOL {
+        return Result::Err(failure(PoolError::PoolWrongPool));
+    }
+    Result::Err(failure(PoolError::PoolStalePin))
+}
+
+fn shared_frame(in pool: BufferPool, in pin: SharedPin) -> Result[u64, PoolFailure] {
+    let slot = check_key(in pool, in pin.key)?;
+    if !shared_has(in pool, slot, pin.key.serial) {
+        return Result::Err(failure(PoolError::PoolStalePin));
+    }
+    Result::Ok(slot)
+}
+
+fn exclusive_frame(in pool: BufferPool, in pin: ExclusivePin) -> Result[u64, PoolFailure] {
+    let slot = check_key(in pool, in pin.key)?;
+    if word(in pool.exclusive, slot) != pin.key.serial {
+        return Result::Err(failure(PoolError::PoolStalePin));
+    }
+    Result::Ok(slot)
+}
+
+// A copy of the page behind a shared pin.
+pub fn view_shared(in pool: BufferPool, in pin: SharedPin) -> Result[SlottedPage, PoolFailure] {
+    let slot = shared_frame(in pool, in pin)?;
+    Result::Ok(frame_page(in pool, slot))
+}
+
+// A copy of the page staged by an exclusive pin.
+pub fn view_exclusive(
+    in pool: BufferPool,
+    in pin: ExclusivePin,
+) -> Result[SlottedPage, PoolFailure] {
+    exclusive_frame(in pool, in pin)?;
+    Result::Ok(clone_page(in pin.staged))
+}
+
+pub fn insert(
+    in pool: BufferPool,
+    inout pin: ExclusivePin,
+    in record: Slice[u8],
+) -> Result[u64, PoolFailure] {
+    exclusive_frame(in pool, in pin)?;
+    match insert_record(inout pin.staged, in record) {
+        Result::Ok(slot) => Result::Ok(slot),
+        Result::Err(e) => Result::Err(page_failure(e)),
+    }
+}
+
+pub fn update(
+    in pool: BufferPool,
+    inout pin: ExclusivePin,
+    slot: u64,
+    in record: Slice[u8],
+) -> Result[bool, PoolFailure] {
+    exclusive_frame(in pool, in pin)?;
+    match update_record(inout pin.staged, slot, in record) {
+        Result::Ok(done) => Result::Ok(done),
+        Result::Err(e) => Result::Err(page_failure(e)),
+    }
+}
+
+// The pin count after releasing one pin of the frame.
+fn release_prepare(
+    in pool: BufferPool,
+    in key: PinKey,
+    is_exclusive: bool,
+) -> Result[u64, PoolFailure] {
+    let slot = check_key(in pool, in key)?;
+    let mut has_pin = shared_has(in pool, slot, key.serial);
+    if is_exclusive {
+        has_pin = word(in pool.exclusive, slot) == key.serial;
+    }
+    let mut remaining = zeroed_words(REMAINING_WORDS);
+    let outcome = pool_release_check(has_pin, pool.pins, inout remaining.as_slice_mut());
+    if outcome == KERNEL_OK {
+        return Result::Ok(word(in remaining, 0));
+    }
+    if outcome == RELEASE_STALE {
+        return Result::Err(failure(PoolError::PoolStalePin));
+    }
+    Result::Err(failure(PoolError::PoolOverflow))
+}
+
+pub fn unpin_clean(inout pool: BufferPool, sink pin: SharedPin) -> Result[bool, SharedRelease] {
+    match release_prepare(in pool, in pin.key, false) {
+        Result::Ok(remaining) => {
+            remove_shared(inout pool, pin.key.slot, pin.key.serial);
+            pool.pins = remaining;
+            Result::Ok(true)
+        },
+        Result::Err(error) => Result::Err(SharedRelease { error, pin }),
+    }
+}
+
+// The pin count and first dirty LSN of a dirty release, or why it fails.
+fn unpin_dirty_preflight(
+    in pool: BufferPool,
+    in pin: ExclusivePin,
+    wal_lsn: u64,
+    inout remaining: u64,
+    inout first_lsn: u64,
+) -> Result[bool, PoolFailure] {
+    let slot = exclusive_frame(in pool, in pin)?;
+    let current = frame_page(in pool, slot);
+    let dirty = word(in pool.dirty, slot);
+    let mut first = zeroed_words(FIRST_LSN_WORDS);
+    let outcome = pool_unpin_dirty_check(
+        wal_lsn,
+        page_header(in current).page_lsn,
+        !same_page(in pin.staged, in current),
+        pool.pins,
+        dirty != 0,
+        dirty,
+        inout first.as_slice_mut(),
+    );
+    if outcome == UNPIN_INVALID_LSN {
+        return Result::Err(failure(PoolError::PoolInvalidLsn));
+    }
+    if outcome == UNPIN_UNMODIFIED {
+        return Result::Err(failure(PoolError::PoolUnmodified));
+    }
+    if outcome != KERNEL_OK {
+        return Result::Err(failure(PoolError::PoolOverflow));
+    }
+    remaining = pool.pins -% 1;
+    first_lsn = word(in first, 0);
+    Result::Ok(true)
+}
+
+// Requires actual changed bytes and a nonzero LSN strictly newer than the
+// committed page LSN. `dirty_lsn` retains the first outstanding change. This
+// checks sequencing only; no WAL record or durability receipt is verified.
+pub fn unpin_dirty(
+    inout pool: BufferPool,
+    sink pin: ExclusivePin,
+    wal_lsn: u64,
+) -> Result[bool, ExclusiveRelease] {
+    let mut remaining: u64 = 0;
+    let mut first_lsn: u64 = 0;
+    match unpin_dirty_preflight(in pool, in pin, wal_lsn, inout remaining, inout first_lsn) {
+        Result::Ok(_) => {
+            let mut staged = pin.staged;
+            set_page_lsn(inout staged, wal_lsn);
+            store_page(inout pool, pin.key.slot, in staged);
+            pool.dirty.try_set(pin.key.slot, first_lsn);
+            pool.exclusive.try_set(pin.key.slot, 0);
+            pool.pins = remaining;
+            Result::Ok(true)
+        },
+        Result::Err(error) => Result::Err(ExclusiveRelease { error, pin }),
+    }
+}
+
+pub fn unpin_aborted(
+    inout pool: BufferPool,
+    sink pin: ExclusivePin,
+) -> Result[bool, ExclusiveRelease] {
+    match release_prepare(in pool, in pin.key, true) {
+        Result::Ok(remaining) => {
+            pool.exclusive.try_set(pin.key.slot, 0);
+            pool.pins = remaining;
+            Result::Ok(true)
+        },
+        Result::Err(error) => Result::Err(ExclusiveRelease { error, pin }),
+    }
+}

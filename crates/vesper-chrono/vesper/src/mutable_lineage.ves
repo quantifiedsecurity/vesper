@@ -1,0 +1,156 @@
+// Standalone lineage borrows its chains from the host's ordered map. One
+// transition needs only the predecessor, window and membership lookups.
+use super::lineage::{HopKind, hop_leak, hop_mint, hop_unpack_discharge, is_terminal_hop};
+
+pub copy struct RecordFacts {
+    pub id: u64,
+    pub seq: u64,
+    pub tag: u8,
+    pub parent: Option[u64],
+    pub parent_retained: bool,
+    pub prior_tag: Option[u8],
+    pub creation_evicted: bool,
+    pub last_seq: Option[u64],
+    pub allow_truncated: bool,
+    pub base: Option[u64],
+    pub largest_evicted: u64,
+    pub next_id: u64,
+}
+
+pub copy enum LineageChange {
+    Mint(u64),
+    Append,
+    RememberEvicted,
+    OutOfOrder(u64),
+    Unknown,
+    DoubleMint,
+    NonMonotonic(u64),
+    AfterPrefix(u64),
+    UnknownParent(u64),
+    Exhausted,
+    AfterTerminal,
+}
+
+pub copy enum ChainStatus {
+    Live,
+    Discharged,
+    Leaked,
+}
+
+pub copy enum MintId {
+    Exact(u64),
+    SuccessorOf(u64),
+}
+
+const MAX_ID: u64 = 18446744073709551615;
+
+fn pre_window(facts: RecordFacts, id: u64) -> bool {
+    facts.allow_truncated && (!facts.base.is_some() || id < facts.base.unwrap_or(0))
+}
+
+fn next_retained(next: u64) -> u64 {
+    if next == 0 { 1 } else { next }
+}
+
+// Return the predecessor for the host's profile-dependent successor
+// arithmetic when the truncated prefix has no retained mint yet.
+pub fn automatic_id(next: u64, base: Option[u64], truncated: bool, largest_evicted: u64) -> MintId {
+    if truncated && !base.is_some() {
+        return MintId::SuccessorOf(largest_evicted);
+    }
+    MintId::Exact(next_retained(next))
+}
+
+pub fn change(facts: RecordFacts) -> LineageChange {
+    if facts.last_seq.is_some() && facts.seq <= facts.last_seq.unwrap_or(0) {
+        return LineageChange::OutOfOrder(facts.last_seq.unwrap_or(0));
+    }
+    if facts.id == 0 {
+        return LineageChange::Unknown;
+    }
+    if facts.tag == hop_mint(0).tag {
+        if facts.prior_tag.is_some() || facts.creation_evicted {
+            return LineageChange::DoubleMint;
+        }
+        if facts.allow_truncated && !facts.base.is_some() {
+            if facts.id <= facts.largest_evicted {
+                return LineageChange::AfterPrefix(facts.largest_evicted);
+            }
+        } else {
+            let expected = next_retained(facts.next_id);
+            if facts.id != expected {
+                return LineageChange::NonMonotonic(expected);
+            }
+        }
+        match facts.parent {
+            Option::Some(parent) => {
+                if parent >= facts.id || !(facts.parent_retained || pre_window(facts, parent)) {
+                    return LineageChange::UnknownParent(parent);
+                }
+            },
+            Option::None => (),
+        }
+        if facts.id == MAX_ID {
+            return LineageChange::Exhausted;
+        }
+        return LineageChange::Mint(facts.id +% 1);
+    }
+    match facts.prior_tag {
+        Option::Some(tag) => {
+            let prior = HopKind { tag, aux: 0 };
+            if is_terminal_hop(prior) {
+                return LineageChange::AfterTerminal;
+            }
+            LineageChange::Append
+        },
+        Option::None => {
+            if pre_window(facts, facts.id) {
+                LineageChange::RememberEvicted
+            } else {
+                LineageChange::Unknown
+            }
+        },
+    }
+}
+
+pub fn chain_status(tag: u8) -> ChainStatus {
+    if tag == hop_leak().tag {
+        return ChainStatus::Leaked;
+    }
+    if tag == hop_unpack_discharge().tag {
+        return ChainStatus::Discharged;
+    }
+    ChainStatus::Live
+}
+
+pub fn select_chains(in ids: Slice[u64], in tags: Slice[u8], leaks: bool) -> ChunkSeq[u64] {
+    let mut selected = ChunkSeq::new[u64]();
+    for i in 0..tags.len() {
+        let include = match chain_status(tags.try_get(i).unwrap_or(0)) {
+            ChainStatus::Live => !leaks,
+            ChainStatus::Discharged => false,
+            ChainStatus::Leaked => leaks,
+        };
+        if include {
+            selected.push(ids.try_get(i).unwrap_or(0));
+        }
+    }
+    selected
+}
+
+pub fn audit_chain(in tags: Slice[u8]) -> bool {
+    if tags.is_empty() {
+        return false;
+    }
+    for i in 0..tags.len() {
+        let tag = tags.try_get(i).unwrap_or(0);
+        if (tag == hop_mint(0).tag) != (i == 0) {
+            return false;
+        }
+        let hop = HopKind { tag, aux: 0 };
+        if i +% 1 < tags.len() && is_terminal_hop(hop) {
+            return false;
+        }
+    }
+    true
+}

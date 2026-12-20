@@ -56,6 +56,12 @@ Only an in-range private page absent from this list resolves to zero.
 
 ## Portable hot-set manifests
 
+The public snapshot manifest encoder and hot-set bundle checks use Vesper
+in both Cargo configurations. Rust retains CAS reads and writes. The
+manifest identifies the guest layout independently of the restore address.
+Run `aspect ci flip-gate -- aether-bundle --portable` to compare the
+encoder and metadata checks against their Rust test oracles.
+
 After validating the map, emit one `snapshot_manifest_header` followed
 by a `snapshot_manifest_slot` and one or more `snapshot_manifest_pages`
 batches for each slot. Append the returned byte count from each call
@@ -81,11 +87,12 @@ and checks the byte limit before the store opens the blob.
 
 ## Rust adapter and tests
 
-The Cargo `vesper-port` adapter converts metadata in batches of up to
+Both Cargo configurations use Vesper for snapshot validation, slot
+selection and fault lookup. The adapter converts metadata in batches of up to
 256 pages. Vesper builds the index once, storing 48 bytes per slot,
 and owns the page mappings. `CasSlotSource` borrows the selected slot
 and queries page indices directly. A zero fill needs no page allocation.
-Every other fill rechecks the artifact. Linux x86-64 uses the [Vesper
+Every other fill rechecks the artifact. Linux x86-64 with `vesper-port` uses the [Vesper
 artifact reader](../artifact/README.md) for verified CAS access. Other
 platforms and the default build retain the Rust reader.
 
@@ -96,6 +103,7 @@ which pages still fault after prefetch in both COPY and CONTINUE modes.
 
 ```
 vesper test crates/vesper-aether/vesper/snapshot
+aspect ci flip-gate -- aether-snapshot-map --portable
 cargo +1.100.0 test --locked -p vesper-aether --features vesper-port --lib snapshot_port::
 cargo +1.100.0 test --locked -p vesper-aether --features vesper-port --test snapshot --test hotset_store
 VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test --locked -p vesper-aether --features vesper-port,uffd --test shared_memfd recorded_bundle_prefetches_a_relocated_snapshot

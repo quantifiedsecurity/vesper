@@ -108,6 +108,7 @@ use self::linear::{
     paths_overlap,
     pattern_binds,
     pattern_binds_at,
+    pattern_binds_nothing,
     place_root,
     row_spans,
     seq_place_iter,
@@ -992,6 +993,20 @@ fn in_arm_body(in ck: Ck, m: Ex, at: u64) -> bool {
 // matching a lent element's field then borrows the payload (`match
 // suite.manifest { Some(m) => use(in m.as_slice()), .. }`). Bindings of
 // patterns nested in an arm body are checked where their source is used.
+// Whether no arm of the match `m` binds a name.
+fn arms_bind_nothing(in ck: Ck, m: Ex) -> bool {
+    for a in 0..widen_u64(m.n) {
+        let arm = match ck.arms.try_get(widen_u64(m.a) +% a) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        if !pattern_binds_nothing(in ck, arm.pat) {
+            return false;
+        }
+    }
+    true
+}
+
 fn match_binds_borrowed(inout ck: Ck, m: Ex) -> bool {
     for k in 0..ck.pat_extras.len() {
         let binding = match ck.pat_extras.try_get(k) {
@@ -4086,8 +4101,8 @@ fn move_conflicts(
     {
         return true;
     }
-    let (scope, _) = function_at(in spans, moved.start);
-    move_blocked(in ck, e, root, terminal, scope, loops)
+    let (scope, scope_end) = function_at(in spans, moved.start);
+    move_blocked(in ck, e, root, terminal, scope, scope_end, loops)
 }
 
 // Whether `site` is the binder of the element a lent `for` loop binds.
@@ -4405,7 +4420,15 @@ fn reach_bound(in ck: Ck, e: u32, end: u64) -> u64 {
 // The conflicts of a move other than a later access of the binding: an
 // earlier access in a call around it, or a loop or closure the binding is
 // not bound in.
-fn move_blocked(in ck: Ck, e: u32, root: u32, terminal: bool, scope: u64, loops: bool) -> bool {
+fn move_blocked(
+    in ck: Ck,
+    e: u32,
+    root: u32,
+    terminal: bool,
+    scope: u64,
+    scope_end: u64,
+    loops: bool,
+) -> bool {
     let moved = ck.ex(e);
     let site = root_site(in ck, e);
     let mut next = ck.next_enclosing(0, moved.start, moved.end);
@@ -4419,9 +4442,9 @@ fn move_blocked(in ck: Ck, e: u32, root: u32, terminal: bool, scope: u64, loops:
         if around.start > moved.start || around.end < moved.end || wrapping_u32(i) == e {
             continue;
         }
-        // A construct starting before the function is generated code (a
-        // generator's lowered frame) whose span reaches into it.
-        if around.start < scope {
+        // A construct starting before or ending past the function is generated
+        // code (a generator's lowered frame) whose span reaches into it.
+        if around.start < scope || (moved.end <= scope_end && around.end > scope_end) {
             continue;
         }
         // An earlier closure argument borrows its whole captured binding.
@@ -4432,7 +4455,8 @@ fn move_blocked(in ck: Ck, e: u32, root: u32, terminal: bool, scope: u64, loops:
             return true;
         }
         // The iterable of a `for` is evaluated once, before the loop.
-        let iterable = around.kind == E_FOR && around.x == e;
+        let iterable = around.kind == E_FOR
+            && (around.x == e || !within_body(in ck, around, moved));
         if loops
             && !terminal
             && !iterable
@@ -5042,7 +5066,7 @@ fn affine_findings(
     if mode_at(in ck, ex_type(in ck, u32_at(in ordered, 0)), ck.ex(e).start) == TyMode::Linear {
         return false;
     }
-    let (scope, _) = function_at(in spans, ck.ex(e).start);
+    let (scope, scope_end) = function_at(in spans, ck.ex(e).start);
     // A move out of a borrowed parameter is refused (E0305); Rust still
     // records the place as moved, but without a cause, so a later use is
     // E0303 with no "earlier ownership-taking use" label, and a later move
@@ -5106,7 +5130,7 @@ fn affine_findings(
         }
         if hits.is_empty() {
             if takes {
-                if move_blocked(in ck, place, root, false, scope, true) {
+                if move_blocked(in ck, place, root, false, scope, scope_end, true) {
                     return false;
                 }
                 moves.push(place);
@@ -5505,9 +5529,11 @@ pub fn maybe_ownership_error(
     // Moves of values that are not `copy`.
     let mut scrutinees: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
     let mut returns: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
+    let mut inert: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
     for i in 0..count {
         scrutinees.push(0);
         returns.push(0);
+        inert.push(0);
     }
     for i in 0..count {
         let ex = ck.ex(wrapping_u32(i));
@@ -5516,6 +5542,9 @@ pub fn maybe_ownership_error(
             mark(inout borrowed, ex.x);
         } else if ex.kind == E_MATCH {
             mark(inout scrutinees, ex.x);
+            if arms_bind_nothing(in ck, ex) {
+                mark(inout inert, ex.x);
+            }
         } else if ex.kind == E_RETURN && ex.y != 0 {
             mark_return_operands(in ck, inout returns, ex.x);
         }
@@ -5580,6 +5609,10 @@ pub fn maybe_ownership_error(
         let root = place_root(in ck, e);
         // A linear value's moves are the proof's above.
         let linear = value_mode == TyMode::Linear;
+        // A match whose patterns bind nothing only tests the place.
+        if !linear && marked(in inert, e) {
+            continue;
+        }
         // `affine_findings` reads a closure's field access as a use of that
         // field only: decline a partial move that a later closure captures.
         if !linear && ex.kind == E_FIELD
@@ -5804,6 +5837,7 @@ pub fn maybe_ownership_error(
     return_vector[u64](inout ck.work.words, sink reported);
     return_vector[u8](inout ck.work.bytes, sink scrutinees);
     return_vector[u8](inout ck.work.bytes, sink returns);
+    return_vector[u8](inout ck.work.bytes, sink inert);
     ""
 }
 

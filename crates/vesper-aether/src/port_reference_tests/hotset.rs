@@ -1,5 +1,4 @@
-//! The Vesper hot-set decoder and run builder against the Rust ones (both
-//! builds are in the crate under `vesper-port`).
+//! Compare the default Vesper hot-set algorithms with Rust test references.
 
 use crate::hotset::HotSet;
 
@@ -79,13 +78,14 @@ fn decode_matches_on_valid_and_mutated_encodings() {
     }
 }
 
-#[cfg(feature = "vesper-port")]
 #[test]
 fn recording_construction_and_encoding_match() {
     use crate::hotset::MAX_HOT_PAGES;
 
     let mut rng = Rng(0x6972_b9a0_9e3c_30cb);
+    let mut cases = 0;
     for case in 0..2000 {
+        cases += 1;
         let count = if case % 2 == 0 {
             rng.below(512) as usize
         } else {
@@ -122,6 +122,7 @@ fn recording_construction_and_encoding_match() {
                 &[count],
                 &[],
             ] {
+                cases += 1;
                 assert_eq!(
                     HotSet::from_fault_order(count, order, limit),
                     HotSet::from_fault_order_reference(count, order, limit)
@@ -134,15 +135,37 @@ fn recording_construction_and_encoding_match() {
     let mut long = vec![7; MAX_HOT_PAGES];
     long.extend([7, 3, 0, usize::MAX]);
     for limit in [2, 3] {
+        cases += 1;
         assert_eq!(
             HotSet::from_fault_order(8, &long, limit),
             HotSet::from_fault_order_reference(8, &long, limit)
         );
     }
     assert_eq!(HotSet::new(8, &long), HotSet::new_reference(8, &long));
+    cases += 1;
+
+    // Fill a complete batch, then check the very next fault even when
+    // the caller's requested limit exceeds the recording ceiling.
+    let mut full: Vec<_> = (0..MAX_HOT_PAGES).rev().collect();
+    let set = HotSet::new(MAX_HOT_PAGES, &full).unwrap();
+    let reference = HotSet::new_reference(MAX_HOT_PAGES, &full).unwrap();
+    assert_eq!(set, reference);
+    assert_eq!(set.encode(), reference.encode_reference());
+    cases += 1;
+    for next in [0, MAX_HOT_PAGES] {
+        full.push(next);
+        assert_eq!(
+            HotSet::from_fault_order(MAX_HOT_PAGES, &full, usize::MAX),
+            HotSet::from_fault_order_reference(MAX_HOT_PAGES, &full, usize::MAX)
+        );
+        full.pop();
+        cases += 1;
+    }
+    assert_eq!(cases, 2_086);
+    println!("\nflip-gate differential differences=0 cases={cases}");
 }
 
-#[cfg(all(feature = "vesper-port", target_pointer_width = "64"))]
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn decoded_large_page_count_reencodes_without_narrowing() {
     let mut bytes = b"AHS1".to_vec();

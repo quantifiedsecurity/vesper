@@ -168,6 +168,222 @@ fn nested_log_values_and_all_truncations_match_prost() {
 }
 
 #[test]
+fn grouped_log_rows_match_rust_arrow_cells() {
+    use vesper_beacon_arrow::otap::proto::ArrowPayloadType as Kind;
+    use vesper_beacon_arrow::otap::{
+        self, AttributeValue as V, EncoderConfig, IdEncoding, LogsEncoder, ResourceGroup,
+        ScopeGroup,
+    };
+    let nested = V::map([
+        (
+            "λ",
+            V::slice([
+                V::Int(i64::MIN),
+                V::Double(-0.0),
+                V::Bool(true),
+                V::Bytes(b"\0x"),
+            ])
+            .unwrap(),
+        ),
+        ("empty", V::Static("")),
+    ])
+    .unwrap();
+    let mut resource = otap::Resource {
+        schema_url: Some("resource"),
+        dropped_attributes_count: 2,
+        ..Default::default()
+    };
+    resource.attributes.insert("service.name", "api").unwrap();
+    let mut scope = otap::Scope {
+        name: Some("scope"),
+        version: Some("1"),
+        schema_url: Some("scope-url"),
+        dropped_attributes_count: 4,
+        ..Default::default()
+    };
+    scope
+        .attributes
+        .insert_value("nested", nested.clone())
+        .unwrap();
+    let values = [
+        V::Static(""),
+        V::Bytes(b"\xFF"),
+        V::Bool(false),
+        V::Double(-1.5),
+        V::Int(-42),
+        V::slice([nested.clone()]).unwrap(),
+        nested,
+    ];
+    let mut items = vec![otap::LogRecord::default()];
+    for body in values {
+        let mut record = otap::LogRecord {
+            time_unix_ns: Some(100),
+            observed_time_unix_ns: Some(200),
+            trace_id: Some(u128::MAX),
+            span_id: Some(22),
+            severity: otap::Severity::INFO,
+            severity_text: Some("info"),
+            body: Some(body.clone()),
+            dropped_attributes_count: 2,
+            flags: u32::MAX,
+            event_name: Some("request"),
+            ..Default::default()
+        };
+        record.attributes.insert_value("attr", body).unwrap();
+        items.push(record);
+    }
+    let groups = [
+        ResourceGroup::single(resource.clone(), scope.clone(), Vec::new()),
+        ResourceGroup {
+            resource: resource.clone(),
+            scopes: vec![
+                ScopeGroup {
+                    scope: scope.clone(),
+                    items,
+                },
+                ScopeGroup::default(),
+                ScopeGroup {
+                    scope: scope.clone(),
+                    items: vec![otap::LogRecord::default()],
+                },
+            ],
+        },
+        ResourceGroup::single(resource, scope, vec![otap::LogRecord::default()]),
+    ];
+    let request = vesper_beacon_arrow::otlp::logs_request(&groups).encode_to_vec();
+    let parsed = Otlp::read(Signal::Logs, &request, MAX_BYTES, MAX_FIELDS).unwrap();
+    let rows = parsed.log_rows(MAX_FIELDS, MAX_BYTES).unwrap();
+    let view = rows.as_ref();
+    let mut encoder = LogsEncoder::new(EncoderConfig {
+        id_encoding: IdEncoding::Plain,
+        ..Default::default()
+    });
+    let batch = encoder.encode(&groups).unwrap();
+    let mut cost = 0;
+    for (kind, table) in [
+        (Kind::Logs, view.logs()),
+        (Kind::ResourceAttrs, view.resources()),
+        (Kind::ScopeAttrs, view.scopes()),
+        (Kind::LogAttrs, view.attributes()),
+    ] {
+        let record = &batch
+            .arrow_payloads
+            .iter()
+            .find(|p| p.r#type == kind as i32)
+            .unwrap()
+            .record;
+        let mut reader = beacon_ipc::Reader::new();
+        let mut lengths = Vec::new();
+        let mut bytes = Vec::new();
+        assert!(reader.payload(
+            record,
+            MAX_FIELDS,
+            MAX_BYTES,
+            MAX_BYTES,
+            &mut lengths,
+            &mut bytes
+        ));
+        assert_eq!(table.rows(), reader.as_ref().stream().rows());
+        let n = table.rows() as usize;
+        let mut cursor = 0;
+        let cells: Vec<_> = lengths
+            .iter()
+            .map(|&size| {
+                let start = cursor;
+                cursor += size.max(0) as usize;
+                &bytes[start..cursor]
+            })
+            .collect();
+        let mut offset = 0;
+        let mut index = 0;
+        for row in 0..n {
+            for col in (row..cells.len()).step_by(n) {
+                let end = offset + cells[col].len();
+                assert_eq!(
+                    table.sizes().as_slice()[index],
+                    lengths[col],
+                    "{kind:?} row {row} cell {index}"
+                );
+                assert_eq!(
+                    &table.bytes().as_slice()[offset..end],
+                    cells[col],
+                    "{kind:?} row {row} cell {index}"
+                );
+                offset = end;
+                index += 1;
+            }
+        }
+        assert_eq!(index, table.sizes().as_slice().len());
+        assert_eq!(offset, table.bytes().as_slice().len());
+        cost += (offset + index * size_of::<i64>()) as u64;
+    }
+    let count = view.logs().rows();
+    assert!(parsed.log_rows(count, cost).is_ok());
+    assert_eq!(
+        parsed.log_rows(count, cost - 1).err(),
+        Some(Error::TooLarge)
+    );
+    assert_eq!(
+        parsed.log_rows(count - 1, cost).err(),
+        Some(Error::TooLarge)
+    );
+}
+
+#[test]
+fn log_projection_rejects_wrong_signals_and_unrepresentable_fields() {
+    assert_eq!(
+        Otlp::new(Signal::Metrics, MAX_BYTES, MAX_FIELDS)
+            .log_rows(0, 0)
+            .err(),
+        Some(Error::WrongField)
+    );
+    let empty = Otlp::new(Signal::Logs, MAX_BYTES, MAX_FIELDS)
+        .log_rows(0, 0)
+        .unwrap();
+    assert_eq!(empty.as_ref().logs().rows(), 0);
+    for log in [
+        LogRecord {
+            time_unix_nano: u64::MAX,
+            ..Default::default()
+        },
+        LogRecord {
+            severity_number: -1,
+            ..Default::default()
+        },
+        LogRecord {
+            trace_id: vec![1],
+            ..Default::default()
+        },
+        LogRecord {
+            span_id: vec![1],
+            ..Default::default()
+        },
+        LogRecord {
+            body: Some(AnyValue::default()),
+            ..Default::default()
+        },
+        LogRecord {
+            attributes: vec![KeyValue::default()],
+            ..Default::default()
+        },
+    ] {
+        let mut request = nested_log();
+        request.resource_logs[0].scope_logs[0].log_records = vec![LogRecord::default(), log];
+        let parsed = Otlp::read(
+            Signal::Logs,
+            &request.encode_to_vec(),
+            MAX_BYTES,
+            MAX_FIELDS,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.log_rows(MAX_FIELDS, MAX_BYTES).err(),
+            Some(Error::InvalidMessage)
+        );
+    }
+}
+
+#[test]
 #[ignore = "run with optimized Rust and standalone Vesper objects for ABBA timing"]
 fn abba_otlp_nested_log() {
     use std::hint::black_box;

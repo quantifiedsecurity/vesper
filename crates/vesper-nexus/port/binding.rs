@@ -1516,15 +1516,15 @@ impl<'a> TenantRingsRef<'a> {
 /// Owned handle of a Vesper `WitDiagnostic` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_WitDiagnostic_drop`.
 pub struct WitDiagnostic {
-    words: [u64; 6],
+    words: [u64; 7],
 }
 
 impl WitDiagnostic {
     /// # Safety
     /// `words` must hold a `WitDiagnostic` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 6];
-        owned.copy_from_slice(&words[..6]);
+        let mut owned = [0u64; 7];
+        owned.copy_from_slice(&words[..7]);
         Self { words: owned }
     }
 
@@ -1583,6 +1583,10 @@ impl<'a> WitDiagnosticRef<'a> {
     pub fn second(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn message(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
     }
 }
 
@@ -5691,7 +5695,9 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_validate_core(bytes: *mut u64) -> i64;
     fn vesper_nexus_wasm_values(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
     fn vesper_nexus_wit_bindings(result: *mut u64, source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_bindings_for(result: *mut u64, source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_diagnostic(result: *mut u64, source: *mut u64, world: *mut u64) -> i64;
+    fn vesper_nexus_wit_diagnostic_for(result: *mut u64, source: *mut u64, world: *mut u64) -> i64;
     fn vesper_nexus_wit_missing_export(source: *mut u64, world: *mut u64, guest: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_rust(source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_table(result: *mut u64, issuer: i64, capacity: i64, max_generation: i64, fail: *mut u64) -> i64;
@@ -6845,13 +6851,38 @@ pub fn wit_bindings(source: &[u8], world: &str) -> Result<GeneratedWit, u64> {
     }
 }
 
+/// Calls `wit_bindings_for` of the Vesper library `nexus` (`vesper_nexus_wit_bindings_for`).
+pub fn wit_bindings_for(source: &[u8], world: &str) -> Result<GeneratedWit, u64> {
+    let mut result = [0u64; 3];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_bindings_for` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_str(world, |view_world| unsafe { vesper_nexus_wit_bindings_for(result.as_mut_ptr(), view_source, view_world, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(unsafe { GeneratedWit::from_words(&result[0..]) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_bindings_for"),
+    }
+}
+
 /// Calls `wit_diagnostic` of the Vesper library `nexus` (`vesper_nexus_wit_diagnostic`).
 pub fn wit_diagnostic(source: &[u8], world: &str) -> WitDiagnostic {
-    let mut result = [0u64; 6];
+    let mut result = [0u64; 7];
     // SAFETY: `vesper_nexus_wit_diagnostic` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_str(world, |view_world| unsafe { vesper_nexus_wit_diagnostic(result.as_mut_ptr(), view_source, view_world) }));
+    unsafe { WitDiagnostic::from_words(&result[0..]) }
+}
+
+/// Calls `wit_diagnostic_for` of the Vesper library `nexus` (`vesper_nexus_wit_diagnostic_for`).
+pub fn wit_diagnostic_for(source: &[u8], world: &str) -> WitDiagnostic {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_nexus_wit_diagnostic_for` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_str(world, |view_world| unsafe { vesper_nexus_wit_diagnostic_for(result.as_mut_ptr(), view_source, view_world) }));
     unsafe { WitDiagnostic::from_words(&result[0..]) }
 }
 
@@ -7161,6 +7192,13 @@ pub fn UNTOUCHED_ELEMENT() -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_nexus_UNTOUCHED_ELEMENT() };
     raw as u64
+}
+
+impl WitDiagnostic {
+    /// `wit_diagnostic_for` (`vesper_nexus_wit_diagnostic_for`).
+    pub fn r#for(source: &[u8], world: &str) -> WitDiagnostic {
+        wit_diagnostic_for(source, world)
+    }
 }
 
 impl WitTable {

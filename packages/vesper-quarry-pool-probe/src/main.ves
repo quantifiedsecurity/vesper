@@ -1,0 +1,681 @@
+// `vesper-quarry-pool-probe SCRIPT`: runs the operations of SCRIPT, one per
+// line, on slotted pages and two buffer pools and prints what each one did.
+// Byte strings are patterns: byte i is SEED + 31 * i. POOL is 0 or 1, IDX
+// (0..3) names a page held by the script.
+//
+//   pool POOL FRAMES PINS         a new pool with an owner id of its own
+//   page IDX PAGEID SIBLING       a new empty page
+//   pinsert IDX SEED LEN | pupdate IDX SLOT SEED LEN | pread IDX SLOT
+//   pdecode IDX OFFSET            decode a copy of the page with one byte
+//                                 changed (OFFSET past the page: unchanged)
+//   install POOL IDX | evict POOL PAGEID IDX | info POOL PAGEID | count POOL
+//   fixs POOL PAGEID | fixx POOL PAGEID   push a shared or exclusive pin
+//   unpins POOL | unpina POOL | unpind POOL LSN   release the last pin
+//   views POOL | viewx POOL       show the page behind the last pin
+//   pininsert POOL SEED LEN | pinupdate POOL SLOT SEED LEN   edit the last
+//                                 exclusive pin
+//
+// A pin that fails to release goes back on its stack, as the release error
+// returns it. Each line prints `N NAME ok ...` or `N NAME err TEXT`.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/quarry-pool::{
+    BufferPool,
+    ExclusivePin,
+    PAGE_SIZE,
+    PageError,
+    PageImage,
+    PoolError,
+    PoolFailure,
+    SharedPin,
+    SlottedPage,
+    capacity,
+    clean_image,
+    decode_page,
+    dirty_image,
+    evict,
+    fix_exclusive,
+    fix_shared,
+    free_bytes,
+    info,
+    insert,
+    insert_record,
+    install,
+    new_page,
+    new_pool,
+    page_bytes,
+    page_error_name,
+    page_header,
+    pin_count,
+    pool_error_name,
+    read_record,
+    resident_count,
+    slot_count,
+    unpin_aborted,
+    unpin_clean,
+    unpin_dirty,
+    update,
+    update_record,
+    used_bytes,
+    view_exclusive,
+    view_shared,
+};
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 1;
+const SCRIPT_ARGUMENT: u64 = 0;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const VERB_AT: u64 = 0;
+const FIRST_ARG: u64 = 1;
+const SECOND_ARG: u64 = 2;
+const THIRD_ARG: u64 = 3;
+const FOURTH_ARG: u64 = 4;
+const CMD_COUNT: Str = "count";
+const CMD_EVICT: Str = "evict";
+const CMD_FIXS: Str = "fixs";
+const CMD_FIXX: Str = "fixx";
+const CMD_INFO: Str = "info";
+const CMD_INSTALL: Str = "install";
+const CMD_PAGE: Str = "page";
+const CMD_PDECODE: Str = "pdecode";
+const CMD_PININSERT: Str = "pininsert";
+const CMD_PINSERT: Str = "pinsert";
+const CMD_POOL: Str = "pool";
+const CMD_PREAD: Str = "pread";
+const CMD_PUPDATE: Str = "pupdate";
+const CMD_UNPINA: Str = "unpina";
+const CMD_UNPIND: Str = "unpind";
+const CMD_UNPINS: Str = "unpins";
+const CMD_VIEWS: Str = "views";
+const CMD_VIEWX: Str = "viewx";
+const UNREADABLE_BYTE: u8 = 63;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const BYTE_MASK: u64 = 255;
+const PATTERN_STRIDE: u64 = 31;
+const PAGE_SLOTS: u64 = 4;
+const FIRST_PAGE_ID: u64 = 10;
+const POOL_COUNT: u64 = 2;
+const CHANGED_BYTE_MASK: u8 = 85;
+const EQUALS: u8 = 61;
+
+struct Probe {
+    // The pages the script holds: `PAGE_SLOTS` regions of `PAGE_SIZE` bytes,
+    // and each page's dirty LSN (0 when clean).
+    pages: ChunkSeq[u8],
+    dirty: ChunkSeq[u64],
+    pool0: BufferPool,
+    has0: bool,
+    pool1: BufferPool,
+    has1: bool,
+    // Owner ids handed out so far.
+    owners: u64,
+    shared: ChunkSeq[SharedPin],
+    exclusive: ChunkSeq[ExclusivePin],
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    let wide = widen_u64(byte);
+    text.push(digits.try_get(wrapping_shr_u64(wide, NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(digits.try_get(wide & NIBBLE_MASK).unwrap_or(0));
+}
+
+fn push_field(inout text: ChunkSeq[u8], in name: Str, value: u64) {
+    text.push(SPACE);
+    text.extend(in name.as_bytes());
+    text.push(EQUALS);
+    push_number(inout text, value);
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn num(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut value: u64 = 0;
+            let _ = parse_decimal(in w.as_slice(), inout value);
+            value
+        },
+        Option::None => 0,
+    }
+}
+
+// `count` bytes: byte i is `seed + 31 * i`.
+fn pattern(count: u64, seed: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    for i in 0..count {
+        bytes.push(wrapping_u8((seed +% PATTERN_STRIDE *% i) & BYTE_MASK));
+    }
+    bytes
+}
+
+fn push_page_error(inout text: ChunkSeq[u8], error: PageError) {
+    text.extend(in " err page ".as_bytes());
+    text.extend(in page_error_name(error).as_bytes());
+    text.push(LINE_FEED);
+}
+
+fn push_pool_error(inout text: ChunkSeq[u8], error: PoolFailure) {
+    text.extend(in " err pool ".as_bytes());
+    text.extend(in pool_error_name(error).as_bytes());
+    if error.kind == PoolError::PoolPage {
+        text.push(OPEN_PAREN);
+        text.extend(in page_error_name(error.page).as_bytes());
+        text.push(CLOSE_PAREN);
+    }
+    text.push(LINE_FEED);
+}
+
+// The header, the sizes and every record of a page.
+fn push_page(inout text: ChunkSeq[u8], in page: SlottedPage) {
+    let h = page_header(in page);
+    push_field(inout text, in "lsn", h.page_lsn);
+    push_field(inout text, in "id", h.page_id);
+    push_field(inout text, in "crc", h.checksum);
+    push_field(inout text, in "slots", h.slot_count);
+    push_field(inout text, in "free_at", h.free_space_offset);
+    push_field(inout text, in "kind", h.page_kind_tag);
+    push_field(inout text, in "level", h.level);
+    push_field(inout text, in "flags", h.flags);
+    push_field(inout text, in "sibling", h.right_sibling_page);
+    push_field(inout text, in "used", used_bytes(in page));
+    push_field(inout text, in "free", free_bytes(in page));
+    push_field(inout text, in "count", slot_count(in page));
+    text.push(LINE_FEED);
+    for i in 0..slot_count(in page) {
+        text.extend(in "rec ".as_bytes());
+        push_number(inout text, i);
+        text.push(SPACE);
+        match read_record(in page, i) {
+            Result::Ok(r) => {
+                for b in r.as_slice() {
+                    push_hex(inout text, b);
+                }
+            },
+            Result::Err(_) => text.push(UNREADABLE_BYTE),
+        }
+        text.push(LINE_FEED);
+    }
+}
+
+fn page_at(in pages: ChunkSeq[u8], idx: u64) -> SlottedPage {
+    let start = idx *% PAGE_SIZE;
+    match decode_page(in pages[start..(start +% PAGE_SIZE)]) {
+        Result::Ok(p) => p,
+        Result::Err(_) => new_page(0, 0),
+    }
+}
+
+fn put_page(inout pages: ChunkSeq[u8], inout dirty: ChunkSeq[u64], idx: u64, in page: SlottedPage) {
+    let copied = pages.as_slice_mut().try_copy_from(idx *% PAGE_SIZE, in page_bytes(in page));
+    let cleared = dirty.try_set(idx, 0);
+}
+
+fn image_at(in pages: ChunkSeq[u8], in dirty: ChunkSeq[u64], idx: u64) -> PageImage {
+    let page = page_at(in pages, idx);
+    let lsn = dirty.try_get(idx).unwrap_or(0);
+    if lsn != 0 {
+        return dirty_image(sink page, lsn);
+    }
+    clean_image(sink page)
+}
+
+fn command(inout st: Probe, inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]]) {
+    if word_is(in words, VERB_AT, in CMD_POOL) {
+        text.extend(in CMD_POOL.as_bytes());
+        let which = num(in words, FIRST_ARG);
+        match new_pool(num(in words, SECOND_ARG), num(in words, THIRD_ARG), st.owners +% 1) {
+            Result::Ok(p) => {
+                st.owners = st.owners +% 1;
+                if which == 0 {
+                    st.pool0 = p;
+                    st.has0 = true;
+                } else {
+                    st.pool1 = p;
+                    st.has1 = true;
+                }
+                text.extend(in " ok\n".as_bytes());
+            },
+            Result::Err(e) => push_pool_error(inout text, e),
+        }
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_PAGE) {
+        text.extend(in CMD_PAGE.as_bytes());
+        let page = new_page(num(in words, SECOND_ARG), num(in words, THIRD_ARG));
+        put_page(inout st.pages, inout st.dirty, num(in words, FIRST_ARG), in page);
+        text.extend(in " ok\n".as_bytes());
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_PINSERT)
+        || word_is(in words, VERB_AT, in CMD_PUPDATE)
+        || word_is(in words, VERB_AT, in CMD_PREAD)
+        || word_is(in words, VERB_AT, in CMD_PDECODE)
+    {
+        page_command(inout st, inout text, in words);
+        return;
+    }
+    pool_command(inout st, inout text, in words);
+}
+
+fn page_command(inout st: Probe, inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]]) {
+    let idx = num(in words, FIRST_ARG);
+    let mut page = page_at(in st.pages, idx);
+    if word_is(in words, VERB_AT, in CMD_PINSERT) {
+        text.extend(in CMD_PINSERT.as_bytes());
+        let record = pattern(num(in words, THIRD_ARG), num(in words, SECOND_ARG));
+        match insert_record(inout page, in record.as_slice()) {
+            Result::Ok(slot) => {
+                put_page(inout st.pages, inout st.dirty, idx, in page);
+                text.extend(in " ok ".as_bytes());
+                push_number(inout text, slot);
+                text.push(SPACE);
+                push_page(inout text, in page);
+            },
+            Result::Err(e) => push_page_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_PUPDATE) {
+        text.extend(in CMD_PUPDATE.as_bytes());
+        let record = pattern(num(in words, FOURTH_ARG), num(in words, THIRD_ARG));
+        match update_record(inout page, num(in words, SECOND_ARG), in record.as_slice()) {
+            Result::Ok(_) => {
+                put_page(inout st.pages, inout st.dirty, idx, in page);
+                text.extend(in " ok ".as_bytes());
+                push_page(inout text, in page);
+            },
+            Result::Err(e) => push_page_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_PREAD) {
+        text.extend(in CMD_PREAD.as_bytes());
+        match read_record(in page, num(in words, SECOND_ARG)) {
+            Result::Ok(r) => {
+                text.extend(in " ok ".as_bytes());
+                for b in r.as_slice() {
+                    push_hex(inout text, b);
+                }
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_page_error(inout text, e),
+        }
+    } else {
+        text.extend(in CMD_PDECODE.as_bytes());
+        let mut copy = ChunkSeq::with_capacity[u8](PAGE_SIZE);
+        copy.extend(in page_bytes(in page));
+        let at = num(in words, SECOND_ARG);
+        if at < PAGE_SIZE {
+            let old = copy.try_get(at).unwrap_or(0);
+            let flipped = copy.try_set(at, old ^ CHANGED_BYTE_MASK);
+        }
+        match decode_page(in copy.as_slice()) {
+            Result::Ok(decoded) => {
+                put_page(inout st.pages, inout st.dirty, idx, in decoded);
+                text.extend(in " ok ".as_bytes());
+                push_page(inout text, in decoded);
+            },
+            Result::Err(e) => push_page_error(inout text, e),
+        }
+    }
+}
+
+fn pool_command(inout st: Probe, inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]]) {
+    let which = num(in words, FIRST_ARG);
+    if word_is(in words, VERB_AT, in CMD_COUNT) {
+        text.extend(in CMD_COUNT.as_bytes());
+        if which == 0 {
+            push_counts(inout text, in st.pool0, st.has0);
+        } else {
+            push_counts(inout text, in st.pool1, st.has1);
+        }
+        return;
+    }
+    if which == 0 {
+        if !st.has0 {
+            push_no_pool(inout text, in words);
+            return;
+        }
+        run_pool(
+            inout st.pool0,
+            inout st.shared,
+            inout st.exclusive,
+            inout st.pages,
+            inout st.dirty,
+            inout text,
+            in words,
+        );
+    } else {
+        if !st.has1 {
+            push_no_pool(inout text, in words);
+            return;
+        }
+        run_pool(
+            inout st.pool1,
+            inout st.shared,
+            inout st.exclusive,
+            inout st.pages,
+            inout st.dirty,
+            inout text,
+            in words,
+        );
+    }
+}
+
+fn push_no_pool(inout text: ChunkSeq[u8], in words: ChunkSeq[ChunkSeq[u8]]) {
+    match words.try_get(0) {
+        Option::Some(w) => text.extend(in w.as_slice()),
+        Option::None => {},
+    }
+    text.extend(in " err no pool\n".as_bytes());
+}
+
+fn push_counts(inout text: ChunkSeq[u8], in pool: BufferPool, present: bool) {
+    if !present {
+        text.extend(in " err no pool\n".as_bytes());
+        return;
+    }
+    text.extend(in " ok".as_bytes());
+    push_field(inout text, in "capacity", capacity(in pool));
+    push_field(inout text, in "resident", resident_count(in pool));
+    push_field(inout text, in "pins", pin_count(in pool));
+    text.push(LINE_FEED);
+}
+
+fn run_pool(
+    inout pool: BufferPool,
+    inout shared: ChunkSeq[SharedPin],
+    inout exclusive: ChunkSeq[ExclusivePin],
+    inout pages: ChunkSeq[u8],
+    inout dirty: ChunkSeq[u64],
+    inout text: ChunkSeq[u8],
+    in words: ChunkSeq[ChunkSeq[u8]],
+) {
+    if word_is(in words, VERB_AT, in CMD_INSTALL) {
+        text.extend(in CMD_INSTALL.as_bytes());
+        let image = image_at(in pages, in dirty, num(in words, SECOND_ARG));
+        match install(inout pool, in image) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => push_pool_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_EVICT) {
+        text.extend(in CMD_EVICT.as_bytes());
+        match evict(inout pool, num(in words, SECOND_ARG)) {
+            Result::Ok(image) => {
+                let idx = num(in words, THIRD_ARG);
+                put_page(inout pages, inout dirty, idx, in image.page);
+                if image.has_dirty_lsn {
+                    let marked = dirty.try_set(idx, image.dirty_lsn);
+                }
+                text.extend(in " ok".as_bytes());
+                push_field(inout text, in "dirty", image.dirty_lsn);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_pool_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_INFO) {
+        text.extend(in CMD_INFO.as_bytes());
+        match info(in pool, num(in words, SECOND_ARG)) {
+            Result::Ok(f) => {
+                text.extend(in " ok".as_bytes());
+                push_field(inout text, in "id", f.page_id);
+                push_field(inout text, in "generation", f.generation);
+                push_field(inout text, in "shared", f.shared_pins);
+                push_field(inout text, in "exclusive", if f.exclusive { 1 } else { 0 });
+                push_field(inout text, in "lsn", f.page_lsn);
+                push_field(inout text, in "has_dirty", if f.has_dirty_lsn { 1 } else { 0 });
+                push_field(inout text, in "dirty", f.dirty_lsn);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_pool_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_FIXS) {
+        text.extend(in CMD_FIXS.as_bytes());
+        match fix_shared(inout pool, num(in words, SECOND_ARG)) {
+            Result::Ok(pin) => {
+                shared.push(sink pin);
+                text.extend(in " ok\n".as_bytes());
+            },
+            Result::Err(e) => push_pool_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_FIXX) {
+        text.extend(in CMD_FIXX.as_bytes());
+        match fix_exclusive(inout pool, num(in words, SECOND_ARG)) {
+            Result::Ok(pin) => {
+                exclusive.push(sink pin);
+                text.extend(in " ok\n".as_bytes());
+            },
+            Result::Err(e) => push_pool_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_UNPINS) {
+        text.extend(in CMD_UNPINS.as_bytes());
+        match shared.pop() {
+            Option::Some(pin) => match unpin_clean(inout pool, sink pin) {
+                Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+                Result::Err(failed) => {
+                    push_pool_error(inout text, failed.error);
+                    shared.push(sink failed.pin);
+                },
+            },
+            Option::None => text.extend(in " err no pin\n".as_bytes()),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_VIEWS) {
+        text.extend(in CMD_VIEWS.as_bytes());
+        match shared.pop() {
+            Option::Some(pin) => {
+                match view_shared(in pool, in pin) {
+                    Result::Ok(page) => {
+                        text.extend(in " ok ".as_bytes());
+                        push_page(inout text, in page);
+                    },
+                    Result::Err(e) => push_pool_error(inout text, e),
+                }
+                shared.push(sink pin);
+            },
+            Option::None => text.extend(in " err no pin\n".as_bytes()),
+        }
+    } else {
+        exclusive_command(inout pool, inout exclusive, inout text, in words);
+    }
+}
+
+fn exclusive_command(
+    inout pool: BufferPool,
+    inout exclusive: ChunkSeq[ExclusivePin],
+    inout text: ChunkSeq[u8],
+    in words: ChunkSeq[ChunkSeq[u8]],
+) {
+    match words.try_get(0) {
+        Option::Some(w) => text.extend(in w.as_slice()),
+        Option::None => {},
+    }
+    match exclusive.pop() {
+        Option::None => text.extend(in " err no pin\n".as_bytes()),
+        Option::Some(pin) => {
+            if word_is(in words, VERB_AT, in CMD_UNPINA) {
+                match unpin_aborted(inout pool, sink pin) {
+                    Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+                    Result::Err(failed) => {
+                        push_pool_error(inout text, failed.error);
+                        exclusive.push(sink failed.pin);
+                    },
+                }
+            } else if word_is(in words, VERB_AT, in CMD_UNPIND) {
+                match unpin_dirty(inout pool, sink pin, num(in words, SECOND_ARG)) {
+                    Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+                    Result::Err(failed) => {
+                        push_pool_error(inout text, failed.error);
+                        exclusive.push(sink failed.pin);
+                    },
+                }
+            } else {
+                let mut held = pin;
+                edit_exclusive(in pool, inout held, inout text, in words);
+                exclusive.push(sink held);
+            }
+        },
+    }
+}
+
+fn edit_exclusive(
+    in pool: BufferPool,
+    inout pin: ExclusivePin,
+    inout text: ChunkSeq[u8],
+    in words: ChunkSeq[ChunkSeq[u8]],
+) {
+    if word_is(in words, VERB_AT, in CMD_VIEWX) {
+        match view_exclusive(in pool, in pin) {
+            Result::Ok(page) => {
+                text.extend(in " ok ".as_bytes());
+                push_page(inout text, in page);
+            },
+            Result::Err(e) => push_pool_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_PININSERT) {
+        let record = pattern(num(in words, THIRD_ARG), num(in words, SECOND_ARG));
+        match insert(in pool, inout pin, in record.as_slice()) {
+            Result::Ok(slot) => {
+                text.extend(in " ok ".as_bytes());
+                push_number(inout text, slot);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_pool_error(inout text, e),
+        }
+    } else {
+        let record = pattern(num(in words, FOURTH_ARG), num(in words, THIRD_ARG));
+        match update(in pool, inout pin, num(in words, SECOND_ARG), in record.as_slice()) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => push_pool_error(inout text, e),
+        }
+    }
+}
+
+fn run_script(in script: Slice[u8]) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    let mut pages = ChunkSeq::with_capacity[u8](PAGE_SLOTS *% PAGE_SIZE);
+    pages.resize(PAGE_SLOTS *% PAGE_SIZE, 0);
+    let mut dirty = ChunkSeq::with_capacity[u64](PAGE_SLOTS);
+    dirty.resize(PAGE_SLOTS, 0);
+    let first = match new_pool(1, 1, 0) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    let second = match new_pool(1, 1, 0) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    let mut st = Probe {
+        pages,
+        dirty,
+        pool0: first,
+        has0: false,
+        pool1: second,
+        has1: false,
+        owners: 0,
+        shared: ChunkSeq::new[SharedPin](),
+        exclusive: ChunkSeq::new[ExclusivePin](),
+    };
+    for slot in 0..PAGE_SLOTS {
+        let fresh = new_page(FIRST_PAGE_ID +% slot, 0);
+        put_page(inout st.pages, inout st.dirty, slot, in fresh);
+    }
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let words = split_words(in l.as_slice());
+                push_number(inout text, i +% 1);
+                text.push(SPACE);
+                command(inout st, inout text, in words);
+            },
+            Option::None => {},
+        }
+    }
+    print(in text.as_slice())
+}
+
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        return EXIT_FAILED;
+    }
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_script(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

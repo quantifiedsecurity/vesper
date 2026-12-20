@@ -1,0 +1,130 @@
+// The public types and the sizes of the durable store: `DbLimits`,
+// `RecordId`, `Txn`, `RecoveryReport` and `DbStats` of
+// crates/vesper-quarry/src/durable.rs.
+use @vesper/quarry-wal::TailDefect;
+
+pub const PAGE_SIZE: u64 = 16384;
+pub const SLOT_SIZE: u64 = 4;
+pub const MAX_RECORD_SIZE: u64 = 16348;
+// Quarry's one-byte record tag ahead of each value (`LIVE` or `TOMBSTONE`);
+// a tombstone record is the tag alone.
+pub const VALUE_TAG_BYTES: u64 = 1;
+// Largest user record: one page record minus Quarry's one-byte tag.
+pub const MAX_VALUE: u64 = 16347;
+pub const LIVE: u8 = 1;
+pub const TOMBSTONE: u8 = 0;
+// Pins the store asks its buffer pool for.
+pub const POOL_PINS: u64 = 4;
+
+const FRAME_HEADER: u64 = 16;
+const RECORD_TAG_BYTES: u64 = 1;
+const RECORD_ID_BYTES: u64 = 8;
+const RECORD_LEN_BYTES: u64 = 4;
+// Frame bytes ahead of a log record's fields: the frame header and tag.
+const FRAME_AND_TAG: u64 = FRAME_HEADER +% RECORD_TAG_BYTES;
+// Frame bytes of a Commit or End record (txn, prev).
+pub const FINISH_FRAME: u64 = FRAME_AND_TAG +% (2 *% RECORD_ID_BYTES);
+// Frame bytes of a full page image (page, image length, image).
+pub const IMAGE_FRAME: u64 = ((FRAME_AND_TAG +% RECORD_ID_BYTES) +% RECORD_LEN_BYTES) +% PAGE_SIZE;
+
+const DEFAULT_POOL_FRAMES: u64 = 16;
+const DEFAULT_MAX_PAGES: u64 = 4096;
+const DEFAULT_MAX_WAL_BYTES: u64 = 67108864;
+const DEFAULT_MAX_ACTIVE_TXNS: u64 = 16;
+
+// Limits may be lowered, never raised above the hard ceilings of the README.
+pub copy struct DbLimits {
+    // Resident page frames, 2..=256.
+    pub pool_frames: u64,
+    // Pages in the data file, 1..=65,536 (1 GiB).
+    pub max_pages: u64,
+    // Log bytes after the headers, 64 KiB..=256 MiB.
+    pub max_wal_bytes: u64,
+    // Concurrently active transactions, 1..=64.
+    pub max_active_txns: u64,
+}
+
+pub fn default_limits() -> DbLimits {
+    DbLimits {
+        pool_frames: DEFAULT_POOL_FRAMES,
+        max_pages: DEFAULT_MAX_PAGES,
+        max_wal_bytes: DEFAULT_MAX_WAL_BYTES,
+        max_active_txns: DEFAULT_MAX_ACTIVE_TXNS,
+    }
+}
+
+// Page and slot of one record. Slots are never reused.
+pub copy struct RecordId {
+    pub page: u64,
+    pub slot: u64,
+}
+
+// An active transaction owner. Its exits are `db_commit`, `db_abort` and
+// `db_leak`.
+pub affine struct Txn {
+    pub id: u64,
+    pub store: u64,
+}
+
+pub fn txn_id(in txn: Txn) -> u64 {
+    txn.id
+}
+
+// What `db_open` found and did.
+pub affine struct RecoveryReport {
+    // A new store was initialized.
+    pub created: bool,
+    pub base_lsn: u64,
+    // Valid log records read.
+    pub records: u64,
+    // The reason the log ended early, if it did; the tail was truncated.
+    pub has_tail: bool,
+    pub tail: TailDefect,
+    // Page images restored over missing, torn or older pages.
+    pub images_restored: u64,
+    // Page changes reapplied because the page was older than the record.
+    pub redone: u64,
+    // Changes already on the page (redo skipped by page LSN).
+    pub skipped: u64,
+    pub committed: ChunkSeq[u64],
+    // Transactions without a commit or end record, rolled back.
+    pub rolled_back: ChunkSeq[u64],
+    // Compensation records written while rolling back.
+    pub compensations: u64,
+}
+
+pub fn empty_report() -> RecoveryReport {
+    RecoveryReport {
+        created: false,
+        base_lsn: 0,
+        records: 0,
+        has_tail: false,
+        tail: TailDefect::TornHeader,
+        images_restored: 0,
+        redone: 0,
+        skipped: 0,
+        committed: ChunkSeq::new[u64](),
+        rolled_back: ChunkSeq::new[u64](),
+        compensations: 0,
+    }
+}
+
+pub copy struct DbStats {
+    pub pages: u64,
+    pub resident: u64,
+    pub pinned: u64,
+    pub wal_bytes: u64,
+    pub wal_reserved: u64,
+    pub next_lsn: u64,
+    pub durable_lsn: u64,
+    pub evictions: u64,
+    pub page_writes: u64,
+    pub active_txns: u64,
+}
+
+// All live committed records in page and slot order, as parallel columns.
+pub affine struct Rows {
+    pub pages: ChunkSeq[u64],
+    pub slots: ChunkSeq[u64],
+    pub values: ChunkSeq[ChunkSeq[u8]],
+}

@@ -39,15 +39,17 @@ mod rng_binding;
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/entropy_binding.rs"]
 mod entropy_binding;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[rustfmt::skip]
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/artifact_binding.rs"]
 mod artifact_binding;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "port/artifact.rs"]
+mod artifact_port;
 #[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
 #[path = "port/types.rs"]
 mod port_types;
-#[cfg(feature = "vesper-port")]
 #[path = "port/snapshot.rs"]
 mod snapshot_port;
 
@@ -165,13 +167,8 @@ pub struct PageRange {
 }
 impl PageRange {
     pub fn new(start: u64, len: u64) -> Result<Self, Error> {
-        #[cfg(feature = "vesper-port")]
-        {
-            let end = binding::snapshot_end(start, len)?;
-            Ok(Self { start, end })
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        Self::rust_new(start, len)
+        let end = binding::snapshot_end(start, len)?;
+        Ok(Self { start, end })
     }
 
     fn rust_new(start: u64, len: u64) -> Result<Self, Error> {
@@ -233,7 +230,7 @@ impl Limits {
     const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_PAIR_CHECKS: usize = 8_388_608;
 
-    #[cfg(any(test, not(feature = "vesper-port")))]
+    #[cfg(test)]
     fn validate(self) -> Result<(), Error> {
         if self.slots == 0
             || self.slots > Self::MAX_SLOTS
@@ -316,10 +313,7 @@ pub struct SlotSnapshot {
     pub slot: MemorySlot,
     pub pages: Vec<PageMapping>,
 }
-#[cfg(feature = "vesper-port")]
 type SlotMappings = binding::SnapshotMappings;
-#[cfg(not(feature = "vesper-port"))]
-type SlotMappings = Vec<PageMapping>;
 
 #[derive(Debug)]
 struct ValidatedSlot<Mappings = SlotMappings> {
@@ -335,21 +329,15 @@ struct ValidatedSlot<Mappings = SlotMappings> {
 #[derive(Debug)]
 pub struct SnapshotMap {
     slots: Vec<ValidatedSlot>,
-    #[cfg(feature = "vesper-port")]
     lookup: crate::binding::SnapshotIndex,
     limits: Limits,
 }
 impl SnapshotMap {
     pub fn validate(input: &[SlotSnapshot], limits: Limits) -> Result<Self, Error> {
-        #[cfg(feature = "vesper-port")]
-        {
-            snapshot_port::validate(input, limits)
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        Self::rust_validate(input, limits).map(|slots| Self { slots, limits })
+        snapshot_port::validate(input, limits)
     }
 
-    #[cfg(any(test, not(feature = "vesper-port")))]
+    #[cfg(test)]
     fn rust_validate(
         input: &[SlotSnapshot],
         limits: Limits,
@@ -472,24 +460,9 @@ impl SnapshotMap {
         vm_id: u64,
         fault_gpa: u64,
     ) -> Result<ResolvedPage, Error> {
-        #[cfg(feature = "vesper-port")]
         let (slot, index, page_gpa) =
             self.locate(vm_id, port_types::SnapshotQuery::Fault(fault_gpa))?;
-        #[cfg(not(feature = "vesper-port"))]
-        let (slot, index, page_gpa) = {
-            let slot = self
-                .slots
-                .iter()
-                .find(|s| s.slot.vm_id == vm_id && s.guest.contains(fault_gpa))
-                .ok_or(Error::UnknownFault)?;
-            let index = usize::try_from((fault_gpa - slot.guest.start) / PAGE_SIZE_4K)
-                .map_err(|_| Error::Overflow)?;
-            (slot, index, fault_gpa - fault_gpa % PAGE_SIZE_4K)
-        };
-        #[cfg(feature = "vesper-port")]
         let mapping = slot.mapping(index)?;
-        #[cfg(not(feature = "vesper-port"))]
-        let mapping = *slot.pages.get(index).ok_or(Error::IncompleteMappings)?;
         let (action, bytes) = match mapping {
             PageMapping::Zero => (UffdPageAction::ZeroPage4K, Box::new([0; PAGE_BYTES])),
             PageMapping::ReadOnlyCas(p) => (
@@ -556,20 +529,17 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use artifact_port::read_artifact as read_page;
 #[cfg(all(
     any(unix, windows),
-    not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
+    not(all(target_os = "linux", target_arch = "x86_64"))
 ))]
 use rust_read_page as read_page;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))]
-use snapshot_port::read_artifact as read_page;
 
 #[cfg(all(
     any(unix, windows),
-    any(
-        test,
-        not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
-    )
+    any(test, not(all(target_os = "linux", target_arch = "x86_64")))
 ))]
 fn rust_read_page(
     store: &Store,
@@ -628,10 +598,7 @@ fn rust_read_page(
 }
 #[cfg(all(
     any(unix, windows),
-    any(
-        test,
-        not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
-    )
+    any(test, not(all(target_os = "linux", target_arch = "x86_64")))
 ))]
 fn safe_metadata(metadata: &std::fs::Metadata) -> bool {
     if !metadata.is_file()

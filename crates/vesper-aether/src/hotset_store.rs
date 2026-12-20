@@ -77,12 +77,12 @@ pub struct PersistedHotSets {
     pub manifest: ObjectId,
 }
 
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 fn put_str(out: &mut Vec<u8>, s: &str) {
     out.push(s.len() as u8);
     out.extend_from_slice(s.as_bytes());
 }
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 fn put_object(out: &mut Vec<u8>, id: &ObjectId) {
     put_str(out, id.domain.as_str());
     put_str(out, id.kind.as_str());
@@ -94,17 +94,11 @@ fn put_object(out: &mut Vec<u8>, id: &ObjectId) {
 /// as a [`SnapshotMap`] first.
 pub fn snapshot_manifest(slots: &[SlotSnapshot]) -> Result<Vec<u8>, HotSetStoreError> {
     SnapshotMap::validate(slots, Limits::default()).map_err(HotSetStoreError::Snapshot)?;
-    #[cfg(feature = "vesper-port")]
-    {
-        encode_manifest(slots).ok_or(HotSetStoreError::Snapshot(crate::Error::Budget))
-    }
-    #[cfg(not(feature = "vesper-port"))]
-    Ok(rust_manifest(slots))
+    encode_manifest(slots).ok_or(HotSetStoreError::Snapshot(crate::Error::Budget))
 }
 
 // The snapshot map was validated above. Reuse a page of staging space
 // across all slots and append each record only after it was fully encoded.
-#[cfg(feature = "vesper-port")]
 fn encode_manifest(slots: &[SlotSnapshot]) -> Option<Vec<u8>> {
     use crate::binding::{
         snapshot_manifest_capacity, snapshot_manifest_header, snapshot_manifest_pages,
@@ -131,7 +125,7 @@ fn encode_manifest(slots: &[SlotSnapshot]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 fn rust_manifest(slots: &[SlotSnapshot]) -> Vec<u8> {
     use crate::{PageMapping, Permission};
     const MANIFEST_MAGIC: &[u8; 4] = b"AMF1";
@@ -192,10 +186,10 @@ impl BundleFault {
     }
 }
 
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 struct RustSlots<'a>(&'a [SlotSnapshot]);
 
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 impl<'a> RustSlots<'a> {
     fn new(slots: &'a [SlotSnapshot]) -> Self {
         Self(slots)
@@ -228,13 +222,8 @@ impl<'a> RustSlots<'a> {
     }
 }
 
-#[cfg(not(feature = "vesper-port"))]
-use RustSlots as BundleSlots;
-
-#[cfg(feature = "vesper-port")]
 struct BundleSlots(Vec<u64>);
 
-#[cfg(feature = "vesper-port")]
 impl BundleSlots {
     // Keep input order to preserve first-match semantics across VMs.
     fn new(slots: &[SlotSnapshot]) -> Self {
@@ -265,15 +254,11 @@ impl BundleSlots {
     }
 }
 
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 fn rust_manifest_matches(want: ObjectId, expected: u64, actual: ObjectId, size: u64) -> bool {
     actual.kind == ObjectKind::Blob && size == expected && actual == want
 }
 
-#[cfg(not(feature = "vesper-port"))]
-use rust_manifest_matches as manifest_matches;
-
-#[cfg(feature = "vesper-port")]
 fn manifest_matches(want: ObjectId, expected: u64, actual: ObjectId, size: u64) -> bool {
     use crate::{CasPage, port_types::SnapshotBlob};
     let blob = |object, object_len| {
@@ -320,7 +305,7 @@ pub fn persist_hot_sets(
 }
 
 /// `hotset-<n>` with `n` in canonical decimal form, or `None`.
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 fn rust_entry(name: &str) -> Option<u32> {
     let n: u32 = name.strip_prefix(HOTSET_PREFIX)?.parse().ok()?;
     (format!("{HOTSET_PREFIX}{n}") == name).then_some(n)
@@ -371,10 +356,11 @@ pub fn load_hot_sets(
     Ok(out)
 }
 
-#[cfg(all(test, feature = "vesper-port"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CasPage, MemorySlot, PAGE_SIZE_4K, PageMapping, Permission};
+    #[cfg(feature = "vesper-port")]
     use std::hint::black_box;
 
     fn entries(count: usize) -> Vec<SlotSnapshot> {
@@ -424,6 +410,54 @@ mod tests {
     }
 
     #[test]
+    fn bundle_differential() {
+        let mut cases = 0;
+        let capacity = crate::binding::snapshot_manifest_capacity(crate::PAGE_SIZE_4K) as usize;
+        for count in 1..=capacity * 3 {
+            let mut slots = entries(count);
+            for _ in 0..2 {
+                assert_eq!(snapshot_manifest(&slots).unwrap(), rust_manifest(&slots));
+                cases += 1;
+                slots.reverse();
+            }
+        }
+        let mut slots = entries(3);
+        let mut duplicate = entries(9).remove(0);
+        duplicate.slot.vm_id = 1;
+        slots.push(duplicate);
+        for _ in 0..2 {
+            let rust = RustSlots::new(&slots);
+            let port = BundleSlots::new(&slots);
+            for id in (0..=255).chain([u32::MAX - 1, u32::MAX]) {
+                for size in [0, 1, 3, 9, usize::MAX] {
+                    assert_eq!(port.record(id, size), rust.record(id, size));
+                    cases += 1;
+                }
+                for suffix in ["", "0", "+", " ", "é", "\0"] {
+                    let name = format!("{HOTSET_PREFIX}{id}{suffix}");
+                    assert_eq!(
+                        crate::binding::snapshot_hotset_entry(name.as_bytes()),
+                        rust_entry(&name)
+                    );
+                    cases += 1;
+                    for blob in [false, true] {
+                        for bytes in [0, MAX_HOTSET_BYTES, MAX_HOTSET_BYTES + 1, u64::MAX] {
+                            assert_eq!(
+                                port.child(&name, blob, bytes),
+                                rust.child(&name, blob, bytes)
+                            );
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+            slots.reverse();
+        }
+        assert_eq!(cases, 30_444 + 6 * capacity);
+        println!("\nflip-gate differential differences=0 cases={cases}");
+    }
+
+    #[test]
     fn manifests_match_across_batches_slot_orders_and_permissions() {
         let n = crate::binding::snapshot_manifest_capacity(crate::PAGE_SIZE_4K) as usize;
         for count in [1, n - 1, n, n + 1, 2 * n + 1, 4095] {
@@ -462,6 +496,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "vesper-port")]
     #[ignore = "benchmark, run in release with --ignored --nocapture"]
     fn abba_snapshot_manifest() {
         let slots = entries(1024);
@@ -538,6 +573,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "vesper-port")]
     #[ignore = "benchmark, run in release with --ignored --nocapture"]
     fn abba_bundle_children() {
         let base = entries(1).remove(0);

@@ -1,0 +1,251 @@
+// `SlottedPage` of crates/vesper-quarry/src/page.rs: validated 16 KiB page
+// bytes. Mutations never expose raw mutable bytes; every change seals the
+// page checksum. The codec is the `page` module of @vesper/quarry.
+use @vesper/quarry::page::{
+    decode_header,
+    decode_slotted,
+    free_bytes as free_bytes_kernel,
+    insert as insert_kernel,
+    new_slotted,
+    read_range,
+    seal_page,
+    set_lsn as set_lsn_kernel,
+    slot_count as slot_count_kernel,
+    update as update_kernel,
+    used_bytes as used_bytes_kernel,
+};
+
+pub const PAGE_SIZE: u64 = 16384;
+// Words of the validation bitmap: one bit per page byte.
+const VALIDATE_BITMAP_WORDS: u64 = 256;
+// `page_insert` returns a slot below this, or this plus a `PageError` code.
+const INSERT_ERROR_BASE: u64 = 65536;
+// Words `read_range` fills: start and end of the record.
+const SLOT_RANGE_WORDS: u64 = 2;
+const RANGE_START: u64 = 0;
+const RANGE_END: u64 = 1;
+// Words `decode_header` fills.
+const HEADER_WORDS: u64 = 9;
+const HEADER_LSN: u64 = 0;
+const HEADER_PAGE_ID: u64 = 1;
+const HEADER_CHECKSUM: u64 = 2;
+const HEADER_SLOT_COUNT: u64 = 3;
+const HEADER_FREE_SPACE: u64 = 4;
+const HEADER_KIND: u64 = 5;
+const HEADER_LEVEL: u64 = 6;
+const HEADER_FLAGS: u64 = 7;
+const HEADER_RIGHT_SIBLING: u64 = 8;
+
+// Page codec error codes (0 is success; any other code is `Overflow`).
+const PAGE_ERR_SIZE: u64 = 1;
+const PAGE_ERR_CHECKSUM: u64 = 2;
+const PAGE_ERR_UNSUPPORTED_HEADER: u64 = 3;
+const PAGE_ERR_SLOT_LAYOUT: u64 = 4;
+const PAGE_ERR_SLOT_OUT_OF_BOUNDS: u64 = 5;
+const PAGE_ERR_RECORD_SIZE: u64 = 6;
+const PAGE_ERR_FULL: u64 = 7;
+
+pub copy enum PageError {
+    PageSize,
+    PageChecksum,
+    PageUnsupportedHeader,
+    PageSlotLayout,
+    PageSlotOutOfBounds,
+    PageRecordSize,
+    PageFull,
+    PageOverflow,
+}
+
+// The name of the variant in the Rust `PageError`.
+pub fn page_error_name(error: PageError) -> Str {
+    match error {
+        PageError::PageSize => "Size",
+        PageError::PageChecksum => "Checksum",
+        PageError::PageUnsupportedHeader => "UnsupportedHeader",
+        PageError::PageSlotLayout => "SlotLayout",
+        PageError::PageSlotOutOfBounds => "SlotOutOfBounds",
+        PageError::PageRecordSize => "RecordSize",
+        PageError::PageFull => "Full",
+        PageError::PageOverflow => "Overflow",
+    }
+}
+
+fn page_error(code: u64) -> PageError {
+    if code == PAGE_ERR_SIZE {
+        return PageError::PageSize;
+    }
+    if code == PAGE_ERR_CHECKSUM {
+        return PageError::PageChecksum;
+    }
+    if code == PAGE_ERR_UNSUPPORTED_HEADER {
+        return PageError::PageUnsupportedHeader;
+    }
+    if code == PAGE_ERR_SLOT_LAYOUT {
+        return PageError::PageSlotLayout;
+    }
+    if code == PAGE_ERR_SLOT_OUT_OF_BOUNDS {
+        return PageError::PageSlotOutOfBounds;
+    }
+    if code == PAGE_ERR_RECORD_SIZE {
+        return PageError::PageRecordSize;
+    }
+    if code == PAGE_ERR_FULL {
+        return PageError::PageFull;
+    }
+    PageError::PageOverflow
+}
+
+// The fields encoded at offsets 0, 8, 16, 20, 22, 24, 25, 26 and 28.
+pub copy struct PageHeader {
+    pub page_lsn: u64,
+    pub page_id: u64,
+    pub checksum: u64,
+    pub slot_count: u64,
+    pub free_space_offset: u64,
+    pub page_kind_tag: u64,
+    pub level: u64,
+    pub flags: u64,
+    pub right_sibling_page: u64,
+}
+
+pub affine struct SlottedPage {
+    bytes: ChunkSeq[u8],
+}
+
+fn zero_page() -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](PAGE_SIZE);
+    bytes.resize(PAGE_SIZE, 0);
+    bytes
+}
+
+// Supported kind 1: opaque slotted records at level 0, flags 0. The sibling
+// id is preserved metadata, not a tree traversal contract.
+pub fn new_page(page_id: u64, right_sibling_page: u64) -> SlottedPage {
+    let mut bytes = zero_page();
+    new_slotted(inout bytes.as_slice_mut(), page_id, right_sibling_page);
+    SlottedPage { bytes }
+}
+
+// Validates borrowed bytes before copying, so failures preserve the input.
+pub fn decode_page(in bytes: Slice[u8]) -> Result[SlottedPage, PageError] {
+    let mut seen = ChunkSeq::with_capacity[u64](VALIDATE_BITMAP_WORDS);
+    seen.resize(VALIDATE_BITMAP_WORDS, 0);
+    let failure = decode_slotted(in bytes, inout seen.as_slice_mut());
+    if failure != 0 {
+        return Result::Err(page_error(failure));
+    }
+    let mut copy = ChunkSeq::with_capacity[u8](PAGE_SIZE);
+    copy.extend(in bytes);
+    Result::Ok(SlottedPage { bytes: copy })
+}
+
+pub fn clone_page(in page: SlottedPage) -> SlottedPage {
+    let mut copy = ChunkSeq::with_capacity[u8](PAGE_SIZE);
+    copy.extend(in page.bytes.as_slice());
+    SlottedPage { bytes: copy }
+}
+
+pub fn same_page(in left: SlottedPage, in right: SlottedPage) -> bool {
+    let mut i: u64 = 0;
+    while i < PAGE_SIZE {
+        if left.bytes.try_get(i).unwrap_or(0) != right.bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+pub fn page_header(in page: SlottedPage) -> PageHeader {
+    header_of_bytes(in page.bytes.as_slice())
+}
+
+// The header of the page held in `bytes`, read without decoding the page.
+pub fn header_of_bytes(in bytes: Slice[u8]) -> PageHeader {
+    let mut words = ChunkSeq::with_capacity[u64](HEADER_WORDS);
+    words.resize(HEADER_WORDS, 0);
+    decode_header(in bytes, inout words.as_slice_mut());
+    PageHeader {
+        page_lsn: words.try_get(HEADER_LSN).unwrap_or(0),
+        page_id: words.try_get(HEADER_PAGE_ID).unwrap_or(0),
+        checksum: words.try_get(HEADER_CHECKSUM).unwrap_or(0),
+        slot_count: words.try_get(HEADER_SLOT_COUNT).unwrap_or(0),
+        free_space_offset: words.try_get(HEADER_FREE_SPACE).unwrap_or(0),
+        page_kind_tag: words.try_get(HEADER_KIND).unwrap_or(0),
+        level: words.try_get(HEADER_LEVEL).unwrap_or(0),
+        flags: words.try_get(HEADER_FLAGS).unwrap_or(0),
+        right_sibling_page: words.try_get(HEADER_RIGHT_SIBLING).unwrap_or(0),
+    }
+}
+
+pub fn page_id_of(in page: SlottedPage) -> u64 {
+    let header = page_header(in page);
+    header.page_id
+}
+
+pub fn page_bytes(in page: SlottedPage) -> Slice[u8] {
+    page.bytes.as_slice()
+}
+
+pub fn slot_count(in page: SlottedPage) -> u64 {
+    slot_count_kernel(page.bytes.as_slice())
+}
+
+pub fn free_bytes(in page: SlottedPage) -> u64 {
+    free_bytes_kernel(page.bytes.as_slice())
+}
+
+// Header, directory and live record bytes; `PAGE_SIZE - used_bytes()` is what
+// an update (which compacts) can still use.
+pub fn used_bytes(in page: SlottedPage) -> u64 {
+    used_bytes_kernel(page.bytes.as_slice())
+}
+
+// A copy of the record in `slot`.
+pub fn read_record(in page: SlottedPage, slot: u64) -> Result[ChunkSeq[u8], PageError] {
+    let mut range = ChunkSeq::with_capacity[u64](SLOT_RANGE_WORDS);
+    range.resize(SLOT_RANGE_WORDS, 0);
+    let failure = read_range(in page.bytes.as_slice(), slot, inout range.as_slice_mut());
+    if failure != 0 {
+        return Result::Err(page_error(failure));
+    }
+    let start = range.try_get(RANGE_START).unwrap_or(0);
+    let end = range.try_get(RANGE_END).unwrap_or(0);
+    let mut record = ChunkSeq::with_capacity[u8](end -% start);
+    record.extend(in page.bytes[start..end]);
+    Result::Ok(record)
+}
+
+pub fn insert_record(inout page: SlottedPage, in record: Slice[u8]) -> Result[u64, PageError] {
+    let result = insert_kernel(inout page.bytes.as_slice_mut(), in record);
+    if result >= INSERT_ERROR_BASE {
+        return Result::Err(page_error(result -% INSERT_ERROR_BASE));
+    }
+    seal_page(inout page.bytes.as_slice_mut());
+    Result::Ok(result)
+}
+
+// Rebuilds and compacts into a fresh page, retaining slot identities and
+// metadata. A capacity or invalid-slot failure leaves the page intact.
+pub fn update_record(
+    inout page: SlottedPage,
+    slot: u64,
+    in record: Slice[u8],
+) -> Result[bool, PageError] {
+    let mut scratch = zero_page();
+    let failure = update_kernel(
+        inout page.bytes.as_slice_mut(),
+        slot,
+        in record,
+        inout scratch.as_slice_mut(),
+    );
+    if failure != 0 {
+        return Result::Err(page_error(failure));
+    }
+    seal_page(inout page.bytes.as_slice_mut());
+    Result::Ok(true)
+}
+
+pub fn set_page_lsn(inout page: SlottedPage, lsn: u64) {
+    set_lsn_kernel(inout page.bytes.as_slice_mut(), lsn);
+}

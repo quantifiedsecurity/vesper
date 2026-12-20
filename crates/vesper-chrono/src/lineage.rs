@@ -13,6 +13,10 @@ use std::fmt;
 
 use crate::wire::ObligationRecord;
 
+#[cfg(test)]
+mod differential;
+mod native;
+
 /// Monotonic obligation id. Ids start at 1; 0 is never minted.
 pub type ObligationId = u64;
 
@@ -204,6 +208,7 @@ impl ObligationLineage {
         }
     }
 
+    #[cfg(test)]
     fn check_order(&self, seq: u64) -> Result<(), LineageError> {
         match self.last_seq {
             Some(previous) if seq <= previous => {
@@ -214,7 +219,8 @@ impl ObligationLineage {
     }
 
     /// Mint the next obligation id with a creation record.
-    pub fn mint(
+    #[cfg(test)]
+    fn mint_reference(
         &mut self,
         lamport_seq: u64,
         fiber_id: u64,
@@ -225,7 +231,7 @@ impl ObligationLineage {
             (None, true) => self.truncated.last().map_or(1, |max| max + 1),
             _ => self.next_id.max(1),
         };
-        self.record(
+        self.record_reference(
             id,
             ObligationHop {
                 lamport_seq,
@@ -238,7 +244,12 @@ impl ObligationLineage {
     }
 
     /// Append one hop, enforcing order, monotonic mint ids and a single terminal.
-    pub fn record(&mut self, id: ObligationId, hop: ObligationHop) -> Result<(), LineageError> {
+    #[cfg(test)]
+    fn record_reference(
+        &mut self,
+        id: ObligationId,
+        hop: ObligationHop,
+    ) -> Result<(), LineageError> {
         self.check_order(hop.lamport_seq)?;
         if id == 0 {
             return Err(LineageError::UnknownObligation { obligation_id: 0 });
@@ -282,6 +293,7 @@ impl ObligationLineage {
     /// The id the next mint must carry. In a truncated log the first retained
     /// mint fixes the window base (`proposed`), which must exceed every id
     /// already seen without its mint.
+    #[cfg(test)]
     fn next_mint_id(&self, proposed: ObligationId) -> ObligationId {
         match (self.base, self.allow_truncated_prefix) {
             (None, true) => match self.truncated.last() {
@@ -299,13 +311,30 @@ impl ObligationLineage {
         self.allow_truncated_prefix && self.base.is_none_or(|base| id < base)
     }
 
-    pub fn status(&self, id: ObligationId) -> Result<ObligationStatus, LineageError> {
+    #[cfg(test)]
+    fn status_reference(&self, id: ObligationId) -> Result<ObligationStatus, LineageError> {
         let chain = self.chain(id)?;
         Ok(match chain.last().map(|h| h.kind) {
             Some(HopKind::UnpackDischarge) => ObligationStatus::Discharged,
             Some(HopKind::Leak) => ObligationStatus::Leaked,
             _ => ObligationStatus::Live,
         })
+    }
+
+    /// Replay keeps the validated chains here and lends only parent IDs
+    /// to Vesper. Retained mint IDs are consecutive in map order.
+    pub(crate) fn replay_parents(&self) -> (ObligationId, Vec<ObligationId>) {
+        let parents = self
+            .chains
+            .values()
+            .map(|chain| chain[0].kind.aux())
+            .collect();
+        (self.base.unwrap_or_default(), parents)
+    }
+
+    /// Borrow the existing storage after the replay index resolves an ID.
+    pub(crate) fn retained_hops(&self, id: ObligationId) -> &[ObligationHop] {
+        &self.chains[&id]
     }
 
     /// This obligation's own chain, starting with its mint.
@@ -348,7 +377,8 @@ impl ObligationLineage {
 
     /// Obligations with no terminal record: at the end of a complete run these
     /// are leaks or stalls.
-    pub fn open_obligations(&self) -> Vec<ObligationId> {
+    #[cfg(test)]
+    fn open_obligations_reference(&self) -> Vec<ObligationId> {
         self.chains
             .iter()
             .filter(|(_, chain)| !chain.last().is_some_and(|h| h.kind.is_terminal()))
@@ -356,7 +386,8 @@ impl ObligationLineage {
             .collect()
     }
 
-    pub fn leaked(&self) -> Vec<ObligationId> {
+    #[cfg(test)]
+    fn leaked_reference(&self) -> Vec<ObligationId> {
         self.chains
             .iter()
             .filter(|(_, chain)| chain.last().is_some_and(|h| h.kind == HopKind::Leak))
@@ -372,7 +403,8 @@ impl ObligationLineage {
     /// Runtime check of the property `lean/ChronoReplay.lean` proves for the
     /// model: every discharged or leaked obligation that is answerable has a
     /// mint as the first hop of its chain.
-    pub fn audit_complete(&self) -> bool {
+    #[cfg(test)]
+    fn audit_complete_reference(&self) -> bool {
         self.chains.values().all(|chain| {
             matches!(chain.first().map(|h| h.kind), Some(HopKind::Mint { .. }))
                 && chain

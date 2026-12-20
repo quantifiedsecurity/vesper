@@ -1,0 +1,440 @@
+// The write-ahead log of crates/vesper-quarry/src/wal.rs: checked frames,
+// two ping-pong headers and checkpoint truncation over the file device.
+//
+// File layout: header slots at byte 0 and byte 32, frames from byte 64. The
+// valid header with the larger generation wins. A frame is
+// `[len u32][lsn u64][crc u32][payload; len]` where the CRC32C covers the
+// generation, `len`, `lsn` and the payload, so frames left over from before
+// a truncation are invalid even when their bytes survive. LSNs are
+// consecutive record numbers starting at `base_lsn`; the log ends at the
+// first torn, mismatching or out-of-sequence frame. The header, frame and
+// space-accounting arithmetic is the `wal` module of @vesper/quarry.
+use self::error::{DbError, DbErrorKind, db_error, from_device};
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    device_len as dev_len,
+    device_read_at,
+    device_set_len as dev_set_len,
+    device_sync as dev_sync,
+    device_write_at,
+};
+use @vesper/quarry::wal::{
+    check_reserve,
+    decode_header,
+    encode_header,
+    prepare_append,
+    scan_frames,
+    wal_release,
+    wal_resume_next_lsn,
+    wal_used,
+};
+use self::record::{LogRecord, decode, encode};
+
+pub const HEADER_BYTES: u64 = 64;
+// Bytes of each of the two ping-pong header slots.
+const HEADER_SLOT: u64 = 32;
+// Header slots; generations alternate between them.
+const HEADER_SLOTS: u64 = 2;
+// Words `decode_header` fills: `seq` and `base_lsn`.
+const DECODED_HEADER_WORDS: u64 = 2;
+const HEADER_SEQ_WORD: u64 = 0;
+const HEADER_BASE_LSN_WORD: u64 = 1;
+const HEADER_VALID_WORD: u64 = 2;
+// The generation and first LSN of a new log.
+const FIRST_GENERATION: u64 = 1;
+pub const FIRST_LSN: u64 = 1;
+// `[len u32][lsn u64][crc u32]` before each frame's payload.
+const FRAME_HEADER: u64 = 16;
+// The largest payload: an update carrying before and after images of up to a
+// page each, plus fixed fields.
+const PAGE_SIZE: u64 = 16384;
+const RECORD_FIXED_BYTES: u64 = 64;
+const MAX_PAYLOAD: u64 = (2 *% PAGE_SIZE) +% RECORD_FIXED_BYTES;
+// A recovering log may grow past its limit: it may hold up to this many
+// times the limit plus RECOVERY_SPARE_PAYLOADS largest payloads.
+const RECOVERY_LIMIT_FACTOR: u64 = 2;
+const RECOVERY_SPARE_PAYLOADS: u64 = 4;
+
+// Words `scan_frames` reports before its frame list (end offset, tail code,
+// frame count); each frame then takes two words (payload offset and length).
+const SCAN_END: u64 = 0;
+const SCAN_TAIL: u64 = 1;
+const SCAN_FRAMES: u64 = 3;
+const SCAN_FRAME_WORDS: u64 = 2;
+// `scan_frames` tail codes (0 is a clean end) and the one that reports an
+// exhausted LSN counter.
+const TAIL_CLEAN: u64 = 0;
+const TAIL_TORN_HEADER: u64 = 1;
+const TAIL_TORN_PAYLOAD: u64 = 2;
+const TAIL_OVERSIZE: u64 = 3;
+const TAIL_BAD_CHECKSUM: u64 = 4;
+const TAIL_LSN_EXHAUSTED: u64 = 6;
+// `check_reserve` and `prepare_append` outcomes.
+const RESERVE_OK: u64 = 0;
+const RESERVE_OVERFLOW: u64 = 1;
+const APPEND_OK: u64 = 0;
+const APPEND_LIMIT: u64 = 1;
+
+// Why the scanned log ended before the end of the file.
+pub copy enum TailDefect {
+    TornHeader,
+    TornPayload,
+    Oversize,
+    BadChecksum,
+    OutOfSequence,
+}
+
+pub affine struct Scan {
+    pub seq: u64,
+    pub base_lsn: u64,
+    // The records in LSN order: record `i` has LSN `base_lsn + i`.
+    pub records: ChunkSeq[LogRecord],
+    pub valid_end: u64,
+    pub file_len: u64,
+    pub has_tail: bool,
+    pub tail: TailDefect,
+}
+
+// In-memory log tail plus its durable position.
+pub affine struct Wal {
+    seq: u64,
+    base_lsn: u64,
+    next_lsn: u64,
+    durable_lsn: u64,
+    end_offset: u64,
+    buffer: ChunkSeq[u8],
+    max_bytes: u64,
+    reserved: u64,
+}
+
+const U64_MAX: u64 = 18446744073709551615;
+
+// The limit that doubling does not overflow.
+const DOUBLING_LIMIT: u64 = 9223372036854775807;
+
+// `value * RECOVERY_LIMIT_FACTOR`, or the largest u64 when that overflows.
+fn saturating_scaled(value: u64) -> u64 {
+    if value > DOUBLING_LIMIT {
+        return U64_MAX;
+    }
+    value *% RECOVERY_LIMIT_FACTOR
+}
+
+fn zeroed(count: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    bytes.resize(count, 0);
+    bytes
+}
+
+fn header_bytes(seq: u64, base_lsn: u64) -> ChunkSeq[u8] {
+    let mut header = zeroed(HEADER_SLOT);
+    encode_header(seq, base_lsn, inout header.as_slice_mut());
+    header
+}
+
+fn tail_defect(code: u64) -> TailDefect {
+    if code == TAIL_TORN_HEADER {
+        return TailDefect::TornHeader;
+    }
+    if code == TAIL_TORN_PAYLOAD {
+        return TailDefect::TornPayload;
+    }
+    if code == TAIL_OVERSIZE {
+        return TailDefect::Oversize;
+    }
+    if code == TAIL_BAD_CHECKSUM {
+        return TailDefect::BadChecksum;
+    }
+    TailDefect::OutOfSequence
+}
+
+// Device calls with their failures as `DbError`.
+fn device_len(in dev: Device, file: FileId) -> Result[u64, DbError] eff [Ffi[QuarryOs]] {
+    match dev_len(in dev, file) {
+        Result::Ok(n) => Result::Ok(n),
+        Result::Err(failure) => Result::Err(from_device(sink failure)),
+    }
+}
+
+fn device_read(
+    in dev: Device,
+    file: FileId,
+    offset: u64,
+    inout buf: ChunkSeq[u8],
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    match device_read_at(in dev, file, offset, inout buf) {
+        Result::Ok(done) => Result::Ok(done),
+        Result::Err(failure) => Result::Err(from_device(sink failure)),
+    }
+}
+
+fn device_write(
+    inout dev: Device,
+    file: FileId,
+    offset: u64,
+    in data: Slice[u8],
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    match device_write_at(inout dev, file, offset, in data) {
+        Result::Ok(done) => Result::Ok(done),
+        Result::Err(failure) => Result::Err(from_device(sink failure)),
+    }
+}
+
+fn device_set_len(
+    inout dev: Device,
+    file: FileId,
+    length: u64
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    match dev_set_len(inout dev, file, length) {
+        Result::Ok(done) => Result::Ok(done),
+        Result::Err(failure) => Result::Err(from_device(sink failure)),
+    }
+}
+
+fn device_sync(inout dev: Device, file: FileId) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    match dev_sync(inout dev, file) {
+        Result::Ok(done) => Result::Ok(done),
+        Result::Err(failure) => Result::Err(from_device(sink failure)),
+    }
+}
+
+// The header of one slot: `[valid, generation, first LSN]`.
+fn slot_header(in file: Slice[u8], slot: u64) -> ChunkSeq[u64] {
+    let start = slot *% HEADER_SLOT;
+    let mut words = zeroed_words(DECODED_HEADER_WORDS +% 1);
+    let mut decoded = zeroed_words(DECODED_HEADER_WORDS);
+    let valid = decode_header(in file[start..(start +% HEADER_SLOT)], inout decoded.as_slice_mut());
+    words.try_set(HEADER_VALID_WORD, valid);
+    words.try_set(HEADER_SEQ_WORD, decoded.try_get(0).unwrap_or(0));
+    words.try_set(HEADER_BASE_LSN_WORD, decoded.try_get(1).unwrap_or(0));
+    words
+}
+
+// Reads the active header and all valid frames. `Ok(None)` means there is no
+// valid header at all (a never-initialized or destroyed log).
+pub fn scan(in dev: Device, max_bytes: u64) -> Result[Option[Scan], DbError] eff [Ffi[QuarryOs]] {
+    let file_len = device_len(in dev, FileId::Wal)?;
+    if file_len < HEADER_BYTES {
+        return Result::Ok(Option::None);
+    }
+    // Recovery may append compensations past the normal limit.
+    let allowed = (HEADER_BYTES +% saturating_scaled(max_bytes))
+        +% (MAX_PAYLOAD *% RECOVERY_SPARE_PAYLOADS);
+    if file_len > allowed {
+        return Result::Err(db_error(DbErrorKind::DbLimit, in "log file exceeds limit"));
+    }
+    let mut file = zeroed(file_len);
+    device_read(in dev, FileId::Wal, 0, inout file)?;
+    // `max_by_key` keeps the last of two equal generations.
+    let first = slot_header(in file.as_slice(), 0);
+    let second = slot_header(in file.as_slice(), 1);
+    let first_valid = first.try_get(HEADER_VALID_WORD).unwrap_or(0) != 0;
+    let second_valid = second.try_get(HEADER_VALID_WORD).unwrap_or(0) != 0;
+    let first_seq = first.try_get(HEADER_SEQ_WORD).unwrap_or(0);
+    let second_seq = second.try_get(HEADER_SEQ_WORD).unwrap_or(0);
+    if !first_valid && !second_valid {
+        return Result::Ok(Option::None);
+    }
+    let use_second = second_valid && (!first_valid || second_seq >= first_seq);
+    let mut seq = first_seq;
+    let mut base_lsn = first.try_get(HEADER_BASE_LSN_WORD).unwrap_or(0);
+    if use_second {
+        seq = second_seq;
+        base_lsn = second.try_get(HEADER_BASE_LSN_WORD).unwrap_or(0);
+    }
+    let mut frames = zeroed_words(
+        SCAN_FRAMES +% (SCAN_FRAME_WORDS *% ((file_len / FRAME_HEADER) +% 1))
+    );
+    let count = scan_frames(
+        in file.as_slice(),
+        HEADER_BYTES,
+        seq,
+        base_lsn,
+        inout frames.as_slice_mut(),
+    );
+    let mut records = ChunkSeq::with_capacity[LogRecord](count);
+    let mut i: u64 = 0;
+    while i < count {
+        let start = frames.try_get(SCAN_FRAMES +% (i *% SCAN_FRAME_WORDS)).unwrap_or(0);
+        let length = frames.try_get((SCAN_FRAMES +% (i *% SCAN_FRAME_WORDS)) +% 1).unwrap_or(0);
+        // A checked frame that does not decode is corruption, not a torn tail.
+        let record = decode(in file[start..(start +% length)])?;
+        records.push(sink record);
+        i = i +% 1;
+    }
+    let tail = frames.try_get(SCAN_TAIL).unwrap_or(0);
+    if tail == TAIL_LSN_EXHAUSTED {
+        return Result::Err(db_error(DbErrorKind::DbOverflow, in "LSN exhausted"));
+    }
+    let defect = tail_defect(tail);
+    Result::Ok(Option::Some(Scan {
+        seq,
+        base_lsn,
+        records,
+        valid_end: frames.try_get(SCAN_END).unwrap_or(0),
+        file_len,
+        has_tail: tail != TAIL_CLEAN,
+        tail: defect,
+    }))
+}
+
+fn zeroed_words(count: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::with_capacity[u64](count);
+    words.resize(count, 0);
+    words
+}
+
+fn wal_at(seq: u64, base_lsn: u64, next_lsn: u64, end_offset: u64, max_bytes: u64) -> Wal {
+    Wal {
+        seq,
+        base_lsn,
+        next_lsn,
+        durable_lsn: next_lsn -% 1,
+        end_offset,
+        buffer: ChunkSeq::new[u8](),
+        max_bytes,
+        reserved: 0,
+    }
+}
+
+// A log that holds nothing and has no file: the value before `create`.
+pub fn unopened() -> Wal {
+    wal_at(FIRST_GENERATION, FIRST_LSN, FIRST_LSN, HEADER_BYTES, 0)
+}
+
+// A scan that found nothing.
+pub fn nothing_scanned() -> Scan {
+    Scan {
+        seq: 0,
+        base_lsn: 0,
+        records: ChunkSeq::new[LogRecord](),
+        valid_end: 0,
+        file_len: 0,
+        has_tail: false,
+        tail: TailDefect::TornHeader,
+    }
+}
+
+pub fn create(inout dev: Device, max_bytes: u64) -> Result[Wal, DbError] eff [Ffi[QuarryOs]] {
+    device_set_len(inout dev, FileId::Wal, 0)?;
+    let first = header_bytes(FIRST_GENERATION, FIRST_LSN);
+    device_write(inout dev, FileId::Wal, 0, in first.as_slice())?;
+    let empty = zeroed(HEADER_SLOT);
+    device_write(inout dev, FileId::Wal, HEADER_SLOT, in empty.as_slice())?;
+    device_sync(inout dev, FileId::Wal)?;
+    Result::Ok(wal_at(FIRST_GENERATION, FIRST_LSN, FIRST_LSN, HEADER_BYTES, max_bytes))
+}
+
+pub fn resume(in scanned: Scan, max_bytes: u64) -> Wal {
+    let next = wal_resume_next_lsn(scanned.base_lsn, scanned.records.len());
+    wal_at(scanned.seq, scanned.base_lsn, next, scanned.valid_end, max_bytes)
+}
+
+pub fn next_lsn(in wal: Wal) -> u64 {
+    wal.next_lsn
+}
+
+pub fn base_lsn(in wal: Wal) -> u64 {
+    wal.base_lsn
+}
+
+pub fn durable_lsn(in wal: Wal) -> u64 {
+    wal.durable_lsn
+}
+
+// Log bytes after the headers, including the unflushed buffer.
+pub fn used(in wal: Wal) -> u64 {
+    wal_used(wal.end_offset, wal.buffer.len())
+}
+
+pub fn reserved(in wal: Wal) -> u64 {
+    wal.reserved
+}
+
+// Checks that `need` more bytes plus `reserve` future bytes fit, then holds
+// `reserve` until `release`.
+pub fn reserve(inout wal: Wal, need: u64, hold: u64) -> Result[bool, DbError] {
+    let outcome = check_reserve(used(in wal), wal.reserved, need, hold, wal.max_bytes);
+    if outcome == RESERVE_OK {
+        wal.reserved = wal.reserved +% hold;
+        return Result::Ok(true);
+    }
+    if outcome == RESERVE_OVERFLOW {
+        return Result::Err(db_error(DbErrorKind::DbOverflow, in "log size"));
+    }
+    Result::Err(db_error(
+        DbErrorKind::DbLogFull,
+        in "write-ahead log limit reached; commit or abort and checkpoint",
+    ))
+}
+
+pub fn release(inout wal: Wal, bytes: u64) {
+    wal.reserved = wal_release(wal.reserved, bytes);
+}
+
+// Buffers one record and returns its LSN. Space is checked by callers.
+pub fn append(inout wal: Wal, in record: LogRecord) -> Result[u64, DbError] {
+    let payload = encode(in record);
+    let lsn = wal.next_lsn;
+    let mut header = zeroed(FRAME_HEADER);
+    let outcome = prepare_append(wal.seq, lsn, in payload.as_slice(), inout header.as_slice_mut());
+    if outcome == APPEND_OK {
+        wal.buffer.extend(in header.as_slice());
+        wal.buffer.extend(in payload.as_slice());
+        wal.next_lsn = lsn +% 1;
+        return Result::Ok(lsn);
+    }
+    if outcome == APPEND_LIMIT {
+        return Result::Err(db_error(DbErrorKind::DbLimit, in "log record too large"));
+    }
+    Result::Err(db_error(DbErrorKind::DbOverflow, in "LSN exhausted"))
+}
+
+// Writes and syncs everything buffered.
+pub fn flush(inout dev: Device, inout wal: Wal) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    if wal.buffer.is_empty() {
+        return Result::Ok(true);
+    }
+    device_write(inout dev, FileId::Wal, wal.end_offset, in wal.buffer.as_slice())?;
+    device_sync(inout dev, FileId::Wal)?;
+    wal.end_offset = wal.end_offset +% wal.buffer.len();
+    wal.buffer = ChunkSeq::new[u8]();
+    wal.durable_lsn = wal.next_lsn -% 1;
+    Result::Ok(true)
+}
+
+// The WAL rule: a page with `page_lsn` may be written only after this.
+pub fn flush_to(
+    inout dev: Device,
+    inout wal: Wal,
+    lsn: u64
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    if lsn > wal.durable_lsn {
+        flush(inout dev, inout wal)?;
+    }
+    Result::Ok(true)
+}
+
+// Starts a new empty generation at `next_lsn`. Callers must have made every
+// page durable first. Crash-safe: until the new header is durable the old
+// one wins; afterwards old frames fail the generation check.
+pub fn truncate(inout dev: Device, inout wal: Wal) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    flush(inout dev, inout wal)?;
+    let seq = wal.seq +% 1;
+    if seq == 0 {
+        return Result::Err(db_error(DbErrorKind::DbOverflow, in "log generation"));
+    }
+    // Generation 1 lives in slot 0, 2 in slot 1, 3 in slot 0, ...
+    let slot = (((seq % HEADER_SLOTS) +% 1) % HEADER_SLOTS) *% HEADER_SLOT;
+    let header = header_bytes(seq, wal.next_lsn);
+    device_write(inout dev, FileId::Wal, slot, in header.as_slice())?;
+    device_sync(inout dev, FileId::Wal)?;
+    device_set_len(inout dev, FileId::Wal, HEADER_BYTES)?;
+    device_sync(inout dev, FileId::Wal)?;
+    wal.seq = seq;
+    wal.base_lsn = wal.next_lsn;
+    wal.end_offset = HEADER_BYTES;
+    wal.durable_lsn = wal.next_lsn -% 1;
+    Result::Ok(true)
+}

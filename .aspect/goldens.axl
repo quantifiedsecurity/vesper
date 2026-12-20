@@ -34,6 +34,10 @@ _REPOSITORY_VARIABLE = "VESPER_REPO"
 _TOOL_REPLAY_PREFIX = "tests/cli/tools-"
 _CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
 _CRYPTO_VARIABLE = "VESPER_CRYPTO_SYS_DIR"
+# Replay executables whose own build links the crypto library (`vesper build --link-search`): the
+# aegis verifier replays call `@vesper/crypto`.
+_CRYPTO_LINKED_PREFIX = "tests/executable/aegis-"
+_LINK_SEARCH_FLAG = "--link-search"
 # Replay packages that drive the compiler as a process. They need the host's
 # environment, files and processes, which `vesper test` does not give a unit
 # test, so each is built into an executable whose exit status is the verdict.
@@ -115,6 +119,15 @@ def _spawn_test(ctx: TaskContext, vesper: str, root: str, package: str, json_rep
     argv = ["test", package, "--fuel", _TEST_FUEL] + (["--filter", only] if only else []) + (["--json"] if json_report else [])
     return command(ctx, vesper, argv, root, {_COMPILER_VARIABLE: vesper}).stdout("piped").stderr("piped").spawn()
 
+def _links_crypto(package: str) -> bool:
+    return package.startswith(_CRYPTO_LINKED_PREFIX)
+
+def _build_argv(package: str, output: str, crypto_dir: str) -> list[str]:
+    argv = ["build", package, "-o", output]
+    if crypto_dir and _links_crypto(package):
+        argv += [_LINK_SEARCH_FLAG, crypto_dir]
+    return argv
+
 def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str) -> dict:
     environment = {_COMPILER_VARIABLE: vesper, _REPOSITORY_VARIABLE: root}
     if package.startswith(_TOOL_REPLAY_PREFIX) and crypto_dir:
@@ -193,7 +206,7 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
             ctx,
             list(zip(exe_jobs, exe_stages)),
             workers,
-            lambda _idx, pair, _log: command(ctx, vesper, ["build", pair[0][0], "-o", pair[1][1]], root, {}).stdout("piped").stderr("piped").spawn(),
+            lambda _idx, pair, _log: command(ctx, vesper, _build_argv(pair[0][0], pair[1][1], crypto_dir), root, {}).stdout("piped").stderr("piped").spawn(),
         )
     run_exes = []
     for idx, ((package, mutant), (stage, exe_path)) in enumerate(zip(exe_jobs, exe_stages)):
@@ -260,7 +273,7 @@ def _test_goldens(ctx: TaskContext) -> int:
 
     exe_packages = [p for p in packages if _is_executable(p)]
     unit_packages = [p for p in packages if not _is_executable(p)]
-    crypto_dir = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0] if any([p.startswith(_TOOL_REPLAY_PREFIX) for p in exe_packages]) else ""
+    crypto_dir = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0] if any([p.startswith(_TOOL_REPLAY_PREFIX) or _links_crypto(p) for p in exe_packages]) else ""
     passed = {}
 
     exe_stages = []
@@ -271,7 +284,7 @@ def _test_goldens(ctx: TaskContext) -> int:
         ctx,
         list(zip(exe_packages, exe_stages)),
         workers,
-        lambda _idx, pair, _log: command(ctx, vesper, ["build", pair[0], "-o", pair[1][1]], root, {}).stdout("piped").stderr("piped").spawn(),
+        lambda _idx, pair, _log: command(ctx, vesper, _build_argv(pair[0], pair[1][1], crypto_dir), root, {}).stdout("piped").stderr("piped").spawn(),
     )
     runnable_exe = []
     for idx, (package, (_, exe_path)) in enumerate(zip(exe_packages, exe_stages)):

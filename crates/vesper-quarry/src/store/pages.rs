@@ -1146,7 +1146,7 @@ fn read_entry(b: &[u8], lay: &LeafLayout, slot: usize) -> StoreResult<Entry> {
     Ok(Entry { key, tomb, values })
 }
 /// Status messages of the Vesper leaf check (`leaf_check`,
-/// vesper/src/leaf.ves), by status code.
+/// packages/vesper-quarry-tree/src/leaf.ves), by status code.
 const LEAF_CHECK: [&str; 13] = [
     "leaf heap offset",
     "leaf right sibling",
@@ -4408,3 +4408,6 @@ mod internal_differential {
         );
     }
 }
+
+#[cfg(test)]
+mod vesper_catalog_differential;

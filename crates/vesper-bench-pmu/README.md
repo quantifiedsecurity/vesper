@@ -56,6 +56,13 @@ against the Rust test oracles. On a host that permits hardware events,
 compares both decoders on identical kernel reads over 64 windows. This
 test fails if the hardware counters cannot be opened or fully scheduled.
 
+Vesper builds the Linux `perf_event_attr` records for fixed groups,
+extended events and RDPMC. Rust packs the exported fields into the
+kernel's v0 layout and opens the file descriptors. Run
+`aspect ci flip-gate -- bench-pmu-attributes` to check the packed records
+against independent Rust constructors. The benchmark times setup of the
+records alone and excludes system calls and sampling.
+
 `PerfGroup::open()` creates one current-thread cycles/instructions perf-event
 group, then the safe `WindowObserver` implementation enables/disables it around
 each actual ABBA window. No external command, privilege adjustment or clock

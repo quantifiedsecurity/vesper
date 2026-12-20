@@ -1,0 +1,618 @@
+// `Db::open` of crates/vesper-quarry/src/durable.rs: creating or recovering a
+// store (redo, then undo of the losers with compensation records, then a
+// checkpoint).
+use self::core::{
+    Db,
+    REC_CLR,
+    RecSpec,
+    ensure_resident,
+    fix_exclusive_page,
+    io_len,
+    io_set_len,
+    io_sync,
+    io_write,
+    log_and_apply,
+    pin_info,
+    read_disk,
+    release_dirty,
+    abort_pin,
+};
+use self::errors::{number_error, pool_display, pool_error};
+use self::ops::checkpoint_inner;
+use self::seq::{contains, map_set, remove_at, set_insert};
+use self::types::{
+    DbLimits,
+    PAGE_SIZE,
+    POOL_PINS,
+    RecoveryReport,
+    TOMBSTONE,
+    empty_report,
+};
+use @vesper/quarry::limits::db_limits_validate;
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    SimStats,
+    device_of_sim,
+    sim_crash_after,
+    sim_crashed,
+    sim_new,
+    sim_pending,
+    sim_stats,
+};
+use @vesper/quarry-pool::{
+    BufferPool,
+    PageError,
+    PoolError,
+    PoolFailure,
+    decode_page,
+    info,
+    insert as pool_insert,
+    new_pool,
+    page_header,
+    update as pool_update,
+};
+use @vesper/quarry-wal::{
+    DbError,
+    DbErrorKind,
+    FIRST_LSN,
+    HEADER_BYTES,
+    LogRecord,
+    RecordKind,
+    Scan,
+    Wal,
+    append,
+    create,
+    db_error,
+    end,
+    record_page,
+    record_txn,
+    resume,
+    scan,
+    unopened,
+};
+
+// The result of `db_open`. The device stays with `db` when the open failed,
+// so the caller can take it back with `db_into_device`.
+pub affine struct Opening {
+    pub db: Db,
+    pub ok: bool,
+    pub error: DbError,
+    pub report: RecoveryReport,
+}
+
+fn fresh_pool(owner: u64) -> BufferPool {
+    match new_pool(2, POOL_PINS, owner) {
+        Result::Ok(pool) => pool,
+        Result::Err(_) => fresh_pool(owner),
+    }
+}
+
+fn make_db(sink dev: Device, id: u64, limits: DbLimits, sink pool: BufferPool) -> Db {
+    Db {
+        id,
+        dev,
+        wal: unopened(),
+        pool,
+        lru: ChunkSeq::new[u64](),
+        touched: ChunkSeq::new[u64](),
+        unwritten: ChunkSeq::new[u64](),
+        page_count: 0,
+        t_active: ChunkSeq::new[u64](),
+        t_id: ChunkSeq::new[u64](),
+        t_last: ChunkSeq::new[u64](),
+        t_reserved: ChunkSeq::new[u64](),
+        t_has_insert: ChunkSeq::new[u64](),
+        t_insert_page: ChunkSeq::new[u64](),
+        t_undo: ChunkSeq::new[ChunkSeq[u64]](),
+        t_undo_bytes: ChunkSeq::new[ChunkSeq[u8]](),
+        s_txn: ChunkSeq::new[u64](),
+        s_page: ChunkSeq::new[u64](),
+        s_value: ChunkSeq::new[u64](),
+        lock_pages: ChunkSeq::new[u64](),
+        lock_owners: ChunkSeq::new[u64](),
+        next_txn: 1,
+        limits,
+        leaks: 0,
+        poisoned: false,
+        evictions: 0,
+        page_writes: 0,
+    }
+}
+
+// A store with no device of its own, for callers that hold a place for one.
+pub fn db_unopened() -> Db {
+    make_db(
+        sink device_of_sim(sink sim_new()),
+        0,
+        DbLimits { pool_frames: 2, max_pages: 1, max_wal_bytes: 0, max_active_txns: 1 },
+        sink fresh_pool(0),
+    )
+}
+
+// Opens (creating if empty) and recovers a store, then checkpoints.
+//
+// Recovery: read the log from its active header up to the first invalid
+// frame and durably cut the tail; redo every change whose LSN is newer than
+// its page (restoring logged page images over missing, torn or older pages
+// first); roll back every transaction without a Commit or End record,
+// writing compensation records; then write back all pages, sync, and
+// truncate the log. Recovery is itself crash-safe: a crash at any point
+// leaves a state the next open recovers the same way. `store_id` names the
+// store for its transaction handles.
+pub fn db_open(sink dev: Device, limits: DbLimits, store_id: u64) -> Opening eff [Ffi[QuarryOs]] {
+    let valid = db_limits_validate(
+        limits.pool_frames,
+        limits.max_pages,
+        limits.max_wal_bytes,
+        limits.max_active_txns,
+    );
+    let mut frames = 2;
+    if valid {
+        frames = limits.pool_frames;
+    }
+    let pool = match new_pool(frames, POOL_PINS, store_id) {
+        Result::Ok(pool) => pool,
+        Result::Err(_) => fresh_pool(store_id),
+    };
+    let mut db = make_db(sink dev, store_id, limits, sink pool);
+    let mut report = empty_report();
+    if !valid {
+        return Opening {
+            db,
+            ok: false,
+            error: db_error(DbErrorKind::DbLimit, in "limits out of range"),
+            report,
+        };
+    }
+    match open_inner(inout db, inout report) {
+        Result::Ok(_) =>
+            Opening { db, ok: true, error: db_error(DbErrorKind::DbState, in ""), report },
+        Result::Err(error) => Opening { db, ok: false, error, report },
+    }
+}
+
+fn open_inner(
+    inout db: Db,
+    inout report: RecoveryReport
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    let data_len = io_len(in db, FileId::Data)?;
+    let found = scan(in db.dev, db.limits.max_wal_bytes)?;
+    match found {
+        Option::Some(scanned) => open_found(inout db, sink scanned, data_len, inout report),
+        Option::None => {
+            // Initialization writes only the two header slots, so a longer
+            // log without a valid header held frames: never overwrite it.
+            let mut refuse = data_len != 0;
+            if !refuse {
+                refuse = io_len(in db, FileId::Wal)? > HEADER_BYTES;
+            }
+            if refuse {
+                return Result::Err(db_error(
+                    DbErrorKind::DbCorrupt,
+                    in "existing store without a valid log header",
+                ));
+            }
+            let wal = create(inout db.dev, db.limits.max_wal_bytes)?;
+            db.wal = wal;
+            report.created = true;
+            report.base_lsn = FIRST_LSN;
+            Result::Ok(true)
+        },
+    }
+}
+
+fn take_records(sink scanned: Scan) -> ChunkSeq[LogRecord] {
+    let Scan {
+        seq: _,
+        base_lsn: _,
+        records,
+        valid_end: _,
+        file_len: _,
+        has_tail: _,
+        tail: _
+    } = scanned;
+    records
+}
+
+fn open_found(
+    inout db: Db,
+    sink scanned: Scan,
+    data_len: u64,
+    inout report: RecoveryReport
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    if scanned.valid_end < scanned.file_len {
+        io_set_len(inout db, FileId::Wal, scanned.valid_end)?;
+        io_sync(inout db, FileId::Wal)?;
+    }
+    let base = scanned.base_lsn;
+    report.base_lsn = base;
+    report.records = scanned.records.len();
+    report.has_tail = scanned.has_tail;
+    report.tail = scanned.tail;
+    let wal = resume(in scanned, db.limits.max_wal_bytes);
+    let records = take_records(sink scanned);
+    let mut has_page = false;
+    let mut highest: u64 = 0;
+    let mut i: u64 = 0;
+    while i < records.len() {
+        match records.try_get(i) {
+            Option::Some(r) => match record_page(in r) {
+                Option::Some(p) => {
+                    if !has_page || p > highest {
+                        highest = p;
+                    }
+                    has_page = true;
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+        i = i +% 1;
+    }
+    let mut logged_pages: u64 = 0;
+    if has_page {
+        logged_pages = highest +% 1;
+    }
+    let mut page_count = (data_len +% (PAGE_SIZE -% 1)) / PAGE_SIZE;
+    if logged_pages > page_count {
+        page_count = logged_pages;
+    }
+    if page_count > db.limits.max_pages {
+        return Result::Err(db_error(DbErrorKind::DbLimit, in "store exceeds page limit"));
+    }
+    db.wal = wal;
+    db.page_count = page_count;
+    recover(inout db, in records, base, inout report)
+}
+
+// ---- recovery -------------------------------------------------------------------
+
+const KIND_PAGE_IMAGE: u64 = 0;
+const KIND_INSERT: u64 = 1;
+const KIND_UPDATE: u64 = 2;
+const KIND_COMPENSATION: u64 = 3;
+const KIND_COMMIT: u64 = 4;
+const KIND_END: u64 = 5;
+
+fn kind_code(in r: LogRecord) -> u64 {
+    match r.kind {
+        RecordKind::PageImage => KIND_PAGE_IMAGE,
+        RecordKind::Insert => KIND_INSERT,
+        RecordKind::Update => KIND_UPDATE,
+        RecordKind::Compensation => KIND_COMPENSATION,
+        RecordKind::Commit => KIND_COMMIT,
+        RecordKind::End => KIND_END,
+    }
+}
+
+fn page_failure(page: PageError) -> PoolFailure {
+    PoolFailure { kind: PoolError::PoolPage, page }
+}
+
+// Analysis and redo in one forward pass (repeating history), then undo of
+// the losers, newest change first across all of them, then a checkpoint.
+fn recover(
+    inout db: Db,
+    in records: ChunkSeq[LogRecord],
+    base: u64,
+    inout report: RecoveryReport
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    let mut last_txn = ChunkSeq::new[u64]();
+    let mut last_lsn = ChunkSeq::new[u64]();
+    let mut finished = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    while i < records.len() {
+        let lsn = base +% i;
+        match records.try_get(i) {
+            Option::Some(r) => {
+                match record_txn(in r) {
+                    Option::Some(txn) => {
+                        map_set(inout last_txn, inout last_lsn, txn, lsn);
+                        let following = txn +% 1;
+                        if following > db.next_txn {
+                            db.next_txn = following;
+                        }
+                    },
+                    Option::None => {},
+                }
+                let code = kind_code(in r);
+                if code == KIND_PAGE_IMAGE {
+                    restore_image(inout db, in r, inout report)?;
+                }
+                if code == KIND_INSERT || code == KIND_UPDATE || code == KIND_COMPENSATION {
+                    redo_record(inout db, in r, lsn, inout report)?;
+                }
+                if code == KIND_COMMIT {
+                    set_insert(inout finished, r.txn);
+                    report.committed.push(r.txn);
+                }
+                if code == KIND_END {
+                    set_insert(inout finished, r.txn);
+                }
+            },
+            Option::None => {},
+        }
+        i = i +% 1;
+    }
+    // Undo losers, newest change first across all of them.
+    let mut next_txn = ChunkSeq::new[u64]();
+    let mut next_undo = ChunkSeq::new[u64]();
+    let mut next_last = ChunkSeq::new[u64]();
+    let mut k: u64 = 0;
+    while k < last_txn.len() {
+        let txn = last_txn.try_get(k).unwrap_or(0);
+        let lsn = last_lsn.try_get(k).unwrap_or(0);
+        if !contains(in finished, txn) {
+            report.rolled_back.push(txn);
+            let mut next = lsn;
+            match records.try_get(lsn -% base) {
+                Option::Some(r) => {
+                    if kind_code(in r) == KIND_COMPENSATION {
+                        next = r.undo_next;
+                    }
+                },
+                Option::None => {},
+            }
+            next_txn.push(txn);
+            next_undo.push(next);
+            next_last.push(lsn);
+        }
+        k = k +% 1;
+    }
+    while next_txn.len() > 0 {
+        // `max_by_key` keeps the last of equal keys.
+        let mut best: u64 = 0;
+        let mut j: u64 = 1;
+        while j < next_txn.len() {
+            if next_undo.try_get(j).unwrap_or(0) >= next_undo.try_get(best).unwrap_or(0) {
+                best = j;
+            }
+            j = j +% 1;
+        }
+        let txn = next_txn.try_get(best).unwrap_or(0);
+        let next = next_undo.try_get(best).unwrap_or(0);
+        let prev = next_last.try_get(best).unwrap_or(0);
+        if next == 0 {
+            append(inout db.wal, in end(txn, prev))?;
+            remove_at(inout next_txn, best);
+            remove_at(inout next_undo, best);
+            remove_at(inout next_last, best);
+        } else {
+            if next < base || (next -% base) >= records.len() {
+                return Result::Err(db_error(
+                    DbErrorKind::DbCorrupt,
+                    in "undo chain leaves the log"
+                ));
+            }
+            let at = next -% base;
+            let mut plan = foreign_plan();
+            match records.try_get(at) {
+                Option::Some(r) => plan = plan_undo(in r, txn),
+                Option::None => {},
+            }
+            if plan.code == PLAN_FOREIGN {
+                return Result::Err(db_error(
+                    DbErrorKind::DbCorrupt,
+                    in "undo chain names a foreign record",
+                ));
+            }
+            if plan.code == PLAN_COMPENSATION {
+                next_undo.try_set(best, plan.undo_next);
+                next_last.try_set(best, prev);
+            } else {
+                let spec = RecSpec {
+                    kind: REC_CLR,
+                    txn,
+                    prev,
+                    page: plan.page,
+                    undo_next: plan.undo_next
+                };
+                let applied = log_and_apply(
+                    inout db,
+                    plan.page,
+                    false,
+                    plan.slot,
+                    in plan.image.as_slice(),
+                    in spec,
+                )?;
+                report.compensations = report.compensations +% 1;
+                next_undo.try_set(best, plan.undo_next);
+                next_last.try_set(best, applied.lsn);
+            }
+        }
+    }
+    checkpoint_inner(inout db)
+}
+
+const PLAN_CHANGE: u64 = 0;
+const PLAN_COMPENSATION: u64 = 1;
+const PLAN_FOREIGN: u64 = 2;
+
+affine struct UndoPlan {
+    code: u64,
+    page: u64,
+    slot: u64,
+    undo_next: u64,
+    image: ChunkSeq[u8],
+}
+
+// What undoing `r` for `txn` does: restore an image, skip to the next record
+// of the chain (a compensation), or fail (the record is another's).
+fn foreign_plan() -> UndoPlan {
+    UndoPlan { code: PLAN_FOREIGN, page: 0, slot: 0, undo_next: 0, image: ChunkSeq::new[u8]() }
+}
+
+fn plan_undo(in r: LogRecord, txn: u64) -> UndoPlan {
+    let mut plan = foreign_plan();
+    if r.txn != txn {
+        return plan;
+    }
+    match r.kind {
+        RecordKind::Insert => {
+            plan.code = PLAN_CHANGE;
+            plan.page = r.page;
+            plan.slot = r.slot;
+            plan.undo_next = r.prev;
+            plan.image.push(TOMBSTONE);
+        },
+        RecordKind::Update => {
+            plan.code = PLAN_CHANGE;
+            plan.page = r.page;
+            plan.slot = r.slot;
+            plan.undo_next = r.prev;
+            plan.image.extend(in r.first.as_slice());
+        },
+        RecordKind::Compensation => {
+            plan.code = PLAN_COMPENSATION;
+            plan.undo_next = r.undo_next;
+        },
+        _ => {},
+    }
+    plan
+}
+
+// A logged page image: restored over a missing, torn or older page.
+fn restore_image(
+    inout db: Db,
+    in r: LogRecord,
+    inout report: RecoveryReport
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    let page = r.page;
+    match pin_info(in db, page) {
+        Option::Some(_) => {
+            return Result::Err(db_error(
+                DbErrorKind::DbCorrupt,
+                in "page image logged after changes to the page",
+            ));
+        },
+        Option::None => {},
+    }
+    set_insert(inout db.touched, page);
+    let image = match decode_page(in r.first.as_slice()) {
+        Result::Ok(p) => p,
+        Result::Err(_) => {
+            return Result::Err(db_error(DbErrorKind::DbCorrupt, in "logged page image"));
+        },
+    };
+    let image_lsn = page_header(in image).page_lsn;
+    let mut write = true;
+    match read_disk(in db, page) {
+        Result::Ok(disk) => {
+            if page_header(in disk).page_lsn >= image_lsn {
+                write = false;
+            }
+        },
+        Result::Err(_) => {},
+    }
+    if write {
+        io_write(inout db, FileId::Data, page *% PAGE_SIZE, in r.first.as_slice())?;
+        report.images_restored = report.images_restored +% 1;
+    }
+    Result::Ok(true)
+}
+
+// Reapplies an insert, update or compensation when the page is older than
+// the record.
+fn redo_record(
+    inout db: Db,
+    in r: LogRecord,
+    lsn: u64,
+    inout report: RecoveryReport
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    let page = r.page;
+    ensure_resident(inout db, page)?;
+    let frame = match info(in db.pool, page) {
+        Result::Ok(f) => f,
+        Result::Err(f) => return Result::Err(pool_error(f)),
+    };
+    if lsn <= frame.page_lsn {
+        report.skipped = report.skipped +% 1;
+        return Result::Ok(true);
+    }
+    let mut pin = fix_exclusive_page(inout db, page)?;
+    let applied = match r.kind {
+        RecordKind::Insert => match pool_insert(in db.pool, inout pin, in r.first.as_slice()) {
+            Result::Ok(slot) => {
+                if slot == r.slot {
+                    Result::Ok(true)
+                } else {
+                    Result::Err(page_failure(PageError::PageSlotLayout))
+                }
+            },
+            Result::Err(f) => Result::Err(f),
+        },
+        RecordKind::Update => pool_update(in db.pool, inout pin, r.slot, in r.second.as_slice()),
+        _ => pool_update(in db.pool, inout pin, r.slot, in r.first.as_slice()),
+    };
+    match applied {
+        Result::Ok(_) => {},
+        Result::Err(failure) => {
+            abort_pin(inout db, sink pin)?;
+            let mut error = number_error(
+                DbErrorKind::DbCorrupt,
+                in "redo of LSN ",
+                lsn,
+                in " does not apply: ",
+            );
+            error.message.extend(in pool_display(failure).as_slice());
+            return Result::Err(error);
+        },
+    }
+    release_dirty(inout db, sink pin, lsn)?;
+    report.redone = report.redone +% 1;
+    Result::Ok(true)
+}
+
+// ---- the device ------------------------------------------------------------------
+
+// Returns the device without writing anything (a crash, for tests).
+pub fn db_into_device(sink db: Db) -> Device {
+    let Db {
+        id: _,
+        dev,
+        wal: _,
+        pool: _,
+        lru: _,
+        touched: _,
+        unwritten: _,
+        page_count: _,
+        t_active: _,
+        t_id: _,
+        t_last: _,
+        t_reserved: _,
+        t_has_insert: _,
+        t_insert_page: _,
+        t_undo: _,
+        t_undo_bytes: _,
+        s_txn: _,
+        s_page: _,
+        s_value: _,
+        lock_pages: _,
+        lock_owners: _,
+        next_txn: _,
+        limits: _,
+        leaks: _,
+        poisoned: _,
+        evictions: _,
+        page_writes: _,
+    } = db;
+    dev
+}
+
+// The simulated device's counters, crash flag and pending operations.
+pub fn db_sim_stats(in db: Db) -> SimStats {
+    sim_stats(in db.dev.sim)
+}
+
+pub fn db_sim_crashed(in db: Db) -> bool {
+    sim_crashed(in db.dev.sim)
+}
+
+pub fn db_sim_pending(in db: Db, file: FileId) -> u64 {
+    sim_pending(in db.dev.sim, file)
+}
+
+pub fn db_sim_crash_after(inout db: Db, ops: u64) {
+    sim_crash_after(inout db.dev.sim, ops);
+}

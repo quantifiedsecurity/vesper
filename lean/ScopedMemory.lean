@@ -190,6 +190,46 @@ theorem byte_covered {base stride : BitVec w} {lo hi : Nat} {op : Op}
   simp only [Allows, slice, atByte]
   exact ⟨by omega, by omega, fun _ => trivial⟩
 
+/-- Each offset is the lower endpoint of an enclosing slice, innermost
+first. The translated endpoints are machine words, but the sums and the
+allocation bound are computed over naturals before any truncation. -/
+def SliceByte (base stride : BitVec w) (parents : List UInt64) (a b : UInt64) (op : Op) : Prop :=
+  ∃ lo hi : UInt64,
+    lo.toNat = a.toNat + (parents.map UInt64.toNat).sum ∧
+    hi.toNat = b.toNat + (parents.map UInt64.toNat).sum ∧
+    base.toNat + hi.toNat * stride.toNat ≤ 2 ^ w ∧
+    InSlice base stride lo.toNat hi.toNat op
+
+theorem SliceByte.apart {base stride : BitVec w} {xs ys : List UInt64}
+    {a b c d : UInt64} {x y : Op}
+    (left : SliceByte base stride xs a b x) (right : SliceByte base stride ys c d y)
+    (disjoint : ∀ lo hi first last index : UInt64,
+      lo.toNat = a.toNat + (xs.map UInt64.toNat).sum →
+      hi.toNat = b.toNat + (xs.map UInt64.toNat).sum →
+      first.toNat = c.toNat + (ys.map UInt64.toNat).sum →
+      last.toNat = d.toNat + (ys.map UInt64.toNat).sum →
+      lo ≤ index ∧ index < hi → ¬ (first ≤ index ∧ index < last)) :
+    x.address ≠ y.address := by
+  obtain ⟨lo, hi, sl, sh, fit, access⟩ := left
+  obtain ⟨first, last, tl, th, room, other⟩ := right
+  obtain ⟨lx, hx, _⟩ := byte_covered fit access
+  obtain ⟨ly, hy, _⟩ := byte_covered room other
+  simp only [slice] at lx hx ly hy
+  intro eq
+  have lower (i j : UInt64) (p : base.toNat + i.toNat * stride.toNat ≤ x.address)
+      (q : x.address < base.toNat + j.toNat * stride.toNat) : i < j := by
+    apply UInt64.lt_iff_toNat_lt.mpr
+    apply Nat.lt_of_not_le
+    intro bad
+    have le := Nat.mul_le_mul_right stride.toNat bad
+    omega
+  rw [← eq] at ly hy
+  rcases UInt64.le_total lo first with h | h
+  · exact disjoint lo hi first last first sl sh tl th ⟨h, lower _ _ ly hx⟩
+      ⟨UInt64.le_refl _, lower _ _ ly hy⟩
+  · exact disjoint lo hi first last lo sl sh tl th ⟨UInt64.le_refl _, lower _ _ lx hx⟩
+      ⟨h, lower _ _ lx hy⟩
+
 theorem inSlice_offset {base stride : BitVec w} {lo hi : Nat} {op : Op}
     (fits : base.toNat + hi * stride.toNat ≤ 2 ^ w)
     (access : InSlice base stride lo hi op) :

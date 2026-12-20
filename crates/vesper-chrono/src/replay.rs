@@ -9,6 +9,9 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod ancestry;
+#[cfg(all(test, vesper_port))]
+mod differential;
 #[cfg(vesper_port)]
 pub mod vesper;
 
@@ -18,9 +21,11 @@ use crate::lineage::{
 };
 use crate::ring::FlightEvent;
 use crate::timeline::{ChronoError, ChronoTimelineIndex, InOutWriteEvent, SnapshotEpoch};
+#[cfg(test)]
+use crate::wire::ObligationHopWire;
 use crate::wire::{
     ChronoLayouts, EFFECT_INOUT_WRITE, EFFECT_OBLIGATION, InoutWriteRecord, OBLIGATION_HOP_BYTES,
-    ObligationHopWire, ObligationRecord, TraceCursor,
+    ObligationRecord, TraceCursor,
 };
 
 static LEAKED_SESSIONS: AtomicU64 = AtomicU64::new(0);
@@ -104,9 +109,11 @@ pub trait Replayer {
 
 #[must_use = "a ReplaySession must be closed with close()"]
 pub struct ReplaySession {
+    planner: vesper::borrowed::Planner,
     bundle: Bundle,
     timeline: ChronoTimelineIndex,
     lineage: ObligationLineage,
+    ancestry: ancestry::Index,
     cursor: TraceCursor,
     closed: bool,
 }
@@ -147,6 +154,7 @@ impl ReplaySession {
                 arena_cow_offset: offset as u64,
             })?;
         }
+        let mut planner = vesper::borrowed::Planner::new(&bundle);
         for record in &bundle.records {
             match record.effect_id {
                 EFFECT_INOUT_WRITE => {
@@ -158,6 +166,7 @@ impl ReplaySession {
                         place_hash: write.place_hash,
                         span_id: write.source_span_id,
                     })?;
+                    planner.index_write(write.place_hash, record.lamport_seq);
                 }
                 EFFECT_OBLIGATION => {
                     let decoded = ObligationRecord::decode(&layouts, &record.payload)
@@ -177,8 +186,10 @@ impl ReplaySession {
             }
         }
         let mut session = Self {
+            planner,
             bundle,
             timeline,
+            ancestry: ancestry::Index::new(&lineage),
             lineage,
             cursor: TraceCursor {
                 epoch_id: 0,
@@ -191,6 +202,11 @@ impl ReplaySession {
     }
 
     fn cursor_at(&self, lamport_seq: u64) -> TraceCursor {
+        self.planner.cursor_at(lamport_seq)
+    }
+
+    #[cfg(test)]
+    fn cursor_at_reference(&self, lamport_seq: u64) -> TraceCursor {
         TraceCursor {
             epoch_id: self
                 .timeline
@@ -215,16 +231,31 @@ impl ReplaySession {
 
     /// Move the cursor to a retained record (or to `next_seq`, the end).
     pub fn seek(&mut self, lamport_seq: u64) -> Result<TraceCursor, ReplayError> {
+        self.cursor = self.planner.seek(&self.bundle, lamport_seq)?;
+        Ok(self.cursor)
+    }
+
+    #[cfg(test)]
+    fn seek_reference(&mut self, lamport_seq: u64) -> Result<TraceCursor, ReplayError> {
         if lamport_seq < self.bundle.first_seq || lamport_seq > self.bundle.next_seq {
             return Err(ReplayError::SeqOutOfRange { lamport_seq });
         }
-        self.cursor = self.cursor_at(lamport_seq);
+        self.cursor = self.cursor_at_reference(lamport_seq);
         Ok(self.cursor)
     }
 
     /// `ChronoReplay::reverse_watch_inout`: move the cursor back to the last
     /// write to `place_hash` strictly before it. O(log N) in that place's writes.
     pub fn reverse_watch_inout(&mut self, place_hash: u64) -> Result<TraceCursor, ReplayError> {
+        self.cursor = self
+            .planner
+            .reverse(place_hash, self.cursor.lamport_seq)
+            .0?;
+        Ok(self.cursor)
+    }
+
+    #[cfg(test)]
+    fn reverse_watch_reference(&mut self, place_hash: u64) -> Result<TraceCursor, ReplayError> {
         let before_seq = self.cursor.lamport_seq;
         let (_, write) = self
             .timeline
@@ -233,7 +264,7 @@ impl ReplaySession {
                 place_hash,
                 before_seq,
             })?;
-        self.cursor = self.cursor_at(write.lamport_seq);
+        self.cursor = self.cursor_at_reference(write.lamport_seq);
         Ok(self.cursor)
     }
 
@@ -242,18 +273,27 @@ impl ReplaySession {
         &self,
         obligation_id: ObligationId,
     ) -> Result<&[ObligationHop], ReplayError> {
-        Ok(self.lineage.chain(obligation_id)?)
+        self.ancestry.chain(&self.lineage, obligation_id)
     }
 
     /// Full provenance including ancestors.
     pub fn provenance(&self, obligation_id: ObligationId) -> Result<Provenance, ReplayError> {
-        Ok(self.lineage.provenance(obligation_id)?)
+        self.ancestry.provenance(&self.lineage, obligation_id)
     }
 
     /// The lineage in the design's `ObligationHop` wire form, written into a
     /// caller-provided scratch buffer (the `RegionSlice` of §31.2). Returns the
     /// number of hops written; a short buffer is an error, not a truncation.
     pub fn query_linear_lineage_into(
+        &self,
+        obligation_id: ObligationId,
+        scratch: &mut [u8],
+    ) -> Result<usize, ReplayError> {
+        ancestry::encode(self.query_linear_lineage(obligation_id)?, scratch)
+    }
+
+    #[cfg(test)]
+    fn encode_reference(
         &self,
         obligation_id: ObligationId,
         scratch: &mut [u8],
@@ -296,6 +336,17 @@ impl ReplaySession {
     /// As [`Self::state_at`], optionally ignoring snapshots (full replay from
     /// the initial state; only possible when nothing was evicted).
     pub fn state_at_from<R: Replayer>(
+        &self,
+        replayer: &R,
+        lamport_seq: u64,
+        use_snapshots: bool,
+    ) -> Result<R::State, ReplayError> {
+        self.planner
+            .state_at_from(&self.bundle, replayer, lamport_seq, use_snapshots)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_at_from_reference<R: Replayer>(
         &self,
         replayer: &R,
         lamport_seq: u64,
@@ -372,14 +423,23 @@ impl ReplaySession {
         &mut self,
         replayer: &R,
     ) -> Result<(TraceCursor, R::State), ReplayError> {
+        self.planner
+            .step_back(&self.bundle, replayer, &mut self.cursor)
+    }
+
+    #[cfg(test)]
+    fn step_back_reference<R: Replayer>(
+        &mut self,
+        replayer: &R,
+    ) -> Result<(TraceCursor, R::State), ReplayError> {
         let target = self
             .cursor
             .lamport_seq
             .checked_sub(1)
             .filter(|seq| *seq >= self.bundle.first_seq)
             .ok_or(ReplayError::AtStart)?;
-        let state = self.state_at(replayer, target)?;
-        self.cursor = self.cursor_at(target);
+        let state = self.state_at_from_reference(replayer, target, true)?;
+        self.cursor = self.cursor_at_reference(target);
         Ok((self.cursor, state))
     }
 

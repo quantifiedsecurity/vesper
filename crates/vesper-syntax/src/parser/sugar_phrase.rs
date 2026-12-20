@@ -67,6 +67,7 @@ impl Parser<'_> {
             || (self.at_word(0, "break") && !self.bound_values.contains("break"))
             || self.at_continue()
             || self.at_yield()
+            || self.at_generator_expression()
         {
             return false;
         }

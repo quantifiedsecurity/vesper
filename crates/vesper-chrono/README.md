@@ -13,6 +13,9 @@ effects, answers time-travel queries and tracks the provenance of linear obligat
   reason.
 * `lineage::ObligationLineage`: monotonic obligation ids and full provenance
   chains (mint, sink moves, projections, handoffs, discharge, leak).
+  Vesper validates each transition, classifies chain status, selects live
+  and leaked obligations, and audits terminal ordering. The host keeps
+  the ordered chains and lends hop slices to callers.
 * `redact` and `bundle`: secret and `@pii` scrubbing before `.vchrono`
   serialization, and a keyed-BLAKE3-authenticated bundle format.
 * `replay::ReplaySession`: the linear `ChronoReplay` session: reverse watch,
@@ -47,7 +50,8 @@ instruction decoder, the CoreSight formatter, whole-buffer PT and ETE decoding,
 the PT code-image geometry and parts of the timeline, ring and capture modules. Further Vesper paths
 are opt-in through `*_vesper` functions and `vesper` submodules, described
 below; the Rust versions remain the defaults there. Rust supplies file reads,
-child launch and reaping, and the default discovery and replay paths.
+child launch and reaping, the default discovery paths, and replay callbacks.
+Vesper selects replay windows and cursor positions.
 
 ## Lens reverse watchpoints
 
@@ -285,6 +289,22 @@ and resumption. `restore` uses the Rust checks.
 
 ## Replay from checkpoints
 
+`ReplaySession` accepts a sealed recording or an in-memory `Bundle`.
+Vesper checks seek bounds, selects snapshot epochs and plans step-back.
+For reverse watches the session indexes sequence numbers by place. Vesper
+binary-searches the selected place's writes and the snapshot epochs,
+counting comparisons in both searches. A failed lookup leaves the cursor
+unchanged.
+The host lends event payloads and image bytes to the caller's callbacks
+directly from the original bundle. The session exposes the full timeline
+and obligation ancestry and returns the original bundle on close.
+
+Replay lends the validated mint parents and sorted truncated IDs to Vesper.
+Lineage queries borrow the original hop slices. Provenance lists the oldest
+retained ancestor first and identifies an evicted ancestor when present.
+The wire encoder checks capacity for the entire chain before writing
+batches of up to 64 hops, leaving a short destination untouched.
+
 `replay::vesper::ReplaySession::open_bundle` authenticates the recording,
 builds the timeline and indexes obligation chains in Vesper. Pass the
 sealed bytes, the 32-byte bundle key and `replay::vesper::bundle_limits()`
@@ -303,14 +323,13 @@ event for an effect the caller models.
 The SimPulse differential compares both replay strategies at every cursor
 position, including reverse writes, lineage and step-back. The regression
 suite checks history gaps, redaction, malformed images, callback failure,
-payload boundaries and authentication failures. The default Rust
-`ReplaySession` also supports returning the opened bundle on close
-and querying full ancestry.
+payload boundaries and authentication failures.
 
 `port_differential::abba_checkpoint_replay` restores 32 snapshots and
 replays 64 events of 32 bytes after each snapshot. It includes transfer to
-the Rust callbacks and excludes authentication and index construction. The
-Vesper replay is much slower than Rust on this workload.
+the Rust callbacks and excludes authentication and index construction.
+`port_differential::abba_borrowed_replay` measures the same workload
+with borrowed event and snapshot bytes.
 
 ## Write tracking
 

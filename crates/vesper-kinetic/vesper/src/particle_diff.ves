@@ -1,0 +1,982 @@
+use self::{ColoringError};
+use self::coloring::color_pairs;
+use self::couple::gf64;
+use self::diff::{detect_contacts, tape_backward};
+use self::util::{F64_EXP_MASK, g32, g64};
+
+// @vesper/kinetic::particle_diff: the reverse-mode differentiable particle
+// XPBD of `src/diff.rs`. The forward run records every scalar operation on a
+// tape (flat columns); the backward sweep is `diff::tape_backward`. The
+// scene arrives as flat columns and the answer leaves the same way.
+//
+// `sf` (f64): the header (`SF_*`), the particles (`PARTICLE_WORDS` each:
+// position, velocity, inverse mass), the constraints (`CONSTRAINT_FLOATS`
+// each: rest length, compliance), then, with contacts, one radius and one
+// contact compliance per particle (two columns of n).
+// `su` (u64): the header (`SU_*`), then one `(a, b)` pair per constraint. The
+// header counts the seeds and the contact columns so a wrong length is an
+// error of the scene, not of the call.
+// `seeds` (f64): the position seeds (3 n), then the velocity seeds (3 n).
+// `out` (f64): the final positions (3 n), the final velocities (3 n); with
+// gradients the loss, `d_pos0` (3 n), `d_vel0` (3 n), `d_compliance` (m) and,
+// with contacts, `d_radius` (n) and `d_contact_compliance` (n).
+// `st` (u64): the status code and its two arguments, then the number of
+// contact projections.
+
+const SF_DT: u64 = 0;
+const SF_GRAVITY: u64 = 1;
+const SF_MARGIN: u64 = 4;
+const SF_GROUND: u64 = 5;
+const SF_HEADER: u64 = 6;
+const PARTICLE_WORDS: u64 = 7;
+const PARTICLE_VEL: u64 = 3;
+const PARTICLE_INV_MASS: u64 = 6;
+const CONSTRAINT_FLOATS: u64 = 2;
+
+const SU_SUBSTEPS: u64 = 0;
+const SU_TICKS: u64 = 1;
+const SU_PARTICLES: u64 = 2;
+const SU_CONSTRAINTS: u64 = 3;
+const SU_FLAGS: u64 = 4;
+const SU_SEED_POS: u64 = 5;
+const SU_SEED_VEL: u64 = 6;
+const SU_CONTACT_RADII: u64 = 7;
+const SU_CONTACT_COMPLIANCE: u64 = 8;
+const SU_HEADER: u64 = 9;
+
+const FLAG_CONTACTS: u64 = 1;
+const FLAG_GROUND: u64 = 2;
+const FLAG_WORLD_COLORS: u64 = 4;
+const FLAG_GRADIENTS: u64 = 8;
+
+const ST_CODE: u64 = 0;
+const ST_A: u64 = 1;
+const ST_B: u64 = 2;
+const ST_ACTIVATIONS: u64 = 3;
+
+const ST_OK: u64 = 0;
+const ST_INVALID_SCENE: u64 = 1;
+const ST_DEGENERATE: u64 = 2;
+const ST_TAPE_TOO_LARGE: u64 = 3;
+const ST_SEED_LENGTH: u64 = 4;
+
+// The reasons of an invalid scene, by index (the Rust side holds the texts).
+const WHY_DT: u64 = 0;
+const WHY_SUBSTEPS: u64 = 1;
+const WHY_GRAVITY: u64 = 2;
+const WHY_PARTICLE: u64 = 3;
+const WHY_PAIR: u64 = 4;
+const WHY_CONSTRAINT: u64 = 5;
+const WHY_CONTACT_LENGTH: u64 = 6;
+const WHY_CONTACT_VALUE: u64 = 7;
+const WHY_GROUND: u64 = 8;
+const WHY_SEEDS: u64 = 9;
+const WHY_COLOURS: u64 = 10;
+
+// A constraint of a tick's pass.
+const ITEM_JOINT: u64 = 0;
+const ITEM_PAIR: u64 = 1;
+const ITEM_GROUND: u64 = 2;
+
+// Largest tape (operations), most substeps, the colour table's size, the
+// "no second body" value of the colouring, and the tape's "no parent".
+const MAX_TAPE: u64 = 16777216;
+const MAX_SUBSTEPS: u64 = 64;
+const COLOUR_SLOTS: u64 = 65;
+const SORT_KEY_WORDS: u64 = 2;
+const NO_BODY: u64 = 0xffffffffffffffff;
+const NONE_VAR: u32 = 0xffffffff;
+// The colouring failed.
+const COLOURING_FAILED: u64 = 0xffffffffffffffff;
+// A direction whose squared length is at most this is degenerate.
+const MIN_SQUARED_LENGTH: f64 = 0.000000000000000000000001;
+// The pair constraint of a contact reports this as its constraint index.
+const CONTACT_CONSTRAINT: u64 = 0xffffffffffffffff;
+
+fn gu(in s: Slice[u64], i: u64) -> u64 {
+    g64(in s, i)
+}
+
+fn setu(inout s: Slice[u64], i: u64, v: u64) {
+    s.try_set(i, v);
+}
+
+fn setf(inout s: Slice[f64], i: u64, v: f64) {
+    s.try_set(i, v);
+}
+
+fn put_status(inout st: Slice[u64], code: u64, a: u64, b: u64) {
+    st.try_set(ST_CODE, code);
+    st.try_set(ST_A, a);
+    st.try_set(ST_B, b);
+}
+
+fn finite(x: f64) -> bool {
+    (to_bits_f64(x) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+// ----- the tape --------------------------------------------------------------------
+
+struct Tape {
+    val: ChunkSeq[f64],
+    p0: ChunkSeq[u32],
+    p1: ChunkSeq[u32],
+    d0: ChunkSeq[f64],
+    d1: ChunkSeq[f64],
+    // Set once an operation would not fit.
+    full: bool,
+}
+
+fn tape_new() -> Tape {
+    Tape {
+        val: ChunkSeq::new[f64](),
+        p0: ChunkSeq::new[u32](),
+        p1: ChunkSeq::new[u32](),
+        d0: ChunkSeq::new[f64](),
+        d1: ChunkSeq::new[f64](),
+        full: false,
+    }
+}
+
+fn tv(in t: Tape, x: u64) -> f64 {
+    gf64(in t.val.as_slice(), x)
+}
+
+fn var32(x: u64) -> u32 {
+    if x == NO_BODY {
+        NONE_VAR
+    } else {
+        wrapping_u32(x)
+    }
+}
+
+fn tpush(inout t: Tape, v: f64, a: u64, da: f64, b: u64, db: f64) -> u64 {
+    if t.val.len() >= MAX_TAPE {
+        t.full = true;
+        return 0;
+    }
+    t.val.push(v);
+    t.p0.push(var32(a));
+    t.d0.push(da);
+    t.p1.push(var32(b));
+    t.d1.push(db);
+    t.val.len() -% 1
+}
+
+fn leaf(inout t: Tape, v: f64) -> u64 {
+    tpush(inout t, v, NO_BODY, 0.0, NO_BODY, 0.0)
+}
+
+fn add(inout t: Tape, a: u64, b: u64) -> u64 {
+    let v = tv(in t, a) + tv(in t, b);
+    tpush(inout t, v, a, 1.0, b, 1.0)
+}
+
+fn sub(inout t: Tape, a: u64, b: u64) -> u64 {
+    let v = tv(in t, a) - tv(in t, b);
+    tpush(inout t, v, a, 1.0, b, -1.0)
+}
+
+fn mul(inout t: Tape, a: u64, b: u64) -> u64 {
+    let x = tv(in t, a);
+    let y = tv(in t, b);
+    tpush(inout t, x * y, a, y, b, x)
+}
+
+fn scale(inout t: Tape, a: u64, k: f64) -> u64 {
+    let v = tv(in t, a) * k;
+    tpush(inout t, v, a, k, NO_BODY, 0.0)
+}
+
+fn div(inout t: Tape, a: u64, b: u64) -> u64 {
+    let x = tv(in t, a);
+    let y = tv(in t, b);
+    tpush(inout t, x / y, a, 1.0 / y, b, (-x) / (y * y))
+}
+
+fn tsqrt(inout t: Tape, a: u64) -> u64 {
+    let s = sqrt(tv(in t, a));
+    tpush(inout t, s, a, 0.5 / s, NO_BODY, 0.0)
+}
+
+fn add_const(inout t: Tape, a: u64, k: f64) -> u64 {
+    let v = tv(in t, a) + k;
+    tpush(inout t, v, a, 1.0, NO_BODY, 0.0)
+}
+
+// ----- the scene ---------------------------------------------------------------------
+
+copy struct Scene {
+    dt: f64,
+    gx: f64,
+    gy: f64,
+    gz: f64,
+    margin: f64,
+    ground: f64,
+    substeps: u64,
+    ticks: u64,
+    n: u64,
+    m: u64,
+    contacts: bool,
+    has_ground: bool,
+    world_colors: bool,
+    gradients: bool,
+    pos_floats: u64,
+    constraint_floats: u64,
+    contact_floats: u64,
+    constraint_words: u64,
+}
+
+fn scene_of(in sf: Slice[f64], in su: Slice[u64]) -> Scene {
+    let n = gu(in su, SU_PARTICLES);
+    let m = gu(in su, SU_CONSTRAINTS);
+    let flags = gu(in su, SU_FLAGS);
+    Scene {
+        dt: gf64(in sf, SF_DT),
+        gx: gf64(in sf, SF_GRAVITY),
+        gy: gf64(in sf, SF_GRAVITY +% 1),
+        gz: gf64(in sf, SF_GRAVITY +% 2),
+        margin: gf64(in sf, SF_MARGIN),
+        ground: gf64(in sf, SF_GROUND),
+        substeps: gu(in su, SU_SUBSTEPS),
+        ticks: gu(in su, SU_TICKS),
+        n,
+        m,
+        contacts: (flags & FLAG_CONTACTS) != 0,
+        has_ground: (flags & FLAG_GROUND) != 0,
+        world_colors: (flags & FLAG_WORLD_COLORS) != 0,
+        gradients: (flags & FLAG_GRADIENTS) != 0,
+        pos_floats: SF_HEADER,
+        constraint_floats: SF_HEADER +% n *% PARTICLE_WORDS,
+        contact_floats: SF_HEADER +% n *% PARTICLE_WORDS +% m *% CONSTRAINT_FLOATS,
+        constraint_words: SU_HEADER,
+    }
+}
+
+fn pf(in sf: Slice[f64], s: Scene, i: u64, k: u64) -> f64 {
+    gf64(in sf, s.pos_floats +% i *% PARTICLE_WORDS +% k)
+}
+
+fn inv_mass(in sf: Slice[f64], s: Scene, i: u64) -> f64 {
+    pf(in sf, s, i, PARTICLE_INV_MASS)
+}
+
+fn c_a(in su: Slice[u64], s: Scene, c: u64) -> u64 {
+    gu(in su, s.constraint_words +% c *% 2)
+}
+
+fn c_b(in su: Slice[u64], s: Scene, c: u64) -> u64 {
+    gu(in su, s.constraint_words +% c *% 2 +% 1)
+}
+
+fn c_rest(in sf: Slice[f64], s: Scene, c: u64) -> f64 {
+    gf64(in sf, s.constraint_floats +% c *% CONSTRAINT_FLOATS)
+}
+
+fn c_compliance(in sf: Slice[f64], s: Scene, c: u64) -> f64 {
+    gf64(in sf, s.constraint_floats +% c *% CONSTRAINT_FLOATS +% 1)
+}
+
+fn radius_at(in sf: Slice[f64], s: Scene, i: u64) -> f64 {
+    gf64(in sf, s.contact_floats +% i)
+}
+
+fn contact_compliance_at(in sf: Slice[f64], s: Scene, i: u64) -> f64 {
+    gf64(in sf, s.contact_floats +% s.n +% i)
+}
+
+fn finite3(in sf: Slice[f64], at: u64) -> bool {
+    finite(gf64(in sf, at)) && finite(gf64(in sf, at +% 1)) && finite(gf64(in sf, at +% 2))
+}
+
+// The Rust `validate` and `validate_contacts`, in their order. Returns the
+// reason, or NO_REASON.
+const NO_REASON: u64 = 0xffffffffffffffff;
+
+fn validate(in sf: Slice[f64], in su: Slice[u64], s: Scene) -> u64 {
+    if !(finite(s.dt) && s.dt > 0.0) {
+        return WHY_DT;
+    }
+    if s.substeps == 0 || s.substeps > MAX_SUBSTEPS {
+        return WHY_SUBSTEPS;
+    }
+    if !(finite(s.gx) && finite(s.gy) && finite(s.gz)) {
+        return WHY_GRAVITY;
+    }
+    for i in 0..s.n {
+        let w = inv_mass(in sf, s, i);
+        let at = s.pos_floats +% i *% PARTICLE_WORDS;
+        if !(finite3(in sf, at) && finite3(in sf, at +% PARTICLE_VEL) && finite(w) && w >= 0.0) {
+            return WHY_PARTICLE;
+        }
+    }
+    for c in 0..s.m {
+        let a = c_a(in su, s, c);
+        let b = c_b(in su, s, c);
+        if a >= s.n || b >= s.n || a == b {
+            return WHY_PAIR;
+        }
+        let rest = c_rest(in sf, s, c);
+        let comp = c_compliance(in sf, s, c);
+        if !(finite(rest) && rest >= 0.0 && finite(comp) && comp >= 0.0) {
+            return WHY_CONSTRAINT;
+        }
+    }
+    if s.contacts {
+        if gu(in su, SU_CONTACT_RADII) != s.n || gu(in su, SU_CONTACT_COMPLIANCE) != s.n {
+            return WHY_CONTACT_LENGTH;
+        }
+        for i in 0..s.n {
+            let r = radius_at(in sf, s, i);
+            let a = contact_compliance_at(in sf, s, i);
+            if !(finite(r) && r >= 0.0 && finite(a) && a >= 0.0) {
+                return WHY_CONTACT_VALUE;
+            }
+        }
+        if !(finite(s.margin) && s.margin >= 0.0) {
+            return WHY_CONTACT_VALUE;
+        }
+        if s.has_ground && !finite(s.ground) {
+            return WHY_GROUND;
+        }
+    }
+    NO_REASON
+}
+
+// ----- the recorded run ---------------------------------------------------------------
+
+// Contacts of the tick: pairs and ground contacts, appended to the items.
+// `kind`, `ia` and `ib` are the item columns.
+fn detect_items(
+    in sf: Slice[f64],
+    s: Scene,
+    in t: Tape,
+    in pos: ChunkSeq[u64],
+    in vel: ChunkSeq[u64],
+    inout kind: ChunkSeq[u64],
+    inout ia: ChunkSeq[u64],
+    inout ib: ChunkSeq[u64],
+) {
+    let n = s.n;
+    let g1 = abs_f(s.gx) + abs_f(s.gy) + abs_f(s.gz);
+    let mut pos_flat: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n *% 3);
+    let mut vel_flat: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n *% 3);
+    let mut masses: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n);
+    let mut radii: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n);
+    let mut sweep: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    for i in 0..n {
+        for k in 0..3 {
+            pos_flat.push(tv(in t, gu(in pos.as_slice(), i *% 3 +% k)));
+            vel_flat.push(tv(in t, gu(in vel.as_slice(), i *% 3 +% k)));
+        }
+        masses.push(inv_mass(in sf, s, i));
+        radii.push(radius_at(in sf, s, i));
+        sweep.push(0.0);
+    }
+    let mut cap = n *% (n +% 1) / 2;
+    if cap < MIN_CONTACT_SLOTS {
+        cap = MIN_CONTACT_SLOTS;
+    }
+    loop {
+        let mut out_a: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut out_b: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for _k in 0..cap {
+            out_a.push(0);
+            out_b.push(0);
+        }
+        let count = detect_contacts(
+            in pos_flat.as_slice(),
+            in vel_flat.as_slice(),
+            in masses.as_slice(),
+            in radii.as_slice(),
+            s.dt,
+            g1,
+            s.margin,
+            s.has_ground,
+            s.ground,
+            inout sweep.as_slice_mut(),
+            inout out_a.as_slice_mut(),
+            inout out_b.as_slice_mut(),
+        );
+        if count != CONTACTS_OVERFLOW {
+            for k in 0..count {
+                let a = widen_u64(g32(in out_a.as_slice(), k));
+                let b = g32(in out_b.as_slice(), k);
+                if b == NONE_VAR {
+                    kind.push(ITEM_GROUND);
+                    ia.push(a);
+                    ib.push(0);
+                } else {
+                    kind.push(ITEM_PAIR);
+                    ia.push(a);
+                    ib.push(widen_u64(b));
+                }
+            }
+            return;
+        }
+        cap = cap *% 2;
+    }
+}
+
+// Fewest contact slots the search starts with, and its "slots ran out".
+const MIN_CONTACT_SLOTS: u64 = 16;
+const CONTACTS_OVERFLOW: u64 = 0xffffffffffffffff;
+
+fn abs_f(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+// ----- constraint projection on the tape -------------------------------------------------
+
+const PROJECT_SKIPPED: u64 = 0;
+const PROJECT_DONE: u64 = 1;
+const PROJECT_DEGENERATE: u64 = 2;
+const PROJECT_FULL: u64 = 3;
+
+// The position of coordinate `k` of particle `i`, as a tape variable.
+fn pvar(in pos: ChunkSeq[u64], i: u64, k: u64) -> u64 {
+    gu(in pos.as_slice(), i *% 3 +% k)
+}
+
+// One coordinate of the projection: `pos[a] += w_a step`, `pos[b] -= w_b step`.
+fn apply_step(
+    inout t: Tape,
+    inout pos: ChunkSeq[u64],
+    a: u64,
+    b: u64,
+    wa: f64,
+    wb: f64,
+    k: u64,
+    dk: u64,
+    len: u64,
+    dl: u64,
+) {
+    let nk = div(inout t, dk, len);
+    let step = mul(inout t, dl, nk);
+    if wa > 0.0 {
+        let sa = scale(inout t, step, wa);
+        let moved = add(inout t, pvar(in pos, a, k), sa);
+        setu(inout pos.as_slice_mut(), a *% 3 +% k, moved);
+    }
+    if wb > 0.0 {
+        let sb = scale(inout t, step, wb);
+        let moved = sub(inout t, pvar(in pos, b, k), sb);
+        setu(inout pos.as_slice_mut(), b *% 3 +% k, moved);
+    }
+}
+
+// A two-particle distance constraint (an equality, or an inequality that
+// only pushes) against `rest` (when `use_var` is false) or the variable
+// `rest_var`.
+fn project_pair(
+    inout t: Tape,
+    inout pos: ChunkSeq[u64],
+    a: u64,
+    b: u64,
+    wa: f64,
+    wb: f64,
+    rest: f64,
+    use_var: bool,
+    rest_var: u64,
+    alpha_tilde: u64,
+    inequality: bool,
+) -> u64 {
+    if wa + wb == 0.0 {
+        return PROJECT_SKIPPED;
+    }
+    let d0 = sub(inout t, pvar(in pos, a, 0), pvar(in pos, b, 0));
+    let d1 = sub(inout t, pvar(in pos, a, 1), pvar(in pos, b, 1));
+    let d2 = sub(inout t, pvar(in pos, a, 2), pvar(in pos, b, 2));
+    let dd0 = mul(inout t, d0, d0);
+    let dd1 = mul(inout t, d1, d1);
+    let dd2 = mul(inout t, d2, d2);
+    let s01 = add(inout t, dd0, dd1);
+    let dd = add(inout t, s01, dd2);
+    if t.full {
+        return PROJECT_FULL;
+    }
+    if !(tv(in t, dd) > MIN_SQUARED_LENGTH) {
+        return PROJECT_DEGENERATE;
+    }
+    let len = tsqrt(inout t, dd);
+    let cval = if use_var {
+        sub(inout t, len, rest_var)
+    } else {
+        add_const(inout t, len, -rest)
+    };
+    if inequality && !(tv(in t, cval) < 0.0) {
+        return if t.full {
+            PROJECT_FULL
+        } else {
+            PROJECT_SKIPPED
+        };
+    }
+    let denom = add_const(inout t, alpha_tilde, wa + wb);
+    let neg_c = scale(inout t, cval, -1.0);
+    let dl = div(inout t, neg_c, denom);
+    apply_step(inout t, inout pos, a, b, wa, wb, 0, d0, len, dl);
+    apply_step(inout t, inout pos, a, b, wa, wb, 1, d1, len, dl);
+    apply_step(inout t, inout pos, a, b, wa, wb, 2, d2, len, dl);
+    if t.full {
+        return PROJECT_FULL;
+    }
+    PROJECT_DONE
+}
+
+// ----- the forward recording -----------------------------------------------------------------
+
+struct Rec {
+    t: Tape,
+    pos0: ChunkSeq[u64],
+    vel0: ChunkSeq[u64],
+    alpha: ChunkSeq[u64],
+    radius: ChunkSeq[u64],
+    contact_alpha: ChunkSeq[u64],
+    pos: ChunkSeq[u64],
+    vel: ChunkSeq[u64],
+}
+
+fn gravity_of(s: Scene, k: u64) -> f64 {
+    if k == 0 {
+        s.gx
+    } else if k == 1 {
+        s.gy
+    } else {
+        s.gz
+    }
+}
+
+fn tape_done(in t: Tape, inout st: Slice[u64]) -> bool {
+    if t.full {
+        put_status(inout st, ST_TAPE_TOO_LARGE, 0, 0);
+        return true;
+    }
+    false
+}
+
+fn try_color(
+    in a: Slice[u32],
+    in b: Slice[u64],
+    capacity: u64,
+    inout masks: Slice[u64],
+    inout keys: Slice[u64],
+    inout order: Slice[u32],
+    inout colors: Slice[u8],
+    inout offsets: Slice[u32],
+    inout sorted: Slice[u32],
+) -> u64 {
+    handle Fail[ColoringError] in {
+        color_pairs(
+            in a,
+            in b,
+            capacity,
+            inout masks,
+            inout keys,
+            inout order,
+            inout colors,
+            inout offsets,
+            inout sorted,
+        )
+    } with {
+        return v => v,
+        raise(e, k) => COLOURING_FAILED,
+    }
+}
+
+// Colours the tick's items and returns them in the World's order; false if
+// the colouring failed.
+fn color_order(
+    s: Scene,
+    in kind: ChunkSeq[u64],
+    in ia: ChunkSeq[u64],
+    in ib: ChunkSeq[u64],
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    inout order_kind: ChunkSeq[u64],
+    inout order_a: ChunkSeq[u64],
+    inout order_b: ChunkSeq[u64],
+) -> bool {
+    let count = kind.len();
+    let mut a: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](count);
+    let mut b: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    for k in 0..count {
+        let which = gu(in kind.as_slice(), k);
+        if which == ITEM_JOINT {
+            let c = gu(in ia.as_slice(), k);
+            a.push(wrapping_u32(c_a(in su, s, c)));
+            b.push(c_b(in su, s, c));
+        } else if which == ITEM_PAIR {
+            a.push(wrapping_u32(gu(in ia.as_slice(), k)));
+            b.push(gu(in ib.as_slice(), k));
+        } else {
+            a.push(wrapping_u32(gu(in ia.as_slice(), k)));
+            b.push(NO_BODY);
+        }
+    }
+    let mut masks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _i in 0..s.n {
+        masks.push(0);
+    }
+    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut order: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut colors: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut sorted: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for _k in 0..count {
+        order.push(0);
+        colors.push(0);
+        sorted.push(0);
+    }
+    for _k in 0..(count *% SORT_KEY_WORDS) {
+        keys.push(0);
+    }
+    let mut offsets: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for _k in 0..COLOUR_SLOTS {
+        offsets.push(0);
+    }
+    let used = try_color(
+        in a.as_slice(),
+        in b.as_slice(),
+        count,
+        inout masks.as_slice_mut(),
+        inout keys.as_slice_mut(),
+        inout order.as_slice_mut(),
+        inout colors.as_slice_mut(),
+        inout offsets.as_slice_mut(),
+        inout sorted.as_slice_mut(),
+    );
+    if used == COLOURING_FAILED {
+        return false;
+    }
+    let total = widen_u64(g32(in offsets.as_slice(), used));
+    for k in 0..total {
+        let at = widen_u64(g32(in sorted.as_slice(), k));
+        order_kind.push(gu(in kind.as_slice(), at));
+        order_a.push(gu(in ia.as_slice(), at));
+        order_b.push(gu(in ib.as_slice(), at));
+    }
+    true
+}
+
+fn leaf_vars(inout t: Tape, inout vars: ChunkSeq[u64], in sf: Slice[f64], at: u64) {
+    for k in 0..3 {
+        vars.push(leaf(inout t, gf64(in sf, at +% k)));
+    }
+}
+
+// Records the whole forward run. The status is left in `st`.
+fn record(in sf: Slice[f64], in su: Slice[u64], s: Scene, inout st: Slice[u64]) -> Rec {
+    let mut t = tape_new();
+    let mut pos0: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut vel0: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..s.n {
+        let at = s.pos_floats +% i *% PARTICLE_WORDS;
+        leaf_vars(inout t, inout pos0, in sf, at);
+        leaf_vars(inout t, inout vel0, in sf, at +% PARTICLE_VEL);
+    }
+    let mut alpha: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for c in 0..s.m {
+        alpha.push(leaf(inout t, c_compliance(in sf, s, c)));
+    }
+    let mut radius: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut contact_alpha: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if s.contacts {
+        for i in 0..s.n {
+            radius.push(leaf(inout t, radius_at(in sf, s, i)));
+            contact_alpha.push(leaf(inout t, contact_compliance_at(in sf, s, i)));
+        }
+    }
+    if tape_done(in t, inout st) {
+        return Rec {
+            t,
+            pos0,
+            vel0,
+            alpha,
+            radius,
+            contact_alpha,
+            pos: ChunkSeq::new[u64](),
+            vel: ChunkSeq::new[u64]()
+        };
+    }
+    let mut pos: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](s.n *% 3);
+    let mut vel: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](s.n *% 3);
+    for k in 0..(s.n *% 3) {
+        pos.push(gu(in pos0.as_slice(), k));
+        vel.push(gu(in vel0.as_slice(), k));
+    }
+    let h = s.dt / nearest_f64(s.substeps);
+    let inv_h = 1.0 / h;
+    let inv_h2 = inv_h * inv_h;
+    let mut activations: u64 = 0;
+    let mut kind: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ia: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ib: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for tick in 0..s.ticks {
+        kind.truncate(0);
+        ia.truncate(0);
+        ib.truncate(0);
+        for c in 0..s.m {
+            kind.push(ITEM_JOINT);
+            ia.push(c);
+            ib.push(0);
+        }
+        if s.contacts {
+            detect_items(in sf, s, in t, in pos, in vel, inout kind, inout ia, inout ib);
+        }
+        if s.world_colors {
+            let mut ok_kind: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut ok_a: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut ok_b: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            if !color_order(
+                s,
+                in kind,
+                in ia,
+                in ib,
+                in sf,
+                in su,
+                inout ok_kind,
+                inout ok_a,
+                inout ok_b
+            ) {
+                put_status(inout st, ST_INVALID_SCENE, WHY_COLOURS, 0);
+                return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
+            }
+            kind = ok_kind;
+            ia = ok_a;
+            ib = ok_b;
+        }
+        let items = kind.len();
+        for _sub in 0..s.substeps {
+            let mut prev: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](s.n *% 3);
+            for k in 0..(s.n *% 3) {
+                prev.push(gu(in pos.as_slice(), k));
+            }
+            for i in 0..s.n {
+                if inv_mass(in sf, s, i) == 0.0 {
+                    continue;
+                }
+                for k in 0..3 {
+                    let at = i *% 3 +% k;
+                    let v = add_const(inout t, gu(in vel.as_slice(), at), gravity_of(s, k) * h);
+                    setu(inout vel.as_slice_mut(), at, v);
+                    let dx = scale(inout t, v, h);
+                    let moved = add(inout t, gu(in pos.as_slice(), at), dx);
+                    setu(inout pos.as_slice_mut(), at, moved);
+                }
+            }
+            for item in 0..items {
+                let which = gu(in kind.as_slice(), item);
+                if which == ITEM_JOINT {
+                    let ci = gu(in ia.as_slice(), item);
+                    let a = c_a(in su, s, ci);
+                    let b = c_b(in su, s, ci);
+                    let wa = inv_mass(in sf, s, a);
+                    let wb = inv_mass(in sf, s, b);
+                    if wa + wb == 0.0 {
+                        continue;
+                    }
+                    let at = scale(inout t, gu(in alpha.as_slice(), ci), inv_h2);
+                    let r = project_pair(
+                        inout t,
+                        inout pos,
+                        a,
+                        b,
+                        wa,
+                        wb,
+                        c_rest(in sf, s, ci),
+                        false,
+                        0,
+                        at,
+                        false
+                    );
+                    if r == PROJECT_FULL {
+                        put_status(inout st, ST_TAPE_TOO_LARGE, 0, 0);
+                        return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
+                    }
+                    if r == PROJECT_DEGENERATE {
+                        put_status(inout st, ST_DEGENERATE, tick, ci);
+                        return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
+                    }
+                } else if which == ITEM_PAIR {
+                    let a = gu(in ia.as_slice(), item);
+                    let b = gu(in ib.as_slice(), item);
+                    let wa = inv_mass(in sf, s, a);
+                    let wb = inv_mass(in sf, s, b);
+                    let rsum = add(
+                        inout t,
+                        gu(in radius.as_slice(), a),
+                        gu(in radius.as_slice(), b)
+                    );
+                    let asum = add(
+                        inout t,
+                        gu(in contact_alpha.as_slice(), a),
+                        gu(in contact_alpha.as_slice(), b)
+                    );
+                    let at = scale(inout t, asum, inv_h2);
+                    let r = project_pair(
+                        inout t,
+                        inout pos,
+                        a,
+                        b,
+                        wa,
+                        wb,
+                        0.0,
+                        true,
+                        rsum,
+                        at,
+                        true
+                    );
+                    if r == PROJECT_FULL || t.full {
+                        put_status(inout st, ST_TAPE_TOO_LARGE, 0, 0);
+                        return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
+                    }
+                    if r == PROJECT_DEGENERATE {
+                        put_status(inout st, ST_DEGENERATE, tick, CONTACT_CONSTRAINT);
+                        return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
+                    }
+                    if r == PROJECT_DONE {
+                        activations = activations +% 1;
+                    }
+                } else {
+                    let a = gu(in ia.as_slice(), item);
+                    let wa = inv_mass(in sf, s, a);
+                    let below = sub(inout t, pvar(in pos, a, 1), gu(in radius.as_slice(), a));
+                    let cval = add_const(inout t, below, -s.ground);
+                    if t.full {
+                        put_status(inout st, ST_TAPE_TOO_LARGE, 0, 0);
+                        return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
+                    }
+                    if !(tv(in t, cval) < 0.0) || wa == 0.0 {
+                        continue;
+                    }
+                    activations = activations +% 1;
+                    let at = scale(inout t, gu(in contact_alpha.as_slice(), a), inv_h2);
+                    let denom = add_const(inout t, at, wa);
+                    let neg_c = scale(inout t, cval, -1.0);
+                    let dl = div(inout t, neg_c, denom);
+                    let step = scale(inout t, dl, wa);
+                    let moved = add(inout t, pvar(in pos, a, 1), step);
+                    setu(inout pos.as_slice_mut(), a *% 3 +% 1, moved);
+                }
+            }
+            for i in 0..s.n {
+                if inv_mass(in sf, s, i) == 0.0 {
+                    continue;
+                }
+                for k in 0..3 {
+                    let at = i *% 3 +% k;
+                    let dx = sub(inout t, gu(in pos.as_slice(), at), gu(in prev.as_slice(), at));
+                    let v = scale(inout t, dx, inv_h);
+                    setu(inout vel.as_slice_mut(), at, v);
+                }
+            }
+            if t.full {
+                put_status(inout st, ST_TAPE_TOO_LARGE, 0, 0);
+                return Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel };
+            }
+        }
+    }
+    st.try_set(ST_ACTIVATIONS, activations);
+    Rec { t, pos0, vel0, alpha, radius, contact_alpha, pos, vel }
+}
+
+// ----- entry point ---------------------------------------------------------------------------
+
+fn put_vars(in t: Tape, in vars: ChunkSeq[u64], inout r#out: Slice[f64], at: u64) {
+    for k in 0..vars.len() {
+        setf(inout r#out, at +% k, tv(in t, gu(in vars.as_slice(), k)));
+    }
+}
+
+// The adjoints of `vars`, in `out` from `at`.
+fn put_adjoints(in adj: Slice[f64], in vars: ChunkSeq[u64], inout r#out: Slice[f64], at: u64) {
+    for k in 0..vars.len() {
+        setf(inout r#out, at +% k, gf64(in adj, gu(in vars.as_slice(), k)));
+    }
+}
+
+fn seeds_finite(in seeds: Slice[f64], count: u64) -> bool {
+    for k in 0..count {
+        if !finite(gf64(in seeds, k)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Runs the recorded forward model (`simulate`) or, with FLAG_GRADIENTS, the
+// forward model and its reverse-mode adjoint (`gradients_with`).
+pub fn particle_diff_run(
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    in seeds: Slice[f64],
+    inout r#out: Slice[f64],
+    inout st: Slice[u64],
+) -> u64 {
+    put_status(inout st, ST_OK, 0, 0);
+    st.try_set(ST_ACTIVATIONS, 0);
+    let s = scene_of(in sf, in su);
+    if s.gradients {
+        let seed_pos = gu(in su, SU_SEED_POS);
+        let seed_vel = gu(in su, SU_SEED_VEL);
+        if seed_pos != s.n || seed_vel != s.n || seeds.len() != (seed_pos +% seed_vel) *% 3 {
+            put_status(inout st, ST_SEED_LENGTH, 0, 0);
+            return ST_SEED_LENGTH;
+        }
+        if !seeds_finite(in seeds, seeds.len()) {
+            put_status(inout st, ST_INVALID_SCENE, WHY_SEEDS, 0);
+            return ST_INVALID_SCENE;
+        }
+    }
+    let why = validate(in sf, in su, s);
+    if why != NO_REASON {
+        put_status(inout st, ST_INVALID_SCENE, why, 0);
+        return ST_INVALID_SCENE;
+    }
+    let r = record(in sf, in su, s, inout st);
+    let code = gu(in st, ST_CODE);
+    if code != ST_OK {
+        return code;
+    }
+    put_vars(in r.t, in r.pos, inout r#out, 0);
+    put_vars(in r.t, in r.vel, inout r#out, s.n *% 3);
+    if !s.gradients {
+        return ST_OK;
+    }
+    let mut adj: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    for _k in 0..r.t.val.len() {
+        adj.push(0.0);
+    }
+    let mut loss = 0.0;
+    for i in 0..s.n {
+        for k in 0..3 {
+            let at = i *% 3 +% k;
+            let pv = gu(in r.pos.as_slice(), at);
+            let vv = gu(in r.vel.as_slice(), at);
+            let sp = gf64(in seeds, at);
+            let sv = gf64(in seeds, s.n *% 3 +% at);
+            setf(inout adj.as_slice_mut(), pv, gf64(in adj.as_slice(), pv) + sp);
+            setf(inout adj.as_slice_mut(), vv, gf64(in adj.as_slice(), vv) + sv);
+            loss = loss + (sp * tv(in r.t, pv) + sv * tv(in r.t, vv));
+        }
+    }
+    tape_backward(
+        in r.t.p0.as_slice(),
+        in r.t.p1.as_slice(),
+        in r.t.d0.as_slice(),
+        in r.t.d1.as_slice(),
+        inout adj.as_slice_mut(),
+    );
+    let base = s.n *% 6;
+    setf(inout r#out, base, loss);
+    put_adjoints(in adj.as_slice(), in r.pos0, inout r#out, base +% 1);
+    put_adjoints(in adj.as_slice(), in r.vel0, inout r#out, base +% 1 +% s.n *% 3);
+    put_adjoints(in adj.as_slice(), in r.alpha, inout r#out, base +% 1 +% s.n *% 6);
+    put_adjoints(in adj.as_slice(), in r.radius, inout r#out, base +% 1 +% s.n *% 6 +% s.m);
+    put_adjoints(
+        in adj.as_slice(),
+        in r.contact_alpha,
+        inout r#out,
+        base +% 1 +% s.n *% 6 +% s.m +% s.n *% 1,
+    );
+    ST_OK
+}

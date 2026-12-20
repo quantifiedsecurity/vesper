@@ -297,7 +297,16 @@ uses `std::fs` (`quarry.data`, `quarry.wal`; `sync` is `File::sync_all`; on
 Unix the store directory and the parent of every directory the open created
 are synced). It holds an exclusive `File::try_lock` on `quarry.lock` for its
 lifetime, so a second open of the same directory fails with
-`DeviceError::Locked` instead of two stores writing one log. `SimDevice` is a
+`DeviceError::Locked` instead of two stores writing one log.
+`packages/vesper-quarry-device` (`@vesper/quarry-device`) is `FsDevice` in
+Vesper, with `DirectMode` `Off`, `Prefer` and `Require` (block-aligned
+data-file reads and writes through an `O_DIRECT` handle and page aligned
+scratch memory); `tests/vesper_device.rs` runs generated scripts of reads,
+writes, truncations, syncs, reopenings (including `O_DIRECT` ones) and locked
+second opens on both and requires equal results, lengths and file bytes. Its
+`SimDevice` twin is checked by `tests/vesper_sim_device.rs` on generated
+scripts with crash points, every `CrashChoice`, torn log tails, bit rot and the
+file limit. `SimDevice` is a
 deterministic crash/fsync model: writes are visible at once and durable only
 after `sync` of that file. `crash(choice)` returns the medium after a power
 loss: `LoseUnsynced`, `KeepUnsynced`, or `Subset { seed }` (a seeded subset of
@@ -307,6 +316,34 @@ write per file is torn at a seeded byte). `crash_after(n)` makes the
 says nothing about whether a real filesystem, kernel or disk honours `fsync`.
 Quarry does not reuse the `wal-frame-v1` model of `@vesper/sim-session`: that model
 logs checked source values for the CEK evaluator, not byte pages.
+
+The table store's log (`store/log.rs`: two log regions, a ping-pong header and
+commit groups of page images, page diffs and commits) is `StoreRecord`,
+`scan` and `StoreLog` in `packages/vesper-quarry-store-log`
+(`@vesper/quarry-store-log`), over the `Device` struct of
+`@vesper/quarry-device` (the file device or the simulated one). A script of
+appends, flushes, region switches, crashes, torn and junk log tails and recovery
+scans is run on both over a `SimDevice` by
+`src/store/log/vesper_differential.rs`, which requires equal results, log
+state, device state and log file bytes.
+
+`Meta` (the catalog: tables, columns, secondary indexes) and the free-space map
+page are `packages/vesper-quarry-catalog` (`@vesper/quarry-catalog`), with the
+catalog as parallel arrays and the tables and indexes iterated in name order.
+`src/store/pages/vesper_catalog_differential.rs` encodes and decodes generated
+catalogs, free sets and corrupted pages on both and requires equal page
+fingerprints, decoded values and error messages.
+
+The durable record store (`durable.rs`: transactions over slotted pages, a
+steal/no-force buffer pool, redo, undo with compensation records, full-page
+images and sharp checkpoints) is `Db` in `packages/vesper-quarry-durable`
+(`@vesper/quarry-durable`), over `@vesper/quarry-wal`, `@vesper/quarry-pool`
+and the `Device` struct. Its transactions, page locks and rollback slack are
+columns of words, and a failed open hands the device back. `tests/vesper_durable.rs`
+runs generated scripts of transactions, evictions, limit failures, crashes at
+counted device operations, kept, lost and torn unsynced writes, corrupted files
+and reopens on both over a `SimDevice`, and requires equal results, recovery
+reports, store statistics, device counters and final file fingerprints.
 
 ### Log format
 
@@ -326,6 +363,25 @@ frames left over from before a truncation invalid even if their bytes survive.
 Records (`wal::LogRecord`): `PageImage` (full page before its first change
 after a checkpoint, or a new page), `Insert`, `Update` (before and after slot
 images), `Compensation` (redo-only, with `undo_next`), `Commit`, `End`.
+
+`packages/vesper-quarry-wal` (`@vesper/quarry-wal`) is the log in Vesper over
+`@vesper/quarry-device`: the records and their codec, `scan`, and `Wal` with
+`reserve`, `release`, `append`, `flush`, `flush_to` and `truncate`, plus the
+`DbError` type of the store. `tests/vesper_wal.rs` runs generated scripts of
+appends of every record kind, flushes, truncations, reservations, scans and
+resumes, edits of the log file (torn tails, damaged frames and headers) and
+headers with exhausted generation or LSN counters on both and requires equal
+results, counters, scans and file bytes.
+
+`packages/vesper-quarry-pool` (`@vesper/quarry-pool`) holds the slotted page
+(`SlottedPage` with `insert_record`, `update_record`, `read_record`,
+`set_page_lsn`) and the buffer pool (`BufferPool` with `install`, `evict`,
+shared and exclusive pins, and `insert`/`update` through an exclusive pin).
+The owner id is passed in by the caller and the view functions return copies
+of the page. `tests/vesper_pool.rs` runs generated scripts of page edits, pins
+and releases over two pools, with every pin-limit, full-page, checksum and
+residency failure reachable, and requires equal results, page headers, CRCs
+and pool counters.
 
 ### Protocol
 
@@ -464,7 +520,11 @@ pages, on the same `Device` crash model as `durable::Db`, with its own WAL.
   `(rowid, !commit_ts)` and a tombstone bitmap. A free-space bitmap (page 1)
   records free pages; freed pages and leaf slots are reused, and leaf heaps
   are compacted when tombstoned or collected versions leave garbage. Rows are
-  at most 4,096 encoded bytes.
+  at most 4,096 encoded bytes. The page layer and the tree operations (insert,
+  remove, split, merge, rebalance, visit, structure check) also exist as the
+  Vesper package `@vesper/quarry-tree` over a `Pager` trait; the
+  `store::vesper_tree` test replays generated scripts on both trees and
+  compares every result and every page.
 * **MVCC.** `begin` takes a snapshot at the newest durable commit. Writes are
   buffered per transaction (deferred update, no steal) under no-wait
   record-level locks on `(table, rowid)`; a lock held by another transaction,

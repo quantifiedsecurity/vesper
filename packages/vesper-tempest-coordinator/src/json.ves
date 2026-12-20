@@ -16,12 +16,21 @@ const RIGHT_BRACE: u8 = 125;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 const DECIMAL_BASE: u64 = 10;
+// u64::MAX is 1844674407370955161 tens and 5 units: a digit that would pass it is refused.
+const U64_MAX_TENS: u64 = 1844674407370955161;
+const U64_MAX_UNITS: u64 = 5;
+const BYTE_MAX: u64 = 255;
+const U32_MAX: u64 = 4294967295;
 const LETTER_T: u8 = 116;
 const LETTER_F: u8 = 102;
 const LETTER_N: u8 = 110;
-const TRUE_LEN: u64 = 4;
-const FALSE_LEN: u64 = 5;
-const NULL_LEN: u64 = 4;
+const TRUE_TEXT: Str = "true";
+const FALSE_TEXT: Str = "false";
+const NULL_TEXT: Str = "null";
+// The wire spellings of `Tail`, as `serde_json` writes the variants.
+const TAIL_CLEAN: Str = "Clean";
+const TAIL_INCOMPLETE: Str = "Incomplete";
+const TAIL_INVALID_FRAME: Str = "InvalidFrame";
 
 // ---------------------------------------------------------------------------
 // Requests.
@@ -182,6 +191,18 @@ fn advance(inout at: u64, count: u64) {
     at = at +% count;
 }
 
+// The whole literal `text` (`true`, `false`, `null`) is next.
+fn literal(in bytes: ChunkSeq[u8], inout at: u64, in text: Str) -> Result[bool, SwarmError] {
+    let want = text.as_bytes();
+    for i in 0..want.len() {
+        if bytes.try_get(at +% i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return Result::Err(malformed());
+        }
+    }
+    advance(inout at, want.len());
+    Result::Ok(true)
+}
+
 fn expect(inout c: Cursor, want: u8) -> Result[bool, SwarmError] {
     if peek(in c) != want {
         return Result::Err(malformed());
@@ -206,7 +227,15 @@ pub fn read_u64(inout c: Cursor) -> Result[u64, SwarmError] {
         if b < DIGIT_ZERO || b > DIGIT_NINE {
             break;
         }
-        value = value *% DECIMAL_BASE +% widen_u64(b -% DIGIT_ZERO);
+        let digit = widen_u64(b -% DIGIT_ZERO);
+        // JSON has no leading zeros: a zero first digit is the whole number.
+        if digits > 0 && value == 0 {
+            return Result::Err(malformed());
+        }
+        if value > U64_MAX_TENS || (value == U64_MAX_TENS && digit > U64_MAX_UNITS) {
+            return Result::Err(malformed());
+        }
+        value = value *% DECIMAL_BASE +% digit;
         digits = digits +% 1;
         advance(inout c.at, 1);
     }
@@ -219,11 +248,11 @@ pub fn read_u64(inout c: Cursor) -> Result[u64, SwarmError] {
 pub fn read_bool(inout c: Cursor) -> Result[bool, SwarmError] {
     let first = peek(in c);
     if first == LETTER_T {
-        advance(inout c.at, TRUE_LEN);
+        literal(in c.bytes, inout c.at, in TRUE_TEXT)?;
         return Result::Ok(true);
     }
     if first == LETTER_F {
-        advance(inout c.at, FALSE_LEN);
+        literal(in c.bytes, inout c.at, in FALSE_TEXT)?;
         return Result::Ok(false);
     }
     Result::Err(malformed())
@@ -253,7 +282,11 @@ pub fn read_bytes(inout c: Cursor) -> Result[ChunkSeq[u8], SwarmError] {
     let numbers = read_u64s(inout c)?;
     let mut bytes = ChunkSeq::new[u8]();
     for i in 0..numbers.len() {
-        bytes.push(wrapping_u8(numbers.try_get(i).unwrap_or(0)));
+        let number = numbers.try_get(i).unwrap_or(0);
+        if number > BYTE_MAX {
+            return Result::Err(malformed());
+        }
+        bytes.push(wrapping_u8(number));
     }
     Result::Ok(bytes)
 }
@@ -261,10 +294,14 @@ pub fn read_bytes(inout c: Cursor) -> Result[ChunkSeq[u8], SwarmError] {
 // `null` or a number.
 pub fn read_option_u32(inout c: Cursor) -> Result[Option[u32], SwarmError] {
     if peek(in c) == LETTER_N {
-        advance(inout c.at, NULL_LEN);
+        literal(in c.bytes, inout c.at, in NULL_TEXT)?;
         return Result::Ok(Option::None);
     }
-    Result::Ok(Option::Some(wrapping_u32(read_u64(inout c)?)))
+    let number = read_u64(inout c)?;
+    if number > U32_MAX {
+        return Result::Err(malformed());
+    }
+    Result::Ok(Option::Some(wrapping_u32(number)))
 }
 
 // `null`, the reply of a unit.
@@ -272,8 +309,7 @@ pub fn read_unit(inout c: Cursor) -> Result[bool, SwarmError] {
     if peek(in c) != LETTER_N {
         return Result::Err(malformed());
     }
-    advance(inout c.at, NULL_LEN);
-    Result::Ok(true)
+    literal(in c.bytes, inout c.at, in NULL_TEXT)
 }
 
 // `"` ... `"` around text without escapes.
@@ -323,11 +359,11 @@ pub fn read_hello(inout c: Cursor) -> Result[Hello, SwarmError] {
     expect(inout c, COMMA)?;
     let word = read_word(inout c)?;
     expect(inout c, RIGHT_BRACKET)?;
-    let tail = if same(in word.as_slice(), in "Clean".as_bytes()) {
+    let tail = if same(in word.as_slice(), in TAIL_CLEAN.as_bytes()) {
         Tail::Clean
-    } else if same(in word.as_slice(), in "Incomplete".as_bytes()) {
+    } else if same(in word.as_slice(), in TAIL_INCOMPLETE.as_bytes()) {
         Tail::Incomplete
-    } else if same(in word.as_slice(), in "InvalidFrame".as_bytes()) {
+    } else if same(in word.as_slice(), in TAIL_INVALID_FRAME.as_bytes()) {
         Tail::InvalidFrame
     } else {
         return Result::Err(malformed());

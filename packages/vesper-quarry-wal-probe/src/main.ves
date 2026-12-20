@@ -1,0 +1,698 @@
+// `vesper-quarry-wal-probe DIR SCRIPT`: runs the operations of SCRIPT, one per
+// line, on a write-ahead log over the device in DIR and prints what each one
+// did. Byte strings are patterns: byte i is SEED + 31 * i.
+//
+//   create MAX                       a new log with limit MAX bytes
+//   scan MAX                         read the log and print what it holds
+//   resume MAX                       continue from the last scan
+//   reserve NEED HOLD | release N
+//   pageimage PAGE SEED LEN
+//   insert TXN PREV PAGE SLOT SEED LEN
+//   update TXN PREV PAGE SLOT BSEED BLEN ASEED ALEN
+//   comp TXN PREV PAGE SLOT SEED LEN UNDO
+//   commit TXN PREV | end TXN PREV   append a record
+//   flush | flushto LSN | truncate
+//   write OFFSET COUNT SEED | setlen LENGTH   edit the log file directly
+//   header SLOT SEQ BASE             write a valid header into a slot
+//   decode HEX                       decode one payload
+//
+// Each line prints `N NAME ok ...` or `N NAME err KIND: MESSAGE`, then the
+// counters of the log and the length of its file; the bytes of the file
+// follow at the end.
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    device_len,
+    device_of_fs,
+    device_read_at,
+    device_set_len,
+    device_write_at,
+    open,
+};
+use @vesper/quarry-wal::{
+    DbError,
+    LogRecord,
+    RecordKind,
+    Scan,
+    TailDefect,
+    Wal,
+    append,
+    base_lsn,
+    commit,
+    compensation,
+    create,
+    decode,
+    describe,
+    durable_lsn,
+    end,
+    flush,
+    flush_to,
+    insert,
+    next_lsn,
+    nothing_scanned,
+    page_image,
+    release,
+    reserve,
+    reserved,
+    resume,
+    scan,
+    truncate,
+    unopened,
+    update,
+    used,
+};
+use @vesper/quarry::wal::encode_header;
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const ARGUMENTS: u64 = 2;
+const DIR_ARGUMENT: u64 = 0;
+const SCRIPT_ARGUMENT: u64 = 1;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const VERB_AT: u64 = 0;
+const FIRST_ARG: u64 = 1;
+const SECOND_ARG: u64 = 2;
+const THIRD_ARG: u64 = 3;
+const FOURTH_ARG: u64 = 4;
+const FIFTH_ARG: u64 = 5;
+const SIXTH_ARG: u64 = 6;
+const SEVENTH_ARG: u64 = 7;
+const EIGHTH_ARG: u64 = 8;
+const EQUALS: u8 = 61;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const LETTER_A: u8 = 97;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_LETTERS: u64 = 10;
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const BYTE_MASK: u64 = 255;
+const PATTERN_STRIDE: u64 = 31;
+const UNKNOWN_FILE: u8 = 63;
+const USAGE: Str = "usage: vesper-quarry-wal-probe DIR SCRIPT\n";
+
+const CMD_CREATE: Str = "create";
+const CMD_SCAN: Str = "scan";
+const CMD_RESUME: Str = "resume";
+const CMD_RESERVE: Str = "reserve";
+const CMD_RELEASE: Str = "release";
+const CMD_PAGE_IMAGE: Str = "pageimage";
+const CMD_INSERT: Str = "insert";
+const CMD_UPDATE: Str = "update";
+const CMD_COMPENSATION: Str = "comp";
+const CMD_COMMIT: Str = "commit";
+const CMD_END: Str = "end";
+const CMD_FLUSH: Str = "flush";
+const CMD_FLUSH_TO: Str = "flushto";
+const CMD_TRUNCATE: Str = "truncate";
+const CMD_WRITE: Str = "write";
+const CMD_SET_LEN: Str = "setlen";
+const CMD_DECODE: Str = "decode";
+const CMD_HEADER: Str = "header";
+const HEADER_SLOT: u64 = 32;
+const CMD_UNKNOWN: Str = "?";
+const NO_LOG: Str = "no log";
+const NO_SCAN: Str = "no scan";
+const NO_FILE: Str = "no such file";
+
+// What the script has made: the log, and the last scan for `resume`.
+affine struct Probe {
+    has_log: bool,
+    log: Wal,
+    has_last: bool,
+    last: Scan,
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    let wide = widen_u64(byte);
+    text.push(digits.try_get(wrapping_shr_u64(wide, NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(digits.try_get(wide & NIBBLE_MASK).unwrap_or(0));
+}
+
+fn push_field(inout text: ChunkSeq[u8], in name: Str, value: u64) {
+    text.push(SPACE);
+    text.extend(in name.as_bytes());
+    text.push(EQUALS);
+    push_number(inout text, value);
+}
+
+fn push_bytes_hex(inout text: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for b in bytes {
+        push_hex(inout text, b);
+    }
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            if word.len() > 0 {
+                words.push(sink word);
+                word = ChunkSeq::new[u8]();
+            }
+        } else {
+            word.push(b);
+        }
+    }
+    if word.len() > 0 {
+        words.push(sink word);
+    }
+    words
+}
+
+fn word_is(in words: ChunkSeq[ChunkSeq[u8]], i: u64, in text: Str) -> bool {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            if w.len() != text.len() {
+                return false;
+            }
+            let want = text.as_bytes();
+            for k in 0..w.len() {
+                if w.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn word_number(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut value: u64 = 0;
+            let _ = parse_decimal(in w.as_slice(), inout value);
+            value
+        },
+        Option::None => 0,
+    }
+}
+
+fn hex_value(c: u8) -> u64 {
+    if c >= LETTER_A {
+        return (widen_u64(c) -% widen_u64(LETTER_A)) +% HEX_LETTERS;
+    }
+    widen_u64(c) -% widen_u64(DIGIT_ZERO)
+}
+
+// The bytes a hex word spells.
+fn word_hex(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    match words.try_get(i) {
+        Option::Some(w) => {
+            let mut k: u64 = 0;
+            while(k +% 1) < w.len() {
+                let high = hex_value(w.try_get(k).unwrap_or(0));
+                let low = hex_value(w.try_get(k +% 1).unwrap_or(0));
+                bytes.push(wrapping_u8((high *% 16) +% low));
+                k = k +% 2;
+            }
+        },
+        Option::None => {},
+    }
+    bytes
+}
+
+// `count` bytes: byte i is `seed + 31 * i`.
+fn pattern(count: u64, seed: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    for i in 0..count {
+        bytes.push(wrapping_u8((seed +% PATTERN_STRIDE *% i) & BYTE_MASK));
+    }
+    bytes
+}
+
+fn push_failure(inout text: ChunkSeq[u8], in failure: DbError) {
+    text.extend(in " err ".as_bytes());
+    text.extend(in describe(in failure).as_slice());
+    text.push(LINE_FEED);
+}
+
+fn push_message(inout text: ChunkSeq[u8], in message: Str) {
+    text.extend(in " err ".as_bytes());
+    text.extend(in message.as_bytes());
+    text.push(LINE_FEED);
+}
+
+fn kind_name(kind: RecordKind) -> Str {
+    match kind {
+        RecordKind::PageImage => "PageImage",
+        RecordKind::Insert => "Insert",
+        RecordKind::Update => "Update",
+        RecordKind::Compensation => "Compensation",
+        RecordKind::Commit => "Commit",
+        RecordKind::End => "End",
+    }
+}
+
+fn tail_name(defect: TailDefect) -> Str {
+    match defect {
+        TailDefect::TornHeader => "TornHeader",
+        TailDefect::TornPayload => "TornPayload",
+        TailDefect::Oversize => "Oversize",
+        TailDefect::BadChecksum => "BadChecksum",
+        TailDefect::OutOfSequence => "OutOfSequence",
+    }
+}
+
+fn push_record(inout text: ChunkSeq[u8], in r: LogRecord) {
+    text.extend(in kind_name(r.kind).as_bytes());
+    push_field(inout text, in "txn", r.txn);
+    push_field(inout text, in "prev", r.prev);
+    push_field(inout text, in "page", r.page);
+    push_field(inout text, in "slot", r.slot);
+    push_field(inout text, in "undo", r.undo_next);
+    text.extend(in " first=".as_bytes());
+    push_bytes_hex(inout text, in r.first.as_slice());
+    text.extend(in " second=".as_bytes());
+    push_bytes_hex(inout text, in r.second.as_slice());
+}
+
+fn push_scan(inout text: ChunkSeq[u8], in s: Scan) {
+    text.extend(in " ok".as_bytes());
+    push_field(inout text, in "seq", s.seq);
+    push_field(inout text, in "base", s.base_lsn);
+    push_field(inout text, in "records", s.records.len());
+    push_field(inout text, in "valid_end", s.valid_end);
+    push_field(inout text, in "file_len", s.file_len);
+    text.extend(in " tail=".as_bytes());
+    if s.has_tail {
+        text.extend(in tail_name(s.tail).as_bytes());
+    } else {
+        text.extend(in "none".as_bytes());
+    }
+    text.push(LINE_FEED);
+    for i in 0..s.records.len() {
+        match s.records.try_get(i) {
+            Option::Some(r) => {
+                text.extend(in "rec ".as_bytes());
+                push_number(inout text, s.base_lsn +% i);
+                text.push(SPACE);
+                push_record(inout text, in r);
+                text.push(LINE_FEED);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn push_state(inout text: ChunkSeq[u8], in st: Probe) {
+    text.extend(in "state".as_bytes());
+    if st.has_log {
+        push_field(inout text, in "next", next_lsn(in st.log));
+        push_field(inout text, in "base", base_lsn(in st.log));
+        push_field(inout text, in "durable", durable_lsn(in st.log));
+        push_field(inout text, in "used", used(in st.log));
+        push_field(inout text, in "reserved", reserved(in st.log));
+    } else {
+        text.extend(in " none".as_bytes());
+    }
+    text.push(LINE_FEED);
+}
+
+fn push_length(inout text: ChunkSeq[u8], in device: Device) eff [Ffi[QuarryOs]] {
+    text.extend(in "wal_len=".as_bytes());
+    match device_len(in device, FileId::Wal) {
+        Result::Ok(n) => push_number(inout text, n),
+        Result::Err(_) => text.push(UNKNOWN_FILE),
+    }
+    text.push(LINE_FEED);
+}
+
+// The record a script line appends, if the line names one.
+fn record_of(in words: ChunkSeq[ChunkSeq[u8]]) -> Option[LogRecord] {
+    if word_is(in words, VERB_AT, in CMD_PAGE_IMAGE) {
+        let bytes = pattern(word_number(in words, THIRD_ARG), word_number(in words, SECOND_ARG));
+        return Option::Some(page_image(word_number(in words, FIRST_ARG), sink bytes));
+    }
+    if word_is(in words, VERB_AT, in CMD_INSERT) {
+        let after = pattern(word_number(in words, SIXTH_ARG), word_number(in words, FIFTH_ARG));
+        return Option::Some(insert(
+            word_number(in words, FIRST_ARG),
+            word_number(in words, SECOND_ARG),
+            word_number(in words, THIRD_ARG),
+            word_number(in words, FOURTH_ARG),
+            sink after,
+        ));
+    }
+    if word_is(in words, VERB_AT, in CMD_UPDATE) {
+        let before = pattern(word_number(in words, SIXTH_ARG), word_number(in words, FIFTH_ARG));
+        let after = pattern(word_number(in words, EIGHTH_ARG), word_number(in words, SEVENTH_ARG));
+        return Option::Some(update(
+            word_number(in words, FIRST_ARG),
+            word_number(in words, SECOND_ARG),
+            word_number(in words, THIRD_ARG),
+            word_number(in words, FOURTH_ARG),
+            sink before,
+            sink after,
+        ));
+    }
+    if word_is(in words, VERB_AT, in CMD_COMPENSATION) {
+        let image = pattern(word_number(in words, SIXTH_ARG), word_number(in words, FIFTH_ARG));
+        return Option::Some(compensation(
+            word_number(in words, FIRST_ARG),
+            word_number(in words, SECOND_ARG),
+            word_number(in words, THIRD_ARG),
+            word_number(in words, FOURTH_ARG),
+            sink image,
+            word_number(in words, SEVENTH_ARG),
+        ));
+    }
+    if word_is(in words, VERB_AT, in CMD_COMMIT) {
+        return Option::Some(commit(
+            word_number(in words, FIRST_ARG),
+            word_number(in words, SECOND_ARG),
+        ));
+    }
+    if word_is(in words, VERB_AT, in CMD_END) {
+        return Option::Some(end(
+            word_number(in words, FIRST_ARG),
+            word_number(in words, SECOND_ARG),
+        ));
+    }
+    Option::None
+}
+
+fn word_record_name(in words: ChunkSeq[ChunkSeq[u8]]) -> Str {
+    if word_is(in words, VERB_AT, in CMD_PAGE_IMAGE) {
+        return CMD_PAGE_IMAGE;
+    }
+    if word_is(in words, VERB_AT, in CMD_INSERT) {
+        return CMD_INSERT;
+    }
+    if word_is(in words, VERB_AT, in CMD_UPDATE) {
+        return CMD_UPDATE;
+    }
+    if word_is(in words, VERB_AT, in CMD_COMPENSATION) {
+        return CMD_COMPENSATION;
+    }
+    if word_is(in words, VERB_AT, in CMD_COMMIT) {
+        return CMD_COMMIT;
+    }
+    CMD_END
+}
+
+fn command(
+    inout st: Probe,
+    inout text: ChunkSeq[u8],
+    inout device: Device,
+    in words: ChunkSeq[ChunkSeq[u8]],
+) eff [Ffi[QuarryOs]] {
+    if word_is(in words, VERB_AT, in CMD_CREATE) {
+        text.extend(in CMD_CREATE.as_bytes());
+        match create(inout device, word_number(in words, FIRST_ARG)) {
+            Result::Ok(w) => {
+                st.log = w;
+                st.has_log = true;
+                text.extend(in " ok\n".as_bytes());
+            },
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_SCAN) {
+        text.extend(in CMD_SCAN.as_bytes());
+        match scan(in device, word_number(in words, FIRST_ARG)) {
+            Result::Ok(found) => match found {
+                Option::Some(s) => {
+                    push_scan(inout text, in s);
+                    st.last = s;
+                    st.has_last = true;
+                },
+                Option::None => {
+                    text.extend(in " ok none\n".as_bytes());
+                    st.has_last = false;
+                },
+            },
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_RESUME) {
+        text.extend(in CMD_RESUME.as_bytes());
+        if st.has_last {
+            st.log = resume(in st.last, word_number(in words, FIRST_ARG));
+            st.has_log = true;
+            text.extend(in " ok\n".as_bytes());
+        } else {
+            push_message(inout text, in NO_SCAN);
+        }
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_DECODE) {
+        text.extend(in CMD_DECODE.as_bytes());
+        let payload = word_hex(in words, FIRST_ARG);
+        match decode(in payload.as_slice()) {
+            Result::Ok(r) => {
+                text.extend(in " ok ".as_bytes());
+                push_record(inout text, in r);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_HEADER) {
+        text.extend(in CMD_HEADER.as_bytes());
+        let mut header = ChunkSeq::with_capacity[u8](HEADER_SLOT);
+        header.resize(HEADER_SLOT, 0);
+        encode_header(
+            word_number(in words, SECOND_ARG),
+            word_number(in words, THIRD_ARG),
+            inout header.as_slice_mut(),
+        );
+        let at = word_number(in words, FIRST_ARG) *% HEADER_SLOT;
+        match device_write_at(inout device, FileId::Wal, at, in header.as_slice()) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => {
+                text.extend(in " err ".as_bytes());
+                text.extend(in e.text.as_slice());
+                text.push(LINE_FEED);
+            },
+        }
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_WRITE) {
+        text.extend(in CMD_WRITE.as_bytes());
+        let data = pattern(word_number(in words, SECOND_ARG), word_number(in words, THIRD_ARG));
+        match device_write_at(
+            inout device,
+            FileId::Wal,
+            word_number(in words, FIRST_ARG),
+            in data.as_slice(),
+        ) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => {
+                text.extend(in " err ".as_bytes());
+                text.extend(in e.text.as_slice());
+                text.push(LINE_FEED);
+            },
+        }
+        return;
+    }
+    if word_is(in words, VERB_AT, in CMD_SET_LEN) {
+        text.extend(in CMD_SET_LEN.as_bytes());
+        match device_set_len(inout device, FileId::Wal, word_number(in words, FIRST_ARG)) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => {
+                text.extend(in " err ".as_bytes());
+                text.extend(in e.text.as_slice());
+                text.push(LINE_FEED);
+            },
+        }
+        return;
+    }
+    // The rest act on the log.
+    if st.has_log {
+        operate(inout st.log, inout text, inout device, in words);
+    } else {
+        text.extend(in word_name(in words).as_bytes());
+        push_message(inout text, in NO_LOG);
+    }
+}
+
+fn word_name(in words: ChunkSeq[ChunkSeq[u8]]) -> Str {
+    if word_is(in words, VERB_AT, in CMD_RESERVE) {
+        return CMD_RESERVE;
+    }
+    if word_is(in words, VERB_AT, in CMD_RELEASE) {
+        return CMD_RELEASE;
+    }
+    if word_is(in words, VERB_AT, in CMD_FLUSH_TO) {
+        return CMD_FLUSH_TO;
+    }
+    if word_is(in words, VERB_AT, in CMD_FLUSH) {
+        return CMD_FLUSH;
+    }
+    if word_is(in words, VERB_AT, in CMD_TRUNCATE) {
+        return CMD_TRUNCATE;
+    }
+    if word_is(in words, VERB_AT, in CMD_PAGE_IMAGE)
+        || word_is(in words, VERB_AT, in CMD_INSERT)
+        || word_is(in words, VERB_AT, in CMD_UPDATE)
+        || word_is(in words, VERB_AT, in CMD_COMPENSATION)
+        || word_is(in words, VERB_AT, in CMD_COMMIT)
+        || word_is(in words, VERB_AT, in CMD_END)
+    {
+        return word_record_name(in words);
+    }
+    CMD_UNKNOWN
+}
+
+fn operate(
+    inout log: Wal,
+    inout text: ChunkSeq[u8],
+    inout device: Device,
+    in words: ChunkSeq[ChunkSeq[u8]],
+) eff [Ffi[QuarryOs]] {
+    text.extend(in word_name(in words).as_bytes());
+    if word_is(in words, VERB_AT, in CMD_RESERVE) {
+        match reserve(
+            inout log,
+            word_number(in words, FIRST_ARG),
+            word_number(in words, SECOND_ARG),
+        ) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_RELEASE) {
+        release(inout log, word_number(in words, FIRST_ARG));
+        text.extend(in " ok\n".as_bytes());
+    } else if word_is(in words, VERB_AT, in CMD_FLUSH_TO) {
+        match flush_to(inout device, inout log, word_number(in words, FIRST_ARG)) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_FLUSH) {
+        match flush(inout device, inout log) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_TRUNCATE) {
+        match truncate(inout device, inout log) {
+            Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
+            Result::Err(e) => push_failure(inout text, in e),
+        }
+    } else {
+        match record_of(in words) {
+            Option::Some(r) => match append(inout log, in r) {
+                Result::Ok(lsn) => {
+                    text.extend(in " ok ".as_bytes());
+                    push_number(inout text, lsn);
+                    text.push(LINE_FEED);
+                },
+                Result::Err(e) => push_failure(inout text, in e),
+            },
+            Option::None => push_message(inout text, in "unknown operation"),
+        }
+    }
+}
+
+fn push_file(inout text: ChunkSeq[u8], in device: Device) eff [Ffi[QuarryOs]] {
+    text.extend(in "file wal ".as_bytes());
+    match device_len(in device, FileId::Wal) {
+        Result::Ok(n) => {
+            push_number(inout text, n);
+            text.push(SPACE);
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.resize(n, 0);
+            match device_read_at(in device, FileId::Wal, 0, inout bytes) {
+                Result::Ok(_) => push_bytes_hex(inout text, in bytes.as_slice()),
+                Result::Err(e) => text.extend(in e.text.as_slice()),
+            }
+        },
+        Result::Err(e) => text.extend(in e.text.as_slice()),
+    }
+    text.push(LINE_FEED);
+}
+
+fn run_script(in dir: Slice[u8], in script: Slice[u8]) -> bool eff [Ffi[QuarryOs], Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in script {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    let mut device = match open(in dir) {
+        Result::Ok(fs) => device_of_fs(sink fs),
+        Result::Err(e) => {
+            text.extend(in "open err ".as_bytes());
+            text.extend(in e.text.as_slice());
+            text.push(LINE_FEED);
+            return print(in text.as_slice());
+        },
+    };
+    text.extend(in "0 open ok\n".as_bytes());
+    let mut st = Probe {
+        has_log: false,
+        log: unopened(),
+        has_last: false,
+        last: nothing_scanned(),
+    };
+    push_length(inout text, in device);
+    for i in 0..lines.len() {
+        match lines.try_get(i) {
+            Option::Some(l) => {
+                let words = split_words(in l.as_slice());
+                push_number(inout text, i +% 1);
+                text.push(SPACE);
+                command(inout st, inout text, inout device, in words);
+                push_state(inout text, in st);
+                push_length(inout text, in device);
+            },
+            Option::None => {},
+        }
+    }
+    push_file(inout text, in device);
+    print(in text.as_slice())
+}
+
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        let _ = print(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let dir = argument(in args, DIR_ARGUMENT);
+    let script_path = argument(in args, SCRIPT_ARGUMENT);
+    match read_script(in script_path.as_slice()) {
+        Option::Some(script) => {
+            if run_script(in dir.as_slice(), in script.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            }
+        },
+        Option::None => EXIT_FAILED,
+    }
+}

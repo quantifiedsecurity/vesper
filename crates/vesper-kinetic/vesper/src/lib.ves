@@ -43,6 +43,7 @@ use self::morton::{
     spread as m_spread,
     spread21 as m_spread21,
 };
+use self::particle_diff::particle_diff_run as pd_run;
 use self::rigid_diff::gradients as rd_gradients;
 use self::rigid_val::simulate as rd_simulate;
 use self::rollback::{ConfirmOutcome, RewindOutcome, RollbackTicket, SnapshotRing};
@@ -55,6 +56,8 @@ use self::sap::{
 use self::sleep::{update_sleep_pass as s_update_sleep_pass, wake_island_pass as s_wake_island_pass};
 use self::soft::substeps as s_substeps;
 use self::solve::solve as r_solve;
+use self::engine::World;
+use self::soft_world::{SoftMesh, SoftWorld};
 use self::tile::{TiledBodies, from_records as k_tiles_from_records};
 use self::world::substeps as w_substeps;
 
@@ -1587,6 +1590,17 @@ pub fn rigid_diff_gradients(
     rd_gradients(in sf, in su, in seeds, inout r#out, inout st)
 }
 
+// The reverse-mode differentiable particle XPBD of `src/diff.rs`.
+pub fn diff_particle_run(
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    in seeds: Slice[f64],
+    inout r#out: Slice[f64],
+    inout st: Slice[u64],
+) -> u64 {
+    pd_run(in sf, in su, in seeds, inout r#out, inout st)
+}
+
 // ---------------------------------------------------------------------------
 // tile.rs `TiledBodies`, snapshot.rs `hash_world` and rollback.rs
 // `SnapshotRing`, as Vesper types (tile.ves, hash.ves, rollback.ves). The
@@ -1690,4 +1704,233 @@ pub fn confirm_outcome_into_ticket(sink o: ConfirmOutcome) -> Option[RollbackTic
 
 pub fn rewind_outcome_into_ticket(sink o: RewindOutcome) -> Option[RollbackTicket] {
     o.into_ticket()
+}
+
+// ---------------------------------------------------------------------------
+// world.rs `World` (scalar solver, Morton-cell broadphase), as a Vesper type
+// (engine.ves). Failures are the `EngineError` variants of the Rust
+// `StepError` of the same name; the `&'static str` reasons are codes
+// (engine.ves has the tables).
+
+pub copy enum EngineError {
+    InvalidConfig(u8),
+    InvalidBody {
+        body: usize,
+        field: u8,
+    },
+    UnknownCollider {
+        body: usize,
+        collider: u32,
+    },
+    InvalidJoint {
+        joint: usize,
+        reason: u8,
+    },
+    ContactOverflow {
+        capacity: usize,
+    },
+    Coloring(ColoringError),
+    TickOverflow,
+    SweepTooLarge {
+        body: usize,
+    },
+    InvalidMaterial(u8),
+}
+
+pub fn world_new(
+    in cfg_words: Slice[u32],
+    max_contacts: u64,
+    id: u64,
+    in records: Slice[u32],
+    in radii: Slice[u32],
+    in joint_words: Slice[u32],
+) -> World eff [Fail[EngineError]] {
+    self::engine::new(cfg_words, max_contacts, id, in records, in radii, in joint_words)
+}
+
+pub fn world_tick(in w: World) -> u64 {
+    w.tick()
+}
+
+pub fn world_id(in w: World) -> u64 {
+    w.id()
+}
+
+pub fn world_body_count(in w: World) -> u64 {
+    w.body_count()
+}
+
+pub fn world_layer_count(in w: World) -> u64 {
+    w.layer_count()
+}
+
+pub fn world_manifold_count(in w: World) -> u64 {
+    w.manifold_count()
+}
+
+pub fn world_read_body(in w: World, index: u64, inout dst: Slice[u32]) -> bool {
+    w.read_body(index, inout dst)
+}
+
+pub fn world_set_contact_material(
+    inout w: World,
+    static_f: u32,
+    dynamic_f: u32,
+    restitution: u32,
+) eff [Fail[EngineError]] {
+    w.set_contact_material(static_f, dynamic_f, restitution)
+}
+
+pub fn world_apply_dv(
+    inout w: World,
+    body: u64,
+    dvx: u32,
+    dvy: u32,
+    dvz: u32
+) eff [Fail[EngineError]] {
+    w.apply_velocity_change(body, dvx, dvy, dvz)
+}
+
+pub fn world_step(inout w: World) -> u64 eff [Fail[EngineError]] {
+    w.step()
+}
+
+pub fn world_header_into(inout w: World, inout dst: Slice[u8]) -> bool {
+    w.header_into(inout dst)
+}
+
+pub fn world_kinetic_energy(in w: World) -> f64 {
+    w.kinetic_energy()
+}
+
+pub fn world_potential_energy(in w: World) -> f64 {
+    w.potential_energy()
+}
+
+pub fn world_max_joint_error(in w: World) -> u32 {
+    w.max_joint_error()
+}
+
+pub fn world_max_penetration(in w: World) -> u32 {
+    w.max_penetration()
+}
+
+pub fn world_new_ring(
+    in w: World,
+    ring_id: u64,
+    capacity: u64
+) -> SnapshotRing eff [Fail[RollbackError]] {
+    w.new_ring(ring_id, capacity)
+}
+
+pub fn world_capture(
+    in w: World,
+    inout ring: SnapshotRing
+) -> RollbackTicket eff [Fail[RollbackError]] {
+    w.capture(inout ring)
+}
+
+pub fn world_rewind(
+    inout w: World,
+    inout ring: SnapshotRing,
+    sink ticket: RollbackTicket
+) -> RewindOutcome {
+    w.rewind(inout ring, sink ticket)
+}
+
+// ---------------------------------------------------------------------------
+// soft.rs `SoftWorld`, as a Vesper type (soft_world.ves). Reasons are codes.
+
+pub copy enum SoftFailure {
+    InvalidConfig(u8),
+    InvalidParticle {
+        particle: usize,
+    },
+    InvalidConstraint {
+        constraint: usize,
+        reason: u8,
+    },
+    Coloring(ColoringError),
+    NonFinite {
+        particle: usize,
+    },
+    TickOverflow,
+}
+
+pub fn soft_world_new(
+    in cfg: Slice[u32],
+    in particles: Slice[u32],
+    in constraints: Slice[u32]
+) -> SoftWorld eff [Fail[SoftFailure]] {
+    self::soft_world::new(in cfg, in particles, in constraints)
+}
+
+pub fn soft_world_tick(in w: SoftWorld) -> u64 {
+    w.tick()
+}
+
+pub fn soft_world_len(in w: SoftWorld) -> u64 {
+    w.len()
+}
+
+pub fn soft_world_layer_count(in w: SoftWorld) -> u64 {
+    w.layer_count()
+}
+
+pub fn soft_world_read_particle(in w: SoftWorld, i: u64, inout dst: Slice[u32]) -> bool {
+    w.read_particle(i, inout dst)
+}
+
+pub fn soft_world_step(inout w: SoftWorld) eff [Fail[SoftFailure]] {
+    w.step()
+}
+
+pub fn soft_world_hash_into(inout w: SoftWorld, inout dst: Slice[u8]) -> bool {
+    w.hash_into(inout dst)
+}
+
+pub fn soft_world_volume(in w: SoftWorld) -> f64 {
+    w.volume()
+}
+
+pub fn soft_world_rest_volume(in w: SoftWorld) -> f64 {
+    w.rest_volume()
+}
+
+pub fn soft_world_max_strain(in w: SoftWorld) -> u32 {
+    w.max_strain()
+}
+
+pub fn soft_tetrahedral_box(
+    origin_x: u32,
+    origin_y: u32,
+    origin_z: u32,
+    cell: u32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    mass: u32,
+    compliance: u32,
+    volume_compliance: u32,
+) -> SoftMesh eff [Fail[SoftFailure]] {
+    self::soft_world::tetrahedral_box(
+        origin_x,
+        origin_y,
+        origin_z,
+        cell,
+        nx,
+        ny,
+        nz,
+        mass,
+        compliance,
+        volume_compliance,
+    )
+}
+
+pub fn soft_mesh_particles(in m: SoftMesh) -> ChunkSeq[u32] {
+    m.particles()
+}
+
+pub fn soft_mesh_constraints(in m: SoftMesh) -> ChunkSeq[u32] {
+    m.constraints()
 }

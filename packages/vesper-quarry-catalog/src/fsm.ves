@@ -1,0 +1,94 @@
+// The free-space map page: the free page ids as a sorted list without
+// duplicates (a `BTreeSet<u64>`).
+use @vesper/quarry::{fsm_decode, fsm_encode};
+use @vesper/quarry-error::{StoreError, corrupt};
+
+const FSM_STATUS_OK: u64 = 0;
+const FSM_STATUS_KIND: u64 = 1;
+const FSM_STATUS_FIXED: u64 = 2;
+const FSM_STATUS_GROW: u64 = 3;
+
+// The index of the first element >= `page`.
+fn lower_bound(in free: ChunkSeq[u64], page: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = free.len();
+    while low < high {
+        let mid = low +% (high -% low) / 2;
+        if free.try_get(mid).unwrap_or(0) < page {
+            low = mid +% 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+pub fn free_contains(in free: ChunkSeq[u64], page: u64) -> bool {
+    let at = lower_bound(in free, page);
+    at < free.len() && free.try_get(at).unwrap_or(0) == page
+}
+
+// Adds `page`; true when it was not there.
+pub fn free_insert(inout free: ChunkSeq[u64], page: u64) -> bool {
+    let at = lower_bound(in free, page);
+    if at < free.len() && free.try_get(at).unwrap_or(0) == page {
+        return false;
+    }
+    free.push(page);
+    let mut i = free.len() -% 1;
+    while i > at {
+        let before = free.try_get(i -% 1).unwrap_or(0);
+        free.try_set(i, before);
+        i = i -% 1;
+    }
+    free.try_set(at, page);
+    true
+}
+
+// Removes `page`; true when it was there.
+pub fn free_remove(inout free: ChunkSeq[u64], page: u64) -> bool {
+    let at = lower_bound(in free, page);
+    if at >= free.len() || free.try_get(at).unwrap_or(0) != page {
+        return false;
+    }
+    let mut i = at;
+    while i +% 1 < free.len() {
+        let after = free.try_get(i +% 1).unwrap_or(0);
+        free.try_set(i, after);
+        i = i +% 1;
+    }
+    let _ = free.pop();
+    true
+}
+
+// Writes the map body of `free` into `page` (already formatted as the FSM page).
+pub fn fsm_encode_pages(inout page: ChunkSeq[u8], in free: ChunkSeq[u64]) {
+    fsm_encode(inout page.as_slice_mut(), in free.as_slice());
+}
+
+pub fn fsm_decode_pages(in page: Slice[u8]) -> Result[ChunkSeq[u64], StoreError] {
+    let mut pages = ChunkSeq::new[u64]();
+    let mut count = ChunkSeq::new[u64]();
+    count.push(0);
+    let mut status = fsm_decode(in page, inout pages.as_slice_mut(), inout count.as_slice_mut());
+    if status == FSM_STATUS_GROW {
+        pages.resize(count.try_get(0).unwrap_or(0), 0);
+        status = fsm_decode(in page, inout pages.as_slice_mut(), inout count.as_slice_mut());
+        if status != FSM_STATUS_OK {
+            return Result::Err(corrupt(in "free-space map"));
+        }
+    } else if status == FSM_STATUS_KIND {
+        return Result::Err(corrupt(in "free-space map kind"));
+    } else if status == FSM_STATUS_FIXED {
+        return Result::Err(corrupt(in "free-space map frees a fixed page"));
+    } else if status != FSM_STATUS_OK {
+        return Result::Err(corrupt(in "free-space map"));
+    }
+    // The decoder reports ascending distinct pages; the set keeps them so.
+    let mut free = ChunkSeq::new[u64]();
+    let wanted = count.try_get(0).unwrap_or(0);
+    for i in 0..wanted {
+        let _ = free_insert(inout free, pages.try_get(i).unwrap_or(0));
+    }
+    Result::Ok(free)
+}

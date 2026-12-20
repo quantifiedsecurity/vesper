@@ -356,12 +356,12 @@ fn cli_build_tee_package_checks_vsys_before_park() {
         let argv_vsys = vec![
             "vesper".to_string(),
             "build".to_string(),
-            "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout".to_string(),
+            "tests/fixtures/stage2_executable/vsys_stdout".to_string(),
             "--tee".to_string(),
             "--target".to_string(),
             "x86_64-unknown-linux-gnu".to_string(),
             "-o".to_string(),
-            "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout/vsys.out".to_string(),
+            "tests/fixtures/stage2_executable/vsys_stdout/vsys.out".to_string(),
         ];
         let ans_vsys = cli
             .prepared

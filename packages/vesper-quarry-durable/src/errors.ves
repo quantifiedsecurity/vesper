@@ -1,0 +1,100 @@
+// The error texts of crates/vesper-quarry/src/durable.rs, including the
+// `Display` of the pool and page errors they embed.
+use @vesper/quarry-device::{DeviceError, ErrorKind};
+use @vesper/quarry-pool::{PageError, PoolError, PoolFailure, page_error_name, pool_error_name};
+use @vesper/quarry-wal::{DbError, DbErrorKind, db_error, from_device};
+
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+
+pub fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+// `{head}{n}{tail}`.
+pub fn number_error(kind: DbErrorKind, in head: Str, n: u64, in tail: Str) -> DbError {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in head.as_bytes());
+    push_number(inout message, n);
+    message.extend(in tail.as_bytes());
+    DbError { kind, message }
+}
+
+// `{head}{detail}`.
+pub fn detail_error(kind: DbErrorKind, in head: Str, in detail: Slice[u8]) -> DbError {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in head.as_bytes());
+    message.extend(in detail);
+    DbError { kind, message }
+}
+
+// `Display` of the Rust `PoolError`: `pool {variant:?}`.
+pub fn pool_display(failure: PoolFailure) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "pool ".as_bytes());
+    text.extend(in pool_error_name(failure).as_bytes());
+    match failure.kind {
+        PoolError::PoolPage => {
+            text.push(OPEN_PAREN);
+            text.extend(in page_error_name(failure.page).as_bytes());
+            text.push(CLOSE_PAREN);
+        },
+        _ => {},
+    }
+    text
+}
+
+// `Display` of the Rust `PageError`: `page {variant:?}`.
+pub fn page_display(error: PageError) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "page ".as_bytes());
+    text.extend(in page_error_name(error).as_bytes());
+    text
+}
+
+// `pool_error` of durable.rs.
+pub fn pool_error(failure: PoolFailure) -> DbError {
+    match failure.kind {
+        PoolError::PoolPage => match failure.page {
+            PageError::PageFull => db_error(DbErrorKind::DbFull, in "page is full"),
+            PageError::PageSlotOutOfBounds => db_error(DbErrorKind::DbNotFound, in "no such slot"),
+            PageError::PageRecordSize => {
+                db_error(DbErrorKind::DbLimit, in "record size out of range")
+            },
+            _ => buffer_pool_error(failure),
+        },
+        _ => buffer_pool_error(failure),
+    }
+}
+
+fn buffer_pool_error(failure: PoolFailure) -> DbError {
+    let shown = pool_display(failure);
+    detail_error(DbErrorKind::DbCorrupt, in "buffer pool: ", in shown.as_slice())
+}
+
+pub fn pin_release_error(failure: PoolFailure) -> DbError {
+    let shown = pool_display(failure);
+    detail_error(DbErrorKind::DbCorrupt, in "pin release: ", in shown.as_slice())
+}
+
+pub fn dirty_release_error(failure: PoolFailure) -> DbError {
+    let shown = pool_display(failure);
+    detail_error(DbErrorKind::DbCorrupt, in "dirty release: ", in shown.as_slice())
+}
+
+// A device failure; a short read is not one here (callers map it first).
+pub fn device_failure(sink failure: DeviceError) -> DbError {
+    from_device(sink failure)
+}
+
+pub fn is_short_read(in failure: DeviceError) -> bool {
+    match failure.kind {
+        ErrorKind::ShortRead => true,
+        _ => false,
+    }
+}

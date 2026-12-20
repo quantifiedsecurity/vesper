@@ -1,0 +1,344 @@
+// OTLP ExportLogsServiceRequest to absolute OTAP scalar rows.
+// Each nonempty resource and scope contributes its attributes once.
+use self::{Error, LogRows, Node, Otlp, Table, NONE, ROOT, node};
+use @vesper/aegis::cbor::{
+    I64_MAX,
+    K_ARRAY,
+    K_BOOL,
+    K_BYTES,
+    K_FLOAT,
+    K_MAP,
+    K_NINT,
+    K_TEXT,
+    K_UINT,
+};
+use @vesper/beacon-arrow-values::encode_cell;
+use @vesper/beacon-arrow::cbor::SCAN_OK;
+use self::schema::{DROPPED, FIRST, Kind, LogField, SCHEMA_URL, SECOND};
+
+const MAX_ROWS: u64 = 65536;
+const MAX_SEVERITY: u64 = 24;
+const NULL: i64 = -1;
+const BYTE: u64 = 1;
+const SHORT: u64 = 2;
+const WORD: u64 = 4;
+const LONG: u64 = 8;
+const TRACE_BYTES: u64 = 16;
+const SPAN_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const VALUE_COLUMNS: u64 = 7;
+
+enum Value: u64 {
+    Empty = 0,
+    Text = 1,
+    Int = 2,
+    Double = 3,
+    Bool = 4,
+    Map = 5,
+    Array = 6,
+    Bytes = 7,
+}
+
+fn table() -> Table {
+    Table { rows: 0, sizes: ChunkSeq::new[i64](), bytes: ChunkSeq::new[u8]() }
+}
+
+fn require(ok: bool) eff [Fail[Error]] {
+    if !ok {
+        Fail::raise(Error::InvalidMessage);
+    }
+}
+
+// Index zero is the root and also the absent child. Only a missing node's
+// zero value, length and first index are used by the projection.
+fn field(in m: Otlp, parent: Node, tag: u64) -> Node eff [Fail[Error]] {
+    let mut i = parent.first;
+    while i != NONE {
+        let n = node(in m, i);
+        if n.tag == tag {
+            return n;
+        }
+        if n.tag > tag {
+            break;
+        }
+        i = n.next;
+    }
+    let mut absent = node(in m, ROOT);
+    absent.first = NONE;
+    absent
+}
+
+fn reserve(inout t.{sizes}: Table, size: i64, inout budget: u64) eff [Fail[Error]] {
+    let bytes = if size > 0 { wrapping_u64(size) } else { 0 };
+    if budget < LONG || bytes > budget -% LONG {
+        Fail::raise(Error::TooLarge);
+    }
+    budget = budget -% LONG -% bytes;
+    t.sizes.push(size);
+}
+
+fn number(inout t.{sizes, bytes}: Table, n: u64, width: u64, optional: bool, inout budget: u64)
+    eff [Fail[Error]] {
+    if optional && n == 0 {
+        reserve(inout t, NULL, inout budget);
+        return;
+    }
+    reserve(inout t, wrapping_i64(width), inout budget);
+    for i in 0..width {
+        t.bytes.push(wrapping_u8(wrapping_shr_u64(n, wrapping_u32(i *% BYTE_BITS))));
+    }
+}
+
+fn bytes(inout t.{sizes, bytes}: Table, in data: Slice[u8], inout budget: u64) eff [Fail[Error]] {
+    reserve(inout t, wrapping_i64(data.len()), inout budget);
+    t.bytes.extend(in data);
+}
+
+fn text(inout t.{sizes, bytes}: Table, in m: Otlp, n: Node, optional: bool, inout budget: u64)
+    eff [Fail[Error]] {
+    if n.len == 0 && optional {
+        reserve(inout t, NULL, inout budget);
+    } else {
+        bytes(inout t, in m.arena[n.start..n.start +% n.len], inout budget);
+    }
+}
+
+struct Cell {
+    nodes: ChunkSeq[u64],
+    strings: ChunkSeq[u8],
+    wire: ChunkSeq[u8],
+}
+
+fn pair(inout c.{nodes}: Cell, kind: u64, arg: u64) {
+    c.nodes.push(kind);
+    c.nodes.push(arg);
+}
+
+fn string(inout c.{nodes, strings}: Cell, in m: Otlp, n: Node, kind: u64) {
+    pair(inout c, kind, n.len);
+    c.strings.extend(in m.arena[n.start..n.start +% n.len]);
+}
+
+// Keep the same preorder as the Vesper CBOR codec. A map counts pairs.
+fn nested(inout c.{nodes, strings}: Cell, in m: Otlp, n: Node) eff [Fail[Error]] {
+    if n.kind == Kind::Array || n.kind == Kind::Map {
+        let map = n.kind == Kind::Map;
+        let slot = c.nodes.len() +% 1;
+        pair(inout c, if map { K_MAP } else { K_ARRAY }, 0);
+        let mut count: u64 = 0;
+        let mut i = n.first;
+        while i != NONE {
+            let item = node(in m, i);
+            let mut any = item;
+            if map {
+                string(inout c, in m, field(in m, item, FIRST), K_TEXT);
+                any = field(in m, item, SECOND);
+            }
+            require(any.first != NONE);
+            nested(inout c, in m, node(in m, any.first));
+            count = count +% 1;
+            i = item.next;
+        }
+        let _ = c.nodes.try_set(slot, count);
+    } else if n.kind == Kind::Text || n.kind == Kind::Bytes {
+        string(
+            inout c,
+            in m,
+            n,
+            if n.kind == Kind::Text {
+                K_TEXT
+            } else {
+                K_BYTES
+            },
+        );
+    } else if n.kind == Kind::Bool {
+        pair(inout c, K_BOOL, n.value);
+    } else if n.kind == Kind::Double {
+        pair(inout c, K_FLOAT, n.value);
+    } else if n.value <= I64_MAX {
+        pair(inout c, K_UINT, n.value);
+    } else {
+        pair(inout c, K_NINT, (0 -% n.value) -% 1);
+    }
+}
+
+fn serialized(inout t.{sizes, bytes}: Table, in m: Otlp, n: Node, inout budget: u64, inout c: Cell)
+    eff [Fail[Error]] {
+    c.nodes.clear();
+    c.strings.clear();
+    nested(inout c, in m, n);
+    require(encode_cell(in c.nodes.as_slice(), in c.strings.as_slice(), inout c.wire) == SCAN_OK);
+    bytes(inout t, in c.wire.as_slice(), inout budget);
+}
+
+fn value(inout t.{sizes, bytes}: Table, in m: Otlp, any: Node, inout budget: u64, inout c: Cell)
+    eff [Fail[Error]] {
+    if any.first == NONE {
+        require(any.tag == NONE);
+        number(inout t, Value::Empty, BYTE, false, inout budget);
+        for _i in 1..VALUE_COLUMNS {
+            reserve(inout t, NULL, inout budget);
+        }
+        return;
+    }
+    let n = node(in m, any.first);
+    let tag = if n.kind == Kind::Text {
+        Value::Text
+    } else if n.kind == Kind::Int64 {
+        Value::Int
+    } else if n.kind == Kind::Double {
+        Value::Double
+    } else if n.kind == Kind::Bool {
+        Value::Bool
+    } else if n.kind == Kind::Bytes {
+        Value::Bytes
+    } else if n.kind == Kind::Map {
+        Value::Map
+    } else {
+        Value::Array
+    };
+    number(inout t, tag, BYTE, false, inout budget);
+    for col in 1..VALUE_COLUMNS {
+        if col == Value::Text && tag == Value::Text {
+            text(inout t, in m, n, false, inout budget);
+        } else if (col == Value::Int || col == Value::Double) && col == tag {
+            number(inout t, n.value, LONG, false, inout budget);
+        } else if col == Value::Bool && tag == Value::Bool {
+            number(inout t, n.value, BYTE, false, inout budget);
+        } else if col == BINARY && tag == Value::Bytes {
+            text(inout t, in m, n, false, inout budget);
+        } else if col == SERIALIZED && (tag == Value::Map || tag == Value::Array) {
+            serialized(inout t, in m, n, inout budget, inout c);
+        } else {
+            reserve(inout t, NULL, inout budget);
+        }
+    }
+}
+
+const BINARY: u64 = 5;
+const SERIALIZED: u64 = 6;
+
+fn attributes(inout t: Table, in m: Otlp, parent: Node, id: u64, inout budget: u64, inout c: Cell)
+    eff [Fail[Error]] {
+    let mut i = parent.first;
+    while i != NONE {
+        let entry = node(in m, i);
+        if entry.kind == Kind::KeyValue {
+            if t.rows >= MAX_ROWS {
+                Fail::raise(Error::TooLarge);
+            }
+            let any = field(in m, entry, SECOND);
+            require(any.first != NONE);
+            number(inout t, id, SHORT, false, inout budget);
+            text(inout t, in m, field(in m, entry, FIRST), false, inout budget);
+            value(inout t, in m, any, inout budget, inout c);
+            t.rows = t.rows +% 1;
+        }
+        i = entry.next;
+    }
+}
+
+fn record(inout t: Table, in m: Otlp, log: Node, inout budget: u64, inout c: Cell)
+    eff [Fail[Error]] {
+    let time = field(in m, log, LogField::Time);
+    let observed = field(in m, log, LogField::Observed);
+    let trace = field(in m, log, LogField::TraceId);
+    let span = field(in m, log, LogField::SpanId);
+    let severity = field(in m, log, LogField::Severity);
+    require(time.value <= I64_MAX && observed.value <= I64_MAX && severity.value <= MAX_SEVERITY);
+    require(trace.len == 0 || trace.len == TRACE_BYTES);
+    require(span.len == 0 || span.len == SPAN_BYTES);
+    number(inout t, time.value, LONG, true, inout budget);
+    number(inout t, observed.value, LONG, true, inout budget);
+    text(inout t, in m, trace, true, inout budget);
+    text(inout t, in m, span, true, inout budget);
+    number(inout t, severity.value, WORD, false, inout budget);
+    text(inout t, in m, field(in m, log, LogField::SeverityText), true, inout budget);
+    value(inout t, in m, field(in m, log, LogField::Body), inout budget, inout c);
+    number(inout t, field(in m, log, LogField::Dropped).value, WORD, true, inout budget);
+    number(inout t, field(in m, log, LogField::Flags).value, WORD, true, inout budget);
+    text(inout t, in m, field(in m, log, LogField::Event), true, inout budget);
+    t.rows = t.rows +% 1;
+}
+
+pub fn project(in m: Otlp, limit: u64, bytes: u64) -> LogRows eff [Fail[Error]] {
+    let root = node(in m, ROOT);
+    if root.kind != Kind::Logs {
+        Fail::raise(Error::WrongField);
+    }
+    let mut budget = bytes;
+    let mut c = Cell {
+        nodes: ChunkSeq::new[u64](),
+        strings: ChunkSeq::new[u8](),
+        wire: ChunkSeq::new[u8](),
+    };
+    let mut result = LogRows {
+        logs: table(),
+        resources: table(),
+        scopes: table(),
+        attributes: table(),
+    };
+    let mut rid: u64 = 0;
+    let mut sid: u64 = 0;
+    let mut r = root.first;
+    while r != NONE {
+        let group = node(in m, r);
+        let resource = field(in m, group, FIRST);
+        let url = field(in m, group, SCHEMA_URL);
+        let dropped = field(in m, resource, SECOND);
+        let mut used = false;
+        let mut s = group.first;
+        while s != NONE {
+            let sg = node(in m, s);
+            s = sg.next;
+            if sg.kind != Kind::ScopeLogs {
+                continue;
+            }
+            let scope = field(in m, sg, FIRST);
+            let name = field(in m, scope, FIRST);
+            let version = field(in m, scope, SECOND);
+            let count = field(in m, scope, DROPPED);
+            let schema = field(in m, sg, SCHEMA_URL);
+            let mut seen = false;
+            let mut i = sg.first;
+            while i != NONE {
+                let log = node(in m, i);
+                i = log.next;
+                if log.kind != Kind::Log {
+                    continue;
+                }
+                let id = result.logs.rows;
+                if id >= limit || id >= MAX_ROWS {
+                    Fail::raise(Error::TooLarge);
+                }
+                if !used {
+                    attributes(inout result.resources, in m, resource, rid, inout budget, inout c);
+                    used = true;
+                }
+                if !seen {
+                    attributes(inout result.scopes, in m, scope, sid, inout budget, inout c);
+                    seen = true;
+                }
+                attributes(inout result.attributes, in m, log, id, inout budget, inout c);
+                number(inout result.logs, id, SHORT, false, inout budget);
+                number(inout result.logs, rid, SHORT, false, inout budget);
+                text(inout result.logs, in m, url, true, inout budget);
+                number(inout result.logs, dropped.value, WORD, true, inout budget);
+                number(inout result.logs, sid, SHORT, false, inout budget);
+                text(inout result.logs, in m, name, true, inout budget);
+                text(inout result.logs, in m, version, true, inout budget);
+                number(inout result.logs, count.value, WORD, true, inout budget);
+                text(inout result.logs, in m, schema, true, inout budget);
+                record(inout result.logs, in m, log, inout budget, inout c);
+            }
+            if seen {
+                sid = sid +% 1;
+            }
+        }
+        if used {
+            rid = rid +% 1;
+        }
+        r = group.next;
+    }
+    result
+}

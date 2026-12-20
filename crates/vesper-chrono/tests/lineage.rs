@@ -79,6 +79,51 @@ fn chains_ancestry_and_terminal_rules() {
 }
 
 #[test]
+fn exhausted_first_mint_fixes_the_truncated_window_base() {
+    let mut lineage = ObligationLineage::for_truncated_log();
+    lineage.record(7, hop(1, HopKind::SinkMove)).unwrap();
+    assert_eq!(
+        lineage.record(u64::MAX, hop(2, HopKind::Mint { parent: None })),
+        Err(LineageError::IdExhausted)
+    );
+    // The base is committed before checking the successor. The rejected
+    // mint consumes neither sequence 2 nor the next automatic ID.
+    assert_eq!(lineage.mint(2, 0, 1, None), Ok(1));
+    assert_eq!(lineage.truncated().collect::<Vec<_>>(), [7]);
+    assert_eq!(lineage.open_obligations(), [1]);
+}
+
+#[test]
+fn truncated_maximum_id_preserves_successor_overflow_behavior() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut lineage = ObligationLineage::for_truncated_log();
+    lineage.record(u64::MAX, hop(1, HopKind::SinkMove)).unwrap();
+    let automatic = catch_unwind(AssertUnwindSafe(|| lineage.mint(2, 0, 1, None)));
+    let explicit = catch_unwind(AssertUnwindSafe(|| {
+        lineage.record(1, hop(2, HopKind::Mint { parent: None }))
+    }));
+    // Overflow checks can be configured independently of debug assertions.
+    let overflow = catch_unwind(|| std::hint::black_box(u64::MAX) + 1);
+    if overflow.is_err() {
+        assert!(automatic.is_err() && explicit.is_err());
+    } else {
+        assert_eq!(
+            automatic.unwrap(),
+            Err(LineageError::UnknownObligation { obligation_id: 0 })
+        );
+        assert_eq!(
+            explicit.unwrap(),
+            Err(LineageError::NonMonotonicId {
+                expected: 0,
+                got: 1
+            })
+        );
+    }
+    assert_eq!(lineage.truncated().collect::<Vec<_>>(), [u64::MAX]);
+    assert!(lineage.is_empty());
+}
+
+#[test]
 fn wire_tags_roundtrip_and_malformed_records_fail() {
     for kind in [
         HopKind::Mint { parent: None },

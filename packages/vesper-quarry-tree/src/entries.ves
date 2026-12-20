@@ -1,0 +1,109 @@
+// `Entries`: row versions in the word stream the leaf primitives read and
+// write (`leaf::read_entries`, `leaf::build`, `leaf::insert`). One entry is
+// `HEAD_WORDS` words (row id, inverted timestamp, tombstone flag) and then
+// `COL_WORDS` words per column: a kind (`COL_NULL`, `COL_FIXED` or `COL_VAR`)
+// and two words; a fixed value is its bits in the first, a variable-width one
+// is `(offset, length)` of the set's byte pool.
+use self::Key;
+use self::leaf::{
+    COL_FIXED,
+    COL_FIRST,
+    COL_KIND,
+    COL_LENGTH,
+    COL_NULL,
+    COL_VAR,
+    COL_WORDS,
+    ENTRY_INV_TS,
+    ENTRY_ROWID,
+    ENTRY_TOMB,
+    HEAD_WORDS,
+};
+
+pub affine struct Entries {
+    pub ncols: u64,
+    // The number of entries in `flat`.
+    pub n: u64,
+    pub flat: ChunkSeq[u64],
+    pub pool: ChunkSeq[u8],
+}
+
+pub fn entries_new(ncols: u64) -> Entries {
+    Entries { ncols, n: 0, flat: ChunkSeq::new[u64](), pool: ChunkSeq::new[u8]() }
+}
+
+pub fn stride(ncols: u64) -> u64 {
+    HEAD_WORDS +% (COL_WORDS *% ncols)
+}
+
+pub fn word(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
+
+pub fn entries_len(in e: Entries) -> u64 {
+    e.n
+}
+
+pub fn key_at(in e: Entries, i: u64) -> Key {
+    let at = i *% stride(e.ncols);
+    Key {
+        rowid: word(e.flat.as_slice(), at +% ENTRY_ROWID),
+        inv_ts: word(e.flat.as_slice(), at +% ENTRY_INV_TS)
+    }
+}
+
+pub fn is_tomb(in e: Entries, i: u64) -> bool {
+    word(e.flat.as_slice(), (i *% stride(e.ncols)) +% ENTRY_TOMB) != 0
+}
+
+// Heap bytes of the variable-width values of entry `i`.
+pub fn var_bytes_at(in e: Entries, i: u64) -> u64 {
+    var_bytes_of(e.flat.as_slice(), e.ncols, i, i +% 1)
+}
+
+// Variable-width bytes of entries `lo..hi` of the stream `flat`.
+pub fn var_bytes_of(in flat: Slice[u64], ncols: u64, lo: u64, hi: u64) -> u64 {
+    let st = stride(ncols);
+    let mut total: u64 = 0;
+    for i in lo..hi {
+        for c in 0..ncols {
+            let at = (i *% st) +% HEAD_WORDS +% (COL_WORDS *% c);
+            if word(flat, at +% COL_KIND) == COL_VAR {
+                total = total +% word(flat, at +% COL_LENGTH);
+            }
+        }
+    }
+    total
+}
+
+// Appends entry `i` of `src` (same column count), copying its variable-width
+// bytes into this set's pool.
+pub fn push_entry(inout dst.{flat, n, pool}: Entries, in src: Entries, i: u64) {
+    let at = i *% stride(src.ncols);
+    for k in 0..HEAD_WORDS {
+        dst.flat.push(word(src.flat.as_slice(), at +% k));
+    }
+    for c in 0..src.ncols {
+        let col_at = at +% HEAD_WORDS +% (COL_WORDS *% c);
+        let kind = word(src.flat.as_slice(), col_at +% COL_KIND);
+        let first = word(src.flat.as_slice(), col_at +% COL_FIRST);
+        let len = word(src.flat.as_slice(), col_at +% COL_LENGTH);
+        dst.flat.push(kind);
+        if kind == COL_VAR {
+            dst.flat.push(dst.pool.len());
+            dst.pool.extend(in src.pool[first..first +% len]);
+        } else {
+            dst.flat.push(first);
+        }
+        dst.flat.push(len);
+    }
+    dst.n = dst.n +% 1;
+}
+
+// Entries `lo..hi` of `src` as a new set.
+pub fn entries_range(in src: Entries, lo: u64, hi: u64) -> Entries {
+    let mut res = entries_new(src.ncols);
+    for i in lo..hi {
+        push_entry(inout res, in src, i);
+    }
+    res
+}

@@ -1,0 +1,329 @@
+// @vesper/shadow: the differential shadow harness of the design (§29.3, `@differential_shadow`).
+//
+// `run` executes a legacy implementation and its replacement over the same inputs and reports the
+// first input on which their outcomes differ, where an outcome is a returned value or a builtin
+// failure (a runtime fault or an arithmetic overflow, the Vesper counterpart of a Rust panic).
+// Inputs are the caller's boundary cases followed by cases drawn from a seeded SplitMix64 stream,
+// so every report is reproducible from `(seed, case)`.
+//
+// Finite differential testing is not an equivalence proof; every report says so. `run` executes
+// the legacy side in the calling process with no isolation.
+pub const DEFAULT_SEED: u64 = 0x5eed_f00d;
+pub const DEFAULT_CASES: u64 = 10_000;
+
+pub copy struct ShadowConfig {
+    pub seed: u64,
+    // Generated cases after the boundary cases.
+    pub cases: u64,
+}
+
+pub fn default_config() -> ShadowConfig {
+    ShadowConfig { seed: DEFAULT_SEED, cases: DEFAULT_CASES }
+}
+
+const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+const MIX_FIRST: u64 = 0xbf58_476d_1ce4_e5b9;
+const MIX_SECOND: u64 = 0x94d0_49bb_1331_11eb;
+const SHIFT_FIRST: u64 = 30;
+const SHIFT_SECOND: u64 = 27;
+const SHIFT_FINAL: u64 = 31;
+const TOP_BYTE_SHIFT: u64 = 56;
+// One draw in four keeps the caller's prefix.
+const PREFIX_DRAW_MASK: u64 = 3;
+
+// The deterministic input source: SplitMix64.
+pub copy struct SplitMix64 {
+    state: u64,
+}
+
+pub fn rng_new(seed: u64) -> SplitMix64 {
+    SplitMix64 { state: seed }
+}
+
+pub fn next_u64(inout rng: SplitMix64) -> u64 {
+    rng.state = wrapping_add(rng.state, GAMMA);
+    let z1 = wrapping_mul(rng.state ^ (rng.state >> SHIFT_FIRST), MIX_FIRST);
+    let z2 = wrapping_mul(z1 ^ (z1 >> SHIFT_SECOND), MIX_SECOND);
+    z2 ^ (z2 >> SHIFT_FINAL)
+}
+
+// Uniform in `0..=max` (bias is irrelevant for test generation).
+pub fn below_or_eq(inout rng: SplitMix64, max: u64) -> u64 {
+    let draw = next_u64(inout rng);
+    // `max + 1` wraps to zero exactly when `max` is the largest word: every draw is in range.
+    let n = wrapping_add(max, 1);
+    if n == 0 {
+        return draw;
+    }
+    draw % n
+}
+
+// A byte vector of length `0..=max_len`. One draw in four copies a caller-provided prefix (for
+// example a valid header magic) so the generator reaches past early rejections.
+pub fn bytes(inout rng: SplitMix64, max_len: u64, in prefix: Slice[u8]) -> ChunkSeq[u8] {
+    let len = below_or_eq(inout rng, max_len);
+    let keep_prefix = next_u64(inout rng) & PREFIX_DRAW_MASK == 0;
+    let mut result = ChunkSeq::new[u8]();
+    for i in 0..len {
+        // A byte copied from the prefix draws nothing, as in the Rust generator.
+        let b = match prefix.try_get(i) {
+            Option::Some(p) if keep_prefix => p,
+            _ => wrapping_u8(next_u64(inout rng) >> TOP_BYTE_SHIFT),
+        };
+        result.push(b);
+    }
+    result
+}
+
+// How a side failed on an input: the Vesper counterpart of a Rust panic.
+pub copy enum PanicKind {
+    RuntimeFault,
+    ArithmeticFault,
+}
+
+// The observed result of running one side on one input.
+pub copy enum Outcome[O: mod copy] {
+    Returned(O),
+    Failed(PanicKind),
+}
+
+// Whether two outcomes are the same observation.
+pub fn same_outcome[O: mod copy + Eq](a: Outcome[O], b: Outcome[O]) -> bool {
+    match a {
+        Outcome::Returned(x) => match b {
+            Outcome::Returned(y) => x == y,
+            Outcome::Failed(_) => false,
+        },
+        Outcome::Failed(p) => match b {
+            Outcome::Failed(q) => p == q,
+            Outcome::Returned(_) => false,
+        },
+    }
+}
+
+// The first case on which the two sides disagree. The input is not stored: `case_input`
+// regenerates it from `(seed, case)`.
+pub copy struct Divergence[O: mod copy] {
+    // 0-based case index (boundary cases first, then generated ones).
+    pub case: u64,
+    pub legacy: Outcome[O],
+    pub replacement: Outcome[O],
+}
+
+// Why hardware isolation was not used.
+pub copy enum Isolation {
+    // The legacy side ran in this process; MPK/PKRU and POR_EL0 domains were not exercised.
+    Unavailable,
+}
+
+pub copy struct ShadowReport[O: mod copy] {
+    pub seed: u64,
+    pub cases_run: u64,
+    pub divergence: Option[Divergence[O]],
+    pub isolation: Isolation,
+}
+
+pub fn limitation() -> Str {
+    "finite differential testing over generated inputs is not an equivalence proof"
+}
+
+// `true` when no divergence was found.
+pub fn agreed[O: mod copy](in r: ShadowReport[O]) -> bool {
+    match r.divergence {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+fn observe[I: mod affine, O: mod copy](
+    f: fn(in I) -> O eff [Fail[RuntimeError], Fail[ArithOverflow]],
+    in input: I,
+) -> Outcome[O] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            Outcome::Returned[O](f(in input))
+        } with {
+            return v => v,
+            raise(_, _) => Outcome::Failed[O](PanicKind::ArithmeticFault),
+        }
+    } with {
+        return v => v,
+        raise(_, _) => Outcome::Failed[O](PanicKind::RuntimeFault),
+    }
+}
+
+fn check[I: mod affine, O: mod copy + Eq](
+    legacy: fn(in I) -> O eff [Fail[RuntimeError], Fail[ArithOverflow]],
+    replacement: fn(in I) -> O eff [Fail[RuntimeError], Fail[ArithOverflow]],
+    in input: I,
+    case: u64,
+) -> Option[Divergence[O]] {
+    let l = observe(legacy, in input);
+    let r = observe(replacement, in input);
+    if same_outcome(l, r) {
+        return Option::None;
+    }
+    Option::Some(Divergence { case, legacy: l, replacement: r })
+}
+
+// Run `legacy` and `replacement` on every boundary case, then on `config.cases` inputs drawn by
+// `generate`, stopping at the first divergence.
+pub fn run[I: mod affine, O: mod copy + Eq](
+    config: ShadowConfig,
+    in boundary: ChunkSeq[I],
+    generate: fn(inout SplitMix64) -> I,
+    legacy: fn(in I) -> O eff [Fail[RuntimeError], Fail[ArithOverflow]],
+    replacement: fn(in I) -> O eff [Fail[RuntimeError], Fail[ArithOverflow]],
+) -> ShadowReport[O] {
+    let mut rng = rng_new(config.seed);
+    let mut case: u64 = 0;
+    let boundary_len = boundary.len();
+    for i in 0..boundary_len {
+        match boundary.try_get(i) {
+            Option::Some(input) => {
+                match check(legacy, replacement, in input, case) {
+                    Option::Some(d) => {
+                        return ShadowReport {
+                            seed: config.seed,
+                            cases_run: wrapping_add(case, 1),
+                            divergence: Option::Some(d),
+                            isolation: Isolation::Unavailable,
+                        };
+                    },
+                    Option::None => {},
+                }
+            },
+            Option::None => {},
+        }
+        case = wrapping_add(case, 1);
+    }
+    for _g in 0..config.cases {
+        let input = generate(inout rng);
+        match check(legacy, replacement, in input, case) {
+            Option::Some(d) => {
+                return ShadowReport {
+                    seed: config.seed,
+                    cases_run: wrapping_add(case, 1),
+                    divergence: Option::Some(d),
+                    isolation: Isolation::Unavailable,
+                };
+            },
+            Option::None => {},
+        }
+        case = wrapping_add(case, 1);
+    }
+    ShadowReport {
+        seed: config.seed,
+        cases_run: case,
+        divergence: Option::None,
+        isolation: Isolation::Unavailable,
+    }
+}
+
+// The input of case `case`, regenerated from the boundary cases and the seeded stream. `generate`
+// must be the function the run used. `None` for a boundary case: its input is the slot `case` of
+// the boundary sequence given to `run`, which the caller still holds.
+pub fn case_input[I: mod affine](
+    config: ShadowConfig,
+    in boundary: ChunkSeq[I],
+    generate: fn(inout SplitMix64) -> I,
+    case: u64,
+) -> Option[I] {
+    let boundary_len = boundary.len();
+    if case < boundary_len {
+        return Option::None;
+    }
+    let mut rng = rng_new(config.seed);
+    let skip = wrapping_sub(case, boundary_len);
+    for _i in 0..skip {
+        let _ = generate(inout rng);
+    }
+    Option::Some(generate(inout rng))
+}
+
+fn without_chunk(in src: Slice[u8], start: u64, chunk: u64) -> ChunkSeq[u8] {
+    let mut kept = ChunkSeq::new[u8]();
+    let end = wrapping_add(start, chunk);
+    let len = src.len();
+    for i in 0..len {
+        if i < start || i >= end {
+            match src.try_get(i) {
+                Option::Some(b) => {
+                    kept.push(b);
+                },
+                Option::None => {},
+            }
+        }
+    }
+    kept
+}
+
+fn with_byte(in src: Slice[u8], at: u64, value: u8) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    let len = src.len();
+    for i in 0..len {
+        match src.try_get(i) {
+            Option::Some(b) => {
+                copy.push(if i == at { value } else { b });
+            },
+            Option::None => {},
+        }
+    }
+    copy
+}
+
+fn to_seq(in src: Slice[u8]) -> ChunkSeq[u8] {
+    without_chunk(in src, 0, 0)
+}
+
+// Greedy shrink of a diverging byte input: delete chunks, then lower bytes, keeping any candidate
+// on which `diverges` still holds. Terminates because every accepted step strictly decreases
+// (length, byte sum) in shortlex order.
+pub fn shrink_bytes(in input: ChunkSeq[u8], diverges: fn(in ChunkSeq[u8]) -> bool) -> ChunkSeq[u8] {
+    let mut best = to_seq(in input.as_slice());
+    let first = best.len();
+    let mut chunk = wrapping_add(first >> 1, first & 1);
+    if chunk == 0 {
+        chunk = 1;
+    }
+    loop {
+        if chunk == 0 || best.len() == 0 {
+            break;
+        }
+        let mut at: u64 = 0;
+        loop {
+            if wrapping_add(at, chunk) > best.len() {
+                break;
+            }
+            let candidate = without_chunk(in best.as_slice(), at, chunk);
+            if diverges(in candidate) {
+                best = candidate;
+            } else {
+                at = wrapping_add(at, 1);
+            }
+        }
+        chunk = chunk >> 1;
+    }
+    let n = best.len();
+    for i in 0..n {
+        let mut lo: u64 = 0;
+        let mut hi: u64 = match best.try_get(i) {
+            Option::Some(b) => widen_u64(b),
+            Option::None => 0,
+        };
+        loop {
+            if lo >= hi {
+                break;
+            }
+            let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+            let candidate = with_byte(in best.as_slice(), i, wrapping_u8(mid));
+            if diverges(in candidate) {
+                best = candidate;
+                hi = mid;
+            } else {
+                lo = wrapping_add(mid, 1);
+            }
+        }
+    }
+    best
+}

@@ -336,6 +336,7 @@ structure InstalledBinding (search : LocalSearch) (seed : Seeds) (r : NestedLoca
     (body : Body) (b : SessionBuilder) (lanes : Nat) (answer : BindingResult) : Prop where
   scope : Scoped answer.body
   live : answer.slot.toNat < answer.body.svar.size
+  newSlot : answer.fresh = true → answer.slot = body.svar.size.toUInt64
   found : ∀ key, boundSlot answer.body key =
     if key = r.name then answer.slot else boundSlot body key
   fresh : answer.fresh = true ↔ ∀ j : Nat, j < body.snames.size → body.snames[j]? ≠ some r.name
@@ -375,7 +376,7 @@ theorem graph_binding (search : LocalSearch) (seed : Seeds) (r : NestedLocalRow)
   · obtain ⟨width,room⟩ := space (missing.mp fresh)
     obtain ⟨next,step⟩ := initialize_register seed b r.lane lanes room
     refine ⟨⟨body.svar.size.toUInt64,true,zeroBinding body b r,next⟩,
-      slot_installed _ _ _ _ scope width,?_,?_,⟨fun _ => missing.mp fresh,fun _ => rfl⟩,
+      slot_installed _ _ _ _ scope width,?_,fun _ => rfl,?_,⟨fun _ => missing.mp fresh,fun _ => rfl⟩,
       ⟨rfl,step⟩,4,bind_new body b next r lanes search seed step small fresh⟩
     · have size : body.svar.size.toUInt64.toNat = body.svar.size := Nat.mod_eq_of_lt scope.width
       simp only [zeroBinding,localBinding,slotBody,Array.size_push,size,Nat.lt_succ_self]
@@ -383,7 +384,7 @@ theorem graph_binding (search : LocalSearch) (seed : Seeds) (r : NestedLocalRow)
       exact (slot_resolves body r.name key _ _ scope).trans (by simp only [eq_comm (a := r.name)])
   · let slot := boundSlot body r.name
     obtain ⟨valid,same,lookup⟩ := reused_scope body r slot scope
-    refine ⟨⟨slot,false,reusedBinding body r slot,b⟩,valid,?_,?_,
+    refine ⟨⟨slot,false,reusedBinding body r slot,b⟩,valid,?_,by simp,?_,
       ⟨fun h => by contradiction,fun h => (fresh (missing.mpr h)).elim⟩,
       ⟨rfl,rfl⟩,10,bind_existing body b r search seed slot small rfl fresh⟩
     · change slot.toNat < (reusedBinding body r slot).svar.size

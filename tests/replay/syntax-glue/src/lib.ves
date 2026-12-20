@@ -1,0 +1,259 @@
+// The replay of the table entries of @vesper/front: each recorded call parses
+// a source again, folds the rows of the result into one digest, and the digest
+// must be the one recorded from the Rust parser's table twin (`parse_core_cst`,
+// `parse_surface_cst`, `parse_template_cst`, `parse_recovery` and
+// `macro_source::parse` of the vesper-syntax crate at main 21137b84). The
+// sources are those the vesper-syntax tests fed those entries, with the limits
+// they passed.
+//
+// A source is an `s` token (its bytes in hex) or an `r` token for a source
+// that repeats one unit: `r<prefix hex>.<unit hex>.<count hex>.<suffix hex>`.
+use @vesper/front::{
+    macro_source_tables,
+    parse_editor_tables,
+    parse_surface_tables,
+    parse_tables,
+    parse_tables_with_packed_limits,
+    parse_template_tables,
+};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_bytes,
+    decode_word,
+    index,
+    matches,
+    name,
+    parse_hex,
+    push_word,
+};
+
+// The functions of the goldens.
+pub const FN_PARSE_TABLES: Str = "parse_tables";
+// Calls whose recorded digest the front end does not give yet: each must still
+// differ, and the call is moved to `parse_tables` when it starts to match.
+pub const FN_DECLINED_PARSE_TABLES: Str = "declined_parse_tables";
+pub const FN_PARSE_TABLES_WITH_LIMITS: Str = "parse_tables_with_packed_limits";
+pub const FN_PARSE_SURFACE_TABLES: Str = "parse_surface_tables";
+pub const FN_PARSE_TEMPLATE_TABLES: Str = "parse_template_tables";
+pub const FN_PARSE_EDITOR_TABLES: Str = "parse_editor_tables";
+pub const FN_MACRO_SOURCE_TABLES: Str = "macro_source_tables";
+
+// The argument places of a call: the source, then the packed words.
+const ARG_SOURCE: u64 = 0;
+const ARG_FIRST: u64 = 1;
+const ARG_SECOND: u64 = 2;
+
+// The fold of the rows: the seed and the multiplier of the recorder.
+const DIGEST_SEED: u64 = 7;
+const DIGEST_MULTIPLIER: u64 = 1099511628211;
+
+// The `r` token: its marker, the separator of its four parts, and the digits
+// of a hex byte.
+const REPEAT_MARK: u8 = 114;
+const PART_SEPARATOR: u8 = 46;
+const HEX_BYTE_DIGITS: u64 = 2;
+const HEX_RADIX: u64 = 16;
+const ZERO_CHAR: u64 = 48;
+const LETTER_BASE: u64 = 87;
+const ASCII_NINE: u8 = 57;
+
+fn hex_value(b: u8) -> u64 {
+    let v = widen_u64(b);
+    if b <= ASCII_NINE {
+        v -% ZERO_CHAR
+    } else {
+        v -% LETTER_BASE
+    }
+}
+
+fn push_hex_bytes(inout dest: ChunkSeq[u8], in hex: Slice[u8]) {
+    let mut i: u64 = 0;
+    while(i +% 1) < hex.len() {
+        let hi = hex_value(hex.try_get(i).unwrap_or(0));
+        let lo = hex_value(hex.try_get(i +% 1).unwrap_or(0));
+        dest.push(wrapping_u8((hi *% HEX_RADIX) +% lo));
+        i = i +% HEX_BYTE_DIGITS;
+    }
+}
+
+// The text of UTF-8 bytes (`""` for bytes that are not UTF-8).
+fn utf8(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+// The text of the hex digits of a part of an `r` token.
+fn part_text(in hex: Slice[u8]) -> String {
+    let mut bytes = ChunkSeq::new[u8]();
+    push_hex_bytes(inout bytes, in hex);
+    utf8(in bytes.as_slice())
+}
+
+// The text of an `r` token: its prefix, then the unit `count` times, then its
+// suffix. The text is built from whole pieces, because decoding a megabyte at
+// once through `String::from_utf8` costs many times its size in memory.
+fn repeated_text(in tok: Slice[u8]) -> String {
+    let mut cuts = ChunkSeq::new[u64]();
+    for i in 0..tok.len() {
+        if tok.try_get(i).unwrap_or(0) == PART_SEPARATOR {
+            cuts.push(i);
+        }
+    }
+    let first = cuts.try_get(0).unwrap_or(0);
+    let second = cuts.try_get(1).unwrap_or(0);
+    let third = cuts.try_get(2).unwrap_or(0);
+    let prefix = part_text(in tok[1..first]);
+    let unit = part_text(in tok[(first +% 1)..second]);
+    let count = parse_hex(in tok[(second +% 1)..third]);
+    let suffix = part_text(in tok[(third +% 1)..tok.len()]);
+    let mut text = String::new();
+    text.reserve((prefix.len() +% (unit.len() *% count)) +% suffix.len());
+    text.push_str(in prefix.as_str());
+    // The unit repeated `count` times, by doubling: one `push_str` per set bit
+    // of `count`, so a megabyte takes a few dozen calls.
+    let mut power = String::new();
+    power.push_str(in unit.as_str());
+    let mut rest = count;
+    while rest != 0 {
+        if (rest & 1) == 1 {
+            text.push_str(in power.as_str());
+        }
+        rest = rest >> 1;
+        if rest != 0 {
+            let mut doubled = String::new();
+            doubled.push_str(in power.as_str());
+            doubled.push_str(in power.as_str());
+            power = doubled;
+        }
+    }
+    text.push_str(in suffix.as_str());
+    text
+}
+
+fn arg_source(in text: Slice[u8], in ix: Index, c: Call) -> String {
+    let (a, b) = arg(in text, in ix, c, ARG_SOURCE);
+    if text.try_get(a).unwrap_or(0) == REPEAT_MARK {
+        repeated_text(in text[a..b])
+    } else {
+        let bytes = decode_bytes(in text[a..b]);
+        utf8(in bytes.as_slice())
+    }
+}
+
+fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn digest(in rows: Slice[u64]) -> u64 {
+    let mut acc = DIGEST_SEED;
+    for i in 0..rows.len() {
+        acc = (acc *% DIGEST_MULTIPLIER) +% rows.try_get(i).unwrap_or(0);
+    }
+    acc
+}
+
+// Whether the call's text is `function`.
+fn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in function.as_bytes())
+}
+
+fn rows_of(in text: Slice[u8], in ix: Index, c: Call, in function: Str) -> ChunkSeq[u64] {
+    let source = arg_source(in text, in ix, c);
+    if function == FN_PARSE_TABLES || function == FN_DECLINED_PARSE_TABLES {
+        parse_tables(in source.as_str())
+    } else if function == FN_PARSE_TABLES_WITH_LIMITS {
+        parse_tables_with_packed_limits(
+            in source.as_str(),
+            arg_word(in text, in ix, c, ARG_FIRST),
+            arg_word(in text, in ix, c, ARG_SECOND),
+        )
+    } else if function == FN_PARSE_SURFACE_TABLES {
+        parse_surface_tables(
+            in source.as_str(),
+            arg_word(in text, in ix, c, ARG_FIRST),
+            arg_word(in text, in ix, c, ARG_SECOND),
+        )
+    } else if function == FN_PARSE_TEMPLATE_TABLES {
+        parse_template_tables(in source.as_str())
+    } else if function == FN_PARSE_EDITOR_TABLES {
+        parse_editor_tables(
+            in source.as_str(),
+            arg_word(in text, in ix, c, ARG_FIRST),
+            arg_word(in text, in ix, c, ARG_SECOND),
+        )
+    } else {
+        macro_source_tables(
+            in source.as_str(),
+            arg_word(in text, in ix, c, ARG_FIRST),
+            arg_word(in text, in ix, c, ARG_SECOND),
+        )
+    }
+}
+
+fn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Str) -> bool {
+    let rows = rows_of(in text, in ix, c, in function);
+    let mut got = ChunkSeq::new[u8]();
+    push_word(inout got, digest(in rows.as_slice()));
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+// Replaying a function: every recorded call of it, and at least `least` of
+// them (so an emptied golden cannot pass).
+pub fn replay(in text: Slice[u8], in function: Str, least: u64) -> bool {
+    replay_shard(in text, in function, 0, 1, least)
+}
+
+// Replaying one shard of a function: the calls whose place among the calls of
+// the function, counted in turns of `shards`, is `shard`, and at least `least`
+// of them. A test must fit the fuel of one run, so the large functions are
+// replayed in several tests.
+pub fn replay_shard(
+    in text: Slice[u8],
+    in function: Str,
+    shard: u64,
+    shards: u64,
+    least: u64
+) -> bool {
+    let ix = index(in text);
+    let mut place: u64 = 0;
+    let mut seen: u64 = 0;
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if is_call_of(in text, c, in function) {
+            if place == shard {
+                seen = seen +% 1;
+                all_match = all_match && check_call(in text, in ix, c, in function);
+            }
+            place = place +% 1;
+            if place == shards {
+                place = 0;
+            }
+        }
+    }
+    all_match && seen >= least
+}
+
+// Replaying the declined calls of a function: each must still give a digest other than
+// the recorded one, and at least `least` of them must be recorded.
+pub fn replay_declined(in text: Slice[u8], in function: Str, least: u64) -> bool {
+    let ix = index(in text);
+    let mut seen: u64 = 0;
+    let mut all_differ = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if is_call_of(in text, c, in function) {
+            seen = seen +% 1;
+            all_differ = all_differ && !check_call(in text, in ix, c, in function);
+        }
+    }
+    all_differ && seen >= least
+}

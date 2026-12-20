@@ -4,6 +4,12 @@ local macro "graph_reduction_budget" : command => `(set_option maxHeartbeats 200
 
 namespace Vesper.ArenaCorrespondence
 
+def pushParent (graph : EGraph) (child parent : UInt32) : EGraph :=
+  let state := («EGraph::push_parent» graph child parent).2
+  { graph with
+    cell_next := state.cell_next, cell_parent := state.cell_parent,
+    parent_head := state.parent_head, parent_len := state.parent_len, parent_tail := state.parent_tail }
+
 def newClass (g : EGraph) (k : GraphKey) (arity : UInt8) : EGraph :=
   let rows := { g with
     parent := g.parent.push k.op
@@ -17,8 +23,8 @@ def newClass (g : EGraph) (k : GraphKey) (arity : UInt8) : EGraph :=
     holds_leaf := g.holds_leaf.push (if arity == 0 then 1 else 0)
     class_starts := g.class_starts.push 0
     class_lens := g.class_lens.push 0 }
-  let first := if arity ≥ 1 then («EGraph::push_parent» rows k.left k.op).2 else rows
-  let second := if arity ≥ 2 then («EGraph::push_parent» first k.right k.op).2 else first
+  let first := if arity ≥ 1 then pushParent rows k.left k.op else rows
+  let second := if arity ≥ 2 then pushParent first k.right k.op else first
   { second with pending := second.pending.push k.op }
 
 def finishClass (g : EGraph) : EGraph := { g with classes := g.classes+1, clean := false }
@@ -45,7 +51,7 @@ theorem class_call (n : Nat) (arity : UInt8)
       «$block_EGraph::make_class_4$fuel», «$block_EGraph::make_class_5$fuel»,
       «$block_EGraph::make_class_6$fuel», «$block_EGraph::make_class_7$fuel»,
       «$block_EGraph::make_class_8$fuel», «$block_EGraph::make_class_9$fuel»,
-      newClass, noNode, finishClass] <;> rfl
+      newClass, pushParent, noNode, finishClass] <;> rfl
 
 end Vesper.ArenaCorrespondence
 
@@ -397,8 +403,8 @@ noncomputable def buildArena (n : Nat) (r : ArenaRequest) (b : ArenaBump) : Opti
   let (work, graph) ← «EGraph::add$fuel» n graph PlanOpcode.work (graphWord b.work) 0 0
   let (result, graph) ← «EGraph::add$fuel» n graph PlanOpcode.address (graphWord b.address) work 0
   let (direct, graph) ← «EGraph::add$fuel» n graph PlanOpcode.bump (graphWord b.next) state result
-  let (_, graph) ← «EGraph::union$fuel» n graph source direct
-  pure (source, graph)
+  let (_, merged) ← «EGraph::union$fuel» n graph source direct
+  pure (source, afterUnion graph merged)
 
 theorem build_arena_at (n : Nat) (r : ArenaRequest) (b : ArenaBump)
     (enough : n ≥ probeBudget+19)
@@ -449,7 +455,7 @@ theorem build_arena_at (n : Nat) (r : ArenaRequest) (b : ArenaBump)
     PlanOpcode.address,
     PlanOpcode.bump,
     a1, a2, a3, a4, a5, a6, a7, a8, a9, merge]
-  rfl
+  simp only [afterUnion, pendingGraph, withMemoSlots, Option.pure_def]
 
 theorem search_stages (n : Nat) (r : ArenaRequest) (b : ArenaBump) :
     graphSearch n r b = (do
@@ -457,7 +463,7 @@ theorem search_stages (n : Nat) (r : ArenaRequest) (b : ArenaBump) :
       let (_, graph) ← «EGraph::rebuild$fuel» n graph
       let plan ← «extractor$fuel» n graph
       let (found, chosen) ← «Extracted::find_best$fuel» n plan graph source
-      if !found then pure none else pure (some chosen)) := by
+      if !found then pure none else pure (some (afterSelection plan chosen))) := by
   simp only [buildArena, graphSearch, bind_assoc, pure_bind]
 
 end GraphBuild

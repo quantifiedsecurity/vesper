@@ -1,0 +1,489 @@
+// Run work in a forked child so a hardware fault ends the child, not the caller (`contain`,
+// `Reporter`, `protected_call` and `decode_reply` of crates/vesper-ffi/src/isolation.rs). Linux
+// only. The child reports little-endian `u64` words on a pipe that it holds as descriptor 3; a
+// SIGSEGV or SIGBUS handler writes a four-word fault record there and leaves with `_exit`.
+use self::domain::{Domain, domain_key_raw, probe, revoke_now};
+use self::hw::monotonic_nanos;
+use self::types::{
+    CallError,
+    ChildExit,
+    Contained,
+    DomainError,
+    FaultInfo,
+    OsOperation,
+    Revoke,
+};
+
+// `si_code` of a protection-key fault (Linux `SEGV_PKUERR`).
+const SEGV_PKUERR: u64 = 4;
+// Child exit status after the fault handler reported a fault.
+const FAULT_EXIT: i32 = 86;
+// The child could not close inherited descriptors or install the fault handlers.
+const CHILD_SETUP_EXIT: i32 = 87;
+// The child's work failed with a builtin fault.
+const PANIC_EXIT: i32 = 101;
+// The tag before a fault record (a value no progress word reaches).
+const FAULT_TAG: u64 = 18446744073709551615;
+// Words in a fault record: the tag, the signal, the `si_code` and the address.
+const FAULT_RECORD_WORDS: u64 = 4;
+// Word positions inside a fault record, after the tag.
+const FAULT_SIGNAL_WORD: u64 = 1;
+const FAULT_CODE_WORD: u64 = 2;
+const FAULT_ADDRESS_WORD: u64 = 3;
+// The descriptor the child reports on.
+const REPORT_FD: i32 = 3;
+// First descriptor after the report descriptor.
+const FIRST_UNUSED_FD: u32 = 4;
+const ALL_FDS_END: u32 = 4294967295;
+// Bytes of one report message.
+const MESSAGE_BYTES: u64 = 8;
+// Bytes the parent reads from the pipe at a time.
+const READ_CHUNK_BYTES: u64 = 4096;
+// Nanoseconds in one millisecond.
+const NANOS_PER_MILLI: u64 = 1000000;
+// How long the parent sleeps between reaping attempts (an early EOF does not mean the child exited).
+const REAP_INTERVAL_MICROS: u32 = 100;
+const MICROS_PER_NANO_DIVISOR: u64 = 1000;
+// `struct pollfd`: the descriptor in the low word half, `events` above it.
+const POLLFD_EVENTS_SHIFT: u64 = 32;
+const LOW_32_BITS: u64 = 4294967295;
+// `wait` status layout.
+const STATUS_SIGNAL_MASK: u64 = 127;
+const STATUS_EXIT_SHIFT: u64 = 8;
+const STATUS_EXIT_MASK: u64 = 255;
+const STATUS_STOPPED: u64 = 127;
+// `signal` returns this when it fails (`SIG_ERR`).
+const SIG_ERR: u64 = 18446744073709551615;
+const BYTE_BITS: u64 = 8;
+// Largest `poll` timeout in milliseconds (`i32::MAX`).
+const MAX_POLL_MILLIS: u64 = 2147483647;
+
+// Sends progress values from a contained child to the parent.
+pub copy struct Reporter {
+    pub fd: i32,
+}
+
+// Send one value. Values sent before a fault are still delivered.
+pub fn send(r: Reporter, value: u64) eff [Ffi[Isolation]] {
+    let _ = Isolation::write_word(r.fd, in value, MESSAGE_BYTES);
+}
+
+fn word_at(in data: Slice[u8], at: u64, n: u64) -> u64 {
+    let mut word: u64 = 0;
+    for k in 0..n {
+        let byte = widen_u64(data.try_get(wrapping_add(at, k)).unwrap_or(0));
+        word = word | bit_shl(byte, wrapping_mul(k, BYTE_BITS));
+    }
+    word
+}
+
+// Write the final length-prefixed frame. An oversized frame sends only its length, so the
+// receiver can reject it without allocating.
+pub fn send_frame(r: Reporter, in data: Slice[u8], max_bytes: u64) eff [Ffi[Isolation]] {
+    let len = data.len();
+    send(r, len);
+    if len > max_bytes {
+        return;
+    }
+    let mut at: u64 = 0;
+    loop {
+        if at >= len {
+            break;
+        }
+        let left = wrapping_sub(len, at);
+        let n = if left < MESSAGE_BYTES {
+            left
+        } else {
+            MESSAGE_BYTES
+        };
+        send(r, word_at(in data, at, n));
+        at = wrapping_add(at, n);
+    }
+}
+
+// The SIGSEGV and SIGBUS handler: async-signal-safe calls only (`memcpy`, `write`, `_exit`).
+fn on_fault(sig: i32, info: u64, _ctx: u64) eff [Ffi[Isolation]] {
+    let mut code_word: u64 = 0;
+    let _ = Isolation::peek(
+        inout code_word,
+        wrapping_add(info, Isolation::SI_CODE_AT),
+        MESSAGE_BYTES
+    );
+    let code = code_word & LOW_32_BITS;
+    let mut address: u64 = 0;
+    let _ = Isolation::peek(
+        inout address,
+        wrapping_add(info, Isolation::SI_ADDR_AT),
+        MESSAGE_BYTES
+    );
+    let signal = widen_u64(wrapping_u32(sig));
+    let r = Reporter { fd: REPORT_FD };
+    send(r, FAULT_TAG);
+    send(r, signal);
+    send(r, code);
+    send(r, address);
+    Isolation::_exit(FAULT_EXIT);
+}
+
+// Install `on_fault` for `sig` with `SA_SIGINFO`, so the handler receives the `siginfo_t`.
+fn install(sig: i32) -> bool eff [Ffi[Isolation]] {
+    if Isolation::signal(sig, on_fault) == SIG_ERR {
+        return false;
+    }
+    let act = Isolation::malloc(Isolation::SIGACTION_BYTES);
+    let (got, _e) = Isolation::sigaction_raw(sig, 0, act);
+    if got != 0 {
+        return false;
+    }
+    let mut flags: u64 = 0;
+    let _ = Isolation::peek(
+        inout flags,
+        wrapping_add(act, Isolation::SA_FLAGS_AT),
+        Isolation::SA_FLAGS_BYTES
+    );
+    let with_info = (flags & (LOW_32_BITS ^ Isolation::SA_SIGINFO)) | Isolation::SA_SIGINFO;
+    let _ = Isolation::poke(
+        wrapping_add(act, Isolation::SA_FLAGS_AT),
+        in with_info,
+        Isolation::SA_FLAGS_BYTES
+    );
+    let (set, _e2) = Isolation::sigaction_raw(sig, act, 0);
+    set == 0
+}
+
+pub fn install_handlers() -> bool eff [Ffi[Isolation]] {
+    install(Isolation::SIGSEGV) && install(Isolation::SIGBUS)
+}
+
+// The child half: keep only stdio and the report pipe, install the fault handlers, run the work,
+// and leave with `_exit`, never running parent-owned work.
+fn child[C: mod copy](
+    read_fd: i32,
+    write_fd: i32,
+    in ctx: C,
+    body: fn(Reporter, in C) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]]
+) -> i32 eff [Ffi[Isolation]] {
+    let _ = Isolation::close(read_fd);
+    if write_fd != REPORT_FD {
+        if Isolation::dup2(write_fd, REPORT_FD) < 0 {
+            return CHILD_SETUP_EXIT;
+        }
+    }
+    if Isolation::close_range(FIRST_UNUSED_FD, ALL_FDS_END, 0) != 0 {
+        return CHILD_SETUP_EXIT;
+    }
+    if !install(Isolation::SIGSEGV) || !install(Isolation::SIGBUS) {
+        return CHILD_SETUP_EXIT;
+    }
+    let reporter = Reporter { fd: REPORT_FD };
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            body(reporter, in ctx);
+            0
+        } with {
+            return v => v,
+            raise(_, _) => PANIC_EXIT,
+        }
+    } with {
+        return v => v,
+        raise(_, _) => PANIC_EXIT,
+    }
+}
+
+fn os_failure(operation: OsOperation, errno: u32) -> DomainError {
+    DomainError::OsFailure(operation, errno)
+}
+
+fn exited(status: u64) -> bool {
+    status & STATUS_SIGNAL_MASK == 0
+}
+
+fn exit_code(status: u64) -> i32 {
+    wrapping_i32(bit_shr(status, STATUS_EXIT_SHIFT) & STATUS_EXIT_MASK)
+}
+
+fn signaled(status: u64) -> bool {
+    let low = status & STATUS_SIGNAL_MASK;
+    low != 0 && low != STATUS_STOPPED
+}
+
+fn left_nanos(started: u64, timeout_nanos: u64) -> u64 eff [Ffi[Isolation]] {
+    let spent = wrapping_sub(monotonic_nanos(), started);
+    if spent >= timeout_nanos {
+        return 0;
+    }
+    wrapping_sub(timeout_nanos, spent)
+}
+
+fn clamp_millis(nanos: u64) -> i32 {
+    let ms = nanos / NANOS_PER_MILLI;
+    if ms == 0 {
+        return 1;
+    }
+    if ms > MAX_POLL_MILLIS {
+        return wrapping_i32(MAX_POLL_MILLIS);
+    }
+    wrapping_i32(ms)
+}
+
+// Run `body` in a forked child and collect what it reports, without probing for protection keys:
+// the transport alone. `contain` is this after the probe.
+pub fn run_child[C: mod copy](
+    timeout_ms: u64,
+    in ctx: C,
+    body: fn(Reporter, in C) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]]
+) -> Result[Contained, DomainError] eff [Ffi[Isolation]] {
+    let mut fds: u64 = 0;
+    let (made, e1) = Isolation::pipe2(inout fds, Isolation::O_CLOEXEC);
+    if made != 0 {
+        return Result::Err[Contained, DomainError](os_failure(OsOperation::Pipe2, e1));
+    }
+    let read_fd = wrapping_i32(fds & LOW_32_BITS);
+    let write_fd = wrapping_i32(bit_shr(fds, POLLFD_EVENTS_SHIFT));
+    let (pid, e2) = Isolation::fork();
+    if pid < 0 {
+        let _ = Isolation::close(read_fd);
+        let _ = Isolation::close(write_fd);
+        return Result::Err[Contained, DomainError](os_failure(OsOperation::Fork, e2));
+    }
+    if pid == 0 {
+        let rc = child(read_fd, write_fd, in ctx, body);
+        Isolation::_exit(rc);
+        return Result::Err[Contained, DomainError](os_failure(OsOperation::Fork, 0));
+    }
+    let _ = Isolation::close(write_fd);
+    let timeout_nanos = wrapping_mul(timeout_ms, NANOS_PER_MILLI);
+    let started = monotonic_nanos();
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut chunk = ChunkSeq::new[u8]();
+    for _i in 0..READ_CHUNK_BYTES {
+        chunk.push(0);
+    }
+    let mut timed_out = false;
+    loop {
+        let left = left_nanos(started, timeout_nanos);
+        if left == 0 {
+            timed_out = true;
+            break;
+        }
+        let mut pollfd = widen_u64(wrapping_u32(read_fd))
+            | bit_shl(Isolation::POLLIN, POLLFD_EVENTS_SHIFT);
+        let (ready, e3) = Isolation::poll_one(inout pollfd, 1, clamp_millis(left));
+        if ready < 0 {
+            if e3 == Isolation::EINTR {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+        let (n, e4) = Isolation::read_bytes(read_fd, inout chunk[0..READ_CHUNK_BYTES]);
+        if n > 0 {
+            for i in 0..wrapping_u64(n) {
+                bytes.push(chunk.try_get(i).unwrap_or(0));
+            }
+        } else if n == 0 || e4 != Isolation::EINTR {
+            break;
+        }
+    }
+    let _ = Isolation::close(read_fd);
+    let mut status: i32 = 0;
+    loop {
+        if timed_out {
+            let _ = Isolation::kill(pid, Isolation::SIGKILL);
+        }
+        let flags = if timed_out { 0 } else { Isolation::WNOHANG };
+        let (reaped, e5) = Isolation::waitpid(pid, inout status, flags);
+        if reaped == pid {
+            break;
+        }
+        if reaped < 0 && e5 != Isolation::EINTR {
+            return Result::Err[Contained, DomainError](os_failure(OsOperation::Waitpid, e5));
+        }
+        // A premature close or a read error must not disable the deadline.
+        let left = left_nanos(started, timeout_nanos);
+        timed_out = left == 0;
+        if !timed_out {
+            let micros = left / MICROS_PER_NANO_DIVISOR;
+            let nap = if micros < widen_u64(REAP_INTERVAL_MICROS) {
+                micros
+            } else {
+                widen_u64(REAP_INTERVAL_MICROS)
+            };
+            let _ = Isolation::usleep(wrapping_u32(nap));
+        }
+    }
+    let st = widen_u64(wrapping_u32(status));
+    let blen = bytes.len();
+    if blen % MESSAGE_BYTES != 0 && exited(st) && exit_code(st) == 0 && !timed_out {
+        return Result::Err[Contained, DomainError](
+            os_failure(OsOperation::TruncatedReport, Isolation::EPROTO),
+        );
+    }
+    let count = blen / MESSAGE_BYTES;
+    // Arbitrary result bytes can contain `FAULT_TAG`. Only the signal handler exits with
+    // `FAULT_EXIT`, so a normal reply is never stripped.
+    let fault_start = if count >= FAULT_RECORD_WORDS {
+        wrapping_sub(count, FAULT_RECORD_WORDS)
+    } else {
+        count
+    };
+    let has_fault = count >= FAULT_RECORD_WORDS
+        && exited(st)
+        && exit_code(st) == FAULT_EXIT
+        && word_at(in bytes.as_slice(), wrapping_mul(fault_start, MESSAGE_BYTES), MESSAGE_BYTES)
+            == FAULT_TAG;
+    let keep = if has_fault { fault_start } else { count };
+    let mut messages = ChunkSeq::new[u64]();
+    for i in 0..keep {
+        messages.push(word_at(in bytes.as_slice(), wrapping_mul(i, MESSAGE_BYTES), MESSAGE_BYTES));
+    }
+    let exit: ChildExit = if timed_out {
+        ChildExit::ChildTimedOut
+    } else if exited(st) {
+        let code = exit_code(st);
+        if code == FAULT_EXIT && has_fault {
+            let at = wrapping_mul(fault_start, MESSAGE_BYTES);
+            let slice = bytes.as_slice();
+            let signal = word_at(
+                in slice,
+                wrapping_add(at, wrapping_mul(FAULT_SIGNAL_WORD, MESSAGE_BYTES)),
+                MESSAGE_BYTES
+            );
+            let si_code = word_at(
+                in slice,
+                wrapping_add(at, wrapping_mul(FAULT_CODE_WORD, MESSAGE_BYTES)),
+                MESSAGE_BYTES
+            );
+            let address = word_at(
+                in slice,
+                wrapping_add(at, wrapping_mul(FAULT_ADDRESS_WORD, MESSAGE_BYTES)),
+                MESSAGE_BYTES
+            );
+            ChildExit::ChildFault(FaultInfo {
+                signal,
+                code: si_code,
+                address,
+                protection_key: si_code == SEGV_PKUERR,
+            })
+        } else if code == 0 {
+            ChildExit::ChildReturned
+        } else if code == PANIC_EXIT {
+            ChildExit::ChildPanicked
+        } else {
+            ChildExit::ChildExited(code)
+        }
+    } else if signaled(st) {
+        ChildExit::ChildSignaled(wrapping_i32(st & STATUS_SIGNAL_MASK))
+    } else {
+        ChildExit::ChildExited(-1)
+    };
+    Result::Ok[Contained, DomainError](Contained { messages, exit })
+}
+
+// Run `body` in a forked child so a hardware fault ends the child, not the caller. Containment
+// exists for protection-key faults, so it needs isolation to be available. A child still running
+// after `timeout_ms` is killed and reported as `ChildTimedOut`.
+//
+// The child is a single-threaded copy of the caller. It keeps only stdio and the report pipe,
+// leaves with `_exit`, and changes nothing the parent can see except the values it sends.
+pub fn contain[C: mod copy](
+    timeout_ms: u64,
+    in ctx: C,
+    body: fn(Reporter, in C) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]]
+) -> Result[Contained, DomainError] eff [Ffi[Isolation]] {
+    match probe() {
+        Result::Err(reason) =>
+            Result::Err[Contained, DomainError](DomainError::Unavailable(reason)),
+        Result::Ok(_) => run_child(timeout_ms, in ctx, body),
+    }
+}
+
+// The work of a protected call: the legacy function's reply bytes.
+pub copy struct Guarded {
+    pub key: i32,
+    pub max_bytes: u64,
+    pub ctx: u64,
+    pub legacy: copy fn(in u64) -> ChunkSeq[u8] eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ],
+}
+
+fn guarded_body(
+    r: Reporter,
+    in g: Guarded
+) eff [Ffi[Isolation], Fail[RuntimeError], Fail[ArithOverflow]] {
+    match revoke_now(g.key, Revoke::RevokeWrite) {
+        Option::None => {
+            // The hardware did not apply the restriction: report a panic instead of running the call.
+            Isolation::_exit(PANIC_EXIT);
+        },
+        Option::Some(_) => {},
+    }
+    let reply = (g.legacy)(in g.ctx);
+    send_frame(r, in reply.as_slice(), g.max_bytes);
+}
+
+// The kinds of failure of a call: a fault, an incomplete result, or no containment.
+fn is_returned(exit: ChildExit) -> bool {
+    match exit {
+        ChildExit::ChildReturned => true,
+        _ => false,
+    }
+}
+
+// Decode the final frame sent with `send_frame`, after any separately validated progress words
+// have been removed.
+pub fn decode_reply(in result: Contained, max_bytes: u64) -> Result[ChunkSeq[u8], CallError] {
+    if !is_returned(result.exit) {
+        return Result::Err[ChunkSeq[u8], CallError](CallError::CallExit(result.exit));
+    }
+    let total = result.messages.len();
+    if total == 0 {
+        return Result::Err[ChunkSeq[u8], CallError](CallError::InvalidReply);
+    }
+    let len = result.messages.try_get(0).unwrap_or(0);
+    let words = wrapping_sub(total, 1);
+    let expected = wrapping_add(len / MESSAGE_BYTES, if len % MESSAGE_BYTES == 0 { 0 } else { 1 });
+    if len > max_bytes || words != expected {
+        return Result::Err[ChunkSeq[u8], CallError](CallError::InvalidReply);
+    }
+    // The sender pads its final word with zeroes: reject bytes outside the declared frame.
+    let tail = len % MESSAGE_BYTES;
+    if tail != 0 {
+        let last = result.messages.try_get(words).unwrap_or(0);
+        if bit_shr(last, wrapping_mul(tail, BYTE_BITS)) != 0 {
+            return Result::Err[ChunkSeq[u8], CallError](CallError::InvalidReply);
+        }
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..len {
+        let word = result.messages.try_get(wrapping_add(1, i / MESSAGE_BYTES)).unwrap_or(0);
+        let shift = wrapping_mul(i % MESSAGE_BYTES, BYTE_BITS);
+        r#out.push(wrapping_u8(bit_shr(word, shift)));
+    }
+    Result::Ok[ChunkSeq[u8], CallError](r#out)
+}
+
+// Run a legacy call with this domain write-protected and return its bytes through the child
+// pipe. It never retries in the parent, including after a fault.
+pub fn protected_call(
+    in d: Domain,
+    timeout_ms: u64,
+    max_bytes: u64,
+    ctx: u64,
+    legacy: copy fn(in u64) -> ChunkSeq[u8] eff [
+        Ffi[Isolation],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ]
+) -> Result[ChunkSeq[u8], CallError] eff [Ffi[Isolation]] {
+    let guarded = Guarded { key: domain_key_raw(in d), max_bytes, ctx, legacy };
+    match contain(timeout_ms, in guarded, guarded_body) {
+        Result::Err(e) => Result::Err[ChunkSeq[u8], CallError](CallError::CallSetup(e)),
+        Result::Ok(contained) => decode_reply(in contained, max_bytes),
+    }
+}

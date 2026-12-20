@@ -2,7 +2,7 @@ import VesperUnifiedTypeTheory
 
 /-! Ordered obligations live in a stack, not the exchangeable place context.
 This is the trace checker corresponding to the acquire/release discipline of
-`vesper-core::lifo::LifoState` (head here is newest, unlike its oldest-first Vec).
+the ordered (`lifo`) obligations in `packages/vesper-check-diagnostics`.
 It does not prove that source lowering emits every required guard event. -/
 namespace Vesper.OrderedContexts
 open Vesper.UnifiedTypeTheory

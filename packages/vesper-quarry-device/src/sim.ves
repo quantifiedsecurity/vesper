@@ -1,0 +1,507 @@
+// `SimDevice` of crates/vesper-quarry/src/device.rs in Vesper: an in-memory
+// deterministic crash/fsync model.
+//
+// A write or length change is visible to later reads at once but survives a
+// crash only after `sim_sync` of that file returns. At a crash any subset of
+// the unsynced operations may have reached the medium, in order, and one
+// surviving write per file may be torn at a byte boundary. It is a software
+// model of a POSIX page cache, not evidence about any real filesystem,
+// kernel or disk.
+use self::types::{DeviceError, FileId, crashed, io_text, short_read};
+
+// Largest simulated file (1 GiB).
+const MAX_SIM_FILE: u64 = 1073741824;
+const FILE_LIMIT_TEXT: Str = "simulated file limit";
+const U64_MAX: u64 = 18446744073709551615;
+const OP_WRITE: u8 = 0;
+const OP_SET_LEN: u8 = 1;
+const SPLITMIX_GAMMA: u64 = 11400714819323198485;
+const SPLITMIX_SHIFT_1: u32 = 30;
+const SPLITMIX_MUL_1: u64 = 13787848793156543929;
+const SPLITMIX_SHIFT_2: u32 = 27;
+const SPLITMIX_MUL_2: u64 = 10723151780598845931;
+const SPLITMIX_SHIFT_3: u32 = 31;
+
+// What reaches the medium at a crash.
+pub copy enum CrashChoice {
+    // Only synced state survives.
+    LoseUnsynced,
+    // Every unsynced operation also reached the medium.
+    KeepUnsynced,
+    // A seeded subset of unsynced operations survives in order, and the
+    // last surviving write of each file is torn at a seeded byte offset.
+    Subset,
+}
+
+// Counters a test can use to enumerate crash points.
+pub copy struct SimStats {
+    // Mutating operations (write, set_len, sync) issued so far.
+    pub ops: u64,
+    pub writes: u64,
+    pub syncs: u64,
+}
+
+// One file: the synced bytes, the visible bytes and the unsynced operations
+// in order. Operation `i` is a write (`kind` `OP_WRITE`, at `offset`, of
+// `length` bytes starting at `start` in `arena`) or a length change (`kind`
+// `OP_SET_LEN` to `offset`).
+pub affine struct SimFile {
+    pub durable: ChunkSeq[u8],
+    pub visible: ChunkSeq[u8],
+    pub kind: ChunkSeq[u8],
+    pub offset: ChunkSeq[u64],
+    pub start: ChunkSeq[u64],
+    pub length: ChunkSeq[u64],
+    pub arena: ChunkSeq[u8],
+}
+
+pub affine struct SimDevice {
+    pub data: SimFile,
+    pub wal: SimFile,
+    pub stats: SimStats,
+    pub limited: bool,
+    pub limit: u64,
+    pub crashed: bool,
+}
+
+fn empty_file() -> SimFile {
+    SimFile {
+        durable: ChunkSeq::new[u8](),
+        visible: ChunkSeq::new[u8](),
+        kind: ChunkSeq::new[u8](),
+        offset: ChunkSeq::new[u64](),
+        start: ChunkSeq::new[u64](),
+        length: ChunkSeq::new[u64](),
+        arena: ChunkSeq::new[u8](),
+    }
+}
+
+fn no_stats() -> SimStats {
+    SimStats { ops: 0, writes: 0, syncs: 0 }
+}
+
+pub fn sim_new() -> SimDevice {
+    SimDevice {
+        data: empty_file(),
+        wal: empty_file(),
+        stats: no_stats(),
+        limited: false,
+        limit: 0,
+        crashed: false,
+    }
+}
+
+fn saturating_add(a: u64, b: u64) -> u64 {
+    let sum = a +% b;
+    if sum < a {
+        return U64_MAX;
+    }
+    sum
+}
+
+// `a % b`, `0` for a zero divisor.
+fn modulo(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    a % b
+}
+
+fn copy_bytes(in from: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in from);
+    bytes
+}
+
+// A file holding exactly `bytes`, synced.
+fn file_of_bytes(in bytes: Slice[u8]) -> SimFile {
+    let mut file = empty_file();
+    file.durable.extend(in bytes);
+    file.visible.extend(in bytes);
+    file
+}
+
+// Applies a write to `bytes`.
+fn apply_write(inout bytes: ChunkSeq[u8], offset: u64, in data: Slice[u8]) {
+    let end = offset +% data.len();
+    if bytes.len() < end {
+        bytes.resize(end, 0);
+    }
+    for i in 0..data.len() {
+        let _ = bytes.try_set(offset +% i, data.try_get(i).unwrap_or(0));
+    }
+}
+
+// Applies operation `i` of `file` to `bytes`, keeping only the first `keep`
+// bytes of a write.
+fn apply_op(in file: SimFile, i: u64, keep: u64, inout bytes: ChunkSeq[u8]) {
+    let offset = file.offset.try_get(i).unwrap_or(0);
+    if file.kind.try_get(i).unwrap_or(0) == OP_SET_LEN {
+        bytes.resize(offset, 0);
+    } else {
+        let at = file.start.try_get(i).unwrap_or(0);
+        let length = file.length.try_get(i).unwrap_or(0);
+        let mut take = keep;
+        if length < take {
+            take = length;
+        }
+        apply_write(inout bytes, offset, in file.arena[at..(at +% take)]);
+    }
+}
+
+fn op_len(in file: SimFile, i: u64) -> u64 {
+    file.length.try_get(i).unwrap_or(0)
+}
+
+fn push_write(inout file: SimFile, offset: u64, in data: Slice[u8]) {
+    file.kind.push(OP_WRITE);
+    file.offset.push(offset);
+    file.start.push(file.arena.len());
+    file.length.push(data.len());
+    file.arena.extend(in data);
+}
+
+fn push_set_len(inout file: SimFile, length: u64) {
+    file.kind.push(OP_SET_LEN);
+    file.offset.push(length);
+    file.start.push(file.arena.len());
+    file.length.push(0);
+}
+
+// SplitMix64 step: deterministic test-choice generator, not a security RNG.
+fn next(inout state: u64) -> u64 {
+    let s = state +% SPLITMIX_GAMMA;
+    state = s;
+    let mut z = (s ^ wrapping_shr_u64(s, SPLITMIX_SHIFT_1)) *% SPLITMIX_MUL_1;
+    z = (z ^ wrapping_shr_u64(z, SPLITMIX_SHIFT_2)) *% SPLITMIX_MUL_2;
+    z ^ wrapping_shr_u64(z, SPLITMIX_SHIFT_3)
+}
+
+// Which unsynced operations of `file` reach the medium at a crash: `1` for
+// each that does. `Subset` draws one bit per operation, in order.
+fn kept_flags(in file: SimFile, choice: CrashChoice, inout rng: u64) -> ChunkSeq[u8] {
+    let mut kept = ChunkSeq::new[u8]();
+    for i in 0..file.kind.len() {
+        match choice {
+            CrashChoice::LoseUnsynced => kept.push(0),
+            CrashChoice::KeepUnsynced => kept.push(1),
+            CrashChoice::Subset => kept.push(wrapping_u8(next(inout rng) & 1)),
+        }
+    }
+    kept
+}
+
+// The last kept write of `file`, as `index + 1` (`0` when none).
+fn last_kept_write(in file: SimFile, in kept: Slice[u8]) -> u64 {
+    let mut last: u64 = 0;
+    for i in 0..file.kind.len() {
+        let write = file.kind.try_get(i).unwrap_or(0) == OP_WRITE;
+        if write && kept.try_get(i).unwrap_or(0) == 1 {
+            last = i +% 1;
+        }
+    }
+    last
+}
+
+// The medium of `file` after a crash with `choice`.
+fn crash_file(in file: SimFile, choice: CrashChoice, inout rng: u64) -> SimFile {
+    let mut medium = copy_bytes(in file.durable.as_slice());
+    let kept = kept_flags(in file, choice, inout rng);
+    let last_write = last_kept_write(in file, in kept.as_slice());
+    for i in 0..file.kind.len() {
+        if kept.try_get(i).unwrap_or(0) == 0 {
+            continue;
+        }
+        let mut keep = op_len(in file, i);
+        match choice {
+            CrashChoice::Subset => {
+                let next_index = i +% 1;
+                if last_write == next_index {
+                    let draw = next(inout rng);
+                    let span = keep +% 1;
+                    keep = modulo(draw, span);
+                }
+            },
+            _ => {},
+        }
+        apply_op(in file, i, keep, inout medium);
+    }
+    file_of_bytes(in medium.as_slice())
+}
+
+// The medium after a crash with `choice`. The result has no crash point and
+// no pending operations. `seed` matters for `Subset` only.
+pub fn sim_crash(in device: SimDevice, choice: CrashChoice, seed: u64) -> SimDevice {
+    let mut rng: u64 = 0;
+    match choice {
+        CrashChoice::Subset => {
+            rng = seed ^ SPLITMIX_GAMMA;
+        },
+        _ => {},
+    }
+    let data = crash_file(in device.data, choice, inout rng);
+    let wal = crash_file(in device.wal, choice, inout rng);
+    SimDevice {
+        data,
+        wal,
+        stats: no_stats(),
+        limited: false,
+        limit: 0,
+        crashed: false,
+    }
+}
+
+fn tearing_file(in file: SimFile, torn: bool, keep: u64) -> SimFile {
+    let mut medium = copy_bytes(in file.durable.as_slice());
+    if torn {
+        let count = file.kind.len();
+        let mut has_last = false;
+        let mut last_write: u64 = 0;
+        for i in 0..count {
+            if file.kind.try_get(i).unwrap_or(0) == OP_WRITE {
+                has_last = true;
+                last_write = i;
+            }
+        }
+        for i in 0..count {
+            if has_last && last_write == i {
+                apply_op(in file, i, keep, inout medium);
+            } else {
+                apply_op(in file, i, op_len(in file, i), inout medium);
+            }
+        }
+    }
+    file_of_bytes(in medium.as_slice())
+}
+
+// The medium after a crash in which every unsynced operation of `file`
+// reached it in order except that its last write stopped after `keep`
+// bytes, and no unsynced operation of the other file did. Lets a test cut
+// the log at an exact frame boundary.
+pub fn sim_crash_tearing(in device: SimDevice, file: FileId, keep: u64) -> SimDevice {
+    let torn_data = match file {
+        FileId::Data => true,
+        FileId::Wal => false,
+    };
+    let data = tearing_file(in device.data, torn_data, keep);
+    let wal = tearing_file(in device.wal, !torn_data, keep);
+    SimDevice {
+        data,
+        wal,
+        stats: no_stats(),
+        limited: false,
+        limit: 0,
+        crashed: false,
+    }
+}
+
+// The device accepts `ops` more mutating operations; the next one fails with
+// `Crashed` without taking effect, and so does everything after it.
+pub fn sim_crash_after(inout device: SimDevice, ops: u64) {
+    device.limited = true;
+    let seen = device.stats.ops;
+    device.limit = saturating_add(seen, ops);
+}
+
+pub fn sim_stats(in device: SimDevice) -> SimStats {
+    device.stats
+}
+
+pub fn sim_crashed(in device: SimDevice) -> bool {
+    device.crashed
+}
+
+// Unsynced operations currently pending on `file`.
+pub fn sim_pending(in device: SimDevice, file: FileId) -> u64 {
+    match file {
+        FileId::Data => device.data.kind.len(),
+        FileId::Wal => device.wal.kind.len(),
+    }
+}
+
+fn last_write_of(in file: SimFile) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
+    for i in 0..file.kind.len() {
+        if file.kind.try_get(i).unwrap_or(0) == OP_WRITE {
+            found = Option::Some(i);
+        }
+    }
+    found
+}
+
+fn last_offset(in file: SimFile) -> Option[u64] {
+    match last_write_of(in file) {
+        Option::Some(i) => Option::Some(file.offset.try_get(i).unwrap_or(0)),
+        Option::None => Option::None,
+    }
+}
+
+fn last_bytes(in file: SimFile) -> ChunkSeq[u8] {
+    match last_write_of(in file) {
+        Option::Some(i) => {
+            let at = file.start.try_get(i).unwrap_or(0);
+            copy_bytes(in file.arena.as_slice()[at..(at +% op_len(in file, i))])
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// The offset of the last unsynced write of `file`.
+pub fn sim_last_pending_write_offset(in device: SimDevice, file: FileId) -> Option[u64] {
+    match file {
+        FileId::Data => last_offset(in device.data),
+        FileId::Wal => last_offset(in device.wal),
+    }
+}
+
+// The bytes of the last unsynced write of `file` (empty when none).
+pub fn sim_last_pending_write_bytes(in device: SimDevice, file: FileId) -> ChunkSeq[u8] {
+    match file {
+        FileId::Data => last_bytes(in device.data),
+        FileId::Wal => last_bytes(in device.wal),
+    }
+}
+
+fn corrupt_file(inout file: SimFile, offset: u64, xor: u8) {
+    match file.durable.try_get(offset) {
+        Option::Some(b) => {
+            let _ = file.durable.try_set(offset, b ^ xor);
+        },
+        Option::None => {},
+    }
+    match file.visible.try_get(offset) {
+        Option::Some(b) => {
+            let _ = file.visible.try_set(offset, b ^ xor);
+        },
+        Option::None => {},
+    }
+}
+
+// Test hook: flips bits of durable and visible bytes in place (bit rot).
+pub fn sim_corrupt(inout device: SimDevice, file: FileId, offset: u64, xor: u8) {
+    match file {
+        FileId::Data => corrupt_file(inout device.data, offset, xor),
+        FileId::Wal => corrupt_file(inout device.wal, offset, xor),
+    }
+}
+
+fn mutate(inout device: SimDevice) -> Result[bool, DeviceError] {
+    if device.crashed || (device.limited && device.stats.ops >= device.limit) {
+        device.crashed = true;
+        return Result::Err(crashed());
+    }
+    device.stats.ops = device.stats.ops +% 1;
+    Result::Ok(true)
+}
+
+pub fn sim_len(in device: SimDevice, file: FileId) -> Result[u64, DeviceError] {
+    if device.crashed {
+        return Result::Err(crashed());
+    }
+    match file {
+        FileId::Data => Result::Ok(device.data.visible.len()),
+        FileId::Wal => Result::Ok(device.wal.visible.len()),
+    }
+}
+
+fn read_from(in file: SimFile, offset: u64, inout buf: ChunkSeq[u8]) -> Result[bool, DeviceError] {
+    let count = buf.len();
+    let stop = offset +% count;
+    if stop < offset || stop > file.visible.len() {
+        return Result::Err(short_read());
+    }
+    for i in 0..count {
+        let _ = buf.try_set(i, file.visible.try_get(offset +% i).unwrap_or(0));
+    }
+    Result::Ok(true)
+}
+
+// Fills `buf` exactly or fails with `ShortRead`.
+pub fn sim_read_at(
+    in device: SimDevice,
+    file: FileId,
+    offset: u64,
+    inout buf: ChunkSeq[u8],
+) -> Result[bool, DeviceError] {
+    if device.crashed {
+        return Result::Err(crashed());
+    }
+    match file {
+        FileId::Data => read_from(in device.data, offset, inout buf),
+        FileId::Wal => read_from(in device.wal, offset, inout buf),
+    }
+}
+
+fn write_to(inout file: SimFile, offset: u64, in data: Slice[u8]) {
+    apply_write(inout file.visible, offset, in data);
+    push_write(inout file, offset, in data);
+}
+
+pub fn sim_write_at(
+    inout device: SimDevice,
+    file: FileId,
+    offset: u64,
+    in data: Slice[u8],
+) -> Result[bool, DeviceError] {
+    let count = data.len();
+    if saturating_add(offset, count) > MAX_SIM_FILE {
+        return Result::Err(io_text(in FILE_LIMIT_TEXT));
+    }
+    mutate(inout device)?;
+    device.stats.writes = device.stats.writes +% 1;
+    match file {
+        FileId::Data => write_to(inout device.data, offset, in data),
+        FileId::Wal => write_to(inout device.wal, offset, in data),
+    }
+    Result::Ok(true)
+}
+
+fn set_len_of(inout file: SimFile, length: u64) {
+    file.visible.resize(length, 0);
+    push_set_len(inout file, length);
+}
+
+pub fn sim_set_len(
+    inout device: SimDevice,
+    file: FileId,
+    length: u64
+) -> Result[bool, DeviceError] {
+    if length > MAX_SIM_FILE {
+        return Result::Err(io_text(in FILE_LIMIT_TEXT));
+    }
+    mutate(inout device)?;
+    match file {
+        FileId::Data => set_len_of(inout device.data, length),
+        FileId::Wal => set_len_of(inout device.wal, length),
+    }
+    Result::Ok(true)
+}
+
+fn sync_of(inout file: SimFile) {
+    file.durable.clear();
+    file.durable.extend(in file.visible.as_slice());
+    file.kind.clear();
+    file.offset.clear();
+    file.start.clear();
+    file.length.clear();
+    file.arena.clear();
+}
+
+// Makes every earlier write and length change of `file` durable.
+pub fn sim_sync(inout device: SimDevice, file: FileId) -> Result[bool, DeviceError] {
+    mutate(inout device)?;
+    device.stats.syncs = device.stats.syncs +% 1;
+    match file {
+        FileId::Data => sync_of(inout device.data),
+        FileId::Wal => sync_of(inout device.wal),
+    }
+    Result::Ok(true)
+}
+
+// The simulated bytes of `file`, as a reader sees them now.
+pub fn sim_bytes(in device: SimDevice, file: FileId) -> ChunkSeq[u8] {
+    match file {
+        FileId::Data => copy_bytes(in device.data.visible.as_slice()),
+        FileId::Wal => copy_bytes(in device.wal.visible.as_slice()),
+    }
+}

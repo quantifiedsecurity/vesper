@@ -135,7 +135,11 @@ LOOM_CRATES = {
         struct(
             name = "otlp_package",
             directory = "vesper/otlp",
-            deps = ["//crates/vesper-beacon-arrow:port_package"],
+            deps = [
+                "//crates/vesper-aegis:port_package",
+                "//crates/vesper-beacon-arrow:port_package",
+                "//crates/vesper-beacon-arrow:values_package",
+            ],
         ),
         struct(
             name = "values_package",
@@ -448,6 +452,7 @@ LOOM_CRATES = {
             name = "tls_package",
             directory = "vesper/tls",
             deps = [
+                "//crates/vesper-aegis:port_package",
                 "//crates/vesper-warp-tls:port_package",
                 "//packages/vesper-crypto:package",
             ],
@@ -895,7 +900,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-std/hash:package"],
+            deps = [
+                "//packages/vesper-quarry-tree:package",
+                "//packages/vesper-std/hash:package",
+            ],
         ),
     ],
     "crates/vesper-resonance": [

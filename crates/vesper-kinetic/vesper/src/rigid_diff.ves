@@ -54,6 +54,16 @@ pub const BODY_INV_INERTIA: u64 = 14;
 // The state of a body in the gradient columns and seeds: position,
 // orientation, velocity, angular velocity.
 pub const PER_BODY: u64 = 13;
+// The reference face of a polytope pair belongs to the first body, the second
+// body, or neither (no face separates).
+pub const SIDE_FIRST: u64 = 0;
+pub const SIDE_SECOND: u64 = 1;
+pub const SIDE_NONE: u64 = 2;
+// Where position (3), orientation (4), velocity (3) and angular velocity (3)
+// start in the 13 numbers of a body's state.
+pub const STATE_ORIENTATION: u64 = 3;
+pub const STATE_VEL: u64 = 7;
+pub const STATE_ANG_VEL: u64 = 10;
 
 // Status words: the code, two details, and the activation counts.
 pub const ST_CODE: u64 = 0;
@@ -125,6 +135,8 @@ pub const ACT_GROUND: u64 = 0;
 pub const ACT_FACE: u64 = 1;
 pub const ACT_SEGMENTS: u64 = 2;
 pub const ACT_EDGE_PAIR: u64 = 3;
+// The number of contact kinds counted in the status.
+pub const ACT_KINDS: u64 = 4;
 
 // ----- helpers ------------------------------------------------------------------
 
@@ -1125,8 +1137,8 @@ pub fn detect_pair(
     let mut best_f0: u64 = 0;
     let mut best_f1: u64 = 0;
     for side in 0..2 {
-        let rf = if side == 0 { i } else { j };
-        let inc = if side == 0 { j } else { i };
+        let rf = if side == SIDE_FIRST { i } else { j };
+        let inc = if side == SIDE_FIRST { j } else { i };
         let sr = shape_of(in m, rf);
         let s2 = shape_of(in m, inc);
         let br = b64_get(in b64, rf);
@@ -1141,7 +1153,7 @@ pub fn detect_pair(
                 let w = wp64(in m, bi, s2, p);
                 lowest = fmin(lowest, dot64(nw, w) - off - radius_of(in m.g, s2));
             }
-            if side == 0 {
+            if side == SIDE_FIRST {
                 if !have0 || lowest > best_s0 {
                     have0 = true;
                     best_s0 = lowest;
@@ -1156,7 +1168,7 @@ pub fn detect_pair(
             }
         }
     }
-    let mut chosen: u64 = 2;
+    let mut chosen: u64 = SIDE_NONE;
     if have0 && have1 {
         chosen = if best_s1 > best_s0 + SAT_MARGIN_BIAS * margin + SAT_ABS_BIAS {
             1
@@ -1164,16 +1176,28 @@ pub fn detect_pair(
             0
         };
     } else if have0 {
-        chosen = 0;
+        chosen = SIDE_FIRST;
     } else if have1 {
-        chosen = 1;
+        chosen = SIDE_SECOND;
     }
-    if chosen == 2 {
+    if chosen == SIDE_NONE {
         return false;
     }
-    let sep = if chosen == 0 { best_s0 } else { best_s1 };
-    let rf = if chosen == 0 { best_rf0 } else { best_rf1 };
-    let face = if chosen == 0 { best_f0 } else { best_f1 };
+    let sep = if chosen == SIDE_FIRST {
+        best_s0
+    } else {
+        best_s1
+    };
+    let rf = if chosen == SIDE_FIRST {
+        best_rf0
+    } else {
+        best_rf1
+    };
+    let face = if chosen == SIDE_FIRST {
+        best_f0
+    } else {
+        best_f1
+    };
     // Edge-pair axes between two polytopes.
     if !round_i && !round_j {
         let pi = b64_get(in b64, i);
@@ -1740,7 +1764,7 @@ pub fn run(in m: Model, inout bodies: ChunkSeq[Body], alpha: D, inout st: Slice[
     let alpha_t = dmul(dmul(alpha, inv_h), inv_h);
     let g = vc([sc.gx, sc.gy, sc.gz]);
     let mut feats: ChunkSeq[Feat] = ChunkSeq::new[Feat]();
-    for k in 0..4 {
+    for k in 0..ACT_KINDS {
         pw(inout st, ST_ACT +% k, 0);
     }
     let mut prev: ChunkSeq[Body] = ChunkSeq::with_capacity[Body](nb);
@@ -1875,20 +1899,20 @@ pub fn dput(inout s: Slice[D], i: u64, x: D) {
 
 pub fn load_body(in sf: Slice[f64], at: u64, seeded: bool, start: u64, index: u64) -> Body {
     let mut comps: [f64; 13] = [0.0; 13];
-    for k in 0..13 {
-        let src = if k < 3 {
+    for k in 0..PER_BODY {
+        let src = if k < STATE_ORIENTATION {
             at +% BODY_POS +% k
-        } else if k < 7 {
-            at +% BODY_ORIENTATION +% (k -% 3)
-        } else if k < 10 {
-            at +% BODY_VEL +% (k -% 7)
+        } else if k < STATE_VEL {
+            at +% BODY_ORIENTATION +% (k -% STATE_ORIENTATION)
+        } else if k < STATE_ANG_VEL {
+            at +% BODY_VEL +% (k -% STATE_VEL)
         } else {
-            at +% BODY_ANG_VEL +% (k -% 10)
+            at +% BODY_ANG_VEL +% (k -% STATE_ANG_VEL)
         };
         comps[k] = gf(in sf, src);
     }
     let mut d: [D; 13] = [dc(0.0); 13];
-    for k in 0..13 {
+    for k in 0..PER_BODY {
         let p = index *% PER_BODY +% k;
         let slot = if seeded && p >= start && p < start +% TANGENTS {
             p -% start
@@ -1972,7 +1996,7 @@ pub fn gradients(
         let mut value = 0.0;
         for i in 0..n {
             let comps = comps_of(bget(in bodies.as_slice(), i));
-            for k in 0..13 {
+            for k in 0..PER_BODY {
                 let s = gf(in seeds, i *% PER_BODY +% k);
                 value = value + comps[k].v * s;
                 for t in 0..16 {

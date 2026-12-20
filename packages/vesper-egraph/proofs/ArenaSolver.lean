@@ -45,6 +45,19 @@ theorem solver_arity : arena_arity = solverArity := by rfl
 
 def graphWord (x : UInt64) : Int64 := Int64.ofInt (Int.ofNat x.toNat)
 
+/-- Only the fields in each callee's write set return to the caller. -/
+def afterUnion (graph state : EGraph) : EGraph :=
+  { graph with
+    cell_next := state.cell_next, classes := state.classes,
+    clean := state.clean, holds_leaf := state.holds_leaf, parent := state.parent,
+    parent_head := state.parent_head, parent_len := state.parent_len,
+    parent_tail := state.parent_tail, pending := state.pending, cell_parent := state.cell_parent }
+
+def afterSelection (plan state : Extracted) : Extracted :=
+  { plan with
+    expr_child0 := state.expr_child0, expr_child1 := state.expr_child1,
+    expr_data := state.expr_data, expr_op := state.expr_op, best_node := state.best_node }
+
 noncomputable def graphSearch (n : Nat) (r : ArenaRequest) (b : ArenaBump) :
     Option (Option Extracted) := do
   let graph ← «egraph_new$fuel» n solverArity
@@ -57,18 +70,23 @@ noncomputable def graphSearch (n : Nat) (r : ArenaRequest) (b : ArenaBump) :
   let (work, graph) ← «EGraph::add$fuel» n graph PlanOpcode.work (graphWord b.work) 0 0
   let (result, graph) ← «EGraph::add$fuel» n graph PlanOpcode.address (graphWord b.address) work 0
   let (direct, graph) ← «EGraph::add$fuel» n graph PlanOpcode.bump (graphWord b.next) state result
-  let (_, graph) ← «EGraph::union$fuel» n graph source direct
+  let (_, merged) ← «EGraph::union$fuel» n graph source direct
+  let graph := afterUnion graph merged
   let (_, graph) ← «EGraph::rebuild$fuel» n graph
   let plan ← «extractor$fuel» n graph
   let (found, chosen) ← «Extracted::find_best$fuel» n plan graph source
-  if !found then pure none else pure (some chosen)
+  if !found then pure none else pure (some (afterSelection plan chosen))
 
 theorem solver_operands (n : Nat) (r : ArenaRequest) (b : ArenaBump) :
     «search_arena$fuel» (m := Option) (n+4) r b = graphSearch (n+2) r b := by
   unfold graphSearch
   rw [← solver_arity]
   change «$block_search_arena_0$fuel» (m := Option) (n+3) b r = _
-  rfl
+  simp only [«$block_search_arena_0$fuel», «$block_search_arena_1$fuel»,
+    «$block_search_arena_2$fuel», «$block_search_arena_3$fuel», graphWord,
+    afterUnion, afterSelection, PlanOpcode.capability, PlanOpcode.state,
+    PlanOpcode.cursor, PlanOpcode.limit, PlanOpcode.perform, PlanOpcode.resume,
+    PlanOpcode.work, PlanOpcode.address, PlanOpcode.bump]
 
 theorem solver_binding (n : Nat) (r : ArenaRequest) :
     «production_fuse$fuel» (m := Option) (n+4) r =

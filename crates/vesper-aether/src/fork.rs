@@ -44,15 +44,12 @@ const CLONE_KEY_CONTEXT: &str = "vesper.aether.fork-epoch/2";
 const KEY_BYTES: usize = blake3::OUT_LEN;
 /// Bytes of an AEAD nonce: the epoch (LE u64), then the counter (LE u32).
 const NONCE_BYTES: usize = 12;
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 const NONCE_COUNTER_OFFSET: usize = size_of::<u64>();
 
-#[cfg(feature = "vesper-port")]
 use crate::binding::{fork_issue_epoch, fork_next_nonce};
-#[cfg(not(feature = "vesper-port"))]
-use {rust_issue_epoch as fork_issue_epoch, rust_next_nonce as fork_next_nonce};
 
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 fn rust_issue_epoch(next: &mut u64, limit: u64) -> Option<u64> {
     let epoch = *next;
     if epoch == 0 || epoch > limit {
@@ -63,7 +60,7 @@ fn rust_issue_epoch(next: &mut u64, limit: u64) -> Option<u64> {
     Some(epoch)
 }
 
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 fn rust_next_nonce(epoch: u64, next: &mut u64, nonce: &mut [u8]) -> bool {
     let Ok(counter) = u32::try_from(*next) else {
         return false;
@@ -372,7 +369,7 @@ pub struct QuiescedMemory {
     pub virtio_mmio_count: u32,
 }
 
-#[cfg(any(test, not(feature = "vesper-port")))]
+#[cfg(test)]
 fn rust_validate_layout(pages: usize, genid: VmGenIdLocation) -> Result<(), ForkError> {
     if pages == 0 {
         return Err(ForkError::EmptyImage);
@@ -390,9 +387,6 @@ fn rust_validate_layout(pages: usize, genid: VmGenIdLocation) -> Result<(), Fork
     Ok(())
 }
 
-#[cfg(not(feature = "vesper-port"))]
-use rust_validate_layout as validate_layout;
-#[cfg(feature = "vesper-port")]
 fn validate_layout(pages: usize, genid: VmGenIdLocation) -> Result<(), ForkError> {
     crate::binding::fork_validate_layout(
         pages as u64,
@@ -549,7 +543,7 @@ impl ForkClone {
             None => Err(ForkError::OutOfRange),
         }
     }
-    #[cfg(any(test, not(feature = "vesper-port")))]
+    #[cfg(test)]
     fn page_mut(&mut self, index: usize) -> Result<&mut Page, ForkError> {
         let base = match self.image.pages.get(index) {
             Some(p) => p,
@@ -560,7 +554,7 @@ impl ForkClone {
             None => Box::new([0; PAGE_BYTES]),
         }))
     }
-    #[cfg(any(test, not(feature = "vesper-port")))]
+    #[cfg(test)]
     fn check_span(&self, offset: usize, len: usize) -> Result<(), ForkError> {
         let end = offset.checked_add(len).ok_or(ForkError::OutOfRange)?;
         let total = self
@@ -574,35 +568,29 @@ impl ForkClone {
     }
     /// Copy-on-write store; the whole span is checked before any page copies.
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), ForkError> {
-        #[cfg(feature = "vesper-port")]
-        {
-            let (mut index, mut within) = self.span(offset, bytes.len())?;
-            let mut done = 0;
-            while done < bytes.len() {
-                use std::collections::btree_map::Entry;
-                let (base, page): (&[u8], &mut Page) = match self.private.entry(index) {
-                    Entry::Occupied(entry) => (&[], entry.into_mut()),
-                    Entry::Vacant(entry) => {
-                        let frozen = self.image.pages.get(index).ok_or(ForkError::OutOfRange)?;
-                        let base = frozen.as_deref().map_or(&[][..], |p| p.as_slice());
-                        (base, entry.insert(Box::new([0; PAGE_BYTES])))
-                    }
-                };
-                let copied = crate::binding::fork_write_page(base, within, &bytes[done..], page);
-                if copied == 0 {
-                    return Err(ForkError::OutOfRange);
+        let (mut index, mut within) = self.span(offset, bytes.len())?;
+        let mut done = 0;
+        while done < bytes.len() {
+            use std::collections::btree_map::Entry;
+            let (base, page): (&[u8], &mut Page) = match self.private.entry(index) {
+                Entry::Occupied(entry) => (&[], entry.into_mut()),
+                Entry::Vacant(entry) => {
+                    let frozen = self.image.pages.get(index).ok_or(ForkError::OutOfRange)?;
+                    let base = frozen.as_deref().map_or(&[][..], |p| p.as_slice());
+                    (base, entry.insert(Box::new([0; PAGE_BYTES])))
                 }
-                done += copied as usize;
-                index += 1;
-                within = 0;
+            };
+            let copied = crate::binding::fork_write_page(base, within, &bytes[done..], page);
+            if copied == 0 {
+                return Err(ForkError::OutOfRange);
             }
-            Ok(())
+            done += copied as usize;
+            index += 1;
+            within = 0;
         }
-        #[cfg(not(feature = "vesper-port"))]
-        self.rust_write(offset, bytes)
+        Ok(())
     }
 
-    #[cfg(feature = "vesper-port")]
     fn span(&self, offset: usize, length: usize) -> Result<(usize, u64), ForkError> {
         crate::binding::fork_span(
             self.page_count() as u64,
@@ -615,7 +603,7 @@ impl ForkClone {
         .ok_or(ForkError::OutOfRange)
     }
 
-    #[cfg(any(test, not(feature = "vesper-port")))]
+    #[cfg(test)]
     fn rust_write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), ForkError> {
         self.check_span(offset, bytes.len())?;
         let mut done = 0;
@@ -629,26 +617,21 @@ impl ForkClone {
         Ok(())
     }
     pub fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), ForkError> {
-        #[cfg(feature = "vesper-port")]
-        {
-            let (mut index, mut within) = self.span(offset, out.len())?;
-            let mut done = 0;
-            while done < out.len() {
-                let copied =
-                    crate::binding::fork_read_page(self.page(index)?, within, &mut out[done..]);
-                if copied == 0 {
-                    return Err(ForkError::OutOfRange);
-                }
-                done += copied as usize;
-                index += 1;
-                within = 0;
+        let (mut index, mut within) = self.span(offset, out.len())?;
+        let mut done = 0;
+        while done < out.len() {
+            let copied =
+                crate::binding::fork_read_page(self.page(index)?, within, &mut out[done..]);
+            if copied == 0 {
+                return Err(ForkError::OutOfRange);
             }
-            Ok(())
+            done += copied as usize;
+            index += 1;
+            within = 0;
         }
-        #[cfg(not(feature = "vesper-port"))]
-        self.rust_read(offset, out)
+        Ok(())
     }
-    #[cfg(any(test, not(feature = "vesper-port")))]
+    #[cfg(test)]
     fn rust_read(&self, offset: usize, out: &mut [u8]) -> Result<(), ForkError> {
         self.check_span(offset, out.len())?;
         let mut done = 0;
@@ -732,22 +715,17 @@ impl SnapshotResumeTicket {
         generation: VmGenId,
         reseeded: bool,
     ) -> Result<(), ForkError> {
-        #[cfg(feature = "vesper-port")]
-        {
-            crate::binding::fork_validate_ticket(
-                self.epoch,
-                self.generation,
-                epoch,
-                generation,
-                reseeded,
-            )
-            .map_err(Into::into)
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        self.rust_validate_clone(epoch, generation, reseeded)
+        crate::binding::fork_validate_ticket(
+            self.epoch,
+            self.generation,
+            epoch,
+            generation,
+            reseeded,
+        )
+        .map_err(Into::into)
     }
 
-    #[cfg(any(test, not(feature = "vesper-port")))]
+    #[cfg(test)]
     fn rust_validate_clone(
         &self,
         epoch: u64,
@@ -863,9 +841,9 @@ mod tests {
         crate::port_abba::gate("fork_counters", rust, port);
     }
 
-    #[cfg(feature = "vesper-port")]
     #[test]
     fn snapshot_layout_errors_and_precedence_match_without_allocating_guest_ram() {
+        let mut cases = 0;
         let last_offset = PAGE_BYTES - VMGENID_WIRE_BYTES;
         let counts = [
             0,
@@ -878,6 +856,7 @@ mod tests {
         for pages in counts {
             for page in [0, 1, pages.wrapping_sub(1), pages, usize::MAX] {
                 for offset in [0, last_offset, last_offset + 1, PAGE_BYTES, usize::MAX] {
+                    cases += 1;
                     let location = VmGenIdLocation { page, offset };
                     assert_eq!(
                         validate_layout(pages, location),
@@ -886,11 +865,13 @@ mod tests {
                 }
             }
         }
+        assert_eq!(cases, 150);
+        println!("\nflip-gate differential differences=0 cases={cases}");
     }
 
-    #[cfg(feature = "vesper-port")]
     #[test]
     fn ticket_checks_match_for_every_mismatch_and_reseed_state() {
+        let mut cases = 0;
         let ticket = SnapshotResumeTicket {
             epoch: u64::MAX,
             generation: VmGenId {
@@ -903,6 +884,7 @@ mod tests {
             for lo in [0, ticket.generation.lo] {
                 for hi in [0, ticket.generation.hi] {
                     for reseeded in [false, true] {
+                        cases += 1;
                         let id = VmGenId { lo, hi };
                         assert_eq!(
                             ticket.validate_clone(epoch, id, reseeded),
@@ -912,6 +894,8 @@ mod tests {
                 }
             }
         }
+        assert_eq!(cases, 16);
+        println!("\nflip-gate differential differences=0 cases={cases}");
     }
 
     #[test]
@@ -932,9 +916,9 @@ mod tests {
         assert_eq!(authority.issue(), Err(ForkError::EpochExhausted));
     }
 
-    #[cfg(feature = "vesper-port")]
     #[test]
     fn epoch_and_nonce_state_match_on_boundaries_and_retries() {
+        let mut cases = 0;
         let max = u64::from(u32::MAX);
         let cursors = [
             0,
@@ -956,6 +940,7 @@ mod tests {
                         fork_issue_epoch(&mut port, epoch),
                         rust_issue_epoch(&mut rust, epoch)
                     );
+                    cases += 1;
                     assert_eq!(port, rust);
                 }
                 let (mut rust, mut port) = (cursor, cursor);
@@ -972,10 +957,13 @@ mod tests {
                         fork_next_nonce(epoch, &mut port, &mut actual[..len]),
                         rust_next_nonce(epoch, &mut rust, &mut expected[..len])
                     );
+                    cases += 1;
                     assert_eq!((port, actual), (rust, expected));
                 }
             }
         }
+        assert_eq!(cases, 800);
+        println!("\nflip-gate differential differences=0 cases={cases}");
     }
 
     #[test]
@@ -991,7 +979,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "vesper-port"))]
+#[cfg(test)]
 mod overlay_tests {
     use super::*;
 
@@ -1019,6 +1007,7 @@ mod overlay_tests {
 
     #[test]
     fn checked_segments_reject_malformed_ranges_and_never_touch_output() {
+        let mut cases = 0;
         use crate::binding::{fork_read_page, fork_span, fork_write_page};
         let max = u64::MAX;
         let size = PAGE_BYTES as u64;
@@ -1033,6 +1022,7 @@ mod overlay_tests {
                                 offset.checked_add(length).filter(|&end| end <= total)
                             })
                             .map(|_| (offset / size, offset % size));
+                        cases += 1;
                         assert_eq!(fork_span(pages, size, offset, length, cap), rust);
                     }
                 }
@@ -1046,10 +1036,13 @@ mod overlay_tests {
         assert_eq!(fork_write_page(&[], size, &[2], &mut output), 0);
         assert_eq!(fork_read_page(&initial, max, &mut output), 0);
         assert_eq!(output, initial);
+        assert_eq!(cases, 420);
+        println!("\nflip-gate differential differences=0 cases={cases}");
     }
 
     #[test]
     fn partial_and_repeated_writes_match_the_original_overlay() {
+        let mut cases = 0;
         const PAGES: usize = 5;
         let total = PAGES * PAGE_BYTES;
         let values = [
@@ -1068,6 +1061,7 @@ mod overlay_tests {
             for length in values {
                 let (mut rust, mut port) = clones(PAGES);
                 for start in [offset, offset.saturating_sub(1), offset] {
+                    cases += 1;
                     data.reverse();
                     let expected = rust.rust_write(start, &data[..length]);
                     let actual = port.write(start, &data[..length]);
@@ -1088,8 +1082,11 @@ mod overlay_tests {
                 }
             }
         }
+        assert_eq!(cases, 270);
+        println!("\nflip-gate differential differences=0 cases={cases}");
     }
 
+    #[cfg(feature = "vesper-port")]
     #[test]
     #[ignore = "benchmark, run in release with --ignored --nocapture"]
     fn abba_fork_overlay() {

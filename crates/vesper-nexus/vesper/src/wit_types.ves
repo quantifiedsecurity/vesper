@@ -11,6 +11,7 @@ use self::wit::{
     CR,
     DASH,
     Document,
+    EXCLUDED_TYPE,
     FLAGS,
     FUNCTION,
     IDENT,
@@ -42,12 +43,14 @@ use self::wit::{
     expect,
     ident,
     item,
+    member_count,
     scope,
     token,
     type_name,
     type_reference,
 };
-use self::wit_check::{LIST, MAP};
+use self::wit_check::{LIST, MAP, MAX_TYPE_DEPTH};
+use self::wit_messages::reject;
 
 pub const COPY: u8 = 0;
 pub const AFFINE: u8 = 1;
@@ -56,7 +59,8 @@ pub const BORROW: u8 = 3;
 pub const UNDEFINED: u8 = 4;
 pub const TYPE_SPACE: u64 = NONE;
 pub const EXPORT_SPACE: u64 = NONE -% 1;
-const MAX_DEPTH: u64 = 64;
+const MODULE_SPACE: u64 = EXPORT_SPACE -% 1;
+const MAX_DEPENDENCY_DEPTH: u64 = 64;
 const CASE_OFFSET: u8 = LOWER_A -% UPPER_A;
 const KEYWORDS: Str = "as async await box break const continue crate do dyn else enum extern false final fn for gen if impl in let loop macro match mod move mut override priv pub ref return self static struct super trait true try type typeof unsafe unsized use virtual where while yield";
 const VESPER_KEYWORDS: Str = "copy eff effect handle inout linear model out resume sink state with";
@@ -71,6 +75,7 @@ const SCALARS: Str = "bool u8 u16 u32 u64 f32 f64 char";
 pub copy enum Origin {
     Unclaimed,
     Declared(u64),
+    Module(u64),
     Imported(u64),
     Exported(u64),
     Operation(u64),
@@ -103,32 +108,63 @@ pub fn names() -> Names {
     }
 }
 
-fn try_claim(
-    inout names.{claims, duplicate, prior, text}: Names,
+pub fn spelling_claim(
+    inout names.{text}: Names,
     origin: Origin,
     space: u64,
     in text: Slice[u8],
-) -> bool {
+) -> Claim {
     let pos = names.text.len();
     names.text.extend(in text);
     let name = Cursor { pos, end: names.text.len() };
+    Claim { space, name, origin }
+}
+
+fn try_claim(
+    inout names.{claims, current, duplicate, prior, text}: Names,
+    candidate: Claim
+) -> bool {
     for i in 0..names.claims.len() {
         if let Option::Some(old) = names.claims.try_get(i) {
-            if old.space == space && same(in names.text.as_slice(), old.name, name) {
-                names.duplicate = name;
+            if old.space == candidate.space
+                && same(in names.text.as_slice(), old.name, candidate.name)
+            {
+                names.duplicate = candidate.name;
                 names.prior = old.origin;
+                names.current = candidate.origin;
                 return false;
             }
         }
     }
-    names.claims.push(Claim { space, name, origin });
+    names.claims.push(candidate);
     true
 }
 
 pub fn claim(inout names: Names, space: u64, in text: Slice[u8]) eff [Fail[u64]] {
     let origin = names.current;
-    if !try_claim(inout names, origin, space, in text) {
+    let candidate = spelling_claim(inout names, origin, space, in text);
+    if !try_claim(inout names, candidate) {
         Fail::raise(COLLISION);
+    }
+}
+
+// Distinct interface versions can share a Rust module name even if
+// they do not contribute any types or capabilities.
+pub fn claim_module(in b: Slice[u8], inout names: Names, id: u64, source: Cursor) eff [Fail[u64]] {
+    let pos = names.text.len();
+    rust_ident(in b, source, inout names.text);
+    let name = Cursor { pos, end: names.text.len() };
+    let candidate = Claim { space: MODULE_SPACE, name, origin: Origin::Module(id) };
+    if !try_claim(inout names, candidate) {
+        Fail::raise(COLLISION);
+    }
+}
+
+pub fn check_claims(inout names: Names, in pending: Slice[Claim]) eff [Fail[u64]] {
+    for candidate in pending {
+        if !try_claim(inout names, candidate) {
+            Fail::raise(COLLISION);
+        }
     }
 }
 
@@ -140,9 +176,9 @@ pub fn claim_parameter(
     source: Cursor,
     in spelling: Slice[u8],
 ) eff [Fail[u64]] {
-    local.current = Origin::Parameter(source);
-    let origin = local.current;
-    if !try_claim(inout local, origin, TYPE_SPACE, in spelling) {
+    let origin = Origin::Parameter(source);
+    let candidate = spelling_claim(inout local, origin, TYPE_SPACE, in spelling);
+    if !try_claim(inout local, candidate) {
         swap(inout local, inout global);
         Fail::raise(COLLISION);
     }
@@ -300,6 +336,12 @@ fn path(
 }
 
 pub fn lookup(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
+    let id = find_type(in b, in doc, owner, name);
+    check(id != NONE);
+    id
+}
+
+fn find_type(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
     let mut current = owner;
     let mut wanted = name;
     for depth in 0..doc.scopes.len() {
@@ -316,8 +358,81 @@ pub fn lookup(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u6
                 return i;
             }
         }
-        check(target != NONE);
+        if target == NONE {
+            return NONE;
+        }
         current = target;
+    }
+    Fail::raise(PARSE)
+}
+
+pub copy enum Reference {
+    Declaration,
+    Signature,
+    Import,
+}
+
+// Type declarations are ordered before function names enter the namespace.
+pub fn resolve_reference(
+    in b: Slice[u8],
+    in doc: Document,
+    owner: u64,
+    name: Cursor,
+    source: Reference,
+    inout message: ChunkSeq[u8]
+) -> u64 eff [Fail[u64]] {
+    let id = find_type(in b, in doc, owner, name);
+    if id != NONE {
+        return id;
+    }
+    for hidden in doc.hidden_types.as_slice() {
+        if hidden.owner == owner && same(in b, hidden.name, name) {
+            reject(inout message, in EXCLUDED_TYPE);
+        }
+    }
+    match source {
+        Reference::Declaration => {
+            text(inout message, in "type `");
+        },
+        _ => {
+            let members = scope(in doc, owner).members;
+            for i in members.pos..members.end {
+                let m = item(in doc, i);
+                if m.kind == FUNCTION && same(in b, m.name, name) {
+                    if let Reference::Import = source {
+                        text(inout message, in "cannot import function `");
+                        raw(in b, name, inout message);
+                        reject(inout message, in "`");
+                    }
+                    text(inout message, in "cannot use function `");
+                    raw(in b, name, inout message);
+                    reject(inout message, in "` as a type");
+                }
+            }
+            text(inout message, in "name `");
+        },
+    }
+    raw(in b, name, inout message);
+    text(inout message, in "` does not exist");
+    if let Reference::Declaration = source {
+        if !named(in b, name, in "float32") && !named(in b, name, in "float64") {
+            return Fail::raise(PARSE);
+        }
+        text(inout message, in "\nthe `");
+        raw(in b, name, inout message);
+        text(inout message, in "` type has been renamed to `");
+        text(
+            inout message,
+            in if named(in b, name, in "float32") {
+                "f32"
+            } else {
+                "f64"
+            }
+        );
+        text(
+            inout message,
+            in "` and is no longer accepted, but the `WIT_REQUIRE_F32_F64=0` environment variable can be used to temporarily disable this error"
+        );
     }
     Fail::raise(PARSE)
 }
@@ -326,7 +441,7 @@ pub fn lookup(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u6
 // own<r> or borrow<r> denotes a handle, not the underlying resource.
 pub fn resource_type(in b: Slice[u8], in doc: Document, id: u64) -> Member eff [Fail[u64]] {
     let mut m = item(in doc, id);
-    for i in 0..doc.items.len() {
+    for i in 0..member_count(in doc) {
         if m.kind == RESOURCE {
             return m;
         }
@@ -352,6 +467,7 @@ fn dependencies(
     id: u64,
     inout heads: ChunkSeq[u64],
     inout edges: ChunkSeq[Dependent],
+    inout message: ChunkSeq[u8],
 ) -> u64 eff [Fail[u64]] {
     let m = item(in doc, id);
     let start = edges.len();
@@ -364,7 +480,14 @@ fn dependencies(
         let t = token(in doc, c);
         c.pos = c.pos +% 1;
         if type_reference(in doc, m.kind, t, c, inout depth) {
-            let target = lookup(in b, in doc, m.owner, t.text);
+            let target = resolve_reference(
+                in b,
+                in doc,
+                m.owner,
+                t.text,
+                Reference::Declaration,
+                inout message
+            );
             // Handles are emitted before any aggregate definitions.
             if item(in doc, target).kind != RESOURCE {
                 let next = heads.try_get(target).unwrap_or(NONE);
@@ -391,7 +514,7 @@ fn expose(
     if seen.try_get(id).unwrap_or(true) {
         return;
     }
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPENDENCY_DEPTH {
         Fail::raise(TOO_LARGE);
     }
     seen.try_set(id, true);
@@ -422,9 +545,10 @@ pub fn visible(
     in imports: Slice[u64],
     in exports: Slice[u64],
     inout active: u64,
+    inout flag_user: u64,
 ) -> ChunkSeq[u64] eff [Fail[u64]] {
-    let mut seen = ChunkSeq::with_capacity[bool](doc.items.len());
-    seen.resize(doc.items.len(), false);
+    let mut seen = ChunkSeq::with_capacity[bool](member_count(in doc));
+    seen.resize(member_count(in doc), false);
     let mut result = ChunkSeq::new[u64]();
     for owner in imports {
         let range = scope(in doc, owner).members;
@@ -446,6 +570,7 @@ pub fn visible(
         for i in range.pos..range.end {
             let m = item(in doc, i);
             if m.kind == FUNCTION {
+                flag_user = i;
                 expose(in b, in doc, i, inout seen, inout result, inout active, 0);
             }
         }
@@ -459,14 +584,15 @@ pub fn declaration_order(
     in b: Slice[u8],
     in doc: Document,
     in members: Slice[u64],
+    inout message: ChunkSeq[u8],
 ) -> ChunkSeq[u64] eff [Fail[u64]] {
-    let mut heads = ChunkSeq::with_capacity[u64](doc.items.len());
-    heads.resize(doc.items.len(), NONE);
+    let mut heads = ChunkSeq::with_capacity[u64](member_count(in doc));
+    heads.resize(member_count(in doc), NONE);
     let mut edges = ChunkSeq::new[Dependent]();
     let mut counts = ChunkSeq::with_capacity[u64](members.len());
     counts.resize(members.len(), NONE);
-    let mut positions = ChunkSeq::with_capacity[u64](doc.items.len());
-    positions.resize(doc.items.len(), NONE);
+    let mut positions = ChunkSeq::with_capacity[u64](member_count(in doc));
+    positions.resize(member_count(in doc), NONE);
     let mut order = ChunkSeq::new[u64]();
     let mut pending: u64 = 0;
     for pos in 0..members.len() {
@@ -474,7 +600,7 @@ pub fn declaration_order(
         positions.try_set(i, pos);
         let m = item(in doc, i);
         if (m.kind >= RECORD && m.kind <= VARIANT) || m.kind == ALIAS {
-            let n = dependencies(in b, in doc, i, inout heads, inout edges);
+            let n = dependencies(in b, in doc, i, inout heads, inout edges, inout message);
             counts.try_set(pos, n);
             pending = pending +% 1;
         }
@@ -484,7 +610,31 @@ pub fn declaration_order(
         while cursor < counts.len() && counts.try_get(cursor).unwrap_or(NONE) != 0 {
             cursor = cursor +% 1;
         }
-        check(cursor < counts.len());
+        if cursor == counts.len() {
+            // Report the first unresolved dependency in declaration order.
+            for pos in 0..members.len() {
+                if counts.try_get(pos).unwrap_or(NONE) == NONE {
+                    continue;
+                }
+                let m = item(in doc, members.try_get(pos).unwrap_or(NONE));
+                let mut c = m.body;
+                let mut depth: u64 = 0;
+                while c.pos < c.end {
+                    let t = token(in doc, c);
+                    c.pos = c.pos +% 1;
+                    if type_reference(in doc, m.kind, t, c, inout depth) {
+                        let target = lookup(in b, in doc, m.owner, t.text);
+                        let index = positions.try_get(target).unwrap_or(NONE);
+                        if index != NONE && counts.try_get(index).unwrap_or(NONE) != NONE {
+                            text(inout message, in "type `");
+                            raw(in b, t.text, inout message);
+                            reject(inout message, in "` depends on itself");
+                        }
+                    }
+                }
+            }
+            return Fail::raise(PARSE);
+        }
         let id = members.try_get(cursor).unwrap_or(NONE);
         order.push(id);
         counts.try_set(cursor, NONE);
@@ -522,6 +672,13 @@ pub fn unsupported_type(in b: Slice[u8], name: Cursor) -> bool {
         || named(in b, name, in "future")
 }
 
+// A nested tuple, option or result increases syntax depth. An alias
+// expands another declaration without introducing a type constructor.
+copy struct TypeDepth {
+    nesting: u64,
+    aliases: u64,
+}
+
 fn type_arg(
     in b: Slice[u8],
     in doc: Document,
@@ -529,11 +686,14 @@ fn type_arg(
     in modes: Slice[u8],
     inout c: Cursor,
     inout dst: ChunkSeq[u8],
-    depth: u64,
+    depth: TypeDepth,
     target: u8,
     at: u64,
 ) -> u8 eff [Fail[u64]] {
-    if depth >= MAX_DEPTH || dst.len() > MAX_OUTPUT {
+    if depth.nesting >= MAX_TYPE_DEPTH
+        || depth.aliases >= MAX_DEPENDENCY_DEPTH
+        || dst.len() > MAX_OUTPUT
+    {
         return Fail::raise(TOO_LARGE);
     }
     let local = token(in doc, c).kind == IDENT;
@@ -615,7 +775,7 @@ fn type_arg(
                         in modes,
                         inout c,
                         inout dst,
-                        depth +% 1,
+                        TypeDepth { nesting: depth.nesting +% 1, aliases: depth.aliases },
                         target,
                         at,
                     );
@@ -658,7 +818,7 @@ fn named_type(
     name: Cursor,
     target: u8,
     at: u64,
-    depth: u64,
+    depth: TypeDepth,
     inout dst: ChunkSeq[u8],
 ) -> u8 eff [Fail[u64]] {
     let id = lookup(in b, in doc, owner, name);
@@ -676,7 +836,7 @@ fn named_type(
             in modes,
             inout c,
             inout dst,
-            depth +% 1,
+            TypeDepth { nesting: depth.nesting, aliases: depth.aliases +% 1 },
             target,
             at,
         );
@@ -695,7 +855,17 @@ pub fn value_type(
     inout c: Cursor,
     inout dst: ChunkSeq[u8],
 ) -> u8 eff [Fail[u64]] {
-    type_arg(in b, in doc, owner, in modes, inout c, inout dst, 0, VESPER, owner)
+    type_arg(
+        in b,
+        in doc,
+        owner,
+        in modes,
+        inout c,
+        inout dst,
+        TypeDepth { nesting: 0, aliases: 0 },
+        VESPER,
+        owner
+    )
 }
 
 pub fn rust_type(
@@ -707,7 +877,17 @@ pub fn rust_type(
     target: u8,
     inout dst: ChunkSeq[u8],
 ) eff [Fail[u64]] {
-    let mode = type_arg(in b, in doc, owner, in modes, inout c, inout dst, 0, target, owner);
+    let mode = type_arg(
+        in b,
+        in doc,
+        owner,
+        in modes,
+        inout c,
+        inout dst,
+        TypeDepth { nesting: 0, aliases: 0 },
+        target,
+        owner
+    );
     check(mode != UNDEFINED);
 }
 
