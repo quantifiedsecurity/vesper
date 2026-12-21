@@ -168,6 +168,9 @@ bench --randomize-layout N` spawns one child per layout with
 `VESPER_BENCH_LAYOUT_PAD` set. Machine code, function entries and globals are
 not relocated (unlike Stabilizer), and layouts are treated as independent draws.
 
+Vesper programs call `run_randomized_layouts` over a `WindowHost` and `offset_buffer` from
+[`@vesper/bench-layout`](../../packages/vesper-bench-layout/src/lib.ves).
+
 ## Causal profiling (`vesper_bench::causal`)
 
 A Coz-style virtual-speedup profiler for instrumented host threads.

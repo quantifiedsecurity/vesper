@@ -1,0 +1,313 @@
+// The in-process layout randomization over a scripted clock.
+use @vesper/bench::{LayoutPlan, PortError, Sample, layout_offset_bytes, layout_plan};
+use @vesper/bench-layout::{
+    Randomized,
+    offset_buffer,
+    offset_buffer_address,
+    run_randomized_layouts,
+};
+use @vesper/bench-time::window::WindowHost;
+use @vesper/tool-bench-kit::{Arm, Completion, Config, Invocation};
+
+// `SurvivalOut.verdict`.
+const CANDIDATE_SLOWER: u64 = 0;
+const CANDIDATE_FASTER: u64 = 1;
+// The error a scripted host fails a call with.
+const CALLBACK_FAILED: u64 = 7;
+const PAGE_BYTES: u64 = 4096;
+const HEAP_STEP: u32 = 16;
+const STACK_STEP: u32 = 64;
+const PLANS: u32 = 64;
+const SEED: u64 = 3;
+const LAYOUTS: usize = 16;
+const EPOCHS: usize = 6;
+
+// Every call advances the clock by its arm's cost.
+struct Scripted {
+    clock: u64,
+    baseline: u64,
+    candidate: u64,
+    calls: u64,
+    // The call that fails, or 0 for none.
+    fails_at: u64,
+}
+
+impl WindowHost for Scripted {
+    fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]] {
+        Option::Some(self.clock)
+    }
+
+    fn before_window(inout self, invocation: Invocation, count: u64) -> Option[u64]
+        eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys], Ffi[BenchImage]] {
+        Option::None
+    }
+
+    fn invoke(inout self, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
+        self.calls = self.calls +% 1;
+        if self.calls == self.fails_at {
+            return Option::Some(CALLBACK_FAILED);
+        }
+        let cost = match arm {
+            Arm::Baseline => self.baseline,
+            Arm::Candidate => self.candidate,
+        };
+        self.clock = self.clock +% cost;
+        Option::None
+    }
+
+    fn after_window(inout self, completion: Completion) -> Option[u64]
+        eff [Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys], Ffi[BenchImage]] {
+        Option::None
+    }
+}
+
+fn scripted(baseline: u64, candidate: u64, fails_at: u64) -> Scripted {
+    Scripted { clock: 0, baseline, candidate, calls: 0, fails_at }
+}
+
+fn config() -> Config {
+    Config {
+        epochs: EPOCHS,
+        warmup_epochs: 1,
+        operations_per_window: 8,
+        max_total_calls: 1000000,
+        max_elapsed_nanos: 1000000000,
+        layout_seed: 0,
+    }
+}
+
+// The runs among `0..len` whose value no earlier run had.
+fn distinct(in values: Slice[u64]) -> u64 {
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    for value in values {
+        let mut seen = false;
+        let mut j: u64 = 0;
+        for other in values {
+            if j < i && other == value {
+                seen = true;
+            }
+            j = j +% 1;
+        }
+        if !seen {
+            count = count +% 1;
+        }
+        i = i +% 1;
+    }
+    count
+}
+
+// The padding of the plans of seed 7, and whether each was in bounds and the
+// same when drawn again.
+struct Drawn {
+    heaps: ChunkSeq[u64],
+    stacks: ChunkSeq[u64],
+    envs: ChunkSeq[u64],
+    bounded: bool,
+}
+
+fn drawn() -> Drawn {
+    let mut plans = Drawn {
+        heaps: ChunkSeq::new[u64](),
+        stacks: ChunkSeq::new[u64](),
+        envs: ChunkSeq::new[u64](),
+        bounded: true,
+    };
+    for run in 0..PLANS {
+        let plan = layout_plan(7, run);
+        let again = layout_plan(7, run);
+        if plan.run_seed != again.run_seed
+            || widen_u64(plan.heap_offset_bytes) >= PAGE_BYTES
+            || plan.heap_offset_bytes % HEAP_STEP != 0
+            || widen_u64(plan.stack_padding_bytes) >= PAGE_BYTES
+            || plan.stack_padding_bytes % STACK_STEP != 0
+            || widen_u64(plan.env_padding_bytes) >= PAGE_BYTES
+        {
+            plans.bounded = false;
+        }
+        plans.heaps.push(widen_u64(plan.heap_offset_bytes));
+        plans.stacks.push(widen_u64(plan.stack_padding_bytes));
+        plans.envs.push(widen_u64(plan.env_padding_bytes));
+    }
+    plans
+}
+
+fn plans_hold() -> bool {
+    let plans = drawn();
+    plans.bounded
+        && distinct(in plans.heaps.as_slice()) > 30
+        && distinct(in plans.stacks.as_slice()) > 20
+        && distinct(in plans.envs.as_slice()) > 50
+        && layout_plan(7, 0).run_seed != layout_plan(8, 0).run_seed
+}
+
+// Whether run `i` of `runs` was planned by `SEED` and its windows saw the
+// offsets of the plan's own seed.
+fn run_holds(in runs: Randomized, i: u64) -> bool {
+    let expected = layout_plan(SEED, wrapping_u32(i));
+    let plan = match runs.plans.try_get(i) {
+        Option::Some(plan) => plan,
+        Option::None => return false,
+    };
+    if plan.run_seed != expected.run_seed || plan.run != expected.run {
+        return false;
+    }
+    let mut index: u64 = 0;
+    for report in runs.reports.as_slice() {
+        if index == i {
+            if report.pairs.len() != widen_u64(EPOCHS) {
+                return false;
+            }
+            for window in report.windows.as_slice() {
+                let inv = window.invocation;
+                if inv.layout_offset_bytes != layout_offset_bytes(plan.run_seed, inv.epoch) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        index = index +% 1;
+    }
+    false
+}
+
+fn compare(baseline: u64, candidate: u64, verdict: u64) -> bool
+    eff [
+        Ffi[StdProcess],
+        Ffi[BenchImage],
+        Ffi[PerfSys],
+        Ffi[PmcSys],
+        Ffi[KpcSys],
+        Fail[PortError]
+    ] {
+    let mut host = scripted(baseline, candidate, 0);
+    let runs = run_randomized_layouts(inout host, config(), LAYOUTS, SEED);
+    if let Option::Some(_) = runs.failure {
+        return false;
+    }
+    if runs.samples.len() != widen_u64(LAYOUTS) || runs.reports.len() != widen_u64(LAYOUTS) {
+        return false;
+    }
+    for i in 0..widen_u64(LAYOUTS) {
+        if !run_holds(in runs, i) {
+            return false;
+        }
+    }
+    match runs.survival {
+        Option::Some(survival) => survival.verdict == verdict,
+        Option::None => false,
+    }
+}
+
+fn failure_holds() -> bool
+    eff [
+        Ffi[StdProcess],
+        Ffi[BenchImage],
+        Ffi[PerfSys],
+        Ffi[PmcSys],
+        Ffi[KpcSys],
+        Fail[PortError]
+    ] {
+    // A run makes 7 epochs of 4 windows of 8 calls; the third run fails.
+    let mut host = scripted(10, 20, 500);
+    let runs = run_randomized_layouts(inout host, config(), LAYOUTS, SEED);
+    let failed = match runs.failure {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let judged = match runs.survival {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    failed && !judged && runs.samples.len() == 2 && host.calls == 500
+}
+
+fn refused_layouts(layouts: usize) -> bool
+    eff [Ffi[StdProcess], Ffi[BenchImage], Ffi[PerfSys], Ffi[PmcSys], Ffi[KpcSys]] {
+    // The first call fails, so a comparison that starts ends without raising.
+    let mut host = scripted(10, 20, 1);
+    handle Fail[PortError] in {
+        let runs = run_randomized_layouts(inout host, config(), layouts, SEED);
+        let _ = runs.samples.len();
+        false
+    } with {
+        return done => done,
+        raise(_, _) => true,
+    }
+}
+
+fn buffers_hold() -> bool eff [Ffi[LayoutMemory], Fail[PortError]] {
+    let offsets: [u32; 6] = [0, 1, 16, 1008, 4080, 4095];
+    for offset in offsets {
+        let mut buffer = offset_buffer(100, offset);
+        if offset_buffer_address(inout buffer) % PAGE_BYTES != widen_u64(offset)
+            || buffer.len != 100
+            || widen_u64(buffer.start +% buffer.len) > buffer.storage.len()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn refused_buffer(len: usize, offset: u32) -> bool eff [Ffi[LayoutMemory]] {
+    handle Fail[PortError] in {
+        let buffer = offset_buffer(len, offset);
+        let _ = buffer.len;
+        false
+    } with {
+        return done => done,
+        raise(_, _) => true,
+    }
+}
+
+fn checks() -> u64
+    eff [
+        Ffi[LayoutMemory],
+        Ffi[StdProcess],
+        Ffi[BenchImage],
+        Ffi[PerfSys],
+        Ffi[PmcSys],
+        Ffi[KpcSys],
+        Fail[PortError]
+    ] {
+    if !plans_hold() {
+        return 1;
+    }
+    if !compare(10, 80, CANDIDATE_SLOWER) {
+        return 2;
+    }
+    if !compare(80, 10, CANDIDATE_FASTER) {
+        return 3;
+    }
+    if !failure_holds() {
+        return 4;
+    }
+    if !refused_layouts(0) || !refused_layouts(65) {
+        return 5;
+    }
+    if !buffers_hold() {
+        return 6;
+    }
+    if !refused_buffer(1, 4096) || !refused_buffer(18446744073709551615, 0) {
+        return 7;
+    }
+    0
+}
+
+pub fn main() -> u64
+    eff [
+        Ffi[LayoutMemory],
+        Ffi[StdProcess],
+        Ffi[BenchImage],
+        Ffi[PerfSys],
+        Ffi[PmcSys],
+        Ffi[KpcSys]
+    ] {
+    handle Fail[PortError] in {
+        checks()
+    } with {
+        return done => done,
+        raise(_, _) => 100,
+    }
+}

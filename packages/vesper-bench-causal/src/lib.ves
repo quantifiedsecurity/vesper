@@ -1,0 +1,556 @@
+// Coz-style causal profiling for host threads.
+//
+// A program marks regions (the code whose speedup is being asked about) and
+// progress points (the end-to-end events whose rate matters). An experiment
+// selects one region and a virtual speedup of `s` percent. Every time a thread
+// finishes the selected region after `t` nanoseconds, it adds `t * s / 100` to
+// a global delay count and to its own local count. Every other thread, at its
+// next delay point (a region entry, a progress point or `causal_delay_point`),
+// pauses until its local count catches up with the global one. Pausing
+// everyone else by `d` is the same, relative to the program's progress, as
+// making the region `d` faster; an experiment's effective time is its elapsed
+// time minus the global delay. The predicted program speedup is the drop in
+// effective time per progress visit against experiments with no region
+// selected.
+//
+// Limits, relative to Coz: regions are explicit calls, not sampled source
+// lines; delays accrue when the selected region finishes, not per sample; and
+// there is no credit for delays accrued while a thread was blocked (Coz
+// forwards them from the waking thread). A thread blocked on something other
+// than the selected region can therefore be over-delayed, which biases
+// predictions toward zero. Threads are the program's own OS threads, not Pulse
+// fibers. All timing is the platform's monotonic clock.
+//
+// The program owns its threads. It makes one `CausalProfiler`, hands each
+// thread the profiler's address, and drives the experiments of a
+// `CausalSession`:
+//
+//     while causal_next(inout session) {
+//         run_the_workload();  // starts its threads and joins them
+//         causal_finish(inout session);
+//     }
+use @vesper/bench::{
+    CausalErr,
+    ExperimentRun,
+    PortError,
+    experiment_run,
+    median_i64,
+    median_run,
+    predicted_bp,
+    region_delay,
+    validate_causal_config,
+    validate_causal_names,
+};
+use @vesper-std/process::monotonic_nanos;
+use @vesper/bench-causal-sys::{
+    load_word,
+    lock,
+    shared_free,
+    shared_new,
+    store_word,
+    unlock,
+    yield_now,
+};
+
+// The most regions, and the most progress points, of one profiler.
+pub const MAX_REGIONS: usize = 64;
+pub const MAX_PROGRESS_POINTS: usize = 64;
+
+// The words of a profiler's shared block, after its lock.
+const SELECTED: u64 = 8;
+const SPEEDUP_PERCENT: u64 = 9;
+const GLOBAL_DELAY: u64 = 10;
+const START_DELAY: u64 = 11;
+const GENERATION: u64 = 12;
+const PAUSED: u64 = 13;
+const REGION_COUNT: u64 = 14;
+const PROGRESS_COUNT: u64 = 15;
+const PROGRESS: u64 = 16;
+const VISITS: u64 = 80;
+const REGION_NANOS: u64 = 144;
+const SHARED_WORDS: u64 = 208;
+
+// The selected region of an experiment that selects none.
+const NO_REGION: u64 = 18446744073709551615;
+
+// Names packed into one byte sequence, with the length of each.
+pub struct CausalNames {
+    bytes: ChunkSeq[u8],
+    lens: ChunkSeq[u64],
+}
+
+pub fn causal_names() -> CausalNames {
+    CausalNames { bytes: ChunkSeq::new[u8](), lens: ChunkSeq::new[u64]() }
+}
+
+pub fn causal_name(inout names: CausalNames, in name: Str) {
+    let text = name.as_bytes();
+    names.bytes.extend(in text);
+    names.lens.push(text.len());
+}
+
+pub struct CausalProfiler {
+    shared: u64,
+    regions: CausalNames,
+    progress: CausalNames,
+}
+
+pub copy struct CausalRegion {
+    index: u64,
+}
+
+pub copy struct CausalProgressPoint {
+    index: u64,
+}
+
+// Region and progress names must each be 1..=64 unique, nonempty names.
+pub fn causal_profiler(sink regions: CausalNames, sink progress: CausalNames) -> CausalProfiler
+    eff [Ffi[CausalSys], Fail[PortError]] {
+    validate_causal_names(in regions.bytes.as_slice(), in regions.lens.as_slice(), MAX_REGIONS);
+    validate_causal_names(
+        in progress.bytes.as_slice(),
+        in progress.lens.as_slice(),
+        MAX_PROGRESS_POINTS,
+    );
+    let shared = shared_new(SHARED_WORDS);
+    if shared == 0 {
+        Fail::raise(PortError::OutOfMemory);
+    }
+    store_word(shared, SELECTED, NO_REGION);
+    store_word(shared, REGION_COUNT, regions.lens.len());
+    store_word(shared, PROGRESS_COUNT, progress.lens.len());
+    CausalProfiler { shared, regions, progress }
+}
+
+// Every thread of the profiler must have finished.
+pub fn causal_free(sink profiler: CausalProfiler) eff [Ffi[CausalSys]] {
+    let CausalProfiler { shared, regions, progress } = profiler;
+    shared_free(shared);
+}
+
+// The word a new thread is handed; see `causal_thread`.
+pub fn causal_address(in profiler: CausalProfiler) -> u64 {
+    profiler.shared
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find(in names: CausalNames, in name: Str) -> Option[u64] {
+    let mut start: u64 = 0;
+    for i in 0..names.lens.len() {
+        let end = start +% names.lens.try_get(i).unwrap_or(0);
+        if same_bytes(in names.bytes[start..end], in name.as_bytes()) {
+            return Option::Some(i);
+        }
+        start = end;
+    }
+    Option::None
+}
+
+pub fn causal_region(in profiler: CausalProfiler, in name: Str) -> Option[CausalRegion] {
+    match find(in profiler.regions, in name) {
+        Option::Some(index) => Option::Some(CausalRegion { index }),
+        Option::None => Option::None,
+    }
+}
+
+pub fn causal_progress_point(
+    in profiler: CausalProfiler,
+    in name: Str,
+) -> Option[CausalProgressPoint] {
+    match find(in profiler.progress, in name) {
+        Option::Some(index) => Option::Some(CausalProgressPoint { index }),
+        Option::None => Option::None,
+    }
+}
+
+fn locked_word(shared: u64, index: u64) -> u64 eff [Ffi[CausalSys]] {
+    lock(shared);
+    let value = load_word(shared, index);
+    unlock(shared);
+    value
+}
+
+fn add_word(shared: u64, index: u64, amount: u64) eff [Ffi[CausalSys]] {
+    store_word(shared, index, load_word(shared, index) +% amount);
+}
+
+// Delay inserted since the current experiment began.
+pub fn causal_global_delay_nanos(shared: u64) -> u64 eff [Ffi[CausalSys]] {
+    lock(shared);
+    let delay = load_word(shared, GLOBAL_DELAY) -% load_word(shared, START_DELAY);
+    unlock(shared);
+    delay
+}
+
+// Nanoseconds threads spent paused for virtual speedup.
+pub fn causal_paused_nanos(shared: u64) -> u64 eff [Ffi[CausalSys]] {
+    locked_word(shared, PAUSED)
+}
+
+pub fn causal_progress_count(shared: u64, point: CausalProgressPoint) -> u64 eff [Ffi[CausalSys]] {
+    locked_word(shared, PROGRESS +% point.index)
+}
+
+pub fn causal_region_visits(shared: u64, region: CausalRegion) -> u64 eff [Ffi[CausalSys]] {
+    locked_word(shared, VISITS +% region.index)
+}
+
+pub fn causal_region_nanos(shared: u64, region: CausalRegion) -> u64 eff [Ffi[CausalSys]] {
+    locked_word(shared, REGION_NANOS +% region.index)
+}
+
+fn now() -> u64 eff [Ffi[StdProcess]] {
+    monotonic_nanos().unwrap_or(0)
+}
+
+// One thread's view of a profiler. Each thread has exactly one, so it has
+// exactly one local delay count.
+pub struct CausalThread {
+    shared: u64,
+    generation: u64,
+    local_delay: u64,
+}
+
+// The local count starts caught up, so a new thread never pays for delays
+// inserted before it existed.
+pub fn causal_thread(shared: u64) -> CausalThread eff [Ffi[CausalSys]] {
+    lock(shared);
+    let generation = load_word(shared, GENERATION);
+    let local_delay = load_word(shared, GLOBAL_DELAY);
+    unlock(shared);
+    CausalThread { shared, generation, local_delay }
+}
+
+// A thread that outlives an experiment starts the next one caught up, keeping
+// neither credit nor debt. The caller holds the lock.
+fn sync_generation(inout thread.{generation, local_delay, shared}: CausalThread)
+    eff [Ffi[CausalSys]] {
+    let generation = load_word(thread.shared, GENERATION);
+    if generation != thread.generation {
+        thread.generation = generation;
+        thread.local_delay = load_word(thread.shared, START_DELAY);
+    }
+}
+
+// Pauses for at least `nanos` and returns the nanoseconds paused. It yields
+// instead of sleeping, because a late wakeup of several milliseconds bunches
+// delays into a few long pauses, and so a paused thread never holds the only
+// CPU that the thread it waits on needs.
+fn pause(nanos: u64) -> u64 eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    let start = now();
+    loop {
+        let elapsed = now() -% start;
+        if elapsed >= nanos {
+            return elapsed;
+        }
+        yield_now();
+    }
+}
+
+// Pays any delay this thread owes and returns the nanoseconds it owed.
+pub fn causal_delay_point(inout thread: CausalThread) -> u64 eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    lock(thread.shared);
+    sync_generation(inout thread);
+    let global = load_word(thread.shared, GLOBAL_DELAY);
+    // Once an experiment ends or is aborted, what it left unpaid is dropped.
+    let idle = load_word(thread.shared, SELECTED) == NO_REGION;
+    unlock(thread.shared);
+    if idle || global <= thread.local_delay {
+        return 0;
+    }
+    let owed = global -% thread.local_delay;
+    let paused = pause(owed);
+    // Like Coz, an overshoot is credited against later delays instead of
+    // silently lengthening the experiment.
+    let extra = if paused > owed { paused -% owed } else { 0 };
+    thread.local_delay = global +% extra;
+    lock(thread.shared);
+    add_word(thread.shared, PAUSED, paused);
+    unlock(thread.shared);
+    owed
+}
+
+// One entry into a region, to be handed back to `causal_exit`.
+pub linear struct CausalSpan {
+    region: u64,
+    start: u64,
+}
+
+pub fn causal_enter(inout thread: CausalThread, region: CausalRegion) -> CausalSpan
+    eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    let _ = causal_delay_point(inout thread);
+    CausalSpan { region: region.index, start: now() }
+}
+
+// If the region is the selected one, every other thread owes
+// `elapsed * speedup / 100` nanoseconds of delay; this thread does not.
+pub fn causal_exit(inout thread: CausalThread, sink span: CausalSpan)
+    eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    let CausalSpan { region, start } = span;
+    let stop = now();
+    lock(thread.shared);
+    sync_generation(inout thread);
+    let elapsed = stop -% start;
+    add_word(thread.shared, VISITS +% region, 1);
+    add_word(thread.shared, REGION_NANOS +% region, elapsed);
+    if load_word(thread.shared, SELECTED) == region {
+        let percent = wrapping_u32(load_word(thread.shared, SPEEDUP_PERCENT));
+        let delay = region_delay(elapsed, percent);
+        add_word(thread.shared, GLOBAL_DELAY, delay);
+        thread.local_delay = thread.local_delay +% delay;
+    }
+    unlock(thread.shared);
+}
+
+// Counts one visit to a progress point, then pays owed delay.
+pub fn causal_progress(inout thread: CausalThread, point: CausalProgressPoint)
+    eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    lock(thread.shared);
+    add_word(thread.shared, PROGRESS +% point.index, 1);
+    unlock(thread.shared);
+    let _ = causal_delay_point(inout thread);
+}
+
+fn clear(shared: u64, base: u64, count: u64) eff [Ffi[CausalSys]] {
+    for i in 0..count {
+        store_word(shared, base +% i, 0);
+    }
+}
+
+// Starts an experiment: its counters are zero and it opens a new generation.
+// The global delay only grows; an experiment's delay is its growth since here.
+fn arm(shared: u64, selected: u64, percent: u64) eff [Ffi[CausalSys]] {
+    lock(shared);
+    store_word(shared, SELECTED, selected);
+    store_word(shared, SPEEDUP_PERCENT, percent);
+    let regions = load_word(shared, REGION_COUNT);
+    clear(shared, PROGRESS, load_word(shared, PROGRESS_COUNT));
+    clear(shared, VISITS, regions);
+    clear(shared, REGION_NANOS, regions);
+    store_word(shared, START_DELAY, load_word(shared, GLOBAL_DELAY));
+    add_word(shared, GENERATION, 1);
+    store_word(shared, PAUSED, 0);
+    unlock(shared);
+}
+
+// Turns virtual speedup off; the experiment's counters stay readable.
+fn disarm(shared: u64) eff [Ffi[CausalSys]] {
+    lock(shared);
+    store_word(shared, SELECTED, NO_REGION);
+    store_word(shared, SPEEDUP_PERCENT, 0);
+    unlock(shared);
+}
+
+// The experiments finished, and where the schedule stands after the baseline
+// runs: the region and speedup of the current experiment, its repetition, and
+// whether the next run of the pair selects the region.
+copy struct Cursor {
+    step: u64,
+    region: u64,
+    speedup: u64,
+    repetition: u64,
+    selects: bool,
+}
+
+// The experiments of one profile: `repetitions` baseline runs with no region
+// selected, then `repetitions` pairs per (region, speedup). Each pair is a
+// baseline run and the selected run beside it, so drift in machine load
+// between experiments cancels per pair.
+pub struct CausalSession {
+    shared: u64,
+    point: u64,
+    speedups: ChunkSeq[u64],
+    repetitions: u64,
+    regions: u64,
+    cursor: Cursor,
+    started: u64,
+    runs: ChunkSeq[ExperimentRun],
+}
+
+// `speedups` are 1..=21 virtual speedups of 1..=100 percent, and each
+// experiment is repeated 1..=15 times. `point` is the progress point whose
+// rate is the program's speed.
+pub fn causal_session(
+    in profiler: CausalProfiler,
+    in speedups: Slice[u64],
+    repetitions: u64,
+    point: CausalProgressPoint,
+) -> CausalSession eff [Fail[PortError]] {
+    validate_causal_config(in speedups, wrapping_usize(repetitions));
+    let mut percents = ChunkSeq::new[u64]();
+    percents.extend(in speedups);
+    CausalSession {
+        shared: profiler.shared,
+        point: point.index,
+        speedups: percents,
+        repetitions,
+        regions: profiler.regions.lens.len(),
+        cursor: Cursor { step: 0, region: 0, speedup: 0, repetition: 0, selects: false },
+        started: 0,
+        runs: ChunkSeq::new[ExperimentRun](),
+    }
+}
+
+fn experiments(in session: CausalSession) -> u64 {
+    session.repetitions +% session.regions *% session.speedups.len() *% session.repetitions *% 2
+}
+
+// Arms the next experiment and starts its clock; false when none is left.
+pub fn causal_next(inout session: CausalSession) -> bool eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    if session.cursor.step >= experiments(in session) {
+        return false;
+    }
+    let mut selected = NO_REGION;
+    let mut percent: u64 = 0;
+    if session.cursor.step >= session.repetitions && session.cursor.selects {
+        selected = session.cursor.region;
+        percent = session.speedups.try_get(session.cursor.speedup).unwrap_or(0);
+    }
+    arm(session.shared, selected, percent);
+    session.started = now();
+    true
+}
+
+// Ends the experiment `causal_next` armed, after the program's threads have
+// finished their work.
+pub fn causal_finish(inout session: CausalSession)
+    eff [Ffi[CausalSys], Ffi[StdProcess], Fail[CausalErr]] {
+    let elapsed = now() -% session.started;
+    let delay = causal_global_delay_nanos(session.shared);
+    let progress = locked_word(session.shared, PROGRESS +% session.point);
+    disarm(session.shared);
+    let next = following(in session);
+    session.runs.push(experiment_run(elapsed, delay, progress));
+    session.cursor = next;
+}
+
+// Where the schedule stands after the current experiment.
+fn following(in session: CausalSession) -> Cursor {
+    let mut next = session.cursor;
+    next.step = next.step +% 1;
+    if session.cursor.step < session.repetitions {
+        return next;
+    }
+    if !next.selects {
+        next.selects = true;
+        return next;
+    }
+    next.selects = false;
+    next.repetition = next.repetition +% 1;
+    if next.repetition < session.repetitions {
+        return next;
+    }
+    next.repetition = 0;
+    next.speedup = next.speedup +% 1;
+    if next.speedup < session.speedups.len() {
+        return next;
+    }
+    next.speedup = 0;
+    next.region = next.region +% 1;
+    next
+}
+
+// Turns virtual speedup off after a program that failed.
+pub fn causal_abort(in session: CausalSession) eff [Ffi[CausalSys]] {
+    disarm(session.shared);
+}
+
+pub copy struct CausalPoint {
+    region: u64,
+    speedup_pct: u64,
+    // Median run by effective period.
+    run: ExperimentRun,
+    // Median over repetitions of the predicted end-to-end speedup against the
+    // paired baseline run, in basis points of that baseline period (positive
+    // is faster), floored.
+    predicted_speedup_bp: i64,
+}
+
+pub struct CausalReport {
+    baseline: ExperimentRun,
+    // By region, then in the order of the session's speedups.
+    points: ChunkSeq[CausalPoint],
+}
+
+fn run_at(in session: CausalSession, index: u64) -> ExperimentRun {
+    session.runs
+        .try_get(index)
+        .unwrap_or(ExperimentRun {
+            elapsed_ns: 0,
+            global_delay_ns: 0,
+            effective_ns: 0,
+            progress: 0,
+        })
+}
+
+// What each selected run of the experiment at `first` predicts against the
+// baseline run before it.
+fn predictions_at(in session: CausalSession, first: u64) -> ChunkSeq[i64] eff [Fail[PortError]] {
+    let mut predictions = ChunkSeq::new[i64]();
+    for repetition in 0..session.repetitions {
+        let paired = run_at(in session, first +% repetition *% 2);
+        let run = run_at(in session, first +% repetition *% 2 +% 1);
+        predictions.push(predicted_bp(paired, run));
+    }
+    predictions
+}
+
+// The report of a session whose experiments have all finished; a session with
+// experiments left is `EmptyEvidence`.
+pub fn causal_report(sink session: CausalSession) -> CausalReport eff [Fail[PortError]] {
+    if session.cursor.step < experiments(in session) {
+        Fail::raise(PortError::EmptyEvidence);
+    }
+    let mut baselines = ChunkSeq::new[ExperimentRun]();
+    for i in 0..session.repetitions {
+        baselines.push(run_at(in session, i));
+    }
+    let baseline = median_run(in baselines.as_slice());
+    let mut points = ChunkSeq::new[CausalPoint]();
+    let per_experiment = session.repetitions *% 2;
+    for region in 0..session.regions {
+        for s in 0..session.speedups.len() {
+            let first = session.repetitions
+                +% (region *% session.speedups.len() +% s) *% per_experiment;
+            let mut runs = ChunkSeq::new[ExperimentRun]();
+            for repetition in 0..session.repetitions {
+                runs.push(run_at(in session, first +% repetition *% 2 +% 1));
+            }
+            let predictions = predictions_at(in session, first);
+            points.push(CausalPoint {
+                region,
+                speedup_pct: session.speedups.try_get(s).unwrap_or(0),
+                run: median_run(in runs.as_slice()),
+                predicted_speedup_bp: median_i64(in predictions.as_slice()),
+            });
+        }
+    }
+    CausalReport { baseline, points }
+}
+
+// The point of `region` at `speedup_pct`, if the report has it.
+pub fn causal_point(
+    in report: CausalReport,
+    region: CausalRegion,
+    speedup_pct: u64,
+) -> Option[CausalPoint] {
+    for i in 0..report.points.len() {
+        if let Option::Some(point) = report.points.try_get(i) {
+            if point.region == region.index && point.speedup_pct == speedup_pct {
+                return Option::Some(point);
+            }
+        }
+    }
+    Option::None
+}

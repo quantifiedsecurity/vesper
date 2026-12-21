@@ -1,0 +1,250 @@
+// Two limits of @vesper/nexus that the recorded calls of tests/executable/nexus-run-* do not
+// reach: the largest recorded scheduler plan, and the last generation of a WIT resource slot.
+// The exit status is 0, or names the first check that fails.
+use @vesper/nexus::{
+    PluginEvent,
+    PluginHost,
+    PluginRequest,
+    TABLE_STATUS_OK,
+    TableDropResult,
+    table_drop_check,
+    wasm_host,
+    wasm_instantiate,
+    wasm_progress,
+    wasm_run_plan,
+};
+
+// The most offers one plan may hold, the job every offer names, and the notification values.
+const MAX_PLAN_OFFERS: u64 = 65536;
+const PLAN_JOB: u64 = 0;
+const PLAN_NONE: u8 = 0;
+const PLAN_FINISHED: u8 = 2;
+// A notification byte no run writes, to show a refused plan leaves the buffer alone.
+const UNTOUCHED: u8 = 255;
+// The status of a plan the host refuses as malformed.
+const STATUS_CONFIG: u64 = 15;
+
+const SLOTS: u64 = 4;
+const FUEL: u64 = 10000000;
+const QUANTUM: u64 = 2000;
+const SPIN_SCENARIO: u64 = 9;
+const SPINS: u64 = 3000;
+const NO_DEADLINE: u64 = 18446744073709551615;
+const FIRST_TENANT: u64 = 1;
+const SECOND_TENANT: u64 = 2;
+
+// The last generation a short table issues, and the last a 32-bit generation can hold.
+const SHORT_LIMIT: u32 = 3;
+const WIDE_LIMIT: u32 = 4294967295;
+const FIRST_GENERATION: u32 = 1;
+
+const FAIL_HOST: u64 = 1;
+const FAIL_OVERSIZED: u64 = 2;
+const FAIL_AT_LIMIT: u64 = 3;
+const FAIL_GENERATIONS: u64 = 4;
+const FAIL_WIDE_GENERATION: u64 = 5;
+
+const NO_EVENT: PluginEvent = PluginEvent {
+    job: 0,
+    tenant: 0,
+    slice: 0,
+    status: 0,
+    consumed: 0,
+    value: 0,
+};
+
+fn plugin() -> Str {
+    include_str("data/plugin.wat")
+}
+
+fn choices(count: u64) -> ChunkSeq[u64] {
+    let mut r = ChunkSeq::new[u64]();
+    for i in 0..count {
+        r.push(PLAN_JOB);
+    }
+    r
+}
+
+fn untouched(count: u64) -> ChunkSeq[u8] {
+    let mut r = ChunkSeq::new[u8]();
+    for i in 0..count {
+        r.push(UNTOUCHED);
+    }
+    r
+}
+
+fn all_bytes(in bytes: Slice[u8], from: u64, value: u8) -> bool {
+    let mut same = true;
+    for i in from..bytes.len() {
+        match bytes.try_get(i) {
+            Option::Some(b) => {
+                same = b == value && same;
+            },
+            Option::None => {
+                same = false;
+            },
+        }
+    }
+    same
+}
+
+fn same_event(a: PluginEvent, b: PluginEvent) -> bool {
+    a.job == b.job
+        && a.tenant == b.tenant
+        && a.slice == b.slice
+        && a.status == b.status
+        && a.consumed == b.consumed
+        && a.value == b.value
+}
+
+fn event_at(in events: Slice[PluginEvent], i: u64) -> PluginEvent {
+    match events.try_get(i) {
+        Option::Some(e) => e,
+        Option::None => NO_EVENT,
+    }
+}
+
+// One offer past the limit is refused before the requests are admitted and writes nothing.
+fn refuses_oversized(inout host: PluginHost, in requests: Slice[PluginRequest]) -> bool
+    eff [Fail[u64]] {
+    let before = wasm_progress(in host);
+    let count = wrapping_add(MAX_PLAN_OFFERS, 1);
+    let plan = choices(count);
+    let mut trace = ChunkSeq::new[PluginEvent]();
+    trace.push(NO_EVENT);
+    let mut outcomes = ChunkSeq::new[PluginEvent]();
+    outcomes.push(NO_EVENT);
+    outcomes.push(NO_EVENT);
+    let mut notes = untouched(count);
+    let status = handle Fail[u64] in {
+        let _ = wasm_run_plan(
+            inout host,
+            in requests,
+            in plan.as_slice(),
+            inout trace.as_slice_mut(),
+            inout outcomes.as_slice_mut(),
+            inout notes.as_slice_mut(),
+        );
+        0
+    } with {
+        return v => v,
+        raise(code, _) => code,
+    };
+    let after = wasm_progress(in host);
+    status == STATUS_CONFIG
+        && after.admitted == before.admitted
+        && after.remaining == before.remaining
+        && after.epoch == before.epoch
+        && after.violations == before.violations
+        && all_bytes(in notes.as_slice(), 0, UNTOUCHED)
+        && same_event(event_at(in trace.as_slice(), 0), NO_EVENT)
+        && same_event(event_at(in outcomes.as_slice(), 0), NO_EVENT)
+}
+
+// A plan of exactly the limit runs. With no requests the batch is over before the first slice, so
+// the scheduler's one extra offer is counted as a violation and every other offer stays unused.
+fn takes_the_limit(inout host: PluginHost) -> bool eff [Fail[u64]] {
+    let plan = choices(MAX_PLAN_OFFERS);
+    let requests = ChunkSeq::new[PluginRequest]();
+    let mut trace = ChunkSeq::new[PluginEvent]();
+    trace.push(NO_EVENT);
+    let mut outcomes = ChunkSeq::new[PluginEvent]();
+    let mut notes = untouched(MAX_PLAN_OFFERS);
+    let state = wasm_run_plan(
+        inout host,
+        in requests.as_slice(),
+        in plan.as_slice(),
+        inout trace.as_slice_mut(),
+        inout outcomes.as_slice_mut(),
+        inout notes.as_slice_mut(),
+    );
+    let first = match notes.try_get(0) {
+        Option::Some(b) => b,
+        Option::None => UNTOUCHED,
+    };
+    state.admitted == 0
+        && state.remaining == 0
+        && state.violations == 1
+        && first == PLAN_FINISHED
+        && all_bytes(in notes.as_slice(), 1, PLAN_NONE)
+        && same_event(event_at(in trace.as_slice(), 0), NO_EVENT)
+}
+
+fn request_for(id: u64) -> PluginRequest {
+    PluginRequest {
+        id,
+        scenario: SPIN_SCENARIO,
+        arg: SPINS,
+        quantum: QUANTUM,
+        deadline: NO_DEADLINE,
+    }
+}
+
+fn plan_limit() -> u64 eff [Fail[u64]] {
+    let source = plugin();
+    let mut host = wasm_host(in source.as_bytes(), SLOTS);
+    let first = wasm_instantiate(inout host, FIRST_TENANT, FUEL);
+    let second = wasm_instantiate(inout host, SECOND_TENANT, FUEL);
+    let mut requests = ChunkSeq::new[PluginRequest]();
+    requests.push(request_for(first));
+    requests.push(request_for(second));
+    if !refuses_oversized(inout host, in requests.as_slice()) {
+        return FAIL_OVERSIZED;
+    }
+    if !takes_the_limit(inout host) {
+        return FAIL_AT_LIMIT;
+    }
+    0
+}
+
+// Drops a live, unborrowed slot of the right owner at `generation` in a table that issues
+// generations up to `limit`.
+fn drop_at(generation: u32, limit: u32) -> TableDropResult {
+    table_drop_check(true, generation, generation, FIRST_TENANT, FIRST_TENANT, 0, limit)
+}
+
+// Each drop below the limit moves the slot to the next generation; the drop at the limit retires
+// it and issues no further generation.
+fn walks_to_retirement(limit: u32) -> bool {
+    let mut generation = FIRST_GENERATION;
+    let mut right = true;
+    while generation < limit {
+        let result = drop_at(generation, limit);
+        right = result.status == TABLE_STATUS_OK
+            && result.next_generation == wrapping_add(generation, 1)
+            && !result.retired
+            && right;
+        generation = wrapping_add(generation, 1);
+    }
+    let last = drop_at(limit, limit);
+    right && last.status == TABLE_STATUS_OK && last.next_generation == limit && last.retired
+}
+
+fn generation_limit() -> u64 {
+    if !walks_to_retirement(SHORT_LIMIT) {
+        return FAIL_GENERATIONS;
+    }
+    let below = drop_at(wrapping_sub(WIDE_LIMIT, 1), WIDE_LIMIT);
+    let last = drop_at(WIDE_LIMIT, WIDE_LIMIT);
+    if !(below.next_generation == WIDE_LIMIT
+        && !below.retired
+        && last.retired
+        && last.next_generation == WIDE_LIMIT)
+    {
+        return FAIL_WIDE_GENERATION;
+    }
+    0
+}
+
+pub fn main() -> u64 {
+    let table = generation_limit();
+    if table != 0 {
+        return table;
+    }
+    handle Fail[u64] in {
+        plan_limit()
+    } with {
+        return v => v,
+        raise(_, _) => FAIL_HOST,
+    }
+}

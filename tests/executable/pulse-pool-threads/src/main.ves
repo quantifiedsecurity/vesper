@@ -1,7 +1,15 @@
 //! `@vesper/pulse-pool` on real threads against data/threads.golden: one line
 //! per scenario with what must hold under every schedule.
 
-use @vesper/pulse::{FiberId, PoolConfig, PoolError, default_pool_config, max_workers};
+use @vesper/pulse::{
+    DriverKind,
+    FiberId,
+    PoolConfig,
+    PoolError,
+    Preference,
+    default_pool_config,
+    max_workers,
+};
 use @vesper/pulse-pool::{
     Pool,
     PoolContinuation,
@@ -13,6 +21,7 @@ use @vesper/pulse-pool::{
     PoolReport,
     PoolRequest,
     PoolResumption,
+    PoolRingPlan,
     PoolSpawner,
     PoolStep,
     PoolTurn,
@@ -40,6 +49,7 @@ use @vesper/pulse-pool::{
     pool_worker,
     pool_worker_close,
 };
+use @vesper/pulse::select::{DriverSelection, any_driver_close, select_open};
 
 const KIND_LOOP: u64 = 0;
 const KIND_FILE: u64 = 1;
@@ -76,6 +86,8 @@ const ALWAYS_FAILS: u64 = 4294967295;
 
 const WORKER_LOOP: u64 = 0;
 const WORKER_OS: u64 = 1;
+const WORKER_EPOLL: u64 = 2;
+const WORKER_URING: u64 = 3;
 
 const RADIX: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
@@ -244,6 +256,30 @@ fn os_worker(context: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repl
     serve(sink pool_worker(context, PoolDriverChoice::PoolOsRing(RING_ENTRIES)))
 }
 
+fn epoll_worker(context: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+    serve(
+        sink pool_worker(
+            context,
+            PoolDriverChoice::PoolForcedRing(PoolRingPlan {
+                entries: RING_ENTRIES,
+                kind: DriverKind::Epoll,
+            }),
+        )
+    )
+}
+
+fn uring_worker(context: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+    serve(
+        sink pool_worker(
+            context,
+            PoolDriverChoice::PoolForcedRing(PoolRingPlan {
+                entries: RING_ENTRIES,
+                kind: DriverKind::IoUring,
+            }),
+        )
+    )
+}
+
 /// A worker whose driver cannot be built: a ring of no entries.
 fn broken_worker(context: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     serve(sink pool_worker(context, PoolDriverChoice::PoolOsRing(0)))
@@ -266,6 +302,10 @@ fn start(pool: Pool, workers: u64, kind: u64, broken: Option[u64]) -> ChunkSeq[u
             ReplayOs::pthread_create(inout thread, in none, broken_worker, context)
         } else if kind == WORKER_LOOP {
             ReplayOs::pthread_create(inout thread, in none, loop_worker, context)
+        } else if kind == WORKER_EPOLL {
+            ReplayOs::pthread_create(inout thread, in none, epoll_worker, context)
+        } else if kind == WORKER_URING {
+            ReplayOs::pthread_create(inout thread, in none, uring_worker, context)
         } else {
             ReplayOs::pthread_create(inout thread, in none, os_worker, context)
         };
@@ -711,33 +751,38 @@ fn contended(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repl
     let _ = pool_destroy(pool);
 }
 
-fn files(inout buf: ChunkSeq[u8], file: u64) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+/// The files every fiber read on `kind`, or nothing when its drivers did not
+/// start or a read failed.
+fn files_on(file: u64, kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     let pool = match pool_new(config_of(4, 0, true)) {
         Result::Ok(p) => p,
-        Result::Err(_) => return,
+        Result::Err(_) => return 0,
     };
     for t in 0..64 {
         let mut fiber = fiber_of(KIND_FILE, t *% 31, t % 3);
         fiber.w6 = file;
         let _ = pool_spawn(pool_spawner(pool), in fiber);
     }
-    let report = run(pool, 4, WORKER_OS);
-    if report.failures.is_empty() {
-        line(inout buf, in "files completed ", report.completed.len());
-    }
+    let report = run(pool, 4, kind);
+    let completed = if report.failures.is_empty() {
+        report.completed.len()
+    } else {
+        0
+    };
     let _ = pool_destroy(pool);
+    completed
 }
 
 /// Reads of a pipe nobody writes to end only by cancellation, which must reach
 /// workers parked in their drivers.
-fn cancel_reads(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+fn cancel_reads_on(kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     let mut ends = ReplayPipe { reader: 0, writer: 0 };
     if ReplayOs::pipe(inout ends) != 0 {
-        return;
+        return 0;
     }
     let pool = match pool_new(config_of(3, 1, true)) {
         Result::Ok(p) => p,
-        Result::Err(_) => return,
+        Result::Err(_) => return 0,
     };
     // A driver watches a descriptor once, so every reader gets its own.
     let mut copies = ChunkSeq::new[i32]();
@@ -749,16 +794,52 @@ fn cancel_reads(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
         let _ = pool_spawn(pool_spawner(pool), in reader);
     }
     let _ = pool_spawn(pool_spawner(pool), in fiber_of(KIND_CANCELLER, 0, CANCELLER_YIELDS));
-    let report = run(pool, 3, WORKER_OS);
-    if report.failures.is_empty() {
-        line(inout buf, in "cancel-reads completed ", report.completed.len());
-    }
+    let report = run(pool, 3, kind);
+    let completed = if report.failures.is_empty() {
+        report.completed.len()
+    } else {
+        0
+    };
     let _ = pool_destroy(pool);
     for i in 0..copies.len() {
         let _ = ReplayOs::close(copies.try_get(i).unwrap_or(0));
     }
     let _ = ReplayOs::close(ends.reader);
     let _ = ReplayOs::close(ends.writer);
+    completed
+}
+
+/// Whether a driver of `kind` starts on this host: not every kernel offers
+/// io_uring.
+fn driver_starts(kind: DriverKind) -> bool eff [Ffi[PulseSys]] {
+    match select_open(RING_ENTRIES, Preference::Only(kind)) {
+        Result::Ok(selection) => {
+            let DriverSelection { driver, kind: opened, skipped } = selection;
+            let _ = any_driver_close(sink driver);
+            true
+        }
+        Result::Err(_) => false,
+    }
+}
+
+/// The file and cancellation scenarios on the host's own choice and on each
+/// driver that starts, one line each when all of them agree.
+fn every_driver(inout buf: ChunkSeq[u8], file: u64)
+    eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+    let mut files = files_on(file, WORKER_OS);
+    let mut cancelled = cancel_reads_on(WORKER_OS);
+    if files_on(file, WORKER_EPOLL) != files || cancel_reads_on(WORKER_EPOLL) != cancelled {
+        files = 0;
+        cancelled = 0;
+    }
+    if driver_starts(DriverKind::IoUring) {
+        if files_on(file, WORKER_URING) != files || cancel_reads_on(WORKER_URING) != cancelled {
+            files = 0;
+            cancelled = 0;
+        }
+    }
+    line(inout buf, in "files completed ", files);
+    line(inout buf, in "cancel-reads completed ", cancelled);
 }
 
 fn pinned_cores(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
@@ -813,8 +894,7 @@ pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     retired_pool(inout buf);
     kept_spawner(inout buf);
     contended(inout buf);
-    files(inout buf, file);
-    cancel_reads(inout buf);
+    every_driver(inout buf, file);
     pinned_cores(inout buf);
     let _ = ReplayOs::write(1, in buf.as_slice());
     let recorded = include_str("data/threads.golden");

@@ -34,7 +34,23 @@ use @vesper/json-doc::json::{
     str_is,
     u64_value,
 };
-use @vesper/simpulse::{Ev, kernel_ev};
+use @vesper/simpulse::Ev;
+use @vesper/simpulse-journal::{
+    EV_CANCEL_REQUESTED,
+    EV_CLOCK_ADVANCE,
+    EV_DISPATCH,
+    EV_FINISH,
+    EV_IO_COMPLETED,
+    EV_SLEEP,
+    EV_SPAWN,
+    EV_SUBMIT_IO,
+    EV_TIMER_ELAPSED,
+    EV_YIELD,
+    RESULT_ERROR,
+    RESULT_SUCCESS,
+    SUBMIT_SCHEDULED,
+    read_event,
+};
 use self::jsonval::{member_count, member_key, member_value, members, put_display};
 
 // What `read_recording` found.
@@ -67,13 +83,6 @@ const MEMBER_SEED: Str = "seed";
 const MEMBER_EVENTS: Str = "events";
 const MEMBER_TASK: Str = "task";
 const MEMBER_AT: Str = "at_ns";
-const MEMBER_ROUND: Str = "round";
-const MEMBER_COMPLETION: Str = "completion";
-const MEMBER_DEADLINE: Str = "deadline_ns";
-const MEMBER_SCHEDULED: Str = "scheduled";
-const MEMBER_FROM: Str = "from_ns";
-const MEMBER_TO: Str = "to_ns";
-const MEMBER_RESULT: Str = "result";
 const MEMBER_BYTES: Str = "bytes";
 const MEMBER_CODE: Str = "code";
 const MEMBER_EFFECT: Str = "effect";
@@ -84,23 +93,6 @@ const MEMBER_WRITES: Str = "writes";
 const MEMBER_OUTCOME: Str = "outcome";
 const MEMBER_VALUE: Str = "value";
 
-// The `TraceEvent` variants, by the kind word a kernel event carries.
-const EV_SPAWN: u64 = 0;
-const EV_DISPATCH: u64 = 1;
-const EV_YIELD: u64 = 2;
-const EV_SLEEP: u64 = 3;
-const EV_SUBMIT_IO: u64 = 4;
-const EV_CLOCK_ADVANCE: u64 = 5;
-const EV_TIMER_ELAPSED: u64 = 6;
-const EV_IO_COMPLETED: u64 = 7;
-const EV_CANCEL_REQUESTED: u64 = 8;
-const EV_FINISH: u64 = 9;
-// `Ev.b` of a scheduled `SubmitIo`.
-const SCHEDULED: u64 = 1;
-// The kinds of an I/O result.
-const RESULT_SUCCESS: u64 = 0;
-const RESULT_ERROR: u64 = 1;
-const RESULT_CANCELLED: u64 = 2;
 // An `i32` code.
 const I32_MAX: u64 = 2147483647;
 const I32_MIN_MAGNITUDE: u64 = 2147483648;
@@ -108,10 +100,6 @@ const U32_MAX: u64 = 4294967295;
 // The words of a journal event's I/O result.
 const I32_RANGE: u64 = 4294967296;
 const I32_SIGN: u64 = 2147483648;
-// `scheduled` is `(time, result)`.
-const SCHEDULED_WORDS: u64 = 2;
-const SCHEDULED_TIME: u64 = 0;
-const SCHEDULED_RESULT: u64 = 1;
 // A write is `(index, value)`.
 const WRITE_WORDS: u64 = 2;
 const WRITE_INDEX: u64 = 0;
@@ -255,272 +243,6 @@ fn single(in d: Doc, node: u64) -> bool {
     kind(in d, node) == OBJECT && entries(in d, node) == 1
 }
 
-// An `IoResult` as the kernel holds it: the kind and the value word. False
-// for any other shape.
-fn read_result(in d: Doc, node: u64, inout rk: u64, inout rv: u64) -> bool {
-    if kind(in d, node) == STRING {
-        if str_is(in d, node, in "Cancelled".as_bytes()) {
-            rk = RESULT_CANCELLED;
-            rv = 0;
-            return true;
-        }
-        return false;
-    }
-    if !single(in d, node) {
-        return false;
-    }
-    let tag = entry_key(in d, node, 0);
-    let body = entry_value(in d, node, 0);
-    if str_is(in d, tag, in "Success".as_bytes()) {
-        if !exact(in d, body, in MEMBER_BYTES) {
-            return false;
-        }
-        match natural(in d, member(in d, body, in MEMBER_BYTES)) {
-            Option::Some(bytes) => {
-                rk = RESULT_SUCCESS;
-                rv = bytes;
-                return true;
-            },
-            Option::None => return false,
-        }
-    }
-    if str_is(in d, tag, in "Error".as_bytes()) {
-        if !exact(in d, body, in MEMBER_CODE) {
-            return false;
-        }
-        let code = member(in d, body, in MEMBER_CODE);
-        if kind(in d, code) != NUMBER {
-            return false;
-        }
-        match u64_value(in d, code) {
-            Option::Some(n) => {
-                if n > I32_MAX {
-                    return false;
-                }
-                rk = RESULT_ERROR;
-                rv = n;
-                return true;
-            },
-            Option::None => {},
-        }
-        match i64_value(in d, code) {
-            Option::Some(n) => {
-                let magnitude = 0 -% wrapping_u64(n);
-                if magnitude > I32_MIN_MAGNITUDE {
-                    return false;
-                }
-                rk = RESULT_ERROR;
-                rv = wrapping_u64(n);
-                return true;
-            },
-            Option::None => return false,
-        }
-    }
-    false
-}
-
-// The member `name` of `body` as an unsigned integer (0 when it is not one;
-// `numbers` has checked).
-fn word(in d: Doc, body: u64, in name: Str) -> u64 {
-    natural(in d, member(in d, body, in name)).unwrap_or(0)
-}
-
-// Whether every one of the comma-separated `names` is an unsigned integer
-// member of `body`.
-fn numbers(in d: Doc, body: u64, in names: Str) -> bool {
-    let bytes = names.as_bytes();
-    let mut start: u64 = 0;
-    for at in 0..(bytes.len() +% 1) {
-        if at == bytes.len() || bytes.try_get(at).unwrap_or(0) == COMMA {
-            let mut found = false;
-            for i in 0..entries(in d, body) {
-                if str_is(in d, entry_key(in d, body, i), in bytes[start..at]) {
-                    found = natural(in d, entry_value(in d, body, i)).is_some();
-                }
-            }
-            if !found {
-                return false;
-            }
-            start = at +% 1;
-        }
-    }
-    true
-}
-
-// One journal event (`TraceEvent`, externally tagged), appended to `events`.
-// False for any other shape.
-fn read_event(in d: Doc, node: u64, inout events: ChunkSeq[Ev]) -> bool {
-    if !single(in d, node) {
-        return false;
-    }
-    let tag = entry_key(in d, node, 0);
-    let body = entry_value(in d, node, 0);
-    if str_is(in d, tag, in "Spawn".as_bytes()) {
-        if !exact(in d, body, in "task,at_ns") || !numbers(in d, body, in "task,at_ns") {
-            return false;
-        }
-        events.push(kernel_ev(
-            EV_SPAWN,
-            word(in d, body, in MEMBER_TASK),
-            0,
-            word(in d, body, in MEMBER_AT),
-            0,
-            0,
-            0,
-        ));
-        return true;
-    }
-    if str_is(in d, tag, in "Dispatch".as_bytes()) {
-        if !exact(in d, body, in "task,at_ns,round")
-            || !numbers(in d, body, in "task,at_ns,round")
-        {
-            return false;
-        }
-        events.push(kernel_ev(
-            EV_DISPATCH,
-            word(in d, body, in MEMBER_TASK),
-            0,
-            word(in d, body, in MEMBER_AT),
-            word(in d, body, in MEMBER_ROUND),
-            0,
-            0,
-        ));
-        return true;
-    }
-    let which = if str_is(in d, tag, in "Yield".as_bytes()) {
-        EV_YIELD
-    } else if str_is(in d, tag, in "Finish".as_bytes()) {
-        EV_FINISH
-    } else if str_is(in d, tag, in "CancelRequested".as_bytes()) {
-        EV_CANCEL_REQUESTED
-    } else {
-        NONE
-    };
-    if which != NONE {
-        if !exact(in d, body, in "task,at_ns") || !numbers(in d, body, in "task,at_ns") {
-            return false;
-        }
-        events.push(kernel_ev(
-            which,
-            word(in d, body, in MEMBER_TASK),
-            0,
-            word(in d, body, in MEMBER_AT),
-            0,
-            0,
-            0,
-        ));
-        return true;
-    }
-    if str_is(in d, tag, in "Sleep".as_bytes()) {
-        if !exact(in d, body, in "task,completion,deadline_ns")
-            || !numbers(in d, body, in "task,completion,deadline_ns")
-        {
-            return false;
-        }
-        events.push(kernel_ev(
-            EV_SLEEP,
-            word(in d, body, in MEMBER_TASK),
-            word(in d, body, in MEMBER_COMPLETION),
-            word(in d, body, in MEMBER_DEADLINE),
-            0,
-            0,
-            0,
-        ));
-        return true;
-    }
-    if str_is(in d, tag, in "SubmitIo".as_bytes()) {
-        if !exact(in d, body, in "task,completion,scheduled")
-            || !numbers(in d, body, in "task,completion")
-        {
-            return false;
-        }
-        let task = word(in d, body, in MEMBER_TASK);
-        let completion = word(in d, body, in MEMBER_COMPLETION);
-        let scheduled = member(in d, body, in MEMBER_SCHEDULED);
-        if kind(in d, scheduled) == NULL {
-            events.push(kernel_ev(EV_SUBMIT_IO, task, completion, 0, 0, 0, 0));
-            return true;
-        }
-        if kind(in d, scheduled) != ARRAY || items(in d, scheduled) != SCHEDULED_WORDS {
-            return false;
-        }
-        let mut rk: u64 = 0;
-        let mut rv: u64 = 0;
-        if !read_result(in d, item(in d, scheduled, SCHEDULED_RESULT), inout rk, inout rv) {
-            return false;
-        }
-        let time = item(in d, scheduled, SCHEDULED_TIME);
-        if natural(in d, time).is_none() {
-            return false;
-        }
-        events.push(kernel_ev(
-            EV_SUBMIT_IO,
-            task,
-            completion,
-            natural(in d, time).unwrap_or(0),
-            SCHEDULED,
-            rk,
-            rv,
-        ));
-        return true;
-    }
-    if str_is(in d, tag, in "ClockAdvance".as_bytes()) {
-        if !exact(in d, body, in "from_ns,to_ns") || !numbers(in d, body, in "from_ns,to_ns") {
-            return false;
-        }
-        events.push(kernel_ev(
-            EV_CLOCK_ADVANCE,
-            0,
-            0,
-            word(in d, body, in MEMBER_FROM),
-            word(in d, body, in MEMBER_TO),
-            0,
-            0,
-        ));
-        return true;
-    }
-    if str_is(in d, tag, in "TimerElapsed".as_bytes()) {
-        if !exact(in d, body, in "task,completion,at_ns")
-            || !numbers(in d, body, in "task,completion,at_ns")
-        {
-            return false;
-        }
-        events.push(kernel_ev(
-            EV_TIMER_ELAPSED,
-            word(in d, body, in MEMBER_TASK),
-            word(in d, body, in MEMBER_COMPLETION),
-            word(in d, body, in MEMBER_AT),
-            0,
-            0,
-            0,
-        ));
-        return true;
-    }
-    if str_is(in d, tag, in "IoCompleted".as_bytes()) {
-        if !exact(in d, body, in "task,completion,at_ns,result")
-            || !numbers(in d, body, in "task,completion,at_ns")
-        {
-            return false;
-        }
-        let mut rk: u64 = 0;
-        let mut rv: u64 = 0;
-        if !read_result(in d, member(in d, body, in MEMBER_RESULT), inout rk, inout rv) {
-            return false;
-        }
-        events.push(kernel_ev(
-            EV_IO_COMPLETED,
-            word(in d, body, in MEMBER_TASK),
-            word(in d, body, in MEMBER_COMPLETION),
-            word(in d, body, in MEMBER_AT),
-            0,
-            rk,
-            rv,
-        ));
-        return true;
-    }
-    false
-}
-
 // `{"KIND":{"task":T,"at_ns":N` of a source event, as the session writes it.
 fn open_source(inout text: ChunkSeq[u8], in d: Doc, body: u64, in kind_name: Str) -> bool {
     let task = member(in d, body, in MEMBER_TASK);
@@ -534,7 +256,7 @@ fn open_source(inout text: ChunkSeq[u8], in d: Doc, body: u64, in kind_name: Str
     put_string(inout text, in text_of(in d, task).as_slice());
     text.push(COMMA);
     put_member(inout text, in MEMBER_AT);
-    put_u64(inout text, word(in d, body, in MEMBER_AT));
+    put_u64(inout text, natural(in d, member(in d, body, in MEMBER_AT)).unwrap_or(0));
     true
 }
 
@@ -986,7 +708,7 @@ pub fn put_debug_journal(inout text: ChunkSeq[u8], e: Ev) {
         put_text(inout text, in ", completion: ");
         put_id(inout text, in "CompletionId", e.completion);
         put_text(inout text, in ", scheduled: ");
-        if e.b == SCHEDULED {
+        if e.b == SUBMIT_SCHEDULED {
             put_text(inout text, in "Some((");
             put_u64(inout text, e.a);
             put_text(inout text, in ", ");

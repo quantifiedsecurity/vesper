@@ -1,0 +1,367 @@
+//! `@vesper/pulse-pool` on macOS threads: what must hold under every
+//! schedule. The exit status names the first scenario that does not.
+
+use @vesper/pulse::{PoolConfig, default_pool_config};
+use @vesper/pulse-pool::{
+    Pool,
+    PoolContinuation,
+    PoolDriverChoice,
+    PoolEvent,
+    PoolLoopPlan,
+    PoolOutcome,
+    PoolReport,
+    PoolRequest,
+    PoolResumption,
+    PoolStep,
+    PoolTurn,
+    PoolWorker,
+    pool_cancel,
+    pool_close_open,
+    pool_collect,
+    pool_destroy,
+    pool_hold_open,
+    pool_new,
+    pool_prepare,
+    pool_settle,
+    pool_spawn,
+    pool_spawner,
+    pool_thread_context,
+    pool_thread_failed,
+    pool_turn,
+    pool_wait_started,
+    pool_worker,
+    pool_worker_close,
+};
+
+const KIND_LOOP: u64 = 0;
+const KIND_PIPE_READER: u64 = 1;
+const KIND_CANCELLER: u64 = 2;
+const KIND_COMPUTE: u64 = 3;
+
+const WORKER_LOOP: u64 = 0;
+const WORKER_OS: u64 = 1;
+const RING_ENTRIES: u32 = 64;
+const IDLE_PAUSE_US: u32 = 120000;
+const CANCELLER_YIELDS: u64 = 4;
+const CHILD_YIELDS: u64 = 2;
+/// The error reported for a thread that did not start.
+const THREAD_FAILED: u32 = 1;
+
+fn fiber_of(kind: u64, tag: u64, yields: u64) -> PoolContinuation {
+    PoolContinuation { w0: tag, w1: yields, w2: 0, w3: 0, w4: 0, w5: kind, w6: 0, w7: 0 }
+}
+
+fn one(a: u8) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::new[u8]();
+    value.push(a);
+    value
+}
+
+fn read_of(file: u64, offset: u64, in then: PoolContinuation) -> PoolStep {
+    PoolStep::PoolIo(PoolRequest { file, write: false, offset, buffer: one(0), then })
+}
+
+fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let PoolResumption {
+        task,
+        id,
+        fiber,
+        event,
+        cancelled,
+        file,
+        ok,
+        bytes,
+        errno,
+        buffer,
+        spawner,
+    } = turn;
+    let tag = wrapping_u8(fiber.w0);
+    let io = match event {
+        PoolEvent::PoolFinishedIo => true,
+        _ => false,
+    };
+    if fiber.w5 == KIND_CANCELLER {
+        if fiber.w1 > 0 {
+            let mut next = fiber;
+            next.w1 = fiber.w1 -% 1;
+            return PoolStep::PoolYield(next);
+        }
+        pool_cancel(spawner);
+        return PoolStep::PoolComplete(one(tag));
+    }
+    if cancelled {
+        return PoolStep::PoolComplete(one(tag));
+    }
+    let mut next = fiber;
+    if next.w3 > 0 {
+        for k in 0..next.w3 {
+            let _ = pool_spawn(spawner, in fiber_of(KIND_LOOP, fiber.w0 +% k +% 1, CHILD_YIELDS));
+        }
+        next.w3 = 0;
+    }
+    if io {
+        if !ok || bytes != 1 || buffer.try_get(0).unwrap_or(0) != tag {
+            return PoolStep::PoolFail(one(tag));
+        }
+        return PoolStep::PoolComplete(one(tag));
+    }
+    if next.w2 < next.w1 {
+        next.w2 = next.w2 +% 1;
+        return PoolStep::PoolYield(next);
+    }
+    if fiber.w5 == KIND_COMPUTE {
+        return PoolStep::PoolComplete(one(tag));
+    }
+    if fiber.w5 == KIND_PIPE_READER {
+        return read_of(fiber.w6, 0, in next);
+    }
+    // The loop driver fills a read with the low byte of its offset.
+    read_of(0, fiber.w0, in next)
+}
+
+fn serve(sink w: PoolWorker) -> usize eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let mut worker = w;
+    loop {
+        match pool_turn(inout worker) {
+            PoolTurn::PoolStop => break,
+            PoolTurn::PoolResume(turn) => {
+                let task = turn.task;
+                let step = resume(sink turn);
+                pool_settle(inout worker, task, sink step);
+            }
+        }
+    }
+    pool_worker_close(inout worker)
+}
+
+fn loop_worker(context: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    serve(
+        sink pool_worker(
+            context,
+            PoolDriverChoice::PoolLoopRing(PoolLoopPlan { delay: 1, fail_polls: 0 }),
+        )
+    )
+}
+
+fn os_worker(context: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    serve(sink pool_worker(context, PoolDriverChoice::PoolOsRing(RING_ENTRIES)))
+}
+
+/// A worker whose driver cannot be built: a ring of no entries.
+fn broken_worker(context: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    serve(sink pool_worker(context, PoolDriverChoice::PoolOsRing(0)))
+}
+
+/// Start the pool's workers, the one at `broken` with a driver that fails.
+fn start(pool: Pool, workers: u64, kind: u64, broken: Option[u64]) -> ChunkSeq[u64]
+    eff [Ffi[PoolSys], Ffi[PoolThreads]] {
+    pool_prepare(pool);
+    let mut threads = ChunkSeq::new[u64]();
+    let none: Option[u64] = Option::None;
+    for i in 0..workers {
+        let mut thread: u64 = 0;
+        let context = pool_thread_context(pool, i);
+        let is_broken = match broken {
+            Option::Some(b) => b == i,
+            Option::None => false,
+        };
+        let code = if is_broken {
+            PoolThreads::pthread_create(inout thread, in none, broken_worker, context)
+        } else if kind == WORKER_LOOP {
+            PoolThreads::pthread_create(inout thread, in none, loop_worker, context)
+        } else {
+            PoolThreads::pthread_create(inout thread, in none, os_worker, context)
+        };
+        if code != 0 {
+            pool_thread_failed(pool, i, context, THREAD_FAILED);
+        } else {
+            threads.push(thread);
+        }
+    }
+    threads
+}
+
+fn join(in threads: ChunkSeq[u64]) eff [Ffi[PoolThreads]] {
+    for i in 0..threads.len() {
+        let thread = threads.try_get(i).unwrap_or(0);
+        let mut result: usize = 0;
+        let _ = PoolThreads::pthread_join(thread, inout result);
+    }
+}
+
+fn run(pool: Pool, workers: u64, kind: u64) -> PoolReport eff [Ffi[PoolSys], Ffi[PoolThreads]] {
+    let threads = start(pool, workers, kind, Option::None);
+    join(in threads);
+    pool_collect(pool)
+}
+
+fn config_of(workers: u64, wakeup: bool) -> PoolConfig {
+    let mut config = default_pool_config(workers);
+    config.driver_wakeup = wakeup;
+    config
+}
+
+/// Every fiber of a pool on the loop driver finishes, children included.
+fn mock() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
+    let pool = match pool_new(config_of(4, false)) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    for t in 0..200 {
+        let mut fiber = fiber_of(KIND_LOOP, t, t % 5);
+        if t % 50 == 0 {
+            fiber.w3 = 4;
+        }
+        let _ = pool_spawn(pool_spawner(pool), in fiber);
+    }
+    let report = run(pool, 4, WORKER_LOOP);
+    let held = report.failures.is_empty() && report.completed.len() == 216;
+    let _ = pool_destroy(pool);
+    held
+}
+
+/// Workers parked in their drivers take fibers spawned from outside.
+fn parked_workers_wake() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
+    let pool = match pool_new(config_of(4, true)) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    pool_hold_open(pool);
+    let threads = start(pool, 4, WORKER_OS, Option::None);
+    let _ = pool_wait_started(pool);
+    let _ = PoolThreads::usleep(IDLE_PAUSE_US);
+    for t in 0..64 {
+        let _ = pool_spawn(pool_spawner(pool), in fiber_of(KIND_COMPUTE, t, t % 3));
+    }
+    pool_close_open(pool);
+    join(in threads);
+    let report = pool_collect(pool);
+    let held = report.failures.is_empty() && report.completed.len() == 64;
+    let _ = pool_destroy(pool);
+    held
+}
+
+/// A pipe holding `byte`, or with nothing to read for `None`: its reader.
+fn pipe_holding(byte: Option[u8]) -> Option[u64] eff [Ffi[PoolThreads]] {
+    let mut ends = PoolPipeEnds { reader: 0, writer: 0 };
+    if PoolThreads::pipe(inout ends) != 0 {
+        return Option::None;
+    }
+    if let Option::Some(value) = byte {
+        if PoolThreads::write(ends.writer, in one(value).as_slice()) != 1 {
+            return Option::None;
+        }
+    }
+    Option::Some(wrapping_u64(widen_i64(ends.reader)))
+}
+
+/// Each fiber reads its own tag from its own pipe.
+fn pipe_reads() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
+    let pool = match pool_new(config_of(4, true)) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    for t in 0..16 {
+        let reader = match pipe_holding(Option::Some(wrapping_u8(t))) {
+            Option::Some(fd) => fd,
+            Option::None => return false,
+        };
+        let mut fiber = fiber_of(KIND_PIPE_READER, t, t % 3);
+        fiber.w6 = reader;
+        let _ = pool_spawn(pool_spawner(pool), in fiber);
+    }
+    let report = run(pool, 4, WORKER_OS);
+    let held = report.failures.is_empty() && report.completed.len() == 16;
+    let _ = pool_destroy(pool);
+    held
+}
+
+/// Reads of pipes nobody writes to end only by cancellation.
+fn cancel_reads() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
+    let pool = match pool_new(config_of(3, true)) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    for t in 0..6 {
+        let fd = match pipe_holding(Option::None) {
+            Option::Some(fd) => fd,
+            Option::None => return false,
+        };
+        let mut reader = fiber_of(KIND_PIPE_READER, t, 0);
+        reader.w6 = fd;
+        let _ = pool_spawn(pool_spawner(pool), in reader);
+    }
+    let _ = pool_spawn(pool_spawner(pool), in fiber_of(KIND_CANCELLER, 0, CANCELLER_YIELDS));
+    let report = run(pool, 3, WORKER_OS);
+    let held = report.failures.is_empty() && report.completed.len() == 7;
+    let _ = pool_destroy(pool);
+    held
+}
+
+/// A driver that does not start fails the run before any fiber runs.
+fn setup_failure() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
+    let pool = match pool_new(config_of(2, false)) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    let _ = pool_spawn(pool_spawner(pool), in fiber_of(KIND_LOOP, 1, 0));
+    let threads = start(pool, 2, WORKER_LOOP, Option::Some(1));
+    join(in threads);
+    let report = pool_collect(pool);
+    let failed = match report.outcome {
+        PoolOutcome::PoolSetupFailed => true,
+        _ => false,
+    };
+    let refused = failed && report.worker == 1 && report.completed.is_empty();
+    let again = run(pool, 2, WORKER_LOOP);
+    let held = refused && again.completed.len() == 1;
+    let _ = pool_destroy(pool);
+    held
+}
+
+fn pinned_cores() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
+    let mut config = config_of(4, true);
+    config.pin_cores = true;
+    let pool = match pool_new(config) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    for t in 0..32 {
+        let _ = pool_spawn(pool_spawner(pool), in fiber_of(KIND_COMPUTE, t, 2));
+    }
+    let report = run(pool, 4, WORKER_OS);
+    let mut pinned: u64 = 0;
+    for i in 0..report.workers.len() {
+        if let Option::Some(w) = report.workers.try_get(i) {
+            if let Option::Some(core) = w.pinned_core {
+                pinned = pinned +% 1;
+            }
+        }
+    }
+    // macOS has no hard affinity, so no worker reports a core.
+    let held = report.completed.len() == 32 && pinned == 0;
+    let _ = pool_destroy(pool);
+    held
+}
+
+pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
+    if !mock() {
+        return 1;
+    }
+    if !parked_workers_wake() {
+        return 2;
+    }
+    if !pipe_reads() {
+        return 3;
+    }
+    if !cancel_reads() {
+        return 4;
+    }
+    if !setup_failure() {
+        return 5;
+    }
+    if !pinned_cores() {
+        return 6;
+    }
+    0
+}

@@ -554,6 +554,14 @@ const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packa
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "vesper-bench-causal",
+        "tests/executable/bench-causal in aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-bench-layout",
+        "tests/executable/bench-layout in aspect acceptance test-goldens",
+    ),
     ("vesper-chorus-durable", CHORUS_PROBES),
     ("vesper-chorus-durable-probe", CHORUS_PROBES),
     ("vesper-chorus-replica-probe", CHORUS_PROBES),
@@ -632,6 +640,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/anvil in the cli_test_engine gate",
     ),
     (
+        "vesper-simpulse-journal",
+        "tests/executable/simpulse-journal in aspect acceptance test-goldens",
+    ),
+    (
         "vesper-tempest-coordinator",
         "the coordinator package in crates/vesper-tempest",
     ),
@@ -657,6 +669,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     ("vesper-warp-xdp-codec", WARP_TLS),
     ("vesper-warp-xdp-redirect", XDP_HOST),
+    (
+        "vesper-nexus-run-replay",
+        "the recorded host calls of @vesper/nexus, replayed by tests/executable/nexus-run-1 to nexus-run-4 (`aspect acceptance test-goldens`)",
+    ),
     (
         "vesper-chroma-wasm",
         "the Chroma wasm guest (`vesper-chroma.wasm`): Tier 0 token highlighting as a core module with exported functions, built by Stage 2's library mode and replayed against the Rust reference's wire records by tests/wasm-probes/chroma-guest",

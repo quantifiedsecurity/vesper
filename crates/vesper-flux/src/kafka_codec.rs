@@ -61,6 +61,49 @@ fn port_error(e: channel::vesper__flux_2wire__KwErr) -> KwErr {
     }
 }
 
+/// The producer's refusals, by the reasons `@vesper/flux-client` raises.
+const EMPTY_BATCH: u64 = 10;
+const NOT_TRANSACTIONAL: u64 = 11;
+const TRANSACTION_OPEN: u64 = 12;
+const NO_TRANSACTION: u64 = 13;
+const PRODUCE_RESPONSE: u64 = 15;
+
+/// A producer operation's failure; `what` names the request a broker
+/// refused.
+pub(crate) fn producer_fail(
+    e: channel::vesper__flux_2wire__KwErr,
+    body: &[u8],
+    what: &str,
+) -> Fail {
+    use channel::vesper__flux_2wire__KwErr as E;
+    let local = |m| Fail::Local(Error::Kafka(m));
+    match e {
+        E::WireProtocol(EMPTY_BATCH) => local("empty batch"),
+        E::WireProtocol(NOT_TRANSACTIONAL) => local("not a transactional producer"),
+        E::WireProtocol(TRANSACTION_OPEN) => local("transaction already open"),
+        E::WireProtocol(NO_TRANSACTION) => local("no open transaction"),
+        E::WireProtocol(PRODUCE_RESPONSE) => Fail::Proto("produce response"),
+        other => coded(port_error(other), body, |_| what.to_string()),
+    }
+}
+
+/// A Produce reply's failure.
+pub(crate) fn produce_fail(
+    e: channel::vesper__flux_2wire__KwErr,
+    body: &[u8],
+    topic: &str,
+    partition: i32,
+) -> Fail {
+    match e {
+        channel::vesper__flux_2wire__KwErr::BrokerCode { code, at, len } => {
+            coded(KwErr::Code { code, at, len }, body, |m| {
+                format!("produce {topic}/{partition}: {m}")
+            })
+        }
+        other => producer_fail(other, body, "produce"),
+    }
+}
+
 /// A route decoding failure.
 pub(crate) fn route_fail(e: channel::vesper__flux_2wire__KwErr, body: &[u8], what: &str) -> Fail {
     coded(port_error(e), body, |_| what.to_string())

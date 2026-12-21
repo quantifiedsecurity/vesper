@@ -53,7 +53,8 @@
 //! publication therefore rests on broker-side fencing, not on a time window.
 //! Readers must read committed.
 use super::cdc::CdcPolicy;
-use super::client::{Client, ProducerState};
+use super::client::Client;
+use super::producer::ProducerState;
 use super::sink::{CommitRecord, CommitSink};
 use super::wire::{
     ConnSettings, EARLIEST_TIMESTAMP, Fail, KResult, LATEST_TIMESTAMP, NO_GENERATION,
@@ -395,7 +396,7 @@ impl KafkaProducer {
     /// Whether the broker reported this producer fenced (it can do nothing
     /// more).
     pub fn fenced(&self) -> bool {
-        self.state.fenced
+        self.state.fenced()
     }
     pub fn begin(&mut self) -> Result<(), Error> {
         self.state.begin().map_err(|e| e.error())
@@ -1482,8 +1483,8 @@ impl<S: CommitSink> KafkaSink<S> {
                 // appended, so the next attempt starts over with a fresh
                 // InitProducerId (which also aborts anything left open).
                 if let Some(mut p) = self.producer.take()
-                    && p.in_txn
-                    && !p.fenced
+                    && p.in_txn()
+                    && !p.fenced()
                     && e != Error::Kafka("injected fault")
                     && self.conn.run(|c| p.end(c, false)).is_ok()
                 {

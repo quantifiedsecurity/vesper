@@ -1,0 +1,143 @@
+// Stabilizer-style layout randomization for paired runs in one process.
+//
+// Each run draws a `LayoutPlan` from a seed, holds a heap block of the plan's
+// size, runs the paired windows below the plan's stack frames, and reduces the
+// run to one sample. `layout_survival` then asks whether the median interval
+// over the runs still excludes "no difference". The environment size only
+// changes a child process, so `vesper bench --randomize-layout` applies it and
+// this package does not.
+use @vesper/bench::{
+    LayoutPlan,
+    PortError,
+    Sample,
+    SurvivalOut,
+    layout_plan,
+    layout_sample,
+    layout_survival,
+    offset_buffer_capacity,
+    offset_buffer_start,
+    validate_layout_runs,
+};
+use @vesper/bench-time::window::{WindowHost, run_abba};
+use @vesper/tool-bench-kit::{Config, Failure, Report};
+
+// The bytes of each stack frame `LayoutPlan.stack_padding_bytes` counts.
+const STACK_FRAME_BYTES: u32 = 64;
+// What the held heap block is filled with.
+const HEAP_FILL: u8 = 165;
+// The bytes `start_of` copies.
+const NO_BYTES: u64 = 0;
+
+// The runs of one randomized comparison, in order: run `i` had the plan
+// `plans[i]`, made the report `reports[i]` and gave the sample `samples[i]`.
+pub struct Randomized {
+    pub plans: ChunkSeq[LayoutPlan],
+    pub samples: ChunkSeq[Sample],
+    pub reports: ChunkSeq[Report],
+    // The first window that failed. It ends the comparison, and `survival` is
+    // then `None`.
+    pub failure: Option[Failure],
+    pub survival: Option[SurvivalOut],
+}
+
+// `run_abba` below `frames` real stack frames. Each level holds a live local
+// that the result of the level below must agree with, so no level is a tail
+// call.
+fn padded[H: WindowHost](frames: u64, inout host: H, config: Config) -> Result[Report, Failure]
+    eff [
+        Ffi[StdProcess],
+        Ffi[BenchImage],
+        Ffi[PerfSys],
+        Ffi[PmcSys],
+        Ffi[KpcSys],
+        Fail[PortError]
+    ] {
+    if frames == 0 {
+        return run_abba(inout host, config);
+    }
+    let mark = wrapping_u8(frames);
+    // An array length must be a literal: STACK_FRAME_BYTES names it.
+    let frame: [u8; 64] = [mark; 64];
+    let result = padded(frames -% 1, inout host, config);
+    if frame[0] != mark || frame[63] != mark {
+        Fail::raise(PortError::ArithmeticOverflow);
+    }
+    result
+}
+
+// Runs `layouts` paired ABBA comparisons over `host`, each under a fresh heap
+// block and stack padding drawn from `seed`. Each run's `layout_seed` comes
+// from its plan. From 1 to 64 layouts; 6 or more give an interval.
+pub fn run_randomized_layouts[H: WindowHost](
+    inout host: H,
+    config: Config,
+    layouts: usize,
+    seed: u64,
+) -> Randomized
+    eff [
+        Ffi[StdProcess],
+        Ffi[BenchImage],
+        Ffi[PerfSys],
+        Ffi[PmcSys],
+        Ffi[KpcSys],
+        Fail[PortError]
+    ] {
+    validate_layout_runs(layouts);
+    let mut runs = Randomized {
+        plans: ChunkSeq::new[LayoutPlan](),
+        samples: ChunkSeq::new[Sample](),
+        reports: ChunkSeq::new[Report](),
+        failure: Option::None,
+        survival: Option::None,
+    };
+    for run in 0..layouts {
+        let plan = layout_plan(seed, wrapping_u32(widen_u64(run)));
+        let mut block: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        block.resize(widen_u64(plan.heap_offset_bytes), HEAP_FILL);
+        let shifted = Config { layout_seed: plan.run_seed, ..config };
+        let frames = widen_u64(plan.stack_padding_bytes / STACK_FRAME_BYTES);
+        let report = match padded(frames, inout host, shifted) {
+            Result::Ok(report) => report,
+            Result::Err(failure) => {
+                runs.failure = Option::Some(failure);
+                return runs;
+            },
+        };
+        // The block has to live across the run.
+        if block.len() != widen_u64(plan.heap_offset_bytes) {
+            Fail::raise(PortError::OutOfMemory);
+        }
+        runs.samples.push(layout_sample(in report.pairs.as_slice()));
+        runs.plans.push(plan);
+        runs.reports.push(sink report);
+    }
+    runs.survival = Option::Some(layout_survival(in runs.samples.as_slice()));
+    runs
+}
+
+// `len` bytes whose first byte sits at a chosen offset within a 4 KiB page, so
+// input data lands where the plan says rather than where the allocator put it.
+pub struct OffsetBuffer {
+    pub storage: ChunkSeq[u8],
+    // The buffer is `storage[start..start + len]`.
+    pub start: usize,
+    pub len: usize,
+}
+
+// A zeroed buffer of `len` bytes at `page_offset`, which must be below 4096.
+// Read and write it through `storage`, which must not grow.
+pub fn offset_buffer(len: usize, page_offset: u32) -> OffsetBuffer
+    eff [Ffi[LayoutMemory], Fail[PortError]] {
+    let capacity = offset_buffer_capacity(len, page_offset);
+    let mut storage: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    storage.resize(widen_u64(capacity), 0);
+    let base = LayoutMemory::start_of(inout storage.as_slice_mut(), NO_BYTES);
+    let start = offset_buffer_start(narrow_usize(base), page_offset);
+    OffsetBuffer { storage, start, len }
+}
+
+// The address of the first byte of `buffer`.
+pub fn offset_buffer_address(inout buffer: OffsetBuffer) -> u64 eff [Ffi[LayoutMemory]] {
+    let base = LayoutMemory::start_of(inout buffer.storage.as_slice_mut(), NO_BYTES);
+    base +% widen_u64(buffer.start)
+}

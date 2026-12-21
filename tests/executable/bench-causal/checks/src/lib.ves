@@ -1,0 +1,597 @@
+// What the causal profiler does on programs whose answers are known, without
+// the threads: each program of this replay starts its own, so the checks here
+// run on every target.
+//
+// The last check is a program with a known bottleneck. Two threads do one
+// round of work each, then meet at a barrier; the round ends with a progress
+// point. Thread "slow" works 40 ms per round and thread "fast" 15 ms
+// (wall-clock waits that yield, so the program behaves the same on a
+// single-CPU host), so a round lasts 40 ms. Truly speeding "slow" up by s
+// gives a round of max(40(1-s), 15) ms: 50% predicts 50% and 100% predicts
+// 1 - 15/40 = 62.5%. Speeding "fast" up changes nothing. Rounds are long, so
+// that a fixed cost of up to 10 ms per round, which no speedup removes, leaves
+// the predictions inside the bounds.
+use @vesper/bench::{CausalErr, PortError};
+use @vesper-std/process::monotonic_nanos;
+use @vesper/bench-causal::{
+    CausalNames,
+    CausalPoint,
+    CausalProfiler,
+    CausalProgressPoint,
+    CausalRegion,
+    CausalReport,
+    CausalSession,
+    CausalThread,
+    causal_abort,
+    causal_address,
+    causal_delay_point,
+    causal_enter,
+    causal_exit,
+    causal_finish,
+    causal_free,
+    causal_global_delay_nanos,
+    causal_name,
+    causal_names,
+    causal_next,
+    causal_paused_nanos,
+    causal_point,
+    causal_profiler,
+    causal_progress,
+    causal_progress_count,
+    causal_progress_point,
+    causal_region,
+    causal_region_nanos,
+    causal_region_visits,
+    causal_report,
+    causal_session,
+    causal_thread,
+};
+use @vesper/bench-causal-sys::{
+    load_word,
+    lock,
+    shared_free,
+    shared_new,
+    store_word,
+    unlock,
+    yield_now,
+};
+
+const MILLISECOND: u64 = 1000000;
+const SHORT_WORK: u64 = 1000000;
+const LONG_WORK: u64 = 3000000;
+const NESTED_WORK: u64 = 5000000;
+const SLOW_WORK: u64 = 40000000;
+const FAST_WORK: u64 = 15000000;
+const ROUNDS: u64 = 6;
+const REPETITIONS: u64 = 5;
+// One more name than a profiler takes.
+const TOO_MANY_NAMES: u64 = 65;
+
+// The words of a worker's block, after the lock every shared block has.
+const PROFILER: u64 = 8;
+const REGION: u64 = 9;
+const WORK: u64 = 10;
+const REPORTS: u64 = 11;
+const POINT: u64 = 12;
+const BARRIER: u64 = 13;
+const WORKER_WORDS: u64 = 14;
+// The words of the barrier's block, after its lock: how many threads wait and
+// how many times it has opened.
+const ARRIVED: u64 = 8;
+const OPENED: u64 = 9;
+const BARRIER_WORDS: u64 = 10;
+const PARTIES: u64 = 2;
+
+fn busy(nanos: u64) eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    let start = monotonic_nanos().unwrap_or(0);
+    while monotonic_nanos().unwrap_or(0) -% start < nanos {
+        yield_now();
+    }
+}
+
+fn one_name(in name: Str) -> CausalNames {
+    let mut names = causal_names();
+    causal_name(inout names, in name);
+    names
+}
+
+fn hot_cold() -> CausalProfiler eff [Ffi[CausalSys], Fail[PortError]] {
+    let mut regions = one_name("hot");
+    causal_name(inout regions, in "cold");
+    causal_profiler(sink regions, sink one_name("done"))
+}
+
+fn refuses_names(sink regions: CausalNames) -> bool eff [Ffi[CausalSys]] {
+    handle Fail[PortError] in {
+        let profiler = causal_profiler(sink regions, sink one_name("done"));
+        causal_free(sink profiler);
+        false
+    } with {
+        return value => value,
+        raise(_error, _k) => true,
+    }
+}
+
+fn refuses_config(in profiler: CausalProfiler, in speedups: Slice[u64], repetitions: u64) -> bool {
+    handle Fail[PortError] in {
+        if let Option::Some(done) = causal_progress_point(in profiler, in "done") {
+            let _session = causal_session(in profiler, in speedups, repetitions, done);
+        }
+        false
+    } with {
+        return value => value,
+        raise(_error, _k) => true,
+    }
+}
+
+fn names_and_config() -> bool eff [Ffi[CausalSys], Fail[PortError]] {
+    let none = causal_names();
+    let empty = one_name("");
+    let mut twice = one_name("hot");
+    causal_name(inout twice, in "hot");
+    let mut many = causal_names();
+    for _ in 0..TOO_MANY_NAMES {
+        causal_name(inout many, in "r");
+    }
+    if !refuses_names(sink none)
+        || !refuses_names(sink empty)
+        || !refuses_names(sink twice)
+        || !refuses_names(sink many)
+    {
+        return false;
+    }
+    let profiler = hot_cold();
+    let found = match causal_region(in profiler, in "hot") {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let missing = match causal_region(in profiler, in "missing") {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let unknown = match causal_progress_point(in profiler, in "hot") {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let mut speedups = ChunkSeq::new[u64]();
+    let empty_speedups = refuses_config(in profiler, in speedups.as_slice(), 1);
+    speedups.push(0);
+    let zero = refuses_config(in profiler, in speedups.as_slice(), 1);
+    speedups.clear();
+    speedups.push(101);
+    let over = refuses_config(in profiler, in speedups.as_slice(), 1);
+    speedups.clear();
+    speedups.push(50);
+    let none_run = refuses_config(in profiler, in speedups.as_slice(), 0);
+    let too_many = refuses_config(in profiler, in speedups.as_slice(), 16);
+    let valid = !refuses_config(in profiler, in speedups.as_slice(), 15);
+    causal_free(sink profiler);
+    found && missing && unknown && empty_speedups && zero && over && none_run && too_many && valid
+}
+
+// Runs the next experiment with one progress visit and nothing else.
+fn pass(inout session: CausalSession, shared: u64, point: CausalProgressPoint) -> bool
+    eff [Ffi[CausalSys], Ffi[StdProcess], Fail[CausalErr]] {
+    if !causal_next(inout session) {
+        return false;
+    }
+    let mut thread = causal_thread(shared);
+    causal_progress(inout thread, point);
+    causal_finish(inout session);
+    true
+}
+
+// One visit of `region` that takes at least `nanos`.
+fn visit(inout thread: CausalThread, region: CausalRegion, nanos: u64)
+    eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    let span = causal_enter(inout thread, region);
+    busy(nanos);
+    causal_exit(inout thread, sink span);
+}
+
+// The speedups a session is asked for.
+fn one_speedup(percent: u64) -> ChunkSeq[u64] {
+    let mut speedups = ChunkSeq::new[u64]();
+    speedups.push(percent);
+    speedups
+}
+
+fn two_speedups(first: u64, second: u64) -> ChunkSeq[u64] {
+    let mut speedups = one_speedup(first);
+    speedups.push(second);
+    speedups
+}
+
+fn charges() -> bool eff [Ffi[CausalSys], Ffi[StdProcess], Fail[PortError], Fail[CausalErr]] {
+    let profiler = hot_cold();
+    let shared = causal_address(in profiler);
+    let hot = match causal_region(in profiler, in "hot") {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let cold = match causal_region(in profiler, in "cold") {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let done = match causal_progress_point(in profiler, in "done") {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let speedups = one_speedup(100);
+    let mut session = causal_session(in profiler, in speedups.as_slice(), 1, done);
+
+    // A baseline charges nobody.
+    if !causal_next(inout session) {
+        return false;
+    }
+    let mut first = causal_thread(shared);
+    visit(inout first, hot, SHORT_WORK);
+    let quiet = causal_global_delay_nanos(shared) == 0;
+    causal_progress(inout first, done);
+    let counted = causal_progress_count(shared, done) == 1;
+    causal_finish(inout session);
+
+    // The paired baseline of the "hot" experiment, then "hot" at 100%.
+    if !pass(inout session, shared, done) || !causal_next(inout session) {
+        return false;
+    }
+    let mut a = causal_thread(shared);
+    let mut b = causal_thread(shared);
+    visit(inout a, hot, LONG_WORK);
+    let charged = causal_global_delay_nanos(shared);
+    let whole = charged >= LONG_WORK && charged == causal_region_nanos(shared, hot);
+    // The executing thread is caught up; the other owes the delay once.
+    let caught_up = causal_delay_point(inout a) == 0;
+    let owed = causal_delay_point(inout b) == charged;
+    let once = causal_delay_point(inout b) == 0;
+    let paused = causal_paused_nanos(shared) >= charged;
+    // A region that is not selected charges nobody.
+    visit(inout b, cold, SHORT_WORK);
+    let unselected = causal_global_delay_nanos(shared) == charged;
+    // A thread created later starts caught up.
+    let mut late = causal_thread(shared);
+    let fresh = causal_delay_point(inout late) == 0;
+    let visits = causal_region_visits(shared, hot) == 1 && causal_region_visits(shared, cold) == 1;
+    causal_progress(inout a, done);
+    causal_finish(inout session);
+
+    // The "cold" experiment, then no more.
+    let rest = pass(inout session, shared, done)
+        && pass(inout session, shared, done)
+        && !causal_next(inout session);
+    let report = causal_report(sink session);
+    let complete = report.points.len() == 2 && report.baseline.progress == 1;
+    let has_hot = match causal_point(in report, hot, 100) {
+        Option::Some(point) => point.run.global_delay_ns == charged && point.run.progress == 1,
+        Option::None => false,
+    };
+    let has_cold = match causal_point(in report, cold, 100) {
+        Option::Some(point) => point.run.global_delay_ns == 0,
+        Option::None => false,
+    };
+    causal_free(sink profiler);
+    quiet
+        && counted
+        && whole
+        && caught_up
+        && owed
+        && once
+        && paused
+        && unselected
+        && fresh
+        && visits
+        && rest
+        && complete
+        && has_hot
+        && has_cold
+}
+
+// Threads kept across experiments keep neither credit nor debt.
+fn retained() -> bool eff [Ffi[CausalSys], Ffi[StdProcess], Fail[PortError], Fail[CausalErr]] {
+    let profiler = hot_cold();
+    let shared = causal_address(in profiler);
+    let hot = match causal_region(in profiler, in "hot") {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let done = match causal_progress_point(in profiler, in "done") {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let speedups = one_speedup(50);
+    let mut session = causal_session(in profiler, in speedups.as_slice(), 2, done);
+    if !pass(inout session, shared, done)
+        || !pass(inout session, shared, done)
+        || !pass(inout session, shared, done)
+        || !causal_next(inout session)
+    {
+        return false;
+    }
+    let mut a = causal_thread(shared);
+    let mut b = causal_thread(shared);
+    visit(inout b, hot, LONG_WORK);
+    // Half of the one visit, at 50%.
+    let half = causal_global_delay_nanos(shared) == causal_region_nanos(shared, hot) / 2;
+    let mut ends = causal_thread(shared);
+    causal_progress(inout ends, done);
+    causal_finish(inout session);
+    if !pass(inout session, shared, done) || !causal_next(inout session) {
+        return false;
+    }
+    let restarted = causal_global_delay_nanos(shared) == 0
+        && causal_region_visits(shared, hot) == 0;
+    let no_debt = causal_delay_point(inout a) == 0;
+    visit(inout a, hot, LONG_WORK);
+    let charged = causal_global_delay_nanos(shared);
+    let no_credit = charged > 0 && causal_delay_point(inout b) == charged;
+    let mut last = causal_thread(shared);
+    causal_progress(inout last, done);
+    causal_finish(inout session);
+    causal_free(sink profiler);
+    half && restarted && no_debt && no_credit
+}
+
+// A failing program leaves virtual speedup off.
+fn aborted() -> bool eff [Ffi[CausalSys], Ffi[StdProcess], Fail[PortError], Fail[CausalErr]] {
+    let profiler = hot_cold();
+    let shared = causal_address(in profiler);
+    let hot = match causal_region(in profiler, in "hot") {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let done = match causal_progress_point(in profiler, in "done") {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let speedups = one_speedup(100);
+    let mut session = causal_session(in profiler, in speedups.as_slice(), 1, done);
+    if !pass(inout session, shared, done)
+        || !pass(inout session, shared, done)
+        || !causal_next(inout session)
+    {
+        return false;
+    }
+    let mut charger = causal_thread(shared);
+    let mut peer = causal_thread(shared);
+    visit(inout charger, hot, SHORT_WORK);
+    let charged = causal_global_delay_nanos(shared);
+    causal_abort(in session);
+    // The peer's debt goes with the experiment, and nothing more is charged.
+    let dropped = causal_delay_point(inout peer) == 0;
+    visit(inout charger, hot, SHORT_WORK);
+    let off = charged > 0 && causal_global_delay_nanos(shared) == charged;
+    causal_free(sink profiler);
+    dropped && off
+}
+
+// The kind of prediction a finished experiment refuses.
+fn refusal(inout session: CausalSession) -> u64 eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    handle Fail[CausalErr] in {
+        causal_finish(inout session);
+        0
+    } with {
+        return value => value,
+        raise(error, _k) => match error {
+            CausalErr::EmptyEvidence => 1,
+            CausalErr::DelayExceedsElapsed { elapsed, delay } =>
+                if delay > elapsed { 2 } else { 0 },
+        },
+    }
+}
+
+fn unfinished(sink session: CausalSession) -> bool {
+    handle Fail[PortError] in {
+        let _report = causal_report(sink session);
+        false
+    } with {
+        return value => value,
+        raise(_error, _k) => true,
+    }
+}
+
+fn no_evidence() -> bool eff [Ffi[CausalSys], Ffi[StdProcess], Fail[PortError], Fail[CausalErr]] {
+    let profiler = hot_cold();
+    let shared = causal_address(in profiler);
+    let hot = match causal_region(in profiler, in "hot") {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let done = match causal_progress_point(in profiler, in "done") {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let speedups = one_speedup(100);
+
+    // A program that never reaches its progress point yields no prediction.
+    let mut silent = causal_session(in profiler, in speedups.as_slice(), 1, done);
+    if !causal_next(inout silent) {
+        return false;
+    }
+    let empty = refusal(inout silent) == 1;
+    let early = unfinished(sink silent);
+
+    // A selected region that runs inside itself is charged twice over.
+    let mut nested = causal_session(in profiler, in speedups.as_slice(), 1, done);
+    if !pass(inout nested, shared, done)
+        || !pass(inout nested, shared, done)
+        || !causal_next(inout nested)
+    {
+        return false;
+    }
+    let mut thread = causal_thread(shared);
+    let outer = causal_enter(inout thread, hot);
+    visit(inout thread, hot, NESTED_WORK);
+    causal_exit(inout thread, sink outer);
+    causal_progress(inout thread, done);
+    let twice = refusal(inout nested) == 2;
+    causal_free(sink profiler);
+    empty && early && twice
+}
+
+// Returns once both threads of a round are here. It yields while it waits, so
+// a release is seen at once and a single CPU still runs the last arrival.
+fn meet(barrier: u64) eff [Ffi[CausalSys]] {
+    lock(barrier);
+    let opened = load_word(barrier, OPENED);
+    let arrived = load_word(barrier, ARRIVED) +% 1;
+    if arrived == PARTIES {
+        store_word(barrier, ARRIVED, 0);
+        store_word(barrier, OPENED, opened +% 1);
+        unlock(barrier);
+        return;
+    }
+    store_word(barrier, ARRIVED, arrived);
+    unlock(barrier);
+    loop {
+        lock(barrier);
+        let now_opened = load_word(barrier, OPENED);
+        unlock(barrier);
+        if now_opened != opened {
+            return;
+        }
+        yield_now();
+    }
+}
+
+// One thread of the bottleneck program; `base` is its block.
+pub fn worker_body(base: u64) eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    let region = CausalRegion { index: load_word(base, REGION) };
+    let point = CausalProgressPoint { index: load_word(base, POINT) };
+    let work = load_word(base, WORK);
+    let reports = load_word(base, REPORTS) == 1;
+    let barrier = load_word(base, BARRIER);
+    let mut thread = causal_thread(load_word(base, PROFILER));
+    for _ in 0..ROUNDS {
+        visit(inout thread, region, work);
+        meet(barrier);
+        if reports {
+            causal_progress(inout thread, point);
+        }
+    }
+}
+
+fn context(
+    shared: u64,
+    region: CausalRegion,
+    point: CausalProgressPoint,
+    work: u64,
+    reports: u64,
+    barrier: u64,
+) -> u64 eff [Ffi[CausalSys]] {
+    let base = shared_new(WORKER_WORDS);
+    store_word(base, PROFILER, shared);
+    store_word(base, REGION, region.index);
+    store_word(base, POINT, point.index);
+    store_word(base, WORK, work);
+    store_word(base, REPORTS, reports);
+    store_word(base, BARRIER, barrier);
+    base
+}
+
+fn predicted(in report: CausalReport, region: CausalRegion, percent: u64) -> i64 {
+    match causal_point(in report, region, percent) {
+        Option::Some(point) => point.predicted_speedup_bp,
+        Option::None => 0,
+    }
+}
+
+// The profile of the bottleneck program. The caller runs the two threads of
+// each experiment, on the blocks `bottleneck_slow` and `bottleneck_fast`.
+pub struct Bottleneck {
+    profiler: CausalProfiler,
+    session: CausalSession,
+    slow: CausalRegion,
+    fast: CausalRegion,
+    barrier: u64,
+    slow_worker: u64,
+    fast_worker: u64,
+}
+
+pub fn bottleneck_begin() -> Bottleneck eff [Ffi[CausalSys], Fail[PortError]] {
+    let mut regions = one_name("slow");
+    causal_name(inout regions, in "fast");
+    let profiler = causal_profiler(sink regions, sink one_name("round"));
+    let shared = causal_address(in profiler);
+    let slow = match causal_region(in profiler, in "slow") {
+        Option::Some(r) => r,
+        Option::None => Fail::raise(PortError::EmptyEvidence),
+    };
+    let fast = match causal_region(in profiler, in "fast") {
+        Option::Some(r) => r,
+        Option::None => Fail::raise(PortError::EmptyEvidence),
+    };
+    let round = match causal_progress_point(in profiler, in "round") {
+        Option::Some(p) => p,
+        Option::None => Fail::raise(PortError::EmptyEvidence),
+    };
+    let barrier = shared_new(BARRIER_WORDS);
+    let slow_worker = context(shared, slow, round, SLOW_WORK, 1, barrier);
+    let fast_worker = context(shared, fast, round, FAST_WORK, 0, barrier);
+    let speedups = two_speedups(50, 100);
+    let session = causal_session(in profiler, in speedups.as_slice(), REPETITIONS, round);
+    Bottleneck { profiler, session, slow, fast, barrier, slow_worker, fast_worker }
+}
+
+pub fn bottleneck_slow(in program: Bottleneck) -> u64 {
+    program.slow_worker
+}
+
+pub fn bottleneck_fast(in program: Bottleneck) -> u64 {
+    program.fast_worker
+}
+
+pub fn bottleneck_next(inout program.{session}: Bottleneck) -> bool
+    eff [Ffi[CausalSys], Ffi[StdProcess]] {
+    causal_next(inout program.session)
+}
+
+pub fn bottleneck_finish(inout program.{session}: Bottleneck)
+    eff [Ffi[CausalSys], Ffi[StdProcess], Fail[CausalErr]] {
+    causal_finish(inout program.session);
+}
+
+pub fn bottleneck_found(sink program: Bottleneck) -> bool eff [Ffi[CausalSys], Fail[PortError]] {
+    let Bottleneck { profiler, session, slow, fast, barrier, slow_worker, fast_worker } = program;
+    let report = causal_report(sink session);
+    shared_free(barrier);
+    shared_free(slow_worker);
+    shared_free(fast_worker);
+    causal_free(sink profiler);
+    let slow_half = predicted(in report, slow, 50);
+    let slow_all = predicted(in report, slow, 100);
+    let fast_half = predicted(in report, fast, 50);
+    let fast_all = predicted(in report, fast, 100);
+    // Expected 5000, 6250, 0 and 0 bp; the bounds absorb scheduler noise.
+    report.baseline.progress == ROUNDS
+        && report.points.len() == 4
+        && slow_half >= 3000
+        && slow_half <= 7000
+        && slow_all >= 4000
+        && slow_all <= 8000
+        && fast_half >= -1500
+        && fast_half <= 1500
+        && fast_all >= -1500
+        && fast_all <= 1500
+        && slow_half > fast_all +% 2000
+}
+
+// The first of the single-thread checks that fails, or 0.
+pub fn single_thread_checks() -> u64
+    eff [Ffi[CausalSys], Ffi[StdProcess], Fail[PortError], Fail[CausalErr]] {
+    if !names_and_config() {
+        return 1;
+    }
+    if !charges() {
+        return 2;
+    }
+    if !retained() {
+        return 3;
+    }
+    if !aborted() {
+        return 4;
+    }
+    if !no_evidence() {
+        return 5;
+    }
+    0
+}

@@ -1,23 +1,33 @@
 //! The pool's operating system layer on Linux. Locks and condition variables are
 //! libc's pthread ones over memory the pool allocates. The completion driver is
-//! `@vesper/pulse`'s epoll driver, and the wake pipe and core pinning are its too.
+//! the one `@vesper/pulse` selects (io_uring, or epoll), and the wake pipe and
+//! core pinning are its too.
 
 use @vesper/pulse::{
-    EpollDriver,
+    DriverKind,
     Operation,
+    Preference,
     RequestId,
     WAKE_PIPE_FAILED,
     WAKE_PIPE_FD_BITS,
-    epoll_driver_cancel,
-    epoll_driver_cancel_all,
-    epoll_driver_close,
-    epoll_driver_new,
-    epoll_driver_pending,
-    epoll_driver_poll,
-    epoll_driver_submit,
+    io_error_invalid_entries,
+    io_error_unsupported,
     pin_current_thread,
     wake_pipe_open,
     wake_pipe_write,
+};
+use @vesper/pulse::select::{
+    AnyDriver,
+    DriverSelection,
+    OpenFailure,
+    SelectFailure,
+    any_driver_cancel,
+    any_driver_cancel_all,
+    any_driver_close,
+    any_driver_pending,
+    any_driver_poll,
+    any_driver_submit,
+    select_open,
 };
 
 const WORD_SIZE: u64 = 8;
@@ -55,7 +65,7 @@ pub struct PoolPoll {
 
 /// A worker's OS completion driver: none until `pool_os_new`.
 pub struct PoolOsDriver {
-    slot: Option[EpollDriver],
+    slot: Option[AnyDriver],
 }
 
 pub fn pool_alloc(bytes: u64) -> u64 eff [Ffi[PoolSys]] {
@@ -167,10 +177,35 @@ pub fn pool_os_none() -> PoolOsDriver {
     PoolOsDriver { slot: Option::None }
 }
 
-pub fn pool_os_new(entries: u32) -> Result[PoolOsDriver, u32] eff [Ffi[PulseSys]] {
-    match epoll_driver_new(entries) {
-        Result::Ok(driver) => Result::Ok(PoolOsDriver { slot: Option::Some(driver) }),
-        Result::Err(code) => Result::Err(code),
+fn open_error(sink failure: SelectFailure) -> u32 {
+    let SelectFailure { reason, kind, errno, skipped } = failure;
+    if errno != 0 {
+        return errno;
+    }
+    match reason {
+        OpenFailure::NoEntries => io_error_invalid_entries(),
+        _ => io_error_unsupported(),
+    }
+}
+
+/// The preference that names one driver, or the host's order for `None`.
+fn preference_of(forced: Option[DriverKind]) -> Preference {
+    match forced {
+        Option::Some(kind) => Preference::Only(kind),
+        Option::None => Preference::Auto,
+    }
+}
+
+/// A driver of at most `entries` requests: the `forced` one, or the first the
+/// host can start.
+pub fn pool_os_new(entries: u32, forced: Option[DriverKind]) -> Result[PoolOsDriver, u32]
+    eff [Ffi[PulseSys]] {
+    match select_open(entries, preference_of(forced)) {
+        Result::Ok(selection) => {
+            let DriverSelection { driver, kind, skipped } = selection;
+            Result::Ok(PoolOsDriver { slot: Option::Some(driver) })
+        }
+        Result::Err(failure) => Result::Err(open_error(sink failure)),
     }
 }
 
@@ -184,7 +219,7 @@ fn pool_operation(write: bool) -> Operation {
 
 pub fn pool_os_pending(in d: PoolOsDriver) -> u64 {
     match d.slot {
-        Option::Some(driver) => epoll_driver_pending(in driver),
+        Option::Some(driver) => any_driver_pending(in driver),
         Option::None => 0,
     }
 }
@@ -201,7 +236,7 @@ pub fn pool_os_submit(
     match replace(inout d.slot, Option::None) {
         Option::Some(taken) => {
             let mut driver = taken;
-            let submitted = epoll_driver_submit(
+            let submitted = any_driver_submit(
                 inout driver,
                 pool_fd(file),
                 pool_operation(write),
@@ -225,7 +260,7 @@ pub fn pool_os_cancel(inout d: PoolOsDriver, id: u64) -> u32 eff [Ffi[PulseSys]]
     match replace(inout d.slot, Option::None) {
         Option::Some(taken) => {
             let mut driver = taken;
-            let cancelled = epoll_driver_cancel(inout driver, request);
+            let cancelled = any_driver_cancel(inout driver, request);
             d.slot = Option::Some(driver);
             match cancelled {
                 Result::Ok(_) => 0,
@@ -240,7 +275,7 @@ pub fn pool_os_cancel_all(inout d: PoolOsDriver) -> u32 eff [Ffi[PulseSys]] {
     match replace(inout d.slot, Option::None) {
         Option::Some(taken) => {
             let mut driver = taken;
-            let code = epoll_driver_cancel_all(inout driver);
+            let code = any_driver_cancel_all(inout driver);
             d.slot = Option::Some(driver);
             code
         }
@@ -256,7 +291,7 @@ pub fn pool_os_poll(inout d: PoolOsDriver, wait: bool) -> PoolPoll eff [Ffi[Puls
     match replace(inout d.slot, Option::None) {
         Option::Some(taken) => {
             let mut driver = taken;
-            let batch = epoll_driver_poll(inout driver, wait);
+            let batch = any_driver_poll(inout driver, wait);
             d.slot = Option::Some(driver);
             let mut done = ChunkSeq::new[PoolCompletion]();
             for i in 0..batch.completions.len() {
@@ -284,7 +319,7 @@ pub fn pool_os_poll(inout d: PoolOsDriver, wait: bool) -> PoolPoll eff [Ffi[Puls
 pub fn pool_os_close(inout d: PoolOsDriver) eff [Ffi[PulseSys]] {
     match replace(inout d.slot, Option::None) {
         Option::Some(driver) => {
-            let _ = epoll_driver_close(in driver);
+            let _ = any_driver_close(sink driver);
         }
         Option::None => {}
     }

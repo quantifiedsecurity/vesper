@@ -1,0 +1,128 @@
+Applies on top of tools/goldens/rust-recorder.patch (apply that one without crates/vesper-port-harness/src/lib.rs). It adds: repr slice arguments to the recorder, handle sessions whose parameters are projections to vesper-glue, and the VESPER_PORT_RECORD branch in the port harness.
+--- a/crates/vesper-port-harness/src/record.rs
++++ b/crates/vesper-port-harness/src/record.rs
+@@ -38,6 +38,9 @@
+     /// A `repr::` mirror, read through `to_value`: by value or `&`, or `&mut`.
+     Repr,
+     ReprMut,
++    /// `&[repr::T]` and `&mut [repr::T]`.
++    ReprSlice,
++    ReprMutSlice,
+ }
+ 
+ /// Index of the `)` that closes the `(` at `open`.
+@@ -91,6 +94,11 @@
+             Some(inner) => (inner.trim(), true),
+             None => (ty.strip_prefix('&').map_or(ty, str::trim), false),
+         };
++        if let Some(elem) = inner.strip_prefix('[').and_then(|t| t.strip_suffix(']'))
++            && is_repr(elem.trim())
++        {
++            return Some(if mutable { Kind::ReprMutSlice } else { Kind::ReprSlice });
++        }
+         return if is_repr(inner) { Some(if mutable { Kind::ReprMut } else { Kind::Repr }) } else { None };
+     }
+     if let Some(inner) = ty.strip_prefix("&mut ") {
+@@ -318,6 +326,17 @@
+                     }
+                 }
+                 Some(Kind::Repr) => calls.push_str(&format!("    __rec.abi(&{pname}.to_value());\n")),
++                Some(Kind::ReprSlice) => calls.push_str(&format!(
++                    "    __rec.slice(&{pname}.iter().map(|x| x.to_value()).collect::<Vec<_>>());\n"
++                )),
++                Some(Kind::ReprMutSlice) => {
++                    calls.push_str(&format!(
++                        "    __rec.slice(&{pname}.iter().map(|x| x.to_value()).collect::<Vec<_>>());\n"
++                    ));
++                    after.push_str(&format!(
++                        "    __rec.after_slice(&{pname}.iter().map(|x| x.to_value()).collect::<Vec<_>>());\n"
++                    ));
++                }
+                 Some(Kind::ReprMut) => {
+                     calls.push_str(&format!("    __rec.abi(&{pname}.to_value());\n"));
+                     after.push_str(&format!("    __rec.after_abi(&{pname}.to_value());\n"));
+--- a/crates/vesper-port-harness/src/bin/vesper-glue.rs
++++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
+@@ -260,9 +260,24 @@
+     let mut out = Vec::new();
+     let mut header = String::new();
+     let mut i = 0;
++    let mut paren = 0i32;
+     while i < bytes.len() {
+         let c = bytes[i];
+         match c {
++            '(' => {
++                paren += 1;
++                header.push(c);
++                i += 1;
++            }
++            ')' => {
++                paren -= 1;
++                header.push(c);
++                i += 1;
++            }
++            '{' if paren > 0 => {
++                header.push(c);
++                i += 1;
++            }
+             '"' => {
+                 header.push(c);
+                 i += 1;
+@@ -488,6 +503,8 @@
+     let mut params = Vec::new();
+     for p in split_top(&rest[open + 1..close]) {
+         let (lhs, ty) = p.split_once(':').ok_or("parameter without a type")?;
++        // `inout h.{a, b}: T` borrows fields of `h`: the parameter is `h`.
++        let lhs = lhs.find(".{").map_or(lhs, |at| &lhs[..at]);
+         let mut words: Vec<&str> = lhs.split_whitespace().collect();
+         words.pop();
+         let mode = words.join(" ");
+@@ -738,14 +755,18 @@
+             Ty::Option(e) if matches!(**e, Ty::Scalar(_)) && p.mode != "inout" => {}
+             other => return Err(format!("parameter of type `{}`", ty_text(other))),
+         }
+-        model.reach(&p.ty, used)?;
++        if !matches!(&p.ty, Ty::Named(n) if sessions.contains(n)) {
++            model.reach(&p.ty, used)?;
++        }
+     }
+     for t in std::iter::once(&f.ret).chain(f.fail.iter()) {
+         match t {
+             Ty::Str | Ty::Slice(_) => return Err(format!("result of type `{}`", ty_text(t))),
+             _ => {}
+         }
+-        model.reach(t, used)?;
++        if !matches!(t, Ty::Named(n) if sessions.contains(n)) {
++            model.reach(t, used)?;
++        }
+     }
+     Ok(())
+ }
+--- a/crates/vesper-port-harness/src/lib.rs
++++ b/crates/vesper-port-harness/src/lib.rs
+@@ -52,6 +52,7 @@
+ use std::path::{Path, PathBuf};
+ use std::process::Command;
+ 
++mod record;
+ pub mod stage2;
+ 
+ /// Set to `1` to rewrite a stale committed binding instead of failing.
+@@ -403,7 +404,16 @@
+                 Some(generated) => {
+                     let expected = std::fs::read_to_string(&generated)
+                         .map_err(|e| format!("{}: {e}", generated.display()))?;
+-                    check_binding(&path, &expected)?;
++                    if std::env::var("VESPER_PORT_RECORD").is_ok_and(|v| v == self.library) {
++                        let (instrumented, unsupported) = record::instrument_lenient(&self.library, &expected, &record::public_fields(source));
++                        if !unsupported.is_empty() {
++                            println!("cargo:warning=not recorded: {}", unsupported.join(", "));
++                        }
++                        std::fs::write(&path, instrumented)
++                            .map_err(|e| format!("{}: {e}", path.display()))?;
++                    } else {
++                        check_binding(&path, &expected)?;
++                    }
+                 }
+                 None => println!(
+                     "cargo:warning={} was not checked: {OBJECT_ENV} is set without {GENERATED_BINDING_ENV}",

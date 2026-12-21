@@ -39,6 +39,8 @@ The virtual clock starts at zero and advances only when no task can run and no t
 
 To replay a run, construct `Simulator::replay(journal)`, execute the same embedding actions with new owned payloads, then call `finish_replay()`. Replay re-computes seeded scheduling choices and checks every committed event. Batch validation occurs before advancing time or moving payloads; a mismatch leaves the simulator intact. `finish_replay()` verifies consumption of the recorded prefix; separately check `is_complete()` if the journal is intended to describe a terminated program. Version 1 fixes the PRNG, task ordering, and event schema. JSON parsing rejects unsupported versions and unknown fields. Journals carry no payloads or pointers and provide reproducibility, not authentication.
 
+Vesper programs read and write the same JSON with `read_journal` and `put_journal` from [`@vesper/simpulse-journal`](../../packages/vesper-simpulse-journal/src/lib.ves).
+
 The embedder must return every checked-out token. Rust can drop a token, panic, or retain it forever; this API is not itself a proof of Vesper's linear exhaustion theorem. The language checker and a runtime adapter must enforce the stronger source-level protocol.
 
 The crate does not implement production Pulse adapters, native stack switching, the `vesper test --sim` command, DPOR/backtracking, network partitions, WAL crash consistency, or telemetry.

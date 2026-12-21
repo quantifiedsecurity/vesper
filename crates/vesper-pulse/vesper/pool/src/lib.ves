@@ -45,6 +45,7 @@
 //! in `stranded`.
 
 use @vesper/pulse::{
+    DriverKind,
     FiberId,
     PoolConfig,
     PoolError,
@@ -305,8 +306,18 @@ pub copy struct PoolLoopPlan {
     pub fail_polls: u64,
 }
 
+/// A driver of at most `entries` requests of the one kind named.
+pub copy struct PoolRingPlan {
+    pub entries: u32,
+    pub kind: DriverKind,
+}
+
+/// `PoolOsRing` is the driver `@vesper/pulse` selects for the system, with that
+/// many entries. `PoolForcedRing` names the driver. `PoolLoopRing` is the pool's
+/// own in-memory driver, which opens no files.
 pub copy enum PoolDriverChoice {
     PoolOsRing(u32),
+    PoolForcedRing(PoolRingPlan),
     PoolLoopRing(PoolLoopPlan),
 }
 
@@ -1151,19 +1162,28 @@ fn blank_worker(base: u64, index: u64, seed: u64, traced: bool) -> PoolWorker {
 }
 
 /// Give `w` the chosen driver, or the error.
+/// Give the worker the driver that opened: 0, or the error that refused it.
+fn adopt_driver(
+    inout w.{os, simulated}: PoolWorker,
+    sink opened: Result[PoolOsDriver, u32],
+) -> u32 {
+    match opened {
+        Result::Ok(os) => {
+            w.os = os;
+            w.simulated = false;
+            0
+        }
+        Result::Err(code) => code,
+    }
+}
+
 fn build_driver(inout w.{os, ring, simulated}: PoolWorker, choice: PoolDriverChoice) -> u32
     eff [Ffi[PulseSys]] {
     match choice {
-        PoolDriverChoice::PoolOsRing(entries) => {
-            match pool_os_new(entries) {
-                Result::Ok(os) => {
-                    w.os = os;
-                    w.simulated = false;
-                    0
-                }
-                Result::Err(code) => code,
-            }
-        }
+        PoolDriverChoice::PoolOsRing(entries) =>
+            adopt_driver(inout w, sink pool_os_new(entries, Option::None)),
+        PoolDriverChoice::PoolForcedRing(plan) =>
+            adopt_driver(inout w, sink pool_os_new(plan.entries, Option::Some(plan.kind))),
         PoolDriverChoice::PoolLoopRing(plan) => {
             w.ring = loop_ring(plan);
             w.simulated = true;

@@ -4,13 +4,11 @@
 //! idempotent / transactional producer and classic consumer-group
 //! membership.
 use super::codec::{self, Head};
-use super::wire::{
-    Conn, ConnSettings, Fail, KResult, KafkaCompression, KafkaRecord, ProducerStamp, api, code,
-    encode_batch,
-};
+use super::producer::ProducerLink;
+use super::wire::{Conn, ConnSettings, Fail, KResult, KafkaRecord, api, code};
 use crate::Error;
 use crate::port::channel_binding as channel;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// Coordinator kinds (FindCoordinator key_type).
@@ -453,14 +451,14 @@ impl Client {
     // Transactions
     // ------------------------------------------------------------------
 
-    /// InitProducerId: (producer id, epoch). With a transactional id this
-    /// fences every earlier incarnation and completes (aborts) its open
-    /// transaction first.
+    /// InitProducerId: (producer id, epoch) and the reply. With a
+    /// transactional id this fences every earlier incarnation and completes
+    /// (aborts) its open transaction first.
     pub(crate) fn init_producer(
         &mut self,
         txn: Option<&str>,
         timeout: Duration,
-    ) -> KResult<(i64, i16)> {
+    ) -> KResult<((i64, i16), Vec<u8>)> {
         let ms = i32::try_from(timeout.as_millis()).map_err(|_| Fail::Local(Error::Overflow))?;
         self.retry(|c| {
             let body = match txn {
@@ -474,63 +472,48 @@ impl Client {
                     })?
                 }
             };
-            codec::init_producer(&body)
+            Ok((codec::init_producer(&body)?, body))
+        })
+    }
+}
+
+impl ProducerLink for Client {
+    fn init_producer(
+        &mut self,
+        txn: Option<&str>,
+        timeout: Duration,
+    ) -> KResult<((i64, i16), Vec<u8>)> {
+        Client::init_producer(self, txn, timeout)
+    }
+
+    fn coordinated<S>(
+        &mut self,
+        state: &mut S,
+        kind: i8,
+        key: &str,
+        api_key: i16,
+        encode: impl Fn(&mut S, &Head) -> KResult<Vec<u8>>,
+        accept: impl Fn(&mut S, &[u8]) -> KResult<()>,
+    ) -> KResult<()> {
+        self.retry(|c| {
+            let body = c.coord_call(kind, key, api_key, |h| encode(state, h))?;
+            accept(state, &body)
         })
     }
 
-    pub(crate) fn add_partitions(
+    fn to_leader<S>(
         &mut self,
-        txn: &str,
-        pid: (i64, i16),
+        state: &mut S,
         topic: &str,
         partition: i32,
-    ) -> KResult<()> {
+        api_key: i16,
+        encode: impl Fn(&mut S, &Head) -> KResult<Vec<u8>>,
+        accept: impl Fn(&mut S, &[u8]) -> KResult<i64>,
+    ) -> KResult<i64> {
         self.retry(|c| {
-            let body = c.coord_call(TXN, txn, api::ADD_PARTITIONS_TO_TXN, |h| {
-                codec::add_partitions_request(h, txn, pid, topic, partition)
-            })?;
-            codec::add_partitions(&body)
-        })
-    }
-
-    pub(crate) fn add_offsets(&mut self, txn: &str, pid: (i64, i16), group: &str) -> KResult<()> {
-        self.retry(|c| {
-            let body = c.coord_call(TXN, txn, api::ADD_OFFSETS_TO_TXN, |h| {
-                codec::add_offsets_request(h, txn, pid, group)
-            })?;
-            codec::code(&body, "add offsets to txn")
-        })
-    }
-
-    pub(crate) fn txn_offset_commit(
-        &mut self,
-        txn: &str,
-        pid: (i64, i16),
-        o: &GroupOffsets,
-    ) -> KResult<()> {
-        self.retry(|c| {
-            let body = c.coord_call(GROUP, &o.group, api::TXN_OFFSET_COMMIT, |h| {
-                codec::txn_offset_commit_request(
-                    h,
-                    txn,
-                    &o.group,
-                    pid,
-                    o.generation,
-                    &o.member_id,
-                    o.instance_id.as_deref(),
-                    &o.offsets,
-                )
-            })?;
-            codec::offset_errors(&body, true, "txn offset commit")
-        })
-    }
-
-    pub(crate) fn end_txn(&mut self, txn: &str, pid: (i64, i16), commit: bool) -> KResult<()> {
-        self.retry(|c| {
-            let body = c.coord_call(TXN, txn, api::END_TXN, |h| {
-                codec::end_txn_request(h, txn, pid, commit)
-            })?;
-            codec::code(&body, "end txn")
+            let node = c.leader(topic, partition)?;
+            let body = c.call(node, api_key, |h| encode(state, h))?;
+            accept(state, &body)
         })
     }
 }
@@ -545,168 +528,4 @@ pub(crate) struct Joined {
     pub(crate) members: Vec<(String, Vec<u8>)>,
     /// MEMBER_ID_REQUIRED: join again with `member_id`.
     pub(crate) retry: bool,
-}
-
-// ----------------------------------------------------------------------
-// Producer
-// ----------------------------------------------------------------------
-
-/// Producer state: identity, per-partition sequence numbers and the open
-/// transaction.
-pub(crate) struct ProducerState {
-    pub(crate) txn: Option<String>,
-    pub(crate) pid: (i64, i16),
-    pub(crate) seqs: BTreeMap<(String, i32), i32>,
-    pub(crate) in_txn: bool,
-    pub(crate) partitions: BTreeSet<(String, i32)>,
-    pub(crate) groups: BTreeSet<String>,
-    pub(crate) compression: KafkaCompression,
-    pub(crate) fenced: bool,
-}
-impl ProducerState {
-    pub(crate) fn init(
-        client: &mut Client,
-        txn: Option<String>,
-        timeout: Duration,
-        compression: KafkaCompression,
-    ) -> KResult<Self> {
-        let pid = client.init_producer(txn.as_deref(), timeout)?;
-        Ok(Self {
-            txn,
-            pid,
-            seqs: BTreeMap::new(),
-            in_txn: false,
-            partitions: BTreeSet::new(),
-            groups: BTreeSet::new(),
-            compression,
-            fenced: false,
-        })
-    }
-
-    fn guard(&self) -> KResult<()> {
-        if self.fenced {
-            return Err(Fail::Code(code::PRODUCER_FENCED, "producer".into()));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn begin(&mut self) -> KResult<()> {
-        self.guard()?;
-        if self.txn.is_none() {
-            return Err(Fail::Local(Error::Kafka("not a transactional producer")));
-        }
-        if self.in_txn {
-            return Err(Fail::Local(Error::Kafka("transaction already open")));
-        }
-        self.in_txn = true;
-        self.partitions.clear();
-        self.groups.clear();
-        Ok(())
-    }
-
-    /// Encode the next batch for a partition, registering the partition
-    /// with the transaction first. The sequence advances: the batch must
-    /// then be delivered (and may be retried byte-for-byte).
-    pub(crate) fn prepare(
-        &mut self,
-        client: &mut Client,
-        topic: &str,
-        partition: i32,
-        records: &[KafkaRecord],
-    ) -> KResult<Vec<u8>> {
-        self.guard()?;
-        if self.txn.is_some() && !self.in_txn {
-            return Err(Fail::Local(Error::Kafka("no open transaction")));
-        }
-        let key = (topic.to_string(), partition);
-        if let Some(txn) = self.txn.clone()
-            && !self.partitions.contains(&key)
-        {
-            self.fence_on(client.add_partitions(&txn, self.pid, topic, partition))?;
-            self.partitions.insert(key.clone());
-        }
-        let seq = self.seqs.get(&key).copied().unwrap_or(0);
-        let n = i32::try_from(records.len()).map_err(|_| Fail::Local(Error::Overflow))?;
-        let batch = encode_batch(
-            records,
-            self.compression,
-            ProducerStamp {
-                id: self.pid.0,
-                epoch: self.pid.1,
-                sequence: seq,
-                transactional: self.txn.is_some(),
-            },
-        )?;
-        // Sequences wrap at i32::MAX (KIP-98).
-        let next = if seq > i32::MAX - n {
-            n - (i32::MAX - seq) - 1
-        } else {
-            seq + n
-        };
-        self.seqs.insert(key, next);
-        Ok(batch)
-    }
-
-    /// Deliver a prepared batch, retrying the identical bytes: the broker
-    /// deduplicates by (producer id, epoch, sequence), so a retry after a
-    /// lost response never appends twice.
-    pub(crate) fn deliver(
-        &mut self,
-        client: &mut Client,
-        topic: &str,
-        partition: i32,
-        batch: &[u8],
-    ) -> KResult<i64> {
-        let txn = self.txn.clone();
-        let r = client.retry(|c| c.produce_once(topic, partition, txn.as_deref(), batch));
-        self.fence_on(r)
-    }
-
-    pub(crate) fn send_offsets(&mut self, client: &mut Client, o: &GroupOffsets) -> KResult<()> {
-        self.guard()?;
-        let txn = self
-            .txn
-            .clone()
-            .ok_or(Fail::Local(Error::Kafka("not a transactional producer")))?;
-        if !self.in_txn {
-            return Err(Fail::Local(Error::Kafka("no open transaction")));
-        }
-        if !self.groups.contains(&o.group) {
-            self.fence_on(client.add_offsets(&txn, self.pid, &o.group))?;
-            self.groups.insert(o.group.clone());
-        }
-        let r = client.txn_offset_commit(&txn, self.pid, o);
-        self.fence_on(r)
-    }
-
-    pub(crate) fn end(&mut self, client: &mut Client, commit: bool) -> KResult<()> {
-        self.guard()?;
-        let txn = self
-            .txn
-            .clone()
-            .ok_or(Fail::Local(Error::Kafka("not a transactional producer")))?;
-        if !self.in_txn {
-            return Err(Fail::Local(Error::Kafka("no open transaction")));
-        }
-        if self.partitions.is_empty() && self.groups.is_empty() {
-            // Nothing was registered: the coordinator has no transaction.
-            self.in_txn = false;
-            return Ok(());
-        }
-        let r = client.end_txn(&txn, self.pid, commit);
-        let r = self.fence_on(r);
-        if r.is_ok() {
-            self.in_txn = false;
-        }
-        r
-    }
-
-    fn fence_on<T>(&mut self, r: KResult<T>) -> KResult<T> {
-        if let Err(e) = &r
-            && e.fenced()
-        {
-            self.fenced = true;
-        }
-        r
-    }
 }

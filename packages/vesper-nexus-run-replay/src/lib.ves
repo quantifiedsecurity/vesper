@@ -1,0 +1,2390 @@
+// Replays recorded host calls of @vesper/nexus: each recorded call is made again with its
+// recorded arguments, and the result (or the error) must be the recorded one, word for word. The
+// calls are those the Rust component, scheduling and SimPulse suites of vesper-nexus make into the
+// package, with results that Wasmtime and SimPulse confirm. A call on a PluginHost or a
+// PluginJob is a session row: a session's calls run in order on one fresh handle. `replay` needs
+// at least `least[slot]` calls of each function (the slots are in alphabetical order of the
+// function names), so an emptied golden cannot pass.
+use @vesper/nexus::{
+    PluginHost,
+    PluginJob,
+    RunnableQueue,
+    BatchState,
+    BlobSlot,
+    HostExit,
+    JournalInspection,
+    JournalRun,
+    JournalStep,
+    PluginCall,
+    PluginEvent,
+    PluginExit,
+    PluginRejection,
+    PluginRequest,
+    PluginState,
+    ScheduleResult,
+    TableBorrowResult,
+    TableDropResult,
+    WasmRun,
+    runnable_admit,
+    runnable_next,
+    runnable_preempt,
+    runnable_queue,
+    table_begin_borrow,
+    table_drop_check,
+    table_end_borrow,
+    wasm_admit,
+    wasm_call,
+    wasm_cancel,
+    wasm_component_text,
+    wasm_destroy,
+    wasm_dispatch,
+    wasm_drain,
+    wasm_epoch,
+    wasm_epoch_host,
+    wasm_host,
+    wasm_inspect_replay,
+    wasm_instantiate,
+    wasm_instantiate_component,
+    wasm_job,
+    wasm_play_journal,
+    wasm_plugin,
+    wasm_poll,
+    wasm_progress,
+    wasm_record_journal,
+    wasm_register_component,
+    wasm_replay,
+    wasm_run_isolated,
+    wasm_run_plan,
+    wasm_run_scoped,
+    wasm_schedule,
+    wasm_state,
+    wasm_take_rejections,
+    wit_missing_export,
+};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_bytes,
+    decode_word,
+    index,
+    matches,
+    name,
+    push_bytes,
+    push_word,
+    push_words,
+    words_arg,
+};
+
+const FN_RUNNABLE_ADMIT: Str = "runnable_admit";
+const FN_RUNNABLE_NEXT: Str = "runnable_next";
+const FN_RUNNABLE_PREEMPT: Str = "runnable_preempt";
+const FN_RUNNABLE_QUEUE: Str = "runnable_queue";
+const FN_TABLE_BEGIN_BORROW: Str = "table_begin_borrow";
+const FN_TABLE_DROP_CHECK: Str = "table_drop_check";
+const FN_TABLE_END_BORROW: Str = "table_end_borrow";
+const FN_WASM_ADMIT: Str = "wasm_admit";
+const FN_WASM_CALL: Str = "wasm_call";
+const FN_WASM_CANCEL: Str = "wasm_cancel";
+const FN_WASM_COMPONENT_TEXT: Str = "wasm_component_text";
+const FN_WASM_DESTROY: Str = "wasm_destroy";
+const FN_WASM_DISPATCH: Str = "wasm_dispatch";
+const FN_WASM_DRAIN: Str = "wasm_drain";
+const FN_WASM_EPOCH: Str = "wasm_epoch";
+const FN_WASM_EPOCH_HOST: Str = "wasm_epoch_host";
+const FN_WASM_HOST: Str = "wasm_host";
+const FN_WASM_INSPECT_REPLAY: Str = "wasm_inspect_replay";
+const FN_WASM_INSTANTIATE: Str = "wasm_instantiate";
+const FN_WASM_INSTANTIATE_COMPONENT: Str = "wasm_instantiate_component";
+const FN_WASM_JOB: Str = "wasm_job";
+const FN_WASM_PLAY_JOURNAL: Str = "wasm_play_journal";
+const FN_WASM_PLUGIN: Str = "wasm_plugin";
+const FN_WASM_POLL: Str = "wasm_poll";
+const FN_WASM_PROGRESS: Str = "wasm_progress";
+const FN_WASM_RECORD_JOURNAL: Str = "wasm_record_journal";
+const FN_WASM_REGISTER_COMPONENT: Str = "wasm_register_component";
+const FN_WASM_REPLAY: Str = "wasm_replay";
+const FN_WASM_RUN_ISOLATED: Str = "wasm_run_isolated";
+const FN_WASM_RUN_PLAN: Str = "wasm_run_plan";
+const FN_WASM_RUN_SCOPED: Str = "wasm_run_scoped";
+const FN_WASM_SCHEDULE: Str = "wasm_schedule";
+const FN_WASM_STATE: Str = "wasm_state";
+const FN_WASM_TAKE_REJECTIONS: Str = "wasm_take_rejections";
+const FN_WIT_MISSING_EXPORT: Str = "wit_missing_export";
+
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn next_word(in w: Slice[u64], inout at: u64) -> u64 {
+    let v = word_at(in w, at);
+    at = wrapping_add(at, 1);
+    v
+}
+
+// The tags of `Option`.
+const OPTION_NONE: u64 = 0;
+const OPTION_SOME: u64 = 1;
+
+// The position of a plain row's first argument: its name is the row's own first token.
+const ARG_FIRST_PLAIN: u64 = 0;
+
+// A session row's first token is its id and step; its function is argument 0 and its arguments follow.
+const ARG_FIRST_SESSION: u64 = 1;
+
+// A separator between the tokens of a result.
+const TOKEN_SEPARATOR: u8 = 32;
+
+fn push_separator(inout got: ChunkSeq[u8]) {
+    if got.len() != 0 {
+        got.push(TOKEN_SEPARATOR);
+    }
+}
+
+fn next_u32(in w: Slice[u64], inout at: u64) -> u32 {
+    wrapping_u32(next_word(in w, inout at))
+}
+
+fn next_bool(in w: Slice[u64], inout at: u64) -> bool {
+    next_word(in w, inout at) != 0
+}
+
+fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    words_arg(in text, in ix, c, i)
+}
+
+fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn arg_bytes(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_bytes(in text[a..b])
+}
+
+// The recorded bytes of a string argument are UTF-8.
+fn arg_string(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> String {
+    let bytes = arg_bytes(in text, in ix, c, i);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn next_batch_state(in w: Slice[u64], inout at: u64) -> BatchState {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_word(in w, inout at);
+    BatchState { admitted: f0, remaining: f1, epoch: f2, violations: f3 }
+}
+
+fn push_batch_state(inout w: ChunkSeq[u64], v: BatchState) {
+    w.push(v.admitted);
+    w.push(v.remaining);
+    w.push(v.epoch);
+    w.push(v.violations);
+}
+
+const BLOB_SLOT_WORDS: u64 = 6;
+
+fn next_blob_slot(in w: Slice[u64], inout at: u64) -> BlobSlot {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_u32(in w, inout at);
+    let f3 = next_u32(in w, inout at);
+    let f4 = next_bool(in w, inout at);
+    let f5 = next_bool(in w, inout at);
+    BlobSlot { tenant: f0, value: f1, generation: f2, borrows: f3, live: f4, retired: f5 }
+}
+
+fn push_blob_slot(inout w: ChunkSeq[u64], v: BlobSlot) {
+    w.push(v.tenant);
+    w.push(v.value);
+    w.push(widen_u64(v.generation));
+    w.push(widen_u64(v.borrows));
+    w.push(if v.live { 1 } else { 0 });
+    w.push(if v.retired { 1 } else { 0 });
+}
+
+fn next_host_exit(in w: Slice[u64], inout at: u64) -> HostExit {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_word(in w, inout at);
+    let f4 = next_word(in w, inout at);
+    let f5 = next_word(in w, inout at);
+    let f6 = next_word(in w, inout at);
+    HostExit {
+        status: f0,
+        slices: f1,
+        cancelled: f2,
+        instances: f3,
+        poisoned: f4,
+        resources: f5,
+        lends: f6,
+    }
+}
+
+fn push_host_exit(inout w: ChunkSeq[u64], v: HostExit) {
+    w.push(v.status);
+    w.push(v.slices);
+    w.push(v.cancelled);
+    w.push(v.instances);
+    w.push(v.poisoned);
+    w.push(v.resources);
+    w.push(v.lends);
+}
+
+fn next_journal_inspection(in w: Slice[u64], inout at: u64) -> JournalInspection {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_word(in w, inout at);
+    let f4 = next_bool(in w, inout at);
+    JournalInspection { count: f0, faults: f1, unconsumed: f2, steps: f3, complete: f4 }
+}
+
+fn push_journal_inspection(inout w: ChunkSeq[u64], v: JournalInspection) {
+    w.push(v.count);
+    w.push(v.faults);
+    w.push(v.unconsumed);
+    w.push(v.steps);
+    w.push(if v.complete { 1 } else { 0 });
+}
+
+fn next_journal_run(in w: Slice[u64], inout at: u64) -> JournalRun {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    JournalRun { count: f0, faults: f1, unconsumed: f2 }
+}
+
+fn push_journal_run(inout w: ChunkSeq[u64], v: JournalRun) {
+    w.push(v.count);
+    w.push(v.faults);
+    w.push(v.unconsumed);
+}
+
+const JOURNAL_STEP_WORDS: u64 = 15;
+
+fn next_journal_step(in w: Slice[u64], inout at: u64) -> JournalStep {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_word(in w, inout at);
+    let f4 = next_word(in w, inout at);
+    let f5 = next_word(in w, inout at);
+    let f6 = next_word(in w, inout at);
+    let f7 = next_bool(in w, inout at);
+    let f8 = next_word(in w, inout at);
+    let f9 = next_word(in w, inout at);
+    let f10 = next_word(in w, inout at);
+    let f11 = next_word(in w, inout at);
+    let f12 = next_word(in w, inout at);
+    let f13 = next_word(in w, inout at);
+    let f14 = next_word(in w, inout at);
+    JournalStep {
+        kind: f0,
+        code: f1,
+        job: f2,
+        tenant: f3,
+        task: f4,
+        round: f5,
+        index: f6,
+        expected: f7,
+        expected_kind: f8,
+        expected_task: f9,
+        expected_at_ns: f10,
+        expected_round: f11,
+        expected_completion: f12,
+        expected_result_kind: f13,
+        expected_result_value: f14,
+    }
+}
+
+fn push_journal_step(inout w: ChunkSeq[u64], v: JournalStep) {
+    w.push(v.kind);
+    w.push(v.code);
+    w.push(v.job);
+    w.push(v.tenant);
+    w.push(v.task);
+    w.push(v.round);
+    w.push(v.index);
+    w.push(if v.expected { 1 } else { 0 });
+    w.push(v.expected_kind);
+    w.push(v.expected_task);
+    w.push(v.expected_at_ns);
+    w.push(v.expected_round);
+    w.push(v.expected_completion);
+    w.push(v.expected_result_kind);
+    w.push(v.expected_result_value);
+}
+
+const PLUGIN_CALL_WORDS: u64 = 6;
+
+fn next_plugin_call(in w: Slice[u64], inout at: u64) -> PluginCall {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_word(in w, inout at);
+    let f4 = next_word(in w, inout at);
+    let f5 = next_word(in w, inout at);
+    PluginCall { tenant: f0, scenario: f1, arg: f2, budget: f3, quantum: f4, deadline: f5 }
+}
+
+fn push_plugin_call(inout w: ChunkSeq[u64], v: PluginCall) {
+    w.push(v.tenant);
+    w.push(v.scenario);
+    w.push(v.arg);
+    w.push(v.budget);
+    w.push(v.quantum);
+    w.push(v.deadline);
+}
+
+const PLUGIN_EVENT_WORDS: u64 = 6;
+
+fn next_plugin_event(in w: Slice[u64], inout at: u64) -> PluginEvent {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_word(in w, inout at);
+    let f4 = next_word(in w, inout at);
+    let f5 = next_word(in w, inout at);
+    PluginEvent { job: f0, tenant: f1, slice: f2, status: f3, consumed: f4, value: f5 }
+}
+
+fn push_plugin_event(inout w: ChunkSeq[u64], v: PluginEvent) {
+    w.push(v.job);
+    w.push(v.tenant);
+    w.push(v.slice);
+    w.push(v.status);
+    w.push(v.consumed);
+    w.push(v.value);
+}
+
+fn next_plugin_exit(in w: Slice[u64], inout at: u64) -> PluginExit {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_word(in w, inout at);
+    let f4 = next_bool(in w, inout at);
+    let f5 = next_word(in w, inout at);
+    let f6 = next_word(in w, inout at);
+    PluginExit {
+        status: f0,
+        value: f1,
+        slices: f2,
+        consumed: f3,
+        poisoned: f4,
+        resources: f5,
+        lends: f6,
+    }
+}
+
+fn push_plugin_exit(inout w: ChunkSeq[u64], v: PluginExit) {
+    w.push(v.status);
+    w.push(v.value);
+    w.push(v.slices);
+    w.push(v.consumed);
+    w.push(if v.poisoned { 1 } else { 0 });
+    w.push(v.resources);
+    w.push(v.lends);
+}
+
+const PLUGIN_REJECTION_WORDS: u64 = 5;
+
+fn next_plugin_rejection(in w: Slice[u64], inout at: u64) -> PluginRejection {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_u32(in w, inout at);
+    let f4 = next_u32(in w, inout at);
+    PluginRejection { tenant: f0, operation: f1, r#handle: f2, status: f3, active_borrows: f4 }
+}
+
+fn push_plugin_rejection(inout w: ChunkSeq[u64], v: PluginRejection) {
+    w.push(v.tenant);
+    w.push(v.operation);
+    w.push(v.r#handle);
+    w.push(widen_u64(v.status));
+    w.push(widen_u64(v.active_borrows));
+}
+
+const PLUGIN_REQUEST_WORDS: u64 = 5;
+
+fn next_plugin_request(in w: Slice[u64], inout at: u64) -> PluginRequest {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_word(in w, inout at);
+    let f4 = next_word(in w, inout at);
+    PluginRequest { id: f0, scenario: f1, arg: f2, quantum: f3, deadline: f4 }
+}
+
+fn push_plugin_request(inout w: ChunkSeq[u64], v: PluginRequest) {
+    w.push(v.id);
+    w.push(v.scenario);
+    w.push(v.arg);
+    w.push(v.quantum);
+    w.push(v.deadline);
+}
+
+fn next_plugin_state(in w: Slice[u64], inout at: u64) -> PluginState {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    let f3 = next_word(in w, inout at);
+    let f4 = next_bool(in w, inout at);
+    let f5 = next_word(in w, inout at);
+    let f6 = next_word(in w, inout at);
+    PluginState {
+        id: f0,
+        tenant: f1,
+        consumed: f2,
+        remaining: f3,
+        poisoned: f4,
+        resources: f5,
+        lends: f6,
+    }
+}
+
+fn push_plugin_state(inout w: ChunkSeq[u64], v: PluginState) {
+    w.push(v.id);
+    w.push(v.tenant);
+    w.push(v.consumed);
+    w.push(v.remaining);
+    w.push(if v.poisoned { 1 } else { 0 });
+    w.push(v.resources);
+    w.push(v.lends);
+}
+
+fn next_schedule_result(in w: Slice[u64], inout at: u64) -> ScheduleResult {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    ScheduleResult { status: f0, count: f1 }
+}
+
+fn push_schedule_result(inout w: ChunkSeq[u64], v: ScheduleResult) {
+    w.push(v.status);
+    w.push(v.count);
+}
+
+fn next_table_borrow_result(in w: Slice[u64], inout at: u64) -> TableBorrowResult {
+    let f0 = next_u32(in w, inout at);
+    let f1 = next_u32(in w, inout at);
+    TableBorrowResult { status: f0, active_borrows: f1 }
+}
+
+fn push_table_borrow_result(inout w: ChunkSeq[u64], v: TableBorrowResult) {
+    w.push(widen_u64(v.status));
+    w.push(widen_u64(v.active_borrows));
+}
+
+fn next_table_drop_result(in w: Slice[u64], inout at: u64) -> TableDropResult {
+    let f0 = next_u32(in w, inout at);
+    let f1 = next_u32(in w, inout at);
+    let f2 = next_bool(in w, inout at);
+    TableDropResult { status: f0, next_generation: f1, retired: f2 }
+}
+
+fn push_table_drop_result(inout w: ChunkSeq[u64], v: TableDropResult) {
+    w.push(widen_u64(v.status));
+    w.push(widen_u64(v.next_generation));
+    w.push(if v.retired { 1 } else { 0 });
+}
+
+fn next_wasm_run(in w: Slice[u64], inout at: u64) -> WasmRun {
+    let f0 = next_word(in w, inout at);
+    let f1 = next_word(in w, inout at);
+    let f2 = next_word(in w, inout at);
+    WasmRun { status: f0, value: f1, consumed: f2 }
+}
+
+fn push_wasm_run(inout w: ChunkSeq[u64], v: WasmRun) {
+    w.push(v.status);
+    w.push(v.value);
+    w.push(v.consumed);
+}
+
+fn arg_plugin_call(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> PluginCall {
+    let w = arg_words(in text, in ix, c, i);
+    let mut at: u64 = 0;
+    next_plugin_call(in w.as_slice(), inout at)
+}
+
+fn items_blob_slot(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[BlobSlot] {
+    let w = arg_words(in text, in ix, c, i);
+    let mut at: u64 = 0;
+    let mut r = ChunkSeq::new[BlobSlot]();
+    for k in 0..(w.len() / BLOB_SLOT_WORDS) {
+        r.push(next_blob_slot(in w.as_slice(), inout at));
+    }
+    r
+}
+
+fn items_journal_step(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[JournalStep] {
+    let w = arg_words(in text, in ix, c, i);
+    let mut at: u64 = 0;
+    let mut r = ChunkSeq::new[JournalStep]();
+    for k in 0..(w.len() / JOURNAL_STEP_WORDS) {
+        r.push(next_journal_step(in w.as_slice(), inout at));
+    }
+    r
+}
+
+fn items_plugin_call(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[PluginCall] {
+    let w = arg_words(in text, in ix, c, i);
+    let mut at: u64 = 0;
+    let mut r = ChunkSeq::new[PluginCall]();
+    for k in 0..(w.len() / PLUGIN_CALL_WORDS) {
+        r.push(next_plugin_call(in w.as_slice(), inout at));
+    }
+    r
+}
+
+fn items_plugin_event(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[PluginEvent] {
+    let w = arg_words(in text, in ix, c, i);
+    let mut at: u64 = 0;
+    let mut r = ChunkSeq::new[PluginEvent]();
+    for k in 0..(w.len() / PLUGIN_EVENT_WORDS) {
+        r.push(next_plugin_event(in w.as_slice(), inout at));
+    }
+    r
+}
+
+fn items_plugin_rejection(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    i: u64,
+) -> ChunkSeq[PluginRejection] {
+    let w = arg_words(in text, in ix, c, i);
+    let mut at: u64 = 0;
+    let mut r = ChunkSeq::new[PluginRejection]();
+    for k in 0..(w.len() / PLUGIN_REJECTION_WORDS) {
+        r.push(next_plugin_rejection(in w.as_slice(), inout at));
+    }
+    r
+}
+
+fn items_plugin_request(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    i: u64,
+) -> ChunkSeq[PluginRequest] {
+    let w = arg_words(in text, in ix, c, i);
+    let mut at: u64 = 0;
+    let mut r = ChunkSeq::new[PluginRequest]();
+    for k in 0..(w.len() / PLUGIN_REQUEST_WORDS) {
+        r.push(next_plugin_request(in w.as_slice(), inout at));
+    }
+    r
+}
+
+fn put_batch_state(inout got: ChunkSeq[u8], v: BatchState) {
+    let mut w = ChunkSeq::new[u64]();
+    push_batch_state(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_host_exit(inout got: ChunkSeq[u8], v: HostExit) {
+    let mut w = ChunkSeq::new[u64]();
+    push_host_exit(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_journal_inspection(inout got: ChunkSeq[u8], v: JournalInspection) {
+    let mut w = ChunkSeq::new[u64]();
+    push_journal_inspection(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_journal_run(inout got: ChunkSeq[u8], v: JournalRun) {
+    let mut w = ChunkSeq::new[u64]();
+    push_journal_run(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_plugin_event(inout got: ChunkSeq[u8], v: PluginEvent) {
+    let mut w = ChunkSeq::new[u64]();
+    push_plugin_event(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_plugin_exit(inout got: ChunkSeq[u8], v: PluginExit) {
+    let mut w = ChunkSeq::new[u64]();
+    push_plugin_exit(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_plugin_state(inout got: ChunkSeq[u8], v: PluginState) {
+    let mut w = ChunkSeq::new[u64]();
+    push_plugin_state(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_schedule_result(inout got: ChunkSeq[u8], v: ScheduleResult) {
+    let mut w = ChunkSeq::new[u64]();
+    push_schedule_result(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_table_borrow_result(inout got: ChunkSeq[u8], v: TableBorrowResult) {
+    let mut w = ChunkSeq::new[u64]();
+    push_table_borrow_result(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_table_drop_result(inout got: ChunkSeq[u8], v: TableDropResult) {
+    let mut w = ChunkSeq::new[u64]();
+    push_table_drop_result(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_wasm_run(inout got: ChunkSeq[u8], v: WasmRun) {
+    let mut w = ChunkSeq::new[u64]();
+    push_wasm_run(inout w, v);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_items_blob_slot(inout got: ChunkSeq[u8], in items: Slice[BlobSlot]) {
+    let mut w = ChunkSeq::new[u64]();
+    for k in 0..items.len() {
+        match items.try_get(k) {
+            Option::Some(e) => {
+                push_blob_slot(inout w, e);
+            },
+            Option::None => (),
+        }
+    }
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_items_journal_step(inout got: ChunkSeq[u8], in items: Slice[JournalStep]) {
+    let mut w = ChunkSeq::new[u64]();
+    for k in 0..items.len() {
+        match items.try_get(k) {
+            Option::Some(e) => {
+                push_journal_step(inout w, e);
+            },
+            Option::None => (),
+        }
+    }
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_items_plugin_event(inout got: ChunkSeq[u8], in items: Slice[PluginEvent]) {
+    let mut w = ChunkSeq::new[u64]();
+    for k in 0..items.len() {
+        match items.try_get(k) {
+            Option::Some(e) => {
+                push_plugin_event(inout w, e);
+            },
+            Option::None => (),
+        }
+    }
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_items_plugin_rejection(inout got: ChunkSeq[u8], in items: Slice[PluginRejection]) {
+    let mut w = ChunkSeq::new[u64]();
+    for k in 0..items.len() {
+        match items.try_get(k) {
+            Option::Some(e) => {
+                push_plugin_rejection(inout w, e);
+            },
+            Option::None => (),
+        }
+    }
+    push_words(inout got, in w.as_slice());
+}
+
+// The handles one session made, and the number each had when it was recorded.
+struct Tables {
+    next: u64,
+    plugin_host_table: ChunkSeq[PluginHost],
+    plugin_host_at: ChunkSeq[u64],
+    plugin_job_table: ChunkSeq[PluginJob],
+    plugin_job_at: ChunkSeq[u64],
+    runnable_queue_table: ChunkSeq[RunnableQueue],
+    runnable_queue_at: ChunkSeq[u64],
+}
+
+fn new_tables() -> Tables {
+    Tables {
+        next: 0,
+        plugin_host_table: ChunkSeq::new[PluginHost](),
+        plugin_host_at: ChunkSeq::new[u64](),
+        plugin_job_table: ChunkSeq::new[PluginJob](),
+        plugin_job_at: ChunkSeq::new[u64](),
+        runnable_queue_table: ChunkSeq::new[RunnableQueue](),
+        runnable_queue_at: ChunkSeq::new[u64](),
+    }
+}
+
+// No handle has this number.
+const NO_HANDLE: u64 = 18446744073709551615;
+
+// The position of the handle recorded as number `local`.
+fn position_of(in at: Slice[u64], local: u64) -> u64 {
+    let mut found = NO_HANDLE;
+    for k in 0..at.len() {
+        if word_at(in at, k) == local {
+            found = k;
+        }
+    }
+    found
+}
+
+// The first byte of a handle token, which is followed by its number in decimal.
+const HANDLE_MARK: u8 = 36;
+const DIGIT_ZERO: u64 = 48;
+const DECIMAL_BASE: u64 = 10;
+
+fn arg_local(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    let mut v: u64 = 0;
+    for k in wrapping_add(a, 1)..b {
+        let d = match text.try_get(k) {
+            Option::Some(x) => widen_u64(x),
+            Option::None => DIGIT_ZERO,
+        };
+        v = wrapping_add(wrapping_mul(v, DECIMAL_BASE), wrapping_sub(d, DIGIT_ZERO));
+    }
+    v
+}
+
+fn push_local(inout got: ChunkSeq[u8], v: u64) {
+    got.push(HANDLE_MARK);
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = v;
+    digits.push(wrapping_u8(wrapping_add(rest % DECIMAL_BASE, DIGIT_ZERO)));
+    rest = rest / DECIMAL_BASE;
+    while rest != 0 {
+        digits.push(wrapping_u8(wrapping_add(rest % DECIMAL_BASE, DIGIT_ZERO)));
+        rest = rest / DECIMAL_BASE;
+    }
+    let mut k = digits.len();
+    while k != 0 {
+        k = wrapping_sub(k, 1);
+        match digits.try_get(k) {
+            Option::Some(x) => got.push(x),
+            Option::None => (),
+        }
+    }
+}
+
+fn try_wasm_admit(inout p0: PluginHost, in p1: Slice[PluginRequest]) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_admit(inout p0, in p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn try_wasm_component_text(in p0: Slice[u8]) -> Result[ChunkSeq[u8], u64] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](wasm_component_text(in p0))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], u64](e),
+    }
+}
+
+fn try_wasm_destroy(inout p0: PluginHost, p1: u64) -> Result[PluginState, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](wasm_destroy(inout p0, p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn try_wasm_dispatch(inout p0: PluginHost, p1: u64) -> Result[PluginEvent, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginEvent, u64](wasm_dispatch(inout p0, p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginEvent, u64](e),
+    }
+}
+
+fn try_wasm_epoch_host(in p0: Slice[u8], p1: u64, p2: u64) -> Result[PluginHost, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginHost, u64](wasm_epoch_host(in p0, p1, p2))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginHost, u64](e),
+    }
+}
+
+fn try_wasm_host(in p0: Slice[u8], p1: u64) -> Result[PluginHost, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginHost, u64](wasm_host(in p0, p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginHost, u64](e),
+    }
+}
+
+fn try_wasm_inspect_replay(
+    inout p0: PluginHost,
+    in p1: Slice[u8],
+    inout p2: Slice[PluginEvent],
+    inout p3: Slice[JournalStep],
+) -> Result[JournalInspection, u64] {
+    handle Fail[u64] in {
+        Result::Ok[JournalInspection, u64](wasm_inspect_replay(inout p0, in p1, inout p2, inout p3))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[JournalInspection, u64](e),
+    }
+}
+
+fn try_wasm_instantiate(inout p0: PluginHost, p1: u64, p2: u64) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_instantiate(inout p0, p1, p2))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn try_wasm_instantiate_component(
+    inout p0: PluginHost,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_instantiate_component(inout p0, p1, p2, p3))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn try_wasm_job(
+    in p0: Slice[u8],
+    in p1: Slice[u64],
+    p2: u64,
+    p3: u64,
+    p4: u64,
+) -> Result[PluginJob, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginJob, u64](wasm_job(in p0, in p1, p2, p3, p4))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginJob, u64](e),
+    }
+}
+
+fn try_wasm_play_journal(
+    inout p0: PluginHost,
+    in p1: Slice[u8],
+    inout p2: Slice[PluginEvent],
+) -> Result[JournalRun, u64] {
+    handle Fail[u64] in {
+        Result::Ok[JournalRun, u64](wasm_play_journal(inout p0, in p1, inout p2))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[JournalRun, u64](e),
+    }
+}
+
+fn try_wasm_record_journal(
+    inout p0: PluginHost,
+    p1: u64,
+    inout p2: Slice[PluginEvent],
+) -> Result[ChunkSeq[u8], u64] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](wasm_record_journal(inout p0, p1, inout p2))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], u64](e),
+    }
+}
+
+fn try_wasm_register_component(inout p0: PluginHost, in p1: Slice[u8]) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_register_component(inout p0, in p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn try_wasm_replay(
+    inout p0: PluginHost,
+    in p1: Slice[u64],
+    in p2: Slice[PluginEvent],
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_replay(inout p0, in p1, in p2))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn try_wasm_run_plan(
+    inout p0: PluginHost,
+    in p1: Slice[PluginRequest],
+    in p2: Slice[u64],
+    inout p3: Slice[PluginEvent],
+    inout p4: Slice[PluginEvent],
+    inout p5: Slice[u8],
+) -> Result[BatchState, u64] {
+    handle Fail[u64] in {
+        Result::Ok[BatchState, u64](wasm_run_plan(
+            inout p0,
+            in p1,
+            in p2,
+            inout p3,
+            inout p4,
+            inout p5,
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[BatchState, u64](e),
+    }
+}
+
+fn try_wasm_state(in p0: PluginHost, p1: u64) -> Result[PluginState, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](wasm_state(in p0, p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn try_wit_missing_export(
+    in p0: Slice[u8],
+    in p1: Str,
+    in p2: Slice[u8],
+) -> Result[ChunkSeq[u8], u64] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](wit_missing_export(in p0, in p1, in p2))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], u64](e),
+    }
+}
+
+fn step_runnable_admit(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.runnable_queue_table
+        .try_get_mut(position_of(in t.runnable_queue_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            runnable_admit(inout h0, a1, a2);
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_runnable_next(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.runnable_queue_table
+        .try_get_mut(position_of(in t.runnable_queue_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            let v = runnable_next(inout h0);
+            let mut ow = ChunkSeq::new[u64]();
+            match v {
+                Option::Some(x) => {
+                    ow.push(OPTION_SOME);
+                    ow.push(x);
+                },
+                Option::None => {
+                    ow.push(OPTION_NONE);
+                    ow.push(0);
+                },
+            }
+            push_words(inout got, in ow.as_slice());
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_runnable_preempt(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.runnable_queue_table
+        .try_get_mut(position_of(in t.runnable_queue_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            runnable_preempt(inout h0, a1);
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_runnable_queue(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let a0 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = {
+        let v = runnable_queue(a0);
+        let l = t.next;
+        t.next = wrapping_add(t.next, 1);
+        push_local(inout got, l);
+        t.runnable_queue_table.push(sink v);
+        t.runnable_queue_at.push(l);
+        true
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_table_begin_borrow(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a1 = wrapping_u32(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a2 = wrapping_u32(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a5 = wrapping_u32(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = table_begin_borrow(a0, a1, a2, a3, a4, a5);
+    put_table_borrow_result(inout got, v);
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_table_drop_check(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a1 = wrapping_u32(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a2 = wrapping_u32(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a5 = wrapping_u32(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a6 = wrapping_u32(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = table_drop_check(a0, a1, a2, a3, a4, a5, a6);
+    put_table_drop_result(inout got, v);
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_table_end_borrow(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a1 = wrapping_u32(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a2 = wrapping_u32(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a5 = wrapping_u32(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = table_end_borrow(a0, a1, a2, a3, a4, a5);
+    put_table_borrow_result(inout got, v);
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_admit(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = items_plugin_request(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => match try_wasm_admit(inout h0, in a1.as_slice()) {
+            Result::Ok(v) => {
+                push_word(inout got, v);
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_call(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = wrapping_u32(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            let v = wasm_call(inout h0, a1, a2, a3);
+            put_wasm_run(inout got, v);
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_cancel(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            let v = wasm_cancel(inout h0);
+            push_word(inout got, v);
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_wasm_component_text(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_wasm_component_text(in a0.as_slice()) {
+        Result::Ok(v) => {
+            push_bytes(inout got, in v.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_destroy(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => match try_wasm_destroy(inout h0, a1) {
+            Result::Ok(v) => {
+                put_plugin_state(inout got, v);
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_dispatch(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => match try_wasm_dispatch(inout h0, a1) {
+            Result::Ok(v) => {
+                put_plugin_event(inout got, v);
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_drain(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            let v = wasm_drain(inout h0);
+            put_host_exit(inout got, v);
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_epoch(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            let v = wasm_epoch(in h0);
+            push_word(inout got, v);
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_epoch_host(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_wasm_epoch_host(in a0.as_slice(), a1, a2) {
+        Result::Ok(v) => {
+            let l = t.next;
+            t.next = wrapping_add(t.next, 1);
+            push_local(inout got, l);
+            t.plugin_host_table.push(sink v);
+            t.plugin_host_at.push(l);
+            true
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_wasm_epoch_host(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_wasm_epoch_host(in a0.as_slice(), a1, a2) {
+        Result::Ok(_) => {
+            false
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_host(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_wasm_host(in a0.as_slice(), a1) {
+        Result::Ok(v) => {
+            let l = t.next;
+            t.next = wrapping_add(t.next, 1);
+            push_local(inout got, l);
+            t.plugin_host_table.push(sink v);
+            t.plugin_host_at.push(l);
+            true
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_wasm_host(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_wasm_host(in a0.as_slice(), a1) {
+        Result::Ok(_) => {
+            false
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_inspect_replay(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = items_plugin_event(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a3 = items_journal_step(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) =>
+            match try_wasm_inspect_replay(
+                inout h0,
+                in a1.as_slice(),
+                inout a2.as_slice_mut(),
+                inout a3.as_slice_mut(),
+            )
+        {
+            Result::Ok(v) => {
+                put_journal_inspection(inout got, v);
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a2.as_slice());
+                push_separator(inout got);
+                put_items_journal_step(inout got, in a3.as_slice());
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a2.as_slice());
+                push_separator(inout got);
+                put_items_journal_step(inout got, in a3.as_slice());
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_instantiate(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => match try_wasm_instantiate(inout h0, a1, a2) {
+            Result::Ok(v) => {
+                push_word(inout got, v);
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_instantiate_component(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout t: Tables,
+) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => match try_wasm_instantiate_component(inout h0, a1, a2, a3) {
+            Result::Ok(v) => {
+                push_word(inout got, v);
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_job(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_wasm_job(in a0.as_slice(), in a1.as_slice(), a2, a3, a4) {
+        Result::Ok(v) => {
+            let l = t.next;
+            t.next = wrapping_add(t.next, 1);
+            push_local(inout got, l);
+            t.plugin_job_table.push(sink v);
+            t.plugin_job_at.push(l);
+            true
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_wasm_job(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_wasm_job(in a0.as_slice(), in a1.as_slice(), a2, a3, a4) {
+        Result::Ok(_) => {
+            false
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_play_journal(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = items_plugin_event(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) =>
+            match try_wasm_play_journal(inout h0, in a1.as_slice(), inout a2.as_slice_mut())
+        {
+            Result::Ok(v) => {
+                put_journal_run(inout got, v);
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a2.as_slice());
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a2.as_slice());
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_wasm_plugin(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a4 = items_blob_slot(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a5 = items_blob_slot(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = wasm_plugin(
+        in a0.as_slice(),
+        in a1.as_slice(),
+        a2,
+        a3,
+        inout a4.as_slice_mut(),
+        inout a5.as_slice_mut(),
+    );
+    put_wasm_run(inout got, v);
+    push_separator(inout got);
+    put_items_blob_slot(inout got, in a4.as_slice());
+    push_separator(inout got);
+    put_items_blob_slot(inout got, in a5.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_poll(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = items_blob_slot(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = items_blob_slot(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_job_table
+        .try_get_mut(position_of(in t.plugin_job_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            let v = wasm_poll(inout h0, inout a1.as_slice_mut(), inout a2.as_slice_mut());
+            put_wasm_run(inout got, v);
+            push_separator(inout got);
+            put_items_blob_slot(inout got, in a1.as_slice());
+            push_separator(inout got);
+            put_items_blob_slot(inout got, in a2.as_slice());
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_progress(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            let v = wasm_progress(in h0);
+            put_batch_state(inout got, v);
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_record_journal(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = items_plugin_event(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => match try_wasm_record_journal(inout h0, a1, inout a2.as_slice_mut()) {
+            Result::Ok(v) => {
+                push_bytes(inout got, in v.as_slice());
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a2.as_slice());
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a2.as_slice());
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_register_component(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout t: Tables,
+) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_bytes(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => match try_wasm_register_component(inout h0, in a1.as_slice()) {
+            Result::Ok(v) => {
+                push_word(inout got, v);
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_replay(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = items_plugin_event(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => match try_wasm_replay(inout h0, in a1.as_slice(), in a2.as_slice()) {
+            Result::Ok(v) => {
+                push_word(inout got, v);
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_wasm_run_isolated(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_plugin_call(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = wasm_run_isolated(in a0.as_slice(), a1, a2, a3);
+    put_plugin_exit(inout got, v);
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_run_plan(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = items_plugin_request(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a3 = items_plugin_event(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a4 = items_plugin_event(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a5 = arg_bytes(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) =>
+            match try_wasm_run_plan(
+                inout h0,
+                in a1.as_slice(),
+                in a2.as_slice(),
+                inout a3.as_slice_mut(),
+                inout a4.as_slice_mut(),
+                inout a5.as_slice_mut(),
+            )
+        {
+            Result::Ok(v) => {
+                put_batch_state(inout got, v);
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a3.as_slice());
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a4.as_slice());
+                push_separator(inout got);
+                push_bytes(inout got, in a5.as_slice());
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a3.as_slice());
+                push_separator(inout got);
+                put_items_plugin_event(inout got, in a4.as_slice());
+                push_separator(inout got);
+                push_bytes(inout got, in a5.as_slice());
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_wasm_run_scoped(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = items_plugin_call(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a3 = items_plugin_event(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = wasm_run_scoped(in a0.as_slice(), a1, in a2.as_slice(), inout a3.as_slice_mut());
+    put_host_exit(inout got, v);
+    push_separator(inout got);
+    put_items_plugin_event(inout got, in a3.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_wasm_schedule(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = items_plugin_call(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a4 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a5 = items_plugin_event(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = wasm_schedule(in a0.as_slice(), in a1.as_slice(), a2, a3, a4, inout a5.as_slice_mut());
+    put_schedule_result(inout got, v);
+    push_separator(inout got);
+    put_items_plugin_event(inout got, in a5.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_state(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => match try_wasm_state(in h0, a1) {
+            Result::Ok(v) => {
+                put_plugin_state(inout got, v);
+                true
+            },
+            Result::Err(e) => {
+                push_word(inout got, e);
+                false
+            },
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn step_wasm_take_rejections(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {
+    let mut at: u64 = ARG_FIRST_SESSION;
+    let l0 = arg_local(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = items_plugin_rejection(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match t.plugin_host_table
+        .try_get_mut(position_of(in t.plugin_host_at.as_slice(), l0))
+    {
+        Option::Some(h0) => {
+            let v = wasm_take_rejections(inout h0, inout a1.as_slice_mut());
+            push_word(inout got, v);
+            push_separator(inout got);
+            put_items_plugin_rejection(inout got, in a1.as_slice());
+            true
+        },
+        Option::None => false,
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_wit_missing_export(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_string(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_bytes(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_wit_missing_export(
+        in a0.as_slice(),
+        in a1.as_str(),
+        in a2.as_slice(),
+    ) {
+        Result::Ok(v) => {
+            push_bytes(inout got, in v.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+// Makes the recorded call again. A row that names no replayed function does not match.
+fn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Slice[u8]) -> bool {
+    if function.eq(in FN_TABLE_BEGIN_BORROW.as_bytes()) {
+        return check_table_begin_borrow(in text, in ix, c);
+    }
+    if function.eq(in FN_TABLE_DROP_CHECK.as_bytes()) {
+        return check_table_drop_check(in text, in ix, c);
+    }
+    if function.eq(in FN_TABLE_END_BORROW.as_bytes()) {
+        return check_table_end_borrow(in text, in ix, c);
+    }
+    if function.eq(in FN_WASM_COMPONENT_TEXT.as_bytes()) {
+        return check_wasm_component_text(in text, in ix, c);
+    }
+    if function.eq(in FN_WASM_EPOCH_HOST.as_bytes()) {
+        return check_wasm_epoch_host(in text, in ix, c);
+    }
+    if function.eq(in FN_WASM_HOST.as_bytes()) {
+        return check_wasm_host(in text, in ix, c);
+    }
+    if function.eq(in FN_WASM_JOB.as_bytes()) {
+        return check_wasm_job(in text, in ix, c);
+    }
+    if function.eq(in FN_WASM_PLUGIN.as_bytes()) {
+        return check_wasm_plugin(in text, in ix, c);
+    }
+    if function.eq(in FN_WASM_RUN_ISOLATED.as_bytes()) {
+        return check_wasm_run_isolated(in text, in ix, c);
+    }
+    if function.eq(in FN_WASM_RUN_SCOPED.as_bytes()) {
+        return check_wasm_run_scoped(in text, in ix, c);
+    }
+    if function.eq(in FN_WASM_SCHEDULE.as_bytes()) {
+        return check_wasm_schedule(in text, in ix, c);
+    }
+    if function.eq(in FN_WIT_MISSING_EXPORT.as_bytes()) {
+        return check_wit_missing_export(in text, in ix, c);
+    }
+    false
+}
+
+// Makes the recorded call again inside its session, if it is a call of `function`.
+fn step_call(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout t: Tables,
+    in function: Slice[u8],
+) -> bool {
+    if function.eq(in FN_RUNNABLE_ADMIT.as_bytes()) {
+        return step_runnable_admit(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_RUNNABLE_NEXT.as_bytes()) {
+        return step_runnable_next(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_RUNNABLE_PREEMPT.as_bytes()) {
+        return step_runnable_preempt(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_RUNNABLE_QUEUE.as_bytes()) {
+        return step_runnable_queue(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_ADMIT.as_bytes()) {
+        return step_wasm_admit(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_CALL.as_bytes()) {
+        return step_wasm_call(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_CANCEL.as_bytes()) {
+        return step_wasm_cancel(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_DESTROY.as_bytes()) {
+        return step_wasm_destroy(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_DISPATCH.as_bytes()) {
+        return step_wasm_dispatch(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_DRAIN.as_bytes()) {
+        return step_wasm_drain(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_EPOCH.as_bytes()) {
+        return step_wasm_epoch(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_EPOCH_HOST.as_bytes()) {
+        return step_wasm_epoch_host(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_HOST.as_bytes()) {
+        return step_wasm_host(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_INSPECT_REPLAY.as_bytes()) {
+        return step_wasm_inspect_replay(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_INSTANTIATE.as_bytes()) {
+        return step_wasm_instantiate(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_INSTANTIATE_COMPONENT.as_bytes()) {
+        return step_wasm_instantiate_component(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_JOB.as_bytes()) {
+        return step_wasm_job(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_PLAY_JOURNAL.as_bytes()) {
+        return step_wasm_play_journal(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_POLL.as_bytes()) {
+        return step_wasm_poll(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_PROGRESS.as_bytes()) {
+        return step_wasm_progress(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_RECORD_JOURNAL.as_bytes()) {
+        return step_wasm_record_journal(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_REGISTER_COMPONENT.as_bytes()) {
+        return step_wasm_register_component(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_REPLAY.as_bytes()) {
+        return step_wasm_replay(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_RUN_PLAN.as_bytes()) {
+        return step_wasm_run_plan(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_STATE.as_bytes()) {
+        return step_wasm_state(in text, in ix, c, inout t);
+    }
+    if function.eq(in FN_WASM_TAKE_REJECTIONS.as_bytes()) {
+        return step_wasm_take_rejections(in text, in ix, c, inout t);
+    }
+    false
+}
+
+// The length of a session id in a row's first token: its mark and 16 hex digits.
+const SESSION_ID_BYTES: u64 = 17;
+// The position of the function name among a session row's arguments.
+const ARG_FUNCTION: u64 = 0;
+// The mark that starts a session row.
+const SESSION_MARK: u8 = 126;
+
+fn is_session_row(in text: Slice[u8], c: Call) -> bool {
+    let (a, b) = name(in text, c);
+    match text.try_get(a) {
+        Option::Some(x) => x == SESSION_MARK && b >= wrapping_add(a, SESSION_ID_BYTES),
+        Option::None => false,
+    }
+}
+
+const SLOT_RUNNABLE_ADMIT: u64 = 0;
+const SLOT_RUNNABLE_NEXT: u64 = 1;
+const SLOT_RUNNABLE_PREEMPT: u64 = 2;
+const SLOT_RUNNABLE_QUEUE: u64 = 3;
+const SLOT_TABLE_BEGIN_BORROW: u64 = 4;
+const SLOT_TABLE_DROP_CHECK: u64 = 5;
+const SLOT_TABLE_END_BORROW: u64 = 6;
+const SLOT_WASM_ADMIT: u64 = 7;
+const SLOT_WASM_CALL: u64 = 8;
+const SLOT_WASM_CANCEL: u64 = 9;
+const SLOT_WASM_COMPONENT_TEXT: u64 = 10;
+const SLOT_WASM_DESTROY: u64 = 11;
+const SLOT_WASM_DISPATCH: u64 = 12;
+const SLOT_WASM_DRAIN: u64 = 13;
+const SLOT_WASM_EPOCH: u64 = 14;
+const SLOT_WASM_EPOCH_HOST: u64 = 15;
+const SLOT_WASM_HOST: u64 = 16;
+const SLOT_WASM_INSPECT_REPLAY: u64 = 17;
+const SLOT_WASM_INSTANTIATE: u64 = 18;
+const SLOT_WASM_INSTANTIATE_COMPONENT: u64 = 19;
+const SLOT_WASM_JOB: u64 = 20;
+const SLOT_WASM_PLAY_JOURNAL: u64 = 21;
+const SLOT_WASM_PLUGIN: u64 = 22;
+const SLOT_WASM_POLL: u64 = 23;
+const SLOT_WASM_PROGRESS: u64 = 24;
+const SLOT_WASM_RECORD_JOURNAL: u64 = 25;
+const SLOT_WASM_REGISTER_COMPONENT: u64 = 26;
+const SLOT_WASM_REPLAY: u64 = 27;
+const SLOT_WASM_RUN_ISOLATED: u64 = 28;
+const SLOT_WASM_RUN_PLAN: u64 = 29;
+const SLOT_WASM_RUN_SCOPED: u64 = 30;
+const SLOT_WASM_SCHEDULE: u64 = 31;
+const SLOT_WASM_STATE: u64 = 32;
+const SLOT_WASM_TAKE_REJECTIONS: u64 = 33;
+const SLOT_WIT_MISSING_EXPORT: u64 = 34;
+
+// Counts one call of a function, by the position of the function in `counts`.
+fn bump(inout counts: ChunkSeq[u64], at: u64) {
+    while counts.len() <= at {
+        counts.push(0);
+    }
+    match counts.try_get_mut(at) {
+        Option::Some(n) => {
+            n = wrapping_add(n, 1);
+        },
+        Option::None => (),
+    }
+}
+
+fn count_call(inout counts: ChunkSeq[u64], in function: Slice[u8]) {
+    if function.eq(in FN_RUNNABLE_ADMIT.as_bytes()) {
+        bump(inout counts, SLOT_RUNNABLE_ADMIT);
+        return;
+    }
+    if function.eq(in FN_RUNNABLE_NEXT.as_bytes()) {
+        bump(inout counts, SLOT_RUNNABLE_NEXT);
+        return;
+    }
+    if function.eq(in FN_RUNNABLE_PREEMPT.as_bytes()) {
+        bump(inout counts, SLOT_RUNNABLE_PREEMPT);
+        return;
+    }
+    if function.eq(in FN_RUNNABLE_QUEUE.as_bytes()) {
+        bump(inout counts, SLOT_RUNNABLE_QUEUE);
+        return;
+    }
+    if function.eq(in FN_TABLE_BEGIN_BORROW.as_bytes()) {
+        bump(inout counts, SLOT_TABLE_BEGIN_BORROW);
+        return;
+    }
+    if function.eq(in FN_TABLE_DROP_CHECK.as_bytes()) {
+        bump(inout counts, SLOT_TABLE_DROP_CHECK);
+        return;
+    }
+    if function.eq(in FN_TABLE_END_BORROW.as_bytes()) {
+        bump(inout counts, SLOT_TABLE_END_BORROW);
+        return;
+    }
+    if function.eq(in FN_WASM_ADMIT.as_bytes()) {
+        bump(inout counts, SLOT_WASM_ADMIT);
+        return;
+    }
+    if function.eq(in FN_WASM_CALL.as_bytes()) {
+        bump(inout counts, SLOT_WASM_CALL);
+        return;
+    }
+    if function.eq(in FN_WASM_CANCEL.as_bytes()) {
+        bump(inout counts, SLOT_WASM_CANCEL);
+        return;
+    }
+    if function.eq(in FN_WASM_COMPONENT_TEXT.as_bytes()) {
+        bump(inout counts, SLOT_WASM_COMPONENT_TEXT);
+        return;
+    }
+    if function.eq(in FN_WASM_DESTROY.as_bytes()) {
+        bump(inout counts, SLOT_WASM_DESTROY);
+        return;
+    }
+    if function.eq(in FN_WASM_DISPATCH.as_bytes()) {
+        bump(inout counts, SLOT_WASM_DISPATCH);
+        return;
+    }
+    if function.eq(in FN_WASM_DRAIN.as_bytes()) {
+        bump(inout counts, SLOT_WASM_DRAIN);
+        return;
+    }
+    if function.eq(in FN_WASM_EPOCH.as_bytes()) {
+        bump(inout counts, SLOT_WASM_EPOCH);
+        return;
+    }
+    if function.eq(in FN_WASM_EPOCH_HOST.as_bytes()) {
+        bump(inout counts, SLOT_WASM_EPOCH_HOST);
+        return;
+    }
+    if function.eq(in FN_WASM_HOST.as_bytes()) {
+        bump(inout counts, SLOT_WASM_HOST);
+        return;
+    }
+    if function.eq(in FN_WASM_INSPECT_REPLAY.as_bytes()) {
+        bump(inout counts, SLOT_WASM_INSPECT_REPLAY);
+        return;
+    }
+    if function.eq(in FN_WASM_INSTANTIATE.as_bytes()) {
+        bump(inout counts, SLOT_WASM_INSTANTIATE);
+        return;
+    }
+    if function.eq(in FN_WASM_INSTANTIATE_COMPONENT.as_bytes()) {
+        bump(inout counts, SLOT_WASM_INSTANTIATE_COMPONENT);
+        return;
+    }
+    if function.eq(in FN_WASM_JOB.as_bytes()) {
+        bump(inout counts, SLOT_WASM_JOB);
+        return;
+    }
+    if function.eq(in FN_WASM_PLAY_JOURNAL.as_bytes()) {
+        bump(inout counts, SLOT_WASM_PLAY_JOURNAL);
+        return;
+    }
+    if function.eq(in FN_WASM_PLUGIN.as_bytes()) {
+        bump(inout counts, SLOT_WASM_PLUGIN);
+        return;
+    }
+    if function.eq(in FN_WASM_POLL.as_bytes()) {
+        bump(inout counts, SLOT_WASM_POLL);
+        return;
+    }
+    if function.eq(in FN_WASM_PROGRESS.as_bytes()) {
+        bump(inout counts, SLOT_WASM_PROGRESS);
+        return;
+    }
+    if function.eq(in FN_WASM_RECORD_JOURNAL.as_bytes()) {
+        bump(inout counts, SLOT_WASM_RECORD_JOURNAL);
+        return;
+    }
+    if function.eq(in FN_WASM_REGISTER_COMPONENT.as_bytes()) {
+        bump(inout counts, SLOT_WASM_REGISTER_COMPONENT);
+        return;
+    }
+    if function.eq(in FN_WASM_REPLAY.as_bytes()) {
+        bump(inout counts, SLOT_WASM_REPLAY);
+        return;
+    }
+    if function.eq(in FN_WASM_RUN_ISOLATED.as_bytes()) {
+        bump(inout counts, SLOT_WASM_RUN_ISOLATED);
+        return;
+    }
+    if function.eq(in FN_WASM_RUN_PLAN.as_bytes()) {
+        bump(inout counts, SLOT_WASM_RUN_PLAN);
+        return;
+    }
+    if function.eq(in FN_WASM_RUN_SCOPED.as_bytes()) {
+        bump(inout counts, SLOT_WASM_RUN_SCOPED);
+        return;
+    }
+    if function.eq(in FN_WASM_SCHEDULE.as_bytes()) {
+        bump(inout counts, SLOT_WASM_SCHEDULE);
+        return;
+    }
+    if function.eq(in FN_WASM_STATE.as_bytes()) {
+        bump(inout counts, SLOT_WASM_STATE);
+        return;
+    }
+    if function.eq(in FN_WASM_TAKE_REJECTIONS.as_bytes()) {
+        bump(inout counts, SLOT_WASM_TAKE_REJECTIONS);
+        return;
+    }
+    if function.eq(in FN_WIT_MISSING_EXPORT.as_bytes()) {
+        bump(inout counts, SLOT_WIT_MISSING_EXPORT);
+        return;
+    }
+}
+
+// Replays every recorded call: a plain call on its own, a session's calls in order on fresh
+// handles. All must match, and there must be at least `LEAST_*` calls of each function (so an
+// emptied golden cannot pass). One pass, since indexing the golden is most of the cost.
+// Replays the rows of the session that starts at row `first` and returns the row after its last.
+fn run_session(
+    in text: Slice[u8],
+    in ix: Index,
+    first: u64,
+    inout counts: ChunkSeq[u64],
+    inout all_match: bool,
+) -> u64 {
+    let mut t = new_tables();
+    let (a0, _) = name(in text, call(in ix, first));
+    let end0 = wrapping_add(a0, SESSION_ID_BYTES);
+    let total = call_count(in ix);
+    let mut i = first;
+    let mut open = true;
+    while open && i < total {
+        let c = call(in ix, i);
+        if is_session_row(in text, c) {
+            let (a, _) = name(in text, c);
+            let end = wrapping_add(a, SESSION_ID_BYTES);
+            if text[a0..end0].eq(in text[a..end]) {
+                let (sa, sb) = arg(in text, in ix, c, ARG_FUNCTION);
+                count_call(inout counts, in text[sa..sb]);
+                all_match = step_call(in text, in ix, c, inout t, in text[sa..sb]) && all_match;
+                i = wrapping_add(i, 1);
+            } else {
+                open = false;
+            }
+        } else {
+            open = false;
+        }
+    }
+    i
+}
+
+pub fn replay(in text: Slice[u8], in least: Slice[u64]) -> bool {
+    let ix = index(in text);
+    let mut counts = ChunkSeq::new[u64]();
+    let mut all_match = true;
+    let total = call_count(in ix);
+    let mut i: u64 = 0;
+    while i < total {
+        let c = call(in ix, i);
+        if is_session_row(in text, c) {
+            i = run_session(in text, in ix, i, inout counts, inout all_match);
+        } else {
+            let (fa, fb) = name(in text, c);
+            count_call(inout counts, in text[fa..fb]);
+            all_match = check_call(in text, in ix, c, in text[fa..fb]) && all_match;
+            i = wrapping_add(i, 1);
+        }
+    }
+    all_match = word_at(in counts.as_slice(), SLOT_RUNNABLE_ADMIT)
+        >= word_at(in least, SLOT_RUNNABLE_ADMIT)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_RUNNABLE_NEXT)
+        >= word_at(in least, SLOT_RUNNABLE_NEXT)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_RUNNABLE_PREEMPT)
+        >= word_at(in least, SLOT_RUNNABLE_PREEMPT)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_RUNNABLE_QUEUE)
+        >= word_at(in least, SLOT_RUNNABLE_QUEUE)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_TABLE_BEGIN_BORROW)
+        >= word_at(in least, SLOT_TABLE_BEGIN_BORROW)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_TABLE_DROP_CHECK)
+        >= word_at(in least, SLOT_TABLE_DROP_CHECK)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_TABLE_END_BORROW)
+        >= word_at(in least, SLOT_TABLE_END_BORROW)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_ADMIT) >= word_at(in least, SLOT_WASM_ADMIT)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_CALL) >= word_at(in least, SLOT_WASM_CALL)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_CANCEL)
+        >= word_at(in least, SLOT_WASM_CANCEL)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_COMPONENT_TEXT)
+        >= word_at(in least, SLOT_WASM_COMPONENT_TEXT)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_DESTROY)
+        >= word_at(in least, SLOT_WASM_DESTROY)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_DISPATCH)
+        >= word_at(in least, SLOT_WASM_DISPATCH)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_DRAIN) >= word_at(in least, SLOT_WASM_DRAIN)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_EPOCH) >= word_at(in least, SLOT_WASM_EPOCH)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_EPOCH_HOST)
+        >= word_at(in least, SLOT_WASM_EPOCH_HOST)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_HOST) >= word_at(in least, SLOT_WASM_HOST)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_INSPECT_REPLAY)
+        >= word_at(in least, SLOT_WASM_INSPECT_REPLAY)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_INSTANTIATE)
+        >= word_at(in least, SLOT_WASM_INSTANTIATE)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_INSTANTIATE_COMPONENT)
+        >= word_at(in least, SLOT_WASM_INSTANTIATE_COMPONENT)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_JOB) >= word_at(in least, SLOT_WASM_JOB)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_PLAY_JOURNAL)
+        >= word_at(in least, SLOT_WASM_PLAY_JOURNAL)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_PLUGIN)
+        >= word_at(in least, SLOT_WASM_PLUGIN)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_POLL) >= word_at(in least, SLOT_WASM_POLL)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_PROGRESS)
+        >= word_at(in least, SLOT_WASM_PROGRESS)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_RECORD_JOURNAL)
+        >= word_at(in least, SLOT_WASM_RECORD_JOURNAL)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_REGISTER_COMPONENT)
+        >= word_at(in least, SLOT_WASM_REGISTER_COMPONENT)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_REPLAY)
+        >= word_at(in least, SLOT_WASM_REPLAY)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_RUN_ISOLATED)
+        >= word_at(in least, SLOT_WASM_RUN_ISOLATED)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_RUN_PLAN)
+        >= word_at(in least, SLOT_WASM_RUN_PLAN)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_RUN_SCOPED)
+        >= word_at(in least, SLOT_WASM_RUN_SCOPED)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_SCHEDULE)
+        >= word_at(in least, SLOT_WASM_SCHEDULE)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_STATE) >= word_at(in least, SLOT_WASM_STATE)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WASM_TAKE_REJECTIONS)
+        >= word_at(in least, SLOT_WASM_TAKE_REJECTIONS)
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_WIT_MISSING_EXPORT)
+        >= word_at(in least, SLOT_WIT_MISSING_EXPORT)
+        && all_match;
+    all_match
+}

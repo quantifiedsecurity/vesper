@@ -1,0 +1,48 @@
+// Reads the allocation counters of the library built from
+// ../nexus-ring-alloc around two of its runs: one that only warms the rings and
+// one that then runs many more cycles. Both runs must allocate the same, so the
+// warmed cycles allocate nothing. Run by
+// `aspect acceptance test-nexus-ring-alloc`.
+
+const MEASURED_CYCLES: u64 = 10000;
+const EXIT_WRONG_RECORDS: u64 = 1;
+const EXIT_ALLOCATED: u64 = 2;
+
+fn acquired() -> u64 eff [Ffi[RingAlloc]] {
+    let allocations = RingAlloc::vesper_alloc_stats_allocations();
+    let reallocations = RingAlloc::vesper_alloc_stats_reallocations();
+    allocations +% reallocations
+}
+
+// The allocations of one run that warms the rings and then runs `cycles`, and
+// whether every cycle gave the right records.
+fn measure(cycles: u64) -> (bool, u64) eff [Ffi[RingAlloc]] {
+    let before = acquired();
+    let failed = RingAlloc::vesper_ring_alloc_ring_steady(cycles);
+    let after = acquired();
+    (failed == 0, after -% before)
+}
+
+// Prints both counts. The exit status carries the verdict, so a refused write
+// changes nothing.
+fn report(warm: u64, steady: u64) eff [Ffi[LibC]] {
+    let format = "warmup: %llu allocations, with %llu more cycles: %llu\n".as_bytes();
+    match LibC::printf(in format, warm, MEASURED_CYCLES, steady) {
+        Result::Ok(_) => {}
+        Result::Err(_) => {}
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[LibC], Ffi[RingAlloc]] {
+    let (warm_ok, warm) = measure(0);
+    let (steady_ok, steady) = measure(MEASURED_CYCLES);
+    if !(warm_ok && steady_ok) {
+        return EXIT_WRONG_RECORDS;
+    }
+    report(warm, steady);
+    // Registering the filters allocates, so zero means the counters are off.
+    if warm == 0 || steady != warm {
+        return EXIT_ALLOCATED;
+    }
+    0
+}

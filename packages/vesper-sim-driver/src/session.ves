@@ -62,6 +62,7 @@ use @vesper/simpulse::{
     kernel_unconsumed,
     kernel_yield_task,
 };
+use @vesper/simpulse-journal::{RESULT_CANCELLED, RESULT_ERROR, RESULT_SUCCESS, put_event};
 use @vesper/tool-kit::{push_decimal, same};
 use self::decode::{DECLINED, DECODED, decode, float_bits};
 use self::expect::{
@@ -254,23 +255,6 @@ const WAKE_START: u64 = 0;
 const WAKE_YIELD: u64 = 1;
 const WAKE_TIMER: u64 = 2;
 const WAKE_IO: u64 = 3;
-// The result kinds of the kernel (`rk`): success with its bytes, an error with
-// its code sign-extended, or cancelled.
-const RESULT_SUCCESS: u64 = 0;
-const RESULT_ERROR: u64 = 1;
-const RESULT_CANCELLED: u64 = 2;
-// The kinds of a SimPulse event (`EvKind`).
-const EV_SPAWN: u64 = 0;
-const EV_DISPATCH: u64 = 1;
-const EV_YIELD: u64 = 2;
-const EV_SLEEP: u64 = 3;
-const EV_SUBMIT_IO: u64 = 4;
-const EV_CLOCK_ADVANCE: u64 = 5;
-const EV_TIMER_ELAPSED: u64 = 6;
-const EV_IO_COMPLETED: u64 = 7;
-const EV_CANCEL_REQUESTED: u64 = 8;
-// `Ev.b` of a SubmitIo whose completion is scheduled.
-const SUBMIT_SCHEDULED: u64 = 1;
 // `Cancel::Yes` of `kernel_cancel_requested`.
 const CANCEL_YES: u64 = 1;
 
@@ -338,9 +322,6 @@ const COLON: u8 = 58;
 const AT_SIGN: u8 = 64;
 const QUOTE: u8 = 34;
 const MINUS: u8 = 45;
-// The width of an `i32`, to read an error code back from its sign extension.
-const I32_RANGE: u64 = 4294967296;
-const I32_SIGN: u64 = 2147483648;
 
 // One session: the checked world and the scenario it runs, the SimPulse
 // kernel, the host's machines, and per source task (the instances, in
@@ -537,135 +518,6 @@ fn get(in column: Slice[u64], i: u64) -> u64 {
 
 fn set(inout column: ChunkSeq[u64], i: u64, value: u64) {
     let _ = column.try_set(i, value);
-}
-
-// An `i32` printed from its sign extension.
-fn put_code(inout out_text: ChunkSeq[u8], rv: u64) {
-    let low = rv % I32_RANGE;
-    if low >= I32_SIGN {
-        out_text.push(MINUS);
-        put_u64(inout out_text, I32_RANGE -% low);
-    } else {
-        put_u64(inout out_text, low);
-    }
-}
-
-// The result of an I/O operation as `IoResult` serializes.
-fn put_result(inout out_text: ChunkSeq[u8], rk: u64, rv: u64) {
-    if rk == RESULT_SUCCESS {
-        put_text(inout out_text, in "{\"Success\":{\"bytes\":");
-        put_u64(inout out_text, rv);
-        put_text(inout out_text, in "}}");
-    } else if rk == RESULT_ERROR {
-        put_text(inout out_text, in "{\"Error\":{\"code\":");
-        put_code(inout out_text, rv);
-        put_text(inout out_text, in "}}");
-    } else {
-        put_text(inout out_text, in "\"Cancelled\"");
-    }
-}
-
-// The members of a SimPulse event that every kind shares.
-fn put_task_at(inout out_text: ChunkSeq[u8], e: Ev, in at_name: Str) {
-    put_member(inout out_text, in "task");
-    put_u64(inout out_text, e.task);
-    out_text.push(COMMA);
-    put_member(inout out_text, in at_name);
-    put_u64(inout out_text, e.a);
-}
-
-// `TraceEvent` as serde writes it.
-fn put_event(inout out_text: ChunkSeq[u8], e: Ev) {
-    out_text.push(OPEN_BRACE);
-    if e.kind == EV_SPAWN {
-        put_member(inout out_text, in "Spawn");
-        out_text.push(OPEN_BRACE);
-        put_task_at(inout out_text, e, in "at_ns");
-    } else if e.kind == EV_DISPATCH {
-        put_member(inout out_text, in "Dispatch");
-        out_text.push(OPEN_BRACE);
-        put_task_at(inout out_text, e, in "at_ns");
-        out_text.push(COMMA);
-        put_member(inout out_text, in "round");
-        put_u64(inout out_text, e.b);
-    } else if e.kind == EV_YIELD {
-        put_member(inout out_text, in "Yield");
-        out_text.push(OPEN_BRACE);
-        put_task_at(inout out_text, e, in "at_ns");
-    } else if e.kind == EV_SLEEP {
-        put_member(inout out_text, in "Sleep");
-        out_text.push(OPEN_BRACE);
-        put_member(inout out_text, in "task");
-        put_u64(inout out_text, e.task);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "completion");
-        put_u64(inout out_text, e.completion);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "deadline_ns");
-        put_u64(inout out_text, e.a);
-    } else if e.kind == EV_SUBMIT_IO {
-        put_member(inout out_text, in "SubmitIo");
-        out_text.push(OPEN_BRACE);
-        put_member(inout out_text, in "task");
-        put_u64(inout out_text, e.task);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "completion");
-        put_u64(inout out_text, e.completion);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "scheduled");
-        if e.b == SUBMIT_SCHEDULED {
-            out_text.push(OPEN_BRACKET);
-            put_u64(inout out_text, e.a);
-            out_text.push(COMMA);
-            put_result(inout out_text, e.rk, e.rv);
-            out_text.push(CLOSE_BRACKET);
-        } else {
-            put_text(inout out_text, in "null");
-        }
-    } else if e.kind == EV_CLOCK_ADVANCE {
-        put_member(inout out_text, in "ClockAdvance");
-        out_text.push(OPEN_BRACE);
-        put_member(inout out_text, in "from_ns");
-        put_u64(inout out_text, e.a);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "to_ns");
-        put_u64(inout out_text, e.b);
-    } else if e.kind == EV_TIMER_ELAPSED {
-        put_member(inout out_text, in "TimerElapsed");
-        out_text.push(OPEN_BRACE);
-        put_member(inout out_text, in "task");
-        put_u64(inout out_text, e.task);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "completion");
-        put_u64(inout out_text, e.completion);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "at_ns");
-        put_u64(inout out_text, e.a);
-    } else if e.kind == EV_IO_COMPLETED {
-        put_member(inout out_text, in "IoCompleted");
-        out_text.push(OPEN_BRACE);
-        put_member(inout out_text, in "task");
-        put_u64(inout out_text, e.task);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "completion");
-        put_u64(inout out_text, e.completion);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "at_ns");
-        put_u64(inout out_text, e.a);
-        out_text.push(COMMA);
-        put_member(inout out_text, in "result");
-        put_result(inout out_text, e.rk, e.rv);
-    } else if e.kind == EV_CANCEL_REQUESTED {
-        put_member(inout out_text, in "CancelRequested");
-        out_text.push(OPEN_BRACE);
-        put_task_at(inout out_text, e, in "at_ns");
-    } else {
-        put_member(inout out_text, in "Finish");
-        out_text.push(OPEN_BRACE);
-        put_task_at(inout out_text, e, in "at_ns");
-    }
-    out_text.push(CLOSE_BRACE);
-    out_text.push(CLOSE_BRACE);
 }
 
 // Append the events the last kernel call committed to the journal.

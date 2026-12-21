@@ -28,6 +28,8 @@ mod codec;
 mod kafka;
 #[path = "kafka_bench.rs"]
 mod kafka_bench;
+#[path = "kafka_producer.rs"]
+mod producer;
 pub use kafka::{
     GroupOffsetSource, GroupOffsets, HeldProduce, KafkaBinding, KafkaCompression, KafkaConfig,
     KafkaConnection, KafkaPosition, KafkaProducer, KafkaRecord, KafkaSasl, KafkaSecurity,
