@@ -15,6 +15,7 @@
 //! through `port.rs`. Only the compiler seed includes the Rust implementation.
 use crate::backing::{ChunkBacking, SystemBacking};
 use crate::error::{ConfigError, HandleError, RegionError};
+#[cfg(test)]
 use std::alloc::Layout;
 use std::fmt;
 use std::marker::PhantomData;
@@ -105,6 +106,11 @@ impl RegionConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        port::validate_config(self)
+    }
+
+    #[cfg(test)]
+    fn validate_reference(&self) -> Result<(), ConfigError> {
         if self.initial_chunk_bytes == 0 {
             return Err(ConfigError::ZeroInitialChunk);
         }
@@ -124,6 +130,70 @@ impl RegionConfig {
             return Err(ConfigError::AllocationLimitTooLarge);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::RegionConfig;
+
+    #[test]
+    fn vesper_config_check_matches_reference() {
+        let base = RegionConfig::default();
+        let cases = [
+            base,
+            RegionConfig {
+                initial_chunk_bytes: 0,
+                ..base
+            },
+            RegionConfig {
+                initial_chunk_bytes: 1,
+                ..base
+            },
+            RegionConfig {
+                initial_chunk_bytes: base.max_chunk_bytes + 1,
+                ..base
+            },
+            RegionConfig {
+                initial_chunk_bytes: base.max_reserved_bytes + 1,
+                ..base
+            },
+            RegionConfig {
+                max_align: 0,
+                ..base
+            },
+            RegionConfig {
+                max_align: 3,
+                ..base
+            },
+            RegionConfig {
+                max_align: 16,
+                ..base
+            },
+            RegionConfig {
+                max_align: 1usize << 62,
+                ..base
+            },
+            RegionConfig {
+                max_align: 1usize << 63,
+                ..base
+            },
+            RegionConfig {
+                max_chunk_bytes: usize::MAX,
+                ..base
+            },
+            RegionConfig {
+                max_allocations: u32::MAX as usize,
+                ..base
+            },
+            RegionConfig {
+                max_allocations: u32::MAX as usize + 1,
+                ..base
+            },
+        ];
+        for cfg in cases {
+            assert_eq!(cfg.validate(), cfg.validate_reference(), "cfg={cfg:?}");
+        }
     }
 }
 

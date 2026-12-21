@@ -541,10 +541,104 @@ pub const DRIVER_REFUSAL_EXIT: u64 = 1;
 /// or [`STAGE2_HOST_PACKAGES`]. The list is empty.
 pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 
+const QUARRY_PROBES: &str = "the vesper-quarry probe suite in crates/vesper-quarry";
+const CHORUS_PROBES: &str = "the durable and replica probes in crates/vesper-chorus";
+const PRISM_PORTS: &str =
+    "the Prism differential ports in vesper-port-harness/tests/support/ports.rs";
+const H3_BUILDS: &str = "the H3 package builds in crates/vesper-prism-h3";
+const WARP_TLS: &str = "the transport dependencies in crates/vesper-warp-tls";
+const XDP_HOST: &str = "the XDP host packages in .aspect/host-packages.axl";
+
 /// Directories under `packages/` that are in none of [`COMPILER_PACKAGES`],
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    ("vesper-chorus-durable", CHORUS_PROBES),
+    ("vesper-chorus-durable-probe", CHORUS_PROBES),
+    ("vesper-chorus-replica-probe", CHORUS_PROBES),
+    (
+        "vesper-cli-platform",
+        "@vesper/cli builds the platform bindings",
+    ),
+    (
+        "vesper-grammar-check",
+        "the grammar parity check in .aspect/frontend-parity.axl",
+    ),
+    (
+        "vesper-loom-tuf",
+        "tests/executable/loom-tuf and loom-tuf-exports",
+    ),
+    ("vesper-prism-bytes", H3_BUILDS),
+    ("vesper-prism-connection", PRISM_PORTS),
+    ("vesper-prism-decoder", PRISM_PORTS),
+    ("vesper-prism-h3", H3_BUILDS),
+    ("vesper-prism-h3-endpoint", H3_BUILDS),
+    (
+        "vesper-prism-h3-interop",
+        "crates/vesper-prism-h3/interop/build.rs",
+    ),
+    ("vesper-prism-h3-linux", H3_BUILDS),
+    ("vesper-prism-h3-warp", H3_BUILDS),
+    (
+        "vesper-prism-hpack",
+        "the Beacon gRPC package imports the HPACK codec",
+    ),
+    (
+        "vesper-prism-http2",
+        "@vesper/backend-checks-input and @vesper-codegen/core",
+    ),
+    ("vesper-prism-response", PRISM_PORTS),
+    ("vesper-prism-response-wire", PRISM_PORTS),
+    ("vesper-prism-router", PRISM_PORTS),
+    ("vesper-prism-target", PRISM_PORTS),
+    ("vesper-prism-warp-live", H3_BUILDS),
+    ("vesper-prism-warp-peer", H3_BUILDS),
+    ("vesper-quarry-catalog", QUARRY_PROBES),
+    ("vesper-quarry-catalog-probe", QUARRY_PROBES),
+    ("vesper-quarry-device", QUARRY_PROBES),
+    ("vesper-quarry-device-probe", QUARRY_PROBES),
+    ("vesper-quarry-durable", QUARRY_PROBES),
+    ("vesper-quarry-durable-probe", QUARRY_PROBES),
+    ("vesper-quarry-error", QUARRY_PROBES),
+    ("vesper-quarry-pool", QUARRY_PROBES),
+    ("vesper-quarry-pool-probe", QUARRY_PROBES),
+    ("vesper-quarry-sim-probe", QUARRY_PROBES),
+    ("vesper-quarry-store", QUARRY_PROBES),
+    ("vesper-quarry-store-log", QUARRY_PROBES),
+    ("vesper-quarry-store-log-probe", QUARRY_PROBES),
+    ("vesper-quarry-store-probe", QUARRY_PROBES),
+    ("vesper-quarry-tree", QUARRY_PROBES),
+    ("vesper-quarry-tree-probe", QUARRY_PROBES),
+    ("vesper-quarry-txn", QUARRY_PROBES),
+    ("vesper-quarry-txn-probe", QUARRY_PROBES),
+    ("vesper-quarry-wal", QUARRY_PROBES),
+    ("vesper-quarry-wal-probe", QUARRY_PROBES),
+    (
+        "vesper-sim-session",
+        "@vesper/anvil in the cli_test_engine gate",
+    ),
+    (
+        "vesper-tempest-coordinator",
+        "the coordinator package in crates/vesper-tempest",
+    ),
+    ("vesper-vault", "the TLS builds in crates/vesper-warp-tls"),
+    ("vesper-warp", "the vesper-warp differential port"),
+    ("vesper-warp-bbr", WARP_TLS),
+    ("vesper-warp-cache", WARP_TLS),
+    ("vesper-warp-crypto", WARP_TLS),
+    ("vesper-warp-retry", WARP_TLS),
+    ("vesper-warp-streams", "tests/goldens/warp-streams"),
+    ("vesper-warp-tls", WARP_TLS),
+    ("vesper-warp-udp", WARP_TLS),
+    ("vesper-warp-umem", "the vesper-warp-umem port tests"),
+    ("vesper-warp-umem-xdp", XDP_HOST),
+    ("vesper-warp-umem-xdp-live", XDP_HOST),
+    (
+        "vesper-warp-xdp",
+        "the XDP dependency of the Prism H3 probes",
+    ),
+    ("vesper-warp-xdp-codec", WARP_TLS),
+    ("vesper-warp-xdp-redirect", XDP_HOST),
     (
         "vesper-chroma-wasm",
         "the Chroma wasm guest (`vesper-chroma.wasm`): Tier 0 token highlighting as a core module with exported functions, built by Stage 2's library mode and replayed against the Rust reference's wire records by tests/wasm-probes/chroma-guest",

@@ -1,12 +1,27 @@
 // Batch images deliberately have no fuel probes. Qualify only the
 // reachable Place IR before handing it to SH7. Coverage may include
 // loops and recursion because it charges for every block entry.
-use @vesper/check-lower-input::{lowered_run_source};
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{Ast, FnNode, expr_at, list_len, none};
+use @vesper/check-collect::{Collected, SRC_MODULE, entry_at};
+use @vesper/check-data::names::Names;
+use @vesper/check-lower-input::lowered_run_source;
+use @vesper/lint-engine::idioms::push_children;
 use @vesper/place-ir::{FnRow, Program};
 use @vesper/place-ir::codes::{Op, Tag};
 
 // BatchLimits::default, including the synthesized zero-argument entry.
 const MAX_FUNCTIONS: u64 = 256;
+const MAX_ADTS: u64 = 256;
+const MAX_EFFECTS: u64 = 128;
+const MAX_PARAMS: u64 = 64;
+const MAX_GENERICS: u64 = 32;
+const MAX_AST_DEPTH: u64 = 64;
+const MAX_AST_NODES: u64 = 20000;
+const WRAPPER_BLOCK_CALL_AND_NAME: u64 = 3;
+const AST_ERROR: Str = "native batch AST limit";
+const WORLD_ERROR: Str = "native batch world limit";
+const SIGNATURE_ERROR: Str = "native batch signature limit";
 const MAX_INSTRUCTIONS: u64 = 50000;
 const MAX_BLOCKS: u64 = 4096;
 const MAX_DEPTH: u64 = 32;
@@ -117,6 +132,8 @@ pub struct BatchGraph {
     calls: ChunkSeq[u64],
     starts: ChunkSeq[u64],
     own: ChunkSeq[u64],
+    pending: ChunkSeq[u32],
+    depths: ChunkSeq[u64],
 }
 
 pub fn batch_graph() -> BatchGraph {
@@ -125,10 +142,12 @@ pub fn batch_graph() -> BatchGraph {
         calls: ChunkSeq::new[u64](),
         starts: ChunkSeq::new[u64](),
         own: ChunkSeq::new[u64](),
+        pending: ChunkSeq::new[u32](),
+        depths: ChunkSeq::new[u64](),
     }
 }
 
-fn validate(inout graph: BatchGraph, in p: Program, entry: u32) -> Str {
+fn validate(inout graph.{calls, own, queue, starts}: BatchGraph, in p: Program, entry: u32) -> Str {
     let root = function_index(in p, entry);
     if root == p.fn_count() {
         return LOWER_ERROR;
@@ -208,7 +227,88 @@ fn validate(inout graph: BatchGraph, in p: Program, entry: u32) -> Str {
     budget(in graph.calls.as_slice(), in graph.starts.as_slice(), in graph.own.as_slice())
 }
 
-pub fn batch_error(inout graph: BatchGraph, in source: Str, in name: Str) -> Str {
+// Visit the source body, including the outer block, without recursion.
+// Statement values and call arguments are children just as in the evaluator.
+fn within_budget(
+    in ast: Ast,
+    body: u32,
+    inout nodes: u64,
+    inout graph.{depths, pending}: BatchGraph,
+) -> bool {
+    graph.pending.clear();
+    graph.depths.clear();
+    graph.pending.push(body);
+    graph.depths.push(1);
+    while let Option::Some(id) = graph.pending.pop() {
+        let depth = graph.depths.pop().unwrap_or(0);
+        if id == none() {
+            continue;
+        }
+        if depth > MAX_AST_DEPTH || nodes >= MAX_AST_NODES {
+            return false;
+        }
+        nodes = nodes +% 1;
+        push_children(in ast, expr_at(in ast, id), inout graph.pending);
+        while graph.depths.len() < graph.pending.len() {
+            graph.depths.push(depth +% 1);
+        }
+    }
+    true
+}
+
+// The IR walk records each reachable definition once. Count only those
+// source bodies, even if the module also defines unrelated campaigns.
+fn source_error(
+    in world: Collected,
+    in names: Names,
+    in p: Program,
+    inout graph.{depths, pending, queue}: BatchGraph,
+) -> Str {
+    let mut nodes = WRAPPER_BLOCK_CALL_AND_NAME;
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..graph.queue.len() {
+        let f = p.function(graph.queue.try_get(i).unwrap_or(0));
+        bytes.clear();
+        names.write(f.name, inout bytes);
+        let name = match String::from_utf8(in bytes.as_slice()) {
+            Option::Some(s) => s,
+            Option::None => return LOWER_ERROR,
+        };
+        let key = match world.c.functions.keys.lookup(in name.as_str()) {
+            Option::Some(k) => k,
+            Option::None => continue,
+        };
+        let entry = entry_at(in world.c.functions, key.id());
+        if entry.src != SRC_MODULE {
+            continue;
+        }
+        let func = match world.s.module.fns.get(idx_from_raw[FnNode](entry.node)) {
+            Option::Some(found) => found,
+            Option::None => return LOWER_ERROR,
+        };
+        let params = list_len(in world.s.module, func.params);
+        if params > MAX_PARAMS || list_len(in world.s.module, func.generics) > MAX_GENERICS {
+            return SIGNATURE_ERROR;
+        }
+        if i == 0 {
+            nodes = nodes +% params;
+        }
+        if !within_budget(in world.s.module, func.body, inout nodes, inout graph) {
+            return AST_ERROR;
+        }
+    }
+    ""
+}
+
+pub fn batch_error(
+    inout graph: BatchGraph,
+    in world: Collected,
+    in source: Str,
+    in name: Str,
+) -> Str {
+    if world.c.adts.entries.len() > MAX_ADTS || world.c.effects.entries.len() > MAX_EFFECTS {
+        return WORLD_ERROR;
+    }
     let mut code = 0u64;
     let mut atomic = false;
     let lowered = match lowered_run_source(in source, inout atomic, inout code) {
@@ -216,5 +316,9 @@ pub fn batch_error(inout graph: BatchGraph, in source: Str, in name: Str) -> Str
         Option::None => return LOWER_ERROR,
     };
     let entry = lowered.ctx.names.lookup(in name.as_bytes());
-    validate(inout graph, in lowered.program, entry)
+    let reason = validate(inout graph, in lowered.program, entry);
+    if !reason.is_empty() {
+        return reason;
+    }
+    source_error(in world, in lowered.ctx.names, in lowered.program, inout graph)
 }

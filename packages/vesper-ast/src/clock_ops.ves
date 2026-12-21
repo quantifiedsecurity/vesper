@@ -63,12 +63,16 @@ const MAKE: Str = "$clock_delay";
 const OPEN: Str = "$clock_force_tick";
 const DRIVE: Str = "$clock_guarded_fix";
 const DRIVE_SINK: Str = "$clock_guarded_fix_sink";
+const TAKE_TEMPLATE: Str = "take_step";
+const TAKE: Str = "$clock_take_step";
 const DRIVER_PARAMETERS: u64 = 3;
 const STEP: u64 = 2;
 const WRAP_ADD: Str = "wrapping_add";
 const WRAP_MUL: Str = "wrapping_mul";
 const WRAP_SUB: Str = "wrapping_sub";
-const OPERATIONS: Str = "fn delay[k: clock, T: mod affine](sink value: T) -> Later[k, T] { Payload { inner: value } }\nfn force_tick[k: clock, T: mod affine](sink previous: Later[k, T]) -> T { previous.inner }\nfn guarded_fix[k: clock, T: mod copy](seed: T, ticks: u64, step: copy fn(Later[k, T]) -> T) -> T {\n    let mut state_value = seed;\n    for i in 0..ticks {\n        let previous: Later[k, T] = Payload { inner: state_value };\n        state_value = step(previous);\n    }\n    state_value\n}\nfn guarded_fix_sink[k: clock, T: mod affine](sink seed: T, ticks: u64, step: copy fn(sink Later[k, T]) -> T) -> T {\n    let mut state_value = seed;\n    for i in 0..ticks {\n        let previous: Later[k, T] = Payload { inner: state_value };\n        state_value = step(sink previous);\n    }\n    state_value\n}";
+// The affine driver moves and restores the whole binding in one assignment.
+// Wrap the payload inside the step so no moved state reaches the back edge.
+const OPERATIONS: Str = "fn delay[k: clock, T: mod affine](sink value: T) -> Later[k, T] { Payload { inner: value } }\nfn force_tick[k: clock, T: mod affine](sink previous: Later[k, T]) -> T { previous.inner }\nfn guarded_fix[k: clock, T: mod copy](seed: T, ticks: u64, step: copy fn(Later[k, T]) -> T) -> T {\n    let mut state_value = seed;\n    for i in 0..ticks {\n        let previous: Later[k, T] = Payload { inner: state_value };\n        state_value = step(previous);\n    }\n    state_value\n}\nfn take_step[k: clock, T: mod affine](sink current: T, step: copy fn(sink Later[k, T]) -> T) -> T {\n    let previous: Later[k, T] = Payload { inner: current };\n    step(sink previous)\n}\nfn guarded_fix_sink[k: clock, T: mod affine](sink seed: T, ticks: u64, step: copy fn(sink Later[k, T]) -> T) -> T {\n    let mut state_value = seed;\n    for i in 0..ticks {\n        state_value = take_step(sink state_value, step);\n    }\n    state_value\n}";
 
 fn internal(in a: Ast, name: u32) -> Str {
     if spells(in a, name, in DELAY) {
@@ -85,6 +89,8 @@ fn internal(in a: Ast, name: u32) -> Str {
 fn template_internal(in a: Ast, name: u32) -> Str {
     if spells(in a, name, in FIX_SINK_TEMPLATE) {
         DRIVE_SINK
+    } else if spells(in a, name, in TAKE_TEMPLATE) {
+        TAKE
     } else {
         internal(in a, name)
     }
@@ -618,6 +624,9 @@ fn step_driver_sinks(in a: Ast, f: FnNode, call: ExprNode, clock: u32) -> Option
 
 fn install(inout a: Ast, base: u32) {
     let templates = lower_source(in OPERATIONS);
+    if a.names.lookup(in DRIVE_SINK).is_some() {
+        let _ = a.names.intern(in TAKE);
+    }
     let later = a.names.intern(in LATER_TYPE_NAME).id();
     let field = a.names.intern(in PAYLOAD).id();
     let expressions = a.exprs.len();
@@ -651,6 +660,8 @@ fn install(inout a: Ast, base: u32) {
             }
         } else if e.kind == EX_FIELD {
             e.b = field;
+        } else if e.kind == EX_NAME && spells(in a, e.a, in TAKE_TEMPLATE) {
+            e.a = a.names.intern(in TAKE).id();
         }
         a.exprs.set(idx_from_raw[ExprNode](n32(i)), e);
     }

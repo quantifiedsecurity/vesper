@@ -303,6 +303,7 @@ fn vacancy<K, V>(groups: &[Group<K, V>], hash: u64) -> Slot {
     unreachable!("live threshold leaves a vacant lane")
 }
 
+#[cfg(test)]
 fn groups_for(entries: usize, max_groups: usize) -> Result<usize, FlatError> {
     let plan = crate::port_binding::flat_groups_for(entries as u64, max_groups as u64);
     if !plan.ok {
@@ -465,11 +466,28 @@ impl<R: ChunkBacking> Region<R> {
             });
         }
         validate_layout::<K, V>()?;
-        let count = groups_for(entries, config.max_groups)?;
-        count
-            .checked_mul(size_of::<Group<K, V>>())
-            .filter(|&bytes| bytes <= isize::MAX as usize)
-            .ok_or(AllocError::SizeOverflow)?;
+        // Mirrors `vesper/src/arena.ves` (`export-abi/2` does not emit `pub const`).
+        const FLAT_RESERVE_OK: u32 = 0;
+        const FLAT_RESERVE_OVERFLOW: u32 = 1;
+        let plan = crate::port_binding::flat_plan_reserve(
+            0,
+            entries as u64,
+            0,
+            config.max_groups as u64,
+            size_of::<Group<K, V>>() as u64,
+            isize::MAX as u64,
+        );
+        match plan.status {
+            FLAT_RESERVE_OK => {}
+            FLAT_RESERVE_OVERFLOW => return Err(AllocError::SizeOverflow.into()),
+            _ => {
+                return Err(FlatError::CapacityLimit {
+                    requested: entries,
+                    max: plan.max_entries as usize,
+                });
+            }
+        }
+        let count = plan.count as usize;
         let mut groups = self.vec_with_capacity(count)?;
         initialize(self, &mut groups, count);
         self.vec_as_mut_slice(&groups)

@@ -343,7 +343,9 @@ impl<B: ChunkBacking> Region<B> {
             .book
             .pop(u64::from(v.slot), v.serial)
             .map_err(handle_error)?;
-        if addr == u64::MAX {
+        // Sentinel returned by `Book::pop` when the vector is empty.
+        const EMPTY_POP_SENTINEL: u64 = u64::MAX;
+        if addr == EMPTY_POP_SENTINEL {
             return Ok(None);
         }
         // SAFETY: the element at `addr` was initialized and is no longer

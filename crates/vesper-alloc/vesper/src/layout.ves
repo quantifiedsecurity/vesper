@@ -239,6 +239,9 @@ pub fn arena_key_slot_index(
     if key_id != expected_id {
         return ArenaSlotCheck { status: ARENA_SLOT_FOREIGN, index: 0 };
     }
+    if key_slot > ARENA_MAX_SLOTS {
+        return ArenaSlotCheck { status: ARENA_SLOT_STALE, index: 0 };
+    }
     match checked_add_u64(key_slot, 1) {
         Option::Some(index) if index < entries_len => ArenaSlotCheck {
             status: ARENA_SLOT_OK,
@@ -306,4 +309,88 @@ pub fn tiled_tile_len(len: u64, tile_index: u64, tile_count: u64, width: u64) ->
         },
         Option::None => Option::None,
     }
+}
+
+/// Tile and lane indices for a row in a `Tiled` sequence.
+pub copy struct TiledRowSlot {
+    tile: u64,
+    lane: u64,
+}
+
+/// Plan for `Tiled::pop` including whether the trailing tile should be popped.
+pub copy struct TiledPopPlan {
+    ok: bool,
+    last: u64,
+    tile: u64,
+    lane: u64,
+    pop_tile: bool,
+}
+
+/// Maps row `index` within `len` to its `(tile, lane)` pair for a valid `width`.
+pub fn tiled_row_slot(index: u64, len: u64, width: u64) -> Option[TiledRowSlot] {
+    if index >= len || !tiled_width_valid(width) {
+        return Option::None;
+    }
+    let tile = match width {
+        TILE_WIDTH_8 => index / TILE_WIDTH_8,
+        TILE_WIDTH_16 => index / TILE_WIDTH_16,
+        TILE_WIDTH_32 => index / TILE_WIDTH_32,
+        _ => index / TILE_WIDTH_64,
+    };
+    let lane = match width {
+        TILE_WIDTH_8 => index % TILE_WIDTH_8,
+        TILE_WIDTH_16 => index % TILE_WIDTH_16,
+        TILE_WIDTH_32 => index % TILE_WIDTH_32,
+        _ => index % TILE_WIDTH_64,
+    };
+    Option::Some(TiledRowSlot { tile, lane })
+}
+
+/// Plans `Tiled::pop` for a sequence of `len` rows and valid `width`.
+pub fn tiled_pop_plan(len: u64, width: u64) -> TiledPopPlan {
+    if len == 0 || !tiled_width_valid(width) {
+        return TiledPopPlan { ok: false, last: 0, tile: 0, lane: 0, pop_tile: false };
+    }
+    let last = len -% 1;
+    let tile = match width {
+        TILE_WIDTH_8 => last / TILE_WIDTH_8,
+        TILE_WIDTH_16 => last / TILE_WIDTH_16,
+        TILE_WIDTH_32 => last / TILE_WIDTH_32,
+        _ => last / TILE_WIDTH_64,
+    };
+    let lane = match width {
+        TILE_WIDTH_8 => last % TILE_WIDTH_8,
+        TILE_WIDTH_16 => last % TILE_WIDTH_16,
+        TILE_WIDTH_32 => last % TILE_WIDTH_32,
+        _ => last % TILE_WIDTH_64,
+    };
+    TiledPopPlan { ok: true, last, tile, lane, pop_tile: lane == 0 }
+}
+
+/// Computes `min(saturating_mul(tiles_cap, width), cold_cap)` for `Tiled::capacity`.
+pub fn tiled_seq_capacity(tiles_cap: u64, cold_cap: u64, width: u64) -> u64 {
+    let hot_cap = match checked_mul_u64(tiles_cap, width) {
+        Option::Some(v) => v,
+        Option::None => U64_MAX,
+    };
+    if hot_cap < cold_cap {
+        hot_cap
+    } else {
+        cold_cap
+    }
+}
+
+const UTF8_CONT_MASK: u8 = 192; // 0xC0
+const UTF8_CONT_TAG: u8 = 128; // 0x80
+
+/// True when `index` lies on a UTF-8 character boundary in a byte slice of
+/// length `len`, given `byte_at_index` (ignored when `index == 0 || index >= len`).
+pub fn utf8_is_char_boundary(len: u64, index: u64, byte_at_index: u8) -> bool {
+    if index == 0 || index == len {
+        return true;
+    }
+    if index > len {
+        return false;
+    }
+    (byte_at_index & UTF8_CONT_MASK) != UTF8_CONT_TAG
 }

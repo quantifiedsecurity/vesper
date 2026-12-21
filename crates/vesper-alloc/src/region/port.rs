@@ -57,15 +57,29 @@ fn cfg_of(c: &RegionConfig) -> Cfg {
     }
 }
 
+// Mirrors `vesper/src/records.ves` (`enum ConfigError`); `export-abi/2` does not emit `pub const`.
+const CONFIG_ERR_ZERO_INITIAL_CHUNK: u64 = 0;
+const CONFIG_ERR_INITIAL_EXCEEDS_MAX_CHUNK: u64 = 1;
+const CONFIG_ERR_INITIAL_EXCEEDS_RESERVATION: u64 = 2;
+const CONFIG_ERR_MAX_ALIGN_NOT_POW2: u64 = 3;
+const CONFIG_ERR_CHUNK_LAYOUT: u64 = 4;
+
 fn config_error(code: u64) -> ConfigError {
     match code {
-        0 => ConfigError::ZeroInitialChunk,
-        1 => ConfigError::InitialExceedsMaxChunk,
-        2 => ConfigError::InitialExceedsReservation,
-        3 => ConfigError::MaxAlignNotPowerOfTwo,
-        4 => ConfigError::ChunkLayout,
+        CONFIG_ERR_ZERO_INITIAL_CHUNK => ConfigError::ZeroInitialChunk,
+        CONFIG_ERR_INITIAL_EXCEEDS_MAX_CHUNK => ConfigError::InitialExceedsMaxChunk,
+        CONFIG_ERR_INITIAL_EXCEEDS_RESERVATION => ConfigError::InitialExceedsReservation,
+        CONFIG_ERR_MAX_ALIGN_NOT_POW2 => ConfigError::MaxAlignNotPowerOfTwo,
+        CONFIG_ERR_CHUNK_LAYOUT => ConfigError::ChunkLayout,
         _ => ConfigError::AllocationLimitTooLarge,
     }
+}
+
+pub(super) fn validate_config(c: &RegionConfig) -> Result<(), ConfigError> {
+    if let Some(Fault::Config(code)) = crate::port_binding::config_check(cfg_of(c)) {
+        return Err(config_error(code));
+    }
+    Ok(())
 }
 
 /// The crate error a book fault stands for.

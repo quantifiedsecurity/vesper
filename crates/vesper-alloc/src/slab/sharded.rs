@@ -389,10 +389,6 @@ impl LocalShard {
         Ok(())
     }
 
-    fn reserved(&self) -> usize {
-        self.slabs.len() * SLAB_BYTES
-    }
-
     /// Returns every slab to the global allocator. Only called when no block
     /// of this shard is live (no owner can reach the memory).
     fn deallocate_all(&mut self) {
@@ -677,13 +673,30 @@ impl ShardedSlab {
 }
 
 fn accumulate(stats: &mut ShardedSlabStats, local: &LocalShard, queued: usize) {
-    stats.slabs += local.slabs.len();
-    stats.reserved_bytes += local.reserved();
-    stats.live_blocks += local.live;
-    stats.local_frees += local.local_frees;
-    stats.remote_frees += local.remote_frees;
-    stats.remote_batches += local.remote_batches;
-    stats.queued_remote_frees += queued;
+    let acc = crate::port_binding::sharded_stats_accumulate(
+        crate::port_binding::ShardedStats {
+            slabs: stats.slabs as u64,
+            reserved_bytes: stats.reserved_bytes as u64,
+            live_blocks: stats.live_blocks as u64,
+            local_frees: stats.local_frees,
+            remote_frees: stats.remote_frees,
+            remote_batches: stats.remote_batches,
+            queued_remote_frees: stats.queued_remote_frees as u64,
+        },
+        local.slabs.len() as u64,
+        local.live as u64,
+        local.local_frees,
+        local.remote_frees,
+        local.remote_batches,
+        queued as u64,
+    );
+    stats.slabs = acc.slabs as usize;
+    stats.reserved_bytes = acc.reserved_bytes as usize;
+    stats.live_blocks = acc.live_blocks as usize;
+    stats.local_frees = acc.local_frees;
+    stats.remote_frees = acc.remote_frees;
+    stats.remote_batches = acc.remote_batches;
+    stats.queued_remote_frees = acc.queued_remote_frees as usize;
 }
 
 fn drain_queue(shared: &Shared, shard: &ShardShared, local: &mut LocalShard) -> usize {
@@ -763,10 +776,11 @@ impl Shard {
         let mem = &mut local.slabs[slab as usize];
         mem.slots[slot as usize] = generation;
         let stride = SLAB_SIZE_CLASSES[class];
-        let loc = crate::port_binding::slab_slot_offset(slot as u64, stride as u64, size as u64);
+        debug_assert!(size <= stride);
+        let loc = crate::port_binding::slab_slot_offset(slot as u64, stride as u64, stride as u64);
         debug_assert!(loc.ok);
         let offset = loc.offset as usize;
-        // SAFETY: slots partition the slab; `offset + size <= SLAB_BYTES`.
+        // SAFETY: slots partition the slab; `offset + size <= offset + stride <= SLAB_BYTES`.
         let ptr = unsafe { NonNull::new_unchecked(mem.ptr.as_ptr().add(offset)) };
         // SAFETY: the slot is exclusively owned by the new block.
         unsafe { ptr.as_ptr().write_bytes(0, size) };
@@ -789,7 +803,25 @@ impl Shard {
     /// a block of another shard joins that shard's outgoing batch, which is
     /// appended to its remote queue once it holds `remote_batch` frees.
     pub fn free(&mut self, block: ShardBlock) -> Result<(), SlabOwnerError<ShardBlock>> {
-        if block.heap != self.shared.id {
+        // Mirrors `vesper/src/slab.ves` (`export-abi/2` does not emit `pub const`).
+        const SHARDED_FREE_FOREIGN_HEAP: u32 = 1;
+        const SHARDED_FREE_LOCAL: u32 = 2;
+        const SHARDED_FREE_REMOTE_FLUSH: u32 = 4;
+        let target = block.shard as usize;
+        let batch = self.shared.config.remote_batch;
+        let route = crate::port_binding::sharded_free_route(
+            self.shared.id.0,
+            block.heap.0,
+            self.index as u64,
+            target as u64,
+            if target < self.outgoing.len() {
+                self.outgoing[target].len().saturating_add(1) as u64
+            } else {
+                0
+            },
+            batch as u64,
+        );
+        if route == SHARDED_FREE_FOREIGN_HEAP {
             let error = SlabError::ForeignHeap {
                 expected: self.shared.id.0,
                 found: block.heap.0,
@@ -799,8 +831,7 @@ impl Shard {
                 error,
             });
         }
-        let target = block.shard as usize;
-        if target == self.index {
+        if route == SHARDED_FREE_LOCAL {
             let local = self.local();
             if let Err(error) = local.release(block.slab, block.slot, block.generation) {
                 return Err(SlabOwnerError {
@@ -812,10 +843,9 @@ impl Shard {
             block.disarm();
             return Ok(());
         }
-        let batch = self.shared.config.remote_batch;
         let out = &mut self.outgoing[target];
         out.push(block.disarm());
-        if out.len() >= batch {
+        if route == SHARDED_FREE_REMOTE_FLUSH {
             self.shared
                 .push_remote(target, self.index, &mut self.spares, out);
         }

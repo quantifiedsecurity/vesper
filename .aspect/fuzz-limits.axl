@@ -1,0 +1,65 @@
+"""Check native fuzz-serve batch limits on both sides of each cutoff."""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/process.axl", "root_path", "scratch_dir")
+
+_REQUEST = '{"op":"native","name":"root","tail":"-> u64","args":[{"carrier":"u64","value":1}]}\n'
+_COST = "expanded-work/call-depth"
+_TIMEOUT_SECONDS = 60
+_STDOUT_BYTES = 1048576
+_STDERR_BYTES = 65536
+_REPLY_LINES = 2
+
+def _source(kind, size):
+    definitions = []
+    expr = "x"
+    for i in range(size):
+        if kind == "AST":
+            expr += " +% 1"
+        elif kind == "world":
+            definitions.append("copy struct T%d { x: u64 }" % i)
+        else:
+            body = "x" if kind == "functions" else expr
+            definitions.append("fn f%d(x: u64) -> u64 { %s }" % (i, body))
+            call = "f%d(x)" % i
+            if kind == "functions":
+                expr += "; " + call
+            elif kind == "branch":
+                expr = "wrapping_add(%s, %s)" % (call, call)
+            else:
+                expr = call
+    definitions.append("fn root(x: u64) -> u64 { %s }" % expr)
+    return "\n".join(definitions) + "\n"
+
+def _test(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    binary = root_path(root, ctx.args.compiler)
+    work = scratch_dir(ctx, "fuzz-limits-")
+    path = work + "/batch.ves"
+    argv = ["tool-facts", "fuzz-serve", "--source", path, "--fuel", "1000"]
+    for kind, maximum, value, reason in [
+        ("calls", 30, 1, _COST),
+        ("branch", 13, 8192, _COST),
+        ("functions", 254, 1, "reachable function"),
+        ("AST", 62, 63, "AST"),
+        ("world", 252, 1, "world"),
+    ]:
+        for size, expected in [
+            (maximum, '{"ok":"%d","machine":%d}' % (value, value)),
+            (maximum + 1, '{"compile_error":"native batch %s limit"}' % reason),
+        ]:
+            label = "%s size %d" % (kind, size)
+            ctx.std.fs.write(path, _source(kind, size))
+            result = bounded_run(ctx, root, work, binary, argv, timeout = _TIMEOUT_SECONDS, stdout_limit = _STDOUT_BYTES, stderr_limit = _STDERR_BYTES, label = label, input = _REQUEST)
+            lines = utf8(result.stdout).strip().split("\n")
+            if result.code or result.stderr or len(lines) != _REPLY_LINES or lines[1] != expected:
+                fail("%s expected %s, got %s (exit %d) %s" % (label, expected, lines[-1], result.code, utf8(result.stderr)))
+    return 0
+
+test_fuzz_limits = task(
+    kind = "test-fuzz-limits",
+    group = ["acceptance"],
+    summary = "Check native fuzz-serve acceptance and refusal at batch limits",
+    implementation = _test,
+    args = {"compiler": args.string(description = "Path to the native compiler")},
+)

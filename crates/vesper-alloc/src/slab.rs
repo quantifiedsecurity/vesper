@@ -305,7 +305,7 @@ fn validate_reference<B: ChunkBacking>(
         .get(key.slab as usize)
         .and_then(|slab| slab.slots.get(key.slot as usize))
         .ok_or(SlabError::Stale)?;
-    if !slot.live || slot.generation != key.generation {
+    if !slot.live || slot.generation != key.generation || key.generation == 0 {
         return Err(SlabError::Stale);
     }
     Ok(())
@@ -468,8 +468,14 @@ impl<B: ChunkBacking> ShardSlab<B> {
                     max_slabs: self.inner.config.max_slabs,
                 });
             }
-            let bytes = state.classes[class].bytes;
-            let count = SLAB_BYTES / bytes;
+            let plan = crate::port_binding::sharded_provision_plan(
+                class as u64,
+                state.classes[class].slabs as u64,
+            );
+            if !plan.ok {
+                return Err(SlabError::SizeOverflow);
+            }
+            let count = plan.count as usize;
             let mut slots = Vec::new();
             slots
                 .try_reserve_exact(count)
@@ -487,7 +493,11 @@ impl<B: ChunkBacking> ShardSlab<B> {
                 .try_reserve(1)
                 .map_err(|_| SlabError::OutOfMemory)?;
             let class_info = &mut state.classes[class];
-            let needed = class_info.slabs + 1 - class_info.available.len();
+            let needed = crate::port_binding::slab_available_reserve(
+                class_info.slabs as u64,
+                class_info.available.len() as u64,
+            )
+            .ok_or(SlabError::SizeOverflow)? as usize;
             class_info
                 .available
                 .try_reserve(needed)
@@ -521,8 +531,9 @@ impl<B: ChunkBacking> ShardSlab<B> {
         let slab = &mut state.slabs[slab_index];
         let slot_index = slab.free.ok_or(SlabError::Stale)?;
         let stride = SLAB_SIZE_CLASSES[class];
+        debug_assert!(size <= stride);
         let slot_loc =
-            crate::port_binding::slab_slot_offset(slot_index as u64, stride as u64, size as u64);
+            crate::port_binding::slab_slot_offset(slot_index as u64, stride as u64, stride as u64);
         if !slot_loc.ok {
             return Err(SlabError::SizeOverflow);
         }
@@ -624,8 +635,14 @@ impl<B: ChunkBacking> ShardSlab<B> {
                 let key = block.key();
                 validate(self.id(), &state, key)?;
                 let old = state.slabs[key.slab as usize].slots[key.slot as usize].requested;
+                state.stats.requested_bytes = crate::port_binding::slab_resize_requested_bytes(
+                    state.stats.requested_bytes as u64,
+                    old as u64,
+                    size as u64,
+                )
+                .ok_or(SlabError::SizeOverflow)?
+                    as usize;
                 state.slabs[key.slab as usize].slots[key.slot as usize].requested = size;
-                state.stats.requested_bytes = state.stats.requested_bytes - old + size;
                 Ok(())
             })();
             if let Err(error) = result {
@@ -938,21 +955,125 @@ mod tests {
             }
         }
 
-        // slab_alloc_stats & slab_release_stats
-        let a = crate::port_binding::slab_alloc_stats(5, 2, 32, 64, 24, 32);
+        // slab_alloc_stats & slab_release_stats (wrapping semantics documented in slab.ves)
+        for &(succ, live, req, occ, sz, stride) in &[
+            (0u64, 0, 0, 0, 0, 8),
+            (5, 2, 32, 64, 24, 32),
+            (u64::MAX, u64::MAX, u64::MAX, u64::MAX, 1, 8),
+            (u64::MAX, 0, u64::MAX - 10, 100, 20, 64),
+        ] {
+            let a = crate::port_binding::slab_alloc_stats(succ, live, req, occ, sz, stride);
+            assert_eq!(
+                (
+                    a.successful_allocations,
+                    a.live_blocks,
+                    a.requested_bytes,
+                    a.occupied_bytes
+                ),
+                (
+                    succ.wrapping_add(1),
+                    live.wrapping_add(1),
+                    req.wrapping_add(sz),
+                    occ.wrapping_add(stride),
+                ),
+                "alloc succ={succ} live={live} req={req} occ={occ} sz={sz} stride={stride}"
+            );
+        }
+        for &(live, req, occ, old_req, class_bytes) in &[
+            (0u64, 0, 0, 0, 0),
+            (3, 56, 96, 24, 32),
+            (0, 0, 0, 1, 8),
+            (u64::MAX, u64::MAX, u64::MAX, 24, 32),
+        ] {
+            let r = crate::port_binding::slab_release_stats(live, req, occ, old_req, class_bytes);
+            assert_eq!(
+                (r.live_blocks, r.requested_bytes, r.occupied_bytes),
+                (
+                    live.wrapping_sub(1),
+                    req.wrapping_sub(old_req),
+                    occ.wrapping_sub(class_bytes),
+                ),
+                "release live={live} req={req} occ={occ} old={old_req} cls={class_bytes}"
+            );
+        }
+
+        // slab_available_reserve
+        for slabs in [0u64, 1, 4, u64::MAX - 1, u64::MAX] {
+            for avail in [0u64, 1, 2, 10, u64::MAX] {
+                let expected = slabs.checked_add(1).map(|t| t.saturating_sub(avail));
+                assert_eq!(
+                    crate::port_binding::slab_available_reserve(slabs, avail),
+                    expected,
+                    "slabs={slabs} avail={avail}"
+                );
+            }
+        }
+
+        // slab_resize_requested_bytes
+        for req in [0u64, 16, 100, u64::MAX - 10, u64::MAX] {
+            for old in [0u64, 16, 50, u64::MAX] {
+                for new_sz in [0u64, 8, 20, u64::MAX] {
+                    let expected = req.checked_sub(old).and_then(|b| b.checked_add(new_sz));
+                    assert_eq!(
+                        crate::port_binding::slab_resize_requested_bytes(req, old, new_sz),
+                        expected,
+                        "req={req} old={old} new={new_sz}"
+                    );
+                }
+            }
+        }
+
+        // sharded_free_route
+        const SHARDED_FREE_FOREIGN_HEAP: u32 = 1;
+        const SHARDED_FREE_LOCAL: u32 = 2;
+        const SHARDED_FREE_REMOTE_PUSH: u32 = 3;
+        const SHARDED_FREE_REMOTE_FLUSH: u32 = 4;
+        assert_eq!(
+            crate::port_binding::sharded_free_route(1, 2, 0, 0, 0, 4),
+            SHARDED_FREE_FOREIGN_HEAP
+        );
+        assert_eq!(
+            crate::port_binding::sharded_free_route(1, 1, 3, 3, 0, 4),
+            SHARDED_FREE_LOCAL
+        );
+        assert_eq!(
+            crate::port_binding::sharded_free_route(1, 1, 3, 2, 3, 4),
+            SHARDED_FREE_REMOTE_PUSH
+        );
+        assert_eq!(
+            crate::port_binding::sharded_free_route(1, 1, 3, 2, 4, 4),
+            SHARDED_FREE_REMOTE_FLUSH
+        );
+
+        // sharded_stats_accumulate
+        let acc = crate::port_binding::sharded_stats_accumulate(
+            crate::port_binding::ShardedStats {
+                slabs: 1,
+                reserved_bytes: SLAB_BYTES as u64,
+                live_blocks: 2,
+                local_frees: 3,
+                remote_frees: 4,
+                remote_batches: 5,
+                queued_remote_frees: 6,
+            },
+            2,
+            7,
+            8,
+            9,
+            10,
+            11,
+        );
         assert_eq!(
             (
-                a.successful_allocations,
-                a.live_blocks,
-                a.requested_bytes,
-                a.occupied_bytes
+                acc.slabs,
+                acc.reserved_bytes,
+                acc.live_blocks,
+                acc.local_frees,
+                acc.remote_frees,
+                acc.remote_batches,
+                acc.queued_remote_frees,
             ),
-            (6, 3, 56, 96)
-        );
-        let r = crate::port_binding::slab_release_stats(3, 56, 96, 24, 32);
-        assert_eq!(
-            (r.live_blocks, r.requested_bytes, r.occupied_bytes),
-            (2, 32, 64)
+            (3, 3 * SLAB_BYTES as u64, 9, 11, 13, 15, 17)
         );
 
         // slab_resize_in_place_ok

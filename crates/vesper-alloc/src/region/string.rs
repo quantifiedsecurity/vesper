@@ -160,7 +160,12 @@ impl<B: ChunkBacking> Region<B> {
         if new_len >= text.len() {
             return Ok(());
         }
-        if !text.is_char_boundary(new_len) {
+        let bytes = text.as_bytes();
+        if !crate::port_binding::utf8_is_char_boundary(
+            bytes.len() as u64,
+            new_len as u64,
+            bytes[new_len],
+        ) {
             return Err(StringError::NotCharBoundary { index: new_len });
         }
         Ok(self.vec_truncate(&s.buf, new_len)?)
@@ -206,5 +211,29 @@ impl<B: ChunkBacking> Region<B> {
     /// Releases a frozen string; every copy becomes stale.
     pub fn str_release(&mut self, s: RegionStr) -> Result<(), HandleError> {
         self.slice_release(s.buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn vesper_utf8_is_char_boundary_exhaustive() {
+        for byte in 0u8..=u8::MAX {
+            let expected_mid = (byte as i8) >= -0x40;
+            for len in [2u64, 4] {
+                assert!(crate::port_binding::utf8_is_char_boundary(len, 0, byte));
+                assert!(crate::port_binding::utf8_is_char_boundary(len, len, byte));
+                assert!(!crate::port_binding::utf8_is_char_boundary(
+                    len,
+                    len + 1,
+                    byte
+                ));
+                assert_eq!(
+                    crate::port_binding::utf8_is_char_boundary(len, 1, byte),
+                    expected_mid,
+                    "byte={byte:#x} len={len}"
+                );
+            }
+        }
     }
 }

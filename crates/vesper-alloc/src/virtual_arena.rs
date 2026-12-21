@@ -629,9 +629,8 @@ impl VirtualArena {
         cap: usize,
     ) -> Result<VirtualVec<T>, VirtualArenaError> {
         Self::elem_layout::<T>()?;
-        let bytes = cap
-            .checked_mul(size_of::<T>())
-            .ok_or(VirtualArenaError::SizeOverflow)?;
+        let bytes = crate::port_binding::virtual_vec_alloc_bytes(cap as u64, size_of::<T>() as u64)
+            .ok_or(VirtualArenaError::SizeOverflow)? as usize;
         let h = self.alloc_bytes(bytes, align_of::<T>())?;
         Ok(VirtualVec {
             bytes: h,
@@ -1390,5 +1389,49 @@ mod tests {
         );
         let no_fit = crate::port_binding::virtual_chunk_take_hole(10, 10, 0, 16, 16);
         assert!(!no_fit.fits);
+
+        // virtual_vec_alloc_bytes
+        for cap in [0u64, 1, 16, u64::MAX / 2, u64::MAX] {
+            for elem_size in [0u64, 1, 8, 64, u64::MAX] {
+                assert_eq!(
+                    crate::port_binding::virtual_vec_alloc_bytes(cap, elem_size),
+                    cap.checked_mul(elem_size),
+                    "cap={cap} elem_size={elem_size}"
+                );
+            }
+        }
+
+        // Near-u64::MAX hardening guards in arena.ves
+        let wrap_tip =
+            crate::port_binding::virtual_arena_plan_extend(u64::MAX, 0, false, 0, 0, 0, 1, 100);
+        assert_eq!(wrap_tip.status, VA_EXTEND_NOT_TIP);
+
+        let wrap_end = crate::port_binding::virtual_arena_plan_extend(
+            0,
+            1,
+            false,
+            0,
+            u64::MAX - 4,
+            8,
+            1,
+            u64::MAX,
+        );
+        assert_eq!(wrap_end.status, VA_EXTEND_SIZE_OVERFLOW);
+
+        assert_eq!(
+            crate::port_binding::virtual_chunk_hole_action(
+                5,
+                u64::MAX - 2,
+                true,
+                u64::MAX - 4,
+                9,
+                true,
+                3
+            ),
+            HOLE_INSERT
+        );
+
+        let wrap_hole = crate::port_binding::virtual_chunk_take_hole(u64::MAX - 4, 16, 0, 4, 1);
+        assert!(!wrap_hole.fits);
     }
 }

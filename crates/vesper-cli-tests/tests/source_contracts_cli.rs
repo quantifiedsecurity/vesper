@@ -213,6 +213,39 @@ fn verified_aliases_retain_constraints_until_erasure() {
 }
 
 #[test]
+fn affine_clock_restores_state_before_the_next_tick() {
+    const DRIVER: &str = r#"
+affine struct Ticket { value: u64 }
+fn advance(sink ticket: Ticket) -> Ticket { Ticket { value: ticket.value +% 1 } }
+fn count[k: clock](ticks: u64) -> u64 {
+    let fixed = guarded_fix[k](
+        Ticket { value: 40 },
+        ticks,
+        |sink prior: Later[k, Ticket]| advance(force_tick[k](sink prior)),
+    );
+    fixed.value
+}
+"#;
+    for (ticks, expected) in [(0, "40"), (1, "41"), (2, "42")] {
+        let text = format!("{DRIVER}pub fn main() -> u64 {{ count[u64]({ticks}) }}");
+        let source = Source::new(&text);
+        let (ok, codes) = source.codes();
+        assert!(ok && codes.is_empty(), "{text}\n{codes:?}");
+        let output = support::fixture_command(&source.dir)
+            .arg("run")
+            .arg(&source.path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+}
+
+#[test]
 fn postconditions_on_success_do_not_hide_overflow() {
     // The wrapping result is correct on every continuing path in all six
     // programs. Only the tighter bounds exclude every possible failure.

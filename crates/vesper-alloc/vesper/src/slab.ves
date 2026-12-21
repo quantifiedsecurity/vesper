@@ -308,6 +308,10 @@ pub fn slab_slot_offset(slot_index: u64, stride: u64, size: u64) -> SlabSlotOffs
 }
 
 /// Updates slab pool statistics after releasing one live slot.
+///
+/// Precondition: callers enforce slot liveness and pool invariants so
+/// `live_blocks >= 1`, `requested_bytes >= slot_requested`, and
+/// `occupied_bytes >= class_bytes`. Arithmetic wraps (`-%`) under those invariants.
 pub fn slab_release_stats(
     live_blocks: u64,
     requested_bytes: u64,
@@ -323,6 +327,9 @@ pub fn slab_release_stats(
 }
 
 /// Updates slab pool statistics after allocating one slot.
+///
+/// Precondition: callers enforce pool config limits so counters do not overflow
+/// `u64`. Arithmetic wraps (`+%`) for standalone calls at `u64::MAX`.
 pub fn slab_alloc_stats(
     successful_allocations: u64,
     live_blocks: u64,
@@ -408,4 +415,93 @@ pub fn sharded_provision_plan(class_idx: u64, class_slabs: u64) -> ShardedProvis
         return ShardedProvisionPlan { ok: false, count: 0, total_slots: 0 };
     }
     ShardedProvisionPlan { ok: true, count, total_slots: next_slabs *% count }
+}
+
+// `sharded_free_route` action codes.
+pub const SHARDED_FREE_FOREIGN_HEAP: u32 = 1;
+pub const SHARDED_FREE_LOCAL: u32 = 2;
+pub const SHARDED_FREE_REMOTE_PUSH: u32 = 3;
+pub const SHARDED_FREE_REMOTE_FLUSH: u32 = 4;
+
+/// Aggregated counters matching `ShardedSlabStats`.
+pub copy struct ShardedStats {
+    slabs: u64,
+    reserved_bytes: u64,
+    live_blocks: u64,
+    local_frees: u64,
+    remote_frees: u64,
+    remote_batches: u64,
+    queued_remote_frees: u64,
+}
+
+/// Computes how many additional `Slab` entries must be reserved in
+/// `class_info.available` before adding one more slab (`slabs + 1 - available_len`).
+pub fn slab_available_reserve(slabs: u64, available_len: u64) -> Option[u64] {
+    if slabs == U64_MAX {
+        return Option::None;
+    }
+    let target = slabs +% 1;
+    if available_len > target {
+        return Option::Some(0);
+    }
+    Option::Some(target -% available_len)
+}
+
+/// Computes the updated `requested_bytes` counter after an in-place resize.
+pub fn slab_resize_requested_bytes(
+    requested_bytes: u64,
+    old_size: u64,
+    new_size: u64,
+) -> Option[u64] {
+    if old_size > requested_bytes {
+        return Option::None;
+    }
+    let base = requested_bytes -% old_size;
+    if new_size > U64_MAX -% base {
+        return Option::None;
+    }
+    Option::Some(base +% new_size)
+}
+
+/// Routes a `Shard::free` call as foreign-heap, local, remote push, or remote flush.
+pub fn sharded_free_route(
+    expected_heap: u64,
+    block_heap: u64,
+    my_shard: u64,
+    block_shard: u64,
+    pending_len: u64,
+    remote_batch: u64,
+) -> u32 {
+    if block_heap != expected_heap {
+        return SHARDED_FREE_FOREIGN_HEAP;
+    }
+    if block_shard == my_shard {
+        return SHARDED_FREE_LOCAL;
+    }
+    if pending_len >= remote_batch {
+        SHARDED_FREE_REMOTE_FLUSH
+    } else {
+        SHARDED_FREE_REMOTE_PUSH
+    }
+}
+
+/// Accumulates one shard's counters into `acc`.
+pub fn sharded_stats_accumulate(
+    acc: ShardedStats,
+    slabs: u64,
+    live: u64,
+    local_frees: u64,
+    remote_frees: u64,
+    remote_batches: u64,
+    queued: u64,
+) -> ShardedStats {
+    ShardedStats {
+        slabs: acc.slabs +% slabs,
+        reserved_bytes: acc.reserved_bytes +% (slabs *% SLAB_BYTES),
+        live_blocks: acc.live_blocks +% live,
+        local_frees: acc.local_frees +% local_frees,
+        remote_frees: acc.remote_frees +% remote_frees,
+        remote_batches: acc.remote_batches +% remote_batches,
+        queued_remote_frees: acc.queued_remote_frees +% queued,
+    }
 }

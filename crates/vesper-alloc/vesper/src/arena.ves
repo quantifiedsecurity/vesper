@@ -303,11 +303,19 @@ pub fn virtual_arena_plan_extend(
     additional: u64,
     reserved: u64,
 ) -> VirtualExtendPlan {
-    if handle_index +% 1 != allocs_len {
+    if handle_index == U64_MAX || handle_index +% 1 != allocs_len {
         return VirtualExtendPlan { status: VA_EXTEND_NOT_TIP, end: 0, new_end: 0, available: 0 };
     }
     if has_mark && mark_allocs > handle_index {
         return VirtualExtendPlan { status: VA_EXTEND_PROTECTED, end: 0, new_end: 0, available: 0 };
+    }
+    if len > U64_MAX -% start {
+        return VirtualExtendPlan {
+            status: VA_EXTEND_SIZE_OVERFLOW,
+            end: 0,
+            new_end: 0,
+            available: 0,
+        };
     }
     let end = start +% len;
     if additional > U64_MAX -% end {
@@ -423,8 +431,10 @@ pub fn virtual_chunk_hole_action(
     if len == 0 {
         return HOLE_NOOP;
     }
-    let joins_prev = has_prev && prev_start +% prev_len == start;
-    let joins_next = has_next && start +% len == next_start;
+    let joins_prev = has_prev
+        && prev_len <= U64_MAX -% prev_start
+        && prev_start +% prev_len == start;
+    let joins_next = has_next && len <= U64_MAX -% start && start +% len == next_start;
     if joins_prev && joins_next {
         HOLE_MERGE_BOTH
     } else if joins_prev {
@@ -447,7 +457,7 @@ pub fn virtual_chunk_take_hole(
 ) -> VirtualHoleSplit {
     match virtual_align_offset(base, hole_start, align) {
         Option::Some(at) => {
-            if size > U64_MAX -% at {
+            if size > U64_MAX -% at || hole_len > U64_MAX -% hole_start {
                 return VirtualHoleSplit {
                     fits: false,
                     at: 0,
@@ -574,4 +584,338 @@ pub fn flat_first_vacant_lane(control_lo: u64, control_hi: u64) -> Option[u64] {
         hi_lane = hi_lane +% 1;
     }
     Option::None
+}
+
+// Windows commit granularity in `src/virtual_arena/os.rs` (64 KiB).
+pub const VIRTUAL_COMMIT_STEP: u64 = 65536;
+
+// Bytes per kibibyte in `/proc/self/smaps`.
+const BYTES_PER_KB: u64 = 1024;
+
+/// Guard-page and huge-page-padded mapping dimensions for `os::imp::reserve`.
+pub copy struct VirtualReserveLayout {
+    ok: bool,
+    guard_offset: u64,
+    guard_len: u64,
+    mapping_len: u64,
+    padded_len: u64,
+}
+
+/// Leading and trailing trim lengths to align a huge-page mapping.
+pub copy struct VirtualHugeTrim {
+    ok: bool,
+    head: u64,
+    tail: u64,
+}
+
+/// Rounds `end` up to a multiple of `step` and clamps to `len`.
+pub fn virtual_commit_target(end: u64, len: u64, step: u64) -> Option[u64] {
+    match checked_next_multiple(end, step) {
+        Option::Some(rounded) => Option::Some(if rounded < len { rounded } else { len }),
+        Option::None => Option::None,
+    }
+}
+
+/// Computes the page-aligned start offset for `Reservation::release_tail`,
+/// returning `None` when nothing remains to release.
+pub fn virtual_release_tail_start(from: u64, committed: u64, len: u64) -> Option[u64] {
+    match checked_next_multiple(from, VIRTUAL_PAGE) {
+        Option::Some(rounded) => {
+            let start = if rounded < len { rounded } else { len };
+            if start >= committed {
+                Option::None
+            } else {
+                Option::Some(start)
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+/// Computes guard-page offset, total mapping length, and optional huge-page
+/// padded length for `os::imp::reserve`.
+pub fn virtual_reserve_layout(
+    len: u64,
+    page_size: u64,
+    huge_hint: bool,
+    guard_page: bool,
+    isize_max: u64,
+) -> VirtualReserveLayout {
+    let fail = VirtualReserveLayout {
+        ok: false,
+        guard_offset: 0,
+        guard_len: 0,
+        mapping_len: 0,
+        padded_len: 0,
+    };
+    let page = if page_size > VIRTUAL_PAGE {
+        page_size
+    } else {
+        VIRTUAL_PAGE
+    };
+    match checked_next_multiple(len, page) {
+        Option::None => fail,
+        Option::Some(guard_offset) => {
+            let guard_len = if guard_page { page } else { 0 };
+            if guard_len > U64_MAX -% guard_offset {
+                fail
+            } else {
+                let mapping_len = guard_offset +% guard_len;
+                let extra = if huge_hint { VIRTUAL_HUGE_PAGE } else { 0 };
+                if mapping_len > isize_max || extra > U64_MAX -% mapping_len {
+                    fail
+                } else {
+                    VirtualReserveLayout {
+                        ok: true,
+                        guard_offset,
+                        guard_len,
+                        mapping_len,
+                        padded_len: mapping_len +% extra,
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Computes head and tail trim sizes to align `raw_addr` up to `VIRTUAL_HUGE_PAGE`.
+pub fn virtual_huge_trim(raw_addr: u64, padded: u64, mapping_len: u64) -> VirtualHugeTrim {
+    let fail = VirtualHugeTrim { ok: false, head: 0, tail: 0 };
+    match next_multiple_pow2(raw_addr, VIRTUAL_HUGE_PAGE) {
+        Option::None => fail,
+        Option::Some(aligned) => {
+            let head = aligned -% raw_addr;
+            if head > padded || mapping_len > padded -% head {
+                fail
+            } else {
+                VirtualHugeTrim { ok: true, head, tail: (padded -% head) -% mapping_len }
+            }
+        },
+    }
+}
+
+/// True when `[lo, hi)` overlaps `[addr, addr + len)`.
+pub fn smaps_range_overlaps(lo: u64, hi: u64, addr: u64, len: u64) -> bool {
+    if len > U64_MAX -% addr {
+        return false;
+    }
+    let end = addr +% len;
+    lo < end && addr < hi
+}
+
+/// Adds `kb * 1024` bytes to `total_bytes`, returning `None` on overflow.
+pub fn smaps_accumulate_kb(total_bytes: u64, kb: u64) -> Option[u64] {
+    match checked_mul_u64(kb, BYTES_PER_KB) {
+        Option::Some(bytes) if bytes <= U64_MAX -% total_bytes =>
+            Option::Some(total_bytes +% bytes),
+        _ => Option::None,
+    }
+}
+
+/// Computes `cap * elem_size` bytes for `VirtualArena::vec_with_capacity`.
+pub fn virtual_vec_alloc_bytes(cap: u64, elem_size: u64) -> Option[u64] {
+    checked_mul_u64(cap, elem_size)
+}
+
+const BYTE_NL: u8 = 10;
+const BYTE_CR: u8 = 13;
+const BYTE_TAB: u8 = 9;
+const BYTE_SPACE: u8 = 32;
+const BYTE_DASH: u8 = 45;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_UPPER_A: u8 = 65;
+const BYTE_UPPER_F: u8 = 70;
+const BYTE_LOWER_A: u8 = 97;
+const BYTE_LOWER_F: u8 = 102;
+const BYTE_LOWER_K: u8 = 107;
+const BYTE_UPPER_B: u8 = 66;
+const HEX_DIGIT_ALPHA_BASE: u8 = 10;
+const HEX_BASE: u64 = 16;
+const DEC_BASE: u64 = 10;
+const ANON_HUGE_PREFIX: Str = "AnonHugePages:";
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_CR
+}
+
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn hex_digit(b: u8) -> Option[u64] {
+    if b >= BYTE_ZERO && b <= BYTE_NINE {
+        Option::Some(widen_u64(b -% BYTE_ZERO))
+    } else if b >= BYTE_LOWER_A && b <= BYTE_LOWER_F {
+        Option::Some(widen_u64((b -% BYTE_LOWER_A) +% HEX_DIGIT_ALPHA_BASE))
+    } else if b >= BYTE_UPPER_A && b <= BYTE_UPPER_F {
+        Option::Some(widen_u64((b -% BYTE_UPPER_A) +% HEX_DIGIT_ALPHA_BASE))
+    } else {
+        Option::None
+    }
+}
+
+fn parse_hex_range(
+    in bytes: Slice[u8],
+    start: u64,
+    end: u64,
+    inout lo_out: u64,
+    inout hi_out: u64,
+) -> bool {
+    let mut i = start;
+    while i < end && is_ascii_ws(byte_at(in bytes, i)) {
+        i = i +% 1;
+    }
+    let tok_start = i;
+    while i < end && !is_ascii_ws(byte_at(in bytes, i)) {
+        i = i +% 1;
+    }
+    let tok_end = i;
+    let mut dash = tok_start;
+    let mut found_dash = false;
+    while dash < tok_end {
+        if byte_at(in bytes, dash) == BYTE_DASH {
+            found_dash = true;
+            break;
+        }
+        dash = dash +% 1;
+    }
+    if !found_dash || dash == tok_start || dash +% 1 >= tok_end {
+        return false;
+    }
+    let mut lo: u64 = 0;
+    let mut p = tok_start;
+    while p < dash {
+        let d = match hex_digit(byte_at(in bytes, p)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if lo > (U64_MAX -% d) / HEX_BASE {
+            return false;
+        }
+        lo = lo *% HEX_BASE +% d;
+        p = p +% 1;
+    }
+    let mut hi: u64 = 0;
+    p = dash +% 1;
+    while p < tok_end {
+        let d = match hex_digit(byte_at(in bytes, p)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if hi > (U64_MAX -% d) / HEX_BASE {
+            return false;
+        }
+        hi = hi *% HEX_BASE +% d;
+        p = p +% 1;
+    }
+    lo_out = lo;
+    hi_out = hi;
+    true
+}
+
+fn starts_with_anon_huge(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    let plen = ANON_HUGE_PREFIX.len();
+    if end -% start < plen {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < plen {
+        let want = match ANON_HUGE_PREFIX.try_byte_at(i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if byte_at(in bytes, start +% i) != want {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn parse_kb_value(in bytes: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    let mut s = start;
+    let mut e = end;
+    while s < e && is_ascii_ws(byte_at(in bytes, s)) {
+        s = s +% 1;
+    }
+    while e > s && is_ascii_ws(byte_at(in bytes, e -% 1)) {
+        e = e -% 1;
+    }
+    if e -% s >= 2
+        && byte_at(in bytes, e -% 2) == BYTE_LOWER_K
+        && byte_at(in bytes, e -% 1) == BYTE_UPPER_B
+    {
+        e = e -% 2;
+        while e > s && is_ascii_ws(byte_at(in bytes, e -% 1)) {
+            e = e -% 1;
+        }
+    }
+    if s == e {
+        return Option::None;
+    }
+    let mut val: u64 = 0;
+    let mut i = s;
+    while i < e {
+        let b = byte_at(in bytes, i);
+        if b < BYTE_ZERO || b > BYTE_NINE {
+            return Option::None;
+        }
+        let d = widen_u64(b -% BYTE_ZERO);
+        if val > (U64_MAX -% d) / DEC_BASE {
+            return Option::None;
+        }
+        val = val *% DEC_BASE +% d;
+        i = i +% 1;
+    }
+    Option::Some(val)
+}
+
+/// Sums `AnonHugePages` bytes across `/proc/self/smaps` entries overlapping
+/// `[addr, addr + len)`. Returns `None` when no matching entry exists,
+/// `addr + len` overflows, or a matching `AnonHugePages:` line is malformed
+/// or overflows `u64`.
+pub fn smaps_anon_huge_bytes(in bytes: Slice[u8], addr: u64, len: u64) -> Option[u64] {
+    if len > U64_MAX -% addr {
+        return Option::None;
+    }
+    let n = bytes.len();
+    let mut pos: u64 = 0;
+    let mut inside = false;
+    let mut found = false;
+    let mut total: u64 = 0;
+    let plen = ANON_HUGE_PREFIX.len();
+    while pos < n {
+        let line_start = pos;
+        let mut line_end = pos;
+        while line_end < n && byte_at(in bytes, line_end) != BYTE_NL {
+            line_end = line_end +% 1;
+        }
+        pos = if line_end < n { line_end +% 1 } else { n };
+        let mut lo: u64 = 0;
+        let mut hi: u64 = 0;
+        if parse_hex_range(in bytes, line_start, line_end, inout lo, inout hi) {
+            inside = smaps_range_overlaps(lo, hi, addr, len);
+            if inside {
+                found = true;
+            }
+        } else if inside && starts_with_anon_huge(in bytes, line_start, line_end) {
+            let kb = match parse_kb_value(in bytes, line_start +% plen, line_end) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            total = match smaps_accumulate_kb(total, kb) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+        }
+    }
+    if found {
+        Option::Some(total)
+    } else {
+        Option::None
+    }
 }

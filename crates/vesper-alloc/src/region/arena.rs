@@ -644,6 +644,18 @@ mod tests {
 
     #[test]
     fn vesper_arena_helpers_match_reference() {
+        let too_large = crate::port_binding::arena_key_slot_index(
+            7,
+            7,
+            u64::from(u32::MAX) + 1,
+            usize::MAX as u64,
+        );
+        assert_eq!(too_large.status, ARENA_SLOT_STALE);
+        assert_eq!(too_large.index, 0);
+        let max_slot = crate::port_binding::arena_key_slot_index(7, 7, u64::MAX, u64::MAX);
+        assert_eq!(max_slot.status, ARENA_SLOT_STALE);
+        assert_eq!(max_slot.index, 0);
+
         for v in [0u64, 1, 42, u64::MAX - 1, u64::MAX] {
             assert_eq!(successor(v), v.checked_add(1), "successor {v}");
         }

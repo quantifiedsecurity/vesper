@@ -63,9 +63,13 @@ const DRIVER_ENGINES_MODULE: &str = "packages/vesper-driver-engines/src/engines.
 const PUB_FN: &str = "pub fn ";
 /// Where a flattened signature's effect row starts.
 const EFFECT_ROW: &str = "eff[";
-/// The only kind of effect the override may add to a row: the foreign
-/// libraries its own Stage 2 body calls.
-const FFI_EFFECT: &str = "Ffi[";
+/// The native driver forwards commands through the hybrid host. The
+/// standalone CLI uses its own filesystem and test host, and some entries
+/// (including the LSP engine stubs) require no host effects.
+const HYBRID: &str = "Ffi[HybridCommands]";
+const FILESYSTEM: &str = "Ffi[StdFs]";
+const TEST_HOST: &str = "Ffi[RunHost]";
+const IO_FAILURE: &str = "Fail[IoError]";
 
 /// The public function signatures of a Vesper module, each from `pub fn`
 /// to its body's `{`, with whitespace removed and the `_` that marks an
@@ -110,12 +114,8 @@ fn split_row(sig: &str) -> (String, Vec<String>) {
     (sig[..at].to_string(), effects)
 }
 
-/// The override declares every public function of the module it replaces,
-/// with the same parameters, result and row, so @vesper/driver-engines'
-/// lib.ves (`pub use self::engines::{..}`) and its callers build against
-/// either one. Its row may also name the foreign libraries its own body
-/// calls (`Ffi[RunHost]` for `test_run`), which @vesper/driver-engines does
-/// not import and so cannot declare.
+/// Match parameters and results exactly. Check the two implementations'
+/// effect rows independently wherever their hosts differ.
 #[test]
 fn cli_engines_override_matches_the_engines_module() {
     let read = |rel: &str| {
@@ -143,17 +143,41 @@ fn cli_engines_override_matches_the_engines_module() {
         "{CLI_ENGINES_OVERRIDE} must declare {DRIVER_ENGINES_MODULE}'s public functions"
     );
     for ((head, our_row), (_, their_row)) in ours.iter().zip(&theirs) {
-        for effect in their_row {
-            assert!(
-                our_row.contains(effect),
-                "{CLI_ENGINES_OVERRIDE}: {head} drops {effect} from its row"
-            );
-        }
-        for effect in our_row {
-            assert!(
-                their_row.contains(effect) || effect.starts_with(FFI_EFFECT),
-                "{CLI_ENGINES_OVERRIDE}: {head} adds {effect}, which is not a foreign library"
-            );
+        let name = head
+            .strip_prefix("pubfn")
+            .unwrap()
+            .split_once('(')
+            .unwrap()
+            .0;
+        let (driver, standalone): (&[&str], &[&str]) = match name {
+            "test_run" => (&[HYBRID], &[FILESYSTEM, TEST_HOST]),
+            "lint_run" => (&[HYBRID], &[FILESYSTEM, IO_FAILURE]),
+            "verify_run"
+            | "lsp_engine_start"
+            | "lsp_engine_frame"
+            | "lsp_engine_tick"
+            | "lsp_engine_take"
+            | "lsp_engine_exit"
+            | "lsp_engine_error_text"
+            | "lsp_engine_deadline" => (&[HYBRID], &[]),
+            "lsp_live_request" => (&[], &[FILESYSTEM]),
+            _ => {
+                assert_eq!(
+                    their_row, our_row,
+                    "unexpected effect difference for {name}"
+                );
+                continue;
+            }
+        };
+        for (path, actual, expected) in [
+            (DRIVER_ENGINES_MODULE, their_row, driver),
+            (CLI_ENGINES_OVERRIDE, our_row, standalone),
+        ] {
+            let mut actual = actual.iter().map(String::as_str).collect::<Vec<_>>();
+            let mut expected = expected.to_vec();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "{path}: unexpected effects for {name}");
         }
     }
 }

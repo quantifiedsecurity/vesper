@@ -43,6 +43,17 @@ const BTREE_REBALANCE_BORROW_RIGHT: u32 = 0;
 const BTREE_REBALANCE_MERGE_RIGHT: u32 = 1;
 const BTREE_REBALANCE_BORROW_LEFT: u32 = 2;
 
+// Mirrors `vesper/src/btree.ves` (`export-abi/2` does not emit `pub const`).
+const BTREE_ALLOC_REUSE: u32 = 0;
+#[cfg(test)]
+const BTREE_ALLOC_GROW: u32 = 1;
+const BTREE_ALLOC_OOM: u32 = 2;
+
+#[cfg(test)]
+const BTREE_REMOVE_OK: u32 = 0;
+const BTREE_REMOVE_COLLAPSE_ROOT: u32 = 1;
+const BTREE_REMOVE_REBALANCE: u32 = 2;
+
 /// A total order on `K`, used as a zero-sized type-level brand.
 pub trait KeyOrder<K> {
     fn cmp(a: &K, b: &K) -> Ordering;
@@ -291,11 +302,8 @@ impl<K: Copy + Default, V, O: KeyOrder<K>> CacheBTree<K, V, O> {
     pub fn stats(&self) -> CacheBTreeStats {
         CacheBTreeStats {
             len: self.len,
-            height: if self.root == NONE {
-                0
-            } else {
-                self.height + 1
-            },
+            height: crate::port_binding::btree_stats_height(self.root as u64, self.height as u64)
+                as usize,
             leaves: self.leaves.len() - self.free_leaves,
             inners: self.inners.len() - self.free_inners,
             free_leaves: self.free_leaves,
@@ -317,15 +325,19 @@ impl<K: Copy + Default, V, O: KeyOrder<K>> CacheBTree<K, V, O> {
     }
 
     fn alloc_leaf(&mut self) -> Result<u32, CacheBTreeError> {
-        if self.free_leaf != NONE {
-            let i = self.free_leaf;
-            self.free_leaf = self.leaves[i as usize].next;
-            self.free_leaves -= 1;
-            self.leaves[i as usize].next = NONE;
-            return Ok(i);
-        }
-        if self.leaves.len() >= NONE as usize {
-            return Err(CacheBTreeError::OutOfMemory);
+        match crate::port_binding::btree_alloc_slot_action(
+            self.free_leaf as u64,
+            self.leaves.len() as u64,
+        ) {
+            BTREE_ALLOC_REUSE => {
+                let i = self.free_leaf;
+                self.free_leaf = self.leaves[i as usize].next;
+                self.free_leaves -= 1;
+                self.leaves[i as usize].next = NONE;
+                return Ok(i);
+            }
+            BTREE_ALLOC_OOM => return Err(CacheBTreeError::OutOfMemory),
+            _ => {}
         }
         self.leaves
             .try_reserve(1)
@@ -343,15 +355,19 @@ impl<K: Copy + Default, V, O: KeyOrder<K>> CacheBTree<K, V, O> {
     }
 
     fn alloc_inner(&mut self) -> Result<u32, CacheBTreeError> {
-        if self.free_inner != NONE {
-            let i = self.free_inner;
-            self.free_inner = self.inners[i as usize].children[0];
-            self.free_inners -= 1;
-            self.inners[i as usize] = empty_inner();
-            return Ok(i);
-        }
-        if self.inners.len() >= NONE as usize {
-            return Err(CacheBTreeError::OutOfMemory);
+        match crate::port_binding::btree_alloc_slot_action(
+            self.free_inner as u64,
+            self.inners.len() as u64,
+        ) {
+            BTREE_ALLOC_REUSE => {
+                let i = self.free_inner;
+                self.free_inner = self.inners[i as usize].children[0];
+                self.free_inners -= 1;
+                self.inners[i as usize] = empty_inner();
+                return Ok(i);
+            }
+            BTREE_ALLOC_OOM => return Err(CacheBTreeError::OutOfMemory),
+            _ => {}
         }
         self.inners
             .try_reserve(1)
@@ -602,15 +618,18 @@ impl<K: Copy + Default, V, O: KeyOrder<K>> CacheBTree<K, V, O> {
         l.vals[pos..n].rotate_left(1);
         l.len -= 1;
         self.len -= 1;
-        if path.depth == 0 {
-            if self.leaves[leaf as usize].len == 0 {
+        match crate::port_binding::btree_after_leaf_remove(
+            path.depth as u64,
+            self.leaves[leaf as usize].len as u64,
+        ) {
+            BTREE_REMOVE_COLLAPSE_ROOT => {
                 self.free_leaf_node(leaf);
                 self.root = NONE;
             }
-            return value;
-        }
-        if (self.leaves[leaf as usize].len as usize) < MIN {
-            self.rebalance_leaf(&path, leaf);
+            BTREE_REMOVE_REBALANCE => {
+                self.rebalance_leaf(&path, leaf);
+            }
+            _ => {}
         }
         value
     }
@@ -618,14 +637,10 @@ impl<K: Copy + Default, V, O: KeyOrder<K>> CacheBTree<K, V, O> {
     fn rebalance_leaf(&mut self, path: &Path, leaf: u32) {
         let Step { node: parent, slot } = path.steps[path.depth - 1];
         let pn = self.inners[parent as usize].len as usize;
-        let use_right = slot + 1 < pn;
-        let sibling = if use_right {
-            self.inners[parent as usize].children[slot + 1]
-        } else {
-            self.inners[parent as usize].children[slot - 1]
-        };
+        let choice = crate::port_binding::btree_sibling_choice(slot as u64, pn as u64);
+        let sibling = self.inners[parent as usize].children[choice.sibling_slot as usize];
         let sibling_len = self.leaves[sibling as usize].len as u64;
-        match crate::port_binding::btree_rebalance_plan(use_right, sibling_len) {
+        match crate::port_binding::btree_rebalance_plan(choice.use_right, sibling_len) {
             BTREE_REBALANCE_BORROW_RIGHT => {
                 let (l, r) = split_pair(&mut self.leaves, leaf, sibling);
                 let ln = l.len as usize;
@@ -637,10 +652,10 @@ impl<K: Copy + Default, V, O: KeyOrder<K>> CacheBTree<K, V, O> {
                 r.vals[..rn].rotate_left(1);
                 r.len -= 1;
                 let first = r.keys[0];
-                self.inners[parent as usize].keys[slot + 1] = first;
+                self.inners[parent as usize].keys[choice.sibling_slot as usize] = first;
             }
             BTREE_REBALANCE_MERGE_RIGHT => {
-                self.merge_leaves(path, leaf, sibling, slot + 1);
+                self.merge_leaves(path, leaf, sibling, choice.sibling_slot as usize);
             }
             BTREE_REBALANCE_BORROW_LEFT => {
                 let (l, r) = split_pair(&mut self.leaves, sibling, leaf);
@@ -690,36 +705,30 @@ impl<K: Copy + Default, V, O: KeyOrder<K>> CacheBTree<K, V, O> {
             x.len -= 1;
         }
         let n = self.inners[node as usize].len as usize;
-        if d == 0 {
-            if n == 1 {
+        match crate::port_binding::btree_after_inner_remove(d as u64, n as u64) {
+            BTREE_REMOVE_COLLAPSE_ROOT => {
                 self.root = self.inners[node as usize].children[0];
                 self.height -= 1;
                 self.free_inner_node(node);
+                return;
             }
-            return;
-        }
-        if n >= MIN {
-            return;
+            BTREE_REMOVE_REBALANCE => {}
+            _ => return,
         }
         let Step {
             node: parent,
             slot: pslot,
         } = path.steps[d - 1];
         let pn = self.inners[parent as usize].len as usize;
-        let use_right = pslot + 1 < pn;
-        let (sibling, sep) = if use_right {
-            (
-                self.inners[parent as usize].children[pslot + 1],
-                self.inners[parent as usize].keys[pslot + 1],
-            )
+        let choice = crate::port_binding::btree_sibling_choice(pslot as u64, pn as u64);
+        let sibling = self.inners[parent as usize].children[choice.sibling_slot as usize];
+        let sep = if choice.use_right {
+            self.inners[parent as usize].keys[choice.sibling_slot as usize]
         } else {
-            (
-                self.inners[parent as usize].children[pslot - 1],
-                self.inners[parent as usize].keys[pslot],
-            )
+            self.inners[parent as usize].keys[pslot]
         };
         let sibling_len = self.inners[sibling as usize].len as u64;
-        match crate::port_binding::btree_rebalance_plan(use_right, sibling_len) {
+        match crate::port_binding::btree_rebalance_plan(choice.use_right, sibling_len) {
             BTREE_REBALANCE_BORROW_RIGHT => {
                 let (x, r) = split_pair(&mut self.inners, node, sibling);
                 let xn = x.len as usize;
@@ -1107,6 +1116,99 @@ mod tests {
                     crate::port_binding::btree_rebalance_plan(use_right, sibling_len as u64),
                     btree_rebalance_plan_reference(use_right, sibling_len),
                     "use_right={use_right} sibling_len={sibling_len}"
+                );
+            }
+        }
+
+        for free_head in [0u64, 1, NONE as u64 - 1, NONE as u64] {
+            for slab_len in [0u64, 1, NONE as u64 - 1, NONE as u64, u64::MAX] {
+                let expected = if free_head != NONE as u64 {
+                    BTREE_ALLOC_REUSE
+                } else if slab_len >= NONE as u64 {
+                    BTREE_ALLOC_OOM
+                } else {
+                    BTREE_ALLOC_GROW
+                };
+                assert_eq!(
+                    crate::port_binding::btree_alloc_slot_action(free_head, slab_len),
+                    expected,
+                    "free_head={free_head} slab_len={slab_len}"
+                );
+            }
+        }
+
+        for slot in [0u64, 1, 7, 15, u64::MAX - 1, u64::MAX] {
+            for parent_len in [0u64, 1, 2, 8, 16, u64::MAX] {
+                let got = crate::port_binding::btree_sibling_choice(slot, parent_len);
+                let expected = if slot < u64::MAX && slot + 1 < parent_len {
+                    (true, slot + 1, slot)
+                } else {
+                    let left = slot.saturating_sub(1);
+                    (false, left, left)
+                };
+                assert_eq!(
+                    (got.use_right, got.sibling_slot, got.sep_slot),
+                    expected,
+                    "slot={slot} parent_len={parent_len}"
+                );
+            }
+        }
+
+        for depth in [0u64, 1, 2] {
+            for len in [
+                0u64,
+                1,
+                (MIN - 1) as u64,
+                MIN as u64,
+                (MIN + 1) as u64,
+                B as u64,
+            ] {
+                let leaf_expected = if depth == 0 {
+                    if len == 0 {
+                        BTREE_REMOVE_COLLAPSE_ROOT
+                    } else {
+                        BTREE_REMOVE_OK
+                    }
+                } else if len < MIN as u64 {
+                    BTREE_REMOVE_REBALANCE
+                } else {
+                    BTREE_REMOVE_OK
+                };
+                assert_eq!(
+                    crate::port_binding::btree_after_leaf_remove(depth, len),
+                    leaf_expected,
+                    "leaf depth={depth} len={len}"
+                );
+                let inner_expected = if depth == 0 {
+                    if len == 1 {
+                        BTREE_REMOVE_COLLAPSE_ROOT
+                    } else {
+                        BTREE_REMOVE_OK
+                    }
+                } else if len < MIN as u64 {
+                    BTREE_REMOVE_REBALANCE
+                } else {
+                    BTREE_REMOVE_OK
+                };
+                assert_eq!(
+                    crate::port_binding::btree_after_inner_remove(depth, len),
+                    inner_expected,
+                    "inner depth={depth} len={len}"
+                );
+            }
+        }
+
+        for root in [0u64, 1, NONE as u64] {
+            for height in [0u64, 1, MAX_HEIGHT as u64, u64::MAX] {
+                let expected = if root == NONE as u64 {
+                    0
+                } else {
+                    height.saturating_add(1)
+                };
+                assert_eq!(
+                    crate::port_binding::btree_stats_height(root, height),
+                    expected,
+                    "root={root} height={height}"
                 );
             }
         }
