@@ -29,6 +29,8 @@ use @vesper/quarry-tree::pages::leaf_decode;
 
 pub const PAGE_SIZE: u64 = 16384;
 const NOT_FOUND: u64 = 18446744073709551615;
+// The LSN of a plan entry for a page its group frees (no record has LSN 0).
+pub const FREED_LSN: u64 = 0;
 
 // `store_pages_check_disk_route` and `page_structure_route` results.
 const ROUTE_META: u64 = 0;
@@ -248,8 +250,10 @@ fn is_short_read(in failure: DeviceError) -> bool {
 
 // Page `id` from the data file. `Ok(None)`: missing (past the end of the
 // file). An invalid page is `Corrupt`.
-pub fn read_disk(in core: Core, id: u64) -> Result[Option[ChunkSeq[u8]], StoreError]
-    eff [Ffi[QuarryOs]] {
+pub fn read_disk(
+    in core: Core,
+    id: u64
+) -> Result[Option[ChunkSeq[u8]], StoreError] eff [Ffi[QuarryOs]] {
     let mut b = ChunkSeq::new[u8]();
     b.resize(PAGE_SIZE, 0);
     match device_read_at(in core.dev, FileId::Data, id *% PAGE_SIZE, inout b) {
@@ -303,15 +307,19 @@ fn write_page(
 }
 
 // Evicts the least recently used frames (writing dirty ones back) until
-// there is room for one more.
-fn make_room(inout core: Core) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+// there is room for one more. A page in `keep` is never evicted; when every
+// frame is kept the pool grows past its capacity instead.
+fn make_room_keeping(
+    inout core: Core,
+    in keep: ChunkSeq[u64]
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     while core.slots.len() >= core.capacity {
         let mut victim = NOT_FOUND;
         let mut oldest: u64 = 0;
         for i in 0..core.slots.len() {
             match core.slots.try_get(i) {
                 Option::Some(s) => {
-                    if victim == NOT_FOUND || s.used < oldest {
+                    if (victim == NOT_FOUND || s.used < oldest) && !holds(in keep, s.page) {
                         victim = i;
                         oldest = s.used;
                     }
@@ -336,11 +344,27 @@ fn make_room(inout core: Core) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     Result::Ok(true)
 }
 
+fn holds(in pages: ChunkSeq[u64], page: u64) -> bool {
+    for i in 0..pages.len() {
+        if pages.try_get(i).unwrap_or(0) == page {
+            return true;
+        }
+    }
+    false
+}
+
+fn make_room(inout core: Core) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let keep = ChunkSeq::new[u64]();
+    make_room_keeping(inout core, in keep)
+}
+
 // ---- pages ----------------------------------------------------------------
 
 // A copy of a resident or loadable page.
-pub fn core_copy(inout core: Core, page: u64) -> Result[ChunkSeq[u8], StoreError]
-    eff [Ffi[QuarryOs]] {
+pub fn core_copy(
+    inout core: Core,
+    page: u64
+) -> Result[ChunkSeq[u8], StoreError] eff [Ffi[QuarryOs]] {
     let at = slot_pos(in core, page);
     if at != NOT_FOUND {
         touch(inout core, at);
@@ -427,9 +451,75 @@ pub fn core_install(
     Result::Ok(true)
 }
 
+// Installs one commit group's pages. `pages` is in latch order with the LSN
+// and `PAGE_SIZE` bytes of each; `FREED_LSN` marks a freed page, which is only
+// touched. No page of the group is evicted while the group installs.
+pub fn core_install_group(
+    inout core: Core,
+    in pages: ChunkSeq[u64],
+    in lsns: ChunkSeq[u64],
+    in bytes: ChunkSeq[u8],
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let mut held = ChunkSeq::new[u64]();
+    for i in 0..pages.len() {
+        let page = pages.try_get(i).unwrap_or(0);
+        let at = slot_pos(in core, page);
+        if at != NOT_FOUND {
+            touch(inout core, at);
+            held.push(page);
+        } else if lsns.try_get(i).unwrap_or(FREED_LSN) != FREED_LSN {
+            make_room_keeping(inout core, in held)?;
+            let mut zero = ChunkSeq::new[u8]();
+            zero.resize(PAGE_SIZE, 0);
+            insert_frame(inout core, page, sink zero, false);
+            held.push(page);
+        }
+    }
+    for i in 0..pages.len() {
+        let lsn = lsns.try_get(i).unwrap_or(FREED_LSN);
+        if lsn == FREED_LSN {
+            continue;
+        }
+        let pos = slot_pos(in core, pages.try_get(i).unwrap_or(0));
+        let s = match core.slots.try_get(pos) {
+            Option::Some(s) => s,
+            Option::None => return Result::Err(pin_error(in "pinned page vanished")),
+        };
+        let old = match core.frames.try_get(s.frame) {
+            Option::Some(f) => store_pages_lsn(in f.as_slice()),
+            Option::None => 0,
+        };
+        if lsn <= old && old != 0 {
+            return Result::Err(pin_error(in "dirty release must advance the page LSN"));
+        }
+        let mut now = ChunkSeq::new[u8]();
+        now.extend(in bytes[i *% PAGE_SIZE..(i +% 1) *% PAGE_SIZE]);
+        store_pages_set_lsn(inout now.as_slice_mut(), lsn);
+        let _ = core.frames.try_set(s.frame, sink now);
+    }
+    // Frames turn dirty only once every page of the group is in place.
+    for i in 0..pages.len() {
+        if lsns.try_get(i).unwrap_or(FREED_LSN) == FREED_LSN {
+            continue;
+        }
+        let pos = slot_pos(in core, pages.try_get(i).unwrap_or(0));
+        match core.slots.try_get(pos) {
+            Option::Some(s) => {
+                let mut marked = s;
+                marked.dirty = true;
+                let _ = core.slots.try_set(pos, marked);
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(true)
+}
+
 // Writes a resident dirty page (the WAL rule first) and marks it clean.
-pub fn core_write_back(inout core: Core, page: u64) -> Result[bool, StoreError]
-    eff [Ffi[QuarryOs]] {
+pub fn core_write_back(
+    inout core: Core,
+    page: u64
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     let at = slot_pos(in core, page);
     if at == NOT_FOUND {
         return Result::Ok(true);

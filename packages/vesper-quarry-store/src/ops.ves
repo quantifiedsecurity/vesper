@@ -15,6 +15,8 @@ use @vesper/quarry-tree::{Fault, TreeError, TreeShape};
 use @vesper/quarry-tree::tree::tree_check;
 use @vesper/quarry-txn::{
     Cell,
+    ERR_LIMIT,
+    ERR_OVERFLOW,
     FLAG_PUT,
     OK,
     TAG_BOOL,
@@ -51,10 +53,28 @@ fn cell_valid(in cell: Cell, scalar_type: u64, nullable: bool) -> bool {
     true
 }
 
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const CASE_OFFSET: u8 = 32;
+
+// Table names are case-insensitive: the catalog holds them in lower case.
 fn find_table_idx(in meta: Meta, in table: Str) -> Result[u64, StoreError] {
-    let idx = meta_find_table(in meta, in table.as_bytes());
+    let mut name = ChunkSeq::new[u8]();
+    for b in table.as_bytes() {
+        name.push(
+            if b >= UPPER_A && b <= UPPER_Z {
+                wrapping_u8(widen_u64(b) +% widen_u64(CASE_OFFSET))
+            } else {
+                b
+            }
+        );
+    }
+    let idx = meta_find_table(in meta, in name.as_slice());
     if idx == NOT_FOUND {
-        return Result::Err(store_error(StoreErrorKind::NotFound, in "table not found"));
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "table ".as_bytes());
+        message.extend(in name.as_slice());
+        return Result::Err(StoreError { kind: StoreErrorKind::NotFound, sql: 0, message });
     }
     Result::Ok(idx)
 }
@@ -122,6 +142,17 @@ fn validate_cell_ranges(in cells: Slice[Cell], in bytes: Slice[u8]) -> Result[bo
     Result::Ok(true)
 }
 
+// The errors of `Txns::insert_row`.
+fn insert_error(code: u64) -> StoreError {
+    if code == ERR_LIMIT {
+        return limit(in "transaction write limit");
+    }
+    if code == ERR_OVERFLOW {
+        return store_error(StoreErrorKind::Overflow, in "row ids");
+    }
+    txn_outcome_error(code)
+}
+
 // Inserts a row into `table` within `txn` and returns its allocated row id.
 pub fn store_insert(
     inout s: Store,
@@ -138,7 +169,7 @@ pub fn store_insert(
     let tid = meta_table_id(in s.meta, idx);
     let res = s.txns.insert_row(txn.id, tid, in cells, in bytes, s.limits.max_txn_writes);
     if res.code != OK {
-        return Result::Err(txn_outcome_error(res.code));
+        return Result::Err(insert_error(res.code));
     }
     Result::Ok(res.a)
 }
@@ -165,6 +196,8 @@ fn tree_error_to_store(err: TreeError) -> StoreError {
     match err.fault {
         Fault::TreeCorrupt => store_error(StoreErrorKind::Corrupt, in err.what),
         Fault::TreeLimit => limit(in err.what),
+        Fault::TreeMissing(_) => store_error(StoreErrorKind::Corrupt, in err.what),
+        Fault::TreeBadFree(_) => store_error(StoreErrorKind::Corrupt, in err.what),
     }
 }
 

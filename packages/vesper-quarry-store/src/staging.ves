@@ -1,0 +1,157 @@
+// The private pages one commit group reads and changes (`Staging` of
+// crates/vesper-quarry/src/store/mod.rs).
+//
+// `Pager::page` is pure, so a page that is not loaded cannot be read from the
+// page cache inside it. `page`, `page_mut`, `alloc` and `free` instead fail
+// with `Fault::TreeMissing`; the commit loads that page and runs the group
+// body again. The body is deterministic, so the loads happen in the order the
+// Rust store copies pages, and each page is loaded once.
+use @vesper/quarry::store_pages_format;
+use @vesper/quarry-catalog::Meta;
+use @vesper/quarry-tree::{Fault, Pager, TreeError};
+use self::core::PAGE_SIZE;
+use self::store::{set_contains, set_insert, set_remove};
+
+const NOT_FOUND: u64 = 18446744073709551615;
+// Page 0 holds the meta page and page 1 the free-space map.
+pub const META_PAGE: u64 = 0;
+pub const FSM_PAGE: u64 = 1;
+const EMPTY_KIND: u64 = 0;
+const EMPTY_LEVEL: u64 = 0;
+const PAGE_LIMIT: Str = "page limit reached";
+const GROUP_LIMIT: Str = "commit group touches too many pages";
+const MISSING: Str = "page not loaded";
+const BAD_FREE: Str = "freeing a page twice or out of range";
+
+pub affine struct Staging {
+    // Pages copied from the cache, in load order, and their bytes.
+    pub loaded_ids: ChunkSeq[u64],
+    pub loaded: ChunkSeq[u8],
+    // Pages this run has changed or allocated, and their bytes. A page new to
+    // the file has no loaded copy.
+    pub written_ids: ChunkSeq[u64],
+    pub written: ChunkSeq[u8],
+    pub meta: Meta,
+    pub free: ChunkSeq[u64],
+    pub free_before: ChunkSeq[u64],
+    pub max_pages: u64,
+    pub max_group_pages: u64,
+}
+
+pub fn index_of(in ids: ChunkSeq[u64], id: u64) -> u64 {
+    for i in 0..ids.len() {
+        if ids.try_get(i).unwrap_or(0) == id {
+            return i;
+        }
+    }
+    NOT_FOUND
+}
+
+fn missing(id: u64) -> TreeError {
+    TreeError { fault: Fault::TreeMissing(id), what: MISSING }
+}
+
+fn over_limit(what: Str) -> TreeError {
+    TreeError { fault: Fault::TreeLimit, what }
+}
+
+// How many distinct pages the group holds: the loaded ones plus the new ones.
+pub fn staged_count(in st: Staging) -> u64 {
+    let mut n = st.loaded_ids.len();
+    for i in 0..st.written_ids.len() {
+        let id = st.written_ids.try_get(i).unwrap_or(0);
+        if index_of(in st.loaded_ids, id) == NOT_FOUND {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+// Copies the loaded page `at` into the written set; returns its slot.
+fn promote(
+    inout st.{loaded, written, written_ids}: Staging,
+    id: u64,
+    at: u64,
+) -> u64 {
+    st.written.extend(in st.loaded[at *% PAGE_SIZE..(at +% 1) *% PAGE_SIZE]);
+    st.written_ids.push(id);
+    st.written_ids.len() -% 1
+}
+
+// The slot of `id` in `written`, promoting a loaded page.
+fn writable(inout st: Staging, id: u64) -> Result[u64, TreeError] {
+    let at = index_of(in st.written_ids, id);
+    if at != NOT_FOUND {
+        return Result::Ok(at);
+    }
+    let from = index_of(in st.loaded_ids, id);
+    if from == NOT_FOUND {
+        return Result::Err(missing(id));
+    }
+    Result::Ok(promote(inout st, id, from))
+}
+
+impl Pager for Staging {
+    fn page(in self, id: u64) -> Result[Slice[u8], TreeError] {
+        let at = index_of(in self.written_ids, id);
+        if at != NOT_FOUND {
+            return Result::Ok(self.written[at *% PAGE_SIZE..(at +% 1) *% PAGE_SIZE]);
+        }
+        let from = index_of(in self.loaded_ids, id);
+        if from == NOT_FOUND {
+            return Result::Err(missing(id));
+        }
+        Result::Ok(self.loaded[from *% PAGE_SIZE..(from +% 1) *% PAGE_SIZE])
+    }
+
+    fn page_mut(inout self, id: u64) -> Result[Slice[u8], TreeError] {
+        let at = writable(inout self, id)?;
+        Result::Ok(self.written[at *% PAGE_SIZE..(at +% 1) *% PAGE_SIZE])
+    }
+
+    fn alloc(inout self) -> Result[u64, TreeError] {
+        if self.free.len() > 0 {
+            let id = self.free.try_get(0).unwrap_or(0);
+            let at = writable(inout self, id)?;
+            let _ = set_remove(inout self.free, id);
+            store_pages_format(
+                inout self.written[at *% PAGE_SIZE..(at +% 1) *% PAGE_SIZE],
+                id,
+                EMPTY_KIND,
+                EMPTY_LEVEL,
+            );
+            return Result::Ok(id);
+        }
+        let id = self.meta.page_count;
+        if id >= self.max_pages {
+            return Result::Err(over_limit(PAGE_LIMIT));
+        }
+        if staged_count(in self) >= self.max_group_pages {
+            return Result::Err(over_limit(GROUP_LIMIT));
+        }
+        self.meta.page_count = id +% 1;
+        let start = self.written.len();
+        self.written.resize(start +% PAGE_SIZE, 0);
+        store_pages_format(
+            inout self.written[start..start +% PAGE_SIZE],
+            id,
+            EMPTY_KIND,
+            EMPTY_LEVEL,
+        );
+        self.written_ids.push(id);
+        Result::Ok(id)
+    }
+
+    fn free(inout self, id: u64) -> Result[bool, TreeError] {
+        if id <= FSM_PAGE || id >= self.meta.page_count || set_contains(in self.free, id) {
+            return Result::Err(TreeError { fault: Fault::TreeBadFree(id), what: BAD_FREE });
+        }
+        if index_of(in self.written_ids, id) == NOT_FOUND
+            && index_of(in self.loaded_ids, id) == NOT_FOUND
+        {
+            return Result::Err(missing(id));
+        }
+        let _ = set_insert(inout self.free, id);
+        Result::Ok(true)
+    }
+}

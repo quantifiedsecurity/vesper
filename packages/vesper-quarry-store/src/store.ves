@@ -80,7 +80,7 @@ pub const FSM_CAPACITY: u64 = 130816;
 pub const INTERNAL_CAP: u64 = 817;
 // A commit starts a checkpoint once `1 / CHECKPOINT_FILL_DIVISOR` of the
 // current log region is used.
-const CHECKPOINT_FILL_DIVISOR: u64 = 2;
+pub const CHECKPOINT_FILL_DIVISOR: u64 = 2;
 const NOT_FOUND: u64 = 18446744073709551615;
 
 // Limits may be lowered, never raised above the hard ceilings.
@@ -277,6 +277,59 @@ pub fn set_insert(inout set: ChunkSeq[u64], value: u64) -> bool {
     }
     let _ = set.try_set(at, value);
     true
+}
+
+// Removes `value`; true when it was there.
+pub fn set_remove(inout set: ChunkSeq[u64], value: u64) -> bool {
+    let at = lower_bound(in set.as_slice(), value);
+    if at >= set.len() || set.try_get(at).unwrap_or(0) != value {
+        return false;
+    }
+    let mut i = at;
+    while i +% 1 < set.len() {
+        let v = set.try_get(i +% 1).unwrap_or(0);
+        let _ = set.try_set(i, v);
+        i = i +% 1;
+    }
+    set.truncate(set.len() -% 1);
+    true
+}
+
+fn names_copy(in names: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..names.len() {
+        let mut name = ChunkSeq::new[u8]();
+        match names.try_get(i) {
+            Option::Some(n) => name.extend(in n.as_slice()),
+            Option::None => {},
+        }
+        copy.push(sink name);
+    }
+    copy
+}
+
+fn words_copy(in words: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut copy = ChunkSeq::new[u64]();
+    copy.extend(in words.as_slice());
+    copy
+}
+
+// A copy of the meta page's contents.
+pub fn meta_copy(in meta: Meta) -> Meta {
+    Meta {
+        last_ts: meta.last_ts,
+        page_count: meta.page_count,
+        catalog_revision: meta.catalog_revision,
+        next_table_id: meta.next_table_id,
+        table_names: names_copy(in meta.table_names),
+        table_nums: words_copy(in meta.table_nums),
+        table_cols: words_copy(in meta.table_cols),
+        col_names: names_copy(in meta.col_names),
+        col_nums: words_copy(in meta.col_nums),
+        index_names: names_copy(in meta.index_names),
+        index_tables: names_copy(in meta.index_tables),
+        index_nums: words_copy(in meta.index_nums),
+    }
 }
 
 // Removes the first `n` values.
@@ -511,8 +564,10 @@ fn initialize(inout s.{core, imaged, meta}: Store) -> Result[bool, StoreError] e
 }
 
 // A page from the data file, or `None` when missing or invalid (torn).
-fn lenient_disk(in core: Core, page: u64) -> Result[Option[ChunkSeq[u8]], StoreError]
-    eff [Ffi[QuarryOs]] {
+fn lenient_disk(
+    in core: Core,
+    page: u64
+) -> Result[Option[ChunkSeq[u8]], StoreError] eff [Ffi[QuarryOs]] {
     match read_disk(in core, page) {
         Result::Ok(p) => Result::Ok(p),
         Result::Err(e) => {
@@ -722,7 +777,7 @@ pub fn store_flush(inout s: Store) -> Result[u64, StoreError] eff [Ffi[QuarryOs]
     Result::Ok(s.txns.visible_ts)
 }
 
-fn checkpoint_begin_inner(
+pub fn checkpoint_begin_inner(
     inout s.{checkpoints_begun, ckpt, core, has_ckpt, imaged, txns}: Store
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     log_switch(inout s.core.log, inout s.core.dev)?;
@@ -734,7 +789,7 @@ fn checkpoint_begin_inner(
     Result::Ok(true)
 }
 
-fn checkpoint_finish_inner(
+pub fn checkpoint_finish_inner(
     inout s.{checkpoints_done, ckpt, core, has_ckpt}: Store
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     if !s.has_ckpt {
@@ -762,7 +817,7 @@ fn take_checkpoint_batch(inout pages: ChunkSeq[u64], n: u64) -> ChunkSeq[u64] {
     batch
 }
 
-fn checkpoint_step_inner(
+pub fn checkpoint_step_inner(
     inout s.{checkpoints_done, ckpt, core, has_ckpt}: Store,
     n: u64,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
@@ -793,8 +848,10 @@ pub fn store_checkpoint_begin(inout s: Store) -> Result[bool, StoreError] eff [F
 
 // Writes back up to `pages` pages of the running checkpoint; `true` once it
 // has finished (data file synced, previous log region dropped).
-pub fn store_checkpoint_step(inout s: Store, pages: u64) -> Result[bool, StoreError]
-    eff [Ffi[QuarryOs]] {
+pub fn store_checkpoint_step(
+    inout s: Store,
+    pages: u64
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     check_usable(in s)?;
     let mut n = pages;
     if n < 1 {
@@ -913,17 +970,23 @@ pub fn txn_outcome_error(code: u64) -> StoreError {
         return store_error(StoreErrorKind::NotFound, in "transaction not found");
     }
     if code == ERR_SERIALIZATION {
-        return store_error(StoreErrorKind::Serialization, in "serialization failure");
+        return store_error(
+            StoreErrorKind::Serialization,
+            in "rw-antidependencies would complete a dangerous structure; retry the transaction",
+        );
     }
     if code == ERR_STATE {
-        return store_error(StoreErrorKind::State, in "invalid transaction state");
+        return store_error(StoreErrorKind::State, in "transaction is not active");
     }
     store_error(StoreErrorKind::State, in "transaction error")
 }
 
 pub fn check_store(in s: Store, in txn: Txn) -> Result[bool, StoreError] {
     if txn.store != s.id {
-        return Result::Err(store_error(StoreErrorKind::State, in "transaction from another store"));
+        return Result::Err(store_error(
+            StoreErrorKind::WrongStore,
+            in "transaction of another store"
+        ));
     }
     if txn.finished {
         return Result::Err(store_error(StoreErrorKind::State, in "transaction already finished"));
@@ -931,7 +994,7 @@ pub fn check_store(in s: Store, in txn: Txn) -> Result[bool, StoreError] {
     Result::Ok(true)
 }
 
-fn is_serializable(isolation: Isolation) -> bool {
+pub fn is_serializable(isolation: Isolation) -> bool {
     match isolation {
         Isolation::Snapshot => false,
         Isolation::Serializable => true,
@@ -982,17 +1045,6 @@ pub fn store_commit_read_only(inout s: Store, inout txn: Txn) -> Result[Commit, 
     }
     txn.finished = true;
     Result::Ok(Commit { ts: res.a, lsn: 0, durable: true })
-}
-
-// Commits a transaction. Read-only transactions complete immediately; write
-// commit is not yet ported in @vesper/quarry-store.
-pub fn store_commit(inout s: Store, inout txn: Txn) -> Result[Commit, StoreError] {
-    check_usable(in s)?;
-    check_store(in s, in txn)?;
-    if s.txns.write_count(txn.id) == 0 {
-        return store_commit_read_only(inout s, inout txn);
-    }
-    Result::Err(store_error(StoreErrorKind::State, in "write commit not yet ported"))
 }
 
 // Transaction owners dropped without commit or abort.

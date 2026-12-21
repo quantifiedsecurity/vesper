@@ -6,6 +6,10 @@
 //                                 as the medium of a fresh device
 //   open POOL PAGES LOG_BYTES     open and recover the store
 //   checkpoint | begin | step N | flush | close
+//   txn SLOT ISOLATION            begin a transaction (`si` or `ssi`)
+//   insert SLOT TABLE VALUE..     insert a row (`n`, `u:N`, `i:N`, `f:BITS`,
+//                                 `b:0|1`, `t:HEX`, `x:HEX`)
+//   commit | defer | abort SLOT   commit (durably or not) or abort
 //   crash_after OPS               the device crashes after OPS more operations
 //
 // Each line prints `N NAME ok ...` or `N NAME err KIND: MESSAGE`, then one
@@ -48,18 +52,27 @@ use @vesper/quarry-store::{
     Recovery,
     Store,
     StoreLimits,
+    Commit,
+    Isolation,
+    Txn,
     limits_default,
+    store_abort,
+    store_begin_with,
     store_blank,
     store_checkpoint,
     store_checkpoint_begin,
     store_checkpoint_step,
     store_close,
+    store_commit,
+    store_commit_deferred,
     store_flush,
+    store_insert,
     store_into_device,
     store_open,
     store_stats,
 };
 use @vesper/quarry-store-log::LogTail;
+use @vesper/quarry-txn::{Cell, TAG_BOOL, TAG_BYTES, TAG_F64, TAG_I64, TAG_NULL, TAG_TEXT, TAG_U64};
 use @vesper/tool-kit::{
     Arguments,
     argument,
@@ -102,18 +115,53 @@ const IMAGE_WAL: u64 = 2;
 const OPEN_POOL: u64 = 1;
 const OPEN_PAGES: u64 = 2;
 const OPEN_LOG_BYTES: u64 = 3;
+const OPEN_FANOUT: u64 = 4;
+const OPEN_LEAF_VERSIONS: u64 = 5;
 const ARG_VALUE: u64 = 1;
+const CMD_TXN: Str = "txn";
+const CMD_INSERT: Str = "insert";
+const CMD_COMMIT: Str = "commit";
+const CMD_DEFER: Str = "defer";
+const CMD_ABORT: Str = "abort";
+const ISOLATION_SSI: Str = "ssi";
+const TXN_SLOT: u64 = 1;
+const TXN_ISOLATION: u64 = 2;
+const INSERT_TABLE: u64 = 2;
+const INSERT_VALUES: u64 = 3;
+const TABLE_A: Str = "a";
+const TABLE_B: Str = "b";
+const TABLE_UNKNOWN: Str = "nosuchtable";
+// A value token is a tag letter, a colon and the payload.
+const VALUE_NULL: u8 = 110;
+const VALUE_U64: u8 = 117;
+const VALUE_I64: u8 = 105;
+const VALUE_F64: u8 = 102;
+const VALUE_BOOL: u8 = 98;
+const VALUE_TEXT: u8 = 116;
+const VALUE_BYTES: u8 = 120;
+const VALUE_PAYLOAD: u64 = 2;
+const HEX_PER_BYTE: u64 = 2;
+const HEX_RADIX: u64 = 16;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const DECIMAL_DIGITS: u64 = 10;
 
-// The store, open or not (a store that is not open holds the device).
+// The store, open or not (a store that is not open holds the device), and the
+// transactions by script slot.
 affine struct World {
     store: Store,
     opened: bool,
+    txns: ChunkSeq[Txn],
+    slots: ChunkSeq[u64],
 }
 
 fn blank_world() -> World {
     World {
         store: store_blank(sink device_of_sim(sink sim_new()), limits_default(), STORE_ID),
         opened: false,
+        txns: ChunkSeq::new[Txn](),
+        slots: ChunkSeq::new[u64](),
     }
 }
 
@@ -410,8 +458,179 @@ fn word_or_empty(in words: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
     }
 }
 
-fn step(sink w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) -> World
-    eff [Ffi[StdFs], Ffi[QuarryOs]] {
+fn hex_value(b: u8) -> u64 {
+    if b >= DIGIT_ZERO && b <= DIGIT_NINE {
+        widen_u64(b) -% widen_u64(DIGIT_ZERO)
+    } else {
+        widen_u64(b) -% widen_u64(LOWER_A) +% DECIMAL_DIGITS
+    }
+}
+
+// The cell of value token `token`, appending text and bytes to `bytes`.
+fn value_cell(in token: Slice[u8], inout bytes: ChunkSeq[u8]) -> Cell {
+    let letter = token.try_get(0).unwrap_or(VALUE_NULL);
+    if letter == VALUE_NULL {
+        return Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 };
+    }
+    let mut number: u64 = 0;
+    if letter == VALUE_TEXT || letter == VALUE_BYTES {
+        let off = bytes.len();
+        let mut i = VALUE_PAYLOAD;
+        while i +% 1 < token.len() {
+            bytes.push(wrapping_u8(
+                hex_value(token.try_get(i).unwrap_or(0)) *% HEX_RADIX
+                    +% hex_value(token.try_get(i +% 1).unwrap_or(0))
+            ));
+            i = i +% HEX_PER_BYTE;
+        }
+        let tag = if letter == VALUE_TEXT {
+            TAG_TEXT
+        } else {
+            TAG_BYTES
+        };
+        return Cell { tag, word: 0, off, len: bytes.len() -% off };
+    }
+    if token.len() > VALUE_PAYLOAD {
+        let mut digits = ChunkSeq::new[u8]();
+        for i in VALUE_PAYLOAD..token.len() {
+            digits.push(token.try_get(i).unwrap_or(0));
+        }
+        let _ = parse_decimal(in digits.as_slice(), inout number);
+    }
+    let tag = if letter == VALUE_U64 {
+        TAG_U64
+    } else if letter == VALUE_I64 {
+        TAG_I64
+    } else if letter == VALUE_F64 {
+        TAG_F64
+    } else {
+        TAG_BOOL
+    };
+    Cell { tag, word: number, off: 0, len: 0 }
+}
+
+fn slot_of(in slots: ChunkSeq[u64], slot: u64) -> u64 {
+    let mut found = slots.len();
+    for i in 0..slots.len() {
+        if slots.try_get(i).unwrap_or(0) == slot {
+            found = i;
+        }
+    }
+    found
+}
+
+fn push_commit(inout text: ChunkSeq[u8], c: Commit) {
+    text.extend(in "ok".as_bytes());
+    push_field(inout text, in "ts", c.ts);
+    push_field(inout text, in "lsn", c.lsn);
+    push_flag(inout text, in "durable", c.durable);
+    text.push(LINE_FEED);
+}
+
+// The table an `insert` names: the scripts use `a`, `b` and, for the
+// unknown-table error, anything else.
+fn table_name(in words: Slice[ChunkSeq[u8]]) -> Str {
+    if word_is(in words, INSERT_TABLE, in TABLE_A) {
+        TABLE_A
+    } else if word_is(in words, INSERT_TABLE, in TABLE_B) {
+        TABLE_B
+    } else {
+        TABLE_UNKNOWN
+    }
+}
+
+// The transaction commands; true when `words` was one.
+fn txn_step(
+    inout w: World,
+    in words: Slice[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8]
+) -> bool eff [Ffi[QuarryOs]] {
+    let slot = word_number(in words, TXN_SLOT);
+    if word_is(in words, 0, in CMD_TXN) {
+        let isolation = if word_is(in words, TXN_ISOLATION, in ISOLATION_SSI) {
+            Isolation::Serializable
+        } else {
+            Isolation::Snapshot
+        };
+        match store_begin_with(inout w.store, isolation) {
+            Result::Ok(t) => {
+                text.extend(in "ok".as_bytes());
+                push_field(inout text, in "id", t.id);
+                push_field(inout text, in "snapshot", t.snapshot);
+                text.push(LINE_FEED);
+                w.txns.push(sink t);
+                w.slots.push(slot);
+            },
+            Result::Err(e) => push_error(inout text, in e),
+        }
+        return true;
+    }
+    let is_insert = word_is(in words, 0, in CMD_INSERT);
+    let is_commit = word_is(in words, 0, in CMD_COMMIT);
+    let is_defer = word_is(in words, 0, in CMD_DEFER);
+    let is_abort = word_is(in words, 0, in CMD_ABORT);
+    if !(is_insert || is_commit || is_defer || is_abort) {
+        return false;
+    }
+    let at = slot_of(in w.slots, slot);
+    let mut txn = match w.txns.try_get(at) {
+        Option::Some(t) => t,
+        Option::None => {
+            text.extend(in "no transaction\n".as_bytes());
+            return true;
+        },
+    };
+    if is_insert {
+        let mut cells = ChunkSeq::new[Cell]();
+        let mut bytes = ChunkSeq::new[u8]();
+        let mut i = INSERT_VALUES;
+        while i < words.len() {
+            let token = word_or_empty(in words, i);
+            cells.push(value_cell(in token.as_slice(), inout bytes));
+            i = i +% 1;
+        }
+        let name = table_name(in words);
+        match store_insert(
+            inout w.store,
+            in txn,
+            in name,
+            in cells.as_slice(),
+            in bytes.as_slice()
+        ) {
+            Result::Ok(rowid) => {
+                text.extend(in "ok".as_bytes());
+                push_field(inout text, in "rowid", rowid);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_error(inout text, in e),
+        }
+        return true;
+    }
+    if is_abort {
+        match store_abort(inout w.store, inout txn) {
+            Result::Ok(_) => text.extend(in "ok\n".as_bytes()),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if is_commit {
+        match store_commit(inout w.store, inout txn) {
+            Result::Ok(c) => push_commit(inout text, c),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else {
+        match store_commit_deferred(inout w.store, inout txn) {
+            Result::Ok(c) => push_commit(inout text, c),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    }
+    let _ = w.txns.try_set(at, sink txn);
+    true
+}
+
+fn step(
+    sink w: World,
+    in words: Slice[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8]
+) -> World eff [Ffi[StdFs], Ffi[QuarryOs]] {
     let mut w = w;
     if word_is(in words, 0, in CMD_IMAGE) {
         let data = word_or_empty(in words, IMAGE_DATA);
@@ -431,7 +650,11 @@ fn step(sink w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) 
         limits.pool_frames = word_number(in words, OPEN_POOL);
         limits.max_pages = word_number(in words, OPEN_PAGES);
         limits.log_region_bytes = word_number(in words, OPEN_LOG_BYTES);
-        let World { store, opened: _ } = w;
+        if word_number(in words, OPEN_FANOUT) != 0 {
+            limits.btree_fanout = word_number(in words, OPEN_FANOUT);
+            limits.leaf_max_versions = word_number(in words, OPEN_LEAF_VERSIONS);
+        }
+        let World { store, opened: _, txns, slots } = w;
         let opened = store_open(sink store_into_device(sink store), limits, STORE_ID);
         let Opened { store, ok, error, report } = opened;
         if ok {
@@ -440,10 +663,13 @@ fn step(sink w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) 
         } else {
             push_error(inout text, in error);
         }
-        return World { store, opened: ok };
+        return World { store, opened: ok, txns, slots };
     }
     if !w.opened {
         text.extend(in "err State: not open\n".as_bytes());
+        return w;
+    }
+    if txn_step(inout w, in words, inout text) {
         return w;
     }
     if word_is(in words, 0, in CMD_CHECKPOINT) {

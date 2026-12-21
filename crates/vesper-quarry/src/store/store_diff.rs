@@ -29,7 +29,10 @@ const COMPILER_ENV: &str = "VESPER_COMPILER";
 const RUNFILES_DIR_ENV: &str = "TEST_SRCDIR";
 const RUNFILES_WORKSPACE_ENV: &str = "TEST_WORKSPACE";
 const PROBE: &str = "packages/vesper-quarry-store-probe";
-const SCENARIOS: u64 = 300;
+const SCENARIOS: u64 = 450;
+/// Every `CLEAN_STRIDE`th scenario opens an intact medium, so that its
+/// transactions reach the store.
+const CLEAN_STRIDE: u64 = 3;
 const SEED_STRIDE: u64 = 7919;
 const WORKLOAD_STEPS: u64 = 160;
 const MAX_ACTIVE: usize = 2;
@@ -41,7 +44,6 @@ const MAX_RECOVERY_CRASH_OPS: u64 = 60;
 const POOL_FRAMES: [u64; 3] = [4, 6, 64];
 const OPEN_PAGES: [u64; 4] = [16384, 16384, 16384, 40];
 const LOG_REGION_BYTES: [u64; 3] = [65536, 131072, 524288];
-const MAX_STEPS: u64 = 4;
 const MAX_STEP_PAGES: u64 = 4;
 const CUT_PERCENT: u64 = 60;
 const FNV_OFFSET: u64 = 14_695_981_039_346_656_037;
@@ -59,6 +61,18 @@ const MIN_PREVIOUS: usize = 5;
 const MIN_TAILS: usize = 5;
 const MIN_ERRORS: usize = 5;
 const MIN_CHECKPOINTS: usize = 20;
+const MIN_COMMITS: usize = 500;
+const TXN_STEPS: u64 = 60;
+const MAX_LIVE_TXNS: usize = 3;
+const SMALL_FANOUT: u64 = 3;
+const SMALL_LEAF_VERSIONS: u64 = 4;
+/// Percent of openings that keep the node limits of the default store.
+const DEFAULT_NODES_PERCENT: u64 = 25;
+/// Percent of inserts that give a row of the wrong width.
+const BAD_ROW_PERCENT: u64 = 3;
+const UNKNOWN_TABLE_PERCENT: u64 = 3;
+const UNKNOWN_TABLE: &str = "nosuchtable";
+const ISOLATIONS: [&str; 2] = ["si", "ssi"];
 
 const CMD_IMAGE: &str = "image";
 const CMD_OPEN: &str = "open";
@@ -68,6 +82,11 @@ const CMD_STEP: &str = "step";
 const CMD_FLUSH: &str = "flush";
 const CMD_CLOSE: &str = "close";
 const CMD_CRASH_AFTER: &str = "crash_after";
+const CMD_TXN: &str = "txn";
+const CMD_INSERT: &str = "insert";
+const CMD_COMMIT: &str = "commit";
+const CMD_DEFER: &str = "defer";
+const CMD_ABORT: &str = "abort";
 const WORD_NONE: &str = "-";
 // Word positions of the script commands, counted from the command word at 0.
 const IMAGE_DATA: usize = 1;
@@ -75,7 +94,25 @@ const IMAGE_WAL: usize = 2;
 const OPEN_POOL: usize = 1;
 const OPEN_PAGES_WORD: usize = 2;
 const OPEN_LOG_BYTES: usize = 3;
+const OPEN_FANOUT: usize = 4;
+const OPEN_LEAF_VERSIONS: usize = 5;
 const ARG_VALUE: usize = 1;
+const TXN_SLOT: usize = 1;
+const TXN_ISOLATION: usize = 2;
+const INSERT_TABLE: usize = 2;
+const INSERT_VALUES: usize = 3;
+const ISOLATION_SSI: &str = "ssi";
+const VALUE_SPLIT: char = ':';
+/// Value words are `TAG:PAYLOAD`; a null is `NULL_WORD`.
+const NULL_WORD: &str = "n";
+const U64_TAG: &str = "u";
+const I64_TAG: &str = "i";
+const F64_TAG: &str = "f";
+const BOOL_TAG: &str = "b";
+const TEXT_TAG: &str = "t";
+const BYTES_TAG: &str = "x";
+const HEX_DIGITS_PER_BYTE: usize = 2;
+const HEX_RADIX: u32 = 16;
 
 /// SplitMix64 increment, multipliers and shifts.
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -344,14 +381,14 @@ fn frame_boundaries(wal: &[u8], region_bytes: u64) -> Vec<usize> {
 }
 
 /// The two files of a medium after a crash at a random operation.
-fn medium_of(seed: u64) -> (Vec<u8>, Vec<u8>) {
+fn medium_of(seed: u64, clean: bool) -> (Vec<u8>, Vec<u8>) {
     let mut rng = Rng(seed ^ 0x5851_F42D_4C95_7F2D);
     let mut dev = SimDevice::new();
-    if rng.chance(CRASH_PERCENT) {
+    if !clean && rng.chance(CRASH_PERCENT) {
         dev.crash_after(MIN_CRASH_OPS + rng.below(MAX_CRASH_OPS - MIN_CRASH_OPS));
     }
     workload(&mut dev, seed);
-    let choice = match rng.below(3) {
+    let choice = match if clean { 1 } else { rng.below(3) } {
         0 => CrashChoice::LoseUnsynced,
         1 => CrashChoice::KeepUnsynced,
         _ => CrashChoice::Subset { seed: rng.next() },
@@ -361,7 +398,7 @@ fn medium_of(seed: u64) -> (Vec<u8>, Vec<u8>) {
     let mut wal = visible_bytes(&mut medium, FileId::Wal);
     // The log ends at a frame boundary: complete groups, then frames of a
     // group without its commit.
-    if rng.chance(CUT_PERCENT) {
+    if !clean && rng.chance(CUT_PERCENT) {
         let region_bytes = workload_limits(&mut Rng(seed)).log_region_bytes;
         let cuts = frame_boundaries(&wal, region_bytes);
         if !cuts.is_empty() {
@@ -373,19 +410,19 @@ fn medium_of(seed: u64) -> (Vec<u8>, Vec<u8>) {
 
 // ---- the script ------------------------------------------------------------
 
-fn script_of(seed: u64, data: &Path, wal: &Path) -> String {
+fn script_of(seed: u64, data: &Path, wal: &Path, clean: bool) -> String {
     let mut rng = Rng(seed ^ 0x1405_7B7E_F767_814F);
     let mut s = String::new();
     // Some media lose a file: no data file recovers from the log, no log is
     // refused beside data, and neither is a new store.
-    let (data, wal) = match rng.below(100) {
+    let (data, wal) = match if clean { 99 } else { rng.below(100) } {
         0..=5 => (WORD_NONE.to_string(), WORD_NONE.to_string()),
         6..=10 => (WORD_NONE.to_string(), wal.display().to_string()),
         11..=15 => (data.display().to_string(), WORD_NONE.to_string()),
         _ => (data.display().to_string(), wal.display().to_string()),
     };
     writeln!(s, "{CMD_IMAGE} {data} {wal}").unwrap();
-    if rng.chance(RECOVERY_CRASH_PERCENT) {
+    if !clean && rng.chance(RECOVERY_CRASH_PERCENT) {
         writeln!(
             s,
             "{CMD_CRASH_AFTER} {}",
@@ -393,26 +430,105 @@ fn script_of(seed: u64, data: &Path, wal: &Path) -> String {
         )
         .unwrap();
     }
+    let (fanout, leaf) = if rng.chance(DEFAULT_NODES_PERCENT) {
+        (0, 0)
+    } else {
+        (SMALL_FANOUT, SMALL_LEAF_VERSIONS)
+    };
     writeln!(
         s,
-        "{CMD_OPEN} {} {} {}",
+        "{CMD_OPEN} {} {} {} {fanout} {leaf}",
         rng.pick(&POOL_FRAMES),
         rng.pick(&OPEN_PAGES),
         rng.pick(&LOG_REGION_BYTES)
     )
     .unwrap();
-    for _ in 0..rng.below(MAX_STEPS + 1) {
-        match rng.below(4) {
-            0 => writeln!(s, "{CMD_CHECKPOINT}").unwrap(),
-            1 => writeln!(s, "{CMD_BEGIN}").unwrap(),
-            2 => writeln!(s, "{CMD_STEP} {}", 1 + rng.below(MAX_STEP_PAGES)).unwrap(),
-            _ => writeln!(s, "{CMD_FLUSH}").unwrap(),
-        }
-    }
+    transactions(&mut rng, &mut s);
     if rng.chance(70) {
         writeln!(s, "{CMD_CLOSE}").unwrap();
     }
     s
+}
+
+/// Interleaved transactions, checkpoints and flushes.
+fn transactions(rng: &mut Rng, s: &mut String) {
+    let mut live: Vec<u64> = Vec::new();
+    let mut next = 0u64;
+    for _ in 0..rng.below(TXN_STEPS + 1) {
+        match rng.below(16) {
+            0 | 1 if live.len() < MAX_LIVE_TXNS => {
+                writeln!(s, "{CMD_TXN} {next} {}", rng.pick(&ISOLATIONS)).unwrap();
+                live.push(next);
+                next += 1;
+            }
+            2..=7 if !live.is_empty() => {
+                let slot = live[rng.below(live.len() as u64) as usize];
+                let table = if rng.below(3) == 0 { "b" } else { "a" };
+                let mut row = random_row(rng, table);
+                if rng.chance(BAD_ROW_PERCENT) {
+                    row.pop();
+                }
+                let name = if rng.chance(UNKNOWN_TABLE_PERCENT) {
+                    UNKNOWN_TABLE
+                } else {
+                    table
+                };
+                write!(s, "{CMD_INSERT} {slot} {name}").unwrap();
+                for value in &row {
+                    write!(s, " {}", value_word(value)).unwrap();
+                }
+                s.push('\n');
+            }
+            8..=10 if !live.is_empty() => {
+                let slot = live.remove(rng.below(live.len() as u64) as usize);
+                let command = [CMD_COMMIT, CMD_DEFER, CMD_ABORT][rng.below(3) as usize];
+                writeln!(s, "{command} {slot}").unwrap();
+            }
+            11 => writeln!(s, "{CMD_CHECKPOINT}").unwrap(),
+            12 => writeln!(s, "{CMD_BEGIN}").unwrap(),
+            13 => writeln!(s, "{CMD_STEP} {}", 1 + rng.below(MAX_STEP_PAGES)).unwrap(),
+            14 => writeln!(s, "{CMD_FLUSH}").unwrap(),
+            _ => {}
+        }
+    }
+}
+
+/// The script word for a value: a tag letter and the payload.
+fn value_word(v: &Value) -> String {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let word = |tag: &str, payload: String| format!("{tag}{VALUE_SPLIT}{payload}");
+    match v {
+        Value::Null => NULL_WORD.to_string(),
+        Value::U64(x) => word(U64_TAG, x.to_string()),
+        Value::I64(x) => word(I64_TAG, (*x as u64).to_string()),
+        Value::F64(x) => word(F64_TAG, x.to_bits().to_string()),
+        Value::Bool(x) => word(BOOL_TAG, u64::from(*x).to_string()),
+        Value::Text(t) => word(TEXT_TAG, hex(t.as_bytes())),
+        Value::Bytes(b) => word(BYTES_TAG, hex(b)),
+    }
+}
+
+/// The value a script word names.
+fn word_value(word: &str) -> Value {
+    let Some((tag, payload)) = word.split_once(VALUE_SPLIT) else {
+        return Value::Null;
+    };
+    let number = payload.parse::<u64>().unwrap_or(0);
+    let bytes = || {
+        payload
+            .as_bytes()
+            .chunks(HEX_DIGITS_PER_BYTE)
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), HEX_RADIX).unwrap())
+            .collect::<Vec<u8>>()
+    };
+    match tag {
+        U64_TAG => Value::U64(number),
+        I64_TAG => Value::I64(number as i64),
+        F64_TAG => Value::F64(f64::from_bits(number)),
+        BOOL_TAG => Value::Bool(number == 1),
+        TEXT_TAG => Value::Text(String::from_utf8(bytes()).unwrap()),
+        _ => Value::Bytes(bytes()),
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -447,8 +563,10 @@ struct Run {
     store: Option<Store<Shared>>,
     transcript: String,
     recoveries: Vec<StoreRecovery>,
+    txns: Vec<(u64, super::Txn)>,
     errors: usize,
     checkpoints: usize,
+    commits: usize,
 }
 
 impl Run {
@@ -458,8 +576,10 @@ impl Run {
             store: None,
             transcript: String::new(),
             recoveries: Vec::new(),
+            txns: Vec::new(),
             errors: 0,
             checkpoints: 0,
+            commits: 0,
         }
     }
 
@@ -612,12 +732,16 @@ impl Run {
             CMD_OPEN => {
                 // The device a previous open holds is released first.
                 self.store = None;
-                let limits = StoreLimits {
+                let mut limits = StoreLimits {
                     pool_frames: num(OPEN_POOL) as usize,
                     max_pages: num(OPEN_PAGES_WORD),
                     log_region_bytes: num(OPEN_LOG_BYTES),
                     ..StoreLimits::default()
                 };
+                if num(OPEN_FANOUT) != 0 {
+                    limits.btree_fanout = num(OPEN_FANOUT) as usize;
+                    limits.leaf_max_versions = num(OPEN_LEAF_VERSIONS) as usize;
+                }
                 match Store::open(self.dev.clone(), limits) {
                     Ok((store, report)) => {
                         self.transcript.push_str("ok");
@@ -627,6 +751,9 @@ impl Run {
                     }
                     Err(e) => self.error(&e),
                 }
+            }
+            CMD_TXN | CMD_INSERT | CMD_COMMIT | CMD_DEFER | CMD_ABORT => {
+                self.txn_step(words);
             }
             other => {
                 let Some(store) = self.store.as_mut() else {
@@ -657,6 +784,73 @@ impl Run {
                     Err(e) => self.error(&e),
                 }
             }
+        }
+    }
+}
+
+impl Run {
+    fn txn_step(&mut self, words: &[&str]) {
+        let Some(store) = self.store.as_ref() else {
+            self.transcript.push_str("err State: not open\n");
+            return;
+        };
+        let slot: u64 = words[TXN_SLOT].parse().unwrap();
+        if words[0] == CMD_TXN {
+            let isolation = if words[TXN_ISOLATION] == ISOLATION_SSI {
+                super::Isolation::Serializable
+            } else {
+                super::Isolation::Snapshot
+            };
+            match store.begin_with(isolation) {
+                Ok(txn) => {
+                    writeln!(
+                        self.transcript,
+                        "ok id={} snapshot={}",
+                        txn.id(),
+                        txn.snapshot()
+                    )
+                    .unwrap();
+                    self.txns.push((slot, txn));
+                }
+                Err(e) => self.error(&e),
+            }
+            return;
+        }
+        let Some(at) = self.txns.iter().position(|(s, _)| *s == slot) else {
+            self.transcript.push_str("no transaction\n");
+            return;
+        };
+        if words[0] == CMD_INSERT {
+            let row: Vec<Value> = words[INSERT_VALUES..]
+                .iter()
+                .map(|w| word_value(w))
+                .collect();
+            match store.insert(&mut self.txns[at].1, words[INSERT_TABLE], &row) {
+                Ok(rowid) => writeln!(self.transcript, "ok rowid={rowid}").unwrap(),
+                Err(e) => self.error(&e),
+            }
+            return;
+        }
+        let (_, txn) = self.txns.remove(at);
+        let result = match words[0] {
+            CMD_ABORT => store.abort(txn).map(|()| None),
+            CMD_COMMIT => store.commit(txn).map(Some),
+            _ => store.commit_deferred(txn).map(Some),
+        };
+        match result {
+            Ok(None) => self.transcript.push_str("ok\n"),
+            Ok(Some(c)) => {
+                self.commits += 1;
+                writeln!(
+                    self.transcript,
+                    "ok ts={} lsn={} durable={}",
+                    c.ts,
+                    c.lsn,
+                    u64::from(c.durable)
+                )
+                .unwrap();
+            }
+            Err(e) => self.error(&e),
         }
     }
 }
@@ -723,14 +917,16 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
     let mut tails = 0;
     let mut errors = 0;
     let mut checkpoints = 0;
+    let mut commits = 0;
     for scenario in 0..SCENARIOS {
         let seed = scenario * SEED_STRIDE + 1;
-        let (data, wal) = medium_of(seed);
+        let clean = scenario % CLEAN_STRIDE == 0;
+        let (data, wal) = medium_of(seed, clean);
         let data_path = dir.join(format!("{seed}.data"));
         let wal_path = dir.join(format!("{seed}.wal"));
         std::fs::write(&data_path, &data).unwrap();
         std::fs::write(&wal_path, &wal).unwrap();
-        let script = script_of(seed, &data_path, &wal_path);
+        let script = script_of(seed, &data_path, &wal_path, clean);
         let run = run_rust(&script);
         let script_path = dir.join(format!("{seed}.script"));
         std::fs::write(&script_path, &script).unwrap();
@@ -750,6 +946,7 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         }
         errors += run.errors;
         checkpoints += run.checkpoints;
+        commits += run.commits;
         if got != run.transcript {
             let line = got
                 .lines()
@@ -784,4 +981,5 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         checkpoints >= MIN_CHECKPOINTS,
         "only {checkpoints} checkpoints"
     );
+    assert!(commits >= MIN_COMMITS, "only {commits} commits");
 }
