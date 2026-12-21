@@ -1,8 +1,8 @@
 /-!
 # Vesper Nexus WIT handle table (design §30.4, §30.5)
 
-A model of the generational WIT resource table of `crates/vesper-nexus`
-(`WitResourceTable` there). Slots carry a generation, an owner tenant, the
+A model of the generational WIT resource table of `@vesper/nexus`
+(`wit_table` and its operations). Slots carry a generation, an owner tenant, the
 Component Model lend count and a payload. A guest handle is a pair
 `(idx, gen)` of natural numbers; the guest may present any pair at all.
 
@@ -26,9 +26,10 @@ What is proved, about this model only:
   `transfer_ok_stales`: dropping or transferring an `own` below the
   generation ceiling makes the old handle stale forever.
 
-This is not a theorem about the Rust code. The Rust crate's tests replay
-random operation sequences through `step` below (via
-`lean/NexusHandles/Fixture.lean`) and compare every result.
+This is not a theorem about the implementation. `aspect ci check-nexus-lean-models`
+replays the recorded operation sequences of
+`tests/executable/nexus-kernels/data/table.seq` through `step` below (via
+`lean/NexusHandles/Fixture.lean`) and compares every result with the recording.
 -/
 
 namespace Vesper.NexusHandles

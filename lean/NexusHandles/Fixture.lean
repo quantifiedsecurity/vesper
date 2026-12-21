@@ -3,7 +3,7 @@ import NexusHandles
 /-!
 Stdin driver for the executable table model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-nexus/tests/lean_model.rs` does this):
+Build and run (`aspect ci check-nexus-lean-models` does this):
 
 ```sh
 lean -o "$out/NexusHandles.olean" lean/NexusHandles.lean

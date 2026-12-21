@@ -502,6 +502,31 @@ because the replay restores file contents verbatim and expands `$R` and `$S`
 only in arguments. Check a new recording for the hex of `/home/`
 (`2f686f6d652f`) and `/tmp/` (`2f746d702f`).
 
+## Nexus kernel replays
+
+`tests/executable/nexus-kernels` checks four kernels of `@vesper/nexus`: the WIT resource table, the fuel
+charge, the ring geometry and the runnable queue. It is an executable, because the table runs hundreds of
+thousands of operations; `main` returns a bit for each part that fails.
+
+- `data/kernels.calls` is a `calls v1` golden of `fuel_charge` and `ring_geometry_pages`: ordinary cases,
+  then rows at the top of the word, around a page and around the 32-bit address space. Each row carries the
+  answer of the reference implementation at the tag `rust-compiler-final`. A result is
+  `w<ok>,<remaining>,<consumed>,<exhausted>` or `w<ok>,<pages>`.
+- `data/table.seq` holds sessions of table operations. `init CAPACITY MAX_GENERATION ISSUER` opens a table;
+  each row is `OPERATION => ANSWER | LIVE RETIRED`, in the vocabulary of `lean/NexusHandles/Fixture.lean`
+  (`insert`, `lookup`, `borrow`, `unborrow`, `drop`, `transfer`, `reclaim`; answers `ok`, `ok V`,
+  `ok IDX GEN`, `ok N`, `err NAME`). The answers and counts are those of the resource table at
+  `rust-compiler-final`. Eight sessions of 600 operations are random sequences under a low generation
+  ceiling; three more cover transitions, reclaim order and the generation ceiling. A row outside the
+  vocabulary answers `unknown`.
+- `aspect ci check-nexus-lean-models` audits `lean/NexusHandles.lean` (model identity, theorems, axioms,
+  no proof escape hatch), compiles it, and replays every row of `data/table.seq` through the Lean fixture,
+  so the Lean model, the recorded answers and the Vesper table agree on every operation.
+- `src/main.ves` also defines reference models and compares the kernels with them: 64 seeds of 2,000
+  table operations against a model of live handles, lends and owners, and every sequence of six queue
+  actions at four capacities against a first-in first-out queue. It checks table limits, issuer checks
+  and a fuel overrun against literal answers.
+
 ## Recording more rows
 
 The recorders are patches to the tag, not part of main:

@@ -1,0 +1,1423 @@
+// Checks four kernels of @vesper/nexus: the generational WIT resource table, the fuel charge, the
+// runnable queue and the ring geometry.
+//
+// * data/kernels.calls holds calls of `fuel_charge` and `ring_geometry_pages` with the answers of the
+//   reference implementation at the tag rust-compiler-final ("calls v1").
+// * data/table.seq holds sequences of table operations with the answers of the resource table at that
+//   tag, and the live and retired slot counts after each. The same operations are the input of the
+//   Lean model (`aspect ci check-nexus-lean-models` feeds it to lean/NexusHandles/Fixture.lean).
+// * The random table sequences, the runnable queue and the targeted table tests compare the kernels
+//   with reference models that this file defines.
+//
+// `main` returns one bit for each part that fails, so 0 means every part passes.
+use @vesper/nexus::{
+    BlobSlot,
+    TableCounts,
+    TableToken,
+    WitTable,
+    fuel_charge,
+    ring_geometry_pages,
+    runnable_admit,
+    runnable_next,
+    runnable_preempt,
+    runnable_queue,
+    wit_table,
+    wit_table_begin,
+    wit_table_counts,
+    wit_table_drop,
+    wit_table_end,
+    wit_table_insert,
+    wit_table_lookup,
+    wit_table_reclaim,
+    wit_table_slot,
+    wit_table_transfer,
+    TABLE_STATUS_ACTIVE_BORROWS,
+    TABLE_STATUS_BORROW_OVERFLOW,
+    TABLE_STATUS_FOREIGN_OWNER,
+    TABLE_STATUS_FULL,
+    TABLE_STATUS_GENERATION_EXHAUSTED,
+    TABLE_STATUS_INVALID_HANDLE,
+    TABLE_STATUS_NO_ACTIVE_BORROW,
+    TABLE_STATUS_OK,
+    TABLE_STATUS_UNAUTHORIZED,
+};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_word,
+    index,
+    matches,
+    name,
+    push_words,
+};
+
+// ---------------------------------------------------------------------------
+// Names and limits
+// ---------------------------------------------------------------------------
+
+const FN_FUEL_CHARGE: Str = "fuel_charge";
+const FN_RING_GEOMETRY: Str = "ring_geometry_pages";
+
+// The fewest rows of each function the golden must hold (it holds 25 of each).
+const LEAST_FUEL_CHARGE: u64 = 25;
+const LEAST_RING_GEOMETRY: u64 = 25;
+// The fewest sessions and rows of data/table.seq (it holds 11 sessions and 4,850 rows).
+const LEAST_SESSIONS: u64 = 11;
+const LEAST_ROWS: u64 = 4800;
+
+// The argument positions of the recorded calls.
+const CHARGE_REMAINING: u64 = 0;
+const CHARGE_CONSUMED: u64 = 1;
+const CHARGE_COST: u64 = 2;
+const GEOMETRY_SLOTS: u64 = 0;
+const GEOMETRY_SLOT_BYTES: u64 = 1;
+
+// The number positions of a table operation. Every operation starts with its tenant; `insert` then
+// takes a payload, and the others a handle's slot and generation, with `transfer` adding the tenant
+// that receives it.
+const OPERAND_TENANT: u64 = 0;
+const OPERAND_PAYLOAD: u64 = 1;
+const OPERAND_SLOT: u64 = 1;
+const OPERAND_GENERATION: u64 = 2;
+const OPERAND_DESTINATION: u64 = 3;
+
+// The number positions of `init`.
+const INIT_CAPACITY: u64 = 0;
+const INIT_MAX_GENERATION: u64 = 1;
+const INIT_ISSUER: u64 = 2;
+
+// The bits of the exit status.
+const BIT_CALLS: u64 = 1;
+const BIT_SEQUENCES: u64 = 2;
+const BIT_RANDOM: u64 = 4;
+const BIT_TARGETED: u64 = 8;
+const BIT_QUEUE: u64 = 16;
+const BIT_FUEL: u64 = 32;
+
+// Characters.
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+const COMMENT_MARK: u8 = 35;
+const ASCII_ZERO: u8 = 48;
+const DECIMAL_BASE: u64 = 10;
+
+// Table words.
+const GEN_SHIFT: u32 = 32;
+const LOW_WORD_MASK: u64 = 4294967295;
+const WORD_MAX: u64 = 18446744073709551615;
+const U32_MAX: u32 = 4294967295;
+
+const ARROW: Str = " => ";
+const BAR: Str = " | ";
+const ARROW_LEN: u64 = 4;
+const BAR_LEN: u64 = 3;
+
+const INIT_PREFIX: Str = "init ";
+const VERB_INSERT: Str = "insert";
+const VERB_LOOKUP: Str = "lookup";
+const VERB_BORROW: Str = "borrow";
+const VERB_UNBORROW: Str = "unborrow";
+const VERB_DROP: Str = "drop";
+const VERB_TRANSFER: Str = "transfer";
+const VERB_RECLAIM: Str = "reclaim";
+
+const NAME_INVALID: Str = "invalidOrStale";
+const NAME_UNAUTHORIZED: Str = "unauthorizedTenant";
+const NAME_ACTIVE_BORROWS: Str = "activeBorrows";
+const NAME_NO_ACTIVE_BORROW: Str = "noActiveBorrow";
+const NAME_BORROW_OVERFLOW: Str = "borrowOverflow";
+const NAME_FULL: Str = "tableFull";
+const NAME_GENERATION_EXHAUSTED: Str = "generationExhausted";
+const NAME_UNMODELLED: Str = "unmodelled";
+const TEXT_OK: Str = "ok";
+const OK_PREFIX: Str = "ok ";
+const TEXT_ERR: Str = "err ";
+const TEXT_UNKNOWN: Str = "unknown";
+
+// The status of a row that no operation answers.
+const STATUS_UNKNOWN: u32 = 9999;
+
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    w.try_get(i).unwrap_or(0)
+}
+
+fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    b.try_get(i).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+fn push_text(inout o: ChunkSeq[u8], in s: Str) {
+    let b = s.as_bytes();
+    for i in 0..b.len() {
+        o.push(byte_at(in b, i));
+    }
+}
+
+fn push_decimal(inout o: ChunkSeq[u8], v: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = v;
+    digits.push(wrapping_u8(widen_u64(ASCII_ZERO) +% (rest % DECIMAL_BASE)));
+    rest = rest / DECIMAL_BASE;
+    while rest != 0 {
+        digits.push(wrapping_u8(widen_u64(ASCII_ZERO) +% (rest % DECIMAL_BASE)));
+        rest = rest / DECIMAL_BASE;
+    }
+    let mut k = digits.len();
+    while k != 0 {
+        k = k -% 1;
+        o.push(byte_at(in digits.as_slice(), k));
+    }
+}
+
+fn parse_decimal(in b: Slice[u8]) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..b.len() {
+        v = v *% DECIMAL_BASE +% (widen_u64(byte_at(in b, i)) -% widen_u64(ASCII_ZERO));
+    }
+    v
+}
+
+// The end of the line that starts at `at`.
+fn line_end(in b: Slice[u8], at: u64) -> u64 {
+    let mut e = at;
+    while e < b.len() && byte_at(in b, e) != LINE_FEED {
+        e = e +% 1;
+    }
+    e
+}
+
+// The end of the token that starts at `at`: the next space, or the end.
+fn token_end(in b: Slice[u8], at: u64) -> u64 {
+    let mut e = at;
+    while e < b.len() && byte_at(in b, e) != SPACE {
+        e = e +% 1;
+    }
+    e
+}
+
+// Whether `pat` occurs in `b` at `at`.
+fn occurs_at(in b: Slice[u8], at: u64, in pat: Str) -> bool {
+    let p = pat.as_bytes();
+    if at +% p.len() > b.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if byte_at(in b, at +% i) != byte_at(in p, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The first place `pat` occurs in `b`, or the length of `b`.
+fn find(in b: Slice[u8], in pat: Str) -> u64 {
+    let mut at: u64 = 0;
+    while at < b.len() {
+        if occurs_at(in b, at, in pat) {
+            return at;
+        }
+        at = at +% 1;
+    }
+    b.len()
+}
+
+// The numbers after the first token of an operation.
+fn numbers(in op: Slice[u8]) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    let mut at = token_end(in op, 0);
+    while at < op.len() {
+        let start = at +% 1;
+        let end = token_end(in op, start);
+        words.push(parse_decimal(in op[start..end]));
+        at = end;
+    }
+    words
+}
+
+// ---------------------------------------------------------------------------
+// The table under its Fail handler
+// ---------------------------------------------------------------------------
+
+fn try_open(issuer: u64, capacity: u64, max_generation: u32) -> Result[WitTable, u32] {
+    handle Fail[u32] in {
+        Result::Ok[WitTable, u32](wit_table(issuer, capacity, max_generation))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[WitTable, u32](e),
+    }
+}
+
+fn try_insert(inout t: WitTable, tenant: u64, value: u64) -> Result[TableToken, u32] {
+    handle Fail[u32] in {
+        Result::Ok[TableToken, u32](wit_table_insert(inout t, tenant, value))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[TableToken, u32](e),
+    }
+}
+
+fn try_lookup(in t: WitTable, tenant: u64, token: TableToken) -> Result[u64, u32] {
+    handle Fail[u32] in {
+        Result::Ok[u64, u32](wit_table_lookup(in t, tenant, token))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u32](e),
+    }
+}
+
+fn try_begin(inout t: WitTable, tenant: u64, token: TableToken) -> Result[u64, u32] {
+    handle Fail[u32] in {
+        wit_table_begin(inout t, tenant, token);
+        Result::Ok[u64, u32](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u32](e),
+    }
+}
+
+fn try_end(inout t: WitTable, tenant: u64, token: TableToken) -> Result[u64, u32] {
+    handle Fail[u32] in {
+        wit_table_end(inout t, tenant, token);
+        Result::Ok[u64, u32](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u32](e),
+    }
+}
+
+fn try_drop(inout t: WitTable, tenant: u64, token: TableToken) -> Result[u64, u32] {
+    handle Fail[u32] in {
+        Result::Ok[u64, u32](wit_table_drop(inout t, tenant, token))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u32](e),
+    }
+}
+
+fn try_transfer(
+    inout t: WitTable,
+    from: u64,
+    token: TableToken,
+    to: u64
+) -> Result[TableToken, u32] {
+    handle Fail[u32] in {
+        Result::Ok[TableToken, u32](wit_table_transfer(inout t, from, token, to))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[TableToken, u32](e),
+    }
+}
+
+fn try_reclaim(inout t: WitTable, tenant: u64) -> Result[ChunkSeq[u64], u32] {
+    handle Fail[u32] in {
+        Result::Ok[ChunkSeq[u64], u32](wit_table_reclaim(inout t, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u64], u32](e),
+    }
+}
+
+fn try_slot(in t: WitTable, slot: u64) -> Result[BlobSlot, u32] {
+    handle Fail[u32] in {
+        Result::Ok[BlobSlot, u32](wit_table_slot(in t, slot))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[BlobSlot, u32](e),
+    }
+}
+
+// The guest word of a handle: the generation above the index.
+fn raw_of(slot: u64, generation: u64) -> u64 {
+    wrapping_shl_u64(generation, GEN_SHIFT) | slot
+}
+
+fn index_of(raw: u64) -> u64 {
+    raw & LOW_WORD_MASK
+}
+
+fn generation_of(raw: u64) -> u64 {
+    wrapping_shr_u64(raw, GEN_SHIFT)
+}
+
+fn token_at(issuer: u64, slot: u64, generation: u64) -> TableToken {
+    TableToken { issuer, raw: raw_of(slot, generation) }
+}
+
+// The Lean model's name of a status.
+fn status_name(status: u32) -> Str {
+    if status == TABLE_STATUS_INVALID_HANDLE {
+        NAME_INVALID
+    } else if status == TABLE_STATUS_UNAUTHORIZED {
+        NAME_UNAUTHORIZED
+    } else if status == TABLE_STATUS_ACTIVE_BORROWS {
+        NAME_ACTIVE_BORROWS
+    } else if status == TABLE_STATUS_NO_ACTIVE_BORROW {
+        NAME_NO_ACTIVE_BORROW
+    } else if status == TABLE_STATUS_BORROW_OVERFLOW {
+        NAME_BORROW_OVERFLOW
+    } else if status == TABLE_STATUS_FULL {
+        NAME_FULL
+    } else if status == TABLE_STATUS_GENERATION_EXHAUSTED {
+        NAME_GENERATION_EXHAUSTED
+    } else {
+        NAME_UNMODELLED
+    }
+}
+
+fn push_error(inout o: ChunkSeq[u8], status: u32) {
+    push_text(inout o, in TEXT_ERR);
+    push_text(inout o, in status_name(status));
+}
+
+fn push_token(inout o: ChunkSeq[u8], token: TableToken) {
+    push_text(inout o, in OK_PREFIX);
+    push_decimal(inout o, index_of(token.raw));
+    o.push(SPACE);
+    push_decimal(inout o, generation_of(token.raw));
+}
+
+// ---------------------------------------------------------------------------
+// The sequences
+// ---------------------------------------------------------------------------
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    a.eq(in b)
+}
+
+// Runs one operation of the Lean model's vocabulary and writes its answer; returns the status of an
+// error, TABLE_STATUS_OK for an answer, or STATUS_UNKNOWN for a line that is no operation.
+fn execute(inout t: WitTable, issuer: u64, in op: Slice[u8], inout o: ChunkSeq[u8]) -> u32 {
+    let verb = op[0..token_end(in op, 0)];
+    let n = numbers(in op);
+    let w = n.as_slice();
+    let tenant = word_at(in w, OPERAND_TENANT);
+    if same(in verb, in VERB_INSERT.as_bytes()) {
+        return match try_insert(inout t, tenant, word_at(in w, OPERAND_PAYLOAD)) {
+            Result::Ok(token) => {
+                push_token(inout o, token);
+                TABLE_STATUS_OK
+            },
+            Result::Err(s) => {
+                push_error(inout o, s);
+                s
+            },
+        };
+    }
+    let token = token_at(issuer, word_at(in w, OPERAND_SLOT), word_at(in w, OPERAND_GENERATION));
+    if same(in verb, in VERB_LOOKUP.as_bytes()) || same(in verb, in VERB_DROP.as_bytes()) {
+        let r = if same(in verb, in VERB_LOOKUP.as_bytes()) {
+            try_lookup(in t, tenant, token)
+        } else {
+            try_drop(inout t, tenant, token)
+        };
+        return match r {
+            Result::Ok(v) => {
+                push_text(inout o, in OK_PREFIX);
+                push_decimal(inout o, v);
+                TABLE_STATUS_OK
+            },
+            Result::Err(s) => {
+                push_error(inout o, s);
+                s
+            },
+        };
+    }
+    if same(in verb, in VERB_BORROW.as_bytes()) || same(in verb, in VERB_UNBORROW.as_bytes()) {
+        let r = if same(in verb, in VERB_BORROW.as_bytes()) {
+            try_begin(inout t, tenant, token)
+        } else {
+            try_end(inout t, tenant, token)
+        };
+        return match r {
+            Result::Ok(_) => {
+                push_text(inout o, in TEXT_OK);
+                TABLE_STATUS_OK
+            },
+            Result::Err(s) => {
+                push_error(inout o, s);
+                s
+            },
+        };
+    }
+    if same(in verb, in VERB_TRANSFER.as_bytes()) {
+        return match try_transfer(inout t, tenant, token, word_at(in w, OPERAND_DESTINATION)) {
+            Result::Ok(moved) => {
+                push_token(inout o, moved);
+                TABLE_STATUS_OK
+            },
+            Result::Err(s) => {
+                push_error(inout o, s);
+                s
+            },
+        };
+    }
+    if same(in verb, in VERB_RECLAIM.as_bytes()) {
+        return match try_reclaim(inout t, tenant) {
+            Result::Ok(values) => {
+                push_text(inout o, in OK_PREFIX);
+                push_decimal(inout o, values.len());
+                TABLE_STATUS_OK
+            },
+            Result::Err(s) => {
+                push_error(inout o, s);
+                s
+            },
+        };
+    }
+    push_text(inout o, in TEXT_UNKNOWN);
+    STATUS_UNKNOWN
+}
+
+// How many rows of each outcome the sequences hold.
+struct Seen {
+    rows: u64,
+    sessions: u64,
+    invalid: u64,
+    unauthorized: u64,
+    active_borrows: u64,
+    no_active_borrow: u64,
+    full: u64,
+    exhausted: u64,
+    inserted: u64,
+}
+
+fn note(
+    inout seen.{
+        active_borrows,
+        exhausted,
+        full,
+        inserted,
+        invalid,
+        no_active_borrow,
+        unauthorized
+    }: Seen,
+    status: u32,
+) {
+    if status == TABLE_STATUS_OK {
+        seen.inserted = seen.inserted +% 1;
+    } else if status == TABLE_STATUS_INVALID_HANDLE {
+        seen.invalid = seen.invalid +% 1;
+    } else if status == TABLE_STATUS_UNAUTHORIZED {
+        seen.unauthorized = seen.unauthorized +% 1;
+    } else if status == TABLE_STATUS_ACTIVE_BORROWS {
+        seen.active_borrows = seen.active_borrows +% 1;
+    } else if status == TABLE_STATUS_NO_ACTIVE_BORROW {
+        seen.no_active_borrow = seen.no_active_borrow +% 1;
+    } else if status == TABLE_STATUS_FULL {
+        seen.full = seen.full +% 1;
+    } else if status == TABLE_STATUS_GENERATION_EXHAUSTED {
+        seen.exhausted = seen.exhausted +% 1;
+    }
+}
+
+// The slot counts as the golden writes them: live, a space, retired.
+fn push_counts(inout o: ChunkSeq[u8], c: TableCounts) {
+    push_decimal(inout o, c.live);
+    o.push(SPACE);
+    push_decimal(inout o, c.retired);
+}
+
+fn replay_sequences() -> bool {
+    let text = include_str("data/table.seq").as_bytes();
+    let mut table = match try_open(0, 0, U32_MAX) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let mut issuer: u64 = 0;
+    let mut seen = Seen {
+        rows: 0,
+        sessions: 0,
+        invalid: 0,
+        unauthorized: 0,
+        active_borrows: 0,
+        no_active_borrow: 0,
+        full: 0,
+        exhausted: 0,
+        inserted: 0,
+    };
+    let mut passed = true;
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let end = line_end(in text, at);
+        let line = text[at..end];
+        at = end +% 1;
+        if line.is_empty() || byte_at(in line, 0) == COMMENT_MARK {
+            continue;
+        }
+        if occurs_at(in line, 0, in INIT_PREFIX) {
+            let n = numbers(in line);
+            issuer = word_at(in n.as_slice(), INIT_ISSUER);
+            match try_open(
+                issuer,
+                word_at(in n.as_slice(), INIT_CAPACITY),
+                wrapping_u32(word_at(in n.as_slice(), INIT_MAX_GENERATION))
+            ) {
+                Result::Ok(t) => {
+                    table = t;
+                },
+                Result::Err(_) => {
+                    passed = false;
+                },
+            }
+            seen.sessions = seen.sessions +% 1;
+            continue;
+        }
+        let arrow = find(in line, in ARROW);
+        let bar = find(in line, in BAR);
+        let op = line[0..arrow];
+        let counted = bar < line.len();
+        let want_end = if counted { bar } else { line.len() };
+        let want = line[(arrow +% ARROW_LEN)..want_end];
+        let mut got = ChunkSeq::new[u8]();
+        let status = execute(inout table, issuer, in op, inout got);
+        note(inout seen, status);
+        seen.rows = seen.rows +% 1;
+        if !same(in got.as_slice(), in want) {
+            passed = false;
+        }
+        if counted {
+            let mut counts = ChunkSeq::new[u8]();
+            push_counts(inout counts, wit_table_counts(in table));
+            if !same(in counts.as_slice(), in line[(bar +% BAR_LEN)..line.len()]) {
+                passed = false;
+            }
+        }
+    }
+    passed
+        && seen.sessions >= LEAST_SESSIONS
+        && seen.rows >= LEAST_ROWS
+        && seen.inserted > 0
+        && seen.invalid > 0
+        && seen.unauthorized > 0
+        && seen.active_borrows > 0
+        && seen.no_active_borrow > 0
+        && seen.full > 0
+        && seen.exhausted > 0
+}
+
+// ---------------------------------------------------------------------------
+// The calls of the fuel charge and the ring geometry
+// ---------------------------------------------------------------------------
+
+fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn flag(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+fn check_charge(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let r = fuel_charge(
+        arg_word(in text, in ix, c, CHARGE_REMAINING),
+        arg_word(in text, in ix, c, CHARGE_CONSUMED),
+        arg_word(in text, in ix, c, CHARGE_COST)
+    );
+    let mut w = ChunkSeq::new[u64]();
+    w.push(flag(r.ok));
+    w.push(r.remaining);
+    w.push(r.consumed);
+    w.push(r.exhausted_remaining);
+    let mut got = ChunkSeq::new[u8]();
+    push_words(inout got, in w.as_slice());
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn check_geometry(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let r = ring_geometry_pages(
+        arg_word(in text, in ix, c, GEOMETRY_SLOTS),
+        arg_word(in text, in ix, c, GEOMETRY_SLOT_BYTES)
+    );
+    let mut w = ChunkSeq::new[u64]();
+    w.push(flag(r.ok));
+    w.push(r.pages);
+    let mut got = ChunkSeq::new[u8]();
+    push_words(inout got, in w.as_slice());
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn replay_calls() -> bool {
+    let text = include_str("data/kernels.calls").as_bytes();
+    let ix = index(in text);
+    let mut charges: u64 = 0;
+    let mut geometries: u64 = 0;
+    let mut passed = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        let (a, b) = name(in text, c);
+        let function = text[a..b];
+        if same(in function, in FN_FUEL_CHARGE.as_bytes()) {
+            charges = charges +% 1;
+            passed = passed && check_charge(in text, in ix, c);
+        } else if same(in function, in FN_RING_GEOMETRY.as_bytes()) {
+            geometries = geometries +% 1;
+            passed = passed && check_geometry(in text, in ix, c);
+        } else {
+            passed = false;
+        }
+    }
+    passed && charges >= LEAST_FUEL_CHARGE && geometries >= LEAST_RING_GEOMETRY
+}
+
+// ---------------------------------------------------------------------------
+// The fuel charge: the tests with literal answers
+// ---------------------------------------------------------------------------
+
+// A charge that is over budget drains the meter and fails, so the guest cannot squeeze in extra
+// work with smaller charges; a charge of zero still succeeds afterwards.
+fn charge_drains_on_overrun() -> bool {
+    let first = fuel_charge(10, 0, 4);
+    let over = fuel_charge(first.remaining, first.consumed, 7);
+    let again = fuel_charge(over.remaining, over.consumed, 1);
+    let zero = fuel_charge(again.remaining, again.consumed, 0);
+    first.ok
+        && first.remaining == 6
+        && first.consumed == 4
+        && !over.ok
+        && over.exhausted_remaining == 6
+        && over.remaining == 0
+        && over.consumed == 10
+        && !again.ok
+        && again.exhausted_remaining == 0
+        && again.consumed == 10
+        && zero.ok
+        && zero.remaining == 0
+        && zero.consumed == 10
+}
+
+// ---------------------------------------------------------------------------
+// The runnable queue against a first-in first-out reference
+// ---------------------------------------------------------------------------
+
+// The reference: jobs in the order they were admitted or preempted.
+struct Fifo {
+    jobs: ChunkSeq[u64],
+    head: u64,
+}
+
+fn same_pick(a: Option[u64], b: Option[u64]) -> bool {
+    match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => x == y,
+            Option::None => false,
+        },
+        Option::None => match b {
+            Option::Some(_) => false,
+            Option::None => true,
+        },
+    }
+}
+
+fn fifo_push(inout q.{jobs}: Fifo, job: u64) {
+    q.jobs.push(job);
+}
+
+fn fifo_pop(inout q: Fifo) -> Option[u64] {
+    match q.jobs.try_get(q.head) {
+        Option::Some(job) => {
+            q.head = q.head +% 1;
+            Option::Some(job)
+        },
+        Option::None => Option::None,
+    }
+}
+
+const ACTION_ADMIT_ZERO: u64 = 0;
+const ACTION_ADMIT_NEXT: u64 = 1;
+const ACTION_ADMIT_MAX: u64 = 2;
+const ACTION_PREEMPT: u64 = 3;
+const ACTION_FINISH: u64 = 4;
+const ACTION_COUNT: u64 = 5;
+// Every sequence of this many actions, for each capacity.
+const QUEUE_DEPTH: u64 = 6;
+const QUEUE_TENANT: u64 = 42;
+const CAPACITY_COUNT: u64 = 4;
+const CAPACITY_ONE: u64 = 1;
+const CAPACITY_THREE: u64 = 3;
+const CAPACITY_SIXTEEN: u64 = 16;
+// 4 capacities of 5^6 sequences.
+const QUEUE_CASES: u64 = 62500;
+
+fn capacity_at(i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else if i == 1 {
+        CAPACITY_ONE
+    } else if i == 2 {
+        CAPACITY_THREE
+    } else {
+        CAPACITY_SIXTEEN
+    }
+}
+
+fn pow(base: u64, exponent: u64) -> u64 {
+    let mut v: u64 = 1;
+    for _ in 0..exponent {
+        v = v *% base;
+    }
+    v
+}
+
+// One sequence of actions on the reference and on the queue, which must agree on every pick.
+fn queue_case(capacity: u64, code: u64) -> bool {
+    let mut reference = Fifo { jobs: ChunkSeq::new[u64](), head: 0 };
+    let mut port = runnable_queue(capacity);
+    let mut sequence = code;
+    for step in 0..QUEUE_DEPTH {
+        let action = sequence % ACTION_COUNT;
+        sequence = sequence / ACTION_COUNT;
+        if action == ACTION_PREEMPT || action == ACTION_FINISH {
+            let expected = fifo_pop(inout reference);
+            let actual = runnable_next(inout port);
+            if !same_pick(expected, actual) {
+                return false;
+            }
+            if let Option::Some(token) = expected {
+                if action == ACTION_PREEMPT {
+                    fifo_push(inout reference, token);
+                    runnable_preempt(inout port, token);
+                }
+            }
+        } else {
+            let job = if action == ACTION_ADMIT_ZERO {
+                0
+            } else if action == ACTION_ADMIT_NEXT {
+                step +% 1
+            } else {
+                WORD_MAX
+            };
+            fifo_push(inout reference, job);
+            runnable_admit(inout port, job, QUEUE_TENANT);
+        }
+    }
+    loop {
+        let expected = fifo_pop(inout reference);
+        let actual = runnable_next(inout port);
+        if !same_pick(expected, actual) {
+            return false;
+        }
+        if let Option::None = expected {
+            return true;
+        }
+    }
+}
+
+fn queue_matches_fifo() -> bool {
+    let sequences = pow(ACTION_COUNT, QUEUE_DEPTH);
+    let mut cases: u64 = 0;
+    for i in 0..CAPACITY_COUNT {
+        for code in 0..sequences {
+            if !queue_case(capacity_at(i), code) {
+                return false;
+            }
+            cases = cases +% 1;
+        }
+    }
+    cases == QUEUE_CASES
+}
+
+// A preempted job goes behind the others, and the queue empties in order.
+fn queue_requeues_preempted_jobs() -> bool {
+    let mut q = runnable_queue(2);
+    runnable_admit(inout q, 0, 1);
+    runnable_admit(inout q, 1, 2);
+    let first = runnable_next(inout q);
+    if !same_pick(first, Option::Some(0)) {
+        return false;
+    }
+    runnable_preempt(inout q, 0);
+    let second = runnable_next(inout q);
+    let third = runnable_next(inout q);
+    let last = runnable_next(inout q);
+    same_pick(second, Option::Some(1))
+        && same_pick(third, Option::Some(0))
+        && same_pick(last, Option::None)
+}
+
+// ---------------------------------------------------------------------------
+// The random table sequences against a reference model
+// ---------------------------------------------------------------------------
+
+const RNG_SEED: u64 = 11400714819323198485;
+const RNG_LEFT: u32 = 13;
+const RNG_RIGHT: u32 = 7;
+const RNG_LEFT_AGAIN: u32 = 17;
+const RANDOM_SEEDS: u64 = 64;
+const RANDOM_STEPS: u64 = 2000;
+const RANDOM_CAPACITY: u64 = 16;
+const RANDOM_TENANTS: u64 = 3;
+const RANDOM_ISSUER: u64 = 17;
+const ACTION_KINDS: u64 = 9;
+const CANDIDATE_KINDS: u64 = 4;
+// The actions of a step, by the draw below ACTION_KINDS. The last one, for every other draw, ends a
+// lend on a candidate that may have none.
+const TABLE_ACTION_INSERT_LAST: u64 = 1;
+const TABLE_ACTION_LOOKUP: u64 = 2;
+const TABLE_ACTION_DROP: u64 = 3;
+const TABLE_ACTION_BORROW_FIRST: u64 = 4;
+const TABLE_ACTION_BORROW_LAST: u64 = 5;
+const TABLE_ACTION_END_BORROW: u64 = 6;
+const TABLE_ACTION_TRANSFER: u64 = 7;
+// The draws that pick a handle issued before, then a forged neighbour of one; any other draw is any word.
+const CANDIDATE_ISSUED_FIRST: u64 = 0;
+const CANDIDATE_ISSUED_LAST: u64 = 1;
+const CANDIDATE_FORGED: u64 = 2;
+// A borrow takes a held owner when this draw is 0, and then borrows as another tenant when the second
+// draw is 0.
+const BORROW_SOURCE_KINDS: u64 = 2;
+const BORROW_TENANT_KINDS: u64 = 4;
+const FORGE_SPAN: u64 = 3;
+// Outcomes the sequences must each reach more than this many times.
+const OUTCOME_FLOOR: u64 = 100;
+const OUTCOMES: u64 = 8;
+const OUTCOME_FULL: u64 = 0;
+const OUTCOME_DROP_OK: u64 = 1;
+const OUTCOME_DROP_BLOCKED: u64 = 2;
+const OUTCOME_BORROW_OK: u64 = 3;
+const OUTCOME_BORROW_UNAUTHORIZED: u64 = 4;
+const OUTCOME_BORROW_REFUSED: u64 = 5;
+const OUTCOME_TRANSFER_OK: u64 = 6;
+const OUTCOME_TRANSFER_BLOCKED: u64 = 7;
+
+fn random_token(raw: u64) -> TableToken {
+    TableToken { issuer: RANDOM_ISSUER, raw }
+}
+
+struct Rng {
+    state: u64,
+}
+
+fn rng_next(inout r: Rng) -> u64 {
+    r.state = r.state ^ wrapping_shl_u64(r.state, RNG_LEFT);
+    r.state = r.state ^ wrapping_shr_u64(r.state, RNG_RIGHT);
+    r.state = r.state ^ wrapping_shl_u64(r.state, RNG_LEFT_AGAIN);
+    r.state
+}
+
+fn rng_below(inout r: Rng, n: u64) -> u64 {
+    let word = rng_next(inout r);
+    if n == 0 { 0 } else { word % n }
+}
+
+// A handle the model holds: the guest word, the tenant that owns it, the payload and the lends.
+copy struct Live {
+    raw: u64,
+    tenant: u64,
+    value: u64,
+    lends: u64,
+}
+
+// An owner or a borrow the test holds.
+copy struct Held {
+    raw: u64,
+    tenant: u64,
+}
+
+struct Model {
+    live: ChunkSeq[Live],
+    ever: ChunkSeq[u64],
+    owners: ChunkSeq[Held],
+    borrows: ChunkSeq[Held],
+}
+
+fn model_find(in m: Model, raw: u64) -> u64 {
+    let live = m.live.as_slice();
+    for i in 0..live.len() {
+        if let Option::Some(e) = live.try_get(i) {
+            if e.raw == raw {
+                return i;
+            }
+        }
+    }
+    live.len()
+}
+
+fn model_ever_has(in m: Model, raw: u64) -> bool {
+    let ever = m.ever.as_slice();
+    for i in 0..ever.len() {
+        if word_at(in ever, i) == raw {
+            return true;
+        }
+    }
+    false
+}
+
+// What a lookup of `raw` as `tenant` must answer: the status, and the payload when it succeeds.
+fn model_lookup(in m: Model, tenant: u64, raw: u64) -> (u32, u64) {
+    let at = model_find(in m, raw);
+    match m.live.try_get(at) {
+        Option::None => (TABLE_STATUS_INVALID_HANDLE, 0),
+        Option::Some(e) => {
+            if e.tenant != tenant {
+                (TABLE_STATUS_UNAUTHORIZED, 0)
+            } else {
+                (TABLE_STATUS_OK, e.value)
+            }
+        },
+    }
+}
+
+fn model_lends(in m: Model, raw: u64) -> u64 {
+    match m.live.try_get(model_find(in m, raw)) {
+        Option::Some(e) => e.lends,
+        Option::None => 0,
+    }
+}
+
+fn model_set_lends(inout m: Model, raw: u64, lends: u64) {
+    let at = model_find(in m, raw);
+    if let Option::Some(e) = m.live.try_get(at) {
+        m.live.try_set(at, Live { raw: e.raw, tenant: e.tenant, value: e.value, lends });
+    }
+}
+
+fn model_remove_live(inout m: Model, raw: u64) {
+    let at = model_find(in m, raw);
+    if at < m.live.len() {
+        if let Option::Some(last) = m.live.pop() {
+            if at < m.live.len() {
+                m.live.try_set(at, last);
+            }
+        }
+    }
+}
+
+fn held_remove(inout held: ChunkSeq[Held], at: u64) -> Held {
+    let nothing = Held { raw: 0, tenant: 0 };
+    let picked = held.try_get(at).unwrap_or(nothing);
+    if let Option::Some(last) = held.pop() {
+        if at < held.len() {
+            held.try_set(at, last);
+        }
+    }
+    picked
+}
+
+// A handle to try: one issued before (live or stale), a forged neighbour of one, or any word.
+fn candidate(inout rng: Rng, in m: Model) -> u64 {
+    let kind = rng_below(inout rng, CANDIDATE_KINDS);
+    let issued = m.ever.len();
+    if (kind == CANDIDATE_ISSUED_FIRST || kind == CANDIDATE_ISSUED_LAST) && issued > 0 {
+        let pick = rng_below(inout rng, issued);
+        return word_at(in m.ever.as_slice(), pick);
+    }
+    if kind == CANDIDATE_FORGED && issued > 0 {
+        let pick = rng_below(inout rng, issued);
+        let raw = word_at(in m.ever.as_slice(), pick);
+        let slot_flip = rng_below(inout rng, FORGE_SPAN);
+        let generation_step = rng_below(inout rng, FORGE_SPAN);
+        let slot = index_of(raw) ^ slot_flip;
+        let generation = (generation_of(raw) +% generation_step) & LOW_WORD_MASK;
+        return raw_of(slot, generation);
+    }
+    rng_next(inout rng)
+}
+
+fn bump(inout seen: ChunkSeq[u64], at: u64) {
+    let n = word_at(in seen.as_slice(), at);
+    seen.try_set(at, n +% 1);
+}
+
+// Compares the table with the model: the live count, and every live slot.
+fn table_matches_model(in t: WitTable, in m: Model) -> bool {
+    if wit_table_counts(in t).live != m.live.len() {
+        return false;
+    }
+    let live = m.live.as_slice();
+    for i in 0..live.len() {
+        if let Option::Some(e) = live.try_get(i) {
+            match try_slot(in t, index_of(e.raw)) {
+                Result::Ok(s) => {
+                    if !s.live
+                        || widen_u64(s.generation) != generation_of(e.raw)
+                        || s.tenant != e.tenant
+                        || widen_u64(s.borrows) != e.lends
+                        || s.value != e.value
+                    {
+                        return false;
+                    }
+                },
+                Result::Err(_) => {
+                    return false;
+                },
+            }
+        }
+    }
+    true
+}
+
+fn random_sequence(seed: u64, inout seen: ChunkSeq[u64]) -> bool {
+    let mut rng = Rng { state: RNG_SEED ^ seed };
+    let mut t = match try_open(RANDOM_ISSUER, RANDOM_CAPACITY, U32_MAX) {
+        Result::Ok(table) => table,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let mut m = Model {
+        live: ChunkSeq::new[Live](),
+        ever: ChunkSeq::new[u64](),
+        owners: ChunkSeq::new[Held](),
+        borrows: ChunkSeq::new[Held](),
+    };
+    for step in 0..RANDOM_STEPS {
+        let tenant = rng_below(inout rng, RANDOM_TENANTS);
+        let kind = rng_below(inout rng, ACTION_KINDS);
+        if kind <= TABLE_ACTION_INSERT_LAST {
+            let r = try_insert(inout t, tenant, step);
+            if m.live.len() == RANDOM_CAPACITY {
+                match r {
+                    Result::Ok(_) => {
+                        return false;
+                    },
+                    Result::Err(s) => {
+                        if s != TABLE_STATUS_FULL {
+                            return false;
+                        }
+                    },
+                }
+                bump(inout seen, OUTCOME_FULL);
+            } else {
+                match r {
+                    Result::Ok(token) => {
+                        if token.issuer != RANDOM_ISSUER
+                            || model_find(in m, token.raw) != m.live.len()
+                            || model_ever_has(in m, token.raw)
+                        {
+                            return false;
+                        }
+                        m.live.push(Live { raw: token.raw, tenant, value: step, lends: 0 });
+                        m.ever.push(token.raw);
+                        m.owners.push(Held { raw: token.raw, tenant });
+                    },
+                    Result::Err(_) => {
+                        return false;
+                    },
+                }
+            }
+        } else if kind == TABLE_ACTION_LOOKUP {
+            let raw = candidate(inout rng, in m);
+            let (status, value) = model_lookup(in m, tenant, raw);
+            match try_lookup(in t, tenant, random_token(raw)) {
+                Result::Ok(v) => {
+                    if status != TABLE_STATUS_OK || v != value {
+                        return false;
+                    }
+                },
+                Result::Err(s) => {
+                    if s != status {
+                        return false;
+                    }
+                },
+            }
+        } else if kind == TABLE_ACTION_DROP && m.owners.len() > 0 {
+            let at = rng_below(inout rng, m.owners.len());
+            let own = held_remove(inout m.owners, at);
+            let lends = model_lends(in m, own.raw);
+            let (_, value) = model_lookup(in m, own.tenant, own.raw);
+            match try_drop(inout t, own.tenant, random_token(own.raw)) {
+                Result::Ok(v) => {
+                    if lends != 0 || v != value {
+                        return false;
+                    }
+                    model_remove_live(inout m, own.raw);
+                    bump(inout seen, OUTCOME_DROP_OK);
+                },
+                Result::Err(s) => {
+                    if lends == 0 || s != TABLE_STATUS_ACTIVE_BORROWS {
+                        return false;
+                    }
+                    m.owners.push(own);
+                    bump(inout seen, OUTCOME_DROP_BLOCKED);
+                },
+            }
+        } else if kind == TABLE_ACTION_BORROW_FIRST || kind == TABLE_ACTION_BORROW_LAST {
+            // Borrow a held owner (as its tenant, or as another) or a candidate.
+            let mut who = tenant;
+            let mut raw: u64 = 0;
+            if m.owners.len() > 0 && rng_below(inout rng, BORROW_SOURCE_KINDS) == 0 {
+                let pick = rng_below(inout rng, m.owners.len());
+                let own = word_at_held(in m.owners.as_slice(), pick);
+                raw = own.raw;
+                if rng_below(inout rng, BORROW_TENANT_KINDS) != 0 {
+                    who = own.tenant;
+                }
+            } else {
+                raw = candidate(inout rng, in m);
+            }
+            let (status, _) = model_lookup(in m, who, raw);
+            match try_begin(inout t, who, random_token(raw)) {
+                Result::Ok(_) => {
+                    if status != TABLE_STATUS_OK {
+                        return false;
+                    }
+                    model_set_lends(inout m, raw, model_lends(in m, raw) +% 1);
+                    m.borrows.push(Held { raw, tenant: who });
+                    bump(inout seen, OUTCOME_BORROW_OK);
+                },
+                Result::Err(s) => {
+                    if s != status {
+                        return false;
+                    }
+                    if s == TABLE_STATUS_UNAUTHORIZED {
+                        bump(inout seen, OUTCOME_BORROW_UNAUTHORIZED);
+                    } else {
+                        bump(inout seen, OUTCOME_BORROW_REFUSED);
+                    }
+                },
+            }
+        } else if kind == TABLE_ACTION_END_BORROW && m.borrows.len() > 0 {
+            let at = rng_below(inout rng, m.borrows.len());
+            let lend = held_remove(inout m.borrows, at);
+            match try_end(inout t, lend.tenant, random_token(lend.raw)) {
+                Result::Ok(_) => {
+                    model_set_lends(inout m, lend.raw, model_lends(in m, lend.raw) -% 1);
+                },
+                Result::Err(_) => {
+                    return false;
+                },
+            }
+        } else if kind == TABLE_ACTION_TRANSFER && m.owners.len() > 0 {
+            let at = rng_below(inout rng, m.owners.len());
+            let own = held_remove(inout m.owners, at);
+            let to = rng_below(inout rng, RANDOM_TENANTS);
+            let lends = model_lends(in m, own.raw);
+            let (_, value) = model_lookup(in m, own.tenant, own.raw);
+            match try_transfer(inout t, own.tenant, random_token(own.raw), to) {
+                Result::Ok(moved) => {
+                    if lends != 0
+                        || index_of(moved.raw) != index_of(own.raw)
+                        || generation_of(moved.raw) == generation_of(own.raw)
+                    {
+                        return false;
+                    }
+                    model_remove_live(inout m, own.raw);
+                    m.live.push(Live { raw: moved.raw, tenant: to, value, lends: 0 });
+                    m.ever.push(moved.raw);
+                    m.owners.push(Held { raw: moved.raw, tenant: to });
+                    bump(inout seen, OUTCOME_TRANSFER_OK);
+                },
+                Result::Err(s) => {
+                    if lends == 0 || s != TABLE_STATUS_ACTIVE_BORROWS {
+                        return false;
+                    }
+                    m.owners.push(own);
+                    bump(inout seen, OUTCOME_TRANSFER_BLOCKED);
+                },
+            }
+        } else {
+            // End a lend on a candidate that may have none.
+            let raw = candidate(inout rng, in m);
+            let (status, _) = model_lookup(in m, tenant, raw);
+            let token = random_token(raw);
+            match try_end(inout t, tenant, token) {
+                Result::Err(s) => {
+                    let want = if status != TABLE_STATUS_OK {
+                        status
+                    } else {
+                        TABLE_STATUS_NO_ACTIVE_BORROW
+                    };
+                    if s != want || (status == TABLE_STATUS_OK && model_lends(in m, raw) != 0) {
+                        return false;
+                    }
+                },
+                Result::Ok(_) => {
+                    // A real lend was outstanding; put it back.
+                    if status != TABLE_STATUS_OK || model_lends(in m, raw) == 0 {
+                        return false;
+                    }
+                    match try_begin(inout t, tenant, token) {
+                        Result::Ok(_) => {},
+                        Result::Err(_) => {
+                            return false;
+                        },
+                    }
+                },
+            }
+        }
+        if !table_matches_model(in t, in m) {
+            return false;
+        }
+    }
+    // Every lend ends and every owner drops: nothing is left.
+    while m.borrows.len() > 0 {
+        let lend = held_remove(inout m.borrows, 0);
+        match try_end(inout t, lend.tenant, random_token(lend.raw)) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                return false;
+            },
+        }
+    }
+    while m.owners.len() > 0 {
+        let own = held_remove(inout m.owners, 0);
+        match try_drop(inout t, own.tenant, random_token(own.raw)) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                return false;
+            },
+        }
+    }
+    wit_table_counts(in t).live == 0
+}
+
+fn word_at_held(in h: Slice[Held], i: u64) -> Held {
+    h.try_get(i).unwrap_or(Held { raw: 0, tenant: 0 })
+}
+
+fn random_sequences_match_model() -> bool {
+    let mut seen = ChunkSeq::new[u64]();
+    for _ in 0..OUTCOMES {
+        seen.push(0);
+    }
+    for seed in 1..(RANDOM_SEEDS +% 1) {
+        if !random_sequence(seed, inout seen) {
+            return false;
+        }
+    }
+    for i in 0..OUTCOMES {
+        if word_at(in seen.as_slice(), i) <= OUTCOME_FLOOR {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// The targeted table tests
+// ---------------------------------------------------------------------------
+
+const ISSUER: u64 = 17;
+const CLAMPED_VALUE: u64 = 123;
+const TENANT: u64 = 7;
+
+fn is_status(r: Result[u64, u32], status: u32) -> bool {
+    match r {
+        Result::Err(s) => s == status,
+        Result::Ok(_) => false,
+    }
+}
+
+// A table that cannot hold a slot, one too large to build, and a ceiling of zero that is raised to
+// the first generation, so the one insert retires on reclaim.
+fn table_limits() -> bool {
+    let mut empty = match try_open(ISSUER +% 1, 0, U32_MAX) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let full = match try_insert(inout empty, TENANT, 0) {
+        Result::Err(s) => s == TABLE_STATUS_FULL,
+        Result::Ok(_) => false,
+    };
+    let too_large = match try_open(ISSUER +% 2, WORD_MAX, U32_MAX) {
+        Result::Err(s) => s == TABLE_STATUS_FULL,
+        Result::Ok(_) => false,
+    };
+    let mut clamped = match try_open(ISSUER +% 3, 1, 0) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let inserted = try_insert(inout clamped, TENANT, CLAMPED_VALUE);
+    let reclaimed = match try_reclaim(inout clamped, TENANT) {
+        Result::Ok(values) =>
+            values.len() == 1 && word_at(in values.as_slice(), 0) == CLAMPED_VALUE,
+        Result::Err(_) => false,
+    };
+    let inserted_ok = match inserted {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    full && too_large && inserted_ok && reclaimed && wit_table_counts(in clamped).retired == 1
+}
+
+// Equal guest words from two tables are told apart by the issuer, before the table is read.
+fn issuer_is_checked_first() -> bool {
+    let mut left = match try_open(ISSUER, 1, U32_MAX) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let mut right = match try_open(ISSUER +% 1, 1, U32_MAX) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let a = match try_insert(inout left, 1, 10) {
+        Result::Ok(token) => token,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let b = match try_insert(inout right, 1, 20) {
+        Result::Ok(token) => token,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let begin_foreign = is_status(try_begin(inout left, 1, b), TABLE_STATUS_FOREIGN_OWNER);
+    let lookup_foreign = is_status(try_lookup(in right, 1, a), TABLE_STATUS_FOREIGN_OWNER);
+    let drop_foreign = is_status(try_drop(inout right, 1, a), TABLE_STATUS_FOREIGN_OWNER);
+    let transfer_foreign = match try_transfer(inout right, 1, a, 3) {
+        Result::Err(s) => s == TABLE_STATUS_FOREIGN_OWNER,
+        Result::Ok(_) => false,
+    };
+    let unauthorized = is_status(try_drop(inout right, 2, b), TABLE_STATUS_UNAUTHORIZED);
+    let left_dropped = match try_drop(inout left, 1, a) {
+        Result::Ok(v) => v == 10,
+        Result::Err(_) => false,
+    };
+    let right_dropped = match try_drop(inout right, 1, b) {
+        Result::Ok(v) => v == 20,
+        Result::Err(_) => false,
+    };
+    a.raw == b.raw
+        && begin_foreign
+        && lookup_foreign
+        && drop_foreign
+        && transfer_foreign
+        && unauthorized
+        && left_dropped
+        && right_dropped
+}
+
+fn targeted_tables() -> bool {
+    table_limits() && issuer_is_checked_first()
+}
+
+pub fn main() -> u64 {
+    let mut failed: u64 = 0;
+    if !replay_calls() {
+        failed = failed | BIT_CALLS;
+    }
+    if !replay_sequences() {
+        failed = failed | BIT_SEQUENCES;
+    }
+    if !random_sequences_match_model() {
+        failed = failed | BIT_RANDOM;
+    }
+    if !targeted_tables() {
+        failed = failed | BIT_TARGETED;
+    }
+    if !queue_matches_fifo() || !queue_requeues_preempted_jobs() {
+        failed = failed | BIT_QUEUE;
+    }
+    if !charge_drains_on_overrun() {
+        failed = failed | BIT_FUEL;
+    }
+    failed
+}

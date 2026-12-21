@@ -1,0 +1,273 @@
+"""Check the Lean model of the Nexus WIT handle table.
+
+lean/NexusHandles.lean models the generational WIT resource table: slots with a generation, an owner
+tenant and a lend count, handles that are any pair of naturals, and the isolation, borrow-before-drop and
+generation-monotonicity theorems. This task audits the source as text, compiles it (which kernel-checks
+every proof), audits the `#print axioms` report, and replays the recorded table sequences through the
+executable model in lean/NexusHandles/Fixture.lean.
+
+The sequences are tests/executable/nexus-kernels/data/table.seq: every row is an operation, the answer
+of the resource table at the tag rust-compiler-final, and the slot counts afterwards. The Vesper table
+replays the same rows (`tests/executable/nexus-kernels`), so the Lean model, the recorded answers and the
+Vesper table agree on every operation. Agreement on inputs is a differential test, not a proof that the Vesper package refines
+the model. Lean comes from `VESPER_LEAN`, `.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "exit_code", "root_path", "scratch_dir")
+
+_MODEL = "NexusHandles"
+_FIXTURE = "/NexusHandles/Fixture.lean"
+_SEQUENCES = "/tests/executable/nexus-kernels/data/table.seq"
+_MODEL_ID = "vesper.nexus.wit-handles-model/1"
+_MODEL_CLAIM = "model of the generational WIT handle table; not a proof about the Rust implementation"
+_AUDITED_THEOREMS = 15
+_AXIOM_PRINT = "\n#print axioms "
+_NO_AXIOMS = " does not depend on any axioms"
+_AXIOM_LIST = " depends on axioms: ["
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_FORBIDDEN = ["sorry", "admit", "native_decide", "bv_decide", "ofReduceBool", "decreasing_trivial"]
+_BORROW_MAX = "def borrowMax : Nat := 4294967295"
+_THEOREMS = [
+    "theorem wit_handle_tenant_isolated",
+    "theorem wit_drop_own_rejects_active_borrows",
+    "theorem step_gen_mono",
+    "theorem run_gen_mono",
+    "theorem stale_stays_stale",
+    "theorem run_stale_stays_stale",
+]
+
+# The names of the errors the model prints; each must be defined and each must occur in the sequences.
+_ERRORS = [
+    "invalidOrStale",
+    "unauthorizedTenant",
+    "activeBorrows",
+    "noActiveBorrow",
+    "tableFull",
+    "generationExhausted",
+]
+_MODELLED_ERRORS = _ERRORS + ["borrowOverflow"]
+
+# What a sequence file row holds.
+_INIT = "init "
+_ARROW = " => "
+_BAR = " | "
+_COMMENT = "#"
+_OK_PREFIX = "ok "
+_ERR_PREFIX = "err "
+_UNKNOWN = "unknown"
+
+# The recorded sequences hold at least this many sessions and operations, so a truncated file cannot pass.
+_LEAST_SESSIONS = 11
+_LEAST_ROWS = 4800
+# An `ok IDX GEN` answer has three words.
+_TOKEN_WORDS = 3
+# The words of an `init CAPACITY MAX_GENERATION SEED` row.
+_INIT_ROW_WORDS = 4
+_INIT_CAPACITY_WORD = 1
+_INIT_MAX_GENERATION_WORD = 2
+# The characters of a comment delimiter.
+_DELIMITER_LEN = 2
+
+# Remove `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    chars = list(source.elems())
+    out = []
+    depth = 0
+    skip = 0
+    in_line = False
+    for index in range(len(chars)):
+        if skip > 0:
+            skip -= 1
+            continue
+        char = chars[index]
+        if in_line:
+            if char == "\n":
+                in_line = False
+                out.append(char)
+            continue
+        pair = "".join(chars[index:index + _DELIMITER_LEN])
+        if pair == "/-":
+            depth += 1
+            skip = 1
+        elif depth > 0 and pair == "-/":
+            depth -= 1
+            skip = 1
+        elif depth == 0 and pair == "--":
+            in_line = True
+        elif depth == 0:
+            out.append(char)
+    return "".join(out)
+
+def _audit_code(path: str, source: str, errors: list):
+    code = _strip_comments(source)
+    for word in _FORBIDDEN:
+        if word in code:
+            errors.append("%s uses %s" % (path, word))
+    for line in code.splitlines():
+        if line.lstrip().startswith("axiom "):
+            errors.append("%s declares an axiom" % path)
+    if "partial " in code or "unsafe " in code:
+        errors.append(path + " has a partial or unsafe definition")
+
+def _audit_model(path: str, source: str, errors: list):
+    if ("def modelId : String := \"%s\"" % _MODEL_ID) not in source:
+        errors.append("%s: missing model id %s" % (path, _MODEL_ID))
+    if _MODEL_CLAIM not in source:
+        errors.append("%s: missing model claim" % path)
+    if _BORROW_MAX not in source:
+        errors.append("%s: missing the lend-count ceiling" % path)
+    printed = len(source.split(_AXIOM_PRINT)) - 1
+    if printed != _AUDITED_THEOREMS:
+        errors.append("%s: %d #print axioms lines, expected %d" % (path, printed, _AUDITED_THEOREMS))
+    for item in _THEOREMS:
+        if item not in source:
+            errors.append("%s: missing %s" % (path, item))
+    for name in _MODELLED_ERRORS:
+        if ("| .%s => \"%s\"" % (name, name)) not in source:
+            errors.append("%s: the model does not print the error %s" % (path, name))
+    _audit_code(path, source, errors)
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+def _compile(ctx: TaskContext, lean: str, lean_dir: str, out: str):
+    # Lean names the module after its path relative to the working directory.
+    result = command(ctx, lean, ["-o", out + "/" + _MODEL + ".olean", _MODEL + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        ctx.std.process.exit(1, "Lean model %s failed\n%s%s" % (_MODEL, result.stdout, result.stderr))
+    audited = 0
+    for line in result.stdout.splitlines():
+        if line.endswith(_NO_AXIOMS):
+            audited += 1
+            continue
+        _, found, rest = line.partition(_AXIOM_LIST)
+        if not found or not rest.endswith("]"):
+            ctx.std.process.exit(1, "Unexpected Lean output: " + line)
+        for axiom in rest[:-1].split(", "):
+            if axiom not in _STANDARD_AXIOMS:
+                ctx.std.process.exit(1, "Unapproved axiom %s in %s" % (axiom, line))
+        audited += 1
+    if audited != _AUDITED_THEOREMS:
+        ctx.std.process.exit(1, "%s: %d axiom report lines, expected %d" % (_MODEL, audited, _AUDITED_THEOREMS))
+
+# The rows of the recorded sequences: what the fixture is asked, and what it must answer.
+def _read_sequences(ctx: TaskContext, path: str):
+    inputs = []
+    answers = []
+    sessions = 0
+    for line in ctx.std.fs.read_to_string(path).splitlines():
+        if not line or line.startswith(_COMMENT):
+            continue
+        if line.startswith(_INIT):
+            # The seed names the Vesper table's issuer, which the Lean fixture does not take.
+            words = line.split(" ")
+            if len(words) != _INIT_ROW_WORDS:
+                ctx.std.process.exit(1, "Malformed session row: " + line)
+            inputs.append("%s%s %s" % (_INIT, words[_INIT_CAPACITY_WORD], words[_INIT_MAX_GENERATION_WORD]))
+            answers.append("ok")
+            sessions += 1
+            continue
+        operation, found, rest = line.partition(_ARROW)
+        if not found:
+            ctx.std.process.exit(1, "Malformed sequence row: " + line)
+        answer, _, _ = rest.partition(_BAR)
+        inputs.append(operation)
+        answers.append(answer)
+    return struct(inputs = inputs, answers = answers, sessions = sessions)
+
+def _audit_sequences(sequences, errors: list):
+    if sequences.sessions < _LEAST_SESSIONS:
+        errors.append("%s: %d sessions, expected at least %d" % (_SEQUENCES, sequences.sessions, _LEAST_SESSIONS))
+    if len(sequences.inputs) < _LEAST_ROWS:
+        errors.append("%s: %d rows, expected at least %d" % (_SEQUENCES, len(sequences.inputs), _LEAST_ROWS))
+    answered = {answer: True for answer in sequences.answers}
+    for name in _ERRORS:
+        if (_ERR_PREFIX + name) not in answered:
+            errors.append("%s: no row answers %s" % (_SEQUENCES, name))
+    issued = [answer for answer in answered.keys() if answer.startswith(_OK_PREFIX) and len(answer.split(" ")) == _TOKEN_WORDS]
+    if not issued:
+        errors.append(_SEQUENCES + ": no row issues a handle")
+    if _UNKNOWN not in answered:
+        errors.append(_SEQUENCES + ": no row is outside the model's vocabulary")
+
+# Run the fixture with `payload` on its standard input; returns the output lines after the header.
+def _run_fixture(ctx: TaskContext, lean: str, lean_dir: str, out: str, work: str, payload: str) -> list:
+    header = "%s | %s" % (_MODEL_ID, _MODEL_CLAIM)
+    child = command(ctx, lean, ["--run", lean_dir + _FIXTURE], lean_dir, {"LEAN_PATH": out}).stdin("piped").stdout(
+        ctx.std.fs.create(work + "/stdout"),
+    ).stderr(ctx.std.fs.create(work + "/stderr")).spawn()
+    data = bytes(payload)
+    stream = child.stdin()
+    offset = 0
+    for _ in range(len(data)):
+        if offset == len(data):
+            break
+        written = stream.write(data[offset:])
+        if not written:
+            ctx.std.process.exit(1, "Lean fixture stopped accepting input")
+        offset += written
+    stream.close()
+    status = child.wait()
+    output = ctx.std.fs.read_to_string(work + "/stdout")
+    if not status.success:
+        ctx.std.process.exit(exit_code(status), "Lean fixture failed\n%s%s" % (output, ctx.std.fs.read_to_string(work + "/stderr")))
+    lines = output.splitlines()
+    if not lines or lines[0] != header:
+        ctx.std.process.exit(1, "Unexpected fixture header")
+    return lines[1:]
+
+def _check_sequences(ctx: TaskContext, lean: str, lean_dir: str, out: str, work: str, sequences):
+    got = _run_fixture(ctx, lean, lean_dir, out, work, "\n".join(sequences.inputs) + "\n")
+    if len(got) != len(sequences.inputs):
+        ctx.std.process.exit(1, "The Lean model answered %d of %d rows" % (len(got), len(sequences.inputs)))
+    for index in range(len(got)):
+        if got[index] != sequences.answers[index]:
+            ctx.std.process.exit(1, "Row %d (%s): the Lean model answers %s, the recording %s" % (
+                index,
+                sequences.inputs[index],
+                got[index],
+                sequences.answers[index],
+            ))
+    ctx.std.io.stdout.write("table sequences: %d rows agree with the Lean model\n" % len(got))
+
+def _check_nexus_lean_models(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    model = lean_dir + "/" + _MODEL + ".lean"
+    errors = []
+    _audit_model(model, ctx.std.fs.read_to_string(model), errors)
+    fixture = lean_dir + _FIXTURE
+    _audit_code(fixture, ctx.std.fs.read_to_string(fixture), errors)
+    sequences = _read_sequences(ctx, root + _SEQUENCES)
+    _audit_sequences(sequences, errors)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Nexus Lean source audit passed\n")
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-nexus-lean-")
+    work = scratch_dir(ctx, "vesper-nexus-fixture-")
+    _compile(ctx, lean, lean_dir, out)
+    _check_sequences(ctx, lean, lean_dir, out, work, sequences)
+    return 0
+
+check_nexus_lean_models = task(
+    kind = "check-nexus-lean-models",
+    group = ["ci"],
+    summary = "Audit, kernel-check and replay recorded table sequences through the Lean model of the Nexus WIT handle table",
+    implementation = _check_nexus_lean_models,
+)

@@ -161,7 +161,7 @@ For typed storage, construct `resource_table[T]` with the same issuer, capacity 
 
 Use `lower` when handing ownership to a guest. The host must remove the guest's handle from its table when lifting it back. The `lift` check verifies the tenant and generation but cannot prevent a second lift of a copied integer. Run `vesper test crates/vesper-nexus/vesper` to run the ownership tests.
 
-The integration test checks 128,000 operations against the Rust table and an independent live-handle map. The Lean differential also runs 4,800 operations under a small generation ceiling to exercise retirement. Each operation compares the two implementations before comparing their common response to Lean. The separate blob component allocator continues to support caller-provided slices.
+The replay in `tests/executable/nexus-kernels` checks 128,000 operations against an independent live-handle map. It also replays 4,850 table operations with recorded answers, under a small generation ceiling to exercise retirement, and `aspect ci check-nexus-lean-models` runs the same operations through the executable Lean model. The separate blob component allocator continues to support caller-provided slices.
 
 ## WIT bindings
 
