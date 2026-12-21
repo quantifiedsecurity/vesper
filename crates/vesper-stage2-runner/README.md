@@ -135,17 +135,11 @@ the main thread. Its range is 1 through the compiler's built-in capacity.
 module. Leaving it unset produces an ordinary component even when a
 threaded compiler builds it.
 
-Workers scan and expand modules, parse them, resolve names and check
-function bodies. They also lower syntax, infer integer facts, check ownership, lower
-place IR and emit Wasm. The caller participates in each phase. Workers
-read frozen inputs, keep private mutable tables and publish results in
-distinct slots. Each rename job takes ownership of its parsed trees. A
-conflicting rename rebuilds them for ordered diagnostics. The
-coordinator merges names, types and effect rows in
-declaration order. Wasm workers claim functions as they finish. The
-coordinator defines them in plan order and resolves literal addresses and
-helper references. Nested work stays local. Small inputs, insufficient
-arena space and incomplete jobs use the direct path.
+Workers scan module sources for preludes and sugar while the loader
+prepares the module graph. Parsing, name resolution, body checks, lowering,
+fact inference, ownership checks and Wasm emission run on the calling
+thread ([#9004](https://github.com/robot-head/vesper/issues/9004) tracks the
+exe builder limit behind this).
 
 `VESPER_STAGE2_RUNNER` selects a runner executable by path. When the
 runner is absent or `VESPER_STAGE2_SERIAL` is set, the command builds and
