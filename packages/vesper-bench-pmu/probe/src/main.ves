@@ -1,0 +1,88 @@
+// Measures one bounded workload with the perf group provider. Exit 0 means a
+// window with positive, fully scheduled counts, UNAVAILABLE means this host
+// does not provide the counters, and FAILED means a read the kernel accepted
+// gave a result that is not usable.
+use @vesper/bench-pmu::{
+    PERF_OP_DUPLICATE_IDS,
+    PERF_OP_ZERO_ID,
+    WINDOW_DISABLE,
+    WINDOW_ENABLE,
+    WINDOW_NO_EVENTS,
+    WINDOW_NOT_SCHEDULED,
+    WINDOW_OK,
+    WINDOW_READ_OS,
+    perf_begin_edge,
+    perf_end_edge,
+    perf_group_close,
+    perf_group_open_detail,
+    perf_linux,
+};
+use @vesper-std/fs::{arch, arch_aarch64, arch_x86_64};
+
+const MEASURED: i64 = 0;
+const FAILED: i64 = 1;
+const UNAVAILABLE: i64 = 2;
+const SYS_PERF_EVENT_OPEN_X86_64: i64 = 298;
+const SYS_PERF_EVENT_OPEN_AARCH64: i64 = 241;
+const MIX_ROUNDS: u64 = 4096;
+const MIX_MULTIPLIER: u64 = 6364136223846793005;
+
+fn mix(seed: u64) -> u64 {
+    let mut value = seed;
+    for i in 0..MIX_ROUNDS {
+        value = value *% MIX_MULTIPLIER +% i;
+    }
+    value
+}
+
+// The failures that say the host withholds the counters.
+fn withheld(status: u32) -> bool {
+    status == WINDOW_READ_OS
+        || status == WINDOW_ENABLE
+        || status == WINDOW_DISABLE
+        || status == WINDOW_NOT_SCHEDULED
+        || status == WINDOW_NO_EVENTS
+}
+
+fn refusal(status: u32) -> i64 {
+    if withheld(status) {
+        UNAVAILABLE
+    } else {
+        FAILED
+    }
+}
+
+fn main() -> i64 eff [Ffi[PerfSys]] {
+    if !perf_linux() || (arch() != arch_x86_64() && arch() != arch_aarch64()) {
+        return UNAVAILABLE;
+    }
+    let syscall = if arch() == arch_aarch64() {
+        SYS_PERF_EVENT_OPEN_AARCH64
+    } else {
+        SYS_PERF_EVENT_OPEN_X86_64
+    };
+    let opened = perf_group_open_detail(syscall);
+    if !opened.ok {
+        let invalid = opened.operation == PERF_OP_ZERO_ID
+            || opened.operation == PERF_OP_DUPLICATE_IDS;
+        return if invalid { FAILED } else { UNAVAILABLE };
+    }
+    let group = opened.group;
+    let before = perf_begin_edge(in group);
+    if before.status != WINDOW_OK {
+        perf_group_close(group);
+        return refusal(before.status);
+    }
+    let result = mix(MIX_MULTIPLIER);
+    let after = perf_end_edge(in group, before.read);
+    perf_group_close(group);
+    if after.status != WINDOW_OK {
+        return refusal(after.status);
+    }
+    // The workload's result keeps it from being folded away.
+    if result != 0 && after.read.count0 > 0 && after.read.count1 > 0 {
+        MEASURED
+    } else {
+        FAILED
+    }
+}

@@ -6,7 +6,7 @@ Sublime Text, Zed and Helix through their TextMate importers, Shiki, and
 GitHub Linguist.
 
 The rules follow the lexer in `crates/vesper-syntax/src/lexer.rs` and the
-Tier 0 classes of `crates/vesper-highlight/src/tier0.rs`:
+Tier 0 classes of `packages/vesper-highlight/src/lib.ves`:
 
 - hard keywords, and the contextual words (`for`, `loop`, `break`,
   `continue`, `let mut`, `pub`, `use`, `trait`, `type`, `where`, `region`,

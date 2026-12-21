@@ -1,0 +1,115 @@
+// The refusals of the highlighter's checked entry points, and their messages.
+
+pub enum ChromaError {
+    // (expected offset, the span's start)
+    DiscontiguousTokenSpan(u64, u64),
+    // (bytes covered, source length)
+    IncompleteSourceCoverage(u64, u64),
+    // (the swatch's sRGB fallback)
+    InsufficientContrast(u32),
+    // (source length, byte limit)
+    SourceTooLarge(u64, u64),
+    // (wire buffer length)
+    InvalidWireLength(u64),
+    UnknownTokenClass(u16),
+    UnknownSemanticFlags(u16),
+    // (span start, span end)
+    WireFieldOverflow(u64, u64),
+    // (sRGB fallback, the colour the OKLCH coordinates give)
+    OklchFallbackMismatch(u32, u32),
+}
+
+const DECIMAL: u64 = 10;
+const HEX_RADIX: u64 = 16;
+const HEX_COLOR_DIGITS: u64 = 6;
+const HEX_FLAG_DIGITS: u64 = 4;
+const DIGIT_ZERO: u8 = 48;
+const LETTER_A_UPPER: u8 = 65;
+const LETTER_A_LOWER: u8 = 97;
+
+fn text(inout message: ChunkSeq[u8], in part: Str) {
+    message.extend(in part.as_bytes());
+}
+
+fn number(inout message: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        number(inout message, value / DECIMAL);
+    }
+    message.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+// `value` in exactly `digits` hexadecimal digits, letters from `letter_a`.
+fn hex(inout message: ChunkSeq[u8], value: u64, digits: u64, letter_a: u8) {
+    if digits > 1 {
+        hex(inout message, value / HEX_RADIX, digits -% 1, letter_a);
+    }
+    let digit = wrapping_u8(value % HEX_RADIX);
+    let decimal_digits = wrapping_u8(DECIMAL);
+    if digit < decimal_digits {
+        message.push(DIGIT_ZERO +% digit);
+    } else {
+        message.push(letter_a +% digit -% decimal_digits);
+    }
+}
+
+fn color(inout message: ChunkSeq[u8], value: u32) {
+    text(inout message, in "#");
+    hex(inout message, widen_u64(value), HEX_COLOR_DIGITS, LETTER_A_UPPER);
+}
+
+// The message of an error.
+pub fn describe_error(in error: ChromaError) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    match error {
+        ChromaError::DiscontiguousTokenSpan(expected, actual) => {
+            text(inout message, in "span starts at byte ");
+            number(inout message, actual);
+            text(inout message, in ", expected ");
+            number(inout message, expected);
+        },
+        ChromaError::IncompleteSourceCoverage(covered, length) => {
+            text(inout message, in "spans cover ");
+            number(inout message, covered);
+            text(inout message, in " of ");
+            number(inout message, length);
+            text(inout message, in " source bytes");
+        },
+        ChromaError::InsufficientContrast(srgb) => {
+            color(inout message, srgb);
+            text(inout message, in " fails its contrast gate");
+        },
+        ChromaError::SourceTooLarge(length, limit) => {
+            text(inout message, in "source has ");
+            number(inout message, length);
+            text(inout message, in " bytes; the limit is ");
+            number(inout message, limit);
+        },
+        ChromaError::InvalidWireLength(length) => {
+            text(inout message, in "wire buffer of ");
+            number(inout message, length);
+            text(inout message, in " bytes is not a multiple of 16");
+        },
+        ChromaError::UnknownTokenClass(raw) => {
+            text(inout message, in "unknown token class ");
+            number(inout message, widen_u64(raw));
+        },
+        ChromaError::UnknownSemanticFlags(raw) => {
+            text(inout message, in "unknown semantic flags 0x");
+            hex(inout message, widen_u64(raw), HEX_FLAG_DIGITS, LETTER_A_LOWER);
+        },
+        ChromaError::WireFieldOverflow(start, end) => {
+            text(inout message, in "span ");
+            number(inout message, start);
+            text(inout message, in "..");
+            number(inout message, end);
+            text(inout message, in " does not fit the 32-bit wire fields");
+        },
+        ChromaError::OklchFallbackMismatch(srgb, computed) => {
+            text(inout message, in "OKLCH coordinates give ");
+            color(inout message, computed);
+            text(inout message, in ", fallback is ");
+            color(inout message, srgb);
+        },
+    }
+    message
+}

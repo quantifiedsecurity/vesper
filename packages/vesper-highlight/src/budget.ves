@@ -1,0 +1,93 @@
+// Tier 0 under a byte budget: the span words of `tier0` (CST mode) and
+// `tier0_tokens` (token mode), refused past the budget and checked to cover
+// the source exactly. A span word is `end | class << 32 | flags << 48`.
+use self::{Refused, tier0, tier0_tokens};
+use @vesper/front::lex::hard_source_bytes;
+use self::errors::ChromaError;
+
+// The parser's default byte budget (1 MiB).
+pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 1048576;
+
+const SPAN_END_MASK: u64 = 4294967295;
+
+fn budget_limit(max_source_bytes: u64) -> u64 {
+    let hard = hard_source_bytes();
+    if max_source_bytes < hard {
+        max_source_bytes
+    } else {
+        hard
+    }
+}
+
+// Refuses span words that do not partition `0..source_length`: each span starts
+// where the one before it ends, so only a span that runs backwards or a short
+// last one is possible.
+pub fn check_span_words(source_length: u64, in words: Slice[u64]) eff [Fail[ChromaError]] {
+    let mut at: u64 = 0;
+    for i in 0..words.len() {
+        let end = words.try_get(i).unwrap_or(0) & SPAN_END_MASK;
+        if end < at {
+            Fail::raise(ChromaError::DiscontiguousTokenSpan(at, at));
+        }
+        at = end;
+    }
+    if at != source_length {
+        Fail::raise(ChromaError::IncompleteSourceCoverage(at, source_length));
+    }
+}
+
+// Tier 0 in CST mode with an explicit byte budget (at most the lexer's hard
+// limit).
+pub fn highlight_tier0_with_limit(in source: Str, max_source_bytes: u64) -> ChunkSeq[u64]
+    eff [Fail[ChromaError]] {
+    let length = source.as_bytes().len();
+    let limit = budget_limit(max_source_bytes);
+    if length > limit {
+        Fail::raise(ChromaError::SourceTooLarge(length, limit));
+    }
+    let classified = handle Fail[Refused] in {
+        Option::Some(tier0(in source))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    };
+    let words = match classified {
+        Option::Some(words) => words,
+        Option::None => Fail::raise(ChromaError::SourceTooLarge(length, limit)),
+    };
+    check_span_words(length, in words.as_slice());
+    words
+}
+
+// Token mode with an explicit byte budget: the classes of the lexer's token
+// stream, without building the CST.
+pub fn highlight_tier0_tokens_with_limit(in source: Str, max_source_bytes: u64) -> ChunkSeq[u64]
+    eff [Fail[ChromaError]] {
+    let length = source.as_bytes().len();
+    let limit = budget_limit(max_source_bytes);
+    if length > limit {
+        Fail::raise(ChromaError::SourceTooLarge(length, limit));
+    }
+    let classified = handle Fail[Refused] in {
+        Option::Some(tier0_tokens(in source))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    };
+    let words = match classified {
+        Option::Some(words) => words,
+        Option::None => Fail::raise(ChromaError::SourceTooLarge(length, limit)),
+    };
+    check_span_words(length, in words.as_slice());
+    words
+}
+
+// Tier 0 with the default byte budget.
+pub fn highlight_tier0(in source: Str) -> ChunkSeq[u64] eff [Fail[ChromaError]] {
+    highlight_tier0_with_limit(in source, DEFAULT_MAX_SOURCE_BYTES)
+}
+
+// Token mode with the default byte budget.
+pub fn highlight_tier0_tokens(in source: Str) -> ChunkSeq[u64] eff [Fail[ChromaError]] {
+    highlight_tier0_tokens_with_limit(in source, DEFAULT_MAX_SOURCE_BYTES)
+}

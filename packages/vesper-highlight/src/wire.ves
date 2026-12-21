@@ -1,0 +1,148 @@
+// The 16-byte little-endian span record of design section 43.2, shared with
+// Lens and `vesper-chroma.wasm`:
+//
+//   offset 0  byte_start      u32
+//   offset 4  byte_len        u32
+//   offset 8  token_class     u16
+//   offset 10 semantic_flags  u16
+//   offset 12 hover_sym_id    u32 (`NO_HOVER` without a hover row)
+use self::{
+    highlight_span_semantic_flags,
+    token_class_valid,
+    wire_decode,
+    wire_decode_flags,
+    wire_decode_has_hover,
+    wire_decode_is_live_linear,
+    wire_decode_len_ok,
+    wire_encode,
+    wire_flags_valid,
+    wire_span_bounds_ok,
+};
+use self::errors::ChromaError;
+
+pub const RECORD_BYTES: u64 = 16;
+// The `hover_sym_id` of a span without a hover row.
+pub const NO_HOVER: u32 = 4294967295;
+
+// The end a refusal reports for a span whose end does not fit its field.
+const UNREPRESENTABLE_END: u64 = 18446744073709551615;
+// `semantic_flags` bits; decoders refuse any other bit.
+pub const FLAG_LINEAR_UNDERLINE: u16 = 1;
+pub const FLAG_MUTATED_LEAF: u16 = 2;
+pub const FLAG_LIGATURE: u16 = 4;
+pub const FLAG_RECOVERED: u16 = 8;
+pub const KNOWN_FLAGS: u16 = 15;
+
+// Where the fields of `wire_decode`'s answer are.
+const FIELD_START: u64 = 0;
+const FIELD_LENGTH: u64 = 1;
+const FIELD_CLASS: u64 = 2;
+const FIELD_FLAGS: u64 = 3;
+const FIELD_HOVER: u64 = 4;
+const FIELD_COUNT: u64 = 5;
+
+const U32_MAX: u64 = 4294967295;
+
+// One classified byte range. `flags` holds the bits other than the linear
+// underline, which is `is_live_linear`; `hover` is `NO_HOVER` without a row.
+pub copy struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub class: u16,
+    pub flags: u16,
+    pub is_live_linear: bool,
+    pub hover: u32,
+}
+
+fn append_record(inout records: ChunkSeq[u8], span: Span) eff [Fail[ChromaError]] {
+    if !wire_span_bounds_ok(span.start, span.end) {
+        Fail::raise(ChromaError::WireFieldOverflow(span.start, span.end));
+    }
+    let mut record = ChunkSeq::with_capacity[u8](RECORD_BYTES);
+    record.resize(RECORD_BYTES, 0);
+    let _written = wire_encode(
+        wrapping_u32(span.start),
+        wrapping_u32(span.end -% span.start),
+        span.class,
+        highlight_span_semantic_flags(span.flags, span.is_live_linear, FLAG_LINEAR_UNDERLINE),
+        span.hover,
+        inout record.as_slice_mut(),
+    );
+    records.extend(in record.as_slice());
+}
+
+// The spans as concatenated records. A span that does not fit the record is
+// refused.
+pub fn encode_spans(in spans: Slice[Span]) -> ChunkSeq[u8] eff [Fail[ChromaError]] {
+    let mut records = ChunkSeq::with_capacity[u8](spans.len() *% RECORD_BYTES);
+    for i in 0..spans.len() {
+        match spans.try_get(i) {
+            Option::Some(span) => append_record(inout records, span),
+            Option::None => (),
+        }
+    }
+    records
+}
+
+fn zeroed_record() -> ChunkSeq[u8] {
+    let mut record = ChunkSeq::with_capacity[u8](RECORD_BYTES);
+    record.resize(RECORD_BYTES, 0);
+    record
+}
+
+fn zeroed_fields() -> ChunkSeq[u32] {
+    let mut fields = ChunkSeq::with_capacity[u32](FIELD_COUNT);
+    fields.resize(FIELD_COUNT, 0);
+    fields
+}
+
+// The span of the record at `at`, a multiple of `RECORD_BYTES`.
+fn decode_record(in bytes: Slice[u8], at: u64) -> Span eff [Fail[ChromaError]] {
+    let mut record = zeroed_record();
+    for i in 0..RECORD_BYTES {
+        let _set = record.try_set(i, bytes.try_get(at +% i).unwrap_or(0));
+    }
+    let mut fields = zeroed_fields();
+    let _decoded = wire_decode(in record.as_slice(), inout fields.as_slice_mut());
+    let start = fields.try_get(FIELD_START).unwrap_or(0);
+    let length = fields.try_get(FIELD_LENGTH).unwrap_or(0);
+    let class = wrapping_u16(widen_u64(fields.try_get(FIELD_CLASS).unwrap_or(0)));
+    let flags = wrapping_u16(widen_u64(fields.try_get(FIELD_FLAGS).unwrap_or(0)));
+    let hover = fields.try_get(FIELD_HOVER).unwrap_or(0);
+    if !token_class_valid(class) {
+        Fail::raise(ChromaError::UnknownTokenClass(class));
+    }
+    if !wire_flags_valid(flags, KNOWN_FLAGS) {
+        Fail::raise(ChromaError::UnknownSemanticFlags(flags));
+    }
+    let end = widen_u64(start) +% widen_u64(length);
+    if end > U32_MAX {
+        Fail::raise(ChromaError::WireFieldOverflow(widen_u64(start), UNREPRESENTABLE_END));
+    }
+    Span {
+        start: widen_u64(start),
+        end,
+        class,
+        flags: wire_decode_flags(flags, FLAG_LINEAR_UNDERLINE),
+        is_live_linear: wire_decode_is_live_linear(flags, FLAG_LINEAR_UNDERLINE),
+        hover: if wire_decode_has_hover(hover) {
+            hover
+        } else {
+            NO_HOVER
+        },
+    }
+}
+
+// The spans of concatenated records, refusing a truncated buffer, an unknown
+// token class, an unknown flag bit and a range past 32 bits.
+pub fn decode_spans(in bytes: Slice[u8]) -> ChunkSeq[Span] eff [Fail[ChromaError]] {
+    if !wire_decode_len_ok(bytes.len()) {
+        Fail::raise(ChromaError::InvalidWireLength(bytes.len()));
+    }
+    let count = bytes.len() / RECORD_BYTES;
+    let mut spans = ChunkSeq::new[Span]();
+    for i in 0..count {
+        spans.push(decode_record(in bytes, i *% RECORD_BYTES));
+    }
+    spans
+}

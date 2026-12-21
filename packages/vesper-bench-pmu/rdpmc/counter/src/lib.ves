@@ -1,0 +1,557 @@
+// Linux x86-64 and AArch64. The first seqlock spans the permission check, index
+// selection, hardware instruction and the existing sign-extension helper.
+use @vesper/bench-pmu::{
+    PageReading,
+    PerfGroup,
+    GroupRead,
+    perf_group_open,
+    perf_rdpmc_open_detail,
+    perf_group_enable,
+    perf_group_disable_and_read,
+    perf_group_close,
+};
+use @vesper-std/cpu::{aarch64_pmccntr, aarch64_pmevcntr, x86_rdpmc};
+pub use self::extended::{
+    ExtendedEncoding,
+    ExtendedError,
+    ExtendedGroup,
+    ExtendedToken,
+    open_extended_arm,
+    open_extended_x86,
+    begin_extended,
+    end_extended,
+    close_extended,
+    probe_extended,
+};
+pub use self::group::{
+    GroupSession,
+    GroupToken,
+    GroupFailure,
+    probe_group,
+    begin_group,
+    end_group,
+    close_group,
+};
+use @vesper/bench-pmu-events::{
+    WINDOW_OK,
+    WindowDelta,
+    WindowState,
+    WindowToken,
+    pmu_after,
+    pmu_before,
+    pmu_begin_status,
+    pmu_end_status,
+    pmu_page_count,
+    pmu_page_status,
+};
+
+const PID_SHIFT: u64 = 32;
+const NANOS_PER_SECOND: u64 = 1000000000;
+
+pub fn owner_id() -> u64 eff [Ffi[PerfSys], Ffi[Mapped]] {
+    (wrapping_u64(PerfSys::getpid()) << PID_SHIFT) | wrapping_u64(Mapped::gettid())
+}
+
+fn now() -> Option[u64] eff [Ffi[Mapped]] {
+    let mut ts = PerfTime { sec: 0, nsec: 0 };
+    if Mapped::clock_gettime(Mapped::CLOCK_MONOTONIC, inout ts) != 0 {
+        return Option::None;
+    }
+    Option::Some(ts.sec *% NANOS_PER_SECOND +% ts.nsec)
+}
+
+pub const SYS_PERF_EVENT_OPEN: i64 = 298;
+pub const ARM_PERF_EVENT_OPEN: i64 = 241;
+const ARM_LONG_AND_USER_ACCESS: u64 = 3;
+const ARM_CYCLE_INDEX: u32 = 32;
+pub fn open_x86_group(origin: u64) -> Result[GroupSession, GroupFailure]
+    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    self::group::open_group(SYS_PERF_EVENT_OPEN, origin)
+}
+
+pub fn open_arm_group(origin: u64) -> Result[GroupSession, GroupFailure]
+    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    self::group::open_group(ARM_PERF_EVENT_OPEN, origin)
+}
+
+const HEAD_BYTES: u64 = 56;
+const MAP_FAILED: u64 = 0xffffffffffffffff;
+const ACQUIRE: i32 = 2;
+const LOCK: u64 = 8;
+const INDEX: u64 = 12;
+const OFFSET: u64 = 16;
+const TIME_ENABLED: u64 = 24;
+const TIME_RUNNING: u64 = 32;
+const CAPABILITIES: u64 = 40;
+const COUNTER_WIDTH: u64 = 48;
+const CAP_USER_RDPMC: u64 = 4;
+const WRITING: u32 = 1;
+pub const OK: u32 = 0;
+const INVALID: u32 = 3;
+const CONTENDED: u32 = 4;
+const MAX_ATTEMPTS: u32 = 1024;
+
+// Keep the mapping linear on both native backends. Only the seqlock
+// needs direct atomic access. Decode a fixed-size copy of the metadata
+// under the same lock that guards the instruction.
+linear struct Page {
+    addr: u64,
+    length: u64,
+}
+
+fn map_page(fd: i32) -> Option[Page] eff [Ffi[Mapped]] {
+    let size = Mapped::getpagesize();
+    if size <= 0 || wrapping_u64(size) < HEAD_BYTES {
+        return Option::None;
+    }
+    let length = wrapping_u64(size);
+    let addr = Mapped::mmap(0, length, PerfSys::PROT_READ, PerfSys::MAP_SHARED, fd, 0);
+    if addr == MAP_FAILED {
+        return Option::None;
+    }
+    Option::Some(Page { addr, length })
+}
+
+fn close_page(sink page: Page) eff [Ffi[Mapped]] {
+    let Page { addr, length } = page;
+    let _ = Mapped::munmap(addr, length);
+}
+
+fn sequence(in page: Page) -> u32 eff [Ffi[Atomic]] {
+    Atomic::load(page.addr +% LOCK, ACQUIRE)
+}
+
+fn unavailable(status: u32) -> PageReading {
+    PageReading { status, count: 0, time_enabled: 0, time_running: 0 }
+}
+
+// This copy is stable. The actual acquire reads must target the live
+// page, so the local decoder does not need a second, private seqlock.
+fn decode(in header: Slice[u8], raw: u64, arm: bool) -> PageReading {
+    if header.len() < HEAD_BYTES {
+        return unavailable(INVALID);
+    }
+    let flags = header.try_read_u64_le(CAPABILITIES).unwrap_or(0);
+    let index = header.try_read_u32_le(INDEX).unwrap_or(0);
+    let width = wrapping_u16(header.try_read_u64_le(COUNTER_WIDTH).unwrap_or(0));
+    let status = pmu_page_status(flags, index, width, arm);
+    if status != OK {
+        return unavailable(status);
+    }
+    let offset = header.try_read_u64_le(OFFSET).unwrap_or(0);
+    PageReading {
+        status: OK,
+        count: pmu_page_count(offset, raw, width),
+        time_enabled: header.try_read_u64_le(TIME_ENABLED).unwrap_or(0),
+        time_running: header.try_read_u64_le(TIME_RUNNING).unwrap_or(0),
+    }
+}
+
+fn prepare(in page: Page, inout header: Slice[u8]) -> Option[u32] eff [Ffi[Mapped], Ffi[Atomic]] {
+    let start = sequence(in page);
+    if (start & WRITING) != 0 {
+        return Option::None;
+    }
+    Mapped::bcopy(page.addr, inout header);
+    if sequence(in page) != start {
+        return Option::None;
+    }
+    Option::Some(start)
+}
+
+// Keep retry accounting and acceptance identical for both instruction sets.
+fn next_attempt(inout attempts: u32) -> bool {
+    if attempts >= MAX_ATTEMPTS {
+        return false;
+    }
+    attempts = attempts +% 1;
+    true
+}
+
+fn finish_sample(
+    in header: Slice[u8],
+    raw: u64,
+    arm: bool,
+    start: u32,
+    end: u32,
+) -> Option[PageReading] {
+    if (start & WRITING) != 0 || end != start {
+        return Option::None;
+    }
+    Option::Some(decode(in header, raw, arm))
+}
+
+fn sample(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    let mut attempt: u32 = 0;
+    let mut header = ChunkSeq::new[u8]();
+    header.resize(HEAD_BYTES, 0);
+    while next_attempt(inout attempt) {
+        let start = match prepare(in page, inout header.as_slice_mut()) {
+            Option::Some(stable) => stable,
+            Option::None => continue,
+        };
+        let first = decode(in header.as_slice(), 0, false);
+        if first.status != OK {
+            return first;
+        }
+        let index = header.as_slice().try_read_u32_le(INDEX).unwrap_or(0);
+        if index == 0 || sequence(in page) != start {
+            continue;
+        }
+        let raw = x86_rdpmc(index -% 1);
+        match finish_sample(in header.as_slice(), raw, false, start, sequence(in page)) {
+            Option::Some(reading) => return reading,
+            Option::None => continue,
+        }
+    }
+    unavailable(CONTENDED)
+}
+
+fn sample_arm(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    let mut attempt: u32 = 0;
+    let mut header = ChunkSeq::new[u8]();
+    header.resize(HEAD_BYTES, 0);
+    while next_attempt(inout attempt) {
+        let start = match prepare(in page, inout header.as_slice_mut()) {
+            Option::Some(stable) => stable,
+            Option::None => continue,
+        };
+        let first = decode(in header.as_slice(), 0, true);
+        if first.status != OK {
+            return first;
+        }
+        let index = header.as_slice().try_read_u32_le(INDEX).unwrap_or(0);
+        if index == 0 || sequence(in page) != start {
+            continue;
+        }
+        let raw = if index == ARM_CYCLE_INDEX {
+            aarch64_pmccntr()
+        } else {
+            aarch64_pmevcntr(index -% 1)
+        };
+        match finish_sample(in header.as_slice(), raw, true, start, sequence(in page)) {
+            Option::Some(reading) => return reading,
+            Option::None => continue,
+        }
+    }
+    unavailable(CONTENDED)
+}
+
+// Both hardware counters belong to one group. Keep the file descriptors
+// alive until both mappings have been released, including on partial opens.
+pub linear struct Counters {
+    state: WindowState,
+    group: PerfGroup,
+    cycles: Page,
+    instructions: Page,
+}
+
+pub copy struct Sample {
+    pub cycles: PageReading,
+    pub instructions: PageReading,
+}
+
+// The caller supplies a unique origin for each open group.
+pub fn start(origin: u64) -> Option[Counters] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let group = match perf_group_open(SYS_PERF_EVENT_OPEN) {
+        Option::Some(g) => g,
+        Option::None => return Option::None,
+    };
+    map_pair(origin, group, true)
+}
+
+pub fn start_arm(origin: u64) -> Option[Counters] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    open_pair(origin, ARM_PERF_EVENT_OPEN, ARM_LONG_AND_USER_ACCESS)
+}
+
+pub fn start_x86(origin: u64) -> Option[Counters] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    open_pair(origin, SYS_PERF_EVENT_OPEN, 0)
+}
+
+fn open_pair(origin: u64, syscall: i64, config: u64) -> Option[Counters]
+    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let opened = perf_rdpmc_open_detail(syscall, config);
+    if !opened.ok {
+        return Option::None;
+    }
+    map_pair(origin, opened.group, false)
+}
+
+fn map_pair(origin: u64, group: PerfGroup, enable: bool) -> Option[Counters]
+    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let cycles = match map_page(group.leader_fd) {
+        Option::Some(mapping) => mapping,
+        Option::None => {
+            perf_group_close(group);
+            return Option::None;
+        },
+    };
+    let instructions = match map_page(group.member_fd) {
+        Option::Some(mapping) => mapping,
+        Option::None => {
+            close_page(sink cycles);
+            perf_group_close(group);
+            return Option::None;
+        },
+    };
+    if enable && !perf_group_enable(in group) {
+        close_page(sink instructions);
+        close_page(sink cycles);
+        perf_group_close(group);
+        return Option::None;
+    }
+    let state = WindowState { origin, owner: owner_id(), generation: 0, active: false };
+    Option::Some(Counters { state, group, cycles, instructions })
+}
+
+fn read(in counters: Counters) -> Sample eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    Sample { cycles: sample(in counters.cycles), instructions: sample(in counters.instructions) }
+}
+
+fn missing() -> Sample {
+    Sample { cycles: unavailable(INVALID), instructions: unavailable(INVALID) }
+}
+
+fn begin(inout state: WindowState, owner: u64, pair: Sample, start: Option[u64]) -> WindowToken {
+    pmu_before(
+        inout state,
+        owner,
+        start.unwrap_or(0),
+        start.is_some() && pair.cycles.status == OK && pair.instructions.status == OK,
+        pair.cycles.count,
+        pair.instructions.count,
+    )
+}
+
+pub fn before_window(inout counters: Counters) -> WindowToken
+    eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    let owner = owner_id();
+    let start = now();
+    let pair = if start.is_some() && pmu_begin_status(counters.state, owner) == WINDOW_OK {
+        read(in counters)
+    } else {
+        missing()
+    };
+    begin(inout counters.state, owner, pair, start)
+}
+
+fn complete(
+    inout state: WindowState,
+    token: WindowToken,
+    owner: u64,
+    pair: Sample,
+    end: Option[u64],
+) -> WindowDelta {
+    let scheduled = pair.cycles.time_enabled == pair.cycles.time_running
+        && pair.instructions.time_enabled == pair.instructions.time_running;
+    pmu_after(
+        inout state,
+        token,
+        owner,
+        end.unwrap_or(0),
+        end.is_some() && pair.cycles.status == OK && pair.instructions.status == OK,
+        scheduled,
+        pair.cycles.count,
+        pair.instructions.count,
+    )
+}
+
+pub fn after_window(inout counters: Counters, token: WindowToken) -> WindowDelta
+    eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    let owner = owner_id();
+    let pair = if pmu_end_status(counters.state, token, owner) == WINDOW_OK {
+        read(in counters)
+    } else {
+        missing()
+    };
+    complete(inout counters.state, token, owner, pair, now())
+}
+
+fn read_arm(in counters: Counters) -> Sample eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    Sample {
+        cycles: sample_arm(in counters.cycles),
+        instructions: sample_arm(in counters.instructions),
+    }
+}
+
+pub fn arm_before_window(inout counters: Counters) -> WindowToken
+    eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    let owner = owner_id();
+    let start = now();
+    let pair = if start.is_some() && pmu_begin_status(counters.state, owner) == WINDOW_OK {
+        read_arm(in counters)
+    } else {
+        missing()
+    };
+    begin(inout counters.state, owner, pair, start)
+}
+
+pub fn arm_after_window(inout counters: Counters, token: WindowToken) -> WindowDelta
+    eff [Ffi[PerfSys], Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
+    let owner = owner_id();
+    let pair = if pmu_end_status(counters.state, token, owner) == WINDOW_OK {
+        read_arm(in counters)
+    } else {
+        missing()
+    };
+    complete(inout counters.state, token, owner, pair, now())
+}
+
+pub fn close(sink counters: Counters) eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let Counters { state, group, cycles, instructions } = counters;
+    close_page(sink instructions);
+    close_page(sink cycles);
+    perf_group_close(group);
+}
+
+pub fn finish(sink counters: Counters) -> GroupRead eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let Counters { state, group, cycles, instructions } = counters;
+    let result = perf_group_disable_and_read(in group);
+    close_page(sink instructions);
+    close_page(sink cycles);
+    perf_group_close(group);
+    result
+}
+
+test {
+    use @vesper/bench-pmu::{read_perf_page_once};
+    use @vesper/bench-pmu-events::{NOT_SCHEDULED, READ_FAILED, STALE_TOKEN};
+
+    fn test_window_requires_both_counters_scheduled_and_consumes_failed_reads() -> bool {
+        let mut state = WindowState { origin: 1, owner: 7, generation: 0, active: false };
+        let good = PageReading { status: OK, count: 123, time_enabled: 80, time_running: 80 };
+        let partial = PageReading { status: OK, count: 123, time_enabled: 80, time_running: 79 };
+        let mut pair = Sample { cycles: good, instructions: partial };
+        let first = pmu_before(inout state, 7, 10, true, 20, 30);
+        if complete(inout state, first, 7, pair, Option::Some(11)).status != NOT_SCHEDULED {
+            return false;
+        }
+        pair.cycles = partial;
+        pair.instructions = good;
+        let second = pmu_before(inout state, 7, 10, true, 20, 30);
+        if complete(inout state, second, 7, pair, Option::Some(11)).status != NOT_SCHEDULED {
+            return false;
+        }
+        pair.cycles = good;
+        let third = pmu_before(inout state, 7, 10, true, 20, 30);
+        if complete(inout state, third, 7, pair, Option::None).status != READ_FAILED
+            || complete(inout state, third, 7, pair, Option::Some(11)).status != STALE_TOKEN
+        {
+            return false;
+        }
+        let last = pmu_before(inout state, 7, 10, true, 20, 30);
+        let delta = complete(inout state, last, 7, pair, Option::Some(15));
+        delta.status == WINDOW_OK
+            && delta.cycles == 103
+            && delta.instructions == 93
+            && delta.nanos == 5
+    }
+
+    fn agrees(in header: Slice[u8], raw: u64) -> bool {
+        let direct = decode(in header, raw, false);
+        let expected = read_perf_page_once(in header, raw, false);
+        direct.status == expected.status
+            && direct.count == expected.count
+            && direct.time_enabled == expected.time_enabled
+            && direct.time_running == expected.time_running
+    }
+
+    fn field(inout header: Slice[u8], at: u64, value: u64) {
+        let _ = header.try_write_u64_le(at, value);
+    }
+
+    fn scheduled(inout header: Slice[u8]) {
+        let _ = header.try_write_u32_le(INDEX, 1);
+    }
+
+    fn scripted_sequence(in header: Slice[u8], changes: u32, arm: bool) -> PageReading {
+        let mut attempts: u32 = 0;
+        while next_attempt(inout attempts) {
+            let start = attempts << 1;
+            let end = if attempts <= changes {
+                start +% 2
+            } else {
+                start
+            };
+            match finish_sample(in header, widen_u64(attempts), arm, start, end) {
+                Option::Some(reading) => return reading,
+                Option::None => continue,
+            }
+        }
+        unavailable(CONTENDED)
+    }
+
+    fn test_sequence_retry_bound() -> bool {
+        let mut head = ChunkSeq::new[u8]();
+        head.resize(HEAD_BYTES, 0);
+        scheduled(inout head.as_slice_mut());
+        field(inout head.as_slice_mut(), CAPABILITIES, CAP_USER_RDPMC);
+        field(inout head.as_slice_mut(), COUNTER_WIDTH, 48);
+        field(inout head.as_slice_mut(), OFFSET, 7);
+        for arch in 0..2 {
+            let arm = arch != 0;
+            let stable = scripted_sequence(in head.as_slice(), 0, arm);
+            let changed = scripted_sequence(in head.as_slice(), 5, arm);
+            let last = scripted_sequence(in head.as_slice(), MAX_ATTEMPTS -% 1, arm);
+            let torn = scripted_sequence(in head.as_slice(), MAX_ATTEMPTS, arm);
+            if stable.status != OK
+                || stable.count != 8
+                || changed.count != 13
+                || last.count != 7 +% widen_u64(MAX_ATTEMPTS)
+                || torn.status != CONTENDED
+                || torn.count != 0
+            {
+                return false;
+            }
+            match finish_sample(in head.as_slice(), 1, arm, WRITING, WRITING) {
+                Option::Some(_) => return false,
+                Option::None => {},
+            }
+        }
+        true
+    }
+
+    fn test_arm_page_indices() -> bool {
+        let mut head = ChunkSeq::new[u8]();
+        head.resize(HEAD_BYTES, 0);
+        field(inout head.as_slice_mut(), CAPABILITIES, CAP_USER_RDPMC);
+        field(inout head.as_slice_mut(), COUNTER_WIDTH, 32);
+        for index in 0..35 {
+            field(inout head.as_slice_mut(), INDEX, index);
+            let direct = decode(in head.as_slice(), 42, true);
+            let expected = read_perf_page_once(in head.as_slice(), 42, true);
+            if direct.status != expected.status || direct.count != expected.count {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_counter_page_snapshot() -> bool {
+        let mut head = ChunkSeq::new[u8]();
+        head.resize(HEAD_BYTES, 0);
+        if !agrees(in head.as_slice(), 0) {
+            return false;
+        }
+        field(inout head.as_slice_mut(), CAPABILITIES, CAP_USER_RDPMC);
+        if !agrees(in head.as_slice(), 0) {
+            return false;
+        }
+        scheduled(inout head.as_slice_mut());
+        field(inout head.as_slice_mut(), OFFSET, 30);
+        field(inout head.as_slice_mut(), TIME_ENABLED, 90);
+        field(inout head.as_slice_mut(), TIME_RUNNING, 80);
+        for width in 0..66 {
+            field(inout head.as_slice_mut(), COUNTER_WIDTH, width);
+            if !agrees(in head.as_slice(), 1)
+                || !agrees(in head.as_slice(), 0xffffffffffffffff)
+                || !agrees(in head.as_slice(), 0x80000000)
+            {
+                return false;
+            }
+        }
+        field(inout head.as_slice_mut(), COUNTER_WIDTH, 0x10008);
+        let read = decode(in head.as_slice(), 0xff, false);
+        read.status == OK && read.count == 29 && agrees(in head.as_slice(), 0xff)
+    }
+}

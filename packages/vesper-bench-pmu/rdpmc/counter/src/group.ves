@@ -1,0 +1,195 @@
+// Linux paired perf reads. Keep owner and generation failures separate
+// from syscall statuses so callers retain the operation and errno.
+use super::owner_id;
+use @vesper/bench-pmu::{
+    GroupEdge,
+    GroupRead,
+    PERF_OP_OPEN,
+    PerfGroup,
+    perf_begin_edge,
+    perf_end_edge,
+    perf_group_close,
+    perf_group_open_detail,
+    read_group_edge,
+};
+use @vesper/bench-pmu-events::{
+    WINDOW_OK,
+    WRONG_OWNER,
+    WindowState,
+    WindowToken,
+    pmu_before,
+    pmu_begin_status,
+    pmu_end_status,
+};
+
+pub copy enum GroupFailure {
+    OpenFailed(u32, u32),
+    EdgeFailed(u32, u32),
+    Authority(u32),
+    Poisoned,
+}
+
+pub linear struct GroupSession {
+    group: PerfGroup,
+    state: WindowState,
+    poisoned: bool,
+}
+
+pub copy struct GroupToken {
+    owner: u64,
+    token: WindowToken,
+    counts: GroupRead,
+}
+
+fn disable(in group: PerfGroup) eff [Ffi[PerfSys]] {
+    let _ = PerfSys::ioctl(
+        group.leader_fd,
+        PerfSys::PERF_IOC_DISABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP,
+    );
+}
+
+pub fn open_group(syscall: i64, origin: u64) -> Result[GroupSession, GroupFailure]
+    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let opened = perf_group_open_detail(syscall);
+    if !opened.ok {
+        return Result::Err(GroupFailure::OpenFailed(opened.operation, opened.errno));
+    }
+    let group = opened.group;
+    let initial = read_group_edge(in group);
+    if initial.status != WINDOW_OK {
+        disable(in group);
+        perf_group_close(group);
+        return Result::Err(GroupFailure::EdgeFailed(initial.status, initial.errno));
+    }
+    let state = WindowState { origin, owner: owner_id(), generation: 0, active: false };
+    Result::Ok(GroupSession { group, state, poisoned: false })
+}
+
+fn record_edge(inout session.{poisoned, state.active}: GroupSession, edge: GroupEdge) -> bool {
+    if edge.status != WINDOW_OK {
+        session.poisoned = true;
+        session.state.active = false;
+        return false;
+    }
+    true
+}
+
+fn can_begin(in session: GroupSession, owner: u64) -> Option[GroupFailure] {
+    let status = pmu_begin_status(session.state, owner);
+    if owner == session.state.owner && session.poisoned {
+        return Option::Some(GroupFailure::Poisoned);
+    }
+    if status != WINDOW_OK {
+        return Option::Some(GroupFailure::Authority(status));
+    }
+    Option::None
+}
+
+pub fn begin_group(inout session: GroupSession) -> Result[GroupToken, GroupFailure]
+    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let owner = owner_id();
+    if let Option::Some(error) = can_begin(in session, owner) {
+        return Result::Err(error);
+    }
+    let edge = perf_begin_edge(in session.group);
+    if !record_edge(inout session, edge) {
+        disable(in session.group);
+        return Result::Err(GroupFailure::EdgeFailed(edge.status, edge.errno));
+    }
+    let token = pmu_before(inout session.state, owner, 0, true, 0, 0);
+    Result::Ok(GroupToken { owner, token, counts: edge.read })
+}
+
+pub fn end_group(
+    inout session.{group, state, poisoned}: GroupSession,
+    snapshot: GroupToken,
+) -> Result[GroupRead, GroupFailure] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let owner = owner_id();
+    let status = pmu_end_status(session.state, snapshot.token, owner);
+    if status != WINDOW_OK {
+        return Result::Err(GroupFailure::Authority(status));
+    }
+    if snapshot.owner != owner {
+        return Result::Err(GroupFailure::Authority(WRONG_OWNER));
+    }
+    let edge = perf_end_edge(in session.group, snapshot.counts);
+    if !record_edge(inout session, edge) {
+        disable(in session.group);
+        return Result::Err(GroupFailure::EdgeFailed(edge.status, edge.errno));
+    }
+    session.state.active = false;
+    Result::Ok(edge.read)
+}
+
+pub fn close_group(sink session: GroupSession) eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let GroupSession { group, state, poisoned } = session;
+    // A fork child may close its descriptors but cannot stop its parent.
+    if owner_id() == state.owner {
+        disable(in group);
+    }
+    perf_group_close(group);
+}
+
+// Only an unavailable perf_event_open is a skip. A malformed initial
+// read or any failure after acquisition must fail the probe.
+pub fn probe_group(sink opened: Result[GroupSession, GroupFailure]) -> Option[bool]
+    eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let mut session = match opened {
+        Result::Ok(value) => value,
+        Result::Err(GroupFailure::OpenFailed(operation, _)) => {
+            if operation == PERF_OP_OPEN {
+                return Option::None;
+            }
+            return Option::Some(false);
+        },
+        Result::Err(_) => return Option::Some(false),
+    };
+    let ok = match begin_group(inout session) {
+        Result::Ok(token) => match end_group(inout session, token) {
+            Result::Ok(counts) => counts.ok && counts.count0 > 0 && counts.count1 > 0,
+            Result::Err(_) => false,
+        },
+        Result::Err(_) => false,
+    };
+    close_group(sink session);
+    Option::Some(ok)
+}
+
+test {
+    use @vesper/bench-pmu::{
+        WINDOW_ENABLE,
+        WINDOW_DISABLE,
+        WINDOW_READ_OS,
+        WINDOW_REGRESSION,
+        WINDOW_NOT_SCHEDULED,
+        WINDOW_NO_EVENTS,
+    };
+
+    fn poisoned_after(status: u32) -> bool {
+        let group = PerfGroup { leader_fd: -1, member_fd: -1, id0: 1, id1: 2, last_errno: 0 };
+        let state = WindowState { origin: 4, owner: 9, generation: 1, active: true };
+        let mut session = GroupSession { group, state, poisoned: false };
+        let read = GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
+        let accepted = record_edge(inout session, GroupEdge { read, status, errno: 0 });
+        let denied = match can_begin(in session, 9) {
+            Option::Some(GroupFailure::Poisoned) => true,
+            _ => false,
+        };
+        let foreign = match can_begin(in session, 8) {
+            Option::Some(GroupFailure::Authority(reason)) => reason == WRONG_OWNER,
+            _ => false,
+        };
+        let GroupSession { group, state, poisoned } = session;
+        !accepted && denied && foreign && poisoned && !state.active && state.generation == 1
+    }
+
+    fn test_failed_edges_permanently_poison_the_group() -> bool {
+        poisoned_after(WINDOW_ENABLE)
+            && poisoned_after(WINDOW_DISABLE)
+            && poisoned_after(WINDOW_READ_OS)
+            && poisoned_after(WINDOW_REGRESSION)
+            && poisoned_after(WINDOW_NOT_SCHEDULED)
+            && poisoned_after(WINDOW_NO_EVENTS)
+    }
+}

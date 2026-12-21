@@ -15,26 +15,12 @@ fn main() {
             .fold(port, |port, (_, from, to)| port.edit(from, to))
     };
     port.build();
-    // The perf_event_open capture edge (src/capture.rs): one package per
-    // Linux architecture, all with the same exports and binding
-    // (port/perf_binding.rs; BUILD.bazel selects the same way). Other
-    // targets keep the Rust capture, which is Linux-only anyway.
-    println!("cargo:rustc-check-cfg=cfg(vesper_perf)");
+    // The write watch uses Linux system calls; Loom selects the target's
+    // syscall number from the package manifest.
     println!("cargo:rustc-check-cfg=cfg(vesper_watch)");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let perf = match (arch.as_str(), os.as_str()) {
-        ("x86_64", "linux") => Some("x86_64"),
-        ("aarch64", "linux") => Some("aarch64"),
-        _ => None,
-    };
-    if let Some(dir) = perf {
-        vesper_port_harness::Port::new("chrono_perf", format!("vesper-perf/{dir}"))
-            .binding("port/perf_binding.rs")
-            .build();
-        println!("cargo:rustc-cfg=vesper_perf");
-        // The watch uses the same Linux targets as the perf backend.
-        // Loom selects the target syscall number from the package manifest.
+    if matches!(arch.as_str(), "x86_64" | "aarch64") && os == "linux" {
         vesper_port_harness::Port::new("chrono_watch", "vesper/watch")
             .binding("port/watch_binding.rs")
             .build();

@@ -1,0 +1,370 @@
+// Vesper Dusk (dark) and Vesper Dawn (light), design sections 43.2 to 43.5:
+// each colour in OKLCH with its sRGB fallback, and the contrast gates and
+// audit over them.
+//
+// The OKLCH coordinates are the ones the fallbacks have. Dawn's background,
+// foreground and comment colours are the design's; its five accent colours are
+// darkened in OKLCH (same hue family, lower lightness, chroma reduced only to
+// stay in gamut) until they clear 7:1 on the card.
+use self::{
+    CHANNEL_BLUE_INDEX,
+    CHANNEL_GREEN_INDEX,
+    CHANNEL_RED_INDEX,
+    COLOR_TRIPLE_LEN,
+    color_apca_lc,
+    color_contrast_ratio_from_lums,
+    color_oklch_to_srgb,
+    color_quantize,
+    color_relative_luminance,
+    palette_by_name_kind,
+    palette_max_channel_diff,
+    palette_oklch_fallback_ok,
+    palette_rel_lum_x1000,
+    palette_role_for,
+    palette_verify_contrast_gates,
+};
+use self::errors::ChromaError;
+
+// The palette slots, as `palette_role_for` numbers them.
+pub const ROLE_BG_CANVAS: u8 = 0;
+pub const ROLE_BG_CARD: u8 = 1;
+pub const ROLE_FG_DEFAULT: u8 = 2;
+pub const ROLE_LINEAR_AMBER: u8 = 3;
+pub const ROLE_INOUT_CYAN: u8 = 4;
+pub const ROLE_EFFECT_IRIS: u8 = 5;
+pub const ROLE_WIRE_EMERALD: u8 = 6;
+pub const ROLE_KEYWORD_ROSE: u8 = 7;
+pub const ROLE_COMMENT_SLATE: u8 = 8;
+pub const ROLE_COUNT: u8 = 9;
+
+// The palettes, as `palette_by_name_kind` numbers them.
+pub const PALETTE_DUSK: u8 = 1;
+pub const PALETTE_DAWN: u8 = 2;
+
+// The WCAG ratios a foreground colour must reach on the card.
+const REQUIRED_PRIMARY_RATIO: f64 = 7.0;
+const REQUIRED_COMMENT_RATIO: f64 = 4.5;
+// OKLCH lightness and chroma are stored in basis points of 1.
+const BASIS_POINTS: f64 = 10000.0;
+const QUANTIZE_CHANNEL_MASK: u32 = 255;
+const QUANTIZE_GREEN_SHIFT: u32 = 8;
+const QUANTIZE_BLUE_SHIFT: u32 = 16;
+const QUANTIZE_CLIPPED_SHIFT: u32 = 24;
+const RED_SHIFT: u32 = 16;
+const NO_FAILURE: u64 = 18446744073709551615;
+// The foreground roles, in the order the gate reads them.
+const FOREGROUND_COUNT: u64 = 7;
+
+pub copy struct Swatch {
+    pub oklch_l_bp: u32,
+    pub oklch_c_bp: u32,
+    pub oklch_hue_deg: u32,
+    pub srgb_hex: u32,
+    // The fallback's WCAG relative luminance in thousandths.
+    pub rel_lum_x1000: u32,
+}
+
+// A swatch whose luminance is computed from its fallback.
+pub fn swatch_new(oklch_l_bp: u32, oklch_c_bp: u32, oklch_hue_deg: u32, srgb_hex: u32) -> Swatch {
+    Swatch {
+        oklch_l_bp,
+        oklch_c_bp,
+        oklch_hue_deg,
+        srgb_hex,
+        rel_lum_x1000: palette_rel_lum_x1000(color_relative_luminance(srgb_hex)),
+    }
+}
+
+pub copy struct ChromaPalette {
+    // `PALETTE_DUSK` or `PALETTE_DAWN`.
+    pub id: u8,
+    pub bg_canvas: Swatch,
+    pub bg_card: Swatch,
+    pub fg_default: Swatch,
+    pub linear_amber: Swatch,
+    pub inout_cyan: Swatch,
+    pub effect_iris: Swatch,
+    pub wire_emerald: Swatch,
+    pub keyword_rose: Swatch,
+    pub comment_slate: Swatch,
+}
+
+pub fn vesper_dusk() -> ChromaPalette {
+    ChromaPalette {
+        id: PALETTE_DUSK,
+        bg_canvas: swatch_new(1653, 197, 270, 0x0B0E17),
+        bg_card: swatch_new(2031, 311, 269, 0x111625),
+        fg_default: swatch_new(9303, 187, 266, 0xE2E8F5),
+        linear_amber: swatch_new(8238, 1408, 70, 0xFFB454),
+        inout_cyan: swatch_new(7972, 1080, 213, 0x5CCFE6),
+        effect_iris: swatch_new(7970, 1307, 306, 0xD2A6FF),
+        wire_emerald: swatch_new(8452, 1299, 165, 0x6EE7B7),
+        keyword_rose: swatch_new(7734, 1354, 13, 0xFF8F9C),
+        comment_slate: swatch_new(6765, 437, 267, 0x8B97B3),
+    }
+}
+
+pub fn vesper_dawn() -> ChromaPalette {
+    ChromaPalette {
+        id: PALETTE_DAWN,
+        bg_canvas: swatch_new(9531, 74, 81, 0xF2EFEA),
+        bg_card: swatch_new(9798, 45, 78, 0xFAF8F5),
+        fg_default: swatch_new(2464, 315, 271, 0x1B2030),
+        linear_amber: swatch_new(4550, 1234, 48, 0x8B3C00),
+        inout_cyan: swatch_new(4385, 786, 218, 0x015C6F),
+        effect_iris: swatch_new(4739, 2328, 292, 0x6627D0),
+        wire_emerald: swatch_new(4332, 1048, 156, 0x016137),
+        keyword_rose: swatch_new(4681, 1786, 18, 0xA71132),
+        comment_slate: swatch_new(4899, 441, 267, 0x55607A),
+    }
+}
+
+// `dusk`/`vesper-dusk` or `dawn`/`vesper-dawn`.
+pub fn palette_by_name(in name: Slice[u8]) -> Option[ChromaPalette] {
+    let kind = palette_by_name_kind(in name);
+    if kind == PALETTE_DUSK {
+        Option::Some(vesper_dusk())
+    } else if kind == PALETTE_DAWN {
+        Option::Some(vesper_dawn())
+    } else {
+        Option::None
+    }
+}
+
+pub fn palette_name(palette: ChromaPalette) -> Str {
+    if palette.id == PALETTE_DUSK {
+        "vesper-dusk"
+    } else {
+        "vesper-dawn"
+    }
+}
+
+pub fn role_name(role: u8) -> Str {
+    if role == ROLE_BG_CANVAS {
+        "bg_canvas"
+    } else if role == ROLE_BG_CARD {
+        "bg_card"
+    } else if role == ROLE_FG_DEFAULT {
+        "fg_default"
+    } else if role == ROLE_LINEAR_AMBER {
+        "linear_amber"
+    } else if role == ROLE_INOUT_CYAN {
+        "inout_cyan"
+    } else if role == ROLE_EFFECT_IRIS {
+        "effect_iris"
+    } else if role == ROLE_WIRE_EMERALD {
+        "wire_emerald"
+    } else if role == ROLE_KEYWORD_ROSE {
+        "keyword_rose"
+    } else {
+        "comment_slate"
+    }
+}
+
+// The CSS custom property that carries the role's colour.
+pub fn role_css_var(role: u8) -> Str {
+    if role == ROLE_BG_CANVAS {
+        "--vc-bg-canvas"
+    } else if role == ROLE_BG_CARD {
+        "--vc-bg-card"
+    } else if role == ROLE_FG_DEFAULT {
+        "--vc-fg-primary"
+    } else if role == ROLE_LINEAR_AMBER {
+        "--vc-linear"
+    } else if role == ROLE_INOUT_CYAN {
+        "--vc-inout"
+    } else if role == ROLE_EFFECT_IRIS {
+        "--vc-effect"
+    } else if role == ROLE_WIRE_EMERALD {
+        "--vc-wire-proof"
+    } else if role == ROLE_KEYWORD_ROSE {
+        "--vc-keyword"
+    } else {
+        "--vc-comment"
+    }
+}
+
+pub fn swatch_of(palette: ChromaPalette, role: u8) -> Swatch {
+    if role == ROLE_BG_CANVAS {
+        palette.bg_canvas
+    } else if role == ROLE_BG_CARD {
+        palette.bg_card
+    } else if role == ROLE_FG_DEFAULT {
+        palette.fg_default
+    } else if role == ROLE_LINEAR_AMBER {
+        palette.linear_amber
+    } else if role == ROLE_INOUT_CYAN {
+        palette.inout_cyan
+    } else if role == ROLE_EFFECT_IRIS {
+        palette.effect_iris
+    } else if role == ROLE_WIRE_EMERALD {
+        palette.wire_emerald
+    } else if role == ROLE_KEYWORD_ROSE {
+        palette.keyword_rose
+    } else {
+        palette.comment_slate
+    }
+}
+
+// The swatch a token class is drawn with.
+pub fn swatch_for_class(palette: ChromaPalette, class: u16) -> Swatch {
+    swatch_of(palette, palette_role_for(class))
+}
+
+// The foreground colours' luminances, in the order the gate reads them.
+fn foreground_luminances(palette: ChromaPalette) -> ChunkSeq[u32] {
+    let mut lums = ChunkSeq::with_capacity[u32](FOREGROUND_COUNT);
+    lums.push(palette.fg_default.rel_lum_x1000);
+    lums.push(palette.linear_amber.rel_lum_x1000);
+    lums.push(palette.inout_cyan.rel_lum_x1000);
+    lums.push(palette.effect_iris.rel_lum_x1000);
+    lums.push(palette.wire_emerald.rel_lum_x1000);
+    lums.push(palette.keyword_rose.rel_lum_x1000);
+    lums.push(palette.comment_slate.rel_lum_x1000);
+    lums
+}
+
+// The integer WCAG gate over `rel_lum_x1000` against `bg_card`: at least 7:1
+// for the six primary token colours and 4.5:1 for comments.
+// `lean/ChromaHighlightSafety.lean` proves that the integer test implies the
+// ratio bound.
+pub fn verify_contrast_gates(palette: ChromaPalette) eff [Fail[ChromaError]] {
+    let lums = foreground_luminances(palette);
+    let failing = palette_verify_contrast_gates(palette.bg_card.rel_lum_x1000, in lums.as_slice());
+    if failing != NO_FAILURE {
+        let role = ROLE_FG_DEFAULT +% wrapping_u8(failing);
+        Fail::raise(ChromaError::InsufficientContrast(swatch_of(palette, role).srgb_hex));
+    }
+}
+
+// The sRGB colour a swatch's OKLCH coordinates give, and whether it was out of
+// gamut before rounding.
+pub copy struct OklchColor {
+    pub srgb_hex: u32,
+    pub clipped: bool,
+}
+
+pub fn oklch_srgb(swatch: Swatch) -> OklchColor {
+    let lightness = to_bits_f64(
+        nearest_f64(wrapping_i64(widen_u64(swatch.oklch_l_bp))) / BASIS_POINTS,
+    );
+    let chroma = to_bits_f64(
+        nearest_f64(wrapping_i64(widen_u64(swatch.oklch_c_bp))) / BASIS_POINTS,
+    );
+    let hue = to_bits_f64(nearest_f64(wrapping_i64(widen_u64(swatch.oklch_hue_deg))));
+    let mut channels = ChunkSeq::with_capacity[u64](COLOR_TRIPLE_LEN);
+    channels.resize(COLOR_TRIPLE_LEN, 0);
+    let _converted = color_oklch_to_srgb(lightness, chroma, hue, inout channels.as_slice_mut());
+    let packed = color_quantize(
+        channels.try_get(CHANNEL_RED_INDEX).unwrap_or(0),
+        channels.try_get(CHANNEL_GREEN_INDEX).unwrap_or(0),
+        channels.try_get(CHANNEL_BLUE_INDEX).unwrap_or(0),
+    );
+    let red = packed & QUANTIZE_CHANNEL_MASK;
+    let green = (packed >> QUANTIZE_GREEN_SHIFT) & QUANTIZE_CHANNEL_MASK;
+    let blue = (packed >> QUANTIZE_BLUE_SHIFT) & QUANTIZE_CHANNEL_MASK;
+    OklchColor {
+        srgb_hex: (red << RED_SHIFT) | (green << QUANTIZE_GREEN_SHIFT) | blue,
+        clipped: (packed >> QUANTIZE_CLIPPED_SHIFT) != 0,
+    }
+}
+
+// The largest per-channel difference, in 8-bit steps, between the OKLCH colour
+// and the sRGB fallback.
+pub fn fallback_step_error(swatch: Swatch) -> u8 {
+    palette_max_channel_diff(oklch_srgb(swatch).srgb_hex, swatch.srgb_hex)
+}
+
+// Every swatch's OKLCH coordinates must reproduce its fallback within one
+// 8-bit step per channel, in gamut.
+pub fn verify_oklch_fallbacks(palette: ChromaPalette) eff [Fail[ChromaError]] {
+    for k in 0..widen_u64_from_u8(ROLE_COUNT) {
+        let swatch = swatch_of(palette, wrapping_u8(k));
+        let computed = oklch_srgb(swatch);
+        if !palette_oklch_fallback_ok(computed.clipped, fallback_step_error(swatch)) {
+            Fail::raise(ChromaError::OklchFallbackMismatch(swatch.srgb_hex, computed.srgb_hex));
+        }
+    }
+}
+
+pub fn relative_luminance(hex: u32) -> f64 {
+    from_bits_f64(color_relative_luminance(hex))
+}
+
+// The WCAG 2.x contrast ratio of two colours.
+pub fn contrast_ratio(a: u32, b: u32) -> f64 {
+    from_bits_f64(
+        color_contrast_ratio_from_lums(color_relative_luminance(a), color_relative_luminance(b)),
+    )
+}
+
+// The APCA-W3 lightness contrast of `text` on `background`.
+pub fn apca_lc(text: u32, background: u32) -> f64 {
+    from_bits_f64(color_apca_lc(text, background))
+}
+
+// The audit of one foreground colour against the card.
+pub copy struct SwatchAudit {
+    pub role: u8,
+    pub srgb_hex: u32,
+    pub wcag_ratio: f64,
+    pub required_ratio: f64,
+    pub apca_lc: f64,
+}
+
+// The foreground roles' audits, from `fg_default` to `comment_slate`.
+pub fn audit_foreground(palette: ChromaPalette) -> ChunkSeq[SwatchAudit] {
+    let background = palette.bg_card.srgb_hex;
+    let mut audits = ChunkSeq::new[SwatchAudit]();
+    for k in 0..FOREGROUND_COUNT {
+        let role = ROLE_FG_DEFAULT +% wrapping_u8(k);
+        let hex = swatch_of(palette, role).srgb_hex;
+        let required = if role == ROLE_COMMENT_SLATE {
+            REQUIRED_COMMENT_RATIO
+        } else {
+            REQUIRED_PRIMARY_RATIO
+        };
+        audits.push(
+            SwatchAudit {
+                role,
+                srgb_hex: hex,
+                wcag_ratio: contrast_ratio(hex, background),
+                required_ratio: required,
+                apca_lc: apca_lc(hex, background),
+            },
+        );
+    }
+    audits
+}
+
+// One swatch's OKLCH colour against its fallback.
+pub copy struct FallbackAudit {
+    pub role: u8,
+    pub srgb_hex: u32,
+    pub computed_hex: u32,
+    pub step_error: u8,
+    pub clipped: bool,
+}
+
+pub fn audit_fallbacks(palette: ChromaPalette) -> ChunkSeq[FallbackAudit] {
+    let mut audits = ChunkSeq::new[FallbackAudit]();
+    for k in 0..widen_u64_from_u8(ROLE_COUNT) {
+        let role = wrapping_u8(k);
+        let swatch = swatch_of(palette, role);
+        let computed = oklch_srgb(swatch);
+        audits.push(
+            FallbackAudit {
+                role,
+                srgb_hex: swatch.srgb_hex,
+                computed_hex: computed.srgb_hex,
+                step_error: fallback_step_error(swatch),
+                clipped: computed.clipped,
+            },
+        );
+    }
+    audits
+}
+
+fn widen_u64_from_u8(value: u8) -> u64 {
+    widen_u64(value)
+}

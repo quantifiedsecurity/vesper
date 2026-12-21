@@ -1,0 +1,1228 @@
+// The behaviour of @vesper/highlight that a call recording does not cover: every
+// prefix of a snippet stays lossless, sources past the lexer's ceilings keep a
+// flat stream, adversarial inputs finish, and the checked entry points (byte
+// budget, wire records, palettes and brand assets) answer and refuse as they
+// should.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read_path, write_stderr};
+use @vesper/highlight::{
+    Refused,
+    css_class_name_id,
+    css_stylesheet,
+    html_render,
+    tier0,
+    tier0_tokens,
+    verify_lossless_spans,
+};
+use @vesper/highlight::brand::{
+    BRAND_MONOCHROME_STENCIL,
+    BRAND_SOLAR_AMBER_ACCENT,
+    BRAND_TRI_PILLAR_OKLCH,
+    GeometryError,
+    PrismProportions,
+    bold_app_tile,
+    canonical_master,
+    favicon_svg,
+    prism_mark_svg,
+    release_star_seal,
+    verify_geometry,
+    wordmark_svg,
+};
+use @vesper/highlight::budget::{
+    DEFAULT_MAX_SOURCE_BYTES,
+    check_span_words,
+    highlight_tier0,
+    highlight_tier0_tokens,
+    highlight_tier0_tokens_with_limit,
+    highlight_tier0_with_limit,
+};
+use @vesper/highlight::errors::{ChromaError, describe_error};
+use @vesper/highlight::palette::{
+    ChromaPalette,
+    PALETTE_DAWN,
+    PALETTE_DUSK,
+    ROLE_BG_CARD,
+    ROLE_COMMENT_SLATE,
+    ROLE_COUNT,
+    ROLE_FG_DEFAULT,
+    Swatch,
+    audit_fallbacks,
+    audit_foreground,
+    contrast_ratio,
+    fallback_step_error,
+    oklch_srgb,
+    palette_by_name,
+    relative_luminance,
+    role_css_var,
+    role_name,
+    swatch_for_class,
+    swatch_new,
+    swatch_of,
+    verify_contrast_gates,
+    verify_oklch_fallbacks,
+    vesper_dawn,
+    vesper_dusk,
+};
+use @vesper/highlight::wire::{
+    FLAG_LIGATURE,
+    FLAG_LINEAR_UNDERLINE,
+    FLAG_RECOVERED,
+    NO_HOVER,
+    RECORD_BYTES,
+    Span,
+    decode_spans,
+    encode_spans,
+};
+
+// Token classes, the frozen discriminants of the wire record.
+const CLASS_KEYWORD_CONTROL: u64 = 0;
+const CLASS_PASS_MODE_SINK: u64 = 4;
+const CLASS_LINEAR_BINDING: u64 = 5;
+const CLASS_FIELD_LEAF_MUT: u64 = 6;
+const CLASS_FIELD_LEAF_READ: u64 = 7;
+const CLASS_EFFECT_ABORTABLE: u64 = 9;
+const CLASS_TYPE_NOMINAL: u64 = 10;
+const CLASS_LITERAL_SCALAR: u64 = 13;
+const CLASS_DOC_PROOF_ANCHOR: u64 = 14;
+const CLASS_COMMENT_TRIVIA: u64 = 16;
+const CLASS_WHITESPACE: u64 = 17;
+const CLASS_COUNT: u64 = 18;
+
+const END_MASK: u64 = 4294967295;
+const CLASS_SHIFT: u64 = 32;
+const CLASS_MASK: u64 = 65535;
+const FLAGS_SHIFT: u64 = 48;
+
+const HARD_TOKENS: u64 = 262144;
+const HARD_DIAGNOSTICS: u64 = 1024;
+const STRAY_BYTES_PAST_CEILING: u64 = 8;
+// Digests of both classifications past a ceiling (FNV-1a over each span's end,
+// class and semantic flags).
+const TOKEN_CEILING_DIGEST: u64 = 17701477173689516899;
+const DIAGNOSTIC_CEILING_DIGEST: u64 = 4319359894400479904;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+const ADVERSARIAL_REPEATS: u64 = 20000;
+const ADVERSARIAL_NAMES: u64 = 5000;
+// The design's size bound for the stylesheet (1.2 KiB).
+const STYLESHEET_TARGET_BYTES: u64 = 1229;
+const STYLESHEET_BUFFER_BYTES: u64 = 2048;
+const HTML_BUFFER_BYTES: u64 = 8192;
+const DUSK_CARD: u32 = 0x111625;
+const DAWN_CARD: u32 = 0xFAF8F5;
+const AA_RATIO: f64 = 7.0;
+// APCA's floor for large or content text, as an absolute value.
+const APCA_FLOOR: f64 = 45.0;
+const LUMINANCE_SCALE: f64 = 1000.0;
+const HALF: f64 = 0.5;
+
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const BRAND_MARK_PATH: Str = "/website/brand/vesper-mark-dusk.svg";
+const LEAN_PROOFS_PATH: Str = "/lean/ChromaHighlightSafety.lean";
+
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const QUOTE: u8 = 34;
+const AMPERSAND: u8 = 38;
+const LESS_THAN: u8 = 60;
+const GREATER_THAN: u8 = 62;
+const SLASH: u8 = 47;
+const DIGIT_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+
+fn sample() -> Str {
+    include_str("data/sample.txt")
+}
+
+fn class_of_word(word: u64) -> u64 {
+    (word >> CLASS_SHIFT) & CLASS_MASK
+}
+
+fn owned(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn append_bytes(inout r#out: ChunkSeq[u8], in part: Str) {
+    r#out.extend(in part.as_bytes());
+}
+
+fn append_number(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        append_number(inout r#out, value / DECIMAL);
+    }
+    r#out.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+fn repeated(in part: Str, count: u64) -> String {
+    let mut bytes = ChunkSeq::with_capacity[u8](part.as_bytes().len() *% count);
+    for i in 0..count {
+        append_bytes(inout bytes, in part);
+    }
+    owned(in bytes.as_slice())
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_text(in a: Slice[u8], in text: Str) -> bool {
+    same_bytes(in a, in text.as_bytes())
+}
+
+// Whether `needle` occurs in `hay` at or after `from`.
+fn find(in hay: Slice[u8], in needle: Str, from: u64) -> u64 {
+    let part = needle.as_bytes();
+    if part.len() > hay.len() {
+        return hay.len();
+    }
+    for i in from..(hay.len() -% part.len() +% 1) {
+        let mut all = true;
+        for k in 0..part.len() {
+            if hay.try_get(i +% k).unwrap_or(0) != part.try_get(k).unwrap_or(1) {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            return i;
+        }
+    }
+    hay.len()
+}
+
+fn contains(in hay: Slice[u8], in needle: Str) -> bool {
+    find(in hay, in needle, 0) < hay.len()
+}
+
+fn occurrences(in hay: Slice[u8], in needle: Str) -> u64 {
+    let mut count: u64 = 0;
+    let mut at = find(in hay, in needle, 0);
+    loop {
+        if at >= hay.len() {
+            break;
+        }
+        count = count +% 1;
+        at = find(in hay, in needle, at +% 1);
+    }
+    count
+}
+
+// The CST-mode words, or none with `false` in `ok`.
+fn cst_words(in source: Str, inout ok: bool) -> ChunkSeq[u64] {
+    handle Fail[ChromaError] in {
+        highlight_tier0(in source)
+    } with {
+        return v => v,
+        raise(_e, _k) => {
+            ok = false;
+            ChunkSeq::new[u64]()
+        },
+    }
+}
+
+fn token_words(in source: Str, inout ok: bool) -> ChunkSeq[u64] {
+    handle Fail[ChromaError] in {
+        highlight_tier0_tokens(in source)
+    } with {
+        return v => v,
+        raise(_e, _k) => {
+            ok = false;
+            ChunkSeq::new[u64]()
+        },
+    }
+}
+
+fn covers(in words: Slice[u64], length: u64) -> bool {
+    let mut at: u64 = 0;
+    for i in 0..words.len() {
+        let end = words.try_get(i).unwrap_or(0) & END_MASK;
+        if end <= at {
+            return false;
+        }
+        at = end;
+    }
+    at == length
+}
+
+// Both modes cover `source` exactly.
+fn lossless(in source: Str) -> bool {
+    let mut ok = true;
+    let cst = cst_words(in source, inout ok);
+    let tokens = token_words(in source, inout ok);
+    let length = source.as_bytes().len();
+    ok && covers(in cst.as_slice(), length) && covers(in tokens.as_slice(), length)
+}
+
+fn same_classes(in source: Str) -> bool {
+    let mut ok = true;
+    let cst = cst_words(in source, inout ok);
+    let tokens = token_words(in source, inout ok);
+    if !ok || cst.len() != tokens.len() {
+        return false;
+    }
+    for i in 0..cst.len() {
+        let a = cst.try_get(i).unwrap_or(0);
+        let b = tokens.try_get(i).unwrap_or(0);
+        if (a & END_MASK) != (b & END_MASK) || class_of_word(a) != class_of_word(b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_boundary(in bytes: Slice[u8], at: u64) -> bool {
+    let continuation_mask: u8 = 192;
+    let continuation_tag: u8 = 128;
+    at >= bytes.len() || (bytes.try_get(at).unwrap_or(0) & continuation_mask) != continuation_tag
+}
+
+fn check_prefixes() -> bool {
+    let bytes = sample().as_bytes();
+    for cut in 0..(bytes.len() +% 1) {
+        if is_boundary(in bytes, cut) {
+            let prefix = owned(in bytes[0..cut]);
+            if !lossless(in prefix.as_str()) {
+                return false;
+            }
+        }
+    }
+    let parens = repeated(in "(", 4000);
+    let braces = repeated(in "{", 200);
+    lossless(in parens.as_str())
+        && lossless(in braces.as_str())
+        && lossless(in "")
+        && lossless(in " ")
+        && lossless(in "\n\n")
+        && lossless(in "#")
+        && lossless(in "fn (")
+        && lossless(in "\"unterminated")
+        && lossless(in "/* open")
+        && lossless(in "é ü 日本 🦀")
+        && lossless(in "fn f() { let x = 1 }}}}}")
+        && lossless(in "\x00\x7f")
+        && same_classes(in sample())
+        && same_classes(in "")
+        && same_classes(in "fn (")
+        && same_classes(in "/* open")
+        && same_classes(in "é 🦀 #")
+}
+
+// The message of the refusal of a budgeted highlight, or empty.
+fn refusal(in source: Str, limit: u64, tokens: bool) -> ChunkSeq[u8] {
+    handle Fail[ChromaError] in {
+        if tokens {
+            let _words = highlight_tier0_tokens_with_limit(in source, limit);
+        } else {
+            let _words = highlight_tier0_with_limit(in source, limit);
+        }
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => describe_error(in e),
+    }
+}
+
+// The message of the refusal of span words over a source of `length` bytes.
+fn span_refusal(length: u64, in ends: Slice[u64]) -> ChunkSeq[u8] {
+    handle Fail[ChromaError] in {
+        check_span_words(length, in ends);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => describe_error(in e),
+    }
+}
+
+fn check_budget() -> bool {
+    let big = repeated(in "a", 64);
+    let cst = refusal(in big.as_str(), 16, false);
+    let tokens = refusal(in "abc", 2, true);
+    let within = refusal(in "abc", DEFAULT_MAX_SOURCE_BYTES, false);
+    let mut short = ChunkSeq::new[u64]();
+    short.push(2);
+    short.push(3);
+    let short_refusal = span_refusal(4, in short.as_slice());
+    let mut backwards = ChunkSeq::new[u64]();
+    backwards.push(3);
+    backwards.push(2);
+    let backwards_refusal = span_refusal(4, in backwards.as_slice());
+    let empty = ChunkSeq::new[u64]();
+    let empty_refusal = span_refusal(0, in empty.as_slice());
+    is_text(in cst.as_slice(), in "source has 64 bytes; the limit is 16")
+        && is_text(in tokens.as_slice(), in "source has 3 bytes; the limit is 2")
+        && within.len() == 0
+        && is_text(in short_refusal.as_slice(), in "spans cover 3 of 4 source bytes")
+        && is_text(in backwards_refusal.as_slice(), in "span starts at byte 3, expected 3")
+        && empty_refusal.len() == 0
+}
+
+// The verdict of the lossless verifier over the spans `(start, end)` of a source
+// of `length` bytes: 0 lossless, 1 discontiguous, 2 short.
+fn verdict(length: u64, in starts: Slice[u64], in ends: Slice[u64]) -> u8 {
+    let mut failure = ChunkSeq::with_capacity[u64](2);
+    failure.resize(2, 0);
+    verify_lossless_spans(length, in starts, in ends, inout failure.as_slice_mut())
+}
+
+fn two_spans(length: u64, a: u64, b: u64, c: u64, d: u64) -> u8 {
+    let mut starts = ChunkSeq::new[u64]();
+    starts.push(a);
+    starts.push(c);
+    let mut ends = ChunkSeq::new[u64]();
+    ends.push(b);
+    ends.push(d);
+    verdict(length, in starts.as_slice(), in ends.as_slice())
+}
+
+// Gaps, overlaps, backwards spans and short coverage are refused.
+fn check_verifier() -> bool {
+    let none = ChunkSeq::new[u64]();
+    let mut zero = ChunkSeq::new[u64]();
+    zero.push(0);
+    let mut three = ChunkSeq::new[u64]();
+    three.push(3);
+    two_spans(4, 0, 2, 2, 4) == 0
+        && two_spans(4, 0, 2, 3, 4) == 1
+        && two_spans(4, 0, 2, 1, 4) == 1
+        && two_spans(4, 0, 3, 3, 2) == 1
+        && verdict(4, in zero.as_slice(), in three.as_slice()) == 2
+        && verdict(0, in none.as_slice(), in none.as_slice()) == 0
+}
+
+fn digest(in words: Slice[u64]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for i in 0..words.len() {
+        let word = words.try_get(i).unwrap_or(0);
+        hash = (hash ^ (word & END_MASK)) *% FNV_PRIME;
+        hash = (hash ^ class_of_word(word)) *% FNV_PRIME;
+        hash = (hash ^ (word >> FLAGS_SHIFT)) *% FNV_PRIME;
+    }
+    hash
+}
+
+// Past a lexer ceiling: the tokens up to it, then one recovered token over the
+// rest of the source.
+fn flat_stream(in words: Slice[u64], length: u64, spans: u64, expected: u64) -> bool {
+    if words.len() != spans || spans == 0 {
+        return false;
+    }
+    let last = words.try_get(spans -% 1).unwrap_or(0);
+    covers(in words, length)
+        && digest(in words) == expected
+        && (last & END_MASK) == length
+        && ((last >> FLAGS_SHIFT) & widen_u64(FLAG_RECOVERED)) != 0
+}
+
+fn check_ceilings() -> bool {
+    let tokens = repeated(in "a ", HARD_TOKENS);
+    let length = tokens.as_str().as_bytes().len();
+    let mut ok = true;
+    let cst = cst_words(in tokens.as_str(), inout ok);
+    let flat = token_words(in tokens.as_str(), inout ok);
+    let strays = repeated(in "\x01", HARD_DIAGNOSTICS +% STRAY_BYTES_PAST_CEILING);
+    let stray_words = token_words(in strays.as_str(), inout ok);
+    ok
+        && flat_stream(in cst.as_slice(), length, HARD_TOKENS, TOKEN_CEILING_DIGEST)
+        && flat_stream(in flat.as_slice(), length, HARD_TOKENS, TOKEN_CEILING_DIGEST)
+        && flat_stream(
+            in stray_words.as_slice(),
+            strays.as_str().as_bytes().len(),
+            HARD_DIAGNOSTICS +% 1,
+            DIAGNOSTIC_CEILING_DIGEST,
+        )
+}
+
+// The class of the span that spells `token` in `source`, or `CLASS_COUNT`.
+fn class_of(in source: Str, in words: Slice[u64], in token: Str) -> u64 {
+    let bytes = source.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..words.len() {
+        let word = words.try_get(i).unwrap_or(0);
+        let end = word & END_MASK;
+        if end -% start == token.as_bytes().len() && is_text(in bytes[start..end], in token) {
+            return class_of_word(word);
+        }
+        start = end;
+    }
+    CLASS_COUNT
+}
+
+// Unclosed effect rows, many effect names, many declarations and long mode
+// chains stay linear: a quadratic path would not finish.
+fn check_adversarial() -> bool {
+    let rows = repeated(in "fn f() -> u64 eff [ A, ", ADVERSARIAL_REPEATS);
+    let mut names = ChunkSeq::new[u8]();
+    append_bytes(inout names, in "fn f() eff [");
+    for i in 0..ADVERSARIAL_NAMES {
+        append_bytes(inout names, in "E");
+        append_number(inout names, i);
+        append_bytes(inout names, in ", ");
+    }
+    append_bytes(inout names, in "] {}");
+    let names = owned(in names.as_slice());
+    let mut declarations = ChunkSeq::new[u8]();
+    for i in 0..ADVERSARIAL_REPEATS {
+        append_bytes(inout declarations, in "effect E");
+        append_number(inout declarations, i);
+        append_bytes(inout declarations, in " { }\nfn f");
+        append_number(inout declarations, i);
+        append_bytes(inout declarations, in "() eff [E");
+        append_number(inout declarations, i);
+        append_bytes(inout declarations, in "] { }\n");
+    }
+    let declarations = owned(in declarations.as_slice());
+    let chain = repeated(in "portable + ", ADVERSARIAL_REPEATS);
+    let mut in_fn = ChunkSeq::new[u8]();
+    append_bytes(inout in_fn, in "fn f() -> u64 { ");
+    append_bytes(inout in_fn, in chain.as_str());
+    append_bytes(inout in_fn, in "0 }");
+    let in_fn = owned(in in_fn.as_slice());
+    let mut ok = true;
+    let name_words = token_words(in names.as_str(), inout ok);
+    ok
+        && lossless(in rows.as_str())
+        && class_of(in names.as_str(), in name_words.as_slice(), in "E0") == CLASS_EFFECT_ABORTABLE
+        && class_of(in names.as_str(), in name_words.as_slice(), in "E4999") == CLASS_TYPE_NOMINAL
+        && lossless(in declarations.as_str())
+        && lossless(in chain.as_str())
+        && lossless(in in_fn.as_str())
+}
+
+fn wire_bytes(in spans: Slice[Span], inout ok: bool) -> ChunkSeq[u8] {
+    handle Fail[ChromaError] in {
+        encode_spans(in spans)
+    } with {
+        return v => v,
+        raise(_e, _k) => {
+            ok = false;
+            ChunkSeq::new[u8]()
+        },
+    }
+}
+
+fn encode_refusal(in spans: Slice[Span]) -> ChunkSeq[u8] {
+    handle Fail[ChromaError] in {
+        let _records = encode_spans(in spans);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => describe_error(in e),
+    }
+}
+
+fn decode_refusal(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[ChromaError] in {
+        let _spans = decode_spans(in bytes);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => describe_error(in e),
+    }
+}
+
+fn decoded(in bytes: Slice[u8], inout ok: bool) -> ChunkSeq[Span] {
+    handle Fail[ChromaError] in {
+        decode_spans(in bytes)
+    } with {
+        return v => v,
+        raise(_e, _k) => {
+            ok = false;
+            ChunkSeq::new[Span]()
+        },
+    }
+}
+
+fn same_span(a: Span, b: Span) -> bool {
+    a.start == b.start
+        && a.end == b.end
+        && a.class == b.class
+        && a.flags == b.flags
+        && a.is_live_linear == b.is_live_linear
+        && a.hover == b.hover
+}
+
+fn one(span: Span) -> ChunkSeq[Span] {
+    let mut spans = ChunkSeq::new[Span]();
+    spans.push(span);
+    spans
+}
+
+// A record of zeros with `value` written at `at`.
+fn record_with(at: u64, value: u8) -> ChunkSeq[u8] {
+    let mut record = ChunkSeq::with_capacity[u8](RECORD_BYTES);
+    record.resize(RECORD_BYTES, 0);
+    let _set = record.try_set(at, value);
+    record
+}
+
+fn check_wire() -> bool {
+    let span = Span {
+        start: 0x04030201,
+        end: 0x04030201 + 0x08070605,
+        class: 5,
+        flags: FLAG_LIGATURE,
+        is_live_linear: true,
+        hover: 0x0D0C0B0A,
+    };
+    let mut ok = true;
+    let spans = one(span);
+    let record = wire_bytes(in spans.as_slice(), inout ok);
+    let layout: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 5, 0, 5, 0, 10, 11, 12, 13];
+    let mut expected = ChunkSeq::new[u8]();
+    for k in 0..16 {
+        expected.push(layout[k]);
+    }
+    let back = decoded(in record.as_slice(), inout ok);
+    let plain = Span {
+        start: 3,
+        end: 9,
+        class: 0,
+        flags: 0,
+        is_live_linear: false,
+        hover: NO_HOVER,
+    };
+    let mut two = one(span);
+    two.push(plain);
+    let both = wire_bytes(in two.as_slice(), inout ok);
+    let both_back = decoded(in both.as_slice(), inout ok);
+    let truncated = decode_refusal(in both.as_slice()[0..15]);
+    let bad_class = record_with(8, 99);
+    let bad_class = decode_refusal(in bad_class.as_slice());
+    let bad_flags = record_with(11, 128);
+    let bad_flags = decode_refusal(in bad_flags.as_slice());
+    let mut past_end = record_with(4, 2);
+    for i in 0..4 {
+        let _set = past_end.try_set(i, 255);
+    }
+    let past_end = decode_refusal(in past_end.as_slice());
+    let huge = Span {
+        start: 8589934592,
+        end: 8589934593,
+        class: 17,
+        flags: 0,
+        is_live_linear: false,
+        hover: NO_HOVER,
+    };
+    let huge_spans = one(huge);
+    let huge = encode_refusal(in huge_spans.as_slice());
+    ok
+        && same_bytes(in record.as_slice(), in expected.as_slice())
+        && back.len() == 1
+        && same_span(back.try_get(0).unwrap_or(plain), span)
+        && both.len() == 2 * RECORD_BYTES
+        && both_back.len() == 2
+        && same_span(both_back.try_get(1).unwrap_or(span), plain)
+        && (FLAG_LINEAR_UNDERLINE | FLAG_LIGATURE) == 5
+        && is_text(in truncated.as_slice(), in "wire buffer of 15 bytes is not a multiple of 16")
+        && is_text(in bad_class.as_slice(), in "unknown token class 99")
+        && is_text(in bad_flags.as_slice(), in "unknown semantic flags 0x8000")
+        && is_text(
+            in past_end.as_slice(),
+            in "span 4294967295..18446744073709551615 does not fit the 32-bit wire fields",
+        )
+        && is_text(
+            in huge.as_slice(),
+            in "span 8589934592..8589934593 does not fit the 32-bit wire fields",
+        )
+}
+
+fn gate_refusal(palette: ChromaPalette) -> ChunkSeq[u8] {
+    handle Fail[ChromaError] in {
+        verify_contrast_gates(palette);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => describe_error(in e),
+    }
+}
+
+fn fallback_refusal(palette: ChromaPalette) -> ChunkSeq[u8] {
+    handle Fail[ChromaError] in {
+        verify_oklch_fallbacks(palette);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => describe_error(in e),
+    }
+}
+
+fn magnitude(value: f64) -> f64 {
+    if value < 0.0 { 0.0 - value } else { value }
+}
+
+fn audits_pass(palette: ChromaPalette) -> bool {
+    if gate_refusal(palette).len() != 0 || fallback_refusal(palette).len() != 0 {
+        return false;
+    }
+    let audits = audit_foreground(palette);
+    for i in 0..audits.len() {
+        match audits.try_get(i) {
+            Option::Some(a) => {
+                if a.wcag_ratio < a.required_ratio || magnitude(a.apca_lc) < APCA_FLOOR {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    let fallbacks = audit_fallbacks(palette);
+    for i in 0..fallbacks.len() {
+        match fallbacks.try_get(i) {
+            Option::Some(a) => {
+                if a.step_error > 1 || a.clipped {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    // Each luminance is computed from the fallback.
+    for k in 0..widen_u64(ROLE_COUNT) {
+        let swatch = swatch_of(palette, wrapping_u8(k));
+        let scaled = relative_luminance(swatch.srgb_hex) * LUMINANCE_SCALE;
+        let listed = nearest_f64(wrapping_i64(widen_u64(swatch.rel_lum_x1000)));
+        if magnitude(scaled - listed) > HALF {
+            return false;
+        }
+    }
+    audits.len() == 7 && fallbacks.len() == widen_u64(ROLE_COUNT)
+}
+
+// The design's OKLCH numbers for Dusk, which do not reproduce its hex values
+// within one step: all nine differ.
+fn design_mismatches() -> u64 {
+    let mut design = ChunkSeq::new[Swatch]();
+    design.push(swatch_new(1450, 220, 265, 0x0B0E17));
+    design.push(swatch_new(1850, 260, 265, 0x111625));
+    design.push(swatch_new(9200, 180, 255, 0xE2E8F5));
+    design.push(swatch_new(8350, 1580, 72, 0xFFB454));
+    design.push(swatch_new(8450, 1320, 205, 0x5CCFE6));
+    design.push(swatch_new(8100, 1490, 298, 0xD2A6FF));
+    design.push(swatch_new(8500, 1450, 158, 0x6EE7B7));
+    design.push(swatch_new(7900, 1620, 18, 0xFF8F9C));
+    design.push(swatch_new(6750, 280, 258, 0x8B97B3));
+    let mut mismatches: u64 = 0;
+    for i in 0..design.len() {
+        match design.try_get(i) {
+            Option::Some(swatch) => {
+                if fallback_step_error(swatch) > 1 || oklch_srgb(swatch).clipped {
+                    mismatches = mismatches +% 1;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    mismatches
+}
+
+fn named(in name: Str, id: u8) -> bool {
+    match palette_by_name(in name.as_bytes()) {
+        Option::Some(p) => p.id == id,
+        Option::None => false,
+    }
+}
+
+fn check_palettes() -> bool {
+    let dusk = vesper_dusk();
+    let mut bad_rose = vesper_dusk();
+    bad_rose.keyword_rose = swatch_new(3000, 100, 20, 0x3A2A30);
+    let mut bad_comment = vesper_dawn();
+    bad_comment.comment_slate = swatch_new(8000, 100, 260, 0xB0B4BE);
+    let mut dim_comment = vesper_dusk();
+    dim_comment.comment_slate = swatch_new(6000, 300, 260, 0x7A85A0);
+    let mut drifted = vesper_dusk();
+    drifted.linear_amber.oklch_l_bp = 5000;
+    // The design's Dawn accents fail 7:1 on the card.
+    let mut design_dawn = vesper_dawn();
+    design_dawn.linear_amber = swatch_new(0, 0, 0, 0xB85200);
+    let rose = gate_refusal(bad_rose);
+    let comment = gate_refusal(bad_comment);
+    let amber = gate_refusal(design_dawn);
+    let drift = fallback_refusal(drifted);
+    audits_pass(vesper_dusk())
+        && audits_pass(vesper_dawn())
+        && design_mismatches() == 9
+        && is_text(in rose.as_slice(), in "#3A2A30 fails its contrast gate")
+        && is_text(in comment.as_slice(), in "#B0B4BE fails its contrast gate")
+        && is_text(in amber.as_slice(), in "#B85200 fails its contrast gate")
+        && contrast_ratio(0x7A85A0, DUSK_CARD) < AA_RATIO
+        && gate_refusal(dim_comment).len() == 0
+        && contains(in drift.as_slice(), in "OKLCH coordinates give #")
+        && contains(in drift.as_slice(), in ", fallback is #FFB454")
+        && contrast_ratio(0xB85200, DAWN_CARD) < AA_RATIO
+        && contrast_ratio(0x006B80, DAWN_CARD) < AA_RATIO
+        && contrast_ratio(0x6B2FD6, DAWN_CARD) < AA_RATIO
+        && contrast_ratio(0x087443, DAWN_CARD) < AA_RATIO
+        && contrast_ratio(0xB4233C, DAWN_CARD) < AA_RATIO
+        && named(in "dusk", PALETTE_DUSK)
+        && named(in "vesper-dusk", PALETTE_DUSK)
+        && named(in "dawn", PALETTE_DAWN)
+        && named(in "vesper-dawn", PALETTE_DAWN)
+        && palette_by_name(in "Dusk".as_bytes()).is_none()
+        && swatch_for_class(dusk, 5).srgb_hex == dusk.linear_amber.srgb_hex
+        && swatch_for_class(dusk, 4).srgb_hex == dusk.linear_amber.srgb_hex
+        && swatch_for_class(dusk, 6).srgb_hex == dusk.inout_cyan.srgb_hex
+        && swatch_for_class(dusk, 9).srgb_hex == dusk.effect_iris.srgb_hex
+        && swatch_for_class(dusk, 14).srgb_hex == dusk.wire_emerald.srgb_hex
+        && swatch_for_class(dusk, 16).srgb_hex == dusk.comment_slate.srgb_hex
+        && swatch_for_class(dusk, 7).srgb_hex == dusk.fg_default.srgb_hex
+        && swatch_for_class(dusk, 0).srgb_hex == dusk.keyword_rose.srgb_hex
+}
+
+fn hexes(palette: ChromaPalette) -> ChunkSeq[u32] {
+    let mut values = ChunkSeq::new[u32]();
+    for k in widen_u64(ROLE_BG_CARD)..widen_u64(ROLE_COUNT) {
+        values.push(swatch_of(palette, wrapping_u8(k)).srgb_hex);
+    }
+    values
+}
+
+fn stylesheet() -> ChunkSeq[u8] {
+    let dusk = hexes(vesper_dusk());
+    let dawn = hexes(vesper_dawn());
+    let mut buffer = ChunkSeq::with_capacity[u8](STYLESHEET_BUFFER_BYTES);
+    buffer.resize(STYLESHEET_BUFFER_BYTES, 0);
+    let length = css_stylesheet(
+        in dusk.as_slice(),
+        in dawn.as_slice(),
+        inout buffer.as_slice_mut(),
+    );
+    let mut sheet = ChunkSeq::with_capacity[u8](length);
+    for i in 0..length {
+        sheet.push(buffer.try_get(i).unwrap_or(0));
+    }
+    sheet
+}
+
+fn variable_count(in sheet: Slice[u8], role: u8) -> u64 {
+    let mut needle = ChunkSeq::new[u8]();
+    append_bytes(inout needle, in role_css_var(role));
+    append_bytes(inout needle, in ":#");
+    let needle = owned(in needle.as_slice());
+    occurrences(in sheet, in needle.as_str())
+}
+
+fn check_stylesheet() -> bool {
+    let sheet = stylesheet();
+    let sheet = sheet.as_slice();
+    for k in widen_u64(ROLE_BG_CARD)..widen_u64(ROLE_COUNT) {
+        if variable_count(in sheet, wrapping_u8(k)) != 3 {
+            return false;
+        }
+    }
+    for class in 0..CLASS_COUNT {
+        let id = css_class_name_id(wrapping_u16(class));
+        if (id == 0) != (class == CLASS_WHITESPACE) {
+            return false;
+        }
+    }
+    sheet.len() <= STYLESHEET_TARGET_BYTES
+        && contains(in sheet, in ".vc{white-space:pre;")
+        && contains(in sheet, in ".vc-gutter,.vc-twoslash-pin{user-select:none}")
+        && contains(in sheet, in ".vc-cr{font-size:0;line-height:0}")
+        && contains(in sheet, in ".vc-cr-br::after{content:\"\\A\"}")
+        && is_text(in role_name(ROLE_COMMENT_SLATE).as_bytes(), in "comment_slate")
+}
+
+// The HTML of `source` split into the spans ending at `ends` with `classes`,
+// without hover rows.
+fn html(
+    in source: Str,
+    in ends: Slice[u64],
+    in classes: Slice[u64],
+    in theme: Str,
+    line_numbers: bool,
+) -> ChunkSeq[u8] {
+    let mut starts = ChunkSeq::new[u32]();
+    let mut stops = ChunkSeq::new[u32]();
+    let mut kinds = ChunkSeq::new[u32]();
+    let mut live = ChunkSeq::new[u8]();
+    let mut hovers = ChunkSeq::new[u32]();
+    let mut start: u64 = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        starts.push(wrapping_u32(start));
+        stops.push(wrapping_u32(end));
+        kinds.push(wrapping_u32(classes.try_get(i).unwrap_or(CLASS_WHITESPACE)));
+        live.push(0);
+        hovers.push(NO_HOVER);
+        start = end;
+    }
+    let none = ChunkSeq::new[u8]();
+    let no_rows = ChunkSeq::new[u32]();
+    let mut buffer = ChunkSeq::with_capacity[u8](HTML_BUFFER_BYTES);
+    buffer.resize(HTML_BUFFER_BYTES, 0);
+    let length = html_render(
+        in source.as_bytes(),
+        theme.as_bytes().len() != 0,
+        in theme.as_bytes(),
+        0,
+        line_numbers,
+        in starts.as_slice(),
+        in stops.as_slice(),
+        in kinds.as_slice(),
+        in live.as_slice(),
+        in hovers.as_slice(),
+        in none.as_slice(),
+        in no_rows.as_slice(),
+        in no_rows.as_slice(),
+        inout buffer.as_slice_mut(),
+    );
+    let mut page = ChunkSeq::with_capacity[u8](length);
+    for i in 0..length {
+        page.push(buffer.try_get(i).unwrap_or(0));
+    }
+    page
+}
+
+// Every byte its own whitespace span, as independently supplied spans may be.
+fn split_html(in source: Str, line_numbers: bool) -> ChunkSeq[u8] {
+    let mut ends = ChunkSeq::new[u64]();
+    let mut classes = ChunkSeq::new[u64]();
+    for i in 0..source.as_bytes().len() {
+        ends.push(i +% 1);
+        classes.push(CLASS_WHITESPACE);
+    }
+    html(in source, in ends.as_slice(), in classes.as_slice(), in "", line_numbers)
+}
+
+fn highlighted_html(in source: Str, in theme: Str, line_numbers: bool) -> ChunkSeq[u8] {
+    let mut ok = true;
+    let words = cst_words(in source, inout ok);
+    let mut ends = ChunkSeq::new[u64]();
+    let mut classes = ChunkSeq::new[u64]();
+    for i in 0..words.len() {
+        let word = words.try_get(i).unwrap_or(0);
+        ends.push(word & END_MASK);
+        classes.push(class_of_word(word));
+    }
+    html(in source, in ends.as_slice(), in classes.as_slice(), in theme, line_numbers)
+}
+
+fn entity(in page: Slice[u8], at: u64, in name: Str) -> bool {
+    let end = at +% name.as_bytes().len();
+    end <= page.len() && is_text(in page[at..end], in name)
+}
+
+// What copying the block gives: the text outside the gutters (which
+// `user-select: none` hides), with the tags removed and the entities decoded.
+fn copied_text(in page: Slice[u8]) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut at: u64 = find(in page, in "<code>", 0) +% 6;
+    let stop = find(in page, in "</code></pre>", 0);
+    let mut hidden: u64 = 0;
+    loop {
+        if at >= stop {
+            break;
+        }
+        let byte = page.try_get(at).unwrap_or(0);
+        if byte == LESS_THAN {
+            let mut close = at;
+            loop {
+                if close >= stop || page.try_get(close).unwrap_or(0) == GREATER_THAN {
+                    break;
+                }
+                close = close +% 1;
+            }
+            let tag = page[at..(close +% 1)];
+            if hidden > 0 {
+                if tag.try_get(1).unwrap_or(0) == SLASH {
+                    hidden = hidden -% 1;
+                } else {
+                    hidden = hidden +% 1;
+                }
+            } else if contains(in tag, in "vc-gutter") {
+                hidden = 1;
+            }
+            at = close +% 1;
+            continue;
+        }
+        if hidden > 0 {
+            at = at +% 1;
+            continue;
+        }
+        if byte != AMPERSAND {
+            text.push(byte);
+            at = at +% 1;
+        } else if entity(in page, at, in "&lt;") {
+            text.push(LESS_THAN);
+            at = at +% 4;
+        } else if entity(in page, at, in "&gt;") {
+            text.push(GREATER_THAN);
+            at = at +% 4;
+        } else if entity(in page, at, in "&quot;") {
+            text.push(QUOTE);
+            at = at +% 6;
+        } else if entity(in page, at, in "&#13;") {
+            text.push(CARRIAGE_RETURN);
+            at = at +% 5;
+        } else {
+            text.push(AMPERSAND);
+            at = at +% 5;
+        }
+    }
+    text
+}
+
+fn copies_exactly(in source: Str, line_numbers: bool) -> bool {
+    let page = highlighted_html(in source, in "dawn", line_numbers);
+    let copied = copied_text(in page.as_slice());
+    contains(
+        in page.as_slice(),
+        in "<pre class=\"vc\" data-vesper-theme=\"dawn\" data-vc-tier=\"0\"><code>",
+    )
+        && !contains(in page.as_slice(), in "style=")
+        && same_bytes(in copied.as_slice(), in source.as_bytes())
+}
+
+fn split_is(in source: Str, line_numbers: bool, in expected: Str) -> bool {
+    let page = split_html(in source, line_numbers);
+    is_text(in page.as_slice(), in expected)
+}
+
+fn one_gutter(in source: Str) -> bool {
+    let page = split_html(in source, true);
+    let copied = copied_text(in page.as_slice());
+    occurrences(in page.as_slice(), in "class=\"vc-gutter\"") == 1
+        && !contains(in page.as_slice(), in "\r")
+        && same_bytes(in copied.as_slice(), in source.as_bytes())
+}
+
+fn check_line_endings() -> bool {
+    let mixed = "A\rB\nC\r\nD<&>\"";
+    let five = split_html(in "\r\n\rx\nz\ry", true);
+    let five_copy = copied_text(in five.as_slice());
+    let nine = repeated(in "x\r", 9);
+    let nine = split_html(in nine.as_str(), true);
+    // A CR LF split across two differently styled spans keeps the gutter
+    // outside both.
+    let pair = "x\r\ny\rz";
+    let mut ends = ChunkSeq::new[u64]();
+    ends.push(2);
+    ends.push(6);
+    let mut classes = ChunkSeq::new[u64]();
+    classes.push(CLASS_KEYWORD_CONTROL);
+    classes.push(CLASS_LITERAL_SCALAR);
+    let styled = html(in pair, in ends.as_slice(), in classes.as_slice(), in "", true);
+    let styled_copy = copied_text(in styled.as_slice());
+    split_is(
+        in mixed,
+        true,
+        in "<pre class=\"vc\" data-vc-tier=\"0\"><code><span class=\"vc-gutter\" aria-hidden=\"true\">1 </span>A<span class=\"vc-cr vc-cr-br\">&#13;</span><span class=\"vc-gutter\" aria-hidden=\"true\">2 </span>B\n<span class=\"vc-gutter\" aria-hidden=\"true\">3 </span>C<span class=\"vc-cr\">&#13;</span>\n<span class=\"vc-gutter\" aria-hidden=\"true\">4 </span>D&lt;&amp;&gt;&quot;</code></pre>\n",
+    )
+        && split_is(
+            in mixed,
+            false,
+            in "<pre class=\"vc\" data-vc-tier=\"0\"><code>A<span class=\"vc-cr vc-cr-br\">&#13;</span>B\nC<span class=\"vc-cr\">&#13;</span>\nD&lt;&amp;&gt;&quot;</code></pre>\n",
+        )
+        && split_is(in "", true, in "<pre class=\"vc\" data-vc-tier=\"0\"><code></code></pre>\n")
+        && one_gutter(in "a\r")
+        && one_gutter(in "a\n")
+        && one_gutter(in "a\r\n")
+        && occurrences(in five.as_slice(), in "class=\"vc-gutter\"") == 5
+        && contains(in five.as_slice(), in "aria-hidden=\"true\">5 </span>")
+        && contains(
+            in five.as_slice(),
+            in "<span class=\"vc-cr\">&#13;</span>\n<span class=\"vc-gutter\"",
+        )
+        && occurrences(in five.as_slice(), in "vc-cr-br") == 2
+        && same_bytes(in five_copy.as_slice(), in "\r\n\rx\nz\ry".as_bytes())
+        && occurrences(in nine.as_slice(), in "class=\"vc-gutter\"") == 9
+        && contains(in nine.as_slice(), in "aria-hidden=\"true\"> 9 </span>")
+        && !contains(in nine.as_slice(), in "aria-hidden=\"true\">10 </span>")
+        && contains(
+            in styled.as_slice(),
+            in "<span class=\"vc-k\">x<span class=\"vc-cr\">&#13;</span></span><span class=\"vc-n\">\n</span><span class=\"vc-gutter\"",
+        )
+        && contains(
+            in styled.as_slice(),
+            in "<span class=\"vc-n\">y<span class=\"vc-cr vc-cr-br\">&#13;</span></span><span class=\"vc-gutter\"",
+        )
+        && same_bytes(in styled_copy.as_slice(), in pair.as_bytes())
+        && copies_exactly(in sample(), true)
+        && copies_exactly(in sample(), false)
+        && copies_exactly(in "", true)
+        && copies_exactly(in "x", false)
+        && copies_exactly(in "a\n", true)
+        && copies_exactly(in "\n\nfn f() {}\n\n", true)
+        && copies_exactly(in "<&>\"'", false)
+        && copies_exactly(in "fn f() {\rlet x = 1;\r\nx\n}", true)
+}
+
+fn mark(mode: u8, proportions: PrismProportions, inout ok: bool) -> ChunkSeq[u8] {
+    handle Fail[GeometryError] in {
+        prism_mark_svg(vesper_dusk(), mode, proportions)
+    } with {
+        return v => v,
+        raise(_e, _k) => {
+            ok = false;
+            ChunkSeq::new[u8]()
+        },
+    }
+}
+
+fn wordmark(mode: u8, proportions: PrismProportions, inout ok: bool) -> ChunkSeq[u8] {
+    handle Fail[GeometryError] in {
+        wordmark_svg(vesper_dawn(), mode, proportions)
+    } with {
+        return v => v,
+        raise(_e, _k) => {
+            ok = false;
+            ChunkSeq::new[u8]()
+        },
+    }
+}
+
+// Why the geometry is refused: 0 accepted, 1 no channel, 2 past the cone.
+fn geometry_refusal(proportions: PrismProportions) -> u64 {
+    handle Fail[GeometryError] in {
+        verify_geometry(proportions);
+        0
+    } with {
+        return v => v,
+        raise(e, _k) => match e {
+            GeometryError::ZeroChannelGapBreaksDisjointness => 1,
+            GeometryError::CenterBladeExceedsVConeEnvelope => 2,
+        },
+    }
+}
+
+fn whole_svg(in svg: Slice[u8]) -> bool {
+    find(in svg, in "<svg ", 0) == 0 && contains(in svg, in "</svg>\n")
+}
+
+// The bytes of the repository file at `name`, or none when it cannot be read.
+fn repository_file(in name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut path = ChunkSeq::new[u8]();
+    match var(in REPO_VARIABLE) {
+        Option::Some(root) => append_bytes(inout path, in root.as_str()),
+        Option::None => append_bytes(inout path, in "."),
+    }
+    append_bytes(inout path, in name);
+    handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    }
+}
+
+// The line of the Lean proofs that states the contrast gates over the computed
+// luminances of `palette`, in the order background card, the six primary token
+// colours and comments.
+fn gate_theorem(in theorem: Str, palette: ChromaPalette) -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    append_bytes(inout line, in "theorem ");
+    append_bytes(inout line, in theorem);
+    append_bytes(inout line, in " : verifyGates ");
+    append_number(inout line, widen_u64(palette.bg_card.rel_lum_x1000));
+    append_bytes(inout line, in " [");
+    for role in ROLE_FG_DEFAULT..ROLE_COMMENT_SLATE {
+        if role != ROLE_FG_DEFAULT {
+            append_bytes(inout line, in ", ");
+        }
+        append_number(inout line, widen_u64(swatch_of(palette, role).rel_lum_x1000));
+    }
+    append_bytes(inout line, in "] ");
+    append_number(inout line, widen_u64(palette.comment_slate.rel_lum_x1000));
+    append_bytes(inout line, in " = true");
+    line
+}
+
+// The proofs are about the luminances the palettes have.
+fn check_proof_literals() -> bool eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let proofs = repository_file(in LEAN_PROOFS_PATH);
+    let dusk = gate_theorem(in "dusk_gates", vesper_dusk());
+    let dawn = gate_theorem(in "dawn_gates", vesper_dawn());
+    contains(in proofs.as_slice(), in owned(in dusk.as_slice()).as_str())
+        && contains(in proofs.as_slice(), in owned(in dawn.as_slice()).as_str())
+}
+
+fn check_brand() -> bool eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut ok = true;
+    let master = mark(BRAND_TRI_PILLAR_OKLCH, canonical_master(), inout ok);
+    let checked_in = repository_file(in BRAND_MARK_PATH);
+    let solar = mark(BRAND_SOLAR_AMBER_ACCENT, bold_app_tile(), inout ok);
+    let stencil = mark(BRAND_MONOCHROME_STENCIL, release_star_seal(), inout ok);
+    let wide = wordmark(BRAND_TRI_PILLAR_OKLCH, canonical_master(), inout ok);
+    let icon = favicon_svg(vesper_dusk());
+    let mut no_gap = canonical_master();
+    no_gap.channel_gap_px = 0;
+    let mut wide_center = canonical_master();
+    wide_center.center_width_px = 200;
+    let mut shallow_split = canonical_master();
+    shallow_split.split_gap_px = 2;
+    let mut heavy_root = canonical_master();
+    heavy_root.root_weight_px = 200;
+    ok
+        && checked_in.len() != 0
+        && same_bytes(in master.as_slice(), in checked_in.as_slice())
+        && whole_svg(in solar.as_slice())
+        && whole_svg(in stencil.as_slice())
+        && whole_svg(in wide.as_slice())
+        && whole_svg(in icon.as_slice())
+        && contains(in wide.as_slice(), in "viewBox=\"0 0 520 140\"")
+        && contains(in stencil.as_slice(), in "128,26 131.5,34.5")
+        && !contains(in master.as_slice(), in "128,26 131.5,34.5")
+        && geometry_refusal(canonical_master()) == 0
+        && geometry_refusal(no_gap) == 1
+        && geometry_refusal(wide_center) == 2
+        && geometry_refusal(shallow_split) == 2
+        && geometry_refusal(heavy_root) == 2
+}
+
+fn report(passed: bool, in name: Str) -> bool eff [Ffi[StdFs]] {
+    if passed {
+        return true;
+    }
+    let mut line = ChunkSeq::new[u8]();
+    append_bytes(inout line, in "highlight behaviour failed: ");
+    append_bytes(inout line, in name);
+    append_bytes(inout line, in "\n");
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+        false
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+// Whether every group passes, naming each that fails on standard error.
+pub fn behaviour_passes() -> bool eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let prefixes = report(check_prefixes(), in "prefixes");
+    let budget = report(check_budget(), in "budget");
+    let verifier = report(check_verifier(), in "lossless verifier");
+    let ceilings = report(check_ceilings(), in "ceilings");
+    let adversarial = report(check_adversarial(), in "adversarial");
+    let wire = report(check_wire(), in "wire");
+    let palettes = report(check_palettes(), in "palettes");
+    let brand = report(check_brand(), in "brand");
+    let stylesheet = report(check_stylesheet(), in "stylesheet");
+    let line_endings = report(check_line_endings(), in "line endings");
+    let proofs = report(check_proof_literals(), in "proof literals");
+    prefixes
+        && budget
+        && verifier
+        && ceilings
+        && adversarial
+        && wire
+        && palettes
+        && brand
+        && stylesheet
+        && line_endings
+        && proofs
+}

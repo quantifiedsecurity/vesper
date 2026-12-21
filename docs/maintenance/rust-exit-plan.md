@@ -14,7 +14,7 @@ The census sorts every crate into one class:
 | `gone` | The Vesper port is the only build. Rust that remains is boundary glue or a seed copy another Rust crate links. |
 | `flip` | Full function and 0 differences: flip to Vesper and delete the Rust. |
 | `partial` | A port exists but is unfinished. |
-| `compiler` | Rust used by compiler-adjacent crates (for example `vesper-forge`, `vesper-highlight`). |
+| `compiler` | Rust used by compiler-adjacent crates (for example `vesper-forge`). |
 | `unported` | No Vesper port yet. |
 | `c-api` | A Rust wrapper over a C or OS API. The goal is to call the API from Vesper through `.vsys` with no Rust in between. |
 | `rust-lib` | A wrapper over a Rust-only library that Vesper can replace. |

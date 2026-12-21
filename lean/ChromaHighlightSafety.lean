@@ -2,21 +2,23 @@
 --
 -- What is proved, and about which model:
 -- * Spans are modelled as a list of `(start, end)` pairs of natural numbers
---   and the source as a list of bytes. `verify` is the model of the Rust
---   `verify_lossless_spans` (crates/vesper-highlight/src/lib.rs): it accepts
+--   and the source as a list of bytes. `verify` is the model of
+--   `verify_lossless_spans` (packages/vesper-highlight/src/lib.ves): it accepts
 --   exactly the span lists that start at the cursor, are contiguous and
 --   non-decreasing, and end at the source length. For an accepted list the
 --   span lengths sum to the source length, and concatenating the slices
 --   reconstructs the source exactly (`chroma_verify_reconstructs`).
--- * `gate` is the model of the Rust integer contrast test
---   (`palette.rs`, `gate`) over luminance thousandths:
+-- * `gate` is the model of the integer contrast test
+--   (`palette_contrast_gate`) over luminance thousandths:
 --   `den * (max + 50) >= num * (min + 50)`. `verifyGates` models
---   `ChromaPalette::verify_contrast_gates` (7:1 for primary colours, 4.5:1
---   for comments, against the card background). The palettes' computed
---   luminance values are checked by `decide` at the end of the file.
--- These are theorems about these Lean models, not about the Rust code or
--- about perceived contrast; the Rust tests check the code against the same
--- numbers. No `sorry`, no `admit`, no axioms beyond Lean's core.
+--   `verify_contrast_gates` (packages/vesper-highlight/src/palette.ves: 7:1
+--   for primary colours, 4.5:1 for comments, against the card background).
+--   The palettes' computed luminance values are checked by `decide` at the
+--   end of the file.
+-- These are theorems about these Lean models, not about the Vesper code or
+-- about perceived contrast; the tests in tests/executable/highlight check the
+-- code against the same numbers. No `sorry`, no `admit`, no axioms beyond
+-- Lean's core.
 namespace Vesper.Chroma
 
 /-! ## The two theorems listed in §43.4 -/
@@ -147,8 +149,8 @@ theorem verifyGates_sound (bg : Nat) (primary : List Nat) (comment : Nat)
   simp only [verifyGates, Bool.and_eq_true, List.all_eq_true] at h
   exact ⟨fun l hl => (gate_aaa_sound l bg (h.1 l hl)).2, gate_comment_sound comment bg h.2⟩
 
-/-! ## The shipped palettes (luminance thousandths computed by the Rust code;
-`tests/highlight_lean.rs` checks these literals against it) -/
+/-! ## The shipped palettes (luminance thousandths computed by the palettes;
+`tests/executable/highlight` checks these literals against them) -/
 
 -- vesper-dusk: bg_card, [fg, linear, inout, effect, wire, keyword], comment
 theorem dusk_gates : verifyGates 8 [805, 545, 526, 482, 639, 433] 309 = true := by decide

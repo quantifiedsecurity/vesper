@@ -446,9 +446,9 @@ vesper-pulse = { path = "../vesper-pulse/seed", package = "vesper-pulse-seed" }
 The seed package (`crates/<crate>/seed/`, package `<crate>-seed`) has the same
 library name and builds the crate's Rust sources (`[lib] path =
 "../src/lib.rs"`) with no build script, so `cfg(vesper_port)` is off. Its
-`BUILD.bazel` is written by hand. `vesper-pulse` and `vesper-highlight` have
-seeds. A Cargo feature cannot do this job, because Cargo unifies a package's
-features across the whole build.
+`BUILD.bazel` is written by hand. `vesper-pulse` has a seed. A Cargo feature
+cannot do this job, because Cargo unifies a package's features across the whole
+build.
 
 **The guard.** A port-backed package (one whose build script runs
 `vesper-port-harness`) must not enter the normal or build dependency closure

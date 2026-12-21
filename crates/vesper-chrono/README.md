@@ -33,8 +33,6 @@ effects, answers time-travel queries and tracks the provenance of linear obligat
   (an A64 branch classifier walks to each P0 element).
 * `hwpath`: maps reconstructed branches onto effect records by TSC interval
   so a reverse watchpoint names the instruction-level path to a write.
-* `capture`: gated `perf_event_open` capture (Linux, `intel_pt` / `cs_etm` /
-  `arm_spe` PMU); returns `Unavailable` with the reason when there is none.
 * `checkpoint`: native fiber activation checkpoints stored as snapshot
   epochs. Fibers with a fixed stack address carry a byte image (stack bytes,
   register frame, context, data frame) restored at the same address without
@@ -47,10 +45,10 @@ effects, answers time-travel queries and tracks the provenance of linear obligat
 `build.rs` links the `@vesper/chrono` package in [`vesper/`](vesper) into
 every build, and the modules it backs forward to Vesper, including the x86
 instruction decoder, the CoreSight formatter, whole-buffer PT and ETE decoding,
-the PT code-image geometry and parts of the timeline, ring and capture modules. Further Vesper paths
+the PT code-image geometry and parts of the timeline and ring modules. Further Vesper paths
 are opt-in through `*_vesper` functions and `vesper` submodules, described
-below; the Rust versions remain the defaults there. Rust supplies file reads,
-child launch and reaping, the default discovery paths, and replay callbacks.
+below; the Rust versions remain the defaults there. Rust supplies file reads
+and replay callbacks.
 Vesper selects replay windows and cursor positions.
 
 ## Lens reverse watchpoints
@@ -197,57 +195,11 @@ Byte images restore only in the capturing process and thread. Rust ownership of
 `ReplaySession` follows library conventions. `lean/ChronoReplay.lean`
 proves properties of a model.
 
-## Capture and checkpoint boundaries
+## Capture, ring and checkpoint boundaries
 
-On Linux x86-64 and AArch64, the Vesper perf package configures the event,
-maps the rings, waits for data or child exit, snapshots the published
-AUX head and copies directly into the caller's result. The Vesper wait
-loop observes only the named child with `waitid(WNOWAIT)`. On exit,
-it disables the event before the final snapshot. It closes the descriptor
-on setup errors and releases both mappings before closing a successful
-session. Rust launches and reaps the child. Both `capture_command` and
-`capture_command_vesper` use Vesper to send the release newline, close
-the pipe, grow the payload, preserve loss notifications across drains and
-release the session on success or error. The data ring reader leaves an
-incomplete record at the tail until its full body is published.
-
-The differential suite uses real child processes with generated rings
-and file-backed mappings to cover data-only loss events, wraps, overruns,
-failed mappings, a final publication and recovery after a rejected drain.
-It compares 64 child sessions with the Rust drain and checks descriptor and
-mapping cleanup after release and wait failures.
-Live acquisition requires a trace PMU and permission to open a perf event.
-Set `VESPER_CHRONO_REQUIRE_CAPTURE=1` and run
-`cargo test -p vesper-chrono --lib live_capture_agrees_with_the_rust_host -- --nocapture`
-to require nonempty AUX captures from both hosts. For Intel PT the test
-compares both decoders on each execution's bytes.
-
-Without a trace PMU the required-capture test fails explicitly.
-`capture_differential::abba_drain` times a 128 KiB drain from a generated
-1 MiB AUX ring and its data ring. It excludes child setup, polling and
-hardware acquisition.
-`capture_differential::abba_collect` compares the Rust and Vesper collection
-loops including anonymous ring setup, 128 KiB of payload, child launch,
-release, exit, reaping and cleanup. It requires no trace PMU.
-
-The opt-in `capture::probe_vesper` uses Vesper to choose the first
-available trace device and combine its timestamp and branch format masks.
-On Linux x86-64 and AArch64, the Vesper perf backend reads the type
-and format attributes and, for an absent PMU, the kernel paranoid
-setting. It retries interrupted reads and reads to EOF even for files
-that report zero size. A missing or unreadable attribute differs from
-an empty one. Rust builds the paths, validates UTF-8, trims Unicode
-whitespace and translates errors to `CaptureError`. The portable
-reader remains available on other targets.
-The discovery test compares 117 cases with `capture::probe`, including
-both SPE names, invalid type values and every subset of format files.
-Additional Linux tests cover non-UTF-8 paths, malformed text, short and
-multi-block reads, embedded NULs, read failures and descriptor cleanup.
-On supported Linux targets, `capture_command_vesper` connects this discovery
-path to Vesper page-count validation and the perf session. The capture
-tests compare error precedence on 24 malformed configurations, then use
-a synthetic device type to reach the kernel even on machines without a
-trace PMU.
+Live hardware branch capture is [`@vesper/chrono-capture`](../../packages/vesper-chrono-capture),
+over the `perf_event_open` edge in
+[`@vesper/chrono-perf`](../../packages/vesper-chrono-perf).
 
 The opt-in `ring::vesper` module exposes the generated recorder bindings.
 Use `new_recorder`, append with `record_effect`, and inspect `status` for

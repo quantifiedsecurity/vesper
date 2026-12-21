@@ -3,7 +3,6 @@
 
 pub mod arena;
 pub mod bundle;
-pub mod capture;
 pub mod checkpoint;
 pub mod ete;
 pub mod ete_flow;
@@ -14,8 +13,6 @@ pub mod ipt_flow;
 pub mod lineage;
 // The modules the Vesper port (vesper/, the Loom package @vesper/chrono)
 // backs forward to it through the generated binding.
-#[cfg(all(test, vesper_perf))]
-mod capture_differential;
 #[cfg(vesper_port)]
 mod port;
 #[cfg(all(test, vesper_port))]

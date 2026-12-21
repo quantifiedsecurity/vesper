@@ -1,0 +1,53 @@
+// Runs the endpoint scenario and checks that it frees every block it
+// allocates. Exit 0 when the scenario held and the live count is unchanged.
+use @vesper/crypto::{CryptoError, random, zeros};
+
+const SCENARIO_FAILED: u64 = 1;
+const BLOCKS_LEFT: u64 = 2;
+const NOT_COUNTED: u64 = 3;
+
+fn live() -> u64 eff [Ffi[Endpoint]] {
+    Endpoint::vesper_alloc_stats_allocations() -% Endpoint::vesper_alloc_stats_frees()
+}
+
+// The library calls the crypto boundary, so the driver must link it: one use
+// of a primitive here names it.
+fn link_crypto() eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        let mut byte = zeros(1);
+        random(inout byte.as_slice_mut());
+    } with {
+        return value => value,
+        raise(_, _) => {},
+    }
+}
+
+// Prints the counts. The exit status carries the verdict, so a refused write
+// changes nothing.
+fn report(before: u64, after: u64, total: u64) eff [Ffi[LibC]] {
+    let format = "endpoint blocks: %llu live before, %llu after, %llu allocations\n".as_bytes();
+    match LibC::printf(in format, before, after, total) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {},
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[Crypto], Ffi[Endpoint], Ffi[LibC]] {
+    link_crypto();
+    let before = live();
+    let failed = Endpoint::vesper_warp_endpoint_cycle();
+    let after = live();
+    let total = Endpoint::vesper_alloc_stats_allocations();
+    report(before, after, total);
+    if failed != 0 {
+        return SCENARIO_FAILED;
+    }
+    // The handshakes allocate, so zero means the counters are off.
+    if total == 0 {
+        return NOT_COUNTED;
+    }
+    if after != before {
+        return BLOCKS_LEFT;
+    }
+    0
+}

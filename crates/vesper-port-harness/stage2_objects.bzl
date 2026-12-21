@@ -27,7 +27,6 @@ STAGE2_OBJECTS = [
     "forge",
     "h3",
     "hybrid_native_backend",
-    "highlight",
     "ignis",
     "silicon",
     "kit",

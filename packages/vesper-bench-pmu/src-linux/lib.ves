@@ -1,0 +1,1523 @@
+// @vesper/bench-pmu: hardware-counter math, event encoding, sysfs format
+// parsing, Linux perf group-read decoding, and perf mmap seqlock reads.
+use @vesper/bench-pmu-events::{
+    pmu_encode_event,
+    pmu_page_status,
+    pmu_page_count,
+    pmu_pair_delta,
+    WindowDelta,
+    REGRESSION,
+    NOT_SCHEDULED,
+    PerfAttributes,
+    pmu_group_attr,
+    pmu_rdpmc_attr,
+    pmu_event_attr,
+};
+
+pub copy struct FormatRange {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+pub struct FormatSpec {
+    pub word: u8,
+    pub ranges: ChunkSeq[FormatRange],
+}
+
+pub copy struct GroupRead {
+    pub ok: bool,
+    pub count0: u64,
+    pub count1: u64,
+    pub time_enabled: u64,
+    pub time_running: u64,
+}
+
+pub copy struct PageReading {
+    // 0 = ok, 1 = RdpmcNotPermitted, 2 = NotScheduled, 3 = InvalidMetadata, 4 = Contended
+    pub status: u32,
+    pub count: u64,
+    pub time_enabled: u64,
+    pub time_running: u64,
+}
+
+pub copy struct DeltaResult {
+    pub ok: bool,
+    pub delta: u64,
+}
+
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn read_u64_le(in b: Slice[u8], off: u64) -> u64 {
+    b.try_read_u64_le(off).unwrap_or(0)
+}
+
+fn read_u32_le(in b: Slice[u8], off: u64) -> u32 {
+    b.try_read_u32_le(off).unwrap_or(0)
+}
+
+fn read_u16_le(in b: Slice[u8], off: u64) -> u16 {
+    let lo = widen_u32(byte(in b, off));
+    let hi = widen_u32(byte(in b, (off +% 1)));
+    wrapping_u16(widen_u64(lo | wrapping_shl_u32(hi, 8)))
+}
+
+// Generic Linux perf encodings `(ok, event_type, config)` for HardwareEvent:
+// 0 = RefCycles, 1 = L1dReadMisses, 2 = LlcReadMisses, 3 = BranchMispredicts.
+pub fn generic_encoding(event: u32) -> (bool, u32, u64) {
+    if event == 0 {
+        (true, 0, 9)
+    } else if event == 1 {
+        // HW_CACHE(3): L1D(0) | (OP_READ(0) << 8) | (RESULT_MISS(1) << 16)
+        (true, 3, 65536)
+    } else if event == 2 {
+        // HW_CACHE(3): LL(2) | (OP_READ(0) << 8) | (RESULT_MISS(1) << 16)
+        (true, 3, 65538)
+    } else if event == 3 {
+        (true, 0, 5)
+    } else {
+        (false, 0, 0)
+    }
+}
+
+fn trim_bounds(in s: Slice[u8], start: u64, end: u64) -> (u64, u64) {
+    let mut a = start;
+    let mut b = end;
+    loop {
+        if a >= b {
+            break;
+        }
+        let ch = byte(in s, a);
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            a = (a +% 1);
+        } else {
+            break;
+        }
+    }
+    loop {
+        if b <= a {
+            break;
+        }
+        let ch = byte(in s, (b -% 1));
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            b = (b -% 1);
+        } else {
+            break;
+        }
+    }
+    (a, b)
+}
+
+fn find_byte(in s: Slice[u8], start: u64, end: u64, target: u8) -> Option[u64] {
+    let mut i = start;
+    loop {
+        if i >= end {
+            break Option::None;
+        }
+        if byte(in s, i) == target {
+            break Option::Some(i);
+        }
+        i = (i +% 1);
+    }
+}
+
+fn parse_u32_dec(in s: Slice[u8], start: u64, end: u64) -> Option[u32] {
+    if start >= end {
+        return Option::None;
+    }
+    let mut val: u64 = 0;
+    let mut i = start;
+    loop {
+        if i >= end {
+            break;
+        }
+        let ch = byte(in s, i);
+        if ch < 48 || ch > 57 {
+            return Option::None;
+        }
+        val = ((val *% 10) +% widen_u64((widen_u32(ch) -% 48)));
+        if val > 4294967295 {
+            return Option::None;
+        }
+        i = (i +% 1);
+    }
+    Option::Some(wrapping_u32(val))
+}
+
+fn eq_str(in s: Slice[u8], a: u64, b: u64, in lit: Str) -> bool {
+    let target = lit.as_bytes();
+    let len = (b -% a);
+    if len != target.len() {
+        return false;
+    }
+    for i in 0..len {
+        if byte(in s, (a +% i)) != byte(in target, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Parse a sysfs `format/<term>` file such as `config:0-7,21` or `config1:0-15`.
+pub fn parse_format_spec(in text: Slice[u8]) -> Option[FormatSpec] {
+    let (a, b) = trim_bounds(in text, 0, text.len());
+    let colon = match find_byte(in text, a, b, 58) {
+        Option::Some(c) => c,
+        Option::None => return Option::None,
+    };
+    let word: u8 = if eq_str(in text, a, colon, in "config") {
+        0
+    } else if eq_str(in text, a, colon, in "config1") {
+        1
+    } else {
+        return Option::None;
+    };
+    let mut ranges: ChunkSeq[FormatRange] = ChunkSeq::new[FormatRange]();
+    let mut pos = (colon +% 1);
+    loop {
+        let comma = match find_byte(in text, pos, b, 44) {
+            Option::Some(c) => c,
+            Option::None => b,
+        };
+        let (lo_end, hi_start) = match find_byte(in text, pos, comma, 45) {
+            Option::Some(dash) => (dash, (dash +% 1)),
+            Option::None => (comma, pos),
+        };
+        let lo = match parse_u32_dec(in text, pos, lo_end) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let hi = match parse_u32_dec(in text, hi_start, comma) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if lo > hi || hi > 63 {
+            return Option::None;
+        }
+        ranges.push(FormatRange { lo, hi });
+        if ranges.len() > 8 {
+            return Option::None;
+        }
+        if comma >= b {
+            break;
+        }
+        pos = (comma +% 1);
+    }
+    if ranges.try_get(0) == Option::None {
+        return Option::None;
+    }
+    Option::Some(FormatSpec { word, ranges })
+}
+
+// Scatter `value` into `spec`'s bit ranges, low bits first.
+pub fn place_bits(in spec: FormatSpec, value: u64) -> Option[u64] {
+    let mut v = value;
+    let mut r#out: u64 = 0;
+    let n = spec.ranges.len();
+    for i in 0..n {
+        let r = match spec.ranges.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => return Option::None,
+        };
+        let width = wrapping_u32(((widen_u64(r.hi) -% widen_u64(r.lo)) +% 1));
+        let mask = if width == 64 {
+            18446744073709551615
+        } else {
+            (wrapping_shl_u64(1, width) -% 1)
+        };
+        r#out = r#out | wrapping_shl_u64(v & mask, r.lo);
+        v = if width == 64 {
+            0
+        } else {
+            wrapping_shr_u64(v, width)
+        };
+    }
+    if v != 0 {
+        return Option::None;
+    }
+    Option::Some(r#out)
+}
+
+pub struct FormatTable {
+    pub names: ChunkSeq[u8],
+    pub name_ends: ChunkSeq[u64],
+    pub words: ChunkSeq[u8],
+    pub range_ends: ChunkSeq[u64],
+    pub range_lo: ChunkSeq[u32],
+    pub range_hi: ChunkSeq[u32],
+}
+
+pub fn format_table_new() -> FormatTable {
+    FormatTable {
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        words: ChunkSeq::new[u8](),
+        range_ends: ChunkSeq::new[u64](),
+        range_lo: ChunkSeq::new[u32](),
+        range_hi: ChunkSeq::new[u32](),
+    }
+}
+
+pub fn format_table_add(inout t: FormatTable, in name: Slice[u8], in spec_text: Slice[u8]) -> bool {
+    let spec = match parse_format_spec(in spec_text) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    t.names.extend(in name);
+    t.name_ends.push(t.names.len());
+    t.words.push(spec.word);
+    for i in 0..spec.ranges.len() {
+        let r = match spec.ranges.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        t.range_lo.push(r.lo);
+        t.range_hi.push(r.hi);
+    }
+    t.range_ends.push(t.range_lo.len());
+    true
+}
+
+// Encode a sysfs event string such as `event=0x3c,umask=0x01,edge` into `(config, config1)`.
+pub fn encode_sysfs_event(in text: Slice[u8], in t: FormatTable) -> Option[(u64, u64)] {
+    // Existing Vesper callers also accept an uppercase 0X prefix.
+    let result = pmu_encode_event(
+        in text,
+        in t.names.as_slice(),
+        in t.name_ends.as_slice(),
+        in t.words.as_slice(),
+        in t.range_ends.as_slice(),
+        in t.range_lo.as_slice(),
+        in t.range_hi.as_slice(),
+        true,
+    );
+    if result.status != 0 {
+        return Option::None;
+    }
+    Option::Some((result.config, result.config1))
+}
+
+test {
+    fn test_sysfs_encoding_preserves_uppercase_prefix_and_split_words() -> bool {
+        let mut table = format_table_new();
+        if !format_table_add(inout table, in "event".as_bytes(), in "config:0-7".as_bytes())
+            || !format_table_add(inout table, in "mask".as_bytes(), in "config1:1,4".as_bytes())
+        {
+            return false;
+        }
+        let (config, config1) = match encode_sysfs_event(
+            in "event=0X2a,mask=3".as_bytes(),
+            in table,
+        ) {
+            Option::Some(pair) => pair,
+            Option::None => return false
+        };
+        config == 42
+            && config1 == 18
+            && !encode_sysfs_event(in "mask=4".as_bytes(), in table).is_some()
+            && !encode_sysfs_event(in "event=18446744073709551616".as_bytes(), in table).is_some()
+    }
+}
+
+// Sign-extend `raw` from `width` bits (1..=64) to `i64`.
+pub fn sign_extend_pmc(raw: u64, width: u16) -> i64 {
+    wrapping_i64(pmu_page_count(0, raw, width))
+}
+
+// Checked monotonic, fully-scheduled 64-bit delta.
+pub fn checked_delta(
+    start_val: u64,
+    end_val: u64,
+    start_enabled: u64,
+    end_enabled: u64,
+    start_running: u64,
+    end_running: u64,
+) -> DeltaResult {
+    if end_enabled < start_enabled || end_running < start_running || end_val < start_val {
+        return DeltaResult { ok: false, delta: 0 };
+    }
+    let en = (end_enabled -% start_enabled);
+    let run = (end_running -% start_running);
+    if en == 0 || en != run {
+        return DeltaResult { ok: false, delta: 0 };
+    }
+    DeltaResult { ok: true, delta: (end_val -% start_val) }
+}
+
+// Decode a 2-event Linux `READ_FORMAT = 1|2|4|8` (40 bytes) group read in ID order.
+pub fn decode_group_read(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {
+    if buf.len() != 40 {
+        return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
+    }
+    let nr = read_u64_le(in buf, 0);
+    if nr != 2 {
+        return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
+    }
+    let enabled = read_u64_le(in buf, 8);
+    let running = read_u64_le(in buf, 16);
+    let v_a = read_u64_le(in buf, 24);
+    let id_a = read_u64_le(in buf, 32);
+    GroupRead {
+        ok: false,
+        count0: v_a,
+        count1: id_a,
+        time_enabled: enabled,
+        time_running: running,
+    }
+}
+
+// Decode a 2-event Linux `READ_FORMAT = 1|2|4|8` (56 bytes: nr, enabled, running, val0, id0, val1, id1).
+const PAIR_READ_BYTES: u64 = 56;
+const EVENT_PAIR: u64 = 2;
+const ENABLED_OFFSET: u64 = 8;
+const RUNNING_OFFSET: u64 = 16;
+const FIRST_COUNT_OFFSET: u64 = 24;
+const FIRST_ID_OFFSET: u64 = 32;
+const SECOND_COUNT_OFFSET: u64 = 40;
+const SECOND_ID_OFFSET: u64 = 48;
+
+fn unavailable_group() -> GroupRead {
+    GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 }
+}
+
+// Cumulative group counts can include earlier windows. Only accept a
+// fully scheduled interval with progress on both hardware events.
+pub fn group_window(before: GroupRead, after: GroupRead) -> GroupRead {
+    if !before.ok
+        || !after.ok
+        || before.time_running > before.time_enabled
+        || after.time_running > after.time_enabled
+        || after.count1 <= before.count1
+    {
+        return unavailable_group();
+    }
+    let cycles = checked_delta(
+        before.count0,
+        after.count0,
+        before.time_enabled,
+        after.time_enabled,
+        before.time_running,
+        after.time_running,
+    );
+    if !cycles.ok || cycles.delta == 0 {
+        return unavailable_group();
+    }
+    GroupRead {
+        ok: true,
+        count0: cycles.delta,
+        count1: (after.count1 -% before.count1),
+        time_enabled: (after.time_enabled -% before.time_enabled),
+        time_running: (after.time_running -% before.time_running),
+    }
+}
+
+// Why a group window was not usable. Each code stands for one `Unavailable`
+// (reason and operation) that `vesper bench` reports.
+pub const WINDOW_OK: u32 = 0;
+// read(2) failed: OS error, "group read".
+pub const WINDOW_READ_OS: u32 = 1;
+// Not exactly 56 bytes: InvalidRead, "group read length".
+pub const WINDOW_READ_LENGTH: u32 = 2;
+// InvalidMetadata, "group read metadata".
+pub const WINDOW_READ_METADATA: u32 = 3;
+// InvalidMetadata, "group event IDs".
+pub const WINDOW_READ_IDS: u32 = 4;
+// ioctl(ENABLE) failed: OS error, "group enable".
+pub const WINDOW_ENABLE: u32 = 5;
+// ioctl(DISABLE) failed: OS error, "group disable".
+pub const WINDOW_DISABLE: u32 = 6;
+// A count went backwards: CounterRegression, "counter delta".
+pub const WINDOW_REGRESSION: u32 = 7;
+// Enabled and running time differ: NotFullyScheduled, "window enabled/running".
+pub const WINDOW_NOT_SCHEDULED: u32 = 8;
+// No cycles or no instructions: NoEvents, "window hardware events".
+pub const WINDOW_NO_EVENTS: u32 = 9;
+
+fn pair_delta(before: GroupRead, after: GroupRead) -> WindowDelta {
+    pmu_pair_delta(
+        before.count0,
+        before.count1,
+        before.time_enabled,
+        before.time_running,
+        after.count0,
+        after.count1,
+        after.time_enabled,
+        after.time_running,
+    )
+}
+
+fn group_status(status: u32) -> u32 {
+    if status == REGRESSION {
+        WINDOW_REGRESSION
+    } else if status == NOT_SCHEDULED {
+        WINDOW_NOT_SCHEDULED
+    } else if status == WINDOW_OK {
+        WINDOW_OK
+    } else {
+        WINDOW_NO_EVENTS
+    }
+}
+
+pub fn group_window_status(before: GroupRead, after: GroupRead) -> u32 {
+    group_status(pair_delta(before, after).status)
+}
+
+pub fn decode_group_read2(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {
+    if buf.len() != PAIR_READ_BYTES || id0 == 0 || id1 == 0 || id0 == id1 {
+        return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
+    }
+    let nr = read_u64_le(in buf, 0);
+    let enabled = read_u64_le(in buf, ENABLED_OFFSET);
+    let running = read_u64_le(in buf, RUNNING_OFFSET);
+    if nr != EVENT_PAIR || running > enabled {
+        return unavailable_group();
+    }
+    let v_a = read_u64_le(in buf, FIRST_COUNT_OFFSET);
+    let id_a = read_u64_le(in buf, FIRST_ID_OFFSET);
+    let v_b = read_u64_le(in buf, SECOND_COUNT_OFFSET);
+    let id_b = read_u64_le(in buf, SECOND_ID_OFFSET);
+    if id_a == id0 && id_b == id1 {
+        GroupRead {
+            ok: true,
+            count0: v_a,
+            count1: v_b,
+            time_enabled: enabled,
+            time_running: running,
+        }
+    } else if id_a == id1 && id_b == id0 {
+        GroupRead {
+            ok: true,
+            count0: v_b,
+            count1: v_a,
+            time_enabled: enabled,
+            time_running: running,
+        }
+    } else {
+        GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 }
+    }
+}
+
+// Read `struct perf_event_mmap_page` fields from a 64+ byte slice under the kernel seqlock.
+// `raw_pmc` is the counter value read from hardware for `index - 1`.
+pub fn read_perf_page_once(in page: Slice[u8], raw_pmc: u64, is_aarch64: bool) -> PageReading {
+    if page.len() < 56 {
+        return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 };
+    }
+    let seq = match page.try_atomic_load_u32(8, MemoryOrder::Acquire) {
+        Option::Some(v) => v,
+        Option::None =>
+            return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 },
+    };
+    let caps = read_u64_le(in page, 40);
+    let index = read_u32_le(in page, 12);
+    let width = read_u16_le(in page, 48);
+    let offset = wrapping_i64(read_u64_le(in page, 16));
+    let enabled = read_u64_le(in page, 24);
+    let running = read_u64_le(in page, 32);
+    let seq2 = match page.try_atomic_load_u32(8, MemoryOrder::Acquire) {
+        Option::Some(v) => v,
+        Option::None =>
+            return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 },
+    };
+    if seq != seq2 {
+        return PageReading { status: 4, count: 0, time_enabled: 0, time_running: 0 };
+    }
+    let status = pmu_page_status(caps, index, width, is_aarch64);
+    if status != 0 {
+        return page_failed(status);
+    }
+    let count = pmu_page_count(wrapping_u64(offset), raw_pmc, width);
+    PageReading { status: 0, count, time_enabled: enabled, time_running: running }
+}
+
+pub copy struct PerfGroup {
+    pub leader_fd: i32,
+    pub member_fd: i32,
+    pub id0: u64,
+    pub id1: u64,
+    pub last_errno: u32,
+}
+
+// Convert the shared v0 attribute record to the exact .vsys wire type.
+const PERF_OPEN_FLAGS: u64 = 8;
+
+fn wire_attr(a: PerfAttributes) -> PerfEventAttr {
+    PerfEventAttr {
+        event_type: a.event_type,
+        size: a.size,
+        config: a.config,
+        sample_period: a.sample_period,
+        sample_type: a.sample_type,
+        read_format: a.read_format,
+        flags: a.flags,
+        wakeup_events: a.wakeup_events,
+        bp_type: a.bp_type,
+        bp_addr: a.bp_addr,
+    }
+}
+
+// Where `perf_group_open_detail` stopped: the operation that `Unavailable`
+// names, with the kernel's errno for the system calls.
+pub const PERF_OP_NONE: u32 = 0;
+pub const PERF_OP_OPEN: u32 = 1;
+pub const PERF_OP_EVENT_ID: u32 = 2;
+pub const PERF_OP_ZERO_ID: u32 = 3;
+pub const PERF_OP_DUPLICATE_IDS: u32 = 4;
+pub const PERF_OP_UNSUPPORTED: u32 = 5;
+pub const PERF_OP_DUPLICATE_EVENT_IDS: u32 = 6;
+
+pub copy struct PerfOpen {
+    pub ok: bool,
+    pub group: PerfGroup,
+    pub operation: u32,
+    pub errno: u32,
+}
+
+fn no_group() -> PerfGroup {
+    PerfGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, last_errno: 0 }
+}
+
+fn open_failed(operation: u32, errno: u32) -> PerfOpen {
+    PerfOpen { ok: false, group: no_group(), operation, errno }
+}
+
+pub fn perf_group_open_detail(sys_perf_event_open: i64) -> PerfOpen eff [Ffi[PerfSys]] {
+    let leader_attr = wire_attr(pmu_group_attr(0, true));
+    let (fd0, e0) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in leader_attr,
+        0,
+        -1,
+        -1,
+        PERF_OPEN_FLAGS,
+    );
+    if fd0 < 0 {
+        return open_failed(PERF_OP_OPEN, e0);
+    }
+    let lfd = wrapping_i32(fd0);
+    let member_attr = wire_attr(pmu_group_attr(1, false));
+    let (fd1, e1) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in member_attr,
+        0,
+        -1,
+        lfd,
+        PERF_OPEN_FLAGS,
+    );
+    if fd1 < 0 {
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_OPEN, e1);
+    }
+    let mfd = wrapping_i32(fd1);
+    let mut id0: u64 = 0;
+    let (r0, e2) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
+    if r0 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e2);
+    }
+    if id0 == 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_ZERO_ID, 0);
+    }
+    let mut id1: u64 = 0;
+    let (r1, e3) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
+    if r1 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e3);
+    }
+    if id1 == 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_ZERO_ID, 0);
+    }
+    if id0 == id1 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_DUPLICATE_IDS, 0);
+    }
+    PerfOpen {
+        ok: true,
+        group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0, id1, last_errno: 0 },
+        operation: PERF_OP_NONE,
+        errno: 0,
+    }
+}
+
+pub fn perf_group_open(sys_perf_event_open: i64) -> Option[PerfGroup] eff [Ffi[PerfSys]] {
+    let opened = perf_group_open_detail(sys_perf_event_open);
+    if opened.ok {
+        Option::Some(opened.group)
+    } else {
+        Option::None
+    }
+}
+
+pub fn perf_rdpmc_open_detail(sys_perf_event_open: i64, config1: u64) -> PerfOpen
+    eff [Ffi[PerfSys]] {
+    let leader_attr = wire_attr(pmu_rdpmc_attr(0, config1, true));
+    let (fd0, e0) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in leader_attr,
+        0,
+        -1,
+        -1,
+        PERF_OPEN_FLAGS,
+    );
+    if fd0 < 0 {
+        return open_failed(PERF_OP_OPEN, e0);
+    }
+    let lfd = wrapping_i32(fd0);
+    let member_attr = wire_attr(pmu_rdpmc_attr(1, config1, false));
+    let (fd1, e1) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in member_attr,
+        0,
+        -1,
+        lfd,
+        PERF_OPEN_FLAGS,
+    );
+    if fd1 < 0 {
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_OPEN, e1);
+    }
+    let mfd = wrapping_i32(fd1);
+    let mut id0: u64 = 0;
+    let (r0, e2) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
+    if r0 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e2);
+    }
+    let mut id1: u64 = 0;
+    let (r1, e3) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
+    if r1 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e3);
+    }
+    if id0 == 0 || id1 == 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_ZERO_ID, 0);
+    }
+    if id0 == id1 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_DUPLICATE_EVENT_IDS, 0);
+    }
+    PerfOpen {
+        ok: true,
+        group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0, id1, last_errno: 0 },
+        operation: PERF_OP_NONE,
+        errno: 0,
+    }
+}
+
+pub fn perf_group_enable(in g: PerfGroup) -> bool eff [Ffi[PerfSys]] {
+    let (r, _) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_ENABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP,
+    );
+    r == 0
+}
+
+pub fn perf_group_disable_and_read(in g: PerfGroup) -> GroupRead eff [Ffi[PerfSys]] {
+    let (r, _) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_DISABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP,
+    );
+    if r != 0 {
+        return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
+    }
+    read_group(in g)
+}
+
+fn read_group(in g: PerfGroup) -> GroupRead eff [Ffi[PerfSys]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.resize(PAIR_READ_BYTES, 0);
+    let (n, _) = PerfSys::read(g.leader_fd, inout buf.as_slice_mut());
+    if n != wrapping_i64(PAIR_READ_BYTES) {
+        return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
+    }
+    decode_group_read2(in buf.as_slice(), g.id0, g.id1)
+}
+
+// Read the disabled group first so the allocation and read are outside
+// the measured interval. The caller closes the group on any failure.
+pub fn perf_begin_window(in g: PerfGroup) -> GroupRead eff [Ffi[PerfSys]] {
+    let before = read_group(in g);
+    if !before.ok || !perf_group_enable(in g) {
+        return unavailable_group();
+    }
+    before
+}
+
+pub fn perf_end_window(in g: PerfGroup, before: GroupRead) -> GroupRead eff [Ffi[PerfSys]] {
+    let after = perf_group_disable_and_read(in g);
+    group_window(before, after)
+}
+
+// One edge of a window: the group's cumulative read before the body, or the
+// window's counts after it. `status` is a WINDOW_* code and `errno` the
+// kernel's for the OS errors.
+pub copy struct GroupEdge {
+    pub read: GroupRead,
+    pub status: u32,
+    pub errno: u32,
+}
+
+const READ_BUFFER_BYTES: u64 = 64;
+
+fn edge_failed(status: u32, errno: u32) -> GroupEdge {
+    GroupEdge { read: unavailable_group(), status, errno }
+}
+
+// Why a read of the group is not usable.
+fn read_status(in buf: Slice[u8], id0: u64, id1: u64) -> u32 {
+    let nr = read_u64_le(in buf, 0);
+    let enabled = read_u64_le(in buf, ENABLED_OFFSET);
+    let running = read_u64_le(in buf, RUNNING_OFFSET);
+    if nr != EVENT_PAIR || id0 == 0 || id1 == 0 || id0 == id1 || running > enabled {
+        return WINDOW_READ_METADATA;
+    }
+    let id_a = read_u64_le(in buf, FIRST_ID_OFFSET);
+    let id_b = read_u64_le(in buf, SECOND_ID_OFFSET);
+    if (id_a == id0 && id_b == id1) || (id_a == id1 && id_b == id0) {
+        WINDOW_OK
+    } else {
+        WINDOW_READ_IDS
+    }
+}
+
+pub fn read_group_edge(in g: PerfGroup) -> GroupEdge eff [Ffi[PerfSys]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.resize(READ_BUFFER_BYTES, 0);
+    let (n, e) = PerfSys::read(g.leader_fd, inout buf.as_slice_mut());
+    if n < 0 {
+        return edge_failed(WINDOW_READ_OS, e);
+    }
+    if n != wrapping_i64(PAIR_READ_BYTES) {
+        return edge_failed(WINDOW_READ_LENGTH, 0);
+    }
+    let bytes = buf.as_slice();
+    let status = read_status(in bytes[0..PAIR_READ_BYTES], g.id0, g.id1);
+    if status != WINDOW_OK {
+        return edge_failed(status, 0);
+    }
+    GroupEdge {
+        read: decode_group_read2(in bytes[0..PAIR_READ_BYTES], g.id0, g.id1),
+        status: WINDOW_OK,
+        errno: 0,
+    }
+}
+
+// Before a window: the disabled group's read, then enable.
+pub fn perf_begin_edge(in g: PerfGroup) -> GroupEdge eff [Ffi[PerfSys]] {
+    let edge = read_group_edge(in g);
+    if edge.status != WINDOW_OK {
+        return edge;
+    }
+    let (r, e) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_ENABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP,
+    );
+    if r != 0 {
+        return edge_failed(WINDOW_ENABLE, e);
+    }
+    edge
+}
+
+// After a window: disable, read, and the counts since `before`.
+pub fn perf_end_edge(in g: PerfGroup, before: GroupRead) -> GroupEdge eff [Ffi[PerfSys]] {
+    let (r, e) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_DISABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP,
+    );
+    if r != 0 {
+        return edge_failed(WINDOW_DISABLE, e);
+    }
+    let after = read_group_edge(in g);
+    if after.status != WINDOW_OK {
+        return after;
+    }
+    let delta = pair_delta(before, after.read);
+    let status = group_status(delta.status);
+    if status != WINDOW_OK {
+        return edge_failed(status, 0);
+    }
+    GroupEdge {
+        read: GroupRead {
+            ok: true,
+            count0: delta.cycles,
+            count1: delta.instructions,
+            time_enabled: delta.nanos,
+            time_running: delta.nanos,
+        },
+        status: WINDOW_OK,
+        errno: 0,
+    }
+}
+
+pub fn perf_group_close(g: PerfGroup) eff [Ffi[PerfSys]] {
+    let _ = PerfSys::close(g.member_fd);
+    let _ = PerfSys::close(g.leader_fd);
+}
+
+// ---- the extended event sets (`--pmu-events`) ---------------------------------
+// One group of one or two events (a TMA pair shares a group, everything else
+// is alone), read with the group read format of the cycles pair.
+pub copy struct EventGroup {
+    pub leader_fd: i32,
+    pub member_fd: i32,
+    pub id0: u64,
+    pub id1: u64,
+    pub members: u32,
+}
+
+// What one read of an event group holds: its enabled and running time and the
+// counts of its events in the order they were opened.
+pub copy struct EventRead {
+    pub enabled: u64,
+    pub running: u64,
+    pub value0: u64,
+    pub value1: u64,
+}
+
+// Why an event group could not be opened, read or enabled, as the
+// `Unavailable` (reason, operation) it is: EV_OPEN is an OS error of
+// "perf_event_open (extended event)", EV_ID of "PERF_EVENT_IOC_ID", EV_ZERO_ID
+// InvalidMetadata "zero event ID", EV_READ_OS an OS error of "extended group
+// read", EV_READ_LENGTH InvalidRead "extended group read length", EV_METADATA
+// InvalidMetadata "extended group metadata", EV_IDS InvalidMetadata "extended
+// group event IDs", EV_DUPLICATE InvalidMetadata "duplicate extended event ID",
+// EV_ENABLE and EV_DISABLE OS errors of "group enable" and "group disable",
+// EV_REGRESSION CounterRegression "extended event delta" and EV_NOT_SCHEDULED
+// NotFullyScheduled "extended event enabled/running".
+pub const EV_OK: u32 = 0;
+pub const EV_OPEN: u32 = 1;
+pub const EV_ID: u32 = 2;
+pub const EV_ZERO_ID: u32 = 3;
+pub const EV_READ_OS: u32 = 4;
+pub const EV_READ_LENGTH: u32 = 5;
+pub const EV_METADATA: u32 = 6;
+pub const EV_IDS: u32 = 7;
+pub const EV_DUPLICATE: u32 = 8;
+pub const EV_ENABLE: u32 = 9;
+pub const EV_DISABLE: u32 = 10;
+pub const EV_REGRESSION: u32 = 11;
+pub const EV_NOT_SCHEDULED: u32 = 12;
+
+pub copy struct EventOpen {
+    pub group: EventGroup,
+    pub status: u32,
+    pub errno: u32,
+}
+
+pub copy struct EventEdge {
+    pub read: EventRead,
+    pub status: u32,
+    pub errno: u32,
+}
+
+// The words of a group read: `nr`, enabled, running, then a value and an ID
+// per event.
+const EVENT_HEADER_BYTES: u64 = 24;
+const EVENT_RECORD_BYTES: u64 = 16;
+const EVENT_VALUE_OFFSET: u64 = 24;
+const EVENT_ID_OFFSET: u64 = 32;
+const EVENT_SECOND_VALUE_OFFSET: u64 = 40;
+const EVENT_SECOND_ID_OFFSET: u64 = 48;
+const EVENT_SINGLE: u32 = 1;
+const EVENT_PAIRED: u32 = 2;
+
+fn no_event_group() -> EventGroup {
+    EventGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, members: 0 }
+}
+
+fn zero_event_read() -> EventRead {
+    EventRead { enabled: 0, running: 0, value0: 0, value1: 0 }
+}
+
+fn event_open_failed(status: u32, errno: u32) -> EventOpen {
+    EventOpen { group: no_event_group(), status, errno }
+}
+
+fn event_edge_failed(status: u32, errno: u32) -> EventEdge {
+    EventEdge { read: zero_event_read(), status, errno }
+}
+
+fn event_read_edge(in g: EventGroup) -> EventEdge eff [Ffi[PerfSys]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.resize(READ_BUFFER_BYTES, 0);
+    let (n, e) = PerfSys::read(g.leader_fd, inout buf.as_slice_mut());
+    if n < 0 {
+        return event_edge_failed(EV_READ_OS, e);
+    }
+    let want = (EVENT_HEADER_BYTES +% (EVENT_RECORD_BYTES *% widen_u64(g.members)));
+    if n != wrapping_i64(want) {
+        return event_edge_failed(EV_READ_LENGTH, 0);
+    }
+    let bytes = buf.as_slice();
+    let nr = read_u64_le(in bytes, 0);
+    let enabled = read_u64_le(in bytes, ENABLED_OFFSET);
+    let running = read_u64_le(in bytes, RUNNING_OFFSET);
+    if nr != widen_u64(g.members) || running > enabled {
+        return event_edge_failed(EV_METADATA, 0);
+    }
+    let value_a = read_u64_le(in bytes, EVENT_VALUE_OFFSET);
+    let id_a = read_u64_le(in bytes, EVENT_ID_OFFSET);
+    if g.members == EVENT_SINGLE {
+        if id_a != g.id0 {
+            return event_edge_failed(EV_IDS, 0);
+        }
+        return EventEdge {
+            read: EventRead { enabled, running, value0: value_a, value1: 0 },
+            status: EV_OK,
+            errno: 0,
+        };
+    }
+    let value_b = read_u64_le(in bytes, EVENT_SECOND_VALUE_OFFSET);
+    let id_b = read_u64_le(in bytes, EVENT_SECOND_ID_OFFSET);
+    let a_known = id_a == g.id0 || id_a == g.id1;
+    let b_known = id_b == g.id0 || id_b == g.id1;
+    if !a_known || !b_known {
+        return event_edge_failed(EV_IDS, 0);
+    }
+    if id_a == id_b {
+        return event_edge_failed(EV_DUPLICATE, 0);
+    }
+    let (first, second) = if id_a == g.id0 {
+        (value_a, value_b)
+    } else {
+        (value_b, value_a)
+    };
+    EventEdge {
+        read: EventRead { enabled, running, value0: first, value1: second },
+        status: EV_OK,
+        errno: 0,
+    }
+}
+
+fn event_close_fds(leader_fd: i32, member_fd: i32) eff [Ffi[PerfSys]] {
+    if member_fd >= 0 {
+        let _ = PerfSys::close(member_fd);
+    }
+    let _ = PerfSys::close(leader_fd);
+}
+
+// Opens a group of `members` events (the second only when `members` is 2),
+// then reads it once, as `EventGroup::open` does.
+pub fn event_group_open(
+    sys_perf_event_open: i64,
+    type0: u32,
+    config0: u64,
+    extra0: u64,
+    members: u32,
+    type1: u32,
+    config1: u64,
+    extra1: u64,
+) -> EventOpen eff [Ffi[PerfSys]] {
+    let leader_attr = wire_attr(pmu_event_attr(type0, config0, extra0, true));
+    let (fd0, e0) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in leader_attr,
+        0,
+        -1,
+        -1,
+        PERF_OPEN_FLAGS,
+    );
+    if fd0 < 0 {
+        return event_open_failed(EV_OPEN, e0);
+    }
+    let lfd = wrapping_i32(fd0);
+    let mut mfd: i32 = -1;
+    if members == EVENT_PAIRED {
+        let member_attr = wire_attr(pmu_event_attr(type1, config1, extra1, false));
+        let (fd1, e1) = PerfSys::perf_open_syscall(
+            sys_perf_event_open,
+            in member_attr,
+            0,
+            -1,
+            lfd,
+            PERF_OPEN_FLAGS,
+        );
+        if fd1 < 0 {
+            event_close_fds(lfd, -1);
+            return event_open_failed(EV_OPEN, e1);
+        }
+        mfd = wrapping_i32(fd1);
+    }
+    let mut id0: u64 = 0;
+    let (r0, e2) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
+    if r0 != 0 {
+        event_close_fds(lfd, mfd);
+        return event_open_failed(EV_ID, e2);
+    }
+    if id0 == 0 {
+        event_close_fds(lfd, mfd);
+        return event_open_failed(EV_ZERO_ID, 0);
+    }
+    let mut id1: u64 = 0;
+    if mfd >= 0 {
+        let (r1, e3) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
+        if r1 != 0 {
+            event_close_fds(lfd, mfd);
+            return event_open_failed(EV_ID, e3);
+        }
+        if id1 == 0 {
+            event_close_fds(lfd, mfd);
+            return event_open_failed(EV_ZERO_ID, 0);
+        }
+    }
+    let g = EventGroup {
+        leader_fd: lfd,
+        member_fd: mfd,
+        id0,
+        id1,
+        members: if mfd >= 0 { EVENT_PAIRED } else { EVENT_SINGLE },
+    };
+    let first = event_read_edge(in g);
+    if first.status != EV_OK {
+        event_close_fds(lfd, mfd);
+        return event_open_failed(first.status, first.errno);
+    }
+    EventOpen { group: g, status: EV_OK, errno: 0 }
+}
+
+// Before a window: the disabled group's read, then enable.
+pub fn event_begin_edge(in g: EventGroup) -> EventEdge eff [Ffi[PerfSys]] {
+    let edge = event_read_edge(in g);
+    if edge.status != EV_OK {
+        return edge;
+    }
+    let (r, e) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_ENABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP,
+    );
+    if r != 0 {
+        return event_edge_failed(EV_ENABLE, e);
+    }
+    edge
+}
+
+// `group_delta`: both times and every count may only grow, and the group must
+// have run for exactly as long as it was enabled.
+fn event_delta(before: EventRead, after: EventRead, members: u32) -> EventEdge {
+    if after.enabled < before.enabled || after.running < before.running {
+        return event_edge_failed(EV_REGRESSION, 0);
+    }
+    let enabled = (after.enabled -% before.enabled);
+    let running = (after.running -% before.running);
+    if enabled == 0 || enabled != running {
+        return event_edge_failed(EV_NOT_SCHEDULED, 0);
+    }
+    if after.value0 < before.value0 || (members == EVENT_PAIRED && after.value1 < before.value1) {
+        return event_edge_failed(EV_REGRESSION, 0);
+    }
+    EventEdge {
+        read: EventRead {
+            enabled,
+            running,
+            value0: (after.value0 -% before.value0),
+            value1: if members == EVENT_PAIRED {
+                (after.value1 -% before.value1)
+            } else {
+                0
+            },
+        },
+        status: EV_OK,
+        errno: 0,
+    }
+}
+
+// After a window: disable, read, and the counts since `before`.
+pub fn event_end_edge(in g: EventGroup, before: EventRead) -> EventEdge eff [Ffi[PerfSys]] {
+    let (r, e) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_DISABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP,
+    );
+    if r != 0 {
+        return event_edge_failed(EV_DISABLE, e);
+    }
+    let after = event_read_edge(in g);
+    if after.status != EV_OK {
+        return after;
+    }
+    event_delta(before, after.read, g.members)
+}
+
+// Best effort: never leave a group counting after a failed window.
+pub fn event_disable(in g: EventGroup) eff [Ffi[PerfSys]] {
+    let _ = PerfSys::ioctl(g.leader_fd, PerfSys::PERF_IOC_DISABLE, PerfSys::PERF_IOC_FLAG_GROUP);
+}
+
+pub fn event_group_close(g: EventGroup) eff [Ffi[PerfSys]] {
+    event_close_fds(g.leader_fd, g.member_fd);
+}
+
+pub fn perf_page_open(fd: i32, page_size: u64) -> Option[PerfPage] eff [Ffi[PerfSys]] {
+    let (res, _) = PerfSys::mmap(0, page_size, PerfSys::PROT_READ, PerfSys::MAP_SHARED, fd, 0);
+    res
+}
+
+pub fn perf_page_close(sink p: PerfPage) eff [Ffi[PerfSys]] {
+    let _ = PerfSys::munmap(sink p);
+}
+
+pub fn perf_page_read_seqlock(in p: PerfPage, raw_pmc: u64, is_aarch64: bool) -> PageReading {
+    read_perf_page_once(in p.data[0..p.data.len()], raw_pmc, is_aarch64)
+}
+
+const NANOS_PER_SECOND: u64 = 1000000000;
+
+// ---- the RDPMC provider ------------------------------------------------
+//
+// Two events of a `perf_rdpmc_open_detail` group are read in user space: the
+// first page of each event's mmap holds the kernel's seqlock, the counter
+// index, the offset and the times, and the counter itself is one instruction
+// read between two reads of the lock.
+
+// `struct perf_event_mmap_page` offsets and bits (include/uapi/linux/perf_event.h).
+const PAGE_LOCK: u64 = 8;
+const PAGE_INDEX: u64 = 12;
+const PAGE_OFFSET: u64 = 16;
+const PAGE_TIME_ENABLED: u64 = 24;
+const PAGE_TIME_RUNNING: u64 = 32;
+const PAGE_CAPABILITIES: u64 = 40;
+const PAGE_WIDTH: u64 = 48;
+const PAGE_HEAD_BYTES: u64 = 56;
+// The lock's low bit: set while the kernel is updating the page.
+const PAGE_LOCK_WRITING: u32 = 1;
+// The read loop's attempts at a stable lock (`MAX_RETRIES`).
+const PAGE_RETRIES: u32 = 1024;
+// arm_pmuv3: the page's index of `PMCCNTR_EL0` (the counter number plus one).
+const ARMV8_CYCLE_INDEX: u32 = 32;
+// The smallest Linux page size: the fields above all lie inside it.
+const MIN_PAGE_BYTES: i32 = 4096;
+// `PageReading::status` of an unusable page.
+const PAGE_NOT_PERMITTED: u32 = 1;
+const PAGE_NOT_SCHEDULED: u32 = 2;
+const PAGE_CONTENDED: u32 = 4;
+
+fn page_failed(status: u32) -> PageReading {
+    PageReading { status, count: 0, time_enabled: 0, time_running: 0 }
+}
+
+// The counter instruction for the page's `index` (the hardware number plus
+// one): the cycle counter's index 32 on AArch64 is its own register.
+fn rdpmc_raw(index: u32, is_aarch64: bool) -> u64 eff [Ffi[PmcSys]] {
+    if is_aarch64 && index == ARMV8_CYCLE_INDEX {
+        PmcSys::pmc_cycle()
+    } else {
+        PmcSys::pmc_event(index -% 1)
+    }
+}
+
+// The page's unmapped address, and `mmap`'s failure value.
+const PAGE_UNMAPPED: u64 = 0;
+const MAP_FAILED: u64 = 0xffffffffffffffff;
+
+// Why the pages did not map: `PAGES_OK`, the page size (an OS error without
+// an errno) or the mmap (with the kernel's).
+pub const PAGES_OK: u32 = 0;
+pub const PAGES_SIZE: u32 = 1;
+pub const PAGES_MMAP: u32 = 2;
+
+// The mapped first pages of the group's two events, leader first, as
+// addresses (`length` bytes each; 0 is unmapped), and the two buffers the
+// page headers are copied into: before the counter read and after it.
+// `status` and `errno` say why a map failed.
+pub linear struct RdpmcPages {
+    leader: u64,
+    member: u64,
+    length: u64,
+    head: ChunkSeq[u8],
+    tail: ChunkSeq[u8],
+    status: u32,
+    errno: u32,
+}
+
+fn pages_new(status: u32, errno: u32) -> RdpmcPages {
+    let mut head: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    head.resize(PAGE_HEAD_BYTES, 0);
+    let mut tail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    tail.resize(PAGE_HEAD_BYTES, 0);
+    RdpmcPages {
+        leader: PAGE_UNMAPPED,
+        member: PAGE_UNMAPPED,
+        length: 0,
+        head,
+        tail,
+        status,
+        errno,
+    }
+}
+
+pub fn rdpmc_pages_none() -> RdpmcPages {
+    pages_new(PAGES_OK, 0)
+}
+
+// Map both events' pages.
+pub fn rdpmc_pages_map(in g: PerfGroup) -> RdpmcPages eff [Ffi[PerfSys]] {
+    let size = PerfSys::getpagesize();
+    if size < MIN_PAGE_BYTES {
+        return pages_new(PAGES_SIZE, 0);
+    }
+    let length = wrapping_u64(wrapping_i64(size));
+    let (first, e0) = PerfSys::mmap_address(
+        0,
+        length,
+        PerfSys::PROT_READ,
+        PerfSys::MAP_SHARED,
+        g.leader_fd,
+        0,
+    );
+    if first == MAP_FAILED {
+        return pages_new(PAGES_MMAP, e0);
+    }
+    let (second, e1) = PerfSys::mmap_address(
+        0,
+        length,
+        PerfSys::PROT_READ,
+        PerfSys::MAP_SHARED,
+        g.member_fd,
+        0,
+    );
+    if second == MAP_FAILED {
+        let _ = PerfSys::munmap_address(first, length);
+        return pages_new(PAGES_MMAP, e1);
+    }
+    let mut pages = pages_new(PAGES_OK, 0);
+    pages.leader = first;
+    pages.member = second;
+    pages.length = length;
+    pages
+}
+
+pub fn rdpmc_pages_status(in p: RdpmcPages) -> u32 {
+    p.status
+}
+
+pub fn rdpmc_pages_errno(in p: RdpmcPages) -> u32 {
+    p.errno
+}
+
+// Unmap both pages (before the caller closes the events' descriptors).
+pub fn rdpmc_pages_close(sink p: RdpmcPages) eff [Ffi[PerfSys]] {
+    let RdpmcPages { leader, member, length, head: _, tail: _, status: _, errno: _ } = p;
+    if member != PAGE_UNMAPPED {
+        let _ = PerfSys::munmap_address(member, length);
+    }
+    if leader != PAGE_UNMAPPED {
+        let _ = PerfSys::munmap_address(leader, length);
+    }
+}
+
+// One page read: under the page's lock, check the
+// permission, the index and the width, execute the counter instruction and
+// add the kernel's offset to the sign-extended value. The kernel's seqlock
+// protocol: the lock is read first, a barrier orders it before the fields
+// and the counter read, and a second barrier orders those before the lock's
+// second read; an odd lock (an update in flight) or a changed one retries.
+// The page is copied out with `bcopy` (a mapping cannot be a struct field
+// here): the first copy is the lock, the second the fields, the third the
+// lock again. An odd lock is rejected as contended.
+fn page_rdpmc(
+    address: u64,
+    inout head: ChunkSeq[u8],
+    inout tail: ChunkSeq[u8],
+    is_aarch64: bool,
+) -> PageReading eff [Ffi[PerfSys], Ffi[PmcSys]] {
+    for attempt in 0..PAGE_RETRIES {
+        PerfSys::copy_header(address, inout tail.as_slice_mut());
+        let seq = read_u32_le(in tail.as_slice(), PAGE_LOCK);
+        PmcSys::pmc_fence();
+        PerfSys::copy_header(address, inout head.as_slice_mut());
+        let before = head.as_slice();
+        let caps = read_u64_le(in before, PAGE_CAPABILITIES);
+        let index = read_u32_le(in before, PAGE_INDEX);
+        let width = read_u16_le(in before, PAGE_WIDTH);
+        let offset = wrapping_i64(read_u64_le(in before, PAGE_OFFSET));
+        let enabled = read_u64_le(in before, PAGE_TIME_ENABLED);
+        let running = read_u64_le(in before, PAGE_TIME_RUNNING);
+        let mut status = 0;
+        let mut raw: u64 = 0;
+        if (seq & PAGE_LOCK_WRITING) != 0 {
+            status = PAGE_CONTENDED;
+        } else {
+            status = pmu_page_status(caps, index, width, is_aarch64);
+            if status == 0 {
+                raw = rdpmc_raw(index, is_aarch64);
+            }
+        }
+        PmcSys::pmc_fence();
+        PerfSys::copy_header(address, inout tail.as_slice_mut());
+        let stable = read_u32_le(in tail.as_slice(), PAGE_LOCK) == seq
+            && (seq & PAGE_LOCK_WRITING) == 0;
+        if stable {
+            if status != 0 {
+                return page_failed(status);
+            }
+            return PageReading {
+                status: 0,
+                count: pmu_page_count(wrapping_u64(offset), raw, width),
+                time_enabled: enabled,
+                time_running: running,
+            };
+        }
+    }
+    page_failed(PAGE_CONTENDED)
+}
+
+// Both events' readings, or the status of the first page that failed.
+pub copy struct RdpmcRead {
+    pub status: u32,
+    pub count0: u64,
+    pub count1: u64,
+    pub enabled0: u64,
+    pub running0: u64,
+    pub enabled1: u64,
+    pub running1: u64,
+}
+
+fn pair_failed(status: u32) -> RdpmcRead {
+    RdpmcRead { status, count0: 0, count1: 0, enabled0: 0, running0: 0, enabled1: 0, running1: 0 }
+}
+
+// `RdpmcCounters::read`: cycles, then instructions.
+pub fn rdpmc_pages_read(
+    inout p.{head, tail, leader, member}: RdpmcPages,
+    is_aarch64: bool,
+) -> RdpmcRead eff [Ffi[PerfSys], Ffi[PmcSys]] {
+    let first = page_rdpmc(p.leader, inout p.head, inout p.tail, is_aarch64);
+    if first.status != 0 {
+        return pair_failed(first.status);
+    }
+    let second = page_rdpmc(p.member, inout p.head, inout p.tail, is_aarch64);
+    if second.status != 0 {
+        return pair_failed(second.status);
+    }
+    RdpmcRead {
+        status: 0,
+        count0: first.count,
+        count1: second.count,
+        enabled0: first.time_enabled,
+        running0: first.time_running,
+        enabled1: second.time_enabled,
+        running1: second.time_running,
+    }
+}
+
+// The monotonic clock, in nanoseconds; 0 when it cannot be read.
+pub fn perf_now() -> u64 eff [Ffi[PerfSys]] {
+    let mut ts = PerfTime { sec: 0, nsec: 0 };
+    if PerfSys::clock_gettime(PerfSys::CLOCK_MONOTONIC, inout ts) != 0 {
+        return 0;
+    }
+    ts.sec *% NANOS_PER_SECOND +% ts.nsec
+}
+
+// Why an RDPMC window was not usable, beyond the group provider's codes.
+// Each stands for the `Unavailable` named above it.
+// The page denies user-space reads: RdpmcNotPermitted, "rdpmc page".
+pub const WINDOW_PAGE_NOT_PERMITTED: u32 = 10;
+// The event is not on a counter: NotScheduled, "rdpmc page".
+pub const WINDOW_PAGE_NOT_SCHEDULED: u32 = 11;
+// InvalidMetadata, "rdpmc page".
+pub const WINDOW_PAGE_INVALID: u32 = 12;
+// The lock never settled: Contended, "rdpmc seqlock".
+pub const WINDOW_PAGE_CONTENDED: u32 = 13;
+// An event was descheduled: NotFullyScheduled, "rdpmc enabled/running".
+pub const WINDOW_PAIR_UNSCHEDULED: u32 = 14;
+// The window took no time: NotFullyScheduled, "window interval".
+pub const WINDOW_INTERVAL: u32 = 15;
+
+fn window_of_page(status: u32) -> u32 {
+    if status == PAGE_NOT_PERMITTED {
+        WINDOW_PAGE_NOT_PERMITTED
+    } else if status == PAGE_NOT_SCHEDULED {
+        WINDOW_PAGE_NOT_SCHEDULED
+    } else if status == PAGE_CONTENDED {
+        WINDOW_PAGE_CONTENDED
+    } else {
+        WINDOW_PAGE_INVALID
+    }
+}
+
+// The edges of an RDPMC window. The begin edge's `time_enabled` and
+// `time_running` carry the monotonic start (taken before the read); the end
+// edge's carry the nanoseconds
+// between that start and the end read.
+pub fn rdpmc_begin_edge(
+    inout p.{head, leader, member, tail}: RdpmcPages,
+    is_aarch64: bool,
+) -> GroupEdge eff [Ffi[PerfSys], Ffi[PmcSys]] {
+    let start = perf_now();
+    let r = rdpmc_pages_read(inout p, is_aarch64);
+    if r.status != 0 {
+        return edge_failed(window_of_page(r.status), 0);
+    }
+    GroupEdge {
+        read: GroupRead {
+            ok: true,
+            count0: r.count0,
+            count1: r.count1,
+            time_enabled: start,
+            time_running: start,
+        },
+        status: WINDOW_OK,
+        errno: 0,
+    }
+}
+
+// The counts since `before`. The checks run in this order: the read, the
+// scheduling of both events, then `checked_delta`.
+pub fn rdpmc_end_edge(
+    inout p.{head, leader, member, tail}: RdpmcPages,
+    is_aarch64: bool,
+    before: GroupRead,
+) -> GroupEdge eff [Ffi[PerfSys], Ffi[PmcSys]] {
+    let r = rdpmc_pages_read(inout p, is_aarch64);
+    if r.status != 0 {
+        return edge_failed(window_of_page(r.status), 0);
+    }
+    let nanos = perf_now() -% before.time_enabled;
+    if r.enabled0 != r.running0 || r.enabled1 != r.running1 {
+        return edge_failed(WINDOW_PAIR_UNSCHEDULED, 0);
+    }
+    if r.count0 < before.count0 || r.count1 < before.count1 {
+        return edge_failed(WINDOW_REGRESSION, 0);
+    }
+    if nanos == 0 {
+        return edge_failed(WINDOW_INTERVAL, 0);
+    }
+    let cycles = r.count0 -% before.count0;
+    let instructions = r.count1 -% before.count1;
+    if cycles == 0 || instructions == 0 {
+        return edge_failed(WINDOW_NO_EVENTS, 0);
+    }
+    GroupEdge {
+        read: GroupRead {
+            ok: true,
+            count0: cycles,
+            count1: instructions,
+            time_enabled: nanos,
+            time_running: nanos,
+        },
+        status: WINDOW_OK,
+        errno: 0,
+    }
+}
+
+// Whether this build of the library reaches the Linux perf interface.
+pub fn perf_linux() -> bool { true }

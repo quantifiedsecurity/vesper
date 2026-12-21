@@ -170,8 +170,7 @@ endpoint and Quinn are in the manual oracle workspace
 
 Bazel applications can depend on `//crates/vesper-prism-h3:standalone_port`.
 Its build script checks both generated bindings and links the Vesper HTTP/3
-and Warp endpoint libraries. The `:endpoint_standalone` test uses the same
-target without extra linker flags.
+and Warp endpoint libraries.
 
 1. Use `endpoint::binding` to encode transport parameters. Start the
    client with `quic_tls_client_with_cipher` and the server with
@@ -588,12 +587,13 @@ for operations the application can safely replay.
    preserve packet number continuity.
 
 Applications already managing the handshake packet transport can use
-`VesperTransport::attach` directly. The tests in `tests/support/endpoint.rs`
-use loopback UDP and lose the first Initial, client Finished and
-HANDSHAKE_DONE flights. They recover using the Vesper timers and retain
-the packet state through subsequent 1-RTT traffic. The oracle workspace's `quinn_datagrams`, `warp_prism` and
-`warp_webtransport` suites reuse them (`cd tools/warp-oracles && cargo test`).
-`quinn_datagrams` connects both
+`VesperTransport::attach` directly. The scenario in
+`packages/vesper-prism-warp-endpoint-check` loses the first Initial, client Finished and HANDSHAKE_DONE
+flights. Both peers recover using the Vesper timers and retain the packet
+state through subsequent 1-RTT traffic. The oracle workspace's
+`quinn_datagrams`, `warp_prism` and `warp_webtransport` suites
+(`cd tools/warp-oracles && cargo test`) reuse the loopback fixtures in
+`tests/support`. `quinn_datagrams` connects both
 Vesper roles to a Quinn peer over UDP and checks an 8192-byte request
 and 50,000-byte response despite handshake and application packet loss. These cases cover Prism routing, QPACK, WebTransport streams,
 session close, unreliable datagrams, STOP_SENDING and repeated reuse of
@@ -603,7 +603,7 @@ both connection IDs despite losing their first validation probe.
 ## Builds
 
 - `cargo test -p vesper-prism-h3`. QPACK (Huffman code, prefixed integers, static and dynamic tables, encoder, decoder), frames, priorities, capsules, the message rules and the connection, client and session state machines run in Vesper through `port/binding.rs`.
-- `cargo test -p vesper-prism-h3 --test endpoint_standalone` or `bazel test //crates/vesper-prism-h3:endpoint_standalone` sends an 8 KiB HTTP/3 echo over a fresh loopback connection and then a resumed connection after path validation. The three suites that import the Rust Warp endpoint and Quinn (`quinn_datagrams`, `warp_prism` and `warp_webtransport`) run by hand from `tools/warp-oracles` with `cargo test`; no Bazel target or CI job runs them.
+- The `warp-live-check` host probe sends an 8 KiB HTTP/3 echo on a fresh connection and on a resumed connection after path migration, for each cipher, and requires that the endpoint frees every block it allocates. The three suites that import the Rust Warp endpoint and Quinn (`quinn_datagrams`, `warp_prism` and `warp_webtransport`) run by hand from `tools/warp-oracles` with `cargo test`; no Bazel target or CI job runs them.
 - The tests plus one deliberate divergence per Vesper module, which must fail them: `bazel test //crates/vesper-prism-h3:port_divergence_detected`.
 - `bazel test //crates/vesper-prism-h3:h3_peer_differential` checks fragmented CONNECT requests, negotiated settings, accepted responses and truncated inputs against `wtransport-proto`. The test supplies fixed post-handshake secrets and sends every fragment through authenticated Vesper 1-RTT packets with independent packet number spaces.
 - On Linux, `aspect acceptance test-host-packages --probe warp-live-check` (a step of the Linux acceptance job) runs both Vesper peers over IPv4 and IPv6 loopback. Vesper binds nonblocking UDP sockets, checks source addresses and dispatches packets by destination connection ID. It exchanges protected CRYPTO flights, verifies the server certificate, drops HANDSHAKE_DONE once, echoes HTTP bodies larger than the initial flow-control window, and sends WebTransport datagrams on a second request stream. The executable holds the fixture bytes and assertions, and its exit status is the verdict.

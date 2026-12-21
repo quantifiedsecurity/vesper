@@ -2,7 +2,7 @@
 
 Vesper's visual identity, **The Disjoint Field-Tree Prism**, is a pure polygonal construction on a canonical `256 x 256` coordinate grid with no decorative Bézier curves or external raster assets. Its geometry encodes Vesper's three substructural pillars—modal true linearity (`Mode::Linear`), second-class disjoint place projections (`inout x.{a, b}`), and one-shot lexical effect capabilities (`eff [...]`)—inside a colinear `2 : 1` **V**-cone.
 
-The brand emitter in `crates/vesper-highlight/src/brand.rs` deterministically synthesizes the `256 x 256` mark (`vesper-mark-dusk.svg`, `vesper-mark-dawn.svg`), the `16 x 16` `.ves` favicon (`vesper-favicon-16.svg`), and the `520 x 140` horizontal wordmark lockups (`vesper-wordmark-dusk.svg`, `vesper-wordmark-dawn.svg`) directly from `ChromaPalette` tokens.
+The brand emitter in `packages/vesper-highlight/src/brand.ves` deterministically synthesizes the `256 x 256` mark (`vesper-mark-dusk.svg`, `vesper-mark-dawn.svg`), the `16 x 16` `.ves` favicon (`vesper-favicon-16.svg`), and the `520 x 140` horizontal wordmark lockups (`vesper-wordmark-dusk.svg`, `vesper-wordmark-dawn.svg`) directly from `ChromaPalette` tokens.
 
 ## 1. Calculus-to-Geometry Correspondence
 
@@ -66,7 +66,7 @@ In `vesper-favicon-16.svg` (`emit_favicon_16_svg`), the `16 x 16` micro-cut alig
 
 ## 3. Perceptual OKLCH Palette, Contrast Gates, and Display Variants
 
-**Vesper Chroma** (`crates/vesper-highlight/src/palette.rs`, manuscript Chapter 21) enforces an integer WCAG AAA `7.0 : 1` contrast gate against `bg_card` (`#111625` Dusk, `#FAF8F5` Dawn) for all six primary foreground syntax tokens, and `4.5 : 1` for comments (`lean/ChromaHighlightSafety.lean`).
+**Vesper Chroma** (`packages/vesper-highlight/src/palette.ves`, manuscript Chapter 21) enforces an integer WCAG AAA `7.0 : 1` contrast gate against `bg_card` (`#111625` Dusk, `#FAF8F5` Dawn) for all six primary foreground syntax tokens, and `4.5 : 1` for comments (`lean/ChromaHighlightSafety.lean`).
 
 | Semantic Role | CSS Token | Dusk Hex | Dusk OKLCH `(L, C, h)` | Dawn Syntax Hex (WCAG AAA) | Dawn Syntax OKLCH `(L, C, h)` | Dawn Card Ratio |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -100,5 +100,5 @@ In `vesper-favicon-16.svg` (`emit_favicon_16_svg`), the `16 x 16` micro-cut alig
   - `canonical_prism_outer_vertices_colinear`: Proves integer outer vertices `(30, 34)`, `(50, 74)`, `(113, 200)`, and `(128, 230)` lie on `OnLeftOuterVWall`.
   - `canonical_prism_rational_shoulders_colinear`: Proves the scaled rational Port and Starboard outer shoulders `(178/3, 278/3)` and `(590/3, 278/3)` satisfy exact `2 : 1` V-cone colinearity over `3x`-scaled integer coordinates.
   - `prism_three_blades_pairwise_disjoint` and `canonical_refract_cone_fit`: Prove horizontal disjointness across Port, Center, and Starboard blades for all positive `gap > 0` and verify the `y_refract = 127` cone-fit bound `halfC + gap <= 68`.
-- **Emitter & Tests (`crates/vesper-highlight/src/brand.rs`)**:
-  - `canonical_dusk_mark_matches_checked_in_website_svg` verifies byte-for-byte equality between `emit_prism_mark_svg` and `website/brand/vesper-mark-dusk.svg`.
+- **Emitter (`packages/vesper-highlight/src/brand.ves`) and tests (`tests/executable/highlight`)**:
+  - The brand test verifies byte-for-byte equality between the mark `prism_mark_svg` renders and `website/brand/vesper-mark-dusk.svg`.

@@ -2596,8 +2596,11 @@ fn disjoint_method_arg(
 // (`builder.add(ns, in builder.scratch.as_slice())`) reads a field place the
 // method's declared `inout self.{..}` paths do not cover: a shared view of
 // that field, or the field itself, lent next to the reserved partial receiver.
+// A chain of method calls ending in a copy value
+// (`a.list_word(a.nodes.alloc(x).raw())`) may also write such a field.
 fn disjoint_projected_receiver(
     inout ck: Ck,
+    in uses: NameUses,
     in proj: Projections,
     callee: Ex,
     arg_id: u32,
@@ -2613,14 +2616,52 @@ fn disjoint_projected_receiver(
     let arg = ck.ex(arg_id);
     let mut place = arg_id;
     if arg.kind == E_CALL {
-        let inner = ck.ex(arg.x);
-        if arg.n != 0
-            || inner.kind != E_FIELD
-            || receiver_pass(inout ck, arg_id, arg, inner) != P_IN
-        {
+        let first = ck.ex(arg.x);
+        if first.kind != E_FIELD {
             return false;
         }
-        place = inner.x;
+        // An `inout` receiver of another field (`a.list_word(a.nodes.alloc(x).raw())`)
+        // is written before the reserved receiver activates, and a copy result
+        // holds no view of it.
+        let pass = receiver_pass(inout ck, arg_id, arg, first);
+        let ty = ex_type(in ck, arg_id);
+        let value_result = ty != NONE32
+            && mode_at(in ck, ty, arg.start) == TyMode::Copy
+            && !borrows_view(in ck, arg_id);
+        if pass != P_IN && !(pass == P_INOUT && value_result) {
+            return false;
+        }
+        let binding = place_root(in ck, callee.x);
+        if binding == NONE32 {
+            return false;
+        }
+        // Down the chain of method calls to the place its first receiver
+        // names: no call of it may mention the lent binding in an argument.
+        let mut current = arg;
+        for step in 0..CALL_CHAIN_LIMIT {
+            if current.kind != E_CALL {
+                break;
+            }
+            let method = ck.ex(current.x);
+            if method.kind != E_FIELD {
+                return false;
+            }
+            for k in 0..widen_u64(current.n) {
+                let inner = arg_at(in ck, widen_u64(current.a) +% k);
+                if widen_u64(inner.expr) >= ck.exs.len() {
+                    continue;
+                }
+                let x = ck.ex(inner.expr);
+                if indexed_name_inside(in ck, in uses, binding, x.start, x.end) {
+                    return false;
+                }
+            }
+            place = method.x;
+            current = ck.ex(method.x);
+        }
+        if current.kind == E_CALL {
+            return false;
+        }
     }
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let root = field_chain(in ck, place, inout path);
@@ -2728,7 +2769,13 @@ fn call_conflicts(
                             && !disjoint_field_arg(inout ck, in uses, callee.x, a, arg.expr)
                             && !disjoint_method_arg(inout ck, in uses, callee.x, a, arg.expr)
                             && !disjoint_match_arg(inout ck, in uses, callee.x, a, arg.expr)
-                            && !disjoint_projected_receiver(inout ck, in proj, callee, arg.expr)
+                            && !disjoint_projected_receiver(
+                                inout ck,
+                                in uses,
+                                in proj,
+                                callee,
+                                arg.expr,
+                            )
                             && !(arg_pass(inout ck, ex, i, arg) != P_INOUT
                                 && reads_only(inout ck, in uses, root, arg.expr))
                             && !(place_root(in ck, arg.expr) == NONE32

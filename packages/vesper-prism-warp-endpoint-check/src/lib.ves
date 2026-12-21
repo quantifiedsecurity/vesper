@@ -1,0 +1,1844 @@
+// The HTTP/3 endpoint over in-memory datagrams, for each cipher: a lost first
+// Initial, address validation with and without Retry, a lost Finished and
+// HANDSHAKE_DONE, session resumption through a HelloRetryRequest, BBR, path
+// migration behind the listener, and one POST on each connection.
+use @vesper-test/prism-warp-peer::fixture::config;
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/prism-h3::{
+    ClientCore,
+    H3ConfigAbi,
+    ServerCore,
+    TransportError,
+    client_core_new,
+    server_core_new,
+};
+use @vesper/prism-h3-endpoint::{
+    Endpoint,
+    EndpointConfig,
+    Ticket,
+    endpoint_bbr,
+    endpoint_current,
+    endpoint_destination_sequence,
+    endpoint_dispose,
+    endpoint_issue,
+    endpoint_issue_ticket,
+    endpoint_issue_token,
+    endpoint_migrate,
+    endpoint_open,
+    endpoint_ready,
+    endpoint_reset_matches,
+    endpoint_sync,
+    endpoint_take_ticket,
+    endpoint_take_token,
+    endpoint_ticket_ready,
+    endpoint_update_allowed,
+    endpoint_update_keys,
+    scheduled_attach,
+    scheduled_deadline,
+    scheduled_receive,
+    scheduled_receive_from,
+    scheduled_send,
+    scheduled_send_to,
+    scheduled_timeout,
+};
+use @vesper/prism-h3-endpoint::service::{
+    Service,
+    service_begin,
+    service_client_poll,
+    service_new,
+    service_server_poll,
+};
+use @vesper/prism-h3-warp::{headers_new, warp_request, warp_response};
+use @vesper/prism-h3-warp::events::{EventKind, event_bytes, next_event, warp_events};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::{Cipher, WcErr};
+use @vesper/warp-tls::{
+    BufferError,
+    HandshakeError,
+    QuicTls,
+    ServerSignature,
+    admit_initial,
+    admit_parameters,
+    admit_retry,
+    channel_admitted,
+    channel_bbr,
+    channel_deadline,
+    channel_dispose,
+    channel_group,
+    channel_identity,
+    channel_listen,
+    channel_negotiate,
+    channel_new,
+    channel_receive,
+    channel_resume,
+    channel_send,
+    channel_timeout,
+    channel_use_token,
+    channel_verify,
+    listener_dispatch,
+    listener_new,
+    listener_register,
+    listener_release,
+    params_default,
+    params_encode,
+    preferences_cipher,
+    preferences_new,
+    preferences_protocol,
+    quic_tls_close,
+    quic_tls_negotiate_client,
+    quic_tls_peer_certificate,
+    quic_tls_peer_certificate_count,
+    quic_tls_resume_client,
+    server_chain_add,
+    server_chain_new,
+};
+use @vesper/warp-tls::address::AddressError;
+use @vesper/warp-tls::channel::{
+    Channel,
+    ChannelError,
+    KeyGroup,
+    Progress,
+    channel_begin_retry,
+    channel_finish_retry,
+};
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::listener::{DispatchAction, Listener, ListenerError, ListenerSlot};
+use @vesper/warp-tls::params::{ParamSpan, TransportParameterError};
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::resumption::TicketError;
+use @vesper/warp-tls::retry::{RetryError, RetryKey};
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::wire::WireError;
+use self::fixtures::{server_cert, server_key, test_ca};
+
+const SERVER_ID: Str = "server01";
+const CLIENT_ID: Str = "client01";
+const NEXT_SERVER_ID: Str = "server02";
+const NEXT_CLIENT_ID: Str = "client02";
+const RETRY_ID: Str = "retry";
+const ORIGINAL_ID: Str = "original";
+const HOST_NAME: Str = "warp.test";
+const APPLICATION: Str = "h3";
+const OTHER_PROTOCOL: Str = "other";
+const PATH: Str = "/standalone";
+const ADDRESS_KEY: Str = "cccccccccccccccccccccccccccccccc";
+const CLIENT_IP: Str = "\x7f\x00\x00\x01";
+const CLIENT_PORT: u16 = 5555;
+const NOW_SECS: u64 = 1893456000;
+
+const MTU: u64 = 1200;
+const MS: u64 = 1000000;
+const NEVER_NS: u64 = 18446744073709551615;
+const RETRY_NS: u64 = 500000000;
+const NEW_TOKEN_NS: u64 = 60000000000;
+const RTT_NS: u64 = 10000000;
+const MAX_PACING_LEAD_NS: u64 = 1000000000;
+const RETIRE_NS: u64 = 100000000;
+const MAX_IDLE_MS: u64 = 60000;
+const STREAM_LIMIT: u64 = 16;
+const STREAM_SLOTS: u64 = 64;
+const HISTORY: u64 = 64;
+const WINDOW: u64 = 1024;
+const KEY_ID: u64 = 1;
+
+const ISSUED_MS: u64 = 1000;
+const RESUME_MS: u64 = 1010;
+const LIFETIME_SECS: u64 = 60;
+
+const POLLS: u64 = 512;
+const BODY_BYTES: u64 = 8192;
+const BODY_FILL: u8 = 0x47;
+const BUFFER_BYTES: u64 = 32768;
+const HTTP_OK: u16 = 200;
+
+const PRIMARY_PATH: u64 = 0;
+const NEXT_PATH: u64 = 1;
+const NEXT_ID_SEQUENCE: u64 = 1;
+// Each side sends twice per turn, so an ACK can answer in the same turn.
+const DIRECTIONS: u64 = 2;
+const ROUNDS: u64 = 4;
+// The client takes a repeated Retry without restarting twice.
+const RETRY_DELIVERIES: u64 = 2;
+const LISTENER_SLOTS: u64 = 2;
+const LISTENER_ALIASES: u64 = 3;
+const RESET_PREFIX_BYTES: u64 = 32;
+const RESET_PREFIX_FILL: u8 = 0x41;
+const TOKEN_BYTES: u64 = 16;
+const SERVER_TOKEN_FILL: u8 = 0xa5;
+const CLIENT_TOKEN_FILL: u8 = 0xb6;
+
+pub copy enum ScenarioError {
+    ScenarioFailed,
+}
+
+fn confirm_that(ok: bool) eff [Fail[ScenarioError]] {
+    if !ok {
+        Fail::raise(ScenarioError::ScenarioFailed);
+    }
+}
+
+struct Side {
+    tls: QuicTls,
+    channel: Channel,
+    svc: Service,
+}
+
+struct Pair {
+    client: Side,
+    server: Side,
+    now: u64,
+}
+
+struct Admitted {
+    channel: Channel,
+    remote: ChunkSeq[u8],
+}
+
+fn filled(len: u64, byte: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for _ in 0..len {
+        bytes.push(byte);
+    }
+    bytes
+}
+
+// Each side names its own connection ID; the server also echoes the client's
+// original destination ID.
+fn parameters(server: bool) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
+    let mut source = ChunkSeq::new[u8]();
+    let own = if server { SERVER_ID } else { CLIENT_ID };
+    source.extend(in own.as_bytes());
+    let mut params = params_default();
+    params.initial_source_connection_id = ParamSpan { present: true, start: 0, len: source.len() };
+    if server {
+        params.original_destination_connection_id = ParamSpan {
+            present: true,
+            start: source.len(),
+            len: ORIGINAL_ID.as_bytes().len(),
+        };
+        source.extend(in ORIGINAL_ID.as_bytes());
+    }
+    params.max_idle_timeout_ms = MAX_IDLE_MS;
+    params.initial_max_streams_bidi = STREAM_LIMIT;
+    params.initial_max_streams_uni = STREAM_LIMIT;
+    params.initial_max_stream_data_bidi_local = WINDOW;
+    params.initial_max_stream_data_bidi_remote = WINDOW;
+    params.initial_max_stream_data_uni = WINDOW;
+    params.initial_max_data = WINDOW *% STREAM_LIMIT;
+    params.max_datagram_frame_size = MTU;
+    params_encode(params, in source.as_slice(), server)
+}
+
+fn endpoint_config() -> EndpointConfig {
+    EndpointConfig {
+        slots: STREAM_SLOTS,
+        history: HISTORY,
+        mtu: MTU,
+        initial_rtt_ns: RTT_NS,
+        retire_window_ns: RETIRE_NS,
+        key_id: KEY_ID,
+    }
+}
+
+// The peer fixture with room for the request body and its echo.
+fn h3_config() -> H3ConfigAbi {
+    let mut cfg = config();
+    cfg.max_body_bytes = BODY_BYTES;
+    cfg.max_stream_buffer = BUFFER_BYTES;
+    cfg.max_connection_buffer = BUFFER_BYTES;
+    cfg
+}
+
+// Carry `from`'s datagrams to `to` until `to` reaches `goal` or `from` has
+// nothing left. Every datagram is delivered twice.
+fn flight(
+    inout from.{
+        credit,
+        failure.code,
+        failure.expires_ns,
+        failure.frame_type,
+        failure.pending,
+        failure.phase,
+        failure.repeat_ns,
+        handshake.numbers,
+        initial.numbers,
+        installed,
+        path,
+        peer,
+        progress,
+        secrets,
+        sent_ns,
+        source,
+        token,
+        validated
+    }: Channel,
+    in tx: QuicTls,
+    inout to: Channel,
+    inout rx: QuicTls,
+    goal: Progress,
+    now: u64,
+)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[ScenarioError]
+    ] {
+    let mut packet = zeros(MTU);
+    let mut copy = zeros(MTU);
+    for _ in 0..HISTORY {
+        let len = channel_send(inout from, in tx, now, inout packet.as_slice_mut());
+        if len == 0 {
+            return;
+        }
+        for i in 0..len {
+            copy.try_set(i, packet.try_get(i).unwrap_or(0));
+        }
+        confirm_that(
+            channel_receive(inout to, inout rx, inout packet.as_slice_mut()[0..len], now) == len
+        );
+        // A HelloRetryRequest holds the channel until the client answers it.
+        if to.progress == Progress::RetryRequested {
+            return;
+        }
+        let progress = to.progress;
+        confirm_that(
+            channel_receive(inout to, inout rx, inout copy.as_slice_mut()[0..len], now) == len
+        );
+        confirm_that(to.progress == progress);
+        if to.progress == goal {
+            return;
+        }
+    }
+    confirm_that(false);
+}
+
+// The server's flight after a HelloRetryRequest: the client installs its
+// second key share, then takes the rest of the flight.
+fn retried_flight(
+    inout from.{
+        credit,
+        failure.code,
+        failure.expires_ns,
+        failure.frame_type,
+        failure.pending,
+        failure.phase,
+        failure.repeat_ns,
+        handshake.numbers,
+        initial.numbers,
+        installed,
+        path,
+        peer,
+        progress,
+        secrets,
+        sent_ns,
+        source,
+        token,
+        validated
+    }: Channel,
+    in tx: QuicTls,
+    inout to: Channel,
+    inout rx: QuicTls,
+    sink pending: RetryKey,
+    now: u64,
+)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[ScenarioError]
+    ] {
+    let mut packet = zeros(MTU);
+    let mut len: u64 = 0;
+    let mut at: u64 = 0;
+    for _ in 0..HISTORY {
+        len = channel_send(inout from, in tx, now, inout packet.as_slice_mut());
+        at = 0;
+        while at < len && to.progress != Progress::RetryReady {
+            at = at
+                +% channel_receive(inout to, inout rx, inout packet.as_slice_mut()[at..len], now);
+        }
+        if len == 0 || to.progress == Progress::RetryReady {
+            break;
+        }
+    }
+    channel_finish_retry(inout to, inout rx, sink pending, now);
+    while at < len {
+        at = at +% channel_receive(inout to, inout rx, inout packet.as_slice_mut()[at..len], now);
+    }
+    flight(inout from, in tx, inout to, inout rx, Progress::ChannelDone, now);
+}
+
+// Lose everything the client has, and return when its probe timer fires.
+fn drop_flight(inout from: Channel, in tls: QuicTls, now: u64) -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[ChannelError],
+        Fail[ScenarioError]
+    ] {
+    let mut packet = zeros(MTU);
+    let mut dropped: u64 = 0;
+    for _ in 0..HISTORY {
+        if channel_send(inout from, in tls, now, inout packet.as_slice_mut()) == 0 {
+            break;
+        }
+        dropped = dropped +% 1;
+    }
+    confirm_that(dropped > 0);
+    let retry = channel_deadline(in from);
+    confirm_that(retry > now && retry != NEVER_NS);
+    confirm_that(channel_timeout(inout from, retry).packets > 0);
+    retry
+}
+
+// The address a first Initial validates, or false when it is refused.
+fn validates(in datagram: Slice[u8], port: u16, now: u64) -> Option[bool] eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[HdrErr] in {
+            handle Fail[AddressError] in {
+                let grant = admit_initial(
+                    in ADDRESS_KEY.as_bytes(),
+                    in CLIENT_IP.as_bytes(),
+                    port,
+                    in datagram,
+                    now,
+                    RETRY_NS,
+                    NEW_TOKEN_NS,
+                );
+                Option::Some(grant.validated)
+            } with {
+                return value => value,
+                raise(_, _) => Option::None[bool](),
+            }
+        } with {
+            return value => value,
+            raise(_, _) => Option::None[bool](),
+        }
+    } with {
+        return value => value,
+        raise(_, _) => Option::None[bool](),
+    }
+}
+
+fn first_initial(
+    inout left.{
+        credit,
+        failure.code,
+        failure.expires_ns,
+        failure.frame_type,
+        failure.pending,
+        failure.phase,
+        failure.repeat_ns,
+        handshake.numbers,
+        initial.numbers,
+        installed,
+        path,
+        peer,
+        progress,
+        secrets,
+        sent_ns,
+        source,
+        token,
+        validated
+    }: Channel,
+    in client: QuicTls,
+    now: u64,
+) -> ChunkSeq[u8]
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[ChannelError],
+        Fail[ScenarioError]
+    ] {
+    let mut packet = zeros(MTU);
+    confirm_that(channel_send(inout left, in client, now, inout packet.as_slice_mut()) == MTU);
+    packet
+}
+
+// The server's side of the first datagram: a Retry unless the client holds a
+// NEW_TOKEN, then a connection that requires its group after resumption.
+fn admit(
+    inout left: Channel,
+    inout client: QuicTls,
+    inout server: QuicTls,
+    now: u64,
+    cached: bool,
+    bbr: bool,
+) -> Admitted
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[AddressError],
+        Fail[TransportParameterError],
+        Fail[ScenarioError]
+    ] {
+    let wrong = CLIENT_PORT ^ 1;
+    let mut first = first_initial(inout left, in client, now);
+    confirm_that(validates(in first[0..MTU -% 1], CLIENT_PORT, now) == Option::None[bool]());
+    confirm_that(validates(in first.as_slice(), CLIENT_PORT, now) == Option::Some(cached));
+    if cached {
+        confirm_that(validates(in first.as_slice(), wrong, now) == Option::Some(false));
+        confirm_that(
+            validates(in first.as_slice(), CLIENT_PORT, now +% NEW_TOKEN_NS +% 1)
+                == Option::Some(false)
+        );
+    } else {
+        let grant = admit_initial(
+            in ADDRESS_KEY.as_bytes(),
+            in CLIENT_IP.as_bytes(),
+            CLIENT_PORT,
+            in first.as_slice(),
+            now,
+            RETRY_NS,
+            NEW_TOKEN_NS,
+        );
+        let mut reply = zeros(MTU);
+        let n = admit_retry(
+            in grant,
+            in ADDRESS_KEY.as_bytes(),
+            in CLIENT_IP.as_bytes(),
+            CLIENT_PORT,
+            in RETRY_ID.as_bytes(),
+            now,
+            inout reply.as_slice_mut(),
+        );
+        for _ in 0..RETRY_DELIVERIES {
+            confirm_that(
+                channel_receive(inout left, inout client, inout reply.as_slice_mut()[0..n], now)
+                    == n
+            );
+        }
+        first = first_initial(inout left, in client, now);
+        confirm_that(validates(in first.as_slice(), wrong, now) == Option::None[bool]());
+        confirm_that(
+            validates(in first.as_slice(), CLIENT_PORT, now +% RETRY_NS +% 1)
+                == Option::None[bool]()
+        );
+    }
+    let admission = admit_initial(
+        in ADDRESS_KEY.as_bytes(),
+        in CLIENT_IP.as_bytes(),
+        CLIENT_PORT,
+        in first.as_slice(),
+        now,
+        RETRY_NS,
+        NEW_TOKEN_NS,
+    );
+    confirm_that(admission.validated);
+    confirm_that(admission.retried == !cached);
+    confirm_that(cached || admission.destination.as_slice().eq(in RETRY_ID.as_bytes()));
+    confirm_that(admission.original.as_slice().eq(in ORIGINAL_ID.as_bytes()));
+    let mut right = channel_admitted(
+        in server,
+        in admission,
+        in SERVER_ID.as_bytes(),
+        MTU,
+        RTT_NS,
+        HISTORY,
+    );
+    confirm_that(right.validated);
+    if bbr {
+        channel_bbr(inout right, MAX_PACING_LEAD_NS, now);
+    }
+    if cached {
+        channel_group(inout right, KeyGroup::Secp256r1);
+    }
+    let mut duplicate = ChunkSeq::new[u8]();
+    duplicate.extend(in first.as_slice());
+    let _ = channel_receive(inout right, inout server, inout first.as_slice_mut(), now);
+    let credit = right.credit;
+    let _ = channel_receive(inout right, inout server, inout duplicate.as_slice_mut(), now);
+    confirm_that(right.credit == credit);
+    flight(inout left, in client, inout right, inout server, Progress::ChannelDone, now);
+    let template = parameters(true);
+    let remote = admit_parameters(in admission, in SERVER_ID.as_bytes(), in template.as_slice());
+    Admitted { channel: right, remote }
+}
+
+// Send from one side and, unless it has nothing, deliver to the other.
+fn deliver(
+    inout from.{channel, svc.endpoint, tls}: Side,
+    inout to.{
+        channel,
+        svc.endpoint.confirmed,
+        svc.endpoint.io,
+        svc.endpoint.keys,
+        svc.endpoint.now_ns,
+        svc.endpoint.reason,
+        svc.endpoint.route,
+        svc.endpoint.streams,
+        svc.endpoint.unconfirmed_writes,
+        tls
+    }: Side,
+    now: u64,
+) -> bool
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError]
+    ] {
+    let mut packet = zeros(MTU);
+    let n = scheduled_send(
+        inout from.channel,
+        inout from.svc.endpoint,
+        in from.tls,
+        now,
+        inout packet.as_slice_mut(),
+    );
+    if n == 0 {
+        return false;
+    }
+    scheduled_receive(
+        inout to.channel,
+        inout to.svc.endpoint,
+        inout to.tls,
+        inout packet.as_slice_mut()[0..n],
+        now,
+    );
+    true
+}
+
+fn expire(inout side.{channel, svc.endpoint}: Side, now: u64)
+    eff [Ffi[Crypto], Fail[RecoveryError]] {
+    if scheduled_deadline(in side.channel, in side.svc.endpoint) <= now {
+        let _ = scheduled_timeout(inout side.channel, inout side.svc.endpoint, now);
+    }
+}
+
+fn step(
+    inout pair.{
+        client.channel,
+        client.svc.endpoint,
+        client.tls,
+        now,
+        server.channel,
+        server.svc.endpoint,
+        server.tls
+    }: Pair
+)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[ScenarioError]
+    ] {
+    pair.now = pair.now +% MS;
+    expire(inout pair.client, pair.now);
+    expire(inout pair.server, pair.now);
+    let mut drained = false;
+    for _ in 0..HISTORY {
+        if !deliver(inout pair.client, inout pair.server, pair.now) {
+            drained = true;
+            break;
+        }
+    }
+    confirm_that(drained);
+    drained = false;
+    for _ in 0..HISTORY {
+        if !deliver(inout pair.server, inout pair.client, pair.now) {
+            drained = true;
+            break;
+        }
+    }
+    confirm_that(drained);
+}
+
+fn open_refused(inout e: Endpoint) -> bool {
+    handle Fail[TransportError] in {
+        let _ = endpoint_open(inout e, false);
+        false
+    } with {
+        return value => value,
+        raise(err, _) => match err {
+            TransportError::NotReady => true,
+            _ => false,
+        },
+    }
+}
+
+fn update_refused(inout e: Endpoint) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            endpoint_update_keys(inout e);
+            false
+        } with {
+            return value => value,
+            raise(_, _) => true,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+fn token_refused(inout c: Channel, in token: Slice[u8]) -> bool {
+    handle Fail[ChannelError] in {
+        channel_use_token(inout c, in token);
+        false
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+// Connect a client holding `client` to a new listener. With a server ticket
+// the second flight resumes; a resumed pair then migrates to a new path.
+fn handshake(
+    cipher: Cipher,
+    sink client: QuicTls,
+    sink ticket: Option[Ticket],
+    in token: Slice[u8],
+    start: u64,
+) -> Pair
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[AddressError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[RetryError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[ListenerError],
+        Fail[ScenarioError]
+    ] {
+    let fallback = if cipher == Cipher::Aes128Gcm {
+        Cipher::ChaCha20Poly1305
+    } else {
+        Cipher::Aes128Gcm
+    };
+    let mut prefs = preferences_new();
+    confirm_that(preferences_cipher(inout prefs, cipher));
+    confirm_that(preferences_cipher(inout prefs, fallback));
+    confirm_that(preferences_protocol(inout prefs, in APPLICATION.as_bytes()));
+    let local = parameters(false);
+    let certificate = server_cert();
+    let key = server_key();
+    let root = test_ca();
+    let mut chain = server_chain_new();
+    confirm_that(server_chain_add(inout chain, in certificate.as_slice()));
+    let mut server = channel_listen(fallback);
+    let mut left = channel_new(
+        in client,
+        in ORIGINAL_ID.as_bytes(),
+        in CLIENT_ID.as_bytes(),
+        MTU,
+        RTT_NS,
+        HISTORY,
+    );
+    // Exercise both congestion controllers across the cipher matrix.
+    let bbr = cipher == Cipher::Aes256Gcm;
+    if bbr {
+        channel_bbr(inout left, MAX_PACING_LEAD_NS, start);
+    }
+    let cached = !token.is_empty();
+    if cached {
+        channel_use_token(inout left, in token);
+    }
+    let retry = drop_flight(inout left, in client, start);
+    confirm_that(token_refused(inout left, in token));
+    let Admitted { channel: admitted, remote } = admit(
+        inout left,
+        inout client,
+        inout server,
+        retry,
+        cached,
+        bbr,
+    );
+    let mut right = admitted;
+    let mut now = retry +% MS;
+    let resumed = match ticket {
+        Option::Some(value) => {
+            let mut offered = value;
+            confirm_that(
+                !channel_resume(
+                    inout right,
+                    inout server,
+                    inout offered,
+                    in prefs,
+                    in remote.as_slice(),
+                    RESUME_MS,
+                )
+            );
+            channel_negotiate(
+                inout right,
+                inout server,
+                in prefs,
+                in remote.as_slice(),
+                in chain,
+                ServerSignature::EcdsaP256,
+                in key.as_slice(),
+            );
+            confirm_that(right.retry_offset > 0 && !right.installed);
+            flight(
+                inout right,
+                in server,
+                inout left,
+                inout client,
+                Progress::RetryRequested,
+                now,
+            );
+            let pending = channel_begin_retry(inout left, inout client, now);
+            flight(inout right, in server, inout left, inout client, Progress::ChannelDone, now);
+            now = now +% MS;
+            flight(inout left, in client, inout right, inout server, Progress::ChannelDone, now);
+            now = now +% MS;
+            confirm_that(right.progress == Progress::AcceptClient);
+            let proposed = channel_identity(in right);
+            confirm_that(proposed.as_slice().eq(in offered.identity.as_slice()));
+            confirm_that(channel_resume(
+                inout right,
+                inout server,
+                inout offered,
+                in prefs,
+                in remote.as_slice(),
+                RESUME_MS,
+            ));
+            retried_flight(inout right, in server, inout left, inout client, sink pending, now);
+            true
+        },
+        Option::None => {
+            confirm_that(right.progress == Progress::AcceptClient);
+            let proposed = channel_identity(in right);
+            confirm_that(proposed.is_empty());
+            channel_negotiate(
+                inout right,
+                inout server,
+                in prefs,
+                in remote.as_slice(),
+                in chain,
+                ServerSignature::EcdsaP256,
+                in key.as_slice(),
+            );
+            flight(inout right, in server, inout left, inout client, Progress::ChannelDone, now);
+            false
+        },
+    };
+    confirm_that(server.cipher == cipher);
+    confirm_that(left.progress == Progress::VerifyServer);
+    channel_verify(inout left, inout client, in root.as_slice(), NOW_SECS);
+    confirm_that(left.progress == Progress::AttachApplication);
+    confirm_that(client.cipher == cipher);
+    confirm_that(client.alpn.as_slice().eq(in APPLICATION.as_bytes()));
+    confirm_that(left.peer.as_slice().eq(in SERVER_ID.as_bytes()));
+    confirm_that(right.peer.as_slice().eq(in CLIENT_ID.as_bytes()));
+    let mut client_endpoint = scheduled_attach(
+        inout left,
+        inout client,
+        in local.as_slice(),
+        endpoint_config(),
+        now,
+    );
+    confirm_that(open_refused(inout client_endpoint));
+    confirm_that(!endpoint_update_allowed(in client_endpoint));
+    confirm_that(update_refused(inout client_endpoint));
+    // Lose every packet carrying the client's Finished. The application
+    // already owns the channel and its loss timer.
+    let mut packet = zeros(MTU);
+    let mut dropped: u64 = 0;
+    for _ in 0..HISTORY {
+        if scheduled_send(
+            inout left,
+            inout client_endpoint,
+            in client,
+            now +% MS,
+            inout packet.as_slice_mut(),
+        )
+            == 0
+        {
+            break;
+        }
+        dropped = dropped +% 1;
+    }
+    confirm_that(dropped > 0);
+    let lost = scheduled_deadline(in left, in client_endpoint);
+    confirm_that(lost > now && lost != NEVER_NS);
+    now = lost;
+    confirm_that(scheduled_timeout(inout left, inout client_endpoint, now).packets > 0);
+    for _ in 0..HISTORY {
+        let n = scheduled_send(
+            inout left,
+            inout client_endpoint,
+            in client,
+            now,
+            inout packet.as_slice_mut(),
+        );
+        if n == 0 {
+            break;
+        }
+        let _ = channel_receive(inout right, inout server, inout packet.as_slice_mut()[0..n], now);
+        if right.progress == Progress::ChannelDone {
+            break;
+        }
+    }
+    confirm_that(right.progress == Progress::ChannelDone);
+    let mut server_endpoint = scheduled_attach(
+        inout right,
+        inout server,
+        in remote.as_slice(),
+        endpoint_config(),
+        now,
+    );
+    confirm_that(endpoint_ready(in server_endpoint));
+    // The first HANDSHAKE_DONE never arrives. Probe it on the same connection.
+    confirm_that(
+        scheduled_send(
+            inout right,
+            inout server_endpoint,
+            in server,
+            now +% MS,
+            inout packet.as_slice_mut(),
+        )
+            > 0
+    );
+    now = scheduled_deadline(in right, in server_endpoint);
+    confirm_that(scheduled_timeout(inout right, inout server_endpoint, now).packets > 0);
+    for _ in 0..HISTORY {
+        let n = scheduled_send(
+            inout right,
+            inout server_endpoint,
+            in server,
+            now,
+            inout packet.as_slice_mut(),
+        );
+        if n == 0 {
+            break;
+        }
+        scheduled_receive(
+            inout left,
+            inout client_endpoint,
+            inout client,
+            inout packet.as_slice_mut()[0..n],
+            now,
+        );
+    }
+    confirm_that(endpoint_ready(in client_endpoint));
+    check_congestion(in client_endpoint, bbr, now);
+    check_congestion(in server_endpoint, bbr, now);
+    confirm_that(quic_tls_peer_certificate_count(in client) == 1);
+    let presented = quic_tls_peer_certificate(in client, 0);
+    confirm_that(presented.as_slice().eq(in certificate.as_slice()));
+    confirm_that(quic_tls_peer_certificate_count(in server) == 0);
+    let absent = quic_tls_peer_certificate(in server, 0);
+    confirm_that(absent.is_empty());
+    confirm_that(client.session.resumed == resumed);
+    confirm_that(server.session.resumed == resumed);
+    let mut pair = Pair {
+        client: Side {
+            tls: client,
+            channel: left,
+            svc: service_new(sink client_endpoint, h3_config()),
+        },
+        server: Side {
+            tls: server,
+            channel: right,
+            svc: service_new(sink server_endpoint, h3_config()),
+        },
+        now,
+    };
+    if resumed {
+        rebind(inout pair);
+    }
+    pair
+}
+
+fn check_congestion(in e: Endpoint, bbr: bool, now: u64) eff [Fail[ScenarioError]] {
+    match endpoint_bbr(in e, now) {
+        Option::Some(stats) => confirm_that(bbr && stats.delivered > 0),
+        Option::None => confirm_that(!bbr),
+    }
+}
+
+// One routed datagram from the client to the listener's connection, or back.
+fn route_datagram(
+    inout from.{channel, svc.endpoint, tls}: Side,
+    inout to.{
+        channel,
+        svc.endpoint.confirmed,
+        svc.endpoint.io,
+        svc.endpoint.keys,
+        svc.endpoint.now_ns,
+        svc.endpoint.reason,
+        svc.endpoint.route,
+        svc.endpoint.streams,
+        svc.endpoint.unconfirmed_writes,
+        tls
+    }: Side,
+    in listener: Listener,
+    owner: ListenerSlot,
+    to_server: bool,
+    now: u64,
+) -> Option[u64]
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[ScenarioError]
+    ] {
+    let mut packet = zeros(MTU);
+    let sent = scheduled_send_to(
+        inout from.channel,
+        inout from.svc.endpoint,
+        in from.tls,
+        now,
+        inout packet.as_slice_mut(),
+    );
+    if sent.len == 0 {
+        return Option::None;
+    }
+    confirm_that(sent.path == PRIMARY_PATH || sent.path == NEXT_PATH);
+    if to_server {
+        let delivery = listener_dispatch(in listener, in packet[0..sent.len]);
+        confirm_that(delivery.action == DispatchAction::DeliverPacket);
+        confirm_that(delivery.owner.index == owner.index && delivery.owner.epoch == owner.epoch);
+    }
+    scheduled_receive_from(
+        inout to.channel,
+        inout to.svc.endpoint,
+        inout to.tls,
+        inout packet.as_slice_mut()[0..sent.len],
+        sent.path,
+        true,
+        now,
+    );
+    Option::Some(sent.path)
+}
+
+fn sync_refused(in e: Endpoint, inout listener: Listener, owner: ListenerSlot) -> bool {
+    handle Fail[ListenerError] in {
+        handle Fail[RouteError] in {
+            endpoint_sync(in e, inout listener, owner);
+            false
+        } with {
+            return value => value,
+            raise(_, _) => true,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+fn register_refused(inout listener: Listener) -> bool {
+    handle Fail[ListenerError] in {
+        let _ = listener_register(inout listener, in SERVER_ID.as_bytes(), in "".as_bytes());
+        false
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+fn migration_refused(inout e: Endpoint, now: u64) -> bool {
+    handle Fail[RouteError] in {
+        endpoint_migrate(inout e, NEXT_PATH, now);
+        false
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+fn rebind(
+    inout pair.{
+        client.channel,
+        client.svc.endpoint,
+        client.tls,
+        now,
+        server.channel,
+        server.svc.endpoint,
+        server.tls
+    }: Pair
+)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[ListenerError],
+        Fail[ScenarioError]
+    ] {
+    confirm_that(migration_refused(inout pair.client.svc.endpoint, pair.now));
+    let server_token = filled(TOKEN_BYTES, SERVER_TOKEN_FILL);
+    let client_token = filled(TOKEN_BYTES, CLIENT_TOKEN_FILL);
+    confirm_that(
+        endpoint_issue(
+            inout pair.server.svc.endpoint,
+            in NEXT_SERVER_ID.as_bytes(),
+            in server_token.as_slice(),
+        )
+            == NEXT_ID_SEQUENCE
+    );
+    confirm_that(
+        endpoint_issue(
+            inout pair.client.svc.endpoint,
+            in NEXT_CLIENT_ID.as_bytes(),
+            in client_token.as_slice(),
+        )
+            == NEXT_ID_SEQUENCE
+    );
+    let mut listener = listener_new(LISTENER_SLOTS, LISTENER_ALIASES, SERVER_ID.as_bytes().len());
+    let owner = listener_register(
+        inout listener,
+        in SERVER_ID.as_bytes(),
+        in ORIGINAL_ID.as_bytes(),
+    );
+    endpoint_sync(in pair.server.svc.endpoint, inout listener, owner);
+    confirm_that(register_refused(inout listener));
+    step(inout pair);
+    confirm_that(migration_refused(inout pair.server.svc.endpoint, pair.now));
+    confirm_that(endpoint_destination_sequence(in pair.client.svc.endpoint) == 0);
+    confirm_that(endpoint_destination_sequence(in pair.server.svc.endpoint) == 0);
+    let mut reset = filled(RESET_PREFIX_BYTES, RESET_PREFIX_FILL);
+    reset.extend(in server_token.as_slice());
+    confirm_that(endpoint_reset_matches(in pair.client.svc.endpoint, in reset.as_slice()));
+    confirm_that(!endpoint_reset_matches(in pair.server.svc.endpoint, in reset.as_slice()));
+    endpoint_migrate(inout pair.client.svc.endpoint, NEXT_PATH, pair.now);
+
+    let mut packet = zeros(MTU);
+    let probe = scheduled_send_to(
+        inout pair.client.channel,
+        inout pair.client.svc.endpoint,
+        in pair.client.tls,
+        pair.now,
+        inout packet.as_slice_mut(),
+    );
+    confirm_that(probe.path == NEXT_PATH && probe.len == MTU);
+    confirm_that(endpoint_current(in pair.client.svc.endpoint) == PRIMARY_PATH);
+    let mut retried = false;
+    for _ in 0..HISTORY {
+        let client_due = scheduled_deadline(in pair.client.channel, in pair.client.svc.endpoint);
+        let server_due = scheduled_deadline(in pair.server.channel, in pair.server.svc.endpoint);
+        pair.now = if client_due < server_due {
+            client_due
+        } else {
+            server_due
+        };
+        confirm_that(pair.now != NEVER_NS);
+        expire(inout pair.client, pair.now);
+        expire(inout pair.server, pair.now);
+        for round in 0..ROUNDS {
+            let to_server = round % DIRECTIONS == 0;
+            for _ in 0..HISTORY {
+                let path = if to_server {
+                    route_datagram(
+                        inout pair.client,
+                        inout pair.server,
+                        in listener,
+                        owner,
+                        true,
+                        pair.now,
+                    )
+                } else {
+                    route_datagram(
+                        inout pair.server,
+                        inout pair.client,
+                        in listener,
+                        owner,
+                        false,
+                        pair.now,
+                    )
+                };
+                let sent = match path {
+                    Option::Some(p) => p,
+                    Option::None => break,
+                };
+                if to_server {
+                    retried = retried || sent == NEXT_PATH;
+                    endpoint_sync(in pair.server.svc.endpoint, inout listener, owner);
+                }
+            }
+        }
+        if endpoint_current(in pair.client.svc.endpoint) == NEXT_PATH
+            && endpoint_current(in pair.server.svc.endpoint) == NEXT_PATH
+        {
+            break;
+        }
+    }
+    confirm_that(retried);
+    confirm_that(endpoint_current(in pair.client.svc.endpoint) == NEXT_PATH);
+    confirm_that(endpoint_current(in pair.server.svc.endpoint) == NEXT_PATH);
+    confirm_that(endpoint_destination_sequence(in pair.client.svc.endpoint) == NEXT_ID_SEQUENCE);
+    confirm_that(endpoint_destination_sequence(in pair.server.svc.endpoint) == NEXT_ID_SEQUENCE);
+    step(inout pair);
+    endpoint_sync(in pair.server.svc.endpoint, inout listener, owner);
+    let fresh = listener_register(inout listener, in SERVER_ID.as_bytes(), in "".as_bytes());
+    confirm_that(fresh.index != owner.index || fresh.epoch != owner.epoch);
+    confirm_that(listener_release(inout listener, owner));
+    confirm_that(sync_refused(in pair.server.svc.endpoint, inout listener, owner));
+}
+
+fn resume_refused(inout ticket: Ticket, in local: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WireError] in {
+            handle Fail[TransportParameterError] in {
+                handle Fail[TicketError] in {
+                    handle Fail[HandshakeError] in {
+                        let mut hello = ChunkSeq::new[u8]();
+                        let mut tls = quic_tls_resume_client(
+                            inout ticket,
+                            in HOST_NAME.as_bytes(),
+                            in APPLICATION.as_bytes(),
+                            in local,
+                            RESUME_MS,
+                            false,
+                            inout hello,
+                        );
+                        quic_tls_close(inout tls);
+                        false
+                    } with {
+                        return value => value,
+                        raise(_, _) => true,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => true,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => true,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => true,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+fn fresh(cipher: Cipher) -> Pair
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[AddressError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[RetryError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[ListenerError],
+        Fail[ScenarioError]
+    ] {
+    let fallback = if cipher == Cipher::Aes128Gcm {
+        Cipher::ChaCha20Poly1305
+    } else {
+        Cipher::Aes128Gcm
+    };
+    // The client prefers the other cipher and protocol; the server picks.
+    let mut offer = preferences_new();
+    confirm_that(preferences_cipher(inout offer, fallback));
+    confirm_that(preferences_cipher(inout offer, cipher));
+    confirm_that(preferences_protocol(inout offer, in OTHER_PROTOCOL.as_bytes()));
+    confirm_that(preferences_protocol(inout offer, in APPLICATION.as_bytes()));
+    let local = parameters(false);
+    let mut hello = ChunkSeq::new[u8]();
+    let client = quic_tls_negotiate_client(
+        in offer,
+        in HOST_NAME.as_bytes(),
+        in local.as_slice(),
+        inout hello,
+    );
+    handshake(cipher, sink client, Option::None, in "".as_bytes(), MS)
+}
+
+// Take a ticket and a NEW_TOKEN from the first connection and resume with
+// them.
+fn reconnect(
+    cipher: Cipher,
+    inout pair.{
+        client.channel,
+        client.svc.endpoint,
+        client.tls,
+        now,
+        server.channel,
+        server.svc.endpoint,
+        server.tls
+    }: Pair,
+) -> Pair
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[AddressError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[RetryError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[ListenerError],
+        Fail[ScenarioError]
+    ] {
+    step(inout pair);
+    let issued = endpoint_issue_ticket(
+        inout pair.server.svc.endpoint,
+        in pair.server.tls,
+        ISSUED_MS,
+        LIFETIME_SECS,
+    );
+    confirm_that(!endpoint_ticket_ready(in pair.client.svc.endpoint));
+    for _ in 0..HISTORY {
+        step(inout pair);
+        if endpoint_ticket_ready(in pair.client.svc.endpoint) {
+            break;
+        }
+    }
+    confirm_that(endpoint_ticket_ready(in pair.client.svc.endpoint));
+    let mut taken = endpoint_take_ticket(
+        inout pair.client.svc.endpoint,
+        in pair.client.tls,
+        ISSUED_MS,
+    );
+    confirm_that(taken.identity.as_slice().eq(in issued.identity.as_slice()));
+    confirm_that(!endpoint_ticket_ready(in pair.client.svc.endpoint));
+    step(inout pair);
+    confirm_that(endpoint_issue_token(
+        inout pair.server.svc.endpoint,
+        in ADDRESS_KEY.as_bytes(),
+        in CLIENT_IP.as_bytes(),
+        CLIENT_PORT,
+        pair.now,
+    ));
+    confirm_that(
+        !endpoint_issue_token(
+            inout pair.server.svc.endpoint,
+            in ADDRESS_KEY.as_bytes(),
+            in CLIENT_IP.as_bytes(),
+            CLIENT_PORT,
+            pair.now,
+        )
+    );
+    // The reliable queue must recover a lost NEW_TOKEN packet.
+    let mut packet = zeros(MTU);
+    let mut lost: u64 = 0;
+    for _ in 0..HISTORY {
+        if scheduled_send(
+            inout pair.server.channel,
+            inout pair.server.svc.endpoint,
+            in pair.server.tls,
+            pair.now,
+            inout packet.as_slice_mut(),
+        )
+            == 0
+        {
+            break;
+        }
+        lost = lost +% 1;
+    }
+    confirm_that(lost > 0);
+    let mut token = ChunkSeq::new[u8]();
+    for _ in 0..HISTORY {
+        let server_due = scheduled_deadline(in pair.server.channel, in pair.server.svc.endpoint);
+        let client_due = scheduled_deadline(in pair.client.channel, in pair.client.svc.endpoint);
+        let due = if server_due < client_due {
+            server_due
+        } else {
+            client_due
+        };
+        confirm_that(due != NEVER_NS);
+        if pair.now < due {
+            pair.now = due;
+        }
+        step(inout pair);
+        token = endpoint_take_token(inout pair.client.svc.endpoint);
+        if !token.is_empty() {
+            break;
+        }
+    }
+    confirm_that(!token.is_empty());
+    let again = endpoint_take_token(inout pair.client.svc.endpoint);
+    confirm_that(again.is_empty());
+    let local = parameters(false);
+    let mut hello = ChunkSeq::new[u8]();
+    let client = quic_tls_resume_client(
+        inout taken,
+        in HOST_NAME.as_bytes(),
+        in APPLICATION.as_bytes(),
+        in local.as_slice(),
+        RESUME_MS,
+        false,
+        inout hello,
+    );
+    confirm_that(resume_refused(inout taken, in local.as_slice()));
+    handshake(cipher, sink client, Option::Some(issued), in token.as_slice(), pair.now +% MS)
+}
+
+// POST the body to the echo handler and read it back.
+fn exchange(
+    inout pair.{
+        client.channel,
+        client.svc.active,
+        client.svc.driver,
+        client.svc.endpoint,
+        client.tls,
+        now,
+        server.channel,
+        server.svc,
+        server.tls
+    }: Pair
+)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[ScenarioError]
+    ] {
+    let mut client_core = client_core_new(h3_config());
+    let mut server_core = server_core_new(h3_config());
+    let body = filled(BODY_BYTES, BODY_FILL);
+    let mut sent: Option[u64] = Option::None;
+    let mut answered = false;
+    for _ in 0..POLLS {
+        if service_begin(inout pair.client.svc, pair.now) {
+            if sent == Option::None[u64]() {
+                sent = send_request(inout pair.client.svc, inout client_core, in body.as_slice());
+            }
+            confirm_that(service_client_poll(inout pair.client.svc, inout client_core));
+        }
+        if service_begin(inout pair.server.svc, pair.now) {
+            confirm_that(service_server_poll(inout pair.server.svc, inout server_core));
+        }
+        answer(inout pair.server.svc, inout server_core, in body.as_slice(), pair.now);
+        if answered_by(inout client_core, sent, in body.as_slice()) {
+            answered = true;
+            break;
+        }
+        step(inout pair);
+    }
+    confirm_that(answered);
+}
+
+fn send_request(
+    inout svc.{driver}: Service,
+    inout core: ClientCore,
+    in body: Slice[u8],
+) -> Option[u64] {
+    match warp_request(
+        inout svc.driver,
+        inout core,
+        in "POST".as_bytes(),
+        in "https".as_bytes(),
+        in HOST_NAME.as_bytes(),
+        in PATH.as_bytes(),
+        in "".as_bytes(),
+        in headers_new(),
+        in body,
+        false,
+    ) {
+        Result::Ok(id) => Option::Some(id),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Echo every complete request, inside a turn of its own.
+fn answer(inout svc: Service, inout core: ServerCore, in body: Slice[u8], now: u64)
+    eff [Fail[FrameErr], Fail[ScenarioError]] {
+    let mut events = warp_events(inout core.conn);
+    loop {
+        let request = next_event(inout events);
+        if request.kind == EventKind::NoEvent {
+            break;
+        }
+        if request.kind != EventKind::Request {
+            continue;
+        }
+        let path = event_bytes(in events, request.path);
+        confirm_that(path.as_slice().eq(in PATH.as_bytes()));
+        let payload = event_bytes(in events, request.body);
+        confirm_that(payload.as_slice().eq(in body));
+        confirm_that(service_begin(inout svc, now));
+        confirm_that(
+            warp_response(
+                inout svc.driver,
+                inout core,
+                request.id,
+                HTTP_OK,
+                in headers_new(),
+                in body,
+            )
+                == Result::Ok(())
+        );
+        confirm_that(service_server_poll(inout svc, inout core));
+    }
+}
+
+fn answered_by(
+    inout core.{conn.hev, conn.sev}: ClientCore,
+    sent: Option[u64],
+    in body: Slice[u8],
+) -> bool eff [Fail[ScenarioError]] {
+    let mut events = warp_events(inout core.conn);
+    loop {
+        let reply = next_event(inout events);
+        if reply.kind == EventKind::NoEvent {
+            return false;
+        }
+        if reply.kind == EventKind::Response {
+            confirm_that(sent == Option::Some(reply.id));
+            confirm_that(reply.status == widen_u64(HTTP_OK));
+            let payload = event_bytes(in events, reply.body);
+            confirm_that(payload.as_slice().eq(in body));
+            return true;
+        }
+    }
+}
+
+fn dispose(
+    inout side.{
+        channel.held_kem,
+        channel.progress,
+        channel.secrets,
+        svc.endpoint.confirmed,
+        svc.endpoint.keys.current,
+        svc.endpoint.keys.next,
+        svc.endpoint.keys.previous,
+        svc.endpoint.keys.recv_after_next,
+        svc.endpoint.keys.recv_hp,
+        svc.endpoint.keys.scratch,
+        svc.endpoint.keys.send,
+        svc.endpoint.keys.send_hp,
+        svc.endpoint.keys.send_next,
+        svc.endpoint.unconfirmed_writes,
+        tls.alpn,
+        tls.hs,
+        tls.peer_params,
+        tls.phase,
+        tls.scalar,
+        tls.session.early,
+        tls.session.master,
+        tls.session.peer_chain,
+        tls.session.peer_spans,
+        tls.session.psk,
+        tls.traffic,
+        tls.transcript
+    }: Side
+) eff [Ffi[Crypto]] {
+    endpoint_dispose(inout side.svc.endpoint);
+    channel_dispose(inout side.channel);
+    quic_tls_close(inout side.tls);
+}
+
+fn scenario(cipher: Cipher) -> bool
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[AddressError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[RetryError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[ListenerError],
+        Fail[ScenarioError]
+    ] {
+    let mut first = fresh(cipher);
+    let mut resumed = reconnect(cipher, inout first);
+    exchange(inout first);
+    exchange(inout resumed);
+    dispose(inout first.client);
+    dispose(inout first.server);
+    dispose(inout resumed.client);
+    dispose(inout resumed.server);
+    true
+}
+
+fn scenario_checked(cipher: Cipher) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[ReceiveError] in {
+                    handle Fail[FrameErr] in {
+                        handle Fail[RecvErr] in {
+                            handle Fail[BufferError] in {
+                                handle Fail[RecoveryError] in {
+                                    handle Fail[WireError] in {
+                                        handle Fail[HandshakeError] in {
+                                            handle Fail[HdrErr] in {
+                                                handle Fail[AckErr] in {
+                                                    handle Fail[ChannelError] in {
+                                                        handle Fail[AddressError] in {
+                                                            handle Fail[
+                                                                TransportParameterError
+                                                            ] in {
+                                                                handle Fail[TicketError] in {
+                                                                    handle Fail[RetryError] in {
+                                                                        handle Fail[RouteError] in {
+                                                                            handle Fail[
+                                                                                WarpError
+                                                                            ] in {
+                                                                                handle Fail[
+                                                                                    ListenerError
+                                                                                ] in {
+                                                                                    handle Fail[
+                                                                                        ScenarioError
+                                                                                    ] in {
+                                                                                        scenario(
+                                                                                            cipher
+                                                                                        )
+                                                                                    } with {
+                                                                                        return value =>
+                                                                                            value,
+                                                                                        raise(
+                                                                                            _,
+                                                                                            _,
+                                                                                        ) => false,
+                                                                                    }
+                                                                                } with {
+                                                                                    return value =>
+                                                                                        value,
+                                                                                    raise(_, _) =>
+                                                                                        false,
+                                                                                }
+                                                                            } with {
+                                                                                return value =>
+                                                                                    value,
+                                                                                raise(_, _) =>
+                                                                                    false,
+                                                                            }
+                                                                        } with {
+                                                                            return value => value,
+                                                                            raise(_, _) => false,
+                                                                        }
+                                                                    } with {
+                                                                        return value => value,
+                                                                        raise(_, _) => false,
+                                                                    }
+                                                                } with {
+                                                                    return value => value,
+                                                                    raise(_, _) => false,
+                                                                }
+                                                            } with {
+                                                                return value => value,
+                                                                raise(_, _) => false,
+                                                            }
+                                                        } with {
+                                                            return value => value,
+                                                            raise(_, _) => false,
+                                                        }
+                                                    } with {
+                                                        return value => value,
+                                                        raise(_, _) => false,
+                                                    }
+                                                } with {
+                                                    return value => value,
+                                                    raise(_, _) => false,
+                                                }
+                                            } with {
+                                                return value => value,
+                                                raise(_, _) => false,
+                                            }
+                                        } with {
+                                            return value => value,
+                                            raise(_, _) => false,
+                                        }
+                                    } with {
+                                        return value => value,
+                                        raise(_, _) => false,
+                                    }
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => false,
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => false,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => false,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// Zero when every cipher's scenario held. The driver reads the library's
+// allocation counters around this call, so a returned sequence is named before
+// it is sliced: one sliced directly is never freed
+// (https://github.com/robot-head/vesper/issues/9135).
+pub fn cycle() -> u64 eff [Ffi[Crypto]] {
+    if scenario_checked(Cipher::Aes128Gcm)
+        && scenario_checked(Cipher::Aes256Gcm)
+        && scenario_checked(Cipher::ChaCha20Poly1305)
+    {
+        0
+    } else {
+        1
+    }
+}

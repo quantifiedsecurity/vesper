@@ -48,7 +48,7 @@ corpus separately. Timings below compare elapsed time for the stated workload.
 | [Ignis Vulkan](#ignis-vulkan) | Xlib and XCB match the ash goldens on 4,096 samples each for compute, graphics and depth/stencil under Lavapipe validation. | The default renderer uses ash and naga. Physical swapchains and other window systems need separate qualification. |
 | [Aether KVM](#aether-kvm) | The host interface passes 89 ioctl traces. Anonymous and sealed private mappings match Rust across five fixtures per backing. | Permission denied on live KVM leaves guest-driven device behavior unverified. |
 | [Chrono](#chrono) | The portable dirty-shard merge matches 71,198 bitmap comparisons. Sparse writes take 0.47× Rust over 30 pairs. | Bitmap comparisons exclude live Intel PT and Arm CoreSight capture. |
-| [Warp UMEM and Bench PMU](#warp-umem-and-bench-pmu) | Workload, frame ledger and trace comparisons agree with Rust. Privileged Linux loopback exercises XDP. Linux PMU decoding covers 43,297 matching reads and 64 live windows. | Loopback leaves physical NIC zero-copy open. The checked-delta timing excludes hardware reads. |
+| [Warp UMEM](#warp-umem) | Workload, frame ledger and trace comparisons agree with Rust. Privileged Linux loopback exercises XDP. Linux PMU decoding covers 43,297 matching reads and 64 live windows. | Loopback leaves physical NIC zero-copy open. The checked-delta timing excludes hardware reads. |
 
 ## Warp TLS and QUIC
 
@@ -78,7 +78,7 @@ Frame and QPACK byte comparisons cover encoding. Exercise cancellation and datag
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`prism-h3`](../../crates/vesper-prism-h3/) | `divergence`, `endpoint_standalone`, `frame_codec`, `h3_mem`, `message_rules`, `port_differential`, `priority_bodies`, `qpack_encode_golden`, `qpack_qifs`, `qpack_rfc`, `qpack_tables`, `robustness`, `webtransport_mem`, `wtransport_interop` | — | [config](../../crates/vesper-prism-h3/flip-gate.json) |
+| [`prism-h3`](../../crates/vesper-prism-h3/) | `divergence`, `frame_codec`, `h3_mem`, `message_rules`, `port_differential`, `priority_bodies`, `qpack_encode_golden`, `qpack_qifs`, `qpack_rfc`, `qpack_tables`, `robustness`, `webtransport_mem`, `wtransport_interop` | — | [config](../../crates/vesper-prism-h3/flip-gate.json) |
 
 - **prism-h3** — Compare H3 events, QPACK bytes and WebTransport streams with both adapters and independent peers. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper/chorus-warp`, `@vesper/prism-hpack`.
 
@@ -172,14 +172,11 @@ Trace replay and dirty-page comparisons need live Intel PT and Arm CoreSight cap
 
 - **chrono** — Compare sealed bytes, replay, trace decoding and dirty pages to the Rust oracles. Loom callers include `@vesper/tool-chrono`, `@vesper/tool-replay`, `@vesper/tool-top`, `@vesper/verify-chrono`.
 
-## Warp UMEM and Bench PMU
+## Warp UMEM
 
-Software ring checks leave native AF_XDP zero-copy, queue affinity and completion ownership unqualified. Exercise PMU counters with live permissions on each supported architecture.
-
+Software ring checks leave native AF_XDP zero-copy, queue affinity and completion ownership unqualified. 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
 | [`warp-umem`](../../crates/vesper-warp-umem/) | `abba`, `config`, `divergence`, `lean_model`, `rings`, `soft_nic`, `zero_alloc` | `warp` | — |
-| [`bench-pmu`](../../crates/vesper-bench-pmu/) | `alloc`, `live` | — | — |
 
 - **warp-umem** — Compare descriptor ownership and packet bytes on simulated and live rings. Loom callers include `@vesper/chorus-warp`, `@vesper/sim-driver`, `@vesper/warp-xdp`.
-- **bench-pmu** — Compare counter values and allocation counts on each supported host. Loom callers include `@vesper-test/anvil-netns`, `@vesper/bench-run`, `@vesper/bench-time`, `@vesper/tool-bench`.

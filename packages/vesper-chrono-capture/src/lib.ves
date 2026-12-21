@@ -1,0 +1,435 @@
+// @vesper/chrono-capture: the raw hardware branch trace of one child process,
+// through `perf_event_open` on Linux. `probe` finds a branch-trace PMU in
+// sysfs, and `capture_command` traces a command on it. Without a PMU, or when
+// the kernel refuses the event, the answer is `CaptureError::Unavailable`
+// with the reason; nothing is simulated.
+//
+// The child starts as `sh -c 'read _ ; exec "$0" "$@"' program args...` and
+// waits on its stdin, so the event is armed on its pid before the `exec` of the
+// program, and a newline then releases it.
+
+use @vesper-std/fmt::{write_bytes, write_i64, write_str};
+use @vesper-std/process::{
+    ProcChild,
+    arg,
+    arg_bytes,
+    child_id,
+    close_input,
+    command,
+    pipe_input,
+    release,
+    send_input,
+    spawn,
+    wait,
+};
+use @vesper-std/unicode::utf8::{byte_len, code_point, decode_at};
+use @vesper/chrono::{
+    ProbeDevice,
+    ProbeField,
+    ProbeState,
+    ProbeStep,
+    chrono_capture_pages,
+    chrono_probe_next,
+    chrono_probe_start,
+};
+use @vesper/chrono-perf::{
+    Capture,
+    CaptureResult,
+    CaptureStart,
+    perf_drain_child,
+    perf_end,
+    perf_read_attribute,
+    perf_start,
+};
+
+// The sysfs directory of the perf PMUs.
+pub const SYSFS_PMU_ROOT: Str = "/sys/bus/event_source/devices";
+
+const PARANOID_FILE: Str = "/proc/sys/kernel/perf_event_paranoid";
+const INTEL_PT: Str = "intel_pt";
+const CORESIGHT: Str = "cs_etm";
+const ARM_SPE_ZERO: Str = "arm_spe_0";
+const ARM_SPE: Str = "arm_spe";
+const TYPE_FILE: Str = "type";
+const FORMAT_TSC: Str = "format/tsc";
+const FORMAT_TIMESTAMP: Str = "format/timestamp";
+const FORMAT_BRANCH: Str = "format/branch";
+const FORMAT_TS_ENABLE: Str = "format/ts_enable";
+
+const SHELL: Str = "/bin/sh";
+const SHELL_COMMAND_FLAG: Str = "-c";
+const GATE_SCRIPT: Str = "read _ ; exec \"$0\" \"$@\"";
+const RELEASE_LINE: Str = "\n";
+const RELEASE_TIMEOUT_MS: u64 = 10000;
+
+const DEFAULT_DATA_PAGES: u64 = 8;
+const DEFAULT_AUX_PAGES: u64 = 256;
+
+const EPERM: i64 = 1;
+const ENOENT: i64 = 2;
+const EACCES: i64 = 13;
+const ENODEV: i64 = 19;
+const EINVAL: i64 = 22;
+const EOPNOTSUPP: i64 = 95;
+
+const PATH_SEPARATOR: u8 = 47;
+
+// The Unicode `White_Space` code points (PropList.txt), which sysfs and procfs
+// attributes are trimmed of.
+const CHARACTER_TABULATION: u64 = 0x9;
+const CARRIAGE_RETURN: u64 = 0xd;
+const SPACE: u64 = 0x20;
+const NEXT_LINE: u64 = 0x85;
+const NO_BREAK_SPACE: u64 = 0xa0;
+const OGHAM_SPACE_MARK: u64 = 0x1680;
+const EN_QUAD: u64 = 0x2000;
+const HAIR_SPACE: u64 = 0x200a;
+const LINE_SEPARATOR: u64 = 0x2028;
+const PARAGRAPH_SEPARATOR: u64 = 0x2029;
+const NARROW_NO_BREAK_SPACE: u64 = 0x202f;
+const MEDIUM_MATHEMATICAL_SPACE: u64 = 0x205f;
+const IDEOGRAPHIC_SPACE: u64 = 0x3000;
+// The most bytes one of them takes in UTF-8.
+const MAX_SPACE_BYTES: u64 = 3;
+
+pub copy enum TracePmu {
+    // Intel Processor Trace.
+    PtTrace,
+    // Arm CoreSight ETM/ETE.
+    EtmTrace,
+    // Arm Statistical Profiling Extension: sampled records, not a branch trace.
+    SpeRecords,
+}
+
+// A PMU found in sysfs.
+pub struct PmuProbe {
+    pub pmu: TracePmu,
+    // The dynamic perf event type, from `<pmu>/type`.
+    pub event_type: u32,
+    // The `config` bits that enable timestamps and branch tracing, from the
+    // PMU's `format/` directory where present.
+    pub config: u64,
+    pub dir: ChunkSeq[u8],
+}
+
+pub copy struct CaptureConfig {
+    // Data ring pages, a power of two.
+    pub data_pages: u64,
+    // AUX (trace) area pages, a power of two.
+    pub aux_pages: u64,
+    // Trace user space only.
+    pub user_only: bool,
+}
+
+pub fn default_config() -> CaptureConfig {
+    CaptureConfig { data_pages: DEFAULT_DATA_PAGES, aux_pages: DEFAULT_AUX_PAGES, user_only: true }
+}
+
+pub copy enum OsCall {
+    PerfEventOpen,
+    MapData,
+    MapAux,
+    DrainAux,
+}
+
+pub enum CaptureError {
+    // Hardware tracing cannot run here; the text says why.
+    Unavailable(ChunkSeq[u8]),
+    // A sysfs file of the PMU is malformed: its path, and what is wrong.
+    BadSysfs(ChunkSeq[u8], ChunkSeq[u8]),
+    // An OS call failed with this `errno`.
+    Os(OsCall, i64),
+    // The child could not be started, released or waited for.
+    Child(ChunkSeq[u8]),
+    // The ring sizes are not powers of two.
+    InvalidRingSize,
+    // The ring sizes do not fit the address space.
+    InvalidRingLayout,
+}
+
+pub struct CapturedTrace {
+    pub pmu: TracePmu,
+    pub aux: ChunkSeq[u8],
+    // Trace data was lost: the kernel reported a truncated AUX record or lost
+    // records, or the AUX ring was overrun.
+    pub wrapped: bool,
+    pub exit_code: Option[i32],
+}
+
+fn text_of(in s: Str) -> ChunkSeq[u8] {
+    let mut r = ChunkSeq::new[u8]();
+    write_str(inout r, in s);
+    r
+}
+
+fn join(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    write_bytes(inout path, in dir);
+    path.push(PATH_SEPARATOR);
+    write_str(inout path, in name);
+    path
+}
+
+// The bytes of the `White_Space` character that starts at `at`, or 0.
+fn space_len(in b: Slice[u8], at: u64) -> u64 {
+    let decoded = decode_at(in b, at);
+    if is_white_space(code_point(decoded)) {
+        byte_len(decoded)
+    } else {
+        0
+    }
+}
+
+fn is_white_space(c: u64) -> bool {
+    (c >= CHARACTER_TABULATION && c <= CARRIAGE_RETURN)
+        || c == SPACE
+        || c == NEXT_LINE
+        || c == NO_BREAK_SPACE
+        || c == OGHAM_SPACE_MARK
+        || (c >= EN_QUAD && c <= HAIR_SPACE)
+        || c == LINE_SEPARATOR
+        || c == PARAGRAPH_SEPARATOR
+        || c == NARROW_NO_BREAK_SPACE
+        || c == MEDIUM_MATHEMATICAL_SPACE
+        || c == IDEOGRAPHIC_SPACE
+}
+
+// Where the white space that ends at `end` starts, or `end` when none does.
+fn before_space(in b: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut width: u64 = 1;
+    while width <= MAX_SPACE_BYTES && width <= (end -% start) {
+        let at = end -% width;
+        if space_len(in b, at) == width {
+            return at;
+        }
+        width = width +% 1;
+    }
+    end
+}
+
+// The file at `path` without its surrounding white space, in `text`. A file
+// that is missing, unreadable or not UTF-8 answers `false`.
+fn read_trimmed(in path: Slice[u8], inout text: ChunkSeq[u8]) -> bool eff [Ffi[ChronoPerfSys]] {
+    text.truncate(0);
+    let mut raw = ChunkSeq::new[u8]();
+    if !perf_read_attribute(in path, inout raw) {
+        return false;
+    }
+    match String::from_utf8(in raw.as_slice()) {
+        Option::Some(_) => (),
+        Option::None => return false,
+    }
+    let mut start: u64 = 0;
+    let mut end = raw.len();
+    while start < end && space_len(in raw.as_slice(), start) != 0 {
+        start = start +% space_len(in raw.as_slice(), start);
+    }
+    while start < end && before_space(in raw.as_slice(), start, end) != end {
+        end = before_space(in raw.as_slice(), start, end);
+    }
+    text.extend(in raw[start..end]);
+    true
+}
+
+fn device_pmu(device: ProbeDevice) -> TracePmu {
+    match device {
+        ProbeDevice::IntelPt => TracePmu::PtTrace,
+        ProbeDevice::CoreSight => TracePmu::EtmTrace,
+        ProbeDevice::ArmSpeZero => TracePmu::SpeRecords,
+        ProbeDevice::ArmSpe => TracePmu::SpeRecords,
+    }
+}
+
+fn device_name(device: ProbeDevice) -> Str {
+    match device {
+        ProbeDevice::IntelPt => INTEL_PT,
+        ProbeDevice::CoreSight => CORESIGHT,
+        ProbeDevice::ArmSpeZero => ARM_SPE_ZERO,
+        ProbeDevice::ArmSpe => ARM_SPE,
+    }
+}
+
+fn field_file(field: ProbeField) -> Str {
+    match field {
+        ProbeField::EventType => TYPE_FILE,
+        ProbeField::TscFormat => FORMAT_TSC,
+        ProbeField::TimestampFormat => FORMAT_TIMESTAMP,
+        ProbeField::Branch => FORMAT_BRANCH,
+        ProbeField::TsEnable => FORMAT_TS_ENABLE,
+    }
+}
+
+fn no_pmu(in root: Slice[u8]) -> CaptureError eff [Ffi[ChronoPerfSys]] {
+    let mut reason = text_of(in "no intel_pt, cs_etm or arm_spe PMU under ");
+    write_bytes(inout reason, in root);
+    let mut paranoid = ChunkSeq::new[u8]();
+    if read_trimmed(in PARANOID_FILE.as_bytes(), inout paranoid) {
+        write_str(inout reason, in ", perf_event_paranoid = ");
+        write_bytes(inout reason, in paranoid.as_slice());
+    }
+    CaptureError::Unavailable(reason)
+}
+
+// Look for a trace PMU under `root` (normally `SYSFS_PMU_ROOT`), in the order
+// Intel PT, CoreSight, SPE.
+pub fn probe(in root: Slice[u8]) -> Result[PmuProbe, CaptureError] eff [Ffi[ChronoPerfSys]] {
+    let mut state: ProbeState = chrono_probe_start();
+    let mut text = ChunkSeq::new[u8]();
+    loop {
+        let dir = join(in root, in device_name(state.device));
+        let path = join(in dir.as_slice(), in field_file(state.field));
+        let present = read_trimmed(in path.as_slice(), inout text);
+        let mut problem = ChunkSeq::new[u8]();
+        match chrono_probe_next(state, present, in text.as_slice()) {
+            ProbeStep::Read(next) => {
+                state = next;
+            },
+            ProbeStep::Absent => return Result::Err(no_pmu(in root)),
+            ProbeStep::Found(found) => {
+                return Result::Ok(PmuProbe {
+                    pmu: device_pmu(state.device),
+                    event_type: found.event_type,
+                    config: found.config,
+                    dir,
+                });
+            },
+            ProbeStep::EmptyType =>
+                write_str(inout problem, in "cannot parse integer from empty string"),
+            ProbeStep::InvalidType => write_str(inout problem, in "invalid digit found in string"),
+            ProbeStep::OverflowType =>
+                write_str(inout problem, in "number too large to fit in target type"),
+            ProbeStep::InvalidFormat => write_str(inout problem, in "unsupported format "),
+        }
+        if !problem.is_empty() {
+            if state.field != ProbeField::EventType {
+                write_bytes(inout problem, in text.as_slice());
+            }
+            return Result::Err(CaptureError::BadSysfs(path, problem));
+        }
+    }
+}
+
+fn open_error(errno: i64) -> CaptureError {
+    if errno == EACCES || errno == EPERM {
+        let mut reason = text_of(in "perf_event_open denied (errno ");
+        write_i64(inout reason, errno);
+        write_str(inout reason, in "); needs CAP_PERFMON or perf_event_paranoid <= 1");
+        return CaptureError::Unavailable(reason);
+    }
+    if errno == ENOENT || errno == ENODEV || errno == EOPNOTSUPP || errno == EINVAL {
+        let mut reason = text_of(in "the kernel rejected the trace event (errno ");
+        write_i64(inout reason, errno);
+        write_str(inout reason, in ")");
+        return CaptureError::Unavailable(reason);
+    }
+    CaptureError::Os(OsCall::PerfEventOpen, errno)
+}
+
+fn child_error(in what: Str, errno: i64) -> CaptureError {
+    let mut detail = text_of(in what);
+    write_str(inout detail, in " (errno ");
+    write_i64(inout detail, errno);
+    write_str(inout detail, in ")");
+    CaptureError::Child(detail)
+}
+
+fn negated(value: i64) -> i64 {
+    0 -% value
+}
+
+// Arm the event on the waiting child, release it into its program, and drain
+// the trace until it exits.
+fn trace_child(
+    pmu: TracePmu,
+    event_type: u32,
+    event_config: u64,
+    inout child: ProcChild,
+    config: CaptureConfig,
+) -> Result[CapturedTrace, CaptureError] eff [Ffi[ChronoPerfSys], Ffi[StdProcess]] {
+    let pid = child_id(in child);
+    let user_only: u64 = if config.user_only { 1 } else { 0 };
+    let session: Capture = match perf_start(
+        widen_u64(event_type),
+        event_config,
+        user_only,
+        pid,
+        config.data_pages,
+        config.aux_pages,
+    ) {
+        CaptureStart::Ready(s) => s,
+        CaptureStart::OpenFailed(e) => return Result::Err(open_error(negated(e))),
+        CaptureStart::BadGeometry => return Result::Err(CaptureError::InvalidRingLayout),
+        CaptureStart::DataFailed(e) =>
+            return Result::Err(CaptureError::Os(OsCall::MapData, negated(e))),
+        CaptureStart::AuxFailed(e) =>
+            return Result::Err(CaptureError::Os(OsCall::MapAux, negated(e))),
+    };
+    let line = text_of(in RELEASE_LINE);
+    let released = match send_input(inout child, in line.as_slice(), RELEASE_TIMEOUT_MS) {
+        Result::Ok(sent) => sent == line.len(),
+        Result::Err(_) => false,
+    };
+    close_input(inout child);
+    if !released {
+        perf_end(session);
+        return Result::Err(CaptureError::Child(text_of(
+            in "the child did not take the release line"
+        )));
+    }
+    let mut aux = ChunkSeq::new[u8]();
+    let wrapped = match perf_drain_child(session, wrapping_u32(pid), inout aux) {
+        CaptureResult::Complete(lost) => lost,
+        CaptureResult::WaitError(e) =>
+            return Result::Err(child_error(in "cannot watch the child", negated(e))),
+        CaptureResult::DrainError(e) =>
+            return Result::Err(CaptureError::Os(OsCall::DrainAux, negated(e))),
+    };
+    let status = match wait(inout child) {
+        Result::Ok(s) => s,
+        Result::Err(_) =>
+            return Result::Err(CaptureError::Child(text_of(in "cannot wait for the child"))),
+    };
+    let mut exit_code: Option[i32] = Option::None;
+    if status.exited {
+        exit_code = Option::Some(wrapping_i32(status.code));
+    }
+    Result::Ok(CapturedTrace { pmu, aux, wrapped, exit_code })
+}
+
+// Trace `program args...` from its `exec` to its exit, on the trace PMU under
+// `root`. A PMU that is absent or unreadable is reported before ring sizes
+// that are not powers of two.
+pub fn capture_command(
+    in root: Slice[u8],
+    in program: Str,
+    in args: Slice[ChunkSeq[u8]],
+    config: CaptureConfig,
+) -> Result[CapturedTrace, CaptureError] eff [Ffi[ChronoPerfSys], Ffi[StdProcess]] {
+    let found = match probe(in root) {
+        Result::Ok(found) => found,
+        Result::Err(e) => return Result::Err(e),
+    };
+    if !chrono_capture_pages(config.data_pages, config.aux_pages) {
+        return Result::Err(CaptureError::InvalidRingSize);
+    }
+    let mut gate = command(in SHELL);
+    arg(inout gate, in SHELL_COMMAND_FLAG);
+    arg(inout gate, in GATE_SCRIPT);
+    arg(inout gate, in program);
+    for i in 0..args.len() {
+        match args.try_get(i) {
+            Option::Some(a) => arg_bytes(inout gate, in a.as_slice()),
+            Option::None => (),
+        }
+    }
+    let _ = pipe_input(inout gate);
+    let mut child = match spawn(sink gate) {
+        Result::Ok(c) => c,
+        Result::Err(_) =>
+            return Result::Err(CaptureError::Child(text_of(in "cannot start the child"))),
+    };
+    let traced = trace_child(found.pmu, found.event_type, found.config, inout child, config);
+    // A child that was not waited for is killed and reaped.
+    release(sink child);
+    traced
+}

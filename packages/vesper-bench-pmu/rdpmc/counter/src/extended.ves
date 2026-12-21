@@ -1,0 +1,321 @@
+// Extended events can multiplex. Only the leader starts disabled and
+// neither leader nor members are pinned against the cycles group.
+use super::{owner_id, SYS_PERF_EVENT_OPEN, ARM_PERF_EVENT_OPEN};
+use @vesper/bench-pmu-events::{
+    GroupHeader,
+    WINDOW_OK,
+    WindowState,
+    WindowToken,
+    pmu_before,
+    pmu_begin_status,
+    pmu_decode_group,
+    pmu_end_status,
+    pmu_group_delta,
+};
+
+const HARDWARE: u32 = 0;
+const CYCLES: u64 = 0;
+const INSTRUCTIONS: u64 = 1;
+const MIN_EVENTS: u64 = 1;
+const MAX_EVENTS: u64 = 8;
+const HEADER_BYTES: u64 = 24;
+const PAIR_BYTES: u64 = 16;
+const ATTR_V0_BYTES: u32 = 64;
+const DISABLED: u64 = 1;
+const EXCLUDE_KERNEL: u64 = 32;
+const EXCLUDE_HV: u64 = 64;
+const GROUP_TIMES_AND_IDS: u64 = 15;
+const CLOEXEC: u64 = 8;
+const CURRENT_THREAD: i32 = 0;
+const ANY_CPU: i32 = -1;
+const NO_GROUP: i32 = -1;
+
+pub copy struct ExtendedEncoding {
+    pub event_type: u32,
+    pub config: u64,
+    pub config1: u64,
+}
+
+pub copy enum ExtendedError {
+    InvalidCount,
+    OpenEvent(u64, u32),
+    QueryId(u64, u32),
+    InvalidId(u64),
+    ReadError(u32),
+    ShortRead,
+    Malformed(u32),
+    EnableError(u32),
+    DisableError(u32),
+    WindowError(u32),
+    DeltaError(u32),
+}
+
+pub linear struct ExtendedGroup {
+    fds: ChunkSeq[i32],
+    ids: ChunkSeq[u64],
+    state: WindowState,
+}
+
+pub struct ExtendedSample {
+    header: GroupHeader,
+    values: ChunkSeq[u64],
+}
+
+pub struct ExtendedToken {
+    token: WindowToken,
+    sample: ExtendedSample,
+}
+
+fn attribute(event: ExtendedEncoding, leader: bool) -> PerfEventAttr {
+    let flags = EXCLUDE_KERNEL | EXCLUDE_HV;
+    PerfEventAttr {
+        event_type: event.event_type,
+        size: ATTR_V0_BYTES,
+        config: event.config,
+        sample_period: 0,
+        sample_type: 0,
+        read_format: GROUP_TIMES_AND_IDS,
+        flags: if leader { flags | DISABLED } else { flags },
+        wakeup_events: 0,
+        bp_type: 0,
+        bp_addr: event.config1,
+    }
+}
+
+fn release(inout fds: ChunkSeq[i32]) eff [Ffi[PerfSys]] {
+    while fds.len() > 0 {
+        let fd = fds.pop().unwrap_or(NO_GROUP);
+        let _ = PerfSys::close(fd);
+    }
+}
+
+// Borrow the owner's ID sequence and form the decoder view here.
+// This keeps the linear group out of the slice method call.
+fn sample(leader: i32, in ids: ChunkSeq[u64]) -> Result[ExtendedSample, ExtendedError]
+    eff [Ffi[PerfSys]] {
+    let n = HEADER_BYTES +% ids.len() *% PAIR_BYTES;
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(n, 0);
+    let (read, errno) = PerfSys::read(leader, inout buf.as_slice_mut());
+    if read < 0 {
+        return Result::Err(ExtendedError::ReadError(errno));
+    }
+    if read != wrapping_i64(n) {
+        return Result::Err(ExtendedError::ShortRead);
+    }
+    let mut values = ChunkSeq::new[u64]();
+    values.resize(ids.len(), 0);
+    let header = pmu_decode_group(
+        in buf.as_slice(),
+        in ids.as_slice(),
+        inout values.as_slice_mut(),
+    );
+    if header.status != WINDOW_OK {
+        return Result::Err(ExtendedError::Malformed(header.status));
+    }
+    Result::Ok(ExtendedSample { header, values })
+}
+
+fn acquire(
+    syscall: i64,
+    origin: u64,
+    in events: Slice[ExtendedEncoding],
+) -> Result[ExtendedGroup, ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    if events.len() < MIN_EVENTS || events.len() > MAX_EVENTS {
+        return Result::Err(ExtendedError::InvalidCount);
+    }
+    let mut fds = ChunkSeq::new[i32]();
+    let mut ids = ChunkSeq::new[u64]();
+    let mut leader = NO_GROUP;
+    for event in events {
+        let attr = attribute(event, leader == NO_GROUP);
+        let (fd, errno) = PerfSys::perf_open_syscall(
+            syscall,
+            in attr,
+            CURRENT_THREAD,
+            ANY_CPU,
+            leader,
+            CLOEXEC,
+        );
+        if fd < 0 {
+            let index = fds.len();
+            release(inout fds);
+            return Result::Err(ExtendedError::OpenEvent(index, errno));
+        }
+        if leader == NO_GROUP {
+            leader = wrapping_i32(fd);
+        }
+        fds.push(wrapping_i32(fd));
+    }
+    for i in 0..fds.len() {
+        let mut id: u64 = 0;
+        let fd = fds.try_get(i).unwrap_or(NO_GROUP);
+        let (result, errno) = PerfSys::ioctl_u64(fd, PerfSys::PERF_IOC_ID, inout id);
+        if result != 0 {
+            release(inout fds);
+            return Result::Err(ExtendedError::QueryId(i, errno));
+        }
+        let mut invalid = id == 0;
+        for prior in ids.as_slice() {
+            invalid = invalid || prior == id;
+        }
+        if invalid {
+            release(inout fds);
+            return Result::Err(ExtendedError::InvalidId(i));
+        }
+        ids.push(id);
+    }
+    if let Result::Err(error) = sample(leader, in ids) {
+        release(inout fds);
+        return Result::Err(error);
+    }
+    let state = WindowState { origin, owner: owner_id(), generation: 0, active: false };
+    Result::Ok(ExtendedGroup { fds, ids, state })
+}
+
+pub fn open_extended_x86(
+    origin: u64,
+    in events: Slice[ExtendedEncoding],
+) -> Result[ExtendedGroup, ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    acquire(SYS_PERF_EVENT_OPEN, origin, in events)
+}
+
+pub fn open_extended_arm(
+    origin: u64,
+    in events: Slice[ExtendedEncoding],
+) -> Result[ExtendedGroup, ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    acquire(ARM_PERF_EVENT_OPEN, origin, in events)
+}
+
+fn disable(leader: i32) -> (i32, u32) eff [Ffi[PerfSys]] {
+    let (status, errno) = PerfSys::ioctl(
+        leader,
+        PerfSys::PERF_IOC_DISABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP,
+    );
+    (status, errno)
+}
+
+pub fn begin_extended(
+    inout group.{fds, ids, state}: ExtendedGroup
+) -> Result[ExtendedToken, ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let owner = owner_id();
+    let status = pmu_begin_status(group.state, owner);
+    if status != WINDOW_OK {
+        return Result::Err(ExtendedError::WindowError(status));
+    }
+    let leader = group.fds.try_get(0).unwrap_or(NO_GROUP);
+    let before = match sample(leader, in group.ids) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let (enabled, errno) = PerfSys::ioctl(
+        leader,
+        PerfSys::PERF_IOC_ENABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP,
+    );
+    if enabled != 0 {
+        let _ = disable(leader);
+        return Result::Err(ExtendedError::EnableError(errno));
+    }
+    let token = pmu_before(inout group.state, owner, 0, true, 0, 0);
+    Result::Ok(ExtendedToken { token, sample: before })
+}
+
+pub fn end_extended(
+    inout group.{fds, ids, state}: ExtendedGroup,
+    in snapshot: ExtendedToken,
+) -> Result[ChunkSeq[u64], ExtendedError] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let status = pmu_end_status(group.state, snapshot.token, owner_id());
+    if status != WINDOW_OK {
+        return Result::Err(ExtendedError::WindowError(status));
+    }
+    group.state.active = false;
+    let leader = group.fds.try_get(0).unwrap_or(NO_GROUP);
+    let (disabled, errno) = disable(leader);
+    if disabled != 0 {
+        let _ = disable(leader);
+        return Result::Err(ExtendedError::DisableError(errno));
+    }
+    let after = match sample(leader, in group.ids) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let mut delta = ChunkSeq::new[u64]();
+    delta.resize(group.ids.len(), 0);
+    let result = pmu_group_delta(
+        snapshot.sample.header.enabled,
+        snapshot.sample.header.running,
+        in snapshot.sample.values.as_slice(),
+        after.header.enabled,
+        after.header.running,
+        in after.values.as_slice(),
+        inout delta.as_slice_mut(),
+    );
+    if result != WINDOW_OK {
+        return Result::Err(ExtendedError::DeltaError(result));
+    }
+    Result::Ok(delta)
+}
+
+// A denied open is a hardware skip. Once acquired, every edge must
+// succeed and a repeated completion must fail before touching the fd.
+pub fn probe_extended(arm: bool, origin: u64) -> Option[bool] eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let mut events = ChunkSeq::new[ExtendedEncoding]();
+    events.push(ExtendedEncoding { event_type: HARDWARE, config: CYCLES, config1: 0 });
+    events.push(ExtendedEncoding { event_type: HARDWARE, config: INSTRUCTIONS, config1: 0 });
+    let syscall = if arm {
+        ARM_PERF_EVENT_OPEN
+    } else {
+        SYS_PERF_EVENT_OPEN
+    };
+    let mut group = match acquire(syscall, origin, in events.as_slice()) {
+        Result::Ok(value) => value,
+        Result::Err(ExtendedError::OpenEvent(_, _)) => return Option::None,
+        Result::Err(_) => return Option::Some(false),
+    };
+    let ok = match begin_extended(inout group) {
+        Result::Err(_) => false,
+        Result::Ok(token) => match end_extended(inout group, in token) {
+            Result::Err(_) => false,
+            Result::Ok(counts) => {
+                let rejected = match end_extended(inout group, in token) {
+                    Result::Err(ExtendedError::WindowError(_)) => true,
+                    _ => false,
+                };
+                rejected && counts.len() == events.len()
+            },
+        },
+    };
+    close_extended(sink group);
+    Option::Some(ok)
+}
+
+pub fn close_extended(sink group: ExtendedGroup) eff [Ffi[PerfSys], Ffi[Mapped]] {
+    let ExtendedGroup { fds, ids, state } = group;
+    let mut descriptors = fds;
+    if owner_id() == state.owner {
+        let _ = disable(descriptors.try_get(0).unwrap_or(NO_GROUP));
+    }
+    release(inout descriptors);
+}
+
+test {
+    fn test_extended_attributes_preserve_config1_and_do_not_pin() -> bool {
+        let event = ExtendedEncoding { event_type: 17, config: 0x1234, config1: 0xffff0000 };
+        let leader = attribute(event, true);
+        let member = attribute(event, false);
+        leader.event_type == event.event_type
+            && leader.size == 64
+            && leader.config == event.config
+            && leader.bp_addr == event.config1
+            && member.bp_addr == event.config1
+            && leader.read_format == 15
+            && leader.flags == 97
+            && member.flags == 96
+            && member.sample_period == 0
+            && member.sample_type == 0
+            && member.wakeup_events == 0
+            && member.bp_type == 0
+    }
+}
