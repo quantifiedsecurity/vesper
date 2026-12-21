@@ -190,12 +190,18 @@ const LIMITS: [&str; 6] = [
     "elapsed run budget",
 ];
 /// `Error::InvalidConfig` messages by code (vesper/src/plan.ves `invalid`).
-const CONFIG_MESSAGES: [&str; 5] = [
+const CONFIG_MESSAGES: [&str; 11] = [
     "epochs must be 1..=64",
     "warmup epochs exceed 64",
     "operations must be 1..=65536",
     "total call budget must be 1..=10000000",
     "elapsed budget must be 1ns..=600s",
+    "causal names must be 1..=64",
+    "causal names must be unique and nonempty",
+    "speedups must be 1..=21 values in 1..=100",
+    "repetitions must be 1..=15",
+    "page offset must be below 4096",
+    "layouts must be 1..=64",
 ];
 pub fn error(e: PortError) -> Error {
     match e {
@@ -468,16 +474,41 @@ pub fn gate_report(g: GateOut) -> crate::contract_gate::GateReport {
     }
 }
 
+const VERDICT_CANDIDATE_SLOWER: u64 = 0;
+const VERDICT_CANDIDATE_FASTER: u64 = 1;
+const VERDICT_DOES_NOT_SURVIVE: u64 = 2;
+const VERDICT_INSUFFICIENT_LAYOUTS: u64 = 3;
+
 pub fn survival(s: SurvivalOut, layouts: usize) -> crate::layout::LayoutSurvival {
     use crate::layout::{LayoutSurvival, LayoutVerdict};
     LayoutSurvival {
         verdict: match s.verdict {
-            0 => LayoutVerdict::CandidateSlower,
-            1 => LayoutVerdict::CandidateFaster,
-            2 => LayoutVerdict::DoesNotSurvive,
+            VERDICT_CANDIDATE_SLOWER => LayoutVerdict::CandidateSlower,
+            VERDICT_CANDIDATE_FASTER => LayoutVerdict::CandidateFaster,
+            VERDICT_DOES_NOT_SURVIVE => LayoutVerdict::DoesNotSurvive,
             _ => LayoutVerdict::InsufficientLayouts,
         },
         analysis: analysis(s.analysis),
         layouts,
     }
+}
+
+pub fn verdict_code(v: crate::layout::LayoutVerdict) -> u64 {
+    use crate::layout::LayoutVerdict;
+    match v {
+        LayoutVerdict::CandidateSlower => VERDICT_CANDIDATE_SLOWER,
+        LayoutVerdict::CandidateFaster => VERDICT_CANDIDATE_FASTER,
+        LayoutVerdict::DoesNotSurvive => VERDICT_DOES_NOT_SURVIVE,
+        LayoutVerdict::InsufficientLayouts => VERDICT_INSUFFICIENT_LAYOUTS,
+    }
+}
+
+pub fn causal_names_packed(names: &[&str]) -> (Vec<u8>, Vec<u64>) {
+    let mut bytes = Vec::new();
+    let mut lens = Vec::with_capacity(names.len());
+    for name in names {
+        bytes.extend_from_slice(name.as_bytes());
+        lens.push(name.len() as u64);
+    }
+    (bytes, lens)
 }

@@ -156,3 +156,27 @@ fn randomized_runs_detect_a_real_algorithmic_difference() {
     assert!(run_randomized_layouts(config, 0, 3, &mut Spin(1), &mut Spin(1)).is_err());
     assert!(run_randomized_layouts(config, 65, 3, &mut Spin(1), &mut Spin(1)).is_err());
 }
+
+#[test]
+fn offset_buffer_env_padding_and_verdict_helpers_cover_boundaries() {
+    for offset in [0u32, 1, 4095] {
+        let buffer = OffsetBuffer::new(16, offset).unwrap();
+        assert_eq!(buffer.as_slice().as_ptr() as usize % 4096, offset as usize);
+    }
+    assert!(OffsetBuffer::new(1, 4096).is_err());
+    assert!(OffsetBuffer::new(1, u32::MAX).is_err());
+    assert_eq!(
+        OffsetBuffer::new(usize::MAX, 0).err(),
+        Some(vesper_bench::Error::ArithmeticOverflow)
+    );
+    assert_eq!(env_padding_value(0), "");
+    assert_eq!(env_padding_value(1), "x");
+    assert_eq!(env_padding_value(4095).len(), 4095);
+    assert_eq!(env_padding_value(4096).len(), 4095);
+    assert_eq!(env_padding_value(u32::MAX).len(), 4095);
+    assert!(env_padding_value(4095).bytes().all(|b| b == b'x'));
+    assert!(LayoutVerdict::CandidateSlower.survives());
+    assert!(LayoutVerdict::CandidateFaster.survives());
+    assert!(!LayoutVerdict::DoesNotSurvive.survives());
+    assert!(!LayoutVerdict::InsufficientLayouts.survives());
+}

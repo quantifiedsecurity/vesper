@@ -64,17 +64,8 @@ pub struct CausalProfiler {
 }
 
 fn unique(names: &[&'static str], limit: usize) -> Result<(), Error> {
-    if names.is_empty() || names.len() > limit {
-        return Err(Error::InvalidConfig("causal names must be 1..=64"));
-    }
-    for (i, a) in names.iter().enumerate() {
-        if a.is_empty() || names[..i].contains(a) {
-            return Err(Error::InvalidConfig(
-                "causal names must be unique and nonempty",
-            ));
-        }
-    }
-    Ok(())
+    let (bytes, lens) = crate::port::causal_names_packed(names);
+    crate::port::validate_causal_names(&bytes, &lens, limit).map_err(crate::port::error)
 }
 fn counters(n: usize) -> Vec<AtomicU64> {
     (0..n).map(|_| AtomicU64::new(0)).collect()
@@ -323,19 +314,9 @@ pub fn profile<E>(
     config: &CausalConfig,
     mut program: impl FnMut(&CausalProfiler) -> Result<(), E>,
 ) -> Result<CausalReport, CausalError<E>> {
-    if config.speedups_pct.is_empty()
-        || config.speedups_pct.len() > MAX_SPEEDUP_STEPS
-        || config.speedups_pct.iter().any(|s| !(1..=100).contains(s))
-    {
-        return Err(CausalError::Harness(Error::InvalidConfig(
-            "speedups must be 1..=21 values in 1..=100",
-        )));
-    }
-    if !(1..=MAX_REPETITIONS).contains(&config.repetitions) {
-        return Err(CausalError::Harness(Error::InvalidConfig(
-            "repetitions must be 1..=15",
-        )));
-    }
+    let speedups: Vec<u64> = config.speedups_pct.iter().map(|&s| u64::from(s)).collect();
+    crate::port::validate_causal_config(&speedups, config.repetitions)
+        .map_err(|e| CausalError::Harness(crate::port::error(e)))?;
     let point = profiler
         .progress_point(config.progress_point)
         .map_err(CausalError::Harness)?;
@@ -512,5 +493,84 @@ mod tests {
         p.thread()
             .region(hot, || std::thread::sleep(Duration::from_millis(1)));
         assert_eq!(p.global_delay_nanos(), 0);
+    }
+    #[test]
+    fn unique_and_causal_config_validation_match_reference() {
+        fn ref_unique(names: &[&'static str], limit: usize) -> Result<(), Error> {
+            if names.is_empty() || names.len() > limit {
+                return Err(Error::InvalidConfig("causal names must be 1..=64"));
+            }
+            for (i, a) in names.iter().enumerate() {
+                if a.is_empty() || names[..i].contains(a) {
+                    return Err(Error::InvalidConfig(
+                        "causal names must be unique and nonempty",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        fn ref_config(speedups_pct: &[u32], repetitions: usize) -> Result<(), Error> {
+            if speedups_pct.is_empty()
+                || speedups_pct.len() > MAX_SPEEDUP_STEPS
+                || speedups_pct.iter().any(|s| !(1..=100).contains(s))
+            {
+                return Err(Error::InvalidConfig(
+                    "speedups must be 1..=21 values in 1..=100",
+                ));
+            }
+            if !(1..=MAX_REPETITIONS).contains(&repetitions) {
+                return Err(Error::InvalidConfig("repetitions must be 1..=15"));
+            }
+            Ok(())
+        }
+        let max_names: Vec<&'static str> = (0..=MAX_CAUSAL_REGIONS)
+            .map(|i| Box::leak(format!("r{i}").into_boxed_str()) as &'static str)
+            .collect();
+        let name_cases: &[&[&'static str]] = &[
+            &[],
+            &["only"],
+            &[""],
+            &["hot", ""],
+            &["hot", "cold"],
+            &["a", "b", "aa", "ab", "ba"],
+            &["hot", "cold", "hot"],
+            &["α", "β"],
+            &["α", "β", "α"],
+            &max_names[..MAX_CAUSAL_REGIONS],
+            &max_names[..=MAX_CAUSAL_REGIONS],
+        ];
+        for case in name_cases {
+            assert_eq!(
+                unique(case, MAX_CAUSAL_REGIONS),
+                ref_unique(case, MAX_CAUSAL_REGIONS),
+                "unique mismatch for {case:?}"
+            );
+        }
+        let max_steps: Vec<u32> = (1..=MAX_SPEEDUP_STEPS as u32).collect();
+        let too_many_steps: Vec<u32> = (1..=(MAX_SPEEDUP_STEPS + 1) as u32).collect();
+        let config_cases: &[(&[u32], usize)] = &[
+            (&[], 1),
+            (&[0], 1),
+            (&[1], 1),
+            (&[100], 15),
+            (&[101], 1),
+            (&[50, 0], 1),
+            (&[50, 101], 1),
+            (&[50], 0),
+            (&[50], 16),
+            (&max_steps, 1),
+            (&max_steps, 15),
+            (&too_many_steps, 1),
+        ];
+        for &(speedups, reps) in config_cases {
+            let wide: Vec<u64> = speedups.iter().map(|&s| u64::from(s)).collect();
+            let actual =
+                crate::port::validate_causal_config(&wide, reps).map_err(crate::port::error);
+            assert_eq!(
+                actual,
+                ref_config(speedups, reps),
+                "config mismatch for ({speedups:?}, {reps})"
+            );
+        }
     }
 }

@@ -5,7 +5,7 @@ Ignis runs the Slang compiler as a WASI Preview 1 command inside
 has no dependency on a system Slang installation. Only the build needs
 the SDK.
 
-The default build reads artifacts and verifies reflection in Rust (`src/`). The `vesper-port` feature selects the Vesper reader in `vesper/src/`, and `vesper-wgsl` adds the Vesper [WGSL compiler](vesper/wgsl/README.md).
+The default build (`vesper-port`) reads artifacts and verifies reflection with the Vesper reader in `vesper/src/`. Passing `--no-default-features` selects the Rust reader in `src/`, and `vesper-wgsl` adds the Vesper [WGSL compiler](vesper/wgsl/README.md).
 
 ## Build the guest on Linux
 

@@ -102,18 +102,16 @@ pub struct OffsetBuffer {
 impl OffsetBuffer {
     /// `page_offset` must be below 4096.
     pub fn new(len: usize, page_offset: u32) -> Result<Self, Error> {
-        if page_offset >= 4096 {
-            return Err(Error::InvalidConfig("page offset must be below 4096"));
-        }
-        let capacity = len.checked_add(8192).ok_or(Error::ArithmeticOverflow)?;
+        let capacity =
+            crate::port::offset_buffer_capacity(len, page_offset).map_err(crate::port::error)?;
         let mut storage = Vec::new();
         storage
             .try_reserve_exact(capacity)
             .map_err(|_| Error::AllocationFailed)?;
         storage.resize(capacity, 0);
         let base = storage.as_ptr() as usize;
-        let target = page_offset as usize;
-        let start = (target + 4096 - base % 4096) % 4096;
+        let start =
+            crate::port::offset_buffer_start(base, page_offset).map_err(crate::port::error)?;
         Ok(Self {
             storage,
             start,
@@ -130,7 +128,8 @@ impl OffsetBuffer {
 
 /// The value a driver assigns to [`ENV_PADDING_VAR`] for a plan.
 pub fn env_padding_value(bytes: u32) -> String {
-    "x".repeat(bytes.min(MAX_ENV_PADDING - 1) as usize)
+    let raw = crate::port::env_padding_value(bytes);
+    String::from_utf8(raw).expect("env padding value is ASCII")
 }
 
 /// Sums every measured epoch of one run into one paired sample.
@@ -163,7 +162,7 @@ impl LayoutVerdict {
         }
     }
     pub fn survives(self) -> bool {
-        matches!(self, Self::CandidateSlower | Self::CandidateFaster)
+        crate::port::layout_verdict_survives(crate::port::verdict_code(self))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,11 +203,8 @@ pub fn run_randomized_layouts<A: BenchCase, B: BenchCase>(
     baseline: &mut A,
     candidate: &mut B,
 ) -> Result<RandomizedReport, RunError<A::Error, B::Error>> {
-    if !(1..=MAX_LAYOUT_RUNS).contains(&layouts) {
-        return Err(RunError::Harness(Error::InvalidConfig(
-            "layouts must be 1..=64",
-        )));
-    }
+    crate::port::validate_layout_runs(layouts)
+        .map_err(|e| RunError::Harness(crate::port::error(e)))?;
     let mut runs = Vec::new();
     runs.try_reserve_exact(layouts)
         .map_err(|_| RunError::Harness(Error::AllocationFailed))?;

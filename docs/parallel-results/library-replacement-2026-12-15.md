@@ -26,6 +26,30 @@ a speed follow-up. The [status table](../../.aspect/rust-census.axl) records
 the scope of each implementation. A completed library can still have host
 bindings and independent comparison tests.
 
+## Candidate coverage
+
+The common candidate for all eleven groups is
+[`80fba5c7f`](https://github.com/robot-head/vesper/tree/80fba5c7f00af051c8496b76e1a4f172cb558b1d).
+The [census at that revision](https://github.com/robot-head/vesper/blob/80fba5c7f00af051c8496b76e1a4f172cb558b1d/.aspect/rust-census.axl)
+summarizes comparisons across builds. Its counts describe individual suites.
+They do not establish that every suite runs on this exact commit. The
+[TUF package](../../packages/vesper-loom-tuf/README.md) defines its replay
+corpus separately. Timings below compare elapsed time for the stated workload.
+
+| Group | Available comparison | Limit of the evidence |
+| --- | --- | --- |
+| [Warp TLS and QUIC](#warp-tls-and-quic) | Standalone Stage 2 passes 44 TLS tests and three retry tests with rustls. Three BBR comparisons use QuicBbr. | Quinn and loopback UDP cover peer behavior. Allocation parity on the installed endpoint remains open. |
+| [Prism H3](#prism-h3) | The connection, client and session comparisons report zero differences across 3,003 cases. | The Rust transport adapter and event loop still participate in end-to-end tests. |
+| [Loom TUF](#loom-tuf) | The suites cover 186 verifier cases and 1,241 recorded export calls. Network cases use scripted responses and loopback sockets. | Replay counts describe inputs. Live remote failures and host-specific durability require separate checks. |
+| [Flux](#flux) | The Quarry scan gate matches 16,105 scans. Two live KRaft brokers exercise routing and replicated leader failover. | The scan timing excludes storage I/O. Broker results cover the tested topology. |
+| [Beacon Arrow](#beacon-arrow) | Planning matches 92 cases across 23 payloads, two ID policies and two compression modes. At the candidate revision, the native gRPC and Arrow libraries match the header decoder on stream isolation, decoded limits, dynamic indexes and error classes. | Two 30-pair header decoding comparisons put median Vesper time at 10.61× and 10.05× Rust on Linux x86-64. These focused checks omit the external collector. |
+| [Nexus](#nexus) | The native round-robin queue matches 62,500 operation sequences. Dispatch takes 6.04× Rust over 30 release pairs. | The queue comparison excludes the non-native fallback and host orchestration. |
+| [WGSL and compute](#wgsl-and-compute) | The in-memory WGSL comparison covers 14 compute entries with loops. Runtime, broadphase and generation timings use ten Lavapipe blocks each. | Lavapipe runs in software. Physical GPU execution and transfers need device results. |
+| [Ignis Vulkan](#ignis-vulkan) | Xlib and XCB match the ash goldens on 4,096 samples each for compute, graphics and depth/stencil under Lavapipe validation. | The default renderer uses ash and naga. Physical swapchains and other window systems need separate qualification. |
+| [Aether KVM](#aether-kvm) | The host interface passes 89 ioctl traces. Anonymous and sealed private mappings match Rust across five fixtures per backing. | Permission denied on live KVM leaves guest-driven device behavior unverified. |
+| [Chrono](#chrono) | The portable dirty-shard merge matches 71,198 bitmap comparisons. Sparse writes take 0.47× Rust over 30 pairs. | Bitmap comparisons exclude live Intel PT and Arm CoreSight capture. |
+| [Warp UMEM and Bench PMU](#warp-umem-and-bench-pmu) | Workload, frame ledger and trace comparisons agree with Rust. Privileged Linux loopback exercises XDP. Linux PMU decoding covers 43,297 matching reads and 64 live windows. | Loopback leaves physical NIC zero-copy open. The checked-delta timing excludes hardware reads. |
+
 ## Warp TLS and QUIC
 
 Transport parameters and handshake transcripts exercise protocol state. Live peer loss, migration, replay decisions and allocation bounds need separate checks.

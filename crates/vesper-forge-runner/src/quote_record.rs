@@ -11,7 +11,6 @@ use vesper_loom_sandbox::{
     transport::{DefId, Delimiter, Diagnostic, Severity, Span, TokenKind},
 };
 pub const RECORD_SCHEMA_VERSION: u32 = 1;
-const MAGIC: &[u8; MAGIC_BYTES] = b"VFRQ";
 /// Header counts: items, diagnostics, stdout, stderr.
 const HEADER_COUNTS: usize = 4;
 /// Magic, schema, key, fuel, peak memory and the header counts.
@@ -32,6 +31,22 @@ const GENERATED_ITEM_TAG: u8 = 0;
 const INPUT_SLOT_ITEM_TAG: u8 = 1;
 /// A stored record is always a successful outcome.
 const STORED_OUTCOME_FAILED: bool = false;
+
+const VFRQ_HEADER_OUT_LEN: usize = 6;
+const VFRQ_OK: u8 = 0;
+const VFRQ_ERR_RECORD_BUDGET: u8 = 1;
+const VFRQ_ERR_TRUNCATED: u8 = 2;
+const VFRQ_ERR_BAD_MAGIC: u8 = 3;
+const VFRQ_ERR_VERSION: u8 = 4;
+const VFRQ_ERR_OVER_ITEMS: u8 = 5;
+const VFRQ_ERR_OVER_DIAGS: u8 = 6;
+const VFRQ_ERR_OVER_STDOUT: u8 = 7;
+const VFRQ_ERR_OVER_STDERR: u8 = 8;
+const VFRQ_ERR_WORK_BUDGET: u8 = 10;
+
+const OPT_OK: u8 = 0;
+const OPT_BAD_TAG: u8 = 1;
+const OPT_NON_CANONICAL: u8 = 2;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawRecord {
     pub key: [u8; KEY_BYTES],
@@ -130,15 +145,20 @@ impl RawRecord {
             limits,
         )?;
         let mut w = Writer::new(n)?;
-        w.bytes(MAGIC);
-        w.u32(RECORD_SCHEMA_VERSION);
-        w.bytes(&self.key);
-        w.u64(self.fuel_consumed);
-        w.u64(self.peak_memory_bytes);
-        w.count(self.outcome.items.len())?;
-        w.count(self.outcome.diagnostics.len())?;
-        w.count(self.stdout.len())?;
-        w.count(self.stderr.len())?;
+        w.0.resize(HEADER, 0);
+        let wrote = crate::ported::binding::forge_vfrq_write_header(
+            &self.key,
+            self.fuel_consumed,
+            self.peak_memory_bytes,
+            self.outcome.items.len() as u64,
+            self.outcome.diagnostics.len() as u64,
+            self.stdout.len() as u64,
+            self.stderr.len() as u64,
+            &mut w.0,
+        );
+        if !wrote {
+            return Err(Error::Length);
+        }
         for item in &self.outcome.items {
             match item {
                 q::Item::InputSlot(n) => {
@@ -178,50 +198,40 @@ impl RawRecord {
     ) -> Result<Self, Error> {
         limits.validate()?;
         bound(slots, limits.max_slots, q::Resource::Slots)?;
-        bound(bytes.len(), limits.max_record_bytes, q::Resource::Record)?;
-        let mut r = Reader::new(bytes);
-        if r.take(MAGIC_BYTES)? != MAGIC {
-            return Err(Error::Magic);
+        let mut counts = [0u64; VFRQ_HEADER_OUT_LEN];
+        match crate::ported::binding::forge_vfrq_check_header(
+            bytes,
+            limits.max_record_bytes as u64,
+            limits.max_output_items as u64,
+            limits.max_diagnostics as u64,
+            max_stdio as u64,
+            limits.max_work as u64,
+            &mut counts,
+        ) {
+            VFRQ_OK => {}
+            VFRQ_ERR_RECORD_BUDGET => return Err(q::Error::Budget(q::Resource::Record).into()),
+            VFRQ_ERR_TRUNCATED => return Err(Error::Truncated),
+            VFRQ_ERR_BAD_MAGIC => return Err(Error::Magic),
+            VFRQ_ERR_VERSION => return Err(Error::Version),
+            VFRQ_ERR_OVER_ITEMS => return Err(q::Error::Budget(q::Resource::Items).into()),
+            VFRQ_ERR_OVER_DIAGS => return Err(q::Error::Budget(q::Resource::Diagnostics).into()),
+            VFRQ_ERR_OVER_STDOUT | VFRQ_ERR_OVER_STDERR => {
+                return Err(q::Error::Budget(q::Resource::Record).into());
+            }
+            VFRQ_ERR_WORK_BUDGET => return Err(q::Error::Budget(q::Resource::Work).into()),
+            _ => return Err(Error::Length),
         }
-        if r.u32()? != RECORD_SCHEMA_VERSION {
-            return Err(Error::Version);
-        }
-        let key = r
-            .take(KEY_BYTES)?
+        let fuel_consumed = counts[0];
+        let peak_memory_bytes = counts[1];
+        let items = counts[2] as usize;
+        let diagnostics = counts[3] as usize;
+        let stdout = counts[4] as usize;
+        let stderr = counts[5] as usize;
+        let key: [u8; KEY_BYTES] = bytes
+            [MAGIC_BYTES + U32_BYTES..MAGIC_BYTES + U32_BYTES + KEY_BYTES]
             .try_into()
             .map_err(|_| Error::Truncated)?;
-        let fuel_consumed = r.u64()?;
-        let peak_memory_bytes = r.u64()?;
-        let items = r.count()?;
-        let diagnostics = r.count()?;
-        let stdout = r.count()?;
-        let stderr = r.count()?;
-        bound(items, limits.max_output_items, q::Resource::Items)?;
-        bound(
-            diagnostics,
-            limits.max_diagnostics,
-            q::Resource::Diagnostics,
-        )?;
-        bound(stdout, max_stdio, q::Resource::Record)?;
-        bound(stderr, max_stdio, q::Resource::Record)?;
-        // An input slot is the smallest item.
-        let mut min_out = [0u64; 1];
-        if !crate::ported::binding::forge_quote_decode_min_bytes(
-            INPUT_SLOT_ITEM_BYTES as u64,
-            DIAGNOSTIC_FIXED_BYTES as u64,
-            items as u64,
-            diagnostics as u64,
-            stdout as u64,
-            stderr as u64,
-            &mut min_out,
-        ) {
-            return Err(Error::Length);
-        }
-        let minimum = usize::try_from(min_out[0]).map_err(|_| Error::Length)?;
-        if minimum > r.remaining() {
-            return Err(Error::Truncated);
-        }
-        preflight_work(bytes.len(), items + diagnostics, limits)?;
+        let mut r = Reader { bytes, at: HEADER };
         let body = r.at;
         let (mut text, mut refs, mut diagtext) = (0usize, 0usize, 0usize);
         for _ in 0..items {
@@ -327,9 +337,6 @@ impl Writer {
     pub(crate) fn u32(&mut self, n: u32) {
         self.bytes(&n.to_le_bytes())
     }
-    pub(crate) fn u64(&mut self, n: u64) {
-        self.bytes(&n.to_le_bytes())
-    }
     pub(crate) fn count(&mut self, n: usize) -> Result<(), Error> {
         self.u32(n.try_into().map_err(|_| Error::Length)?);
         Ok(())
@@ -365,9 +372,6 @@ struct Reader<'a> {
     at: usize,
 }
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
-    }
     fn remaining(&self) -> usize {
         self.bytes.len() - self.at
     }
@@ -387,61 +391,38 @@ impl<'a> Reader<'a> {
                 .map_err(|_| Error::Truncated)?,
         ))
     }
-    fn u64(&mut self) -> Result<u64, Error> {
-        Ok(u64::from_le_bytes(
-            self.take(U64_BYTES)?
-                .try_into()
-                .map_err(|_| Error::Truncated)?,
-        ))
-    }
-    fn count(&mut self) -> Result<usize, Error> {
-        Ok(self.u32()? as usize)
-    }
     fn string(&mut self) -> Result<&'a str, Error> {
-        let n = self.count()?;
+        let n = self.u32()? as usize;
         std::str::from_utf8(self.take(n)?).map_err(|_| q::Error::Utf8.into())
     }
     fn span(&mut self) -> Result<Option<Span>, Error> {
+        match crate::ported::binding::forge_vfrq_check_optional_span(self.bytes, self.at as u64) {
+            OPT_OK => {}
+            OPT_BAD_TAG => return Err(Error::Tag),
+            OPT_NON_CANONICAL => return Err(Error::NonCanonical),
+            _ => return Err(Error::Truncated),
+        }
         let flag = self.u8()?;
         let s = Span {
             file: self.u32()?,
             start: self.u32()?,
             end: self.u32()?,
         };
-        match flag {
-            PRESENT => Ok(Some(s)),
-            ABSENT
-                if s == (Span {
-                    file: 0,
-                    start: 0,
-                    end: 0,
-                }) =>
-            {
-                Ok(None)
-            }
-            ABSENT => Err(Error::NonCanonical),
-            _ => Err(Error::Tag),
-        }
+        Ok((flag == PRESENT).then_some(s))
     }
     fn claim(&mut self) -> Result<Option<DefId>, Error> {
+        match crate::ported::binding::forge_vfrq_check_optional_claim(self.bytes, self.at as u64) {
+            OPT_OK => {}
+            OPT_BAD_TAG => return Err(Error::Tag),
+            OPT_NON_CANONICAL => return Err(Error::NonCanonical),
+            _ => return Err(Error::Truncated),
+        }
         let flag = self.u8()?;
         let d = DefId {
             package: self.u32()?,
             item: self.u32()?,
         };
-        match flag {
-            PRESENT => Ok(Some(d)),
-            ABSENT
-                if d == (DefId {
-                    package: 0,
-                    item: 0,
-                }) =>
-            {
-                Ok(None)
-            }
-            ABSENT => Err(Error::NonCanonical),
-            _ => Err(Error::Tag),
-        }
+        Ok((flag == PRESENT).then_some(d))
     }
 }
 enum BorrowedItem<'a> {

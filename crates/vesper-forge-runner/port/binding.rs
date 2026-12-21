@@ -21,8 +21,14 @@ unsafe extern "C" {
     fn vesper_forge_runner_seq_free(seq: i64) -> i64;
     fn vesper_forge_runner_live_allocations() -> i64;
     fn vesper_forge_runner_box_new(size: i64) -> i64;
+    fn vesper_forge_runner_forge_admits_metering(fuel: i64, max_fuel: i64, peak: i64, max_memory_bytes: i64) -> i64;
     fn vesper_forge_runner_forge_entry_valid(entry: *mut u64, max_entry_bytes: i64) -> i64;
     fn vesper_forge_runner_forge_guest_path_ok(path: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_ids_unique(ids: *mut u64, out_dup_index: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_metadata_check(component_bytes: i64, max_component_bytes: i64, input_count: i64, max_inputs: i64, entry: *mut u64, max_entry_bytes: i64) -> i64;
+    fn vesper_forge_runner_forge_mount_overlaps(a: *mut u64, b: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_mount_prefix(a: *mut u64, b: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_preflight_text_sum(entry_len: i64, arg_lens: *mut u64, max_text: i64) -> i64;
     fn vesper_forge_runner_forge_quote_decode_min_bytes(input_slot_bytes: i64, diag_fixed_bytes: i64, items: i64, diagnostics: i64, stdout: i64, stderr: i64, out_min: *mut u64) -> i64;
     fn vesper_forge_runner_forge_quote_invocation_budget_ok(len: i64, max_invocation_bytes: i64, max_work: i64) -> i64;
     fn vesper_forge_runner_forge_quote_preflight_work(bytes: i64, nodes: i64, max_work: i64) -> i64;
@@ -31,6 +37,18 @@ unsafe extern "C" {
     fn vesper_forge_runner_forge_request_limits_check(fuel_zero: i64, mem_zero: i64, inst_zero: i64, backstop_zero: i64, max_tokens: i64, cap_tokens: i64, max_text: i64, cap_text: i64, max_scopes_per_tok: i64, cap_scopes_per_tok: i64, max_total_scopes: i64, cap_total_scopes: i64, max_diags: i64, cap_diags: i64, max_mem: i64, cap_mem: i64, max_stdio: i64, cap_stdio: i64) -> i64;
     fn vesper_forge_runner_forge_tag_kind_id(kind: i64, delim: i64) -> i64;
     fn vesper_forge_runner_forge_tag_severity_id(tag: i64) -> i64;
+    fn vesper_forge_runner_forge_vfqi_write_header(kind: i64, slots_len: i64, args_len: i64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_vfqi_write_slot_header(category: i64, tokens_len: i64, at: i64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_vfqi_write_string(s: *mut u64, at: i64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_vfqi_write_token(kind: i64, delim: i64, has_span: i64, span_file: i64, span_start: i64, span_end: i64, text: *mut u64, at: i64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_vfrq_check_header(bytes: *mut u64, max_record_bytes: i64, max_items: i64, max_diags: i64, max_stdio: i64, max_work: i64, dst_counts: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_vfrq_check_optional_claim(bytes: *mut u64, at: i64) -> i64;
+    fn vesper_forge_runner_forge_vfrq_check_optional_span(bytes: *mut u64, at: i64) -> i64;
+    fn vesper_forge_runner_forge_vfrq_write_header(key: *mut u64, fuel: i64, peak_mem: i64, items: i64, diagnostics: i64, stdout: i64, stderr: i64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_vfrx_check_header(bytes: *mut u64, max_record_bytes: i64, max_tokens: i64, max_diags: i64, max_total_scopes: i64, max_text_bytes: i64, max_stdio_bytes: i64, dst_counts: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_vfrx_validate_entries(bytes: *mut u64, n_tokens: i64, n_diags: i64, n_scopes: i64, n_text: i64, max_scopes_per_token: i64, max_text_bytes: i64, dst_detail: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_vfrx_write_header(key: *mut u64, fuel: i64, peak_mem: i64, n_tokens: i64, n_diags: i64, n_scopes: i64, n_text: i64, n_stdout: i64, n_stderr: i64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_wall_clock_backstop_ok(secs: i64, nanos: i64, cap_secs: i64, cap_nanos: i64) -> i64;
     fn vesper_forge_runner_forge_worst_case_record(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, text_sections: i64, stdio_streams: i64, max_tokens: i64, max_diagnostics: i64, max_total_scopes: i64, max_text_bytes: i64, max_stdio_bytes: i64, out_size: *mut u64) -> i64;
 }
 
@@ -44,6 +62,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_forge_runner_live_allocations() }
+}
+
+/// Calls `forge_admits_metering` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_admits_metering`).
+pub fn forge_admits_metering(fuel: u64, max_fuel: u64, peak: u64, max_memory_bytes: u64) -> bool {
+    // SAFETY: `vesper_forge_runner_forge_admits_metering` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_runner_forge_admits_metering(fuel as i64, max_fuel as i64, peak as i64, max_memory_bytes as i64) };
+    raw != 0
 }
 
 /// Calls `forge_entry_valid` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_entry_valid`).
@@ -61,6 +88,51 @@ pub fn forge_guest_path_ok(path: &str) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(path, |view_path| unsafe { vesper_forge_runner_forge_guest_path_ok(view_path) });
+    raw as u8
+}
+
+/// Calls `forge_ids_unique` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_ids_unique`).
+pub fn forge_ids_unique(ids: &[u64], out_dup_index: &mut [u64]) -> bool {
+    // SAFETY: `vesper_forge_runner_forge_ids_unique` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice_mut(out_dup_index, |view_out_dup_index| unsafe { vesper_forge_runner_forge_ids_unique(view_ids, view_out_dup_index) }));
+    raw != 0
+}
+
+/// Calls `forge_metadata_check` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_metadata_check`).
+pub fn forge_metadata_check(component_bytes: u64, max_component_bytes: u64, input_count: u64, max_inputs: u64, entry: &str, max_entry_bytes: u64) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_metadata_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(entry, |view_entry| unsafe { vesper_forge_runner_forge_metadata_check(component_bytes as i64, max_component_bytes as i64, input_count as i64, max_inputs as i64, view_entry, max_entry_bytes as i64) });
+    raw as u8
+}
+
+/// Calls `forge_mount_overlaps` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_mount_overlaps`).
+pub fn forge_mount_overlaps(a: &str, b: &str) -> bool {
+    // SAFETY: `vesper_forge_runner_forge_mount_overlaps` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(a, |view_a| vesper_port_abi::with_str(b, |view_b| unsafe { vesper_forge_runner_forge_mount_overlaps(view_a, view_b) }));
+    raw != 0
+}
+
+/// Calls `forge_mount_prefix` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_mount_prefix`).
+pub fn forge_mount_prefix(a: &str, b: &str) -> bool {
+    // SAFETY: `vesper_forge_runner_forge_mount_prefix` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(a, |view_a| vesper_port_abi::with_str(b, |view_b| unsafe { vesper_forge_runner_forge_mount_prefix(view_a, view_b) }));
+    raw != 0
+}
+
+/// Calls `forge_preflight_text_sum` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_preflight_text_sum`).
+pub fn forge_preflight_text_sum(entry_len: u64, arg_lens: &[u64], max_text: u64) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_preflight_text_sum` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(arg_lens, |view_arg_lens| unsafe { vesper_forge_runner_forge_preflight_text_sum(entry_len as i64, view_arg_lens, max_text as i64) });
     raw as u8
 }
 
@@ -134,6 +206,114 @@ pub fn forge_tag_severity_id(tag: u8) -> u8 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_forge_runner_forge_tag_severity_id(tag as i64) };
     raw as u8
+}
+
+/// Calls `forge_vfqi_write_header` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfqi_write_header`).
+pub fn forge_vfqi_write_header(kind: u8, slots_len: u64, args_len: u64, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_vfqi_write_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_vfqi_write_header(kind as i64, slots_len as i64, args_len as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `forge_vfqi_write_slot_header` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfqi_write_slot_header`).
+pub fn forge_vfqi_write_slot_header(category: u8, tokens_len: u64, at: u64, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_vfqi_write_slot_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_vfqi_write_slot_header(category as i64, tokens_len as i64, at as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `forge_vfqi_write_string` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfqi_write_string`).
+pub fn forge_vfqi_write_string(s: &str, at: u64, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_vfqi_write_string` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(s, |view_s| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_vfqi_write_string(view_s, at as i64, view_dst) }));
+    raw as u64
+}
+
+/// Calls `forge_vfqi_write_token` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfqi_write_token`).
+pub fn forge_vfqi_write_token(kind: u8, delim: u8, has_span: bool, span_file: u64, span_start: u64, span_end: u64, text: &str, at: u64, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_vfqi_write_token` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(text, |view_text| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_vfqi_write_token(kind as i64, delim as i64, has_span as i64, span_file as i64, span_start as i64, span_end as i64, view_text, at as i64, view_dst) }));
+    raw as u64
+}
+
+/// Calls `forge_vfrq_check_header` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfrq_check_header`).
+pub fn forge_vfrq_check_header(bytes: &[u8], max_record_bytes: u64, max_items: u64, max_diags: u64, max_stdio: u64, max_work: u64, dst_counts: &mut [u64]) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_vfrq_check_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(dst_counts, |view_dst_counts| unsafe { vesper_forge_runner_forge_vfrq_check_header(view_bytes, max_record_bytes as i64, max_items as i64, max_diags as i64, max_stdio as i64, max_work as i64, view_dst_counts) }));
+    raw as u8
+}
+
+/// Calls `forge_vfrq_check_optional_claim` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfrq_check_optional_claim`).
+pub fn forge_vfrq_check_optional_claim(bytes: &[u8], at: u64) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_vfrq_check_optional_claim` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_forge_runner_forge_vfrq_check_optional_claim(view_bytes, at as i64) });
+    raw as u8
+}
+
+/// Calls `forge_vfrq_check_optional_span` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfrq_check_optional_span`).
+pub fn forge_vfrq_check_optional_span(bytes: &[u8], at: u64) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_vfrq_check_optional_span` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_forge_runner_forge_vfrq_check_optional_span(view_bytes, at as i64) });
+    raw as u8
+}
+
+/// Calls `forge_vfrq_write_header` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfrq_write_header`).
+pub fn forge_vfrq_write_header(key: &[u8], fuel: u64, peak_mem: u64, items: u64, diagnostics: u64, stdout: u64, stderr: u64, dst: &mut [u8]) -> bool {
+    // SAFETY: `vesper_forge_runner_forge_vfrq_write_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_vfrq_write_header(view_key, fuel as i64, peak_mem as i64, items as i64, diagnostics as i64, stdout as i64, stderr as i64, view_dst) }));
+    raw != 0
+}
+
+/// Calls `forge_vfrx_check_header` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfrx_check_header`).
+pub fn forge_vfrx_check_header(bytes: &[u8], max_record_bytes: u64, max_tokens: u64, max_diags: u64, max_total_scopes: u64, max_text_bytes: u64, max_stdio_bytes: u64, dst_counts: &mut [u64]) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_vfrx_check_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(dst_counts, |view_dst_counts| unsafe { vesper_forge_runner_forge_vfrx_check_header(view_bytes, max_record_bytes as i64, max_tokens as i64, max_diags as i64, max_total_scopes as i64, max_text_bytes as i64, max_stdio_bytes as i64, view_dst_counts) }));
+    raw as u8
+}
+
+/// Calls `forge_vfrx_validate_entries` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfrx_validate_entries`).
+pub fn forge_vfrx_validate_entries(bytes: &[u8], n_tokens: u64, n_diags: u64, n_scopes: u64, n_text: u64, max_scopes_per_token: u64, max_text_bytes: u64, dst_detail: &mut [u64]) -> u8 {
+    // SAFETY: `vesper_forge_runner_forge_vfrx_validate_entries` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(dst_detail, |view_dst_detail| unsafe { vesper_forge_runner_forge_vfrx_validate_entries(view_bytes, n_tokens as i64, n_diags as i64, n_scopes as i64, n_text as i64, max_scopes_per_token as i64, max_text_bytes as i64, view_dst_detail) }));
+    raw as u8
+}
+
+/// Calls `forge_vfrx_write_header` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_vfrx_write_header`).
+pub fn forge_vfrx_write_header(key: &[u8], fuel: u64, peak_mem: u64, n_tokens: u64, n_diags: u64, n_scopes: u64, n_text: u64, n_stdout: u64, n_stderr: u64, dst: &mut [u8]) -> bool {
+    // SAFETY: `vesper_forge_runner_forge_vfrx_write_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_vfrx_write_header(view_key, fuel as i64, peak_mem as i64, n_tokens as i64, n_diags as i64, n_scopes as i64, n_text as i64, n_stdout as i64, n_stderr as i64, view_dst) }));
+    raw != 0
+}
+
+/// Calls `forge_wall_clock_backstop_ok` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_wall_clock_backstop_ok`).
+pub fn forge_wall_clock_backstop_ok(secs: u64, nanos: u64, cap_secs: u64, cap_nanos: u64) -> bool {
+    // SAFETY: `vesper_forge_runner_forge_wall_clock_backstop_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_forge_runner_forge_wall_clock_backstop_ok(secs as i64, nanos as i64, cap_secs as i64, cap_nanos as i64) };
+    raw != 0
 }
 
 /// Calls `forge_worst_case_record` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_worst_case_record`).

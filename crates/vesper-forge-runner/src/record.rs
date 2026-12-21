@@ -39,7 +39,6 @@ use crate::wire::{
 /// Version of the raw record encoding (bound into every execution key).
 pub const RECORD_SCHEMA_VERSION: u32 = 1;
 
-const MAGIC: &[u8; MAGIC_BYTES] = b"VFRX";
 /// Header counts: tokens, diagnostics, scopes, text, stdout, stderr.
 const HEADER_COUNTS: usize = 6;
 /// Magic, schema, key, fuel, peak memory and the header counts.
@@ -57,6 +56,31 @@ pub(crate) const SCOPE: usize = U32_BYTES;
 pub(crate) const TEXT_SECTIONS: usize = 2;
 /// stdout and stderr are each bounded by the stdio limit.
 pub(crate) const STDIO_STREAMS: usize = 2;
+
+const VFRX_HEADER_OUT_LEN: usize = 8;
+const VFRX_DETAIL_OUT_LEN: usize = 2;
+const VFRX_OK: u8 = 0;
+const VFRX_ERR_TOO_LARGE: u8 = 1;
+const VFRX_ERR_TRUNCATED: u8 = 2;
+const VFRX_ERR_BAD_MAGIC: u8 = 3;
+const VFRX_ERR_SCHEMA: u8 = 4;
+const VFRX_ERR_OVER_TOKENS: u8 = 5;
+const VFRX_ERR_OVER_DIAGS: u8 = 6;
+const VFRX_ERR_OVER_SCOPES: u8 = 7;
+const VFRX_ERR_OVER_TEXT: u8 = 8;
+const VFRX_ERR_OVER_STDOUT: u8 = 9;
+const VFRX_ERR_OVER_STDERR: u8 = 10;
+
+const VFRX_ENT_BAD_TOKEN_KIND: u8 = 1;
+const VFRX_ENT_OVER_SCOPES_PER_TOKEN: u8 = 2;
+const VFRX_ENT_BAD_CLAIM_TAG: u8 = 3;
+const VFRX_ENT_BAD_SEVERITY_TAG: u8 = 4;
+const VFRX_ENT_ERROR_DIAGNOSTIC: u8 = 5;
+const VFRX_ENT_BAD_DIAG_SPAN_TAG: u8 = 6;
+const VFRX_ENT_TOTAL_SCOPES: u8 = 7;
+const VFRX_ENT_TOTAL_TEXT: u8 = 8;
+const VFRX_ENT_OVER_TOKEN_TEXT: u8 = 9;
+const VFRX_ENT_OVER_DIAG_TEXT: u8 = 10;
 
 /// One raw execution as stored in the CAS.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,11 +221,6 @@ impl<'a> Cursor<'a> {
             self.take(U32_BYTES)?.try_into().unwrap(),
         ))
     }
-    fn u64(&mut self) -> Result<u64, RecordError> {
-        Ok(u64::from_le_bytes(
-            self.take(U64_BYTES)?.try_into().unwrap(),
-        ))
-    }
     fn span(&mut self) -> Result<Span, RecordError> {
         Ok(Span {
             file: self.u32()?,
@@ -247,25 +266,24 @@ impl RawRecord {
     /// transport and stdio limits.
     pub fn encode(&self) -> Vec<u8> {
         let o = &self.outcome;
-        let mut out = Vec::with_capacity(self.encoded_len());
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&RECORD_SCHEMA_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.key);
-        out.extend_from_slice(&self.fuel_consumed.to_le_bytes());
-        out.extend_from_slice(&self.peak_memory_bytes.to_le_bytes());
         let text: usize = o.tokens.iter().map(|t| t.text.len()).sum::<usize>()
             + o.diagnostics.iter().map(|d| d.message.len()).sum::<usize>();
         let scopes: usize = o.tokens.iter().map(|t| t.scopes.len()).sum();
-        for n in [
-            o.tokens.len(),
-            o.diagnostics.len(),
-            scopes,
-            text,
-            self.stdout.len(),
-            self.stderr.len(),
-        ] {
-            out.extend_from_slice(&len32(n).to_le_bytes());
-        }
+        let mut out = Vec::with_capacity(self.encoded_len());
+        out.resize(HEADER, 0);
+        let wrote = crate::ported::binding::forge_vfrx_write_header(
+            &self.key,
+            self.fuel_consumed,
+            self.peak_memory_bytes,
+            u64::from(len32(o.tokens.len())),
+            u64::from(len32(o.diagnostics.len())),
+            u64::from(len32(scopes)),
+            u64::from(len32(text)),
+            u64::from(len32(self.stdout.len())),
+            u64::from(len32(self.stderr.len())),
+            &mut out,
+        );
+        debug_assert!(wrote);
         for t in &o.tokens {
             let (k, d) = kind_tag(t.kind);
             out.push(k);
@@ -319,145 +337,164 @@ impl RawRecord {
     /// Strict, bounded decoding. See the module documentation for the
     /// order of checks.
     pub fn decode(bytes: &[u8], limits: &RecordLimits) -> Result<Self, RecordError> {
-        if bytes.len() > limits.max_record_bytes {
-            return Err(RecordError::TooLarge {
-                bytes: bytes.len(),
-                limit: limits.max_record_bytes,
-            });
-        }
-        let mut c = Cursor { bytes, at: 0 };
-        if c.take(MAGIC_BYTES)? != MAGIC {
-            return Err(RecordError::BadMagic);
-        }
-        let schema = c.u32()?;
-        if schema != RECORD_SCHEMA_VERSION {
-            return Err(RecordError::Schema { found: schema });
-        }
-        let key: [u8; KEY_BYTES] = c.take(KEY_BYTES)?.try_into().unwrap();
-        let fuel_consumed = c.u64()?;
-        let peak_memory_bytes = c.u64()?;
-        let mut counts = [0usize; HEADER_COUNTS];
-        for n in &mut counts {
-            *n = c.u32()? as usize;
-        }
-        let [n_tokens, n_diags, n_scopes, n_text, n_stdout, n_stderr] = counts;
         let t = &limits.transport;
-        for (field, count, limit) in [
-            ("tokens", n_tokens, t.max_tokens),
-            ("diagnostics", n_diags, t.max_diagnostics),
-            ("scopes", n_scopes, t.max_total_scopes),
-            // Token text and diagnostic text are bounded separately by the
-            // transport; their sum is at most twice the text limit.
-            (
-                "text",
-                n_text,
-                t.max_text_bytes.saturating_mul(TEXT_SECTIONS),
-            ),
-            ("stdout", n_stdout, limits.max_stdio_bytes),
-            ("stderr", n_stderr, limits.max_stdio_bytes),
-        ] {
-            if count > limit {
+        let mut counts = [0u64; VFRX_HEADER_OUT_LEN];
+        match crate::ported::binding::forge_vfrx_check_header(
+            bytes,
+            limits.max_record_bytes as u64,
+            t.max_tokens as u64,
+            t.max_diagnostics as u64,
+            t.max_total_scopes as u64,
+            t.max_text_bytes as u64,
+            limits.max_stdio_bytes as u64,
+            &mut counts,
+        ) {
+            VFRX_OK => {}
+            VFRX_ERR_TOO_LARGE => {
+                return Err(RecordError::TooLarge {
+                    bytes: bytes.len(),
+                    limit: limits.max_record_bytes,
+                });
+            }
+            VFRX_ERR_TRUNCATED => return Err(RecordError::Truncated),
+            VFRX_ERR_BAD_MAGIC => return Err(RecordError::BadMagic),
+            VFRX_ERR_SCHEMA => {
+                return Err(RecordError::Schema {
+                    found: counts[0] as u32,
+                });
+            }
+            VFRX_ERR_OVER_TOKENS => {
                 return Err(RecordError::OverLimit {
-                    field,
-                    count,
-                    limit,
+                    field: "tokens",
+                    count: counts[0] as usize,
+                    limit: t.max_tokens,
+                });
+            }
+            VFRX_ERR_OVER_DIAGS => {
+                return Err(RecordError::OverLimit {
+                    field: "diagnostics",
+                    count: counts[0] as usize,
+                    limit: t.max_diagnostics,
+                });
+            }
+            VFRX_ERR_OVER_SCOPES => {
+                return Err(RecordError::OverLimit {
+                    field: "scopes",
+                    count: counts[0] as usize,
+                    limit: t.max_total_scopes,
+                });
+            }
+            VFRX_ERR_OVER_TEXT => {
+                return Err(RecordError::OverLimit {
+                    field: "text",
+                    count: counts[0] as usize,
+                    limit: counts[1] as usize,
+                });
+            }
+            VFRX_ERR_OVER_STDOUT => {
+                return Err(RecordError::OverLimit {
+                    field: "stdout",
+                    count: counts[0] as usize,
+                    limit: limits.max_stdio_bytes,
+                });
+            }
+            VFRX_ERR_OVER_STDERR => {
+                return Err(RecordError::OverLimit {
+                    field: "stderr",
+                    count: counts[0] as usize,
+                    limit: limits.max_stdio_bytes,
+                });
+            }
+            _ => {
+                let expected = (counts[0] != 0)
+                    .then(|| usize::try_from(counts[1]).ok())
+                    .flatten();
+                return Err(RecordError::Length {
+                    expected,
+                    actual: bytes.len(),
                 });
             }
         }
-        let expected = {
-            let mut out = [0u64; 1];
-            if crate::ported::binding::forge_record_expected_len(
-                HEADER as u64,
-                TOKEN as u64,
-                DIAGNOSTIC as u64,
-                SCOPE as u64,
-                n_tokens as u64,
-                n_diags as u64,
-                n_scopes as u64,
-                n_text as u64,
-                n_stdout as u64,
-                n_stderr as u64,
-                &mut out,
-            ) {
-                usize::try_from(out[0]).ok()
-            } else {
-                None
-            }
-        };
-        if expected != Some(bytes.len()) {
-            return Err(RecordError::Length {
-                expected,
-                actual: bytes.len(),
-            });
-        }
+        let fuel_consumed = counts[0];
+        let peak_memory_bytes = counts[1];
+        let n_tokens = counts[2] as usize;
+        let n_diags = counts[3] as usize;
+        let n_scopes = counts[4] as usize;
+        let n_text = counts[5] as usize;
+        let n_stdout = counts[6] as usize;
+        let n_stderr = counts[7] as usize;
+        let key: [u8; KEY_BYTES] = bytes
+            [MAGIC_BYTES + U32_BYTES..MAGIC_BYTES + U32_BYTES + KEY_BYTES]
+            .try_into()
+            .unwrap();
 
-        // Pass 1: fixed-size entries only; no allocation per entry.
-        let fixed_start = c.at;
-        let mut token_text = 0usize;
-        let mut scope_sum = 0usize;
-        for index in 0..n_tokens {
-            let (k, d) = (c.u8()?, c.u8()?);
-            tag_kind(k, d).ok_or(RecordError::BadTag {
-                field: "token kind",
-                index,
-            })?;
-            c.span()?;
-            token_text = token_text.saturating_add(c.u32()? as usize);
-            let scopes = c.u32()? as usize;
-            if scopes > t.max_scopes_per_token {
+        // Pass 1: fixed-size entries validated in @vesper/forge-runner.
+        let mut detail = [0u64; VFRX_DETAIL_OUT_LEN];
+        match crate::ported::binding::forge_vfrx_validate_entries(
+            bytes,
+            n_tokens as u64,
+            n_diags as u64,
+            n_scopes as u64,
+            n_text as u64,
+            t.max_scopes_per_token as u64,
+            t.max_text_bytes as u64,
+            &mut detail,
+        ) {
+            VFRX_OK => {}
+            VFRX_ENT_BAD_TOKEN_KIND => {
+                return Err(RecordError::BadTag {
+                    field: "token kind",
+                    index: detail[0] as usize,
+                });
+            }
+            VFRX_ENT_OVER_SCOPES_PER_TOKEN => {
                 return Err(RecordError::OverLimit {
                     field: "scopes per token",
-                    count: scopes,
+                    count: detail[0] as usize,
                     limit: t.max_scopes_per_token,
                 });
             }
-            scope_sum = scope_sum.saturating_add(scopes);
-            let has = c.u8()?;
-            let claim = c.take(CLAIM_BYTES)?;
-            if has > PRESENT || (has == ABSENT && claim != [0; CLAIM_BYTES]) {
+            VFRX_ENT_BAD_CLAIM_TAG => {
                 return Err(RecordError::BadTag {
                     field: "claim",
-                    index,
+                    index: detail[0] as usize,
                 });
             }
-        }
-        let mut diag_text = 0usize;
-        for index in 0..n_diags {
-            let sev = tag_severity(c.u8()?).ok_or(RecordError::BadTag {
-                field: "severity",
-                index,
-            })?;
-            if sev == Severity::Error {
-                return Err(RecordError::ErrorDiagnostic);
+            VFRX_ENT_BAD_SEVERITY_TAG => {
+                return Err(RecordError::BadTag {
+                    field: "severity",
+                    index: detail[0] as usize,
+                });
             }
-            let has = c.u8()?;
-            let span = c.take(SPAN_BYTES)?;
-            if has > PRESENT || (has == ABSENT && span != [0; SPAN_BYTES]) {
+            VFRX_ENT_ERROR_DIAGNOSTIC => return Err(RecordError::ErrorDiagnostic),
+            VFRX_ENT_BAD_DIAG_SPAN_TAG => {
                 return Err(RecordError::BadTag {
                     field: "diagnostic span",
-                    index,
+                    index: detail[0] as usize,
                 });
             }
-            diag_text = diag_text.saturating_add(c.u32()? as usize);
-        }
-        if scope_sum != n_scopes {
-            return Err(RecordError::Totals { field: "scopes" });
-        }
-        if token_text.checked_add(diag_text) != Some(n_text) {
-            return Err(RecordError::Totals { field: "text" });
-        }
-        for (field, n) in [("token text", token_text), ("diagnostic text", diag_text)] {
-            if n > t.max_text_bytes {
+            VFRX_ENT_TOTAL_SCOPES => return Err(RecordError::Totals { field: "scopes" }),
+            VFRX_ENT_TOTAL_TEXT => return Err(RecordError::Totals { field: "text" }),
+            VFRX_ENT_OVER_TOKEN_TEXT => {
                 return Err(RecordError::OverLimit {
-                    field,
-                    count: n,
+                    field: "token text",
+                    count: detail[0] as usize,
                     limit: t.max_text_bytes,
                 });
             }
+            VFRX_ENT_OVER_DIAG_TEXT => {
+                return Err(RecordError::OverLimit {
+                    field: "diagnostic text",
+                    count: detail[0] as usize,
+                    limit: t.max_text_bytes,
+                });
+            }
+            _ => return Err(RecordError::Truncated),
         }
 
         // Pass 2: every size is now known to be within the limits.
-        let scopes_at = c.at;
+        let fixed_start = HEADER;
+        let scopes_at = fixed_start + n_tokens * TOKEN + n_diags * DIAGNOSTIC;
         let text_at = scopes_at + n_scopes * SCOPE;
         let mut scope_cursor = Cursor {
             bytes,

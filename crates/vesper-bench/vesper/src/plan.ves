@@ -17,16 +17,20 @@ use self::{
     UnavailableEvidence,
     UnavailableReason,
 };
-use self::stats::{Limit, cadd, do_paired_sample_new};
+use self::stats::{Limit, Verdict, cadd, do_paired_sample_new};
 use self::util::{
     BP_SCALE,
     I64_MIN_MAGNITUDE,
     MAX_EPOCHS,
     add,
+    cu,
     dec,
     div,
+    gb,
     gi,
+    gu,
     inc,
+    min_u64,
     mul,
     pow2,
     rem,
@@ -58,10 +62,18 @@ const HEAP_OFFSET_STEP: u64 = 16;
 const STACK_FRAMES: u64 = 64;
 const STACK_FRAME_BYTES: u64 = 64;
 const MAX_ENV_PADDING: u64 = 4096;
+const PAGE_SIZE_BYTES: u64 = 4096;
+const OFFSET_BUFFER_SLACK: u64 = 8192;
+const ENV_PADDING_BYTE: u8 = 120;
 // execution.rs RunConfig limits.
 const MAX_OPERATIONS_PER_WINDOW: u64 = 65536;
 const MAX_TOTAL_CALLS: u64 = 10000000;
 const MAX_ELAPSED_NANOS: u64 = 600000000000;
+// causal.rs CausalConfig limits.
+const MIN_SPEEDUP_PCT: u64 = 1;
+const MAX_SPEEDUP_PCT: u64 = 100;
+const MAX_SPEEDUP_STEPS: u64 = 21;
+const MAX_REPETITIONS: u64 = 15;
 // An A/B/B/A epoch: four windows, two for each arm.
 const WINDOWS_PER_EPOCH: u64 = 4;
 const WINDOWS_PER_ARM: u64 = 2;
@@ -74,6 +86,12 @@ enum ConfigCode: _ {
     Operations,
     TotalCalls,
     ElapsedBudget,
+    CausalNamesCount,
+    CausalNamesUnique,
+    CausalSpeedups,
+    CausalRepetitions,
+    PageOffset,
+    Layouts,
 }
 
 // ---------------------------------------------------------------------------
@@ -140,6 +158,40 @@ pub fn do_layout_plan(seed: u64, run: u32) -> LayoutPlan {
     }
 }
 
+pub fn do_offset_buffer_capacity(len: usize, page_offset: u32) -> usize eff [Fail[PortError]] {
+    if widen_u64(page_offset) >= PAGE_SIZE_BYTES {
+        invalid(ConfigCode::PageOffset);
+    }
+    widen_usize(cadd(widen_u64(len), OFFSET_BUFFER_SLACK))
+}
+
+pub fn do_offset_buffer_start(base: usize, page_offset: u32) -> usize eff [Fail[PortError]] {
+    if widen_u64(page_offset) >= PAGE_SIZE_BYTES {
+        invalid(ConfigCode::PageOffset);
+    }
+    let target = widen_u64(page_offset);
+    let misaligned = rem(widen_u64(base), PAGE_SIZE_BYTES);
+    widen_usize(rem(sub(add(target, PAGE_SIZE_BYTES), misaligned), PAGE_SIZE_BYTES))
+}
+
+pub fn do_env_padding_value(bytes: u32) -> ChunkSeq[u8] {
+    let n = min_u64(widen_u64(bytes), dec(MAX_ENV_PADDING));
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(n, ENV_PADDING_BYTE);
+    buf
+}
+
+pub fn do_layout_verdict_survives(verdict: u64) -> bool {
+    verdict == Verdict::CandidateSlower || verdict == Verdict::CandidateFaster
+}
+
+pub fn do_validate_layout_runs(layouts: usize) eff [Fail[PortError]] {
+    let n = widen_u64(layouts);
+    if n == 0 || n > MAX_EPOCHS {
+        invalid(ConfigCode::Layouts);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // execution.rs
 
@@ -201,6 +253,62 @@ pub fn do_fold_epoch(w0: u64, w1: u64, w2: u64, w3: u64, operations: u64) -> Sam
 
 // ---------------------------------------------------------------------------
 // causal.rs
+
+fn slice_bytes_equal(in bytes: Slice[u8], start_a: u64, start_b: u64, len: u64) -> bool {
+    for k in 0..len {
+        if gb(in bytes, add(start_a, k)) != gb(in bytes, add(start_b, k)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn do_validate_causal_names(in bytes: Slice[u8], in lens: Slice[u64], limit: usize)
+    eff [Fail[PortError]] {
+    let count = lens.len();
+    if count == 0 || count > widen_u64(limit) {
+        invalid(ConfigCode::CausalNamesCount);
+    }
+    let total_bytes = bytes.len();
+    let mut pos: u64 = 0;
+    for i in 0..count {
+        let len_i = gu(in lens, i);
+        if len_i == 0 {
+            invalid(ConfigCode::CausalNamesUnique);
+        }
+        let next_pos = cadd(pos, len_i);
+        if next_pos > total_bytes {
+            invalid(ConfigCode::CausalNamesUnique);
+        }
+        let mut pos_j: u64 = 0;
+        for j in 0..i {
+            let len_j = gu(in lens, j);
+            if len_j == len_i && slice_bytes_equal(in bytes, pos_j, pos, len_i) {
+                invalid(ConfigCode::CausalNamesUnique);
+            }
+            pos_j = add(pos_j, len_j);
+        }
+        pos = next_pos;
+    }
+}
+
+pub fn do_validate_causal_config(in speedups_pct: Slice[u64], repetitions: usize)
+    eff [Fail[PortError]] {
+    let n = speedups_pct.len();
+    if n == 0 || n > MAX_SPEEDUP_STEPS {
+        invalid(ConfigCode::CausalSpeedups);
+    }
+    for i in 0..n {
+        let s = gu(in speedups_pct, i);
+        if s < MIN_SPEEDUP_PCT || s > MAX_SPEEDUP_PCT {
+            invalid(ConfigCode::CausalSpeedups);
+        }
+    }
+    let r = widen_u64(repetitions);
+    if r == 0 || r > MAX_REPETITIONS {
+        invalid(ConfigCode::CausalRepetitions);
+    }
+}
 
 pub fn do_experiment_run(elapsed: u64, delay: u64, progress: u64) -> ExperimentRun
     eff [Fail[CausalErr]] {

@@ -1,0 +1,45 @@
+"""Exercise source contract diagnostics through the standalone CLI."""
+
+load("./lib/native-package.axl", "package_compiler")
+load("./lib/process.axl", "command", "scratch_dir")
+
+_PROBES = "/tests/wasm-probes/package-io/stage2_source_contracts/"
+_REJECTIONS = {
+    "region-grade-invalid": "E1594",
+    "quotient-invalid": "E1598",
+    "quotient-leak": "E1598",
+    "unused-leak": "E1598",
+    "struct-quotient-projection-invalid": "E1598",
+}
+
+def _run(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "source-contract-diagnostics-")
+    compiler = package_compiler(ctx, root, work)
+    cli = [compiler.native] if compiler.native else [
+        compiler.wasmtime, "run", "--allow-precompiled", "--dir", ".::.",
+        "--argv0", "vesper", compiler.cli,
+    ]
+    for name, code in _REJECTIONS.items():
+        source = ctx.std.fs.read_to_string(root + _PROBES + name + ".probe")
+        path = name + ".ves"
+        ctx.std.fs.write(work + "/" + path, source)
+        for action in ["check", "run"]:
+            child = command(ctx, cli[0], cli[1:] + [action, path], work)
+            result = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+            if result.status.code != 1 or code not in result.stderr:
+                fail("%s %s expected rejection %s, got exit %s: %s %s" % (
+                    action, name, code, result.status.code, result.stdout, result.stderr,
+                ))
+
+source_contract_diagnostics = task(
+    kind = "test-source-contract-diagnostics",
+    group = ["acceptance"],
+    summary = "Check grade and quotient diagnostics during source rejection",
+    implementation = _run,
+    args = {
+        "compiler": args.string(description = "Path to the native vesper executable"),
+        "stage2": args.string(description = "Path to the standalone CLI Wasm"),
+        "wasmtime": args.string(description = "Path to wasmtime for --stage2"),
+    },
+)

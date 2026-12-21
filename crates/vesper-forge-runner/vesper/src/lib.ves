@@ -4,6 +4,21 @@
 // @export abi 4 options
 
 use self::limits::request_limits;
+use self::wire_codec::{
+    tag_kind_id,
+    tag_severity_id,
+    vfqi_write_header,
+    vfqi_write_slot_header,
+    vfqi_write_string,
+    vfqi_write_token,
+    vfrq_check_header,
+    vfrq_check_optional_claim,
+    vfrq_check_optional_span,
+    vfrq_write_header,
+    vfrx_check_header,
+    vfrx_validate_entries,
+    vfrx_write_header,
+};
 
 const BYTE_LAST_C0_CONTROL: u8 = 31;
 const BYTE_DEL: u8 = 127;
@@ -15,6 +30,13 @@ const U64_MAX: u64 = 18446744073709551615;
 const WORK_PER_INVOCATION_BYTE: u64 = 3;
 const WORK_PER_RECORD_BYTE: u64 = 4;
 const WORK_PER_NODE: u64 = 2;
+
+const STATUS_OK: u8 = 0;
+const META_ERR_COMPONENT_BYTES: u8 = 1;
+const META_ERR_INPUT_COUNT: u8 = 2;
+const META_ERR_BAD_ENTRY: u8 = 3;
+const PREFLIGHT_ERR_ARG_COUNT: u8 = 1;
+const PREFLIGHT_ERR_TEXT_BYTES: u8 = 2;
 
 fn str_byte(in s: Str, i: u64) -> u8 {
     let bytes = s.as_bytes();
@@ -225,45 +247,12 @@ pub fn forge_record_expected_len(
 // Mirrors `record::tag_kind` (0=Ident, 1=Punct, 2=IntLiteral, 3=StringLiteral,
 // 4..=6=Open(Paren/Bracket/Brace), 7..=9=Close(Paren/Bracket/Brace), 255=invalid).
 pub fn forge_tag_kind_id(kind: u8, delim: u8) -> u8 {
-    if kind <= 3 {
-        if delim == 0 {
-            return kind;
-        }
-        return 255;
-    }
-    if kind == 4 {
-        if delim == 0 {
-            return 4;
-        }
-        if delim == 1 {
-            return 5;
-        }
-        if delim == 2 {
-            return 6;
-        }
-        return 255;
-    }
-    if kind == 5 {
-        if delim == 0 {
-            return 7;
-        }
-        if delim == 1 {
-            return 8;
-        }
-        if delim == 2 {
-            return 9;
-        }
-        return 255;
-    }
-    255
+    tag_kind_id(kind, delim)
 }
 
 // Mirrors `record::tag_severity` (0=Error, 1=Warning, 2=Note, 255=invalid).
 pub fn forge_tag_severity_id(tag: u8) -> u8 {
-    if tag <= 2 {
-        return tag;
-    }
-    255
+    tag_severity_id(tag)
 }
 
 const BYTE_NUL: u8 = 0;
@@ -389,4 +378,274 @@ pub fn forge_quote_decode_min_bytes(
     };
     out_min.try_set(0, s4);
     true
+}
+
+// Mirrors `request::is_prefix` on normalized absolute guest paths.
+pub fn forge_mount_prefix(in a: Str, in b: Str) -> bool {
+    let alen = a.len();
+    let blen = b.len();
+    if alen == 0 || blen == 0 || alen > blen {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < alen {
+        if str_byte(a, i) != str_byte(b, i) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    if alen == 1 && str_byte(a, 0) == BYTE_SLASH {
+        return str_byte(b, 0) == BYTE_SLASH;
+    }
+    alen == blen || str_byte(b, alen) == BYTE_SLASH
+}
+
+// Symmetric overlap / nesting check (`is_prefix(a, b) || is_prefix(b, a)`).
+pub fn forge_mount_overlaps(in a: Str, in b: Str) -> bool {
+    forge_mount_prefix(a, b) || forge_mount_prefix(b, a)
+}
+
+// Mirrors `MacroRequest::admits_metering`.
+pub fn forge_admits_metering(fuel: u64, max_fuel: u64, peak: u64, max_memory_bytes: u64) -> bool {
+    fuel <= max_fuel && peak <= max_memory_bytes
+}
+
+// Mirrors `check_cap("wall_clock_backstop", ...)` comparing `(secs, subsec_nanos)`.
+pub fn forge_wall_clock_backstop_ok(secs: u64, nanos: u64, cap_secs: u64, cap_nanos: u64) -> bool {
+    if secs < cap_secs {
+        return true;
+    }
+    if secs > cap_secs {
+        return false;
+    }
+    nanos <= cap_nanos
+}
+
+// Mirrors `MacroRequest::validate_metadata` component, input-count, and entry checks.
+// Returns 0 = ok, 1 = component_bytes, 2 = input_count, 3 = bad entry.
+pub fn forge_metadata_check(
+    component_bytes: u64,
+    max_component_bytes: u64,
+    input_count: u64,
+    max_inputs: u64,
+    in entry: Str,
+    max_entry_bytes: u64,
+) -> u8 {
+    if component_bytes > max_component_bytes {
+        return META_ERR_COMPONENT_BYTES;
+    }
+    if input_count > max_inputs {
+        return META_ERR_INPUT_COUNT;
+    }
+    if !forge_entry_valid(entry, max_entry_bytes) {
+        return META_ERR_BAD_ENTRY;
+    }
+    STATUS_OK
+}
+
+// Mirrors `MacroRequest::preflight` argument count and invocation text sum checks.
+// Returns 0 = ok, 1 = argument_count, 2 = invocation_text_bytes.
+pub fn forge_preflight_text_sum(entry_len: u64, in arg_lens: Slice[u64], max_text: u64) -> u8 {
+    let n = arg_lens.len();
+    if n > max_text {
+        return PREFLIGHT_ERR_ARG_COUNT;
+    }
+    let mut total = entry_len;
+    if total > max_text {
+        return PREFLIGHT_ERR_TEXT_BYTES;
+    }
+    let mut i: u64 = 0;
+    while i < n {
+        let alen = match arg_lens.try_get(i) {
+            Some(v) => v,
+            None => 0
+        };
+        total = match safe_add_u64(total, alen) {
+            Some(v) => v,
+            None => return PREFLIGHT_ERR_TEXT_BYTES
+        };
+        if total > max_text {
+            return PREFLIGHT_ERR_TEXT_BYTES;
+        }
+        i = i +% 1;
+    }
+    STATUS_OK
+}
+
+// Mirrors `ApprovalContext::check_unique` on packed `u64` IDs (`DefId` or `PackageId`).
+// Returns true if all IDs are unique; otherwise writes the first duplicate's index
+// (matching input-order `BTreeSet::insert` detection) into `out_dup_index[0]`.
+pub fn forge_ids_unique(in ids: Slice[u64], inout out_dup_index: Slice[u64]) -> bool {
+    let n = ids.len();
+    let mut j: u64 = 1;
+    while j < n {
+        let cur = match ids.try_get(j) {
+            Some(v) => v,
+            None => 0
+        };
+        let mut i: u64 = 0;
+        while i < j {
+            let prev = match ids.try_get(i) {
+                Some(v) => v,
+                None => 0
+            };
+            if cur == prev {
+                if out_dup_index.len() >= 1 {
+                    out_dup_index.try_set(0, j);
+                }
+                return false;
+            }
+            i = i +% 1;
+        }
+        j = j +% 1;
+    }
+    true
+}
+
+// Slice F2 exports: VFQI / VFRX / VFRQ binary codec helpers.
+pub fn forge_vfqi_write_header(
+    kind: u8,
+    slots_len: u64,
+    args_len: u64,
+    inout dst: Slice[u8],
+) -> u64 {
+    vfqi_write_header(kind, slots_len, args_len, inout dst)
+}
+
+pub fn forge_vfqi_write_string(in s: Str, at: u64, inout dst: Slice[u8]) -> u64 {
+    vfqi_write_string(s, at, inout dst)
+}
+
+pub fn forge_vfqi_write_slot_header(
+    category: u8,
+    tokens_len: u64,
+    at: u64,
+    inout dst: Slice[u8],
+) -> u64 {
+    vfqi_write_slot_header(category, tokens_len, at, inout dst)
+}
+
+pub fn forge_vfqi_write_token(
+    kind: u8,
+    delim: u8,
+    has_span: bool,
+    span_file: u64,
+    span_start: u64,
+    span_end: u64,
+    in text: Str,
+    at: u64,
+    inout dst: Slice[u8],
+) -> u64 {
+    vfqi_write_token(kind, delim, has_span, span_file, span_start, span_end, text, at, inout dst)
+}
+
+pub fn forge_vfrx_write_header(
+    in key: Slice[u8],
+    fuel: u64,
+    peak_mem: u64,
+    n_tokens: u64,
+    n_diags: u64,
+    n_scopes: u64,
+    n_text: u64,
+    n_stdout: u64,
+    n_stderr: u64,
+    inout dst: Slice[u8],
+) -> bool {
+    vfrx_write_header(
+        key,
+        fuel,
+        peak_mem,
+        n_tokens,
+        n_diags,
+        n_scopes,
+        n_text,
+        n_stdout,
+        n_stderr,
+        inout dst,
+    )
+}
+
+pub fn forge_vfrx_check_header(
+    in bytes: Slice[u8],
+    max_record_bytes: u64,
+    max_tokens: u64,
+    max_diags: u64,
+    max_total_scopes: u64,
+    max_text_bytes: u64,
+    max_stdio_bytes: u64,
+    inout dst_counts: Slice[u64],
+) -> u8 {
+    vfrx_check_header(
+        bytes,
+        max_record_bytes,
+        max_tokens,
+        max_diags,
+        max_total_scopes,
+        max_text_bytes,
+        max_stdio_bytes,
+        inout dst_counts,
+    )
+}
+
+pub fn forge_vfrx_validate_entries(
+    in bytes: Slice[u8],
+    n_tokens: u64,
+    n_diags: u64,
+    n_scopes: u64,
+    n_text: u64,
+    max_scopes_per_token: u64,
+    max_text_bytes: u64,
+    inout dst_detail: Slice[u64],
+) -> u8 {
+    vfrx_validate_entries(
+        bytes,
+        n_tokens,
+        n_diags,
+        n_scopes,
+        n_text,
+        max_scopes_per_token,
+        max_text_bytes,
+        inout dst_detail,
+    )
+}
+
+pub fn forge_vfrq_write_header(
+    in key: Slice[u8],
+    fuel: u64,
+    peak_mem: u64,
+    items: u64,
+    diagnostics: u64,
+    stdout: u64,
+    stderr: u64,
+    inout dst: Slice[u8],
+) -> bool {
+    vfrq_write_header(key, fuel, peak_mem, items, diagnostics, stdout, stderr, inout dst)
+}
+
+pub fn forge_vfrq_check_header(
+    in bytes: Slice[u8],
+    max_record_bytes: u64,
+    max_items: u64,
+    max_diags: u64,
+    max_stdio: u64,
+    max_work: u64,
+    inout dst_counts: Slice[u64],
+) -> u8 {
+    vfrq_check_header(
+        bytes,
+        max_record_bytes,
+        max_items,
+        max_diags,
+        max_stdio,
+        max_work,
+        inout dst_counts,
+    )
+}
+
+pub fn forge_vfrq_check_optional_span(in bytes: Slice[u8], at: u64) -> u8 {
+    vfrq_check_optional_span(bytes, at)
+}
+
+pub fn forge_vfrq_check_optional_claim(in bytes: Slice[u8], at: u64) -> u8 {
+    vfrq_check_optional_claim(bytes, at)
 }

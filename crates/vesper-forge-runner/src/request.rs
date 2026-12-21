@@ -145,22 +145,41 @@ impl MacroRequest {
     }
 
     pub(crate) fn admits_metering(&self, fuel: u64, peak: u64) -> bool {
-        fuel <= self.limits.fuel && peak <= self.limits.max_memory_bytes as u64
+        crate::ported::binding::forge_admits_metering(
+            fuel,
+            self.limits.fuel,
+            peak,
+            self.limits.max_memory_bytes as u64,
+        )
     }
 
     /// Bound data before hashing a component, copying names or resolving
     /// paths, even when constructing a quotation binding.
     pub(crate) fn validate_metadata(&self) -> Result<(), RequestError> {
-        check_cap(
-            "component_bytes",
-            self.component.len() as u128,
-            MAX_COMPONENT_BYTES as u128,
-        )?;
-        check_cap("input_count", self.inputs.len() as u128, MAX_INPUTS as u128)?;
-        if self.entry.len() > MAX_ENTRY_BYTES
-            || !crate::ported::binding::forge_entry_valid(&self.entry, MAX_ENTRY_BYTES as u64)
-        {
-            return Err(RequestError::BadEntry);
+        match crate::ported::binding::forge_metadata_check(
+            self.component.len() as u64,
+            MAX_COMPONENT_BYTES as u64,
+            self.inputs.len() as u64,
+            MAX_INPUTS as u64,
+            &self.entry,
+            MAX_ENTRY_BYTES as u64,
+        ) {
+            META_OK => {}
+            META_ERR_COMPONENT_BYTES => {
+                return Err(RequestError::LimitAboveCap {
+                    field: "component_bytes",
+                    value: self.component.len() as u128,
+                    cap: MAX_COMPONENT_BYTES as u128,
+                });
+            }
+            META_ERR_INPUT_COUNT => {
+                return Err(RequestError::LimitAboveCap {
+                    field: "input_count",
+                    value: self.inputs.len() as u128,
+                    cap: MAX_INPUTS as u128,
+                });
+            }
+            _ => return Err(RequestError::BadEntry),
         }
         for i in &self.inputs {
             check_cap(
@@ -180,34 +199,51 @@ impl MacroRequest {
             .limits
             .transport
             .max_text_bytes
-            .min(caps.transport.max_text_bytes) as u128;
-        check_cap("argument_count", self.args.len() as u128, max_text)?;
-        let text =
-            self.entry.len() as u128 + self.args.iter().map(|s| s.len() as u128).sum::<u128>();
-        check_cap("invocation_text_bytes", text, max_text)
+            .min(caps.transport.max_text_bytes);
+        let arg_lens: Vec<u64> = self.args.iter().map(|s| s.len() as u64).collect();
+        match crate::ported::binding::forge_preflight_text_sum(
+            self.entry.len() as u64,
+            &arg_lens,
+            max_text as u64,
+        ) {
+            PREFLIGHT_OK => Ok(()),
+            PREFLIGHT_ERR_ARG_COUNT => Err(RequestError::LimitAboveCap {
+                field: "argument_count",
+                value: self.args.len() as u128,
+                cap: max_text as u128,
+            }),
+            _ => {
+                let text = self.entry.len() as u128
+                    + self.args.iter().map(|s| s.len() as u128).sum::<u128>();
+                Err(RequestError::LimitAboveCap {
+                    field: "invocation_text_bytes",
+                    value: text,
+                    cap: max_text as u128,
+                })
+            }
+        }
     }
 
     /// Check limits and the sandbox's mount layout rules before snapshot or
     /// cache lookup, even for a request prepared by another runner.
     pub fn validate(&self, caps: &RunnerLimits) -> Result<(), RequestError> {
         self.preflight(caps)?;
-        let out = guest_components(OUTPUT_GUEST_PATH).expect("constant is valid");
-        let mut seen: Vec<(&str, Vec<&str>)> = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
         for i in &self.inputs {
             let bad = |reason: &str| RequestError::Mount {
                 guest_path: i.guest_path.clone(),
                 reason: reason.to_owned(),
             };
-            let parts = guest_components(&i.guest_path).map_err(bad)?;
-            if is_prefix(&parts, &out) || is_prefix(&out, &parts) {
+            guest_components(&i.guest_path).map_err(bad)?;
+            if crate::ported::binding::forge_mount_overlaps(&i.guest_path, OUTPUT_GUEST_PATH) {
                 return Err(bad("overlaps the output mount"));
             }
-            for (other, other_parts) in &seen {
-                if is_prefix(other_parts, &parts) || is_prefix(&parts, other_parts) {
+            for other in &seen {
+                if crate::ported::binding::forge_mount_overlaps(other, &i.guest_path) {
                     return Err(bad(&format!("nests with {other}")));
                 }
             }
-            seen.push((&i.guest_path, parts));
+            seen.push(&i.guest_path);
         }
         let l = &self.limits;
         let t = &l.transport;
@@ -280,12 +316,18 @@ impl MacroRequest {
         ];
         check_limits(l, &transport)?;
         check_limits(l, &execution)?;
-        // A Duration's nanosecond count can exceed a machine word.
-        check_cap(
-            "wall_clock_backstop",
-            l.wall_clock_backstop.as_nanos(),
-            caps.max_wall_clock_backstop.as_nanos(),
-        )?;
+        if !crate::ported::binding::forge_wall_clock_backstop_ok(
+            l.wall_clock_backstop.as_secs(),
+            u64::from(l.wall_clock_backstop.subsec_nanos()),
+            caps.max_wall_clock_backstop.as_secs(),
+            u64::from(caps.max_wall_clock_backstop.subsec_nanos()),
+        ) {
+            return Err(RequestError::LimitAboveCap {
+                field: "wall_clock_backstop",
+                value: l.wall_clock_backstop.as_nanos(),
+                cap: caps.max_wall_clock_backstop.as_nanos(),
+            });
+        }
         // Even at the caps, a maximal record must stay storable.
         let worst = worst_case_record(&self.record_limits(caps));
         if worst.is_none_or(|w| w > caps.max_record_bytes) {
@@ -298,6 +340,11 @@ impl MacroRequest {
     }
 }
 
+const META_OK: u8 = 0;
+const META_ERR_COMPONENT_BYTES: u8 = 1;
+const META_ERR_INPUT_COUNT: u8 = 2;
+const PREFLIGHT_OK: u8 = 0;
+const PREFLIGHT_ERR_ARG_COUNT: u8 = 1;
 const LIMITS_PER_CHECK: usize = 7;
 const ZERO_FIELDS: [&str; 4] = [
     "fuel",
@@ -363,10 +410,6 @@ fn guest_components(path: &str) -> Result<Vec<&str>, &'static str> {
         2 => Err("is the root"),
         _ => Err("not normalized"),
     }
-}
-
-fn is_prefix(a: &[&str], b: &[&str]) -> bool {
-    a.len() <= b.len() && a.iter().zip(b).all(|(x, y)| x == y)
 }
 
 fn worst_case_record(l: &RecordLimits) -> Option<usize> {
@@ -625,6 +668,300 @@ mod port_differential {
                 8,
             ) as usize,
             HEADER + 3 * TOKEN + 2 * DIAGNOSTIC + 5 * SCOPE + 40 + 12 + 8
+        );
+    }
+
+    #[test]
+    fn slice_f1_validation_matches_rust_reference() {
+        fn is_prefix_ref(a: &str, b: &str) -> bool {
+            if a.is_empty() || b.is_empty() {
+                return false;
+            }
+            let ap: Vec<&str> = a[1..].split('/').collect();
+            let bp: Vec<&str> = b[1..].split('/').collect();
+            if a == "/" {
+                return b.starts_with('/');
+            }
+            ap.len() <= bp.len() && ap.iter().zip(&bp).all(|(x, y)| x == y)
+        }
+
+        let pairs = [
+            ("/in", "/in"),
+            ("/in", "/in/sub"),
+            ("/in/sub", "/in"),
+            ("/in", "/input"),
+            ("/a/b", "/a/c"),
+            ("/out", "/out/x"),
+            ("/out", "/output"),
+            ("/", "/in"),
+            ("", "/in"),
+            ("/in", ""),
+        ];
+        for (a, b) in pairs {
+            assert_eq!(
+                crate::ported::binding::forge_mount_prefix(a, b),
+                is_prefix_ref(a, b),
+                "mount_prefix mismatch for ({a:?}, {b:?})"
+            );
+            assert_eq!(
+                crate::ported::binding::forge_mount_overlaps(a, b),
+                is_prefix_ref(a, b) || is_prefix_ref(b, a),
+                "mount_overlaps mismatch for ({a:?}, {b:?})"
+            );
+        }
+
+        for (fuel, max_fuel, peak, max_mem) in [
+            (0, 0, 0, 0),
+            (10, 10, 20, 20),
+            (11, 10, 20, 20),
+            (10, 10, 21, 20),
+            (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(
+                crate::ported::binding::forge_admits_metering(fuel, max_fuel, peak, max_mem),
+                fuel <= max_fuel && peak <= max_mem
+            );
+        }
+
+        for (s, ns, cs, cns) in [
+            (0, 0, 0, 0),
+            (1, 0, 1, 0),
+            (1, 500, 1, 499),
+            (1, 499, 1, 500),
+            (2, 0, 1, 999_999_999),
+            (1, 999_999_999, 2, 0),
+            (u64::MAX, 0, u64::MAX, 1),
+        ] {
+            assert_eq!(
+                crate::ported::binding::forge_wall_clock_backstop_ok(s, ns, cs, cns),
+                (s, ns) <= (cs, cns)
+            );
+        }
+
+        for (comp, inputs, entry, expected) in [
+            (10u64, 0u64, "expand", META_OK),
+            (
+                MAX_COMPONENT_BYTES as u64 + 1,
+                0,
+                "expand",
+                META_ERR_COMPONENT_BYTES,
+            ),
+            (10, MAX_INPUTS as u64 + 1, "expand", META_ERR_INPUT_COUNT),
+            (10, 0, "", 3u8),
+            (10, 0, "bad\x00entry", 3u8),
+        ] {
+            assert_eq!(
+                crate::ported::binding::forge_metadata_check(
+                    comp,
+                    MAX_COMPONENT_BYTES as u64,
+                    inputs,
+                    MAX_INPUTS as u64,
+                    entry,
+                    MAX_ENTRY_BYTES as u64,
+                ),
+                expected
+            );
+        }
+
+        for (entry_len, args, max_text, expected) in [
+            (4u64, vec![], 4u64, PREFLIGHT_OK),
+            (4, vec![1, 2, 3], 10, PREFLIGHT_OK),
+            (4, vec![1, 2, 4], 10, 2u8),
+            (0, vec![0, 0, 0], 2, PREFLIGHT_ERR_ARG_COUNT),
+            (u64::MAX, vec![1], u64::MAX, 2u8),
+            (1, vec![u64::MAX], u64::MAX, 2u8),
+        ] {
+            assert_eq!(
+                crate::ported::binding::forge_preflight_text_sum(entry_len, &args, max_text),
+                expected
+            );
+        }
+
+        for ids in [
+            vec![],
+            vec![42u64],
+            vec![1, 2, 3, 4],
+            vec![1, 2, 1, 3, 2],
+            vec![10, 20, 30, 30],
+            vec![u64::MAX, 0, u64::MAX],
+        ] {
+            let mut seen = BTreeSet::new();
+            let expected_dup = ids.iter().position(|id| !seen.insert(*id));
+            let mut dup = [99u64; 1];
+            let unique = crate::ported::binding::forge_ids_unique(&ids, &mut dup);
+            assert_eq!(unique, expected_dup.is_none());
+            if let Some(idx) = expected_dup {
+                assert_eq!(dup[0] as usize, idx);
+            }
+        }
+    }
+
+    #[test]
+    fn slice_f2_codecs_match_rust_reference() {
+        // VFQI header, string, slot header, and token byte-for-byte check.
+        let mut buf = vec![0u8; 64];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"VFQI");
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&2u32.to_le_bytes());
+        expected.extend_from_slice(&3u32.to_le_bytes());
+        expected.extend_from_slice(&4u32.to_le_bytes());
+        expected.extend_from_slice(b"main");
+        expected.push(0);
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.push(0);
+        expected.push(0);
+        expected.push(1);
+        expected.extend_from_slice(&7u32.to_le_bytes());
+        expected.extend_from_slice(&8u32.to_le_bytes());
+        expected.extend_from_slice(&9u32.to_le_bytes());
+        expected.extend_from_slice(&2u32.to_le_bytes());
+        expected.extend_from_slice(b"hi");
+
+        let mut at = crate::ported::binding::forge_vfqi_write_header(1, 2, 3, &mut buf);
+        assert_eq!(at, 17);
+        at = crate::ported::binding::forge_vfqi_write_string("main", at, &mut buf);
+        at = crate::ported::binding::forge_vfqi_write_slot_header(0, 1, at, &mut buf);
+        at =
+            crate::ported::binding::forge_vfqi_write_token(0, 0, true, 7, 8, 9, "hi", at, &mut buf);
+        assert_eq!(&buf[..at as usize], expected.as_slice());
+
+        // Hostile VFQI inputs return 0 cleanly.
+        assert_eq!(
+            crate::ported::binding::forge_vfqi_write_header(9, 0, 0, &mut buf),
+            0
+        );
+        assert_eq!(
+            crate::ported::binding::forge_vfqi_write_slot_header(1, 0, 0, &mut buf),
+            0
+        );
+        assert_eq!(
+            crate::ported::binding::forge_vfqi_write_token(0, 1, false, 0, 0, 0, "x", 0, &mut buf),
+            0
+        );
+
+        // VFRX header write/check round-trip and hostile truncation/bad-magic/schema.
+        let key = [0xABu8; crate::wire::KEY_BYTES];
+        let mut hdr = vec![0u8; HEADER];
+        assert!(crate::ported::binding::forge_vfrx_write_header(
+            &key, 42, 4096, 0, 0, 0, 0, 0, 0, &mut hdr
+        ));
+        let mut counts = [0u64; 8];
+        assert_eq!(
+            crate::ported::binding::forge_vfrx_check_header(
+                &hdr,
+                4096,
+                8,
+                2,
+                4,
+                64,
+                16,
+                &mut counts
+            ),
+            0
+        );
+        assert_eq!(counts[0], 42);
+        assert_eq!(counts[1], 4096);
+        assert_eq!(&counts[2..], &[0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            crate::ported::binding::forge_vfrx_check_header(
+                &hdr[..10],
+                4096,
+                8,
+                2,
+                4,
+                64,
+                16,
+                &mut counts
+            ),
+            2
+        );
+        let mut bad_magic = hdr.clone();
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(
+            crate::ported::binding::forge_vfrx_check_header(
+                &bad_magic,
+                4096,
+                8,
+                2,
+                4,
+                64,
+                16,
+                &mut counts
+            ),
+            3
+        );
+        let mut bad_schema = hdr.clone();
+        bad_schema[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(
+            crate::ported::binding::forge_vfrx_check_header(
+                &bad_schema,
+                4096,
+                8,
+                2,
+                4,
+                64,
+                16,
+                &mut counts
+            ),
+            4
+        );
+        assert_eq!(counts[0], 99);
+
+        // VFRQ header write/check and optional span/claim checks.
+        let mut qhdr = vec![0u8; 72];
+        assert!(crate::ported::binding::forge_vfrq_write_header(
+            &key, 7, 1024, 0, 0, 0, 0, &mut qhdr
+        ));
+        let mut qcounts = [0u64; 6];
+        assert_eq!(
+            crate::ported::binding::forge_vfrq_check_header(
+                &qhdr,
+                4096,
+                8,
+                2,
+                16,
+                10_000,
+                &mut qcounts
+            ),
+            0
+        );
+        assert_eq!(qcounts[0], 7);
+        assert_eq!(qcounts[1], 1024);
+
+        let absent_span = [0u8; 13];
+        let mut noncanon_span = [0u8; 13];
+        noncanon_span[12] = 1;
+        let mut bad_flag_span = [2u8; 13];
+        bad_flag_span[1..].fill(0);
+        assert_eq!(
+            crate::ported::binding::forge_vfrq_check_optional_span(&absent_span, 0),
+            0
+        );
+        assert_eq!(
+            crate::ported::binding::forge_vfrq_check_optional_span(&noncanon_span, 0),
+            2
+        );
+        assert_eq!(
+            crate::ported::binding::forge_vfrq_check_optional_span(&bad_flag_span, 0),
+            1
+        );
+        assert_eq!(
+            crate::ported::binding::forge_vfrq_check_optional_span(&absent_span[..5], 0),
+            3
+        );
+
+        let absent_claim = [0u8; 9];
+        let mut noncanon_claim = [0u8; 9];
+        noncanon_claim[8] = 1;
+        assert_eq!(
+            crate::ported::binding::forge_vfrq_check_optional_claim(&absent_claim, 0),
+            0
+        );
+        assert_eq!(
+            crate::ported::binding::forge_vfrq_check_optional_claim(&noncanon_claim, 0),
+            2
         );
     }
 

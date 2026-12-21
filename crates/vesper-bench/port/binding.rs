@@ -753,6 +753,7 @@ impl Abi for crate::port::WireErr {
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::AnalysisOut as Abi>::WORDS == 21);
 const _: () = assert!(<crate::port::BpBounds as Abi>::WORDS == 4);
 const _: () = assert!(<crate::port::CausalErr as Abi>::WORDS == 3);
@@ -802,6 +803,7 @@ unsafe extern "C" {
     fn vesper_bench_classify_differences(segments: *mut u64, max_difference: i64) -> i64;
     fn vesper_bench_classify_samples(segments: *mut u64, operations: i64, max_difference: i64) -> i64;
     fn vesper_bench_compare_endpoint(endpoint_hi: i64, endpoint_lo: i64, operations: i64, max_difference: i64) -> i64;
+    fn vesper_bench_env_padding_value(bytes: i64) -> i64;
     fn vesper_bench_evaluate_evidence_requirement(result: *mut u64, requirement: *mut u64) -> i64;
     fn vesper_bench_exact_paired_differences(samples: *mut u64, fail: *mut u64) -> i64;
     fn vesper_bench_experiment_run(result: *mut u64, elapsed: i64, delay: i64, progress: i64, fail: *mut u64) -> i64;
@@ -813,6 +815,7 @@ unsafe extern "C" {
     fn vesper_bench_layout_plan(result: *mut u64, seed: i64, run: i64) -> i64;
     fn vesper_bench_layout_sample(result: *mut u64, pairs: *mut u64, fail: *mut u64) -> i64;
     fn vesper_bench_layout_survival(result: *mut u64, per_layout: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_bench_layout_verdict_survives(verdict: i64) -> i64;
     fn vesper_bench_mann_whitney_exact(result: *mut u64, first: *mut u64, second: *mut u64, fail: *mut u64) -> i64;
     fn vesper_bench_mann_whitney_exact_with_ties(result: *mut u64, first: *mut u64, second: *mut u64, fail: *mut u64) -> i64;
     fn vesper_bench_mann_whitney_ranks(result: *mut u64, first: *mut u64, second: *mut u64, fail: *mut u64) -> i64;
@@ -820,6 +823,8 @@ unsafe extern "C" {
     fn vesper_bench_median_i64(values: *mut u64) -> i64;
     fn vesper_bench_median_run(result: *mut u64, runs: *mut u64) -> i64;
     fn vesper_bench_modular_counter_delta(start: i64, end: i64, width_bits: i64, fail: *mut u64) -> i64;
+    fn vesper_bench_offset_buffer_capacity(len: i64, page_offset: i64, fail: *mut u64) -> i64;
+    fn vesper_bench_offset_buffer_start(base: i64, page_offset: i64, fail: *mut u64) -> i64;
     fn vesper_bench_paired_sample_new(result: *mut u64, baseline: i64, candidate: i64, operations: i64, fail: *mut u64) -> i64;
     fn vesper_bench_paired_samples_confidence_set(samples: *mut u64, fail: *mut u64) -> i64;
     fn vesper_bench_parse_attribute(result: *mut u64, source: *mut u64, fail: *mut u64) -> i64;
@@ -831,7 +836,10 @@ unsafe extern "C" {
     fn vesper_bench_signed_rank_exact(result: *mut u64, differences: *mut u64, fail: *mut u64) -> i64;
     fn vesper_bench_signed_rank_exact_paired_samples(result: *mut u64, samples: *mut u64, fail: *mut u64) -> i64;
     fn vesper_bench_unavailable_evidence(result: *mut u64, requirement: *mut u64) -> i64;
+    fn vesper_bench_validate_causal_config(speedups_pct: *mut u64, repetitions: i64, fail: *mut u64) -> i64;
+    fn vesper_bench_validate_causal_names(bytes: *mut u64, lens: *mut u64, limit: i64, fail: *mut u64) -> i64;
     fn vesper_bench_validate_config(epochs: i64, warmup_epochs: i64, operations_per_window: i64, max_total_calls: i64, max_elapsed_nanos: i64, fail: *mut u64) -> i64;
+    fn vesper_bench_validate_layout_runs(layouts: i64, fail: *mut u64) -> i64;
     fn vesper_bench_walsh_pseudomedian(result: *mut u64, differences: *mut u64, fail: *mut u64) -> i64;
     fn vesper_bench_wire_decode(result: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_bench_wire_encode(wire: *mut u64, fail: *mut u64) -> i64;
@@ -901,6 +909,15 @@ pub fn compare_endpoint(endpoint_hi: u64, endpoint_lo: u64, operations: u64, max
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_bench_compare_endpoint(endpoint_hi as i64, endpoint_lo as i64, operations as i64, max_difference as i64) };
     raw
+}
+
+/// Calls `env_padding_value` of the Vesper library `bench` (`vesper_bench_env_padding_value`).
+pub fn env_padding_value(bytes: u32) -> Vec<u8> {
+    // SAFETY: `vesper_bench_env_padding_value` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_env_padding_value(bytes as i64) };
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `evaluate_evidence_requirement` of the Vesper library `bench` (`vesper_bench_evaluate_evidence_requirement`).
@@ -1055,6 +1072,15 @@ pub fn layout_survival(per_layout: &[crate::port::Sample]) -> Result<crate::port
     }
 }
 
+/// Calls `layout_verdict_survives` of the Vesper library `bench` (`vesper_bench_layout_verdict_survives`).
+pub fn layout_verdict_survives(verdict: u64) -> bool {
+    // SAFETY: `vesper_bench_layout_verdict_survives` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_layout_verdict_survives(verdict as i64) };
+    raw != 0
+}
+
 /// Calls `mann_whitney_exact` of the Vesper library `bench` (`vesper_bench_mann_whitney_exact`).
 pub fn mann_whitney_exact(first: &[u64], second: &[u64]) -> Result<crate::port::ExactMw, crate::port::PortError> {
     let mut result = [0u64; 3];
@@ -1144,6 +1170,34 @@ pub fn modular_counter_delta(start: u64, end: u64, width_bits: u8) -> Result<u64
         0 => Ok(raw as u64),
         1 => Err(<crate::port::PortError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_bench_modular_counter_delta"),
+    }
+}
+
+/// Calls `offset_buffer_capacity` of the Vesper library `bench` (`vesper_bench_offset_buffer_capacity`).
+pub fn offset_buffer_capacity(len: usize, page_offset: u32) -> Result<usize, crate::port::PortError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_bench_offset_buffer_capacity` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_offset_buffer_capacity(len as i64, page_offset as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as usize),
+        1 => Err(<crate::port::PortError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_bench_offset_buffer_capacity"),
+    }
+}
+
+/// Calls `offset_buffer_start` of the Vesper library `bench` (`vesper_bench_offset_buffer_start`).
+pub fn offset_buffer_start(base: usize, page_offset: u32) -> Result<usize, crate::port::PortError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_bench_offset_buffer_start` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_offset_buffer_start(base as i64, page_offset as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as usize),
+        1 => Err(<crate::port::PortError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_bench_offset_buffer_start"),
     }
 }
 
@@ -1300,6 +1354,34 @@ pub fn unavailable_evidence(requirement: crate::port::EvidenceRequirement) -> cr
     <crate::port::UnavailableEvidence as Abi>::get(&result[0..])
 }
 
+/// Calls `validate_causal_config` of the Vesper library `bench` (`vesper_bench_validate_causal_config`).
+pub fn validate_causal_config(speedups_pct: &[u64], repetitions: usize) -> Result<(), crate::port::PortError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_bench_validate_causal_config` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(speedups_pct, |view_speedups_pct| unsafe { vesper_bench_validate_causal_config(view_speedups_pct, repetitions as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::PortError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_bench_validate_causal_config"),
+    }
+}
+
+/// Calls `validate_causal_names` of the Vesper library `bench` (`vesper_bench_validate_causal_names`).
+pub fn validate_causal_names(bytes: &[u8], lens: &[u64], limit: usize) -> Result<(), crate::port::PortError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_bench_validate_causal_names` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(lens, |view_lens| unsafe { vesper_bench_validate_causal_names(view_bytes, view_lens, limit as i64, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::PortError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_bench_validate_causal_names"),
+    }
+}
+
 /// Calls `validate_config` of the Vesper library `bench` (`vesper_bench_validate_config`).
 pub fn validate_config(epochs: usize, warmup_epochs: usize, operations_per_window: usize, max_total_calls: usize, max_elapsed_nanos: u64) -> Result<usize, crate::port::PortError> {
     let mut fail = [0u64; 3];
@@ -1311,6 +1393,20 @@ pub fn validate_config(epochs: usize, warmup_epochs: usize, operations_per_windo
         0 => Ok(raw as usize),
         1 => Err(<crate::port::PortError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_bench_validate_config"),
+    }
+}
+
+/// Calls `validate_layout_runs` of the Vesper library `bench` (`vesper_bench_validate_layout_runs`).
+pub fn validate_layout_runs(layouts: usize) -> Result<(), crate::port::PortError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_bench_validate_layout_runs` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_validate_layout_runs(layouts as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::PortError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_bench_validate_layout_runs"),
     }
 }
 

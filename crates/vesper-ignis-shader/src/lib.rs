@@ -18,13 +18,10 @@ use vesper_loom_sandbox::{ResourceLimits, SandboxError, compiler::CompilerGuest}
 #[cfg(feature = "vesper-wgsl")]
 pub use wgsl::{Compilation, wgsl_compile_entry, wgsl_positive_viewport};
 
-#[cfg(not(vesper_port))]
-const MAX_SOURCE: usize = 1 << 20;
+pub(crate) const MAX_SOURCE: usize = 1 << 20;
 const MAX_GUEST: usize = 64 << 20;
-#[cfg(not(vesper_port))]
-const MAX_ENTRY: usize = 256;
-#[cfg(not(vesper_port))]
-const MAX_ENTRIES: usize = 32;
+pub(crate) const MAX_ENTRY: usize = 256;
+pub(crate) const MAX_ENTRIES: usize = 32;
 const MAX_OUTPUT: usize = 32 << 20;
 const MEMORY: usize = 512 << 20;
 const FUEL: u64 = 10_000_000_000;
@@ -127,25 +124,7 @@ impl Compiler {
         #[cfg(vesper_port)]
         crate::port::validate_request(source, entries)?;
         #[cfg(not(vesper_port))]
-        {
-            if source.is_empty() || source.len() > MAX_SOURCE || source.contains('\0') {
-                return Err(Error::Request("invalid shader source size or embedded NUL"));
-            }
-            if !(1..=MAX_ENTRIES).contains(&entries.len()) {
-                return Err(Error::Request("invalid shader entry count"));
-            }
-            for (i, name) in entries.iter().enumerate() {
-                if name.is_empty()
-                    || name.len() > MAX_ENTRY
-                    || entries[..i].contains(name)
-                    || !name.bytes().enumerate().all(|(j, c)| {
-                        c == b'_' || c.is_ascii_alphabetic() || (j > 0 && c.is_ascii_digit())
-                    })
-                {
-                    return Err(Error::Request("invalid or repeated shader entry"));
-                }
-            }
-        }
+        validate_request_rust(source, entries)?;
         let mut h = blake3::Hasher::new_derive_key(DOMAIN);
         h.update(self.identity.as_bytes());
         h.update(targets.argument().as_bytes());
@@ -221,4 +200,27 @@ impl Compiler {
         file.persist(path).map_err(|e| Error::Io(e.error))?;
         Ok(bundle)
     }
+}
+
+#[cfg(any(test, not(vesper_port)))]
+pub(crate) fn validate_request_rust(source: &str, entries: &[&str]) -> Result<(), Error> {
+    if source.is_empty() || source.len() > MAX_SOURCE || source.contains('\0') {
+        return Err(Error::Request("invalid shader source size or embedded NUL"));
+    }
+    if !(1..=MAX_ENTRIES).contains(&entries.len()) {
+        return Err(Error::Request("invalid shader entry count"));
+    }
+    for (i, name) in entries.iter().enumerate() {
+        if name.is_empty()
+            || name.len() > MAX_ENTRY
+            || entries[..i].contains(name)
+            || !name
+                .bytes()
+                .enumerate()
+                .all(|(j, c)| c == b'_' || c.is_ascii_alphabetic() || (j > 0 && c.is_ascii_digit()))
+        {
+            return Err(Error::Request("invalid or repeated shader entry"));
+        }
+    }
+    Ok(())
 }

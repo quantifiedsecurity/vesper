@@ -7,15 +7,15 @@ use spirv::{ExecutionModel, Op};
 const MAGIC: &[u8] = b"IGNIS01\0";
 #[cfg(any(test, not(vesper_port)))]
 const VERSION_1_6: u32 = 0x0001_0600;
-#[cfg(not(vesper_port))]
+#[cfg(any(test, not(vesper_port)))]
 const HEADER_WORDS: usize = 5;
 #[cfg(any(test, not(vesper_port)))]
 const OPCODE_BITS: u32 = 16;
-#[cfg(not(vesper_port))]
+#[cfg(any(test, not(vesper_port)))]
 const UNIFORM: &str = "uniform";
-#[cfg(not(vesper_port))]
+#[cfg(any(test, not(vesper_port)))]
 const VECTOR: &str = "vector";
-#[cfg(not(vesper_port))]
+#[cfg(any(test, not(vesper_port)))]
 const SCALAR: &str = "scalar";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +74,11 @@ fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
 
 #[cfg(not(vesper_port))]
 fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
+    check_spirv_rust(bytes, entry)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+pub(crate) fn check_spirv_rust(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
     let words = words(bytes)?;
     if !matches!(
         words.get(..HEADER_WORDS),
@@ -96,6 +101,9 @@ fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
         let [_, model, _, name @ ..] = instruction else {
             return Err(Error::Artifact("invalid OpEntryPoint"));
         };
+        if name.is_empty() {
+            return Err(Error::Artifact("invalid OpEntryPoint"));
+        }
         let bytes: Vec<_> = name.iter().flat_map(|w| w.to_le_bytes()).collect();
         if bytes.split(|b| *b == 0).next() != Some(entry.as_bytes()) || !bytes.contains(&0) {
             continue;
@@ -126,6 +134,11 @@ use crate::port::{accepts_reflected_stage, blob};
 
 #[cfg(not(vesper_port))]
 fn accepts_reflected_stage(stage: &str, reported: Option<&Value>) -> bool {
+    accepts_reflected_stage_rust(stage, reported)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+pub(crate) fn accepts_reflected_stage_rust(stage: &str, reported: Option<&Value>) -> bool {
     match reported {
         Some(value) => value == stage,
         None => matches!(
@@ -137,6 +150,11 @@ fn accepts_reflected_stage(stage: &str, reported: Option<&Value>) -> bool {
 
 #[cfg(not(vesper_port))]
 fn blob<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    blob_rust(data)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+pub(crate) fn blob_rust<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
     let error = || Error::Artifact("truncated Slang artifact");
     let (size, rest) = data.split_first_chunk().ok_or_else(error)?;
     let (part, rest) = rest
@@ -147,6 +165,12 @@ fn blob<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
     }
     *data = rest;
     Ok(part)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+pub(crate) fn bundle_body_rust(data: &[u8]) -> Result<&[u8], Error> {
+    data.strip_prefix(MAGIC)
+        .ok_or(Error::Artifact("unknown Slang protocol"))
 }
 
 impl Bundle {
@@ -164,9 +188,7 @@ impl Bundle {
         #[cfg(vesper_port)]
         let mut data = crate::port::bundle_body(data)?;
         #[cfg(not(vesper_port))]
-        let mut data = data
-            .strip_prefix(MAGIC)
-            .ok_or(Error::Artifact("unknown Slang protocol"))?;
+        let mut data = bundle_body_rust(data)?;
         let mut artifacts = Vec::new();
         let mut stages = Vec::new();
         for &target in targets {
@@ -259,38 +281,43 @@ impl Artifact {
 
     #[cfg(not(vesper_port))]
     fn matches(&self, expected: &WireRecord<'_>) -> bool {
-        let Some(param) = self.reflection["parameters"]
-            .as_array()
-            .and_then(|p| p.iter().find(|v| v["name"] == expected.parameter))
-        else {
-            return false;
-        };
-        let record = &param["type"]["resultType"];
-        let Some(fields) = record["fields"].as_array() else {
-            return false;
-        };
-        if !record["sizes"].as_array().is_some_and(|sizes| {
-            sizes
-                .iter()
-                .any(|s| s["kind"] == UNIFORM && s["value"] == expected.size)
-        }) || fields.len() != expected.fields.len()
-        {
-            return false;
-        }
-        fields.iter().zip(expected.fields).all(|(actual, want)| {
-            let ty = &actual["type"];
-            let shape = if ty["kind"] == VECTOR {
-                ty["elementCount"] == want.lanes && ty["elementType"]["scalarType"] == want.scalar
-            } else {
-                want.lanes == 1 && ty["kind"] == SCALAR && ty["scalarType"] == want.scalar
-            };
-            shape
-                && actual["name"] == want.name
-                && actual["binding"]["kind"] == UNIFORM
-                && actual["binding"]["offset"] == want.offset
-                && actual["binding"]["size"] == want.bytes
-        })
+        matches_reflection_rust(&self.reflection, expected)
     }
+}
+
+#[cfg(any(test, not(vesper_port)))]
+pub(crate) fn matches_reflection_rust(reflection: &Value, expected: &WireRecord<'_>) -> bool {
+    let Some(param) = reflection["parameters"]
+        .as_array()
+        .and_then(|p| p.iter().find(|v| v["name"] == expected.parameter))
+    else {
+        return false;
+    };
+    let record = &param["type"]["resultType"];
+    let Some(fields) = record["fields"].as_array() else {
+        return false;
+    };
+    if !record["sizes"].as_array().is_some_and(|sizes| {
+        sizes
+            .iter()
+            .any(|s| s["kind"] == UNIFORM && s["value"] == expected.size)
+    }) || fields.len() != expected.fields.len()
+    {
+        return false;
+    }
+    fields.iter().zip(expected.fields).all(|(actual, want)| {
+        let ty = &actual["type"];
+        let shape = if ty["kind"] == VECTOR {
+            ty["elementCount"] == want.lanes && ty["elementType"]["scalarType"] == want.scalar
+        } else {
+            want.lanes == 1 && ty["kind"] == SCALAR && ty["scalarType"] == want.scalar
+        };
+        shape
+            && actual["name"] == want.name
+            && actual["binding"]["kind"] == UNIFORM
+            && actual["binding"]["offset"] == want.offset
+            && actual["binding"]["size"] == want.bytes
+    })
 }
 
 #[cfg(test)]

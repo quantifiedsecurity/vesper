@@ -129,6 +129,7 @@ const LIBRARY_SUFFIX: &str = ".dylib";
 #[cfg(not(target_os = "macos"))]
 const LIBRARY_SUFFIX: &str = ".so";
 const LIBRARY_PREFIX: &str = "lib";
+#[cfg(any(not(vesper_port), test))]
 const SPACE_FOR_TERMINATOR: usize = 1;
 const POINTER_BYTES: usize = std::mem::size_of::<u64>();
 /// The wire widths of the frame fields.
@@ -139,6 +140,7 @@ const OPCODE_BYTES: usize = U32_BYTES;
 /// `next` reads the pending reply this many bytes at a time.
 const REPLY_WORD_BYTES: usize = U64_BYTES;
 /// A guest directory the preopens name relative paths against.
+#[cfg(any(not(vesper_port), test))]
 const GUEST_CWD: &str = ".";
 const UTF16_UNIT_BYTES: usize = 2;
 const STDOUT_FD: c_int = 1;
@@ -281,41 +283,45 @@ impl ForeignHost {
 
     /// The host path of a guest search directory, if the guest can see it.
     fn host_directory(&self, guest: &str) -> Option<String> {
-        if self.mappings.is_empty() {
-            return Some(guest.to_owned());
-        }
-        let mut best: Option<(usize, &str, &str)> = None;
-        if !guest.starts_with('/') {
-            // A relative path resolves against the `.` preopen, else the
-            // first one, as the guest's own filesystem resolver does.
-            let (_, host) = self
-                .mappings
-                .iter()
-                .find(|(prefix, _)| prefix == GUEST_CWD)
-                .unwrap_or(&self.mappings[0]);
-            return Some(format!("{}/{}", host.trim_end_matches('/'), guest));
-        }
-        for (prefix, host) in &self.mappings {
-            let rest = if guest == prefix {
-                Some("")
-            } else {
-                guest.strip_prefix(prefix.as_str()).and_then(|rest| {
-                    rest.strip_prefix('/')
-                        .or(prefix.ends_with('/').then_some(rest))
-                })
-            };
-            if let Some(rest) = rest
-                && best.is_none_or(|(length, _, _)| prefix.len() > length)
-            {
-                best = Some((prefix.len(), host, rest));
+        #[cfg(vesper_port)]
+        {
+            const HOST_DIR_NONE: u8 = 0;
+            const HOST_DIR_PASSTHROUGH: u8 = 1;
+            const HOST_DIR_RELATIVE: u8 = 2;
+            const HOST_DIR_MATCHED: u8 = 3;
+
+            let mut prefix_bytes = Vec::new();
+            let mut prefix_spans = Vec::with_capacity(self.mappings.len() * 2);
+            for (prefix, _) in &self.mappings {
+                prefix_spans.push(prefix_bytes.len() as u64);
+                prefix_spans.push(prefix.len() as u64);
+                prefix_bytes.extend_from_slice(prefix.as_bytes());
+            }
+            let (code, idx, rest_start) =
+                crate::binding::foreign_host_directory(guest, &prefix_bytes, &prefix_spans);
+            match code {
+                HOST_DIR_NONE => None,
+                HOST_DIR_PASSTHROUGH => Some(guest.to_owned()),
+                HOST_DIR_RELATIVE => {
+                    let (_, host) = &self.mappings[idx as usize];
+                    Some(format!("{}/{}", host.trim_end_matches('/'), guest))
+                }
+                HOST_DIR_MATCHED => {
+                    let (_, host) = &self.mappings[idx as usize];
+                    let rest = &guest[rest_start as usize..];
+                    Some(if rest.is_empty() {
+                        host.to_owned()
+                    } else {
+                        format!("{}/{}", host.trim_end_matches('/'), rest)
+                    })
+                }
+                other => unreachable!("unexpected foreign_host_directory code {other}"),
             }
         }
-        let (_, host, rest) = best?;
-        Some(if rest.is_empty() {
-            host.to_owned()
-        } else {
-            format!("{}/{}", host.trim_end_matches('/'), rest)
-        })
+        #[cfg(not(vesper_port))]
+        {
+            host_directory_ref(&self.mappings, guest)
+        }
     }
 
     /// Answers one request frame and leaves the reply pending: its length.
@@ -681,6 +687,67 @@ fn open_library(name: &str, dirs: &[&str]) -> Result<(usize, String), String> {
 /// of `data` less its extra final NUL, then a null pointer. An empty list is
 /// just the null pointer.
 fn string_pointers(base: u64, data: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(vesper_port)]
+    {
+        let (ok_count, count) = crate::binding::foreign_string_pointer_count(data);
+        if !ok_count {
+            return None;
+        }
+        let mut pointers = vec![0u8; count as usize * POINTER_BYTES];
+        let (ok_write, written) =
+            crate::binding::foreign_string_pointers_write(base, data, &mut pointers);
+        if !ok_write {
+            return None;
+        }
+        pointers.truncate(written as usize);
+        Some(pointers)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        string_pointers_ref(base, data)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn host_directory_ref(mappings: &[(String, String)], guest: &str) -> Option<String> {
+    if mappings.is_empty() {
+        return Some(guest.to_owned());
+    }
+    let mut best: Option<(usize, &str, &str)> = None;
+    if !guest.starts_with('/') {
+        // A relative path resolves against the `.` preopen, else the
+        // first one, as the guest's own filesystem resolver does.
+        let (_, host) = mappings
+            .iter()
+            .find(|(prefix, _)| prefix == GUEST_CWD)
+            .unwrap_or(&mappings[0]);
+        return Some(format!("{}/{}", host.trim_end_matches('/'), guest));
+    }
+    for (prefix, host) in mappings {
+        let rest = if guest == prefix {
+            Some("")
+        } else {
+            guest.strip_prefix(prefix.as_str()).and_then(|rest| {
+                rest.strip_prefix('/')
+                    .or(prefix.ends_with('/').then_some(rest))
+            })
+        };
+        if let Some(rest) = rest
+            && best.is_none_or(|(length, _, _)| prefix.len() > length)
+        {
+            best = Some((prefix.len(), host, rest));
+        }
+    }
+    let (_, host, rest) = best?;
+    Some(if rest.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{}/{}", host.trim_end_matches('/'), rest)
+    })
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn string_pointers_ref(base: u64, data: &[u8]) -> Option<Vec<u8>> {
     let strings = data.get(..data.len().checked_sub(SPACE_FOR_TERMINATOR)?)?;
     let mut pointers = Vec::new();
     let mut start = true;
@@ -1063,5 +1130,77 @@ mod tests {
         assert_eq!(text, [0, 1, 0x3d, 0xd8, 0, 0xde]);
         assert!(unsafe { wide_string(0) }.is_none());
         assert!(unsafe { wide_string(units.as_ptr() as u64 + 1) }.is_none());
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn host_directory_matches_rust_reference() {
+        let mapping_sets: Vec<Vec<(String, String)>> = vec![
+            vec![],
+            vec![("/in".into(), "/host/in".into())],
+            vec![
+                ("/".into(), "/root/".into()),
+                ("/in".into(), "/host/in/".into()),
+                ("/in/sub".into(), "/host/sub".into()),
+                ("/trailing/".into(), "/host/trail/".into()),
+                (".".into(), "/host/cwd/".into()),
+            ],
+            vec![
+                ("/first".into(), "/host/first".into()),
+                ("/second".into(), "/host/second".into()),
+            ],
+        ];
+        let guests = [
+            "",
+            ".",
+            "rel/lib",
+            "/",
+            "/in",
+            "/in/",
+            "/in/foo",
+            "/in/sub",
+            "/in/sub/bar",
+            "/input",
+            "/trailing",
+            "/trailing/x",
+            "/trailingx",
+            "/first/a",
+            "/firstly",
+            "/other",
+        ];
+        for mappings in &mapping_sets {
+            let host = ForeignHost::with_mappings(true, mappings.clone());
+            for guest in guests {
+                assert_eq!(
+                    host.host_directory(guest),
+                    host_directory_ref(mappings, guest),
+                    "host_directory mismatch for guest `{guest}` with {mappings:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn string_pointers_matches_rust_reference() {
+        let bases = [0u64, 0x1000, 0xDEAD_BEEF_0000_0000, u64::MAX - 32];
+        let data_cases: &[&[u8]] = &[
+            b"",
+            b"\0",
+            b"a\0\0",
+            b"hello\0world\0\0",
+            b"\0a\0\0",
+            b"\0\0\0",
+            b"one\0two\0three\0four\0\0",
+        ];
+        for &base in &bases {
+            for &data in data_cases {
+                assert_eq!(
+                    string_pointers(base, data),
+                    string_pointers_ref(base, data),
+                    "string_pointers mismatch for base={base:#x} data={data:?}"
+                );
+            }
+        }
     }
 }

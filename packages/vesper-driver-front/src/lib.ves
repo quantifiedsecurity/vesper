@@ -1,4 +1,6 @@
+use @vesper/ast::contracts::has_contracts;
 use @vesper/ast::hir_json::module_json_words;
+use @vesper/ast::lower::lower_source;
 // @vesper/driver-front: the front of the compile commands' pass sequence.
 // It reads the
 // arguments, opens the host session, loads the input, parses and checks
@@ -238,6 +240,21 @@ pub fn load_input(
     load_with_proofs(inout s, in o, inout source, inout package, inout proofs)
 }
 
+// A rejected proof stays rejected. Recover an independent source diagnostic
+// only when the complete file parses and the contract checker has a finding.
+fn rejected_source(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let text = String::from_utf8(in bytes)?;
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.t.limited
+        || !lowered.p.d.code.is_empty()
+        || lowered.desync != 0
+        || !has_contracts(in lowered.ast)
+    {
+        return Option::None;
+    }
+    @vesper/check-diagnostics::rejected_contract_detail(in text.as_str(), in lowered.ast)
+}
+
 fn load_with_proofs(
     inout s: HostSession,
     in o: Options,
@@ -298,7 +315,12 @@ fn load_with_proofs(
                 source.truncate(0);
                 source.extend(in text.as_bytes());
             },
-            Preparation::RejectedContract => return error(in VERIFICATION_FAILED.as_bytes()),
+            Preparation::RejectedContract => {
+                if let Option::Some(message) = rejected_source(in source.as_slice()) {
+                    return error(in message.as_slice());
+                }
+                return error(in VERIFICATION_FAILED.as_bytes());
+            },
             Preparation::OrdinarySource => {},
         }
         // `fs::read_to_string` of the file, which the driver has read: its

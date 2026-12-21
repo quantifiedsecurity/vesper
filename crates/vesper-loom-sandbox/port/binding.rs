@@ -6,6 +6,7 @@
 use vesper_port_abi::Abi;
 
 const _: () = assert!(<(bool, u64) as Abi>::WORDS == 2);
+const _: () = assert!(<(u64, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<(u8, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<(u8, u64, u64) as Abi>::WORDS == 3);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
@@ -15,6 +16,13 @@ unsafe extern "C" {
     fn vesper_loom_sandbox_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_loom_sandbox_seq_free(seq: i64) -> i64;
     fn vesper_loom_sandbox_live_allocations() -> i64;
+    fn vesper_loom_sandbox_artifact_classify(bytes: *mut u64) -> i64;
+    fn vesper_loom_sandbox_foreign_host_directory(result: *mut u64, guest: *mut u64, prefix_bytes: *mut u64, prefix_spans: *mut u64) -> i64;
+    fn vesper_loom_sandbox_foreign_string_pointer_count(result: *mut u64, data: *mut u64) -> i64;
+    fn vesper_loom_sandbox_foreign_string_pointers_write(result: *mut u64, base: i64, data: *mut u64, out_bytes: *mut u64) -> i64;
+    fn vesper_loom_sandbox_host_slice_range(result: *mut u64, offset: i64, len: i64, table_len: i64) -> i64;
+    fn vesper_loom_sandbox_host_splitmix64_next(result: *mut u64, seed: i64) -> i64;
+    fn vesper_loom_sandbox_host_unpack_preflight(result: *mut u64, token_slices: *mut u64, diag_slices: *mut u64, params: *mut u64) -> i64;
     fn vesper_loom_sandbox_policy_growth(result: *mut u64, aggregate: i64, current: i64, desired: i64, cap: i64) -> i64;
     fn vesper_loom_sandbox_policy_is_prefix(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_loom_sandbox_policy_validate_guest_path(path: *mut u64) -> i64;
@@ -40,6 +48,75 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_loom_sandbox_live_allocations() }
+}
+
+/// Calls `artifact_classify` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_artifact_classify`).
+pub fn artifact_classify(bytes: &[u8]) -> u8 {
+    // SAFETY: `vesper_loom_sandbox_artifact_classify` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_loom_sandbox_artifact_classify(view_bytes) });
+    raw as u8
+}
+
+/// Calls `foreign_host_directory` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_foreign_host_directory`).
+pub fn foreign_host_directory(guest: &str, prefix_bytes: &[u8], prefix_spans: &[u64]) -> (u8, u64, u64) {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_loom_sandbox_foreign_host_directory` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(guest, |view_guest| vesper_port_abi::with_slice(prefix_bytes, |view_prefix_bytes| vesper_port_abi::with_slice(prefix_spans, |view_prefix_spans| unsafe { vesper_loom_sandbox_foreign_host_directory(result.as_mut_ptr(), view_guest, view_prefix_bytes, view_prefix_spans) })));
+    <(u8, u64, u64) as Abi>::get(&result[0..])
+}
+
+/// Calls `foreign_string_pointer_count` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_foreign_string_pointer_count`).
+pub fn foreign_string_pointer_count(data: &[u8]) -> (bool, u64) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_loom_sandbox_foreign_string_pointer_count` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_loom_sandbox_foreign_string_pointer_count(result.as_mut_ptr(), view_data) });
+    <(bool, u64) as Abi>::get(&result[0..])
+}
+
+/// Calls `foreign_string_pointers_write` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_foreign_string_pointers_write`).
+pub fn foreign_string_pointers_write(base: u64, data: &[u8], out_bytes: &mut [u8]) -> (bool, u64) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_loom_sandbox_foreign_string_pointers_write` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| vesper_port_abi::with_slice_mut(out_bytes, |view_out_bytes| unsafe { vesper_loom_sandbox_foreign_string_pointers_write(result.as_mut_ptr(), base as i64, view_data, view_out_bytes) }));
+    <(bool, u64) as Abi>::get(&result[0..])
+}
+
+/// Calls `host_slice_range` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_host_slice_range`).
+pub fn host_slice_range(offset: u64, len: u64, table_len: u64) -> (bool, u64) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_loom_sandbox_host_slice_range` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_sandbox_host_slice_range(result.as_mut_ptr(), offset as i64, len as i64, table_len as i64) };
+    <(bool, u64) as Abi>::get(&result[0..])
+}
+
+/// Calls `host_splitmix64_next` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_host_splitmix64_next`).
+pub fn host_splitmix64_next(seed: u64) -> (u64, u64) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_loom_sandbox_host_splitmix64_next` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_sandbox_host_splitmix64_next(result.as_mut_ptr(), seed as i64) };
+    <(u64, u64) as Abi>::get(&result[0..])
+}
+
+/// Calls `host_unpack_preflight` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_host_unpack_preflight`).
+pub fn host_unpack_preflight(token_slices: &[u64], diag_slices: &[u64], params: &[u64]) -> (u8, u64, u64) {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_loom_sandbox_host_unpack_preflight` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(token_slices, |view_token_slices| vesper_port_abi::with_slice(diag_slices, |view_diag_slices| vesper_port_abi::with_slice(params, |view_params| unsafe { vesper_loom_sandbox_host_unpack_preflight(result.as_mut_ptr(), view_token_slices, view_diag_slices, view_params) })));
+    <(u8, u64, u64) as Abi>::get(&result[0..])
 }
 
 /// Calls `policy_growth` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_policy_growth`).

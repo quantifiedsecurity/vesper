@@ -564,3 +564,668 @@ pub fn quote_check_entry(in entry: Str) -> bool {
     }
     true
 }
+
+// ---------------------------------------------------------------------------
+// Part 5: Slice L1 pure helpers for artifact.rs, host.rs, and foreign.rs.
+
+// Artifact classification codes (match `artifact::ArtifactKind`).
+const ARTIFACT_COMPONENT: u8 = 0;
+const ARTIFACT_PREVIEW1: u8 = 1;
+const ARTIFACT_CORE_MODULE: u8 = 2;
+const ARTIFACT_NOT_WASM: u8 = 3;
+
+// WebAssembly binary header and section constants.
+const WASM_HEADER_BYTES: u64 = 8;
+const WASM_MAGIC_0: u8 = 0;
+const WASM_MAGIC_1: u8 = 97;
+const WASM_MAGIC_2: u8 = 115;
+const WASM_MAGIC_3: u8 = 109;
+const WASM_CORE_VER_0: u8 = 1;
+const WASM_CORE_VER_1: u8 = 0;
+const WASM_CORE_VER_2: u8 = 0;
+const WASM_CORE_VER_3: u8 = 0;
+const WASM_COMP_VER_0: u8 = 13;
+const WASM_COMP_VER_1: u8 = 0;
+const WASM_COMP_VER_2: u8 = 1;
+const WASM_COMP_VER_3: u8 = 0;
+
+const WASM_SECTION_IMPORT: u8 = 2;
+const WASM_SECTION_MAX_ID: u8 = 13;
+
+// LEB128 decoding constants.
+const LEB_CONT_BIT: u8 = 128;
+const LEB_PAYLOAD_MASK: u8 = 127;
+const LEB_FACTOR: u64 = 128;
+const LEB_U32_MAX_BYTES: u64 = 5;
+const LEB_U32_LAST_MASK: u8 = 15;
+const LEB_U64_MAX_BYTES: u64 = 10;
+const LEB_U64_LAST_MASK: u8 = 1;
+const LEB_S33_MAX_BYTES: u64 = 5;
+
+// Core Wasm import descriptor kinds and flags.
+const IMPORT_KIND_FUNC: u8 = 0;
+const IMPORT_KIND_TABLE: u8 = 1;
+const IMPORT_KIND_MEMORY: u8 = 2;
+const IMPORT_KIND_GLOBAL: u8 = 3;
+const IMPORT_KIND_TAG: u8 = 4;
+const LIMIT_FLAG_HAS_MAX: u8 = 1;
+const LIMIT_FLAG_MEM64: u8 = 4;
+const REF_TYPE_NULL_OPT: u8 = 99;
+const REF_TYPE_NON_NULL: u8 = 100;
+const GLOBAL_MUT_MAX: u8 = 1;
+
+// UTF-8 validation byte boundaries.
+const UTF8_ASCII_MAX: u8 = 127;
+const UTF8_CONT_MIN: u8 = 128;
+const UTF8_CONT_MAX: u8 = 191;
+const UTF8_2BYTE_MIN: u8 = 194;
+const UTF8_2BYTE_MAX: u8 = 223;
+const UTF8_3BYTE_MIN: u8 = 224;
+const UTF8_3BYTE_MAX: u8 = 239;
+const UTF8_4BYTE_MIN: u8 = 240;
+const UTF8_4BYTE_MAX: u8 = 244;
+const UTF8_E0_LEAD: u8 = 224;
+const UTF8_E0_SECOND_MIN: u8 = 160;
+const UTF8_ED_LEAD: u8 = 237;
+const UTF8_ED_SECOND_MAX: u8 = 159;
+const UTF8_F0_LEAD: u8 = 240;
+const UTF8_F0_SECOND_MIN: u8 = 144;
+const UTF8_F4_LEAD: u8 = 244;
+const UTF8_F4_SECOND_MAX: u8 = 143;
+
+fn read_uleb_u32(in bytes: Slice[u8], start: u64, end: u64) -> (bool, u64, u64) {
+    let mut result: u64 = 0;
+    let mut factor: u64 = 1;
+    let mut pos = start;
+    for i in 0..LEB_U32_MAX_BYTES {
+        if pos >= end {
+            return (false, 0, pos);
+        }
+        let b = byte_at(in bytes, pos);
+        pos = pos +% 1;
+        let last = i == (LEB_U32_MAX_BYTES -% 1);
+        if last && (b >= LEB_CONT_BIT || b > LEB_U32_LAST_MASK) {
+            return (false, 0, pos);
+        }
+        let payload = widen_u64(b & LEB_PAYLOAD_MASK);
+        result = result +% (payload *% factor);
+        if b < LEB_CONT_BIT {
+            return (true, result, pos);
+        }
+        factor = factor *% LEB_FACTOR;
+    }
+    (false, 0, pos)
+}
+
+fn read_uleb_u64(in bytes: Slice[u8], start: u64, end: u64) -> (bool, u64, u64) {
+    let mut result: u64 = 0;
+    let mut factor: u64 = 1;
+    let mut pos = start;
+    for i in 0..LEB_U64_MAX_BYTES {
+        if pos >= end {
+            return (false, 0, pos);
+        }
+        let b = byte_at(in bytes, pos);
+        pos = pos +% 1;
+        let last = i == (LEB_U64_MAX_BYTES -% 1);
+        if last && (b >= LEB_CONT_BIT || b > LEB_U64_LAST_MASK) {
+            return (false, 0, pos);
+        }
+        let payload = widen_u64(b & LEB_PAYLOAD_MASK);
+        result = result +% (payload *% factor);
+        if b < LEB_CONT_BIT {
+            return (true, result, pos);
+        }
+        factor = factor *% LEB_FACTOR;
+    }
+    (false, 0, pos)
+}
+
+fn skip_s33(in bytes: Slice[u8], start: u64, end: u64) -> (bool, u64) {
+    let mut pos = start;
+    for _ in 0..LEB_S33_MAX_BYTES {
+        if pos >= end {
+            return (false, pos);
+        }
+        let b = byte_at(in bytes, pos);
+        pos = pos +% 1;
+        if b < LEB_CONT_BIT {
+            return (true, pos);
+        }
+    }
+    (false, pos)
+}
+
+fn skip_val_or_ref_type(in bytes: Slice[u8], start: u64, end: u64) -> (bool, u64) {
+    if start >= end {
+        return (false, start);
+    }
+    let tag = byte_at(in bytes, start);
+    let next = start +% 1;
+    if tag == REF_TYPE_NULL_OPT || tag == REF_TYPE_NON_NULL {
+        skip_s33(in bytes, next, end)
+    } else {
+        (true, next)
+    }
+}
+
+fn skip_limits(in bytes: Slice[u8], start: u64, end: u64) -> (bool, u64) {
+    if start >= end {
+        return (false, start);
+    }
+    let flags = byte_at(in bytes, start);
+    let mut pos = start +% 1;
+    let is_64 = (flags & LIMIT_FLAG_MEM64) != 0;
+    let has_max = (flags & LIMIT_FLAG_HAS_MAX) != 0;
+    let (ok_min, _, after_min) = if is_64 {
+        read_uleb_u64(in bytes, pos, end)
+    } else {
+        read_uleb_u32(in bytes, pos, end)
+    };
+    if !ok_min {
+        return (false, after_min);
+    }
+    pos = after_min;
+    if has_max {
+        let (ok_max, _, after_max) = if is_64 {
+            read_uleb_u64(in bytes, pos, end)
+        } else {
+            read_uleb_u32(in bytes, pos, end)
+        };
+        if !ok_max {
+            return (false, after_max);
+        }
+        pos = after_max;
+    }
+    (true, pos)
+}
+
+fn is_valid_utf8_range(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    let mut i = start;
+    while i < end {
+        let b0 = byte_at(in bytes, i);
+        if b0 <= UTF8_ASCII_MAX {
+            i = i +% 1;
+        } else if b0 >= UTF8_2BYTE_MIN && b0 <= UTF8_2BYTE_MAX {
+            if (i +% 1) >= end {
+                return false;
+            }
+            let b1 = byte_at(in bytes, i +% 1);
+            if b1 < UTF8_CONT_MIN || b1 > UTF8_CONT_MAX {
+                return false;
+            }
+            i = i +% 2;
+        } else if b0 >= UTF8_3BYTE_MIN && b0 <= UTF8_3BYTE_MAX {
+            if (i +% 2) >= end {
+                return false;
+            }
+            let b1 = byte_at(in bytes, i +% 1);
+            let b2 = byte_at(in bytes, i +% 2);
+            if b1 < UTF8_CONT_MIN
+                || b1 > UTF8_CONT_MAX
+                || b2 < UTF8_CONT_MIN
+                || b2 > UTF8_CONT_MAX
+            {
+                return false;
+            }
+            if b0 == UTF8_E0_LEAD && b1 < UTF8_E0_SECOND_MIN {
+                return false;
+            }
+            if b0 == UTF8_ED_LEAD && b1 > UTF8_ED_SECOND_MAX {
+                return false;
+            }
+            i = i +% 3;
+        } else if b0 >= UTF8_4BYTE_MIN && b0 <= UTF8_4BYTE_MAX {
+            if (i +% 3) >= end {
+                return false;
+            }
+            let b1 = byte_at(in bytes, i +% 1);
+            let b2 = byte_at(in bytes, i +% 2);
+            let b3 = byte_at(in bytes, i +% 3);
+            if b1 < UTF8_CONT_MIN
+                || b1 > UTF8_CONT_MAX
+                || b2 < UTF8_CONT_MIN
+                || b2 > UTF8_CONT_MAX
+                || b3 < UTF8_CONT_MIN
+                || b3 > UTF8_CONT_MAX
+            {
+                return false;
+            }
+            if b0 == UTF8_F0_LEAD && b1 < UTF8_F0_SECOND_MIN {
+                return false;
+            }
+            if b0 == UTF8_F4_LEAD && b1 > UTF8_F4_SECOND_MAX {
+                return false;
+            }
+            i = i +% 4;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn slice_eq_str(in bytes: Slice[u8], start: u64, len: u64, in target: Str) -> bool {
+    let tb = target.as_bytes();
+    if len != tb.len() {
+        return false;
+    }
+    for i in 0..len {
+        if byte_at(in bytes, start +% i) != byte_at(in tb, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_import_section(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    let (ok_count, count, cur_start) = read_uleb_u32(in bytes, start, end);
+    if !ok_count {
+        return false;
+    }
+    let mut cur = cur_start;
+    for _ in 0..count {
+        let (ok_mod, mod_len, after_mod_len) = read_uleb_u32(in bytes, cur, end);
+        if !ok_mod || mod_len > (end -% after_mod_len) {
+            return false;
+        }
+        let mod_start = after_mod_len;
+        let mod_end = mod_start +% mod_len;
+        if !is_valid_utf8_range(in bytes, mod_start, mod_end) {
+            return false;
+        }
+        let (ok_name, name_len, after_name_len) = read_uleb_u32(in bytes, mod_end, end);
+        if !ok_name || name_len > (end -% after_name_len) {
+            return false;
+        }
+        let name_start = after_name_len;
+        let name_end = name_start +% name_len;
+        if !is_valid_utf8_range(in bytes, name_start, name_end) {
+            return false;
+        }
+        if name_end >= end {
+            return false;
+        }
+        let kind = byte_at(in bytes, name_end);
+        let mut next = name_end +% 1;
+        if kind == IMPORT_KIND_FUNC {
+            let (ok_ty, _, after_ty) = read_uleb_u32(in bytes, next, end);
+            if !ok_ty {
+                return false;
+            }
+            next = after_ty;
+        } else if kind == IMPORT_KIND_TABLE {
+            let (ok_et, after_et) = skip_val_or_ref_type(in bytes, next, end);
+            if !ok_et {
+                return false;
+            }
+            let (ok_lim, after_lim) = skip_limits(in bytes, after_et, end);
+            if !ok_lim {
+                return false;
+            }
+            next = after_lim;
+        } else if kind == IMPORT_KIND_MEMORY {
+            let (ok_lim, after_lim) = skip_limits(in bytes, next, end);
+            if !ok_lim {
+                return false;
+            }
+            next = after_lim;
+        } else if kind == IMPORT_KIND_GLOBAL {
+            let (ok_vt, after_vt) = skip_val_or_ref_type(in bytes, next, end);
+            if !ok_vt || after_vt >= end {
+                return false;
+            }
+            let mutability = byte_at(in bytes, after_vt);
+            if mutability > GLOBAL_MUT_MAX {
+                return false;
+            }
+            next = after_vt +% 1;
+        } else if kind == IMPORT_KIND_TAG {
+            if next >= end {
+                return false;
+            }
+            let (ok_ty, _, after_ty) = read_uleb_u32(in bytes, next +% 1, end);
+            if !ok_ty {
+                return false;
+            }
+            next = after_ty;
+        } else {
+            return false;
+        }
+        if slice_eq_str(in bytes, mod_start, mod_len, in "wasi_snapshot_preview1")
+            || slice_eq_str(in bytes, mod_start, mod_len, in "wasi_unstable")
+        {
+            return true;
+        }
+        cur = next;
+    }
+    false
+}
+
+pub fn artifact_classify(in bytes: Slice[u8]) -> u8 {
+    let n = bytes.len();
+    if n < WASM_HEADER_BYTES {
+        return ARTIFACT_NOT_WASM;
+    }
+    let magic_ok = byte_at(in bytes, 0) == WASM_MAGIC_0
+        && byte_at(in bytes, 1) == WASM_MAGIC_1
+        && byte_at(in bytes, 2) == WASM_MAGIC_2
+        && byte_at(in bytes, 3) == WASM_MAGIC_3;
+    if !magic_ok {
+        return ARTIFACT_NOT_WASM;
+    }
+    let is_component = byte_at(in bytes, 4) == WASM_COMP_VER_0
+        && byte_at(in bytes, 5) == WASM_COMP_VER_1
+        && byte_at(in bytes, 6) == WASM_COMP_VER_2
+        && byte_at(in bytes, 7) == WASM_COMP_VER_3;
+    if is_component {
+        return ARTIFACT_COMPONENT;
+    }
+    let is_core = byte_at(in bytes, 4) == WASM_CORE_VER_0
+        && byte_at(in bytes, 5) == WASM_CORE_VER_1
+        && byte_at(in bytes, 6) == WASM_CORE_VER_2
+        && byte_at(in bytes, 7) == WASM_CORE_VER_3;
+    if !is_core {
+        return ARTIFACT_NOT_WASM;
+    }
+    let mut pos: u64 = WASM_HEADER_BYTES;
+    while pos < n {
+        let sec_id = byte_at(in bytes, pos);
+        pos = pos +% 1;
+        if sec_id > WASM_SECTION_MAX_ID {
+            return ARTIFACT_CORE_MODULE;
+        }
+        let (ok_size, sec_size, after_size) = read_uleb_u32(in bytes, pos, n);
+        if !ok_size || sec_size > (n -% after_size) {
+            return ARTIFACT_CORE_MODULE;
+        }
+        let sec_end = after_size +% sec_size;
+        if sec_id == WASM_SECTION_IMPORT {
+            return if scan_import_section(in bytes, after_size, sec_end) {
+                ARTIFACT_PREVIEW1
+            } else {
+                ARTIFACT_CORE_MODULE
+            };
+        }
+        pos = sec_end;
+    }
+    ARTIFACT_CORE_MODULE
+}
+
+// SplitMix64 constants (Vigna's splitmix64.c).
+const SPLITMIX64_GAMMA: u64 = 11400714819323198485;
+const SPLITMIX64_MIX1: u64 = 13787848793156543929;
+const SPLITMIX64_MIX2: u64 = 10723151780598845931;
+const SPLITMIX64_SHIFT1: u64 = 30;
+const SPLITMIX64_SHIFT2: u64 = 27;
+const SPLITMIX64_SHIFT3: u64 = 31;
+
+// Returns `(next_state, output)` for one step of SplitMix64.
+pub fn host_splitmix64_next(seed: u64) -> (u64, u64) {
+    let state = seed +% SPLITMIX64_GAMMA;
+    let z1 = (state ^ (state >> SPLITMIX64_SHIFT1)) *% SPLITMIX64_MIX1;
+    let z2 = (z1 ^ (z1 >> SPLITMIX64_SHIFT2)) *% SPLITMIX64_MIX2;
+    let output = z2 ^ (z2 >> SPLITMIX64_SHIFT3);
+    (state, output)
+}
+
+// Checks `[offset, offset + len)` against `table_len`, returning `(ok, end)`.
+pub fn host_slice_range(offset: u64, len: u64, table_len: u64) -> (bool, u64) {
+    match add_checked(offset, len) {
+        Option::Some(end) => {
+            if end <= table_len {
+                (true, end)
+            } else {
+                (false, 0)
+            }
+        }
+        Option::None => (false, 0),
+    }
+}
+
+// Unpack preflight parameter word indices.
+const UNPACK_PARAM_FAILED: u64 = 0;
+const UNPACK_PARAM_TEXT_LEN: u64 = 1;
+const UNPACK_PARAM_SCOPES_LEN: u64 = 2;
+const UNPACK_PARAM_MAX_TOKENS: u64 = 3;
+const UNPACK_PARAM_MAX_DIAGS: u64 = 4;
+const UNPACK_PARAM_MAX_SCOPES_PER_TOKEN: u64 = 5;
+const UNPACK_PARAM_MAX_TEXT_BYTES: u64 = 6;
+const UNPACK_PARAM_MAX_TOTAL_SCOPES: u64 = 7;
+
+const UNPACK_TOKEN_WORDS: u64 = 4;
+const UNPACK_TOKEN_TEXT_OFF: u64 = 0;
+const UNPACK_TOKEN_TEXT_LEN: u64 = 1;
+const UNPACK_TOKEN_SCOPES_OFF: u64 = 2;
+const UNPACK_TOKEN_SCOPES_LEN: u64 = 3;
+const UNPACK_DIAG_WORDS: u64 = 2;
+const UNPACK_DIAG_MSG_OFF: u64 = 0;
+const UNPACK_DIAG_MSG_LEN: u64 = 1;
+
+// Unpack preflight status codes.
+const UNPACK_OK: u8 = 0;
+const UNPACK_TOKENS_IN_FAILURE: u8 = 1;
+const UNPACK_TOO_MANY_TOKENS: u8 = 2;
+const UNPACK_TOO_MANY_DIAGNOSTICS: u8 = 3;
+const UNPACK_SLICE_OOB_TOKEN_TEXT: u8 = 4;
+const UNPACK_SLICE_OOB_TOKEN_SCOPES: u8 = 5;
+const UNPACK_TOO_MANY_SCOPES: u8 = 6;
+const UNPACK_SLICE_OOB_DIAG_TEXT: u8 = 7;
+const UNPACK_TOO_MUCH_TEXT: u8 = 8;
+const UNPACK_TOO_MANY_SCOPES_TOTAL: u8 = 9;
+
+// Pre-allocation validation loop matching `host::unpack`.
+// `token_slices` stores `(text_off, text_len, scopes_off, scopes_len)` per token.
+// `diag_slices` stores `(msg_off, msg_len)` per diagnostic.
+// `params` stores `[failed, text_len, scopes_len, max_tokens, max_diags,
+// max_scopes_per_token, max_text_bytes, max_total_scopes]`.
+pub fn host_unpack_preflight(
+    in token_slices: Slice[u64],
+    in diag_slices: Slice[u64],
+    in params: Slice[u64],
+) -> (u8, u64, u64) {
+    let failed = word_at(in params, UNPACK_PARAM_FAILED) != 0;
+    let text_table_len = word_at(in params, UNPACK_PARAM_TEXT_LEN);
+    let scopes_table_len = word_at(in params, UNPACK_PARAM_SCOPES_LEN);
+    let max_tokens = word_at(in params, UNPACK_PARAM_MAX_TOKENS);
+    let max_diags = word_at(in params, UNPACK_PARAM_MAX_DIAGS);
+    let max_scopes_per_token = word_at(in params, UNPACK_PARAM_MAX_SCOPES_PER_TOKEN);
+    let max_text_bytes = word_at(in params, UNPACK_PARAM_MAX_TEXT_BYTES);
+    let max_total_scopes = word_at(in params, UNPACK_PARAM_MAX_TOTAL_SCOPES);
+
+    let token_count = token_slices.len() / UNPACK_TOKEN_WORDS;
+    let diag_count = diag_slices.len() / UNPACK_DIAG_WORDS;
+    if failed && token_count != 0 {
+        return (UNPACK_TOKENS_IN_FAILURE, token_count, 0);
+    }
+    if token_count > max_tokens {
+        return (UNPACK_TOO_MANY_TOKENS, token_count, max_tokens);
+    }
+    if diag_count > max_diags {
+        return (UNPACK_TOO_MANY_DIAGNOSTICS, diag_count, max_diags);
+    }
+
+    let mut text_bytes: u64 = 0;
+    let mut scope_count: u64 = 0;
+    for i in 0..token_count {
+        let base = i *% UNPACK_TOKEN_WORDS;
+        let t_off = word_at(in token_slices, base +% UNPACK_TOKEN_TEXT_OFF);
+        let t_len = word_at(in token_slices, base +% UNPACK_TOKEN_TEXT_LEN);
+        let s_off = word_at(in token_slices, base +% UNPACK_TOKEN_SCOPES_OFF);
+        let s_len = word_at(in token_slices, base +% UNPACK_TOKEN_SCOPES_LEN);
+        let (t_ok, _) = host_slice_range(t_off, t_len, text_table_len);
+        if !t_ok {
+            return (UNPACK_SLICE_OOB_TOKEN_TEXT, i, 0);
+        }
+        let (s_ok, _) = host_slice_range(s_off, s_len, scopes_table_len);
+        if !s_ok {
+            return (UNPACK_SLICE_OOB_TOKEN_SCOPES, i, 0);
+        }
+        if s_len > max_scopes_per_token {
+            return (UNPACK_TOO_MANY_SCOPES, i, s_len);
+        }
+        text_bytes = sat_add(text_bytes, t_len);
+        scope_count = sat_add(scope_count, s_len);
+    }
+    for i in 0..diag_count {
+        let base = i *% UNPACK_DIAG_WORDS;
+        let m_off = word_at(in diag_slices, base +% UNPACK_DIAG_MSG_OFF);
+        let m_len = word_at(in diag_slices, base +% UNPACK_DIAG_MSG_LEN);
+        let (m_ok, _) = host_slice_range(m_off, m_len, text_table_len);
+        if !m_ok {
+            return (UNPACK_SLICE_OOB_DIAG_TEXT, i, 0);
+        }
+        text_bytes = sat_add(text_bytes, m_len);
+    }
+    if text_bytes > max_text_bytes {
+        return (UNPACK_TOO_MUCH_TEXT, text_bytes, max_text_bytes);
+    }
+    if scope_count > max_total_scopes {
+        return (UNPACK_TOO_MANY_SCOPES_TOTAL, scope_count, max_total_scopes);
+    }
+    (UNPACK_OK, 0, 0)
+}
+
+// Foreign `host_directory` match codes.
+const HOST_DIR_NONE: u8 = 0;
+const HOST_DIR_PASSTHROUGH: u8 = 1;
+const HOST_DIR_RELATIVE: u8 = 2;
+const HOST_DIR_MATCHED: u8 = 3;
+const HOST_DIR_SPAN_WORDS: u64 = 2;
+
+fn ranges_equal(in a: Slice[u8], a_start: u64, in b: Slice[u8], b_start: u64, len: u64) -> bool {
+    for i in 0..len {
+        if byte_at(in a, a_start +% i) != byte_at(in b, b_start +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Matches a guest search directory against preopen prefixes.
+// `prefix_spans` contains `(start, len)` pairs into `prefix_bytes`.
+// Returns `(code, mapping_index, rest_start)`.
+pub fn foreign_host_directory(
+    in guest: Str,
+    in prefix_bytes: Slice[u8],
+    in prefix_spans: Slice[u64],
+) -> (u8, u64, u64) {
+    let count = prefix_spans.len() / HOST_DIR_SPAN_WORDS;
+    if count == 0 {
+        return (HOST_DIR_PASSTHROUGH, 0, 0);
+    }
+    let gb = guest.as_bytes();
+    let glen = gb.len();
+    if glen == 0 || byte_at(in gb, 0) != BYTE_SLASH {
+        for i in 0..count {
+            let base = i *% HOST_DIR_SPAN_WORDS;
+            let p_start = word_at(in prefix_spans, base);
+            let p_len = word_at(in prefix_spans, base +% 1);
+            if p_len == 1 && byte_at(in prefix_bytes, p_start) == BYTE_DOT {
+                return (HOST_DIR_RELATIVE, i, 0);
+            }
+        }
+        return (HOST_DIR_RELATIVE, 0, 0);
+    }
+
+    let mut found = false;
+    let mut best_len: u64 = 0;
+    let mut best_idx: u64 = 0;
+    let mut best_rest: u64 = 0;
+    for i in 0..count {
+        let base = i *% HOST_DIR_SPAN_WORDS;
+        let p_start = word_at(in prefix_spans, base);
+        let p_len = word_at(in prefix_spans, base +% 1);
+        let mut matched = false;
+        let mut rest_start: u64 = 0;
+        if p_len == glen && ranges_equal(in gb, 0, in prefix_bytes, p_start, p_len) {
+            matched = true;
+            rest_start = glen;
+        } else if p_len < glen && ranges_equal(in gb, 0, in prefix_bytes, p_start, p_len) {
+            let next_b = byte_at(in gb, p_len);
+            if next_b == BYTE_SLASH {
+                matched = true;
+                rest_start = p_len +% 1;
+            } else if p_len > 0 && byte_at(in prefix_bytes, p_start +% (p_len -% 1)) == BYTE_SLASH {
+                matched = true;
+                rest_start = p_len;
+            }
+        }
+        if matched && (!found || p_len > best_len) {
+            found = true;
+            best_len = p_len;
+            best_idx = i;
+            best_rest = rest_start;
+        }
+    }
+    if found {
+        (HOST_DIR_MATCHED, best_idx, best_rest)
+    } else {
+        (HOST_DIR_NONE, 0, 0)
+    }
+}
+
+// Foreign `string_pointers` constants.
+const SPACE_FOR_TERMINATOR: u64 = 1;
+const POINTER_BYTES: u64 = 8;
+const BYTE_MASK_U64: u64 = 255;
+const BYTE_SHIFT_STEP: u64 = 8;
+
+// Returns `(ok, pointer_count_including_null)` for a double-NUL-terminated byte list.
+pub fn foreign_string_pointer_count(in data: Slice[u8]) -> (bool, u64) {
+    let n = data.len();
+    if n < SPACE_FOR_TERMINATOR {
+        return (false, 0);
+    }
+    let body_len = n -% SPACE_FOR_TERMINATOR;
+    let mut count: u64 = 1;
+    let mut start = true;
+    for i in 0..body_len {
+        if start {
+            count = count +% 1;
+        }
+        start = byte_at(in data, i) == BYTE_NUL;
+    }
+    (true, count)
+}
+
+fn write_u64_le(inout out_bytes: Slice[u8], offset: u64, value: u64) {
+    let mut v = value;
+    for k in 0..POINTER_BYTES {
+        out_bytes.try_set(offset +% k, narrow_u8(v & BYTE_MASK_U64));
+        v = v >> BYTE_SHIFT_STEP;
+    }
+}
+
+// Writes little-endian pointer array for a double-NUL-terminated byte list into `out_bytes`.
+// Returns `(ok, bytes_written)`.
+pub fn foreign_string_pointers_write(
+    base: u64,
+    in data: Slice[u8],
+    inout out_bytes: Slice[u8],
+) -> (bool, u64) {
+    let n = data.len();
+    if n < SPACE_FOR_TERMINATOR {
+        return (false, 0);
+    }
+    let body_len = n -% SPACE_FOR_TERMINATOR;
+    let mut out_pos: u64 = 0;
+    let out_len = out_bytes.len();
+    let mut start = true;
+    for i in 0..body_len {
+        if start {
+            if out_len < POINTER_BYTES || out_pos > (out_len -% POINTER_BYTES) {
+                return (false, 0);
+            }
+            write_u64_le(inout out_bytes, out_pos, base +% i);
+            out_pos = out_pos +% POINTER_BYTES;
+        }
+        start = byte_at(in data, i) == BYTE_NUL;
+    }
+    if out_len < POINTER_BYTES || out_pos > (out_len -% POINTER_BYTES) {
+        return (false, 0);
+    }
+    write_u64_le(inout out_bytes, out_pos, 0);
+    out_pos = out_pos +% POINTER_BYTES;
+    (true, out_pos)
+}

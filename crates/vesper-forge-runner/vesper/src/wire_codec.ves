@@ -1,0 +1,881 @@
+// @vesper/forge-runner: pure binary codec helpers for VFQI (canonical
+// quotation invocation), VFRX (flat raw record), and VFRQ (quotation raw
+// record) framing, header validation, and Pass-1 entry checks.
+
+const BYTE_BITS: u64 = 8;
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+const MAGIC_BYTES: u64 = 4;
+const KEY_BYTES: u64 = 32;
+const TAG_BYTES: u64 = 1;
+const SPAN_BYTES: u64 = 12;
+const CLAIM_BYTES: u64 = 8;
+const OPTIONAL_SPAN_BYTES: u64 = TAG_BYTES +% SPAN_BYTES;
+const OPTIONAL_CLAIM_BYTES: u64 = TAG_BYTES +% CLAIM_BYTES;
+const U32_MAX: u64 = 4294967295;
+const U64_MAX: u64 = 18446744073709551615;
+
+// Presence flags for optional span / claim fields.
+const ABSENT: u8 = 0;
+const PRESENT: u8 = 1;
+
+// Macro kind and slot category tags (VFQI).
+const PROC_MACRO_TAG: u8 = 0;
+const DERIVE_MACRO_TAG: u8 = 1;
+const EXPR_CATEGORY_TAG: u8 = 0;
+
+// Token kind and delimiter tags.
+const MAX_SIMPLE_KIND_TAG: u8 = 3;
+const OPEN_TAG: u8 = 4;
+const CLOSE_TAG: u8 = 5;
+const PAREN_TAG: u8 = 0;
+const BRACKET_TAG: u8 = 1;
+const BRACE_TAG: u8 = 2;
+const OPEN_PAREN_ID: u8 = 4;
+const OPEN_BRACKET_ID: u8 = 5;
+const OPEN_BRACE_ID: u8 = 6;
+const CLOSE_PAREN_ID: u8 = 7;
+const CLOSE_BRACKET_ID: u8 = 8;
+const CLOSE_BRACE_ID: u8 = 9;
+const INVALID_TAG_ID: u8 = 255;
+
+// Diagnostic severity tags.
+const ERROR_SEVERITY_TAG: u8 = 0;
+const MAX_SEVERITY_TAG: u8 = 2;
+
+// VFQI magic ("VFQI"), schema version, and fixed header width.
+const VFQI_MAGIC_0: u8 = 86;
+const VFQI_MAGIC_1: u8 = 70;
+const VFQI_MAGIC_2: u8 = 81;
+const VFQI_MAGIC_3: u8 = 73;
+const VFQI_SCHEMA_VERSION: u64 = 1;
+const VFQI_HEADER_BYTES: u64 = MAGIC_BYTES +% U32_BYTES +% TAG_BYTES +% U32_BYTES +% U32_BYTES;
+
+// VFRX magic ("VFRX"), schema version, and fixed record widths.
+const VFRX_MAGIC_0: u8 = 86;
+const VFRX_MAGIC_1: u8 = 70;
+const VFRX_MAGIC_2: u8 = 82;
+const VFRX_MAGIC_3: u8 = 88;
+const VFRX_SCHEMA_VERSION: u64 = 1;
+const VFRX_HEADER_COUNTS: u64 = 6;
+const VFRX_HEADER_BYTES: u64 = MAGIC_BYTES
+    +% U32_BYTES
+    +% KEY_BYTES
+    +% U64_BYTES
+    +% U64_BYTES
+    +% (VFRX_HEADER_COUNTS *% U32_BYTES);
+const VFRX_TOKEN_BYTES: u64 = TAG_BYTES
+    +% TAG_BYTES
+    +% SPAN_BYTES
+    +% U32_BYTES
+    +% U32_BYTES
+    +% OPTIONAL_CLAIM_BYTES;
+const VFRX_DIAG_BYTES: u64 = TAG_BYTES +% OPTIONAL_SPAN_BYTES +% U32_BYTES;
+const VFRX_SCOPE_BYTES: u64 = U32_BYTES;
+const VFRX_TEXT_SECTIONS: u64 = 2;
+
+// VFRQ magic ("VFRQ"), schema version, and fixed record widths.
+const VFRQ_MAGIC_0: u8 = 86;
+const VFRQ_MAGIC_1: u8 = 70;
+const VFRQ_MAGIC_2: u8 = 82;
+const VFRQ_MAGIC_3: u8 = 81;
+const VFRQ_SCHEMA_VERSION: u64 = 1;
+const VFRQ_HEADER_COUNTS: u64 = 4;
+const VFRQ_HEADER_BYTES: u64 = MAGIC_BYTES
+    +% U32_BYTES
+    +% KEY_BYTES
+    +% U64_BYTES
+    +% U64_BYTES
+    +% (VFRQ_HEADER_COUNTS *% U32_BYTES);
+const VFRQ_INPUT_SLOT_ITEM_BYTES: u64 = TAG_BYTES +% U32_BYTES;
+const VFRQ_DIAG_FIXED_BYTES: u64 = TAG_BYTES +% OPTIONAL_SPAN_BYTES +% U32_BYTES;
+
+// Header offsets shared by VFRX and VFRQ.
+const OFF_SCHEMA: u64 = MAGIC_BYTES;
+const OFF_KEY: u64 = OFF_SCHEMA +% U32_BYTES;
+const OFF_FUEL: u64 = OFF_KEY +% KEY_BYTES;
+const OFF_PEAK_MEM: u64 = OFF_FUEL +% U64_BYTES;
+const OFF_COUNTS: u64 = OFF_PEAK_MEM +% U64_BYTES;
+
+// Work-budget weights (mirroring `quote_record::preflight_work`).
+const WORK_PER_RECORD_BYTE: u64 = 4;
+const WORK_PER_NODE: u64 = 2;
+
+// Status codes.
+const OK: u8 = 0;
+
+// VFRX header check status codes.
+const VFRX_ERR_TOO_LARGE: u8 = 1;
+const VFRX_ERR_TRUNCATED: u8 = 2;
+const VFRX_ERR_BAD_MAGIC: u8 = 3;
+const VFRX_ERR_SCHEMA: u8 = 4;
+const VFRX_ERR_OVER_TOKENS: u8 = 5;
+const VFRX_ERR_OVER_DIAGS: u8 = 6;
+const VFRX_ERR_OVER_SCOPES: u8 = 7;
+const VFRX_ERR_OVER_TEXT: u8 = 8;
+const VFRX_ERR_OVER_STDOUT: u8 = 9;
+const VFRX_ERR_OVER_STDERR: u8 = 10;
+const VFRX_ERR_LENGTH: u8 = 11;
+
+// VFRX Pass-1 entry validation status codes.
+const VFRX_ENT_BAD_TOKEN_KIND: u8 = 1;
+const VFRX_ENT_OVER_SCOPES_PER_TOKEN: u8 = 2;
+const VFRX_ENT_BAD_CLAIM_TAG: u8 = 3;
+const VFRX_ENT_BAD_SEVERITY_TAG: u8 = 4;
+const VFRX_ENT_ERROR_DIAGNOSTIC: u8 = 5;
+const VFRX_ENT_BAD_DIAG_SPAN_TAG: u8 = 6;
+const VFRX_ENT_TOTAL_SCOPES: u8 = 7;
+const VFRX_ENT_TOTAL_TEXT: u8 = 8;
+const VFRX_ENT_OVER_TOKEN_TEXT: u8 = 9;
+const VFRX_ENT_OVER_DIAG_TEXT: u8 = 10;
+const VFRX_ENT_TRUNCATED: u8 = 11;
+
+// VFRQ header check status codes.
+const VFRQ_ERR_RECORD_BUDGET: u8 = 1;
+const VFRQ_ERR_TRUNCATED: u8 = 2;
+const VFRQ_ERR_BAD_MAGIC: u8 = 3;
+const VFRQ_ERR_VERSION: u8 = 4;
+const VFRQ_ERR_OVER_ITEMS: u8 = 5;
+const VFRQ_ERR_OVER_DIAGS: u8 = 6;
+const VFRQ_ERR_OVER_STDOUT: u8 = 7;
+const VFRQ_ERR_OVER_STDERR: u8 = 8;
+const VFRQ_ERR_LENGTH: u8 = 9;
+const VFRQ_ERR_WORK_BUDGET: u8 = 10;
+
+// Optional field check status codes.
+const OPT_BAD_TAG: u8 = 1;
+const OPT_NON_CANONICAL: u8 = 2;
+const OPT_TRUNCATED: u8 = 3;
+
+// Minimum output slice lengths for header checks.
+const VFRX_OUT_COUNTS_MIN: u64 = 8;
+const VFRX_OUT_DETAIL_MIN: u64 = 2;
+const VFRQ_OUT_COUNTS_MIN: u64 = 6;
+
+fn safe_mul_u64(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        return Some(0);
+    }
+    if a > U64_MAX / b {
+        return None;
+    }
+    Some(a *% b)
+}
+
+fn safe_add_u64(a: u64, b: u64) -> Option[u64] {
+    if a > (U64_MAX -% b) {
+        return None;
+    }
+    Some(a +% b)
+}
+
+fn add_scaled_u64(acc: u64, count: u64, stride: u64) -> Option[u64] {
+    match safe_mul_u64(count, stride) {
+        Some(prod) => safe_add_u64(acc, prod),
+        None => None
+    }
+}
+
+fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    match safe_mul_u64(a, b) {
+        Some(v) => v,
+        None => U64_MAX
+    }
+}
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    match safe_add_u64(a, b) {
+        Some(v) => v,
+        None => U64_MAX
+    }
+}
+
+fn get_byte(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+fn set_byte(inout dst: Slice[u8], i: u64, v: u8) {
+    dst.try_set(i, v);
+}
+
+fn read_u32_le(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut val: u64 = 0;
+    let mut k: u64 = 0;
+    while k < U32_BYTES {
+        let b = widen_u64(get_byte(bytes, at +% k));
+        val = val | wrapping_shl_u64(b, wrapping_u32(k *% BYTE_BITS));
+        k = k +% 1;
+    }
+    val
+}
+
+fn read_u64_le(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut val: u64 = 0;
+    let mut k: u64 = 0;
+    while k < U64_BYTES {
+        let b = widen_u64(get_byte(bytes, at +% k));
+        val = val | wrapping_shl_u64(b, wrapping_u32(k *% BYTE_BITS));
+        k = k +% 1;
+    }
+    val
+}
+
+fn write_u32_le(inout dst: Slice[u8], at: u64, val: u64) {
+    let mut k: u64 = 0;
+    while k < U32_BYTES {
+        set_byte(
+            inout dst,
+            at +% k,
+            wrapping_u8(wrapping_shr_u64(val, wrapping_u32(k *% BYTE_BITS))),
+        );
+        k = k +% 1;
+    }
+}
+
+fn write_u64_le(inout dst: Slice[u8], at: u64, val: u64) {
+    let mut k: u64 = 0;
+    while k < U64_BYTES {
+        set_byte(
+            inout dst,
+            at +% k,
+            wrapping_u8(wrapping_shr_u64(val, wrapping_u32(k *% BYTE_BITS))),
+        );
+        k = k +% 1;
+    }
+}
+
+fn write_zero_range(inout dst: Slice[u8], start: u64, len: u64) {
+    let mut i: u64 = 0;
+    while i < len {
+        set_byte(inout dst, start +% i, 0);
+        i = i +% 1;
+    }
+}
+
+fn is_zero_range(in bytes: Slice[u8], start: u64, len: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < len {
+        if get_byte(bytes, start +% i) != 0 {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn copy_key(in key: Slice[u8], inout dst: Slice[u8], at: u64) {
+    let mut i: u64 = 0;
+    while i < KEY_BYTES {
+        set_byte(inout dst, at +% i, get_byte(key, i));
+        i = i +% 1;
+    }
+}
+
+fn magic_eq(in bytes: Slice[u8], m0: u8, m1: u8, m2: u8, m3: u8) -> bool {
+    get_byte(bytes, 0) == m0
+        && get_byte(bytes, 1) == m1
+        && get_byte(bytes, 2) == m2
+        && get_byte(bytes, 3) == m3
+}
+
+pub fn tag_kind_id(kind: u8, delim: u8) -> u8 {
+    if kind <= MAX_SIMPLE_KIND_TAG {
+        if delim == PAREN_TAG {
+            return kind;
+        }
+        return INVALID_TAG_ID;
+    }
+    if kind == OPEN_TAG {
+        if delim == PAREN_TAG {
+            return OPEN_PAREN_ID;
+        }
+        if delim == BRACKET_TAG {
+            return OPEN_BRACKET_ID;
+        }
+        if delim == BRACE_TAG {
+            return OPEN_BRACE_ID;
+        }
+        return INVALID_TAG_ID;
+    }
+    if kind == CLOSE_TAG {
+        if delim == PAREN_TAG {
+            return CLOSE_PAREN_ID;
+        }
+        if delim == BRACKET_TAG {
+            return CLOSE_BRACKET_ID;
+        }
+        if delim == BRACE_TAG {
+            return CLOSE_BRACE_ID;
+        }
+        return INVALID_TAG_ID;
+    }
+    INVALID_TAG_ID
+}
+
+pub fn tag_severity_id(tag: u8) -> u8 {
+    if tag <= MAX_SEVERITY_TAG {
+        return tag;
+    }
+    INVALID_TAG_ID
+}
+
+fn check_optional_field(in bytes: Slice[u8], at: u64, payload_len: u64) -> u8 {
+    let total = match safe_add_u64(TAG_BYTES, payload_len) {
+        Some(v) => v,
+        None => return OPT_TRUNCATED
+    };
+    let end = match safe_add_u64(at, total) {
+        Some(v) => v,
+        None => return OPT_TRUNCATED
+    };
+    if end > bytes.len() {
+        return OPT_TRUNCATED;
+    }
+    let flag = get_byte(bytes, at);
+    if flag == PRESENT {
+        return OK;
+    }
+    if flag == ABSENT {
+        if is_zero_range(bytes, at +% TAG_BYTES, payload_len) {
+            return OK;
+        }
+        return OPT_NON_CANONICAL;
+    }
+    OPT_BAD_TAG
+}
+
+pub fn vfrq_check_optional_span(in bytes: Slice[u8], at: u64) -> u8 {
+    check_optional_field(bytes, at, SPAN_BYTES)
+}
+
+pub fn vfrq_check_optional_claim(in bytes: Slice[u8], at: u64) -> u8 {
+    check_optional_field(bytes, at, CLAIM_BYTES)
+}
+
+// Writes the canonical 17-byte VFQI header. Returns bytes written (17) or 0 on error.
+pub fn vfqi_write_header(kind: u8, slots_len: u64, args_len: u64, inout dst: Slice[u8]) -> u64 {
+    if dst.len() < VFQI_HEADER_BYTES {
+        return 0;
+    }
+    if kind != PROC_MACRO_TAG && kind != DERIVE_MACRO_TAG {
+        return 0;
+    }
+    if slots_len > U32_MAX || args_len > U32_MAX {
+        return 0;
+    }
+    set_byte(inout dst, 0, VFQI_MAGIC_0);
+    set_byte(inout dst, 1, VFQI_MAGIC_1);
+    set_byte(inout dst, 2, VFQI_MAGIC_2);
+    set_byte(inout dst, 3, VFQI_MAGIC_3);
+    write_u32_le(inout dst, OFF_SCHEMA, VFQI_SCHEMA_VERSION);
+    set_byte(inout dst, OFF_KEY, kind);
+    write_u32_le(inout dst, OFF_KEY +% TAG_BYTES, slots_len);
+    write_u32_le(inout dst, OFF_KEY +% TAG_BYTES +% U32_BYTES, args_len);
+    VFQI_HEADER_BYTES
+}
+
+// Writes a length-prefixed UTF-8 string (u32 LE len + bytes) at `at`.
+// Returns new cursor offset or 0 on error/overflow/dst-of-bounds.
+pub fn vfqi_write_string(in s: Str, at: u64, inout dst: Slice[u8]) -> u64 {
+    let n = s.len();
+    if n > U32_MAX {
+        return 0;
+    }
+    let after_len = match safe_add_u64(at, U32_BYTES) {
+        Some(v) => v,
+        None => return 0
+    };
+    let end = match safe_add_u64(after_len, n) {
+        Some(v) => v,
+        None => return 0
+    };
+    if end > dst.len() {
+        return 0;
+    }
+    write_u32_le(inout dst, at, n);
+    let src = s.as_bytes();
+    let mut i: u64 = 0;
+    while i < n {
+        set_byte(inout dst, after_len +% i, get_byte(src, i));
+        i = i +% 1;
+    }
+    end
+}
+
+// Writes a VFQI slot header (category u8 + token count u32 LE) at `at`.
+// Returns new cursor offset or 0 on error.
+pub fn vfqi_write_slot_header(category: u8, tokens_len: u64, at: u64, inout dst: Slice[u8]) -> u64 {
+    if category != EXPR_CATEGORY_TAG || tokens_len > U32_MAX {
+        return 0;
+    }
+    let size = TAG_BYTES +% U32_BYTES;
+    let end = match safe_add_u64(at, size) {
+        Some(v) => v,
+        None => return 0
+    };
+    if end > dst.len() {
+        return 0;
+    }
+    set_byte(inout dst, at, category);
+    write_u32_le(inout dst, at +% TAG_BYTES, tokens_len);
+    end
+}
+
+// Writes a canonical VFQI token (kind u8, delim u8, optional span 13B, text).
+// Returns new cursor offset or 0 on error.
+pub fn vfqi_write_token(
+    kind: u8,
+    delim: u8,
+    has_span: bool,
+    span_file: u64,
+    span_start: u64,
+    span_end: u64,
+    in text: Str,
+    at: u64,
+    inout dst: Slice[u8],
+) -> u64 {
+    if tag_kind_id(kind, delim) == INVALID_TAG_ID {
+        return 0;
+    }
+    if span_file > U32_MAX || span_start > U32_MAX || span_end > U32_MAX {
+        return 0;
+    }
+    let fixed = TAG_BYTES +% TAG_BYTES +% OPTIONAL_SPAN_BYTES;
+    let text_at = match safe_add_u64(at, fixed) {
+        Some(v) => v,
+        None => return 0
+    };
+    if text_at > dst.len() {
+        return 0;
+    }
+    set_byte(inout dst, at, kind);
+    set_byte(inout dst, at +% TAG_BYTES, delim);
+    let span_flag_at = at +% TAG_BYTES +% TAG_BYTES;
+    if has_span {
+        set_byte(inout dst, span_flag_at, PRESENT);
+        write_u32_le(inout dst, span_flag_at +% TAG_BYTES, span_file);
+        write_u32_le(inout dst, span_flag_at +% TAG_BYTES +% U32_BYTES, span_start);
+        write_u32_le(inout dst, span_flag_at +% TAG_BYTES +% (U32_BYTES *% 2), span_end);
+    } else {
+        set_byte(inout dst, span_flag_at, ABSENT);
+        write_zero_range(inout dst, span_flag_at +% TAG_BYTES, SPAN_BYTES);
+    }
+    vfqi_write_string(text, text_at, inout dst)
+}
+
+// Writes the canonical 80-byte VFRX header.
+pub fn vfrx_write_header(
+    in key: Slice[u8],
+    fuel: u64,
+    peak_mem: u64,
+    n_tokens: u64,
+    n_diags: u64,
+    n_scopes: u64,
+    n_text: u64,
+    n_stdout: u64,
+    n_stderr: u64,
+    inout dst: Slice[u8],
+) -> bool {
+    if key.len() != KEY_BYTES || dst.len() < VFRX_HEADER_BYTES {
+        return false;
+    }
+    if n_tokens > U32_MAX
+        || n_diags > U32_MAX
+        || n_scopes > U32_MAX
+        || n_text > U32_MAX
+        || n_stdout > U32_MAX
+        || n_stderr > U32_MAX
+    {
+        return false;
+    }
+    set_byte(inout dst, 0, VFRX_MAGIC_0);
+    set_byte(inout dst, 1, VFRX_MAGIC_1);
+    set_byte(inout dst, 2, VFRX_MAGIC_2);
+    set_byte(inout dst, 3, VFRX_MAGIC_3);
+    write_u32_le(inout dst, OFF_SCHEMA, VFRX_SCHEMA_VERSION);
+    copy_key(key, inout dst, OFF_KEY);
+    write_u64_le(inout dst, OFF_FUEL, fuel);
+    write_u64_le(inout dst, OFF_PEAK_MEM, peak_mem);
+    write_u32_le(inout dst, OFF_COUNTS, n_tokens);
+    write_u32_le(inout dst, OFF_COUNTS +% U32_BYTES, n_diags);
+    write_u32_le(inout dst, OFF_COUNTS +% (U32_BYTES *% 2), n_scopes);
+    write_u32_le(inout dst, OFF_COUNTS +% (U32_BYTES *% 3), n_text);
+    write_u32_le(inout dst, OFF_COUNTS +% (U32_BYTES *% 4), n_stdout);
+    write_u32_le(inout dst, OFF_COUNTS +% (U32_BYTES *% 5), n_stderr);
+    true
+}
+
+// Validates the VFRX header, limits, and exact expected total record length.
+// On success (0): `dst_counts[0..8]` = [fuel, peak_mem, n_tokens, n_diags, n_scopes, n_text, n_stdout, n_stderr].
+// On VFRX_ERR_SCHEMA (4): `dst_counts[0]` = found schema.
+// On VFRX_ERR_LENGTH (11): `dst_counts[0]` = 1 if expected fits in u64 else 0, `dst_counts[1]` = expected.
+pub fn vfrx_check_header(
+    in bytes: Slice[u8],
+    max_record_bytes: u64,
+    max_tokens: u64,
+    max_diags: u64,
+    max_total_scopes: u64,
+    max_text_bytes: u64,
+    max_stdio_bytes: u64,
+    inout dst_counts: Slice[u64],
+) -> u8 {
+    if dst_counts.len() < VFRX_OUT_COUNTS_MIN {
+        return VFRX_ERR_TRUNCATED;
+    }
+    let n = bytes.len();
+    if n > max_record_bytes {
+        return VFRX_ERR_TOO_LARGE;
+    }
+    if n < MAGIC_BYTES {
+        return VFRX_ERR_TRUNCATED;
+    }
+    if !magic_eq(bytes, VFRX_MAGIC_0, VFRX_MAGIC_1, VFRX_MAGIC_2, VFRX_MAGIC_3) {
+        return VFRX_ERR_BAD_MAGIC;
+    }
+    if n < OFF_KEY {
+        return VFRX_ERR_TRUNCATED;
+    }
+    let schema = read_u32_le(bytes, OFF_SCHEMA);
+    if schema != VFRX_SCHEMA_VERSION {
+        dst_counts.try_set(0, schema);
+        return VFRX_ERR_SCHEMA;
+    }
+    if n < VFRX_HEADER_BYTES {
+        return VFRX_ERR_TRUNCATED;
+    }
+    let fuel = read_u64_le(bytes, OFF_FUEL);
+    let peak_mem = read_u64_le(bytes, OFF_PEAK_MEM);
+    let n_tokens = read_u32_le(bytes, OFF_COUNTS);
+    let n_diags = read_u32_le(bytes, OFF_COUNTS +% U32_BYTES);
+    let n_scopes = read_u32_le(bytes, OFF_COUNTS +% (U32_BYTES *% 2));
+    let n_text = read_u32_le(bytes, OFF_COUNTS +% (U32_BYTES *% 3));
+    let n_stdout = read_u32_le(bytes, OFF_COUNTS +% (U32_BYTES *% 4));
+    let n_stderr = read_u32_le(bytes, OFF_COUNTS +% (U32_BYTES *% 5));
+
+    if n_tokens > max_tokens {
+        dst_counts.try_set(0, n_tokens);
+        return VFRX_ERR_OVER_TOKENS;
+    }
+    if n_diags > max_diags {
+        dst_counts.try_set(0, n_diags);
+        return VFRX_ERR_OVER_DIAGS;
+    }
+    if n_scopes > max_total_scopes {
+        dst_counts.try_set(0, n_scopes);
+        return VFRX_ERR_OVER_SCOPES;
+    }
+    let text_cap = sat_mul_u64(max_text_bytes, VFRX_TEXT_SECTIONS);
+    if n_text > text_cap {
+        dst_counts.try_set(0, n_text);
+        dst_counts.try_set(1, text_cap);
+        return VFRX_ERR_OVER_TEXT;
+    }
+    if n_stdout > max_stdio_bytes {
+        dst_counts.try_set(0, n_stdout);
+        return VFRX_ERR_OVER_STDOUT;
+    }
+    if n_stderr > max_stdio_bytes {
+        dst_counts.try_set(0, n_stderr);
+        return VFRX_ERR_OVER_STDERR;
+    }
+
+    match vfrx_expected_len(n_tokens, n_diags, n_scopes, n_text, n_stdout, n_stderr) {
+        Some(expected) => {
+            if expected != n {
+                dst_counts.try_set(0, 1);
+                dst_counts.try_set(1, expected);
+                return VFRX_ERR_LENGTH;
+            }
+        },
+        None => {
+            dst_counts.try_set(0, 0);
+            dst_counts.try_set(1, 0);
+            return VFRX_ERR_LENGTH;
+        }
+    };
+
+    dst_counts.try_set(0, fuel);
+    dst_counts.try_set(1, peak_mem);
+    dst_counts.try_set(2, n_tokens);
+    dst_counts.try_set(3, n_diags);
+    dst_counts.try_set(4, n_scopes);
+    dst_counts.try_set(5, n_text);
+    dst_counts.try_set(6, n_stdout);
+    dst_counts.try_set(7, n_stderr);
+    OK
+}
+
+fn vfrx_expected_len(
+    n_tokens: u64,
+    n_diags: u64,
+    n_scopes: u64,
+    n_text: u64,
+    n_stdout: u64,
+    n_stderr: u64,
+) -> Option[u64] {
+    let s1 = match add_scaled_u64(VFRX_HEADER_BYTES, n_tokens, VFRX_TOKEN_BYTES) {
+        Some(v) => v,
+        None => return None
+    };
+    let s2 = match add_scaled_u64(s1, n_diags, VFRX_DIAG_BYTES) {
+        Some(v) => v,
+        None => return None
+    };
+    let s3 = match add_scaled_u64(s2, n_scopes, VFRX_SCOPE_BYTES) {
+        Some(v) => v,
+        None => return None
+    };
+    let s4 = match safe_add_u64(s3, n_text) {
+        Some(v) => v,
+        None => return None
+    };
+    let s5 = match safe_add_u64(s4, n_stdout) {
+        Some(v) => v,
+        None => return None
+    };
+    safe_add_u64(s5, n_stderr)
+}
+
+// Performs VFRX Pass-1 validation on the fixed-size token and diagnostic entries.
+// On error, writes `[index_or_count, extra]` to `out_detail[0..2]`.
+pub fn vfrx_validate_entries(
+    in bytes: Slice[u8],
+    n_tokens: u64,
+    n_diags: u64,
+    n_scopes: u64,
+    n_text: u64,
+    max_scopes_per_token: u64,
+    max_text_bytes: u64,
+    inout out_detail: Slice[u64],
+) -> u8 {
+    if out_detail.len() < VFRX_OUT_DETAIL_MIN {
+        return VFRX_ENT_TRUNCATED;
+    }
+    let mut at = VFRX_HEADER_BYTES;
+    let total_len = bytes.len();
+    let mut token_text: u64 = 0;
+    let mut scope_sum: u64 = 0;
+    let mut idx: u64 = 0;
+    while idx < n_tokens {
+        let end = match safe_add_u64(at, VFRX_TOKEN_BYTES) {
+            Some(v) => v,
+            None => return VFRX_ENT_TRUNCATED
+        };
+        if end > total_len {
+            return VFRX_ENT_TRUNCATED;
+        }
+        let k = get_byte(bytes, at);
+        let d = get_byte(bytes, at +% TAG_BYTES);
+        if tag_kind_id(k, d) == INVALID_TAG_ID {
+            out_detail.try_set(0, idx);
+            return VFRX_ENT_BAD_TOKEN_KIND;
+        }
+        let text_len_at = at +% TAG_BYTES +% TAG_BYTES +% SPAN_BYTES;
+        let tok_text = read_u32_le(bytes, text_len_at);
+        let tok_scopes = read_u32_le(bytes, text_len_at +% U32_BYTES);
+        if tok_scopes > max_scopes_per_token {
+            out_detail.try_set(0, tok_scopes);
+            return VFRX_ENT_OVER_SCOPES_PER_TOKEN;
+        }
+        token_text = sat_add_u64(token_text, tok_text);
+        scope_sum = sat_add_u64(scope_sum, tok_scopes);
+        let claim_at = text_len_at +% (U32_BYTES *% 2);
+        let has = get_byte(bytes, claim_at);
+        if has > PRESENT
+            || (has == ABSENT && !is_zero_range(bytes, claim_at +% TAG_BYTES, CLAIM_BYTES))
+        {
+            out_detail.try_set(0, idx);
+            return VFRX_ENT_BAD_CLAIM_TAG;
+        }
+        at = end;
+        idx = idx +% 1;
+    }
+
+    let mut diag_text: u64 = 0;
+    idx = 0;
+    while idx < n_diags {
+        let end = match safe_add_u64(at, VFRX_DIAG_BYTES) {
+            Some(v) => v,
+            None => return VFRX_ENT_TRUNCATED
+        };
+        if end > total_len {
+            return VFRX_ENT_TRUNCATED;
+        }
+        let sev = tag_severity_id(get_byte(bytes, at));
+        if sev == INVALID_TAG_ID {
+            out_detail.try_set(0, idx);
+            return VFRX_ENT_BAD_SEVERITY_TAG;
+        }
+        if sev == ERROR_SEVERITY_TAG {
+            return VFRX_ENT_ERROR_DIAGNOSTIC;
+        }
+        let has = get_byte(bytes, at +% TAG_BYTES);
+        let span_at = at +% TAG_BYTES +% TAG_BYTES;
+        if has > PRESENT || (has == ABSENT && !is_zero_range(bytes, span_at, SPAN_BYTES)) {
+            out_detail.try_set(0, idx);
+            return VFRX_ENT_BAD_DIAG_SPAN_TAG;
+        }
+        diag_text = sat_add_u64(diag_text, read_u32_le(bytes, span_at +% SPAN_BYTES));
+        at = end;
+        idx = idx +% 1;
+    }
+
+    if scope_sum != n_scopes {
+        return VFRX_ENT_TOTAL_SCOPES;
+    }
+    match safe_add_u64(token_text, diag_text) {
+        Some(sum) => {
+            if sum != n_text {
+                return VFRX_ENT_TOTAL_TEXT;
+            }
+        },
+        None => return VFRX_ENT_TOTAL_TEXT
+    };
+    if token_text > max_text_bytes {
+        out_detail.try_set(0, token_text);
+        return VFRX_ENT_OVER_TOKEN_TEXT;
+    }
+    if diag_text > max_text_bytes {
+        out_detail.try_set(0, diag_text);
+        return VFRX_ENT_OVER_DIAG_TEXT;
+    }
+    OK
+}
+
+// Writes the canonical 72-byte VFRQ header.
+pub fn vfrq_write_header(
+    in key: Slice[u8],
+    fuel: u64,
+    peak_mem: u64,
+    items: u64,
+    diagnostics: u64,
+    stdout: u64,
+    stderr: u64,
+    inout dst: Slice[u8],
+) -> bool {
+    if key.len() != KEY_BYTES || dst.len() < VFRQ_HEADER_BYTES {
+        return false;
+    }
+    if items > U32_MAX || diagnostics > U32_MAX || stdout > U32_MAX || stderr > U32_MAX {
+        return false;
+    }
+    set_byte(inout dst, 0, VFRQ_MAGIC_0);
+    set_byte(inout dst, 1, VFRQ_MAGIC_1);
+    set_byte(inout dst, 2, VFRQ_MAGIC_2);
+    set_byte(inout dst, 3, VFRQ_MAGIC_3);
+    write_u32_le(inout dst, OFF_SCHEMA, VFRQ_SCHEMA_VERSION);
+    copy_key(key, inout dst, OFF_KEY);
+    write_u64_le(inout dst, OFF_FUEL, fuel);
+    write_u64_le(inout dst, OFF_PEAK_MEM, peak_mem);
+    write_u32_le(inout dst, OFF_COUNTS, items);
+    write_u32_le(inout dst, OFF_COUNTS +% U32_BYTES, diagnostics);
+    write_u32_le(inout dst, OFF_COUNTS +% (U32_BYTES *% 2), stdout);
+    write_u32_le(inout dst, OFF_COUNTS +% (U32_BYTES *% 3), stderr);
+    true
+}
+
+// Validates the VFRQ header, counts, minimum body length, and work budget.
+// On success (0): `out_counts[0..6]` = [fuel, peak_mem, items, diagnostics, stdout, stderr].
+pub fn vfrq_check_header(
+    in bytes: Slice[u8],
+    max_record_bytes: u64,
+    max_items: u64,
+    max_diags: u64,
+    max_stdio: u64,
+    max_work: u64,
+    inout out_counts: Slice[u64],
+) -> u8 {
+    if out_counts.len() < VFRQ_OUT_COUNTS_MIN {
+        return VFRQ_ERR_TRUNCATED;
+    }
+    let n = bytes.len();
+    if n > max_record_bytes {
+        return VFRQ_ERR_RECORD_BUDGET;
+    }
+    if n < MAGIC_BYTES {
+        return VFRQ_ERR_TRUNCATED;
+    }
+    if !magic_eq(bytes, VFRQ_MAGIC_0, VFRQ_MAGIC_1, VFRQ_MAGIC_2, VFRQ_MAGIC_3) {
+        return VFRQ_ERR_BAD_MAGIC;
+    }
+    if n < OFF_KEY {
+        return VFRQ_ERR_TRUNCATED;
+    }
+    if read_u32_le(bytes, OFF_SCHEMA) != VFRQ_SCHEMA_VERSION {
+        return VFRQ_ERR_VERSION;
+    }
+    if n < VFRQ_HEADER_BYTES {
+        return VFRQ_ERR_TRUNCATED;
+    }
+    let fuel = read_u64_le(bytes, OFF_FUEL);
+    let peak_mem = read_u64_le(bytes, OFF_PEAK_MEM);
+    let items = read_u32_le(bytes, OFF_COUNTS);
+    let diagnostics = read_u32_le(bytes, OFF_COUNTS +% U32_BYTES);
+    let stdout = read_u32_le(bytes, OFF_COUNTS +% (U32_BYTES *% 2));
+    let stderr = read_u32_le(bytes, OFF_COUNTS +% (U32_BYTES *% 3));
+
+    if items > max_items {
+        return VFRQ_ERR_OVER_ITEMS;
+    }
+    if diagnostics > max_diags {
+        return VFRQ_ERR_OVER_DIAGS;
+    }
+    if stdout > max_stdio {
+        return VFRQ_ERR_OVER_STDOUT;
+    }
+    if stderr > max_stdio {
+        return VFRQ_ERR_OVER_STDERR;
+    }
+
+    let s1 = match safe_mul_u64(items, VFRQ_INPUT_SLOT_ITEM_BYTES) {
+        Some(v) => v,
+        None => return VFRQ_ERR_LENGTH
+    };
+    let s2 = match add_scaled_u64(s1, diagnostics, VFRQ_DIAG_FIXED_BYTES) {
+        Some(v) => v,
+        None => return VFRQ_ERR_LENGTH
+    };
+    let s3 = match safe_add_u64(s2, stdout) {
+        Some(v) => v,
+        None => return VFRQ_ERR_LENGTH
+    };
+    let min_bytes = match safe_add_u64(s3, stderr) {
+        Some(v) => v,
+        None => return VFRQ_ERR_LENGTH
+    };
+    let remaining = n -% VFRQ_HEADER_BYTES;
+    if min_bytes > remaining {
+        return VFRQ_ERR_TRUNCATED;
+    }
+
+    let nodes = match safe_add_u64(items, diagnostics) {
+        Some(v) => v,
+        None => return VFRQ_ERR_LENGTH
+    };
+    let b_work = match safe_mul_u64(n, WORK_PER_RECORD_BYTE) {
+        Some(v) => v,
+        None => return VFRQ_ERR_LENGTH
+    };
+    let n_work = match safe_mul_u64(nodes, WORK_PER_NODE) {
+        Some(v) => v,
+        None => return VFRQ_ERR_LENGTH
+    };
+    let total_work = match safe_add_u64(b_work, n_work) {
+        Some(v) => v,
+        None => return VFRQ_ERR_LENGTH
+    };
+    if total_work > max_work {
+        return VFRQ_ERR_WORK_BUDGET;
+    }
+
+    out_counts.try_set(0, fuel);
+    out_counts.try_set(1, peak_mem);
+    out_counts.try_set(2, items);
+    out_counts.try_set(3, diagnostics);
+    out_counts.try_set(4, stdout);
+    out_counts.try_set(5, stderr);
+    OK
+}

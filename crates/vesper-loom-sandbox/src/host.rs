@@ -31,12 +31,18 @@ use bindings::vesper::sandbox::types as wit;
 const MAX_WASM_STACK_BYTES: usize = 1 << 20;
 
 /// SplitMix64 state increment (the golden-ratio "gamma").
+#[cfg(any(not(vesper_port), test))]
 const SPLITMIX64_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 /// SplitMix64 finalizer: shift, multiplier, shift, multiplier, shift.
+#[cfg(any(not(vesper_port), test))]
 const SPLITMIX64_SHIFT1: u32 = 30;
+#[cfg(any(not(vesper_port), test))]
 const SPLITMIX64_MIX1: u64 = 0xBF58_476D_1CE4_E5B9;
+#[cfg(any(not(vesper_port), test))]
 const SPLITMIX64_SHIFT2: u32 = 27;
+#[cfg(any(not(vesper_port), test))]
 const SPLITMIX64_MIX2: u64 = 0x94D0_49BB_1331_11EB;
+#[cfg(any(not(vesper_port), test))]
 const SPLITMIX64_SHIFT3: u32 = 31;
 
 /// Structured failure of a sandboxed step.
@@ -615,12 +621,28 @@ impl SplitMix64 {
     }
 
     pub(crate) fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(SPLITMIX64_GAMMA);
-        let mut z = self.0;
-        z = (z ^ (z >> SPLITMIX64_SHIFT1)).wrapping_mul(SPLITMIX64_MIX1);
-        z = (z ^ (z >> SPLITMIX64_SHIFT2)).wrapping_mul(SPLITMIX64_MIX2);
-        z ^ (z >> SPLITMIX64_SHIFT3)
+        #[cfg(vesper_port)]
+        {
+            let (state, output) = crate::binding::host_splitmix64_next(self.0);
+            self.0 = state;
+            output
+        }
+        #[cfg(not(vesper_port))]
+        {
+            let (state, output) = splitmix64_next_ref(self.0);
+            self.0 = state;
+            output
+        }
     }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn splitmix64_next_ref(seed: u64) -> (u64, u64) {
+    let state = seed.wrapping_add(SPLITMIX64_GAMMA);
+    let mut z = state;
+    z = (z ^ (z >> SPLITMIX64_SHIFT1)).wrapping_mul(SPLITMIX64_MIX1);
+    z = (z ^ (z >> SPLITMIX64_SHIFT2)).wrapping_mul(SPLITMIX64_MIX2);
+    (state, z ^ (z >> SPLITMIX64_SHIFT3))
 }
 
 impl rand_core::TryRng for SplitMix64 {
@@ -796,19 +818,31 @@ fn from_wit_severity(s: wit::Severity) -> transport::Severity {
 }
 
 fn slice_range(s: wit::Slice, table_len: usize) -> Option<std::ops::Range<usize>> {
-    let start = s.offset as usize;
-    let end = start.checked_add(s.len as usize)?;
-    (end <= table_len).then_some(start..end)
+    #[cfg(vesper_port)]
+    {
+        let (ok, end) =
+            crate::binding::host_slice_range(s.offset as u64, s.len as u64, table_len as u64);
+        ok.then_some(s.offset as usize..end as usize)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        slice_range_ref(s.offset as u64, s.len as u64, table_len as u64)
+            .map(|end| s.offset as usize..end as usize)
+    }
 }
 
-/// Decodes a packed guest result. All slice bounds and size budgets are
-/// checked before any per-token string or scope vector is allocated, so
-/// aliasing slices cannot amplify host allocation beyond the limits.
-fn unpack(
-    p: wit::PackedResult,
+#[cfg(any(not(vesper_port), test))]
+fn slice_range_ref(offset: u64, len: u64, table_len: u64) -> Option<u64> {
+    let end = offset.checked_add(len)?;
+    (end <= table_len).then_some(end)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn unpack_preflight_ref(
+    p: &wit::PackedResult,
     limits: &TransportLimits,
     failed: bool,
-) -> Result<(Vec<transport::Token>, Vec<transport::Diagnostic>), TransportViolation> {
+) -> Result<(), TransportViolation> {
     use transport::PackedTable as Tbl;
     if failed && !p.tokens.is_empty() {
         return Err(TransportViolation::TokensInFailure {
@@ -827,37 +861,48 @@ fn unpack(
             limit: limits.max_diagnostics,
         });
     }
-
     let mut text_bytes = 0usize;
     let mut scope_count = 0usize;
     for (index, t) in p.tokens.iter().enumerate() {
-        let text =
-            slice_range(t.text, p.text.len()).ok_or(TransportViolation::SliceOutOfBounds {
-                table: Tbl::TokenText,
-                index,
-            })?;
-        let scopes =
-            slice_range(t.scopes, p.scopes.len()).ok_or(TransportViolation::SliceOutOfBounds {
-                table: Tbl::TokenScopes,
-                index,
-            })?;
-        if scopes.len() > limits.max_scopes_per_token {
+        let end_text =
+            slice_range_ref(t.text.offset as u64, t.text.len as u64, p.text.len() as u64).ok_or(
+                TransportViolation::SliceOutOfBounds {
+                    table: Tbl::TokenText,
+                    index,
+                },
+            )?;
+        let end_scopes = slice_range_ref(
+            t.scopes.offset as u64,
+            t.scopes.len as u64,
+            p.scopes.len() as u64,
+        )
+        .ok_or(TransportViolation::SliceOutOfBounds {
+            table: Tbl::TokenScopes,
+            index,
+        })?;
+        let text_len = (end_text - t.text.offset as u64) as usize;
+        let scopes_len = (end_scopes - t.scopes.offset as u64) as usize;
+        if scopes_len > limits.max_scopes_per_token {
             return Err(TransportViolation::TooManyScopes {
                 token: index,
-                count: scopes.len(),
+                count: scopes_len,
                 limit: limits.max_scopes_per_token,
             });
         }
-        text_bytes = text_bytes.saturating_add(text.len());
-        scope_count = scope_count.saturating_add(scopes.len());
+        text_bytes = text_bytes.saturating_add(text_len);
+        scope_count = scope_count.saturating_add(scopes_len);
     }
     for (index, d) in p.diagnostics.iter().enumerate() {
-        let msg =
-            slice_range(d.message, p.text.len()).ok_or(TransportViolation::SliceOutOfBounds {
-                table: Tbl::DiagnosticText,
-                index,
-            })?;
-        text_bytes = text_bytes.saturating_add(msg.len());
+        let end_msg = slice_range_ref(
+            d.message.offset as u64,
+            d.message.len as u64,
+            p.text.len() as u64,
+        )
+        .ok_or(TransportViolation::SliceOutOfBounds {
+            table: Tbl::DiagnosticText,
+            index,
+        })?;
+        text_bytes = text_bytes.saturating_add((end_msg - d.message.offset as u64) as usize);
     }
     if text_bytes > limits.max_text_bytes {
         return Err(TransportViolation::TooMuchText {
@@ -870,6 +915,149 @@ fn unpack(
             count: scope_count,
             limit: limits.max_total_scopes,
         });
+    }
+    Ok(())
+}
+
+#[cfg(vesper_port)]
+const UNPACK_OK: u8 = 0;
+#[cfg(vesper_port)]
+const UNPACK_TOKENS_IN_FAILURE: u8 = 1;
+#[cfg(vesper_port)]
+const UNPACK_TOO_MANY_TOKENS: u8 = 2;
+#[cfg(vesper_port)]
+const UNPACK_TOO_MANY_DIAGNOSTICS: u8 = 3;
+#[cfg(vesper_port)]
+const UNPACK_SLICE_OOB_TOKEN_TEXT: u8 = 4;
+#[cfg(vesper_port)]
+const UNPACK_SLICE_OOB_TOKEN_SCOPES: u8 = 5;
+#[cfg(vesper_port)]
+const UNPACK_TOO_MANY_SCOPES: u8 = 6;
+#[cfg(vesper_port)]
+const UNPACK_SLICE_OOB_DIAG_TEXT: u8 = 7;
+#[cfg(vesper_port)]
+const UNPACK_TOO_MUCH_TEXT: u8 = 8;
+#[cfg(vesper_port)]
+const UNPACK_TOO_MANY_SCOPES_TOTAL: u8 = 9;
+#[cfg(vesper_port)]
+const UNPACK_TOKEN_WORDS: usize = 4;
+#[cfg(vesper_port)]
+const UNPACK_DIAG_WORDS: usize = 2;
+
+/// Decodes a packed guest result. All slice bounds and size budgets are
+/// checked before any per-token string or scope vector is allocated, so
+/// aliasing slices cannot amplify host allocation beyond the limits.
+fn unpack(
+    p: wit::PackedResult,
+    limits: &TransportLimits,
+    failed: bool,
+) -> Result<(Vec<transport::Token>, Vec<transport::Diagnostic>), TransportViolation> {
+    use transport::PackedTable as Tbl;
+    #[cfg(vesper_port)]
+    {
+        if failed && !p.tokens.is_empty() {
+            return Err(TransportViolation::TokensInFailure {
+                count: p.tokens.len(),
+            });
+        }
+        if p.tokens.len() > limits.max_tokens {
+            return Err(TransportViolation::TooManyTokens {
+                count: p.tokens.len(),
+                limit: limits.max_tokens,
+            });
+        }
+        if p.diagnostics.len() > limits.max_diagnostics {
+            return Err(TransportViolation::TooManyDiagnostics {
+                count: p.diagnostics.len(),
+                limit: limits.max_diagnostics,
+            });
+        }
+        let mut token_slices = Vec::with_capacity(p.tokens.len() * UNPACK_TOKEN_WORDS);
+        for t in &p.tokens {
+            token_slices.push(t.text.offset as u64);
+            token_slices.push(t.text.len as u64);
+            token_slices.push(t.scopes.offset as u64);
+            token_slices.push(t.scopes.len as u64);
+        }
+        let mut diag_slices = Vec::with_capacity(p.diagnostics.len() * UNPACK_DIAG_WORDS);
+        for d in &p.diagnostics {
+            diag_slices.push(d.message.offset as u64);
+            diag_slices.push(d.message.len as u64);
+        }
+        let params = [
+            u64::from(failed),
+            p.text.len() as u64,
+            p.scopes.len() as u64,
+            limits.max_tokens as u64,
+            limits.max_diagnostics as u64,
+            limits.max_scopes_per_token as u64,
+            limits.max_text_bytes as u64,
+            limits.max_total_scopes as u64,
+        ];
+        let (code, first, second) =
+            crate::binding::host_unpack_preflight(&token_slices, &diag_slices, &params);
+        match code {
+            UNPACK_OK => {}
+            UNPACK_TOKENS_IN_FAILURE => {
+                return Err(TransportViolation::TokensInFailure {
+                    count: first as usize,
+                });
+            }
+            UNPACK_TOO_MANY_TOKENS => {
+                return Err(TransportViolation::TooManyTokens {
+                    count: first as usize,
+                    limit: limits.max_tokens,
+                });
+            }
+            UNPACK_TOO_MANY_DIAGNOSTICS => {
+                return Err(TransportViolation::TooManyDiagnostics {
+                    count: first as usize,
+                    limit: limits.max_diagnostics,
+                });
+            }
+            UNPACK_SLICE_OOB_TOKEN_TEXT => {
+                return Err(TransportViolation::SliceOutOfBounds {
+                    table: Tbl::TokenText,
+                    index: first as usize,
+                });
+            }
+            UNPACK_SLICE_OOB_TOKEN_SCOPES => {
+                return Err(TransportViolation::SliceOutOfBounds {
+                    table: Tbl::TokenScopes,
+                    index: first as usize,
+                });
+            }
+            UNPACK_TOO_MANY_SCOPES => {
+                return Err(TransportViolation::TooManyScopes {
+                    token: first as usize,
+                    count: second as usize,
+                    limit: limits.max_scopes_per_token,
+                });
+            }
+            UNPACK_SLICE_OOB_DIAG_TEXT => {
+                return Err(TransportViolation::SliceOutOfBounds {
+                    table: Tbl::DiagnosticText,
+                    index: first as usize,
+                });
+            }
+            UNPACK_TOO_MUCH_TEXT => {
+                return Err(TransportViolation::TooMuchText {
+                    bytes: first as usize,
+                    limit: limits.max_text_bytes,
+                });
+            }
+            UNPACK_TOO_MANY_SCOPES_TOTAL => {
+                return Err(TransportViolation::TooManyScopesTotal {
+                    count: first as usize,
+                    limit: limits.max_total_scopes,
+                });
+            }
+            other => unreachable!("unexpected host_unpack_preflight code {other}"),
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        unpack_preflight_ref(&p, limits, failed)?;
     }
 
     let text_at = |s: wit::Slice, table: Tbl, index: usize| {
@@ -998,5 +1186,191 @@ mod tests {
         assert!(l.table_growing(5, 9, None).unwrap());
         l.table_grow_failed(wasmtime::format_err!("oom")).unwrap();
         assert_eq!((l.table, l.table_denied), (5, None));
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn splitmix64_matches_rust_reference() {
+        let seeds = [0u64, 1, 42, u64::MAX, 0xDEAD_BEEF_CAFE_BABE];
+        for seed in seeds {
+            let mut rng = SplitMix64::new(seed);
+            let mut ref_state = seed;
+            for step in 0..100 {
+                let (next_state, expected) = splitmix64_next_ref(ref_state);
+                ref_state = next_state;
+                assert_eq!(
+                    rng.next(),
+                    expected,
+                    "splitmix64 mismatch at seed={seed:#x} step={step}"
+                );
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn slice_range_matches_rust_reference() {
+        let vals = [0u64, 1, 2, 16, u32::MAX as u64, u64::MAX - 1, u64::MAX];
+        for &offset in &vals {
+            for &len in &vals {
+                for &table_len in &vals {
+                    let (ok, end) = crate::binding::host_slice_range(offset, len, table_len);
+                    let got = ok.then_some(end);
+                    let expected = slice_range_ref(offset, len, table_len);
+                    assert_eq!(
+                        got, expected,
+                        "slice_range mismatch for offset={offset} len={len} table_len={table_len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn unpack_preflight_matches_rust_reference() {
+        let tok = |text: (u32, u32), scopes: (u32, u32)| wit::PackedToken {
+            kind: wit::TokenKind::Ident,
+            text: wit::Slice {
+                offset: text.0,
+                len: text.1,
+            },
+            span: wit::Span {
+                file: 0,
+                start: 0,
+                end: 0,
+            },
+            scopes: wit::Slice {
+                offset: scopes.0,
+                len: scopes.1,
+            },
+            pre_resolved: None,
+        };
+        let diag = |msg: (u32, u32)| wit::PackedDiagnostic {
+            severity: wit::Severity::Note,
+            message: wit::Slice {
+                offset: msg.0,
+                len: msg.1,
+            },
+            span: None,
+        };
+        let limits = TransportLimits {
+            max_tokens: 2,
+            max_diagnostics: 2,
+            max_scopes_per_token: 2,
+            max_total_scopes: 3,
+            max_text_bytes: 6,
+        };
+        let cases = [
+            (
+                "ok",
+                false,
+                wit::PackedResult {
+                    text: b"abcdef".to_vec(),
+                    scopes: vec![1, 2, 3],
+                    tokens: vec![tok((0, 2), (0, 2)), tok((2, 2), (2, 1))],
+                    diagnostics: vec![diag((4, 2))],
+                },
+            ),
+            (
+                "tokens_in_failure",
+                true,
+                wit::PackedResult {
+                    text: b"a".to_vec(),
+                    scopes: vec![],
+                    tokens: vec![tok((0, 1), (0, 0))],
+                    diagnostics: vec![],
+                },
+            ),
+            (
+                "too_many_tokens",
+                false,
+                wit::PackedResult {
+                    text: b"a".to_vec(),
+                    scopes: vec![],
+                    tokens: vec![
+                        tok((0, 0), (0, 0)),
+                        tok((0, 0), (0, 0)),
+                        tok((0, 0), (0, 0)),
+                    ],
+                    diagnostics: vec![],
+                },
+            ),
+            (
+                "too_many_diags",
+                false,
+                wit::PackedResult {
+                    text: b"a".to_vec(),
+                    scopes: vec![],
+                    tokens: vec![],
+                    diagnostics: vec![diag((0, 0)), diag((0, 0)), diag((0, 0))],
+                },
+            ),
+            (
+                "oob_token_text",
+                false,
+                wit::PackedResult {
+                    text: b"ab".to_vec(),
+                    scopes: vec![],
+                    tokens: vec![tok((1, 2), (0, 0))],
+                    diagnostics: vec![],
+                },
+            ),
+            (
+                "oob_token_scopes",
+                false,
+                wit::PackedResult {
+                    text: b"ab".to_vec(),
+                    scopes: vec![1],
+                    tokens: vec![tok((0, 1), (0, 2))],
+                    diagnostics: vec![],
+                },
+            ),
+            (
+                "too_many_scopes_per_token",
+                false,
+                wit::PackedResult {
+                    text: b"ab".to_vec(),
+                    scopes: vec![1, 2, 3],
+                    tokens: vec![tok((0, 1), (0, 3))],
+                    diagnostics: vec![],
+                },
+            ),
+            (
+                "oob_diag_text",
+                false,
+                wit::PackedResult {
+                    text: b"ab".to_vec(),
+                    scopes: vec![],
+                    tokens: vec![],
+                    diagnostics: vec![diag((u32::MAX, 2))],
+                },
+            ),
+            (
+                "too_much_text_aliased",
+                false,
+                wit::PackedResult {
+                    text: b"abcd".to_vec(),
+                    scopes: vec![],
+                    tokens: vec![tok((0, 4), (0, 0)), tok((0, 4), (0, 0))],
+                    diagnostics: vec![],
+                },
+            ),
+            (
+                "too_many_total_scopes",
+                false,
+                wit::PackedResult {
+                    text: b"a".to_vec(),
+                    scopes: vec![1, 2],
+                    tokens: vec![tok((0, 0), (0, 2)), tok((0, 0), (0, 2))],
+                    diagnostics: vec![],
+                },
+            ),
+        ];
+        for (name, failed, packed) in cases {
+            let expected = unpack_preflight_ref(&packed, &limits, failed);
+            let got = unpack(packed, &limits, failed).map(|_| ());
+            assert_eq!(got, expected, "unpack_preflight mismatch on `{name}`");
+        }
     }
 }

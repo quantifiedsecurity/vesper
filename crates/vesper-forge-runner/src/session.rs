@@ -153,23 +153,41 @@ impl ApprovalContext {
     }
 
     fn check_unique(&self) -> Result<(), ContextError> {
-        let mut seen = std::collections::BTreeSet::new();
-        for p in &self.macro_policies {
-            if !seen.insert(p.macro_def) {
-                return Err(ContextError::DuplicateMacroPolicy(p.macro_def));
-            }
+        const BITS_PER_U32: u32 = 32;
+        let pack_def = |d: DefId| (u64::from(d.package.0) << BITS_PER_U32) | u64::from(d.item);
+        let mut dup = [0u64; 1];
+
+        let policy_ids: Vec<u64> = self
+            .macro_policies
+            .iter()
+            .map(|p| pack_def(p.macro_def))
+            .collect();
+        if !crate::ported::binding::forge_ids_unique(&policy_ids, &mut dup) {
+            return Err(ContextError::DuplicateMacroPolicy(
+                self.macro_policies[dup[0] as usize].macro_def,
+            ));
         }
-        let mut seen = std::collections::BTreeSet::new();
-        for c in &self.ceilings {
-            if !seen.insert(c.package) {
-                return Err(ContextError::DuplicateCeiling(c.package));
-            }
+
+        let ceiling_ids: Vec<u64> = self
+            .ceilings
+            .iter()
+            .map(|c| u64::from(c.package.0))
+            .collect();
+        if !crate::ported::binding::forge_ids_unique(&ceiling_ids, &mut dup) {
+            return Err(ContextError::DuplicateCeiling(
+                self.ceilings[dup[0] as usize].package,
+            ));
         }
-        let mut seen = std::collections::BTreeSet::new();
-        for b in &self.bindings {
-            if !seen.insert(b.macro_def) {
-                return Err(ContextError::DuplicateBinding(b.macro_def));
-            }
+
+        let binding_ids: Vec<u64> = self
+            .bindings
+            .iter()
+            .map(|b| pack_def(b.macro_def))
+            .collect();
+        if !crate::ported::binding::forge_ids_unique(&binding_ids, &mut dup) {
+            return Err(ContextError::DuplicateBinding(
+                self.bindings[dup[0] as usize].macro_def,
+            ));
         }
         Ok(())
     }
