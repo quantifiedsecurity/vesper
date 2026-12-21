@@ -26,18 +26,22 @@ def _library(text):
         sections.append(text[text.index(start):text.index(end)])
     return "\n".join(sections)
 
-def _native(ctx, cli, work, source, verified, component = None, expected = _EXPECTED):
-    output = work + ("/verified" if verified else "/native")
-    args = ["--codegen", "verified"] if verified else []
+def _build(ctx, cli, work, component, args):
     if component:
         runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
-        check(ctx, runtime, [
-            "run", "--allow-precompiled", "--dir", work + "::.", component, "build",
-            "--target", "x86_64-unknown-linux-gnu", "--codegen", "verified",
-            "case/src/lib.ves", "-o", "verified",
-        ], work)
+        check(ctx, runtime, ["run", "--allow-precompiled", "--dir", work + "::.", component, "build"] + args, work)
     else:
-        check(ctx, cli, ["build"] + args + [source, "-o", output], work)
+        check(ctx, cli, ["build"] + args, work)
+
+def _native(ctx, cli, work, source, verified, component = None, expected = _EXPECTED, optimize = True):
+    output = work + ("/verified" if verified else "/native")
+    args = ["--codegen", "verified"] if verified else []
+    if not optimize:
+        args.append("--no-opt")
+    if component:
+        args.extend(["--target", "x86_64-unknown-linux-gnu"])
+        source = "case/src/lib.ves"
+    _build(ctx, cli, work, component, args + [source, "-o", "verified" if component else output])
     check(ctx, "chmod", ["+x", output], work)
     status = command(ctx, output, [], work).status()
     if status.code != expected:
@@ -72,6 +76,73 @@ def _trace(count, width, right):
     ])
     return "\n".join(lines)
 
+def _tagged(ctx, root, cli, component, runtime):
+    fs = ctx.std.fs
+    tagged = fs.read_to_string(root + "/" + _FIXTURES + "/tagged.ves")
+    delegation = fs.read_to_string(root + "/" + _FIXTURES + "/delegation.ves")
+    entry = "pub fn main() -> u64"
+    if tagged.count(entry) != 1 or delegation.count(entry) != 1:
+        fail("Expected one main function per stream fixture")
+    mixed = "\n".join([
+        tagged.replace(entry, "fn tagged() -> u64"),
+        delegation.replace(entry, "fn delegated() -> u64"),
+        entry + " { if tagged() == 42 && delegated() == 42 { 42 } else { 0 } }",
+    ])
+    for name, body in [("tagged", tagged), ("mixed", mixed)]:
+        work = scratch_dir(ctx, "stream-" + name + "-")
+        fs.create_dir_all(work + "/case/src")
+        fs.write(work + "/case/Loom.toml", _MANIFEST)
+        file = work + "/case/src/lib.ves"
+        fs.write(file, body)
+        runner = runtime if component else cli
+        prefix = ["run", "--allow-precompiled", "--dir", work + "::.", "--argv0", "vesper", component] if component else []
+        for action in ["run", "jit"]:
+            for flags in [[], ["--no-ast-opt"], ["--no-ir-opt"], ["--no-opt"]]:
+                value = capture(ctx, runner, prefix + [action, "case/src/lib.ves"] + flags, work).strip()
+                if value != str(_EXPECTED):
+                    fail("%s: %s with %s returned %s" % (name, action, flags, value))
+        # The JIT ignores evaluator fuel, including for a source entry.
+        if capture(ctx, runner, prefix + ["jit", "case/src/lib.ves", "--fuel", "1"], work).strip() != str(_EXPECTED):
+            fail(name + ": JIT result changed with evaluator fuel")
+        for action, flags, diagnostic in [
+            ("run", ["--fuel", "1"], "execution fuel exhausted"),
+            ("run", ["--entry", "absent"], "missing entry function"),
+            ("run", ["--entry", "sum"], "entry function must take no arguments"),
+            ("jit", ["--entry", "absent"], "missing entry function"),
+            ("jit", ["--entry", "sum"], "JIT entry must take no arguments"),
+        ]:
+            child = command(ctx, runner, prefix + [action, "case/src/lib.ves"] + flags, work)
+            result = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+            if result.status.code != 1 or result.stdout or result.stderr.strip() != "vesper: " + diagnostic:
+                fail("%s: unexpected %s result for %s: %s" % (name, action, flags, result.stderr))
+        _build(ctx, cli, work, component, ["--target", "wasm32-wasip2", "case", "-o", "case.wasm"])
+        value = capture(ctx, runtime, ["run", "--invoke", "main()", "case.wasm"], work).strip()
+        if value != str(_EXPECTED):
+            fail(name + ": Wasm returned " + value)
+        for optimize in [True, False]:
+            _native(ctx, cli, work, file, True, component, optimize = optimize)
+        ctx.std.io.stdout.write(name + ": evaluator, Wasm and both verified optimization modes agree\n")
+
+def _generator_sources(ctx, root, cli, component, runtime):
+    # These source entries exercise the JIT declaration path without any
+    # dynamic stream object to trigger tagged dispatch.
+    runner = runtime if component else cli
+    prefix = ["run", "--allow-precompiled", "--dir", root + "::.", "--argv0", "vesper", component] if component else []
+    for name in [
+        "generator_polls_the_residual_effect_via_callback_and_bounded_helper_4",
+        "generator_scoped_row_conformances_keep_their_source_labels",
+        "generic_receiver_generator_methods",
+        "inline_generators_infer_expression_captures",
+        "inline_linear_generator_captures_owned_value",
+    ]:
+        source = "tests/vesper/for_sequences/" + name + ".ves"
+        for action in ["run", "jit"]:
+            for flags in [[], ["--no-opt"]]:
+                result = capture(ctx, runner, prefix + [action, source] + flags, root).strip()
+                if result != str(_EXPECTED):
+                    fail("%s: %s with %s returned %s" % (name, action, flags, result))
+        ctx.std.io.stdout.write(name + ": source evaluator and JIT agree\n")
+
 def _parity(ctx):
     if len(ctx.args.tool_args) not in (1, 2):
         fail("Pass the shipped Linux CLI and optionally a rebuilt CLI component for verified builds")
@@ -84,6 +155,8 @@ def _parity(ctx):
         cache = scratch_dir(ctx, "stream-cli-")
         check(ctx, runtime, ["compile", "-o", "cli.cwasm", component], cache)
         component = cache + "/cli.cwasm"
+    _tagged(ctx, root, cli, component, runtime)
+    _generator_sources(ctx, root, cli, component, runtime)
     cases = {
         "delegation": None,
         "nested": None,

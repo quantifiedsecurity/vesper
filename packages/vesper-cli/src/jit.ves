@@ -3,14 +3,22 @@ use @vesper/exe-builder::jit_check::verify_jit_entry;
 // module resolution and independent optimizer flags, then execute the
 // selected entry in-process on the checked IR. Native verification can
 // inspect a separately compiled object before evaluation. Never link it.
-use @vesper/driver::{Options, eq, item_count, list_link_search};
+use @vesper/driver::{Options, cmd_jit, eq, item_count, list_link_search};
 use @vesper/driver-front::ir::{IrStatus, optimize_for_evaluation};
 use @vesper/export-build::target_os;
 use @vesper/export-build::calls_input::{element_view_spans, stage2_lower_jit_entry};
 use @vesper/run::{RUN_OK, RunOutput, evaluate};
 use @vesper/run-host::{add_search_dir, jit_host_new};
-use @vesper/run-input::{ENTRY_MISSING, checked_ir_bytes, imported_jit_entry_error};
-use @vesper/run-input::bindings::{ObjectTable, empty_bindings};
+use @vesper/run-input::{
+    ENTRY_MISSING,
+    checked_ir_bytes,
+    imported_jit_entry_error,
+    lowered_entry_error,
+    lowered_jit_entry_error,
+    run_checked_ir,
+};
+use @vesper/run-input::bindings::{Bindings, ObjectTable, empty_bindings};
+use @vesper/stage2::{Lowered, tagged_stream_program};
 
 // The native JIT ignores the evaluator's --fuel setting. Use its largest
 // budget so selecting a package entry retains that behavior.
@@ -119,20 +127,7 @@ pub fn jit_package(
         err.extend(in LOWERING_FAILED.as_bytes());
         return (false, err);
     }
-    bindings.views = element_view_spans(in lw);
-    bindings.stubs.extend(in lw.dyn_out.stubs.as_slice());
-    bindings.stub_slots.extend(in lw.dyn_out.stub_slots.as_slice());
-    bindings.methods.extend(in lw.dyn_out.slots.as_slice());
-    for i in 0..lw.dyn_out.vtabs.len() {
-        if let Option::Some(v) = lw.dyn_out.vtabs.try_get(i) {
-            bindings.tables.push(ObjectTable {
-                object: v.object,
-                concrete: v.self_ty,
-                start: v.t0,
-                count: v.tn,
-            });
-        }
-    }
+    bind_objects(in lw, inout bindings);
     // Freeze the evaluator's input before native projection consumes type
     // information. Both execution paths must pass the same verification
     // point before any user code or host operation runs.
@@ -168,4 +163,61 @@ pub fn jit_package(
 struct JitImports {
     effects: ChunkSeq[u32],
     libraries: ChunkSeq[u64],
+}
+
+fn bind_objects(
+    in lw: Lowered,
+    inout bindings.{views, stubs, stub_slots, methods, tables}: Bindings,
+) {
+    bindings.views = element_view_spans(in lw);
+    bindings.stubs.extend(in lw.dyn_out.stubs.as_slice());
+    bindings.stub_slots.extend(in lw.dyn_out.stub_slots.as_slice());
+    bindings.methods.extend(in lw.dyn_out.slots.as_slice());
+    for i in 0..lw.dyn_out.vtabs.len() {
+        if let Option::Some(v) = lw.dyn_out.vtabs.try_get(i) {
+            bindings.tables.push(ObjectTable {
+                object: v.object,
+                concrete: v.self_ty,
+                start: v.t0,
+                count: v.tn,
+            });
+        }
+    }
+}
+
+// Closed streams share verified dispatch. Keep the entry and fuel rules
+// of the selected command even though both execute on the evaluator.
+pub fn run_stream_source(
+    in path: Slice[u8],
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in options: Options,
+) -> Option[(bool, ChunkSeq[u8])] eff [Ffi[StdFs]] {
+    let (program, why) = tagged_stream_program(in path, in source, options.ast_optimize);
+    if !why.is_empty() {
+        return Option::Some((false, why));
+    }
+    let mut lw = program?;
+    let name = String::from_utf8(in entry)?;
+    if lw.low.skipped != 0
+        || (options.optimize && optimize_for_evaluation(inout lw.low) != IrStatus::Ok)
+    {
+        return Option::None;
+    }
+    let jit = options.command == cmd_jit();
+    let reason = if jit {
+        lowered_jit_entry_error(in lw.low, in name.as_str())
+    } else {
+        lowered_entry_error(in lw.low, in name.as_str())
+    };
+    if !reason.is_empty() {
+        let mut err = ChunkSeq::new[u8]();
+        err.extend(in reason.as_bytes());
+        return Option::Some((false, err));
+    }
+    let mut bindings = empty_bindings();
+    bind_objects(in lw, inout bindings);
+    let fuel = if jit { JIT_FUEL } else { options.fuel };
+    let answer = run_checked_ir(inout lw.low, in name.as_str(), fuel, in bindings);
+    Option::Some((answer.status == RUN_OK, answer.message))
 }

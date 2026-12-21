@@ -20,6 +20,10 @@ const REMAINDER: &str = "fmod";
 const REJECTED: i32 = 1;
 const WRAP_ENTRY: &str = "-Wl,--wrap=main";
 const ENTRY_DRIVER: &str = "../../tests/fixtures/stage2_executable/entry.c";
+// Historical Rust objects can call the handler runtime. This archive must
+// match the reference compiler and target and must never supply candidate symbols.
+const REFERENCE_FIBER_ABI: &str = "VESPER_REFERENCE_FIBER_ABI";
+const ARM_REFERENCE_FIBER_ABI: &str = "VESPER_AARCH64_REFERENCE_FIBER_ABI";
 
 fn emit_command(compiler: &Path, target: &str, source: &Path, output: &Path) -> Command {
     let mut command = Command::new(compiler);
@@ -100,13 +104,20 @@ fn check_realtime(
 // Fail closed on a new signature until it has a matching caller.
 fn caller(source: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
-    let signature = text
+    let mut signature = text
         .split_once("fn main()")
         .and_then(|(_, rest)| rest.split_once('{'))
         .ok_or("expected a parameterless main")?
         .0
         .split_whitespace()
         .collect::<String>();
+    // The formatter leaves a trailing comma in a multiline result tuple.
+    // Preserve singleton tuples and keep the caller whitelist exhaustive.
+    if let Some(prefix) = signature.strip_suffix(",)")
+        && prefix.contains(',')
+    {
+        signature = format!("{prefix})");
+    }
     let kind = match signature.as_str() {
         "" => "UNIT",
         "->i64" | "->u64" => "WORD",
@@ -130,6 +141,20 @@ fn caller(source: &Path) -> Result<String, String> {
     Ok(format!("-D{kind}"))
 }
 
+#[test]
+fn tuple_caller_accepts_formatting_but_rejects_unknown_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("entry.ves");
+    for result in ["(i64, i64)", "(\n    i64,\n    i64,\n)"] {
+        std::fs::write(&path, format!("fn main() -> {result} {{ (0, 0) }}")).unwrap();
+        assert_eq!(caller(&path).unwrap(), "-DRESULT_WORDS=2");
+    }
+    for result in ["(i64,)", "(i64, f64,)"] {
+        std::fs::write(&path, format!("fn main() -> {result} {{}}")).unwrap();
+        assert!(caller(&path).is_err());
+    }
+}
+
 fn compare_programs(
     source: &Path,
     candidate: &Path,
@@ -140,15 +165,28 @@ fn compare_programs(
     let execute = |object: &Path| {
         let program = object.with_extension("exe");
         let mut linker = cross.map_or_else(|| Command::new(LINKER), cross_runner::Tools::linker);
-        checked(
-            linker
-                .arg(&result)
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(ENTRY_DRIVER))
-                .arg(WRAP_ENTRY)
-                .arg(object)
-                .args([LINK_MATH, OUTPUT_FLAG])
-                .arg(&program),
-        )?;
+        linker
+            .arg(&result)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(ENTRY_DRIVER))
+            .arg(WRAP_ENTRY)
+            .arg(object);
+        let archive_env = if cross.is_some() {
+            ARM_REFERENCE_FIBER_ABI
+        } else {
+            REFERENCE_FIBER_ABI
+        };
+        if object == reference
+            && let Some(archive) = super::env_path(archive_env)
+        {
+            if !archive.is_file() {
+                return Err(format!(
+                    "{archive_env} is not a file: {}",
+                    archive.display()
+                ));
+            }
+            linker.arg(archive);
+        }
+        checked(linker.args([LINK_MATH, OUTPUT_FLAG]).arg(&program))?;
         match cross {
             Some(tools) => tools.run_program(&program),
             None => run(&mut Command::new(program)),

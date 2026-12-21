@@ -95,7 +95,9 @@ use @vesper/lsp::commands::{
     session_flags,
 };
 use @vesper/serde::{Doc, Kind};
+use @vesper/span::Position;
 use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
+use self::schema::{SchemaViews, no_views, schema_definition};
 
 // Where the client stream starts in the input: after the limits.
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
@@ -1100,6 +1102,7 @@ fn native_document(
 
 // One frame body.
 fn frame(
+    in schema: SchemaViews,
     inout s.{
         payload,
         benchmark,
@@ -1217,6 +1220,36 @@ fn frame(
             if request_position(in doc, in body, env.params, inout line, inout character) {
                 let mut doc_uri = ChunkSeq::new[u8]();
                 let mut doc_src = ChunkSeq::new[u8]();
+                if !schema.views.is_empty() && !s.mirrors_lost {
+                    if lookup_text(
+                        in s.snapshots,
+                        in doc,
+                        in body,
+                        env.params,
+                        inout doc_uri,
+                        inout doc_src,
+                    ) {
+                        s.payload.clear();
+                        let cursor = Position { line, character };
+                        if schema_definition(
+                            in schema,
+                            in s.snapshots,
+                            in doc_uri.as_slice(),
+                            in doc_src.as_slice(),
+                            cursor,
+                            inout s.payload,
+                        ) {
+                            return answer_json_result(
+                                inout s,
+                                env,
+                                limits,
+                                in s.payload.as_slice(),
+                            );
+                        }
+                    }
+                    doc_uri.clear();
+                    doc_src.clear();
+                }
                 if lookup_text(
                     in s.checked_docs,
                     in doc,
@@ -1358,7 +1391,7 @@ pub fn serve(
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
 ) -> bool eff [Ffi[HybridCommands]] {
-    serve_stream(false, in stream, limits, inout r#out, inout error)
+    serve_stream(false, in no_views(), in stream, limits, inout r#out, inout error)
 }
 
 // `serve` with the Vesper session answering the engine seam.
@@ -1368,11 +1401,22 @@ pub fn serve_native(
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
 ) -> bool eff [Ffi[HybridCommands]] {
-    serve_stream(true, in stream, limits, inout r#out, inout error)
+    serve_native_with_views(in no_views(), in stream, limits, inout r#out, inout error)
+}
+
+pub fn serve_native_with_views(
+    in schema: SchemaViews,
+    in stream: Slice[u8],
+    limits: Plimits,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool eff [Ffi[HybridCommands]] {
+    serve_stream(true, in schema, in stream, limits, inout r#out, inout error)
 }
 
 fn serve_stream(
     native: bool,
+    in schema: SchemaViews,
     in stream: Slice[u8],
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
@@ -1418,7 +1462,7 @@ fn serve_stream(
             Step::ReadFrame => {}
         }
         let end = read.start +% read.len;
-        match frame(inout s, inout doc, in stream[read.start..end], limits) {
+        match frame(in schema, inout s, inout doc, in stream[read.start..end], limits) {
             Next::NextGo => {}
             Next::NextDone => break,
             Next::NextFailed => {
@@ -1516,6 +1560,15 @@ fn flush(inout s.{client.native, error, r#out, client.output}: Server) -> bool
 // success), so chunking does not change what the client sees.
 pub fn serve_live(client: Client, limits: Plimits, inout error: ChunkSeq[u8]) -> bool
     eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    serve_live_with_views(in no_views(), client, limits, inout error)
+}
+
+fn serve_live_with_views(
+    in schema: SchemaViews,
+    client: Client,
+    limits: Plimits,
+    inout error: ChunkSeq[u8],
+) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let mut s = Server {
         payload: ChunkSeq::new[u8](),
         r#out: ChunkSeq::new(),
@@ -1592,7 +1645,7 @@ pub fn serve_live(client: Client, limits: Plimits, inout error: ChunkSeq[u8]) ->
         let from = start +% read.start;
         let end = from +% read.len;
         start = start +% cursor.pos;
-        let mut next = frame(inout s, inout doc, in pending[from..end], limits);
+        let mut next = frame(in schema, inout s, inout doc, in pending[from..end], limits);
         if !s.benchmark.source.is_empty() {
             next = finish_benchmark(inout s, limits);
         }
@@ -1769,6 +1822,11 @@ pub fn serve_stdio(inout error: ChunkSeq[u8]) -> bool
 // (see `refused`).
 pub fn serve_stdio_native(inout error: ChunkSeq[u8]) -> bool
     eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    serve_stdio_with_views(in no_views(), inout error)
+}
+
+pub fn serve_stdio_with_views(in schema: SchemaViews, inout error: ChunkSeq[u8]) -> bool
+    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let client = Client {
         input: stdin_handle(),
         output: stdout_handle(),
@@ -1777,7 +1835,7 @@ pub fn serve_stdio_native(inout error: ChunkSeq[u8]) -> bool
         ticked: false,
         native: true,
     };
-    serve_live(client, default_limits(), inout error)
+    serve_live_with_views(in schema, client, default_limits(), inout error)
 }
 
 // The refusal text a session ends with when it declines.

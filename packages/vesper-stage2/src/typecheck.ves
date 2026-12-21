@@ -524,7 +524,7 @@ pub struct Tc {
     update_fault: Option[UpdateFault],
     guard_fault: Option[GuardFault],
     unary_fault: Option[UnaryFault],
-    never_binding_fault: Option[Ex],
+    binding_fault: Option[(Ex, bool)],
     or_pattern_fault: Option[OrPatternFault],
     passing_mode_fault: Option[(Ex, u8, u32)],
     projected_args_remaining: u64,
@@ -621,7 +621,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         update_fault: Option::None,
         guard_fault: Option::None,
         unary_fault: Option::None,
-        never_binding_fault: Option::None,
+        binding_fault: Option::None,
         or_pattern_fault: Option::None,
         passing_mode_fault: Option::None,
         projected_args_remaining: 0,
@@ -6825,8 +6825,28 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 }
                 // let-else uses a Never annotation on its synthesized failure
                 // binding to require that the else block cannot fall through.
-                if exp == tc.never_ty && vt != tc.never_ty && tc.never_binding_fault.is_none() {
-                    tc.never_binding_fault = Option::Some(a.ex(val));
+                if exp == tc.never_ty && vt != tc.never_ty && tc.binding_fault.is_none() {
+                    tc.binding_fault = Option::Some((a.ex(val), true));
+                }
+                // An unused bounded body may have no specialized copy. Check
+                // concrete annotations before binding the written type, which
+                // would otherwise hide a mismatched initializer from the match.
+                if annotated
+                    && vt != exp
+                    && tc.binding_fault.is_none()
+                    && tc.tr.active
+                    && tc.types.kind(exp) == TyKind::Named
+                    && tc.types.kind(vt) == TyKind::Named
+                    && needs_instance(in tc.tr, tc.cur_fn)
+                    && !compatible(in tc.types, tc.world.k, exp, vt)
+                {
+                    if let Option::Some(owner) = find_fn(in a, tc.cur_fn) {
+                        if !mentions_generic(in a, in tc.types, in owner, exp)
+                            && !mentions_generic(in a, in tc.types, in owner, vt)
+                        {
+                            tc.binding_fault = Option::Some((a.ex(val), false));
+                        }
+                    }
                 }
                 let join = is_join(in a, val);
                 if tc.types.kind(exp) != TyKind::Infer
@@ -8262,7 +8282,15 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             } else {
                                 match find_eop(in a, inout tc.names, cname) {
                                     Option::Some((_, op)) => op.result,
-                                    Option::None => expected,
+                                    Option::None => {
+                                        if tc.tr.active
+                                            && is_own_generic(in tc, in a, bt)
+                                            && needs_instance(in tc.tr, tc.cur_fn)
+                                        {
+                                            note_unresolved_call(inout tc, e, mname);
+                                        }
+                                        expected
+                                    },
                                 }
                             };
                             record_span(inout tc, ce.s0, ce.s1, rty);
@@ -8761,7 +8789,7 @@ fn check_fn_with_literal_typing(
     let update_fault = tc.update_fault;
     let guard_fault = tc.guard_fault;
     let unary_fault = tc.unary_fault;
-    let never_binding_fault = tc.never_binding_fault;
+    let binding_fault = tc.binding_fault;
     let or_pattern_fault = tc.or_pattern_fault;
     let passing_mode_fault = tc.passing_mode_fault;
     let callable_fault = tc.callable_fault;
@@ -8792,7 +8820,7 @@ fn check_fn_with_literal_typing(
         tc.update_fault = update_fault;
         tc.guard_fault = guard_fault;
         tc.unary_fault = unary_fault;
-        tc.never_binding_fault = never_binding_fault;
+        tc.binding_fault = binding_fault;
         tc.or_pattern_fault = or_pattern_fault;
         tc.passing_mode_fault = passing_mode_fault;
         tc.callable_fault = callable_fault;
@@ -8820,7 +8848,7 @@ fn check_fn_with_literal_typing(
     tc.update_fault = update_fault;
     tc.guard_fault = guard_fault;
     tc.unary_fault = unary_fault;
-    tc.never_binding_fault = never_binding_fault;
+    tc.binding_fault = binding_fault;
     tc.or_pattern_fault = or_pattern_fault;
     tc.passing_mode_fault = passing_mode_fault;
     tc.callable_fault = callable_fault;
@@ -8875,7 +8903,7 @@ fn dummy_tc(k: Known) -> Tc {
         update_fault: Option::None,
         guard_fault: Option::None,
         unary_fault: Option::None,
-        never_binding_fault: Option::None,
+        binding_fault: Option::None,
         or_pattern_fault: Option::None,
         passing_mode_fault: Option::None,
         projected_args_remaining: 0,
@@ -9116,7 +9144,7 @@ fn copy_checked_rows(
         update_fault: tc_update_fault,
         guard_fault: tc_guard_fault,
         unary_fault: tc_unary_fault,
-        never_binding_fault: tc_never_binding_fault,
+        binding_fault: tc_binding_fault,
         or_pattern_fault: tc_or_pattern_fault,
         passing_mode_fault: tc_passing_mode_fault,
         projected_args_remaining: tc_projected_args_remaining,
@@ -9241,7 +9269,7 @@ fn copy_checked_rows(
         update_fault: tc_update_fault,
         guard_fault: tc_guard_fault,
         unary_fault: tc_unary_fault,
-        never_binding_fault: tc_never_binding_fault,
+        binding_fault: tc_binding_fault,
         or_pattern_fault: tc_or_pattern_fault,
         passing_mode_fault: tc_passing_mode_fault,
         projected_args_remaining: tc_projected_args_remaining,
@@ -9446,7 +9474,7 @@ pub fn typecheck_ast_traits(
             || tc.update_fault.is_some()
             || tc.guard_fault.is_some()
             || tc.unary_fault.is_some()
-            || tc.never_binding_fault.is_some()
+            || tc.binding_fault.is_some()
             || tc.or_pattern_fault.is_some()
             || tc.passing_mode_fault.is_some()
             || tc.callable_fault.is_some()
@@ -9686,9 +9714,13 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.end);
         region_errors.push(10);
     }
-    if let Option::Some(fault) = tc.never_binding_fault {
-        region_errors
-            .extend(in "E0200 a Never binding must have a diverging initializer at ".as_bytes());
+    if let Option::Some((fault, never)) = tc.binding_fault {
+        let message = if never {
+            "E0200 a Never binding must have a diverging initializer at "
+        } else {
+            "E0200 initializer does not match the binding type at "
+        };
+        region_errors.extend(in message.as_bytes());
         push_decimal(inout region_errors, fault.s0);
         region_errors.extend(in "..".as_bytes());
         push_decimal(inout region_errors, fault.s1);

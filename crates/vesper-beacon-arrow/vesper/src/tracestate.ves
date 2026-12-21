@@ -35,13 +35,6 @@ fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
     }
 }
 
-fn u64_at(in seq: Slice[u64], idx: u64) -> u64 {
-    match seq.try_get(idx) {
-        Some(v) => v,
-        None => 0
-    }
-}
-
 fn is_ows(b: u8) -> bool {
     b == ASCII_SPACE || b == ASCII_TAB
 }
@@ -123,19 +116,26 @@ pub fn parse_tracestate(in raw: Slice[u8], inout r#out: Slice[u8], inout out_len
     if r#out.len() < n {
         return TS_TOO_LONG;
     }
-    // Two u64 values per member. Region capacities require a byte literal.
-    region key_ranges(cap = 512) {
-        parse_members[key_ranges: Region](in raw, inout r#out, inout out_len)
-    }
+    let mut key_starts: [u64; MAX_MEMBERS] = [0; 32];
+    let mut key_lens: [u64; MAX_MEMBERS] = [0; 32];
+    parse_members(
+        in raw,
+        inout r#out,
+        inout out_len,
+        inout key_starts[0..MAX_MEMBERS],
+        inout key_lens[0..MAX_MEMBERS],
+    )
 }
 
-fn parse_members[r: Region](in raw: Slice[u8], inout r#out: Slice[u8], inout out_len: u64) -> u64
-    eff [r: Region] {
+fn parse_members(
+    in raw: Slice[u8],
+    inout r#out: Slice[u8],
+    inout out_len: u64,
+    inout key_starts: Slice[u64],
+    inout key_lens: Slice[u64],
+) -> u64 {
     let n = raw.len();
-    let mut key_starts = r.seq[u64]();
-    let mut key_lens = r.seq[u64]();
-    key_starts.reserve_exact(MAX_MEMBERS);
-    key_lens.reserve_exact(MAX_MEMBERS);
+    let mut members: u64 = 0;
     let mut out_pos: u64 = 0;
     let mut seg_start: u64 = 0;
     loop {
@@ -180,18 +180,19 @@ fn parse_members[r: Region](in raw: Slice[u8], inout r#out: Slice[u8], inout out
                 return TS_BAD_VALUE;
             }
             let klen: u64 = eq -% start;
-            for j in 0..key_starts.len() {
-                if u64_at(in key_lens.as_slice(), j) == klen
-                    && keys_equal(in raw, u64_at(in key_starts.as_slice(), j), start, klen)
+            for j in 0..members {
+                if key_lens.try_get(j).unwrap_or(0) == klen
+                    && keys_equal(in raw, key_starts.try_get(j).unwrap_or(0), start, klen)
                 {
                     return TS_DUPLICATE_KEY;
                 }
             }
-            if key_starts.len() == MAX_MEMBERS {
+            if members == MAX_MEMBERS {
                 return TS_TOO_MANY_MEMBERS;
             }
-            key_starts.push(start);
-            key_lens.push(klen);
+            key_starts.try_fill(members, members +% 1, start);
+            key_lens.try_fill(members, members +% 1, klen);
+            members = members +% 1;
             if out_pos > 0 {
                 r#out.try_fill(out_pos, out_pos +% 1, ASCII_COMMA);
                 out_pos = out_pos +% 1;

@@ -1,0 +1,225 @@
+// The host binds virtual documents to the exact Loom plan and input
+// snapshots used to build them. Guest paths are never host URIs.
+use @vesper-codegen/outputs::{SchemaMount, definition_position, preview_at};
+use @vesper/lsp-features::default_index_limits;
+use @vesper/lsp-features::json::{put, put_range, put_string};
+use @vesper/lsp-features::nav::MAX_URI_BYTES;
+use @vesper/lsp-proof-run::source_documents::{Documents, text_by_uri};
+use @vesper/span::{Position, Range};
+
+pub struct SchemaView {
+    pub uri: String,
+    pub module: String,
+    pub input_path: String,
+    pub input_uri: String,
+    pub input_text: String,
+}
+
+pub struct SchemaViews {
+    pub mounts: ChunkSeq[SchemaMount],
+    pub views: ChunkSeq[SchemaView],
+}
+
+pub fn no_views() -> SchemaViews {
+    SchemaViews { mounts: ChunkSeq::new[SchemaMount](), views: ChunkSeq::new[SchemaView]() }
+}
+
+fn location(
+    in mounts: Slice[SchemaMount],
+    in view: SchemaView,
+    in docs: Documents,
+    in text: Slice[u8],
+    cursor: Position,
+    inout result: ChunkSeq[u8],
+) -> bool {
+    let limits = default_index_limits();
+    if view.input_uri.is_empty() || view.input_uri.len() > MAX_URI_BYTES {
+        return false;
+    }
+    let preview = match String::from_utf8(in text) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let origin = match preview_at(
+        in mounts,
+        in view.module.as_str(),
+        in preview.as_str(),
+        cursor,
+        in limits,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    // An unsaved edit in an open input invalidates the old map too.
+    let mut current = ChunkSeq::new[u8]();
+    if text_by_uri(in docs, in view.input_uri.as_bytes(), inout current)
+        && !current.as_slice().eq(in view.input_text.as_bytes())
+    {
+        return false;
+    }
+    let pos = match definition_position(
+        in origin,
+        in view.input_path.as_str(),
+        in view.input_text.as_str(),
+        in limits,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    put(inout result, in "{\"range\":");
+    put_range(inout result, Range { start: pos, end: pos });
+    put(inout result, in ",\"uri\":");
+    put_string(inout result, in view.input_uri.as_bytes());
+    put(inout result, in "}");
+    true
+}
+
+// Only ordinary documents fall through to lexical resolution. A stale
+// preview or a gap in the sidecar has no definition.
+pub fn schema_definition(
+    in schema: SchemaViews,
+    in docs: Documents,
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    cursor: Position,
+    inout result: ChunkSeq[u8],
+) -> bool {
+    for view in schema.views.as_slice() {
+        if view.uri.as_bytes().eq(in uri) {
+            if !location(
+                in schema.mounts.as_slice(),
+                in view,
+                in docs,
+                in text,
+                cursor,
+                inout result,
+            ) {
+                put(inout result, in "null");
+            }
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    fn owned(in text: Str) -> String {
+        let mut result = String::new();
+        result.push_str(in text);
+        result
+    }
+
+    fn test_definition_tracks_open_input_snapshot() -> bool {
+        let mut schema = no_views();
+        let preview = "x\r\n😀y";
+        let uri = "vesper:/ledger.ves";
+        let encoded = "VSJM\x01\x07/in/doc\x01\x00\x08\x02\x03\x14#/operations/receive";
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in encoded.as_bytes());
+        let map = match @vesper-codegen/outputs::json_map(
+            sink bytes,
+            preview.len(),
+            in "/in/doc".as_bytes(),
+            in "types,consumer".as_bytes(),
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        schema.mounts.push(sink SchemaMount {
+            module: owned(in "ledger"),
+            source: owned(in preview),
+            source_map: Option::Some(@vesper-codegen/outputs::SchemaProvenance::JsonMap(map)),
+        });
+        schema.views.push(sink SchemaView {
+            uri: owned(in uri),
+            module: owned(in "ledger"),
+            input_path: owned(in "/in/doc"),
+            input_uri: owned(in "file:///work/api.json"),
+            input_text: owned(in "x\r\néy"),
+        });
+        let mut docs = @vesper/lsp-proof-run::source_documents::documents();
+        let mut response = ChunkSeq::new[u8]();
+        let cursor = Position { line: 1, character: 2 };
+        let expected = "{\"range\":{\"end\":{\"character\":1,\"line\":1},\"start\":{\"character\":1,\"line\":1}},\"uri\":\"file:///work/api.json\"}"; // json-literal-allow: exact Location response bytes
+        if !schema_definition(
+            in schema,
+            in docs,
+            in uri.as_bytes(),
+            in preview.as_bytes(),
+            cursor,
+            inout response,
+        )
+            || !response.as_slice().eq(in expected.as_bytes())
+        {
+            return false;
+        }
+        response.clear();
+        let mut doc = @vesper/lsp::new_doc();
+        let body = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///work/api.json\",\"languageId\":\"json\",\"version\":1,\"text\":\"edited\"}}}"; // json-literal-allow: independent didOpen parser input
+        handle Fail[@vesper/lsp::Perr] in {
+            let env = @vesper/lsp::parse_envelope(
+                inout doc,
+                in body.as_bytes(),
+                @vesper/lsp::default_limits(),
+            );
+            @vesper/lsp-proof-run::source_documents::observe(
+                inout docs,
+                in "textDocument/didOpen".as_bytes(),
+                in doc,
+                in body.as_bytes(),
+                env.params,
+            );
+            schema_definition(
+                in schema,
+                in docs,
+                in uri.as_bytes(),
+                in preview.as_bytes(),
+                cursor,
+                inout response,
+            )
+                && response.as_slice().eq(in "null".as_bytes())
+        } with {
+            return value => value,
+            raise(_error, _) => false,
+        }
+    }
+
+    fn test_unmapped_preview_does_not_fall_back_to_lexical_definition() -> bool {
+        let mut schema = no_views();
+        let uri = "vesper:/ledger.ves";
+        let mut name = String::new();
+        name.push_str(in uri);
+        schema.views.push(sink SchemaView {
+            uri: name,
+            module: String::new(),
+            input_path: String::new(),
+            input_uri: String::new(),
+            input_text: String::new(),
+        });
+        let docs = @vesper/lsp-proof-run::source_documents::documents();
+        let cursor = Position { line: 0, character: 0 };
+        let mut result = ChunkSeq::new[u8]();
+        let text = "fn entry() {}";
+        if schema_definition(
+            in schema,
+            in docs,
+            in "file:///ordinary.ves".as_bytes(),
+            in text.as_bytes(),
+            cursor,
+            inout result,
+        )
+            || !result.is_empty()
+        {
+            return false;
+        }
+        schema_definition(
+            in schema,
+            in docs,
+            in uri.as_bytes(),
+            in text.as_bytes(),
+            cursor,
+            inout result,
+        )
+            && result.as_slice().eq(in "null".as_bytes())
+    }
+}

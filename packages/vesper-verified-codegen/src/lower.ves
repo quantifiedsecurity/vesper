@@ -275,6 +275,7 @@ pub copy struct Sy {
     unit: u32,
     never: u32,
     string: u32,
+    str_: u32,
     region_box: u32,
     watermark: u32,
     region: u32,
@@ -333,6 +334,7 @@ fn sy_new(inout n: Names) -> Sy {
         unit: n.intern(in "Unit".as_bytes()),
         never: n.intern(in "Never".as_bytes()),
         string: n.intern(in "String".as_bytes()),
+        str_: n.intern(in "Str".as_bytes()),
         region_box: n.intern(in "RegionBox".as_bytes()),
         watermark: n.intern(in "Watermark".as_bytes()),
         region: n.intern(in "Region".as_bytes()),
@@ -976,7 +978,7 @@ fn flatten(
         if n == lw.sy.f32_ {
             Fail::raise(unsup(U_FLOAT, func, type_detail(in lw, ty)));
         }
-        if n == lw.sy.string {
+        if n == lw.sy.string || n == lw.sy.str_ {
             Fail::raise(unsup(U_STRING, func, type_detail(in lw, ty)));
         }
         let ai = lw.c.world.lookup(n);
@@ -1213,7 +1215,8 @@ fn mentions_generic(inout lw: Lw, t: u32) -> bool {
                 || n == lw.sy.f32_
                 || n == lw.sy.unit
                 || n == lw.sy.never
-                || n == lw.sy.string;
+                || n == lw.sy.string
+                || n == lw.sy.str_;
             return lw.c.world.lookup(n) == NO_ADT && !known;
         }
         for i in 0..w(node.n) {
@@ -4063,6 +4066,112 @@ const ARGUMENT_WORDS: u64 = 4;
 const ARGUMENT_VALUE: u64 = 1;
 const ARGUMENT_ROOT: u64 = 2;
 const ARGUMENT_PATH: u64 = 3;
+const STR_LEN_LABEL: Str = "Str(Len)";
+const OFFSET_SUFFIX: Str = "widen_u64";
+const UNARY_WORDS: u64 = 2;
+const TRY_BYTE_LABEL: Str = "Str(TryByteAt)";
+const LITERAL_WORDS: u64 = 3;
+
+// Only fold a direct borrow of a decoded literal in this block. An
+// indexed read may have a constant offset and its u64 suffix.
+// Leave the literal without a slot so any other use still fails closed.
+fn literal_read(in lw: Lw, literal: InstRow, next: u64, end: u64) -> Option[u64] {
+    if literal.op != Op::Const
+        || literal.n != LITERAL_WORDS
+        || next >= end
+        || lw.op(literal.a) != Lit::String
+    {
+        return Option::None;
+    }
+    let operand = lw.p.inst(next);
+    let indexed = operand.op == Op::Const;
+    let mut at = if indexed { inc(next) } else { next };
+    let mut offset_value = w(operand.dest);
+    if indexed && at < end {
+        let suffix = lw.p.inst(at);
+        if suffix.op == Op::Unary
+            && suffix.n == UNARY_WORDS
+            && lw.op(inc(suffix.a)) == offset_value
+            && lw.c.types.name(suffix.ty) == lw.sy.u64_
+            && lw.c.names.spells(n32(lw.op(suffix.a)), in OFFSET_SUFFIX.as_bytes())
+        {
+            offset_value = w(suffix.dest);
+            at = inc(at);
+        }
+    }
+    if at >= end {
+        return Option::None;
+    }
+    let read = lw.p.inst(at);
+    let count: u64 = if indexed { SEQ_BINARY_ARITY } else { 1 };
+    let first = add(read.a, POOL_HEADER_WORDS);
+    if read.op != Op::Seq
+        || read.n != POOL_HEADER_WORDS +% count *% ARGUMENT_WORDS
+        || lw.op(inc(read.a)) != count
+        || lw.op(first) != widen_u64(TyPass::In)
+        || lw.op(add(first, ARGUMENT_VALUE)) != w(literal.dest)
+        || lw.op(add(first, ARGUMENT_ROOT)) != 0
+    {
+        return Option::None;
+    }
+    let row = lw.p.pool_row(lw.op(read.a));
+    if row.kind != PoolKind::MakeSeq {
+        return Option::None;
+    }
+    if indexed {
+        let second = add(first, ARGUMENT_WORDS);
+        if operand.n != LITERAL_WORDS
+            || lw.op(operand.a) != Lit::Int
+            || lw.c.types.name(operand.ty) != lw.sy.u64_
+            || lw.op(add(second, ARGUMENT_VALUE)) != offset_value
+            || lw.op(add(second, ARGUMENT_ROOT)) != 0
+            || !lw.c.names.spells(row.label, in TRY_BYTE_LABEL.as_bytes())
+        {
+            return Option::None;
+        }
+    } else if lw.c.types.name(read.ty) != lw.sy.u64_
+        || !lw.c.names.spells(row.label, in STR_LEN_LABEL.as_bytes())
+    {
+        return Option::None;
+    }
+    Option::Some(at)
+}
+
+fn emit_literal_read(inout lw: Lw, inout fl: Fl, literal: InstRow, next: u64, at: u64)
+    eff [Fail[VErr]] {
+    let text = n32(lw.op(inc(literal.a)));
+    let len = lw.c.names.size(text);
+    let read = lw.p.inst(at);
+    let (dst, result) = value(in lw, in fl, w(read.dest));
+    if at == next {
+        push(inout fl, lir(LIR_CONST, 0, 0, dst, len, 0));
+        return;
+    }
+    // The ordinary constant instruction still checks the offset's range.
+    let offset = lw.op(inc(lw.p.inst(next).a));
+    if at != inc(next) {
+        // A u64 suffix is an identity here. Preserve its result slot.
+        let (suffix_dst, _) = value(in lw, in fl, w(lw.p.inst(inc(next)).dest));
+        push(inout fl, lir(LIR_CONST, 0, 0, suffix_dst, offset, 0));
+    }
+    let inside = offset < len;
+    let ctor = if inside { lw.sy.some } else { lw.sy.none };
+    let mut tag = NONE;
+    let mut layout = take_vector[LField](inout lw.layout_work);
+    if result.n != SCALAR_OPTION_WORDS
+        || !variant_layout(inout lw, read.ty, ctor, fl.f.name, inout tag, inout layout)
+    {
+        Fail::raise(err(E_INVALID, tx("invalid try_byte_at result")));
+    }
+    return_vector(inout lw.layout_work, sink layout);
+    let byte = if inside {
+        widen_u64(lw.c.names.byte(text, offset))
+    } else {
+        0
+    };
+    push(inout fl, lir(LIR_CONST, 0, 0, dst, tag, 0));
+    push(inout fl, lir(LIR_CONST, 0, 0, inc(dst), byte, 0));
+}
 
 fn replace_slot(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
     let first = add(ins.a, POOL_HEADER_WORDS);
@@ -4850,6 +4959,9 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         let b = lw.p.block(add(f.b0, k));
         for j in 0..b.ic {
             let ins = lw.p.inst(add(b.i0, j));
+            if literal_read(in lw, ins, add(b.i0, inc(j)), add(b.i0, b.ic)).is_some() {
+                continue;
+            }
             let ty = if ins.op == Op::Bind
                 || ins.op == Op::Write
                 || ins.op == Op::Unit
@@ -4966,8 +5078,23 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         }
         let tail = tail_self_call(in lw, in fl, in plan, k);
         let b = lw.p.block(add(f.b0, k));
+        let mut resume_at = b.i0;
         for j in 0..b.ic {
-            let ins = lw.p.inst(add(b.i0, j));
+            let current = add(b.i0, j);
+            if current < resume_at {
+                continue;
+            }
+            let ins = lw.p.inst(current);
+            let next = inc(current);
+            if let Option::Some(at) = literal_read(in lw, ins, next, add(b.i0, b.ic)) {
+                if at != next {
+                    let index = lw.p.inst(next);
+                    instruction(inout lw, inout fl, in plan, index);
+                }
+                emit_literal_read(inout lw, inout fl, ins, next, at);
+                resume_at = inc(at);
+                continue;
+            }
             if tail && inc(j) == b.ic {
                 // A self call in tail position is a loop.
                 let n = lw.op(inc(ins.a));

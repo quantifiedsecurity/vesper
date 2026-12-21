@@ -1,0 +1,60 @@
+"""Check literal string lengths, indexed reads and dynamic string refusal on Linux."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_FIXTURES = "tests/fixtures/verified_strings"
+_TARGET = "x86_64-unknown-linux-gnu"
+_CROSS = [
+    ("aarch64-unknown-linux-gnu", "QEMU_AARCH64"),
+    ("riscv64gc-unknown-linux-gnu", "QEMU_RISCV64"),
+]
+_EXPECTED = 42
+_REFUSAL = "verified codegen: unsupported String"
+
+def _strings(ctx):
+    if len(ctx.args.tool_args) != 1:
+        fail("Pass a native CLI or a precompiled Stage 2 CLI component")
+    root = ctx.std.env.current_dir()
+    cli = root_path(root, ctx.args.tool_args[0])
+    for case in ["length", "offsets", "bytes"]:
+        work = scratch_dir(ctx, "verified-" + case + "-")
+        source = case + ".ves"
+        ctx.std.fs.write(work + "/" + source, ctx.std.fs.read_to_string(root + "/" + _FIXTURES + "/" + source))
+        runner = cli
+        prefix = []
+        if cli.endswith(".cwasm"):
+            runner = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+            prefix = ["run", "--allow-precompiled", "--dir", work + "::.", "--argv0", "vesper", cli]
+        for mode, flags in [("optimized", []), ("unoptimized", ["--no-opt"])]:
+            result = capture(ctx, runner, prefix + ["run", source] + flags, work)
+            if result.strip() != str(_EXPECTED):
+                fail("%s %s evaluator result: %s" % (case, mode, result))
+            targets = [(_TARGET, None)]
+            for triple, variable in _CROSS:
+                emulator = ctx.std.env.var(variable)
+                if emulator:
+                    targets.append((triple, emulator))
+            for triple, emulator in targets:
+                name = mode + "-" + triple
+                output = work + "/" + name
+                argv = prefix + ["build", "--target", triple, "--codegen", "verified", source, "-o", name] + flags
+                if case == "bytes":
+                    child = command(ctx, runner, argv, work)
+                    refused = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+                    if refused.status.code != 1 or _REFUSAL not in refused.stderr or ctx.std.fs.exists(output):
+                        fail("Unexpected dynamic string result for %s: %s" % (name, refused.stderr))
+                    continue
+                check(ctx, runner, argv, work)
+                check(ctx, "chmod", ["+x", output], work)
+                program = command(ctx, emulator, [output], work) if emulator else command(ctx, output, [], work)
+                if program.status().code != _EXPECTED:
+                    fail(name + " verified string result disagrees with evaluator")
+    return 0
+
+test_verified_strings = task(
+    kind = "test-verified-strings",
+    group = ["ci"],
+    summary = "Compare literal byte lengths and indexed reads with the evaluator and check dynamic string refusal",
+    implementation = _strings,
+    args = {"tool_args": args.trailing_var_args(description = "Native CLI or precompiled component")},
+)

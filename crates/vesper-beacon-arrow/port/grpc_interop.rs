@@ -626,9 +626,9 @@ fn otap_batch_header_table_matches_the_stream_decoder() {
     use vesper_beacon_arrow::otap::HeaderDecoder;
     const MAX_BYTES: usize = 4096;
     const REPLACE: &[u8] = b"\x7e\x01b";
-    let compare = |capacity: usize, blocks: &[&[u8]]| {
-        let mut native = BatchHeaders::new(capacity as u64, MAX_BYTES as u64);
-        let mut oracle = HeaderDecoder::new(capacity, MAX_BYTES);
+    let compare_budget = |capacity: usize, budget: usize, blocks: &[&[u8]]| {
+        let mut native = BatchHeaders::new(capacity as u64, budget as u64);
+        let mut oracle = HeaderDecoder::new(capacity, budget);
         for bytes in blocks {
             let status = native.decode(bytes);
             let data = native.as_ref().bytes().as_slice();
@@ -659,6 +659,20 @@ fn otap_batch_header_table_matches_the_stream_decoder() {
             }
         }
     };
+    // Each reference to x-bin costs the decoded name, three binary bytes
+    // and the RFC 7541 per-field overhead, even on a one-byte wire index.
+    const DECODED_FIELD: usize = 5 + 3 + 32;
+    for budget in [DECODED_FIELD - 1, DECODED_FIELD] {
+        compare_budget(DEFAULT_HPACK_TABLE_BYTES, budget, &[INSERT_HEADER]);
+    }
+    for budget in [2 * DECODED_FIELD - 1, 2 * DECODED_FIELD] {
+        compare_budget(
+            DEFAULT_HPACK_TABLE_BYTES,
+            budget,
+            &[INSERT_HEADER, &[INDEX_HEADER[0]; 2]],
+        );
+    }
+    let compare = |capacity: usize, blocks: &[&[u8]]| compare_budget(capacity, MAX_BYTES, blocks);
     for capacity in [0, 39, 40, 78, DEFAULT_HPACK_TABLE_BYTES] {
         compare(capacity, &[INSERT_HEADER, INDEX_HEADER]);
     }
@@ -684,6 +698,76 @@ fn otap_batch_header_table_matches_the_stream_decoder() {
     for end in 0..INSERT_HEADER.len() {
         compare(DEFAULT_HPACK_TABLE_BYTES, &[&INSERT_HEADER[..end]]);
     }
+}
+
+#[test]
+fn otap_header_tables_are_private_to_each_stream() {
+    use beacon_grpc::BatchHeaders;
+    use vesper_beacon_arrow::otap::HeaderDecoder;
+    let capacity = DEFAULT_HPACK_TABLE_BYTES;
+    let mut first = BatchHeaders::new(capacity as u64, capacity as u64);
+    let mut second = BatchHeaders::new(capacity as u64, capacity as u64);
+    let mut oracle = HeaderDecoder::new(capacity, capacity);
+    assert_eq!(first.decode(INSERT_HEADER), OK);
+    assert!(matches!(
+        oracle.decode(INDEX_HEADER),
+        Err(DecodeError::BadHeaders(_))
+    ));
+    assert_eq!(second.decode(INDEX_HEADER), BAD_HEADERS);
+    assert!(second.as_ref().bytes().as_slice().is_empty());
+    assert!(second.as_ref().ends().to_vec().is_empty());
+    assert_eq!(first.decode(INDEX_HEADER), OK);
+    assert_eq!(first.as_ref().bytes().as_slice(), b"x-bin\x00\xffa");
+    assert_eq!(first.as_ref().ends().to_vec(), [5, 8]);
+}
+
+#[test]
+#[ignore = "release timing for the OTAP header decoder"]
+fn abba_otap_header_stream() {
+    use beacon_grpc::BatchHeaders;
+    use std::hint::black_box;
+    use vesper_beacon_arrow::otap::HeaderDecoder;
+    const WARMUP: usize = 2;
+    const EPOCHS: usize = 30;
+    const BLOCKS: usize = 256;
+    const INSERT_INTERVAL: usize = 8;
+    fn window(mut decode: impl FnMut(&[u8])) -> u128 {
+        let start = Instant::now();
+        for i in 0..BLOCKS {
+            let wire = if i % INSERT_INTERVAL == 0 {
+                INSERT_HEADER
+            } else {
+                INDEX_HEADER
+            };
+            decode(black_box(wire));
+        }
+        start.elapsed().as_nanos()
+    }
+    let capacity = DEFAULT_HPACK_TABLE_BYTES;
+    let rust = || {
+        let mut decoder = HeaderDecoder::new(capacity, capacity);
+        window(|wire| {
+            black_box(decoder.decode(wire).unwrap());
+        })
+    };
+    let vesper = || {
+        let mut decoder = BatchHeaders::new(capacity as u64, capacity as u64);
+        window(|wire| {
+            assert_eq!(decoder.decode(wire), OK);
+            black_box(decoder.as_ref().bytes().as_slice());
+        })
+    };
+    let mut pairs = Vec::with_capacity(EPOCHS);
+    for epoch in 0..WARMUP + EPOCHS {
+        let a1 = rust();
+        let b1 = vesper();
+        let b2 = vesper();
+        let a2 = rust();
+        if epoch >= WARMUP {
+            pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+        }
+    }
+    println!("flip-gate pairs otap_header_stream {}", pairs.join(" "));
 }
 
 fn read_input(input: &mut BatchInput, bytes: &[u8], limits: DecodeLimits) -> u64 {

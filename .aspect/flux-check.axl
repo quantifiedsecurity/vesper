@@ -1,0 +1,56 @@
+"""Exercise standalone checking of Flux and its bounded Stream implementation."""
+
+load("./lib/native-package.axl", "package_compiler")
+load("./lib/process.axl", "check", "command", "scratch_dir")
+
+_FLUX = "crates/vesper-flux/vesper"
+_KERNEL = _FLUX + "/ingestion-kernel"
+_STEP = "let step: Option[IngressRow] = source.next();"
+_INVALID = {
+    "let step: Option[IngressRow] = false;": "E0200",
+    "let step: Option[IngressRow] = source.missing_method();": "E0201",
+}
+
+def _probe(ctx, compiler, root, package, diagnostic = None):
+    argv = ["check", package] + ([] if diagnostic else ["--json"])
+    if compiler.native:
+        child = command(ctx, compiler.native, argv, root, {"VESPER_DECLINE_WHY": "1"})
+    else:
+        child = command(ctx, compiler.wasmtime, [
+            "run", "--allow-precompiled", "--dir", ".::.", "--env", "VESPER_DECLINE_WHY=1",
+            "--argv0", "vesper", compiler.cli,
+        ] + argv, root)
+    result = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not diagnostic:
+        if result.status.success and result.stdout.strip() == "[]":
+            return
+    elif result.status.code == 1 and diagnostic in result.stderr and "not yet in the Rust-free vesper" not in result.stderr:
+        return
+    fail("unexpected check result for %s (exit %s): %s %s" % (package, result.status.code, result.stdout, result.stderr))
+
+def _run(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "flux-check-")
+    compiler = package_compiler(ctx, root, work)
+    for package in [_FLUX, _KERNEL]:
+        _probe(ctx, compiler, root, package)
+    check(ctx, "cp", ["-R", _KERNEL, work + "/kernel"], root)
+    path = work + "/kernel/src/lib.ves"
+    source = ctx.std.fs.read_to_string(path)
+    if source.count(_STEP) != 1:
+        fail("expected one bounded stream read in the ingestion kernel")
+    for replacement, diagnostic in _INVALID.items():
+        ctx.std.fs.write(path, source.replace(_STEP, replacement))
+        _probe(ctx, compiler, work, "kernel", diagnostic)
+
+flux_check = task(
+    kind = "test-flux-check",
+    group = ["acceptance"],
+    summary = "Check Flux and reject an ill-typed stream read with standalone Stage 2",
+    implementation = _run,
+    args = {
+        "compiler": args.string(description = "Path to the native vesper executable"),
+        "stage2": args.string(description = "Path to the standalone CLI Wasm"),
+        "wasmtime": args.string(description = "Path to wasmtime for --stage2"),
+    },
+)

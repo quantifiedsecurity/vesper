@@ -484,12 +484,8 @@ fn mark_mut_element_views(inout l.{ast, ctx.names, program}: L) {
     stage2_heap_reset(m_v);
 }
 
-pub fn write_stage(
-    want_syms: bool,
-    in out_wasm: Str,
-    in stage: Str,
-    inout log: ChunkSeq[u8]
-) eff [Ffi[StdFs]] {
+pub fn write_stage(want_syms: bool, in out_wasm: Str, in stage: Str, inout log: ChunkSeq[u8])
+    eff [Ffi[StdFs]] {
     if !want_syms {
         return;
     }
@@ -1436,6 +1432,23 @@ pub fn verified_stream_program(
     in source: Slice[u8],
     ast_optimize: bool,
 ) -> (Option[(L, ChunkSeq[u64])], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let (program, why) = tagged_stream_program(in path, in source, ast_optimize);
+    match program {
+        Option::Some(lw) => {
+            let calls = call_words(in lw.call_rows, in lw.call_pairs);
+            (Option::Some((lw.low, calls)), why)
+        },
+        Option::None => (Option::None, why),
+    }
+}
+
+// Keep the checked object tables for the evaluator. The type interner
+// retains the original receiver types after dispatch is specialized.
+pub fn tagged_stream_program(
+    in path: Slice[u8],
+    in source: Slice[u8],
+    ast_optimize: bool,
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let encoded = match standalone_lint_graph(in path, in source) {
         Option::Some(graph) => graph,
         Option::None => return (Option::None, ChunkSeq::new[u8]()),
@@ -1451,28 +1464,20 @@ pub fn verified_stream_program(
         front
     };
     let (checked, why) = check_library_front(sink front);
-    let Lowered {
-        low,
-        call_rows,
-        call_pairs,
-        dyn_out,
-        verifier_graph: _,
-        foreign: _
-    } = match checked {
+    let mut lw = match checked {
         Option::Some(program) => program,
         Option::None => return (Option::None, why),
     };
-    let mut low = low;
-    if (!dyn_out.vtabs.is_empty() || !dyn_out.stubs.is_empty())
-        && (!stream_objects_supported(in dyn_out, in low.ctx.names, in low.ctx.types)
-            || !lower_tagged_streams(inout low.ast, inout low.ctx, in dyn_out, true))
+    if (!lw.dyn_out.vtabs.is_empty() || !lw.dyn_out.stubs.is_empty())
+        && (!stream_objects_supported(in lw.dyn_out, in lw.low.ctx.names, in lw.low.ctx.types)
+            || !lower_tagged_streams(inout lw.low.ast, inout lw.low.ctx, in lw.dyn_out, true))
     {
         return (Option::None, why);
     }
-    low.explicit_match_fallthrough = true;
-    low.native_effect_row_limit = low.ast.fns.len();
-    lower_all(inout low);
-    (Option::Some((low, call_words(in call_rows, in call_pairs))), why)
+    lw.low.explicit_match_fallthrough = true;
+    lw.low.native_effect_row_limit = lw.low.ast.fns.len();
+    lower_all(inout lw.low);
+    (Option::Some(lw), why)
 }
 
 fn lower_library_front(
@@ -1497,9 +1502,8 @@ fn lower_library_front(
 // AST optimizer reads (`optimize_library_front`). The place-IR lowering is
 // the largest part of what a whole lowering keeps, and nothing reads it
 // before the optimized package is lowered again.
-fn check_library_front(
-    sink front: LibraryFront
-) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+fn check_library_front(sink front: LibraryFront) -> (Option[Lowered], ChunkSeq[u8])
+    eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
 
     lower_assembled_dir(sink front, in generated, NONE64, false, true, true, ConstantAccess::Table)
@@ -1512,9 +1516,8 @@ fn check_library_front(
 /// (its checked world gives the types), and the answer is the same
 /// package assembled again with each module's AST optimized
 /// (`optimize_checked`), its shared declarations collected afresh.
-pub fn optimize_library_front(
-    sink front: LibraryFront
-) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+pub fn optimize_library_front(sink front: LibraryFront) -> (Option[LibraryFront], ChunkSeq[u8])
+    eff [Ffi[StdFs]] {
     optimize_library_front_with(sink front, Option::None, false)
 }
 
@@ -2833,11 +2836,8 @@ fn keep_first_pass(
 
 /// Compile a Loom package from `root_dir` to a core Wasm module at `out_wasm`
 /// with Stage 2 alone. Returns `(ok_flag_or_code, core_len_or_site)`.
-pub fn stage2_compile_dir(
-    in root_dir: Str,
-    in out_wasm: Str,
-    in entry_name: Str
-) -> (u64, u64) eff [Ffi[StdFs]] {
+pub fn stage2_compile_dir(in root_dir: Str, in out_wasm: Str, in entry_name: Str) -> (u64, u64)
+    eff [Ffi[StdFs]] {
     stage2_compile_dir_impl(
         in root_dir,
         in out_wasm,
@@ -2921,12 +2921,8 @@ enum LowerTarget: _ {
 
 // The standalone compiler writes sidecars. The CLI builds entirely in
 // memory and reports the same failure without touching the output path.
-fn build_failure(
-    in path: Str,
-    inout buffer: ChunkSeq[u8],
-    in stage: Str,
-    in detail: Slice[u8]
-) eff [Ffi[StdFs]] {
+fn build_failure(in path: Str, inout buffer: ChunkSeq[u8], in stage: Str, in detail: Slice[u8])
+    eff [Ffi[StdFs]] {
     if !path.is_empty() {
         write_err_header(in path, in stage, in detail);
         return;

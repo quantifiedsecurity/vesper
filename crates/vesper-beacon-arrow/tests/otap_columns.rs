@@ -935,7 +935,17 @@ fn trace_state_follows_the_w3c_grammar() {
     ] {
         assert!(TraceState::parse(bad).is_err(), "{bad:?}");
     }
-    let many: Vec<String> = (0..33).map(|i| format!("k{i}=v")).collect();
+    let many: Vec<String> = (0..=TraceState::MAX_MEMBERS)
+        .map(|i| format!("k{i}=v"))
+        .collect();
+    let full = many[..TraceState::MAX_MEMBERS].join(",");
+    assert_eq!(TraceState::parse(&full).unwrap().as_str(), full);
+    // Duplicate detection includes the last slot and precedes the count check.
+    let last = TraceState::MAX_MEMBERS - 1;
+    assert_eq!(
+        TraceState::parse(&format!("{full}, k{last}=other")),
+        Err(TraceStateError::DuplicateKey)
+    );
     assert_eq!(
         TraceState::parse(&many.join(",")),
         Err(TraceStateError::TooManyMembers)
