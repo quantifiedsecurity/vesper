@@ -1,0 +1,741 @@
+// Runtime helpers over `EbpfSys` for loaded BPF maps, programs, CPU pinning,
+// and ring buffers (`kernel.rs` semantics without a Rust kernel shim).
+//
+// Each `union bpf_attr` block is a pinned buffer laid out by Vesper, with
+// `Pinned::address()` written into pointer fields. Ring buffer mappings use
+// `linear extern mapping RingPage[u8]` with Acquire/Release atomic loads and
+// stores on the consumer/producer cursors and explicit `unmap` consumption.
+
+use @vesper-std/fs::{IoError, error_text, read_path};
+use @vesper/ebpf-check::text::{put, put_bytes, put_i64, put_u64};
+use super::{ATTR_SIZE, BYTE_BITS, BYTE_MASK, EACCES, ENOSYS, EPERM, U32_BYTES, U64_BYTES};
+
+// `bpf(2)` runtime commands.
+pub const BPF_MAP_LOOKUP_ELEM: i64 = 1;
+pub const BPF_MAP_UPDATE_ELEM: i64 = 2;
+pub const BPF_PROG_TEST_RUN: i64 = 10;
+pub const BPF_OBJ_GET_INFO_BY_FD: i64 = 15;
+
+// Linux errno value interpreted only by map lookup helpers.
+const ENOENT: i64 = 2;
+
+// `BPF_MAP_LOOKUP_ELEM` / `BPF_MAP_UPDATE_ELEM` attribute offsets.
+const MAP_ELEM_FD_AT: u64 = 0;
+const MAP_ELEM_KEY_AT: u64 = 8;
+const MAP_ELEM_VALUE_AT: u64 = 16;
+
+// `BPF_OBJ_GET_INFO_BY_FD` attribute and `struct bpf_map_info` offsets.
+const MAP_INFO_SIZE: u64 = 80;
+const INFO_BPF_FD_AT: u64 = 0;
+const INFO_LEN_AT: u64 = 4;
+const INFO_PTR_AT: u64 = 8;
+const MAP_INFO_TYPE_AT: u64 = 0;
+const MAP_INFO_KEY_SIZE_AT: u64 = 8;
+const MAP_INFO_VALUE_SIZE_AT: u64 = 12;
+
+// Per-CPU map types and kernel value alignment stride (8 bytes).
+const BPF_MAP_TYPE_PERCPU_HASH: u64 = 5;
+const BPF_MAP_TYPE_PERCPU_ARRAY: u64 = 6;
+const BPF_MAP_TYPE_LRU_PERCPU_HASH: u64 = 10;
+const BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE: u64 = 21;
+const PERCPU_VALUE_ALIGN: u64 = 8;
+
+// `BPF_PROG_TEST_RUN` attribute offsets, repeat count, and output headroom.
+const TEST_RUN_HEADROOM: u64 = 512;
+const TEST_RUN_PROG_FD_AT: u64 = 0;
+const TEST_RUN_RETVAL_AT: u64 = 4;
+const TEST_RUN_DATA_SIZE_IN_AT: u64 = 8;
+const TEST_RUN_DATA_SIZE_OUT_AT: u64 = 12;
+const TEST_RUN_DATA_IN_AT: u64 = 16;
+const TEST_RUN_DATA_OUT_AT: u64 = 24;
+const TEST_RUN_REPEAT_AT: u64 = 32;
+const TEST_RUN_REPEAT_ONCE: u64 = 1;
+const TEST_RUN_CTX_SIZE_IN_AT: u64 = 40;
+const TEST_RUN_CTX_SIZE_OUT_AT: u64 = 44;
+const TEST_RUN_CTX_IN_AT: u64 = 48;
+const TEST_RUN_CTX_OUT_AT: u64 = 56;
+
+// `sched_setaffinity(2)` constants for Linux glibc `cpu_set_t` (1024 bits).
+const CPU_SET_BYTES: u64 = 128;
+const BITS_PER_BYTE: u64 = 8;
+const CPU_SET_BITS: u64 = 1024;
+const CALLING_THREAD_PID: i32 = 0;
+const BIT_ONE: u64 = 1;
+
+// `/sys/devices/system/cpu/possible` parsing constants.
+const POSSIBLE_CPUS_PATH: Str = "/sys/devices/system/cpu/possible";
+const ASCII_TAB: u8 = 9;
+const ASCII_LF: u8 = 10;
+const ASCII_CR: u8 = 13;
+const ASCII_SPACE: u8 = 32;
+const ASCII_COMMA: u8 = 44;
+const ASCII_DASH: u8 = 45;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+
+// Ring buffer mapping constants.
+const RING_POS_OFFSET: u64 = 0;
+const DOUBLE_MAP_FACTOR: u64 = 2;
+const CONSUMER_MMAP_OFFSET: i64 = 0;
+const MMAP_NULL_ADDR: u64 = 0;
+const U64_MAX: u64 = 18446744073709551615;
+
+// `RuntimeFault` kinds.
+pub const RUNTIME_FAULT_NONE: u64 = 0;
+pub const RUNTIME_FAULT_UNAVAILABLE: u64 = 1;
+pub const RUNTIME_FAULT_INVALID: u64 = 4;
+
+// Error reported by runtime helpers (`kind` matches `LoadError`).
+pub struct RuntimeFault {
+    pub kind: u64,
+    pub errno: i64,
+    pub text: ChunkSeq[u8],
+}
+
+// Key size, value size, and type from `BPF_OBJ_GET_INFO_BY_FD`.
+pub struct MapInfo {
+    pub map_type: u64,
+    pub key_size: u64,
+    pub value_size: u64,
+}
+
+// Result of `BPF_PROG_TEST_RUN` on one packet.
+pub struct TestRun {
+    pub retval: u64,
+    pub packet: ChunkSeq[u8],
+    pub ctx: ChunkSeq[u8],
+}
+
+// Consumer/producer snapshot read from a `MappedRing`.
+pub struct RingSnapshot {
+    pub data: ChunkSeq[u8],
+    pub consumer: u64,
+    pub producer: u64,
+}
+
+// Result of a `bpf(2)` syscall returning both the result/-errno and the
+// attribute buffer the kernel may have written to.
+struct BpfReply {
+    r: i64,
+    attr: ChunkSeq[u8],
+}
+
+fn unavailable_errno(errno: i64) -> bool {
+    errno == EPERM || errno == ENOSYS || errno == EACCES
+}
+
+fn fault_unavailable(errno: i64) -> RuntimeFault {
+    RuntimeFault { kind: RUNTIME_FAULT_UNAVAILABLE, errno, text: ChunkSeq::new[u8]() }
+}
+
+fn fault_invalid(in message: Slice[u8]) -> RuntimeFault {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in message);
+    RuntimeFault { kind: RUNTIME_FAULT_INVALID, errno: 0, text }
+}
+
+fn fault_invalid_errno(in prefix: Slice[u8], errno: i64) -> RuntimeFault {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in prefix);
+    put_i64(inout text, errno);
+    RuntimeFault { kind: RUNTIME_FAULT_INVALID, errno: 0, text }
+}
+
+fn attr_new() -> ChunkSeq[u8] {
+    let mut a: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ATTR_SIZE);
+    a.resize(ATTR_SIZE, 0);
+    a
+}
+
+fn put_u32(inout a: ChunkSeq[u8], at: u64, v: u64) {
+    for i in 0..U32_BYTES {
+        let b = wrapping_u8(wrapping_shr_u64(v, wrapping_u32(i *% BYTE_BITS)) & BYTE_MASK);
+        let _ok = a.try_set(at +% i, b);
+    }
+}
+
+fn put_address(inout a: ChunkSeq[u8], at: u64, v: u64) {
+    for i in 0..U64_BYTES {
+        let b = wrapping_u8(wrapping_shr_u64(v, wrapping_u32(i *% BYTE_BITS)) & BYTE_MASK);
+        let _ok = a.try_set(at +% i, b);
+    }
+}
+
+fn get_u32(in buf: Slice[u8], at: u64) -> u64 {
+    let mut val: u64 = 0;
+    for i in 0..U32_BYTES {
+        let b = widen_u64(buf.try_get(at +% i).unwrap_or(0));
+        val = val | wrapping_shl_u64(b, wrapping_u32(i *% BYTE_BITS));
+    }
+    val
+}
+
+fn bpf_with_attr(cmd: i64, sink a: ChunkSeq[u8]) -> BpfReply eff [Ffi[EbpfSys]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return BpfReply { r: 0 -% ENOSYS, attr: a };
+    }
+    let mut pinned = Pinned { data: a };
+    let (r, errno) = EbpfSys::syscall(EbpfSys::SYS_BPF, cmd, inout pinned);
+    let Pinned { data: back } = pinned;
+    let res = if r < 0 { 0 -% widen_i64(errno) } else { r };
+    BpfReply { r: res, attr: back }
+}
+
+fn bpf_call(cmd: i64, sink a: ChunkSeq[u8]) -> i64 eff [Ffi[EbpfSys]] {
+    bpf_with_attr(cmd, sink a).r
+}
+
+// Whether `map_type` stores one value slot per possible CPU.
+pub fn is_percpu_map(map_type: u64) -> bool {
+    map_type == BPF_MAP_TYPE_PERCPU_HASH
+        || map_type == BPF_MAP_TYPE_PERCPU_ARRAY
+        || map_type == BPF_MAP_TYPE_LRU_PERCPU_HASH
+        || map_type == BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE
+}
+
+// Byte length of a per-CPU map lookup buffer: `value_size` rounded up to an
+// 8-byte boundary, multiplied by `cpus`. Returns `None` on overflow.
+pub fn percpu_value_len(value_size: u64, cpus: u64) -> Option[u64] {
+    let pad = PERCPU_VALUE_ALIGN -% 1;
+    if value_size > U64_MAX -% pad {
+        return Option::None;
+    }
+    let aligned = ((value_size +% pad) / PERCPU_VALUE_ALIGN) *% PERCPU_VALUE_ALIGN;
+    if cpus != 0 && aligned > U64_MAX / cpus {
+        return Option::None;
+    }
+    Option::Some(aligned *% cpus)
+}
+
+fn is_ws(c: u8) -> bool {
+    c == ASCII_SPACE || c == ASCII_TAB || c == ASCII_LF || c == ASCII_CR
+}
+
+fn parse_decimal(in buf: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    if start >= end {
+        return Option::None;
+    }
+    let mut val: u64 = 0;
+    for i in start..end {
+        let c = buf.try_get(i).unwrap_or(0);
+        if c < ASCII_ZERO || c > ASCII_NINE {
+            return Option::None;
+        }
+        let digit = widen_u64(c -% ASCII_ZERO);
+        if val > (U64_MAX -% digit) / DECIMAL_BASE {
+            return Option::None;
+        }
+        val = val *% DECIMAL_BASE +% digit;
+    }
+    Option::Some(val)
+}
+
+// Parse a Linux CPU list string such as `"0-3,6"` into the number of possible
+// CPUs (`max_id + 1`).
+pub fn parse_possible_cpus(in text: Slice[u8]) -> Result[u64, RuntimeFault] {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = text.len();
+    while lo < hi && is_ws(text.try_get(lo).unwrap_or(0)) {
+        lo = lo +% 1;
+    }
+    while hi > lo && is_ws(text.try_get(hi -% 1).unwrap_or(0)) {
+        hi = hi -% 1;
+    }
+    let mut cpus: u64 = 0;
+    let mut pos: u64 = lo;
+    if lo == hi {
+        let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout msg, "bad CPU list");
+        return Result::Err(RuntimeFault { kind: RUNTIME_FAULT_INVALID, errno: 0, text: msg });
+    }
+    while pos <= hi {
+        let mut end = pos;
+        while end < hi && text.try_get(end).unwrap_or(0) != ASCII_COMMA {
+            end = end +% 1;
+        }
+        let mut dash = end;
+        for i in pos..end {
+            if text.try_get(i).unwrap_or(0) == ASCII_DASH {
+                dash = i;
+                break;
+            }
+        }
+        let first = parse_decimal(in text, pos, dash);
+        let second = if dash < end {
+            parse_decimal(in text, dash +% 1, end)
+        } else {
+            first
+        };
+        let (range_lo, range_hi) = match (first, second) {
+            (Option::Some(a), Option::Some(b)) => (a, b),
+            _ => {
+                let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout msg, "bad CPU list");
+                return Result::Err(RuntimeFault {
+                    kind: RUNTIME_FAULT_INVALID,
+                    errno: 0,
+                    text: msg,
+                });
+            },
+        };
+        if range_hi < range_lo || range_hi == U64_MAX {
+            let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout msg, "bad CPU list");
+            return Result::Err(RuntimeFault { kind: RUNTIME_FAULT_INVALID, errno: 0, text: msg });
+        }
+        let next = range_hi +% 1;
+        if next > cpus {
+            cpus = next;
+        }
+        if end == hi {
+            break;
+        }
+        pos = end +% 1;
+    }
+    Result::Ok(cpus)
+}
+
+// Number of possible CPUs read from `/sys/devices/system/cpu/possible`.
+pub fn possible_cpus() -> Result[u64, RuntimeFault] eff [Ffi[StdFs]] {
+    let read: Result[ChunkSeq[u8], IoError] = handle Fail[IoError] in {
+        read_path(in POSSIBLE_CPUS_PATH.as_bytes())
+    } with {
+        return v => Result::Ok(v),
+        raise(e, _) => Result::Err(e),
+    };
+    let text = match read {
+        Result::Ok(bytes) => bytes,
+        Result::Err(err) => {
+            let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout msg, "reading possible CPUs: ");
+            put_bytes(inout msg, in error_text(err).as_bytes());
+            return Result::Err(RuntimeFault { kind: RUNTIME_FAULT_INVALID, errno: 0, text: msg });
+        },
+    };
+    parse_possible_cpus(in text.as_slice())
+}
+
+// `BPF_OBJ_GET_INFO_BY_FD`: map type, key size, and value size for `map_fd`.
+pub fn map_info(map_fd: i64) -> Result[MapInfo, RuntimeFault] eff [Ffi[EbpfSys]] {
+    let mut info: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](MAP_INFO_SIZE);
+    info.resize(MAP_INFO_SIZE, 0);
+    let mut pinned_info = Pinned { data: info };
+    let mut a = attr_new();
+    put_u32(inout a, INFO_BPF_FD_AT, wrapping_u64(map_fd));
+    put_u32(inout a, INFO_LEN_AT, MAP_INFO_SIZE);
+    put_address(inout a, INFO_PTR_AT, pinned_info.address());
+    let r = bpf_call(BPF_OBJ_GET_INFO_BY_FD, sink a);
+    let Pinned { data: out_info } = pinned_info;
+    if r < 0 {
+        return Result::Err(
+            fault_invalid_errno(in "map info failed: errno ".as_bytes(), 0 -% r),
+        );
+    }
+    let slice = out_info.as_slice();
+    Result::Ok(
+        MapInfo {
+            map_type: get_u32(in slice, MAP_INFO_TYPE_AT),
+            key_size: get_u32(in slice, MAP_INFO_KEY_SIZE_AT),
+            value_size: get_u32(in slice, MAP_INFO_VALUE_SIZE_AT),
+        },
+    )
+}
+
+// `BPF_MAP_LOOKUP_ELEM`: validates `key` against the kernel's map info, sizes
+// per-CPU value buffers with 8-byte stride alignment times `possible_cpus()`,
+// and returns `Ok(None)` when the kernel reports `ENOENT`.
+pub fn map_lookup(map_fd: i64, in key: Slice[u8]) -> Result[Option[ChunkSeq[u8]], RuntimeFault]
+    eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    let info = match map_info(map_fd) {
+        Result::Ok(i) => i,
+        Result::Err(f) => return Result::Err(f),
+    };
+    if key.len() != info.key_size {
+        let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout msg, "key of ");
+        put_u64(inout msg, key.len());
+        put(inout msg, " bytes for a map with ");
+        put_u64(inout msg, info.key_size);
+        put(inout msg, "-byte keys");
+        return Result::Err(RuntimeFault { kind: RUNTIME_FAULT_INVALID, errno: 0, text: msg });
+    }
+    let value_len = if is_percpu_map(info.map_type) {
+        let cpus = match possible_cpus() {
+            Result::Ok(n) => n,
+            Result::Err(f) => return Result::Err(f),
+        };
+        match percpu_value_len(info.value_size, cpus) {
+            Option::Some(n) => n,
+            Option::None =>
+                return Result::Err(fault_invalid(in "per-CPU value size overflow".as_bytes())),
+        }
+    } else {
+        info.value_size
+    };
+    let mut key_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](key.len());
+    key_copy.extend(in key);
+    let pinned_key = Pinned { data: key_copy };
+    let mut value: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](value_len);
+    value.resize(value_len, 0);
+    let mut pinned_value = Pinned { data: value };
+    let mut a = attr_new();
+    put_u32(inout a, MAP_ELEM_FD_AT, wrapping_u64(map_fd));
+    put_address(inout a, MAP_ELEM_KEY_AT, pinned_key.address());
+    put_address(inout a, MAP_ELEM_VALUE_AT, pinned_value.address());
+    let r = bpf_call(BPF_MAP_LOOKUP_ELEM, sink a);
+    let Pinned { data: _key } = pinned_key;
+    let Pinned { data: out_value } = pinned_value;
+    if r >= 0 {
+        return Result::Ok(Option::Some(out_value));
+    }
+    let errno = 0 -% r;
+    if errno == ENOENT {
+        return Result::Ok(Option::None);
+    }
+    Result::Err(fault_invalid_errno(in "map lookup failed: errno ".as_bytes(), errno))
+}
+
+// `BPF_MAP_UPDATE_ELEM` with `BPF_ANY` (flags 0).
+pub fn map_update(
+    map_fd: i64,
+    in key: Slice[u8],
+    in value: Slice[u8],
+) -> Result[bool, RuntimeFault] eff [Ffi[EbpfSys]] {
+    let mut key_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](key.len());
+    key_copy.extend(in key);
+    let pinned_key = Pinned { data: key_copy };
+    let mut val_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](value.len());
+    val_copy.extend(in value);
+    let pinned_value = Pinned { data: val_copy };
+    let mut a = attr_new();
+    put_u32(inout a, MAP_ELEM_FD_AT, wrapping_u64(map_fd));
+    put_address(inout a, MAP_ELEM_KEY_AT, pinned_key.address());
+    put_address(inout a, MAP_ELEM_VALUE_AT, pinned_value.address());
+    let r = bpf_call(BPF_MAP_UPDATE_ELEM, sink a);
+    let Pinned { data: _key } = pinned_key;
+    let Pinned { data: _val } = pinned_value;
+    if r >= 0 {
+        return Result::Ok(true);
+    }
+    Result::Err(fault_invalid_errno(in "map update failed: errno ".as_bytes(), 0 -% r))
+}
+
+// `BPF_PROG_TEST_RUN` with an optional context buffer (`ctx_in`).
+pub fn prog_test_run_ctx(
+    prog_fd: i64,
+    in packet: Slice[u8],
+    has_ctx: bool,
+    in ctx_in: Slice[u8],
+) -> Result[TestRun, RuntimeFault] eff [Ffi[EbpfSys]] {
+    let mut pkt_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](packet.len());
+    pkt_copy.extend(in packet);
+    let pinned_pkt = Pinned { data: pkt_copy };
+    let out_cap = packet.len() +% TEST_RUN_HEADROOM;
+    let mut out_buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](out_cap);
+    out_buf.resize(out_cap, 0);
+    let mut pinned_out = Pinned { data: out_buf };
+    let ctx_len = if has_ctx { ctx_in.len() } else { 0 };
+    let mut ctx_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ctx_len);
+    if has_ctx {
+        ctx_copy.extend(in ctx_in);
+    }
+    let pinned_ctx_in = Pinned { data: ctx_copy };
+    let mut ctx_out_buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ctx_len);
+    ctx_out_buf.resize(ctx_len, 0);
+    let mut pinned_ctx_out = Pinned { data: ctx_out_buf };
+    let mut a = attr_new();
+    put_u32(inout a, TEST_RUN_PROG_FD_AT, wrapping_u64(prog_fd));
+    put_u32(inout a, TEST_RUN_DATA_SIZE_IN_AT, packet.len());
+    put_u32(inout a, TEST_RUN_DATA_SIZE_OUT_AT, out_cap);
+    put_address(inout a, TEST_RUN_DATA_IN_AT, pinned_pkt.address());
+    put_address(inout a, TEST_RUN_DATA_OUT_AT, pinned_out.address());
+    put_u32(inout a, TEST_RUN_REPEAT_AT, TEST_RUN_REPEAT_ONCE);
+    if has_ctx {
+        put_u32(inout a, TEST_RUN_CTX_SIZE_IN_AT, ctx_len);
+        put_u32(inout a, TEST_RUN_CTX_SIZE_OUT_AT, ctx_len);
+        put_address(inout a, TEST_RUN_CTX_IN_AT, pinned_ctx_in.address());
+        put_address(inout a, TEST_RUN_CTX_OUT_AT, pinned_ctx_out.address());
+    }
+    let reply = bpf_with_attr(BPF_PROG_TEST_RUN, sink a);
+    let Pinned { data: _pkt } = pinned_pkt;
+    let Pinned { data: raw_out_data } = pinned_out;
+    let mut out_data = raw_out_data;
+    let Pinned { data: _ctx_in } = pinned_ctx_in;
+    let Pinned { data: raw_out_ctx } = pinned_ctx_out;
+    let mut out_ctx = raw_out_ctx;
+    if reply.r < 0 {
+        let errno = 0 -% reply.r;
+        if unavailable_errno(errno) {
+            return Result::Err(fault_unavailable(errno));
+        }
+        return Result::Err(fault_invalid_errno(in "test run failed: errno ".as_bytes(), errno));
+    }
+    let attr_slice = reply.attr.as_slice();
+    let retval = get_u32(in attr_slice, TEST_RUN_RETVAL_AT);
+    let data_out_len = get_u32(in attr_slice, TEST_RUN_DATA_SIZE_OUT_AT);
+    let clamped_data = if data_out_len < out_data.len() {
+        data_out_len
+    } else {
+        out_data.len()
+    };
+    out_data.truncate(clamped_data);
+    let ctx_out_len = get_u32(in attr_slice, TEST_RUN_CTX_SIZE_OUT_AT);
+    let clamped_ctx = if ctx_out_len < out_ctx.len() {
+        ctx_out_len
+    } else {
+        out_ctx.len()
+    };
+    out_ctx.truncate(clamped_ctx);
+    Result::Ok(TestRun { retval, packet: out_data, ctx: out_ctx })
+}
+
+// Run a loaded XDP program once over `packet` without a context buffer.
+pub fn prog_test_run(prog_fd: i64, in packet: Slice[u8]) -> Result[TestRun, RuntimeFault]
+    eff [Ffi[EbpfSys]] {
+    prog_test_run_ctx(prog_fd, in packet, false, in "".as_bytes())
+}
+
+// Build a zeroed 128-byte `cpu_set_t` bitmask with `cpu`'s bit set.
+// Returns `None` when `cpu >= 1024`.
+pub fn cpu_set_mask(cpu: u64) -> Option[ChunkSeq[u8]] {
+    if cpu >= CPU_SET_BITS {
+        return Option::None;
+    }
+    let mut mask: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](CPU_SET_BYTES);
+    mask.resize(CPU_SET_BYTES, 0);
+    let byte_idx = cpu / BITS_PER_BYTE;
+    let bit_idx = wrapping_u32(cpu % BITS_PER_BYTE);
+    let _ok = mask.try_set(byte_idx, wrapping_u8(wrapping_shl_u64(BIT_ONE, bit_idx)));
+    Option::Some(mask)
+}
+
+// Pin the calling thread to `cpu` via `sched_setaffinity(2)`.
+pub fn pin_to_cpu(cpu: u64) -> Result[bool, RuntimeFault] eff [Ffi[EbpfSys]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return Result::Err(fault_unavailable(ENOSYS));
+    }
+    let mask = match cpu_set_mask(cpu) {
+        Option::Some(m) => m,
+        Option::None => {
+            let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout msg, "cpu index out of range: ");
+            put_u64(inout msg, cpu);
+            return Result::Err(RuntimeFault { kind: RUNTIME_FAULT_INVALID, errno: 0, text: msg });
+        },
+    };
+    let pinned_mask = Pinned { data: mask };
+    let (r, errno) = EbpfSys::sched_setaffinity(CALLING_THREAD_PID, CPU_SET_BYTES, in pinned_mask);
+    let Pinned { data: _mask } = pinned_mask;
+    if r == 0 {
+        return Result::Ok(true);
+    }
+    Result::Err(fault_invalid_errno(in "sched_setaffinity: errno ".as_bytes(), widen_i64(errno)))
+}
+
+// A kernel `BPF_MAP_TYPE_RINGBUF` mapped into this process: the read-write
+// consumer page and the read-only producer page plus double-mapped data area.
+pub struct MappedRing {
+    consumer: RingPage,
+    producer: RingPage,
+    page: u64,
+    size: u64,
+}
+
+impl MappedRing {
+    // Map ring buffer `map_fd` of `size` data bytes.
+    pub fn new(map_fd: i64, size: u64) -> Result[MappedRing, RuntimeFault] eff [Ffi[EbpfSys]] {
+        if EbpfSys::IS_LINUX == 0 {
+            return Result::Err(fault_unavailable(ENOSYS));
+        }
+        let raw_page = EbpfSys::sysconf(EbpfSys::SC_PAGESIZE);
+        if raw_page <= 0 {
+            return Result::Err(fault_invalid(in "page size".as_bytes()));
+        }
+        let page = wrapping_u64(raw_page);
+        if size > U64_MAX / DOUBLE_MAP_FACTOR {
+            return Result::Err(fault_invalid(in "size".as_bytes()));
+        }
+        let double_size = size *% DOUBLE_MAP_FACTOR;
+        if page > U64_MAX -% double_size {
+            return Result::Err(fault_invalid(in "size".as_bytes()));
+        }
+        let producer_len = page +% double_size;
+        let fd = wrapping_i32(map_fd);
+        let (cons_opt, cons_err) = EbpfSys::mmap(
+            MMAP_NULL_ADDR,
+            page,
+            EbpfSys::PROT_READ | EbpfSys::PROT_WRITE,
+            EbpfSys::MAP_SHARED,
+            fd,
+            CONSUMER_MMAP_OFFSET,
+        );
+        let cons = match cons_opt {
+            Option::Some(m) => m,
+            Option::None => {
+                return Result::Err(
+                    fault_invalid_errno(in "ringbuf mmap: errno ".as_bytes(), widen_i64(cons_err)),
+                );
+            },
+        };
+        let (prod_opt, prod_err) = EbpfSys::mmap(
+            MMAP_NULL_ADDR,
+            producer_len,
+            EbpfSys::PROT_READ,
+            EbpfSys::MAP_SHARED,
+            fd,
+            wrapping_i64(page),
+        );
+        let prod = match prod_opt {
+            Option::Some(m) => m,
+            Option::None => {
+                let _unmapped = EbpfSys::munmap(sink cons);
+                return Result::Err(
+                    fault_invalid_errno(in "ringbuf mmap: errno ".as_bytes(), widen_i64(prod_err)),
+                );
+            },
+        };
+        Result::Ok(MappedRing { consumer: cons, producer: prod, page, size })
+    }
+
+    // Copy out the data area and read the consumer/producer positions with
+    // Acquire ordering.
+    pub fn snapshot(in self) -> RingSnapshot {
+        let cons = self.consumer
+            .data[..]
+            .try_atomic_load_u64(RING_POS_OFFSET, MemoryOrder::Acquire)
+            .unwrap_or(0);
+        let prod = self.producer
+            .data[..]
+            .try_atomic_load_u64(RING_POS_OFFSET, MemoryOrder::Acquire)
+            .unwrap_or(0);
+        let mut data: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](self.size);
+        let end = self.page +% self.size;
+        data.extend(in self.producer.data[self.page..end]);
+        RingSnapshot { data, consumer: cons, producer: prod }
+    }
+
+    // Publish a new consumer position with Release ordering.
+    pub fn set_consumer(inout self.{consumer.data}, pos: u64) {
+        let _ok = self.consumer
+            .data[..]
+            .try_atomic_store_u64(RING_POS_OFFSET, pos, MemoryOrder::Release);
+    }
+
+    // Unmap both ring buffer regions, consuming the linear mappings.
+    pub fn unmap(sink self) eff [Ffi[EbpfSys]] {
+        let MappedRing { consumer, producer, page: _p, size: _s } = self;
+        let _c = EbpfSys::munmap(sink consumer);
+        let _p = EbpfSys::munmap(sink producer);
+    }
+}
+
+fn test_is_percpu_map_classification() -> bool {
+    is_percpu_map(BPF_MAP_TYPE_PERCPU_HASH)
+        && is_percpu_map(BPF_MAP_TYPE_PERCPU_ARRAY)
+        && is_percpu_map(BPF_MAP_TYPE_LRU_PERCPU_HASH)
+        && is_percpu_map(BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE)
+        && !is_percpu_map(1)
+        && !is_percpu_map(2)
+        && !is_percpu_map(27)
+}
+
+fn test_percpu_value_len_alignment_and_overflow() -> bool {
+    let a = match percpu_value_len(1, 4) {
+        Option::Some(v) => v == 32,
+        Option::None => false,
+    };
+    let b = match percpu_value_len(8, 3) {
+        Option::Some(v) => v == 24,
+        Option::None => false,
+    };
+    let c = match percpu_value_len(9, 2) {
+        Option::Some(v) => v == 32,
+        Option::None => false,
+    };
+    let d = match percpu_value_len(0, 8) {
+        Option::Some(v) => v == 0,
+        Option::None => false,
+    };
+    let e = match percpu_value_len(16, 0) {
+        Option::Some(v) => v == 0,
+        Option::None => false,
+    };
+    let pad_overflow = match percpu_value_len(U64_MAX, 1) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let mul_overflow = match percpu_value_len(16, U64_MAX) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    a && b && c && d && e && pad_overflow && mul_overflow
+}
+
+fn test_parse_possible_cpus_valid_and_invalid() -> bool {
+    let single = match parse_possible_cpus(in "0\n".as_bytes()) {
+        Result::Ok(n) => n == 1,
+        Result::Err(_) => false,
+    };
+    let range = match parse_possible_cpus(in "0-3".as_bytes()) {
+        Result::Ok(n) => n == 4,
+        Result::Err(_) => false,
+    };
+    let multi = match parse_possible_cpus(in "0-3,6\n".as_bytes()) {
+        Result::Ok(n) => n == 7,
+        Result::Err(_) => false,
+    };
+    let unordered = match parse_possible_cpus(in "  8-9,0-1 \r\n".as_bytes()) {
+        Result::Ok(n) => n == 10,
+        Result::Err(_) => false,
+    };
+    let empty_err = match parse_possible_cpus(in "  \n".as_bytes()) {
+        Result::Ok(_) => false,
+        Result::Err(f) => f.kind == RUNTIME_FAULT_INVALID,
+    };
+    let inverted_err = match parse_possible_cpus(in "3-1".as_bytes()) {
+        Result::Ok(_) => false,
+        Result::Err(f) => f.kind == RUNTIME_FAULT_INVALID,
+    };
+    let bad_err = match parse_possible_cpus(in "abc".as_bytes()) {
+        Result::Ok(_) => false,
+        Result::Err(f) => f.kind == RUNTIME_FAULT_INVALID,
+    };
+    single && range && multi && unordered && empty_err && inverted_err && bad_err
+}
+
+fn test_cpu_set_mask_bounds_and_bits() -> bool {
+    let c0 = match cpu_set_mask(0) {
+        Option::Some(m) => m.len() == CPU_SET_BYTES && m.try_get(0).unwrap_or(0) == 1,
+        Option::None => false,
+    };
+    let c7 = match cpu_set_mask(7) {
+        Option::Some(m) => m.len() == CPU_SET_BYTES && m.try_get(0).unwrap_or(0) == 128,
+        Option::None => false,
+    };
+    let c8 = match cpu_set_mask(8) {
+        Option::Some(m) => {
+            m.len() == CPU_SET_BYTES
+                && m.try_get(0).unwrap_or(99) == 0
+                && m.try_get(1).unwrap_or(0) == 1
+        },
+        Option::None => false,
+    };
+    let c1023 = match cpu_set_mask(1023) {
+        Option::Some(m) => m.len() == CPU_SET_BYTES && m.try_get(127).unwrap_or(0) == 128,
+        Option::None => false,
+    };
+    let oob = match cpu_set_mask(1024) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    c0 && c7 && c8 && c1023 && oob
+}
+
+fn test_attr_put_and_get_u32_roundtrip() -> bool {
+    let mut a = attr_new();
+    let sample: u64 = 305419896; // 0x12345678
+    put_u32(inout a, 4, sample);
+    let slice = a.as_slice();
+    a.len() == ATTR_SIZE && get_u32(in slice, 4) == sample && get_u32(in slice, 0) == 0
+}

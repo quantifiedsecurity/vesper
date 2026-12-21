@@ -23,13 +23,22 @@ try {
     try {
         # Every case runs, so one refusal does not hide the others.
         $failures = @()
-        foreach ($case in $cases) {
+        # Run Fibonacci through both backends with the same expected exit.
+        $verified = @($cases | Where-Object { $_ -like 'fibonacci:*' } | ForEach-Object { "verified $_" })
+        foreach ($case in ($cases + $verified)) {
             $name, $expected = $case -split ':', 2
             $output = Join-Path $artifacts.FullName "$name${env:VESPER_NATIVE_SUFFIX}"
-            & $compiler build "examples/$name.ves" -o $output
+            if ($name -eq 'verified fibonacci') {
+                & $compiler build examples/fibonacci.ves -o $output --codegen verified --target x86_64-pc-windows-msvc
+            } else {
+                & $compiler build "examples/$name.ves" -o $output
+            }
             if ($LASTEXITCODE -ne 0) {
                 $failures += "${name}: build failed with exit code $LASTEXITCODE"
                 continue
+            }
+            if ($name -eq 'verified fibonacci' -and (Test-Path -LiteralPath "$output.vesper.obj")) {
+                $failures += "${name}: intermediate object left behind"
             }
             & $output
             if ($LASTEXITCODE -ne [int]$expected) {
@@ -40,7 +49,7 @@ try {
         }
         if ($failures) {
             $failures | ForEach-Object { [Console]::Error.WriteLine($_) }
-            throw "$($failures.Count) of $($cases.Count) native example cases failed"
+            throw "$($failures.Count) of $($cases.Count + $verified.Count) native example cases failed"
         }
     } finally {
         $artifacts.Delete($true)

@@ -13,17 +13,23 @@ use @vesper-std/fs::{
     unsupported,
     write_path,
 };
-use @vesper/build-viz::Event;
 use @vesper/ast::{Ast, find_local_trait_node, none};
 use @vesper/ast::lower::lower_source;
-use @vesper/stage2::verified_stream_program;
-use @vesper/test-engine::evaluate::mentions_dyn;
+use @vesper/build-viz::Event;
 use @vesper/cli-platform::native_effect;
 use @vesper/driver::{slot_policy, slot_target};
 use @vesper/driver-front::{
-    CODEGEN_VERIFIED, error, error_word, io_error_text, print, stdout_stream, value
+    CODEGEN_VERIFIED,
+    error,
+    error_word,
+    io_error_text,
+    print,
+    stdout_stream,
+    value,
 };
 use @vesper/driver-front::host::{HostSession, dh_verified_package};
+use @vesper/stage2::verified_stream_program;
+use @vesper/test-engine::evaluate::mentions_dyn;
 use @vesper/verified-input::{
     INPUT_BUILT,
     INPUT_CODEGEN_ERROR,
@@ -49,7 +55,14 @@ use @vesper/verified-input::target::{
     os_name,
     triple_target,
 };
-use super::build::{BuildUi, build_function_diagnostic, build_metric, park_build_frame};
+use super::build::{
+    BuildUi,
+    build_file_size,
+    build_function_diagnostic,
+    build_metric,
+    link_verified_windows,
+    park_build_frame,
+};
 
 native_effect NativeTerminal {
     Ffi[StdTerminal]
@@ -73,12 +86,8 @@ const SUMMARY_CERTIFICATE_OK: Str = "ok";
 const SUMMARY_CERTIFICATE_ROW: u64 = 3;
 const NEWLINE: u8 = 10;
 
-fn report_verified_metrics(
-    inout ui: BuildUi,
-    in summary: Slice[u8],
-    in code_size: Slice[u8],
-    artifact_size: u64,
-) eff [Ffi[StdFs], NativeTerminal] {
+fn report_verified_metrics(inout ui: BuildUi, in summary: Slice[u8], in code_size: Slice[u8])
+    eff [Ffi[StdFs], NativeTerminal] {
     if let Result::Ok(n) = parse_u64(in code_size) {
         build_metric(inout ui, Event::BuildVizCodegen, n, in "verified code bytes");
     }
@@ -106,7 +115,6 @@ fn report_verified_metrics(
         start = at +% 1;
         row = row +% 1;
     }
-    build_metric(inout ui, Event::BuildVizLink, artifact_size, in "artifact bytes");
 }
 
 fn path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
@@ -182,8 +190,8 @@ pub fn build_verified(
     in s: HostSession,
     in o: Options,
     in source: Slice[u8],
-    inout ui: BuildUi
-) -> Option[i64] eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv]] {
+    inout ui: BuildUi,
+) -> Option[i64] eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv], Ffi[StdProcess]] {
     if !is(in o, slot_codegen(), in CODEGEN_VERIFIED) {
         return Option::Some(error(in "--codegen accepts only 'verified'".as_bytes()));
     }
@@ -203,7 +211,8 @@ pub fn build_verified(
     }
     let target_arch = target / TARGET_ARCH_STRIDE;
     let target_os = target % TARGET_ARCH_STRIDE;
-    if wrapping_u8(target_os) != VERIFIED_LINUX {
+    let windows = wrapping_u8(target_os) == VERIFIED_WINDOWS;
+    if !windows && wrapping_u8(target_os) != VERIFIED_LINUX {
         return Option::None;
     }
     let package = is_dir_path(in input.as_slice());
@@ -240,7 +249,7 @@ pub fn build_verified(
         let (program, why) = verified_stream_program(
             in input.as_slice(),
             in source,
-            o.ast_optimize
+            o.ast_optimize,
         );
         if !why.is_empty() {
             return Option::Some(error(in why.as_slice()));
@@ -305,41 +314,67 @@ pub fn build_verified(
         p.extend(in DEFAULT_OUTPUT.as_bytes());
         p
     };
-    let written = handle Fail[IoError] in {
-        write_path(in path.as_slice(), in object.as_slice());
-        0
-    } with {
-        return v => v,
-        raise(e, _) => error_word(e),
-    };
-    if written != 0 {
-        let message = io_error_text(written -% 2);
-        return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
-    }
-    // `make_executable`, a no-op off Unix.
-    if os() != os_windows() {
-        let name = match String::from_utf8(in path.as_slice()) {
-            Option::Some(p) => p,
-            Option::None => String::new(),
-        };
-        let failed = handle Fail[IoError] in {
-            set_permissions(in name, EXECUTABLE_MODE);
-            0u64
+    if windows {
+        let linked = handle Fail[IoError] in {
+            wrapping_i64(link_verified_windows(
+                in o,
+                in input.as_slice(),
+                package,
+                in path.as_slice(),
+                in object.as_slice(),
+            ))
         } with {
-            return v => v,
-            // A host without permission bits (WASI) has nothing to set.
-            raise(e, _) => if e.kind == unsupported() {
-                0
-            } else {
-                error_word(e)
+            return status => status,
+            raise(e, _) => {
+                let message = io_error_text(error_word(e) -% 2);
+                path_error(in path.as_slice(), in message.as_slice())
             },
         };
-        if failed != 0 {
-            let message = io_error_text(failed -% 2);
+        if linked != 0 {
+            return Option::Some(linked);
+        }
+    } else {
+        let written = handle Fail[IoError] in {
+            write_path(in path.as_slice(), in object.as_slice());
+            0
+        } with {
+            return v => v,
+            raise(e, _) => error_word(e),
+        };
+        if written != 0 {
+            let message = io_error_text(written -% 2);
             return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
         }
+        // `make_executable`, a no-op off Unix.
+        if os() != os_windows() {
+            let name = match String::from_utf8(in path.as_slice()) {
+                Option::Some(p) => p,
+                Option::None => String::new(),
+            };
+            let failed = handle Fail[IoError] in {
+                set_permissions(in name, EXECUTABLE_MODE);
+                0u64
+            } with {
+                return v => v,
+                // A host without permission bits (WASI) has nothing to set.
+                raise(e, _) => if e.kind == unsupported() {
+                    0
+                } else {
+                    error_word(e)
+                },
+            };
+            if failed != 0 {
+                let message = io_error_text(failed -% 2);
+                return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
+            }
+        }
     }
-    report_verified_metrics(inout ui, in summary.as_slice(), in code_size.as_slice(), object.len());
+    report_verified_metrics(inout ui, in summary.as_slice(), in code_size.as_slice());
+    if windows {
+        build_file_size(inout ui, Event::BuildVizLink, in path.as_slice(), in "artifact bytes");
+    } else {
+        build_metric(inout ui, Event::BuildVizLink, object.len(), in "artifact bytes");
+    }
     let line = fmt{
         new;
         write_str(in "built "),

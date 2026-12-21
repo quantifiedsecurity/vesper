@@ -57,15 +57,53 @@ const ISB: u32 = 0xd503_3fdf;
 const RET: u32 = 0xd65f_03c0;
 const MRS_CNTVCT: u32 = 0xd53b_e040;
 const MRS_PMCCNTR: u32 = 0xd53b_9d00;
-const MOV_W0_W0: u32 = 0x2a00_03e0;
-const MSR_PMSELR: u32 = 0xd51b_9ca0;
-const MRS_PMXEVCNTR: u32 = 0xd53b_9d40;
+const CMP_W0_31: u32 = 0x7100_7c1f;
+const B_HS_OOB: u32 = 0x5400_0082;
+const ADR_X1_TABLE: u32 = 0x1000_00a1;
+const ADD_X1_X1_W0_UXTW_4: u32 = 0x8b20_5021;
+const BR_X1: u32 = 0xd61f_0020;
+const MOVZ_X0_0: u32 = 0xd280_0000;
+const PMEVCNTR_COUNT: u32 = 31;
+const MRS_PMEVCNTR_BASE: u32 = 0xd53b_e800;
+const PMEVCNTR_CRM_GROUP_SHIFT: u32 = 3;
+const PMEVCNTR_CRM_FIELD_SHIFT: u32 = 8;
+const PMEVCNTR_OP2_MASK: u32 = 7;
+const PMEVCNTR_OP2_SHIFT: u32 = 5;
+const PMEVCNTR_PROLOGUE_LEN: usize = 7;
+const PMEVCNTR_ENTRY_INSNS: usize = 4;
+const PMEVCNTR_TABLE_BYTES: usize =
+    (PMEVCNTR_PROLOGUE_LEN + (PMEVCNTR_COUNT as usize) * PMEVCNTR_ENTRY_INSNS) * 4;
 const MRS_RNDR_X1: u32 = 0xd53b_2401;
 const STR_X1_X0: u32 = 0xf900_0001;
 const CSET_W0_NE: u32 = 0x1a9f_07e0;
 
 fn words(ws: &[u32]) -> Vec<u8> {
     ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn pmevcntr_words() -> Vec<u32> {
+    let mut insns = vec![
+        CMP_W0_31,
+        B_HS_OOB,
+        ADR_X1_TABLE,
+        ADD_X1_X1_W0_UXTW_4,
+        BR_X1,
+        MOVZ_X0_0,
+        RET,
+    ];
+    for n in 0..PMEVCNTR_COUNT {
+        let crm_group = (n >> PMEVCNTR_CRM_GROUP_SHIFT) << PMEVCNTR_CRM_FIELD_SHIFT;
+        let op2 = (n & PMEVCNTR_OP2_MASK) << PMEVCNTR_OP2_SHIFT;
+        insns.push(ISB);
+        insns.push(MRS_PMEVCNTR_BASE | crm_group | op2);
+        insns.push(ISB);
+        insns.push(RET);
+    }
+    insns
+}
+
+fn pmevcntr_table() -> Vec<u8> {
+    words(&pmevcntr_words())
 }
 
 struct Temp(PathBuf);
@@ -250,10 +288,7 @@ fn an_executable_holds_each_instruction() {
         for (symbol, code) in [
             ("vstd_cpu_cntvct", words(&[ISB, MRS_CNTVCT, RET])),
             ("vstd_cpu_pmccntr", words(&[ISB, MRS_PMCCNTR, ISB, RET])),
-            (
-                "vstd_cpu_pmevcntr",
-                words(&[MOV_W0_W0, MSR_PMSELR, ISB, MRS_PMXEVCNTR, ISB, RET]),
-            ),
+            ("vstd_cpu_pmevcntr", pmevcntr_table()),
             (
                 "vstd_cpu_rndr",
                 words(&[MRS_RNDR_X1, STR_X1_X0, CSET_W0_NE, RET]),
@@ -344,4 +379,99 @@ fn the_evaluator_refuses_cpu_instructions() {
     let out = support::vesper().arg("run").arg(&dir.0).output().unwrap();
     assert!(!out.status.success(), "{}", shown(&out));
     assert!(shown(&out).contains("CPU instruction"), "{}", shown(&out));
+}
+
+#[test]
+fn pmevcntr_jump_table_emits_all_entries() {
+    let table = pmevcntr_table();
+    assert_eq!(table.len(), PMEVCNTR_TABLE_BYTES);
+    let insns = pmevcntr_words();
+    assert_eq!(insns.len(), 131);
+    assert_eq!(insns[0], 0x7100_7c1f); // cmp w0, #31
+    assert_eq!(insns[1], 0x5400_0082); // b.hs .oob (+16 bytes / +4 insns)
+    assert_eq!(insns[2], 0x1000_00a1); // adr x1, .table (+20 bytes)
+    assert_eq!(insns[3], 0x8b20_5021); // add x1, x1, w0, uxtw #4
+    assert_eq!(insns[4], 0xd61f_0020); // br x1
+    assert_eq!(insns[5], 0xd280_0000); // .oob: movz x0, #0
+    assert_eq!(insns[6], 0xd65f_03c0); // ret
+    let spot_checks: &[(usize, u32)] = &[
+        (0, 0xd53b_e800),
+        (7, 0xd53b_e8e0),
+        (8, 0xd53b_e900),
+        (15, 0xd53b_e9e0),
+        (16, 0xd53b_ea00),
+        (23, 0xd53b_eae0),
+        (24, 0xd53b_eb00),
+        (30, 0xd53b_ebc0),
+    ];
+    for &(n, expected_mrs) in spot_checks {
+        let base = PMEVCNTR_PROLOGUE_LEN + n * PMEVCNTR_ENTRY_INSNS;
+        assert_eq!(insns[base], ISB, "entry {n} leading isb");
+        assert_eq!(insns[base + 1], expected_mrs, "entry {n} mrs");
+        assert_eq!(insns[base + 2], ISB, "entry {n} trailing isb");
+        assert_eq!(insns[base + 3], RET, "entry {n} ret");
+    }
+
+    if !links_executables() {
+        return;
+    }
+
+    // Build and run a tiny driver directly over `@vesper/ffi-lowering` so this
+    // verifies the modified `cpu.ves` emitter on any host architecture (e.g. x86_64).
+    let dir = std::env::temp_dir().join(format!(
+        "vesper-pmevcntr-check-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let lowering = support::repo_root()
+        .join("packages/vesper-ffi-lowering")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    fs::write(
+        dir.join("Loom.toml"),
+        format!(
+            "[package]\nname = \"@local/pmevcntr-check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\
+             capability_ceiling = [\"Fail\", \"Alloc\"]\n\n\
+             [dependencies]\n\"@vesper/ffi-lowering\" = {{ version = \"^0.1\", path = \"{lowering}\" }}\n"
+        ),
+    )
+    .unwrap();
+    let expected_list = table
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!(
+        "use @vesper/ffi-lowering::{{ffi_cpu_code}};\n\n\
+         pub fn main() -> u64 {{\n    \
+             let expected: [u64; {PMEVCNTR_TABLE_BYTES}] = [{expected_list}];\n    \
+             let words = ffi_cpu_code(\"\\u{{1}}\\u{{7}}aarch64vstd_cpu_pmevcntr\");\n    \
+             if words.try_get(0).unwrap_or(99) != 1 {{ return 1; }}\n    \
+             if words.try_get(1).unwrap_or(0) != {PMEVCNTR_TABLE_BYTES} {{ return 2; }}\n    \
+             if words.len() != {} {{ return 3; }}\n    \
+             for i in 0..{PMEVCNTR_TABLE_BYTES} {{\n        \
+                 let got = words.try_get(i +% 2).unwrap_or(999);\n        \
+                 if got != expected[i] {{ return 100 +% i; }}\n    \
+             }}\n    \
+             if words.try_get({} ).unwrap_or(99) != 0 {{ return 4; }}\n    \
+             0\n\
+         }}\n",
+        PMEVCNTR_TABLE_BYTES + 3,
+        PMEVCNTR_TABLE_BYTES + 2,
+    );
+    fs::write(dir.join("src/main.ves"), source).unwrap();
+    let temp = Temp(dir);
+    let built = build(&temp.0, None);
+    assert!(built.status.success(), "{}", shown(&built));
+    let ran = Command::new(temp.0.join("driver")).output().unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "pmevcntr emitter mismatch: exit {:?}, stderr={}",
+        ran.status.code(),
+        String::from_utf8_lossy(&ran.stderr)
+    );
 }

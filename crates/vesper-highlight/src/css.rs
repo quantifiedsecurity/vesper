@@ -9,8 +9,31 @@ use crate::{ChromaPalette, SwatchRole, VesperTokenClass};
 /// The design's size target for the sheet, in bytes (1.2 KiB).
 pub const TARGET_BYTES: usize = 1229;
 
+#[cfg(vesper_port)]
+const CLASS_NAMES: [&str; VesperTokenClass::ALL.len() - 1] = [
+    "vc-k", "vc-m", "vc-i", "vc-io", "vc-s", "vc-l", "vc-fm", "vc-fr", "vc-el", "vc-ea", "vc-t",
+    "vc-w", "vc-f", "vc-n", "vc-p", "vc-o", "vc-c",
+];
+
 /// The CSS class of a token class, or `None` for whitespace.
 pub fn class_name(class: VesperTokenClass) -> Option<&'static str> {
+    #[cfg(vesper_port)]
+    {
+        let id = crate::port::css_class_name_id(class as u16);
+        if id == 0 {
+            None
+        } else {
+            CLASS_NAMES.get(usize::from(id - 1)).copied()
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        class_name_reference(class)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn class_name_reference(class: VesperTokenClass) -> Option<&'static str> {
     use VesperTokenClass as C;
     Some(match class {
         C::KeywordControl => "vc-k",
@@ -156,5 +179,37 @@ mod tests {
     #[test]
     fn stylesheet_matches_reference() {
         assert_eq!(stylesheet(), stylesheet_reference());
+    }
+
+    #[test]
+    fn class_name_matches_reference() {
+        for class in VesperTokenClass::ALL {
+            assert_eq!(class_name(class), class_name_reference(class));
+            #[cfg(vesper_port)]
+            {
+                const CLASS_BUF_LEN: usize = 16;
+                let mut buf = [0u8; CLASS_BUF_LEN];
+                let n = crate::port::css_class_name(class as u16, &mut buf) as usize;
+                let got = if n == 0 {
+                    None
+                } else {
+                    Some(std::str::from_utf8(&buf[..n]).expect("ascii class name"))
+                };
+                assert_eq!(got, class_name_reference(class));
+            }
+        }
+        #[cfg(vesper_port)]
+        {
+            const CLASS_BUF_LEN: usize = 16;
+            let invalid = VesperTokenClass::ALL.len() as u16;
+            assert_eq!(crate::port::css_class_name_id(invalid), 0);
+            let mut buf = [0u8; CLASS_BUF_LEN];
+            assert_eq!(crate::port::css_class_name(invalid, &mut buf), 0);
+            let mut tiny = [0u8; 1];
+            assert_eq!(
+                crate::port::css_class_name(VesperTokenClass::KeywordControl as u16, &mut tiny),
+                0
+            );
+        }
     }
 }

@@ -113,9 +113,9 @@ impl AllocationCounts {
             bytes: BYTES.load(Ordering::Relaxed),
         }
     }
-    /// Counts accumulated since `earlier`; counters only grow (wrapping
-    /// after 2^64 events is reported as a regression, not a small delta).
-    pub fn since(self, earlier: Self) -> Result<Self, Unavailable> {
+    /// Rust reference for [`Self::since`].
+    #[cfg(any(not(vesper_port), test))]
+    fn since_rust(self, earlier: Self) -> Result<Self, Unavailable> {
         let sub = |a: u64, b: u64| {
             a.checked_sub(b).ok_or(Unavailable::new(
                 UnavailableReason::CounterRegression,
@@ -129,10 +129,55 @@ impl AllocationCounts {
             bytes: sub(self.bytes, earlier.bytes)?,
         })
     }
+    /// Counts accumulated since `earlier`; counters only grow (wrapping
+    /// after 2^64 events is reported as a regression, not a small delta).
+    pub fn since(self, earlier: Self) -> Result<Self, Unavailable> {
+        #[cfg(vesper_port)]
+        {
+            let delta = crate::binding::pmu_alloc_delta(
+                earlier.allocations,
+                earlier.reallocations,
+                earlier.deallocations,
+                earlier.bytes,
+                self.allocations,
+                self.reallocations,
+                self.deallocations,
+                self.bytes,
+            );
+            if delta.status.get() != WINDOW_OK {
+                return Err(Unavailable::new(
+                    UnavailableReason::CounterRegression,
+                    "allocation counters",
+                ));
+            }
+            Ok(Self {
+                allocations: delta.allocations,
+                reallocations: delta.reallocations,
+                deallocations: delta.deallocations,
+                bytes: delta.bytes,
+            })
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.since_rust(earlier)
+        }
+    }
+    /// Rust reference for [`Self::is_zero_allocation`].
+    #[cfg(any(not(vesper_port), test))]
+    fn is_zero_allocation_rust(&self) -> bool {
+        self.allocations == 0 && self.reallocations == 0
+    }
     /// No allocation or reallocation (deallocations of earlier blocks are
     /// reported but do not make a window allocate).
     pub fn is_zero_allocation(&self) -> bool {
-        self.allocations == 0 && self.reallocations == 0
+        #[cfg(vesper_port)]
+        {
+            crate::binding::pmu_alloc_is_zero(self.allocations, self.reallocations)
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.is_zero_allocation_rust()
+        }
     }
 }
 
@@ -162,6 +207,9 @@ pub struct AllocationToken {
     start: AllocationCounts,
     _thread_bound: PhantomData<Rc<()>>,
 }
+#[cfg(vesper_port)]
+const WINDOW_OK: u32 = 0;
+
 impl AllocationObserver {
     pub fn open() -> Result<Self, Unavailable> {
         if !counting_allocator_installed() {
@@ -175,18 +223,43 @@ impl AllocationObserver {
             _thread_bound: PhantomData,
         })
     }
+    #[cfg(any(not(vesper_port), test))]
+    fn check_before_rust(active: bool) -> Result<(), Unavailable> {
+        if active {
+            return Err(Unavailable::new(
+                UnavailableReason::InvalidState,
+                "allocation before_window",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(any(not(vesper_port), test))]
+    fn check_after_rust(active: bool) -> Result<(), Unavailable> {
+        if !active {
+            return Err(Unavailable::new(
+                UnavailableReason::ForeignOrStaleToken,
+                "allocation after_window",
+            ));
+        }
+        Ok(())
+    }
 }
 impl WindowObserver for AllocationObserver {
     type Token = AllocationToken;
     type Observation = AllocationDelta;
     type Error = Unavailable;
     fn before_window(&mut self, _: Invocation, _: usize) -> Result<AllocationToken, Unavailable> {
-        if self.active {
-            return Err(Unavailable::new(
-                UnavailableReason::InvalidState,
-                "allocation before_window",
-            ));
+        #[cfg(vesper_port)]
+        {
+            if crate::binding::pmu_alloc_begin(self.active) != WINDOW_OK {
+                return Err(Unavailable::new(
+                    UnavailableReason::InvalidState,
+                    "allocation before_window",
+                ));
+            }
         }
+        #[cfg(not(vesper_port))]
+        Self::check_before_rust(self.active)?;
         self.active = true;
         Ok(AllocationToken {
             start: AllocationCounts::thread_now(),
@@ -199,12 +272,17 @@ impl WindowObserver for AllocationObserver {
         _: WindowCompletion,
     ) -> Result<AllocationDelta, Unavailable> {
         let end = AllocationCounts::thread_now();
-        if !self.active {
-            return Err(Unavailable::new(
-                UnavailableReason::ForeignOrStaleToken,
-                "allocation after_window",
-            ));
+        #[cfg(vesper_port)]
+        {
+            if crate::binding::pmu_alloc_end(self.active) != WINDOW_OK {
+                return Err(Unavailable::new(
+                    UnavailableReason::ForeignOrStaleToken,
+                    "allocation after_window",
+                ));
+            }
         }
+        #[cfg(not(vesper_port))]
+        Self::check_after_rust(self.active)?;
         self.active = false;
         Ok(AllocationDelta {
             counts: end.since(token.start)?,
@@ -232,6 +310,169 @@ mod tests {
             !a.since(AllocationCounts::default())
                 .unwrap()
                 .is_zero_allocation()
+        );
+    }
+
+    #[test]
+    fn allocation_delta_and_zero_match_reference() {
+        let base = AllocationCounts {
+            allocations: 10,
+            reallocations: 5,
+            deallocations: 7,
+            bytes: 1024,
+        };
+        let cases = [
+            base,
+            AllocationCounts {
+                allocations: 10,
+                reallocations: 5,
+                deallocations: 12,
+                bytes: 1024,
+            },
+            AllocationCounts {
+                allocations: 15,
+                reallocations: 8,
+                deallocations: 11,
+                bytes: 2048,
+            },
+            AllocationCounts {
+                allocations: u64::MAX,
+                reallocations: u64::MAX,
+                deallocations: u64::MAX,
+                bytes: u64::MAX,
+            },
+            // Individual u64 regressions.
+            AllocationCounts {
+                allocations: 9,
+                ..base
+            },
+            AllocationCounts {
+                reallocations: 4,
+                ..base
+            },
+            AllocationCounts {
+                deallocations: 6,
+                ..base
+            },
+            AllocationCounts {
+                bytes: 1023,
+                ..base
+            },
+            AllocationCounts::default(),
+        ];
+        for earlier in cases {
+            for later in cases {
+                assert_eq!(
+                    later.since(earlier),
+                    later.since_rust(earlier),
+                    "since({later:?}, {earlier:?})"
+                );
+            }
+            assert_eq!(
+                earlier.is_zero_allocation(),
+                earlier.is_zero_allocation_rust(),
+                "is_zero_allocation({earlier:?})"
+            );
+        }
+        // Explicitly cover wrap-like regression from u64::MAX to 0.
+        let max_counts = AllocationCounts {
+            allocations: u64::MAX,
+            reallocations: u64::MAX,
+            deallocations: u64::MAX,
+            bytes: u64::MAX,
+        };
+        assert_eq!(
+            AllocationCounts::default().since(max_counts),
+            Err(Unavailable::new(
+                UnavailableReason::CounterRegression,
+                "allocation counters"
+            ))
+        );
+        // Deallocations alone remain zero-allocation.
+        let free_only = AllocationCounts {
+            deallocations: 3,
+            ..AllocationCounts::default()
+        };
+        assert!(free_only.is_zero_allocation());
+        assert_eq!(
+            free_only.is_zero_allocation(),
+            free_only.is_zero_allocation_rust()
+        );
+    }
+
+    #[test]
+    fn observer_window_transitions_match_reference() {
+        for active in [false, true] {
+            #[cfg(vesper_port)]
+            {
+                let expected_before = AllocationObserver::check_before_rust(active);
+                assert_eq!(
+                    crate::binding::pmu_alloc_begin(active) == WINDOW_OK,
+                    expected_before.is_ok()
+                );
+                let expected_after = AllocationObserver::check_after_rust(active);
+                assert_eq!(
+                    crate::binding::pmu_alloc_end(active) == WINDOW_OK,
+                    expected_after.is_ok()
+                );
+            }
+            #[cfg(not(vesper_port))]
+            {
+                let _ = AllocationObserver::check_before_rust(active);
+                let _ = AllocationObserver::check_after_rust(active);
+            }
+        }
+        let mut observer = AllocationObserver {
+            active: false,
+            _thread_bound: PhantomData,
+        };
+        let inv = Invocation {
+            arm: vesper_bench::Arm::Baseline,
+            epoch: 0,
+            window: 0,
+            operation: 0,
+            warmup: false,
+            layout_offset_bytes: 0,
+        };
+        let done = WindowCompletion {
+            invocation: inv,
+            planned_operations: 1,
+            attempted_operations: 1,
+            successful_operations: 1,
+            body: vesper_bench::BodyStatus::Completed,
+            clock: vesper_bench::ClockStatus::Measured(1),
+        };
+        assert_eq!(
+            observer
+                .after_window(
+                    AllocationToken {
+                        start: AllocationCounts::default(),
+                        _thread_bound: PhantomData,
+                    },
+                    done.clone(),
+                )
+                .err()
+                .map(|e| e.reason),
+            Some(UnavailableReason::ForeignOrStaleToken)
+        );
+        let token = observer.before_window(inv, 0).unwrap();
+        assert_eq!(
+            observer.before_window(inv, 0).err().map(|e| e.reason),
+            Some(UnavailableReason::InvalidState)
+        );
+        assert!(observer.after_window(token, done.clone()).is_ok());
+        assert_eq!(
+            observer
+                .after_window(
+                    AllocationToken {
+                        start: AllocationCounts::default(),
+                        _thread_bound: PhantomData,
+                    },
+                    done,
+                )
+                .err()
+                .map(|e| e.reason),
+            Some(UnavailableReason::ForeignOrStaleToken)
         );
     }
 }

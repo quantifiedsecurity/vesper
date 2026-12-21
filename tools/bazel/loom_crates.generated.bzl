@@ -189,6 +189,11 @@ LOOM_CRATES = {
                 "kpc-macos.vsys",
                 "kpc-windows.vsys",
             ],
+            objects = [
+                "c/kpc-linux.c",
+                "c/kpc-macos.c",
+                "c/kpc-windows.c",
+            ],
         ),
         struct(
             name = "rdpmc_package",

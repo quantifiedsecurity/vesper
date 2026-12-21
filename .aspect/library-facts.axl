@@ -1,0 +1,46 @@
+"""Compare native library planning under the native and Wasm CLIs."""
+
+load("./lib/native-package.axl", "wasm_compiler")
+load("./lib/process.axl", "check", "root_path", "scratch_dir")
+
+_INLINE = "tests/fixtures/stage2_executable/generic_inline"
+_TLS = "crates/vesper-flux/vesper/tls"
+_TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+def _outputs(stem):
+    return ["-o", stem + ".o", "--interface", stem + ".json", "--rust-binding", stem + ".rs"]
+
+def _compare(ctx, root, work, native, wasm, package, name, target):
+    flags = ["build", "--lib", "--lib-name", name, "--target", target, package]
+    stem = "/" + name + "-" + target
+    check(ctx, native, flags + _outputs(work + stem + "-native"), root)
+    check(ctx, wasm.wasmtime, [
+        "run", "--allow-precompiled", "--dir", ".::.", "--dir", work + "::/out",
+        "--argv0", "vesper", wasm.cli,
+    ] + flags + _outputs("/out" + stem + "-wasm"), root)
+    for suffix in [".o", ".json", ".rs"]:
+        check(ctx, "cmp", [work + stem + "-native" + suffix, work + stem + "-wasm" + suffix], root)
+
+def _run(ctx):
+    if not ctx.args.native or not ctx.args.stage2:
+        fail("Provide both --native and --stage2")
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "library-facts-")
+    native = root_path(ctx.std.env.current_dir(), ctx.args.native)
+    wasm = wasm_compiler(ctx, root, work)
+    for target in _TARGETS:
+        _compare(ctx, root, work, native, wasm, _INLINE, "generic_inline", target)
+        _compare(ctx, root, work, native, wasm, _TLS, "flux_tls", target)
+    return 0
+
+library_facts = task(
+    kind = "test-library-facts",
+    group = ["acceptance"],
+    summary = "Compare generic library objects, interfaces and bindings on x86-64 and AArch64",
+    implementation = _run,
+    args = {
+        "native": args.string(description = "Native compiler for the reference builds"),
+        "stage2": args.string(description = "Standalone CLI Wasm"),
+        "wasmtime": args.string(description = "Path to wasmtime"),
+    },
+)

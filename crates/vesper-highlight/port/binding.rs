@@ -42,9 +42,15 @@ unsafe extern "C" {
     fn vesper_highlight_color_relative_luminance_from_lin(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
     fn vesper_highlight_color_srgb_to_linear(c_bits: i64) -> i64;
     fn vesper_highlight_color_srgb_to_oklch(hex: i64, out_lch: *mut u64) -> i64;
+    fn vesper_highlight_css_class_name(class_id: i64, dst: *mut u64) -> i64;
+    fn vesper_highlight_css_class_name_id(class_id: i64) -> i64;
     fn vesper_highlight_css_hex6(hex: i64, dst: *mut u64) -> i64;
     fn vesper_highlight_css_stylesheet(dusk_hexes: *mut u64, dawn_hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_css_vars(hexes: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_highlight_facts_apply_effects(src: *mut u64, span_starts: *mut u64, span_ends: *mut u64, span_classes: *mut u64, effect_name_bytes: *mut u64, effect_name_starts: *mut u64, effect_name_ends: *mut u64, effect_linear: *mut u64) -> i64;
+    fn vesper_highlight_facts_apply_field_leaves(span_starts: *mut u64, span_ends: *mut u64, span_classes: *mut u64, span_flags: *mut u64, leaf_starts: *mut u64, leaf_ends: *mut u64, leaf_mutated: *mut u64) -> i64;
+    fn vesper_highlight_facts_apply_hovers(span_starts: *mut u64, span_ends: *mut u64, span_classes: *mut u64, span_hover_ids: *mut u64, hover_starts: *mut u64, hover_ends: *mut u64) -> i64;
+    fn vesper_highlight_facts_apply_linear_bindings(span_starts: *mut u64, span_ends: *mut u64, span_classes: *mut u64, span_hover_ids: *mut u64, span_live_linear: *mut u64, range_starts: *mut u64, range_ends: *mut u64, binding_offsets: *mut u64, binding_counts: *mut u64, binding_has_discharge: *mut u64, binding_discharge_ends: *mut u64, binding_hovers: *mut u64, hover_len: i64) -> i64;
     fn vesper_highlight_facts_check_range(start: i64, end: i64, src_len: i64, start_boundary: i64, end_boundary: i64) -> i64;
     fn vesper_highlight_facts_exact_span(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64) -> i64;
     fn vesper_highlight_facts_hover_applicable(class_id: i64) -> i64;
@@ -242,6 +248,24 @@ pub fn color_srgb_to_oklch(hex: u32, out_lch: &mut [u64]) -> bool {
     raw != 0
 }
 
+/// Calls `css_class_name` of the Vesper library `highlight` (`vesper_highlight_css_class_name`).
+pub fn css_class_name(class_id: u16, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_css_class_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_css_class_name(class_id as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `css_class_name_id` of the Vesper library `highlight` (`vesper_highlight_css_class_name_id`).
+pub fn css_class_name_id(class_id: u16) -> u8 {
+    // SAFETY: `vesper_highlight_css_class_name_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_css_class_name_id(class_id as i64) };
+    raw as u8
+}
+
 /// Calls `css_hex6` of the Vesper library `highlight` (`vesper_highlight_css_hex6`).
 pub fn css_hex6(hex: u32, dst: &mut [u8]) -> bool {
     // SAFETY: `vesper_highlight_css_hex6` has exactly this signature in the export ABI; every
@@ -267,6 +291,42 @@ pub fn css_vars(hexes: &[u32], dst: &mut [u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(hexes, |view_hexes| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_css_vars(view_hexes, view_dst) }));
     raw as u64
+}
+
+/// Calls `facts_apply_effects` of the Vesper library `highlight` (`vesper_highlight_facts_apply_effects`).
+pub fn facts_apply_effects(src: &[u8], span_starts: &[u32], span_ends: &[u32], span_classes: &mut [u32], effect_name_bytes: &[u8], effect_name_starts: &[u32], effect_name_ends: &[u32], effect_linear: &[u8]) -> bool {
+    // SAFETY: `vesper_highlight_facts_apply_effects` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice(span_starts, |view_span_starts| vesper_port_abi::with_slice(span_ends, |view_span_ends| vesper_port_abi::with_slice_mut(span_classes, |view_span_classes| vesper_port_abi::with_slice(effect_name_bytes, |view_effect_name_bytes| vesper_port_abi::with_slice(effect_name_starts, |view_effect_name_starts| vesper_port_abi::with_slice(effect_name_ends, |view_effect_name_ends| vesper_port_abi::with_slice(effect_linear, |view_effect_linear| unsafe { vesper_highlight_facts_apply_effects(view_src, view_span_starts, view_span_ends, view_span_classes, view_effect_name_bytes, view_effect_name_starts, view_effect_name_ends, view_effect_linear) }))))))));
+    raw != 0
+}
+
+/// Calls `facts_apply_field_leaves` of the Vesper library `highlight` (`vesper_highlight_facts_apply_field_leaves`).
+pub fn facts_apply_field_leaves(span_starts: &[u32], span_ends: &[u32], span_classes: &mut [u32], span_flags: &mut [u32], leaf_starts: &[u32], leaf_ends: &[u32], leaf_mutated: &[u8]) -> bool {
+    // SAFETY: `vesper_highlight_facts_apply_field_leaves` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(span_starts, |view_span_starts| vesper_port_abi::with_slice(span_ends, |view_span_ends| vesper_port_abi::with_slice_mut(span_classes, |view_span_classes| vesper_port_abi::with_slice_mut(span_flags, |view_span_flags| vesper_port_abi::with_slice(leaf_starts, |view_leaf_starts| vesper_port_abi::with_slice(leaf_ends, |view_leaf_ends| vesper_port_abi::with_slice(leaf_mutated, |view_leaf_mutated| unsafe { vesper_highlight_facts_apply_field_leaves(view_span_starts, view_span_ends, view_span_classes, view_span_flags, view_leaf_starts, view_leaf_ends, view_leaf_mutated) })))))));
+    raw != 0
+}
+
+/// Calls `facts_apply_hovers` of the Vesper library `highlight` (`vesper_highlight_facts_apply_hovers`).
+pub fn facts_apply_hovers(span_starts: &[u32], span_ends: &[u32], span_classes: &[u32], span_hover_ids: &mut [u32], hover_starts: &[u32], hover_ends: &[u32]) -> bool {
+    // SAFETY: `vesper_highlight_facts_apply_hovers` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(span_starts, |view_span_starts| vesper_port_abi::with_slice(span_ends, |view_span_ends| vesper_port_abi::with_slice(span_classes, |view_span_classes| vesper_port_abi::with_slice_mut(span_hover_ids, |view_span_hover_ids| vesper_port_abi::with_slice(hover_starts, |view_hover_starts| vesper_port_abi::with_slice(hover_ends, |view_hover_ends| unsafe { vesper_highlight_facts_apply_hovers(view_span_starts, view_span_ends, view_span_classes, view_span_hover_ids, view_hover_starts, view_hover_ends) }))))));
+    raw != 0
+}
+
+/// Calls `facts_apply_linear_bindings` of the Vesper library `highlight` (`vesper_highlight_facts_apply_linear_bindings`).
+pub fn facts_apply_linear_bindings(span_starts: &[u32], span_ends: &[u32], span_classes: &mut [u32], span_hover_ids: &mut [u32], span_live_linear: &mut [u8], range_starts: &[u32], range_ends: &[u32], binding_offsets: &[u32], binding_counts: &[u32], binding_has_discharge: &[u8], binding_discharge_ends: &[u32], binding_hovers: &[u32], hover_len: u32) -> bool {
+    // SAFETY: `vesper_highlight_facts_apply_linear_bindings` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(span_starts, |view_span_starts| vesper_port_abi::with_slice(span_ends, |view_span_ends| vesper_port_abi::with_slice_mut(span_classes, |view_span_classes| vesper_port_abi::with_slice_mut(span_hover_ids, |view_span_hover_ids| vesper_port_abi::with_slice_mut(span_live_linear, |view_span_live_linear| vesper_port_abi::with_slice(range_starts, |view_range_starts| vesper_port_abi::with_slice(range_ends, |view_range_ends| vesper_port_abi::with_slice(binding_offsets, |view_binding_offsets| vesper_port_abi::with_slice(binding_counts, |view_binding_counts| vesper_port_abi::with_slice(binding_has_discharge, |view_binding_has_discharge| vesper_port_abi::with_slice(binding_discharge_ends, |view_binding_discharge_ends| vesper_port_abi::with_slice(binding_hovers, |view_binding_hovers| unsafe { vesper_highlight_facts_apply_linear_bindings(view_span_starts, view_span_ends, view_span_classes, view_span_hover_ids, view_span_live_linear, view_range_starts, view_range_ends, view_binding_offsets, view_binding_counts, view_binding_has_discharge, view_binding_discharge_ends, view_binding_hovers, hover_len as i64) }))))))))))));
+    raw != 0
 }
 
 /// Calls `facts_check_range` of the Vesper library `highlight` (`vesper_highlight_facts_check_range`).

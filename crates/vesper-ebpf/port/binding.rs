@@ -1257,8 +1257,12 @@ unsafe extern "C" {
     fn vesper_ebpf_program_core_value_fits_i32(v: i64) -> i64;
     fn vesper_ebpf_program_has_packet(p: *mut u64) -> i64;
     fn vesper_ebpf_program_is_tracing(p: *mut u64) -> i64;
+    fn vesper_ebpf_program_kernel_has_callbacks(slots: *mut u64) -> i64;
+    fn vesper_ebpf_program_kernel_map_value_len(map_type: i64, value_size: i64, cpus: i64) -> i64;
     fn vesper_ebpf_program_kernel_name_valid(name: *mut u64) -> i64;
+    fn vesper_ebpf_program_kernel_parse_possible_cpus(s: *mut u64, out_count: *mut u64) -> i64;
     fn vesper_ebpf_program_kernel_relocate_maps(slots: *mut u64, reloc_slots: *mut u64, reloc_maps: *mut u64, fds: *mut u64, err_val: *mut u64) -> i64;
+    fn vesper_ebpf_program_kernel_sanitize_prog_name(name: *mut u64) -> i64;
     fn vesper_ebpf_program_map_from_kernel_type(result: *mut u64, t: i64) -> i64;
     fn vesper_ebpf_program_map_is_array(k: *mut u64) -> i64;
     fn vesper_ebpf_program_map_kernel_type(k: *mut u64) -> i64;
@@ -2348,12 +2352,42 @@ pub fn program_is_tracing(p: crate::port::vesper__ebpf__program__ProgramType) ->
     raw != 0
 }
 
+/// Calls `program_kernel_has_callbacks` of the Vesper library `ebpf` (`vesper_ebpf_program_kernel_has_callbacks`).
+pub fn program_kernel_has_callbacks(slots: &[crate::port::vesper__ebpf__insn__RawInsn]) -> bool {
+    // SAFETY: `vesper_ebpf_program_kernel_has_callbacks` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(slots, |view_slots| unsafe { vesper_ebpf_program_kernel_has_callbacks(view_slots) });
+    raw != 0
+}
+
+/// Calls `program_kernel_map_value_len` of the Vesper library `ebpf` (`vesper_ebpf_program_kernel_map_value_len`).
+pub fn program_kernel_map_value_len(map_type: u32, value_size: u32, cpus: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_program_kernel_map_value_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_program_kernel_map_value_len(map_type as i64, value_size as i64, cpus as i64) };
+    raw as u64
+}
+
 /// Calls `program_kernel_name_valid` of the Vesper library `ebpf` (`vesper_ebpf_program_kernel_name_valid`).
 pub fn program_kernel_name_valid(name: &str) -> bool {
     // SAFETY: `vesper_ebpf_program_kernel_name_valid` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(name, |view_name| unsafe { vesper_ebpf_program_kernel_name_valid(view_name) });
+    raw != 0
+}
+
+/// Calls `program_kernel_parse_possible_cpus` of the Vesper library `ebpf` (`vesper_ebpf_program_kernel_parse_possible_cpus`).
+pub fn program_kernel_parse_possible_cpus(s: &str, out_count: &mut u64) -> bool {
+    let mut arg_out_count = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*out_count, &mut arg_out_count);
+    // SAFETY: `vesper_ebpf_program_kernel_parse_possible_cpus` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(s, |view_s| unsafe { vesper_ebpf_program_kernel_parse_possible_cpus(view_s, arg_out_count.as_mut_ptr()) });
+    *out_count = <u64 as Abi>::get(&arg_out_count);
     raw != 0
 }
 
@@ -2367,6 +2401,15 @@ pub fn program_kernel_relocate_maps(slots: &mut [crate::port::vesper__ebpf__insn
     let raw = vesper_port_abi::with_slice_mut(slots, |view_slots| vesper_port_abi::with_slice(reloc_slots, |view_reloc_slots| vesper_port_abi::with_slice(reloc_maps, |view_reloc_maps| vesper_port_abi::with_slice(fds, |view_fds| unsafe { vesper_ebpf_program_kernel_relocate_maps(view_slots, view_reloc_slots, view_reloc_maps, view_fds, arg_err_val.as_mut_ptr()) }))));
     *err_val = <u64 as Abi>::get(&arg_err_val);
     raw as u64
+}
+
+/// Calls `program_kernel_sanitize_prog_name` of the Vesper library `ebpf` (`vesper_ebpf_program_kernel_sanitize_prog_name`).
+pub fn program_kernel_sanitize_prog_name(name: &str) -> Vec<u8> {
+    // SAFETY: `vesper_ebpf_program_kernel_sanitize_prog_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(name, |view_name| unsafe { vesper_ebpf_program_kernel_sanitize_prog_name(view_name) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `program_map_from_kernel_type` of the Vesper library `ebpf` (`vesper_ebpf_program_map_from_kernel_type`).

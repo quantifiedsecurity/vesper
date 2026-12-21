@@ -3,7 +3,9 @@
 //! [`SemanticFacts`] is a small transport DTO. The `vesper` CLI fills it from
 //! the checker's existing outputs (`src/highlight_commands.rs`); this crate
 //! never depends on the root package and never runs the checker itself.
-use crate::{ChromaError, HighlightSpan, VesperTokenClass as C, flags, highlight_tier0};
+#[cfg(any(not(vesper_port), test))]
+use crate::flags;
+use crate::{ChromaError, HighlightSpan, VesperTokenClass as C, highlight_tier0};
 use smol_str::SmolStr;
 use std::ops::Range;
 
@@ -146,6 +148,7 @@ fn check_range(src: &str, r: &Range<usize>) -> Result<(), ChromaError> {
 }
 
 /// Index of the span that exactly covers `r`, if one does.
+#[cfg(any(not(vesper_port), test))]
 fn exact(spans: &[HighlightSpan], r: &Range<usize>) -> Option<usize> {
     #[cfg(vesper_port)]
     {
@@ -168,6 +171,7 @@ fn exact(spans: &[HighlightSpan], r: &Range<usize>) -> Option<usize> {
 }
 
 /// Indices of the spans lying inside `r`.
+#[cfg(any(not(vesper_port), test))]
 fn inside(spans: &[HighlightSpan], r: &Range<usize>) -> Range<usize> {
     #[cfg(vesper_port)]
     {
@@ -210,12 +214,165 @@ pub fn highlight_tier1(src: &str, facts: &SemanticFacts) -> Result<Highlight, Ch
             len: facts.hovers.len(),
         });
     }
+    decorate_tier1(src, &mut spans, facts);
+    crate::verify_lossless_spans(src.len(), &spans)?;
+    Ok(Highlight {
+        spans,
+        hovers: facts.hovers.clone(),
+        tier: Tier::Semantic1,
+        fallback: None,
+    })
+}
+
+#[cfg(vesper_port)]
+fn decorate_tier1(src: &str, spans: &mut [HighlightSpan], facts: &SemanticFacts) {
+    const NO_HOVER: u32 = u32::MAX;
+
+    let mut span_starts = Vec::with_capacity(spans.len());
+    let mut span_ends = Vec::with_capacity(spans.len());
+    let mut span_classes = Vec::with_capacity(spans.len());
+    let mut span_flags = Vec::with_capacity(spans.len());
+    let mut span_hover_ids = Vec::with_capacity(spans.len());
+    let mut span_live_linear = Vec::with_capacity(spans.len());
+    for s in spans.iter() {
+        span_starts.push(s.start as u32);
+        span_ends.push(s.end as u32);
+        span_classes.push(s.class as u32);
+        span_flags.push(u32::from(s.flags));
+        span_hover_ids.push(s.hover_sym_id.unwrap_or(NO_HOVER));
+        span_live_linear.push(u8::from(s.is_live_linear));
+    }
+
+    // Hovers first, so the more specific facts below override their ids.
+    let mut hover_starts = Vec::with_capacity(facts.hovers.len());
+    let mut hover_ends = Vec::with_capacity(facts.hovers.len());
+    for h in &facts.hovers {
+        hover_starts.push(h.span.start as u32);
+        hover_ends.push(h.span.end as u32);
+    }
+    let ok_hovers = crate::port::facts_apply_hovers(
+        &span_starts,
+        &span_ends,
+        &span_classes,
+        &mut span_hover_ids,
+        &hover_starts,
+        &hover_ends,
+    );
+    debug_assert!(ok_hovers);
+
+    let mut effect_name_bytes = Vec::new();
+    let mut effect_name_starts = Vec::with_capacity(facts.effects.len());
+    let mut effect_name_ends = Vec::with_capacity(facts.effects.len());
+    let mut effect_linear = Vec::with_capacity(facts.effects.len());
+    for e in &facts.effects {
+        let start = effect_name_bytes.len() as u32;
+        effect_name_bytes.extend_from_slice(e.name.as_bytes());
+        let end = effect_name_bytes.len() as u32;
+        effect_name_starts.push(start);
+        effect_name_ends.push(end);
+        effect_linear.push(u8::from(e.linear));
+    }
+    let ok_effects = crate::port::facts_apply_effects(
+        src.as_bytes(),
+        &span_starts,
+        &span_ends,
+        &mut span_classes,
+        &effect_name_bytes,
+        &effect_name_starts,
+        &effect_name_ends,
+        &effect_linear,
+    );
+    debug_assert!(ok_effects);
+
+    let mut leaf_starts = Vec::with_capacity(facts.field_leaves.len());
+    let mut leaf_ends = Vec::with_capacity(facts.field_leaves.len());
+    let mut leaf_mutated = Vec::with_capacity(facts.field_leaves.len());
+    for leaf in &facts.field_leaves {
+        leaf_starts.push(leaf.span.start as u32);
+        leaf_ends.push(leaf.span.end as u32);
+        leaf_mutated.push(u8::from(leaf.mutated));
+    }
+    let ok_leaves = crate::port::facts_apply_field_leaves(
+        &span_starts,
+        &span_ends,
+        &mut span_classes,
+        &mut span_flags,
+        &leaf_starts,
+        &leaf_ends,
+        &leaf_mutated,
+    );
+    debug_assert!(ok_leaves);
+
+    let mut range_starts = Vec::new();
+    let mut range_ends = Vec::new();
+    let mut binding_offsets = Vec::with_capacity(facts.linear_bindings.len());
+    let mut binding_counts = Vec::with_capacity(facts.linear_bindings.len());
+    let mut binding_has_discharge = Vec::with_capacity(facts.linear_bindings.len());
+    let mut binding_discharge_ends = Vec::with_capacity(facts.linear_bindings.len());
+    let mut binding_hovers = Vec::with_capacity(facts.linear_bindings.len());
+    for b in &facts.linear_bindings {
+        binding_offsets.push(range_starts.len() as u32);
+        range_starts.push(b.mint.start as u32);
+        range_ends.push(b.mint.end as u32);
+        for o in &b.occurrences {
+            range_starts.push(o.start as u32);
+            range_ends.push(o.end as u32);
+        }
+        binding_counts.push((1 + b.occurrences.len()) as u32);
+        match &b.discharge {
+            Some(d) => {
+                binding_has_discharge.push(1);
+                binding_discharge_ends.push(d.end as u32);
+            }
+            None => {
+                binding_has_discharge.push(0);
+                binding_discharge_ends.push(0);
+            }
+        }
+        binding_hovers.push(b.hover.unwrap_or(NO_HOVER));
+    }
+    let ok_bindings = crate::port::facts_apply_linear_bindings(
+        &span_starts,
+        &span_ends,
+        &mut span_classes,
+        &mut span_hover_ids,
+        &mut span_live_linear,
+        &range_starts,
+        &range_ends,
+        &binding_offsets,
+        &binding_counts,
+        &binding_has_discharge,
+        &binding_discharge_ends,
+        &binding_hovers,
+        facts.hovers.len() as u32,
+    );
+    debug_assert!(ok_bindings);
+
+    for (i, s) in spans.iter_mut().enumerate() {
+        s.class = C::ALL[span_classes[i] as usize];
+        s.flags = span_flags[i] as u16;
+        s.hover_sym_id = if span_hover_ids[i] == NO_HOVER {
+            None
+        } else {
+            Some(span_hover_ids[i])
+        };
+        s.is_live_linear = span_live_linear[i] != 0;
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn decorate_tier1(src: &str, spans: &mut [HighlightSpan], facts: &SemanticFacts) {
+    decorate_tier1_reference(src, spans, facts);
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn decorate_tier1_reference(src: &str, spans: &mut [HighlightSpan], facts: &SemanticFacts) {
     let hover_len = facts.hovers.len() as u32;
     let valid_hover = |h: Option<u32>| valid_hover(h, hover_len);
 
     // Hovers first, so the more specific facts below override their ids.
     for (id, h) in facts.hovers.iter().enumerate() {
-        for i in inside(&spans, &h.span) {
+        for i in inside(spans, &h.span) {
             if hover_applicable(spans[i].class) {
                 spans[i].hover_sym_id = Some(id as u32);
             }
@@ -240,7 +397,7 @@ pub fn highlight_tier1(src: &str, facts: &SemanticFacts) -> Result<Highlight, Ch
         }
     }
     for leaf in &facts.field_leaves {
-        if let Some(i) = exact(&spans, &leaf.span) {
+        if let Some(i) = exact(spans, &leaf.span) {
             let s = &mut spans[i];
             if leaf.mutated {
                 s.class = C::FieldLeafMut;
@@ -258,7 +415,7 @@ pub fn highlight_tier1(src: &str, facts: &SemanticFacts) -> Result<Highlight, Ch
             b.mint.end,
         );
         for r in std::iter::once(&b.mint).chain(&b.occurrences) {
-            if let Some(i) = exact(&spans, r) {
+            if let Some(i) = exact(spans, r) {
                 let s = &mut spans[i];
                 s.class = C::LinearBinding;
                 s.is_live_linear = is_live_linear(r.end, live_end);
@@ -268,15 +425,9 @@ pub fn highlight_tier1(src: &str, facts: &SemanticFacts) -> Result<Highlight, Ch
             }
         }
     }
-    crate::verify_lossless_spans(src.len(), &spans)?;
-    Ok(Highlight {
-        spans,
-        hovers: facts.hovers.clone(),
-        tier: Tier::Semantic1,
-        fallback: None,
-    })
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn valid_hover(h: Option<u32>, hover_len: u32) -> Option<u32> {
     #[cfg(vesper_port)]
     {
@@ -310,6 +461,7 @@ fn hover_table_len_ok_reference(len: usize) -> bool {
     u32::try_from(len).ok().is_some_and(|n| n < u32::MAX)
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn hover_applicable(class: C) -> bool {
     #[cfg(vesper_port)]
     {
@@ -326,6 +478,7 @@ fn hover_applicable_reference(class: C) -> bool {
     class != C::Whitespace && class != C::CommentTrivia
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn linear_live_end(
     discharge_end: Option<usize>,
     max_occ_end: Option<usize>,
@@ -356,6 +509,7 @@ fn linear_live_end_reference(
     discharge_end.or(max_occ_end).unwrap_or(mint_end)
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn is_live_linear(span_end: usize, live_end: usize) -> bool {
     #[cfg(vesper_port)]
     {
@@ -426,5 +580,178 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn assert_decorate_matches_reference(
+        src: &str,
+        base_spans: &[HighlightSpan],
+        facts: &SemanticFacts,
+    ) {
+        let mut got = base_spans.to_vec();
+        let mut expected = base_spans.to_vec();
+        decorate_tier1(src, &mut got, facts);
+        decorate_tier1_reference(src, &mut expected, facts);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn decorate_tier1_empty_facts_matches_reference() {
+        let src = "fn f(in x: u32) -> u32 { x }\n";
+        let spans = highlight_tier0(src).expect("tier0");
+        assert_decorate_matches_reference(src, &spans, &SemanticFacts::default());
+    }
+
+    #[test]
+    fn decorate_tier1_all_passes_match_reference() {
+        // Synthetic contiguous spans covering every pass and edge case:
+        //  0: "IO" (TypeNominal -> EffectLinear -> overridden by duplicate EffectAbortable)
+        //  1: " "  (Whitespace -> skipped by hover)
+        //  2: "Net" (EffectAbortable -> EffectLinear)
+        //  3: "//c" (CommentTrivia -> skipped by hover)
+        //  4: "leaf" (FunctionIdent -> FieldLeafMut + MUTATED_LEAF flag)
+        //  5: "ro" (FunctionIdent -> FieldLeafRead, flags preserved)
+        //  6: "tok" (FunctionIdent -> LinearBinding mint, live)
+        //  7: "tok" (FunctionIdent -> LinearBinding occ, discharged before last occ)
+        //  8: "tok" (FunctionIdent -> LinearBinding occ after discharge, not live)
+        let src = "IO Net//cleafrotoktoktok";
+        let mut leaf_span = HighlightSpan::new(9, 13, C::FunctionIdent);
+        leaf_span.flags = flags::RECOVERED;
+        let spans = vec![
+            HighlightSpan::new(0, 2, C::TypeNominal),
+            HighlightSpan::new(2, 3, C::Whitespace),
+            HighlightSpan::new(3, 6, C::EffectAbortable),
+            HighlightSpan::new(6, 9, C::CommentTrivia),
+            leaf_span,
+            HighlightSpan::new(13, 15, C::FunctionIdent),
+            HighlightSpan::new(15, 18, C::FunctionIdent),
+            HighlightSpan::new(18, 21, C::FunctionIdent),
+            HighlightSpan::new(21, 24, C::FunctionIdent),
+        ];
+        let facts = SemanticFacts {
+            hovers: vec![
+                HoverEntry {
+                    span: 0..24,
+                    text: "broad".into(),
+                },
+                HoverEntry {
+                    span: 3..15,
+                    text: "narrow".into(),
+                },
+                HoverEntry {
+                    span: 1..4, // partial overlap: only no exact span inside
+                    text: "partial".into(),
+                },
+            ],
+            effects: vec![
+                EffectFact {
+                    name: "IO".into(),
+                    linear: true,
+                },
+                EffectFact {
+                    name: "IO".into(),
+                    linear: false, // duplicate: last entry wins
+                },
+                EffectFact {
+                    name: "Net".into(),
+                    linear: true,
+                },
+            ],
+            field_leaves: vec![
+                FieldLeafFact {
+                    span: 9..13,
+                    mutated: true,
+                },
+                FieldLeafFact {
+                    span: 13..15,
+                    mutated: false,
+                },
+                FieldLeafFact {
+                    span: 0..1, // unmatched range: ignored
+                    mutated: true,
+                },
+            ],
+            linear_bindings: vec![LinearBindingFact {
+                name: "tok".into(),
+                mint: 15..18,
+                occurrences: vec![21..24, 18..21], // out of order
+                discharge: Some(18..21),
+                hover: Some(1),
+            }],
+        };
+        assert_decorate_matches_reference(src, &spans, &facts);
+
+        // Also test mint-only, no-discharge (max_occ wins), and out-of-range hover.
+        let facts2 = SemanticFacts {
+            hovers: vec![HoverEntry {
+                span: 15..18,
+                text: "h0".into(),
+            }],
+            effects: vec![],
+            field_leaves: vec![],
+            linear_bindings: vec![
+                LinearBindingFact {
+                    name: "tok".into(),
+                    mint: 15..18,
+                    occurrences: vec![],
+                    discharge: None,
+                    hover: Some(99), // out of range: ignored
+                },
+                LinearBindingFact {
+                    name: "tok".into(),
+                    mint: 18..21,
+                    occurrences: vec![Range { start: 21, end: 24 }],
+                    discharge: None,
+                    hover: None,
+                },
+            ],
+        };
+        assert_decorate_matches_reference(src, &spans, &facts2);
+    }
+
+    #[test]
+    fn highlight_tier1_matches_reference_on_vesper_snippet() {
+        let src =
+            "fn demo(sink tok: Handle, inout leaf: u32) eff [IO] {\n    leaf = 1;\n    tok\n}\n";
+        let tok_mint = src.find("tok").expect("mint");
+        let tok_use = src.rfind("tok").expect("use");
+        let leaf_def = src.find("leaf").expect("leaf def");
+        let leaf_mut = src.rfind("leaf").expect("leaf mut");
+        let io_pos = src.find("IO").expect("IO");
+        let facts = SemanticFacts {
+            linear_bindings: vec![LinearBindingFact {
+                name: "tok".into(),
+                mint: tok_mint..(tok_mint + 3),
+                occurrences: vec![Range {
+                    start: tok_use,
+                    end: tok_use + 3,
+                }],
+                discharge: Some(tok_use..(tok_use + 3)),
+                hover: Some(0),
+            }],
+            field_leaves: vec![
+                FieldLeafFact {
+                    span: leaf_def..(leaf_def + 4),
+                    mutated: false,
+                },
+                FieldLeafFact {
+                    span: leaf_mut..(leaf_mut + 4),
+                    mutated: true,
+                },
+            ],
+            effects: vec![EffectFact {
+                name: "IO".into(),
+                linear: true,
+            }],
+            hovers: vec![HoverEntry {
+                span: io_pos..(io_pos + 2),
+                text: "linear effect IO".into(),
+            }],
+        };
+        let got = highlight_tier1(src, &facts).expect("tier1");
+        let mut expected_spans = highlight_tier0(src).expect("tier0");
+        decorate_tier1_reference(src, &mut expected_spans, &facts);
+        assert_eq!(got.spans, expected_spans);
+        assert_eq!(got.tier, Tier::Semantic1);
+        assert!(got.fallback.is_none());
     }
 }

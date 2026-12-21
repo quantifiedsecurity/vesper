@@ -4216,3 +4216,289 @@ pub fn color_apca_lc(text: u32, background: u32) -> u64 {
     };
     to_bits_f64(lc * COLOR_APCA_OUT_SCALE)
 }
+
+// ---------------------------------------------------------------------------
+// css.rs: `class_name` — reuse `html_class_name` for canonical CSS classes.
+
+const CSS_CLASS_NAME_NONE: u8 = 0;
+
+pub fn css_class_name_id(class_id: u16) -> u8 {
+    if class_id < TC_WHITESPACE {
+        wrapping_u8(widen_u64(class_id) +% 1)
+    } else {
+        CSS_CLASS_NAME_NONE
+    }
+}
+
+pub fn css_class_name(class_id: u16, inout dst: Slice[u8]) -> u64 {
+    let name = html_class_name(class_id);
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || dst.len() < bytes.len() {
+        return 0;
+    }
+    css_write_bytes(in bytes, inout dst, 0)
+}
+
+// ---------------------------------------------------------------------------
+// facts.rs: Tier 1 batch decoration passes.
+
+const FACTS_MUTATED_LEAF_FLAG: u32 = 2;
+
+fn facts_bytes_eq(
+    in a: Slice[u8],
+    a_start: u64,
+    a_end: u64,
+    in b: Slice[u8],
+    b_start: u64,
+    b_end: u64,
+) -> bool {
+    if a_end < a_start || b_end < b_start || a_end > a.len() || b_end > b.len() {
+        return false;
+    }
+    let len_a = a_end -% a_start;
+    let len_b = b_end -% b_start;
+    if len_a != len_b {
+        return false;
+    }
+    let mut k: u64 = 0;
+    loop {
+        if k >= len_a {
+            break;
+        }
+        if wire_g8(in a, a_start +% k) != wire_g8(in b, b_start +% k) {
+            return false;
+        }
+        k = k +% 1;
+    }
+    true
+}
+
+pub fn facts_apply_hovers(
+    in span_starts: Slice[u32],
+    in span_ends: Slice[u32],
+    in span_classes: Slice[u32],
+    inout span_hover_ids: Slice[u32],
+    in hover_starts: Slice[u32],
+    in hover_ends: Slice[u32],
+) -> bool {
+    let n = span_starts.len();
+    let h_len = hover_starts.len();
+    if span_ends.len() != n
+        || span_classes.len() != n
+        || span_hover_ids.len() != n
+        || hover_ends.len() != h_len
+    {
+        return false;
+    }
+    let mut id: u64 = 0;
+    loop {
+        if id >= h_len {
+            break;
+        }
+        let r_start = facts_g32(in hover_starts, id);
+        let r_end = facts_g32(in hover_ends, id);
+        let a = lower_bound_lt(in span_starts, r_start);
+        let b = lower_bound_le(in span_ends, r_end);
+        let end_idx = if b > a { b } else { a };
+        let id_u32 = wrapping_u32(id);
+        let mut i = a;
+        loop {
+            if i >= end_idx {
+                break;
+            }
+            let cls = wrapping_u16(widen_u64(facts_g32(in span_classes, i)));
+            if facts_hover_applicable(cls) {
+                span_hover_ids.try_set(i, id_u32);
+            }
+            i = i +% 1;
+        }
+        id = id +% 1;
+    }
+    true
+}
+
+pub fn facts_apply_effects(
+    in src: Slice[u8],
+    in span_starts: Slice[u32],
+    in span_ends: Slice[u32],
+    inout span_classes: Slice[u32],
+    in effect_name_bytes: Slice[u8],
+    in effect_name_starts: Slice[u32],
+    in effect_name_ends: Slice[u32],
+    in effect_linear: Slice[u8],
+) -> bool {
+    let n = span_starts.len();
+    let e_len = effect_name_starts.len();
+    if span_ends.len() != n
+        || span_classes.len() != n
+        || effect_name_ends.len() != e_len
+        || effect_linear.len() != e_len
+    {
+        return false;
+    }
+    if e_len == 0 {
+        return true;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let cls = wrapping_u16(widen_u64(facts_g32(in span_classes, i)));
+        if cls == TC_TYPE_NOMINAL || cls == TC_EFFECT_LINEAR || cls == TC_EFFECT_ABORTABLE {
+            let s_start = widen_u64(facts_g32(in span_starts, i));
+            let s_end = widen_u64(facts_g32(in span_ends, i));
+            let mut rem = e_len;
+            loop {
+                if rem == 0 {
+                    break;
+                }
+                let e_idx = rem -% 1;
+                let n_start = widen_u64(facts_g32(in effect_name_starts, e_idx));
+                let n_end = widen_u64(facts_g32(in effect_name_ends, e_idx));
+                if facts_bytes_eq(in src, s_start, s_end, in effect_name_bytes, n_start, n_end) {
+                    let next_cls = if wire_g8(in effect_linear, e_idx) != 0 {
+                        widen_u32(TC_EFFECT_LINEAR)
+                    } else {
+                        widen_u32(TC_EFFECT_ABORTABLE)
+                    };
+                    span_classes.try_set(i, next_cls);
+                    break;
+                }
+                rem = e_idx;
+            }
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+pub fn facts_apply_field_leaves(
+    in span_starts: Slice[u32],
+    in span_ends: Slice[u32],
+    inout span_classes: Slice[u32],
+    inout span_flags: Slice[u32],
+    in leaf_starts: Slice[u32],
+    in leaf_ends: Slice[u32],
+    in leaf_mutated: Slice[u8],
+) -> bool {
+    let n = span_starts.len();
+    let l_len = leaf_starts.len();
+    if span_ends.len() != n
+        || span_classes.len() != n
+        || span_flags.len() != n
+        || leaf_ends.len() != l_len
+        || leaf_mutated.len() != l_len
+    {
+        return false;
+    }
+    let mut l: u64 = 0;
+    loop {
+        if l >= l_len {
+            break;
+        }
+        let r_start = facts_g32(in leaf_starts, l);
+        let r_end = facts_g32(in leaf_ends, l);
+        let idx = facts_exact_span(in span_starts, in span_ends, r_start, r_end);
+        if idx != FACTS_NONE {
+            if wire_g8(in leaf_mutated, l) != 0 {
+                span_classes.try_set(idx, widen_u32(TC_FIELD_LEAF_MUT));
+                let cur_flags = facts_g32(in span_flags, idx);
+                span_flags.try_set(idx, cur_flags | FACTS_MUTATED_LEAF_FLAG);
+            } else {
+                span_classes.try_set(idx, widen_u32(TC_FIELD_LEAF_READ));
+            }
+        }
+        l = l +% 1;
+    }
+    true
+}
+
+pub fn facts_apply_linear_bindings(
+    in span_starts: Slice[u32],
+    in span_ends: Slice[u32],
+    inout span_classes: Slice[u32],
+    inout span_hover_ids: Slice[u32],
+    inout span_live_linear: Slice[u8],
+    in range_starts: Slice[u32],
+    in range_ends: Slice[u32],
+    in binding_offsets: Slice[u32],
+    in binding_counts: Slice[u32],
+    in binding_has_discharge: Slice[u8],
+    in binding_discharge_ends: Slice[u32],
+    in binding_hovers: Slice[u32],
+    hover_len: u32,
+) -> bool {
+    let n = span_starts.len();
+    let r_len = range_starts.len();
+    let b_len = binding_offsets.len();
+    if span_ends.len() != n
+        || span_classes.len() != n
+        || span_hover_ids.len() != n
+        || span_live_linear.len() != n
+        || range_ends.len() != r_len
+        || binding_counts.len() != b_len
+        || binding_has_discharge.len() != b_len
+        || binding_discharge_ends.len() != b_len
+        || binding_hovers.len() != b_len
+    {
+        return false;
+    }
+    let mut b: u64 = 0;
+    loop {
+        if b >= b_len {
+            break;
+        }
+        let off = widen_u64(facts_g32(in binding_offsets, b));
+        let cnt = widen_u64(facts_g32(in binding_counts, b));
+        if cnt == 0 || off > r_len || cnt > r_len -% off {
+            return false;
+        }
+        let mint_end = facts_g32(in range_ends, off);
+        let has_max_occ = cnt > 1;
+        let mut max_occ_end: u32 = 0;
+        if has_max_occ {
+            max_occ_end = facts_g32(in range_ends, off +% 1);
+            let mut m: u64 = 2;
+            loop {
+                if m >= cnt {
+                    break;
+                }
+                let occ_end = facts_g32(in range_ends, off +% m);
+                if occ_end > max_occ_end {
+                    max_occ_end = occ_end;
+                }
+                m = m +% 1;
+            }
+        }
+        let live_end = facts_live_end(
+            wire_g8(in binding_has_discharge, b) != 0,
+            widen_u64(facts_g32(in binding_discharge_ends, b)),
+            has_max_occ,
+            widen_u64(max_occ_end),
+            widen_u64(mint_end),
+        );
+        let raw_hover = facts_g32(in binding_hovers, b);
+        let hover_val = facts_valid_hover(raw_hover != WIRE_NO_HOVER, raw_hover, hover_len);
+        let mut k: u64 = 0;
+        loop {
+            if k >= cnt {
+                break;
+            }
+            let r_start = facts_g32(in range_starts, off +% k);
+            let r_end = facts_g32(in range_ends, off +% k);
+            let idx = facts_exact_span(in span_starts, in span_ends, r_start, r_end);
+            if idx != FACTS_NONE {
+                span_classes.try_set(idx, widen_u32(TC_LINEAR_BINDING));
+                let is_live = facts_is_live_linear(widen_u64(r_end), live_end);
+                span_live_linear.try_set(idx, if is_live { 1 } else { 0 });
+                if hover_val != FACTS_NONE {
+                    span_hover_ids.try_set(idx, wrapping_u32(hover_val));
+                }
+            }
+            k = k +% 1;
+        }
+        b = b +% 1;
+    }
+    true
+}

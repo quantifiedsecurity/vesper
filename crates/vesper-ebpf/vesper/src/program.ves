@@ -282,17 +282,81 @@ const BYTE_LOWER_Z: u8 = 122;
 const BYTE_DOT: u8 = 46;
 
 const PSEUDO_MAP_FD: u8 = 1;
+const PSEUDO_FUNC: u8 = 4;
+const BPF_LD_IMM64: u8 = 24;
 const RELOC_OK: u64 = 0;
 const RELOC_ERR_MISSING_MAP: u64 = 1;
 const RELOC_ERR_MISSING_SLOT: u64 = 2;
 const RELOC_ERR_NOT_MAP_LOAD: u64 = 3;
 
-fn is_kernel_name_byte(b: u8) -> bool {
+const BYTE_TAB: u8 = 9;
+const BYTE_NEWLINE: u8 = 10;
+const BYTE_VTAB: u8 = 11;
+const BYTE_FF: u8 = 12;
+const BYTE_CR: u8 = 13;
+const BYTE_SPACE: u8 = 32;
+const BYTE_PLUS: u8 = 43;
+const BYTE_COMMA: u8 = 44;
+const BYTE_DASH: u8 = 45;
+const DECIMAL_BASE: u64 = 10;
+const U64_MAX_VAL: u64 = 18446744073709551615;
+
+const BPF_MAP_TYPE_LRU_PERCPU_HASH: u32 = 10;
+const BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE: u32 = 21;
+const PERCPU_VALUE_ALIGN: u64 = 8;
+
+fn is_prog_name_byte(b: u8) -> bool {
     (b >= BYTE_ZERO && b <= BYTE_NINE)
         || (b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z)
         || (b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z)
         || b == BYTE_UNDERSCORE
-        || b == BYTE_DOT
+}
+
+fn is_kernel_name_byte(b: u8) -> bool {
+    is_prog_name_byte(b) || b == BYTE_DOT
+}
+
+fn is_ascii_whitespace(b: u8) -> bool {
+    b == BYTE_SPACE
+        || b == BYTE_TAB
+        || b == BYTE_NEWLINE
+        || b == BYTE_CR
+        || b == BYTE_VTAB
+        || b == BYTE_FF
+}
+
+fn parse_u64_span(in s: Str, start: u64, end: u64, inout out_val: u64) -> bool {
+    let mut pos = start;
+    if pos < end {
+        let first = match s.try_byte_at(pos) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if first == BYTE_PLUS {
+            pos = pos +% 1;
+        }
+    }
+    if pos >= end {
+        return false;
+    }
+    let mut acc: u64 = 0;
+    while pos < end {
+        let b = match s.try_byte_at(pos) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if b < BYTE_ZERO || b > BYTE_NINE {
+            return false;
+        }
+        let digit = widen_u64(b -% BYTE_ZERO);
+        if acc > (U64_MAX_VAL -% digit) / DECIMAL_BASE {
+            return false;
+        }
+        acc = acc *% DECIMAL_BASE +% digit;
+        pos = pos +% 1;
+    }
+    out_val = acc;
+    true
 }
 
 /// Validates a BPF object name: at most 15 ASCII bytes in `[A-Za-z0-9_.]`.
@@ -356,4 +420,150 @@ pub fn kernel_relocate_maps(
         );
     }
     RELOC_OK
+}
+
+/// Parses a Linux `/sys/devices/system/cpu/possible` range list into the
+/// maximum CPU index plus one. Returns `false` on malformed input or overflow.
+pub fn kernel_parse_possible_cpus(in s: Str, inout out_count: u64) -> bool {
+    let mut start: u64 = 0;
+    let mut end: u64 = s.len();
+    while start < end {
+        let b = match s.try_byte_at(start) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !is_ascii_whitespace(b) {
+            break;
+        }
+        start = start +% 1;
+    }
+    while end > start {
+        let b = match s.try_byte_at(end -% 1) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !is_ascii_whitespace(b) {
+            break;
+        }
+        end = end -% 1;
+    }
+
+    let mut max_count: u64 = 0;
+    let mut part_start = start;
+    loop {
+        let mut comma = part_start;
+        let mut found_comma = false;
+        while comma < end {
+            let b = match s.try_byte_at(comma) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if b == BYTE_COMMA {
+                found_comma = true;
+                break;
+            }
+            comma = comma +% 1;
+        }
+
+        let part_end = comma;
+        let mut dash = part_start;
+        let mut found_dash = false;
+        while dash < part_end {
+            let b = match s.try_byte_at(dash) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if b == BYTE_DASH {
+                found_dash = true;
+                break;
+            }
+            dash = dash +% 1;
+        }
+
+        let mut lo: u64 = 0;
+        let mut hi: u64 = 0;
+        if found_dash {
+            if !parse_u64_span(in s, part_start, dash, inout lo) {
+                return false;
+            }
+            if !parse_u64_span(in s, dash +% 1, part_end, inout hi) {
+                return false;
+            }
+        } else {
+            if !parse_u64_span(in s, part_start, part_end, inout lo) {
+                return false;
+            }
+            hi = lo;
+        }
+
+        if hi < lo || hi == U64_MAX_VAL {
+            return false;
+        }
+        let count = hi +% 1;
+        if count > max_count {
+            max_count = count;
+        }
+
+        if !found_comma {
+            break;
+        }
+        part_start = comma +% 1;
+    }
+
+    out_count = max_count;
+    true
+}
+
+fn is_percpu_map_type(map_type: u32) -> bool {
+    map_type == MapType::PercpuHash
+        || map_type == MapType::PercpuArray
+        || map_type == BPF_MAP_TYPE_LRU_PERCPU_HASH
+        || map_type == BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE
+}
+
+/// Computes the lookup buffer length for a BPF map value, rounding per-CPU map
+/// values up to an 8-byte stride multiplied by `cpus`.
+pub fn kernel_map_value_len(map_type: u32, value_size: u32, cpus: u64) -> u64 {
+    if is_percpu_map_type(map_type) {
+        let size = widen_u64(value_size);
+        let stride = ((size +% (PERCPU_VALUE_ALIGN -% 1)) / PERCPU_VALUE_ALIGN)
+            *% PERCPU_VALUE_ALIGN;
+        stride *% cpus
+    } else {
+        widen_u64(value_size)
+    }
+}
+
+/// Filters `name` to `[A-Za-z0-9_]` and truncates to at most 15 bytes.
+pub fn kernel_sanitize_prog_name(in name: Str) -> ChunkSeq[u8] {
+    let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut kept: u64 = 0;
+    for i in 0..name.len() {
+        if kept >= KERNEL_OBJ_NAME_MAX {
+            break;
+        }
+        let b = match name.try_byte_at(i) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if is_prog_name_byte(b) {
+            result.push(b);
+            kept = kept +% 1;
+        }
+    }
+    result
+}
+
+/// Reports whether any instruction slot is an `LD_IMM64 BPF_PSEUDO_FUNC` load.
+pub fn kernel_has_callbacks(in slots: Slice[RawInsn]) -> bool {
+    for i in 0..slots.len() {
+        let slot = match slots.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        if slot.code == BPF_LD_IMM64 && slot.src == PSEUDO_FUNC {
+            return true;
+        }
+    }
+    false
 }

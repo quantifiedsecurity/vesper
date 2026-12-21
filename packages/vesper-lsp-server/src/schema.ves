@@ -1,6 +1,6 @@
 // The host binds virtual documents to the exact Loom plan and input
 // snapshots used to build them. Guest paths are never host URIs.
-use @vesper-codegen/outputs::{SchemaMount, definition_position, preview_at};
+use @vesper-codegen/outputs::{SchemaMount, definition_position, maps_input, preview_at};
 use @vesper/lsp-features::default_index_limits;
 use @vesper/lsp-features::json::{put, put_range, put_string};
 use @vesper/lsp-features::nav::MAX_URI_BYTES;
@@ -16,12 +16,64 @@ pub struct SchemaView {
 }
 
 pub struct SchemaViews {
-    pub mounts: ChunkSeq[SchemaMount],
-    pub views: ChunkSeq[SchemaView],
+    mounts: ChunkSeq[SchemaMount],
+    views: ChunkSeq[SchemaView],
 }
 
 pub fn no_views() -> SchemaViews {
     SchemaViews { mounts: ChunkSeq::new[SchemaMount](), views: ChunkSeq::new[SchemaView]() }
+}
+
+pub fn has_views(in schema: SchemaViews) -> bool {
+    !schema.views.is_empty()
+}
+
+fn available(in views: Slice[SchemaView], in view: SchemaView) -> bool {
+    for prior in views {
+        if prior.uri.as_bytes().eq(in view.uri.as_bytes())
+            || prior.module.as_bytes().eq(in view.module.as_bytes())
+            || prior.uri.as_bytes().eq(in view.input_uri.as_bytes())
+            || prior.input_uri.as_bytes().eq(in view.uri.as_bytes())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_binding(in mount: SchemaMount, in view: SchemaView) -> bool {
+    if view.uri.is_empty()
+        || view.uri.len() > MAX_URI_BYTES
+        || view.module.is_empty()
+        || !mount.module.as_bytes().eq(in view.module.as_bytes())
+        || view.uri.as_bytes().eq(in view.input_uri.as_bytes())
+    {
+        return false;
+    }
+    if let Option::Some(_) = mount.source_map {
+        if view.input_uri.is_empty()
+            || view.input_uri.len() > MAX_URI_BYTES
+            || !maps_input(in mount, in view.input_path.as_bytes())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Consume one Loom mount and the host snapshot captured for its input.
+// Refuse ambiguous preview names before adding either half of a binding.
+pub fn register_view(
+    inout schema: SchemaViews,
+    sink mount: SchemaMount,
+    sink view: SchemaView,
+) -> bool {
+    if !valid_binding(in mount, in view) || !available(in schema.views.as_slice(), in view) {
+        return false;
+    }
+    schema.mounts.push(sink mount);
+    schema.views.push(sink view);
+    true
 }
 
 fn location(
@@ -125,18 +177,24 @@ test {
             Option::Some(value) => value,
             Option::None => return false,
         };
-        schema.mounts.push(sink SchemaMount {
-            module: owned(in "ledger"),
-            source: owned(in preview),
-            source_map: Option::Some(@vesper-codegen/outputs::SchemaProvenance::JsonMap(map)),
-        });
-        schema.views.push(sink SchemaView {
-            uri: owned(in uri),
-            module: owned(in "ledger"),
-            input_path: owned(in "/in/doc"),
-            input_uri: owned(in "file:///work/api.json"),
-            input_text: owned(in "x\r\néy"),
-        });
+        let registered = register_view(
+            inout schema,
+            sink SchemaMount {
+                module: owned(in "ledger"),
+                source: owned(in preview),
+                source_map: Option::Some(@vesper-codegen/outputs::SchemaProvenance::JsonMap(map)),
+            },
+            sink SchemaView {
+                uri: owned(in uri),
+                module: owned(in "ledger"),
+                input_path: owned(in "/in/doc"),
+                input_uri: owned(in "file:///work/api.json"),
+                input_text: owned(in "x\r\néy"),
+            },
+        );
+        if !registered {
+            return false;
+        }
         let mut docs = @vesper/lsp-proof-run::source_documents::documents();
         let mut response = ChunkSeq::new[u8]();
         let cursor = Position { line: 1, character: 2 };
@@ -182,6 +240,63 @@ test {
             return value => value,
             raise(_error, _) => false,
         }
+    }
+
+    fn bind_proto(inout schema: SchemaViews, in uri: Str, in module: Str, in path: Str) -> bool {
+        let encoded = "VSMP\x01\x0b/in/a.proto\x02\x00\x01\x01\x01\x00\x01A\x02\x01\x02\x03\x03\x03A.x";
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in encoded.as_bytes());
+        let map = match @vesper-codegen/outputs::protobuf_map(
+            sink bytes,
+            3,
+            in "/in/a.proto".as_bytes(),
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        register_view(
+            inout schema,
+            sink SchemaMount {
+                module: owned(in module),
+                source: owned(in "A x"),
+                source_map: Option::Some(
+                    @vesper-codegen/outputs::SchemaProvenance::ProtobufMap(map)
+                ),
+            },
+            sink SchemaView {
+                uri: owned(in uri),
+                module: owned(in module),
+                input_path: owned(in path),
+                input_uri: owned(in "file:///work/a.proto"),
+                input_text: owned(in "A\n  x"),
+            },
+        )
+    }
+
+    fn test_proto_registration_and_field_definition() -> bool {
+        let mut schema = no_views();
+        let uri = "vesper:/a.ves";
+        let path = "/in/a.proto";
+        if bind_proto(inout schema, in uri, in "a", in "/in/b.proto")
+            || has_views(in schema)
+            || !bind_proto(inout schema, in uri, in "a", in path)
+            || bind_proto(inout schema, in uri, in "b", in path)
+            || bind_proto(inout schema, in "vesper:/b.ves", in "a", in path)
+        {
+            return false;
+        }
+        let docs = @vesper/lsp-proof-run::source_documents::documents();
+        let mut result = ChunkSeq::new[u8]();
+        let expected = "{\"range\":{\"end\":{\"character\":2,\"line\":1},\"start\":{\"character\":2,\"line\":1}},\"uri\":\"file:///work/a.proto\"}"; // json-literal-allow: exact Protobuf field Location response bytes
+        schema_definition(
+            in schema,
+            in docs,
+            in uri.as_bytes(),
+            in "A x".as_bytes(),
+            Position { line: 0, character: 2 },
+            inout result,
+        )
+            && result.as_slice().eq(in expected.as_bytes())
     }
 
     fn test_unmapped_preview_does_not_fall_back_to_lexical_definition() -> bool {

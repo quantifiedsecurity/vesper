@@ -8,36 +8,13 @@ use @vesper/bench-pmu-port::{
     pmu_begin_status,
     pmu_end_status,
 };
-const NANOS_PER_SECOND: u64 = 1000000000;
 
 fn monotonic_nanos() -> Option[u64] eff [Ffi[KpcSys]] {
-    let mut ts = KpcTime { sec: 0, nsec: 0 };
-    if KpcSys::clock_gettime(KpcSys::DARWIN_CLOCK_MONOTONIC, inout ts) != 0 {
+    let mut nanos: u64 = 0;
+    if KpcSys::vesper_kpc_monotonic_nanos(inout nanos) != 0 {
         return Option::None;
     }
-    Option::Some(ts.sec *% NANOS_PER_SECOND +% ts.nsec)
-}
-
-const FRAMEWORK: Str = "/System/Library/PrivateFrameworks/kperf.framework/kperf";
-const RTLD_LAZY: i32 = 1;
-const ROOT_UID: u32 = 0;
-const CLASS_FIXED: u32 = 1;
-const CURRENT_THREAD: u32 = 0;
-const REQUIRED: u32 = 2;
-const MAX_COUNTERS: u32 = 32;
-const WORD_BYTES: u64 = 8;
-const GET_COUNTER_COUNT: Str = "kpc_get_counter_count";
-const GET_COUNTING: Str = "kpc_get_counting";
-const GET_THREAD_COUNTING: Str = "kpc_get_thread_counting";
-const SET_COUNTING: Str = "kpc_set_counting";
-const SET_THREAD_COUNTING: Str = "kpc_set_thread_counting";
-const GET_THREAD_COUNTERS: Str = "kpc_get_thread_counters";
-
-fn present(handle: u64, in name: Str) -> bool eff [Ffi[KpcSys]] {
-    match KpcSys::dlsym(handle, in name.as_bytes()) {
-        Result::Ok(address) => address != 0,
-        Result::Err(_) => false,
-    }
+    Option::Some(nanos)
 }
 
 // Why `open_detail` did not open: `KPC_OPENED`, or the step that failed
@@ -63,137 +40,9 @@ pub const KPC_UNSUPPORTED: u32 = 8;
 // Whether this build of the library reaches the kperf framework.
 pub fn kpc_supported() -> bool { true }
 
-fn all_present(handle: u64) -> bool eff [Ffi[KpcSys]] {
-    present(handle, in GET_COUNTER_COUNT)
-        && present(handle, in GET_COUNTING)
-        && present(handle, in GET_THREAD_COUNTING)
-        && present(handle, in SET_COUNTING)
-        && present(handle, in SET_THREAD_COUNTING)
-        && present(handle, in GET_THREAD_COUNTERS)
-}
-
-fn configure(handle: u64, origin: u64, inout status: u32) -> Option[Session] eff [Ffi[KpcSys]] {
-    if !all_present(handle) {
-        status = KPC_SYMBOL;
-        return Option::None;
-    }
-    if KpcSys::geteuid() != ROOT_UID {
-        status = KPC_ROOT;
-        return Option::None;
-    }
-    let get_counter_count = match KpcSys::load_get_counter_count(
-        handle,
-        in GET_COUNTER_COUNT.as_bytes(),
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => {
-            status = KPC_SYMBOL;
-            return Option::None;
-        },
-    };
-    let get_counting = match KpcSys::load_get_counting(handle, in GET_COUNTING.as_bytes()) {
-        Result::Ok(f) => f,
-        Result::Err(_) => {
-            status = KPC_SYMBOL;
-            return Option::None;
-        },
-    };
-    let get_thread_counting = match KpcSys::load_get_counting(
-        handle,
-        in GET_THREAD_COUNTING.as_bytes(),
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => {
-            status = KPC_SYMBOL;
-            return Option::None;
-        },
-    };
-    let set_counting = match KpcSys::load_set_counting(handle, in SET_COUNTING.as_bytes()) {
-        Result::Ok(f) => f,
-        Result::Err(_) => {
-            status = KPC_SYMBOL;
-            return Option::None;
-        },
-    };
-    let set_thread_counting = match KpcSys::load_set_counting(
-        handle,
-        in SET_THREAD_COUNTING.as_bytes(),
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => {
-            status = KPC_SYMBOL;
-            return Option::None;
-        },
-    };
-    let get_thread_counters = match KpcSys::load_get_thread_counters(
-        handle,
-        in GET_THREAD_COUNTERS.as_bytes(),
-    ) {
-        Result::Ok(f) => f,
-        Result::Err(_) => {
-            status = KPC_SYMBOL;
-            return Option::None;
-        },
-    };
-    let fixed = KpcSys::Count(get_counter_count, CLASS_FIXED);
-    if fixed < REQUIRED || fixed > MAX_COUNTERS {
-        status = KPC_COUNT;
-        return Option::None;
-    }
-    let buffer = KpcSys::malloc(widen_u64(MAX_COUNTERS) *% WORD_BYTES);
-    if buffer == 0 {
-        status = KPC_READ;
-        return Option::None;
-    }
-    let old = KpcSys::Classes(get_counting);
-    let old_thread = KpcSys::Classes(get_thread_counting);
-    // Add the fixed class to whatever was already counting; a failure
-    // restores exactly the classes that were counting before.
-    if KpcSys::SetClasses(set_counting, old | CLASS_FIXED) != 0 {
-        status = KPC_SET_COUNTING;
-        let _ = KpcSys::SetClasses(set_thread_counting, old_thread);
-        let _ = KpcSys::SetClasses(set_counting, old);
-        KpcSys::free(buffer);
-        return Option::None;
-    }
-    if KpcSys::SetClasses(set_thread_counting, old_thread | CLASS_FIXED) != 0 {
-        status = KPC_SET_THREAD_COUNTING;
-        let _ = KpcSys::SetClasses(set_thread_counting, old_thread);
-        let _ = KpcSys::SetClasses(set_counting, old);
-        KpcSys::free(buffer);
-        return Option::None;
-    }
-    if KpcSys::Counters(get_thread_counters, CURRENT_THREAD, fixed, buffer) != 0 {
-        status = KPC_READ;
-        let _ = KpcSys::SetClasses(set_thread_counting, old_thread);
-        let _ = KpcSys::SetClasses(set_counting, old);
-        KpcSys::free(buffer);
-        return Option::None;
-    }
-    let state = WindowState { origin, owner: KpcSys::pthread_self(), generation: 0, active: false };
-    Option::Some(Session {
-        handle,
-        buffer,
-        fixed,
-        old,
-        old_thread,
-        set_counting: Option::Some(set_counting),
-        set_thread_counting: Option::Some(set_thread_counting),
-        get_thread_counters: Option::Some(get_thread_counters),
-        state
-    })
-}
-
 pub linear struct Session {
+    // Opaque handle returned by `vesper_kpc_open`; 0 in `kpc_none`.
     handle: u64,
-    buffer: u64,
-    fixed: u32,
-    old: u32,
-    old_thread: u32,
-    // The kperf entry points; `None` in the placeholder `kpc_none` makes.
-    set_counting: Option[SetClasses],
-    set_thread_counting: Option[SetClasses],
-    get_thread_counters: Option[Counters],
     state: WindowState,
 }
 
@@ -202,24 +51,17 @@ pub linear struct Session {
 // `status` says why it did not open.
 pub fn open_detail(origin: u64, inout status: u32) -> Option[Session] eff [Ffi[KpcSys]] {
     status = KPC_OPENED;
-    let handle = match KpcSys::dlopen(in FRAMEWORK.as_bytes(), RTLD_LAZY) {
-        Result::Ok(h) => h,
-        Result::Err(_) => {
-            status = KPC_LIBRARY;
-            return Option::None;
-        },
-    };
+    let handle = KpcSys::vesper_kpc_open(inout status);
     if handle == 0 {
-        status = KPC_LIBRARY;
         return Option::None;
     }
-    match configure(handle, origin, inout status) {
-        Option::Some(session) => Option::Some(session),
-        Option::None => {
-            let _ = KpcSys::dlclose(handle);
-            Option::None
-        },
-    }
+    let state = WindowState {
+        origin,
+        owner: KpcSys::vesper_kpc_pthread_self(),
+        generation: 0,
+        active: false,
+    };
+    Option::Some(Session { handle, state })
 }
 
 pub fn open(origin: u64) -> Option[Session] eff [Ffi[KpcSys]] {
@@ -228,22 +70,19 @@ pub fn open(origin: u64) -> Option[Session] eff [Ffi[KpcSys]] {
 }
 
 fn sample(in session: Session) -> (bool, u64, u64) eff [Ffi[KpcSys]] {
-    let read = match session.get_thread_counters {
-        Option::Some(f) => f,
-        Option::None => return (false, 0, 0),
-    };
-    if KpcSys::Counters(read, CURRENT_THREAD, session.fixed, session.buffer) != 0 {
+    if session.handle == 0 {
         return (false, 0, 0);
     }
     let mut cycles: u64 = 0;
     let mut instructions: u64 = 0;
-    let _ = KpcSys::load(inout cycles, session.buffer, WORD_BYTES);
-    let _ = KpcSys::load(inout instructions, session.buffer +% WORD_BYTES, WORD_BYTES);
+    if KpcSys::vesper_kpc_read(session.handle, inout cycles, inout instructions) != 0 {
+        return (false, 0, 0);
+    }
     (true, cycles, instructions)
 }
 
 pub fn before_window(inout session: Session) -> WindowToken eff [Ffi[KpcSys]] {
-    let owner = KpcSys::pthread_self();
+    let owner = KpcSys::vesper_kpc_pthread_self();
     let start = monotonic_nanos();
     let (ok, cycles, instructions) = if start.is_some()
         && pmu_begin_status(session.state, owner) == WINDOW_OK
@@ -263,7 +102,7 @@ pub fn before_window(inout session: Session) -> WindowToken eff [Ffi[KpcSys]] {
 }
 
 pub fn after_window(inout session: Session, token: WindowToken) -> WindowDelta eff [Ffi[KpcSys]] {
-    let owner = KpcSys::pthread_self();
+    let owner = KpcSys::vesper_kpc_pthread_self();
     let (ok, cycles, instructions) = if pmu_end_status(session.state, token, owner) == WINDOW_OK {
         sample(in session)
     } else {
@@ -283,42 +122,17 @@ pub fn after_window(inout session: Session, token: WindowToken) -> WindowDelta e
 }
 
 pub fn close(sink session: Session) -> bool eff [Ffi[KpcSys]] {
-    let Session {
-        handle,
-        buffer,
-        fixed,
-        old,
-        old_thread,
-        set_counting,
-        set_thread_counting,
-        get_thread_counters,
-        state
-    } = session;
-    let (set_thread, set_all) = match (set_thread_counting, set_counting) {
-        (Option::Some(a), Option::Some(b)) => (a, b),
-        _ => return true,
-    };
-    let restored_thread = KpcSys::SetClasses(set_thread, old_thread);
-    let restored = KpcSys::SetClasses(set_all, old);
-    KpcSys::free(buffer);
-    let closed = KpcSys::dlclose(handle);
-    restored_thread == 0 && restored == 0 && closed == 0
+    let Session { handle, state } = session;
+    if handle == 0 {
+        return true;
+    }
+    KpcSys::vesper_kpc_close(handle) == 0
 }
 
 // A session that is not open: windows on it read nothing and closing it
 // does nothing.
 pub fn kpc_none() -> Session {
-    Session {
-        handle: 0,
-        buffer: 0,
-        fixed: 0,
-        old: 0,
-        old_thread: 0,
-        set_counting: Option::None,
-        set_thread_counting: Option::None,
-        get_thread_counters: Option::None,
-        state: WindowState { origin: 0, owner: 0, generation: 0, active: false }
-    }
+    Session { handle: 0, state: WindowState { origin: 0, owner: 0, generation: 0, active: false } }
 }
 
 pub fn kpc_close(sink session: Session) -> bool eff [Ffi[KpcSys]] {

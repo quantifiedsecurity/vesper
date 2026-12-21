@@ -113,11 +113,20 @@ Describe 'test-native-executables.ps1' {
     It 'reads the cases beside the script when the workspace has none' {
         $env:PLATFORM_WORKSPACE = New-Workspace $null
         $cases = @(Get-Content -LiteralPath (Join-Path $script:ToolRoot 'scripts/native-example-cases.txt') | Where-Object { $_ })
+        $verified = @($cases | Where-Object { $_ -like 'fibonacci:*' })
+        $total = $cases.Count + $verified.Count
         $compiler = Add-Compiler
         foreach ($case in $cases) { $Fake.BuildExit[($case -split ':')[0]] = 1 }
         $result = Invoke-ScriptUnderTest $script:Script
-        $result.Failure.Message | Should -BeExactly "$($cases.Count) of $($cases.Count) native example cases failed"
-        (Get-FakeCall $compiler)[0].Arguments[1] | Should -BeExactly ('examples/' + ($cases[0] -split ':')[0] + '.ves')
+        $result.Failure.Message | Should -BeExactly "$total of $total native example cases failed"
+        $calls = @(Get-FakeCall $compiler)
+        $calls.Count | Should -Be $total
+        $calls[0].Arguments[1] | Should -BeExactly ('examples/' + ($cases[0] -split ':')[0] + '.ves')
+        if ($verified.Count -gt 0) {
+            $calls[-1].Arguments[1] | Should -BeExactly 'examples/fibonacci.ves'
+            $calls[-1].Arguments | Should -Contain '--codegen'
+            $calls[-1].Arguments | Should -Contain 'verified'
+        }
     }
 
     It 'works in the checkout the script sits in without a platform workspace' {

@@ -32,12 +32,28 @@ const RET: u64 = 0xd65f03c0;
 const MRS_CNTVCT: u64 = 0xd53be040;
 // `mrs x0, pmccntr_el0`
 const MRS_PMCCNTR: u64 = 0xd53b9d00;
-// `mov w0, w0` (zero the upper word of the index)
-const MOV_W0_W0: u64 = 0x2a0003e0;
-// `msr pmselr_el0, x0`
-const MSR_PMSELR: u64 = 0xd51b9ca0;
-// `mrs x0, pmxevcntr_el0`
-const MRS_PMXEVCNTR: u64 = 0xd53b9d40;
+// Bounds-checked 31-entry jump table for `pmevcntr<0..=30>_el0`:
+// `cmp w0, #31` (`SUBS wzr, w0, #31`)
+const CMP_W0_31: u64 = 0x71007c1f;
+// `b.hs .oob` (+16 bytes / +4 instructions: `imm19 = 4`, `cond = HS/CS = 2`)
+const B_HS_OOB: u64 = 0x54000082;
+// `adr x1, .table` (+20 bytes: `immlo = 0`, `immhi = 5`, `Rd = 1`)
+const ADR_X1_TABLE: u64 = 0x100000a1;
+// `add x1, x1, w0, uxtw #4` (16-byte entry stride)
+const ADD_X1_X1_W0_UXTW_4: u64 = 0x8b205021;
+// `br x1`
+const BR_X1: u64 = 0xd61f0020;
+// `movz x0, #0`
+const MOVZ_X0_0: u64 = 0xd2800000;
+// Number of architectural event counters (`pmevcntr0_el0`..=`pmevcntr30_el0`).
+const PMEVCNTR_COUNT: u64 = 31;
+// `mrs x0, pmevcntr0_el0` (`S3_3_C14_C8_0`); entry `n` selects
+// `CRm = 8 + (n >> 3)` and `op2 = n & 7`.
+const MRS_PMEVCNTR_BASE: u64 = 0xd53be800;
+const PMEVCNTR_CRM_GROUP_SHIFT: u32 = 3;
+const PMEVCNTR_CRM_FIELD_SHIFT: u32 = 8;
+const PMEVCNTR_OP2_MASK: u64 = 7;
+const PMEVCNTR_OP2_SHIFT: u32 = 5;
 // `mrs x1, rndr` (NZCV is 0b0100 when no word was ready)
 const MRS_RNDR_X1: u64 = 0xd53b2401;
 // `str x1, [x0]`
@@ -90,63 +106,8 @@ fn hex_digit(ascii: u8) -> u8 {
     }
 }
 
-// The longest x86 leaf is CPUID (31 bytes). The longest Arm leaf
-// contains six four-byte instructions including its return.
-const WORD_BYTES: u64 = 8;
-const BYTE_BITS: u64 = 8;
-const SECOND_WORD: u64 = 1;
-const THIRD_WORD: u64 = 2;
-const FOURTH_WORD: u64 = 3;
-
-struct Leaf {
-    first: u64,
-    second: u64,
-    third: u64,
-    fourth: u64,
-    len: u64,
-}
-
-fn empty_leaf() -> Leaf {
-    Leaf { first: 0, second: 0, third: 0, fourth: 0, len: 0 }
-}
-
-fn byte_shift(i: u64) -> u32 {
-    wrapping_u32((i % WORD_BYTES) *% BYTE_BITS)
-}
-
-impl Leaf {
-    fn push(inout self, byte: u8) {
-        let bits = wrapping_shl_u64(widen_u64(byte), byte_shift(self.len));
-        let slot = self.len / WORD_BYTES;
-        if slot == 0 {
-            self.first = self.first | bits;
-        } else if slot == SECOND_WORD {
-            self.second = self.second | bits;
-        } else if slot == THIRD_WORD {
-            self.third = self.third | bits;
-        } else {
-            self.fourth = self.fourth | bits;
-        }
-        self.len = self.len +% 1;
-    }
-
-    fn byte(in self, index: u64) -> u8 {
-        let slot = index / WORD_BYTES;
-        let bits = if slot == FOURTH_WORD {
-            self.fourth
-        } else if slot == THIRD_WORD {
-            self.third
-        } else if slot == SECOND_WORD {
-            self.second
-        } else {
-            self.first
-        };
-        wrapping_u8(wrapping_shr_u64(bits, byte_shift(index)))
-    }
-}
-
 // The bytes written as hex pairs in `text`.
-fn hex(inout r#out: Leaf, in text: Str) {
+fn hex(inout r#out: ChunkSeq[u8], in text: Str) {
     let digits = text.as_bytes();
     let mut i: u64 = 0;
     loop {
@@ -161,7 +122,7 @@ fn hex(inout r#out: Leaf, in text: Str) {
 }
 
 // An AArch64 instruction word, little-endian.
-fn word(inout r#out: Leaf, instr: u64) {
+fn word(inout r#out: ChunkSeq[u8], instr: u64) {
     r#out.push(wrapping_u8(instr & 255));
     r#out.push(wrapping_u8((instr >> 8) & 255));
     r#out.push(wrapping_u8((instr >> 16) & 255));
@@ -172,15 +133,10 @@ fn word(inout r#out: Leaf, instr: u64) {
 // code is appended to `code`; ARCH_NONE when it is not one of this
 // module's functions.
 pub fn cpu_function(in symbol: Slice[u8], inout code: ChunkSeq[u8]) -> u64 {
-    let mut leaf = empty_leaf();
-    let arch = encode_leaf(in symbol, inout leaf);
-    for i in 0..leaf.len {
-        code.push(leaf.byte(i));
-    }
-    arch
+    encode_leaf(in symbol, inout code)
 }
 
-fn encode_leaf(in symbol: Slice[u8], inout code: Leaf) -> u64 {
+fn encode_leaf(in symbol: Slice[u8], inout code: ChunkSeq[u8]) -> u64 {
     if !has_prefix(in symbol) {
         return ARCH_NONE;
     }
@@ -256,11 +212,26 @@ fn encode_leaf(in symbol: Slice[u8], inout code: Leaf) -> u64 {
         word(inout code, MRS_PMCCNTR);
         word(inout code, ISB);
     } else if rest_is(in symbol, name_start, "pmevcntr") {
-        word(inout code, MOV_W0_W0);
-        word(inout code, MSR_PMSELR);
-        word(inout code, ISB);
-        word(inout code, MRS_PMXEVCNTR);
-        word(inout code, ISB);
+        // Position-independent 31-entry jump table (524 bytes, 16-byte stride).
+        // On Linux arm64, `perf_user_access` sets `PMUSERENR_EL0` with `ER | CR`
+        // without `EN`, so `msr pmselr_el0` traps with SIGILL at EL0; read
+        // `pmevcntr<n>_el0` directly and return 0 for indices >= 31.
+        word(inout code, CMP_W0_31);
+        word(inout code, B_HS_OOB);
+        word(inout code, ADR_X1_TABLE);
+        word(inout code, ADD_X1_X1_W0_UXTW_4);
+        word(inout code, BR_X1);
+        word(inout code, MOVZ_X0_0);
+        word(inout code, RET);
+        for n in 0..PMEVCNTR_COUNT {
+            let crm_group = (n >> PMEVCNTR_CRM_GROUP_SHIFT) << PMEVCNTR_CRM_FIELD_SHIFT;
+            let op2 = (n & PMEVCNTR_OP2_MASK) << PMEVCNTR_OP2_SHIFT;
+            word(inout code, ISB);
+            word(inout code, MRS_PMEVCNTR_BASE | crm_group | op2);
+            word(inout code, ISB);
+            word(inout code, RET);
+        }
+        return ARCH_AARCH64;
     } else if rest_is(in symbol, name_start, "rndr") {
         word(inout code, MRS_RNDR_X1);
         word(inout code, STR_X1_X0);
@@ -291,18 +262,15 @@ fn append_text(inout words: ChunkSeq[u64], in text: Slice[u8]) {
     }
 }
 
-// Emit the probe wire format directly. Error text can be arbitrarily
-// long, while the leaf instructions always fit the fixed buffer.
+// Emit the probe wire format directly.
 pub fn cpu_words(in symbol: Slice[u8], target: u64, in target_name: Slice[u8]) -> ChunkSeq[u64] {
-    let mut leaf = empty_leaf();
-    let arch = encode_leaf(in symbol, inout leaf);
+    let mut code = ChunkSeq::new[u8]();
+    let arch = encode_leaf(in symbol, inout code);
     let mut words = ChunkSeq::new[u64]();
     if arch != ARCH_NONE && arch == target {
         words.push(arch);
-        words.push(leaf.len);
-        for i in 0..leaf.len {
-            words.push(widen_u64(leaf.byte(i)));
-        }
+        words.push(code.len());
+        append_text(inout words, in code.as_slice());
         words.push(0);
         return words;
     }

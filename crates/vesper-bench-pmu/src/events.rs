@@ -22,11 +22,25 @@ pub(crate) const EVENT_SOURCE_DEVICES: &str = "/sys/bus/event_source/devices";
 /// Core PMU device names: x86 (`cpu`), the hybrid P-core PMU (`cpu_core`),
 /// and the prefix of Arm PMUv3 devices (`armv8_pmuv3_0`, ...).
 pub(crate) const CPU_PMU: &str = "cpu";
+#[cfg(any(not(vesper_port), test))]
 const CPU_CORE_PMU: &str = "cpu_core";
+#[cfg(any(not(vesper_port), test))]
 const ARMV8_PMUV3_PREFIX: &str = "armv8_pmuv3";
+/// Rust reference for [`is_core_pmu`].
+#[cfg(any(not(vesper_port), test))]
+fn is_core_pmu_rust(name: &str) -> bool {
+    name == CPU_PMU || name == CPU_CORE_PMU || name.starts_with(ARMV8_PMUV3_PREFIX)
+}
 /// Whether `name` is a core PMU device under [`EVENT_SOURCE_DEVICES`].
 pub(crate) fn is_core_pmu(name: &str) -> bool {
-    name == CPU_PMU || name == CPU_CORE_PMU || name.starts_with(ARMV8_PMUV3_PREFIX)
+    #[cfg(vesper_port)]
+    {
+        crate::binding::pmu_core_device(name.as_bytes())
+    }
+    #[cfg(not(vesper_port))]
+    {
+        is_core_pmu_rust(name)
+    }
 }
 
 /// [`EventEncoding::source`] of a Linux generic event.
@@ -757,14 +771,16 @@ mod tests {
             "CPU",
             "cpu\0",
         ] {
-            assert_eq!(pmu_core_device(device.as_bytes()), is_core_pmu(device));
+            assert_eq!(is_core_pmu(device), is_core_pmu_rust(device));
+            assert_eq!(pmu_core_device(device.as_bytes()), is_core_pmu_rust(device));
         }
         if let Ok(entries) = std::fs::read_dir(EVENT_SOURCE_DEVICES) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
+                    assert_eq!(is_core_pmu(name), is_core_pmu_rust(name), "{name}");
                     assert_eq!(
                         pmu_core_device(name.as_bytes()),
-                        is_core_pmu(name),
+                        is_core_pmu_rust(name),
                         "{name}"
                     );
                 }

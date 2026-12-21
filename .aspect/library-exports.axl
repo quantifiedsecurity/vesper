@@ -1,0 +1,54 @@
+"""Exercise retained library declarations across interface and binding writes."""
+
+load("./lib/native-package.axl", "package_compiler")
+load("./lib/process.axl", "check", "scratch_dir")
+
+_TARGET = "x86_64-unknown-linux-gnu"
+_LIBRARIES = [
+    ("bbr", "vesper-warp-bbr", "crate::port_types"),
+    ("umem", "vesper-warp-umem", "crate"),
+    ("h3", "vesper-prism-h3", "crate::qpack::port::abi"),
+]
+
+def _run(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "library-exports-")
+    compiler = package_compiler(ctx, root, work)
+    runner = compiler.native
+    prefix = []
+    directory = work
+    if not runner:
+        runner = compiler.wasmtime
+        prefix = [
+            "run", "--allow-precompiled", "--dir", ".::.", "--dir", work + "::/out",
+            "--argv0", "vesper", compiler.cli,
+        ]
+        directory = "/out"
+    for name, package, types in _LIBRARIES:
+        for mode, flags in [("optimized", []), ("unoptimized", ["--no-opt"])]:
+            stem = "/" + name + "-" + mode
+            path = directory + stem
+            check(ctx, runner, prefix + [
+                "build", "--lib", "--lib-name", name, "--target", _TARGET,
+                "packages/" + package, "--rust-types", types, "-o", path + ".o",
+                "--interface", path + ".json", "--rust-binding", path + ".rs",
+            ] + flags, root)
+            if not ctx.std.fs.metadata(work + stem + ".o").size:
+                fail("Empty object for " + stem)
+            interface = json.decode(ctx.std.fs.read_to_string(work + stem + ".json"))
+            if interface["library"] != name:
+                fail("Wrong interface for " + stem)
+            check(ctx, "cmp", [work + stem + ".rs", "crates/" + package + "/port/binding.rs"], root)
+    return 0
+
+library_exports = task(
+    kind = "test-library-exports",
+    group = ["acceptance"],
+    summary = "Build BBR, UMEM and H3 with both optimizer settings and check the Rust bindings",
+    implementation = _run,
+    args = {
+        "compiler": args.string(description = "Native Vesper compiler"),
+        "stage2": args.string(description = "Standalone CLI Wasm"),
+        "wasmtime": args.string(description = "Path to Wasmtime"),
+    },
+)

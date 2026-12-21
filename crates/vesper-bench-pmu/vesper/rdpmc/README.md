@@ -20,8 +20,9 @@ window calls, or `start_arm` with `arm_before_window` and
 page size and allow up to 1,024 attempts per sample. The Arm probe in
 `arm/` requests long counters and user access. It accepts event indices
 1 through 31 and uses the cycle register for index 32, reading through
-PMCCNTR_EL0 and PMSELR_EL0/PMXEVCNTR_EL0 with instruction barriers. Live Arm
-counter access requires a Linux AArch64 host with PMU access.
+PMCCNTR_EL0 and direct PMEVCNTR0..30_EL0 reads via the bounds-checked jump
+table with instruction barriers. Live Arm counter access requires a Linux
+AArch64 host with PMU access.
 
 ## Extended events
 

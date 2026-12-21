@@ -653,20 +653,20 @@ fn attribute_ids(
     let n = lengths.len() / ATTR_COLUMNS;
     check(n <= MAX_ROWS);
     // One u64 cursor per attribute column.
-    region column_cursors(cap = 72) {
-        attribute_rows[column_cursors: Region](
-            width,
-            plain,
-            encode,
-            in lengths,
-            in cells,
-            inout parents,
-            n,
-        )
-    }
+    let mut cursors: [u64; ATTR_COLUMNS] = [0; 9];
+    attribute_rows(
+        width,
+        plain,
+        encode,
+        in lengths,
+        in cells,
+        inout parents,
+        n,
+        inout cursors[0..ATTR_COLUMNS],
+    )
 }
 
-fn attribute_rows[r: Region](
+fn attribute_rows(
     width: u64,
     plain: bool,
     encode: bool,
@@ -674,12 +674,11 @@ fn attribute_rows[r: Region](
     in cells: Slice[u8],
     inout parents: ChunkSeq[u32],
     n: u64,
-) eff [r: Region, Fail[Error]] {
-    let mut cursors = r.seq[u64]();
-    cursors.reserve_exact(ATTR_COLUMNS);
+    inout cursors: Slice[u64],
+) eff [Fail[Error]] {
     let mut end: u64 = 0;
     for col in 0..ATTR_COLUMNS {
-        cursors.push(end);
+        cursors.try_fill(col, col +% 1, end);
         let begin = col *% n;
         end = column_end(end, in lengths[begin..begin +% n], cells.len());
     }
@@ -699,7 +698,7 @@ fn attribute_rows[r: Region](
             let at = cursors.try_get(col).unwrap_or(0);
             let size = lengths.try_get(col *% n +% i).unwrap_or(-1);
             let len = if size < 0 { 0 } else { wrapping_u64(size) };
-            cursors.try_set(col, at +% len);
+            cursors.try_fill(col, col +% 1, at +% len);
             if col == 0 {
                 check(len == width);
                 id = read(in cells, at, width);
@@ -1026,51 +1025,50 @@ const PARENT_BUDGET: u64 = 3;
 const PARENT_OVERFLOW: u64 = 4;
 
 fn parent_order(in ids: Slice[u32]) -> ChunkSeq[u64] {
+    // One u64 counter per radix bucket.
+    let mut offsets: [u64; ID_RADIX] = [0; 256];
+    radix_order(in ids, inout offsets[0..ID_RADIX])
+}
+
+fn radix_order(in ids: Slice[u32], inout offsets: Slice[u64]) -> ChunkSeq[u64] {
     let mut order = ChunkSeq::with_capacity[u64](ids.len());
     let mut scratch = ChunkSeq::new[u64]();
     scratch.resize(ids.len(), 0);
-    // One u64 counter per radix bucket.
-    region counts(cap = 2048) {
-        let mut offsets = counts.seq[u64]();
-        offsets.reserve_exact(ID_RADIX);
-        for i in 0..ids.len() {
-            order.push(i);
-        }
-        for pass in 0..ID_BYTES {
-            offsets.clear();
-            for digit in 0..ID_RADIX {
-                offsets.push(0);
-            }
-            for i in 0..ids.len() {
-                let digit = wrapping_shr_u64(
-                    widen_u64(ids.try_get(i).unwrap_or(0)),
-                    wrapping_u32(pass *% BITS),
-                )
-                    % ID_RADIX;
-                offsets.try_set(digit, offsets.try_get(digit).unwrap_or(0) +% 1);
-            }
-            let mut cursor: u64 = 0;
-            for digit in 0..ID_RADIX {
-                let count = offsets.try_get(digit).unwrap_or(0);
-                offsets.try_set(digit, cursor);
-                cursor = cursor +% count;
-            }
-            for i in 0..ids.len() {
-                let row = order.try_get(i).unwrap_or(0);
-                let digit = wrapping_shr_u64(
-                    widen_u64(ids.try_get(row).unwrap_or(0)),
-                    wrapping_u32(pass *% BITS),
-                )
-                    % ID_RADIX;
-                let dest = offsets.try_get(digit).unwrap_or(0);
-                scratch.try_set(dest, row);
-                offsets.try_set(digit, dest +% 1);
-            }
-            order.clear();
-            order.extend(in scratch.as_slice());
-        }
-        order
+    for i in 0..ids.len() {
+        order.push(i);
     }
+    for pass in 0..ID_BYTES {
+        offsets.try_fill(0, ID_RADIX, 0);
+        for i in 0..ids.len() {
+            let digit = wrapping_shr_u64(
+                widen_u64(ids.try_get(i).unwrap_or(0)),
+                wrapping_u32(pass *% BITS),
+            )
+                % ID_RADIX;
+            let count = offsets.try_get(digit).unwrap_or(0);
+            offsets.try_fill(digit, digit +% 1, count +% 1);
+        }
+        let mut cursor: u64 = 0;
+        for digit in 0..ID_RADIX {
+            let count = offsets.try_get(digit).unwrap_or(0);
+            offsets.try_fill(digit, digit +% 1, cursor);
+            cursor = cursor +% count;
+        }
+        for i in 0..ids.len() {
+            let row = order.try_get(i).unwrap_or(0);
+            let digit = wrapping_shr_u64(
+                widen_u64(ids.try_get(row).unwrap_or(0)),
+                wrapping_u32(pass *% BITS),
+            )
+                % ID_RADIX;
+            let dest = offsets.try_get(digit).unwrap_or(0);
+            scratch.try_set(dest, row);
+            offsets.try_fill(digit, digit +% 1, dest +% 1);
+        }
+        order.clear();
+        order.extend(in scratch.as_slice());
+    }
+    order
 }
 
 // Each claim receives a start and count into the stable child permutation.
