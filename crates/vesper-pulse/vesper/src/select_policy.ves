@@ -1,0 +1,247 @@
+//! Pure driver-selection policy: driver-name parsing, preference parsing, and
+//! per-OS driver preference ordering.
+
+const PREF_AUTO: u32 = 0;
+const PREF_IO_URING: u32 = 1;
+const PREF_EPOLL: u32 = 2;
+const PREF_KQUEUE: u32 = 3;
+const PREF_IOCP: u32 = 4;
+const PREF_UNKNOWN: u32 = 5;
+
+const DRIVER_NONE: u32 = 0;
+const DRIVER_IO_URING: u32 = 1;
+const DRIVER_EPOLL: u32 = 2;
+const DRIVER_KQUEUE: u32 = 3;
+const DRIVER_IOCP: u32 = 4;
+
+const OS_LINUX: u32 = 0;
+const OS_MACOS: u32 = 1;
+const OS_WINDOWS: u32 = 2;
+
+const BYTE_UPPER_A: u8 = 65;
+const BYTE_UPPER_Z: u8 = 90;
+const BYTE_CASE_DIFF: u8 = 32;
+
+const BYTE_SPACE: u8 = 32;
+const BYTE_TAB: u8 = 9;
+const BYTE_LF: u8 = 10;
+const BYTE_VT: u8 = 11;
+const BYTE_FF: u8 = 12;
+const BYTE_CR: u8 = 13;
+
+// UTF-8 byte sequences for non-ASCII Unicode `White_Space` code points.
+const UTF8_LEAD_C2: u8 = 194; // U+0085 NEL, U+00A0 NBSP
+const UTF8_NEL_B1: u8 = 133;
+const UTF8_NBSP_B1: u8 = 160;
+const UTF8_LEAD_E1: u8 = 225; // U+1680 OGHAM SPACE MARK
+const UTF8_OGHAM_B1: u8 = 154;
+const UTF8_OGHAM_B2: u8 = 128;
+const UTF8_LEAD_E2: u8 = 226; // U+2000..=U+200A, U+2028..=U+2029, U+202F, U+205F
+const UTF8_E2_80: u8 = 128;
+const UTF8_EN_QUAD_B2: u8 = 128;
+const UTF8_HAIR_SPACE_B2: u8 = 138;
+const UTF8_LINE_SEP_B2: u8 = 168;
+const UTF8_PARA_SEP_B2: u8 = 169;
+const UTF8_NNBSP_B2: u8 = 175;
+const UTF8_E2_81: u8 = 129;
+const UTF8_MMSP_B2: u8 = 159;
+const UTF8_LEAD_E3: u8 = 227; // U+3000 IDEOGRAPHIC SPACE
+const UTF8_IDEO_B1: u8 = 128;
+const UTF8_IDEO_B2: u8 = 128;
+const UTF8_LEN_2: u64 = 2;
+const UTF8_LEN_3: u64 = 3;
+
+/// Per-OS driver preference order, encoded with driver tags (`DRIVER_*`).
+pub copy struct HostOrder {
+    pub count: u32,
+    pub first: u32,
+    pub second: u32,
+}
+
+copy struct Bounds {
+    start: u64,
+    end: u64,
+}
+
+fn is_ascii_whitespace(b: u8) -> bool {
+    b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_LF || b == BYTE_VT || b == BYTE_FF || b == BYTE_CR
+}
+
+fn is_unicode_ws_2(b0: u8, b1: u8) -> bool {
+    b0 == UTF8_LEAD_C2 && (b1 == UTF8_NEL_B1 || b1 == UTF8_NBSP_B1)
+}
+
+fn is_unicode_ws_3(b0: u8, b1: u8, b2: u8) -> bool {
+    if b0 == UTF8_LEAD_E1 {
+        return b1 == UTF8_OGHAM_B1 && b2 == UTF8_OGHAM_B2;
+    }
+    if b0 == UTF8_LEAD_E2 {
+        if b1 == UTF8_E2_80 {
+            return (b2 >= UTF8_EN_QUAD_B2 && b2 <= UTF8_HAIR_SPACE_B2)
+                || b2 == UTF8_LINE_SEP_B2
+                || b2 == UTF8_PARA_SEP_B2
+                || b2 == UTF8_NNBSP_B2;
+        }
+        return b1 == UTF8_E2_81 && b2 == UTF8_MMSP_B2;
+    }
+    b0 == UTF8_LEAD_E3 && b1 == UTF8_IDEO_B1 && b2 == UTF8_IDEO_B2
+}
+
+fn leading_ws_len(in bytes: Slice[u8], start: u64, end: u64) -> u64 {
+    if start >= end {
+        return 0;
+    }
+    let b0 = byte_at(in bytes, start);
+    if is_ascii_whitespace(b0) {
+        return 1;
+    }
+    let rem = end -% start;
+    if rem >= UTF8_LEN_2 && is_unicode_ws_2(b0, byte_at(in bytes, start +% 1)) {
+        return UTF8_LEN_2;
+    }
+    if rem >= UTF8_LEN_3
+        && is_unicode_ws_3(
+            b0,
+            byte_at(in bytes, start +% 1),
+            byte_at(in bytes, start +% UTF8_LEN_2),
+        )
+    {
+        return UTF8_LEN_3;
+    }
+    0
+}
+
+fn trailing_ws_len(in bytes: Slice[u8], start: u64, end: u64) -> u64 {
+    if end <= start {
+        return 0;
+    }
+    if is_ascii_whitespace(byte_at(in bytes, end -% 1)) {
+        return 1;
+    }
+    let rem = end -% start;
+    if rem >= UTF8_LEN_2
+        && is_unicode_ws_2(byte_at(in bytes, end -% UTF8_LEN_2), byte_at(in bytes, end -% 1))
+    {
+        return UTF8_LEN_2;
+    }
+    if rem >= UTF8_LEN_3
+        && is_unicode_ws_3(
+            byte_at(in bytes, end -% UTF8_LEN_3),
+            byte_at(in bytes, end -% UTF8_LEN_2),
+            byte_at(in bytes, end -% 1),
+        )
+    {
+        return UTF8_LEN_3;
+    }
+    0
+}
+
+fn to_ascii_lower(b: u8) -> u8 {
+    if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
+        b +% BYTE_CASE_DIFF
+    } else {
+        b
+    }
+}
+
+fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
+    bytes.try_get(idx).unwrap_or(0)
+}
+
+fn trimmed_bounds(in bytes: Slice[u8]) -> Bounds {
+    let mut start: u64 = 0;
+    let mut end: u64 = bytes.len();
+    while start < end {
+        let step = leading_ws_len(in bytes, start, end);
+        if step == 0 {
+            break;
+        }
+        start = start +% step;
+    }
+    while end > start {
+        let step = trailing_ws_len(in bytes, start, end);
+        if step == 0 {
+            break;
+        }
+        end = end -% step;
+    }
+    Bounds { start, end }
+}
+
+fn eq_ascii_lower(in bytes: Slice[u8], start: u64, end: u64, in target: Slice[u8]) -> bool {
+    let len = end -% start;
+    if len != target.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < len {
+        if to_ascii_lower(byte_at(in bytes, start +% i)) != byte_at(in target, i) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+/// Parses a driver name (case-insensitive, trimmed, supporting `io_uring`,
+/// `io-uring`, `uring`, `epoll`, `kqueue`, `iocp`). Returns `DRIVER_NONE` if
+/// the name is not recognized.
+pub fn parse_driver_name_tag(in name: Slice[u8]) -> u32 {
+    let bounds = trimmed_bounds(in name);
+    let start = bounds.start;
+    let end = bounds.end;
+    if eq_ascii_lower(in name, start, end, in "io_uring".as_bytes())
+        || eq_ascii_lower(in name, start, end, in "io-uring".as_bytes())
+        || eq_ascii_lower(in name, start, end, in "uring".as_bytes())
+    {
+        return DRIVER_IO_URING;
+    }
+    if eq_ascii_lower(in name, start, end, in "epoll".as_bytes()) {
+        return DRIVER_EPOLL;
+    }
+    if eq_ascii_lower(in name, start, end, in "kqueue".as_bytes()) {
+        return DRIVER_KQUEUE;
+    }
+    if eq_ascii_lower(in name, start, end, in "iocp".as_bytes()) {
+        return DRIVER_IOCP;
+    }
+    DRIVER_NONE
+}
+
+/// Parses a `VESPER_PULSE_DRIVER` preference string into a `PREF_*` tag.
+pub fn parse_preference_tag(in value: Slice[u8]) -> u32 {
+    let bounds = trimmed_bounds(in value);
+    let start = bounds.start;
+    let end = bounds.end;
+    if start == end || eq_ascii_lower(in value, start, end, in "auto".as_bytes()) {
+        return PREF_AUTO;
+    }
+    let driver = parse_driver_name_tag(in value);
+    if driver == DRIVER_IO_URING {
+        return PREF_IO_URING;
+    }
+    if driver == DRIVER_EPOLL {
+        return PREF_EPOLL;
+    }
+    if driver == DRIVER_KQUEUE {
+        return PREF_KQUEUE;
+    }
+    if driver == DRIVER_IOCP {
+        return PREF_IOCP;
+    }
+    PREF_UNKNOWN
+}
+
+/// Returns the host OS driver preference order (most preferred first).
+pub fn host_order_for_os(os_tag: u32) -> HostOrder {
+    if os_tag == OS_LINUX {
+        return HostOrder { count: 2, first: DRIVER_IO_URING, second: DRIVER_EPOLL };
+    }
+    if os_tag == OS_MACOS {
+        return HostOrder { count: 1, first: DRIVER_KQUEUE, second: DRIVER_NONE };
+    }
+    if os_tag == OS_WINDOWS {
+        return HostOrder { count: 1, first: DRIVER_IOCP, second: DRIVER_NONE };
+    }
+    HostOrder { count: 0, first: DRIVER_NONE, second: DRIVER_NONE }
+}

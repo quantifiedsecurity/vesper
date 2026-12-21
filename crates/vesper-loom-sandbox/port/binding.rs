@@ -28,6 +28,9 @@ unsafe extern "C" {
     fn vesper_loom_sandbox_policy_validate_guest_path(path: *mut u64) -> i64;
     fn vesper_loom_sandbox_policy_validate_limits(fuel: i64, max_memory_bytes: i64, max_instances: i64, backstop_is_zero: i64) -> i64;
     fn vesper_loom_sandbox_quote_check_entry(entry: *mut u64) -> i64;
+    fn vesper_loom_sandbox_quote_check_invocation(result: *mut u64, limits: *mut u64, entry_len: i64, arg_lens: *mut u64, slot_token_counts: *mut u64, token_kinds: *mut u64, token_lens: *mut u64, token_valid: *mut u64) -> i64;
+    fn vesper_loom_sandbox_quote_check_outcome(result: *mut u64, limits: *mut u64, slots: i64, failed: i64, item_tags: *mut u64, item_values: *mut u64, item_valid: *mut u64, diag_lens: *mut u64) -> i64;
+    fn vesper_loom_sandbox_quote_check_packed(result: *mut u64, limits: *mut u64, slots: i64, failed: i64, text_len: i64, item_tags: *mut u64, item_values: *mut u64, item_valid: *mut u64, diag_slices: *mut u64, diag_utf8: *mut u64) -> i64;
     fn vesper_loom_sandbox_quote_invocation_size(result: *mut u64, entry_len: i64, arg_lens: *mut u64, slot_count: i64, token_text_lens: *mut u64) -> i64;
     fn vesper_loom_sandbox_quote_valid_int(text: *mut u64) -> i64;
     fn vesper_loom_sandbox_quote_valid_punct(text: *mut u64) -> i64;
@@ -163,6 +166,36 @@ pub fn quote_check_entry(entry: &str) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(entry, |view_entry| unsafe { vesper_loom_sandbox_quote_check_entry(view_entry) });
     raw != 0
+}
+
+/// Calls `quote_check_invocation` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_quote_check_invocation`).
+pub fn quote_check_invocation(limits: &[u64], entry_len: u64, arg_lens: &[u64], slot_token_counts: &[u64], token_kinds: &[u64], token_lens: &[u64], token_valid: &[u8]) -> (u8, u64) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_loom_sandbox_quote_check_invocation` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(limits, |view_limits| vesper_port_abi::with_slice(arg_lens, |view_arg_lens| vesper_port_abi::with_slice(slot_token_counts, |view_slot_token_counts| vesper_port_abi::with_slice(token_kinds, |view_token_kinds| vesper_port_abi::with_slice(token_lens, |view_token_lens| vesper_port_abi::with_slice(token_valid, |view_token_valid| unsafe { vesper_loom_sandbox_quote_check_invocation(result.as_mut_ptr(), view_limits, entry_len as i64, view_arg_lens, view_slot_token_counts, view_token_kinds, view_token_lens, view_token_valid) }))))));
+    <(u8, u64) as Abi>::get(&result[0..])
+}
+
+/// Calls `quote_check_outcome` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_quote_check_outcome`).
+pub fn quote_check_outcome(limits: &[u64], slots: u64, failed: bool, item_tags: &[u64], item_values: &[u64], item_valid: &[u8], diag_lens: &[u64]) -> (u8, u64) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_loom_sandbox_quote_check_outcome` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(limits, |view_limits| vesper_port_abi::with_slice(item_tags, |view_item_tags| vesper_port_abi::with_slice(item_values, |view_item_values| vesper_port_abi::with_slice(item_valid, |view_item_valid| vesper_port_abi::with_slice(diag_lens, |view_diag_lens| unsafe { vesper_loom_sandbox_quote_check_outcome(result.as_mut_ptr(), view_limits, slots as i64, failed as i64, view_item_tags, view_item_values, view_item_valid, view_diag_lens) })))));
+    <(u8, u64) as Abi>::get(&result[0..])
+}
+
+/// Calls `quote_check_packed` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_quote_check_packed`).
+pub fn quote_check_packed(limits: &[u64], slots: u64, failed: bool, text_len: u64, item_tags: &[u64], item_values: &[u64], item_valid: &[u8], diag_slices: &[u64], diag_utf8: &[u8]) -> (u8, u64) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_loom_sandbox_quote_check_packed` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(limits, |view_limits| vesper_port_abi::with_slice(item_tags, |view_item_tags| vesper_port_abi::with_slice(item_values, |view_item_values| vesper_port_abi::with_slice(item_valid, |view_item_valid| vesper_port_abi::with_slice(diag_slices, |view_diag_slices| vesper_port_abi::with_slice(diag_utf8, |view_diag_utf8| unsafe { vesper_loom_sandbox_quote_check_packed(result.as_mut_ptr(), view_limits, slots as i64, failed as i64, text_len as i64, view_item_tags, view_item_values, view_item_valid, view_diag_slices, view_diag_utf8) }))))));
+    <(u8, u64) as Abi>::get(&result[0..])
 }
 
 /// Calls `quote_invocation_size` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_quote_invocation_size`).

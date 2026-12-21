@@ -12,7 +12,40 @@ pub const WIT_SOURCE: &str = include_str!("../wit/forge-quote/quotation.wit");
 #[cfg(test)]
 const MAX_ENTRY_BYTES: usize = 256;
 /// Most arguments one invocation may carry.
+#[cfg(test)]
 const MAX_ARGUMENTS: usize = 64;
+/// Item tags of the flat arrays handed to the Vesper accounting.
+#[cfg(vesper_port)]
+const ITEM_GENERATED: u64 = 0;
+#[cfg(vesper_port)]
+const ITEM_INPUT_SLOT: u64 = 1;
+/// Verdicts of a packed generated token's text, as the Vesper accounting reads them.
+#[cfg(vesper_port)]
+const PACKED_NOT_UTF8: u8 = 0;
+#[cfg(vesper_port)]
+const PACKED_TOKEN_VALID: u8 = 1;
+#[cfg(vesper_port)]
+const PACKED_UTF8_ONLY: u8 = 2;
+/// Status codes of the Vesper accounting.
+#[cfg(vesper_port)]
+const ACCOUNTING_OK: u8 = 0;
+#[cfg(vesper_port)]
+const ACCOUNTING_BUDGET: u8 = 1;
+#[cfg(vesper_port)]
+const ACCOUNTING_SLOT: u8 = 2;
+#[cfg(vesper_port)]
+const ACCOUNTING_SLICE: u8 = 3;
+#[cfg(vesper_port)]
+const ACCOUNTING_UTF8: u8 = 4;
+#[cfg(vesper_port)]
+const ACCOUNTING_TOKEN: u8 = 5;
+#[cfg(vesper_port)]
+const ACCOUNTING_DELIMITERS: u8 = 6;
+#[cfg(vesper_port)]
+const ACCOUNTING_ITEMS_IN_FAILURE: u8 = 7;
+/// Words per packed text slice (offset and length) in the flat arrays handed to Vesper.
+#[cfg(vesper_port)]
+const PACKED_SLICE_WORDS: usize = 2;
 /// Work units charged per byte of token text checked on input or outcome.
 const CHECKED_TEXT_WORK_PER_BYTE: usize = 2;
 /// Work units charged per byte of packed guest text (bounds, UTF-8, copy).
@@ -231,8 +264,60 @@ impl Limits {
             return Err(Error::Protocol);
         }
         #[cfg(vesper_port)]
-        let entry_ok = crate::binding::quote_check_entry(&inv.entry);
-        if !entry_ok {
+        {
+            let entry_ok = crate::binding::quote_check_entry(&inv.entry);
+            if !entry_ok {
+                return Err(Error::Entry);
+            }
+            let limits = self.fields().map(|v| v as u64);
+            let arg_lens: Vec<u64> = inv.args.iter().map(|a| a.len() as u64).collect();
+            let slot_token_counts: Vec<u64> =
+                inv.slots.iter().map(|s| s.tokens.len() as u64).collect();
+            let tokens = || inv.slots.iter().flat_map(|s| s.tokens.iter());
+            let token_kinds: Vec<u64> = tokens()
+                .map(|t| crate::transport::token_kind_code(t.kind))
+                .collect();
+            let token_lens: Vec<u64> = tokens().map(|t| t.text.len() as u64).collect();
+            // The Vesper pass charges the same work before it reads a verdict,
+            // so text past the work budget is never lexed here.
+            let mut spent = inv.entry.len();
+            for arg in &inv.args {
+                spent = spent.saturating_add(arg.len().saturating_add(1));
+            }
+            let mut token_valid = Vec::with_capacity(token_lens.len());
+            for slot in &inv.slots {
+                spent = spent.saturating_add(1);
+                for t in &slot.tokens {
+                    spent = spent.saturating_add(
+                        t.text
+                            .len()
+                            .saturating_mul(CHECKED_TEXT_WORK_PER_BYTE)
+                            .saturating_add(1),
+                    );
+                    token_valid.push(u8::from(
+                        spent <= self.max_work && valid_token(t.kind, &t.text),
+                    ));
+                }
+            }
+            let (code, value) = crate::binding::quote_check_invocation(
+                &limits,
+                inv.entry.len() as u64,
+                &arg_lens,
+                &slot_token_counts,
+                &token_kinds,
+                &token_lens,
+                &token_valid,
+            );
+            accounting_result(code, value)
+        }
+    }
+    #[cfg(test)]
+    fn check_invocation_ref(self, inv: &Invocation) -> Result<(), Error> {
+        self.validate_ref()?;
+        if inv.protocol_version != PROTOCOL_VERSION {
+            return Err(Error::Protocol);
+        }
+        if !check_entry_ref(&inv.entry) {
             return Err(Error::Entry);
         }
         bound(inv.slots.len(), self.max_slots, Resource::Slots)?;
@@ -272,12 +357,60 @@ impl Limits {
             }
         }
         bound(text, self.max_input_text_bytes, Resource::Text)?;
-        let encoded = invocation_size(inv)?;
+        let encoded = invocation_size_ref(inv)?;
         bound(encoded, self.max_invocation_bytes, Resource::Invocation)?;
         work.charge(encoded)
     }
     pub fn check_outcome(self, out: &Outcome, slots: usize, failed: bool) -> Result<(), Error> {
         self.validate()?;
+        #[cfg(vesper_port)]
+        {
+            let limits = self.fields().map(|v| v as u64);
+            let mut item_tags = Vec::with_capacity(out.items.len());
+            let mut item_values = Vec::with_capacity(out.items.len());
+            let mut item_valid = Vec::with_capacity(out.items.len());
+            // As for invocations, lex only text the work budget covers.
+            let mut spent = 0usize;
+            for item in &out.items {
+                spent = spent.saturating_add(1);
+                match item {
+                    Item::Generated(t) => {
+                        item_tags.push(ITEM_GENERATED);
+                        item_values.push(t.text.len() as u64);
+                        spent = spent.saturating_add(
+                            t.text.len().saturating_mul(CHECKED_TEXT_WORK_PER_BYTE),
+                        );
+                        item_valid.push(u8::from(
+                            spent <= self.max_work && valid_token(t.kind, &t.text),
+                        ));
+                    }
+                    Item::InputSlot(i) => {
+                        item_tags.push(ITEM_INPUT_SLOT);
+                        item_values.push(u64::from(*i));
+                        item_valid.push(0);
+                    }
+                }
+            }
+            let diag_lens: Vec<u64> = out
+                .diagnostics
+                .iter()
+                .map(|d| d.message.len() as u64)
+                .collect();
+            let (code, value) = crate::binding::quote_check_outcome(
+                &limits,
+                slots as u64,
+                failed,
+                &item_tags,
+                &item_values,
+                &item_valid,
+                &diag_lens,
+            );
+            accounting_result(code, value)
+        }
+    }
+    #[cfg(test)]
+    fn check_outcome_ref(self, out: &Outcome, slots: usize, failed: bool) -> Result<(), Error> {
+        self.validate_ref()?;
         bound(slots, self.max_slots, Resource::Slots)?;
         bound(out.items.len(), self.max_output_items, Resource::Items)?;
         bound(
@@ -336,6 +469,108 @@ impl Limits {
         failed: bool,
     ) -> Result<Outcome, Error> {
         self.validate()?;
+        #[cfg(vesper_port)]
+        {
+            let limits = self.fields().map(|v| v as u64);
+            let mut item_tags = Vec::with_capacity(packed.items.len());
+            let mut item_values = Vec::with_capacity(packed.items.len() * PACKED_SLICE_WORDS);
+            let mut item_valid = Vec::with_capacity(packed.items.len());
+            // The Vesper pass charges the same work before it reads a verdict,
+            // so text past the work budget is never scanned here: aliased
+            // slices cannot make this pass cost more than `max_work`.
+            let mut spent = 0usize;
+            for item in &packed.items {
+                spent = spent.saturating_add(1);
+                match item {
+                    PackedItem::Generated(t) => {
+                        item_tags.push(ITEM_GENERATED);
+                        item_values.push(u64::from(t.text.offset));
+                        item_values.push(u64::from(t.text.len));
+                        spent = spent.saturating_add(
+                            (t.text.len as usize).saturating_mul(PACKED_TEXT_WORK_PER_BYTE),
+                        );
+                        item_valid.push(match slice_bytes(&packed.text, t.text) {
+                            Ok(bytes) if spent <= self.max_work => match std::str::from_utf8(bytes)
+                            {
+                                Ok(s) if valid_token(t.kind, s) => PACKED_TOKEN_VALID,
+                                Ok(_) => PACKED_UTF8_ONLY,
+                                Err(_) => PACKED_NOT_UTF8,
+                            },
+                            _ => PACKED_NOT_UTF8,
+                        });
+                    }
+                    PackedItem::InputSlot(i) => {
+                        item_tags.push(ITEM_INPUT_SLOT);
+                        item_values.push(u64::from(*i));
+                        item_values.push(0);
+                        item_valid.push(PACKED_NOT_UTF8);
+                    }
+                }
+            }
+            let mut diag_slices = Vec::with_capacity(packed.diagnostics.len() * PACKED_SLICE_WORDS);
+            let mut diag_utf8 = Vec::with_capacity(packed.diagnostics.len());
+            for d in &packed.diagnostics {
+                diag_slices.push(u64::from(d.message.offset));
+                diag_slices.push(u64::from(d.message.len));
+                spent = spent.saturating_add(1).saturating_add(
+                    (d.message.len as usize).saturating_mul(PACKED_TEXT_WORK_PER_BYTE),
+                );
+                diag_utf8.push(u8::from(
+                    spent <= self.max_work
+                        && slice_bytes(&packed.text, d.message)
+                            .is_ok_and(|bytes| std::str::from_utf8(bytes).is_ok()),
+                ));
+            }
+            let (code, value) = crate::binding::quote_check_packed(
+                &limits,
+                slots as u64,
+                failed,
+                packed.text.len() as u64,
+                &item_tags,
+                &item_values,
+                &item_valid,
+                &diag_slices,
+                &diag_utf8,
+            );
+            accounting_result(code, value)?;
+        }
+        let mut out = Outcome::default();
+        out.items
+            .try_reserve_exact(packed.items.len())
+            .map_err(|_| Error::Allocation)?;
+        out.diagnostics
+            .try_reserve_exact(packed.diagnostics.len())
+            .map_err(|_| Error::Allocation)?;
+        for item in &packed.items {
+            out.items.push(match item {
+                PackedItem::Generated(t) => Item::Generated(GeneratedToken {
+                    kind: t.kind,
+                    text: copy(borrow_slice(&packed.text, t.text)?)?,
+                    reported_span: t.reported_span,
+                    claimed_def: t.claimed_def,
+                }),
+                PackedItem::InputSlot(i) => Item::InputSlot(*i),
+            });
+        }
+        for d in &packed.diagnostics {
+            out.diagnostics.push(Diagnostic {
+                severity: d.severity,
+                message: copy(borrow_slice(&packed.text, d.message)?)?,
+                span: d.reported_span,
+            });
+        }
+        Ok(out)
+    }
+    /// All referenced slices, their UTF8/kind and aggregate aliased copy costs
+    /// are checked in a first pass before any per-item strings are allocated.
+    #[cfg(test)]
+    fn unpack_ref(
+        self,
+        packed: &PackedResult,
+        slots: usize,
+        failed: bool,
+    ) -> Result<Outcome, Error> {
+        self.validate_ref()?;
         bound(slots, self.max_slots, Resource::Slots)?;
         bound(packed.items.len(), self.max_output_items, Resource::Items)?;
         bound(
@@ -462,6 +697,38 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+/// Resources in the order of the Vesper accounting's resource codes.
+#[cfg(vesper_port)]
+const RESOURCES: [Resource; 13] = [
+    Resource::Slots,
+    Resource::Arguments,
+    Resource::Tokens,
+    Resource::Scopes,
+    Resource::Text,
+    Resource::Items,
+    Resource::References,
+    Resource::Diagnostics,
+    Resource::DiagnosticText,
+    Resource::Depth,
+    Resource::Record,
+    Resource::Invocation,
+    Resource::Work,
+];
+/// Maps a Vesper accounting status and value to the transport error.
+#[cfg(vesper_port)]
+fn accounting_result(code: u8, value: u64) -> Result<(), Error> {
+    match code {
+        ACCOUNTING_OK => Ok(()),
+        ACCOUNTING_BUDGET => Err(Error::Budget(RESOURCES[value as usize])),
+        ACCOUNTING_SLOT => Err(Error::Slot),
+        ACCOUNTING_SLICE => Err(Error::Slice),
+        ACCOUNTING_UTF8 => Err(Error::Utf8),
+        ACCOUNTING_TOKEN => Err(Error::Token),
+        ACCOUNTING_DELIMITERS => Err(Error::Delimiters),
+        ACCOUNTING_ITEMS_IN_FAILURE => Err(Error::ItemsInFailure),
+        other => panic!("unexpected quotation accounting code {other}"),
+    }
+}
 pub(crate) fn bound(n: usize, cap: usize, r: Resource) -> Result<(), Error> {
     if n > cap {
         Err(Error::Budget(r))
@@ -479,7 +746,9 @@ pub(crate) fn copy(s: &str) -> Result<String, Error> {
     out.push_str(s);
     Ok(out)
 }
+#[cfg(test)]
 pub(crate) struct Budget(usize);
+#[cfg(test)]
 impl Budget {
     pub(crate) fn new(n: usize) -> Self {
         Self(n)
@@ -497,6 +766,7 @@ fn slice_bytes(text: &[u8], s: Slice) -> Result<&[u8], Error> {
 fn borrow_slice(text: &[u8], s: Slice) -> Result<&str, Error> {
     std::str::from_utf8(slice_bytes(text, s)?).map_err(|_| Error::Utf8)
 }
+#[cfg(test)]
 fn delimiters(kind: TokenKind, stack: &mut Vec<Delimiter>, depth: usize) -> Result<(), Error> {
     match kind {
         TokenKind::Open(d) => {
@@ -905,6 +1175,198 @@ mod port_differential {
                 crate::binding::quote_check_entry(e),
                 check_entry_ref(e),
                 "entry {e:?}"
+            );
+        }
+    }
+
+    /// Deterministic generator for the differential cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let (state, out) = crate::binding::host_splitmix64_next(self.0);
+            self.0 = state;
+            out
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+    }
+
+    /// Token kinds with texts that are valid and invalid for each.
+    fn sample_token(rng: &mut Rng) -> (TokenKind, String) {
+        use crate::transport::Delimiter::{Brace, Bracket, Paren};
+        let long = "x".repeat(40);
+        let cases: [(TokenKind, &str); 18] = [
+            (TokenKind::Ident, "alpha"),
+            (TokenKind::Ident, "9bad"),
+            (TokenKind::Ident, &long),
+            (TokenKind::IntLiteral, "42"),
+            (TokenKind::IntLiteral, "0x"),
+            (TokenKind::StringLiteral, "\"ok\""),
+            (TokenKind::StringLiteral, "\"bad"),
+            (TokenKind::Punct, "+"),
+            (TokenKind::Punct, "::"),
+            (TokenKind::Punct, "ab"),
+            (TokenKind::Open(Paren), "("),
+            (TokenKind::Open(Bracket), "["),
+            (TokenKind::Open(Brace), "{"),
+            (TokenKind::Close(Paren), ")"),
+            (TokenKind::Close(Bracket), "]"),
+            (TokenKind::Close(Brace), "}"),
+            (TokenKind::Open(Paren), "x"),
+            (TokenKind::Close(Brace), "]"),
+        ];
+        let (kind, text) = *rng.pick(&cases);
+        (kind, text.to_string())
+    }
+
+    fn sample_limits(rng: &mut Rng) -> Limits {
+        let mut limits = Limits::default();
+        let small = [0usize, 1, 2, 3, 5, 8, 21, 64, 200];
+        let fields: [&mut usize; 15] = [
+            &mut limits.max_slots,
+            &mut limits.max_input_tokens,
+            &mut limits.max_input_text_bytes,
+            &mut limits.max_output_items,
+            &mut limits.max_slot_occurrences,
+            &mut limits.max_copied_output_text_bytes,
+            &mut limits.max_diagnostics,
+            &mut limits.max_diagnostic_text_bytes,
+            &mut limits.max_expanded_tokens,
+            &mut limits.max_expanded_text_bytes,
+            &mut limits.max_expanded_scopes,
+            &mut limits.max_depth,
+            &mut limits.max_record_bytes,
+            &mut limits.max_invocation_bytes,
+            &mut limits.max_work,
+        ];
+        for field in fields {
+            if rng.below(4) == 0 {
+                *field = *rng.pick(&small);
+            }
+        }
+        limits
+    }
+
+    fn sample_invocation(rng: &mut Rng) -> Invocation {
+        let entries = ["derive", "", "bad\nline", "ok_entry"];
+        let slots = (0..rng.below(4))
+            .map(|_| InputSlot {
+                category: Category::Expr,
+                tokens: (0..rng.below(7))
+                    .map(|_| {
+                        let (kind, text) = sample_token(rng);
+                        InputToken {
+                            kind,
+                            text,
+                            reported_span: None,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        Invocation {
+            protocol_version: if rng.below(20) == 0 {
+                PROTOCOL_VERSION + 1
+            } else {
+                PROTOCOL_VERSION
+            },
+            kind: MacroKind::ProcMacro,
+            entry: rng.pick(&entries).to_string(),
+            args: (0..if rng.below(10) == 0 { 70 } else { rng.below(4) })
+                .map(|_| "a".repeat(rng.below(12)))
+                .collect(),
+            slots,
+        }
+    }
+
+    #[test]
+    fn quote_accounting_matches_rust_reference() {
+        let mut rng = Rng(0x051a_b1e5);
+        for case in 0..20_000 {
+            let limits = sample_limits(&mut rng);
+            let inv = sample_invocation(&mut rng);
+            assert_eq!(
+                limits.check_invocation(&inv),
+                limits.check_invocation_ref(&inv),
+                "invocation case {case} {limits:?} {inv:?}"
+            );
+
+            let slots = rng.below(4);
+            let failed = rng.below(4) == 0;
+            let out = Outcome {
+                items: (0..rng.below(6))
+                    .map(|_| {
+                        if rng.below(3) == 0 {
+                            Item::InputSlot(rng.below(5) as u32)
+                        } else {
+                            let (kind, text) = sample_token(&mut rng);
+                            Item::Generated(GeneratedToken {
+                                kind,
+                                text,
+                                reported_span: None,
+                                claimed_def: None,
+                            })
+                        }
+                    })
+                    .collect(),
+                diagnostics: (0..rng.below(4))
+                    .map(|_| Diagnostic {
+                        severity: crate::transport::Severity::Note,
+                        message: "m".repeat(rng.below(30)),
+                        span: None,
+                    })
+                    .collect(),
+            };
+            assert_eq!(
+                limits.check_outcome(&out, slots, failed),
+                limits.check_outcome_ref(&out, slots, failed),
+                "outcome case {case} {limits:?} {out:?}"
+            );
+
+            let table: Vec<u8> = (0..rng.below(80))
+                .map(|_| *rng.pick(b"ab+(\")9\"\xff\xc3"))
+                .collect();
+            let slice = |rng: &mut Rng| Slice {
+                offset: rng.below(table.len() + 3) as u32,
+                len: if rng.below(30) == 0 {
+                    u32::MAX
+                } else {
+                    rng.below(12) as u32
+                },
+            };
+            let packed = PackedResult {
+                items: (0..rng.below(6))
+                    .map(|_| {
+                        if rng.below(3) == 0 {
+                            PackedItem::InputSlot(rng.below(5) as u32)
+                        } else {
+                            PackedItem::Generated(PackedGenerated {
+                                kind: sample_token(&mut rng).0,
+                                text: slice(&mut rng),
+                                reported_span: None,
+                                claimed_def: None,
+                            })
+                        }
+                    })
+                    .collect(),
+                diagnostics: (0..rng.below(3))
+                    .map(|_| PackedDiagnostic {
+                        severity: crate::transport::Severity::Error,
+                        message: slice(&mut rng),
+                        reported_span: None,
+                    })
+                    .collect(),
+                text: table.clone(),
+            };
+            assert_eq!(
+                limits.unpack(&packed, slots, failed),
+                limits.unpack_ref(&packed, slots, failed),
+                "packed case {case} {limits:?} {packed:?}"
             );
         }
     }

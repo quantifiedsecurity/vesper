@@ -1,0 +1,187 @@
+// Pure formatting helpers for execution-key determinism and limit options.
+// Mirrors `determinism_options` and `limit_options` in `src/key.rs`.
+
+const DEC_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const SHIFT_HALF_WORD: u32 = 32;
+const LOW_HALF_WORD_MASK: u64 = 4294967295;
+const MAX_U64_DIGITS: u64 = 20;
+const MAX_U128_DIGITS: u64 = 39;
+
+const DET_OPT_WALL_CLOCK: u8 = 0;
+const DET_OPT_MONOTONIC: u8 = 1;
+const DET_OPT_RANDOM_SEED: u8 = 2;
+
+const LIMIT_OPT_FUEL: u8 = 0;
+const LIMIT_OPT_MAX_MEMORY_BYTES: u8 = 1;
+const LIMIT_OPT_MAX_TABLE_ELEMENTS: u8 = 2;
+const LIMIT_OPT_MAX_INSTANCES: u8 = 3;
+const LIMIT_OPT_MAX_MEMORIES: u8 = 4;
+const LIMIT_OPT_MAX_TABLES: u8 = 5;
+const LIMIT_OPT_MAX_STDIO_BYTES: u8 = 6;
+const LIMIT_OPT_MAX_OUTPUT_BYTES: u8 = 7;
+const LIMIT_OPT_MAX_OUTPUT_ENTRIES: u8 = 8;
+const LIMIT_OPT_WALL_CLOCK_BACKSTOP_NS: u8 = 9;
+const LIMIT_OPT_TRANSPORT_MAX_TOKENS: u8 = 10;
+const LIMIT_OPT_TRANSPORT_MAX_TEXT_BYTES: u8 = 11;
+const LIMIT_OPT_TRANSPORT_MAX_SCOPES_PER_TOKEN: u8 = 12;
+const LIMIT_OPT_TRANSPORT_MAX_TOTAL_SCOPES: u8 = 13;
+const LIMIT_OPT_TRANSPORT_MAX_DIAGNOSTICS: u8 = 14;
+
+fn get_byte(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+fn set_byte(inout dst: Slice[u8], i: u64, v: u8) {
+    dst.try_set(i, v);
+}
+
+fn write_bytes(in s: Str, inout dst: Slice[u8]) -> u64 {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    if dst.len() < n {
+        return 0;
+    }
+    let mut i: u64 = 0;
+    while i < n {
+        set_byte(inout dst, i, get_byte(bytes, i));
+        i = i +% 1;
+    }
+    n
+}
+
+fn reverse_prefix(inout dst: Slice[u8], len: u64) {
+    if len <= 1 {
+        return;
+    }
+    let mut left: u64 = 0;
+    let mut right: u64 = len -% 1;
+    while left < right {
+        let tmp = get_byte(dst, left);
+        set_byte(inout dst, left, get_byte(dst, right));
+        set_byte(inout dst, right, tmp);
+        left = left +% 1;
+        right = right -% 1;
+    }
+}
+
+pub fn format_u64_decimal(val: u64, inout dst: Slice[u8]) -> u64 {
+    if dst.len() == 0 {
+        return 0;
+    }
+    if val == 0 {
+        set_byte(inout dst, 0, ASCII_ZERO);
+        return 1;
+    }
+    let mut n = val;
+    let mut len: u64 = 0;
+    while n > 0 {
+        if len >= dst.len() || len >= MAX_U64_DIGITS {
+            return 0;
+        }
+        let digit = wrapping_u8(n % DEC_BASE);
+        set_byte(inout dst, len, ASCII_ZERO +% digit);
+        len = len +% 1;
+        n = n / DEC_BASE;
+    }
+    reverse_prefix(inout dst, len);
+    len
+}
+
+pub fn format_u128_decimal(hi: u64, lo: u64, inout dst: Slice[u8]) -> u64 {
+    if hi == 0 {
+        return format_u64_decimal(lo, inout dst);
+    }
+    if dst.len() == 0 {
+        return 0;
+    }
+    let mut cur_hi = hi;
+    let mut cur_lo = lo;
+    let mut len: u64 = 0;
+    while cur_hi > 0 || cur_lo > 0 {
+        if len >= dst.len() || len >= MAX_U128_DIGITS {
+            return 0;
+        }
+        let q_hi = cur_hi / DEC_BASE;
+        let r_hi = cur_hi % DEC_BASE;
+        let lo_hi = wrapping_shr_u64(cur_lo, SHIFT_HALF_WORD);
+        let lo_lo = cur_lo & LOW_HALF_WORD_MASK;
+        let part1 = wrapping_shl_u64(r_hi, SHIFT_HALF_WORD) | lo_hi;
+        let q_mid = part1 / DEC_BASE;
+        let r_mid = part1 % DEC_BASE;
+        let part2 = wrapping_shl_u64(r_mid, SHIFT_HALF_WORD) | lo_lo;
+        let q_lo = part2 / DEC_BASE;
+        let r = part2 % DEC_BASE;
+        set_byte(inout dst, len, ASCII_ZERO +% wrapping_u8(r));
+        len = len +% 1;
+        cur_hi = q_hi;
+        cur_lo = wrapping_shl_u64(q_mid, SHIFT_HALF_WORD) | q_lo;
+    }
+    reverse_prefix(inout dst, len);
+    len
+}
+
+pub fn determinism_option_key(index: u8, inout dst: Slice[u8]) -> u64 {
+    if index == DET_OPT_WALL_CLOCK {
+        return write_bytes("determinism.wall-clock-ns", inout dst);
+    }
+    if index == DET_OPT_MONOTONIC {
+        return write_bytes("determinism.monotonic-ns", inout dst);
+    }
+    if index == DET_OPT_RANDOM_SEED {
+        return write_bytes("determinism.random-seed", inout dst);
+    }
+    0
+}
+
+pub fn limit_option_key(index: u8, inout dst: Slice[u8]) -> u64 {
+    if index == LIMIT_OPT_FUEL {
+        return write_bytes("limits.fuel", inout dst);
+    }
+    if index == LIMIT_OPT_MAX_MEMORY_BYTES {
+        return write_bytes("limits.max-memory-bytes", inout dst);
+    }
+    if index == LIMIT_OPT_MAX_TABLE_ELEMENTS {
+        return write_bytes("limits.max-table-elements", inout dst);
+    }
+    if index == LIMIT_OPT_MAX_INSTANCES {
+        return write_bytes("limits.max-instances", inout dst);
+    }
+    if index == LIMIT_OPT_MAX_MEMORIES {
+        return write_bytes("limits.max-memories", inout dst);
+    }
+    if index == LIMIT_OPT_MAX_TABLES {
+        return write_bytes("limits.max-tables", inout dst);
+    }
+    if index == LIMIT_OPT_MAX_STDIO_BYTES {
+        return write_bytes("limits.max-stdio-bytes", inout dst);
+    }
+    if index == LIMIT_OPT_MAX_OUTPUT_BYTES {
+        return write_bytes("limits.max-output-bytes", inout dst);
+    }
+    if index == LIMIT_OPT_MAX_OUTPUT_ENTRIES {
+        return write_bytes("limits.max-output-entries", inout dst);
+    }
+    if index == LIMIT_OPT_WALL_CLOCK_BACKSTOP_NS {
+        return write_bytes("limits.wall-clock-backstop-ns", inout dst);
+    }
+    if index == LIMIT_OPT_TRANSPORT_MAX_TOKENS {
+        return write_bytes("limits.transport.max-tokens", inout dst);
+    }
+    if index == LIMIT_OPT_TRANSPORT_MAX_TEXT_BYTES {
+        return write_bytes("limits.transport.max-text-bytes", inout dst);
+    }
+    if index == LIMIT_OPT_TRANSPORT_MAX_SCOPES_PER_TOKEN {
+        return write_bytes("limits.transport.max-scopes-per-token", inout dst);
+    }
+    if index == LIMIT_OPT_TRANSPORT_MAX_TOTAL_SCOPES {
+        return write_bytes("limits.transport.max-total-scopes", inout dst);
+    }
+    if index == LIMIT_OPT_TRANSPORT_MAX_DIAGNOSTICS {
+        return write_bytes("limits.transport.max-diagnostics", inout dst);
+    }
+    0
+}

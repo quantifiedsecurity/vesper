@@ -1,0 +1,504 @@
+// Quotation transport accounting: the budget, bound and delimiter checks of
+// `quote_transport::Limits::check_invocation`, `check_outcome` and the
+// validation pass of `unpack`. The Rust caller flattens each invocation or
+// packed result into word arrays and per-item validity flags (identifier
+// characters need Unicode tables, UTF-8 and token lexing run on the text), so
+// error precedence stays the order of the checks here.
+
+const U64_MAX: u64 = 18446744073709551615;
+
+// Positions of the limit fields in the `Limits` word array.
+const LIMIT_MAX_SLOTS: u64 = 0;
+const LIMIT_MAX_INPUT_TOKENS: u64 = 1;
+const LIMIT_MAX_INPUT_TEXT_BYTES: u64 = 2;
+const LIMIT_MAX_OUTPUT_ITEMS: u64 = 3;
+const LIMIT_MAX_SLOT_OCCURRENCES: u64 = 4;
+const LIMIT_MAX_COPIED_OUTPUT_TEXT_BYTES: u64 = 5;
+const LIMIT_MAX_DIAGNOSTICS: u64 = 6;
+const LIMIT_MAX_DIAGNOSTIC_TEXT_BYTES: u64 = 7;
+const LIMIT_MAX_DEPTH: u64 = 11;
+const LIMIT_MAX_INVOCATION_BYTES: u64 = 13;
+const LIMIT_MAX_WORK: u64 = 14;
+
+// Resource codes, in the order of `quote_transport::Resource`.
+const RES_SLOTS: u64 = 0;
+const RES_ARGUMENTS: u64 = 1;
+const RES_TOKENS: u64 = 2;
+const RES_TEXT: u64 = 4;
+const RES_ITEMS: u64 = 5;
+const RES_REFERENCES: u64 = 6;
+const RES_DIAGNOSTICS: u64 = 7;
+const RES_DIAGNOSTIC_TEXT: u64 = 8;
+const RES_DEPTH: u64 = 9;
+const RES_INVOCATION: u64 = 11;
+const RES_WORK: u64 = 12;
+
+// Status codes returned with a resource or zero.
+const QC_OK: u8 = 0;
+const QC_BUDGET: u8 = 1;
+const QC_SLOT: u8 = 2;
+const QC_SLICE: u8 = 3;
+const QC_UTF8: u8 = 4;
+const QC_TOKEN: u8 = 5;
+const QC_DELIMITERS: u8 = 6;
+const QC_ITEMS_IN_FAILURE: u8 = 7;
+
+// Token kind codes of the word arrays (the transport codes).
+const KIND_OPEN_PAREN: u64 = 1;
+const KIND_OPEN_BRACKET: u64 = 2;
+const KIND_OPEN_BRACE: u64 = 3;
+const KIND_CLOSE_PAREN: u64 = 4;
+const KIND_CLOSE_BRACKET: u64 = 5;
+const KIND_CLOSE_BRACE: u64 = 6;
+
+// Delimiter pair tags kept on the nesting stack.
+const PAIR_PAREN: u64 = 1;
+const PAIR_BRACKET: u64 = 2;
+const PAIR_BRACE: u64 = 3;
+
+// Item tags of an outcome or packed result.
+const ITEM_GENERATED: u64 = 0;
+
+const MAX_ARGUMENTS: u64 = 64;
+const CHECKED_TEXT_WORK_PER_BYTE: u64 = 2;
+const PACKED_TEXT_WORK_PER_BYTE: u64 = 4;
+// Longest text whose work charge still fits in a u64 at each rate.
+const CHECKED_TEXT_MAX_LEN: u64 = 9223372036854775807;
+const PACKED_TEXT_MAX_LEN: u64 = 4611686018427387903;
+
+const VFQI_HEADER_BYTES: u64 = 21;
+const VFQI_STRING_PREFIX_BYTES: u64 = 4;
+const VFQI_SLOT_BYTES: u64 = 5;
+const VFQI_TOKEN_BYTES: u64 = 19;
+
+fn word_at(in words: Slice[u64], idx: u64) -> u64 {
+    (words.try_get(idx)).unwrap_or(0)
+}
+
+fn flag_at(in flags: Slice[u8], idx: u64) -> bool {
+    (flags.try_get(idx)).unwrap_or(0) != 0
+}
+
+fn add_checked(a: u64, b: u64) -> Option[u64] {
+    if a > (U64_MAX -% b) {
+        Option::None
+    } else {
+        Option::Some(a +% b)
+    }
+}
+
+// `len * per_byte + extra` or `None` when it overflows.
+fn work_for(len: u64, max_len: u64, per_byte: u64, extra: u64) -> Option[u64] {
+    if len > max_len {
+        return Option::None;
+    }
+    add_checked(len *% per_byte, extra)
+}
+
+// Delimiter pair index of an open or close kind code.
+fn delimiter_code(kind: u64) -> u64 {
+    if kind == KIND_OPEN_PAREN || kind == KIND_CLOSE_PAREN {
+        PAIR_PAREN
+    } else if kind == KIND_OPEN_BRACKET || kind == KIND_CLOSE_BRACKET {
+        PAIR_BRACKET
+    } else {
+        PAIR_BRACE
+    }
+}
+
+fn is_open(kind: u64) -> bool {
+    kind == KIND_OPEN_PAREN || kind == KIND_OPEN_BRACKET || kind == KIND_OPEN_BRACE
+}
+
+fn is_close(kind: u64) -> bool {
+    kind == KIND_CLOSE_PAREN || kind == KIND_CLOSE_BRACKET || kind == KIND_CLOSE_BRACE
+}
+
+// Checks one invocation. `slot_token_counts[i]` tokens of the flat token
+// arrays belong to slot `i`. `token_valid[i]` is the lexical verdict of
+// `valid_token` for token `i`.
+pub fn quote_check_invocation(
+    in limits: Slice[u64],
+    entry_len: u64,
+    in arg_lens: Slice[u64],
+    in slot_token_counts: Slice[u64],
+    in token_kinds: Slice[u64],
+    in token_lens: Slice[u64],
+    in token_valid: Slice[u8],
+) -> (u8, u64) {
+    let max_text = word_at(in limits, LIMIT_MAX_INPUT_TEXT_BYTES);
+    let max_depth = word_at(in limits, LIMIT_MAX_DEPTH);
+    let slot_count = slot_token_counts.len();
+    if slot_count > word_at(in limits, LIMIT_MAX_SLOTS) {
+        return (QC_BUDGET, RES_SLOTS);
+    }
+    let arg_count = arg_lens.len();
+    if arg_count > MAX_ARGUMENTS {
+        return (QC_BUDGET, RES_ARGUMENTS);
+    }
+    let mut work = word_at(in limits, LIMIT_MAX_WORK);
+    if entry_len > work {
+        return (QC_BUDGET, RES_WORK);
+    }
+    work = work -% entry_len;
+    let mut text = entry_len;
+    for i in 0..arg_count {
+        let alen = word_at(in arg_lens, i);
+        text = match add_checked(text, alen) {
+            Option::Some(v) => v,
+            Option::None => return (QC_BUDGET, RES_TEXT),
+        };
+        if text > max_text {
+            return (QC_BUDGET, RES_TEXT);
+        }
+        let charge = alen +% 1;
+        if charge > work {
+            return (QC_BUDGET, RES_WORK);
+        }
+        work = work -% charge;
+    }
+    let max_tokens = word_at(in limits, LIMIT_MAX_INPUT_TOKENS);
+    let mut tokens: u64 = 0;
+    let mut cursor: u64 = 0;
+    for s in 0..slot_count {
+        if work == 0 {
+            return (QC_BUDGET, RES_WORK);
+        }
+        work = work -% 1;
+        let in_slot = word_at(in slot_token_counts, s);
+        tokens = match add_checked(tokens, in_slot) {
+            Option::Some(v) => v,
+            Option::None => return (QC_BUDGET, RES_TOKENS),
+        };
+        if tokens > max_tokens {
+            return (QC_BUDGET, RES_TOKENS);
+        }
+        let mut stack = ChunkSeq::new[u64]();
+        let mut depth: u64 = 0;
+        for _ in 0..in_slot {
+            let tlen = word_at(in token_lens, cursor);
+            text = match add_checked(text, tlen) {
+                Option::Some(v) => v,
+                Option::None => return (QC_BUDGET, RES_TEXT),
+            };
+            if text > max_text {
+                return (QC_BUDGET, RES_TEXT);
+            }
+            let charge = match work_for(tlen, CHECKED_TEXT_MAX_LEN, CHECKED_TEXT_WORK_PER_BYTE, 1) {
+                Option::Some(v) => v,
+                Option::None => return (QC_BUDGET, RES_WORK),
+            };
+            if charge > work {
+                return (QC_BUDGET, RES_WORK);
+            }
+            work = work -% charge;
+            if !flag_at(in token_valid, cursor) {
+                return (QC_TOKEN, 0);
+            }
+            let kind = word_at(in token_kinds, cursor);
+            if is_open(kind) {
+                if (depth +% 1) > max_depth {
+                    return (QC_BUDGET, RES_DEPTH);
+                }
+                stack.push(delimiter_code(kind));
+                depth = depth +% 1;
+            } else if is_close(kind) {
+                let top = match stack.pop() {
+                    Option::Some(v) => v,
+                    Option::None => return (QC_DELIMITERS, 0),
+                };
+                if top != delimiter_code(kind) {
+                    return (QC_DELIMITERS, 0);
+                }
+                depth = depth -% 1;
+            }
+            cursor = cursor +% 1;
+        }
+        if depth != 0 {
+            return (QC_DELIMITERS, 0);
+        }
+    }
+    if text > max_text {
+        return (QC_BUDGET, RES_TEXT);
+    }
+    let encoded = match encoded_size(entry_len, in arg_lens, slot_count, in token_lens) {
+        Option::Some(v) => v,
+        Option::None => return (QC_BUDGET, RES_INVOCATION),
+    };
+    if encoded > word_at(in limits, LIMIT_MAX_INVOCATION_BYTES) {
+        return (QC_BUDGET, RES_INVOCATION);
+    }
+    if encoded > work {
+        return (QC_BUDGET, RES_WORK);
+    }
+    (QC_OK, 0)
+}
+
+// Exact VFQI/schema1 canonical invocation length.
+fn encoded_size(
+    entry_len: u64,
+    in arg_lens: Slice[u64],
+    slot_count: u64,
+    in token_lens: Slice[u64],
+) -> Option[u64] {
+    let mut n = match add_checked(VFQI_HEADER_BYTES, entry_len) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    for i in 0..arg_lens.len() {
+        let item = match add_checked(VFQI_STRING_PREFIX_BYTES, word_at(in arg_lens, i)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        n = match add_checked(n, item) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+    }
+    for _ in 0..slot_count {
+        n = match add_checked(n, VFQI_SLOT_BYTES) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+    }
+    for i in 0..token_lens.len() {
+        let item = match add_checked(VFQI_TOKEN_BYTES, word_at(in token_lens, i)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        n = match add_checked(n, item) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+    }
+    Option::Some(n)
+}
+
+// Checks one outcome of `slots` input slots. Item `i` is a generated token of
+// `item_values[i]` text bytes when `item_tags[i]` is `ITEM_GENERATED`, else a
+// reference to input slot `item_values[i]`.
+pub fn quote_check_outcome(
+    in limits: Slice[u64],
+    slots: u64,
+    failed: bool,
+    in item_tags: Slice[u64],
+    in item_values: Slice[u64],
+    in item_valid: Slice[u8],
+    in diag_lens: Slice[u64],
+) -> (u8, u64) {
+    if slots > word_at(in limits, LIMIT_MAX_SLOTS) {
+        return (QC_BUDGET, RES_SLOTS);
+    }
+    let item_count = item_tags.len();
+    if item_count > word_at(in limits, LIMIT_MAX_OUTPUT_ITEMS) {
+        return (QC_BUDGET, RES_ITEMS);
+    }
+    let diag_count = diag_lens.len();
+    if diag_count > word_at(in limits, LIMIT_MAX_DIAGNOSTICS) {
+        return (QC_BUDGET, RES_DIAGNOSTICS);
+    }
+    if failed && item_count != 0 {
+        return (QC_ITEMS_IN_FAILURE, 0);
+    }
+    let max_copied = word_at(in limits, LIMIT_MAX_COPIED_OUTPUT_TEXT_BYTES);
+    let max_occurrences = word_at(in limits, LIMIT_MAX_SLOT_OCCURRENCES);
+    let mut text: u64 = 0;
+    let mut refs: u64 = 0;
+    let mut work = word_at(in limits, LIMIT_MAX_WORK);
+    for i in 0..item_count {
+        if work == 0 {
+            return (QC_BUDGET, RES_WORK);
+        }
+        work = work -% 1;
+        let value = word_at(in item_values, i);
+        if word_at(in item_tags, i) == ITEM_GENERATED {
+            text = match add_checked(text, value) {
+                Option::Some(v) => v,
+                Option::None => return (QC_BUDGET, RES_TEXT),
+            };
+            if text > max_copied {
+                return (QC_BUDGET, RES_TEXT);
+            }
+            let charge = match work_for(
+                value,
+                CHECKED_TEXT_MAX_LEN,
+                CHECKED_TEXT_WORK_PER_BYTE,
+                0,
+            ) {
+                Option::Some(v) => v,
+                Option::None => return (QC_BUDGET, RES_WORK),
+            };
+            if charge > work {
+                return (QC_BUDGET, RES_WORK);
+            }
+            work = work -% charge;
+            if !flag_at(in item_valid, i) {
+                return (QC_TOKEN, 0);
+            }
+        } else {
+            if value >= slots {
+                return (QC_SLOT, 0);
+            }
+            refs = match add_checked(refs, 1) {
+                Option::Some(v) => v,
+                Option::None => return (QC_BUDGET, RES_REFERENCES),
+            };
+            if refs > max_occurrences {
+                return (QC_BUDGET, RES_REFERENCES);
+            }
+        }
+    }
+    let max_diag_text = word_at(in limits, LIMIT_MAX_DIAGNOSTIC_TEXT_BYTES);
+    let mut diag_text: u64 = 0;
+    for i in 0..diag_count {
+        let dlen = word_at(in diag_lens, i);
+        diag_text = match add_checked(diag_text, dlen) {
+            Option::Some(v) => v,
+            Option::None => return (QC_BUDGET, RES_DIAGNOSTIC_TEXT),
+        };
+        if diag_text > max_diag_text {
+            return (QC_BUDGET, RES_DIAGNOSTIC_TEXT);
+        }
+        let charge = dlen +% 1;
+        if charge > work {
+            return (QC_BUDGET, RES_WORK);
+        }
+        work = work -% charge;
+    }
+    (QC_OK, 0)
+}
+
+// Validation pass of `Limits::unpack` over a packed result whose text table
+// holds `text_len` bytes. A generated item `i` has its text at
+// `item_values[2 * i]` (offset) and `item_values[2 * i + 1]` (length); a
+// reference to input slot `s` has `item_values[2 * i] == s`. `item_valid[i]`
+// is 1 when the generated text is UTF-8 and a lexically valid token,
+// 2 when it is UTF-8 but not a valid token, and 0 when it is not UTF-8.
+// Diagnostic `i` has its message at `diag_slices[2 * i]` and
+// `diag_slices[2 * i + 1]`; `diag_utf8[i]` says whether it is UTF-8.
+const VALID_TOKEN: u8 = 1;
+const VALID_UTF8_ONLY: u8 = 2;
+const SLICE_WORDS: u64 = 2;
+
+pub fn quote_check_packed(
+    in limits: Slice[u64],
+    slots: u64,
+    failed: bool,
+    text_len: u64,
+    in item_tags: Slice[u64],
+    in item_values: Slice[u64],
+    in item_valid: Slice[u8],
+    in diag_slices: Slice[u64],
+    in diag_utf8: Slice[u8],
+) -> (u8, u64) {
+    if slots > word_at(in limits, LIMIT_MAX_SLOTS) {
+        return (QC_BUDGET, RES_SLOTS);
+    }
+    let item_count = item_tags.len();
+    if item_count > word_at(in limits, LIMIT_MAX_OUTPUT_ITEMS) {
+        return (QC_BUDGET, RES_ITEMS);
+    }
+    let diag_count = diag_slices.len() / SLICE_WORDS;
+    if diag_count > word_at(in limits, LIMIT_MAX_DIAGNOSTICS) {
+        return (QC_BUDGET, RES_DIAGNOSTICS);
+    }
+    let max_copied = word_at(in limits, LIMIT_MAX_COPIED_OUTPUT_TEXT_BYTES);
+    let max_diag_text = word_at(in limits, LIMIT_MAX_DIAGNOSTIC_TEXT_BYTES);
+    let table_cap = match add_checked(max_copied, max_diag_text) {
+        Option::Some(v) => v,
+        Option::None => return (QC_BUDGET, RES_TEXT),
+    };
+    if text_len > table_cap {
+        return (QC_BUDGET, RES_TEXT);
+    }
+    if failed && item_count != 0 {
+        return (QC_ITEMS_IN_FAILURE, 0);
+    }
+    let max_occurrences = word_at(in limits, LIMIT_MAX_SLOT_OCCURRENCES);
+    let mut copied: u64 = 0;
+    let mut refs: u64 = 0;
+    let mut work = word_at(in limits, LIMIT_MAX_WORK);
+    for i in 0..item_count {
+        if work == 0 {
+            return (QC_BUDGET, RES_WORK);
+        }
+        work = work -% 1;
+        let first = word_at(in item_values, i *% SLICE_WORDS);
+        if word_at(in item_tags, i) == ITEM_GENERATED {
+            let len = word_at(in item_values, (i *% SLICE_WORDS) +% 1);
+            match add_checked(first, len) {
+                Option::Some(end) => {
+                    if end > text_len {
+                        return (QC_SLICE, 0);
+                    }
+                }
+                Option::None => return (QC_SLICE, 0),
+            }
+            copied = match add_checked(copied, len) {
+                Option::Some(v) => v,
+                Option::None => return (QC_BUDGET, RES_TEXT),
+            };
+            if copied > max_copied {
+                return (QC_BUDGET, RES_TEXT);
+            }
+            let charge = match work_for(len, PACKED_TEXT_MAX_LEN, PACKED_TEXT_WORK_PER_BYTE, 0) {
+                Option::Some(v) => v,
+                Option::None => return (QC_BUDGET, RES_WORK),
+            };
+            if charge > work {
+                return (QC_BUDGET, RES_WORK);
+            }
+            work = work -% charge;
+            let verdict = (item_valid.try_get(i)).unwrap_or(0);
+            if verdict != VALID_TOKEN && verdict != VALID_UTF8_ONLY {
+                return (QC_UTF8, 0);
+            }
+            if verdict != VALID_TOKEN {
+                return (QC_TOKEN, 0);
+            }
+        } else {
+            if first >= slots {
+                return (QC_SLOT, 0);
+            }
+            refs = match add_checked(refs, 1) {
+                Option::Some(v) => v,
+                Option::None => return (QC_BUDGET, RES_REFERENCES),
+            };
+            if refs > max_occurrences {
+                return (QC_BUDGET, RES_REFERENCES);
+            }
+        }
+    }
+    let mut diag_text: u64 = 0;
+    for i in 0..diag_count {
+        let offset = word_at(in diag_slices, i *% SLICE_WORDS);
+        let len = word_at(in diag_slices, (i *% SLICE_WORDS) +% 1);
+        match add_checked(offset, len) {
+            Option::Some(end) => {
+                if end > text_len {
+                    return (QC_SLICE, 0);
+                }
+            }
+            Option::None => return (QC_SLICE, 0),
+        }
+        diag_text = match add_checked(diag_text, len) {
+            Option::Some(v) => v,
+            Option::None => return (QC_BUDGET, RES_DIAGNOSTIC_TEXT),
+        };
+        if diag_text > max_diag_text {
+            return (QC_BUDGET, RES_DIAGNOSTIC_TEXT);
+        }
+        let charge = match work_for(len, PACKED_TEXT_MAX_LEN, PACKED_TEXT_WORK_PER_BYTE, 1) {
+            Option::Some(v) => v,
+            Option::None => return (QC_BUDGET, RES_WORK),
+        };
+        if charge > work {
+            return (QC_BUDGET, RES_WORK);
+        }
+        work = work -% charge;
+        if !flag_at(in diag_utf8, i) {
+            return (QC_UTF8, 0);
+        }
+    }
+    (QC_OK, 0)
+}

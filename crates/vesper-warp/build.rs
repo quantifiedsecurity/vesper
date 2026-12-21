@@ -16,6 +16,9 @@ fn main() {
             .fold(port, |port, (_, from, to)| port.edit(from, to))
     };
     port.build();
+    vesper_port_harness::Port::new("warp_streams", "../../packages/vesper-warp-streams")
+        .binding("port/streams_binding.rs")
+        .build();
 }
 
 /// The divergence check: one wrong line per ported module (mirrored in

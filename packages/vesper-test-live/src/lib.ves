@@ -1,0 +1,743 @@
+// Helpers for command-line tests that run the compiler under test and check what it did.
+//
+// A test gets a scratch directory (`with_scratch` in @vesper-test/blackbox), writes files into
+// it with `put`, runs the compiler there with `run_words` (arguments and environment given as
+// words separated by a space), and checks the status, the text and the JSON it printed. `at`
+// finds a value of a JSON document by a path of `.`-separated keys and array positions; the
+// `json_*` predicates test it. `check` reports a failed check on standard error and passes the
+// verdict on, so a test is a chain of `&&`.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, create_dir_all, exists, read, write, write_stderr};
+use @vesper-test/blackbox::{
+    BlackBoxProc,
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    end_input,
+    finish,
+    prepare,
+    run,
+    set_env,
+    start_piped,
+    write_bytes,
+};
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    NULL,
+    NUMBER,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    field,
+    i64_value,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    root,
+    str_is,
+    u64_value,
+};
+
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 4194304;
+const STDIN_TIMEOUT_MS: u64 = 10000;
+const SPACE: u8 = 32;
+const DOT: u8 = 46;
+const EQUALS: u8 = 61;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+const FRAME_HEADER: Str = "Content-Length: ";
+const FRAME_BREAK: Str = "\r\n\r\n";
+const BUILD_UI_VARIABLE: Str = "VESPER_BUILD_UI";
+const BUILD_UI_VALUE: Str = "simple";
+const NO_TEST_CACHE_VARIABLE: Str = "VESPER_NO_TEST_CACHE";
+const NO_TEST_CACHE_VALUE: Str = "1";
+const PATH_VARIABLE: Str = "PATH";
+const TOOL_DIRECTORY: Str = "/bin";
+const TOOL_PACKAGE: Str = "/packages/vesper-tool-";
+const TOOL_PREFIX: Str = "/vesper-";
+const HOME_VARIABLE: Str = "HOME";
+const HOME_ASSIGNMENT: Str = "HOME=";
+const MISSING: u64 = 18446744073709551615;
+const SLASH: u8 = 47;
+
+fn byte(in d: Slice[u8], i: u64) -> u8 {
+    d.try_get(i).unwrap_or(0)
+}
+
+// Whether `needle` occurs in `data` at `at`.
+fn starts_with_at(in data: Slice[u8], at: u64, in needle: Slice[u8]) -> bool {
+    let end = at +% needle.len();
+    !needle.is_empty() && end <= data.len() && data[at..end].eq(in needle)
+}
+
+// Whether `needle` occurs in `data`.
+pub fn contains(in data: Slice[u8], in needle: Slice[u8]) -> bool {
+    for i in 0..data.len() {
+        if starts_with_at(in data, i, in needle) {
+            return true;
+        }
+    }
+    false
+}
+
+// `n` in decimal.
+pub fn number_text(n: u64) -> String {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = n;
+    if rest == 0 {
+        digits.push(DIGIT_ZERO);
+    }
+    while rest > 0 {
+        digits.push(DIGIT_ZERO +% wrapping_u8(rest % DECIMAL_BASE));
+        rest = rest / DECIMAL_BASE;
+    }
+    let mut ordered = ChunkSeq::new[u8]();
+    for k in 0..digits.len() {
+        ordered.push(byte(in digits.as_slice(), digits.len() -% 1 -% k));
+    }
+    String::from_utf8(in ordered.as_slice()).unwrap_or(String::new())
+}
+
+// What the run printed on standard output and then on standard error.
+pub fn printed_text(in output: Captured) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in output.stdout_bytes.as_slice());
+    text.extend(in output.stderr_bytes.as_slice());
+    text
+}
+
+// How many times `needle` occurs in `data`, without overlapping.
+pub fn count_in(in data: Slice[u8], in needle: Slice[u8]) -> u64 {
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    while i < data.len() {
+        if starts_with_at(in data, i, in needle) {
+            count = count +% 1;
+            i = i +% needle.len();
+        } else {
+            i = i +% 1;
+        }
+    }
+    count
+}
+
+// The rest of the line after the first (or, with `last`, the last) occurrence of `marker` in
+// `data`, without the line end; empty when there is none.
+pub fn after_marker(in data: Slice[u8], in marker: Str, last: bool) -> String {
+    let needle = marker.as_bytes();
+    let mut found = MISSING;
+    for i in 0..data.len() {
+        if starts_with_at(in data, i, in needle) && (last || found == MISSING) {
+            found = i;
+        }
+    }
+    if found == MISSING {
+        return String::new();
+    }
+    let start = found +% needle.len();
+    let mut end = start;
+    while end < data.len()
+        && byte(in data, end) != LINE_FEED
+        && byte(in data, end) != CARRIAGE_RETURN
+    {
+        end = end +% 1;
+    }
+    String::from_utf8(in data[start..end]).unwrap_or(String::new())
+}
+
+// Says on standard error what a failed check was; passes `ok` on.
+pub fn check(ok: bool, in what: Str) -> bool eff [Ffi[StdFs]] {
+    if !ok {
+        let mut note = ChunkSeq::new[u8]();
+        note.extend(in "check failed: ".as_bytes());
+        note.extend(in what.as_bytes());
+        note.push(LINE_FEED);
+        handle Fail[IoError] in {
+            write_stderr(in note.as_slice());
+        } with {
+            return _ => (),
+            raise(_, _) => (),
+        }
+    }
+    ok
+}
+
+// Says on standard error what a failed check was and what the run printed; passes `ok` on.
+pub fn check_output(ok: bool, in what: Str, in output: Captured) -> bool eff [Ffi[StdFs]] {
+    if !ok {
+        let mut note = ChunkSeq::new[u8]();
+        note.extend(in "stdout=".as_bytes());
+        note.extend(in output.stdout_bytes.as_slice());
+        note.extend(in " stderr=".as_bytes());
+        note.extend(in output.stderr_bytes.as_slice());
+        note.push(LINE_FEED);
+        handle Fail[IoError] in {
+            write_stderr(in note.as_slice());
+        } with {
+            return _ => (),
+            raise(_, _) => (),
+        }
+    }
+    check(ok, in what)
+}
+
+// Writes the file `name` of the directory `dir`.
+pub fn put(in dir: Str, in name: Str, in text: Str) -> bool eff [Ffi[StdFs]] {
+    let mut location = String::new();
+    location.push_str(in dir);
+    location.push_str(in "/");
+    location.push_str(in name);
+    handle Fail[IoError] in {
+        // A name below a directory gets the directory.
+        let mut slash: u64 = 0;
+        let name_bytes = name.as_bytes();
+        for i in 0..name_bytes.len() {
+            if byte(in name_bytes, i) == SLASH {
+                slash = i;
+            }
+        }
+        if slash != 0 {
+            let mut parent = String::new();
+            parent.push_str(in dir);
+            parent.push_str(in "/");
+            if let Option::Some(sub) = String::from_utf8(in name_bytes[0..slash]) {
+                parent.push_str(in sub.as_str());
+            }
+            create_dir_all(in parent.as_str());
+        }
+        write(in location.as_str(), in text.as_bytes());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+// Passes the variable `name` of this process to the command, if it is set.
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+// The command `compiler` in `dir` with the arguments `words` and the environment words
+// `NAME=value` of `env`, each list separated by single spaces. `HOME` is `dir` unless `env`
+// names it, so the run keeps its caches in the scratch directory.
+fn command(
+    in compiler: Str,
+    in dir: Str,
+    in words: Str,
+    in env: Str,
+    cached: bool,
+) -> Option[CommandSpec] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
+    // `vesper test` serves no verdict from the cache unless the check is about it.
+    if !cached {
+        good = good
+            && set_env(inout spec, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE)
+                == Result::Ok(());
+    }
+    // The tools built into `dir/bin` come first on PATH, so `vesper <tool>` finds them.
+    let mut search = String::new();
+    search.push_str(in dir);
+    search.push_str(in TOOL_DIRECTORY);
+    if let Option::Some(inherited) = var(in PATH_VARIABLE) {
+        search.push_str(in ":");
+        search.push_str(in inherited.as_str());
+    }
+    good = good && set_env(inout spec, in PATH_VARIABLE, in search.as_str()) == Result::Ok(());
+    if !contains(in env.as_bytes(), in HOME_ASSIGNMENT.as_bytes()) {
+        good = good && set_env(inout spec, in HOME_VARIABLE, in dir) == Result::Ok(());
+    }
+    let assignments = env.as_bytes();
+    let mut at: u64 = 0;
+    while at < assignments.len() {
+        let mut end = at;
+        while end < assignments.len() && byte(in assignments, end) != SPACE {
+            end = end +% 1;
+        }
+        let mut equals = at;
+        while equals < end && byte(in assignments, equals) != EQUALS {
+            equals = equals +% 1;
+        }
+        match (
+            String::from_utf8(in assignments[at..equals]),
+            String::from_utf8(in assignments[(equals +% 1)..end]),
+        ) {
+            (Option::Some(name), Option::Some(value)) => {
+                good = good
+                    && equals < end
+                    && set_env(inout spec, in name.as_str(), in value.as_str()) == Result::Ok(());
+            },
+            _ => good = false,
+        }
+        at = end +% 1;
+    }
+    let arguments = words.as_bytes();
+    let mut from: u64 = 0;
+    while from < arguments.len() {
+        let mut stop = from;
+        while stop < arguments.len() && byte(in arguments, stop) != SPACE {
+            stop = stop +% 1;
+        }
+        match String::from_utf8(in arguments[from..stop]) {
+            Option::Some(text) => {
+                good = good && add_arg(inout spec, in text.as_str()) == Result::Ok(());
+            },
+            Option::None => good = false,
+        }
+        from = stop +% 1;
+    }
+    if good {
+        Option::Some(spec)
+    } else {
+        discard(sink spec);
+        Option::None
+    }
+}
+
+// Starts the compiler in `dir` with the arguments `words` and the environment words `env`, its
+// standard input open for frames (`write_frame`, `read_frame_timeout` in @vesper-test/blackbox).
+pub fn start_words(
+    in compiler: Str,
+    in dir: Str,
+    in words: Str,
+    in env: Str,
+) -> Option[BlackBoxProc] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let spec = match command(in compiler, in dir, in words, in env, false) {
+        Option::Some(spec) => spec,
+        Option::None => return Option::None,
+    };
+    match start_piped(sink spec) {
+        Result::Ok(proc) => Option::Some(proc),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Builds the tool `name` (`bench`, `fuzz`) of the repository `repo` into `dir`, where `vesper <tool>`
+// finds it for the runs of the compiler in `dir`.
+pub fn build_tool(in compiler: Str, in repo: Str, in dir: Str, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut tools = String::new();
+    tools.push_str(in dir);
+    tools.push_str(in TOOL_DIRECTORY);
+    let mut words = String::new();
+    words.push_str(in "build ");
+    words.push_str(in repo);
+    words.push_str(in TOOL_PACKAGE);
+    words.push_str(in name);
+    words.push_str(in " -o ");
+    words.push_str(in tools.as_str());
+    words.push_str(in TOOL_PREFIX);
+    words.push_str(in name);
+    let made = handle Fail[IoError] in {
+        create_dir_all(in tools.as_str());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if !made {
+        return false;
+    }
+    match run_words(in compiler, in dir, in words.as_str(), in "", in "".as_bytes()) {
+        Option::Some(output) => succeeded(in output),
+        Option::None => false,
+    }
+}
+
+// `text` with every `from` replaced by `to`.
+pub fn replaced(in text: Str, in from: Str, in to: Str) -> String {
+    let bytes = text.as_bytes();
+    let needle = from.as_bytes();
+    let mut result = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        if starts_with_at(in bytes, at, in needle) {
+            result.extend(in to.as_bytes());
+            at = at +% needle.len();
+        } else {
+            result.push(byte(in bytes, at));
+            at = at +% 1;
+        }
+    }
+    String::from_utf8(in result.as_slice()).unwrap_or(String::new())
+}
+
+// Whether `dir`'s file `name` exists.
+pub fn present(in dir: Str, in name: Str) -> bool eff [Ffi[StdFs]] {
+    let mut location = String::new();
+    location.push_str(in dir);
+    location.push_str(in "/");
+    location.push_str(in name);
+    exists(in location.as_str())
+}
+
+// Whether `dir`'s file `name` still holds `text`.
+pub fn unchanged(in dir: Str, in name: Str, in text: Str) -> bool eff [Ffi[StdFs]] {
+    let mut location = String::new();
+    location.push_str(in dir);
+    location.push_str(in "/");
+    location.push_str(in name);
+    handle Fail[IoError] in {
+        read(in location.as_str()).as_slice().eq(in text.as_bytes())
+    } with {
+        return same => same,
+        raise(_, _) => false,
+    }
+}
+
+// Whether the string at `path` is one of the `choices`, separated by spaces.
+pub fn is_one_of(in doc: Doc, in path: Str, in choices: Str) -> bool {
+    let bytes = choices.as_bytes();
+    let mut from: u64 = 0;
+    while from <= bytes.len() {
+        let mut stop = from;
+        while stop < bytes.len() && byte(in bytes, stop) != SPACE {
+            stop = stop +% 1;
+        }
+        let node = at(in doc, in path);
+        if node != MISSING && str_is(in doc, node, in bytes[from..stop]) {
+            return true;
+        }
+        from = stop +% 1;
+    }
+    false
+}
+
+// Runs the compiler in `dir` with the arguments `words` (separated by spaces), the environment
+// words `env` and `stdin` fed to it.
+pub fn run_words(
+    in compiler: Str,
+    in dir: Str,
+    in words: Str,
+    in env: Str,
+    in stdin: Slice[u8],
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    run_in(in compiler, in dir, in words, in env, in stdin, false)
+}
+
+// Like `run_words`, with `vesper test`'s verdict cache enabled (under the `HOME` of the run).
+pub fn run_cached_words(
+    in compiler: Str,
+    in dir: Str,
+    in words: Str,
+    in env: Str,
+    in stdin: Slice[u8],
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    run_in(in compiler, in dir, in words, in env, in stdin, true)
+}
+
+fn run_in(
+    in compiler: Str,
+    in dir: Str,
+    in words: Str,
+    in env: Str,
+    in stdin: Slice[u8],
+    cached: bool,
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let spec = match command(in compiler, in dir, in words, in env, cached) {
+        Option::Some(spec) => spec,
+        Option::None => return Option::None,
+    };
+    if stdin.is_empty() {
+        return match run(sink spec) {
+            Result::Ok(output) => Option::Some(output),
+            Result::Err(_) => Option::None,
+        };
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(proc) => proc,
+        Result::Err(_) => return Option::None,
+    };
+    let fed = write_bytes(inout proc, in stdin, STDIN_TIMEOUT_MS);
+    end_input(inout proc);
+    match finish(sink proc) {
+        Result::Ok(output) => if fed == Result::Ok(()) {
+            Option::Some(output)
+        } else {
+            Option::None
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Whether the run exited by itself with status 0.
+pub fn succeeded(in output: Captured) -> bool {
+    match output.completion {
+        Completion::Exited(s) => s.exited && s.code == 0,
+        _ => false,
+    }
+}
+
+// Whether the run exited by itself with a status other than 0.
+pub fn failed(in output: Captured) -> bool {
+    match output.completion {
+        Completion::Exited(s) => s.exited && s.code != 0,
+        _ => false,
+    }
+}
+
+// The JSON document the run printed.
+pub fn printed(in output: Captured) -> Doc {
+    parse(in output.stdout_bytes.as_slice())
+}
+
+// The value of `doc` at `path`: keys and array positions separated by `.`. `MISSING` when
+// there is none.
+pub fn at(in doc: Doc, in path: Str) -> u64 {
+    // A document that did not parse as exactly one value answers nothing.
+    if @vesper/json-doc::json::failed(in doc) {
+        return MISSING;
+    }
+    let bytes = path.as_bytes();
+    let mut node = root(in doc);
+    let mut from: u64 = 0;
+    while from <= bytes.len() && node != NONE && node != MISSING {
+        let mut stop = from;
+        while stop < bytes.len() && byte(in bytes, stop) != DOT {
+            stop = stop +% 1;
+        }
+        let step = bytes[from..stop];
+        let mut numeric = !step.is_empty();
+        let mut position: u64 = 0;
+        for i in 0..step.len() {
+            let b = byte(in step, i);
+            numeric = numeric && b >= DIGIT_ZERO && b <= DIGIT_NINE;
+            position = position *% DECIMAL_BASE +% (widen_u64(b) -% widen_u64(DIGIT_ZERO));
+        }
+        if kind(in doc, node) == ARRAY && numeric {
+            node = if position < items(in doc, node) {
+                item(in doc, node, position)
+            } else {
+                MISSING
+            };
+        } else {
+            match String::from_utf8(in step) {
+                Option::Some(key) => {
+                    let found = field(in doc, node, in key.as_str());
+                    node = if found == NONE { MISSING } else { found };
+                },
+                Option::None => node = MISSING,
+            }
+        }
+        from = stop +% 1;
+    }
+    node
+}
+
+// Whether there is a value at `path`.
+pub fn has(in doc: Doc, in path: Str) -> bool {
+    at(in doc, in path) != MISSING
+}
+
+// Whether the value at `path` is the string `expected`.
+pub fn is_str(in doc: Doc, in path: Str, in expected: Str) -> bool {
+    let node = at(in doc, in path);
+    node != MISSING && str_is(in doc, node, in expected.as_bytes())
+}
+
+// Whether the value at `path` is the unsigned integer `expected`.
+pub fn is_u64(in doc: Doc, in path: Str, expected: u64) -> bool {
+    let node = at(in doc, in path);
+    node != MISSING && u64_value(in doc, node) == Option::Some(expected)
+}
+
+// Whether the value at `path` is the boolean `expected`.
+pub fn is_bool(in doc: Doc, in path: Str, expected: bool) -> bool {
+    let node = at(in doc, in path);
+    node != MISSING && kind(in doc, node) == BOOL && is_true(in doc, node) == expected
+}
+
+// Whether the value at `path` is `null`.
+pub fn is_null(in doc: Doc, in path: Str) -> bool {
+    let node = at(in doc, in path);
+    node != MISSING && kind(in doc, node) == NULL
+}
+
+// Whether the value at `path` is a string.
+pub fn is_string(in doc: Doc, in path: Str) -> bool {
+    let node = at(in doc, in path);
+    node != MISSING && kind(in doc, node) == STRING
+}
+
+// Whether the value at `path` is a number.
+pub fn is_number(in doc: Doc, in path: Str) -> bool {
+    let node = at(in doc, in path);
+    node != MISSING && kind(in doc, node) == NUMBER
+}
+
+// The unsigned integer at `path`, or 0.
+pub fn u64_at(in doc: Doc, in path: Str) -> u64 {
+    let node = at(in doc, in path);
+    if node == MISSING {
+        0
+    } else {
+        u64_value(in doc, node).unwrap_or(0)
+    }
+}
+
+// The number of items of the array at `path` (0 when it is not one).
+pub fn length(in doc: Doc, in path: Str) -> u64 {
+    let node = at(in doc, in path);
+    if node == MISSING {
+        0
+    } else {
+        items(in doc, node)
+    }
+}
+
+// The unsigned integer a string at `path` holds in decimal, or 0.
+pub fn decimal_string(in doc: Doc, in path: Str) -> u64 {
+    let node = at(in doc, in path);
+    if node == MISSING || kind(in doc, node) != STRING {
+        return 0;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    put_str_of(inout text, in doc, node);
+    let digits = text.as_slice();
+    let mut value: u64 = 0;
+    for i in 0..digits.len() {
+        let c = byte(in digits, i);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return 0;
+        }
+        value = value *% DECIMAL_BASE +% (widen_u64(c) -% widen_u64(DIGIT_ZERO));
+    }
+    value
+}
+
+// Whether the values at two paths of two documents are equal.
+pub fn same_value(in left: Doc, in a: Str, in right: Doc, in b: Str) -> bool {
+    let x = at(in left, in a);
+    let y = at(in right, in b);
+    x != MISSING && y != MISSING && equal_nodes(in left, x, in right, y)
+}
+
+// Whether two values are equal as JSON.
+fn equal_nodes(in left: Doc, x: u64, in right: Doc, y: u64) -> bool {
+    let k = kind(in left, x);
+    if k != kind(in right, y) {
+        return false;
+    }
+    if k == ARRAY {
+        if items(in left, x) != items(in right, y) {
+            return false;
+        }
+        for i in 0..items(in left, x) {
+            if !equal_nodes(in left, item(in left, x, i), in right, item(in right, y, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if k == OBJECT {
+        let n = entries(in left, x);
+        if n != entries(in right, y) {
+            return false;
+        }
+        for i in 0..n {
+            let mut name = ChunkSeq::new[u8]();
+            put_str_of(inout name, in left, entry_key(in left, x, i));
+            let key = match String::from_utf8(in name.as_slice()) {
+                Option::Some(key) => key,
+                Option::None => return false,
+            };
+            let other = field(in right, y, in key.as_str());
+            if other == NONE || !equal_nodes(in left, entry_value(in left, x, i), in right, other) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if k == STRING {
+        let mut a = ChunkSeq::new[u8]();
+        let mut b = ChunkSeq::new[u8]();
+        put_str_of(inout a, in left, x);
+        put_str_of(inout b, in right, y);
+        return a.as_slice().eq(in b.as_slice());
+    }
+    if k == NUMBER {
+        // Integers are compared by value; a fraction or an exponent form is never taken as equal.
+        return match (u64_value(in left, x), u64_value(in right, y)) {
+            (Option::Some(a), Option::Some(b)) => a == b,
+            _ => match (i64_value(in left, x), i64_value(in right, y)) {
+                (Option::Some(a), Option::Some(b)) => a == b,
+                _ => false,
+            },
+        };
+    }
+    is_true(in left, x) == is_true(in right, y)
+}
+
+// Appends the message `json` to `out` as a language-server frame.
+pub fn frame(inout r#out: ChunkSeq[u8], in json: Str) {
+    r#out.extend(in FRAME_HEADER.as_bytes());
+    let mut digits = ChunkSeq::new[u8]();
+    let mut n = json.len();
+    if n == 0 {
+        digits.push(DIGIT_ZERO);
+    }
+    while n > 0 {
+        digits.push(DIGIT_ZERO +% wrapping_u8(n % DECIMAL_BASE));
+        n = n / DECIMAL_BASE;
+    }
+    let reversed = digits.as_slice();
+    for k in 0..reversed.len() {
+        r#out.push(byte(in reversed, reversed.len() -% 1 -% k));
+    }
+    r#out.extend(in FRAME_BREAK.as_bytes());
+    r#out.extend(in json.as_bytes());
+}
+
+// The body of the `index`th language-server frame of `data`, or nothing.
+pub fn frame_body(in data: Slice[u8], index: u64) -> ChunkSeq[u8] {
+    let mut at: u64 = 0;
+    let mut found = ChunkSeq::new[u8]();
+    let mut seen: u64 = 0;
+    while at < data.len() {
+        if !starts_with_at(in data, at, in FRAME_HEADER.as_bytes()) {
+            break;
+        }
+        let mut cursor = at +% FRAME_HEADER.len();
+        let mut length: u64 = 0;
+        while cursor < data.len() && byte(in data, cursor) != CARRIAGE_RETURN {
+            length = length *% DECIMAL_BASE
+                +% (widen_u64(byte(in data, cursor)) -% widen_u64(DIGIT_ZERO));
+            cursor = cursor +% 1;
+        }
+        let start = cursor +% FRAME_BREAK.len();
+        let end = start +% length;
+        if end > data.len() {
+            break;
+        }
+        if seen == index {
+            found.extend(in data[start..end]);
+            break;
+        }
+        seen = seen +% 1;
+        at = end;
+    }
+    found
+}

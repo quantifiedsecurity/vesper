@@ -1,0 +1,327 @@
+// The benchmark code lens: `vesper lsp` offers "Run benchmark" on a kernel, runs it with the
+// compiler under test (`VESPER_LENS_COMPILER`) and then shows what it measured in the lens title.
+// The session is driven frame by frame, because the server's answers depend on the ones before.
+use @vesper-test/blackbox::{
+    BlackBoxProc,
+    end_input,
+    finish,
+    read_frame_timeout,
+    stop,
+    write_frame,
+};
+use @vesper-test/live::{
+    at,
+    check,
+    check_output,
+    decimal_string,
+    has,
+    is_str,
+    is_u64,
+    length,
+    number_text,
+    put,
+    run_words,
+    same_value,
+    start_words,
+    succeeded,
+    u64_at,
+};
+use @vesper/json-doc::json::{Doc, parse, put_str_of};
+
+const COMMAND: Str = "vesper.runBenchmark";
+const FRAME_TIMEOUT_MS: u64 = 30000;
+const LENS_NAME: Str = "kernel";
+const LENS_VERSION: u64 = 1;
+const LENS_URI: Str = "untitled:unsaved benchmark";
+// The source the lens measures: a surrogate pair in a comment, CRLF line ends, the kernel on line 2.
+const LENS_SOURCE: Str = "// \u{1F600}\r\nfn helper(x:u64)->u64{x}\r\nfn kernel()->u64{helper(42)}";
+const KERNEL_LINE: u64 = 2;
+const UNRUN_TITLE: Str = "Run benchmark";
+const ENVIRONMENT_NAME: Str = "VESPER_LENS_COMPILER=";
+const SOURCE_FILE: Str = "lens.ves";
+const NOT_FOUND: u64 = 18446744073709551615;
+const NO_INPUT: Str = "";
+const NO_ENVIRONMENT: Str = "";
+
+const INITIALIZE: Str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"workspace\":{\"codeLens\":{\"refreshSupport\":true}}}}}";
+const INITIALIZED: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}";
+const SHUTDOWN: Str = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\"}";
+const EXIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}";
+
+// The `textDocument/didOpen` message for `text`, an already escaped JSON string body.
+fn did_open(in text: Str) -> String {
+    let mut message = String::new();
+    message.push_str(
+        in "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\",\"version\":1,\"languageId\":\"vesper\",\"text\":\""
+    );
+    message.push_str(in text);
+    message.push_str(in "\"}}}");
+    message
+}
+
+fn did_change(in text: Str) -> String {
+    let mut message = String::new();
+    message.push_str(
+        in "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\",\"version\":2},\"contentChanges\":[{\"text\":\""
+    );
+    message.push_str(in text);
+    message.push_str(in "\"}]}}");
+    message
+}
+
+fn code_lens(id: u64) -> String {
+    let mut message = String::new();
+    message.push_str(in "{\"jsonrpc\":\"2.0\",\"id\":");
+    message.push_str(in number_text(id).as_str());
+    message.push_str(
+        in ",\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\"}}}"
+    );
+    message
+}
+
+// The `workspace/executeCommand` request for the arguments lens `index` of `answer` offered.
+fn execute_command(in answer: Doc, index: u64) -> String {
+    let uri = lens_path(index, in ".command.arguments.0.uri");
+    let version = lens_path(index, in ".command.arguments.0.version");
+    let function = lens_path(index, in ".command.arguments.0.function");
+    let mut message = String::new();
+    message.push_str(
+        in "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"vesper.runBenchmark\",\"arguments\":[{\"uri\":\""
+    );
+    message.push_str(in string_at(in answer, in uri.as_str()).as_str());
+    message.push_str(in "\",\"version\":");
+    message.push_str(in number_text(u64_at(in answer, in version.as_str())).as_str());
+    message.push_str(in ",\"function\":\"");
+    message.push_str(in string_at(in answer, in function.as_str()).as_str());
+    message.push_str(in "\"}]}}");
+    message
+}
+
+// The string at `path` of `answer`, empty when there is none.
+fn string_at(in answer: Doc, in path: Str) -> String {
+    let node = at(in answer, in path);
+    let mut bytes = ChunkSeq::new[u8]();
+    if node != NOT_FOUND {
+        put_str_of(inout bytes, in answer, node);
+    }
+    String::from_utf8(in bytes.as_slice()).unwrap_or(String::new())
+}
+
+// Whether lens `index` offers the arguments the editor must send back: the document, its version
+// and the function.
+fn lens_arguments(in answer: Doc, index: u64) -> bool {
+    let uri = lens_path(index, in ".command.arguments.0.uri");
+    let version = lens_path(index, in ".command.arguments.0.version");
+    let function = lens_path(index, in ".command.arguments.0.function");
+    let count = lens_path(index, in ".command.arguments");
+    length(in answer, in count.as_str()) == 1
+        && is_str(in answer, in uri.as_str(), in LENS_URI)
+        && is_u64(in answer, in version.as_str(), LENS_VERSION)
+        && is_str(in answer, in function.as_str(), in LENS_NAME)
+}
+
+fn send(inout proc: BlackBoxProc, in message: Str) -> bool eff [Ffi[StdProcess]] {
+    write_frame(inout proc, in message.as_bytes(), FRAME_TIMEOUT_MS) == Result::Ok(())
+}
+
+// The next message the server sent; a document that failed to read when there is none.
+fn next(inout proc: BlackBoxProc) -> Doc eff [Ffi[StdProcess]] {
+    match read_frame_timeout(inout proc, FRAME_TIMEOUT_MS) {
+        Result::Ok(body) => parse(in body.as_slice()),
+        Result::Err(_) => parse(in "".as_bytes()),
+    }
+}
+
+// The position of the one benchmark lens of a code lens answer, or `NOT_FOUND`.
+fn benchmark_lens(in answer: Doc) -> u64 {
+    let mut found = NOT_FOUND;
+    let mut count: u64 = 0;
+    for i in 0..length(in answer, in "result") {
+        let mut path = String::new();
+        path.push_str(in "result.");
+        path.push_str(in number_text(i).as_str());
+        let command = {
+            let mut p = String::new();
+            p.push_str(in path.as_str());
+            p.push_str(in ".command.command");
+            p
+        };
+        if is_str(in answer, in command.as_str(), in COMMAND) {
+            found = i;
+            count = count +% 1;
+        }
+    }
+    if count == 1 { found } else { NOT_FOUND }
+}
+
+// The lens `index` of an answer: `rest` below it.
+fn lens_path(index: u64, in rest: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in "result.");
+    path.push_str(in number_text(index).as_str());
+    path.push_str(in rest);
+    path
+}
+
+// Whether the answer holds the benchmark lens on the kernel's line, titled `title`.
+fn lens_titled(in answer: Doc, in title: Str) -> bool {
+    let index = benchmark_lens(in answer);
+    if index == NOT_FOUND {
+        return false;
+    }
+    let line = lens_path(index, in ".range.start.line");
+    let character = lens_path(index, in ".range.start.character");
+    let shown = lens_path(index, in ".command.title");
+    is_u64(in answer, in line.as_str(), KERNEL_LINE)
+        && is_u64(in answer, in character.as_str(), 0)
+        && is_str(in answer, in shown.as_str(), in title)
+}
+
+// What the lens title says after a run: nanoseconds for each call, rounded up, over every pair.
+fn measured_title(in data: Doc) -> String {
+    let mut elapsed: u64 = 0;
+    let mut calls: u64 = 0;
+    for i in 0..length(in data, in "result.pairs") {
+        let mut total = String::new();
+        total.push_str(in "result.pairs.");
+        total.push_str(in number_text(i).as_str());
+        let mut operations = String::new();
+        operations.push_str(in total.as_str());
+        operations.push_str(in ".operations_per_arm");
+        total.push_str(in ".candidate_total_ns");
+        elapsed = elapsed +% decimal_string(in data, in total.as_str());
+        calls = calls +% u64_at(in data, in operations.as_str());
+    }
+    let per_call = if calls == 0 {
+        0
+    } else {
+        (elapsed +% calls -% 1) / calls
+    };
+    let mut title = String::new();
+    title.push_str(in "Benchmark: ");
+    title.push_str(in number_text(per_call).as_str());
+    title.push_str(in " ns/op (rerun)");
+    title
+}
+
+// Whether the server lists the lens command among those it executes.
+fn offers_command(in answer: Doc) -> bool {
+    let commands = length(in answer, in "result.capabilities.executeCommandProvider.commands");
+    let mut offered: u64 = 0;
+    for i in 0..commands {
+        let mut path = String::new();
+        path.push_str(in "result.capabilities.executeCommandProvider.commands.");
+        path.push_str(in number_text(i).as_str());
+        if is_str(in answer, in path.as_str(), in COMMAND) {
+            offered = offered +% 1;
+        }
+    }
+    offered == 1
+}
+
+// The whole session on the one connection; the checks that need the server's answers.
+fn session(inout proc: BlackBoxProc, in source_digest: Doc) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let escaped = "// \\ud83d\\ude00\\r\\nfn helper(x:u64)->u64{x}\\r\\nfn kernel()->u64{helper(42)}";
+    let changed = "// \\ud83d\\ude00\\r\\nfn helper(x:u64)->u64{x}\\r\\nfn kernel()->u64{helper(43)}";
+    let mut ok = send(inout proc, in INITIALIZE);
+    let initialized = next(inout proc);
+    ok = ok && check(offers_command(in initialized), in "lens command offered");
+    ok = ok && send(inout proc, in INITIALIZED);
+    ok = ok && send(inout proc, in did_open(in escaped).as_str());
+    let opened = next(inout proc);
+    ok = ok
+        && check(
+            has(in opened, in "params.diagnostics")
+                && length(in opened, in "params.diagnostics") == 0,
+            in "no diagnostics",
+        );
+    ok = ok && send(inout proc, in code_lens(2).as_str());
+    let first = next(inout proc);
+    ok = ok && check(lens_titled(in first, in UNRUN_TITLE), in "lens before a run");
+    let offered = benchmark_lens(in first);
+    ok = ok && check(lens_arguments(in first, offered), in "lens arguments");
+    ok = ok && send(inout proc, in execute_command(in first, offered).as_str());
+    let reply = next(inout proc);
+    ok = ok && check(is_str(in reply, in "result.status", in "measured"), in "run measured");
+    ok = ok && check(is_str(in reply, in "result.candidate.entry", in LENS_NAME), in "entry");
+    ok = ok
+        && check(
+            same_value(
+                in reply,
+                in "result.candidate.source_blake3",
+                in source_digest,
+                in "candidate.source_blake3",
+            ),
+            in "source hash",
+        );
+    ok = ok
+        && check(
+            is_str(in reply, in "result.signed_rank.gate", in "none"),
+            in "no signed rank gate",
+        );
+    ok = ok && check(has(in reply, in "result.analysis.gate_decision"), in "analysis present");
+    let refresh = next(inout proc);
+    ok = ok
+        && check(
+            is_str(in refresh, in "method", in "workspace/codeLens/refresh"),
+            in "lens refresh",
+        );
+    ok = ok && send(inout proc, in code_lens(4).as_str());
+    let second = next(inout proc);
+    ok = ok
+        && check(
+            lens_titled(in second, in measured_title(in reply).as_str()),
+            in "lens after a run",
+        );
+    ok = ok && send(inout proc, in did_change(in changed).as_str());
+    let edited = next(inout proc);
+    ok = ok
+        && check(
+            has(in edited, in "params.diagnostics")
+                && length(in edited, in "params.diagnostics") == 0,
+            in "no diagnostics after edit",
+        );
+    ok = ok && send(inout proc, in code_lens(5).as_str());
+    let third = next(inout proc);
+    ok = ok && check(lens_titled(in third, in UNRUN_TITLE), in "lens after an edit");
+    ok = ok && send(inout proc, in SHUTDOWN);
+    let closing = next(inout proc);
+    ok = ok && check(is_u64(in closing, in "id", 6), in "shutdown answered");
+    ok = ok && send(inout proc, in EXIT);
+    ok
+}
+
+// The lens measures the open snapshot and refreshes its title.
+pub fn lens_measures(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // The digest of the source the server is shown, from a run of the compiler on the same bytes.
+    let wrote = put(in dir, in SOURCE_FILE, in LENS_SOURCE);
+    let digest = match run_words(
+        in compiler,
+        in dir,
+        in "bench lens.ves --entry kernel --samples 1 --warmup 0 --iterations 1 --json",
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let reference = parse(in digest.stdout_bytes.as_slice());
+    let mut environment = String::new();
+    environment.push_str(in ENVIRONMENT_NAME);
+    environment.push_str(in compiler);
+    let mut proc = match start_words(in compiler, in dir, in "lsp", in environment.as_str()) {
+        Option::Some(proc) => proc,
+        Option::None => return false,
+    };
+    let held = session(inout proc, in reference);
+    end_input(inout proc);
+    match finish(sink proc) {
+        Result::Ok(output) =>
+            check(wrote, in "lens source written")
+                && check_output(held, in "lens session", in output)
+                && check_output(succeeded(in output), in "lsp server exit", in output),
+        Result::Err(_) => false,
+    }
+}

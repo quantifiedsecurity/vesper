@@ -299,4 +299,132 @@ mod tests {
         assert_eq!(skipped, expected);
         eprintln!("{report}");
     }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn select_policy_port_matches_rust_reference() {
+        use crate::port::select_policy;
+
+        const PREF_AUTO: u32 = 0;
+        const PREF_IO_URING: u32 = 1;
+        const PREF_EPOLL: u32 = 2;
+        const PREF_KQUEUE: u32 = 3;
+        const PREF_IOCP: u32 = 4;
+        const PREF_UNKNOWN: u32 = 5;
+
+        const DRIVER_NONE: u32 = 0;
+        const DRIVER_IO_URING: u32 = 1;
+        const DRIVER_EPOLL: u32 = 2;
+        const DRIVER_KQUEUE: u32 = 3;
+        const DRIVER_IOCP: u32 = 4;
+
+        const OS_LINUX: u32 = 0;
+        const OS_MACOS: u32 = 1;
+        const OS_WINDOWS: u32 = 2;
+        const OS_OTHER: u32 = 99;
+
+        let driver_tag = |d: Option<DriverKind>| match d {
+            None => DRIVER_NONE,
+            Some(DriverKind::IoUring) => DRIVER_IO_URING,
+            Some(DriverKind::Epoll) => DRIVER_EPOLL,
+            Some(DriverKind::Kqueue) => DRIVER_KQUEUE,
+            Some(DriverKind::Iocp) => DRIVER_IOCP,
+        };
+        let pref_tag = |p: Result<Preference, SelectError>| match p {
+            Ok(Preference::Auto) => PREF_AUTO,
+            Ok(Preference::Only(DriverKind::IoUring)) => PREF_IO_URING,
+            Ok(Preference::Only(DriverKind::Epoll)) => PREF_EPOLL,
+            Ok(Preference::Only(DriverKind::Kqueue)) => PREF_KQUEUE,
+            Ok(Preference::Only(DriverKind::Iocp)) => PREF_IOCP,
+            Err(_) => PREF_UNKNOWN,
+        };
+
+        let inputs = [
+            "",
+            "   ",
+            "\t\r\n auto \t",
+            "AUTO",
+            "Auto",
+            "io_uring",
+            "IO_URING",
+            "io-uring",
+            "IO-URING",
+            "uring",
+            "  Uring  ",
+            "epoll",
+            "EPOLL",
+            " EpOlL\n",
+            "kqueue",
+            "KQUEUE",
+            "iocp",
+            "IoCp",
+            "poll(2)",
+            "select",
+            "io__uring",
+            "uring2",
+            "\u{00a0}epoll\u{00a0}",
+            "\u{2003}",
+            "\u{3000}io_uring\u{202f}",
+            "\u{0085}kqueue\u{2028}",
+            "\u{1680}auto\u{205f}",
+            "\u{2000}iocp\u{200a}",
+        ];
+
+        for input in inputs {
+            let rust_driver = driver_tag(DriverKind::from_name(input));
+            let vesper_driver = select_policy::parse_driver_name_tag(input.as_bytes());
+            assert_eq!(
+                vesper_driver, rust_driver,
+                "DriverKind::from_name mismatch for {input:?}"
+            );
+
+            let rust_pref = pref_tag(Preference::parse(input));
+            let vesper_pref = select_policy::parse_preference_tag(input.as_bytes());
+            assert_eq!(
+                vesper_pref, rust_pref,
+                "Preference::parse mismatch for {input:?}"
+            );
+        }
+
+        let linux = select_policy::host_order_for_os(OS_LINUX);
+        assert_eq!(
+            (linux.count, linux.first, linux.second),
+            (2, DRIVER_IO_URING, DRIVER_EPOLL)
+        );
+        let macos = select_policy::host_order_for_os(OS_MACOS);
+        assert_eq!(
+            (macos.count, macos.first, macos.second),
+            (1, DRIVER_KQUEUE, DRIVER_NONE)
+        );
+        let windows = select_policy::host_order_for_os(OS_WINDOWS);
+        assert_eq!(
+            (windows.count, windows.first, windows.second),
+            (1, DRIVER_IOCP, DRIVER_NONE)
+        );
+        let other = select_policy::host_order_for_os(OS_OTHER);
+        assert_eq!(
+            (other.count, other.first, other.second),
+            (0, DRIVER_NONE, DRIVER_NONE)
+        );
+
+        let host_os_tag = if cfg!(target_os = "linux") {
+            OS_LINUX
+        } else if cfg!(target_os = "macos") {
+            OS_MACOS
+        } else if cfg!(windows) {
+            OS_WINDOWS
+        } else {
+            OS_OTHER
+        };
+        let vesper_host = select_policy::host_order_for_os(host_os_tag);
+        let rust_host = host_order();
+        assert_eq!(vesper_host.count as usize, rust_host.len());
+        if let Some(&first) = rust_host.first() {
+            assert_eq!(vesper_host.first, driver_tag(Some(first)));
+        }
+        if let Some(&second) = rust_host.get(1) {
+            assert_eq!(vesper_host.second, driver_tag(Some(second)));
+        }
+        assert_eq!(select_policy::live_allocations(), 0);
+    }
 }

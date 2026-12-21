@@ -74,3 +74,10 @@ pub(crate) mod pool_deque;
 #[rustfmt::skip]
 #[path = "../port/iocp_policy_binding.rs"]
 pub(crate) mod iocp_policy;
+
+// The driver-selection policy's binding (`vesper/src/select_policy.ves`),
+// generated and committed like the others.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/select_policy_binding.rs"]
+pub(crate) mod select_policy;

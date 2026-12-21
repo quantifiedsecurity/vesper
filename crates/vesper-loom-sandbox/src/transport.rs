@@ -233,7 +233,7 @@ const TV_TOO_MANY_SCOPES_TOTAL: u8 = 4;
 const TV_TOO_MUCH_TEXT: u8 = 5;
 
 #[cfg(vesper_port)]
-fn token_kind_code(kind: TokenKind) -> u64 {
+pub(crate) fn token_kind_code(kind: TokenKind) -> u64 {
     match kind {
         TokenKind::Open(Delimiter::Paren) => TOK_OPEN_PAREN,
         TokenKind::Open(Delimiter::Bracket) => TOK_OPEN_BRACKET,

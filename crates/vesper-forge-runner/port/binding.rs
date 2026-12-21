@@ -22,12 +22,22 @@ unsafe extern "C" {
     fn vesper_forge_runner_live_allocations() -> i64;
     fn vesper_forge_runner_box_new(size: i64) -> i64;
     fn vesper_forge_runner_forge_admits_metering(fuel: i64, max_fuel: i64, peak: i64, max_memory_bytes: i64) -> i64;
+    fn vesper_forge_runner_forge_base_option_key(index: i64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_determinism_option_key(index: i64, dst: *mut u64) -> i64;
     fn vesper_forge_runner_forge_entry_valid(entry: *mut u64, max_entry_bytes: i64) -> i64;
+    fn vesper_forge_runner_forge_format_mount_input(guest: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_format_u128_decimal(hi: i64, lo: i64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_format_u64_decimal(val: i64, dst: *mut u64) -> i64;
     fn vesper_forge_runner_forge_guest_path_ok(path: *mut u64) -> i64;
     fn vesper_forge_runner_forge_ids_unique(ids: *mut u64, out_dup_index: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_input_name(index: i64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_json_escape_bytes(src: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_json_escape_len(src: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_limit_option_key(index: i64, dst: *mut u64) -> i64;
     fn vesper_forge_runner_forge_metadata_check(component_bytes: i64, max_component_bytes: i64, input_count: i64, max_inputs: i64, entry: *mut u64, max_entry_bytes: i64) -> i64;
     fn vesper_forge_runner_forge_mount_overlaps(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_forge_runner_forge_mount_prefix(a: *mut u64, b: *mut u64) -> i64;
+    fn vesper_forge_runner_forge_network_denied_value(dst: *mut u64) -> i64;
     fn vesper_forge_runner_forge_preflight_text_sum(entry_len: i64, arg_lens: *mut u64, max_text: i64) -> i64;
     fn vesper_forge_runner_forge_quote_decode_min_bytes(input_slot_bytes: i64, diag_fixed_bytes: i64, items: i64, diagnostics: i64, stdout: i64, stderr: i64, out_min: *mut u64) -> i64;
     fn vesper_forge_runner_forge_quote_invocation_budget_ok(len: i64, max_invocation_bytes: i64, max_work: i64) -> i64;
@@ -35,6 +45,7 @@ unsafe extern "C" {
     fn vesper_forge_runner_forge_record_encoded_len(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, n_tokens: i64, n_diags: i64, n_scopes: i64, text_bytes: i64, stdout_bytes: i64, stderr_bytes: i64) -> i64;
     fn vesper_forge_runner_forge_record_expected_len(header_bytes: i64, token_bytes: i64, diag_bytes: i64, scope_bytes: i64, n_tokens: i64, n_diags: i64, n_scopes: i64, n_text: i64, n_stdout: i64, n_stderr: i64, out_len: *mut u64) -> i64;
     fn vesper_forge_runner_forge_request_limits_check(fuel_zero: i64, mem_zero: i64, inst_zero: i64, backstop_zero: i64, max_tokens: i64, cap_tokens: i64, max_text: i64, cap_text: i64, max_scopes_per_tok: i64, cap_scopes_per_tok: i64, max_total_scopes: i64, cap_total_scopes: i64, max_diags: i64, cap_diags: i64, max_mem: i64, cap_mem: i64, max_stdio: i64, cap_stdio: i64) -> i64;
+    fn vesper_forge_runner_forge_runner_name(dst: *mut u64) -> i64;
     fn vesper_forge_runner_forge_tag_kind_id(kind: i64, delim: i64) -> i64;
     fn vesper_forge_runner_forge_tag_severity_id(tag: i64) -> i64;
     fn vesper_forge_runner_forge_vfqi_write_header(kind: i64, slots_len: i64, args_len: i64, dst: *mut u64) -> i64;
@@ -73,6 +84,24 @@ pub fn forge_admits_metering(fuel: u64, max_fuel: u64, peak: u64, max_memory_byt
     raw != 0
 }
 
+/// Calls `forge_base_option_key` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_base_option_key`).
+pub fn forge_base_option_key(index: u8, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_base_option_key` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_base_option_key(index as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `forge_determinism_option_key` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_determinism_option_key`).
+pub fn forge_determinism_option_key(index: u8, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_determinism_option_key` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_determinism_option_key(index as i64, view_dst) });
+    raw as u64
+}
+
 /// Calls `forge_entry_valid` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_entry_valid`).
 pub fn forge_entry_valid(entry: &str, max_entry_bytes: u64) -> bool {
     // SAFETY: `vesper_forge_runner_forge_entry_valid` has exactly this signature in the export ABI; every
@@ -80,6 +109,33 @@ pub fn forge_entry_valid(entry: &str, max_entry_bytes: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(entry, |view_entry| unsafe { vesper_forge_runner_forge_entry_valid(view_entry, max_entry_bytes as i64) });
     raw != 0
+}
+
+/// Calls `forge_format_mount_input` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_format_mount_input`).
+pub fn forge_format_mount_input(guest: &str, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_format_mount_input` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(guest, |view_guest| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_format_mount_input(view_guest, view_dst) }));
+    raw as u64
+}
+
+/// Calls `forge_format_u128_decimal` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_format_u128_decimal`).
+pub fn forge_format_u128_decimal(hi: u64, lo: u64, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_format_u128_decimal` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_format_u128_decimal(hi as i64, lo as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `forge_format_u64_decimal` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_format_u64_decimal`).
+pub fn forge_format_u64_decimal(val: u64, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_format_u64_decimal` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_format_u64_decimal(val as i64, view_dst) });
+    raw as u64
 }
 
 /// Calls `forge_guest_path_ok` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_guest_path_ok`).
@@ -98,6 +154,42 @@ pub fn forge_ids_unique(ids: &[u64], out_dup_index: &mut [u64]) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice_mut(out_dup_index, |view_out_dup_index| unsafe { vesper_forge_runner_forge_ids_unique(view_ids, view_out_dup_index) }));
     raw != 0
+}
+
+/// Calls `forge_input_name` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_input_name`).
+pub fn forge_input_name(index: u8, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_input_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_input_name(index as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `forge_json_escape_bytes` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_json_escape_bytes`).
+pub fn forge_json_escape_bytes(src: &str, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_json_escape_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(src, |view_src| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_json_escape_bytes(view_src, view_dst) }));
+    raw as u64
+}
+
+/// Calls `forge_json_escape_len` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_json_escape_len`).
+pub fn forge_json_escape_len(src: &str) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_json_escape_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(src, |view_src| unsafe { vesper_forge_runner_forge_json_escape_len(view_src) });
+    raw as u64
+}
+
+/// Calls `forge_limit_option_key` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_limit_option_key`).
+pub fn forge_limit_option_key(index: u8, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_limit_option_key` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_limit_option_key(index as i64, view_dst) });
+    raw as u64
 }
 
 /// Calls `forge_metadata_check` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_metadata_check`).
@@ -125,6 +217,15 @@ pub fn forge_mount_prefix(a: &str, b: &str) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(a, |view_a| vesper_port_abi::with_str(b, |view_b| unsafe { vesper_forge_runner_forge_mount_prefix(view_a, view_b) }));
     raw != 0
+}
+
+/// Calls `forge_network_denied_value` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_network_denied_value`).
+pub fn forge_network_denied_value(dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_network_denied_value` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_network_denied_value(view_dst) });
+    raw as u64
 }
 
 /// Calls `forge_preflight_text_sum` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_preflight_text_sum`).
@@ -188,6 +289,15 @@ pub fn forge_request_limits_check(fuel_zero: bool, mem_zero: bool, inst_zero: bo
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_forge_runner_forge_request_limits_check(fuel_zero as i64, mem_zero as i64, inst_zero as i64, backstop_zero as i64, max_tokens as i64, cap_tokens as i64, max_text as i64, cap_text as i64, max_scopes_per_tok as i64, cap_scopes_per_tok as i64, max_total_scopes as i64, cap_total_scopes as i64, max_diags as i64, cap_diags as i64, max_mem as i64, cap_mem as i64, max_stdio as i64, cap_stdio as i64) };
     raw as u8
+}
+
+/// Calls `forge_runner_name` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_runner_name`).
+pub fn forge_runner_name(dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_forge_runner_forge_runner_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_forge_runner_forge_runner_name(view_dst) });
+    raw as u64
 }
 
 /// Calls `forge_tag_kind_id` of the Vesper library `forge_runner` (`vesper_forge_runner_forge_tag_kind_id`).

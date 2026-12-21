@@ -536,8 +536,11 @@ fn crypto_streams_reassemble_per_space() {
     let (mut c, mut s) = pair(StreamConfig::default());
     let msg: Vec<u8> = (0..6000u32).map(|i| i as u8).collect();
     for space in PnSpace::ALL {
-        let cs = c.crypto_mut(space);
-        assert_eq!(cs.write(&msg), 4096, "bounded by crypto_buffer");
+        assert_eq!(
+            c.crypto_write(space, &msg),
+            4096,
+            "bounded by crypto_buffer"
+        );
     }
     // Initial and Handshake data is built by the handshake layer; 1-RTT
     // CRYPTO goes through `fill`.
@@ -563,24 +566,25 @@ fn crypto_streams_reassemble_per_space() {
             .unwrap();
     }
     let mut out = vec![0u8; 5000];
-    let n = s.crypto_mut(PnSpace::ApplicationData).read(&mut out);
+    let n = s.crypto_read(PnSpace::ApplicationData, &mut out);
     assert_eq!(&out[..n], &msg[..4096]);
     assert!(
-        c.crypto(PnSpace::ApplicationData)
-            .send_buffer()
-            .acked_prefix()
-            == 4096,
+        !c.crypto_has_data(PnSpace::ApplicationData),
         "all acknowledged after the retransmission"
     );
+    assert_eq!(
+        c.crypto_write(PnSpace::ApplicationData, &msg),
+        4096,
+        "acknowledgements freed the send buffer"
+    );
     // The handshake spaces' buffers are independent.
-    let hs = c.crypto_mut(PnSpace::Handshake);
     let mut buf = [0u8; 1200];
-    let (n, off, len) = hs.write_frame(&mut buf).unwrap();
+    let (n, off, len) = c.crypto_write_frame(PnSpace::Handshake, &mut buf).unwrap();
     assert_eq!(off, 0);
     s.on_crypto_frame(PnSpace::Handshake, off, &buf[n - len..n])
         .unwrap();
-    assert_eq!(s.crypto(PnSpace::Handshake).readable(), len as u64);
-    assert_eq!(s.crypto(PnSpace::Initial).readable(), 0);
+    assert_eq!(s.crypto_readable(PnSpace::Handshake), len as u64);
+    assert_eq!(s.crypto_readable(PnSpace::Initial), 0);
 }
 
 #[test]

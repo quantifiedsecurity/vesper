@@ -1,0 +1,224 @@
+// Pure read-only `Pager` snapshot backed by pages pre-loaded via `core_copy`.
+//
+// `@vesper/quarry-tree::Pager::page` is pure (`in self`, no `Ffi[QuarryOs]`),
+// whereas `core_copy` requires `inout core: Core` and `eff [Ffi[QuarryOs]]`.
+// `SnapshotPager` bridges that gap without modifying `@vesper/quarry-tree`:
+// callers pre-load a set of page ids in an effectful `load_pages` call and
+// then invoke pure tree readers such as `tree_check` on the snapshot.
+use @vesper/quarry-error::{StoreError, StoreErrorKind, store_error};
+use @vesper/quarry-tree::{Fault, Pager, TreeError};
+use self::core::{Core, PAGE_SIZE, core_copy};
+
+const MISSING_PAGE: Str = "snapshot pager: page not loaded";
+const INVALID_PAGE_LEN: Str = "snapshot pager: invalid page length";
+const READ_ONLY_MUT: Str = "snapshot pager: read-only, page_mut unsupported";
+const READ_ONLY_ALLOC: Str = "snapshot pager: read-only, alloc unsupported";
+const READ_ONLY_FREE: Str = "snapshot pager: read-only, free unsupported";
+
+const INITIAL_INDEX_CAP: u64 = 16;
+const LOAD_NUMERATOR: u64 = 2;
+const INDEX_GROW_FACTOR: u64 = 2;
+const HASH_MULT: u64 = 0x9e3779b97f4a7c15;
+const HASH_SHIFT: u64 = 32;
+
+fn snapshot_error(fault: Fault, what: Str) -> TreeError {
+    TreeError { fault: fault, what: what }
+}
+
+fn hash_page_id(id: u64) -> u64 {
+    let mixed = id ^ (id >> HASH_SHIFT);
+    mixed *% HASH_MULT
+}
+
+fn probe_slot(in keys: ChunkSeq[u64], in used: ChunkSeq[bool], id: u64) -> (bool, u64) {
+    let cap = used.len();
+    if cap == 0 {
+        return (false, 0);
+    }
+    let mask = cap -% 1;
+    let mut bucket = hash_page_id(id) & mask;
+    let mut steps: u64 = 0;
+    while steps < cap {
+        if !used.try_get(bucket).unwrap_or(false) {
+            return (false, bucket);
+        }
+        if keys.try_get(bucket).unwrap_or(0) == id {
+            return (true, bucket);
+        }
+        bucket = (bucket +% 1) & mask;
+        steps = steps +% 1;
+    }
+    (false, 0)
+}
+
+fn index_put(
+    inout keys: ChunkSeq[u64],
+    inout slots: ChunkSeq[u64],
+    inout used: ChunkSeq[bool],
+    id: u64,
+    slot: u64,
+) {
+    let (found, bucket) = probe_slot(in keys, in used, id);
+    let _ = found;
+    let _ = keys.try_set(bucket, id);
+    let _ = slots.try_set(bucket, slot);
+    let _ = used.try_set(bucket, true);
+}
+
+fn index_grow(inout p: SnapshotPager, new_cap: u64) {
+    let mut new_keys = ChunkSeq::new[u64]();
+    new_keys.resize(new_cap, 0);
+    let mut new_slots = ChunkSeq::new[u64]();
+    new_slots.resize(new_cap, 0);
+    let mut new_used = ChunkSeq::new[bool]();
+    new_used.resize(new_cap, false);
+    let old_cap = p.index_used.len();
+    for b in 0..old_cap {
+        if p.index_used.try_get(b).unwrap_or(false) {
+            let k = p.index_keys.try_get(b).unwrap_or(0);
+            let s = p.index_slots.try_get(b).unwrap_or(0);
+            index_put(inout new_keys, inout new_slots, inout new_used, k, s);
+        }
+    }
+    p.index_keys = new_keys;
+    p.index_slots = new_slots;
+    p.index_used = new_used;
+}
+
+// A pure, read-only in-memory snapshot of pages fetched from `Core`.
+// `ids[i]` corresponds to `bytes[i * PAGE_SIZE .. (i + 1) * PAGE_SIZE]`.
+// Flat byte storage mirrors `@vesper/quarry-tree::MemPager` so `page` can
+// return a borrowed `Slice[u8]` directly.
+pub affine struct SnapshotPager {
+    pub ids: ChunkSeq[u64],
+    pub bytes: ChunkSeq[u8],
+    pub index_keys: ChunkSeq[u64],
+    pub index_slots: ChunkSeq[u64],
+    pub index_used: ChunkSeq[bool],
+}
+
+// An empty `SnapshotPager`.
+pub fn snapshot_pager_new() -> SnapshotPager {
+    SnapshotPager {
+        ids: ChunkSeq::new[u64](),
+        bytes: ChunkSeq::new[u8](),
+        index_keys: ChunkSeq::new[u64](),
+        index_slots: ChunkSeq::new[u64](),
+        index_used: ChunkSeq::new[bool](),
+    }
+}
+
+// Returns the slot index of `id` in the snapshot, or `Option::None`.
+pub fn snapshot_find(in p: SnapshotPager, id: u64) -> Option[u64] {
+    let (found, bucket) = probe_slot(in p.index_keys, in p.index_used, id);
+    if found {
+        return Option::Some(p.index_slots.try_get(bucket).unwrap_or(0));
+    }
+    Option::None
+}
+
+// Number of pages held in the snapshot.
+pub fn snapshot_len(in p: SnapshotPager) -> u64 {
+    p.ids.len()
+}
+
+// Appends a copy of `page_bytes` for `id` if it is not already present.
+// Returns `false` without mutating the snapshot when `page_bytes.len() != PAGE_SIZE`.
+pub fn snapshot_insert(inout p: SnapshotPager, id: u64, in page_bytes: Slice[u8]) -> bool {
+    if page_bytes.len() != PAGE_SIZE {
+        return false;
+    }
+    match snapshot_find(in p, id) {
+        Option::Some(_) => true,
+        Option::None => {
+            let cap = p.index_used.len();
+            let next_len = p.ids.len() +% 1;
+            if cap == 0 {
+                index_grow(inout p, INITIAL_INDEX_CAP);
+            } else if next_len *% LOAD_NUMERATOR > cap {
+                index_grow(inout p, cap *% INDEX_GROW_FACTOR);
+            }
+            let slot = p.ids.len();
+            p.ids.push(id);
+            p.bytes.extend(in page_bytes);
+            index_put(inout p.index_keys, inout p.index_slots, inout p.index_used, id, slot);
+            true
+        },
+    }
+}
+
+// Pre-loads every page id in `ids` from `core` into a pure `SnapshotPager`.
+pub fn load_pages(inout core: Core, in ids: ChunkSeq[u64]) -> Result[SnapshotPager, StoreError]
+    eff [Ffi[QuarryOs]] {
+    let mut snap = snapshot_pager_new();
+    let n = ids.len();
+    for i in 0..n {
+        match ids.try_get(i) {
+            Option::Some(id) => {
+                let page_bytes = core_copy(inout core, id)?;
+                if !snapshot_insert(inout snap, id, in page_bytes.as_slice()) {
+                    return Result::Err(store_error(StoreErrorKind::Corrupt, in INVALID_PAGE_LEN));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(snap)
+}
+
+impl Pager for SnapshotPager {
+    fn page(in self, id: u64) -> Result[Slice[u8], TreeError] {
+        match snapshot_find(in self, id) {
+            Option::Some(idx) => {
+                let start = idx *% PAGE_SIZE;
+                let end = (idx +% 1) *% PAGE_SIZE;
+                Result::Ok(self.bytes[start..end])
+            },
+            Option::None => Result::Err(snapshot_error(Fault::TreeCorrupt, MISSING_PAGE)),
+        }
+    }
+
+    fn page_mut(inout self, id: u64) -> Result[Slice[u8], TreeError] {
+        let _ = id;
+        Result::Err(snapshot_error(Fault::TreeLimit, READ_ONLY_MUT))
+    }
+
+    fn alloc(inout self) -> Result[u64, TreeError] {
+        Result::Err(snapshot_error(Fault::TreeLimit, READ_ONLY_ALLOC))
+    }
+
+    fn free(inout self, id: u64) -> Result[bool, TreeError] {
+        let _ = id;
+        Result::Err(snapshot_error(Fault::TreeLimit, READ_ONLY_FREE))
+    }
+}
+
+test {
+    @test
+    fn snapshot_rejects_wrong_length_and_indexes_past_growth() -> bool {
+        let mut snap = snapshot_pager_new();
+        let mut short_page = ChunkSeq::new[u8]();
+        short_page.resize(PAGE_SIZE -% 1, 7);
+        if snapshot_insert(inout snap, 1, in short_page.as_slice()) || snapshot_len(in snap) != 0 {
+            return false;
+        }
+        let mut page = ChunkSeq::new[u8]();
+        page.resize(PAGE_SIZE, 0);
+        let total = INITIAL_INDEX_CAP +% 8;
+        for i in 0..total {
+            let _ = page.try_set(0, 1u8);
+            if !snapshot_insert(inout snap, i *% 3 +% 1, in page.as_slice()) {
+                return false;
+            }
+        }
+        if snapshot_len(in snap) != total {
+            return false;
+        }
+        for i in 0..total {
+            if snapshot_find(in snap, i *% 3 +% 1) != Option::Some(i) {
+                return false;
+            }
+        }
+        snapshot_find(in snap, 999999) == Option::None
+    }
+}

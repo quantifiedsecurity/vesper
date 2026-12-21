@@ -794,7 +794,7 @@ test {
                 .prepared
                 .answer(&text_argv, &work)
                 .unwrap_or_else(|e| panic!("vesper test property.ves trapped: {e}"));
-            let expected_text = "property.ves:3:5: PASS prop_comm (ok (16 case(s))) [crucible]\nproperty.ves:8:5: FAIL prop_bound (property 'prop_bound' returned false; counterexample=(10)) [crucible]\n  pin regression: @test_case(10)\ntests: 1 passed, 1 failed (0 file error(s))\n";
+            let expected_text = "property.ves:3:5: PASS prop_comm (ok (16 case(s))) [crucible]\nproperty.ves:8:5: FAIL prop_bound (property 'prop_bound' returned false; counterexample=(10)) [crucible]\n  pin regression: @test_case(10)\n  replay capsule: target/anvil/prop_bound.vchrono\ntests: 1 passed, 1 failed (0 file error(s))\n";
             assert!(
                 text_ans.code == 1
                     && text_ans.stdout == expected_text.as_bytes()
@@ -812,7 +812,7 @@ test {
             let expected_json = concat!(
                 "{\"failed\":1,\"files\":[{\"file\":\"property.ves\",\"passed\":false,\"tests\":[",
                 "{\"anvil_mode\":\"Property\",\"cached\":false,\"column\":5,\"engine\":\"crucible\",\"line\":3,\"message\":\"ok (16 case(s))\",\"name\":\"prop_comm\",\"passed\":true},",
-                "{\"anvil_mode\":\"Property\",\"cached\":false,\"column\":5,\"engine\":\"crucible\",\"line\":8,\"message\":\"property 'prop_bound' returned false; counterexample=(10)\",\"name\":\"prop_bound\",\"passed\":false,\"test_case_pin\":\"@test_case(10)\"}",
+                "{\"anvil_mode\":\"Property\",\"cached\":false,\"column\":5,\"engine\":\"crucible\",\"line\":8,\"message\":\"property 'prop_bound' returned false; counterexample=(10)\",\"name\":\"prop_bound\",\"passed\":false,\"test_case_pin\":\"@test_case(10)\",\"vchrono_capsule\":\"target/anvil/prop_bound.vchrono\"}",
                 "]}],\"mode\":\"unit\",\"passed\":false,\"total\":2}\n"
             );
             assert!(

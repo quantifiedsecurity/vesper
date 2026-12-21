@@ -110,51 +110,51 @@ pub copy struct TransportError {
 // Errors of the local stream API.
 pub copy enum StreamError {
     SeUnknownStream {
-        id: u64
+        id: u64,
     },
     SeNotWritable {
-        id: u64
+        id: u64,
     },
     SeNotReadable {
-        id: u64
+        id: u64,
     },
     SeStreamLimit {
-        uni: bool
+        uni: bool,
     },
     SeFinished {
-        id: u64
+        id: u64,
     },
     SeReset {
         stream_id: u64,
-        error_code: u64
+        error_code: u64,
     },
     SeBadErrorCode,
     SeBadPriority {
-        urgency: u64
+        urgency: u64,
     },
 }
 
 // What happened on a stream, for the application.
 pub copy enum StreamEvent {
     EvOpened {
-        id: u64
+        id: u64,
     },
     EvReadable {
-        id: u64
+        id: u64,
     },
     EvWritable {
-        id: u64
+        id: u64,
     },
     EvReset {
         stream_id: u64,
-        error_code: u64
+        error_code: u64,
     },
     EvStopSending {
         stream_id: u64,
-        error_code: u64
+        error_code: u64,
     },
     EvFinished {
-        id: u64
+        id: u64,
     },
 }
 
@@ -164,43 +164,43 @@ pub copy enum SentFrame {
         stream_id: u64,
         offset: u64,
         len: u64,
-        fin: bool
+        fin: bool,
     },
     SfCrypto {
         space: u64,
         offset: u64,
-        len: u64
+        len: u64,
     },
     SfResetStream {
-        stream_id: u64
+        stream_id: u64,
     },
     SfStopSending {
-        stream_id: u64
+        stream_id: u64,
     },
     SfMaxData,
     SfMaxStreamData {
-        stream_id: u64
+        stream_id: u64,
     },
     SfMaxStreams {
-        uni: bool
+        uni: bool,
     },
     SfDataBlocked {
-        limit: u64
+        limit: u64,
     },
     SfStreamDataBlocked {
         stream_id: u64,
-        limit: u64
+        limit: u64,
     },
     SfStreamsBlocked {
         uni: bool,
-        limit: u64
+        limit: u64,
     },
     SfHandshakeDone,
     SfNewConnectionId {
-        seq: u64
+        seq: u64,
     },
     SfRetireConnectionId {
-        seq: u64
+        seq: u64,
     },
     SfNewToken,
 }
@@ -377,6 +377,7 @@ pub struct StreamSet {
     c_rdata: ChunkSeq[u8],
     c_rhave: ChunkSeq[u64],
     sent: ChunkSeq[Sent],
+    scratch_frames: ChunkSeq[SentFrame],
     events: ChunkSeq[StreamEvent],
     ev_head: u64,
     ev_count: u64,
@@ -544,6 +545,7 @@ pub fn set_new(server: bool, cfg: SetConfig, peer: PeerParams) -> StreamSet eff 
         c_rdata,
         c_rhave,
         sent: ChunkSeq::new[Sent](),
+        scratch_frames: ChunkSeq::with_capacity[SentFrame](MAX_FRAMES_PER_PACKET),
         events: ChunkSeq::new[StreamEvent](),
         ev_head: 0,
         ev_count: 0,
@@ -852,7 +854,7 @@ pub fn r_insert(inout set: StreamSet, inout s: Stream, off: u64, in data: Slice[
         inout set.r_data[lo..hi],
         inout set.r_have[wlo..whi],
         off,
-        in data
+        in data,
     );
     s.rst = st;
     ok
@@ -1051,12 +1053,8 @@ pub fn lookup_api(in set: StreamSet, id: u64) -> u64 eff [Fail[StreamError]] {
 }
 
 // Sets a stream's RFC 9218 priority (any stream with a send half).
-pub fn set_set_priority(
-    inout set: StreamSet,
-    id: u64,
-    urgency: u64,
-    incremental: bool
-) eff [Fail[StreamError]] {
+pub fn set_set_priority(inout set: StreamSet, id: u64, urgency: u64, incremental: bool)
+    eff [Fail[StreamError]] {
     if urgency > MAX_URGENCY {
         Fail::raise(StreamError::SeBadPriority { urgency });
     }
@@ -1176,11 +1174,8 @@ pub fn set_reset(inout set: StreamSet, id: u64, error_code: u64) -> () eff [Fail
 }
 
 // Asks the peer to stop sending (STOP_SENDING, section 3.5).
-pub fn set_stop_sending(
-    inout set: StreamSet,
-    id: u64,
-    error_code: u64
-) -> () eff [Fail[StreamError]] {
+pub fn set_stop_sending(inout set: StreamSet, id: u64, error_code: u64) -> ()
+    eff [Fail[StreamError]] {
     if error_code > VARINT_MAX {
         Fail::raise(StreamError::SeBadErrorCode);
     }
@@ -1202,11 +1197,8 @@ pub fn set_stop_sending(
 }
 
 // Reads in-order data. A reset stream reports its code once and is then done.
-pub fn set_read(
-    inout set: StreamSet,
-    id: u64,
-    inout r#out: Slice[u8]
-) -> ReadOutcome eff [Fail[StreamError]] {
+pub fn set_read(inout set: StreamSet, id: u64, inout r#out: Slice[u8]) -> ReadOutcome
+    eff [Fail[StreamError]] {
     let i = lookup_api(in set, id);
     let window = set.cfg.stream_window;
     let mut s = stream_at(in set, i);
@@ -1410,14 +1402,10 @@ pub fn params_fail(code: u64) -> () eff [Fail[ParamsError]] {
 
 pub fn grow_peer_limits(inout set: StreamSet, peer: PeerParams) {
     set.peer = peer;
-    set.peer_max_streams.try_set(
-        BIDI,
-        max64(num(in set.peer_max_streams, BIDI), peer.initial_max_streams_bidi),
-    );
-    set.peer_max_streams.try_set(
-        UNI,
-        max64(num(in set.peer_max_streams, UNI), peer.initial_max_streams_uni),
-    );
+    set.peer_max_streams
+        .try_set(BIDI, max64(num(in set.peer_max_streams, BIDI), peer.initial_max_streams_bidi));
+    set.peer_max_streams
+        .try_set(UNI, max64(num(in set.peer_max_streams, UNI), peer.initial_max_streams_uni));
     set.tx_max_data = max64(set.tx_max_data, peer.initial_max_data);
 }
 
@@ -1539,7 +1527,7 @@ pub fn set_crypto_read(inout set: StreamSet, space: u64, inout r#out: Slice[u8])
         inout st,
         in set.c_rdata[lo..(lo +% cap)],
         inout set.c_rhave[wlo..whi],
-        inout r#out
+        inout r#out,
     );
     set.c_r.try_set(space, st);
     n
@@ -1562,7 +1550,7 @@ pub fn crypto_on_frame(inout set: StreamSet, space: u64, offset: u64, in data: S
         inout set.c_rdata[lo..(lo +% cap)],
         inout set.c_rhave[wlo..whi],
         offset,
-        in data
+        in data,
     );
     set.c_r.try_set(space, st);
     ok
@@ -1582,7 +1570,7 @@ pub fn set_crypto_has_data(in set: StreamSet, space: u64) -> bool {
 pub fn crypto_write_frame(
     inout set: StreamSet,
     space: u64,
-    inout r#out: Slice[u8]
+    inout r#out: Slice[u8],
 ) -> (bool, u64, u64, u64) {
     if r#out.len() < CRYPTO_HEADER_MAX {
         return no_frame();

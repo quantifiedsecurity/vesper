@@ -2362,8 +2362,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let resend: Vec<(u64, u32)> = ls.sent.drain(..).map(|(_, o, l)| (o, l)).collect();
         for (off, len) in resend {
             c.streams
-                .crypto_mut(PnSpace::Initial)
-                .on_lost(off, len as usize);
+                .crypto_on_lost(PnSpace::Initial, off, len as usize);
         }
         c.recovery.reset_space(PnSpace::Initial, now_ns);
         // 0-RTT packets the server dropped: their frames go again.
@@ -3332,11 +3331,10 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                 self.stats.packets_lost += 1;
             }
             if let Some((off, len)) = ls.take(pn) {
-                let crypto = c.streams.crypto_mut(space);
                 if acked {
-                    crypto.on_ack(off, len as usize);
+                    c.streams.crypto_on_ack(space, off, len as usize);
                 } else {
-                    crypto.on_lost(off, len as usize);
+                    c.streams.crypto_on_lost(space, off, len as usize);
                 }
             }
         }
@@ -3382,10 +3380,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                 continue;
             }
             loop {
-                let n = c
-                    .streams
-                    .crypto_mut(pn_space(space))
-                    .read(&mut self.tls_buf);
+                let n = c.streams.crypto_read(pn_space(space), &mut self.tls_buf);
                 if n == 0 {
                     break;
                 }
@@ -3584,7 +3579,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             while !pending.is_empty() {
                 let (a, _) = pending.as_slices();
                 let want = a.len();
-                let n = c.streams.crypto_mut(pn_space(space)).write(a);
+                let n = c.streams.crypto_write(pn_space(space), a);
                 pending.drain(..n);
                 if n < want {
                     break;
@@ -3642,7 +3637,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             PnSpace::Handshake.index()
         }];
         ls.sealer.is_some()
-            && (ls.received.ack_deadline().is_some() || c.streams.crypto(space).has_data())
+            && (ls.received.ack_deadline().is_some() || c.streams.crypto_has_data(space))
     }
 
     /// Sends owed Initial/Handshake ACKs and pending CRYPTO data, coalescing
@@ -3735,7 +3730,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             .and_then(|h| h.long(space))
             .ok_or(WarpError::KeysUnavailable)?;
         for &(_, off, len) in &ls.sent {
-            streams.crypto_mut(space).on_lost(off, len as usize);
+            streams.crypto_on_lost(space, off, len as usize);
         }
         self.dgram_begin();
         let out = self.send_long(slot, space, LongKind::Probe, true, now_ns);
@@ -3840,9 +3835,8 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                 // Room for a PING after the CRYPTO frame.
                 let room = limit.saturating_sub(1);
                 if room > at
-                    && let Some((n, off, len)) = streams
-                        .crypto_mut(space)
-                        .write_frame(&mut scratch[at..room])
+                    && let Some((n, off, len)) =
+                        streams.crypto_write_frame(space, &mut scratch[at..room])
                 {
                     at += n;
                     crypto = Some((off, len as u32));
@@ -3860,7 +3854,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         // From here on a failure must give the CRYPTO range back.
         let requeue = |streams: &mut StreamSet| {
             if let Some((off, len)) = crypto {
-                streams.crypto_mut(space).on_lost(off, len as usize);
+                streams.crypto_on_lost(space, off, len as usize);
             }
         };
         let ty = if space == PnSpace::Initial {
@@ -3964,7 +3958,7 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let c = self.conns[idx].as_mut().expect("live");
         if let Err(e) = c.recovery.on_packet_sent(space, sent) {
             if let Some((off, len)) = crypto {
-                c.streams.crypto_mut(space).on_lost(off, len as usize);
+                c.streams.crypto_on_lost(space, off, len as usize);
             }
             return Err(WarpError::Recovery(e));
         }

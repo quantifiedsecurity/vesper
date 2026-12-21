@@ -121,7 +121,7 @@ fn raised_parameters_raise_the_credit_of_open_streams() {
     peer.initial_max_stream_data_bidi_remote += 1;
     peer.initial_max_stream_data_uni += 2;
     c.raise_peer_params(peer).unwrap();
-    let credit = |id| c.send_stream(id).unwrap().max_data();
+    let credit = |id| c.send_max_data(id).unwrap();
     assert_eq!(credit(bidi), peer.initial_max_stream_data_bidi_remote);
     assert_eq!(credit(uni), peer.initial_max_stream_data_uni);
 }
@@ -135,7 +135,7 @@ fn a_peer_bidi_stream_takes_the_bidi_local_credit() {
     // Client-initiated bidirectional stream 0.
     let data = [0u8; 1];
     s.on_frame(&stream(0, 0, &data, false)).unwrap();
-    assert_eq!(s.send_stream(0).unwrap().max_data(), 1000);
+    assert_eq!(s.send_max_data(0).unwrap(), 1000);
     assert_eq!(s.send_state(0), Some(SendState::Ready));
 }
 

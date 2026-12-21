@@ -1,0 +1,502 @@
+// `vesper test` verdict cache and replay capsules. Run on the compiler named by $VESPER (see
+// @vesper-test/live): each test has a scratch directory that is also its `HOME`, so the verdicts
+// it caches are its own.
+use @vesper-std/env::{var};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/live::{
+    build_tool,
+    check,
+    check_output,
+    contains,
+    failed,
+    is_bool,
+    is_str,
+    present,
+    printed,
+    printed_text,
+    put,
+    replaced,
+    run_cached_words,
+    run_words,
+    succeeded,
+};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const REPLAY_TOOL: Str = "replay";
+const SCRATCH_PARENT: Str = "/tmp";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const NO_ENVIRONMENT: Str = "";
+const NO_INPUT: Str = "";
+// The tests, numbered in `run_test`.
+const TEST_COUNT: u64 = 4;
+
+const MANIFEST_FILE: Str = "Loom.toml";
+const LIBRARY_FILE: Str = "src/lib.ves";
+const SUITE_FILE: Str = "suite.ves";
+const FIRST_TEST_ENGINE: Str = "files.0.tests.0.engine";
+const FIRST_TEST_PASSED: Str = "files.0.tests.0.passed";
+const FIRST_TEST_CAPSULE: Str = "files.0.tests.0.vchrono_capsule";
+const ENGINE_PROPERTY: Str = "crucible";
+const ENGINE_CACHE: Str = "cache";
+const CACHE_ENGINE_FIELD: Str = "\"engine\":\"cache\"";
+const PACKAGE_TEST: Str = "test . --json";
+const NEGATIVE_TEST: Str = "test suite.ves --filter anvil_negative_linear_leak --json";
+const CAPSULE_SOURCE_FILE: Str = "fail_prop.ves";
+const CAPSULE_PATH: Str = "target/anvil/prop_must_be_small.vchrono";
+const CAPSULE_KEY_PATH: Str = "target/anvil/prop_must_be_small.vchrono.key";
+const CAPSULE_LINE: Str = "replay capsule: target/anvil/prop_must_be_small.vchrono";
+const REPLAY_ARGUMENTS_PREFIX: Str = "replay ";
+const REPLAY_ARGUMENTS_SUFFIX: Str = " --timeline";
+const KEY_FILE_FLAG: Str = " --key-file ";
+
+const MODEL_MANIFEST: Str = r#"[package]
+name = "@test/model-cache"
+version = "0.1.0"
+edition = "2026"
+"#;
+const MODEL_SOURCE: Str = r#"
+copy struct Pair { n: i64 }
+trait Check { fn valid(in self) -> bool; }
+impl Check for Pair { fn valid(in self) -> bool { false } }
+model Strict: Check for Pair { fn valid(in self) -> bool { predicate(self.n) } }
+fn predicate(n: i64) -> bool { n == n }
+fn unrelated() -> bool { true }
+fn helper(n: i64) -> bool {
+    let p = Pair { n: n };
+    use model Strict;
+    p.valid()
+}
+test { @test(cases = 4) fn prop_model(n: i64) -> bool { helper(n) } }
+"#;
+
+const CACHE_MANIFEST: Str = r#"[package]
+name = "@test/cache"
+version = "0.1.0"
+edition = "2026"
+"#;
+const CACHE_SOURCE: Str = r#"
+type Count = i64;
+copy struct Entry { n: Count }
+copy struct Enabled {}
+copy struct Unused {}
+impl Enabled { fn value(in self) -> bool { true } }
+impl Unused { fn value(in self) -> bool { true } }
+linear effect Ask { fn ask() -> i64; }
+fn unused() -> bool { true }
+fn helper() -> bool { let e = Enabled {}; e.value() }
+test {
+    @test(cases = 4)
+    fn prop_cache(x: i64) -> bool { helper() }
+}
+"#;
+
+const ANVIL_SUITE: Str = r#"
+linear struct WriteTxn { id: i64 }
+
+fn commit_txn(sink tx: WriteTxn) -> i64 {
+    let WriteTxn { id } = tx;
+    id
+}
+
+fn clamp_zero(x: i64) -> i64 {
+    if x < 0 { 0 } else { x }
+}
+
+test {
+    @test
+    fn anvil_unit_jit() -> bool {
+        clamp_zero(-5) == 0 && clamp_zero(9) == 9
+    }
+
+    @test(cases = 32)
+    @test_case(0, 0)
+    @test_case(a = 7, b = -3)
+    fn anvil_property_comm(a: i64, b: i64) -> bool {
+        (a == b) == (b == a) && ((a < b) == (b > a))
+    }
+
+    @test(sim_schedules = 4, fault_profile = TornWalSector)
+    fn anvil_simpulse_dpor() -> bool {
+        clamp_zero(42) == 42
+    }
+
+    @test(expect_error = E0302, primary = "tx", related = "linear binding introduced here")
+    fn anvil_negative_linear_leak() -> i64 {
+        let tx = WriteTxn { id: 1 };
+        0
+    }
+}
+"#;
+
+// A failing property that always fails above a bound.
+const SMALL_PROPERTY: Str = r#"
+@test(cases = 64)
+fn prop_must_be_small(x: i64) -> bool {
+    x < 10
+}
+"#;
+
+// Runs `vesper test` with the verdict cache and checks the engine of the first test, and, when
+// `expect_passed` is `Some`, its verdict.
+fn answered_by(
+    in compiler: Str,
+    in dir: Str,
+    in words: Str,
+    in what: Str,
+    in engine: Str,
+    check_verdict: bool,
+    verdict: bool,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match run_cached_words(
+        in compiler,
+        in dir,
+        in words,
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => {
+            let doc = printed(in output);
+            check_output(is_str(in doc, in FIRST_TEST_ENGINE, in engine), in what, in output)
+                && (!check_verdict
+                    || check_output(
+                        is_bool(in doc, in FIRST_TEST_PASSED, verdict),
+                        in what,
+                        in output,
+                    ))
+        },
+        Option::None => check(false, in what),
+    }
+}
+
+// The property cache follows the selected model: an edit of a function nothing reaches is served
+// from the cache, an edit of what the model reaches is not.
+fn model_cache(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut passed = put(in dir, in MANIFEST_FILE, in MODEL_MANIFEST)
+        && put(in dir, in LIBRARY_FILE, in MODEL_SOURCE)
+        && answered_by(
+            in compiler,
+            in dir,
+            in PACKAGE_TEST,
+            in "model cache: first run",
+            in ENGINE_PROPERTY,
+            false,
+            false,
+        );
+    let unrelated = replaced(
+        in replaced(
+            in MODEL_SOURCE,
+            in "unrelated() -> bool { true",
+            in "unrelated() -> bool { false",
+        )
+            .as_str(),
+        in "valid(in self) -> bool { false",
+        in "valid(in self) -> bool { 1 == 2",
+    );
+    passed = passed
+        && put(in dir, in LIBRARY_FILE, in unrelated.as_str())
+        && answered_by(
+            in compiler,
+            in dir,
+            in PACKAGE_TEST,
+            in "model cache: unrelated edit is cached",
+            in ENGINE_CACHE,
+            false,
+            false,
+        );
+    for which in 0..3 {
+        let (from, to) = if which == 0 {
+            ("n == n", "n != n")
+        } else if which == 1 {
+            ("predicate(self.n)", "false")
+        } else {
+            ("use model Strict;", "")
+        };
+        let edited = replaced(in unrelated.as_str(), in from, in to);
+        passed = passed
+            && put(in dir, in LIBRARY_FILE, in edited.as_str())
+            && answered_by(
+                in compiler,
+                in dir,
+                in PACKAGE_TEST,
+                in from,
+                in ENGINE_PROPERTY,
+                true,
+                false,
+            );
+    }
+    passed
+}
+
+// The property cache tracks the functions and declarations a property reaches in a package.
+fn package_cache(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut passed = put(in dir, in MANIFEST_FILE, in CACHE_MANIFEST)
+        && put(in dir, in LIBRARY_FILE, in CACHE_SOURCE)
+        && answered_by(
+            in compiler,
+            in dir,
+            in PACKAGE_TEST,
+            in "package cache: first run",
+            in ENGINE_PROPERTY,
+            false,
+            false,
+        );
+    let unreached = replaced(
+        in replaced(in CACHE_SOURCE, in "unused() -> bool { true", in "unused() -> bool { false")
+            .as_str(),
+        in "impl Unused { fn value(in self) -> bool { true",
+        in "impl Unused { fn value(in self) -> bool { false",
+    );
+    passed = passed
+        && put(in dir, in LIBRARY_FILE, in unreached.as_str())
+        && answered_by(
+            in compiler,
+            in dir,
+            in PACKAGE_TEST,
+            in "package cache: unreached edit is cached",
+            in ENGINE_CACHE,
+            false,
+            false,
+        );
+    // Source offsets move, while the declarations keep their meaning.
+    let mut shifted = String::new();
+    shifted.push_str(in "\n");
+    shifted.push_str(in unreached.as_str());
+    passed = passed
+        && put(in dir, in LIBRARY_FILE, in shifted.as_str())
+        && answered_by(
+            in compiler,
+            in dir,
+            in PACKAGE_TEST,
+            in "package cache: moved offsets are cached",
+            in ENGINE_CACHE,
+            false,
+            false,
+        );
+    for which in 0..3 {
+        let (from, to) = if which == 0 {
+            ("n: Count", "m: Count")
+        } else if which == 1 {
+            ("type Count = i64", "type Count = u64")
+        } else {
+            ("ask() -> i64", "ask() -> u64")
+        };
+        let edited = replaced(in shifted.as_str(), in from, in to);
+        passed = passed
+            && put(in dir, in LIBRARY_FILE, in edited.as_str())
+            && answered_by(
+                in compiler,
+                in dir,
+                in PACKAGE_TEST,
+                in from,
+                in ENGINE_PROPERTY,
+                false,
+                false,
+            )
+            && answered_by(
+                in compiler,
+                in dir,
+                in PACKAGE_TEST,
+                in from,
+                in ENGINE_CACHE,
+                false,
+                false,
+            );
+    }
+    let reached = replaced(
+        in shifted.as_str(),
+        in "impl Enabled { fn value(in self) -> bool { true",
+        in "impl Enabled { fn value(in self) -> bool { false",
+    );
+    passed
+        && put(in dir, in LIBRARY_FILE, in reached.as_str())
+        && answered_by(
+            in compiler,
+            in dir,
+            in PACKAGE_TEST,
+            in "package cache: reached edit is rerun",
+            in ENGINE_PROPERTY,
+            true,
+            false,
+        )
+}
+
+// The cache of an `expect_error` verdict follows the type declarations of its file.
+fn negative_cache(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut passed = put(in dir, in SUITE_FILE, in ANVIL_SUITE)
+        && answered_by(
+            in compiler,
+            in dir,
+            in NEGATIVE_TEST,
+            in "negative cache: first run",
+            in "checker",
+            true,
+            true,
+        )
+        && answered_by(
+            in compiler,
+            in dir,
+            in NEGATIVE_TEST,
+            in "negative cache: second run",
+            in ENGINE_CACHE,
+            true,
+            true,
+        );
+    let copied = replaced(in ANVIL_SUITE, in "linear struct", in "copy struct");
+    passed = passed && put(in dir, in SUITE_FILE, in copied.as_str());
+    // The `copy` declaration no longer leaks, so the expectation is unmet: the old verdict is not
+    // served from the cache.
+    match run_cached_words(
+        in compiler,
+        in dir,
+        in NEGATIVE_TEST,
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => {
+            passed = passed
+                && check_output(
+                    failed(in output),
+                    in "negative cache: unmet expectation fails",
+                    in output,
+                )
+                && check_output(
+                    !contains(
+                        in printed_text(in output).as_slice(),
+                        in CACHE_ENGINE_FIELD.as_bytes(),
+                    ),
+                    in "negative cache: old verdict is not served",
+                    in output,
+                );
+        },
+        Option::None => passed = check(false, in "negative cache: run"),
+    }
+    passed
+}
+
+// A failing property seals its shrunk counterexample as a capsule that `vesper replay` opens.
+fn capsule(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut passed = put(in dir, in CAPSULE_SOURCE_FILE, in SMALL_PROPERTY)
+        && check(
+            build_tool(in compiler, in repo, in dir, in REPLAY_TOOL),
+            in "the replay tool builds",
+        );
+    let mut words = String::new();
+    words.push_str(in "test ");
+    words.push_str(in CAPSULE_SOURCE_FILE);
+    words.push_str(in " --json");
+    match run_words(
+        in compiler,
+        in dir,
+        in words.as_str(),
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => {
+            let doc = printed(in output);
+            passed = passed
+                && check_output(failed(in output), in "capsule: the property fails", in output)
+                && check_output(
+                    is_str(in doc, in FIRST_TEST_CAPSULE, in CAPSULE_PATH),
+                    in "capsule: the report names the capsule",
+                    in output,
+                )
+                && check_output(
+                    present(in dir, in CAPSULE_PATH),
+                    in "capsule: the bundle is written",
+                    in output,
+                )
+                && check_output(
+                    present(in dir, in CAPSULE_KEY_PATH),
+                    in "capsule: the key is written",
+                    in output,
+                );
+        },
+        Option::None => passed = check(false, in "capsule: run"),
+    }
+    let mut text_words = String::new();
+    text_words.push_str(in "test ");
+    text_words.push_str(in CAPSULE_SOURCE_FILE);
+    match run_words(
+        in compiler,
+        in dir,
+        in text_words.as_str(),
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => {
+            passed = passed
+                && check_output(
+                    contains(in printed_text(in output).as_slice(), in CAPSULE_LINE.as_bytes()),
+                    in "capsule: the text report names the capsule",
+                    in output,
+                );
+        },
+        Option::None => passed = check(false, in "capsule: text run"),
+    }
+    // The tool authenticates the bundle with its key file and lists what it recorded.
+    let mut replay = String::new();
+    replay.push_str(in REPLAY_ARGUMENTS_PREFIX);
+    replay.push_str(in CAPSULE_PATH);
+    replay.push_str(in KEY_FILE_FLAG);
+    replay.push_str(in CAPSULE_KEY_PATH);
+    replay.push_str(in REPLAY_ARGUMENTS_SUFFIX);
+    match run_words(
+        in compiler,
+        in dir,
+        in replay.as_str(),
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => {
+            passed = passed
+                && check_output(
+                    succeeded(in output),
+                    in "capsule: vesper replay opens the bundle",
+                    in output,
+                );
+        },
+        Option::None => passed = check(false, in "capsule: replay run"),
+    }
+    passed
+}
+
+fn run_test(in compiler: Str, in repo: Str, in dir: Str, which: u64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if which == 0 {
+        model_cache(in compiler, in dir)
+    } else if which == 1 {
+        package_cache(in compiler, in dir)
+    } else if which == 2 {
+        negative_cache(in compiler, in dir)
+    } else {
+        capsule(in compiler, in repo, in dir)
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let mut passed = true;
+    for which in 0..TEST_COUNT {
+        let scratch = match open(in SCRATCH_PARENT) {
+            Result::Ok(scratch) => scratch,
+            Result::Err(_) => return EXIT_FAILED,
+        };
+        let dir = path(in scratch);
+        passed = run_test(in compiler.as_str(), in repo.as_str(), dir.as_str(), which) && passed;
+        let _ = close(sink scratch);
+    }
+    if passed { EXIT_PASSED } else { EXIT_FAILED }
+}

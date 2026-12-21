@@ -1,0 +1,169 @@
+// The replay capsule of a failing property: the shrunk counterexample sealed
+// as a Chrono bundle, `<suite>/target/anvil/<test>.vchrono` beside its key
+// file, where `vesper anvil` archives capsules from (`ANVIL_TRACE_DIR`) and
+// `vesper replay` opens them.
+
+use @vesper-std/bytes::push_u64_le;
+use @vesper-std/fs::{IoError, create_dir_all_path, replace_path};
+use @vesper-std/hash::blake3::{blake3, digest_bytes, digest_hex};
+use @vesper/chrono-bundle::bundle::export_bundle;
+use @vesper/chrono-bundle::redact::new_policy;
+use @vesper/chrono-bundle::ring::{new_recorder, record_effect, small_config};
+use @vesper/cli-commands::join;
+use @vesper/test-runner::util::push_decimal;
+
+const SCHEMA: Str = "vesper.test-property-replay/1";
+const CAPSULE_DIRECTORY: Str = "target/anvil";
+const BUNDLE_SUFFIX: Str = ".vchrono";
+const KEY_SUFFIX: Str = ".key";
+const UNIT_SEPARATOR: Str = "__";
+const EFFECT_TEST: u16 = 1794;
+const OP_CHOICES: u16 = 1;
+const OP_RETURN: u16 = 2;
+const FIRST_TICK: u64 = 1;
+const FINAL_TICK: u64 = 2;
+const MAIN_FIBER: u64 = 0;
+// The recorded outcome of the failing run.
+const OUTCOME_FAILED: u64 = 0;
+const SLASH: u8 = 47;
+const NEWLINE: u8 = 10;
+const COLON: u8 = 58;
+const UNDERSCORE: u8 = 95;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+
+// The directory a suite's capsules go below: the package directory itself, or
+// the directory of a standalone file (empty for a file in the working
+// directory).
+pub fn suite_directory(in path: Slice[u8], is_dir: bool) -> ChunkSeq[u8] {
+    let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if is_dir {
+        dir.extend(in path);
+        return dir;
+    }
+    let mut cut: u64 = 0;
+    for i in 0..path.len() {
+        if path.try_get(i).unwrap_or(0) == SLASH {
+            cut = i +% 1;
+        }
+    }
+    if cut > 1 {
+        dir.extend(in path[0..cut -% 1]);
+    } else if cut == 1 {
+        dir.push(SLASH);
+    }
+    dir
+}
+
+// A test name as a file name: letters, digits and `_` stay, the rest is `_`.
+fn file_stem(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut stem: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..name.len() {
+        let b = name.try_get(i).unwrap_or(UNDERSCORE);
+        let plain = (b >= LOWER_A && b <= LOWER_Z)
+            || (b >= UPPER_A && b <= UPPER_Z)
+            || (b >= DIGIT_ZERO && b <= DIGIT_NINE)
+            || b == UNDERSCORE;
+        stem.push(if plain { b } else { UNDERSCORE });
+    }
+    stem
+}
+
+// The bundle's metadata: the schema, the source's digest, the test, and where
+// it is declared.
+fn metadata(in source: Slice[u8], in name: Slice[u8], line: u64, column: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in SCHEMA.as_bytes());
+    text.push(NEWLINE);
+    let mut hash = String::new();
+    digest_hex(blake3(in source), inout hash);
+    text.extend(in hash.as_bytes());
+    text.push(NEWLINE);
+    text.extend(in name);
+    text.push(NEWLINE);
+    push_decimal(inout text, line);
+    text.push(COLON);
+    push_decimal(inout text, column);
+    text
+}
+
+fn bundle_of(in meta: Slice[u8], in tape: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut recorder = match new_recorder(small_config()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return Option::None,
+    };
+    match record_effect(inout recorder, MAIN_FIBER, FIRST_TICK, EFFECT_TEST, OP_CHOICES, in tape) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return Option::None,
+    }
+    let mut outcome: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_u64_le(inout outcome, OUTCOME_FAILED);
+    match record_effect(
+        inout recorder,
+        MAIN_FIBER,
+        FINAL_TICK,
+        EFFECT_TEST,
+        OP_RETURN,
+        in outcome.as_slice(),
+    ) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return Option::None,
+    }
+    let mut key_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in meta), inout key_bytes);
+    match export_bundle(in recorder, in new_policy(), in meta, in key_bytes.as_slice()) {
+        Result::Ok(v) => Option::Some(v),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Seals the failing run of property `name` (declared at `line`:`column` of `source`, drawing the
+// words of `tape`) below `dir`, and answers the bundle's path; none when it cannot be written, which
+// leaves the verdict as it is. `unit` is the display of the source file in a package, where two
+// modules may declare a property of the same name, and empty for a standalone file.
+pub fn seal(
+    in dir: Slice[u8],
+    in source: Slice[u8],
+    in unit: Slice[u8],
+    in name: Slice[u8],
+    line: u64,
+    column: u64,
+    in tape: Slice[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let meta = metadata(in source, in name, line, column);
+    let bundle = match bundle_of(in meta.as_slice(), in tape) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let mut key = String::new();
+    digest_hex(blake3(in meta.as_slice()), inout key);
+    let folder = join(in dir, in CAPSULE_DIRECTORY.as_bytes(), false);
+    let mut file: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !unit.is_empty() {
+        file.extend(in file_stem(in unit).as_slice());
+        file.extend(in UNIT_SEPARATOR.as_bytes());
+    }
+    file.extend(in file_stem(in name).as_slice());
+    file.extend(in BUNDLE_SUFFIX.as_bytes());
+    let bundle_path = join(in folder.as_slice(), in file.as_slice(), false);
+    let mut key_path = ChunkSeq::new[u8]();
+    key_path.extend(in bundle_path.as_slice());
+    key_path.extend(in KEY_SUFFIX.as_bytes());
+    handle Fail[IoError] in {
+        create_dir_all_path(in folder.as_slice());
+        // The key is its hexadecimal digits and a line feed, as `vesper anvil` archives it.
+        let mut key_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        key_text.extend(in key.as_bytes());
+        key_text.push(NEWLINE);
+        replace_path(in key_path.as_slice(), in key_text.as_slice());
+        replace_path(in bundle_path.as_slice(), in bundle.as_slice());
+        Option::Some(bundle_path)
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}

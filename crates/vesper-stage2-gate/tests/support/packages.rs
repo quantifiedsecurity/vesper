@@ -722,6 +722,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "aspect acceptance test-goldens builds the replay readers used by @vesper-test/cli",
     ),
     (
+        "vesper-test-live",
+        "aspect acceptance test-goldens runs the live checks in tests/cli/*-live, which build it",
+    ),
+    (
         "vesper-bench-compile",
         "bench_kernel_cli::native_tool_options builds the benchmark driver's compiler client",
     ),

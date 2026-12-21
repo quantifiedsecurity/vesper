@@ -1,0 +1,457 @@
+// `vesper bench` on small kernels: the shape of its report, checked on the compiler named by
+// $VESPER (see @vesper-test/live). Each test runs in its own scratch directory.
+use @vesper-std/env::{var};
+use @vesper-test/blackbox::Captured;
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/live::{
+    build_tool,
+    check,
+    check_output,
+    contains,
+    decimal_string,
+    failed,
+    has,
+    is_bool,
+    is_null,
+    is_number,
+    is_one_of,
+    is_str,
+    is_string,
+    is_u64,
+    length,
+    number_text,
+    printed,
+    put,
+    run_words,
+    same_value,
+    succeeded,
+    unchanged,
+};
+use @vesper/json-doc::json::Doc;
+use self::lens::lens_measures;
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+// The tool `vesper bench` runs.
+const BENCH_TOOL: Str = "bench";
+const SCRATCH_PARENT: Str = "/tmp";
+// Exit status of a run in which every test passed, and of one in which a test failed.
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const NO_ENVIRONMENT: Str = "";
+const NO_INPUT: Str = "";
+// The tests, numbered in `run_test`.
+const TEST_COUNT: u64 = 8;
+
+const SCHEMA: Str = "vesper.bench/1";
+const CLOCK_PROVIDER: Str = "std::time::Instant";
+const COUNTER_PROVIDER: Str = "linux.perf_event_open.group_read";
+const INSUFFICIENT_EPOCHS: Str = "InsufficientEpochs";
+// Six epochs of eight operations after one epoch of warmup: four windows (A B B A) for each.
+const EPOCHS: u64 = 6;
+const COUNTER_WINDOWS: u64 = 28;
+const COUNTER_WARMUP_WINDOWS: u64 = 4;
+const WINDOW_OPERATIONS: u64 = 8;
+const MEASURED_ARM_RUNS: u64 = 112;
+// Six epochs of eight operations without warmup: 192 calls of the body, 96 of each arm.
+const UNWARMED_BODY_CALLS: u64 = 192;
+const UNWARMED_ARM_RUNS: u64 = 96;
+const CANDIDATE_FUNCTIONS: u64 = 2;
+const BASELINE_FUNCTIONS: u64 = 1;
+const MEASURED_BODY_CALLS: u64 = 224;
+// The reasons a hardware counter observer gives for being unavailable.
+const UNAVAILABLE_REASONS: Str = "UnsupportedPlatform PermissionDenied OsError InvalidRead InvalidMetadata WrongProcessOrThread InvalidState ForeignOrStaleToken Exhausted CounterRegression NotFullyScheduled NoEvents";
+// The measured windows of an `--expect-zero-alloc` run: six epochs, four windows each.
+const ALLOC_ARGUMENTS: Str = "candidate.ves --baseline baseline.ves --baseline-entry reference --samples 6 --warmup 1 --iterations 8";
+const ALLOC_MEASURED_WINDOWS: u64 = 24;
+const ZERO_ALLOC_TEXT: Str = "allocations in measured windows: 0 (0 of 24 windows allocated); zero-allocation gate passed";
+
+const SCALAR_CANDIDATE: Str = "fn main()->u64{42}";
+const SCALAR_BASELINE: Str = "fn reference()->u64{41}";
+
+// `prefix` and `rest` joined, for a path into the report.
+fn joined(in prefix: Str, in rest: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in prefix);
+    text.push_str(in rest);
+    text
+}
+
+// A path into the report: the window `index` of the counter windows, and `rest` in it.
+fn window_path(index: u64, in rest: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in "pmu.windows.");
+    text.push_str(in number_text(index).as_str());
+    text.push_str(in ".");
+    text.push_str(in rest);
+    text
+}
+
+// Runs `vesper bench` with `words` in `dir`.
+fn bench(in compiler: Str, in dir: Str, in words: Str) -> Option[Captured]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let line = joined(in "bench ", in words);
+    run_words(in compiler, in dir, in line.as_str(), in NO_ENVIRONMENT, in NO_INPUT.as_bytes())
+}
+
+// What each arm's JIT must report for a run of `runs` calls: one module compiled once.
+fn arm_compiled_once(in data: Doc, in arm: Str, runs: u64) -> bool {
+    let modules = joined(in arm, in ".jit.modules");
+    let compilations = joined(in arm, in ".jit.compilations");
+    let calls = joined(in arm, in ".jit.runs");
+    is_u64(in data, in modules.as_str(), 1)
+        && is_u64(in data, in compilations.as_str(), 1)
+        && is_u64(in data, in calls.as_str(), runs)
+}
+
+// Two sources compile once each and run for exact counts.
+fn real_source_arms(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let candidate_text = "fn helper()->u64{42} fn main()->u64{helper()}";
+    let baseline_text = "fn reference()->u64{41}";
+    let wrote = put(in dir, in "candidate.ves", in candidate_text)
+        && put(in dir, in "baseline.ves", in baseline_text);
+    let output = match bench(
+        in compiler,
+        in dir,
+        in "candidate.ves --baseline baseline.ves --baseline-entry reference --samples 6 --warmup 0 --iterations 8 --json",
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let data = printed(in output);
+    check(wrote, in "sources written")
+        && check_output(succeeded(in output), in "real_source_arms: exit status", in output)
+        && check(is_str(in data, in "schema", in SCHEMA), in "schema")
+        && check(is_str(in data, in "status", in "measured"), in "status")
+        && check(is_str(in data, in "provider", in CLOCK_PROVIDER), in "provider")
+        && check(is_str(in data, in "unit", in "nanoseconds"), in "unit")
+        && check(is_u64(in data, in "body_calls", UNWARMED_BODY_CALLS), in "body_calls")
+        && check(length(in data, in "pairs") == EPOCHS, in "pairs")
+        && check(
+            arm_compiled_once(in data, in "candidate", UNWARMED_ARM_RUNS),
+            in "candidate compiled once",
+        )
+        && check(
+            arm_compiled_once(in data, in "baseline", UNWARMED_ARM_RUNS),
+            in "baseline compiled once",
+        )
+        && check(
+            is_u64(in data, in "candidate.jit.defined_functions", CANDIDATE_FUNCTIONS),
+            in "candidate functions",
+        )
+        && check(
+            is_u64(in data, in "baseline.jit.defined_functions", BASELINE_FUNCTIONS),
+            in "baseline functions",
+        )
+        && check(
+            !same_value(
+                in data,
+                in "candidate.source_blake3",
+                in data,
+                in "baseline.source_blake3",
+            ),
+            in "sources differ",
+        )
+        && check(is_str(in data, in "evidence.hardware_pmu", in "unavailable"), in "no counters")
+        && check(!has(in data, in "signed_rank"), in "no signed rank")
+        && check(is_null(in data, in "analysis.gate_decision"), in "no gate decision")
+        && check(is_string(in data, in "pairs.0.regression_basis_points.floor"), in "floor")
+        && check(unchanged(in dir, in "candidate.ves", in candidate_text), in "candidate unchanged")
+        && check(unchanged(in dir, in "baseline.ves", in baseline_text), in "baseline unchanged")
+}
+
+// A run that only measures exits 0; one that asks for a gate it cannot decide does not.
+fn exit_contracts(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let wrote = put(in dir, in "main.ves", in SCALAR_CANDIDATE);
+    let measured = match bench(
+        in compiler,
+        in dir,
+        in "main.ves --samples 1 --warmup 0 --iterations 8 --json",
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let gated = match bench(
+        in compiler,
+        in dir,
+        in "main.ves --samples 1 --warmup 0 --iterations 8 --json --max-regression-bp 1000000 --signed-rank",
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let first = printed(in measured);
+    let second = printed(in gated);
+    check(wrote, in "sources written")
+        && check_output(succeeded(in measured), in "measurement-only exit", in measured)
+        && check(is_str(in first, in "status", in "measured"), in "measured status")
+        && check(is_null(in first, in "analysis.interval"), in "no interval")
+        && check_output(failed(in gated), in "gate exit", in gated)
+        && check(is_str(in second, in "status", in "inconclusive"), in "inconclusive status")
+        && check(is_str(in second, in "signed_rank.gate", in "none"), in "signed rank gate")
+        && check(
+            is_str(in second, in "analysis.gate_decision", in "Inconclusive"),
+            in "gate decision",
+        )
+        && check(
+            is_str(in second, in "analysis.inconclusive_reason", in INSUFFICIENT_EPOCHS),
+            in "inconclusive reason",
+        )
+}
+
+// The windows a hardware counter run observed: every one positive and fully scheduled.
+fn counter_windows_observed(in data: Doc) -> bool {
+    let mut ok = length(in data, in "pmu.windows") == COUNTER_WINDOWS;
+    for index in 0..COUNTER_WINDOWS {
+        let cycles = window_path(index, in "cycles");
+        let instructions = window_path(index, in "instructions");
+        let enabled = window_path(index, in "enabled_ns");
+        let running = window_path(index, in "running_ns");
+        let warmup = window_path(index, in "invocation.warmup");
+        let attempted = window_path(index, in "completion.attempted_operations");
+        ok = ok
+            && decimal_string(in data, in cycles.as_str()) > 0
+            && decimal_string(in data, in instructions.as_str()) > 0
+            && decimal_string(in data, in enabled.as_str()) > 0
+            && same_value(in data, in enabled.as_str(), in data, in running.as_str())
+            && is_bool(in data, in warmup.as_str(), index < COUNTER_WARMUP_WINDOWS)
+            && is_u64(in data, in attempted.as_str(), WINDOW_OPERATIONS);
+    }
+    ok
+}
+
+// A counter run that succeeded measured for real, in the units of the selected metric.
+fn counters_measured(in data: Doc, in metric: Str, timed: bool) -> bool {
+    let measured = is_str(in data, in "status", in "measured")
+        && is_str(in data, in "pmu.status", in "measured")
+        && is_str(in data, in "signed_rank.source", in "measured epochs")
+        && same_value(in data, in "signed_rank.unit", in data, in "unit")
+        && is_str(in data, in "pmu.provider", in COUNTER_PROVIDER)
+        && is_str(in data, in "clock.provider", in CLOCK_PROVIDER)
+        && is_str(in data, in "clock.unit", in "nanoseconds")
+        && is_u64(in data, in "body_calls", MEASURED_BODY_CALLS)
+        && is_u64(in data, in "baseline.jit.runs", MEASURED_ARM_RUNS)
+        && is_u64(in data, in "candidate.jit.runs", MEASURED_ARM_RUNS)
+        && counter_windows_observed(in data)
+        && length(in data, in "pairs") == EPOCHS;
+    if timed {
+        return measured
+            && is_str(in data, in "provider", in CLOCK_PROVIDER)
+            && is_str(in data, in "unit", in "nanoseconds")
+            && same_value(in data, in "pairs", in data, in "clock.pairs");
+    }
+    let pairs = joined(in "pmu.", in metric);
+    let pairs_path = joined(in pairs.as_str(), in "_pairs");
+    let total = joined(in "pairs.0.baseline_total_", in metric);
+    measured
+        && is_str(in data, in "provider", in COUNTER_PROVIDER)
+        && is_str(in data, in "unit", in metric)
+        && same_value(in data, in "pairs", in data, in pairs_path.as_str())
+        && !has(in data, in "pairs.0.baseline_total_ns")
+        && is_string(in data, in total.as_str())
+}
+
+// A counter run that failed said so in a structured answer and kept no measurement.
+fn counters_unavailable(in data: Doc) -> bool {
+    let place = if has(in data, in "pmu.unavailable") {
+        "pmu.unavailable"
+    } else {
+        "observer_error.unavailable"
+    };
+    let reason = joined(in place, in ".reason");
+    let operation = joined(in place, in ".operation");
+    let errno = joined(in place, in ".errno");
+    is_str(in data, in "status", in "inconclusive")
+        && is_str(in data, in "pmu.status", in "unavailable")
+        && !has(in data, in "signed_rank")
+        && is_one_of(in data, in reason.as_str(), in UNAVAILABLE_REASONS)
+        && is_string(in data, in operation.as_str())
+        && has(in data, in errno.as_str())
+        && (is_null(in data, in errno.as_str()) || is_number(in data, in errno.as_str()))
+        && !has(in data, in "pairs")
+        && !has(in data, in "analysis")
+        && !has(in data, in "clock")
+        && !has(in data, in "pmu.windows")
+        && !has(in data, in "pmu.cycles_pairs")
+        && !has(in data, in "pmu.instructions_pairs")
+}
+
+// Counters are measured for real or reported unavailable, with no fallback to the clock.
+fn counters_or_unavailable(in compiler: Str, in dir: Str, in metric: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let source_text = SCALAR_CANDIDATE;
+    let wrote = put(in dir, in "pmu.ves", in source_text);
+    let words = joined(
+        in "pmu.ves --pmu --signed-rank --samples 6 --warmup 1 --iterations 8 --json --metric ",
+        in metric,
+    );
+    let output = match bench(in compiler, in dir, in words.as_str()) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let data = printed(in output);
+    let timed = metric.as_bytes().eq(in "time".as_bytes());
+    let answered = if succeeded(in output) {
+        counters_measured(in data, in metric, timed)
+    } else {
+        counters_unavailable(in data)
+    };
+    check(wrote, in "sources written")
+        && check(is_str(in data, in "metric", in metric), in "metric named")
+        && check_output(answered, in "counter run", in output)
+        && check(unchanged(in dir, in "pmu.ves", in source_text), in "source unchanged")
+}
+
+fn hardware_metrics(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    counters_or_unavailable(in compiler, in dir, in "time")
+        && counters_or_unavailable(in compiler, in dir, in "cycles")
+        && counters_or_unavailable(in compiler, in dir, in "instructions")
+}
+
+// A hardware metric implies the counters, and one that cannot be decided does not pass a gate.
+fn gate_on_counters(in compiler: Str, in dir: Str, in metric: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let source_text = "fn main()->i64{7}";
+    let wrote = put(in dir, in "gate.ves", in source_text);
+    let words = joined(
+        in "gate.ves --samples 1 --warmup 0 --iterations 8 --max-regression-bp 1000000 --json --metric ",
+        in metric,
+    );
+    let output = match bench(in compiler, in dir, in words.as_str()) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let data = printed(in output);
+    let verdict = if is_str(in data, in "pmu.status", in "measured") {
+        is_str(in data, in "analysis.gate_decision", in "Inconclusive")
+            && is_str(in data, in "analysis.inconclusive_reason", in INSUFFICIENT_EPOCHS)
+    } else {
+        is_str(in data, in "provider_requested", in COUNTER_PROVIDER)
+            && !has(in data, in "pairs")
+            && !has(in data, in "analysis")
+    };
+    check(wrote, in "sources written")
+        && check_output(failed(in output), in "gate on counters exit", in output)
+        && check(is_str(in data, in "status", in "inconclusive"), in "inconclusive status")
+        && check(verdict, in "gate on counters verdict")
+        && check(unchanged(in dir, in "gate.ves", in source_text), in "source unchanged")
+}
+
+fn counters_gate(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    gate_on_counters(in compiler, in dir, in "cycles")
+        && gate_on_counters(in compiler, in dir, in "instructions")
+}
+
+// The sources of a zero-allocation run: two scalar kernels.
+fn zero_alloc_sources(in dir: Str) -> bool eff [Ffi[StdFs]] {
+    put(in dir, in "candidate.ves", in SCALAR_CANDIDATE)
+        && put(in dir, in "baseline.ves", in SCALAR_BASELINE)
+}
+
+// The gate passes on scalar kernels: the harness's own storage is outside the counters.
+fn zero_alloc_gate(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let wrote = zero_alloc_sources(in dir);
+    let words = joined(in ALLOC_ARGUMENTS, in " --expect-zero-alloc --json");
+    let output = match bench(in compiler, in dir, in words.as_str()) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let data = printed(in output);
+    check(wrote, in "sources written")
+        && check_output(succeeded(in output), in "zero-alloc exit", in output)
+        && check(is_str(in data, in "allocation.status", in "zero"), in "allocation status")
+        && check(is_u64(in data, in "allocation.allocating_windows", 0), in "allocating windows")
+        && check(
+            is_u64(in data, in "allocation.measured_windows", ALLOC_MEASURED_WINDOWS),
+            in "measured windows",
+        )
+        && check(is_str(in data, in "allocation.allocations", in "0"), in "allocations")
+        && check(is_str(in data, in "allocation.reallocations", in "0"), in "reallocations")
+        && check(is_str(in data, in "allocation.deallocations", in "0"), in "deallocations")
+        && check(is_str(in data, in "allocation.bytes", in "0"), in "bytes")
+        && check(is_str(in data, in "evidence.zero_allocation", in "zero"), in "evidence")
+}
+
+// The text report names the windows and the passed gate.
+fn zero_alloc_text(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let wrote = zero_alloc_sources(in dir);
+    let words = joined(in ALLOC_ARGUMENTS, in " --expect-zero-alloc");
+    let output = match bench(in compiler, in dir, in words.as_str()) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    check(wrote, in "sources written")
+        && check_output(succeeded(in output), in "zero-alloc text exit", in output)
+        && check(
+            contains(in output.stdout_bytes.as_slice(), in ZERO_ALLOC_TEXT.as_bytes()),
+            in "zero-alloc text",
+        )
+}
+
+// Without `--expect-zero-alloc` no counters are built in and no allocation evidence is claimed.
+fn allocation_absent(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let wrote = zero_alloc_sources(in dir);
+    let words = joined(in ALLOC_ARGUMENTS, in " --json");
+    let output = match bench(in compiler, in dir, in words.as_str()) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let data = printed(in output);
+    check(wrote, in "sources written")
+        && check_output(succeeded(in output), in "allocation absent exit", in output)
+        && check(!has(in data, in "allocation"), in "no allocation report")
+        && check(is_str(in data, in "evidence.zero_allocation", in "unavailable"), in "no evidence")
+}
+
+// The test numbered `which` in `dir`.
+fn run_test(in compiler: Str, in d: Str, which: u64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if which == 0 {
+        real_source_arms(in compiler, in d)
+    } else if which == 1 {
+        exit_contracts(in compiler, in d)
+    } else if which == 2 {
+        hardware_metrics(in compiler, in d)
+    } else if which == 3 {
+        counters_gate(in compiler, in d)
+    } else if which == 4 {
+        zero_alloc_gate(in compiler, in d)
+    } else if which == 5 {
+        zero_alloc_text(in compiler, in d)
+    } else if which == 6 {
+        allocation_absent(in compiler, in d)
+    } else {
+        lens_measures(in compiler, in d)
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let dir = path(in scratch);
+    let mut passed = check(
+        build_tool(in compiler.as_str(), in repo.as_str(), in dir.as_str(), in BENCH_TOOL),
+        in "the bench tool builds",
+    );
+    for which in 0..TEST_COUNT {
+        passed = passed && run_test(in compiler.as_str(), in dir.as_str(), which);
+    }
+    let _ = close(sink scratch);
+    if passed { EXIT_PASSED } else { EXIT_FAILED }
+}

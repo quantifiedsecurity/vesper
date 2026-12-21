@@ -1,0 +1,347 @@
+// `vesper test --sim`: source fibers under DPOR, compared with exhaustive enumeration, replayed
+// from the schedule they print, and `vesper fuzz --mpk` shadow calls. Run on the compiler named
+// by $VESPER with the fixtures of the repository named by $VESPER_REPO (see @vesper-test/live).
+use @vesper-std/env::{var};
+use @vesper-test/blackbox::Captured;
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/live::{
+    after_marker,
+    build_tool,
+    check,
+    contains,
+    count_in,
+    printed_text,
+    run_words,
+    succeeded,
+};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+// The tool `vesper fuzz` runs.
+const FUZZ_TOOL: Str = "fuzz";
+const SCRATCH_PARENT: Str = "/tmp";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const NO_ENVIRONMENT: Str = "";
+const NO_INPUT: Str = "";
+// The tests, numbered in `run_test`.
+const TEST_COUNT: u64 = 8;
+
+const FIXTURES: Str = "/tests/fixtures/sim_fibers/";
+const SEED: Str = "42";
+const CANCEL: Str = "cancel.ves";
+const REPLAY_MARKER: Str = "--replay ";
+// What `vesper fuzz --mpk` says when the host has no protection keys.
+const NO_HARDWARE: Str = "hardware isolation unavailable";
+const BOTH_SIDES_RAN: Str = "both sides ran";
+
+// `a` and `b` joined.
+fn joined(in a: Str, in b: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in a);
+    text.push_str(in b);
+    text
+}
+
+// The fixture `file` of the repository.
+fn fixture(in repo: Str, in file: Str) -> String {
+    let mut location = String::new();
+    location.push_str(in repo);
+    location.push_str(in FIXTURES);
+    location.push_str(in file);
+    location
+}
+
+// `vesper test --sim FILE --seed 42 OPTIONS`: whether it succeeded, and what it printed.
+fn simulate(in compiler: Str, in dir: Str, in file: Str, in options: Str) -> (bool, ChunkSeq[u8])
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut words = String::new();
+    words.push_str(in "test --sim ");
+    words.push_str(in file);
+    words.push_str(in " --seed ");
+    words.push_str(in SEED);
+    words.push_str(in " ");
+    words.push_str(in options);
+    match run_words(
+        in compiler,
+        in dir,
+        in words.as_str(),
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => (succeeded(in output), printed_text(in output)),
+        Option::None => (false, ChunkSeq::new[u8]()),
+    }
+}
+
+fn says(in text: ChunkSeq[u8], in line: Str) -> bool {
+    contains(in text.as_slice(), in line.as_bytes())
+}
+
+// Lost updates and disjoint read-modify-write sections match exhaustive enumeration.
+fn lost_updates(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let file = fixture(in repo, in "update.ves");
+    let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 4");
+    check(ok, in "update.ves succeeds")
+        && check(
+            says(in text, in "test_disjoint_updates: DPOR 1 schedule, 1 outcome"),
+            in "disjoint",
+        )
+        && check(
+            says(in text, in "test_lost_update: DPOR 4 schedules, 2 outcomes"),
+            in "lost update",
+        )
+        && check(
+            count_in(in text.as_slice(), in "exhaustive 35 schedules".as_bytes()) == 2,
+            in "exhaustive",
+        )
+}
+
+// Nested cancellation and publication match enumeration, and the printed schedule replays.
+fn nested_cancellation(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let file = fixture(in repo, in "nested.ves");
+    let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 3");
+    let schedule = after_marker(in text.as_slice(), in REPLAY_MARKER, true);
+    let options = joined(in "--replay ", in schedule.as_str());
+    let (replayed, replay) = simulate(in compiler, in dir, in file.as_str(), in options.as_str());
+    check(!ok, in "nested.ves fails")
+        && check(says(in text, in "DPOR 6 schedules, 2 outcomes"), in "nested DPOR")
+        && check(says(in text, in "exhaustive 26 schedules"), in "nested exhaustive")
+        && check(!replayed, in "nested replay fails")
+        && check(says(in replay, in "task 2: returned false"), in "nested replay names the task")
+}
+
+// A fixed schedule that is not a real one is refused.
+fn bad_park_schedule(in compiler: Str, in dir: Str, in file: Str, in schedule: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let options = joined(in "--replay ", in schedule);
+    let (ok, _) = simulate(in compiler, in dir, in file, in options.as_str());
+    !ok
+}
+
+// One worker count of the timer-and-io fixture: DPOR and enumeration agree and the deliveries replay.
+fn parked_workers(in compiler: Str, in dir: Str, in file: Str, in count: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let options = joined(in "--compare --workers ", in count);
+    let (ok, text) = simulate(in compiler, in dir, in file, in options.as_str());
+    let schedule = after_marker(in text.as_slice(), in REPLAY_MARKER, false);
+    let replay_options = joined(in "--replay ", in schedule.as_str());
+    let (replayed, replay) = simulate(in compiler, in dir, in file, in replay_options.as_str());
+    check(ok, in "park.ves succeeds")
+        && check(says(in text, in "DPOR 2 schedules, 1 outcome"), in "park DPOR")
+        && check(says(in text, in "exhaustive 18 schedules"), in "park exhaustive")
+        && check(contains(in schedule.as_bytes(), in "tick:".as_bytes()), in "schedule has a tick")
+        && check(contains(in schedule.as_bytes(), in "io:".as_bytes()), in "schedule has an io")
+        && check(replayed, in "park replay succeeds")
+        && check(says(in replay, in "replayed"), in "park replay says so")
+}
+
+// Workers resume after a timer and after io, and the deliveries replay.
+fn parked_deliveries(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let file = fixture(in repo, in "park.ves");
+    parked_workers(in compiler, in dir, in file.as_str(), in "1")
+        && parked_workers(in compiler, in dir, in file.as_str(), in "3")
+        && parked_workers(in compiler, in dir, in file.as_str(), in "8")
+        && check(
+            bad_park_schedule(in compiler, in dir, in file.as_str(), in "tick:0:0"),
+            in "tick:0:0",
+        )
+        && check(
+            bad_park_schedule(in compiler, in dir, in file.as_str(), in "io:0:0:0"),
+            in "io:0:0:0",
+        )
+        && check(bad_park_schedule(in compiler, in dir, in file.as_str(), in "tick:1"), in "tick:1")
+        && check(
+            bad_park_schedule(in compiler, in dir, in file.as_str(), in "io:1:0:256"),
+            in "io:1:0:256",
+        )
+}
+
+// The cancellation race reduces to a schedule that replays, the same every run.
+fn cancellation_race(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let file = fixture(in repo, in CANCEL);
+    let options = "--workers 3 --compare";
+    let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in options);
+    let (_, again) = simulate(in compiler, in dir, in file.as_str(), in options);
+    let schedule = after_marker(in text.as_slice(), in REPLAY_MARKER, true);
+    let replay_options = joined(in "--replay ", in schedule.as_str());
+    let (replayed, replay) = simulate(
+        in compiler,
+        in dir,
+        in file.as_str(),
+        in replay_options.as_str(),
+    );
+    check(!ok, in "cancel.ves fails")
+        && check(text.as_slice().eq(in again.as_slice()), in "the answer is the same twice")
+        && check(says(in text, in "DPOR 4 schedules, 2 outcomes"), in "cancel DPOR")
+        && check(says(in text, in "exhaustive 10 schedules"), in "cancel exhaustive")
+        && check(says(in text, in "3 tasks stolen"), in "tasks stolen")
+        && check(says(in text, in "task 1: returned false"), in "cancel names the task")
+        && check(!replayed, in "cancel replay fails")
+        && check(says(in replay, in "replayed 7 steps"), in "replayed steps")
+        && check(says(in replay, in "task 1: returned false"), in "cancel replay names the task")
+}
+
+// A refused option or schedule says why.
+fn refused(in compiler: Str, in dir: Str, in file: Str, in options: Str, in message: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let (ok, text) = simulate(in compiler, in dir, in file, in options);
+    check(!ok, in options) && check(says(in text, in message), in message)
+}
+
+fn bad_schedules_and_limits(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let file = fixture(in repo, in CANCEL);
+    let f = file.as_str();
+    refused(in compiler, in dir, in f, in "--replay 1", in "not enabled")
+        && refused(in compiler, in dir, in f, in "--replay 0", in "unfinished")
+        && refused(in compiler, in dir, in f, in "--replay 0,!", in "bad replay")
+        && refused(in compiler, in dir, in f, in "--workers 0", in "invalid worker")
+        && refused(in compiler, in dir, in f, in "--max-depth 2", in "exceeded")
+        && refused(in compiler, in dir, in f, in "--max-executions 1", in "exceeded")
+}
+
+// Shared accesses give two outcomes, and a schedule that succeeds replays.
+fn shared_accesses(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let file = fixture(in repo, in "shared.ves");
+    let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare");
+    let (replayed, _) = simulate(in compiler, in dir, in file.as_str(), in "--replay 0,0,1,1,0");
+    check(!ok, in "shared.ves fails")
+        && check(says(in text, in "2 outcomes"), in "two outcomes")
+        && check(says(in text, in "returned false"), in "a task returned false")
+        && check(replayed, in "the successful schedule replays")
+}
+
+// `vesper fuzz SHADOW --target replacement --execs 2 --mpk OPTIONS`.
+fn shadow(in compiler: Str, in dir: Str, in repo: Str, in options: Str) -> (bool, ChunkSeq[u8])
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut words = String::new();
+    words.push_str(in "fuzz ");
+    words.push_str(in fixture(in repo, in "shadow.ves").as_str());
+    words.push_str(in " --target replacement --execs 2 --mpk ");
+    words.push_str(in options);
+    match run_words(
+        in compiler,
+        in dir,
+        in words.as_str(),
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => (succeeded(in output), printed_text(in output)),
+        Option::None => (false, ChunkSeq::new[u8]()),
+    }
+}
+
+// The live shadow is strict about its options, the hardware and divergence.
+fn live_shadow(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let (plain_ok, plain) = shadow(in compiler, in dir, in repo, in "");
+    let (same_ok, same) = shadow(in compiler, in dir, in repo, in "--differential replacement");
+    let (legacy_ok, legacy) = shadow(in compiler, in dir, in repo, in "--differential legacy");
+    let (divergent_ok, divergent) = shadow(
+        in compiler,
+        in dir,
+        in repo,
+        in "--differential divergent",
+    );
+    let strict = check(!plain_ok, in "--mpk alone fails")
+        && check(
+            says(in plain, in "--mpk requires --differential"),
+            in "--mpk needs --differential",
+        )
+        && check(!same_ok, in "the same function twice fails")
+        && check(
+            says(in same, in "--mpk requires distinct replacement and legacy functions"),
+            in "distinct functions",
+        );
+    // Without protection keys the run says so and never claims both sides ran; with them the
+    // legacy side runs write-protected and a divergent one is reported.
+    let hardware = if says(in legacy, in NO_HARDWARE) {
+        check(!legacy_ok, in "no hardware fails")
+            && check(!says(in legacy, in BOTH_SIDES_RAN), in "no both-sides claim")
+    } else {
+        check(legacy_ok, in "legacy side runs")
+            && check(
+                says(in legacy, in "target coverage buffer write-protected"),
+                in "write-protected",
+            )
+            && check(!divergent_ok, in "divergent fails")
+            && check(says(in divergent, in "divergence"), in "divergence reported")
+    };
+    strict && hardware
+}
+
+// Disjoint children collapse to one schedule and the worker trace replays.
+fn disjoint_children(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let file = fixture(in repo, in "independent.ves");
+    let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 4");
+    let schedule = after_marker(in text.as_slice(), in REPLAY_MARKER, false);
+    let options = joined(in "--replay ", in schedule.as_str());
+    let (replayed, replay) = simulate(in compiler, in dir, in file.as_str(), in options.as_str());
+    let (missing_ok, missing) = simulate(
+        in compiler,
+        in dir,
+        in file.as_str(),
+        in "--entry missing",
+    );
+    check(ok, in "independent.ves succeeds")
+        && check(says(in text, in "DPOR 1 schedule"), in "one schedule")
+        && check(says(in text, in "exhaustive 10 schedules"), in "ten enumerated")
+        && check(replayed, in "the worker trace replays")
+        && check(says(in replay, in "replayed 7 steps"), in "replayed steps")
+        && check(!missing_ok, in "a missing entry fails")
+        && check(says(in missing, in "unknown fiber 'not_a_function'"), in "unknown fiber")
+}
+
+// The test numbered `which` in `d`.
+fn run_test(in compiler: Str, in repo: Str, in d: Str, which: u64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if which == 0 {
+        lost_updates(in compiler, in d, in repo)
+    } else if which == 1 {
+        nested_cancellation(in compiler, in d, in repo)
+    } else if which == 2 {
+        parked_deliveries(in compiler, in d, in repo)
+    } else if which == 3 {
+        cancellation_race(in compiler, in d, in repo)
+    } else if which == 4 {
+        bad_schedules_and_limits(in compiler, in d, in repo)
+    } else if which == 5 {
+        shared_accesses(in compiler, in d, in repo)
+    } else if which == 6 {
+        live_shadow(in compiler, in d, in repo)
+    } else {
+        disjoint_children(in compiler, in d, in repo)
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let dir = path(in scratch);
+    let mut passed = check(
+        build_tool(in compiler.as_str(), in repo.as_str(), in dir.as_str(), in FUZZ_TOOL),
+        in "the fuzz tool builds",
+    );
+    for which in 0..TEST_COUNT {
+        passed = passed && run_test(in compiler.as_str(), in repo.as_str(), dir.as_str(), which);
+    }
+    let _ = close(sink scratch);
+    if passed { EXIT_PASSED } else { EXIT_FAILED }
+}

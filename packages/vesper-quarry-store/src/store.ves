@@ -20,6 +20,9 @@ use @vesper/quarry-catalog::{
     meta_decode,
     meta_encode,
     meta_new,
+    meta_table_count,
+    meta_table_id,
+    meta_table_next_rowid,
     new_page,
     page_format,
 };
@@ -44,7 +47,17 @@ use @vesper/quarry-store-log::{
     log_switch,
     page_image,
 };
-use @vesper/quarry-txn::{Txns, txns_new};
+use @vesper/quarry-txn::{
+    ERR_CONFLICT,
+    ERR_LIMIT,
+    ERR_NOT_FOUND,
+    ERR_OVERFLOW,
+    ERR_SERIALIZATION,
+    ERR_STATE,
+    OK,
+    Txns,
+    txns_new,
+};
 use self::core::{
     Core,
     PAGE_SIZE,
@@ -193,7 +206,30 @@ pub affine struct Store {
     pub checkpoints_begun: u64,
     pub checkpoints_done: u64,
     pub versions_collected: u64,
+    pub leaked_txns: u64,
     pub poisoned: bool,
+}
+
+// Transaction isolation level.
+pub enum Isolation {
+    Snapshot,
+    Serializable,
+}
+
+// Handle for an open transaction on a `Store`.
+pub copy struct Txn {
+    pub id: u64,
+    pub store: u64,
+    pub snapshot: u64,
+    pub isolation: Isolation,
+    pub finished: bool,
+}
+
+// Result of committing a transaction.
+pub copy struct Commit {
+    pub ts: u64,
+    pub lsn: u64,
+    pub durable: bool,
 }
 
 // The result of `store_open`: the store when `ok`, else `error` (the device
@@ -280,6 +316,7 @@ fn assemble(
         checkpoints_begun: 0,
         checkpoints_done: 0,
         versions_collected: 0,
+        leaked_txns: 0,
         poisoned: false,
     }
 }
@@ -350,15 +387,7 @@ pub fn store_open(sink dev: Device, limits: StoreLimits, id: u64) -> Opened eff 
 }
 
 fn open_inner(
-    inout s.{
-        core,
-        free,
-        imaged,
-        meta,
-        txns.visible_ts,
-        limits.log_region_bytes,
-        limits.max_pages
-    }: Store,
+    inout s.{core, free, imaged, meta, txns, limits.log_region_bytes, limits.max_pages}: Store,
     inout report: Recovery,
 ) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
     let region_bytes = s.limits.log_region_bytes;
@@ -448,6 +477,10 @@ fn open_inner(
     }
     s.free = free;
     s.txns.visible_ts = meta.last_ts;
+    let table_count = meta_table_count(in meta);
+    for i in 0..table_count {
+        s.txns.seed_next_row(meta_table_id(in meta, i), meta_table_next_rowid(in meta, i));
+    }
     report.last_ts = meta.last_ts;
     s.meta = meta;
     Result::Ok(true)
@@ -648,7 +681,7 @@ pub fn check_usable(in s: Store) -> Result[bool, StoreError] {
     Result::Ok(true)
 }
 
-fn poisons(kind: StoreErrorKind) -> bool {
+pub fn poisons(kind: StoreErrorKind) -> bool {
     match kind {
         StoreErrorKind::StoreIo | StoreErrorKind::StoreCrashed | StoreErrorKind::Corrupt => true,
         _ => false,
@@ -817,6 +850,7 @@ pub fn store_into_device(sink s: Store) -> Device {
         checkpoints_begun: _,
         checkpoints_done: _,
         versions_collected: _,
+        leaked_txns: _,
         poisoned: _,
     } = s;
     let Core {
@@ -861,4 +895,118 @@ pub fn store_stats(in s: Store) -> StoreStats {
         versions_collected: s.versions_collected,
         ssi_retained: s.txns.done_count(),
     }
+}
+
+// ---- transactions ---------------------------------------------------------
+
+pub fn txn_outcome_error(code: u64) -> StoreError {
+    if code == ERR_LIMIT {
+        return limit(in "too many active transactions");
+    }
+    if code == ERR_OVERFLOW {
+        return store_error(StoreErrorKind::State, in "transaction id overflow");
+    }
+    if code == ERR_CONFLICT {
+        return store_error(StoreErrorKind::State, in "transaction conflict");
+    }
+    if code == ERR_NOT_FOUND {
+        return store_error(StoreErrorKind::NotFound, in "transaction not found");
+    }
+    if code == ERR_SERIALIZATION {
+        return store_error(StoreErrorKind::Serialization, in "serialization failure");
+    }
+    if code == ERR_STATE {
+        return store_error(StoreErrorKind::State, in "invalid transaction state");
+    }
+    store_error(StoreErrorKind::State, in "transaction error")
+}
+
+pub fn check_store(in s: Store, in txn: Txn) -> Result[bool, StoreError] {
+    if txn.store != s.id {
+        return Result::Err(store_error(StoreErrorKind::State, in "transaction from another store"));
+    }
+    if txn.finished {
+        return Result::Err(store_error(StoreErrorKind::State, in "transaction already finished"));
+    }
+    Result::Ok(true)
+}
+
+fn is_serializable(isolation: Isolation) -> bool {
+    match isolation {
+        Isolation::Snapshot => false,
+        Isolation::Serializable => true,
+    }
+}
+
+// Starts a snapshot-isolation transaction reading every durable commit.
+pub fn store_begin(inout s: Store) -> Result[Txn, StoreError] {
+    store_begin_with(inout s, Isolation::Snapshot)
+}
+
+// Starts a transaction at the given isolation level.
+pub fn store_begin_with(inout s: Store, isolation: Isolation) -> Result[Txn, StoreError] {
+    check_usable(in s)?;
+    refresh_visible(inout s);
+    let res = s.txns.begin(is_serializable(isolation), s.limits.max_active_txns);
+    if res.code != OK {
+        return Result::Err(txn_outcome_error(res.code));
+    }
+    Result::Ok(Txn { id: res.a, store: s.id, snapshot: res.b, isolation, finished: false })
+}
+
+// Discards the transaction's writes and releases its locks.
+pub fn store_abort(inout s: Store, inout txn: Txn) -> Result[bool, StoreError] {
+    check_usable(in s)?;
+    check_store(in s, in txn)?;
+    let res = s.txns.abort(txn.id);
+    if res.code != OK {
+        return Result::Err(txn_outcome_error(res.code));
+    }
+    txn.finished = true;
+    Result::Ok(true)
+}
+
+// Commits a read-only transaction. Fails if the transaction has buffered writes.
+pub fn store_commit_read_only(inout s: Store, inout txn: Txn) -> Result[Commit, StoreError] {
+    check_usable(in s)?;
+    check_store(in s, in txn)?;
+    if s.txns.write_count(txn.id) != 0 {
+        return Result::Err(store_error(StoreErrorKind::State, in "transaction has writes"));
+    }
+    let res = s.txns.commit_read_only(txn.id, s.meta.last_ts);
+    if res.code != OK {
+        if res.code == ERR_SERIALIZATION {
+            txn.finished = true;
+        }
+        return Result::Err(txn_outcome_error(res.code));
+    }
+    txn.finished = true;
+    Result::Ok(Commit { ts: res.a, lsn: 0, durable: true })
+}
+
+// Commits a transaction. Read-only transactions complete immediately; write
+// commit is not yet ported in @vesper/quarry-store.
+pub fn store_commit(inout s: Store, inout txn: Txn) -> Result[Commit, StoreError] {
+    check_usable(in s)?;
+    check_store(in s, in txn)?;
+    if s.txns.write_count(txn.id) == 0 {
+        return store_commit_read_only(inout s, inout txn);
+    }
+    Result::Err(store_error(StoreErrorKind::State, in "write commit not yet ported"))
+}
+
+// Transaction owners dropped without commit or abort.
+pub fn store_leaked_txns(in s: Store) -> u64 {
+    s.leaked_txns
+}
+
+// Records a transaction handle discarded without commit or abort.
+pub fn store_note_leaked_txn(inout s.{id, leaked_txns}: Store, in txn: Txn) {
+    if !txn.finished && txn.store == s.id {
+        s.leaked_txns = s.leaked_txns +% 1;
+    }
+}
+
+pub fn store_poisoned(in s: Store) -> bool {
+    s.poisoned
 }

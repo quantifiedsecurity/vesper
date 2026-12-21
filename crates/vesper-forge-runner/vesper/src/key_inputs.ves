@@ -1,0 +1,217 @@
+// Pure helpers for execution-key derivation inputs and canonical invocation JSON escaping.
+// Mirrors `derivation_inputs` and `canonical_invocation` string encoding in `src/key.rs`.
+
+const BASE_OPT_KEY_SCHEMA: u8 = 0;
+const BASE_OPT_STEP: u8 = 1;
+const BASE_OPT_NETWORK: u8 = 2;
+
+const INPUT_COMPONENT: u8 = 0;
+const INPUT_INVOCATION: u8 = 1;
+
+const BYTE_QUOTE: u8 = 34;
+const BYTE_BACKSLASH: u8 = 92;
+const BYTE_BS: u8 = 8;
+const BYTE_FF: u8 = 12;
+const BYTE_LF: u8 = 10;
+const BYTE_CR: u8 = 13;
+const BYTE_TAB: u8 = 9;
+const BYTE_LAST_C0_CONTROL: u8 = 31;
+
+const ASCII_ZERO: u8 = 48;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_B: u8 = 98;
+const ASCII_LOWER_F: u8 = 102;
+const ASCII_LOWER_N: u8 = 110;
+const ASCII_LOWER_R: u8 = 114;
+const ASCII_LOWER_T: u8 = 116;
+const ASCII_LOWER_U: u8 = 117;
+
+const HEX_BASE: u8 = 16;
+const HEX_DECIMAL_CUTOFF: u8 = 10;
+const LOW_NIBBLE_MASK: u8 = 15;
+const ESCAPE_PAIR_LEN: u64 = 2;
+const ESCAPE_UNICODE_LEN: u64 = 6;
+const MOUNT_PREFIX_LEN: u64 = 6;
+
+fn get_byte(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+fn set_byte(inout dst: Slice[u8], i: u64, v: u8) {
+    dst.try_set(i, v);
+}
+
+fn write_bytes_at(in s: Str, at: u64, inout dst: Slice[u8]) -> u64 {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    if at > dst.len() || n > (dst.len() -% at) {
+        return 0;
+    }
+    let mut i: u64 = 0;
+    while i < n {
+        set_byte(inout dst, at +% i, get_byte(bytes, i));
+        i = i +% 1;
+    }
+    at +% n
+}
+
+fn write_bytes(in s: Str, inout dst: Slice[u8]) -> u64 {
+    write_bytes_at(s, 0, inout dst)
+}
+
+fn hex_lower(nibble: u8) -> u8 {
+    if nibble < HEX_DECIMAL_CUTOFF {
+        return ASCII_ZERO +% nibble;
+    }
+    ASCII_LOWER_A +% (nibble -% HEX_DECIMAL_CUTOFF)
+}
+
+pub fn runner_name(inout dst: Slice[u8]) -> u64 {
+    write_bytes("vesper-forge-runner", inout dst)
+}
+
+pub fn network_denied_value(inout dst: Slice[u8]) -> u64 {
+    write_bytes("denied", inout dst)
+}
+
+pub fn base_option_key(index: u8, inout dst: Slice[u8]) -> u64 {
+    if index == BASE_OPT_KEY_SCHEMA {
+        return write_bytes("vfr.key-schema", inout dst);
+    }
+    if index == BASE_OPT_STEP {
+        return write_bytes("vfr.step", inout dst);
+    }
+    if index == BASE_OPT_NETWORK {
+        return write_bytes("vfr.network", inout dst);
+    }
+    0
+}
+
+pub fn input_name(index: u8, inout dst: Slice[u8]) -> u64 {
+    if index == INPUT_COMPONENT {
+        return write_bytes("component", inout dst);
+    }
+    if index == INPUT_INVOCATION {
+        return write_bytes("invocation", inout dst);
+    }
+    0
+}
+
+pub fn format_mount_input(in guest: Str, inout dst: Slice[u8]) -> u64 {
+    let prefix_end = write_bytes_at("mount:", 0, inout dst);
+    if prefix_end != MOUNT_PREFIX_LEN {
+        return 0;
+    }
+    write_bytes_at(guest, prefix_end, inout dst)
+}
+
+pub fn json_escape_len(in src: Str) -> u64 {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut total: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        let b = get_byte(bytes, i);
+        if b == BYTE_QUOTE
+            || b == BYTE_BACKSLASH
+            || b == BYTE_BS
+            || b == BYTE_FF
+            || b == BYTE_LF
+            || b == BYTE_CR
+            || b == BYTE_TAB
+        {
+            total = total +% ESCAPE_PAIR_LEN;
+        } else if b <= BYTE_LAST_C0_CONTROL {
+            total = total +% ESCAPE_UNICODE_LEN;
+        } else {
+            total = total +% 1;
+        }
+        i = i +% 1;
+    }
+    total
+}
+
+pub fn json_escape_bytes(in src: Str, inout dst: Slice[u8]) -> u64 {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let cap = dst.len();
+    let mut out_pos: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        let b = get_byte(bytes, i);
+        if b == BYTE_QUOTE {
+            if out_pos > cap || ESCAPE_PAIR_LEN > (cap -% out_pos) {
+                return 0;
+            }
+            set_byte(inout dst, out_pos, BYTE_BACKSLASH);
+            set_byte(inout dst, out_pos +% 1, BYTE_QUOTE);
+            out_pos = out_pos +% ESCAPE_PAIR_LEN;
+        } else if b == BYTE_BACKSLASH {
+            if out_pos > cap || ESCAPE_PAIR_LEN > (cap -% out_pos) {
+                return 0;
+            }
+            set_byte(inout dst, out_pos, BYTE_BACKSLASH);
+            set_byte(inout dst, out_pos +% 1, BYTE_BACKSLASH);
+            out_pos = out_pos +% ESCAPE_PAIR_LEN;
+        } else if b == BYTE_BS {
+            if out_pos > cap || ESCAPE_PAIR_LEN > (cap -% out_pos) {
+                return 0;
+            }
+            set_byte(inout dst, out_pos, BYTE_BACKSLASH);
+            set_byte(inout dst, out_pos +% 1, ASCII_LOWER_B);
+            out_pos = out_pos +% ESCAPE_PAIR_LEN;
+        } else if b == BYTE_FF {
+            if out_pos > cap || ESCAPE_PAIR_LEN > (cap -% out_pos) {
+                return 0;
+            }
+            set_byte(inout dst, out_pos, BYTE_BACKSLASH);
+            set_byte(inout dst, out_pos +% 1, ASCII_LOWER_F);
+            out_pos = out_pos +% ESCAPE_PAIR_LEN;
+        } else if b == BYTE_LF {
+            if out_pos > cap || ESCAPE_PAIR_LEN > (cap -% out_pos) {
+                return 0;
+            }
+            set_byte(inout dst, out_pos, BYTE_BACKSLASH);
+            set_byte(inout dst, out_pos +% 1, ASCII_LOWER_N);
+            out_pos = out_pos +% ESCAPE_PAIR_LEN;
+        } else if b == BYTE_CR {
+            if out_pos > cap || ESCAPE_PAIR_LEN > (cap -% out_pos) {
+                return 0;
+            }
+            set_byte(inout dst, out_pos, BYTE_BACKSLASH);
+            set_byte(inout dst, out_pos +% 1, ASCII_LOWER_R);
+            out_pos = out_pos +% ESCAPE_PAIR_LEN;
+        } else if b == BYTE_TAB {
+            if out_pos > cap || ESCAPE_PAIR_LEN > (cap -% out_pos) {
+                return 0;
+            }
+            set_byte(inout dst, out_pos, BYTE_BACKSLASH);
+            set_byte(inout dst, out_pos +% 1, ASCII_LOWER_T);
+            out_pos = out_pos +% ESCAPE_PAIR_LEN;
+        } else if b <= BYTE_LAST_C0_CONTROL {
+            if out_pos > cap || ESCAPE_UNICODE_LEN > (cap -% out_pos) {
+                return 0;
+            }
+            let hi = (b / HEX_BASE) & LOW_NIBBLE_MASK;
+            let lo = b & LOW_NIBBLE_MASK;
+            set_byte(inout dst, out_pos, BYTE_BACKSLASH);
+            set_byte(inout dst, out_pos +% 1, ASCII_LOWER_U);
+            set_byte(inout dst, out_pos +% 2, ASCII_ZERO);
+            set_byte(inout dst, out_pos +% 3, ASCII_ZERO);
+            set_byte(inout dst, out_pos +% 4, hex_lower(hi));
+            set_byte(inout dst, out_pos +% 5, hex_lower(lo));
+            out_pos = out_pos +% ESCAPE_UNICODE_LEN;
+        } else {
+            if out_pos >= cap {
+                return 0;
+            }
+            set_byte(inout dst, out_pos, b);
+            out_pos = out_pos +% 1;
+        }
+        i = i +% 1;
+    }
+    out_pos
+}

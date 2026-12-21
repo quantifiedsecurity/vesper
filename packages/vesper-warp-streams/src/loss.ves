@@ -14,8 +14,6 @@ use self::{
     event,
     find,
     frames_at,
-    frames_new,
-    frames_push,
     kind_of,
     maybe_retire,
     num,
@@ -69,14 +67,18 @@ fn partition_point(in set: StreamSet, pn: u64) -> u64 {
     lo
 }
 
-// Removes the records of packet `pn` and returns all of their frames.
-fn take_packet(inout set: StreamSet, pn: u64) -> PacketFrames {
-    let mut frames = frames_new();
+fn scratch_frame_at(in set: StreamSet, i: u64) -> SentFrame {
+    set.scratch_frames.try_get(i).unwrap_or(SentFrame::SfMaxData)
+}
+
+// Removes the records of packet `pn` into `set.scratch_frames` and returns how many frames matched.
+fn take_packet_into_scratch(inout set: StreamSet, pn: u64) -> u64 {
+    set.scratch_frames.clear();
     let start = partition_point(in set, pn);
     let n = set.sent.len();
     let mut end = start;
     while end < n && sent_at(in set, end).pn == pn {
-        frames_push(inout frames, sent_at(in set, end).frame);
+        set.scratch_frames.push(sent_at(in set, end).frame);
         end = end +% 1;
     }
     if end > start {
@@ -89,7 +91,7 @@ fn take_packet(inout set: StreamSet, pn: u64) -> PacketFrames {
         }
         set.sent.truncate(n -% gap);
     }
-    frames
+    set.scratch_frames.len()
 }
 
 // Every recorded packet was lost at once: a client whose 0-RTT packets a Retry discarded queues their frames
@@ -103,25 +105,25 @@ pub fn set_on_all_packets_lost(inout set: StreamSet) {
 
 // RFC 9002 acknowledged a packet: its ranges free buffer space.
 pub fn set_on_packet_acked(inout set: StreamSet, pn: u64) {
-    let frames = take_packet(inout set, pn);
-    if frames.len == 0 {
+    let count = take_packet_into_scratch(inout set, pn);
+    if count == 0 {
         return;
     }
     set.stats.packets_acked = set.stats.packets_acked +% 1;
-    for j in 0..frames.len {
-        frame_acked(inout set, frames_at(in frames, j));
+    for j in 0..count {
+        frame_acked(inout set, scratch_frame_at(in set, j));
     }
 }
 
 // RFC 9002 declared a packet lost: section 13.3 repairs for its frames.
 pub fn set_on_packet_lost(inout set: StreamSet, pn: u64) {
-    let frames = take_packet(inout set, pn);
-    if frames.len == 0 {
+    let count = take_packet_into_scratch(inout set, pn);
+    if count == 0 {
         return;
     }
     set.stats.packets_lost = set.stats.packets_lost +% 1;
-    for j in 0..frames.len {
-        frame_lost(inout set, frames_at(in frames, j));
+    for j in 0..count {
+        frame_lost(inout set, scratch_frame_at(in set, j));
     }
 }
 

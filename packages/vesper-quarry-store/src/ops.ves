@@ -1,0 +1,228 @@
+// Row validation, transaction-front CRUD helpers, and snapshot-backed tree
+// checks of crates/vesper-quarry/src/store/mod.rs (`Store::validate_row`,
+// `Store::insert`, the buffered-write lookup of `Store::get`, and
+// `Store::check` via `SnapshotPager`).
+use @vesper/quarry-catalog::{
+    Meta,
+    meta_column_count,
+    meta_column_nullable,
+    meta_column_type,
+    meta_find_table,
+    meta_table_id,
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind, limit, store_error};
+use @vesper/quarry-tree::{Fault, TreeError, TreeShape};
+use @vesper/quarry-tree::tree::tree_check;
+use @vesper/quarry-txn::{
+    Cell,
+    FLAG_PUT,
+    OK,
+    TAG_BOOL,
+    TAG_BYTES,
+    TAG_F64,
+    TAG_NULL,
+    TAG_TEXT,
+    TAG_U64,
+};
+use self::pager::{SnapshotPager, load_pages};
+use self::store::{Store, Txn, check_store, check_usable, poisons, txn_outcome_error};
+
+// Maximum total variable-width bytes (Text + Bytes) allowed in a single row.
+pub const MAX_ROW_BYTES: u64 = 4096;
+const NOT_FOUND: u64 = 18446744073709551615;
+const F64_ABS_MASK: u64 = 0x7fffffffffffffff;
+const F64_EXP_MASK: u64 = 0x7ff0000000000000;
+const BOOL_TRUE: u64 = 1;
+
+fn cell_valid(in cell: Cell, scalar_type: u64, nullable: bool) -> bool {
+    if cell.tag == TAG_NULL {
+        return nullable;
+    }
+    let want_tag = scalar_type +% TAG_U64;
+    if cell.tag != want_tag {
+        return false;
+    }
+    if cell.tag == TAG_F64 {
+        return (cell.word & F64_ABS_MASK) < F64_EXP_MASK;
+    }
+    if cell.tag == TAG_BOOL {
+        return cell.word <= BOOL_TRUE;
+    }
+    true
+}
+
+fn find_table_idx(in meta: Meta, in table: Str) -> Result[u64, StoreError] {
+    let idx = meta_find_table(in meta, in table.as_bytes());
+    if idx == NOT_FOUND {
+        return Result::Err(store_error(StoreErrorKind::NotFound, in "table not found"));
+    }
+    Result::Ok(idx)
+}
+
+// Looks up a table's numeric id by name in the store catalog.
+pub fn store_table_id(in s: Store, in table: Str) -> Result[u64, StoreError] {
+    check_usable(in s)?;
+    let idx = find_table_idx(in s.meta, in table)?;
+    Result::Ok(meta_table_id(in s.meta, idx))
+}
+
+// Validates row width, per-column type/nullability (including finite f64 and
+// canonical bool values), and total variable-width bytes against `MAX_ROW_BYTES`.
+pub fn store_validate_row(
+    in meta: Meta,
+    table_idx: u64,
+    in cells: Slice[Cell],
+) -> Result[bool, StoreError] {
+    let ncols = meta_column_count(in meta, table_idx);
+    if cells.len() != ncols {
+        return Result::Err(store_error(StoreErrorKind::StoreData, in "row width"));
+    }
+    let mut var_bytes: u64 = 0;
+    for i in 0..ncols {
+        let cell = match cells.try_get(i) {
+            Option::Some(c) => c,
+            Option::None =>
+                return Result::Err(store_error(StoreErrorKind::StoreData, in "row width")),
+        };
+        let ty = meta_column_type(in meta, table_idx, i);
+        let nullable = meta_column_nullable(in meta, table_idx, i);
+        if !cell_valid(in cell, ty, nullable) {
+            return Result::Err(store_error(
+                StoreErrorKind::StoreData,
+                in "invalid value for column",
+            ));
+        }
+        if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
+            if cell.len > MAX_ROW_BYTES || var_bytes > MAX_ROW_BYTES -% cell.len {
+                return Result::Err(limit(in "row exceeds MAX_ROW_BYTES"));
+            }
+            var_bytes = var_bytes +% cell.len;
+        }
+    }
+    Result::Ok(true)
+}
+
+fn validate_cell_ranges(in cells: Slice[Cell], in bytes: Slice[u8]) -> Result[bool, StoreError] {
+    let total = bytes.len();
+    for i in 0..cells.len() {
+        let cell = match cells.try_get(i) {
+            Option::Some(c) => c,
+            Option::None =>
+                return Result::Err(store_error(StoreErrorKind::StoreData, in "row width")),
+        };
+        if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
+            if cell.off > total || cell.len > total -% cell.off {
+                return Result::Err(store_error(
+                    StoreErrorKind::StoreData,
+                    in "cell byte range out of bounds",
+                ));
+            }
+        }
+    }
+    Result::Ok(true)
+}
+
+// Inserts a row into `table` within `txn` and returns its allocated row id.
+pub fn store_insert(
+    inout s: Store,
+    in txn: Txn,
+    in table: Str,
+    in cells: Slice[Cell],
+    in bytes: Slice[u8],
+) -> Result[u64, StoreError] {
+    check_usable(in s)?;
+    check_store(in s, in txn)?;
+    let idx = find_table_idx(in s.meta, in table)?;
+    store_validate_row(in s.meta, idx, in cells)?;
+    validate_cell_ranges(in cells, in bytes)?;
+    let tid = meta_table_id(in s.meta, idx);
+    let res = s.txns.insert_row(txn.id, tid, in cells, in bytes, s.limits.max_txn_writes);
+    if res.code != OK {
+        return Result::Err(txn_outcome_error(res.code));
+    }
+    Result::Ok(res.a)
+}
+
+// Checks whether `txn` has a buffered write for `(tid, rowid)`.
+// Returns `Some(true)` for a buffered put/insert, `Some(false)` for a
+// buffered delete, and `None` when the transaction has not written the row.
+pub fn store_find_buffered_write(in s: Store, in txn: Txn, tid: u64, rowid: u64) -> Option[bool] {
+    let n = s.txns.writes.len();
+    for i in 0..n {
+        match s.txns.writes.try_get(i) {
+            Option::Some(w) => {
+                if w.a == txn.id && w.b == tid && w.c == rowid {
+                    return Option::Some((w.p & FLAG_PUT) != 0);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+fn tree_error_to_store(err: TreeError) -> StoreError {
+    match err.fault {
+        Fault::TreeCorrupt => store_error(StoreErrorKind::Corrupt, in err.what),
+        Fault::TreeLimit => limit(in err.what),
+    }
+}
+
+// Pre-loads the requested page ids from `s.core` into a pure `SnapshotPager`.
+pub fn store_get_page_snapshot(
+    inout s: Store,
+    in ids: ChunkSeq[u64],
+) -> Result[SnapshotPager, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    match load_pages(inout s.core, in ids) {
+        Result::Ok(snap) => Result::Ok(snap),
+        Result::Err(err) => {
+            if poisons(err.kind) {
+                s.poisoned = true;
+            }
+            Result::Err(err)
+        },
+    }
+}
+
+// Validates the B+Tree rooted at `root` against `tags` using pages pre-loaded
+// from `s.core` into a pure `SnapshotPager`.
+pub fn store_check(
+    inout s: Store,
+    in ids: ChunkSeq[u64],
+    root: u64,
+    in tags: Slice[u8],
+) -> Result[TreeShape, StoreError] eff [Ffi[QuarryOs]] {
+    let snap = store_get_page_snapshot(inout s, in ids)?;
+    match tree_check(in snap, root, in tags) {
+        Result::Ok(shape) => Result::Ok(shape),
+        Result::Err(err) => Result::Err(tree_error_to_store(err)),
+    }
+}
+
+test {
+    @test
+    fn validate_cell_ranges_rejects_oob_and_overflow() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(4, 1);
+        let mut ok_cells = ChunkSeq::new[Cell]();
+        ok_cells.push(Cell { tag: TAG_BYTES, word: 0, off: 1, len: 3 });
+        let ok = match validate_cell_ranges(in ok_cells.as_slice(), in bytes.as_slice()) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+        let mut oob_cells = ChunkSeq::new[Cell]();
+        oob_cells.push(Cell { tag: TAG_TEXT, word: 0, off: 0, len: 5 });
+        let oob = match validate_cell_ranges(in oob_cells.as_slice(), in bytes.as_slice()) {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        };
+        let mut wrap_cells = ChunkSeq::new[Cell]();
+        wrap_cells.push(Cell { tag: TAG_BYTES, word: 0, off: 0u64 -% 1, len: 2 });
+        let wrap = match validate_cell_ranges(in wrap_cells.as_slice(), in bytes.as_slice()) {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        };
+        ok && oob && wrap
+    }
+}
