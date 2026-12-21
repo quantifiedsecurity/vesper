@@ -56,7 +56,7 @@ Transport parameters and handshake transcripts exercise protocol state. Live pee
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`warp-tls`](../../crates/vesper-warp-tls/) | `endpoint_standalone`, `handshake`, `params`, `zero_rtt` | `warp` | [config](../../crates/vesper-warp-tls/flip-gate.json) |
+| [`warp-tls`](../../crates/vesper-warp-tls/) | `handshake`, `params`, `zero_rtt` | `warp` | [config](../../crates/vesper-warp-tls/flip-gate.json) |
 | [`warp`](../../crates/vesper-warp/) | `ack_tracking`, `endpoint`, `endpoint_zero_alloc`, `frames`, `handshake_endpoint`, `headers`, `lean_model`, `lifecycle_endpoint`, `lifecycle_frames`, `lifecycle_rest`, `pacing_lead`, `packet_number`, `quinn_interop`, `recovery`, `review_fixes`, `stream_endpoint`, `stream_limits`, `stream_zero_alloc`, `streams`, `tcp_bbr`, `zero_alloc` | — | — |
 | [`warp-crypto`](../../crates/vesper-warp-crypto/) | `protection`, `rfc9001_vectors`, `zero_alloc` | `warp`, `warp-tls` | — |
 | [`warp-bbr`](../../crates/vesper-warp-bbr/) | `divergence`, `lean_model`, `properties`, `simulator`, `zero_alloc` | `warp` | — |

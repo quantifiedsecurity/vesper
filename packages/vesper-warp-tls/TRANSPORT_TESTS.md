@@ -11,8 +11,9 @@ comparison tests only the named behavior.
 
 For direct QUIC TLS use, the default features of `vesper-warp-tls`
 build the same Vesper channel without Rust Warp or Prism. Its
-`tests/endpoint_standalone.rs` checks Initial loss recovery, verified
-handshakes, protected confirmation and cleanup across the three ciphers.
+`packages/vesper-prism-warp-live-check` checks Initial loss recovery,
+server-only and mutual handshakes and protected confirmation across the
+three ciphers.
 The `rustls-compat` feature adds the rustls API.
 
 ## Callers and contracts

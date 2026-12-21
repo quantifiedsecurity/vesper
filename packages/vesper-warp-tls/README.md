@@ -6,11 +6,10 @@
 
 Loom consumers import `@vesper/warp-tls`. Cargo consumers import `vesper_warp_tls::endpoint`, which the default features provide. The default build omits rustls and the Rust Warp crypto crate; `rustls-compat` adds them. The standalone build links the Vesper implementation to `vesper-crypto-sys` through the generated ABI. Bazel consumers can depend on `//crates/vesper-warp-tls:standalone_port`. Both builds check the committed binding against compiler output.
 
-[The direct consumer test](../../crates/vesper-warp-tls/tests/endpoint_standalone.rs) drives both peers with an explicit clock, drops the first Initial, wakes the sender at the probe timeout, authenticates the server certificate and confirms the handshake with a protected packet. It runs each supported cipher and checks cleanup after each connection.
+The handshake check in [`packages/vesper-prism-warp-live-check`](../vesper-prism-warp-live-check/src/handshake.ves) drives both peers with an explicit clock, drops the first Initial, wakes the sender at the probe timeout, authenticates the server certificate, with and without a client certificate, and confirms the handshake with a protected packet. It runs each supported cipher.
 
 ```text
-cargo test -p vesper-warp-tls --test endpoint_standalone
-bazel test --config=stage2-ports //crates/vesper-warp-tls:endpoint_standalone
+aspect acceptance test-host-packages --probe warp-live-check
 ```
 
 ## Profile and ownership

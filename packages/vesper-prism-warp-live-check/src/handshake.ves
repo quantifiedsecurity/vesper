@@ -1,0 +1,429 @@
+// The TLS handshake of the endpoint over in-memory datagrams: a lost first
+// Initial, server-only and mutual authentication, each cipher, and one
+// protected 1-RTT packet.
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::{Cipher, WcErr};
+use @vesper/warp-tls::{
+    BufferError,
+    HandshakeError,
+    QuicTls,
+    ServerSignature,
+    channel_accept,
+    channel_accept_mutual,
+    channel_confirm,
+    channel_deadline,
+    channel_dispose,
+    channel_listen,
+    channel_new,
+    channel_receive,
+    channel_send,
+    channel_timeout,
+    channel_verify,
+    channel_verify_client,
+    channel_verify_mutual,
+    close_data_keys,
+    open_data,
+    params_default,
+    params_encode,
+    quic_tls_client_with_cipher,
+    quic_tls_close,
+    quic_tls_confirm,
+    quic_tls_one_rtt,
+    quic_tls_peer_certificate,
+    seal_data,
+    server_chain_add,
+    server_chain_new,
+    short_packet,
+    trust_store_anchor,
+    trust_store_new,
+};
+use @vesper/warp-tls::channel::{Channel, ChannelError, Progress};
+use @vesper/warp-tls::params::{ParamSpan, TransportParameterError};
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::wire::WireError;
+use self::fixtures::{client_ca, client_cert, client_key, server_cert, server_key, test_ca};
+
+const SERVER_ID: Str = "server01";
+const CLIENT_ID: Str = "client01";
+const ORIGINAL_ID: Str = "original";
+const HOST_NAME: Str = "warp.test";
+const CLIENT_NAME: Str = "node0.chorus.test";
+const APPLICATION: Str = "vesper-warp/1";
+const NOW_SECS: u64 = 1893456000;
+const DATAGRAM: u64 = 1200;
+const RTT_NS: u64 = 333000000;
+const HISTORY: u64 = 64;
+const STEP_NS: u64 = 1000000;
+const RETIRE_NS: u64 = 1000000000;
+const NEVER_NS: u64 = 18446744073709551615;
+const KEY_ID: u64 = 1;
+const PN_BYTES: u64 = 4;
+const HANDSHAKE_DONE: u8 = 0x1e;
+
+// Each side names its own connection ID; the server also echoes the client's
+// original destination ID.
+fn parameters(server: bool) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
+    let mut source = ChunkSeq::new[u8]();
+    let own = if server { SERVER_ID } else { CLIENT_ID };
+    source.extend(in own.as_bytes());
+    let mut params = params_default();
+    params.initial_source_connection_id = ParamSpan { present: true, start: 0, len: source.len() };
+    if server {
+        params.original_destination_connection_id = ParamSpan {
+            present: true,
+            start: source.len(),
+            len: ORIGINAL_ID.as_bytes().len(),
+        };
+        source.extend(in ORIGINAL_ID.as_bytes());
+    }
+    params_encode(params, in source.as_slice(), server)
+}
+
+// Carry `from`'s datagrams to `to` until `to` reaches `goal`.
+fn flight(
+    inout from.{
+        credit,
+        failure.code,
+        failure.expires_ns,
+        failure.frame_type,
+        failure.pending,
+        failure.phase,
+        failure.repeat_ns,
+        handshake.numbers,
+        initial.numbers,
+        installed,
+        path,
+        peer,
+        secrets,
+        sent_ns,
+        source,
+        token,
+        progress,
+        validated
+    }: Channel,
+    in tx: QuicTls,
+    inout to: Channel,
+    inout rx: QuicTls,
+    inout now: u64,
+    goal: Progress,
+) -> bool
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError]
+    ] {
+    let mut packet = zeros(DATAGRAM);
+    for _ in 0..HISTORY {
+        let len = channel_send(inout from, in tx, now, inout packet.as_slice_mut());
+        if len == 0 {
+            return false;
+        }
+        now = now +% STEP_NS;
+        if channel_receive(inout to, inout rx, inout packet.as_slice_mut()[0..len], now) != len {
+            return false;
+        }
+        if to.progress == goal {
+            return true;
+        }
+    }
+    false
+}
+
+fn exchange(cipher: Cipher, mutual: bool) -> bool
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[TransportParameterError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError]
+    ] {
+    let cert = server_cert();
+    let key = server_key();
+    let root = test_ca();
+    let proof_ca = client_ca();
+    let proof_cert = client_cert();
+    let proof_key = client_key();
+    let local_params = parameters(false);
+    let peer_params = parameters(true);
+    let mut initial = ChunkSeq::new[u8]();
+    let mut client = quic_tls_client_with_cipher(
+        cipher,
+        in HOST_NAME.as_bytes(),
+        in APPLICATION.as_bytes(),
+        in local_params.as_slice(),
+        inout initial,
+    );
+    let mut server = channel_listen(cipher);
+    let mut left = channel_new(
+        in client,
+        in ORIGINAL_ID.as_bytes(),
+        in CLIENT_ID.as_bytes(),
+        DATAGRAM,
+        RTT_NS,
+        HISTORY,
+    );
+    let mut right = channel_new(
+        in server,
+        in ORIGINAL_ID.as_bytes(),
+        in SERVER_ID.as_bytes(),
+        DATAGRAM,
+        RTT_NS,
+        HISTORY,
+    );
+    let mut wire = zeros(DATAGRAM);
+    // Lose the first Initial and advance to its probe timeout.
+    if channel_send(inout left, in client, 0, inout wire.as_slice_mut()) != DATAGRAM {
+        return false;
+    }
+    let mut now = channel_deadline(in left);
+    if now == 0 || now == NEVER_NS {
+        return false;
+    }
+    if channel_timeout(inout left, now).packets == 0 {
+        return false;
+    }
+    if !flight(
+        inout left,
+        in client,
+        inout right,
+        inout server,
+        inout now,
+        Progress::AcceptClient,
+    ) {
+        return false;
+    }
+    let mut chain = server_chain_new();
+    if !server_chain_add(inout chain, in cert.as_slice()) {
+        return false;
+    }
+    if mutual {
+        channel_accept_mutual(
+            inout right,
+            inout server,
+            in APPLICATION.as_bytes(),
+            in peer_params.as_slice(),
+            in chain,
+            ServerSignature::EcdsaP256,
+            in key.as_slice(),
+        );
+    } else {
+        channel_accept(
+            inout right,
+            inout server,
+            in APPLICATION.as_bytes(),
+            in peer_params.as_slice(),
+            in chain,
+            ServerSignature::EcdsaP256,
+            in key.as_slice(),
+        );
+    }
+    if !flight(
+        inout right,
+        in server,
+        inout left,
+        inout client,
+        inout now,
+        Progress::VerifyServer,
+    ) {
+        return false;
+    }
+    if mutual {
+        let mut trust = trust_store_new(false);
+        if !trust_store_anchor(inout trust, in root.as_slice()) {
+            return false;
+        }
+        let mut proof = server_chain_new();
+        if !server_chain_add(inout proof, in proof_cert.as_slice()) {
+            return false;
+        }
+        channel_verify_mutual(
+            inout left,
+            inout client,
+            in trust,
+            NOW_SECS,
+            in proof,
+            ServerSignature::EcdsaP256,
+            in proof_key.as_slice(),
+        );
+    } else {
+        channel_verify(inout left, inout client, in root.as_slice(), NOW_SECS);
+    }
+    let goal = if mutual {
+        Progress::VerifyClient
+    } else {
+        Progress::ChannelDone
+    };
+    if !flight(inout left, in client, inout right, inout server, inout now, goal) {
+        return false;
+    }
+    if mutual {
+        let mut trust = trust_store_new(false);
+        if !trust_store_anchor(inout trust, in proof_ca.as_slice()) {
+            return false;
+        }
+        channel_verify_client(
+            inout right,
+            inout server,
+            in trust,
+            in CLIENT_NAME.as_bytes(),
+            NOW_SECS,
+            now,
+        );
+        let seen = quic_tls_peer_certificate(in server, 0);
+        if !seen.as_slice().eq(in proof_cert.as_slice()) {
+            return false;
+        }
+    }
+    let presented = quic_tls_peer_certificate(in client, 0);
+    if !presented.as_slice().eq(in cert.as_slice()) {
+        return false;
+    }
+
+    let mut local = quic_tls_one_rtt(inout client, KEY_ID, RETIRE_NS);
+    let mut remote = quic_tls_one_rtt(inout server, KEY_ID, RETIRE_NS);
+    let done: [u8; 1] = [HANDSHAKE_DONE];
+    let info = short_packet(
+        in CLIENT_ID.as_bytes(),
+        in done[0..1],
+        0,
+        PN_BYTES,
+        false,
+        inout wire.as_slice_mut(),
+    );
+    let sealed = seal_data(
+        inout remote,
+        0,
+        inout wire.as_slice_mut(),
+        info.pn_offset,
+        info.payload_len,
+    );
+    now = now +% STEP_NS;
+    let opened = open_data(
+        inout local,
+        0,
+        inout wire.as_slice_mut()[0..sealed],
+        info.pn_offset,
+        now,
+    );
+    if wire.try_get(opened.header_len) != Option::Some(HANDSHAKE_DONE) {
+        return false;
+    }
+    quic_tls_confirm(inout client);
+    channel_confirm(inout left, in client, now);
+    let confirmed = left.progress == Progress::ChannelDone;
+    close_data_keys(inout local);
+    close_data_keys(inout remote);
+    channel_dispose(inout left);
+    channel_dispose(inout right);
+    quic_tls_close(inout client);
+    quic_tls_close(inout server);
+    confirmed
+}
+
+fn exchange_checked(cipher: Cipher, mutual: bool) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[ReceiveError] in {
+                    handle Fail[FrameErr] in {
+                        handle Fail[RecvErr] in {
+                            handle Fail[BufferError] in {
+                                handle Fail[RecoveryError] in {
+                                    handle Fail[WireError] in {
+                                        handle Fail[TransportParameterError] in {
+                                            handle Fail[HandshakeError] in {
+                                                handle Fail[HdrErr] in {
+                                                    handle Fail[AckErr] in {
+                                                        handle Fail[ChannelError] in {
+                                                            exchange(cipher, mutual)
+                                                        } with {
+                                                            return value => value,
+                                                            raise(_, _) => false,
+                                                        }
+                                                    } with {
+                                                        return value => value,
+                                                        raise(_, _) => false,
+                                                    }
+                                                } with {
+                                                    return value => value,
+                                                    raise(_, _) => false,
+                                                }
+                                            } with {
+                                                return value => value,
+                                                raise(_, _) => false,
+                                            }
+                                        } with {
+                                            return value => value,
+                                            raise(_, _) => false,
+                                        }
+                                    } with {
+                                        return value => value,
+                                        raise(_, _) => false,
+                                    }
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => false,
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => false,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => false,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn each_authentication(cipher: Cipher) -> bool eff [Ffi[Crypto]] {
+    exchange_checked(cipher, false) && exchange_checked(cipher, true)
+}
+
+pub fn handshake_recovers_loss_and_confirms_each_cipher() -> bool eff [Ffi[Crypto]] {
+    each_authentication(Cipher::Aes128Gcm)
+        && each_authentication(Cipher::Aes256Gcm)
+        && each_authentication(Cipher::ChaCha20Poly1305)
+}
