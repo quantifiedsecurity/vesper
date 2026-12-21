@@ -21,6 +21,7 @@ use self::disk::{
     Disk,
     append_file,
     new_disk,
+    sim_disk,
     read_file,
     remove_file,
     rename_file,
@@ -29,6 +30,7 @@ use self::disk::{
     truncate_file,
 };
 use self::error::{StorageError, corrupt_text, invalid, push_number};
+use self::sim::SimDisk;
 
 const META: Str = "meta";
 const SNAPSHOT: Str = "snapshot";
@@ -461,14 +463,50 @@ fn same_vote(a: Option[u32], b: Option[u32]) -> bool {
 // server).
 pub fn open(in dir: Slice[u8]) -> Result[Opened, StorageError] eff [Ffi[DurableOs]] {
     let disk = new_disk(in dir)?;
+    opened(sink disk)
+}
+
+// Recovers the state on the simulated disk `sim` (an empty one is a fresh
+// server).
+pub fn open_sim(sink sim: SimDisk) -> Result[Opened, StorageError] eff [Ffi[DurableOs]] {
+    opened(sink sim_disk(sink sim))
+}
+
+// Recovers a simulated log's state from its disk again, as a restart does.
+pub fn sim_reopen(inout log: DurableLog) -> Result[Recovery, StorageError] eff [Ffi[DurableOs]] {
+    log.persisted = empty_state();
+    log.offsets = ChunkSeq::new[u64]();
+    log.log_len = 0;
+    log.dirty = false;
+    log.stats = no_stats();
+    load(inout log)
+}
+
+fn opened(sink disk: Disk) -> Result[Opened, StorageError] eff [Ffi[DurableOs]] {
+    let mut log = DurableLog {
+        disk,
+        persisted: empty_state(),
+        offsets: ChunkSeq::new[u64](),
+        log_len: 0,
+        dirty: false,
+        stats: no_stats(),
+    };
+    let recovery = load(inout log)?;
+    Result::Ok(Opened { log, recovery })
+}
+
+// Reads the files of `log.disk` into `log`, whose state is empty.
+fn load(
+    inout log.{dirty, disk, log_len, offsets, persisted, stats.log_rewrites}: DurableLog
+) -> Result[Recovery, StorageError] eff [Ffi[DurableOs]] {
     let mut rec = no_recovery();
     // Leftovers of an interrupted atomic replacement.
-    remove_file(in disk, in META_TMP)?;
-    remove_file(in disk, in SNAPSHOT_TMP)?;
-    remove_file(in disk, in LOG_TMP)?;
-    let meta_bytes = read_file(in disk, in META)?;
-    let snap_bytes = read_file(in disk, in SNAPSHOT)?;
-    let log_bytes = read_file(in disk, in LOG)?;
+    remove_file(inout log.disk, in META_TMP)?;
+    remove_file(inout log.disk, in SNAPSHOT_TMP)?;
+    remove_file(inout log.disk, in LOG_TMP)?;
+    let meta_bytes = read_file(in log.disk, in META)?;
+    let snap_bytes = read_file(in log.disk, in SNAPSHOT)?;
+    let log_bytes = read_file(in log.disk, in LOG)?;
     rec.fresh = !is_some(in meta_bytes) && !is_some(in snap_bytes) && !is_some(in log_bytes);
     let mut term: u64 = 0;
     let mut voted_for: Option[u32] = Option::None;
@@ -538,7 +576,7 @@ pub fn open(in dir: Slice[u8]) -> Result[Opened, StorageError] eff [Ffi[DurableO
             }
         },
     }
-    let persisted = PersistentState {
+    log.persisted = PersistentState {
         term,
         voted_for,
         snapshot_index,
@@ -546,14 +584,15 @@ pub fn open(in dir: Slice[u8]) -> Result[Opened, StorageError] eff [Ffi[DurableO
         snapshot_image,
         log: entries,
     };
-    let mut log = DurableLog { disk, persisted, offsets, log_len, dirty: false, stats: no_stats() };
+    log.offsets = offsets;
+    log.log_len = log_len;
     if rewrite && !rec.fresh {
         rewrite_log(inout log)?;
         rec.rewrote_log = true;
     } else if rec.fresh {
         rewrite_log(inout log)?;
     }
-    Result::Ok(Opened { log, recovery: rec })
+    Result::Ok(rec)
 }
 
 fn is_some(in value: Option[ChunkSeq[u8]]) -> bool {
@@ -574,16 +613,16 @@ pub fn dirty(in log: DurableLog) -> bool {
 
 // Atomically replaces the file `name` with `bytes` through `tmp`.
 fn replace(
-    in disk: Disk,
+    inout disk: Disk,
     in name: Str,
     in tmp: Str,
     in bytes: Slice[u8],
 ) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
-    remove_file(in disk, in tmp)?;
-    append_file(in disk, in tmp, in bytes)?;
-    sync_file(in disk, in tmp)?;
-    rename_file(in disk, in tmp, in name)?;
-    sync_dir(in disk)?;
+    remove_file(inout disk, in tmp)?;
+    append_file(inout disk, in tmp, in bytes)?;
+    sync_file(inout disk, in tmp)?;
+    rename_file(inout disk, in tmp, in name)?;
+    sync_dir(inout disk)?;
     Result::Ok(true)
 }
 
@@ -607,7 +646,7 @@ fn rewrite_log(
         encode_record(log.persisted.snapshot_index +% k +% 1, e, inout b);
         k = k +% 1;
     }
-    replace(in log.disk, in LOG, in LOG_TMP, in b.as_slice())?;
+    replace(inout log.disk, in LOG, in LOG_TMP, in b.as_slice())?;
     log.offsets = offsets;
     log.log_len = b.len();
     log.dirty = false;
@@ -634,7 +673,7 @@ pub fn set_term_vote(
         return Result::Ok(true);
     }
     let bytes = encode_meta(term, voted_for);
-    replace(in log.disk, in META, in META_TMP, in bytes.as_slice())?;
+    replace(inout log.disk, in META, in META_TMP, in bytes.as_slice())?;
     log.persisted.term = term;
     log.persisted.voted_for = voted_for;
     log.stats.meta_writes = log.stats.meta_writes +% 1;
@@ -653,7 +692,7 @@ pub fn append(inout log: DurableLog, in entries: Slice[Entry]) -> Result[bool, S
         index = index +% 1;
         encode_record(index, e, inout b);
     }
-    append_file(in log.disk, in LOG, in b.as_slice())?;
+    append_file(inout log.disk, in LOG, in b.as_slice())?;
     for i in 0..entries.len() {
         log.offsets.push(log.log_len +% i *% RECORD_LEN);
     }
@@ -676,7 +715,7 @@ pub fn truncate_after(inout log: DurableLog, index: u64) -> Result[bool, Storage
     }
     let keep = index -% log.persisted.snapshot_index;
     let at = log.offsets.try_get(keep).unwrap_or(0);
-    truncate_file(in log.disk, in LOG, at)?;
+    truncate_file(inout log.disk, in LOG, at)?;
     log.stats.truncations = log.stats.truncations +% 1;
     log.stats.truncated_entries = log.stats.truncated_entries +% (log.persisted.log.len() -% keep);
     log.persisted.log.truncate(keep);
@@ -690,7 +729,7 @@ pub fn truncate_after(inout log: DurableLog, index: u64) -> Result[bool, Storage
 pub fn sync(inout log.{dirty, stats.syncs, disk}: DurableLog) -> Result[bool, StorageError]
     eff [Ffi[DurableOs]] {
     if log.dirty {
-        sync_file(in log.disk, in LOG)?;
+        sync_file(inout log.disk, in LOG)?;
         log.dirty = false;
         log.stats.syncs = log.stats.syncs +% 1;
     }
@@ -733,7 +772,7 @@ pub fn install(
         sync(inout log)?;
     }
     let bytes = encode_snapshot(index, term, in image);
-    replace(in log.disk, in SNAPSHOT, in SNAPSHOT_TMP, in bytes.as_slice())?;
+    replace(inout log.disk, in SNAPSHOT, in SNAPSHOT_TMP, in bytes.as_slice())?;
     log.persisted.snapshot_index = index;
     log.persisted.snapshot_term = term;
     let mut copied = ChunkSeq::new[Entry]();
@@ -809,4 +848,52 @@ pub fn persist_unsynced(
         truncate_after(inout log, log.persisted.snapshot_index +% common)?;
     }
     append(inout log, in target.log[common..target.log.len()])
+}
+
+// ---------------------------------------------------------------- states
+
+fn copy_entries(in entries: Slice[Entry]) -> ChunkSeq[Entry] {
+    let mut copied = ChunkSeq::new[Entry]();
+    copied.extend(in entries);
+    copied
+}
+
+// A copy of `state`.
+pub fn clone_state(in state: PersistentState) -> PersistentState {
+    PersistentState {
+        term: state.term,
+        voted_for: state.voted_for,
+        snapshot_index: state.snapshot_index,
+        snapshot_term: state.snapshot_term,
+        snapshot_image: copy_entries(in state.snapshot_image.as_slice()),
+        log: copy_entries(in state.log.as_slice()),
+    }
+}
+
+// A server that has never written anything.
+pub fn empty_state() -> PersistentState {
+    PersistentState {
+        term: 0,
+        voted_for: Option::None,
+        snapshot_index: 0,
+        snapshot_term: 0,
+        snapshot_image: ChunkSeq::new[Entry](),
+        log: ChunkSeq::new[Entry](),
+    }
+}
+
+pub fn same_state(in a: PersistentState, in b: PersistentState) -> bool {
+    a.term == b.term
+        && same_vote(a.voted_for, b.voted_for)
+        && a.snapshot_index == b.snapshot_index
+        && a.snapshot_term == b.snapshot_term
+        && same_entries(in a.snapshot_image.as_slice(), in b.snapshot_image.as_slice())
+        && same_entries(in a.log.as_slice(), in b.log.as_slice())
+}
+
+// The snapshot image followed by the log: the whole logical log.
+pub fn full_log(in state: PersistentState) -> ChunkSeq[Entry] {
+    let mut copied = copy_entries(in state.snapshot_image.as_slice());
+    copied.extend(in state.log.as_slice());
+    copied
 }

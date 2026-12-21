@@ -372,7 +372,7 @@ impl SeccompProfile {
     }
 
     /// Compiles to classic BPF (see the module docs for the layout). The
-    /// compiler is the Vesper port's (`vesper/src/seccomp.ves`); a Rust one
+    /// compiler is the Vesper port's (`vesper/core/src/seccomp.ves`); a Rust one
     /// serves only as the tests' reference.
     pub fn compile(&self) -> Result<Vec<SockFilter>, SeccompError> {
         let mut nrs = Vec::with_capacity(self.allowed.len());
@@ -548,7 +548,7 @@ pub fn validate_reference(program: &[SockFilter]) -> Result<(), SeccompError> {
 
 /// Runs a validated program on `data` and returns the seccomp action.
 ///
-/// The evaluator is the Vesper port's (`vesper/src/seccomp.ves`); a Rust one
+/// The evaluator is the Vesper port's (`vesper/core/src/seccomp.ves`); a Rust one
 /// serves only as the tests' reference.
 pub fn evaluate(program: &[SockFilter], data: &SeccompData) -> Result<u32, SeccompError> {
     let words: Vec<u64> = program.iter().copied().map(pack_filter).collect();

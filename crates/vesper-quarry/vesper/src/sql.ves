@@ -1,0 +1,606 @@
+// @vesper/quarry::sql: one statement over table data for Vesper callers. The
+// caller describes the catalog and the parameters, prepares the statement,
+// adds the rows of each table the optimized plan reads, in the order
+// `sql_table_name` gives them, and runs it on the row or the vectorized
+// executor. The fields of `Q` are private to this package, so this module
+// assembles the executors' input and returns their output.
+use self::{CCol, CTab, Q};
+use self::check::ex_end;
+use self::entry::execute_q;
+use self::plan::{decode_plan, optimize_q, prepare_q};
+use self::util::{cw, hard, new_q, order};
+use self::vector::{MODE_ROWS, vexecute_q};
+
+// Sizes in bytes of a value and of a row, as the byte limits count them.
+const VALUE_BYTES: u64 = 32;
+const ROW_BYTES: u64 = 24;
+// Positions of the limits among the limit words.
+const LIMIT_WORDS: u64 = 14;
+const LIMIT_SQL_BYTES: u64 = 0;
+const LIMIT_TOKENS: u64 = 1;
+const LIMIT_NODES: u64 = 2;
+const LIMIT_NESTING: u64 = 3;
+const LIMIT_TABLES: u64 = 4;
+const LIMIT_COLUMNS_PER_TABLE: u64 = 5;
+const LIMIT_RELATIONS: u64 = 6;
+const LIMIT_INPUT_ROWS: u64 = 7;
+const LIMIT_INPUT_BYTES: u64 = 8;
+const LIMIT_WORK: u64 = 9;
+const LIMIT_INTERMEDIATE_ROWS: u64 = 10;
+const LIMIT_INTERMEDIATE_BYTES: u64 = 11;
+const LIMIT_OUTPUT_ROWS: u64 = 12;
+const LIMIT_OUTPUT_BYTES: u64 = 13;
+// The error code of `ErrorKind::Limit`: one above its index.
+const ERR_LIMIT_CODE: u64 = 6;
+// Words of a parameter declaration (name offset and length, type,
+// nullability), of a binding (name offset and length, value) and of a bound
+// column of a prepared statement, whose type is at `BOUND_TYPE`.
+const DECL_WORDS: u64 = 4;
+const BIND_WORDS: u64 = 5;
+const BOUND_WORDS: u64 = 8;
+const BOUND_TYPE: u64 = 6;
+// Words of a column: name offset and length, type, nullability. Catalog
+// columns, parameter declarations and output columns share the positions.
+const COLUMN_WORDS: u64 = 4;
+const NAME_OFFSET: u64 = 0;
+const NAME_LENGTH: u64 = 1;
+const TYPE_WORD: u64 = 2;
+const NULLABLE_WORD: u64 = 3;
+// A binding is a name followed by its value triple.
+const BIND_TAG: u64 = 2;
+const BIND_FIRST: u64 = 3;
+const BIND_SECOND: u64 = 4;
+// The catalog words: the table count, then per table a header of name
+// offset, name length and column count, followed by its columns.
+const CATALOG_COUNT: u64 = 0;
+const CATALOG_FIRST: u64 = 1;
+const TABLE_COLUMNS: u64 = 2;
+const TABLE_HEADER_WORDS: u64 = 3;
+// A table read by a statement: name offset and length.
+const PAIR_WORDS: u64 = 2;
+// The words of an execution's output: work, row count, then the values.
+const RESULT_WORK: u64 = 0;
+const RESULT_ROWS: u64 = 1;
+const RESULT_HEAD: u64 = 2;
+// The vectorized executor's extra input for a statement that is not stale and
+// computes no aggregates.
+const NOT_STALE: u64 = 0;
+const NO_AGGREGATES: u64 = 0;
+const PLAN_SCAN_NODE: u64 = 0;
+// The value tags from this one up (text and bytes) are ranges of the pool.
+const VALUE_TEXT: u64 = 5;
+
+// The batch sizes of the vectorized executor.
+pub const DEFAULT_BATCH: u64 = 1024;
+pub const MAX_BATCH: u64 = 65536;
+
+// `Limits` of src/lib.rs.
+pub copy struct SqlLimits {
+    pub sql_bytes: u64,
+    pub tokens: u64,
+    pub nodes: u64,
+    pub nesting: u64,
+    pub tables: u64,
+    pub columns_per_table: u64,
+    pub relations: u64,
+    pub input_rows: u64,
+    pub input_bytes: u64,
+    pub work: u64,
+    pub intermediate_rows: u64,
+    pub intermediate_bytes: u64,
+    pub output_rows: u64,
+    pub output_bytes: u64,
+}
+
+// The default limits, which are also the ceilings.
+pub fn sql_default_limits() -> SqlLimits {
+    SqlLimits {
+        sql_bytes: hard(LIMIT_SQL_BYTES),
+        tokens: hard(LIMIT_TOKENS),
+        nodes: hard(LIMIT_NODES),
+        nesting: hard(LIMIT_NESTING),
+        tables: hard(LIMIT_TABLES),
+        columns_per_table: hard(LIMIT_COLUMNS_PER_TABLE),
+        relations: hard(LIMIT_RELATIONS),
+        input_rows: hard(LIMIT_INPUT_ROWS),
+        input_bytes: hard(LIMIT_INPUT_BYTES),
+        work: hard(LIMIT_WORK),
+        intermediate_rows: hard(LIMIT_INTERMEDIATE_ROWS),
+        intermediate_bytes: hard(LIMIT_INTERMEDIATE_BYTES),
+        output_rows: hard(LIMIT_OUTPUT_ROWS),
+        output_bytes: hard(LIMIT_OUTPUT_BYTES),
+    }
+}
+
+// The limit words the front end and the executors read, then the sizes of a
+// value and of a row.
+pub fn sql_limit_words(l: SqlLimits) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(l.sql_bytes);
+    words.push(l.tokens);
+    words.push(l.nodes);
+    words.push(l.nesting);
+    words.push(l.tables);
+    words.push(l.columns_per_table);
+    words.push(l.relations);
+    words.push(l.input_rows);
+    words.push(l.input_bytes);
+    words.push(l.work);
+    words.push(l.intermediate_rows);
+    words.push(l.intermediate_bytes);
+    words.push(l.output_rows);
+    words.push(l.output_bytes);
+    words.push(VALUE_BYTES);
+    words.push(ROW_BYTES);
+    words
+}
+
+// The catalog: the table count, then per table its name offset and length,
+// column count and per column its name offset and length, type and
+// nullability, with ranges into `text`.
+pub affine struct SqlCatalog {
+    pub words: ChunkSeq[u64],
+    pub text: ChunkSeq[u8],
+}
+
+// A catalog of `tables` tables; `sql_catalog_table` and
+// `sql_catalog_column` describe them in name order.
+pub fn sql_catalog(tables: u64) -> SqlCatalog {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(tables);
+    SqlCatalog { words, text: ChunkSeq::new[u8]() }
+}
+
+fn push_name(inout words: ChunkSeq[u64], inout text: ChunkSeq[u8], in name: Slice[u8]) {
+    words.push(text.len());
+    words.push(name.len());
+    text.extend(in name);
+}
+
+pub fn sql_catalog_table(inout catalog: SqlCatalog, in name: Slice[u8], columns: u64) {
+    push_name(inout catalog.words, inout catalog.text, in name);
+    catalog.words.push(columns);
+}
+
+// `ty` is the `ScalarType` index.
+pub fn sql_catalog_column(inout catalog: SqlCatalog, in name: Slice[u8], ty: u64, nullable: bool) {
+    push_name(inout catalog.words, inout catalog.text, in name);
+    catalog.words.push(ty);
+    catalog.words.push(if nullable { 1 } else { 0 });
+}
+
+// The parameter declarations and bindings of a statement.
+pub affine struct SqlParams {
+    decls: ChunkSeq[u64],
+    binds: ChunkSeq[u64],
+    text: ChunkSeq[u8],
+}
+
+pub fn sql_params() -> SqlParams {
+    SqlParams {
+        decls: ChunkSeq::new[u64](),
+        binds: ChunkSeq::new[u64](),
+        text: ChunkSeq::new[u8](),
+    }
+}
+
+// Declares the parameter `:name` of type `ty` (a `ScalarType` index).
+pub fn sql_declare(inout params: SqlParams, in name: Slice[u8], ty: u64, nullable: bool) {
+    push_name(inout params.decls, inout params.text, in name);
+    params.decls.push(ty);
+    params.decls.push(if nullable { 1 } else { 0 });
+}
+
+// Binds `name` to a value: `tag` as in the executors' value triples, `word`
+// for a scalar and `bytes` for a text or bytes value. A name is bound once.
+pub fn sql_bind(
+    inout params: SqlParams,
+    in name: Slice[u8],
+    tag: u64,
+    word: u64,
+    in bytes: Slice[u8],
+) {
+    push_name(inout params.binds, inout params.text, in name);
+    params.binds.push(tag);
+    if tag >= VALUE_TEXT {
+        params.binds.push(params.text.len());
+        params.binds.push(bytes.len());
+        params.text.extend(in bytes);
+    } else {
+        params.binds.push(word);
+        params.binds.push(0);
+    }
+}
+
+// A result column, its name a range of the result's pool.
+pub copy struct SqlColumn {
+    pub noff: u64,
+    pub nlen: u64,
+    pub ty: u64,
+    pub nullable: bool,
+}
+
+// A prepared and optimized statement with the execution input assembled up
+// to the data. `err` is `0` or one above the `ErrorKind` of the failure
+// `msg` describes.
+pub affine struct SqlStatement {
+    pub err: u64,
+    pub msg: ChunkSeq[u8],
+    prog: ChunkSeq[u64],
+    text: ChunkSeq[u8],
+    slot_types: ChunkSeq[u64],
+    columns: ChunkSeq[SqlColumn],
+    // Name offset and length of each table read, in name order.
+    tables: ChunkSeq[u64],
+    input_rows: u64,
+    input_bytes: u64,
+    // Where the data starts in `prog`, and the row count of the table being
+    // added.
+    data_at: u64,
+    count_at: u64,
+    added: u64,
+    table_rows: u64,
+    table_size: u64,
+    total_rows: u64,
+    total_size: u64,
+}
+
+fn statement() -> SqlStatement {
+    SqlStatement {
+        err: 0,
+        msg: ChunkSeq::new[u8](),
+        prog: ChunkSeq::new[u64](),
+        text: ChunkSeq::new[u8](),
+        slot_types: ChunkSeq::new[u64](),
+        columns: ChunkSeq::new[SqlColumn](),
+        tables: ChunkSeq::new[u64](),
+        input_rows: 0,
+        input_bytes: 0,
+        data_at: 0,
+        count_at: 0,
+        added: 0,
+        table_rows: 0,
+        table_size: 0,
+        total_rows: 0,
+        total_size: 0,
+    }
+}
+
+fn catalog_mirrors(
+    in words: ChunkSeq[u64],
+    inout tabs: ChunkSeq[CTab],
+    inout cols: ChunkSeq[CCol],
+) {
+    let count = cw(in words, CATALOG_COUNT);
+    let mut at = CATALOG_FIRST;
+    for t in 0..count {
+        let columns = cw(in words, at +% TABLE_COLUMNS);
+        tabs.push(CTab {
+            noff: cw(in words, at +% NAME_OFFSET),
+            nlen: cw(in words, at +% NAME_LENGTH),
+            start: cols.len(),
+            n: columns,
+        });
+        at = at +% TABLE_HEADER_WORDS;
+        for c in 0..columns {
+            cols.push(CCol {
+                noff: cw(in words, at +% NAME_OFFSET),
+                nlen: cw(in words, at +% NAME_LENGTH),
+                ty: cw(in words, at +% TYPE_WORD),
+                nullable: cw(in words, at +% NULLABLE_WORD) != 0,
+                used: false,
+            });
+            at = at +% COLUMN_WORDS;
+        }
+    }
+}
+
+// The name offset and length of the `k`th table of `tables`.
+fn pair_offset(in tables: ChunkSeq[u64], k: u64) -> u64 {
+    cw(in tables, k *% PAIR_WORDS +% NAME_OFFSET)
+}
+
+fn pair_length(in tables: ChunkSeq[u64], k: u64) -> u64 {
+    cw(in tables, k *% PAIR_WORDS +% NAME_LENGTH)
+}
+
+fn set_pair(inout tables: ChunkSeq[u64], k: u64, off: u64, len: u64) {
+    tables.try_set(k *% PAIR_WORDS +% NAME_OFFSET, off);
+    tables.try_set(k *% PAIR_WORDS +% NAME_LENGTH, len);
+}
+
+// Adds the table named by `off` and `len` of `pool` to the name-ordered,
+// duplicate-free `tables`.
+fn add_table(inout tables: ChunkSeq[u64], in pool: ChunkSeq[u8], off: u64, len: u64) {
+    let count = tables.len() / PAIR_WORDS;
+    let mut at = count;
+    for i in 0..count {
+        let o = order(in pool, off, len, pair_offset(in tables, i), pair_length(in tables, i));
+        if o == 1 {
+            return;
+        }
+        if o == 0 && at == count {
+            at = i;
+        }
+    }
+    tables.push(off);
+    tables.push(len);
+    let mut j = count;
+    while j > at {
+        let po = pair_offset(in tables, j -% 1);
+        let pl = pair_length(in tables, j -% 1);
+        set_pair(inout tables, j, po, pl);
+        j = j -% 1;
+    }
+    set_pair(inout tables, at, off, len);
+}
+
+// Appends `from[start .. end]` to `to`.
+fn append_words(inout to: ChunkSeq[u64], in from: ChunkSeq[u64], start: u64, end: u64) {
+    for i in start..end {
+        to.push(cw(in from, i));
+    }
+}
+
+// Assembles the statement from the output of `prepare_q` (`ready`) and of
+// `optimize_q` on its plan.
+fn assemble(
+    inout s: SqlStatement,
+    in ready: Q,
+    in optimized: Q,
+    in catalog: SqlCatalog,
+    in params: SqlParams,
+) {
+    let mut walk = new_q();
+    walk.ex.extend(in ready.words.as_slice());
+    let (_, plan_end) = decode_plan(inout walk, 0);
+    let slots = cw(in ready.words, plan_end);
+    for k in 0..slots {
+        s.slot_types.push(cw(in ready.words, plan_end +% 1 +% k *% BOUND_WORDS +% BOUND_TYPE));
+    }
+    let projection = plan_end +% 1 +% slots *% BOUND_WORDS;
+    let mut p = projection +% 1;
+    for k in 0..cw(in ready.words, projection) {
+        p = ex_end(in walk, p);
+    }
+    let projection_end = p;
+    let outputs = cw(in ready.words, p);
+    p = p +% 1;
+    for k in 0..outputs {
+        s.columns.push(SqlColumn {
+            noff: cw(in ready.words, p +% NAME_OFFSET),
+            nlen: cw(in ready.words, p +% NAME_LENGTH),
+            ty: cw(in ready.words, p +% TYPE_WORD),
+            nullable: cw(in ready.words, p +% NULLABLE_WORD) != 0,
+        });
+        p = p +% COLUMN_WORDS;
+    }
+    let declared = cw(in ready.words, p);
+    let declared_end = p +% 1 +% declared *% DECL_WORDS;
+
+    s.text.extend(in ready.pool.as_slice());
+    let shift = s.text.len();
+    s.text.extend(in params.text.as_slice());
+
+    s.prog.push(slots);
+    s.prog.extend(in optimized.words.as_slice());
+    append_words(inout s.prog, in ready.words, projection, projection_end);
+    append_words(inout s.prog, in ready.words, p, declared_end);
+    let bindings = params.binds.len() / BIND_WORDS;
+    s.prog.push(bindings);
+    for k in 0..bindings {
+        let at = k *% BIND_WORDS;
+        let tag = cw(in params.binds, at +% BIND_TAG);
+        s.prog.push(cw(in params.binds, at +% NAME_OFFSET) +% shift);
+        s.prog.push(cw(in params.binds, at +% NAME_LENGTH));
+        s.prog.push(tag);
+        let a = cw(in params.binds, at +% BIND_FIRST);
+        s.prog.push(if tag >= VALUE_TEXT { a +% shift } else { a });
+        s.prog.push(cw(in params.binds, at +% BIND_SECOND));
+    }
+    s.prog.extend(in catalog.words.as_slice());
+    s.data_at = s.prog.len();
+    s.prog.push(0);
+
+    let mut scans = new_q();
+    scans.ex.extend(in optimized.words.as_slice());
+    let (_, _) = decode_plan(inout scans, 0);
+    for i in 0..scans.plan.len() {
+        if let Option::Some(n) = scans.plan.try_get(i) {
+            if n.kind == PLAN_SCAN_NODE {
+                add_table(inout s.tables, in s.text, n.a, n.b);
+            }
+        }
+    }
+}
+
+// Prepares and optimizes `sql` against `catalog`.
+pub fn sql_prepare(
+    in catalog: SqlCatalog,
+    in sql: Slice[u8],
+    in params: SqlParams,
+    limits: SqlLimits,
+) -> SqlStatement {
+    let lim = sql_limit_words(limits);
+    let mut tabs = ChunkSeq::new[CTab]();
+    let mut cols = ChunkSeq::new[CCol]();
+    catalog_mirrors(in catalog.words, inout tabs, inout cols);
+    // The declarations, with their names after the catalog's.
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in catalog.text.as_slice());
+    let shift = text.len();
+    text.extend(in params.text.as_slice());
+    let mut meta = ChunkSeq::new[u64]();
+    let declared = params.decls.len() / DECL_WORDS;
+    meta.push(declared);
+    for k in 0..declared {
+        let at = k *% DECL_WORDS;
+        meta.push(cw(in params.decls, at +% NAME_OFFSET) +% shift);
+        meta.push(cw(in params.decls, at +% NAME_LENGTH));
+        meta.push(cw(in params.decls, at +% TYPE_WORD));
+        meta.push(cw(in params.decls, at +% NULLABLE_WORD));
+    }
+    let ready = prepare_q(
+        in tabs.as_slice(),
+        in cols.as_slice(),
+        in meta.as_slice(),
+        in text.as_slice(),
+        in sql,
+        in lim.as_slice(),
+    );
+    let mut s = statement();
+    if ready.err != 0 {
+        s.err = ready.err;
+        s.msg.extend(in ready.msg.as_slice());
+        return s;
+    }
+    let optimized = optimize_q(in ready.words.as_slice());
+    s.input_rows = limits.input_rows;
+    s.input_bytes = limits.input_bytes;
+    s.prog.extend(in lim.as_slice());
+    assemble(inout s, in ready, in optimized, in catalog, in params);
+    s
+}
+
+// The number of tables the statement reads.
+pub fn sql_table_count(in s: SqlStatement) -> u64 {
+    s.tables.len() / PAIR_WORDS
+}
+
+// The name of the `k`th of them in name order.
+pub fn sql_table_name(in s: SqlStatement, k: u64) -> ChunkSeq[u8] {
+    let off = pair_offset(in s.tables, k);
+    let len = pair_length(in s.tables, k);
+    let mut name = ChunkSeq::new[u8]();
+    for i in 0..len {
+        name.push(s.text.try_get(off +% i).unwrap_or(0));
+    }
+    name
+}
+
+// Starts the rows of the `k`th table.
+pub fn sql_data_table(inout s: SqlStatement, k: u64) {
+    s.prog.push(pair_offset(in s.tables, k));
+    s.prog.push(pair_length(in s.tables, k));
+    s.count_at = s.prog.len();
+    s.prog.push(0);
+    s.table_rows = 0;
+    s.table_size = 0;
+}
+
+// Starts a row of `values` values.
+pub fn sql_data_row(inout s: SqlStatement, values: u64) {
+    s.prog.push(values);
+    s.table_rows = s.table_rows +% 1;
+    s.table_size = s.table_size +% ROW_BYTES;
+}
+
+// A value of the current row, as for `sql_bind`.
+pub fn sql_data_value(inout s: SqlStatement, tag: u64, word: u64, in bytes: Slice[u8]) {
+    s.prog.push(tag);
+    s.table_size = s.table_size +% VALUE_BYTES;
+    if tag >= VALUE_TEXT {
+        s.prog.push(s.text.len());
+        s.prog.push(bytes.len());
+        s.text.extend(in bytes);
+        s.table_size = s.table_size +% bytes.len();
+    } else {
+        s.prog.push(word);
+        s.prog.push(0);
+    }
+}
+
+fn over(inout s: SqlStatement, in what: Str) -> bool {
+    s.err = ERR_LIMIT_CODE;
+    s.msg.extend(in what.as_bytes());
+    false
+}
+
+// Ends a table: `DataSet::set_rows`'s row and byte limits, on the table and
+// on all tables so far. False when one is exceeded (`err` is set).
+pub fn sql_data_end(inout s: SqlStatement) -> bool {
+    let rows = s.table_rows;
+    s.prog.try_set(s.count_at, rows);
+    s.total_rows = s.total_rows +% rows;
+    s.total_size = s.total_size +% s.table_size;
+    if rows > s.input_rows {
+        return over(inout s, "input row limit");
+    }
+    if s.table_size > s.input_bytes {
+        return over(inout s, "input byte limit");
+    }
+    if s.total_rows > s.input_rows {
+        return over(inout s, "input row limit");
+    }
+    if s.total_size > s.input_bytes {
+        return over(inout s, "input byte limit");
+    }
+    s.added = s.added +% 1;
+    true
+}
+
+// The outcome of a run: `err` and `msg` as in `SqlStatement`; `rows` rows of
+// `columns.len()` value triples `[tag, word or offset, length]`, with text
+// and bytes values and column names in `pool`; `work` the work counter.
+pub affine struct SqlRows {
+    pub err: u64,
+    pub msg: ChunkSeq[u8],
+    pub work: u64,
+    pub rows: u64,
+    pub columns: ChunkSeq[SqlColumn],
+    pub values: ChunkSeq[u64],
+    pub pool: ChunkSeq[u8],
+}
+
+fn result(in s: SqlStatement, in q: Q) -> SqlRows {
+    let mut run = SqlRows {
+        err: q.err,
+        msg: ChunkSeq::new[u8](),
+        work: 0,
+        rows: 0,
+        columns: ChunkSeq::new[SqlColumn](),
+        values: ChunkSeq::new[u64](),
+        pool: ChunkSeq::new[u8](),
+    };
+    run.msg.extend(in q.msg.as_slice());
+    if q.err != 0 {
+        return run;
+    }
+    run.work = cw(in q.words, RESULT_WORK);
+    run.rows = cw(in q.words, RESULT_ROWS);
+    run.columns.extend(in s.columns.as_slice());
+    append_words(inout run.values, in q.words, RESULT_HEAD, q.words.len());
+    run.pool.extend(in s.text.as_slice());
+    run
+}
+
+// Runs the statement, with all its tables added, on the row executor.
+pub fn sql_run(sink s: SqlStatement) -> SqlRows {
+    s.prog.try_set(s.data_at, s.added);
+    let q = execute_q(in s.prog.as_slice(), in s.text.as_slice());
+    result(in s, in q)
+}
+
+// Runs it on the vectorized executor with batches of `batch` rows (1 to
+// `MAX_BATCH`).
+pub fn sql_run_vectorized(sink s: SqlStatement, batch: u64) -> SqlRows {
+    s.prog.try_set(s.data_at, s.added);
+    // The stale flag, mode, batch, data position and slot types, no
+    // aggregates, and the output column types.
+    let mut extra = ChunkSeq::new[u64]();
+    extra.push(NOT_STALE);
+    extra.push(MODE_ROWS);
+    extra.push(batch);
+    extra.push(s.data_at);
+    extra.push(s.slot_types.len());
+    extra.extend(in s.slot_types.as_slice());
+    extra.push(NO_AGGREGATES);
+    extra.push(s.columns.len());
+    for i in 0..s.columns.len() {
+        if let Option::Some(c) = s.columns.try_get(i) {
+            extra.push(c.ty);
+        }
+    }
+    let q = vexecute_q(in s.prog.as_slice(), in s.text.as_slice(), in extra.as_slice());
+    result(in s, in q)
+}

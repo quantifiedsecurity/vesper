@@ -1,0 +1,110 @@
+// Simulated clusters whose servers keep their state on simulated disks.
+use @vesper/chorus-sim::{RunFault, default_cfg, run_cluster};
+
+// The seeds of each sweep, the fewest torn crashes the recovery sweep must
+// make, and the fewest seeds the safe server is checked on.
+const TRANSPARENT_SEEDS: u64 = 40;
+const RECOVERY_SEEDS: u64 = 300;
+const EARLY_REPLY_SEEDS: u64 = 400;
+const MIN_TORN_CRASHES: u64 = 100;
+const MIN_SAFE_SEEDS: u64 = 100;
+
+pub fn durable_storage_is_transparent() -> bool eff [Ffi[DurableOs]] {
+    for seed in 0..TRANSPARENT_SEEDS {
+        let mut cfg = default_cfg(5);
+        cfg.snapshot_threshold = 6;
+        let a = run_cluster(seed, in cfg);
+        cfg.durable = true;
+        let b = run_cluster(seed, in cfg);
+        if a.error.fault != RunFault::None
+            || b.error.fault != RunFault::None
+            || b.check.has_violation
+            || a.digest != b.digest
+            || b.disk.persists == 0
+            || b.disk.disk_syncs == 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn servers_recover_after_crashes_and_torn_persists() -> bool eff [Ffi[DurableOs]] {
+    let mut crashes: u64 = 0;
+    let mut recoveries: u64 = 0;
+    let mut torn_crashes: u64 = 0;
+    let mut torn_lost: u64 = 0;
+    let mut truncations: u64 = 0;
+    let mut snapshots: u64 = 0;
+    let mut installed: u64 = 0;
+    for seed in 0..RECOVERY_SEEDS {
+        let mut cfg = default_cfg(5);
+        cfg.snapshot_threshold = 6;
+        cfg.durable = true;
+        cfg.torn_crash_per_mille = 20;
+        let r = run_cluster(seed, in cfg);
+        if r.error.fault != RunFault::None || r.check.has_violation || r.open_sessions != 0 {
+            return false;
+        }
+        crashes = crashes +% r.stats.crashes;
+        recoveries = recoveries +% r.disk.recoveries;
+        torn_crashes = torn_crashes +% r.disk.torn_crashes;
+        torn_lost = torn_lost +% r.disk.torn_entries_lost;
+        truncations = truncations +% r.disk.disk_truncations;
+        snapshots = snapshots +% r.disk.disk_snapshots;
+        installed = installed +% r.stats.snapshots_installed;
+    }
+    crashes > 0
+        && recoveries > torn_crashes
+        && torn_crashes > MIN_TORN_CRASHES
+        && torn_lost > 0
+        && truncations > 0
+        && snapshots > 0
+        && installed > 0
+}
+
+pub fn torn_crashes_need_durable_storage() -> bool eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(3);
+    cfg.torn_crash_per_mille = 5;
+    let r = run_cluster(1, in cfg);
+    r.error.fault == RunFault::Config
+}
+
+// A server that answers before its sync loses acknowledged entries in a power
+// failure, which the checker finds; the safe server on the same seeds and
+// failure rate does not.
+pub fn answering_before_the_sync_breaks_safety() -> bool eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(3);
+    cfg.durable = true;
+    cfg.torn_crash_per_mille = 400;
+    cfg.reply_before_sync = true;
+    let mut found = false;
+    let mut last: u64 = 0;
+    for seed in 0..EARLY_REPLY_SEEDS {
+        let r = run_cluster(seed, in cfg);
+        if r.error.fault != RunFault::None {
+            return false;
+        }
+        if r.check.has_violation {
+            found = true;
+            last = seed;
+            break;
+        }
+    }
+    if !found {
+        return false;
+    }
+    cfg.reply_before_sync = false;
+    let until = if last > MIN_SAFE_SEEDS {
+        last
+    } else {
+        MIN_SAFE_SEEDS
+    };
+    for seed in 0..until +% 1 {
+        let r = run_cluster(seed, in cfg);
+        if r.error.fault != RunFault::None || r.check.has_violation || r.disk.torn_crashes == 0 {
+            return false;
+        }
+    }
+    true
+}

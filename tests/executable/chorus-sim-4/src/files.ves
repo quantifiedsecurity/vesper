@@ -1,0 +1,197 @@
+// The log on real files, reopened: round trips and refused calls.
+use @vesper/chorus-durable::{
+    DurableLog,
+    Entry,
+    ErrorKind,
+    Opened,
+    PersistentState,
+    StorageError,
+    append,
+    clone_state,
+    crc32c,
+    empty_state,
+    full_log,
+    install,
+    open,
+    same_state,
+    set_term_vote,
+    sync,
+    truncate_after,
+};
+use @vesper/chorus-durable::disk::{new_disk, remove_file};
+use self::states::entry_at;
+
+const ROUND_TRIP_DIR: Str = "/tmp/vesper-chorus-sim-4-round-trip";
+const CRC_CHECK: u32 = 3808858755;
+
+// Empties the log's directory, creating it if need be.
+pub fn wipe(in dir: Str) -> bool eff [Ffi[DurableOs]] {
+    let mut disk = match new_disk(in dir.as_bytes()) {
+        Result::Ok(d) => d,
+        Result::Err(_) => return false,
+    };
+    let names: [Str; 6] = ["meta", "snapshot", "log", "meta.tmp", "snapshot.tmp", "log.tmp"];
+    for name in names {
+        match remove_file(inout disk, in name) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+    }
+    true
+}
+
+pub fn crc32c_matches_the_standard_check_value() -> bool {
+    crc32c(in "123456789".as_bytes()) == CRC_CHECK && crc32c(in "".as_bytes()) == 0
+}
+
+fn log_of(in terms: Slice[u64], in commands: Slice[u64]) -> ChunkSeq[Entry] {
+    let mut log = ChunkSeq::new[Entry]();
+    let mut i: u64 = 0;
+    for term in terms {
+        log.push(Entry { term, cmd: commands.try_get(i).unwrap_or(0) });
+        i = i +% 1;
+    }
+    log
+}
+
+fn entry(term: u64, cmd: u64) -> ChunkSeq[Entry] {
+    let mut one = ChunkSeq::new[Entry]();
+    one.push(Entry { term, cmd });
+    one
+}
+
+fn reopened(in dir: Str) -> Result[Opened, StorageError] eff [Ffi[DurableOs]] {
+    open(in dir.as_bytes())
+}
+
+fn is_refusal(r: Result[bool, StorageError]) -> bool {
+    match r {
+        Result::Ok(_) => false,
+        Result::Err(e) => match e.kind {
+            ErrorKind::StorageInvalid => true,
+            _ => false,
+        },
+    }
+}
+
+fn done(r: Result[bool, StorageError]) -> bool {
+    match r {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn first_writes() -> bool eff [Ffi[DurableOs]] {
+    let mut log = match reopened(in ROUND_TRIP_DIR) {
+        Result::Ok(o) => {
+            if !o.recovery.fresh {
+                return false;
+            }
+            o.log
+        },
+        Result::Err(_) => return false,
+    };
+    let mut terms = ChunkSeq::new[u64]();
+    let mut commands = ChunkSeq::new[u64]();
+    terms.push(1);
+    terms.push(1);
+    terms.push(2);
+    terms.push(3);
+    terms.push(3);
+    for k in 0..5 {
+        commands.push(10 +% k);
+    }
+    let first = log_of(in terms.as_slice(), in commands.as_slice());
+    done(set_term_vote(inout log, 3, Option::Some(1)))
+        && done(append(inout log, in first.as_slice()))
+        && done(sync(inout log))
+}
+
+fn slice_of(in log: Slice[Entry], from: u64, to: u64) -> ChunkSeq[Entry] {
+    let mut copied = ChunkSeq::new[Entry]();
+    for i in from..to {
+        copied.push(entry_at(in log, i));
+    }
+    copied
+}
+
+fn is_entry(in log: Slice[Entry], i: u64, term: u64, cmd: u64) -> bool {
+    let e = entry_at(in log, i);
+    e.term == term && e.cmd == cmd
+}
+
+// A conflicting suffix is cut on disk and the snapshot moves the log's start.
+fn compaction() -> bool eff [Ffi[DurableOs]] {
+    let mut log = match reopened(in ROUND_TRIP_DIR) {
+        Result::Ok(o) => {
+            if o.recovery.fresh || o.recovery.rewrote_log || o.recovery.records != 5 {
+                return false;
+            }
+            o.log
+        },
+        Result::Err(_) => return false,
+    };
+    if log.persisted.term != 3 || log.persisted.log.len() != 5 {
+        return false;
+    }
+    match log.persisted.voted_for {
+        Option::Some(v) => if v != 1 {
+            return false;
+        },
+        Option::None => return false,
+    }
+    let fourth = entry(4, 20);
+    let fifth = entry(4, 21);
+    if !done(truncate_after(inout log, 3))
+        || !done(append(inout log, in fourth.as_slice()))
+        || !done(sync(inout log))
+    {
+        return false;
+    }
+    let full = full_log(in log.persisted);
+    let image = slice_of(in full.as_slice(), 0, 3);
+    let rest = slice_of(in full.as_slice(), 3, full.len());
+    if !done(install(inout log, 3, 2, in image.as_slice(), in rest.as_slice()))
+        || !done(append(inout log, in fifth.as_slice()))
+        || !done(sync(inout log))
+    {
+        return false;
+    }
+    let want = clone_state(in log.persisted);
+    let after = match reopened(in ROUND_TRIP_DIR) {
+        Result::Ok(o) => o,
+        Result::Err(_) => return false,
+    };
+    // The rewritten log starts after the snapshot.
+    if after.recovery.records != 2 || !same_state(in after.log.persisted, in want) {
+        return false;
+    }
+    let whole = full_log(in after.log.persisted);
+    let s = whole.as_slice();
+    whole.len() == 5
+        && is_entry(in s, 0, 1, 10)
+        && is_entry(in s, 1, 1, 11)
+        && is_entry(in s, 2, 2, 12)
+        && is_entry(in s, 3, 4, 20)
+        && is_entry(in s, 4, 4, 21)
+}
+
+fn invalid_calls_are_typed_errors() -> bool eff [Ffi[DurableOs]] {
+    let mut log = match reopened(in ROUND_TRIP_DIR) {
+        Result::Ok(o) => o.log,
+        Result::Err(_) => return false,
+    };
+    let full = full_log(in log.persisted);
+    let two = slice_of(in full.as_slice(), 0, 2);
+    let four = slice_of(in full.as_slice(), 0, 4);
+    let none = ChunkSeq::new[Entry]();
+    is_refusal(truncate_after(inout log, 1))
+        && is_refusal(set_term_vote(inout log, 2, Option::None))
+        && is_refusal(set_term_vote(inout log, 3, Option::Some(2)))
+        && is_refusal(install(inout log, 2, 1, in two.as_slice(), in none.as_slice()))
+        && is_refusal(install(inout log, 4, 9, in four.as_slice(), in none.as_slice()))
+}
+
+pub fn real_files_round_trip() -> bool eff [Ffi[DurableOs]] {
+    wipe(in ROUND_TRIP_DIR) && first_writes() && compaction() && invalid_calls_are_typed_errors()
+}

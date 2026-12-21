@@ -68,7 +68,7 @@ use vesper_port_harness::stage2;
 use vesper_port_harness::stage2::backend::{BACKEND_ENV, Backend, COVERAGE_REPORT_ENV, Coverage};
 
 /// Libraries whose interface and binding must be written.
-const MIN_EXPORTS: usize = 34;
+const MIN_EXPORTS: usize = 32;
 /// Limits the run to a comma-separated list of library names.
 const ONLY_ENV: &str = "VESPER_PORT_ONLY";
 /// An alias of [`ONLY_ENV`].

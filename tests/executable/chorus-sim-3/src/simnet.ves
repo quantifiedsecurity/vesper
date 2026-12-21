@@ -1,0 +1,229 @@
+// Two roles that ping and pong over the simulated network, under
+// `run_roles`, and the recorded digest of the runs.
+use @vesper/chorus::session::{
+    Auditor,
+    auditor_closed,
+    auditor_counts,
+    auditor_new,
+    auditor_open,
+    auditor_opened,
+};
+use @vesper/chorus-sim::{
+    Journal,
+    RoleStep,
+    RolesReport,
+    RunFault,
+    SimRoles,
+    replay_roles,
+    run_roles,
+};
+use @vesper/chorus::simnet::{
+    SimNetCore,
+    simnet_core_new,
+    simnet_core_rx,
+    simnet_core_send,
+    simnet_core_try_recv,
+    sm_chance,
+    sm_next,
+    sm_range,
+};
+use self::fnv::{Digest, case_done, flag, new_digest, word};
+
+const PIN_SIMNET_HASH: u64 = 2199883063706505264;
+const PIN_SIMNET_CASES: u64 = 356;
+// The seed of the generator cases, their rounds, and the values drawn in one.
+const GENERATOR_SEED: u64 = 123456789;
+const GENERATOR_ROUNDS: u64 = 50;
+const DRAWS_PER_ROUND: u64 = 7;
+// The simulated network of the role cases.
+const MIN_LATENCY_NS: u64 = 1000;
+const MAX_LATENCY_NS: u64 = 50000;
+const DUPLICATE_PER_MILLE: u64 = 300;
+// Each seed's channel is this plus the seed.
+const CHANNEL_BASE: u64 = 7;
+const PING_VALUE: u64 = 42;
+const MAX_STEPS: u64 = 10000;
+// The roles' numbers, and their ids on the channel.
+const ALICE: u64 = 0;
+const BOB: u64 = 1;
+const PAYLOAD_LEN: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+// What `simnet_core_try_recv` answers for a frame.
+const RECEIVED: u64 = 1;
+const PEER_GONE: u64 = 2;
+
+affine struct PingPong {
+    channel: u64,
+    // Alice has sent the ping.
+    sent: bool,
+    sum: u64,
+    audit: Auditor,
+}
+
+fn push_word(inout body: ChunkSeq[u8], value: u64) {
+    for i in 0..PAYLOAD_LEN {
+        let shift = (PAYLOAD_LEN -% 1 -% i) *% BYTE_BITS;
+        body.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(shift)) & BYTE_MASK));
+    }
+}
+
+fn word_of(in body: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for b in body {
+        value = wrapping_shl_u64(value, wrapping_u32(BYTE_BITS)) | widen_u64(b);
+    }
+    value
+}
+
+fn send(inout net: SimNetCore, channel: u64, from: u64, to: u64, value: u64) -> bool {
+    let mut body = ChunkSeq::new[u8]();
+    push_word(inout body, value);
+    simnet_core_send(inout net, channel, from, to, 0, in "Ping", in "U64", in body.as_slice()) == 0
+}
+
+// The next ping's value: `Option::None` while nothing has arrived.
+fn receive(inout net: SimNetCore, channel: u64, from: u64, to: u64) -> Option[u64] {
+    if simnet_core_try_recv(inout net, channel, from, to) != RECEIVED {
+        return Option::None;
+    }
+    let mut label = ChunkSeq::new[u8]();
+    let mut pty = ChunkSeq::new[u8]();
+    let mut body = ChunkSeq::new[u8]();
+    let _ = simnet_core_rx(in net, inout label, inout pty, inout body);
+    Option::Some(word_of(in body.as_slice()))
+}
+
+impl SimRoles for PingPong {
+    fn count(in self) -> u64 {
+        2
+    }
+
+    fn step(inout self, i: u64, inout net: SimNetCore) -> u64 {
+        if i == ALICE {
+            if !self.sent {
+                if !send(inout net, self.channel, ALICE, BOB, PING_VALUE) {
+                    return RoleStep::Failed;
+                }
+                self.sent = true;
+                return RoleStep::Progress;
+            }
+            return match receive(inout net, self.channel, BOB, ALICE) {
+                Option::Some(v) => {
+                    self.sum = self.sum +% v;
+                    auditor_closed(inout self.audit);
+                    RoleStep::Done
+                },
+                Option::None => RoleStep::Blocked,
+            };
+        }
+        match receive(inout net, self.channel, ALICE, BOB) {
+            Option::Some(v) => {
+                if !send(inout net, self.channel, BOB, ALICE, v *% 2) {
+                    return RoleStep::Failed;
+                }
+                auditor_closed(inout self.audit);
+                RoleStep::Done
+            },
+            Option::None => RoleStep::Blocked,
+        }
+    }
+}
+
+fn pair(seed: u64) -> PingPong {
+    let mut audit = auditor_new();
+    auditor_opened(inout audit);
+    auditor_opened(inout audit);
+    PingPong { channel: CHANNEL_BASE +% seed, sent: false, sum: 0, audit }
+}
+
+fn network(seed: u64) -> SimNetCore {
+    simnet_core_new(seed, MIN_LATENCY_NS, MAX_LATENCY_NS, DUPLICATE_PER_MILLE)
+}
+
+fn generator(inout d: Digest) {
+    let mut state = GENERATOR_SEED;
+    for _ in 0..GENERATOR_ROUNDS {
+        word(inout d, sm_next(inout state));
+        word(inout d, sm_range(inout state, 10, 10));
+        word(inout d, sm_range(inout state, 100, 50));
+        word(inout d, sm_range(inout state, 1000, 99999));
+        flag(inout d, sm_chance(inout state, 0));
+        flag(inout d, sm_chance(inout state, 333));
+        flag(inout d, sm_chance(inout state, 1000));
+        for _ in 0..DRAWS_PER_ROUND {
+            case_done(inout d);
+        }
+    }
+}
+
+fn pings(inout d: Digest, seed: u64) -> bool {
+    let mut net = network(seed);
+    let mut roles = pair(seed);
+    let r = run_roles(seed, inout net, inout roles, MAX_STEPS);
+    if r.error.fault != RunFault::None {
+        return false;
+    }
+    let audit = auditor_counts(in roles.audit);
+    word(inout d, roles.sum);
+    word(inout d, r.end_ns);
+    word(inout d, r.stats.sent);
+    word(inout d, r.stats.delivered);
+    word(inout d, r.stats.duplicated);
+    word(inout d, r.stats.undelivered);
+    word(inout d, audit.opened);
+    word(inout d, audit.closed);
+    word(inout d, audit.faulted);
+    word(inout d, audit.leaked);
+    word(inout d, audit.duplicates_discarded);
+    case_done(inout d);
+    if auditor_open(in roles.audit) != 0 {
+        return false;
+    }
+    // The replay checks every scheduling event against the journal.
+    let mut again = network(seed);
+    let mut replayed = pair(seed);
+    let c = replay_roles(in r.journal, inout again, inout replayed, MAX_STEPS);
+    case_done(inout d);
+    c.error.fault == RunFault::None && c.end_ns == r.end_ns && c.stats == r.stats
+}
+
+pub fn simnet_matches_the_recording() -> bool {
+    let mut d = new_digest();
+    generator(inout d);
+    let seeds: [u64; 3] = [1, 42, 999];
+    for seed in seeds {
+        if !pings(inout d, seed) {
+            return false;
+        }
+    }
+    d.hash == PIN_SIMNET_HASH && d.cases == PIN_SIMNET_CASES
+}
+
+// A role that waits for a frame nobody sends: the run ends in a deadlock that
+// names it.
+affine struct Waiting {
+    channel: u64,
+}
+
+impl SimRoles for Waiting {
+    fn count(in self) -> u64 {
+        1
+    }
+
+    fn step(inout self, i: u64, inout net: SimNetCore) -> u64 {
+        match receive(inout net, self.channel, BOB, i) {
+            Option::Some(_) => RoleStep::Done,
+            Option::None => RoleStep::Blocked,
+        }
+    }
+}
+
+pub fn a_blocked_role_is_a_deadlock() -> bool {
+    let mut net = network(1);
+    let mut roles = Waiting { channel: CHANNEL_BASE };
+    let r = run_roles(1, inout net, inout roles, MAX_STEPS);
+    r.error.fault == RunFault::Deadlock
+        && r.blocked.len() == 1
+        && r.blocked.try_get(0).unwrap_or(1) == 0
+}

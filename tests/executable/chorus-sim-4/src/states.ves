@@ -1,0 +1,177 @@
+// Random steps of a Raft server's persistent state, and what a power failure
+// may leave of one.
+use @vesper/chorus::simnet::{sm_chance, sm_next, sm_range};
+use @vesper/chorus-durable::{Entry, PersistentState, clone_state, full_log};
+
+// The step `mutate` draws, from 0 to `LAST_DRAW`: each named draw is one kind
+// of step, and every other one appends.
+const LAST_DRAW: u64 = 9;
+const DRAW_NEW_TERM: u64 = 0;
+const DRAW_VOTE: u64 = 1;
+const DRAW_REPLACE_SUFFIX: u64 = 2;
+const DRAW_REPLACE_SUFFIX_AGAIN: u64 = 3;
+const DRAW_COMPACT: u64 = 4;
+const DRAW_INSTALL: u64 = 5;
+const HALF_PER_MILLE: u64 = 500;
+// The word of no vote.
+const NO_VOTE: u64 = 18446744073709551615;
+
+fn copy_range(in log: Slice[Entry], from: u64, to: u64) -> ChunkSeq[Entry] {
+    let mut copied = ChunkSeq::new[Entry]();
+    for i in from..to {
+        copied.push(entry_at(in log, i));
+    }
+    copied
+}
+
+pub fn entry_at(in log: Slice[Entry], i: u64) -> Entry {
+    log.try_get(i).unwrap_or(Entry { term: 0, cmd: 0 })
+}
+
+fn push_entries(inout log: ChunkSeq[Entry], term: u64, count: u64, inout rng: u64) {
+    for _ in 0..count {
+        let cmd = sm_next(inout rng);
+        log.push(Entry { term, cmd });
+    }
+}
+
+fn random_vote(inout rng: u64) -> Option[u32] {
+    Option::Some(wrapping_u32(sm_range(inout rng, 0, 4)))
+}
+
+fn has_vote(voted_for: Option[u32]) -> bool {
+    match voted_for {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn newest_term(in log: Slice[Entry], at_least: u64) -> u64 {
+    let mut term = at_least;
+    for e in log {
+        if e.term > term {
+            term = e.term;
+        }
+    }
+    term
+}
+
+// One random step of a server's persistent state: a new term, a vote, a
+// conflicting suffix replaced, a compaction, an installed snapshot or appends.
+pub fn mutate(inout rng: u64, in s: PersistentState) -> PersistentState {
+    let mut t = clone_state(in s);
+    let mut full = full_log(in t);
+    let choice = sm_range(inout rng, 0, LAST_DRAW);
+    if choice == DRAW_NEW_TERM {
+        t.term = t.term +% 1;
+        t.voted_for = if sm_chance(inout rng, HALF_PER_MILLE) {
+            random_vote(inout rng)
+        } else {
+            Option::None
+        };
+    } else if choice == DRAW_VOTE && !has_vote(t.voted_for) {
+        t.voted_for = random_vote(inout rng);
+    } else if (choice == DRAW_REPLACE_SUFFIX || choice == DRAW_REPLACE_SUFFIX_AGAIN)
+        && full.len() > t.snapshot_index
+    {
+        // A follower's conflicting suffix, replaced by a new leader's.
+        let keep = sm_range(inout rng, t.snapshot_index, full.len());
+        full.truncate(keep);
+        t.term = t.term +% sm_range(inout rng, 0, 1);
+        let added = sm_range(inout rng, 0, 4);
+        push_entries(inout full, t.term, added, inout rng);
+        t.log = copy_range(in full.as_slice(), t.snapshot_index, full.len());
+    } else if choice == DRAW_COMPACT && full.len() > t.snapshot_index +% 2 {
+        // Compaction of a committed prefix.
+        let at = sm_range(inout rng, t.snapshot_index +% 1, full.len());
+        t.snapshot_index = at;
+        t.snapshot_term = entry_at(in full.as_slice(), at -% 1).term;
+        t.snapshot_image = copy_range(in full.as_slice(), 0, at);
+        t.log = copy_range(in full.as_slice(), at, full.len());
+    } else if choice == DRAW_INSTALL {
+        // InstallSnapshot from a leader past our snapshot. Log Matching
+        // holds: either the image agrees with our log up to its point (we keep
+        // the rest), or it ends in a newer leader's term (we keep nothing).
+        let snap = t.snapshot_index;
+        if full.len() > snap +% 1 && sm_chance(inout rng, HALF_PER_MILLE) {
+            let at = sm_range(inout rng, snap +% 1, full.len());
+            t.snapshot_index = at;
+            t.snapshot_term = entry_at(in full.as_slice(), at -% 1).term;
+            t.snapshot_image = copy_range(in full.as_slice(), 0, at);
+            t.log = copy_range(in full.as_slice(), at, full.len());
+        } else {
+            let term = newest_term(in full.as_slice(), t.term) +% 1;
+            t.term = term;
+            t.voted_for = Option::None;
+            let mut image = copy_range(in t.snapshot_image.as_slice(), 0, t.snapshot_image.len());
+            let added = sm_range(inout rng, 1, 6);
+            push_entries(inout image, term, added, inout rng);
+            t.snapshot_index = image.len();
+            t.snapshot_term = term;
+            t.snapshot_image = image;
+            t.log = ChunkSeq::new[Entry]();
+        }
+    } else {
+        let term = if t.term > 1 { t.term } else { 1 };
+        let added = sm_range(inout rng, 1, 5);
+        push_entries(inout t.log, term, added, inout rng);
+    }
+    t
+}
+
+pub fn same_entry(in a: Slice[Entry], in b: Slice[Entry], i: u64) -> bool {
+    let x = entry_at(in a, i);
+    let y = entry_at(in b, i);
+    x.term == y.term && x.cmd == y.cmd
+}
+
+fn same_prefix(in a: Slice[Entry], in b: Slice[Entry], count: u64) -> bool {
+    for i in 0..count {
+        if !same_entry(in a, in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The log `got` is `old`, or a prefix of `new` that keeps every entry the two
+// share.
+pub fn log_between(
+    in old: PersistentState,
+    in new: PersistentState,
+    in got: PersistentState,
+) -> bool {
+    let o = full_log(in old);
+    let n = full_log(in new);
+    let g = full_log(in got);
+    if g.len() == o.len() && same_prefix(in g.as_slice(), in o.as_slice(), o.len()) {
+        return true;
+    }
+    let mut shared: u64 = 0;
+    while shared < o.len()
+        && shared < n.len()
+        && same_entry(in o.as_slice(), in n.as_slice(), shared)
+    {
+        shared = shared +% 1;
+    }
+    g.len() <= n.len()
+        && g.len() >= shared
+        && same_prefix(in g.as_slice(), in n.as_slice(), g.len())
+}
+
+pub fn vote_word(voted_for: Option[u32]) -> u64 {
+    match voted_for {
+        Option::Some(v) => widen_u64(v),
+        Option::None => NO_VOTE,
+    }
+}
+
+// The recovered state lies between the last synced state and the target: meta
+// and snapshot replacements are synced as they are written.
+pub fn between(in old: PersistentState, in new: PersistentState, in got: PersistentState) -> bool {
+    log_between(in old, in new, in got)
+        && got.term == new.term
+        && vote_word(got.voted_for) == vote_word(new.voted_for)
+        && got.snapshot_index == new.snapshot_index
+        && got.snapshot_term == new.snapshot_term
+}

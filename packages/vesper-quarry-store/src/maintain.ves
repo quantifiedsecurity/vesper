@@ -1,0 +1,629 @@
+// Maintenance of an open store: `Store::vacuum` and `Store::check` of
+// crates/vesper-quarry/src/store/mod.rs.
+//
+// Both read one page at a time through the page cache. The order of the reads
+// decides which frames stay resident, so the walks here follow the Rust ones.
+use @vesper/quarry::gc_collectable;
+use @vesper/quarry-catalog::{
+    FSM_PAGE,
+    META_PAGE,
+    meta_column_count,
+    meta_column_name,
+    meta_column_type,
+    meta_find_index,
+    meta_find_table,
+    meta_index_column,
+    meta_index_name,
+    meta_index_order,
+    meta_index_root,
+    meta_index_table,
+    meta_set_index_root,
+    meta_set_table_root,
+    meta_table_name,
+    meta_table_order,
+    meta_table_root,
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt};
+use @vesper/quarry-store-log::log_flush;
+use @vesper/quarry-tree::{Fault, Key, TreeCfg, TreeError, TreeShape};
+use @vesper/quarry-tree::entries::{Entries, entries_len, entries_new, is_tomb, key_at, push_entry};
+use @vesper/quarry-tree::leaf::{compact, garbage};
+use @vesper/quarry-tree::page_format::{KIND_INTERNAL, KIND_LEAF};
+use @vesper/quarry-tree::pages::{count, internal_child, kind, layout_of, leaf_decode, level};
+use @vesper/quarry-tree::secondary::{apply, fill_new, index_of_fill, row_prefixes};
+use @vesper/quarry-tree::steps::{pages_limit_exceeded, tree_depth_exceeded};
+use @vesper/quarry-tree::tree::{Visitor, remove, tree_check};
+use @vesper/quarry-txn::{TAG_U64, Txns};
+use self::commit::{GroupBody, names_equal, run_group, table_indexes, table_tags};
+use self::core::{PAGE_SIZE, core_copy, number_error, push_number};
+use self::ops::tree_error_to_store;
+use self::pager::{SnapshotPager, snapshot_find, snapshot_insert, snapshot_pager_new};
+use self::staging::Staging;
+use self::store::{Store, check_usable, poison_on, refresh_visible, set_contains, set_insert};
+
+const NO_LEVEL: u64 = 18446744073709551615;
+const NO_TXN: u64 = 0;
+const NO_TS: u64 = 0;
+// The first batch of victims of vacuum is `max_group_pages` over this many
+// versions, halved while a group exceeds its page budget.
+const FIRST_BATCH_DIVISOR: u64 = 4;
+const SMALLEST_BATCH: u64 = 1;
+const HALF: u64 = 2;
+// Pages of a compaction group's budget kept for pages other than the
+// compacted leaves.
+const COMPACT_SPARE_PAGES: u64 = 4;
+const CHILD_LEVEL: Str = "B+Tree: child level";
+const BAD_KIND: Str = "B+Tree: unexpected page kind";
+const TOO_DEEP: Str = "B+Tree: too deep";
+// `tree_check`'s answer for a page reached twice or a tree deeper than any
+// valid one.
+const CYCLE_OR_DEEP: Str = "B+Tree: cycle or too deep";
+const VICTIM_VANISHED: Str = "vacuum victim vanished";
+
+// What one `store_vacuum` did.
+pub copy struct VacuumReport {
+    pub versions_removed: u64,
+    pub leaves_compacted: u64,
+    pub groups: u64,
+}
+
+// The shape of the tree of one table or index.
+pub affine struct TreeReport {
+    pub name: ChunkSeq[u8],
+    pub shape: TreeShape,
+}
+
+fn children_of(in b: Slice[u8]) -> ChunkSeq[u64] {
+    let mut children = ChunkSeq::new[u64]();
+    for i in 0..(count(in b) +% 1) {
+        children.push(internal_child(in b, i));
+    }
+    children
+}
+
+// Every version of the tree at `id`, in key order (`btree::visit`).
+fn read_entries(
+    inout s: Store,
+    id: u64,
+    expect: u64,
+    depth: u64,
+    inout found: Entries,
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    if tree_depth_exceeded(depth) {
+        return Result::Err(corrupt(in TOO_DEEP));
+    }
+    let bytes = core_copy(inout s.core, id)?;
+    if expect != NO_LEVEL && expect != level(in bytes.as_slice()) {
+        return Result::Err(corrupt(in CHILD_LEVEL));
+    }
+    let what = kind(in bytes.as_slice());
+    if what == KIND_INTERNAL {
+        let child_level = level(in bytes.as_slice()) -% 1;
+        let children = children_of(in bytes.as_slice());
+        for i in 0..children.len() {
+            let child = children.try_get(i).unwrap_or(0);
+            read_entries(inout s, child, child_level, depth +% 1, inout found)?;
+        }
+        return Result::Ok(true);
+    }
+    if what != KIND_LEAF {
+        return Result::Err(corrupt(in BAD_KIND));
+    }
+    let decoded = match leaf_decode(in bytes.as_slice()) {
+        Result::Ok(d) => d,
+        Result::Err(e) => return Result::Err(tree_error_to_store(e)),
+    };
+    for i in 0..entries_len(in decoded.entries) {
+        push_entry(inout found, in decoded.entries, i);
+    }
+    Result::Ok(true)
+}
+
+fn tree_entries(inout s: Store, root: u64, ncols: u64) -> Result[Entries, StoreError]
+    eff [Ffi[QuarryOs]] {
+    let mut found = entries_new(ncols);
+    read_entries(inout s, root, NO_LEVEL, 0, inout found)?;
+    Result::Ok(found)
+}
+
+// Appends every page of the tree at `root` to `ids` (`btree::pages`).
+fn tree_page_ids(inout s: Store, root: u64, inout ids: ChunkSeq[u64]) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
+    let mut stack = ChunkSeq::new[u64]();
+    let mut depths = ChunkSeq::new[u64]();
+    stack.push(root);
+    depths.push(0);
+    loop {
+        let id = match stack.pop() {
+            Option::Some(id) => id,
+            Option::None => break,
+        };
+        let depth = depths.pop().unwrap_or(0);
+        if tree_depth_exceeded(depth) || pages_limit_exceeded(ids.len()) {
+            return Result::Err(corrupt(in TOO_DEEP));
+        }
+        ids.push(id);
+        let bytes = core_copy(inout s.core, id)?;
+        if kind(in bytes.as_slice()) == KIND_INTERNAL {
+            let children = children_of(in bytes.as_slice());
+            for i in 0..children.len() {
+                stack.push(children.try_get(i).unwrap_or(0));
+                depths.push(depth +% 1);
+            }
+        }
+    }
+    Result::Ok(true)
+}
+
+// Copies the pages of the tree at `id` into `snap`, parents first: the order
+// `tree_check` reads them in.
+fn load_tree(
+    inout s: Store,
+    inout snap: SnapshotPager,
+    id: u64,
+    depth: u64,
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    // A page reached twice stops the walk here: following it again could take
+    // exponential time before `tree_check` saw the repeat.
+    if tree_depth_exceeded(depth) || snapshot_find(in snap, id) != Option::None {
+        return Result::Err(corrupt(in CYCLE_OR_DEEP));
+    }
+    let bytes = core_copy(inout s.core, id)?;
+    let _ = snapshot_insert(inout snap, id, in bytes.as_slice());
+    if kind(in bytes.as_slice()) == KIND_INTERNAL {
+        let children = children_of(in bytes.as_slice());
+        for i in 0..children.len() {
+            let child = children.try_get(i).unwrap_or(0);
+            load_tree(inout s, inout snap, child, depth +% 1)?;
+        }
+    }
+    Result::Ok(true)
+}
+
+// Validates the tree at `root` and takes its pages into `owned`.
+fn check_tree(
+    inout s: Store,
+    root: u64,
+    in tags: Slice[u8],
+    inout owned: ChunkSeq[u64],
+) -> Result[TreeShape, StoreError] eff [Ffi[QuarryOs]] {
+    let mut snap = snapshot_pager_new();
+    load_tree(inout s, inout snap, root, 0)?;
+    let shape = match tree_check(in snap, root, in tags) {
+        Result::Ok(shape) => shape,
+        Result::Err(e) => return Result::Err(tree_error_to_store(e)),
+    };
+    let mut ids = ChunkSeq::new[u64]();
+    tree_page_ids(inout s, root, inout ids)?;
+    for i in 0..ids.len() {
+        let p = ids.try_get(i).unwrap_or(0);
+        if !set_insert(inout owned, p) || set_contains(in s.free, p) {
+            return Result::Err(number_error(
+                StoreErrorKind::Corrupt,
+                in "page ",
+                p,
+                in " is owned twice",
+            ));
+        }
+    }
+    Result::Ok(shape)
+}
+
+fn name_before(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+fn same_keys(in a: Entries, in b: Entries) -> bool {
+    if entries_len(in a) != entries_len(in b) {
+        return false;
+    }
+    for i in 0..entries_len(in a) {
+        let x = key_at(in a, i);
+        let y = key_at(in b, i);
+        if x.rowid != y.rowid || x.inv_ts != y.inv_ts {
+            return false;
+        }
+    }
+    true
+}
+
+// The check of the index at position `index`: its tree, and that it holds
+// exactly the prefixes of the stored versions of its table.
+fn check_index(
+    inout s: Store,
+    index: u64,
+    inout owned: ChunkSeq[u64],
+) -> Result[TreeShape, StoreError] eff [Ffi[QuarryOs]] {
+    let owner = meta_index_table(in s.meta, index);
+    let t = meta_find_table(in s.meta, in owner.as_slice());
+    let tags = table_tags(in s.meta, t);
+    let column = meta_index_column(in s.meta, index);
+    let mut ty = ChunkSeq::new[u8]();
+    ty.push(tags.try_get(column).unwrap_or(0));
+    let index_root = meta_index_root(in s.meta, index);
+    let table_root = meta_table_root(in s.meta, t);
+    let shape = check_tree(inout s, index_root, in ty.as_slice(), inout owned)?;
+    let versions = tree_entries(inout s, table_root, tags.len())?;
+    let mut fill = fill_new(in tags.as_slice(), column);
+    for i in 0..entries_len(in versions) {
+        match fill.entry(in versions, i) {
+            Result::Ok(_) => {},
+            Result::Err(e) => return Result::Err(tree_error_to_store(e)),
+        }
+    }
+    let want = index_of_fill(in fill);
+    let have = tree_entries(inout s, index_root, 1)?;
+    if !same_keys(in want, in have) {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "index ".as_bytes());
+        let name = meta_index_name(in s.meta, index);
+        message.extend(in name.as_slice());
+        message.extend(in " differs from its table".as_bytes());
+        return Result::Err(StoreError { kind: StoreErrorKind::Corrupt, sql: 0, message });
+    }
+    Result::Ok(shape)
+}
+
+// Validates every tree and the ownership of every page. Returns the shape of
+// each table and index tree, in name order.
+pub fn store_check_all(inout s: Store) -> Result[ChunkSeq[TreeReport], StoreError]
+    eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    let mut owned = ChunkSeq::new[u64]();
+    let _ = set_insert(inout owned, META_PAGE);
+    let _ = set_insert(inout owned, FSM_PAGE);
+    let tables = meta_table_order(in s.meta);
+    let mut table_shapes = ChunkSeq::new[TreeReport]();
+    for k in 0..tables.len() {
+        let t = tables.try_get(k).unwrap_or(0);
+        let tags = table_tags(in s.meta, t);
+        let root = meta_table_root(in s.meta, t);
+        let shape = check_tree(inout s, root, in tags.as_slice(), inout owned)?;
+        table_shapes.push(TreeReport { name: meta_table_name(in s.meta, t), shape });
+    }
+    let indexes = meta_index_order(in s.meta);
+    let mut index_shapes = ChunkSeq::new[TreeReport]();
+    for k in 0..indexes.len() {
+        let i = indexes.try_get(k).unwrap_or(0);
+        let shape = check_index(inout s, i, inout owned)?;
+        index_shapes.push(TreeReport { name: meta_index_name(in s.meta, i), shape });
+    }
+    let total = owned.len() +% s.free.len();
+    if total != s.meta.page_count {
+        let mut message = ChunkSeq::new[u8]();
+        push_number(inout message, total);
+        message.extend(in " pages are owned or free out of ".as_bytes());
+        push_number(inout message, s.meta.page_count);
+        return Result::Err(StoreError { kind: StoreErrorKind::Corrupt, sql: 0, message });
+    }
+    Result::Ok(merged(in table_shapes, in index_shapes))
+}
+
+fn copy_report(in report: TreeReport) -> TreeReport {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in report.name.as_slice());
+    TreeReport { name, shape: report.shape }
+}
+
+// Two lists in name order as one.
+fn merged(in a: ChunkSeq[TreeReport], in b: ChunkSeq[TreeReport]) -> ChunkSeq[TreeReport] {
+    let mut all = ChunkSeq::new[TreeReport]();
+    let mut next: u64 = 0;
+    for i in 0..a.len() {
+        match a.try_get(i) {
+            Option::Some(table) => {
+                while next < b.len() {
+                    match b.try_get(next) {
+                        Option::Some(index) => {
+                            if !name_before(in index.name.as_slice(), in table.name.as_slice()) {
+                                break;
+                            }
+                            all.push(copy_report(in index));
+                        },
+                        Option::None => {},
+                    }
+                    next = next +% 1;
+                }
+                all.push(copy_report(in table));
+            },
+            Option::None => {},
+        }
+    }
+    while next < b.len() {
+        match b.try_get(next) {
+            Option::Some(index) => all.push(copy_report(in index)),
+            Option::None => {},
+        }
+        next = next +% 1;
+    }
+    all
+}
+
+// Removes a batch of versions no snapshot sees from one table and brings its
+// indexes along.
+affine struct VacuumBody {
+    table: ChunkSeq[u8],
+    // The keys of the batch, oldest first within each row, rows ascending.
+    rowids: ChunkSeq[u64],
+    stamps: ChunkSeq[u64],
+}
+
+impl GroupBody for VacuumBody {
+    fn run(
+        inout self,
+        inout st: Staging,
+        in txns: Txns,
+        cfg: TreeCfg,
+    ) -> Result[Result[u64, StoreError], TreeError] {
+        let t = meta_find_table(in st.meta, in self.table.as_slice());
+        let tags = table_tags(in st.meta, t);
+        let indexes = table_indexes(in st.meta, t);
+        let mut root = meta_table_root(in st.meta, t);
+        let mut rows = ChunkSeq::new[u64]();
+        for i in 0..self.rowids.len() {
+            let _ = set_insert(inout rows, self.rowids.try_get(i).unwrap_or(0));
+        }
+        let mut before = ChunkSeq::new[Entries]();
+        for n in 0..rows.len() {
+            let rowid = rows.try_get(n).unwrap_or(0);
+            for k in 0..indexes.len() {
+                let index = indexes.try_get(k).unwrap_or(0);
+                let column = meta_index_column(in st.meta, index);
+                let prefixes = row_prefixes(in st, in tags.as_slice(), root, rowid, column)?;
+                before.push(sink prefixes);
+            }
+        }
+        for i in 0..self.rowids.len() {
+            let key = Key {
+                rowid: self.rowids.try_get(i).unwrap_or(0),
+                inv_ts: self.stamps.try_get(i).unwrap_or(0),
+            };
+            let r = remove(inout st, cfg, in tags.as_slice(), root, key)?;
+            if !r.existed {
+                return Result::Err(TreeError { fault: Fault::TreeCorrupt, what: VICTIM_VANISHED });
+            }
+            root = r.root;
+        }
+        let mut at: u64 = 0;
+        for n in 0..rows.len() {
+            let rowid = rows.try_get(n).unwrap_or(0);
+            for k in 0..indexes.len() {
+                let index = indexes.try_get(k).unwrap_or(0);
+                let column = meta_index_column(in st.meta, index);
+                let after = row_prefixes(in st, in tags.as_slice(), root, rowid, column)?;
+                let mut ty = ChunkSeq::new[u8]();
+                ty.push(tags.try_get(column).unwrap_or(0));
+                let index_root = meta_index_root(in st.meta, index);
+                let next = match before.try_get(at) {
+                    Option::Some(b) =>
+                        apply(inout st, cfg, in ty.as_slice(), index_root, rowid, in b, in after)?,
+                    Option::None => index_root,
+                };
+                meta_set_index_root(inout st.meta.{index_nums}, index, next);
+                at = at +% 1;
+            }
+        }
+        meta_set_table_root(inout st.meta.{table_nums}, t, root);
+        Result::Ok(Result::Ok(0))
+    }
+}
+
+// Rewrites the heaps of leaves with holes.
+affine struct CompactBody {
+    pages: ChunkSeq[u64],
+}
+
+impl GroupBody for CompactBody {
+    fn run(
+        inout self,
+        inout st: Staging,
+        in txns: Txns,
+        cfg: TreeCfg,
+    ) -> Result[Result[u64, StoreError], TreeError] {
+        for i in 0..self.pages.len() {
+            // Zeroed for each page: compaction copies all of the heap's area
+            // back, and the bytes below the live values must be zero.
+            let mut scratch = ChunkSeq::new[u8]();
+            scratch.resize(PAGE_SIZE, 0);
+            let b = st.page_mut(self.pages.try_get(i).unwrap_or(0))?;
+            let lay = layout_of(in b)?;
+            compact(
+                inout b,
+                lay.dir,
+                lay.end,
+                in lay.var_cols.as_slice(),
+                inout scratch.as_slice_mut(),
+            );
+        }
+        Result::Ok(Result::Ok(0))
+    }
+}
+
+fn is_limit(kind: StoreErrorKind) -> bool {
+    match kind {
+        StoreErrorKind::Limit => true,
+        _ => false,
+    }
+}
+
+// The versions of `entries` (one table, in key order) no snapshot sees, as
+// keys: within a row the oldest first, so that every committed prefix of the
+// groups keeps the row's logical contents.
+fn victims(
+    in entries: Entries,
+    in snapshots: ChunkSeq[u64],
+    inout rowids: ChunkSeq[u64],
+    inout stamps: ChunkSeq[u64],
+) {
+    let n = entries_len(in entries);
+    let mut from: u64 = 0;
+    while from < n {
+        let rowid = key_at(in entries, from).rowid;
+        let mut ts = ChunkSeq::new[u64]();
+        let mut tomb = ChunkSeq::new[u64]();
+        let mut to = from;
+        while to < n && key_at(in entries, to).rowid == rowid {
+            ts.push(~key_at(in entries, to).inv_ts);
+            tomb.push(if is_tomb(in entries, to) { 1 } else { 0 });
+            to = to +% 1;
+        }
+        let dead = gc_collectable(in ts.as_slice(), in tomb.as_slice(), in snapshots.as_slice());
+        let mut d = dead.len();
+        while d > 0 {
+            d = d -% 1;
+            let at = dead.try_get(d).unwrap_or(0);
+            rowids.push(rowid);
+            stamps.push(~(ts.try_get(at).unwrap_or(0)));
+        }
+        from = to;
+    }
+}
+
+fn slice_of(in all: ChunkSeq[u64], from: u64, to: u64) -> ChunkSeq[u64] {
+    let mut part = ChunkSeq::new[u64]();
+    part.extend(in all[from..to]);
+    part
+}
+
+fn copy_bytes(in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in bytes.as_slice());
+    copy
+}
+
+// Removes the dead versions of the table named `name`.
+fn vacuum_versions(
+    inout s: Store,
+    in name: ChunkSeq[u8],
+    in snapshots: ChunkSeq[u64],
+    inout report: VacuumReport,
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let t = meta_find_table(in s.meta, in name.as_slice());
+    let root = meta_table_root(in s.meta, t);
+    let ncols = meta_column_count(in s.meta, t);
+    let entries = tree_entries(inout s, root, ncols)?;
+    let mut rowids = ChunkSeq::new[u64]();
+    let mut stamps = ChunkSeq::new[u64]();
+    victims(in entries, in snapshots, inout rowids, inout stamps);
+    let mut per_group = s.limits.max_group_pages / FIRST_BATCH_DIVISOR;
+    if per_group < SMALLEST_BATCH {
+        per_group = SMALLEST_BATCH;
+    }
+    let mut done: u64 = 0;
+    while done < rowids.len() {
+        let mut end = done +% per_group;
+        if end > rowids.len() {
+            end = rowids.len();
+        }
+        let mut body = VacuumBody {
+            table: copy_bytes(in name),
+            rowids: slice_of(in rowids, done, end),
+            stamps: slice_of(in stamps, done, end),
+        };
+        match run_group(inout s, inout body, NO_TXN, NO_TS) {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                if is_limit(e.kind) && per_group > SMALLEST_BATCH {
+                    per_group = per_group / HALF;
+                    continue;
+                }
+                return Result::Err(e);
+            },
+        }
+        report.versions_removed = report.versions_removed +% (end -% done);
+        report.groups = report.groups +% 1;
+        done = end;
+    }
+    Result::Ok(true)
+}
+
+// Compacts the leaves with holes of the table named `name` and its indexes.
+fn compact_leaves(
+    inout s: Store,
+    in name: ChunkSeq[u8],
+    inout report: VacuumReport,
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let t = meta_find_table(in s.meta, in name.as_slice());
+    let mut ids = ChunkSeq::new[u64]();
+    let table_root = meta_table_root(in s.meta, t);
+    tree_page_ids(inout s, table_root, inout ids)?;
+    let indexes = table_indexes(in s.meta, t);
+    for k in 0..indexes.len() {
+        let index_root = meta_index_root(in s.meta, indexes.try_get(k).unwrap_or(0));
+        tree_page_ids(inout s, index_root, inout ids)?;
+    }
+    let mut holed = ChunkSeq::new[u64]();
+    for i in 0..ids.len() {
+        let p = ids.try_get(i).unwrap_or(0);
+        let b = core_copy(inout s.core, p)?;
+        if kind(in b.as_slice()) == KIND_LEAF {
+            let lay = match layout_of(in b.as_slice()) {
+                Result::Ok(lay) => lay,
+                Result::Err(e) => return Result::Err(tree_error_to_store(e)),
+            };
+            if garbage(in b.as_slice(), lay.dir, in lay.var_cols.as_slice()) > 0 {
+                holed.push(p);
+            }
+        }
+    }
+    let per_group = s.limits.max_group_pages -% COMPACT_SPARE_PAGES;
+    let mut done: u64 = 0;
+    while done < holed.len() {
+        let mut end = done +% per_group;
+        if end > holed.len() {
+            end = holed.len();
+        }
+        let mut body = CompactBody { pages: slice_of(in holed, done, end) };
+        run_group(inout s, inout body, NO_TXN, NO_TS)?;
+        report.leaves_compacted = report.leaves_compacted +% (end -% done);
+        report.groups = report.groups +% 1;
+        done = end;
+    }
+    Result::Ok(true)
+}
+
+fn vacuum_tables(inout s: Store, inout report: VacuumReport) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
+    let mut snapshots = ChunkSeq::new[u64]();
+    s.txns.snapshots(inout snapshots);
+    let order = meta_table_order(in s.meta);
+    let mut names = ChunkSeq::new[ChunkSeq[u8]]();
+    for k in 0..order.len() {
+        names.push(meta_table_name(in s.meta, order.try_get(k).unwrap_or(0)));
+    }
+    for k in 0..names.len() {
+        match names.try_get(k) {
+            Option::Some(name) => {
+                vacuum_versions(inout s, in name, in snapshots, inout report)?;
+                compact_leaves(inout s, in name, inout report)?;
+            },
+            Option::None => {},
+        }
+    }
+    match log_flush(inout s.core.log, inout s.core.dev) {
+        Result::Ok(_) => {},
+        Result::Err(e) => return Result::Err(e),
+    }
+    refresh_visible(inout s);
+    s.versions_collected = s.versions_collected +% report.versions_removed;
+    Result::Ok(true)
+}
+
+// Removes every version no snapshot can see (including old tombstones), frees
+// emptied leaves and compacts leaf heaps, in system groups of at most
+// `max_group_pages` pages.
+pub fn store_vacuum(inout s: Store) -> Result[VacuumReport, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    let mut report = VacuumReport { versions_removed: 0, leaves_compacted: 0, groups: 0 };
+    let r = vacuum_tables(inout s, inout report);
+    poison_on(inout s, sink r)?;
+    Result::Ok(report)
+}

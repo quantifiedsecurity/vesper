@@ -1,0 +1,399 @@
+// Queue submission: timeline semaphores, command recording and waiting.
+//
+// Callers hold linear objects across these calls, so every operation that can
+// fail returns a `VkError` status (`Kind::Ok` on success) instead of raising.
+
+use @vesper/ignis-vulkan::translate::STAGE_ALL_COMMANDS;
+use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, release};
+use self::device::{Device, family_for};
+use self::error::{Call, Kind, VkError, check, internal_status, status_ok, vk_kind};
+use self::layout::{
+    BufferCopy,
+    BufferImageCopy,
+    COMMAND_BUFFER_ONE_TIME,
+    CommandBufferBeginInfo,
+    CommandBufferSubmitInfo,
+    DependencyInfo,
+    Header,
+    ImageMemoryBarrier2,
+    MemoryBarrier2,
+    QUEUE_FAMILY_IGNORED,
+    SEMAPHORE_TYPE_TIMELINE,
+    SemaphoreCreateInfo,
+    SemaphoreSubmitInfo,
+    SemaphoreTypeCreateInfo,
+    SemaphoreWaitInfo,
+    St,
+    SubmitInfo2,
+    WORD_BYTES,
+};
+
+// `VK_TIMEOUT`, a success code that means the wait did not finish.
+const VK_TIMEOUT: i32 = 2;
+
+// A queue of one planner kind.
+pub copy struct Queue {
+    pub raw: u64,
+    pub family: u32,
+}
+
+// A timeline semaphore. It is a copy handle: its owner destroys it once
+// every submission that names it has finished.
+pub copy struct Timeline {
+    pub semaphore: u64,
+}
+
+// A value on a timeline that a submission waits for or signals.
+pub copy struct Point {
+    pub semaphore: u64,
+    pub value: u64,
+}
+
+// A global memory dependency between two scopes of the same queue.
+pub copy struct Barrier {
+    pub src_stage: u64,
+    pub src_access: u64,
+    pub dst_stage: u64,
+    pub dst_access: u64,
+}
+
+pub copy struct Fill {
+    pub buffer: u64,
+    pub offset: u64,
+    pub bytes: u64,
+    pub word: u32,
+}
+
+pub copy struct BufferToBuffer {
+    pub src: u64,
+    pub src_offset: u64,
+    pub dst: u64,
+    pub dst_offset: u64,
+    pub bytes: u64,
+}
+
+// One mip level of one layer between a buffer and an image that is in
+// `layout`.
+pub copy struct ImageTransfer {
+    pub buffer: u64,
+    pub buffer_offset: u64,
+    pub image: u64,
+    pub layout: u32,
+    pub aspect: u32,
+    pub mip: u32,
+    pub layer: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+// A layout change of one mip level of one layer.
+pub copy struct Transition {
+    pub image: u64,
+    pub aspect: u32,
+    pub mip: u32,
+    pub layer: u32,
+    pub old_layout: u32,
+    pub new_layout: u32,
+    pub barrier: Barrier,
+}
+
+pub copy enum Op {
+    Fill(Fill),
+    Copy(BufferToBuffer),
+    ToImage(ImageTransfer),
+    FromImage(ImageTransfer),
+    Barrier(Barrier),
+    Transition(Transition),
+}
+
+// The first queue of the family that serves planner queue kind `kind`.
+pub fn queue_of(in d: Device, kind: u32) -> Queue
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let fam = family_for(in d, kind);
+    let family = fam.index;
+    let mut s = block_new(WORD_BYTES);
+    IgnisVk::vkGetDeviceQueue(d.device, family, 0, s.base);
+    pull(inout s);
+    let raw = get64(in s, 0);
+    release(in s);
+    Queue { raw, family }
+}
+
+// A timeline semaphore that starts at 0.
+pub fn timeline_create(in d: Device) -> Timeline
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(SemaphoreCreateInfo::Bytes + SemaphoreTypeCreateInfo::Bytes + WORD_BYTES);
+    let kind_at = SemaphoreCreateInfo::Bytes;
+    let handle_at = kind_at + SemaphoreTypeCreateInfo::Bytes;
+    put32(inout s, 0, St::SemaphoreCreateInfo);
+    put64(inout s, Header::PNext, addr(in s, kind_at));
+    put32(inout s, kind_at, St::SemaphoreTypeCreateInfo);
+    put32(inout s, kind_at + SemaphoreTypeCreateInfo::SemaphoreType, SEMAPHORE_TYPE_TIMELINE);
+    flush(in s);
+    let rc = IgnisVk::vkCreateSemaphore(d.device, addr(in s, 0), 0, addr(in s, handle_at));
+    pull(inout s);
+    let semaphore = get64(in s, handle_at);
+    release(in s);
+    check(rc, Call::CreateSemaphore);
+    Timeline { semaphore }
+}
+
+pub fn timeline_destroy(in d: Device, t: Timeline) eff [Ffi[IgnisVk]] {
+    IgnisVk::vkDestroySemaphore(d.device, t.semaphore, 0);
+}
+
+// What `timeline_completed` found.
+pub copy struct Completion {
+    pub status: VkError,
+    pub value: u64,
+}
+
+fn completion_failed(status: VkError) -> Completion {
+    Completion { status, value: 0 }
+}
+
+// The last value the timeline reached, without blocking. A lost device is
+// `Kind::DeviceLost`.
+pub fn timeline_completed(in d: Device, t: Timeline) -> Completion eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                let mut s = block_new(WORD_BYTES);
+                let rc = IgnisVk::vkGetSemaphoreCounterValue(d.device, t.semaphore, s.base);
+                pull(inout s);
+                let value = get64(in s, 0);
+                release(in s);
+                check(rc, Call::GetSemaphoreCounterValue);
+                Completion { status: status_ok(), value }
+            } with {
+                return found => found,
+                raise(e, k) => completion_failed(e),
+            }
+        } with {
+            return found => found,
+            raise(_, _) => completion_failed(internal_status()),
+        }
+    } with {
+        return found => found,
+        raise(_, _) => completion_failed(internal_status()),
+    }
+}
+
+fn wait_point(in d: Device, point: Point, timeout_ns: u64) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let semaphore_at = SemaphoreWaitInfo::Bytes;
+    let value_at = semaphore_at + WORD_BYTES;
+    let mut s = block_new(value_at + WORD_BYTES);
+    put32(inout s, 0, St::SemaphoreWaitInfo);
+    put32(inout s, SemaphoreWaitInfo::SemaphoreCount, 1);
+    put64(inout s, SemaphoreWaitInfo::Semaphores, addr(in s, semaphore_at));
+    put64(inout s, SemaphoreWaitInfo::Values, addr(in s, value_at));
+    put64(inout s, semaphore_at, point.semaphore);
+    put64(inout s, value_at, point.value);
+    flush(in s);
+    let rc = IgnisVk::vkWaitSemaphores(d.device, s.base, timeout_ns);
+    release(in s);
+    check(rc, Call::WaitSemaphores);
+    if rc == VK_TIMEOUT {
+        VkError { kind: Kind::Timeout, detail: Call::WaitSemaphores, code: widen_i64(rc) }
+    } else {
+        status_ok()
+    }
+}
+
+// Blocks until the timeline reaches `point.value` or `timeout_ns` passes
+// (`Kind::Timeout`).
+pub fn timeline_wait(in d: Device, point: Point, timeout_ns: u64) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                wait_point(in d, point, timeout_ns)
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+fn fill_buffer(command: u64, f: Fill) eff [Ffi[IgnisVk]] {
+    IgnisVk::vkCmdFillBuffer(command, f.buffer, f.offset, f.bytes, f.word);
+}
+
+fn copy_buffer(command: u64, c: BufferToBuffer)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(BufferCopy::Bytes);
+    put64(inout s, BufferCopy::SrcOffset, c.src_offset);
+    put64(inout s, BufferCopy::DstOffset, c.dst_offset);
+    put64(inout s, BufferCopy::Size, c.bytes);
+    flush(in s);
+    IgnisVk::vkCmdCopyBuffer(command, c.src, c.dst, 1, s.base);
+    release(in s);
+}
+
+fn transfer(command: u64, t: ImageTransfer, to_image: bool)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(BufferImageCopy::Bytes);
+    put64(inout s, BufferImageCopy::BufferOffset, t.buffer_offset);
+    put32(inout s, BufferImageCopy::Aspect, t.aspect);
+    put32(inout s, BufferImageCopy::MipLevel, t.mip);
+    put32(inout s, BufferImageCopy::BaseLayer, t.layer);
+    put32(inout s, BufferImageCopy::LayerCount, 1);
+    put32(inout s, BufferImageCopy::Width, t.width);
+    put32(inout s, BufferImageCopy::Height, t.height);
+    put32(inout s, BufferImageCopy::Depth, 1);
+    flush(in s);
+    if to_image {
+        IgnisVk::vkCmdCopyBufferToImage(command, t.buffer, t.image, t.layout, 1, s.base);
+    } else {
+        IgnisVk::vkCmdCopyImageToBuffer(command, t.image, t.layout, t.buffer, 1, s.base);
+    }
+    release(in s);
+}
+
+fn memory_barrier(command: u64, b: Barrier)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let barrier_at = DependencyInfo::Bytes;
+    let mut s = block_new(barrier_at + MemoryBarrier2::Bytes);
+    put32(inout s, 0, St::DependencyInfo);
+    put32(inout s, DependencyInfo::MemoryBarrierCount, 1);
+    put64(inout s, DependencyInfo::MemoryBarriers, addr(in s, barrier_at));
+    put32(inout s, barrier_at, St::MemoryBarrier2);
+    put64(inout s, barrier_at + MemoryBarrier2::SrcStage, b.src_stage);
+    put64(inout s, barrier_at + MemoryBarrier2::SrcAccess, b.src_access);
+    put64(inout s, barrier_at + MemoryBarrier2::DstStage, b.dst_stage);
+    put64(inout s, barrier_at + MemoryBarrier2::DstAccess, b.dst_access);
+    flush(in s);
+    IgnisVk::vkCmdPipelineBarrier2(command, s.base);
+    release(in s);
+}
+
+fn transition(command: u64, t: Transition)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let barrier_at = DependencyInfo::Bytes;
+    let mut s = block_new(barrier_at + ImageMemoryBarrier2::Bytes);
+    put32(inout s, 0, St::DependencyInfo);
+    put32(inout s, DependencyInfo::ImageBarrierCount, 1);
+    put64(inout s, DependencyInfo::ImageBarriers, addr(in s, barrier_at));
+    put32(inout s, barrier_at, St::ImageMemoryBarrier2);
+    put64(inout s, barrier_at + ImageMemoryBarrier2::SrcStage, t.barrier.src_stage);
+    put64(inout s, barrier_at + ImageMemoryBarrier2::SrcAccess, t.barrier.src_access);
+    put64(inout s, barrier_at + ImageMemoryBarrier2::DstStage, t.barrier.dst_stage);
+    put64(inout s, barrier_at + ImageMemoryBarrier2::DstAccess, t.barrier.dst_access);
+    put32(inout s, barrier_at + ImageMemoryBarrier2::OldLayout, t.old_layout);
+    put32(inout s, barrier_at + ImageMemoryBarrier2::NewLayout, t.new_layout);
+    put32(inout s, barrier_at + ImageMemoryBarrier2::SrcQueueFamily, QUEUE_FAMILY_IGNORED);
+    put32(inout s, barrier_at + ImageMemoryBarrier2::DstQueueFamily, QUEUE_FAMILY_IGNORED);
+    put64(inout s, barrier_at + ImageMemoryBarrier2::Image, t.image);
+    put32(inout s, barrier_at + ImageMemoryBarrier2::Aspect, t.aspect);
+    put32(inout s, barrier_at + ImageMemoryBarrier2::BaseMip, t.mip);
+    put32(inout s, barrier_at + ImageMemoryBarrier2::MipCount, 1);
+    put32(inout s, barrier_at + ImageMemoryBarrier2::BaseLayer, t.layer);
+    put32(inout s, barrier_at + ImageMemoryBarrier2::LayerCount, 1);
+    flush(in s);
+    IgnisVk::vkCmdPipelineBarrier2(command, s.base);
+    release(in s);
+}
+
+fn record(command: u64, in ops: Slice[Op])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(CommandBufferBeginInfo::Bytes);
+    put32(inout s, 0, St::CommandBufferBeginInfo);
+    put32(inout s, CommandBufferBeginInfo::Flags, COMMAND_BUFFER_ONE_TIME);
+    flush(in s);
+    let rc = IgnisVk::vkBeginCommandBuffer(command, s.base);
+    release(in s);
+    check(rc, Call::BeginCommandBuffer);
+    for i in 0..ops.len() {
+        let op = ops[i];
+        match op {
+            Op::Fill(f) => fill_buffer(command, f),
+            Op::Copy(c) => copy_buffer(command, c),
+            Op::ToImage(t) => transfer(command, t, true),
+            Op::FromImage(t) => transfer(command, t, false),
+            Op::Barrier(b) => memory_barrier(command, b),
+            Op::Transition(t) => transition(command, t),
+        };
+    }
+    let ended = IgnisVk::vkEndCommandBuffer(command);
+    check(ended, Call::EndCommandBuffer);
+}
+
+fn put_point(inout s: Block, at: u64, p: Point) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at, St::SemaphoreSubmitInfo);
+    put64(inout s, at + SemaphoreSubmitInfo::Semaphore, p.semaphore);
+    put64(inout s, at + SemaphoreSubmitInfo::Value, p.value);
+    put64(inout s, at + SemaphoreSubmitInfo::StageMask, STAGE_ALL_COMMANDS);
+}
+
+fn submit_recorded(queue: Queue, command: u64, in waits: Slice[Point], signal: Point)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let command_at = SubmitInfo2::Bytes;
+    let signal_at = command_at + CommandBufferSubmitInfo::Bytes;
+    let waits_at = signal_at + SemaphoreSubmitInfo::Bytes;
+    let mut s = block_new(waits_at + waits.len() * SemaphoreSubmitInfo::Bytes);
+    put32(inout s, 0, St::SubmitInfo2);
+    put32(inout s, SubmitInfo2::WaitCount, narrow_u32(waits.len()));
+    put64(inout s, SubmitInfo2::Waits, addr(in s, waits_at));
+    put32(inout s, SubmitInfo2::CommandBufferCount, 1);
+    put64(inout s, SubmitInfo2::CommandBuffers, addr(in s, command_at));
+    put32(inout s, SubmitInfo2::SignalCount, 1);
+    put64(inout s, SubmitInfo2::Signals, addr(in s, signal_at));
+    put32(inout s, command_at, St::CommandBufferSubmitInfo);
+    put64(inout s, command_at + CommandBufferSubmitInfo::CommandBuffer, command);
+    put_point(inout s, signal_at, signal);
+    for i in 0..waits.len() {
+        put_point(inout s, waits_at + i * SemaphoreSubmitInfo::Bytes, waits[i]);
+    }
+    flush(in s);
+    let rc = IgnisVk::vkQueueSubmit2(queue.raw, 1, s.base, 0);
+    release(in s);
+    check(rc, Call::QueueSubmit);
+}
+
+// Blocks until every submission on the device has finished.
+pub fn wait_idle(in d: Device) -> VkError eff [Ffi[IgnisVk]] {
+    let rc = IgnisVk::vkDeviceWaitIdle(d.device);
+    if rc < 0 {
+        VkError { kind: vk_kind(rc), detail: Call::DeviceWaitIdle, code: widen_i64(rc) }
+    } else {
+        status_ok()
+    }
+}
+
+// Records `ops` into `command`, which must not be pending, and submits it to
+// `queue`. It runs after every point in `waits` and signals `signal`.
+pub fn submit(
+    in d: Device,
+    queue: Queue,
+    command: u64,
+    in ops: Slice[Op],
+    in waits: Slice[Point],
+    signal: Point,
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                record(command, in ops);
+                submit_recorded(queue, command, in waits, signal);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}

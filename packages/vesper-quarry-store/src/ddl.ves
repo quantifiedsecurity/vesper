@@ -1,0 +1,451 @@
+// Schema changes: `Store::execute_ddl`, `create_index` and `drop_index` of
+// crates/vesper-quarry/src/store/mod.rs. Each runs as one synced system group
+// and requires that no transaction is active.
+use @vesper/quarry::ddl::{DdlPlan, ddl_plan};
+use @vesper/quarry-catalog::{
+    Meta,
+    meta_add_column,
+    meta_add_index,
+    meta_add_table,
+    meta_column_count,
+    meta_column_name,
+    meta_column_nullable,
+    meta_column_type,
+    meta_find_index,
+    meta_find_table,
+    meta_index_name,
+    meta_index_order,
+    meta_index_root,
+    meta_index_table,
+    meta_remove_index,
+    meta_remove_table,
+    meta_table_id,
+    meta_table_name,
+    meta_table_next_rowid,
+    meta_table_order,
+    meta_table_root,
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind, store_error};
+use @vesper/quarry-store-log::log_flush;
+use @vesper/quarry-tree::{Fault, Key, TreeCfg, TreeError};
+use @vesper/quarry-tree::entries::entries_len;
+use @vesper/quarry-tree::secondary::index_entries;
+use @vesper/quarry-tree::tree::{insert, new_leaf, tree_pages};
+use @vesper/quarry-txn::{TAG_U64, Txns};
+use @vesper/quarry::sql::{
+    SqlCatalog,
+    sql_catalog,
+    sql_catalog_column,
+    sql_catalog_table,
+    sql_default_limits,
+    sql_limit_words,
+};
+use self::commit::{GroupBody, run_group};
+use self::front::index_position;
+use self::names::{identifier, sql_error};
+use self::ops::find_table_idx;
+use self::staging::Staging;
+use self::store::{Store, check_usable, poison_on, refresh_visible};
+
+const NOT_FOUND: u64 = 18446744073709551615;
+const MAX_ID: u64 = 18446744073709551615;
+// The code of `ErrorKind::Duplicate` in `StoreError::sql`.
+const SQL_DUPLICATE: u64 = 2;
+// Change kinds of a DDL plan.
+const CHANGE_CREATE: u64 = 0;
+// Words of a plan: the change count, then per change its kind, name offset
+// and length and, for a new table, the column count and per column its name
+// offset and length, type and nullability.
+const PLAN_FIRST: u64 = 1;
+const CHANGE_NAME_OFFSET: u64 = 1;
+const CHANGE_NAME_LENGTH: u64 = 2;
+const CHANGE_WORDS: u64 = 3;
+const CREATE_COLUMNS: u64 = 3;
+const CREATE_WORDS: u64 = 4;
+const COLUMN_WORDS: u64 = 4;
+const COLUMN_NAME_LENGTH: u64 = 1;
+const COLUMN_TYPE: u64 = 2;
+const COLUMN_NULLABLE: u64 = 3;
+const FIRST_ROW_ID: u64 = 1;
+const NO_TXN: u64 = 0;
+const NO_TS: u64 = 0;
+const ACTIVE: Str = "DDL requires no active transactions";
+const TABLE_IDS: Str = "table ids";
+const INDEX_IDS: Str = "index ids";
+
+fn require_idle(in s: Store) -> Result[bool, StoreError] {
+    if s.txns.active_count() > 0 {
+        return Result::Err(store_error(StoreErrorKind::State, in ACTIVE));
+    }
+    Result::Ok(true)
+}
+
+// The tables of `meta`, in name order, for the SQL layer.
+pub fn catalog_of(in meta: Meta) -> SqlCatalog {
+    let tables = meta_table_order(in meta);
+    let mut catalog = sql_catalog(tables.len());
+    for k in 0..tables.len() {
+        let t = tables.try_get(k).unwrap_or(0);
+        let name = meta_table_name(in meta, t);
+        let columns = meta_column_count(in meta, t);
+        sql_catalog_table(inout catalog, in name.as_slice(), columns);
+        for c in 0..columns {
+            let column = meta_column_name(in meta, t, c);
+            sql_catalog_column(
+                inout catalog,
+                in column.as_slice(),
+                meta_column_type(in meta, t, c),
+                meta_column_nullable(in meta, t, c),
+            );
+        }
+    }
+    catalog
+}
+
+// The changes `sql` makes to the tables of `meta`, by the SQL layer.
+fn plan_changes(in meta: Meta, in sql: Slice[u8]) -> Result[DdlPlan, StoreError] {
+    let catalog = catalog_of(in meta);
+    let limits = sql_limit_words(sql_default_limits());
+    let plan = ddl_plan(
+        in catalog.words.as_slice(),
+        in catalog.text.as_slice(),
+        meta.catalog_revision,
+        in sql,
+        in limits.as_slice(),
+    );
+    if plan.err != 0 {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in plan.msg.as_slice());
+        return Result::Err(sql_error(plan.err -% 1, sink message));
+    }
+    Result::Ok(plan)
+}
+
+fn plan_word(in words: ChunkSeq[u64], at: u64) -> u64 {
+    words.try_get(at).unwrap_or(0)
+}
+
+// The name a plan holds at `(offset, length)` words `at`.
+fn plan_name(in words: ChunkSeq[u64], in pool: ChunkSeq[u8], at: u64) -> ChunkSeq[u8] {
+    let offset = plan_word(in words, at);
+    let length = plan_word(in words, at +% 1);
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in pool[offset..offset +% length]);
+    name
+}
+
+// The words the change at `at` takes.
+fn change_words(in words: ChunkSeq[u64], at: u64) -> u64 {
+    if plan_word(in words, at) == CHANGE_CREATE {
+        CREATE_WORDS +% (plan_word(in words, at +% CREATE_COLUMNS) *% COLUMN_WORDS)
+    } else {
+        CHANGE_WORDS
+    }
+}
+
+fn duplicate(in name: ChunkSeq[u8], in tail: Str) -> StoreError {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in name.as_slice());
+    message.extend(in tail.as_bytes());
+    sql_error(SQL_DUPLICATE, sink message)
+}
+
+fn names_equal(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn free_all(inout st: Staging, in ids: ChunkSeq[u64]) -> Result[bool, TreeError] {
+    for i in 0..ids.len() {
+        let _ = st.free(ids.try_get(i).unwrap_or(0))?;
+    }
+    Result::Ok(true)
+}
+
+fn id_overflow(in what: Str) -> StoreError {
+    store_error(StoreErrorKind::Overflow, in what)
+}
+
+// Creates the table of the change at `at`.
+fn create_table(
+    inout st: Staging,
+    in words: ChunkSeq[u64],
+    in pool: ChunkSeq[u8],
+    at: u64,
+    cfg: TreeCfg,
+) -> Result[Result[bool, StoreError], TreeError] {
+    let columns = plan_word(in words, at +% CREATE_COLUMNS);
+    let mut tags = ChunkSeq::new[u8]();
+    for c in 0..columns {
+        let column = at +% CREATE_WORDS +% (c *% COLUMN_WORDS);
+        tags.push(wrapping_u8(plan_word(in words, column +% COLUMN_TYPE) +% TAG_U64));
+    }
+    let root = new_leaf(inout st, in tags.as_slice(), cfg)?;
+    let id = st.meta.next_table_id;
+    if id == MAX_ID {
+        return Result::Ok(Result::Err(id_overflow(in TABLE_IDS)));
+    }
+    st.meta.next_table_id = id +% 1;
+    let name = plan_name(in words, in pool, at +% CHANGE_NAME_OFFSET);
+    meta_add_table(inout st.meta, in name.as_slice(), id, root, FIRST_ROW_ID);
+    for c in 0..columns {
+        let column = at +% CREATE_WORDS +% (c *% COLUMN_WORDS);
+        let column_name = plan_name(in words, in pool, column);
+        meta_add_column(
+            inout st.meta,
+            in column_name.as_slice(),
+            plan_word(in words, column +% COLUMN_TYPE),
+            plan_word(in words, column +% COLUMN_NULLABLE) != 0,
+        );
+    }
+    Result::Ok(Result::Ok(true))
+}
+
+// Drops the table `name` and its indexes, freeing their pages.
+fn drop_table_of(
+    inout st: Staging,
+    in name: ChunkSeq[u8],
+) -> Result[Result[bool, StoreError], TreeError] {
+    let t = meta_find_table(in st.meta, in name.as_slice());
+    if t == NOT_FOUND {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "catalog and meta page disagree on ".as_bytes());
+        message.extend(in name.as_slice());
+        return Result::Ok(Result::Err(StoreError {
+            kind: StoreErrorKind::Corrupt,
+            sql: 0,
+            message,
+        }));
+    }
+    let root = meta_table_root(in st.meta, t);
+    meta_remove_table(inout st.meta, t);
+    let mut ids = ChunkSeq::new[u64]();
+    let _ = tree_pages(in st, root, inout ids)?;
+    let order = meta_index_order(in st.meta);
+    let mut gone = ChunkSeq::new[ChunkSeq[u8]]();
+    for k in 0..order.len() {
+        let index = order.try_get(k).unwrap_or(0);
+        let table = meta_index_table(in st.meta, index);
+        if names_equal(in table, in name) {
+            gone.push(meta_index_name(in st.meta, index));
+        }
+    }
+    for k in 0..gone.len() {
+        match gone.try_get(k) {
+            Option::Some(index_name) => {
+                let index = meta_find_index(in st.meta, in index_name.as_slice());
+                let index_root = meta_index_root(in st.meta, index);
+                meta_remove_index(inout st.meta.{index_names, index_nums, index_tables}, index);
+                let _ = tree_pages(in st, index_root, inout ids)?;
+            },
+            Option::None => {},
+        }
+    }
+    let _ = free_all(inout st, in ids)?;
+    Result::Ok(Result::Ok(true))
+}
+
+// The planned `CREATE TABLE` and `DROP TABLE` changes.
+affine struct TablesBody {
+    words: ChunkSeq[u64],
+    pool: ChunkSeq[u8],
+    revision: u64,
+}
+
+impl GroupBody for TablesBody {
+    fn run(
+        inout self,
+        inout st: Staging,
+        in txns: Txns,
+        cfg: TreeCfg,
+    ) -> Result[Result[u64, StoreError], TreeError] {
+        let mut at = PLAN_FIRST;
+        for c in 0..plan_word(in self.words, 0) {
+            let done = if plan_word(in self.words, at) == CHANGE_CREATE {
+                create_table(inout st, in self.words, in self.pool, at, cfg)?
+            } else {
+                let name = plan_name(in self.words, in self.pool, at +% CHANGE_NAME_OFFSET);
+                drop_table_of(inout st, in name)?
+            };
+            match done {
+                Result::Ok(_) => {},
+                Result::Err(e) => return Result::Ok(Result::Err(e)),
+            }
+            at = at +% change_words(in self.words, at);
+        }
+        st.meta.catalog_revision = self.revision;
+        Result::Ok(Result::Ok(0))
+    }
+}
+
+// Fills and publishes the index `name` on column `column` of table `table`.
+affine struct IndexBody {
+    name: ChunkSeq[u8],
+    table: ChunkSeq[u8],
+    column: u64,
+}
+
+impl GroupBody for IndexBody {
+    fn run(
+        inout self,
+        inout st: Staging,
+        in txns: Txns,
+        cfg: TreeCfg,
+    ) -> Result[Result[u64, StoreError], TreeError] {
+        let t = meta_find_table(in st.meta, in self.table.as_slice());
+        let mut tags = ChunkSeq::new[u8]();
+        for c in 0..meta_column_count(in st.meta, t) {
+            tags.push(wrapping_u8(meta_column_type(in st.meta, t, c) +% TAG_U64));
+        }
+        let table_root = meta_table_root(in st.meta, t);
+        let found = index_entries(in st, in tags.as_slice(), table_root, self.column)?;
+        let mut ty = ChunkSeq::new[u8]();
+        ty.push(tags.try_get(self.column).unwrap_or(0));
+        let mut root = new_leaf(inout st, in ty.as_slice(), cfg)?;
+        for i in 0..entries_len(in found) {
+            root = insert(inout st, cfg, in ty.as_slice(), root, in found, i)?;
+        }
+        let id = st.meta.next_table_id;
+        if id == MAX_ID {
+            return Result::Ok(Result::Err(id_overflow(in INDEX_IDS)));
+        }
+        st.meta.next_table_id = id +% 1;
+        meta_add_index(
+            inout st.meta,
+            in self.name.as_slice(),
+            id,
+            in self.table.as_slice(),
+            self.column,
+            root,
+        );
+        Result::Ok(Result::Ok(0))
+    }
+}
+
+// Removes the index `name` and frees its pages.
+affine struct DropIndexBody {
+    name: ChunkSeq[u8],
+}
+
+impl GroupBody for DropIndexBody {
+    fn run(
+        inout self,
+        inout st: Staging,
+        in txns: Txns,
+        cfg: TreeCfg,
+    ) -> Result[Result[u64, StoreError], TreeError] {
+        let index = meta_find_index(in st.meta, in self.name.as_slice());
+        let root = meta_index_root(in st.meta, index);
+        meta_remove_index(inout st.meta.{index_names, index_nums, index_tables}, index);
+        let mut ids = ChunkSeq::new[u64]();
+        let _ = tree_pages(in st, root, inout ids)?;
+        let _ = free_all(inout st, in ids)?;
+        Result::Ok(Result::Ok(0))
+    }
+}
+
+// Runs `body` as one synced system group.
+fn system_group[B: GroupBody](inout s: Store, inout body: B) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
+    let r = match run_group(inout s, inout body, NO_TXN, NO_TS) {
+        Result::Ok(_) => match log_flush(inout s.core.log, inout s.core.dev) {
+            Result::Ok(_) => Result::Ok(true),
+            Result::Err(e) => Result::Err(e),
+        },
+        Result::Err(e) => Result::Err(e),
+    };
+    let r = poison_on(inout s, sink r);
+    refresh_visible(inout s);
+    r
+}
+
+// Applies `CREATE TABLE` / `DROP TABLE` statements atomically and durably.
+// Dropping a table frees all its pages.
+pub fn store_execute_ddl(inout s: Store, in sql: Slice[u8]) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    require_idle(in s)?;
+    let plan = plan_changes(in s.meta, in sql)?;
+    let changes = plan_word(in plan.words, 0);
+    let mut at = PLAN_FIRST;
+    for c in 0..changes {
+        if plan_word(in plan.words, at) == CHANGE_CREATE {
+            let name = plan_name(in plan.words, in plan.pool, at +% CHANGE_NAME_OFFSET);
+            if meta_find_index(in s.meta, in name.as_slice()) != NOT_FOUND {
+                return Result::Err(duplicate(in name, in " already names an index"));
+            }
+        }
+        at = at +% change_words(in plan.words, at);
+    }
+    let mut body = TablesBody {
+        words: ChunkSeq::new[u64](),
+        pool: ChunkSeq::new[u8](),
+        revision: s.meta.catalog_revision +% changes,
+    };
+    body.words.extend(in plan.words.as_slice());
+    body.pool.extend(in plan.pool.as_slice());
+    system_group(inout s, inout body)?;
+    for t in meta_table_order(in s.meta).as_slice() {
+        s.txns.seed_next_row(meta_table_id(in s.meta, t), meta_table_next_rowid(in s.meta, t));
+    }
+    Result::Ok(true)
+}
+
+fn copy_name(in name: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in name.as_slice());
+    copy
+}
+
+// Creates a secondary index on `table.column`, filled from every stored
+// version. Nulls are not indexed.
+pub fn store_create_index(
+    inout s: Store,
+    in name: Str,
+    in table: Str,
+    in column: Str,
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    require_idle(in s)?;
+    let index = identifier(in name)?;
+    if meta_find_table(in s.meta, in index.as_slice()) != NOT_FOUND
+        || meta_find_index(in s.meta, in index.as_slice()) != NOT_FOUND
+    {
+        return Result::Err(duplicate(in index, in " already names a table or index"));
+    }
+    let t = find_table_idx(in s.meta, in table)?;
+    let column_name = identifier(in column)?;
+    let mut at = NOT_FOUND;
+    for c in 0..meta_column_count(in s.meta, t) {
+        let have = meta_column_name(in s.meta, t, c);
+        if at == NOT_FOUND && names_equal(in have, in column_name) {
+            at = c;
+        }
+    }
+    if at == NOT_FOUND {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "column ".as_bytes());
+        message.extend(in column_name.as_slice());
+        return Result::Err(StoreError { kind: StoreErrorKind::NotFound, sql: 0, message });
+    }
+    let owner = meta_table_name(in s.meta, t);
+    let mut body = IndexBody { name: index, table: copy_name(in owner), column: at };
+    system_group(inout s, inout body)
+}
+
+// Drops a secondary index and frees its pages.
+pub fn store_drop_index(inout s: Store, in name: Str) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    require_idle(in s)?;
+    let at = index_position(in s.meta, in name)?;
+    let mut body = DropIndexBody { name: meta_index_name(in s.meta, at) };
+    system_group(inout s, inout body)
+}

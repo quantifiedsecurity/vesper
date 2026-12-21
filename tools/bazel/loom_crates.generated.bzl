@@ -32,6 +32,10 @@ LOOM_CRATES = {
             directory = "vesper/boot",
         ),
         struct(
+            name = "core_package",
+            directory = "vesper/core",
+        ),
+        struct(
             name = "entropy_package",
             directory = "vesper/entropy",
             deps = [

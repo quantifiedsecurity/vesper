@@ -1,0 +1,312 @@
+// A real killed process. The test starts its own executable as a child that
+// persists random states to a directory, kills it with `SIGKILL` and recovers
+// the log. A killed process loses nothing that it wrote, so the recovered
+// state is the last synced one or the one being written, or a step between the
+// two when the kill lands among the writes.
+use @vesper/chorus::simnet::{sm_range};
+use @vesper-std/env::{current_exe_bytes, var_bytes};
+use @vesper-std/fs::{IoError, append_path, read_path, write_path};
+use @vesper-std/process::{
+    ProcChild,
+    command_path,
+    env,
+    pipe_input,
+    read_wait,
+    release,
+    spawn,
+    stdin_handle,
+};
+use @vesper/chorus-durable::{
+    Entry,
+    PersistentState,
+    clone_state,
+    full_log,
+    open,
+    persist,
+    persist_unsynced,
+    same_state,
+};
+use self::files::wipe;
+use self::states::{mutate, same_entry, vote_word};
+
+// Set in the child's environment; its parameters are in `PARAMS_PATH`.
+const CHILD_ENV: Str = "VESPER_CHORUS_SIM_KILL_CHILD";
+const KILL_DIR: Str = "/tmp/vesper-chorus-sim-4-kill";
+const PARAMS_PATH: Str = "/tmp/vesper-chorus-sim-4-kill-params";
+// One byte for each thing the child has done, appended as it happens.
+const REPORT_PATH: Str = "/tmp/vesper-chorus-sim-4-kill-report";
+
+// The report's bytes: a state is about to be persisted, it has been synced,
+// it has been written without its sync and the child waits to be killed.
+const REPORT_TARGET: u8 = 116;
+const REPORT_SYNCED: u8 = 115;
+const REPORT_PAUSED: u8 = 112;
+
+const DIRECTORIES: u64 = 12;
+const LIVES: u64 = 3;
+const SEEDS_PER_DIRECTORY: u64 = 7;
+// The life of each directory in which the child is killed while it persists.
+const MID_WRITE_LIFE: u64 = 1;
+// Seeds the parent's draw of where to kill, apart from the child's states.
+const STOP_SEED_MASK: u64 = 7740398;
+const MIN_STOP: u64 = 5;
+const MAX_STOP: u64 = 80;
+// The child's `pause_at` when it persists until it is killed.
+const NO_PAUSE: u64 = 18446744073709551615;
+// Bounds that end a child nothing kills, and a parent whose child stalls.
+const CHILD_MAX_STEPS: u64 = 100000;
+const CHILD_WAIT_MILLIS: i64 = 60000;
+const MAX_POLLS: u64 = 60000;
+const POLL_MILLIS: u64 = 1;
+const SIGKILL_NUMBER: u32 = 9;
+const PARAM_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+
+const CHILD_FAILED: u64 = 1;
+
+pub fn is_child() -> bool eff [Ffi[StdEnv]] {
+    match var_bytes(in CHILD_ENV) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn contents(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path.as_bytes())
+    } with {
+        return v => v,
+        raise(e, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn overwrite(in path: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path.as_bytes(), in data);
+        true
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+fn report(what: u8) -> bool eff [Ffi[StdFs]] {
+    let mut one = ChunkSeq::new[u8]();
+    one.push(what);
+    handle Fail[IoError] in {
+        append_path(in REPORT_PATH.as_bytes(), in one.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+fn push_word(inout bytes: ChunkSeq[u8], word: u64) {
+    let mut rest = word;
+    for _ in 0..PARAM_BYTES {
+        bytes.push(wrapping_u8(rest));
+        rest = rest >> BYTE_BITS;
+    }
+}
+
+// The little-endian word at `at`.
+fn word_at(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut word: u64 = 0;
+    for i in 0..PARAM_BYTES {
+        let b = bytes.try_get(at +% PARAM_BYTES -% 1 -% i).unwrap_or(0);
+        word = (word << BYTE_BITS) | widen_u64(b);
+    }
+    word
+}
+
+// Persists random states drawn from the seed until it is killed, or writes
+// the state of step `pause_at` without its sync and waits.
+pub fn run_child() -> u64 eff [Ffi[DurableOs], Ffi[StdProcess], Ffi[StdFs]] {
+    let params = contents(in PARAMS_PATH);
+    let mut rng = word_at(in params.as_slice(), 0);
+    let pause_at = word_at(in params.as_slice(), PARAM_BYTES);
+    let mut log = match open(in KILL_DIR.as_bytes()) {
+        Result::Ok(o) => o.log,
+        Result::Err(_) => return CHILD_FAILED,
+    };
+    let mut state = clone_state(in log.persisted);
+    for step in 0..CHILD_MAX_STEPS {
+        let target = mutate(inout rng, in state);
+        if !report(REPORT_TARGET) {
+            return CHILD_FAILED;
+        }
+        if step == pause_at {
+            match persist_unsynced(inout log, in target) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return CHILD_FAILED,
+            }
+            if !report(REPORT_PAUSED) {
+                return CHILD_FAILED;
+            }
+            // The parent holds the other end of standard input and writes
+            // nothing, so this returns only if the parent is gone.
+            let mut buf = ChunkSeq::new[u8]();
+            buf.push(0);
+            let _ = read_wait(stdin_handle(), inout buf[0..1], CHILD_WAIT_MILLIS);
+            return CHILD_FAILED;
+        }
+        match persist(inout log, in target) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return CHILD_FAILED,
+        }
+        if !report(REPORT_SYNCED) {
+            return CHILD_FAILED;
+        }
+        state = target;
+    }
+    CHILD_FAILED
+}
+
+fn count_of(in bytes: Slice[u8], what: u8) -> u64 {
+    let mut count: u64 = 0;
+    for b in bytes {
+        if b == what {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// Starts the child and kills it when its report says so: once it has paused,
+// or with no pause once it has synced `stop` states. False if the child did
+// not get there or did not die of the signal.
+fn start_and_kill(mid_write: bool, stop: u64) -> bool
+    eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
+    let exe = handle Fail[IoError] in {
+        current_exe_bytes()
+    } with {
+        return v => v,
+        raise(e, _) => ChunkSeq::new[u8](),
+    };
+    let mut command = command_path(in exe.as_slice());
+    env(inout command, in CHILD_ENV, in "1");
+    let _ = pipe_input(inout command);
+    let mut child = match spawn(sink command) {
+        Result::Ok(c) => c,
+        Result::Err(_) => return false,
+    };
+    let mut reached = false;
+    for _ in 0..MAX_POLLS {
+        match child.wait_timeout(POLL_MILLIS) {
+            Result::Ok(Option::None) => {},
+            // It ended by itself, or cannot be waited for.
+            _ => break,
+        }
+        let done = contents(in REPORT_PATH);
+        reached = if mid_write {
+            count_of(in done.as_slice(), REPORT_SYNCED) >= stop
+        } else {
+            count_of(in done.as_slice(), REPORT_PAUSED) > 0
+        };
+        if reached {
+            break;
+        }
+    }
+    let killed = match child.kill_tree() {
+        Result::Ok(status) => !status.exited && status.signal == SIGKILL_NUMBER,
+        Result::Err(_) => false,
+    };
+    release(sink child);
+    reached && killed
+}
+
+// Whether `got` is a state a kill among the writes of `old` to `new` can
+// leave: each part is the old one or the new one, the log keeps every entry
+// the two share and holds no other entry.
+fn partway(in old: PersistentState, in new: PersistentState, in got: PersistentState) -> bool {
+    let o = full_log(in old);
+    let n = full_log(in new);
+    let g = full_log(in got);
+    let mut shared: u64 = 0;
+    while shared < o.len()
+        && shared < n.len()
+        && same_entry(in o.as_slice(), in n.as_slice(), shared)
+    {
+        shared = shared +% 1;
+    }
+    if g.len() < shared {
+        return false;
+    }
+    for i in 0..g.len() {
+        let from_old = i < o.len() && same_entry(in g.as_slice(), in o.as_slice(), i);
+        let from_new = i < n.len() && same_entry(in g.as_slice(), in n.as_slice(), i);
+        if !from_old && !from_new {
+            return false;
+        }
+    }
+    (got.term == old.term || got.term == new.term)
+        && (vote_word(got.voted_for) == vote_word(old.voted_for)
+            || vote_word(got.voted_for) == vote_word(new.voted_for))
+        && (got.snapshot_index == old.snapshot_index && got.snapshot_term == old.snapshot_term
+            || got.snapshot_index == new.snapshot_index && got.snapshot_term == new.snapshot_term)
+}
+
+// One life of a child on the directory: it persists, is killed and the log it
+// leaves is recovered.
+fn life(seed: u64, mid_write: bool) -> bool
+    eff [Ffi[DurableOs], Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
+    let start = match open(in KILL_DIR.as_bytes()) {
+        Result::Ok(o) => clone_state(in o.log.persisted),
+        Result::Err(_) => return false,
+    };
+    let mut draw = seed ^ STOP_SEED_MASK;
+    let stop = sm_range(inout draw, MIN_STOP, MAX_STOP);
+    let mut params = ChunkSeq::new[u8]();
+    push_word(inout params, seed);
+    push_word(inout params, if mid_write { NO_PAUSE } else { stop });
+    let none = ChunkSeq::new[u8]();
+    if !overwrite(in PARAMS_PATH, in params.as_slice())
+        || !overwrite(in REPORT_PATH, in none.as_slice())
+    {
+        return false;
+    }
+    if !start_and_kill(mid_write, stop) {
+        return false;
+    }
+    // The states the child drew, from the same seed and start.
+    let done = contents(in REPORT_PATH);
+    let targets = count_of(in done.as_slice(), REPORT_TARGET);
+    let synced = count_of(in done.as_slice(), REPORT_SYNCED);
+    if targets < synced || targets > synced +% 1 {
+        return false;
+    }
+    let mut rng = seed;
+    let mut last = clone_state(in start);
+    for _ in 0..synced {
+        let next = mutate(inout rng, in last);
+        last = next;
+    }
+    let writing = if targets > synced {
+        mutate(inout rng, in last)
+    } else {
+        clone_state(in last)
+    };
+    match open(in KILL_DIR.as_bytes()) {
+        Result::Ok(o) =>
+            same_state(in o.log.persisted, in last)
+                || same_state(in o.log.persisted, in writing)
+                || mid_write && partway(in last, in writing, in o.log.persisted),
+        Result::Err(_) => false,
+    }
+}
+
+pub fn a_killed_process_recovers_its_synced_state() -> bool
+    eff [Ffi[DurableOs], Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
+    for seed in 0..DIRECTORIES {
+        if !wipe(in KILL_DIR) {
+            return false;
+        }
+        for turn in 0..LIVES {
+            if !life(seed *% SEEDS_PER_DIRECTORY +% turn, turn == MID_WRITE_LIFE) {
+                return false;
+            }
+        }
+    }
+    true
+}

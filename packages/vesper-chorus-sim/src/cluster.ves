@@ -1,0 +1,858 @@
+// A seeded Raft cluster on the SimPulse kernel: a network task that delivers
+// packets, one task per server and a chaos task that crashes, partitions and
+// restarts them. The servers, the network and the checker are
+// `@vesper/chorus::raft`; this driver owns the schedule and, for a durable
+// cluster, each server's simulated disk.
+use @vesper/chorus::raft::{
+    RaftAuditOut,
+    RaftCfg,
+    RaftCluster,
+    RaftPersistOut,
+    RaftStatsOut,
+    RaftStepCode,
+    RaftStepOut,
+    raft_chaos_finish_restart,
+    raft_audit,
+    raft_finish_node_persist,
+    raft_has_violation,
+    raft_leader,
+    raft_new,
+    raft_node_members,
+    raft_node_persistent,
+    raft_open_sessions,
+    raft_pool_entry,
+    raft_shutdown_and_digest,
+    raft_stats,
+    raft_step_chaos,
+    raft_step_network,
+    raft_step_node,
+    raft_validate_cfg,
+    raft_verdict,
+    raft_woken_at,
+    raft_woken_count,
+};
+use @vesper/chorus-durable::{
+    DurableLog,
+    Entry,
+    PersistentState,
+    clone_state,
+    empty_state,
+    full_log,
+    new_sim_disk,
+    open_sim,
+    persist,
+    persist_unsynced,
+    same_state,
+    sim_crash,
+    sim_reopen,
+};
+use @vesper/chorus::simnet::sm_chance;
+use @vesper/chorus::util::none;
+use @vesper/chorus::wire::{CheckerVerdict, QuorumKind, RaftEntry};
+use @vesper/simpulse::{
+    Kernel,
+    kernel_complete_io,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_park_io,
+    kernel_schedule_io,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_unconsumed,
+};
+use self::error::{KERNEL_OK, RunError, RunFault, kernel_error, no_error, run_error};
+use self::journal::{
+    JOURNAL_VERSION,
+    Journal,
+    copy_journal,
+    new_journal,
+    record,
+    run_journal,
+    run_kernel,
+};
+
+// A completion's I/O result as the kernel carries it: success, no bytes.
+const IO_SUCCESS: u64 = 0;
+const IO_NO_BYTES: u64 = 0;
+// Task ids are dense from 1 in spawn order: the network, each server, chaos.
+const NETWORK_TASK: u64 = 1;
+// The tasks spawned beside one per server: the network and the chaos.
+const NETWORK_AND_CHAOS_TASKS: u64 = 2;
+const FIRST_NODE_TASK: u64 = 2;
+// No completion: the kernel's ids start at 1.
+const NO_COMPLETION: u64 = 0;
+// Seeds the torn-persist draws (ASCII "durable!").
+const SEED_DISK_XOR: u64 = 7238817738656605473;
+// Server `i`'s simulated disk is seeded with `seed ^ (i << shift)`.
+const DISK_SEED_NODE_SHIFT: u64 = 40;
+// The `err_kind` of `raft_finish_node_persist`.
+const PERSIST_OK: u64 = 0;
+const PERSIST_LOST_STATE: u64 = 1;
+const PERSIST_INCONSISTENT: u64 = 2;
+
+// The default cluster of `nodes` servers: faults on, no snapshots, no
+// membership changes, state in memory.
+pub fn default_cfg(nodes: u64) -> RaftCfg {
+    RaftCfg {
+        nodes,
+        quorum: QuorumKind::Majority,
+        duration_ns: 2000000000,
+        heartbeat_ns: 50000000,
+        election_min_ns: 150000000,
+        election_max_ns: 300000000,
+        rpc_timeout_ns: 120000000,
+        min_latency_ns: 500000,
+        max_latency_ns: 15000000,
+        drop_per_mille: 20,
+        duplicate_per_mille: 50,
+        max_skew_ppm: 150000,
+        crashes: true,
+        partitions: true,
+        propose_per_mille: 600,
+        max_log: 48,
+        max_batch: 8,
+        max_steps: 2000000,
+        snapshot_threshold: 0,
+        initial_members: nodes,
+        membership_per_mille: 0,
+        min_members: 3,
+        durable: false,
+        torn_crash_per_mille: 0,
+        reply_before_sync: false,
+    }
+}
+
+// Disk activity of a durable cluster; all zero without one.
+pub copy struct DiskCounts {
+    pub persists: u64,
+    pub disk_syncs: u64,
+    pub recoveries: u64,
+    pub torn_crashes: u64,
+    pub torn_entries_lost: u64,
+    pub torn_bytes_dropped: u64,
+    pub disk_truncations: u64,
+    pub disk_snapshots: u64,
+}
+
+pub copy struct TermLeader {
+    pub term: u64,
+    pub node: u64,
+}
+
+pub affine struct RaftRunReport {
+    // Not none: the run failed and the other fields are not a result.
+    pub error: RunError,
+    pub seed: u64,
+    pub journal: Journal,
+    // The hash of every server's final state.
+    pub digest: u64,
+    // The checker's verdict and counts.
+    pub check: CheckerVerdict,
+    // Sessions opened, closed and faulted.
+    pub audit: RaftAuditOut,
+    pub stats: RaftStatsOut,
+    pub disk: DiskCounts,
+    pub open_sessions: u64,
+    // Who led each term, ordered by term.
+    pub leaders: ChunkSeq[TermLeader],
+    pub end_ns: u64,
+    // Each server's view of the membership, as a bit set.
+    pub members: ChunkSeq[u64],
+}
+
+affine struct Server {
+    log: DurableLog,
+    // A crash left a disk that does not recover.
+    lost: bool,
+    // The state the last persist that reached the disk left.
+    synced: PersistentState,
+}
+
+affine struct Cluster {
+    k: Kernel,
+    journal: Journal,
+    rc: RaftCluster,
+    error: RunError,
+    servers: ChunkSeq[Server],
+    disk_rng: u64,
+    disk: DiskCounts,
+    // The completion each server task waits on, or `NO_COMPLETION`.
+    node_wait: ChunkSeq[u64],
+    node_done: ChunkSeq[bool],
+    // The network task's wait, and the time it was scheduled for if any.
+    net_wait: u64,
+    net_has_deadline: bool,
+    net_deadline: u64,
+}
+
+fn note(inout c.{error}: Cluster, error: RunError) {
+    if c.error.fault == RunFault::None {
+        c.error = error;
+    }
+}
+
+fn spawn(inout c.{error, journal.events, k}: Cluster) {
+    let r = kernel_spawn(inout c.k);
+    record(inout c.journal, in c.k);
+    note(inout c, kernel_error(r));
+}
+
+fn finish(inout c.{error, journal.events, k}: Cluster, task: u64) {
+    let r = kernel_finish(inout c.k, task, true);
+    record(inout c.journal, in c.k);
+    note(inout c, kernel_error(r));
+}
+
+// Schedules `task`'s completion after `delay` and waits for it.
+fn schedule_wake(inout c.{error, journal.events, k}: Cluster, task: u64, delay: u64) -> u64 {
+    let r = kernel_schedule_io(inout c.k, task, true, delay, IO_SUCCESS, IO_NO_BYTES);
+    record(inout c.journal, in c.k);
+    note(inout c, kernel_error(r));
+    r.value
+}
+
+fn complete(inout c.{error, journal.events, k}: Cluster, completion: u64) {
+    let r = kernel_complete_io(inout c.k, completion, IO_SUCCESS, IO_NO_BYTES);
+    record(inout c.journal, in c.k);
+    note(inout c, kernel_error(r));
+}
+
+// Wakes the servers the last step has work for.
+fn wake_nodes(inout c.{error, journal.events, k, node_wait, rc}: Cluster) {
+    let count = raft_woken_count(in c.rc);
+    for k in 0..count {
+        let d = raft_woken_at(in c.rc, k);
+        let completion = c.node_wait.try_get(d).unwrap_or(NO_COMPLETION);
+        if completion != NO_COMPLETION {
+            let _ = c.node_wait.try_set(d, NO_COMPLETION);
+            complete(inout c, completion);
+        }
+    }
+}
+
+fn network_step(
+    inout c.{
+        error,
+        journal.events,
+        k,
+        net_deadline,
+        net_has_deadline,
+        net_wait,
+        node_wait,
+        rc
+    }: Cluster,
+    task: u64,
+    now: u64,
+) -> RaftStepOut {
+    c.net_wait = NO_COMPLETION;
+    let step = raft_step_network(inout c.rc, now);
+    wake_nodes(inout c);
+    if step.code == RaftStepCode::Finished {
+        finish(inout c, task);
+    } else if step.has_wake {
+        c.net_wait = schedule_wake(inout c, task, step.wake_delay);
+        c.net_has_deadline = true;
+        c.net_deadline = step.net_wake_earliest;
+    } else {
+        let r = kernel_park_io(inout c.k, task, true);
+        record(inout c.journal, in c.k);
+        note(inout c, kernel_error(r));
+        c.net_wait = r.value;
+        c.net_has_deadline = false;
+    }
+    step
+}
+
+// ---------------------------------------------------------------- disks
+
+// What a server's disk gave back: the outcome of a persist or a recovery.
+affine struct Stored {
+    // A `PERSIST_*` code.
+    err_kind: u64,
+    // The server came back from this state, after a restart or a torn persist.
+    recovered: bool,
+    term: u64,
+    voted_for: u64,
+    snap_index: u64,
+    snap_term: u64,
+    log: ChunkSeq[RaftEntry],
+}
+
+fn stored_nothing(err_kind: u64) -> Stored {
+    Stored {
+        err_kind,
+        recovered: false,
+        term: 0,
+        voted_for: none(),
+        snap_index: 0,
+        snap_term: 0,
+        log: ChunkSeq::new[RaftEntry](),
+    }
+}
+
+fn vote_word(voted_for: Option[u32]) -> u64 {
+    match voted_for {
+        Option::Some(v) => widen_u64(v),
+        Option::None => none(),
+    }
+}
+
+fn stored_state(in state: PersistentState) -> Stored {
+    let mut log = ChunkSeq::new[RaftEntry]();
+    let full = full_log(in state);
+    for e in full.as_slice() {
+        log.push(RaftEntry { term: e.term, cmd: e.cmd });
+    }
+    Stored {
+        err_kind: PERSIST_OK,
+        recovered: true,
+        term: state.term,
+        voted_for: vote_word(state.voted_for),
+        snap_index: state.snapshot_index,
+        snap_term: state.snapshot_term,
+        log,
+    }
+}
+
+// Loses power on a server's disk and recovers its log; false if it does not
+// recover.
+fn power_cycle(
+    inout log: DurableLog,
+    inout disk.{recoveries, torn_bytes_dropped}: DiskCounts,
+) -> bool eff [Ffi[DurableOs]] {
+    sim_crash(inout log.disk.sim);
+    match sim_reopen(inout log) {
+        Result::Ok(recovery) => {
+            disk.recoveries = disk.recoveries +% 1;
+            disk.torn_bytes_dropped = disk.torn_bytes_dropped +% recovery.torn_bytes;
+            true
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Whether the log `got` recovered from a torn persist of `new` over `old`
+// keeps every entry the two share. Meta and snapshot replacements are synced
+// as they are written; only the log's unsynced appends and truncation can be
+// lost, so the log must be the old one or a prefix of the new one.
+fn torn_log_ok(in old: Slice[Entry], in new: Slice[Entry], in got: Slice[Entry]) -> bool {
+    let mut shared: u64 = 0;
+    while shared < old.len() && shared < new.len() && same_entry(in old, in new, shared) {
+        shared = shared +% 1;
+    }
+    if same_entries(in got, in old) {
+        return true;
+    }
+    got.len() >= shared && is_prefix(in got, in new)
+}
+
+fn same_entry(in a: Slice[Entry], in b: Slice[Entry], at: u64) -> bool {
+    match a.try_get(at) {
+        Option::Some(x) => match b.try_get(at) {
+            Option::Some(y) => x.term == y.term && x.cmd == y.cmd,
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn is_prefix(in prefix: Slice[Entry], in whole: Slice[Entry]) -> bool {
+    if prefix.len() > whole.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if !same_entry(in prefix, in whole, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_entries(in a: Slice[Entry], in b: Slice[Entry]) -> bool {
+    a.len() == b.len() && is_prefix(in a, in b)
+}
+
+// Persists `target` on a server's disk; a torn persist then loses power and
+// recovers.
+fn persist_server(
+    inout server: Server,
+    in target: PersistentState,
+    torn: bool,
+    inout disk: DiskCounts,
+) -> Stored eff [Ffi[DurableOs]] {
+    if server.lost {
+        return stored_nothing(PERSIST_LOST_STATE);
+    }
+    let before = server.log.stats;
+    let wrote = if torn {
+        persist_unsynced(inout server.log, in target)
+    } else {
+        persist(inout server.log, in target)
+    };
+    match wrote {
+        Result::Ok(_) => (),
+        Result::Err(_) => return stored_nothing(PERSIST_LOST_STATE),
+    }
+    let after = server.log.stats;
+    disk.persists = disk.persists +% 1;
+    disk.disk_syncs = disk.disk_syncs +% (after.syncs -% before.syncs);
+    disk.disk_truncations = disk.disk_truncations +% (after.truncations -% before.truncations);
+    disk.disk_snapshots = disk.disk_snapshots +% (after.snapshots -% before.snapshots);
+    if !torn {
+        server.synced = clone_state(in target);
+        return stored_nothing(PERSIST_OK);
+    }
+    disk.torn_crashes = disk.torn_crashes +% 1;
+    if !power_cycle(inout server.log, inout disk) {
+        server.lost = true;
+        return stored_nothing(PERSIST_LOST_STATE);
+    }
+    let old = full_log(in server.synced);
+    let new = full_log(in target);
+    let got = full_log(in server.log.persisted);
+    let log_ok = torn_log_ok(in old.as_slice(), in new.as_slice(), in got.as_slice());
+    let state = clone_state(in server.log.persisted);
+    let meta_ok = state.term == target.term
+        && vote_word(state.voted_for) == vote_word(target.voted_for)
+        && state.snapshot_index == target.snapshot_index
+        && state.snapshot_term == target.snapshot_term;
+    if !(log_ok && meta_ok) {
+        return stored_nothing(PERSIST_INCONSISTENT);
+    }
+    if new.len() > got.len() {
+        disk.torn_entries_lost = disk.torn_entries_lost +% (new.len() -% got.len());
+    }
+    let stored = stored_state(in state);
+    server.synced = state;
+    stored
+}
+
+// Crashes a server's disk and recovers it for a restart: the recovered state
+// must be the one last synced.
+fn restart_server(
+    inout server.{log, lost, synced}: Server,
+    inout disk.{recoveries, torn_bytes_dropped}: DiskCounts,
+) -> Stored eff [Ffi[DurableOs]] {
+    if server.lost {
+        return stored_nothing(PERSIST_LOST_STATE);
+    }
+    if !power_cycle(inout server.log, inout disk) {
+        server.lost = true;
+        return stored_nothing(PERSIST_LOST_STATE);
+    }
+    if same_state(in server.log.persisted, in server.synced) {
+        stored_state(in server.synced)
+    } else {
+        stored_nothing(PERSIST_LOST_STATE)
+    }
+}
+
+// Persists `target` on server `i`'s disk, or with `restarting` crashes and
+// recovers the disk for a restart. Elements of a sequence are not places, so
+// the servers after `i` leave the sequence while it is changed.
+fn on_server(
+    inout c.{disk, servers}: Cluster,
+    i: u64,
+    restarting: bool,
+    in target: PersistentState,
+    torn: bool,
+) -> Stored eff [Ffi[DurableOs]] {
+    let mut after = ChunkSeq::new[Server]();
+    while c.servers.len() > i +% 1 {
+        match c.servers.pop() {
+            Option::Some(s) => after.push(sink s),
+            Option::None => break,
+        }
+    }
+    let stored = match c.servers.pop() {
+        Option::Some(taken) => {
+            let mut server = taken;
+            let stored = if restarting {
+                restart_server(inout server, inout c.disk)
+            } else {
+                persist_server(inout server, in target, torn, inout c.disk)
+            };
+            c.servers.push(sink server);
+            stored
+        },
+        Option::None => stored_nothing(PERSIST_LOST_STATE),
+    };
+    while after.len() > 0 {
+        match after.pop() {
+            Option::Some(s) => c.servers.push(sink s),
+            Option::None => break,
+        }
+    }
+    stored
+}
+
+// The state server `i` asks to persist.
+fn node_state(in rc: RaftCluster, i: u64) -> PersistentState {
+    let p: RaftPersistOut = raft_node_persistent(in rc, i);
+    let snap = if p.snap_index < p.log_len {
+        p.snap_index
+    } else {
+        p.log_len
+    };
+    let mut image = ChunkSeq::new[Entry]();
+    let mut log = ChunkSeq::new[Entry]();
+    for k in 0..p.log_len {
+        let e = raft_pool_entry(in rc, p.log_off +% k);
+        if k < snap {
+            image.push(Entry { term: e.term, cmd: e.cmd });
+        } else {
+            log.push(Entry { term: e.term, cmd: e.cmd });
+        }
+    }
+    let voted_for = if p.voted_for != none() {
+        Option::Some(wrapping_u32(p.voted_for))
+    } else {
+        Option::None
+    };
+    PersistentState {
+        term: p.term,
+        voted_for,
+        snapshot_index: p.snap_index,
+        snapshot_term: p.snap_term,
+        snapshot_image: image,
+        log,
+    }
+}
+
+// ---------------------------------------------------------------- tasks
+
+fn chaos_step(
+    inout c.{disk, error, journal.events, k, node_wait, rc, servers}: Cluster,
+    task: u64,
+    now: u64,
+) -> RaftStepOut eff [Ffi[DurableOs]] {
+    let mut step = raft_step_chaos(inout c.rc, now);
+    while step.code == RaftStepCode::NeedChaosRecover {
+        let i = step.arg;
+        let unused = empty_state();
+        let stored = on_server(inout c, i, true, in unused, false);
+        let ok = stored.err_kind == PERSIST_OK;
+        step = raft_chaos_finish_restart(
+            inout c.rc,
+            i,
+            now,
+            ok,
+            stored.term,
+            stored.voted_for,
+            stored.snap_index,
+            stored.snap_term,
+            in stored.log.as_slice(),
+        );
+    }
+    wake_nodes(inout c);
+    if step.code == RaftStepCode::Finished {
+        finish(inout c, task);
+    } else {
+        let r = kernel_sleep(inout c.k, task, true, step.wake_delay);
+        record(inout c.journal, in c.k);
+        note(inout c, kernel_error(r));
+    }
+    step
+}
+
+fn node_step(
+    inout c.{disk, disk_rng, error, journal.events, k, node_done, node_wait, rc, servers}: Cluster,
+    task: u64,
+    now: u64,
+    torn_per_mille: u64,
+) -> RaftStepOut eff [Ffi[DurableOs]] {
+    let i = task -% FIRST_NODE_TASK;
+    let mut step = raft_step_node(inout c.rc, i, now);
+    if step.code == RaftStepCode::NeedPersist {
+        let target = node_state(in c.rc, i);
+        let torn = sm_chance(inout c.disk_rng, torn_per_mille);
+        let stored = on_server(inout c, i, false, in target, torn);
+        step = raft_finish_node_persist(
+            inout c.rc,
+            i,
+            now,
+            stored.err_kind,
+            stored.recovered,
+            stored.term,
+            stored.voted_for,
+            stored.snap_index,
+            stored.snap_term,
+            in stored.log.as_slice(),
+        );
+    }
+    if step.code == RaftStepCode::Finished {
+        let _ = c.node_done.try_set(i, true);
+        finish(inout c, task);
+    } else {
+        let completion = schedule_wake(inout c, task, step.wake_delay);
+        let _ = c.node_wait.try_set(i, completion);
+    }
+    step
+}
+
+fn all_done(in done: Slice[bool]) -> bool {
+    for d in done {
+        if !d {
+            return false;
+        }
+    }
+    true
+}
+
+// Dispatches tasks until none is left, a violation, an error or `max_steps`.
+fn drive(
+    inout c.{
+        disk,
+        disk_rng,
+        error,
+        journal.events,
+        k,
+        net_deadline,
+        net_has_deadline,
+        net_wait,
+        node_done,
+        node_wait,
+        rc,
+        servers
+    }: Cluster,
+    in cfg: RaftCfg,
+) eff [Ffi[DurableOs]] {
+    let mut steps: u64 = 0;
+    while steps < cfg.max_steps && c.error.fault == RunFault::None {
+        steps = steps +% 1;
+        let next = kernel_next_task(inout c.k);
+        record(inout c.journal, in c.k);
+        if next.code != KERNEL_OK {
+            note(inout c, run_error(RunFault::Kernel, next.code, next.task));
+            break;
+        }
+        if next.task == 0 {
+            break;
+        }
+        let now = kernel_now_ns(in c.k);
+        let step = if next.task == NETWORK_TASK {
+            network_step(inout c, next.task, now)
+        } else if next.task < FIRST_NODE_TASK +% cfg.nodes {
+            node_step(inout c, next.task, now, cfg.torn_crash_per_mille)
+        } else {
+            chaos_step(inout c, next.task, now)
+        };
+        if c.net_wait != NO_COMPLETION {
+            let earlier = step.net_wake_has_due
+                && (!c.net_has_deadline || step.net_wake_earliest < c.net_deadline);
+            if earlier || all_done(in c.node_done.as_slice()) {
+                let completion = c.net_wait;
+                c.net_wait = NO_COMPLETION;
+                complete(inout c, completion);
+            }
+        }
+        if step.has_violation {
+            break;
+        }
+    }
+}
+
+fn leaders_by_term(in rc: RaftCluster, count: u64) -> ChunkSeq[TermLeader] {
+    let mut leaders = ChunkSeq::new[TermLeader]();
+    for k in 0..count {
+        let elected = raft_leader(in rc, k);
+        let next = TermLeader { term: elected.term, node: elected.node };
+        leaders.push(next);
+        let mut at = leaders.len() -% 1;
+        while at > 0 {
+            let before = leader_at(in leaders.as_slice(), at -% 1);
+            if before.term <= next.term {
+                break;
+            }
+            let _ = leaders.try_set(at, before);
+            at = at -% 1;
+        }
+        let _ = leaders.try_set(at, next);
+    }
+    leaders
+}
+
+fn leader_at(in leaders: Slice[TermLeader], k: u64) -> TermLeader {
+    match leaders.try_get(k) {
+        Option::Some(l) => l,
+        Option::None => TermLeader { term: 0, node: 0 },
+    }
+}
+
+fn empty_report(seed: u64, error: RunError) -> RaftRunReport {
+    RaftRunReport {
+        error,
+        seed,
+        journal: new_journal(seed),
+        digest: 0,
+        check: empty_check(),
+        audit: RaftAuditOut { opened: 0, closed: 0, faulted: 0 },
+        stats: empty_stats(),
+        disk: empty_disk_counts(),
+        open_sessions: 0,
+        leaders: ChunkSeq::new[TermLeader](),
+        end_ns: 0,
+        members: ChunkSeq::new[u64](),
+    }
+}
+
+fn empty_check() -> CheckerVerdict {
+    CheckerVerdict {
+        has_violation: false,
+        v_time: 0,
+        v_kind: 0,
+        v_a: 0,
+        v_b: 0,
+        v_c: 0,
+        checks: 0,
+        committed: 0,
+        leaders: 0,
+    }
+}
+
+fn empty_stats() -> RaftStatsOut {
+    RaftStatsOut {
+        elections: 0,
+        leaders_elected: 0,
+        max_term: 0,
+        sent: 0,
+        dropped: 0,
+        partitioned: 0,
+        duplicated: 0,
+        crashes: 0,
+        stale_responses: 0,
+        duplicate_requests: 0,
+        rejected_frames: 0,
+        timeouts: 0,
+        proposals: 0,
+        compactions: 0,
+        snapshots_sent: 0,
+        snapshots_installed: 0,
+        config_changes: 0,
+        leader_step_downs: 0,
+        sticky_vote_denials: 0,
+    }
+}
+
+fn empty_disk_counts() -> DiskCounts {
+    DiskCounts {
+        persists: 0,
+        disk_syncs: 0,
+        recoveries: 0,
+        torn_crashes: 0,
+        torn_entries_lost: 0,
+        torn_bytes_dropped: 0,
+        disk_truncations: 0,
+        disk_snapshots: 0,
+    }
+}
+
+// A formatted simulated disk for each server of a durable cluster.
+fn new_servers(seed: u64, in cfg: RaftCfg, inout servers: ChunkSeq[Server]) -> bool
+    eff [Ffi[DurableOs]] {
+    if !cfg.durable {
+        return true;
+    }
+    for i in 0..cfg.nodes {
+        let shifted = wrapping_shl_u64(i, wrapping_u32(DISK_SEED_NODE_SHIFT));
+        match open_sim(new_sim_disk(seed ^ shifted)) {
+            Result::Ok(opened) => {
+                servers.push(Server { log: opened.log, lost: false, synced: empty_state() });
+            },
+            Result::Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn run(seed: u64, in cfg: RaftCfg, replaying: bool, in replay: Journal) -> RaftRunReport
+    eff [Ffi[DurableOs]] {
+    let refused = raft_validate_cfg(in cfg);
+    if refused != 0 {
+        return empty_report(seed, run_error(RunFault::Config, refused, 0));
+    }
+    let mut servers = ChunkSeq::new[Server]();
+    if !new_servers(seed, in cfg, inout servers) {
+        return empty_report(seed, run_error(RunFault::Format, 0, 0));
+    }
+    if replaying && replay.version != JOURNAL_VERSION {
+        return empty_report(seed, run_error(RunFault::Version, 0, replay.version));
+    }
+    let k = run_kernel(seed, replaying, in replay);
+    let mut node_wait = ChunkSeq::new[u64]();
+    node_wait.resize(cfg.nodes, NO_COMPLETION);
+    let mut node_done = ChunkSeq::new[bool]();
+    node_done.resize(cfg.nodes, false);
+    let mut c = Cluster {
+        k,
+        journal: run_journal(seed, replaying, in replay),
+        rc: raft_new(seed, in cfg),
+        error: no_error(),
+        servers,
+        disk_rng: seed ^ SEED_DISK_XOR,
+        disk: empty_disk_counts(),
+        node_wait,
+        node_done,
+        net_wait: NO_COMPLETION,
+        net_has_deadline: false,
+        net_deadline: 0,
+    };
+    // The network, each server, then chaos: the ids `drive` dispatches on.
+    for _ in 0..cfg.nodes +% NETWORK_AND_CHAOS_TASKS {
+        spawn(inout c);
+    }
+    drive(inout c, in cfg);
+    finish_run(sink c, seed)
+}
+
+fn finish_run(sink cluster: Cluster, seed: u64) -> RaftRunReport {
+    let mut c = cluster;
+    if c.error.fault != RunFault::None {
+        return empty_report(seed, c.error);
+    }
+    if !raft_has_violation(in c.rc) && !kernel_is_complete(in c.k) {
+        return empty_report(seed, run_error(RunFault::StepBudget, 0, 0));
+    }
+    // A recording kernel has nothing to consume; a replay must have consumed
+    // the whole journal.
+    let unconsumed = kernel_unconsumed(in c.k);
+    if unconsumed != 0 {
+        return empty_report(seed, run_error(RunFault::Unconsumed, 0, unconsumed));
+    }
+    let digest = raft_shutdown_and_digest(inout c.rc);
+    let check = raft_verdict(in c.rc);
+    let mut members = ChunkSeq::new[u64]();
+    for i in 0..c.node_wait.len() {
+        members.push(raft_node_members(in c.rc, i));
+    }
+    RaftRunReport {
+        error: no_error(),
+        seed,
+        journal: copy_journal(in c.journal),
+        digest,
+        check,
+        audit: raft_audit(in c.rc),
+        stats: raft_stats(in c.rc),
+        disk: c.disk,
+        open_sessions: raft_open_sessions(in c.rc),
+        leaders: leaders_by_term(in c.rc, check.leaders),
+        end_ns: kernel_now_ns(in c.k),
+        members,
+    }
+}
+
+// Runs one seeded cluster to `cfg.duration_ns`. The report's `error` says why
+// a run has no result.
+pub fn run_cluster(seed: u64, in cfg: RaftCfg) -> RaftRunReport eff [Ffi[DurableOs]] {
+    let none_recorded = new_journal(seed);
+    run(seed, in cfg, false, in none_recorded)
+}
+
+// Runs a cluster again along a recorded journal, checking every scheduling
+// event against it.
+pub fn replay_cluster(seed: u64, in cfg: RaftCfg, in replay: Journal) -> RaftRunReport
+    eff [Ffi[DurableOs]] {
+    run(seed, in cfg, true, in replay)
+}

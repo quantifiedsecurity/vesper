@@ -1,0 +1,355 @@
+// Seed sweeps of the simulated Raft cluster. The exit status is the verdict:
+// 0, or the check that failed.
+use @vesper/chorus::raft::{RaftCfg};
+use @vesper/chorus-sim::{
+    RaftRunReport,
+    RunFault,
+    default_cfg,
+    replay_cluster,
+    run_cluster,
+    same_journal,
+};
+use @vesper/chorus::wire::{QuorumKind, RaftEntry, ViolKind, raft_config_of};
+
+const FAILED_SWEEP: u64 = 1;
+const FAILED_SWEEP_PROGRESS: u64 = 2;
+const FAILED_QUORUM: u64 = 3;
+const FAILED_REPLAY: u64 = 4;
+const FAILED_SINGLE_NODE: u64 = 5;
+const FAILED_SNAPSHOTS: u64 = 6;
+const FAILED_MEMBERSHIP: u64 = 7;
+const FAILED_CONFIG_OF: u64 = 8;
+const FAILED_REFUSAL: u64 = 9;
+const FAILED_REMOVED_SERVERS: u64 = 10;
+
+// The seeds of each sweep.
+const QUORUM_SEEDS: u64 = 300;
+const SNAPSHOT_SEEDS: u64 = 400;
+const MEMBERSHIP_SEEDS: u64 = 400;
+const REMOVAL_SEEDS: u64 = 200;
+// The progress a sweep must make: entries committed per seed, and in all.
+const MIN_COMMITTED_PER_SEED: u64 = 5;
+const MIN_COMMITTED_WITH_SNAPSHOTS: u64 = 2000;
+const MIN_COMMITTED_WITH_CHANGES: u64 = 1200;
+// At most one removal run in this many has an election its removals do not
+// explain.
+const SEEDS_PER_EXTRA_ELECTION: u64 = 20;
+
+// The log command that carries a membership, as `CONFIG_FLAG` marks it.
+const CONFIG_BIT: u64 = 9223372036854775808;
+
+// A run that finished without breaking an invariant or a session.
+fn clean(in r: RaftRunReport) -> bool {
+    r.error.fault == RunFault::None
+        && !r.check.has_violation
+        && r.open_sessions == 0
+        && r.stats.rejected_frames == 0
+}
+
+fn sweep(nodes: u64, first: u64, count: u64) -> u64 eff [Ffi[DurableOs]] {
+    let cfg = default_cfg(nodes);
+    let mut committed: u64 = 0;
+    let mut crashes: u64 = 0;
+    let mut partitioned: u64 = 0;
+    let mut duplicated: u64 = 0;
+    for k in 0..count {
+        let r = run_cluster(first +% k, in cfg);
+        if !clean(in r) || r.end_ns != cfg.duration_ns {
+            return FAILED_SWEEP;
+        }
+        committed = committed +% r.check.committed;
+        crashes = crashes +% r.stats.crashes;
+        partitioned = partitioned +% r.stats.partitioned;
+        duplicated = duplicated +% r.stats.duplicated;
+    }
+    if crashes == 0
+        || partitioned == 0
+        || duplicated == 0
+        || committed <= MIN_COMMITTED_PER_SEED *% count
+    {
+        return FAILED_SWEEP_PROGRESS;
+    }
+    0
+}
+
+fn undersized_quorum_is_caught(nodes: u64) -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(nodes);
+    cfg.quorum = QuorumKind::HalfFloor;
+    let mut elections_broken: u64 = 0;
+    for seed in 0..QUORUM_SEEDS {
+        let r = run_cluster(seed, in cfg);
+        if r.error.fault != RunFault::None {
+            return FAILED_QUORUM;
+        }
+        if r.check.has_violation && r.check.v_kind == ViolKind::ElectionSafety {
+            elections_broken = elections_broken +% 1;
+        }
+    }
+    if elections_broken == 0 {
+        return FAILED_QUORUM;
+    }
+    0
+}
+
+// The first five-server seed the checker catches: two leaders of term 1.
+fn pinned_quorum_seed() -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(5);
+    cfg.quorum = QuorumKind::HalfFloor;
+    let r = run_cluster(16, in cfg);
+    if !r.check.has_violation || r.check.v_kind != ViolKind::ElectionSafety || r.check.v_a != 1 {
+        return FAILED_QUORUM;
+    }
+    0
+}
+
+fn replays_bit_identically(nodes: u64, seed: u64) -> u64 eff [Ffi[DurableOs]] {
+    let cfg = default_cfg(nodes);
+    let a = run_cluster(seed, in cfg);
+    let b = run_cluster(seed, in cfg);
+    if !clean(in a)
+        || !same_journal(in a.journal, in b.journal)
+        || a.digest != b.digest
+        || a.stats != b.stats
+    {
+        return FAILED_REPLAY;
+    }
+    let c = replay_cluster(seed, in cfg, in a.journal);
+    if !clean(in c) || c.digest != a.digest || !same_journal(in c.journal, in a.journal) {
+        return FAILED_REPLAY;
+    }
+    let other = run_cluster(seed +% 1, in cfg);
+    if other.digest == a.digest {
+        return FAILED_REPLAY;
+    }
+    0
+}
+
+fn tampered_journal_is_refused() -> u64 eff [Ffi[DurableOs]] {
+    let cfg = default_cfg(5);
+    let a = run_cluster(9, in cfg);
+    let mut journal = a.journal;
+    journal.seed = journal.seed ^ 1;
+    let r = replay_cluster(9, in cfg, in journal);
+    // The error names the journal event that the replay diverged at.
+    if r.error.fault != RunFault::Kernel || r.error.value == 0 {
+        return FAILED_REPLAY;
+    }
+    0
+}
+
+fn single_node_commits_its_own_entries() -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(1);
+    cfg.crashes = false;
+    cfg.partitions = false;
+    cfg.propose_per_mille = 1000;
+    let r = run_cluster(0, in cfg);
+    let most = if r.stats.proposals < cfg.max_log {
+        r.stats.proposals
+    } else {
+        cfg.max_log
+    };
+    if !clean(in r) || r.stats.proposals == 0 || r.check.committed != most {
+        return FAILED_SINGLE_NODE;
+    }
+    0
+}
+
+fn snapshots_catch_up_followers() -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(5);
+    cfg.snapshot_threshold = 6;
+    let mut sent: u64 = 0;
+    let mut installed: u64 = 0;
+    let mut compactions: u64 = 0;
+    let mut committed: u64 = 0;
+    for seed in 0..SNAPSHOT_SEEDS {
+        let r = run_cluster(seed, in cfg);
+        if !clean(in r) {
+            return FAILED_SNAPSHOTS;
+        }
+        sent = sent +% r.stats.snapshots_sent;
+        installed = installed +% r.stats.snapshots_installed;
+        compactions = compactions +% r.stats.compactions;
+        committed = committed +% r.check.committed;
+    }
+    if compactions == 0
+        || sent == 0
+        || installed == 0
+        || committed <= MIN_COMMITTED_WITH_SNAPSHOTS
+    {
+        return FAILED_SNAPSHOTS;
+    }
+    0
+}
+
+fn members_in(set: u64) -> u64 {
+    let mut rest = set;
+    let mut count: u64 = 0;
+    while rest != 0 {
+        count = count +% (rest & 1);
+        rest = rest >> 1;
+    }
+    count
+}
+
+fn membership_changes_keep_safety() -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(7);
+    cfg.initial_members = 5;
+    cfg.membership_per_mille = 200;
+    cfg.snapshot_threshold = 8;
+    let mut changes: u64 = 0;
+    let mut committed: u64 = 0;
+    let mut grew: u64 = 0;
+    let mut shrank: u64 = 0;
+    for seed in 0..MEMBERSHIP_SEEDS {
+        let r = run_cluster(seed, in cfg);
+        if !clean(in r) {
+            return FAILED_MEMBERSHIP;
+        }
+        changes = changes +% r.stats.config_changes;
+        committed = committed +% r.check.committed;
+        for set in r.members.as_slice() {
+            let size = members_in(set);
+            if size < cfg.min_members {
+                return FAILED_MEMBERSHIP;
+            }
+            if size > 5 {
+                grew = grew +% 1;
+            }
+            if size < 5 {
+                shrank = shrank +% 1;
+            }
+        }
+    }
+    if changes == 0 || grew == 0 || shrank == 0 || committed <= MIN_COMMITTED_WITH_CHANGES {
+        return FAILED_MEMBERSHIP;
+    }
+    0
+}
+
+fn entry(term: u64, cmd: u64) -> RaftEntry {
+    RaftEntry { term, cmd }
+}
+
+// The membership is the newest configuration entry's, or the initial one.
+fn configuration_is_read_from_the_log() -> u64 {
+    let mut log = ChunkSeq::new[RaftEntry]();
+    if raft_config_of(in log.as_slice(), 7) != 7 {
+        return FAILED_CONFIG_OF;
+    }
+    log.push(entry(1, 5));
+    log.push(entry(1, CONFIG_BIT | 11));
+    if raft_config_of(in log.as_slice(), 7) != 11 {
+        return FAILED_CONFIG_OF;
+    }
+    log.push(entry(2, 9));
+    log.push(entry(2, CONFIG_BIT | 3));
+    if raft_config_of(in log.as_slice(), 7) != 3 {
+        return FAILED_CONFIG_OF;
+    }
+    0
+}
+
+fn is_refused(in cfg: RaftCfg) -> bool eff [Ffi[DurableOs]] {
+    let r = run_cluster(1, in cfg);
+    r.error.fault == RunFault::Config
+}
+
+fn bad_depth_configurations_are_refused() -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(5);
+    cfg.initial_members = 6;
+    if !is_refused(in cfg) {
+        return FAILED_REFUSAL;
+    }
+    cfg.initial_members = 0;
+    if !is_refused(in cfg) {
+        return FAILED_REFUSAL;
+    }
+    let mut long_log = default_cfg(5);
+    long_log.snapshot_threshold = 4;
+    long_log.max_log = 1000;
+    if !is_refused(in long_log) {
+        return FAILED_REFUSAL;
+    }
+    0
+}
+
+// A removed server must not disrupt the cluster that remains: on a quiet
+// network the only elections are the first and those after a removed leader
+// steps down, plus the odd split vote.
+fn removed_servers_do_not_disrupt() -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(7);
+    cfg.initial_members = 5;
+    cfg.membership_per_mille = 200;
+    cfg.crashes = false;
+    cfg.partitions = false;
+    cfg.drop_per_mille = 0;
+    cfg.duplicate_per_mille = 0;
+    let count: u64 = REMOVAL_SEEDS;
+    let mut extra: u64 = 0;
+    let mut changes: u64 = 0;
+    for seed in 0..count {
+        let r = run_cluster(seed, in cfg);
+        if r.error.fault != RunFault::None || r.check.has_violation {
+            return FAILED_REMOVED_SERVERS;
+        }
+        changes = changes +% r.stats.config_changes;
+        let expected = 1 +% r.stats.leader_step_downs;
+        if r.stats.leaders_elected > expected {
+            extra = extra +% (r.stats.leaders_elected -% expected);
+        }
+    }
+    if changes <= count || extra *% SEEDS_PER_EXTRA_ELECTION > count {
+        return FAILED_REMOVED_SERVERS;
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[DurableOs]] {
+    let mut failed = sweep(5, 0, 2000);
+    if failed == 0 {
+        failed = sweep(7, 10000, 1000);
+    }
+    if failed == 0 {
+        failed = undersized_quorum_is_caught(5);
+    }
+    if failed == 0 {
+        failed = undersized_quorum_is_caught(7);
+    }
+    if failed == 0 {
+        failed = pinned_quorum_seed();
+    }
+    if failed == 0 {
+        failed = replays_bit_identically(5, 3);
+    }
+    if failed == 0 {
+        failed = replays_bit_identically(5, 77);
+    }
+    if failed == 0 {
+        failed = replays_bit_identically(7, 10001);
+    }
+    if failed == 0 {
+        failed = replays_bit_identically(7, 424242);
+    }
+    if failed == 0 {
+        failed = tampered_journal_is_refused();
+    }
+    if failed == 0 {
+        failed = single_node_commits_its_own_entries();
+    }
+    if failed == 0 {
+        failed = snapshots_catch_up_followers();
+    }
+    if failed == 0 {
+        failed = membership_changes_keep_safety();
+    }
+    if failed == 0 {
+        failed = configuration_is_read_from_the_log();
+    }
+    if failed == 0 {
+        failed = bad_depth_configurations_are_refused();
+    }
+    if failed == 0 {
+        failed = removed_servers_do_not_disrupt();
+    }
+    failed
+}

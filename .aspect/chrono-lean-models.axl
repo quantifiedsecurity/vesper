@@ -1,0 +1,165 @@
+"""Check the Lean model of Chrono replay and obligation lineage.
+
+lean/ChronoReplay.lean models interaction-tree replay, the snapshot fold and
+the lineage log. This task audits the source as text, compiles it (which
+kernel-checks every proof), audits the `#print axioms` report, and compares the
+executable fixture's lineage verdicts on generated hop logs with a reference
+written here: minted ids count up from 1, every other hop names a live
+obligation, and `discharge` and `leak` end it.
+
+Agreement on inputs is a differential test, not a proof that Chrono's package
+refines the model. Lean comes from `VESPER_LEAN`, `.ci-lean-path`, the Elan bin
+directory, or `PATH`.
+"""
+
+load("./lib/lean-audit.axl", "audit_code", "compile_model", "find_lean", "run_fixture", "strip_comments")
+load("./lib/process.axl", "scratch_dir")
+
+_MODEL = "ChronoReplay"
+_FIXTURE = "/Fixture.lean"
+_MODEL_ID = "vesper.chrono.replay-model/1"
+_MODEL_CLAIM = "interaction-tree replay, snapshot fold and lineage log models; not a proof about the Rust implementation"
+_BANNED = ["unsafe", "partial ", "@[implemented_by", "@[extern"]
+_THEOREMS = [
+    "chrono_replay_reproduces_live_execution",
+    "replay_ignores_environment",
+    "replay_from_snapshot",
+    "lineage_creation_precedes",
+    "lineage_complete",
+    "reverse_watch_finds_latest_mutation",
+    "checkpoint_restore_replays_to_live",
+    "reexecuted_checkpoint_replays_to_live",
+    "restore_rejects_relocation",
+    "restore_at_captured_base",
+]
+
+# The generator is a 64-bit linear congruential generator; the high bits are used.
+_WORD_MODULUS = 18446744073709551616
+_LCG_MULTIPLIER = 6364136223846793005
+_LCG_INCREMENT = 1442695040888963407
+_LCG_OUTPUT_SHIFT = 33
+_SEED = 3941214221
+
+# Logs of one to twelve hops. Of each hundred draws, those below the mint
+# share mint the next id (more often in an empty log), a few mint an id a
+# second time, and the rest hop an id that may not be minted.
+_CASES = 2000
+_MAX_HOPS = 12
+_PERCENT = 100
+_MINT_SHARE = 30
+_FIRST_MINT_SHARE = 80
+_DOUBLE_MINT_SHARE = 33
+_HOPS = ["move", "proj", "handoff", "discharge", "leak"]
+_MINT = "mint"
+_TERMINAL_HOPS = ["discharge", "leak"]
+_REJECT = "reject"
+# Both verdicts must be exercised at least this often.
+_LEAST_OF_EACH = 200
+
+def _draw(state: int, below: int):
+    state = (state * _LCG_MULTIPLIER + _LCG_INCREMENT) % _WORD_MODULUS
+    return struct(state = state, value = (state >> _LCG_OUTPUT_SHIFT) % below)
+
+def _log(state: int):
+    length = _draw(state, _MAX_HOPS)
+    state = length.state
+    minted = 0
+    log = []
+    for _ in range(1 + length.value):
+        share = _draw(state, _PERCENT)
+        state = share.state
+        if share.value < _MINT_SHARE or (minted == 0 and share.value < _FIRST_MINT_SHARE):
+            minted += 1
+            log.append((_MINT, minted))
+        elif share.value < _DOUBLE_MINT_SHARE and minted > 0:
+            again = _draw(state, minted)
+            state = again.state
+            log.append((_MINT, 1 + again.value))
+        else:
+            target = _draw(state, minted + 1)
+            hop = _draw(target.state, len(_HOPS))
+            state = hop.state
+            log.append((_HOPS[hop.value], 1 + target.value))
+    return struct(state = state, log = log)
+
+# The fixture's answer for a log: `ok` and the ids that reached a terminal hop,
+# in order, or `reject`.
+def _verdict(log: list) -> str:
+    ended = {}
+    for kind, obligation in log:
+        if kind == _MINT:
+            if obligation != len(ended) + 1:
+                return _REJECT
+            ended[obligation] = False
+        elif obligation not in ended or ended[obligation]:
+            return _REJECT
+        elif kind in _TERMINAL_HOPS:
+            ended[obligation] = True
+    done = sorted([obligation for obligation, over in ended.items() if over])
+    return " ".join(["ok"] + [str(obligation) for obligation in done])
+
+def _audit_sources(ctx: TaskContext, lean_dir: str) -> list:
+    errors = []
+    path = lean_dir + "/" + _MODEL + ".lean"
+    source = ctx.std.fs.read_to_string(path)
+    audit_code(path, source, errors)
+    code = strip_comments(source)
+    for word in _BANNED:
+        if word in code:
+            errors.append("%s uses %s" % (path, word))
+    if ("def modelId : String := \"%s\"" % _MODEL_ID) not in code:
+        errors.append("%s: missing model id %s" % (path, _MODEL_ID))
+    for theorem in _THEOREMS:
+        if ("theorem " + theorem) not in code:
+            errors.append("%s: missing theorem %s" % (path, theorem))
+        if ("#print axioms Vesper.%s.%s" % (_MODEL, theorem)) not in code:
+            errors.append("%s: %s is not audited" % (path, theorem))
+    fixture = lean_dir + "/" + _MODEL + _FIXTURE
+    audit_code(fixture, ctx.std.fs.read_to_string(fixture), errors)
+    return errors
+
+def _check_lineage(ctx: TaskContext, lean: str, lean_dir: str, out: str, work: str):
+    state = _SEED
+    lines = []
+    expected = []
+    for _ in range(_CASES):
+        drawn = _log(state)
+        state = drawn.state
+        lines.append(" ".join(["%s:%d" % hop for hop in drawn.log]))
+        expected.append(_verdict(drawn.log))
+    got = run_fixture(ctx, lean, lean_dir, out, work, _MODEL, _MODEL_ID + " | " + _MODEL_CLAIM, "\n".join(lines) + "\n")
+    if len(got) != len(expected):
+        ctx.std.process.exit(1, "The lineage fixture answered %d of %d logs" % (len(got), len(expected)))
+    rejected = 0
+    for line, want, answer in zip(lines, expected, got):
+        if answer != want:
+            ctx.std.process.exit(1, "Lineage verdicts differ for %s: Lean %s, reference %s" % (line, answer, want))
+        if want == _REJECT:
+            rejected += 1
+    accepted = len(expected) - rejected
+    if accepted < _LEAST_OF_EACH or rejected < _LEAST_OF_EACH:
+        ctx.std.process.exit(1, "Too few of one verdict: %d accepted, %d rejected" % (accepted, rejected))
+    ctx.std.io.stdout.write("lineage model: %d logs agree (%d accepted, %d rejected)\n" % (len(expected), accepted, rejected))
+
+def _check_chrono_lean_models(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    errors = _audit_sources(ctx, lean_dir)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Chrono Lean source audit passed\n")
+    lean = find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-chrono-lean-")
+    work = scratch_dir(ctx, "vesper-chrono-fixture-")
+    compile_model(ctx, lean, lean_dir, out, _MODEL, len(_THEOREMS))
+    _check_lineage(ctx, lean, lean_dir, out, work)
+    return 0
+
+check_chrono_lean_models = task(
+    kind = "check-chrono-lean-models",
+    group = ["ci"],
+    summary = "Audit, kernel-check and differentially test the Lean model of Chrono",
+    implementation = _check_chrono_lean_models,
+)

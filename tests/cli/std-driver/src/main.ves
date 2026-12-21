@@ -1,0 +1,306 @@
+// Runs the sample I/O driver (@vesper-std/io-driver) as a child process of this program and checks what it wrote against
+// data/report.golden. The program has three roles: the test, the driver (when $VESPER_STD_DRIVER_ROOT is set) and
+// the compiler the driver spawns (`--version`).
+use @vesper-std/env::{arg_bytes, current_dir, current_exe_bytes, var, var_bytes};
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, read_path, remove_dir_all, write_path, write_stderr, write_stdout};
+use @vesper-std/fs::walk::{entry_count, walk_path};
+use @vesper-std/io-driver::run as drive_package;
+use @vesper-test/blackbox::{CommandSpec, Completion, Limits, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::reserve_directory;
+
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const ROOT_VARIABLE: Str = "VESPER_STD_DRIVER_ROOT";
+const OUT_VARIABLE: Str = "VESPER_STD_DRIVER_OUT";
+const CC_VARIABLE: Str = "VESPER_STD_DRIVER_CC";
+const VERSION_FLAG: Str = "--version";
+const VERSION_LINE: Str = "std-driver stand-in 1.0";
+// The temporary directory: $TMPDIR (Unix, macOS), $TEMP (Windows), or /tmp.
+const TMPDIR_VARIABLE: Str = "TMPDIR";
+const TEMP_VARIABLE: Str = "TEMP";
+const DEFAULT_TEMPORARY: Str = "/tmp";
+const SCRATCH_PREFIX: Str = "std-driver-";
+const PACKAGE_DIRECTORY: Str = "/tests/cli/std-driver/data/tree";
+const REPORT_FILE: Str = "/report.txt";
+const MISSING_PACKAGE: Str = "/missing";
+const MISSING_COMPILER: Str = "/nonexistent/cc";
+const STALE_REPORT: Str = "stale";
+// What follows the golden's lines: the stand-in compiler's answer, or the failure to spawn a missing one.
+const COMPILER_ANSWERED: Str = "cc 0 std-driver stand-in 1.0\n";
+const COMPILER_MISSING: Str = "cc error 1\n";
+// The driver prints the number of files it reported, or 1000000 plus the IoError kind (1 is NotFound).
+const FILES_REPORTED: Str = "4\n";
+const PACKAGE_MISSING: Str = "1000001\n";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 65536;
+const LINE_FEED: u8 = 10;
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+fn golden() -> Str {
+    include_str("data/report.golden")
+}
+
+fn say(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+fn print(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in text.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// Whether two byte strings are equal.
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < a.len() {
+        if a.try_get(at).unwrap_or(0) != b.try_get(at).unwrap_or(1) {
+            return false;
+        }
+        at = at +% 1;
+    }
+    true
+}
+
+fn joined(in first: Str, in second: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in first);
+    text.push_str(in second);
+    text
+}
+
+fn own_path() -> Option[String] eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        String::from_utf8(in current_exe_bytes().as_slice())
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Runs this program as the driver, with `dir` as its working directory, and compares what it printed.
+fn drives(
+    in own: Str,
+    in dir: Str,
+    in root: Str,
+    in report: Str,
+    in compiler: Str,
+    in printed: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in own, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut good = set_env(inout spec, in ROOT_VARIABLE, in root) == Result::Ok(());
+    good = good && set_env(inout spec, in OUT_VARIABLE, in report) == Result::Ok(());
+    good = good && set_env(inout spec, in CC_VARIABLE, in compiler) == Result::Ok(());
+    if !good {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let exited = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    exited && same(in output.stdout_bytes.as_slice(), in printed.as_bytes())
+}
+
+// Whether the report at `report` is the golden's lines followed by `last`.
+fn reported(in report: Str, in last: Str) -> bool eff [Ffi[StdFs]] {
+    let mut expected = ChunkSeq::new[u8]();
+    expected.extend(in golden().as_bytes());
+    expected.extend(in last.as_bytes());
+    handle Fail[IoError] in {
+        let written = read_path(in report.as_bytes());
+        same(in written.as_slice(), in expected.as_slice())
+    } with {
+        return found => found,
+        raise(_, _) => false,
+    }
+}
+
+// Whether `dir` holds one entry: the temporary file of an atomic write was renamed over the report.
+fn holds_one_entry(in dir: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let entries = walk_path(in dir.as_bytes());
+        entry_count(in entries) == 1
+    } with {
+        return found => found,
+        raise(_, _) => false,
+    }
+}
+
+// The repository: $VESPER_REPO, or the working directory.
+fn repository() -> Option[String] eff [Ffi[StdEnv]] {
+    match var(in REPO_VARIABLE) {
+        Option::Some(repo) => Option::Some(repo),
+        Option::None => handle Fail[IoError] in {
+            Option::Some(current_dir())
+        } with {
+            return found => found,
+            raise(_, _) => Option::None,
+        },
+    }
+}
+
+// Reserves an empty directory under the temporary directory held by `variable`, if it is set.
+fn reserve_under(in variable: Str) -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match var_bytes(in variable) {
+        Option::Some(parent) => reserve(in parent.as_slice()),
+        Option::None => Option::None,
+    }
+}
+
+fn reserve(in parent: Slice[u8]) -> Option[String] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        reserve_directory(in parent, in SCRATCH_PREFIX)
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn scratch() -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match reserve_under(in TMPDIR_VARIABLE) {
+        Option::Some(dir) => Option::Some(dir),
+        Option::None => match reserve_under(in TEMP_VARIABLE) {
+            Option::Some(dir) => Option::Some(dir),
+            Option::None => reserve(in DEFAULT_TEMPORARY.as_bytes()),
+        },
+    }
+}
+
+fn discard_directory(in dir: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in dir);
+    } with {
+        return _ => (),
+        raise(_, _) => say(in "std-driver: the scratch directory was not removed\n"),
+    }
+}
+
+// The checks, with `dir` an empty scratch directory.
+fn check(in repo: Str, in own: Str, in dir: Str) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let report = joined(in dir, in REPORT_FILE);
+    let root = joined(in repo, in PACKAGE_DIRECTORY);
+    handle Fail[IoError] in {
+        write_path(in report.as_str().as_bytes(), in STALE_REPORT.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => say(in "std-driver: the stale report was not written\n"),
+    }
+    let mut failures: u64 = 0;
+    if !drives(in own, in dir, in root.as_str(), in report.as_str(), in own, in FILES_REPORTED)
+        || !reported(in report.as_str(), in COMPILER_ANSWERED)
+    {
+        failures = failures +% 1;
+        say(in "std-driver: the report with a compiler differs\n");
+    }
+    if !drives(
+        in own,
+        in dir,
+        in root.as_str(),
+        in report.as_str(),
+        in MISSING_COMPILER,
+        in FILES_REPORTED,
+    )
+        || !reported(in report.as_str(), in COMPILER_MISSING)
+    {
+        failures = failures +% 1;
+        say(in "std-driver: the report with a missing compiler differs\n");
+    }
+    if !holds_one_entry(in dir) {
+        failures = failures +% 1;
+        say(in "std-driver: more than the report is left\n");
+    }
+    let missing = joined(in dir, in MISSING_PACKAGE);
+    if !drives(
+        in own,
+        in dir,
+        in missing.as_str(),
+        in report.as_str(),
+        in own,
+        in PACKAGE_MISSING,
+    ) {
+        failures = failures +% 1;
+        say(in "std-driver: a missing package is not reported as NotFound\n");
+    }
+    if failures != 0 {
+        return EXIT_FAILED;
+    }
+    EXIT_PASSED
+}
+
+// The compiler the driver spawns: it answers `--version` with one line.
+fn stand_in() -> u64 eff [Ffi[StdFs]] {
+    print(in VERSION_LINE);
+    print(in "\n");
+    EXIT_PASSED
+}
+
+// The driver role: run it and print what it answered.
+fn serve() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let answered = drive_package();
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    write_u64(inout line, answered);
+    line.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stdout(in line.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    EXIT_PASSED
+}
+
+fn asked_for_version() -> bool eff [Ffi[StdEnv]] {
+    match arg_bytes(1) {
+        Option::Some(first) => same(in first.as_slice(), in VERSION_FLAG.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn test() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let repo = match repository() {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let own = match own_path() {
+        Option::Some(own) => own,
+        Option::None => return EXIT_FAILED,
+    };
+    let dir = match scratch() {
+        Option::Some(dir) => dir,
+        Option::None => return EXIT_FAILED,
+    };
+    let result = check(in repo.as_str(), in own.as_str(), in dir.as_str());
+    discard_directory(in dir.as_str());
+    result
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if asked_for_version() {
+        return stand_in();
+    }
+    match var_bytes(in ROOT_VARIABLE) {
+        Option::Some(_) => serve(),
+        Option::None => test(),
+    }
+}

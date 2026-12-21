@@ -58,12 +58,17 @@ transports' trait glue. [`vesper/warp`](vesper/warp/README.md) holds
   `membership_per_mille`), and durable servers (`durable`,
   `torn_crash_per_mille`) that persist through a `DurableLog` before they
   answer and recover from their simulated disks after crashes.
+  `packages/vesper-chorus-sim` (`@vesper/chorus-sim`, Linux only) is the same
+  cluster in Vesper (`run_cluster`, `replay_cluster`), and also runs role
+  programs over the simulated network (`run_roles`);
+  `tests/executable/chorus-sim-1` to `chorus-sim-4` check it, including
+  against digests that the Rust drivers produce.
 - `durable::DurableLog` keeps a Raft server's term, vote, snapshot and log
   in files (atomic replacement, CRC-32C log records, truncation in place,
   torn-tail recovery) on a `Disk`: `FsDisk` (real files) or `SimDisk`, a
   model that loses unsynced data, tears writes and fails between
   operations. `packages/vesper-chorus-durable` (`@vesper/chorus-durable`)
-  is the same log over real files in Vesper;
+  is the same log over real files or a `SimDisk` in Vesper;
   `tests/vesper_durable.rs` runs generated scripts of operations, crashes
   and damaged files on both and requires equal results, states, counters
   and file bytes.

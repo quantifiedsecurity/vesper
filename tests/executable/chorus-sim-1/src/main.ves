@@ -1,0 +1,222 @@
+// Seeded clusters must report exactly what was recorded. The exit status is
+// the verdict: 0, or the check that failed.
+use @vesper/chorus::raft::{RaftCfg};
+use @vesper/chorus-sim::{RunFault, default_cfg, replay_cluster, run_cluster, same_journal};
+use @vesper/chorus::wire::QuorumKind;
+use self::fnv::{Digest, bytes, case_done, new_digest, push_text};
+use self::report::{config_message, digest_report};
+
+const PIN_RAFT_HASH: u64 = 4704507663616723542;
+const PIN_RAFT_CASES: u64 = 27;
+
+const FAILED_RUN: u64 = 1;
+const FAILED_VIOLATION: u64 = 2;
+const FAILED_REPLAY: u64 = 3;
+const FAILED_DURABLE: u64 = 4;
+const FAILED_PIN: u64 = 5;
+const FAILED_REFUSAL: u64 = 6;
+
+// Runs a cluster that must finish, and adds its report to the digest.
+fn pinned(inout d: Digest, seed: u64, in cfg: RaftCfg, safe: bool) -> u64 eff [Ffi[DurableOs]] {
+    let report = run_cluster(seed, in cfg);
+    if report.error.fault != RunFault::None {
+        return FAILED_RUN;
+    }
+    if safe && report.check.has_violation {
+        return FAILED_VIOLATION;
+    }
+    digest_report(inout d, in report);
+    case_done(inout d);
+    0
+}
+
+fn default_five(inout d: Digest) -> u64 eff [Ffi[DurableOs]] {
+    let cfg = default_cfg(5);
+    let seeds: [u64; 5] = [1, 2, 3, 7, 42];
+    for seed in seeds {
+        let report = run_cluster(seed, in cfg);
+        if report.error.fault != RunFault::None {
+            return FAILED_RUN;
+        }
+        if report.check.has_violation || report.open_sessions != 0 {
+            return FAILED_VIOLATION;
+        }
+        digest_report(inout d, in report);
+        case_done(inout d);
+        if seed == 1 {
+            let again = replay_cluster(seed, in cfg, in report.journal);
+            if again.error.fault != RunFault::None
+                || again.digest != report.digest
+                || !same_journal(in again.journal, in report.journal)
+            {
+                return FAILED_REPLAY;
+            }
+            case_done(inout d);
+        }
+    }
+    0
+}
+
+fn stressed_seven(inout d: Digest) -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(7);
+    cfg.drop_per_mille = 80;
+    cfg.duplicate_per_mille = 150;
+    let seeds: [u64; 2] = [10, 11];
+    for seed in seeds {
+        let failed = pinned(inout d, seed, in cfg, true);
+        if failed != 0 {
+            return failed;
+        }
+    }
+    0
+}
+
+fn undersized_quorum(inout d: Digest) -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(5);
+    cfg.quorum = QuorumKind::HalfFloor;
+    cfg.crashes = false;
+    cfg.partitions = false;
+    let seeds: [u64; 3] = [1, 2, 3];
+    for seed in seeds {
+        let failed = pinned(inout d, seed, in cfg, false);
+        if failed != 0 {
+            return failed;
+        }
+    }
+    0
+}
+
+fn snapshots(inout d: Digest) -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(5);
+    cfg.snapshot_threshold = 4;
+    cfg.duration_ns = 3000000000;
+    let seeds: [u64; 3] = [1, 4, 9];
+    for seed in seeds {
+        let failed = pinned(inout d, seed, in cfg, true);
+        if failed != 0 {
+            return failed;
+        }
+    }
+    0
+}
+
+fn membership(inout d: Digest) -> u64 eff [Ffi[DurableOs]] {
+    let mut cfg = default_cfg(5);
+    cfg.initial_members = 3;
+    cfg.membership_per_mille = 400;
+    cfg.min_members = 3;
+    cfg.snapshot_threshold = 4;
+    cfg.duration_ns = 3000000000;
+    let seeds: [u64; 2] = [1, 5];
+    for seed in seeds {
+        let failed = pinned(inout d, seed, in cfg, true);
+        if failed != 0 {
+            return failed;
+        }
+    }
+    0
+}
+
+fn durable(inout d: Digest) -> u64 eff [Ffi[DurableOs]] {
+    let mut memory = default_cfg(5);
+    memory.snapshot_threshold = 5;
+    let mut disks = memory;
+    disks.durable = true;
+    let in_memory = run_cluster(1, in memory);
+    let on_disk = run_cluster(1, in disks);
+    if in_memory.error.fault != RunFault::None || on_disk.error.fault != RunFault::None {
+        return FAILED_RUN;
+    }
+    if in_memory.digest != on_disk.digest {
+        return FAILED_DURABLE;
+    }
+    digest_report(inout d, in on_disk);
+    case_done(inout d);
+    let mut torn = default_cfg(5);
+    torn.durable = true;
+    torn.torn_crash_per_mille = 200;
+    torn.snapshot_threshold = 5;
+    let seeds: [u64; 2] = [1, 2];
+    for seed in seeds {
+        let failed = pinned(inout d, seed, in torn, true);
+        if failed != 0 {
+            return failed;
+        }
+    }
+    let mut unsafe_cfg = default_cfg(5);
+    unsafe_cfg.durable = true;
+    unsafe_cfg.torn_crash_per_mille = 400;
+    unsafe_cfg.reply_before_sync = true;
+    unsafe_cfg.propose_per_mille = 900;
+    pinned(inout d, 3, in unsafe_cfg, false)
+}
+
+// A refused configuration is digested as `Config("message")`.
+fn refused(inout d: Digest, in cfg: RaftCfg) -> u64 eff [Ffi[DurableOs]] {
+    let report = run_cluster(1, in cfg);
+    if report.error.fault != RunFault::Config {
+        return FAILED_REFUSAL;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    push_text(inout text, in "Config(\"");
+    config_message(inout text, report.error.code);
+    push_text(inout text, in "\")");
+    bytes(inout d, in text.as_slice());
+    case_done(inout d);
+    0
+}
+
+fn refusals(inout d: Digest) -> u64 eff [Ffi[DurableOs]] {
+    let no_nodes = default_cfg(0);
+    let mut inverted = default_cfg(5);
+    inverted.election_min_ns = 500;
+    inverted.election_max_ns = 100;
+    let mut batch = default_cfg(5);
+    batch.max_batch = 257;
+    let mut long_log = default_cfg(5);
+    long_log.snapshot_threshold = 4;
+    long_log.max_log = 300;
+    let mut no_members = default_cfg(5);
+    no_members.initial_members = 0;
+    let mut too_many = default_cfg(64);
+    too_many.membership_per_mille = 100;
+    let mut torn_in_memory = default_cfg(5);
+    torn_in_memory.torn_crash_per_mille = 50;
+    let configs: [RaftCfg; 7] = [
+        no_nodes, inverted, batch, long_log, no_members, too_many, torn_in_memory,
+    ];
+    for cfg in configs {
+        let failed = refused(inout d, in cfg);
+        if failed != 0 {
+            return failed;
+        }
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[DurableOs]] {
+    let mut d = new_digest();
+    let mut failed = default_five(inout d);
+    if failed == 0 {
+        failed = stressed_seven(inout d);
+    }
+    if failed == 0 {
+        failed = undersized_quorum(inout d);
+    }
+    if failed == 0 {
+        failed = snapshots(inout d);
+    }
+    if failed == 0 {
+        failed = membership(inout d);
+    }
+    if failed == 0 {
+        failed = durable(inout d);
+    }
+    if failed == 0 {
+        failed = refusals(inout d);
+    }
+    if failed == 0 && (d.hash != PIN_RAFT_HASH || d.cases != PIN_RAFT_CASES) {
+        failed = FAILED_PIN;
+    }
+    failed
+}

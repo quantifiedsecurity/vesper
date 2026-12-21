@@ -1,0 +1,181 @@
+// SQL over the store's tables as a transaction sees them: `Store::query` and
+// `Store::query_vectorized` of crates/vesper-quarry/src/store/mod.rs. The
+// statement is prepared and optimized against the catalog, each table its
+// plan reads is scanned in name order with rows in row-id order, and the
+// result comes from the row or the vectorized executor.
+use @vesper/quarry::sql::{
+    MAX_BATCH,
+    SqlColumn,
+    SqlLimits,
+    SqlParams,
+    SqlRows,
+    SqlStatement,
+    sql_data_end,
+    sql_data_row,
+    sql_data_table,
+    sql_data_value,
+    sql_prepare,
+    sql_run,
+    sql_run_vectorized,
+    sql_table_count,
+    sql_table_name,
+};
+use @vesper/quarry-catalog::meta_find_table;
+use @vesper/quarry-error::StoreError;
+use @vesper/quarry-txn::{Cell, TAG_BYTES, TAG_NULL, TAG_TEXT};
+use self::ddl::catalog_of;
+use self::front::{Rows, scan_index};
+use self::names::sql_error;
+use self::store::{Store, Txn, check_store, check_usable};
+
+// The codes of `ErrorKind::Unknown` and `ErrorKind::Limit` in
+// `StoreError::sql`.
+const SQL_UNKNOWN: u64 = 1;
+const SQL_LIMIT: u64 = 5;
+const NOT_FOUND: u64 = 18446744073709551615;
+// Words of an output value: tag, word or offset, length.
+const VALUE_WORDS: u64 = 3;
+const VALUE_PAYLOAD: u64 = 1;
+const VALUE_LENGTH: u64 = 2;
+const BAD_BATCH: Str = "batch size out of range";
+const NO_TABLE: Str = "data table";
+
+// The result of a query: `count` rows of `columns.len()` cells each. Column
+// names and text and bytes values are ranges of `bytes`. `work` is the
+// executor's work counter.
+pub affine struct QueryRows {
+    pub columns: ChunkSeq[SqlColumn],
+    pub count: u64,
+    pub cells: ChunkSeq[Cell],
+    pub bytes: ChunkSeq[u8],
+    pub work: u64,
+}
+
+fn failed(code: u64, in msg: ChunkSeq[u8]) -> StoreError {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in msg.as_slice());
+    sql_error(code, sink message)
+}
+
+fn plain_failure(code: u64, in what: Str) -> StoreError {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in what.as_bytes());
+    sql_error(code, sink message)
+}
+
+// Adds the rows of a scan as the current table's data.
+fn add_rows(inout st: SqlStatement, in rows: Rows) {
+    let width = rows.width;
+    for r in 0..rows.ids.len() {
+        sql_data_row(inout st, width);
+        for c in 0..width {
+            let cell = match rows.cells.try_get(r *% width +% c) {
+                Option::Some(cell) => cell,
+                Option::None => Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 },
+            };
+            if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
+                let mut value = ChunkSeq::new[u8]();
+                for i in 0..cell.len {
+                    value.push(rows.bytes.try_get(cell.off +% i).unwrap_or(0));
+                }
+                sql_data_value(inout st, cell.tag, 0, in value.as_slice());
+            } else {
+                sql_data_value(inout st, cell.tag, cell.word, in "".as_bytes());
+            }
+        }
+    }
+}
+
+// Prepares `sql` and gives it the rows of the tables it reads.
+fn load(
+    inout s: Store,
+    in txn: Txn,
+    in sql: Slice[u8],
+    in params: SqlParams,
+    limits: SqlLimits,
+) -> Result[SqlStatement, StoreError] eff [Ffi[QuarryOs]] {
+    let catalog = catalog_of(in s.meta);
+    let mut st = sql_prepare(in catalog, in sql, in params, limits);
+    if st.err != 0 {
+        return Result::Err(failed(st.err -% 1, in st.msg));
+    }
+    for k in 0..sql_table_count(in st) {
+        check_usable(in s)?;
+        check_store(in s, in txn)?;
+        let name = sql_table_name(in st, k);
+        let t = meta_find_table(in s.meta, in name.as_slice());
+        if t == NOT_FOUND {
+            return Result::Err(plain_failure(SQL_UNKNOWN, in NO_TABLE));
+        }
+        let rows = scan_index(inout s, in txn, t)?;
+        sql_data_table(inout st, k);
+        add_rows(inout st, in rows);
+        if !sql_data_end(inout st) {
+            return Result::Err(failed(st.err -% 1, in st.msg));
+        }
+    }
+    Result::Ok(st)
+}
+
+// The result rows as cells.
+fn collect(in ran: SqlRows) -> Result[QueryRows, StoreError] {
+    if ran.err != 0 {
+        return Result::Err(failed(ran.err -% 1, in ran.msg));
+    }
+    let mut cells = ChunkSeq::new[Cell]();
+    let count = ran.values.len() / VALUE_WORDS;
+    for i in 0..count {
+        let at = i *% VALUE_WORDS;
+        let tag = ran.values.try_get(at).unwrap_or(0);
+        let a = ran.values.try_get(at +% VALUE_PAYLOAD).unwrap_or(0);
+        let b = ran.values.try_get(at +% VALUE_LENGTH).unwrap_or(0);
+        cells.push(
+            if tag == TAG_TEXT || tag == TAG_BYTES {
+                Cell { tag, word: 0, off: a, len: b }
+            } else {
+                Cell { tag, word: a, off: 0, len: 0 }
+            }
+        );
+    }
+    let mut result = QueryRows {
+        columns: ChunkSeq::new[SqlColumn](),
+        count: ran.rows,
+        cells,
+        bytes: ChunkSeq::new[u8](),
+        work: ran.work,
+    };
+    result.columns.extend(in ran.columns.as_slice());
+    result.bytes.extend(in ran.pool.as_slice());
+    Result::Ok(result)
+}
+
+// Prepares `sql` against the catalog and runs it (row executor, optimized
+// plan) over the transaction's snapshot.
+pub fn store_query(
+    inout s: Store,
+    in txn: Txn,
+    in sql: Slice[u8],
+    in params: SqlParams,
+    limits: SqlLimits,
+) -> Result[QueryRows, StoreError] eff [Ffi[QuarryOs]] {
+    let st = load(inout s, in txn, in sql, in params, limits)?;
+    let ran = sql_run(sink st);
+    collect(in ran)
+}
+
+// As `store_query`, with the vectorized executor and batches of `batch` rows.
+pub fn store_query_vectorized(
+    inout s: Store,
+    in txn: Txn,
+    in sql: Slice[u8],
+    in params: SqlParams,
+    limits: SqlLimits,
+    batch: u64,
+) -> Result[QueryRows, StoreError] eff [Ffi[QuarryOs]] {
+    if batch == 0 || batch > MAX_BATCH {
+        return Result::Err(plain_failure(SQL_LIMIT, in BAD_BATCH));
+    }
+    let st = load(inout s, in txn, in sql, in params, limits)?;
+    let ran = sql_run_vectorized(sink st, batch);
+    collect(in ran)
+}

@@ -33,7 +33,10 @@ position s61f09fa680 w0,5 @09b8a1e136e155e7 n9 -> err w4,0
   arguments and result are one row.
 - A token is `n<hex>` (one word: a scalar or a one-word value),
   `w<hex>,<hex>,...` (words: a struct or enum in its export-ABI layout, or a
-  `Slice[u64]`), `s<hex>` (the bytes of a string or byte slice), or `@<id>`.
+  `Slice[u64]`), `s<hex>` (the bytes of a string or byte slice),
+  `z<len>[,<offset>:<hex>]...` (a byte slice of `len` bytes that is zero
+  outside the runs listed, all numbers in hex, so a guest memory image fits in a
+  golden), or `@<id>`.
 - A token longer than 48 characters is a blob, `@<FNV-1a 64 of the token>`,
   defined once on an `@` line.
 - The words are the export ABI's (see [porting a crate](porting-a-crate.md)),
@@ -68,7 +71,9 @@ the handle it finds by its number.
 `data/span.calls` and `mutants.json`. The package depends on the crate's
 Vesper package and on `@vesper-test/golden` (`packages/vesper-test-golden`:
 `index`, `call`, `arg`, `result`, the decoders `decode_word(s)` and
-`decode_bytes`, the writers `push_word(s)` and `push_bytes`, and `matches`).
+`decode_bytes`, the writers `push_word(s)`, `push_bytes` and `push_buffer`,
+and `matches`). `push_buffer` writes a buffer a call left behind, and compares it
+with the recorded `z` token where the recording has one.
 `include_str("data/<name>.calls")` embeds the golden, so a replay test reads
 no files.
 
@@ -357,6 +362,7 @@ single-file builds, and `build --lib` with its interface and binding.
 `tests/cli/stage2-exe-7` replays `vesper check --json` and `vesper run` of the continuation fission example and its 28 variants (rejected loans, reapers and projections, forwarded and stateful handlers). No Rust compiler answers these sources, so the rows come from the Stage 2 compiler of bootstrap release 1; an image build of the three valid ones is not recorded.
 `tests/cli/cross-vsys` is not a recording either: it builds each `.vsys` fixture of `tests/fixtures/stage2_executable` for `x86_64`, `aarch64` and `riscv64` Linux and for `aarch64` macOS, which the host's `cc` cannot link, with the test program itself as the `--linker`. `data/links.golden` holds, per build, the arguments of every compile and of the link (directories dropped) and the first 20 bytes of the linked object, which name its format and machine.
 `tests/cli/windows-unwind` is not a recording: it emits each `tests/fixtures/stage2_executable` fixture as an `x86_64-pc-windows-msvc` object with the compiler under test and checks the Win64 exception metadata of the object (every `.pdata` row and `.xdata` unwind record must describe the prologue bytes it covers, every global function must be covered, every indirect call must go through a local cell), then requires hand-damaged copies of one object to be refused. `goldens.axl` runs it with the other command-line packages because `data/fixtures.golden` lists the fixtures.
+`tests/cli/std-driver` is not a recording: it runs the sample I/O driver (`crates/vesper-std-driver/vesper`) over `@vesper-std/fs`, `process` and `env` on the sources under `data/tree`, with the test program itself as the compiler the driver spawns, and compares the report with `data/report.golden`. The Platforms macOS and Windows jobs run it too.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C

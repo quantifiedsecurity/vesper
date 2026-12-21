@@ -12,14 +12,14 @@ const PARTS: &[&str] = &[
     "boot/src/lib",
     "hotset/src/lib",
     "virtqueue/src/lib",
-    "src/seccomp",
-    "src/guest_mem",
+    "core/src/seccomp",
+    "core/src/guest_mem",
     "block/src/lib",
     "net/src/lib",
     "vsock/src/lib",
-    "src/vmgenid",
+    "core/src/vmgenid",
     "mmio/src/lib",
-    "src/fork",
+    "core/src/fork",
     "snapshot/src/lib",
 ];
 

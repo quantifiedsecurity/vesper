@@ -1,0 +1,482 @@
+// The log on a simulated disk that loses power, and on damaged files.
+use @vesper/chorus::simnet::{sm_chance, sm_next, sm_range};
+use @vesper/chorus-durable::{
+    DurableLog,
+    Entry,
+    ErrorKind,
+    MAX_SNAPSHOT_ENTRIES,
+    Opened,
+    PersistentState,
+    StorageError,
+    append,
+    clone_state,
+    empty_state,
+    full_log,
+    install,
+    last_index,
+    new_sim_disk,
+    open_sim,
+    persist,
+    persist_unsynced,
+    same_state,
+    set_term_vote,
+    sim_corrupt,
+    sim_crash,
+    sim_power_fail_after,
+    sim_read,
+    sim_reopen,
+    sim_sync,
+    sim_truncate,
+    sync,
+};
+use self::states::{between, entry_at, log_between, mutate, vote_word};
+
+const SEEDS: u64 = 300;
+// Per mille: how often a persist is cut short by a power failure, how often the
+// power fails after a completed one, and how often damage also cuts the file.
+const TORN_PER_MILLE: u64 = 250;
+const AFTER_PERSIST_PER_MILLE: u64 = 100;
+const CUT_PER_MILLE: u64 = 300;
+// The persists of one torn run and of one run that fails inside replacements,
+// the most writes before such a failure, and the rounds of random damage.
+const TORN_PERSISTS: u64 = 120;
+const REPLACEMENT_PERSISTS: u64 = 60;
+const MAX_WRITES_BEFORE_FAILURE: u64 = 12;
+const DAMAGE_ROUNDS: u64 = 3000;
+const DAMAGE_SEED: u64 = 9;
+// The least a sweep must hit for its checks to mean something.
+const MIN_CRASHES: u64 = 1000;
+const MIN_FAILURES: u64 = 1000;
+// Seeds the draws of the sweep that fails inside atomic replacements.
+const REPLACEMENT_SEED_MASK: u64 = 2672;
+const RECORD_LEN: u64 = 32;
+const LOG_HEADER_LEN: u64 = 16;
+// A byte in the term of a log record.
+const RECORD_BODY_AT: u64 = 12;
+
+// A log on a fresh simulated disk, or nothing when it does not open: every
+// caller treats that as a failed check.
+fn fresh(seed: u64) -> Result[Opened, StorageError] eff [Ffi[DurableOs]] {
+    open_sim(new_sim_disk(seed))
+}
+
+// Loses power and recovers; false if the log does not recover.
+fn power_cycle(inout log: DurableLog) -> bool eff [Ffi[DurableOs]] {
+    sim_crash(inout log.disk.sim);
+    match sim_reopen(inout log) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+affine struct Tally {
+    crashes: u64,
+    lost: u64,
+    torn: u64,
+    dir_ops: u64,
+    rewrites: u64,
+    partial: u64,
+}
+
+// Persists random states and fails the power after some of the writes,
+// before the log sync: what comes back keeps everything synced.
+fn torn_persists(seed: u64, inout tally: Tally) -> bool eff [Ffi[DurableOs]] {
+    let mut rng = seed;
+    let mut log = match fresh(seed) {
+        Result::Ok(o) => o.log,
+        Result::Err(_) => return false,
+    };
+    let mut synced = empty_state();
+    for _ in 0..TORN_PERSISTS {
+        let target = mutate(inout rng, in synced);
+        if sm_chance(inout rng, TORN_PER_MILLE) {
+            match persist_unsynced(inout log, in target) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return false,
+            }
+            sim_crash(inout log.disk.sim);
+            let recovery = match sim_reopen(inout log) {
+                Result::Ok(r) => r,
+                Result::Err(_) => return false,
+            };
+            tally.crashes = tally.crashes +% 1;
+            if recovery.rewrote_log {
+                tally.rewrites = tally.rewrites +% 1;
+            }
+            let got = clone_state(in log.persisted);
+            if !between(in synced, in target, in got) {
+                return false;
+            }
+            if !same_state(in got, in synced) && !same_state(in got, in target) {
+                tally.partial = tally.partial +% 1;
+            }
+            synced = got;
+        } else {
+            match persist(inout log, in target) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return false,
+            }
+            synced = target;
+            // Power fails after a completed persist: nothing is lost.
+            if sm_chance(inout rng, AFTER_PERSIST_PER_MILLE)
+                && (!power_cycle(inout log) || !same_state(in log.persisted, in synced))
+            {
+                return false;
+            }
+        }
+        if !same_state(in log.persisted, in synced) {
+            return false;
+        }
+    }
+    let stats = log.disk.sim.stats;
+    tally.lost = tally.lost +% stats.lost_bytes;
+    tally.torn = tally.torn +% stats.torn_bytes;
+    tally.dir_ops = tally.dir_ops +% stats.lost_dir_ops;
+    true
+}
+
+pub fn power_failures_keep_synced_state() -> bool eff [Ffi[DurableOs]] {
+    let mut tally = Tally { crashes: 0, lost: 0, torn: 0, dir_ops: 0, rewrites: 0, partial: 0 };
+    for seed in 0..SEEDS {
+        if !torn_persists(seed, inout tally) {
+            return false;
+        }
+    }
+    tally.crashes > MIN_CRASHES
+        && tally.partial > 0
+        && tally.lost > 0
+        && tally.torn > 0
+        && tally.rewrites > 0
+}
+
+affine struct Outcomes {
+    failures: u64,
+    old: u64,
+    new: u64,
+    mixed: u64,
+}
+
+// Fails the power inside a persist's atomic replacements: every file is the
+// old or the new version.
+fn torn_replacements(seed: u64, inout seen: Outcomes) -> bool eff [Ffi[DurableOs]] {
+    let mut rng = seed ^ REPLACEMENT_SEED_MASK;
+    let mut log = match fresh(seed) {
+        Result::Ok(o) => o.log,
+        Result::Err(_) => return false,
+    };
+    let mut synced = empty_state();
+    for _ in 0..REPLACEMENT_PERSISTS {
+        let target = mutate(inout rng, in synced);
+        let ops = sm_range(inout rng, 0, MAX_WRITES_BEFORE_FAILURE);
+        sim_power_fail_after(inout log.disk.sim, ops);
+        match persist(inout log, in target) {
+            Result::Ok(_) => {
+                synced = target;
+                if !power_cycle(inout log) || !same_state(in log.persisted, in synced) {
+                    return false;
+                }
+            },
+            Result::Err(e) => {
+                match e.kind {
+                    ErrorKind::StorageIo => {},
+                    _ => return false,
+                }
+                seen.failures = seen.failures +% 1;
+                if !power_cycle(inout log) {
+                    return false;
+                }
+                let got = clone_state(in log.persisted);
+                // The term, vote and snapshot point each come from one of the
+                // two states, and the log is the old one or a prefix of the
+                // new one that keeps what they share.
+                if !log_between(in synced, in target, in got)
+                    || (got.term != synced.term && got.term != target.term)
+                    || (got.snapshot_index != synced.snapshot_index
+                        && got.snapshot_index != target.snapshot_index)
+                    || (vote_word(got.voted_for) != vote_word(synced.voted_for)
+                        && vote_word(got.voted_for) != vote_word(target.voted_for))
+                {
+                    return false;
+                }
+                if same_state(in got, in synced) {
+                    seen.old = seen.old +% 1;
+                } else if same_state(in got, in target) {
+                    seen.new = seen.new +% 1;
+                } else {
+                    seen.mixed = seen.mixed +% 1;
+                }
+                synced = got;
+            },
+        }
+    }
+    true
+}
+
+pub fn power_failures_inside_replacements() -> bool eff [Ffi[DurableOs]] {
+    let mut seen = Outcomes { failures: 0, old: 0, new: 0, mixed: 0 };
+    for seed in 0..SEEDS {
+        if !torn_replacements(seed, inout seen) {
+            return false;
+        }
+    }
+    seen.failures > MIN_FAILURES && seen.old > 0 && seen.new > 0 && seen.mixed > 0
+}
+
+fn entries(in terms: Slice[u64], from: u64) -> ChunkSeq[Entry] {
+    let mut log = ChunkSeq::new[Entry]();
+    let mut cmd = from;
+    for term in terms {
+        log.push(Entry { term, cmd });
+        cmd = cmd +% 1;
+    }
+    log
+}
+
+fn prefix(in log: Slice[Entry], from: u64, to: u64) -> ChunkSeq[Entry] {
+    let mut copied = ChunkSeq::new[Entry]();
+    for i in from..to {
+        copied.push(entry_at(in log, i));
+    }
+    copied
+}
+
+// A log with a vote, a snapshot of two entries and five entries after it.
+fn built(inout log: DurableLog) -> bool eff [Ffi[DurableOs]] {
+    let mut terms = ChunkSeq::new[u64]();
+    terms.push(1);
+    terms.push(1);
+    terms.push(2);
+    terms.push(2);
+    let first = entries(in terms.as_slice(), 1);
+    match set_term_vote(inout log, 2, Option::Some(0)) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    match append(inout log, in first.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    match sync(inout log) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let full = full_log(in log.persisted);
+    let image = prefix(in full.as_slice(), 0, 2);
+    let rest = prefix(in full.as_slice(), 2, full.len());
+    match install(inout log, 2, 1, in image.as_slice(), in rest.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let mut later = ChunkSeq::new[u64]();
+    later.push(2);
+    later.push(2);
+    later.push(2);
+    let more = entries(in later.as_slice(), 5);
+    match append(inout log, in more.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    match sync(inout log) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn damage(inout log.{disk.sim}: DurableLog, in name: Str, at: u64, mask: u8) -> bool {
+    match sim_corrupt(inout log.disk.sim, in name, at, mask) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn refused_as_corrupt(inout log: DurableLog) -> bool eff [Ffi[DurableOs]] {
+    match sim_reopen(inout log) {
+        Result::Ok(_) => false,
+        Result::Err(e) => match e.kind {
+            ErrorKind::StorageCorrupt => true,
+            _ => false,
+        },
+    }
+}
+
+fn file_len(in log: DurableLog, in name: Str) -> u64 {
+    match sim_read(in log.disk.sim, in name) {
+        Option::Some(bytes) => bytes.len(),
+        Option::None => 0,
+    }
+}
+
+fn corrupt_byte_is_refused(in name: Str, at: u64) -> bool eff [Ffi[DurableOs]] {
+    let mut log = match fresh(1) {
+        Result::Ok(o) => o.log,
+        Result::Err(_) => return false,
+    };
+    built(inout log) && damage(inout log, in name, at, 64) && refused_as_corrupt(inout log)
+}
+
+fn damaged_records_are_refused() -> bool eff [Ffi[DurableOs]] {
+    if !corrupt_byte_is_refused(in "meta", 6)
+        || !corrupt_byte_is_refused(in "snapshot", 10)
+        || !corrupt_byte_is_refused(in "snapshot", 30)
+        || !corrupt_byte_is_refused(in "log", 2)
+        // A damaged record with valid records after it is not a torn tail.
+    || !corrupt_byte_is_refused(in "log", LOG_HEADER_LEN +% RECORD_LEN +% RECORD_BODY_AT) {
+        return false;
+    }
+    // Two consecutive damaged records with valid ones after them.
+    let mut log = match fresh(1) {
+        Result::Ok(o) => o.log,
+        Result::Err(_) => return false,
+    };
+    built(inout log)
+        && damage(inout log, in "log", LOG_HEADER_LEN +% RECORD_LEN +% RECORD_BODY_AT, 64)
+        && damage(inout log, in "log", LOG_HEADER_LEN +% 2 *% RECORD_LEN +% RECORD_BODY_AT, 64)
+        && refused_as_corrupt(inout log)
+}
+
+// An image too large to recover is refused before anything is written.
+fn oversized_image_is_refused() -> bool eff [Ffi[DurableOs]] {
+    let mut log = match fresh(2) {
+        Result::Ok(o) => o.log,
+        Result::Err(_) => return false,
+    };
+    let empty = ChunkSeq::new[Entry]();
+    let none = ChunkSeq::new[Entry]();
+    match install(
+        inout log,
+        MAX_SNAPSHOT_ENTRIES +% 1,
+        1,
+        in empty.as_slice(),
+        in none.as_slice(),
+    ) {
+        Result::Ok(_) => false,
+        Result::Err(e) => match e.kind {
+            ErrorKind::StorageInvalid => true,
+            _ => false,
+        },
+    }
+}
+
+// A damaged last record is a torn tail: dropped, the rest kept.
+fn torn_tail_is_dropped() -> bool eff [Ffi[DurableOs]] {
+    let mut log = match fresh(1) {
+        Result::Ok(o) => o.log,
+        Result::Err(_) => return false,
+    };
+    if !built(inout log) {
+        return false;
+    }
+    let len = file_len(in log, in "log");
+    if len < 3 || !damage(inout log, in "log", len -% 3, 1) {
+        return false;
+    }
+    match sim_reopen(inout log) {
+        Result::Ok(r) => r.torn_bytes == RECORD_LEN && r.rewrote_log && last_index(in log) == 6,
+        Result::Err(_) => false,
+    }
+}
+
+fn file_name(i: u64) -> Str {
+    if i == 0 {
+        "meta"
+    } else if i == 1 {
+        "snapshot"
+    } else {
+        "log"
+    }
+}
+
+// Random bytes in every file never crash recovery, and whatever it accepts
+// is consistent.
+fn random_damage_is_survived() -> bool eff [Ffi[DurableOs]] {
+    let mut rng: u64 = DAMAGE_SEED;
+    for i in 0..DAMAGE_ROUNDS {
+        let mut log = match fresh(1) {
+            Result::Ok(o) => o.log,
+            Result::Err(_) => return false,
+        };
+        if !built(inout log) {
+            return false;
+        }
+        let name = file_name(i % 3);
+        let n = file_len(in log, in name);
+        if n == 0 {
+            return false;
+        }
+        let damaged = sm_range(inout rng, 1, 4);
+        for _ in 0..damaged {
+            let at = sm_range(inout rng, 0, n -% 1);
+            let mask = wrapping_u8(sm_next(inout rng)) | 1;
+            if !damage(inout log, in name, at, mask) {
+                return false;
+            }
+        }
+        if sm_chance(inout rng, CUT_PER_MILLE) {
+            let cut = sm_range(inout rng, 0, n);
+            match sim_truncate(inout log.disk.sim, in name, cut) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return false,
+            }
+            match sim_sync(inout log.disk.sim, in name) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return false,
+            }
+        }
+        match sim_reopen(inout log) {
+            Result::Ok(_) => {
+                if log.persisted.snapshot_image.len() != log.persisted.snapshot_index {
+                    return false;
+                }
+            },
+            Result::Err(_) => {},
+        }
+    }
+    true
+}
+
+pub fn damaged_files_are_typed_errors() -> bool eff [Ffi[DurableOs]] {
+    damaged_records_are_refused()
+        && oversized_image_is_refused()
+        && torn_tail_is_dropped()
+        && random_damage_is_survived()
+}
+
+// A disk that loses a synced record (a lying fsync) is not mistaken for a
+// torn write: the recovered state is outside what a torn write can leave.
+pub fn losing_synced_entries_is_detected() -> bool eff [Ffi[DurableOs]] {
+    let mut log = match fresh(3) {
+        Result::Ok(o) => o.log,
+        Result::Err(_) => return false,
+    };
+    let mut terms = ChunkSeq::new[u64]();
+    terms.push(1);
+    terms.push(1);
+    terms.push(1);
+    let first = entries(in terms.as_slice(), 1);
+    match append(inout log, in first.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    match sync(inout log) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let synced = clone_state(in log.persisted);
+    let n = file_len(in log, in "log");
+    if n < RECORD_LEN {
+        return false;
+    }
+    match sim_truncate(inout log.disk.sim, in "log", n -% RECORD_LEN) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    match sim_sync(inout log.disk.sim, in "log") {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    match sim_reopen(inout log) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    !same_state(in log.persisted, in synced) && !between(in synced, in synced, in log.persisted)
+}

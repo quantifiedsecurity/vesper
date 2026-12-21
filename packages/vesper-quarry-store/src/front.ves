@@ -1,0 +1,778 @@
+// The row operations of an open transaction: `Store::update`, `delete`,
+// `get`, `scan`, `lookup` and `lookup_range` of
+// crates/vesper-quarry/src/store/mod.rs, with `read_tree` and `walk`.
+use @vesper/quarry-catalog::{
+    Meta,
+    meta_column_count,
+    meta_column_type,
+    meta_find_index,
+    meta_find_table,
+    meta_index_column,
+    meta_index_root,
+    meta_index_table,
+    meta_table_id,
+    meta_table_root,
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt, store_error};
+use @vesper/quarry-tree::{Fault, Key, TreeError};
+use @vesper/quarry-tree::entries::{Entries, entries_len, entries_new, is_tomb, key_at, push_entry};
+use @vesper/quarry-tree::index::{compare, prefix};
+use @vesper/quarry-tree::leaf::{
+    COL_FIRST,
+    COL_KIND,
+    COL_LENGTH,
+    COL_NULL,
+    COL_VAR,
+    COL_WORDS,
+    HEAD_WORDS,
+};
+use @vesper/quarry-tree::page_format::{KIND_INTERNAL, KIND_LEAF};
+use @vesper/quarry-tree::pages::{internal_child, kind, leaf_decode, level, route, sibling};
+use @vesper/quarry-txn::{
+    Cell,
+    ERR_CONFLICT,
+    ERR_LIMIT,
+    ERR_NOT_FOUND,
+    ERR_OVERFLOW,
+    ERR_STATE,
+    Ent,
+    FLAG_PUT,
+    LOCK_DONE,
+    OK,
+    TAG_BYTES,
+    TAG_NULL,
+    TAG_TEXT,
+    TAG_U64,
+};
+use self::core::{core_copy, number_error, push_number};
+use self::names::identifier;
+use self::ops::{find_table_idx, store_validate_row, validate_cell_ranges};
+use self::store::{
+    Isolation,
+    Store,
+    Txn,
+    check_store,
+    check_usable,
+    poisons,
+    set_insert,
+    txn_outcome_error,
+};
+
+const NOT_FOUND: u64 = 18446744073709551615;
+const MAX_KEY_WORD: u64 = 18446744073709551615;
+// `walk_range` visits every version in range; a read that stops at the first
+// version a snapshot sees passes the snapshot instead.
+const VISIT_ALL: u64 = 18446744073709551615;
+const NO_LEVEL: u64 = 18446744073709551615;
+const BAD_LEVEL: Str = "B+Tree: child level";
+const BAD_KIND: Str = "B+Tree: unexpected page kind";
+const NO_END: Str = "B+Tree: walk does not terminate";
+const NOT_ACTIVE: Str = "transaction is not active";
+
+// A row the transaction sees, or none.
+pub affine struct Row {
+    pub found: bool,
+    pub cells: ChunkSeq[Cell],
+    pub bytes: ChunkSeq[u8],
+}
+
+// Rows by ascending row id: `width` cells each in `cells`.
+pub affine struct Rows {
+    pub ids: ChunkSeq[u64],
+    pub cells: ChunkSeq[Cell],
+    pub bytes: ChunkSeq[u8],
+    pub width: u64,
+}
+
+fn no_row() -> Row {
+    Row { found: false, cells: ChunkSeq::new[Cell](), bytes: ChunkSeq::new[u8]() }
+}
+
+fn rows_new(width: u64) -> Rows {
+    Rows {
+        ids: ChunkSeq::new[u64](),
+        cells: ChunkSeq::new[Cell](),
+        bytes: ChunkSeq::new[u8](),
+        width,
+    }
+}
+
+fn tree_to_store(err: TreeError) -> StoreError {
+    match err.fault {
+        Fault::TreeCorrupt => store_error(StoreErrorKind::Corrupt, in err.what),
+        _ => store_error(StoreErrorKind::Limit, in err.what),
+    }
+}
+
+fn key_before(a: Key, b: Key) -> bool {
+    a.rowid < b.rowid || (a.rowid == b.rowid && a.inv_ts < b.inv_ts)
+}
+
+// Loads `page`, and poisons the store on a failure that does.
+fn read_page(inout s: Store, page: u64) -> Result[ChunkSeq[u8], StoreError] eff [Ffi[QuarryOs]] {
+    match core_copy(inout s.core, page) {
+        Result::Ok(bytes) => Result::Ok(bytes),
+        Result::Err(e) => {
+            if poisons(e.kind) {
+                s.poisoned = true;
+            }
+            Result::Err(e)
+        },
+    }
+}
+
+// The entries of the tree at `root` with `lo <= key <= hi` in key order,
+// ending with the first one at or below `stop` (`VISIT_ALL`: none). Pages
+// are read in the order the Rust store latches them: down to the leaf of `lo`,
+// then along the sibling chain. The page read before is the most recently
+// used one, so loading the next cannot evict it: a pool has at least four
+// frames.
+fn walk_range(
+    inout s: Store,
+    root: u64,
+    ncols: u64,
+    lo: Key,
+    hi: Key,
+    stop: u64,
+) -> Result[Entries, StoreError] eff [Ffi[QuarryOs]] {
+    let mut found = entries_new(ncols);
+    let mut bytes = read_page(inout s, root)?;
+    let mut expect = NO_LEVEL;
+    let mut steps: u64 = 0;
+    while steps <= s.core.page_count +% 1 {
+        steps = steps +% 1;
+        if expect != NO_LEVEL && expect != level(in bytes.as_slice()) {
+            return Result::Err(poisoned_corrupt(inout s, BAD_LEVEL));
+        }
+        let what = kind(in bytes.as_slice());
+        let mut next: u64 = 0;
+        if what == KIND_INTERNAL {
+            expect = level(in bytes.as_slice()) -% 1;
+            let at = route(in bytes.as_slice(), lo);
+            next = internal_child(in bytes.as_slice(), at);
+        } else if what == KIND_LEAF {
+            let decoded = match leaf_decode(in bytes.as_slice()) {
+                Result::Ok(d) => d,
+                Result::Err(e) => {
+                    let failure = tree_to_store(e);
+                    if poisons(failure.kind) {
+                        s.poisoned = true;
+                    }
+                    return Result::Err(failure);
+                },
+            };
+            let entries = decoded.entries;
+            for i in 0..entries_len(in entries) {
+                let k = key_at(in entries, i);
+                if key_before(k, lo) {
+                    continue;
+                }
+                if key_before(hi, k) {
+                    return Result::Ok(found);
+                }
+                push_entry(inout found, in entries, i);
+                if stop != VISIT_ALL && ~k.inv_ts <= stop {
+                    return Result::Ok(found);
+                }
+            }
+            next = sibling(in bytes.as_slice());
+            if next == 0 {
+                return Result::Ok(found);
+            }
+            expect = 0;
+        } else {
+            return Result::Err(poisoned_corrupt(inout s, BAD_KIND));
+        }
+        bytes = read_page(inout s, next)?;
+    }
+    Result::Err(poisoned_corrupt(inout s, NO_END))
+}
+
+fn poisoned_corrupt(inout s.{poisoned}: Store, what: Str) -> StoreError {
+    s.poisoned = true;
+    corrupt(in what)
+}
+
+fn table_tag(in meta: Meta, t: u64, column: u64) -> u64 {
+    meta_column_type(in meta, t, column) +% TAG_U64
+}
+
+// The cells of entry `i`, appending its variable-width bytes to `bytes`.
+fn push_values(
+    in meta: Meta,
+    t: u64,
+    in e: Entries,
+    i: u64,
+    inout cells: ChunkSeq[Cell],
+    inout bytes: ChunkSeq[u8],
+) {
+    let stride = HEAD_WORDS +% (COL_WORDS *% e.ncols);
+    for c in 0..e.ncols {
+        let at = (i *% stride) +% HEAD_WORDS +% (COL_WORDS *% c);
+        let kind = e.flat.try_get(at +% COL_KIND).unwrap_or(COL_NULL);
+        let first = e.flat.try_get(at +% COL_FIRST).unwrap_or(0);
+        let len = e.flat.try_get(at +% COL_LENGTH).unwrap_or(0);
+        if kind == COL_NULL {
+            cells.push(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
+        } else if kind == COL_VAR {
+            cells.push(Cell { tag: table_tag(in meta, t, c), word: 0, off: bytes.len(), len });
+            bytes.extend(in e.pool[first..first +% len]);
+        } else {
+            cells.push(Cell { tag: table_tag(in meta, t, c), word: first, off: 0, len: 0 });
+        }
+    }
+}
+
+// Appends `count` cells of `source` from `at`, moving their byte ranges.
+fn push_cells(
+    in source: ChunkSeq[Cell],
+    in source_bytes: ChunkSeq[u8],
+    at: u64,
+    count: u64,
+    inout cells: ChunkSeq[Cell],
+    inout bytes: ChunkSeq[u8],
+) {
+    for c in 0..count {
+        let cell = source.try_get(at +% c)
+            .unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
+        if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
+            cells.push(Cell { tag: cell.tag, word: cell.word, off: bytes.len(), len: cell.len });
+            bytes.extend(in source_bytes[cell.off..cell.off +% cell.len]);
+        } else {
+            // A fixed-width cell has no bytes; its offset into the source
+            // arena would be out of range in `bytes`.
+            cells.push(Cell { tag: cell.tag, word: cell.word, off: 0, len: 0 });
+        }
+    }
+}
+
+// The versions of row `rowid` of table `t`, newest first, ending with the
+// one `snapshot` sees.
+fn row_versions(inout s: Store, t: u64, rowid: u64, snapshot: u64) -> Result[Entries, StoreError]
+    eff [Ffi[QuarryOs]] {
+    let root = meta_table_root(in s.meta, t);
+    let ncols = meta_column_count(in s.meta, t);
+    let lo = Key { rowid, inv_ts: 0 };
+    let hi = Key { rowid, inv_ts: MAX_KEY_WORD };
+    walk_range(inout s, root, ncols, lo, hi, snapshot)
+}
+
+// The row's values at `snapshot`, if it may be written.
+fn check_writable(
+    inout s: Store,
+    t: u64,
+    rowid: u64,
+    snapshot: u64,
+    inout cells: ChunkSeq[Cell],
+    inout bytes: ChunkSeq[u8],
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let found = row_versions(inout s, t, rowid, snapshot)?;
+    let n = entries_len(in found);
+    if n > 0 && ~key_at(in found, 0).inv_ts > snapshot {
+        return Result::Err(number_error(
+            StoreErrorKind::Conflict,
+            in "row ",
+            rowid,
+            in " has a version committed after this snapshot (first committer wins)",
+        ));
+    }
+    if n > 0 {
+        let last = n -% 1;
+        if ~key_at(in found, last).inv_ts <= snapshot && !is_tomb(in found, last) {
+            push_values(in s.meta, t, in found, last, inout cells, inout bytes);
+            return Result::Ok(true);
+        }
+    }
+    Result::Err(number_error(StoreErrorKind::NotFound, in "row ", rowid, in ""))
+}
+
+// The errors of `Txns::lock_write`.
+fn lock_error(code: u64, owner: u64, rowid: u64) -> StoreError {
+    if code == ERR_CONFLICT {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "row ".as_bytes());
+        push_number(inout message, rowid);
+        message.extend(in " is locked by transaction ".as_bytes());
+        push_number(inout message, owner);
+        return StoreError { kind: StoreErrorKind::Conflict, sql: 0, message };
+    }
+    if code == ERR_NOT_FOUND {
+        return store_error(StoreErrorKind::NotFound, in "row deleted by this transaction");
+    }
+    if code == ERR_LIMIT {
+        return store_error(StoreErrorKind::Limit, in "transaction write limit");
+    }
+    if code == ERR_OVERFLOW {
+        return store_error(StoreErrorKind::Overflow, in "row ids");
+    }
+    txn_outcome_error(code)
+}
+
+// Takes the record lock first (no-wait), then checks the committed versions:
+// a lock holder's versions are installed before it releases the lock, so a
+// version committed after this snapshot is always seen.
+fn write_row(
+    inout s: Store,
+    in txn: Txn,
+    t: u64,
+    rowid: u64,
+    is_put: bool,
+    in cells: Slice[Cell],
+    in bytes: Slice[u8],
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    let tid = meta_table_id(in s.meta, t);
+    let locked = s.txns.lock_write(
+        txn.id,
+        tid,
+        rowid,
+        is_put,
+        in cells,
+        in bytes,
+        s.limits.max_txn_writes,
+    );
+    if locked.code != OK {
+        return Result::Err(lock_error(locked.code, locked.a, rowid));
+    }
+    if locked.a == LOCK_DONE {
+        return Result::Ok(true);
+    }
+    let snapshot = locked.b;
+    let mut old_cells = ChunkSeq::new[Cell]();
+    let mut old_bytes = ChunkSeq::new[u8]();
+    match check_writable(inout s, t, rowid, snapshot, inout old_cells, inout old_bytes) {
+        Result::Ok(_) => {
+            s.txns.finish_write(
+                txn.id,
+                tid,
+                rowid,
+                is_put,
+                in cells,
+                in bytes,
+                in old_cells.as_slice(),
+                in old_bytes.as_slice(),
+            );
+            Result::Ok(true)
+        },
+        Result::Err(e) => {
+            s.txns.release_lock(tid, rowid);
+            Result::Err(e)
+        },
+    }
+}
+
+// Replaces a row visible to the transaction.
+pub fn store_update(
+    inout s: Store,
+    in txn: Txn,
+    in table: Str,
+    rowid: u64,
+    in cells: Slice[Cell],
+    in bytes: Slice[u8],
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    check_store(in s, in txn)?;
+    let t = find_table_idx(in s.meta, in table)?;
+    store_validate_row(in s.meta, t, in cells)?;
+    validate_cell_ranges(in cells, in bytes)?;
+    write_row(inout s, in txn, t, rowid, true, in cells, in bytes)
+}
+
+// Deletes a row visible to the transaction.
+pub fn store_delete(
+    inout s: Store,
+    in txn: Txn,
+    in table: Str,
+    rowid: u64,
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    check_store(in s, in txn)?;
+    let t = find_table_idx(in s.meta, in table)?;
+    let cells = ChunkSeq::new[Cell]();
+    let bytes = ChunkSeq::new[u8]();
+    write_row(inout s, in txn, t, rowid, false, in cells.as_slice(), in bytes.as_slice())
+}
+
+fn serializable(isolation: Isolation) -> bool {
+    match isolation {
+        Isolation::Snapshot => false,
+        Isolation::Serializable => true,
+    }
+}
+
+// The position of the transaction's buffered write of `(tid, rowid)`.
+fn write_of(in s: Store, txn: u64, tid: u64, rowid: u64) -> u64 {
+    for i in 0..s.txns.writes.len() {
+        if let Option::Some(w) = s.txns.writes.try_get(i) {
+            if w.a == txn && w.b == tid && w.c == rowid {
+                return i;
+            }
+        }
+    }
+    NOT_FOUND
+}
+
+// The row as the transaction sees it.
+pub fn store_get(inout s: Store, in txn: Txn, in table: Str, rowid: u64) -> Result[Row, StoreError]
+    eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    check_store(in s, in txn)?;
+    let t = find_table_idx(in s.meta, in table)?;
+    let tid = meta_table_id(in s.meta, t);
+    if !s.txns.is_active(txn.id) {
+        return Result::Err(store_error(StoreErrorKind::State, in NOT_ACTIVE));
+    }
+    let at = write_of(in s, txn.id, tid, rowid);
+    if at != NOT_FOUND {
+        let mut row = no_row();
+        if let Option::Some(w) = s.txns.writes.try_get(at) {
+            if (w.p & FLAG_PUT) != 0 {
+                row.found = true;
+                push_cells(
+                    in s.txns.cells,
+                    in s.txns.bytes,
+                    w.q,
+                    w.r,
+                    inout row.cells,
+                    inout row.bytes,
+                );
+            }
+        }
+        return Result::Ok(row);
+    }
+    let registered = s.txns.siread_row(txn.id, tid, rowid);
+    if registered.code != OK {
+        return Result::Err(txn_outcome_error(registered.code));
+    }
+    let found = row_versions(inout s, t, rowid, txn.snapshot)?;
+    let mut newer = ChunkSeq::new[u64]();
+    let mut row = no_row();
+    for i in 0..entries_len(in found) {
+        let ts = ~key_at(in found, i).inv_ts;
+        if ts > txn.snapshot {
+            let _ = set_insert(inout newer, ts);
+        } else if !is_tomb(in found, i) {
+            row.found = true;
+            push_values(in s.meta, t, in found, i, inout row.cells, inout row.bytes);
+        }
+    }
+    if serializable(txn.isolation) {
+        let mut locked = ChunkSeq::new[u64]();
+        locked.push(tid);
+        locked.push(rowid);
+        s.txns.read_edges(txn.id, in newer.as_slice(), in locked.as_slice());
+    }
+    Result::Ok(row)
+}
+
+// Every row the transaction sees, by row id.
+pub fn store_scan(inout s: Store, in txn: Txn, in table: Str) -> Result[Rows, StoreError]
+    eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    check_store(in s, in txn)?;
+    let t = find_table_idx(in s.meta, in table)?;
+    scan_index(inout s, in txn, t)
+}
+
+// `store_scan` of the table at position `t` of the catalog, for a checked
+// transaction.
+pub fn scan_index(inout s: Store, in txn: Txn, t: u64) -> Result[Rows, StoreError]
+    eff [Ffi[QuarryOs]] {
+    let tid = meta_table_id(in s.meta, t);
+    let registered = s.txns.siread_table(txn.id, tid);
+    if registered.code != OK {
+        return Result::Err(txn_outcome_error(registered.code));
+    }
+    let root = meta_table_root(in s.meta, t);
+    let width = meta_column_count(in s.meta, t);
+    let lo = Key { rowid: 0, inv_ts: 0 };
+    let hi = Key { rowid: MAX_KEY_WORD, inv_ts: MAX_KEY_WORD };
+    let all = walk_range(inout s, root, width, lo, hi, VISIT_ALL)?;
+    let mut seen = rows_new(width);
+    let mut newer = ChunkSeq::new[u64]();
+    let mut any = false;
+    let mut last: u64 = 0;
+    for i in 0..entries_len(in all) {
+        let k = key_at(in all, i);
+        let ts = ~k.inv_ts;
+        if ts > txn.snapshot {
+            let _ = set_insert(inout newer, ts);
+        }
+        if (!any || last != k.rowid) && ts <= txn.snapshot {
+            any = true;
+            last = k.rowid;
+            if !is_tomb(in all, i) {
+                seen.ids.push(k.rowid);
+                push_values(in s.meta, t, in all, i, inout seen.cells, inout seen.bytes);
+            }
+        }
+    }
+    if serializable(txn.isolation) {
+        let mut locked = ChunkSeq::new[u64]();
+        for i in 0..s.txns.locks.len() {
+            if let Option::Some(l) = s.txns.locks.try_get(i) {
+                if l.a == tid {
+                    locked.push(tid);
+                    locked.push(l.b);
+                }
+            }
+        }
+        s.txns.read_edges(txn.id, in newer.as_slice(), in locked.as_slice());
+    }
+    if !s.txns.is_active(txn.id) {
+        return Result::Err(store_error(StoreErrorKind::State, in NOT_ACTIVE));
+    }
+    Result::Ok(with_writes(in s, txn.id, tid, in seen, NOT_FOUND, no_bounds(), no_bounds()))
+}
+
+// An index range a lookup rechecks rows against: a cell and its bytes.
+affine struct Bound {
+    cell: Cell,
+    bytes: ChunkSeq[u8],
+}
+
+fn no_bounds() -> Bound {
+    Bound { cell: Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 }, bytes: ChunkSeq::new[u8]() }
+}
+
+fn cell_compare(in a: Cell, in a_bytes: ChunkSeq[u8], in b: Cell, in b_bytes: ChunkSeq[u8]) -> u64 {
+    compare(
+        a.tag,
+        a.word,
+        in a_bytes[a.off..a.off +% a.len],
+        b.tag,
+        b.word,
+        in b_bytes[b.off..b.off +% b.len],
+    )
+}
+
+const ORDER_NONE: u64 = 0;
+const ORDER_GREATER: u64 = 3;
+
+// Whether column `column` of the row at `at` lies in `lo..=hi`.
+fn within(in rows: Rows, at: u64, column: u64, in lo: Bound, in hi: Bound) -> bool {
+    let cell = rows.cells
+        .try_get((at *% rows.width) +% column)
+        .unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
+    let below = cell_compare(in lo.cell, in lo.bytes, in cell, in rows.bytes);
+    if below == ORDER_NONE || below == ORDER_GREATER {
+        return false;
+    }
+    let above = cell_compare(in cell, in rows.bytes, in hi.cell, in hi.bytes);
+    above != ORDER_NONE && above != ORDER_GREATER
+}
+
+// Appends row `at` of `from` (id `id`) to `rows`.
+fn push_row(inout rows: Rows, id: u64, in from: Rows, at: u64) {
+    rows.ids.push(id);
+    push_cells(
+        in from.cells,
+        in from.bytes,
+        at *% from.width,
+        from.width,
+        inout rows.cells,
+        inout rows.bytes,
+    );
+}
+
+// `seen` with the transaction's writes of table `tid` applied; with a
+// `column`, a written row stays only when it lies in `lo..=hi`. Both inputs
+// are in row order.
+fn with_writes(
+    in s: Store,
+    txn: u64,
+    tid: u64,
+    in seen: Rows,
+    column: u64,
+    in lo: Bound,
+    in hi: Bound,
+) -> Rows {
+    let mut rows = rows_new(seen.width);
+    let mut next: u64 = 0;
+    for i in 0..s.txns.writes.len() {
+        let w = match s.txns.writes.try_get(i) {
+            Option::Some(w) => w,
+            Option::None => continue,
+        };
+        if w.a != txn || w.b != tid {
+            continue;
+        }
+        while next < seen.ids.len() && seen.ids.try_get(next).unwrap_or(0) < w.c {
+            push_row(inout rows, seen.ids.try_get(next).unwrap_or(0), in seen, next);
+            next = next +% 1;
+        }
+        if next < seen.ids.len() && seen.ids.try_get(next).unwrap_or(0) == w.c {
+            next = next +% 1;
+        }
+        if (w.p & FLAG_PUT) == 0 {
+            continue;
+        }
+        let mut written = rows_new(seen.width);
+        written.ids.push(w.c);
+        push_cells(
+            in s.txns.cells,
+            in s.txns.bytes,
+            w.q,
+            w.r,
+            inout written.cells,
+            inout written.bytes,
+        );
+        if column == NOT_FOUND || within(in written, 0, column, in lo, in hi) {
+            push_row(inout rows, w.c, in written, 0);
+        }
+    }
+    while next < seen.ids.len() {
+        push_row(inout rows, seen.ids.try_get(next).unwrap_or(0), in seen, next);
+        next = next +% 1;
+    }
+    rows
+}
+
+// The index prefix of a bound, or `None` for a null.
+fn bound_prefix(in b: Bound) -> Option[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.resize(1, 0);
+    let bytes = b.bytes[b.cell.off..b.cell.off +% b.cell.len];
+    if prefix(b.cell.tag, b.cell.word, in bytes, inout words[0..1]) == 0 {
+        return Option::None;
+    }
+    Option::Some(words.try_get(0).unwrap_or(0))
+}
+
+fn bound_of(in cell: Cell, in bytes: Slice[u8]) -> Bound {
+    let mut b = no_bounds();
+    b.cell = Cell { tag: cell.tag, word: cell.word, off: 0, len: 0 };
+    if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
+        b.bytes.extend(in bytes[cell.off..cell.off +% cell.len]);
+        b.cell.len = cell.len;
+    }
+    b
+}
+
+pub fn index_position(in meta: Meta, in name: Str) -> Result[u64, StoreError] {
+    let lower = identifier(in name)?;
+    let at = meta_find_index(in meta, in lower.as_slice());
+    if at == NOT_FOUND {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "index ".as_bytes());
+        message.extend(in lower.as_slice());
+        return Result::Err(StoreError { kind: StoreErrorKind::NotFound, sql: 0, message });
+    }
+    Result::Ok(at)
+}
+
+// Rows the transaction sees with `lo <= column <= hi`, by row id, found
+// through the secondary index: candidate row ids from the index key range,
+// each rechecked against the version this snapshot sees, plus the
+// transaction's own writes. `lo` and `hi` have their bytes in `bytes`.
+pub fn store_lookup_range(
+    inout s: Store,
+    in txn: Txn,
+    in index: Str,
+    in lo: Cell,
+    in hi: Cell,
+    in bytes: Slice[u8],
+) -> Result[Rows, StoreError] eff [Ffi[QuarryOs]] {
+    check_usable(in s)?;
+    check_store(in s, in txn)?;
+    let i = index_position(in s.meta, in index)?;
+    let table = meta_index_table(in s.meta, i);
+    let t = meta_find_table(in s.meta, in table.as_slice());
+    let tid = meta_table_id(in s.meta, t);
+    let column = meta_index_column(in s.meta, i);
+    let ty = table_tag(in s.meta, t, column);
+    let mut bounds = ChunkSeq::new[Cell]();
+    bounds.push(lo);
+    bounds.push(hi);
+    validate_cell_ranges(in bounds.as_slice(), in bytes)?;
+    let low = bound_of(in lo, in bytes);
+    let high = bound_of(in hi, in bytes);
+    let (plo, phi) = match bound_prefix(in low) {
+        Option::Some(a) => match bound_prefix(in high) {
+            Option::Some(b) => (a, b),
+            Option::None =>
+                return Result::Err(store_error(
+                    StoreErrorKind::StoreData,
+                    in "index bounds must be non-null",
+                )),
+        },
+        Option::None =>
+            return Result::Err(store_error(
+                StoreErrorKind::StoreData,
+                in "index bounds must be non-null",
+            )),
+    };
+    if low.cell.tag != ty || high.cell.tag != ty {
+        return Result::Err(store_error(
+            StoreErrorKind::StoreData,
+            in "index bounds must have the column type",
+        ));
+    }
+    let mut both = ChunkSeq::new[u8]();
+    both.extend(in low.bytes.as_slice());
+    let high_at = both.len();
+    both.extend(in high.bytes.as_slice());
+    let lo_cell = Cell { tag: low.cell.tag, word: low.cell.word, off: 0, len: low.cell.len };
+    let hi_cell = Cell {
+        tag: high.cell.tag,
+        word: high.cell.word,
+        off: high_at,
+        len: high.cell.len,
+    };
+    let registered = s.txns.siread_range(txn.id, tid, column, lo_cell, hi_cell, in both.as_slice());
+    if registered.code != OK {
+        return Result::Err(txn_outcome_error(registered.code));
+    }
+    let mut candidates = ChunkSeq::new[u64]();
+    if plo <= phi {
+        let from = Key { rowid: plo, inv_ts: 0 };
+        let to = Key { rowid: phi, inv_ts: MAX_KEY_WORD };
+        let root = meta_index_root(in s.meta, i);
+        let found = walk_range(inout s, root, 1, from, to, VISIT_ALL)?;
+        for e in 0..entries_len(in found) {
+            let _ = set_insert(inout candidates, key_at(in found, e).inv_ts);
+        }
+    }
+    let width = meta_column_count(in s.meta, t);
+    let mut seen = rows_new(width);
+    let mut newer = ChunkSeq::new[u64]();
+    for c in 0..candidates.len() {
+        let rowid = candidates.try_get(c).unwrap_or(0);
+        let versions = row_versions(inout s, t, rowid, txn.snapshot)?;
+        for v in 0..entries_len(in versions) {
+            let ts = ~key_at(in versions, v).inv_ts;
+            if ts > txn.snapshot {
+                let _ = set_insert(inout newer, ts);
+            } else if !is_tomb(in versions, v) {
+                let mut one = rows_new(width);
+                one.ids.push(rowid);
+                push_values(in s.meta, t, in versions, v, inout one.cells, inout one.bytes);
+                if within(in one, 0, column, in low, in high) {
+                    push_row(inout seen, rowid, in one, 0);
+                }
+            }
+        }
+    }
+    if serializable(txn.isolation) {
+        let mut locked = ChunkSeq::new[u64]();
+        for c in 0..candidates.len() {
+            locked.push(tid);
+            locked.push(candidates.try_get(c).unwrap_or(0));
+        }
+        s.txns.read_edges(txn.id, in newer.as_slice(), in locked.as_slice());
+    }
+    if !s.txns.is_active(txn.id) {
+        return Result::Err(store_error(StoreErrorKind::State, in NOT_ACTIVE));
+    }
+    Result::Ok(with_writes(in s, txn.id, tid, in seen, column, in low, in high))
+}
+
+// Rows the transaction sees whose indexed column equals `value`.
+pub fn store_lookup(
+    inout s: Store,
+    in txn: Txn,
+    in index: Str,
+    in value: Cell,
+    in bytes: Slice[u8],
+) -> Result[Rows, StoreError] eff [Ffi[QuarryOs]] {
+    store_lookup_range(inout s, in txn, in index, in value, in value, in bytes)
+}

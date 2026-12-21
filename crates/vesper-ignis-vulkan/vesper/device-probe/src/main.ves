@@ -17,12 +17,13 @@ use @vesper/ignis-vulkan-device::device::{
     sharing_families,
 };
 use @vesper/ignis-vulkan-device::error::{Kind, VkError, is_ok};
-use @vesper/ignis-vulkan-device::layout::{BufferUsage, MemoryProperty};
+use @vesper/ignis-vulkan-device::layout::{ACCESS_HOST_READ, BufferUsage, MemoryProperty};
 use @vesper/ignis-vulkan-device::objects::{
     CommandAllocator,
     GpuBuffer,
     GpuTexture,
     TextureInfo,
+    allocator_buffer,
     allocator_buffer_count,
     allocator_create,
     allocator_destroy,
@@ -33,20 +34,53 @@ use @vesper/ignis-vulkan-device::objects::{
     allocator_reset,
     buffer_create,
     buffer_destroy,
+    buffer_handle,
     buffer_read,
     buffer_size,
     buffer_write,
     format_usage,
     texture_create,
     texture_destroy,
+    texture_image,
     texture_info_new,
     texture_layout,
     texture_sampled_view,
     texture_set_layout,
     texture_view,
 };
-use @vesper/ignis-vulkan::format::{Format, plane_count};
-use @vesper/ignis-vulkan::translate::{QUEUE_COMPUTE, QUEUE_COPY, QUEUE_DIRECT};
+use @vesper/ignis-vulkan-device::queue::{
+    Barrier,
+    BufferToBuffer,
+    Fill,
+    ImageTransfer,
+    Op,
+    Point,
+    Queue,
+    Timeline,
+    Transition,
+    queue_of,
+    submit,
+    timeline_completed,
+    timeline_create,
+    timeline_destroy,
+    timeline_wait,
+    wait_idle,
+};
+use @vesper/ignis-vulkan::format::{ASPECT_COLOR, Format, plane_count};
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_GENERAL,
+    IMAGE_TRANSFER_DST_OPTIMAL,
+    IMAGE_TRANSFER_SRC_OPTIMAL,
+    IMAGE_UNDEFINED,
+    QUEUE_COMPUTE,
+    QUEUE_COPY,
+    QUEUE_DIRECT,
+    STAGE_CLEAR,
+    STAGE_COPY,
+    STAGE_HOST,
+    VK_ACCESS_TRANSFER_READ,
+    VK_ACCESS_TRANSFER_WRITE,
+};
 
 const EXIT_OK: i64 = 0;
 const EXIT_FAILED: i64 = 1;
@@ -58,9 +92,6 @@ const TEXTURE_WIDTH: u32 = 64;
 const TEXTURE_HEIGHT: u32 = 32;
 const TEXTURE_MIPS: u32 = 3;
 const TEXTURE_LAYERS: u32 = 2;
-// `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL` and `..._GENERAL`.
-const LAYOUT_TRANSFER_DST: u32 = 7;
-const LAYOUT_GENERAL: u32 = 1;
 const ALLOCATOR_BUFFERS: u64 = 3;
 const ALLOCATOR_EVENTS: u64 = 5;
 const ZERO_EXTENT: u32 = 0;
@@ -85,7 +116,8 @@ fn pass(in name: Str) -> bool eff [Ffi[StdFs]] {
 
 fn fail_check(in name: Str) -> bool eff [Ffi[StdFs]] {
     let _ = say(in "FAILED:");
-    say(in name)
+    let _ = say(in name);
+    false
 }
 
 // The kind of the error `buffer_create` raises for `size`, or 0 when it
@@ -264,9 +296,9 @@ fn layout_absent(l: Option[u32]) -> bool {
 fn exercise_layouts(inout t: GpuTexture) -> bool {
     let fresh = layout_is(texture_layout(in t, 0, 0, 0), 0);
     let none_outside = layout_absent(texture_layout(in t, 0, TEXTURE_MIPS, 0));
-    let set_ok = texture_set_layout(inout t, 0, 1, 1, LAYOUT_TRANSFER_DST);
-    let set_outside = texture_set_layout(inout t, 1, 0, 0, LAYOUT_GENERAL);
-    let did_move = layout_is(texture_layout(in t, 0, 1, 1), LAYOUT_TRANSFER_DST);
+    let set_ok = texture_set_layout(inout t, 0, 1, 1, IMAGE_TRANSFER_DST_OPTIMAL);
+    let set_outside = texture_set_layout(inout t, 1, 0, 0, IMAGE_GENERAL);
+    let did_move = layout_is(texture_layout(in t, 0, 1, 1), IMAGE_TRANSFER_DST_OPTIMAL);
     let did_keep = layout_is(texture_layout(in t, 0, 1, 0), 0);
     let one_view = texture_view(in t) == texture_sampled_view(in t);
     fresh && none_outside && set_ok && !set_outside && did_move && did_keep && one_view
@@ -302,9 +334,9 @@ fn check_texture(in d: Device) -> bool
 fn exercise_planes(inout t: GpuTexture) -> bool {
     let both = layout_is(texture_layout(in t, 0, 0, 0), 0)
         && layout_is(texture_layout(in t, 1, 0, 0), 0);
-    let stencil_set = texture_set_layout(inout t, 1, 0, 0, LAYOUT_TRANSFER_DST);
+    let stencil_set = texture_set_layout(inout t, 1, 0, 0, IMAGE_TRANSFER_DST_OPTIMAL);
     let independent = layout_is(texture_layout(in t, 0, 0, 0), 0)
-        && layout_is(texture_layout(in t, 1, 0, 0), LAYOUT_TRANSFER_DST);
+        && layout_is(texture_layout(in t, 1, 0, 0), IMAGE_TRANSFER_DST_OPTIMAL);
     let separate_views = texture_view(in t) != texture_sampled_view(in t);
     both && stencil_set && independent && separate_views
 }
@@ -400,6 +432,275 @@ fn check_allocator(in d: Device, kind: u32, in name: Str) -> bool
     }
 }
 
+const GPU_EDGE: u32 = 8;
+// One `GPU_EDGE` square of RGBA8 texels.
+const GPU_BYTES: u64 = 256;
+const GPU_FILL_WORD: u32 = 2779096485;
+const GPU_FILL_BYTE: u8 = 165;
+const WAIT_TIMEOUT_NS: u64 = 5000000000;
+
+fn gpu_pattern() -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut data = ChunkSeq::with_capacity[u8](GPU_BYTES);
+    let mut next: u8 = 1;
+    for i in 0..GPU_BYTES {
+        data.push(next);
+        next = next +% PATTERN_STEP;
+    }
+    data
+}
+
+fn to_host(stage: u64) -> Barrier {
+    Barrier {
+        src_stage: stage,
+        src_access: VK_ACCESS_TRANSFER_WRITE,
+        dst_stage: STAGE_HOST,
+        dst_access: ACCESS_HOST_READ,
+    }
+}
+
+// Whether bytes `[at, at + GPU_BYTES)` of the buffer equal `expected`.
+fn gpu_holds(in b: GpuBuffer, at: u64, in expected: Slice[u8]) -> bool
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    let mut read = ChunkSeq::new[u8]();
+    read.resize(GPU_BYTES, 0);
+    buffer_read(in b, at, inout read.as_slice_mut());
+    read.as_slice().eq(in expected)
+}
+
+// Submits `ops` after the previous value of the timeline and waits for them to
+// signal `value`.
+fn gpu_run(in d: Device, q: Queue, command: u64, t: Timeline, value: u64, in ops: Slice[Op]) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut waits = ChunkSeq::new[Point]();
+    if value > 1 {
+        waits.push(Point { semaphore: t.semaphore, value: value -% 1 });
+    }
+    let target = Point { semaphore: t.semaphore, value };
+    let status = submit(in d, q, command, in ops, in waits.as_slice(), target);
+    let waited = timeline_wait(in d, target, WAIT_TIMEOUT_NS);
+    let done = timeline_completed(in d, t);
+    let ran = is_ok(status) && is_ok(waited) && is_ok(done.status) && done.value == value;
+    if !ran {
+        // The command may still be pending; it must finish before its pool is
+        // reset or the objects it names are destroyed.
+        let idle = wait_idle(in d);
+    }
+    ran
+}
+
+fn transfer_of(buffer: u64, buffer_offset: u64, image: u64, layout: u32) -> ImageTransfer {
+    ImageTransfer {
+        buffer,
+        buffer_offset,
+        image,
+        layout,
+        aspect: ASPECT_COLOR,
+        mip: 0,
+        layer: 0,
+        width: GPU_EDGE,
+        height: GPU_EDGE,
+    }
+}
+
+fn layout_change(image: u64, old_layout: u32, new_layout: u32, barrier: Barrier) -> Op {
+    Op::Transition(Transition {
+        image,
+        aspect: ASPECT_COLOR,
+        mip: 0,
+        layer: 0,
+        old_layout,
+        new_layout,
+        barrier,
+    })
+}
+
+// Copies the buffer's first half to its second half, then fills the first
+// half, then round trips it through the texture, all on the GPU.
+fn gpu_round_trip(
+    in d: Device,
+    inout a: CommandAllocator,
+    in b: GpuBuffer,
+    in t: GpuTexture,
+    q: Queue,
+    timeline: Timeline,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let pattern = gpu_pattern();
+    buffer_write(in b, 0, in pattern.as_slice());
+    if !is_ok(allocator_ensure_buffers(in d, inout a, 1)) {
+        return false;
+    }
+    let command = match allocator_buffer(in a, 0) {
+        Option::Some(command) => command,
+        Option::None => 0,
+    };
+    let buffer = buffer_handle(in b);
+    let image = texture_image(in t);
+
+    let mut copy = ChunkSeq::new[Op]();
+    copy.push(Op::Copy(BufferToBuffer {
+        src: buffer,
+        src_offset: 0,
+        dst: buffer,
+        dst_offset: GPU_BYTES,
+        bytes: GPU_BYTES,
+    }));
+    copy.push(Op::Barrier(to_host(STAGE_COPY)));
+    let copied = gpu_run(in d, q, command, timeline, 1, in copy.as_slice())
+        && gpu_holds(in b, GPU_BYTES, in pattern.as_slice());
+    if !copied {
+        return false;
+    }
+
+    let reset = allocator_reset(in d, in a);
+    let mut fill = ChunkSeq::new[Op]();
+    fill.push(Op::Fill(Fill { buffer, offset: 0, bytes: GPU_BYTES, word: GPU_FILL_WORD }));
+    fill.push(Op::Barrier(to_host(STAGE_CLEAR)));
+    let mut expected = ChunkSeq::new[u8]();
+    expected.resize(GPU_BYTES, GPU_FILL_BYTE);
+    let filled = gpu_run(in d, q, command, timeline, 2, in fill.as_slice())
+        && gpu_holds(in b, 0, in expected.as_slice());
+    if !filled || !is_ok(reset) {
+        return false;
+    }
+
+    let reset_again = allocator_reset(in d, in a);
+    buffer_write(in b, 0, in pattern.as_slice());
+    // The first copy left the pattern in the second half; clear it so that the
+    // readback proves the transfers ran.
+    let mut cleared = ChunkSeq::new[u8]();
+    cleared.resize(GPU_BYTES, 0);
+    buffer_write(in b, GPU_BYTES, in cleared.as_slice());
+    let mut trip = ChunkSeq::new[Op]();
+    trip.push(layout_change(
+        image,
+        IMAGE_UNDEFINED,
+        IMAGE_TRANSFER_DST_OPTIMAL,
+        Barrier {
+            src_stage: STAGE_HOST,
+            src_access: 0,
+            dst_stage: STAGE_COPY,
+            dst_access: VK_ACCESS_TRANSFER_WRITE,
+        },
+    ));
+    trip.push(Op::ToImage(transfer_of(buffer, 0, image, IMAGE_TRANSFER_DST_OPTIMAL)));
+    trip.push(layout_change(
+        image,
+        IMAGE_TRANSFER_DST_OPTIMAL,
+        IMAGE_TRANSFER_SRC_OPTIMAL,
+        Barrier {
+            src_stage: STAGE_COPY,
+            src_access: VK_ACCESS_TRANSFER_WRITE,
+            dst_stage: STAGE_COPY,
+            dst_access: VK_ACCESS_TRANSFER_READ,
+        },
+    ));
+    trip.push(Op::FromImage(transfer_of(buffer, GPU_BYTES, image, IMAGE_TRANSFER_SRC_OPTIMAL)));
+    trip.push(Op::Barrier(to_host(STAGE_COPY)));
+    let returned = gpu_run(in d, q, command, timeline, 3, in trip.as_slice())
+        && gpu_holds(in b, GPU_BYTES, in pattern.as_slice());
+    is_ok(reset_again) && returned
+}
+
+// Each helper owns one linear object and handles its own errors, so the
+// caller's objects are never skipped by a raise.
+fn with_texture(
+    in d: Device,
+    inout a: CommandAllocator,
+    in b: GpuBuffer,
+    q: Queue,
+    timeline: Timeline,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let t = texture_create(in d, texture_info_new(GPU_EDGE, GPU_EDGE));
+                let passed = run_round_trip(in d, inout a, in b, in t, q, timeline);
+                texture_destroy(in d, sink t);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn run_round_trip(
+    in d: Device,
+    inout a: CommandAllocator,
+    in b: GpuBuffer,
+    in t: GpuTexture,
+    q: Queue,
+    timeline: Timeline,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                gpu_round_trip(in d, inout a, in b, in t, q, timeline)
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_buffer(in d: Device, inout a: CommandAllocator, q: Queue, timeline: Timeline) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let b = buffer_create(in d, GPU_BYTES * 2, 0);
+                let passed = with_texture(in d, inout a, in b, q, timeline);
+                buffer_destroy(in d, sink b);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn check_queue(in d: Device) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let ok = handle Fail[VkError] in {
+        let q = queue_of(in d, QUEUE_DIRECT);
+        let timeline = timeline_create(in d);
+        let mut a = allocator_create(in d, QUEUE_DIRECT);
+        let ran = with_buffer(in d, inout a, q, timeline);
+        allocator_destroy(in d, sink a);
+        timeline_destroy(in d, timeline);
+        ran
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    };
+    if ok {
+        pass(in "queue: copy, fill and texture round trip on the GPU")
+    } else {
+        fail_check(in "queue: copy, fill and texture round trip on the GPU")
+    }
+}
+
 fn run() -> bool
     eff [
         Ffi[IgnisVk],
@@ -419,6 +720,7 @@ fn run() -> bool
     ok = check_allocator(in d, QUEUE_DIRECT, in "allocator: direct queue") && ok;
     ok = check_allocator(in d, QUEUE_COMPUTE, in "allocator: compute queue") && ok;
     ok = check_allocator(in d, QUEUE_COPY, in "allocator: copy queue") && ok;
+    ok = check_queue(in d) && ok;
     close(in d);
     ok
 }

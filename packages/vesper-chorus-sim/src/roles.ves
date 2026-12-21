@@ -1,0 +1,349 @@
+// Role programs over the simulated network on the SimPulse kernel: a network
+// task that delivers the frames that are due and one task per role. A role
+// sends and receives on the `SimNetCore` it is stepped with.
+use @vesper/chorus::simnet::{
+    NetStatsOut,
+    SimDeliverOut,
+    SimNetCore,
+    simnet_core_deliver_due,
+    simnet_core_new,
+    simnet_core_next_delivery,
+    simnet_core_set_now,
+    simnet_core_stats,
+    simnet_core_take_abandon,
+};
+use @vesper/simpulse::{
+    Kernel,
+    kernel_complete_io,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_park_io,
+    kernel_schedule_io,
+    kernel_spawn,
+    kernel_unconsumed,
+    kernel_yield_task,
+};
+use self::error::{KERNEL_OK, RunError, RunFault, kernel_error, no_error, run_error};
+use self::journal::{
+    JOURNAL_VERSION,
+    Journal,
+    copy_journal,
+    new_journal,
+    record,
+    run_journal,
+    run_kernel,
+};
+
+// A completion's I/O result as the kernel carries it: success, no bytes.
+const IO_SUCCESS: u64 = 0;
+const IO_NO_BYTES: u64 = 0;
+// Task ids are dense from 1 in spawn order: the network, then each role.
+const NETWORK_TASK: u64 = 1;
+const FIRST_ROLE_TASK: u64 = 2;
+// No completion: the kernel's ids start at 1.
+const NO_COMPLETION: u64 = 0;
+// The frame latency and duplication of `default_net`.
+const DEFAULT_MIN_LATENCY_NS: u64 = 1000;
+const DEFAULT_MAX_LATENCY_NS: u64 = 50000;
+const DEFAULT_DUPLICATE_PER_MILLE: u64 = 100;
+
+// The outcome of one role step.
+pub copy enum RoleStep: _ {
+    // Made progress; run again later.
+    Progress = 0,
+    // Waiting for a frame.
+    Blocked = 1,
+    // Finished its protocol.
+    Done = 2,
+    // Failed; the roles keep why.
+    Failed = 3,
+}
+
+// The role programs a run drives, numbered from 0.
+pub trait SimRoles {
+    fn count(in self) -> u64;
+
+    // Runs role `i` until it blocks, finishes or has made a step: a `RoleStep`.
+    fn step(inout self, i: u64, inout net: SimNetCore) -> u64;
+}
+
+pub affine struct RolesReport {
+    // Not none: the run failed.
+    pub error: RunError,
+    pub journal: Journal,
+    pub end_ns: u64,
+    pub stats: NetStatsOut,
+    // The roles that had not finished when nothing could run.
+    pub blocked: ChunkSeq[u64],
+}
+
+// A simulated network with the default latency and duplication.
+pub fn default_net(seed: u64) -> SimNetCore {
+    simnet_core_new(
+        seed,
+        DEFAULT_MIN_LATENCY_NS,
+        DEFAULT_MAX_LATENCY_NS,
+        DEFAULT_DUPLICATE_PER_MILLE,
+    )
+}
+
+affine struct Drive {
+    k: Kernel,
+    journal: Journal,
+    error: RunError,
+    done: ChunkSeq[bool],
+    waits: ChunkSeq[u64],
+    net_wait: u64,
+    net_has_deadline: bool,
+    net_deadline: u64,
+}
+
+fn note(inout d.{error}: Drive, error: RunError) {
+    if d.error.fault == RunFault::None {
+        d.error = error;
+    }
+}
+
+fn spawn(inout d.{error, journal.events, k}: Drive) {
+    let r = kernel_spawn(inout d.k);
+    record(inout d.journal, in d.k);
+    note(inout d, kernel_error(r));
+}
+
+fn finish(inout d.{error, journal.events, k}: Drive, task: u64) {
+    let r = kernel_finish(inout d.k, task, true);
+    record(inout d.journal, in d.k);
+    note(inout d, kernel_error(r));
+}
+
+fn park(inout d.{error, journal.events, k}: Drive, task: u64) -> u64 {
+    let r = kernel_park_io(inout d.k, task, true);
+    record(inout d.journal, in d.k);
+    note(inout d, kernel_error(r));
+    r.value
+}
+
+fn complete(inout d.{error, journal.events, k}: Drive, completion: u64) {
+    let r = kernel_complete_io(inout d.k, completion, IO_SUCCESS, IO_NO_BYTES);
+    record(inout d.journal, in d.k);
+    note(inout d, kernel_error(r));
+}
+
+fn wake_roles(inout d.{error, journal.events, k, waits}: Drive) {
+    for i in 0..d.waits.len() {
+        let completion = d.waits.try_get(i).unwrap_or(NO_COMPLETION);
+        if completion != NO_COMPLETION {
+            let _ = d.waits.try_set(i, NO_COMPLETION);
+            complete(inout d, completion);
+        }
+    }
+}
+
+fn all_done(in done: Slice[bool]) -> bool {
+    for d in done {
+        if !d {
+            return false;
+        }
+    }
+    true
+}
+
+fn network_step(
+    inout d.{
+        done,
+        error,
+        journal.events,
+        k,
+        net_deadline,
+        net_has_deadline,
+        net_wait,
+        waits
+    }: Drive,
+    inout net: SimNetCore,
+    task: u64,
+    now: u64,
+) {
+    d.net_wait = NO_COMPLETION;
+    let due: SimDeliverOut = simnet_core_deliver_due(inout net, now);
+    if due.delivered {
+        wake_roles(inout d);
+    }
+    if all_done(in d.done.as_slice()) {
+        finish(inout d, task);
+    } else if due.has_next {
+        let r = kernel_schedule_io(
+            inout d.k,
+            task,
+            true,
+            due.next_at -% now,
+            IO_SUCCESS,
+            IO_NO_BYTES,
+        );
+        record(inout d.journal, in d.k);
+        note(inout d, kernel_error(r));
+        d.net_wait = r.value;
+        d.net_has_deadline = true;
+        d.net_deadline = due.next_at;
+    } else {
+        d.net_wait = park(inout d, task);
+        d.net_has_deadline = false;
+    }
+}
+
+fn role_step[T: SimRoles](
+    inout d.{
+        done,
+        error,
+        journal.events,
+        k,
+        net_deadline,
+        net_has_deadline,
+        net_wait,
+        waits
+    }: Drive,
+    inout roles: T,
+    inout net: SimNetCore,
+    task: u64,
+) {
+    let i = task -% FIRST_ROLE_TASK;
+    let outcome = roles.step(i, inout net);
+    if outcome == RoleStep::Progress {
+        let r = kernel_yield_task(inout d.k, task, true);
+        record(inout d.journal, in d.k);
+        note(inout d, kernel_error(r));
+    } else if outcome == RoleStep::Blocked {
+        let completion = park(inout d, task);
+        let _ = d.waits.try_set(i, completion);
+    } else if outcome == RoleStep::Done {
+        let _ = d.done.try_set(i, true);
+        finish(inout d, task);
+    } else {
+        note(inout d, run_error(RunFault::Role, 0, i));
+        return;
+    }
+    // An abandoned channel end is a readiness event for every parked role (it
+    // may be the peer that now finds it gone).
+    if simnet_core_take_abandon(inout net) {
+        wake_roles(inout d);
+    }
+    // Wake the network early if a new frame is due before its current
+    // deadline, or if every role is done.
+    let next: SimDeliverOut = simnet_core_next_delivery(in net);
+    if d.net_wait != NO_COMPLETION {
+        let earlier = next.has_next && (!d.net_has_deadline || next.next_at < d.net_deadline);
+        if earlier || all_done(in d.done.as_slice()) {
+            let completion = d.net_wait;
+            d.net_wait = NO_COMPLETION;
+            complete(inout d, completion);
+        }
+    }
+}
+
+fn report(in d: Drive, in net: SimNetCore, error: RunError) -> RolesReport {
+    let mut blocked = ChunkSeq::new[u64]();
+    if error.fault == RunFault::Deadlock {
+        for i in 0..d.done.len() {
+            if !d.done.try_get(i).unwrap_or(false) {
+                blocked.push(i);
+            }
+        }
+    }
+    RolesReport {
+        error,
+        journal: copy_journal(in d.journal),
+        end_ns: kernel_now_ns(in d.k),
+        stats: simnet_core_stats(in net),
+        blocked,
+    }
+}
+
+fn run[T: SimRoles](
+    seed: u64,
+    replaying: bool,
+    in replay: Journal,
+    inout net: SimNetCore,
+    inout roles: T,
+    max_steps: u64,
+) -> RolesReport {
+    let k = run_kernel(seed, replaying, in replay);
+    let count = roles.count();
+    let mut done = ChunkSeq::new[bool]();
+    done.resize(count, false);
+    let mut waits = ChunkSeq::new[u64]();
+    waits.resize(count, NO_COMPLETION);
+    let mut d = Drive {
+        k,
+        journal: run_journal(seed, replaying, in replay),
+        error: no_error(),
+        done,
+        waits,
+        net_wait: NO_COMPLETION,
+        net_has_deadline: false,
+        net_deadline: 0,
+    };
+    if replaying && replay.version != JOURNAL_VERSION {
+        return report(in d, in net, run_error(RunFault::Version, 0, replay.version));
+    }
+    // The network, then each role: the ids dispatch is on.
+    for _ in 0..count +% 1 {
+        spawn(inout d);
+    }
+    let mut steps: u64 = 0;
+    while steps < max_steps && d.error.fault == RunFault::None {
+        steps = steps +% 1;
+        let next = kernel_next_task(inout d.k);
+        record(inout d.journal, in d.k);
+        if next.code != KERNEL_OK {
+            note(inout d, run_error(RunFault::Kernel, next.code, next.task));
+            break;
+        }
+        if next.task == 0 {
+            if !kernel_is_complete(in d.k) {
+                return report(in d, in net, run_error(RunFault::Deadlock, 0, 0));
+            }
+            // A replayed journal must have been consumed completely.
+            let unconsumed = kernel_unconsumed(in d.k);
+            if unconsumed != 0 {
+                return report(in d, in net, run_error(RunFault::Unconsumed, 0, unconsumed));
+            }
+            return report(in d, in net, no_error());
+        }
+        let now = kernel_now_ns(in d.k);
+        simnet_core_set_now(inout net, now);
+        if next.task == NETWORK_TASK {
+            network_step(inout d, inout net, next.task, now);
+        } else {
+            role_step(inout d, inout roles, inout net, next.task);
+        }
+    }
+    let error = if d.error.fault != RunFault::None {
+        d.error
+    } else {
+        run_error(RunFault::StepBudget, 0, 0)
+    };
+    report(in d, in net, error)
+}
+
+// Runs `roles` to completion over `net` under the schedule seeded `seed`.
+pub fn run_roles[T: SimRoles](
+    seed: u64,
+    inout net: SimNetCore,
+    inout roles: T,
+    max_steps: u64,
+) -> RolesReport {
+    let none_recorded = new_journal(seed);
+    run(seed, false, in none_recorded, inout net, inout roles, max_steps)
+}
+
+// Runs `roles` again along a recorded journal, checking every scheduling
+// event against it.
+pub fn replay_roles[T: SimRoles](
+    in replay: Journal,
+    inout net: SimNetCore,
+    inout roles: T,
+    max_steps: u64,
+) -> RolesReport {
+    run(replay.seed, true, in replay, inout net, inout roles, max_steps)
+}

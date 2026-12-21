@@ -9,12 +9,23 @@
 //   txn SLOT ISOLATION            begin a transaction (`si` or `ssi`)
 //   insert SLOT TABLE VALUE..     insert a row (`n`, `u:N`, `i:N`, `f:BITS`,
 //                                 `b:0|1`, `t:HEX`, `x:HEX`)
+//   update SLOT TABLE ROW VALUE.. replace a row
+//   delete | get SLOT TABLE ROW   delete or read a row
+//   scan SLOT TABLE               read every row
+//   lookup SLOT INDEX VALUE       read the rows with that indexed value
+//   range SLOT INDEX LOW HIGH     read the rows with it between the two
 //   commit | defer | abort SLOT   commit (durably or not) or abort
+//   ddl SQL..                     apply CREATE TABLE and DROP TABLE
+//   index NAME TABLE COLUMN       create a secondary index
+//   unindex NAME                  drop a secondary index
+//   vacuum | check                collect dead versions; validate the store
 //   crash_after OPS               the device crashes after OPS more operations
 //
 // Each line prints `N NAME ok ...` or `N NAME err KIND: MESSAGE`, then one
 // state line: the stats, the meta page, the free list and the digests of the
-// two files.
+// two files. A row read prints `ok none` or `ok row VALUE..`; several print
+// `ok rows=N` and then `| ROW VALUE..` for each. Text and bytes print as their
+// length and digest.
 use @vesper-std/fs::{IoError, read_path};
 use @vesper/quarry-catalog::{
     Meta,
@@ -51,28 +62,46 @@ use @vesper/quarry-store::{
     Commit,
     Isolation,
     Opened,
+    QueryRows,
     Recovery,
+    Row,
+    Rows,
     Store,
     StoreLimits,
+    TreeReport,
     Txn,
     limits_default,
     store_abort,
     store_begin_with,
     store_blank,
+    store_check_all,
     store_checkpoint,
     store_checkpoint_begin,
     store_checkpoint_step,
     store_close,
     store_commit,
     store_commit_deferred,
+    store_create_index,
+    store_delete,
+    store_drop_index,
+    store_execute_ddl,
     store_flush,
+    store_get,
     store_insert,
     store_into_device,
+    store_lookup,
+    store_lookup_range,
     store_open,
+    store_query,
+    store_query_vectorized,
+    store_scan,
     store_stats,
+    store_update,
+    store_vacuum,
 };
 use @vesper/quarry-store-log::LogTail;
 use @vesper/quarry-txn::{Cell, TAG_BOOL, TAG_BYTES, TAG_F64, TAG_I64, TAG_NULL, TAG_TEXT, TAG_U64};
+use @vesper/quarry::sql::{sql_bind, sql_declare, sql_default_limits, sql_params};
 use @vesper/tool-kit::{
     Arguments,
     argument,
@@ -84,6 +113,8 @@ use @vesper/tool-kit::{
 };
 
 const EXIT_OK: u64 = 0;
+// The slot of a finished transaction; no script uses it.
+const NO_SLOT: u64 = 18446744073709551615;
 const EXIT_FAILED: u64 = 1;
 const ARGUMENTS: u64 = 1;
 const SCRIPT_ARGUMENT: u64 = 0;
@@ -123,6 +154,33 @@ const CMD_INSERT: Str = "insert";
 const CMD_COMMIT: Str = "commit";
 const CMD_DEFER: Str = "defer";
 const CMD_ABORT: Str = "abort";
+const CMD_UPDATE: Str = "update";
+const CMD_DELETE: Str = "delete";
+const CMD_GET: Str = "get";
+const CMD_SCAN: Str = "scan";
+const CMD_LOOKUP: Str = "lookup";
+const CMD_RANGE: Str = "range";
+const CMD_DDL: Str = "ddl";
+const CMD_INDEX: Str = "index";
+const CMD_UNINDEX: Str = "unindex";
+const CMD_VACUUM: Str = "vacuum";
+const CMD_CHECK: Str = "check";
+const CMD_QUERY: Str = "query";
+// `query SLOT BATCH ROWS BYTES N (name type nullable)*N M (name value)*M
+// sql..`: batch 0 is the row executor, and rows or bytes 0 keep the default
+// input limit.
+const QUERY_BATCH: u64 = 2;
+const QUERY_ROWS: u64 = 3;
+const QUERY_BYTES: u64 = 4;
+const QUERY_DECLARED: u64 = 5;
+const DECLARATION_WORDS: u64 = 3;
+const DECLARATION_TYPE: u64 = 1;
+const DECLARATION_NULLABLE: u64 = 2;
+const BINDING_WORDS: u64 = 2;
+const DDL_SQL: u64 = 1;
+const NEW_INDEX: u64 = 1;
+const NEW_INDEX_TABLE: u64 = 2;
+const NEW_INDEX_COLUMN: u64 = 3;
 const ISOLATION_SSI: Str = "ssi";
 const TXN_SLOT: u64 = 1;
 const TXN_ISOLATION: u64 = 2;
@@ -130,7 +188,46 @@ const INSERT_TABLE: u64 = 2;
 const INSERT_VALUES: u64 = 3;
 const TABLE_A: Str = "a";
 const TABLE_B: Str = "b";
+const TABLE_C: Str = "c";
+const TABLE_D: Str = "d";
+const TABLE_B_UPPER: Str = "B";
+// A script word stands for this name, which holds a space.
+const TABLE_BAD: Str = "no table";
+const TABLE_BAD_WORD: Str = "no_table";
 const TABLE_UNKNOWN: Str = "nosuchtable";
+const ROW_ID: u64 = 3;
+const UPDATE_VALUES: u64 = 4;
+const INDEX_NAME: u64 = 2;
+const LOOKUP_VALUE: u64 = 3;
+const RANGE_LOW: u64 = 3;
+const RANGE_HIGH: u64 = 4;
+const INDEX_A: Str = "a_v";
+const INDEX_B: Str = "b_k";
+const INDEX_A_UPPER: Str = "A_V";
+const INDEX_UNKNOWN: Str = "nosuchindex";
+const INDEX_C_X: Str = "c_x";
+const INDEX_C_Y: Str = "c_y";
+const INDEX_D_Z: Str = "d_z";
+const INDEX_D_W: Str = "d_w";
+const INDEX_BAD: Str = "1bad";
+const COLUMN_V: Str = "v";
+const COLUMN_K: Str = "k";
+const COLUMN_X: Str = "x";
+const COLUMN_Y: Str = "y";
+const COLUMN_Z: Str = "z";
+const COLUMN_W: Str = "w";
+const COLUMN_UNKNOWN: Str = "nosuchcolumn";
+const SQL_SYNTAX: u64 = 0;
+const SQL_UNKNOWN: u64 = 1;
+const SQL_DUPLICATE: u64 = 2;
+const SQL_LIMIT: u64 = 5;
+const SQL_AMBIGUOUS: u64 = 3;
+const SQL_TYPE: u64 = 4;
+const SQL_STALE: u64 = 6;
+const SQL_DATA: u64 = 7;
+const SQL_OVERFLOW: u64 = 8;
+const DIGEST_MARK: u8 = 35;
+const ROW_MARK: Str = " | ";
 // A value token is a tag letter, a colon and the payload.
 const VALUE_NULL: u8 = 110;
 const VALUE_U64: u8 = 117;
@@ -243,9 +340,38 @@ fn tail_name(tail: LogTail) -> Str {
     }
 }
 
+// The name of the SQL error kind `code` (`ErrorKind` of
+// crates/vesper-quarry/src/lib.rs).
+fn sql_kind_name(code: u64) -> Str {
+    if code == SQL_SYNTAX {
+        "Sql(Syntax)"
+    } else if code == SQL_UNKNOWN {
+        "Sql(Unknown)"
+    } else if code == SQL_DUPLICATE {
+        "Sql(Duplicate)"
+    } else if code == SQL_LIMIT {
+        "Sql(Limit)"
+    } else if code == SQL_AMBIGUOUS {
+        "Sql(Ambiguous)"
+    } else if code == SQL_TYPE {
+        "Sql(Type)"
+    } else if code == SQL_STALE {
+        "Sql(Stale)"
+    } else if code == SQL_DATA {
+        "Sql(Data)"
+    } else if code == SQL_OVERFLOW {
+        "Sql(Overflow)"
+    } else {
+        "Sql(Other)"
+    }
+}
+
 fn push_error(inout text: ChunkSeq[u8], in e: StoreError) {
     text.extend(in "err ".as_bytes());
-    text.extend(in kind_name(e.kind).as_bytes());
+    match e.kind {
+        StoreErrorKind::Sql => text.extend(in sql_kind_name(e.sql).as_bytes()),
+        _ => text.extend(in kind_name(e.kind).as_bytes()),
+    }
     text.extend(in ": ".as_bytes());
     text.extend(in e.message.as_slice());
     text.push(LINE_FEED);
@@ -527,16 +653,376 @@ fn push_commit(inout text: ChunkSeq[u8], c: Commit) {
     text.push(LINE_FEED);
 }
 
-// The table an `insert` names: the scripts use `a`, `b` and, for the
-// unknown-table error, anything else.
-fn table_name(in words: Slice[ChunkSeq[u8]]) -> Str {
-    if word_is(in words, INSERT_TABLE, in TABLE_A) {
+// The table the word at `at` names: the scripts use `a` to `d`, `B`, a bad
+// name and, for the unknown-table error, anything else.
+fn table_at(in words: Slice[ChunkSeq[u8]], at: u64) -> Str {
+    if word_is(in words, at, in TABLE_A) {
         TABLE_A
-    } else if word_is(in words, INSERT_TABLE, in TABLE_B) {
+    } else if word_is(in words, at, in TABLE_B) {
         TABLE_B
+    } else if word_is(in words, at, in TABLE_C) {
+        TABLE_C
+    } else if word_is(in words, at, in TABLE_D) {
+        TABLE_D
+    } else if word_is(in words, at, in TABLE_B_UPPER) {
+        TABLE_B_UPPER
+    } else if word_is(in words, at, in TABLE_BAD_WORD) {
+        TABLE_BAD
     } else {
         TABLE_UNKNOWN
     }
+}
+
+fn table_name(in words: Slice[ChunkSeq[u8]]) -> Str {
+    table_at(in words, INSERT_TABLE)
+}
+
+// The index the word at `at` names.
+fn index_at(in words: Slice[ChunkSeq[u8]], at: u64) -> Str {
+    if word_is(in words, at, in INDEX_A) {
+        INDEX_A
+    } else if word_is(in words, at, in INDEX_B) {
+        INDEX_B
+    } else if word_is(in words, at, in INDEX_C_X) {
+        INDEX_C_X
+    } else if word_is(in words, at, in INDEX_C_Y) {
+        INDEX_C_Y
+    } else if word_is(in words, at, in INDEX_D_Z) {
+        INDEX_D_Z
+    } else if word_is(in words, at, in INDEX_D_W) {
+        INDEX_D_W
+    } else if word_is(in words, at, in INDEX_A_UPPER) {
+        INDEX_A_UPPER
+    } else if word_is(in words, at, in INDEX_BAD) {
+        INDEX_BAD
+    } else {
+        INDEX_UNKNOWN
+    }
+}
+
+fn index_name(in words: Slice[ChunkSeq[u8]]) -> Str {
+    index_at(in words, INDEX_NAME)
+}
+
+fn column_at_word(in words: Slice[ChunkSeq[u8]], at: u64) -> Str {
+    if word_is(in words, at, in COLUMN_V) {
+        COLUMN_V
+    } else if word_is(in words, at, in COLUMN_K) {
+        COLUMN_K
+    } else if word_is(in words, at, in COLUMN_X) {
+        COLUMN_X
+    } else if word_is(in words, at, in COLUMN_Y) {
+        COLUMN_Y
+    } else if word_is(in words, at, in COLUMN_Z) {
+        COLUMN_Z
+    } else if word_is(in words, at, in COLUMN_W) {
+        COLUMN_W
+    } else {
+        COLUMN_UNKNOWN
+    }
+}
+
+fn push_trees(inout text: ChunkSeq[u8], in trees: ChunkSeq[TreeReport]) {
+    text.extend(in "ok".as_bytes());
+    for i in 0..trees.len() {
+        match trees.try_get(i) {
+            Option::Some(tree) => {
+                text.push(SPACE);
+                text.extend(in tree.name.as_slice());
+                push_field(inout text, in "height", tree.shape.height);
+                push_field(inout text, in "leaves", tree.shape.leaves);
+                push_field(inout text, in "internal", tree.shape.internal);
+                push_field(inout text, in "versions", tree.shape.versions);
+            },
+            Option::None => {},
+        }
+    }
+    text.push(LINE_FEED);
+}
+
+// The schema and maintenance commands; true when `words` was one.
+fn ddl_step(inout w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) -> bool
+    eff [Ffi[QuarryOs]] {
+    if word_is(in words, 0, in CMD_DDL) {
+        let mut sql = ChunkSeq::new[u8]();
+        let mut i = DDL_SQL;
+        while i < words.len() {
+            if i > DDL_SQL {
+                sql.push(SPACE);
+            }
+            let word = word_or_empty(in words, i);
+            sql.extend(in word.as_slice());
+            i = i +% 1;
+        }
+        let done = store_execute_ddl(inout w.store, in sql.as_slice());
+        push_done(inout text, sink done);
+    } else if word_is(in words, 0, in CMD_INDEX) {
+        let name = index_at(in words, NEW_INDEX);
+        let table = table_at(in words, NEW_INDEX_TABLE);
+        let column = column_at_word(in words, NEW_INDEX_COLUMN);
+        let done = store_create_index(inout w.store, in name, in table, in column);
+        push_done(inout text, sink done);
+    } else if word_is(in words, 0, in CMD_VACUUM) {
+        match store_vacuum(inout w.store) {
+            Result::Ok(report) => {
+                text.extend(in "ok".as_bytes());
+                push_field(inout text, in "removed", report.versions_removed);
+                push_field(inout text, in "compacted", report.leaves_compacted);
+                push_field(inout text, in "groups", report.groups);
+                text.push(LINE_FEED);
+            },
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if word_is(in words, 0, in CMD_CHECK) {
+        match store_check_all(inout w.store) {
+            Result::Ok(trees) => push_trees(inout text, in trees),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if word_is(in words, 0, in CMD_UNINDEX) {
+        let name = index_at(in words, NEW_INDEX);
+        let done = store_drop_index(inout w.store, in name);
+        push_done(inout text, sink done);
+    } else {
+        return false;
+    }
+    true
+}
+
+// The values of the words from `from` on.
+fn value_cells(
+    in words: Slice[ChunkSeq[u8]],
+    from: u64,
+    inout cells: ChunkSeq[Cell],
+    inout bytes: ChunkSeq[u8],
+) {
+    let mut i = from;
+    while i < words.len() {
+        let token = word_or_empty(in words, i);
+        cells.push(value_cell(in token.as_slice(), inout bytes));
+        i = i +% 1;
+    }
+}
+
+// Value `cell` as the transcript prints it.
+fn push_value(inout text: ChunkSeq[u8], in cell: Cell, in bytes: ChunkSeq[u8]) {
+    text.push(SPACE);
+    if cell.tag == TAG_NULL {
+        text.push(VALUE_NULL);
+        return;
+    }
+    if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
+        text.push(
+            if cell.tag == TAG_TEXT {
+                VALUE_TEXT
+            } else {
+                VALUE_BYTES
+            }
+        );
+        text.push(DIGEST_MARK);
+        push_decimal(inout text, cell.len);
+        text.push(COLON);
+        push_decimal(inout text, fnv(in bytes[cell.off..cell.off +% cell.len]));
+        return;
+    }
+    text.push(
+        if cell.tag == TAG_U64 {
+            VALUE_U64
+        } else if cell.tag == TAG_I64 {
+            VALUE_I64
+        } else if cell.tag == TAG_F64 {
+            VALUE_F64
+        } else {
+            VALUE_BOOL
+        }
+    );
+    text.push(COLON);
+    push_decimal(inout text, cell.word);
+}
+
+fn push_found(inout text: ChunkSeq[u8], in row: Row) {
+    if !row.found {
+        text.extend(in "ok none\n".as_bytes());
+        return;
+    }
+    text.extend(in "ok row".as_bytes());
+    for c in 0..row.cells.len() {
+        if let Option::Some(cell) = row.cells.try_get(c) {
+            push_value(inout text, in cell, in row.bytes);
+        }
+    }
+    text.push(LINE_FEED);
+}
+
+fn push_rows(inout text: ChunkSeq[u8], in rows: Rows) {
+    text.extend(in "ok".as_bytes());
+    push_field(inout text, in "rows", rows.ids.len());
+    for i in 0..rows.ids.len() {
+        text.extend(in ROW_MARK.as_bytes());
+        push_decimal(inout text, rows.ids.try_get(i).unwrap_or(0));
+        for c in 0..rows.width {
+            if let Option::Some(cell) = rows.cells.try_get((i *% rows.width) +% c) {
+                push_value(inout text, in cell, in rows.bytes);
+            }
+        }
+    }
+    text.push(LINE_FEED);
+}
+
+fn push_done(inout text: ChunkSeq[u8], sink result: Result[bool, StoreError]) {
+    match result {
+        Result::Ok(_) => text.extend(in "ok\n".as_bytes()),
+        Result::Err(e) => push_error(inout text, in e),
+    }
+}
+
+// Runs the query of `words` in `txn` and prints its columns and rows.
+fn query_step(inout w: World, in txn: Txn, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8])
+    eff [Ffi[QuarryOs]] {
+    let mut params = sql_params();
+    let declared = word_number(in words, QUERY_DECLARED);
+    let mut at = QUERY_DECLARED +% 1;
+    for k in 0..declared {
+        let name = word_or_empty(in words, at);
+        sql_declare(
+            inout params,
+            in name.as_slice(),
+            word_number(in words, at +% DECLARATION_TYPE),
+            word_number(in words, at +% DECLARATION_NULLABLE) != 0,
+        );
+        at = at +% DECLARATION_WORDS;
+    }
+    let bound = word_number(in words, at);
+    at = at +% 1;
+    for k in 0..bound {
+        let name = word_or_empty(in words, at);
+        let token = word_or_empty(in words, at +% 1);
+        let mut bytes = ChunkSeq::new[u8]();
+        let cell = value_cell(in token.as_slice(), inout bytes);
+        sql_bind(inout params, in name.as_slice(), cell.tag, cell.word, in bytes.as_slice());
+        at = at +% BINDING_WORDS;
+    }
+    let mut sql = ChunkSeq::new[u8]();
+    let first = at;
+    while at < words.len() {
+        if at > first {
+            sql.push(SPACE);
+        }
+        let word = word_or_empty(in words, at);
+        sql.extend(in word.as_slice());
+        at = at +% 1;
+    }
+    let mut limits = sql_default_limits();
+    let rows = word_number(in words, QUERY_ROWS);
+    if rows != 0 {
+        limits.input_rows = rows;
+    }
+    let bytes = word_number(in words, QUERY_BYTES);
+    if bytes != 0 {
+        limits.input_bytes = bytes;
+    }
+    let batch = word_number(in words, QUERY_BATCH);
+    let answer = if batch == 0 {
+        store_query(inout w.store, in txn, in sql.as_slice(), in params, limits)
+    } else {
+        store_query_vectorized(inout w.store, in txn, in sql.as_slice(), in params, limits, batch)
+    };
+    match answer {
+        Result::Ok(result) => push_result(inout text, in result),
+        Result::Err(e) => push_error(inout text, in e),
+    }
+}
+
+fn push_result(inout text: ChunkSeq[u8], in result: QueryRows) {
+    text.extend(in "ok".as_bytes());
+    push_field(inout text, in "work", result.work);
+    push_field(inout text, in "rows", result.count);
+    let width = result.columns.len();
+    for i in 0..width {
+        if let Option::Some(column) = result.columns.try_get(i) {
+            text.push(SPACE);
+            text.extend(in result.bytes[column.noff..column.noff +% column.nlen]);
+            push_field(inout text, in "type", column.ty);
+            push_flag(inout text, in "null", column.nullable);
+        }
+    }
+    for r in 0..result.count {
+        text.extend(in ROW_MARK.as_bytes());
+        for c in 0..width {
+            if let Option::Some(cell) = result.cells.try_get((r *% width) +% c) {
+                push_value(inout text, in cell, in result.bytes);
+            }
+        }
+    }
+    text.push(LINE_FEED);
+}
+
+// The row reads and writes of `txn`; false when `words` is none of them.
+fn row_step(
+    inout w: World,
+    in txn: Txn,
+    in words: Slice[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8],
+) -> bool eff [Ffi[QuarryOs]] {
+    let rowid = word_number(in words, ROW_ID);
+    let mut cells = ChunkSeq::new[Cell]();
+    let mut bytes = ChunkSeq::new[u8]();
+    if word_is(in words, 0, in CMD_UPDATE) {
+        value_cells(in words, UPDATE_VALUES, inout cells, inout bytes);
+        let name = table_name(in words);
+        let done = store_update(
+            inout w.store,
+            in txn,
+            in name,
+            rowid,
+            in cells.as_slice(),
+            in bytes.as_slice(),
+        );
+        push_done(inout text, sink done);
+    } else if word_is(in words, 0, in CMD_DELETE) {
+        let name = table_name(in words);
+        let done = store_delete(inout w.store, in txn, in name, rowid);
+        push_done(inout text, sink done);
+    } else if word_is(in words, 0, in CMD_GET) {
+        let name = table_name(in words);
+        match store_get(inout w.store, in txn, in name, rowid) {
+            Result::Ok(row) => push_found(inout text, in row),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if word_is(in words, 0, in CMD_SCAN) {
+        let name = table_name(in words);
+        match store_scan(inout w.store, in txn, in name) {
+            Result::Ok(rows) => push_rows(inout text, in rows),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if word_is(in words, 0, in CMD_LOOKUP) {
+        value_cells(in words, LOOKUP_VALUE, inout cells, inout bytes);
+        let name = index_name(in words);
+        let value = cells.try_get(0).unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
+        match store_lookup(inout w.store, in txn, in name, in value, in bytes.as_slice()) {
+            Result::Ok(rows) => push_rows(inout text, in rows),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else if word_is(in words, 0, in CMD_RANGE) {
+        value_cells(in words, RANGE_LOW, inout cells, inout bytes);
+        let name = index_name(in words);
+        let low = cells.try_get(0).unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
+        let high = cells.try_get(RANGE_HIGH -% RANGE_LOW)
+            .unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
+        match store_lookup_range(
+            inout w.store,
+            in txn,
+            in name,
+            in low,
+            in high,
+            in bytes.as_slice(),
+        ) {
+            Result::Ok(rows) => push_rows(inout text, in rows),
+            Result::Err(e) => push_error(inout text, in e),
+        }
+    } else {
+        return false;
+    }
+    true
 }
 
 // The transaction commands; true when `words` was one.
@@ -566,7 +1052,14 @@ fn txn_step(inout w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[
     let is_commit = word_is(in words, 0, in CMD_COMMIT);
     let is_defer = word_is(in words, 0, in CMD_DEFER);
     let is_abort = word_is(in words, 0, in CMD_ABORT);
-    if !(is_insert || is_commit || is_defer || is_abort) {
+    let is_query = word_is(in words, 0, in CMD_QUERY);
+    let is_row = word_is(in words, 0, in CMD_UPDATE)
+        || word_is(in words, 0, in CMD_DELETE)
+        || word_is(in words, 0, in CMD_GET)
+        || word_is(in words, 0, in CMD_SCAN)
+        || word_is(in words, 0, in CMD_LOOKUP)
+        || word_is(in words, 0, in CMD_RANGE);
+    if !(is_insert || is_commit || is_defer || is_abort || is_row || is_query) {
         return false;
     }
     let at = slot_of(in w.slots, slot);
@@ -577,15 +1070,18 @@ fn txn_step(inout w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[
             return true;
         },
     };
+    if is_query {
+        query_step(inout w, in txn, in words, inout text);
+        return true;
+    }
+    if is_row {
+        let _ = row_step(inout w, in txn, in words, inout text);
+        return true;
+    }
     if is_insert {
         let mut cells = ChunkSeq::new[Cell]();
         let mut bytes = ChunkSeq::new[u8]();
-        let mut i = INSERT_VALUES;
-        while i < words.len() {
-            let token = word_or_empty(in words, i);
-            cells.push(value_cell(in token.as_slice(), inout bytes));
-            i = i +% 1;
-        }
+        value_cells(in words, INSERT_VALUES, inout cells, inout bytes);
         let name = table_name(in words);
         match store_insert(
             inout w.store,
@@ -620,6 +1116,8 @@ fn txn_step(inout w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[
         }
     }
     let _ = w.txns.try_set(at, sink txn);
+    // A finished transaction leaves its slot.
+    let _ = w.slots.try_set(at, NO_SLOT);
     true
 }
 
@@ -664,6 +1162,9 @@ fn step(sink w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) 
         return w;
     }
     if txn_step(inout w, in words, inout text) {
+        return w;
+    }
+    if ddl_step(inout w, in words, inout text) {
         return w;
     }
     if word_is(in words, 0, in CMD_CHECKPOINT) {

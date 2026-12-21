@@ -1,0 +1,627 @@
+// The Raft wire codecs, quorum sizes, configuration entries, log matching and
+// the invariant checker: exact bytes and typed refusals.
+use @vesper/chorus::simnet::{sm_next};
+use @vesper/chorus::wire::{
+    CheckerCore,
+    CheckerVerdict,
+    QuorumKind,
+    RaftEntry,
+    ViolKind,
+    WireAck,
+    WireErr,
+    WireHeader,
+    WireVoteReq,
+    ack_decode,
+    ack_encode_seq,
+    batch_decode,
+    batch_encode_seq,
+    checker_core_committed,
+    checker_core_compacted_changed,
+    checker_core_leader_elected,
+    checker_core_logs_changed_arena,
+    checker_core_new,
+    checker_core_verdict,
+    header_decode,
+    header_encode,
+    log_matching_slice,
+    quorum_size,
+    raft_config_of,
+    votereq_decode,
+    votereq_encode_seq,
+};
+use self::fnv::{Digest, bytes, case_done, new_digest, push_number, push_text, word};
+
+// The seed of the random wire words (ASCII "wire_fuz").
+const WIRE_SEED: u64 = 8604534342785856890;
+const PIN_WIRE_HASH: u64 = 5411836421956304294;
+const PIN_WIRE_CASES: u64 = 184;
+const HEADER_LEN: u64 = 40;
+const BATCH_PREFIX_LEN: u64 = 44;
+const ENTRY_LEN: u64 = 16;
+const ACK_BYTES: u64 = 21;
+const VOTE_BYTES: u64 = 28;
+const ACK_FLAG_AT: u64 = 20;
+const COUNT_AT: u64 = 40;
+// One more entry than a batch may carry.
+const TOO_MANY: u32 = 257;
+// The bit of a command that makes it a membership.
+const CONFIG_BIT: u64 = 9223372036854775808;
+const NO_VIOLATION_INDEX: u64 = 18446744073709551615;
+const MAX_COUNT: u32 = 4294967295;
+// The fill of the malformed header buffers.
+const FILLER: u8 = 171;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u64 = 8;
+const BE32_BYTES: u64 = 4;
+// The generator of the malformed frames: a linear congruential step whose
+// bytes are its top eight bits, and how many lengths it fills.
+const NOISE_SEED: u64 = 7;
+const NOISE_MULTIPLIER: u64 = 6364136223846793005;
+const NOISE_SHIFT: u64 = 56;
+const NOISE_LENGTHS: u64 = 200;
+// The random vote requests, and the cluster sizes whose quorums are recorded.
+const VOTE_CASES: u64 = 8;
+const CLUSTER_SIZES: u64 = 65;
+
+fn zeros(len: u64, fill: u8) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(len, fill);
+    buf
+}
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let wanted = prefix.as_bytes();
+    if text.len() < wanted.len() {
+        return false;
+    }
+    for i in 0..wanted.len() {
+        if text.try_get(i).unwrap_or(0) != wanted.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_be32(inout buf: ChunkSeq[u8], at: u64, value: u32) {
+    let mut rest = widen_u64(value);
+    for i in 0..BE32_BYTES {
+        let _ = buf.try_set(at +% BE32_BYTES -% 1 -% i, wrapping_u8(rest & BYTE_MASK));
+        rest = rest >> BYTE_BITS;
+    }
+}
+
+// The `Debug` form of a wire error.
+fn error_text(e: WireErr) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    match e {
+        WireErr::Length { expected, found } => {
+            push_text(inout text, in "Length { expected: ");
+            push_number(inout text, expected);
+            push_text(inout text, in ", found: ");
+            push_number(inout text, found);
+            push_text(inout text, in " }");
+        },
+        WireErr::TooManyEntries(n) => {
+            push_text(inout text, in "TooManyEntries(");
+            push_number(inout text, widen_u64(n));
+            push_text(inout text, in ")");
+        },
+        WireErr::BadFlag(b) => {
+            push_text(inout text, in "BadFlag(");
+            push_number(inout text, widen_u64(b));
+            push_text(inout text, in ")");
+        },
+    }
+    text
+}
+
+fn refused(inout d: Digest, in text: Slice[u8]) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    bytes(inout d, in text);
+    case_done(inout d);
+    true
+}
+
+// Each codec's `_error` is the `Debug` form of its refusal, empty when the
+// bytes decode; its `_is` says whether they decode to the value.
+fn header_error(in b: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[WireErr] in {
+        let _ = header_decode(in b);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => error_text(e),
+    }
+}
+
+fn header_is(in b: Slice[u8], h: WireHeader) -> bool {
+    handle Fail[WireErr] in {
+        header_decode(in b) == h
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+fn batch_error(in b: Slice[u8]) -> ChunkSeq[u8] {
+    let mut entries = ChunkSeq::new[RaftEntry]();
+    handle Fail[WireErr] in {
+        let _ = batch_decode(in b, inout entries);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => error_text(e),
+    }
+}
+
+fn batch_is(in b: Slice[u8], h: WireHeader, in entries: Slice[RaftEntry]) -> bool {
+    let mut decoded = ChunkSeq::new[RaftEntry]();
+    let same_header = handle Fail[WireErr] in {
+        batch_decode(in b, inout decoded) == h
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    same_header && same_entries(in decoded.as_slice(), in entries)
+}
+
+fn ack_error(in b: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[WireErr] in {
+        let _ = ack_decode(in b);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => error_text(e),
+    }
+}
+
+fn ack_is(in b: Slice[u8], a: WireAck) -> bool {
+    handle Fail[WireErr] in {
+        ack_decode(in b) == a
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+fn vote_error(in b: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[WireErr] in {
+        let _ = votereq_decode(in b);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _k) => error_text(e),
+    }
+}
+
+fn vote_is(in b: Slice[u8], v: WireVoteReq) -> bool {
+    handle Fail[WireErr] in {
+        votereq_decode(in b) == v
+    } with {
+        return r => r,
+        raise(_e, _k) => false,
+    }
+}
+
+fn header_bytes(in h: WireHeader) -> ChunkSeq[u8] {
+    let mut buf = zeros(HEADER_LEN, 0);
+    header_encode(in h, inout buf.as_slice_mut());
+    buf
+}
+
+fn same_entries(in a: Slice[RaftEntry], in b: Slice[RaftEntry]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    for x in a {
+        match b.try_get(i) {
+            Option::Some(y) => if x.term != y.term || x.cmd != y.cmd {
+                return false;
+            },
+            Option::None => return false,
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn headers_and_batches(inout d: Digest, inout rng: u64) -> bool {
+    let lengths: [u64; 7] = [0, 1, 2, 7, 64, 255, 256];
+    for len in lengths {
+        let h = WireHeader {
+            term: sm_next(inout rng),
+            leader_id: wrapping_u32(sm_next(inout rng)),
+            follower_slot: wrapping_u32(sm_next(inout rng)),
+            prev_log_index: sm_next(inout rng),
+            prev_log_term: sm_next(inout rng),
+            leader_commit: sm_next(inout rng),
+        };
+        let hb = header_bytes(in h);
+        bytes(inout d, in hb.as_slice());
+        if !header_is(in hb.as_slice(), h) {
+            return false;
+        }
+        case_done(inout d);
+        let mut entries = ChunkSeq::new[RaftEntry]();
+        for k in 0..len {
+            let term = sm_next(inout rng);
+            let cmd = if k % 5 == 0 {
+                sm_next(inout rng) | CONFIG_BIT
+            } else {
+                sm_next(inout rng) & (~CONFIG_BIT)
+            };
+            entries.push(RaftEntry { term, cmd });
+        }
+        let mut bb = ChunkSeq::new[u8]();
+        batch_encode_seq(in h, in entries.as_slice(), inout bb);
+        bytes(inout d, in bb.as_slice());
+        if !batch_is(in bb.as_slice(), h, in entries.as_slice()) {
+            return false;
+        }
+        case_done(inout d);
+        word(inout d, raft_config_of(in entries.as_slice(), 21));
+        case_done(inout d);
+    }
+    true
+}
+
+fn header_and_batch_errors(inout d: Digest) -> bool {
+    let header_lengths: [u64; 5] = [0, 1, 39, 41, 64];
+    for len in header_lengths {
+        let buf = zeros(len, FILLER);
+        let text = header_error(in buf.as_slice());
+        if !refused(inout d, in text.as_slice()) {
+            return false;
+        }
+    }
+    let batch_lengths: [u64; 4] = [0, 43, 45, 61];
+    for len in batch_lengths {
+        let buf = zeros(len, 0);
+        let text = batch_error(in buf.as_slice());
+        if !refused(inout d, in text.as_slice()) {
+            return false;
+        }
+    }
+    let mut many = zeros(BATCH_PREFIX_LEN, 0);
+    put_be32(inout many, COUNT_AT, TOO_MANY);
+    let text = batch_error(in many.as_slice());
+    refused(inout d, in text.as_slice())
+}
+
+fn acks(inout d: Digest, inout rng: u64) -> bool {
+    let choices: [bool; 2] = [false, true];
+    for accepted in choices {
+        let ack = WireAck {
+            follower_id: wrapping_u32(sm_next(inout rng)),
+            term: sm_next(inout rng),
+            match_index: sm_next(inout rng),
+            accepted,
+        };
+        let mut b = ChunkSeq::new[u8]();
+        ack_encode_seq(in ack, inout b);
+        bytes(inout d, in b.as_slice());
+        if !ack_is(in b.as_slice(), ack) {
+            return false;
+        }
+        case_done(inout d);
+    }
+    let flags: [u8; 3] = [2, 17, 255];
+    for flag in flags {
+        let mut b = zeros(ACK_BYTES, 0);
+        let _ = b.try_set(ACK_FLAG_AT, flag);
+        let text = ack_error(in b.as_slice());
+        if !refused(inout d, in text.as_slice()) {
+            return false;
+        }
+    }
+    let bad: [u64; 3] = [0, 20, 22];
+    for len in bad {
+        let b = zeros(len, 0);
+        let text = ack_error(in b.as_slice());
+        if !refused(inout d, in text.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn votes(inout d: Digest, inout rng: u64) -> bool {
+    for _ in 0..VOTE_CASES {
+        let v = WireVoteReq {
+            term: sm_next(inout rng),
+            candidate: wrapping_u32(sm_next(inout rng)),
+            last_log_index: sm_next(inout rng),
+            last_log_term: sm_next(inout rng),
+        };
+        let mut b = ChunkSeq::new[u8]();
+        votereq_encode_seq(in v, inout b);
+        bytes(inout d, in b.as_slice());
+        if !vote_is(in b.as_slice(), v) {
+            return false;
+        }
+        case_done(inout d);
+    }
+    let bad: [u64; 3] = [0, 27, 29];
+    for len in bad {
+        let b = zeros(len, 0);
+        let text = vote_error(in b.as_slice());
+        if !refused(inout d, in text.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn quorums(inout d: Digest) {
+    for n in 0..CLUSTER_SIZES {
+        word(inout d, quorum_size(QuorumKind::Majority, n));
+        word(inout d, quorum_size(QuorumKind::HalfFloor, n));
+        case_done(inout d);
+        case_done(inout d);
+    }
+}
+
+fn entry(term: u64, cmd: u64) -> RaftEntry {
+    RaftEntry { term, cmd }
+}
+
+// `Some((time, ElectionSafety { .. }))`, `Some((time, CompactedEntryChanged
+// { .. }))`, `Some((time, CommittedDivergence { .. }))` or `None`: the kinds
+// these cases raise, and `LogMatching`.
+fn verdict_text(c: CheckerVerdict) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if !c.has_violation {
+        push_text(inout text, in "None");
+        return text;
+    }
+    push_text(inout text, in "Some((");
+    push_number(inout text, c.v_time);
+    push_text(inout text, in ", ");
+    if c.v_kind == ViolKind::ElectionSafety {
+        push_text(inout text, in "ElectionSafety { term: ");
+        push_number(inout text, c.v_a);
+        push_text(inout text, in ", first: ");
+        push_number(inout text, c.v_b);
+        push_text(inout text, in ", second: ");
+        push_number(inout text, c.v_c);
+    } else if c.v_kind == ViolKind::LogMatching {
+        push_text(inout text, in "LogMatching { a: ");
+        push_number(inout text, c.v_a);
+        push_text(inout text, in ", b: ");
+        push_number(inout text, c.v_b);
+        push_text(inout text, in ", index: ");
+        push_number(inout text, c.v_c);
+    } else {
+        if c.v_kind == ViolKind::CommittedDivergence {
+            push_text(inout text, in "CommittedDivergence { node: ");
+        } else {
+            push_text(inout text, in "CompactedEntryChanged { node: ");
+        }
+        push_number(inout text, c.v_a);
+        push_text(inout text, in ", index: ");
+        push_number(inout text, c.v_b);
+    }
+    push_text(inout text, in " }))");
+    text
+}
+
+fn elected(
+    inout chk.{
+        checks,
+        has_violation,
+        leader_ht,
+        leader_mask,
+        leader_nodes,
+        leader_terms,
+        v_a,
+        v_b,
+        v_c,
+        v_kind,
+        v_time
+    }: CheckerCore,
+    now: u64,
+    term: u64,
+    node: u64,
+) {
+    let _ = checker_core_leader_elected(inout chk, now, term, node);
+}
+
+// A log of two entries, each a term and a command.
+fn log2(first: RaftEntry, second: RaftEntry) -> ChunkSeq[RaftEntry] {
+    let mut log = ChunkSeq::new[RaftEntry]();
+    log.push(first);
+    log.push(second);
+    log
+}
+
+fn log3(first: RaftEntry, second: RaftEntry, third: RaftEntry) -> ChunkSeq[RaftEntry] {
+    let mut log = log2(first, second);
+    log.push(third);
+    log
+}
+
+fn push_all(inout arena: ChunkSeq[RaftEntry], in log: Slice[RaftEntry]) {
+    for e in log {
+        arena.push(e);
+    }
+}
+
+fn checker(inout d: Digest) {
+    let a = log3(entry(1, 10), entry(2, 20), entry(3, 30));
+    let b = log3(entry(1, 10), entry(2, 99), entry(3, 30));
+    let c = log3(entry(1, 10), entry(3, 20), entry(4, 30));
+    word(inout d, log_matching_slice(in a.as_slice(), in b.as_slice()));
+    word(inout d, log_matching_slice(in a.as_slice(), in c.as_slice()));
+    case_done(inout d);
+    case_done(inout d);
+    let mut chk = checker_core_new();
+    elected(inout chk, 10, 1, 0);
+    elected(inout chk, 20, 1, 0);
+    let mut arena = ChunkSeq::new[RaftEntry]();
+    push_all(inout arena, in a.as_slice());
+    push_all(inout arena, in a.as_slice());
+    push_all(inout arena, in c.as_slice());
+    let mut offs = ChunkSeq::new[u64]();
+    let mut lens = ChunkSeq::new[u64]();
+    for k in 0..3 {
+        offs.push(k *% 3);
+        lens.push(3);
+    }
+    checker_core_logs_changed_arena(
+        inout chk,
+        30,
+        0,
+        in arena.as_slice(),
+        in offs.as_slice(),
+        in lens.as_slice(),
+    );
+    checker_core_committed(inout chk, 40, 0, in a.as_slice(), 2);
+    checker_core_committed(inout chk, 50, 1, in b.as_slice(), 2);
+    let seen = checker_core_verdict(in chk);
+    word(inout d, seen.checks);
+    word(inout d, seen.committed);
+    word(inout d, seen.leaders);
+    let first = verdict_text(seen);
+    bytes(inout d, in first.as_slice());
+    let mut chk2 = checker_core_new();
+    elected(inout chk2, 15, 2, 1);
+    elected(inout chk2, 25, 2, 3);
+    checker_core_compacted_changed(inout chk2, 30, 0, 1);
+    let second = verdict_text(checker_core_verdict(in chk2));
+    bytes(inout d, in second.as_slice());
+    case_done(inout d);
+    case_done(inout d);
+}
+
+// The recorded digest of every codec, size and checker case.
+pub fn wire_matches_the_recording() -> bool {
+    let mut d = new_digest();
+    let mut rng = WIRE_SEED;
+    if !headers_and_batches(inout d, inout rng)
+        || !header_and_batch_errors(inout d)
+        || !acks(inout d, inout rng)
+        || !votes(inout d, inout rng)
+    {
+        return false;
+    }
+    quorums(inout d);
+    checker(inout d);
+    d.hash == PIN_WIRE_HASH && d.cases == PIN_WIRE_CASES
+}
+
+// The exact encodings, and arbitrary bytes are refused or decoded, never a
+// crash.
+pub fn codecs_have_exact_lengths() -> bool {
+    let h = WireHeader {
+        term: 72623859790382856,
+        leader_id: 9,
+        follower_slot: 10,
+        prev_log_index: 11,
+        prev_log_term: 12,
+        leader_commit: 13,
+    };
+    let encoded = header_bytes(in h);
+    if encoded.len() != HEADER_LEN {
+        return false;
+    }
+    // Big-endian term first.
+    for i in 0..8 {
+        if widen_u64(encoded.try_get(i).unwrap_or(0)) != i +% 1 {
+            return false;
+        }
+    }
+    let entries = log2(entry(1, 2), entry(3, 4));
+    let mut batch = ChunkSeq::new[u8]();
+    batch_encode_seq(in h, in entries.as_slice(), inout batch);
+    if batch.len() != BATCH_PREFIX_LEN +% 2 *% ENTRY_LEN {
+        return false;
+    }
+    if !batch_is(in batch.as_slice(), h, in entries.as_slice()) {
+        return false;
+    }
+    let mut short = ChunkSeq::new[u8]();
+    short.extend(in batch.as_slice());
+    let _ = short.pop();
+    let short_error = batch_error(in short.as_slice());
+    if !starts_with(in short_error.as_slice(), in "Length ") {
+        return false;
+    }
+    let mut huge = ChunkSeq::new[u8]();
+    huge.extend(in batch.as_slice());
+    put_be32(inout huge, COUNT_AT, MAX_COUNT);
+    let huge_error = batch_error(in huge.as_slice());
+    if !starts_with(in huge_error.as_slice(), in "TooManyEntries(4294967295)") {
+        return false;
+    }
+    let ack = WireAck { follower_id: 3, term: 4, match_index: 5, accepted: true };
+    let mut a = ChunkSeq::new[u8]();
+    ack_encode_seq(in ack, inout a);
+    if a.len() != ACK_BYTES {
+        return false;
+    }
+    if !ack_is(in a.as_slice(), ack) {
+        return false;
+    }
+    let _ = a.try_set(ACK_FLAG_AT, 2);
+    let flag_error = ack_error(in a.as_slice());
+    if !starts_with(in flag_error.as_slice(), in "BadFlag(2)") {
+        return false;
+    }
+    let v = WireVoteReq { term: 1, candidate: 2, last_log_index: 3, last_log_term: 4 };
+    let mut vote = ChunkSeq::new[u8]();
+    votereq_encode_seq(in v, inout vote);
+    if vote.len() != VOTE_BYTES || !vote_is(in vote.as_slice(), v) {
+        return false;
+    }
+    let mut x: u64 = NOISE_SEED;
+    let mut buf = ChunkSeq::new[u8]();
+    for len in 0..NOISE_LENGTHS {
+        buf.clear();
+        for _ in 0..len {
+            x = x *% NOISE_MULTIPLIER +% 1;
+            buf.push(wrapping_u8(x >> NOISE_SHIFT));
+        }
+        let _ = batch_error(in buf.as_slice());
+        let _ = ack_error(in buf.as_slice());
+        let _ = vote_error(in buf.as_slice());
+    }
+    true
+}
+
+// Divergence below a shared index and term is found; diverging terms are not a
+// violation. Majorities of every cluster size intersect; half-floor quorums do
+// not.
+pub fn checker_and_quorums() -> bool {
+    let left = log2(entry(1, 1), entry(2, 2));
+    let longer = log3(entry(1, 1), entry(2, 2), entry(2, 3));
+    let command = log2(entry(1, 1), entry(2, 9));
+    let history = log2(entry(1, 1), entry(3, 5));
+    let other_history = log2(entry(2, 7), entry(3, 5));
+    let diverged = log2(entry(1, 1), entry(3, 2));
+    if log_matching_slice(in left.as_slice(), in longer.as_slice()) != NO_VIOLATION_INDEX
+        || log_matching_slice(in left.as_slice(), in command.as_slice()) != 1
+        || log_matching_slice(in history.as_slice(), in other_history.as_slice()) != 1
+        || log_matching_slice(in left.as_slice(), in diverged.as_slice()) != NO_VIOLATION_INDEX
+    {
+        return false;
+    }
+    if quorum_size(QuorumKind::Majority, 5) != 3
+        || quorum_size(QuorumKind::Majority, 7) != 4
+        || quorum_size(QuorumKind::HalfFloor, 5) != 2
+        || quorum_size(QuorumKind::HalfFloor, 7) != 3
+    {
+        return false;
+    }
+    for n in 1..CLUSTER_SIZES {
+        if 2 *% quorum_size(QuorumKind::Majority, n) <= n {
+            return false;
+        }
+        if n >= 2 && 2 *% quorum_size(QuorumKind::HalfFloor, n) > n {
+            return false;
+        }
+    }
+    true
+}

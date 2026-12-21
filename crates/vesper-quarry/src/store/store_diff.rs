@@ -7,7 +7,8 @@
 //! and log regions). The medium after the crash (lose, keep or tear the
 //! unsynced writes) is saved as two files. A script (the language of
 //! `packages/vesper-quarry-store-probe`) loads the files into a fresh device,
-//! opens the store, steps its checkpoints, flushes and closes it. The Rust
+//! opens the store, runs transactions that write and read rows, steps its
+//! checkpoints, flushes and closes it. The Rust
 //! store runs the script while the transcript is written, then the Vesper
 //! probe runs it. The transcripts (the result of each operation, the stats,
 //! the meta page and free list of the store, and a digest of both files
@@ -24,6 +25,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+
+mod query;
 
 const COMPILER_ENV: &str = "VESPER_COMPILER";
 const RUNFILES_DIR_ENV: &str = "TEST_SRCDIR";
@@ -62,7 +65,7 @@ const MIN_TAILS: usize = 5;
 const MIN_ERRORS: usize = 5;
 const MIN_CHECKPOINTS: usize = 20;
 const MIN_COMMITS: usize = 500;
-const TXN_STEPS: u64 = 60;
+const TXN_STEPS: u64 = 220;
 const MAX_LIVE_TXNS: usize = 3;
 const SMALL_FANOUT: u64 = 3;
 const SMALL_LEAF_VERSIONS: u64 = 4;
@@ -73,6 +76,99 @@ const BAD_ROW_PERCENT: u64 = 3;
 const UNKNOWN_TABLE_PERCENT: u64 = 3;
 const UNKNOWN_TABLE: &str = "nosuchtable";
 const ISOLATIONS: [&str; 2] = ["si", "ssi"];
+/// Row ids the scripts name; rows of the workload and of the script's own
+/// inserts fall in this range.
+const ROW_ID_RANGE: u64 = 24;
+/// Percent of lookups that take a value the script inserted.
+const KNOWN_VALUE_PERCENT: u64 = 50;
+/// Percent of lookups with a bound of the wrong type.
+const WRONG_TYPE_PERCENT: u64 = 3;
+const INDEX_A: &str = "a_v";
+const INDEX_B: &str = "b_k";
+const INDEX_A_UPPER: &str = "A_V";
+const UNKNOWN_INDEX: &str = "nosuchindex";
+const CREATE_C: &str = "CREATE TABLE c (x U64 NOT NULL, y TEXT NULL)";
+const CREATE_D: &str = "CREATE TABLE d (z BYTES NULL, w F64 NOT NULL)";
+/// Script slots of the transactions of [`index_over_versions`].
+const VERSION_SLOTS: [u64; 2] = [900, 901];
+/// Longer than an index prefix.
+const SHARED_PREFIX_LENGTH: usize = 12;
+const FIRST_ROW: u64 = 1;
+/// The rows of [`vacuum_after_updates`], their first value length and how much
+/// shorter each updated value is than the one before.
+const COMPACTED_ROWS: usize = 10;
+const COMPACTED_LENGTH: usize = 60;
+const COMPACTED_STEP: usize = 5;
+/// Percent of index creations that first create the table or free the name.
+const PREPARE_PERCENT: u64 = 60;
+/// The schema changes the scripts apply: new tables, drops, duplicates of a
+/// table and of an index, malformed statements and several in one.
+const STATEMENTS: [&str; 17] = [
+    CREATE_C,
+    CREATE_D,
+    "DROP TABLE a",
+    "DROP TABLE b",
+    "DROP TABLE c",
+    "DROP TABLE d",
+    "DROP TABLE nosuchtable",
+    "create table E (n I64 not null); DROP TABLE e",
+    "CREATE TABLE a (k U64)",
+    "CREATE TABLE a_v (k U64)",
+    "CREATE TABLE f (x U64, x TEXT)",
+    "CREATE TABLE f (x U9)",
+    "SELECT 1",
+    "CREATE TABLE",
+    "CREATE TABLE g (x U64); DROP TABLE g; CREATE TABLE g (y BOOL)",
+    "DROP TABLE a; DROP TABLE b",
+    "CREATE TABLE a (k U64 NOT NULL, v TEXT NULL, f F64 NULL); \
+     CREATE TABLE b (k I64 NOT NULL, flag BOOL NULL)",
+];
+/// `(index, table, column)` of the indexes the scripts create; the last ones
+/// fail. A `_` in a table name stands for a space.
+const NEW_INDEXES: [(&str, &str, &str); 12] = [
+    ("c_x", "c", "x"),
+    ("c_y", "c", "y"),
+    ("d_z", "d", "z"),
+    ("d_w", "d", "w"),
+    ("a_v", "a", "v"),
+    ("b_k", "B", "k"),
+    ("A_V", "a", "v"),
+    ("c_x", "a", "nosuchcolumn"),
+    ("d_z", "nosuchtable", "z"),
+    ("b_k", "a", "v"),
+    ("1bad", "a", "v"),
+    ("c_y", "no_table", "y"),
+];
+const TABLES: [&str; 6] = ["a", "a", "a", "b", "c", "d"];
+/// Percent of schema changes that first end the live transactions.
+const IDLE_PERCENT: u64 = 80;
+const MIN_SCHEMA_CHANGES: usize = 100;
+const MIN_NEW_INDEXES: usize = 25;
+const MIN_VERSIONS_VACUUMED: usize = 100;
+const MIN_CHECKS: usize = 100;
+const MIN_LEAVES_COMPACTED: usize = 1;
+/// Vacuums that compact several leaves, which must not carry bytes from one
+/// leaf into the next.
+const MIN_MULTI_LEAF_VACUUMS: usize = 1;
+const MIN_QUERIES: usize = 200;
+const MIN_VECTOR_QUERIES: usize = 200;
+const MIN_RESULT_ROWS: usize = 500;
+const MIN_JOINED_ROWS: usize = 100;
+/// The kinds of transaction step; those from `QUERY_STEP` up are queries.
+const STEP_KINDS: u64 = 37;
+const QUERY_STEP: u64 = 31;
+const U64_BOUNDS: [u64; 4] = [0, 1 << 62, 1 << 63, u64::MAX];
+const F64_BOUNDS: [f64; 4] = [-1.0, 0.0, 70000.0, 1e9];
+const BYTES_BOUNDS: [&[u8]; 3] = [b"", b"m", b"{"];
+const TEXT_BOUNDS: [&str; 4] = ["", "abc", "m", "{"];
+const I64_BOUNDS: [i64; 5] = [i64::MIN, -(1 << 62), 0, 1 << 62, i64::MAX];
+const DIGEST_MARK: char = '#';
+const ROW_MARK: &str = " | ";
+const MIN_UPDATES: usize = 100;
+const MIN_DELETES: usize = 50;
+const MIN_FOUND_GETS: usize = 50;
+const MIN_ROWS_SCANNED: usize = 500;
+const MIN_ROWS_LOOKED_UP: usize = 100;
 
 const CMD_IMAGE: &str = "image";
 const CMD_OPEN: &str = "open";
@@ -87,6 +183,18 @@ const CMD_INSERT: &str = "insert";
 const CMD_COMMIT: &str = "commit";
 const CMD_DEFER: &str = "defer";
 const CMD_ABORT: &str = "abort";
+const CMD_UPDATE: &str = "update";
+const CMD_DELETE: &str = "delete";
+const CMD_GET: &str = "get";
+const CMD_SCAN: &str = "scan";
+const CMD_LOOKUP: &str = "lookup";
+const CMD_RANGE: &str = "range";
+const CMD_DDL: &str = "ddl";
+const CMD_INDEX: &str = "index";
+const CMD_UNINDEX: &str = "unindex";
+const CMD_VACUUM: &str = "vacuum";
+const CMD_CHECK: &str = "check";
+const CMD_QUERY: &str = "query";
 const WORD_NONE: &str = "-";
 // Word positions of the script commands, counted from the command word at 0.
 const IMAGE_DATA: usize = 1;
@@ -101,6 +209,16 @@ const TXN_SLOT: usize = 1;
 const TXN_ISOLATION: usize = 2;
 const INSERT_TABLE: usize = 2;
 const INSERT_VALUES: usize = 3;
+const ROW_ID: usize = 3;
+const UPDATE_VALUES: usize = 4;
+const INDEX_NAME: usize = 2;
+const LOOKUP_VALUE: usize = 3;
+const RANGE_LOW: usize = 3;
+const RANGE_HIGH: usize = 4;
+const DDL_SQL: usize = 1;
+const NEW_INDEX: usize = 1;
+const NEW_INDEX_TABLE: usize = 2;
+const NEW_INDEX_COLUMN: usize = 3;
 const ISOLATION_SSI: &str = "ssi";
 const VALUE_SPLIT: char = ':';
 /// Value words are `TAG:PAYLOAD`; a null is `NULL_WORD`.
@@ -248,6 +366,24 @@ fn random_row(rng: &mut Rng, table: &str) -> Vec<Value> {
             } else {
                 Value::F64((rng.below(ROW_VALUE_RANGE) as f64) / FLOAT_DIVISOR)
             },
+        ]
+    } else if table == "c" {
+        vec![
+            Value::U64(rng.next()),
+            if rng.below(4) == 0 {
+                Value::Null
+            } else {
+                Value::Text(rng.pick(&TEXT_BOUNDS).repeat(1 + rng.below(8) as usize))
+            },
+        ]
+    } else if table == "d" {
+        vec![
+            if rng.below(4) == 0 {
+                Value::Null
+            } else {
+                Value::Bytes(rng.pick(&BYTES_BOUNDS).repeat(1 + rng.below(8) as usize))
+            },
+            Value::F64((rng.below(ROW_VALUE_RANGE) as f64) / FLOAT_DIVISOR),
         ]
     } else {
         vec![
@@ -450,47 +586,273 @@ fn script_of(seed: u64, data: &Path, wal: &Path, clean: bool) -> String {
     s
 }
 
+/// A table name, sometimes an unknown one.
+fn named<'a>(rng: &mut Rng, table: &'a str) -> &'a str {
+    if rng.chance(UNKNOWN_TABLE_PERCENT) {
+        UNKNOWN_TABLE
+    } else {
+        table
+    }
+}
+
+/// A row of `table`, sometimes of the wrong width.
+fn script_row(rng: &mut Rng, table: &str) -> Vec<Value> {
+    let mut row = random_row(rng, table);
+    if rng.chance(BAD_ROW_PERCENT) {
+        row.pop();
+    } else if rng.chance(BAD_ROW_PERCENT) && !row.is_empty() {
+        // A value of another type, or a null where none is allowed.
+        let at = rng.below(row.len() as u64) as usize;
+        row[at] = if rng.below(2) == 0 {
+            Value::Null
+        } else {
+            Value::U64(rng.next())
+        };
+    }
+    row
+}
+
+fn push_words(s: &mut String, values: &[Value]) {
+    for value in values {
+        write!(s, " {}", value_word(value)).unwrap();
+    }
+    s.push('\n');
+}
+
+/// The indexes of `table`, as `(name, column)`.
+fn indexes_of(table: &str) -> &'static [(&'static str, usize)] {
+    match table {
+        "a" => &[
+            (INDEX_A, 1),
+            (INDEX_A, 1),
+            (INDEX_A_UPPER, 1),
+            (UNKNOWN_INDEX, 1),
+        ],
+        "b" => &[(INDEX_B, 0)],
+        "c" => &[("c_x", 0), ("c_y", 1)],
+        _ => &[("d_z", 0), ("d_w", 1)],
+    }
+}
+
+/// A bound for a lookup in the index on `column` of `table`: a value the
+/// script inserted, or one that splits the range of the column.
+fn bound(rng: &mut Rng, table: &str, column: usize, inserted: &[(&str, Vec<Value>)]) -> Value {
+    if rng.chance(WRONG_TYPE_PERCENT) {
+        return if rng.below(2) == 0 {
+            Value::Null
+        } else {
+            Value::U64(rng.next())
+        };
+    }
+    let known: Vec<&Value> = inserted
+        .iter()
+        .filter(|(t, _)| *t == table)
+        .filter_map(|(_, row)| row.get(column))
+        .collect();
+    if !known.is_empty() && rng.chance(KNOWN_VALUE_PERCENT) {
+        return known[rng.below(known.len() as u64) as usize].clone();
+    }
+    match (table, column) {
+        ("a", _) | ("c", 1) => Value::Text(rng.pick(&TEXT_BOUNDS).to_string()),
+        ("b", _) => Value::I64(rng.pick(&I64_BOUNDS)),
+        ("c", _) => Value::U64(rng.pick(&U64_BOUNDS)),
+        ("d", 0) => Value::Bytes(rng.pick(&BYTES_BOUNDS).to_vec()),
+        _ => Value::F64(rng.pick(&F64_BOUNDS)),
+    }
+}
+
+/// A schema change, mostly with no transaction active.
+fn schema_change(rng: &mut Rng, s: &mut String, live: &mut Vec<u64>) {
+    if rng.chance(IDLE_PERCENT) {
+        for slot in live.drain(..) {
+            writeln!(s, "{CMD_ABORT} {slot}").unwrap();
+        }
+    }
+    match rng.below(10) {
+        9 => vacuum_after_updates(s),
+        8 => index_over_versions(s),
+        0..=2 => writeln!(s, "{CMD_DDL} {}", rng.pick(&STATEMENTS)).unwrap(),
+        3..=6 => {
+            let (name, table, column) = rng.pick(&NEW_INDEXES);
+            // An index needs its table, and a free name.
+            if rng.chance(PREPARE_PERCENT) {
+                match table {
+                    "c" => writeln!(s, "{CMD_DDL} {CREATE_C}").unwrap(),
+                    "d" => writeln!(s, "{CMD_DDL} {CREATE_D}").unwrap(),
+                    _ => writeln!(s, "{CMD_UNINDEX} {name}").unwrap(),
+                }
+            }
+            writeln!(s, "{CMD_INDEX} {name} {table} {column}").unwrap();
+        }
+        _ => {
+            let (name, _, _) = rng.pick(&NEW_INDEXES);
+            writeln!(s, "{CMD_UNINDEX} {name}").unwrap();
+        }
+    }
+}
+
+/// An index built while a row keeps two versions whose values share their
+/// index prefix: the first value met must be the stored one. A transaction
+/// holds the older version while the row is replaced.
+fn index_over_versions(s: &mut String) {
+    let row = |length: usize| {
+        let text = "a".repeat(length);
+        format!(
+            "{} {}",
+            value_word(&Value::U64(length as u64)),
+            value_word(&Value::Text(text))
+        )
+    };
+    let [writer, holder] = VERSION_SLOTS;
+    writeln!(s, "{CMD_DDL} DROP TABLE c").unwrap();
+    writeln!(s, "{CMD_DDL} {CREATE_C}").unwrap();
+    writeln!(s, "{CMD_TXN} {writer} {}", ISOLATIONS[0]).unwrap();
+    writeln!(s, "{CMD_INSERT} {writer} c {}", row(SHARED_PREFIX_LENGTH)).unwrap();
+    writeln!(s, "{CMD_COMMIT} {writer}").unwrap();
+    writeln!(s, "{CMD_TXN} {holder} {}", ISOLATIONS[0]).unwrap();
+    writeln!(s, "{CMD_TXN} {writer} {}", ISOLATIONS[0]).unwrap();
+    writeln!(
+        s,
+        "{CMD_UPDATE} {writer} c {FIRST_ROW} {}",
+        row(SHARED_PREFIX_LENGTH + 1)
+    )
+    .unwrap();
+    writeln!(s, "{CMD_COMMIT} {writer}").unwrap();
+    writeln!(s, "{CMD_ABORT} {holder}").unwrap();
+    writeln!(s, "{CMD_INDEX} c_y c y").unwrap();
+}
+
+/// A vacuum that compacts several leaves, each keeping fewer value bytes than
+/// the one before it, so that bytes carried from one into the next show.
+fn vacuum_after_updates(s: &mut String) {
+    let row = |length: usize| {
+        format!(
+            "{} {}",
+            value_word(&Value::U64(length as u64)),
+            value_word(&Value::Text("v".repeat(length)))
+        )
+    };
+    let [writer, _] = VERSION_SLOTS;
+    writeln!(s, "{CMD_DDL} DROP TABLE c").unwrap();
+    writeln!(s, "{CMD_DDL} {CREATE_C}").unwrap();
+    writeln!(s, "{CMD_TXN} {writer} {}", ISOLATIONS[0]).unwrap();
+    for _ in 0..COMPACTED_ROWS {
+        writeln!(s, "{CMD_INSERT} {writer} c {}", row(COMPACTED_LENGTH)).unwrap();
+    }
+    writeln!(s, "{CMD_COMMIT} {writer}").unwrap();
+    writeln!(s, "{CMD_TXN} {writer} {}", ISOLATIONS[0]).unwrap();
+    for i in 0..COMPACTED_ROWS {
+        writeln!(
+            s,
+            "{CMD_UPDATE} {writer} c {} {}",
+            FIRST_ROW + i as u64,
+            row(COMPACTED_LENGTH - i * COMPACTED_STEP)
+        )
+        .unwrap();
+    }
+    writeln!(s, "{CMD_COMMIT} {writer}").unwrap();
+    writeln!(s, "{CMD_VACUUM}").unwrap();
+}
+
 /// Interleaved transactions, checkpoints and flushes.
 fn transactions(rng: &mut Rng, s: &mut String) {
     let mut live: Vec<u64> = Vec::new();
     let mut next = 0u64;
+    let mut inserted: Vec<(&str, Vec<Value>)> = Vec::new();
     for _ in 0..rng.below(TXN_STEPS + 1) {
-        match rng.below(16) {
-            0 | 1 if live.len() < MAX_LIVE_TXNS => {
+        let step = rng.below(STEP_KINDS);
+        let slot = if live.is_empty() {
+            None
+        } else {
+            Some(live[rng.below(live.len() as u64) as usize])
+        };
+        let table: &str = rng.pick(&TABLES);
+        match (step, slot) {
+            (0 | 1, _) if live.len() < MAX_LIVE_TXNS => {
                 writeln!(s, "{CMD_TXN} {next} {}", rng.pick(&ISOLATIONS)).unwrap();
                 live.push(next);
                 next += 1;
             }
-            2..=7 if !live.is_empty() => {
-                let slot = live[rng.below(live.len() as u64) as usize];
-                let table = if rng.below(3) == 0 { "b" } else { "a" };
-                let mut row = random_row(rng, table);
-                if rng.chance(BAD_ROW_PERCENT) {
-                    row.pop();
-                }
-                let name = if rng.chance(UNKNOWN_TABLE_PERCENT) {
-                    UNKNOWN_TABLE
-                } else {
-                    table
-                };
+            (2..=7, Some(slot)) => {
+                let row = script_row(rng, table);
+                let name = named(rng, table);
+                inserted.push((table, row.clone()));
                 write!(s, "{CMD_INSERT} {slot} {name}").unwrap();
-                for value in &row {
-                    write!(s, " {}", value_word(value)).unwrap();
-                }
-                s.push('\n');
+                push_words(s, &row);
             }
-            8..=10 if !live.is_empty() => {
-                let slot = live.remove(rng.below(live.len() as u64) as usize);
+            (8..=10, Some(slot)) => {
+                live.retain(|x| *x != slot);
                 let command = [CMD_COMMIT, CMD_DEFER, CMD_ABORT][rng.below(3) as usize];
                 writeln!(s, "{command} {slot}").unwrap();
             }
-            11 => writeln!(s, "{CMD_CHECKPOINT}").unwrap(),
-            12 => writeln!(s, "{CMD_BEGIN}").unwrap(),
-            13 => writeln!(s, "{CMD_STEP} {}", 1 + rng.below(MAX_STEP_PAGES)).unwrap(),
-            14 => writeln!(s, "{CMD_FLUSH}").unwrap(),
+            (11, _) => writeln!(s, "{CMD_CHECKPOINT}").unwrap(),
+            (12, _) => writeln!(s, "{CMD_BEGIN}").unwrap(),
+            (13, _) => writeln!(s, "{CMD_STEP} {}", 1 + rng.below(MAX_STEP_PAGES)).unwrap(),
+            (14, _) => writeln!(s, "{CMD_FLUSH}").unwrap(),
+            (15..=17, Some(slot)) => {
+                let row = script_row(rng, table);
+                let name = named(rng, table);
+                let id = rng.below(ROW_ID_RANGE);
+                write!(s, "{CMD_UPDATE} {slot} {name} {id}").unwrap();
+                push_words(s, &row);
+            }
+            (18 | 19, Some(slot)) => {
+                let name = named(rng, table);
+                let id = rng.below(ROW_ID_RANGE);
+                writeln!(s, "{CMD_DELETE} {slot} {name} {id}").unwrap();
+            }
+            (20..=22, Some(slot)) => {
+                let name = named(rng, table);
+                let id = rng.below(ROW_ID_RANGE);
+                writeln!(s, "{CMD_GET} {slot} {name} {id}").unwrap();
+            }
+            (23, Some(slot)) => {
+                let name = named(rng, table);
+                writeln!(s, "{CMD_SCAN} {slot} {name}").unwrap();
+            }
+            (24 | 25, Some(slot)) => {
+                let (name, column) = rng.pick(indexes_of(table));
+                let value = bound(rng, table, column, &inserted);
+                write!(s, "{CMD_LOOKUP} {slot} {name}").unwrap();
+                push_words(s, &[value]);
+            }
+            (26 | 27, Some(slot)) => {
+                let (name, column) = rng.pick(indexes_of(table));
+                let low = bound(rng, table, column, &inserted);
+                let high = bound(rng, table, column, &inserted);
+                write!(s, "{CMD_RANGE} {slot} {name}").unwrap();
+                push_words(s, &[low, high]);
+            }
+            (28, _) => schema_change(rng, s, &mut live),
+            (29, _) => writeln!(s, "{CMD_VACUUM}").unwrap(),
+            (30, _) => writeln!(s, "{CMD_CHECK}").unwrap(),
+            (QUERY_STEP.., Some(slot)) => query::query_command(rng, s, slot, &inserted),
             _ => {}
         }
     }
+}
+
+/// A value as the transcript prints it.
+fn shown(v: &Value) -> String {
+    let digest =
+        |tag: &str, b: &[u8]| format!("{tag}{DIGEST_MARK}{}{VALUE_SPLIT}{}", b.len(), fnv(b));
+    match v {
+        Value::Text(t) => digest(TEXT_TAG, t.as_bytes()),
+        Value::Bytes(b) => digest(BYTES_TAG, b),
+        other => value_word(other),
+    }
+}
+
+fn shown_row(values: &[Value]) -> String {
+    values.iter().map(|v| format!(" {}", shown(v))).collect()
+}
+
+fn shown_rows(rows: &[(u64, Vec<Value>)]) -> String {
+    let body: String = rows
+        .iter()
+        .map(|(id, row)| format!("{ROW_MARK}{id}{}", shown_row(row)))
+        .collect();
+    format!("ok rows={}{body}", rows.len())
 }
 
 /// The script word for a value: a tag letter and the payload.
@@ -567,6 +929,21 @@ struct Run {
     errors: usize,
     checkpoints: usize,
     commits: usize,
+    updates: usize,
+    deletes: usize,
+    found_gets: usize,
+    scanned: usize,
+    looked_up: usize,
+    schema_changes: usize,
+    new_indexes: usize,
+    vacuumed: usize,
+    checks: usize,
+    compacted: usize,
+    multi_compacted: usize,
+    queried: usize,
+    vectorized: usize,
+    result_rows: usize,
+    joined_rows: usize,
 }
 
 impl Run {
@@ -580,6 +957,21 @@ impl Run {
             errors: 0,
             checkpoints: 0,
             commits: 0,
+            updates: 0,
+            deletes: 0,
+            found_gets: 0,
+            scanned: 0,
+            looked_up: 0,
+            schema_changes: 0,
+            new_indexes: 0,
+            vacuumed: 0,
+            checks: 0,
+            compacted: 0,
+            multi_compacted: 0,
+            queried: 0,
+            vectorized: 0,
+            result_rows: 0,
+            joined_rows: 0,
         }
     }
 
@@ -752,7 +1144,8 @@ impl Run {
                     Err(e) => self.error(&e),
                 }
             }
-            CMD_TXN | CMD_INSERT | CMD_COMMIT | CMD_DEFER | CMD_ABORT => {
+            CMD_TXN | CMD_INSERT | CMD_COMMIT | CMD_DEFER | CMD_ABORT | CMD_UPDATE | CMD_DELETE
+            | CMD_GET | CMD_SCAN | CMD_LOOKUP | CMD_RANGE | CMD_QUERY => {
                 self.txn_step(words);
             }
             other => {
@@ -767,6 +1160,45 @@ impl Run {
                         .checkpoint_step(num(ARG_VALUE) as usize)
                         .map(|done| format!("ok done={}", u64::from(done))),
                     CMD_FLUSH => store.flush().map(|v| format!("ok visible={v}")),
+                    CMD_VACUUM => store.vacuum().map(|report| {
+                        self.vacuumed += report.versions_removed as usize;
+                        self.compacted += report.leaves_compacted as usize;
+                        self.multi_compacted += usize::from(report.leaves_compacted > 1);
+                        format!(
+                            "ok removed={} compacted={} groups={}",
+                            report.versions_removed, report.leaves_compacted, report.groups
+                        )
+                    }),
+                    CMD_CHECK => store.check().map(|trees| {
+                        self.checks += 1;
+                        let shapes: String = trees
+                            .iter()
+                            .map(|(name, t)| {
+                                format!(
+                                    " {name} height={} leaves={} internal={} versions={}",
+                                    t.height, t.leaves, t.internal, t.versions
+                                )
+                            })
+                            .collect();
+                        format!("ok{shapes}")
+                    }),
+                    CMD_DDL => store.execute_ddl(&words[DDL_SQL..].join(" ")).map(|()| {
+                        self.schema_changes += 1;
+                        "ok".to_string()
+                    }),
+                    CMD_INDEX => store
+                        .create_index(
+                            words[NEW_INDEX],
+                            &words[NEW_INDEX_TABLE].replace('_', " "),
+                            words[NEW_INDEX_COLUMN],
+                        )
+                        .map(|()| {
+                            self.new_indexes += 1;
+                            "ok".to_string()
+                        }),
+                    CMD_UNINDEX => store
+                        .drop_index(words[NEW_INDEX])
+                        .map(|()| "ok".to_string()),
                     CMD_CLOSE => {
                         // Checkpoints like `close`, but keeps the store to
                         // show its state.
@@ -831,6 +1263,17 @@ impl Run {
             }
             return;
         }
+        if words[0] == CMD_QUERY {
+            self.query_step(at, words);
+            return;
+        }
+        if matches!(
+            words[0],
+            CMD_UPDATE | CMD_DELETE | CMD_GET | CMD_SCAN | CMD_LOOKUP | CMD_RANGE
+        ) {
+            self.row_step(at, words);
+            return;
+        }
         let (_, txn) = self.txns.remove(at);
         let result = match words[0] {
             CMD_ABORT => store.abort(txn).map(|()| None),
@@ -850,6 +1293,79 @@ impl Run {
                 )
                 .unwrap();
             }
+            Err(e) => self.error(&e),
+        }
+    }
+}
+
+impl Run {
+    /// The row reads and writes of the transaction at `at`.
+    fn row_step(&mut self, at: usize, words: &[&str]) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let txn = &mut self.txns[at].1;
+        let number = |i: usize| -> u64 { words[i].parse().unwrap() };
+        let row_of =
+            |from: usize| -> Vec<Value> { words[from..].iter().map(|w| word_value(w)).collect() };
+        let (mut updates, mut deletes) = (0, 0);
+        let (mut found, mut scanned, mut looked_up) = (0, 0, 0);
+        let result: Result<String, super::StoreError> = match words[0] {
+            CMD_UPDATE => store
+                .update(
+                    txn,
+                    words[INSERT_TABLE],
+                    number(ROW_ID),
+                    &row_of(UPDATE_VALUES),
+                )
+                .map(|()| {
+                    updates = 1;
+                    "ok".to_string()
+                }),
+            CMD_DELETE => store
+                .delete(txn, words[INSERT_TABLE], number(ROW_ID))
+                .map(|()| {
+                    deletes = 1;
+                    "ok".to_string()
+                }),
+            CMD_GET => store
+                .get(txn, words[INSERT_TABLE], number(ROW_ID))
+                .map(|row| match row {
+                    Some(row) => {
+                        found = 1;
+                        format!("ok row{}", shown_row(&row))
+                    }
+                    None => "ok none".to_string(),
+                }),
+            CMD_SCAN => store.scan(txn, words[INSERT_TABLE]).map(|rows| {
+                scanned = rows.len();
+                shown_rows(&rows)
+            }),
+            CMD_LOOKUP => store
+                .lookup(txn, words[INDEX_NAME], &word_value(words[LOOKUP_VALUE]))
+                .map(|rows| {
+                    looked_up = rows.len();
+                    shown_rows(&rows)
+                }),
+            _ => store
+                .lookup_range(
+                    txn,
+                    words[INDEX_NAME],
+                    &word_value(words[RANGE_LOW]),
+                    &word_value(words[RANGE_HIGH]),
+                )
+                .map(|rows| {
+                    looked_up = rows.len();
+                    shown_rows(&rows)
+                }),
+        };
+        self.updates += updates;
+        self.deletes += deletes;
+        self.found_gets += found;
+        self.scanned += scanned;
+        self.looked_up += looked_up;
+        match result {
+            Ok(text) => writeln!(self.transcript, "{text}").unwrap(),
             Err(e) => self.error(&e),
         }
     }
@@ -918,6 +1434,21 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
     let mut errors = 0;
     let mut checkpoints = 0;
     let mut commits = 0;
+    let mut updates = 0;
+    let mut deletes = 0;
+    let mut found_gets = 0;
+    let mut scanned = 0;
+    let mut looked_up = 0;
+    let mut schema_changes = 0;
+    let mut new_indexes = 0;
+    let mut vacuumed = 0;
+    let mut checks = 0;
+    let mut compacted = 0;
+    let mut multi_compacted = 0;
+    let mut queried = 0;
+    let mut vectorized = 0;
+    let mut result_rows = 0;
+    let mut joined_rows = 0;
     for scenario in 0..SCENARIOS {
         let seed = scenario * SEED_STRIDE + 1;
         let clean = scenario % CLEAN_STRIDE == 0;
@@ -947,6 +1478,21 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         errors += run.errors;
         checkpoints += run.checkpoints;
         commits += run.commits;
+        updates += run.updates;
+        deletes += run.deletes;
+        found_gets += run.found_gets;
+        scanned += run.scanned;
+        looked_up += run.looked_up;
+        schema_changes += run.schema_changes;
+        new_indexes += run.new_indexes;
+        vacuumed += run.vacuumed;
+        checks += run.checks;
+        compacted += run.compacted;
+        multi_compacted += run.multi_compacted;
+        queried += run.queried;
+        vectorized += run.vectorized;
+        result_rows += run.result_rows;
+        joined_rows += run.joined_rows;
         if got != run.transcript {
             let line = got
                 .lines()
@@ -964,6 +1510,12 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         let _ = std::fs::remove_file(&script_path);
     }
     let _ = std::fs::remove_dir_all(&dir);
+    eprintln!(
+        "commits {commits} updates {updates} deletes {deletes} got {found_gets} \
+         scanned {scanned} looked up {looked_up} errors {errors} \
+         schema changes {schema_changes} new indexes {new_indexes} \
+         vacuumed {vacuumed} checks {checks} compacted {compacted}"
+    );
     assert!(created >= MIN_CREATED, "only {created} creations");
     assert!(
         images >= MIN_IMAGES,
@@ -982,4 +1534,50 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         "only {checkpoints} checkpoints"
     );
     assert!(commits >= MIN_COMMITS, "only {commits} commits");
+    assert!(updates >= MIN_UPDATES, "only {updates} updates");
+    assert!(deletes >= MIN_DELETES, "only {deletes} deletes");
+    assert!(found_gets >= MIN_FOUND_GETS, "only {found_gets} rows got");
+    assert!(scanned >= MIN_ROWS_SCANNED, "only {scanned} rows scanned");
+    assert!(
+        looked_up >= MIN_ROWS_LOOKED_UP,
+        "only {looked_up} rows looked up"
+    );
+    assert!(
+        schema_changes >= MIN_SCHEMA_CHANGES,
+        "only {schema_changes} schema changes"
+    );
+    assert!(
+        new_indexes >= MIN_NEW_INDEXES,
+        "only {new_indexes} new indexes"
+    );
+    assert!(
+        vacuumed >= MIN_VERSIONS_VACUUMED,
+        "only {vacuumed} versions vacuumed"
+    );
+    assert!(checks >= MIN_CHECKS, "only {checks} checks");
+    assert!(
+        compacted >= MIN_LEAVES_COMPACTED,
+        "only {compacted} leaves compacted"
+    );
+    assert!(
+        multi_compacted >= MIN_MULTI_LEAF_VACUUMS,
+        "no vacuum compacted several leaves"
+    );
+    assert!(queried >= MIN_QUERIES, "only {queried} queries");
+    assert!(
+        vectorized >= MIN_VECTOR_QUERIES,
+        "only {vectorized} vectorized queries"
+    );
+    assert!(
+        result_rows >= MIN_RESULT_ROWS,
+        "only {result_rows} result rows"
+    );
+    assert!(
+        joined_rows >= MIN_JOINED_ROWS,
+        "only {joined_rows} joined rows"
+    );
+    eprintln!(
+        "{queried} queries, {vectorized} vectorized, {result_rows} result rows, \
+         {joined_rows} from joins"
+    );
 }

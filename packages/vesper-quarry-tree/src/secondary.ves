@@ -4,25 +4,9 @@
 // non-null value `v` in the column. A set of prefixes is an `Entries` of one
 // column, keyed `(prefix, 0)`, in ascending prefix order.
 use self::{Key, Pager, TreeCfg, TreeError};
-use self::entries::{
-    Entries,
-    entries_new,
-    entries_range,
-    is_tomb,
-    key_at,
-    push_entry,
-    word,
-};
+use self::entries::{Entries, entries_new, entries_range, is_tomb, key_at, push_entry, word};
 use self::index::prefix;
-use self::leaf::{
-    COL_FIRST,
-    COL_KIND,
-    COL_LENGTH,
-    COL_NULL,
-    COL_VAR,
-    COL_WORDS,
-    HEAD_WORDS,
-};
+use self::leaf::{COL_FIRST, COL_KIND, COL_LENGTH, COL_NULL, COL_VAR, COL_WORDS, HEAD_WORDS};
 use self::pages::corrupt;
 use self::tree::{Visitor, insert, remove, visit};
 
@@ -31,6 +15,7 @@ const ENTRY_VANISHED: Str = "index entry vanished";
 const NO_TS: u64 = 0;
 const MAX_TS: u64 = 18446744073709551615;
 const PREFIX_WORDS: u64 = 1;
+const MERGE_FACTOR: u64 = 2;
 
 // A one-entry, one-column set keyed `(px, inv_ts)` holding column `c` of
 // entry `i` of `src`.
@@ -149,7 +134,7 @@ pub fn apply[P: Pager](
     root: u64,
     rowid: u64,
     in before: Entries,
-    in after: Entries
+    in after: Entries,
 ) -> Result[u64, TreeError] {
     let mut at = root;
     for i in 0..before.n {
@@ -170,4 +155,137 @@ pub fn apply[P: Pager](
         }
     }
     Result::Ok(at)
+}
+
+// The non-null values of a column over a whole table, in visit order, each
+// keyed `(prefix, rowid)`. Feed it the table's versions, then `index_of_fill`.
+pub affine struct Fill {
+    column: u64,
+    tags: ChunkSeq[u8],
+    found: Entries,
+}
+
+impl Visitor for Fill {
+    fn entry(inout self, in e: Entries, i: u64) -> Result[bool, TreeError] {
+        if is_tomb(in e, i) {
+            return Result::Ok(true);
+        }
+        if self.column >= e.ncols {
+            return Result::Err(corrupt(COLUMN_BEYOND_ROW));
+        }
+        let ent = single(in e, i, self.column, 0, NO_TS);
+        match entry_prefix(in ent, in self.tags, self.column) {
+            Option::Some(px) => {
+                let one = single(in e, i, self.column, px, key_at(in e, i).rowid);
+                push_entry(inout self.found, in one, 0);
+            },
+            Option::None => {},
+        }
+        Result::Ok(true)
+    }
+}
+
+// The index prefix of the single value of `ent`, or none for a null.
+fn entry_prefix(in ent: Entries, in tags: ChunkSeq[u8], column: u64) -> Option[u64] {
+    let kind = word(ent.flat.as_slice(), HEAD_WORDS +% COL_KIND);
+    if kind == COL_NULL {
+        return Option::None;
+    }
+    let first = if kind == COL_VAR {
+        0
+    } else {
+        word(ent.flat.as_slice(), HEAD_WORDS +% COL_FIRST)
+    };
+    let tag = widen_u64(tags.try_get(column).unwrap_or(0));
+    let mut px = ChunkSeq::new[u64]();
+    px.resize(PREFIX_WORDS, 0);
+    if prefix(tag, first, in ent.pool.as_slice(), inout px[0..PREFIX_WORDS]) == 0 {
+        return Option::None;
+    }
+    Option::Some(word(px.as_slice(), 0))
+}
+
+fn key_below(a: Key, b: Key) -> bool {
+    a.rowid < b.rowid || (a.rowid == b.rowid && a.inv_ts < b.inv_ts)
+}
+
+// The positions of the entries of `s` by key, equal keys in their order
+// (a bottom-up merge sort).
+fn sorted_positions(in s: Entries) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..s.n {
+        order.push(i);
+    }
+    let mut run: u64 = 1;
+    while run < s.n {
+        let mut merged = ChunkSeq::new[u64]();
+        let mut lo: u64 = 0;
+        while lo < s.n {
+            let mid = lower(lo +% run, s.n);
+            let hi = lower(mid +% run, s.n);
+            let mut a = lo;
+            let mut b = mid;
+            while a < mid || b < hi {
+                let left = order.try_get(a).unwrap_or(0);
+                let right = order.try_get(b).unwrap_or(0);
+                let take_right = b < hi
+                    && (a >= mid || key_below(key_at(in s, right), key_at(in s, left)));
+                if take_right {
+                    merged.push(right);
+                    b = b +% 1;
+                } else {
+                    merged.push(left);
+                    a = a +% 1;
+                }
+            }
+            lo = hi;
+        }
+        order = merged;
+        run = run *% MERGE_FACTOR;
+    }
+    order
+}
+
+fn lower(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// An empty fill for column `column` of a table with column tags `tags`.
+pub fn fill_new(in tags: Slice[u8], column: u64) -> Fill {
+    let mut v = Fill { column, tags: ChunkSeq::new[u8](), found: entries_new(1) };
+    v.tags.extend(in tags);
+    v
+}
+
+// The index entries of the versions fed to `v`: for every row and every
+// distinct value prefix among them, the first value met, in key order.
+pub fn index_of_fill(in v: Fill) -> Entries {
+    let order = sorted_positions(in v.found);
+    let mut distinct = entries_new(1);
+    for n in 0..order.len() {
+        let at = order.try_get(n).unwrap_or(0);
+        if n > 0 {
+            let before = key_at(in v.found, order.try_get(n -% 1).unwrap_or(0));
+            let here = key_at(in v.found, at);
+            if before.rowid == here.rowid && before.inv_ts == here.inv_ts {
+                continue;
+            }
+        }
+        push_entry(inout distinct, in v.found, at);
+    }
+    distinct
+}
+
+// The entries of a new index on `column` of the table tree at `root`.
+pub fn index_entries[P: Pager](
+    in p: P,
+    in tags: Slice[u8],
+    root: u64,
+    column: u64,
+) -> Result[Entries, TreeError] {
+    let mut v = fill_new(in tags, column);
+    let lo = Key { rowid: 0, inv_ts: NO_TS };
+    let hi = Key { rowid: MAX_TS, inv_ts: MAX_TS };
+    let _ = visit(in p, inout v, tags.len(), root, lo, hi)?;
+    Result::Ok(index_of_fill(in v))
 }

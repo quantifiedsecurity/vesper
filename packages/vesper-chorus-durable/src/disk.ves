@@ -1,6 +1,18 @@
-// The file operations the log needs, on one directory: the Vesper twin of
-// `FsDisk` in crates/vesper-chorus/src/durable.rs.
+// The file operations the log needs, on one directory: the Vesper twin of the
+// `Disk` trait in crates/vesper-chorus/src/durable.rs. A `Disk` is either real
+// files (`FsDisk`) or the simulated file system of src/sim.ves (`SimDisk`).
 use self::error::{StorageError, io_error};
+use self::sim::{
+    SimDisk,
+    new_sim_disk,
+    sim_append,
+    sim_read,
+    sim_remove,
+    sim_rename,
+    sim_sync,
+    sim_sync_dir,
+    sim_truncate,
+};
 
 const PATH_SEPARATOR: u8 = 47;
 const FILE_MODE: i64 = 420;
@@ -8,7 +20,16 @@ const DIRECTORY_MODE: u32 = 493;
 const CHUNK: u64 = 65536;
 
 pub affine struct Disk {
+    // The directory of a real disk.
     pub dir: ChunkSeq[u8],
+    pub simulated: bool,
+    // The files of a simulated disk.
+    pub sim: SimDisk,
+}
+
+// The disk that is the simulated file system `sim`.
+pub fn sim_disk(sink sim: SimDisk) -> Disk {
+    Disk { dir: ChunkSeq::new[u8](), simulated: true, sim }
 }
 
 // Uses (and creates) `dir`, with its parents.
@@ -24,7 +45,7 @@ pub fn new_disk(in dir: Slice[u8]) -> Result[Disk, StorageError] eff [Ffi[Durabl
     make_directory(in path.as_slice())?;
     let mut copy = ChunkSeq::new[u8]();
     copy.extend(in dir);
-    Result::Ok(Disk { dir: copy })
+    Result::Ok(Disk { dir: copy, simulated: false, sim: new_sim_disk(0) })
 }
 
 fn make_directory(in path: Slice[u8]) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
@@ -70,6 +91,9 @@ fn close_file(fd: i32) eff [Ffi[DurableOs]] {
 // The whole file, or `None` if it does not exist.
 pub fn read_file(in disk: Disk, in name: Str) -> Result[Option[ChunkSeq[u8]], StorageError]
     eff [Ffi[DurableOs]] {
+    if disk.simulated {
+        return Result::Ok(sim_read(in disk.sim, in name));
+    }
     let path = path_of(in disk, in name);
     let fd = match open_file(in path.as_slice(), DurableOs::O_RDONLY) {
         Result::Ok(fd) => fd,
@@ -129,8 +153,14 @@ fn sync_fd(fd: i32) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
 }
 
 // Appends, creating the file if needed. Not durable until `sync_file`.
-pub fn append_file(in disk: Disk, in name: Str, in bytes: Slice[u8]) -> Result[bool, StorageError]
-    eff [Ffi[DurableOs]] {
+pub fn append_file(
+    inout disk: Disk,
+    in name: Str,
+    in bytes: Slice[u8],
+) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+    if disk.simulated {
+        return sim_append(inout disk.sim, in name, in bytes);
+    }
     let path = path_of(in disk, in name);
     let fd = open_file(
         in path.as_slice(),
@@ -142,8 +172,11 @@ pub fn append_file(in disk: Disk, in name: Str, in bytes: Slice[u8]) -> Result[b
 }
 
 // Shortens the file to `len` bytes. Not durable until `sync_file`.
-pub fn truncate_file(in disk: Disk, in name: Str, len: u64) -> Result[bool, StorageError]
+pub fn truncate_file(inout disk: Disk, in name: Str, len: u64) -> Result[bool, StorageError]
     eff [Ffi[DurableOs]] {
+    if disk.simulated {
+        return sim_truncate(inout disk.sim, in name, len);
+    }
     let path = path_of(in disk, in name);
     let fd = open_file(in path.as_slice(), DurableOs::O_WRONLY)?;
     let (r, code) = DurableOs::ftruncate(fd, wrapping_i64(len));
@@ -155,7 +188,11 @@ pub fn truncate_file(in disk: Disk, in name: Str, len: u64) -> Result[bool, Stor
 }
 
 // Makes the file's contents and length durable.
-pub fn sync_file(in disk: Disk, in name: Str) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+pub fn sync_file(inout disk: Disk, in name: Str) -> Result[bool, StorageError]
+    eff [Ffi[DurableOs]] {
+    if disk.simulated {
+        return sim_sync(inout disk.sim, in name);
+    }
     let path = path_of(in disk, in name);
     let fd = open_file(in path.as_slice(), DurableOs::O_WRONLY)?;
     let synced = sync_fd(fd);
@@ -164,8 +201,11 @@ pub fn sync_file(in disk: Disk, in name: Str) -> Result[bool, StorageError] eff 
 }
 
 // Atomically replaces `to` with `from`. Durable after `sync_dir`.
-pub fn rename_file(in disk: Disk, in from: Str, in to: Str) -> Result[bool, StorageError]
+pub fn rename_file(inout disk: Disk, in from: Str, in to: Str) -> Result[bool, StorageError]
     eff [Ffi[DurableOs]] {
+    if disk.simulated {
+        return sim_rename(inout disk.sim, in from, in to);
+    }
     let source = path_of(in disk, in from);
     let target = path_of(in disk, in to);
     match DurableOs::rename(in source.as_slice(), in target.as_slice()) {
@@ -180,7 +220,11 @@ pub fn rename_file(in disk: Disk, in from: Str, in to: Str) -> Result[bool, Stor
 }
 
 // Removes the file if it exists. Durable after `sync_dir`.
-pub fn remove_file(in disk: Disk, in name: Str) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+pub fn remove_file(inout disk: Disk, in name: Str) -> Result[bool, StorageError]
+    eff [Ffi[DurableOs]] {
+    if disk.simulated {
+        return sim_remove(inout disk.sim, in name);
+    }
     let path = path_of(in disk, in name);
     match DurableOs::unlink(in path.as_slice()) {
         Result::Ok((r, code)) => {
@@ -194,7 +238,20 @@ pub fn remove_file(in disk: Disk, in name: Str) -> Result[bool, StorageError] ef
 }
 
 // Makes creations, renames and removals durable.
-pub fn sync_dir(in disk: Disk) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+pub fn sync_dir(
+    inout disk.{
+        dir,
+        simulated,
+        sim.budget,
+        sim.dir_cur,
+        sim.dir_synced,
+        sim.pending,
+        sim.stats.dir_syncs
+    }: Disk
+) -> Result[bool, StorageError] eff [Ffi[DurableOs]] {
+    if disk.simulated {
+        return sim_sync_dir(inout disk.sim);
+    }
     let fd = open_file(in disk.dir.as_slice(), DurableOs::O_DIRECTORY)?;
     let synced = sync_fd(fd);
     close_file(fd);

@@ -123,7 +123,7 @@ impl Visitor for Versions {
 
 // The column type tags of table `t` (the leaf formats' tags, one above the
 // catalog's type codes).
-fn table_tags(in meta: Meta, t: u64) -> ChunkSeq[u8] {
+pub fn table_tags(in meta: Meta, t: u64) -> ChunkSeq[u8] {
     let mut tags = ChunkSeq::new[u8]();
     for c in 0..meta_column_count(in meta, t) {
         tags.push(wrapping_u8(meta_column_type(in meta, t, c) +% TAG_U64));
@@ -140,7 +140,7 @@ fn table_of(in meta: Meta, tid: u64) -> u64 {
     NOT_FOUND
 }
 
-fn names_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+pub fn names_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -153,7 +153,7 @@ fn names_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 // The indexes of table `t`, in name order.
-fn table_indexes(in meta: Meta, t: u64) -> ChunkSeq[u64] {
+pub fn table_indexes(in meta: Meta, t: u64) -> ChunkSeq[u64] {
     let name = meta_table_name(in meta, t);
     let order = meta_index_order(in meta);
     let mut mine = ChunkSeq::new[u64]();
@@ -519,6 +519,45 @@ fn group_failure(err: TreeError) -> StoreError {
     }
 }
 
+// The changes of one commit group. `run` changes the staged pages and returns
+// how many versions it collected; it runs again, on fresh pages, after each
+// missing page is loaded, so it consumes nothing. The inner error is not a
+// page fault and ends the group.
+pub trait GroupBody {
+    fn run(
+        inout self,
+        inout st: Staging,
+        in txns: Txns,
+        cfg: TreeCfg,
+    ) -> Result[Result[u64, StoreError], TreeError];
+}
+
+// The buffered writes of one transaction, installed as versions at `ts`.
+affine struct WriteBody {
+    writes: ChunkSeq[Ent],
+    snapshots: ChunkSeq[u64],
+    ts: u64,
+}
+
+impl GroupBody for WriteBody {
+    fn run(
+        inout self,
+        inout st: Staging,
+        in txns: Txns,
+        cfg: TreeCfg,
+    ) -> Result[Result[u64, StoreError], TreeError] {
+        let collected = apply_writes(
+            inout st,
+            in txns,
+            in self.writes,
+            in self.snapshots,
+            cfg,
+            self.ts,
+        )?;
+        Result::Ok(Result::Ok(collected))
+    }
+}
+
 // What one run of the group body produced.
 affine struct Built {
     fin: Finished,
@@ -529,11 +568,10 @@ affine struct Built {
 
 // Runs the group body against fresh private pages, loading the pages it
 // misses and running it again until it runs through.
-fn build_group(
+fn build_group[B: GroupBody](
     inout s.{core, free, imaged, limits, meta, txns}: Store,
     inout st: Staging,
-    in writes: ChunkSeq[Ent],
-    in snapshots: ChunkSeq[u64],
+    inout body: B,
     txn: u64,
     ts: u64,
 ) -> Result[Built, StoreError] eff [Ffi[QuarryOs]] {
@@ -551,8 +589,9 @@ fn build_group(
         let mut failure = TreeError { fault: Fault::TreeCorrupt, what: "" };
         let mut failed = false;
         let mut collected: u64 = 0;
-        match apply_writes(inout st, in s.txns, in writes, in snapshots, cfg, ts) {
-            Result::Ok(n) => collected = n,
+        match body.run(inout st, in s.txns, cfg) {
+            Result::Ok(Result::Ok(n)) => collected = n,
+            Result::Ok(Result::Err(e)) => return Result::Err(e),
             Result::Err(e) => {
                 failure = e;
                 failed = true;
@@ -591,10 +630,9 @@ fn build_group(
 // Builds, logs and installs one commit group; returns the commit LSN. On
 // `LogFull` it finishes any running checkpoint, switches log regions and
 // retries once.
-fn run_group(
+pub fn run_group[B: GroupBody](
     inout s: Store,
-    in writes: ChunkSeq[Ent],
-    in snapshots: ChunkSeq[u64],
+    inout body: B,
     txn: u64,
     ts: u64,
 ) -> Result[u64, StoreError] eff [Ffi[QuarryOs]] {
@@ -615,7 +653,7 @@ fn run_group(
             max_pages: s.limits.max_pages,
             max_group_pages: s.limits.max_group_pages,
         };
-        let built = build_group(inout s, inout st, in writes, in snapshots, txn, ts)?;
+        let built = build_group(inout s, inout st, inout body, txn, ts)?;
         let Built { fin, collected, meta, free } = built;
         let lsns = match log_append_group(inout s.core.log, in fin.records) {
             Result::Ok(lsns) => lsns,
@@ -695,7 +733,8 @@ pub fn store_commit_deferred(inout s: Store, inout txn: Txn) -> Result[Commit, S
     }
     let mut snapshots = ChunkSeq::new[u64]();
     s.txns.snapshots(inout snapshots);
-    let r = run_group(inout s, in writes, in snapshots, txn.id, ts);
+    let mut body = WriteBody { writes, snapshots, ts };
+    let r = run_group(inout s, inout body, txn.id, ts);
     let lsn = match r {
         Result::Ok(lsn) => lsn,
         Result::Err(e) => {
