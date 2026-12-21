@@ -6,9 +6,9 @@
   succeeds only when the key's generation equals the slot's current one;
   removal clears the slot and bumps its generation.
 
-  Proved here, about this Lean model only (not about the Rust code in
-  crates/vesper-alloc, whose RegionSlotArena draws generations from an
-  arena-wide counter rather than a per-slot one):
+  Proved here, about this Lean model only (not about `@vesper/alloc`, whose
+  slot arenas draw generations from an arena-wide counter rather than a
+  per-slot one):
   * generations never decrease under any operation sequence;
   * once a key's value is removed, that key never reads a value again, under
     any later sequence of insertions and removals, even when the slot is

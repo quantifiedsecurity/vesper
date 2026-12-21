@@ -7,7 +7,7 @@
 //! * [`tensor`]: matmul, RMSNorm, RoPE and paged attention kernels and a
 //!   GPU decoder for `vesper-tensor`'s llama2.c models.
 //! * [`broadphase`]: the Kinetic sort-and-sweep broadphase as compute
-//!   kernels, exact against `vesper-kinetic`'s CPU pair set.
+//!   kernels, exact against an exhaustive pairwise comparison.
 //!
 //! The development and CI device is Mesa lavapipe, a CPU implementation of
 //! Vulkan; results validate the kernels and the runtime protocol, not GPU

@@ -3,8 +3,7 @@ import KineticColoring
 /-!
 Stdin driver for the executable Lean model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-kinetic/tests/lean_model.rs`
-does this):
+Build and run:
 
 ```sh
 (cd lean && lean -o "$out/KineticColoring.olean" KineticColoring.lean)

@@ -11,6 +11,7 @@ use @vesper/ast::lower::lower_source;
 use @vesper-std/fs::{IoError, is_dir_path, process_id, read_path, remove_file};
 use @vesper/build-viz::Event;
 use @vesper/check-collect::has_generator;
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/cli-engine-commands::emit_host_triple;
 use @vesper/cli-platform::native_effect;
 use @vesper/driver::{
@@ -66,6 +67,7 @@ use @vesper/driver-front::host::{
     dh_close,
     dh_has_vsys,
     dh_report_checked_package,
+    dh_retry_session,
     dh_set_diagnostic_dawn,
 };
 use @vesper/driver-front::load::source_os;
@@ -615,9 +617,28 @@ fn checked_command(
     error(in BACKEND_NOT_YET.as_bytes())
 }
 
+// The heap mark of a front that is not rewound before a retried package
+// check: a build, and a heap without Stage 2's marks.
+const NO_FRONT_BASE: u64 = 0;
+
 // A retry requires a complete typed result. Report Stage 2 diagnostics on
 // failure, or preserve the initial decline if the compiler cannot answer.
-fn retry_package_check(in s: HostSession, in o: Options, code: i64) -> i64 eff [Ffi[StdFs]] {
+fn retry_package_check(in s: HostSession, in o: Options, code: i64, base: u64) -> i64
+    eff [Ffi[StdFs]] {
+    // The first pass left gigabytes of dead tables above `base`, and the
+    // Stage 2 front loads the package afresh. Keep what this reads of the
+    // session, copied above the garbage and back below it.
+    let above = dh_retry_session(in s);
+    let session = if base != NO_FRONT_BASE {
+        stage2_heap_reset(base);
+        dh_retry_session(in above)
+    } else {
+        above
+    };
+    retry_loaded_package(in session, in o, code)
+}
+
+fn retry_loaded_package(in s: HostSession, in o: Options, code: i64) -> i64 eff [Ffi[StdFs]] {
     // The compiler loader installs width intrinsics and sugar policy metadata
     // absent from the driver's merged module. Load the whole package afresh.
     let path = value(in o, slot_input());
@@ -697,6 +718,13 @@ pub fn front_command() -> u64
             dh_set_diagnostic_dawn(inout s, diagnostic_dawn);
             let mut stats = front_stats(show_build && build_enabled(in ui));
             let stage2_wasm = show_build && !has(in o, slot_codegen()) && wasm_target(in o);
+            // The front's first pass is rewound before a retried package check
+            // (`retry_package_check`); a build keeps its progress records.
+            let front_base = if show_build {
+                NO_FRONT_BASE
+            } else {
+                stage2_heap_mark()
+            };
             let front = drive_front_for_package_jit(
                 inout s,
                 in o,
@@ -715,7 +743,7 @@ pub fn front_command() -> u64
             }
             let code = match front {
                 FrontEnd::FrontDone(c) => c,
-                FrontEnd::FrontPackageCheck(c) => retry_package_check(in s, in o, c),
+                FrontEnd::FrontPackageCheck(c) => retry_package_check(in s, in o, c, front_base),
                 FrontEnd::FrontBpf(source) => {
                     build_progress(inout ui, Event::BuildVizCodegen);
                     park_build_frame(inout ui);

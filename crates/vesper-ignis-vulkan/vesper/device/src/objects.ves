@@ -1,0 +1,809 @@
+// Owned GPU objects: host-visible buffers, 2D textures and command
+// allocators. Each is a `linear struct`, released only by its consuming
+// `*_destroy`. The device must outlive them and the caller must have waited
+// for any submission that used one.
+
+use @vesper/ignis-vulkan::format::{
+    ASPECT_DEPTH,
+    Format,
+    aspects,
+    has_stencil,
+    is_color,
+    plane_count,
+    vk_format,
+};
+use self::cmem::{Block, addr, block_new, flush, get32, get64, pull, put32, put64, release};
+use self::device::{
+    Device,
+    FLAG_BUFFER_DEVICE_ADDRESS,
+    family_for,
+    has_flag,
+    is_concurrent,
+    memory_type,
+    sharing_families,
+};
+use self::error::{
+    Call,
+    Desc,
+    Kind,
+    VkError,
+    check,
+    fail_with,
+    internal_status,
+    raise_error,
+    status_ok,
+    vk_kind,
+};
+use self::layout::{
+    BufferCreateInfo,
+    BufferUsage,
+    COMMAND_POOL_TRANSIENT,
+    CommandBufferAllocateInfo,
+    CommandPoolCreateInfo,
+    FormatFeature,
+    FormatProperties,
+    Header,
+    IMAGE_TYPE_2D,
+    ImageCreateInfo,
+    ImageUsage,
+    ImageViewCreateInfo,
+    LAYOUT_UNDEFINED,
+    MEMORY_ALLOCATE_DEVICE_ADDRESS,
+    MemoryAllocateFlagsInfo,
+    MemoryAllocateInfo,
+    MemoryProperty,
+    MemoryRequirements,
+    SAMPLE_COUNT_1,
+    SHARING_CONCURRENT,
+    SHARING_EXCLUSIVE,
+    St,
+    TILING_OPTIMAL,
+    U32_BYTES,
+    VIEW_TYPE_2D,
+    WHOLE_SIZE,
+    WORD_BYTES,
+};
+
+// Largest buffer `buffer_create` accepts (1 GiB).
+pub const MAX_BUFFER_BYTES: u64 = 1073741824;
+// Cap on texture width and height, below the device's own limit.
+pub const MAX_TEXTURE_EXTENT: u32 = 16384;
+// Most array layers of one texture.
+pub const MAX_ARRAY_LAYERS: u32 = 64;
+// Most split-barrier events one command allocator holds.
+pub const MAX_SPLIT_EVENTS: u64 = 4096;
+// Bits in a `u32`, to count the mip levels a texture of an extent can have.
+const U32_BITS: u32 = 32;
+
+// `VkCommandBufferLevel`.
+const COMMAND_BUFFER_PRIMARY: u32 = 0;
+
+// Offsets inside the buffer create block.
+enum BufferBlock: _ {
+    CreateInfo = 0,
+    Families = 56,
+    Requirements = 72,
+    Allocate = 96,
+    AllocateFlags = 128,
+    Handle = 152,
+    Memory = 160,
+    Mapped = 168,
+    Bytes = 176,
+}
+
+// A host-visible, host-coherent buffer, mapped for its whole life.
+pub linear struct GpuBuffer {
+    buffer: u64,
+    memory: u64,
+    ptr: u64,
+    size: u64,
+}
+
+fn is_some(o: Option[u32]) -> bool {
+    match o {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn index_or_zero(o: Option[u32]) -> u32 {
+    match o {
+        Option::Some(i) => i,
+        Option::None => 0,
+    }
+}
+
+// The sharing mode and family list of a buffer or image create info at
+// `info`, with the family list at `families` in the same block.
+fn put_sharing(
+    inout s: Block,
+    in d: Device,
+    mode_at: u64,
+    count_at: u64,
+    list_at: u64,
+    families_at: u64,
+) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    if is_concurrent(in d) {
+        let list = sharing_families(in d);
+        put32(inout s, mode_at, SHARING_CONCURRENT);
+        put32(inout s, count_at, narrow_u32(list.len()));
+        put64(inout s, list_at, addr(in s, families_at));
+        for i in 0..list.len() {
+            put32(inout s, families_at + i * U32_BYTES, list[i]);
+        }
+    } else {
+        put32(inout s, mode_at, SHARING_EXCLUSIVE);
+    }
+}
+
+// A zeroed buffer of `size` bytes usable as storage buffer and copy source and
+// destination, plus the `extra` usage bits (`BufferUsage::ShaderDeviceAddress`
+// allocates its memory with the device-address flag and needs a device that
+// enabled `bufferDeviceAddress`).
+pub fn buffer_create(in d: Device, size: u64, extra: u32) -> GpuBuffer
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if size == 0 || size > MAX_BUFFER_BYTES {
+        return fail_with(Kind::InvalidDesc, Desc::BufferSize, wrapping_i64(size));
+    }
+    if (extra & BufferUsage::ShaderDeviceAddress) != 0
+        && !has_flag(in d, FLAG_BUFFER_DEVICE_ADDRESS)
+    {
+        return fail_with(Kind::InvalidDesc, Desc::BufferUsage, widen_i64(extra));
+    }
+    let mut s = block_new(BufferBlock::Bytes);
+    put32(inout s, BufferBlock::CreateInfo, St::BufferCreateInfo);
+    put64(inout s, BufferBlock::CreateInfo + BufferCreateInfo::Size, size);
+    let mut usage: u32 = extra | BufferUsage::StorageBuffer;
+    usage = usage | BufferUsage::TransferSrc;
+    usage = usage | BufferUsage::TransferDst;
+    put32(inout s, BufferBlock::CreateInfo + BufferCreateInfo::Usage, usage);
+    put_sharing(
+        inout s,
+        in d,
+        BufferBlock::CreateInfo + BufferCreateInfo::SharingMode,
+        BufferBlock::CreateInfo + BufferCreateInfo::QueueFamilyIndexCount,
+        BufferBlock::CreateInfo + BufferCreateInfo::QueueFamilyIndices,
+        BufferBlock::Families,
+    );
+    flush(in s);
+    let rc = IgnisVk::vkCreateBuffer(
+        d.device,
+        addr(in s, BufferBlock::CreateInfo),
+        0,
+        addr(in s, BufferBlock::Handle),
+    );
+    pull(inout s);
+    let buffer = get64(in s, BufferBlock::Handle);
+    if rc < 0 {
+        release(in s);
+        return fail_with(vk_kind(rc), Call::CreateBuffer, widen_i64(rc));
+    }
+    IgnisVk::vkGetBufferMemoryRequirements(
+        d.device,
+        buffer,
+        addr(in s, BufferBlock::Requirements),
+    );
+    pull(inout s);
+    let need = get64(in s, BufferBlock::Requirements + MemoryRequirements::Size);
+    let bits = get32(in s, BufferBlock::Requirements + MemoryRequirements::MemoryTypeBits);
+    let found = memory_type(in d, bits, MemoryProperty::HostVisibleCoherent);
+    if !is_some(found) {
+        IgnisVk::vkDestroyBuffer(d.device, buffer, 0);
+        release(in s);
+        return fail_with(Kind::NoMemoryType, 0, 0);
+    }
+    let index = index_or_zero(found);
+    put32(inout s, BufferBlock::Allocate, St::MemoryAllocateInfo);
+    put64(inout s, BufferBlock::Allocate + MemoryAllocateInfo::AllocationSize, need);
+    put32(inout s, BufferBlock::Allocate + MemoryAllocateInfo::MemoryTypeIndex, index);
+    if (extra & BufferUsage::ShaderDeviceAddress) != 0 {
+        put32(inout s, BufferBlock::AllocateFlags, St::MemoryAllocateFlagsInfo);
+        put32(
+            inout s,
+            BufferBlock::AllocateFlags + MemoryAllocateFlagsInfo::Flags,
+            MEMORY_ALLOCATE_DEVICE_ADDRESS,
+        );
+        put64(
+            inout s,
+            BufferBlock::Allocate + MemoryAllocateInfo::PNext,
+            addr(in s, BufferBlock::AllocateFlags),
+        );
+    }
+    flush(in s);
+    let rc = IgnisVk::vkAllocateMemory(
+        d.device,
+        addr(in s, BufferBlock::Allocate),
+        0,
+        addr(in s, BufferBlock::Memory),
+    );
+    pull(inout s);
+    let memory = get64(in s, BufferBlock::Memory);
+    if rc < 0 {
+        IgnisVk::vkDestroyBuffer(d.device, buffer, 0);
+        release(in s);
+        return fail_with(vk_kind(rc), Call::AllocateMemory, widen_i64(rc));
+    }
+    let rc = IgnisVk::vkBindBufferMemory(d.device, buffer, memory, 0);
+    if rc < 0 {
+        IgnisVk::vkDestroyBuffer(d.device, buffer, 0);
+        IgnisVk::vkFreeMemory(d.device, memory, 0);
+        release(in s);
+        return fail_with(vk_kind(rc), Call::BindBufferMemory, widen_i64(rc));
+    }
+    let rc = IgnisVk::vkMapMemory(
+        d.device,
+        memory,
+        0,
+        WHOLE_SIZE,
+        0,
+        addr(in s, BufferBlock::Mapped),
+    );
+    pull(inout s);
+    let ptr = get64(in s, BufferBlock::Mapped);
+    release(in s);
+    if rc < 0 {
+        IgnisVk::vkDestroyBuffer(d.device, buffer, 0);
+        IgnisVk::vkFreeMemory(d.device, memory, 0);
+        return fail_with(vk_kind(rc), Call::MapMemory, widen_i64(rc));
+    }
+    LibC::memset(ptr, 0, size);
+    GpuBuffer { buffer, memory, ptr, size }
+}
+
+pub fn buffer_handle(in b: GpuBuffer) -> u64 {
+    b.buffer
+}
+
+pub fn buffer_size(in b: GpuBuffer) -> u64 {
+    b.size
+}
+
+fn in_range(size: u64, offset: u64, n: u64) eff [Fail[VkError]] {
+    if offset > size || n > size -% offset {
+        raise_error(Kind::InvalidDesc, Desc::Range, wrapping_i64(offset));
+    }
+}
+
+// Copies `data` to byte `offset`. The caller has waited for every submission
+// that used the buffer.
+pub fn buffer_write(in b: GpuBuffer, offset: u64, in data: Slice[u8])
+    eff [Ffi[LibC], Fail[VkError]] {
+    in_range(b.size, offset, data.len());
+    LibC::memcpy(b.ptr +% offset, in data);
+}
+
+// Copies from byte `offset` into `r#out`, after the same wait.
+pub fn buffer_read(in b: GpuBuffer, offset: u64, inout r#out: Slice[u8])
+    eff [Ffi[LibC], Fail[VkError]] {
+    in_range(b.size, offset, r#out.len());
+    LibC::bcopy(b.ptr +% offset, inout r#out);
+}
+
+// Unmaps and releases the buffer. The caller has waited for every submission
+// that used it.
+pub fn buffer_destroy(in d: Device, sink b: GpuBuffer) eff [Ffi[IgnisVk]] {
+    let GpuBuffer { buffer, memory, ptr, size } = b;
+    IgnisVk::vkUnmapMemory(d.device, memory);
+    IgnisVk::vkDestroyBuffer(d.device, buffer, 0);
+    IgnisVk::vkFreeMemory(d.device, memory, 0);
+}
+
+// The parameters of `texture_create`.
+pub copy struct TextureInfo {
+    pub width: u32,
+    pub height: u32,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub format: Format,
+}
+
+// One RGBA8 mip and layer.
+pub fn texture_info_new(width: u32, height: u32) -> TextureInfo {
+    TextureInfo { width, height, mip_levels: 1, array_layers: 1, format: Format::Rgba8Unorm }
+}
+
+// Offsets inside the texture create block.
+enum TextureBlock: _ {
+    CreateInfo = 0,
+    Families = 88,
+    Requirements = 104,
+    Allocate = 128,
+    ViewInfo = 160,
+    FormatProps = 240,
+    Handle = 256,
+    Memory = 264,
+    View = 272,
+    SampledView = 280,
+    Bytes = 288,
+}
+
+// A 2D texture and its per-subresource layout. `layouts` is indexed
+// `mip + mips * (layer + layers * plane)` and holds `VkImageLayout` values.
+pub linear struct GpuTexture {
+    image: u64,
+    view: u64,
+    sampled_view: u64,
+    memory: u64,
+    info: TextureInfo,
+    usage: u32,
+    layouts: ChunkSeq[u32],
+}
+
+// The image usages `format` supports with optimal tiling on this device,
+// among those a texture of that format can have.
+pub fn format_usage(in d: Device, format: Format) -> u32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(FormatProperties::Bytes);
+    IgnisVk::vkGetPhysicalDeviceFormatProperties(d.physical, vk_format(format), s.base);
+    pull(inout s);
+    let features = get32(in s, FormatProperties::OptimalTilingFeatures);
+    release(in s);
+    let mut usage: u32 = 0;
+    if (features & FormatFeature::TransferSrc) != 0 {
+        usage = usage | ImageUsage::TransferSrc;
+    }
+    if (features & FormatFeature::TransferDst) != 0 {
+        usage = usage | ImageUsage::TransferDst;
+    }
+    if (features & FormatFeature::SampledImage) != 0 {
+        usage = usage | ImageUsage::Sampled;
+    }
+    if is_color(format) {
+        if (features & FormatFeature::ColorAttachment) != 0 {
+            usage = usage | ImageUsage::ColorAttachment;
+        }
+        if (features & FormatFeature::StorageImage) != 0 {
+            usage = usage | ImageUsage::Storage;
+        }
+    } else if (features & FormatFeature::DepthStencilAttachment) != 0 {
+        usage = usage | ImageUsage::DepthStencilAttachment;
+    }
+    usage
+}
+
+// The number of mip levels an extent of `extent` texels can have.
+fn max_mip_levels(extent: u32) -> u32 {
+    let mut levels: u32 = 0;
+    let mut rest = extent;
+    while rest != 0 && levels < U32_BITS {
+        levels = levels +% 1;
+        rest = rest >> 1;
+    }
+    levels
+}
+
+// An image view of `image` over `aspect` of mip 0, layer 0.
+fn create_view(in d: Device, inout s: Block, image: u64, format: u32, aspect: u32, at: u64) -> i32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, TextureBlock::ViewInfo, St::ImageViewCreateInfo);
+    put64(inout s, TextureBlock::ViewInfo + ImageViewCreateInfo::Image, image);
+    put32(inout s, TextureBlock::ViewInfo + ImageViewCreateInfo::ViewType, VIEW_TYPE_2D);
+    put32(inout s, TextureBlock::ViewInfo + ImageViewCreateInfo::Format, format);
+    put32(inout s, TextureBlock::ViewInfo + ImageViewCreateInfo::AspectMask, aspect);
+    put32(inout s, TextureBlock::ViewInfo + ImageViewCreateInfo::LevelCount, 1);
+    put32(inout s, TextureBlock::ViewInfo + ImageViewCreateInfo::LayerCount, 1);
+    flush(in s);
+    IgnisVk::vkCreateImageView(d.device, addr(in s, TextureBlock::ViewInfo), 0, addr(in s, at))
+}
+
+// Frees the memory and image of a texture that failed part way.
+fn abandon_image(in d: Device, image: u64, memory: u64) eff [Ffi[IgnisVk]] {
+    IgnisVk::vkFreeMemory(d.device, memory, 0);
+    IgnisVk::vkDestroyImage(d.device, image, 0);
+}
+
+// A 2D texture of `info.format` with every usage the device supports for it
+// among: color or depth/stencil attachment, sampled image, storage image
+// (color only) and copy source and destination, starting in `UNDEFINED`.
+// A format without copy support and an attachment usage is
+// `Kind::UnsupportedFormat`.
+pub fn texture_create(in d: Device, info: TextureInfo) -> GpuTexture
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let limit = if d.max_image_dimension_2d < MAX_TEXTURE_EXTENT {
+        d.max_image_dimension_2d
+    } else {
+        MAX_TEXTURE_EXTENT
+    };
+    if info.width == 0 || info.height == 0 || info.width > limit || info.height > limit {
+        return fail_with(Kind::InvalidDesc, Desc::TextureExtent, wrapping_i64(info.width));
+    }
+    let longest = if info.width > info.height {
+        info.width
+    } else {
+        info.height
+    };
+    if info.mip_levels == 0 || info.mip_levels > max_mip_levels(longest) {
+        return fail_with(Kind::InvalidDesc, Desc::MipLevels, wrapping_i64(info.mip_levels));
+    }
+    if info.array_layers == 0
+        || info.array_layers > MAX_ARRAY_LAYERS
+        || info.array_layers > d.max_image_array_layers
+    {
+        return fail_with(Kind::InvalidDesc, Desc::ArrayLayers, wrapping_i64(info.array_layers));
+    }
+    let usage = format_usage(in d, info.format);
+    let attachment = if is_color(info.format) {
+        ImageUsage::ColorAttachment
+    } else {
+        ImageUsage::DepthStencilAttachment
+    };
+    let needed: u32 = ImageUsage::TransferSrc | ImageUsage::TransferDst;
+    let needed = needed | attachment;
+    if (usage & needed) != needed {
+        return fail_with(Kind::UnsupportedFormat, 0, wrapping_i64(vk_format(info.format)));
+    }
+    let format = vk_format(info.format);
+    let mut s = block_new(TextureBlock::Bytes);
+    put32(inout s, TextureBlock::CreateInfo, St::ImageCreateInfo);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::ImageType, IMAGE_TYPE_2D);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::Format, format);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::Width, info.width);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::Height, info.height);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::Depth, 1);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::MipLevels, info.mip_levels);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::ArrayLayers, info.array_layers);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::Samples, SAMPLE_COUNT_1);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::Tiling, TILING_OPTIMAL);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::Usage, usage);
+    put32(inout s, TextureBlock::CreateInfo + ImageCreateInfo::InitialLayout, LAYOUT_UNDEFINED);
+    put_sharing(
+        inout s,
+        in d,
+        TextureBlock::CreateInfo + ImageCreateInfo::SharingMode,
+        TextureBlock::CreateInfo + ImageCreateInfo::QueueFamilyIndexCount,
+        TextureBlock::CreateInfo + ImageCreateInfo::QueueFamilyIndices,
+        TextureBlock::Families,
+    );
+    flush(in s);
+    let rc = IgnisVk::vkCreateImage(
+        d.device,
+        addr(in s, TextureBlock::CreateInfo),
+        0,
+        addr(in s, TextureBlock::Handle),
+    );
+    pull(inout s);
+    let image = get64(in s, TextureBlock::Handle);
+    if rc < 0 {
+        release(in s);
+        return fail_with(vk_kind(rc), Call::CreateImage, widen_i64(rc));
+    }
+    IgnisVk::vkGetImageMemoryRequirements(d.device, image, addr(in s, TextureBlock::Requirements));
+    pull(inout s);
+    let need = get64(in s, TextureBlock::Requirements + MemoryRequirements::Size);
+    let bits = get32(in s, TextureBlock::Requirements + MemoryRequirements::MemoryTypeBits);
+    let mut found = memory_type(in d, bits, MemoryProperty::DeviceLocal);
+    if !is_some(found) {
+        found = memory_type(in d, bits, 0);
+    }
+    if !is_some(found) {
+        IgnisVk::vkDestroyImage(d.device, image, 0);
+        release(in s);
+        return fail_with(Kind::NoMemoryType, 0, 0);
+    }
+    put32(inout s, TextureBlock::Allocate, St::MemoryAllocateInfo);
+    put64(inout s, TextureBlock::Allocate + MemoryAllocateInfo::AllocationSize, need);
+    put32(
+        inout s,
+        TextureBlock::Allocate + MemoryAllocateInfo::MemoryTypeIndex,
+        index_or_zero(found),
+    );
+    flush(in s);
+    let rc = IgnisVk::vkAllocateMemory(
+        d.device,
+        addr(in s, TextureBlock::Allocate),
+        0,
+        addr(in s, TextureBlock::Memory),
+    );
+    pull(inout s);
+    let memory = get64(in s, TextureBlock::Memory);
+    if rc < 0 {
+        IgnisVk::vkDestroyImage(d.device, image, 0);
+        release(in s);
+        return fail_with(vk_kind(rc), Call::AllocateMemory, widen_i64(rc));
+    }
+    let rc = IgnisVk::vkBindImageMemory(d.device, image, memory, 0);
+    if rc < 0 {
+        abandon_image(in d, image, memory);
+        release(in s);
+        return fail_with(vk_kind(rc), Call::BindImageMemory, widen_i64(rc));
+    }
+    let rc = create_view(in d, inout s, image, format, aspects(info.format), TextureBlock::View);
+    pull(inout s);
+    let view = get64(in s, TextureBlock::View);
+    if rc < 0 {
+        abandon_image(in d, image, memory);
+        release(in s);
+        return fail_with(vk_kind(rc), Call::CreateImageView, widen_i64(rc));
+    }
+    // A sampled view of a depth/stencil image may name one aspect only.
+    let mut sampled_view = view;
+    if has_stencil(info.format) {
+        let rc = create_view(
+            in d,
+            inout s,
+            image,
+            format,
+            ASPECT_DEPTH,
+            TextureBlock::SampledView,
+        );
+        pull(inout s);
+        sampled_view = get64(in s, TextureBlock::SampledView);
+        if rc < 0 {
+            IgnisVk::vkDestroyImageView(d.device, view, 0);
+            abandon_image(in d, image, memory);
+            release(in s);
+            return fail_with(vk_kind(rc), Call::CreateImageView, widen_i64(rc));
+        }
+    }
+    release(in s);
+    let count = widen_u64(info.mip_levels)
+        * widen_u64(info.array_layers)
+        * widen_u64(plane_count(info.format));
+    let mut layouts: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](count);
+    layouts.resize(count, LAYOUT_UNDEFINED);
+    GpuTexture { image, view, sampled_view, memory, info, usage, layouts }
+}
+
+pub fn texture_image(in t: GpuTexture) -> u64 {
+    t.image
+}
+
+pub fn texture_view(in t: GpuTexture) -> u64 {
+    t.view
+}
+
+pub fn texture_sampled_view(in t: GpuTexture) -> u64 {
+    t.sampled_view
+}
+
+pub fn texture_usage(in t: GpuTexture) -> u32 {
+    t.usage
+}
+
+pub fn texture_info(in t: GpuTexture) -> TextureInfo {
+    t.info
+}
+
+// Position of one subresource in `layouts`, or `None` outside the texture.
+pub fn texture_slot(in t: GpuTexture, plane: u32, mip: u32, layer: u32) -> Option[u64] {
+    let i = t.info;
+    if plane < plane_count(i.format) && mip < i.mip_levels && layer < i.array_layers {
+        let row = widen_u64(layer) +% widen_u64(i.array_layers) *% widen_u64(plane);
+        Option::Some(widen_u64(mip) +% widen_u64(i.mip_levels) *% row)
+    } else {
+        Option::None
+    }
+}
+
+// The tracked `VkImageLayout` of one subresource, the layout after all work
+// submitted so far.
+pub fn texture_layout(in t: GpuTexture, plane: u32, mip: u32, layer: u32) -> Option[u32] {
+    match texture_slot(in t, plane, mip, layer) {
+        Option::Some(slot) => t.layouts.try_get(slot),
+        Option::None => Option::None,
+    }
+}
+
+// Records `layout` for one subresource; false when it is outside the texture.
+pub fn texture_set_layout(
+    inout t: GpuTexture,
+    plane: u32,
+    mip: u32,
+    layer: u32,
+    layout: u32,
+) -> bool {
+    match texture_slot(in t, plane, mip, layer) {
+        Option::Some(slot) => t.layouts.try_set(slot, layout),
+        Option::None => false,
+    }
+}
+
+// Destroys the views, image and memory. The caller has waited for every
+// submission that used the texture.
+pub fn texture_destroy(in d: Device, sink t: GpuTexture) eff [Ffi[IgnisVk]] {
+    let GpuTexture { image, view, sampled_view, memory, info, usage, layouts } = t;
+    if sampled_view != view {
+        IgnisVk::vkDestroyImageView(d.device, sampled_view, 0);
+    }
+    IgnisVk::vkDestroyImageView(d.device, view, 0);
+    IgnisVk::vkDestroyImage(d.device, image, 0);
+    IgnisVk::vkFreeMemory(d.device, memory, 0);
+}
+
+// Offsets inside the command allocator block.
+enum PoolBlock: _ {
+    CreateInfo = 0,
+    Allocate = 24,
+    Event = 56,
+    Handle = 80,
+    Bytes = 88,
+}
+
+// A command pool for one queue kind, the primary command buffers allocated
+// from it (reused after each reset) and the split-barrier events it owns
+// (reset on the host for each submission).
+pub linear struct CommandAllocator {
+    pool: u64,
+    family: u32,
+    kind: u32,
+    buffers: ChunkSeq[u64],
+    events: ChunkSeq[u64],
+}
+
+// A command allocator for queues of planner kind `kind`.
+pub fn allocator_create(in d: Device, kind: u32) -> CommandAllocator
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let family = family_for(in d, kind).index;
+    let mut s = block_new(PoolBlock::Bytes);
+    put32(inout s, PoolBlock::CreateInfo, St::CommandPoolCreateInfo);
+    put32(inout s, PoolBlock::CreateInfo + CommandPoolCreateInfo::Flags, COMMAND_POOL_TRANSIENT);
+    put32(inout s, PoolBlock::CreateInfo + CommandPoolCreateInfo::QueueFamilyIndex, family);
+    flush(in s);
+    let rc = IgnisVk::vkCreateCommandPool(
+        d.device,
+        addr(in s, PoolBlock::CreateInfo),
+        0,
+        addr(in s, PoolBlock::Handle),
+    );
+    pull(inout s);
+    let pool = get64(in s, PoolBlock::Handle);
+    release(in s);
+    if rc < 0 {
+        return fail_with(vk_kind(rc), Call::CreateCommandPool, widen_i64(rc));
+    }
+    CommandAllocator {
+        pool,
+        family,
+        kind,
+        buffers: ChunkSeq::new[u64](),
+        events: ChunkSeq::new[u64](),
+    }
+}
+
+pub fn allocator_kind(in a: CommandAllocator) -> u32 {
+    a.kind
+}
+
+pub fn allocator_family(in a: CommandAllocator) -> u32 {
+    a.family
+}
+
+pub fn allocator_pool(in a: CommandAllocator) -> u64 {
+    a.pool
+}
+
+pub fn allocator_buffer_count(in a: CommandAllocator) -> u64 {
+    a.buffers.len()
+}
+
+// The command buffer at `index`, once `allocator_ensure_buffers` made it.
+pub fn allocator_buffer(in a: CommandAllocator, index: u64) -> Option[u64] {
+    a.buffers.try_get(index)
+}
+
+// Allocates primary command buffers until the allocator holds `n`. A failure
+// is the returned status; the allocator stays valid and owned by the caller.
+pub fn allocator_ensure_buffers(in d: Device, inout a: CommandAllocator, n: u64) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                ensure_buffers(in d, inout a, n);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+fn ensure_buffers(in d: Device, inout a: CommandAllocator, n: u64)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    while a.buffers.len() < n {
+        let mut s = block_new(PoolBlock::Bytes);
+        put32(inout s, PoolBlock::Allocate, St::CommandBufferAllocateInfo);
+        put64(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::CommandPool, a.pool);
+        put32(
+            inout s,
+            PoolBlock::Allocate + CommandBufferAllocateInfo::Level,
+            COMMAND_BUFFER_PRIMARY,
+        );
+        put32(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::CommandBufferCount, 1);
+        flush(in s);
+        let rc = IgnisVk::vkAllocateCommandBuffers(
+            d.device,
+            addr(in s, PoolBlock::Allocate),
+            addr(in s, PoolBlock::Handle),
+        );
+        pull(inout s);
+        let handle = get64(in s, PoolBlock::Handle);
+        release(in s);
+        check(rc, Call::AllocateCommandBuffers);
+        a.buffers.push(handle);
+    }
+}
+
+// The first `n` split-barrier events, created as needed and reset on the
+// host. Only called while no pending command uses them. A failure is the
+// returned status.
+pub fn allocator_events(in d: Device, inout a: CommandAllocator, n: u64) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                make_events(in d, inout a, n);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+fn make_events(in d: Device, inout a: CommandAllocator, n: u64)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if n > MAX_SPLIT_EVENTS {
+        raise_error(Kind::Limit, Desc::EventCount, wrapping_i64(n));
+    }
+    while a.events.len() < n {
+        let mut s = block_new(PoolBlock::Bytes);
+        put32(inout s, PoolBlock::Event, St::EventCreateInfo);
+        flush(in s);
+        let rc = IgnisVk::vkCreateEvent(
+            d.device,
+            addr(in s, PoolBlock::Event),
+            0,
+            addr(in s, PoolBlock::Handle),
+        );
+        pull(inout s);
+        let handle = get64(in s, PoolBlock::Handle);
+        release(in s);
+        check(rc, Call::CreateEvent);
+        a.events.push(handle);
+    }
+    for i in 0..n {
+        check(IgnisVk::vkResetEvent(d.device, a.events[i]), Call::ResetEvent);
+    }
+}
+
+pub fn allocator_event(in a: CommandAllocator, index: u64) -> Option[u64] {
+    a.events.try_get(index)
+}
+
+// Returns every command buffer of the pool for reuse. A failure is the
+// returned status.
+pub fn allocator_reset(in d: Device, in a: CommandAllocator) -> VkError eff [Ffi[IgnisVk]] {
+    let rc = IgnisVk::vkResetCommandPool(d.device, a.pool, 0);
+    if rc < 0 {
+        VkError { kind: vk_kind(rc), detail: Call::ResetCommandPool, code: widen_i64(rc) }
+    } else {
+        status_ok()
+    }
+}
+
+// Destroys the events and the pool (which frees its command buffers). The
+// caller has waited for every submission that used the allocator.
+pub fn allocator_destroy(in d: Device, sink a: CommandAllocator) eff [Ffi[IgnisVk]] {
+    let CommandAllocator { pool, family, kind, buffers, events } = a;
+    for i in 0..events.len() {
+        match events.try_get(i) {
+            Option::Some(event) => IgnisVk::vkDestroyEvent(d.device, event, 0),
+            Option::None => {},
+        }
+    }
+    IgnisVk::vkDestroyCommandPool(d.device, pool, 0);
+}

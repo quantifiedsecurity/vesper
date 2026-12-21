@@ -5,7 +5,7 @@ Ignis runs the Slang compiler as a WASI Preview 1 command inside
 has no dependency on a system Slang installation. Only the build needs
 the SDK.
 
-The default build (`vesper-port`) reads artifacts and verifies reflection with the Vesper reader in `vesper/src/`. Passing `--no-default-features` selects the Rust reader in `src/`, and `vesper-wgsl` adds the Vesper [WGSL compiler](vesper/wgsl/README.md).
+Request validation and keys, SPIR-V 1.6 entry and stage checks, the assembly of the guest's bundle with its JSON reflection, wire-record verification and the cache checksum are the Vesper library `@vesper/ignis-shader` in [vesper/](vesper), linked through `port/binding.rs`. This crate runs the guest in Wasmtime through the Loom sandbox and reads and writes the cache files. The `vesper-wgsl` feature adds the Vesper [WGSL compiler](vesper/wgsl/README.md). Rust reference implementations of the same checks serve as the oracles of the differential tests under `cfg(test)`.
 
 ## Build the guest on Linux
 
@@ -26,8 +26,8 @@ Wasmtime. To build offline, point `VESPER_IGNIS_SLANG_SDK` at that zip.
 The output is `target/ignis/slang-2026.wasm`. Retain upstream licensing
 and third-party notices when redistributing a compiled guest.
 
-Run `aspect acceptance test-slang` to rebuild the pinned guest and test
-both the Rust and Vesper artifact readers against it. Set
+Run `aspect acceptance test-slang` to rebuild the pinned guest and test the
+artifact reader against it. Set
 `VESPER_PORT_COMPILER` to the standalone compiler to test its generated
 code. The task passes an absolute guest path so the SDK test cannot
 silently skip for a missing environment variable.
@@ -60,6 +60,11 @@ target. The check also runs on cache hits. See the [two-entry
 example](tests/compile.rs). The adapter returns source for native Windows
 and Apple toolchains. DXIL, PSDB, AIR and Metal archives require platform
 build steps. The Vesper frontend does not expand a GPU attribute here.
+
+`Artifact::reflection` is the JSON text of Slang's reflection for one target.
+Every entry point in it has a `stage`: Slang leaves the key out for ray
+stages, so assembly fills it from the checked SPIR-V and rejects a reported
+stage that disagrees.
 
 ## Cache and trust
 

@@ -1,0 +1,82 @@
+// C memory for Vulkan structs. A `Block` is a `calloc`ed block and the Vesper
+// image of its bytes: `put*` write the image, `flush` copies it to C, `pull`
+// copies C back into it and `get*` read the image. `release` frees the C block.
+
+pub struct Block {
+    pub base: u64,
+    pub image: ChunkSeq[u8],
+}
+
+const BYTE_MASK: u32 = 255;
+const BYTE_BITS: u32 = 8;
+const WORD_BITS: u32 = 32;
+const LOW_WORD: u64 = 4294967295;
+const HALF_WORD: u64 = 4;
+const WORD_BYTE_1: u64 = 1;
+const WORD_BYTE_2: u64 = 2;
+const WORD_BYTE_3: u64 = 3;
+
+pub fn block_new(bytes: u64) -> Block eff [Ffi[LibC]] {
+    let mut image: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](bytes);
+    image.resize(bytes, 0);
+    Block { base: LibC::calloc(bytes, 1), image }
+}
+
+pub fn addr(in b: Block, offset: u64) -> u64 {
+    b.base +% offset
+}
+
+pub fn put32(inout b.{image}: Block, at: u64, v: u32)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    b.image.set(at, narrow_u8(v & BYTE_MASK));
+    b.image.set(at + WORD_BYTE_1, narrow_u8((v >> BYTE_BITS) & BYTE_MASK));
+    b.image.set(at + WORD_BYTE_2, narrow_u8((v >> (2 * BYTE_BITS)) & BYTE_MASK));
+    b.image.set(at + WORD_BYTE_3, narrow_u8(v >> (3 * BYTE_BITS)));
+}
+
+pub fn put64(inout b.{image}: Block, at: u64, v: u64)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout b, at, narrow_u32(v & LOW_WORD));
+    put32(inout b, at + HALF_WORD, narrow_u32(v >> WORD_BITS));
+}
+
+pub fn put_bytes(inout b.{image}: Block, at: u64, in bytes: Slice[u8])
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    for i in 0..bytes.len() {
+        b.image.set(at + i, bytes[i]);
+    }
+}
+
+pub fn get32(in b: Block, at: u64) -> u32 eff [Fail[RuntimeError]] {
+    b.image.read_u32_le(at)
+}
+
+pub fn get64(in b: Block, at: u64) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    widen_u64(get32(in b, at)) | (widen_u64(get32(in b, at + HALF_WORD)) << WORD_BITS)
+}
+
+pub fn flush(in b: Block) eff [Ffi[LibC]] {
+    LibC::memcpy(b.base, in b.image.as_slice());
+}
+
+pub fn pull(inout b: Block) eff [Ffi[LibC]] {
+    LibC::bcopy(b.base, inout b.image.as_slice_mut());
+}
+
+pub fn release(in b: Block) eff [Ffi[LibC]] {
+    LibC::free(b.base);
+}
+
+// The NUL-terminated bytes of a fixed `char[max]` field at `at`.
+pub fn c_string(in b: Block, at: u64, max: u64) -> ChunkSeq[u8]
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..max {
+        let byte = b.image[at + i];
+        if byte == 0 {
+            break;
+        }
+        r#out.push(byte);
+    }
+    r#out
+}

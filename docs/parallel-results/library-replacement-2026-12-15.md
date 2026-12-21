@@ -135,12 +135,10 @@ Validate SPIR-V interfaces and dispatch results. Software Vulkan leaves physical
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
 | [`ignis-shader`](../../crates/vesper-ignis-shader/) | `compile` | `ignis-vulkan` | — |
-| [`gpu-compute`](../../crates/vesper-gpu-compute/) | `broadphase`, `generation`, `kernels`, `runtime`, `spirv` | `kinetic-gpu` | [config](../../crates/vesper-gpu-compute/flip-gate.json) |
-| [`kinetic-gpu`](../../crates/vesper-kinetic/gpu/) | `world` | — | — |
+| [`gpu-compute`](../../crates/vesper-gpu-compute/) | `broadphase`, `generation`, `kernels`, `runtime`, `spirv` | — | [config](../../crates/vesper-gpu-compute/flip-gate.json) |
 
 - **ignis-shader** — Validate generated SPIR-V and compare accepted inputs and layouts with naga. Loom callers include `@vesper/ignis-vulkan`.
 - **gpu-compute** — Match every compiled shader interface and dispatched output on validated Vulkan. Loom callers include `@vesper-test/ignis-present`.
-- **kinetic-gpu** — Replay GPU world updates against the Kinetic reference.
 
 ## Ignis Vulkan
 

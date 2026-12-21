@@ -78,7 +78,7 @@ to check initialization on the device.
 
 ## Bundled compute kernels
 
-`vesper-gpu-compute` and `vesper-kinetic-gpu` enable `vesper-wgsl` by default.
+`vesper-gpu-compute` enables `vesper-wgsl` by default.
 They embed the six Tensor and four broadphase modules from the compute crate's
 `src/shaders/spirv/vesper/` directory at build time. Building both packages
 with `--no-default-features` selects the independent naga modules instead.

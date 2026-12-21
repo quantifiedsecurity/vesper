@@ -1,0 +1,2444 @@
+use self::util::is_zero32;
+
+// @vesper/kinetic: the Vesper implementation of vesper-kinetic: Morton
+// codes (src/morton.rs, the 63-bit codes of src/lbvh.rs),
+// the fdlibm fast path (src/fastmath.rs), the correctly rounded
+// src/crmath.rs (modules crmath and bignum), colouring and both broadphases.
+//
+// The export ABI has no f32, so an f32 crosses the boundary as its bit
+// pattern (a `u32`), as in @vesper/tensor.
+use self::couple::substep as cp_substep;
+pub use self::articulated::Articulation;
+use self::articulation::step as a_step;
+use self::ccd::pair_toi as c_pair_toi;
+use self::cells::detect as w_detect_cells;
+use self::coloring::{color_pairs as c_color_pairs, color_sets as c_color_sets};
+pub use self::coupled::CoupledWorld;
+use self::coupled::new as coupled_new;
+use self::crmath::{
+    atan2_bits as c_atan2_bits,
+    exp_bits as c_exp_bits,
+    log_bits as c_log_bits,
+    sin_cos_bits as c_sin_cos_bits,
+};
+use self::diff::{detect_contacts as d_detect_contacts, tape_backward as d_tape_backward};
+pub use self::engine::World;
+use self::fastmath::{
+    atan2 as f_atan2,
+    atan2f as f_atan2f,
+    cos as f_cos,
+    exp as f_exp,
+    expf as f_expf,
+    log as f_log,
+    logf as f_logf,
+    needs_crmath,
+    sin as f_sin,
+};
+use self::gjk::separation as g_separation;
+use self::hash::hash_world as k_hash_world;
+use self::lbvh::{build as l_build, pairs as l_pairs};
+use self::manifold::pair_manifold as m_pair_manifold;
+use self::morton::{
+    compact as m_compact,
+    compact21 as m_compact21,
+    decode_table as m_decode_table,
+    encode_table as m_encode_table,
+    morton64 as m_morton64,
+    spread as m_spread,
+    spread21 as m_spread21,
+};
+use self::particle_diff::particle_diff_run as pd_run;
+use self::rigid_diff::gradients as rd_gradients;
+use self::rigid_val::simulate as rd_simulate;
+pub use self::rigid_world::RigidWorld;
+pub use self::rollback::{ConfirmOutcome, RewindOutcome, RollbackTicket, SnapshotRing};
+use self::sap::{
+    build as s_build,
+    pair_total as s_pair_total,
+    sortable as s_sortable,
+    write_pairs as s_write_pairs,
+};
+use self::simd::{
+    ground16 as sd_ground16,
+    ground4 as sd_ground4,
+    ground8 as sd_ground8,
+    pair16 as sd_pair16,
+    pair4 as sd_pair4,
+    pair8 as sd_pair8,
+};
+use self::sleep::{update_sleep_pass as s_update_sleep_pass, wake_island_pass as s_wake_island_pass};
+use self::soft::substeps as s_substeps;
+pub use self::soft_world::{SoftMesh, SoftWorld};
+use self::solve::solve as r_solve;
+use self::tile::{TiledBodies, from_records as k_tiles_from_records};
+use self::world::substeps as w_substeps;
+
+// ---------------------------------------------------------------------------
+// morton.rs
+
+// A 30-bit Morton code: three 10-bit axes; a code with bit 30 or 31 set
+// is out of range.
+const AXIS_MAX: u16 = 1023;
+const MORTON30_HIGH_BITS: u32 = 0xc0000000;
+const MORTON30_MASK: u32 = 0x3fffffff;
+
+pub fn morton_spread(v: u32) -> u32 {
+    m_spread(v)
+}
+
+pub fn morton_compact(v: u32) -> u32 {
+    m_compact(v)
+}
+
+pub fn morton_encode_masked(x: u16, y: u16, z: u16) -> u32 {
+    m_encode_table(x, y, z)
+}
+
+// encode and decode (src/morton.rs) return one word instead of writing a
+// failure record and a result tuple, since they run once per code: encode
+// gives the code, or MORTON_FAILED | axis << 16 | value; decode gives
+// x | y << 10 | z << 20, or MORTON_FAILED. The Rust wrappers unpack them.
+const MORTON_FAILED: u64 = 0x8000000000000000;
+const MORTON_AXIS_SHIFT: u64 = 16;
+
+pub fn morton_encode_packed(x: u16, y: u16, z: u16) -> u64 {
+    if x > AXIS_MAX {
+        return MORTON_FAILED | widen_u64(x);
+    }
+    if y > AXIS_MAX {
+        return MORTON_FAILED | (1 << MORTON_AXIS_SHIFT) | widen_u64(y);
+    }
+    if z > AXIS_MAX {
+        return MORTON_FAILED | (2 << MORTON_AXIS_SHIFT) | widen_u64(z);
+    }
+    widen_u64(m_encode_table(x, y, z))
+}
+
+pub fn morton_decode_masked_packed(code: u32) -> u32 {
+    m_decode_table(code & MORTON30_MASK)
+}
+
+pub fn morton_decode_packed(code: u32) -> u64 {
+    if (code & MORTON30_HIGH_BITS) != 0 {
+        return MORTON_FAILED;
+    }
+    widen_u64(m_decode_table(code))
+}
+
+// lbvh.rs
+pub fn lbvh_spread21(v: u32) -> u64 {
+    m_spread21(v)
+}
+
+pub fn lbvh_compact21(code: u64) -> u32 {
+    m_compact21(code)
+}
+
+pub fn lbvh_morton64(x: u32, y: u32, z: u32) -> u64 {
+    m_morton64(x, y, z)
+}
+
+// ---------------------------------------------------------------------------
+// fastmath.rs
+
+pub fn fastmath_exp(x: f64) -> f64 {
+    f_exp(x)
+}
+
+pub fn fastmath_log(x: f64) -> f64 {
+    f_log(x)
+}
+
+pub fn fastmath_sin(x: f64) -> f64 {
+    if needs_crmath(x) {
+        return cold_sin(x);
+    }
+    f_sin(x)
+}
+
+pub fn fastmath_cos(x: f64) -> f64 {
+    if needs_crmath(x) {
+        return cold_cos(x);
+    }
+    f_cos(x)
+}
+
+// The correctly rounded fallback of `fastmath_sin` and `fastmath_cos`. Its
+// cache is a sequence, so it stays a call on their rare branch, and their
+// common path needs no frame.
+fn cold_sin(x: f64) -> f64 {
+    let mut cache: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    from_bits_f64(c_sin_cos_bits(inout cache.as_slice_mut(), to_bits_f64(x), true, false))
+}
+
+fn cold_cos(x: f64) -> f64 {
+    let mut cache: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    from_bits_f64(c_sin_cos_bits(inout cache.as_slice_mut(), to_bits_f64(x), true, true))
+}
+
+pub fn fastmath_atan2(y: f64, x: f64) -> f64 {
+    f_atan2(y, x)
+}
+
+pub fn fastmath_expf(x: u32) -> u32 {
+    to_bits_f32(f_expf(from_bits_f32(x)))
+}
+
+pub fn fastmath_logf(x: u32) -> u32 {
+    to_bits_f32(f_logf(from_bits_f32(x)))
+}
+
+pub fn fastmath_sinf(x: u32) -> u32 {
+    to_bits_f32(nearest_f32(fastmath_sin(widen_f64(from_bits_f32(x)))))
+}
+
+pub fn fastmath_cosf(x: u32) -> u32 {
+    to_bits_f32(nearest_f32(fastmath_cos(widen_f64(from_bits_f32(x)))))
+}
+
+pub fn fastmath_atan2f(y: u32, x: u32) -> u32 {
+    to_bits_f32(f_atan2f(from_bits_f32(y), from_bits_f32(x)))
+}
+
+// ---------------------------------------------------------------------------
+// crmath.rs: binary64 functions take and return f64; binary32 ones take and
+// return f32 bit patterns (evaluated from the exact f64 widening). `cache`
+// is the caller's pi / ln 2 cache (see crmath.ves `constant`); the fast
+// path's fallback above passes an empty one, which is never filled.
+
+pub fn crmath_sin(x: f64, inout cache: Slice[u32]) -> f64 {
+    from_bits_f64(c_sin_cos_bits(inout cache, to_bits_f64(x), true, false))
+}
+
+pub fn crmath_cos(x: f64, inout cache: Slice[u32]) -> f64 {
+    from_bits_f64(c_sin_cos_bits(inout cache, to_bits_f64(x), true, true))
+}
+
+pub fn crmath_exp(x: f64, inout cache: Slice[u32]) -> f64 {
+    from_bits_f64(c_exp_bits(inout cache, to_bits_f64(x), true))
+}
+
+pub fn crmath_log(x: f64, inout cache: Slice[u32]) -> f64 {
+    from_bits_f64(c_log_bits(inout cache, to_bits_f64(x), true))
+}
+
+pub fn crmath_atan2(y: f64, x: f64, inout cache: Slice[u32]) -> f64 {
+    from_bits_f64(c_atan2_bits(inout cache, to_bits_f64(y), to_bits_f64(x), true))
+}
+
+fn wide_bits(x: u32) -> u64 {
+    to_bits_f64(widen_f64(from_bits_f32(x)))
+}
+
+pub fn crmath_sinf(x: u32, inout cache: Slice[u32]) -> u32 {
+    wrapping_u32(c_sin_cos_bits(inout cache, wide_bits(x), false, false))
+}
+
+pub fn crmath_cosf(x: u32, inout cache: Slice[u32]) -> u32 {
+    wrapping_u32(c_sin_cos_bits(inout cache, wide_bits(x), false, true))
+}
+
+pub fn crmath_expf(x: u32, inout cache: Slice[u32]) -> u32 {
+    wrapping_u32(c_exp_bits(inout cache, wide_bits(x), false))
+}
+
+pub fn crmath_logf(x: u32, inout cache: Slice[u32]) -> u32 {
+    wrapping_u32(c_log_bits(inout cache, wide_bits(x), false))
+}
+
+pub fn crmath_atan2f(y: u32, x: u32, inout cache: Slice[u32]) -> u32 {
+    wrapping_u32(c_atan2_bits(inout cache, wide_bits(y), wide_bits(x), false))
+}
+
+// ---------------------------------------------------------------------------
+// coloring.rs
+
+pub copy enum ColoringError {
+    BodyOutOfRange {
+        constraint: usize,
+        body: u32,
+    },
+    SelfConstraint {
+        constraint: usize,
+        body: u32,
+    },
+    TooManyColors {
+        constraint: usize,
+    },
+    CapacityExceeded {
+        constraints: usize,
+        capacity: usize,
+    },
+    BadArity {
+        constraint: usize,
+    },
+}
+
+// Colorer::color; `b[i]` above u32::MAX is None, `masks` has one word per
+// body, `keys`, `order`, `colors` and `sorted` one slot per constraint and
+// `offsets` MAX_COLORS + 1. Returns the colour count.
+pub fn colorer_color(
+    in a: Slice[u32],
+    in b: Slice[u64],
+    capacity: u64,
+    inout masks: Slice[u64],
+    inout keys: Slice[u64],
+    inout order: Slice[u32],
+    inout colors: Slice[u8],
+    inout offsets: Slice[u32],
+    inout sorted: Slice[u32],
+) -> u64 eff [Fail[ColoringError]] {
+    c_color_pairs(
+        in a,
+        in b,
+        capacity,
+        inout masks,
+        inout keys,
+        inout order,
+        inout colors,
+        inout offsets,
+        inout sorted,
+    )
+}
+
+// MultiColorer::color, with the same buffers.
+pub fn multi_colorer_color(
+    in bodies: Slice[u32],
+    in offs: Slice[u32],
+    capacity: u64,
+    inout masks: Slice[u64],
+    inout keys: Slice[u64],
+    inout order: Slice[u32],
+    inout colors: Slice[u8],
+    inout offsets: Slice[u32],
+    inout sorted: Slice[u32],
+) -> u64 eff [Fail[ColoringError]] {
+    c_color_sets(
+        in bodies,
+        in offs,
+        capacity,
+        inout masks,
+        inout keys,
+        inout order,
+        inout colors,
+        inout offsets,
+        inout sorted,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// lbvh.rs and sap.rs. A box is six f32 bit patterns (min x, y, z, max x,
+// y, z); a pair is `(a << 32) | b` with `a < b`.
+
+pub copy enum LbvhError {
+    InvalidBox {
+        index: usize,
+    },
+    CapacityExceeded {
+        primitives: usize,
+        capacity: usize,
+    },
+    PairOverflow {
+        capacity: usize,
+    },
+}
+
+pub copy enum SapError {
+    InvalidBox {
+        index: usize,
+    },
+    CapacityExceeded {
+        boxes: usize,
+        capacity: usize,
+    },
+    PairOverflow {
+        capacity: usize,
+    },
+}
+
+// Lbvh::build (module lbvh): `codes`, `prims` n slots, `leaf` 6n, `left`,
+// `right` n - 1, `node_box` 6(n - 1), `order` n, `stack` n + 1, `tk`/`tv` n
+// and `hist` 256.
+pub fn lbvh_build(
+    in boxes: Slice[u32],
+    inout codes: Slice[u64],
+    inout prims: Slice[u32],
+    inout leaf: Slice[u32],
+    inout left: Slice[u64],
+    inout right: Slice[u64],
+    inout node_box: Slice[u32],
+    inout order: Slice[u32],
+    inout stack: Slice[u64],
+    inout tk: Slice[u64],
+    inout tv: Slice[u32],
+    inout hist: Slice[u32],
+) eff [Fail[LbvhError]] {
+    l_build(
+        in boxes,
+        inout codes,
+        inout prims,
+        inout leaf,
+        inout left,
+        inout right,
+        inout node_box,
+        inout order,
+        inout stack,
+        inout tk,
+        inout tv,
+        inout hist,
+    );
+}
+
+// Lbvh::overlapping_pairs (module lbvh): returns the pair count, or
+// `max_pairs + 1` for too many pairs, or `out.len() + 1` (below
+// `max_pairs`) to ask for a larger `out`.
+pub fn lbvh_pairs(
+    in codes: Slice[u64],
+    in prims: Slice[u32],
+    in leaf: Slice[u32],
+    in left: Slice[u64],
+    in right: Slice[u64],
+    in node_box: Slice[u32],
+    inout stack: Slice[u64],
+    inout r#out: Slice[u64],
+    inout tk: Slice[u64],
+    inout novals: Slice[u32],
+    inout tv: Slice[u32],
+    inout hist: Slice[u32],
+    max_pairs: u64,
+) -> u64 {
+    l_pairs(
+        in codes,
+        in prims,
+        in leaf,
+        in left,
+        in right,
+        in node_box,
+        inout stack,
+        inout r#out,
+        inout tk,
+        inout novals,
+        inout tv,
+        inout hist,
+        max_pairs,
+    )
+}
+
+// SweepAndPrune::build (module sap): `keys`, `order` n slots, `smin`,
+// `smax` 3n, `tk`, `tv` n, `hist` 256. Returns the sweep axis.
+pub fn sap_build(
+    in boxes: Slice[u32],
+    inout keys: Slice[u64],
+    inout order: Slice[u32],
+    inout smin: Slice[u32],
+    inout smax: Slice[u32],
+    inout tk: Slice[u64],
+    inout tv: Slice[u32],
+    inout hist: Slice[u32],
+) -> u64 eff [Fail[SapError]] {
+    s_build(
+        in boxes,
+        inout keys,
+        inout order,
+        inout smin,
+        inout smax,
+        inout tk,
+        inout tv,
+        inout hist,
+    )
+}
+
+pub fn sap_pair_total(
+    in smin: Slice[u32],
+    in smax: Slice[u32],
+    axis: u64,
+    inout counts: Slice[u32],
+) -> u64 {
+    s_pair_total(in smin, in smax, axis, inout counts)
+}
+
+pub fn sap_write_pairs(
+    in order: Slice[u32],
+    in smin: Slice[u32],
+    in smax: Slice[u32],
+    axis: u64,
+    in counts: Slice[u32],
+    inout r#out: Slice[u64],
+    inout tk: Slice[u64],
+    inout novals: Slice[u32],
+    inout tv: Slice[u32],
+    inout hist: Slice[u32],
+) {
+    s_write_pairs(
+        in order,
+        in smin,
+        in smax,
+        axis,
+        in counts,
+        inout r#out,
+        inout tk,
+        inout novals,
+        inout tv,
+        inout hist,
+    );
+}
+
+pub fn sap_sortable(bits: u32) -> u32 {
+    s_sortable(bits)
+}
+
+// ---------------------------------------------------------------------------
+// gjk.rs. A shape is a kind (0 sphere, 1 capsule, 2 polytope) and its
+// numbers (see module gjk); `out` gets distance, normal, point a, point b.
+
+pub copy enum GjkError {
+    InvalidShape,
+    NoConvergence,
+    Degenerate,
+}
+
+pub fn gjk_separation(
+    ka: u32,
+    in da: Slice[f64],
+    kb: u32,
+    in db: Slice[f64],
+    inout r#out: Slice[f64],
+) eff [Fail[GjkError]] {
+    let status = g_separation(ka, in da, kb, in db, inout r#out);
+    if status == 1 {
+        Fail::raise(GjkError::InvalidShape);
+    }
+    if status == 2 {
+        Fail::raise(GjkError::NoConvergence);
+    }
+    if status == 3 {
+        Fail::raise(GjkError::Degenerate);
+    }
+}
+
+pub fn ccd_pair_toi(
+    in poses: Slice[f32],
+    ka: u32,
+    na: u64,
+    ra: f64,
+    kb: u32,
+    nb: u64,
+    rb: f64,
+    in local_pts: Slice[f64],
+    dt: f32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    margin: f64,
+    target: f64,
+    mu: f64,
+    max_iter: u64,
+    inout va: Slice[f64],
+    inout vb: Slice[f64],
+    inout gjk_out: Slice[f64],
+    inout out_poses: Slice[f32],
+    inout out_s: Slice[f64],
+) -> u64 {
+    c_pair_toi(
+        in poses,
+        ka,
+        na,
+        ra,
+        kb,
+        nb,
+        rb,
+        in local_pts,
+        dt,
+        gx,
+        gy,
+        gz,
+        margin,
+        target,
+        mu,
+        max_iter,
+        inout va,
+        inout vb,
+        inout gjk_out,
+        inout out_poses,
+        inout out_s,
+    )
+}
+
+pub fn rigid_pair_manifold(
+    ka: u32,
+    na: u64,
+    ra: f64,
+    in da: Slice[f64],
+    kb: u32,
+    nb: u64,
+    rb: f64,
+    in db: Slice[f64],
+    margin: f64,
+    tol: f64,
+    merge: f64,
+    inout gjk_out: Slice[f64],
+    inout probe: Slice[f64],
+    inout cands: Slice[f64],
+    inout kept: Slice[f64],
+    inout out_cands: Slice[f64],
+    inout out_normal: Slice[f64],
+) -> u64 {
+    m_pair_manifold(
+        ka,
+        na,
+        ra,
+        in da,
+        kb,
+        nb,
+        rb,
+        in db,
+        margin,
+        tol,
+        merge,
+        inout gjk_out,
+        inout probe,
+        inout cands,
+        inout kept,
+        inout out_cands,
+        inout out_normal,
+    )
+}
+
+pub fn rigid_wake_island_pass(
+    in is_dyn: Slice[u8],
+    in edge_a: Slice[u32],
+    in edge_b: Slice[u32],
+    inout island: Slice[u32],
+    inout island_awake: Slice[u8],
+    inout asleep: Slice[u8],
+    inout sleep_ticks: Slice[u32],
+) -> bool {
+    s_wake_island_pass(
+        in is_dyn,
+        in edge_a,
+        in edge_b,
+        inout island,
+        inout island_awake,
+        inout asleep,
+        inout sleep_ticks,
+    )
+}
+
+pub fn rigid_update_sleep_pass(
+    in is_dyn: Slice[u8],
+    in quiet: Slice[u8],
+    in edge_a: Slice[u32],
+    in edge_b: Slice[u32],
+    ticks: u32,
+    inout island: Slice[u32],
+    inout island_awake: Slice[u8],
+    inout asleep: Slice[u8],
+    inout sleep_ticks: Slice[u32],
+) {
+    s_update_sleep_pass(
+        in is_dyn,
+        in quiet,
+        in edge_a,
+        in edge_b,
+        ticks,
+        inout island,
+        inout island_awake,
+        inout asleep,
+        inout sleep_ticks,
+    )
+}
+
+pub fn diff_tape_backward(
+    in p0: Slice[u32],
+    in p1: Slice[u32],
+    in d0: Slice[f64],
+    in d1: Slice[f64],
+    inout adj: Slice[f64],
+) {
+    d_tape_backward(in p0, in p1, in d0, in d1, inout adj)
+}
+
+pub fn diff_detect_contacts(
+    in pos: Slice[f64],
+    in vel: Slice[f64],
+    in inv_mass: Slice[f64],
+    in radii: Slice[f64],
+    dt: f64,
+    g1: f64,
+    margin: f64,
+    has_ground: bool,
+    ground_y: f64,
+    inout sweep: Slice[f64],
+    inout out_a: Slice[u32],
+    inout out_b: Slice[u32],
+) -> u64 {
+    d_detect_contacts(
+        in pos,
+        in vel,
+        in inv_mass,
+        in radii,
+        dt,
+        g1,
+        margin,
+        has_ground,
+        ground_y,
+        inout sweep,
+        inout out_a,
+        inout out_b,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// rigid.rs `RigidWorld::solve`: the substep solver (solve.ves has the lane
+// layouts of the packed bodies, manifolds, joints and scratch).
+
+pub fn rigid_solve(
+    dt: f32,
+    substeps: u32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    sleeping: bool,
+    gyroscopic: bool,
+    inout bodies: Slice[f32],
+    in asleep: Slice[u8],
+    inout mf: Slice[f32],
+    in mu: Slice[u32],
+    inout jf: Slice[f32],
+    in ju: Slice[u32],
+    in layer_off: Slice[u32],
+    in layer_idx: Slice[u32],
+    inout scratch: Slice[f32],
+) {
+    r_solve(
+        dt,
+        substeps,
+        gx,
+        gy,
+        gz,
+        sleeping,
+        gyroscopic,
+        inout bodies,
+        in asleep,
+        inout mf,
+        in mu,
+        inout jf,
+        in ju,
+        in layer_off,
+        in layer_idx,
+        inout scratch,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// world.rs `World::advance`: the particle world's substeps (world.ves has
+// the lane layouts).
+
+pub fn world_substeps(
+    substeps: u32,
+    inout bodies: Slice[u64],
+    in jf: Slice[u64],
+    in ju: Slice[u64],
+    in contacts: Slice[u64],
+    in layer_off: Slice[u32],
+    in layer_idx: Slice[u32],
+    in params: Slice[u32],
+    inout state: Slice[u64],
+    inout prev: Slice[u64],
+) {
+    w_substeps(
+        substeps,
+        inout bodies,
+        in jf,
+        in ju,
+        in contacts,
+        in layer_off,
+        in layer_idx,
+        in params,
+        inout state,
+        inout prev,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// world.rs `World::detect_contacts`: the Morton-cell contact search (cells.ves
+// has the lane layouts). A failure maps onto the Rust `StepError` variant of
+// the same name.
+
+pub copy enum ContactSearchError {
+    ContactOverflow {
+        capacity: usize,
+    },
+    SweepTooLarge {
+        body: usize,
+    },
+}
+
+pub fn world_detect_cells(
+    in bodies: Slice[u64],
+    in params: Slice[u32],
+    inout sweep: Slice[u32],
+    inout cells: Slice[u64],
+    inout contacts: Slice[u64],
+) -> u64 eff [Fail[ContactSearchError]] {
+    w_detect_cells(in bodies, in params, inout sweep, inout cells, inout contacts)
+}
+
+// ---------------------------------------------------------------------------
+// soft.rs `SoftWorld::step`: the soft-body world's substeps (soft.ves has
+// the lane layouts).
+
+pub fn soft_substeps(
+    substeps: u32,
+    inout particles: Slice[u64],
+    inout prev: Slice[u64],
+    in constraints: Slice[u64],
+    in layer_off: Slice[u32],
+    in layer_idx: Slice[u32],
+    in params: Slice[u32],
+) {
+    s_substeps(
+        substeps,
+        inout particles,
+        inout prev,
+        in constraints,
+        in layer_off,
+        in layer_idx,
+        in params,
+    )
+}
+
+pub fn couple_substep(
+    inout pos: Slice[f32],
+    inout prev: Slice[f32],
+    in p_inv_mass: Slice[f32],
+    nb: u64,
+    inout bodies: Slice[f32],
+    in shape_meta: Slice[u64],
+    in shape_rad: Slice[f64],
+    in local_pts: Slice[f64],
+    radius: f32,
+    mu: f32,
+    h: f32,
+    dt: f32,
+    inout acc: Slice[f32],
+    inout probe_buf: Slice[f64],
+    inout body_verts: Slice[f64],
+    inout gjk_out: Slice[f64],
+    inout out_meta: Slice[u64],
+) {
+    cp_substep(
+        inout pos,
+        inout prev,
+        in p_inv_mass,
+        nb,
+        inout bodies,
+        in shape_meta,
+        in shape_rad,
+        in local_pts,
+        radius,
+        mu,
+        h,
+        dt,
+        inout acc,
+        inout probe_buf,
+        inout body_verts,
+        inout gjk_out,
+        inout out_meta,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// articulation.rs `Articulation::step`: the articulated-body substeps
+// (articulation.ves has the lane layouts).
+
+pub fn articulation_step(
+    substeps: u32,
+    dt: f64,
+    in lu: Slice[u64],
+    in lf: Slice[f64],
+    inout q: Slice[f64],
+    inout qd: Slice[f64],
+    in tau: Slice[f64],
+    inout qdd: Slice[f64],
+    inout friction_tau: Slice[f64],
+    inout drive_clamp: Slice[f64],
+    inout sc: Slice[f64],
+    in gravity: Slice[f64],
+) -> u64 {
+    a_step(
+        substeps,
+        dt,
+        in lu,
+        in lf,
+        inout q,
+        inout qd,
+        in tau,
+        inout qdd,
+        inout friction_tau,
+        inout drive_clamp,
+        inout sc,
+        in gravity,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// snapshot.rs `KineticSnapshotWireHdr`: 48-byte little-endian header codec.
+
+const SNAPSHOT_HDR_LEN: u64 = 48;
+const SNAPSHOT_HASH_LEN: u64 = 32;
+const SNAPSHOT_HASH_OFF: u64 = 16;
+
+fn snap_g8(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn snap_write_le_u64(inout dst: Slice[u8], off: u64, val: u64, count: u64) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let shift = wrapping_u32(i *% 8);
+        let b = wrapping_u8(wrapping_shr_u64(val, shift));
+        dst.try_set(off +% i, b);
+        i = i +% 1;
+    }
+}
+
+fn snap_read_le_u64(in bytes: Slice[u8], off: u64, count: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let b = widen_u64(snap_g8(in bytes, off +% i));
+        let shift = wrapping_u32(i *% 8);
+        acc = acc | wrapping_shl_u64(b, shift);
+        i = i +% 1;
+    }
+    acc
+}
+
+pub fn snapshot_header_encode(
+    tick: u64,
+    active_bodies: u32,
+    manifolds: u32,
+    in hash: Slice[u8],
+    inout dst: Slice[u8],
+) -> bool {
+    if hash.len() != SNAPSHOT_HASH_LEN || dst.len() != SNAPSHOT_HDR_LEN {
+        return false;
+    }
+    snap_write_le_u64(inout dst, 0, tick, 8);
+    snap_write_le_u64(inout dst, 8, widen_u64(active_bodies), 4);
+    snap_write_le_u64(inout dst, 12, widen_u64(manifolds), 4);
+    let mut i: u64 = 0;
+    loop {
+        if i >= SNAPSHOT_HASH_LEN {
+            break;
+        }
+        let b = snap_g8(in hash, i);
+        dst.try_set(SNAPSHOT_HASH_OFF +% i, b);
+        i = i +% 1;
+    }
+    true
+}
+
+pub fn snapshot_header_decode(
+    in bytes: Slice[u8],
+    inout meta: Slice[u64],
+    inout hash: Slice[u8],
+) -> bool {
+    if bytes.len() != SNAPSHOT_HDR_LEN || meta.len() < 3 || hash.len() != SNAPSHOT_HASH_LEN {
+        return false;
+    }
+    meta.try_set(0, snap_read_le_u64(in bytes, 0, 8));
+    meta.try_set(1, snap_read_le_u64(in bytes, 8, 4));
+    meta.try_set(2, snap_read_le_u64(in bytes, 12, 4));
+    let mut i: u64 = 0;
+    loop {
+        if i >= SNAPSHOT_HASH_LEN {
+            break;
+        }
+        let b = snap_g8(in bytes, SNAPSHOT_HASH_OFF +% i);
+        hash.try_set(i, b);
+        i = i +% 1;
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// snapshot.rs `hash_world`: 40-byte little-endian body record packing (10 u32 words).
+
+const SNAPSHOT_BODY_WORDS: u64 = 10;
+const SNAPSHOT_BODY_RECORD_LEN: u64 = 40;
+
+pub fn snapshot_body_record_encode(in words: Slice[u32], inout dst: Slice[u8]) -> bool {
+    if words.len() != SNAPSHOT_BODY_WORDS || dst.len() != SNAPSHOT_BODY_RECORD_LEN {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= SNAPSHOT_BODY_WORDS {
+            break;
+        }
+        let w = words.try_get(i).unwrap_or(0);
+        snap_write_le_u64(inout dst, i *% 4, widen_u64(w), 4);
+        i = i +% 1;
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// rollback.rs `SnapshotRing`: capacity, world validation, and ring slot selection.
+
+const ROLLBACK_MAX_CAPACITY: u64 = 65536;
+const ROLLBACK_OK: u8 = 0;
+const ROLLBACK_FOREIGN_WORLD: u8 = 1;
+const ROLLBACK_WORLD_SHAPE: u8 = 2;
+const ROLLBACK_RING_FULL: u64 = 0xffffffffffffffff;
+
+pub fn rollback_capacity_ok(capacity: u64) -> bool {
+    capacity != 0 && capacity <= ROLLBACK_MAX_CAPACITY
+}
+
+pub fn rollback_check_world(
+    world_id: u64,
+    ring_world_id: u64,
+    body_count: u64,
+    ring_body_count: u64,
+) -> u8 {
+    if world_id != ring_world_id {
+        return ROLLBACK_FOREIGN_WORLD;
+    }
+    if body_count != ring_body_count {
+        return ROLLBACK_WORLD_SHAPE;
+    }
+    ROLLBACK_OK
+}
+
+pub fn rollback_find_free_slot(in occupied: Slice[u8], next: u64) -> u64 {
+    let n = occupied.len();
+    if n == 0 {
+        return ROLLBACK_RING_FULL;
+    }
+    let start = if next >= n { 0 } else { next };
+    let mut s: u64 = start;
+    loop {
+        if s >= n {
+            break;
+        }
+        if snap_g8(in occupied, s) == 0 {
+            return s;
+        }
+        s = s +% 1;
+    }
+    s = 0;
+    loop {
+        if s >= start {
+            break;
+        }
+        if snap_g8(in occupied, s) == 0 {
+            return s;
+        }
+        s = s +% 1;
+    }
+    ROLLBACK_RING_FULL
+}
+
+pub fn rollback_next_slot(slot: u64, capacity: u64) -> u64 {
+    if capacity == 0 {
+        return 0;
+    }
+    let next = slot +% 1;
+    if next >= capacity {
+        return 0;
+    }
+    next
+}
+
+pub fn rollback_check_ticket(ticket_ring_id: u64, ring_id: u64) -> bool {
+    ticket_ring_id == ring_id
+}
+
+pub fn rollback_count_occupied(in occupied: Slice[u8]) -> u64 {
+    let n = occupied.len();
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        if snap_g8(in occupied, i) != 0 {
+            count = count +% 1;
+        }
+        i = i +% 1;
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// tile.rs `TiledBodies`: tile count for `len` bodies (16 bodies per tile).
+
+pub fn tile_count_for_bodies(len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    (((len -% 1) >> 4) +% 1)
+}
+
+pub fn tile_in_bounds(index: u64, len: u64) -> bool {
+    index < len
+}
+
+// ---------------------------------------------------------------------------
+// detfloat.rs `canonical_nan_bits`: checks that every 32-bit or 64-bit LE lane
+// in `bits` is the canonical quiet NaN (`0x7fc00000` or `0x7ff8000000000000`).
+
+const CANONICAL_NAN_F32: u64 = 0x7fc00000;
+const CANONICAL_NAN_F64: u64 = 0x7ff8000000000000;
+
+pub fn detfloat_canonical_nan_bits(lane_bits: u32, in bits: Slice[u8]) -> bool {
+    let n = bits.len();
+    if lane_bits == 32 {
+        if (n & 3) != 0 {
+            return false;
+        }
+        let mut off: u64 = 0;
+        loop {
+            if off >= n {
+                break;
+            }
+            if snap_read_le_u64(in bits, off, 4) != CANONICAL_NAN_F32 {
+                return false;
+            }
+            off = off +% 4;
+        }
+        return true;
+    }
+    if lane_bits == 64 {
+        if (n & 7) != 0 {
+            return false;
+        }
+        let mut off: u64 = 0;
+        loop {
+            if off >= n {
+                break;
+            }
+            if snap_read_le_u64(in bits, off, 8) != CANONICAL_NAN_F64 {
+                return false;
+            }
+            off = off +% 8;
+        }
+        return true;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// world.rs: `set_solver_threads` range check and `scratch_bytes` overflow-checked sizing.
+
+const WORLD_MAX_SOLVER_THREADS: u64 = 64;
+const WORLD_SCRATCH_OVERFLOW: u64 = 0xffffffffffffffff;
+
+pub fn world_solver_threads_ok(threads: u64) -> bool {
+    threads != 0 && threads <= WORLD_MAX_SOLVER_THREADS
+}
+
+// `bodies * 8 + contacts * 8 + contacts * 16`, or `u64::MAX` when any step overflows.
+pub fn world_scratch_bytes(bodies: u64, contacts: u64) -> u64 {
+    if (bodies >> 61) != 0 || (contacts >> 61) != 0 {
+        return WORLD_SCRATCH_OVERFLOW;
+    }
+    let cells = bodies << 3;
+    let pairs = contacts << 3;
+    let state = contacts << 4;
+    let first = state +% pairs;
+    if first < state {
+        return WORLD_SCRATCH_OVERFLOW;
+    }
+    let total = first +% cells;
+    if total < first {
+        return WORLD_SCRATCH_OVERFLOW;
+    }
+    total
+}
+
+fn abs_f32_bits(bits: u32) -> f32 {
+    from_bits_f32(bits & 0x7fffffff)
+}
+
+pub fn world_sweep_of(
+    inv_mass: u32,
+    vx: u32,
+    vy: u32,
+    vz: u32,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    dt: u32,
+) -> u32 {
+    if is_zero32(from_bits_f32(inv_mass)) {
+        return 0;
+    }
+    let dt_f = from_bits_f32(dt);
+    let speed = (abs_f32_bits(vx) + abs_f32_bits(vy)) + abs_f32_bits(vz);
+    let accel = (abs_f32_bits(gx) + abs_f32_bits(gy)) + abs_f32_bits(gz);
+    to_bits_f32((speed * dt_f) + ((accel * dt_f) * dt_f))
+}
+
+pub fn world_pair_can_collide(wi: u32, wj: u32, mask_i: u32, mask_j: u32) -> bool {
+    !(is_zero32(from_bits_f32(wi)) && is_zero32(from_bits_f32(wj))) && ((mask_i & mask_j) != 0)
+}
+
+pub fn world_ground_in_reach(
+    wi: u32,
+    py: u32,
+    radius: u32,
+    ground_y: u32,
+    margin: u32,
+    sweep: u32,
+) -> bool {
+    let zero = from_bits_f32(0);
+    from_bits_f32(wi) > zero
+        && ((from_bits_f32(py) - from_bits_f32(radius)) - from_bits_f32(ground_y))
+            < (from_bits_f32(margin) + from_bits_f32(sweep))
+}
+
+const U64_MAX_VAL: u64 = 0xffffffffffffffff;
+const F32_EXP_MASK_BITS: u32 = 0x7f800000;
+
+fn world_f32_finite(bits: u32) -> bool {
+    (bits & F32_EXP_MASK_BITS) != F32_EXP_MASK_BITS
+}
+
+pub fn world_max_candidate_pairs(max_contacts: u64, body_count: u64) -> u64 {
+    let mul4 = if (max_contacts >> 62) != 0 {
+        U64_MAX_VAL
+    } else {
+        max_contacts << 2
+    };
+    let sum = mul4 +% body_count;
+    if sum < mul4 {
+        return U64_MAX_VAL;
+    }
+    sum
+}
+
+// 0 = ok, 1 = bad static_friction, 2 = bad dynamic_friction, 3 = bad restitution.
+pub fn world_contact_material_check(static_f: u32, dynamic_f: u32, restitution: u32) -> u8 {
+    let zero = from_bits_f32(0);
+    let one = from_bits_f32(0x3f800000);
+    let sf = from_bits_f32(static_f);
+    if !(world_f32_finite(static_f) && sf >= zero) {
+        return 1;
+    }
+    let df = from_bits_f32(dynamic_f);
+    if !(world_f32_finite(dynamic_f) && df >= zero) {
+        return 2;
+    }
+    let r = from_bits_f32(restitution);
+    if !(world_f32_finite(restitution) && r >= zero && r <= one) {
+        return 3;
+    }
+    0
+}
+
+pub fn world_pair_dist_in_reach(
+    pix: u32,
+    piy: u32,
+    piz: u32,
+    pjx: u32,
+    pjy: u32,
+    pjz: u32,
+    ri: u32,
+    rj: u32,
+    margin: u32,
+    si: u32,
+    sj: u32,
+) -> bool {
+    let dx = from_bits_f32(pix) - from_bits_f32(pjx);
+    let dy = from_bits_f32(piy) - from_bits_f32(pjy);
+    let dz = from_bits_f32(piz) - from_bits_f32(pjz);
+    let d2 = ((dx * dx) + (dy * dy)) + (dz * dz);
+    let reach = ((from_bits_f32(ri) + from_bits_f32(rj)) + from_bits_f32(margin))
+        + (from_bits_f32(si) + from_bits_f32(sj));
+    d2 < (reach * reach)
+}
+
+// 0 = ok, 1 = bad body/dv, 2 = static body, 3 = velocity overflow.
+pub fn world_apply_velocity_change(
+    body: u64,
+    body_count: u64,
+    inv_mass: u32,
+    vx: u32,
+    vy: u32,
+    vz: u32,
+    dvx: u32,
+    dvy: u32,
+    dvz: u32,
+    inout out_vel: Slice[u32],
+) -> u8 {
+    if body >= body_count
+        || !world_f32_finite(dvx)
+        || !world_f32_finite(dvy)
+        || !world_f32_finite(dvz)
+    {
+        return 1;
+    }
+    if is_zero32(from_bits_f32(inv_mass)) {
+        return 2;
+    }
+    if out_vel.len() < 3 {
+        return 1;
+    }
+    let nx = to_bits_f32(from_bits_f32(vx) + from_bits_f32(dvx));
+    let ny = to_bits_f32(from_bits_f32(vy) + from_bits_f32(dvy));
+    let nz = to_bits_f32(from_bits_f32(vz) + from_bits_f32(dvz));
+    if !world_f32_finite(nx) || !world_f32_finite(ny) || !world_f32_finite(nz) {
+        return 3;
+    }
+    out_vel.try_set(0, nx);
+    out_vel.try_set(1, ny);
+    out_vel.try_set(2, nz);
+    0
+}
+
+// ---------------------------------------------------------------------------
+// simd.rs `ground_portable`: 16-lane XPBD ground contact batch kernel.
+
+const SIMD_EPS_BITS: u32 = 814313567;
+const SIMD_LANES: u64 = 16;
+
+fn simd_g32(in s: Slice[u32], i: u64) -> u32 {
+    s.try_get(i).unwrap_or(0)
+}
+
+pub fn simd_ground_portable(
+    in py: Slice[u32],
+    in radius: Slice[u32],
+    in wa: Slice[u32],
+    in alpha: Slice[u32],
+    ground: u32,
+    inv_h2: u32,
+    inout out_y: Slice[u32],
+    inout out_corr: Slice[u32],
+) -> u16 {
+    let zero = from_bits_f32(0);
+    let eps = from_bits_f32(SIMD_EPS_BITS);
+    let ground_f = from_bits_f32(ground);
+    let inv_h2_f = from_bits_f32(inv_h2);
+    let mut active_mask: u16 = 0;
+    let mut bit: u16 = 1;
+    let mut l: u64 = 0;
+    loop {
+        if l >= SIMD_LANES {
+            break;
+        }
+        let py_f = from_bits_f32(simd_g32(in py, l));
+        let rad_f = from_bits_f32(simd_g32(in radius, l));
+        let wa_f = from_bits_f32(simd_g32(in wa, l));
+        let alpha_f = from_bits_f32(simd_g32(in alpha, l));
+        let c = (py_f - rad_f) - ground_f;
+        let active = !(c >= zero || is_zero32(wa_f));
+        let alpha_tilde = alpha_f * inv_h2_f;
+        let sum = wa_f + alpha_tilde;
+        let denom = if sum > eps { sum } else { eps };
+        let d_lambda = (-c) / denom;
+        let corr = wa_f * d_lambda;
+        out_y.try_set(l, to_bits_f32(py_f + corr));
+        out_corr.try_set(l, to_bits_f32(corr));
+        if active {
+            active_mask = active_mask | bit;
+        }
+        bit = wrapping_u16(widen_u64(bit) << 1);
+        l = l +% 1;
+    }
+    active_mask
+}
+
+fn simd_sqrt32(x: f32) -> f32 {
+    nearest_f32(sqrt(widen_f64(x)))
+}
+
+pub fn simd_pair_portable(
+    in pa: Slice[u32],
+    in pb: Slice[u32],
+    in wa: Slice[u32],
+    in wb: Slice[u32],
+    in target: Slice[u32],
+    in alpha: Slice[u32],
+    inequality: u16,
+    inv_h2: u32,
+    inout out_na: Slice[u32],
+    inout out_nb: Slice[u32],
+    inout out_normal: Slice[u32],
+    inout out_sa: Slice[u32],
+    inout out_sb: Slice[u32],
+    inout out_w: Slice[u32],
+) -> u16 {
+    let zero = from_bits_f32(0);
+    let one = from_bits_f32(0x3f800000);
+    let eps = from_bits_f32(SIMD_EPS_BITS);
+    let inv_h2_f = from_bits_f32(inv_h2);
+    let mut active_mask: u16 = 0;
+    let mut bit: u16 = 1;
+    let mut l: u64 = 0;
+    loop {
+        if l >= SIMD_LANES {
+            break;
+        }
+        let i0 = l;
+        let i1 = 16 +% l;
+        let i2 = 32 +% l;
+        let pa0 = from_bits_f32(simd_g32(in pa, i0));
+        let pa1 = from_bits_f32(simd_g32(in pa, i1));
+        let pa2 = from_bits_f32(simd_g32(in pa, i2));
+        let pb0 = from_bits_f32(simd_g32(in pb, i0));
+        let pb1 = from_bits_f32(simd_g32(in pb, i1));
+        let pb2 = from_bits_f32(simd_g32(in pb, i2));
+        let mut d0 = pa0 - pb0;
+        let mut d1 = pa1 - pb1;
+        let mut d2 = pa2 - pb2;
+        let mut len = simd_sqrt32(((d0 * d0) + (d1 * d1)) + (d2 * d2));
+        if len <= eps {
+            len = zero;
+            d0 = zero;
+            d1 = one;
+            d2 = zero;
+        }
+        let c = len - from_bits_f32(simd_g32(in target, l));
+        let wa_f = from_bits_f32(simd_g32(in wa, l));
+        let wb_f = from_bits_f32(simd_g32(in wb, l));
+        let w = wa_f + wb_f;
+        let ineq = (inequality & bit) != 0;
+        let active = !(ineq && c >= zero) && !is_zero32(w);
+        let alpha_tilde = from_bits_f32(simd_g32(in alpha, l)) * inv_h2_f;
+        let sum = w + alpha_tilde;
+        let denom = if sum > eps { sum } else { eps };
+        let d_lambda = (-c) / denom;
+        let inv_len = if is_zero32(len) { one } else { one / len };
+        let sa = wa_f * d_lambda;
+        let sb = wb_f * d_lambda;
+        let n0 = d0 * inv_len;
+        let n1 = d1 * inv_len;
+        let n2 = d2 * inv_len;
+        out_normal.try_set(i0, to_bits_f32(n0));
+        out_normal.try_set(i1, to_bits_f32(n1));
+        out_normal.try_set(i2, to_bits_f32(n2));
+        out_na.try_set(i0, to_bits_f32(pa0 + (sa * n0)));
+        out_na.try_set(i1, to_bits_f32(pa1 + (sa * n1)));
+        out_na.try_set(i2, to_bits_f32(pa2 + (sa * n2)));
+        out_nb.try_set(i0, to_bits_f32(pb0 - (sb * n0)));
+        out_nb.try_set(i1, to_bits_f32(pb1 - (sb * n1)));
+        out_nb.try_set(i2, to_bits_f32(pb2 - (sb * n2)));
+        out_sa.try_set(l, to_bits_f32(sa));
+        out_sb.try_set(l, to_bits_f32(sb));
+        out_w.try_set(l, to_bits_f32(w));
+        if active {
+            active_mask = active_mask | bit;
+        }
+        bit = wrapping_u16(widen_u64(bit) << 1);
+        l = l +% 1;
+    }
+    active_mask
+}
+
+// The widest vector `simd_pair_lanes` and `simd_ground_lanes` use for each
+// request (`lanes`: 16 AVX-512, 8 AVX2, 4 NEON and SSE; anything less runs
+// the scalar reference). `Isa::supported` is decided by the target this
+// object is built for, not by the running CPU, so an object built for the
+// x86_64 baseline runs a wider request on 4-lane vectors, and a request the
+// target cannot run falls back to the next narrower path. Every path gives
+// the scalar reference's bits.
+const SIMD_LANES_AVX512: u64 = 16;
+const SIMD_LANES_AVX2: u64 = 8;
+const SIMD_LANES_BASELINE: u64 = 4;
+
+// `simd::solve_pair` (src/simd.rs): one pair batch, `lanes` as above.
+pub fn simd_pair_lanes(
+    lanes: u64,
+    in pa: Slice[u32],
+    in pb: Slice[u32],
+    in wa: Slice[u32],
+    in wb: Slice[u32],
+    in target: Slice[u32],
+    in alpha: Slice[u32],
+    inequality: u16,
+    inv_h2: u32,
+    inout out_na: Slice[u32],
+    inout out_nb: Slice[u32],
+    inout out_normal: Slice[u32],
+    inout out_sa: Slice[u32],
+    inout out_sb: Slice[u32],
+    inout out_w: Slice[u32],
+) -> u16 eff [Fail[RuntimeError]] {
+    if lanes >= SIMD_LANES_AVX512 {
+        if Isa::supported[Avx512]() {
+            return wrapping_u16(sd_pair16(
+                in pa,
+                in pb,
+                in wa,
+                in wb,
+                in target,
+                in alpha,
+                inequality,
+                inv_h2,
+                inout out_na,
+                inout out_nb,
+                inout out_normal,
+                inout out_sa,
+                inout out_sb,
+                inout out_w,
+            ));
+        }
+    }
+    if lanes >= SIMD_LANES_AVX2 {
+        if Isa::supported[Avx2]() {
+            return wrapping_u16(sd_pair8(
+                in pa,
+                in pb,
+                in wa,
+                in wb,
+                in target,
+                in alpha,
+                inequality,
+                inv_h2,
+                inout out_na,
+                inout out_nb,
+                inout out_normal,
+                inout out_sa,
+                inout out_sb,
+                inout out_w,
+            ));
+        }
+    }
+    if lanes >= SIMD_LANES_BASELINE {
+        if Isa::supported[Baseline128]() {
+            return wrapping_u16(sd_pair4(
+                in pa,
+                in pb,
+                in wa,
+                in wb,
+                in target,
+                in alpha,
+                inequality,
+                inv_h2,
+                inout out_na,
+                inout out_nb,
+                inout out_normal,
+                inout out_sa,
+                inout out_sb,
+                inout out_w,
+            ));
+        }
+    }
+    simd_pair_portable(
+        in pa,
+        in pb,
+        in wa,
+        in wb,
+        in target,
+        in alpha,
+        inequality,
+        inv_h2,
+        inout out_na,
+        inout out_nb,
+        inout out_normal,
+        inout out_sa,
+        inout out_sb,
+        inout out_w,
+    )
+}
+
+// `simd::solve_ground` (src/simd.rs): one ground batch, `lanes` as above.
+pub fn simd_ground_lanes(
+    lanes: u64,
+    in py: Slice[u32],
+    in radius: Slice[u32],
+    in wa: Slice[u32],
+    in alpha: Slice[u32],
+    ground: u32,
+    inv_h2: u32,
+    inout out_y: Slice[u32],
+    inout out_corr: Slice[u32],
+) -> u16 eff [Fail[RuntimeError]] {
+    if lanes >= SIMD_LANES_AVX512 {
+        if Isa::supported[Avx512]() {
+            return wrapping_u16(sd_ground16(
+                in py,
+                in radius,
+                in wa,
+                in alpha,
+                ground,
+                inv_h2,
+                inout out_y,
+                inout out_corr,
+            ));
+        }
+    }
+    if lanes >= SIMD_LANES_AVX2 {
+        if Isa::supported[Avx2]() {
+            return wrapping_u16(sd_ground8(
+                in py,
+                in radius,
+                in wa,
+                in alpha,
+                ground,
+                inv_h2,
+                inout out_y,
+                inout out_corr,
+            ));
+        }
+    }
+    if lanes >= SIMD_LANES_BASELINE {
+        if Isa::supported[Baseline128]() {
+            return wrapping_u16(sd_ground4(
+                in py,
+                in radius,
+                in wa,
+                in alpha,
+                ground,
+                inv_h2,
+                inout out_y,
+                inout out_corr,
+            ));
+        }
+    }
+    simd_ground_portable(
+        in py,
+        in radius,
+        in wa,
+        in alpha,
+        ground,
+        inv_h2,
+        inout out_y,
+        inout out_corr,
+    )
+}
+
+const WORLD_MAX_BODIES: u64 = 2147483647;
+const WORLD_MAX_SUBSTEPS: u32 = 64;
+
+// Validate WorldConfig + collider radii (World::new):
+// 0 = ok,
+// 1 = dt, 2 = substeps, 3 = non-finite vector, 4 = cell_size,
+// 5 = contact_margin, 6 = too many bodies, 7 = collider radius, 8 = cell_size < diameter + margin.
+pub fn world_config_check(
+    dt: u32,
+    substeps: u32,
+    in gravity: Slice[u32],
+    in grid_origin: Slice[u32],
+    has_ground_y: bool,
+    ground_y: u32,
+    cell_size: u32,
+    contact_margin: u32,
+    body_count: u64,
+    in radii: Slice[u32],
+) -> u8 {
+    let zero = from_bits_f32(0);
+    if !(world_f32_finite(dt) && from_bits_f32(dt) > zero) {
+        return 1;
+    }
+    if substeps == 0 || substeps > WORLD_MAX_SUBSTEPS {
+        return 2;
+    }
+    if gravity.len() < 3 || grid_origin.len() < 3 {
+        return 3;
+    }
+    if !world_f32_finite(simd_g32(in gravity, 0))
+        || !world_f32_finite(simd_g32(in gravity, 1))
+        || !world_f32_finite(simd_g32(in gravity, 2))
+        || !world_f32_finite(simd_g32(in grid_origin, 0))
+        || !world_f32_finite(simd_g32(in grid_origin, 1))
+        || !world_f32_finite(simd_g32(in grid_origin, 2))
+        || (has_ground_y && !world_f32_finite(ground_y))
+    {
+        return 3;
+    }
+    if !(world_f32_finite(cell_size) && from_bits_f32(cell_size) > zero) {
+        return 4;
+    }
+    if !(world_f32_finite(contact_margin) && from_bits_f32(contact_margin) >= zero) {
+        return 5;
+    }
+    if body_count > WORLD_MAX_BODIES {
+        return 6;
+    }
+    let mut max_diameter = zero;
+    let nr = radii.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= nr {
+            break;
+        }
+        let r_bits = simd_g32(in radii, i);
+        let r = from_bits_f32(r_bits);
+        if !(world_f32_finite(r_bits) && r > zero) {
+            return 7;
+        }
+        let diam = r + r;
+        if diam > max_diameter {
+            max_diameter = diam;
+        }
+        i = i +% 1;
+    }
+    if (max_diameter + from_bits_f32(contact_margin)) > from_bits_f32(cell_size) {
+        return 8;
+    }
+    0
+}
+
+// Validate one Body in World::new:
+// 0 = ok, 1 = position or velocity, 2 = inv_mass, 3 = compliance_alpha, 4 = unknown collider.
+pub fn world_body_check(
+    in pv: Slice[u32],
+    inv_mass: u32,
+    compliance_alpha: u32,
+    collider_id: u32,
+    collider_count: u64,
+) -> u8 {
+    if pv.len() < 6 {
+        return 1;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= 6 {
+            break;
+        }
+        if !world_f32_finite(simd_g32(in pv, i)) {
+            return 1;
+        }
+        i = i +% 1;
+    }
+    let zero = from_bits_f32(0);
+    if !(world_f32_finite(inv_mass) && from_bits_f32(inv_mass) >= zero) {
+        return 2;
+    }
+    if !(world_f32_finite(compliance_alpha) && from_bits_f32(compliance_alpha) >= zero) {
+        return 3;
+    }
+    if widen_u64(collider_id) >= collider_count {
+        return 4;
+    }
+    0
+}
+
+// Validate one DistanceConstraint in World::new:
+// 0 = ok, 1 = unknown body, 2 = links a body to itself, 3 = bad rest_length/compliance.
+pub fn world_joint_check(
+    a: u32,
+    b: u32,
+    rest_length: u32,
+    compliance: u32,
+    body_count: u64,
+) -> u8 {
+    if widen_u64(a) >= body_count || widen_u64(b) >= body_count {
+        return 1;
+    }
+    if a == b {
+        return 2;
+    }
+    let zero = from_bits_f32(0);
+    if !(world_f32_finite(rest_length)
+        && from_bits_f32(rest_length) >= zero
+        && world_f32_finite(compliance)
+        && from_bits_f32(compliance) >= zero)
+    {
+        return 3;
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// rigid_diff.rs: the contact-gradient model over flat scene columns (see
+// module rigid_diff); `st` gets the status words.
+
+pub fn rigid_diff_simulate(
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    inout r#out: Slice[f64],
+    inout st: Slice[u64],
+) -> u64 {
+    rd_simulate(in sf, in su, inout r#out, inout st)
+}
+
+pub fn rigid_diff_gradients(
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    in seeds: Slice[f64],
+    inout r#out: Slice[f64],
+    inout st: Slice[u64],
+) -> u64 {
+    rd_gradients(in sf, in su, in seeds, inout r#out, inout st)
+}
+
+// The reverse-mode differentiable particle XPBD of `src/diff.rs`.
+pub fn diff_particle_run(
+    in sf: Slice[f64],
+    in su: Slice[u64],
+    in seeds: Slice[f64],
+    inout r#out: Slice[f64],
+    inout st: Slice[u64],
+) -> u64 {
+    pd_run(in sf, in su, in seeds, inout r#out, inout st)
+}
+
+// ---------------------------------------------------------------------------
+// tile.rs `TiledBodies`, snapshot.rs `hash_world` and rollback.rs
+// `SnapshotRing`, as Vesper types (tile.ves, hash.ves, rollback.ves). The
+// Rust types stay until the world moves; src/k2.rs compares the two.
+
+// Typed rollback failures (src/rollback.rs `RollbackError`).
+pub copy enum RollbackError {
+    RingFull,
+    ForeignTicket,
+    WorldShape {
+        expected: usize,
+        found: usize,
+    },
+    ForeignWorld,
+    InvalidCapacity(usize),
+}
+
+pub fn tiled_bodies_from_records(in records: Slice[u32]) -> Option[TiledBodies] {
+    k_tiles_from_records(in records)
+}
+
+pub fn tiled_bodies_len(in t: TiledBodies) -> u64 {
+    t.len()
+}
+
+pub fn tiled_bodies_tile_count(in t: TiledBodies) -> u64 {
+    t.tile_count()
+}
+
+pub fn tiled_bodies_field(in t: TiledBodies, index: u64, field: u64) -> Option[u32] {
+    t.field(index, field)
+}
+
+pub fn tiled_bodies_set_field(inout t: TiledBodies, index: u64, field: u64, value: u32) -> bool {
+    t.set_field(index, field, value)
+}
+
+pub fn tiled_bodies_read_record(in t: TiledBodies, index: u64, inout dst: Slice[u32]) -> bool {
+    t.read_record(index, inout dst)
+}
+
+pub fn tiled_bodies_tile_words(in t: TiledBodies) -> ChunkSeq[u32] {
+    t.tile_words()
+}
+
+pub fn tiled_bodies_hash(in t: TiledBodies, tick: u64, inout dst: Slice[u8]) -> bool {
+    k_hash_world(tick, in t, inout dst)
+}
+
+pub fn snapshot_ring_new(
+    id: u64,
+    world_id: u64,
+    in bodies: TiledBodies,
+    capacity: u64,
+) -> SnapshotRing eff [Fail[RollbackError]] {
+    self::rollback::ring_new(id, world_id, in bodies, capacity)
+}
+
+pub fn snapshot_ring_capture(
+    inout r: SnapshotRing,
+    world_id: u64,
+    in bodies: TiledBodies,
+    tick: u64,
+) -> RollbackTicket eff [Fail[RollbackError]] {
+    r.capture(world_id, in bodies, tick)
+}
+
+pub fn snapshot_ring_confirm(
+    inout r.{id, occupied, ticks}: SnapshotRing,
+    sink ticket: RollbackTicket,
+) -> ConfirmOutcome {
+    r.confirm(sink ticket)
+}
+
+pub fn snapshot_ring_rewind(
+    inout r: SnapshotRing,
+    sink ticket: RollbackTicket,
+    world_id: u64,
+    inout bodies: TiledBodies,
+    inout tick: u64,
+) -> RewindOutcome {
+    r.rewind(sink ticket, world_id, inout bodies, inout tick)
+}
+
+pub fn snapshot_ring_occupied(in r: SnapshotRing) -> u64 {
+    r.occupied()
+}
+
+pub fn snapshot_ring_capacity(in r: SnapshotRing) -> u64 {
+    r.capacity()
+}
+
+pub fn rollback_ticket_saved_tick(in t: RollbackTicket) -> u64 {
+    t.saved_tick()
+}
+
+pub fn rollback_ticket_ring_slot(in t: RollbackTicket) -> u64 {
+    t.ring_slot()
+}
+
+pub fn confirm_outcome_into_ticket(sink o: ConfirmOutcome) -> Option[RollbackTicket] {
+    o.into_ticket()
+}
+
+pub fn rewind_outcome_into_ticket(sink o: RewindOutcome) -> Option[RollbackTicket] {
+    o.into_ticket()
+}
+
+// ---------------------------------------------------------------------------
+// world.rs `World` (scalar solver, Morton-cell broadphase), as a Vesper type
+// (engine.ves). Failures are the `EngineError` variants of the Rust
+// `StepError` of the same name; the `&'static str` reasons are codes
+// (engine.ves has the tables).
+
+pub copy enum EngineError {
+    InvalidConfig(u8),
+    InvalidBody {
+        body: usize,
+        field: u8,
+    },
+    UnknownCollider {
+        body: usize,
+        collider: u32,
+    },
+    InvalidJoint {
+        joint: usize,
+        reason: u8,
+    },
+    ContactOverflow {
+        capacity: usize,
+    },
+    Coloring(ColoringError),
+    TickOverflow,
+    SweepTooLarge {
+        body: usize,
+    },
+    InvalidMaterial(u8),
+}
+
+pub fn world_new(
+    in cfg_words: Slice[u32],
+    max_contacts: u64,
+    id: u64,
+    in records: Slice[u32],
+    in radii: Slice[u32],
+    in joint_words: Slice[u32],
+) -> World eff [Fail[EngineError]] {
+    self::engine::new(cfg_words, max_contacts, id, in records, in radii, in joint_words)
+}
+
+pub fn world_tick(in w: World) -> u64 {
+    w.tick()
+}
+
+pub fn world_id(in w: World) -> u64 {
+    w.id()
+}
+
+pub fn world_body_count(in w: World) -> u64 {
+    w.body_count()
+}
+
+pub fn world_layer_count(in w: World) -> u64 {
+    w.layer_count()
+}
+
+pub fn world_manifold_count(in w: World) -> u64 {
+    w.manifold_count()
+}
+
+pub fn world_read_body(in w: World, index: u64, inout dst: Slice[u32]) -> bool {
+    w.read_body(index, inout dst)
+}
+
+pub fn world_set_contact_material(
+    inout w.{dynamic_friction, restitution, static_friction}: World,
+    static_f: u32,
+    dynamic_f: u32,
+    restitution: u32,
+) eff [Fail[EngineError]] {
+    w.set_contact_material(static_f, dynamic_f, restitution)
+}
+
+pub fn world_apply_dv(inout w.{bodies}: World, body: u64, dvx: u32, dvy: u32, dvz: u32)
+    eff [Fail[EngineError]] {
+    w.apply_velocity_change(body, dvx, dvy, dvz)
+}
+
+pub fn world_step(inout w: World) -> u64 eff [Fail[EngineError]] {
+    w.step()
+}
+
+pub fn world_header_into(inout w: World, inout dst: Slice[u8]) -> bool {
+    w.header_into(inout dst)
+}
+
+pub fn world_kinetic_energy(in w: World) -> f64 {
+    w.kinetic_energy()
+}
+
+pub fn world_potential_energy(in w: World) -> f64 {
+    w.potential_energy()
+}
+
+pub fn world_max_joint_error(in w: World) -> u32 {
+    w.max_joint_error()
+}
+
+pub fn world_max_penetration(in w: World) -> u32 {
+    w.max_penetration()
+}
+
+pub fn world_new_ring(in w: World, ring_id: u64, capacity: u64) -> SnapshotRing
+    eff [Fail[RollbackError]] {
+    w.new_ring(ring_id, capacity)
+}
+
+pub fn world_capture(in w: World, inout ring: SnapshotRing) -> RollbackTicket
+    eff [Fail[RollbackError]] {
+    w.capture(inout ring)
+}
+
+pub fn world_rewind(
+    inout w.{bodies, id, tick}: World,
+    inout ring: SnapshotRing,
+    sink ticket: RollbackTicket,
+) -> RewindOutcome {
+    w.rewind(inout ring, sink ticket)
+}
+
+// ---------------------------------------------------------------------------
+// soft.rs `SoftWorld`, as a Vesper type (soft_world.ves). Reasons are codes.
+
+pub copy enum SoftFailure {
+    InvalidConfig(u8),
+    InvalidParticle {
+        particle: usize,
+    },
+    InvalidConstraint {
+        constraint: usize,
+        reason: u8,
+    },
+    Coloring(ColoringError),
+    NonFinite {
+        particle: usize,
+    },
+    TickOverflow,
+}
+
+pub fn soft_world_new(
+    in cfg: Slice[u32],
+    in particles: Slice[u32],
+    in constraints: Slice[u32],
+) -> SoftWorld eff [Fail[SoftFailure]] {
+    self::soft_world::new(in cfg, in particles, in constraints)
+}
+
+pub fn soft_world_tick(in w: SoftWorld) -> u64 {
+    w.tick()
+}
+
+pub fn soft_world_len(in w: SoftWorld) -> u64 {
+    w.len()
+}
+
+pub fn soft_world_layer_count(in w: SoftWorld) -> u64 {
+    w.layer_count()
+}
+
+pub fn soft_world_read_particle(in w: SoftWorld, i: u64, inout dst: Slice[u32]) -> bool {
+    w.read_particle(i, inout dst)
+}
+
+pub fn soft_world_step(inout w: SoftWorld) eff [Fail[SoftFailure]] {
+    w.step()
+}
+
+pub fn soft_world_hash_into(in w: SoftWorld, inout dst: Slice[u8]) -> bool {
+    w.hash_into(inout dst)
+}
+
+pub fn soft_world_volume(in w: SoftWorld) -> f64 {
+    w.volume()
+}
+
+pub fn soft_world_rest_volume(in w: SoftWorld) -> f64 {
+    w.rest_volume()
+}
+
+pub fn soft_world_max_strain(in w: SoftWorld) -> u32 {
+    w.max_strain()
+}
+
+pub fn soft_tetrahedral_box(
+    origin_x: u32,
+    origin_y: u32,
+    origin_z: u32,
+    cell: u32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    mass: u32,
+    compliance: u32,
+    volume_compliance: u32,
+) -> SoftMesh eff [Fail[SoftFailure]] {
+    self::soft_world::tetrahedral_box(
+        origin_x,
+        origin_y,
+        origin_z,
+        cell,
+        nx,
+        ny,
+        nz,
+        mass,
+        compliance,
+        volume_compliance,
+    )
+}
+
+pub fn soft_mesh_particles(in m: SoftMesh) -> ChunkSeq[u32] {
+    m.particles()
+}
+
+pub fn soft_mesh_constraints(in m: SoftMesh) -> ChunkSeq[u32] {
+    m.constraints()
+}
+
+// ---------------------------------------------------------------------------
+// articulation.rs `Articulation`, as a Vesper type (articulated.ves).
+// Reasons are codes.
+
+pub copy enum ArticulationFailure {
+    InvalidConfig(u8),
+    InvalidLink {
+        link: usize,
+        reason: u8,
+    },
+    TooManyLinks {
+        links: usize,
+    },
+    UnknownLink {
+        link: usize,
+    },
+    Singular {
+        link: usize,
+    },
+    NonFinite {
+        link: usize,
+    },
+    TickOverflow,
+}
+
+pub fn articulation_new(
+    dt: f64,
+    substeps: u32,
+    gx: f64,
+    gy: f64,
+    gz: f64,
+    in lu: Slice[u64],
+    in lf: Slice[f64],
+) -> Articulation eff [Fail[ArticulationFailure]] {
+    self::articulated::new(dt, substeps, gx, gy, gz, in lu, in lf)
+}
+
+pub fn articulation_tick(in a: Articulation) -> u64 {
+    a.tick()
+}
+
+pub fn articulation_len(in a: Articulation) -> u64 {
+    a.len()
+}
+
+pub fn articulation_q(in a: Articulation, link: u64) -> f64 {
+    a.q_at(link)
+}
+
+pub fn articulation_qd(in a: Articulation, link: u64) -> f64 {
+    a.qd_at(link)
+}
+
+pub fn articulation_qdd(in a: Articulation, link: u64) -> f64 {
+    a.qdd_at(link)
+}
+
+pub fn articulation_friction(in a: Articulation, link: u64) -> f64 {
+    a.friction_at(link)
+}
+
+pub fn articulation_set_state(inout a: Articulation, link: u64, q: f64, qd: f64)
+    eff [Fail[ArticulationFailure]] {
+    a.set_state(link, q, qd)
+}
+
+pub fn articulation_set_joint_torque(inout a: Articulation, link: u64, tau: f64)
+    eff [Fail[ArticulationFailure]] {
+    a.set_joint_torque(link, tau)
+}
+
+pub fn articulation_set_drive(
+    inout a: Articulation,
+    link: u64,
+    present: u32,
+    target_position: f64,
+    target_velocity: f64,
+    stiffness: f64,
+    damping: f64,
+    max_effort: f64,
+) eff [Fail[ArticulationFailure]] {
+    a.set_drive(
+        link,
+        present != 0,
+        target_position,
+        target_velocity,
+        stiffness,
+        damping,
+        max_effort,
+    )
+}
+
+pub fn articulation_forward_dynamics(inout a: Articulation) eff [Fail[ArticulationFailure]] {
+    a.forward_dynamics()
+}
+
+pub fn articulation_step_world(inout a: Articulation) eff [Fail[ArticulationFailure]] {
+    a.step()
+}
+
+pub fn articulation_link_poses(in a: Articulation, inout dst: Slice[f64]) -> bool {
+    a.link_poses(inout dst)
+}
+
+pub fn articulation_com_world(in a: Articulation, link: u64, inout dst: Slice[f64]) -> bool {
+    a.com_world(link, inout dst)
+}
+
+pub fn articulation_energy(in a: Articulation, inout dst: Slice[f64]) -> bool {
+    a.energy(inout dst)
+}
+
+pub fn articulation_hash_into(in a: Articulation, inout dst: Slice[u8]) -> bool {
+    a.hash_into(inout dst)
+}
+
+// ---------------------------------------------------------------------------
+// rigid.rs `RigidWorld` (rigid_world.ves has the packed layouts and the
+// reason codes).
+
+pub copy enum RigidFailure {
+    InvalidConfig(u8),
+    InvalidCollider {
+        collider: usize,
+        reason: u8,
+    },
+    InvalidBody {
+        body: usize,
+        field: u8,
+    },
+    UnknownCollider {
+        body: usize,
+        collider: u32,
+    },
+    ManifoldOverflow {
+        capacity: usize,
+    },
+    Narrowphase {
+        a: usize,
+        b: usize,
+        error: u8,
+    },
+    Coloring(ColoringError),
+    Lbvh(LbvhError),
+    SweepAndPrune(SapError),
+    TickOverflow,
+    NonFinite {
+        body: usize,
+    },
+    InvalidJoint {
+        joint: usize,
+        reason: u8,
+    },
+    InvalidThreads(usize),
+}
+
+pub fn rigid_world_new(
+    in cfg: Slice[u32],
+    max_manifolds: u64,
+    in colliders: Slice[u32],
+    in pool: Slice[u32],
+    in bodies: Slice[u32],
+) -> RigidWorld eff [Fail[RigidFailure]] {
+    self::rigid_world::new(in cfg, max_manifolds, in colliders, in pool, in bodies)
+}
+
+pub fn rigid_world_tick(in w: RigidWorld) -> u64 {
+    w.tick()
+}
+
+pub fn rigid_world_len(in w: RigidWorld) -> u64 {
+    w.len()
+}
+
+pub fn rigid_world_read_body(in w: RigidWorld, i: u64, inout dst: Slice[u32]) -> bool {
+    w.read_body(i, inout dst)
+}
+
+pub fn rigid_world_hash_into(in w: RigidWorld, inout dst: Slice[u8]) -> bool {
+    w.hash_into(inout dst)
+}
+
+pub fn rigid_world_step(inout w: RigidWorld) eff [Fail[RigidFailure]] {
+    w.step()
+}
+
+pub fn rigid_world_manifold_count(in w: RigidWorld) -> u64 {
+    w.manifold_count()
+}
+
+pub fn rigid_world_layer_count(in w: RigidWorld) -> u64 {
+    w.layer_count()
+}
+
+pub fn rigid_world_set_gyroscopic(inout w.{gyroscopic}: RigidWorld, on: bool) {
+    w.set_gyroscopic(on)
+}
+
+pub fn rigid_world_apply_velocity_change(inout w: RigidWorld, body: u64, in dv: Slice[u32])
+    eff [Fail[RigidFailure]] {
+    w.apply_velocity_change(body, in dv)
+}
+
+pub fn rigid_world_kinetic_energy(in w: RigidWorld) -> f64 {
+    w.kinetic_energy()
+}
+
+pub fn rigid_world_angular_momentum_into(in w: RigidWorld, inout dst: Slice[f64]) -> bool {
+    w.angular_momentum_into(inout dst)
+}
+
+pub fn rigid_world_read_manifold(in w: RigidWorld, m: u64, inout dst: Slice[u32]) -> bool {
+    w.read_manifold(m, inout dst)
+}
+
+pub fn rigid_world_add_joint(inout w: RigidWorld, in input: Slice[u32]) eff [Fail[RigidFailure]] {
+    w.add_joint(in input)
+}
+
+pub fn rigid_world_set_joint_drive(inout w: RigidWorld, i: u64, in drive: Slice[u32])
+    eff [Fail[RigidFailure]] {
+    w.set_joint_drive(i, in drive)
+}
+
+pub fn rigid_world_set_joint_friction(inout w: RigidWorld, i: u64, bits: u32)
+    eff [Fail[RigidFailure]] {
+    w.set_joint_friction(i, bits)
+}
+
+pub fn rigid_world_joint_count(in w: RigidWorld) -> u64 {
+    w.joint_count()
+}
+
+pub fn rigid_world_joint_force(in w: RigidWorld, i: u64) -> Option[u32] {
+    w.joint_force(i)
+}
+
+pub fn rigid_world_joint_state_into(in w: RigidWorld, i: u64, inout dst: Slice[u32]) -> bool {
+    w.joint_state_into(i, inout dst)
+}
+
+pub fn rigid_world_set_sleeping(
+    inout w: RigidWorld,
+    on: bool,
+    linear: u32,
+    angular: u32,
+    ticks: u32,
+) eff [Fail[RigidFailure]] {
+    w.set_sleeping(on, linear, angular, ticks)
+}
+
+pub fn rigid_world_is_asleep(in w: RigidWorld, i: u64) -> bool {
+    w.is_asleep(i)
+}
+
+pub fn rigid_world_sleeping_count(in w: RigidWorld) -> u64 {
+    w.sleeping_count()
+}
+
+pub fn rigid_world_wake(inout w: RigidWorld, i: u64) {
+    w.wake(i)
+}
+
+pub fn rigid_world_set_ccd(inout w: RigidWorld, on: bool, fraction: u32, iterations: u32)
+    eff [Fail[RigidFailure]] {
+    w.set_ccd(on, fraction, iterations)
+}
+
+pub fn rigid_world_set_ccd_resweep(inout w: RigidWorld, on: bool) {
+    w.set_ccd_resweep(on)
+}
+
+pub fn rigid_world_last_ccd_hits(in w: RigidWorld) -> u64 {
+    w.last_ccd_hits()
+}
+
+pub fn rigid_world_last_ccd_resweeps(in w: RigidWorld) -> u64 {
+    w.last_ccd_resweeps()
+}
+
+pub fn rigid_world_set_solver_threads(inout w: RigidWorld, threads: u64) eff [Fail[RigidFailure]] {
+    w.set_solver_threads(threads)
+}
+
+pub fn rigid_world_solver_threads(in w: RigidWorld) -> u64 {
+    w.solver_threads()
+}
+
+pub fn rigid_world_set_parallel_threshold(inout w: RigidWorld, min_pairs: u64) {
+    w.set_parallel_threshold(min_pairs)
+}
+
+// ---------------------------------------------------------------------------
+// couple.rs `CoupledWorld`, as a Vesper type over a Vesper rigid world and a
+// Vesper soft world (coupled.ves).
+
+pub copy enum CoupledFailure {
+    InvalidConfig(u8),
+    Rigid(RigidFailure),
+    Soft(SoftFailure),
+    Coupling(RigidFailure),
+}
+
+pub fn coupled_world_new(
+    radius: u32,
+    friction: u32,
+    in rigid: RigidWorld,
+    in soft: SoftWorld,
+) -> CoupledWorld eff [Fail[CoupledFailure]] {
+    coupled_new(radius, friction, in rigid, in soft)
+}
+
+pub fn coupled_world_step(inout w: CoupledWorld, inout rigid: RigidWorld, inout soft: SoftWorld)
+    eff [Fail[CoupledFailure]] {
+    w.step(inout rigid, inout soft)
+}
+
+pub fn coupled_world_last_contacts(in w: CoupledWorld) -> u64 {
+    w.last_contacts()
+}
+
+pub fn coupled_world_hash_into(
+    in w: CoupledWorld,
+    in rigid: RigidWorld,
+    inout soft: SoftWorld,
+    inout dst: Slice[u8],
+) -> bool {
+    w.hash_into(in rigid, inout soft, inout dst)
+}

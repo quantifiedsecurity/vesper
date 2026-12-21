@@ -1,0 +1,946 @@
+// The Vulkan instance, the physical device choice, queue families, memory
+// types and device lifetime of the Ignis Vulkan backend.
+//
+// `Device` is a copy struct of handles and negotiated facts. The owned GPU
+// objects in `objects` are linear and name the device they came from only by
+// handle, so `close` must follow the destruction of every one of them.
+
+use @vesper/ignis-vulkan::translate::{
+    QUEUE_COMPUTE,
+    QUEUE_COPY,
+    QUEUE_FLAG_COMPUTE,
+    QUEUE_FLAG_GRAPHICS,
+};
+use self::cmem::{
+    Block,
+    addr,
+    block_new,
+    c_string,
+    flush,
+    get32,
+    get64,
+    pull,
+    put32,
+    put64,
+    put_bytes,
+    release,
+};
+use self::error::{Call, Desc, Kind, Missing, VkError, check, fail_with, raise_error};
+use self::layout::{
+    API_MAJOR_MASK,
+    API_MAJOR_SHIFT,
+    API_MINOR_MASK,
+    API_MINOR_SHIFT,
+    API_PATCH_MASK,
+    Api,
+    ApplicationInfo,
+    DeviceCreateInfo,
+    DeviceQueueCreateInfo,
+    DriverProperties,
+    EXTENSION_PROPERTIES_BYTES,
+    Features2,
+    Header,
+    InstanceCreateInfo,
+    LAYER_PROPERTIES_BYTES,
+    MAX_MEMORY_TYPES,
+    MemoryProperties,
+    MemoryType,
+    NAME_BYTES,
+    ONE_F32_BITS,
+    PHYSICAL_PROPERTIES_BYTES,
+    PROPERTIES_DRIVER_AT,
+    Properties2,
+    QueueFamilyProperties,
+    St,
+    U32_BYTES,
+    VALIDATION_FEATURE_SYNC,
+    ValidationFeatures,
+    Vulkan12Features,
+    Vulkan13Features,
+    WORD_BYTES,
+};
+
+// The layer and extensions the instance may enable.
+const VALIDATION_LAYER: Str = "VK_LAYER_KHRONOS_validation";
+const VALIDATION_FEATURES_EXTENSION: Str = "VK_EXT_validation_features";
+// The one device extension every Ignis device needs.
+const PUSH_DESCRIPTOR_EXTENSION: Str = "VK_KHR_push_descriptor";
+const APPLICATION_NAME: Str = "vesper-ignis-vulkan";
+
+// `VK_QUEUE_TRANSFER_BIT`.
+const QUEUE_FLAG_TRANSFER: u32 = 4;
+// Most queues created in one queue family.
+pub const MAX_QUEUES_PER_FAMILY: u32 = 4;
+const MAX_QUEUE_FAMILIES: u64 = 64;
+const MAX_PHYSICAL_DEVICES: u64 = 16;
+
+// `VkPhysicalDeviceType`.
+pub enum DeviceType: _ {
+    Other = 0,
+    IntegratedGpu = 1,
+    DiscreteGpu = 2,
+    VirtualGpu = 3,
+    Cpu = 4,
+}
+
+// Whether to load `VK_LAYER_KHRONOS_validation` (with synchronization
+// validation enabled).
+pub copy enum Validation {
+    Off,
+    IfAvailable,
+    Required,
+}
+
+// How resources are shared between the queue families in use.
+pub copy enum Sharing {
+    // `VK_SHARING_MODE_CONCURRENT` across every family in use: no ownership
+    // transfers.
+    Concurrent,
+    // `VK_SHARING_MODE_EXCLUSIVE`: the backend emits queue-family ownership
+    // release and acquire barriers at cross-family handoffs.
+    Exclusive,
+}
+
+pub struct DeviceConfig {
+    pub validation: Validation,
+    // Case-insensitive substring of the device name to select; empty selects
+    // the first device that fits.
+    pub name: ChunkSeq[u8],
+    pub sharing: Sharing,
+}
+
+pub fn config_default() -> DeviceConfig {
+    DeviceConfig {
+        validation: Validation::IfAvailable,
+        name: ChunkSeq::new[u8](),
+        sharing: Sharing::Concurrent,
+    }
+}
+
+// One queue family in use.
+pub copy struct Family {
+    pub index: u32,
+    pub count: u32,
+    pub flags: u32,
+}
+
+// `Device.flags`.
+pub const FLAG_VALIDATION: u32 = 1;
+pub const FLAG_SYNC_VALIDATION: u32 = 2;
+pub const FLAG_SEPARATE_DEPTH_STENCIL: u32 = 4;
+pub const FLAG_MAINTENANCE4: u32 = 8;
+pub const FLAG_EXCLUSIVE: u32 = 16;
+pub const FLAG_BUFFER_DEVICE_ADDRESS: u32 = 32;
+pub const FLAG_SCALAR_BLOCK_LAYOUT: u32 = 64;
+
+// A Vulkan 1.3 device with synchronization2, timeline semaphores, dynamic
+// rendering and push descriptors.
+pub copy struct Device {
+    pub instance: u64,
+    pub physical: u64,
+    pub device: u64,
+    pub direct: Family,
+    pub compute: Family,
+    pub copy_family: Family,
+    // The device's API version word, and the one negotiated with the loader.
+    pub api_version: u32,
+    pub negotiated_api: u32,
+    pub flags: u32,
+    pub max_image_dimension_2d: u32,
+    pub max_image_array_layers: u32,
+    pub max_storage_buffer_range: u32,
+    pub non_coherent_atom_size: u64,
+}
+
+// What was selected and enabled.
+pub struct DeviceInfo {
+    pub name: ChunkSeq[u8],
+    pub driver_name: ChunkSeq[u8],
+    pub driver_info: ChunkSeq[u8],
+    pub device_type: u32,
+    pub api_version: u32,
+    pub negotiated_api: u32,
+    pub validation: bool,
+    pub sync_validation: bool,
+    pub separate_depth_stencil_layouts: bool,
+    pub exclusive: bool,
+}
+
+pub fn api_major(version: u32) -> u32 {
+    (version >> API_MAJOR_SHIFT) & API_MAJOR_MASK
+}
+
+pub fn api_minor(version: u32) -> u32 {
+    (version >> API_MINOR_SHIFT) & API_MINOR_MASK
+}
+
+pub fn api_patch(version: u32) -> u32 {
+    version & API_PATCH_MASK
+}
+
+pub fn has_flag(in d: Device, flag: u32) -> bool {
+    (d.flags & flag) != 0
+}
+
+// A NUL-terminated copy of `text` in C memory.
+fn c_text(in text: Str) -> Block eff [Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let bytes = text.as_bytes();
+    let mut b = block_new(bytes.len() + 1);
+    put_bytes(inout b, 0, in bytes);
+    flush(in b);
+    b
+}
+
+// True when the C string at `at` in `b` is exactly `want`.
+fn name_is(in b: Block, at: u64, in want: Slice[u8]) -> bool
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let name = c_string(in b, at, NAME_BYTES);
+    name.as_slice().eq(in want)
+}
+
+// True when the `count` records of `stride` bytes in `b` include one whose
+// name is `want`.
+fn has_name(in b: Block, count: u64, stride: u64, in want: Str) -> bool
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    for i in 0..count {
+        if name_is(in b, i * stride, in want.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// The loader's instance version, or 1.0 when it predates the query.
+fn loader_version() -> u32 eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut b = block_new(U32_BYTES);
+    let rc = IgnisVk::vkEnumerateInstanceVersion(b.base);
+    pull(inout b);
+    let version = if rc < 0 { 0 } else { get32(in b, 0) };
+    release(in b);
+    version
+}
+
+// Layer or extension properties: `count` records of `stride` bytes.
+struct Listing {
+    block: Block,
+    count: u64,
+}
+
+fn layer_listing() -> Listing
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut n = block_new(U32_BYTES);
+    check(IgnisVk::vkEnumerateInstanceLayerProperties(n.base, 0), Call::EnumerateInstanceLayers);
+    pull(inout n);
+    let count = widen_u64(get32(in n, 0));
+    release(in n);
+    let mut b = block_new(count * LAYER_PROPERTIES_BYTES +% WORD_BYTES);
+    let mut m = block_new(U32_BYTES);
+    put32(inout m, 0, narrow_u32(count));
+    flush(in m);
+    let rc = IgnisVk::vkEnumerateInstanceLayerProperties(m.base, b.base);
+    release(in m);
+    check(rc, Call::EnumerateInstanceLayers);
+    pull(inout b);
+    Listing { block: b, count }
+}
+
+// Instance extensions of the implementation (`layer` is 0) or of a layer
+// (the address of its name).
+fn instance_extension_listing(layer: u64) -> Listing
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut n = block_new(U32_BYTES);
+    check(
+        IgnisVk::vkEnumerateInstanceExtensionProperties(layer, n.base, 0),
+        Call::EnumerateInstanceExtensions,
+    );
+    pull(inout n);
+    let count = widen_u64(get32(in n, 0));
+    release(in n);
+    let mut b = block_new(count * EXTENSION_PROPERTIES_BYTES +% WORD_BYTES);
+    let mut m = block_new(U32_BYTES);
+    put32(inout m, 0, narrow_u32(count));
+    flush(in m);
+    let rc = IgnisVk::vkEnumerateInstanceExtensionProperties(layer, m.base, b.base);
+    release(in m);
+    check(rc, Call::EnumerateInstanceExtensions);
+    pull(inout b);
+    Listing { block: b, count }
+}
+
+fn device_extension_listing(physical: u64) -> Listing
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut n = block_new(U32_BYTES);
+    check(
+        IgnisVk::vkEnumerateDeviceExtensionProperties(physical, 0, n.base, 0),
+        Call::EnumerateDeviceExtensions,
+    );
+    pull(inout n);
+    let count = widen_u64(get32(in n, 0));
+    release(in n);
+    let mut b = block_new(count * EXTENSION_PROPERTIES_BYTES +% WORD_BYTES);
+    let mut m = block_new(U32_BYTES);
+    put32(inout m, 0, narrow_u32(count));
+    flush(in m);
+    let rc = IgnisVk::vkEnumerateDeviceExtensionProperties(physical, 0, m.base, b.base);
+    release(in m);
+    check(rc, Call::EnumerateDeviceExtensions);
+    pull(inout b);
+    Listing { block: b, count }
+}
+
+// Offsets inside the instance create block.
+enum InstanceBlock: _ {
+    ApplicationInfo = 0,
+    CreateInfo = 48,
+    Features = 112,
+    FeatureList = 160,
+    LayerPointer = 168,
+    ExtensionPointer = 176,
+    ApplicationName = 184,
+    LayerName = 224,
+    ExtensionName = 264,
+    Bytes = 304,
+}
+
+// An instance of `requested` API with the validation layer when `validation`
+// holds (and synchronization validation when `sync`).
+fn create_instance(requested: u32, validation: bool, sync: bool) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(InstanceBlock::Bytes);
+    put32(inout s, InstanceBlock::ApplicationInfo, St::ApplicationInfo);
+    put64(
+        inout s,
+        InstanceBlock::ApplicationInfo + ApplicationInfo::ApplicationName,
+        addr(in s, InstanceBlock::ApplicationName),
+    );
+    put64(
+        inout s,
+        InstanceBlock::ApplicationInfo + ApplicationInfo::EngineName,
+        addr(in s, InstanceBlock::ApplicationName),
+    );
+    put32(inout s, InstanceBlock::ApplicationInfo + ApplicationInfo::ApiVersion, requested);
+    put_bytes(inout s, InstanceBlock::ApplicationName, in APPLICATION_NAME.as_bytes());
+    put32(inout s, InstanceBlock::CreateInfo, St::InstanceCreateInfo);
+    put64(
+        inout s,
+        InstanceBlock::CreateInfo + InstanceCreateInfo::ApplicationInfo,
+        addr(in s, InstanceBlock::ApplicationInfo),
+    );
+    if validation {
+        put_bytes(inout s, InstanceBlock::LayerName, in VALIDATION_LAYER.as_bytes());
+        put64(inout s, InstanceBlock::LayerPointer, addr(in s, InstanceBlock::LayerName));
+        put32(inout s, InstanceBlock::CreateInfo + InstanceCreateInfo::EnabledLayerCount, 1);
+        put64(
+            inout s,
+            InstanceBlock::CreateInfo + InstanceCreateInfo::EnabledLayerNames,
+            addr(in s, InstanceBlock::LayerPointer),
+        );
+    }
+    if sync {
+        put_bytes(
+            inout s,
+            InstanceBlock::ExtensionName,
+            in VALIDATION_FEATURES_EXTENSION.as_bytes(),
+        );
+        put64(inout s, InstanceBlock::ExtensionPointer, addr(in s, InstanceBlock::ExtensionName));
+        put32(inout s, InstanceBlock::CreateInfo + InstanceCreateInfo::EnabledExtensionCount, 1);
+        put64(
+            inout s,
+            InstanceBlock::CreateInfo + InstanceCreateInfo::EnabledExtensionNames,
+            addr(in s, InstanceBlock::ExtensionPointer),
+        );
+        put32(inout s, InstanceBlock::Features, St::ValidationFeatures);
+        put32(inout s, InstanceBlock::Features + ValidationFeatures::EnabledCount, 1);
+        put64(
+            inout s,
+            InstanceBlock::Features + ValidationFeatures::Enabled,
+            addr(in s, InstanceBlock::FeatureList),
+        );
+        put32(inout s, InstanceBlock::FeatureList, VALIDATION_FEATURE_SYNC);
+        put64(
+            inout s,
+            InstanceBlock::CreateInfo + InstanceCreateInfo::PNext,
+            addr(in s, InstanceBlock::Features),
+        );
+    }
+    flush(in s);
+    let mut handle = block_new(WORD_BYTES);
+    let rc = IgnisVk::vkCreateInstance(addr(in s, InstanceBlock::CreateInfo), 0, handle.base);
+    release(in s);
+    pull(inout handle);
+    let instance = get64(in handle, 0);
+    release(in handle);
+    check(rc, Call::CreateInstance);
+    instance
+}
+
+// The facts `pick_physical` reads from a device it accepts.
+copy struct Picked {
+    physical: u64,
+    api_version: u32,
+    flags: u32,
+    max_image_dimension_2d: u32,
+    max_image_array_layers: u32,
+    max_storage_buffer_range: u32,
+    non_coherent_atom_size: u64,
+}
+
+// Lowercase of an ASCII letter, other bytes unchanged.
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const CASE_OFFSET: u8 = 32;
+
+fn lower(byte: u8) -> u8 {
+    if byte >= UPPER_A && byte <= UPPER_Z {
+        byte +% CASE_OFFSET
+    } else {
+        byte
+    }
+}
+
+// True when `hay` contains `needle`, ignoring ASCII case. An empty needle
+// matches everything.
+fn contains_ignore_case(in hay: Slice[u8], in needle: Slice[u8]) -> bool
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for start in 0..(hay.len() - needle.len() + 1) {
+        let mut same = true;
+        for j in 0..needle.len() {
+            if lower(hay[start + j]) != lower(needle[j]) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// VkPhysicalDeviceProperties2 at 0 chained to VkPhysicalDeviceDriverProperties
+// at `PROPERTIES_DRIVER_AT`, filled for `physical`.
+fn properties_of(physical: u64) -> Block
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(PHYSICAL_PROPERTIES_BYTES);
+    put32(inout s, 0, St::Properties2);
+    put64(inout s, Header::PNext, addr(in s, PROPERTIES_DRIVER_AT));
+    put32(inout s, PROPERTIES_DRIVER_AT, St::DriverProperties);
+    flush(in s);
+    IgnisVk::vkGetPhysicalDeviceProperties2(physical, s.base);
+    pull(inout s);
+    s
+}
+
+// The core feature bits Ignis requires or optionally enables: a
+// Features2 chained to Vulkan 1.2 and 1.3 features.
+enum FeatureBlock: _ {
+    Vulkan12 = 240,
+    Vulkan13 = 448,
+    Bytes = 528,
+}
+
+// Whether `physical` can run Ignis, and the optional features it has.
+// `Option::None` carries the reason through `why`.
+fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Picked]
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let p = properties_of(physical);
+    let api = get32(in p, Properties2::ApiVersion);
+    let name = c_string(in p, Properties2::DeviceName, NAME_BYTES);
+    let named = contains_ignore_case(name.as_slice(), config.name.as_slice());
+    let picked = Picked {
+        physical,
+        api_version: api,
+        flags: 0,
+        max_image_dimension_2d: get32(in p, Properties2::MaxImageDimension2D),
+        max_image_array_layers: get32(in p, Properties2::MaxImageArrayLayers),
+        max_storage_buffer_range: get32(in p, Properties2::MaxStorageBufferRange),
+        non_coherent_atom_size: get64(in p, Properties2::NonCoherentAtomSize),
+    };
+    release(in p);
+    if !named {
+        why = Missing::DeviceFilter;
+        return Option::None;
+    }
+    if api < Api::Version1_3 {
+        why = Missing::LoaderVersion;
+        return Option::None;
+    }
+    let mut s = block_new(FeatureBlock::Bytes);
+    put32(inout s, 0, St::Features2);
+    put64(inout s, Header::PNext, addr(in s, FeatureBlock::Vulkan12));
+    put32(inout s, FeatureBlock::Vulkan12, St::Vulkan12Features);
+    put64(inout s, FeatureBlock::Vulkan12 + Header::PNext, addr(in s, FeatureBlock::Vulkan13));
+    put32(inout s, FeatureBlock::Vulkan13, St::Vulkan13Features);
+    flush(in s);
+    IgnisVk::vkGetPhysicalDeviceFeatures2(physical, s.base);
+    pull(inout s);
+    let timeline = get32(in s, FeatureBlock::Vulkan12 + Vulkan12Features::TimelineSemaphore);
+    let sync2 = get32(in s, FeatureBlock::Vulkan13 + Vulkan13Features::Synchronization2);
+    let dynamic = get32(in s, FeatureBlock::Vulkan13 + Vulkan13Features::DynamicRendering);
+    let mut flags: u32 = 0;
+    if get32(in s, FeatureBlock::Vulkan12 + Vulkan12Features::SeparateDepthStencilLayouts) != 0 {
+        flags = flags | FLAG_SEPARATE_DEPTH_STENCIL;
+    }
+    if get32(in s, FeatureBlock::Vulkan13 + Vulkan13Features::Maintenance4) != 0 {
+        flags = flags | FLAG_MAINTENANCE4;
+    }
+    if get32(in s, FeatureBlock::Vulkan12 + Vulkan12Features::BufferDeviceAddress) != 0 {
+        flags = flags | FLAG_BUFFER_DEVICE_ADDRESS;
+    }
+    if get32(in s, FeatureBlock::Vulkan12 + Vulkan12Features::ScalarBlockLayout) != 0 {
+        flags = flags | FLAG_SCALAR_BLOCK_LAYOUT;
+    }
+    release(in s);
+    if timeline == 0 || sync2 == 0 || dynamic == 0 {
+        why = Missing::RequiredFeature;
+        return Option::None;
+    }
+    let exts = device_extension_listing(physical);
+    let push = has_name(
+        in exts.block,
+        exts.count,
+        EXTENSION_PROPERTIES_BYTES,
+        in PUSH_DESCRIPTOR_EXTENSION,
+    );
+    release(in exts.block);
+    if !push {
+        why = Missing::PushDescriptor;
+        return Option::None;
+    }
+    Option::Some(Picked { flags, ..picked })
+}
+
+// The first physical device that fits, or `Unavailable` naming the last
+// reason a device was refused.
+fn pick_physical(instance: u64, in config: DeviceConfig) -> Picked
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut n = block_new(U32_BYTES);
+    check(
+        IgnisVk::vkEnumeratePhysicalDevices(instance, n.base, 0),
+        Call::EnumeratePhysicalDevices,
+    );
+    pull(inout n);
+    let count = widen_u64(get32(in n, 0));
+    release(in n);
+    let mut list = block_new(count * WORD_BYTES +% WORD_BYTES);
+    let mut m = block_new(U32_BYTES);
+    put32(inout m, 0, narrow_u32(count));
+    flush(in m);
+    let rc = IgnisVk::vkEnumeratePhysicalDevices(instance, m.base, list.base);
+    release(in m);
+    check(rc, Call::EnumeratePhysicalDevices);
+    pull(inout list);
+    let mut why: u32 = Missing::NoDevice;
+    let mut chosen: Option[Picked] = Option::None;
+    let limit = if count > MAX_PHYSICAL_DEVICES {
+        MAX_PHYSICAL_DEVICES
+    } else {
+        count
+    };
+    for i in 0..limit {
+        let physical = get64(in list, i * WORD_BYTES);
+        chosen = accept(physical, in config, inout why);
+        let found = match chosen {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        if found {
+            break;
+        }
+    }
+    release(in list);
+    match chosen {
+        Option::Some(p) => p,
+        Option::None => fail_with(Kind::Unavailable, why, 0),
+    }
+}
+
+// The queue families of `physical` as (flags, count) records.
+fn family_listing(physical: u64) -> Listing
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut n = block_new(U32_BYTES);
+    IgnisVk::vkGetPhysicalDeviceQueueFamilyProperties(physical, n.base, 0);
+    pull(inout n);
+    let reported = widen_u64(get32(in n, 0));
+    let count = if reported > MAX_QUEUE_FAMILIES {
+        MAX_QUEUE_FAMILIES
+    } else {
+        reported
+    };
+    put32(inout n, 0, narrow_u32(count));
+    flush(in n);
+    let mut b = block_new(count * QueueFamilyProperties::Bytes +% WORD_BYTES);
+    IgnisVk::vkGetPhysicalDeviceQueueFamilyProperties(physical, n.base, b.base);
+    release(in n);
+    pull(inout b);
+    Listing { block: b, count }
+}
+
+// The first family with every flag of `want` and none of `avoid`.
+fn find_family(in l: Listing, want: u32, avoid: u32) -> Option[Family]
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    for i in 0..l.count {
+        let at = i * QueueFamilyProperties::Bytes;
+        let flags = get32(in l.block, at + QueueFamilyProperties::QueueFlags);
+        if (flags & want) == want && (flags & avoid) == 0 {
+            let queues = get32(in l.block, at + QueueFamilyProperties::QueueCount);
+            let clamped = if queues > MAX_QUEUES_PER_FAMILY {
+                MAX_QUEUES_PER_FAMILY
+            } else if queues == 0 {
+                1
+            } else {
+                queues
+            };
+            return Option::Some(Family { index: narrow_u32(i), count: clamped, flags });
+        }
+    }
+    Option::None
+}
+
+// The direct family, or `Unavailable` when the device has none.
+fn required_family(f: Option[Family]) -> Family eff [Fail[VkError]] {
+    match f {
+        Option::Some(x) => x,
+        Option::None => fail_with(Kind::Unavailable, Missing::QueueFamily, 0),
+    }
+}
+
+// The three families a device distinguishes.
+copy struct Families {
+    direct: Family,
+    compute: Family,
+    copy_family: Family,
+}
+
+// The direct (graphics and compute), compute-only and copy-only families,
+// each falling back to the previous one when the device has no such family.
+fn pick_families(physical: u64) -> Families
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let l = family_listing(physical);
+    let direct_flags: u32 = QUEUE_FLAG_GRAPHICS | QUEUE_FLAG_COMPUTE;
+    let direct = find_family(in l, direct_flags, 0);
+    let compute = find_family(in l, QUEUE_FLAG_COMPUTE, QUEUE_FLAG_GRAPHICS);
+    let copy = find_family(in l, QUEUE_FLAG_TRANSFER, direct_flags);
+    release(in l.block);
+    let d = required_family(direct);
+    let c = match compute {
+        Option::Some(f) => f,
+        Option::None => d,
+    };
+    let t = match copy {
+        Option::Some(f) => f,
+        Option::None => c,
+    };
+    Families { direct: d, compute: c, copy_family: t }
+}
+
+// Offsets inside the device create block.
+enum DeviceBlock: _ {
+    QueueInfos = 0,
+    Priorities = 120,
+    Vulkan12 = 136,
+    Vulkan13 = 344,
+    CreateInfo = 424,
+    ExtensionPointer = 496,
+    ExtensionName = 504,
+    Bytes = 536,
+}
+
+// Distinct family indices among `families`, in order.
+fn distinct(f: Families) -> ChunkSeq[u32] eff [Fail[RuntimeError]] {
+    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    seen.push(f.direct.index);
+    if f.compute.index != f.direct.index {
+        seen.push(f.compute.index);
+    }
+    if f.copy_family.index != f.direct.index && f.copy_family.index != f.compute.index {
+        seen.push(f.copy_family.index);
+    }
+    seen
+}
+
+fn family_of(f: Families, index: u32) -> Family {
+    if f.compute.index == index {
+        f.compute
+    } else if f.copy_family.index == index {
+        f.copy_family
+    } else {
+        f.direct
+    }
+}
+
+// A device on `p` with the queues of `families` and the features Ignis
+// enables.
+fn create_device(in p: Picked, families: Families) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let indices = distinct(families);
+    let mut s = block_new(DeviceBlock::Bytes);
+    for i in 0..indices.len() {
+        let at = DeviceBlock::QueueInfos + i * DeviceQueueCreateInfo::Bytes;
+        let fam = family_of(families, indices[i]);
+        put32(inout s, at, St::DeviceQueueCreateInfo);
+        put32(inout s, at + DeviceQueueCreateInfo::QueueFamilyIndex, fam.index);
+        put32(inout s, at + DeviceQueueCreateInfo::QueueCount, fam.count);
+        put64(
+            inout s,
+            at + DeviceQueueCreateInfo::QueuePriorities,
+            addr(in s, DeviceBlock::Priorities),
+        );
+    }
+    for q in 0..widen_u64(MAX_QUEUES_PER_FAMILY) {
+        put32(inout s, DeviceBlock::Priorities + q * U32_BYTES, ONE_F32_BITS);
+    }
+    put32(inout s, DeviceBlock::Vulkan12, St::Vulkan12Features);
+    put64(inout s, DeviceBlock::Vulkan12 + Header::PNext, addr(in s, DeviceBlock::Vulkan13));
+    put32(inout s, DeviceBlock::Vulkan12 + Vulkan12Features::TimelineSemaphore, 1);
+    if (p.flags & FLAG_BUFFER_DEVICE_ADDRESS) != 0 {
+        put32(inout s, DeviceBlock::Vulkan12 + Vulkan12Features::BufferDeviceAddress, 1);
+    }
+    if (p.flags & FLAG_SCALAR_BLOCK_LAYOUT) != 0 {
+        put32(inout s, DeviceBlock::Vulkan12 + Vulkan12Features::ScalarBlockLayout, 1);
+    }
+    if (p.flags & FLAG_SEPARATE_DEPTH_STENCIL) != 0 {
+        put32(inout s, DeviceBlock::Vulkan12 + Vulkan12Features::SeparateDepthStencilLayouts, 1);
+    }
+    put32(inout s, DeviceBlock::Vulkan13, St::Vulkan13Features);
+    put32(inout s, DeviceBlock::Vulkan13 + Vulkan13Features::Synchronization2, 1);
+    put32(inout s, DeviceBlock::Vulkan13 + Vulkan13Features::DynamicRendering, 1);
+    if (p.flags & FLAG_MAINTENANCE4) != 0 {
+        put32(inout s, DeviceBlock::Vulkan13 + Vulkan13Features::Maintenance4, 1);
+    }
+    put32(inout s, DeviceBlock::CreateInfo, St::DeviceCreateInfo);
+    put64(inout s, DeviceBlock::CreateInfo + Header::PNext, addr(in s, DeviceBlock::Vulkan12));
+    put32(
+        inout s,
+        DeviceBlock::CreateInfo + DeviceCreateInfo::QueueCreateInfoCount,
+        narrow_u32(indices.len()),
+    );
+    put64(
+        inout s,
+        DeviceBlock::CreateInfo + DeviceCreateInfo::QueueCreateInfos,
+        addr(in s, DeviceBlock::QueueInfos),
+    );
+    put32(inout s, DeviceBlock::CreateInfo + DeviceCreateInfo::EnabledExtensionCount, 1);
+    put64(
+        inout s,
+        DeviceBlock::CreateInfo + DeviceCreateInfo::EnabledExtensionNames,
+        addr(in s, DeviceBlock::ExtensionPointer),
+    );
+    put64(inout s, DeviceBlock::ExtensionPointer, addr(in s, DeviceBlock::ExtensionName));
+    put_bytes(inout s, DeviceBlock::ExtensionName, in PUSH_DESCRIPTOR_EXTENSION.as_bytes());
+    flush(in s);
+    let mut handle = block_new(WORD_BYTES);
+    let rc = IgnisVk::vkCreateDevice(
+        p.physical,
+        addr(in s, DeviceBlock::CreateInfo),
+        0,
+        handle.base,
+    );
+    release(in s);
+    pull(inout handle);
+    let device = get64(in handle, 0);
+    release(in handle);
+    check(rc, Call::CreateDevice);
+    device
+}
+
+// Opens the first Vulkan 1.3 device that fits `config`, on an instance of
+// the newest API the loader offers up to 1.4.
+pub fn open(in config: DeviceConfig) -> Device
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let loader = loader_version();
+    if loader < Api::Version1_3 {
+        return fail_with(Kind::Unavailable, Missing::LoaderVersion, widen_i64(loader));
+    }
+    let requested = if loader > Api::Version1_4 {
+        Api::Version1_4
+    } else {
+        loader
+    };
+    let layers = layer_listing();
+    let have_layer = has_name(
+        in layers.block,
+        layers.count,
+        LAYER_PROPERTIES_BYTES,
+        in VALIDATION_LAYER,
+    );
+    release(in layers.block);
+    let validation = match config.validation {
+        Validation::Off => false,
+        Validation::IfAvailable => have_layer,
+        Validation::Required => {
+            if !have_layer {
+                return fail_with(Kind::ValidationLayerMissing, 0, 0);
+            }
+            true
+        },
+    };
+    let mut sync = false;
+    if validation {
+        let name = c_text(in VALIDATION_LAYER);
+        let exts = instance_extension_listing(name.base);
+        sync = has_name(
+            in exts.block,
+            exts.count,
+            EXTENSION_PROPERTIES_BYTES,
+            in VALIDATION_FEATURES_EXTENSION,
+        );
+        release(in exts.block);
+        release(in name);
+    }
+    let instance = create_instance(requested, validation, sync);
+    handle Fail[VkError] in {
+        open_on(instance, requested, validation, sync, in config)
+    } with {
+        return d => d,
+        raise(e, k) => {
+            IgnisVk::vkDestroyInstance(instance, 0);
+            fail_with(e.kind, e.detail, e.code)
+        },
+    }
+}
+
+fn open_on(
+    instance: u64,
+    requested: u32,
+    validation: bool,
+    sync: bool,
+    in config: DeviceConfig,
+) -> Device eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let picked = pick_physical(instance, in config);
+    let families = pick_families(picked.physical);
+    let device = create_device(in picked, families);
+    let mut flags = picked.flags;
+    if validation {
+        flags = flags | FLAG_VALIDATION;
+    }
+    if sync {
+        flags = flags | FLAG_SYNC_VALIDATION;
+    }
+    let exclusive = match config.sharing {
+        Sharing::Exclusive => true,
+        Sharing::Concurrent => false,
+    };
+    if exclusive {
+        flags = flags | FLAG_EXCLUSIVE;
+    }
+    let negotiated = if picked.api_version > requested {
+        requested
+    } else {
+        picked.api_version
+    };
+    Device {
+        instance,
+        physical: picked.physical,
+        device,
+        direct: families.direct,
+        compute: families.compute,
+        copy_family: families.copy_family,
+        api_version: picked.api_version,
+        negotiated_api: negotiated,
+        flags,
+        max_image_dimension_2d: picked.max_image_dimension_2d,
+        max_image_array_layers: picked.max_image_array_layers,
+        max_storage_buffer_range: picked.max_storage_buffer_range,
+        non_coherent_atom_size: picked.non_coherent_atom_size,
+    }
+}
+
+// Waits for the device, then destroys it and its instance. Every owned
+// object must have been destroyed first.
+// Both handles are destroyed even when the wait reports a lost device; the
+// error is raised afterwards.
+pub fn close(in d: Device) eff [Ffi[IgnisVk], Fail[VkError]] {
+    let waited = IgnisVk::vkDeviceWaitIdle(d.device);
+    IgnisVk::vkDestroyDevice(d.device, 0);
+    IgnisVk::vkDestroyInstance(d.instance, 0);
+    check(waited, Call::DeviceWaitIdle);
+}
+
+// Re-reads the names of the device.
+pub fn info(in d: Device) -> DeviceInfo
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let p = properties_of(d.physical);
+    let r = DeviceInfo {
+        name: c_string(in p, Properties2::DeviceName, NAME_BYTES),
+        driver_name: c_string(
+            in p,
+            PROPERTIES_DRIVER_AT + DriverProperties::DriverName,
+            NAME_BYTES,
+        ),
+        driver_info: c_string(
+            in p,
+            PROPERTIES_DRIVER_AT + DriverProperties::DriverInfo,
+            NAME_BYTES,
+        ),
+        device_type: get32(in p, Properties2::DeviceType),
+        api_version: d.api_version,
+        negotiated_api: d.negotiated_api,
+        validation: has_flag(in d, FLAG_VALIDATION),
+        sync_validation: has_flag(in d, FLAG_SYNC_VALIDATION),
+        separate_depth_stencil_layouts: has_flag(in d, FLAG_SEPARATE_DEPTH_STENCIL),
+        exclusive: has_flag(in d, FLAG_EXCLUSIVE),
+    };
+    release(in p);
+    r
+}
+
+// The `bits` argument of `memory_type` that allows every memory type.
+pub const ANY_MEMORY_TYPE: u32 = 4294967295;
+
+// The first memory type allowed by `bits` whose property flags include
+// every flag of `want`.
+pub fn memory_type(in d: Device, bits: u32, want: u32) -> Option[u32]
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(MemoryProperties::Bytes);
+    IgnisVk::vkGetPhysicalDeviceMemoryProperties(d.physical, s.base);
+    pull(inout s);
+    let reported = widen_u64(get32(in s, MemoryProperties::MemoryTypeCount));
+    let count = if reported > MAX_MEMORY_TYPES {
+        MAX_MEMORY_TYPES
+    } else {
+        reported
+    };
+    let mut chosen: Option[u32] = Option::None;
+    for i in 0..count {
+        let flags = get32(
+            in s,
+            MemoryProperties::MemoryTypes + i * MemoryType::Bytes + MemoryType::PropertyFlags,
+        );
+        let allowed = ((bits >> narrow_u32(i)) & 1) != 0;
+        if allowed && (flags & want) == want {
+            chosen = Option::Some(narrow_u32(i));
+            break;
+        }
+    }
+    release(in s);
+    chosen
+}
+
+// The distinct queue families in use, direct first.
+pub fn sharing_families(in d: Device) -> ChunkSeq[u32] eff [Fail[RuntimeError]] {
+    distinct(Families { direct: d.direct, compute: d.compute, copy_family: d.copy_family })
+}
+
+// Whether resources are created `CONCURRENT` across the families in use.
+pub fn is_concurrent(in d: Device) -> bool eff [Fail[RuntimeError]] {
+    let families = sharing_families(in d);
+    families.len() > 1 && !has_flag(in d, FLAG_EXCLUSIVE)
+}
+
+// The family that serves a planner queue kind.
+pub fn family_for(in d: Device, kind: u32) -> Family {
+    if kind == QUEUE_COMPUTE {
+        d.compute
+    } else if kind == QUEUE_COPY {
+        d.copy_family
+    } else {
+        d.direct
+    }
+}

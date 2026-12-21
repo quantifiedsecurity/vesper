@@ -18,6 +18,8 @@ meshlet example, Linux streaming, presentation and validation.
 - `port/binding.rs`: the generated binding the Rust crate calls through.
 - `src/`: the public Rust types and trait glue; `src/port/` converts
   between those types and the Vesper records.
+- `replay/`: the recorded calls of the crate's former Rust tests and the glue
+  that replays them against the joined library.
 - `vesper/shader*`, `vesper/storage`, `vesper/windows*`: further Vesper
   packages (`@vesper/ignis-shader`, `@vesper/ignis-storage`,
   `@vesper/ignis-windows` and their acceptance packages).
@@ -26,7 +28,10 @@ The `vesper-port` feature changes nothing and is kept for dependents.
 
 ## Checks
 
-`bazel test //crates/vesper-ignis:port_divergence_detected` links deliberately
-divergent Vesper libraries (one edit per module, see `BUILD.bazel`) into the
-test binaries and checks that the guarding tests fail.
+`aspect acceptance test-goldens` replays [`replay/`](replay/): every call the
+Rust tests of this crate made into the Vesper library, with the result they
+got (`data/ignis.calls`, recorded at the `rust-compiler-final` tag), against
+the library's fragments joined as one text. It also applies the eight edits of
+`replay/mutants.json`, one per module, and requires each to fail the replay.
+See [record and replay](../../docs/maintenance/record-and-replay.md).
 `aspect crate ignis bench-abba` runs the ABBA speed comparison.

@@ -31,8 +31,16 @@ unsafe extern "C" {
     fn vesper_ignis_shader_accepts_reflected_stage(expected: *mut u64, reported: *mut u64, present: i64) -> i64;
     fn vesper_ignis_shader_bundle_blob(result: *mut u64, data: *mut u64, pos: i64) -> i64;
     fn vesper_ignis_shader_bundle_header(data: *mut u64) -> i64;
+    fn vesper_ignis_shader_bundle_key(result: *mut u64, key: *mut u64) -> i64;
+    fn vesper_ignis_shader_cache_checksum(key: *mut u64, data: *mut u64) -> i64;
+    fn vesper_ignis_shader_cache_entry_valid(key: *mut u64, cached: *mut u64) -> i64;
+    fn vesper_ignis_shader_cache_file_name(result: *mut u64, key: *mut u64) -> i64;
     fn vesper_ignis_shader_check_bundle_framing(data: *mut u64, target_count: i64, entry_count: i64) -> i64;
     fn vesper_ignis_shader_check_spirv(bytes: *mut u64, entry: *mut u64) -> i64;
+    fn vesper_ignis_shader_decode_bundle(data: *mut u64, entries_packed: *mut u64, entry_count: i64, selection: i64) -> i64;
+    fn vesper_ignis_shader_guest_identity(wasm: *mut u64) -> i64;
+    fn vesper_ignis_shader_request_key(identity: *mut u64, selection: i64, source: *mut u64, entries_packed: *mut u64, entry_count: i64) -> i64;
+    fn vesper_ignis_shader_selection_argument(result: *mut u64, selection: i64) -> i64;
     fn vesper_ignis_shader_validate_request(source: *mut u64, entries_packed: *mut u64, entry_count: i64) -> i64;
     fn vesper_ignis_shader_verify_wire_record(reflection_json: *mut u64, parameter: *mut u64, expected_size: i64, fields_packed: *mut u64, field_count: i64) -> i64;
 }
@@ -77,6 +85,44 @@ pub fn bundle_header(data: &[u8]) -> u64 {
     raw as u64
 }
 
+/// Calls `bundle_key` of the Vesper library `ignis_shader` (`vesper_ignis_shader_bundle_key`).
+pub fn bundle_key(key: &[u8]) -> String {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_ignis_shader_bundle_key` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| unsafe { vesper_ignis_shader_bundle_key(result.as_mut_ptr(), view_key) });
+    unsafe { vesper_port_abi::string_take(RUNTIME, &result[0..]) }
+}
+
+/// Calls `cache_checksum` of the Vesper library `ignis_shader` (`vesper_ignis_shader_cache_checksum`).
+pub fn cache_checksum(key: &[u8], data: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_ignis_shader_cache_checksum` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_ignis_shader_cache_checksum(view_key, view_data) }));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `cache_entry_valid` of the Vesper library `ignis_shader` (`vesper_ignis_shader_cache_entry_valid`).
+pub fn cache_entry_valid(key: &[u8], cached: &[u8]) -> bool {
+    // SAFETY: `vesper_ignis_shader_cache_entry_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| vesper_port_abi::with_slice(cached, |view_cached| unsafe { vesper_ignis_shader_cache_entry_valid(view_key, view_cached) }));
+    raw != 0
+}
+
+/// Calls `cache_file_name` of the Vesper library `ignis_shader` (`vesper_ignis_shader_cache_file_name`).
+pub fn cache_file_name(key: &[u8]) -> String {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_ignis_shader_cache_file_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| unsafe { vesper_ignis_shader_cache_file_name(result.as_mut_ptr(), view_key) });
+    unsafe { vesper_port_abi::string_take(RUNTIME, &result[0..]) }
+}
+
 /// Calls `check_bundle_framing` of the Vesper library `ignis_shader` (`vesper_ignis_shader_check_bundle_framing`).
 pub fn check_bundle_framing(data: &[u8], target_count: u64, entry_count: u64) -> u64 {
     // SAFETY: `vesper_ignis_shader_check_bundle_framing` has exactly this signature in the export ABI; every
@@ -93,6 +139,43 @@ pub fn check_spirv(bytes: &[u8], entry: &[u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(entry, |view_entry| unsafe { vesper_ignis_shader_check_spirv(view_bytes, view_entry) }));
     raw as u64
+}
+
+/// Calls `decode_bundle` of the Vesper library `ignis_shader` (`vesper_ignis_shader_decode_bundle`).
+pub fn decode_bundle(data: &[u8], entries_packed: &[u8], entry_count: u64, selection: u64) -> Vec<u8> {
+    // SAFETY: `vesper_ignis_shader_decode_bundle` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| vesper_port_abi::with_slice(entries_packed, |view_entries_packed| unsafe { vesper_ignis_shader_decode_bundle(view_data, view_entries_packed, entry_count as i64, selection as i64) }));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `guest_identity` of the Vesper library `ignis_shader` (`vesper_ignis_shader_guest_identity`).
+pub fn guest_identity(wasm: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_ignis_shader_guest_identity` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(wasm, |view_wasm| unsafe { vesper_ignis_shader_guest_identity(view_wasm) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `request_key` of the Vesper library `ignis_shader` (`vesper_ignis_shader_request_key`).
+pub fn request_key(identity: &[u8], selection: u64, source: &[u8], entries_packed: &[u8], entry_count: u64) -> Vec<u8> {
+    // SAFETY: `vesper_ignis_shader_request_key` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(identity, |view_identity| vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_slice(entries_packed, |view_entries_packed| unsafe { vesper_ignis_shader_request_key(view_identity, selection as i64, view_source, view_entries_packed, entry_count as i64) })));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `selection_argument` of the Vesper library `ignis_shader` (`vesper_ignis_shader_selection_argument`).
+pub fn selection_argument(selection: u64) -> String {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_ignis_shader_selection_argument` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ignis_shader_selection_argument(result.as_mut_ptr(), selection as i64) };
+    unsafe { vesper_port_abi::string_take(RUNTIME, &result[0..]) }
 }
 
 /// Calls `validate_request` of the Vesper library `ignis_shader` (`vesper_ignis_shader_validate_request`).
@@ -112,6 +195,32 @@ pub fn verify_wire_record(reflection_json: &[u8], parameter: &[u8], expected_siz
     let raw = vesper_port_abi::with_slice(reflection_json, |view_reflection_json| vesper_port_abi::with_slice(parameter, |view_parameter| vesper_port_abi::with_slice(fields_packed, |view_fields_packed| unsafe { vesper_ignis_shader_verify_wire_record(view_reflection_json, view_parameter, expected_size as i64, view_fields_packed, field_count as i64) })));
     raw != 0
 }
+
+pub const CACHE_HEADER: u64 = 32;
+
+pub const DECODE_EMPTY: u64 = 4;
+
+pub const DECODE_ENTRY_COUNT: u64 = 6;
+
+pub const DECODE_ENTRY_NAME: u64 = 7;
+
+pub const DECODE_OK: u64 = 0;
+
+pub const DECODE_PROTOCOL: u64 = 2;
+
+pub const DECODE_REFLECTION: u64 = 5;
+
+pub const DECODE_SELECTION: u64 = 1;
+
+pub const DECODE_SOURCE: u64 = 8;
+
+pub const DECODE_STAGE: u64 = 9;
+
+pub const DECODE_TRAILING: u64 = 10;
+
+pub const DECODE_TRUNCATED: u64 = 3;
+
+pub const DIGEST_BYTES: u64 = 32;
 
 pub const ERR_DUPLICATE_ENTRY: u64 = 105;
 
@@ -137,6 +246,12 @@ pub const FRAME_TRAILING: u64 = 4;
 
 pub const FRAME_TRUNCATED: u64 = 2;
 
+pub const MAX_ENTRIES: u64 = 32;
+
+pub const MAX_ENTRY: u64 = 256;
+
+pub const MAX_SOURCE: u64 = 1048576;
+
 pub const REQ_BAD_ENTRY: u64 = 3;
 
 pub const REQ_BAD_ENTRY_COUNT: u64 = 2;
@@ -144,6 +259,12 @@ pub const REQ_BAD_ENTRY_COUNT: u64 = 2;
 pub const REQ_BAD_SOURCE: u64 = 1;
 
 pub const REQ_OK: u64 = 0;
+
+pub const SELECT_PORTABLE: u64 = 2;
+
+pub const SELECT_VULKAN: u64 = 0;
+
+pub const SELECT_VULKAN_HEAP: u64 = 1;
 
 pub const STAGE_AMPLIFICATION: u64 = 5;
 
@@ -168,3 +289,9 @@ pub const STAGE_NONE: u64 = 0;
 pub const STAGE_RAYGEN: u64 = 6;
 
 pub const STAGE_VERTEX: u64 = 2;
+
+pub const TARGET_HLSL: u64 = 1;
+
+pub const TARGET_METAL: u64 = 2;
+
+pub const TARGET_SPIRV: u64 = 0;

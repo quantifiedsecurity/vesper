@@ -1,0 +1,443 @@
+// Live checks of @vesper/ignis-vulkan-device. Each check prints one line and
+// the program exits 0 only when every check passed. The Vulkan validation
+// layer (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation) reports its errors on
+// its own; the CI task fails on any of them.
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper/ignis-vulkan-device::device::{
+    ANY_MEMORY_TYPE,
+    Device,
+    FLAG_BUFFER_DEVICE_ADDRESS,
+    Validation,
+    close,
+    config_default,
+    has_flag,
+    info,
+    memory_type,
+    open,
+    sharing_families,
+};
+use @vesper/ignis-vulkan-device::error::{Kind, VkError, is_ok};
+use @vesper/ignis-vulkan-device::layout::{BufferUsage, MemoryProperty};
+use @vesper/ignis-vulkan-device::objects::{
+    CommandAllocator,
+    GpuBuffer,
+    GpuTexture,
+    TextureInfo,
+    allocator_buffer_count,
+    allocator_create,
+    allocator_destroy,
+    allocator_ensure_buffers,
+    allocator_events,
+    allocator_family,
+    allocator_kind,
+    allocator_reset,
+    buffer_create,
+    buffer_destroy,
+    buffer_read,
+    buffer_size,
+    buffer_write,
+    format_usage,
+    texture_create,
+    texture_destroy,
+    texture_info_new,
+    texture_layout,
+    texture_sampled_view,
+    texture_set_layout,
+    texture_view,
+};
+use @vesper/ignis-vulkan::format::{Format, plane_count};
+use @vesper/ignis-vulkan::translate::{QUEUE_COMPUTE, QUEUE_COPY, QUEUE_DIRECT};
+
+const EXIT_OK: i64 = 0;
+const EXIT_FAILED: i64 = 1;
+const BUFFER_BYTES: u64 = 256;
+const PATTERN_STEP: u8 = 7;
+const WRITE_OFFSET: u64 = 16;
+const WRITE_BYTES: u64 = 32;
+const TEXTURE_WIDTH: u32 = 64;
+const TEXTURE_HEIGHT: u32 = 32;
+const TEXTURE_MIPS: u32 = 3;
+const TEXTURE_LAYERS: u32 = 2;
+// `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL` and `..._GENERAL`.
+const LAYOUT_TRANSFER_DST: u32 = 7;
+const LAYOUT_GENERAL: u32 = 1;
+const ALLOCATOR_BUFFERS: u64 = 3;
+const ALLOCATOR_EVENTS: u64 = 5;
+const ZERO_EXTENT: u32 = 0;
+const TOO_MANY_MIPS: u32 = 8;
+const TOO_MANY_LAYERS: u32 = 65;
+const FIRST: u64 = 0;
+
+fn say(in line: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in line.as_bytes());
+        write_stdout(in "\n".as_bytes());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn pass(in name: Str) -> bool eff [Ffi[StdFs]] {
+    say(in name)
+}
+
+fn fail_check(in name: Str) -> bool eff [Ffi[StdFs]] {
+    let _ = say(in "FAILED:");
+    say(in name)
+}
+
+// The kind of the error `buffer_create` raises for `size`, or 0 when it
+// succeeds.
+fn buffer_error(in d: Device, size: u64) -> u32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    usage_error(in d, size, 0)
+}
+
+// The same with `extra` usage bits.
+fn usage_error(in d: Device, size: u64, extra: u32) -> u32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[VkError] in {
+        let b = buffer_create(in d, size, extra);
+        buffer_destroy(in d, sink b);
+        0
+    } with {
+        return ok => ok,
+        raise(e, k) => e.kind,
+    }
+}
+
+fn texture_error(in d: Device, info: TextureInfo) -> u32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[VkError] in {
+        let t = texture_create(in d, info);
+        texture_destroy(in d, sink t);
+        0
+    } with {
+        return ok => ok,
+        raise(e, k) => e.kind,
+    }
+}
+
+// The kind of the error `buffer_write` raises for the range, or 0.
+fn try_write(in b: GpuBuffer, offset: u64, in data: Slice[u8]) -> u32 eff [Ffi[LibC]] {
+    handle Fail[VkError] in {
+        buffer_write(in b, offset, in data);
+        0
+    } with {
+        return ok => ok,
+        raise(e, k) => e.kind,
+    }
+}
+
+fn write_error(in d: Device, offset: u64, bytes: u64) -> u32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut data: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](bytes);
+    data.resize(bytes, 0);
+    handle Fail[VkError] in {
+        let b = buffer_create(in d, BUFFER_BYTES, 0);
+        let status = try_write(in b, offset, data.as_slice());
+        buffer_destroy(in d, sink b);
+        status
+    } with {
+        return ok => ok,
+        raise(e, k) => e.kind,
+    }
+}
+
+fn check_device(in d: Device) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let i = info(in d);
+    let named = i.name.len() > 0;
+    let families = sharing_families(in d);
+    let memory = memory_type(in d, ANY_MEMORY_TYPE, MemoryProperty::HostVisibleCoherent);
+    let host_visible = match memory {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    if named && families.len() > 0 && host_visible {
+        pass(in "device: selected and negotiated")
+    } else {
+        fail_check(in "device: selected and negotiated")
+    }
+}
+
+// Writes `data` at `WRITE_OFFSET`, reads it back into `back` and the first
+// byte into `first`; false when any step raised.
+fn roundtrip(
+    in b: GpuBuffer,
+    in data: Slice[u8],
+    inout back: Slice[u8],
+    inout first: Slice[u8],
+) -> bool eff [Ffi[LibC]] {
+    handle Fail[VkError] in {
+        buffer_write(in b, WRITE_OFFSET, in data);
+        buffer_read(in b, WRITE_OFFSET, inout back);
+        buffer_read(in b, FIRST, inout first);
+        true
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn check_buffer(in d: Device) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut data: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](WRITE_BYTES);
+    data.resize(WRITE_BYTES, 0);
+    let mut v: u8 = 1;
+    for k in 0..WRITE_BYTES {
+        data.set(k, v);
+        v = v +% PATTERN_STEP;
+    }
+    let mut back: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](WRITE_BYTES);
+    back.resize(WRITE_BYTES, 0);
+    let mut first: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](1);
+    first.resize(1, 255);
+    let created = handle Fail[VkError] in {
+        let b = buffer_create(in d, BUFFER_BYTES, 0);
+        let ok = roundtrip(
+            in b,
+            data.as_slice(),
+            inout back.as_slice_mut(),
+            inout first.as_slice_mut(),
+        );
+        let size = buffer_size(in b);
+        buffer_destroy(in d, sink b);
+        ok && size == BUFFER_BYTES
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    };
+    let same = back.as_slice().eq(in data.as_slice()) && first[0] == 0;
+    if created && same {
+        pass(in "buffer: write, read back, zero initialised")
+    } else {
+        fail_check(in "buffer: write, read back, zero initialised")
+    }
+}
+
+fn check_buffer_errors(in d: Device) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let empty = buffer_error(in d, 0);
+    let huge = buffer_error(in d, 4294967296 * 4);
+    let past = write_error(in d, BUFFER_BYTES, 1);
+    let straddle = write_error(in d, BUFFER_BYTES - 1, 2);
+    let exact = write_error(in d, 0, BUFFER_BYTES);
+    let addressed = usage_error(in d, BUFFER_BYTES, BufferUsage::ShaderDeviceAddress);
+    let address_expected = if has_flag(in d, FLAG_BUFFER_DEVICE_ADDRESS) {
+        0
+    } else {
+        Kind::InvalidDesc
+    };
+    if addressed == address_expected
+        && empty == Kind::InvalidDesc
+        && huge == Kind::InvalidDesc
+        && past == Kind::InvalidDesc
+        && straddle == Kind::InvalidDesc
+        && exact == 0
+    {
+        pass(in "buffer: invalid sizes and ranges are typed errors")
+    } else {
+        fail_check(in "buffer: invalid sizes and ranges are typed errors")
+    }
+}
+
+fn layout_is(l: Option[u32], expected: u32) -> bool {
+    match l {
+        Option::Some(v) => v == expected,
+        Option::None => false,
+    }
+}
+
+fn layout_absent(l: Option[u32]) -> bool {
+    match l {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+// Reads and writes tracked layouts of a texture of `TEXTURE_MIPS` mips and
+// `TEXTURE_LAYERS` layers. No call here can raise, so the caller's linear
+// texture cannot be left behind.
+fn exercise_layouts(inout t: GpuTexture) -> bool {
+    let fresh = layout_is(texture_layout(in t, 0, 0, 0), 0);
+    let none_outside = layout_absent(texture_layout(in t, 0, TEXTURE_MIPS, 0));
+    let set_ok = texture_set_layout(inout t, 0, 1, 1, LAYOUT_TRANSFER_DST);
+    let set_outside = texture_set_layout(inout t, 1, 0, 0, LAYOUT_GENERAL);
+    let did_move = layout_is(texture_layout(in t, 0, 1, 1), LAYOUT_TRANSFER_DST);
+    let did_keep = layout_is(texture_layout(in t, 0, 1, 0), 0);
+    let one_view = texture_view(in t) == texture_sampled_view(in t);
+    fresh && none_outside && set_ok && !set_outside && did_move && did_keep && one_view
+}
+
+fn check_texture(in d: Device) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let described = TextureInfo {
+        width: TEXTURE_WIDTH,
+        height: TEXTURE_HEIGHT,
+        mip_levels: TEXTURE_MIPS,
+        array_layers: TEXTURE_LAYERS,
+        format: Format::Rgba8Unorm,
+    };
+    let ok = handle Fail[VkError] in {
+        let mut t = texture_create(in d, described);
+        let ok = exercise_layouts(inout t);
+        texture_destroy(in d, sink t);
+        ok
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    };
+    if ok {
+        pass(in "texture: layouts tracked per subresource")
+    } else {
+        fail_check(in "texture: layouts tracked per subresource")
+    }
+}
+
+// Depth and stencil planes of one texture have independent layouts and the
+// sampled view names the depth aspect only.
+fn exercise_planes(inout t: GpuTexture) -> bool {
+    let both = layout_is(texture_layout(in t, 0, 0, 0), 0)
+        && layout_is(texture_layout(in t, 1, 0, 0), 0);
+    let stencil_set = texture_set_layout(inout t, 1, 0, 0, LAYOUT_TRANSFER_DST);
+    let independent = layout_is(texture_layout(in t, 0, 0, 0), 0)
+        && layout_is(texture_layout(in t, 1, 0, 0), LAYOUT_TRANSFER_DST);
+    let separate_views = texture_view(in t) != texture_sampled_view(in t);
+    both && stencil_set && independent && separate_views
+}
+
+fn check_depth_stencil(in d: Device) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let usage = format_usage(in d, Format::Depth32FloatStencil8);
+    if usage == 0 {
+        // The device lacks the format; the rest is not testable here.
+        return pass(in "depth/stencil: not supported on this device, skipped");
+    }
+    let described = TextureInfo {
+        width: TEXTURE_WIDTH,
+        height: TEXTURE_HEIGHT,
+        mip_levels: 1,
+        array_layers: 1,
+        format: Format::Depth32FloatStencil8,
+    };
+    let ok = handle Fail[VkError] in {
+        let mut t = texture_create(in d, described);
+        let ok = exercise_planes(inout t);
+        texture_destroy(in d, sink t);
+        ok
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    };
+    if ok && plane_count(Format::Depth32FloatStencil8) == 2 {
+        pass(in "depth/stencil: two planes, separate sampled view")
+    } else {
+        fail_check(in "depth/stencil: two planes, separate sampled view")
+    }
+}
+
+fn check_texture_errors(in d: Device) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let flat = texture_info_new(ZERO_EXTENT, TEXTURE_HEIGHT);
+    let mut mips = texture_info_new(TEXTURE_WIDTH, TEXTURE_HEIGHT);
+    mips.mip_levels = TOO_MANY_MIPS;
+    let mut layers = texture_info_new(TEXTURE_WIDTH, TEXTURE_HEIGHT);
+    layers.array_layers = TOO_MANY_LAYERS;
+    let mut none = texture_info_new(TEXTURE_WIDTH, TEXTURE_HEIGHT);
+    none.mip_levels = 0;
+    let good = texture_info_new(TEXTURE_WIDTH, TEXTURE_HEIGHT);
+    if texture_error(in d, flat) == Kind::InvalidDesc
+        && texture_error(in d, mips) == Kind::InvalidDesc
+        && texture_error(in d, layers) == Kind::InvalidDesc
+        && texture_error(in d, none) == Kind::InvalidDesc
+        && texture_error(in d, good) == 0
+    {
+        pass(in "texture: invalid descriptors are typed errors")
+    } else {
+        fail_check(in "texture: invalid descriptors are typed errors")
+    }
+}
+
+// Exercises an allocator that is not borrowed across any raising call: each
+// operation reports its failure as a status, so the owner is still here to be
+// destroyed on every path.
+fn exercise_allocator(in d: Device, inout a: CommandAllocator, kind: u32) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let one = allocator_ensure_buffers(in d, inout a, ALLOCATOR_BUFFERS);
+    let again = allocator_ensure_buffers(in d, inout a, ALLOCATOR_BUFFERS - 1);
+    let first = allocator_events(in d, inout a, ALLOCATOR_EVENTS);
+    let fewer = allocator_events(in d, inout a, ALLOCATOR_EVENTS - 2);
+    let reset = allocator_reset(in d, in a);
+    let count = allocator_buffer_count(in a);
+    is_ok(one)
+        && is_ok(again)
+        && is_ok(first)
+        && is_ok(fewer)
+        && is_ok(reset)
+        && count == ALLOCATOR_BUFFERS
+        && allocator_kind(in a) == kind
+        && allocator_family(in a) < 64
+}
+
+fn check_allocator(in d: Device, kind: u32, in name: Str) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let ok = handle Fail[VkError] in {
+        let mut a = allocator_create(in d, kind);
+        let ok = exercise_allocator(in d, inout a, kind);
+        allocator_destroy(in d, sink a);
+        ok
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    };
+    if ok {
+        pass(in name)
+    } else {
+        fail_check(in name)
+    }
+}
+
+fn run() -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[VkError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ] {
+    let d = open(in config_default());
+    let mut ok = check_device(in d);
+    ok = check_buffer(in d) && ok;
+    ok = check_buffer_errors(in d) && ok;
+    ok = check_texture(in d) && ok;
+    ok = check_depth_stencil(in d) && ok;
+    ok = check_texture_errors(in d) && ok;
+    ok = check_allocator(in d, QUEUE_DIRECT, in "allocator: direct queue") && ok;
+    ok = check_allocator(in d, QUEUE_COMPUTE, in "allocator: compute queue") && ok;
+    ok = check_allocator(in d, QUEUE_COPY, in "allocator: copy queue") && ok;
+    close(in d);
+    ok
+}
+
+fn main() -> i64 eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                if run() { EXIT_OK } else { EXIT_FAILED }
+            } with {
+                return status => status,
+                raise(_, _) => EXIT_FAILED,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => EXIT_FAILED,
+        }
+    } with {
+        return status => status,
+        raise(_, _) => EXIT_FAILED,
+    }
+}

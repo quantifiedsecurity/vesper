@@ -1,0 +1,169 @@
+"""Check the Lean model of Kinetic: greedy colouring disjointness and Morton interleaving.
+
+lean/KineticColoring.lean models the greedy constraint colouring (single-body, pair and k-body
+batches) and the 10-bit and 21-bit Morton codes over `Nat`, with the tie-broken LBVH sort key.
+This task audits the source as text (model identity, every theorem declared and its axioms
+printed, no proof escape hatch), compiles it, which kernel-checks every proof, and audits the
+`#print axioms` report. The theorems are about the model, not about the Vesper package or `f32`
+arithmetic. Lean comes from `VESPER_LEAN`, `.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "root_path", "scratch_dir")
+
+_MODEL_FILE = "KineticColoring"
+_MODEL_ID = "vesper.kinetic.coloring-morton-model/3"
+_MODEL_CLAIM = "Lean model of greedy colouring and Morton codes; proofs cover the model, not Rust"
+
+# Theorems whose axioms the file prints, in file order.
+_PRINTED = [
+    "colorAll_pairwise_disjoint",
+    "colorAll_constraints",
+    "same_color_constraints_disjoint_bodies",
+    "colorAllSets_pairwise_disjoint",
+    "colorAllSets_constraints",
+    "same_color_sets_disjoint_bodies",
+    "colorAll_eq_colorAllSets",
+    "morton_deinterleave_interleave",
+    "morton_10bit_roundtrip",
+    "morton_10bit_injective",
+    "interleave_lt",
+    "morton_21bit_roundtrip",
+    "morton_21bit_injective",
+    "morton_21bit_lt",
+    "sorted_prefix_between",
+    "monotone_keys_prefix_range",
+    "augKey_lt_iff",
+    "augKey_div",
+    "augKey_injective",
+]
+
+# Theorems that are declared and used, but whose axioms the file does not print.
+_DECLARED_ONLY = ["firstFree_not_mem"]
+_AXIOM_PRINT = "\n#print axioms "
+_AXIOM_LIST = " depends on axioms: ["
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_FORBIDDEN = ["sorry", "admit", "native_decide", "bv_decide", "ofReduceBool"]
+_WITHOUT_BODY = ["partial ", "unsafe "]
+
+# Remove `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    chars = list(source.elems())
+    out = []
+    depth = 0
+    skip = 0
+    in_line = False
+    for index in range(len(chars)):
+        if skip > 0:
+            skip -= 1
+            continue
+        char = chars[index]
+        if in_line:
+            if char == "\n":
+                in_line = False
+                out.append(char)
+            continue
+        pair = "".join(chars[index:index + 2])
+        if pair == "/-":
+            depth += 1
+            skip = 1
+        elif depth > 0 and pair == "-/":
+            depth -= 1
+            skip = 1
+        elif depth == 0 and pair == "--":
+            in_line = True
+        elif depth == 0:
+            out.append(char)
+    return "".join(out)
+
+def _declares(source: str, name: str) -> bool:
+    declaration = "theorem " + name
+    start = 0
+    for _ in range(len(source) + 1):
+        at = source.find(declaration, start)
+        if at < 0:
+            return False
+        after = source[at + len(declaration):at + len(declaration) + 1]
+        if after == "" or after in [" ", "\t", "\n", "\r"]:
+            return True
+        start = at + 1
+    return False
+
+def _audit(source: str) -> list:
+    path = "lean/%s.lean" % _MODEL_FILE
+    errors = []
+    if ("def modelId : String := \"%s\"" % _MODEL_ID) not in source:
+        errors.append("%s: missing model id %s" % (path, _MODEL_ID))
+    if ("\"%s\"" % _MODEL_CLAIM) not in source:
+        errors.append("%s: missing the claim boundary" % path)
+    printed = len(source.split(_AXIOM_PRINT)) - 1
+    if printed != len(_PRINTED):
+        errors.append("%s: %d #print axioms lines, expected %d" % (path, printed, len(_PRINTED)))
+    for name in _PRINTED + _DECLARED_ONLY:
+        if not _declares(source, name):
+            errors.append("%s: missing theorem %s" % (path, name))
+    for name in _PRINTED:
+        if ("#print axioms %s\n" % name) not in source:
+            errors.append("%s: axioms of %s not printed" % (path, name))
+    code = _strip_comments(source)
+    for word in _FORBIDDEN + _WITHOUT_BODY:
+        if word in code:
+            errors.append("%s uses %s" % (path, word.strip()))
+    for line in code.splitlines():
+        if line.lstrip().startswith("axiom "):
+            errors.append("%s declares an axiom" % path)
+    return errors
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+def _compile(ctx: TaskContext, lean: str, lean_dir: str, out: str):
+    # Lean names the module after its path relative to the working directory.
+    result = command(ctx, lean, ["-o", out + "/" + _MODEL_FILE + ".olean", _MODEL_FILE + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        ctx.std.process.exit(1, "Lean model %s failed\n%s%s" % (_MODEL_FILE, result.stdout, result.stderr))
+    audited = 0
+    for line in result.stdout.splitlines():
+        _, found, rest = line.partition(_AXIOM_LIST)
+        if not found or not rest.endswith("]"):
+            ctx.std.process.exit(1, "Unexpected Lean output: " + line)
+        for axiom in rest[:-1].split(", "):
+            if axiom not in _STANDARD_AXIOMS:
+                ctx.std.process.exit(1, "Unapproved axiom %s in %s" % (axiom, line))
+        audited += 1
+    if audited != len(_PRINTED):
+        ctx.std.process.exit(1, "%s: %d axiom report lines, expected %d" % (_MODEL_FILE, audited, len(_PRINTED)))
+
+def _check_kinetic_lean_model(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    errors = _audit(ctx.std.fs.read_to_string("%s/%s.lean" % (lean_dir, _MODEL_FILE)))
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Kinetic Lean source audit passed\n")
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-kinetic-lean-")
+    _compile(ctx, lean, lean_dir, out)
+    ctx.std.io.stdout.write("Kinetic Lean model kernel-checked with standard axioms only\n")
+    return 0
+
+check_kinetic_lean_model = task(
+    kind = "check-kinetic-lean-model",
+    group = ["ci"],
+    summary = "Audit and kernel-check the Lean model of Kinetic colouring and Morton codes",
+    implementation = _check_kinetic_lean_model,
+)

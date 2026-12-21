@@ -1,0 +1,353 @@
+// Builds the `.vsys` fixtures of tests/fixtures/stage2_executable for targets the host cannot link, with the
+// compiler named by $VESPER and this program as the linker (`--linker`), and compares what the linker was asked
+// to compile and link with data/links.golden. One section of the golden per build: `== <target> <fixture>`, the
+// arguments of each call (directories dropped), and the first bytes of the object that was linked.
+// With $VESPER_LINK_RECORD set the program is that linker: it writes the file `-o` names, empty, and records the call.
+use @vesper-std/env::{arg_bytes, arg_count, current_exe_bytes, var, var_bytes};
+use @vesper-std/fs::{IoError, append_path, read_path, write_path, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{open, path};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const RECORD_VARIABLE: Str = "VESPER_LINK_RECORD";
+const PATH_VARIABLE: Str = "PATH";
+const HOME_VARIABLE: Str = "HOME";
+const BUILD_UI_VARIABLE: Str = "VESPER_BUILD_UI";
+const BUILD_UI_VALUE: Str = "simple";
+const NO_TEST_CACHE_VARIABLE: Str = "VESPER_NO_TEST_CACHE";
+const NO_TEST_CACHE_VALUE: Str = "1";
+const SCRATCH_PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 4194304;
+const FIXTURE_DIRECTORY: Str = "/tests/fixtures/stage2_executable/";
+const CALLS_FILE: Str = "/calls";
+const LINK_OBJECT_FILE: Str = "/link.o";
+const EXECUTABLE_FILE: Str = "/exe";
+const COMPILE_FLAG: Str = "-c";
+const OUTPUT_FLAG: Str = "-o";
+const HEAD_LABEL: Str = "head ";
+const HEADER_MARK: Str = "== ";
+// How many bytes of the linked object the golden holds: an ELF or Mach-O header up to its machine field.
+const HEAD_BYTES: u64 = 20;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_BASE: u8 = 16;
+const SLASH: u8 = 47;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+// The fewest builds the golden must hold (held: 30).
+const LEAST_CASES: u64 = 28;
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+fn golden() -> Str {
+    include_str("data/links.golden")
+}
+
+fn say(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// Whether two byte strings are equal.
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < a.len() {
+        if a.try_get(at).unwrap_or(0) != b.try_get(at).unwrap_or(1) {
+            return false;
+        }
+        at = at +% 1;
+    }
+    true
+}
+
+// ---- the linker ----
+
+// The part of `arg` after its last slash.
+fn push_name(inout line: ChunkSeq[u8], in arg: Slice[u8]) {
+    let mut start: u64 = 0;
+    let mut at: u64 = 0;
+    while at < arg.len() {
+        if arg.try_get(at).unwrap_or(0) == SLASH {
+            start = at +% 1;
+        }
+        at = at +% 1;
+    }
+    line.extend(in arg[start..arg.len()]);
+}
+
+fn join(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut joined = ChunkSeq::new[u8]();
+    joined.extend(in dir);
+    joined.extend(in name.as_bytes());
+    joined
+}
+
+// Records one call of the linker under `dir` and writes the file `-o` names. A link, which has no `-c`, also
+// keeps its first argument, the compiler's object.
+fn record(in dir: Slice[u8]) -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let count = arg_count();
+    let mut line = ChunkSeq::new[u8]();
+    let mut compile = false;
+    let mut output = ChunkSeq::new[u8]();
+    let mut first = ChunkSeq::new[u8]();
+    let mut after_output = false;
+    let mut at: u64 = 1;
+    while at < count {
+        let arg = match arg_bytes(at) {
+            Option::Some(arg) => arg,
+            Option::None => return EXIT_FAILED,
+        };
+        if at > 1 {
+            line.push(SPACE);
+        } else {
+            first.extend(in arg.as_slice());
+        }
+        push_name(inout line, in arg.as_slice());
+        if same(in arg.as_slice(), in COMPILE_FLAG.as_bytes()) {
+            compile = true;
+        }
+        if after_output {
+            output.extend(in arg.as_slice());
+            after_output = false;
+        } else if same(in arg.as_slice(), in OUTPUT_FLAG.as_bytes()) {
+            after_output = true;
+        }
+        at = at +% 1;
+    }
+    line.push(LINE_FEED);
+    handle Fail[IoError] in {
+        let nothing = ChunkSeq::new[u8]();
+        write_path(in output.as_slice(), in nothing.as_slice());
+        append_path(in join(in dir, in CALLS_FILE).as_slice(), in line.as_slice());
+        if !compile {
+            let object = read_path(in first.as_slice());
+            write_path(in join(in dir, in LINK_OBJECT_FILE).as_slice(), in object.as_slice());
+        }
+        EXIT_PASSED
+    } with {
+        return code => code,
+        raise(_, _) => EXIT_FAILED,
+    }
+}
+
+// ---- the test ----
+
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    text.push(digits.try_get(widen_u64(byte / HEX_BASE)).unwrap_or(0));
+    text.push(digits.try_get(widen_u64(byte % HEX_BASE)).unwrap_or(0));
+}
+
+// The path of this program, which the compiler is told to link with.
+fn own_path() -> Option[String] eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        String::from_utf8(in current_exe_bytes().as_slice())
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+// What building `fixture` for `target` asked the linker to do, as the golden holds it, or nothing when the
+// build failed.
+fn build(in compiler: Str, in repo: Str, in target: Str, in fixture: Str) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let linker = match own_path() {
+        Option::Some(linker) => linker,
+        Option::None => return Option::None,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return Option::None,
+    };
+    let dir = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    let mut package = String::new();
+    package.push_str(in repo);
+    package.push_str(in FIXTURE_DIRECTORY);
+    package.push_str(in fixture);
+    let mut executable = String::new();
+    executable.push_str(in dir.as_str());
+    executable.push_str(in EXECUTABLE_FILE);
+    let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
+    good = good
+        && set_env(inout spec, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE) == Result::Ok(());
+    good = good && set_env(inout spec, in RECORD_VARIABLE, in dir.as_str()) == Result::Ok(());
+    good = good && pass_variable(inout spec, in PATH_VARIABLE);
+    good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    good = good && add_arg(inout spec, in "build") == Result::Ok(());
+    good = good && add_arg(inout spec, in "--target") == Result::Ok(());
+    good = good && add_arg(inout spec, in target) == Result::Ok(());
+    good = good && add_arg(inout spec, in "--linker") == Result::Ok(());
+    good = good && add_arg(inout spec, in linker.as_str()) == Result::Ok(());
+    good = good && add_arg(inout spec, in package.as_str()) == Result::Ok(());
+    good = good && add_arg(inout spec, in OUTPUT_FLAG) == Result::Ok(());
+    good = good && add_arg(inout spec, in executable.as_str()) == Result::Ok(());
+    if !good {
+        discard(sink spec);
+        return Option::None;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    let exited = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    if !exited {
+        return Option::None;
+    }
+    handle Fail[IoError] in {
+        let calls = read_path(in join(in dir.as_str().as_bytes(), in CALLS_FILE).as_slice());
+        let object = read_path(in join(in dir.as_str().as_bytes(), in LINK_OBJECT_FILE).as_slice());
+        let mut section = ChunkSeq::new[u8]();
+        section.extend(in calls.as_slice());
+        section.extend(in HEAD_LABEL.as_bytes());
+        let mut at: u64 = 0;
+        while at < HEAD_BYTES {
+            push_hex(inout section, object.as_slice().try_get(at).unwrap_or(0));
+            at = at +% 1;
+        }
+        section.push(LINE_FEED);
+        Option::Some(section)
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+// The end of the line that starts at `at`: the index of its line feed, or the end of the text.
+fn line_end(in text: Slice[u8], at: u64) -> u64 {
+    let mut stop = at;
+    while stop < text.len() && text.try_get(stop).unwrap_or(LINE_FEED) != LINE_FEED {
+        stop = stop +% 1;
+    }
+    stop
+}
+
+// Where the next section of the golden starts after the line at `from`, or the end of the text.
+fn next_section(in text: Slice[u8], from: u64) -> u64 {
+    let mark = HEADER_MARK.as_bytes();
+    let mut start = line_end(in text, from) +% 1;
+    while start < text.len() {
+        let end = start +% mark.len();
+        if end <= text.len() && same(in text[start..end], in mark) {
+            return start;
+        }
+        start = line_end(in text, start) +% 1;
+    }
+    text.len()
+}
+
+// The words of the header line `== <target> <fixture>` that starts at `at`.
+fn header_words(in text: Slice[u8], at: u64) -> Option[(String, String)] {
+    let first = at +% HEADER_MARK.len();
+    let end = line_end(in text, at);
+    let mut split = first;
+    while split < end && text.try_get(split).unwrap_or(SPACE) != SPACE {
+        split = split +% 1;
+    }
+    if split >= end {
+        return Option::None;
+    }
+    match String::from_utf8(in text[first..split]) {
+        Option::Some(target) => match String::from_utf8(in text[(split +% 1)..end]) {
+            Option::Some(fixture) => Option::Some((target, fixture)),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn drive() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let all = golden().as_bytes();
+    let mut compared: u64 = 0;
+    let mut failures: u64 = 0;
+    let mut at: u64 = 0;
+    while at < all.len() {
+        let next = next_section(in all, at);
+        let body = line_end(in all, at) +% 1;
+        match header_words(in all, at) {
+            Option::Some((target, fixture)) => {
+                compared = compared +% 1;
+                let expected = all[body..next];
+                match build(
+                    in compiler.as_str(),
+                    in repo.as_str(),
+                    in target.as_str(),
+                    in fixture.as_str(),
+                ) {
+                    Option::Some(section) => {
+                        if !same(in section.as_slice(), in expected) {
+                            failures = failures +% 1;
+                            say(in "differs: ");
+                            say(in target.as_str());
+                            say(in " ");
+                            say(in fixture.as_str());
+                            say(in "\n");
+                        }
+                    },
+                    Option::None => {
+                        failures = failures +% 1;
+                        say(in "no build: ");
+                        say(in target.as_str());
+                        say(in " ");
+                        say(in fixture.as_str());
+                        say(in "\n");
+                    },
+                }
+            },
+            Option::None => failures = failures +% 1,
+        }
+        at = next;
+    }
+    if failures != 0 || compared < LEAST_CASES {
+        say(in "cross-vsys: a build differed or too few were compared\n");
+        return EXIT_FAILED;
+    }
+    EXIT_PASSED
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match var_bytes(in RECORD_VARIABLE) {
+        Option::Some(dir) => record(in dir.as_slice()),
+        Option::None => drive(),
+    }
+}

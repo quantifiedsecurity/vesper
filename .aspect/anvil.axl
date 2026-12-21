@@ -909,6 +909,10 @@ test_kafka_anvil_oci = task(
 
 _VULKAN_SOURCE = "crates/vesper-ignis-vulkan/vesper/anvil"
 _VULKAN_CORE = "crates/vesper-ignis-vulkan/vesper/core"
+_VULKAN_DEVICE_PROBE = "crates/vesper-ignis-vulkan/vesper/device-probe"
+_VULKAN_VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
+_VULKAN_LAYER_INSERTED = 'Insert instance layer "' + _VULKAN_VALIDATION_LAYER + '"'
+_VULKAN_VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC", "SYNC-HAZARD"]
 _VULKAN_USAGE = "aspect ci test-vulkan-anvil -- [--compiler COMPILER] [--junit-dir DIR]"
 _VULKAN_ICD_DIRECTORY = "/usr/share/vulkan/icd.d"
 
@@ -928,6 +932,26 @@ def _lavapipe_icd(ctx):
             candidates.append(_VULKAN_ICD_DIRECTORY + "/" + name)
     _require(len(candidates) == 1, "Set VK_DRIVER_FILES to the installed lavapipe ICD")
     return candidates[0]
+
+def _run_device_probe(ctx, root, compiler, work, driver):
+    # The probe opens its device with the validation layer required and
+    # synchronization validation on. The loader log proves the layer was
+    # inserted, and any validation diagnostic fails the run even when every
+    # probe check passed.
+    probe = work + "/ignis-vulkan-device-probe"
+    _build(ctx, root, compiler, root + "/" + _VULKAN_DEVICE_PROBE, probe)
+    result = command(ctx, probe, [], work, {
+        "VK_DRIVER_FILES": driver,
+        "VK_INSTANCE_LAYERS": _VULKAN_VALIDATION_LAYER,
+        "VK_LOADER_DEBUG": "layer",
+        "VK_LAYER_VALIDATE_SYNC": "1",
+    }).stdout("piped").stderr("piped").spawn().wait_with_output()
+    ctx.std.io.stdout.write(result.stdout)
+    diagnostics = result.stderr
+    reported = [tag for tag in _VULKAN_VALIDATION_ERRORS if tag in diagnostics or tag in result.stdout]
+    if not result.status.success or _VULKAN_LAYER_INSERTED not in diagnostics or reported:
+        ctx.std.io.stderr.write(diagnostics)
+        ctx.std.process.exit(exit_code(result.status) or 1, "The Ignis Vulkan device probe failed or validation was missing or reported an error")
 
 def _run_native_probe(ctx, root, compiler, work, stage, source, executable, report):
     runner = work + "/vesper-anvil"
@@ -952,6 +976,7 @@ def _run_vulkan_anvil(ctx):
     # The device-free logic of the Ignis Vulkan backend runs its own unit tests.
     check(ctx, compiler, ["test", root + "/" + _VULKAN_CORE, "--no-cache"], root)
     work = scratch_dir(ctx, "vesper-anvil-vulkan-")
+    _run_device_probe(ctx, root, compiler, work, driver)
     stage = _stage_native_consumer(ctx, root, work, _VULKAN_SOURCE + "/consumer",
                                   "transfer", "vulkan", "vulkan-probe")
     ctx.std.fs.write(stage.consumer + "/driver-path", driver)

@@ -1,0 +1,186 @@
+// Replays diff.calls: each recorded call is made again with its recorded columns and must
+// leave the recorded status, output column and status words, word for word.
+use @vesper/kinetic::{diff_particle_run, rigid_diff_gradients, rigid_diff_simulate};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_words,
+    index,
+    matches,
+    name,
+    push_word,
+    push_words,
+};
+
+const FN_RIGID_SIMULATE: Str = "rigid_diff_simulate";
+const FN_RIGID_GRADIENTS: Str = "rigid_diff_gradients";
+const FN_PARTICLE_RUN: Str = "diff_particle_run";
+
+const LEAST_RIGID_SIMULATE: u64 = 30;
+const LEAST_RIGID_GRADIENTS: u64 = 5;
+const LEAST_PARTICLE_RUN: u64 = 30;
+
+// A separator between the tokens of a result.
+const TOKEN_SEPARATOR: u8 = 32;
+
+// Argument positions in a recorded call. Every call starts with the scene's
+// float and word inputs; the seeded calls add a seed vector before the two
+// output buffers.
+const ARG_FLOATS: u64 = 0;
+const ARG_WORDS: u64 = 1;
+const ARG_SIM_COLUMN: u64 = 2;
+const ARG_SIM_STATUS: u64 = 3;
+const ARG_SEEDS: u64 = 2;
+const ARG_SEEDED_COLUMN: u64 = 3;
+const ARG_SEEDED_STATUS: u64 = 4;
+
+fn golden() -> Str {
+    include_str("data/diff.calls")
+}
+
+fn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in function.as_bytes())
+}
+
+fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_words(in text[a..b])
+}
+
+fn arg_f64(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[f64] {
+    let w = arg_words(in text, in ix, c, i);
+    let mut r = ChunkSeq::new[f64]();
+    for k in 0..w.len() {
+        r.push(from_bits_f64(w.as_slice().try_get(k).unwrap_or(0)));
+    }
+    r
+}
+
+fn push_f64_words(inout got: ChunkSeq[u8], in items: Slice[f64]) {
+    let mut w = ChunkSeq::new[u64]();
+    for k in 0..items.len() {
+        w.push(to_bits_f64(items.try_get(k).unwrap_or(0.0)));
+    }
+    push_words(inout got, in w.as_slice());
+}
+
+fn push_separator(inout got: ChunkSeq[u8]) {
+    got.push(TOKEN_SEPARATOR);
+}
+
+// The call's result as the golden writes it: the status, then the two columns as left.
+fn finish(
+    inout got: ChunkSeq[u8],
+    code: u64,
+    in column: Slice[f64],
+    in st: Slice[u64],
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+) -> bool {
+    got.clear();
+    push_word(inout got, code);
+    push_separator(inout got);
+    push_f64_words(inout got, in column);
+    push_separator(inout got);
+    push_words(inout got, in st);
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn check_rigid_simulate(
+    inout got: ChunkSeq[u8],
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+) -> bool {
+    let sf = arg_f64(in text, in ix, c, ARG_FLOATS);
+    let su = arg_words(in text, in ix, c, ARG_WORDS);
+    let mut column = arg_f64(in text, in ix, c, ARG_SIM_COLUMN);
+    let mut st = arg_words(in text, in ix, c, ARG_SIM_STATUS);
+    let code = rigid_diff_simulate(
+        in sf.as_slice(),
+        in su.as_slice(),
+        inout column.as_slice_mut(),
+        inout st.as_slice_mut(),
+    );
+    finish(inout got, code, in column.as_slice(), in st.as_slice(), in text, in ix, c)
+}
+
+fn check_rigid_gradients(
+    inout got: ChunkSeq[u8],
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+) -> bool {
+    let sf = arg_f64(in text, in ix, c, ARG_FLOATS);
+    let su = arg_words(in text, in ix, c, ARG_WORDS);
+    let seeds = arg_f64(in text, in ix, c, ARG_SEEDS);
+    let mut column = arg_f64(in text, in ix, c, ARG_SEEDED_COLUMN);
+    let mut st = arg_words(in text, in ix, c, ARG_SEEDED_STATUS);
+    let code = rigid_diff_gradients(
+        in sf.as_slice(),
+        in su.as_slice(),
+        in seeds.as_slice(),
+        inout column.as_slice_mut(),
+        inout st.as_slice_mut(),
+    );
+    finish(inout got, code, in column.as_slice(), in st.as_slice(), in text, in ix, c)
+}
+
+fn check_particle_run(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let sf = arg_f64(in text, in ix, c, ARG_FLOATS);
+    let su = arg_words(in text, in ix, c, ARG_WORDS);
+    let seeds = arg_f64(in text, in ix, c, ARG_SEEDS);
+    let mut column = arg_f64(in text, in ix, c, ARG_SEEDED_COLUMN);
+    let mut st = arg_words(in text, in ix, c, ARG_SEEDED_STATUS);
+    let code = diff_particle_run(
+        in sf.as_slice(),
+        in su.as_slice(),
+        in seeds.as_slice(),
+        inout column.as_slice_mut(),
+        inout st.as_slice_mut(),
+    );
+    finish(inout got, code, in column.as_slice(), in st.as_slice(), in text, in ix, c)
+}
+
+fn replay(in function: Str, least: u64) -> bool {
+    let recorded = golden();
+    let text = recorded.as_bytes();
+    let ix = index(in text);
+    let mut got = ChunkSeq::new[u8]();
+    let mut seen: u64 = 0;
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if is_call_of(in text, c, in function) {
+            seen = seen +% 1;
+            let ok = if function == FN_RIGID_SIMULATE {
+                check_rigid_simulate(inout got, in text, in ix, c)
+            } else if function == FN_RIGID_GRADIENTS {
+                check_rigid_gradients(inout got, in text, in ix, c)
+            } else {
+                check_particle_run(inout got, in text, in ix, c)
+            };
+            all_match = all_match && ok;
+        }
+    }
+    all_match && seen >= least
+}
+
+// The exit status of a replay that found a mismatch.
+const EXIT_MISMATCH: u64 = 1;
+
+pub fn main() -> u64 {
+    let simulated = replay(in FN_RIGID_SIMULATE, LEAST_RIGID_SIMULATE);
+    let gradients = replay(in FN_RIGID_GRADIENTS, LEAST_RIGID_GRADIENTS);
+    let particles = replay(in FN_PARTICLE_RUN, LEAST_PARTICLE_RUN);
+    if simulated && gradients && particles {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
+}

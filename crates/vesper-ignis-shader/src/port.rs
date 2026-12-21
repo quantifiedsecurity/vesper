@@ -1,143 +1,196 @@
-//! Bridge between the Rust `vesper-ignis-shader` API and the Vesper port in `vesper/src/lib.ves`.
+//! Bridge between the Rust `vesper-ignis-shader` API and the Vesper library in `vesper/src`.
 
-use crate::{Error, WireRecord};
+use crate::artifact::{Target, WireRecord};
+use crate::{Error, Targets};
 
 #[rustfmt::skip]
 #[allow(dead_code, clippy::all)]
 #[path = "../port/binding.rs"]
-mod binding;
+pub(crate) mod binding;
 
-const REQ_OK: u64 = 0;
-const REQ_BAD_SOURCE: u64 = 1;
-const REQ_BAD_ENTRY_COUNT: u64 = 2;
+pub(crate) use binding::{
+    SELECT_PORTABLE, SELECT_VULKAN, SELECT_VULKAN_HEAP, bundle_key, cache_checksum,
+    cache_entry_valid, cache_file_name, guest_identity, request_key, selection_argument,
+};
 
-const STAGE_COMPUTE: u64 = 1;
-const STAGE_VERTEX: u64 = 2;
-const STAGE_FRAGMENT: u64 = 3;
-const STAGE_MESH: u64 = 4;
-const STAGE_AMPLIFICATION: u64 = 5;
-const STAGE_RAYGEN: u64 = 6;
-const STAGE_CLOSEST_HIT: u64 = 7;
-const STAGE_ANY_HIT: u64 = 8;
-const STAGE_MISS: u64 = 9;
-const STAGE_INTERSECTION: u64 = 10;
-const STAGE_CALLABLE: u64 = 11;
+/// Bytes of the checksum at the head of a cache file.
+pub(crate) const CACHE_HEADER: usize = binding::CACHE_HEADER as usize;
 
-const ERR_MISALIGNED: u64 = 100;
-const ERR_VERSION: u64 = 101;
-const ERR_INST_LEN: u64 = 102;
-const ERR_ENTRY_POINT: u64 = 103;
-const ERR_UNSUPPORTED_STAGE: u64 = 104;
-const ERR_DUPLICATE_ENTRY: u64 = 105;
+/// The bytes of a status or length word in a decoded frame.
+const FRAME_WORD: usize = size_of::<u32>();
 
-const FRAME_OK: u64 = 0;
+/// One target of a decoded bundle.
+#[derive(Debug)]
+pub(crate) struct Decoded {
+    pub target: Target,
+    pub reflection: Vec<u8>,
+    pub code: Vec<Vec<u8>>,
+}
 
-const FRAME_EMPTY: u64 = 3;
+fn entry_error() -> Error {
+    Error::Request("invalid or repeated shader entry")
+}
 
-pub(crate) fn validate_request(source: &str, entries: &[&str]) -> Result<(), Error> {
-    if source.is_empty() || source.len() > crate::MAX_SOURCE || source.contains('\0') {
-        return Err(Error::Request("invalid shader source size or embedded NUL"));
-    }
-    if !(1..=crate::MAX_ENTRIES).contains(&entries.len()) {
-        return Err(Error::Request("invalid shader entry count"));
-    }
-    for entry in entries {
-        if entry.is_empty() || entry.len() > crate::MAX_ENTRY {
-            return Err(Error::Request("invalid or repeated shader entry"));
-        }
-    }
+/// Whether the entry list is within the library's count and name-length
+/// limits, so that packing it allocates a bounded buffer.
+fn entries_in_bounds(entries: &[&str]) -> bool {
+    entries.len() <= binding::MAX_ENTRIES as usize
+        && entries
+            .iter()
+            .all(|entry| entry.len() <= binding::MAX_ENTRY as usize)
+}
+
+/// The entry names as the Vesper library reads them: each behind a
+/// four-byte little-endian length. The caller has checked the bounds.
+fn pack_entries(entries: &[&str]) -> Vec<u8> {
     let mut packed = Vec::new();
     for entry in entries {
-        let len = u32::try_from(entry.len())
-            .map_err(|_| Error::Request("invalid or repeated shader entry"))?;
+        let len = entry.len() as u32;
         packed.extend_from_slice(&len.to_le_bytes());
         packed.extend_from_slice(entry.as_bytes());
     }
-    match binding::validate_request(source.as_bytes(), &packed, entries.len() as u64) {
-        REQ_OK => Ok(()),
-        REQ_BAD_SOURCE => Err(Error::Request("invalid shader source size or embedded NUL")),
-        REQ_BAD_ENTRY_COUNT => Err(Error::Request("invalid shader entry count")),
-        _ => Err(Error::Request("invalid or repeated shader entry")),
+    packed
+}
+
+/// Check a request and return its packed entry names. A list outside the
+/// limits is answered without packing it, so the source is still checked
+/// first.
+pub(crate) fn validate_request(source: &str, entries: &[&str]) -> Result<Vec<u8>, Error> {
+    let in_bounds = entries_in_bounds(entries);
+    let packed = if in_bounds {
+        pack_entries(entries)
+    } else {
+        Vec::new()
+    };
+    let status = binding::validate_request(source.as_bytes(), &packed, entries.len() as u64);
+    match status {
+        binding::REQ_BAD_SOURCE => {
+            Err(Error::Request("invalid shader source size or embedded NUL"))
+        }
+        _ if entries.len() > binding::MAX_ENTRIES as usize => {
+            Err(Error::Request("invalid shader entry count"))
+        }
+        _ if !in_bounds => Err(entry_error()),
+        binding::REQ_OK => Ok(packed),
+        binding::REQ_BAD_ENTRY_COUNT => Err(Error::Request("invalid shader entry count")),
+        _ => Err(entry_error()),
     }
 }
 
-pub(crate) fn accepts_reflected_stage(stage: &str, reported: Option<&serde_json::Value>) -> bool {
-    binding::accepts_reflected_stage(
-        stage.as_bytes(),
-        reported
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .as_bytes(),
-        reported.is_some(),
-    )
+/// The stage name the Vesper library reports for a stage code.
+#[cfg(test)]
+fn stage_name(code: u64) -> Option<&'static str> {
+    Some(match code {
+        binding::STAGE_COMPUTE => "compute",
+        binding::STAGE_VERTEX => "vertex",
+        binding::STAGE_FRAGMENT => "fragment",
+        binding::STAGE_MESH => "mesh",
+        binding::STAGE_AMPLIFICATION => "amplification",
+        binding::STAGE_RAYGEN => "raygeneration",
+        binding::STAGE_CLOSEST_HIT => "closesthit",
+        binding::STAGE_ANY_HIT => "anyhit",
+        binding::STAGE_MISS => "miss",
+        binding::STAGE_INTERSECTION => "intersection",
+        binding::STAGE_CALLABLE => "callable",
+        _ => return None,
+    })
 }
 
+/// The error a failed SPIR-V check reports.
+fn spirv_error(code: u64) -> Error {
+    Error::Artifact(match code {
+        binding::ERR_MISALIGNED => "misaligned SPIR-V",
+        binding::ERR_VERSION => "expected SPIR-V 1.6",
+        binding::ERR_INST_LEN => "invalid SPIR-V instruction length",
+        binding::ERR_ENTRY_POINT => "invalid OpEntryPoint",
+        binding::ERR_UNSUPPORTED_STAGE => "unsupported SPIR-V stage",
+        binding::ERR_DUPLICATE_ENTRY => "duplicate SPIR-V entry",
+        _ => "missing SPIR-V entry",
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
-    match binding::check_spirv(bytes, entry.as_bytes()) {
-        STAGE_COMPUTE => Ok("compute"),
-        STAGE_VERTEX => Ok("vertex"),
-        STAGE_FRAGMENT => Ok("fragment"),
-        STAGE_MESH => Ok("mesh"),
-        STAGE_AMPLIFICATION => Ok("amplification"),
-        STAGE_RAYGEN => Ok("raygeneration"),
-        STAGE_CLOSEST_HIT => Ok("closesthit"),
-        STAGE_ANY_HIT => Ok("anyhit"),
-        STAGE_MISS => Ok("miss"),
-        STAGE_INTERSECTION => Ok("intersection"),
-        STAGE_CALLABLE => Ok("callable"),
-        ERR_MISALIGNED => Err(Error::Artifact("misaligned SPIR-V")),
-        ERR_VERSION => Err(Error::Artifact("expected SPIR-V 1.6")),
-        ERR_INST_LEN => Err(Error::Artifact("invalid SPIR-V instruction length")),
-        ERR_ENTRY_POINT => Err(Error::Artifact("invalid OpEntryPoint")),
-        ERR_UNSUPPORTED_STAGE => Err(Error::Artifact("unsupported SPIR-V stage")),
-        ERR_DUPLICATE_ENTRY => Err(Error::Artifact("duplicate SPIR-V entry")),
-        _ => Err(Error::Artifact("missing SPIR-V entry")),
+    let code = binding::check_spirv(bytes, entry.as_bytes());
+    stage_name(code).ok_or_else(|| spirv_error(code))
+}
+
+/// The error a failed assembly reports for a status word of the frame.
+fn decode_error(status: u64) -> Error {
+    match status {
+        binding::DECODE_SELECTION => Error::Request("invalid target selection"),
+        binding::DECODE_PROTOCOL => Error::Artifact("unknown Slang protocol"),
+        binding::DECODE_TRUNCATED => Error::Artifact("truncated Slang artifact"),
+        binding::DECODE_EMPTY => Error::Artifact("empty Slang artifact"),
+        binding::DECODE_REFLECTION => Error::Artifact("invalid Slang reflection"),
+        binding::DECODE_ENTRY_COUNT => Error::Artifact("wrong shader entry count"),
+        binding::DECODE_ENTRY_NAME => Error::Artifact("unexpected shader entry"),
+        binding::DECODE_SOURCE => Error::Artifact("invalid cross-target source"),
+        binding::DECODE_STAGE => Error::Artifact("shader stage mismatch"),
+        binding::DECODE_TRAILING => Error::Artifact("trailing Slang bytes"),
+        other => spirv_error(other),
     }
 }
 
-pub(crate) fn bundle_body(data: &[u8]) -> Result<&[u8], Error> {
-    match binding::bundle_header(data) {
-        0 => Err(Error::Artifact("unknown Slang protocol")),
-        start => data
-            .get(start as usize..)
-            .ok_or(Error::Artifact("truncated Slang artifact")),
+/// A cursor over the frame `decode_bundle` returns.
+struct Frame<'a>(&'a [u8]);
+
+impl<'a> Frame<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
+        let (head, rest) = self
+            .0
+            .split_at_checked(len)
+            .ok_or(Error::Artifact("truncated Slang artifact"))?;
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn word(&mut self) -> Result<u64, Error> {
+        let bytes = self.take(FRAME_WORD)?;
+        Ok(u64::from(u32::from_le_bytes(bytes.try_into().map_err(
+            |_| Error::Artifact("truncated Slang artifact"),
+        )?)))
+    }
+
+    fn blob(&mut self) -> Result<Vec<u8>, Error> {
+        let len = self.word()? as usize;
+        Ok(self.take(len)?.to_vec())
     }
 }
 
-#[test]
-fn whole_bundle_rejects_wrapping_counts_and_incomplete_records() {
-    let mut data = b"IGNIS01\0".to_vec();
-    assert_ne!(binding::check_bundle_framing(&data, 1, u64::MAX), FRAME_OK);
-    assert_ne!(binding::check_bundle_framing(&data, 1 << 63, 1), FRAME_OK);
-    assert_ne!(binding::bundle_blob(&data, u64::MAX).status, FRAME_OK);
-    for _ in 0..3 {
-        for _ in 0..3 {
-            assert_ne!(binding::check_bundle_framing(&data, 3, 2), FRAME_OK);
-            data.extend_from_slice(&1u32.to_le_bytes());
-            data.push(1);
-        }
+/// Assemble the bundle of one Slang run in the Vesper library.
+pub(crate) fn decode_bundle(
+    data: &[u8],
+    entries: &[&str],
+    selection: Targets,
+) -> Result<Vec<Decoded>, Error> {
+    let packed = pack_entries(entries);
+    let frame = binding::decode_bundle(data, &packed, entries.len() as u64, selection.selection());
+    let mut frame = Frame(&frame);
+    let status = frame.word()?;
+    if status != binding::DECODE_OK {
+        return Err(decode_error(status));
     }
-    assert_eq!(binding::check_bundle_framing(&data, 3, 2), FRAME_OK);
-    data.push(0);
-    assert_ne!(binding::check_bundle_framing(&data, 3, 2), FRAME_OK);
-}
-
-pub(crate) fn blob<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
-    let part = binding::bundle_blob(data, 0);
-    match part.status {
-        FRAME_OK => {
-            let (prefix, rest) = data
-                .split_at_checked(part.end as usize)
-                .ok_or(Error::Artifact("truncated Slang artifact"))?;
-            let bytes = prefix
-                .get(part.start as usize..)
-                .ok_or(Error::Artifact("truncated Slang artifact"))?;
-            *data = rest;
-            Ok(bytes)
-        }
-        FRAME_EMPTY => Err(Error::Artifact("empty Slang artifact")),
-        _ => Err(Error::Artifact("truncated Slang artifact")),
+    let mut decoded = Vec::new();
+    for _ in 0..frame.word()? {
+        let target = match frame.word()? {
+            binding::TARGET_SPIRV => Target::Spirv,
+            binding::TARGET_HLSL => Target::Hlsl,
+            binding::TARGET_METAL => Target::Metal,
+            _ => return Err(Error::Artifact("unknown Slang protocol")),
+        };
+        let reflection = frame.blob()?;
+        let code = entries
+            .iter()
+            .map(|_| frame.blob())
+            .collect::<Result<_, _>>()?;
+        decoded.push(Decoded {
+            target,
+            reflection,
+            code,
+        });
     }
+    Ok(decoded)
 }
 
 pub(crate) fn verify_wire_record(reflection_json: &[u8], expected: &WireRecord<'_>) -> bool {
@@ -166,14 +219,59 @@ pub(crate) fn verify_wire_record(reflection_json: &[u8], expected: &WireRecord<'
     )
 }
 
+/// Whether `reported`, the `stage` key of an entry point, agrees with the
+/// stage checked from the SPIR-V (the test reference passes a JSON value).
+#[cfg(test)]
+pub(crate) fn accepts_reflected_stage(stage: &str, reported: Option<&serde_json::Value>) -> bool {
+    binding::accepts_reflected_stage(
+        stage.as_bytes(),
+        reported
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .as_bytes(),
+        reported.is_some(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn bundle_body(data: &[u8]) -> Result<&[u8], Error> {
+    match binding::bundle_header(data) {
+        0 => Err(Error::Artifact("unknown Slang protocol")),
+        start => data
+            .get(start as usize..)
+            .ok_or(Error::Artifact("truncated Slang artifact")),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn blob<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let part = binding::bundle_blob(data, 0);
+    match part.status {
+        binding::FRAME_OK => {
+            let (prefix, rest) = data
+                .split_at_checked(part.end as usize)
+                .ok_or(Error::Artifact("truncated Slang artifact"))?;
+            let bytes = prefix
+                .get(part.start as usize..)
+                .ok_or(Error::Artifact("truncated Slang artifact"))?;
+            *data = rest;
+            Ok(bytes)
+        }
+        binding::FRAME_EMPTY => Err(Error::Artifact("empty Slang artifact")),
+        _ => Err(Error::Artifact("truncated Slang artifact")),
+    }
+}
+
 #[cfg(test)]
 mod differential_tests {
     use super::*;
-    use crate::artifact::{
-        accepts_reflected_stage_rust, blob_rust, bundle_body_rust, check_spirv_rust,
-        matches_reflection_rust,
+    use crate::Targets;
+    use crate::WireField;
+    use crate::reference::{
+        accepts_reflected_stage_rust, blob_rust, bundle_body_rust, cache_entry_valid_rust,
+        check_spirv_rust, decode_rust, matches_reflection_rust, request_key_rust,
+        validate_request_rust,
     };
-    use crate::{MAX_ENTRIES, MAX_ENTRY, MAX_SOURCE, WireField, validate_request_rust};
     use serde_json::{Value, json};
     use spirv::{ExecutionModel, Op};
     use std::hint::black_box;
@@ -184,11 +282,16 @@ mod differential_tests {
     const OPCODE_BITS: u32 = 16;
     const UNSUPPORTED_MODEL: u32 = 9999;
     const MAGIC: &[u8] = b"IGNIS01\0";
+    const MAX_SOURCE: usize = binding::MAX_SOURCE as usize;
+    const MAX_ENTRY: usize = binding::MAX_ENTRY as usize;
+    const MAX_ENTRIES: usize = binding::MAX_ENTRIES as usize;
 
     const ABBA_WARMUP: usize = 200;
     const ABBA_EPOCHS: usize = 11;
     const ABBA_ITERS_FAST: usize = 20_000;
     const ABBA_ITERS_WIRE: usize = 5_000;
+    const ABBA_SOURCE_BYTES: usize = 4096;
+    const ABBA_CACHE_BYTES: usize = 1 << 16;
 
     fn req_eq(a: &Result<(), Error>, b: &Result<(), Error>) -> bool {
         match (a, b) {
@@ -244,6 +347,42 @@ mod differential_tests {
     }
 
     #[test]
+    fn whole_bundle_rejects_wrapping_counts_and_incomplete_records() {
+        let mut data = b"IGNIS01\0".to_vec();
+        assert_ne!(
+            binding::check_bundle_framing(&data, 1, u64::MAX),
+            binding::FRAME_OK
+        );
+        assert_ne!(
+            binding::check_bundle_framing(&data, 1 << 63, 1),
+            binding::FRAME_OK
+        );
+        assert_ne!(
+            binding::bundle_blob(&data, u64::MAX).status,
+            binding::FRAME_OK
+        );
+        for _ in 0..3 {
+            for _ in 0..3 {
+                assert_ne!(
+                    binding::check_bundle_framing(&data, 3, 2),
+                    binding::FRAME_OK
+                );
+                data.extend_from_slice(&1u32.to_le_bytes());
+                data.push(1);
+            }
+        }
+        assert_eq!(
+            binding::check_bundle_framing(&data, 3, 2),
+            binding::FRAME_OK
+        );
+        data.push(0);
+        assert_ne!(
+            binding::check_bundle_framing(&data, 3, 2),
+            binding::FRAME_OK
+        );
+    }
+
+    #[test]
     fn differential_validate_request_matches_rust() {
         let ok_source = "RWStructuredBuffer<float4> out; [shader(\"compute\")] void main() {}";
         let max_source = "a".repeat(MAX_SOURCE);
@@ -281,7 +420,7 @@ mod differential_tests {
 
         for (i, (source, entries)) in cases.iter().enumerate() {
             let rust = validate_request_rust(source, entries);
-            let vesper = validate_request(source, entries);
+            let vesper = validate_request(source, entries).map(drop);
             assert!(
                 req_eq(&rust, &vesper),
                 "validate_request mismatch on case {i}: rust={rust:?}, vesper={vesper:?}"
@@ -852,6 +991,87 @@ mod differential_tests {
                 let _ = black_box(verify_wire_record(
                     black_box(&reflection_bytes),
                     black_box(&record),
+                ));
+            },
+        );
+
+        let compute = words_to_bytes(&{
+            let mut w = spirv_header(spirv::MAGIC_NUMBER, VERSION_1_6, 0);
+            w.extend(entry_point_words(
+                ExecutionModel::GLCompute as u32,
+                b"integrate",
+                true,
+            ));
+            w
+        });
+        let reflection_text = reflection.to_string();
+        let mut assembled = MAGIC.to_vec();
+        for part in [reflection_text.as_bytes(), compute.as_slice()] {
+            assembled.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            assembled.extend_from_slice(part);
+        }
+        abba_measure(
+            "decode_bundle",
+            ABBA_ITERS_WIRE,
+            || {
+                let _ = black_box(decode_rust(
+                    black_box(&assembled),
+                    black_box(&["integrate"]),
+                    black_box(Targets::Vulkan),
+                ));
+            },
+            || {
+                let _ = black_box(decode_bundle(
+                    black_box(&assembled),
+                    black_box(&["integrate"]),
+                    black_box(Targets::Vulkan),
+                ));
+            },
+        );
+
+        let identity = blake3::hash(b"guest");
+        let long_source = "x".repeat(ABBA_SOURCE_BYTES);
+        let packed = pack_entries(&entries);
+        abba_measure(
+            "request_key",
+            ABBA_ITERS_WIRE,
+            || {
+                let _ = black_box(request_key_rust(
+                    black_box(&identity),
+                    black_box("vulkan"),
+                    black_box(&long_source),
+                    black_box(&entries),
+                ));
+            },
+            || {
+                let _ = black_box(request_key(
+                    black_box(identity.as_bytes()),
+                    black_box(SELECT_VULKAN),
+                    black_box(long_source.as_bytes()),
+                    black_box(&packed),
+                    black_box(entries.len() as u64),
+                ));
+            },
+        );
+
+        let data = vec![0x5au8; ABBA_CACHE_BYTES];
+        let mut cached = blake3::keyed_hash(identity.as_bytes(), &data)
+            .as_bytes()
+            .to_vec();
+        cached.extend_from_slice(&data);
+        abba_measure(
+            "cache_entry_valid",
+            ABBA_ITERS_WIRE,
+            || {
+                let _ = black_box(cache_entry_valid_rust(
+                    black_box(&identity),
+                    black_box(&cached),
+                ));
+            },
+            || {
+                let _ = black_box(cache_entry_valid(
+                    black_box(identity.as_bytes()),
+                    black_box(&cached),
                 ));
             },
         );

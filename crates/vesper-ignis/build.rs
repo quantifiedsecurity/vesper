@@ -35,63 +35,8 @@ fn main() {
     if std::fs::read_to_string(&joined).ok().as_deref() != Some(source.as_str()) {
         std::fs::write(&joined, &source).expect("write the joined Vesper library");
     }
-    let port = vesper_port_harness::Port::new("ignis", &joined)
+    vesper_port_harness::Port::new("ignis", &joined)
         .binding("port/binding.rs")
-        .rust_types("crate::port::ffi");
-    #[cfg(feature = "vesper-port-divergent")]
-    let port = EDITS
-        .iter()
-        .fold(port, |port, (_, from, to)| port.edit(from, to));
-    port.build();
+        .rust_types("crate::port::ffi")
+        .build();
 }
-
-/// The divergence edits, one per ported module: (module, from, to). The
-/// test each must fail is in tests/divergence.rs (BUILD.bazel mirrors the
-/// edits; port/check.sh runs the check under Cargo).
-#[cfg(feature = "vesper-port-divergent")]
-const EDITS: &[(&str, &str, &str)] = &[
-    // d3d12: NON_PIXEL_SHADING also covers pixel shading.
-    (
-        "d3d12",
-        "bits = bits | SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING;",
-        "bits = bits | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;",
-    ),
-    // graph: overlapping uses with different explicit layouts are accepted.
-    (
-        "graph",
-        "let differ = a.has_layout && b.has_layout && a.layout != b.layout;",
-        "let differ = false;",
-    ),
-    // scene: a reduction overwrites the level it is still reading.
-    ("scene", "destination: next", "destination: base"),
-    // plan: a buffer write no longer orders after the previous writer.
-    (
-        "plan",
-        "has_other: has_prior && access_is_write(access),",
-        "has_other: false,",
-    ),
-    // plan (assembly): every planner signal is one fence value too high.
-    (
-        "assemble",
-        "b: get64(in value_of, p)",
-        "b: wrapping_add(get64(in value_of, p), 1)",
-    ),
-    // multi_backend: COPY maps to the Metal dispatch stage, not blit.
-    (
-        "multi_backend",
-        "r#out = r#out | blit;",
-        "r#out = r#out | dispatch;",
-    ),
-    // lifecycle: a completion at the observed value is not stale.
-    (
-        "lifecycle",
-        "if value <= get64(in l.observed, index) {",
-        "if value < get64(in l.observed, index) {",
-    ),
-    // recording: the first-queue-only mode publishes every queue.
-    (
-        "recording",
-        "let keep: u64 = if mode == SubmitMode::AcceptFirstQueueUncertain {",
-        "let keep: u64 = if mode == SubmitMode::StallUncertain {",
-    ),
-];

@@ -1,0 +1,107 @@
+"""Apply inliner words to a parked walk file through the exe builder's guest, across chunk boundaries."""
+
+load("./lib/binary-fixture.axl", "le", "write_bytes")
+load("./lib/process.axl", "capture", "check", "scratch_dir")
+
+_TRIPLE = "x86_64-unknown-linux-gnu"
+_OBJECT = "probe.o"
+_WALK = _OBJECT + ".walk"
+_WORDS = _OBJECT + ".words"
+_PENDING = _WALK + ".pending"
+_STATUS = "status"
+_PHASE = "inline-apply"
+_ENTRY = "fixture"
+_PARKED = "object 7"
+_REFUSED = "object 2\nmalformed walk file"
+_MISSING_WORDS = "object 4"
+_WORD = 8
+# The checkpoint's first words: version, name count, name table count.
+_HEADER_WORDS = [0, 1, 1]
+# Empty program and calls sections after the names.
+_EMPTY_SECTION_WORDS = 64
+# The encoder interns built-in type names too; the marker is the one
+# variable-length name that the checks replace.
+_MARKER = bytes("markword")
+_LARGE_NAME_BYTES = 2 * 1024 * 1024
+_LARGE_PATTERN = bytes("checkpoint-word-payload")
+
+def _checkpoint(name):
+    wire = bytes([])
+    for word in _HEADER_WORDS + [len(name)]:
+        wire += le(word, _WORD)
+    return wire + name + bytes([0] * (_EMPTY_SECTION_WORDS * _WORD))
+
+def _large_name():
+    # Starlark has no while loop: double the pattern until it is long enough.
+    name = _LARGE_PATTERN
+    for _ in range(_LARGE_NAME_BYTES):
+        if len(name) >= _LARGE_NAME_BYTES:
+            break
+        name += name
+    return name[:_LARGE_NAME_BYTES]
+
+def _marker_at(data):
+    for index in range(len(data) - len(_MARKER) + 1):
+        if data[index:index + len(_MARKER)] == _MARKER:
+            return index
+    fail("the marker is missing from the checkpoint")
+
+def _append(ctx, root, source, output, skip = 0, count = None):
+    """Append `source`, from byte `skip` (and `count` bytes), to `output` with dd."""
+    argv = ["if=" + source, "of=" + output, "bs=1", "skip=%d" % skip, "oflag=append", "conv=notrunc", "status=none"]
+    if count != None:
+        argv.append("count=%d" % count)
+    check(ctx, "dd", argv, root)
+
+def _apply(ctx, job, data, expected):
+    """One `inline-apply` run over `data`: its status must be `expected`, and its walk file is returned."""
+    write_bytes(ctx, job["walk"], data)
+    argv = ["run", "--dir", job["scratch"] + "::.", "--argv0", "exe-builder", job["builder"], _ENTRY, _TRIPLE, _OBJECT, _STATUS, _PHASE]
+    check(ctx, job["runtime"], argv, job["scratch"])
+    status = ctx.std.fs.read_to_string(job["scratch"] + "/" + _STATUS).strip()
+    if status != expected:
+        fail("inline-apply answered %r, expected %r" % (status, expected))
+    if ctx.std.fs.exists(job["pending"]):
+        fail("inline-apply left a pending walk file")
+    return ctx.std.fs.open(job["walk"]).read()
+
+def qualify_checkpoint(ctx, root, builder):
+    """Fail unless the walk file survives `inline-apply` as the exe builder promises."""
+    scratch = scratch_dir(ctx, "vesper-sh7-checkpoint-")
+    job = {
+        "builder": builder,
+        "runtime": capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which-host"], root).strip(),
+        "scratch": scratch,
+        "walk": scratch + "/" + _WALK,
+        "pending": scratch + "/" + _PENDING,
+    }
+    words = scratch + "/" + _WORDS
+    write_bytes(ctx, words, bytes([]))
+    small = _apply(ctx, job, _checkpoint(_MARKER), _PARKED)
+    start = _marker_at(small)
+    large = _large_name()
+    # Only the name and its length differ from the small output.
+    saved = scratch + "/small"
+    length = scratch + "/length"
+    payload = scratch + "/payload"
+    expected = scratch + "/expected"
+    write_bytes(ctx, expected, bytes([]))
+    write_bytes(ctx, saved, small)
+    write_bytes(ctx, length, le(len(large), _WORD))
+    write_bytes(ctx, payload, large)
+    _append(ctx, root, saved, expected, 0, start - _WORD)
+    _append(ctx, root, length, expected)
+    _append(ctx, root, payload, expected)
+    _append(ctx, root, saved, expected, start + len(_MARKER))
+    if _apply(ctx, job, _checkpoint(large), _PARKED) != ctx.std.fs.open(expected).read():
+        fail("the multichunk walk differed")
+    if _apply(ctx, job, _MARKER, _REFUSED) != _MARKER:
+        fail("a malformed walk file was rewritten")
+    # A missing words file must preserve the last checkpoint and discard any
+    # incomplete write left by an interrupted attempt.
+    ctx.std.fs.remove_file(words)
+    write_bytes(ctx, job["pending"], _MARKER)
+    if _apply(ctx, job, small, _MISSING_WORDS) != small:
+        fail("a missing words file changed the walk file")
+    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=1\n")
+    return 0

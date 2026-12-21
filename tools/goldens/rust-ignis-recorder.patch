@@ -1,0 +1,68 @@
+diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
+index fcbe036b8..a5e4d9887 100644
+--- a/crates/vesper-port-harness/src/bin/vesper-glue.rs
++++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
+@@ -1624,10 +1624,20 @@ fn main() {
+                     Ty::Scalar(sc) => format!("push_word(inout got, {});", sc.to_word(&format!("v.{}", f.name))),
+                     Ty::Seq(e) if matches!(**e, Ty::Scalar(Sc::U64)) => format!("push_words(inout got, in v.{}.as_slice());", f.name),
+                     Ty::Seq(e) if matches!(**e, Ty::Scalar(Sc::U8)) => format!("push_bytes(inout got, in v.{}.as_slice());", f.name),
+-                    Ty::Seq(e) if matches!(**e, Ty::Named(_)) => {
++                    Ty::Seq(e) if matches!(**e, Ty::Named(_) | Ty::Scalar(_)) => {
+                         put_items_needed.push(((**e).clone(), key(e)));
+                         format!("put_items_{}(inout got, in v.{}.as_slice());", key(e), f.name)
+                     }
++                    // A copy struct field: its words, as `n` or `w` by width.
++                    Ty::Named(fname) => {
++                        let write = if model.width(&f.ty) == 1 {
++                            "push_word(inout got, word_at(in w.as_slice(), 0));"
++                        } else {
++                            "push_words(inout got, in w.as_slice());"
++                        };
++                        let write = write.replace("w.as_slice()", &format!("w_{}.as_slice()", f.name));
++                        format!("let mut w_{0} = ChunkSeq::new[u64]();\n    push_{1}(inout w_{0}, v.{0});\n    {write}", f.name, snake(fname))
++                    }
+                     _ => continue,
+                 };
+                 let _ = writeln!(body, "    {line}");
+diff --git a/crates/vesper-port-harness/src/record.rs b/crates/vesper-port-harness/src/record.rs
+index 12e9a9f20..8271ec95a 100644
+--- a/crates/vesper-port-harness/src/record.rs
++++ b/crates/vesper-port-harness/src/record.rs
+@@ -38,6 +38,8 @@ enum Kind {
+     /// A `repr::` mirror, read through `to_value`: by value or `&`, or `&mut`.
+     Repr,
+     ReprMut,
++    /// `&[repr::T]`: the elements read through `to_value`.
++    ReprSlice,
+ }
+ 
+ /// Index of the `)` that closes the `(` at `open`.
+@@ -86,6 +88,11 @@ fn is_repr(ty: &str) -> bool {
+ fn arg_kind(ty: &str, handles: &[String], sessions: &[String]) -> Option<Kind> {
+     let ty = ty.trim();
+     // `repr::` mirrors are raw words: read through `to_value`.
++    if let Some(inner) = ty.strip_prefix("&[").and_then(|t| t.strip_suffix(']')) {
++        if inner.trim().starts_with("repr::") && is_repr(inner.trim()) {
++            return Some(Kind::ReprSlice);
++        }
++    }
+     if ty.contains("repr::") {
+         let (inner, mutable) = match ty.strip_prefix("&mut ") {
+             Some(inner) => (inner.trim(), true),
+@@ -176,7 +183,7 @@ fn field_token(value: &str, name: &str, ty: &str) -> Option<String> {
+             format!("vesper_port_abi::record::token_words(&{read}.to_vec())")
+         });
+     }
+-    if ty.contains('<') || ty.contains('&') || ty.contains("::") {
++    if ty.contains('<') || ty.contains('&') || ty.replace("crate::port::ffi::", "").contains("::") {
+         return None;
+     }
+     Some(format!("vesper_port_abi::record::token_abi(&{read})"))
+@@ -322,6 +329,7 @@ pub fn instrument_lenient(library: &str, binding: &str, public: &BTreeMap<String
+                     calls.push_str(&format!("    __rec.abi(&{pname}.to_value());\n"));
+                     after.push_str(&format!("    __rec.after_abi(&{pname}.to_value());\n"));
+                 }
++                Some(Kind::ReprSlice) => calls.push_str(&format!("    __rec.slice(&{pname}.iter().map(|__x| __x.to_value()).collect::<Vec<_>>());\n")),
+                 Some(Kind::Str) => calls.push_str(&format!("    __rec.str({pname});\n")),
+                 Some(Kind::Bytes) => calls.push_str(&format!("    __rec.bytes({pname});\n")),
+                 Some(Kind::Slice) => calls.push_str(&format!("    __rec.slice({pname});\n")),

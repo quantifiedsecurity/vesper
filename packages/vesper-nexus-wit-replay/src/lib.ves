@@ -1,0 +1,696 @@
+// Replays the recorded calls of the WIT entry points of @vesper/nexus: each recorded call is made
+// again with its recorded arguments, and the answer must be the recorded one. The Rust tests of
+// vesper-nexus recorded the calls (wit_bindings, wit_diagnostic, wit_rust, wit_vesper,
+// wit_missing_export and the `_for` forms) with the answers that wit-parser and Wasmtime had
+// confirmed: the tests' own inputs, the upstream WIT corpora they walk, and a seeded mutation set.
+//
+// A text longer than TEXT_LIMIT bytes is recorded as its FNV-1a digest (`n<hex>`), and so is the
+// whole text of a generated binding. An argument recorded as a digest names one of the large
+// inputs below, which the replay builds again; the recipe's digest must be the recorded one.
+use @vesper/nexus::{
+    GeneratedWit,
+    WitDiagnostic,
+    wit_bindings,
+    wit_bindings_for,
+    wit_diagnostic,
+    wit_diagnostic_for,
+    wit_missing_export,
+    wit_rust,
+    wit_vesper,
+};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_bytes,
+    decode_word,
+    index,
+    matches,
+    name,
+    push_bytes,
+    push_word,
+};
+
+const FN_WIT_BINDINGS: Str = "wit_bindings";
+const FN_WIT_BINDINGS_FOR: Str = "wit_bindings_for";
+const FN_WIT_DIAGNOSTIC: Str = "wit_diagnostic";
+const FN_WIT_DIAGNOSTIC_FOR: Str = "wit_diagnostic_for";
+const FN_WIT_MISSING_EXPORT: Str = "wit_missing_export";
+const FN_WIT_RUST: Str = "wit_rust";
+const FN_WIT_VESPER: Str = "wit_vesper";
+
+// How many calls of each function the golden made.
+pub struct Counts {
+    pub bindings: u64,
+    pub bindings_for: u64,
+    pub diagnostic: u64,
+    pub diagnostic_for: u64,
+    pub missing_export: u64,
+    pub rust: u64,
+    pub vesper: u64,
+    pub recipe: u64,
+    // The calls whose answer differs, and the position of the first.
+    pub failed: u64,
+    pub first_failed: u64,
+}
+
+pub fn new_counts() -> Counts {
+    Counts {
+        bindings: 0,
+        bindings_for: 0,
+        diagnostic: 0,
+        diagnostic_for: 0,
+        missing_export: 0,
+        rust: 0,
+        vesper: 0,
+        recipe: 0,
+        failed: 0,
+        first_failed: 0,
+    }
+}
+
+// The positions of a call's arguments.
+const ARG_SOURCE: u64 = 0;
+const ARG_WORLD: u64 = 1;
+const ARG_GUEST: u64 = 2;
+
+// The bytes of a text up to this length are recorded whole.
+const TEXT_LIMIT: u64 = 2048;
+// A token separator in a result.
+const TOKEN_SEPARATOR: u8 = 32;
+// The first byte of a word token.
+const WORD_MARK: u8 = 110;
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+// The largest source the generator takes.
+const MAX_WIT_BYTES: u64 = 1048576;
+
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    w.try_get(i).unwrap_or(0)
+}
+
+fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    b.try_get(i).unwrap_or(0)
+}
+
+fn fnv(in b: Slice[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for i in 0..b.len() {
+        h = (h ^ widen_u64(byte_at(in b, i))) *% FNV_PRIME;
+    }
+    h
+}
+
+fn push_separator(inout got: ChunkSeq[u8]) {
+    got.push(TOKEN_SEPARATOR);
+}
+
+// A text as the recording wrote it: whole up to TEXT_LIMIT bytes, else its digest.
+fn put_text(inout got: ChunkSeq[u8], in b: Slice[u8]) {
+    if b.len() > TEXT_LIMIT {
+        push_word(inout got, fnv(in b));
+    } else {
+        push_bytes(inout got, in b);
+    }
+}
+
+fn put_digest(inout got: ChunkSeq[u8], in b: Slice[u8]) {
+    push_word(inout got, fnv(in b));
+}
+
+// ---------------------------------------------------------------------------
+// The large inputs
+// ---------------------------------------------------------------------------
+
+fn text_len(in s: Str) -> u64 {
+    let b = s.as_bytes();
+    b.len()
+}
+
+fn push_text(inout o: ChunkSeq[u8], in s: Str) {
+    let b = s.as_bytes();
+    for i in 0..b.len() {
+        o.push(byte_at(in b, i));
+    }
+}
+
+fn push_repeat(inout o: ChunkSeq[u8], b: u8, n: u64) {
+    for _ in 0..n {
+        o.push(b);
+    }
+}
+
+fn push_repeat_text(inout o: ChunkSeq[u8], in s: Str, n: u64) {
+    for _ in 0..n {
+        push_text(inout o, in s);
+    }
+}
+
+const ASCII_ZERO: u64 = 48;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_SPACE: u8 = 32;
+const ASCII_A: u8 = 97;
+
+fn push_number(inout o: ChunkSeq[u8], v: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = v;
+    digits.push(wrapping_u8(ASCII_ZERO +% (rest % DECIMAL_BASE)));
+    rest = rest / DECIMAL_BASE;
+    while rest != 0 {
+        digits.push(wrapping_u8(ASCII_ZERO +% (rest % DECIMAL_BASE)));
+        rest = rest / DECIMAL_BASE;
+    }
+    let mut k = digits.len();
+    while k != 0 {
+        k = k -% 1;
+        o.push(byte_at(in digits.as_slice(), k));
+    }
+}
+
+// `n` spaces followed by `tail`.
+fn spaces_then(n: u64, in tail: Str) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_repeat(inout o, ASCII_SPACE, n);
+    push_text(inout o, in tail);
+    o
+}
+
+const SELECTED_WORLD: Str = "ex:choice/selected";
+const UNKNOWN_WORLD: Str = "unknown";
+const LONG_NAME_BYTES: u64 = 4096;
+const AT_LIMIT_PREFIX: Str = "package a:b; world w {}";
+const LONG_WORLD_PREFIX: Str = "package ex:test; world %";
+const LONG_WORLD_SUFFIX: Str = " {}";
+
+fn selector_long_name() -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_repeat(inout o, ASCII_A, LONG_NAME_BYTES);
+    o
+}
+
+// A world name that fills the source limit.
+fn source_long_world() -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_text(inout o, in LONG_WORLD_PREFIX);
+    let room = MAX_WIT_BYTES -% text_len(in LONG_WORLD_PREFIX) -% text_len(in LONG_WORLD_SUFFIX);
+    push_repeat(inout o, ASCII_A, room);
+    push_text(inout o, in LONG_WORLD_SUFFIX);
+    o
+}
+
+// A source exactly at the limit, and one byte over it.
+fn source_at_limit() -> ChunkSeq[u8] {
+    let used = text_len(in AT_LIMIT_PREFIX);
+    let mut o = ChunkSeq::new[u8]();
+    push_text(inout o, in AT_LIMIT_PREFIX);
+    push_repeat(inout o, ASCII_SPACE, MAX_WIT_BYTES -% used);
+    o
+}
+
+const LONG_INTERFACE_BYTES: u64 = 65536;
+const LONG_INTERFACE_RESOURCES: u64 = 129;
+
+fn source_long_interface() -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_text(inout o, in "package ex:test; interface ");
+    push_repeat(inout o, ASCII_A, LONG_INTERFACE_BYTES);
+    push_text(inout o, in " {");
+    for i in 0..LONG_INTERFACE_RESOURCES {
+        push_text(inout o, in " resource r");
+        push_number(inout o, i);
+        push_text(inout o, in ";");
+    }
+    push_text(inout o, in " } world w { import ");
+    push_repeat(inout o, ASCII_A, LONG_INTERFACE_BYTES);
+    push_text(inout o, in "; }");
+    o
+}
+
+const GENERATED_NAME_BYTES: u64 = 45000;
+const GENERATED_RESOURCES: u64 = 390;
+const GENERATED_FUNCTIONS: u64 = 50;
+
+// An interface named by 45,000 bytes, imported with resources or exported with functions.
+fn source_generated_lengths(import: bool) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_text(inout o, in "package a:b; interface ");
+    push_repeat(inout o, ASCII_A, GENERATED_NAME_BYTES);
+    push_text(inout o, in " {");
+    if import {
+        for i in 0..GENERATED_RESOURCES {
+            push_text(inout o, in " resource r");
+            push_number(inout o, i);
+            push_text(inout o, in ";");
+        }
+    } else {
+        for i in 0..GENERATED_FUNCTIONS {
+            push_text(inout o, in " op");
+            push_number(inout o, i);
+            push_text(inout o, in ": func();");
+        }
+    }
+    push_text(inout o, in " } world w { ");
+    if import {
+        push_text(inout o, in "import ");
+    } else {
+        push_text(inout o, in "export ");
+    }
+    push_repeat(inout o, ASCII_A, GENERATED_NAME_BYTES);
+    push_text(inout o, in "; }");
+    o
+}
+
+const TABLE_WIDTH: u64 = 4097;
+const TABLE_ELEMENTS: u64 = 65537;
+
+// Thousands of worlds, aliases and fields, and a tuple of 65,537 elements.
+fn source_tables() -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_text(inout o, in "package ex:large; world selected { export ping: func(); }");
+    for i in 0..TABLE_WIDTH {
+        push_text(inout o, in " world w");
+        push_number(inout o, i);
+        push_text(inout o, in " {}");
+    }
+    push_text(inout o, in " interface types {");
+    for i in 0..TABLE_WIDTH {
+        push_text(inout o, in " type t");
+        push_number(inout o, i);
+        push_text(inout o, in " = u8;");
+    }
+    push_text(inout o, in " record wide {");
+    for i in 0..TABLE_WIDTH {
+        push_text(inout o, in " field");
+        push_number(inout o, i);
+        push_text(inout o, in ": u8,");
+    }
+    push_text(inout o, in " } type many = tuple<");
+    push_repeat_text(inout o, in "u8,", TABLE_ELEMENTS);
+    push_text(inout o, in ">; }");
+    o
+}
+
+const RENAME_WIDTH: u64 = 64;
+
+// 64 worlds that each rename the 64 functions of one base world.
+fn source_renames() -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_text(inout o, in "package ex:renames; world base {");
+    for i in 0..RENAME_WIDTH {
+        push_text(inout o, in " export op");
+        push_number(inout o, i);
+        push_text(inout o, in ": func();");
+    }
+    push_text(inout o, in " }");
+    for world in 0..RENAME_WIDTH {
+        push_text(inout o, in " world w");
+        push_number(inout o, world);
+        push_text(inout o, in " { include base with {");
+        for i in 0..RENAME_WIDTH {
+            push_text(inout o, in " op");
+            push_number(inout o, i);
+            push_text(inout o, in " as step");
+            push_number(inout o, world);
+            push_text(inout o, in "x");
+            push_number(inout o, i);
+            push_text(inout o, in ",");
+        }
+        push_text(inout o, in " } }");
+    }
+    o
+}
+
+const COPY_MEMBERS: u64 = 512;
+const COPY_WORLDS: u64 = 2048;
+
+// 2,048 worlds that each include one base world of 512 functions.
+fn source_copies() -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_text(inout o, in "package ex:copies; world base { type arg = u32;");
+    for i in 0..COPY_MEMBERS {
+        push_text(inout o, in " export op");
+        push_number(inout o, i);
+        push_text(inout o, in ": func(x: arg);");
+    }
+    push_text(inout o, in " }");
+    for i in 0..COPY_WORLDS {
+        push_text(inout o, in " world w");
+        push_number(inout o, i);
+        push_text(inout o, in " { include base; }");
+    }
+    o
+}
+
+const AMBIGUOUS_PACKAGE_BYTES: u64 = 65536;
+const AMBIGUOUS_WORLDS: u64 = 260;
+
+// A package named by 65,536 bytes with 260 worlds: the ambiguity message lists every qualified name.
+fn source_ambiguous() -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_text(inout o, in "package ex:");
+    push_repeat(inout o, ASCII_A, AMBIGUOUS_PACKAGE_BYTES);
+    push_text(inout o, in ";");
+    for i in 0..AMBIGUOUS_WORLDS {
+        push_text(inout o, in " world w");
+        push_number(inout o, i);
+        push_text(inout o, in " {}");
+    }
+    o
+}
+
+// The large inputs by their digests.
+pub struct Recipes {
+    digests: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+}
+
+fn add_recipe(inout r: Recipes, in b: Slice[u8]) {
+    r.digests.push(fnv(in b));
+    r.starts.push(r.bytes.len());
+    for i in 0..b.len() {
+        r.bytes.push(byte_at(in b, i));
+    }
+    r.ends.push(r.bytes.len());
+}
+
+pub fn recipes() -> Recipes {
+    let mut r = Recipes {
+        digests: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        bytes: ChunkSeq::new[u8](),
+    };
+    let beyond = spaces_then(MAX_WIT_BYTES +% 1, in "");
+    add_recipe(inout r, in beyond.as_slice());
+    let trivia_selected = spaces_then(MAX_WIT_BYTES, in SELECTED_WORLD);
+    add_recipe(inout r, in trivia_selected.as_slice());
+    let trivia_unknown = spaces_then(MAX_WIT_BYTES, in UNKNOWN_WORLD);
+    add_recipe(inout r, in trivia_unknown.as_slice());
+    let long_name = selector_long_name();
+    add_recipe(inout r, in long_name.as_slice());
+    let long_world = source_long_world();
+    add_recipe(inout r, in long_world.as_slice());
+    let at_limit = source_at_limit();
+    add_recipe(inout r, in at_limit.as_slice());
+    let long_interface = source_long_interface();
+    add_recipe(inout r, in long_interface.as_slice());
+    let imported = source_generated_lengths(true);
+    add_recipe(inout r, in imported.as_slice());
+    let exported = source_generated_lengths(false);
+    add_recipe(inout r, in exported.as_slice());
+    let tables = source_tables();
+    add_recipe(inout r, in tables.as_slice());
+    let renames = source_renames();
+    add_recipe(inout r, in renames.as_slice());
+    let copies = source_copies();
+    add_recipe(inout r, in copies.as_slice());
+    let ambiguous = source_ambiguous();
+    add_recipe(inout r, in ambiguous.as_slice());
+    r
+}
+
+// The input a digest names, empty if the replay has no such recipe.
+fn recipe_bytes(in r: Recipes, digest: u64) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    for k in 0..r.digests.len() {
+        if word_at(in r.digests.as_slice(), k) == digest {
+            let a = word_at(in r.starts.as_slice(), k);
+            let b = word_at(in r.ends.as_slice(), k);
+            let all = r.bytes.as_slice();
+            for j in a..b {
+                o.push(byte_at(in all, j));
+            }
+        }
+    }
+    o
+}
+
+// ---------------------------------------------------------------------------
+// The calls
+// ---------------------------------------------------------------------------
+
+// Whether argument `i` is a digest: a large input.
+fn is_digest(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> bool {
+    let (a, b) = arg(in text, in ix, c, i);
+    a < b && byte_at(in text, a) == WORD_MARK
+}
+
+fn arg_bytes(in text: Slice[u8], in ix: Index, c: Call, i: u64, in r: Recipes) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    if is_digest(in text, in ix, c, i) {
+        recipe_bytes(in r, decode_word(in text[a..b]))
+    } else {
+        decode_bytes(in text[a..b])
+    }
+}
+
+fn arg_string(in text: Slice[u8], in ix: Index, c: Call, i: u64, in r: Recipes) -> String {
+    let bytes = arg_bytes(in text, in ix, c, i, in r);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn try_bindings(in source: Slice[u8], in world: Str, selected: bool) -> Result[GeneratedWit, u64] {
+    handle Fail[u64] in {
+        if selected {
+            Result::Ok[GeneratedWit, u64](wit_bindings_for(in source, in world))
+        } else {
+            Result::Ok[GeneratedWit, u64](wit_bindings(in source, in world))
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[GeneratedWit, u64](e),
+    }
+}
+
+fn try_rust(in source: Slice[u8], in world: Str) -> Result[ChunkSeq[u8], u64] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](wit_rust(in source, in world))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], u64](e),
+    }
+}
+
+fn try_vesper(in source: Slice[u8], in world: Str) -> Result[ChunkSeq[u8], u64] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](wit_vesper(in source, in world))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], u64](e),
+    }
+}
+
+fn try_missing(
+    in source: Slice[u8],
+    in world: Str,
+    in guest: Slice[u8],
+) -> Result[ChunkSeq[u8], u64] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](wit_missing_export(in source, in world, in guest))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], u64](e),
+    }
+}
+
+fn check_bindings(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in r: Recipes,
+    selected: bool,
+) -> bool {
+    let source = arg_bytes(in text, in ix, c, ARG_SOURCE, in r);
+    let world = arg_string(in text, in ix, c, ARG_WORLD, in r);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_bindings(in source.as_slice(), in world.as_str(), selected) {
+        Result::Ok(g) => {
+            put_text(inout got, in g.world.as_slice());
+            push_separator(inout got);
+            put_digest(inout got, in g.vesper.as_slice());
+            push_separator(inout got);
+            put_digest(inout got, in g.rust.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn put_diagnostic(inout got: ChunkSeq[u8], in d: WitDiagnostic) {
+    push_word(inout got, d.status);
+    push_separator(inout got);
+    put_text(inout got, in d.item.as_slice());
+    push_separator(inout got);
+    put_text(inout got, in d.construct.as_slice());
+    push_separator(inout got);
+    put_text(inout got, in d.name.as_slice());
+    push_separator(inout got);
+    put_text(inout got, in d.first.as_slice());
+    push_separator(inout got);
+    put_text(inout got, in d.second.as_slice());
+    push_separator(inout got);
+    put_text(inout got, in d.message.as_slice());
+}
+
+fn check_diagnostic(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in r: Recipes,
+    selected: bool,
+) -> bool {
+    let source = arg_bytes(in text, in ix, c, ARG_SOURCE, in r);
+    let world = arg_string(in text, in ix, c, ARG_WORLD, in r);
+    let mut got = ChunkSeq::new[u8]();
+    let d = if selected {
+        wit_diagnostic_for(in source.as_slice(), in world.as_str())
+    } else {
+        wit_diagnostic(in source.as_slice(), in world.as_str())
+    };
+    put_diagnostic(inout got, in d);
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn check_emit(in text: Slice[u8], in ix: Index, c: Call, in r: Recipes, rust: bool) -> bool {
+    let source = arg_bytes(in text, in ix, c, ARG_SOURCE, in r);
+    let world = arg_string(in text, in ix, c, ARG_WORLD, in r);
+    let mut got = ChunkSeq::new[u8]();
+    let answer = if rust {
+        try_rust(in source.as_slice(), in world.as_str())
+    } else {
+        try_vesper(in source.as_slice(), in world.as_str())
+    };
+    let did_return = match answer {
+        Result::Ok(t) => {
+            put_digest(inout got, in t.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_missing_export(in text: Slice[u8], in ix: Index, c: Call, in r: Recipes) -> bool {
+    let source = arg_bytes(in text, in ix, c, ARG_SOURCE, in r);
+    let world = arg_string(in text, in ix, c, ARG_WORLD, in r);
+    let guest = arg_bytes(in text, in ix, c, ARG_GUEST, in r);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_missing(
+        in source.as_slice(),
+        in world.as_str(),
+        in guest.as_slice(),
+    ) {
+        Result::Ok(t) => {
+            put_text(inout got, in t.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            push_word(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in function.as_bytes())
+}
+
+// Makes the recorded call again; false if the answer differs.
+fn check_call(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in r: Recipes,
+    inout counts: Counts,
+) -> bool {
+    if is_digest(in text, in ix, c, ARG_SOURCE) || is_digest(in text, in ix, c, ARG_WORLD) {
+        counts.recipe = counts.recipe +% 1;
+    }
+    if is_call_of(in text, c, in FN_WIT_BINDINGS) {
+        counts.bindings = counts.bindings +% 1;
+        return check_bindings(in text, in ix, c, in r, false);
+    }
+    if is_call_of(in text, c, in FN_WIT_BINDINGS_FOR) {
+        counts.bindings_for = counts.bindings_for +% 1;
+        return check_bindings(in text, in ix, c, in r, true);
+    }
+    if is_call_of(in text, c, in FN_WIT_DIAGNOSTIC) {
+        counts.diagnostic = counts.diagnostic +% 1;
+        return check_diagnostic(in text, in ix, c, in r, false);
+    }
+    if is_call_of(in text, c, in FN_WIT_DIAGNOSTIC_FOR) {
+        counts.diagnostic_for = counts.diagnostic_for +% 1;
+        return check_diagnostic(in text, in ix, c, in r, true);
+    }
+    if is_call_of(in text, c, in FN_WIT_MISSING_EXPORT) {
+        counts.missing_export = counts.missing_export +% 1;
+        return check_missing_export(in text, in ix, c, in r);
+    }
+    if is_call_of(in text, c, in FN_WIT_RUST) {
+        counts.rust = counts.rust +% 1;
+        return check_emit(in text, in ix, c, in r, true);
+    }
+    if is_call_of(in text, c, in FN_WIT_VESPER) {
+        counts.vesper = counts.vesper +% 1;
+        return check_emit(in text, in ix, c, in r, false);
+    }
+    false
+}
+
+// Every call of one golden must match.
+pub fn replay(in text: Slice[u8], in r: Recipes, inout counts: Counts) -> bool {
+    let ix = index(in text);
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        let ok = check_call(in text, in ix, c, in r, inout counts);
+        if !ok {
+            if counts.failed == 0 {
+                counts.first_failed = i;
+            }
+            counts.failed = counts.failed +% 1;
+        }
+        all_match = ok && all_match;
+    }
+    all_match
+}
+
+// The generated texts of one world are the recorded files, byte for byte.
+pub fn world_matches(source: Str, selector: Str, world: Str, vesper: Str, rust: Str) -> bool {
+    match try_bindings(in source.as_bytes(), in selector, false) {
+        Result::Ok(g) => {
+            g.world.as_slice().eq(in world.as_bytes())
+                && g.vesper.as_slice().eq(in vesper.as_bytes())
+                && g.rust.as_slice().eq(in rust.as_bytes())
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// A table of no recipes, for a golden with no large input.
+pub fn no_recipes() -> Recipes {
+    Recipes {
+        digests: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        bytes: ChunkSeq::new[u8](),
+    }
+}

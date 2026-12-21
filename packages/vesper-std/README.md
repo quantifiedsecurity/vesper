@@ -211,6 +211,6 @@ vesper test packages/vesper-std/tests
 ```
 
 The traces must regenerate byte for byte the seven reference traces in
-[`crates/vesper-alloc/tests/fixtures/strata/`](../../crates/vesper-alloc/tests/fixtures/strata)
+[`packages/vesper-std/tests/fixtures/strata/`](tests/fixtures/strata)
 from the Vesper `CacheBTree` and `RadixSeq`; `crates/vesper-cli-tests`
 (`std_models.rs`, `imported_source_tests.rs`) runs them.

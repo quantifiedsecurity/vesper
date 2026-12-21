@@ -1,6 +1,6 @@
 //! The Kinetic broadphase (design §36.3) as compute kernels: sort and sweep
-//! on the device, giving exactly the pair set of `vesper-kinetic`'s CPU
-//! [`Lbvh`](vesper_kinetic::lbvh::Lbvh) and brute-force broadphases.
+//! on the device, giving exactly the pair set of an exhaustive pairwise
+//! comparison of the boxes.
 //!
 //! The device sorts boxes by minimum x with a bitonic network over
 //! `(key, index)` (a strict total order, so the sorted sequence is unique),
@@ -10,13 +10,11 @@
 //! every comparison is an integer comparison of order-preserving encodings
 //! of the f32 bounds, so there is no floating-point arithmetic on the device
 //! at all. [`GpuBroadphase::overlapping_pairs`] then returns the pairs sorted
-//! ascending, exactly the CPU contract.
+//! ascending.
 //!
 //! The checks, the schedule and the submission are the Vesper library's
 //! (`bp_check`, `bp_run` in `vesper/src/lib.ves`); this module owns the buffers
 //! and kernels and keeps the crate's API.
-use vesper_kinetic::lbvh::{Aabb, LbvhError};
-
 use crate::error::GpuError;
 use crate::runtime::binding::{self, BpBuffers, BpKernels};
 use crate::runtime::{Buffer, Context, Kernel, NO_SUBMISSION, WORD_BYTES, kind, port_error};
@@ -104,18 +102,52 @@ pub const SPIRV: [(&str, &[u8]); 4] = [
     (SCAN_KERNEL.entry, SCAN_KERNEL.spirv),
 ];
 
-/// Broadphase failures: the CPU broadphase's own typed errors where the
-/// condition is the same, or a device error.
+/// Axis-aligned bounding box (inclusive).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+/// Typed input failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputError {
+    /// Box `index` has a non-finite or inverted bound.
+    InvalidBox { index: usize },
+    /// More boxes than the capacity reserved at construction.
+    CapacityExceeded { primitives: usize, capacity: usize },
+    /// More overlapping pairs than the output capacity.
+    PairOverflow { capacity: usize },
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidBox { index } => write!(f, "box {index} is non-finite or inverted"),
+            Self::CapacityExceeded {
+                primitives,
+                capacity,
+            } => write!(f, "{primitives} boxes exceed capacity {capacity}"),
+            Self::PairOverflow { capacity } => {
+                write!(f, "more than {capacity} overlapping pairs")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InputError {}
+
+/// Broadphase failures: a typed input error, or a device error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BroadphaseError {
-    Kinetic(LbvhError),
+    Input(InputError),
     Gpu(GpuError),
 }
 
 impl std::fmt::Display for BroadphaseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Kinetic(e) => write!(f, "{e}"),
+            Self::Input(e) => write!(f, "{e}"),
             Self::Gpu(e) => write!(f, "{e}"),
         }
     }
@@ -189,9 +221,9 @@ impl GpuBroadphase {
 
     /// Every pair `(a, b)`, `a < b`, of boxes that overlap (closed
     /// intervals on all three axes), in ascending order: the same set and
-    /// order as `Lbvh::overlapping_pairs` and `brute_force_pairs`. A
+    /// order as an exhaustive pairwise comparison. A
     /// non-finite or inverted box, more boxes than the capacity, or more
-    /// pairs than `max_pairs` are the CPU broadphase's typed errors (and
+    /// pairs than `max_pairs` are typed errors (and
     /// `out` is cleared).
     pub fn overlapping_pairs(
         &mut self,
@@ -201,7 +233,7 @@ impl GpuBroadphase {
         out.clear();
         self.last.clear();
         if boxes.len() > self.capacity {
-            return Err(BroadphaseError::Kinetic(LbvhError::CapacityExceeded {
+            return Err(BroadphaseError::Input(InputError::CapacityExceeded {
                 primitives: boxes.len(),
                 capacity: self.capacity,
             }));
@@ -215,7 +247,7 @@ impl GpuBroadphase {
         }
         let bad = binding::bp_check(&words, n as u64).unwrap_or_else(|e| internal(e));
         if bad != ALL_VALID {
-            return Err(BroadphaseError::Kinetic(LbvhError::InvalidBox {
+            return Err(BroadphaseError::Input(InputError::InvalidBox {
                 index: (bad - 1) as usize,
             }));
         }
@@ -257,7 +289,7 @@ impl GpuBroadphase {
         })?;
         let total = total as usize;
         if total > self.max_pairs {
-            return Err(BroadphaseError::Kinetic(LbvhError::PairOverflow {
+            return Err(BroadphaseError::Input(InputError::PairOverflow {
                 capacity: self.max_pairs,
             }));
         }

@@ -62,7 +62,7 @@ const SORT_HELPERS: u64 = 11_640_522_255_910_037_753;
 /// The exit status of a driver whose values all match.
 const ALL_MATCH: i32 = 0;
 
-/// The Strata conformance traces (crates/vesper-alloc/tests/fixtures/strata/)
+/// The Strata conformance traces (packages/vesper-std/tests/fixtures/strata/)
 /// the evaluator is too slow to replay: the trace file's stem, the
 /// arguments of `map_trace(seed, ops, space, mode)` or `seq_trace(seed, ops)`,
 /// and the FNV-1a 64 hash of the trace without its `#` lines.
@@ -248,7 +248,7 @@ fn sort_helpers_match_the_model_as_an_executable() {
 /// FNV-1a 64 of a Strata trace file's non-comment lines, newlines included.
 fn trace_hash(stem: &str) -> u64 {
     let path = support::repo_root()
-        .join("crates/vesper-alloc/tests/fixtures/strata")
+        .join("packages/vesper-std/tests/fixtures/strata")
         .join(format!("{stem}.trace"));
     let text = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))

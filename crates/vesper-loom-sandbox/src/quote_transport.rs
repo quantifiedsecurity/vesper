@@ -1425,4 +1425,130 @@ mod port_differential {
             ratios[(n * 975) / 1000]
         );
     }
+
+    /// Median ratio of the port to the Rust reference, in alternating ABBA order.
+    fn abba_ratio(port: impl Fn(), rust: impl Fn()) -> (f64, f64, f64) {
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 500;
+        /// Reported interval bounds, in thousandths of the sorted ratios.
+        const PERCENTILE_LOW: usize = 25;
+        const PERCENTILE_HIGH: usize = 975;
+        const PERCENTILE_SCALE: usize = 1000;
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_nanos().max(1) as f64
+        };
+        let mut ratios = Vec::with_capacity(ROUNDS * 2);
+        for _ in 0..ROUNDS {
+            let a1 = time(&port);
+            let b1 = time(&rust);
+            ratios.push(a1 / b1);
+            let b2 = time(&rust);
+            let a2 = time(&port);
+            ratios.push(a2 / b2);
+        }
+        ratios.sort_by(f64::total_cmp);
+        let n = ratios.len();
+        (
+            ratios[n / 2],
+            ratios[(n * PERCENTILE_LOW) / PERCENTILE_SCALE],
+            ratios[(n * PERCENTILE_HIGH) / PERCENTILE_SCALE],
+        )
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_quote_accounting() {
+        let tokens = |n: usize| -> Vec<InputToken> {
+            (0..n)
+                .map(|i| InputToken {
+                    kind: if i % 2 == 0 {
+                        TokenKind::Ident
+                    } else {
+                        TokenKind::IntLiteral
+                    },
+                    text: if i % 2 == 0 { "alpha_beta" } else { "1_000" }.into(),
+                    reported_span: None,
+                })
+                .collect()
+        };
+        let inv = Invocation {
+            protocol_version: PROTOCOL_VERSION,
+            kind: MacroKind::ProcMacro,
+            entry: "derive_wire_hash".into(),
+            args: vec!["--strict".into(), "foo".into()],
+            slots: (0..4)
+                .map(|_| InputSlot {
+                    category: Category::Expr,
+                    tokens: tokens(24),
+                })
+                .collect(),
+        };
+        let limits = Limits::default();
+        let out = Outcome {
+            items: (0..48)
+                .map(|i| {
+                    if i % 4 == 0 {
+                        Item::InputSlot(0)
+                    } else {
+                        Item::Generated(GeneratedToken {
+                            kind: TokenKind::Ident,
+                            text: "alpha_beta".into(),
+                            reported_span: None,
+                            claimed_def: None,
+                        })
+                    }
+                })
+                .collect(),
+            diagnostics: vec![],
+        };
+        let text: Vec<u8> = "alpha_beta".repeat(48).into_bytes();
+        let packed = PackedResult {
+            items: (0..48)
+                .map(|i| {
+                    PackedItem::Generated(PackedGenerated {
+                        kind: TokenKind::Ident,
+                        text: Slice {
+                            offset: i * 10,
+                            len: 10,
+                        },
+                        reported_span: None,
+                        claimed_def: None,
+                    })
+                })
+                .collect(),
+            diagnostics: vec![],
+            text,
+        };
+        let (m, lo, hi) = abba_ratio(
+            || {
+                let _ = black_box(limits.check_invocation(black_box(&inv)));
+            },
+            || {
+                let _ = black_box(limits.check_invocation_ref(black_box(&inv)));
+            },
+        );
+        eprintln!("quote_check_invocation port/rust median {m:.3}x [{lo:.3}, {hi:.3}]");
+        let (m, lo, hi) = abba_ratio(
+            || {
+                let _ = black_box(limits.check_outcome(black_box(&out), 4, false));
+            },
+            || {
+                let _ = black_box(limits.check_outcome_ref(black_box(&out), 4, false));
+            },
+        );
+        eprintln!("quote_check_outcome port/rust median {m:.3}x [{lo:.3}, {hi:.3}]");
+        let (m, lo, hi) = abba_ratio(
+            || {
+                let _ = black_box(limits.unpack(black_box(&packed), 4, false));
+            },
+            || {
+                let _ = black_box(limits.unpack_ref(black_box(&packed), 4, false));
+            },
+        );
+        eprintln!("quote_unpack port/rust median {m:.3}x [{lo:.3}, {hi:.3}]");
+    }
 }

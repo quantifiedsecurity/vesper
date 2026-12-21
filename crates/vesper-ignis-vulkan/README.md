@@ -159,6 +159,12 @@ checks its tables against the linked emitters.
   avoiding reuse while GTK owns the plane. Use Wayland WSI when the
   device or compositor cannot share this format.
 
+## Vesper packages
+
+`vesper/core` holds the device-free logic and `vesper/device` the Vulkan
+instance, device, buffers, textures and command allocators. Their tests and
+the device probe run under `aspect ci test-vulkan-anvil` on lavapipe.
+
 ## Verification
 
 ```

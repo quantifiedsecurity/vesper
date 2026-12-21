@@ -59,6 +59,12 @@ _NATIVE_LIBRARY = "libvesper_warp_keys.so"
 _NATIVE_COMPILER = "cc"
 _LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
 _EXECUTABLE = "/replay"
+# A replay of a library that is a set of fragments joined as one text (Ignis) lists the fragments,
+# one repository path a line, in `join.txt`. The task writes the fragments and `glue/main.ves`,
+# in that order, to `src/main.ves` (a file Git ignores) before each run of the package.
+_JOIN_LIST = "/join.txt"
+_JOIN_GLUE = "/glue/main.ves"
+_JOIN_OUTPUT = "/src/main.ves"
 # The variable naming the commit a pull request branched from.
 _BASE_VARIABLE = "BASE_SHA"
 _MANIFEST = "Loom.toml"
@@ -81,6 +87,24 @@ def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
                 packages[package] = True
     return sorted(packages.keys())
 
+def _joined_fragments(ctx: TaskContext, root: str, package: str) -> list[str]:
+    path = root + "/" + package + _JOIN_LIST
+    if not ctx.std.fs.exists(path):
+        return []
+    return [line for line in ctx.std.fs.read_to_string(path).split("\n") if line]
+
+def _stage_joined(ctx: TaskContext, root: str, package: str):
+    """Write the joined library and the glue of a fragment replay to its `src/main.ves`."""
+    fragments = _joined_fragments(ctx, root, package)
+    if not fragments:
+        return
+    text = ""
+    for path in fragments + [package + _JOIN_GLUE]:
+        part = ctx.std.fs.read_to_string(root + "/" + path)
+        text += part if part.endswith("\n") else part + "\n"
+    ctx.std.fs.create_dir_all(root + "/" + package + "/src")
+    ctx.std.fs.write(root + "/" + package + _JOIN_OUTPUT, text)
+
 def _join(base: str, relative: str) -> str:
     parts = base.split("/")
     for part in relative.split("/"):
@@ -102,6 +126,8 @@ def _closure(ctx: TaskContext, root: str, package: str) -> list[str]:
         if directory in seen:
             continue
         seen[directory] = True
+        for fragment in _joined_fragments(ctx, root, directory):
+            seen[fragment.rpartition("/")[0]] = True
         manifest = directory + "/" + _MANIFEST
         if not ctx.std.fs.exists(root + "/" + manifest):
             continue
@@ -223,6 +249,8 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
             for name in mutant["fails"]:
                 unit_jobs.append((package, mutant, name))
 
+    for package, _ in applied:
+        _stage_joined(ctx, root, package)
     built_outputs = []
     if exe_jobs:
         for package, _ in exe_jobs:
@@ -254,6 +282,8 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
 
     for source, original in originals.items():
         ctx.std.fs.write(source, original)
+    for package, _ in applied:
+        _stage_joined(ctx, root, package)
     for stage, _ in exe_stages:
         if ctx.std.fs.exists(stage):
             ctx.std.fs.remove_dir_all(stage)
@@ -340,6 +370,8 @@ def _test_goldens(ctx: TaskContext) -> int:
         if ctx.std.fs.exists(stage):
             ctx.std.fs.remove_dir_all(stage)
 
+    for package in unit_packages:
+        _stage_joined(ctx, root, package)
     unit_results = run_pool(
         ctx,
         unit_packages,

@@ -1,0 +1,159 @@
+// The Ignis shader store: request keys, cache file names and the keyed
+// checksum that guards each cached bundle. Reading and writing the files is
+// the host's job; everything that decides a key or a hit is here.
+use self::bytes::{U64_BYTES, WORD_BYTES, put_u64_le, read_u32_le, slice_eq};
+use @vesper-std/hash::blake3::{
+    Digest,
+    blake3,
+    blake3_new_derive_key,
+    blake3_new_keyed,
+    digest_bytes,
+};
+
+// Domain of the request key; a change here invalidates every cached bundle.
+const DOMAIN: Str = "vesper.ignis.slang.v1";
+
+// Target selections: the request key and the guest argument follow these.
+pub const SELECT_VULKAN: u64 = 0;
+pub const SELECT_VULKAN_HEAP: u64 = 1;
+pub const SELECT_PORTABLE: u64 = 2;
+
+const ARGUMENT_VULKAN: Str = "vulkan";
+const ARGUMENT_VULKAN_HEAP: Str = "heap128";
+const ARGUMENT_PORTABLE: Str = "portable";
+
+// The length of a BLAKE3 digest, the checksum at the head of a cache file.
+pub const DIGEST_BYTES: u64 = 32;
+pub const CACHE_HEADER: u64 = DIGEST_BYTES;
+
+const CACHE_SUFFIX: Str = ".slang";
+const BUNDLE_KEY_PREFIX: Str = "mif:blake3:";
+
+const HEX_DIGITS: u64 = 16;
+const HEX_NIBBLE_BITS: u8 = 4;
+const HEX_LETTER_BASE: u32 = 87;
+const DECIMAL_BASE: u32 = 48;
+const DECIMAL_DIGITS: u8 = 10;
+
+// The command-line argument that makes the guest emit `selection`; empty
+// for a value that is not a selection.
+pub fn selection_argument(selection: u64) -> String {
+    let mut argument = String::new();
+    if selection == SELECT_VULKAN {
+        argument.push_str(in ARGUMENT_VULKAN);
+    } else if selection == SELECT_VULKAN_HEAP {
+        argument.push_str(in ARGUMENT_VULKAN_HEAP);
+    } else if selection == SELECT_PORTABLE {
+        argument.push_str(in ARGUMENT_PORTABLE);
+    }
+    argument
+}
+
+fn digest_vec(d: Digest) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](DIGEST_BYTES);
+    digest_bytes(d, inout r#out);
+    r#out
+}
+
+// The identity of a compiler guest: the BLAKE3 digest of its bytes.
+pub fn guest_identity(in wasm: Slice[u8]) -> ChunkSeq[u8] {
+    digest_vec(blake3(in wasm))
+}
+
+// The key of a request: the guest identity, the selection, the source and
+// the ordered entry names under the domain, each text length-prefixed with
+// eight little-endian bytes. `entries_packed` holds `entry_count` names,
+// each behind a four-byte little-endian length. A selection that is not
+// one of the three has no key and yields an empty sequence.
+pub fn request_key(
+    in identity: Slice[u8],
+    selection: u64,
+    in source: Slice[u8],
+    in entries_packed: Slice[u8],
+    entry_count: u64,
+) -> ChunkSeq[u8] {
+    let argument = selection_argument(selection);
+    if argument.is_empty() {
+        return ChunkSeq::new[u8]();
+    }
+    let mut h = blake3_new_derive_key(in DOMAIN);
+    h.update(in identity);
+    let argument_bytes = argument.as_bytes();
+    h.update(in argument_bytes);
+    let mut prefix: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](U64_BYTES);
+    put_u64_le(inout prefix, source.len());
+    h.update(in prefix.as_slice());
+    h.update(in source);
+    let mut pos: u64 = 0;
+    let mut i: u64 = 0;
+    while i < entry_count {
+        let len = read_u32_le(in entries_packed, pos);
+        let start = pos +% WORD_BYTES;
+        let end = start +% len;
+        let mut entry_prefix: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](U64_BYTES);
+        put_u64_le(inout entry_prefix, len);
+        h.update(in entry_prefix.as_slice());
+        h.update(in entries_packed[start..end]);
+        pos = end;
+        i = i +% 1;
+    }
+    digest_vec(h.finalize())
+}
+
+fn push_hex(inout text: String, in bytes: Slice[u8]) {
+    let mut i: u64 = 0;
+    while i < bytes.len() {
+        let b: u8 = bytes.try_get(i).unwrap_or(0);
+        text.push_char(hex_digit(b >> HEX_NIBBLE_BITS));
+        text.push_char(hex_digit(b & wrapping_u8(HEX_DIGITS -% 1)));
+        i = i +% 1;
+    }
+}
+
+fn hex_digit(v: u8) -> u32 {
+    if v < DECIMAL_DIGITS {
+        widen_u32(v) +% DECIMAL_BASE
+    } else {
+        widen_u32(v) +% HEX_LETTER_BASE
+    }
+}
+
+// The file in the store that holds the bundle of `key`.
+pub fn cache_file_name(in key: Slice[u8]) -> String {
+    let mut name = String::new();
+    push_hex(inout name, in key);
+    name.push_str(in CACHE_SUFFIX);
+    name
+}
+
+// The name a bundle reports for the request it answers.
+pub fn bundle_key(in key: Slice[u8]) -> String {
+    let mut name = String::new();
+    name.push_str(in BUNDLE_KEY_PREFIX);
+    push_hex(inout name, in key);
+    name
+}
+
+// The BLAKE3 digest of `data` keyed by the request key: empty unless `key`
+// is 32 bytes.
+pub fn cache_checksum(in key: Slice[u8], in data: Slice[u8]) -> ChunkSeq[u8] {
+    match blake3_new_keyed(in key) {
+        Option::Some(h0) => {
+            let mut h = h0;
+            h.update(in data);
+            digest_vec(h.finalize())
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// Whether `cached` is a checksum followed by the bytes it covers. Anything
+// else, a short file included, is a miss.
+pub fn cache_entry_valid(in key: Slice[u8], in cached: Slice[u8]) -> bool {
+    if cached.len() < CACHE_HEADER {
+        return false;
+    }
+    let from: u64 = CACHE_HEADER;
+    let sum = cache_checksum(in key, in cached[from..cached.len()]);
+    sum.len() == CACHE_HEADER && slice_eq(in sum.as_slice(), 0, in cached, 0, CACHE_HEADER)
+}

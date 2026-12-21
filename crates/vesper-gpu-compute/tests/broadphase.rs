@@ -1,11 +1,10 @@
-//! The device sort-and-sweep broadphase against vesper-kinetic's CPU LBVH and
-//! brute-force pair sets, bit for bit, plus determinism and typed errors.
+//! The device sort-and-sweep broadphase against the exhaustive pairwise
+//! comparison, bit for bit, plus determinism and typed errors.
 #[path = "support/differential.rs"]
 mod differential;
 
-use vesper_gpu_compute::broadphase::{BroadphaseError, GpuBroadphase, order_key};
+use vesper_gpu_compute::broadphase::{Aabb, BroadphaseError, GpuBroadphase, InputError, order_key};
 use vesper_gpu_compute::test_context;
-use vesper_kinetic::lbvh::{Aabb, Lbvh, LbvhError, brute_force_pairs};
 
 struct Rng(u64);
 impl Rng {
@@ -44,11 +43,17 @@ fn scene(seed: u64, n: usize, extent: f32, max_half: f32) -> Vec<Aabb> {
         .collect()
 }
 
-fn cpu_lbvh(boxes: &[Aabb]) -> Vec<(u32, u32)> {
-    let mut tree = Lbvh::with_capacity(boxes.len());
-    tree.build(boxes).unwrap();
+/// Every overlapping pair by exhaustive comparison (closed intervals).
+fn brute_force_pairs(boxes: &[Aabb]) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
-    tree.overlapping_pairs(&mut out, usize::MAX).unwrap();
+    for i in 0..boxes.len() {
+        for j in i + 1..boxes.len() {
+            let (a, b) = (&boxes[i], &boxes[j]);
+            if (0..3).all(|k| a.min[k] <= b.max[k] && b.min[k] <= a.max[k]) {
+                out.push((i as u32, j as u32));
+            }
+        }
+    }
     out
 }
 
@@ -81,7 +86,7 @@ fn order_key_preserves_the_float_order() {
 }
 
 #[test]
-fn random_scenes_give_exactly_the_cpu_pair_set() {
+fn random_scenes_give_exactly_the_brute_force_pair_set() {
     let Some(ctx) = test_context() else { return };
     let mut gpu = GpuBroadphase::new(&ctx, 4096, 1 << 20).unwrap();
     let mut out = Vec::new();
@@ -103,21 +108,13 @@ fn random_scenes_give_exactly_the_cpu_pair_set() {
     for (seed, n, extent, half) in cases {
         let boxes = scene(seed, n, extent, half);
         gpu.overlapping_pairs(&boxes, &mut out).unwrap();
-        let lbvh = cpu_lbvh(&boxes);
-        if n <= 2048 {
-            assert_eq!(
-                lbvh,
-                brute_force_pairs(&boxes),
-                "CPU LBVH vs brute force, n = {n}"
-            );
-        }
-        assert_eq!(out, lbvh, "seed {seed}, n = {n}");
+        assert_eq!(out, brute_force_pairs(&boxes), "seed {seed}, n = {n}");
         eprintln!("n = {n}: {} pairs, identical", out.len());
     }
 }
 
 #[test]
-fn degenerate_boxes_give_exactly_the_cpu_pair_set() {
+fn degenerate_boxes_give_exactly_the_brute_force_pair_set() {
     let Some(ctx) = test_context() else { return };
     let mut gpu = GpuBroadphase::new(&ctx, 512, 1 << 18).unwrap();
     let mut out = Vec::new();
@@ -164,7 +161,6 @@ fn degenerate_boxes_give_exactly_the_cpu_pair_set() {
     });
     gpu.overlapping_pairs(&edge, &mut out).unwrap();
     assert_eq!(out, brute_force_pairs(&edge));
-    assert_eq!(out, cpu_lbvh(&edge));
     // Zero and one box.
     gpu.overlapping_pairs(&[], &mut out).unwrap();
     assert!(out.is_empty());
@@ -179,19 +175,21 @@ fn sphere_bodies_like_the_world_broadphase() {
     let mut r = Rng(99);
     let boxes: Vec<Aabb> = (0..3000)
         .map(|_| {
-            Aabb::around(
-                [
-                    r.range(-30.0, 30.0),
-                    r.range(0.0, 10.0),
-                    r.range(-30.0, 30.0),
-                ],
-                r.range(0.1, 0.6),
-            )
+            let c = [
+                r.range(-30.0, 30.0),
+                r.range(0.0, 10.0),
+                r.range(-30.0, 30.0),
+            ];
+            let h = r.range(0.1, 0.6);
+            Aabb {
+                min: [c[0] - h, c[1] - h, c[2] - h],
+                max: [c[0] + h, c[1] + h, c[2] + h],
+            }
         })
         .collect();
     let mut out = Vec::new();
     gpu.overlapping_pairs(&boxes, &mut out).unwrap();
-    assert_eq!(out, cpu_lbvh(&boxes));
+    assert_eq!(out, brute_force_pairs(&boxes));
 }
 
 #[test]
@@ -243,7 +241,7 @@ fn device_output_is_deterministic_across_runs_and_contexts() {
 }
 
 #[test]
-fn invalid_inputs_are_the_cpu_broadphase_errors() {
+fn invalid_inputs_are_typed_errors() {
     let Some(ctx) = test_context() else { return };
     let mut gpu = GpuBroadphase::new(&ctx, 8, 4).unwrap();
     let mut out = vec![(9, 9)];
@@ -255,7 +253,7 @@ fn invalid_inputs_are_the_cpu_broadphase_errors() {
     bad[2].max[1] = f32::NAN;
     assert_eq!(
         gpu.overlapping_pairs(&bad, &mut out),
-        Err(BroadphaseError::Kinetic(LbvhError::InvalidBox { index: 2 }))
+        Err(BroadphaseError::Input(InputError::InvalidBox { index: 2 }))
     );
     assert!(out.is_empty());
     bad[2] = Aabb {
@@ -264,13 +262,13 @@ fn invalid_inputs_are_the_cpu_broadphase_errors() {
     };
     assert_eq!(
         gpu.overlapping_pairs(&bad, &mut out),
-        Err(BroadphaseError::Kinetic(LbvhError::InvalidBox { index: 2 }))
+        Err(BroadphaseError::Input(InputError::InvalidBox { index: 2 }))
     );
     bad[2].min[0] = f32::NEG_INFINITY;
     assert!(gpu.overlapping_pairs(&bad, &mut out).is_err());
     assert_eq!(
         gpu.overlapping_pairs(&[unit; 9], &mut out),
-        Err(BroadphaseError::Kinetic(LbvhError::CapacityExceeded {
+        Err(BroadphaseError::Input(InputError::CapacityExceeded {
             primitives: 9,
             capacity: 8
         }))
@@ -278,7 +276,7 @@ fn invalid_inputs_are_the_cpu_broadphase_errors() {
     // Four identical boxes overlap in six pairs; the capacity is four.
     assert_eq!(
         gpu.overlapping_pairs(&[unit; 4], &mut out),
-        Err(BroadphaseError::Kinetic(LbvhError::PairOverflow {
+        Err(BroadphaseError::Input(InputError::PairOverflow {
             capacity: 4
         }))
     );

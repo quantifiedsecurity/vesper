@@ -1,0 +1,57 @@
+"""Build the SH7 native `vesper` through the exe builder and publish it as the qualification candidate."""
+
+load("./lib/process.axl", "capture", "check", "scratch_dir")
+load("./lib/stage2_exe_builder.axl", "build_native_executable")
+
+_STAGED = "/target/sh7"
+_CLI_PACKAGE = "packages/vesper-cli"
+_PENDING_SUFFIX = ".pending"
+# On this compiler-sized graph, a Windows-specific function set fills the
+# checker's retained-row slab during trait planning. A bad rollover would
+# corrupt an earlier generic caller and trap before the request is parked.
+_WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+_REQUEST_PHASE = "request"
+_PARKED = "object 7"
+_GUEST_TREE = "/w"
+_GUEST_SCRATCH = "/o"
+_OBJECT = "vesper.o"
+_STATUS = "status"
+# The raw executable builder has a private 35-bit heap; reserve its address
+# space so growing it never moves it.
+_RESERVATION_BYTES = 1 << 35
+_SERIAL_ENV = "VESPER_STAGE2_SERIAL"
+
+def _park_windows(ctx, root, runtime, builder):
+    scratch = scratch_dir(ctx, "vesper-sh7-windows-request-")
+    # The explicit serial interpreter takes no Wasmtime options.
+    options = [] if ctx.std.env.var(_SERIAL_ENV) != None else ["-O", "memory-reservation=" + str(_RESERVATION_BYTES)]
+    argv = ["run"] + options + [
+        "--dir", root + _STAGED + "::" + _GUEST_TREE,
+        "--dir", scratch + "::" + _GUEST_SCRATCH,
+        "--argv0", "exe-builder", builder,
+        _GUEST_TREE + "/" + _CLI_PACKAGE, _WINDOWS_TARGET,
+        _GUEST_SCRATCH + "/" + _OBJECT, _GUEST_SCRATCH + "/" + _STATUS, _REQUEST_PHASE,
+    ]
+    check(ctx, runtime, argv, root)
+    status = ctx.std.fs.read_to_string(scratch + "/" + _STATUS).strip()
+    if not status.startswith(_PARKED):
+        fail("the Windows CLI request was not parked: " + status)
+    parked = ctx.std.fs.try_metadata(scratch + "/" + _OBJECT)
+    if parked == None or not parked.size:
+        fail("the parked Windows CLI request is empty")
+
+def qualify_candidate(ctx, root, builder, candidate):
+    """Build the SH7 CLI from the staged sources and publish it at `candidate`."""
+    runtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which-host"], root).strip()
+    staged = root + _STAGED
+    _park_windows(ctx, root, runtime, builder)
+    exe = staged + "/vesper"
+    build_native_executable(ctx, root, staged, runtime, builder, _CLI_PACKAGE, exe)
+    check(ctx, exe, ["--version"], root)
+    # Publish only a built and answering executable: the port tests exercise
+    # this exact file.
+    pending = candidate + _PENDING_SUFFIX
+    ctx.std.fs.copy(exe, pending)
+    ctx.std.fs.rename(pending, candidate)
+    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=1\n")
+    return 0

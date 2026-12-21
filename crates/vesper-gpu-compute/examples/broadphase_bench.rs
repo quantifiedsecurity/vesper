@@ -8,8 +8,7 @@
 use std::time::Instant;
 
 use vesper_gpu_compute::Context;
-use vesper_gpu_compute::broadphase::GpuBroadphase;
-use vesper_kinetic::lbvh::Aabb;
+use vesper_gpu_compute::broadphase::{Aabb, GpuBroadphase};
 
 const N: usize = 4096;
 const ROUNDS: u32 = 40;

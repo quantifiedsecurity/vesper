@@ -3,8 +3,7 @@
 Both Vulkan checks require the Khronos validation layer. For a private SDK
 use VK_LAYER_PATH, LIBRARY_PATH and LD_LIBRARY_PATH to locate the manifest,
 linker library and shared objects. The compute check honors the port harness
-object/binding overrides, including VESPER_PORT_OBJECT_KINETIC and
-VESPER_PORT_GENERATED_BINDING_KINETIC for a standalone Stage 2 library.
+object/binding overrides.
 """
 
 load("./bounded-stdio.axl", "bounded_run", "utf8")
@@ -16,7 +15,6 @@ _LOGICAL = "short_circuit"
 _RUNTIME = ["add", "clamp", "nested"]
 _COMPUTE_PACKAGE = "vesper-gpu-compute"
 _GPU = "crates/" + _COMPUTE_PACKAGE
-_WORLD_PACKAGE = "vesper-kinetic-gpu"
 _WGSL_FEATURE = "vesper-wgsl"
 _REFERENCE = "naga"
 _CANDIDATE = "vesper"
@@ -26,9 +24,7 @@ _REQUIRED_TESTS = [
     "the_vesper_reader_agrees_with_naga_on_every_interface",
     "nested_indices_clamp_before_read_modify_write",
     "greedy_decoding_matches_the_cpu_tokens_and_the_reference_text",
-    "random_scenes_give_exactly_the_cpu_pair_set",
-    "gpu_broadphase_reproduces_the_golden_hash",
-    "gpu_broadphase_capacity_errors_are_typed",
+    "random_scenes_give_exactly_the_brute_force_pair_set",
 ]
 _IGNIS = "crates/vesper-ignis-vulkan"
 _PRESENT = _IGNIS + "/vesper/present"
@@ -266,17 +262,17 @@ def _vulkan(ctx, cwd, work, driver, argv, timeout, label):
     return output
 
 def _consumers(ctx, root, work, driver, cargo):
-    # Enable only Kinetic's defaults for Vesper so GPU compute's own
-    # default cannot mask a missing forward. The oracle disables both.
+    # Enable the Vesper shader selection only on the candidate arm so GPU
+    # compute's own default cannot mask a missing forward. The oracle disables it.
     captures = work + "/readbacks"
     tests = {}
     for arm in [_REFERENCE, _CANDIDATE]:
         ctx.std.fs.create_dir_all(captures + "/" + arm)
         args = ["VESPER_GPU_DIFFERENTIAL_DIR=" + captures] + cargo + [
-            "--locked", "--no-default-features", "-p", _COMPUTE_PACKAGE, "-p", _WORLD_PACKAGE, "--tests",
+            "--locked", "--no-default-features", "-p", _COMPUTE_PACKAGE, "--tests",
         ]
         if arm == _CANDIDATE:
-            args.extend(["--features", _WORLD_PACKAGE + "/default"])
+            args.extend(["--features", _WGSL_FEATURE])
         output = _vulkan(ctx, root, work, driver, args + ["--", "--nocapture"], _DISPATCH_SECONDS, "Vulkan consumers " + arm)
         passed = sorted([line for line in output.splitlines() if line.startswith("test ") and line.endswith(" ... ok")])
         for name in _REQUIRED_TESTS:
@@ -385,7 +381,7 @@ def _differential(ctx):
 gpu_differential = task(
     kind = "compare-wgsl",
     group = ["crate", "gpu-compute"],
-    summary = "Compare both shader selections on Vulkan, including Kinetic world dispatch",
+    summary = "Compare both shader selections on Vulkan, including broadphase dispatch",
     implementation = _differential,
 )
 
@@ -414,13 +410,16 @@ def _present(ctx):
     registry = work + "/registry"
     wsi = work + "/wsi.vsys"
     compute = work + "/vk.vsys"
+    device = work + "/device.vsys"
     build_package(ctx, root, work, compiler, "registry", _IGNIS + "/vesper/registry", registry)
-    check(ctx, registry, [root_path(cwd, ctx.args.registry), wsi, compute], root)
+    check(ctx, registry, [root_path(cwd, ctx.args.registry), wsi, compute, device], root)
     check(ctx, "cmp", [wsi, _PRESENT + "/wsi.vsys"], root)
     check(ctx, "cmp", [compute, _GPU + "/vesper/vk.vsys"], root)
+    check(ctx, "cmp", [device, _IGNIS + "/vesper/device/ignis_vk.vsys"], root)
     _registry_rejections(ctx, root, work, registry, root_path(cwd, ctx.args.registry))
     ctx.std.io.stdout.write("PASS generated compute callbacks match vk.vsys\n")
     ctx.std.io.stdout.write("PASS generated WSI bindings match wsi.vsys\n")
+    ctx.std.io.stdout.write("PASS generated device bindings match ignis_vk.vsys\n")
     cli = _frontend(ctx, root, work, compiler)
     source = ctx.std.fs.read_to_string(root + "/" + _PRESENT + "/triangle.wgsl")
     shader = _compile(ctx, root, work, cli, source, "compute_triangle")

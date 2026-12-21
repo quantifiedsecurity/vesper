@@ -1,0 +1,1077 @@
+// Replays engines.calls: each scene builds the Vesper engine from the recorded words,
+// applies the recorded operations and must produce the recorded bytes (state headers and
+// hashes of the Rust engine the scene was recorded from), byte for byte.
+use @vesper/kinetic::{
+    Articulation,
+    ArticulationFailure,
+    CoupledFailure,
+    CoupledWorld,
+    EngineError,
+    RewindOutcome,
+    RigidFailure,
+    RigidWorld,
+    RollbackError,
+    RollbackTicket,
+    SnapshotRing,
+    SoftFailure,
+    SoftWorld,
+    World,
+    articulation_forward_dynamics,
+    articulation_hash_into,
+    articulation_new,
+    articulation_set_drive,
+    articulation_set_joint_torque,
+    articulation_set_state,
+    articulation_step_world,
+    coupled_world_hash_into,
+    coupled_world_new,
+    coupled_world_step,
+    rigid_world_add_joint,
+    rigid_world_apply_velocity_change,
+    rigid_world_hash_into,
+    rigid_world_new,
+    rigid_world_set_ccd,
+    rigid_world_set_ccd_resweep,
+    rigid_world_set_joint_drive,
+    rigid_world_set_joint_friction,
+    rigid_world_set_parallel_threshold,
+    rigid_world_set_sleeping,
+    rigid_world_set_solver_threads,
+    rigid_world_step,
+    rigid_world_wake,
+    rollback_ticket_saved_tick,
+    soft_world_hash_into,
+    soft_world_new,
+    soft_world_step,
+    world_apply_dv,
+    world_capture,
+    world_header_into,
+    world_new,
+    world_new_ring,
+    world_rewind,
+    world_set_contact_material,
+    world_step,
+};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_words,
+    index,
+    matches,
+    name,
+    push_bytes,
+};
+
+const SCENE_WORLD: Str = "scene_world";
+const SCENE_SOFT: Str = "scene_soft";
+const SCENE_RIGID: Str = "scene_rigid";
+const SCENE_COUPLED: Str = "scene_coupled";
+const SCENE_ARTICULATION: Str = "scene_articulation";
+
+// Scenes a golden must hold at least, so that an emptied golden cannot pass.
+const LEAST_WORLD: u64 = 20;
+const LEAST_SOFT: u64 = 20;
+const LEAST_RIGID: u64 = 100;
+const LEAST_COUPLED: u64 = 20;
+const LEAST_ARTICULATION: u64 = 20;
+
+// What a scene's output holds where an engine call failed (the recorded Rust engine failed
+// at the same call), and after the status of each call.
+const OUT_BUILD_FAILED: u8 = 254;
+const OUT_STEP_FAILED: u8 = 255;
+const OUT_NO_TICKET: u8 = 253;
+const OUT_REFUSED: u8 = 252;
+const OUT_RING_FAILED: u8 = 251;
+const OUT_OP_FAILED: u8 = 1;
+const OUT_OP_OK: u8 = 0;
+
+const WORD_BITS: u64 = 32;
+const U64_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+// Bytes of the state header of a world, of the SHA-256 then BLAKE3 hash of a soft or rigid
+// world, and of the hash of a coupled world and of an articulation.
+const WORLD_HEADER_BYTES: u64 = 48;
+const BOTH_HASH_BYTES: u64 = 64;
+const COUPLED_HASH_BYTES: u64 = 32;
+const ARTICULATION_HASH_BYTES: u64 = 32;
+
+// The ring a world scene captures into.
+const RING_ID: u64 = 5;
+const RING_CAPACITY: u64 = 3;
+
+// Operations of a world scene.
+const WORLD_OP_STEP: u32 = 0;
+const WORLD_OP_VELOCITY: u32 = 1;
+const WORLD_OP_MATERIAL: u32 = 2;
+const WORLD_OP_CAPTURE: u32 = 3;
+const WORLD_OP_REWIND: u32 = 4;
+
+// Operations of a soft world scene.
+const SOFT_OP_STEP: u32 = 0;
+
+// Operations of a rigid world scene (a coupled scene holds them too).
+const RIGID_OP_STEP: u32 = 0;
+const RIGID_OP_HASH: u32 = 1;
+const RIGID_OP_VELOCITY: u32 = 2;
+const RIGID_OP_ADD_JOINT: u32 = 3;
+const RIGID_OP_DRIVE: u32 = 4;
+const RIGID_OP_FRICTION: u32 = 5;
+const RIGID_OP_SLEEPING: u32 = 6;
+const RIGID_OP_WAKE: u32 = 7;
+const RIGID_OP_CCD: u32 = 8;
+const RIGID_OP_CCD_RESWEEP: u32 = 9;
+const RIGID_OP_THREADS: u32 = 10;
+
+// Operations of a coupled scene besides the rigid ones.
+const COUPLED_OP_STEP: u32 = 20;
+const COUPLED_OP_HASH: u32 = 21;
+
+// Operations of an articulation scene.
+const ARTICULATION_OP_STEP: u32 = 0;
+const ARTICULATION_OP_FORWARD: u32 = 1;
+const ARTICULATION_OP_SET_STATE: u32 = 2;
+const ARTICULATION_OP_TORQUE: u32 = 3;
+const ARTICULATION_OP_DRIVE: u32 = 4;
+
+fn golden() -> Str {
+    include_str("data/engines.calls")
+}
+
+fn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in function.as_bytes())
+}
+
+// The words of argument `k`, which is then advanced.
+fn arg_u32(in text: Slice[u8], in ix: Index, c: Call, inout k: u64) -> ChunkSeq[u32] {
+    let (a, b) = arg(in text, in ix, c, k);
+    k = k +% 1;
+    let w = decode_words(in text[a..b]);
+    let mut r = ChunkSeq::new[u32]();
+    for i in 0..w.len() {
+        r.push(wrapping_u32(w.as_slice().try_get(i).unwrap_or(0)));
+    }
+    r
+}
+
+// Reading a word, a 64-bit value recorded as two words (low word first) or an f64 from
+// the recorded words, which advances `at`.
+fn read_word(in w: Slice[u32], inout at: u64) -> u32 {
+    let v = w.try_get(at).unwrap_or(0);
+    at = at +% 1;
+    v
+}
+
+fn read_wide(in w: Slice[u32], inout at: u64) -> u64 {
+    let low = widen_u64(read_word(in w, inout at));
+    let high = widen_u64(read_word(in w, inout at));
+    low | (high << WORD_BITS)
+}
+
+fn read_f64(in w: Slice[u32], inout at: u64) -> f64 {
+    from_bits_f64(read_wide(in w, inout at))
+}
+
+fn read_flag(in w: Slice[u32], inout at: u64) -> bool {
+    read_word(in w, inout at) != 0
+}
+
+fn push_u64_le(inout got: ChunkSeq[u8], v: u64) {
+    let mut rest = v;
+    for k in 0..U64_BYTES {
+        got.push(wrapping_u8(rest & BYTE_MASK));
+        rest = rest >> BYTE_BITS;
+    }
+}
+
+fn zero_bytes(n: u64) -> ChunkSeq[u8] {
+    let mut r = ChunkSeq::new[u8]();
+    for k in 0..n {
+        r.push(0);
+    }
+    r
+}
+
+fn push_all(inout got: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for k in 0..bytes.len() {
+        got.push(bytes.try_get(k).unwrap_or(0));
+    }
+}
+
+fn status_byte(failed: bool) -> u8 {
+    if failed { OUT_OP_FAILED } else { OUT_OP_OK }
+}
+
+// ---------------------------------------------------------------------------
+// World (scene_world): config, params [max contacts, id], bodies, radii, joints, ops.
+
+fn try_world(
+    in cfg: Slice[u32],
+    max_contacts: u64,
+    id: u64,
+    in records: Slice[u32],
+    in radii: Slice[u32],
+    in joints: Slice[u32],
+) -> Result[World, EngineError] {
+    handle Fail[EngineError] in {
+        Result::Ok[World, EngineError](world_new(
+            in cfg,
+            max_contacts,
+            id,
+            in records,
+            in radii,
+            in joints,
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[World, EngineError](e),
+    }
+}
+
+fn try_step(inout w: World) -> Result[u64, EngineError] {
+    handle Fail[EngineError] in {
+        Result::Ok[u64, EngineError](world_step(inout w))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, EngineError](e),
+    }
+}
+
+fn world_dv_failed(inout w: World, body: u64, x: u32, y: u32, z: u32) -> bool {
+    let r = handle Fail[EngineError] in {
+        Result::Ok[Unit, EngineError](world_apply_dv(inout w, body, x, y, z))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, EngineError](e),
+    };
+    match r {
+        Result::Err(_) => true,
+        Result::Ok(_) => false,
+    }
+}
+
+fn world_material_failed(inout w: World, static_f: u32, dynamic_f: u32, restitution: u32) -> bool {
+    let r = handle Fail[EngineError] in {
+        Result::Ok[Unit, EngineError](world_set_contact_material(
+            inout w,
+            static_f,
+            dynamic_f,
+            restitution,
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, EngineError](e),
+    };
+    match r {
+        Result::Err(_) => true,
+        Result::Ok(_) => false,
+    }
+}
+
+fn try_ring(in w: World) -> Result[SnapshotRing, RollbackError] {
+    handle Fail[RollbackError] in {
+        Result::Ok[SnapshotRing, RollbackError](world_new_ring(in w, RING_ID, RING_CAPACITY))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[SnapshotRing, RollbackError](e),
+    }
+}
+
+fn try_capture(in w: World, inout ring: SnapshotRing) -> Result[RollbackTicket, RollbackError] {
+    handle Fail[RollbackError] in {
+        Result::Ok[RollbackTicket, RollbackError](world_capture(in w, inout ring))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RollbackTicket, RollbackError](e),
+    }
+}
+
+fn take_ticket(inout held: Option[RollbackTicket]) -> Option[RollbackTicket] {
+    replace(inout held, Option::None)
+}
+
+fn run_world(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+    let mut k: u64 = 0;
+    let cfg = arg_u32(in text, in ix, c, inout k);
+    let params = arg_u32(in text, in ix, c, inout k);
+    let records = arg_u32(in text, in ix, c, inout k);
+    let radii = arg_u32(in text, in ix, c, inout k);
+    let joints = arg_u32(in text, in ix, c, inout k);
+    let ops = arg_u32(in text, in ix, c, inout k);
+    let mut p: u64 = 0;
+    let max_contacts = read_wide(in params.as_slice(), inout p);
+    let id = read_wide(in params.as_slice(), inout p);
+    let made = try_world(
+        in cfg.as_slice(),
+        max_contacts,
+        id,
+        in records.as_slice(),
+        in radii.as_slice(),
+        in joints.as_slice(),
+    );
+    match made {
+        Result::Err(_) => {
+            got.push(OUT_BUILD_FAILED);
+        },
+        Result::Ok(w) => {
+            let mut world = w;
+            match try_ring(in world) {
+                Result::Err(_) => {
+                    got.push(OUT_RING_FAILED);
+                },
+                Result::Ok(r) => {
+                    let mut ring = r;
+                    let mut held: Option[RollbackTicket] = Option::None;
+                    play_world(inout got, inout world, inout ring, inout held, in ops.as_slice());
+                },
+            }
+        },
+    }
+}
+
+fn play_world(
+    inout got: ChunkSeq[u8],
+    inout world: World,
+    inout ring: SnapshotRing,
+    inout held: Option[RollbackTicket],
+    in o: Slice[u32],
+) {
+    let mut header = zero_bytes(WORLD_HEADER_BYTES);
+    let mut at: u64 = 0;
+    loop {
+        if at >= o.len() {
+            break;
+        }
+        let code = read_word(in o, inout at);
+        if code == WORLD_OP_STEP {
+            match try_step(inout world) {
+                Result::Err(_) => {
+                    got.push(OUT_STEP_FAILED);
+                },
+                Result::Ok(_) => {
+                    world_header_into(inout world, inout header.as_slice_mut());
+                    push_all(inout got, in header.as_slice());
+                },
+            }
+        } else if code == WORLD_OP_VELOCITY {
+            let body = widen_u64(read_word(in o, inout at));
+            let x = read_word(in o, inout at);
+            let y = read_word(in o, inout at);
+            let z = read_word(in o, inout at);
+            got.push(status_byte(world_dv_failed(inout world, body, x, y, z)));
+        } else if code == WORLD_OP_MATERIAL {
+            let static_f = read_word(in o, inout at);
+            let dynamic_f = read_word(in o, inout at);
+            let restitution = read_word(in o, inout at);
+            got.push(status_byte(world_material_failed(
+                inout world,
+                static_f,
+                dynamic_f,
+                restitution,
+            )));
+        } else if code == WORLD_OP_CAPTURE {
+            match try_capture(in world, inout ring) {
+                Result::Err(_) => {
+                    got.push(OUT_RING_FAILED);
+                },
+                Result::Ok(t) => {
+                    push_u64_le(inout got, rollback_ticket_saved_tick(in t));
+                    held = Option::Some(t);
+                },
+            }
+        } else {
+            match take_ticket(inout held) {
+                Option::None => {
+                    got.push(OUT_NO_TICKET);
+                },
+                Option::Some(t) => {
+                    match world_rewind(inout world, inout ring, sink t) {
+                        RewindOutcome::Restored(tick) => {
+                            push_u64_le(inout got, tick);
+                        },
+                        RewindOutcome::Refused(t2, _) => {
+                            got.push(OUT_REFUSED);
+                            held = Option::Some(t2);
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Soft world (scene_soft): config, particles, constraints, ops. The op after a step is
+// the hash of the state, recorded for some of the ticks.
+
+fn try_soft(
+    in cfg: Slice[u32],
+    in particles: Slice[u32],
+    in constraints: Slice[u32],
+) -> Result[SoftWorld, SoftFailure] {
+    handle Fail[SoftFailure] in {
+        Result::Ok[SoftWorld, SoftFailure](soft_world_new(in cfg, in particles, in constraints))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[SoftWorld, SoftFailure](e),
+    }
+}
+
+fn soft_step_failed(inout w: SoftWorld) -> bool {
+    let r = handle Fail[SoftFailure] in {
+        Result::Ok[Unit, SoftFailure](soft_world_step(inout w))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, SoftFailure](e),
+    };
+    match r {
+        Result::Err(_) => true,
+        Result::Ok(_) => false,
+    }
+}
+
+fn run_soft(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+    let mut k: u64 = 0;
+    let cfg = arg_u32(in text, in ix, c, inout k);
+    let particles = arg_u32(in text, in ix, c, inout k);
+    let constraints = arg_u32(in text, in ix, c, inout k);
+    let ops = arg_u32(in text, in ix, c, inout k);
+    match try_soft(in cfg.as_slice(), in particles.as_slice(), in constraints.as_slice()) {
+        Result::Err(_) => {
+            got.push(OUT_BUILD_FAILED);
+        },
+        Result::Ok(w) => {
+            let mut world = w;
+            play_soft(inout got, inout world, in ops.as_slice());
+        },
+    }
+}
+
+fn play_soft(inout got: ChunkSeq[u8], inout world: SoftWorld, in o: Slice[u32]) {
+    let mut hash = zero_bytes(BOTH_HASH_BYTES);
+    let mut at: u64 = 0;
+    loop {
+        if at >= o.len() {
+            break;
+        }
+        let code = read_word(in o, inout at);
+        if code == SOFT_OP_STEP {
+            got.push(status_byte(soft_step_failed(inout world)));
+        } else {
+            soft_world_hash_into(in world, inout hash.as_slice_mut());
+            push_all(inout got, in hash.as_slice());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rigid world (scene_rigid): config, params [max manifolds], colliders, pool, bodies, ops.
+
+fn try_rigid(
+    in cfg: Slice[u32],
+    max_manifolds: u64,
+    in colliders: Slice[u32],
+    in pool: Slice[u32],
+    in bodies: Slice[u32],
+) -> Result[RigidWorld, RigidFailure] {
+    handle Fail[RigidFailure] in {
+        Result::Ok[RigidWorld, RigidFailure](rigid_world_new(
+            in cfg,
+            max_manifolds,
+            in colliders,
+            in pool,
+            in bodies,
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RigidWorld, RigidFailure](e),
+    }
+}
+
+fn rigid_failed(r: Result[Unit, RigidFailure]) -> bool {
+    match r {
+        Result::Err(_) => true,
+        Result::Ok(_) => false,
+    }
+}
+
+fn rigid_step_failed(inout w: RigidWorld) -> bool {
+    rigid_failed(
+        handle Fail[RigidFailure] in {
+            Result::Ok[Unit, RigidFailure](rigid_world_step(inout w))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, RigidFailure](e),
+        },
+    )
+}
+
+fn rigid_velocity_failed(inout w: RigidWorld, body: u64, in dv: Slice[u32]) -> bool {
+    rigid_failed(
+        handle Fail[RigidFailure] in {
+            Result::Ok[Unit, RigidFailure](rigid_world_apply_velocity_change(inout w, body, in dv))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, RigidFailure](e),
+        },
+    )
+}
+
+fn rigid_joint_failed(inout w: RigidWorld, in words: Slice[u32]) -> bool {
+    rigid_failed(
+        handle Fail[RigidFailure] in {
+            Result::Ok[Unit, RigidFailure](rigid_world_add_joint(inout w, in words))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, RigidFailure](e),
+        },
+    )
+}
+
+fn rigid_drive_failed(inout w: RigidWorld, i: u64, in drive: Slice[u32]) -> bool {
+    rigid_failed(
+        handle Fail[RigidFailure] in {
+            Result::Ok[Unit, RigidFailure](rigid_world_set_joint_drive(inout w, i, in drive))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, RigidFailure](e),
+        },
+    )
+}
+
+fn rigid_friction_failed(inout w: RigidWorld, i: u64, bits: u32) -> bool {
+    rigid_failed(
+        handle Fail[RigidFailure] in {
+            Result::Ok[Unit, RigidFailure](rigid_world_set_joint_friction(inout w, i, bits))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, RigidFailure](e),
+        },
+    )
+}
+
+fn rigid_sleeping_failed(
+    inout w: RigidWorld,
+    on: bool,
+    linear: u32,
+    angular: u32,
+    ticks: u32,
+) -> bool {
+    rigid_failed(
+        handle Fail[RigidFailure] in {
+            Result::Ok[Unit, RigidFailure](rigid_world_set_sleeping(
+                inout w,
+                on,
+                linear,
+                angular,
+                ticks,
+            ))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, RigidFailure](e),
+        },
+    )
+}
+
+fn rigid_ccd_failed(inout w: RigidWorld, on: bool, fraction: u32, iterations: u32) -> bool {
+    rigid_failed(
+        handle Fail[RigidFailure] in {
+            Result::Ok[Unit, RigidFailure](rigid_world_set_ccd(inout w, on, fraction, iterations))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, RigidFailure](e),
+        },
+    )
+}
+
+fn rigid_threads_failed(inout w: RigidWorld, threads: u64) -> bool {
+    rigid_failed(
+        handle Fail[RigidFailure] in {
+            Result::Ok[Unit, RigidFailure](rigid_world_set_solver_threads(inout w, threads))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, RigidFailure](e),
+        },
+    )
+}
+
+fn run_rigid(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+    let mut k: u64 = 0;
+    let cfg = arg_u32(in text, in ix, c, inout k);
+    let params = arg_u32(in text, in ix, c, inout k);
+    let colliders = arg_u32(in text, in ix, c, inout k);
+    let pool = arg_u32(in text, in ix, c, inout k);
+    let bodies = arg_u32(in text, in ix, c, inout k);
+    let ops = arg_u32(in text, in ix, c, inout k);
+    let mut p: u64 = 0;
+    let max_manifolds = read_wide(in params.as_slice(), inout p);
+    let made = try_rigid(
+        in cfg.as_slice(),
+        max_manifolds,
+        in colliders.as_slice(),
+        in pool.as_slice(),
+        in bodies.as_slice(),
+    );
+    match made {
+        Result::Err(_) => {
+            got.push(OUT_BUILD_FAILED);
+        },
+        Result::Ok(w) => {
+            let mut world = w;
+            let mut at: u64 = 0;
+            loop {
+                if at >= ops.len() {
+                    break;
+                }
+                rigid_op(inout got, inout world, in ops.as_slice(), inout at);
+            }
+        },
+    }
+}
+
+// Applies the rigid operation at `at` and advances `at` past it.
+fn rigid_op(inout got: ChunkSeq[u8], inout world: RigidWorld, in o: Slice[u32], inout at: u64) {
+    let code = read_word(in o, inout at);
+    if code == RIGID_OP_STEP {
+        got.push(status_byte(rigid_step_failed(inout world)));
+    } else if code == RIGID_OP_HASH {
+        let mut hash = zero_bytes(BOTH_HASH_BYTES);
+        rigid_world_hash_into(in world, inout hash.as_slice_mut());
+        push_all(inout got, in hash.as_slice());
+    } else if code == RIGID_OP_VELOCITY {
+        let body = read_wide(in o, inout at);
+        let n = widen_u64(read_word(in o, inout at));
+        let from = at;
+        at = from +% n;
+        got.push(status_byte(rigid_velocity_failed(inout world, body, in o[from..at])));
+    } else if code == RIGID_OP_ADD_JOINT {
+        let n = widen_u64(read_word(in o, inout at));
+        let from = at;
+        at = from +% n;
+        got.push(status_byte(rigid_joint_failed(inout world, in o[from..at])));
+    } else if code == RIGID_OP_DRIVE {
+        let joint = read_wide(in o, inout at);
+        let n = widen_u64(read_word(in o, inout at));
+        let from = at;
+        at = from +% n;
+        got.push(status_byte(rigid_drive_failed(inout world, joint, in o[from..at])));
+    } else if code == RIGID_OP_FRICTION {
+        let joint = read_wide(in o, inout at);
+        let bits = read_word(in o, inout at);
+        got.push(status_byte(rigid_friction_failed(inout world, joint, bits)));
+    } else if code == RIGID_OP_SLEEPING {
+        let on = read_flag(in o, inout at);
+        let linear = read_word(in o, inout at);
+        let angular = read_word(in o, inout at);
+        let ticks = read_word(in o, inout at);
+        got.push(status_byte(rigid_sleeping_failed(inout world, on, linear, angular, ticks)));
+    } else if code == RIGID_OP_WAKE {
+        let body = read_wide(in o, inout at);
+        rigid_world_wake(inout world, body);
+    } else if code == RIGID_OP_CCD {
+        let on = read_flag(in o, inout at);
+        let fraction = read_word(in o, inout at);
+        let iterations = read_word(in o, inout at);
+        got.push(status_byte(rigid_ccd_failed(inout world, on, fraction, iterations)));
+    } else if code == RIGID_OP_CCD_RESWEEP {
+        let on = read_flag(in o, inout at);
+        rigid_world_set_ccd_resweep(inout world, on);
+    } else if code == RIGID_OP_THREADS {
+        let threads = read_wide(in o, inout at);
+        got.push(status_byte(rigid_threads_failed(inout world, threads)));
+    } else {
+        let min_pairs = read_wide(in o, inout at);
+        rigid_world_set_parallel_threshold(inout world, min_pairs);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coupled world (scene_coupled): rigid inputs, soft inputs, [radius, friction], ops.
+
+fn try_couple(
+    radius: u32,
+    friction: u32,
+    in rigid: RigidWorld,
+    in soft: SoftWorld,
+) -> Result[CoupledWorld, CoupledFailure] {
+    handle Fail[CoupledFailure] in {
+        Result::Ok[CoupledWorld, CoupledFailure](coupled_world_new(
+            radius,
+            friction,
+            in rigid,
+            in soft,
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[CoupledWorld, CoupledFailure](e),
+    }
+}
+
+fn couple_step_failed(
+    inout c: CoupledWorld,
+    inout rigid: RigidWorld,
+    inout soft: SoftWorld,
+) -> bool {
+    let r = handle Fail[CoupledFailure] in {
+        Result::Ok[Unit, CoupledFailure](coupled_world_step(inout c, inout rigid, inout soft))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, CoupledFailure](e),
+    };
+    match r {
+        Result::Err(_) => true,
+        Result::Ok(_) => false,
+    }
+}
+
+fn run_coupled(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+    let mut k: u64 = 0;
+    let rigid_cfg = arg_u32(in text, in ix, c, inout k);
+    let rigid_params = arg_u32(in text, in ix, c, inout k);
+    let colliders = arg_u32(in text, in ix, c, inout k);
+    let pool = arg_u32(in text, in ix, c, inout k);
+    let bodies = arg_u32(in text, in ix, c, inout k);
+    let soft_cfg = arg_u32(in text, in ix, c, inout k);
+    let particles = arg_u32(in text, in ix, c, inout k);
+    let constraints = arg_u32(in text, in ix, c, inout k);
+    let coupling = arg_u32(in text, in ix, c, inout k);
+    let ops = arg_u32(in text, in ix, c, inout k);
+    let mut p: u64 = 0;
+    let max_manifolds = read_wide(in rigid_params.as_slice(), inout p);
+    let rigid_made = try_rigid(
+        in rigid_cfg.as_slice(),
+        max_manifolds,
+        in colliders.as_slice(),
+        in pool.as_slice(),
+        in bodies.as_slice(),
+    );
+    let soft_made = try_soft(
+        in soft_cfg.as_slice(),
+        in particles.as_slice(),
+        in constraints.as_slice(),
+    );
+    match rigid_made {
+        Result::Err(_) => {
+            got.push(OUT_BUILD_FAILED);
+        },
+        Result::Ok(r) => {
+            let mut rigid = r;
+            match soft_made {
+                Result::Err(_) => {
+                    got.push(OUT_BUILD_FAILED);
+                },
+                Result::Ok(s) => {
+                    let mut soft = s;
+                    let mut q: u64 = 0;
+                    let radius = read_word(in coupling.as_slice(), inout q);
+                    let friction = read_word(in coupling.as_slice(), inout q);
+                    match try_couple(radius, friction, in rigid, in soft) {
+                        Result::Err(_) => {
+                            got.push(OUT_BUILD_FAILED);
+                        },
+                        Result::Ok(cw) => {
+                            let mut coupled = cw;
+                            play_coupled(
+                                inout got,
+                                inout coupled,
+                                inout rigid,
+                                inout soft,
+                                in ops.as_slice(),
+                            );
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn play_coupled(
+    inout got: ChunkSeq[u8],
+    inout coupled: CoupledWorld,
+    inout rigid: RigidWorld,
+    inout soft: SoftWorld,
+    in o: Slice[u32],
+) {
+    let mut hash = zero_bytes(COUPLED_HASH_BYTES);
+    let mut at: u64 = 0;
+    loop {
+        if at >= o.len() {
+            break;
+        }
+        let code = o.try_get(at).unwrap_or(0);
+        if code == COUPLED_OP_STEP {
+            at = at +% 1;
+            got.push(status_byte(couple_step_failed(inout coupled, inout rigid, inout soft)));
+        } else if code == COUPLED_OP_HASH {
+            at = at +% 1;
+            coupled_world_hash_into(in coupled, in rigid, inout soft, inout hash.as_slice_mut());
+            push_all(inout got, in hash.as_slice());
+        } else {
+            rigid_op(inout got, inout rigid, in o, inout at);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Articulation (scene_articulation): [dt, substeps, gravity], links (u64 words), links
+// (f64 words), ops. A 64-bit value is two words, low word first.
+
+fn wide_words(in w: Slice[u32]) -> ChunkSeq[u64] {
+    let mut r = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= w.len() {
+            break;
+        }
+        r.push(read_wide(in w, inout at));
+    }
+    r
+}
+
+fn f64_words(in w: Slice[u32]) -> ChunkSeq[f64] {
+    let mut r = ChunkSeq::new[f64]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= w.len() {
+            break;
+        }
+        r.push(read_f64(in w, inout at));
+    }
+    r
+}
+
+fn try_articulation(
+    in p: Slice[u32],
+    in lu: Slice[u64],
+    in lf: Slice[f64],
+) -> Result[Articulation, ArticulationFailure] {
+    let mut at: u64 = 0;
+    let dt = read_f64(in p, inout at);
+    let substeps = read_word(in p, inout at);
+    let gx = read_f64(in p, inout at);
+    let gy = read_f64(in p, inout at);
+    let gz = read_f64(in p, inout at);
+    handle Fail[ArticulationFailure] in {
+        Result::Ok[Articulation, ArticulationFailure](articulation_new(
+            dt,
+            substeps,
+            gx,
+            gy,
+            gz,
+            in lu,
+            in lf,
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Articulation, ArticulationFailure](e),
+    }
+}
+
+fn articulation_failed(r: Result[Unit, ArticulationFailure]) -> bool {
+    match r {
+        Result::Err(_) => true,
+        Result::Ok(_) => false,
+    }
+}
+
+fn articulation_step_failed(inout a: Articulation) -> bool {
+    articulation_failed(
+        handle Fail[ArticulationFailure] in {
+            Result::Ok[Unit, ArticulationFailure](articulation_step_world(inout a))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, ArticulationFailure](e),
+        },
+    )
+}
+
+fn articulation_forward_failed(inout a: Articulation) -> bool {
+    articulation_failed(
+        handle Fail[ArticulationFailure] in {
+            Result::Ok[Unit, ArticulationFailure](articulation_forward_dynamics(inout a))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, ArticulationFailure](e),
+        },
+    )
+}
+
+fn articulation_state_failed(inout a: Articulation, link: u64, q: f64, qd: f64) -> bool {
+    articulation_failed(
+        handle Fail[ArticulationFailure] in {
+            Result::Ok[Unit, ArticulationFailure](articulation_set_state(inout a, link, q, qd))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, ArticulationFailure](e),
+        },
+    )
+}
+
+fn articulation_torque_failed(inout a: Articulation, link: u64, tau: f64) -> bool {
+    articulation_failed(
+        handle Fail[ArticulationFailure] in {
+            Result::Ok[Unit, ArticulationFailure](articulation_set_joint_torque(inout a, link, tau))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, ArticulationFailure](e),
+        },
+    )
+}
+
+fn articulation_drive_failed(
+    inout a: Articulation,
+    link: u64,
+    present: u32,
+    position: f64,
+    velocity: f64,
+    stiffness: f64,
+    damping: f64,
+    effort: f64,
+) -> bool {
+    articulation_failed(
+        handle Fail[ArticulationFailure] in {
+            Result::Ok[Unit, ArticulationFailure](articulation_set_drive(
+                inout a,
+                link,
+                present,
+                position,
+                velocity,
+                stiffness,
+                damping,
+                effort,
+            ))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Unit, ArticulationFailure](e),
+        },
+    )
+}
+
+fn run_articulation(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+    let mut k: u64 = 0;
+    let params = arg_u32(in text, in ix, c, inout k);
+    let lu = arg_u32(in text, in ix, c, inout k);
+    let lf = arg_u32(in text, in ix, c, inout k);
+    let ops = arg_u32(in text, in ix, c, inout k);
+    let lu_words = wide_words(in lu.as_slice());
+    let lf_words = f64_words(in lf.as_slice());
+    match try_articulation(in params.as_slice(), in lu_words.as_slice(), in lf_words.as_slice()) {
+        Result::Err(_) => {
+            got.push(OUT_BUILD_FAILED);
+        },
+        Result::Ok(w) => {
+            let mut art = w;
+            play_articulation(inout got, inout art, in ops.as_slice());
+        },
+    }
+}
+
+fn play_articulation(inout got: ChunkSeq[u8], inout art: Articulation, in o: Slice[u32]) {
+    let mut hash = zero_bytes(ARTICULATION_HASH_BYTES);
+    let mut at: u64 = 0;
+    loop {
+        if at >= o.len() {
+            break;
+        }
+        let code = read_word(in o, inout at);
+        if code == ARTICULATION_OP_STEP {
+            got.push(status_byte(articulation_step_failed(inout art)));
+        } else if code == ARTICULATION_OP_FORWARD {
+            got.push(status_byte(articulation_forward_failed(inout art)));
+        } else if code == ARTICULATION_OP_SET_STATE {
+            let link = read_wide(in o, inout at);
+            let q = read_f64(in o, inout at);
+            let qd = read_f64(in o, inout at);
+            got.push(status_byte(articulation_state_failed(inout art, link, q, qd)));
+        } else if code == ARTICULATION_OP_TORQUE {
+            let link = read_wide(in o, inout at);
+            let tau = read_f64(in o, inout at);
+            got.push(status_byte(articulation_torque_failed(inout art, link, tau)));
+        } else if code == ARTICULATION_OP_DRIVE {
+            let link = read_wide(in o, inout at);
+            let present = read_word(in o, inout at);
+            let position = read_f64(in o, inout at);
+            let velocity = read_f64(in o, inout at);
+            let stiffness = read_f64(in o, inout at);
+            let damping = read_f64(in o, inout at);
+            let effort = read_f64(in o, inout at);
+            got.push(status_byte(articulation_drive_failed(
+                inout art,
+                link,
+                present,
+                position,
+                velocity,
+                stiffness,
+                damping,
+                effort,
+            )));
+        } else {
+            articulation_hash_into(in art, inout hash.as_slice_mut());
+            push_all(inout got, in hash.as_slice());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replaying a scene kind: every recorded scene of it, and at least `least` of them.
+
+// Whether the scene produced the recorded bytes.
+fn scene_matches(in text: Slice[u8], in ix: Index, c: Call, in produced: Slice[u8]) -> bool {
+    let mut token = ChunkSeq::new[u8]();
+    push_bytes(inout token, in produced);
+    matches(in text, in ix, c, true, in token.as_slice())
+}
+
+fn run_scene(inout got: ChunkSeq[u8], in function: Str, in text: Slice[u8], in ix: Index, c: Call) {
+    if function == SCENE_WORLD {
+        run_world(inout got, in text, in ix, c);
+    } else if function == SCENE_SOFT {
+        run_soft(inout got, in text, in ix, c);
+    } else if function == SCENE_RIGID {
+        run_rigid(inout got, in text, in ix, c);
+    } else if function == SCENE_COUPLED {
+        run_coupled(inout got, in text, in ix, c);
+    } else {
+        run_articulation(inout got, in text, in ix, c);
+    }
+}
+
+fn replay(in function: Str, least: u64) -> bool {
+    let recorded = golden();
+    let text = recorded.as_bytes();
+    let ix = index(in text);
+    let mut seen: u64 = 0;
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if is_call_of(in text, c, in function) {
+            seen = seen +% 1;
+            let mut got = ChunkSeq::new[u8]();
+            run_scene(inout got, in function, in text, in ix, c);
+            all_match = all_match && scene_matches(in text, in ix, c, in got.as_slice());
+        }
+    }
+    all_match && seen >= least
+}
+
+// The exit status of a replay that found a mismatch.
+const EXIT_MISMATCH: u64 = 1;
+
+pub fn main() -> u64 {
+    let worlds = replay(in SCENE_WORLD, LEAST_WORLD);
+    let softs = replay(in SCENE_SOFT, LEAST_SOFT);
+    let rigids = replay(in SCENE_RIGID, LEAST_RIGID);
+    let couples = replay(in SCENE_COUPLED, LEAST_COUPLED);
+    let articulations = replay(in SCENE_ARTICULATION, LEAST_ARTICULATION);
+    if worlds && softs && rigids && couples && articulations {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
+}

@@ -3,7 +3,7 @@
 
 Model identifier: `vesper.kinetic.coloring-morton-model/3`.
 
-This file models two pure algorithms of `crates/vesper-kinetic` over `Nat`:
+This file models two pure algorithms of `packages/vesper-kinetic` over `Nat`:
 
 * `colorAll cs` colours a list of constraints, each a pair of body ids (a
   single-body constraint against static geometry is the pair `(a, a)`), in
@@ -12,17 +12,14 @@ This file models two pure algorithms of `crates/vesper-kinetic` over `Nat`:
   earlier constraints that share a body with it. (A free colour always exists
   below that bound by pigeonhole; the model falls back to `maxList used + 1`
   instead of proving it, and the theorems below hold for either choice.) The
-  Rust `Colorer::color` visits constraints in its sorted order and takes the
-  lowest free bit of the two bodies' colour masks, which is the same choice;
-  the Rust test feeds the Rust visiting order to the executable model and
-  compares colours.
+  Vesper `colorer_color` visits constraints in its sorted order and takes the
+  lowest free bit of the two bodies' colour masks, which is the same choice.
 * `colorAllSets cs` is the same greedy colouring of constraints given as
   lists of bodies of any length: the k-body batches of the solvers (ground
   contacts touch one body, contacts and joints two, soft-body tetrahedral
-  volume constraints four). The Rust `MultiColorer::color` visits its
+  volume constraints four). The Vesper `multi_colorer_color` visits its
   constraints in its sorted order and takes the lowest free bit of the
-  bodies' masks; the Rust test feeds that visiting order to the model and
-  compares colours.
+  bodies' masks.
 * `interleave n x y z` is the bit-by-bit Morton code over `n` bit positions
   (bit `3i` from `x`, `3i+1` from `y`, `3i+2` from `z`), and `deinterleaveX`,
   `deinterleaveY`, `deinterleaveZ` extract the axes again.
@@ -60,11 +57,9 @@ It proves, about these Lean definitions:
   the sort order (and the tree) is unique even with duplicate codes;
   `augKey_div`: its bits at 32 and above are the code.
 
-It is **not** a proof about the Rust code (the magic-mask `spread` /
-`compact`, the BMI2 path, the bitmask colourer or the sort), nor about
-solver stability or IEEE-754 arithmetic. The Rust tests compare the Rust
-functions with these definitions on concrete inputs (a differential test,
-not a refinement proof).
+It is **not** a proof about the Vesper code (the magic-mask `spread` /
+`compact`, the bitmask colourer or the sort), nor about solver stability or
+IEEE-754 arithmetic.
 -/
 
 namespace Vesper.KineticColoring

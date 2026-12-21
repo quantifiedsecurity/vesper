@@ -9209,7 +9209,7 @@ theorem retraction_cancels (w : Int) : w + (-w) = 0
     table.header([*Chapter*], [*Subsystem*], [*Package, Bindings, and Interactive / Compute Guarantees*]),
     [#link(<ch-37>)[Chapter 40]], [Vesper Aura (Native UI Framework)], [`@vesper/aura` (`packages/vesper-aura`, `.vsys` for GTK 4 / WinUI 3 / SwiftUI): view-delta calculus, `UiThread`, `SimAura`],
     [#link(<ch-38>)[Chapter 41]], [Vesper Ignis (Tri-Backend 3D Engine)], [`@vesper/ignis` (`packages/vesper-ignis`, `.vsys` for Vulkan 1.4 / D3D12 / Metal 4): WASI Slang, committed SPIR-V, static hazard barriers],
-    [#link(<ch-39>)[Chapter 42]], [Vesper Kinetic (Deterministic Physics)], [`@vesper/kinetic` (`crates/vesper-kinetic/vesper`): `eff [DetFloat]`, graph-colored SIMD XPBD, Morton LBVH, rollback],
+    [#link(<ch-39>)[Chapter 42]], [Vesper Kinetic (Deterministic Physics)], [`@vesper/kinetic` (`packages/vesper-kinetic`): `eff [DetFloat]`, graph-colored SIMD XPBD, Morton LBVH, rollback],
     [#link(<ch-40>)[Chapter 43]], [Vesper Resonance (Realtime DSP & Control)], [`@vesper/resonance` (`packages/vesper-resonance`): `@realtime`, wait-free SPSC rings, automatic PDC delay graphs],
     [#link(<ch-41>)[Chapter 44]], [Vesper Tensor (Shape-Checked ML & LLM)], [`@vesper/tensor` (`crates/vesper-tensor/vesper`, `@vesper/egraph` fusion): monomial shapes, `wire struct` quantization, `KvPageLease` GQA],
   ),
@@ -9823,7 +9823,7 @@ The multi-backend target emitter in `@vesper/ignis` (`packages/vesper-ignis`) lo
 <ch-39>
 #chapter-deck[Numerical Determinism, SIMD Constraint Solving, and Rollback Ownership]
 
-*Vesper Kinetic* (`@vesper/kinetic`, self-hosted in `crates/vesper-kinetic/vesper`) handles rigid-body, articulated, and soft-body simulation using Extended Position-Based Dynamics (XPBD) and Temporal Gauss-Seidel (TGS) substeps. It supports rollback in *Ignis* (#link(<ch-38>)[Chapter 41]) and differentiable simulation for *Resonance* robotics (#link(<ch-40>)[Chapter 43]). Constraint coloring, GJK, sweep-and-prune (SAP), deterministic fast math, Morton encoding, LBVH construction, and the rigid-body and soft-body solvers are written in Vesper, pairing `eff [DetFloat]` numerical contracts with graph-colored SIMD constraint solving, arena broadphase storage, and linear `RollbackCheckpoint` leases. Cross-architecture bit determinism requires validation of the numerical and backend assumptions.
+*Vesper Kinetic* (`@vesper/kinetic`, self-hosted in `packages/vesper-kinetic`) handles rigid-body, articulated, and soft-body simulation using Extended Position-Based Dynamics (XPBD) and Temporal Gauss-Seidel (TGS) substeps. It supports rollback in *Ignis* (#link(<ch-38>)[Chapter 41]) and differentiable simulation for *Resonance* robotics (#link(<ch-40>)[Chapter 43]). Constraint coloring, GJK, sweep-and-prune (SAP), deterministic fast math, Morton encoding, LBVH construction, and the rigid-body and soft-body solvers are written in Vesper, pairing `eff [DetFloat]` numerical contracts with graph-colored SIMD constraint solving, arena broadphase storage, and linear `RollbackCheckpoint` leases. Cross-architecture bit determinism requires validation of the numerical and backend assumptions.
 
 === 42.1 Cross-ISA Bit-Determinism, Graph-Colored XPBD, and Rollback Guarantees
 <ch-39-1>
@@ -9954,7 +9954,7 @@ theorem morton_10bit_injective (x y z x' y' z' : Nat)
 
 === 42.5 Self-Hosted DetFloat IR Verifier, 3D Morton Encoder, and Constraint Graph Colorer (`@vesper/kinetic`)
 <ch-39-5>
-`@vesper/kinetic` (`crates/vesper-kinetic/vesper`) implements the greedy 64-bit bitmask constraint-graph colorer (`same_color_constraints_disjoint_bodies`, spilling degree-$gt.eq 64$ vertices into singleton serial fallback layers), 30-bit 3D Morton Z-order interleaving (`morton_10bit_injective`) and LBVH construction, GJK/EPA and sweep-and-prune collision pipelines, XPBD rigid/soft-body solvers, and the `DetFloat` IR auditor that rejects implicit FMA contractions, non-associative fast-math reassociation, and host `libm` transcendental calls.
+`@vesper/kinetic` (`packages/vesper-kinetic`) implements the greedy 64-bit bitmask constraint-graph colorer (`same_color_constraints_disjoint_bodies`, spilling degree-$gt.eq 64$ vertices into singleton serial fallback layers), 30-bit 3D Morton Z-order interleaving (`morton_10bit_injective`) and LBVH construction, GJK/EPA and sweep-and-prune collision pipelines, XPBD rigid/soft-body solvers, and the `DetFloat` IR auditor that rejects implicit FMA contractions, non-associative fast-math reassociation, and host `libm` transcendental calls.
 
 
 == 43. Vesper Resonance: Hard-Realtime DSP and Robotics Control

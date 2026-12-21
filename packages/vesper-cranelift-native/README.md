@@ -31,7 +31,6 @@ Set these variables to absolute paths before running `aspect ci flip-gate -- sh7
 | `VESPER_STAGE2_CLI` | `target/sh7/vesper-cli.wasm` |
 | `VESPER_PORT_COMPILER` | Independent reference compiler |
 | `VESPER_PUBLISHED_STAGE2` | Published native Stage 2 CLI for three-way package JIT comparisons |
-| `VESPER_SCRIPT_SANDBOX_HOST` | Script sandbox host |
 | `VESPER_LEAN` | Lean 4.35.0 |
 | `WASMTIME_BIN` | Pinned Wasmtime executable |
 

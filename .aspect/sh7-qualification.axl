@@ -2,15 +2,14 @@
 
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "check", "command", "exit_code", "root_path")
+load("./sh7-candidate.axl", "qualify_candidate")
+load("./sh7-checkpoint.axl", "qualify_checkpoint")
 load("./sh7-verifiers.axl", "qualify_verifiers")
 
 _BACKEND = "VESPER_STAGE2_BACKEND"
 _SERIAL = "VESPER_STAGE2_SERIAL"
 _SH7 = "sh7"
 _HARNESS = "vesper-port-harness"
-_CLI = "stage2_builds_the_rust_free_vesper"
-_NATIVE_PROGRAMS = "sh7_native_programs_match_rust"
-_NATIVE_OBJECTS = "sh7_cli_emits_required_native_corpus"
 _OUTPUT = "/target/flip-gate"
 _REFERENCE = _OUTPUT + "/vesper-reference"
 _CANDIDATE = _OUTPUT + "/vesper-sh7"
@@ -52,7 +51,8 @@ _FOREIGN_CLI = "VESPER_STAGE2_FOREIGN_CLI"
 _WASI_HOST = "VESPER_WASI_HOST"
 _FOREIGN_CLI_TARGET = "//:cli_wasm_foreign"
 _WASI_HOST_TARGET = "//crates/vesper-loom-sandbox:bin/vesper-wasi-host"
-_USAGE = "aspect ci sh7-qualification -- preflight | ports | verifiers | jit | TARGET TEST"
+_GOLDEN_BINARY = "VESPER_GOLDEN_BINARY"
+_USAGE = "aspect ci sh7-qualification -- preflight | ports | verifiers | checkpoint | candidate | goldens | jit | TARGET TEST"
 
 def _require_inputs(ctx, root):
     if ctx.std.env.var(_BACKEND) != _SH7:
@@ -78,10 +78,9 @@ def _require_inputs(ctx, root):
     # tool paths here so they refer to the same files as in preflight.
     if ctx.std.env.var(_SERIAL) != None:
         env[_SERIAL] = root_path(root, ctx.std.env.var(_SERIAL))
-    for key in ["VESPER_SCRIPT_SANDBOX_HOST", "VESPER_LEAN"]:
-        path = ctx.std.env.var(key)
-        if path:
-            env[key] = root_path(root, path) if "/" in path else path
+    path = ctx.std.env.var("VESPER_LEAN")
+    if path:
+        env["VESPER_LEAN"] = root_path(root, path) if "/" in path else path
     for key in ["VESPER_PORT_WASMTIME", "WASMTIME_BIN"]:
         path = ctx.std.env.var(key)
         if path:
@@ -158,8 +157,6 @@ def _qualify(ctx: TaskContext) -> int:
     if args == ["preflight"]:
         check(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root, env)
         check(ctx, env["VESPER_PORT_COMPILER"], ["--version"], root)
-        if not env.get("VESPER_SCRIPT_SANDBOX_HOST"):
-            ctx.std.process.exit(1, "SH7 requires VESPER_SCRIPT_SANDBOX_HOST for the CLI sandbox tests")
         check(ctx, env.get("VESPER_LEAN", "lean"), ["--version"], root)
         # Use the exact source tree supplied with the candidate builders.
         # Reconstructing it here could invalidate a running comparison.
@@ -182,16 +179,22 @@ def _qualify(ctx: TaskContext) -> int:
             if not ctx.std.fs.exists(root + required):
                 ctx.std.process.exit(1, "SH7 verifier staging missing " + required + ". Rebuild the SH7 candidate with capability verification before qualification.")
         return qualify_verifiers(ctx, root, env["VESPER_EXE_BUILDER"], env["VESPER_PORT_COMPILER"], root + _CANDIDATE)
+    if args == ["candidate"]:
+        return qualify_candidate(ctx, root, env["VESPER_EXE_BUILDER"], root + _CANDIDATE)
+    if args == ["checkpoint"]:
+        return qualify_checkpoint(ctx, root, env["VESPER_EXE_BUILDER"])
+    if args == ["goldens"]:
+        # The CLI replays are the differential for the tests that moved off
+        # Rust: they must answer the same through the candidate.
+        env[_GOLDEN_BINARY] = root + _CANDIDATE
+        check(ctx, ctx.std.env.current_exe(), ["acceptance", "test-goldens"], root, env)
+        return 0
     if len(args) != 2:
         ctx.std.process.exit(2, _USAGE)
     target, name = args
     coverage = target == _COVERAGE_TARGET and name == _COVERAGE_TEST
     if coverage:
         _build_coverage(ctx, root, env)
-    if name == _CLI:
-        env["VESPER_SH7_EXPORT_CLI"] = "1"
-    if name in [_NATIVE_PROGRAMS, _NATIVE_OBJECTS]:
-        env["VESPER_SH7_COMPILER"] = root + _CANDIDATE
     argv = [
         "test", "--locked", "--release", "-p", _HARNESS, "--test", target,
         "--", "--exact", name, "--show-output", "--format", "pretty",

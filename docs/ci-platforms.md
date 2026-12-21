@@ -122,7 +122,7 @@ The native jobs run only host-specific coverage, with Cargo:
   Mach-O executables built and run on Apple silicon
   (`aspect ci test-native-executables`).
 - Windows: the direct-fiber and IOCP suites, the Pulse runtime and its IOCP
-  host-driver and pool tests, Windows-specific `vesper-alloc` tests, and COFF
+  host-driver and pool tests, and COFF
   executables linked with MSVC (`scripts/windows/test-native-executables.ps1`).
 - Both: the export ABI tier from `scripts/port-abi-plan.json`, which links
   Vesper-compiled Mach-O or COFF objects into Rust, so it depends on the
