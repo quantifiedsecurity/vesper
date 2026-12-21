@@ -12,13 +12,12 @@ use std::iter::FusedIterator;
 use std::mem::{align_of, size_of};
 
 pub const FLAT_GROUP_WIDTH: usize = 16;
-pub const HARD_MAX_FLAT_GROUPS: usize = 4096;
-pub const HARD_MAX_FLAT_GROUP_BYTES: usize = 64 * 1024;
-const EMPTY: u8 = 0x80;
+pub const HARD_MAX_FLAT_GROUPS: usize = crate::port_binding::FLAT_HARD_MAX_GROUPS as usize;
+pub const HARD_MAX_FLAT_GROUP_BYTES: usize = crate::port_binding::FLAT_MAX_GROUP_BYTES as usize;
+const EMPTY: u8 = crate::port_binding::FLAT_CONTROL_EMPTY as u8;
 const DELETED: u8 = 0xfe;
-const LIVE_PER_GROUP: usize = 14;
-const FLAT_RESERVE_OK: u32 = 0;
-const FLAT_RESERVE_OVERFLOW: u32 = 1;
+const LIVE_PER_GROUP: usize = crate::port_binding::FLAT_LIVE_PER_GROUP as usize;
+use crate::port_binding::{FLAT_RESERVE_OK, FLAT_RESERVE_OVERFLOW};
 
 /// A positive power-of-two group limit, at most [`HARD_MAX_FLAT_GROUPS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -839,7 +838,7 @@ mod tests {
 
         // flat_plan_reserve
         let group_bytes = size_of::<Group<u64, u64>>();
-        const FLAT_RESERVE_CAPACITY_LIMIT: u32 = 2;
+        use crate::port_binding::FLAT_RESERVE_CAPACITY_LIMIT;
         for len in [0usize, 1, 13, 14] {
             for additional in [0usize, 1, 15, usize::MAX] {
                 for current_groups in [1usize, 2, 4] {

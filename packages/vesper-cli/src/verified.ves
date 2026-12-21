@@ -13,7 +13,6 @@ use @vesper-std/fs::{
     unsupported,
     write_path,
 };
-use @vesper/ast::{Ast, find_local_trait_node, none};
 use @vesper/ast::lower::lower_source;
 use @vesper/build-viz::Event;
 use @vesper/cli-platform::native_effect;
@@ -27,9 +26,13 @@ use @vesper/driver-front::{
     stdout_stream,
     value,
 };
-use @vesper/driver-front::host::{HostSession, dh_verified_package};
-use @vesper/stage2::verified_stream_program;
-use @vesper/test-engine::evaluate::mentions_dyn;
+use @vesper/driver-front::host::{
+    HostSession,
+    STREAM_TRAIT_NAME,
+    dh_verified_package,
+    needs_stream_front,
+};
+use @vesper/stage2::{load_graph_compact, verified_stream_graph, verified_stream_program};
 use @vesper/verified-input::{
     INPUT_BUILT,
     INPUT_CODEGEN_ERROR,
@@ -77,6 +80,8 @@ const PROTOCOL_VARIABLE: Str = "VESPER_VERIFIED_PROTOCOL";
 const PROTOCOL_WORDS_VALUE: Str = "words";
 // Where the executable goes without `-o`.
 const DEFAULT_OUTPUT: Str = "a.out";
+// The verified backend accepts Linux targets only.
+const VERIFIED_TARGET_OS: Str = "linux";
 // The executable's mode on Unix hosts (`0o755`).
 const EXECUTABLE_MODE: u32 = 493;
 // The message of a host-side write or permission failure.
@@ -171,20 +176,6 @@ fn result_protocol() -> u64 eff [Ffi[StdEnv]] {
     }
 }
 
-const STREAM_TRAIT_NAME: Str = "Stream";
-
-// Generic adapter implementations need the checked Pact instances even
-// when the program contains no dynamic stream objects.
-fn needs_stream_front(in module: Ast) -> bool {
-    if mentions_dyn(in module) {
-        return true;
-    }
-    match module.names.lookup(in STREAM_TRAIT_NAME) {
-        Option::Some(name) => find_local_trait_node(in module, name.id()) != none(),
-        Option::None => false,
-    }
-}
-
 // The exit code of `build --codegen verified`, or `None` for a decline.
 pub fn build_verified(
     in s: HostSession,
@@ -222,19 +213,20 @@ pub fn build_verified(
     } else {
         let original = String::from_utf8(in source)?;
         // Dynamic source uses the Stage 2 checker and its own optimizer below.
-        let (parsed, lowered) = if contains(in source, in "dyn".as_bytes())
+        let stream_front = if contains(in source, in "dyn".as_bytes())
             || contains(in source, in STREAM_TRAIT_NAME.as_bytes())
         {
             let raw = lower_source(in original.as_str()).ast;
-            if needs_stream_front(in raw) {
-                (raw, false)
-            } else {
-                verified_source_module(in original.as_str(), o.ast_optimize)?
-            }
+            needs_stream_front(in raw)
         } else {
-            verified_source_module(in original.as_str(), o.ast_optimize)?
+            false
         };
-        (original, parsed, lowered)
+        if stream_front {
+            (original, Option::None, false)
+        } else {
+            let (parsed, lowered) = verified_source_module(in original.as_str(), o.ast_optimize)?;
+            (original, Option::Some(parsed), lowered)
+        }
     };
     let entry_bytes = value(in o, slot_entry());
     let entry = match String::from_utf8(in entry_bytes.as_slice()) {
@@ -245,12 +237,43 @@ pub fn build_verified(
     let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut code_size: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut declined: u64 = 0;
-    let status = if !package && needs_stream_front(in module) {
-        let (program, why) = verified_stream_program(
-            in input.as_slice(),
-            in source,
-            o.ast_optimize,
-        );
+    let status = if let Option::Some(parsed) = module {
+        verified_executable(
+            in text.as_str(),
+            in parsed,
+            lowered_generators,
+            in entry.as_str(),
+            (target_arch -% 1),
+            (target_os -% 1),
+            result_protocol(),
+            o.optimize,
+            inout summary,
+            inout object,
+            inout code_size,
+            inout declined,
+        )
+    } else {
+        let (program, why) = if package {
+            // The driver's graph contains the authored modules. The Stage 2
+            // loader also supplies the generated stream traits and Option
+            // methods used by the linear checker to prove calls total.
+            let mut detail = ChunkSeq::new[u8]();
+            let graph = match load_graph_compact(
+                in input.as_slice(),
+                in VERIFIED_TARGET_OS.as_bytes(),
+                true,
+                false,
+                inout detail,
+            ) {
+                Option::Some(graph) => graph,
+                Option::None if !detail.is_empty() =>
+                    return Option::Some(error(in detail.as_slice())),
+                Option::None => return Option::None,
+            };
+            verified_stream_graph(in graph.as_slice(), o.ast_optimize)
+        } else {
+            verified_stream_program(in input.as_slice(), in source, o.ast_optimize)
+        };
         if !why.is_empty() {
             return Option::Some(error(in why.as_slice()));
         }
@@ -273,21 +296,6 @@ pub fn build_verified(
             inout summary,
             inout object,
             inout code_size,
-        )
-    } else {
-        verified_executable(
-            in text.as_str(),
-            in module,
-            lowered_generators,
-            in entry.as_str(),
-            (target_arch -% 1),
-            (target_os -% 1),
-            result_protocol(),
-            o.optimize,
-            inout summary,
-            inout object,
-            inout code_size,
-            inout declined,
         )
     };
     if status == INPUT_CODEGEN_ERROR {

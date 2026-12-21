@@ -3,11 +3,24 @@
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 
 _FIXTURES = "tests/fixtures/verified_streams"
+_CLI_FIXTURES = "tests/cli/stream-parity"
+_GENERATORS = {"delegation": _FIXTURES, "delegated_owner": _CLI_FIXTURES, "captures": _CLI_FIXTURES}
+_DISPATCH = {
+    "tagged": _FIXTURES,
+    "dispatch": _CLI_FIXTURES,
+    "erased_generator": _CLI_FIXTURES,
+    "mixed_dispatch": _CLI_FIXTURES,
+}
+_REGION_FLAGS = "tests/fixtures/verified_codegen/region_flags.ves"
+_TOKEN_RUNNER = "tests/fixtures/verified_codegen/runner"
 _STREAM = "packages/vesper-std/stream/src/lib.ves"
 _MANIFEST = '[package]\nname = "@vesper-test/traces"\nedition = "2026"\nversion = "0.1.0"\n'
 _EXPECTED = 42
-_INLINE_CAPACITY = 8
-_OVERFLOW_EXIT = 101
+_HOST = "x86_64-unknown-linux-gnu"
+_EMULATORS = {
+    "aarch64-unknown-linux-gnu": "QEMU_AARCH64",
+    "riscv64gc-unknown-linux-gnu": "QEMU_RISCV64",
+}
 # The single-module evaluator needs the implementations without unrelated
 # effects. Take the declarations directly from the library, including impls.
 _SECTIONS = [
@@ -33,25 +46,65 @@ def _build(ctx, cli, work, component, args):
     else:
         check(ctx, cli, ["build"] + args, work)
 
-def _native(ctx, cli, work, source, verified, component = None, expected = _EXPECTED, optimize = True):
-    output = work + ("/verified" if verified else "/native")
-    args = ["--codegen", "verified"] if verified else []
+def _native(ctx, cli, work, source, target = None, component = None, emulator = None, optimize = True):
+    name = "verified-" + target if target else "native"
+    if not source.endswith(".ves"):
+        name += "-package"
+    args = ["--target", target, "--codegen", "verified"] if target else []
     if not optimize:
         args.append("--no-opt")
-    if component:
-        args.extend(["--target", "x86_64-unknown-linux-gnu"])
-        source = "case/src/lib.ves"
-    _build(ctx, cli, work, component, args + [source, "-o", "verified" if component else output])
+        name += "-no-opt"
+    output = work + "/" + name
+    _build(ctx, cli, work, component, args + [source.removeprefix(work + "/") if component else source, "-o", name if component else output])
     check(ctx, "chmod", ["+x", output], work)
-    status = command(ctx, output, [], work).status()
-    if status.code != expected:
-        fail("%s returned %s, expected %s" % (output, status.code, expected))
+    status = command(ctx, emulator, [output], work).status() if emulator else command(ctx, output, [], work).status()
+    if status.code != _EXPECTED:
+        fail("%s returned %s, expected %s" % (output, status.code, _EXPECTED))
 
-def _trace(count, width, right):
+def _entry_checks(ctx, cli):
+    work = scratch_dir(ctx, "stream-entry-")
+    source = work + "/entry.ves"
+    generator = "gen fn values() -> u64 { yield 1; }\n"
+    invalid = "executable main must take no arguments and return an integer or Unit"
+    for entry, diagnostic in [
+        ("", "missing main function"),
+        ("fn main(x: u64) -> u64 { x }", invalid),
+        ("fn main() -> bool { true }", invalid),
+    ]:
+        ctx.std.fs.write(source, generator + entry)
+        result = command(ctx, cli, ["build", source, "-o", "entry"], work).stderr("piped").spawn().wait_with_output()
+        if result.status.success or diagnostic not in result.stderr:
+            fail("Expected %s, got %s" % (diagnostic, result.stderr))
+
+def _case(ctx, name, body):
+    work = scratch_dir(ctx, "stream-" + name + "-")
+    package = work + "/case"
+    file = package + "/src/lib.ves"
+    ctx.std.fs.create_dir_all(package + "/src")
+    ctx.std.fs.write(package + "/Loom.toml", _MANIFEST)
+    ctx.std.fs.write(file, body)
+    return work, package, file
+
+def _wasm(ctx, cli, runtime, work, package):
+    wasm = work + "/case.wasm"
+    check(ctx, cli, ["build", "--target", "wasm32-wasip2", package, "-o", wasm], work)
+    return capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip()
+
+def _verified(ctx, cli, component, work, source, optimize = True):
+    label = source if optimize else source + " --no-opt"
+    _native(ctx, cli, work, source, _HOST, component, optimize = optimize)
+    ctx.std.io.stdout.write(label + ": verified x86-64 agrees\n")
+    for target, key in _EMULATORS.items():
+        emulator = ctx.std.env.var(key)
+        if emulator:
+            _native(ctx, cli, work, source, target, component, emulator, optimize = optimize)
+            ctx.std.io.stdout.write(label + ": verified " + target + " agrees\n")
+
+def _trace(count, width, right, start = 40):
     """Derive expected pairs independently from the two finite input lengths."""
     lines = [
         "pub fn main() -> u64 {",
-        "    let source = take[i64, Counter](counter(40), %d);" % count,
+        "    let source = take[i64, Counter](counter(%d), %d);" % (start, count),
         "    let grouped = chunks[i64, Take[i64, Counter]](sink source, %d);" % width,
         "    let rhs = take[i64, Counter](counter(7), %d);" % right,
         "    let mut pairs = zip[ChunkSeq[i64], i64, Chunks[i64, Take[i64, Counter]], Take[i64, Counter]](sink grouped, sink rhs);",
@@ -61,11 +114,16 @@ def _trace(count, width, right):
         size = min(width, count - i * width)
         checks = ["batch.len() != %d" % size, "other != %d" % (7 + i)]
         checks.append("!batch.try_get(%d).is_none()" % size)
-        for j in range(size):
-            checks.append("batch.try_get(%d).unwrap_or(0) != %d" % (j, 40 + i * width + j))
         lines.extend([
             "    match pairs.next() {",
-            "        Option::Some((batch, other)) => { if %s { return 0; } }," % " || ".join(checks),
+            "        Option::Some((batch, other)) => {",
+            "            if %s { return 0; }" % " || ".join(checks),
+            "            let mut expected: i64 = %d;" % (start + i * width),
+            "            for j in 0..batch.len() {",
+            "                if batch.try_get(j).unwrap_or(-10000) != expected { return 0; }",
+            "                expected = expected +% 1;",
+            "            }",
+            "        },",
             "        Option::None => return 0,",
             "    }",
         ])
@@ -120,7 +178,7 @@ def _tagged(ctx, root, cli, component, runtime):
         if value != str(_EXPECTED):
             fail(name + ": Wasm returned " + value)
         for optimize in [True, False]:
-            _native(ctx, cli, work, file, True, component, optimize = optimize)
+            _verified(ctx, cli, component, work, file, optimize = optimize)
         ctx.std.io.stdout.write(name + ": evaluator, Wasm and both verified optimization modes agree\n")
 
 def _generator_sources(ctx, root, cli, component, runtime):
@@ -152,7 +210,10 @@ fn unsigned(value: i64) -> u64 {
 }
 fn check_word(word: u64) -> bool {
     let value = signed(word);
-    unsigned(value) == word && (value < 0) == (word >= 9223372036854775808)
+    let local = wrapping_i64(word);
+    let restored = wrapping_u64(local);
+    unsigned(value) == word && local == value && restored == word
+        && (local < 0) == (restored >= 9223372036854775808)
 }
 
 pub fn main() -> u64 {
@@ -168,7 +229,13 @@ pub fn main() -> u64 {
 def _word_conversions(ctx, root, cli, component):
     fs = ctx.std.fs
     loops = root + "/tests/vesper/for_sequences/generator_resumes_through_branches_and_loops.ves"
-    for name, body, expected in [("loops", fs.read_to_string(loops), 55), ("words", _WORDS, _EXPECTED)]:
+    shadow = root + "/tests/vesper/for_sequences/generator_restores_live_locals_with_shadowing_2.ves"
+    cases = [
+        ("loops", fs.read_to_string(loops), 55),
+        ("shadow", fs.read_to_string(shadow), _EXPECTED),
+        ("words", _WORDS, _EXPECTED),
+    ]
+    for name, body, expected in cases:
         work = scratch_dir(ctx, "stream-" + name + "-")
         fs.create_dir_all(work + "/case/src")
         file = work + "/case/src/lib.ves"
@@ -187,6 +254,7 @@ def _parity(ctx):
     cli = root_path(root, ctx.args.tool_args[0])
     component = root_path(root, ctx.args.tool_args[1]) if len(ctx.args.tool_args) == 2 else None
     runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    _entry_checks(ctx, cli)
     if component:
         cache = scratch_dir(ctx, "stream-cli-")
         check(ctx, runtime, ["compile", "-o", "cli.cwasm", component], cache)
@@ -196,6 +264,8 @@ def _parity(ctx):
     _word_conversions(ctx, root, cli, component)
     cases = {
         "delegation": None,
+        "delegated_owner": None,
+        "captures": None,
         "nested": None,
         "unsigned": None,
         "empty": (0, 2, 3),
@@ -203,31 +273,44 @@ def _parity(ctx):
         "exact": (6, 3, 3),
         "right-first": (5, 1, 2),
         "short": (2, 4, 1),
-        "full": (_INLINE_CAPACITY + 1, _INLINE_CAPACITY, 2),
+        "full": (9, 8, 2),
+        "nine": (9, 9, 1),
+        "signed": (65, 32, 3, -31),
+        "wide-partial": (39, 17, 4),
+        "wide-right-first": (1500, 257, 2),
+        "large": (8193, 4096, 3),
+        "wide-index": (65538, 65537, 2),
+        "sparse": (13, 1000000000, 2),
+        "interleaved": None,
     }
     for name, params in cases.items():
-        work = scratch_dir(ctx, "stream-" + name + "-")
-        package = work + "/case"
-        fs.create_dir_all(package + "/src")
-        fs.write(package + "/Loom.toml", _MANIFEST)
-        file = package + "/src/lib.ves"
-        body = _trace(*params) if params else fs.read_to_string(root + "/" + _FIXTURES + "/" + name + ".ves")
-        nested = name != "delegation"
+        directory = _GENERATORS.get(name, _FIXTURES)
+        body = _trace(*params) if params else fs.read_to_string(root + "/" + directory + "/" + name + ".ves")
+        nested = name not in _GENERATORS
         if nested:
             body = _library(fs.read_to_string(root + "/" + _STREAM)) + "\n" + body
-        fs.write(file, body)
+        work, package, file = _case(ctx, name, body)
         value = capture(ctx, cli, ["run", package if nested else file], work).strip()
         if value != str(_EXPECTED):
             fail(name + ": evaluator returned " + value)
-        _native(ctx, cli, work, package, False)
-        wasm = work + "/case.wasm"
-        check(ctx, cli, ["build", "--target", "wasm32-wasip2", package, "-o", wasm], work)
-        actual = capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip()
+        _native(ctx, cli, work, package)
+        actual = _wasm(ctx, cli, runtime, work, package)
         if actual != value:
             fail(name + ": Wasm returned " + actual)
         ctx.std.io.stdout.write(name + ": evaluator, native and Wasm agree\n")
-        _native(ctx, cli, work, file, True, component)
-        ctx.std.io.stdout.write(name + ": verified executable agrees\n")
+        _verified(ctx, cli, component, work, file)
+        if name in _GENERATORS:
+            _native(ctx, cli, work, file)
+            _verified(ctx, cli, component, work, package)
+    # Both Stage 2 backends lower tagged dynamic objects before dispatch.
+    for name, directory in _DISPATCH.items():
+        body = fs.read_to_string(root + "/" + directory + "/" + name + ".ves")
+        work, package, file = _case(ctx, name, body)
+        actual = _wasm(ctx, cli, runtime, work, package)
+        if actual != str(_EXPECTED):
+            fail(name + ": Wasm returned " + actual)
+        _verified(ctx, cli, component, work, file)
+        _verified(ctx, cli, component, work, package)
     # The lifted outer frame reads a scalar and an owned sequence. The
     # constructor arguments and frame reads must have distinct span keys.
     work = scratch_dir(ctx, "stream-captures-")
@@ -235,16 +318,56 @@ def _parity(ctx):
     file = work + "/case/src/lib.ves"
     fixture = root + "/tests/vesper/for_sequences/inline_generators_lift_nested_affine_and_mutable_captures.ves"
     fs.copy(fixture, file)
-    _native(ctx, cli, work, file, True, component)
+    _verified(ctx, cli, component, work, file)
     ctx.std.io.stdout.write("Verified nested scalar and sequence captures agree\n")
-    # This separate resource-limit check is outside the differential corpus.
-    work = scratch_dir(ctx, "stream-overflow-")
+    # Branching on a flag returned through the region heap requires a
+    # boolean range certificate on the caller's side of the load.
+    work = scratch_dir(ctx, "region-flags-")
     fs.create_dir_all(work + "/case/src")
     file = work + "/case/src/lib.ves"
-    excess = _INLINE_CAPACITY + 1
-    fs.write(file, _library(fs.read_to_string(root + "/" + _STREAM)) + "\n" + _trace(excess, excess, 1))
-    _native(ctx, cli, work, file, True, component, _OVERFLOW_EXIT)
-    ctx.std.io.stdout.write("Verified sequence overflow traps at the inline capacity boundary\n")
+    fs.copy(root + "/" + _REGION_FLAGS, file)
+    _verified(ctx, cli, component, work, file)
+    ctx.std.io.stdout.write("Verified region flag branches preserve both values\n")
+    # Keep a guarded token live while another call reuses the outgoing area.
+    work = scratch_dir(ctx, "token-runner-")
+    package = work + "/runner"
+    fs.create_dir_all(package + "/src")
+    for path in ["Loom.toml", "src/main.ves", "src/tokens.ves"]:
+        fs.copy(root + "/" + _TOKEN_RUNNER + "/" + path, package + "/" + path)
+    for optimize in [True, False]:
+        _verified(ctx, cli, component, work, package, optimize = optimize)
+    # A resource test for the verified heap. Running this many iterations
+    # through the evaluator would dominate the differential suite.
+    work = scratch_dir(ctx, "stream-reuse-")
+    fs.create_dir_all(work + "/case/src")
+    file = work + "/case/src/lib.ves"
+    fixture = fs.read_to_string(root + "/" + _FIXTURES + "/reuse.ves")
+    fs.write(file, _library(fs.read_to_string(root + "/" + _STREAM)) + "\n" + fixture)
+    _verified(ctx, cli, component, work, file)
+    ctx.std.io.stdout.write("Verified stream reuses heap space and preserves the retained batch\n")
+    # A pattern binding must retain the signed payload for comparisons
+    # and arithmetic after loading through the unsigned sequence header.
+    work, _, file = _case(ctx, "signed-read", """pub fn main() -> u64 {
+    let mut values = ChunkSeq::new[i64]();
+    values.push(-2);
+    match values.try_get(0) {
+        Option::Some(x) => if x < 0 && x +% 1 == -1 { 42 } else { 0 },
+        Option::None => 0,
+    }
+}
+""")
+    for optimize in [True, False]:
+        _verified(ctx, cli, component, work, file, optimize = optimize)
+    body = fs.read_to_string(root + "/" + _CLI_FIXTURES + "/region_reuse.ves")
+    work, _, file = _case(ctx, "region-reuse", body)
+    for optimize in [True, False]:
+        _verified(ctx, cli, component, work, file, optimize = optimize)
+    # Hand the next buffer to the same physical frame on every restart.
+    body = fs.read_to_string(root + "/" + _CLI_FIXTURES + "/tail_reuse.ves")
+    work, _, file = _case(ctx, "tail-reuse", body)
+    for optimize in [True, False]:
+        _verified(ctx, cli, component, work, file, optimize = optimize)
+    ctx.std.io.stdout.write("Verified tail calls release replaced sequence buffers\n")
     return 0
 
 test_stream_parity = task(

@@ -10504,8 +10504,6 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_trust_store_anchor(store: *mut u64, der: *mut u64) -> i64;
     fn vesper_h3_endpoint_trust_store_crl(store: *mut u64, der: *mut u64) -> i64;
     fn vesper_h3_endpoint_trust_store_new(result: *mut u64, require_crls: i64) -> i64;
-    fn vesper_h3_endpoint_NS_PER_MS() -> i64;
-    fn vesper_h3_endpoint_ORIGINAL_PATH() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `h3_endpoint`.
@@ -12877,23 +12875,9 @@ pub fn trust_store_new(require_crls: bool) -> TrustStore {
     unsafe { TrustStore::from_words(&result[0..]) }
 }
 
-/// Calls `NS_PER_MS` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_NS_PER_MS`).
-pub fn NS_PER_MS() -> u64 {
-    // SAFETY: `vesper_h3_endpoint_NS_PER_MS` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_h3_endpoint_NS_PER_MS() };
-    raw as u64
-}
+pub const NS_PER_MS: u64 = 1000000;
 
-/// Calls `ORIGINAL_PATH` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_ORIGINAL_PATH`).
-pub fn ORIGINAL_PATH() -> u64 {
-    // SAFETY: `vesper_h3_endpoint_ORIGINAL_PATH` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_h3_endpoint_ORIGINAL_PATH() };
-    raw as u64
-}
+pub const ORIGINAL_PATH: u64 = 0;
 
 impl Channel {
     /// `channel_accept` (`vesper_h3_endpoint_channel_accept`).

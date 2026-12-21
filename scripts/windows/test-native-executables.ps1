@@ -25,11 +25,19 @@ try {
         $failures = @()
         # Run Fibonacci through both backends with the same expected exit.
         $verified = @($cases | Where-Object { $_ -like 'fibonacci:*' } | ForEach-Object { "verified $_" })
+        # Historical platform checkouts may predate the values fixture.
+        $values = 'tests/cli/windows-verified/values.ves'
+        $verifiedSources = @{ 'verified fibonacci' = 'examples/fibonacci.ves' }
+        if (Test-Path -LiteralPath $values -PathType Leaf) {
+            $verifiedSources['verified values'] = $values
+            $verified += 'verified values:42'
+        }
         foreach ($case in ($cases + $verified)) {
             $name, $expected = $case -split ':', 2
             $output = Join-Path $artifacts.FullName "$name${env:VESPER_NATIVE_SUFFIX}"
-            if ($name -eq 'verified fibonacci') {
-                & $compiler build examples/fibonacci.ves -o $output --codegen verified --target x86_64-pc-windows-msvc
+            $isVerified = $verifiedSources.ContainsKey($name)
+            if ($isVerified) {
+                & $compiler build $verifiedSources[$name] -o $output --codegen verified --target x86_64-pc-windows-msvc
             } else {
                 & $compiler build "examples/$name.ves" -o $output
             }
@@ -37,7 +45,7 @@ try {
                 $failures += "${name}: build failed with exit code $LASTEXITCODE"
                 continue
             }
-            if ($name -eq 'verified fibonacci' -and (Test-Path -LiteralPath "$output.vesper.obj")) {
+            if ($isVerified -and (Test-Path -LiteralPath "$output.vesper.obj")) {
                 $failures += "${name}: intermediate object left behind"
                 continue
             }

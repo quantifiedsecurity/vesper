@@ -12,6 +12,9 @@ use self::util::{
     inc32,
     n32,
     return_vector,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    stage2_heap_room,
     take_vector,
     u32_at,
     u64_at,
@@ -574,64 +577,190 @@ pub fn span_row(in rows: ChunkSeq[SpanRow], i: u64) -> SpanRow {
     }
 }
 
-fn span_lt(in a: SpanRow, in b: SpanRow) -> bool {
-    a.start < b.start || (a.start == b.start && a.end < b.end)
-}
-
-fn span_swap(inout s: Slice[SpanRow], i: u64, j: u64) eff [Fail[RuntimeError]] {
-    let a = s[i];
-    let b = s[j];
-    let _ok1 = s.try_set(i, b);
-    let _ok2 = s.try_set(j, a);
-}
-
-fn span_sift(inout s: Slice[SpanRow], start: u64, end: u64) eff [Fail[RuntimeError]] {
-    let mut root = start;
+// Floyd's bottom-up sift. Move a hole down the larger-child path,
+// then insert the displaced row travelling up from the leaf. Prefer
+// the left child on ties, and move the displaced row above equal keys.
+// These two choices preserve the first match for duplicate spans.
+fn span_sift(inout s: Slice[SpanRow], start: u64, end: u64, row: SpanRow) eff [Fail[RuntimeError]] {
+    let mut hole = start;
     loop {
-        let left = (root *% 2) +% 1;
+        let left = (hole *% 2) +% 1;
         if left >= end {
             break;
         }
         let mut child = left;
+        let mut next = s[left];
         let right = left +% 1;
-        if right < end && span_lt(in s[left], in s[right]) {
-            child = right;
+        if right < end {
+            let other = s[right];
+            if next.start < other.start || (next.start == other.start && next.end < other.end) {
+                next = other;
+                child = right;
+            }
         }
-        if !span_lt(in s[root], in s[child]) {
+        s.try_set(hole, next);
+        hole = child;
+    }
+    while hole > start {
+        let parent = (hole -% 1) / 2;
+        let prior = s[parent];
+        if prior.start > row.start || (prior.start == row.start && prior.end > row.end) {
             break;
         }
-        span_swap(inout s, root, child);
-        root = child;
+        s.try_set(hole, prior);
+        hole = parent;
     }
+    s.try_set(hole, row);
 }
 
 fn sort_spans_slice(inout s: Slice[SpanRow]) eff [Fail[RuntimeError]] {
     let n = s.len();
-    if n <= 1 {
-        return;
-    }
     let mut start = n / 2;
-    loop {
-        if start == 0 {
-            break;
-        }
+    while start > 0 {
         start = start -% 1;
-        span_sift(inout s, start, n);
+        let row = s[start];
+        span_sift(inout s, start, n, row);
     }
     let mut end = n;
-    loop {
-        if end <= 1 {
-            break;
-        }
+    while end > 1 {
         end = end -% 1;
-        span_swap(inout s, 0, end);
-        span_sift(inout s, 0, end);
+        let row = s[end];
+        let max = s[0];
+        s.try_set(end, max);
+        span_sift(inout s, 0, end, row);
     }
+}
+
+// Hot sifts compare two keys without following pointers to the rows.
+// From high to low, store a file prefix (11 bits), offset (25), length
+// (6) and row index (22). Saturate an overflowing field and every field
+// below it except the index. Equal prefixes use the full comparator.
+// The index is only an address and never breaks ties.
+const SPAN_MIN_ROWS: u64 = 65536;
+const SPAN_SORT_BYTES_PER_ROW: u64 = 16;
+const SPAN_SORT_HEADROOM: u64 = 1024 * 1024;
+const SPAN_INDEX_MASK: u64 = 0x3fffff;
+const SPAN_OFFSET_LIMIT: u64 = 0x1ffffff;
+const SPAN_LENGTH_LIMIT: u64 = 0x3f;
+const SPAN_FILE_LIMIT: u64 = 0x7ff;
+const SPAN_FILE_SHIFT: u32 = 53;
+const SPAN_OFFSET_SHIFT: u32 = 28;
+const SPAN_LENGTH_SHIFT: u32 = 22;
+
+fn span_key(x: SpanRow, i: u64) -> u64 {
+    let file = x.start >> SOURCE_OFFSET_BITS;
+    if file >= SPAN_FILE_LIMIT {
+        return ~SPAN_INDEX_MASK | i;
+    }
+    let at = x.start & SOURCE_OFFSET_MASK;
+    let base = file <<% SPAN_FILE_SHIFT;
+    if at >= SPAN_OFFSET_LIMIT {
+        return base
+            | (SPAN_OFFSET_LIMIT <<% SPAN_OFFSET_SHIFT)
+            | (SPAN_LENGTH_LIMIT <<% SPAN_LENGTH_SHIFT)
+            | i;
+    }
+    // The endpoints in lowered IR usually carry the same high word.
+    // An end relative to a file base or a reversed span can sort with
+    // zero length. The full comparison breaks any such tie.
+    let size = if x.end < x.start {
+        0
+    } else if x.end -% x.start >= SPAN_LENGTH_LIMIT {
+        SPAN_LENGTH_LIMIT
+    } else {
+        x.end -% x.start
+    };
+    base | (at <<% SPAN_OFFSET_SHIFT) | (size <<% SPAN_LENGTH_SHIFT) | i
+}
+
+fn span_tie_less(in rows: Slice[SpanRow], first: u64, second: u64) -> bool
+    eff [Fail[RuntimeError]] {
+    let a = rows[first & SPAN_INDEX_MASK];
+    let b = rows[second & SPAN_INDEX_MASK];
+    a.start < b.start || (a.start == b.start && a.end < b.end)
+}
+
+fn ordered_span_keys(in rows: Slice[SpanRow]) -> ChunkSeq[u64] eff [Fail[RuntimeError]] {
+    let n = rows.len();
+    let mut keys = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        keys.push(span_key(rows[i], i));
+    }
+    let mut end = n;
+    let mut start = end / 2;
+    while end > 1 {
+        // Build the heap bottom-up, then replace its maximum with the last row.
+        let row = if start > 0 {
+            start = start -% 1;
+            keys[start]
+        } else {
+            end = end -% 1;
+            let last = keys[end];
+            let max = keys[0];
+            keys.try_set(end, max);
+            last
+        };
+        let mut hole = start;
+        loop {
+            let left = (hole *% 2) +% 1;
+            if left >= end {
+                break;
+            }
+            let mut child = left;
+            let mut next = keys[left];
+            let right = left +% 1;
+            if right < end {
+                let other = keys[right];
+                let a = next & ~SPAN_INDEX_MASK;
+                let b = other & ~SPAN_INDEX_MASK;
+                if a < b || (a == b && span_tie_less(in rows, next, other)) {
+                    next = other;
+                    child = right;
+                }
+            }
+            keys.try_set(hole, next);
+            hole = child;
+        }
+        while hole > start {
+            let parent = (hole -% 1) / 2;
+            let prior = keys[parent];
+            let a = prior & ~SPAN_INDEX_MASK;
+            let b = row & ~SPAN_INDEX_MASK;
+            if a > b || (a == b && span_tie_less(in rows, row, prior)) {
+                break;
+            }
+            keys.try_set(hole, prior);
+            hole = parent;
+        }
+        keys.try_set(hole, row);
+    }
+    keys
+}
+
+fn sort_span_keys(inout rows: ChunkSeq[SpanRow]) eff [Fail[RuntimeError]] {
+    let n = rows.len();
+    let mut dest = ChunkSeq::with_capacity[SpanRow](n);
+    let scratch = stage2_heap_mark();
+    let keys = ordered_span_keys(in rows.as_slice());
+    for k in keys.as_slice() {
+        dest.push(rows[k & SPAN_INDEX_MASK]);
+    }
+    // Every row comes from the original table. Only the keys are temporary.
+    stage2_heap_reset(scratch);
+    rows = dest;
 }
 
 pub fn sort_span_rows(inout spans: ChunkSeq[SpanRow]) {
     handle Fail[RuntimeError] in {
-        sort_spans_slice(inout spans.as_slice_mut());
+        let n = spans.len();
+        if n >= SPAN_MIN_ROWS
+            && n <= SPAN_INDEX_MASK +% 1
+            && stage2_heap_room() >= n *% SPAN_SORT_BYTES_PER_ROW +% SPAN_SORT_HEADROOM
+        {
+            sort_span_keys(inout spans);
+        } else {
+            sort_spans_slice(inout spans.as_slice_mut());
+        }
     } with {
         return _v => {},
         raise(_e, _k) => {},
@@ -643,24 +772,24 @@ pub fn sort_span_rows(inout spans: ChunkSeq[SpanRow]) {
 pub fn find_span(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
     let mut lo: u64 = 0;
     let mut hi = rows.len();
-    loop {
-        if lo >= hi {
-            break;
-        }
+    while lo < hi {
         let mid = lo +% ((hi -% lo) / 2);
-        let row = span_row(in rows, mid);
-        if row.start < start || (row.start == start && row.end < end) {
-            lo = inc(mid);
+        if let Option::Some(row) = rows.try_get(mid) {
+            if row.start < start || (row.start == start && row.end < end) {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
         } else {
-            hi = mid;
+            return rows.len();
         }
     }
-    let row = span_row(in rows, lo);
-    if lo < rows.len() && row.start == start && row.end == end {
-        lo
-    } else {
-        rows.len()
+    if let Option::Some(row) = rows.try_get(lo) {
+        if row.start == start && row.end == end {
+            return lo;
+        }
     }
+    rows.len()
 }
 
 const NO_ADT: u32 = NONE32;
@@ -714,6 +843,37 @@ impl World {
             }
         }
         false
+    }
+
+    // A short-lived snapshot for parallel checks. Each worker owns the
+    // vectors. The immutable records they index stay in the caller's
+    // arena, which must outlive the snapshot and all its readers.
+    pub fn worker_snapshot(in self) -> World {
+        World {
+            adts: copy_seq[Adt](in self.adts),
+            generics: copy_seq[Generic](in self.generics),
+            variants: copy_seq[Variant](in self.variants),
+            fields: copy_seq[Field](in self.fields),
+            by_name: copy_seq[u32](in self.by_name),
+            box_active: self.box_active,
+            k: self.k,
+            effects: copy_seq[EffectRow](in self.effects),
+            effect_by_name: copy_seq[u32](in self.effect_by_name),
+            expr_types: copy_seq[SpanRow](in self.expr_types),
+            source_bases: copy_seq[u64](in self.source_bases),
+            worker_functions: copy_seq[u32](in self.worker_functions),
+            native_utf8_constructor: self.native_utf8_constructor,
+            native_utf8_validator: self.native_utf8_validator,
+            atomic_type: self.atomic_type,
+            atomic_targets: copy_seq[AtomicTarget](in self.atomic_targets),
+            borrowed_text_targets: copy_seq[BorrowedTextTarget](in self.borrowed_text_targets),
+            partial_ops: copy_seq[SpanRow](in self.partial_ops),
+            overflow_ops: copy_seq[SpanRow](in self.overflow_ops),
+            ctor_keys: copy_seq[u32](in self.ctor_keys),
+            ctor_firsts: copy_seq[u32](in self.ctor_firsts),
+            ctor_adts: self.ctor_adts,
+            ctor_variants: self.ctor_variants,
+        }
     }
 
     pub fn deep_clone_in_heap(in self) -> World {
@@ -814,6 +974,16 @@ impl World {
             option: self.k.option,
             nonzero_u64: self.k.nonzero_u64,
         };
+        let mut atomic_targets = ChunkSeq::with_capacity[AtomicTarget](self.atomic_targets.len());
+        for t in self.atomic_targets.as_slice() {
+            atomic_targets.push(AtomicTarget { function: t.function, operation: t.operation });
+        }
+        let mut borrowed_text_targets = ChunkSeq::with_capacity[BorrowedTextTarget](
+            self.borrowed_text_targets.len(),
+        );
+        for t in self.borrowed_text_targets.as_slice() {
+            borrowed_text_targets.push(BorrowedTextTarget { method: t.method, target: t.target });
+        }
         World {
             adts,
             generics,
@@ -830,8 +1000,8 @@ impl World {
             native_utf8_constructor: self.native_utf8_constructor,
             native_utf8_validator: self.native_utf8_validator,
             atomic_type: self.atomic_type,
-            atomic_targets: copy_seq[AtomicTarget](in self.atomic_targets),
-            borrowed_text_targets: copy_seq[BorrowedTextTarget](in self.borrowed_text_targets),
+            atomic_targets,
+            borrowed_text_targets,
             partial_ops: copy_span_rows(in self.partial_ops.as_slice()),
             overflow_ops: copy_span_rows(in self.overflow_ops.as_slice()),
             ctor_keys: copy_seq[u32](in self.ctor_keys),
@@ -1058,6 +1228,64 @@ impl World {
 }
 
 test {
+    fn test_span_keys_match_heap_order_on_saturated_and_duplicate_rows() -> bool {
+        let mut rows = ChunkSeq::new[SpanRow]();
+        for i in 0..128 {
+            let file = if i % 7 == 0 {
+                SPAN_FILE_LIMIT +% (i % 3)
+            } else {
+                i % 4
+            };
+            let at = if i % 5 == 0 {
+                SPAN_OFFSET_LIMIT +% (i % 3)
+            } else {
+                i % 4
+            };
+            let len = if i % 3 == 0 {
+                SPAN_LENGTH_LIMIT +% (i % 7)
+            } else {
+                i % 2
+            };
+            let start = (file <<% SOURCE_OFFSET_BITS) | at;
+            let end = if i % 11 == 0 {
+                0
+            } else if i % 2 == 0 {
+                at +% len
+            } else {
+                start +% len
+            };
+            rows.push(SpanRow { start, end, ty: n32(i) });
+        }
+        let mut expected = copy_seq[SpanRow](in rows);
+        sort_span_rows(inout expected);
+        let ok = handle Fail[RuntimeError] in {
+            sort_span_keys(inout rows);
+            true
+        } with {
+            return v => v,
+            raise(_e, _k) => false,
+        };
+        for i in 0..rows.len() {
+            if span_row(in rows, i).ty != span_row(in expected, i).ty {
+                return false;
+            }
+        }
+        ok
+    }
+
+    fn test_span_sort_preserves_duplicate_lookup_order() -> bool {
+        let mut rows = ChunkSeq::new[SpanRow]();
+        rows.push(SpanRow { start: 2, end: 3, ty: 0 });
+        rows.push(SpanRow { start: 1, end: 2, ty: 1 });
+        rows.push(SpanRow { start: 1, end: 2, ty: 2 });
+        rows.push(SpanRow { start: 1, end: 1, ty: 3 });
+        sort_span_rows(inout rows);
+        span_row(in rows, 0).ty == 3
+            && span_row(in rows, 1).ty == 2
+            && span_row(in rows, 2).ty == 1
+            && span_row(in rows, 3).ty == 0
+    }
+
     fn test_expression_types_use_file_local_coordinates() -> bool {
         let mut names = self::names::names_new();
         let mut world = world_new(known_new(inout names));
@@ -1412,7 +1640,24 @@ pub fn read_mode(
         frames: ChunkSeq::new[ModeFrame](),
         bindings: ChunkSeq::new[ModeBinding](),
     };
-    mode_visit(in types, in names, in world, ty, in bounds, inout walk)
+    mode_visit(in types, in names, in world, ty, in bounds, TyMode::Linear, inout walk)
+}
+
+// Copyability only needs the first non-Copy component. The scratch
+// stack belongs to this query, even inside a parallel function walk.
+pub fn is_copy_type(
+    in types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    in bounds: Bounds,
+) -> bool {
+    let mut walk = ModeWalk {
+        frames: ChunkSeq::new[ModeFrame](),
+        bindings: ChunkSeq::new[ModeBinding](),
+    };
+    mode_visit(in types, in names, in world, ty, in bounds, TyMode::Affine, inout walk)
+        == TyMode::Copy
 }
 
 fn mode_visit(
@@ -1421,6 +1666,7 @@ fn mode_visit(
     in world: World,
     ty: u32,
     in bounds: Bounds,
+    stop: u8,
     inout walk: ModeWalk,
 ) -> u8 {
     let node = types.node(ty);
@@ -1440,9 +1686,13 @@ fn mode_visit(
                 in world,
                 u32_at(in types.items, add(w(node.a), i)),
                 in bounds,
+                stop,
                 inout walk,
             );
             mode = join(mode, part_mode);
+            if mode >= stop {
+                break;
+            }
         }
         return mode;
     }
@@ -1467,10 +1717,18 @@ fn mode_visit(
         if node.n < REGION_STORAGE_ARITY {
             return TyMode::Linear;
         }
-        return mode_visit(in types, in names, in world, types.arg(ty, 1), in bounds, inout walk);
+        return mode_visit(
+            in types,
+            in names,
+            in world,
+            types.arg(ty, 1),
+            in bounds,
+            stop,
+            inout walk,
+        );
     }
     if node.name == known.chunk_seq || node.name == known.slice || node.name == known.tiled_seq {
-        if node.n == 0 {
+        if node.n == 0 || stop == TyMode::Affine {
             return TyMode::Affine;
         }
         let part_mode = mode_visit(
@@ -1479,6 +1737,7 @@ fn mode_visit(
             in world,
             types.arg(ty, 0),
             in bounds,
+            stop,
             inout walk,
         );
         return join(part_mode, TyMode::Affine);
@@ -1487,7 +1746,12 @@ fn mode_visit(
         return TyMode::Linear;
     }
     let adt = world.adt(adt_index);
+    if adt.mode >= stop {
+        return adt.mode;
+    }
     let first = walk.bindings.len();
+    // Resolve arguments exactly for the recursion key, even when the
+    // caller needs only copyability.
     // The `seen` key `"{n}:{argument_modes:?}"`: the name and the modes.
     let mut key = fold(MODE_HASH_SEED, w(node.n));
     for i in 0..w(node.n) {
@@ -1497,6 +1761,7 @@ fn mode_visit(
             in world,
             u32_at(in types.items, add(w(node.a), i)),
             in bounds,
+            TyMode::Linear,
             inout walk,
         );
         if i < w(adt.gn) {
@@ -1517,21 +1782,20 @@ fn mode_visit(
     walk.frames.push(ModeFrame { name: node.name, key, first, end });
     let mut mode = adt.mode;
     for vi in 0..w(adt.vn) {
+        if mode >= stop {
+            break;
+        }
         let variant = world.variant(add(w(adt.va), vi));
         for fi in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), fi));
-            let intrinsic = mode_visit(
-                in types,
-                in names,
-                in world,
-                field.ty,
-                in bounds,
-                inout walk,
-            );
-            if field.modality == 0 {
-                mode = join(mode, intrinsic);
+            let intrinsic = if field.modality == 0 {
+                mode_visit(in types, in names, in world, field.ty, in bounds, stop, inout walk)
             } else {
-                mode = join(mode, field.modality -% 1);
+                field.modality -% 1
+            };
+            mode = join(mode, intrinsic);
+            if mode >= stop {
+                break;
             }
         }
     }
@@ -1680,6 +1944,10 @@ test {
             && read_mode(in types, in names, in world, x, in bounds) == TyMode::Copy
             && read_mode(in types, in names, in world, y, in bounds) == TyMode::Affine
             && read_mode(in types, in names, in world, combined, in bounds) == TyMode::Affine
+            && is_copy_type(in types, in names, in world, x, in bounds)
+            && !is_copy_type(in types, in names, in world, next, in bounds)
+            && !is_copy_type(in types, in names, in world, y, in bounds)
+            && !is_copy_type(in types, in names, in world, combined, in bounds)
     }
 
     fn test_copied_rows_survive_source_replacement() -> bool {

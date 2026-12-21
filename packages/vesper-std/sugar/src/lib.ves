@@ -121,9 +121,11 @@ pub sugar errdefer: stmt emits eff [Fail] {
     rule (errdefer($err:ident, $err_ty:ty) $cleanup:block $..rest:stmts) => {
         {
             let res = handle Fail[$err_ty] in {
-                Result::Ok({
-                    $..rest
-                })
+                Result::Ok(
+                    {
+                        $..rest
+                    }
+                )
             } with {
                 return value => value,
                 raise(error, _) => Result::Err(error),
@@ -140,9 +142,11 @@ pub sugar errdefer: stmt emits eff [Fail] {
     rule (errdefer($err_ty:ty) $cleanup:block $..rest:stmts) => {
         {
             let res = handle Fail[$err_ty] in {
-                Result::Ok({
-                    $..rest
-                })
+                Result::Ok(
+                    {
+                        $..rest
+                    }
+                )
             } with {
                 return value => value,
                 raise(error, _) => Result::Err(error),
@@ -208,30 +212,15 @@ pub fn vec4_new(x0: u64, x1: u64, x2: u64, x3: u64) -> Vec4 {
 }
 
 pub fn vec4_add(a: Vec4, b: Vec4) -> Vec4 {
-    Vec4 {
-        x0: wrapping_add(a.x0, b.x0),
-        x1: wrapping_add(a.x1, b.x1),
-        x2: wrapping_add(a.x2, b.x2),
-        x3: wrapping_add(a.x3, b.x3),
-    }
+    Vec4 { x0: a.x0 +% b.x0, x1: a.x1 +% b.x1, x2: a.x2 +% b.x2, x3: a.x3 +% b.x3 }
 }
 
 pub fn vec4_sub(a: Vec4, b: Vec4) -> Vec4 {
-    Vec4 {
-        x0: wrapping_sub(a.x0, b.x0),
-        x1: wrapping_sub(a.x1, b.x1),
-        x2: wrapping_sub(a.x2, b.x2),
-        x3: wrapping_sub(a.x3, b.x3),
-    }
+    Vec4 { x0: a.x0 -% b.x0, x1: a.x1 -% b.x1, x2: a.x2 -% b.x2, x3: a.x3 -% b.x3 }
 }
 
 pub fn vec4_mul(a: Vec4, b: Vec4) -> Vec4 {
-    Vec4 {
-        x0: wrapping_mul(a.x0, b.x0),
-        x1: wrapping_mul(a.x1, b.x1),
-        x2: wrapping_mul(a.x2, b.x2),
-        x3: wrapping_mul(a.x3, b.x3),
-    }
+    Vec4 { x0: a.x0 *% b.x0, x1: a.x1 *% b.x1, x2: a.x2 *% b.x2, x3: a.x3 *% b.x3 }
 }
 
 pub fn vec4_eq(a: Vec4, b: Vec4) -> bool {
@@ -266,6 +255,59 @@ pub sugar vec_eq: infix(`.==`, compare, none) {
     }
 }
 
+pub fn vec4_sum(v: Vec4) -> u64 {
+    (v.x0 +% v.x1) +% (v.x2 +% v.x3)
+}
+
+// Four-lane `Vec4` strip-mining with an explicit or omitted scalar remainder
+// loop and zero heap allocation (manuscript §7.8).
+pub sugar lanes: stmt {
+    rule (
+        lanes $vec:ident in $source:expr $vec_body:block remainder($rem:ident) $rem_body:block
+    ) => {
+        {
+            let items = $source;
+            let total = items.len();
+            let lane_width: u64 = 4;
+            let lane_shift: u64 = 2;
+            let full_chunks = wrapping_shr_u64(total, lane_shift);
+            for chunk_idx in 0..full_chunks {
+                let base = wrapping_mul(chunk_idx, lane_width);
+                let x0 = items.try_get(base).unwrap_or(0);
+                let x1 = items.try_get(wrapping_add(base, 1)).unwrap_or(0);
+                let x2 = items.try_get(wrapping_add(base, 2)).unwrap_or(0);
+                let x3 = items.try_get(wrapping_add(base, 3)).unwrap_or(0);
+                let $vec = vec4_new(x0, x1, x2, x3);
+                $vec_body
+            }
+            let tail_start = wrapping_mul(full_chunks, lane_width);
+            for tail_idx in tail_start..total {
+                if let Option::Some(scalar_item) = items.try_get(tail_idx) {
+                    let $rem = scalar_item;
+                    $rem_body
+                }
+            }
+        }
+    }
+    rule (lanes $vec:ident in $source:expr $vec_body:block) => {
+        {
+            let items = $source;
+            let lane_width: u64 = 4;
+            let lane_shift: u64 = 2;
+            let full_chunks = wrapping_shr_u64(items.len(), lane_shift);
+            for chunk_idx in 0..full_chunks {
+                let base = wrapping_mul(chunk_idx, lane_width);
+                let x0 = items.try_get(base).unwrap_or(0);
+                let x1 = items.try_get(wrapping_add(base, 1)).unwrap_or(0);
+                let x2 = items.try_get(wrapping_add(base, 2)).unwrap_or(0);
+                let x3 = items.try_get(wrapping_add(base, 3)).unwrap_or(0);
+                let $vec = vec4_new(x0, x1, x2, x3);
+                $vec_body
+            }
+        }
+    }
+}
+
 // Typed count attributes are safe for ordinary public counters only.
 pub copy struct TraceCount {
     count: u64,
@@ -274,6 +316,46 @@ pub copy struct TraceCount {
 impl Telemetrable for TraceCount {
     fn telemetry_attr(in self) -> TelemetryAttr {
         TelemetryAttr::Count(self.count)
+    }
+}
+
+pub fn trace_count(count: u64) -> TraceCount {
+    TraceCount { count }
+}
+
+// Structured Trace event sugar (`log"..."` or `log{ "msg"; attr value }`,
+// manuscript §7.8). Any attached attribute passes through `Telemetrable`,
+// rejecting unredacted secret payloads statically.
+pub sugar log: tag emits eff [Trace] {
+    rule (
+        log{
+            $name:expr schema $schema:expr;
+            attr $attribute:expr
+        }
+    ) => {
+        {
+            let span = Trace::start_span($schema, $name);
+            let attribute = $attribute;
+            Trace::emit_attr(sink span, attribute.telemetry_attr());
+        }
+    }
+    rule (
+        log{
+            $name:expr;
+            attr $attribute:expr
+        }
+    ) => {
+        {
+            let span = Trace::start_span(0, $name);
+            let attribute = $attribute;
+            Trace::emit_attr(sink span, attribute.telemetry_attr());
+        }
+    }
+    rule (log $message:tag_value) => {
+        {
+            let span = Trace::start_span(0, $message);
+            Trace::emit_attr(sink span, TelemetryAttr::NoAttr);
+        }
     }
 }
 
@@ -540,12 +622,67 @@ test {
 
     // @case pipeline_and_lanes(3, true)
     fn test_pipe_and_elementwise_vector_operators(seed: u64, expected: bool) -> bool {
-        let piped = seed |> scale_add(10, _, 2) |> scale_add(1, 5); // (10*3 + 2)*1 + 5 = 37
+        let piped = seed |> scale_add(10, _, 2)
+            |> scale_add(1, 5); // (10*3 + 2)*1 + 5 = 37
         let a = vec4_new(1, 2, 3, 4);
         let b = vec4_new(2, 3, 4, 5);
         let c = vec4_new(10, 10, 10, 10);
         let combined = c .+ a .* b .- vec4_new(0, 1, 2, 3);
         let ok = combined .== vec4_new(12, 15, 20, 27);
         (piped == 37 && ok) == expected
+    }
+
+    fn test_lanes_strip_mining_and_log_telemetry() -> bool {
+        let mut xs = ChunkSeq::new[u64]();
+        for i in 1..8 {
+            xs.push(i);
+        }
+        let mut vec_total: u64 = 0;
+        let mut tail_total: u64 = 0;
+        lanes v in xs.as_slice() {
+            vec_total = wrapping_add(vec_total, vec4_sum(v));
+        } remainder(rem) {
+            tail_total = wrapping_add(tail_total, rem);
+        }
+        let recorded: u64 = handle Trace in {
+            log"replayed wal pages";
+            log{
+                "replayed_count";
+                attr trace_count(7)
+            };
+            wrapping_add(vec_total, tail_total)
+        } with {
+            return value => value,
+            current_ctx(resume) => resume(ctx()),
+            start_span(schema, _, resume) => resume(ActiveSpan {
+                ctx: ctx(),
+                parent_span_id: 0,
+                start_mono_ns: 1,
+                schema_id: schema,
+            }),
+            start_child(parent, schema, _, resume) => resume(ActiveSpan {
+                ctx: ctx(),
+                parent_span_id: parent.span_id,
+                start_mono_ns: 1,
+                schema_id: schema,
+            }),
+            emit_ok(span, _, resume) => {
+                let ActiveSpan { ctx: _, parent_span_id: _, start_mono_ns: _, schema_id: _ } = span;
+                resume(())
+            },
+            emit_attr(span, attr, resume) => {
+                let ActiveSpan { ctx: _, parent_span_id: _, start_mono_ns: _, schema_id: _ } = span;
+                let bonus = match attr {
+                    TelemetryAttr::Count(n) => n,
+                    _ => 0,
+                };
+                wrapping_add(resume(()), bonus)
+            },
+            emit_err(span, _, _, resume) => {
+                let ActiveSpan { ctx: _, parent_span_id: _, start_mono_ns: _, schema_id: _ } = span;
+                resume(())
+            },
+        };
+        vec_total == 10 && tail_total == 18 && recorded == 35
     }
 }

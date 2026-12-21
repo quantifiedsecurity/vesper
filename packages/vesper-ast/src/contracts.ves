@@ -575,12 +575,15 @@ const EMIT_EFFECT_NAME: Str = "Emit";
 const EMIT_CALL_PREFIX: Str = "Emit::";
 const EMIT_PRELUDE_SOURCE: Str = "pub linear effect Emit[T] { fn emit(sink item: T) -> (); }";
 
-fn starts_with_prefix(in text: Str, in prefix: Str) -> bool {
-    if text.len() < prefix.len() {
+// Read the interned spelling in place. Most packages have no Emit calls,
+// so a name-table scan can rule out the entire expression walk.
+fn emit_call(in a: Ast, name: u32) -> bool {
+    let (start, end) = a.names.span(symbol_from_id(name));
+    if end -% start < EMIT_CALL_PREFIX.len() {
         return false;
     }
-    for i in 0..prefix.len() {
-        if text.as_bytes().try_get(i) != prefix.as_bytes().try_get(i) {
+    for i in 0..EMIT_CALL_PREFIX.len() {
+        if a.names.text_byte(start +% i) != EMIT_CALL_PREFIX.as_bytes().try_get(i) {
             return false;
         }
     }
@@ -616,15 +619,16 @@ pub fn needs_emit_effect(in a: Ast) -> bool {
             }
         }
     }
-    let mut text = String::new();
-    for i in 0..a.exprs.len() {
-        let e = expr_at(in a, n32(i));
-        if e.kind == EX_NAME && e.a != none() {
-            text.clear();
-            let _ = a.names.resolve_into(symbol_from_id(e.a), inout text);
-            if starts_with_prefix(in text.as_str(), in EMIT_CALL_PREFIX) {
-                return true;
+    for id in 0..a.names.len() {
+        if emit_call(in a, n32(id)) {
+            // Unused interned names, including pruned tests, do not count.
+            for i in 0..a.exprs.len() {
+                let e = expr_at(in a, n32(i));
+                if e.kind == EX_NAME && e.a != none() && emit_call(in a, e.a) {
+                    return true;
+                }
             }
+            break;
         }
     }
     false
@@ -718,6 +722,17 @@ test {
             && check_code(in witness_public_bad, in "E1598")
             && check_code(in witness_ambient_bad, in "E1598")
             && check_code(in witness_value_bad, in "E1598")
+    }
+
+    fn test_emit_use_requires_a_name_expression_and_no_declaration() -> bool {
+        let mut unused = lower_source(in "fn f() {}").ast;
+        let _ = unused.names.intern(in "Emit::emit");
+        let call = lower_source(in "fn f() { Emit::emit(1u64); }").ast;
+        let shadow = lower_source(
+            in "copy struct Emit {}\nfn f() { Emit::emit(1u64); }",
+        )
+            .ast;
+        !needs_emit_effect(in unused) && needs_emit_effect(in call) && !needs_emit_effect(in shadow)
     }
 
     fn test_struct_and_let_quotients_and_emit_grade() -> bool {

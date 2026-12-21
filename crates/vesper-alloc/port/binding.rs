@@ -975,58 +975,6 @@ unsafe extern "C" {
     fn vesper_alloc_virtual_reserve_layout(result: *mut u64, len: i64, page_size: i64, huge_hint: i64, guard_page: i64, isize_max: i64) -> i64;
     fn vesper_alloc_virtual_vec_alloc_bytes(result: *mut u64, cap: i64, elem_size: i64) -> i64;
     fn vesper_alloc_virtual_vec_growth_plan(result: *mut u64, cap: i64, elem_size: i64) -> i64;
-    fn vesper_alloc_ARENA_SLOT_FOREIGN() -> i64;
-    fn vesper_alloc_ARENA_SLOT_OK() -> i64;
-    fn vesper_alloc_ARENA_SLOT_STALE() -> i64;
-    fn vesper_alloc_BTREE_ALLOC_GROW() -> i64;
-    fn vesper_alloc_BTREE_ALLOC_OOM() -> i64;
-    fn vesper_alloc_BTREE_ALLOC_REUSE() -> i64;
-    fn vesper_alloc_BTREE_B() -> i64;
-    fn vesper_alloc_BTREE_MAX_HEIGHT() -> i64;
-    fn vesper_alloc_BTREE_MAX_LEN_LIMIT() -> i64;
-    fn vesper_alloc_BTREE_MIN() -> i64;
-    fn vesper_alloc_BTREE_NONE() -> i64;
-    fn vesper_alloc_BTREE_REBALANCE_BORROW_LEFT() -> i64;
-    fn vesper_alloc_BTREE_REBALANCE_BORROW_RIGHT() -> i64;
-    fn vesper_alloc_BTREE_REBALANCE_MERGE_LEFT() -> i64;
-    fn vesper_alloc_BTREE_REBALANCE_MERGE_RIGHT() -> i64;
-    fn vesper_alloc_BTREE_REMOVE_COLLAPSE_ROOT() -> i64;
-    fn vesper_alloc_BTREE_REMOVE_OK() -> i64;
-    fn vesper_alloc_BTREE_REMOVE_REBALANCE() -> i64;
-    fn vesper_alloc_FLAT_CONTROL_EMPTY() -> i64;
-    fn vesper_alloc_FLAT_HALF_LANES() -> i64;
-    fn vesper_alloc_FLAT_HARD_MAX_GROUPS() -> i64;
-    fn vesper_alloc_FLAT_RESERVE_CAPACITY_LIMIT() -> i64;
-    fn vesper_alloc_FLAT_RESERVE_OK() -> i64;
-    fn vesper_alloc_FLAT_RESERVE_OVERFLOW() -> i64;
-    fn vesper_alloc_HOLE_INSERT() -> i64;
-    fn vesper_alloc_HOLE_MERGE_BOTH() -> i64;
-    fn vesper_alloc_HOLE_MERGE_NEXT() -> i64;
-    fn vesper_alloc_HOLE_MERGE_PREV() -> i64;
-    fn vesper_alloc_HOLE_NOOP() -> i64;
-    fn vesper_alloc_SHARDED_FREE_FOREIGN_HEAP() -> i64;
-    fn vesper_alloc_SHARDED_FREE_LOCAL() -> i64;
-    fn vesper_alloc_SHARDED_FREE_REMOTE_FLUSH() -> i64;
-    fn vesper_alloc_SHARDED_FREE_REMOTE_PUSH() -> i64;
-    fn vesper_alloc_SLAB_SLOT_FOREIGN() -> i64;
-    fn vesper_alloc_SLAB_SLOT_OK() -> i64;
-    fn vesper_alloc_SLAB_SLOT_STALE() -> i64;
-    fn vesper_alloc_TILED_RESERVE_LENGTH_LIMIT() -> i64;
-    fn vesper_alloc_TILED_RESERVE_OK() -> i64;
-    fn vesper_alloc_TILED_RESERVE_OVERFLOW() -> i64;
-    fn vesper_alloc_VA_EXTEND_EXHAUSTED() -> i64;
-    fn vesper_alloc_VA_EXTEND_NOT_TIP() -> i64;
-    fn vesper_alloc_VA_EXTEND_OK() -> i64;
-    fn vesper_alloc_VA_EXTEND_PROTECTED() -> i64;
-    fn vesper_alloc_VA_EXTEND_SIZE_OVERFLOW() -> i64;
-    fn vesper_alloc_VA_RESOLVE_CROSS_ARENA() -> i64;
-    fn vesper_alloc_VA_RESOLVE_OK() -> i64;
-    fn vesper_alloc_VA_RESOLVE_STALE() -> i64;
-    fn vesper_alloc_VIRTUAL_CHUNK_ALIGN_SLACK() -> i64;
-    fn vesper_alloc_VIRTUAL_CHUNK_RESERVE_FACTOR() -> i64;
-    fn vesper_alloc_VIRTUAL_COMMIT_STEP() -> i64;
-    fn vesper_alloc_VIRTUAL_HUGE_PAGE() -> i64;
-    fn vesper_alloc_VIRTUAL_VEC_MIN_GROWTH() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `alloc`.
@@ -1930,473 +1878,161 @@ pub fn virtual_vec_growth_plan(cap: u64, elem_size: u64) -> VirtualVecGrowth {
     <VirtualVecGrowth as Abi>::get(&result[0..])
 }
 
-/// Calls `ARENA_SLOT_FOREIGN` of the Vesper library `alloc` (`vesper_alloc_ARENA_SLOT_FOREIGN`).
-pub fn ARENA_SLOT_FOREIGN() -> u32 {
-    // SAFETY: `vesper_alloc_ARENA_SLOT_FOREIGN` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_ARENA_SLOT_FOREIGN() };
-    raw as u32
-}
+pub const ARENA_SLOT_FOREIGN: u32 = 1;
 
-/// Calls `ARENA_SLOT_OK` of the Vesper library `alloc` (`vesper_alloc_ARENA_SLOT_OK`).
-pub fn ARENA_SLOT_OK() -> u32 {
-    // SAFETY: `vesper_alloc_ARENA_SLOT_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_ARENA_SLOT_OK() };
-    raw as u32
-}
+pub const ARENA_SLOT_OK: u32 = 0;
 
-/// Calls `ARENA_SLOT_STALE` of the Vesper library `alloc` (`vesper_alloc_ARENA_SLOT_STALE`).
-pub fn ARENA_SLOT_STALE() -> u32 {
-    // SAFETY: `vesper_alloc_ARENA_SLOT_STALE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_ARENA_SLOT_STALE() };
-    raw as u32
-}
+pub const ARENA_SLOT_STALE: u32 = 2;
 
-/// Calls `BTREE_ALLOC_GROW` of the Vesper library `alloc` (`vesper_alloc_BTREE_ALLOC_GROW`).
-pub fn BTREE_ALLOC_GROW() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_ALLOC_GROW` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_ALLOC_GROW() };
-    raw as u32
-}
+pub const BTREE_ALLOC_GROW: u32 = 1;
 
-/// Calls `BTREE_ALLOC_OOM` of the Vesper library `alloc` (`vesper_alloc_BTREE_ALLOC_OOM`).
-pub fn BTREE_ALLOC_OOM() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_ALLOC_OOM` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_ALLOC_OOM() };
-    raw as u32
-}
+pub const BTREE_ALLOC_OOM: u32 = 2;
 
-/// Calls `BTREE_ALLOC_REUSE` of the Vesper library `alloc` (`vesper_alloc_BTREE_ALLOC_REUSE`).
-pub fn BTREE_ALLOC_REUSE() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_ALLOC_REUSE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_ALLOC_REUSE() };
-    raw as u32
-}
+pub const BTREE_ALLOC_REUSE: u32 = 0;
 
-/// Calls `BTREE_B` of the Vesper library `alloc` (`vesper_alloc_BTREE_B`).
-pub fn BTREE_B() -> u64 {
-    // SAFETY: `vesper_alloc_BTREE_B` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_B() };
-    raw as u64
-}
+pub const BTREE_B: u64 = 16;
 
-/// Calls `BTREE_MAX_HEIGHT` of the Vesper library `alloc` (`vesper_alloc_BTREE_MAX_HEIGHT`).
-pub fn BTREE_MAX_HEIGHT() -> u64 {
-    // SAFETY: `vesper_alloc_BTREE_MAX_HEIGHT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_MAX_HEIGHT() };
-    raw as u64
-}
+pub const BTREE_MAX_HEIGHT: u64 = 16;
 
-/// Calls `BTREE_MAX_LEN_LIMIT` of the Vesper library `alloc` (`vesper_alloc_BTREE_MAX_LEN_LIMIT`).
-pub fn BTREE_MAX_LEN_LIMIT() -> u64 {
-    // SAFETY: `vesper_alloc_BTREE_MAX_LEN_LIMIT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_MAX_LEN_LIMIT() };
-    raw as u64
-}
+pub const BTREE_MAX_LEN_LIMIT: u64 = 2147483647;
 
-/// Calls `BTREE_MIN` of the Vesper library `alloc` (`vesper_alloc_BTREE_MIN`).
-pub fn BTREE_MIN() -> u64 {
-    // SAFETY: `vesper_alloc_BTREE_MIN` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_MIN() };
-    raw as u64
-}
+pub const BTREE_MIN: u64 = 8;
 
-/// Calls `BTREE_NONE` of the Vesper library `alloc` (`vesper_alloc_BTREE_NONE`).
-pub fn BTREE_NONE() -> u64 {
-    // SAFETY: `vesper_alloc_BTREE_NONE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_NONE() };
-    raw as u64
-}
+pub const BTREE_NONE: u64 = 4294967295;
 
-/// Calls `BTREE_REBALANCE_BORROW_LEFT` of the Vesper library `alloc` (`vesper_alloc_BTREE_REBALANCE_BORROW_LEFT`).
-pub fn BTREE_REBALANCE_BORROW_LEFT() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_REBALANCE_BORROW_LEFT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_REBALANCE_BORROW_LEFT() };
-    raw as u32
-}
+pub const BTREE_REBALANCE_BORROW_LEFT: u32 = 2;
 
-/// Calls `BTREE_REBALANCE_BORROW_RIGHT` of the Vesper library `alloc` (`vesper_alloc_BTREE_REBALANCE_BORROW_RIGHT`).
-pub fn BTREE_REBALANCE_BORROW_RIGHT() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_REBALANCE_BORROW_RIGHT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_REBALANCE_BORROW_RIGHT() };
-    raw as u32
-}
+pub const BTREE_REBALANCE_BORROW_RIGHT: u32 = 0;
 
-/// Calls `BTREE_REBALANCE_MERGE_LEFT` of the Vesper library `alloc` (`vesper_alloc_BTREE_REBALANCE_MERGE_LEFT`).
-pub fn BTREE_REBALANCE_MERGE_LEFT() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_REBALANCE_MERGE_LEFT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_REBALANCE_MERGE_LEFT() };
-    raw as u32
-}
+pub const BTREE_REBALANCE_MERGE_LEFT: u32 = 3;
 
-/// Calls `BTREE_REBALANCE_MERGE_RIGHT` of the Vesper library `alloc` (`vesper_alloc_BTREE_REBALANCE_MERGE_RIGHT`).
-pub fn BTREE_REBALANCE_MERGE_RIGHT() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_REBALANCE_MERGE_RIGHT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_REBALANCE_MERGE_RIGHT() };
-    raw as u32
-}
+pub const BTREE_REBALANCE_MERGE_RIGHT: u32 = 1;
 
-/// Calls `BTREE_REMOVE_COLLAPSE_ROOT` of the Vesper library `alloc` (`vesper_alloc_BTREE_REMOVE_COLLAPSE_ROOT`).
-pub fn BTREE_REMOVE_COLLAPSE_ROOT() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_REMOVE_COLLAPSE_ROOT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_REMOVE_COLLAPSE_ROOT() };
-    raw as u32
-}
+pub const BTREE_REMOVE_COLLAPSE_ROOT: u32 = 1;
 
-/// Calls `BTREE_REMOVE_OK` of the Vesper library `alloc` (`vesper_alloc_BTREE_REMOVE_OK`).
-pub fn BTREE_REMOVE_OK() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_REMOVE_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_REMOVE_OK() };
-    raw as u32
-}
+pub const BTREE_REMOVE_OK: u32 = 0;
 
-/// Calls `BTREE_REMOVE_REBALANCE` of the Vesper library `alloc` (`vesper_alloc_BTREE_REMOVE_REBALANCE`).
-pub fn BTREE_REMOVE_REBALANCE() -> u32 {
-    // SAFETY: `vesper_alloc_BTREE_REMOVE_REBALANCE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_BTREE_REMOVE_REBALANCE() };
-    raw as u32
-}
+pub const BTREE_REMOVE_REBALANCE: u32 = 2;
 
-/// Calls `FLAT_CONTROL_EMPTY` of the Vesper library `alloc` (`vesper_alloc_FLAT_CONTROL_EMPTY`).
-pub fn FLAT_CONTROL_EMPTY() -> u64 {
-    // SAFETY: `vesper_alloc_FLAT_CONTROL_EMPTY` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_FLAT_CONTROL_EMPTY() };
-    raw as u64
-}
+pub const FLAT_CONTROL_EMPTY: u64 = 128;
 
-/// Calls `FLAT_HALF_LANES` of the Vesper library `alloc` (`vesper_alloc_FLAT_HALF_LANES`).
-pub fn FLAT_HALF_LANES() -> u64 {
-    // SAFETY: `vesper_alloc_FLAT_HALF_LANES` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_FLAT_HALF_LANES() };
-    raw as u64
-}
+pub const FLAT_HALF_LANES: u64 = 8;
 
-/// Calls `FLAT_HARD_MAX_GROUPS` of the Vesper library `alloc` (`vesper_alloc_FLAT_HARD_MAX_GROUPS`).
-pub fn FLAT_HARD_MAX_GROUPS() -> u64 {
-    // SAFETY: `vesper_alloc_FLAT_HARD_MAX_GROUPS` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_FLAT_HARD_MAX_GROUPS() };
-    raw as u64
-}
+pub const FLAT_HARD_MAX_GROUPS: u64 = 4096;
 
-/// Calls `FLAT_RESERVE_CAPACITY_LIMIT` of the Vesper library `alloc` (`vesper_alloc_FLAT_RESERVE_CAPACITY_LIMIT`).
-pub fn FLAT_RESERVE_CAPACITY_LIMIT() -> u32 {
-    // SAFETY: `vesper_alloc_FLAT_RESERVE_CAPACITY_LIMIT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_FLAT_RESERVE_CAPACITY_LIMIT() };
-    raw as u32
-}
+pub const FLAT_LIVE_PER_GROUP: u64 = 14;
 
-/// Calls `FLAT_RESERVE_OK` of the Vesper library `alloc` (`vesper_alloc_FLAT_RESERVE_OK`).
-pub fn FLAT_RESERVE_OK() -> u32 {
-    // SAFETY: `vesper_alloc_FLAT_RESERVE_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_FLAT_RESERVE_OK() };
-    raw as u32
-}
+pub const FLAT_MAX_GROUP_BYTES: u64 = 65536;
 
-/// Calls `FLAT_RESERVE_OVERFLOW` of the Vesper library `alloc` (`vesper_alloc_FLAT_RESERVE_OVERFLOW`).
-pub fn FLAT_RESERVE_OVERFLOW() -> u32 {
-    // SAFETY: `vesper_alloc_FLAT_RESERVE_OVERFLOW` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_FLAT_RESERVE_OVERFLOW() };
-    raw as u32
-}
+pub const FLAT_RESERVE_CAPACITY_LIMIT: u32 = 2;
 
-/// Calls `HOLE_INSERT` of the Vesper library `alloc` (`vesper_alloc_HOLE_INSERT`).
-pub fn HOLE_INSERT() -> u32 {
-    // SAFETY: `vesper_alloc_HOLE_INSERT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_HOLE_INSERT() };
-    raw as u32
-}
+pub const FLAT_RESERVE_OK: u32 = 0;
 
-/// Calls `HOLE_MERGE_BOTH` of the Vesper library `alloc` (`vesper_alloc_HOLE_MERGE_BOTH`).
-pub fn HOLE_MERGE_BOTH() -> u32 {
-    // SAFETY: `vesper_alloc_HOLE_MERGE_BOTH` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_HOLE_MERGE_BOTH() };
-    raw as u32
-}
+pub const FLAT_RESERVE_OVERFLOW: u32 = 1;
 
-/// Calls `HOLE_MERGE_NEXT` of the Vesper library `alloc` (`vesper_alloc_HOLE_MERGE_NEXT`).
-pub fn HOLE_MERGE_NEXT() -> u32 {
-    // SAFETY: `vesper_alloc_HOLE_MERGE_NEXT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_HOLE_MERGE_NEXT() };
-    raw as u32
-}
+pub const HOLE_INSERT: u32 = 4;
 
-/// Calls `HOLE_MERGE_PREV` of the Vesper library `alloc` (`vesper_alloc_HOLE_MERGE_PREV`).
-pub fn HOLE_MERGE_PREV() -> u32 {
-    // SAFETY: `vesper_alloc_HOLE_MERGE_PREV` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_HOLE_MERGE_PREV() };
-    raw as u32
-}
+pub const HOLE_MERGE_BOTH: u32 = 1;
 
-/// Calls `HOLE_NOOP` of the Vesper library `alloc` (`vesper_alloc_HOLE_NOOP`).
-pub fn HOLE_NOOP() -> u32 {
-    // SAFETY: `vesper_alloc_HOLE_NOOP` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_HOLE_NOOP() };
-    raw as u32
-}
+pub const HOLE_MERGE_NEXT: u32 = 3;
 
-/// Calls `SHARDED_FREE_FOREIGN_HEAP` of the Vesper library `alloc` (`vesper_alloc_SHARDED_FREE_FOREIGN_HEAP`).
-pub fn SHARDED_FREE_FOREIGN_HEAP() -> u32 {
-    // SAFETY: `vesper_alloc_SHARDED_FREE_FOREIGN_HEAP` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_SHARDED_FREE_FOREIGN_HEAP() };
-    raw as u32
-}
+pub const HOLE_MERGE_PREV: u32 = 2;
 
-/// Calls `SHARDED_FREE_LOCAL` of the Vesper library `alloc` (`vesper_alloc_SHARDED_FREE_LOCAL`).
-pub fn SHARDED_FREE_LOCAL() -> u32 {
-    // SAFETY: `vesper_alloc_SHARDED_FREE_LOCAL` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_SHARDED_FREE_LOCAL() };
-    raw as u32
-}
+pub const HOLE_NOOP: u32 = 0;
 
-/// Calls `SHARDED_FREE_REMOTE_FLUSH` of the Vesper library `alloc` (`vesper_alloc_SHARDED_FREE_REMOTE_FLUSH`).
-pub fn SHARDED_FREE_REMOTE_FLUSH() -> u32 {
-    // SAFETY: `vesper_alloc_SHARDED_FREE_REMOTE_FLUSH` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_SHARDED_FREE_REMOTE_FLUSH() };
-    raw as u32
-}
+pub const SHARDED_CFG_BAD_REMOTE_BATCH: u32 = 3;
 
-/// Calls `SHARDED_FREE_REMOTE_PUSH` of the Vesper library `alloc` (`vesper_alloc_SHARDED_FREE_REMOTE_PUSH`).
-pub fn SHARDED_FREE_REMOTE_PUSH() -> u32 {
-    // SAFETY: `vesper_alloc_SHARDED_FREE_REMOTE_PUSH` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_SHARDED_FREE_REMOTE_PUSH() };
-    raw as u32
-}
+pub const SHARDED_CFG_BAD_SHARDS: u32 = 1;
 
-/// Calls `SLAB_SLOT_FOREIGN` of the Vesper library `alloc` (`vesper_alloc_SLAB_SLOT_FOREIGN`).
-pub fn SLAB_SLOT_FOREIGN() -> u32 {
-    // SAFETY: `vesper_alloc_SLAB_SLOT_FOREIGN` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_SLAB_SLOT_FOREIGN() };
-    raw as u32
-}
+pub const SHARDED_CFG_BAD_SLABS_PER_SHARD: u32 = 2;
 
-/// Calls `SLAB_SLOT_OK` of the Vesper library `alloc` (`vesper_alloc_SLAB_SLOT_OK`).
-pub fn SLAB_SLOT_OK() -> u32 {
-    // SAFETY: `vesper_alloc_SLAB_SLOT_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_SLAB_SLOT_OK() };
-    raw as u32
-}
+pub const SHARDED_CFG_OK: u32 = 0;
 
-/// Calls `SLAB_SLOT_STALE` of the Vesper library `alloc` (`vesper_alloc_SLAB_SLOT_STALE`).
-pub fn SLAB_SLOT_STALE() -> u32 {
-    // SAFETY: `vesper_alloc_SLAB_SLOT_STALE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_SLAB_SLOT_STALE() };
-    raw as u32
-}
+pub const SHARDED_FREE_FOREIGN_HEAP: u32 = 1;
 
-/// Calls `TILED_RESERVE_LENGTH_LIMIT` of the Vesper library `alloc` (`vesper_alloc_TILED_RESERVE_LENGTH_LIMIT`).
-pub fn TILED_RESERVE_LENGTH_LIMIT() -> u32 {
-    // SAFETY: `vesper_alloc_TILED_RESERVE_LENGTH_LIMIT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_TILED_RESERVE_LENGTH_LIMIT() };
-    raw as u32
-}
+pub const SHARDED_FREE_LOCAL: u32 = 2;
 
-/// Calls `TILED_RESERVE_OK` of the Vesper library `alloc` (`vesper_alloc_TILED_RESERVE_OK`).
-pub fn TILED_RESERVE_OK() -> u32 {
-    // SAFETY: `vesper_alloc_TILED_RESERVE_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_TILED_RESERVE_OK() };
-    raw as u32
-}
+pub const SHARDED_FREE_REMOTE_FLUSH: u32 = 4;
 
-/// Calls `TILED_RESERVE_OVERFLOW` of the Vesper library `alloc` (`vesper_alloc_TILED_RESERVE_OVERFLOW`).
-pub fn TILED_RESERVE_OVERFLOW() -> u32 {
-    // SAFETY: `vesper_alloc_TILED_RESERVE_OVERFLOW` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_TILED_RESERVE_OVERFLOW() };
-    raw as u32
-}
+pub const SHARDED_FREE_REMOTE_PUSH: u32 = 3;
 
-/// Calls `VA_EXTEND_EXHAUSTED` of the Vesper library `alloc` (`vesper_alloc_VA_EXTEND_EXHAUSTED`).
-pub fn VA_EXTEND_EXHAUSTED() -> u32 {
-    // SAFETY: `vesper_alloc_VA_EXTEND_EXHAUSTED` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VA_EXTEND_EXHAUSTED() };
-    raw as u32
-}
+pub const SHARDED_MAX_SHARDS: u64 = 256;
 
-/// Calls `VA_EXTEND_NOT_TIP` of the Vesper library `alloc` (`vesper_alloc_VA_EXTEND_NOT_TIP`).
-pub fn VA_EXTEND_NOT_TIP() -> u32 {
-    // SAFETY: `vesper_alloc_VA_EXTEND_NOT_TIP` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VA_EXTEND_NOT_TIP() };
-    raw as u32
-}
+pub const SLAB_CFG_OK: u32 = 0;
 
-/// Calls `VA_EXTEND_OK` of the Vesper library `alloc` (`vesper_alloc_VA_EXTEND_OK`).
-pub fn VA_EXTEND_OK() -> u32 {
-    // SAFETY: `vesper_alloc_VA_EXTEND_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VA_EXTEND_OK() };
-    raw as u32
-}
+pub const SLAB_CFG_SIZE_OVERFLOW: u32 = 2;
 
-/// Calls `VA_EXTEND_PROTECTED` of the Vesper library `alloc` (`vesper_alloc_VA_EXTEND_PROTECTED`).
-pub fn VA_EXTEND_PROTECTED() -> u32 {
-    // SAFETY: `vesper_alloc_VA_EXTEND_PROTECTED` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VA_EXTEND_PROTECTED() };
-    raw as u32
-}
+pub const SLAB_CFG_TOO_MANY_LIVE_BLOCKS: u32 = 3;
 
-/// Calls `VA_EXTEND_SIZE_OVERFLOW` of the Vesper library `alloc` (`vesper_alloc_VA_EXTEND_SIZE_OVERFLOW`).
-pub fn VA_EXTEND_SIZE_OVERFLOW() -> u32 {
-    // SAFETY: `vesper_alloc_VA_EXTEND_SIZE_OVERFLOW` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VA_EXTEND_SIZE_OVERFLOW() };
-    raw as u32
-}
+pub const SLAB_CFG_TOO_MANY_SLABS: u32 = 1;
 
-/// Calls `VA_RESOLVE_CROSS_ARENA` of the Vesper library `alloc` (`vesper_alloc_VA_RESOLVE_CROSS_ARENA`).
-pub fn VA_RESOLVE_CROSS_ARENA() -> u32 {
-    // SAFETY: `vesper_alloc_VA_RESOLVE_CROSS_ARENA` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VA_RESOLVE_CROSS_ARENA() };
-    raw as u32
-}
+pub const SLAB_CLASS_INVALID_ALIGN: u32 = 1;
 
-/// Calls `VA_RESOLVE_OK` of the Vesper library `alloc` (`vesper_alloc_VA_RESOLVE_OK`).
-pub fn VA_RESOLVE_OK() -> u32 {
-    // SAFETY: `vesper_alloc_VA_RESOLVE_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VA_RESOLVE_OK() };
-    raw as u32
-}
+pub const SLAB_CLASS_OK: u32 = 0;
 
-/// Calls `VA_RESOLVE_STALE` of the Vesper library `alloc` (`vesper_alloc_VA_RESOLVE_STALE`).
-pub fn VA_RESOLVE_STALE() -> u32 {
-    // SAFETY: `vesper_alloc_VA_RESOLVE_STALE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VA_RESOLVE_STALE() };
-    raw as u32
-}
+pub const SLAB_CLASS_SIZE_OVERFLOW: u32 = 2;
 
-/// Calls `VIRTUAL_CHUNK_ALIGN_SLACK` of the Vesper library `alloc` (`vesper_alloc_VIRTUAL_CHUNK_ALIGN_SLACK`).
-pub fn VIRTUAL_CHUNK_ALIGN_SLACK() -> u64 {
-    // SAFETY: `vesper_alloc_VIRTUAL_CHUNK_ALIGN_SLACK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VIRTUAL_CHUNK_ALIGN_SLACK() };
-    raw as u64
-}
+pub const SLAB_CLASS_UNSUPPORTED: u32 = 3;
 
-/// Calls `VIRTUAL_CHUNK_RESERVE_FACTOR` of the Vesper library `alloc` (`vesper_alloc_VIRTUAL_CHUNK_RESERVE_FACTOR`).
-pub fn VIRTUAL_CHUNK_RESERVE_FACTOR() -> u64 {
-    // SAFETY: `vesper_alloc_VIRTUAL_CHUNK_RESERVE_FACTOR` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VIRTUAL_CHUNK_RESERVE_FACTOR() };
-    raw as u64
-}
+pub const SLAB_SLOT_FOREIGN: u32 = 1;
 
-/// Calls `VIRTUAL_COMMIT_STEP` of the Vesper library `alloc` (`vesper_alloc_VIRTUAL_COMMIT_STEP`).
-pub fn VIRTUAL_COMMIT_STEP() -> u64 {
-    // SAFETY: `vesper_alloc_VIRTUAL_COMMIT_STEP` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VIRTUAL_COMMIT_STEP() };
-    raw as u64
-}
+pub const SLAB_SLOT_OK: u32 = 0;
 
-/// Calls `VIRTUAL_HUGE_PAGE` of the Vesper library `alloc` (`vesper_alloc_VIRTUAL_HUGE_PAGE`).
-pub fn VIRTUAL_HUGE_PAGE() -> u64 {
-    // SAFETY: `vesper_alloc_VIRTUAL_HUGE_PAGE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VIRTUAL_HUGE_PAGE() };
-    raw as u64
-}
+pub const SLAB_SLOT_STALE: u32 = 2;
 
-/// Calls `VIRTUAL_VEC_MIN_GROWTH` of the Vesper library `alloc` (`vesper_alloc_VIRTUAL_VEC_MIN_GROWTH`).
-pub fn VIRTUAL_VEC_MIN_GROWTH() -> u64 {
-    // SAFETY: `vesper_alloc_VIRTUAL_VEC_MIN_GROWTH` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_alloc_VIRTUAL_VEC_MIN_GROWTH() };
-    raw as u64
-}
+pub const TILED_LAYOUT_BAD_WIDTH: u32 = 1;
+
+pub const TILED_LAYOUT_OK: u32 = 0;
+
+pub const TILED_RESERVE_LENGTH_LIMIT: u32 = 2;
+
+pub const TILED_RESERVE_OK: u32 = 0;
+
+pub const TILED_RESERVE_OVERFLOW: u32 = 1;
+
+pub const VA_ALLOC_EXHAUSTED: u32 = 4;
+
+pub const VA_ALLOC_INVALID_ALIGN: u32 = 1;
+
+pub const VA_ALLOC_OK: u32 = 0;
+
+pub const VA_ALLOC_SIZE_OVERFLOW: u32 = 3;
+
+pub const VA_ALLOC_TOO_MANY_ALLOCS: u32 = 2;
+
+pub const VA_EXTEND_EXHAUSTED: u32 = 4;
+
+pub const VA_EXTEND_NOT_TIP: u32 = 1;
+
+pub const VA_EXTEND_OK: u32 = 0;
+
+pub const VA_EXTEND_PROTECTED: u32 = 2;
+
+pub const VA_EXTEND_SIZE_OVERFLOW: u32 = 3;
+
+pub const VA_INIT_BAD_MAX_ALLOCS: u32 = 2;
+
+pub const VA_INIT_OK: u32 = 0;
+
+pub const VA_INIT_SIZE_OVERFLOW: u32 = 3;
+
+pub const VA_INIT_ZERO_RESERVE: u32 = 1;
+
+pub const VA_RESOLVE_CROSS_ARENA: u32 = 1;
+
+pub const VA_RESOLVE_OK: u32 = 0;
+
+pub const VA_RESOLVE_STALE: u32 = 2;
+
+pub const VIRTUAL_CHUNK_ALIGN_SLACK: u64 = 64;
+
+pub const VIRTUAL_CHUNK_RESERVE_FACTOR: u64 = 2;
+
+pub const VIRTUAL_COMMIT_STEP: u64 = 65536;
+
+pub const VIRTUAL_HUGE_PAGE: u64 = 2097152;
+
+pub const VIRTUAL_VEC_MIN_GROWTH: u64 = 4;
 
 impl Book {
     /// `book_alloc` (`vesper_alloc_book_alloc`).

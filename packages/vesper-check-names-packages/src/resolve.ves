@@ -66,31 +66,28 @@ pub fn ambiguous() -> u32 { 113 }
 
 // Appends bytes `from..to` of `sym`, escaped (`escape_component`): `_`
 // becomes `_1` and `-` becomes `_2`.
+const UNDERSCORE: u8 = b'_';
+const HYPHEN: u8 = b'-';
+
 fn push_escaped(inout loader.{buf, interner}: St, sym: u32, from: u64, to: u64) {
     let (sym_start, sym_end) = loader.interner.span(symbol_from_id(sym));
     let mut run = sym_start +% from;
     let end = sym_start +% to;
-    let mut i = run;
-    loop {
-        if i >= end || i >= sym_end {
-            break;
-        }
-        let byte = match loader.interner.text_byte(i) {
-            Option::Some(byte) => byte,
-            Option::None => 0,
-        };
-        if byte == 95 || byte == 45 {
-            loader.buf.push_str(in loader.interner.text[run..i]);
-            if byte == 95 {
-                loader.buf.push_str(in "_1");
-            } else {
-                loader.buf.push_str(in "_2");
-            }
-            run = inc(i);
-        }
-        i = inc(i);
-    }
     let stop = if end < sym_end { end } else { sym_end };
+    let text = loader.interner.text.as_bytes();
+    while run < stop {
+        let i = match text[run..stop].find_either(UNDERSCORE, HYPHEN) {
+            Option::Some(at) => run +% at,
+            Option::None => break,
+        };
+        loader.buf.push_str(in loader.interner.text[run..i]);
+        if text.try_get(i) == Option::Some(UNDERSCORE) {
+            loader.buf.push_str(in "_1");
+        } else {
+            loader.buf.push_str(in "_2");
+        }
+        run = i +% 1;
+    }
     if run < stop {
         loader.buf.push_str(in loader.interner.text[run..stop]);
     }
@@ -98,7 +95,9 @@ fn push_escaped(inout loader.{buf, interner}: St, sym: u32, from: u64, to: u64) 
 
 // `mangled(name, path, item)`: the escaped components of the package's
 // scope and name, the module path and the item, joined by `__`.
-fn mangle(inout loader: St, module: u32, item: u32) -> u32 {
+// A worker handles runs of names from one module. Cache the escaped
+// package and module path without interning an extra symbol.
+fn module_prefix(inout loader: St, module: u32) {
     let pkg_name = at32(in loader.pkg_name, w(at32(in loader.mod_pkg, w(module))));
     let len = sym_len(in loader, pkg_name);
     // `trim_start_matches('@')`.
@@ -137,6 +136,18 @@ fn mangle(inout loader: St, module: u32, item: u32) -> u32 {
         push_escaped(inout loader, seg, 0, sym_len(in loader, seg));
     }
     loader.buf.push_str(in "__");
+    loader.prefix_module = module;
+    loader.prefix_text.clear();
+    loader.prefix_text.push_str(in loader.buf.as_str());
+}
+
+fn mangle(inout loader: St, module: u32, item: u32) -> u32 {
+    if loader.prefix_module != module {
+        module_prefix(inout loader, module);
+    } else {
+        loader.buf.clear();
+        loader.buf.push_str(in loader.prefix_text.as_str());
+    }
     push_escaped(inout loader, item, 0, sym_len(in loader, item));
     intern_buf(inout loader)
 }

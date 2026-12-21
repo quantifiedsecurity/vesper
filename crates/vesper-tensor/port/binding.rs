@@ -118,6 +118,12 @@ unsafe extern "C" {
     fn vesper_tensor_rms_norm(out: *mut u64, x: *mut u64, weight: *mut u64, epsilon: i64, fail: *mut u64) -> i64;
     fn vesper_tensor_rng_next_f32(result: *mut u64, seed: i64) -> i64;
     fn vesper_tensor_rng_next_u32(result: *mut u64, seed: i64) -> i64;
+    fn vesper_tensor_safetensors_check_tensor_bytes(shape: *mut u64, dtype_bytes: i64, begin: i64, end: i64, data_len: i64, fail: *mut u64) -> i64;
+    fn vesper_tensor_safetensors_check_tiling(offsets: *mut u64, lens: *mut u64, count: i64, header_end: i64, total_len: i64, fail: *mut u64) -> i64;
+    fn vesper_tensor_safetensors_dtype_size(code: i64) -> i64;
+    fn vesper_tensor_safetensors_dtype_weight_format(code: i64) -> i64;
+    fn vesper_tensor_safetensors_header_bounds(bytes: *mut u64, out: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_tensor_safetensors_padded_header_len(raw_len: i64, fail: *mut u64) -> i64;
     fn vesper_tensor_sample(result: *mut u64, probs: *mut u64, logits: *mut u64, temperature_bits: i64, top_p_bits: i64, rng: i64, scratch: *mut u64, fail: *mut u64) -> i64;
     fn vesper_tensor_sample_mult(probs: *mut u64, coin: i64, fail: *mut u64) -> i64;
     fn vesper_tensor_sample_top_p(probs: *mut u64, top_p: i64, coin: i64, scratch: *mut u64, fail: *mut u64) -> i64;
@@ -1124,6 +1130,96 @@ pub fn rng_next_u32(seed: u64) -> (u64, u32) {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_tensor_rng_next_u32(result.as_mut_ptr(), seed as i64) };
     <(u64, u32) as Abi>::get(&result[0..])
+}
+
+/// The errors `safetensors_check_tensor_bytes` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SafetensorsCheckTensorBytesError {
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+    RuntimeError(vesper_port_abi::RuntimeError),
+}
+
+/// Calls `safetensors_check_tensor_bytes` of the Vesper library `tensor` (`vesper_tensor_safetensors_check_tensor_bytes`).
+pub fn safetensors_check_tensor_bytes(shape: &[u64], dtype_bytes: u64, begin: u64, end: u64, data_len: u64) -> Result<u64, SafetensorsCheckTensorBytesError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_tensor_safetensors_check_tensor_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(shape, |view_shape| unsafe { vesper_tensor_safetensors_check_tensor_bytes(view_shape, dtype_bytes as i64, begin as i64, end as i64, data_len as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(SafetensorsCheckTensorBytesError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        2 => Err(SafetensorsCheckTensorBytesError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_tensor_safetensors_check_tensor_bytes"),
+    }
+}
+
+/// Calls `safetensors_check_tiling` of the Vesper library `tensor` (`vesper_tensor_safetensors_check_tiling`).
+pub fn safetensors_check_tiling(offsets: &[u64], lens: &[u64], count: u64, header_end: u64, total_len: u64) -> Result<u64, vesper_port_abi::RuntimeError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_tensor_safetensors_check_tiling` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(offsets, |view_offsets| vesper_port_abi::with_slice(lens, |view_lens| unsafe { vesper_tensor_safetensors_check_tiling(view_offsets, view_lens, count as i64, header_end as i64, total_len as i64, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_tensor_safetensors_check_tiling"),
+    }
+}
+
+/// Calls `safetensors_dtype_size` of the Vesper library `tensor` (`vesper_tensor_safetensors_dtype_size`).
+pub fn safetensors_dtype_size(code: u64) -> u64 {
+    // SAFETY: `vesper_tensor_safetensors_dtype_size` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tensor_safetensors_dtype_size(code as i64) };
+    raw as u64
+}
+
+/// Calls `safetensors_dtype_weight_format` of the Vesper library `tensor` (`vesper_tensor_safetensors_dtype_weight_format`).
+pub fn safetensors_dtype_weight_format(code: u64) -> u64 {
+    // SAFETY: `vesper_tensor_safetensors_dtype_weight_format` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tensor_safetensors_dtype_weight_format(code as i64) };
+    raw as u64
+}
+
+/// The errors `safetensors_header_bounds` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SafetensorsHeaderBoundsError {
+    ArithOverflow(vesper_port_abi::ArithOverflow),
+    RuntimeError(vesper_port_abi::RuntimeError),
+}
+
+/// Calls `safetensors_header_bounds` of the Vesper library `tensor` (`vesper_tensor_safetensors_header_bounds`).
+pub fn safetensors_header_bounds(bytes: &[u8], out: &mut [u64]) -> Result<u64, SafetensorsHeaderBoundsError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_tensor_safetensors_header_bounds` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_tensor_safetensors_header_bounds(view_bytes, view_out, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(SafetensorsHeaderBoundsError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
+        2 => Err(SafetensorsHeaderBoundsError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_tensor_safetensors_header_bounds"),
+    }
+}
+
+/// Calls `safetensors_padded_header_len` of the Vesper library `tensor` (`vesper_tensor_safetensors_padded_header_len`).
+pub fn safetensors_padded_header_len(raw_len: u64) -> Result<u64, vesper_port_abi::ArithOverflow> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_tensor_safetensors_padded_header_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tensor_safetensors_padded_header_len(raw_len as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_tensor_safetensors_padded_header_len"),
+    }
 }
 
 /// The errors `sample` can raise, in status order.

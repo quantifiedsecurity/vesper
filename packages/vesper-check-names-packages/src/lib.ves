@@ -12,8 +12,8 @@
 //
 // Names are interned symbols, and tables are flat
 // rows and `FlatTable`s keyed by packed pairs of `u32`, never `String`
-// maps. Assembly parses each module once to build the tables and once to
-// rename it. The cursor hands each renamed AST to its caller in load order.
+// maps. Assembly retains parsed trees for renaming. Each tree belongs
+// to one worker, and the caller receives renamed modules in load order.
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
@@ -41,7 +41,17 @@ use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::words::put_ast_words;
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{return_vector, take_vector};
+use @vesper/check-data::util::{
+    return_vector,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    stage2_heap_room,
+    stage2_lanes,
+    stage2_release_map,
+    stage2_scratch_map,
+    stage2_take_map,
+    take_vector,
+};
 use self::state::{
     Binding,
     St,
@@ -59,6 +69,7 @@ use self::state::{
     kind_has,
     kind_sugar,
     lo,
+    mark_prior_exports,
     n32,
     no_help,
     none,
@@ -67,12 +78,15 @@ use self::state::{
     put,
     put_decimal,
     put_sym,
+    rename_snapshot,
     st_new,
     w,
 };
 use @vesper/check-data::names::ARRAY_EXPANSION_LIMIT;
 use self::constants::fold_package_constants;
 use self::load::{
+    LARGE_SOURCE_SHARE,
+    PARSE_SOURCE_LIMIT,
     adt_at,
     back,
     begin_module,
@@ -85,6 +99,7 @@ use self::load::{
     fn_at,
     item_at,
     item_name,
+    restore_trees,
     tr,
     variant_name,
 };
@@ -200,6 +215,97 @@ test {
         }
         fixture_word(inout graph, index);
         fixture_string(inout graph, in text);
+    }
+
+    // Put identical variant names in different ranges. A conflicted join
+    // must rebuild fresh trees and replay the ordered diagnostic path.
+    fn compare_assembly(conflict: bool) -> bool {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 8);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "b.ves");
+        fixture_word(inout graph, 128);
+        fixture_string(inout graph, in "c.ves");
+        fixture_word(inout graph, 256);
+        fixture_string(inout graph, in "d.ves");
+        fixture_word(inout graph, 384);
+        fixture_string(inout graph, in "e.ves");
+        fixture_word(inout graph, 512);
+        fixture_string(inout graph, in "f.ves");
+        fixture_word(inout graph, 640);
+        fixture_string(inout graph, in "g.ves");
+        fixture_word(inout graph, 768);
+        fixture_string(inout graph, in "h.ves");
+        fixture_word(inout graph, 896);
+        fixture_word(inout graph, 8);
+        fixture_module(inout graph, 0, in "", in "pub enum First { Shared }");
+        let method = "pub fn method() -> u64 { 42 }";
+        fixture_module(inout graph, 1, in "b", in method);
+        fixture_module(inout graph, 2, in "c", in method);
+        fixture_module(inout graph, 3, in "d", in method);
+        fixture_module(inout graph, 4, in "e", in method);
+        fixture_module(inout graph, 5, in "f", in method);
+        fixture_module(inout graph, 6, in "g", in method);
+        if conflict {
+            fixture_module(inout graph, 7, in "h", in "pub enum Last { Shared }");
+        } else {
+            fixture_module(inout graph, 7, in "h", in "pub enum Last { Unique }");
+        }
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        let mut direct = assembly_begin_bytes(in graph.as_slice());
+        let mut tested = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in direct) != 0 || assembly_parse_errors(in tested) != 0 {
+            return false;
+        }
+        let modules = assemble_all_bytes(inout tested, in graph.as_slice());
+        if modules.len() != 8 {
+            return false;
+        }
+        for i in 0..8 {
+            let Option::Some(expected) = assemble_next_bytes(
+                inout direct,
+                in graph.as_slice(),
+            ) else {
+                return false;
+            };
+            let Option::Some(actual) = modules.try_get(i) else {
+                return false;
+            };
+            let mut left = ChunkSeq::new[u8]();
+            let mut right = ChunkSeq::new[u8]();
+            dump_ast(in expected.ast, inout left);
+            dump_ast(in actual.ast, inout right);
+            if expected.file != actual.file
+                || expected.base != actual.base
+                || !left.as_slice().eq(in right.as_slice())
+            {
+                return false;
+            }
+        }
+        let left = assembly_metadata(sink direct);
+        let right = assembly_metadata(sink tested);
+        if left.public_items.len() != right.public_items.len() {
+            return false;
+        }
+        for i in 0..left.public_items.len() {
+            if left.public_items.try_get(i) != right.public_items.try_get(i) {
+                return false;
+            }
+        }
+        left.diagnostics.is_empty() != conflict
+            && left.diagnostics.as_slice().eq(in right.diagnostics.as_slice())
+            && left.names.len() == right.names.len()
+    }
+
+    fn test_owned_assembly_preserves_order_and_collision_diagnostics() -> bool {
+        compare_assembly(false) && compare_assembly(true)
     }
 
     fn test_import_shells_preserve_empty_slots_and_module_identity() -> bool {
@@ -1113,10 +1219,21 @@ fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImp
             let names_count = w(at32(in loader.use_names_len, use_row));
             for index in 0..names_count {
                 let name_row = names_first +% index;
+                // The import-only graph has empty shells for most modules.
+                // Avoid formatting and discarding an unknown-item diagnostic
+                // for every ordinary import missing from those shells.
+                let name = at32(in loader.import_name, name_row);
+                let item = pair(target, name);
+                if loader.item_kind.get(item) != Option::Some(kind_sugar())
+                    && loader.reexport_kind.get(item) != Option::Some(kind_sugar())
+                    && !loader.constant_items.contains_key(item)
+                {
+                    continue;
+                }
                 let (key, kind) = lookup(
                     inout loader,
                     target,
-                    at32(in loader.import_name, name_row),
+                    name,
                     target == n32(module),
                     in shown,
                     at32(in loader.import_start, name_row),
@@ -1398,6 +1515,273 @@ pub fn assemble_next_bytes(
     Option::Some(assemble_module_bytes(inout assembly.loader, in input, module))
 }
 
+// Each range is a private resolver session. Group adjacent modules by
+// tree size so the join can replay newly interned names in serial order.
+const RENAME_MIN_MODULES: u64 = 8;
+const RENAME_LANE_BYTES: u64 = 512 * 1024 * 1024;
+const RENAME_MODULE_ROOM: u64 = 128 * 1024 * 1024;
+const RENAME_JOIN_ROOM: u64 = 1024 * 1024 * 1024;
+const RENAME_MAX_SOURCE: u64 = 64 * 1024 * 1024;
+const RENAME_LARGE_BYTES: u64 = 896 * 1024 * 1024;
+
+struct RenameInput {
+    first: u64,
+    cache: ChunkSeq[Option[Ast]],
+}
+
+struct Renamed {
+    modules: ChunkSeq[Option[AssembledModule]],
+    names: Interner,
+    globals: FlatTable[u32, u32],
+    qualified: FlatTable[u32, u32],
+    visible: ChunkSeq[u32],
+}
+
+fn rename_cost(in loader: St, module: u64) -> Option[u64] {
+    if let Option::Some(slot) = loader.cached_asts.try_get(module) {
+        if let Option::Some(ast) = slot {
+            return Option::Some(ast.exprs.len() +% ast.types.len() +% ast.m_items.len() +% 1);
+        }
+    }
+    Option::None
+}
+
+fn rename_cuts(in loader: St, width: u64) -> Option[ChunkSeq[u64]] {
+    let n = loader.mod_pkg.len();
+    let mut total: u64 = 0;
+    let mut bytes: u64 = 0;
+    for i in 0..n {
+        let (start, end) = text_range(in loader, i);
+        let len = end -% start;
+        if len > PARSE_SOURCE_LIMIT || (bytes +% len) > RENAME_MAX_SOURCE {
+            return Option::None;
+        }
+        bytes = bytes +% len;
+        total = total +% rename_cost(in loader, i)?;
+    }
+    let mut cuts = ChunkSeq::with_capacity[u64](inc(width));
+    cuts.push(0);
+    let mut done: u64 = 0;
+    for i in 0..n {
+        done = done +% rename_cost(in loader, i)?;
+        while cuts.len() < width && done >= (total *% cuts.len()) / width {
+            cuts.push(i);
+        }
+    }
+    cuts.push(n);
+    Option::Some(cuts)
+}
+
+// Move the cached trees once. A range uses absolute module indices, so
+// its cache starts with empty entries for modules before the range.
+fn split_trees(
+    inout trees: ChunkSeq[Option[Ast]],
+    in cuts: Slice[u64],
+) -> ChunkSeq[Option[RenameInput]] {
+    let mut jobs = ChunkSeq::with_capacity[Option[RenameInput]](cuts.len() -% 1);
+    for i in 1..cuts.len() {
+        let first = cuts.try_get(i -% 1).unwrap_or(0);
+        let end = cuts.try_get(i).unwrap_or(first);
+        let mut cache = ChunkSeq::with_capacity[Option[Ast]](end);
+        for _ in 0..first {
+            cache.push(sink Option::None);
+        }
+        for j in first..end {
+            if let Option::Some(tree) = trees.try_get_mut(j) {
+                cache.push(sink replace(inout tree, sink Option::None));
+            }
+        }
+        jobs.push(sink Option::Some(RenameInput { first, cache }));
+    }
+    trees.clear();
+    jobs
+}
+
+fn rename_part(in loader: St, sink job: Option[RenameInput]) -> Option[Renamed] {
+    let input = job?;
+    let start = input.first;
+    let end = input.cache.len();
+    let mut worker = rename_snapshot(in loader, start);
+    worker.cached_asts = input.cache;
+    let mut modules = ChunkSeq::with_capacity[Option[AssembledModule]](end -% start);
+    for j in start..end {
+        if stage2_heap_room() < RENAME_MODULE_ROOM {
+            return Option::None;
+        }
+        let m = assemble_module_bytes(inout worker, in "".as_bytes(), n32(j));
+        if !worker.diags.is_empty() {
+            return Option::None;
+        }
+        modules.push(sink Option::Some(m));
+    }
+    Option::Some(Renamed {
+        modules,
+        names: worker.interner,
+        globals: worker.globals,
+        qualified: worker.qualified,
+        visible: worker.public_out,
+    })
+}
+
+fn intern_suffix(inout names: Interner, in source: Interner, base: u64) -> ChunkSeq[u32] {
+    let mut ids = ChunkSeq::with_capacity[u32](source.len() -% base);
+    for id in base..source.len() {
+        ids.push(names.intern_symbol_of(in source, symbol_from_id(n32(id))).id());
+    }
+    ids
+}
+
+fn joined_symbol(in ids: Slice[u32], base: u64, local: u32) -> Option[u32] {
+    if w(local) < base {
+        return Option::Some(local);
+    }
+    ids.try_get(w(local) -% base)
+}
+
+fn drain_modules(
+    inout dst: ChunkSeq[AssembledModule],
+    inout src: ChunkSeq[Option[AssembledModule]],
+) -> bool {
+    for i in 0..src.len() {
+        if let Option::Some(slot) = src.try_get_mut(i) {
+            if let Option::Some(value) = replace(inout slot, sink Option::None) {
+                dst.push(sink value);
+                continue;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn join_names(
+    inout loader.{
+        const_flag,
+        constant_items,
+        globals,
+        interner,
+        public_out,
+        qualified,
+        renamed
+    }: St,
+    count: u64,
+    inout parts: ChunkSeq[Option[Renamed]],
+) -> Option[ChunkSeq[AssembledModule]] {
+    let base = loader.interner.len();
+    // The first range starts with the exact serial prefix and assigns
+    // its symbols in order. Its private tables are already the right base.
+    let mut first = match parts.try_get_mut(0) {
+        Option::Some(slot) => replace(inout slot, sink Option::None)?,
+        Option::None => return Option::None,
+    };
+    let mut modules = ChunkSeq::with_capacity[AssembledModule](count);
+    if !drain_modules(inout modules, inout first.modules) {
+        return Option::None;
+    }
+    let mut names = first.names;
+    let mut globals = first.globals;
+    let mut visible = first.visible;
+    let mut qualified = first.qualified;
+    for i in 1..parts.len() {
+        if let Option::Some(slot) = parts.try_get_mut(i) {
+            if let Option::Some(part) = slot {
+                // Locally allocated IDs never escape. ASTs have their own
+                // names, and the package tables use the joined interner.
+                let ids = intern_suffix(inout names, in part.names, base);
+                for j in 0..part.globals.len() {
+                    let (local, file) = part.globals.entry_at(j)?;
+                    let sym = joined_symbol(in ids.as_slice(), base, local)?;
+                    if let Option::Some(prior) = globals.insert(sym, file) {
+                        if prior != file {
+                            return Option::None;
+                        }
+                    }
+                }
+                for j in 0..part.qualified.len() {
+                    let (local, shown) = part.qualified.entry_at(j)?;
+                    let sym = joined_symbol(in ids.as_slice(), base, local)?;
+                    let display = joined_symbol(in ids.as_slice(), base, shown)?;
+                    qualified.insert(sym, display);
+                }
+                for local in part.visible.as_slice() {
+                    visible.push(joined_symbol(in ids.as_slice(), base, local)?);
+                }
+                if !drain_modules(inout modules, inout part.modules) {
+                    return Option::None;
+                }
+                continue;
+            }
+        }
+        return Option::None;
+    }
+    if modules.len() != count {
+        return Option::None;
+    }
+    loader.interner = names;
+    loader.globals = globals;
+    loader.public_out = visible;
+    for i in 0..qualified.len() {
+        if let Option::Some((key, shown)) = qualified.entry_at(i) {
+            loader.qualified.insert(key, shown);
+        }
+    }
+    mark_prior_exports(inout loader, count);
+    Option::Some(modules)
+}
+
+/// Drain a package in load order. A failed speculative rename leaves
+/// the cursor and names unchanged. Rebuild the trees for diagnostics.
+pub fn assemble_all_bytes(
+    inout assembly: Assembly,
+    in input: Slice[u8],
+) -> ChunkSeq[AssembledModule] {
+    let count = assembly_module_count(in assembly);
+    let width = stage2_lanes();
+    let room = stage2_heap_room();
+    let lane_bytes = if input.len() / width > LARGE_SOURCE_SHARE {
+        RENAME_LARGE_BYTES
+    } else {
+        RENAME_LANE_BYTES
+    };
+    if width > 1
+        && count >= RENAME_MIN_MODULES
+        && count >= width
+        && assembly.next_module == 0
+        && assembly.loader.parse_errors == 0
+        && assembly.loader.diags.is_empty()
+        && assembly.loader.lowered_module == none()
+        && room > RENAME_JOIN_ROOM
+        && (room -% RENAME_JOIN_ROOM) / width >= lane_bytes
+    {
+        let scratch = stage2_heap_mark();
+        if let Option::Some(cuts) = rename_cuts(in assembly.loader, width) {
+            let jobs = split_trees(inout assembly.loader.cached_asts, in cuts.as_slice());
+            let mut parts = stage2_take_map[St, RenameInput, Renamed](
+                in assembly.loader,
+                sink jobs,
+                lane_bytes,
+                rename_part,
+            );
+            if let Option::Some(modules) = join_names(inout assembly.loader, count, inout parts) {
+                assembly.next_module = count;
+                return modules;
+            }
+            stage2_heap_reset(scratch);
+            restore_trees(inout assembly.loader, in input);
+        } else {
+            stage2_heap_reset(scratch);
+        }
+    }
+    let mut modules = ChunkSeq::with_capacity[AssembledModule](count -% assembly.next_module);
+    loop {
+        match assemble_next_bytes(inout assembly, in input) {
+            Option::Some(m) => modules.push(sink m),
+            Option::None => break,
+        }
+    }
+    modules
+}
+
 // Open sugar policy data while retaining the resolver for the definition-site
 // effect rows. The no-policy path does not copy the file table.
 pub fn assembly_sugar_policy(in assembly: Assembly) -> Option[(ChunkSeq[u64], ChunkSeq[u64])] {
@@ -1430,7 +1814,7 @@ pub fn assembly_source_size(in assembly: Assembly, module: u64) -> Option[u64] {
 const SOURCE_SEPARATOR: u8 = 10;
 
 pub fn assembly_source(in assembly: Assembly, in input: Slice[u8]) -> Option[String] {
-    let mut text = ChunkSeq::new[u8]();
+    let mut text = ChunkSeq::with_capacity[u8](input.len());
     for i in 0..assembly_module_count(in assembly) {
         let (start, end) = text_range(in assembly.loader, i);
         let file = assembly.loader.mod_file.try_get(i)?;
@@ -1438,15 +1822,115 @@ pub fn assembly_source(in assembly: Assembly, in input: Slice[u8]) -> Option[Str
         if start > end || end > input.len() || base > input.len() {
             return Option::None;
         }
+        if base >= text.len() {
+            text.resize(base, SOURCE_SEPARATOR);
+            text.extend(in input[start..end]);
+            continue;
+        }
         let limit = base +% (end -% start);
         if text.len() < limit {
             text.resize(limit, SOURCE_SEPARATOR);
         }
-        for j in start..end {
-            let _ = text.try_set(base +% (j -% start), input.try_get(j)?);
+        if !text.try_copy_from(base, in input[start..end]) {
+            return Option::None;
         }
     }
-    String::from_utf8(in text.as_slice())
+    source_utf8(sink text)
+}
+
+const SOURCE_MIN_PART: u64 = 256 * 1024;
+const SOURCE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const SOURCE_PART_ROOM: u64 = 128 * 1024 * 1024;
+const CONTINUATION_MASK: u8 = 0xc0;
+const CONTINUATION_BITS: u8 = 0x80;
+const MAX_CONTINUATIONS: u64 = 3;
+
+struct SourceParts {
+    bytes: ChunkSeq[u8],
+    width: u64,
+}
+
+// Don't split a scalar. A longer run of continuation bytes is invalid and
+// will fail validation on one side of the cut, just as in the serial path.
+fn boundary(in src: SourceParts, index: u64) -> u64 {
+    if index == src.width {
+        return src.bytes.len();
+    }
+    let mut at = index *% (src.bytes.len() / src.width);
+    for i in 0..MAX_CONTINUATIONS {
+        if at == 0
+            || (src.bytes.try_get(at).unwrap_or(0) & CONTINUATION_MASK) != CONTINUATION_BITS
+        {
+            break;
+        }
+        at = at -% 1;
+    }
+    at
+}
+
+fn decode_part(in src: SourceParts, index: u64) -> Option[String] {
+    let start = boundary(in src, index);
+    let end = boundary(in src, index +% 1);
+    String::from_utf8(in src.bytes[start..end])
+}
+
+fn source_utf8(sink bytes: ChunkSeq[u8]) -> Option[String] {
+    let width = stage2_lanes();
+    let n = bytes.len();
+    if width <= 1
+        || n / width < SOURCE_MIN_PART
+        || n > SOURCE_MAX_BYTES
+        || stage2_heap_room() / (width +% 1) < SOURCE_PART_ROOM
+    {
+        return String::from_utf8(in bytes.as_slice());
+    }
+    let src = SourceParts { bytes, width };
+    let (parts, ceiling) = stage2_scratch_map[SourceParts, String](
+        in src,
+        width,
+        SOURCE_PART_ROOM,
+        decode_part,
+    );
+    let mut result = String::with_capacity(n);
+    for i in 0..width {
+        if let Option::Some(part) = parts.try_get(i) {
+            if let Option::Some(text) = part {
+                result.push_str(in text.as_str());
+                continue;
+            }
+        }
+        stage2_release_map(ceiling);
+        return Option::None;
+    }
+    stage2_release_map(ceiling);
+    Option::Some(result)
+}
+
+test {
+    fn test_source_utf8_preserves_scalars_and_rejects_bad_continuations() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in "a𐀀b".as_bytes());
+        let mut src = SourceParts { bytes, width: 2 };
+        if boundary(in src, 1) != 1 {
+            return false;
+        }
+        let left = match decode_part(in src, 0) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        let right = match decode_part(in src, 1) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        if !left.as_bytes().eq(in "a".as_bytes()) || !right.as_bytes().eq(in "𐀀b".as_bytes()) {
+            return false;
+        }
+        let _ = src.bytes.try_set(3, 0);
+        match decode_part(in src, 0) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
 }
 
 // Resolve the synthetic signature's effect row without adding the signature

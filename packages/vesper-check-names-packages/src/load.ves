@@ -60,7 +60,10 @@ use @vesper/check-data::util::{
     stage2_heap_limit,
     stage2_heap_mark,
     stage2_heap_reset,
+    stage2_heap_room,
     stage2_heap_swap,
+    stage2_lanes,
+    stage2_map,
     take_vector,
 };
 use self::constants::collect_constants;
@@ -389,9 +392,7 @@ pub fn tr(inout loader.{ast_to_global, interner}: St, in ast: Ast, sym: u32) -> 
     if cached != none() && cached != 0 {
         return cached -% 1;
     }
-    let mut text = String::new();
-    ast.names.resolve_into(symbol_from_id(sym), inout text);
-    let global = intern_str(inout loader, in text);
+    let global = loader.interner.intern_symbol_of(in ast.names, symbol_from_id(sym)).id();
     if index >= loader.ast_to_global.len() {
         loader.ast_to_global.resize(inc(index), 0);
     }
@@ -411,9 +412,7 @@ pub fn back(
         },
         Option::None => {},
     }
-    let mut text = String::new();
-    loader.interner.resolve_into(symbol_from_id(global), inout text);
-    let ast_sym = ast.names.intern(in text).id();
+    let ast_sym = ast.names.intern_symbol_of(in loader.interner, symbol_from_id(global)).id();
     loader.global_to_ast.insert(global, ast_sym);
     let index = w(ast_sym);
     if index >= loader.ast_to_global.len() {
@@ -658,6 +657,111 @@ pub fn collect_all(inout loader: St, in input: Str) {
 
 const PARSE_AST_SLAB_BYTES: u64 = 256 * 1024 * 1024;
 
+// Keep enough space above the compact trees for a single live parse.
+const PARSE_LANE_BYTES: u64 = PARSE_AST_SLAB_BYTES * 2;
+const PARSE_WORK_BYTES: u64 = 384 * 1024 * 1024;
+pub const PARSE_SOURCE_LIMIT: u64 = 768 * 1024;
+const PARSE_LARGE_BYTES: u64 = PARSE_LANE_BYTES + PARSE_AST_SLAB_BYTES;
+// Above this share the retained trees can crowd out the last live
+// parse. Renaming must also retain the larger symbol and AST tables.
+pub const LARGE_SOURCE_SHARE: u64 = 6 * 1024 * 1024;
+const PARSE_TREE_ROOM: u64 = PARSE_AST_MIN_ROOM * 2;
+const MIN_PARSE_MODULES: u64 = 8;
+
+// Import shells contain only the module's use statements.
+const IMPORT_LANE_BYTES: u64 = 192 * 1024 * 1024;
+const IMPORT_WORK_BYTES: u64 = 128 * 1024 * 1024;
+const IMPORT_SOURCE_LIMIT: u64 = 64 * 1024;
+
+copy struct ParseSource {
+    start: u64,
+    end: u64,
+    defer_constants: bool,
+}
+
+struct ParseBatch {
+    work_bytes: u64,
+    sources: ChunkSeq[ParseSource],
+    bytes: ChunkSeq[u8],
+}
+
+// The parser, symbol map and diagnostics are local to the invocation.
+// Keep only a successful AST in the lane. Failed parses run in the ordered
+// collector so diagnostics always see the original module and file IDs.
+fn parse_module(in batch: ParseBatch, module: u64) -> Option[Ast] {
+    let mark = stage2_heap_mark();
+    if stage2_heap_room() < batch.work_bytes {
+        return Option::None;
+    }
+    if let Option::Some(source) = batch.sources.try_get(module) {
+        if source.start == source.end {
+            return Option::None;
+        }
+        let bytes = batch.bytes.as_slice();
+        let mut cursor = mark;
+        let end = mark +% PARSE_TREE_ROOM;
+        let _ = stage2_heap_swap(end);
+        let lowered = lower_package_source_perm(
+            in bytes[source.start..source.end],
+            inout cursor,
+            end,
+            source.defer_constants,
+        );
+        if cursor < end && lowered.p.d.code.is_empty() {
+            stage2_heap_reset(cursor);
+            return Option::Some(lowered.ast);
+        }
+        stage2_heap_reset(mark);
+    }
+    Option::None
+}
+
+fn parse_modules(in loader: St, in input: Slice[u8], retain: bool) -> ChunkSeq[Option[Ast]] {
+    let n = loader.mod_pkg.len();
+    let lanes = stage2_lanes();
+    let lane_bytes = if !retain {
+        IMPORT_LANE_BYTES
+    } else if input.len() / lanes > LARGE_SOURCE_SHARE {
+        PARSE_LARGE_BYTES
+    } else {
+        PARSE_LANE_BYTES
+    };
+    let work_bytes = if retain {
+        PARSE_WORK_BYTES
+    } else {
+        IMPORT_WORK_BYTES
+    };
+    let limit = if retain {
+        PARSE_SOURCE_LIMIT
+    } else {
+        IMPORT_SOURCE_LIMIT
+    };
+    if lanes <= 1 || n < MIN_PARSE_MODULES || stage2_heap_room() / lanes < lane_bytes {
+        return ChunkSeq::new[Option[Ast]]();
+    }
+    let mut sources = ChunkSeq::with_capacity[ParseSource](n);
+    let mut bytes = ChunkSeq::with_capacity[u8](input.len());
+    for module in 0..n {
+        let base = bytes.len();
+        if n32(module) != loader.lowered_module
+            && at32(in loader.mod_pkg, module) != loader.tests_package
+        {
+            let start = loader.mod_text_start.try_get(module).unwrap_or(0);
+            let end = loader.mod_text_end.try_get(module).unwrap_or(0);
+            if end > start && end <= input.len() && (end -% start) <= limit {
+                bytes.extend(in input[start..end]);
+            }
+        }
+        sources.push(ParseSource {
+            start: base,
+            end: bytes.len(),
+            defer_constants: loader.sugar_row.contains_key(n32(module)),
+        });
+    }
+    let batch = ParseBatch { sources, bytes, work_bytes };
+    stage2_map(in batch, n, lane_bytes, parse_module)
+}
+
 pub fn collect_all_bytes(inout loader: St, in input: Slice[u8]) {
     collect_modules_bytes(inout loader, in input, true);
 }
@@ -670,14 +774,27 @@ pub fn collect_imports_bytes(inout loader: St, in input: Slice[u8]) {
 }
 
 fn collect_modules_bytes(inout loader: St, in input: Slice[u8], retain: bool) {
+    // Parsing is independent even for an import-only graph. Only this
+    // loop interns names and assigns row IDs, in module order.
+    let mut parsed = parse_modules(in loader, in input, retain);
     if retain {
         loader.cached_asts.reserve(loader.mod_pkg.len());
     }
     let empty = ast_new();
-    let has_perm = stage2_heap_mark() != 0;
     let mut ast_perm: u64 = 0;
     let mut ast_perm_end: u64 = 0;
     for module in 0..loader.mod_pkg.len() {
+        if let Option::Some(slot) = parsed.try_get_mut(module) {
+            if let Option::Some(tree) = replace(inout slot, sink Option::None) {
+                begin_module(inout loader);
+                collect(inout loader, in tree, n32(module));
+                collect_constants(inout loader, in tree, n32(module));
+                if retain {
+                    loader.cached_asts.push(sink Option::Some(tree));
+                }
+                continue;
+            }
+        }
         let maybe_start = loader.mod_text_start.try_get(module);
         let maybe_end = loader.mod_text_end.try_get(module);
         let (start, end) = match maybe_start {
@@ -709,33 +826,15 @@ fn collect_modules_bytes(inout loader: St, in input: Slice[u8], retain: bool) {
             collect(inout loader, in empty, n32(module));
             continue;
         }
-        let defer_constants = loader.sugar_row.contains_key(n32(module));
-        let lowered = if at32(in loader.mod_pkg, module) == loader.tests_package {
-            match String::from_utf8(in input[start..end]) {
-                Option::Some(text) => lower_package_source_tests(in text.as_str(), defer_constants),
-                Option::None => lower_source(in ""),
-            }
-        } else {
-            // Keep earlier ASTs in place. Once their slab is full, a fresh
-            // slab lets subsequent parses keep reclaiming their scratch.
-            if has_perm && (ast_perm_end -% ast_perm) < PARSE_AST_MIN_ROOM {
-                let top = stage2_heap_mark();
-                let limit = stage2_heap_limit();
-                if limit > top && (limit -% top) > PARSE_AST_SLAB_BYTES {
-                    // Cached ASTs still own the previous slab. Advance the
-                    // heap before parsing into a fresh, disjoint range.
-                    ast_perm = top;
-                    ast_perm_end = top +% PARSE_AST_SLAB_BYTES;
-                    let _ = stage2_heap_swap(ast_perm_end);
-                }
-            }
-            lower_package_source_perm(
-                in input[start..end],
-                inout ast_perm,
-                ast_perm_end,
-                defer_constants,
-            )
-        };
+        let lowered = parse_source(
+            in loader,
+            in input,
+            module,
+            start,
+            end,
+            inout ast_perm,
+            inout ast_perm_end,
+        );
         loader.parse_errors = loader.parse_errors +% lowered.p.d.code.len();
         if !lowered.p.d.code.is_empty() {
             loader.failed_modules.push(n32(module));
@@ -751,6 +850,68 @@ fn collect_modules_bytes(inout loader: St, in input: Slice[u8], retain: bool) {
             // loader. Only the parse slab is reusable, never its tables.
             ast_perm = ast_perm_end -% PARSE_AST_SLAB_BYTES;
         }
+    }
+}
+
+// Share the package's constant and test policies between collection and
+// an ordered retry. Any retained trees occupy disjoint permanent slabs.
+fn parse_source(
+    in loader: St,
+    in input: Slice[u8],
+    module: u64,
+    start: u64,
+    end: u64,
+    inout ast_perm: u64,
+    inout ast_perm_end: u64,
+) -> L {
+    let defer_constants = loader.sugar_row.contains_key(n32(module));
+    if at32(in loader.mod_pkg, module) == loader.tests_package {
+        match String::from_utf8(in input[start..end]) {
+            Option::Some(text) => lower_package_source_tests(in text.as_str(), defer_constants),
+            Option::None => lower_source(in ""),
+        }
+    } else {
+        // Keep earlier ASTs in place. Once their slab is full, a fresh
+        // slab lets subsequent parses keep reclaiming their scratch.
+        if stage2_heap_mark() != 0 && (ast_perm_end -% ast_perm) < PARSE_AST_MIN_ROOM {
+            let top = stage2_heap_mark();
+            let limit = stage2_heap_limit();
+            if limit > top && (limit -% top) > PARSE_AST_SLAB_BYTES {
+                // Cached ASTs still own the previous slab. Advance the
+                // heap before parsing into a fresh, disjoint range.
+                ast_perm = top;
+                ast_perm_end = top +% PARSE_AST_SLAB_BYTES;
+                let _ = stage2_heap_swap(ast_perm_end);
+            }
+        }
+        lower_package_source_perm(
+            in input[start..end],
+            inout ast_perm,
+            ast_perm_end,
+            defer_constants,
+        )
+    }
+}
+
+// Only a package assembled entirely from source can transfer its trees
+// to speculative rename workers. The frozen name tables already contain
+// all declarations. Do not collect them again on a failed join.
+pub fn restore_trees(inout loader: St, in input: Slice[u8]) {
+    let mut ast_perm: u64 = 0;
+    let mut ast_perm_end: u64 = 0;
+    for module in 0..loader.mod_pkg.len() {
+        let start = loader.mod_text_start.try_get(module).unwrap_or(0);
+        let end = loader.mod_text_end.try_get(module).unwrap_or(0);
+        let lowered = parse_source(
+            in loader,
+            in input,
+            module,
+            start,
+            end,
+            inout ast_perm,
+            inout ast_perm_end,
+        );
+        loader.cached_asts.push(sink Option::Some(lowered.ast));
     }
 }
 

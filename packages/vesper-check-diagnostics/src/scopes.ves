@@ -30,7 +30,7 @@ use @vesper/ast::{
 use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-core-typing::exprs::Ck;
 use @vesper/check-core-typing::regions::region_active;
-use @vesper/check-data::util::{return_vector, take_vector};
+use @vesper/check-data::util::{find_byte, identifier_end, return_vector, take_vector};
 use @vesper/check-data::world::profile_vector;
 use self::effects::isa_profile_uses;
 
@@ -380,57 +380,97 @@ fn used_outside(
     outside_uses(in a, in items, in source, in word, name, receiver, label, bracketed, true) != 0
 }
 
-// Whether the source declares a constant named `word` (`const WORD: u32 = 5;`).
-// A constant is a value: a use of its name in a function body is not an
-// unknown type, whichever generic parameter of another function shares it.
-fn const_declared(in source: Slice[u8], in word: Slice[u8]) -> bool {
-    let keyword = CONST_KEYWORD_SPACED.as_bytes();
-    let head = keyword.len();
-    for at in 0..source.len() {
-        let end = at +% head +% word.len();
-        if end < source.len()
-            && byte_at(in source, end) == COLON
-            && (at == 0
-                || byte_at(in source, at -% 1) == NEWLINE
-                || byte_at(in source, at -% 1) == SPACE)
-            && same_bytes(in source, at, in keyword)
-            && same_bytes(in source, at +% head, in word)
-        {
-            return true;
+// Check a declaration header immediately before a candidate name. The
+// header starts at the beginning of the source or after a space or newline.
+fn preceded_by(in source: Slice[u8], pos: u64, in header: Str) -> bool {
+    if pos < header.len() {
+        return false;
+    }
+    let at = pos -% header.len();
+    source[at..pos].eq(in header.as_bytes())
+        && (at == 0
+            || byte_at(in source, at -% 1) == NEWLINE
+            || byte_at(in source, at -% 1) == SPACE)
+}
+
+// A generic may share its name with a constant or a type pruned from the
+// world. Look for the name once, then check all applicable headers there.
+fn declared_name(in source: Slice[u8], in word: Slice[u8]) -> bool {
+    let n = source.len();
+    let first = byte_at(in word, 0);
+    let mut at: u64 = 0;
+    while at < n {
+        if !word.is_empty() {
+            at = find_byte(in source, at, n, first);
         }
+        let end = at +% word.len();
+        if end >= n {
+            return false;
+        }
+        if source[at..end].eq(in word) {
+            let next = byte_at(in source, end);
+            if next == COLON && preceded_by(in source, at, in CONST_KEYWORD_SPACED) {
+                return true;
+            }
+            if !ident_byte(next)
+                && (preceded_by(in source, at, in STRUCT_HEADER)
+                    || preceded_by(in source, at, in ENUM_HEADER))
+            {
+                return true;
+            }
+        }
+        at = at +% 1;
     }
     false
 }
 
-// Whether the source declares a struct or enum named `word` (`pub copy struct T {`),
-// even where the module's world no longer holds it (an item of a dependency the
-// program never reaches is pruned). A use of the name is then that type, whichever
-// generic parameter of another function shares it.
-fn type_declared(in source: Slice[u8], in word: Slice[u8]) -> bool {
-    for at in 0..source.len() {
-        if at != 0
-            && byte_at(in source, at -% 1) != NEWLINE
-            && byte_at(in source, at -% 1) != SPACE
-        {
-            continue;
-        }
-        if header_names(in source, at, in STRUCT_HEADER.as_bytes(), in word)
-            || header_names(in source, at, in ENUM_HEADER.as_bytes(), in word)
-        {
-            return true;
-        }
+test {
+    fn test_alias_candidates_require_a_use() -> bool {
+        let name = "T".as_bytes();
+        aliased_by_use(in "use a::{B as\n T};".as_bytes(), in name)
+            && !aliased_by_use(in "// use a::{B as T};\n".as_bytes(), in name)
+            && !aliased_by_use(in "use a::{B as TT};".as_bytes(), in name)
+            && !aliased_by_use(in "let s = b as T;".as_bytes(), in name)
     }
-    false
-}
 
-// Whether `keyword` (a declaration header such as `struct `) stands at `at`, followed
-// by exactly the name `word`.
-fn header_names(in source: Slice[u8], at: u64, in keyword: Slice[u8], in word: Slice[u8]) -> bool {
-    let end = at +% keyword.len() +% word.len();
-    end < source.len()
-        && same_bytes(in source, at, in keyword)
-        && same_bytes(in source, at +% keyword.len(), in word)
-        && !ident_byte(byte_at(in source, end))
+    fn test_outside_uses_skips_partial_words_and_trivia() -> bool {
+        let a = @vesper/ast::ast_new();
+        let source = "use a::{B as T};\n// T\n\"T\\\" T\"\nxT TT T path::T T\n";
+        let low = "x1 10 1 1x 1";
+        outside_uses(
+            in a,
+            in a,
+            in source.as_bytes(),
+            in "T".as_bytes(),
+            NONE32,
+            false,
+            false,
+            false,
+            false,
+        )
+            == 2
+            && outside_uses(
+                in a,
+                in a,
+                in low.as_bytes(),
+                in "1".as_bytes(),
+                NONE32,
+                false,
+                false,
+                false,
+                false,
+            )
+                == 2
+    }
+
+    fn test_generic_name_declaration_boundaries() -> bool {
+        let name = "T".as_bytes();
+        declared_name(in "const T: u32 = 5;".as_bytes(), in name)
+            && declared_name(in "pub copy struct T {".as_bytes(), in name)
+            && declared_name(in "T\nenum T[A]".as_bytes(), in name)
+            && !declared_name(in "struct TT { enum T2 { const T = 1".as_bytes(), in name)
+            && !declared_name(in "xstruct T { enum T".as_bytes(), in name)
+    }
 }
 
 // Whether the word at `at` begins a line inside a type declaration: a variant
@@ -567,6 +607,22 @@ fn in_pruned_item(in items: Ast, in source: Slice[u8], at: u64) -> bool {
     false
 }
 
+// Only the name, the use keyword, comments, strings and brackets can
+// affect the scope walk. In particular, an arbitrary identifier can be
+// skipped as long as an interior match cannot start another identifier.
+const CLASS_HALF: u8 = 64;
+
+fn class_bit(c: u8) -> u64 {
+    wrapping_shl_u64(1, widen_u32(c % CLASS_HALF))
+}
+
+fn next_candidate(in source: Slice[u8], at: u64, lo: u64, hi: u64) -> u64 {
+    match source[at..source.len()].find_not_in(lo, hi, true) {
+        Option::Some(i) => at +% i,
+        Option::None => source.len(),
+    }
+}
+
 // How many times `word` occurs in the source, outside comments and strings,
 // where no declaration declares `name` (the count stops at the first one when
 // `first_only`).
@@ -581,6 +637,20 @@ fn outside_uses(
     bracketed: bool,
     first_only: bool,
 ) -> u64 {
+    let first = byte_at(in word, 0);
+    if !ident_byte(first) {
+        return 0;
+    }
+    let mut lo = class_bit(SLASH) | class_bit(QUOTE);
+    let mut hi = class_bit(byte_at(in USE_KEYWORD.as_bytes(), 0));
+    if bracketed || label {
+        hi = hi | class_bit(OPEN_BRACKET) | class_bit(CLOSE_BRACKET);
+    }
+    if first < CLASS_HALF {
+        lo = lo | class_bit(first);
+    } else {
+        hi = hi | class_bit(first);
+    }
     let mut uses: u64 = 0;
     let mut at: u64 = 0;
     // The depth of `[ ]` around `at`: a row variable is spelled only inside
@@ -591,29 +661,27 @@ fn outside_uses(
         if at >= source.len() {
             break;
         }
+        at = next_candidate(in source, at, ~lo, ~hi);
+        if at >= source.len() {
+            break;
+        }
         let c = byte_at(in source, at);
         if c == SLASH && byte_at(in source, at +% 1) == SLASH {
-            for step in 0..source.len() {
-                if at >= source.len() || byte_at(in source, at) == NEWLINE {
-                    break;
-                }
-                at = at +% 1;
-            }
+            at = find_byte(in source, at, source.len(), NEWLINE);
             continue;
         }
         if c == QUOTE {
             at = at +% 1;
-            for step in 0..source.len() {
-                if at >= source.len() {
+            while at < source.len() {
+                let next = match source[at..source.len()].find_either(QUOTE, BACKSLASH) {
+                    Option::Some(offset) => at +% offset,
+                    Option::None => return uses,
+                };
+                at = next +% 1;
+                if byte_at(in source, next) == QUOTE {
                     break;
                 }
-                let d = byte_at(in source, at);
                 at = at +% 1;
-                if d == BACKSLASH {
-                    at = at +% 1;
-                } else if d == QUOTE {
-                    break;
-                }
             }
             continue;
         }
@@ -626,21 +694,18 @@ fn outside_uses(
             at = at +% 1;
             continue;
         }
-        let from = at;
-        for k in from..source.len() {
-            if !ident_byte(byte_at(in source, k)) {
-                break;
-            }
-            at = k +% 1;
+        if at != 0 && ident_byte(byte_at(in source, at -% 1)) {
+            at = at +% 1;
+            continue;
         }
+        let from = at;
+        at = identifier_end(in source, from);
         // A `use` declaration names items and their aliases (`use a::{B as T}`),
         // not types this module writes.
         if (at -% from) == USE_KEYWORD.len()
             && same_bytes(in source, from, in USE_KEYWORD.as_bytes())
         {
-            while at < source.len() && byte_at(in source, at) != SEMICOLON {
-                at = at +% 1;
-            }
+            at = find_byte(in source, at, source.len(), SEMICOLON);
             continue;
         }
         if (at -% from) == word.len()
@@ -691,10 +756,45 @@ fn after_eff_keyword(in source: Slice[u8], k: u64) -> bool {
         && (k == eff.len() || !ident_byte(byte_at(in source, k -% eff.len() -% 1)))
 }
 
+// The import scanner accepts arbitrary punctuation between 'as' and
+// the alias. Only run it if the preceding identifier could be 'as'.
+fn possible_alias(in source: Slice[u8], in word: Slice[u8]) -> bool {
+    let n = source.len();
+    let first = byte_at(in word, 0);
+    let keyword = AS_KEYWORD.as_bytes();
+    let mut at: u64 = 0;
+    while at < n {
+        let pos = find_byte(in source, at, n, first);
+        if pos == n {
+            return false;
+        }
+        at = pos +% 1;
+        if !same_bytes(in source, pos, in word)
+            || ident_byte(byte_at(in source, pos +% word.len()))
+        {
+            continue;
+        }
+        let mut end = pos;
+        while end > 0 && !ident_byte(byte_at(in source, end -% 1)) {
+            end = end -% 1;
+        }
+        if end >= keyword.len()
+            && (end == keyword.len() || !ident_byte(byte_at(in source, end -% keyword.len() -% 1)))
+            && source[(end -% keyword.len())..end].eq(in keyword)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether a `use` declaration of `source` renames an item to `word`
 // (`use a::{B as T}`): the word then names that item outside every generic
 // that declares it, as a path (`T::Variant`) or a type.
 fn aliased_by_use(in source: Slice[u8], in word: Slice[u8]) -> bool {
+    if !possible_alias(in source, in word) {
+        return false;
+    }
     let as_word = AS_KEYWORD.as_bytes();
     let mut at: u64 = 0;
     for guard in 0..source.len() {
@@ -1018,18 +1118,14 @@ fn unscoped(
             return false;
         }
     }
-    if aliased_by_use(in b, in word) {
-        return false;
-    }
-    if !tail && const_declared(in b, in word) {
-        return false;
-    }
-    if !tail && type_declared(in b, in word) {
+    if !tail && declared_name(in b, in word) {
         return false;
     }
     let self_word = SELF_TYPE.as_bytes();
     let receiver = !tail && word.len() == self_word.len() && same_bytes(in word, 0, in self_word);
+    // Only an otherwise unscoped occurrence needs an import search.
     used_outside(in a, in items, in b, in word, name, receiver, false, tail)
+        && !aliased_by_use(in b, in word)
 }
 
 fn effect_node(in a: Ast, i: u32) -> EffectNode {

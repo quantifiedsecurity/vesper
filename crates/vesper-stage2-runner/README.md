@@ -86,6 +86,105 @@ Epoch interruption (needed so a trap in one thread stops the others) costs
 about 20% of single-threaded speed, so the engine enables it only for modules
 that import `wasi.thread-spawn`.
 
+## Checking compiler bootstrap across worker counts
+
+From the repository root with Wasmtime on PATH and the seed materialized
+by Git LFS, run
+
+```sh
+cargo build --locked --release -p vesper-stage2-runner
+aspect bootstrap stage2 -- worker-bootstrap bootstrap/stage2-seed/stage2.wasm 4 target/bootstrap-four
+```
+
+The count (1, 2 or 4) includes the calling thread. The seed builds
+`stage2_a.wasm`, whose backend emits `builder.wasm` with room for three
+background workers. The runner uses the requested count for both builds.
+The builder writes `stage2.wasm`, which builds `stage3.wasm`. The command
+checks that these three threaded core modules and their symbol files
+are byte-identical. Keep the seed outside the work directory.
+
+Use `all` as the count to check the same builder with 1, 2 and 4 threads.
+This requires the worker host. The task compares Wasm and symbols across
+counts as well as between stages. Results go in `threads-1`, `threads-2`
+and `threads-4` under the work directory. Set `VESPER_STAGE2_SAMPLE_MS` to
+a positive interval in milliseconds to record CPU and memory samples.
+
+The worker bootstrap passes `--cache` to the runner to use Wasmtime's
+local compilation cache. Set `VESPER_STAGE2_CACHE=0` for a cold run of
+the worker host. Direct runner invocations opt in with `--cache`. Use
+a trusted cache directory. Cache hits reuse machine code only. Every
+invocation still runs the compiler on the current sources.
+
+For another local check, use the trusted `builder.wasm` in the same work
+directory to skip both serial setup builds.
+
+```sh
+aspect bootstrap stage2 -- worker-bootstrap --reuse 4 target/bootstrap-four
+VESPER_STAGE2_SAMPLE_MS=150 aspect bootstrap stage2 -- worker-bootstrap --reuse all target/bootstrap-four
+```
+
+This requires the runner. It keeps the builder intact and replaces the
+two stage outputs. Stage 2 may differ from the builder after source edits.
+The task requires identical Wasm and symbol files from Stages 2 and 3.
+After a backend change that affects the fixed point, bootstrap from the
+seed to rebuild the builder.
+
+`VESPER_STAGE2_JOBS` controls how many threads run the compiler, including
+the main thread. Its range is 1 through the compiler's built-in capacity.
+`VESPER_STAGE2_THREADS` sets the background worker count of the generated
+module. Leaving it unset produces an ordinary component even when a
+threaded compiler builds it.
+
+Workers scan and expand modules, parse them, resolve names and check
+function bodies. They also lower syntax, infer integer facts, check ownership, lower
+place IR and emit Wasm. The caller participates in each phase. Workers
+read frozen inputs, keep private mutable tables and publish results in
+distinct slots. Each rename job takes ownership of its parsed trees. A
+conflicting rename rebuilds them for ordered diagnostics. The
+coordinator merges names, types and effect rows in
+declaration order. Wasm workers claim functions as they finish. The
+coordinator defines them in plan order and resolves literal addresses and
+helper references. Nested work stays local. Small inputs, insufficient
+arena space and incomplete jobs use the direct path.
+
+`VESPER_STAGE2_RUNNER` selects a runner executable by path. When the
+runner is absent or `VESPER_STAGE2_SERIAL` is set, the command builds and
+checks ordinary components serially. Compilation failures, missing output
+and mismatches fail the check. The worker path retains epoch interruption
+for trap handling.
+
+Stage 2 writes errors to `.err.txt` even when the WASI entry point
+returns success. This includes invalid values of `VESPER_STAGE2_JOBS`.
+Heap measurements vary by worker count and appear in the `.stage`
+progress log when symbols are enabled.
+
+The runner accepts `--rebuild HOST_MODULE GUEST_OUTPUT` before the module
+and `PACKAGE OUTPUT ENTRY` after it. `HOST_MODULE` names the first build's
+output on the host. The runner compares that entire file with its input
+before reusing the compiled code. Stage 3 starts with fresh memories,
+stores and workers and writes to `GUEST_OUTPUT` in the guest filesystem.
+With `--next-stage` in place of `--rebuild`, a mismatch causes the
+runner to compile the new file and run it with the same engine settings.
+Only use this option with a trusted compiler and build directory.
+The bootstrap task checks both the Wasm and the symbol files.
+
+On Linux, `worker-bootstrap` passes `--huge-pages` to request transparent
+huge pages as the shared heap grows. The kernel can decline the request.
+This can reduce page faults and increase resident memory. Set
+`VESPER_STAGE2_HUGE_PAGES=0` to disable it. The flag has no effect on
+other platforms.
+
+`--report` prints one record per execution. `elapsed_ms` includes engine
+setup and JIT compilation or cache loading (`compile_ms`). The second record includes a
+new compilation only when `--next-stage` reads different bytes. On Unix,
+`compile_cpu_ms` and `execution_cpu_ms` count process
+CPU time for compilation and execution separately. Divide
+`execution_cpu_ms` by `elapsed_ms - compile_ms` for average cores used.
+Peak RSS is the process high-water mark across both builds.
+`--sample-ms 150` reports cumulative execution time and CPU time about
+every 150 ms, plus current RSS on Linux. Differences between consecutive
+samples within a build show how core use varies during execution.
+
 ## Building a module that uses the threads
 
 A program asks for the threaded output at build time:
@@ -104,4 +203,4 @@ A program asks for the threaded output at build time:
   Cranelift component composed in (`//:port_builder_threaded`).
 
 The runner serves such a module's imports itself; pass `--max-threads` at
-least `N`. A program with no `parallel_for` starts no worker.
+least `N`. The pool starts on its first parallel job.

@@ -76,44 +76,11 @@ impl UmemConfig {
         }
     }
 
-    #[cfg(feature = "vesper-port")]
     pub fn validate(&self) -> Result<(), UmemError> {
         if let Some(code) = crate::binding::config_validate(*self) {
             return Err(UmemError::InvalidConfig(crate::port_error::config_message(
                 code,
             )));
-        }
-        self.umem_len()?;
-        Ok(())
-    }
-
-    #[cfg(not(feature = "vesper-port"))]
-    pub fn validate(&self) -> Result<(), UmemError> {
-        let bad = |why| Err(UmemError::InvalidConfig(why));
-        if self.frame_count == 0 || self.frame_count > MAX_FRAMES {
-            return bad(FRAME_COUNT_MESSAGE);
-        }
-        if !self.frame_size.is_power_of_two()
-            || !(MIN_FRAME_SIZE..=MAX_FRAME_SIZE).contains(&self.frame_size)
-        {
-            return bad(FRAME_SIZE_MESSAGE);
-        }
-        match self.frame_size.checked_sub(self.headroom) {
-            Some(payload) if payload >= MIN_FRAME_PAYLOAD => {}
-            _ => return bad(HEADROOM_MESSAGE),
-        }
-        for size in [
-            self.fill_size,
-            self.rx_size,
-            self.tx_size,
-            self.completion_size,
-        ] {
-            if !size.is_power_of_two() || size > MAX_RING_SIZE {
-                return bad(RING_SIZE_MESSAGE);
-            }
-        }
-        if self.fill_size < self.frame_count {
-            return bad(FILL_RING_MESSAGE);
         }
         self.umem_len()?;
         Ok(())

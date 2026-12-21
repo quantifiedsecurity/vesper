@@ -524,7 +524,7 @@ impl Types {
     }
 
     pub fn node(in self, ty: u32) -> TypeNode {
-        match self.nodes.try_get(w(ty)) {
+        match self.nodes.try_get(widen_u64(ty)) {
             Option::Some(node) => node,
             Option::None =>
                 TypeNode { kind: TyKind::Infer, mode: 0, name: 0, a: 0, n: 0, r: 0, r2: 0, lit: 0 },
@@ -557,10 +557,10 @@ impl Types {
     // Argument `i` of a Named or Tuple type (parameter type of a function).
     pub fn arg(in self, ty: u32, i: u64) -> u32 {
         let node = self.node(ty);
-        if i >= w(node.n) {
+        if i >= widen_u64(node.n) {
             return NONE32;
         }
-        u32_at(in self.items, add(w(node.a), i))
+        u32_at(in self.items, widen_u64(node.a) +% i)
     }
 
     pub fn param_pass(in self, ty: u32, i: u64) -> u8 {
@@ -1507,6 +1507,22 @@ pub fn substitute(inout types: Types, ty: u32, in vars: Vars) -> u32 {
     if node.n == 0 && node.kind != TyKind::Fn && node.kind != TyKind::Row {
         return substitute_leaf(node, ty, in vars);
     }
+    // A unary or binary application can intern its transformed children
+    // directly. Larger shapes still share the traversal's scratch vectors.
+    if (node.kind == TyKind::Named || node.kind == TyKind::Tuple) && node.n <= PAIR_ARITY {
+        let first = substitute(inout types, u32_at(in types.items, w(node.a)), in vars);
+        let second = if node.n == PAIR_ARITY {
+            substitute(inout types, u32_at(in types.items, inc(w(node.a))), in vars)
+        } else {
+            0
+        };
+        let name = if node.kind == TyKind::Named {
+            node.name
+        } else {
+            0
+        };
+        return types.small_type(node.kind, name, node.n, first, second);
+    }
     // The backend can rewind the heap on an interning hit. Keep scratch
     // for this traversal local so a hit never changes the Types record.
     let mut work = work_vectors();
@@ -1744,6 +1760,17 @@ pub fn default_type(inout types: Types, ty: u32) -> u32 {
             return types.named0(name);
         }
         return ty;
+    }
+    // A unary or binary application can intern its transformed children
+    // directly. Larger shapes still share the traversal's scratch vectors.
+    if (node.kind == TyKind::Named || node.kind == TyKind::Tuple) && node.n <= PAIR_ARITY {
+        let first = default_type(inout types, u32_at(in types.items, w(node.a)));
+        let second = if node.n == PAIR_ARITY {
+            default_type(inout types, u32_at(in types.items, inc(w(node.a))))
+        } else {
+            0
+        };
+        return types.small_type(node.kind, node.name, node.n, first, second);
     }
     let mut work = work_vectors();
     default_with(inout types, ty, inout work)

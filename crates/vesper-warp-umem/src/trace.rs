@@ -180,7 +180,7 @@ pub struct Transition {
     pub chunk: u32,
 }
 
-#[cfg(all(test, feature = "vesper-port"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::binding;

@@ -8,6 +8,7 @@ use @vesper/check-data::util::{packed_text_words, push_decimal, put_text_words, 
 use @vesper/place-ir::{Program, read_program};
 use @vesper/place-ir::codes::Op;
 use self::component::{exports, library_exports};
+use self::emit_workers::{DIRECT_PREFIX, define_buffered, emit_batches, empty_batches};
 use self::enc::{Code, code_new};
 use self::err::{
     E_CONTINUATION_ARGUMENT,
@@ -213,6 +214,13 @@ fn compile_with_facts_core(
     let max_pages = facts.max_pages;
     let max_instructions = facts.max_instructions;
     let ir = ir_new(sink program);
+    // Place IR carries the operation and type decisions. Wasm lowering
+    // only reads declarations from the world, so its worker snapshots
+    // need none of the per-expression source maps.
+    let mut ctx = ctx;
+    ctx.world.expr_types.clear();
+    ctx.world.partial_ops.clear();
+    ctx.world.overflow_ops.clear();
     let mut context = cx_new(sink ctx, sink facts, sink ir);
     if context.fn_sig(context.facts.entry) == 0 {
         Fail::raise(werr_syms(
@@ -243,6 +251,9 @@ fn compile_with_facts_core(
             lowerer.builder.define(func, in body);
         }
     } else {
+        // Even the empty vector has a header. It must survive the per-body
+        // rewind, including for serial compilation and short modules.
+        let mut batches = empty_batches();
         let mut reserve_limits = lowerer.pre_reserve_define_all();
         let perm_bytes = define_perm_bytes(lowerer.plan.insts.len());
         let mut d_perm_buf = ChunkSeq::new[u8]();
@@ -251,6 +262,24 @@ fn compile_with_facts_core(
         let mut d_perm = d_perm_end -% perm_bytes;
         let mut d_mark = d_perm_end;
         for i in 0..lowerer.plan.insts.len() {
+            if i == DIRECT_PREFIX && @vesper/check-data::util::stage2_lanes() > 1 {
+                let mut src = dummy_l(lowerer.ctx.known, lowerer.ctx.syms);
+                swap(inout lowerer, inout src);
+                let (returned, built) = emit_batches(sink src);
+                let mut next = returned;
+                swap(inout lowerer, inout next);
+                batches = built;
+                d_mark = stage2_heap_mark();
+            }
+            let inst = lowerer.plan.inst(i);
+            if !batches.parts.is_empty()
+                && define_buffered(inout lowerer, inout batches, i, inst.key)
+            {
+                // No per-function lowering scratch was created. Keep the
+                // emitted bytes, literal data and any resized vector here.
+                d_mark = stage2_heap_mark();
+                continue;
+            }
             let n_mask = lowerer.ctx.names.mask_val();
             let n_tmask = lowerer.ctx.types.t_mask();
             let n_rmask = lowerer.ctx.types.r_mask();
@@ -261,7 +290,6 @@ fn compile_with_facts_core(
             let n_btypes = lowerer.builder.types.len();
             let n_bvals = lowerer.builder.vals.len();
             let n_bfuncs = lowerer.builder.funcs.len();
-            let inst = lowerer.plan.inst(i);
             let body = lowerer.function(inst, inout refusal);
             let func = lowerer.func_of(inst.key);
             let heap_before_define = stage2_heap_swap(d_perm);

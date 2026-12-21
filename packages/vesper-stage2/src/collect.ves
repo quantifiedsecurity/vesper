@@ -12,11 +12,13 @@ use @vesper/ast::{
     EffectDeclNode,
     EffectNode,
     EffectsNode,
+    ExprNode,
     FieldNode,
     FnNode,
     GenericNode,
     ImplNode,
     ItemNode,
+    Lit as SurfLit,
     ModelUseNode,
     ParamNode,
     TraitNode,
@@ -49,11 +51,14 @@ use @vesper/check-data::types::{
     vars_new,
 };
 use @vesper/check-data::util::{
+    copy_seq,
     inc32,
     n32,
     return_vector,
     stage2_heap_mark,
     stage2_heap_reset,
+    stage2_lanes,
+    stage2_map,
     take_vector,
     u32_at,
     u64_at,
@@ -74,6 +79,7 @@ const DERIVE_HASH: Str = "Hash";
 // `ParamInfo.pass` (`TyPass`): in or plain, inout, sink.
 const PASS_IN: u8 = 0;
 const PASS_INOUT: u8 = 1;
+const PASS_SINK: u8 = 2;
 // The `StdFs` wire struct of `fs-wasip2-wasm32.vsys` (#1996).
 const FS_META: Str = "FsMeta";
 pub const WASI_PROCESS_CLOCK: Str = "StdProcess::vstd_proc_monotonic_ns";
@@ -126,6 +132,7 @@ use self::traits::{
     ProjectionSite,
     TraitInfo,
     TraitRow,
+    copy_trait_info,
     ensure_branded_collection_adts,
     generated_name,
     index_trait_rows,
@@ -207,6 +214,23 @@ pub copy struct RegionDeclaration {
     end: u32,
 }
 
+pub use @vesper/check-data::util::{CONST_VAL_BOOL, CONST_VAL_INT, CONST_VAL_NONE, CONST_VAL_UINT};
+const SURF_EXPR_LIT: u8 = 1;
+const SURF_EXPR_UNARY: u8 = 10;
+const SURF_LIT_INT: u8 = 1;
+const SURF_LIT_BOOL: u8 = 3;
+const MAX_U8: u64 = 255;
+const MAX_U16: u64 = 65535;
+const MAX_U32: u64 = 4294967295;
+const MAX_I8_POS: u64 = 127;
+const MAX_I8_NEG: u64 = 128;
+const MAX_I16_POS: u64 = 32767;
+const MAX_I16_NEG: u64 = 32768;
+const MAX_I32_POS: u64 = 2147483647;
+const MAX_I32_NEG: u64 = 2147483648;
+const MAX_I64_POS: u64 = 9223372036854775807;
+const MAX_I64_NEG: u64 = 9223372036854775808;
+
 pub copy struct ConstInfo {
     name: u32,
     mod_idx: u32,
@@ -217,6 +241,171 @@ pub copy struct ConstInfo {
     exported: bool,
     start: u32,
     end: u32,
+    val_kind: u64,
+    val_bits: u64,
+}
+
+fn unary_op_is(in ast: Ast, sym_id: u32, in expected: Str) -> bool {
+    let mut name = String::new();
+    if !ast.names.resolve_into(symbol_from_id(sym_id), inout name) {
+        return false;
+    }
+    name.as_str() == expected
+}
+
+fn widen_op_matches_ty(in ast: Ast, sym_id: u32, in world: World, ty_sym: u32) -> bool {
+    if ty_sym == world.k.u8_ {
+        unary_op_is(in ast, sym_id, "widen_u8") || unary_op_is(in ast, sym_id, "widen_byte")
+    } else if ty_sym == world.k.u16_ {
+        unary_op_is(in ast, sym_id, "widen_u16")
+    } else if ty_sym == world.k.u32_ {
+        unary_op_is(in ast, sym_id, "widen_u32") || unary_op_is(in ast, sym_id, "widen_character")
+    } else if ty_sym == world.k.u64_ {
+        unary_op_is(in ast, sym_id, "widen_u64")
+    } else if ty_sym == world.k.usize_ {
+        unary_op_is(in ast, sym_id, "widen_usize")
+    } else if ty_sym == world.k.i8_ {
+        unary_op_is(in ast, sym_id, "widen_i8")
+    } else if ty_sym == world.k.i16_ {
+        unary_op_is(in ast, sym_id, "widen_i16")
+    } else if ty_sym == world.k.i32_ {
+        unary_op_is(in ast, sym_id, "widen_i32")
+    } else if ty_sym == world.k.i64_ {
+        unary_op_is(in ast, sym_id, "widen_i64")
+    } else if ty_sym == world.k.isize_ {
+        unary_op_is(in ast, sym_id, "widen_isize")
+    } else {
+        false
+    }
+}
+
+fn fold_uint_in_range(bits: u64, max_val: u64) -> (u64, u64) {
+    if bits <= max_val {
+        (CONST_VAL_UINT, bits)
+    } else {
+        (CONST_VAL_NONE, 0)
+    }
+}
+
+fn fold_int_in_range(neg: bool, bits: u64, max_pos: u64, max_neg: u64) -> (u64, u64) {
+    if neg {
+        if bits <= max_neg {
+            (CONST_VAL_INT, 0 -% bits)
+        } else {
+            (CONST_VAL_NONE, 0)
+        }
+    } else if bits <= max_pos {
+        (CONST_VAL_INT, bits)
+    } else {
+        (CONST_VAL_NONE, 0)
+    }
+}
+
+fn fold_const_scalar(
+    in ast: Ast,
+    in types: Types,
+    in world: World,
+    cty: u32,
+    init_id: u32,
+) -> (u64, u64) {
+    if init_id == ast_none() {
+        return (CONST_VAL_NONE, 0);
+    }
+    let nd = types.node(cty);
+    if nd.kind != TyKind::Named || nd.n != 0 {
+        return (CONST_VAL_NONE, 0);
+    }
+    let ty_sym = nd.name;
+    let mut cur = match ast.exprs.get(idx_from_raw[ExprNode](init_id)) {
+        Option::Some(v) => v,
+        Option::None => return (CONST_VAL_NONE, 0),
+    };
+    let mut neg = false;
+    let mut invert_bool = false;
+    if cur.kind == SURF_EXPR_UNARY {
+        if unary_op_is(in ast, cur.a, "-") {
+            neg = true;
+            cur = match ast.exprs.get(idx_from_raw[ExprNode](cur.b)) {
+                Option::Some(v) => v,
+                Option::None => return (CONST_VAL_NONE, 0),
+            };
+        } else if unary_op_is(in ast, cur.a, "!") {
+            invert_bool = true;
+            cur = match ast.exprs.get(idx_from_raw[ExprNode](cur.b)) {
+                Option::Some(v) => v,
+                Option::None => return (CONST_VAL_NONE, 0),
+            };
+        }
+    }
+    if cur.kind == SURF_EXPR_UNARY && !invert_bool {
+        if !widen_op_matches_ty(in ast, cur.a, in world, ty_sym) {
+            return (CONST_VAL_NONE, 0);
+        }
+        cur = match ast.exprs.get(idx_from_raw[ExprNode](cur.b)) {
+            Option::Some(v) => v,
+            Option::None => return (CONST_VAL_NONE, 0),
+        };
+    }
+    if cur.kind != SURF_EXPR_LIT {
+        return (CONST_VAL_NONE, 0);
+    }
+    let lit = match ast.lits.get(idx_from_raw[SurfLit](cur.a)) {
+        Option::Some(l) => l,
+        Option::None => return (CONST_VAL_NONE, 0),
+    };
+    if ty_sym == world.k.bool_ {
+        if lit.kind != SURF_LIT_BOOL || neg {
+            return (CONST_VAL_NONE, 0);
+        }
+        let b = if lit.bits != 0 { 1 } else { 0 };
+        let v = if invert_bool { b ^ 1 } else { b };
+        return (CONST_VAL_BOOL, v);
+    }
+    if lit.kind != SURF_LIT_INT || invert_bool || lit.hi != 0 {
+        return (CONST_VAL_NONE, 0);
+    }
+    let is_neg = if neg { !lit.neg } else { lit.neg };
+    if ty_sym == world.k.u8_ {
+        return if is_neg {
+            (CONST_VAL_NONE, 0)
+        } else {
+            fold_uint_in_range(lit.bits, MAX_U8)
+        };
+    }
+    if ty_sym == world.k.u16_ {
+        return if is_neg {
+            (CONST_VAL_NONE, 0)
+        } else {
+            fold_uint_in_range(lit.bits, MAX_U16)
+        };
+    }
+    if ty_sym == world.k.u32_ {
+        return if is_neg {
+            (CONST_VAL_NONE, 0)
+        } else {
+            fold_uint_in_range(lit.bits, MAX_U32)
+        };
+    }
+    if ty_sym == world.k.u64_ || ty_sym == world.k.usize_ {
+        return if is_neg {
+            (CONST_VAL_NONE, 0)
+        } else {
+            (CONST_VAL_UINT, lit.bits)
+        };
+    }
+    if ty_sym == world.k.i8_ {
+        return fold_int_in_range(is_neg, lit.bits, MAX_I8_POS, MAX_I8_NEG);
+    }
+    if ty_sym == world.k.i16_ {
+        return fold_int_in_range(is_neg, lit.bits, MAX_I16_POS, MAX_I16_NEG);
+    }
+    if ty_sym == world.k.i32_ {
+        return fold_int_in_range(is_neg, lit.bits, MAX_I32_POS, MAX_I32_NEG);
+    }
+    if ty_sym == world.k.i64_ || ty_sym == world.k.isize_ {
+        return fold_int_in_range(is_neg, lit.bits, MAX_I64_POS, MAX_I64_NEG);
+    }
+    (CONST_VAL_NONE, 0)
 }
 
 pub struct CollectedProgram {
@@ -381,24 +570,64 @@ fn mod_asts_mention(in mods: Slice[AssembledModule], in name: Str) -> bool {
     false
 }
 
-// Whether a module needs the `Box` prelude (check-collect's `needs_box`,
-// as @vesper/export-build asks). A name lookup in the AST's table is not
-// enough: the table also holds string literals, such as check-data's
-// `"Box"`. Each module's copy and walk are freed before the next (Stage
-// 2's heap only rewinds on a reset), as they hold nothing the answer needs.
-fn mods_need_box(in mods: Slice[AssembledModule]) -> bool {
-    for mi in 0..mods.len() {
-        let mark = stage2_heap_mark();
-        let hit = match mods.try_get(mi) {
-            Option::Some(m) => needs_box(in m.ast),
-            Option::None => false,
-        };
-        stage2_heap_reset(mark);
-        if hit {
-            return true;
+// Literal spellings also appear in the name table. Use the checked AST
+// walks once for both trait passes, with a scratch lifetime per module.
+const REGION_NEEDED: u64 = 1;
+const BOX_NEEDED: u64 = 2;
+const ALL_PRELUDES: u64 = REGION_NEEDED | BOX_NEEDED;
+const PRELUDE_BYTES: u64 = 192 * 1024 * 1024;
+const PRELUDE_MIN_MODULES: u64 = 8;
+
+fn module_needs(in m: AssembledModule, have: u64) -> u64 {
+    let mark = stage2_heap_mark();
+    let mut found = have;
+    if (have & REGION_NEEDED) == 0 && has_region_names(in m.ast) && needs_region(in m.ast) {
+        found = found | REGION_NEEDED;
+    }
+    stage2_heap_reset(mark);
+    if (have & BOX_NEEDED) == 0 && needs_box(in m.ast) {
+        found = found | BOX_NEEDED;
+    }
+    stage2_heap_reset(mark);
+    found
+}
+
+fn scan_needs(in mods: Slice[AssembledModule], index: u64) -> Option[u64] {
+    if let Option::Some(m) = mods.try_get(index) {
+        return Option::Some(module_needs(in m, 0));
+    }
+    Option::None
+}
+
+pub fn program_needs(in mods: ChunkSeq[AssembledModule]) -> u64 {
+    let mark = stage2_heap_mark();
+    let mut found: u64 = 0;
+    if stage2_lanes() > 1 && mods.len() >= PRELUDE_MIN_MODULES {
+        let jobs = stage2_map[Slice[AssembledModule], u64](
+            in mods.as_slice(),
+            mods.len(),
+            PRELUDE_BYTES,
+            scan_needs,
+        );
+        for i in 0..jobs.len() {
+            if let Option::Some(slot) = jobs.try_get(i) {
+                if let Option::Some(bits) = slot {
+                    found = found | bits;
+                }
+            }
+        }
+    } else {
+        for i in 0..mods.len() {
+            if let Option::Some(m) = mods.try_get(i) {
+                found = module_needs(in m, found);
+                if found == ALL_PRELUDES {
+                    break;
+                }
+            }
         }
     }
-    false
+    stage2_heap_reset(mark);
+    found
 }
 
 pub fn translate_sym(
@@ -411,20 +640,21 @@ pub fn translate_sym(
     if sym_id == ast_none() {
         return ast_none();
     }
-    let idx = w(sym_id);
-    loop {
-        if cache.len() > idx {
-            break;
+    let idx = widen_u64(sym_id);
+    if let Option::Some(cached) = cache.try_get(idx) {
+        if cached != ast_none() {
+            return cached;
         }
-        cache.push(ast_none());
+    } else {
+        cache.resize(idx +% 1, ast_none());
     }
-    let cached = u32_at(in cache, idx);
-    if cached != ast_none() {
-        return cached;
-    }
-    tmp.clear();
-    ast.names.resolve_into(symbol_from_id(sym_id), inout tmp);
-    let r#out = names.intern(in tmp.as_bytes());
+    let r#out = if idx < ast.names.len() {
+        let (start, end) = ast.names.span(symbol_from_id(sym_id));
+        names.intern(in ast.names.text.as_bytes()[start..end])
+    } else {
+        tmp.clear();
+        names.intern(in tmp.as_bytes())
+    };
     cache.try_set(idx, r#out);
     r#out
 }
@@ -873,39 +1103,31 @@ fn collect_effect_into(
         .push(EffDeclInfo { name: ename, linear: ed.linear, ga: ega, gn: egn, oa: eoa, on: eon });
 }
 
+// Append each signature directly to the program's parameter table.
+// The pinned seed cannot take slices of fixed-size arrays.
+fn ffi_param(inout names: Names, pass: u8, ty: u32) -> ParamInfo {
+    ParamInfo {
+        name: names.intern(in "a".as_bytes()),
+        pass,
+        ty,
+        surface_index: NONE32,
+        start: 0,
+        end: 0,
+    }
+}
+
 fn add_ffi_op(
     inout names: Names,
-    inout params: ChunkSeq[ParamInfo],
+    in params: Slice[ParamInfo],
     inout eff_ops: ChunkSeq[EffOpInfo],
     in op_name: Str,
-    in p_passes: Slice[u8],
-    in p_tys: Slice[u32],
+    pa: u32,
     result_ty: u32,
 ) {
-    let pa = n32(params.len());
-    let pn = n32(p_tys.len());
-    for i in 0..p_tys.len() {
-        let pass = match p_passes.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let ty = match p_tys.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        params.push(ParamInfo {
-            name: names.intern(in "a".as_bytes()),
-            pass,
-            ty,
-            surface_index: NONE32,
-            start: 0,
-            end: 0,
-        });
-    }
     eff_ops.push(EffOpInfo {
         name: names.intern(in op_name.as_bytes()),
         pa,
-        pn,
+        pn: n32(params.len()) -% pa,
         result: result_ty,
     });
 }
@@ -962,7 +1184,8 @@ fn add_fs_meta_adt(
 pub fn collect_program(in mods: ChunkSeq[AssembledModule]) -> CollectedProgram {
     let mut names = names_new();
     let types = types_new(inout names);
-    collect_program_with(in mods, sink names, sink types, false, sink mono_plan_new())
+    let needs = program_needs(in mods);
+    collect_program_with(in mods, sink names, sink types, false, sink mono_plan_new(), needs)
 }
 
 // `collect_program` with the trait frontend (traits.ves): traits become
@@ -974,8 +1197,9 @@ pub fn collect_program_traits(
     sink names: Names,
     sink types: Types,
     sink plan: MonoPlan,
+    needs: u64,
 ) -> CollectedProgram {
-    collect_program_with(in mods, sink names, sink types, true, sink plan)
+    collect_program_with(in mods, sink names, sink types, true, sink plan, needs)
 }
 
 fn collect_program_with(
@@ -984,6 +1208,18 @@ fn collect_program_with(
     sink types_in: Types,
     traits: bool,
     sink plan: MonoPlan,
+    needs: u64,
+) -> CollectedProgram {
+    let base = collect_declarations(in mods, sink names_in, sink types_in, traits, needs);
+    complete_declarations(in mods, sink base, sink plan, needs)
+}
+
+pub fn collect_declarations(
+    in mods: ChunkSeq[AssembledModule],
+    sink names_in: Names,
+    sink types_in: Types,
+    traits: bool,
+    needs: u64,
 ) -> CollectedProgram {
     let mut names = names_in;
     let mut types = types_in;
@@ -1015,17 +1251,12 @@ fn collect_program_with(
     let mut eff_ops = ChunkSeq::new[EffOpInfo]();
     let mut eff_gens = ChunkSeq::new[Generic]();
     let mut tmp = String::new();
-    let mut with_region = false;
+    let with_region = (needs & REGION_NEEDED) != 0;
     let mut adt_sites = ChunkSeq::new[AdtSite]();
     let mut region_declarations = ChunkSeq::new[RegionDeclaration]();
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
-                if !with_region && has_region_names(in m.ast) {
-                    let mark = stage2_heap_mark();
-                    with_region = needs_region(in m.ast);
-                    stage2_heap_reset(mark);
-                }
                 let mut cache = ChunkSeq::new[u32]();
                 let ic = m.ast.m_items.len();
                 for ii in 0..ic {
@@ -1315,6 +1546,13 @@ fn collect_program_with(
                                 inout cache,
                                 inout tmp,
                             );
+                            let (val_kind, val_bits) = fold_const_scalar(
+                                in m.ast,
+                                in types,
+                                in world,
+                                cty,
+                                c.initializer,
+                            );
                             constants.push(ConstInfo {
                                 name: cname,
                                 mod_idx: n32(mi),
@@ -1325,6 +1563,8 @@ fn collect_program_with(
                                 exported: c.exported,
                                 start: c.start,
                                 end: c.end,
+                                val_kind,
+                                val_bits,
                             });
                         }
                     }
@@ -1400,6 +1640,72 @@ fn collect_program_with(
             Option::None => {},
         }
     }
+    CollectedProgram {
+        adt_sites,
+        region_declarations,
+        region_active: with_region,
+        names,
+        types,
+        world,
+        fns,
+        constants,
+        params,
+        fn_generics,
+        eff_decls,
+        eff_ops,
+        eff_gens,
+        tr,
+        aliases: aliases_new(),
+        alias_error: false,
+        mono: mono_plan_new(),
+    }
+}
+
+// The first pass and the pass with concrete instances start with the
+// same module declarations. Normalize private copies so neither pass
+// edits the other's rows. The first pass's interners extend this prefix.
+pub fn declaration_snapshot(in src: CollectedProgram) -> CollectedProgram {
+    CollectedProgram {
+        names: src.names.deep_clone_in_heap(),
+        types: src.types.deep_clone_in_heap(),
+        world: src.world.worker_snapshot(),
+        fns: copy_seq[FnInfo](in src.fns),
+        constants: copy_seq[ConstInfo](in src.constants),
+        params: copy_seq[ParamInfo](in src.params),
+        fn_generics: copy_seq[Generic](in src.fn_generics),
+        eff_decls: copy_seq[EffDeclInfo](in src.eff_decls),
+        eff_ops: copy_seq[EffOpInfo](in src.eff_ops),
+        eff_gens: copy_seq[Generic](in src.eff_gens),
+        adt_sites: copy_seq[AdtSite](in src.adt_sites),
+        region_declarations: copy_seq[RegionDeclaration](in src.region_declarations),
+        region_active: src.region_active,
+        tr: copy_trait_info(in src.tr),
+        aliases: aliases_new(),
+        alias_error: false,
+        mono: mono_plan_new(),
+    }
+}
+
+pub fn complete_declarations(
+    in mods: ChunkSeq[AssembledModule],
+    sink declarations: CollectedProgram,
+    sink plan: MonoPlan,
+    needs: u64,
+) -> CollectedProgram {
+    let mut names = declarations.names;
+    let mut types = declarations.types;
+    let mut world = declarations.world;
+    let mut fns = declarations.fns;
+    let constants = declarations.constants;
+    let mut params = declarations.params;
+    let mut fn_generics = declarations.fn_generics;
+    let mut eff_decls = declarations.eff_decls;
+    let mut eff_ops = declarations.eff_ops;
+    let mut eff_gens = declarations.eff_gens;
+    let adt_sites = declarations.adt_sites;
+    let region_declarations = declarations.region_declarations;
+    let with_region = declarations.region_active;
+    let tr = declarations.tr;
     if plan.active {
         add_dyn_functions(
             in plan,
@@ -1516,7 +1822,7 @@ fn collect_program_with(
     // patterns, never string literals) and none declares it: an affine
     // struct `Box[T: linear](T)` whose zero span marks it built in
     // (`fip::active`).
-    if mods_need_box(in mods.as_slice()) {
+    if (needs & BOX_NEEDED) != 0 {
         let box_sym = names.intern(in "Box".as_bytes());
         let has_box = match world.by_name.try_get(w(box_sym)) {
             Option::Some(v) => v != 0,
@@ -1645,9 +1951,7 @@ fn collect_program_with(
     let u8_t = types.named0(world.k.u8_);
     let bool_t = types.named0(world.k.bool_);
     let unit_t = types.unit;
-    let mut sl_args = ChunkSeq::new[u32]();
-    sl_args.push(u8_t);
-    let slice_u8_t = types.named(names.intern(in "Slice".as_bytes()), in sl_args);
+    let slice_u8_t = types.named1(names.intern(in "Slice".as_bytes()), u8_t);
     let fs_file_t = types.named0(names.intern(in "FsFile".as_bytes()));
     let fs_dir_t = types.named0(names.intern(in "FsDir".as_bytes()));
     let fs_meta_sym = names.intern(in FS_META.as_bytes());
@@ -1658,8 +1962,6 @@ fn collect_program_with(
     let opt_fs_file_t = types.named1(opt_sym, fs_file_t);
     let opt_fs_dir_t = types.named1(opt_sym, fs_dir_t);
 
-    let mut p0 = ChunkSeq::new[u8]();
-    let mut t0 = ChunkSeq::new[u32]();
     let clock = mod_asts_mention(in mods.as_slice(), in WASI_PROCESS_CLOCK);
     let receipt = mod_asts_mention(in mods.as_slice(), in WASI_RECEIPT_CHECK);
     let command_status = mod_asts_mention(in mods.as_slice(), in WASI_COMMAND_STATUS);
@@ -1668,58 +1970,52 @@ fn collect_program_with(
         let proc_sym = names.intern(in "Ffi$StdProcess".as_bytes());
         let proc_oa = n32(eff_ops.len());
         if stdin {
-            let mut inputs = ChunkSeq::new[u32]();
-            inputs.push(slice_u8_t);
-            inputs.push(i64_t);
-            let mut modes = ChunkSeq::new[u8]();
-            modes.push(PASS_INOUT);
-            modes.push(PASS_IN);
+            let pa = n32(params.len());
+            params.push(ffi_param(inout names, PASS_INOUT, slice_u8_t));
+            params.push(ffi_param(inout names, PASS_IN, i64_t));
             add_ffi_op(
                 inout names,
-                inout params,
+                in params.as_slice(),
                 inout eff_ops,
                 in "vstd_stdin_read",
-                in modes.as_slice(),
-                in inputs.as_slice(),
+                pa,
                 i64_t,
             );
         }
         if clock {
+            let pa = n32(params.len());
             add_ffi_op(
                 inout names,
-                inout params,
+                in params.as_slice(),
                 inout eff_ops,
                 in "vstd_proc_monotonic_ns",
-                in p0.as_slice(),
-                in t0.as_slice(),
+                pa,
                 u64_t,
             );
         }
         if receipt {
-            let mut inputs = ChunkSeq::new[u32]();
-            inputs.push(slice_u8_t);
-            inputs.push(slice_u8_t);
-            inputs.push(slice_u8_t);
+            let pa = n32(params.len());
+            params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+            params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+            params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
             add_ffi_op(
                 inout names,
-                inout params,
+                in params.as_slice(),
                 inout eff_ops,
                 in "vstd_check_receipt",
-                in p0.as_slice(),
-                in inputs.as_slice(),
+                pa,
                 u64_t,
             );
         }
         if command_status {
-            let mut inputs = ChunkSeq::new[u32]();
-            inputs.push(u64_t);
+            let pa = n32(params.len());
+            params.push(ffi_param(inout names, PASS_IN, u64_t));
             add_ffi_op(
                 inout names,
-                inout params,
+                in params.as_slice(),
                 inout eff_ops,
                 in "vstd_command_status",
-                in p0.as_slice(),
-                in inputs.as_slice(),
+                pa,
                 u64_t,
             );
         }
@@ -1740,20 +2036,13 @@ fn collect_program_with(
         let run_sym = names.intern(in "Ffi$RunHost".as_bytes());
         let run_oa = n32(eff_ops.len());
         if foreign_exchange {
-            let mut inputs = ChunkSeq::new[u32]();
-            inputs.push(slice_u8_t);
-            add_ffi_op(
-                inout names,
-                inout params,
-                inout eff_ops,
-                in "exchange",
-                in p0,
-                in inputs,
-                u64_t,
-            );
+            let pa = n32(params.len());
+            params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+            add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "exchange", pa, u64_t);
         }
         if foreign_next {
-            add_ffi_op(inout names, inout params, inout eff_ops, in "next", in p0, in t0, u64_t);
+            let pa = n32(params.len());
+            add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "next", pa, u64_t);
         }
         eff_decls.push(EffDeclInfo {
             name: run_sym,
@@ -1766,349 +2055,207 @@ fn collect_program_with(
     }
     let env_sym = names.intern(in "Ffi$StdEnv".as_bytes());
     let env_oa = n32(eff_ops.len());
+    let pa = n32(params.len());
     add_ffi_op(
         inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_env_arg_count",
-        in p0.as_slice(),
-        in t0.as_slice(),
+        pa,
         u64_t,
     );
+    let pa = n32(params.len());
     add_ffi_op(
         inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_env_var_count",
-        in p0.as_slice(),
-        in t0.as_slice(),
+        pa,
         u64_t,
     );
-    let mut p_u64_s = ChunkSeq::new[u8]();
-    p_u64_s.push(0);
-    p_u64_s.push(1);
-    let mut t_u64_s = ChunkSeq::new[u32]();
-    t_u64_s.push(u64_t);
-    t_u64_s.push(slice_u8_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, u64_t));
+    params.push(ffi_param(inout names, PASS_INOUT, slice_u8_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_env_arg", pa, i64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, u64_t));
+    params.push(ffi_param(inout names, PASS_INOUT, slice_u8_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_env_var_at", pa, i64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, slice_u8_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_env_var", pa, i64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_INOUT, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
     add_ffi_op(
         inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_env_arg",
-        in p_u64_s.as_slice(),
-        in t_u64_s.as_slice(),
-        i64_t,
-    );
-    add_ffi_op(
-        inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_env_var_at",
-        in p_u64_s.as_slice(),
-        in t_u64_s.as_slice(),
-        i64_t,
-    );
-    let mut p_s_s = ChunkSeq::new[u8]();
-    p_s_s.push(0);
-    p_s_s.push(1);
-    let mut t_s_s = ChunkSeq::new[u32]();
-    t_s_s.push(slice_u8_t);
-    t_s_s.push(slice_u8_t);
-    add_ffi_op(
-        inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_env_var",
-        in p_s_s.as_slice(),
-        in t_s_s.as_slice(),
-        i64_t,
-    );
-    let mut p_s_u = ChunkSeq::new[u8]();
-    p_s_u.push(1);
-    p_s_u.push(1);
-    let mut t_s_u = ChunkSeq::new[u32]();
-    t_s_u.push(slice_u8_t);
-    t_s_u.push(u64_t);
-    add_ffi_op(
-        inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_env_current_dir",
-        in p_s_u.as_slice(),
-        in t_s_u.as_slice(),
+        pa,
         i64_t,
     );
     // `ForeignVal[u32]`: the platform code (#2914).
     let u32_t = types.named0(world.k.u32_);
-    add_ffi_op(
-        inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_env_os",
-        in p0.as_slice(),
-        in t0.as_slice(),
-        u32_t,
-    );
+    let pa = n32(params.len());
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_env_os", pa, u32_t);
     eff_decls.push(EffDeclInfo { name: env_sym, linear: false, ga: 0, gn: 0, oa: env_oa, on: 7 });
 
     let fs_sym = names.intern(in "Ffi$StdFs".as_bytes());
     let fs_oa = n32(eff_ops.len());
+    let pa = n32(params.len());
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_unique", pa, u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
     add_ffi_op(
         inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_unique",
-        in p0.as_slice(),
-        in t0.as_slice(),
-        u64_t,
-    );
-    let mut p_s = ChunkSeq::new[u8]();
-    p_s.push(0);
-    let mut t_s = ChunkSeq::new[u32]();
-    t_s.push(slice_u8_t);
-    add_ffi_op(
-        inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_parent_len",
-        in p_s.as_slice(),
-        in t_s.as_slice(),
+        pa,
         u64_t,
     );
-    let mut p_f = ChunkSeq::new[u8]();
-    p_f.push(0);
-    let mut t_f = ChunkSeq::new[u32]();
-    t_f.push(fs_file_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, fs_file_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_file_len", pa, u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_SINK, fs_file_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_close", pa, unit_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_IN, u64_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
     add_ffi_op(
         inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_file_len",
-        in p_f.as_slice(),
-        in t_f.as_slice(),
-        u64_t,
-    );
-    let mut p_fs = ChunkSeq::new[u8]();
-    p_fs.push(2);
-    add_ffi_op(
-        inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_close",
-        in p_fs.as_slice(),
-        in t_f.as_slice(),
-        unit_t,
-    );
-    let mut p_open = ChunkSeq::new[u8]();
-    p_open.push(0);
-    p_open.push(0);
-    p_open.push(1);
-    let mut t_open = ChunkSeq::new[u32]();
-    t_open.push(slice_u8_t);
-    t_open.push(u64_t);
-    t_open.push(u64_t);
-    add_ffi_op(
-        inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_open",
-        in p_open.as_slice(),
-        in t_open.as_slice(),
+        pa,
         opt_fs_file_t,
     );
-    let mut p_read = ChunkSeq::new[u8]();
-    p_read.push(1);
-    p_read.push(1);
-    p_read.push(1);
-    let mut t_read = ChunkSeq::new[u32]();
-    t_read.push(fs_file_t);
-    t_read.push(slice_u8_t);
-    t_read.push(u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_INOUT, fs_file_t));
+    params.push(ffi_param(inout names, PASS_INOUT, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_read", pa, i64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_INOUT, fs_file_t));
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_write", pa, u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_INOUT, fs_file_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_sync", pa, u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_rename", pa, u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
     add_ffi_op(
         inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_read",
-        in p_read.as_slice(),
-        in t_read.as_slice(),
-        i64_t,
-    );
-    let mut p_write = ChunkSeq::new[u8]();
-    p_write.push(1);
-    p_write.push(0);
-    p_write.push(1);
-    add_ffi_op(
-        inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_write",
-        in p_write.as_slice(),
-        in t_read.as_slice(),
-        u64_t,
-    );
-    let mut p_sync = ChunkSeq::new[u8]();
-    p_sync.push(1);
-    p_sync.push(1);
-    let mut t_sync = ChunkSeq::new[u32]();
-    t_sync.push(fs_file_t);
-    t_sync.push(u64_t);
-    add_ffi_op(
-        inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_sync",
-        in p_sync.as_slice(),
-        in t_sync.as_slice(),
-        u64_t,
-    );
-    let mut p_ren = ChunkSeq::new[u8]();
-    p_ren.push(0);
-    p_ren.push(0);
-    p_ren.push(1);
-    let mut t_ren = ChunkSeq::new[u32]();
-    t_ren.push(slice_u8_t);
-    t_ren.push(slice_u8_t);
-    t_ren.push(u64_t);
-    add_ffi_op(
-        inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_rename",
-        in p_ren.as_slice(),
-        in t_ren.as_slice(),
-        u64_t,
-    );
-    let mut p_rm = ChunkSeq::new[u8]();
-    p_rm.push(0);
-    p_rm.push(1);
-    let mut t_rm = ChunkSeq::new[u32]();
-    t_rm.push(slice_u8_t);
-    t_rm.push(u64_t);
-    add_ffi_op(
-        inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_remove_file",
-        in p_rm.as_slice(),
-        in t_rm.as_slice(),
+        pa,
         u64_t,
     );
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_sync_dir", pa, u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
     add_ffi_op(
         inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_sync_dir",
-        in p_rm.as_slice(),
-        in t_rm.as_slice(),
-        u64_t,
-    );
-    add_ffi_op(
-        inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_write_stdout",
-        in p_rm.as_slice(),
-        in t_rm.as_slice(),
+        pa,
         u64_t,
     );
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
     add_ffi_op(
         inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_write_stderr",
-        in p_rm.as_slice(),
-        in t_rm.as_slice(),
+        pa,
         u64_t,
     );
-    let mut t_dir = ChunkSeq::new[u32]();
-    t_dir.push(slice_u8_t);
-    t_dir.push(bool_t);
-    t_dir.push(u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_IN, bool_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
     add_ffi_op(
         inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_remove_dir",
-        in p_ren.as_slice(),
-        in t_dir.as_slice(),
+        pa,
         u64_t,
     );
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_IN, bool_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
     add_ffi_op(
         inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_create_dir",
-        in p_ren.as_slice(),
-        in t_dir.as_slice(),
+        pa,
         u64_t,
     );
-    let mut p_meta = ChunkSeq::new[u8]();
-    p_meta.push(0);
-    p_meta.push(0);
-    p_meta.push(1);
-    p_meta.push(1);
-    let mut t_meta = ChunkSeq::new[u32]();
-    t_meta.push(slice_u8_t);
-    t_meta.push(bool_t);
-    t_meta.push(fs_meta_t);
-    t_meta.push(u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_IN, bool_t));
+    params.push(ffi_param(inout names, PASS_INOUT, fs_meta_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_metadata", pa, u64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, fs_file_t));
+    params.push(ffi_param(inout names, PASS_INOUT, fs_meta_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
     add_ffi_op(
         inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_metadata",
-        in p_meta.as_slice(),
-        in t_meta.as_slice(),
-        u64_t,
-    );
-    let mut t_file_meta = ChunkSeq::new[u32]();
-    t_file_meta.push(fs_file_t);
-    t_file_meta.push(fs_meta_t);
-    t_file_meta.push(u64_t);
-    let mut p_file_meta = ChunkSeq::new[u8]();
-    p_file_meta.push(PASS_IN);
-    p_file_meta.push(PASS_INOUT);
-    p_file_meta.push(PASS_INOUT);
-    add_ffi_op(
-        inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_file_metadata",
-        in p_file_meta.as_slice(),
-        in t_file_meta.as_slice(),
+        pa,
         u64_t,
     );
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_IN, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u64_t));
     add_ffi_op(
         inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_read_dir",
-        in p_rm.as_slice(),
-        in t_rm.as_slice(),
+        pa,
         opt_fs_dir_t,
     );
-    let mut t_dn = ChunkSeq::new[u32]();
-    t_dn.push(fs_dir_t);
-    t_dn.push(slice_u8_t);
-    t_dn.push(types.named0(world.k.u32_));
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_INOUT, fs_dir_t));
+    params.push(ffi_param(inout names, PASS_INOUT, slice_u8_t));
+    params.push(ffi_param(inout names, PASS_INOUT, u32_t));
+    add_ffi_op(inout names, in params.as_slice(), inout eff_ops, in "vstd_fs_dir_next", pa, i64_t);
+    let pa = n32(params.len());
+    params.push(ffi_param(inout names, PASS_SINK, fs_dir_t));
     add_ffi_op(
         inout names,
-        inout params,
-        inout eff_ops,
-        in "vstd_fs_dir_next",
-        in p_read.as_slice(),
-        in t_dn.as_slice(),
-        i64_t,
-    );
-    let mut t_dc = ChunkSeq::new[u32]();
-    t_dc.push(fs_dir_t);
-    add_ffi_op(
-        inout names,
-        inout params,
+        in params.as_slice(),
         inout eff_ops,
         in "vstd_fs_dir_close",
-        in p_fs.as_slice(),
-        in t_dc.as_slice(),
+        pa,
         unit_t,
     );
     eff_decls.push(EffDeclInfo {

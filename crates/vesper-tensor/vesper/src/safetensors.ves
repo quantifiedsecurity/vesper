@@ -1,0 +1,228 @@
+// Module safetensors of @vesper/tensor (see lib.ves): pure-logic container
+// validation and header geometry for safetensors files (src/safetensors.rs).
+use self::num::{u64_zero};
+
+pub const MAX_HEADER_BYTES: u64 = 100000000;
+pub const MAX_RANK: u64 = 8;
+pub const HEADER_LEN_BYTES: u64 = 8;
+pub const HEADER_ALIGN_BYTES: u64 = 8;
+
+const BYTE_OPEN_BRACE: u8 = 123;
+const BYTE_SPACE: u8 = 32;
+const BYTE_SHIFT_STEP: u64 = 8;
+
+// Status codes returned by parse_header_bounds / check_tensor_bytes / check_tiling.
+pub const ST_OK: u64 = 0;
+pub const ST_ERR_HEADER_LEN: u64 = 1;
+pub const ST_ERR_LIMIT_HEADER: u64 = 2;
+pub const ST_ERR_OVERFLOW: u64 = 3;
+pub const ST_ERR_TRUNCATED: u64 = 4;
+pub const ST_ERR_NOT_OBJECT: u64 = 5;
+pub const ST_ERR_OFFSETS_RANGE: u64 = 6;
+pub const ST_ERR_BYTE_LEN: u64 = 7;
+pub const ST_ERR_TILING: u64 = 8;
+pub const ST_ERR_TRAILING: u64 = 9;
+pub const ST_ERR_RANK: u64 = 10;
+
+// Dtype codes matching safetensors.rs `Dtype`.
+pub const DTYPE_BOOL: u64 = 0;
+pub const DTYPE_U8: u64 = 1;
+pub const DTYPE_I8: u64 = 2;
+pub const DTYPE_F8_E5M2: u64 = 3;
+pub const DTYPE_F8_E4M3: u64 = 4;
+pub const DTYPE_I16: u64 = 5;
+pub const DTYPE_U16: u64 = 6;
+pub const DTYPE_F16: u64 = 7;
+pub const DTYPE_BF16: u64 = 8;
+pub const DTYPE_I32: u64 = 9;
+pub const DTYPE_U32: u64 = 10;
+pub const DTYPE_F32: u64 = 11;
+pub const DTYPE_F64: u64 = 12;
+pub const DTYPE_I64: u64 = 13;
+pub const DTYPE_U64: u64 = 14;
+
+// Element byte sizes.
+const SIZE_1: u64 = 1;
+const SIZE_2: u64 = 2;
+const SIZE_4: u64 = 4;
+const SIZE_8: u64 = 8;
+
+// WeightFormat codes for floating-point dtypes usable as matrices.
+pub const WF_UNSUPPORTED: u64 = 0;
+pub const WF_F32: u64 = 1;
+pub const WF_F16: u64 = 2;
+pub const WF_BF16: u64 = 3;
+pub const WF_F8_E4M3: u64 = 4;
+pub const WF_F8_E5M2: u64 = 5;
+
+// Reads a little-endian u64 from the first HEADER_LEN_BYTES of `bytes`.
+fn read_u64_le(in bytes: Slice[u8]) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut acc: u64 = 0;
+    for i in u64_zero()..HEADER_LEN_BYTES {
+        let b = widen_u64(bytes[i]);
+        let shift = i * BYTE_SHIFT_STEP;
+        acc = acc | (b << shift);
+    }
+    acc
+}
+
+// Validates the 8-byte header length prefix and header framing.
+// On ST_OK, writes [header_start, trimmed_end, header_end, data_len] to `out`.
+pub fn parse_header_bounds(in bytes: Slice[u8], inout r#out: Slice[u64]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let total = bytes.len();
+    if total < HEADER_LEN_BYTES {
+        return ST_ERR_HEADER_LEN;
+    }
+    let header_len = read_u64_le(in bytes);
+    if header_len > MAX_HEADER_BYTES {
+        return ST_ERR_LIMIT_HEADER;
+    }
+    let header_end = HEADER_LEN_BYTES + header_len;
+    if header_end > total {
+        return ST_ERR_TRUNCATED;
+    }
+    if header_len == 0 {
+        return ST_ERR_NOT_OBJECT;
+    }
+    let header_start = HEADER_LEN_BYTES;
+    if bytes[header_start] != BYTE_OPEN_BRACE {
+        return ST_ERR_NOT_OBJECT;
+    }
+    let mut trimmed_end = header_end;
+    while trimmed_end > HEADER_LEN_BYTES && bytes[trimmed_end - 1] == BYTE_SPACE {
+        trimmed_end = trimmed_end - 1;
+    }
+    r#out.set(0, HEADER_LEN_BYTES);
+    r#out.set(1, trimmed_end);
+    r#out.set(2, header_end);
+    r#out.set(3, total - header_end);
+    ST_OK
+}
+
+// Returns the element size in bytes for a Dtype code, or 0 for unknown codes.
+pub fn dtype_size(code: u64) -> u64 {
+    if code == DTYPE_BOOL
+        || code == DTYPE_U8
+        || code == DTYPE_I8
+        || code == DTYPE_F8_E5M2
+        || code == DTYPE_F8_E4M3
+    {
+        SIZE_1
+    } else if code == DTYPE_I16 || code == DTYPE_U16 || code == DTYPE_F16 || code == DTYPE_BF16 {
+        SIZE_2
+    } else if code == DTYPE_I32 || code == DTYPE_U32 || code == DTYPE_F32 {
+        SIZE_4
+    } else if code == DTYPE_F64 || code == DTYPE_I64 || code == DTYPE_U64 {
+        SIZE_8
+    } else {
+        0
+    }
+}
+
+// Maps a Dtype code to a WeightFormat code, or WF_UNSUPPORTED.
+pub fn dtype_weight_format(code: u64) -> u64 {
+    if code == DTYPE_F32 {
+        WF_F32
+    } else if code == DTYPE_F16 {
+        WF_F16
+    } else if code == DTYPE_BF16 {
+        WF_BF16
+    } else if code == DTYPE_F8_E4M3 {
+        WF_F8_E4M3
+    } else if code == DTYPE_F8_E5M2 {
+        WF_F8_E5M2
+    } else {
+        WF_UNSUPPORTED
+    }
+}
+
+// Validates that a tensor's shape rank, data_offsets range, and byte length match.
+pub fn check_tensor_bytes(
+    in shape: Slice[u64],
+    dtype_bytes: u64,
+    begin: u64,
+    end: u64,
+    data_len: u64,
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if shape.len() > MAX_RANK {
+        return ST_ERR_RANK;
+    }
+    if begin > end || end > data_len {
+        return ST_ERR_OFFSETS_RANGE;
+    }
+    let mut elems: u64 = 1;
+    let mut overflow: u64 = 0;
+    for i in u64_zero()..shape.len() {
+        match checked_mul_u64(elems, shape[i]) {
+            Option::Some(v) => {
+                elems = v;
+            }
+            Option::None => {
+                overflow = 1;
+            }
+        }
+    }
+    if overflow != 0 {
+        return ST_ERR_OVERFLOW;
+    }
+    match checked_mul_u64(elems, dtype_bytes) {
+        Option::Some(expected) => {
+            if expected != (end - begin) {
+                ST_ERR_BYTE_LEN
+            } else {
+                ST_OK
+            }
+        }
+        Option::None => ST_ERR_OVERFLOW,
+    }
+}
+
+// Validates that `count` tensor (offset, len) pairs, already sorted by
+// (offset, len), tile [header_end, total_len) with no gaps, overlaps, or
+// trailing bytes.
+pub fn check_tiling(
+    in offsets: Slice[u64],
+    in lens: Slice[u64],
+    count: u64,
+    header_end: u64,
+    total_len: u64,
+) -> u64 eff [Fail[RuntimeError]] {
+    let mut cursor = header_end;
+    let mut status = ST_OK;
+    for i in u64_zero()..count {
+        if status == ST_OK {
+            if offsets[i] != cursor {
+                status = ST_ERR_TILING;
+            } else {
+                match checked_add_u64(cursor, lens[i]) {
+                    Option::Some(v) => {
+                        cursor = v;
+                    }
+                    Option::None => {
+                        status = ST_ERR_OVERFLOW;
+                    }
+                }
+            }
+        }
+    }
+    if status != ST_OK {
+        status
+    } else if cursor != total_len {
+        ST_ERR_TRAILING
+    } else {
+        ST_OK
+    }
+}
+
+// Returns the padded header length so that HEADER_LEN_BYTES + padded is a
+// multiple of HEADER_ALIGN_BYTES.
+pub fn padded_header_len(raw_len: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let total = HEADER_LEN_BYTES + raw_len;
+    let rem = total % HEADER_ALIGN_BYTES;
+    if rem == 0 {
+        raw_len
+    } else {
+        raw_len + (HEADER_ALIGN_BYTES - rem)
+    }
+}

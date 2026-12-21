@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn vesper_forge_fg_quote_entry_valid(entry: *mut u64, max_bytes: i64) -> i64;
     fn vesper_forge_fg_quote_invocation_metadata(tokens: i64, token_size: i64, slots: i64, slot_size: i64, args: i64, arg_size: i64, encoded: i64, max_val: i64) -> i64;
     fn vesper_forge_fg_quote_invocation_work(encoded: i64, scopes: i64, max_val: i64) -> i64;
+    fn vesper_forge_fg_quote_outcome_charge(items_len: i64, gen_text_lens: *mut u64, diag_msg_lens: *mut u64, max_val: i64) -> i64;
     fn vesper_forge_fg_quote_outcome_metadata(items: i64, item_size: i64, text: i64, max_val: i64) -> i64;
     fn vesper_forge_fg_quote_outcome_work(n: i64, text: i64, scopes: i64, max_val: i64) -> i64;
     fn vesper_forge_fg_registry_check_add_definition(pkg_exists: i64, def_exists: i64) -> i64;
@@ -274,6 +275,15 @@ pub fn fg_quote_invocation_work(encoded: u64, scopes: u64, max_val: u64) -> u64 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_forge_fg_quote_invocation_work(encoded as i64, scopes as i64, max_val as i64) };
+    raw as u64
+}
+
+/// Calls `fg_quote_outcome_charge` of the Vesper library `forge` (`vesper_forge_fg_quote_outcome_charge`).
+pub fn fg_quote_outcome_charge(items_len: u64, gen_text_lens: &[u64], diag_msg_lens: &[u64], max_val: u64) -> u64 {
+    // SAFETY: `vesper_forge_fg_quote_outcome_charge` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(gen_text_lens, |view_gen_text_lens| vesper_port_abi::with_slice(diag_msg_lens, |view_diag_msg_lens| unsafe { vesper_forge_fg_quote_outcome_charge(items_len as i64, view_gen_text_lens, view_diag_msg_lens, max_val as i64) }));
     raw as u64
 }
 

@@ -15,6 +15,11 @@ use @vesper/check-data::util::{
     copy_seq,
     inc,
     n32,
+    stage2_heap_mark,
+    stage2_heap_room,
+    stage2_heap_swap,
+    stage2_lanes,
+    stage2_map,
     u32_at,
     u64_at,
     w,
@@ -414,6 +419,74 @@ pub fn ast_empty() -> Ast {
     }
 }
 
+// Wasm stores a pointer per row. Copying a vector of Ex alone would
+// leave it pointing into the heap that move_front_to_perm reclaims.
+fn copy_expressions(in rows: Slice[Ex]) -> ChunkSeq[Ex] {
+    let mut copied = ChunkSeq::with_capacity[Ex](rows.len());
+    for src in rows {
+        copied.push(Ex {
+            kind: src.kind,
+            s0: src.s0,
+            s1: src.s1,
+            a: src.a,
+            b: src.b,
+            c: src.c,
+            n: src.n,
+            m: src.m,
+            x: src.x,
+        });
+    }
+    copied
+}
+
+struct ExpressionPlan {
+    rows: ChunkSeq[Ex],
+    width: u64,
+}
+
+// Nine words per Ex, one slot per row and room for the vector headers,
+// callback arguments and result slots. The private heaps are aligned.
+const EXPRESSION_MIN_ROWS: u64 = 65536;
+const EX_SLOT_BYTES: u64 = 8;
+const EX_RECORD_WORDS: u64 = 9;
+const EX_PART_BYTES: u64 = EX_SLOT_BYTES * (EX_RECORD_WORDS + 1);
+const EX_CONTROL_ROOM: u64 = 1024 * 1024;
+
+fn copy_part(in plan: ExpressionPlan, i: u64) -> Option[ChunkSeq[Ex]] {
+    let start = (plan.rows.len() *% i) / plan.width;
+    let end = (plan.rows.len() *% (i +% 1)) / plan.width;
+    let count = end -% start;
+    if stage2_heap_room() < count *% EX_PART_BYTES {
+        return Option::None;
+    }
+    Option::Some(copy_expressions(in plan.rows[start..end]))
+}
+
+// Copy at most one disjoint part per worker. The temporary table of
+// pointers in the plan becomes the destination after every worker joins.
+fn copy_in_reservation(in rows: ChunkSeq[Ex], width: u64, bytes: u64) -> Option[ChunkSeq[Ex]] {
+    let mut plan = ExpressionPlan { rows: copy_seq[Ex](in rows), width };
+    let parts = stage2_map[ExpressionPlan, ChunkSeq[Ex]](in plan, width, bytes, copy_part);
+    let mut next: u64 = 0;
+    for i in 0..width {
+        if let Option::Some(slot) = parts.try_get(i) {
+            if let Option::Some(chunk) = slot {
+                if !plan.rows.try_copy_from(next, in chunk.as_slice()) {
+                    return Option::None;
+                }
+                next = next +% chunk.len();
+                continue;
+            }
+        }
+        return Option::None;
+    }
+    if next == rows.len() {
+        Option::Some(plan.rows)
+    } else {
+        Option::None
+    }
+}
+
 impl Ast {
     pub fn reserve_lower(
         inout self.{caps, exts, fns, pms},
@@ -566,24 +639,69 @@ impl Ast {
         }
     }
 
-    pub fn deep_clone_in_heap(in self) -> Ast {
-        let mut exs = ChunkSeq::with_capacity[Ex](self.exs.len());
-        for i in 0..self.exs.len() {
-            match self.exs.try_get(i) {
-                Option::Some(src) => exs.push(Ex {
-                    kind: src.kind,
-                    s0: src.s0,
-                    s1: src.s1,
-                    a: src.a,
-                    b: src.b,
-                    c: src.c,
-                    n: src.n,
-                    m: src.m,
-                    x: src.x,
-                }),
-                Option::None => {},
-            }
+    // Workers append nested declarations to their own vectors. Shared
+    // records are read only until every worker has joined.
+    pub fn worker_snapshot(in self) -> Ast {
+        Ast {
+            region_spans: copy_seq[RegionSpan](in self.region_spans),
+            exs: copy_seq[Ex](in self.exs),
+            xs: copy_seq[u64](in self.xs),
+            pts: copy_seq[Pt](in self.pts),
+            pxs: copy_seq[u64](in self.pxs),
+            fns: copy_seq[FnR](in self.fns),
+            fn_spans: copy_seq[FnSpan](in self.fn_spans),
+            pms: copy_seq[Pm](in self.pms),
+            projs: copy_seq[u64](in self.projs),
+            paths: copy_seq[PathR](in self.paths),
+            psyms: copy_seq[u32](in self.psyms),
+            gens: copy_seq[Gn](in self.gens),
+            caps: copy_seq[u32](in self.caps),
+            exts: copy_seq[u32](in self.exts),
+            fn_by_key: copy_seq[u32](in self.fn_by_key),
+            effs: copy_seq[Ef](in self.effs),
+            egens: copy_seq[u32](in self.egens),
+            eops: copy_seq[Eop](in self.eops),
+            eff_by_name: copy_seq[u32](in self.eff_by_name),
+            hds: copy_seq[Hd](in self.hds),
+            cls: copy_seq[Cl](in self.cls),
+            pool_count: self.pool_count,
         }
+    }
+
+    // The caller supplies an unused, already reserved range below the
+    // assembly heap. Return its new cursor and a self-contained vector.
+    // Without a complete copy the caller can still clone the whole tree.
+    pub fn stage_expressions(in self, bottom: u64, end: u64) -> (u64, Option[ChunkSeq[Ex]]) {
+        let width = stage2_lanes();
+        let n = self.exs.len();
+        if width <= 1 || n < EXPRESSION_MIN_ROWS || bottom >= end || end > stage2_heap_mark() {
+            return (bottom, Option::None);
+        }
+        let rows = n / width +% 1;
+        let bytes = rows *% EX_PART_BYTES +% EX_CONTROL_ROOM;
+        let control = n *% EX_SLOT_BYTES +% EX_CONTROL_ROOM;
+        let capacity = end -% bottom;
+        if control > capacity || bytes > (capacity -% control) / width {
+            return (bottom, Option::None);
+        }
+        let saved = stage2_heap_swap(bottom);
+        let copied = copy_in_reservation(in self.exs, width, bytes);
+        let next = stage2_heap_mark();
+        let _ = stage2_heap_swap(saved);
+        if let Option::Some(rows) = copied {
+            return (next, Option::Some(rows));
+        }
+        (bottom, Option::None)
+    }
+
+    pub fn deep_clone_in_heap(in self) -> Ast {
+        let mut result = self.clone_tables_in_heap();
+        result.exs = copy_expressions(in self.exs.as_slice());
+        result
+    }
+
+    // The caller installs the separately copied expressions before use.
+    pub fn clone_tables_in_heap(in self) -> Ast {
         let mut pts = ChunkSeq::with_capacity[Pt](self.pts.len());
         for i in 0..self.pts.len() {
             match self.pts.try_get(i) {
@@ -715,14 +833,22 @@ impl Ast {
                 Option::None => {},
             }
         }
+        let mut region_spans = ChunkSeq::with_capacity[RegionSpan](self.region_spans.len());
+        for r in self.region_spans.as_slice() {
+            region_spans.push(RegionSpan { start: r.start, stop: r.stop, shift: r.shift });
+        }
+        let mut fn_spans = ChunkSeq::with_capacity[FnSpan](self.fn_spans.len());
+        for f in self.fn_spans.as_slice() {
+            fn_spans.push(FnSpan { start: f.start, end: f.end });
+        }
         Ast {
-            region_spans: copy_seq[RegionSpan](in self.region_spans),
-            exs,
+            region_spans,
+            exs: ChunkSeq::new[Ex](),
             xs: copy_seq[u64](in self.xs),
             pts,
             pxs: copy_seq[u64](in self.pxs),
             fns,
-            fn_spans: copy_seq[FnSpan](in self.fn_spans),
+            fn_spans,
             pms,
             projs: copy_seq[u64](in self.projs),
             paths,
@@ -799,6 +925,33 @@ impl Ast {
 
     pub fn px(in self, i: u64) -> u64 {
         u64_at(in self.pxs, i)
+    }
+
+    // Function counts include many declarations without bodies. The
+    // post-order ID of a body estimates how many expressions precede
+    // the next function. Only scheduling depends on the estimate.
+    pub fn body_cuts(in self, parts: u64) -> ChunkSeq[u64] {
+        let mut cuts = ChunkSeq::new[u64]();
+        cuts.push(0);
+        let total = self.exs.len() +% self.fns.len();
+        let mut expressions: u64 = 0;
+        for i in 0..self.fns.len() {
+            if cuts.len() >= parts {
+                break;
+            }
+            let body = self.function(i).body;
+            if body != NONE64 && body >= expressions {
+                expressions = body +% 1;
+            }
+            let cost = expressions +% i +% 1;
+            if cost *% parts >= total *% cuts.len() {
+                cuts.push(i +% 1);
+            }
+        }
+        while cuts.len() <= parts {
+            cuts.push(self.fns.len());
+        }
+        cuts
     }
 
     pub fn function(in self, i: u64) -> FnR {

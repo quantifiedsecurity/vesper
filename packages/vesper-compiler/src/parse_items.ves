@@ -17,6 +17,43 @@ fn parse_at_public_declaration(p: ParseCursor, n: i64) -> bool
         || (mode_token(k) && parse_type_declaration_kind(parse_nth(p, n + 1).kind))
 }
 
+// The callback attribute is contextual. Its name spans two packed words.
+fn parse_realtime_prefix(p: ParseCursor) -> ParseCursor
+    eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let has_pub = parse_at_word(p, 0, pub_word());
+    let marker = if has_pub { 1 } else { 0 };
+    if parse_nth(p, marker).kind != at_kind() {
+        p
+    } else {
+        let name_at = marker + 1;
+        let name = parse_nth(p, name_at);
+        let trailing_pub = !has_pub && parse_at_word(p, name_at + 1, pub_word());
+        let declaration = if trailing_pub {
+            name_at + 1 + 1
+        } else {
+            name_at + 1
+        };
+        let realtime_len = 8;
+        let realtime_head = 0x7265616c7469;
+        let realtime_tail = 0x6d65;
+        if name.kind == lower_kind()
+            && name.end - name.start == realtime_len
+            && word(name.start, name.start + word_bytes()) == realtime_head
+            && word(name.start + word_bytes(), name.end) == realtime_tail
+            && parse_nth(p, declaration).kind == fn_kind()
+        {
+            let after = parse_bump(parse_bump(p));
+            if has_pub || trailing_pub {
+                parse_bump(after)
+            } else {
+                after
+            }
+        } else {
+            p
+        }
+    }
+}
+
 fn parse_item(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     let start = parse_nth(p, 0).start;
     if parse_at_test_block(p) {
@@ -28,6 +65,7 @@ fn parse_item(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail
     } else if parse_at_rootless_import(p) {
         parse_rootless_import(p)
     } else {
+        let p = parse_realtime_prefix(p);
         let public = parse_at_word(p, 0, pub_word())
             && (parse_at_trait_or_model(p, 1) || parse_at_public_declaration(p, 1));
         let p = if public { parse_bump(p) } else { p };
@@ -106,6 +144,7 @@ fn parse_variants(p: ParseCursor) -> ParseCursor
 
 fn parse_functions(p: ParseCursor, op: bool) -> ParseCursor
     eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let p = if op { p } else { parse_realtime_prefix(p) };
     if parse_at(p, fn_kind()) {
         parse_functions(parse_function(p, op), op)
     } else if !op && parse_at_word(p, 0, pub_word()) && parse_nth(p, 1).kind == fn_kind() {

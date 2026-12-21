@@ -1333,3 +1333,120 @@ fn lib_build_options_pick_target_exports_and_abi() {
         }
     }
 }
+
+const CONST_ABI_V2_SOURCE: &str = "\
+@export(abi 2)
+pub const FLAG: bool = true;
+pub const NEG_FLAG: bool = !true;
+pub const SMALL_U8: u8 = 42;
+pub const COUNT_U32: u32 = 1000;
+pub const MASK_U64: u64 = 18446744073709551615;
+pub const CAP_USIZE: usize = 64;
+pub const OFFSET_I8: i8 = -12;
+pub const DELTA_I32: i32 = -512;
+pub const MIN_I64: i64 = -9223372036854775808;
+pub fn anchor() -> u64 { MASK_U64 }
+";
+
+const CONST_NON_SCALAR_V2_SOURCE: &str = "\
+@export(abi 2)
+pub copy struct Pair { a: u64, b: u64 }
+pub const BAD_PAIR: Pair = Pair { a: 1, b: 2 };
+pub fn anchor() -> u64 { 0 }
+";
+
+#[test]
+fn export_abi_v2_emits_folded_scalar_pub_consts_and_refuses_non_scalars() {
+    let scratch = Scratch::new("export-abi-v2-consts");
+    let input = scratch.0.join("consts.ves");
+    let object = scratch.0.join("consts.o");
+    let interface = scratch.0.join("consts.json");
+    let binding = scratch.0.join("binding.rs");
+    fs::write(&input, CONST_ABI_V2_SOURCE).unwrap();
+    let output = vesper_in(&scratch.0)
+        .args([
+            "build",
+            "--lib",
+            "--lib-name",
+            "consts",
+            "--target",
+            X86_64_LINUX,
+            "-o",
+        ])
+        .arg(&object)
+        .arg("--interface")
+        .arg(&interface)
+        .arg("--rust-binding")
+        .arg(&binding)
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "scalar const build: {output:?}");
+
+    let binding_text = fs::read_to_string(&binding).unwrap();
+    for expected in [
+        "pub const CAP_USIZE: usize = 64;",
+        "pub const COUNT_U32: u32 = 1000;",
+        "pub const DELTA_I32: i32 = -512;",
+        "pub const FLAG: bool = true;",
+        "pub const MASK_U64: u64 = 18446744073709551615;",
+        "pub const MIN_I64: i64 = -9223372036854775808;",
+        "pub const NEG_FLAG: bool = false;",
+        "pub const OFFSET_I8: i8 = -12;",
+        "pub const SMALL_U8: u8 = 42;",
+    ] {
+        assert!(
+            binding_text.contains(expected),
+            "missing `{expected}` in binding:\n{binding_text}"
+        );
+    }
+    assert!(
+        !binding_text.contains("fn vesper_consts_MASK_U64"),
+        "unexpected extern stub for folded scalar const:\n{binding_text}"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&interface).unwrap()).unwrap();
+    assert_eq!(json["abi"], ABI_INSTANCES);
+    let consts = json["constants"].as_array().expect("constants array");
+    let find_val = |name: &str| {
+        consts
+            .iter()
+            .find(|c| c["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing constant {name} in {json}"))["value"]
+            .clone()
+    };
+    assert_eq!(find_val("FLAG"), serde_json::json!(true));
+    assert_eq!(find_val("NEG_FLAG"), serde_json::json!(false));
+    assert_eq!(find_val("SMALL_U8"), serde_json::json!(42));
+    assert_eq!(find_val("DELTA_I32"), serde_json::json!(-512));
+    assert_eq!(
+        find_val("MIN_I64"),
+        serde_json::json!(-9223372036854775808_i64)
+    );
+
+    let bad_input = scratch.0.join("bad_const.ves");
+    let bad_object = scratch.0.join("bad_const.o");
+    fs::write(&bad_input, CONST_NON_SCALAR_V2_SOURCE).unwrap();
+    let bad_output = vesper_in(&scratch.0)
+        .args([
+            "build",
+            "--lib",
+            "--lib-name",
+            "badconst",
+            "--target",
+            X86_64_LINUX,
+            "-o",
+        ])
+        .arg(&bad_object)
+        .arg(&bad_input)
+        .output()
+        .unwrap();
+    assert_eq!(bad_output.status.code(), Some(REFUSED), "{bad_output:?}");
+    let err = stderr(&bad_output);
+    assert!(
+        err.contains("cannot export 'BAD_PAIR'")
+            && err.contains("cannot be emitted as a folded scalar pub const in export-abi/2"),
+        "unexpected refusal message: {err}"
+    );
+}

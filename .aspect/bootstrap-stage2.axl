@@ -7,7 +7,7 @@ _VERSION = "51.0.1"
 _TARGET = "@wasmtime//:wasmtime"
 _SERIAL_ENV = "VESPER_STAGE2_SERIAL"
 _SERIAL_VERSION = "vesper-stage2-serial 0.1.0"
-_USAGE = "usage: aspect bootstrap stage2 -- <which|which-host|precompile|run|core|exe-builder-core|verify|refresh-seed|port-builder-memory> ..."
+_USAGE = "usage: aspect bootstrap stage2 -- <which|which-host|precompile|run|core|exe-builder-core|verify|worker-bootstrap|refresh-seed|port-builder-memory> ..."
 
 _STAGE2_PACKAGE = "packages/vesper-stage2"
 
@@ -84,15 +84,21 @@ def _nonempty(ctx: TaskContext, path: str) -> bool:
     metadata = ctx.std.fs.try_metadata(path)
     return metadata != None and metadata.is_file and metadata.size > 0
 
+def _prepare_output(ctx: TaskContext, cwd: str, output: str):
+    ctx.std.fs.create_dir_all(_parent(output))
+    check(ctx, "rm", ["-f", "--", output, output + ".err.txt", output + ".stage", output + ".syms"], cwd)
+
 def _run(ctx: TaskContext, binary: str, root: str, cwd: str, source: str, package: str, output: str, entry: str, options: list[str], syms: str):
     output = root_path(cwd, output)
     directory = _parent(output)
-    ctx.std.fs.create_dir_all(directory)
-    check(ctx, "rm", ["-f", "--", output, output + ".err.txt", output + ".stage", output + ".syms"], cwd)
+    _prepare_output(ctx, cwd, output)
     flags = options + ["--dir", root + "::.", "--dir", directory + "::/out"]
     if syms:
         flags.extend(["--env", "VESPER_STAGE2_SYMS=" + syms])
     check(ctx, binary, ["run"] + flags + ["--argv0", "stage2", source, package, "/out/" + output.rpartition("/")[2], entry], cwd)
+    _check_output(ctx, output)
+
+def _check_output(ctx: TaskContext, output: str):
     diagnostic = output + ".err.txt"
     if _nonempty(ctx, diagnostic):
         ctx.std.io.stderr.write("stage2 error diagnostic (" + diagnostic + "):\n" + ctx.std.fs.read_to_string(diagnostic))
@@ -166,6 +172,9 @@ def _stage2(ctx: TaskContext) -> int:
         if not command(ctx, "cmp", ["-s", "--", original, stage3], cwd).status().success:
             ctx.std.process.exit(1, "stage2 fixed-point mismatch: %s differs from %s" % (original, stage3))
         ctx.std.io.stdout.write("== Stage 2 fixed-point verified under %s: stage2 == stage3 (%d bytes)\n" % (version, ctx.std.fs.metadata(stage3).size))
+    elif mode == "worker-bootstrap" and len(values) in [2, 3]:
+        work = root_path(cwd, values[2]) if len(values) == 3 else root + "/target/bootstrap-stage2"
+        _worker_bootstrap(ctx, root, cwd, values[0], values[1], work, "1")
     elif mode == "refresh-seed" and len(values) <= 1:
         _refresh_seed(ctx, root, cwd, root_path(cwd, values[0]) if values else root + "/target/bootstrap-stage2", syms)
     elif mode == "port-builder-memory" and len(values) <= 1:
@@ -189,11 +198,19 @@ _PORT_BUILDER_HEAP_PAGES = _PORT_BUILDER_MEMORY_LIMIT_BYTES // _WASM_PAGE_BYTES
 _STAGE2_HEAP_PAGES = 262144
 _HEAP_PAGES_ENV = "VESPER_STAGE2_HEAP_PAGES="
 
+def _wide_options(ctx: TaskContext):
+    options = ["--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES)]
+    # Match the Bazel driver's virtual reservation. Growing past 4 GiB
+    # otherwise copies the live heap. The serial host has no Wasmtime flags.
+    if ctx.std.env.var(_SERIAL_ENV) == None:
+        options.extend(["-O", "memory-reservation=" + str(_STAGE2_HEAP_PAGES * _WASM_PAGE_BYTES)])
+    return options
+
 def _port_builder_memory(ctx: TaskContext, root: str, cwd: str, work: str, syms: str):
     binary, _ = _stage2_host(ctx, root, cwd)
     stage_a = work + "/stage2_a.wasm"
     stage_b = work + "/stage2_b.wasm"
-    wide = ["--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES)]
+    wide = _wide_options(ctx)
     _run(ctx, binary, root, cwd, root + "/" + SEED, _STAGE2_PACKAGE, stage_a, "main", wide, syms)
     _run(ctx, binary, root, cwd, stage_a, _STAGE2_PACKAGE, stage_b, "main", wide, syms)
     capped = ["-W", "max-memory-size=" + str(_PORT_BUILDER_MEMORY_LIMIT_BYTES), "--env", _HEAP_PAGES_ENV + str(_PORT_BUILDER_HEAP_PAGES)]
@@ -209,7 +226,7 @@ def _exe_builder_core(ctx: TaskContext, root: str, cwd: str, output: str, work: 
     binary, _ = _stage2_host(ctx, root, cwd)
     stage_a = work + "/stage2_a.wasm"
     stage_b = work + "/stage2_b.wasm"
-    wide = ["--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES)]
+    wide = _wide_options(ctx)
     _run(ctx, binary, root, cwd, root + "/" + SEED, _STAGE2_PACKAGE, stage_a, "main", wide, syms)
     _run(ctx, binary, root, cwd, stage_a, _STAGE2_PACKAGE, stage_b, "main", wide, syms)
     _run(ctx, binary, root, cwd, stage_b, _EXE_BUILDER_PACKAGE, output, "main", wide, syms)
@@ -228,13 +245,107 @@ def _core(ctx: TaskContext, root: str, cwd: str, package: str, output: str, work
 def _same(ctx: TaskContext, cwd: str, left: str, right: str) -> bool:
     return command(ctx, "cmp", ["-s", "--", left, right], cwd).status().success
 
+# Keep the output ABI fixed even when the active pool is smaller.
+_WORKER_WIDTHS = ["1", "2", "4"]
+_ALL_WIDTHS = "all"
+_SAMPLE_ENV = "VESPER_STAGE2_SAMPLE_MS"
+_CACHE_ENV = "VESPER_STAGE2_CACHE"
+_HUGE_PAGES_ENV = "VESPER_STAGE2_HUGE_PAGES"
+_THREAD_ENV = "VESPER_STAGE2_THREADS=" + str(int(_WORKER_WIDTHS[-1]) - 1)
+_JOBS_ENV = "VESPER_STAGE2_JOBS="
+_REUSE_BUILDER = "--reuse"
+
+def _run_worker_stages(ctx: TaskContext, runner: str, root: str, cwd: str, source: str, output: str, final: str, count: str, syms: str, reuse: bool):
+    directory = _parent(output)
+    _prepare_output(ctx, cwd, output)
+    _prepare_output(ctx, cwd, final)
+    interval = ctx.std.env.var(_SAMPLE_ENV)
+    sampling = ["--sample-ms", interval] if interval else []
+    caching = [] if ctx.std.env.var(_CACHE_ENV) == "0" else ["--cache"]
+    pages = [] if ctx.std.env.var(_HUGE_PAGES_ENV) == "0" else ["--huge-pages"]
+    status = command(ctx, runner, [
+        "--dir", root + "=.", "--dir", directory + "=/out",
+    ] + sampling + caching + pages + [
+        "--memory-reservation", str(_STAGE2_HEAP_PAGES * _WASM_PAGE_BYTES),
+        "--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES),
+        "--env", "VESPER_STAGE2_SYMS=" + syms,
+        "--env", _THREAD_ENV,
+        "--env", _JOBS_ENV + count,
+        "--next-stage" if reuse else "--rebuild", output, "/out/" + final.rpartition("/")[2],
+        "--report", source, _STAGE2_PACKAGE, "/out/" + output.rpartition("/")[2], "main",
+    ], cwd).status()
+    _check_output(ctx, output)
+    if not reuse and not _same(ctx, cwd, source, output):
+        ctx.std.process.exit(1, "worker bootstrap fixed-point mismatch between builder and stage 2 in " + directory)
+    _check_output(ctx, final)
+    if not status.success:
+        ctx.std.process.exit(1, "worker bootstrap failed in " + directory)
+    if not reuse and not _same(ctx, cwd, source + ".syms", output + ".syms"):
+        ctx.std.process.exit(1, "worker bootstrap symbol mismatch between builder and stage 2 in " + directory)
+
+def _worker_bootstrap(ctx: TaskContext, root: str, cwd: str, seed: str, count: str, work: str, syms: str):
+    if count not in _WORKER_WIDTHS and count != _ALL_WIDTHS:
+        ctx.std.process.exit(2, "worker-bootstrap expects SEED|--reuse {1|2|4|all} [WORK]")
+    reuse = seed == _REUSE_BUILDER
+    runner = ctx.std.env.var("VESPER_STAGE2_RUNNER") or root + "/target/release/vesper-stage2-runner"
+    runner = root_path(cwd, runner)
+    wide = _wide_options(ctx)
+    stage_a = work + "/stage2_a.wasm"
+    builder = work + "/builder.wasm"
+    stage2_path = work + "/stage2.wasm"
+    stage3_path = work + "/stage3.wasm"
+    serial = ctx.std.env.var(_SERIAL_ENV) != None or not _executable(ctx, runner)
+    if count == _ALL_WIDTHS and serial:
+        ctx.std.process.exit(2, "comparing worker counts needs the worker host")
+    if reuse:
+        if serial or not _nonempty(ctx, builder):
+            ctx.std.process.exit(2, "--reuse needs the worker host and an existing " + builder)
+    else:
+        binary, _ = _stage2_host(ctx, root, cwd)
+    if serial:
+        ctx.std.io.stderr.write("Worker host unavailable, building serially\n")
+        _run(ctx, binary, root, cwd, seed, _STAGE2_PACKAGE, builder, "main", wide, syms)
+        _run(ctx, binary, root, cwd, builder, _STAGE2_PACKAGE, stage2_path, "main", wide, syms)
+        _run(ctx, binary, root, cwd, stage2_path, _STAGE2_PACKAGE, stage3_path, "main", wide, syms)
+        _verify_worker_pair(ctx, cwd, work, "1")
+    else:
+        # The current backend supplies the pool and the owned-result ABI.
+        # Both measured stages run that backend at the requested width.
+        if not reuse:
+            _run(ctx, binary, root, cwd, seed, _STAGE2_PACKAGE, stage_a, "main", wide, syms)
+            _run(ctx, binary, root, cwd, stage_a, _STAGE2_PACKAGE, builder, "main", wide + ["--env", _THREAD_ENV], syms)
+        reference = None
+        for width in (_WORKER_WIDTHS if count == _ALL_WIDTHS else [count]):
+            directory = work + "/threads-" + width if count == _ALL_WIDTHS else work
+            output = directory + "/stage2.wasm"
+            ctx.std.io.stdout.write("== Compiling stages 2 and 3 with %s total threads\n" % width)
+            _run_worker_stages(ctx, runner, root, cwd, builder, output, directory + "/stage3.wasm", width, syms, reuse)
+            _verify_worker_pair(ctx, cwd, directory, width)
+            if reference == None:
+                reference = output
+            else:
+                for suffix in ["", ".syms"]:
+                    if not _same(ctx, cwd, reference + suffix, output + suffix):
+                        ctx.std.process.exit(1, "worker count mismatch between %s and %s" % (reference + suffix, output + suffix))
+        if count == _ALL_WIDTHS:
+            ctx.std.io.stdout.write("== Identical Wasm and symbols across %s total threads\n" % ", ".join(_WORKER_WIDTHS))
+
+def _verify_worker_pair(ctx: TaskContext, cwd: str, work: str, count: str):
+    stage2_path = work + "/stage2.wasm"
+    stage3_path = work + "/stage3.wasm"
+    if not _same(ctx, cwd, stage2_path, stage3_path):
+        ctx.std.process.exit(1, "worker bootstrap fixed-point mismatch in " + work)
+    if not _nonempty(ctx, stage2_path + ".syms") or not _same(ctx, cwd, stage2_path + ".syms", stage3_path + ".syms"):
+        ctx.std.process.exit(1, "worker bootstrap symbol mismatch between stage 2 and stage 3 in " + work)
+    ctx.std.io.stdout.write("== Fixed point verified with %s total threads in %s\n" % (count, work))
+
 def _refresh_seed(ctx: TaskContext, root: str, cwd: str, work: str, syms: str):
     # The seed builds stage A from today's sources. A equal to the seed means
     # the seed is current. Otherwise A builds B and B builds C; B == C is
     # Stage 2 rebuilding itself, and B becomes the seed. Every stage has the
     # wide heap: a compiler's heap is fixed when it is built, so a seed built
     # with the default 4 GiB heap can compile only what fits in 4 GiB (#7082).
-    wide = ["--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES)]
+    wide = _wide_options(ctx)
     binary, version = _stage2_host(ctx, root, cwd)
     ctx.std.io.stdout.write("== Using %s (%s)\n" % (version, binary))
     seed = root + "/" + SEED

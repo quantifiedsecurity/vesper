@@ -1,0 +1,279 @@
+// A threaded module runs with interruptible calls. Avoid a new call
+// frame, tail-heap bookkeeping and abort checks for total word operations.
+// Match the actual IR. Even a similarly named function with a different
+// body, signature or effects must go through the ordinary call path.
+use @vesper/check-data::input::ctx_new;
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{n32, u32_at, w};
+use @vesper/place-ir::{BlockRow, InstRow, program_new};
+use @vesper/place-ir::codes::{Lit, Op, Term};
+use self::element_code::{OP_I64_ADD, OP_I64_AND};
+use self::enc::{Code, OP_I64_MUL, OP_I64_SUB, code_new};
+use self::ir::{FnInfo, Ir, IrParam, empty_facts, ir_new};
+use self::plan::{Cx, Inst, R_ORDINARY, cx_new};
+
+const NO_TAIL: u32 = 4294967295;
+const U32_MASK: u64 = 4294967295;
+const BINARY_ARITY: u64 = 2;
+const READ_WORDS: u64 = 4;
+const PROJECTION_COUNT: u64 = 3;
+const LITERAL_WORDS: u64 = 3;
+const UNARY_WORDS: u64 = 2;
+const BINARY_WORDS: u64 = 3;
+const CONVERSION_INSTRUCTIONS: u64 = 2;
+const BINARY_INSTRUCTIONS: u64 = 3;
+const LEFT_VALUE: u64 = 1;
+const RIGHT_VALUE: u64 = 2;
+const VALUE_HIGH_WORD: u64 = 2;
+const WRAP_U32: Str = "wrapping_u32";
+const WIDEN_U64: Str = "widen_u64";
+const WRAP_ADD: Str = "wrapping_add";
+const WRAP_SUB: Str = "wrapping_sub";
+const WRAP_MUL: Str = "wrapping_mul";
+
+// A plain Read observes the current state token and leaves it unchanged.
+// Any instruction advancing that token must stay in the callee.
+fn reads(in ir: Ir, row: InstRow, name: u32) -> bool {
+    if row.op != Op::Read
+        || row.tin != row.tout
+        || row.fallible != 0
+        || row.n != READ_WORDS
+        || ir.word(row.a) != w(name)
+        || ir.word(row.a +% PROJECTION_COUNT) != 0
+    {
+        return false;
+    }
+    let path = ir.word(row.a +% 1);
+    path < ir.program.path_count() && ir.program.path(path).n == 0
+}
+
+fn word_result(
+    in ctx: Cx,
+    info: FnInfo,
+    block: BlockRow,
+    in vals: ChunkSeq[u32],
+    inout code.{bytes, count}: Code,
+) -> bool {
+    if block.term != Term::Return
+        || block.tn != 1
+        || (block.ic != CONVERSION_INSTRUCTIONS && block.ic != BINARY_INSTRUCTIONS)
+    {
+        return false;
+    }
+    let first = ctx.ir.program.inst(block.i0);
+    let last = ctx.ir.program.inst(block.i0 +% (block.ic -% 1));
+    let p = ctx.ir.param(info.p0);
+    if !reads(in ctx.ir, first, p.name)
+        || first.ty != p.ty
+        || first.dest == last.dest
+        || last.has_token != 0
+        || last.fallible != 0
+        || ctx.ir.word(block.ta) != w(last.dest)
+        || last.ty != info.result
+        || ctx.ir.word(last.a +% LEFT_VALUE) != w(first.dest)
+    {
+        return false;
+    }
+    let op = n32(ctx.ir.word(last.a));
+    let left = ctx.types.name(p.ty);
+    let result = ctx.types.name(info.result);
+    if block.ic == CONVERSION_INSTRUCTIONS {
+        if info.pn != 1 || last.op != Op::Unary || last.n != UNARY_WORDS {
+            return false;
+        }
+        if left == ctx.syms.u32_
+            && result == ctx.syms.u64_
+            && ctx.names.spells(op, in WIDEN_U64.as_bytes())
+        {
+            code.get(u32_at(in vals, 0));
+            return true;
+        }
+        if left == ctx.syms.u64_
+            && result == ctx.syms.u32_
+            && ctx.names.spells(op, in WRAP_U32.as_bytes())
+        {
+            code.get(u32_at(in vals, 0));
+            code.u64_const(U32_MASK);
+            code.op(OP_I64_AND);
+            return true;
+        }
+        return false;
+    }
+    if last.op != Op::Binary || last.n != BINARY_WORDS || left != ctx.syms.u64_ || result != left {
+        return false;
+    }
+    let right = ctx.ir.program.inst(block.i0 +% 1);
+    if ctx.ir.word(last.a +% RIGHT_VALUE) != w(right.dest)
+        || right.dest == first.dest
+        || right.dest == last.dest
+        || right.ty != p.ty
+        || right.tin != right.tout
+        || right.fallible != 0
+    {
+        return false;
+    }
+    let wasm = if ctx.names.spells(op, in WRAP_ADD.as_bytes()) {
+        OP_I64_ADD
+    } else if ctx.names.spells(op, in WRAP_SUB.as_bytes()) {
+        OP_I64_SUB
+    } else if ctx.names.spells(op, in WRAP_MUL.as_bytes()) {
+        OP_I64_MUL
+    } else {
+        return false;
+    };
+    if info.pn == 1
+        && right.op == Op::Const
+        && right.n == LITERAL_WORDS
+        && ctx.ir.word(right.a) == Lit::Int
+        && ctx.ir.word(right.a +% VALUE_HIGH_WORD) == 0
+    {
+        code.get(u32_at(in vals, 0));
+        code.u64_const(ctx.ir.word(right.a +% 1));
+    } else if info.pn == BINARY_ARITY {
+        let q = ctx.ir.param(info.p0 +% 1);
+        if p.name == q.name || q.ty != p.ty || !reads(in ctx.ir, right, q.name) {
+            return false;
+        }
+        code.get(u32_at(in vals, 0));
+        code.get(u32_at(in vals, 1));
+    } else {
+        return false;
+    }
+    code.op(wasm);
+    true
+}
+
+// Arguments have already been evaluated by call_args. Emit nothing on
+// failure so the caller can use the normal function and its effect row.
+pub fn inline_leaf(
+    in ctx: Cx,
+    inst: Inst,
+    in vals: ChunkSeq[u32],
+    inout code.{bytes, count}: Code,
+) -> bool {
+    if inst.role != R_ORDINARY
+        || inst.vn != 0
+        || inst.cn != 0
+        || inst.ln != 0
+        || ctx.fn_sig(inst.base) == 0
+    {
+        return false;
+    }
+    let sig = ctx.sig(inst.base);
+    let info = ctx.ir.info(inst.fn_index);
+    if sig.eff_count != 0
+        || sig.tail != NO_TAIL
+        || sig.gen_count != 0
+        || info.pn != sig.pn
+        || info.pn != vals.len()
+        || info.pn == 0
+        || info.pn > BINARY_ARITY
+        || sig.result != info.result
+    {
+        return false;
+    }
+    for i in 0..info.pn {
+        let parameter = ctx.ir.param(info.p0 +% i);
+        let declared = ctx.facts.param(sig.p0 +% i);
+        if parameter.pass == TyPass::Inout
+            || parameter.pass != declared.pass
+            || parameter.ty != declared.ty
+        {
+            return false;
+        }
+    }
+    let row = ctx.ir.program.function(inst.fn_index);
+    if row.bc != 1 || row.name != inst.base || row.b0 >= ctx.ir.program.blocks.len() {
+        return false;
+    }
+    let entry = ctx.ir.program.block(row.b0);
+    word_result(in ctx, info, entry, in vals, inout code)
+}
+
+test {
+    fn test_leaf_requires_an_unprojected_argument_and_direct_return() -> bool {
+        let mut ctx = cx_new(
+            sink ctx_new(),
+            sink empty_facts(0, 1, 1, 1),
+            sink ir_new(sink program_new()),
+        );
+        let param = ctx.names.intern(in "x".as_bytes());
+        let first_ty = ctx.types.named0(ctx.syms.u32_);
+        let result = ctx.types.named0(ctx.syms.u64_);
+        let op = ctx.names.intern(in WIDEN_U64.as_bytes());
+        let names = ChunkSeq::new[u32]();
+        let path = ctx.ir.program.add_path(in names);
+        ctx.ir.fn_params.push(IrParam { name: param, pass: 0, ty: first_ty });
+        ctx.ir.program.ops.push(w(param));
+        ctx.ir.program.ops.push(path);
+        ctx.ir.program.ops.push(0);
+        ctx.ir.program.ops.push(0);
+        ctx.ir.program.ops.push(w(op));
+        ctx.ir.program.ops.push(0);
+        ctx.ir.program.ops.push(1);
+        ctx.ir.program.insts.push(InstRow {
+            op: Op::Read,
+            dest: 0,
+            ty: first_ty,
+            s0: 0,
+            s1: 0,
+            tin: 0,
+            tout: 0,
+            has_token: 1,
+            fallible: 0,
+            a: 0,
+            n: READ_WORDS,
+        });
+        ctx.ir.program.insts.push(InstRow {
+            op: Op::Unary,
+            dest: 1,
+            ty: result,
+            s0: 0,
+            s1: 0,
+            tin: 0,
+            tout: 0,
+            has_token: 0,
+            fallible: 0,
+            a: READ_WORDS,
+            n: UNARY_WORDS,
+        });
+        let info = FnInfo {
+            name: 0,
+            p0: 0,
+            pn: 1,
+            result,
+            effects: 0,
+            local_start: 0,
+            local_count: 0,
+            value_start: 0,
+            value_count: 2,
+        };
+        let block = BlockRow {
+            ha: 0,
+            hn: 0,
+            i0: 0,
+            ic: CONVERSION_INSTRUCTIONS,
+            term: Term::Return,
+            ta: 6,
+            tn: 1,
+        };
+        let mut vals = ChunkSeq::new[u32]();
+        vals.push(1);
+        let mut code = code_new();
+        if !word_result(in ctx, info, block, in vals, inout code) || code.len() != 1 {
+            return false;
+        }
+        let mut advancing = ctx.ir.program.inst(0);
+        advancing.tout = 1;
+        if reads(in ctx.ir, advancing, param) {
+            return false;
+        }
+        let _ = ctx.ir.program.ops.try_set(block.ta, 0);
+        if word_result(in ctx, info, block, in vals, inout code) {
+            return false;
+        }
+        let _ = ctx.ir.program.ops.try_set(block.ta, 1);
+        let _ = ctx.ir.program.ops.try_set(PROJECTION_COUNT, 1);
+        !word_result(in ctx, info, block, in vals, inout code) && code.len() == 1
+    }
+}

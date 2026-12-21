@@ -1,0 +1,216 @@
+// A worker starts with the same name, type and effect-row IDs as its
+// siblings. Intern only its additions in declaration order. Distinct
+// workers can discover the same spelling or type at different local IDs.
+use self::names::Names;
+use self::types::{EffNode, TyKind, Types};
+use self::util::{n32, return_vector, take_vector, u32_at, w};
+
+const NONE32: u32 = 4294967295;
+
+pub copy struct Prefix {
+    names: u64,
+    types: u64,
+    rows: u64,
+}
+
+pub fn prefix(in names: Names, in types: Types) -> Prefix {
+    Prefix { names: names.len(), types: types.nodes.len(), rows: types.rows.len() }
+}
+
+pub struct Rebase {
+    base: Prefix,
+    names: ChunkSeq[u32],
+    types: ChunkSeq[u32],
+    rows: ChunkSeq[u32],
+}
+
+impl Rebase {
+    pub fn symbol(in self, id: u32) -> u32 {
+        if id == NONE32 || w(id) < self.base.names {
+            return id;
+        }
+        u32_at(in self.names, w(id) -% self.base.names)
+    }
+
+    fn label(in self, plus_one: u32) -> u32 {
+        if plus_one == 0 {
+            return 0;
+        }
+        self.symbol(plus_one -% 1) +% 1
+    }
+
+    pub fn ty(in self, id: u32) -> u32 {
+        if id == NONE32 || w(id) < self.base.types {
+            return id;
+        }
+        u32_at(in self.types, w(id) -% self.base.types)
+    }
+
+    pub fn row(in self, id: u32) -> u32 {
+        if id == NONE32 || w(id) < self.base.rows {
+            return id;
+        }
+        u32_at(in self.rows, w(id) -% self.base.rows)
+    }
+}
+
+pub fn merge_tables(
+    base: Prefix,
+    in src_names: Names,
+    in src: Types,
+    inout names: Names,
+    inout dst: Types,
+) -> Rebase {
+    let mut symbols = ChunkSeq::with_capacity[u32](src_names.len() -% base.names);
+    for i in base.names..src_names.len() {
+        symbols.push(names.intern_from(in src_names, n32(i)));
+    }
+    merge_types(base, sink symbols, in src, inout dst)
+}
+
+// Types only refer to earlier types. An effect row can contain type
+// arguments, and a function type can refer to that row. Replay the rows
+// through the one requested just before inserting each such type.
+pub fn merge_types(
+    base: Prefix,
+    sink names: ChunkSeq[u32],
+    in src: Types,
+    inout dst: Types,
+) -> Rebase {
+    let mut ids = Rebase {
+        base,
+        names,
+        types: ChunkSeq::with_capacity[u32](src.nodes.len() -% base.types),
+        rows: ChunkSeq::with_capacity[u32](src.rows.len() -% base.rows),
+    };
+    let mut args = take_vector[u32](inout dst.work.ids);
+    let mut passes = take_vector[u8](inout dst.work.bytes);
+    let mut effects = ChunkSeq::new[EffNode]();
+    for i in base.types..(src.nodes.len() +% 1) {
+        let last = i == src.nodes.len();
+        let node = src.node(if last { 0 } else { n32(i) });
+        let has_row = node.kind == TyKind::Fn || node.kind == TyKind::Row;
+        let end = if last {
+            src.rows.len()
+        } else if has_row && node.r2 != NONE32 {
+            w(node.r2) +% 1
+        } else {
+            0
+        };
+        while base.rows +% ids.rows.len() < end {
+            args.clear();
+            effects.clear();
+            let row = src.row(n32(base.rows +% ids.rows.len()));
+            for j in 0..w(row.n) {
+                let eff = src.effect_at(w(row.a) +% j);
+                effects.push(EffNode {
+                    label: ids.label(eff.label),
+                    name: ids.symbol(eff.name),
+                    a: n32(args.len()),
+                    n: eff.n,
+                });
+                for k in 0..w(eff.n) {
+                    args.push(ids.ty(u32_at(in src.items, w(eff.a) +% k)));
+                }
+            }
+            let id = dst.mk_row(in effects, in args, ids.label(row.tail));
+            ids.rows.push(id);
+        }
+        if last {
+            break;
+        }
+        args.clear();
+        passes.clear();
+        for j in 0..w(node.n) {
+            args.push(ids.ty(src.arg(n32(i), j)));
+            if node.kind == TyKind::Fn {
+                passes.push(src.param_pass(n32(i), j));
+            }
+        }
+        // Integer literals store the high word of the magnitude in r/r2.
+        let result = if node.kind == TyKind::Fn {
+            ids.ty(node.r)
+        } else {
+            node.r
+        };
+        let row = if has_row { ids.row(node.r2) } else { node.r2 };
+        let id = dst.mk_with(
+            node.kind,
+            node.mode,
+            ids.symbol(node.name),
+            in args,
+            in passes,
+            result,
+            row,
+            node.lit,
+        );
+        ids.types.push(id);
+    }
+    return_vector[u8](inout dst.work.bytes, sink passes);
+    return_vector[u32](inout dst.work.ids, sink args);
+    ids
+}
+
+test {
+    fn test_ordered_merge_rebases_types_effects_and_repeated_symbols() -> bool {
+        let mut names = self::names::names_new();
+        let mut types = self::types::types_new(inout names);
+        let base = prefix(in names, in types);
+        let mut other_names = names.deep_clone_in_heap();
+        let mut other = types.deep_clone_in_heap();
+        let op = other_names.intern(in "Operation".as_bytes());
+        let label = other_names.intern(in "capability".as_bytes());
+        let tail = other_names.intern(in "tail".as_bytes());
+        let param = other.named0(op);
+        let lit = other.wide_literal(false, 19, 7);
+        let result = other.tuple2(param, lit);
+        let mut args = ChunkSeq::new[u32]();
+        args.push(param);
+        let mut passes = ChunkSeq::new[u8]();
+        passes.push(self::types::TyPass::Sink);
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { label: label +% 1, name: op, a: 0, n: 1 });
+        let row = other.mk_row(in effects, in args, tail +% 1);
+        let fun = other.mk_with(
+            TyKind::Fn,
+            self::types::TyMode::Copy,
+            0,
+            in args,
+            in passes,
+            result,
+            row,
+            0,
+        );
+
+        // The preceding range introduced a different type and a shared
+        // label. Its symbols and effect rows occupy the same local IDs.
+        let first = names.intern(in "First".as_bytes());
+        let shared = names.intern(in "capability".as_bytes());
+        let _ = types.named0(first);
+        let empty = ChunkSeq::new[EffNode]();
+        let _ = types.mk_row(in empty, in args, first +% 1);
+        let ids = merge_tables(base, in other_names, in other, inout names, inout types);
+        let symbols = names.len();
+        let nodes = types.nodes.len();
+        let rows = types.rows.len();
+        let again = merge_tables(base, in other_names, in other, inout names, inout types);
+        let f = types.node(ids.ty(fun));
+        let r = types.row(f.r2);
+        let effect = types.effect_at(w(r.a));
+        ids.symbol(label) == shared
+            && ids.symbol(op) != first
+            && ids.ty(fun) == again.ty(fun)
+            && ids.ty(NONE32) == NONE32
+            && f.r == ids.ty(result)
+            && f.r2 == ids.row(row)
+            && types.param_pass(ids.ty(fun), 0) == self::types::TyPass::Sink
+            && effect.label == shared +% 1
+            && effect.name == ids.symbol(op)
+            && u32_at(in types.items, w(effect.a)) == ids.ty(param)
+            && r.tail == ids.symbol(tail) +% 1
+            && types.wide_literal(false, 19, 7) == ids.ty(lit)
+            && names.len() == symbols
+            && types.nodes.len() == nodes
+            && types.rows.len() == rows
+    }
+}

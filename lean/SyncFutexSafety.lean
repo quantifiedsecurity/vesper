@@ -67,13 +67,13 @@ theorem rawMutex_step_preserves_inv {s s' : RawMutexState}
     (hstep : RawMutexStep s s') : RawMutexInv s' := by
   cases hstep with
   | acquireFast =>
-      refine ⟨fun h => by cases h, fun _ => rfl, Nat.le_refl 1⟩
+      refine ⟨fun h => (by cases h), fun _ => rfl, Nat.le_refl 1⟩
   | acquireContended =>
-      refine ⟨fun h => by cases h, fun _ => rfl, Nat.le_refl 1⟩
+      refine ⟨fun h => (by cases h), fun _ => rfl, Nat.le_refl 1⟩
   | markContended =>
-      refine ⟨fun h => by cases h, fun _ => rfl, Nat.le_refl 1⟩
+      refine ⟨fun h => (by cases h), fun _ => rfl, Nat.le_refl 1⟩
   | parkAlreadyContended =>
-      refine ⟨fun h => by cases h, fun _ => rfl, Nat.le_refl 1⟩
+      refine ⟨fun h => (by cases h), fun _ => rfl, Nat.le_refl 1⟩
   | unlockFast =>
       refine ⟨fun _ => rfl, fun h => (h rfl).elim, Nat.zero_le 1⟩
   | unlockContended =>

@@ -42,12 +42,17 @@ use @vesper/check-data::util::{
     stage2_heap_reset,
     stage2_heap_room,
     stage2_heap_swap,
+    stage2_lanes,
+    stage2_limit_lanes,
+    stage2_map,
+    stage2_release_map,
+    stage2_scratch_map,
     take_vector,
     u32_at,
     u64_at,
     w,
 };
-use @vesper/check-data::world::{World, set_by_symbol};
+use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol, sort_span_rows};
 use @vesper/check-lower-input::{
     OptimizerTypes,
     TensorModule,
@@ -56,6 +61,7 @@ use @vesper/check-lower-input::{
     lower_package_destinations,
     optimizer_rows,
     package_destinations,
+    package_fission_needed,
     record_package_destinations,
     tensor_module_of,
 };
@@ -65,6 +71,7 @@ use @vesper/check-names-packages::{
     AssemblyMetadata,
     GENERATED_MODULE_PACKAGE,
     append_parse_diagnostics,
+    assemble_all_bytes,
     assemble_next_bytes,
     assembly_begin_bytes,
     assembly_begin_given_bytes,
@@ -82,6 +89,7 @@ use @vesper/place-ir-lower::ast::{
     Cl,
     X_CALL,
     X_FIELD,
+    X_MATCH,
     X_NAME,
     call_arg_receiver_word,
 };
@@ -112,11 +120,16 @@ use self::ast_lower::{
     contains_pattern_rests,
     entry_symbols,
 };
+use self::ast_parts::build_ir_ast_parallel;
 use self::byte_views::byte_views_valid;
 use self::collect::{
     CollectedProgram,
+    collect_declarations,
     collect_program,
     collect_program_traits,
+    complete_declarations,
+    declaration_snapshot,
+    program_needs,
     record_native_prelude,
 };
 use self::facts::record_failure_ops;
@@ -192,7 +205,7 @@ use self::sugar_policy::{
     policy_inputs,
     resolve_rows,
 };
-use self::typecheck::{typecheck_ast, typecheck_ast_traits};
+use self::typecheck::{typecheck_ast, typecheck_ast_traits, typecheck_for_plan};
 use self::linear::{
     LinearCode,
     check_generator_sequence_loans,
@@ -254,8 +267,8 @@ pub fn sugar_policy_exports_valid(
         return false;
     }
     let mut region_errors = ChunkSeq::new[u8]();
-    let (_, _, _, _, _, violation) = typecheck_ast(
-        in ast,
+    let (_, _, _, _, _, _, violation) = typecheck_ast(
+        sink ast,
         sink names,
         sink types,
         sink world,
@@ -279,9 +292,14 @@ const EXE_BUILDER_PACKAGE: Str = "packages/vesper-exe-builder";
 // that imports its shared memory and is run by crates/vesper-stage2-runner,
 // so it is never wrapped as a component.
 const THREADS_ENV: Str = "VESPER_STAGE2_THREADS";
+// Parallelism of this compilation, independent of the output's ABI.
+const JOBS_ENV: Str = "VESPER_STAGE2_JOBS";
+const INVALID_JOB_COUNT: Str = "expected a positive thread count within the compiler's capacity";
 const PREVIEW3_ENV: Str = "VESPER_STAGE2_WASIP3";
-// The exit code of a `THREADS_ENV` that is not a decimal count.
+// The exit code for an invalid worker count or job limit.
 const BAD_THREADS: u64 = 13;
+// The wasi:thread-spawn argument is a positive signed i32.
+const MAX_WORKER_INDEX: u64 = 2147483647;
 const DECIMAL_BASE: u64 = 10;
 const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
@@ -431,57 +449,46 @@ fn write_sidecar(in out_wasm: Str, in suffix: Str, in data: Slice[u8]) eff [Ffi[
     };
 }
 
-copy struct ViewSpan {
-    start: u64,
-    end: u64,
-}
+// Only matching a mutable read places the bound name inside the sequence.
+// Set the TryGet receiver to TyPass::Inout for wasm_element_views here
+// so the shared place IR stays unchanged.
+const SEQ_RECEIVER_PASS: u64 = 2;
 
-// Mark mutable element-view `match x.try_get_mut(i)` scrutinees with `TyPass::Inout`
-// on their `Op::Seq(MakeSeq, "TryGet")` receiver operand (`wasm_element_views`),
-// without altering `@vesper/place-ir-lower` differential output.
 fn mark_mut_element_views(inout l.{ast, ctx.names, program}: L) {
-    let m_v = stage2_heap_mark();
-    let mut views = ChunkSeq::new[ViewSpan]();
-
-    let ex_len = l.ast.exs.len();
-    for ii in 0..ex_len {
-        let e = l.ast.ex(ii);
-        if e.kind == 14 && e.a < ex_len {
-            let sc = l.ast.ex(e.a);
-            if sc.kind == 11 && sc.n == 1 && sc.a < ex_len {
-                let ce = l.ast.ex(sc.a);
-                if ce.kind == 5 && l.ctx.names.spells(n32(ce.b), in "try_get_mut".as_bytes()) {
-                    views.push(ViewSpan { start: sc.s0, end: sc.s1 });
-                }
-            }
-        }
-    }
-    if views.is_empty() {
-        stage2_heap_reset(m_v);
-
-        return;
-    }
-    for ii in 0..l.program.insts.len() {
-        let inst = match l.program.insts.try_get(ii) {
-            Option::Some(v) => v,
-            Option::None => continue,
-        };
-        if inst.op != Op::Seq || inst.n < 3 {
+    let mark = stage2_heap_mark();
+    let mut views = ChunkSeq::new[SpanRow]();
+    for e in l.ast.exs.as_slice() {
+        if e.kind != X_MATCH || e.a >= l.ast.exs.len() {
             continue;
         }
-        let pid = u64_at(in l.program.ops, inst.a);
-        let pr = l.program.pool_row(pid);
-        if pr.kind == PoolKind::MakeSeq && l.ctx.names.spells(pr.label, in "TryGet".as_bytes()) {
-            for view in views.as_slice() {
-                if view.start == inst.s0 && view.end == inst.s1 {
-                    let _ok = l.program.ops.try_set(add(inst.a, 2), widen_u64(TyPass::Inout));
-                    break;
-                }
+        let call = l.ast.ex(e.a);
+        if call.kind == X_CALL && call.n == 1 && call.a < l.ast.exs.len() {
+            let field = l.ast.ex(call.a);
+            if field.kind == X_FIELD
+                && l.ctx.names.spells(n32(field.b), in "try_get_mut".as_bytes())
+            {
+                views.push(SpanRow { start: call.s0, end: call.s1, ty: 0 });
             }
         }
     }
-
-    stage2_heap_reset(m_v);
+    if !views.is_empty() {
+        sort_span_rows(inout views);
+        for inst in l.program.insts.as_slice() {
+            if inst.op != Op::Seq || inst.n <= SEQ_RECEIVER_PASS {
+                continue;
+            }
+            let pool = l.program.pool_row(u64_at(in l.program.ops, inst.a));
+            if pool.kind == PoolKind::MakeSeq
+                && l.ctx.names.spells(pool.label, in "TryGet".as_bytes())
+                && find_span(in views, inst.s0, inst.s1) < views.len()
+            {
+                let _ = l.program
+                    .ops
+                    .try_set(inst.a +% SEQ_RECEIVER_PASS, widen_u64(TyPass::Inout));
+            }
+        }
+    }
+    stage2_heap_reset(mark);
 }
 
 pub fn write_stage(want_syms: bool, in out_wasm: Str, in stage: Str, inout log: ChunkSeq[u8])
@@ -496,15 +503,20 @@ pub fn write_stage(want_syms: bool, in out_wasm: Str, in stage: Str, inout log: 
     write_sidecar(in out_wasm, in ".stage", in log.as_slice());
 }
 
-pub fn write_err_header(in out_wasm: Str, in stage: Str, in detail: Slice[u8]) eff [Ffi[StdFs]] {
+// Heap use varies with the active worker count. Keep it in the .stage
+// progress log so diagnostics are reproducible across schedules.
+fn error_text(in stage: Str, in detail: Slice[u8]) -> ChunkSeq[u8] {
     let mut msg = ChunkSeq::new[u8]();
     msg.extend(in "stage2 error (stage=".as_bytes());
     msg.extend(in stage.as_bytes());
-    msg.extend(in ", heap_mib=".as_bytes());
-    push_decimal(inout msg, stage2_heap_mark() >> 20);
     msg.extend(in "): ".as_bytes());
     msg.extend(in detail);
     msg.push(10);
+    msg
+}
+
+pub fn write_err_header(in out_wasm: Str, in stage: Str, in detail: Slice[u8]) eff [Ffi[StdFs]] {
+    let msg = error_text(in stage, in detail);
     write_sidecar(in out_wasm, in ".err.txt", in msg.as_slice());
 }
 
@@ -753,24 +765,33 @@ fn move_front_to_perm(
     if m_front == 0 || front_perm >= m_front {
         return (ir_ast0, names0, types0, world0, sugar0, objects, 0, false);
     }
-    // Measure a self-contained copy before touching the reserved space.
-    // Large CLI graphs exceed the reservation. Once the copy exists, the
-    // assembly scratch below it is also available for the compacted tables.
-    // Never overwrite the source of a clone or reset into a live table.
+    // Stage the largest table directly into the unused reservation when
+    // it fits. Measure everything else above the live assembly tables.
+    // Only a complete copy can make their space available to the second
+    // pass. No staged expression can point back into assembly scratch.
+    let source_top = stage2_heap_mark();
+    let (cursor, expressions) = ir_ast0.stage_expressions(front_perm, m_front);
     let top = stage2_heap_mark();
-    let ir_t = ir_ast0.deep_clone_in_heap();
+    let ir_t = if cursor > front_perm {
+        ir_ast0.clone_tables_in_heap()
+    } else {
+        ir_ast0.deep_clone_in_heap()
+    };
     let names_t = names0.deep_clone_in_heap();
     let types_t = types0.deep_clone_in_heap();
     let world_t = world0.deep_clone_in_heap();
     let sugar_t = copy_inputs(in sugar0);
     let objects_t = copy_dyn_out(in objects);
     let need = stage2_heap_mark() -% top;
-    if top < m_front || need >= (top -% front_perm) {
-        stage2_heap_reset(top);
+    if source_top < m_front || cursor > m_front || need >= (source_top -% cursor) {
+        stage2_heap_reset(source_top);
         return (ir_ast0, names0, types0, world0, sugar0, objects, need, false);
     }
-    let s_front = stage2_heap_swap(front_perm);
-    let ir_c = ir_t.deep_clone_in_heap();
+    let s_front = stage2_heap_swap(cursor);
+    let mut ir_c = ir_t.deep_clone_in_heap();
+    if let Option::Some(rows) = expressions {
+        ir_c.exs = rows;
+    }
     let names_c = names_t.deep_clone_in_heap();
     let types_c = types_t.deep_clone_in_heap();
     let world_c = world_t.deep_clone_in_heap();
@@ -1433,6 +1454,13 @@ pub fn verified_stream_program(
     ast_optimize: bool,
 ) -> (Option[(L, ChunkSeq[u64])], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let (program, why) = tagged_stream_program(in path, in source, ast_optimize);
+    verified_stream_parts(sink program, sink why)
+}
+
+fn verified_stream_parts(
+    sink program: Option[Lowered],
+    sink why: ChunkSeq[u8],
+) -> (Option[(L, ChunkSeq[u64])], ChunkSeq[u8]) {
     match program {
         Option::Some(lw) => {
             let calls = call_words(in lw.call_rows, in lw.call_pairs);
@@ -1453,7 +1481,22 @@ pub fn tagged_stream_program(
         Option::Some(graph) => graph,
         Option::None => return (Option::None, ChunkSeq::new[u8]()),
     };
-    let front = assemble_library_front(in encoded.as_slice(), false);
+    tagged_stream_graph(in encoded.as_slice(), ast_optimize)
+}
+
+pub fn verified_stream_graph(
+    in encoded: Slice[u8],
+    ast_optimize: bool,
+) -> (Option[(L, ChunkSeq[u64])], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let (program, why) = tagged_stream_graph(in encoded, ast_optimize);
+    verified_stream_parts(sink program, sink why)
+}
+
+fn tagged_stream_graph(
+    in encoded: Slice[u8],
+    ast_optimize: bool,
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let front = assemble_library_front(in encoded, false);
     let front = if ast_optimize {
         let (optimized, why) = optimize_library_front(sink front);
         match optimized {
@@ -1865,6 +1908,7 @@ pub fn lint_generic_bodies(
         sink names,
         sink types,
         sink mono_plan_new(),
+        program_needs(in saved.modules),
     );
     // Resolve the same imports as trait discovery, before checking the
     // unspecialized calls against their bounds.
@@ -1879,9 +1923,9 @@ pub fn lint_generic_bodies(
     define_foreign_consts(inout tree, inout n, in checked.foreign);
     let mut err = ChunkSeq::new[u8]();
     let (
-        names, types, world, call_rows, call_pairs, bad, resolutions, _traits,
+        tree, names, types, world, call_rows, call_pairs, bad, resolutions, _traits,
     ) = typecheck_ast_traits(
-        in tree,
+        sink tree,
         sink n,
         sink t,
         sink w,
@@ -2010,7 +2054,7 @@ fn lower_assembled_with_modules(
             }
             let mod_pkgs = assembly_module_packages(in a);
             front_with_traits(
-                in mods,
+                inout mods,
                 in mod_pkgs,
                 in foreign,
                 in "",
@@ -2104,8 +2148,8 @@ fn lower_assembled_with_modules(
     }
     profile_heap(profile, in "typecheck");
     let mut err = ChunkSeq::new[u8]();
-    let (names, types, world, call_rows, call_pairs, bad_sugar) = typecheck_ast(
-        in ir_ast,
+    let (ir_ast, names, types, world, call_rows, call_pairs, bad_sugar) = typecheck_ast(
+        sink ir_ast,
         sink names0,
         sink types0,
         sink world0,
@@ -2160,7 +2204,12 @@ fn lower_checked_library(
     let mut err = ChunkSeq::new[u8]();
     profile_heap(profile, in "prepare_native_lowering");
     // Native lowering reads the operations that may fail.
-    let (names, types, world) = record_failure_ops(in ir_ast, sink names, sink types, sink world);
+    let (ir_ast, names, types, world) = record_failure_ops(
+        sink ir_ast,
+        sink names,
+        sink types,
+        sink world,
+    );
     // The later passes rewrite the moved AST in place.
     let mut ir_ast = ir_ast;
     // Each handler's outgoing row, from the effects its body and clauses use.
@@ -2288,9 +2337,15 @@ fn effect_declared(in a: Ast, in text: ChunkSeq[u8]) -> u64 {
     NONE64
 }
 
-// The names of the effects `a` handles that it does not declare.
-fn foreign_handled_effects(in a: Ast) -> ChunkSeq[ChunkSeq[u8]] {
-    let mut found = ChunkSeq::new[ChunkSeq[u8]]();
+const MODULE_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+const MODULE_SCAN_SLACK: u64 = 1024 * 1024;
+// Worst-case space for one name per expression with geometric growth.
+const HANDLER_NAME_BYTES: u64 = 32;
+
+// Workers only read the package. Return module-local symbols and leave
+// resolution and insertion in the package's declaration order.
+fn handled_names(in a: Ast) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
     for x in 0..a.exprs.len() {
         let handle = match a.exprs.at(x) {
             Option::Some(e) => e,
@@ -2303,7 +2358,36 @@ fn foreign_handled_effects(in a: Ast) -> ChunkSeq[ChunkSeq[u8]] {
             Option::Some(e) => e,
             Option::None => continue,
         };
-        let text = symbol_text(in a, effect.name);
+        names.push(effect.name);
+    }
+    names
+}
+
+fn scan_handlers(in mods: Slice[AssembledModule], i: u64) -> Option[ChunkSeq[u32]] {
+    if let Option::Some(m) = mods.try_get(i) {
+        if stage2_heap_room() >= MODULE_SCAN_SLACK +% m.ast.exprs.len() *% HANDLER_NAME_BYTES {
+            return Option::Some(handled_names(in m.ast));
+        }
+    }
+    Option::None
+}
+
+fn scan_fission(in mods: Slice[AssembledModule], i: u64) -> Option[bool] {
+    if let Option::Some(m) = mods.try_get(i) {
+        if stage2_heap_room() >= MODULE_SCAN_SLACK {
+            let mark = stage2_heap_mark();
+            let needed = package_fission_needed(in m.ast);
+            stage2_heap_reset(mark);
+            return Option::Some(needed);
+        }
+    }
+    Option::None
+}
+
+fn foreign_handled_effects(in a: Ast, in names: Slice[u32]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut found = ChunkSeq::new[ChunkSeq[u8]]();
+    for name in names {
+        let text = symbol_text(in a, name);
         if effect_declared(in a, in text) != NONE64 {
             continue;
         }
@@ -2337,11 +2421,25 @@ struct EffectImport {
 fn import_handled_effects(inout mods: ChunkSeq[AssembledModule]) {
     // Every owner is found before any module gains a copy, so a copy never
     // makes the effect look declared twice to a later module.
+    let (names, ceiling) = stage2_scratch_map[Slice[AssembledModule], ChunkSeq[u32]](
+        in mods.as_slice(),
+        mods.len(),
+        MODULE_SCAN_BYTES,
+        scan_handlers,
+    );
     let mut imports = ChunkSeq::new[EffectImport]();
     for i in 0..mods.len() {
-        let wanted = match mods.try_get(i) {
-            Option::Some(module) => foreign_handled_effects(in module.ast),
+        let module = match mods.try_get(i) {
+            Option::Some(m) => m,
             Option::None => continue,
+        };
+        let wanted = match names.try_get(i) {
+            Option::Some(Option::Some(ids)) =>
+                foreign_handled_effects(in module.ast, in ids.as_slice()),
+            _ => {
+                let ids = handled_names(in module.ast);
+                foreign_handled_effects(in module.ast, in ids.as_slice())
+            },
         };
         for k in 0..wanted.len() {
             // The name stays borrowed from `wanted`: moving it out of
@@ -2372,6 +2470,7 @@ fn import_handled_effects(inout mods: ChunkSeq[AssembledModule]) {
             }
         }
     }
+    stage2_release_map(ceiling);
     for n in 0..imports.len() {
         let EffectImport { module: i, owner, decl } = match imports.try_get(n) {
             Option::Some(v) => v,
@@ -2441,7 +2540,21 @@ fn prepare_modules(
             }
         }
     }
+    // These probes see the results of both contract and effect lowering.
+    // The ordered pass owns all mutations and the first diagnostic.
+    let mut fission = ChunkSeq::new[Option[bool]]();
+    if stage2_lanes() > 1 {
+        fission = stage2_map[Slice[AssembledModule], bool](
+            in mods.as_slice(),
+            mods.len(),
+            MODULE_SCAN_BYTES,
+            scan_fission,
+        );
+    }
     for i in 0..mods.len() {
+        if fission.try_get(i) == Option::Some(Option::Some(false)) {
+            continue;
+        }
         if let Option::Some(module) = mods.try_get_mut(i) {
             if !lower_fission(inout module.ast, inout err) {
                 return false;
@@ -2456,7 +2569,7 @@ fn prepare_modules(
     let mut oracles = ChunkSeq::new[GeneratorOracle]();
     let empty_pkgs = ChunkSeq::new[u32]();
     match front_with_traits(
-        in mods,
+        inout mods,
         in empty_pkgs,
         in foreign,
         in "",
@@ -2468,8 +2581,8 @@ fn prepare_modules(
     ) {
         Option::Some((ir, names, types, world, _objects)) => {
             let mut tc_err = ChunkSeq::new[u8]();
-            let (names, types, world, _rows, _pairs, _bad) = typecheck_ast(
-                in ir,
+            let (ir, names, types, world, _rows, _pairs, _bad) = typecheck_ast(
+                sink ir,
                 sink names,
                 sink types,
                 sink world,
@@ -2572,7 +2685,7 @@ fn prepare_modules(
 // instances, then collected and lowered again with them (pass 1, then
 // the elaborated module).
 fn front_with_traits(
-    in mods: ChunkSeq[AssembledModule],
+    inout mods: ChunkSeq[AssembledModule],
     in mod_pkgs: ChunkSeq[u32],
     in foreign: Foreign,
     in entry_name: Str,
@@ -2582,12 +2695,19 @@ fn front_with_traits(
     rust_shape: bool,
     inout err: ChunkSeq[u8],
 ) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
-    // The heap mark before the first pass (0 without Stage 2's heap).
-    let scratch = stage2_heap_mark();
     let mut names0 = names_new();
     let types0 = types_new(inout names0);
     profile_heap(profile, in "collect_first_pass");
-    let mut first = collect_program_traits(in mods, sink names0, sink types0, sink mono_plan_new());
+    let needs = program_needs(in mods);
+    let mut declarations = collect_declarations(in mods, sink names0, sink types0, true, needs);
+    // Keep the declarations below the instance discovery scratch.
+    let scratch = stage2_heap_mark();
+    let mut first = complete_declarations(
+        in mods,
+        sink declaration_snapshot(in declarations),
+        sink mono_plan_new(),
+        needs,
+    );
     check_field_usage(in first, inout err);
     check_region_signatures(inout first, inout err);
     if !err.is_empty() {
@@ -2630,7 +2750,7 @@ fn front_with_traits(
     }
     let (names, types, plan, dyn_objects) = plan_program_traits(
         sink first,
-        in mods,
+        inout mods,
         in foreign,
         profile,
         rust_shape,
@@ -2645,13 +2765,15 @@ fn front_with_traits(
         sink dyn_objects,
     );
     profile_heap(profile, in "collect_second_pass");
-    let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
+    declarations.names = names_k;
+    declarations.types = types_k;
+    let mut second = complete_declarations(in mods, sink declarations, sink plan_k, needs);
     record_native_prelude(inout second, prelude);
     add_foreign_decls(inout second, in foreign);
     profile_heap(profile, in "build_second_ir_ast");
-    let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_traits(
+    let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_parallel(
         sink second,
-        in mods,
+        inout mods,
         in entry_name,
         profile,
     );
@@ -2672,7 +2794,7 @@ fn front_with_traits(
 // bump heap before building the second IR.
 fn plan_program_traits(
     sink collected: CollectedProgram,
-    in mods: ChunkSeq[AssembledModule],
+    inout mods: ChunkSeq[AssembledModule],
     in foreign: Foreign,
     profile: bool,
     rust_shape: bool,
@@ -2682,9 +2804,9 @@ fn plan_program_traits(
     // Instance discovery must resolve the same foreign signatures as the
     // final pass, including the payload types of validated results.
     add_foreign_decls(inout first, in foreign);
-    let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
+    let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_parallel(
         sink first,
-        in mods,
+        inout mods,
         in "",
         profile,
     );
@@ -2701,12 +2823,11 @@ fn plan_program_traits(
     rename_foreign_calls(inout ir1, inout names1, in foreign);
     define_foreign_consts(inout ir1, inout names1, in foreign);
     profile_heap(profile, in "typecheck_first_pass");
-    let (names2, types2, world2, _rows, _pairs, _bad, calls, tr2) = typecheck_ast_traits(
-        in ir1,
+    let (ir1, names2, types2, world2, calls, tr2) = typecheck_for_plan(
+        sink ir1,
         sink names1,
         sink types1,
         sink world1,
-        sink empty_inputs(),
         sink tr1,
         rust_shape,
         inout err,
@@ -2870,7 +2991,7 @@ fn heap_pages_of(in text: Slice[u8]) -> u64 {
     pages
 }
 
-// A decimal worker count, or `None` when `text` has anything but digits.
+// A decimal worker count, or `None` for invalid text or an out-of-range index.
 // An empty text is 0 workers: the variable is set but off.
 fn threads_of(in text: Slice[u8]) -> Option[u64] {
     let mut count: u64 = 0;
@@ -2880,8 +3001,25 @@ fn threads_of(in text: Slice[u8]) -> Option[u64] {
             return Option::None;
         }
         count = (count *% DECIMAL_BASE) +% (widen_u64(digit) -% widen_u64(ASCII_ZERO));
+        if count > MAX_WORKER_INDEX {
+            return Option::None;
+        }
     }
     Option::Some(count)
+}
+
+test {
+    fn test_diagnostics_exclude_worker_heap_usage() -> bool {
+        let msg = error_text(in "typecheck", in "missing binding".as_bytes());
+        msg.as_slice().eq(in "stage2 error (stage=typecheck): missing binding\n".as_bytes())
+    }
+
+    fn test_worker_count_rejects_wrapping_inputs() -> bool {
+        threads_of(in "".as_bytes()) == Option::Some(0)
+            && threads_of(in "4".as_bytes()) == Option::Some(4)
+            && threads_of(in "-1".as_bytes()) == Option::None
+            && threads_of(in "18446744073709551617".as_bytes()) == Option::None
+    }
 }
 
 /// Stage 2's front end for `entry_name` in the package at `root_dir`, up to
@@ -2951,7 +3089,9 @@ fn stage2_lower_entry_impl(
         in root_dir.as_bytes(),
         in "".as_bytes(),
         true,
-        native,
+        // Both native and Wasm need the scoped-worker declaration during
+        // type checking, including builds with a sequential schedule.
+        true,
         inout detail,
     ) {
         Option::Some(b) => b,
@@ -3000,17 +3140,15 @@ fn stage2_lower_entry_impl(
     let m_front = front_perm_end;
     let mut a = assembly_begin_bytes(in encoded.as_slice());
     write_stage(want_syms, in out_wasm, in "assemble_next", inout stage_log);
-    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
+    let mut mods = assemble_all_bytes(inout a, in encoded.as_slice());
     let mut prelude: Option[u32] = Option::None;
-    loop {
-        match assemble_next_bytes(inout a, in encoded.as_slice()) {
-            Option::Some(m) => {
-                if native && assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE) {
-                    prelude = Option::Some(n32(mods.len()));
+    if native {
+        for i in 0..mods.len() {
+            if let Option::Some(m) = mods.try_get(i) {
+                if assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE) {
+                    prelude = Option::Some(n32(i));
                 }
-                mods.push(sink m);
-            },
-            Option::None => break,
+            }
         }
     }
     if assembly_parse_errors(in a) != 0 {
@@ -3047,7 +3185,7 @@ fn stage2_lower_entry_impl(
     let mut foreign = foreign_none();
     let mod_pkgs = assembly_module_packages(in a);
     let (ir_ast0, names_seed, types_seed, world0_in, objects) = match front_with_traits(
-        in mods,
+        inout mods,
         in mod_pkgs,
         in foreign,
         in entry_name,
@@ -3150,8 +3288,8 @@ fn stage2_lower_entry_impl(
         write_stage(want_syms, in out_wasm, in "typecheck_ast", inout stage_log);
     }
     let mut region_errors = ChunkSeq::new[u8]();
-    let (names, types, world, call_rows, call_pairs, bad_sugar) = typecheck_ast(
-        in ir_ast,
+    let (ir_ast, names, types, world, call_rows, call_pairs, bad_sugar) = typecheck_ast(
+        sink ir_ast,
         sink names0,
         sink types0,
         sink world0,
@@ -3174,8 +3312,13 @@ fn stage2_lower_entry_impl(
         },
         Option::None => {},
     }
+    let (ir_ast, names, types, world) = record_failure_ops(
+        sink ir_ast,
+        sink names,
+        sink types,
+        sink world,
+    );
     let mut ir_ast = ir_ast;
-    let (names, types, world) = record_failure_ops(in ir_ast, sink names, sink types, sink world);
     let (names, types) = infer_handler_rows(
         inout ir_ast,
         sink names,
@@ -3198,7 +3341,9 @@ fn stage2_lower_entry_impl(
     write_stage(want_syms, in out_wasm, in "linearity", inout stage_log);
     scope_blocks(inout ir_ast, in c);
     expose_tail_resumptions(inout ir_ast, inout c.types);
-    let linear_fault = check_linear(in ir_ast, inout c);
+    let (ir_ast, c, linear_fault) = check_linear(sink ir_ast, sink c);
+    let mut ir_ast = ir_ast;
+    let mut c = c;
     if linear_fault.code != LinearCode::None {
         let mut detail = ChunkSeq::new[u8]();
         write_linear_fault(in c.names, linear_fault, inout detail);
@@ -3819,6 +3964,14 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::Some(value) => value,
         Option::None => String::new(),
     };
+    if let Option::Some(v) = var(in JOBS_ENV) {
+        let jobs = threads_of(in v.as_bytes()).unwrap_or(0);
+        if jobs == 0 || jobs > stage2_lanes() {
+            write_err_header(in out_wasm.as_str(), in JOBS_ENV, in INVALID_JOB_COUNT.as_bytes());
+            return BAD_THREADS;
+        }
+        stage2_limit_lanes(jobs);
+    }
     let threads = match var(in THREADS_ENV) {
         Option::Some(v) => match threads_of(in v.as_bytes()) {
             Option::Some(count) => count,

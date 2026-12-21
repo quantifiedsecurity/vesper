@@ -75,6 +75,7 @@ use self::machine::{
     PackedText,
     T_DIV0,
     T_OVERFLOW,
+    WORD_RAW,
     WORD_SIGNED,
     WORD_UNSIGNED,
     catchable_traps,
@@ -1095,6 +1096,25 @@ fn variant_return(in c: Cert, f: u64, pc: u64, in facts: ChunkSeq[u64]) -> bool 
     variant_join(in facts, in all[lo..hi], in post[plo..phi])
 }
 
+fn saved_location(key: u64) -> bool {
+    loc_tag(key) == L_SLOT || is_in(key)
+}
+
+// As in CallSummaries.returnedGuardState, a call restores the caller's
+// slots and incoming words. A guard involving an outgoing word or the heap
+// cannot survive, even when its other word is local.
+fn append_saved_guards(in saved: Slice[VariantFact], inout returned: ChunkSeq[VariantFact]) {
+    for i in 0..saved.len() {
+        let fact = match saved.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => break,
+        };
+        if fact.form == VARIANT_GUARD && saved_location(fact.tag) && saved_location(fact.other) {
+            returned.push(fact);
+        }
+    }
+}
+
 fn variant_continuation(in c: Cert, f: u64, pc: u64, callee: u64, in facts: ChunkSeq[u64]) -> bool {
     let mut returned = ChunkSeq::new[VariantFact]();
     for i in at(in c.variant_post_at.as_slice(), callee)..at(
@@ -1111,6 +1131,9 @@ fn variant_continuation(in c: Cert, f: u64, pc: u64, callee: u64, in facts: Chun
             Option::None => return false
         };
     }
+    let (lo, hi) = variant_bounds(in c, f, pc);
+    let saved = c.variants.as_slice();
+    append_saved_guards(in saved[lo..hi], inout returned);
     variant_join_row(in c, f, pc +% 1, in facts, in returned.as_slice())
 }
 
@@ -1181,7 +1204,17 @@ fn variant_copy(
     }
 }
 
+// A typed read can reinterpret a machine word. Copy exact values and guards
+// only if the source range proves that this read leaves the value unchanged.
+fn preserves_word(in facts: ChunkSeq[u64], index: u64, mode: u8) -> bool {
+    let key = loc(L_OUT, index);
+    mode == WORD_RAW
+        || (mode == WORD_UNSIGNED && supports(in facts, key, K_U64))
+        || (mode == WORD_SIGNED && supports(in facts, key, K_I64))
+}
+
 fn variant_transfer(
+    in facts: ChunkSeq[u64],
     in state: Slice[VariantFact],
     in r: Lir,
     negative: bool,
@@ -1207,7 +1240,7 @@ fn variant_transfer(
         || t == LIR_READ_OUT;
     let src = if t == LIR_LOAD_IN {
         loc(L_IN, r.f2)
-    } else if t == LIR_LOAD_OUT {
+    } else if t == LIR_LOAD_OUT || (t == LIR_READ_OUT && preserves_word(in facts, r.f2, r.op)) {
         loc(L_OUT, r.f2)
     } else if t == LIR_STORE_IN || t == LIR_STORE_OUT || t == LIR_MOVE {
         loc(L_SLOT, r.f2)
@@ -1360,7 +1393,7 @@ fn variant_check_node(in t: FlatTable[u64, u64], in c: Cert, f: u64, pc: u64, in
         return true;
     }
     let negative = signed_has(in c, f, pc);
-    let after = variant_transfer(in all[lo..hi], in r, negative);
+    let after = variant_transfer(in facts, in all[lo..hi], in r, negative);
     if r.tag == LIR_CONST {
         let nlo = ann_lo(in c, f, next);
         let nhi = ann_hi(in c, f, next);
@@ -2928,7 +2961,7 @@ fn analyse(
                 let neg = t == LIR_CONST
                     && r.f2 >= TWO_63
                     && set_contains(in g.signed, (f << 32) | pc);
-                sv = variant_transfer(in sv.as_slice(), in r, neg);
+                sv = variant_transfer(in sf, in sv.as_slice(), in r, neg);
             }
             if t == LIR_JUMP {
                 let target = label_row(in g.labels, f, r.f1);
@@ -3053,7 +3086,7 @@ fn analyse(
                                 so = join_origins(in so, in origins);
                             }
                             let result_variants = return_guards(in g.post, callee);
-                            sv = rename_variants(
+                            let mut resumed = rename_variants(
                                 in result_variants.as_slice(),
                                 L_IN,
                                 L_OUT,
@@ -3061,6 +3094,7 @@ fn analyse(
                                 in none,
                                 false,
                             );
+                            append_saved_guards(in sv.as_slice(), inout resumed);
                             succ(
                                 inout st,
                                 inout queued,
@@ -3071,7 +3105,7 @@ fn analyse(
                                 next,
                                 inout sf,
                                 inout so,
-                                in sv,
+                                in resumed,
                             );
                         }
                     }

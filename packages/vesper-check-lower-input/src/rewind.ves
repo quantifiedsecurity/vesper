@@ -229,11 +229,18 @@ fn indirect_conflict(in low: L, target: Ex, label: u32, cap: u32, owner: bool) -
     target.kind != X_NAME || !callback_compatible(in low, target, label, owner)
 }
 
+copy struct RegionScope {
+    start: u64,
+    end: u64,
+    label: u32,
+}
+
 // Specialization rewrites the formal operation receivers and effect
 // labels to the selected caller label. Follow each reachable function once
 // for that label. A private region has its own normalized capability.
 fn helper_conflict(
     in low: L,
+    in scopes: Slice[RegionScope],
     call: Ex,
     label: u32,
     cap: u32,
@@ -251,7 +258,7 @@ fn helper_conflict(
     if first >= low.ast.fns.len() {
         return false;
     }
-    if shadowed_region(in low, call, label, cap) {
+    if shadowed_region(in low, in scopes, call, label, cap) {
         return false;
     }
     // Borrow the unused tail of the caller's expression buffer. The
@@ -292,7 +299,7 @@ fn helper_conflict(
             if indirect_conflict(in low, target, label, brand, owner) {
                 return true;
             }
-            if target.kind == X_NAME && !shadowed_region(in low, site, label, brand) {
+            if target.kind == X_NAME && !shadowed_region(in low, in scopes, site, label, brand) {
                 let next = low.ast.fn_index(n32(target.a));
                 if next >= low.ast.fns.len() {
                     continue;
@@ -326,18 +333,21 @@ fn helper_conflict(
 // Compare the innermost same-name lexical capability at a call with
 // the normalized identity that owns this descriptor. Nested regions
 // can legally shadow an outer label without borrowing its capability.
-fn shadowed_region(in low: L, call: Ex, label: u32, cap: u32) -> bool {
+fn shadowed_region(
+    in low: L,
+    in scopes: Slice[RegionScope],
+    call: Ex,
+    label: u32,
+    cap: u32,
+) -> bool {
     let mut first = NONE64;
-    for i in 0..low.ast.exs.len() {
-        let scope = low.ast.ex(i);
-        if scope.kind == X_HANDLE && scope.s0 <= call.s0 && call.s1 <= scope.s1 {
-            let h = low.ast.handler(scope.a);
-            if h.eff_name == low.ctx.world.k.region
-                && h.label == label
-                && (first == NONE64 || scope.s0 > first)
-            {
-                first = scope.s0;
-            }
+    for scope in scopes {
+        if scope.start <= call.s0
+            && call.s1 <= scope.end
+            && scope.label == label
+            && (first == NONE64 || scope.start > first)
+        {
+            first = scope.start;
         }
     }
     if first == NONE64 {
@@ -370,7 +380,7 @@ fn sequence_conflict(inout rows: Diags, site: Ex) {
     rows.close(code, msg, SEQUENCE_HELP, site.s0, site.s1);
 }
 
-fn storage_label(in low: L, origin: Ex, cap: u32) -> u32 {
+fn storage_label(in low: L, in scopes: Slice[RegionScope], origin: Ex, cap: u32) -> u32 {
     let mut label = NONE32;
     if origin.kind == X_CALL {
         let method = low.ast.ex(origin.a);
@@ -382,16 +392,13 @@ fn storage_label(in low: L, origin: Ex, cap: u32) -> u32 {
         }
     }
     if label == NONE32 {
-        for i in 0..low.ast.exs.len() {
-            let scope = low.ast.ex(i);
-            if scope.kind == X_HANDLE && scope.s0 <= origin.s0 && origin.s1 <= scope.s1 {
-                let h = low.ast.handler(scope.a);
-                if h.eff_name == low.ctx.world.k.region
-                    && region_identity_lookup(in low.ctx.names, scope.s0) == cap -% 1
-                {
-                    label = h.label;
-                    break;
-                }
+        for scope in scopes {
+            if scope.start <= origin.s0
+                && origin.s1 <= scope.end
+                && region_identity_lookup(in low.ctx.names, scope.start) == cap -% 1
+            {
+                label = scope.label;
+                break;
             }
         }
     }
@@ -400,6 +407,7 @@ fn storage_label(in low: L, origin: Ex, cap: u32) -> u32 {
 
 fn check_storage_expression(
     in low: L,
+    in scopes: Slice[RegionScope],
     id: u64,
     label: u32,
     cap: u32,
@@ -422,7 +430,9 @@ fn check_storage_expression(
         } else {
             sequence_label(in low, ty)
         };
-        if other == cap || helper_conflict(in low, site, label, cap, owner, inout nodes) {
+        if other == cap
+            || helper_conflict(in low, in scopes, site, label, cap, owner, inout nodes)
+        {
             sequence_conflict(inout rows, site);
             return true;
         }
@@ -440,7 +450,12 @@ fn operand(in ast: Ast, parent: Ex, index: u64) -> u64 {
 
 // An evaluated operand stays live while its later siblings are evaluated,
 // even before the containing expression has a binding of its own.
-fn temporary_intervals(in low: L, parent: Ex, inout rows: Diags) -> bool {
+fn temporary_intervals(
+    in low: L,
+    in scopes: Slice[RegionScope],
+    parent: Ex,
+    inout rows: Diags,
+) -> bool {
     for i in 0..parent.n {
         let site = low.ast.ex(operand(in low.ast, parent, i));
         let ty = expression_type(in low, site);
@@ -456,10 +471,18 @@ fn temporary_intervals(in low: L, parent: Ex, inout rows: Diags) -> bool {
         if cap == 0 {
             continue;
         }
-        let label = storage_label(in low, site, cap);
+        let label = storage_label(in low, in scopes, site, cap);
         for j in inc(i)..parent.n {
             let next = operand(in low.ast, parent, j);
-            if !check_storage_expression(in low, next, label, cap, owner != 0, inout rows) {
+            if !check_storage_expression(
+                in low,
+                in scopes,
+                next,
+                label,
+                cap,
+                owner != 0,
+                inout rows,
+            ) {
                 return false;
             }
         }
@@ -471,6 +494,7 @@ fn temporary_intervals(in low: L, parent: Ex, inout rows: Diags) -> bool {
 // still owns storage after a move to another binding, even when empty.
 fn check_storage_interval(
     in low: L,
+    in scopes: Slice[RegionScope],
     block: Ex,
     after: u64,
     cap: u32,
@@ -480,7 +504,7 @@ fn check_storage_interval(
 ) -> bool {
     let start = statement_value(in low.ast, block, after -% 1);
     let origin = low.ast.ex(start);
-    let label = storage_label(in low, origin, cap);
+    let label = storage_label(in low, in scopes, origin, cap);
     let commit = low.ctx.names.lookup(in REGION_COMMIT.as_bytes());
     let rewind = low.ctx.names.lookup(in REGION_REWIND.as_bytes());
     let mut tracked = owner_name;
@@ -530,23 +554,47 @@ fn check_storage_interval(
         {
             return true;
         }
-        if !check_storage_expression(in low, id, label, cap, mark == NONE32, inout rows) {
+        if !check_storage_expression(
+            in low,
+            in scopes,
+            id,
+            label,
+            cap,
+            mark == NONE32,
+            inout rows,
+        ) {
             return false;
         }
     }
     true
 }
 
-fn aggregate_intervals(in low: L, block: Ex, after: u64, ty: u32, inout rows: Diags) -> bool {
+fn aggregate_intervals(
+    in low: L,
+    in scopes: Slice[RegionScope],
+    block: Ex,
+    after: u64,
+    ty: u32,
+    inout rows: Diags,
+) -> bool {
     let owner = sequence_label(in low, ty);
     if owner != 0 {
-        return check_storage_interval(in low, block, after, owner, NONE32, NONE32, inout rows);
+        return check_storage_interval(
+            in low,
+            in scopes,
+            block,
+            after,
+            owner,
+            NONE32,
+            NONE32,
+            inout rows,
+        );
     }
     let node = low.ctx.types.node(ty);
     if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
         for i in 0..w(node.n) {
             let child = low.ctx.types.arg(ty, i);
-            if !aggregate_intervals(in low, block, after, child, inout rows) {
+            if !aggregate_intervals(in low, in scopes, block, after, child, inout rows) {
                 return false;
             }
         }
@@ -554,7 +602,7 @@ fn aggregate_intervals(in low: L, block: Ex, after: u64, ty: u32, inout rows: Di
     true
 }
 
-fn check_parameter_intervals(in low: L, inout rows: Diags) -> bool {
+fn check_parameter_intervals(in low: L, in scopes: Slice[RegionScope], inout rows: Diags) -> bool {
     for i in 0..low.ast.fns.len() {
         let f = low.ast.function(i);
         if f.body >= low.ast.exs.len() {
@@ -589,7 +637,7 @@ fn check_parameter_intervals(in low: L, inout rows: Diags) -> bool {
             if cap == 0 {
                 continue;
             }
-            if !check_storage_expression(in low, f.body, label, cap, true, inout rows) {
+            if !check_storage_expression(in low, in scopes, f.body, label, cap, true, inout rows) {
                 return false;
             }
         }
@@ -600,11 +648,19 @@ fn check_parameter_intervals(in low: L, inout rows: Diags) -> bool {
 fn sequence_intervals(in low: L, inout rows: Diags) -> bool {
     // A function can receive a RegionSeq parameter even if this unit never
     // constructs one. Check its body independently of constructor spelling.
+    // Index lexical scopes while scanning for constructors. Preserve
+    // expression order for equal spans and the first matching origin.
+    let mut regions = ChunkSeq::new[RegionScope]();
     let mut has_sequence = false;
     let mut has_checkpoint = false;
     for i in 0..low.ast.exs.len() {
         let call = low.ast.ex(i);
-        if call.kind == X_CALL {
+        if call.kind == X_HANDLE {
+            let h = low.ast.handler(call.a);
+            if h.eff_name == low.ctx.world.k.region {
+                regions.push(RegionScope { start: call.s0, end: call.s1, label: h.label });
+            }
+        } else if call.kind == X_CALL && (!has_sequence || !has_checkpoint) {
             let ty = expression_type(in low, call);
             if ty != NONE32 {
                 has_sequence = has_sequence || sequence_label(in low, ty) != 0;
@@ -613,10 +669,11 @@ fn sequence_intervals(in low: L, inout rows: Diags) -> bool {
             }
         }
     }
+    let scopes = regions.as_slice();
     // A branded callback may perform either operation without a corresponding
     // constructor in this compilation unit. Parameters can also be the only
     // owners, so check their intervals even when neither result type appears.
-    if !check_parameter_intervals(in low, inout rows) {
+    if !check_parameter_intervals(in low, in scopes, inout rows) {
         return false;
     }
     if !has_sequence && !has_checkpoint {
@@ -626,7 +683,7 @@ fn sequence_intervals(in low: L, inout rows: Diags) -> bool {
         let block = low.ast.ex(i);
         if (block.kind == X_TUPLE || block.kind == X_CALL)
             && block.n > 1
-            && !temporary_intervals(in low, block, inout rows)
+            && !temporary_intervals(in low, in scopes, block, inout rows)
         {
             return false;
         }
@@ -651,13 +708,14 @@ fn sequence_intervals(in low: L, inout rows: Diags) -> bool {
             let mark = watermark_label(in low.ctx.types, low.ctx.world.k, ty);
             if owner == 0
                 && mark == 0
-                && !aggregate_intervals(in low, block, inc(j), ty, inout rows)
+                && !aggregate_intervals(in low, in scopes, block, inc(j), ty, inout rows)
             {
                 return false;
             }
             if owner != 0
                 && !check_storage_interval(
                     in low,
+                    in scopes,
                     block,
                     inc(j),
                     owner,
@@ -671,6 +729,7 @@ fn sequence_intervals(in low: L, inout rows: Diags) -> bool {
             if mark != 0
                 && !check_storage_interval(
                     in low,
+                    in scopes,
                     block,
                     inc(j),
                     mark,

@@ -10578,8 +10578,6 @@ unsafe extern "C" {
     fn vesper_warp_tls_trust_store_new(result: *mut u64, require_crls: i64) -> i64;
     fn vesper_warp_tls_update_allowed(tls: *mut u64, keys: *mut u64) -> i64;
     fn vesper_warp_tls_update_keys(tls: *mut u64, keys: *mut u64, fail: *mut u64) -> i64;
-    fn vesper_warp_tls_MAX_FLIGHT() -> i64;
-    fn vesper_warp_tls_MAX_RANGES() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `warp_tls`.
@@ -14664,23 +14662,9 @@ pub fn update_keys(tls: &QuicTls, keys: &mut vesper__warp_2tls__update__OneRtt) 
     }
 }
 
-/// Calls `MAX_FLIGHT` of the Vesper library `warp_tls` (`vesper_warp_tls_MAX_FLIGHT`).
-pub fn MAX_FLIGHT() -> u64 {
-    // SAFETY: `vesper_warp_tls_MAX_FLIGHT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_tls_MAX_FLIGHT() };
-    raw as u64
-}
+pub const MAX_FLIGHT: u64 = 65536;
 
-/// Calls `MAX_RANGES` of the Vesper library `warp_tls` (`vesper_warp_tls_MAX_RANGES`).
-pub fn MAX_RANGES() -> u64 {
-    // SAFETY: `vesper_warp_tls_MAX_RANGES` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_tls_MAX_RANGES() };
-    raw as u64
-}
+pub const MAX_RANGES: u64 = 256;
 
 impl FlightReader {
     /// `flight_reader_new` (`vesper_warp_tls_flight_reader_new`).

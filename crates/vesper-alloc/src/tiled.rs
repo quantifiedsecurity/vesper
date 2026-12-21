@@ -315,8 +315,7 @@ impl<T: TiledRecord, const N: usize> Tiled<T, N> {
 
     /// Ensures `additional` more pushes do not allocate.
     pub fn reserve(&mut self, additional: usize) -> Result<(), TiledSeqError> {
-        const TILED_RESERVE_OK: u32 = 0;
-        const TILED_RESERVE_OVERFLOW: u32 = 1;
+        use crate::port_binding::{TILED_RESERVE_OK, TILED_RESERVE_OVERFLOW};
         let plan = crate::port_binding::tiled_seq_plan_reserve(
             self.len as u64,
             additional as u64,
@@ -516,9 +515,9 @@ impl<T: TiledRecord, const N: usize> Tiled<T, N> {
 
 #[cfg(test)]
 mod tests {
-    const TILED_RESERVE_OK: u32 = 0;
-    const TILED_RESERVE_OVERFLOW: u32 = 1;
-    const TILED_RESERVE_LENGTH_LIMIT: u32 = 2;
+    use crate::port_binding::{
+        TILED_RESERVE_LENGTH_LIMIT, TILED_RESERVE_OK, TILED_RESERVE_OVERFLOW,
+    };
 
     fn reserve_reference(
         len: usize,

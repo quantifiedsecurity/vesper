@@ -1,0 +1,143 @@
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper/json-doc::json::{
+    ARRAY,
+    STRING,
+    failed,
+    field,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    root,
+    str_is,
+    u64_value,
+};
+use self::commands::{Command, invoke};
+
+const EXPECTED: Str = "// expect: ";
+const AT: Str = "// at: ";
+const MESSAGE_HEADER: Str = "// message: ";
+const CODE: Str = "code";
+const MESSAGE: Str = "message";
+const SPAN: Str = "span";
+const START: Str = "start";
+const END: Str = "end";
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+
+fn header(in source: Slice[u8], in prefix: Str) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    while start < source.len() {
+        let rest = source[start..source.len()];
+        let length = rest.find_byte(LINE_FEED).unwrap_or(rest.len());
+        let line = rest[0..length];
+        if starts_with(in line, in prefix.as_bytes()) {
+            let end = line.find_byte(CARRIAGE_RETURN).unwrap_or(length);
+            value.extend(in line[prefix.as_bytes().len()..end]);
+            break;
+        }
+        start = start +% length +% 1;
+    }
+    value
+}
+
+pub fn expected_code(in source: Slice[u8]) -> ChunkSeq[u8] {
+    header(in source, in EXPECTED)
+}
+
+pub fn clean(in text: Slice[u8]) -> bool {
+    let doc = parse(in text);
+    !failed(in doc) && kind(in doc, root(in doc)) == ARRAY && items(in doc, root(in doc)) == 0
+}
+
+// Tensor diagnostics tie a message and a covered source fragment to the
+// same code. Capability diagnostics must stay inside the user source.
+fn matches(in text: Slice[u8], in source: Slice[u8], in expected: Slice[u8], tensor: bool) -> bool {
+    let doc = parse(in text);
+    let rows = root(in doc);
+    if failed(in doc) || kind(in doc, rows) != ARRAY {
+        return false;
+    }
+    let at = header(in source, in AT);
+    let message = header(in source, in MESSAGE_HEADER);
+    if tensor && (at.is_empty() || message.is_empty()) {
+        return false;
+    }
+    let mut found = false;
+    for i in 0..items(in doc, rows) {
+        let row = item(in doc, rows, i);
+        let span = field(in doc, row, in SPAN);
+        let start = match u64_value(in doc, field(in doc, span, in START)) {
+            Option::Some(start) => start,
+            Option::None => return false,
+        };
+        let end = match u64_value(in doc, field(in doc, span, in END)) {
+            Option::Some(end) => end,
+            Option::None => return false,
+        };
+        if start >= end || end > source.len() {
+            return false;
+        }
+        if let Option::None = String::from_utf8(in source[start..end]) {
+            return false;
+        }
+        let code = field(in doc, row, in CODE);
+        let detail = field(in doc, row, in MESSAGE);
+        if kind(in doc, code) != STRING || kind(in doc, detail) != STRING {
+            return false;
+        }
+        if str_is(in doc, code, in expected) {
+            if tensor {
+                let mut body = ChunkSeq::new[u8]();
+                put_str_of(inout body, in doc, detail);
+                if find(in source[start..end], in at.as_slice()).is_some()
+                    && find(in body.as_slice(), in message.as_slice()).is_some()
+                {
+                    found = true;
+                }
+            } else {
+                if start <= source.find_byte(LINE_FEED).unwrap_or(source.len()) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+    found
+}
+
+pub fn rejected(
+    in compiler: Str,
+    in dir: Str,
+    in file: Str,
+    in source: Slice[u8],
+    in code: Slice[u8],
+    tensor: bool,
+) -> bool eff [Ffi[StdProcess]] {
+    if code.is_empty() || (!tensor && !starts_with(in source, in EXPECTED.as_bytes())) {
+        return false;
+    }
+    let output = match invoke(in compiler, in dir, Command::Json, in file, false) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    if !matches(in output.stdout_bytes.as_slice(), in source, in code, tensor) {
+        return false;
+    }
+    if tensor {
+        return true;
+    }
+    let plain = match invoke(in compiler, in dir, Command::Check, in file, false) {
+        Option::Some(plain) => plain,
+        Option::None => return false,
+    };
+    let mut bracketed = ChunkSeq::new[u8]();
+    bracketed.push(OPEN_BRACKET);
+    bracketed.extend(in code);
+    bracketed.push(CLOSE_BRACKET);
+    find(in plain.stderr_bytes.as_slice(), in bracketed.as_slice()).is_some()
+}

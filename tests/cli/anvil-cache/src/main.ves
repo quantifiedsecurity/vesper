@@ -1,0 +1,178 @@
+// Each case owns its compiler home. Steps in a case share the same cache.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, create_dir_all, write};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{
+    BOOL,
+    Doc,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    root,
+    str_is,
+};
+
+const PARENT: Str = "/tmp";
+const COMPILER: Str = "VESPER";
+const HOME: Str = "HOME";
+const PROFILE: Str = "USERPROFILE";
+const TEST: Str = "test";
+const JSON_FLAG: Str = "--json";
+const FILTER: Str = "--filter";
+const NEGATIVE_TEST: Str = "anvil_negative_linear_leak";
+const SUITE: Str = "suite.ves";
+const PACKAGE: Str = ".";
+const SOURCE: Str = "source";
+const ENGINE: Str = "engine";
+const PASS: Str = "passed";
+const FILES: Str = "files";
+const TESTS: Str = "tests";
+const UNCACHED_FAILURE: Str = "uncached-failure";
+const CACHE: Str = "cache";
+const CRUCIBLE: Str = "crucible";
+const CHECKER: Str = "checker";
+const MANIFEST: Str = "[package]\nname = \"@test/cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const TIMEOUT_MS: u64 = 30000;
+const CAPTURE_BYTES: u64 = 65536;
+const MODEL_CASE: u64 = 0;
+const REACHABLE_CASE: u64 = 1;
+const NEGATIVE_CASE: u64 = 2;
+const MODEL_STEPS: u64 = 5;
+const REACHABLE_STEPS: u64 = 10;
+const NEGATIVE_STEPS: u64 = 3;
+const FAILED: u64 = 1;
+
+fn location(in dir: Str, in suffix: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in dir);
+    result.push_str(in suffix);
+    result
+}
+
+fn matches_step(in expected: Doc, step: u64, in output: Captured) -> bool {
+    let status = match output.completion {
+        Completion::Exited(status) => status,
+        _ => return false,
+    };
+    let pass = is_true(in expected, field(in expected, step, in PASS));
+    if output.truncated || !status.exited || (status.code == 0) != pass {
+        return false;
+    }
+    let engine = field(in expected, step, in ENGINE);
+    let uncached = str_is(in expected, engine, in UNCACHED_FAILURE.as_bytes());
+    if uncached && output.stdout_bytes.is_empty() {
+        return true;
+    }
+    let report = parse(in output.stdout_bytes.as_slice());
+    if failed(in report) {
+        return false;
+    }
+    let files = field(in report, root(in report), in FILES);
+    let tests = field(in report, item(in report, files, 0), in TESTS);
+    let test_row = item(in report, tests, 0);
+    let actual = field(in report, test_row, in ENGINE);
+    let verdict = field(in report, test_row, in PASS);
+    if kind(in report, verdict) != BOOL || is_true(in report, verdict) != pass {
+        return false;
+    }
+    if uncached {
+        return !str_is(in report, actual, in CACHE.as_bytes());
+    }
+    if str_is(in expected, engine, in CACHE.as_bytes()) {
+        return str_is(in report, actual, in CACHE.as_bytes());
+    }
+    if str_is(in expected, engine, in CRUCIBLE.as_bytes()) {
+        return str_is(in report, actual, in CRUCIBLE.as_bytes());
+    }
+    str_is(in expected, engine, in CHECKER.as_bytes())
+        && str_is(in report, actual, in CHECKER.as_bytes())
+}
+
+fn check_case(in compiler: Str, in dir: Str, in doc: Doc, id: u64, count: u64) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let steps = item(in doc, root(in doc), id);
+    if items(in doc, steps) != count {
+        return false;
+    }
+    let standalone = id == NEGATIVE_CASE;
+    let file = if standalone {
+        location(in dir, in "/suite.ves")
+    } else {
+        create_dir_all(in location(in dir, in "/src").as_str());
+        write(in location(in dir, in "/Loom.toml").as_str(), in MANIFEST.as_bytes());
+        location(in dir, in "/src/lib.ves")
+    };
+    let target = if standalone { SUITE } else { PACKAGE };
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    for i in 0..count {
+        let step = item(in doc, steps, i);
+        let mut source = ChunkSeq::new[u8]();
+        put_str_of(inout source, in doc, field(in doc, step, in SOURCE));
+        write(in file.as_str(), in source.as_slice());
+        let mut spec = match prepare(in compiler, in dir, limits) {
+            Result::Ok(spec) => spec,
+            Result::Err(_) => return false,
+        };
+        if set_env(inout spec, in HOME, in dir) != Result::Ok(())
+            || set_env(inout spec, in PROFILE, in dir) != Result::Ok(())
+            || add_arg(inout spec, in TEST) != Result::Ok(())
+            || add_arg(inout spec, in target) != Result::Ok(())
+            || (standalone
+                && (add_arg(inout spec, in FILTER) != Result::Ok(())
+                    || add_arg(inout spec, in NEGATIVE_TEST) != Result::Ok(())))
+            || add_arg(inout spec, in JSON_FLAG) != Result::Ok(())
+        {
+            discard(sink spec);
+            return false;
+        }
+        let output = match run(sink spec) {
+            Result::Ok(output) => output,
+            Result::Err(_) => return false,
+        };
+        if !matches_step(in doc, step, in output) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let doc = parse(in include_str("data/cache.golden").as_bytes());
+    if failed(in doc) {
+        return FAILED;
+    }
+    for id in [MODEL_CASE, REACHABLE_CASE, NEGATIVE_CASE] {
+        let count = if id == MODEL_CASE {
+            MODEL_STEPS
+        } else if id == REACHABLE_CASE {
+            REACHABLE_STEPS
+        } else {
+            NEGATIVE_STEPS
+        };
+        let scratch = match open(in PARENT) {
+            Result::Ok(scratch) => scratch,
+            Result::Err(_) => return FAILED,
+        };
+        let directory = path(in scratch);
+        let matched = handle Fail[IoError] in {
+            check_case(in compiler.as_str(), in directory.as_str(), in doc, id, count)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        };
+        if close(sink scratch) != Result::Ok(()) || !matched {
+            return FAILED;
+        }
+    }
+    0
+}

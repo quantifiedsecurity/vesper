@@ -21,6 +21,7 @@
 // this file.
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/core::core_traits_source as builtin_traits_source;
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
 use @vesper/ast::{
     AdtNode,
@@ -75,7 +76,6 @@ use @vesper/check-data::names::{
     region_handle_name,
     region_storage_name,
 };
-use @vesper-std/core::{core_traits_source as builtin_traits_source};
 use @vesper/preludes::{
     atomics_source,
     option_source,
@@ -1289,8 +1289,7 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
                     let id = word32(in module.m_items, i);
                     let it = item_node(in module, id);
                     if it.kind != I_FN
-                        || !names
-                            .try_get(widen_u64(fn_node(in module, it.node).name))
+                        || !names.try_get(widen_u64(fn_node(in module, it.node).name))
                             .unwrap_or(false)
                     {
                         kept.push(id);
@@ -2985,8 +2984,7 @@ pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
     for i in 0..confs.len() {
         let id = word32(in confs, i);
         let c = conf_node(in a, item_node(in a, id).node);
-        let im = b.impls
-            .alloc(ImplNode { ty: c.self_ty, generics: c.generics, methods: c.methods })
+        let im = b.impls.alloc(ImplNode { ty: c.self_ty, generics: c.generics, methods: c.methods })
             .raw();
         let _ = b.items.set(idx_from_raw[ItemNode](id), ItemNode { kind: I_IMPL, node: im });
     }
@@ -3293,6 +3291,116 @@ pub fn telemetrable_injected(in source: Str, in a: Ast) -> bool {
 // tuple conformances.
 pub fn builtin_traits_prelude() -> Str {
     builtin_traits_source()
+}
+
+// Pact keys declarations by interned symbol. A generated conformance and
+// the core declaration it names must share that key even when a user trait
+// owns the public spelling. Only generated source receives the private name.
+pub copy struct CoreTraitScope {
+    pub eq: bool,
+    pub ord: bool,
+    pub hash: bool,
+    pub suffix: u64,
+}
+
+pub fn core_trait_scope() -> CoreTraitScope {
+    CoreTraitScope { eq: false, ord: false, hash: false, suffix: 0 }
+}
+
+const CORE_TRAIT_PREFIX: Str = "VesperCore";
+
+// Choose a prefix absent from every authored module, including modules
+// which refer to the name without declaring it. Source spans stay intact.
+pub fn core_trait_suffix(in source: Slice[u8], initial: u64) -> u64 {
+    let prefix = CORE_TRAIT_PREFIX.as_bytes();
+    let mut suffix = initial;
+    for i in 0..source.len() {
+        if source.try_get(i) != prefix.try_get(0)
+            || !starts_with_text(in source[i..source.len()], in prefix)
+        {
+            continue;
+        }
+        let start = i +% prefix.len();
+        let mut end = start;
+        while source.try_get(end) == Option::Some(UNDERSCORE) {
+            end = end +% 1;
+        }
+        if (end -% start) >= suffix {
+            suffix = (end -% start) +% 1;
+        }
+    }
+    suffix
+}
+
+fn trait_ident_byte(b: u8) -> bool {
+    (b >= b'A' && b <= b'Z')
+        || (b >= b'a' && b <= b'z')
+        || (b >= DIGIT_ZERO && b <= DIGIT_NINE)
+        || b == UNDERSCORE
+}
+
+pub fn bound_core_bytes(in generated: Slice[u8], scope: CoreTraitScope) -> ChunkSeq[u8] {
+    let mut bound = ChunkSeq::with_capacity[u8](generated.len());
+    bind_core_traits(in generated, scope, inout bound);
+    bound
+}
+
+// The fixed prelude and generated impls contain core paths, trait headers
+// and where bounds. Generic parameter lists are copied from the author.
+pub fn bind_core_traits(in generated: Slice[u8], scope: CoreTraitScope, inout dest: ChunkSeq[u8]) {
+    if !scope.eq && !scope.ord && !scope.hash {
+        dest.extend(in generated);
+        return;
+    }
+    let mut pos: u64 = 0;
+    let mut copied: u64 = 0;
+    let mut brackets: u64 = 0;
+    let mut in_bounds = false;
+    let mut declaration = false;
+    while pos < generated.len() {
+        let b = generated.try_get(pos).unwrap_or(0);
+        if b == OPEN_BRACE {
+            in_bounds = false;
+        }
+        if b == OPEN_BRACKET {
+            brackets = brackets +% 1;
+        } else if b == CLOSE_BRACKET && brackets > 0 {
+            brackets = brackets -% 1;
+        }
+        if brackets > 0 || !trait_ident_byte(b) {
+            pos = pos +% 1;
+            continue;
+        }
+        let start = pos;
+        while trait_ident_byte(generated.try_get(pos).unwrap_or(0)) {
+            pos = pos +% 1;
+        }
+        let token = generated[start..pos];
+        // In `where Eq: Eq` the subject is authored and only the bound
+        // names the core trait. Field names in generated bodies are also
+        // copied from the author.
+        let reference = declaration
+            || text_at(in generated, pos, in MEMBER_SEPARATOR)
+            || text_at(in generated, pos, in " for")
+            || (in_bounds && generated.try_get(pos) != Option::Some(COLON));
+        declaration = token.eq(in "trait".as_bytes());
+        if token.eq(in "where".as_bytes()) {
+            in_bounds = true;
+        }
+        if reference
+            && ((scope.eq && token.eq(in "Eq".as_bytes()))
+                || (scope.ord && token.eq(in "Ord".as_bytes()))
+                || (scope.hash && token.eq(in "Hash".as_bytes())))
+        {
+            dest.extend(in generated[copied..start]);
+            dest.extend(in CORE_TRAIT_PREFIX.as_bytes());
+            for _ in 0..scope.suffix {
+                dest.push(UNDERSCORE);
+            }
+            copied = start;
+        }
+    }
+    dest.extend(in generated[copied..generated.len()]);
 }
 
 // Whether the text names a builtin trait or `Ordering` in a way that could
@@ -3771,10 +3879,17 @@ pub fn decls_bytes_of(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
     if declined(in source, in probe) {
         return Option::None;
     }
+    Option::Some(checked_declarations(sink probe))
+}
+
+// A build can read the entry signature of a checked module before generating
+// the private frame declarations. The full world and interface projections
+// still require decls_bytes_of's elaboration checks.
+pub fn checked_declarations(sink probe: Ast) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     let w = collected_ast(sink probe, true);
     world_words(in w, inout o);
-    Option::Some(o)
+    o
 }
 
 // The harness entry: 1 then the `WorldDecls` stream of

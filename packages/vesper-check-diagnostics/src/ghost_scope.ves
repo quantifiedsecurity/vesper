@@ -12,10 +12,11 @@
 use @vesper/ast::{Ast, none, type_name};
 use @vesper/ast::{list_at, list_len};
 use @vesper/check-collect::name_text;
-use @vesper/check-data::util::{n32, u32_at};
+use @vesper/check-data::util::{copy_seq, n32, u32_at};
 use self::ghost::erased;
-use self::modes_4axis::{ERASED, bound, has_ghost};
-use self::unknown_types::{adt_node, fn_node, param_node};
+use self::modal_types::mentions;
+use self::modes_4axis::{ERASED, annotation, bound, has_ghost, has_mode_spec};
+use self::unknown_types::{adt_node, field_node, fn_node, param_node, variant_node};
 
 const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
@@ -94,6 +95,8 @@ fn owner_put(inout o: Owners, h: u64, module: u32) {
 // What the selection keeps of one module.
 struct Facts {
     ghost: bool,
+    // Qualified items declared by this module (for transitive caller closure).
+    declared: ChunkSeq[u64],
     // Every name the module spells.
     mentions: ChunkSeq[u64],
     // The names its impls and conformances extend.
@@ -185,46 +188,226 @@ fn ghost_item(in a: Ast, kind: u8, node: u32) -> bool {
     false
 }
 
-impl GhostScope {
-    // Record module `a`, the next in the graph's order.
-    pub fn add(inout self, in a: Ast) {
-        let module = n32(self.modules.len());
-        let ghost = has_ghost(in a);
-        for i in 0..a.m_items.len() {
-            if let Option::Some(item) = a.items.at(widen_u64(u32_at(in a.m_items, i))) {
-                let name = item_name(in a, item.kind, item.node);
-                if qualified(in a, name) {
-                    owner_put(inout self.owners, name_hash(in a, name), module);
-                    if ghost && ghost_item(in a, item.kind, item.node) {
-                        owner_put(inout self.ghost_items, name_hash(in a, name), module);
+fn contains_sym(in syms: ChunkSeq[u32], sym: u32) -> bool {
+    for i in 0..syms.len() {
+        if u32_at(in syms, i) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+fn type_uses_modal(in a: Ast, ty: u32, in modal_syms: ChunkSeq[u32]) -> bool {
+    if ty == none() {
+        return false;
+    }
+    if annotation(in a, ty) != 0 {
+        return true;
+    }
+    for i in 0..modal_syms.len() {
+        if mentions(in a, ty, u32_at(in modal_syms, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn modal_type_syms(in a: Ast) -> ChunkSeq[u32] {
+    let mut syms = ChunkSeq::new[u32]();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..a.adts.len() {
+            let adt = adt_node(in a, i);
+            if contains_sym(in syms, adt.name) {
+                continue;
+            }
+            let mut is_modal = bound(in a, adt.name, adt.name) != 0;
+            if !is_modal {
+                for j in 0..list_len(in a, adt.variants) {
+                    let v = variant_node(in a, list_at(in a, adt.variants, j));
+                    for k in 0..list_len(in a, v.fields) {
+                        let f = field_node(in a, list_at(in a, v.fields, k));
+                        if type_uses_modal(in a, f.ty, in syms) {
+                            is_modal = true;
+                        }
                     }
                 }
             }
+            if is_modal {
+                syms.push(adt.name);
+                changed = true;
+            }
         }
         for i in 0..a.type_aliases.len() {
-            if let Option::Some(t) = a.type_aliases.at(i) {
-                if qualified(in a, t.name) {
-                    owner_put(inout self.owners, name_hash(in a, t.name), module);
+            if let Option::Some(alias) = a.type_aliases.at(i) {
+                if !contains_sym(in syms, alias.name) && type_uses_modal(in a, alias.ty, in syms) {
+                    syms.push(alias.name);
+                    changed = true;
                 }
             }
         }
-        let mut mentions = ChunkSeq::new[u64]();
-        mentions.extend(in a.names.hashes.as_slice());
-        let mut targets = ChunkSeq::new[u64]();
-        for i in 0..a.impls.len() {
-            if let Option::Some(item) = a.impls.at(i) {
-                targets.push(name_hash(in a, type_name(in a, item.ty)));
+    }
+    syms
+}
+
+fn fn_has_mode_bound(in a: Ast, owner: u32) -> bool {
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
+            if b.owner == owner && bound(in a, b.owner, b.param) != 0 {
+                return true;
             }
         }
-        for i in 0..a.confs.len() {
-            if let Option::Some(c) = a.confs.at(i) {
-                targets.push(name_hash(in a, type_name(in a, c.self_ty)));
-                if let Option::Some(r) = a.trait_refs.at(widen_u64(c.trait_ref)) {
-                    targets.push(name_hash(in a, r.name));
+    }
+    false
+}
+
+fn modal_item(in a: Ast, kind: u8, node: u32, in modal_syms: ChunkSeq[u32]) -> bool {
+    if kind == ITEM_ADT {
+        let adt = adt_node(in a, widen_u64(node));
+        return contains_sym(in modal_syms, adt.name);
+    }
+    if kind == ITEM_FUNCTION {
+        let f = fn_node(in a, node);
+        if fn_has_mode_bound(in a, f.name) || type_uses_modal(in a, f.result, in modal_syms) {
+            return true;
+        }
+        for j in 0..list_len(in a, f.params) {
+            if type_uses_modal(
+                in a,
+                param_node(in a, list_at(in a, f.params, j)).ty,
+                in modal_syms,
+            ) {
+                return true;
+            }
+        }
+    }
+    if kind == ITEM_CONSTANT {
+        if let Option::Some(c) = a.constants.try_get(widen_u64(node)) {
+            return type_uses_modal(in a, c.ty, in modal_syms);
+        }
+    }
+    false
+}
+
+// A module's local facts and declarations contain only name hashes. They
+// can be computed before the global owner table has any entries.
+pub struct GhostSummary {
+    owners: ChunkSeq[u64],
+    ghost_items: ChunkSeq[u64],
+    facts: Facts,
+}
+
+fn collect_targets(in a: Ast) -> ChunkSeq[u64] {
+    let mut targets = ChunkSeq::new[u64]();
+    for i in 0..a.impls.len() {
+        if let Option::Some(item) = a.impls.at(i) {
+            targets.push(name_hash(in a, type_name(in a, item.ty)));
+        }
+    }
+    for i in 0..a.confs.len() {
+        if let Option::Some(c) = a.confs.at(i) {
+            targets.push(name_hash(in a, type_name(in a, c.self_ty)));
+            if let Option::Some(r) = a.trait_refs.at(widen_u64(c.trait_ref)) {
+                targets.push(name_hash(in a, r.name));
+            }
+        }
+    }
+    targets
+}
+
+pub fn ghost_summary(in a: Ast) -> GhostSummary {
+    let mut owners = ChunkSeq::with_capacity[u64](a.m_items.len() +% a.type_aliases.len());
+    let mut ghost_items = ChunkSeq::new[u64]();
+    let ghost = has_ghost(in a);
+    for i in 0..a.m_items.len() {
+        if let Option::Some(item) = a.items.at(widen_u64(u32_at(in a.m_items, i))) {
+            let name = item_name(in a, item.kind, item.node);
+            if qualified(in a, name) {
+                owners.push(name_hash(in a, name));
+                if ghost && ghost_item(in a, item.kind, item.node) {
+                    ghost_items.push(name_hash(in a, name));
                 }
             }
         }
-        self.modules.push(Facts { ghost, mentions, targets });
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(t) = a.type_aliases.at(i) {
+            if qualified(in a, t.name) {
+                owners.push(name_hash(in a, t.name));
+            }
+        }
+    }
+    let declared = copy_seq[u64](in owners);
+    let mut mentions = ChunkSeq::new[u64]();
+    mentions.extend(in a.names.hashes.as_slice());
+    let targets = collect_targets(in a);
+    GhostSummary { owners, ghost_items, facts: Facts { ghost, declared, mentions, targets } }
+}
+
+// Summary for 4-axis modal checking: seeds only modules with explicit mode
+// syntax (`has_mode_spec`) and their modal items, so packages importing a
+// stdlib module with an unused modal type (such as `LifoGuard`) do not merge
+// the entire compiler graph.
+pub fn modal_summary(in a: Ast) -> GhostSummary {
+    let mut owners = ChunkSeq::with_capacity[u64](a.m_items.len() +% a.type_aliases.len());
+    let mut modal_items = ChunkSeq::new[u64]();
+    let modal = has_mode_spec(in a);
+    let modal_syms = if modal {
+        modal_type_syms(in a)
+    } else {
+        ChunkSeq::new[u32]()
+    };
+    for i in 0..a.m_items.len() {
+        if let Option::Some(item) = a.items.at(widen_u64(u32_at(in a.m_items, i))) {
+            let name = item_name(in a, item.kind, item.node);
+            if qualified(in a, name) {
+                let hash = name_hash(in a, name);
+                owners.push(hash);
+                if modal && modal_item(in a, item.kind, item.node, in modal_syms) {
+                    modal_items.push(hash);
+                }
+            }
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(t) = a.type_aliases.at(i) {
+            if qualified(in a, t.name) {
+                let hash = name_hash(in a, t.name);
+                owners.push(hash);
+                if modal && contains_sym(in modal_syms, t.name) {
+                    modal_items.push(hash);
+                }
+            }
+        }
+    }
+    let declared = copy_seq[u64](in owners);
+    let mut mentions = ChunkSeq::new[u64]();
+    mentions.extend(in a.names.hashes.as_slice());
+    let targets = collect_targets(in a);
+    GhostSummary {
+        owners,
+        ghost_items: modal_items,
+        facts: Facts { ghost: modal, declared, mentions, targets },
+    }
+}
+
+impl GhostScope {
+    pub fn add(inout self, in a: Ast) {
+        self.add_summary(sink ghost_summary(in a));
+    }
+
+    // The first declaration owns a name. Apply summaries in module order
+    // even when a later module was scanned first.
+    pub fn add_summary(inout self, sink summary: GhostSummary) {
+        let module = n32(self.modules.len());
+        for key in summary.owners.as_slice() {
+            owner_put(inout self.owners, key, module);
+        }
+        for key in summary.ghost_items.as_slice() {
+            owner_put(inout self.ghost_items, key, module);
+        }
+        self.modules.push(sink summary.facts);
     }
 
     // For each recorded module, whether the ghost proof has to include it.
@@ -299,6 +482,104 @@ impl GhostScope {
                 }
             }
             if pending == 0 {
+                break;
+            }
+        }
+        chosen
+    }
+
+    // Transitive modal reachability: starts from modules with `has_mode_spec`,
+    // pulls in callers of modal items (transitively), their referenced
+    // dependencies, and impls/conformances of chosen types and traits.
+    pub fn select_modal(in self) -> ChunkSeq[bool] {
+        let mut chosen = ChunkSeq::new[bool]();
+        let mut work = ChunkSeq::new[u32]();
+        work.resize(self.modules.len(), none());
+        let mut pending: u64 = 0;
+        for i in 0..self.modules.len() {
+            let modal = match self.modules.try_get(i) {
+                Option::Some(m) => m.ghost,
+                Option::None => false,
+            };
+            chosen.push(modal);
+            if modal {
+                let _ = work.try_set(pending, n32(i));
+                pending = pending +% 1;
+            }
+        }
+        if pending == 0 {
+            return ChunkSeq::new[bool]();
+        }
+        let mut seeds = owners_with(FIRST_CAPACITY);
+        for i in 0..self.ghost_items.keys.len() {
+            let slot = self.ghost_items.slots.try_get(i).unwrap_or(EMPTY_SLOT);
+            if slot != EMPTY_SLOT {
+                owner_put(inout seeds, self.ghost_items.keys.try_get(i).unwrap_or(0), slot -% 1);
+            }
+        }
+        loop {
+            let mut grew = false;
+            // Pull in any module referencing a modal seed item and promote its
+            // own declared items as seeds for transitive callers.
+            if seeds.count != 0 {
+                for i in 0..self.modules.len() {
+                    if chosen.try_get(i) != Option::Some(false) {
+                        continue;
+                    }
+                    if let Option::Some(m) = self.modules.try_get(i) {
+                        if mentions_any(in m.mentions.as_slice(), in seeds) {
+                            let _ = chosen.try_set(i, true);
+                            let _ = work.try_set(pending, n32(i));
+                            pending = pending +% 1;
+                            grew = true;
+                            for key in m.declared.as_slice() {
+                                owner_put(inout seeds, key, n32(i));
+                            }
+                        }
+                    }
+                }
+            }
+            // Everything a chosen module names.
+            while pending != 0 {
+                pending = pending -% 1;
+                let module = u32_at(in work, pending);
+                if let Option::Some(m) = self.modules.try_get(widen_u64(module)) {
+                    for j in 0..m.mentions.len() {
+                        let owner = owner_of(in self.owners, m.mentions.try_get(j).unwrap_or(0));
+                        if owner != none()
+                            && chosen.try_get(widen_u64(owner)) == Option::Some(false)
+                        {
+                            let _ = chosen.try_set(widen_u64(owner), true);
+                            let _ = work.try_set(pending, owner);
+                            pending = pending +% 1;
+                        }
+                    }
+                }
+            }
+            // The impls of a chosen type or trait, wherever they are declared.
+            for i in 0..self.modules.len() {
+                if chosen.try_get(i) != Option::Some(false) {
+                    continue;
+                }
+                if let Option::Some(m) = self.modules.try_get(i) {
+                    for j in 0..m.targets.len() {
+                        let owner = owner_of(in self.owners, m.targets.try_get(j).unwrap_or(0));
+                        if owner != none()
+                            && chosen.try_get(widen_u64(owner)) == Option::Some(true)
+                        {
+                            let _ = chosen.try_set(i, true);
+                            let _ = work.try_set(pending, n32(i));
+                            pending = pending +% 1;
+                            grew = true;
+                            for key in m.declared.as_slice() {
+                                owner_put(inout seeds, key, n32(i));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if pending == 0 && !grew {
                 break;
             }
         }

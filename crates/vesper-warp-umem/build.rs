@@ -1,19 +1,16 @@
-//! Under `vesper-port`, compile the Vesper port into a static library and
-//! check the committed binding (see docs/maintenance/porting-a-crate.md).
+//! Compile the Vesper port into a static library and check the committed
+//! binding (see docs/maintenance/porting-a-crate.md).
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    #[cfg(feature = "vesper-port")]
-    {
-        let port = vesper_port_harness::Port::new("umem", "../../packages/vesper-warp-umem")
-            .binding("port/binding.rs")
-            .rust_types("crate");
-        #[cfg(feature = "vesper-port-divergent")]
-        let port = DIVERGENT_EDITS
-            .iter()
-            .fold(port, |port, (from, to)| port.edit(from, to));
-        port.build();
-    }
+    let port = vesper_port_harness::Port::new("umem", "../../packages/vesper-warp-umem")
+        .binding("port/binding.rs")
+        .rust_types("crate");
+    #[cfg(feature = "vesper-port-divergent")]
+    let port = DIVERGENT_EDITS
+        .iter()
+        .fold(port, |port, (from, to)| port.edit(from, to));
+    port.build();
 }
 
 /// One deliberate bug per ported module. Each

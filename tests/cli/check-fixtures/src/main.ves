@@ -1,0 +1,334 @@
+use @vesper-std/bytes::views::{ends_with, find};
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, read, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{Doc, failed, field, item, items, parse, root, str_is};
+use self::commands::{Command, invoke};
+use self::diagnostics::{clean, expected_code, rejected};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const LEAN: Str = "VESPER_LEAN";
+const WINDOWS_TEMP: Str = "TEMP";
+const UNIX_TEMP: Str = "TMPDIR";
+const SCRATCH_PARENT: Str = "/tmp";
+const FAILED: u64 = 1;
+const TENSOR: Str = "tensor";
+const EFFECTS: Str = "effects";
+const MORE: Str = "more";
+const ACCEPTED: Str = "accepted";
+const CODES: Str = "codes";
+const ACCEPT_DIR: Str = "accept";
+const REJECT_DIR: Str = "reject";
+const TENSOR_ROOT: Str = "tests/fixtures/tensor_types";
+const EFFECTS_ROOT: Str = "tests/fixtures/capability_effects";
+const EXAMPLES: Str = "examples";
+const SECRET_OPS: Str = "more/accept/secret_ops.ves";
+const LEAN_MODEL: Str = "lean/CapabilityEffects.lean";
+const SOURCE_SUFFIX: Str = ".ves";
+const LINE_FEED: u8 = 10;
+const MIN_TENSOR_REJECTIONS: u64 = 45;
+const MIN_EXAMPLES: u64 = 5;
+const SECRET_CHECK: Str = "const-time";
+const EXTRACTION_ERROR: Str = "bit_";
+const SORRY: Str = "sorry";
+const ADMIT: Str = "admit";
+const AXIOM: Str = "axiom ";
+const NONINTERFERENCE: Str = "theorem noninterference";
+const MONOTONICITY: Str = "theorem ok_mono";
+const CALL_SUMMARY: Str = "theorem call_ok_of_summary";
+const UNPROVED: Str = "declaration uses 'sorry'";
+
+fn join(in dir: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in dir);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn mismatch(in name: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    write_stderr(in "fixture mismatch: ".as_bytes());
+    write_stderr(in name.as_bytes());
+    write_stderr(in "\n".as_bytes());
+    false
+}
+
+fn accepted(
+    in compiler: Str,
+    in dir: Str,
+    in file: Str,
+    in doc: Doc,
+    row: u64,
+    tensor: bool,
+) -> bool eff [Ffi[StdProcess]] {
+    if tensor {
+        return match invoke(in compiler, in dir, Command::Json, in file, true) {
+            Option::Some(output) => clean(in output.stdout_bytes.as_slice()),
+            Option::None => false,
+        };
+    }
+    if let Option::None = invoke(in compiler, in dir, Command::Check, in file, true) {
+        return false;
+    }
+    for jit in [false, true] {
+        let command = if jit { Command::Jit } else { Command::Run };
+        let output = match invoke(in compiler, in dir, command, in file, true) {
+            Option::Some(output) => output,
+            Option::None => return false,
+        };
+        let bytes = output.stdout_bytes.as_slice();
+        let end = bytes.len() -% 1;
+        if bytes.try_get(end) != Option::Some(LINE_FEED)
+            || !str_is(in doc, item(in doc, row, 1), in bytes[0..end])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn positives(
+    in compiler: Str,
+    in dir: Str,
+    in base: Str,
+    in doc: Doc,
+    rows: u64,
+    tensor: bool,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    // list_dir sorts the paths. Require the exact accepted set.
+    let files = list_dir(in base);
+    let mut count: u64 = 0;
+    for i in 0..entry_count(in files) {
+        let name = match entry_path(in files, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        if !ends_with(in name.as_bytes(), in SOURCE_SUFFIX.as_bytes()) {
+            continue;
+        }
+        if count >= items(in doc, rows) {
+            return mismatch(in name.as_str());
+        }
+        let row = item(in doc, rows, count);
+        let expected = if tensor { row } else { item(in doc, row, 0) };
+        let file = join(in base, in name.as_str());
+        if !str_is(in doc, expected, in name.as_bytes())
+            || !accepted(in compiler, in dir, in file.as_str(), in doc, row, tensor)
+        {
+            return mismatch(in file.as_str());
+        }
+        count = count +% 1;
+    }
+    count > 0 && count == items(in doc, rows)
+}
+
+fn negatives(
+    in compiler: Str,
+    in dir: Str,
+    in base: Str,
+    in doc: Doc,
+    codes: u64,
+    tensor: bool,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let files = list_dir(in base);
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(items(in doc, codes), false);
+    let mut count: u64 = 0;
+    for i in 0..entry_count(in files) {
+        let name = match entry_path(in files, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        if !ends_with(in name.as_bytes(), in SOURCE_SUFFIX.as_bytes()) {
+            continue;
+        }
+        let file = join(in base, in name.as_str());
+        let source = read(in file.as_str());
+        let code = expected_code(in source.as_slice());
+        if !rejected(
+            in compiler,
+            in dir,
+            in file.as_str(),
+            in source.as_slice(),
+            in code.as_slice(),
+            tensor,
+        ) {
+            return mismatch(in file.as_str());
+        }
+        for j in 0..seen.len() {
+            if str_is(in doc, item(in doc, codes, j), in code.as_slice()) {
+                let _ = seen.try_set(j, true);
+            }
+        }
+        count = count +% 1;
+    }
+    for j in 0..seen.len() {
+        if !seen.try_get(j).unwrap_or(false) {
+            return mismatch(in base);
+        }
+    }
+    !seen.is_empty() && count > 0 && (!tensor || count >= MIN_TENSOR_REJECTIONS)
+}
+
+fn suite(
+    in compiler: Str,
+    in dir: Str,
+    in base: Str,
+    in doc: Doc,
+    in name: Str,
+    tensor: bool,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let family = field(in doc, root(in doc), in name);
+    let rows = field(in doc, family, in ACCEPTED);
+    let codes = field(in doc, family, in CODES);
+    let ok = if tensor {
+        positives(in compiler, in dir, in base, in doc, rows, true)
+    } else {
+        if let Option::None = invoke(in compiler, in dir, Command::Format, in base, true) {
+            return mismatch(in base);
+        }
+        let accept = join(in base, in ACCEPT_DIR);
+        positives(in compiler, in dir, in accept.as_str(), in doc, rows, false)
+    };
+    ok
+        && negatives(
+            in compiler,
+            in dir,
+            in join(in base, in REJECT_DIR).as_str(),
+            in doc,
+            codes,
+            tensor,
+        )
+}
+
+fn examples(in compiler: Str, in dir: Str, in base: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let files = list_dir(in base);
+    let mut count: u64 = 0;
+    for i in 0..entry_count(in files) {
+        let name = match entry_path(in files, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        if ends_with(in name.as_bytes(), in SOURCE_SUFFIX.as_bytes()) {
+            let file = join(in base, in name.as_str());
+            if let Option::None = invoke(
+                in compiler,
+                in dir,
+                Command::Check,
+                in file.as_str(),
+                true,
+            ) {
+                return mismatch(in file.as_str());
+            }
+            count = count +% 1;
+        }
+    }
+    count >= MIN_EXAMPLES
+}
+
+fn secret_ops(in compiler: Str, in dir: Str, in file: Str) -> bool eff [Ffi[StdProcess]] {
+    let object = match invoke(in compiler, in dir, Command::Object, in file, true) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let lean = match invoke(in compiler, in dir, Command::Extract, in file, false) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    find(in object.stderr_bytes.as_slice(), in SECRET_CHECK.as_bytes()).is_some()
+        && find(in lean.stderr_bytes.as_slice(), in EXTRACTION_ERROR.as_bytes()).is_some()
+}
+
+fn model(in dir: Str, in file: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let source = read(in file);
+    let text = source.as_slice();
+    if find(in text, in SORRY.as_bytes()).is_some()
+        || find(in text, in ADMIT.as_bytes()).is_some()
+        || find(in text, in AXIOM.as_bytes()).is_some()
+        || find(in text, in NONINTERFERENCE.as_bytes()).is_none()
+        || find(in text, in MONOTONICITY.as_bytes()).is_none()
+        || find(in text, in CALL_SUMMARY.as_bytes()).is_none()
+    {
+        return mismatch(in file);
+    }
+    if let Option::Some(lean) = var(in LEAN) {
+        let output = match invoke(in lean.as_str(), in dir, Command::Lean, in file, true) {
+            Option::Some(output) => output,
+            Option::None => return mismatch(in file),
+        };
+        return find(in output.stdout_bytes.as_slice(), in UNPROVED.as_bytes()).is_none()
+            && find(in output.stderr_bytes.as_slice(), in UNPROVED.as_bytes()).is_none();
+    }
+    true
+}
+
+fn check_all(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let doc = parse(in include_str("data/fixtures.golden").as_bytes());
+    let effects = join(in repo, in EFFECTS_ROOT);
+    !failed(in doc)
+        && suite(
+            in compiler,
+            in dir,
+            in join(in repo, in TENSOR_ROOT).as_str(),
+            in doc,
+            in TENSOR,
+            true,
+        )
+        && suite(in compiler, in dir, in effects.as_str(), in doc, in EFFECTS, false)
+        && suite(
+            in compiler,
+            in dir,
+            in join(in effects.as_str(), in MORE).as_str(),
+            in doc,
+            in MORE,
+            false,
+        )
+        && examples(in compiler, in dir, in join(in repo, in EXAMPLES).as_str())
+        && secret_ops(in compiler, in dir, in join(in effects.as_str(), in SECRET_OPS).as_str())
+        && model(in dir, in join(in repo, in LEAN_MODEL).as_str())
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(compiler) => compiler,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(repo) => repo,
+        Option::None => return FAILED,
+    };
+    let variable = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        UNIX_TEMP
+    };
+    let parent = match var(in variable) {
+        Option::Some(path) => path,
+        Option::None => {
+            let mut path = String::new();
+            path.push_str(in SCRATCH_PARENT);
+            path
+        },
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let passed = handle Fail[IoError] in {
+        check_all(in compiler.as_str(), in dir.as_str(), in repo.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILED
+    }
+}

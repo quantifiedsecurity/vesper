@@ -35,7 +35,11 @@ use @vesper/ast::{
 };
 use @vesper/ast::lower::lower_source;
 use @vesper/check-collect::{
+    CoreTraitScope,
+    bound_core_bytes,
     builtin_traits_prelude,
+    core_trait_scope,
+    core_trait_suffix,
     may_name_builtins,
     may_name_telemetrable,
     name_is,
@@ -352,11 +356,39 @@ fn declares_builtin(in a: Ast) -> bool {
     false
 }
 
-// `builtin_traits::wanted` over the module the parser produced: the builtin
-// items are injected when it names a builtin trait in a bound or a
-// conformance, or holds a needle, and declares no builtin name.
+fn derive_scope(in a: Ast) -> CoreTraitScope {
+    let mut scope = core_trait_scope();
+    for i in 0..a.m_items.len() {
+        let it = item_at(in a, i);
+        if it.kind != I_TRAIT {
+            continue;
+        }
+        if let Option::Some(t) = a.traits.get(idx_from_raw[TraitNode](it.node)) {
+            let which = trait_index(in a, t.name);
+            scope.eq = scope.eq || which == TRAIT_EQ;
+            scope.ord = scope.ord || which == TRAIT_ORD;
+            scope.hash = scope.hash || which == TRAIT_HASH;
+        }
+    }
+    scope
+}
+
+// An attribute has a definition-site binding. A user-written reference
+// to a shadowed trait still resolves at its lexical use site.
 fn wanted(in a: Ast) -> bool {
     if declares_builtin(in a) {
+        let scope = derive_scope(in a);
+        if scope.eq || scope.ord || scope.hash {
+            for i in 0..a.m_items.len() {
+                let it = item_at(in a, i);
+                if it.kind == I_CONFORMANCE {
+                    let c = conf_at(in a, it.node);
+                    if is_request(in a, c) && c.start == trait_ref_at(in a, c.trait_ref).start {
+                        return true;
+                    }
+                }
+            }
+        }
         return false;
     }
     for i in 0..a.m_bounds.len() {
@@ -802,6 +834,7 @@ fn name_before(in a: Ast, x: u32, y: u32) -> bool {
 }
 
 fn derivable(in a: Ast) -> Derivation {
+    let scope = derive_scope(in a);
     let mut rules = Rules {
         structs: ChunkSeq::new[u32](),
         user: ChunkSeq::new[u32](),
@@ -841,7 +874,13 @@ fn derivable(in a: Ast) -> Derivation {
             if r.package != none() {
                 continue;
             }
-            if !is_request(in a, c) {
+            // An explicit local impl cannot supply evidence for the core
+            // bound on a field of a derived struct.
+            let which = trait_index(in a, r.name);
+            let local = (scope.eq && which == TRAIT_EQ)
+                || (scope.ord && which == TRAIT_ORD)
+                || (scope.hash && which == TRAIT_HASH);
+            if !local && !is_request(in a, c) {
                 rules.user.push(it.node);
             }
         }
@@ -1121,6 +1160,29 @@ fn put_derived(inout text: String, in a: Ast, d: Derived) {
 
 // ---------------------------------------------------------------- the entry
 
+fn derived_items(
+    in source: Str,
+    in a: Ast,
+    in derived: Slice[Derived],
+    inout spans: ChunkSeq[u32],
+) -> String {
+    let mut tail = String::new();
+    tail.push_str(in builtin_traits_prelude());
+    for i in 0..derived.len() {
+        let d = derived.try_get(i).unwrap_or(no_derived());
+        put_derived(inout tail, in a, d);
+        spans.push(d.start);
+        spans.push(d.end);
+    }
+    let mut scope = derive_scope(in a);
+    if !scope.eq && !scope.ord && !scope.hash {
+        return tail;
+    }
+    scope.suffix = core_trait_suffix(in source.as_bytes(), 0);
+    let bound = bound_core_bytes(in tail.as_bytes(), scope);
+    String::from_utf8(in bound.as_slice()).unwrap_or(String::new())
+}
+
 // What the builtin prelude means for the module `source`: injected, rejected
 // by a derive request, or not asked for (or outside what is ported).
 pub fn builtins_of(in source: Str) -> Builtins {
@@ -1144,15 +1206,43 @@ pub fn builtins_of(in source: Str) -> Builtins {
     let mut text = String::new();
     text.push_str(in source);
     text.push_str(in "\n");
-    text.push_str(in builtin_traits_prelude());
     let mut spans = ChunkSeq::new[u32]();
-    for i in 0..derivation.derived.len() {
-        let d = derivation.derived.try_get(i).unwrap_or(no_derived());
-        put_derived(inout text, in a, d);
-        spans.push(d.start);
-        spans.push(d.end);
-    }
+    let tail = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
+    text.push_str(in tail.as_str());
     Builtins::Injected(Injection { text, spans, user_len: source.len() })
+}
+
+// Align the injected items with their positions in the joined source.
+// Every byte in the blank block is a character boundary.
+const BLANK_BLOCK: Str = "                                                                ";
+
+// Use one page at a time for large joined sources. Reuse the page
+// without growing either result as the prelude is appended.
+const BLANK_PAGE_BYTES: u64 = 4096;
+
+fn injected_module(in source: Str, in tail: Str, sink spans: ChunkSeq[u32]) -> ModuleBuiltins {
+    let length = source.len() +% 1;
+    let capacity = length +% tail.len();
+    let mut text = String::with_capacity(capacity);
+    text.push_str(in source);
+    text.push_str(in "\n");
+    text.push_str(in tail);
+    let mut padded = String::with_capacity(capacity);
+    if length >= BLANK_PAGE_BYTES {
+        let mut page = String::with_capacity(BLANK_PAGE_BYTES);
+        while page.len() < BLANK_PAGE_BYTES {
+            page.push_str(in BLANK_BLOCK);
+        }
+        while length -% padded.len() >= page.len() {
+            padded.push_str(in page.as_str());
+        }
+    }
+    while length -% padded.len() >= BLANK_BLOCK.len() {
+        padded.push_str(in BLANK_BLOCK);
+    }
+    padded.push_str(in BLANK_BLOCK[0..(length -% padded.len())]);
+    padded.push_str(in tail);
+    ModuleBuiltins::Injected(ModuleInjection { text, padded, spans, user_len: source.len() })
 }
 
 // `builtins_of` for the merged module `a` of a package whose joined sources
@@ -1178,28 +1268,12 @@ pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     if derivation.unsupported || !a.m_uses.is_empty() || a.type_aliases.len() != 0 {
         return ModuleBuiltins::NotInjected;
     }
-    let mut tail = String::new();
-    tail.push_str(in builtin_traits_prelude());
     let mut spans = ChunkSeq::new[u32]();
-    for i in 0..derivation.derived.len() {
-        let d = derivation.derived.try_get(i).unwrap_or(no_derived());
-        put_derived(inout tail, in a, d);
-        spans.push(d.start);
-        spans.push(d.end);
-    }
+    let mut tail = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
     if telemetry {
         tail.push_str(in telemetrable_prelude());
     }
-    let mut text = String::new();
-    text.push_str(in source);
-    text.push_str(in "\n");
-    let mut padded = String::new();
-    for _ in 0..text.len() {
-        padded.push_str(in " ");
-    }
-    text.push_str(in tail.as_str());
-    padded.push_str(in tail.as_str());
-    ModuleBuiltins::Injected(ModuleInjection { text, padded, spans, user_len: source.len() })
+    injected_module(in source, in tail.as_str(), sink spans)
 }
 
 // The items of `a` but for its requests for a builtin conformance: the
@@ -1248,21 +1322,7 @@ fn telemetrable_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     if !names_telemetrable(in a) || declares_telemetrable_trait(in a) {
         return ModuleBuiltins::NotInjected;
     }
-    let mut text = String::new();
-    text.push_str(in source);
-    text.push_str(in "\n");
-    let mut padded = String::new();
-    for _ in 0..text.len() {
-        padded.push_str(in " ");
-    }
-    text.push_str(in telemetrable_prelude());
-    padded.push_str(in telemetrable_prelude());
-    ModuleBuiltins::Injected(ModuleInjection {
-        text,
-        padded,
-        spans: ChunkSeq::new[u32](),
-        user_len: source.len(),
-    })
+    injected_module(in source, in telemetrable_prelude(), sink ChunkSeq::new[u32]())
 }
 
 // ---------------------------------------------------------------- lowering

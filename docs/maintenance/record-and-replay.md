@@ -1,8 +1,8 @@
 # Record and replay
 
-The Rust tests of ported crates and of the command-line tool are not kept as
-Rust. Their cases were recorded once, from the Rust tests at the
-`rust-compiler-final` tag, as golden files, and Vesper packages replay them.
+Vesper packages replay library and command-line tests from golden files.
+Most recordings use the Rust tests at the `rust-compiler-final` tag.
+The provenance header in a recording identifies its source.
 `aspect acceptance test-goldens` runs every replay and checks that each one
 can fail.
 
@@ -267,12 +267,50 @@ checks the RV64 ELF header on every host. On Linux it also runs the binary
 when `qemu-riscv64` or `qemu-riscv64-static` is available on `PATH`.
 On x86-64 Linux it builds and runs the multi-module token runner and the
 tagged-stream fixture with the default optimizations and with `--no-opt`.
+The token runner checks both boolean payloads after a lookahead call
+reuses the outgoing area and a second call consumes the next token.
 
 Some tests assert a property of the output directly through
 `@vesper-test/blackbox`. For example, `tests/cli/lean-borrows` emits Lean
 for `data/inc.golden` and checks that the receiver read precedes the
 update in the extracted definition. A Rust test file can be removed when
 the Vesper suite covers all of its invocations, outputs and assertions.
+
+`tests/cli/compiler-output` checks array diagnostics, formatting, a package
+whose array length names an enum member, and bounds checks in emitted CLIF.
+On POSIX systems it also replaces a lockfile and an interface with 255-byte
+names, parses both outputs as JSON and checks for leftover temporary files.
+
+`tests/cli/check-fixtures` reads the capability-effect and tensor fixtures
+from the repository. It checks the accepted filenames, diagnostic codes
+and spans, and the tensor messages and source fragments. The evaluator and
+JIT must both print each accepted capability program's recorded result.
+The replay checks the source of `lean/CapabilityEffects.lean` and runs Lean
+when `VESPER_LEAN` names the absolute path to the executable.
+
+`tests/cli/checker-language` checks the shipped compiler's full diagnostics
+and execution results for type aliases, index typestate, patterns, enums,
+loops and tuples. The 86 typestate calls check which control-flow joins
+preserve an index and which transitions the checker rejects or declines.
+The 42 alias calls and 53 language calls include multi-package fixtures.
+The value enum import uses a relative path to a sibling package so the
+replay can restore both packages in one scratch directory.
+
+`tests/cli/regions` checks allocation and rewind, region arguments,
+payload ownership and sequence growth. It also checks capability names
+in documentation and interfaces, lint spans and file contents after
+`--fix`, and the source locations of unsupported storage operations.
+Failed extraction and verified builds must leave no partial output.
+Set `VESPER_REPO` and either `VESPER` for the native compiler or both
+`WASMTIME_BIN` and `VESPER_REGIONS_CWASM` for a locally precompiled Wasm
+compiler. Use absolute paths for these variables.
+
+`tests/cli/region-backends` checks region escape and rewind diagnostics
+and runs two programs that exhaust their regions. On Unix, both native
+executables must exit with status 70 and report the region fault. The
+suite also compares displaced sequence growth with the evaluator, runs
+a package entry and checks that rejecting an entry with parameters
+leaves no executable.
 
 `tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
@@ -301,8 +339,11 @@ there with the same arguments and working directory, and requires the same
 status, stdout and stderr. A row that differs is named on standard error
 (`cli row 7 differs`). The replay sets `VESPER_NO_TEST_CACHE=1`, so a
 `vesper test` row neither reads nor writes the verdict cache under the home
-directory, which every replay shares. A Rust test that depends on the cache
-across runs stays Rust.
+directory, which every replay shares. The `tests/cli/anvil-cache` executable
+uses `@vesper-test/blackbox` directly. Each case gives the compiler a fresh
+home directory and shares it across that case's steps. The replay checks
+the reported engine and verdict after edits to selected models, reachable
+functions and type declarations.
 
 ### Programs and output files
 

@@ -31,7 +31,9 @@ use self::enc::{
     Code,
     OP_BLOCK,
     OP_DROP,
+    OP_ELSE,
     OP_END,
+    OP_I32_AND,
     OP_I32_EQ,
     OP_I32_EQZ,
     OP_I32_OR,
@@ -52,8 +54,10 @@ use self::enc::{
     OP_IF,
     OP_LOOP,
     OP_RETURN,
+    OP_SELECT,
     OP_UNREACHABLE,
     VT_I32,
+    VT_I64,
     ValTy,
     code_for,
     vt,
@@ -84,6 +88,18 @@ const CTL_JOB_DATA: i64 = 392;
 const CTL_POOL_STARTED: i64 = 400;
 // Set by the stop export: the workers return from `wasi_thread_start`.
 const CTL_STOP: i64 = 408;
+// Owned map results. Only the main thread publishes these words, before
+// the epoch change. Each drain uses its own caller-reserved arena.
+const CTL_MAP_SLOTS: i64 = 416;
+const CTL_MAP_BASE: i64 = 424;
+const CTL_MAP_BYTES: i64 = 432;
+const CTL_MAP_WIDTH: i64 = 440;
+// Zero for an index callback. Otherwise each claim transfers one Option
+// from this sequence to the callback. The caller consumes the sequence.
+const CTL_MAP_ITEMS: i64 = 448;
+const SEQUENCE_HEADER_BYTES: u64 = 8;
+const SEQUENCE_SLOT_SHIFT: i64 = 3;
+const DRAIN_LOCALS: u64 = 7;
 
 // The atomic instruction `0xFE sub` and the alignment its width needs.
 const AT_NOTIFY: u64 = 0;
@@ -119,6 +135,17 @@ const STOP_AFTER_ALLOC: u32 = 4;
 const HEAP_LIMIT_AFTER_HEAP: u32 = 3;
 const IN_JOB_AFTER_HEAP: u32 = 4;
 const SLAB_BASE_AFTER_HEAP: u32 = 5;
+const FAST_LIMIT_AFTER_HEAP: u32 = 6;
+const PARALLELISM_AFTER_HEAP: u32 = 7;
+const LANE_AFTER_HEAP: u32 = 8;
+
+pub fn lane_global(heap: u32) -> u32 {
+    heap +% LANE_AFTER_HEAP
+}
+
+pub fn fast_limit_global(heap: u32) -> u32 {
+    heap +% FAST_LIMIT_AFTER_HEAP
+}
 
 const WASI_MODULE: Str = "wasi";
 const THREAD_SPAWN: Str = "thread-spawn";
@@ -126,6 +153,14 @@ const THREAD_START: Str = "wasi_thread_start";
 // An export a host calls once the main thread is done: it ends the workers.
 const POOL_STOP: Str = "vesper_pool_stop";
 const PARALLEL_FOR: Str = "parallel_for";
+// These trusted operations are private to the compiler's heap protocol.
+const STAGE2_LANES: Str = "vesper__check_2data__util__stage2_1lanes";
+const STAGE2_LIMIT_LANES: Str = "vesper__check_2data__util__stage2_1limit_1lanes";
+const STAGE2_RUN_MAP: Str = "vesper__check_2data__util__stage2_1run_1map";
+const STAGE2_RUN_TAKE_MAP: Str = "vesper__check_2data__util__stage2_1run_1take_1map";
+const MAP_ITEMS_ARG: u64 = 5;
+const STAGE2_RUN_SCRATCH_MAP: Str = "vesper__check_2data__util__stage2_1run_1scratch_1map";
+const STAGE2_RELEASE_MAP: Str = "vesper__check_2data__util__stage2_1release_1map";
 
 // A threaded module imports `wasi.thread-spawn` after the host imports.
 pub fn threads_import(inout builder: Builder) eff [Fail[WErr]] {
@@ -143,9 +178,15 @@ pub fn threads_import(inout builder: Builder) eff [Fail[WErr]] {
 
 // The globals after the cell stack's: the heap's limit, whether this
 // instance runs a job (it must not publish another), and the first slab.
-pub fn threads_globals(inout builder.{globals}: Builder) {
+pub fn threads_globals(inout builder.{globals}: Builder, workers: u64) {
     let _ = builder.global(0);
     let _ = builder.global(0);
+    let _ = builder.global(0);
+    // Upper bound for an inlined allocation. Zero forces a first refill.
+    let _ = builder.global(0);
+    // Includes the main thread. Only the publishing instance reads it.
+    let _ = builder.global(wrapping_i64(workers +% 1));
+    // This instance's slot for match-only temporaries. Main uses zero.
     let _ = builder.global(0);
 }
 
@@ -191,6 +232,10 @@ impl L {
         self.heap +% IN_JOB_AFTER_HEAP
     }
 
+    fn parallelism_global(in self) -> u32 {
+        self.heap +% PARALLELISM_AFTER_HEAP
+    }
+
     fn slab_base_global(in self) -> u32 {
         self.heap +% SLAB_BASE_AFTER_HEAP
     }
@@ -206,9 +251,9 @@ impl L {
         let pool = self.pool_fn();
         let drain = self.drain_fn();
         let worker = self.worker_fn();
-        let alloc_body = body_n(2, in self.alloc_limited());
-        let pool_body = body_n(3, in self.pool_code(workers));
-        let drain_body = body_n(2, in self.drain_code());
+        let alloc_body = body_n(3, in self.alloc_limited());
+        let pool_body = body_n(3, in self.pool_code());
+        let drain_body = body_n(DRAIN_LOCALS, in self.drain_code());
         let worker_body = body_n(4, in self.worker_code());
         let stop = self.stop_fn();
         let stop_body = body_n(0, in stop_code(self.heap_wide()));
@@ -221,8 +266,8 @@ impl L {
         self.builder.export_func(in POOL_STOP.as_bytes(), stop);
     }
 
-    // `__alloc` of tables.ves with a check against the instance's heap
-    // limit: a worker's heap ends with its slab.
+    // Cache the lesser of committed memory and this instance's arena end.
+    // Memory can only grow. A change of arena invalidates the cache.
     fn alloc_limited(in self) -> Code {
         let mut code = code_for(self.heap_wide());
         code.global_get(self.heap);
@@ -234,12 +279,16 @@ impl L {
         code.op(OP_I64_AND);
         code.op(OP_I64_ADD);
         code.tee(2);
+        code.global_get(fast_limit_global(self.heap));
+        code.op(OP_I64_GT_U);
+        code.open(OP_IF);
         code.get(2);
         code.global_get(self.heap_limit_global());
         code.op(OP_I64_GT_U);
         code.open(OP_IF);
         code.op(OP_UNREACHABLE);
         code.op(OP_END);
+        code.get(2);
         code.memory_size();
         pages_i64(inout code);
         code.i64_const(PAGE_SHIFT);
@@ -263,6 +312,20 @@ impl L {
         code.op(OP_UNREACHABLE);
         code.op(OP_END);
         code.op(OP_END);
+        code.memory_size();
+        pages_i64(inout code);
+        code.i64_const(PAGE_SHIFT);
+        code.op(OP_I64_SHL);
+        code.tee(3);
+        code.global_get(self.heap_limit_global());
+        code.op(OP_I64_GT_U);
+        code.open(OP_IF);
+        code.global_get(self.heap_limit_global());
+        code.set(3);
+        code.op(OP_END);
+        code.get(3);
+        code.global_set(fast_limit_global(self.heap));
+        code.op(OP_END);
         code.get(2);
         code.global_set(self.heap);
         code.get(1);
@@ -270,12 +333,27 @@ impl L {
         code
     }
 
-    // The call of the body's callable block `c` with `(c, data, i)`.
+    // Pass (callable, shared data, index) or (callable, shared data,
+    // owned item). Both callback types take three machine words.
     fn call_body(in self, inout code: Code, callable: u32, data_at: i64, index: u32) {
         code.get(callable);
         code.addr_const(wrapping_u64(data_at));
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
+        code.addr_const(wrapping_u64(CTL_MAP_ITEMS));
+        code.load(0);
+        code.op(OP_I64_EQZ);
+        code.open_result(OP_IF, vt(VT_I64));
         code.get(index);
+        code.op(OP_ELSE);
+        code.addr_const(wrapping_u64(CTL_MAP_ITEMS));
+        code.load(0);
+        code.get(index);
+        code.i64_const(SEQUENCE_SLOT_SHIFT);
+        code.op(OP_I64_SHL);
+        code.op(OP_I64_ADD);
+        code.addr();
+        code.load(SEQUENCE_HEADER_BYTES);
+        code.op(OP_END);
         code.get(callable);
         code.addr();
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
@@ -283,10 +361,38 @@ impl L {
     }
 
     // `drain()`: claim iterations of the published job until none are left.
-    // Locals: 0 the iteration, 1 the callable block.
+    // Locals: 0 the iteration, 1 the callable block, 2 the optional output
+    // vector, 3 and 4 the old heap and limit, 5 the arena size, 6 the result.
     fn drain_code(inout self) -> Code {
         let ty = self.indirect_type(2);
         let mut code = code_for(self.heap_wide());
+        code.addr_const(wrapping_u64(CTL_MAP_SLOTS));
+        code.load(0);
+        code.tee(2);
+        code.i64_const(0);
+        code.op(OP_I64_NE);
+        code.open(OP_IF);
+        code.global_get(self.heap);
+        code.set(3);
+        code.global_get(self.heap_limit_global());
+        code.set(4);
+        code.addr_const(wrapping_u64(CTL_MAP_BASE));
+        code.load(0);
+        code.global_get(lane_global(self.heap));
+        code.addr_const(wrapping_u64(CTL_MAP_BYTES));
+        code.load(0);
+        code.tee(5);
+        code.op(OP_I64_MUL);
+        code.op(OP_I64_ADD);
+        code.global_set(self.heap);
+        code.global_get(self.heap);
+        code.get(5);
+        code.op(OP_I64_ADD);
+        code.global_set(self.heap_limit_global());
+        // map_call has already committed every lane.
+        code.global_get(self.heap_limit_global());
+        code.global_set(fast_limit_global(self.heap));
+        code.op(OP_END);
         code.open(OP_BLOCK);
         code.open(OP_LOOP);
         code.addr_const(wrapping_u64(CTL_NEXT_IDX));
@@ -302,9 +408,44 @@ impl L {
         code.set(1);
         self.call_body(inout code, 1, CTL_JOB_DATA, 0);
         code.call_indirect(ty);
-        code.op(OP_DROP);
+        code.set(6);
+        // Claiming an index also grants exclusive access to its slot.
+        // The caller reads the vector only after the pool barrier.
+        code.get(2);
+        code.i64_const(0);
+        code.op(OP_I64_NE);
+        code.open(OP_IF);
+        code.get(2);
+        code.get(0);
+        code.i64_const(SEQUENCE_SLOT_SHIFT);
+        code.op(OP_I64_SHL);
+        code.op(OP_I64_ADD);
+        code.addr();
+        code.get(6);
+        code.store(SEQUENCE_HEADER_BYTES);
+        // A whole-slice job is budgeted at one invocation per arena. Do
+        // not steal a second slice from a worker still waking up. Larger
+        // queues continue to share the atomic work cursor.
+        code.addr_const(wrapping_u64(CTL_MAP_WIDTH));
+        code.load(0);
+        code.addr_const(wrapping_u64(CTL_JOB_TOTAL_N));
+        code.load(0);
+        code.op(OP_I64_GE_U);
+        code.br_if(2);
+        code.op(OP_END);
         code.br(0);
         code.op(OP_END);
+        code.op(OP_END);
+        code.get(2);
+        code.i64_const(0);
+        code.op(OP_I64_NE);
+        code.open(OP_IF);
+        code.get(3);
+        code.global_set(self.heap);
+        code.get(4);
+        code.global_set(self.heap_limit_global());
+        code.i64_const(0);
+        code.global_set(fast_limit_global(self.heap));
         code.op(OP_END);
         code.op(OP_END);
         code
@@ -312,7 +453,7 @@ impl L {
 
     // `pool(callable, data, n)`. Locals: 3 the iteration, 4 the spawn
     // counter, 5 the active workers last seen.
-    fn pool_code(inout self, workers: u64) -> Code {
+    fn pool_code(inout self) -> Code {
         let ty = self.indirect_type(2);
         let mut code = code_for(self.heap_wide());
         // A job inside a job, or one iteration: run in place.
@@ -322,6 +463,10 @@ impl L {
         code.global_get(self.in_job_global());
         code.i64_const(0);
         code.op(OP_I64_NE);
+        code.op(OP_I32_OR);
+        code.global_get(self.parallelism_global());
+        code.i64_const(1);
+        code.op(OP_I64_EQ);
         code.op(OP_I32_OR);
         code.open(OP_IF);
         code.open(OP_BLOCK);
@@ -361,7 +506,7 @@ impl L {
         code.open(OP_BLOCK);
         code.open(OP_LOOP);
         code.get(4);
-        code.u64_const(workers +% 1);
+        code.global_get(self.parallelism_global());
         code.op(OP_I64_GE_U);
         code.br_if(1);
         code.get(4);
@@ -394,7 +539,10 @@ impl L {
         code.i64_const(0);
         code.atomic(AT_I64_STORE, ALIGN_64, 0);
         code.addr_const(wrapping_u64(CTL_ACTIVE_WORKERS));
-        code.i32_const(wrapping_i64(workers));
+        code.global_get(self.parallelism_global());
+        code.i64_const(1);
+        code.op(OP_I64_SUB);
+        code.op(OP_I32_WRAP_I64);
         code.atomic(AT_I32_STORE, ALIGN_32, 0);
         code.addr_const(wrapping_u64(CTL_EPOCH));
         code.i32_const(1);
@@ -462,6 +610,9 @@ impl L {
     // 3 the epoch it read, 4 its slab.
     fn worker_code(in self) -> Code {
         let mut code = code_for(self.heap_wide());
+        code.get(1);
+        code.op(OP_I64_EXTEND_I32_U);
+        code.global_set(lane_global(self.heap));
         code.get(1);
         code.op(OP_I64_EXTEND_I32_U);
         code.i64_const(1);
@@ -544,7 +695,7 @@ impl L {
     // the body's callable block `body` with `(body, data, i)` as the pool's
     // in-place loop makes it. The call's value is 0.
     fn sequential_for(
-        inout self.{builder, cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        inout self.{builder, emission, cur_fn.code, cur_fn.locals, cur_fn.param_count},
         body: u32,
         data: u32,
         count: u32,
@@ -585,6 +736,76 @@ impl L {
     // a loop over the iterations in this function. Another callee: false.
     pub fn parallel_for_call(inout self, dest_val: u64, callee: u32, operands: u64) -> bool
         eff [Fail[WErr]] {
+        if self.ctx.facts.threads != 0 {
+            if self.is_op(callee, in STAGE2_LANES) {
+                let dest = self.dest(dest_val);
+                self.cur_fn.code.global_get(self.parallelism_global());
+                self.cur_fn.code.i64_const(1);
+                self.cur_fn.code.global_get(self.in_job_global());
+                self.cur_fn.code.op(OP_I64_EQZ);
+                self.cur_fn.code.op(OP_SELECT);
+                self.cur_fn.code.set(dest);
+                return true;
+            }
+            if self.is_op(callee, in STAGE2_LIMIT_LANES) {
+                // Freeze the size before the first publish. The barrier
+                // must count every worker we actually started.
+                let count = self.seq_val(operands, 0);
+                let dest = self.dest(dest_val);
+                self.cur_fn.code.addr_const(wrapping_u64(CTL_POOL_STARTED));
+                self.cur_fn.code.atomic(AT_I32_LOAD, ALIGN_32, 0);
+                self.cur_fn.code.op(OP_I32_EQZ);
+                self.cur_fn.code.get(count);
+                self.cur_fn.code.i64_const(0);
+                self.cur_fn.code.op(OP_I64_GT_U);
+                self.cur_fn.code.op(OP_I32_AND);
+                self.cur_fn.code.get(count);
+                self.cur_fn.code.global_get(self.parallelism_global());
+                self.cur_fn.code.op(OP_I64_LT_U);
+                self.cur_fn.code.op(OP_I32_AND);
+                self.cur_fn.code.open(OP_IF);
+                self.cur_fn.code.get(count);
+                self.cur_fn.code.global_set(self.parallelism_global());
+                self.cur_fn.code.op(OP_END);
+                self.cur_fn.code.i64_const(0);
+                self.cur_fn.code.set(dest);
+                return true;
+            }
+            if self.is_op(callee, in STAGE2_RELEASE_MAP) {
+                // A worker must never raise its own limit. A sequential
+                // fallback has no reservation to return.
+                let ceiling = self.seq_val(operands, 0);
+                let dest = self.dest(dest_val);
+                self.cur_fn.code.global_get(self.in_job_global());
+                self.cur_fn.code.op(OP_I64_EQZ);
+                self.cur_fn.code.get(ceiling);
+                self.cur_fn.code.global_get(self.heap_limit_global());
+                self.cur_fn.code.op(OP_I64_GT_U);
+                self.cur_fn.code.op(OP_I32_AND);
+                self.cur_fn.code.memory_size();
+                pages_i64(inout self.cur_fn.code);
+                self.cur_fn.code.i64_const(PAGE_SHIFT);
+                self.cur_fn.code.op(OP_I64_SHL);
+                self.cur_fn.code.get(ceiling);
+                self.cur_fn.code.op(OP_I64_GE_U);
+                self.cur_fn.code.op(OP_I32_AND);
+                self.cur_fn.code.open(OP_IF);
+                self.cur_fn.code.get(ceiling);
+                self.cur_fn.code.global_set(self.heap_limit_global());
+                self.cur_fn.code.get(ceiling);
+                self.cur_fn.code.global_set(fast_limit_global(self.heap));
+                self.cur_fn.code.op(OP_END);
+                self.cur_fn.code.i64_const(0);
+                self.cur_fn.code.set(dest);
+                return true;
+            }
+            let scratch = self.is_op(callee, in STAGE2_RUN_SCRATCH_MAP);
+            let take = self.is_op(callee, in STAGE2_RUN_TAKE_MAP);
+            if scratch || take || self.is_op(callee, in STAGE2_RUN_MAP) {
+                self.map_call(dest_val, operands, scratch, take);
+                return true;
+            }
+        }
         if !self.is_op(callee, in PARALLEL_FOR) {
             return false;
         }
@@ -602,6 +823,70 @@ impl L {
         self.cur_fn.code.call(self.pool_fn());
         self.cur_fn.code.set(dest);
         true
+    }
+
+    // stage2_map has checked the total reservation, the outer schedule
+    // and the number of iterations. Allocate once, before waking workers.
+    fn map_call(inout self, dest_val: u64, operands: u64, scratch: bool, take: bool)
+        eff [Fail[WErr]] {
+        let data = self.seq_val(operands, 0);
+        let slots = self.seq_val(operands, 1);
+        let count = self.seq_val(operands, 2);
+        let bytes = self.seq_val(operands, 3);
+        let body = self.seq_val(operands, 4);
+        if take {
+            let items = self.seq_val(operands, MAP_ITEMS_ARG);
+            self.cur_fn.code.addr_const(wrapping_u64(CTL_MAP_ITEMS));
+            self.cur_fn.code.get(items);
+            self.cur_fn.code.store(0);
+        }
+        self.cur_fn.code.addr_const(wrapping_u64(CTL_MAP_WIDTH));
+        self.cur_fn.code.global_get(self.parallelism_global());
+        self.cur_fn.code.store(0);
+        self.cur_fn.code.addr_const(wrapping_u64(CTL_MAP_BASE));
+        if scratch {
+            // Commit the arena before publishing. Leave the bump pointer
+            // where it was and carve the workers' space out of the top.
+            self.cur_fn.code.global_get(self.heap_limit_global());
+            self.cur_fn.code.global_get(self.heap);
+            self.cur_fn.code.op(OP_I64_SUB);
+            self.cur_fn.code.call(self.alloc);
+            self.cur_fn.code.global_set(self.heap);
+            self.cur_fn.code.global_get(self.heap_limit_global());
+        }
+        self.cur_fn.code.get(bytes);
+        self.cur_fn.code.global_get(self.parallelism_global());
+        self.cur_fn.code.op(OP_I64_MUL);
+        if scratch {
+            self.cur_fn.code.op(OP_I64_SUB);
+            self.cur_fn.code.global_set(self.heap_limit_global());
+            self.cur_fn.code.global_get(self.heap_limit_global());
+            self.cur_fn.code.global_set(fast_limit_global(self.heap));
+            self.cur_fn.code.global_get(self.heap_limit_global());
+        } else {
+            self.cur_fn.code.call(self.alloc);
+        }
+        self.cur_fn.code.store(0);
+        self.cur_fn.code.addr_const(wrapping_u64(CTL_MAP_BYTES));
+        self.cur_fn.code.get(bytes);
+        self.cur_fn.code.store(0);
+        self.cur_fn.code.addr_const(wrapping_u64(CTL_MAP_SLOTS));
+        self.cur_fn.code.get(slots);
+        self.cur_fn.code.store(0);
+        self.cur_fn.code.get(body);
+        self.cur_fn.code.get(data);
+        self.cur_fn.code.get(count);
+        self.cur_fn.code.call(self.pool_fn());
+        self.cur_fn.code.op(OP_DROP);
+        self.cur_fn.code.addr_const(wrapping_u64(CTL_MAP_SLOTS));
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.store(0);
+        if take {
+            self.cur_fn.code.addr_const(wrapping_u64(CTL_MAP_ITEMS));
+            self.cur_fn.code.i64_const(0);
+            self.cur_fn.code.store(0);
+        }
+        self.set_value(dest_val, slots);
     }
 }
 

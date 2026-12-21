@@ -27,6 +27,7 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::names::{
     Names,
     REGION_DEFAULT_CAPACITY,
+    STREAM_STORAGE_PREFIX,
     function_region_name,
     region_identity,
 };
@@ -134,11 +135,23 @@ const INTERNAL_NAME_START: u8 = 36;
 // `machine::FIRST_FREE_LABEL`: labels below it are the shared abort exits.
 pub const FIRST_FREE_LABEL: u64 = 4;
 // The program heap's globals (heap word indices): words in use beyond the
-// globals, the innermost open region's header and the pin.
+// globals, the innermost open region's header, the pin and sequence lists.
 const G_TOP: u64 = 0;
 const G_INNER: u64 = 1;
 const G_PIN: u64 = 2;
-const GLOBALS: u64 = 3;
+const G_LIVE: u64 = 3;
+const G_FREE: u64 = 4;
+const G_ROOT_BITS: u64 = 5;
+// Only sequence storage survives closing the outermost region.
+const G_SEQ_TOP: u64 = 6;
+const GLOBALS: u64 = 7;
+// Both lists link blocks by header index. The payload starts after the
+// link, previous sequence frontier and capacity. Keep capacity immediately
+// before the payload so in-place growth can update it. A null link ends a list.
+const BLOCK_LINK: u64 = 0;
+const BLOCK_PREV_TOP: u64 = 1;
+const BLOCK_CAP: u64 = 2;
+const BLOCK_HEADER: u64 = 3;
 // Region header words: charged bytes, allocations, the previous innermost
 // header, the heap words in use when it opened, the capacity in bytes.
 const H_USED: u64 = 0;
@@ -804,9 +817,13 @@ fn raised_reads(inout lw: Lw, ty0: u32, func: u32) -> ChunkSeq[u8] eff [Fail[VEr
     for k in 1..whole.n {
         let _ = reads.try_set(k, READ_UNSET);
     }
+    let separate = starts_with(in lw.c.names, node.name, in STREAM_STORAGE_PREFIX);
+    let mut slot: u64 = 0;
     for vi in 0..w(adt.vn) {
         let v = lw.c.world.variant(add(w(adt.va), vi));
-        let mut slot: u64 = 0;
+        if !separate {
+            slot = 0;
+        }
         for fi in 0..w(v.fc) {
             let f = lw.c.world.field(add(w(v.fa), fi));
             let t = substitute(inout lw.c.types, f.ty, in vars);
@@ -954,11 +971,10 @@ fn flatten(
             let elem = lw.c.types.arg(ty, 0);
             let kind = scalar_kind(lw.sy, lw.c.types.node(elem).name);
             if kind == K_I64 || kind == K_U64 {
-                push_word(inout lw, in path, emit, K_U64);
-                for _ in 0..INLINE_SEQ_CAPACITY {
-                    push_word(inout lw, in path, emit, kind);
+                for _ in 0..SEQ_WORDS {
+                    push_word(inout lw, in path, emit, K_U64);
                 }
-                return INLINE_SEQ_WORDS;
+                return SEQ_WORDS;
             }
         }
         if n == lw.sy.region_box {
@@ -997,7 +1013,11 @@ fn flatten(
                 }
             }
             active.push(ty);
-            let mut widest: u64 = 0;
+            // Inout dispatch can place a signed frame state and an unsigned
+            // user field in the same word. Keep the synthetic variants in
+            // disjoint ranges so each word retains its kind across calls.
+            let separate = starts_with(in lw.c.names, n, in STREAM_STORAGE_PREFIX);
+            let mut payload_words: u64 = 0;
             for vi in 0..w(adt.vn) {
                 let v = lw.c.world.variant(add(w(adt.va), vi));
                 let mut words: u64 = 0;
@@ -1007,15 +1027,17 @@ fn flatten(
                     let m = flatten(inout lw, t, inout path, false, func, inc(depth), inout active);
                     words = add(words, m);
                 }
-                if words > widest {
-                    widest = words;
+                if separate {
+                    payload_words = add(payload_words, words);
+                } else if words > payload_words {
+                    payload_words = words;
                 }
             }
             let _ = active.pop();
             path.push(lw.sy.tag);
             push_word(inout lw, in path, emit, K_U64);
             let _ = path.pop();
-            for i in 0..widest {
+            for i in 0..payload_words {
                 path.push(lw.sy.payload);
                 let s = lw.digit(i);
                 path.push(s);
@@ -1023,7 +1045,7 @@ fn flatten(
                 let _ = path.pop();
                 let _ = path.pop();
             }
-            return inc(widest);
+            return inc(payload_words);
         }
         let mut total: u64 = 0;
         let v = lw.c.world.variant(w(adt.va));
@@ -1130,6 +1152,16 @@ fn variant_layout(
     let vars = adt_vars(in lw, adt, ty);
     let v = lw.c.world.variant(add(w(adt.va), found));
     let mut offset: u64 = 1;
+    if starts_with(in lw.c.names, node.name, in STREAM_STORAGE_PREFIX) {
+        for vi in 0..found {
+            let previous = lw.c.world.variant(add(w(adt.va), vi));
+            for fi in 0..w(previous.fc) {
+                let field = lw.c.world.field(add(w(previous.fa), fi));
+                let ty = substitute(inout lw.c.types, field.ty, in vars);
+                offset = add(offset, words_of(inout lw, ty, func));
+            }
+        }
+    }
     for fi in 0..w(v.fc) {
         let f = lw.c.world.field(add(w(v.fa), fi));
         let t = substitute(inout lw.c.types, f.ty, in vars);
@@ -1769,6 +1801,7 @@ pub copy struct PP {
 }
 
 pub copy struct Planned {
+    allocates_sequences: bool,
     name: u32,
     // the program function
     fi: u64,
@@ -1805,6 +1838,7 @@ pub fn planned(in plan: Plan, i: u64) -> Planned {
     match plan.fs.try_get(i) {
         Option::Some(x) => x,
         Option::None => Planned {
+            allocates_sequences: false,
             name: 0,
             fi: 0,
             label: 0,
@@ -1959,6 +1993,7 @@ fn starts_with(in names: Names, s: u32, in p: Str) -> bool {
 
 // One function the plan found (`Found` of `plan_with`).
 pub copy struct Found {
+    allocates_sequences: bool,
     name: u32,
     fi: u64,
     pa: u64,
@@ -2134,6 +2169,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
             }
             let result = shape(inout lw, f.result, name);
             let ca = calls.len();
+            let mut allocates_sequences = false;
             let ha = hds.len();
             let sy = lw.sy;
             let aliases = row_cap_aliases(inout lw, f);
@@ -2141,6 +2177,14 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                 let blk = lw.p.block(add(f.b0, bi));
                 for k in 0..blk.ic {
                     let ins = lw.p.inst(add(blk.i0, k));
+                    if ins.op == Op::Seq {
+                        let row = lw.p.pool_row(lw.op(ins.a));
+                        if row.kind == PoolKind::MakeSeq
+                            && lw.c.names.spells(row.label, in SEQ_PUSH_LABEL.as_bytes())
+                        {
+                            allocates_sequences = true;
+                        }
+                    }
                     if lw.regions_active && lw.c.types.name(ins.ty) == lw.c.world.k.region_seq {
                         let mut detail = tx(REGION_SEQUENCE_REFUSAL);
                         ap(inout detail, " at bytes ");
@@ -2225,6 +2269,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
             }
             let local = local_of(inout lw, f, inout lpool);
             found.push(Found {
+                allocates_sequences,
                 name,
                 fi,
                 pa,
@@ -2389,7 +2434,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
     for i in 0..found.len() {
         set_table32(inout index, w(found_at(in found.as_slice(), i).name), n32(inc(i)));
     }
-    // Raise sets: a least fixpoint over the call graph.
+    // Propagate raise sets and sequence allocation through the call graph.
     let mut raises = ChunkSeq::new[u64]();
     for i in 0..found.len() {
         raises.push(local_codes(in lw, in fails, found_at(in found.as_slice(), i).local, in lpool));
@@ -2399,11 +2444,14 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
         for n in 0..found.len() {
             let fd = found_at(in found.as_slice(), n);
             let mut next = u64_at(in raises, n);
+            let mut allocates = fd.allocates_sequences;
             for j in 0..fd.cn {
                 let c = u32_at(in calls, add(fd.ca, j));
                 let k = w(u32_at(in index, w(c)));
                 if k != 0 {
                     next = next | recode_mask(in site, nbase, c, u64_at(in raises, k -% 1));
+                    allocates = allocates
+                        || found_at(in found.as_slice(), k -% 1).allocates_sequences;
                 }
             }
             for j in 0..fd.hn {
@@ -2412,6 +2460,8 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                 let kb = w(u32_at(in index, w(h.body)));
                 if kb != 0 {
                     let mut m = u64_at(in raises, kb -% 1);
+                    allocates = allocates
+                        || found_at(in found.as_slice(), kb -% 1).allocates_sequences;
                     if caught != 0 {
                         m = m & (bit(caught) ^ NONE);
                     }
@@ -2421,8 +2471,16 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                     let kg = w(u32_at(in index, w(g)));
                     if kg != 0 {
                         next = next | u64_at(in raises, kg -% 1);
+                        allocates = allocates
+                            || found_at(in found.as_slice(), kg -% 1).allocates_sequences;
                     }
                 }
+            }
+            if allocates && !fd.allocates_sequences {
+                let mut updated = fd;
+                updated.allocates_sequences = true;
+                let _ = found.try_set(n, updated);
+                changed = true;
             }
             if next != u64_at(in raises, n) {
                 let ok = raises.try_set(n, next);
@@ -2477,6 +2535,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
             fd.result.n
         };
         fs.push(Planned {
+            allocates_sequences: fd.allocates_sequences,
             name: fd.name,
             fi: fd.fi,
             label,
@@ -2502,6 +2561,7 @@ fn found_at(in found: Slice[Found], i: u64) -> Found {
     match found.try_get(i) {
         Option::Some(x) => x,
         Option::None => Found {
+            allocates_sequences: false,
             name: 0,
             fi: 0,
             pa: 0,
@@ -3793,12 +3853,23 @@ fn region_close(
     let globals = word(in lw, inout fl, 0);
     let prev = load_heap_word(in lw, inout fl, header, H_PREV);
     store_ptr(inout fl, globals, G_INNER, prev);
+    // An outer allocation can pin storage across an inner close, but
+    // only sequence buffers can still be live after the last close.
+    let nested = fresh(inout fl);
+    let done = fresh(inout fl);
+    let last = alloc(in lw, inout fl, 1);
+    push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, last, prev, globals));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, last, nested, 0));
+    let frontier = load_heap_word(in lw, inout fl, globals, G_SEQ_TOP);
+    store_ptr(inout fl, globals, G_TOP, frontier);
+    store_ptr(inout fl, globals, G_PIN, frontier);
+    push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, nested, 0, 0));
     let start = load_heap_word(in lw, inout fl, header, H_START);
     let pin = load_heap_word(in lw, inout fl, globals, G_PIN);
     let keep = alloc(in lw, inout fl, 1);
     push(inout fl, lir(LIR_COMPARE, C_GT, K_U64, keep, pin, start));
     let use_start = fresh(inout fl);
-    let done = fresh(inout fl);
     push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, keep, use_start, 0));
     store_ptr(inout fl, globals, G_TOP, pin);
     push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
@@ -3903,6 +3974,16 @@ fn region_operation(
         let (ptr, ps) = value(in lw, in fl, region_arg(in lw, callee, a, n, 0));
         let (dst, sh) = value_of(inout lw, inout fl, dest, ins.ty);
         for k in 0..sh.n {
+            // Heap loads carry no boolean range proof. Normalize the loaded
+            // word before a branch or a caller consumes it as a bool.
+            if sh_kind(in lw, sh, k) == K_BOOL {
+                let raw = alloc(in lw, inout fl, 1);
+                let zero = alloc(in lw, inout fl, 1);
+                push(inout fl, lir(LIR_LOAD_PTR, WORD_UNSIGNED, 0, raw, ptr, k));
+                push(inout fl, lir(LIR_CONST, 0, 0, zero, 0, 0));
+                push(inout fl, lir(LIR_COMPARE, C_NE, K_U64, add(dst, k), raw, zero));
+                continue;
+            }
             let mode = word_read(in lw, sh, k);
             push(inout fl, lir(LIR_LOAD_PTR, mode, 0, add(dst, k), ptr, k));
         }
@@ -4034,19 +4115,18 @@ const WIDEN_U64: Str = "widen_u64";
 const WRAP_I64: Str = "wrapping_i64";
 const WRAP_U64: Str = "wrapping_u64";
 
-// A move preserves the source range fact. Only reinterpret signedness
-// at a direct return, where the caller uses the declared result kind.
-// Unsigned widening preserves the range even for later local uses.
-fn word_conversion(in lw: Lw, op: u32, src: Sh, dst: Sh, returned: bool) -> bool {
+// Only scalar, full-width wrapping conversions preserve all bits across
+// a signedness change. Unsigned widening preserves the source range.
+fn word_conversion(in lw: Lw, op: u32, src: Sh, dst: Sh) -> bool {
     if src.n != 1 || dst.n != 1 || lw.sword(src.a).pn != 0 || lw.sword(dst.a).pn != 0 {
         return false;
     }
     let from_kind = sh_kind(in lw, src, 0);
     let to_kind = sh_kind(in lw, dst, 0);
-    if returned && from_kind == K_I64 && to_kind == K_U64 {
+    if from_kind == K_I64 && to_kind == K_U64 {
         return lw.c.names.spells(op, in WRAP_U64.as_bytes());
     }
-    if returned && from_kind == K_U64 && to_kind == K_I64 {
+    if from_kind == K_U64 && to_kind == K_I64 {
         return lw.c.names.spells(op, in WRAP_I64.as_bytes());
     }
     if to_kind == K_U8 {
@@ -4064,8 +4144,10 @@ fn word_conversion(in lw: Lw, op: u32, src: Sh, dst: Sh, returned: bool) -> bool
 // The Seq pool also encodes replace on ordinary value slots. Its first
 // evaluated argument holds the old value and its place is the destination.
 const REPLACE_LABEL: Str = "Replace";
-const INLINE_SEQ_CAPACITY: u64 = 8;
-const INLINE_SEQ_WORDS: u64 = INLINE_SEQ_CAPACITY +% 1;
+// A sequence value carries its length, heap word index and capacity.
+const SEQ_BASE: u64 = 1;
+const SEQ_CAPACITY: u64 = 2;
+const SEQ_WORDS: u64 = 3;
 const SEQ_NEW_LABEL: Str = "New";
 const SEQ_PUSH_LABEL: Str = "Push";
 const SEQ_GET_LABEL: Str = "TryGet";
@@ -4296,9 +4378,116 @@ fn replace_slot(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
     copy_words(inout fl, slot, new_value, shape.n);
 }
 
-// Inline integer sequences occupy a length word followed by initialized slots.
-// Select a slot using checked branches so no dynamic frame address escapes.
-fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff [Fail[VErr]] {
+// Grow the last heap allocation in place. If another buffer intervenes,
+// reserve geometric space and copy the initialized prefix. The heap pin
+// keeps escaping batches live when an enclosing region closes.
+fn sequence_push(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_label, next_slot, rows}: Fl,
+    len: u64,
+    item: u64,
+) eff [Fail[VErr]] {
+    let base = add(len, SEQ_BASE);
+    let cap = add(len, SEQ_CAPACITY);
+    let one_word = word(in lw, inout fl, 1);
+    let next_len = add_u64(in lw, inout fl, len, one_word);
+    let test = alloc(in lw, inout fl, 1);
+    let write = fresh(inout fl);
+    push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, test, len, cap));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, write, 0));
+    let globals = word(in lw, inout fl, 0);
+    let top = load_heap_word(in lw, inout fl, globals, G_TOP);
+    let header = word(in lw, inout fl, GLOBALS);
+    let first = add_u64(in lw, inout fl, top, header);
+    let end = add_u64(in lw, inout fl, base, len);
+    let limit = word(in lw, inout fl, HEAP_WORDS -% GLOBALS);
+    let after = add_u64(in lw, inout fl, top, one_word);
+    let extend = fresh(inout fl);
+    let commit = fresh(inout fl);
+    let reserved = fresh(inout fl);
+    let prefix = word(in lw, inout fl, BLOCK_HEADER);
+    push(inout fl, lir(LIR_MOVE, 0, 0, cap, next_len, 0));
+    push(inout fl, lir(LIR_COMPARE, C_NE, K_U64, test, end, first));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, extend, 0));
+    // First fit. Keep the full capacity of a reused block so it can grow
+    // in place and its physical end stays known.
+    let link = word(in lw, inout fl, G_FREE);
+    let search = fresh(inout fl);
+    let take = fresh(inout fl);
+    let bump = fresh(inout fl);
+    let attach = fresh(inout fl);
+    push(inout fl, lir(LIR_LABEL, 0, 0, search, 0, 0));
+    let block = load_heap_word(in lw, inout fl, link, BLOCK_LINK);
+    push(inout fl, lir(LIR_COMPARE, C_NE, K_U64, test, block, globals));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, bump, 0));
+    let size = load_heap_word(in lw, inout fl, block, BLOCK_CAP);
+    push(inout fl, lir(LIR_COMPARE, C_LT, K_U64, test, size, next_len));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, take, 0));
+    push(inout fl, lir(LIR_MOVE, 0, 0, link, block, 0));
+    push(inout fl, lir(LIR_JUMP, 0, 0, search, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, take, 0, 0));
+    let following = load_heap_word(in lw, inout fl, block, BLOCK_LINK);
+    store_ptr(inout fl, link, BLOCK_LINK, following);
+    push(inout fl, lir(LIR_MOVE, 0, 0, cap, size, 0));
+    push(inout fl, lir(LIR_MOVE, 0, 0, after, top, 0));
+    push(inout fl, lir(LIR_JUMP, 0, 0, attach, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, bump, 0, 0));
+    push(inout fl, lir(LIR_MOVE, 0, 0, block, first, 0));
+    let payload = add_u64(in lw, inout fl, top, prefix);
+    let grown = add_u64(in lw, inout fl, len, next_len);
+    let proposed = add_u64(in lw, inout fl, payload, grown);
+    let exact = fresh(inout fl);
+    push(inout fl, lir(LIR_COMPARE, C_LE, K_U64, test, proposed, limit));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, exact, 0));
+    push(inout fl, lir(LIR_MOVE, 0, 0, cap, grown, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, exact, 0, 0));
+    push(inout fl, lir(LIR_ARITH, OP_ADD, K_U64, after, payload, cap));
+    region_bound(in lw, inout fl, after, limit);
+    // Save the physical predecessor only on a fresh bump. Reusing an
+    // interior block or extending the suffix preserves that predecessor.
+    let prior = load_heap_word(in lw, inout fl, globals, G_SEQ_TOP);
+    store_ptr(inout fl, block, BLOCK_PREV_TOP, prior);
+    push(inout fl, lir(LIR_LABEL, 0, 0, attach, 0, 0));
+    let live = load_heap_word(in lw, inout fl, globals, G_LIVE);
+    store_ptr(inout fl, block, BLOCK_LINK, live);
+    store_ptr(inout fl, globals, G_LIVE, block);
+    store_ptr(inout fl, block, BLOCK_CAP, cap);
+    push(inout fl, lir(LIR_ARITH, OP_ADD, K_U64, first, block, prefix));
+    let index = word(in lw, inout fl, 0);
+    let repeat = fresh(inout fl);
+    let copied = fresh(inout fl);
+    push(inout fl, lir(LIR_LABEL, 0, 0, repeat, 0, 0));
+    push(inout fl, lir(LIR_COMPARE, C_LT, K_U64, test, index, len));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, copied, 0));
+    let from_ptr = add_u64(in lw, inout fl, base, index);
+    let to_ptr = add_u64(in lw, inout fl, first, index);
+    let element = load_heap_word(in lw, inout fl, from_ptr, 0);
+    store_ptr(inout fl, to_ptr, 0, element);
+    push(inout fl, lir(LIR_ARITH, OP_ADD, K_U64, index, index, one_word));
+    push(inout fl, lir(LIR_JUMP, 0, 0, repeat, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, copied, 0, 0));
+    push(inout fl, lir(LIR_MOVE, 0, 0, base, first, 0));
+    push(inout fl, lir(LIR_JUMP, 0, 0, commit, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, extend, 0, 0));
+    let capacity_ptr = alloc(in lw, inout fl, 1);
+    push(inout fl, lir(LIR_ARITH, OP_SUB, K_U64, capacity_ptr, base, one_word));
+    store_ptr(inout fl, capacity_ptr, 0, cap);
+    push(inout fl, lir(LIR_LABEL, 0, 0, commit, 0, 0));
+    push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, test, after, top));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, reserved, 0));
+    push(inout fl, lir(LIR_JUMP, 0, 0, write, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, reserved, 0, 0));
+    region_bound(in lw, inout fl, after, limit);
+    store_ptr(inout fl, globals, G_TOP, after);
+    store_ptr(inout fl, globals, G_SEQ_TOP, after);
+    store_ptr(inout fl, globals, G_PIN, after);
+    push(inout fl, lir(LIR_LABEL, 0, 0, write, 0, 0));
+    let tail = add_u64(in lw, inout fl, base, len);
+    store_ptr(inout fl, tail, 0, item);
+    push(inout fl, lir(LIR_MOVE, 0, 0, len, next_len, 0));
+}
+
+fn heap_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff [Fail[VErr]] {
     let count = lw.op(inc(ins.a));
     if ins.n != add(POOL_HEADER_WORDS, count *% ARGUMENT_WORDS) {
         return false;
@@ -4329,7 +4518,7 @@ fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff 
     }
     let (src, shape) = value(in lw, in fl, v);
     let (dst, result) = value_of(inout lw, inout fl, w(ins.dest), ins.ty);
-    if shape.n != INLINE_SEQ_WORDS {
+    if shape.n != SEQ_WORDS {
         Fail::raise(err(E_INVALID, tx("invalid sequence shape")));
     }
     if length {
@@ -4353,15 +4542,7 @@ fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff 
         if target.n != shape.n {
             Fail::raise(err(E_INVALID, tx("invalid push destination")));
         }
-        for i in 0..INLINE_SEQ_CAPACITY {
-            let next = fresh(inout fl);
-            status_is(inout fl, slot, i, tmp, next);
-            copy_words(inout fl, add(inc(slot), i), arg, 1);
-            push(inout fl, lir(LIR_CONST, 0, 0, slot, inc(i), 0));
-            push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
-            push(inout fl, lir(LIR_LABEL, 0, 0, next, 0, 0));
-        }
-        push(inout fl, lir(LIR_TRAP, T_OVERFLOW, 0, 0, 0, 0));
+        sequence_push(in lw, inout fl, slot, arg);
     } else {
         let mut some = NONE;
         let mut none = NONE;
@@ -4378,14 +4559,17 @@ fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff 
         push(inout fl, lir(LIR_CONST, 0, 0, inc(dst), 0, 0));
         push(inout fl, lir(LIR_COMPARE, C_LT, K_U64, tmp, arg, src));
         push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, tmp, done, 0));
-        for i in 0..INLINE_SEQ_CAPACITY {
-            let next = fresh(inout fl);
-            status_is(inout fl, arg, i, tmp, next);
-            push(inout fl, lir(LIR_CONST, 0, 0, dst, some, 0));
-            copy_words(inout fl, inc(dst), add(inc(src), i), 1);
-            push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
-            push(inout fl, lir(LIR_LABEL, 0, 0, next, 0, 0));
-        }
+        let ptr = add_u64(in lw, inout fl, add(src, SEQ_BASE), arg);
+        push(inout fl, lir(LIR_CONST, 0, 0, dst, some, 0));
+        // The sequence header is unsigned. The payload has the element's
+        // signedness, which the range validator needs at pattern bindings.
+        let elem = lw.c.types.arg(ty, 0);
+        let mode = if scalar_kind(lw.sy, lw.c.types.node(elem).name) == K_I64 {
+            WORD_SIGNED
+        } else {
+            WORD_UNSIGNED
+        };
+        push(inout fl, lir(LIR_LOAD_PTR, mode, 0, inc(dst), ptr, 0));
     }
     push(inout fl, lir(LIR_LABEL, 0, 0, done, 0, 0));
     true
@@ -4405,7 +4589,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, returned
             replace_slot(inout lw, inout fl, ins);
             return;
         }
-        if row.kind == PoolKind::MakeSeq && inline_seq(inout lw, inout fl, ins, row.label) {
+        if row.kind == PoolKind::MakeSeq && heap_seq(inout lw, inout fl, ins, row.label) {
             return;
         }
     }
@@ -4556,8 +4740,20 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, returned
         let (dst, ds) = value_of(inout lw, inout fl, dest, ins.ty);
         if o == sy.bang && k == K_BOOL {
             push(inout fl, lir(LIR_NOT, 0, 0, dst, x, 0));
-        } else if word_conversion(in lw, o, s, ds, returned) {
-            push(inout fl, lir(LIR_MOVE, 0, 0, dst, x, 0));
+        } else if word_conversion(in lw, o, s, ds) {
+            let target = sh_kind(in lw, ds, 0);
+            if !returned && (k == K_I64 || target == K_I64) {
+                // A move would retain the source range. Round-trip one word
+                // through the outgoing area to read it with the new kind.
+                // No call or argument setup intervenes between the two rows.
+                if fl.out_words == 0 {
+                    fl.out_words = 1;
+                }
+                push(inout fl, lir(LIR_STORE_OUT, 0, 0, 0, x, 0));
+                push(inout fl, lir(LIR_READ_OUT, word_read(in lw, ds, 0), 0, dst, 0, 0));
+            } else {
+                push(inout fl, lir(LIR_MOVE, 0, 0, dst, x, 0));
+            }
         } else if o == sy.minus && k == K_F64 {
             push(inout fl, lir(LIR_FNEG, 0, 0, dst, x, 0));
         } else if o == sy.minus && k != K_BOOL {
@@ -4808,6 +5004,11 @@ fn data(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
                 Fail::raise(err(E_INVALID, sink d));
             }
             let (src, vs) = value(in lw, in fl, v);
+            // Zero inactive variants before the selected payload as well
+            // as the trailing words below.
+            for k in written..lf.offset {
+                push(inout fl, lir(LIR_CONST, 0, 0, add(dst, k), 0, 0));
+            }
             copy_words(inout fl, add(dst, lf.offset), src, vs.n);
             if add(lf.offset, vs.n) > written {
                 written = add(lf.offset, vs.n);
@@ -5293,6 +5494,9 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         };
     }
     fl.rows = retained;
+    if me.allocates_sequences {
+        sequence_lifetimes(inout lw, inout fl);
+    }
     let slots = compact_frame(inout fl.rows, fl.next_slot, inout lw.c.types.work.words);
     let words = add(slots, fl.out_words);
     if words > MAX_FRAME_WORDS {
@@ -5312,6 +5516,186 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
             Option::None => {},
         }
     }
+}
+
+// A frame owns the prefix of the live list created since entry. Children
+// leave returned buffers in this prefix. Never walk into the caller's list.
+// An open region can hold a descriptor outside the frame, so defer the
+// sweep until its region closes.
+fn sweep_sequences(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_label, next_slot, rows}: Fl,
+    boundary: u64,
+    in roots: ChunkSeq[u64],
+) eff [Fail[VErr]] {
+    let done = fresh(inout fl);
+    let scan = fresh(inout fl);
+    let keep = fresh(inout fl);
+    let globals = word(in lw, inout fl, 0);
+    let test = alloc(in lw, inout fl, 1);
+    let inner = load_heap_word(in lw, inout fl, globals, G_INNER);
+    push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, test, inner, globals));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, done, 0));
+    let link = word(in lw, inout fl, G_LIVE);
+    let prefix = word(in lw, inout fl, BLOCK_HEADER);
+    push(inout fl, lir(LIR_LABEL, 0, 0, scan, 0, 0));
+    let block = load_heap_word(in lw, inout fl, link, BLOCK_LINK);
+    store_ptr(inout fl, globals, G_ROOT_BITS, boundary);
+    let stop = load_heap_word(in lw, inout fl, globals, G_ROOT_BITS);
+    push(inout fl, lir(LIR_COMPARE, C_NE, K_U64, test, block, stop));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, done, 0));
+    let data_ptr = add_u64(in lw, inout fl, block, prefix);
+    // A candidate can also hold a signed value or an enum payload with no
+    // scalar range at a control-flow join. Compare its unsigned word image
+    // without using the candidate as an address.
+    let bits = alloc(in lw, inout fl, 1);
+    for i in 0..roots.len() {
+        let root = u64_at(in roots, i);
+        store_ptr(inout fl, globals, G_ROOT_BITS, root);
+        push(inout fl, lir(LIR_LOAD_PTR, WORD_UNSIGNED, 0, bits, globals, G_ROOT_BITS));
+        push(inout fl, lir(LIR_COMPARE, C_NE, K_U64, test, data_ptr, bits));
+        push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, keep, 0));
+    }
+    let next = load_heap_word(in lw, inout fl, block, BLOCK_LINK);
+    store_ptr(inout fl, link, BLOCK_LINK, next);
+    // Return a suffix to the shared allocator. An interior hole stays
+    // available for sequence growth without moving any surviving payload.
+    let interior = fresh(inout fl);
+    let top = load_heap_word(in lw, inout fl, globals, G_TOP);
+    let header = word(in lw, inout fl, GLOBALS);
+    let frontier = add_u64(in lw, inout fl, header, top);
+    let size = load_heap_word(in lw, inout fl, block, BLOCK_CAP);
+    let end = add_u64(in lw, inout fl, data_ptr, size);
+    push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, test, end, frontier));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, interior, 0));
+    let prior = load_heap_word(in lw, inout fl, block, BLOCK_PREV_TOP);
+    store_ptr(inout fl, globals, G_TOP, prior);
+    store_ptr(inout fl, globals, G_SEQ_TOP, prior);
+    store_ptr(inout fl, globals, G_PIN, prior);
+    push(inout fl, lir(LIR_JUMP, 0, 0, scan, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, interior, 0, 0));
+    let free = load_heap_word(in lw, inout fl, globals, G_FREE);
+    store_ptr(inout fl, block, BLOCK_LINK, free);
+    store_ptr(inout fl, globals, G_FREE, block);
+    push(inout fl, lir(LIR_JUMP, 0, 0, scan, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, keep, 0, 0));
+    push(inout fl, lir(LIR_MOVE, 0, 0, link, block, 0));
+    push(inout fl, lir(LIR_JUMP, 0, 0, scan, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, done, 0, 0));
+}
+
+// Every descriptor is three consecutive words, including inside tuples
+// and enum payloads. Only interior words can be a sequence base. Comparing
+// their values is conservative: an integer collision only delays reuse.
+fn sequence_roots(in slots: ChunkSeq[u64], in widths: ChunkSeq[u64], inout roots: ChunkSeq[u64]) {
+    for i in 0..slots.len() {
+        let width = u64_at(in widths, i);
+        let slot = u64_at(in slots, i);
+        if slot != NONE && width >= SEQ_WORDS {
+            for offset in SEQ_BASE..(width -% 1) {
+                roots.push(add(slot, offset));
+            }
+        }
+    }
+}
+
+fn includes_label(in labels: ChunkSeq[u64], label: u64) -> bool {
+    for i in 0..labels.len() {
+        if u64_at(in labels, i) == label {
+            return true;
+        }
+    }
+    false
+}
+
+fn sequence_lifetimes(
+    inout lw: Lw,
+    inout fl.{
+        block_labels,
+        f.name,
+        lslot,
+        lsn,
+        max_rows,
+        me.label,
+        next_label,
+        next_slot,
+        rows,
+        vslot,
+        vsn
+    }: Fl,
+) eff [Fail[VErr]] {
+    let mut allocates = false;
+    let mut loops = take_vector[u64](inout lw.c.types.work.words);
+    let mut seen = take_vector[u64](inout lw.c.types.work.words);
+    for i in 0..fl.rows.len() {
+        let r = match fl.rows.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if r.tag == LIR_CALL || r.tag == LIR_STORE_PTR {
+            allocates = true;
+        }
+        if r.tag == LIR_LABEL && includes_label(in fl.block_labels, r.f1) {
+            seen.push(r.f1);
+        }
+        if r.tag == LIR_JUMP || r.tag == LIR_BRANCH_ZERO {
+            let target = if r.tag == LIR_JUMP { r.f1 } else { r.f2 };
+            if includes_label(in seen, target) {
+                loops.push(target);
+            }
+        }
+    }
+    return_vector(inout lw.c.types.work.words, sink seen);
+    if !allocates {
+        return_vector(inout lw.c.types.work.words, sink loops);
+        return;
+    }
+    let mut roots = take_vector[u64](inout lw.c.types.work.words);
+    if !loops.is_empty() {
+        sequence_roots(in fl.vslot, in fl.vsn, inout roots);
+        sequence_roots(in fl.lslot, in fl.lsn, inout roots);
+    }
+    let original = replace(inout fl.rows, ChunkSeq::new[Lir]());
+    let mut boundary = NONE;
+    let mut returned = take_vector[u64](inout lw.c.types.work.words);
+    for i in 0..original.len() {
+        let r = match original.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if r.tag == LIR_LABEL {
+            returned.clear();
+        }
+        if r.tag == LIR_STORE_IN {
+            returned.push(r.f1);
+        }
+        if r.tag == LIR_RETURN || (r.tag == LIR_JUMP && r.f1 == inc(fl.me.label)) {
+            // Return, failure and tail-call payloads, including inout writes,
+            // have already been staged in the incoming argument area.
+            for j in 0..returned.len() {
+                let slot = alloc(in lw, inout fl, 1);
+                push(inout fl, lir(LIR_LOAD_IN, 0, 0, slot, u64_at(in returned, j), 0));
+                let _ = returned.try_set(j, slot);
+            }
+            sweep_sequences(in lw, inout fl, boundary, in returned);
+        }
+        push(inout fl, r);
+        if r.tag == LIR_ENTER {
+            // Only physical calls enter the frame. A tail self-call jumps
+            // directly to the restart label and keeps this sweep boundary.
+            let globals = word(in lw, inout fl, 0);
+            boundary = load_heap_word(in lw, inout fl, globals, G_LIVE);
+            for j in 0..roots.len() {
+                push(inout fl, lir(LIR_CONST, 0, 0, u64_at(in roots, j), 0, 0));
+            }
+        }
+        if r.tag == LIR_LABEL && includes_label(in loops, r.f1) {
+            sweep_sequences(in lw, inout fl, boundary, in roots);
+        }
+    }
+    return_vector(inout lw.c.types.work.words, sink returned);
+    return_vector(inout lw.c.types.work.words, sink roots);
+    return_vector(inout lw.c.types.work.words, sink loops);
 }
 
 // `return_value`: stores `v` as the function's result (after a zero status

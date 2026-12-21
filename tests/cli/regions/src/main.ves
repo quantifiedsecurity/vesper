@@ -1,0 +1,169 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, write, write_stderr};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    STRING,
+    failed,
+    field,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    root,
+    str_is,
+};
+use self::commands::{Command, Driver, driver, invoke};
+use self::tooling::{advisories, capability, storage, verification};
+
+const WINDOWS_TEMP: Str = "TEMP";
+const UNIX_TEMP: Str = "TMPDIR";
+const SCRATCH_PARENT: Str = "/tmp";
+const FAILED: u64 = 1;
+const CODE: Str = "code";
+const MESSAGE: Str = "message";
+const RESULTS: Str = "results";
+const FAULTS: Str = "faults";
+const REJECT: Str = "reject";
+const ARGUMENTS: Str = "arguments";
+const RESULT_CASES: u64 = 7;
+const REJECTION_CASES: u64 = 29;
+const ARGUMENT_CASES: u64 = 5;
+const EXPECTED: u64 = 0;
+const SOURCE: u64 = 1;
+const FRAGMENT: u64 = 2;
+const LINE_FEED: u8 = 10;
+
+fn rejected(in output: Slice[u8], in code: Slice[u8], in fragment: Slice[u8]) -> bool {
+    let doc = parse(in output);
+    let rows = root(in doc);
+    if failed(in doc) || kind(in doc, rows) != ARRAY {
+        return false;
+    }
+    for i in 0..items(in doc, rows) {
+        let row = item(in doc, rows, i);
+        let message = field(in doc, row, in MESSAGE);
+        if str_is(in doc, field(in doc, row, in CODE), in code) && kind(in doc, message) == STRING {
+            let mut text = ChunkSeq::new[u8]();
+            put_str_of(inout text, in doc, message);
+            if find(in text.as_slice(), in fragment).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_case(in d: Driver, in doc: Doc, row: u64, in group: Str) -> bool eff [Ffi[StdProcess]] {
+    let success = group == RESULTS;
+    let check = group == REJECT || group == ARGUMENTS;
+    let command = if check {
+        Command::Check
+    } else {
+        Command::Execute
+    };
+    let output = match invoke(in d, command, success) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let mut expected = ChunkSeq::new[u8]();
+    put_str_of(inout expected, in doc, item(in doc, row, EXPECTED));
+    if expected.is_empty() {
+        return false;
+    }
+    if check {
+        let mut fragment = ChunkSeq::new[u8]();
+        if items(in doc, row) > FRAGMENT {
+            put_str_of(inout fragment, in doc, item(in doc, row, FRAGMENT));
+            if fragment.is_empty() {
+                return false;
+            }
+        }
+        return rejected(
+            in output.stdout_bytes.as_slice(),
+            in expected.as_slice(),
+            in fragment.as_slice(),
+        );
+    }
+    if success {
+        expected.push(LINE_FEED);
+        return output.stdout_bytes.as_slice().eq(in expected.as_slice());
+    }
+    find(in output.stderr_bytes.as_slice(), in expected.as_slice()).is_some()
+}
+
+// Each case gives the expected diagnostic code, runtime error or answer,
+// its source, and an optional message fragment for the same diagnostic.
+fn cases(in d: Driver, in doc: Doc, in group: Str, count: u64) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let rows = field(in doc, root(in doc), in group);
+    if items(in doc, rows) != count {
+        return false;
+    }
+    for i in 0..count {
+        let row = item(in doc, rows, i);
+        let mut source = ChunkSeq::new[u8]();
+        if group == ARGUMENTS {
+            source.extend(in include_str("data/arguments.golden").as_bytes());
+        }
+        put_str_of(inout source, in doc, item(in doc, row, SOURCE));
+        write(in d.source.as_str(), in source.as_slice());
+        if !check_case(in d, in doc, row, in group) {
+            write_stderr(in group.as_bytes());
+            write_stderr(in " mismatch in ".as_bytes());
+            write_stderr(in source.as_slice());
+            return false;
+        }
+    }
+    true
+}
+
+fn suite(in d: Driver) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let doc = parse(in include_str("data/programs.golden").as_bytes());
+    !failed(in doc)
+        && cases(in d, in doc, in RESULTS, RESULT_CASES)
+        && cases(in d, in doc, in FAULTS, 1)
+        && cases(in d, in doc, in REJECT, REJECTION_CASES)
+        && cases(in d, in doc, in ARGUMENTS, ARGUMENT_CASES)
+        && capability(in d)
+        && advisories(in d)
+        && verification(in d)
+        && storage(in d)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let variable = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        UNIX_TEMP
+    };
+    let parent = match var(in variable) {
+        Option::Some(parent) => parent,
+        Option::None => {
+            let mut parent = String::new();
+            parent.push_str(in SCRATCH_PARENT);
+            parent
+        },
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let passed = match driver(sink path(in scratch)) {
+        Option::Some(d) => handle Fail[IoError] in {
+            suite(in d)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        },
+        Option::None => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILED
+    }
+}

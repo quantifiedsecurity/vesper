@@ -20,6 +20,39 @@ pub sugar holding: expr {
     }
 }
 
+// Stack-disciplined hardware or interrupt guard (`linear + lifo`, §7.6).
+// Nested guards must release in reverse acquisition order (`E0315`).
+pub linear + lifo struct LifoGuard {
+    pub token: u64,
+}
+
+pub fn acquire_lifo_guard(token: u64) -> LifoGuard {
+    LifoGuard { token }
+}
+
+pub fn release_lifo_guard(sink guard: LifoGuard) {
+    let LifoGuard { token: _ } = guard;
+}
+
+pub sugar holding_lifo: expr {
+    rule (holding_lifo $guard:ident = $acquire:expr with $release:ident $body:scope) => {
+        {
+            let $guard = $acquire;
+            let exit = $body;
+            $release(sink $guard);
+            exit.resume()
+        }
+    }
+    rule (holding_lifo $guard:ident = $acquire:expr $body:scope) => {
+        {
+            let $guard = $acquire;
+            let exit = $body;
+            release_lifo_guard(sink $guard);
+            exit.resume()
+        }
+    }
+}
+
 test {
     linear struct HoldingTestTicket {
         id: i64,
@@ -69,5 +102,20 @@ test {
             raise(error, _) => error == RuntimeError::DivisionByZero,
         };
         caught && acquisitions == 1
+    }
+
+    fn nested_lifo_sum(early: bool) -> u64 {
+        holding_lifo outer = acquire_lifo_guard(19) {
+            holding_lifo inner = acquire_lifo_guard(23) {
+                if early {
+                    return wrapping_add(outer.token, inner.token);
+                }
+                wrapping_add(outer.token, inner.token)
+            }
+        }
+    }
+
+    fn test_holding_lifo_enforces_reverse_release() -> bool {
+        nested_lifo_sum(false) == 42 && nested_lifo_sum(true) == 42
     }
 }

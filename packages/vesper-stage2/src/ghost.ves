@@ -1,8 +1,18 @@
 use @vesper/ast::ast_new;
 use @vesper/ast::merge::{merge_modal_module, merger_new};
+use @vesper/check-data::util::{
+    stage2_heap_mark,
+    stage2_heap_reset,
+    stage2_heap_room,
+    stage2_lanes,
+    stage2_release_map,
+    stage2_scratch_map,
+};
 use @vesper/check-lower-input::package_modes::{
+    GhostSummary,
     checked_ghost_proof,
     ghost_scope_new,
+    ghost_summary,
     has_ghost,
     project_in_package,
 };
@@ -27,36 +37,80 @@ pub fn has_package_ghosts(in mods: ChunkSeq[AssembledModule]) -> bool {
     false
 }
 
+const MIN_GHOST_MODULES: u64 = 16;
+const GHOST_ARENA: u64 = 64 * 1024 * 1024;
+const GHOST_HEADROOM: u64 = 16 * 1024 * 1024;
+
+fn inspect_ghosts(in mods: Slice[AssembledModule], i: u64) -> Option[GhostSummary] {
+    if stage2_heap_room() >= GHOST_HEADROOM {
+        if let Option::Some(m) = mods.try_get(i) {
+            return Option::Some(ghost_summary(in m.ast));
+        }
+    }
+    Option::None
+}
+
+fn proof_modules(in mods: ChunkSeq[AssembledModule]) -> ChunkSeq[bool] {
+    let mut scope = ghost_scope_new();
+    let lanes = stage2_lanes();
+    if lanes <= 1 || mods.len() < MIN_GHOST_MODULES || stage2_heap_room() / lanes < GHOST_ARENA {
+        if !has_package_ghosts(in mods) {
+            return ChunkSeq::new[bool]();
+        }
+        for i in 0..mods.len() {
+            if let Option::Some(m) = mods.try_get(i) {
+                scope.add(in m.ast);
+            }
+        }
+        return scope.select();
+    }
+    let (results, ceiling) = stage2_scratch_map[Slice[AssembledModule], GhostSummary](
+        in mods.as_slice(),
+        mods.len(),
+        GHOST_ARENA,
+        inspect_ghosts,
+    );
+    let mut summaries = results;
+    for i in 0..mods.len() {
+        if let Option::Some(slot) = summaries.try_get_mut(i) {
+            if let Option::Some(summary) = replace(inout slot, sink Option::None) {
+                scope.add_summary(sink summary);
+                continue;
+            }
+        }
+        if let Option::Some(m) = mods.try_get(i) {
+            scope.add(in m.ast);
+        }
+    }
+    // Only the fresh selection bitmap survives the scratch reservation.
+    let chosen = scope.select();
+    stage2_release_map(ceiling);
+    chosen
+}
+
 pub fn check_package_ghosts(
     in a: Assembly,
     in encoded: Slice[u8],
     inout mods: ChunkSeq[AssembledModule],
     inout err: ChunkSeq[u8],
 ) -> bool {
-    if assembly_parse_errors(in a) != 0 || !has_package_ghosts(in mods) {
+    if assembly_parse_errors(in a) != 0 {
         return true;
     }
     if assembly_has_diagnostics(in a) {
+        if !has_package_ghosts(in mods) {
+            return true;
+        }
         let rows = assembly_diagnostics_text(in a);
         err.extend(in rows.as_slice());
         return false;
     }
-    let source = match assembly_source(in a, in encoded) {
-        Option::Some(text) => text,
-        Option::None => {
-            err.extend(in "invalid ghost package source ranges".as_bytes());
-            return false;
-        },
-    };
     // Only the modules the proof has to see are merged; the rest of a large
     // graph would not fit the heap twice.
-    let mut scope = ghost_scope_new();
-    for i in 0..mods.len() {
-        if let Option::Some(m) = mods.try_get(i) {
-            scope.add(in m.ast);
-        }
+    let chosen = proof_modules(in mods);
+    if chosen.is_empty() {
+        return true;
     }
-    let chosen = scope.select();
     let mut merged = merger_new();
     for i in 0..mods.len() {
         if let Option::Some(m) = mods.try_get(i) {
@@ -65,15 +119,29 @@ pub fn check_package_ghosts(
             }
         }
     }
+    // The proof reads the merged declarations. Only the source length is
+    // needed afterwards. On failure keep the diagnostic's backing storage.
+    let scratch = stage2_heap_mark();
+    let source = match assembly_source(in a, in encoded) {
+        Option::Some(text) => text,
+        Option::None => {
+            err.extend(in "invalid ghost package source ranges".as_bytes());
+            return false;
+        },
+    };
     if !checked_ghost_proof(in source.as_str(), in merged.ast, inout err) {
         return false;
+    }
+    let length = source.len();
+    if scratch != 0 {
+        stage2_heap_reset(scratch);
     }
     for i in 0..mods.len() {
         if chosen.try_get(i) != Option::Some(true) {
             continue;
         }
         if let Option::Some(m) = mods.try_get_mut(i) {
-            m.ast = project_in_package(in m.ast, in merged.ast, source.len(), true);
+            m.ast = project_in_package(in m.ast, in merged.ast, length, true);
         }
     }
     true

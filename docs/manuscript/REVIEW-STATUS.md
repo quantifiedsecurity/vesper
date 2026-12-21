@@ -20,7 +20,7 @@ An open item requires additional implementation or proof. A recheck requires ind
 | 12 | Open | Relate all return, failure and cancellation edges to scheduler arrivals with the actual operation, scope and owners. |
 | 13 | Open | Establish complete capture and owner resolution at every suspension, including aliases into mutable state. |
 | 14 | Checked | Stage 2 runs the inferred callback with disjoint projections (42) and rejects the overlapping metrics loan with E0301. |
-| 15 | Open | Derive Forge grant tables and host transitions across transitive builds, macros, editors and execution. |
+| 15 | Checked | `AnvilIntegrationSafety` proves `grant_table_construction_exact`, `host_step_preserves_lifecycle`, `host_trace_preserves_lifecycle`, `abandoned_or_open_never_parents_child`, `unified_authority_boundary` and `editor_boundary_zero_authority`, and `ForgeCorrespondence` connects `begin_rejects_unfinished_parent` and `forge_boundary_confinement` across transitive builds, macros, zero-authority editor invocations and execution. Macro provenance and FFI authority remain under 22 and 24. |
 | 16 | Checked | §1.2 distinguishes forgetting, destructor panic, pinning and disjoint field loans. The Aeneas comparison identifies backward functions and the point at which updates become visible. |
 | 17 | Checked | §1.3 restricts Theorem 2 to typed terminal runs with a copy result and no exposed user effects. The open model treats returned obligations separately. |
 | 18 | Open | Prove linear exhaustion for compiled programs with general indices, latent effects and actual execution evidence. |

@@ -43,6 +43,14 @@ pub const CTL_POOL_JOB_CALLABLE: usize = 384;
 pub const CTL_POOL_JOB_DATA: usize = 392;
 pub const CTL_POOL_STARTED: usize = 400;
 pub const CTL_POOL_STOP: usize = 408;
+/// The worker pool's optional output sequence and bounds of the arenas
+/// reserved by the caller. These are private to the Wasm backend.
+pub const CTL_MAP_SLOTS: usize = 416;
+pub const CTL_MAP_BASE: usize = 424;
+pub const CTL_MAP_BYTES: usize = 432;
+pub const CTL_MAP_WIDTH: usize = 440;
+/// Optional sequence of jobs consumed in slot order.
+pub const CTL_MAP_ITEMS: usize = 448;
 /// u32: where the packed source table starts in the world memory.
 pub const CTL_SOURCE_DIR_OFF: usize = 336;
 /// u32: how many source files are packed.

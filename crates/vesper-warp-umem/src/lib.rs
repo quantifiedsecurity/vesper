@@ -23,65 +23,50 @@
 //! the Vesper package `@vesper/warp-xdp`.
 
 //!
-//! # Two builds
+//! # Vesper implementation
 //!
-//! By default the Rust implementation runs. With the `vesper-port` feature, the rings, the
-//! software NIC, the driver and the auditor run in the Vesper build of
-//! `packages/vesper-warp-umem/src/` through the generated `port/binding.rs`; the wrappers in
-//! `src/port/` keep the UMEM bytes (lent to Vesper in place on every call
-//! that touches them) and the linear owners with their drop ledger.
+//! The rings, the software NIC, the driver, the config validator and the
+//! auditor run in the Vesper build of `packages/vesper-warp-umem/src/` through
+//! the committed `port/binding.rs`; the wrappers in `src/port/` keep the UMEM
+//! bytes (lent to Vesper in place on every call that touches them) and the
+//! linear owners with their drop ledger. The `vesper-port` feature is a no-op
+//! kept for callers.
 
-#![cfg_attr(not(feature = "vesper-port"), forbid(unsafe_code))]
-#![cfg_attr(feature = "vesper-port", deny(unsafe_code))]
+#![deny(unsafe_code)]
 
-#[cfg_attr(feature = "vesper-port", path = "port/accounting.rs")]
+#[path = "port/accounting.rs"]
 mod accounting;
 mod config;
-#[cfg_attr(feature = "vesper-port", path = "port/driver.rs")]
+#[path = "port/driver.rs"]
 mod driver;
 mod error;
 mod frame;
-#[cfg_attr(feature = "vesper-port", path = "port/ring.rs")]
+#[path = "port/ring.rs"]
 mod ring;
-#[cfg_attr(feature = "vesper-port", path = "port/soft.rs")]
+#[path = "port/soft.rs"]
 mod soft;
 mod trace;
 mod wire;
 
 // Generated and committed, kept outside src/ so formatters never reflow it
 // (see docs/maintenance/porting-a-crate.md).
-#[cfg(feature = "vesper-port")]
 #[rustfmt::skip]
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/binding.rs"]
 mod binding;
-#[cfg(feature = "vesper-port")]
 #[path = "port/error.rs"]
 mod port_error;
-#[cfg(feature = "vesper-port")]
 pub(crate) use port_error::{AuditError, LocationCounts, PortError, TraceEndpoints, TraceLocation};
 
 /// Live Vesper sequence and box allocations of the Vesper build (for leak
 /// tests; the Rust allocator never sees them).
-#[cfg(feature = "vesper-port")]
 #[doc(hidden)]
 pub fn port_live_allocations() -> i64 {
     binding::live_allocations()
 }
 
-/// The Rust implementation, compiled beside the Vesper build so that one
-/// process can benchmark both (tests/abba.rs). Not part of the API.
-#[cfg(feature = "vesper-port")]
-#[doc(hidden)]
-#[allow(dead_code, unreachable_pub)]
-pub mod rust_reference;
-
 /// Which implementation this build runs.
-pub const IMPLEMENTATION: &str = if cfg!(feature = "vesper-port") {
-    "vesper"
-} else {
-    "rust"
-};
+pub const IMPLEMENTATION: &str = "vesper";
 
 pub use accounting::{ConservationError, UmemAuditor, XdpUmemAccounting, audit_driver};
 pub use config::{

@@ -43,13 +43,10 @@ impl Default for SlabConfig {
         }
     }
 }
-const SLAB_CFG_OK: u32 = 0;
-const SLAB_CFG_TOO_MANY_SLABS: u32 = 1;
-const SLAB_CFG_SIZE_OVERFLOW: u32 = 2;
-
-const SLAB_CLASS_OK: u32 = 0;
-const SLAB_CLASS_INVALID_ALIGN: u32 = 1;
-const SLAB_CLASS_SIZE_OVERFLOW: u32 = 2;
+use crate::port_binding::{
+    SLAB_CFG_OK, SLAB_CFG_SIZE_OVERFLOW, SLAB_CFG_TOO_MANY_SLABS, SLAB_CLASS_INVALID_ALIGN,
+    SLAB_CLASS_OK, SLAB_CLASS_SIZE_OVERFLOW,
+};
 
 impl SlabConfig {
     pub fn validate(self) -> Result<(), SlabError> {
@@ -259,8 +256,7 @@ fn class_for_reference(size: usize, align: usize) -> Result<usize, SlabError> {
         .position(|class| *class >= size.max(1) && *class % align == 0)
         .ok_or(SlabError::UnsupportedLayout { size, align })
 }
-const SLAB_SLOT_FOREIGN: u32 = 1;
-const SLAB_SLOT_STALE: u32 = 2;
+use crate::port_binding::{SLAB_SLOT_FOREIGN, SLAB_SLOT_STALE};
 
 fn validate<B: ChunkBacking>(id: SlabId, state: &State<B>, key: SlabKey) -> Result<(), SlabError> {
     let slot = state

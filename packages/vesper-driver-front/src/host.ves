@@ -16,6 +16,7 @@ use @vesper/check-collect::{
     TYPING_MODEL_USES,
     TYPING_OTHER_FRONTEND,
     TYPING_TRAIT,
+    checked_declarations,
     decls_bytes_of,
     has_generator,
     name_text,
@@ -64,7 +65,17 @@ use @vesper/check-lower-input::{
     tensor_diagnostics_debug,
     tensor_module_of,
 };
-use @vesper/driver::{Args, cmd_check, cmd_jit, exclusive, parse, parsed_ok, slot_entry, slot_input};
+use @vesper/driver::{
+    Args,
+    cmd_build,
+    cmd_check,
+    cmd_jit,
+    exclusive,
+    parse,
+    parsed_ok,
+    slot_entry,
+    slot_input,
+};
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/export-build::direct_inline_sources;
@@ -83,7 +94,16 @@ use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::target_triple;
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/intern::symbol_from_id;
-use @vesper/ast::{Ast, DYN_TYPE_NAME, StmtNode, TYPE_NAMED, ast_clone_in_heap, none, type_at};
+use @vesper/ast::{
+    Ast,
+    DYN_TYPE_NAME,
+    StmtNode,
+    TYPE_NAMED,
+    ast_clone_in_heap,
+    find_local_trait_node,
+    none,
+    type_at,
+};
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
     ensure_emit_effect,
@@ -110,6 +130,7 @@ use self::front::{
     expanded_source,
     expansion_map,
     expansion_regions,
+    needs_stream_checker,
     report_of_colored,
     report_of_mapped,
 };
@@ -612,6 +633,12 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
             }
         };
         if has_generator(in parsed) {
+            // The native build reads only the entry signature here. The
+            // package backend lowers and checks the generator bodies.
+            if s.command == cmd_build() {
+                s.text = checked_declarations(sink parsed);
+                return PASS_DONE;
+            }
             return declined(inout s, WHY_WORLD_GENERATORS);
         }
         return match decls_bytes_of(in text.as_str(), sink parsed) {
@@ -886,15 +913,46 @@ fn lowering_module(in s: HostSession) -> Lowering {
     lowering_module_of(in s, true, false, true)
 }
 
-// A verified package must use the same resolved names, rebased spans and
-// rechecked optimizer rewrites as the interpreter. Foreign calls have no
-// verified lowering.
-pub fn dh_verified_package(in s: HostSession) -> Option[(String, Ast)] {
+pub const STREAM_TRAIT_NAME: Str = "Stream";
+
+// Generic adapters need checked Pact instances even without erased objects.
+pub fn needs_stream_front(in module: Ast) -> bool {
+    if has_dyn_type(in module) {
+        return true;
+    }
+    match module.names.lookup(in STREAM_TRAIT_NAME) {
+        Option::Some(name) => find_local_trait_node(in module, name.id()) != none(),
+        Option::None => false,
+    }
+}
+
+// Only the full Stage 2 package checker resolves implicit stream traits
+// alongside a generated frame and an erased receiver.
+pub fn dh_package_needs_stream_checker(in s: HostSession) -> bool {
+    if !s.packaged || s.vsys || s.include_tests {
+        return false;
+    }
+    match s.merged.try_get(0) {
+        Option::Some(module) => needs_stream_checker(in module),
+        Option::None => false,
+    }
+}
+
+// Stream and generator packages use the resolved graph for specialization,
+// generator lowering and optimization. Other packages use the interpreter's
+// rechecked module. Both index the joined source for diagnostics.
+pub fn dh_verified_package(in s: HostSession) -> Option[(String, Option[Ast])] {
     if !s.packaged || s.vsys {
         return Option::None;
     }
+    if let Option::Some(module) = s.merged.try_get(0) {
+        if needs_stream_front(in module) || has_generator(in module) {
+            let text = session_text(in s)?;
+            return Option::Some((text, Option::None));
+        }
+    }
     match lowering_module(in s) {
-        Lowering::LowerModule(text, module) => Option::Some((text, module)),
+        Lowering::LowerModule(text, module) => Option::Some((text, Option::Some(module))),
         _ => Option::None,
     }
 }
@@ -2580,6 +2638,9 @@ pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
 fn lint_checked_fields(in s: HostSession, budget: u64) -> LintGraphCheck {
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     if joined.len() > budget {
+        if budget > MAX_LINT_GRAPH_BYTES {
+            return LintGraphCheck::LintGraphDeclined;
+        }
         return LintGraphCheck::LintGraphInvalid;
     }
     let text = match String::from_utf8(in joined.as_slice()) {

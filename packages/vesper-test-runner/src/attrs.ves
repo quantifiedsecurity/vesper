@@ -6,6 +6,7 @@
 
 use @vesper-std/bytes::ascii::HYPHEN;
 use @vesper/ast::text::try_decode_string;
+use @vesper/front::Tokens;
 use @vesper/front::kinds::{
     k_at,
     k_comma,
@@ -27,7 +28,7 @@ use @vesper/front::kinds::{
     k_true,
     k_upper,
 };
-use @vesper/front::lex::trivia_kind;
+use @vesper/front::lex::{token_end, token_kind, token_start, trivia_kind};
 use self::big::{Big, as_u64, parse_int};
 use self::discover::toks;
 use self::util::{
@@ -745,6 +746,33 @@ pub fn extract_test_attrs(
             end.push(u64_at(in token_end, i));
         }
     }
+    extract_filtered(in src, sink kind, sink start, sink end)
+}
+
+// The front end stores only the start of each token. Filter trivia
+// before widening the offsets so diagnostics need no full-size copies.
+pub fn extract_token_attrs(in src: Slice[u8], in tokens: Tokens) -> Attrs {
+    let n = tokens.kind.len();
+    let mut kind = ChunkSeq::with_capacity[u8](n);
+    let mut start = ChunkSeq::with_capacity[u64](n);
+    let mut end = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        let token = token_kind(in tokens, i);
+        if !trivia_kind(token) {
+            kind.push(token);
+            start.push(token_start(in tokens, i));
+            end.push(token_end(in tokens, i));
+        }
+    }
+    extract_filtered(in src, sink kind, sink start, sink end)
+}
+
+fn extract_filtered(
+    in src: Slice[u8],
+    sink kind: ChunkSeq[u8],
+    sink start: ChunkSeq[u64],
+    sink end: ChunkSeq[u64],
+) -> Attrs {
     let mut stream = Stream {
         kind,
         start,
@@ -811,7 +839,13 @@ fn arg_of(in attrs: Attrs, f: FnAttrs, case: u64, arg: u64) -> Arg {
             has_name: false,
             name_start: 0,
             name_end: 0,
-            value: Val { tag: 0, text_start: 0, text_end: 0, int_value: no_big(), bool_value: false },
+            value: Val {
+                tag: 0,
+                text_start: 0,
+                text_end: 0,
+                int_value: no_big(),
+                bool_value: false,
+            },
             start: 0,
             end: 0,
         },
@@ -826,8 +860,11 @@ fn case_args(in attrs: Attrs, f: FnAttrs, case: u64) -> u64 {
 }
 
 fn is_int(a: Arg, neg: bool, lo: u64) -> bool {
-    a.value.tag == V_INT && a.value.int_value.ok && a.value.int_value.neg == neg
-        && a.value.int_value.hi == 0 && a.value.int_value.lo == lo
+    a.value.tag == V_INT
+        && a.value.int_value.ok
+        && a.value.int_value.neg == neg
+        && a.value.int_value.hi == 0
+        && a.value.int_value.lo == lo
 }
 
 fn arg_named(in src: Str, a: Arg, in name: Str) -> bool {
@@ -840,8 +877,12 @@ test {
         let attrs = attrs_of(in src);
         let a = fn_at(in attrs, 0);
         let b = fn_at(in attrs, 1);
-        attrs.fns.len() == 2 && named(in src, a, in "unit_add") && a.has_test && a.case_count == 0
-            && named(in src, b, in "unit_fallible") && b.has_test
+        attrs.fns.len() == 2
+            && named(in src, a, in "unit_add")
+            && a.has_test
+            && a.case_count == 0
+            && named(in src, b, in "unit_fallible")
+            && b.has_test
     }
 
     fn test_parameterized_property_and_test_cases() -> bool {
@@ -853,23 +894,41 @@ test {
         let b1 = arg_of(in attrs, f, 1, 1);
         let b2 = arg_of(in attrs, f, 1, 2);
         let b3 = arg_of(in attrs, f, 1, 3);
-        let label = is_text(in attrs.text.as_slice(), b2.value.text_start, b2.value.text_end, in "edge\ncase");
-        attrs.fns.len() == 1 && named(in src, f, in "prop_commutative") && f.has_test
-            && number(f.test.cases, 1000) && f.case_count == 2
-            && case_args(in attrs, f, 0) == 2 && !a0.has_name && is_int(a0, false, 0)
+        let label = is_text(
+            in attrs.text.as_slice(),
+            b2.value.text_start,
+            b2.value.text_end,
+            in "edge\ncase",
+        );
+        attrs.fns.len() == 1
+            && named(in src, f, in "prop_commutative")
+            && f.has_test
+            && number(f.test.cases, 1000)
+            && f.case_count == 2
+            && case_args(in attrs, f, 0) == 2
+            && !a0.has_name
+            && is_int(a0, false, 0)
             && is_int(arg_of(in attrs, f, 0, 1), false, 1)
             && case_args(in attrs, f, 1) == 4
-            && arg_named(in src, b0, in "x") && is_int(b0, true, 42)
-            && arg_named(in src, b1, in "y") && is_int(b1, false, 255)
-            && arg_named(in src, b2, in "label") && b2.value.tag == V_STRING && label
-            && arg_named(in src, b3, in "flag") && b3.value.tag == V_BOOL && b3.value.bool_value
+            && arg_named(in src, b0, in "x")
+            && is_int(b0, true, 42)
+            && arg_named(in src, b1, in "y")
+            && is_int(b1, false, 255)
+            && arg_named(in src, b2, in "label")
+            && b2.value.tag == V_STRING
+            && label
+            && arg_named(in src, b3, in "flag")
+            && b3.value.tag == V_BOOL
+            && b3.value.bool_value
     }
 
     fn test_simpulse_chaos_and_dpor() -> bool {
         let src = "\n@test(sim_schedules = 256, fault_profile = TornWalSector)\nfn wal_torn_write_recovery() -> i64 {\n    0\n}\n";
         let attrs = attrs_of(in src);
         let f = fn_at(in attrs, 0);
-        attrs.fns.len() == 1 && f.has_test && number(f.test.sim_schedules, 256)
+        attrs.fns.len() == 1
+            && f.has_test
+            && number(f.test.sim_schedules, 256)
             && text_is(in attrs, f.test.fault_profile, in "TornWalSector")
     }
 
@@ -880,17 +939,24 @@ test {
         let t1 = fn_at(in attrs, 1).test;
         let c = fn_at(in attrs, 2);
         attrs.fns.len() == 3
-            && number(t0.max_stack, 384) && number(t0.max_cycles, 5000)
-            && t0.zero_alloc_has && t0.zero_alloc
-            && number(t1.max_stack, 128) && t1.zero_alloc_has && !t1.zero_alloc
-            && named(in src, c, in "gate_c") && number(c.test.cases, 16) && c.case_count == 1
+            && number(t0.max_stack, 384)
+            && number(t0.max_cycles, 5000)
+            && t0.zero_alloc_has
+            && t0.zero_alloc
+            && number(t1.max_stack, 128)
+            && t1.zero_alloc_has
+            && !t1.zero_alloc
+            && named(in src, c, in "gate_c")
+            && number(c.test.cases, 16)
+            && c.case_count == 1
     }
 
     fn test_negative_substructural_expect_error() -> bool {
         let src = "\n@test(expect_error = E0302, primary = \"tx\", related = \"linear value\", span = \"unconsumed\")\nfn linear_txn_leak() -> i64 {\n    0\n}\n";
         let attrs = attrs_of(in src);
         let f = fn_at(in attrs, 0);
-        attrs.fns.len() == 1 && named(in src, f, in "linear_txn_leak")
+        attrs.fns.len() == 1
+            && named(in src, f, in "linear_txn_leak")
             && text_is(in attrs, f.test.expect_error, in "E0302")
             && text_is(in attrs, f.test.primary, in "tx")
             && text_is(in attrs, f.test.related, in "linear value")
@@ -901,6 +967,8 @@ test {
         let src = "\n// @test(cases = 999)\n/* @test_case(1, 2) */\nfn helper() -> i64 {\n    let s = \"@test fn fake() {}\";\n    0\n}\n\n@test\nfn real_test() -> i64 {\n    helper()\n}\n";
         let attrs = attrs_of(in src);
         let bad = attrs_of(in "@test\nstruct NotAFn { x: i64 }\n");
-        attrs.fns.len() == 1 && named(in src, fn_at(in attrs, 0), in "real_test") && bad.fns.len() == 0
+        attrs.fns.len() == 1
+            && named(in src, fn_at(in attrs, 0), in "real_test")
+            && bad.fns.len() == 0
     }
 }

@@ -719,15 +719,15 @@ fn resolve_kfuncs(in prog: Prog, in t: BtfTable, inout p: Prepared) {
     }
 }
 
-// `kernel::prepare`.
-pub fn prepare(in prog: Prog) -> Prepared eff [Ffi[StdFs]] {
+fn prepare_inner(in prog: Prog, apply_core_relos: bool) -> Prepared eff [Ffi[StdFs]] {
     let mut p = Prepared {
         status: PREPARED,
         message: ChunkSeq::new[u8](),
         insns: ChunkSeq::with_capacity[RawInsn](prog.insns.len()),
     };
     p.insns.extend(in prog.insns.as_slice());
-    if prog.core_count == 0 && prog.kfunc_count() == 0 {
+    let needs_core = apply_core_relos && prog.core_count != 0;
+    if !needs_core && prog.kfunc_count() == 0 {
         return p;
     }
     let read = read_host(in VMLINUX_PATH.as_bytes());
@@ -747,12 +747,26 @@ pub fn prepare(in prog: Prog) -> Prepared eff [Ffi[StdFs]] {
         return p;
     }
     let t = btf_table(in read.bytes.as_slice(), in words);
-    apply_core(in prog, in t, inout p);
-    if p.status != PREPARED {
-        return p;
+    if needs_core {
+        apply_core(in prog, in t, inout p);
+        if p.status != PREPARED {
+            return p;
+        }
     }
     resolve_kfuncs(in prog, in t, inout p);
     p
+}
+
+// `kernel::prepare`: apply CO-RE relocations and resolve kfunc ids against
+// the running kernel's BTF.
+pub fn prepare(in prog: Prog) -> Prepared eff [Ffi[StdFs]] {
+    prepare_inner(in prog, true)
+}
+
+// Resolve only kfunc ids against the running kernel's BTF, leaving CO-RE
+// relocations for the kernel to apply via `BPF_PROG_LOAD` `core_relos`.
+pub fn prepare_kfuncs(in prog: Prog) -> Prepared eff [Ffi[StdFs]] {
+    prepare_inner(in prog, false)
 }
 
 fn local_type(in tree: Slice[u64], in strs: Slice[u8]) -> ChunkSeq[u64] {

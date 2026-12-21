@@ -190,8 +190,7 @@ impl<A: Copy, B: Copy, const N: usize> fmt::Debug for RegionTiled2<A, B, N> {
     }
 }
 
-const TILED_LAYOUT_OK: u32 = 0;
-const TILED_LAYOUT_BAD_WIDTH: u32 = 1;
+use crate::port_binding::{TILED_LAYOUT_BAD_WIDTH, TILED_LAYOUT_OK};
 
 #[cfg(test)]
 fn rounded_column<T>(width: usize) -> Option<usize> {

@@ -497,6 +497,51 @@ pub struct TraitInfo {
     assoc_decls: ChunkSeq[AssociatedDecl],
 }
 
+// The declaration tables are read-only throughout a body walk. Only
+// the vector headers and storage belong to the worker. All row values
+// stay valid for the lifetime of the input.
+pub fn copy_trait_info(in src: TraitInfo) -> TraitInfo {
+    TraitInfo {
+        traits_by_name: TraitRows {
+            heads: copy_seq[u64](in src.traits_by_name.heads),
+            links: copy_seq[u64](in src.traits_by_name.links),
+        },
+        confs_by_trait: TraitRows {
+            heads: copy_seq[u64](in src.confs_by_trait.heads),
+            links: copy_seq[u64](in src.confs_by_trait.links),
+        },
+        bounds_by_owner: TraitRows {
+            heads: copy_seq[u64](in src.bounds_by_owner.heads),
+            links: copy_seq[u64](in src.bounds_by_owner.links),
+        },
+        active: src.active,
+        scoped_arguments: copy_seq[ScopedArgument](in src.scoped_arguments),
+        capability_sources: copy_seq[Pair](in src.capability_sources),
+        traits: copy_seq[TraitRow](in src.traits),
+        methods: copy_seq[u32](in src.methods),
+        method_has_self: copy_seq[u8](in src.method_has_self),
+        stubs: copy_seq[u32](in src.stubs),
+        trait_generics: copy_seq[Generic](in src.trait_generics),
+        trait_gen_defaults: copy_seq[u32](in src.trait_gen_defaults),
+        confs: copy_seq[ConfRow](in src.confs),
+        conf_gens: copy_seq[u32](in src.conf_gens),
+        cf_method: copy_seq[u32](in src.cf_method),
+        cf_fn: copy_seq[u32](in src.cf_fn),
+        bounds: copy_seq[BoundRow](in src.bounds),
+        bound_assocs: copy_seq[BoundAssocRow](in src.bound_assocs),
+        adt_defaults: copy_seq[AdtDefaultRow](in src.adt_defaults),
+        adt_gen_defaults: copy_seq[u32](in src.adt_gen_defaults),
+        adt_origins: copy_seq[AdtOriginRow](in src.adt_origins),
+        specialized: copy_seq[u32](in src.specialized),
+        isa_params: copy_seq[u32](in src.isa_params),
+        invalid_profile: src.invalid_profile,
+        is_stub: copy_seq[u32](in src.is_stub),
+        muses: copy_seq[ModelUseRow](in src.muses),
+        associated: copy_seq[AssociatedBinding](in src.associated),
+        assoc_decls: copy_seq[AssociatedDecl](in src.assoc_decls),
+    }
+}
+
 pub fn trait_info_new(active: bool) -> TraitInfo {
     TraitInfo {
         traits_by_name: trait_rows(0),
@@ -1600,34 +1645,62 @@ impl TraitCalls {
     }
 }
 
+// Search the interned bytes from the right. Keep absolute offsets so
+// both callers can look up the two pieces without materializing them.
+fn colon_parts(in names: Names, sym: u32) -> Option[(u64, u64, u64)] {
+    let start = names.start(sym);
+    let end = names.end(sym);
+    if start >= end || end > names.text.len() {
+        return Option::None;
+    }
+    let mut i = end -% 1;
+    while i > start {
+        if names.text.try_get(i).unwrap_or(0) == COLON
+            && names.text.try_get(i -% 1).unwrap_or(0) == COLON
+        {
+            return Option::Some((start, i -% 1, end));
+        }
+        i = i -% 1;
+    }
+    Option::None
+}
+
+fn intern_part(inout names: Names, start: u64, end: u64) -> u32 {
+    let mut bytes = ChunkSeq::new[u8]();
+    if start < end && end <= names.text.len() {
+        let found = names.lookup(in names.text[start..end]);
+        if found != NONE32 {
+            return found;
+        }
+        bytes.extend(in names.text[start..end]);
+    }
+    names.intern(in bytes.as_slice())
+}
+
 pub fn split_last_colon(inout names: Names, sym: u32) -> (u32, u32) {
-    let n = names.size(sym);
-    let mut split: u64 = NONE64;
-    let mut i: u64 = 0;
-    loop {
-        if (i +% 1) >= n {
-            break;
+    if let Option::Some((start, split, end)) = colon_parts(in names, sym) {
+        let owner = intern_part(inout names, start, split);
+        let method = intern_part(inout names, split +% PATH_SEPARATOR_BYTES, end);
+        return (owner, method);
+    }
+    (NONE32, sym)
+}
+
+// A missing part cannot match a declared operation. Preserve the interning
+// side effect for later passes by recording the original symbol for replay.
+pub fn lookup_last_colon(in names: Names, sym: u32, inout pending: ChunkSeq[u32]) -> (u32, u32) {
+    if let Option::Some((start, split, end)) = colon_parts(in names, sym) {
+        let tail = split +% PATH_SEPARATOR_BYTES;
+        if start <= split && tail <= end && end <= names.text.len() {
+            let owner = names.lookup(in names.text[start..split]);
+            let method = names.lookup(in names.text[tail..end]);
+            if owner == NONE32 || method == NONE32 {
+                pending.push(sym);
+            }
+            return (owner, method);
         }
-        if names.byte(sym, i) == COLON && names.byte(sym, i +% 1) == COLON {
-            split = i;
-        }
-        i = i +% 1;
     }
-    if split == NONE64 {
-        return (NONE32, sym);
-    }
-    let mut qb = ChunkSeq::new[u8]();
-    qb.reserve(split);
-    for k in 0..split {
-        qb.push(names.byte(sym, k));
-    }
-    let mut sb = ChunkSeq::new[u8]();
-    let s0 = split +% PATH_SEPARATOR_BYTES;
-    sb.reserve(n -% s0);
-    for k in s0..n {
-        sb.push(names.byte(sym, k));
-    }
-    (names.intern(in qb.as_slice()), names.intern(in sb.as_slice()))
+    (NONE32, sym)
 }
 
 pub fn trait_calls_new() -> TraitCalls {
@@ -1786,12 +1859,16 @@ pub fn mono_plan_new() -> MonoPlan {
 // only the cells' addresses: the struct sequences are rebuilt field by
 // field instead.
 pub fn copy_plan(in plan: MonoPlan) -> MonoPlan {
+    let mut evs = ChunkSeq::with_capacity[Evidence](plan.evs.len());
+    for e in plan.evs.as_slice() {
+        evs.push(Evidence { conf: e.conf, poll: e.poll, scope: e.scope });
+    }
     MonoPlan {
         active: plan.active,
         insts: copy_insts(in plan.insts.as_slice()),
         pairs: copy_pairs(in plan.pairs.as_slice()),
         renames: copy_renames(in plan.renames.as_slice()),
-        evs: copy_seq[Evidence](in plan.evs),
+        evs,
         dropped: copy_seq[u32](in plan.dropped),
         boxed: copy_seq[u32](in plan.boxed),
         thunks: copy_thunks(in plan.thunks.as_slice()),

@@ -272,8 +272,7 @@ fn value_mut<T>(entry: &mut Entry<T>) -> &mut T {
         _ => unreachable!("validated occupied entry"),
     }
 }
-const ARENA_SLOT_FOREIGN: u32 = 1;
-const ARENA_SLOT_STALE: u32 = 2;
+use crate::port_binding::{ARENA_SLOT_FOREIGN, ARENA_SLOT_STALE};
 
 fn key_index<T>(entries: &[Entry<T>], key: ArenaKey<T>) -> Result<usize, ArenaError> {
     let expected = header(entries).id;

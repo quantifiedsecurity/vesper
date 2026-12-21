@@ -32,16 +32,16 @@ use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
 
 /// Keys per node (the `B = 16` of the design).
-pub const CACHE_BTREE_B: usize = 16;
+pub const CACHE_BTREE_B: usize = crate::port_binding::BTREE_B as usize;
 const B: usize = CACHE_BTREE_B;
-const MIN: usize = B / 2;
+const MIN: usize = crate::port_binding::BTREE_MIN as usize;
 const NONE: u32 = u32::MAX;
 /// Upper bound on the tree height (16^12 > u32::MAX entries per slab).
-const MAX_HEIGHT: usize = 16;
+const MAX_HEIGHT: usize = crate::port_binding::BTREE_MAX_HEIGHT as usize;
 
-const BTREE_REBALANCE_BORROW_RIGHT: u32 = 0;
-const BTREE_REBALANCE_MERGE_RIGHT: u32 = 1;
-const BTREE_REBALANCE_BORROW_LEFT: u32 = 2;
+use crate::port_binding::{
+    BTREE_REBALANCE_BORROW_LEFT, BTREE_REBALANCE_BORROW_RIGHT, BTREE_REBALANCE_MERGE_RIGHT,
+};
 
 // Mirrors `vesper/src/btree.ves` (`export-abi/2` does not emit `pub const`).
 const BTREE_ALLOC_REUSE: u32 = 0;
@@ -1008,7 +1008,7 @@ impl<'a, K: Copy + Default, V, O: KeyOrder<K>> Iterator for Iter<'a, K, V, O> {
 mod tests {
     use super::*;
 
-    const BTREE_REBALANCE_MERGE_LEFT: u32 = 3;
+    use crate::port_binding::BTREE_REBALANCE_MERGE_LEFT;
 
     fn btree_config_validate_reference(max_len: usize) -> bool {
         max_len != 0 && max_len <= (u32::MAX / 2) as usize

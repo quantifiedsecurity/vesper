@@ -1,0 +1,189 @@
+use @vesper-std/env::var;
+use @vesper-test/blackbox::{
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+};
+
+const NATIVE: Str = "VESPER";
+const WASM: Str = "VESPER_REGIONS_CWASM";
+const WASMTIME: Str = "WASMTIME_BIN";
+const REPO: Str = "VESPER_REPO";
+const PRECOMPILED: Str = "--allow-precompiled";
+const DIRECTORY: Str = "--dir";
+const WORKING_DIRECTORY: Str = ".";
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 1048576;
+const CHECK: Str = "check";
+const RUN: Str = "run";
+const DOC: Str = "doc";
+const JSON: Str = "--json";
+const FORMAT: Str = "fmt";
+const CHECK_FORMAT: Str = "--check";
+const EMIT: Str = "emit";
+const EMIT_FLAG: Str = "--emit";
+const INTERFACE: Str = "interface";
+const PACKAGE: Str = "--package";
+const NAME: Str = "@sample/sequence";
+const LINT: Str = "lint";
+const FIX: Str = "--fix";
+const SAFE: Str = "--semver-safe";
+const VERIFY: Str = "verify";
+const STABILITY: Str = "--check-stability";
+const LEAN: Str = "lean";
+const BUILD: Str = "build";
+const CODEGEN: Str = "--codegen";
+const VERIFIED: Str = "verified";
+const TARGET: Str = "--target";
+const LINUX: Str = "x86_64-unknown-linux-gnu";
+const OUTPUT: Str = "-o";
+const SOURCE: Str = "main.ves";
+
+pub struct Driver {
+    binary: String,
+    module: String,
+    repo: String,
+    dir: String,
+    pub source: String,
+}
+
+pub copy enum Command {
+    Check,
+    Execute,
+    Format,
+    Document,
+    Interface,
+    Lint,
+    Verify,
+    Extract,
+    Build,
+}
+
+fn join(in dir: Str, in name: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in dir);
+    text.push_str(in "/");
+    text.push_str(in name);
+    text
+}
+
+pub fn driver(sink dir: String) -> Option[Driver] eff [Ffi[StdEnv]] {
+    let repo = match var(in REPO) {
+        Option::Some(repo) => repo,
+        Option::None => return Option::None,
+    };
+    let source = join(in dir.as_str(), in SOURCE);
+    let module = match var(in WASM) {
+        Option::Some(module) => {
+            if module.is_empty() {
+                return Option::None;
+            }
+            match var(in NATIVE) {
+                Option::Some(_) => return Option::None,
+                Option::None => {},
+            };
+            module
+        },
+        Option::None => String::new(),
+    };
+    let key = if module.is_empty() { NATIVE } else { WASMTIME };
+    let binary = match var(in key) {
+        Option::Some(binary) => binary,
+        Option::None => return Option::None,
+    };
+    Option::Some(Driver { binary, module, repo, dir, source })
+}
+
+pub fn artifact(in d: Driver, command: Command) -> String {
+    let name = match command {
+        Command::Build => BUILD,
+        _ => EMIT,
+    };
+    join(in d.dir.as_str(), in name)
+}
+
+fn arg(inout spec.{process}: CommandSpec, in text: Str) -> bool {
+    add_arg(inout spec, in text) == Result::Ok(())
+}
+
+fn arguments(inout spec.{process}: CommandSpec, in d: Driver, command: Command) -> bool {
+    if !d.module.is_empty()
+        && !(arg(inout spec, in RUN)
+            && arg(inout spec, in PRECOMPILED)
+            && arg(inout spec, in DIRECTORY)
+            && arg(inout spec, in d.dir.as_str())
+            && arg(inout spec, in DIRECTORY)
+            && arg(inout spec, in WORKING_DIRECTORY)
+            && arg(inout spec, in d.module.as_str()))
+    {
+        return false;
+    }
+    let tool = match command {
+        Command::Check => CHECK,
+        Command::Execute => RUN,
+        Command::Format => FORMAT,
+        Command::Document => DOC,
+        Command::Interface => EMIT,
+        Command::Extract => EMIT,
+        Command::Lint => LINT,
+        Command::Verify => VERIFY,
+        Command::Build => BUILD,
+    };
+    if !arg(inout spec, in tool) || !arg(inout spec, in d.source.as_str()) {
+        return false;
+    }
+    match command {
+        Command::Execute => true,
+        Command::Check => arg(inout spec, in JSON),
+        Command::Document => arg(inout spec, in JSON),
+        Command::Format => arg(inout spec, in CHECK_FORMAT),
+        Command::Interface =>
+            arg(inout spec, in EMIT_FLAG)
+                && arg(inout spec, in INTERFACE)
+                && arg(inout spec, in PACKAGE)
+                && arg(inout spec, in NAME),
+        Command::Lint =>
+            arg(inout spec, in JSON) && arg(inout spec, in FIX) && arg(inout spec, in SAFE),
+        Command::Verify => arg(inout spec, in JSON) && arg(inout spec, in STABILITY),
+        Command::Extract =>
+            arg(inout spec, in EMIT_FLAG)
+                && arg(inout spec, in LEAN)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in artifact(in d, command).as_str()),
+        Command::Build =>
+            arg(inout spec, in CODEGEN)
+                && arg(inout spec, in VERIFIED)
+                && arg(inout spec, in TARGET)
+                && arg(inout spec, in LINUX)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in artifact(in d, command).as_str()),
+    }
+}
+
+pub fn invoke(in d: Driver, command: Command, success: bool) -> Option[Captured]
+    eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in d.binary.as_str(), in d.repo.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    if !arguments(inout spec, in d, command) {
+        discard(sink spec);
+        return Option::None;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && !output.truncated && (status.code == 0) == success {
+            return Option::Some(output);
+        }
+    }
+    Option::None
+}

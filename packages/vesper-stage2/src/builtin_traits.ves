@@ -3,10 +3,11 @@
 // where the struct and its fields resolve.
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/core::core_traits_source as builtin_traits_source;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{ConfNode, TraitRefNode, TypeNode, none as ast_none};
 use @vesper/ast::lower::lower_source;
-use @vesper-std/core::{core_traits_source as builtin_traits_source};
+use @vesper/check-collect::{CoreTraitScope, bind_core_traits};
 
 const FNV_OFFSET: Str = "14695981039346656037";
 const HASH_MIX: Str = "vesper_builtin_hash_mix";
@@ -282,31 +283,42 @@ fn derive_at(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
         && tok_byte(in src, in t, i +% 2) == B_L_PAREN
 }
 
-// `builtin_traits::wanted` over source text: whether a module's code names
-// `Eq`, `Ord`, `Hash` or `Ordering` as a builtin, and none declares one of
-// those names.
-pub fn builtin_trait_use(in src: Slice[u8]) -> (bool, bool) {
+// A derive attribute resolves against core even in a module declaring
+// a trait of the same name. Ordinary references retain lexical resolution.
+pub fn builtin_trait_use(
+    in src: Slice[u8],
+    inout scope.{eq, ord, hash}: CoreTraitScope,
+) -> (bool, bool, bool) {
     let mut named = false;
+    let mut declared = false;
+    let mut derives = false;
     let t = tokens(in src);
     for i in 0..tok_len(in t) {
         if derive_at(in src, in t, i) {
             named = true;
+            derives = true;
         }
         if !is_builtin_name(in src, in t, i) {
             continue;
         }
         if i > 0 && is_declaring(in src, in t, i -% 1) {
-            return (named, true);
+            declared = true;
+            if tok_is(in src, in t, i -% 1, "trait") {
+                let tr = trait_of(in src, in t, i);
+                scope.eq = scope.eq || tr == TRAIT_EQ;
+                scope.ord = scope.ord || tr == TRAIT_ORD;
+                scope.hash = scope.hash || tr == TRAIT_HASH;
+            }
         }
         if names_builtin(in src, in t, i) {
             named = true;
         }
     }
-    (named, false)
+    (named, declared, derives)
 }
 
-pub fn append_builtin_prelude(inout r#out: ChunkSeq[u8]) {
-    put(inout r#out, in builtin_traits_source());
+pub fn append_builtin_prelude(scope: CoreTraitScope, inout r#out: ChunkSeq[u8]) {
+    bind_core_traits(in builtin_traits_source().as_bytes(), scope, inout r#out);
 }
 
 fn put_trait(inout r#out: ChunkSeq[u8], t: u64) {
@@ -682,7 +694,7 @@ fn append_attribute_derivations(
     in src: Slice[u8],
     in t: Tokens,
     inout buffers: DeriveBuffers,
-    inout r#out: ChunkSeq[u8]
+    inout r#out: ChunkSeq[u8],
 ) {
     let n = tok_len(in t);
     let mut has_attribute = false;
@@ -818,6 +830,6 @@ fn emit_struct_derivation(
         in buffers.lhs,
         in buffers.rhs,
         inout buffers.body,
-        false
+        false,
     );
 }

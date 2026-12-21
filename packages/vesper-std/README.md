@@ -9,13 +9,13 @@ ceiling.
 
 | Package | Directory | Contents |
 |---|---|---|
-| `@vesper-std/core` | `core/` | `min`, `max`, `clamp`, `swap`, `ordering_sign`, `reverse`, `then_cmp`; module `option` (`is_some`, `is_none`, `unwrap_or`, `unwrap_or_else`, `unwrap`, `map`, `map_or`, `and_then`, `or`, `filter`, `zip`, `ok_or`); module `result` (`is_ok`, `is_err`, `ok`, `err`, `unwrap_or`, `unwrap_or_else`, `map`, `map_err`, `and_then`, `or`) |
+| `@vesper-std/core` | `core/` | `min`, `max`, `clamp`, `swap`, `ordering_sign`, `reverse`, `then_cmp`; modules `option`, `result`, `mem`, `scratch`, `holding`, `pulse`, `txn`, `chorus`, `secret`, `fip`, `silicon`, `focus`, `pact`, `retry`, `iter`, `config`, `transition`, `anvil` |
 | `@vesper-std/collections` | `collections/` | module `btree`: `CacheBTree[K, V]` ordered map (`btree_new`, `insert`, `remove`, `get`, `contains_key`, `len`, `is_empty`, `clear`) with `btree_cursor` (`first`, `last`, `nth`, `lower_bound`, `cursor_first`, `entry`, `advance`, `range_into`); module `flat_table`: `FlatTable[K, V]` hash map; module `sets`: `OrderedSet[K]`, `FlatSet[K]`; module `radix_seq`: `RadixSeq[T]` with O(1) `freeze` snapshots |
-| `@vesper-std/fmt` | `fmt/` | `write_u64`, `write_i64`, `write_hex_u64`, `write_u64_radix`, `write_bool`, `write_bytes`, `parse_u64`, `parse_i64`, `parse_u64_radix` (`ParseIntError`), `fnv1a64`; module `text`: `push_u64`, `push_i64`, `push_hex_u64`, `push_u64_radix`, `push_bool` (append to a `String`), `u64_to_string`, `i64_to_string`, `parse_u64_str`, `parse_i64_str`, `parse_u64_radix_str` (from a `Str`) |
-| `@vesper-std/bytes` | `bytes/` | `read_u8`, `read_{u16,u32,u64,i64}_{le,be}` (an `Option`), `push_*` (append to a `ChunkSeq[u8]`), `put_*` (overwrite in a `Slice[u8]`, `false` when out of range); module `ascii`: ASCII byte constants by name (`SPACE`, `DIGIT_ZERO`, `OPEN_BRACE`, ...) |
+| `@vesper-std/fmt` | `fmt/` | `write_u64`, `write_i64`, `write_hex_u64`, `write_u64_radix`, `write_bool`, `write_bytes`, `parse_u64`, `parse_i64`, `parse_u64_radix` (`ParseIntError`), `fnv1a64`, `fmt` tag sugar; module `text`: `push_u64`, `push_i64`, `push_hex_u64`, `push_u64_radix`, `push_bool` (append to a `String`), `u64_to_string`, `i64_to_string`, `parse_u64_str`, `parse_i64_str`, `parse_u64_radix_str` (from a `Str`) |
+| `@vesper-std/bytes` | `bytes/` | `read_u8`, `read_{u16,u32,u64,i64}_{le,be}` (an `Option`), `push_*` (append to a `ChunkSeq[u8]`), `put_*` (overwrite in a `Slice[u8]`, `false` when out of range); module `ascii`: ASCII byte constants by name (`SPACE`, `DIGIT_ZERO`, `OPEN_BRACE`, ...); module `bits`: `bits` bitfield tag sugar; module `lit`: `Ipv4Addr`, `Regex`, and `hex`, `bytes`, `dur`, `ip`, `re` literal tag sugars |
 | `@vesper-std/cpu` | `cpu/` | CPU instructions under `eff [Ffi[StdCpu]]`, emitted by the native backend: `x86_cpuid`, `x86_has_rdrand`, `x86_rdtsc`, `x86_rdpmc`, `x86_rdrand64`, `x86_pause`, `aarch64_cntvct`, `aarch64_pmccntr`, `aarch64_pmevcntr`, `aarch64_rndr`, `aarch64_yield` |
 | `@vesper-std/toml` | `toml/` | `parse` (a `Doc`: the `toml` crate's tree with toml_edit's entry order and spans, or its exact error text) and `dump` (a canonical text form for differential tests) |
-| `@vesper-std/sugar` | `sugar/` | control-flow `sugar` (manuscript §7.5): `guard let PAT = e else { .. };` binds `PAT` for the rest of the block or leaves it; `when let PAT = e { .. }` runs the block only when `e` matches. Import them with `use @vesper-std/sugar::{guard, when};` |
+| `@vesper-std/sugar` | `sugar/` | control-flow, pipeline, SIMD lane, and telemetry `sugar` (manuscript §§7.5–7.8): `guard`, `when`, `while`, `defer`, `ensure`, `errdefer`, `pipe` (`|>`), `pipe_try` (`|?>`), `Vec4` with `vec_add` (`.+`), `vec_sub` (`.-`), `vec_mul` (`.*`), `vec_eq` (`.==`), `lanes`, `log`, and `trace_span` |
 | `@vesper-std/stream` | `stream/` | `Stream`, `EffStream`, `TryStream`, `IntoStream`, `Sink`, and the linear `Emit` effect. Includes pull sources, lazy adapters, terminal folds, and push handlers. |
 | `@vesper-std/arena` | `arena/` | `Arena[T]`: typed index arenas over one `ChunkSeq[T]` |
 | `@vesper-std/graph` | `graph/` | Compact directed index graphs |
@@ -23,7 +23,7 @@ ceiling.
 | `@vesper-std/intern` | `intern/` | `Interner`: each distinct string as a dense 32-bit `Symbol` |
 | `@vesper-std/sort` | `sort/` | Sorting over lent slices |
 | `@vesper-std/unicode` | `unicode/` | Unicode normalization and case mapping over UTF-8 bytes, from tables generated from the Unicode Character Database |
-| `@vesper-std/verify` | `verify/` | Mathematical integers for verification, and the `ghost_calc` and `while_verified` sugars |
+| `@vesper-std/verify` | `verify/` | Mathematical integers for verification, and the `ghost_calc`, `while_verified`, and `assert_because` sugars |
 | `@vesper-std/test` | `test/` | Assertion helpers for Vesper Anvil tests |
 | `@vesper-std/env` | `env/` | Process arguments, environment variables and current directory, over `StdEnv` |
 | `@vesper-std/fs` | `fs/` | Files and directories, over `StdFs` |
@@ -44,13 +44,15 @@ The channel operations rebind the same local after each protocol step.
 
 | Module | Declarations | Use |
 |---|---|---|
-| `@vesper-std/core::mem` | `emplace` | `emplace out frame.pkt { magic: m, crc: c };` initializes a named destination or field in source order. |
-| `@vesper-std/core::chorus` | `send`, `recv`, `close` | `send req on sink ch; recv reply from sink ch; close sink ch;` calls the channel's consuming methods. |
-| `@vesper-std/core::silicon` | `modify_reg` | `modify_reg inout uart.cr { .txe = 1, .rxe = 1 };` reads once, applies the word's setters in order and writes once. The register must support both operations. |
-| `@vesper-std/core::fip` | `morph` | `morph sink node { Color::Black(n) => Color::Red(n), other => other }` rebuilds a box. Use `@fip` to require reuse. |
-| `@vesper-std/core::pulse` | `par`, `within` | `par { a() } and { b() }` joins both children. `within d { work() } on_timeout { recover() }` requires a recovery arm. |
-| `@vesper-std/sync` | `holding_lock` | `holding_lock ticket = mutex { work() }` acquires a linear `MutexTicket` and unlocks before normal exit, early `return`, or `Fail::raise`. |
-| `@vesper-std/verify` | `ghost_calc`, `while_verified` | `ghost calc { a == b; <= c }` shares the middle term. `while c invariant p decreases d { step(); }` also accepts a loop with no `decreases` clause. |
+| `@vesper-std/sugar` | `guard`, `when`, `while`, `defer`, `ensure`, `errdefer`, `pipe`, `pipe_try`, `vec_add`, `vec_sub`, `vec_mul`, `vec_eq`, `lanes`, `log`, `trace_span` | Exit-aware `defer`, linear-checked `errdefer`, `ensure` guards, `\|>` / `\|?>` pipelines, `Vec4` `.+` / `.-` / `.*` / `.==` operators and `lanes` strip-mining, and `Telemetrable`-gated `log{ .. }` / `trace_span`. |
+| `@vesper-std/core::mem`, `@vesper-std/core::scratch` | `emplace`, `swap`, `scratch` | `emplace out frame.pkt { magic: m, crc: c };` initializes fields in source order; `swap inout a, inout b;` swaps in place; `scratch arena[4096] { .. }` scopes a bounded `ScratchArena`. |
+| `@vesper-std/core::holding`, `@vesper-std/sync` | `holding`, `holding_lifo`, `holding_lock` | `holding r = open() { .. }` releases any `Release` value; `holding_lifo g = acquire_lifo_guard(tag) { .. }` enforces `@lifo` guard order; `holding_lock ticket = mutex { work() }` unlocks on every exit path. |
+| `@vesper-std/core::pulse`, `@vesper-std/core::retry` | `par`, `within`, `race`, `retry` | `par { a() } and { b() }` joins both children; `within d { work() } on_timeout { recover() }` and `race{ timeout d => fb, primary => work() }` handle `Cancel` locally; `retry n backoff d { .. }` retries `Result` bodies. |
+| `@vesper-std/core::chorus`, `@vesper-std/core::txn` | `send`, `recv`, `close`, `transact` | `send req on sink ch; recv reply from sink ch; close sink ch;` steps linear channels; `transact inout s { .. }` snapshots `copy` state and restores on `Fail`. |
+| `@vesper-std/core::secret`, `@vesper-std/core::silicon`, `@vesper-std/core::fip` | `ct_if`, `modify_reg`, `morph` | `ct_if mask { a } else { b }` selects branchlessly; `modify_reg inout uart.cr { .txe = 1, .rxe = 1 };` coalesces one read and write; `morph sink node { .. }` rewrites boxes in place under `@fip`. |
+| `@vesper-std/core::{focus, pact, iter, config, transition, anvil}` | `focus`, `using`, `any`, `all`, `sum`, `count`, `collect`, `max`, `update`, `transition`, `test`, `prop` | Disjoint field sub-borrows, expression-scoped `using model`, allocation-free fold/collection tags, `copy` struct updates, typestate transitions, and test/property item sugars. |
+| `@vesper-std/bytes::{bits, lit}`, `@vesper-std/fmt` | `bits`, `hex`, `bytes`, `dur`, `ip`, `re`, `fmt` | Packed bitfields, byte/capacity/duration/IPv4/regex literal tags, and `fmt{ inout dst; .. }` / `fmt{ new; .. }` formatting. |
+| `@vesper-std/verify` | `ghost_calc`, `while_verified`, `assert_because` | `ghost calc { a == b; <= c }` chains `@0` equalities and bounds; `while c invariant p decreases d { .. }` checks invariants and variants; `assert p because lemma;` attaches a proof witness. |
 
 A local destination needs an explicit type and exclusive storage.
 

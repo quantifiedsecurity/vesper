@@ -1,0 +1,104 @@
+// Stage 2 breadth probe for the Chapter 7.6–7.8 standard library sugar catalog:
+// `holding_lifo`, `race`, `lanes`, and the literal validators `hex`, `bytes`,
+// `dur`, `ip`, and `re`.
+// deps: @vesper-std/core @vesper-std/sugar @vesper-std/bytes
+// fuel: 18446744073709551615
+// expect: 15
+use @vesper-std/bytes::lit::{bytes, dur, hex, ip, ipv4_to_u32_be, re, regex_is_match};
+use @vesper-std/core::holding::{acquire_lifo_guard, holding_lifo};
+use @vesper-std/core::pulse::{Cancel, Clock, race};
+use @vesper-std/sugar::{lanes, vec4_sum};
+
+const BIT_LIFO: u64 = 1;
+const BIT_RACE: u64 = 2;
+const BIT_LANES: u64 = 4;
+const BIT_LITS: u64 = 8;
+
+fn check_lifo(early: bool) -> u64 {
+    holding_lifo outer = acquire_lifo_guard(19) {
+        holding_lifo inner = acquire_lifo_guard(23) {
+            if early {
+                return wrapping_add(outer.token, inner.token);
+            }
+            wrapping_add(outer.token, inner.token)
+        }
+    }
+}
+
+fn check_race(primary_wins: bool, deadline_ticks: u64) -> (u64, u64) {
+    let (outcome, _) = handle Clock state tick = 0u64 in {
+        race{
+            primary {
+                Cancel::check();
+                if primary_wins {
+                    Option::Some((42u64, 0u64))
+                } else {
+                    Option::None
+                }
+            };
+            fallback {
+                Cancel::check();
+                (17u64, 1u64)
+            };
+            timeout deadline_ticks.ms() => {
+                (99u64, 0u64)
+            }
+        }
+    } with {
+        return (winner, tick) => (winner, tick),
+        now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+    };
+    outcome
+}
+
+fn main() -> u64 {
+    let mut mask: u64 = 0;
+
+    if check_lifo(false) == 42 && check_lifo(true) == 42 {
+        mask = mask | BIT_LIFO;
+    }
+
+    let (r1, fb1) = check_race(true, 5);
+    let (r2, fb2) = check_race(false, 5);
+    let (r3, fb3) = check_race(true, 1);
+    if r1 == 42 && fb1 == 0 && r2 == 17 && fb2 == 1 && r3 == 99 && fb3 == 0 {
+        mask = mask | BIT_RACE;
+    }
+
+    let mut data = ChunkSeq::new[u64]();
+    for i in 1..8 {
+        data.push(i);
+    }
+    let mut vec_sum: u64 = 0;
+    let mut rem_sum: u64 = 0;
+    lanes v in data.as_slice() {
+        vec_sum = wrapping_add(vec_sum, vec4_sum(v));
+    } remainder(rem) {
+        rem_sum = wrapping_add(rem_sum, rem);
+    }
+    if vec_sum == 10 && rem_sum == 18 {
+        mask = mask | BIT_LANES;
+    }
+
+    let hex_ok = match hex"5653 5031_00ff" {
+        Option::Some(buf) => buf.len() == 6 && buf.try_get(5) == Option::Some(0xff),
+        Option::None => false,
+    };
+    let bytes_ok = bytes"4KiB" == Option::Some(4096) && bytes"99ZZ" == Option::None;
+    let dur_ok = dur"10ms" == Option::Some(10000000) && dur"5days" == Option::None;
+    let ip_ok = match ip"10.0.0.1" {
+        Option::Some(addr) => ipv4_to_u32_be(addr) == 0x0a000001,
+        Option::None => false,
+    };
+    let re_ok = match re"^[a-z_][a-z0-9_]+$" {
+        Option::Some(rx) =>
+            regex_is_match(in rx, in "wal_01".as_bytes())
+                && !regex_is_match(in rx, in "9bad".as_bytes()),
+        Option::None => false,
+    };
+    if hex_ok && bytes_ok && dur_ok && ip_ok && re_ok {
+        mask = mask | BIT_LITS;
+    }
+
+    mask
+}

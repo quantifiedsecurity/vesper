@@ -1,0 +1,526 @@
+// Parallel code generation after function and handler indices are fixed.
+// Records in the plan and IR are immutable and live across the pool
+// barrier. Each worker has private vector headers, interners, code, helper
+// caches and allocation state. No worker defines a module function.
+use @vesper/check-data::util::{
+    copy_seq,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    stage2_heap_room,
+    stage2_lanes,
+    stage2_release_map,
+    stage2_scratch_map,
+    u32_at,
+    u64_at,
+    u8_at,
+};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, PathRow, PoolRow, Program};
+use self::enc::{sleb, uleb};
+use self::err::WErr;
+use self::host::Host;
+use self::ir::{
+    CallRow,
+    EffDecl,
+    EffInst,
+    ExprFact,
+    Facts,
+    FnInfo,
+    GenRow,
+    Ir,
+    IrLocal,
+    IrParam,
+    OpDecl,
+    Pair,
+    ParamRow,
+    Sig,
+};
+use self::lower::{Emission, ImmediateForm, L, worker_lowerer};
+use self::plan::{CallTarget, Cx, HClause, Handler, Inst, Plan, SlotSources};
+use self::preview3::AsyncIo;
+
+fn copy_program(in src: Program) -> Program {
+    Program {
+        fns: copy_seq[FnRow](in src.fns),
+        blocks: copy_seq[BlockRow](in src.blocks),
+        insts: copy_seq[InstRow](in src.insts),
+        ops: copy_seq[u64](in src.ops),
+        tags: copy_seq[u8](in src.tags),
+        paths: copy_seq[PathRow](in src.paths),
+        path_syms: copy_seq[u32](in src.path_syms),
+        pool: copy_seq[PoolRow](in src.pool),
+    }
+}
+
+fn copy_ir(in src: Ir) -> Ir {
+    Ir {
+        program: copy_program(in src.program),
+        fns: copy_seq[FnInfo](in src.fns),
+        fn_params: copy_seq[IrParam](in src.fn_params),
+        fn_locals: copy_seq[IrLocal](in src.fn_locals),
+        value_tys: copy_seq[u32](in src.value_tys),
+        place_defs: copy_seq[u32](in src.place_defs),
+        by_name: copy_seq[u32](in src.by_name),
+    }
+}
+
+fn copy_facts(in src: Facts) -> Facts {
+    Facts {
+        builder_heap: src.builder_heap,
+        plugin: src.plugin,
+        stack_switching: src.stack_switching,
+        wasip3: src.wasip3,
+        operation_slots: src.operation_slots,
+        threads: src.threads,
+        max_pages: src.max_pages,
+        max_functions: src.max_functions,
+        max_instructions: src.max_instructions,
+        entry: src.entry,
+        trace_active: src.trace_active,
+        builtin_region: src.builtin_region,
+        heap_profile: src.heap_profile,
+        exports: copy_seq[u32](in src.exports),
+        caps: copy_seq[u32](in src.caps),
+        sigs: copy_seq[Sig](in src.sigs),
+        gens: copy_seq[GenRow](in src.gens),
+        params: copy_seq[ParamRow](in src.params),
+        effs: copy_seq[EffInst](in src.effs),
+        arg_tys: copy_seq[u32](in src.arg_tys),
+        fn_sig: copy_seq[u32](in src.fn_sig),
+        decls: copy_seq[EffDecl](in src.decls),
+        gen_syms: copy_seq[u32](in src.gen_syms),
+        ops: copy_seq[OpDecl](in src.ops),
+        eff_by_sym: copy_seq[u32](in src.eff_by_sym),
+        calls: copy_seq[CallRow](in src.calls),
+        pairs: copy_seq[Pair](in src.pairs),
+        exprs: copy_seq[ExprFact](in src.exprs),
+        free: copy_seq[u32](in src.free),
+        hops: copy_seq[u64](in src.hops),
+    }
+}
+
+fn copy_slots(in src: SlotSources) -> SlotSources {
+    SlotSources { ids: copy_seq[u32](in src.ids), names: copy_seq[u32](in src.names) }
+}
+
+fn copy_plan(in src: Plan) -> Plan {
+    Plan {
+        slots: copy_slots(in src.slots),
+        insts: copy_seq[Inst](in src.insts),
+        vkeys: copy_seq[u32](in src.vkeys),
+        vvals: copy_seq[u32](in src.vvals),
+        by_key: copy_seq[u32](in src.by_key),
+        calls: copy_seq[CallTarget](in src.calls),
+        labels: copy_seq[u32](in src.labels),
+        keys: copy_seq[u32](in src.keys),
+        max_arity: src.max_arity,
+        host: copy_seq[u8](in src.host),
+        handlers: copy_seq[Handler](in src.handlers),
+        clauses: copy_seq[HClause](in src.clauses),
+        slot_effects: copy_seq[u32](in src.slot_effects),
+        handler_words: copy_seq[u32](in src.handler_words),
+    }
+}
+
+fn copy_async(in src: AsyncIo) -> AsyncIo {
+    AsyncIo {
+        enabled: src.enabled,
+        set_new: src.set_new,
+        set_wait: src.set_wait,
+        set_drop: src.set_drop,
+        join: src.join,
+        timer: src.timer,
+        cancel_task: src.cancel_task,
+        drop_task: src.drop_task,
+        cancel_read: src.cancel_read,
+        stream_new: src.stream_new,
+        cli_read: src.cli_read,
+        cli_drop: src.cli_drop,
+        fs_read: src.fs_read,
+        fs_drop: src.fs_drop,
+    }
+}
+
+fn copy_host(in src: Host) -> Host {
+    Host {
+        builder_heap: src.builder_heap,
+        p3: copy_async(in src.p3),
+        command_status_global: src.command_status_global,
+        i_receipt: src.i_receipt,
+        i_foreign: src.i_foreign,
+        i_foreign_next: src.i_foreign_next,
+        i_clock: src.i_clock,
+        clock_slot: src.clock_slot,
+        trace_slot: src.trace_slot,
+        trace: src.trace,
+        stdout_slot: src.stdout_slot,
+        stdin_slot: src.stdin_slot,
+        i_stdin: src.i_stdin,
+        i_read_stream: src.i_read_stream,
+        i_subscribe_input: src.i_subscribe_input,
+        i_subscribe_duration: src.i_subscribe_duration,
+        i_poll: src.i_poll,
+        i_drop_pollable: src.i_drop_pollable,
+        i_drop_input: src.i_drop_input,
+        i_drop_error: src.i_drop_error,
+        env: src.env,
+        fs: src.fs,
+        i_args: src.i_args,
+        i_environ: src.i_environ,
+        i_cwd: src.i_cwd,
+        i_preopens: src.i_preopens,
+        i_open_at: src.i_open_at,
+        i_read: src.i_read,
+        i_write: src.i_write,
+        i_stat: src.i_stat,
+        i_stat_at: src.i_stat_at,
+        i_sync: src.i_sync,
+        i_mkdir: src.i_mkdir,
+        i_rmdir: src.i_rmdir,
+        i_unlink: src.i_unlink,
+        i_rename: src.i_rename,
+        i_readdir: src.i_readdir,
+        i_read_entry: src.i_read_entry,
+        i_drop_desc: src.i_drop_desc,
+        i_drop_stream: src.i_drop_stream,
+        i_stdout: src.i_stdout,
+        i_stderr: src.i_stderr,
+        i_write_stream: src.i_write_stream,
+        i_drop_out_stream: src.i_drop_out_stream,
+        ret_area: src.ret_area,
+        misc: src.misc,
+        err_table: src.err_table,
+        preopen_table: src.preopen_table,
+        names: src.names,
+        slots: src.slots,
+        fns: copy_seq[u32](in src.fns),
+        abi_top: src.abi_top,
+        abi_base: src.abi_base,
+        worker_returns: src.worker_returns,
+        abi_lo_global: src.abi_lo_global,
+        mirror_end_global: src.mirror_end_global,
+        ret_global: src.ret_global,
+    }
+}
+
+fn copy_context(in src: Cx) -> Cx {
+    Cx {
+        names: src.names.deep_clone_in_heap(),
+        types: src.types.deep_clone_in_heap(),
+        world: src.world.worker_snapshot(),
+        known: src.known,
+        facts: copy_facts(in src.facts),
+        ir: copy_ir(in src.ir),
+        syms: src.syms,
+    }
+}
+
+// The prefix fixes the common sequence helpers and Option scratch in their
+// normal order. Small modules stay on the direct path.
+pub const DIRECT_PREFIX: u64 = 256;
+const MIN_INSTANCES: u64 = 1024;
+const EMIT_BYTES: u64 = 640 * 1024 * 1024;
+const LARGE_INSTANCES: u64 = 20 * 1024;
+const LARGE_EMIT_BYTES: u64 = EMIT_BYTES * 2;
+const BODY_HEADROOM: u64 = 64 * 1024 * 1024;
+const CODE_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_FIXUPS: u64 = 65536;
+
+// All retained vectors have scalar elements and fixed capacity. They may
+// not grow inside an instance's scratch lifetime. Repeated offsets denote
+// an instance which needs direct lowering on the coordinator.
+struct Batch {
+    code: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    counts: ChunkSeq[u64],
+    fix_ends: ChunkSeq[u64],
+    positions: ChunkSeq[u64],
+    operands: ChunkSeq[u32],
+    arities: ChunkSeq[u64],
+    forms: ChunkSeq[u8],
+}
+
+fn batch_new(capacity: u64, code_bytes: u64) -> Batch {
+    let mut ends = ChunkSeq::with_capacity[u64](capacity +% 1);
+    let mut fix_ends = ChunkSeq::with_capacity[u64](capacity +% 1);
+    ends.push(0);
+    fix_ends.push(0);
+    Batch {
+        code: ChunkSeq::with_capacity[u8](code_bytes),
+        ends,
+        counts: ChunkSeq::with_capacity[u64](capacity),
+        fix_ends,
+        positions: ChunkSeq::with_capacity[u64](MAX_FIXUPS),
+        operands: ChunkSeq::with_capacity[u32](MAX_FIXUPS),
+        arities: ChunkSeq::with_capacity[u64](MAX_FIXUPS),
+        forms: ChunkSeq::with_capacity[u8](MAX_FIXUPS),
+    }
+}
+
+struct Inputs {
+    src: L,
+    next: Atomic[u64],
+}
+
+struct Completed {
+    indices: ChunkSeq[u64],
+    batch: Batch,
+}
+
+copy struct Position {
+    part: u64,
+    local: u64,
+}
+
+pub struct Batches {
+    positions: ChunkSeq[Position],
+    parts: ChunkSeq[Batch],
+    // Reuse the resolved immediates across buffered bodies.
+    values: ChunkSeq[u64],
+}
+
+pub fn empty_batches() -> Batches {
+    Batches {
+        positions: ChunkSeq::new[Position](),
+        parts: ChunkSeq::new[Batch](),
+        values: ChunkSeq::new[u64](),
+    }
+}
+
+// A speculative error may refer to an uncommitted helper. Replay just
+// that instance and report the direct diagnostic, in declaration order.
+fn attempt(inout worker: L, inst: Inst) -> ChunkSeq[u8] {
+    let mut refusal = ChunkSeq::new[u8]();
+    handle Fail[WErr] in {
+        worker.function(inst, inout refusal)
+    } with {
+        return body => body,
+        raise(_problem, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn emit_part(in inputs: Inputs, _part: u64) -> Option[Completed] {
+    if stage2_heap_room() < EMIT_BYTES -% BODY_HEADROOM {
+        return Option::None;
+    }
+    let ctx = copy_context(in inputs.src.ctx);
+    let plan = copy_plan(in inputs.src.plan);
+    let host = copy_host(in inputs.src.host);
+    let mut worker = worker_lowerer(in inputs.src, sink ctx, sink plan, sink host);
+    let known_names = worker.ctx.names.len();
+    let known_types = worker.ctx.types.nodes.len();
+    let n = worker.plan.insts.len();
+    // In the worst case this worker can claim the entire queue. Reserve
+    // scalar metadata before the first per-function rewind.
+    let capacity = n -% DIRECT_PREFIX;
+    let mut indices = ChunkSeq::with_capacity[u64](capacity);
+    let code_bytes = if n > LARGE_INSTANCES {
+        CODE_BYTES *% 2
+    } else {
+        CODE_BYTES
+    };
+    let mut batch = batch_new(capacity, code_bytes);
+    // Retain completed bodies even if the worker fills its arena. Check
+    // before claiming a new instance so other workers can still take it.
+    while stage2_heap_room() >= BODY_HEADROOM {
+        let i = inputs.next.fetch_add(1, MemoryOrder::Relaxed);
+        if i >= n {
+            break;
+        }
+        indices.push(i);
+        let floor = stage2_heap_mark();
+        let symbols = worker.ctx.names.len();
+        let nodes = worker.ctx.types.nodes.len();
+        let rows = worker.ctx.types.rows.len();
+        let effects = worker.ctx.types.effs_len();
+        let inst = worker.plan.inst(i);
+        worker.emission = Emission::Buffered;
+        worker.instructions = 0;
+        let body = attempt(inout worker, inst);
+        // An unrecognized module mutation invalidates the entire snapshot.
+        if !worker.builder.funcs.is_empty()
+            || !worker.builder.types.is_empty()
+            || !worker.builder.data.is_empty()
+            || !worker.builder.globals.is_empty()
+            || !worker.builder.table.is_empty()
+            || !worker.builder.declared.is_empty()
+        {
+            return Option::None;
+        }
+        let unchanged = worker.ctx.names.len() == symbols
+            && worker.ctx.types.nodes.len() == nodes
+            && worker.ctx.types.rows.len() == rows
+            && worker.ctx.types.effs_len() == effects;
+        // A failed earlier body can have interned new local IDs. Only
+        // operands from the coordinator's snapshot may cross the barrier.
+        for fix in worker.cur_fn.fixups.as_slice() {
+            if fix.form == ImmediateForm::IndirectType {
+                // Only the arity is needed for a signature.
+                continue;
+            }
+            let limit = if fix.form == ImmediateForm::EqualityCall {
+                known_types
+            } else {
+                known_names
+            };
+            if widen_u64(fix.operand) >= limit {
+                worker.emission = Emission::Retry;
+                break;
+            }
+        }
+        // CPS finalization can insert a prologue in front of an immediate.
+        // Reproduce all interning and CPS edits on the direct path.
+        if unchanged
+            && worker.emission == Emission::Buffered
+            && !body.is_empty()
+            && !worker.cur_fn.cps.active
+            && body.len() <= code_bytes -% batch.code.len()
+            && worker.cur_fn.fixups.len() <= MAX_FIXUPS -% batch.positions.len()
+        {
+            let header = body.len() -% worker.cur_fn.code.bytes.len();
+            let base = batch.code.len() +% header;
+            for fix in worker.cur_fn.fixups.as_slice() {
+                batch.positions.push(base +% fix.at);
+                batch.operands.push(fix.operand);
+                batch.arities.push(fix.arity);
+                batch.forms.push(fix.form);
+            }
+            batch.code.extend(in body.as_slice());
+        }
+        batch.ends.push(batch.code.len());
+        batch.fix_ends.push(batch.positions.len());
+        batch.counts.push(worker.instructions);
+        if unchanged {
+            stage2_heap_reset(floor);
+        }
+    }
+    Option::Some(Completed { indices, batch })
+}
+
+fn copy_batch(in src: Batch) -> Batch {
+    Batch {
+        code: copy_seq[u8](in src.code),
+        ends: copy_seq[u64](in src.ends),
+        counts: copy_seq[u64](in src.counts),
+        fix_ends: copy_seq[u64](in src.fix_ends),
+        positions: copy_seq[u64](in src.positions),
+        operands: copy_seq[u32](in src.operands),
+        arities: copy_seq[u64](in src.arities),
+        forms: copy_seq[u8](in src.forms),
+    }
+}
+
+pub fn emit_batches(sink src: L) -> (L, Batches) {
+    let width = stage2_lanes();
+    let count = src.plan.insts.len();
+    let bytes = if count > LARGE_INSTANCES {
+        LARGE_EMIT_BYTES
+    } else {
+        EMIT_BYTES
+    };
+    if width <= 1 || count < MIN_INSTANCES || stage2_heap_room() / width <= bytes {
+        return (src, empty_batches());
+    }
+    // The cursor allocates work only. Publication of results uses the
+    // map barrier, and the caller still defines functions in plan order.
+    let inputs = Inputs { src, next: Atomic::new(DIRECT_PREFIX) };
+    let (completed, ceiling) = stage2_scratch_map[Inputs, Completed](
+        in inputs,
+        width,
+        bytes,
+        emit_part,
+    );
+    // A worker can decline after claiming work. The sentinel leaves all
+    // of its instances on the direct path, including its last claim.
+    let mut positions = ChunkSeq::new[Position]();
+    positions.resize(count -% DIRECT_PREFIX, Position { part: width, local: 0 });
+    let mut parts = ChunkSeq::with_capacity[Batch](width);
+    for i in 0..width {
+        if let Option::Some(slot) = completed.try_get(i) {
+            if let Option::Some(job) = slot {
+                let part = parts.len();
+                for local in 0..job.indices.len() {
+                    let index = u64_at(in job.indices, local) -% DIRECT_PREFIX;
+                    let _ = positions.try_set(index, Position { part, local });
+                }
+                parts.push(sink copy_batch(in job.batch));
+            }
+        }
+    }
+    stage2_release_map(ceiling);
+    (inputs.src, Batches { positions, parts, values: ChunkSeq::new[u64]() })
+}
+
+fn materialize(
+    inout dst: L,
+    inout values: ChunkSeq[u64],
+    in batch: Batch,
+    index: u64,
+    key: u32,
+) -> bool eff [Fail[WErr]] {
+    let start = u64_at(in batch.ends, index);
+    let end = u64_at(in batch.ends, index +% 1);
+    let count = u64_at(in batch.counts, index);
+    if start == end || count > dst.max_instructions -% dst.instructions {
+        return false;
+    }
+    let func = dst.func_of(key);
+    let first = u64_at(in batch.fix_ends, index);
+    let last = u64_at(in batch.fix_ends, index +% 1);
+    if first == last {
+        let body_at = dst.builder.bodies.len();
+        dst.builder.bodies.extend(in batch.code[start..end]);
+        dst.builder.finish_body(func, body_at);
+    } else {
+        // Resolve in emission order before starting the new body. Binding
+        // an equality operation or trampoline can append a helper body.
+        values.clear();
+        values.reserve(last -% first);
+        for i in first..last {
+            let operand = u32_at(in batch.operands, i);
+            let form = u8_at(in batch.forms, i);
+            if form == ImmediateForm::EqualityCall {
+                values.push(widen_u64(dst.eq_fn(operand)));
+            } else if form == ImmediateForm::TrampolineSlot {
+                values.push(widen_u64(dst.trampoline(operand, u64_at(in batch.arities, i))));
+            } else if form == ImmediateForm::IndirectType {
+                values.push(widen_u64(dst.indirect_type(u64_at(in batch.arities, i))));
+            } else {
+                values.push(dst.literal_value(operand, form));
+            }
+        }
+        let body_at = dst.builder.bodies.len();
+        let mut at = start;
+        for i in first..last {
+            let pos = u64_at(in batch.positions, i);
+            let value = u64_at(in values, i -% first);
+            dst.builder.bodies.extend(in batch.code[at..pos]);
+            let form = u8_at(in batch.forms, i);
+            if form == ImmediateForm::EqualityCall || form == ImmediateForm::IndirectType {
+                uleb(inout dst.builder.bodies, value);
+            } else {
+                sleb(inout dst.builder.bodies, wrapping_i64(value));
+            }
+            at = pos +% 1;
+        }
+        dst.builder.bodies.extend(in batch.code[at..end]);
+        dst.builder.finish_body(func, body_at);
+    }
+    dst.instructions = dst.instructions +% count;
+    true
+}
+
+pub fn define_buffered(
+    inout dst: L,
+    inout batches.{values, positions, parts}: Batches,
+    index: u64,
+    key: u32,
+) -> bool eff [Fail[WErr]] {
+    if index >= DIRECT_PREFIX {
+        if let Option::Some(at) = batches.positions.try_get(index -% DIRECT_PREFIX) {
+            if let Option::Some(batch) = batches.parts.try_get(at.part) {
+                return materialize(inout dst, inout batches.values, in batch, at.local, key);
+            }
+        }
+    }
+    false
+}

@@ -94,6 +94,7 @@ use self::success::put_macro_success;
 use self::surface::{compose_maps, project_regions, sugar_error};
 
 pub use @vesper/front::shader_source::{ShaderSourceError, ShaderSourceSpan, shader_source_spans};
+pub use self::wasm::{WasmMacroSpec, finish_wasm_macro, prepare_wasm_macro, reject_wasm_execution};
 
 // `CompileLimits::default()`.
 const MAX_SOURCE_BYTES: u64 = 131072;
@@ -146,7 +147,7 @@ pub struct ForgeRun {
     pub manifest: ChunkSeq[u8],
 }
 
-fn declined_run() -> ForgeRun {
+pub fn declined_run() -> ForgeRun {
     ForgeRun {
         declined: true,
         stdout: ChunkSeq::new[u8](),
@@ -156,7 +157,7 @@ fn declined_run() -> ForgeRun {
 }
 
 // The `Stage`s of src/forge_frontend/mod.rs a rejection here names.
-copy enum Stage {
+pub copy enum Stage {
     StageParse,
     StageResource,
     StageUnsupported,
@@ -177,16 +178,16 @@ fn stage_name(stage: Stage) -> Str {
 // A rejected input: the stage and message, the source the digest is of (none
 // when the source was not read), and the one diagnostic a macro parse error
 // carries (`FORGE_PARSE` over a span).
-struct Rejection {
-    stage: Stage,
-    message: ChunkSeq[u8],
-    has_source: bool,
-    has_span: bool,
-    start: u64,
-    end: u64,
+pub struct Rejection {
+    pub stage: Stage,
+    pub message: ChunkSeq[u8],
+    pub has_source: bool,
+    pub has_span: bool,
+    pub start: u64,
+    pub end: u64,
 }
 
-fn rejection(stage: Stage, in message: Slice[u8]) -> Rejection {
+pub fn rejection(stage: Stage, in message: Slice[u8]) -> Rejection {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     text.extend(in message);
     Rejection { stage, message: text, has_source: false, has_span: false, start: 0, end: 0 }
@@ -222,7 +223,7 @@ fn put_rejected(inout out_: ChunkSeq[u8], in r: Rejection, in source: Slice[u8])
 
 // The run that ends in `r`: `check` writes the JSON, every action returns
 // the message as the error.
-fn rejected_run(check: bool, in r: Rejection, in source: Slice[u8]) -> ForgeRun {
+pub fn rejected_run(check: bool, in r: Rejection, in source: Slice[u8]) -> ForgeRun {
     let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if check {
         put_rejected(inout stdout, in r, in source);
@@ -233,10 +234,10 @@ fn rejected_run(check: bool, in r: Rejection, in source: Slice[u8]) -> ForgeRun 
 }
 
 // What `read_regular` finds: the bytes, or the rejection.
-struct Read {
-    ok: bool,
-    bytes: ChunkSeq[u8],
-    rejection: Rejection,
+pub struct Read {
+    pub ok: bool,
+    pub bytes: ChunkSeq[u8],
+    pub rejection: Rejection,
 }
 
 fn read_failed(stage: Stage, in message: Slice[u8]) -> Read {
@@ -260,7 +261,7 @@ fn io_failure(e: IoError) -> ChunkSeq[u8] {
 // `read_regular` of src/forge_commands.rs: a regular file (not a final
 // symbolic link), opened without following one, at most `max` bytes, UTF-8.
 // (The handlers answer with a byte sequence: a tag and the bytes or the text.)
-fn read_regular(in path: Slice[u8], max: u64) -> Read eff [Ffi[StdFs]] {
+pub fn read_regular(in path: Slice[u8], max: u64) -> Read eff [Ffi[StdFs]] {
     let probe = handle Fail[IoError] in {
         let meta = symlink_metadata_path(in path);
         let mut note: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -345,7 +346,7 @@ fn same_node_text(in doc: Doc, a: u64, b: u64) -> bool {
     same_bytes(in left.as_slice(), in right.as_slice())
 }
 
-fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+pub fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -778,17 +779,35 @@ pub fn forge_frontend(
     has_policy: bool,
     in policy_bytes: Slice[u8],
 ) -> ForgeRun {
+    forge_frontend_with_original(
+        action,
+        in original.as_slice(),
+        in original,
+        in package,
+        has_policy,
+        in policy_bytes,
+    )
+}
+
+pub fn forge_frontend_with_original(
+    action: u32,
+    in provenance_original: Slice[u8],
+    in source_bytes: ChunkSeq[u8],
+    in package: Slice[u8],
+    has_policy: bool,
+    in policy_bytes: Slice[u8],
+) -> ForgeRun {
     let check = action == ACTION_CHECK;
-    if original.len() > MAX_SOURCE_BYTES {
+    if source_bytes.len() > MAX_SOURCE_BYTES {
         let r = rejection(Stage::StageResource, in FILE_BYTE_LIMIT.as_bytes());
         return rejected_run(check, in r, in "".as_bytes());
     }
     if has_policy && policy_bytes.len() > MAX_POLICY_BYTES {
-        return policy_rejection(check, in FILE_BYTE_LIMIT, in original.as_slice());
+        return policy_rejection(check, in FILE_BYTE_LIMIT, in provenance_original);
     }
     let policy = if has_policy {
         let doc = parse(in policy_bytes);
-        match policy_stage(check, in doc, in policy_bytes, in package, in original.as_slice()) {
+        match policy_stage(check, in doc, in policy_bytes, in package, in provenance_original) {
             PolicyStage::StageStop(run) => return run,
             PolicyStage::StageGo => {},
         }
@@ -797,16 +816,16 @@ pub fn forge_frontend(
         if package.is_empty() || package.len() > MAX_PACKAGE_BYTES {
             let mut r = rejection(Stage::StageConfig, in MSG_INVALID_CONFIGURATION.as_bytes());
             r.has_source = true;
-            return rejected_run(check, in r, in original.as_slice());
+            return rejected_run(check, in r, in provenance_original);
         }
         Option::None
     };
-    if has_text(in original.as_slice(), in "sugar") && may_declare_sugar(in original) {
-        match expand_for_forge(in original) {
+    if has_text(in source_bytes.as_slice(), in "sugar") && may_declare_sugar(in source_bytes) {
+        match expand_for_forge(in source_bytes) {
             Result::Err(d) => {
                 let mut stdout = ChunkSeq::new[u8]();
                 if check {
-                    sugar_error(inout stdout, in original.as_slice(), in d);
+                    sugar_error(inout stdout, in provenance_original, in d);
                 }
                 return ForgeRun {
                     declined: false,
@@ -825,7 +844,7 @@ pub fn forge_frontend(
                     action,
                     in package,
                     in policy,
-                    in original.as_slice(),
+                    in provenance_original,
                     in masked.as_slice(),
                     in maps,
                     sink regions,
@@ -839,8 +858,8 @@ pub fn forge_frontend(
         action,
         in package,
         in policy,
-        in original.as_slice(),
-        in original.as_slice(),
+        in provenance_original,
+        in source_bytes.as_slice(),
         in empty,
         ChunkSeq::new[ForgeRegion](),
     )

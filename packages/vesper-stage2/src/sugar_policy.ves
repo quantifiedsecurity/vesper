@@ -24,6 +24,7 @@ use @vesper/place-ir-lower::ops::{resolve_seq_call, seq_arg_pass, seq_may_fail};
 use @vesper/place-ir::codes::Lit;
 use self::codegen_policy::{CodegenBounds, permits_codegen_row};
 use self::collect::lower_effects;
+use self::expr_marks::marked;
 use self::facts::children;
 
 const EXPR_NAME: u8 = 2;
@@ -245,15 +246,47 @@ pub fn resolve_rows(
     true
 }
 
+fn copy_span(span: PolicySpan) -> PolicySpan {
+    PolicySpan { file: span.file, start: span.start, end: span.end }
+}
+
+// The front end rewinds the source arena after this copy. Sequence
+// elements that are records (including their nested spans) need new
+// cells as well as new sequence storage on the Wasm heap.
 pub fn copy_inputs(in src: PolicyInputs) -> PolicyInputs {
     let mut r#out = empty_inputs();
-    r#out.policies.regions.extend(in src.policies.regions.as_slice());
-    r#out.policies.holes.extend(in src.policies.holes.as_slice());
-    r#out.policies.places.extend(in src.policies.places.as_slice());
+    for region in src.policies.regions.as_slice() {
+        r#out.policies.regions.push(PolicyRegion {
+            span: copy_span(region.span),
+            first_hole: region.first_hole,
+            hole_count: region.hole_count,
+            first_place: region.first_place,
+            place_count: region.place_count,
+            emits_start: region.emits_start,
+            emits_end: region.emits_end,
+            call: copy_span(region.call),
+            rule_start: region.rule_start,
+            rule_end: region.rule_end,
+            author_module: region.author_module,
+            caller_module: region.caller_module,
+        });
+    }
+    for hole in src.policies.holes.as_slice() {
+        r#out.policies.holes.push(copy_span(hole));
+    }
+    for place in src.policies.places.as_slice() {
+        r#out.policies.places.push(PolicyPlace { span: copy_span(place.span), floor: place.floor });
+    }
+    r#out.policies.emitted_text.extend(in src.policies.emitted_text.as_slice());
     r#out.rows.extend(in src.rows.as_slice());
     r#out.module_files.extend(in src.module_files.as_slice());
     r#out.file_bases.extend(in src.file_bases.as_slice());
-    r#out.generated.extend(in src.generated.as_slice());
+    for policy in src.generated.as_slice() {
+        r#out.generated.push(GeneratedPolicy {
+            module: policy.module,
+            bounds: CodegenBounds { step: policy.bounds.step, ceiling: policy.bounds.ceiling },
+        });
+    }
     r#out
 }
 
@@ -1024,10 +1057,10 @@ fn unresolved_operation(in src: PolicyInputs, site: PolicySpan) -> u64 {
 // in parameter of non-copy function type is lent until the call returns.
 // Check the resolved signature and the actual argument index. A spelling
 // or a matching function type on its own cannot certify the loan.
-fn lent_argument(in ctx: Ctx, in a: IrAst, id: u64, in checked_calls: Slice[bool]) -> bool {
+fn lent_argument(in ctx: Ctx, in a: IrAst, id: u64, in checked_calls: ChunkSeq[u64]) -> bool {
     for i in 0..a.exs.len() {
         let call = a.ex(i);
-        if call.kind != IR_CALL || !checked_calls.try_get(i).unwrap_or(false) {
+        if call.kind != IR_CALL || !marked(in checked_calls, i) {
             continue;
         }
         let callee = a.ex(call.a);
@@ -1065,7 +1098,7 @@ fn caller_block_closure(
     in src: PolicyInputs,
     site: PolicySpan,
     id: u64,
-    in checked_calls: ChunkSeq[bool],
+    in checked_calls: ChunkSeq[u64],
 ) -> bool {
     let closure = a.ex(id);
     if closure.n != 0 || closure.m != 0 || closure.c >= a.exs.len() {
@@ -1086,7 +1119,7 @@ fn caller_block_closure(
     if !contains(site, block) || authored_operation(in src.policies, block) {
         return false;
     }
-    if lent_argument(in ctx, in a, id, in checked_calls.as_slice()) {
+    if lent_argument(in ctx, in a, id, in checked_calls) {
         return true;
     }
     for i in 0..a.exs.len() {
@@ -1142,7 +1175,7 @@ pub fn primitive_failure(
     inout ctx: Ctx,
     in a: IrAst,
     in src: PolicyInputs,
-    in checked_calls: ChunkSeq[bool],
+    in checked_calls: ChunkSeq[u64],
 ) -> u64 {
     if src.policies.regions.is_empty() {
         return POLICY_OK;
@@ -1180,7 +1213,7 @@ pub fn primitive_failure(
             // The type checker also records timer callbacks with an
             // explicit lexical handler. Their authored operations are
             // checked individually, including the clock and recovery.
-            if checked_calls.try_get(eid).unwrap_or(false)
+            if marked(in checked_calls, eid)
                 || caller_block_closure(in ctx, in a, in src, site, eid, in checked_calls)
             {
                 continue;
@@ -1201,7 +1234,7 @@ pub fn primitive_failure(
         let callee = a.ex(call.a);
         // A bare name may be shadowed by a local callable; the field
         // receiver path does not need the lowerer's name-alias stack.
-        let certified = checked_calls.try_get(eid).unwrap_or(false);
+        let certified = marked(in checked_calls, eid);
         if callee.kind != IR_FIELD {
             if !certified {
                 return unresolved_operation(in src, site);

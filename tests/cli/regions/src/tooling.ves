@@ -1,0 +1,189 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, exists, read, write};
+use @vesper/json-doc::json::{
+    BOOL,
+    Doc,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    str_is,
+    u64_value,
+};
+use self::commands::{Command, Driver, artifact, invoke};
+
+const FUNCTION_COUNT: u64 = 2;
+const WARNING_COUNT: u64 = 2;
+const AFFINE: Str = "Affine";
+const REGION_SEQ: Str = "RegionSeq";
+const CAPABILITY: Str = "$fncap:count:0";
+const PRIVATE_NAME: Str = "$region$";
+const EXPORTED_COUNT: Str = "@sample/sequence::fn::count";
+const UNSUPPORTED: Str = "unsupported";
+const CHECKED: Str = "checked";
+const PATCH: Str = "patch";
+const WARNING: Str = "warn";
+const ADVISORY: Str = "L0204";
+const UNSUPPORTED_REGION: Str = "E0719";
+const COUNT: Str = "1\n";
+const VERIFY_SOURCE: Str = "fn read(x:u64)->u64 ensures result==x {region r(8){let mut a=r.seq[u64]();a.push(x);x}}";
+const VERIFY_CALL: Str = "r.seq[u64]()";
+const STORAGE_SOURCE: Str = "fn main() -> u64 { region storage(8) { let mut a = storage.seq[u64](); a.push(1u64); a.len() } }";
+const STORAGE_CALL: Str = "storage.seq[u64]()";
+const LOCATION: Str = "at bytes ";
+
+fn string_field(in doc: Doc, obj: u64, in key: Str, in value: Str) -> bool {
+    str_is(in doc, field(in doc, obj, in key), in value.as_bytes())
+}
+
+fn false_field(in doc: Doc, obj: u64, in key: Str) -> bool {
+    let node = field(in doc, obj, in key);
+    kind(in doc, node) == BOOL && !is_true(in doc, node)
+}
+
+fn points_at(in doc: Doc, span: u64, in source: Str, in call: Str) -> bool {
+    let start = match find(in source.as_bytes(), in call.as_bytes()) {
+        Option::Some(start) => start,
+        Option::None => return false,
+    };
+    u64_value(in doc, field(in doc, span, in "start")) == Option::Some(start)
+        && u64_value(in doc, field(in doc, span, in "end"))
+            == Option::Some(start +% call.as_bytes().len())
+}
+
+fn documented(in bytes: Slice[u8]) -> bool {
+    let doc = parse(in bytes);
+    let document = field(in doc, root(in doc), in "document");
+    let functions = field(in doc, document, in "functions");
+    if failed(in doc) || items(in doc, functions) != FUNCTION_COUNT {
+        return false;
+    }
+    let parameters = field(in doc, item(in doc, functions, 0), in "parameters");
+    let values = item(in doc, parameters, 0);
+    let ty = field(in doc, field(in doc, values, in "ty"), in "Named");
+    let arguments = item(in doc, ty, 1);
+    let row = field(in doc, item(in doc, arguments, 0), in "Row");
+    let instances = field(in doc, row, in "instances");
+    string_field(in doc, values, in "mode", in AFFINE)
+        && str_is(in doc, item(in doc, ty, 0), in REGION_SEQ.as_bytes())
+        && string_field(in doc, item(in doc, instances, 0), in "label", in CAPABILITY)
+}
+
+pub fn capability(in d: Driver) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in d.source.as_str(), in include_str("data/sequence.golden").as_bytes());
+    if let Option::None = invoke(in d, Command::Format, true) {
+        return false;
+    }
+    let report = match invoke(in d, Command::Document, true) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    if !documented(in report.stdout_bytes.as_slice()) {
+        return false;
+    }
+    let interface = match invoke(in d, Command::Interface, true) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let bytes = interface.stdout_bytes.as_slice();
+    let doc = parse(in bytes);
+    let exports = field(in doc, root(in doc), in "exports");
+    let count = field(in doc, exports, in EXPORTED_COUNT);
+    if failed(in doc)
+        || !string_field(in doc, count, in "declaration", in UNSUPPORTED)
+        || find(in bytes, in PRIVATE_NAME.as_bytes()).is_some()
+    {
+        return false;
+    }
+    match invoke(in d, Command::Execute, true) {
+        Option::Some(output) => output.stdout_bytes.as_slice().eq(in COUNT.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn advisory(in doc: Doc, rows: u64, in source: Str, in name: Str, in constructor: Str) -> bool {
+    for i in 0..items(in doc, rows) {
+        let row = item(in doc, rows, i);
+        if string_field(in doc, row, in "function", in name) {
+            return string_field(in doc, row, in "code", in ADVISORY)
+                && string_field(in doc, row, in "severity", in WARNING)
+                && false_field(in doc, row, in "fixable")
+                && points_at(in doc, field(in doc, row, in "span"), in source, in constructor);
+        }
+    }
+    false
+}
+
+pub fn advisories(in d: Driver) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = include_str("data/lint.golden");
+    write(in d.source.as_str(), in source.as_bytes());
+    let output = match invoke(in d, Command::Lint, true) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let doc = parse(in output.stdout_bytes.as_slice());
+    let report = root(in doc);
+    let semver = field(in doc, report, in "semver");
+    let rows = field(in doc, report, in "diagnostics");
+    let after = read(in d.source.as_str());
+    !failed(in doc)
+        && string_field(in doc, report, in "status", in CHECKED)
+        && false_field(in doc, report, in "changed")
+        && u64_value(in doc, field(in doc, report, in "applied_edits")) == Option::Some(0)
+        && string_field(in doc, semver, in "classification", in PATCH)
+        && after.as_slice().eq(in source.as_bytes())
+        && items(in doc, rows) == WARNING_COUNT
+        && advisory(in doc, rows, in source, in "sample", in "ChunkSeq::new[u64]()")
+        && advisory(in doc, rows, in source, in "tickets", in "ChunkSeq::new[Ticket]()")
+}
+
+pub fn verification(in d: Driver) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in d.source.as_str(), in VERIFY_SOURCE.as_bytes());
+    let output = match invoke(in d, Command::Verify, false) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let doc = parse(in output.stdout_bytes.as_slice());
+    let report = root(in doc);
+    !failed(in doc)
+        && string_field(in doc, report, in "status", in UNSUPPORTED)
+        && string_field(in doc, report, in "code", in UNSUPPORTED_REGION)
+        && points_at(in doc, report, in VERIFY_SOURCE, in VERIFY_CALL)
+}
+
+pub fn storage(in d: Driver) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in d.source.as_str(), in STORAGE_SOURCE.as_bytes());
+    let start = match find(in STORAGE_SOURCE.as_bytes(), in STORAGE_CALL.as_bytes()) {
+        Option::Some(start) => start,
+        Option::None => return false,
+    };
+    let mut location = ChunkSeq::new[u8]();
+    location.extend(in LOCATION.as_bytes());
+    write_u64(inout location, start);
+    location.extend(in "..".as_bytes());
+    write_u64(inout location, start +% STORAGE_CALL.as_bytes().len());
+    for extract in [true, false] {
+        let command = if extract {
+            Command::Extract
+        } else {
+            Command::Build
+        };
+        let output = match invoke(in d, command, false) {
+            Option::Some(output) => output,
+            Option::None => return false,
+        };
+        let error = output.stderr_bytes.as_slice();
+        if find(in error, in REGION_SEQ.as_bytes()).is_none()
+            || find(in error, in location.as_slice()).is_none()
+            || exists(in artifact(in d, command).as_str())
+        {
+            return false;
+        }
+    }
+    true
+}

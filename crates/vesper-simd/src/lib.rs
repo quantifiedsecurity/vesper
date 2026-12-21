@@ -1,7 +1,7 @@
 //! A bounded implementation of specification §14's delimiter-count/XOR example.
 //!
-//! This library runs real Baseline128 machine code from the Vesper native
-//! backend (`vesper/src/scanner.ves`), embedded in [`code`]; it does not integrate source
+//! This library runs real Baseline128 machine code emitted by the Vesper native
+//! backend (`vesper/src/scanner.ves`); it does not integrate source
 //! `eff [Isa[P]]` typing, vector saturation, or formal proofs.
 //! Full 16-byte chunks use SIMD and the remainder uses checked scalar loads.
 //! Native code is local to the creating thread. No performance claim is made.
@@ -65,28 +65,8 @@ enum Features {
     Other,
 }
 
-#[cfg(not(feature = "vesper-port"))]
-fn check_features(features: Features) -> Result<(), Error> {
-    let supported = match features {
-        Features::X86 {
-            sse3,
-            ssse3,
-            sse41,
-            sse42,
-        } => sse3 && ssse3 && sse41 && sse42,
-        Features::Aarch64 { neon } => neon,
-        Features::Other => return Err(Error::UnsupportedHost),
-    };
-    if supported {
-        Ok(())
-    } else {
-        Err(Error::MissingBaselineFeatures)
-    }
-}
-
 /// The Vesper port's answer codes (`vesper/src/lib.ves`) as this crate's
 /// results.
-#[cfg(feature = "vesper-port")]
 fn port_answer(code: u64, profile: IsaProfileKind) -> Result<(), Error> {
     match code {
         0 => Ok(()),
@@ -98,7 +78,6 @@ fn port_answer(code: u64, profile: IsaProfileKind) -> Result<(), Error> {
 }
 
 /// The feature words `check_features` takes in the Vesper port.
-#[cfg(feature = "vesper-port")]
 fn feature_words(features: Features) -> (u64, [bool; 5]) {
     match features {
         Features::X86 {
@@ -112,13 +91,11 @@ fn feature_words(features: Features) -> (u64, [bool; 5]) {
     }
 }
 
-#[cfg(feature = "vesper-port")]
 #[cfg_attr(not(test), allow(dead_code, reason = "discovery tests call it"))]
 fn check_features(features: Features) -> Result<(), Error> {
     port_answer(check_features_code(features), IsaProfileKind::Baseline128)
 }
 
-#[cfg(feature = "vesper-port")]
 fn check_features_code(features: Features) -> u64 {
     let (arch, [sse3, ssse3, sse41, sse42, neon]) = feature_words(features);
     port::check_features(arch, sse3, ssse3, sse41, sse42, neon)
@@ -151,21 +128,15 @@ fn host_features() -> Features {
 /// Non-executable discovery result. Unsupported profiles remain explicit even
 /// when the machine has the corresponding hardware.
 pub fn profile_support(profile: IsaProfileKind) -> Result<(), Error> {
-    #[cfg(feature = "vesper-port")]
-    {
-        let code = port::profile_support(
-            profile_code(profile),
-            usize::BITS as u64,
-            check_features_code(host_features()),
-        );
-        port_answer(code, profile)
-    }
-    #[cfg(not(feature = "vesper-port"))]
-    reference_profile_support(profile)
+    let code = port::profile_support(
+        profile_code(profile),
+        usize::BITS as u64,
+        check_features_code(host_features()),
+    );
+    port_answer(code, profile)
 }
 
 /// `IsaProfileKind` as the Vesper port numbers it.
-#[cfg(feature = "vesper-port")]
 fn profile_code(profile: IsaProfileKind) -> u64 {
     match profile {
         IsaProfileKind::Baseline128 => 0,
@@ -174,19 +145,6 @@ fn profile_code(profile: IsaProfileKind) -> u64 {
         IsaProfileKind::Sve2 => 3,
         IsaProfileKind::Rvv1 => 4,
     }
-}
-
-#[cfg(not(feature = "vesper-port"))]
-fn reference_profile_support(profile: IsaProfileKind) -> Result<(), Error> {
-    if profile != IsaProfileKind::Baseline128 {
-        return Err(Error::UnsupportedProfile(profile));
-    }
-    // x86_64-x32 and arm64_32 still report the corresponding target_arch,
-    // but this generated C ABI requires 64-bit pointer arguments.
-    if !cfg!(target_pointer_width = "64") {
-        return Err(Error::UnsupportedHost);
-    }
-    check_features(host_features())
 }
 
 /// Typed evidence of runtime Baseline128 detection on this host.
@@ -319,9 +277,80 @@ struct NativeCode {
 #[derive(Clone)]
 pub struct JitScanner(Rc<NativeCode>);
 
+/// Target indices shared with `scanner_code` in `vesper/src/scanner.ves`.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const TARGET_X86_64: u64 = 0;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const TARGET_AARCH64: u64 = 1;
+#[cfg_attr(
+    not(any(test, all(target_arch = "x86_64", target_os = "windows"))),
+    allow(dead_code)
+)]
+const TARGET_X86_64_WINDOWS: u64 = 2;
+
+/// Target indices shared with `scanner_object` in `vesper/src/scanner.ves`.
+const OBJECT_X86_64: u64 = 0;
+const OBJECT_AARCH64: u64 = 1;
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "musl"))]
+const HOST_TARGET: &str = "x86_64-unknown-linux-musl";
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+const HOST_TARGET: &str = "x86_64-apple-darwin";
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+const HOST_TARGET: &str = "x86_64-pc-windows-msvc";
+#[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))]
+const HOST_TARGET: &str = "aarch64-unknown-linux-gnu";
+#[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "musl"))]
+const HOST_TARGET: &str = "aarch64-unknown-linux-musl";
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const HOST_TARGET: &str = "aarch64-apple-darwin";
+
+struct HostScanner {
+    code: Vec<u8>,
+    target: &'static str,
+    x86: bool,
+}
+
+fn host_scanner() -> Option<HostScanner> {
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    return Some(HostScanner {
+        code: port::scanner_code(TARGET_X86_64_WINDOWS),
+        target: HOST_TARGET,
+        x86: true,
+    });
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(
+            all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+            target_os = "macos"
+        )
+    ))]
+    return Some(HostScanner {
+        code: port::scanner_code(TARGET_X86_64),
+        target: HOST_TARGET,
+        x86: true,
+    });
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(
+            all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+            target_os = "macos"
+        )
+    ))]
+    return Some(HostScanner {
+        code: port::scanner_code(TARGET_AARCH64),
+        target: HOST_TARGET,
+        x86: false,
+    });
+    #[allow(unreachable_code)]
+    None
+}
+
 impl JitScanner {
     pub fn compile(_capability: Baseline128Capability) -> Result<Self, Error> {
-        let host = code::host().ok_or(Error::UnsupportedHost)?;
+        let host = host_scanner().ok_or(Error::UnsupportedHost)?;
         let declarations = [Declaration {
             symbol: SCANNER.to_string(),
             linkage: Linkage::Export,
@@ -329,12 +358,12 @@ impl JitScanner {
         let functions = [Function {
             func_id: 0,
             alignment: CODE_ALIGNMENT,
-            code: host.code.to_vec(),
+            code: host.code,
             relocs: Vec::new(),
         }];
         let memory = Executable::link(&declarations, &functions).map_err(Error::Codegen)?;
         let pointer = memory.function(0).map_err(Error::Codegen)?;
-        // SAFETY: the embedded code is the scanner with the `Entry` C ABI of
+        // SAFETY: the generated code is the scanner with the `Entry` C ABI of
         // this host, and `memory` (kept in `NativeCode`) owns it.
         let entry = unsafe { std::mem::transmute::<*const u8, Entry>(pointer) };
         Ok(Self(Rc::new(NativeCode {
@@ -382,8 +411,12 @@ impl ObjectArtifact {
         if profile != IsaProfileKind::Baseline128 {
             return Err(Error::UnsupportedProfile(profile));
         }
+        let target_id = match target {
+            ElfTarget::X86_64 => OBJECT_X86_64,
+            ElfTarget::Aarch64 => OBJECT_AARCH64,
+        };
         Ok(Self {
-            bytes: code::object(target).to_vec(),
+            bytes: port::scanner_object(target_id),
             metadata: metadata(target.triple(), target == ElfTarget::X86_64),
         })
     }
@@ -396,11 +429,8 @@ impl ObjectArtifact {
     }
 }
 
-/// The scanner's code and objects, embedded.
-pub mod code;
 pub mod vvec;
 
-#[cfg(feature = "vesper-port")]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod port;

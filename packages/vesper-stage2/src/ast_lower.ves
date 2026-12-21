@@ -98,6 +98,8 @@ use @vesper/place-ir-lower::ops::{INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_N
 use @vesper/place-ir::codes::{Lit, Pat};
 use self::collect::{
     CollectedProgram,
+    ConstInfo,
+    FnInfo,
     ParamInfo,
     alias_bound,
     lower_effects,
@@ -400,18 +402,21 @@ const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 // The surface kind of a field expression (@vesper/ast `ExprNode`).
 const SURF_FIELD: u8 = 7;
-const SYNTHETIC_UPDATE_SPAN: u64 = 9223372036854775808;
+pub const SYNTHETIC_UPDATE_SPAN: u64 = 9223372036854775808;
 const STRUCT_UPDATE_FIELD_LIMIT: u64 = 1048576;
 
-struct LowerCtx {
+pub struct LowerCtx {
     ir: IrAst,
     names: Names,
     types: Types,
     world: World,
     generated_span: u64,
     update_budget: u64,
+    defer_updates: bool,
+    update_positions: ChunkSeq[u64],
     tmp: String,
     caches: ChunkSeq[ChunkSeq[u32]],
+    intrinsic_classes: ChunkSeq[u64],
     // The trait frontend's second pass (traits.ves): the instances and the
     // calls it rewrites; `inst` is the instance being lowered (0: none),
     // `inst_vars` its type arguments, `inst_off` its span offset.
@@ -1044,6 +1049,25 @@ fn intrinsic_class(in names: Names, sym: u32) -> u64 {
     0
 }
 
+// Intrinsic classification depends only on the interned spelling. Store
+// class + 1 so repeated ordinary function calls are cached too.
+fn class_for(in names: Names, sym: u32, inout cache: ChunkSeq[u64]) -> u64 {
+    if sym == NONE32 {
+        return 0;
+    }
+    let index = widen_u64(sym);
+    if let Option::Some(value) = cache.try_get(index) {
+        if value != 0 {
+            return value -% 1;
+        }
+    } else {
+        cache.resize(index +% 1, 0);
+    }
+    let class = intrinsic_class(in names, sym);
+    cache.try_set(index, class +% 1);
+    class
+}
+
 fn push_xs(inout lc.{ir.xs}: LowerCtx, in vals: Slice[u64]) -> u64 {
     let a = lc.ir.xs.len();
     for i in 0..vals.len() {
@@ -1055,19 +1079,41 @@ fn push_xs(inout lc.{ir.xs}: LowerCtx, in vals: Slice[u64]) -> u64 {
     a
 }
 
-fn update_symbol(inout lc.{generated_span, names}: LowerCtx) -> (u32, u64) {
-    let span = lc.generated_span;
-    lc.generated_span = span +% 1;
+pub fn update_name(inout names: Names, span: u64) -> u32 {
     let mut name = ChunkSeq::new[u8]();
     name.extend(in "$update".as_bytes());
     push_decimal(inout name, span);
-    (lc.names.intern(in name.as_slice()), span)
+    names.intern(in name.as_slice())
+}
+
+fn update_symbol(
+    inout lc.{generated_span, names, defer_updates, update_positions}: LowerCtx,
+) -> (u32, u64) {
+    let span = lc.generated_span;
+    lc.generated_span = span +% 1;
+    if lc.defer_updates {
+        // Generated bindings appear only in the synthetic pattern and name
+        // rows below. Keep an ordinal there until the global span is known.
+        let index = n32(lc.update_positions.len());
+        lc.update_positions.push(lc.names.len());
+        return (index, span);
+    }
+    (update_name(inout lc.names, span), span)
 }
 
 // Expand each field operand to a binding, then destructure the base once.
 // The block carries the original fields for contextual type checking.
 fn lower_struct_update(
-    inout lc.{generated_span, names, update_budget, ir, world, types.work.words}: LowerCtx,
+    inout lc.{
+        generated_span,
+        names,
+        update_budget,
+        defer_updates,
+        update_positions,
+        ir,
+        world,
+        types.work.words,
+    }: LowerCtx,
     name: u32,
     s0: u64,
     s1: u64,
@@ -1796,7 +1842,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         let (c0, m) = profile_call(inout lc, callee, c0, m, n);
         let iclass: u64 = match lc.ir.exs.try_get(callee) {
             Option::Some(ce) => if ce.kind == X_NAME {
-                intrinsic_class(in lc.names, n32(ce.a))
+                class_for(in lc.names, n32(ce.a), inout lc.intrinsic_classes)
             } else {
                 0
             },
@@ -2322,32 +2368,48 @@ pub fn entry_symbols(inout names: Names, in entry_name: Str) -> ChunkSeq[u32] {
     listed
 }
 
+const PATH_COLON: u8 = 58;
+const PATH_SEPARATOR_LEN: u64 = 2;
+
 fn last_colon_seg(inout names: Names, sym: u32) -> u32 {
-    if sym == 0 || sym == 4294967295 {
+    if sym == 0 || sym == NONE32 {
         return 0;
     }
-    let size = names.size(sym);
+    let end = names.end(sym);
+    let mut at = names.start(sym);
     let mut last = NONE64;
-    let mut i: u64 = 0;
-    loop {
-        if (i +% 1) >= size {
-            break;
-        }
-        if names.byte(sym, i) == 58 && names.byte(sym, i +% 1) == 58 {
-            last = i +% 2;
-            i = i +% 2;
-        } else {
-            i = i +% 1;
+    while at +% 1 < end {
+        let from = match names.text[at..end].find_byte(PATH_COLON) {
+            Option::Some(i) => at +% i,
+            Option::None => break,
+        };
+        at = from +% 1;
+        if at < end && names.text.try_get(at) == Option::Some(PATH_COLON) {
+            at = from +% PATH_SEPARATOR_LEN;
+            last = at;
         }
     }
     if last == NONE64 {
         return sym;
     }
-    let mut buf = ChunkSeq::new[u8]();
-    for j in last..size {
-        buf.push(names.byte(sym, j));
-    }
+    let mut buf = ChunkSeq::with_capacity[u8](end -% last);
+    buf.extend(in names.text[last..end]);
     names.intern(in buf.as_slice())
+}
+
+// Key reachability edges by both the qualified and short names. Intern
+// each short spelling at its first use so symbol IDs stay in source order.
+fn short_name(inout names: Names, inout cache: ChunkSeq[u32], sym: u32) -> u32 {
+    if sym == 0 || sym == NONE32 {
+        return 0;
+    }
+    let hit = u32_at(in cache, w(sym));
+    if hit != 0 {
+        return hit -% 1;
+    }
+    let short = last_colon_seg(inout names, sym);
+    set_by_symbol(inout cache, sym, short +% 1);
+    short
 }
 
 pub fn build_ir_ast(
@@ -2452,6 +2514,21 @@ pub fn build_lint_ir_ast(
     lower_ir_ast_traits(sink prog, in mods.as_slice(), in "", false, true)
 }
 
+pub struct Decls {
+    fns: ChunkSeq[FnInfo],
+    constants: ChunkSeq[ConstInfo],
+    params: ChunkSeq[ParamInfo],
+    generics: ChunkSeq[Generic],
+    constant_names: ChunkSeq[u32],
+}
+
+pub struct Prepared {
+    lc: LowerCtx,
+    decls: Decls,
+    ex_start: ChunkSeq[u64],
+    ex_end: ChunkSeq[u64],
+}
+
 fn lower_ir_ast_traits(
     sink prog: CollectedProgram,
     in mods: Slice[AssembledModule],
@@ -2459,6 +2536,30 @@ fn lower_ir_ast_traits(
     profile: bool,
     symbolic_lanes: bool,
 ) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
+    let mut state = prepare_ir(sink prog, in mods, profile, symbolic_lanes);
+    let n = state.decls.fns.len();
+    let mut first: u64 = 0;
+    while first < n {
+        if profile {
+            profile_heap_progress(in "lower_ir_function_bodies", first);
+        }
+        let stop = if profile && n -% first > PROFILE_IR_FUNCTION_BATCH {
+            first +% PROFILE_IR_FUNCTION_BATCH
+        } else {
+            n
+        };
+        lower_prepared(inout state, in mods, first, stop);
+        first = stop;
+    }
+    finish_ir(sink state, in mods, in entry_name, profile)
+}
+
+pub fn prepare_ir(
+    sink prog: CollectedProgram,
+    in mods: Slice[AssembledModule],
+    profile: bool,
+    symbolic_lanes: bool,
+) -> Prepared eff [Ffi[StdFs]] {
     let CollectedProgram {
         names: prog_names,
         types: prog_types,
@@ -2526,8 +2627,11 @@ fn lower_ir_ast_traits(
         world: prog_world,
         generated_span: SYNTHETIC_UPDATE_SPAN,
         update_budget: STRUCT_UPDATE_FIELD_LIMIT,
+        defer_updates: false,
+        update_positions: ChunkSeq::new[u64](),
         tmp: String::new(),
         caches,
+        intrinsic_classes: ChunkSeq::new[u64](),
         mono: prog_mono,
         traits: prog_tr,
         projection_conf: NONE64,
@@ -2604,13 +2708,46 @@ fn lower_ir_ast_traits(
         });
         set_by_symbol(inout lc.ir.eff_by_name, ed.name, n32(eidx +% 1));
     }
-    let mut ex_start = take_vector[u64](inout lc.types.work.words);
-    let mut ex_end = take_vector[u64](inout lc.types.work.words);
-    for fi in 0..prog_fns.len() {
-        if profile && fi % PROFILE_IR_FUNCTION_BATCH == 0 {
-            profile_heap_progress(in "lower_ir_function_bodies", fi);
-        }
-        let f = match prog_fns.try_get(fi) {
+    let ex_start = take_vector[u64](inout lc.types.work.words);
+    let ex_end = take_vector[u64](inout lc.types.work.words);
+    let decls = Decls {
+        fns: prog_fns,
+        constants: prog_constants,
+        params: prog_params,
+        generics: prog_fn_generics,
+        constant_names,
+    };
+    Prepared { lc, decls, ex_start, ex_end }
+}
+
+pub fn lower_prepared(
+    inout state.{decls, ex_end, ex_start, lc}: Prepared,
+    in mods: Slice[AssembledModule],
+    first: u64,
+    stop: u64,
+) {
+    lower_functions(
+        inout state.lc,
+        in state.decls,
+        in mods,
+        inout state.ex_start,
+        inout state.ex_end,
+        first,
+        stop,
+    );
+}
+
+pub fn lower_functions(
+    inout lc: LowerCtx,
+    in decls: Decls,
+    in mods: Slice[AssembledModule],
+    inout ex_start: ChunkSeq[u64],
+    inout ex_end: ChunkSeq[u64],
+    first: u64,
+    stop: u64,
+) {
+    for fi in first..stop {
+        let f = match decls.fns.try_get(fi) {
             Option::Some(v) => v,
             Option::None => continue,
         };
@@ -2623,7 +2760,7 @@ fn lower_ir_ast_traits(
         lc.projection_conf = projection_owner(in lc.traits, origin);
         lc.projection_owner_fn = origin;
         if lc.aliases.rows.len() > 0 {
-            lc.alias_bound = alias_bound(in prog_fn_generics, f.ga, f.gn, lc.types.infer);
+            lc.alias_bound = alias_bound(in decls.generics, f.ga, f.gn, lc.types.infer);
         }
         lc.inst_vars = inst_vars(in lc.mono, f.inst);
         let isa = u32_at(in lc.traits.isa_params, w(origin));
@@ -2642,7 +2779,7 @@ fn lower_ir_ast_traits(
         lc.inst_off = wrapping_shl_u64(mods.len() +% widen_u64(f.inst), SOURCE_OFFSET_BITS);
         let pa = lc.ir.pms.len();
         for pi in 0..w(f.pn) {
-            match prog_params.try_get(w(f.pa) +% pi) {
+            match decls.params.try_get(w(f.pa) +% pi) {
                 Option::Some(pm) => {
                     let (start, count) = if pm.surface_index == NONE32 {
                         (0, 0)
@@ -2678,7 +2815,7 @@ fn lower_ir_ast_traits(
         }
         let ga = lc.ir.gens.len();
         for gi in 0..w(f.gn) {
-            match prog_fn_generics.try_get(w(f.ga) +% gi) {
+            match decls.generics.try_get(w(f.ga) +% gi) {
                 Option::Some(gn) => {
                     lc.ir.gens.push(Gn { name: gn.name, bound: gn.bound, is_row: gn.row });
                 },
@@ -2729,7 +2866,7 @@ fn lower_ir_ast_traits(
             key: f.name,
             name: f.name,
             has_body: has_b,
-            constant: u32_at(in constant_names, w(f.name)) != 0,
+            constant: u32_at(in decls.constant_names, w(f.name)) != 0,
             fip: f.fip,
             body: body_id,
             param_start: pa,
@@ -2746,6 +2883,19 @@ fn lower_ir_ast_traits(
         });
         set_by_symbol(inout lc.ir.fn_by_key, f.name, n32(fidx +% 1));
     }
+}
+
+pub fn finish_ir(
+    sink state: Prepared,
+    in mods: Slice[AssembledModule],
+    in entry_name: Str,
+    profile: bool,
+) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
+    let mut lc = state.lc;
+    let mut ex_start = state.ex_start;
+    let mut ex_end = state.ex_end;
+    let constant_names = state.decls.constant_names;
+    let prog_constants = state.decls.constants;
     for ci in 0..prog_constants.len() {
         let Option::Some(c) = prog_constants.try_get(ci) else {
             continue;
@@ -2800,6 +2950,8 @@ fn lower_ir_ast_traits(
         let entry_sym = lc.names.intern(in entry_name.as_bytes());
         let n_fns = lc.ir.fns.len();
         let mut head = take_vector[u32](inout lc.types.work.ids);
+        let mut short_names = take_vector[u32](inout lc.types.work.ids);
+        short_names.resize(lc.names.len(), 0);
         let mut nodes_fidx = take_vector[u64](inout lc.types.work.words);
         let mut nodes_next = take_vector[u64](inout lc.types.work.words);
         for fi in 0..n_fns {
@@ -2810,7 +2962,7 @@ fn lower_ir_ast_traits(
                 nodes_fidx.push(fi);
                 nodes_next.push(w(prev1));
                 set_by_symbol(inout head, f.name, n32(nid1 +% 1));
-                let short = last_colon_seg(inout lc.names, f.name);
+                let short = short_name(inout lc.names, inout short_names, f.name);
                 if short != f.name && short != 0 {
                     let prev2 = u32_at(in head, w(short));
                     let nid2 = nodes_fidx.len();
@@ -2896,7 +3048,7 @@ fn lower_ir_ast_traits(
                     if sym == lc.world.native_utf8_constructor {
                         seed_syms.push(lc.world.native_utf8_validator);
                     }
-                    let short = last_colon_seg(inout lc.names, sym);
+                    let short = short_name(inout lc.names, inout short_names, sym);
                     if short != sym {
                         seed_syms.push(short);
                     }
@@ -2921,6 +3073,7 @@ fn lower_ir_ast_traits(
                 }
             }
         }
+        return_vector[u32](inout lc.types.work.ids, sink short_names);
         return_vector[u32](inout lc.types.work.ids, sink head);
         return_vector[u64](inout lc.types.work.words, sink nodes_fidx);
         return_vector[u64](inout lc.types.work.words, sink nodes_next);

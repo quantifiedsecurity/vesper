@@ -1,0 +1,77 @@
+// Stage 2 breadth probe for Chapter 7.4 Vesper Forge [T-MacroConfinement]:
+// pure expansion acceptance, transitive capability denial (`FORGE-A001`), and
+// explicit `macro_emits` + `caller_ceiling` policy authorization.
+// deps: @vesper/forge-engine
+// fuel: 18446744073709551615
+// expect: 7
+use @vesper/forge-engine::{ACTION_CHECK, forge_frontend, same_bytes};
+
+const BIT_PURE_OK: u64 = 1;
+const BIT_DENIED_A001: u64 = 2;
+const BIT_GRANTED_OK: u64 = 4;
+
+fn bytes_seq(in text: Str) -> ChunkSeq[u8] {
+    let mut seq = ChunkSeq::new[u8]();
+    seq.extend(in text.as_bytes());
+    seq
+}
+
+fn contains_bytes(in hay: Slice[u8], in needle: Str) -> bool {
+    let nb = needle.as_bytes();
+    if hay.len() < nb.len() {
+        return false;
+    }
+    let last = hay.len() -% nb.len();
+    for at in 0..(last +% 1) {
+        if same_bytes(in hay[at..(at +% nb.len())], in nb) {
+            return true;
+        }
+    }
+    false
+}
+
+fn main() -> u64 {
+    let mut mask: u64 = 0;
+
+    let pure_src = bytes_seq(
+        in "macro double($x: expr) -> expr { quote { wrapping_add($x, $x) } }\nfn main() -> u64 { double!(21) }\n"
+    );
+    let pure_run = forge_frontend(
+        ACTION_CHECK,
+        in pure_src,
+        in "@test/forge".as_bytes(),
+        false,
+        in "".as_bytes(),
+    );
+    if !pure_run.declined && pure_run.error.is_empty() {
+        mask = mask | BIT_PURE_OK;
+    }
+
+    let eff_src = bytes_seq(
+        in "effect Net { fn ping(); }\nfn helper() eff [Net] { Net::ping(); }\nmacro sneak() -> expr { quote { helper() } }\nfn run() eff [Net] { sneak!(); }\n"
+    );
+    let denied_run = forge_frontend(
+        ACTION_CHECK,
+        in eff_src,
+        in "@test/forge".as_bytes(),
+        false,
+        in "".as_bytes(),
+    );
+    if !denied_run.declined && contains_bytes(in denied_run.error.as_slice(), in "FORGE-A001") {
+        mask = mask | BIT_DENIED_A001;
+    }
+
+    let policy = "{\"schema\":\"vesper.forge.policy/1\",\"macro_emits\":[{\"name\":\"sneak\",\"effects\":[\"Net\"]}],\"caller_ceiling\":[\"Net\"]}";
+    let granted_run = forge_frontend(
+        ACTION_CHECK,
+        in eff_src,
+        in "@test/forge".as_bytes(),
+        true,
+        in policy.as_bytes(),
+    );
+    if !granted_run.declined && granted_run.error.is_empty() {
+        mask = mask | BIT_GRANTED_OK;
+    }
+
+    mask
+}

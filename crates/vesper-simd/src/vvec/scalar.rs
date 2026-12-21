@@ -1,13 +1,9 @@
 //! The portable scalar arm of each [`VVec`](super::VVec) and
-//! [`VMask`](super::VMask) operation. [`reference`] is the Rust version;
-//! with the `vesper-port` feature the arms run the Vesper port
-//! (`vesper/src/vvec.ves`, #1969), which takes the lane and mask buffers in
-//! place.
-#[cfg(feature = "vesper-port")]
+//! [`VMask`](super::VMask) operation. Each arm runs the Vesper port
+//! (`vesper/src/vvec.ves`) on lane and mask buffers in place; [`reference`]
+//! holds the Rust version under `#[cfg(test)]` for differential and ABBA
+//! checks.
 use super::{BinOp, CmpOp, MASK_WORDS, MAX_LANES, MaskOp};
-
-#[cfg(not(feature = "vesper-port"))]
-pub(super) use reference::*;
 
 /// Operation indices shared with the Vesper port's FOLD constants.
 #[repr(u64)]
@@ -20,31 +16,24 @@ pub(super) enum Fold {
     Max,
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn fold(op: Fold, lanes: &[u8]) -> u8 {
     crate::port::vvec_fold(op as u64, lanes.len() as u64, lanes)
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn mask_count(bits: &[u64; MASK_WORDS]) -> usize {
     let [a, b, c, d] = *bits;
     crate::port::vvec_mask_count(a, b, c, d) as usize
 }
 
-#[cfg(feature = "vesper-port")]
 const SUMMARY_FIELD_MASK: u64 = 0xffff;
-#[cfg(feature = "vesper-port")]
 const SUMMARY_FIRST_SHIFT: u32 = 16;
-#[cfg(feature = "vesper-port")]
 const SUMMARY_LAST_SHIFT: u32 = 32;
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn mask_edge(bits: &[u64; MASK_WORDS], last: bool) -> Option<usize> {
     let [a, b, c, d] = *bits;
     (crate::port::vvec_mask_edge(a, b, c, d, last) as usize).checked_sub(1)
 }
 
-#[cfg(feature = "vesper-port")]
 #[allow(dead_code)]
 pub(super) fn mask_summary(bits: &[u64; MASK_WORDS]) -> (usize, Option<usize>, Option<usize>) {
     let [a, b, c, d] = *bits;
@@ -55,22 +44,18 @@ pub(super) fn mask_summary(bits: &[u64; MASK_WORDS]) -> (usize, Option<usize>, O
     (count, first, last)
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn prefix_bits(n: usize, bits: &mut [u64; MASK_WORDS]) {
     crate::port::vvec_prefix_bits(n as u64, bits);
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn mask_zip(op: MaskOp, lanes: usize, a: &mut [u64; MASK_WORDS], b: &[u64; MASK_WORDS]) {
     crate::port::vvec_mask_zip(op as u64, lanes as u64, a, b);
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn splat(value: u8, n: usize, lanes: &mut [u8; MAX_LANES]) {
     crate::port::vvec_splat(value, n as u64, lanes);
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn load_masked(
     src: &[u8],
     bits: &[u64; MASK_WORDS],
@@ -81,7 +66,6 @@ pub(super) fn load_masked(
     crate::port::vvec_load_masked(src, bits, passthru, n as u64, lanes);
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn store_masked(
     dst: &mut [u8],
     bits: &[u64; MASK_WORDS],
@@ -91,7 +75,6 @@ pub(super) fn store_masked(
     crate::port::vvec_store_masked(dst, bits, n as u64, lanes);
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn compare(
     op: CmpOp,
     n: usize,
@@ -102,7 +85,6 @@ pub(super) fn compare(
     crate::port::vvec_compare(op as u64, n as u64, a, b, bits);
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn binary(
     op: BinOp,
     n: usize,
@@ -113,19 +95,17 @@ pub(super) fn binary(
     crate::port::vvec_binary(op as u64, n as u64, a, b, out);
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn reduce_xor(n: usize, a: &[u8; MAX_LANES]) -> u8 {
     crate::port::vvec_reduce_xor(n as u64, a)
 }
 
-#[cfg(feature = "vesper-port")]
 pub(super) fn scan(data: &[u8], delim: u8) -> (u64, u8) {
     let counts = crate::port::vvec_scan(data, delim);
     (counts.matches, counts.xor)
 }
 
-/// The seed's scalar operations and the port tests' reference.
-#[cfg(any(not(feature = "vesper-port"), test))]
+/// The test-only Rust reference for differential and ABBA checks.
+#[cfg(test)]
 pub(super) mod reference {
     use super::super::{BinOp, CmpOp, MASK_WORDS, MAX_LANES, MaskOp, WORD_BITS, mask_bit};
     use super::Fold;
@@ -296,7 +276,7 @@ pub(super) mod reference {
     }
 }
 
-#[cfg(all(test, feature = "vesper-port"))]
+#[cfg(test)]
 mod tests {
     use super::super::{BinOp, CmpOp, MASK_WORDS, MAX_LANES, MaskOp, mask_bit};
     use super::Fold;

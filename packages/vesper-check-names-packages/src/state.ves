@@ -10,7 +10,7 @@
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
 use @vesper/ast::Ast;
-use @vesper/check-data::util::{WorkVectors, work_vectors};
+use @vesper/check-data::util::{WorkVectors, copy_seq, work_vectors};
 use self::constants::{ConstantPlan, ConstantStep};
 
 pub copy struct Binding {
@@ -113,6 +113,8 @@ pub struct St {
     work: WorkVectors,
     interner: Interner,
     buf: String,
+    prefix_module: u32,
+    prefix_text: String,
     array_words_remaining: u64,
     // Packages: name, dependencies (name -> package) and the names of
     // optional dependencies (for E0111's message).
@@ -350,6 +352,8 @@ pub fn st_new() -> St {
         work: work_vectors(),
         interner,
         buf: String::new(),
+        prefix_module: none(),
+        prefix_text: String::new(),
         array_words_remaining: 0,
         pkg_name: ChunkSeq::new[u32](),
         pkg_dep_first: ChunkSeq::new[u32](),
@@ -497,6 +501,131 @@ pub fn st_new() -> St {
     }
 }
 
+// Arrays and lookup tables are frozen after collection. A worker owns
+// its copies, including the mutable spelling cache, bindings, scope stacks
+// and interner. Parsed ASTs and diagnostic buffers stay with the caller.
+fn copy_symbols[K: mod copy, V: mod copy](in src: FlatTable[K, V]) -> FlatTable[K, V] {
+    FlatTable {
+        keys: copy_seq[K](in src.keys),
+        vals: copy_seq[V](in src.vals),
+        hashes: copy_seq[u64](in src.hashes),
+        slots: copy_seq[u64](in src.slots),
+        mask: src.mask,
+        tombs: src.tombs,
+    }
+}
+
+// Collect marks every constant under its initial name. A later root
+// re-export can change that name. Replay only earlier modules' changes
+// at a cut so a forward reference sees exactly the serial flags.
+pub fn mark_prior_exports(inout loader.{const_flag, constant_items, renamed}: St, end: u64) {
+    for i in 0..loader.renamed.len() {
+        if let Option::Some((key, name)) = loader.renamed.entry_at(i) {
+            if w(hi(key)) < end && loader.constant_items.contains_key(key) {
+                mark_const_symbol(inout loader, name);
+            }
+        }
+    }
+}
+
+pub fn rename_snapshot(in src: St, start: u64) -> St {
+    let mut dst = st_new();
+    dst.interner = src.interner.deep_clone_in_heap();
+    dst.pkg_name = copy_seq[u32](in src.pkg_name);
+    dst.pkg_dep_first = copy_seq[u32](in src.pkg_dep_first);
+    dst.pkg_dep_len = copy_seq[u32](in src.pkg_dep_len);
+    dst.dep_name = copy_seq[u32](in src.dep_name);
+    dst.dep_target = copy_seq[u32](in src.dep_target);
+    dst.pkg_opt_first = copy_seq[u32](in src.pkg_opt_first);
+    dst.pkg_opt_len = copy_seq[u32](in src.pkg_opt_len);
+    dst.opt_name = copy_seq[u32](in src.opt_name);
+    dst.file_display = copy_seq[u32](in src.file_display);
+    dst.file_base = copy_seq[u64](in src.file_base);
+    dst.source_segments = copy_seq[SourceSegment](in src.source_segments);
+    dst.mod_pkg = copy_seq[u32](in src.mod_pkg);
+    dst.mod_file = copy_seq[u32](in src.mod_file);
+    dst.mod_seg_first = copy_seq[u32](in src.mod_seg_first);
+    dst.mod_seg_len = copy_seq[u32](in src.mod_seg_len);
+    dst.segments = copy_seq[u32](in src.segments);
+    dst.mod_text_start = copy_seq[u64](in src.mod_text_start);
+    dst.mod_text_end = copy_seq[u64](in src.mod_text_end);
+    dst.mod_index = copy_symbols[u64, u32](in src.mod_index);
+    dst.mod_collide = src.mod_collide;
+    dst.root_mod = src.root_mod;
+    dst.item_kind = copy_symbols[u64, u8](in src.item_kind);
+    dst.constant_items = copy_symbols[u64, u32](in src.constant_items);
+    dst.foreign_types = copy_symbols[u64, u8](in src.foreign_types);
+    dst.sugar_mod = copy_seq[u32](in src.sugar_mod);
+    dst.sugar_name = copy_seq[u32](in src.sugar_name);
+    dst.sugar_public = copy_seq[u8](in src.sugar_public);
+    dst.sugar_row = copy_symbols[u32, u32](in src.sugar_row);
+    dst.srm_prefix = copy_seq[u32](in src.srm_prefix);
+    dst.srm_first = copy_seq[u32](in src.srm_first);
+    dst.srm_count = copy_seq[u32](in src.srm_count);
+    dst.sr_start = copy_seq[u32](in src.sr_start);
+    dst.sr_end = copy_seq[u32](in src.sr_end);
+    dst.sr_author = copy_seq[u32](in src.sr_author);
+    dst.sr_hole_first = copy_seq[u32](in src.sr_hole_first);
+    dst.sr_hole_count = copy_seq[u32](in src.sr_hole_count);
+    dst.sr_holes = copy_seq[u32](in src.sr_holes);
+    dst.helper_aliases = copy_symbols[u64, u8](in src.helper_aliases);
+    dst.public = copy_symbols[u64, u8](in src.public);
+    dst.mod_items_first = copy_seq[u32](in src.mod_items_first);
+    dst.mod_items_len = copy_seq[u32](in src.mod_items_len);
+    dst.item_list = copy_seq[u32](in src.item_list);
+    dst.mod_use_first = copy_seq[u32](in src.mod_use_first);
+    dst.mod_use_len = copy_seq[u32](in src.mod_use_len);
+    dst.use_package = copy_seq[u32](in src.use_package);
+    dst.use_supers = copy_seq[u32](in src.use_supers);
+    dst.use_path_first = copy_seq[u32](in src.use_path_first);
+    dst.use_path_len = copy_seq[u32](in src.use_path_len);
+    dst.use_names_first = copy_seq[u32](in src.use_names_first);
+    dst.use_names_len = copy_seq[u32](in src.use_names_len);
+    dst.use_public = copy_seq[u8](in src.use_public);
+    dst.use_start = copy_seq[u32](in src.use_start);
+    dst.use_end = copy_seq[u32](in src.use_end);
+    dst.import_name = copy_seq[u32](in src.import_name);
+    dst.import_alias = copy_seq[u32](in src.import_alias);
+    dst.import_start = copy_seq[u32](in src.import_start);
+    dst.import_end = copy_seq[u32](in src.import_end);
+    dst.module_aliases = copy_symbols[u64, u32](in src.module_aliases);
+    dst.enum_mod = copy_seq[u32](in src.enum_mod);
+    dst.enum_name = copy_seq[u32](in src.enum_name);
+    dst.enum_variant_first = copy_seq[u32](in src.enum_variant_first);
+    dst.enum_variant_len = copy_seq[u32](in src.enum_variant_len);
+    dst.enum_variants = copy_seq[u32](in src.enum_variants);
+    dst.reexport_key = copy_symbols[u64, u64](in src.reexport_key);
+    dst.reexport_kind = copy_symbols[u64, u8](in src.reexport_kind);
+    dst.root_reexports = copy_seq[u32](in src.root_reexports);
+    dst.path_reexport_head = copy_symbols[u64, u32](in src.path_reexport_head);
+    dst.path_reexport_name = copy_seq[u32](in src.path_reexport_name);
+    dst.path_reexport_next = copy_seq[u32](in src.path_reexport_next);
+    dst.group_head = copy_symbols[u64, u32](in src.group_head);
+    dst.group_member = copy_seq[u32](in src.group_member);
+    dst.group_const = copy_seq[u32](in src.group_const);
+    dst.group_next = copy_seq[u32](in src.group_next);
+    dst.own_prefix = copy_symbols[u64, u8](in src.own_prefix);
+    dst.lit_module = copy_seq[u32](in src.lit_module);
+    dst.lit_func = copy_seq[u32](in src.lit_func);
+    dst.lit_kind = copy_seq[u8](in src.lit_kind);
+    dst.lit_neg = copy_seq[u8](in src.lit_neg);
+    dst.lit_bits = copy_seq[u64](in src.lit_bits);
+    dst.lit_hi = copy_seq[u64](in src.lit_hi);
+    dst.lit_untyped = copy_seq[u8](in src.lit_untyped);
+    dst.lit_type = copy_seq[u32](in src.lit_type);
+    dst.report_binding_errors = src.report_binding_errors;
+    dst.lit_row = copy_symbols[u32, u32](in src.lit_row);
+    dst.untyped = copy_symbols[u32, u8](in src.untyped);
+    dst.renamed = copy_symbols[u64, u32](in src.renamed);
+    dst.mangled = copy_symbols[u64, u32](in src.mangled);
+    dst.hidden = copy_symbols[u32, u8](in src.hidden);
+    dst.variant_owner = copy_symbols[u32, u64](in src.variant_owner);
+    dst.variant_shown = copy_symbols[u32, u32](in src.variant_shown);
+    dst.const_flag = copy_seq[u8](in src.const_flag);
+    mark_prior_exports(inout dst, start);
+    dst
+}
+
 // ---------------------------------------------------------------- symbols
 
 // The byte range of symbol `sym` in `loader.interner`'s text.
@@ -529,10 +658,7 @@ pub fn push_sym(in loader: St, sym: u32, inout r#out: String) {
 
 // Interns `loader.buf`.
 pub fn intern_buf(inout loader.{interner, buf}: St) -> u32 {
-    match loader.interner.lookup(in loader.buf) {
-        Option::Some(sym) => sym.id(),
-        Option::None => loader.interner.intern(in loader.buf).id(),
-    }
+    loader.interner.intern(in loader.buf).id()
 }
 
 // The global symbol of `text`, interned if it is new. It is looked up

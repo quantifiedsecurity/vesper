@@ -266,27 +266,12 @@ impl fmt::Debug for VirtualArena {
     }
 }
 
-const VA_INIT_OK: u32 = 0;
-const VA_INIT_ZERO_RESERVE: u32 = 1;
-const VA_INIT_BAD_MAX_ALLOCS: u32 = 2;
-
-const VA_ALLOC_OK: u32 = 0;
-const VA_ALLOC_INVALID_ALIGN: u32 = 1;
-const VA_ALLOC_TOO_MANY_ALLOCS: u32 = 2;
-const VA_ALLOC_SIZE_OVERFLOW: u32 = 3;
-
-const VA_RESOLVE_CROSS_ARENA: u32 = 1;
-const VA_RESOLVE_STALE: u32 = 2;
-
-const VA_EXTEND_OK: u32 = 0;
-const VA_EXTEND_NOT_TIP: u32 = 1;
-const VA_EXTEND_PROTECTED: u32 = 2;
-const VA_EXTEND_SIZE_OVERFLOW: u32 = 3;
-
-const HOLE_NOOP: u32 = 0;
-const HOLE_MERGE_BOTH: u32 = 1;
-const HOLE_MERGE_PREV: u32 = 2;
-const HOLE_MERGE_NEXT: u32 = 3;
+use crate::port_binding::{
+    HOLE_MERGE_BOTH, HOLE_MERGE_NEXT, HOLE_MERGE_PREV, HOLE_NOOP, VA_ALLOC_INVALID_ALIGN,
+    VA_ALLOC_OK, VA_ALLOC_SIZE_OVERFLOW, VA_ALLOC_TOO_MANY_ALLOCS, VA_EXTEND_NOT_TIP, VA_EXTEND_OK,
+    VA_EXTEND_PROTECTED, VA_EXTEND_SIZE_OVERFLOW, VA_INIT_BAD_MAX_ALLOCS, VA_INIT_OK,
+    VA_INIT_ZERO_RESERVE, VA_RESOLVE_CROSS_ARENA, VA_RESOLVE_STALE,
+};
 
 impl VirtualArena {
     pub fn new(config: VirtualArenaConfig) -> Result<Self, VirtualArenaError> {
@@ -1171,10 +1156,9 @@ mod tests {
 
     #[test]
     fn vesper_virtual_bookkeeping_matches_reference() {
-        const VA_RESOLVE_OK: u32 = 0;
-        const VA_EXTEND_EXHAUSTED: u32 = 4;
-        const VA_INIT_SIZE_OVERFLOW: u32 = 3;
-        const HOLE_INSERT: u32 = 4;
+        use crate::port_binding::{
+            HOLE_INSERT, VA_EXTEND_EXHAUSTED, VA_INIT_SIZE_OVERFLOW, VA_RESOLVE_OK,
+        };
 
         // virtual_arena_resolve
         for handle_arena in [1u64, 2] {

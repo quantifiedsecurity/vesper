@@ -1,0 +1,715 @@
+// Validated literal tags from manuscript §7.8 (`hex`, `bytes`, `dur`, `ip`, `re`).
+// Each tag touching a string delimiter (`hex"5653 5031"`, `bytes"4KiB"`,
+// `dur"10ms"`, `ip"10.0.0.1"`, `re"[a-z]+"`) expands via `$text:tag_value`
+// to its deterministic validator.
+
+const U64_MAX_VAL: u64 = 18446744073709551615;
+const DECIMAL_RADIX: u64 = 10;
+const HEX_RADIX: u8 = 16;
+const HEX_ALPHA_BASE: u8 = 10;
+const IPV4_OCTETS: u64 = 4;
+const IPV4_THIRD_OCTET: u64 = 2;
+const IPV4_MAX_OCTET: u64 = 255;
+const OCTET_SHIFT_A: u32 = 24;
+const OCTET_SHIFT_B: u32 = 16;
+const OCTET_SHIFT_C: u32 = 8;
+
+const ASCII_TAB: u8 = 9;
+const ASCII_LF: u8 = 10;
+const ASCII_CR: u8 = 13;
+const ASCII_SPACE: u8 = 32;
+const ASCII_DOLLAR: u8 = 36;
+const ASCII_STAR: u8 = 42;
+const ASCII_PLUS: u8 = 43;
+const ASCII_HYPHEN: u8 = 45;
+const ASCII_DOT: u8 = 46;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_QUESTION: u8 = 63;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_B: u8 = 66;
+const ASCII_UPPER_F: u8 = 70;
+const ASCII_UPPER_G: u8 = 71;
+const ASCII_UPPER_K: u8 = 75;
+const ASCII_UPPER_M: u8 = 77;
+const ASCII_UPPER_T: u8 = 84;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LBRACKET: u8 = 91;
+const ASCII_BACKSLASH: u8 = 92;
+const ASCII_RBRACKET: u8 = 93;
+const ASCII_CARET: u8 = 94;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_D: u8 = 100;
+const ASCII_LOWER_F: u8 = 102;
+const ASCII_LOWER_H: u8 = 104;
+const ASCII_LOWER_I: u8 = 105;
+const ASCII_LOWER_M: u8 = 109;
+const ASCII_LOWER_N: u8 = 110;
+const ASCII_LOWER_S: u8 = 115;
+const ASCII_LOWER_U: u8 = 117;
+const ASCII_LOWER_W: u8 = 119;
+const ASCII_LOWER_Z: u8 = 122;
+
+const SCALE_ONE: u64 = 1;
+const SCALE_KB: u64 = 1000;
+const SCALE_MB: u64 = 1000000;
+const SCALE_GB: u64 = 1000000000;
+const SCALE_TB: u64 = 1000000000000;
+const SCALE_KIB: u64 = 1024;
+const SCALE_MIB: u64 = 1048576;
+const SCALE_GIB: u64 = 1073741824;
+const SCALE_TIB: u64 = 1099511627776;
+
+const DUR_NS: u64 = 1;
+const DUR_US: u64 = 1000;
+const DUR_MS: u64 = 1000000;
+const DUR_SEC: u64 = 1000000000;
+const DUR_MIN: u64 = 60000000000;
+const DUR_HOUR: u64 = 3600000000000;
+
+const MAX_REGEX_TOKENS: u64 = 63;
+const BITSET_WORDS: u64 = 4;
+const BITS_PER_WORD: u64 = 64;
+const REGEX_RANGE_LEN: u64 = 3;
+const UNIT_LEN_TWO: u64 = 2;
+const UNIT_LEN_THREE: u64 = 3;
+const QUANT_EXACT: u8 = 0;
+const QUANT_OPTIONAL: u8 = 1;
+const QUANT_STAR: u8 = 2;
+const QUANT_PLUS: u8 = 3;
+
+pub copy struct Ipv4Addr {
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+impl Eq for Ipv4Addr {
+    fn eq(in self, in other: Ipv4Addr) -> bool {
+        self.a == other.a && self.b == other.b && self.c == other.c && self.d == other.d
+    }
+}
+
+pub fn ipv4_to_u32_be(addr: Ipv4Addr) -> u32 {
+    let wa = wrapping_shl_u32(widen_u32(addr.a), OCTET_SHIFT_A);
+    let wb = wrapping_shl_u32(widen_u32(addr.b), OCTET_SHIFT_B);
+    let wc = wrapping_shl_u32(widen_u32(addr.c), OCTET_SHIFT_C);
+    let wd = widen_u32(addr.d);
+    wa | wb | wc | wd
+}
+
+// One character-class matcher (256-bit table in four u64 words) plus its
+// quantifier (`QUANT_EXACT`, `QUANT_OPTIONAL`, `QUANT_STAR`, `QUANT_PLUS`).
+copy struct RegexStep {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    quant: u8,
+}
+
+pub struct Regex {
+    anchored_start: bool,
+    anchored_end: bool,
+    steps: ChunkSeq[RegexStep],
+}
+
+fn checked_mul(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        return Option::Some(0);
+    }
+    if a > (U64_MAX_VAL / b) {
+        return Option::None;
+    }
+    Option::Some(a *% b)
+}
+
+fn checked_add(a: u64, b: u64) -> Option[u64] {
+    if a > (U64_MAX_VAL -% b) {
+        return Option::None;
+    }
+    Option::Some(a +% b)
+}
+
+fn hex_nibble(b: u8) -> Option[u8] {
+    if b >= ASCII_ZERO && b <= ASCII_NINE {
+        Option::Some(b -% ASCII_ZERO)
+    } else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F {
+        Option::Some((b -% ASCII_UPPER_A) +% HEX_ALPHA_BASE)
+    } else if b >= ASCII_LOWER_A && b <= ASCII_LOWER_F {
+        Option::Some((b -% ASCII_LOWER_A) +% HEX_ALPHA_BASE)
+    } else {
+        Option::None
+    }
+}
+
+// Parse hex byte pairs separated by optional ASCII spaces or underscores.
+// Rejects odd nibble counts and non-hex characters.
+pub fn parse_hex_str(in text: Str) -> Option[ChunkSeq[u8]] {
+    let raw = text.as_bytes();
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut pending: Option[u8] = Option::None;
+    for i in 0..raw.len() {
+        let ch = raw.try_get(i).unwrap_or(0);
+        if ch == ASCII_SPACE || ch == ASCII_UNDERSCORE {
+            match pending {
+                Option::Some(_) => return Option::None,
+                Option::None => {},
+            }
+        } else {
+            let nib = match hex_nibble(ch) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            match pending {
+                Option::None => {
+                    pending = Option::Some(nib);
+                },
+                Option::Some(hi) => {
+                    r#out.push((hi *% HEX_RADIX) +% nib);
+                    pending = Option::None;
+                },
+            }
+        }
+    }
+    match pending {
+        Option::None => Option::Some(r#out),
+        Option::Some(_) => Option::None,
+    }
+}
+
+fn parse_leading_uint(in raw: Slice[u8], inout cursor: u64) -> Option[u64] {
+    let start = cursor;
+    let mut acc: u64 = 0;
+    let mut digits: u64 = 0;
+    while cursor < raw.len() {
+        let ch = raw.try_get(cursor).unwrap_or(0);
+        if ch == ASCII_UNDERSCORE {
+            if cursor == start {
+                return Option::None;
+            }
+            cursor = cursor +% 1;
+        } else if ch >= ASCII_ZERO && ch <= ASCII_NINE {
+            let scaled = match checked_mul(acc, DECIMAL_RADIX) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let next = match checked_add(scaled, widen_u64(ch -% ASCII_ZERO)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            acc = next;
+            digits = digits +% 1;
+            cursor = cursor +% 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 {
+        Option::None
+    } else {
+        Option::Some(acc)
+    }
+}
+
+// Parse exact byte-count literals (`B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`).
+pub fn parse_bytes_str(in text: Str) -> Option[u64] {
+    let raw = text.as_bytes();
+    let mut at: u64 = 0;
+    let base = match parse_leading_uint(in raw, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    while at < raw.len() && raw.try_get(at).unwrap_or(0) == ASCII_SPACE {
+        at = at +% 1;
+    }
+    let rem = raw.len() -% at;
+    let scale = if rem == 0 {
+        SCALE_ONE
+    } else if rem == 1 && raw.try_get(at).unwrap_or(0) == ASCII_UPPER_B {
+        SCALE_ONE
+    } else if rem == UNIT_LEN_TWO && raw.try_get(at +% 1).unwrap_or(0) == ASCII_UPPER_B {
+        let unit = raw.try_get(at).unwrap_or(0);
+        if unit == ASCII_UPPER_K {
+            SCALE_KB
+        } else if unit == ASCII_UPPER_M {
+            SCALE_MB
+        } else if unit == ASCII_UPPER_G {
+            SCALE_GB
+        } else if unit == ASCII_UPPER_T {
+            SCALE_TB
+        } else {
+            return Option::None;
+        }
+    } else if rem == UNIT_LEN_THREE
+        && raw.try_get(at +% 1).unwrap_or(0) == ASCII_LOWER_I
+        && raw.try_get(at +% UNIT_LEN_TWO).unwrap_or(0) == ASCII_UPPER_B
+    {
+        let unit = raw.try_get(at).unwrap_or(0);
+        if unit == ASCII_UPPER_K {
+            SCALE_KIB
+        } else if unit == ASCII_UPPER_M {
+            SCALE_MIB
+        } else if unit == ASCII_UPPER_G {
+            SCALE_GIB
+        } else if unit == ASCII_UPPER_T {
+            SCALE_TIB
+        } else {
+            return Option::None;
+        }
+    } else {
+        return Option::None;
+    };
+    checked_mul(base, scale)
+}
+
+// Parse monotonic duration literals (`ns`, `us`, `ms`, `s`, `m`, `h`) into nanoseconds.
+pub fn parse_dur_ns_str(in text: Str) -> Option[u64] {
+    let raw = text.as_bytes();
+    let mut at: u64 = 0;
+    let base = match parse_leading_uint(in raw, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    while at < raw.len() && raw.try_get(at).unwrap_or(0) == ASCII_SPACE {
+        at = at +% 1;
+    }
+    let rem = raw.len() -% at;
+    let scale = if rem == 1 {
+        let u0 = raw.try_get(at).unwrap_or(0);
+        if u0 == ASCII_LOWER_S {
+            DUR_SEC
+        } else if u0 == ASCII_LOWER_M {
+            DUR_MIN
+        } else if u0 == ASCII_LOWER_H {
+            DUR_HOUR
+        } else {
+            return Option::None;
+        }
+    } else if rem == UNIT_LEN_TWO && raw.try_get(at +% 1).unwrap_or(0) == ASCII_LOWER_S {
+        let u0 = raw.try_get(at).unwrap_or(0);
+        if u0 == ASCII_LOWER_N {
+            DUR_NS
+        } else if u0 == ASCII_LOWER_U {
+            DUR_US
+        } else if u0 == ASCII_LOWER_M {
+            DUR_MS
+        } else {
+            return Option::None;
+        }
+    } else {
+        return Option::None;
+    };
+    checked_mul(base, scale)
+}
+
+// Parse strict dotted-quad IPv4 literals (`10.0.0.1`), rejecting leading zeros and octets > 255.
+pub fn parse_ipv4_str(in text: Str) -> Option[Ipv4Addr] {
+    let raw = text.as_bytes();
+    if raw.is_empty() {
+        return Option::None;
+    }
+    let mut addr = Ipv4Addr { a: 0, b: 0, c: 0, d: 0 };
+    let mut at: u64 = 0;
+    for part in 0..IPV4_OCTETS {
+        if at >= raw.len() {
+            return Option::None;
+        }
+        let first = raw.try_get(at).unwrap_or(0);
+        if first < ASCII_ZERO || first > ASCII_NINE {
+            return Option::None;
+        }
+        let mut val: u64 = 0;
+        let mut digits: u64 = 0;
+        while at < raw.len() {
+            let ch = raw.try_get(at).unwrap_or(0);
+            if ch < ASCII_ZERO || ch > ASCII_NINE {
+                break;
+            }
+            if digits == 1 && val == 0 {
+                return Option::None;
+            }
+            val = (val *% DECIMAL_RADIX) +% widen_u64(ch -% ASCII_ZERO);
+            if val > IPV4_MAX_OCTET {
+                return Option::None;
+            }
+            digits = digits +% 1;
+            at = at +% 1;
+        }
+        let byte_val = wrapping_u8(val);
+        if part == 0 {
+            addr.a = byte_val;
+        } else if part == 1 {
+            addr.b = byte_val;
+        } else if part == IPV4_THIRD_OCTET {
+            addr.c = byte_val;
+        } else {
+            addr.d = byte_val;
+        }
+        if part +% 1 < IPV4_OCTETS {
+            if at >= raw.len() || raw.try_get(at).unwrap_or(0) != ASCII_DOT {
+                return Option::None;
+            }
+            at = at +% 1;
+        }
+    }
+    if at != raw.len() {
+        return Option::None;
+    }
+    Option::Some(addr)
+}
+
+fn step_empty(quant: u8) -> RegexStep {
+    RegexStep { w0: 0, w1: 0, w2: 0, w3: 0, quant }
+}
+
+fn step_set_byte(inout step.{w0, w1, w2, w3}: RegexStep, ch: u8) {
+    let idx = widen_u64(ch);
+    let word = idx / BITS_PER_WORD;
+    let bit = wrapping_shl_u64(1, wrapping_u32(idx % BITS_PER_WORD));
+    if word == 0 {
+        step.w0 = step.w0 | bit;
+    } else if word == 1 {
+        step.w1 = step.w1 | bit;
+    } else if word == UNIT_LEN_TWO {
+        step.w2 = step.w2 | bit;
+    } else if word < BITSET_WORDS {
+        step.w3 = step.w3 | bit;
+    }
+}
+
+fn step_set_range(inout step.{w0, w1, w2, w3}: RegexStep, lo: u8, hi: u8) {
+    let mut cur = widen_u64(lo);
+    let end = widen_u64(hi);
+    while cur <= end {
+        step_set_byte(inout step, wrapping_u8(cur));
+        cur = cur +% 1;
+    }
+}
+
+fn step_invert(inout step.{w0, w1, w2, w3}: RegexStep) {
+    step.w0 = step.w0 ^ U64_MAX_VAL;
+    step.w1 = step.w1 ^ U64_MAX_VAL;
+    step.w2 = step.w2 ^ U64_MAX_VAL;
+    step.w3 = step.w3 ^ U64_MAX_VAL;
+}
+
+fn step_matches_byte(in step: RegexStep, ch: u8) -> bool {
+    let idx = widen_u64(ch);
+    let word = idx / BITS_PER_WORD;
+    let bit = wrapping_shl_u64(1, wrapping_u32(idx % BITS_PER_WORD));
+    let mask = if word == 0 {
+        step.w0
+    } else if word == 1 {
+        step.w1
+    } else if word == UNIT_LEN_TWO {
+        step.w2
+    } else {
+        step.w3
+    };
+    (mask & bit) != 0
+}
+
+fn apply_escape_class(inout step.{w0, w1, w2, w3}: RegexStep, code: u8) -> bool {
+    if code == ASCII_LOWER_D {
+        step_set_range(inout step, ASCII_ZERO, ASCII_NINE);
+        true
+    } else if code == ASCII_LOWER_W {
+        step_set_range(inout step, ASCII_ZERO, ASCII_NINE);
+        step_set_range(inout step, ASCII_UPPER_A, ASCII_UPPER_Z);
+        step_set_range(inout step, ASCII_LOWER_A, ASCII_LOWER_Z);
+        step_set_byte(inout step, ASCII_UNDERSCORE);
+        true
+    } else if code == ASCII_LOWER_S {
+        step_set_byte(inout step, ASCII_SPACE);
+        step_set_byte(inout step, ASCII_TAB);
+        step_set_byte(inout step, ASCII_LF);
+        step_set_byte(inout step, ASCII_CR);
+        true
+    } else if code == ASCII_DOT
+        || code == ASCII_STAR
+        || code == ASCII_PLUS
+        || code == ASCII_QUESTION
+        || code == ASCII_LBRACKET
+        || code == ASCII_RBRACKET
+        || code == ASCII_BACKSLASH
+        || code == ASCII_CARET
+        || code == ASCII_DOLLAR
+        || code == ASCII_HYPHEN
+    {
+        step_set_byte(inout step, code);
+        true
+    } else {
+        false
+    }
+}
+
+// Compile a bounded regular expression (literals, `.`, `[a-z0-9_]` / `[^...]`,
+// `\d`/`\w`/`\s`/escaped metacharacters, `?`, `*`, `+`, and `^` / `$` anchors)
+// into a linear-time bitmask NFA of at most 63 character steps.
+pub fn compile_regex_str(in pattern: Str) -> Option[Regex] {
+    let raw = pattern.as_bytes();
+    if raw.is_empty() {
+        return Option::None;
+    }
+    let mut at: u64 = 0;
+    let mut anchored_start = false;
+    if raw.try_get(0).unwrap_or(0) == ASCII_CARET {
+        anchored_start = true;
+        at = 1;
+    }
+    let mut end = raw.len();
+    let mut anchored_end = false;
+    if end > at && raw.try_get(end -% 1).unwrap_or(0) == ASCII_DOLLAR {
+        let mut slash_pos = end -% 1;
+        let mut slashes: u64 = 0;
+        while slash_pos > at && raw.try_get(slash_pos -% 1).unwrap_or(0) == ASCII_BACKSLASH {
+            slashes = slashes +% 1;
+            slash_pos = slash_pos -% 1;
+        }
+        let escaped = (slashes & 1) == 1;
+        if !escaped {
+            anchored_end = true;
+            end = end -% 1;
+        }
+    }
+    let mut steps = ChunkSeq::new[RegexStep]();
+    while at < end {
+        if steps.len() >= MAX_REGEX_TOKENS {
+            return Option::None;
+        }
+        let ch = raw.try_get(at).unwrap_or(0);
+        if ch == ASCII_STAR || ch == ASCII_PLUS || ch == ASCII_QUESTION || ch == ASCII_RBRACKET {
+            return Option::None;
+        }
+        let mut step = step_empty(QUANT_EXACT);
+        if ch == ASCII_DOT {
+            step_invert(inout step);
+            at = at +% 1;
+        } else if ch == ASCII_BACKSLASH {
+            at = at +% 1;
+            if at >= end {
+                return Option::None;
+            }
+            let esc = raw.try_get(at).unwrap_or(0);
+            if !apply_escape_class(inout step, esc) {
+                return Option::None;
+            }
+            at = at +% 1;
+        } else if ch == ASCII_LBRACKET {
+            at = at +% 1;
+            let mut negated = false;
+            if at < end && raw.try_get(at).unwrap_or(0) == ASCII_CARET {
+                negated = true;
+                at = at +% 1;
+            }
+            let mut count_in_class: u64 = 0;
+            let mut closed = false;
+            while at < end {
+                let c0 = raw.try_get(at).unwrap_or(0);
+                if c0 == ASCII_RBRACKET && count_in_class > 0 {
+                    closed = true;
+                    at = at +% 1;
+                    break;
+                }
+                if c0 == ASCII_BACKSLASH {
+                    at = at +% 1;
+                    if at >= end {
+                        return Option::None;
+                    }
+                    let esc = raw.try_get(at).unwrap_or(0);
+                    if !apply_escape_class(inout step, esc) {
+                        return Option::None;
+                    }
+                    at = at +% 1;
+                    count_in_class = count_in_class +% 1;
+                } else if (at +% UNIT_LEN_TWO) < end
+                    && raw.try_get(at +% 1).unwrap_or(0) == ASCII_HYPHEN
+                    && raw.try_get(at +% UNIT_LEN_TWO).unwrap_or(0) != ASCII_RBRACKET
+                {
+                    let hi = raw.try_get(at +% UNIT_LEN_TWO).unwrap_or(0);
+                    if hi < c0 {
+                        return Option::None;
+                    }
+                    step_set_range(inout step, c0, hi);
+                    at = at +% REGEX_RANGE_LEN;
+                    count_in_class = count_in_class +% 1;
+                } else {
+                    step_set_byte(inout step, c0);
+                    at = at +% 1;
+                    count_in_class = count_in_class +% 1;
+                }
+            }
+            if !closed {
+                return Option::None;
+            }
+            if negated {
+                step_invert(inout step);
+            }
+        } else {
+            step_set_byte(inout step, ch);
+            at = at +% 1;
+        }
+
+        if at < end {
+            let q = raw.try_get(at).unwrap_or(0);
+            if q == ASCII_QUESTION {
+                step.quant = QUANT_OPTIONAL;
+                at = at +% 1;
+            } else if q == ASCII_STAR {
+                step.quant = QUANT_STAR;
+                at = at +% 1;
+            } else if q == ASCII_PLUS {
+                step.quant = QUANT_PLUS;
+                at = at +% 1;
+            }
+        }
+        steps.push(step);
+    }
+    Option::Some(Regex { anchored_start, anchored_end, steps })
+}
+
+fn epsilon_close(in steps: Slice[RegexStep], initial: u64) -> u64 {
+    let mut active = initial;
+    let n = steps.len();
+    for i in 0..n {
+        let bit = wrapping_shl_u64(1, wrapping_u32(i));
+        if (active & bit) != 0 {
+            let q = match steps.try_get(i) {
+                Option::Some(s) => s.quant,
+                Option::None => QUANT_EXACT,
+            };
+            if q == QUANT_OPTIONAL || q == QUANT_STAR {
+                active = active | wrapping_shl_u64(1, wrapping_u32(i +% 1));
+            }
+        }
+    }
+    active
+}
+
+// Linear-time Thompson bitmask evaluation with zero backtracking blowup.
+pub fn regex_is_match(in rx: Regex, in input: Slice[u8]) -> bool {
+    let steps = rx.steps.as_slice();
+    let n = steps.len();
+    let accept_bit = wrapping_shl_u64(1, wrapping_u32(n));
+    let mut active = epsilon_close(in steps, 1);
+    if !rx.anchored_end && (active & accept_bit) != 0 {
+        return true;
+    }
+    for pos in 0..input.len() {
+        let ch = input.try_get(pos).unwrap_or(0);
+        let mut next: u64 = if rx.anchored_start { 0 } else { 1 };
+        for i in 0..n {
+            let bit = wrapping_shl_u64(1, wrapping_u32(i));
+            if (active & bit) != 0 {
+                if let Option::Some(step) = steps.try_get(i) {
+                    if step_matches_byte(in step, ch) {
+                        next = next | wrapping_shl_u64(1, wrapping_u32(i +% 1));
+                        if step.quant == QUANT_STAR || step.quant == QUANT_PLUS {
+                            next = next | bit;
+                        }
+                    }
+                }
+            }
+        }
+        active = epsilon_close(in steps, next);
+        if !rx.anchored_end && (active & accept_bit) != 0 {
+            return true;
+        }
+    }
+    (active & accept_bit) != 0
+}
+
+pub sugar hex: tag {
+    rule (hex $text:tag_value) => {
+        parse_hex_str(in $text)
+    }
+}
+
+pub sugar bytes: tag {
+    rule (bytes $text:tag_value) => {
+        parse_bytes_str(in $text)
+    }
+}
+
+pub sugar dur: tag {
+    rule (dur $text:tag_value) => {
+        parse_dur_ns_str(in $text)
+    }
+}
+
+pub sugar ip: tag {
+    rule (ip $text:tag_value) => {
+        parse_ipv4_str(in $text)
+    }
+}
+
+pub sugar re: tag {
+    rule (re $text:tag_value) => {
+        compile_regex_str(in $text)
+    }
+}
+
+test {
+    fn test_hex_bytes_dur_and_ip_literals() -> bool {
+        let decoded = match hex"5653 5031_00ff" {
+            Option::Some(b) =>
+                b.len() == 6
+                    && b.try_get(0) == Option::Some(0x56)
+                    && b.try_get(5) == Option::Some(0xff),
+            Option::None => false,
+        };
+        let bad_hex = match hex"abc" {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        let sizes = bytes"4KiB" == Option::Some(4096)
+            && bytes"2KB" == Option::Some(2000)
+            && bytes"1MiB" == Option::Some(1048576)
+            && bytes"99ZZ" == Option::None;
+        let durations = dur"10ms" == Option::Some(10000000)
+            && dur"250ns" == Option::Some(250)
+            && dur"2s" == Option::Some(2000000000)
+            && dur"5days" == Option::None;
+        let addr_ok = match ip"10.0.0.1" {
+            Option::Some(addr) => ipv4_to_u32_be(addr) == 0x0a000001,
+            Option::None => false,
+        };
+        let addr_bad = ip"256.0.0.1" == Option::None && ip"10.01.0.1" == Option::None;
+        decoded && bad_hex && sizes && durations && addr_ok && addr_bad
+    }
+
+    fn test_regex_literal_compile_and_match() -> bool {
+        let ident_rx = match re"^[a-z_][a-z0-9_]*$" {
+            Option::Some(rx) =>
+                regex_is_match(in rx, in "wal_sync_42".as_bytes())
+                    && !regex_is_match(in rx, in "42_bad".as_bytes()),
+            Option::None => false,
+        };
+        let digits_rx = match re"\d+" {
+            Option::Some(rx) =>
+                regex_is_match(in rx, in "lsn=99".as_bytes())
+                    && !regex_is_match(in rx, in "none".as_bytes()),
+            Option::None => false,
+        };
+        let escaped_backslash_anchor_rx = match re"^foo\\$" {
+            Option::Some(rx) =>
+                regex_is_match(in rx, in "foo\\".as_bytes())
+                    && !regex_is_match(in rx, in "foo\\bar".as_bytes()),
+            Option::None => false,
+        };
+        let literal_dollar_rx = match re"^foo\$" {
+            Option::Some(rx) =>
+                regex_is_match(in rx, in "foo$".as_bytes())
+                    && !regex_is_match(in rx, in "foo".as_bytes()),
+            Option::None => false,
+        };
+        let invalid_rx = match re"[z-a]" {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        ident_rx && digits_rx && escaped_backslash_anchor_rx && literal_dollar_rx && invalid_rx
+    }
+}

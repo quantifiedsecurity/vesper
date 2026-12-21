@@ -1,0 +1,286 @@
+// Stage 2 CLI command handler for `vesper forge wasm`: spawns an isolated WASI
+// macro component step runner and validates its generated code through
+// `@vesper/forge-engine`'s hygiene, checker, and [T-MacroConfinement] pass.
+use @vesper-std/fs::{IoError, create_new, error_text};
+use @vesper-std/process::{arg_bytes, command_path, null, release, spawn, stdio};
+use @vesper/cli-commands::{PrintFailed, arg, byte_at, fail, print, stdout_stream};
+use @vesper/driver::{Args, args_count, eq};
+use @vesper/forge-engine::{finish_wasm_macro, prepare_wasm_macro, reject_wasm_execution};
+use super::forge::reject_wasm_config;
+
+const ACTION_CHECK: u32 = 0;
+const ACTION_EXPAND: u32 = 1;
+const ACTION_LEAN: u32 = 2;
+
+const WASM_SUBACTION_ARG: u64 = 2;
+const WASM_ARGS_START: u64 = 3;
+const ASCII_HYPHEN: u8 = 45;
+const MAX_NAMESPACE_BYTES: u64 = 256;
+
+pub const WASM_USAGE: Str = "Usage: vesper forge wasm <check|expand|lean> SOURCE --host HOST --component COMPONENT --out OUTPUT_DIRECTORY [--entry ENTRY] [--fuel FUEL] [--package @local/source] [--policy FILE] [--json] [--provenance FILE]\nExecute a sandboxed WASI macro component via HOST and enforce Stage 2 Forge hygiene and [T-MacroConfinement] authority checking.\n";
+
+pub fn run_wasm_host(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
+    let n = args_count(in args);
+    for idx in WASM_SUBACTION_ARG..n {
+        let opt = arg(in args, idx);
+        if eq(in opt.as_slice(), in "--help") || eq(in opt.as_slice(), in "-h") {
+            print(stdout_stream(), in WASM_USAGE.as_bytes());
+            return 0;
+        }
+    }
+    if n <= WASM_SUBACTION_ARG {
+        return reject_wasm_config(
+            false,
+            in "missing forge wasm action; see forge wasm --help".as_bytes(),
+        );
+    }
+    let sub_buf = arg(in args, WASM_SUBACTION_ARG);
+    let sub = sub_buf.as_slice();
+    let check = eq(in sub, in "check");
+    let mut action: u32 = ACTION_CHECK;
+    if check {
+        action = ACTION_CHECK;
+    } else if eq(in sub, in "expand") {
+        action = ACTION_EXPAND;
+    } else if eq(in sub, in "lean") {
+        action = ACTION_LEAN;
+    } else {
+        return reject_wasm_config(check, in "expected forge wasm check, expand or lean".as_bytes());
+    }
+    let mut has_input = false;
+    let mut input = ChunkSeq::new[u8]();
+    let mut has_host = false;
+    let mut host = ChunkSeq::new[u8]();
+    let mut has_component = false;
+    let mut component = ChunkSeq::new[u8]();
+    let mut has_out_dir = false;
+    let mut out_dir = ChunkSeq::new[u8]();
+    let mut has_entry = false;
+    let mut entry = ChunkSeq::new[u8]();
+    let mut has_fuel = false;
+    let mut fuel = ChunkSeq::new[u8]();
+    let mut has_package = false;
+    let mut package = ChunkSeq::new[u8]();
+    let mut has_policy = false;
+    let mut policy = ChunkSeq::new[u8]();
+    let mut has_provenance = false;
+    let mut provenance = ChunkSeq::new[u8]();
+    let mut json = false;
+    let mut i = WASM_ARGS_START;
+    while i < n {
+        let cur_buf = arg(in args, i);
+        let cur = cur_buf.as_slice();
+        if eq(in cur, in "--host") {
+            i = i +% 1;
+            if i >= n || has_host {
+                return reject_wasm_config(
+                    check,
+                    in "--host requires a single host executable".as_bytes(),
+                );
+            }
+            let val = arg(in args, i);
+            has_host = true;
+            host.extend(in val.as_slice());
+        } else if eq(in cur, in "--component") {
+            i = i +% 1;
+            if i >= n || has_component {
+                return reject_wasm_config(
+                    check,
+                    in "--component requires a single WASI component".as_bytes(),
+                );
+            }
+            let val = arg(in args, i);
+            has_component = true;
+            component.extend(in val.as_slice());
+        } else if eq(in cur, in "--out") {
+            i = i +% 1;
+            if i >= n || has_out_dir {
+                return reject_wasm_config(
+                    check,
+                    in "--out requires a scratch output directory".as_bytes(),
+                );
+            }
+            let val = arg(in args, i);
+            has_out_dir = true;
+            out_dir.extend(in val.as_slice());
+        } else if eq(in cur, in "--entry") {
+            i = i +% 1;
+            if i >= n || has_entry {
+                return reject_wasm_config(
+                    check,
+                    in "--entry requires a single entry name".as_bytes(),
+                );
+            }
+            let val = arg(in args, i);
+            has_entry = true;
+            entry.extend(in val.as_slice());
+        } else if eq(in cur, in "--fuel") {
+            i = i +% 1;
+            if i >= n || has_fuel {
+                return reject_wasm_config(
+                    check,
+                    in "--fuel requires a single fuel budget".as_bytes(),
+                );
+            }
+            let val = arg(in args, i);
+            has_fuel = true;
+            fuel.extend(in val.as_slice());
+        } else if eq(in cur, in "--package") {
+            i = i +% 1;
+            if i >= n || has_package {
+                return reject_wasm_config(
+                    check,
+                    in "--package requires a single namespace".as_bytes(),
+                );
+            }
+            let val = arg(in args, i);
+            if val.len() > MAX_NAMESPACE_BYTES {
+                return reject_wasm_config(
+                    check,
+                    in "duplicate or oversized package namespace".as_bytes(),
+                );
+            }
+            has_package = true;
+            package.extend(in val.as_slice());
+        } else if eq(in cur, in "--policy") {
+            i = i +% 1;
+            if i >= n || has_policy {
+                return reject_wasm_config(
+                    check,
+                    in "--policy requires a single policy file".as_bytes(),
+                );
+            }
+            let val = arg(in args, i);
+            has_policy = true;
+            policy.extend(in val.as_slice());
+        } else if eq(in cur, in "--provenance") && action == ACTION_LEAN {
+            i = i +% 1;
+            if i >= n || has_provenance {
+                return reject_wasm_config(
+                    check,
+                    in "--provenance requires a single file".as_bytes(),
+                );
+            }
+            let val = arg(in args, i);
+            has_provenance = true;
+            provenance.extend(in val.as_slice());
+        } else if eq(in cur, in "--json") && check && !json {
+            json = true;
+        } else {
+            if !cur.is_empty() && byte_at(in cur, 0) == ASCII_HYPHEN {
+                return reject_wasm_config(check, in "unsupported forge wasm option".as_bytes());
+            }
+            if has_input {
+                return reject_wasm_config(check, in "only one source file is supported".as_bytes());
+            }
+            has_input = true;
+            input.extend(in cur);
+        }
+        i = i +% 1;
+    }
+    if !has_input || !has_host || !has_component || !has_out_dir {
+        return reject_wasm_config(
+            check,
+            in "forge wasm requires SOURCE, --host, --component, and --out".as_bytes(),
+        );
+    }
+    if !has_package {
+        package.extend(in "@local/source".as_bytes());
+    }
+    let spec = prepare_wasm_macro(action, in input.as_slice());
+    if !spec.ok {
+        if !spec.failure.stdout.is_empty() {
+            print(stdout_stream(), in spec.failure.stdout.as_slice());
+        }
+        return fail(in spec.failure.error.as_slice());
+    }
+    let effective_entry = if has_entry {
+        entry.as_slice()
+    } else {
+        spec.entry_name.as_slice()
+    };
+    let mut command = command_path(in host.as_slice());
+    stdio(inout command, null(), null());
+    arg_bytes(inout command, in "--component".as_bytes());
+    arg_bytes(inout command, in component.as_slice());
+    arg_bytes(inout command, in "--entry".as_bytes());
+    arg_bytes(inout command, in effective_entry);
+    arg_bytes(inout command, in "--out".as_bytes());
+    arg_bytes(inout command, in out_dir.as_slice());
+    if has_fuel {
+        arg_bytes(inout command, in "--fuel".as_bytes());
+        arg_bytes(inout command, in fuel.as_slice());
+    }
+    let mut child = match spawn(sink command) {
+        Result::Ok(c) => c,
+        Result::Err(error) => {
+            let msg = error_text(error);
+            let rej = reject_wasm_execution(action, in spec.source.as_slice(), in msg.as_slice());
+            if !rej.stdout.is_empty() {
+                print(stdout_stream(), in rej.stdout.as_slice());
+            }
+            return fail(in rej.error.as_slice());
+        },
+    };
+    let status = child.wait();
+    release(sink child);
+    let exited_zero = match status {
+        Result::Ok(st) => st.exited && st.code == 0,
+        Result::Err(_) => false,
+    };
+    if !exited_zero {
+        let rej = reject_wasm_execution(
+            action,
+            in spec.source.as_slice(),
+            in "wasm macro component execution failed".as_bytes(),
+        );
+        if !rej.stdout.is_empty() {
+            print(stdout_stream(), in rej.stdout.as_slice());
+        }
+        return fail(in rej.error.as_slice());
+    }
+    let mut expanded_file = ChunkSeq::new[u8]();
+    expanded_file.extend(in out_dir.as_slice());
+    expanded_file.extend(in "/expanded.ves".as_bytes());
+    let result = finish_wasm_macro(
+        action,
+        in spec,
+        in expanded_file.as_slice(),
+        in package.as_slice(),
+        has_policy,
+        in policy.as_slice(),
+    );
+    if result.declined {
+        return fail(in "Forge frontend could not establish a checked result".as_bytes());
+    }
+    if has_provenance && result.error.is_empty() {
+        let path = match String::from_utf8(in provenance.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return fail(in "invalid UTF-8 provenance path".as_bytes()),
+        };
+        if result.manifest.is_empty() {
+            return fail(in "missing Forge provenance".as_bytes());
+        }
+        let error = handle Fail[IoError] in {
+            create_new(in path.as_str(), in result.manifest.as_slice());
+            ChunkSeq::new[u8]()
+        } with {
+            return v => v,
+            raise(e, _) => error_text(e),
+        };
+        if !error.is_empty() {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in provenance.as_slice());
+            message.extend(in ": ".as_bytes());
+            message.extend(in error.as_slice());
+            return fail(in message.as_slice());
+        }
+    }
+    if !result.stdout.is_empty() {
+        print(stdout_stream(), in result.stdout.as_slice());
+    }
+    if !result.error.is_empty() {
+        return fail(in result.error.as_slice());
+    }
+    0
+}

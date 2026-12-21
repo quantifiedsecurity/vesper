@@ -78,11 +78,12 @@ pub fn topological(
     (post, acyclic)
 }
 
-// The reachable block graph of a cyclic body: reverse postorder, immediate
-// dominators and loop headers (`structured_body`).
+// The reachable blocks of a cyclic body, their dominator tree and loop headers.
+// Siblings are linked latest first in reverse postorder.
 pub struct Cfg {
     order: ChunkSeq[u64],
-    idom: ChunkSeq[u64],
+    first_child: ChunkSeq[u64],
+    sibling: ChunkSeq[u64],
     // block -> 1 when a back edge enters it
     header: ChunkSeq[u8],
 }
@@ -100,7 +101,7 @@ pub fn cfg_of(
     let n = row.bc;
     let mut pos = checkout(inout work.words);
     pos.reserve(n);
-    let mut idom = ChunkSeq::new[u64]();
+    let mut idom = checkout(inout work.words);
     idom.reserve(n);
     let mut header = ChunkSeq::new[u8]();
     header.reserve(n);
@@ -139,6 +140,18 @@ pub fn cfg_of(
             edge_dst.push(target);
         }
     }
+    // Rewrite destinations into predecessor links. Link from the end so
+    // each iteration visits a block's predecessors in discovery order.
+    let mut heads = ChunkSeq::with_capacity[u64](n);
+    heads.resize(n, NO_BLOCK);
+    let mut i = edge_dst.len();
+    while i != 0 {
+        i = i -% 1;
+        let dest = u64_at(in edge_dst, i);
+        let prev = u64_at(in heads, dest);
+        let _ = edge_dst.try_set(i, prev);
+        let _ = heads.try_set(dest, i);
+    }
     let ok = idom.try_set(entry, entry);
     let mut changed = true;
     loop {
@@ -149,17 +162,17 @@ pub fn cfg_of(
         for rank in 1..order.len() {
             let block = u64_at(in order, rank);
             let mut next = NO_BLOCK;
-            for edge in 0..edge_src.len() {
-                if u64_at(in edge_dst, edge) == block {
-                    let pred = u64_at(in edge_src, edge);
-                    if u64_at(in idom, pred) != NO_BLOCK {
-                        if next == NO_BLOCK {
-                            next = pred;
-                        } else {
-                            next = intersect(in idom, in pos, pred, next);
-                        }
+            let mut edge = u64_at(in heads, block);
+            while edge != NO_BLOCK {
+                let pred = u64_at(in edge_src, edge);
+                if u64_at(in idom, pred) != NO_BLOCK {
+                    if next == NO_BLOCK {
+                        next = pred;
+                    } else {
+                        next = intersect(in idom, in pos, pred, next);
                     }
                 }
+                edge = u64_at(in edge_dst, edge);
             }
             if next != u64_at(in idom, block) {
                 let ok2 = idom.try_set(block, next);
@@ -169,8 +182,21 @@ pub fn cfg_of(
     }
     recycle(inout work.words, sink edge_dst);
     recycle(inout work.words, sink edge_src);
-    recycle(inout work.words, sink pos);
-    Cfg { order, idom, header }
+    // Reuse the predecessor heads and positions for child and sibling
+    // links. Prepending in rank order gives the exact nesting order of
+    // the block frames, including synthetic resume targets.
+    heads.clear();
+    heads.resize(n, NO_BLOCK);
+    let _ = pos.try_set(entry, NO_BLOCK);
+    for rank in 1..order.len() {
+        let child = u64_at(in order, rank);
+        let parent = u64_at(in idom, child);
+        let sibling = u64_at(in heads, parent);
+        let _ = pos.try_set(child, sibling);
+        let _ = heads.try_set(parent, child);
+    }
+    recycle(inout work.words, sink idom);
+    Cfg { order, first_child: heads, sibling: pos, header }
 }
 
 // Reverse reachability for handler loops. An exit that resumes the

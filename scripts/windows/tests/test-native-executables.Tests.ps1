@@ -94,6 +94,27 @@ Describe 'test-native-executables.ps1' {
         Test-Path -LiteralPath $artifacts | Should -BeFalse
     }
 
+    It 'runs the verified enum, floating-point and string fixture when present' {
+        $workspace = New-Workspace "hello:0`n"
+        $env:PLATFORM_WORKSPACE = $workspace
+        $env:VESPER_NATIVE_SUFFIX = '.exe'
+        $source = 'tests/cli/windows-verified/values.ves'
+        $fixture = Join-Path $workspace $source
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $fixture))
+        [IO.File]::WriteAllText($fixture, '')
+        $compiler = Add-Compiler
+        Add-FakeTool 'program:hello'
+        Add-FakeTool 'program:values' -ExitCode 42
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.Failure | Should -BeNullOrEmpty
+        $result.Output | Should -Be @('hello: host exit 0', 'verified values: host exit 42')
+        $builds = Get-FakeCall $compiler
+        $builds.Count | Should -Be 2
+        $artifacts = Split-Path -Parent $builds[0].Arguments[3]
+        $builds[1].Arguments | Should -BeExactly @('build', $source, '-o', (Join-Path $artifacts 'verified values.exe'), '--codegen', 'verified', '--target', 'x86_64-pc-windows-msvc')
+        Test-Path -LiteralPath $artifacts | Should -BeFalse
+    }
+
     It 'counts a leaked verified object once and skips running that output' {
         $env:PLATFORM_WORKSPACE = New-Workspace "fibonacci:55`n"
         $compiler = Add-Compiler

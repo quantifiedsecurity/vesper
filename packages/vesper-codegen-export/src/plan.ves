@@ -24,8 +24,17 @@ use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{TyMode, TyPass};
 use @vesper/check-data::util::{inc, n32, u32_at, w};
+pub use @vesper/check-data::util::{
+    CONST_VAL_BOOL,
+    CONST_VAL_INT,
+    CONST_VAL_NONE,
+    CONST_VAL_UINT,
+    PLAN_CONSTANTS_TAG,
+    PLAN_CONST_VALUES_TAG,
+};
 use self::iface::{
     ABI_V1_TAG,
+    ABI_V2,
     ABI_V2_TAG,
     ABI_V3,
     ABI_V3_TAG,
@@ -73,7 +82,6 @@ const POS_ERROR: u8 = 4;
 // `ExportError` kinds.
 const E_LIBRARY_NAME: u8 = 0;
 const E_NO_EXPORTS: u8 = 1;
-pub const PLAN_CONSTANTS_TAG: u64 = 18446744073709551613;
 const E_GENERIC: u8 = 2;
 const E_EFFECT: u8 = 3;
 const E_TYPE: u8 = 4;
@@ -271,6 +279,8 @@ copy struct Refusal {
 copy struct ConstIn {
     name: u32,
     ty: u32,
+    val_kind: u64,
+    val_bits: u64,
 }
 
 copy struct ConstOut {
@@ -280,6 +290,8 @@ copy struct ConstOut {
     words: u64,
     pointer: bool,
     in_place: bool,
+    val_kind: u64,
+    val_bits: u64,
 }
 
 struct Planner {
@@ -298,6 +310,7 @@ struct Planner {
     lfields: ChunkSeq[LField],
     fns: ChunkSeq[FnIn],
     const_ins: ChunkSeq[ConstIn],
+    has_const_values: bool,
     effs: ChunkSeq[EffIn],
     eff_args: ChunkSeq[u32],
     params_in: ChunkSeq[ParamIn],
@@ -577,6 +590,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
         });
     }
     let mut const_ins = ChunkSeq::new[ConstIn]();
+    let mut has_const_values = false;
     if r.pos < b.len() {
         let tag = r.word(in b);
         if tag == PLAN_CONSTANTS_TAG {
@@ -584,7 +598,37 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
             for _ci in 0..nconsts {
                 let cname = read_str(inout r, in b, inout names);
                 let cty = n32(r.word(in b));
-                const_ins.push(ConstIn { name: cname, ty: cty });
+                const_ins.push(ConstIn {
+                    name: cname,
+                    ty: cty,
+                    val_kind: CONST_VAL_NONE,
+                    val_bits: 0,
+                });
+            }
+            if r.pos < b.len() {
+                let saved = r.pos;
+                let vtag = r.word(in b);
+                if vtag == PLAN_CONST_VALUES_TAG {
+                    let vcount = r.word(in b);
+                    has_const_values = true;
+                    for vi in 0..vcount {
+                        let vk = r.word(in b);
+                        let vb = r.word(in b);
+                        if let Option::Some(ci_val) = const_ins.try_get(vi) {
+                            let _ = const_ins.try_set(
+                                vi,
+                                ConstIn {
+                                    name: ci_val.name,
+                                    ty: ci_val.ty,
+                                    val_kind: vk,
+                                    val_bits: vb,
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    r.pos = saved;
+                }
             }
         }
     }
@@ -614,6 +658,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
         lfields,
         fns,
         const_ins,
+        has_const_values,
         effs,
         eff_args,
         params_in,
@@ -1465,6 +1510,14 @@ impl Planner {
         if !rn.lok {
             return self.no_layout(c.name, c.ty);
         }
+        let pointer = rn.aggregate || wide_result;
+        if self.v2 && pointer {
+            let reason = intern_text(
+                inout self.names,
+                "cannot be emitted as a folded scalar pub const in export-abi/2",
+            );
+            return self.refuse3(E_TYPE, c.name, rn.disp, reason);
+        }
         let mut o = ChunkSeq::new[u8]();
         put(inout o, "vesper_");
         put_sym(inout o, in self.names, self.library);
@@ -1477,8 +1530,10 @@ impl Planner {
             symbol,
             ty: result,
             words: rn.size / WORD_BYTES,
-            pointer: rn.aggregate || wide_result,
+            pointer,
             in_place: false,
+            val_kind: c.val_kind,
+            val_bits: c.val_bits,
         });
         id
     }
@@ -1486,8 +1541,16 @@ impl Planner {
     fn const_out(in self, i: u64) -> ConstOut {
         match self.const_outs.try_get(i) {
             Option::Some(c) => c,
-            Option::None =>
-                ConstOut { name: 0, symbol: 0, ty: 0, words: 0, pointer: false, in_place: false },
+            Option::None => ConstOut {
+                name: 0,
+                symbol: 0,
+                ty: 0,
+                words: 0,
+                pointer: false,
+                in_place: false,
+                val_kind: CONST_VAL_NONE,
+                val_bits: 0,
+            },
         }
     }
 
@@ -1717,6 +1780,14 @@ pub fn plan(inout p: Planner) {
             }
         }
     }
+    if p.abi == ABI_V2
+        || p.abi == ABI_V3
+        || p.abi == ABI_V4
+        || p.vsys.len() > 0
+        || p.insts.len() > 0
+    {
+        p.v2 = true;
+    }
     for ci in 0..p.const_ins.len() {
         let id = p.constant(ci);
         if id == FAIL {
@@ -1839,7 +1910,7 @@ pub fn plan(inout p: Planner) {
     let v4 = p.abi == ABI_V4;
     let v3 = p.abi == ABI_V3 || v4;
     let options = v3 && p.option_mirrors;
-    let v2 = v3 || p.v2 || p.vsys.len() > 0 || p.insts.len() > 0;
+    let v2 = v3 || p.abi == ABI_V2 || p.v2 || p.vsys.len() > 0 || p.insts.len() > 0;
     if v3 {
         p.mark_mirrors();
         for k in 0..n {
@@ -2157,6 +2228,15 @@ pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
             r#out.push(c.words);
             put_flag(inout r#out, c.pointer);
             put_flag(inout r#out, c.in_place);
+        }
+        if p.v2 && p.has_const_values {
+            r#out.push(PLAN_CONST_VALUES_TAG);
+            r#out.push(p.const_outs.len());
+            for k in 0..p.const_outs.len() {
+                let c = p.const_out(k);
+                r#out.push(c.val_kind);
+                r#out.push(c.val_bits);
+            }
         }
     }
     r#out

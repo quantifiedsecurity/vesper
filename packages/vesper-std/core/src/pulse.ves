@@ -160,6 +160,105 @@ pub sugar within: expr emits eff [Clock] {
     }
 }
 
+// Race two cooperative candidates under a shared monotonic deadline (§7.8).
+// When the primary arm produces `Some(v)` before the deadline expires, the
+// fallback arm is cancelled without running; otherwise the fallback arm runs
+// under the remaining deadline, or `$recover` runs when the deadline expires.
+pub sugar race: tag emits eff [Clock] {
+    rule (
+        race{
+            primary $first:block;
+            fallback $second:block;
+            timeout $duration:expr.ms() => $recover:block
+        }
+    ) => {
+        {
+            let limit = $duration;
+            let outcome = if limit == 0 {
+                Result::Err(Pulse::expired())
+            } else {
+                Pulse::timed(
+                    || {
+                        let start = Clock::now();
+                        handle Cancel in {
+                            let candidate = $first;
+                            Cancel::check();
+                            match candidate {
+                                Option::Some(winner) => winner,
+                                Option::None => {
+                                    let second_val = $second;
+                                    Cancel::check();
+                                    second_val
+                                },
+                            }
+                        } with {
+                            return winner => Result::Ok(winner),
+                            check(resume) => {
+                                Cancel::check();
+                                if wrapping_sub(Clock::now(), start) >= limit {
+                                    Result::Err(Pulse::expired())
+                                } else {
+                                    resume(())
+                                }
+                            },
+                        }
+                    }
+                )
+            };
+            match outcome {
+                Result::Ok(winner) => winner,
+                Result::Err(_) => $recover,
+            }
+        }
+    }
+    rule (
+        race{
+            primary $first:block;
+            fallback $second:block;
+            timeout $duration:expr => $recover:block
+        }
+    ) => {
+        {
+            let limit = $duration;
+            let outcome = if limit == 0 {
+                Result::Err(Pulse::expired())
+            } else {
+                Pulse::timed(
+                    || {
+                        let start = Clock::now();
+                        handle Cancel in {
+                            let candidate = $first;
+                            Cancel::check();
+                            match candidate {
+                                Option::Some(winner) => winner,
+                                Option::None => {
+                                    let second_val = $second;
+                                    Cancel::check();
+                                    second_val
+                                },
+                            }
+                        } with {
+                            return winner => Result::Ok(winner),
+                            check(resume) => {
+                                Cancel::check();
+                                if wrapping_sub(Clock::now(), start) >= limit {
+                                    Result::Err(Pulse::expired())
+                                } else {
+                                    resume(())
+                                }
+                            },
+                        }
+                    }
+                )
+            };
+            match outcome {
+                Result::Ok(winner) => winner,
+                Result::Err(_) => $recover,
+            }
+        }
+    }
+}
+
 test {
     fn test_scoped_results_keep_arm_order() -> bool {
         let x: u64 = 21;
@@ -210,5 +309,45 @@ test {
             now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
         };
         result == 42 && last == 1
+    }
+
+    fn run_race(primary_ready: bool, limit_ticks: u64) -> (u64, u64) {
+        let mut fallback_ran: u64 = 0;
+        let (winner, _) = handle Clock state tick = 0u64 in {
+            race{
+                primary {
+                    Cancel::check();
+                    if primary_ready {
+                        Option::Some(42u64)
+                    } else {
+                        Option::None
+                    }
+                };
+                fallback {
+                    fallback_ran = wrapping_add(fallback_ran, 1);
+                    Cancel::check();
+                    19u64
+                };
+                timeout limit_ticks.ms() => {
+                    99u64
+                }
+            }
+        } with {
+            return (winner, tick) => (winner, tick),
+            now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+        };
+        (winner, fallback_ran)
+    }
+
+    fn test_race_cancels_loser_and_recovers_on_timeout() -> bool {
+        let (win_primary, skipped_fb) = run_race(true, 5);
+        let (win_fallback, ran_fb) = run_race(false, 5);
+        let (timed_out, timeout_fb) = run_race(true, 1);
+        win_primary == 42
+            && skipped_fb == 0
+            && win_fallback == 19
+            && ran_fb == 1
+            && timed_out == 99
+            && timeout_fb == 0
     }
 }

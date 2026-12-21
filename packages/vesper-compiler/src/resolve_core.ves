@@ -57,21 +57,29 @@ fn c_integer_bit(name: i64) -> i64 {
     }
 }
 
+// Open integer tags hold a kind mask. Once a use fixes the kind, keep the
+// site where incompatible hints would meet, with the kind word in `at`.
+fn c_inferred_base() -> i64 {
+    c_literal_base() +% c_kind_radix()
+}
+
+fn c_open_literal(ty: CType) -> bool {
+    ty.tag >= c_literal_base() && ty.tag < c_inferred_base()
+}
+
+fn c_fixed_integer(ty: CType) -> bool {
+    ty.tag == c_int_tag() || ty.tag >= c_inferred_base()
+}
+
 fn c_allowed(ty: CType) -> i64 {
-    if ty.tag == c_int_tag() {
+    if c_fixed_integer(ty) {
         c_integer_bit(ty.at)
     } else {
         ty.tag -% c_literal_base()
     }
 }
 
-fn c_width_mask(
-    value: u128,
-    negative: bool,
-    bits: u32,
-    signed: i64,
-    unsigned: i64,
-) -> i64 {
+fn c_width_mask(value: u128, negative: bool, bits: u32, signed: i64, unsigned: i64) -> i64 {
     let one: u128 = 1;
     let sign = wrapping_shl_u128(one, bits -% 1);
     let positive_max = sign -% one;
@@ -122,21 +130,21 @@ fn c_literal_type(token: Tok, negative: bool) -> CType eff [Fail[CheckError], Fa
         negative,
         byte_bits,
         c_integer_bit(i8_word()),
-        c_integer_bit(u8_word())
+        c_integer_bit(u8_word()),
     )
         | c_width_mask(
             value,
             negative,
             short_bits,
             c_integer_bit(i16_word()),
-            c_integer_bit(u16_word())
+            c_integer_bit(u16_word()),
         )
         | c_width_mask(
             value,
             negative,
             word_bits,
             c_integer_bit(i32_word()),
-            c_integer_bit(u32_word())
+            c_integer_bit(u32_word()),
         )
         | c_width_mask(value, negative, long_bits, signed_long, unsigned_long)
         | c_width_mask(
@@ -144,7 +152,7 @@ fn c_literal_type(token: Tok, negative: bool) -> CType eff [Fail[CheckError], Fa
             negative,
             wide_bits,
             c_integer_bit(i128_word()),
-            c_integer_bit(u128_word())
+            c_integer_bit(u128_word()),
         );
     if token.kind == suffixed_integer_kind() {
         let name = word(digits.end, token.end);
@@ -158,7 +166,7 @@ fn c_literal_type(token: Tok, negative: bool) -> CType eff [Fail[CheckError], Fa
 }
 
 fn c_default_literal(ty: CType) -> CType {
-    if ty.tag < c_literal_base() {
+    if !c_open_literal(ty) {
         return ty;
     }
     let mask = c_allowed(ty);
@@ -174,30 +182,54 @@ fn c_default_literal(ty: CType) -> CType {
     CType { tag: c_int_tag(), at: name }
 }
 
+// A single binding collects hints at its pattern. Across a chain of aliases,
+// the name in the alias initializer connects two independently typed patterns.
+fn c_hint_site(env: CEnv, origin: i64) -> i64
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let mut i = env.count;
+    while i > 0 {
+        i = i - 1;
+        let slot = c_slot(env, i);
+        if c_open_literal(slot.ty) && slot.ty.at == origin {
+            if c_kind(slot.name.end) == eq_kind() {
+                let rhs = c_token(c_next(slot.name.end));
+                if rhs.kind == lower_kind() && c_kind(rhs.end) == semi_kind() {
+                    return rhs.start;
+                }
+            }
+            return slot.name.start;
+        }
+    }
+    origin
+}
+
 // A clone of a let-bound literal retains the initializer's source identity.
 // Pin all aliases together on the first concrete use. Replacing a slot with
 // c_push preserves every other slot and the ownership bitmap.
-fn c_constrain(
-    env: CEnv,
-    a: CType,
-    b: CType
-) -> CEnv eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
-    if !c_integer(a) || !c_integer(b) || (a.tag == c_int_tag() && b.tag == c_int_tag()) {
+fn c_constrain(env: CEnv, a: CType, b: CType) -> CEnv
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if !c_integer(a) || !c_integer(b) || (c_fixed_integer(a) && c_fixed_integer(b)) {
         return env;
     }
-    let resolved = c_join_type(a, b, a.at, a.at);
+    let origin = if c_open_literal(a) { a.at } else { b.at };
+    let joined = c_join_type(a, b, origin, origin);
+    let resolved = if c_fixed_integer(joined) {
+        CType { tag: c_inferred_base() + c_hint_site(env, origin), at: joined.at }
+    } else {
+        joined
+    };
     let mut result = env;
     let mut i = 0;
     while i < env.count {
         let slot = c_slot(env, i);
-        if slot.ty.tag >= c_literal_base()
-            && ((a.tag >= c_literal_base() && slot.ty.at == a.at)
-                || (b.tag >= c_literal_base() && slot.ty.at == b.at))
+        if c_open_literal(slot.ty)
+            && ((c_open_literal(a) && slot.ty.at == a.at)
+                || (c_open_literal(b) && slot.ty.at == b.at))
         {
             let before = CEnv { slots: result.slots, count: i, moved: env.moved };
             let changed = c_push(
                 before,
-                CBinding { name: slot.name, ty: resolved, pass: slot.pass }
+                CBinding { name: slot.name, ty: resolved, pass: slot.pass },
             );
             result = CEnv { slots: changed.slots, count: env.count, moved: env.moved };
         }
@@ -219,6 +251,17 @@ fn c_type(at: i64, depth: i64) -> CTypeAt eff [Fail[CheckError], Fail[Diag], Fai
             CTypeAt { ty: CType { tag: c_function_tag(), at: t.start }, next: sig.body }
         } else if t.kind == lparen_kind() && c_kind(t.end) == rparen_kind() {
             CTypeAt { ty: CType { tag: c_unit_tag(), at: 0 }, next: c_next(t.end) }
+        } else if t.kind == lparen_kind() {
+            let left = c_type(t.end, depth + 1);
+            let right = c_type(c_take(left.next, comma_kind()), depth + 1);
+            if left.ty.tag != c_int_tag() || right.ty.tag != c_int_tag() {
+                let unsupported = c_unsupported(c_rule_type(), at);
+            }
+            let masks = c_allowed(left.ty) * c_kind_radix() + c_allowed(right.ty);
+            CTypeAt {
+                ty: CType { tag: c_pair_tag(), at: masks },
+                next: c_take(right.next, rparen_kind()),
+            }
         } else if t.kind == upper_kind() || t.kind == lower_kind() {
             let builtin = t.end - t.start > word_bytes()
                 && (word(t.start, t.start + word_bytes()) == arith_word_head()
@@ -248,6 +291,7 @@ fn c_type(at: i64, depth: i64) -> CTypeAt eff [Fail[CheckError], Fail[Diag], Fai
             };
             if c_kind(t.end) == lbracket_kind()
                 && (c_word(at, c_slice_word())
+                    || c_word(at, option_word())
                     || (t.end - t.start > word_bytes()
                         && word(t.start, t.start + word_bytes()) == c_chunk_seq_head()
                         && word(t.start + word_bytes(), t.end) == c_chunk_seq_tail()))
@@ -263,12 +307,14 @@ fn c_type(at: i64, depth: i64) -> CTypeAt eff [Fail[CheckError], Fail[Diag], Fai
                     ty: CType {
                         tag: if c_word(at, c_slice_word()) {
                             c_slice_tag()
+                        } else if c_word(at, option_word()) {
+                            c_option_tag()
                         } else {
                             c_sequence_tag()
                         },
-                        at: element
+                        at: element,
                     },
-                    next: c_next(item.next)
+                    next: c_next(item.next),
                 }
             } else if c_kind(t.end) == lbracket_kind() {
                 let unsupported = c_unsupported(c_rule_generics(), t.end);
@@ -315,11 +361,8 @@ fn c_pass_next(at: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
 }
 
 // @verify ensures result.pass == c_pass(c_kind(at))
-fn c_param(
-    at: i64,
-    named: bool,
-    depth: i64
-) -> CParam eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_param(at: i64, named: bool, depth: i64) -> CParam
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let start = c_pass_next(at);
     let name = c_token(start);
     let ty_at = if named {
@@ -332,11 +375,8 @@ fn c_param(
 }
 
 // @verify ensures (c_kind(at) == rparen_kind()) ==> result == (c_next(at))
-fn c_params_end(
-    at: i64,
-    named: bool,
-    depth: i64
-) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_params_end(at: i64, named: bool, depth: i64) -> i64
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_kind(at) == rparen_kind() {
         c_next(at)
     } else {
@@ -350,13 +390,44 @@ fn c_params_end(
 }
 
 // @verify ensures result.effects >= 0 ==> result.body == c_row_end(result.effects)
-fn c_signature(
-    at: i64,
-    named: bool,
-    depth: i64
-) -> CSignature eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+// A single explicit type parameter is represented by its declaration offset.
+fn c_type_binder(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let open = c_next(c_next(c_function_head(at)));
+    if c_kind(open) == lbracket_kind() {
+        let binder = c_next(open);
+        let end = c_take(c_take(binder, upper_kind()), rbracket_kind());
+        binder
+    } else {
+        -1
+    }
+}
+
+fn c_bound_type(at: i64, cursor: i64) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if c_kind(cursor) == eof_kind() {
+        false
+    } else {
+        let d = c_decl(cursor);
+        if at >= d.end {
+            c_bound_type(at, d.end)
+        } else if d.kind == fn_kind() {
+            let binder = c_type_binder(c_fn_at(d.start));
+            binder >= 0 && c_name(c_token(binder), c_token(at))
+        } else {
+            false
+        }
+    }
+}
+
+fn c_signature(at: i64, named: bool, depth: i64) -> CSignature
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let next = c_take(c_function_head(at), fn_kind());
     let next = if named { c_next(next) } else { next };
+    let next = if named && c_kind(next) == lbracket_kind() {
+        c_next(c_next(c_type_binder(at)))
+    } else {
+        next
+    };
     let next = if c_kind(next) == at_kind() {
         c_next(c_next(next))
     } else {
@@ -366,11 +437,8 @@ fn c_signature(
     c_signature_tail(params, named, depth)
 }
 
-fn c_signature_tail(
-    params: i64,
-    named: bool,
-    depth: i64
-) -> CSignature eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_signature_tail(params: i64, named: bool, depth: i64) -> CSignature
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let next = c_params_end(params, named, depth);
     let ret = if c_kind(next) == arrow_kind() {
         c_type(c_next(next), depth + 1)
@@ -455,11 +523,8 @@ fn c_decl(at: i64) -> CDecl eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflo
 // @verify             && (c_decl(offset).kind == struct_kind()
 // @verify                 || c_decl(offset).kind == enum_kind()))
 // @verify         && c_name(c_decl(offset).name, name))
-fn c_find(
-    name: Tok,
-    kind: i64,
-    at: i64
-) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_find(name: Tok, kind: i64, at: i64) -> i64
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_kind(at) == eof_kind() {
         -1
     } else {
@@ -476,16 +541,14 @@ fn c_find(
 }
 
 // @verify ensures result == 0
-fn c_valid_type(
-    ty: CType,
-    start: i64,
-    end: i64,
-    depth: i64
-) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_valid_type(ty: CType, start: i64, end: i64, depth: i64) -> i64
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if depth > c_max_type_depth() {
         c_unsupported(c_rule_recursion(), start)
+    } else if ty.tag == c_option_tag() {
+        c_valid_type(c_element_type(ty, depth + 1), start, end, depth + 1)
     } else if ty.tag == c_nominal_tag() {
-        if c_find(c_token(ty.at), c_any_adt_kind(), 0) < 0 {
+        if !c_bound_type(ty.at, 0) && c_find(c_token(ty.at), c_any_adt_kind(), 0) < 0 {
             c_error(c_e_type_arity(), start, end)
         } else {
             0
@@ -501,13 +564,8 @@ fn c_valid_type(
 }
 
 // @verify ensures result == 0
-fn c_valid_params(
-    at: i64,
-    named: bool,
-    start: i64,
-    end: i64,
-    depth: i64
-) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_valid_params(at: i64, named: bool, start: i64, end: i64, depth: i64) -> i64
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_kind(at) == rparen_kind() {
         0
     } else {
@@ -522,11 +580,8 @@ fn c_valid_params(
 }
 
 // @verify ensures (a.tag != b.tag) ==> result == (false)
-fn c_same(
-    a: CType,
-    b: CType,
-    depth: i64
-) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_same(a: CType, b: CType, depth: i64) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if depth > c_max_type_depth() {
         let limit = c_limit(0);
         false
@@ -534,8 +589,11 @@ fn c_same(
         (c_allowed(a) & c_allowed(b)) != 0
     } else if a.tag != b.tag {
         false
+    } else if a.tag == c_pair_tag() {
+        let shared = a.at & b.at;
+        shared / c_kind_radix() != 0 && shared % c_kind_radix() != 0
     } else if a.tag == c_sequence_tag() || a.tag == c_option_tag() || a.tag == c_slice_tag() {
-        c_same(c_type(a.at, depth + 1).ty, c_type(b.at, depth + 1).ty, depth + 1)
+        c_same(c_element_type(a, depth + 1), c_element_type(b, depth + 1), depth + 1)
     } else if a.tag == c_nominal_tag() {
         c_name(c_token(a.at), c_token(b.at))
     } else if a.tag == c_function_tag() {
@@ -559,13 +617,8 @@ fn c_same(
 
 // @verify ensures (c_kind(a) == rparen_kind() || c_kind(b) == rparen_kind())
 // @verify     ==> result == (c_kind(a) == c_kind(b))
-fn c_same_params(
-    a: i64,
-    b: i64,
-    an: bool,
-    bn: bool,
-    depth: i64
-) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_same_params(a: i64, b: i64, an: bool, bn: bool, depth: i64) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_kind(a) == rparen_kind() || c_kind(b) == rparen_kind() {
         c_kind(a) == c_kind(b)
     } else {
@@ -592,15 +645,14 @@ fn c_same_params(
 }
 
 // @verify ensures result == 0
-fn c_expect_type(
-    expected: CType,
-    actual: CType,
-    start: i64,
-    end: i64
-) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_expect_type(expected: CType, actual: CType, start: i64, end: i64) -> i64
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_compatible(expected, actual, 0) {
         0
-    } else if expected.tag == c_int_tag() && actual.tag >= c_literal_base() {
+    } else if c_fixed_integer(expected) && actual.tag >= c_inferred_base() {
+        let site = actual.tag - c_inferred_base();
+        c_error(c_e_type_mismatch(), site, c_next(site))
+    } else if c_fixed_integer(expected) && c_open_literal(actual) {
         c_error(c_e_literal_range(), actual.at, c_next(actual.at))
     } else {
         c_error(c_e_type_mismatch(), start, end)
@@ -646,11 +698,8 @@ fn c_row_subset(a: i64, b: i64) -> bool eff [Fail[CheckError], Fail[Diag], Fail[
 
 // @verify ensures (depth <= c_max_type_depth() && expected.tag != c_function_tag())
 // @verify     ==> result == c_same(expected, actual, depth)
-fn c_compatible(
-    expected: CType,
-    actual: CType,
-    depth: i64
-) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_compatible(expected: CType, actual: CType, depth: i64) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if depth > c_max_type_depth() {
         let limit = c_limit(0);
         false
@@ -670,13 +719,8 @@ fn c_compatible(
 
 // @verify ensures (c_kind(e) == rparen_kind() || c_kind(a) == rparen_kind())
 // @verify     ==> result == (c_kind(e) == c_kind(a))
-fn c_compatible_params(
-    e: i64,
-    a: i64,
-    en: bool,
-    an: bool,
-    depth: i64
-) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_compatible_params(e: i64, a: i64, en: bool, an: bool, depth: i64) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_kind(e) == rparen_kind() || c_kind(a) == rparen_kind() {
         c_kind(e) == c_kind(a)
     } else {
@@ -705,17 +749,13 @@ fn c_compatible_params(
 // Use an existing common supertype only when it represents the join exactly.
 // Incomparable function rows need a synthesized type arena, not a source handle.
 // @verify ensures (c_same(a, b, 0)) ==> result =~= (a)
-fn c_join_type(
-    a: CType,
-    b: CType,
-    start: i64,
-    end: i64
-) -> CType eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_join_type(a: CType, b: CType, start: i64, end: i64) -> CType
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_integer(a) && c_integer(b) {
         let valid = c_expect_type(a, b, start, end);
-        if a.tag == c_int_tag() {
+        if c_fixed_integer(a) {
             a
-        } else if b.tag == c_int_tag() {
+        } else if c_fixed_integer(b) {
             b
         } else {
             CType { tag: c_literal_base() + (c_allowed(a) & c_allowed(b)), at: start }
@@ -749,10 +789,8 @@ fn c_join_type(
 }
 
 // @verify ensures (ty.tag != c_function_tag()) ==> result == (false)
-fn c_type_has_effects(
-    ty: CType,
-    depth: i64
-) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_type_has_effects(ty: CType, depth: i64) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if depth > c_max_type_depth() {
         let limit = c_limit(ty.at);
         false
@@ -768,11 +806,8 @@ fn c_type_has_effects(
 }
 
 // @verify ensures (c_kind(at) == rparen_kind()) ==> result == (false)
-fn c_params_have_effects(
-    at: i64,
-    named: bool,
-    depth: i64
-) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_params_have_effects(at: i64, named: bool, depth: i64) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_kind(at) == rparen_kind() {
         false
     } else {
@@ -791,10 +826,8 @@ fn c_params_have_effects(
 // Function payloads have no concrete instance key in the seed. An unlabelled
 // request therefore selects the last Fail capability before compatibility.
 // @verify ensures (row < 0 || c_kind(row) == rbracket_kind()) ==> result == (false)
-fn c_row_satisfies(
-    row: i64,
-    ty: CType
-) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_row_satisfies(row: i64, ty: CType) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if row < 0 || c_kind(row) == rbracket_kind() {
         false
     } else if ty.tag != c_function_tag() {
@@ -814,11 +847,8 @@ fn c_row_satisfies(
 // Subtyping alone cannot choose a different contravariant parameter shape.
 // @verify ensures (depth <= c_max_type_depth() && a.tag != c_function_tag())
 // @verify     ==> result == c_same(a, b, depth)
-fn c_join_shape(
-    a: CType,
-    b: CType,
-    depth: i64
-) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_join_shape(a: CType, b: CType, depth: i64) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if depth > c_max_type_depth() {
         let limit = c_limit(a.at);
         false

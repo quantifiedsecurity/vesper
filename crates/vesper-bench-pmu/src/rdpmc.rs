@@ -117,6 +117,9 @@ use rust_page as sample_page;
 #[cfg(vesper_port)]
 use vesper_page as sample_page;
 
+/// Low bit of `perf_event_mmap_page::lock` set while the kernel updates the page.
+const LOCK_WRITING: u32 = 1;
+
 /// The kernel's user-space read loop. `rdpmc` receives the hardware counter
 /// number (`index - 1`) and must only be called once the page grants RDPMC.
 pub(crate) fn read_page(
@@ -126,6 +129,9 @@ pub(crate) fn read_page(
     for _ in 0..MAX_RETRIES {
         let seq = page.u32_at(LOCK);
         compiler_fence(Ordering::SeqCst);
+        if (seq & LOCK_WRITING) != 0 {
+            continue;
+        }
         let caps = page.u64_at(CAPABILITIES);
         let index = page.u32_at(INDEX);
         let width = page.u16_at(PMC_WIDTH);
@@ -653,6 +659,35 @@ mod tests {
             read_page(&page, |_| 1).unwrap_err().reason,
             UnavailableReason::Contended
         );
+    }
+
+    #[test]
+    fn odd_sequence_lock_is_rejected_without_calling_rdpmc() {
+        struct OddLock(Scripted);
+        impl Page for OddLock {
+            fn u32_at(&self, offset: usize) -> u32 {
+                if offset == LOCK {
+                    LOCK_WRITING
+                } else {
+                    self.0.u32_at(offset)
+                }
+            }
+            fn u64_at(&self, offset: usize) -> u64 {
+                self.0.u64_at(offset)
+            }
+            fn u16_at(&self, offset: usize) -> u16 {
+                self.0.u16_at(offset)
+            }
+        }
+        let page = OddLock(Scripted::new(1, 7, CAP_USER_RDPMC, 48));
+        let mut calls = 0;
+        let err = read_page(&page, |_| {
+            calls += 1;
+            1
+        })
+        .unwrap_err();
+        assert_eq!(err.reason, UnavailableReason::Contended);
+        assert_eq!(calls, 0, "rdpmc must not run while seqlock is odd");
     }
 
     #[test]

@@ -12,6 +12,7 @@ $exeBuilderPackage = 'packages/vesper-exe-builder'
 # The exe builder's package needs the wide heap its compiler-sized programs
 # take (#3008), as `aspect bootstrap stage2 -- exe-builder-core` gives it.
 $stage2HeapPages = 262144
+$wasmPageBytes = 64KB
 $heapPagesEnv = 'VESPER_STAGE2_HEAP_PAGES='
 $defaultWork = 'target/bootstrap-stage2'
 
@@ -163,7 +164,7 @@ switch ($mode) {
         [void](Get-WasmtimeVersion $binary)
         $stageA = Join-Path $work 'stage2_a.wasm'
         $stageB = Join-Path $work 'stage2_b.wasm'
-        $wide = @('--env', ($heapPagesEnv + $stage2HeapPages))
+        $wide = @('--env', ($heapPagesEnv + $stage2HeapPages), '-O', ('memory-reservation=' + ($stage2HeapPages * $wasmPageBytes)))
         Invoke-Stage2 $binary (Join-Path $root $seed) $stage2Package $stageA 'main' $false $env:VESPER_STAGE2_SYMS $wide
         Invoke-Stage2 $binary $stageA $stage2Package $stageB 'main' $false $env:VESPER_STAGE2_SYMS $wide
         Invoke-Stage2 $binary $stageB $exeBuilderPackage $values[0] 'main' $false $env:VESPER_STAGE2_SYMS $wide

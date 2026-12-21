@@ -39,10 +39,11 @@ use @vesper/check-data::util::{
     n32,
     push_decimal,
     return_vector,
-    stage2_heap_limit,
     stage2_heap_mark,
     stage2_heap_reset,
+    stage2_heap_room,
     stage2_heap_swap,
+    stage2_lanes,
     take_vector,
     u32_at,
     u64_at,
@@ -89,6 +90,7 @@ use self::ast::{
     hd_body_ty,
     hd_out_ty,
 };
+use self::lower_parts::{LoopNames, empty_loops, lower_parts};
 use self::ops::{
     OwnedStream,
     SEQ_FINISH_LABEL,
@@ -159,7 +161,8 @@ const HIDDEN_INDEX_SUFFIX: Str = "_i";
 const HIDDEN_ELEMENT_SUFFIX: Str = "_x";
 // The first number of a hidden `$for{k}` binding: Rust numbers them from the
 // module's last span, which the calls-input comparison reads by order.
-const HIDDEN_FOR_BASE: u64 = 4611686018427387904;
+pub const HIDDEN_FOR_BASE: u64 = 4611686018427387904;
+const HIDDEN_PREFIX: Str = "$for";
 // The pass of an `Arg` that is not a whole view (no real pass has this value).
 const NO_VIEW_PASS: u8 = 255;
 const TRY_GET_METHOD: Str = "try_get";
@@ -431,6 +434,7 @@ pub struct L {
     // The number of the next hidden `$for{k}` loop binding; it counts up from
     // `HIDDEN_FOR_BASE` as Rust's counts up from the module's last span.
     hidden_for: u64,
+    loop_names: LoopNames,
     explicit_match_fallthrough: bool,
     scalar_resumes: ChunkSeq[ActiveResume],
     scalar_aborts: ChunkSeq[ActiveAbort],
@@ -548,6 +552,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
         hidden_for: HIDDEN_FOR_BASE,
+        loop_names: empty_loops(),
         explicit_match_fallthrough: false,
         scalar_resumes: ChunkSeq::new[ActiveResume](),
         scalar_aborts: ChunkSeq::new[ActiveAbort](),
@@ -1050,7 +1055,7 @@ pub fn read(
     read_paths(inout l, root, path, pass, in proj_paths, s0, s1)
 }
 
-fn pool_entry(inout l.{ast.pool_count, program}: L, kind: u64, label: u32) -> u64 {
+pub fn pool_entry(inout l.{ast.pool_count, program}: L, kind: u64, label: u32) -> u64 {
     let n = l.program.pool.len();
     for i in l.ast.pool_count..n {
         let row = l.program.pool_row(i);
@@ -1090,12 +1095,14 @@ fn emit_pool_args(
 // ----- patterns -------------------------------------------------------------------
 
 // `$for{k}{suffix}`, a hidden binding of the `k`th rewritten loop.
-fn hidden_for_name(inout l.{ctx.names}: L, k: u64, in suffix: Str) -> u32 {
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    bytes.extend(in "$for".as_bytes());
+fn hidden_for_name(inout l.{ctx.names, loop_names}: L, k: u64, in suffix: Str) -> u32 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in HIDDEN_PREFIX.as_bytes());
     push_decimal(inout bytes, k);
     bytes.extend(in suffix.as_bytes());
-    intern_bytes(inout l, in bytes)
+    let id = intern_bytes(inout l, in bytes);
+    l.loop_names.record(id, k, HIDDEN_PREFIX.len());
+    id
 }
 
 fn next_hidden_for(inout l.{hidden_for}: L) -> u64 {
@@ -1108,12 +1115,15 @@ fn slot_name(inout l: L, in prefix: Str, number: u32, src: u32, in suffix: Str) 
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     bytes.extend(in prefix.as_bytes());
     push_decimal(inout bytes, w(number));
+    let start = inc(bytes.len());
     if src != NONE32 {
         bytes.push(95);
         name_bytes(in l, src, inout bytes);
     }
     bytes.extend(in suffix.as_bytes());
-    intern_bytes(inout l, in bytes)
+    let id = intern_bytes(inout l, in bytes);
+    l.loop_names.wrap(id, src, start);
+    id
 }
 
 // The words of pattern `pattern_id`; with `rename`, `rename_pattern` at type
@@ -8470,6 +8480,7 @@ fn dummy_low() -> L {
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
         hidden_for: HIDDEN_FOR_BASE,
+        loop_names: empty_loops(),
         explicit_match_fallthrough: false,
         scalar_resumes: ChunkSeq::new[ActiveResume](),
         scalar_aborts: ChunkSeq::new[ActiveAbort](),
@@ -8553,6 +8564,7 @@ fn rebuild_low(
         verification_region_labels: _verification_region_labels,
         expand_effect_tries,
         hidden_for,
+        loop_names,
         explicit_match_fallthrough,
         scalar_resumes: _scalar_resumes,
         scalar_aborts: _scalar_aborts,
@@ -8633,6 +8645,7 @@ fn rebuild_low(
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries,
         hidden_for,
+        loop_names,
         explicit_match_fallthrough,
         scalar_resumes: ChunkSeq::new[ActiveResume](),
         scalar_aborts: ChunkSeq::new[ActiveAbort](),
@@ -8694,14 +8707,38 @@ fn rebuild_low(
 
 // Names, type nodes and type rows `lower_all` makes room for (in the
 // tables and their hash slots) before its first batch.
-const LOWER_NAMES_HEADROOM: u64 = 32768;
+pub const LOWER_NAMES_HEADROOM: u64 = 32768;
+pub const LOWER_NAME_BYTES_HEADROOM: u64 = 512 * 1024;
 const LOWER_NODES_HEADROOM: u64 = 32768;
+const LOWER_TYPE_ITEMS_HEADROOM: u64 = 32768;
 const LOWER_ROWS_HEADROOM: u64 = 16384;
+const LOWER_EFFS_HEADROOM: u64 = 8192;
 
 // The region `lower_all` keeps the lowered tables in: each batch's rebuild
 // (`rebuild_low`) copies the batch's new rows there and frees the rest.
 const LOW_PERM_BYTES: u64 = 536870912;
-const LOWER_BATCH_SIZE: u64 = 256;
+pub const LOWER_BATCH_SIZE: u64 = 256;
+const LOWER_WORKER_SLAB_BYTES: u64 = 192 * 1024 * 1024;
+const LOWER_BATCH_HEADROOM: u64 = 96 * 1024 * 1024;
+const LOWER_OPERAND_BATCH: u64 = 2 * 1024 * 1024;
+const LOWER_PATH_BATCH: u64 = 64 * 1024;
+const OPERANDS_PER_FUNCTION: u64 = 1024;
+const PATHS_PER_FUNCTION: u64 = 32;
+const MAX_HINT_FUNCTIONS: u64 = 8192;
+
+// Operands and tags grow together. On a large range, avoid moving both
+// buffers through several batches before the worker publishes the result.
+// The batch limits below still handle unusually large functions.
+fn initial_room(functions: u64, per_function: u64, batch: u64) -> u64 {
+    let n = if functions > MAX_HINT_FUNCTIONS {
+        MAX_HINT_FUNCTIONS
+    } else {
+        functions
+    };
+    let estimate = n *% per_function;
+    if estimate > batch { estimate } else { batch }
+}
+
 // An upper bound on the region bytes one copied row costs (the row, the
 // temporary sequence that holds it while the tail is popped, which may
 // have doubled, and an `Option` per read).
@@ -8748,7 +8785,7 @@ fn rebuild_fits(
     need < (low_perm_end -% low_perm)
 }
 
-fn initialize_expr_payloads(inout l.{program.pool, ast.pool_count}: L) {
+pub fn initialize_expr_payloads(inout l.{program.pool, ast.pool_count}: L) {
     // Closure and handler operands keep the AST's pool indices.
     for i in 0..l.ast.pool_count {
         l.program.pool.push(PoolRow { kind: PoolKind::Expr, label: 0 });
@@ -8765,28 +8802,60 @@ fn lower_defined_fn(inout l: L, index: u64) {
 }
 
 pub fn lower_all(inout l: L) {
-    // Without the Stage 2 bump heap there is no batch to rewind. Use
-    // ordinary sequence growth instead of reserving a slab and growing
-    // every table after every batch. Both paths lower nested functions
-    // appended while visiting their parents.
-    if l.ast.fns.len() < LOWER_BATCH_SIZE || stage2_heap_mark() == 0 {
-        initialize_expr_payloads(inout l);
-        let mut index: u64 = 0;
+    let mut start: u64 = 0;
+    let width = stage2_lanes();
+    if width > 1 {
+        let mut src = dummy_low();
+        swap(inout l, inout src);
+        let (processed, lowered) = lower_parts(sink src, width);
+        let mut next = lowered;
+        swap(inout l, inout next);
+        start = processed;
+    }
+    if start < l.ast.fns.len() || start == 0 {
+        let _ = lower_range(inout l, start, NONE64);
+    }
+}
+
+// A worker lowers only its original functions. The coordinator traverses
+// the appended nested functions after merging the top-level ranges.
+pub fn lower_range(inout l: L, first: u64, stop: u64) -> bool {
+    let bounded = stop != NONE64;
+    if !bounded && (l.ast.fns.len() -% first < LOWER_BATCH_SIZE || stage2_heap_mark() == 0) {
+        if first == 0 {
+            initialize_expr_payloads(inout l);
+        }
+        let mut index = first;
         while index < l.ast.fns.len() {
             lower_defined_fn(inout l, index);
             index = inc(index);
         }
-        return;
+        return true;
     }
-    let low_perm_buf = ChunkSeq::with_capacity[u8](LOW_PERM_BYTES);
+    let slab_bytes = if bounded {
+        LOWER_WORKER_SLAB_BYTES
+    } else {
+        LOW_PERM_BYTES
+    };
+    if bounded && stage2_heap_room() < slab_bytes +% LOWER_BATCH_HEADROOM {
+        return false;
+    }
+    let low_perm_buf = ChunkSeq::with_capacity[u8](slab_bytes);
     let mut low_perm_end = stage2_heap_mark();
-    let mut low_perm = low_perm_end -% LOW_PERM_BYTES;
+    let mut low_perm = low_perm_end -% slab_bytes;
     let mut max_fns = l.program.fns.len() +% 32768;
     let mut max_blocks = l.program.blocks.len() +% 131072;
     let mut max_insts = l.program.insts.len() +% 524288;
-    let mut max_ops = l.program.ops.len() +% 2097152;
-    let mut max_tags = l.program.tags.len() +% 2097152;
-    let mut max_paths = l.program.paths.len() +% 65536;
+    let functions = if bounded {
+        stop -% first
+    } else {
+        l.ast.fns.len() -% first
+    };
+    let words = initial_room(functions, OPERANDS_PER_FUNCTION, LOWER_OPERAND_BATCH);
+    let paths = initial_room(functions, PATHS_PER_FUNCTION, LOWER_PATH_BATCH);
+    let mut max_ops = l.program.ops.len() +% words;
+    let mut max_tags = l.program.tags.len() +% words;
+    let mut max_paths = l.program.paths.len() +% paths;
     let mut max_path_syms = l.program.path_syms.len() +% 131072;
     let mut max_pool = l.program.pool.len() +% 32768;
     let mut max_ast_fns = l.ast.fns.len() +% 16384;
@@ -8807,22 +8876,27 @@ pub fn lower_all(inout l: L) {
         max_pool,
     );
     l.ast.reserve_lower(16384, 32768, 16384, 16384);
-    let names_cap = l.ctx.names.len() +% LOWER_NAMES_HEADROOM;
-    let nodes_cap = l.ctx.types.nodes.len() +% LOWER_NODES_HEADROOM;
-    let rows_cap = l.ctx.types.rows.len() +% LOWER_ROWS_HEADROOM;
-    l.ctx.names.reserve_names(names_cap, l.ctx.names.text.len() +% 524288);
+    let mut max_names = l.ctx.names.len() +% LOWER_NAMES_HEADROOM;
+    let mut max_name_bytes = l.ctx.names.text.len() +% LOWER_NAME_BYTES_HEADROOM;
+    let mut max_nodes = l.ctx.types.nodes.len() +% LOWER_NODES_HEADROOM;
+    let mut max_type_items = l.ctx.types.items_len() +% LOWER_TYPE_ITEMS_HEADROOM;
+    let mut max_rows = l.ctx.types.rows.len() +% LOWER_ROWS_HEADROOM;
+    let mut max_effs = l.ctx.types.effs.len() +% LOWER_EFFS_HEADROOM;
+    l.ctx.names.reserve_names(max_names, max_name_bytes);
     l.ctx.types.reserve_types(
-        nodes_cap,
-        l.ctx.types.items_len() +% 32768,
-        rows_cap,
-        l.ctx.types.effs.len() +% 8192,
+        LOWER_NODES_HEADROOM,
+        LOWER_TYPE_ITEMS_HEADROOM,
+        LOWER_ROWS_HEADROOM,
+        LOWER_EFFS_HEADROOM,
     );
     // Grown before the first mark so no batch's interning moves a hash
     // table into the batch's heap: a moved table keeps the batch from being
     // rebuilt, and everything the batch allocated stays on the heap.
-    l.ctx.names.reserve_slots(names_cap);
-    l.ctx.types.reserve_slots(nodes_cap, rows_cap);
-    initialize_expr_payloads(inout l);
+    l.ctx.names.reserve_slots(max_names);
+    l.ctx.types.reserve_slots(max_nodes, max_rows);
+    if first == 0 || bounded {
+        initialize_expr_payloads(inout l);
+    }
     let mut n_fns = l.program.fns.len();
     let mut n_blocks = l.program.blocks.len();
     let mut n_insts = l.program.insts.len();
@@ -8837,10 +8911,13 @@ pub fn lower_all(inout l: L) {
     let mut prev_type_mask = l.ctx.types.mask;
     let mut prev_row_mask = l.ctx.types.row_mask;
     let mut heap_mark = stage2_heap_mark();
-    let mut func_index: u64 = 0;
+    let mut func_index = first;
     loop {
-        if func_index >= l.ast.fns.len() {
+        if func_index >= l.ast.fns.len() || func_index >= stop {
             break;
+        }
+        if bounded && stage2_heap_room() < LOWER_BATCH_HEADROOM {
+            return false;
         }
         lower_defined_fn(inout l, func_index);
         if func_index % LOWER_BATCH_SIZE == LOWER_BATCH_SIZE - 1 {
@@ -8856,6 +8933,12 @@ pub fn lower_all(inout l: L) {
                 && l.ast.pms.len() < max_ast_params
                 && l.ast.caps.len() < max_ast_caps
                 && l.ast.exts.len() < max_ast_exts
+                && l.ctx.names.len() < max_names
+                && l.ctx.names.text.len() < max_name_bytes
+                && l.ctx.types.nodes.len() < max_nodes
+                && l.ctx.types.items_len() < max_type_items
+                && l.ctx.types.rows.len() < max_rows
+                && l.ctx.types.effs.len() < max_effs
                 && l.ctx.names.mask == prev_name_mask
                 && l.ctx.types.mask == prev_type_mask
                 && l.ctx.types.row_mask == prev_row_mask
@@ -8909,26 +8992,33 @@ pub fn lower_all(inout l: L) {
                     && (low_perm >= low_perm_end
                         || (low_perm_end -% low_perm) <= LOWER_SLAB_LOW_WATER)
                 {
-                    let top = stage2_heap_mark();
-                    let limit = stage2_heap_limit();
-                    if limit > top && (limit -% top) > LOW_PERM_BYTES {
-                        let slab = ChunkSeq::with_capacity[u8](LOW_PERM_BYTES);
+                    if bounded && stage2_heap_room() <= slab_bytes +% LOWER_BATCH_HEADROOM {
+                        return false;
+                    }
+                    if stage2_heap_room() > slab_bytes {
+                        let slab = ChunkSeq::with_capacity[u8](slab_bytes);
                         low_perm_end = stage2_heap_mark();
-                        low_perm = low_perm_end -% LOW_PERM_BYTES;
+                        low_perm = low_perm_end -% slab_bytes;
                     }
                 }
                 max_fns = l.program.fns.len() +% 32768;
                 max_blocks = l.program.blocks.len() +% 131072;
                 max_insts = l.program.insts.len() +% 524288;
-                max_ops = l.program.ops.len() +% 2097152;
-                max_tags = l.program.tags.len() +% 2097152;
-                max_paths = l.program.paths.len() +% 65536;
+                max_ops = l.program.ops.len() +% LOWER_OPERAND_BATCH;
+                max_tags = l.program.tags.len() +% LOWER_OPERAND_BATCH;
+                max_paths = l.program.paths.len() +% LOWER_PATH_BATCH;
                 max_path_syms = l.program.path_syms.len() +% 131072;
                 max_pool = l.program.pool.len() +% 32768;
                 max_ast_fns = l.ast.fns.len() +% 16384;
                 max_ast_params = l.ast.pms.len() +% 32768;
                 max_ast_caps = l.ast.caps.len() +% 16384;
                 max_ast_exts = l.ast.exts.len() +% 16384;
+                max_names = l.ctx.names.len() +% LOWER_NAMES_HEADROOM;
+                max_name_bytes = l.ctx.names.text.len() +% LOWER_NAME_BYTES_HEADROOM;
+                max_nodes = l.ctx.types.nodes.len() +% LOWER_NODES_HEADROOM;
+                max_type_items = l.ctx.types.items_len() +% LOWER_TYPE_ITEMS_HEADROOM;
+                max_rows = l.ctx.types.rows.len() +% LOWER_ROWS_HEADROOM;
+                max_effs = l.ctx.types.effs.len() +% LOWER_EFFS_HEADROOM;
                 l.program.reserve_lower(
                     max_fns,
                     max_blocks,
@@ -8940,11 +9030,15 @@ pub fn lower_all(inout l: L) {
                     max_pool,
                 );
                 l.ast.reserve_lower(16384, 32768, 16384, 16384);
-                l.ctx.names.reserve_slots(l.ctx.names.len() +% LOWER_NAMES_HEADROOM);
-                l.ctx.types.reserve_slots(
-                    l.ctx.types.nodes.len() +% LOWER_NODES_HEADROOM,
-                    l.ctx.types.rows.len() +% LOWER_ROWS_HEADROOM,
+                l.ctx.names.reserve_names(max_names, max_name_bytes);
+                l.ctx.names.reserve_slots(max_names);
+                l.ctx.types.reserve_types(
+                    LOWER_NODES_HEADROOM,
+                    LOWER_TYPE_ITEMS_HEADROOM,
+                    LOWER_ROWS_HEADROOM,
+                    LOWER_EFFS_HEADROOM,
                 );
+                l.ctx.types.reserve_slots(max_nodes, max_rows);
                 prev_name_mask = l.ctx.names.mask;
                 prev_type_mask = l.ctx.types.mask;
                 prev_row_mask = l.ctx.types.row_mask;
@@ -9017,6 +9111,7 @@ pub fn lower_all(inout l: L) {
         low_perm = next_perm;
         swap(inout l, inout incoming);
     }
+    true
 }
 
 // ----- sorting by name ------------------------------------------------------------------
@@ -9100,9 +9195,7 @@ fn sort_by_name(in names: Names, inout words: ChunkSeq[u64]) {
 
 fn copy_words(in words: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](words.len());
-    for i in 0..words.len() {
-        r#out.push(u64_at(in words, i));
-    }
+    r#out.extend(in words.as_slice());
     r#out
 }
 
@@ -9162,21 +9255,20 @@ fn header(inout l: L, func: FnR) {
     for i in 0..func.ext_count {
         put_p(inout l, w(l.ast.ext(add(func.ext_start, i))), Tag::Name);
     }
+    let count_at = l.program.ops.len();
+    put_p(inout l, 0, Tag::Raw);
     let mut typed_count: u64 = 0;
-    for value in 0..l.value_types.len() {
-        if u32_at(in l.value_types, value) != NONE32 {
-            typed_count = inc(typed_count);
-        }
-    }
-    put_p(inout l, typed_count, Tag::Raw);
-    for value in 0..l.value_types.len() {
-        let ty = u32_at(in l.value_types, value);
+    let mut value: u64 = 0;
+    for ty in l.value_types.as_slice() {
         if ty != NONE32 {
             put_p(inout l, value, Tag::Value);
             put_p(inout l, w(ty), Tag::Type);
+            typed_count = typed_count +% 1;
         }
+        value = value +% 1;
     }
-    let mut local_keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let _ = l.program.ops.try_set(count_at, typed_count);
+    let mut local_keys = ChunkSeq::with_capacity[u64](l.locals.len());
     for i in 0..l.locals.len() {
         local_keys.push(wrapping_shl_u64(w(u32_at(in l.locals, i)), 32));
     }
@@ -9215,9 +9307,9 @@ fn flush(inout l: L, func: FnR) {
     // Instructions grouped by block, in order (a counting sort).
     let mut block_starts: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](inc(block_count));
     block_starts.resize(inc(block_count), 0);
-    for i in 0..l.insts.len() {
-        let block_id = inst_at(in l, i).block;
-        let ok = block_starts.try_set(inc(block_id), inc(u64_at(in block_starts, inc(block_id))));
+    for inst in l.insts.as_slice() {
+        let slot = inst.block +% 1;
+        let _ = block_starts.try_set(slot, u64_at(in block_starts, slot) +% 1);
     }
     for block_id in 0..block_count {
         let ok = block_starts.try_set(
@@ -9228,37 +9320,19 @@ fn flush(inout l: L, func: FnR) {
     let mut block_fill = copy_words(in block_starts);
     let mut inst_order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](l.insts.len());
     inst_order.resize(l.insts.len(), 0);
-    for i in 0..l.insts.len() {
-        let block_id = inst_at(in l, i).block;
+    let mut index: u64 = 0;
+    for inst in l.insts.as_slice() {
+        let block_id = inst.block;
         let slot = u64_at(in block_fill, block_id);
-        let ok = inst_order.try_set(slot, i);
-        let ok2 = block_fill.try_set(block_id, inc(slot));
+        let _ = inst_order.try_set(slot, index);
+        let _ = block_fill.try_set(block_id, slot +% 1);
+        index = index +% 1;
     }
-    // Tokens: each block's entry token is its id; actions take fresh ones.
+    // A block's input token is its index. Allocate action tokens in
+    // instruction order while emitting each block.
     let mut next_token = block_count;
-    let mut outgoing: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](block_count);
-    outgoing.resize(block_count, 0);
-    let mut token_in: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](l.insts.len());
-    token_in.resize(l.insts.len(), 0);
-    let mut token_out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](l.insts.len());
-    token_out.resize(l.insts.len(), 0);
-    for block_id in 0..block_count {
-        let mut token = block_id;
-        for k in u64_at(in block_starts, block_id)..u64_at(in block_starts, inc(block_id)) {
-            let i = u64_at(in inst_order, k);
-            let inst = inst_at(in l, i);
-            if inst.action {
-                let ok = token_in.try_set(i, token);
-                let ok2 = token_out.try_set(i, next_token);
-                token = next_token;
-                next_token = inc(next_token);
-            } else if inst.read {
-                let ok = token_in.try_set(i, token);
-                let ok2 = token_out.try_set(i, token);
-            }
-        }
-        outgoing.try_set(block_id, token);
-    }
+    // Instruction ordering is fixed. Reuse its fill cursors for outgoing tokens.
+    let mut outgoing = block_fill;
     // Count incoming edges to reserve the right number of pairs per header.
     let mut incoming: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](block_count);
     incoming.resize(block_count, 0);
@@ -9287,7 +9361,8 @@ fn flush(inout l: L, func: FnR) {
             put_p(inout l, 0, Tag::Block);
             put_p(inout l, 0, Tag::Raw);
         }
-        put_p(inout l, u64_at(in outgoing, block_id), Tag::Raw);
+        let outgoing_at = l.program.ops.len();
+        put_p(inout l, 0, Tag::Raw);
         if block_row.param == NONE32 {
             put_p(inout l, 0, Tag::Raw);
         } else {
@@ -9296,33 +9371,42 @@ fn flush(inout l: L, func: FnR) {
         }
         let block_header_len = l.program.ops.len() -% block_header_start;
         let first_inst = l.program.insts.len();
-        for k in u64_at(in block_starts, block_id)..u64_at(in block_starts, inc(block_id)) {
-            let i = u64_at(in inst_order, k);
+        let mut token = block_id;
+        let begin = u64_at(in block_starts, block_id);
+        let end = u64_at(in block_starts, block_id +% 1);
+        for i in inst_order[begin..end] {
             let inst = inst_at(in l, i);
             let ops_start = l.program.ops.len();
-            for j in inst.a..add(inst.a, inst.n) {
-                put_p(inout l, sop(in l, j), u8_at(in l.operand_tags, j));
+            let limit = inst.a +% inst.n;
+            l.program.ops.extend(in l.operands[inst.a..limit]);
+            l.program.tags.extend(in l.operand_tags[inst.a..limit]);
+            let has_token = inst.action || inst.read;
+            let tin = if has_token { token } else { 0 };
+            if inst.action {
+                token = next_token;
+                next_token = next_token +% 1;
             }
-            let has_token = if inst.action || inst.read { 1 } else { 0 };
             l.program.insts.push(InstRow {
                 dest: inst.dest,
                 ty: inst.ty,
                 s0: inst.s0,
                 s1: inst.s1,
-                has_token,
-                tin: u64_at(in token_in, i),
-                tout: u64_at(in token_out, i),
+                has_token: if has_token { 1 } else { 0 },
+                tin,
+                tout: if has_token { token } else { 0 },
                 fallible: if inst.fallible { 1 } else { 0 },
                 op: inst.op,
                 a: ops_start,
                 n: inst.n,
             });
         }
+        let _ = outgoing.try_set(block_id, token);
+        let _ = l.program.ops.try_set(outgoing_at, token);
         let inst_count = l.program.insts.len() -% first_inst;
         let term_start = l.program.ops.len();
-        for j in block_row.term_start..add(block_row.term_start, block_row.term_count) {
-            put_p(inout l, sop(in l, j), u8_at(in l.operand_tags, j));
-        }
+        let limit = block_row.term_start +% block_row.term_count;
+        l.program.ops.extend(in l.operands[block_row.term_start..limit]);
+        l.program.tags.extend(in l.operand_tags[block_row.term_start..limit]);
         l.program.blocks.push(BlockRow {
             ha: block_header_start,
             hn: block_header_len,

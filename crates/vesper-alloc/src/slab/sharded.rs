@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Default number of remote frees batched per target shard before a flush.
 pub const REMOTE_FREE_BATCH: usize = 64;
 /// Largest shard count a heap accepts.
-pub const MAX_SHARDS: usize = 256;
+pub const MAX_SHARDS: usize = crate::port_binding::SHARDED_MAX_SHARDS as usize;
 
 static NEXT_HEAP: AtomicU64 = AtomicU64::new(1);
 static DROPPED_BLOCKS: AtomicU64 = AtomicU64::new(0);
@@ -80,9 +80,9 @@ impl Default for ShardedSlabConfig {
     }
 }
 
-const SHARDED_CFG_OK: u32 = 0;
-const SHARDED_CFG_BAD_SHARDS: u32 = 1;
-const SHARDED_CFG_BAD_SLABS_PER_SHARD: u32 = 2;
+use crate::port_binding::{
+    SHARDED_CFG_BAD_SHARDS, SHARDED_CFG_BAD_SLABS_PER_SHARD, SHARDED_CFG_OK,
+};
 
 impl ShardedSlabConfig {
     pub fn validate(self) -> Result<(), SlabError> {
@@ -338,7 +338,7 @@ impl LocalShard {
     fn release(&mut self, slab: u32, slot: u32, generation: u64) -> Result<(), SlabError> {
         let mem = self.slabs.get_mut(slab as usize).ok_or(SlabError::Stale)?;
         let current = mem.slots.get_mut(slot as usize).ok_or(SlabError::Stale)?;
-        const SLAB_SLOT_OK: u32 = 0;
+        use crate::port_binding::SLAB_SLOT_OK;
         if crate::port_binding::slab_validate_slot(0, 0, true, *current != 0, *current, generation)
             != SLAB_SLOT_OK
         {

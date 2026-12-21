@@ -20,7 +20,7 @@ use @vesper/ebpf-check::text::{put, put_bytes, put_debug_str, put_i64, put_u64};
 use @vesper/ebpf::insn::{RawInsn, slots_to_bytes};
 use @vesper/ebpf::program::{MapKind, ProgramType, map_kernel_type, prog_kernel_type};
 use self::btf::{ProgBtf, program_btf};
-use self::prepare::{PREPARE_INVALID, prepare};
+use self::prepare::{PREPARE_INVALID, prepare, prepare_kfuncs};
 pub use self::runtime::{
     BPF_MAP_LOOKUP_ELEM,
     BPF_MAP_UPDATE_ELEM,
@@ -80,6 +80,9 @@ const PROG_FUNC_INFO_CNT_AT: u64 = 88;
 const PROG_LINE_INFO_REC_SIZE_AT: u64 = 92;
 const PROG_LINE_INFO_AT: u64 = 96;
 const PROG_LINE_INFO_CNT_AT: u64 = 104;
+const PROG_CORE_RELO_CNT_AT: u64 = 116;
+const PROG_CORE_RELOS_AT: u64 = 128;
+const PROG_CORE_RELO_REC_SIZE_AT: u64 = 136;
 // `BPF_BTF_LOAD` fields, and the size of its log buffer (64 KiB).
 const BTF_BLOB_AT: u64 = 0;
 const BTF_LOG_BUF_AT: u64 = 8;
@@ -87,10 +90,12 @@ const BTF_SIZE_AT: u64 = 16;
 const BTF_LOG_SIZE_AT: u64 = 20;
 const BTF_LOG_LEVEL_AT: u64 = 24;
 const BTF_LOG_SIZE: u64 = 65536;
-// The record sizes of a func-info record (slot, type id) and a line-info
-// record (slot, file, text, line and column).
-const FUNC_INFO_REC_SIZE: u64 = 8;
-const LINE_INFO_REC_SIZE: u64 = 16;
+// The record sizes of a func-info record (slot, type id), a line-info
+// record (slot, file, text, line and column), and a CO-RE relocation record
+// (insn_off, type_id, access_str_off, kind).
+pub const FUNC_INFO_REC_SIZE: u64 = 8;
+pub const LINE_INFO_REC_SIZE: u64 = 16;
+pub const CORE_RELO_REC_SIZE: u64 = 16;
 // `log_level` 1: the verifier's reason for a rejection.
 const LOG_LEVEL_REASON: u64 = 1;
 
@@ -133,11 +138,11 @@ const EXIT: u8 = 149;
 const XDP_PASS: i32 = 2;
 
 // `LoadError`'s variants, and none.
-const FAULT_NONE: u64 = 0;
-const FAULT_UNAVAILABLE: u64 = 1;
-const FAULT_MAP_CREATE: u64 = 2;
-const FAULT_REJECTED: u64 = 3;
-const FAULT_INVALID: u64 = 4;
+pub const FAULT_NONE: u64 = 0;
+pub const FAULT_UNAVAILABLE: u64 = 1;
+pub const FAULT_MAP_CREATE: u64 = 2;
+pub const FAULT_REJECTED: u64 = 3;
+pub const FAULT_INVALID: u64 = 4;
 
 // What `load` did: the line to print and the error (empty when the
 // command succeeds).
@@ -149,10 +154,17 @@ pub struct Outcome {
 // A `LoadError` (`kind` FAULT_NONE: none). `text` is the map's name for
 // FAULT_MAP_CREATE, the log for FAULT_REJECTED and the message for
 // FAULT_INVALID.
-struct Fault {
-    kind: u64,
-    errno: i64,
-    text: ChunkSeq[u8],
+pub struct Fault {
+    pub kind: u64,
+    pub errno: i64,
+    pub text: ChunkSeq[u8],
+}
+
+// A program accepted by the kernel verifier, together with the map
+// descriptors created for it. Call `close` to release the owned descriptors.
+pub struct Loaded {
+    pub prog_fd: i64,
+    pub map_fds: ChunkSeq[i64],
 }
 
 fn no_fault() -> Fault {
@@ -245,14 +257,25 @@ fn close_all(in fds: Slice[i64]) eff [Ffi[EbpfSys]] {
     }
 }
 
+// Close every descriptor owned by `loaded` (maps first, then the program).
+pub fn close(sink loaded: Loaded) eff [Ffi[EbpfSys]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return;
+    }
+    close_all(in loaded.map_fds.as_slice());
+    if loaded.prog_fd >= 0 {
+        close_fd(loaded.prog_fd);
+    }
+}
+
 // A map to create: its name and the kernel's fields.
-struct MapDef {
-    name: ChunkSeq[u8],
-    kernel_type: u64,
-    key_size: u64,
-    value_size: u64,
-    max_entries: u64,
-    flags: u64,
+pub struct MapDef {
+    pub name: ChunkSeq[u8],
+    pub kernel_type: u64,
+    pub key_size: u64,
+    pub value_size: u64,
+    pub max_entries: u64,
+    pub flags: u64,
 }
 
 fn map_def(in prog: Prog, m: u64) -> MapDef {
@@ -271,7 +294,10 @@ fn map_def(in prog: Prog, m: u64) -> MapDef {
 }
 
 // `create_map`: the map's descriptor, or the fault.
-fn create_map(in def: MapDef) -> Result[i64, Fault] eff [Ffi[EbpfSys]] {
+pub fn create_map(in def: MapDef) -> Result[i64, Fault] eff [Ffi[EbpfSys]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return Result::Err(unavailable_linux_fault());
+    }
     let mut a = attr_new();
     put_u32(inout a, MAP_TYPE_AT, def.kernel_type);
     put_u32(inout a, MAP_KEY_SIZE_AT, def.key_size);
@@ -297,17 +323,18 @@ fn create_map(in def: MapDef) -> Result[i64, Fault] eff [Ffi[EbpfSys]] {
 
 // What `load_inner` sends: the instructions' bytes, the NUL-ended license
 // and the filtered name.
-struct Image {
-    insns: ChunkSeq[u8],
-    count: u64,
-    license: ChunkSeq[u8],
-    name: ChunkSeq[u8],
-    kernel_type: u64,
+pub struct Image {
+    pub insns: ChunkSeq[u8],
+    pub count: u64,
+    pub license: ChunkSeq[u8],
+    pub name: ChunkSeq[u8],
+    pub kernel_type: u64,
     // The program BTF's descriptor with its records (`has_btf`).
-    has_btf: bool,
-    btf_fd: i64,
-    func_info: ChunkSeq[u8],
-    line_info: ChunkSeq[u8],
+    pub has_btf: bool,
+    pub btf_fd: i64,
+    pub func_info: ChunkSeq[u8],
+    pub line_info: ChunkSeq[u8],
+    pub core_relos: ChunkSeq[u8],
 }
 
 // One `BPF_PROG_LOAD` attempt: the descriptor or `-errno`, and the log
@@ -315,6 +342,54 @@ struct Image {
 struct Attempt {
     r: i64,
     log: ChunkSeq[u8],
+}
+
+// Pinned buffer addresses and lengths written into `BPF_PROG_LOAD` `bpf_attr`.
+struct ProgLoadAddrs {
+    insns_addr: u64,
+    license_addr: u64,
+    log_addr: u64,
+    log_len: u64,
+    func_info_addr: u64,
+    func_info_len: u64,
+    line_info_addr: u64,
+    line_info_len: u64,
+    core_relos_addr: u64,
+    core_relos_len: u64,
+}
+
+// Fill a `BPF_PROG_LOAD` `union bpf_attr` block from `img` and pinned buffer
+// addresses. Separated from `prog_load` so unit tests can verify every field.
+fn fill_prog_load_attr(inout a: ChunkSeq[u8], in img: Image, in addrs: ProgLoadAddrs) {
+    put_u32(inout a, PROG_TYPE_AT, img.kernel_type);
+    put_u32(inout a, PROG_INSN_CNT_AT, img.count);
+    put_address(inout a, PROG_INSNS_AT, addrs.insns_addr);
+    put_address(inout a, PROG_LICENSE_AT, addrs.license_addr);
+    if addrs.log_len != 0 {
+        put_u32(inout a, PROG_LOG_LEVEL_AT, LOG_LEVEL_REASON);
+        put_u32(inout a, PROG_LOG_SIZE_AT, addrs.log_len);
+        put_address(inout a, PROG_LOG_BUF_AT, addrs.log_addr);
+    }
+    // the filtered name is always a valid object name
+    let _named = put_name(inout a, PROG_NAME_AT, in img.name.as_slice());
+    if img.has_btf {
+        put_u32(inout a, PROG_BTF_FD_AT, wrapping_u64(img.btf_fd));
+        if addrs.func_info_len != 0 {
+            put_u32(inout a, PROG_FUNC_INFO_REC_SIZE_AT, FUNC_INFO_REC_SIZE);
+            put_address(inout a, PROG_FUNC_INFO_AT, addrs.func_info_addr);
+            put_u32(inout a, PROG_FUNC_INFO_CNT_AT, addrs.func_info_len / FUNC_INFO_REC_SIZE);
+        }
+        if addrs.line_info_len != 0 {
+            put_u32(inout a, PROG_LINE_INFO_REC_SIZE_AT, LINE_INFO_REC_SIZE);
+            put_address(inout a, PROG_LINE_INFO_AT, addrs.line_info_addr);
+            put_u32(inout a, PROG_LINE_INFO_CNT_AT, addrs.line_info_len / LINE_INFO_REC_SIZE);
+        }
+        if addrs.core_relos_len != 0 {
+            put_u32(inout a, PROG_CORE_RELO_CNT_AT, addrs.core_relos_len / CORE_RELO_REC_SIZE);
+            put_address(inout a, PROG_CORE_RELOS_AT, addrs.core_relos_addr);
+            put_u32(inout a, PROG_CORE_RELO_REC_SIZE_AT, CORE_RELO_REC_SIZE);
+        }
+    }
 }
 
 // `BPF_PROG_LOAD`, with the verifier log in `log` when it is not empty.
@@ -336,30 +411,25 @@ fn prog_load(in img: Image, sink log: ChunkSeq[u8]) -> Attempt eff [Ffi[EbpfSys]
     let mut line_info: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](img.line_info.len());
     line_info.extend(in img.line_info.as_slice());
     let pinned_line_info = Pinned { data: line_info };
+    let mut core_relos: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](img.core_relos.len());
+    core_relos.extend(in img.core_relos.as_slice());
+    let pinned_core_relos = Pinned { data: core_relos };
+    let addrs = ProgLoadAddrs {
+        insns_addr: pinned_insns.address(),
+        license_addr: pinned_license.address(),
+        log_addr: pinned_log.address(),
+        log_len,
+        func_info_addr: pinned_func_info.address(),
+        func_info_len: img.func_info.len(),
+        line_info_addr: pinned_line_info.address(),
+        line_info_len: img.line_info.len(),
+        core_relos_addr: pinned_core_relos.address(),
+        core_relos_len: img.core_relos.len(),
+    };
     let mut a = attr_new();
-    put_u32(inout a, PROG_TYPE_AT, img.kernel_type);
-    put_u32(inout a, PROG_INSN_CNT_AT, img.count);
-    put_address(inout a, PROG_INSNS_AT, pinned_insns.address());
-    put_address(inout a, PROG_LICENSE_AT, pinned_license.address());
-    if log_len != 0 {
-        put_u32(inout a, PROG_LOG_LEVEL_AT, LOG_LEVEL_REASON);
-        put_u32(inout a, PROG_LOG_SIZE_AT, log_len);
-        put_address(inout a, PROG_LOG_BUF_AT, pinned_log.address());
-    }
-    // the filtered name is always a valid object name
-    let _named = put_name(inout a, PROG_NAME_AT, in img.name.as_slice());
-    if img.has_btf {
-        put_u32(inout a, PROG_BTF_FD_AT, wrapping_u64(img.btf_fd));
-        put_u32(inout a, PROG_FUNC_INFO_REC_SIZE_AT, FUNC_INFO_REC_SIZE);
-        put_address(inout a, PROG_FUNC_INFO_AT, pinned_func_info.address());
-        put_u32(inout a, PROG_FUNC_INFO_CNT_AT, img.func_info.len() / FUNC_INFO_REC_SIZE);
-        if !img.line_info.is_empty() {
-            put_u32(inout a, PROG_LINE_INFO_REC_SIZE_AT, LINE_INFO_REC_SIZE);
-            put_address(inout a, PROG_LINE_INFO_AT, pinned_line_info.address());
-            put_u32(inout a, PROG_LINE_INFO_CNT_AT, img.line_info.len() / LINE_INFO_REC_SIZE);
-        }
-    }
+    fill_prog_load_attr(inout a, in img, in addrs);
     let r = bpf(BPF_PROG_LOAD, sink a);
+    let Pinned { data: _core_relos } = pinned_core_relos;
     let Pinned { data: _func_info } = pinned_func_info;
     let Pinned { data: _line_info } = pinned_line_info;
     let Pinned { data: _insns } = pinned_insns;
@@ -368,21 +438,22 @@ fn prog_load(in img: Image, sink log: ChunkSeq[u8]) -> Attempt eff [Ffi[EbpfSys]
     Attempt { r, log: back }
 }
 
-// The rest of `load_inner` once the instructions are relocated: load
-// without a log (a verbose log can overflow and fail an accepted load
-// with ENOSPC), then, on a rejection, again with the log for the reason.
-// The program's descriptor is closed again.
-fn load_image(in img: Image) -> Fault eff [Ffi[EbpfSys]] {
+// Load `img` without a log (a verbose log can overflow and fail an accepted
+// load with ENOSPC); on rejection, retry with a log for the verifier reason.
+// Returns the accepted program descriptor without closing it.
+fn load_image_fd(in img: Image) -> Result[i64, Fault] eff [Ffi[EbpfSys]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return Result::Err(unavailable_linux_fault());
+    }
     let first = prog_load(in img, ChunkSeq::new[u8]()).r;
     if first >= 0 {
-        close_fd(first);
-        return no_fault();
+        return Result::Ok(first);
     }
     let errno = 0 -% first;
     // EPERM: the host lets us create maps but not load XDP programs
     // (verifier rejections are EACCES, EINVAL, E2BIG, ...)
     if errno == ENOSYS || errno == EPERM {
-        return Fault { kind: FAULT_UNAVAILABLE, errno, text: ChunkSeq::new[u8]() };
+        return Result::Err(Fault { kind: FAULT_UNAVAILABLE, errno, text: ChunkSeq::new[u8]() });
     }
     let mut buffer: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](LOG_SIZE);
     buffer.resize(LOG_SIZE, 0);
@@ -401,7 +472,20 @@ fn load_image(in img: Image) -> Fault eff [Ffi[EbpfSys]] {
         }
     }
     log.truncate(end);
-    Fault { kind: FAULT_REJECTED, errno, text: log }
+    Result::Err(Fault { kind: FAULT_REJECTED, errno, text: log })
+}
+
+// The rest of `load_inner` once the instructions are relocated: load
+// without a log, then retry with the log on rejection, closing the
+// descriptor again if accepted.
+pub fn load_image(in img: Image) -> Fault eff [Ffi[EbpfSys]] {
+    match load_image_fd(in img) {
+        Result::Ok(fd) => {
+            close_fd(fd);
+            no_fault()
+        },
+        Result::Err(fault) => fault,
+    }
 }
 
 // `image` of `insns` (already relocated) for `name`, `license` and
@@ -437,12 +521,16 @@ fn image(
         btf_fd: 0,
         func_info: ChunkSeq::new[u8](),
         line_info: ChunkSeq::new[u8](),
+        core_relos: ChunkSeq::new[u8](),
     }
 }
 
 // `load_btf`: `BPF_BTF_LOAD` of the blob, with a log buffer for a
 // rejection; the descriptor goes in `fd`.
-fn load_btf(in blob: Slice[u8], inout fd: i64) -> Fault eff [Ffi[EbpfSys]] {
+pub fn load_btf(in blob: Slice[u8], inout fd: i64) -> Fault eff [Ffi[EbpfSys]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return unavailable_linux_fault();
+    }
     let mut copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](blob.len());
     copy.extend(in blob);
     let pinned_blob = Pinned { data: copy };
@@ -480,7 +568,10 @@ fn load_btf(in blob: Slice[u8], inout fd: i64) -> Fault eff [Ffi[EbpfSys]] {
 
 // `kernel::probe`: whether the host lets this process use `bpf()` for XDP
 // programs.
-fn probe() -> Fault eff [Ffi[EbpfSys]] {
+pub fn probe() -> Fault eff [Ffi[EbpfSys]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return unavailable_linux_fault();
+    }
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout name, PROBE_NAME);
     let def = MapDef {
@@ -510,7 +601,7 @@ fn probe() -> Fault eff [Ffi[EbpfSys]] {
 }
 
 // `relocate`: the map loads of `prog` pointed at `fds`.
-fn relocate(
+pub fn relocate(
     in prog: Prog,
     in prepared: ChunkSeq[RawInsn],
     in fds: Slice[i64],
@@ -573,16 +664,80 @@ fn create_maps(in prog: Prog) -> Result[ChunkSeq[i64], Fault] eff [Ffi[EbpfSys]]
     Result::Ok(fds)
 }
 
-fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[EbpfSys]] {
-    let fds = match create_maps(in prog) {
-        Result::Ok(fds) => fds,
-        Result::Err(fault) => return fault,
+// Validate that the caller supplied one existing descriptor per program map.
+fn check_map_fd_count(supplied: u64, expected: u64) -> Fault {
+    if supplied != expected {
+        let mut failure = invalid(in "".as_bytes());
+        put_u64(inout failure.text, supplied);
+        put(inout failure.text, " map descriptors for ");
+        put_u64(inout failure.text, expected);
+        put(inout failure.text, " maps");
+        return failure;
+    }
+    no_fault()
+}
+
+// Validate external metadata record alignment and require a matching BTF
+// blob whenever caller-supplied `func_info` or `core_relos` are present.
+fn check_ext_record_sizes(
+    in btf_blob: Slice[u8],
+    in func_info: Slice[u8],
+    in line_info: Slice[u8],
+    in core_relos: Slice[u8],
+) -> Fault {
+    if func_info.len() % FUNC_INFO_REC_SIZE != 0 {
+        return invalid(in "func_info length is not a multiple of 8".as_bytes());
+    }
+    if line_info.len() % LINE_INFO_REC_SIZE != 0 {
+        return invalid(in "line_info length is not a multiple of 16".as_bytes());
+    }
+    if core_relos.len() % CORE_RELO_REC_SIZE != 0 {
+        return invalid(in "core_relos length is not a multiple of 16".as_bytes());
+    }
+    if !func_info.is_empty() && btf_blob.is_empty() {
+        return invalid(in "func_info requires a matching btf_blob".as_bytes());
+    }
+    if !core_relos.is_empty() && btf_blob.is_empty() {
+        return invalid(in "core_relos requires a matching btf_blob".as_bytes());
+    }
+    no_fault()
+}
+
+fn unavailable_linux_fault() -> Fault {
+    Fault { kind: FAULT_UNAVAILABLE, errno: ENOSYS, text: ChunkSeq::new[u8]() }
+}
+
+fn load_prog_raw(
+    in prog: Prog,
+    in prepared: ChunkSeq[RawInsn],
+    use_existing: bool,
+    in existing_map_fds: Slice[i64],
+    kernel_ext: bool,
+    in ext_btf: Slice[u8],
+    in ext_func_info: Slice[u8],
+    in ext_line_info: Slice[u8],
+    in ext_core_relos: Slice[u8],
+) -> Result[Loaded, Fault] eff [Ffi[EbpfSys]] {
+    let mut owned_maps: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    let reloc_fds = if use_existing {
+        let mut copied: ChunkSeq[i64] = ChunkSeq::with_capacity[i64](existing_map_fds.len());
+        copied.extend(in existing_map_fds);
+        copied
+    } else {
+        let created = match create_maps(in prog) {
+            Result::Ok(fds) => fds,
+            Result::Err(fault) => return Result::Err(fault),
+        };
+        let mut copied: ChunkSeq[i64] = ChunkSeq::with_capacity[i64](created.len());
+        copied.extend(in created.as_slice());
+        owned_maps = created;
+        copied
     };
     let mut fault = no_fault();
-    let insns = relocate(in prog, in prepared, in fds.as_slice(), inout fault);
+    let insns = relocate(in prog, in prepared, in reloc_fds.as_slice(), inout fault);
     if fault.kind != FAULT_NONE {
-        close_all(in fds.as_slice());
-        return fault;
+        close_all(in owned_maps.as_slice());
+        return Result::Err(fault);
     }
     let mut img = image(
         in insns.as_slice(),
@@ -592,32 +747,198 @@ fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[Eb
         inout fault,
     );
     if fault.kind != FAULT_NONE {
-        close_all(in fds.as_slice());
-        return fault;
+        close_all(in owned_maps.as_slice());
+        return Result::Err(fault);
     }
-    if has_callbacks(in prog) {
-        let built: ProgBtf = program_btf(in prog);
-        if !built.error.is_empty() {
-            close_all(in fds.as_slice());
-            return invalid(in built.error.as_slice());
+    if has_callbacks(in prog) || kernel_ext {
+        if kernel_ext && !ext_btf.is_empty() {
+            let mut btf_fd: i64 = 0;
+            let sent = load_btf(in ext_btf, inout btf_fd);
+            if sent.kind != FAULT_NONE {
+                close_all(in owned_maps.as_slice());
+                return Result::Err(sent);
+            }
+            img.has_btf = true;
+            img.btf_fd = btf_fd;
+            if !ext_func_info.is_empty() {
+                let mut funcs: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ext_func_info.len());
+                funcs.extend(in ext_func_info);
+                img.func_info = funcs;
+            }
+            if !ext_line_info.is_empty() {
+                let mut lines: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ext_line_info.len());
+                lines.extend(in ext_line_info);
+                img.line_info = lines;
+            }
+            if !ext_core_relos.is_empty() {
+                let mut relos: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ext_core_relos.len());
+                relos.extend(in ext_core_relos);
+                img.core_relos = relos;
+            }
+        } else {
+            let built: ProgBtf = program_btf(in prog);
+            if !built.error.is_empty() {
+                close_all(in owned_maps.as_slice());
+                return Result::Err(invalid(in built.error.as_slice()));
+            }
+            let mut btf_fd: i64 = 0;
+            let sent = load_btf(in built.btf.as_slice(), inout btf_fd);
+            if sent.kind != FAULT_NONE {
+                close_all(in owned_maps.as_slice());
+                return Result::Err(sent);
+            }
+            img.has_btf = true;
+            img.btf_fd = btf_fd;
+            img.func_info = built.func_info;
+            if kernel_ext && !ext_line_info.is_empty() {
+                let mut lines: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ext_line_info.len());
+                lines.extend(in ext_line_info);
+                img.line_info = lines;
+            } else {
+                img.line_info = built.line_info;
+            }
         }
-        let mut btf_fd: i64 = 0;
-        let sent = load_btf(in built.btf.as_slice(), inout btf_fd);
-        if sent.kind != FAULT_NONE {
-            close_all(in fds.as_slice());
-            return sent;
-        }
-        img.has_btf = true;
-        img.btf_fd = btf_fd;
-        img.func_info = built.func_info;
-        img.line_info = built.line_info;
     }
-    let loaded = load_image(in img);
+    let loaded = load_image_fd(in img);
     if img.has_btf {
         close_fd(img.btf_fd);
     }
-    close_all(in fds.as_slice());
-    loaded
+    match loaded {
+        Result::Ok(prog_fd) => Result::Ok(Loaded { prog_fd, map_fds: owned_maps }),
+        Result::Err(err) => {
+            close_all(in owned_maps.as_slice());
+            Result::Err(err)
+        },
+    }
+}
+
+fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[EbpfSys]] {
+    let empty_fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    let empty_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match load_prog_raw(
+        in prog,
+        in prepared,
+        false,
+        in empty_fds.as_slice(),
+        false,
+        in empty_bytes.as_slice(),
+        in empty_bytes.as_slice(),
+        in empty_bytes.as_slice(),
+        in empty_bytes.as_slice(),
+    ) {
+        Result::Ok(loaded) => {
+            close(sink loaded);
+            no_fault()
+        },
+        Result::Err(fault) => fault,
+    }
+}
+
+// Create the program's maps, apply CO-RE relocations and kfunc ids, load the
+// program, and return owned descriptors without closing them. Call `close`
+// when done.
+pub fn load_raw(in prog: Prog) -> Result[Loaded, Fault] eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return Result::Err(unavailable_linux_fault());
+    }
+    let probed = probe();
+    if probed.kind != FAULT_NONE {
+        return Result::Err(probed);
+    }
+    let prepared = prepare(in prog);
+    if prepared.status == PREPARE_INVALID {
+        return Result::Err(invalid(in prepared.message.as_slice()));
+    }
+    let empty_fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    let empty_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    load_prog_raw(
+        in prog,
+        in prepared.insns,
+        false,
+        in empty_fds.as_slice(),
+        false,
+        in empty_bytes.as_slice(),
+        in empty_bytes.as_slice(),
+        in empty_bytes.as_slice(),
+        in empty_bytes.as_slice(),
+    )
+}
+
+// Load `prog` referencing caller-supplied existing map descriptors
+// (`existing_map_fds[i]` is the descriptor for map `i`). The returned
+// `Loaded::map_fds` is empty because ownership stays with the caller.
+pub fn load_using(in prog: Prog, in existing_map_fds: Slice[i64]) -> Result[Loaded, Fault]
+    eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return Result::Err(unavailable_linux_fault());
+    }
+    let probed = probe();
+    if probed.kind != FAULT_NONE {
+        return Result::Err(probed);
+    }
+    let count_fault = check_map_fd_count(existing_map_fds.len(), prog.map_count());
+    if count_fault.kind != FAULT_NONE {
+        return Result::Err(count_fault);
+    }
+    let prepared = prepare(in prog);
+    if prepared.status == PREPARE_INVALID {
+        return Result::Err(invalid(in prepared.message.as_slice()));
+    }
+    let empty_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    load_prog_raw(
+        in prog,
+        in prepared.insns,
+        true,
+        in existing_map_fds,
+        false,
+        in empty_bytes.as_slice(),
+        in empty_bytes.as_slice(),
+        in empty_bytes.as_slice(),
+        in empty_bytes.as_slice(),
+    )
+}
+
+// Load `prog` with optional caller-supplied BTF (`btf_blob`), `func_info`,
+// `line_info`, and `core_relos` metadata passed into `BPF_PROG_LOAD`. When
+// `btf_blob` is non-empty it is uploaded as `prog_btf_fd` so `func_info`,
+// `line_info`, and `core_relos` resolve against the same type/string table;
+// otherwise `program_btf(prog)` is used (requiring empty `func_info` and
+// `core_relos`). Kfunc ids are resolved against host vmlinux BTF while CO-RE
+// relocations are left for the kernel to apply.
+pub fn load_with_ext(
+    in prog: Prog,
+    in btf_blob: Slice[u8],
+    in func_info: Slice[u8],
+    in line_info: Slice[u8],
+    in core_relos: Slice[u8],
+) -> Result[Loaded, Fault] eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return Result::Err(unavailable_linux_fault());
+    }
+    let ext_fault = check_ext_record_sizes(in btf_blob, in func_info, in line_info, in core_relos);
+    if ext_fault.kind != FAULT_NONE {
+        return Result::Err(ext_fault);
+    }
+    let probed = probe();
+    if probed.kind != FAULT_NONE {
+        return Result::Err(probed);
+    }
+    let prepared = prepare_kfuncs(in prog);
+    if prepared.status == PREPARE_INVALID {
+        return Result::Err(invalid(in prepared.message.as_slice()));
+    }
+    let empty_fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    load_prog_raw(
+        in prog,
+        in prepared.insns,
+        false,
+        in empty_fds.as_slice(),
+        true,
+        in btf_blob,
+        in func_info,
+        in line_info,
+        in core_relos,
+    )
 }
 
 // Whether the program passes callbacks (`LD_IMM64` of a function), which
@@ -675,4 +996,167 @@ pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys], Ffi[StdFs]] {
         put_bytes(inout r#out.error, in fault.text.as_slice());
     }
     r#out
+}
+
+fn read_u32_le(in buf: Slice[u8], at: u64) -> u64 {
+    let mut val: u64 = 0;
+    for i in 0..U32_BYTES {
+        let b = widen_u64(buf.try_get(at +% i).unwrap_or(0));
+        val = val | wrapping_shl_u64(b, wrapping_u32(i *% BYTE_BITS));
+    }
+    val
+}
+
+fn read_u64_le(in buf: Slice[u8], at: u64) -> u64 {
+    let mut val: u64 = 0;
+    for i in 0..U64_BYTES {
+        let b = widen_u64(buf.try_get(at +% i).unwrap_or(0));
+        val = val | wrapping_shl_u64(b, wrapping_u32(i *% BYTE_BITS));
+    }
+    val
+}
+
+fn test_fill_prog_load_attr_with_ext_metadata() -> bool {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout name, "ext_prog");
+    let img = Image {
+        insns: ChunkSeq::new[u8](),
+        count: 2,
+        license: ChunkSeq::new[u8](),
+        name,
+        kernel_type: 6,
+        has_btf: true,
+        btf_fd: 9,
+        func_info: ChunkSeq::new[u8](),
+        line_info: ChunkSeq::new[u8](),
+        core_relos: ChunkSeq::new[u8](),
+    };
+    let addrs = ProgLoadAddrs {
+        insns_addr: 4096,
+        license_addr: 8192,
+        log_addr: 12288,
+        log_len: 1024,
+        func_info_addr: 16384,
+        func_info_len: 16,
+        line_info_addr: 20480,
+        line_info_len: 32,
+        core_relos_addr: 24576,
+        core_relos_len: 48,
+    };
+    let mut a = attr_new();
+    fill_prog_load_attr(inout a, in img, in addrs);
+    let s = a.as_slice();
+    read_u32_le(in s, PROG_TYPE_AT) == 6
+        && read_u32_le(in s, PROG_INSN_CNT_AT) == 2
+        && read_u64_le(in s, PROG_INSNS_AT) == 4096
+        && read_u64_le(in s, PROG_LICENSE_AT) == 8192
+        && read_u32_le(in s, PROG_LOG_LEVEL_AT) == LOG_LEVEL_REASON
+        && read_u32_le(in s, PROG_LOG_SIZE_AT) == 1024
+        && read_u64_le(in s, PROG_LOG_BUF_AT) == 12288
+        && read_u32_le(in s, PROG_BTF_FD_AT) == 9
+        && read_u32_le(in s, PROG_FUNC_INFO_REC_SIZE_AT) == FUNC_INFO_REC_SIZE
+        && read_u64_le(in s, PROG_FUNC_INFO_AT) == 16384
+        && read_u32_le(in s, PROG_FUNC_INFO_CNT_AT) == 2
+        && read_u32_le(in s, PROG_LINE_INFO_REC_SIZE_AT) == LINE_INFO_REC_SIZE
+        && read_u64_le(in s, PROG_LINE_INFO_AT) == 20480
+        && read_u32_le(in s, PROG_LINE_INFO_CNT_AT) == 2
+        && read_u32_le(in s, PROG_CORE_RELO_CNT_AT) == 3
+        && read_u64_le(in s, PROG_CORE_RELOS_AT) == 24576
+        && read_u32_le(in s, PROG_CORE_RELO_REC_SIZE_AT) == CORE_RELO_REC_SIZE
+}
+
+fn test_fill_prog_load_attr_without_ext_leaves_zero() -> bool {
+    let img = Image {
+        insns: ChunkSeq::new[u8](),
+        count: 1,
+        license: ChunkSeq::new[u8](),
+        name: ChunkSeq::new[u8](),
+        kernel_type: 6,
+        has_btf: false,
+        btf_fd: 0,
+        func_info: ChunkSeq::new[u8](),
+        line_info: ChunkSeq::new[u8](),
+        core_relos: ChunkSeq::new[u8](),
+    };
+    let addrs = ProgLoadAddrs {
+        insns_addr: 4096,
+        license_addr: 8192,
+        log_addr: 0,
+        log_len: 0,
+        func_info_addr: 0,
+        func_info_len: 0,
+        line_info_addr: 0,
+        line_info_len: 0,
+        core_relos_addr: 0,
+        core_relos_len: 0,
+    };
+    let mut a = attr_new();
+    fill_prog_load_attr(inout a, in img, in addrs);
+    let s = a.as_slice();
+    read_u32_le(in s, PROG_LOG_LEVEL_AT) == 0
+        && read_u32_le(in s, PROG_BTF_FD_AT) == 0
+        && read_u32_le(in s, PROG_LINE_INFO_CNT_AT) == 0
+        && read_u32_le(in s, PROG_CORE_RELO_CNT_AT) == 0
+        && read_u64_le(in s, PROG_CORE_RELOS_AT) == 0
+        && read_u32_le(in s, PROG_CORE_RELO_REC_SIZE_AT) == 0
+}
+
+fn test_check_map_fd_count_validation() -> bool {
+    let ok = check_map_fd_count(2, 2);
+    let bad = check_map_fd_count(1, 3);
+    ok.kind == FAULT_NONE && bad.kind == FAULT_INVALID && !bad.text.is_empty()
+}
+
+fn test_check_ext_record_sizes_validation() -> bool {
+    let empty = "".as_bytes();
+    let btf = "btf!".as_bytes();
+    let aligned_func = "01234567".as_bytes();
+    let aligned = "0123456789abcdef".as_bytes();
+    let bad = "1234567".as_bytes();
+    let ok_empty = check_ext_record_sizes(in empty, in empty, in empty, in empty);
+    let ok_aligned = check_ext_record_sizes(in btf, in aligned_func, in aligned, in aligned);
+    let bad_func = check_ext_record_sizes(in btf, in bad, in empty, in empty);
+    let bad_line = check_ext_record_sizes(in empty, in empty, in bad, in empty);
+    let bad_core = check_ext_record_sizes(in btf, in empty, in empty, in bad);
+    let missing_btf_core = check_ext_record_sizes(in empty, in empty, in empty, in aligned);
+    let missing_btf_func = check_ext_record_sizes(in empty, in aligned_func, in empty, in empty);
+    ok_empty.kind == FAULT_NONE
+        && ok_aligned.kind == FAULT_NONE
+        && bad_func.kind == FAULT_INVALID
+        && bad_line.kind == FAULT_INVALID
+        && bad_core.kind == FAULT_INVALID
+        && missing_btf_core.kind == FAULT_INVALID
+        && missing_btf_func.kind == FAULT_INVALID
+}
+
+fn test_image_name_filter_and_license_nul() -> bool {
+    let mut insns: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
+    insns.push(RawInsn { code: MOV64_IMM, dst: 0, src: 0, off: 0, imm: XDP_PASS });
+    insns.push(RawInsn { code: EXIT, dst: 0, src: 0, off: 0, imm: 0 });
+    let mut fault = no_fault();
+    let img = image(
+        in insns.as_slice(),
+        in "my-prog_0123456789abcdef".as_bytes(),
+        in PROBE_LICENSE.as_bytes(),
+        ProgramType::Xdp,
+        inout fault,
+    );
+    fault.kind == FAULT_NONE
+        && img.count == 2
+        && img.name.len() == OBJ_NAME_MAX
+        && img.license.len() == PROBE_LICENSE.as_bytes().len() +% 1
+        && img.license.try_get(img.license.len() -% 1).unwrap_or(1) == 0
+        && img.core_relos.is_empty()
+}
+
+fn test_unavailable_errno_classification() -> bool {
+    unavailable(EPERM) && unavailable(ENOSYS) && unavailable(EACCES) && !unavailable(22)
+}
+
+fn test_loaded_holds_owned_descriptors() -> bool {
+    let mut maps: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    maps.push(4);
+    maps.push(5);
+    let loaded = Loaded { prog_fd: 3, map_fds: maps };
+    loaded.prog_fd == 3 && loaded.map_fds.len() == 2
 }

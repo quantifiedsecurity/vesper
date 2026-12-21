@@ -235,7 +235,7 @@ const CONST_TIME_EFFECT: Str = "ConstTime";
 const REALTIME_EFFECT: Str = "Realtime";
 const ALLOC_EFFECT: Str = "Alloc";
 const REALTIME_ALLOCATION: Str = "E0401 unhandled effect 'Alloc'; move heap growth outside the realtime callback";
-const TEST_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test";
+const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test or an explicitly empty effect row";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
 pub const ISA_EFFECT: Str = "Isa";
@@ -426,6 +426,16 @@ pub fn stream_query(start: u64, end: u64) -> bool {
 const SEQ_FINISH: Str = "ChunkSeq::finish";
 // The fip prelude's box constructors (`fip::BOX_NEW`, `BOX_NEW_IN_CALLER`).
 const BOX_NEW: Str = "Box::new";
+const ATOMIC_NEW: Str = "Atomic::new";
+const STRING_CAPACITY: Str = "String::with_capacity";
+const STRING_UTF8: Str = "String::from_utf8";
+const STRING_CONCAT: Str = "String::concat";
+const STR_CONCAT: Str = "Str::concat";
+// Flat 4-word record layout in `Ck.alloc_edges`: (caller, callee, start, end).
+const ALLOC_EDGE_CALLEE: u64 = 1;
+const ALLOC_EDGE_START: u64 = 2;
+const ALLOC_EDGE_END: u64 = 3;
+const ALLOC_EDGE_WORDS: u64 = 4;
 const BOX_NEW_IN_CALLER: Str = "Box::new_in_caller";
 // The prefix of a `dyn` parameter's hidden type parameter
 // (`dyn_trait::DYN_GENERIC`).
@@ -813,7 +823,12 @@ pub struct Ck {
     inst_args: ChunkSeq[u32],
     // The function being checked (its `fns` index).
     current: u32,
-    zero_alloc_test: bool,
+    zero_alloc: bool,
+    // Indexed by signature. Direct allocations are marked during checking and
+    // transitive zero-effect call edges are propagated once after convergence.
+    allocating: ChunkSeq[bool],
+    zero_alloc_fns: ChunkSeq[bool],
+    alloc_edges: ChunkSeq[u64],
     checked_functions: ChunkSeq[CheckedFunction],
     // `checked_functions` as (start, end, signature) words, which `checked_mode_at`
     // scans without a record copy per entry (a package checks thousands).
@@ -1154,7 +1169,10 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         insts: inst_rows_clone(in ck.insts.as_slice()),
         inst_args: copy_seq[u32](in ck.inst_args),
         current: ck.current,
-        zero_alloc_test: ck.zero_alloc_test,
+        zero_alloc: ck.zero_alloc,
+        allocating: copy_seq[bool](in ck.allocating),
+        zero_alloc_fns: copy_seq[bool](in ck.zero_alloc_fns),
+        alloc_edges: copy_seq[u64](in ck.alloc_edges),
         checked_functions: checked_function_rows_clone(in ck.checked_functions.as_slice()),
         checked_spans: copy_seq[u64](in ck.checked_spans),
         checked_index: span_index_clone(in ck.checked_index),
@@ -1620,7 +1638,10 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         insts: ChunkSeq::new[Inst](),
         inst_args: ChunkSeq::new[u32](),
         current: NONE32,
-        zero_alloc_test: false,
+        zero_alloc: false,
+        allocating: ChunkSeq::new[bool](),
+        zero_alloc_fns: ChunkSeq::new[bool](),
+        alloc_edges: ChunkSeq::new[u64](),
         checked_functions: ChunkSeq::new[CheckedFunction](),
         checked_spans: ChunkSeq::new[u64](),
         checked_index: empty_span_index(),
@@ -6389,31 +6410,94 @@ fn failure_requests(inout ck: Ck, ex: Ex) {
 // An explicit Alloc entry on such a callback is already rejected
 // by the capability checker (E0720). Check only resolved heap primitives,
 // never a user method with the same name or a bounded region operation.
-pub fn check_realtime_allocation(inout ck: Ck, ex: Ex) {
-    if ck.zero_alloc_test {
-        error(inout ck, TEST_ALLOCATION, ex.start, ex.end);
-        return;
-    }
-    let sig = ck.fsig(ck.current);
+fn fn_forbids_realtime_alloc(in ck: Ck, fn_idx: u32) -> bool {
+    let sig = ck.fsig(fn_idx);
     if sig.inst_count == 0 {
-        return;
+        return false;
     }
     let realtime = ck.ctx.names.lookup(in REALTIME_EFFECT.as_bytes());
     if realtime == NONE32 {
-        return;
+        return false;
     }
+    let alloc = ck.ctx.names.lookup(in ALLOC_EFFECT.as_bytes());
     let mut forbidden = false;
     for i in 0..w(sig.inst_count) {
         let name = ck.inst(add(w(sig.inst_start), i)).name;
         if name == realtime {
             forbidden = true;
-        } else if name == ck.ctx.names.lookup(in ALLOC_EFFECT.as_bytes()) {
-            return;
+        } else if name == alloc {
+            return false;
         }
     }
-    if forbidden {
+    forbidden
+}
+
+pub fn check_realtime_allocation(inout ck: Ck, ex: Ex) {
+    if ck.allocating.try_get(w(ck.current)) == Option::Some(false) {
+        let _ = ck.allocating.try_set(w(ck.current), true);
+    }
+    if ck.zero_alloc {
+        error(inout ck, FORBIDDEN_ALLOCATION, ex.start, ex.end);
+        return;
+    }
+    if fn_forbids_realtime_alloc(in ck, ck.current) {
         error(inout ck, REALTIME_ALLOCATION, ex.start, ex.end);
     }
+}
+
+fn propagate_realtime_allocations(inout ck: Ck) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut k: u64 = 0;
+        while k < ck.alloc_edges.len() {
+            let caller = u64_at(in ck.alloc_edges, k);
+            let callee = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_CALLEE);
+            if ck.allocating.try_get(callee) == Option::Some(true)
+                && ck.allocating.try_get(caller) == Option::Some(false)
+            {
+                let _ = ck.allocating.try_set(caller, true);
+                changed = true;
+            }
+            k = k +% ALLOC_EDGE_WORDS;
+        }
+    }
+    let mut k: u64 = 0;
+    while k < ck.alloc_edges.len() {
+        let caller = u64_at(in ck.alloc_edges, k);
+        let callee = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_CALLEE);
+        if ck.allocating.try_get(callee) == Option::Some(true) {
+            let is_zero = ck.zero_alloc_fns.try_get(caller) == Option::Some(true);
+            let is_rt = !is_zero && fn_forbids_realtime_alloc(in ck, n32(caller));
+            if is_zero || is_rt {
+                let start = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_START);
+                let end = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_END);
+                let code = if is_zero {
+                    FORBIDDEN_ALLOCATION
+                } else {
+                    REALTIME_ALLOCATION
+                };
+                error(inout ck, code, start, end);
+            }
+        }
+        k = k +% ALLOC_EDGE_WORDS;
+    }
+}
+
+fn has_realtime_function(in ck: Ck) -> bool {
+    let realtime = ck.ctx.names.lookup(in REALTIME_EFFECT.as_bytes());
+    if realtime == NONE32 {
+        return false;
+    }
+    for i in 0..ck.fns.len() {
+        let sig = ck.fsig(n32(i));
+        for j in 0..w(sig.inst_count) {
+            if ck.inst(add(w(sig.inst_start), j)).name == realtime {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // `require_effect` of the unlabeled `name[args]`.
@@ -9520,6 +9604,13 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         return checked_result;
     }
     let callee_index = fn_index(in ck, callee.x);
+    if callee_index != NONE32
+        && ex.n == 1
+        && ex.m <= 1
+        && is_qualified(in ck, callee.x, ATOMIC_NEW)
+    {
+        check_realtime_allocation(inout ck, ex);
+    }
     if callee_index == NONE32 && is_qualified(in ck, callee.x, "ChunkSeq::new") {
         let set = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
         return seq_new(inout ck, ex, false, expected);
@@ -10473,6 +10564,27 @@ fn apply_specialized(
         return hole;
     }
     set_request(inout ck, ex);
+    // Prelude constructors and concatenation grow a String in their
+    // bodies, which are outside the module's inference rounds. Record other
+    // zero-effect call edges so allocation propagation runs once after
+    // inference converges instead of re-checking every function per hop.
+    if !ck.allocating.is_empty() && sig.inst_count == 0 {
+        if is_qualified(in ck, sig.name, STRING_CAPACITY)
+            || is_qualified(in ck, sig.name, STRING_UTF8)
+            || is_qualified(in ck, sig.name, STRING_CONCAT)
+            || is_qualified(in ck, sig.name, STR_CONCAT)
+        {
+            check_realtime_allocation(inout ck, ex);
+        } else {
+            let callee = fn_index(in ck, sig.name);
+            if callee != NONE32 && ck.current != NONE32 {
+                ck.alloc_edges.push(w(ck.current));
+                ck.alloc_edges.push(w(callee));
+                ck.alloc_edges.push(ex.start);
+                ck.alloc_edges.push(ex.end);
+            }
+        }
+    }
     enter_regions(inout ck, sig, ex, false);
     if !ck.frames.is_empty() || handler_observing(in ck) {
         ck.effect_start = ex.start;
@@ -11797,6 +11909,10 @@ pub fn check_exprs_with_budgets(
     // checked function's result changes. Over an input that already holds
     // the checked world's results, one round suffices.
     let out_mark = ck.r#out.len();
+    if !zero_alloc.is_empty() || has_realtime_function(in ck) {
+        ck.allocating.resize(ck.fns.len(), false);
+        ck.zero_alloc_fns.resize(ck.fns.len(), false);
+    }
     let mut round: u64 = 0;
     let mut compacted_at = stage2_heap_mark();
     loop {
@@ -11819,20 +11935,27 @@ pub fn check_exprs_with_budgets(
         ck.call_vars.truncate(0);
         moves_clear(inout ck.moves);
         ck.lent_bodies.truncate(0);
+        ck.alloc_edges.truncate(0);
         let mut updates: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for i in 0..fn_count {
             let name = u32_at(in names, i);
             let start = u64_at(in spans, i *% 2);
             let end = u64_at(in spans, inc(i *% 2));
-            ck.zero_alloc_test = false;
+            ck.zero_alloc = false;
             for offset in zero_alloc {
                 if offset == start {
-                    ck.zero_alloc_test = true;
+                    ck.zero_alloc = true;
                     break;
                 }
             }
+            if ck.zero_alloc {
+                let zsig = fn_index(in ck, name);
+                if zsig != NONE32 {
+                    let _ = ck.zero_alloc_fns.try_set(w(zsig), true);
+                }
+            }
             check_function(inout ck, name, start, end, u32_at(in bodies, i), u32_at(in firsts, i));
-            ck.zero_alloc_test = false;
+            ck.zero_alloc = false;
             let sig_index = fn_index(in ck, name);
             if !ck.skip
                 && sig_index != NONE32
@@ -11888,6 +12011,9 @@ pub fn check_exprs_with_budgets(
             ck.row_spans.push(u64_at(in ck.next_spans, inc(i *% 2)));
             ck.row_types.push(u32_at(in ck.next_types, i));
         }
+    }
+    if !ck.allocating.is_empty() && !ck.alloc_edges.is_empty() {
+        propagate_realtime_allocations(inout ck);
     }
     ck.checked_index = index_spans(in ck.checked_spans, CHECKED_SPAN_WIDTH);
     index_uses(inout ck);

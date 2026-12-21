@@ -16,25 +16,22 @@ assert_eq!(result.matches, 2);
 # }
 ```
 
-The default Cargo and Bazel builds (the `vesper-port` feature) use the
-Vesper package in `vesper/` for the scanner, profile decisions and scalar
-vector operations. Host detection, code loading and the SVE and RVV
-backends are Rust. Run `aspect ci flip-gate -- vesper-simd` for the
-differential and ABBA checks. Use
-`cargo test -p vesper-simd --no-default-features` to test the Rust
-reference implementation on its own.
+The Vesper package in `vesper/` is always built and implements the scanner,
+profile decisions and scalar vector operations. Host detection, code loading
+and the SVE and RVV backends are Rust. The `vesper-port` Cargo feature is kept
+as an empty compatibility feature. Run `aspect ci flip-gate -- vesper-simd` for
+the differential and ABBA checks.
 
 The scanner is the Vesper native backend's encoding of one block program
-(`vesper/src/scanner.ves`, `@vesper/simd`). The crate embeds the resulting
-machine code and objects (`src/code/bytes.rs`) and loads the host's
-code with `vesper-native-link`; there is no JIT compiler. The `vesper-port`
-tests check that the embedded bytes equal what the Vesper program encodes:
-`VESPER_SIMD_BLESS=1 cargo test -p vesper-simd` rewrites them after a change to
-the program. The same feature runs the scalar arm of every `vvec` operation
-(`vesper/src/vvec.ves`) in Vesper, on lane and mask buffers lent in place; the
-SVE and RVV arms stay Rust `asm!`. The code is x86-64 System V, Windows x64
-and AArch64 (Linux, macOS). The tests run the Windows code on any x86-64 Unix
-host through `extern "win64"` and check that it keeps xmm6 through xmm15.
+(`vesper/src/scanner.ves`, `@vesper/simd`). At runtime `JitScanner` and
+`ObjectArtifact` call the Vesper port directly and load the host's code with
+`vesper-native-link`; there is no JIT compiler. The scalar arm of every `vvec`
+operation (`vesper/src/vvec.ves`) runs in Vesper, on lane and mask buffers lent
+in place; the Rust reference lives under `#[cfg(test)]` for differential and
+ABBA checks, and the SVE and RVV arms stay Rust `asm!`. The code is x86-64
+System V, Windows x64 and AArch64 (Linux, macOS). The tests run the Windows
+code on any x86-64 Unix host through `extern "win64"` and check that it keeps
+xmm6 through xmm15.
 
 `Baseline128Capability` has a private constructor and can be obtained only after
 runtime feature detection. On x86_64 detection checks SSE3, SSSE3, SSE4.1, and
@@ -77,7 +74,7 @@ cargo run --manifest-path crates/vesper-simd/Cargo.toml --example emit_objects -
 
 The tests cover seeded differential results, all byte values and delimiters,
 every scalar tail, unaligned subslices, empty/large inputs, retained code
-lifetime after cloning, embedded code equal to the Vesper backend's, rejected profiles, simulated feature checks that cannot
+lifetime after cloning, rejected profiles, simulated feature checks that cannot
 mint capabilities, actual ELF architecture/symbols, and inaccessible guard pages
 on Unix. Native tests explicitly report unavailable Baseline128 hosts rather
 than executing unsupported instructions. AArch64 object generation is tested

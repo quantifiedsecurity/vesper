@@ -1,0 +1,276 @@
+// Inspect compiler outputs whose contents depend on paths or code generation.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, create_dir_all, read, write, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-test/blackbox::{CommandSpec, Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{ARRAY, failed, field, items, kind, parse, root};
+
+const COMPILER: Str = "VESPER";
+const WINDOWS_TEMP: Str = "TEMP";
+const UNIX_TEMP: Str = "TMPDIR";
+const SCRATCH_PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 1048576;
+const FAILED: u64 = 1;
+const SOURCE: Str = "source.ves";
+const MANIFEST: Str = "Loom.toml";
+const CHECK: Str = "check";
+const JSON: Str = "--json";
+const DIAGNOSTICS: Str = "diagnostics";
+const FMT: Str = "fmt";
+const CHECK_FORMAT: Str = "--check";
+const RUN: Str = "run";
+const EMIT: Str = "emit";
+const EMIT_FLAG: Str = "--emit";
+const CLIF: Str = "clif";
+const RESOLVE: Str = "resolve";
+const CATALOG_FLAG: Str = "--catalog";
+const CATALOG: Str = "catalog.json";
+const OUTPUT: Str = "-o";
+const INTERFACE: Str = "interface";
+const PACKAGE: Str = "--package";
+const PACKAGE_NAME: Str = "@test/app";
+const TEMP_MARKER: Str = "vesper-tmp";
+const NAME_MAX: u64 = 255;
+const LOCK_EXTENSION: Str = ".lock";
+const INTERFACE_EXTENSION: Str = ".vhir";
+const PREVIOUS: Str = "previous output";
+const BOUNDS_TRAP: Str = "trap user2";
+const BOUNDS_COMPARE: Str = "icmp_imm ult";
+const SUM: Str = "42\n";
+const VARIABLE_COUNT: Str = "fn f() -> u64 { let a = [0; n]; 0 }";
+const OVERSIZED_TYPE: Str = "fn f(in a: [u64; 99999999]) -> u64 { 0 }";
+const NESTED_TYPE: Str = "fn f(a: [[u64; 65536]; 65536]) {}";
+const NESTED_LITERAL: Str = "fn f() -> u64 { let a = [[0; 65536]; 65536]; 0 }";
+const SIZE_PACKAGE: Str = "[package]\nname = \"@test/array-bounds\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = []\n";
+const APP: Str = "[package]\nname = \"@test/app\"\nversion = \"1.0.0\"\nedition = \"2026\"\n";
+
+copy enum Action {
+    Reject,
+    Format,
+    Execute,
+    Masked,
+    Wide,
+    Lockfile,
+    Interface,
+}
+
+fn location(in dir: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in dir);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn arg(inout spec.{process}: CommandSpec, in text: Str) -> bool {
+    add_arg(inout spec, in text) == Result::Ok(())
+}
+
+fn arguments(inout spec.{process}: CommandSpec, action: Action, in file: Str) -> bool {
+    match action {
+        Action::Reject =>
+            arg(inout spec, in CHECK) && arg(inout spec, in file) && arg(inout spec, in JSON),
+        Action::Format =>
+            arg(inout spec, in FMT) && arg(inout spec, in CHECK_FORMAT) && arg(inout spec, in file),
+        Action::Execute => arg(inout spec, in RUN) && arg(inout spec, in file),
+        Action::Lockfile =>
+            arg(inout spec, in RESOLVE)
+                && arg(inout spec, in CATALOG_FLAG)
+                && arg(inout spec, in CATALOG)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in file),
+        Action::Interface =>
+            arg(inout spec, in EMIT)
+                && arg(inout spec, in SOURCE)
+                && arg(inout spec, in EMIT_FLAG)
+                && arg(inout spec, in INTERFACE)
+                && arg(inout spec, in PACKAGE)
+                && arg(inout spec, in PACKAGE_NAME)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in file),
+        _ =>
+            arg(inout spec, in EMIT)
+                && arg(inout spec, in file)
+                && arg(inout spec, in EMIT_FLAG)
+                && arg(inout spec, in CLIF),
+    }
+}
+
+fn answered(action: Action, code: i64, in output: Slice[u8]) -> bool {
+    if let Action::Reject = action {
+        let report = parse(in output);
+        if code == 0 || failed(in report) {
+            return false;
+        }
+        let top = root(in report);
+        let rows = if kind(in report, top) == ARRAY {
+            top
+        } else {
+            field(in report, top, in DIAGNOSTICS)
+        };
+        return items(in report, rows) > 0;
+    }
+    if code != 0 {
+        return false;
+    }
+    match action {
+        Action::Execute => output.eq(in SUM.as_bytes()),
+        Action::Masked =>
+            !output.is_empty() && find(in output, in BOUNDS_TRAP.as_bytes()).is_none(),
+        Action::Wide => find(in output, in BOUNDS_COMPARE.as_bytes()).is_some(),
+        _ => true,
+    }
+}
+
+fn invoke(in compiler: Str, in dir: Str, action: Action, in file: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if !arguments(inout spec, action, in file) {
+        discard(sink spec);
+        return false;
+    }
+    let result = match run(sink spec) {
+        Result::Ok(result) => result,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = result.completion {
+        if status.exited
+            && !result.truncated
+            && answered(action, status.code, in result.stdout_bytes.as_slice())
+        {
+            return true;
+        }
+    }
+    write_stderr(in file.as_bytes());
+    write_stderr(in "\n".as_bytes());
+    write_stderr(in result.stderr_bytes.as_slice());
+    false
+}
+
+fn source_case(in compiler: Str, in dir: Str, action: Action, in text: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = location(in dir, in SOURCE);
+    write(in source.as_str(), in text.as_bytes());
+    if !invoke(in compiler, in dir, action, in source.as_str()) {
+        write_stderr(in text.as_bytes());
+        return false;
+    }
+    true
+}
+
+fn arrays(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !source_case(in compiler, in dir, Action::Reject, in VARIABLE_COUNT)
+        || !source_case(in compiler, in dir, Action::Reject, in OVERSIZED_TYPE)
+        || !source_case(in compiler, in dir, Action::Reject, in NESTED_TYPE)
+        || !source_case(in compiler, in dir, Action::Reject, in NESTED_LITERAL)
+        || !source_case(in compiler, in dir, Action::Format, in include_str("data/format.golden"))
+        || !source_case(in compiler, in dir, Action::Masked, in include_str("data/masked.golden"))
+        || !source_case(in compiler, in dir, Action::Wide, in include_str("data/wide.golden"))
+    {
+        return false;
+    }
+    let package = location(in dir, in "array-bounds");
+    create_dir_all(in location(in package.as_str(), in "src").as_str());
+    write(in location(in package.as_str(), in MANIFEST).as_str(), in SIZE_PACKAGE.as_bytes());
+    write(
+        in location(in package.as_str(), in "src/main.ves").as_str(),
+        in include_str("data/main.golden").as_bytes(),
+    );
+    invoke(in compiler, in dir, Action::Execute, in package.as_str())
+}
+
+fn replacement(
+    in compiler: Str,
+    in dir: Str,
+    action: Action,
+    in letter: Str,
+    in extension: Str,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut name = String::new();
+    for i in 0..(NAME_MAX -% extension.as_bytes().len()) {
+        name.push_str(in letter);
+    }
+    name.push_str(in extension);
+    let file = location(in dir, in name.as_str());
+    write(in file.as_str(), in PREVIOUS.as_bytes());
+    if name.as_bytes().len() != NAME_MAX || !invoke(in compiler, in dir, action, in name.as_str()) {
+        return false;
+    }
+    let contents = read(in file.as_str());
+    !failed(in parse(in contents.as_slice()))
+}
+
+fn atomic_output(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in location(in dir, in MANIFEST).as_str(), in APP.as_bytes());
+    write(
+        in location(in dir, in CATALOG).as_str(),
+        in "{\"schema_version\":1,\"packages\":[]}".as_bytes(),
+    );
+    write(in location(in dir, in SOURCE).as_str(), in "fn answer() -> i64 { 42 }".as_bytes());
+    if !replacement(in compiler, in dir, Action::Lockfile, in "l", in LOCK_EXTENSION)
+        || !replacement(in compiler, in dir, Action::Interface, in "i", in INTERFACE_EXTENSION)
+    {
+        return false;
+    }
+    let files = list_dir(in dir);
+    for i in 0..entry_count(in files) {
+        let name = match entry_path(in files, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        if find(in name.as_bytes(), in TEMP_MARKER.as_bytes()).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(compiler) => compiler,
+        Option::None => return FAILED,
+    };
+    let windows = os() == os_windows();
+    let variable = if windows { WINDOWS_TEMP } else { UNIX_TEMP };
+    let parent = match var(in variable) {
+        Option::Some(path) => path,
+        Option::None => {
+            let mut path = String::new();
+            path.push_str(in SCRATCH_PARENT);
+            path
+        },
+    };
+    for atomic in [false, true] {
+        // The 255-byte filename limit is the POSIX case.
+        if atomic && windows {
+            continue;
+        }
+        let scratch = match open(in parent.as_str()) {
+            Result::Ok(scratch) => scratch,
+            Result::Err(_) => return FAILED,
+        };
+        let dir = path(in scratch);
+        let passed = handle Fail[IoError] in {
+            if atomic {
+                atomic_output(in compiler.as_str(), in dir.as_str())
+            } else {
+                arrays(in compiler.as_str(), in dir.as_str())
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        };
+        if close(sink scratch) != Result::Ok(()) || !passed {
+            return FAILED;
+        }
+    }
+    0
+}

@@ -62,6 +62,10 @@ pub struct RunOptions {
     pub memory_reservation: Option<u64>,
     /// The wasm stack of each thread, in bytes, when set.
     pub max_wasm_stack: Option<usize>,
+    /// Reuse compiled code across engine lifetimes. Guest state stays fresh.
+    pub cache: Option<wasmtime::Cache>,
+    /// Ask Linux to use transparent huge pages for a large shared heap.
+    pub huge_pages: bool,
     /// Whether a module that spawns threads is compiled with epoch checks,
     /// which is how a trap stops the threads still running. The checks cost
     /// about a fifth of a compiler's speed (ebpf's port build: 31.4 s with
@@ -81,6 +85,8 @@ impl Default for RunOptions {
             max_threads: DEFAULT_MAX_THREADS,
             memory_reservation: None,
             max_wasm_stack: None,
+            cache: None,
+            huge_pages: false,
             epoch_interrupts: true,
         }
     }
@@ -95,6 +101,13 @@ pub struct RunReport {
     pub threads_started: i32,
     /// The process's peak resident set so far, in KiB (0 where unknown).
     pub peak_rss_kib: u64,
+    /// Engine setup and module compilation, included in elapsed.
+    pub compile_elapsed: Duration,
+    /// Process CPU spent setting up the engine and compiling the module.
+    pub compile_cpu: Duration,
+    /// Process user and system CPU after compilation, summed over all
+    /// threads. Zero on platforms without getrusage.
+    pub execution_cpu: Duration,
     pub elapsed: Duration,
 }
 
@@ -112,6 +125,7 @@ pub fn build_engine(opts: &RunOptions, threaded: bool) -> wasmtime::Result<Engin
     // every loop and call.
     cfg.epoch_interruption(threaded);
     cfg.parallel_compilation(true);
+    cfg.cache(opts.cache.clone());
     if let Some(bytes) = opts.memory_reservation {
         cfg.memory_reservation(bytes);
     }
@@ -123,16 +137,125 @@ pub fn build_engine(opts: &RunOptions, threaded: bool) -> wasmtime::Result<Engin
 
 /// Runs `module_bytes` (a core module, or text) to completion.
 pub fn run(module_bytes: &[u8], opts: &RunOptions) -> Result<RunReport, String> {
+    PreparedRun::new(module_bytes, opts.clone())?.run_sampled(Duration::MAX, |_, _, _| {})
+}
+
+/// A compiled module with fixed engine settings. Each invocation constructs
+/// its own WASI host, linker, stores, shared memories and worker pool.
+pub struct PreparedRun {
+    module: Module,
+    threaded: bool,
+    options: RunOptions,
+    compile_elapsed: Duration,
+    compile_cpu: Duration,
+}
+
+impl PreparedRun {
+    pub fn new(bytes: &[u8], options: RunOptions) -> Result<Self, String> {
+        let started = Instant::now();
+        let cpu_start = process_cpu();
+        let threaded = spawns_threads(bytes) && options.epoch_interrupts;
+        let engine = build_engine(&options, threaded).map_err(|e| format!("engine: {e:?}"))?;
+        let module = Module::new(&engine, bytes).map_err(|e| format!("module: {e:?}"))?;
+        Ok(Self {
+            module,
+            threaded,
+            options,
+            compile_elapsed: started.elapsed(),
+            compile_cpu: process_cpu().saturating_sub(cpu_start),
+        })
+    }
+
+    pub fn set_args(&mut self, args: Vec<String>) {
+        self.options.args = args;
+    }
+
+    /// Sample wall time, process CPU and resident KiB after compilation.
+    /// The callback runs on the watchdog thread and must return promptly.
+    /// Only the first report includes the time spent compiling the module.
+    pub fn run_sampled(
+        &mut self,
+        interval: Duration,
+        observe: impl FnMut(Duration, Duration, u64),
+    ) -> Result<RunReport, String> {
+        let compile_elapsed = std::mem::take(&mut self.compile_elapsed);
+        let compile_cpu = std::mem::take(&mut self.compile_cpu);
+        execute(self, compile_elapsed, compile_cpu, interval, observe)
+    }
+}
+
+#[cfg(target_os = "linux")]
+const HUGE_PAGE_BATCH: usize = 32 * 1024 * 1024;
+
+// Batch growth so that small increments do not incur a system call each.
+// This is advice only. Never pre-fault the reservation or change protections.
+#[cfg(target_os = "linux")]
+fn advise_growth(memory: &wasmtime::SharedMemory, advised: &mut usize) {
+    let bytes = memory.data();
+    if bytes.len().saturating_sub(*advised) < HUGE_PAGE_BATCH {
+        return;
+    }
+    let growth = &bytes[*advised..];
+    // SAFETY: A SharedMemory grows in place. The slice covers only accessible
+    // pages of the live mapping. MADV_HUGEPAGE neither reads nor overwrites
+    // guest bytes. Older kernels and unsuitable mappings may ignore the hint.
+    unsafe {
+        libc::madvise(
+            growth.as_ptr().cast_mut().cast(),
+            growth.len(),
+            libc::MADV_HUGEPAGE,
+        );
+    }
+    *advised = bytes.len();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn huge_page_advice_follows_memory_growth_without_changing_guest_bytes() {
+    const BATCH_PAGES: u32 = (HUGE_PAGE_BATCH / WASM_PAGE_BYTES) as u32;
+    const MARK: u8 = 42;
+    let engine = build_engine(&RunOptions::default(), true).unwrap();
+    let ty = wasmtime::MemoryType::shared(1, BATCH_PAGES * 2).unwrap();
+    let memory = wasmtime::SharedMemory::new(&engine, ty).unwrap();
+    let mut advised = 0;
+    advise_growth(&memory, &mut advised);
+    assert_eq!(advised, 0);
+
+    // SAFETY: This test alone accesses the bytes of this in-place memory.
+    let marker = unsafe { std::sync::atomic::AtomicU8::from_ptr(memory.data()[0].get()) };
+    marker.store(MARK, Ordering::Relaxed);
+    memory.grow(u64::from(BATCH_PAGES - 1)).unwrap();
+    advise_growth(&memory, &mut advised);
+    assert_eq!(advised, HUGE_PAGE_BATCH);
+    memory.grow(1).unwrap();
+    advise_growth(&memory, &mut advised);
+    assert_eq!(advised, HUGE_PAGE_BATCH);
+    memory.grow(u64::from(BATCH_PAGES - 1)).unwrap();
+    advise_growth(&memory, &mut advised);
+    assert_eq!(advised, 2 * HUGE_PAGE_BATCH);
+    assert_eq!(marker.load(Ordering::Relaxed), MARK);
+}
+
+fn execute(
+    prepared: &PreparedRun,
+    compile_elapsed: Duration,
+    compile_cpu: Duration,
+    interval: Duration,
+    mut observe: impl FnMut(Duration, Duration, u64),
+) -> Result<RunReport, String> {
     let started = Instant::now();
-    let threaded = spawns_threads(module_bytes) && opts.epoch_interrupts;
-    let engine = build_engine(opts, threaded).map_err(|e| format!("engine: {e:?}"))?;
-    let module = Module::new(&engine, module_bytes).map_err(|e| format!("module: {e:?}"))?;
-    let mem_world = match shared_memory_for(&engine, &module, MEM_WORLD) {
-        Ok(None) => shared_memory_for(&engine, &module, MEM_SINGLE),
+    let module = &prepared.module;
+    let engine = module.engine();
+    let opts = &prepared.options;
+    let threaded = prepared.threaded;
+    let cpu_start = process_cpu();
+    let mut next_sample = interval;
+    let mem_world = match shared_memory_for(engine, module, MEM_WORLD) {
+        Ok(None) => shared_memory_for(engine, module, MEM_SINGLE),
         other => other,
     }
     .map_err(|e| format!("{e:?}"))?;
-    let mem_slabs = shared_memory_for(&engine, &module, MEM_SLABS).map_err(|e| format!("{e:?}"))?;
+    let mem_slabs = shared_memory_for(engine, module, MEM_SLABS).map_err(|e| format!("{e:?}"))?;
     let shared = Arc::new(SharedEnv {
         engine: engine.clone(),
         module: module.clone(),
@@ -152,7 +275,7 @@ pub fn run(module_bytes: &[u8], opts: &RunOptions) -> Result<RunReport, String> 
         opts.cwd.clone(),
         opts.dirs.clone(),
     ));
-    let linker = build_linker(&engine, &shared, &wasi).map_err(|e| format!("linker: {e:?}"))?;
+    let linker = build_linker(engine, &shared, &wasi).map_err(|e| format!("linker: {e:?}"))?;
     let rt = Arc::new(Runtime {
         shared: shared.clone(),
         linker,
@@ -168,10 +291,29 @@ pub fn run(module_bytes: &[u8], opts: &RunOptions) -> Result<RunReport, String> 
         // Once a thread has trapped, thread 0 may be about to park: a notify
         // or an epoch bump that landed just before it parked is lost, so
         // repeat both until it returns.
+        #[cfg(target_os = "linux")]
+        let mut advised = 0;
         while !handle.is_finished() {
+            #[cfg(target_os = "linux")]
+            if opts.huge_pages
+                && let Some(memory) = &shared.mem_world
+            {
+                advise_growth(memory, &mut advised);
+            }
             if shared.aborted.load(Ordering::SeqCst) {
                 shared.wake_all();
                 shared.engine.increment_epoch();
+            }
+            if interval != Duration::MAX {
+                let wall = started.elapsed();
+                if wall >= next_sample {
+                    next_sample = wall.saturating_add(interval);
+                    observe(
+                        wall,
+                        process_cpu().saturating_sub(cpu_start),
+                        current_rss_kib(),
+                    );
+                }
             }
             std::thread::sleep(Duration::from_millis(ABORT_NUDGE_MS));
         }
@@ -185,7 +327,10 @@ pub fn run(module_bytes: &[u8], opts: &RunOptions) -> Result<RunReport, String> 
         exit: main?,
         threads_started: shared.next_tid.load(Ordering::SeqCst) - FIRST_WORKER_TID,
         peak_rss_kib: peak_rss_kib(),
-        elapsed: started.elapsed(),
+        compile_elapsed,
+        compile_cpu,
+        execution_cpu: process_cpu().saturating_sub(cpu_start),
+        elapsed: compile_elapsed + started.elapsed(),
     })
 }
 
@@ -365,6 +510,21 @@ fn shutdown_workers(shared: &Arc<SharedEnv>) {
     }
 }
 
+fn process_cpu() -> Duration {
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage fills the struct it is given.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+            let cpu = |t: libc::timeval| {
+                Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+            };
+            return cpu(usage.ru_utime) + cpu(usage.ru_stime);
+        }
+    }
+    Duration::ZERO
+}
+
 /// The peak resident set of this process in KiB.
 pub fn peak_rss_kib() -> u64 {
     #[cfg(unix)]
@@ -384,14 +544,13 @@ pub fn peak_rss_kib() -> u64 {
 
 /// The resident set right now in KiB (Linux only; 0 elsewhere).
 pub fn current_rss_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/statm")
+    // VmRSS is in KiB even on hosts with non-4-KiB pages.
+    std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
-            s.split_whitespace()
-                .nth(1)
-                .and_then(|p| p.parse::<u64>().ok())
+            let field = s.lines().find_map(|line| line.strip_prefix("VmRSS:"))?;
+            field.split_whitespace().next()?.parse().ok()
         })
-        .map(|pages| pages * 4)
         .unwrap_or(0)
 }
 

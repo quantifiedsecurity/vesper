@@ -32,6 +32,7 @@ use @vesper/ast::generators::{
 use @vesper/check-core-typing::fact_domain::{contains_name, note_written};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
+use @vesper/check-data::rebase::{merge_tables, prefix};
 use @vesper/check-data::types::{
     EffNode,
     FAIL_NAME,
@@ -54,6 +55,9 @@ use @vesper/check-data::util::{
     return_vector,
     stage2_heap_mark,
     stage2_heap_reset,
+    stage2_heap_room,
+    stage2_lanes,
+    stage2_map,
     take_vector,
     u32_at,
     u64_at,
@@ -5635,8 +5639,127 @@ fn include_linear_containers(in c: Ctx, inout handles: ChunkSeq[u32]) {
     }
 }
 
+const LINEAR_MIN_FUNCTIONS: u64 = 256;
+const LINEAR_LANE_BYTES: u64 = 192 * 1024 * 1024;
+const LINEAR_LARGE_BYTES: u64 = LINEAR_LANE_BYTES * 2;
+const LINEAR_LARGE_EXPRESSIONS: u64 = 2 * 1024 * 1024;
+const LINEAR_MIN_ROOM: u64 = 64 * 1024 * 1024;
+
+struct LinearInputs {
+    a: Ast,
+    c: Ctx,
+    handles: ChunkSeq[u32],
+    moves: StreamMoves,
+    handlers: bool,
+    region_active: bool,
+    propagation_exits: bool,
+    cuts: ChunkSeq[u64],
+}
+
+struct LinearAdditions {
+    names: Names,
+    types: Types,
+}
+
+fn linear_part(in job: LinearInputs, part: u64) -> Option[LinearAdditions] {
+    if stage2_heap_room() < LINEAR_LANE_BYTES -% LINEAR_MIN_ROOM {
+        return Option::None;
+    }
+    let mut c = Ctx {
+        names: job.c.names.deep_clone_in_heap(),
+        types: job.c.types.deep_clone_in_heap(),
+        world: job.c.world.worker_snapshot(),
+        tmap: copy_seq[u32](in job.c.tmap),
+        nmap: copy_seq[u32](in job.c.nmap),
+    };
+    let first = u64_at(in job.cuts, part);
+    let end = u64_at(in job.cuts, part +% 1);
+    if job.handlers {
+        // Handler diagnostics precede ordinary ownership diagnostics.
+        // If a check interns anything, replay both walks in that order.
+        let (fault, complete) = handler_range(in job.a, inout c, in job.moves, first, end, true);
+        if !complete
+            || fault.code != LinearCode::None
+            || c.names.len() != job.c.names.len()
+            || c.types.nodes.len() != job.c.types.nodes.len()
+            || c.types.rows.len() != job.c.types.rows.len()
+        {
+            return Option::None;
+        }
+    }
+    let (fault, complete) = linear_range(
+        in job.a,
+        inout c,
+        in job.handles,
+        job.region_active,
+        in job.moves,
+        job.propagation_exits,
+        first,
+        end,
+        true,
+    );
+    if !complete || fault.code != LinearCode::None {
+        return Option::None;
+    }
+    Option::Some(LinearAdditions { names: c.names, types: c.types })
+}
+
+fn join_linear(
+    inout c.{names, types}: Ctx,
+    in parts: Slice[Option[LinearAdditions]],
+    floor: u64,
+) -> bool {
+    let base = prefix(in c.names, in c.types);
+    let mut grew = false;
+    for i in 0..parts.len() {
+        if let Option::Some(slot) = parts.try_get(i) {
+            if let Option::Some(part) = slot {
+                grew = grew
+                    || part.names.len() != base.names
+                    || part.types.nodes.len() != base.types
+                    || part.types.rows.len() != base.rows;
+                continue;
+            }
+        }
+        return false;
+    }
+    // Most walks produce no persistent rows. Keep any type substitutions
+    // in their original order for the benefit of the lowering pass.
+    if !grew {
+        stage2_heap_reset(floor);
+        return true;
+    }
+    for i in 0..parts.len() {
+        if let Option::Some(slot) = parts.try_get(i) {
+            if let Option::Some(part) = slot {
+                let _ = merge_tables(
+                    base,
+                    in part.names,
+                    in part.types,
+                    inout c.names,
+                    inout c.types,
+                );
+            }
+        }
+    }
+    // The merged tables can point above the worker arenas. Move just
+    // these two tables past the rewind. The world still lives below it.
+    let high = stage2_heap_mark();
+    let names = c.names.deep_clone_in_heap();
+    let types = c.types.deep_clone_in_heap();
+    if stage2_heap_mark() -% high < high -% floor {
+        stage2_heap_reset(floor);
+        c.names = names.deep_clone_in_heap();
+        c.types = types.deep_clone_in_heap();
+    } else {
+        stage2_heap_reset(high);
+    }
+    true
+}
+
 // The first linear-ownership fault of the program's function bodies.
-pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
+pub fn check_linear(sink a: Ast, sink initial: Ctx) -> (Ast, Ctx, LinearFault) {
+    let mut c = initial;
     let mut handles = take_vector[u32](inout c.types.work.ids);
     // Source-declared linear types have the same exactly-once obligation
     // as imported handles, even in a function without an optional exit.
@@ -5649,9 +5772,71 @@ pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     }
     include_linear_containers(in c, inout handles);
     let region_active = builtin_region(in a, in c.names, c.world.k.region);
-    let resolved = check_functions(in a, inout c, in handles, region_active);
-    return_vector[u32](inout c.types.work.ids, sink handles);
-    resolved
+    let moves = collect_stream_moves(in a, inout c);
+    let (handlers, run, propagation_exits) = prepare_linear(
+        in a,
+        in c,
+        in handles.as_slice(),
+        region_active,
+        in moves,
+    );
+    if !run {
+        let early = if handlers {
+            let (fault, _) = handler_range(in a, inout c, in moves, 0, a.fns.len(), false);
+            fault
+        } else {
+            no_fault()
+        };
+        return_vector[u32](inout c.types.work.ids, sink handles);
+        return (a, c, early);
+    }
+    let parts = stage2_lanes();
+    let n = a.fns.len();
+    let cuts = a.body_cuts(parts);
+    let bytes = if a.exs.len() > LINEAR_LARGE_EXPRESSIONS {
+        LINEAR_LARGE_BYTES
+    } else {
+        LINEAR_LANE_BYTES
+    };
+    let mut job = LinearInputs {
+        a,
+        c,
+        handles,
+        moves,
+        handlers,
+        region_active,
+        propagation_exits,
+        cuts,
+    };
+    if parts > 1 && n >= LINEAR_MIN_FUNCTIONS && stage2_heap_room() / parts > bytes {
+        let floor = stage2_heap_mark();
+        let results = stage2_map[LinearInputs, LinearAdditions](in job, parts, bytes, linear_part);
+        if join_linear(inout job.c, in results.as_slice(), floor) {
+            return_vector[u32](inout job.c.types.work.ids, sink job.handles);
+            return (job.a, job.c, no_fault());
+        }
+        stage2_heap_reset(floor);
+    }
+    if handlers {
+        let (fault, _) = handler_range(in job.a, inout job.c, in job.moves, 0, n, false);
+        if fault.code != LinearCode::None {
+            return_vector[u32](inout job.c.types.work.ids, sink job.handles);
+            return (job.a, job.c, fault);
+        }
+    }
+    let (fault, _) = linear_range(
+        in job.a,
+        inout job.c,
+        in job.handles,
+        region_active,
+        in job.moves,
+        propagation_exits,
+        0,
+        n,
+        false,
+    );
+    return_vector[u32](inout job.c.types.work.ids, sink job.handles);
+    (job.a, job.c, fault)
 }
 
 // The probe types deferred generators before their dispatch loops replace
@@ -5846,23 +6031,72 @@ fn check_functions(
     region_active: bool,
 ) -> LinearFault {
     let moves = collect_stream_moves(in a, inout c);
+    let (handlers, run, propagation_exits) = prepare_linear(
+        in a,
+        in c,
+        in handles.as_slice(),
+        region_active,
+        in moves,
+    );
+    if handlers {
+        let (fault, _) = handler_range(in a, inout c, in moves, 0, a.fns.len(), false);
+        if fault.code != LinearCode::None {
+            return fault;
+        }
+    }
+    if !run {
+        return no_fault();
+    }
+    let (fault, _) = linear_range(
+        in a,
+        inout c,
+        in handles,
+        region_active,
+        in moves,
+        propagation_exits,
+        0,
+        a.fns.len(),
+        false,
+    );
+    fault
+}
+
+fn handler_range(
+    in a: Ast,
+    inout c: Ctx,
+    in moves: StreamMoves,
+    first: u64,
+    end: u64,
+    bounded: bool,
+) -> (LinearFault, bool) {
+    for fi in first..end {
+        if bounded && stage2_heap_room() < LINEAR_MIN_ROOM {
+            return (no_fault(), false);
+        }
+        let func = a.function(fi);
+        if func.body != NONE64 {
+            let fault = check_linear_handlers(in a, inout c, func, in moves, func.body);
+            if fault.code != LinearCode::None {
+                return (fault, true);
+            }
+        }
+    }
+    (no_fault(), true)
+}
+
+fn prepare_linear(
+    in a: Ast,
+    in c: Ctx,
+    in handles: Slice[u32],
+    region_active: bool,
+    in moves: StreamMoves,
+) -> (bool, bool, bool) {
     let mut has_linear_handler = false;
     for i in 0..a.hds.len() {
         let handler = a.handler(i);
         if a.effect_decl(a.effect_index(handler.eff_name)).linear {
             has_linear_handler = true;
             break;
-        }
-    }
-    if has_linear_handler {
-        for fi in 0..a.fns.len() {
-            let func = a.function(fi);
-            if func.body != NONE64 {
-                let fault = check_linear_handlers(in a, inout c, func, in moves, func.body);
-                if fault.code != LinearCode::None {
-                    return fault;
-                }
-            }
         }
     }
     let mut propagation_exits = false;
@@ -5896,10 +6130,27 @@ fn check_functions(
             }
         }
         if !guarded && !propagation_exits && !argument_loans {
-            return no_fault();
+            return (has_linear_handler, false, false);
         }
     }
-    for fi in 0..a.fns.len() {
+    (has_linear_handler, true, propagation_exits)
+}
+
+fn linear_range(
+    in a: Ast,
+    inout c: Ctx,
+    in handles: ChunkSeq[u32],
+    region_active: bool,
+    in moves: StreamMoves,
+    propagation_exits: bool,
+    first: u64,
+    end: u64,
+    bounded: bool,
+) -> (LinearFault, bool) {
+    for fi in first..end {
+        if bounded && stage2_heap_room() < LINEAR_MIN_ROOM {
+            return (no_fault(), false);
+        }
         let func = a.function(fi);
         if func.body == NONE64 {
             continue;
@@ -5927,12 +6178,12 @@ fn check_functions(
             in moves,
         );
         if fault.code != LinearCode::None {
-            return fault;
+            return (fault, true);
         }
         if propagation_exits {
             let fault = check_propagating_closures(in a, inout c, func, func.body, in moves);
             if fault.code != LinearCode::None {
-                return fault;
+                return (fault, true);
             }
         }
         if heap_mark != 0
@@ -5949,7 +6200,7 @@ fn check_functions(
             c.types.work = work_vectors();
         }
     }
-    no_fault()
+    (no_fault(), true)
 }
 
 // The fault as `E0302: ...` text.

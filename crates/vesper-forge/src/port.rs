@@ -1289,6 +1289,20 @@ pub(crate) fn quote_outcome_metadata(items: usize, item_size: usize, text: usize
     ))
 }
 
+#[cfg(feature = "sandbox-transport")]
+pub(crate) fn quote_outcome_charge(
+    items_len: usize,
+    gen_text_lens: &[u64],
+    diag_msg_lens: &[u64],
+) -> Option<usize> {
+    unpack_quote_answer(binding::fg_quote_outcome_charge(
+        items_len as u64,
+        gen_text_lens,
+        diag_msg_lens,
+        usize::MAX as u64,
+    ))
+}
+
 pub(crate) fn typed_limits_valid(lim: TypedLimits) -> bool {
     binding::fg_typed_limits_valid(
         lim.max_slots as u64,

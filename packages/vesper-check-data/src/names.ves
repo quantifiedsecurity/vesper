@@ -72,6 +72,8 @@ pub const ARRAY_LENGTH_MARKER: Str = "$array_length";
 pub const ROW_VAR_EFFECT: Str = "$row";
 pub const ASSOC_EQ_TYPE: Str = "$assoc_eq";
 pub const GENERATOR_STREAM_PACKAGE: Str = "$generator_stream";
+// Private enum synthesized for a closed set of dynamic stream implementations.
+pub const STREAM_STORAGE_PREFIX: Str = "$WasmStream";
 // The operator of the unary node that marks a written receiver pass, as in
 // `(inout source).next()` (`receiver_marker` of @vesper/ast::lower).
 pub const RECEIVER_MARKER_PREFIX: Str = "$receiver_";
@@ -357,10 +359,18 @@ impl Names {
         self.mask
     }
 
+    // Callers track absolute limits across scratch rewinds. ChunkSeq
+    // reserves additional elements, so account for the live prefix.
     pub fn reserve_names(inout self.{hashes, starts, text}, names_cap: u64, text_cap: u64) {
-        self.text.reserve(text_cap);
-        self.starts.reserve(inc(names_cap));
-        self.hashes.reserve(names_cap);
+        if text_cap > self.text.len() {
+            self.text.reserve(text_cap -% self.text.len());
+        }
+        if names_cap +% 1 > self.starts.len() {
+            self.starts.reserve((names_cap +% 1) -% self.starts.len());
+        }
+        if names_cap > self.hashes.len() {
+            self.hashes.reserve(names_cap -% self.hashes.len());
+        }
     }
 
     // Grows the hash slots now so that `names_cap` names fit without a
@@ -381,20 +391,19 @@ impl Names {
     }
 
     pub fn deep_clone_in_heap(in self) -> Names {
-        let mut text = if self.text.is_empty() {
-            ChunkSeq::new[u8]()
-        } else {
-            let mut copied = ChunkSeq::with_capacity[u8](self.text.len());
-            copied.extend(in self.text.as_slice());
-            copied
-        };
-        Names {
-            text,
-            starts: copy_seq[u64](in self.starts),
-            hashes: copy_seq[u64](in self.hashes),
-            slots: copy_seq[u32](in self.slots),
-            mask: self.mask,
-        }
+        self.worker_names(0, 0)
+    }
+
+    // Allocate the mutable prefix and the first batch's headroom at
+    // once. Otherwise the initial reserve moves every just-copied row.
+    pub fn worker_names(in self, names: u64, bytes: u64) -> Names {
+        let mut text = ChunkSeq::with_capacity[u8](self.text.len() +% bytes);
+        let mut starts = ChunkSeq::with_capacity[u64](self.starts.len() +% names);
+        let mut hashes = ChunkSeq::with_capacity[u64](self.hashes.len() +% names);
+        text.extend(in self.text.as_slice());
+        starts.extend(in self.starts.as_slice());
+        hashes.extend(in self.hashes.as_slice());
+        Names { text, starts, hashes, slots: copy_seq[u32](in self.slots), mask: self.mask }
     }
 
     pub fn snapshot_text(in self) -> Names {
@@ -408,11 +417,11 @@ impl Names {
     }
 
     pub fn start(in self, sym: u32) -> u64 {
-        u64_at(in self.starts, w(sym))
+        u64_at(in self.starts, widen_u64(sym))
     }
 
     pub fn end(in self, sym: u32) -> u64 {
-        u64_at(in self.starts, inc(w(sym)))
+        u64_at(in self.starts, widen_u64(sym) +% 1)
     }
 
     pub fn size(in self, sym: u32) -> u64 {
@@ -420,7 +429,11 @@ impl Names {
     }
 
     pub fn byte(in self, sym: u32, i: u64) -> u8 {
-        u8_at(in self.text, add(self.start(sym), i))
+        let start = self.start(sym);
+        match self.text.try_get(start +% i) {
+            Option::Some(b) => b,
+            Option::None => 0,
+        }
     }
 
     // Whether symbol `sym` spells `bytes`.
@@ -438,7 +451,7 @@ impl Names {
             if i >= whole {
                 break;
             }
-            if le_word_at(in text, add(start, i)) != le_word_at(in bytes, i) {
+            if le_word_at(in text, start +% i) != le_word_at(in bytes, i) {
                 return false;
             }
             i = i +% HASH_WORD_BYTES;
@@ -447,7 +460,7 @@ impl Names {
             if i >= len {
                 break;
             }
-            let actual = u8_at(in self.text, add(start, i));
+            let actual = u8_at(in self.text, start +% i);
             let expected = match bytes.try_get(i) {
                 Option::Some(byte) => byte,
                 Option::None => 0,
@@ -455,7 +468,7 @@ impl Names {
             if actual != expected {
                 return false;
             }
-            i = inc(i);
+            i = i +% 1;
         }
         true
     }
@@ -532,15 +545,18 @@ impl Names {
                 return 4294967295;
             }
             let id = slot -% 1;
-            if u64_at(in self.hashes, w(id)) == hash && self.spells(id, in bytes) {
+            if u64_at(in self.hashes, widen_u64(id)) == hash && self.spells(id, in bytes) {
                 return id;
             }
-            probe = inc(probe) & self.mask;
+            probe = (probe +% 1) & self.mask;
         }
     }
 
     pub fn intern(inout self, in bytes: Slice[u8]) -> u32 {
-        let hash = hash_bytes(in bytes);
+        self.intern_hashed(in bytes, hash_bytes(in bytes))
+    }
+
+    fn intern_hashed(inout self, in bytes: Slice[u8], hash: u64) -> u32 {
         let mut probe = hash & self.mask;
         loop {
             let slot = u32_at(in self.slots, probe);
@@ -548,10 +564,10 @@ impl Names {
                 break;
             }
             let id = slot -% 1;
-            if u64_at(in self.hashes, w(id)) == hash && self.spells(id, in bytes) {
+            if u64_at(in self.hashes, widen_u64(id)) == hash && self.spells(id, in bytes) {
                 return id;
             }
-            probe = inc(probe) & self.mask;
+            probe = (probe +% 1) & self.mask;
         }
         let id = n32(self.hashes.len());
         self.text.extend(in bytes);
@@ -570,6 +586,11 @@ impl Names {
         let start = source.start(sym);
         let end = source.end(sym);
         if start < end && end <= source.text.len() {
+            // A live worker interner already has the full hash. Decoded
+            // read-only name tables can carry just the offsets and bytes.
+            if let Option::Some(hash) = source.hashes.try_get(w(sym)) {
+                return self.intern_hashed(in source.text[start..end], hash);
+            }
             return self.intern(in source.text[start..end]);
         }
         self.intern(in "".as_bytes())

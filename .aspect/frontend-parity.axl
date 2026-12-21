@@ -10,13 +10,35 @@ _GRAMMAR = "packages/vesper-grammar-check"
 _ORACLE = "crates/vesper-oracles/tests/ll2_grammar.rs"
 _MANIFEST = '[package]\nname = "@vesper-test/frontend-parity"\nversion = "0.1.0"\nedition = "2026"\n'
 _ENTRY = "vesper:program/entry@0.1.0#main"
+_CHAPTER_TWO = "chapter2_conformance"
+_CHAPTER_TWO_CASES = 11
 _SUITES = ["literal_typing", "two_phase_arguments", "two_phase_borrows"]
 _TEST_BLOCK = "\ntest {"
 _REFUSAL = "@test(expect_error = E"
 _RESULT = "main() == "
 _MAX_U64 = "18446744073709551615"
 _MAIN = "fn main()"
+# The standalone checker fixture divides out check_main's two byte offsets.
+# Keep them here so the gate compares the complete diagnostic transport.
+_CODE_ONLY = " / wrapping_u64(result_code_scale())"
+_OFFSET_RADIX = 65536
+_CODE_RADIX = _OFFSET_RADIX * _OFFSET_RADIX
+_DIAGNOSTIC_DIGITS = 4
 _SET = "fn put(inout n: u64, v: u64) { n = v; } "
+# The bootstrap compiler does not diagnose mismatched function returns.
+# Exercise the Stage 1 adapter directly, including the returned value span.
+_CONTAINER_CASES = {
+    "pair_option": ("fn f(x: Option[(u64, u8)]) -> Option[(u64, u8)] { x }", ""),
+    "pair_left": ("fn f(x: Option[(u64, u8)]) -> Option[(u8, u8)] { x }", "x"),
+    "pair_right": ("fn f(x: Option[(u64, u8)]) -> Option[(u64, u64)] { x }", "x"),
+    "nested_identity": ("fn id[T](sink x: Option[Option[T]]) -> Option[Option[T]] { x } fn f(sink x: Option[Option[u64]]) -> Option[Option[u64]] { id[u64](sink x) }", ""),
+    "option_identity": ("fn id[T](sink x: Option[T]) -> Option[T] { x } fn f(sink x: Option[u64]) -> Option[u64] { id[u64](sink x) }", ""),
+    "seq_identity": ("fn id[T](sink x: ChunkSeq[T]) -> ChunkSeq[T] { x } fn f(sink x: ChunkSeq[u64]) -> ChunkSeq[u64] { id[u64](sink x) }", ""),
+    "slice_identity": ("fn take[T](in x: Slice[T]) -> u64 { 42 } fn f(in x: Slice[u64]) -> u64 { take[u64](in x) }", ""),
+    "wrong_option": ("fn id[T](sink x: Option[T]) -> Option[T] { x } fn f(sink x: Option[u8]) -> Option[u64] { id[u64](sink x) }", "x"),
+    "wrong_result": ("fn id[T](sink x: Option[T]) -> Option[T] { x } fn f(sink x: Option[u64]) -> Option[u8] { id[u64](sink x) }", "id[u64](sink x)"),
+}
+_TYPE_MISMATCH = 200
 _CASES = {
     "receiver": ("fn f(inout s: ChunkSeq[u64]) { s.push(s.len()); }", 0),
     "receiver_write": ("fn f(inout s: ChunkSeq[u64]) { s.push({ s.clear(); 1 }); }", 301),
@@ -40,13 +62,38 @@ def _compile(ctx, runtime, work, name, src):
         fail("no artifact or diagnostic for " + name)
     return err
 
+def _diagnostic(name, err, expected):
+    if not expected and not err:
+        return 0
+    # Typechecking prints "at start..end" and linearity prints
+    # "(in fn name, bytes start..end)". Refuse multiple diagnostics.
+    codes = []
+    spans = []
+    for word in err.split():
+        if word.startswith("E") and len(word[1:]) == _DIAGNOSTIC_DIGITS and word[1:].isdigit():
+            codes.append(int(word[1:]))
+        start, sep, end = word.removesuffix(")").partition("..")
+        if sep and start.isdigit() and end.isdigit():
+            spans.append((int(start), int(end)))
+    if not expected or codes != [expected] or len(spans) != 1:
+        fail("%s: expected diagnostic %s from Stage 2, got %s" % (name, expected, err or "success"))
+    start, end = spans[0]
+    if start > end or end >= _OFFSET_RADIX:
+        fail("%s: invalid Stage 2 span %s..%s" % (name, start, end))
+    return expected * _CODE_RADIX + start * _OFFSET_RADIX + end
+
+def _describe(result):
+    if not result:
+        return "success"
+    return "code %d at %d..%d" % (result // _CODE_RADIX, (result // _OFFSET_RADIX) % _OFFSET_RADIX, result % _OFFSET_RADIX)
+
 def _run_adapter(ctx, runtime, work, name, src, expected):
     err = _compile(ctx, runtime, work, name, src)
     if err:
         fail(name + " adapter failed: " + err)
     result = capture(ctx, runtime, ["run", "--invoke", _ENTRY, name + ".wasm"], work).strip()
     if result != str(expected):
-        fail("%s: Stage 1 returned %s, expected %s" % (name, result, expected))
+        fail("%s: Stage 1 returned %s, expected %s" % (name, _describe(int(result)), _describe(expected)))
 
 def _grammar(ctx, root, runtime, work):
     """Check every production against Rust, without depending on its verifier."""
@@ -78,7 +125,8 @@ def _grammar(ctx, root, runtime, work):
 def _fixture(name, text):
     # Stage 2 omits test blocks in a normal build. Move only the rejected
     # declaration into the module and retain the expected diagnostic.
-    body, marker, tests = text.partition(_TEST_BLOCK)
+    body, marker, tests = ("\n" + text).partition(_TEST_BLOCK)
+    body = body.removeprefix("\n")
     tests = tests.strip()
     if not marker or not tests.endswith("}") or tests.count("@test") != 1 or text.count(_MAIN) != 1:
         fail("Unexpected fixture structure in " + name)
@@ -111,40 +159,39 @@ def _tree(ctx, root, runtime, work, name, adapter, first):
         fail("%s: tree mismatch %s" % (name, result))
     ctx.std.io.stdout.write(name + ": events and AST words agree\n")
 
-def _converted(ctx, root, runtime, work, adapter, checker, original):
+def _converted(ctx, root, runtime, work, adapter, checker, original, suites):
     fs = ctx.std.fs
-    for suite in _SUITES:
-        folder = root + "/tests/vesper/" + suite
+    for suite in suites:
+        folder = root + ("/tests/" if suite == _CHAPTER_TWO else "/tests/vesper/") + suite
         files = sorted([e.path.rsplit("/", 1)[-1] for e in fs.read_dir(folder) if e.path.endswith(".ves")])
-        manifest = json.decode(fs.read_to_string(folder + "/converted.json"))
-        if not files or len(files) != manifest["cases"]:
+        count = _CHAPTER_TWO_CASES if suite == _CHAPTER_TWO else json.decode(fs.read_to_string(folder + "/converted.json"))["cases"]
+        if not files or len(files) != count:
             fail("Incomplete corpus in " + suite)
         for filename in files:
             name = suite + "-" + filename
             source, code, result = _fixture(name, fs.read_to_string(folder + "/" + filename))
-            program = source.replace(_MAIN, "pub " + _MAIN)
+            # Negative cases must use identical bytes in both stages.
+            program = source if code else source.replace(_MAIN, "pub " + _MAIN)
             target = name + "-stage2"
             err = _compile(ctx, runtime, work, target, program)
-            if code:
-                if code not in err.split():
-                    fail("%s: expected %s from Stage 2, got %s" % (name, code, err or "success"))
-            else:
-                if err:
-                    fail(name + ": " + err)
+            expected = _diagnostic(name, err, int(code[1:]) if code else 0)
+            if not code:
                 actual = capture(ctx, runtime, ["run", "--invoke", _ENTRY, target + ".wasm"], work).strip()
                 if actual != result:
                     fail("%s: expected %s, got %s" % (name, result, actual))
             first = checker.replace(json.encode(original), json.encode(source))
-            _tree(ctx, root, runtime, work, name, adapter, first)
             if first == checker:
                 fail("Stage 1 fixture substitution failed for " + name)
-            expected = int(code[1:]) if code else 0
+            _tree(ctx, root, runtime, work, name, adapter, first)
             _run_adapter(ctx, runtime, work, name, adapter + first, expected)
-            ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, expected))
+            ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, _describe(expected)))
 
 def _parity(ctx):
-    if len(ctx.args.tool_args) != 1:
-        fail("pass the Stage 2 compiler component")
+    suites = [_CHAPTER_TWO] + _SUITES
+    if len(ctx.args.tool_args) == 2 and ctx.args.tool_args[1] in suites:
+        suites = [ctx.args.tool_args[1]]
+    elif len(ctx.args.tool_args) != 1:
+        fail("pass the Stage 2 compiler component and optionally one of " + ", ".join(suites))
     root = ctx.std.env.current_dir()
     fs = ctx.std.fs
     runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
@@ -162,18 +209,30 @@ def _parity(ctx):
     adapter = "\n".join([fs.read_to_string(path) for path in sources]) + "\n"
     _run_adapter(ctx, runtime, work, "brackets", adapter + fs.read_to_string(root + "/" + _PARSER), 0)
     checker = fs.read_to_string(root + "/" + _CHECKER)
+    if checker.count(_CODE_ONLY) != 1:
+        fail("checker fixture must expose the packed diagnostic")
+    checker = checker.replace(_CODE_ONLY, "")
     marker = "fn checker_source() -> Str {"
     original = checker.split(marker, 1)[1].split('"', 2)[1]
     if not original or checker.count(original) != 1:
         fail("expected a unique checker_source fixture")
-    _converted(ctx, root, runtime, work, adapter, checker, original)
+    _converted(ctx, root, runtime, work, adapter, checker, original, suites)
+    if len(ctx.args.tool_args) == 2:
+        return 0
+    for name, (source, mismatch) in _CONTAINER_CASES.items():
+        expected = 0
+        if mismatch:
+            start = source.rindex(mismatch)
+            expected = _TYPE_MISMATCH * _CODE_RADIX + start * _OFFSET_RADIX + start + len(mismatch)
+        first = checker.replace(original, source)
+        _tree(ctx, root, runtime, work, name, adapter, first)
+        _run_adapter(ctx, runtime, work, name, adapter + first, expected)
     for name, (source, expected) in _CASES.items():
         err = _compile(ctx, runtime, work, name + "-stage2", source + " pub fn main() -> u64 { 0 }")
-        if (not expected and err) or (expected and ("E0" + str(expected)) not in err):
-            fail("%s: expected %s from Stage 2, got %s" % (name, expected, err or "success"))
+        diagnostic = _diagnostic(name, err, expected)
         _tree(ctx, root, runtime, work, name, adapter, checker.replace(original, source))
-        _run_adapter(ctx, runtime, work, name, adapter + checker.replace(original, source), expected)
-        ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, expected))
+        _run_adapter(ctx, runtime, work, name, adapter + checker.replace(original, source), diagnostic)
+        ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, _describe(diagnostic)))
     return 0
 
 test_frontend_parity = task(
@@ -181,5 +240,5 @@ test_frontend_parity = task(
     group = ["ci"],
     summary = "Compare Stage 1 and Stage 2 literal and argument-loan diagnostics",
     implementation = _parity,
-    args = {"tool_args": args.trailing_var_args(description = "Stage 2 compiler component")},
+    args = {"tool_args": args.trailing_var_args(description = "Stage 2 compiler component and optional suite name")},
 )

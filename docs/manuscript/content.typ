@@ -1591,8 +1591,8 @@ The proposed lowering adds no overhead to functions without `escrow` projections
 - A single Vesper `trait` abstracts over modal bounds (`mod linear`), parameter passing modes (`in`, `inout`, `out`, `sink`), and lexical effect rows (`eff [r]`), avoiding separate trait families for synchronous, asynchronous, fallible, and ownership-mode variants (`Iterator` vs. `AsyncIterator`, `From` vs. `TryFrom`, `FnMut` vs. `FnOnce`).
 - Pact pairs orphan-checked anonymous `impl` blocks (preserving *Global Model Uniqueness (GMU)* across dependency graphs) with explicit named `model` declarations and zero-sized type branding (`[T-ModelBrand]`) for local third-party adaptation without `newtype` wrapper indirection.
 - Because second-class borrows never escape, `inout writer: dyn ByteSink[r]` lowers to a 16-byte `(data_ptr, vtable_ptr)` register pair requiring zero heap `Alloc` authority. It forwards active `EvidenceVector` pointers (`r15` / `x28`) and supports `sink self` consumption through a move-vtable slot. Object safety, the second-class rules, coercion, and vtable layout are specified in #link(<ch-6-3>)[Section 7.3].
-- Procedural and derive macros (`#[wasm_macro]`) distribute as precompiled `wasm32-wasip2` WebAssembly Components. The Wasm macro host (`vesper-forge-runner` and `vesper-loom-sandbox`, calling Wasmtime's C API directly via `.vsys`) runs them with deterministic instruction-fuel metering, epoch-zero clocks, and zero ambient filesystem or network access.
-- User-defined syntactic sugar (`sugar`) rewrites Stage 1 `PhraseSkeleton` CST nodes without modifying parser tables on `import`, so *Vesper Stylus* (#link(<ch-18>)[Chapter 19]) formats unexpanded sugar before import resolution. Under `[WF-SugarPass]`, a rule may not mutate, initialize, or consume a caller place unless the call site writes the matching `inout`, `out`, or `sink` keyword. Rules marked `@lean_notation` are intended to emit Lean 4 `@[app_unexpander]` mirrors.
+- Procedural and derive macros (`#[wasm_macro]`) distribute as precompiled `wasm32-wasip2` WebAssembly Components. Stage 2 (`vesper forge wasm` in `packages/vesper-forge-engine` and `packages/vesper-cli-engine-commands`) and the Wasm macro host (`vesper-forge-runner` and `vesper-loom-sandbox`, calling Wasmtime's C API directly via `.vsys`) run them with deterministic instruction-fuel metering, epoch-zero clocks, and zero ambient filesystem or network access.
+- User-defined syntactic sugar (`sugar`) rewrites Stage 1 `PhraseSkeleton` CST nodes without modifying parser tables on `import`, so *Vesper Stylus* (#link(<ch-18>)[Chapter 19]) formats unexpanded sugar before import resolution. Under `[WF-SugarPass]`, a rule may not mutate, initialize, or consume a caller place unless the call site writes the matching `inout`, `out`, or `sink` keyword. Rules marked `@lean_notation` emit Lean 4 `@[app_unexpander]` mirrors in `Notations.lean`.
 - Identifier tokens combine Flatt scope sets with quotation-time pre-resolved `DefId` targets. Post-expansion confinement (`[T-MacroConfinement]`) forbids any macro or `sugar` rule from injecting capabilities outside its declared `emits` or `macro_emits_effects` ceiling.
 
 === 7.2 Vesper Pact: Colorless Modal and Effect-Polymorphic Traits
@@ -1710,9 +1710,9 @@ Every CST identifier carries `(Symbol, Span, ScopeSet, Option[PreResolvedDefId])
   $upright("caps")(d) subset.eq upright("macro_emits_effects")(M) inter upright("capability_ceiling")(P_(upright("caller")))$,
 )
 
-Auditing every `DefId` newly introduced by expansion—whether pre-resolved inside `M` or referring to standard-library or third-party functions (`@vesper-std/fs`, `@vesper-std/process`)—prevents confused-deputy capability smuggling. The design defaults `macro_emits_effects` to an empty set. In the Stage 2 declarative expression checker, the policy file names the two inputs `macro_emits` and `caller_ceiling`. Suppose a macro expands to `middle()`, which calls `hidden()`, which performs `Log`. The checker follows both calls. If either input omits `Log`, it rejects the expansion with `FORGE-A001`.
+Auditing every `DefId` newly introduced by expansion—whether pre-resolved inside `M` or referring to standard-library or third-party functions (`@vesper-std/fs`, `@vesper-std/process`)—prevents confused-deputy capability smuggling. By default `macro_emits_effects` is empty. In Stage 2 (`vesper forge` for declarative macros and `vesper forge wasm` for external `wasm32-wasip2` macro components), the policy file names `macro_emits` and `caller_ceiling`. Suppose a macro expands to `middle()`, which calls `hidden()`, which performs `Log`. The checker follows both calls. If either input omits `Log`, it rejects the expansion with `FORGE-A001`.
 
-In `lean/AnvilIntegrationSafety.lean`, `transitive_confinement` checks the corresponding policy model for finite paths. Each step must justify its emissions against both sets and pass only a subset of its caller's rights to the next step. The theorem assumes complete effect inventories and decoded policy names. A host that runs components must also restrict imports and preopened directories. The declarative check runs without a WASI guest.
+In `lean/AnvilIntegrationSafety.lean`, `transitive_confinement`, `grant_table_construction_exact`, `host_trace_preserves_lifecycle`, `unified_authority_boundary`, and `editor_boundary_zero_authority` check the policy and lifecycle models across build steps, macro expansion, zero-authority editor invocations, and runtime execution, while `begin_rejects_unfinished_parent` and `forge_boundary_confinement` in `ForgeCorrespondence.lean` connect those invariants to the extracted entry check. Each step justifies its emissions against both sets and forwards only a subset of its caller's rights. The component host enforces the same import and preopened-directory restrictions when running a WASI guest; declarative checks run without starting a guest.
 
 For typed quotations, the runner checks the source package against the outermost caller before component execution. Every input must come from the same imported source. A failed parse, body resolution or authority check retires the expansion, so it cannot be the parent of a later call. The parent check requires a finished expansion in the same session.
 
@@ -1828,7 +1828,7 @@ Use `vesper forge migrate SOURCE` to convert a checked legacy expression-macro f
 
 The checker for legacy expression macros resolves a closed set of functions. In a package, functions that contain a macro invocation and the functions they call must resolve within that set. Other functions in the file can use package imports normally. The rule expander also diagnoses templates whose opaque token-tree headers leave the scope or evaluation count of a substitution ambiguous.
 
-The table compares the intended properties:
+The table compares the properties:
 
 #figure(
   table(
@@ -1910,11 +1910,11 @@ Four rules govern `sugar` well-formedness, block-tail continuation splicing, eff
   $Delta ; Sigma_(upright("syn")) tack.r (upright("sugar ") upright("kw") upright(" emits eff ")[epsilon_s] med { T }) med upright("confined")$,
 )
 
-  When $upright("res")(epsilon_s) = upright("affine")$ (`Fail` or `Cancel`), *Vesper Chroma* Tier 1 (#link(<ch-20>)[Chapter 21]) decorates `kw` (or `|?>`) with an abortable-checkpoint badge directly on the unexpanded CST, and `[T-Let]` diagnostics (`E0402`) attach dual `(call_span, rule_def_span)` labels. Annotating a pure or monadic rule with `@lean_notation` is intended to synthesize a companion Lean 4 `syntax` + `macro_rules` + `@[app_unexpander]` module (`Notations.lean`, #link(<ch-8-2>)[Section 9.2]) whose expansion should unfold by `rfl` to extracted `Funs.lean` definitions while keeping `Specs.lean` goals in surface Vesper notation:
+  When $upright("res")(epsilon_s) = upright("affine")$ (`Fail` or `Cancel`), *Vesper Chroma* Tier 1 (#link(<ch-20>)[Chapter 21]) decorates `kw` (or `|?>`) with an abortable-checkpoint badge directly on the unexpanded CST, and `[T-Let]` diagnostics (`E0402`) attach dual `(call_span, rule_def_span)` labels. Annotating a pure or monadic rule with `@lean_notation` synthesizes a companion Lean 4 `syntax` + `macro_rules` + `@[app_unexpander]` module (`Notations.lean`, #link(<ch-8-2>)[Section 9.2]) whose expansion unfolds by `rfl` to extracted `Funs.lean` definitions while keeping `Specs.lean` goals in surface Vesper notation:
 
 #_compact-listing[
 ```vesper
-// 1. Block-tail `defer` and `guard let` defined in `std/sugar` (no compiler special case):
+// 1. Block-tail `defer` and `guard let` defined in `@vesper-std/sugar`:
 pub sugar defer : stmt {
     rule (defer $cleanup:block $..rest:scope) => {
         {
@@ -1985,31 +1985,31 @@ pub fn ingest_packet(
 
 The compiler supports the single-resume protocol shown above. Nested cleanups run in reverse order on fallthrough, explicit returns, loop exits, and concrete unlabelled `Fail` effects. It diagnoses scopes with an open effect row, a labelled `Fail`, or another potentially abortive user effect. In a function returning `Option` that also declares `Fail`, write an explicit `match` to distinguish an early return from an effect exit.
 
-=== 7.6 Standard Library Sugar Catalog (`std/*`)
+=== 7.6 Standard Library Sugar Catalog (`@vesper-std/*`)
 <ch-6-std-sugar>
 
-The standard library sugars proposed here have two jobs. They move ad hoc syntax out of the compiler core, and they remove the ceremony around Vesper's substructural guardrails: `linear` unwinds, `out` slot initialization, `Region` closures, `Pulse::scope` fork-join, `@ lifo` guards, and `@0` ghost proofs. Each one expands under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), so none can hide a mutation or a capability. The catalog remains a design proposal; no `std` module ships these rules yet.
+The standard library sugars have two jobs. They move ad hoc syntax out of the compiler core, and they remove the ceremony around Vesper's substructural guardrails: `linear` unwinds, `out` slot initialization, `ScratchArena` scopes, `Pulse::scope` fork-join, `@ lifo` guards, and `@0` ghost proofs. Each rule ships in `@vesper-std/{sugar,core,bytes,verify}` and expands under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), so none can hide a mutation or a capability.
 
 #figure(
   table(
-    columns: (19%, 27%, 21%, 33%),
+    columns: (22%, 26%, 20%, 32%),
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Skeleton Slot and Pass Floor*], [*Compiler Feature or Boilerplate Replaced*]),
-    [`std/control::errdefer`], [`errdefer(e) { tx.rollback(); }`], [`TailSugarStmt` (`$..rest:stmts`)], [Replaces a nine-line `handle Fail` plus `match Result` block, so `Mode::Linear` handles can cross `?` with cleanup the PCG checks.],
-    [`std/control::ensure`], [`ensure len <= 4096 else Err::TooBig;`], [`TailSugarStmt` (`emits eff [Fail]`)], [Replaces `if !(...) { Fail::raise(...) }` and mirrors to a one-line guard in `Notations.lean`.],
-    [`std/control::guard`], [`guard let Some(x) = e else { ... };`], [`TailSugarStmt` (`$diverge : Never`)], [Removes rightward `match` drift while keeping path-sensitive refinements in $Phi$.],
-    [`std/mem::emplace`], [`emplace out pkt { ver: 1, ... };`], [`TailSugarStmt` (`out $p:place`)], [Field-by-field `OutSlot` initialization with struct-literal ergonomics and no stack temporary.],
-    [`std/strata::scratch`], [`scratch arena[4096] { ... }`], [`ClauseSugarExpr`], [Wraps `Region::scoped_exact[B](|cap arena| ...)` in a flat lexical block.],
-    [`std/hw::holding`], [`holding irq = Irq::mask() { ... }`], [`ClauseSugarExpr`], [Pairs `@ lifo` guard acquisition with reverse-order release on normal and `Fail` paths.],
-    [`std/pulse::par`], [`par { a(out s[0..k]) } and { b(...) }`], [`ClauseSugarExpr` (`emits eff [Scope]`)], [Expands multi-arm fork-join blocks to `Pulse::scope` with `[T-OutSplitSlice]` and `[T-CallProj]`.],
-    [`std/pulse::within`], [`within 5.ms() { ... } on_timeout { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Handles `Cancel` locally and requires an explicit timeout recovery arm at the call site.],
-    [`std/wire::bits`], [`bits{ ver: u4 = 4, len: u12 = n }`], [`TaggedDelimExpr` (`@lean_notation`)], [Packs bitfields with `QF_BV`-checked shifts and masks, mirrored to `BitVec.append` for `bv_decide`.],
-    [`std/verify::calc`], [`ghost calc { a*(b+1) == a*b + a; <= c }`], [`ClauseSugarExpr` (`@0` ghost)], [Chains intermediate nonlinear arithmetic lemmas for Bitwuzla at no runtime cost, mirrored to a Lean `calc` block.],
+    [`@vesper-std/sugar::errdefer`], [`errdefer(e) { tx.rollback(); }`], [`TailSugarStmt` (`$..rest:stmts`)], [Replaces a nine-line `handle Fail` plus `match Result` block, so `Mode::Linear` handles can cross `?` with cleanup the PCG checks.],
+    [`@vesper-std/sugar::ensure`], [`ensure len <= 4096 else Err::TooBig;`], [`TailSugarStmt` (`emits eff [Fail]`)], [Replaces `if !(...) { Fail::raise(...) }` and mirrors to a one-line guard in `Notations.lean`.],
+    [`@vesper-std/sugar::guard`], [`guard let Some(x) = e else { ... };`], [`TailSugarStmt` (`$diverge : Never`)], [Removes rightward `match` drift while keeping path-sensitive refinements in $Phi$.],
+    [`@vesper-std/core::mem::emplace`], [`emplace out pkt { ver: 1, ... };`], [`TailSugarStmt` (`out $p:place`)], [Field-by-field `out` place initialization with struct-literal ergonomics and no stack temporary.],
+    [`@vesper-std/core::scratch::scratch`], [`scratch arena[4096] { ... }`], [`ClauseSugarExpr`], [Scopes a bounded `ScratchArena` in a flat lexical block.],
+    [`@vesper-std/core::holding::holding_lifo`], [`holding_lifo g = acquire_lifo_guard(1) { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Pairs `@ lifo` guard acquisition with reverse-order release on normal, early-return, and `Fail` paths.],
+    [`@vesper-std/core::pulse::par`], [`par { a(out s[0..k]) } and { b(...) }`], [`ClauseSugarExpr`], [Expands two-arm fork-join blocks to `Pulse::scope` with `[T-OutSplitSlice]` and `[T-CallProj]`.],
+    [`@vesper-std/core::pulse::within`], [`within 5.ms() { ... } on_timeout { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Handles `Cancel` locally and requires an explicit timeout recovery arm at the call site.],
+    [`@vesper-std/bytes::bits::bits`], [`bits{ 4: 4, n: 12 }`], [`TaggedDelimExpr`], [Packs width-annotated bitfields with checked masks and shifts into a `u64` word.],
+    [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@0` ghost, `@lean_notation`)], [Chains intermediate arithmetic equalities and bounds at no runtime cost, mirrored to a Lean `calc` block.],
   ),
   kind: table,
 )
 
-==== Linear-Checked Unwind Cleanup: `errdefer` and `ensure` (`std/control`)
+==== Linear-Checked Unwind Cleanup: `errdefer` and `ensure` (`@vesper-std/sugar`)
 
 In Zig, an `errdefer` block that forgets to release a resource leaks it silently. In Vesper, the expansion places `match __res` _outside_ a local `handle Fail`. Because the outgoing row of `handle Fail` is `linear`, `Mode::Linear` values such as `WriteTxn` and `OwnedFd` may stay live across `?` inside `$..rest`. `[T-Match]` then requires the `Err` arm to consume them, so an `errdefer` block that forgets `tx` is rejected as a dropped linear value (`E0302`).
 
@@ -2036,7 +2036,7 @@ In Zig, an `errdefer` block that forgets to release a resource leaks it silently
 
 #_compact-listing[
 ```vesper
-// Defined in `std/control`:
+// Defined in `@vesper-std/sugar`:
 pub sugar errdefer : stmt emits eff [Fail] {
     rule (errdefer($err:pat) $cleanup:block $..rest:stmts) => {
         {
@@ -2072,37 +2072,37 @@ fn append_wal_verified(inout db: Db, in batch: Batch) -> Receipt eff [Storage, F
 ```
 ]
 
-==== Zero-Copy Memory Ergonomics: `emplace`, `swap`, and `scratch` (`std/mem` and `std/strata`)
+==== Zero-Copy Memory Ergonomics: `emplace`, `swap`, and `scratch` (`@vesper-std/core`)
 
-Writing directly into an `out` destination (#link(<ch-4-4>)[Section 4.4]) avoids intermediate stack slots, which matters under eBPF and interrupt-handler `Stack @ <= 512` budgets. `scratch` flattens nested region closures (#link(<ch-12-2>)[Section 13.2]). `emplace` uses the repetition hole `$( ... ),*` of the `SugarHole` production (#link(<ch-2-2>)[Section 2.2]).
+Writing directly into an `out` destination (#link(<ch-4-4>)[Section 4.4]) avoids intermediate stack slots, which matters under eBPF and interrupt-handler `Stack @ <= 512` budgets. `scratch` flattens nested scratch-arena scopes (#link(<ch-12-2>)[Section 13.2]). `emplace` uses the repetition hole `$( ... ),+` of the `SugarHole` production (#link(<ch-2-2>)[Section 2.2]).
 
 #_compact-listing[
 ```vesper
-// Struct placement into an `out` slot with no temporary (`OutInitTree` tracks fieldwise out writes):
-pub sugar emplace : stmt {
-    rule (emplace out $dst:place { $( $field:ident : $val:expr ),* } ;) => {
-        { $( @std/mem::write_out_field(out $dst.$field, $val); )* }
+// Struct placement into an `out` slot (`OutInitTree` tracks fieldwise writes):
+pub sugar emplace: stmt {
+    rule (emplace out $dst:place { $( $field:ident : $val:expr ),+ $(,)? };) => {
+        { $( $dst.$field = $val; )+ }
     }
 }
 
 // Symmetric in-place swap under `[WF-SugarPass]` (`inout` required on both places):
-pub sugar swap : stmt {
-    rule (swap inout $a:place with inout $b:place ;) => {
-        @std/mem::swap_disjoint(inout $a, inout $b);
+pub sugar swap: stmt {
+    rule (swap inout $a:place, inout $b:place;) => {
+        @vesper-std/core::swap(inout $a, inout $b);
     }
 }
 
-// Flat lexical `VirtualArena` scope (`Region::scoped_exact[B]`):
-pub sugar scratch : expr {
-    rule (scratch $cap:ident [ $bytes:expr ] $body:block) => {
-        @vesper-alloc/region::Region::scoped_exact[$bytes](|cap $cap| $body)
+// Flat lexical `ScratchArena` scope (`@vesper-std/core::scratch`):
+pub sugar scratch: expr emits eff [Alloc] {
+    rule (scratch $arena:ident [ $bytes:expr ] $body:block) => {
+        @vesper-std/core::scratch::with_scratch_bytes($bytes, |inout $arena| $body)
     }
 }
 
 // Usage:
 fn build_reply(out pkt: ReplyFrame, in items: Slice[u64, @n]) where n <= 32 {
     let checksum = scratch tmp[256] {
-        let mut acc = RegionVec::with_exact_cap[u64, @n](in tmp);
+        let mut acc = ScratchVec::with_cap[u64](inout tmp, items.len());
         acc.extend_hashed(in items);
         acc.fold_xor()
     };
@@ -2111,30 +2111,26 @@ fn build_reply(out pkt: ReplyFrame, in items: Slice[u64, @n]) where n <= 32 {
 ```
 ]
 
-==== Concurrency and LIFO Hardware Guards: `par` and `holding_lifo` (`std/pulse` and `std/hw`)
+==== Concurrency and LIFO Hardware Guards: `par` and `holding_lifo` (`@vesper-std/core`)
 
-`Pulse::scope` spawn and join ceremonies (#link(<ch-14-4>)[Section 15.4]) and bare-metal `@ lifo` interrupt masks (`IrqGuard`, #link(<ch-24>)[Chapter 27]) compress into short structured blocks (`holding_lifo` specializes #link(<ch-6-read-sugar>)[Section 7.8]'s general `holding` scope to `LifoGuard` tokens). The solver still checks slice disjointness (`[T-OutSplitSlice]`) after expansion.
+`Pulse::scope` spawn and join ceremonies (#link(<ch-14-4>)[Section 15.4]) and `@ lifo` hardware/interrupt guards (`LifoGuard`, #link(<ch-24>)[Chapter 27]) compress into short structured blocks (`holding_lifo` specializes #link(<ch-6-read-sugar>)[Section 7.8]'s general `holding` scope to `@ lifo` tokens). The solver still checks slice disjointness (`[T-OutSplitSlice]`) after expansion.
 
 #_compact-listing[
 ```vesper
-// Parallel disjoint `out` / `inout` fork-join:
-pub sugar par : expr emits eff [Scope] {
+// Parallel disjoint `out` / `inout` fork-join (`@vesper-std/core::pulse`):
+pub sugar par: expr {
     rule (par $left:block and $right:block) => {
-        @vesper/pulse::Pulse::scope(|inout __s| {
-            let __f1 = __s.spawn(|| $left);
-            let __f2 = __s.spawn(|| $right);
-            (__f1.join(), __f2.join())
-        })
+        @vesper-std/core::pulse::Pulse::scope(|| $left, || $right)
     }
 }
 
-// `@ lifo` hardware guard scope that cannot be inverted (released on every exit path):
-pub sugar holding_lifo : expr {
+// `@ lifo` guard scope that cannot be inverted (`E0315`), released on every exit path:
+pub sugar holding_lifo: expr {
     rule (holding_lifo $g:ident = $acquire:expr $body:scope) => {
         {
             let $g = $acquire;
             let __exit = $body;
-            @std/hw::LifoGuard::release(sink $g);
+            let _ = @vesper-std/core::holding::release_lifo_guard(sink $g);
             __exit.resume()
         }
     }
@@ -2147,40 +2143,40 @@ fn stage_tx_ring(inout nic: NicRegs, out frame: ByteArray[1536], in payload: Byt
     } and {
         copy_payload_simd(out frame[54..1536], in payload)
     };
-    holding_lifo irq = Irq::disable_local() {
+    holding_lifo irq = @vesper-std/core::holding::acquire_lifo_guard(1) {
         nic.ring_doorbell(in frame);
     }
 }
 ```
 ]
 
-==== Proof and Vector Notation: `bits{...}`, `ghost calc`, and Elementwise Operators (`std/wire`, `std/verify`, and `std/vector`)
+==== Proof and Vector Notation: `bits{...}`, `ghost calc`, and Elementwise Operators (`@vesper-std/{bytes,verify,sugar}`)
 
 Tagged literals and `@lean_notation` sugars connect low-level bit manipulation to Lean 4 proof automation (`bv_decide` and `calc`). Because tags must touch their delimiter, the spaced call `ghost calc { ... }` is a ghost `TailSugarStmt` under the skeleton-entry rule (#link(<ch-2-2>)[Section 2.2]), not a `GhostExpr` over a tagged literal.
 
 #_compact-listing[
 ```vesper
-// 1. `@0` equational proof chain with no runtime cost: feeds intermediate lemmas to
-//    Bitwuzla and unexpands one-to-one into a Lean 4 `calc` block in `Specs.lean`:
+// 1. `@0` equational proof chain (`@vesper-std/verify`): feeds intermediate lemmas to
+//    Bitwuzla and unexpands 1-to-1 into a Lean 4 `calc` block in `Notations.lean`:
 @lean_notation
-pub sugar ghost_calc : stmt {
-    rule (ghost calc { $lhs:expr == $mid:expr ; <= $bound:expr ; } $..rest:stmts) => {
+pub sugar ghost_calc: stmt {
+    rule (ghost calc { $lhs:expr == $mid:expr; <= $bound:expr } $..rest:stmts) => {
         {
-            let ghost _ = @std/verify::assert_eq_ghost($lhs, $mid);
-            let ghost _ = @std/verify::assert_le_ghost($mid, $bound);
+            let ghost _ = @vesper-std/verify::ghost_eq($lhs, $mid);
+            let ghost _ = @vesper-std/verify::ghost_le($mid, $bound);
             $..rest
         }
     }
 }
 
-// 2. Elementwise portable `VVec` SIMD operators at arithmetic precedence:
+// 2. Elementwise portable `Vec4` SIMD operators (`@vesper-std/sugar`):
 @lean_notation
-pub sugar vadd : infix(`.+`, additive, left) {
-    rule ($a:expr .+ $b:expr) => { @vesper-simd/vvec::VVec::add($a, $b) }
+pub sugar vec_add: infix(`.+`, additive, left) {
+    rule ($a:expr .+ $b:expr) => { @vesper-std/sugar::vec4_add($a, $b) }
 }
 @lean_notation
-pub sugar vmul : infix(`.*`, multiplicative, left) {
-    rule ($a:expr .* $b:expr) => { @vesper-simd/vvec::VVec::mul($a, $b) }
+pub sugar vec_mul: infix(`.*`, multiplicative, left) {
+    rule ($a:expr .* $b:expr) => { @vesper-std/sugar::vec4_mul($a, $b) }
 }
 
 // Usage in XPBD physics (Chapter 42): `.*` binds tighter than `.+`, as `*` does over `+`.
@@ -2190,34 +2186,33 @@ let next_pos = pos .+ vel .* dt_splat;
 
 ==== Shrinking the Compiler Core
 
+With `@vesper-std/sugar` and `@vesper-std/core::pulse` in the standard library, control-flow and pipeline forms (`guard let`, `when let`, `ensure`, `defer`, `errdefer`, `|>`, and `|?>`) live in library `sugar` modules rather than dedicated HIR nodes. Stage 2 (`packages/vesper-front` and `packages/vesper-ast`) and the Lean extractor (`packages/vesper-lean-extract`) stay compact while `vesper fmt` and Chroma operate directly on the unexpanded skeleton. The core `for` loop covers integer ranges, arrays, sequences, and `@vesper-std/stream::Stream` sources (#link(<ch-2-2>)[Section 2.2]).
 
-Once `std/control` and `std/pulse` ship in the standard prelude, several forms that now need dedicated HIR lowering could become library sugar: `for pat in iter { ... }` (as `loop` over `Iterator::next(inout iter)`), `if let pat = e { ... }`, `assert`, and the `|>` and `|?>` pipeline operators. That would shrink Stage 2 (`packages/vesper-front` and `packages/vesper-ast`) and the Lean extractor (`packages/vesper-lean-extract`) while `vesper fmt` and Chroma output stay the same, because both already work on the unexpanded skeleton. Today `for` is a core form over integer ranges, arrays, and sequences (#link(<ch-2-2>)[Section 2.2]); moving it into `std` waits on `sugar` and an `Iterator` trait.
-
-=== 7.7 Domain Sugar Catalog (`std/*` and Ecosystem Packages)
+=== 7.7 Domain Sugar Catalog (`@vesper-std/core`, `@vesper-std/verify`, and `@vesper/flux`)
 <ch-6-domain-sugar>
 
-Beyond control flow and memory helpers, `sugar` can give Vesper's specialized subsystems domain-level notation: linear session protocols, opt-in transactional rollback of `inout` places, constant-time cryptography, `@fip` in-place ADT rewriting, W1C-safe MMIO batching, DBSP stream comprehensions, and checked loop invariants. Each form below expands to ordinary library calls under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), so none needs a compiler special case. Like #link(<ch-6-std-sugar>)[Section 7.6], this catalog is a design proposal; the helper functions it names (`Chan::send`, `fip::unpack_reuse`, `RmwReg::read`, and so on) are part of the proposal and are not yet specified in their chapters.
+Beyond control flow and memory helpers, `sugar` gives Vesper's specialized subsystems domain-level notation: linear session protocols, opt-in transactional rollback of `inout` places, constant-time cryptography, `@fip` in-place ADT rewriting, W1C-safe MMIO batching, DBSP stream comprehensions, and checked loop invariants. Each form below ships in `@vesper-std/core`, `@vesper-std/sugar`, `@vesper-std/verify`, or `@vesper/flux` and expands to ordinary library calls under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), requiring no compiler special case.
 
 #figure(
   table(
-    columns: (19%, 27%, 21%, 33%),
+    columns: (23%, 25%, 20%, 32%),
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Skeleton Slot and Pass Floor*], [*Problem Solved Without a Compiler Special Case*]),
-    [`std/txn::transact`], [`transact inout bbr { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opt-in snapshot rollback on top of the default keep-writes behavior (#link(<ch-4-3>)[Section 4.3]) when `$p : copy`, with exact `Stack` accounting for the snapshot.],
-    [`std/chorus::send` / `recv`], [`send req on sink ch; recv ack from sink ch;`], [`TailSugarStmt` (`sink $ch:place`)], [Threads linear session-type transitions (`Send` to `Recv` to `End`) without manual `let ch = ...` rebinding.],
-    [`std/vault::ct_if`], [`ct_if mask { a } else { b }`], [`ClauseSugarExpr` (`eff [ConstTime]`)], [Writes a secret-dependent choice as `if`/`else` while expanding to branchless `SecMask` selection with no `brif`.],
-    [`std/fip::morph`], [`morph sink node { Black(l, r) => Red(l, r) }`], [`ClauseSugarExpr` (`sink $p:place`)], [Unpacks an owned heap or slab enum into a same-size `@fip` `ReuseSlot` token, so the rewrite allocates nothing.],
-    [`std/silicon::modify_reg`], [`modify_reg inout uart.cr { .txe = 1, .rxe = 1 };`], [`TailSugarStmt` (`inout $r:place`)], [Coalesces multi-field MMIO updates into one bus read, ALU masks, and one bus write; rejects `W1C` registers statically.],
-    [`std/aura::focus`], [`focus inout app.{ nav => ..., pane => ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opens named disjoint `FieldTree` sub-borrows together under `[T-CallProj]` without repeating paths.],
-    [`std/flux::zset`], [`zset{ (r.k, r.v) => +1 | r in batch, r.ok }`], [`TaggedDelimExpr` (`@lean_notation`)], [Compiles relational comprehensions to pre-sized `TiledSeq` AoSoA loops, mirrored to `ZSet.filterMap`.],
-    [`std/verify::while_verified`], [`while c invariant phi decreases d { ... }`], [`ClauseSugarExpr` (`@lean_notation`)], [Expands to `loop` with `@0` ghost entry and step checks for Bitwuzla and `termination_by d` in Lean 4.],
-    [`std/pact::using`], [`using model ReverseOrd { map.insert(k, v) }`], [`ClauseSugarExpr`], [Confines a non-canonical Pact `model` override (#link(<ch-6-3>)[Section 7.3]) to one expression instead of a whole block.],
-    [`std/beacon::trace_span`], [`trace_span "wal.sync" [lsn = s] { ... }`], [`ClauseSugarExpr` (`emits eff [Trace]`)], [Stack-allocates a W3C TraceContext span, checks `@pii` redaction through `Telemetrable` (#link(<ch-31>)[Chapter 34]), and records unwinds.],
+    [`@vesper-std/core::txn::transact`], [`transact inout bbr { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opt-in snapshot rollback on top of the default keep-writes behavior (#link(<ch-4-3>)[Section 4.3]) when `$p : copy`, with exact `Stack` accounting for the snapshot.],
+    [`@vesper-std/core::chorus::{send, recv, close}`], [`send req on sink ch; recv ack from sink ch;`], [`TailSugarStmt` (`sink $ch:place`)], [Threads linear session-type transitions (`Send` to `Recv` to `End`) without manual `let ch = ...` rebinding.],
+    [`@vesper-std/core::secret::ct_if`], [`ct_if mask { a } else { b }`], [`ClauseSugarExpr`], [Writes a secret-dependent choice as `if`/`else` while expanding to branchless `ct_select` with no `brif`.],
+    [`@vesper-std/core::fip::morph`], [`morph sink node { Black(n) => Red(n) }`], [`ClauseSugarExpr` (`sink $p:place`)], [Rewrites an owned `Box` variant in place under `@fip` reuse checking.],
+    [`@vesper-std/core::silicon::modify_reg`], [`modify_reg inout uart.cr { .txe = 1, .rxe = 1 };`], [`TailSugarStmt` (`inout $r:place`)], [Coalesces multi-field MMIO updates into one `read_for_update`, ALU setters, and one `write`; rejects `W1C` registers statically.],
+    [`@vesper-std/core::focus::focus`], [`focus inout app.{ a, b } => { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opens named disjoint `FieldTree` sub-borrows together under `[T-CallProj]` without repeating paths.],
+    [`@vesper/flux::zset`], [`zset{ r.v => 1 | r in batch if { r.ok } }`], [`TaggedDelimExpr`], [Compiles weighted relational comprehensions to sequential Z-set insertions with optional filter guards.],
+    [`@vesper-std/verify::while_verified`], [`while c invariant phi decreases d { ... }`], [`ClauseSugarExpr` (`@lean_notation`)], [Expands to `loop` with `@0` ghost entry and step checks for Bitwuzla and Lean 4 extraction.],
+    [`@vesper-std/core::pact::using`], [`using model ReverseOrd { map.insert(k, v) }`], [`ClauseSugarExpr`], [Confines a non-canonical Pact `model` override (#link(<ch-6-3>)[Section 7.3]) to one expression instead of a whole block.],
+    [`@vesper-std/sugar::trace_span`], [`trace_span "wal.sync" { ... }`], [`ClauseSugarExpr` (`emits eff [Trace]`)], [Opens an exit-aware telemetry span under `$body:scope`, finishing the span across normal, return, and `Fail` paths.],
   ),
   kind: table,
 )
 
-==== Linear Session-Type Rebinding: `send`, `recv`, and `close` (`std/chorus`)
+==== Linear Session-Type Rebinding: `send`, `recv`, and `close` (`@vesper-std/core::chorus`)
 
 Linear session channels (#link(<ch-14-4>)[Section 15.4] and #link(<ch-34>)[Chapter 37]) normally force repeated shadowing, as in `let ch = ch.send(m); let (ack, ch) = ch.recv(); ch.close();`, because every step consumes the old protocol typestate and produces the next. Block-tail `$..rest:stmts` splicing turns a multi-step protocol into flat code. `Mode::Linear` exhaustion still applies: forgetting `close` leaves a live linear channel at the end of the block, which is rejected (`E0302`). Because the expansion rebinds `$ch` with `let`, the hole must name a local binding rather than a field path.
 
@@ -2246,28 +2241,31 @@ Linear session channels (#link(<ch-14-4>)[Section 15.4] and #link(<ch-34>)[Chapt
 
 #_compact-listing[
 ```vesper
-pub sugar send : stmt emits eff [Net] {
-    rule (send $msg:expr on sink $ch:place ; $..rest:stmts) => {
+// Defined in `@vesper-std/core::chorus`:
+pub sugar send: stmt {
+    rule (send $msg:expr on sink $ch:place; $..rest:stmts) => {
         {
-            let $ch = @vesper-chorus/chan::Chan::send(sink $ch, $msg);
+            let $ch = ($ch).send($msg);
             $..rest
         }
     }
 }
 
-pub sugar recv : stmt emits eff [Net] {
-    rule (recv $pat:pat from sink $ch:place ; $..rest:stmts) => {
+pub sugar recv: stmt {
+    rule (recv $pat:pat from sink $ch:place; $..rest:stmts) => {
         {
-            let ($pat, $ch) = @vesper-chorus/chan::Chan::recv(sink $ch);
+            let ($pat, $ch) = ($ch).recv();
             $..rest
         }
     }
 }
 
 // Usage: no rebinding noise; omitting `ch.close()` is still rejected (E0302).
-fn replicate_entry(sink ch: Chan[Send[AppendReq, Recv[AppendAck, End]]], in entry: LogEntry) -> AppendAck
-eff [Net] {
-    send (AppendReq { entry }) on sink ch;   // header mode: struct literal in parentheses
+fn replicate_entry(
+    sink ch: Chan[Send[AppendReq, Recv[AppendAck, End]]],
+    in entry: LogEntry,
+) -> AppendAck eff [Net] {
+    send (AppendReq { entry }) on sink ch; // header mode: struct literal in parentheses
     recv ack from sink ch;
     ch.close();
     ack
@@ -2275,28 +2273,34 @@ eff [Net] {
 ```
 ]
 
-==== Opt-In Rollback and Allocation-Free Tree Rewrites: `transact` (`std/txn`) and `morph` (`std/fip`)
+==== Opt-In Rollback and Allocation-Free Tree Rewrites: `transact` and `morph` (`@vesper-std/core::{txn,fip}`)
 
-Keep-writes is Vesper's default for `inout` across an abort (#link(<ch-4-3>)[Section 4.3]): callee writes stay in the caller's place. `transact` lets a caller ask for rollback instead, with one word, whenever the state is `copy`; the snapshot `let __snap = $p` is what checks `$p : copy`. `morph` makes `@fip` in-place constructor reuse (#link(<ch-12-4>)[Section 13.4]) direct for balanced trees and AST passes. It relies on the repetition hole and a `$..xs:pats` sequence hole from #link(<ch-2-2>)[Section 2.2].
+Keep-writes is Vesper's default for `inout` across an abort (#link(<ch-4-3>)[Section 4.3]): callee writes stay in the caller's place. `transact` lets a caller ask for rollback instead, with one word, whenever the state is `copy`; the snapshot `let __snap = $p` is what checks `$p : copy`. `morph` makes `@fip` in-place constructor reuse (#link(<ch-12-4>)[Section 13.4]) direct for balanced trees and AST passes using the repetition hole from #link(<ch-2-2>)[Section 2.2].
 
 #_compact-listing[
 ```vesper
 // 1. Opt-in rollback over keep-writes (`let __snap = $p` requires `$p : copy`):
-pub sugar transact : expr emits eff [Fail] {
+pub sugar transact: expr emits eff [Fail] {
     rule (transact inout $p:place $body:block) => {
         {
             let __snap = $p;
-            errdefer(_) { $p = __snap; }
-            $body
+            let __res = handle Fail in { Result::Ok($body) } with {
+                return(v)   => v,
+                raise(e, _) => Result::Err(e),
+            };
+            match __res {
+                Result::Ok(v)  => v,
+                Result::Err(e) => { $p = __snap; Fail::raise(e) }
+            }
         }
     }
 }
 
-// 2. Allocation-free `@fip` in-place variant rewrite:
-pub sugar morph : expr {
-    rule (morph sink $node:place { $( $Src:ident ( $..xs:pats ) => $Dst:ident ( $..ys:args ) ),* }) => {
-        match @vesper-alloc/fip::unpack_reuse(sink $node) {
-            $( ($Src($..xs), __slot) => @vesper-alloc/fip::place_in(sink __slot, $Dst($..ys)) ),*
+// 2. Allocation-free `@fip` in-place variant rewrite (`@vesper-std/core::fip`):
+pub sugar morph: expr {
+    rule (morph sink $node:place { $( $pat:pat => $body:expr ),+ $(,)? }) => {
+        match *$node {
+            $( $pat => Box::new($body) ),+
         }
     }
 }
@@ -2309,31 +2313,30 @@ transact inout bbr_model {
 ```
 ]
 
-==== Branchless Cryptography and Single-Write MMIO: `ct_if` (`std/vault`) and `modify_reg` (`std/silicon`)
+==== Branchless Cryptography and Single-Write MMIO: `ct_if` and `modify_reg` (`@vesper-std/core::{secret,silicon}`)
 
-Constant-time cryptography (#link(<ch-27>)[Chapter 30]) and bare-metal drivers (#link(<ch-24>)[Chapter 27]) both suffer when safe primitives force unreadable bit manipulation. `ct_if` evaluates both arms unconditionally, as constant-time code must, so each arm's effects always happen; only the selected value depends on the mask. `modify_reg` reads the register once, applies each field setter, and writes once; a register whose access type is `W1C` has no read-modify-write combinator, so the expansion fails to type-check on it.
+Constant-time cryptography (#link(<ch-27>)[Chapter 30]) and bare-metal drivers (#link(<ch-24>)[Chapter 27]) both suffer when safe primitives force unreadable bit manipulation. `ct_if` evaluates both arms unconditionally, as constant-time code must, so each arm's effects always happen; only the selected value depends on the mask. `modify_reg` reads the register once, applies each field setter, and writes once; a register whose access type is `W1C` has no `read_for_update` method, so the expansion fails to type-check on it.
 
 #_compact-listing[
 ```vesper
-// 1. Branchless secret selection inside `eff [ConstTime]` (no `brif` instructions):
-@lean_notation
-pub sugar ct_if : expr emits eff [ConstTime] {
+// 1. Branchless secret selection (`@vesper-std/core::secret`, no `brif` instructions):
+pub sugar ct_if: expr {
     rule (ct_if $mask:expr $then_b:block else $else_b:block) => {
         {
             let __t = $then_b;
             let __f = $else_b;
-            @vesper-vault/secret::ct_select($mask, __t, __f)
+            @vesper-std/core::secret::ct_select($mask, __t, __f)
         }
     }
 }
 
-// 2. Coalesced single-read, single-write MMIO bitfield update (rejects `W1C` registers):
-pub sugar modify_reg : stmt {
-    rule (modify_reg inout $reg:place { $( . $field:ident = $val:expr ),* } ;) => {
+// 2. Coalesced single-read, single-write MMIO bitfield update (`@vesper-std/core::silicon`):
+pub sugar modify_reg: stmt {
+    rule (modify_reg inout $reg:place { $( . $field:ident = $val:expr ),+ $(,)? };) => {
         {
-            let mut __word = @vesper-hw/mmio::RmwReg::read(in $reg);
-            $( __word = __word.$field($val); )*
-            @vesper-hw/mmio::RmwReg::write(inout $reg, __word);
+            let mut __word = ($reg).read_for_update();
+            $( __word = __word.$field($val); )+
+            ($reg).write(__word);
         }
     }
 }
@@ -2344,33 +2347,30 @@ modify_reg inout spi1.ctrl1 { .baud_div = 4, .master = 1, .spe = 1 };
 ```
 ]
 
-==== Checked Loop Invariants and Stream Comprehensions: `while ... invariant ... decreases` (`std/verify`) and `zset{...}` (`std/flux`)
+==== Checked Loop Invariants and Stream Comprehensions: `while ... invariant ... decreases` (`@vesper-std/verify`) and `zset{...}` (`@vesper/flux`)
 
-Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Bitwuzla verification conditions and Lean 4 `termination_by` proofs. The decorated loop shown here is a proposed extension of the core conditional loop (#link(<ch-2-2>)[Section 2.2]). The ghost checks have `@0` presence and erase in Stage 5A.
+Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Bitwuzla verification conditions and Lean 4 extraction obligations. The decorated loop extends the core conditional loop (#link(<ch-2-2>)[Section 2.2]). The ghost checks have `@0` presence and erase in Stage 5A.
 
 #_compact-listing[
 ```vesper
-// Checked loop invariant and strict well-founded variant (evaluated on continue edges too):
+// Checked loop invariant and strict well-founded variant (`@vesper-std/verify`):
 @lean_notation
-pub sugar while_verified : expr {
-    rule (while $cond:expr invariant $inv:expr decreases $v:expr $body:scope) => {
+pub sugar while_verified: expr {
+    rule (while $cond:expr invariant $inv:expr decreases $v:expr $body:block) => {
         {
-            let ghost _ = @std/verify::assert_ghost($inv);
+            let ghost _ = @vesper-std/verify::ghost_require($inv);
             loop {
                 if !($cond) { break; }
-                let ghost __v0: usize = $v;
-                let __step = $body;
-                if __step.continues_loop() {
-                    let ghost _ = @std/verify::assert_ghost($inv);
-                    let ghost _ = @std/verify::assert_lt_ghost($v, __v0);
-                }
-                __step.resume()
+                let ghost __v0 = $v;
+                $body;
+                let ghost _ = @vesper-std/verify::ghost_require($inv);
+                let ghost _ = @vesper-std/verify::ghost_decreases(__v0, $v);
             }
         }
     }
 }
 
-// Usage: no runtime overhead once ghosts erase; termination is checked in Bitwuzla and `Funs.lean`:
+// Usage: no runtime overhead once ghosts erase; termination is checked in Bitwuzla and Lean:
 while lo < hi
     invariant lo <= hi && hi <= table.len()
     decreases hi - lo
@@ -2384,90 +2384,104 @@ while lo < hi
 === 7.8 Readability Sugar Catalog
 <ch-6-read-sugar>
 
-The sugars in this section target the places where Vesper code is noisiest: resource scopes, formatting, literal data, pipelines, waiting, retries, folds, typestate changes, tests, and proof steps. Each one fits a slot defined by the disambiguation rules in #link(<ch-2-2>)[Section 2.2], and each declares the effects it introduces. Like #link(<ch-6-std-sugar>)[Sections 7.6] and #link(<ch-6-domain-sugar>)[7.7], this catalog is a design proposal. Infix word operators such as `r matches Ok(v)` are deliberately absent: the no-word-operators rule keeps parsing independent of imports, so variant tests use `guard let` or `match`.
+The sugars in this section target the places where Vesper code is noisiest: resource scopes, formatting, literal data, pipelines, waiting, retries, folds, typestate changes, tests, and proof steps. Each rule ships across `@vesper-std/{core,sugar,bytes,fmt,sync,verify}`, fits a slot defined by the disambiguation rules in #link(<ch-2-2>)[Section 2.2], and declares the effects it introduces. Infix word operators such as `r matches Ok(v)` are deliberately absent: the no-word-operators rule keeps parsing independent of imports, so variant tests use `guard let` or `match`.
 
 `@vesper-std/core::iter` defines the `count{ { pred } | p in src }` and `collect{ { proj }: T | p in src if { guard } }` tags. The optional guard runs before the projection. Each tag evaluates its source once and uses the ordinary `for` rules for binding `p`. Write `in inout src` to step a mutable stream place or `in sink src` to transfer ownership of a stream place to the comprehension. `count` uses a checked `u64` increment per match. `collect` returns a `ChunkSeq[T]` in iteration order.
 
 #figure(
   table(
-    columns: (19%, 30%, 18%, 33%),
+    columns: (23%, 27%, 18%, 32%),
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Slot*], [*What It Replaces*]),
-    [`std/control::holding`], [`holding f = File::open(p)? { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Generalizes the `@ lifo` guard form of #link(<ch-6-std-sugar>)[Section 7.6] to any `Release` value, released on every exit path.],
-    [`std/fmt::fmt`, `std/beacon::log`], [`fmt"lsn={lsn} len={n:x}"`, `log"replayed {count} pages"`], [`TaggedDelimExpr`], [Hand-written `Writer` call chains; `log` also checks `@pii` fields through `Telemetrable`.],
-    [`std/lit::hex`, `bytes`, `dur`, `ip`, `re`], [`hex"dead beef"`, `bytes"4KiB"`, `dur"5ms"`, `ip"10.0.0.1"`, `re"[a-z]+"`], [`TaggedDelimExpr`], [Byte-array test vectors, magic size constants, and runtime parsing of configuration literals; each is validated during expansion and becomes a constant.],
-    [`std/control::|>` placeholder], [`frame |> parse(_, in cfg) |?> validate(_)`], [`PipeExpr`], [Temporary bindings when the piped value is not the first argument.],
-    [`std/pulse::race`], [`race { r = recv(in ch) => ..., timeout 5.ms() => ... }`], [`ClauseSugarExpr` (`emits eff [Scope, Clock]`)], [Manual `Pulse::race` closures; cancellation of the losing arms stays visible at the call site.],
-    [`std/pulse::retry`], [`retry 3 backoff 10.ms() { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Counter loops with sleeps and error bookkeeping.],
-    [`std/iter::sum`, `max`, `any`, `all`], [`sum{ x * w | (x, w) in zip(a, b) }`], [`TaggedDelimExpr`], [Accumulator loops; each expands to one counted loop with no allocation.],
-    [`std/vector::lanes`], [`lanes v in xs { ... }`], [`ClauseSugarExpr`], [`VVec` strip-mining with a separate remainder loop.],
-    [`std/control::update`], [`update cfg { port = 80, tls = true }`], [`ClauseSugarExpr`], [Copy-and-assign sequences for `copy` configuration structs.],
-    [`std/typestate::transition`], [`transition inout conn from Handshake to Open { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Hand-threaded typestate rebinding in Prism and Warp connection machines.],
-    [`std/verify::assert`], [`assert len <= cap because lemma_bounded(in buf);`], [`TailSugarStmt` (`@lean_notation`)], [Unnamed assertions; the named lemma is passed to the solver and mirrors to Lean `by exact`.],
-    [`std/test::test`, `prop`], [`test "wal replay" { ... }`, `prop "roundtrip" for x: Frame { ... }`], [`ItemSugar`], [Test registration boilerplate; `prop` hooks into Crucible (#link(<ch-21>)[Chapter 22]) and Codex doctests (#link(<ch-19>)[Chapter 20]).],
+    [`@vesper-std/core::holding::holding`, `@vesper-std/sync::holding_lock`], [`holding f = File::open(p)? { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Generalizes the `@ lifo` guard form of #link(<ch-6-std-sugar>)[Section 7.6] to any `Release` value or `RawMutex`, released on every exit path.],
+    [`@vesper-std/fmt::fmt`, `@vesper-std/sugar::log`], [`fmt{ new; "lsn="; lsn }`, `log{ count }`], [`TaggedDelimExpr`], [Hand-written `Writer` call chains; `log` checks `@pii` redaction through `Telemetrable` under `eff [Trace]`.],
+    [`@vesper-std/bytes::lit::{hex, bytes, dur, ip, re}`], [`hex{ 0xde, 0xad }`, `bytes{ "4KiB" }`, `dur{ "5ms" }`, `ip{ 10, 0, 0, 1 }`, `re{ "[a-z]+" }`], [`TaggedDelimExpr`], [Byte-sequence vectors, IEC/SI size literals, durations, IPv4 octets, and bounded linear-time NFA matchers.],
+    [`@vesper-std/sugar::{pipe, pipe_try}`], [`frame |> parse(in cfg) |?> validate()`], [`PipeExpr` (`@lean_notation`)], [Nested call chains across pure (`|>`) and fallible (`|?>`) stages.],
+    [`@vesper-std/core::pulse::race`], [`race{ timeout 5.ms() => fb, primary => work() }`], [`TaggedDelimExpr` (`emits eff [Clock]`)], [Inline `Clock` deadline racing with local `Cancel` handling and explicit timeout fallback.],
+    [`@vesper-std/core::retry::retry`], [`retry 3 backoff dur{ "10ms" } { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Counted `Result` retry loops with `Clock::sleep` backoff between failed attempts.],
+    [`@vesper-std/core::iter::{sum, max, any, all}`], [`sum{ { x * w } | (x, w) in src }`], [`TaggedDelimExpr`], [Accumulator loops; each expands to one counted loop with no allocation.],
+    [`@vesper-std/sugar::lanes`], [`lanes v in xs { ... }`], [`TailSugarStmt`], [`Vec4` strip-mining across 4-element slices without manual chunk index arithmetic.],
+    [`@vesper-std/core::config::update`], [`update cfg { port: 80, tls: true }`], [`ClauseSugarExpr`], [Copy-and-assign sequences for `copy` configuration structs.],
+    [`@vesper-std/core::transition::transition`], [`transition inout conn from Handshake to Open { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Checked typestate transition assertion and state update on an `inout` place.],
+    [`@vesper-std/verify::assert_because`], [`assert len <= cap because lemma_bounded(in buf);`], [`TailSugarStmt` (`@lean_notation`)], [Assertions paired with an explicit proof witness, mirrored to Lean `Notations.lean`.],
+    [`@vesper-std/core::anvil::{test, prop}`], [`test wal_replay { ... }`, `prop roundtrip(x: Frame) { ... }`], [`ItemSugar`], [Test and property-check item declarations expanding to `pub fn` harnesses.],
   ),
   kind: table,
 )
 
 #_compact-listing[
 ```vesper
-// 1. Exit-aware resource scope over any `Release` value (`$body:scope`, Section 7.5):
-pub sugar holding : expr {
+// 1. Exit-aware resource scope over any `Release` value (`@vesper-std/core::holding`):
+pub sugar holding: expr {
     rule (holding $r:ident = $acquire:expr $body:scope) => {
         {
             let $r = $acquire;
             let __exit = $body;
-            @std/control::Release::release(sink $r);
+            $r.release();
             __exit.resume()
         }
     }
 }
 
-// 2. Bounded retry with backoff; the attempt count and delay stay at the call site:
-pub sugar retry : expr emits eff [Clock] {
-    rule (retry $n:expr backoff $delay:expr $body:block) => {
-        @std/pulse::retry_with_backoff($n, $delay, || $body)
+// 2. Bounded retry with backoff (`@vesper-std/core::retry`):
+pub sugar retry: expr emits eff [Clock] {
+    rule (retry $attempts:expr backoff $delay:expr $body:block) => {
+        {
+            let __max: u64 = $attempts;
+            let __wait: u64 = $delay;
+            let mut __k: u64 = 1;
+            loop {
+                match $body {
+                    Result::Ok(__v) => break Result::Ok(__v),
+                    Result::Err(__e) => {
+                        if __k >= __max { break Result::Err(__e); }
+                        perform @vesper-std/core::pulse::Clock.sleep(__wait);
+                        __k = wrapping_add(__k, 1);
+                    }
+                }
+            }
+        }
     }
 }
 
-// 3. A fold comprehension as a tagged literal (the tag touches its brace):
-pub sugar sum : tag {
-    rule (sum{ $e:expr | $p:pat in $src:expr }) => {
+// 3. A fold comprehension as a tagged literal (`@vesper-std/core::iter`):
+pub sugar sum: tag {
+    rule (sum{ $term:block | $p:pat in $src:expr }) => {
         {
-            let mut __acc = 0;
-            for $p in $src { __acc += $e; }
+            let mut __acc: u64 = 0;
+            for $p in $src { __acc = __acc + $term; }
             __acc
         }
     }
 }
 
 // Usage:
-fn replay_segment(in path: Path, in cfg: WalCfg) -> u64 eff [Storage, Clock, Fail[IoErr]] {
+fn replay_segment(in path: Path, in cfg: WalCfg) -> u64 eff [Storage, Clock, Trace, Fail[IoErr]] {
     holding f = File::open(in path)? {
-        let hdr = f.read_header()? |?> validate(_, in cfg);
+        let hdr = f.read_header()? |?> validate(in cfg);
         assert hdr.len <= cfg.max_segment because lemma_segment_bounded(in hdr);
-        let pages = retry 3 backoff dur"10ms" { f.read_pages(in hdr) };
-        log"replayed {pages.len()} pages from {path}";
-        sum{ p.checksum | p in pages }
+        let pages = retry 3 backoff dur{ "10ms" } { f.read_pages(in hdr) }?;
+        log{ pages.len() };
+        sum{ { p.checksum } | p in pages }
     }
 }
 
-test "replay rejects truncated segments" {
-    let bytes = hex"5653 5031 0000 00ff";
+test replay_rejects_truncated_segments {
+    let bytes = hex{ 0x56, 0x53, 0x50, 0x31, 0x00, 0x00, 0x00, 0xff };
     assert replay_bytes(in bytes).is_err() because lemma_truncation_detected(in bytes);
 }
 ```
 ]
 
-The usage above shows how the rules keep these forms apart: `log"..."`, `hex"..."`, `dur"..."`, and `sum{` are tags because they touch their delimiters; `holding f = ... {` and `retry 3 backoff ... {` are clause forms whose headers end at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test "..." {` is an item because a `LowerIdent` cannot begin a core item.
+The usage above shows how the rules keep these forms apart: `log{...}`, `hex{...}`, `dur{...}`, and `sum{...}` are tags because they touch their opening braces; `holding f = ... {` and `retry 3 backoff ... {` are clause forms whose headers end at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test replay_rejects_truncated_segments {` is an item because a `LowerIdent` cannot begin a core item.
 
 
 === 7.9 Trait Solver, Enforester, and Hygiene Engine (`@vesper/pact`, `packages/vesper-forge-engine`, and `packages/vesper-sugar`)
 <ch-6-5>
 
-The trait solver `@vesper/pact` (`packages/vesper-pact`) runs its tabled goal evaluation, Covered-First Orphan Rule check, and `ModelBrand` discrimination in Vesper. The skeletal enforester, scope-set hygiene engine, `[T-MacroConfinement]` verifier, and `[WF-SugarPass]` checker are in `packages/vesper-forge-engine` and `packages/vesper-sugar`, while the Wasm macro host (`vesper-forge-runner` and `vesper-loom-sandbox`) invokes Wasmtime's C API directly through `.vsys` bindings.
+The trait solver `@vesper/pact` (`packages/vesper-pact`) runs its tabled goal evaluation, Covered-First Orphan Rule check, and `ModelBrand` discrimination in Vesper. The skeletal enforester, scope-set hygiene engine, `[T-MacroConfinement]` verifier, `[WF-SugarPass]` checker, and `vesper forge wasm` component-expansion pipeline live in `packages/vesper-forge-engine`, `packages/vesper-cli-engine-commands`, and `packages/vesper-sugar`, while the Wasm macro host (`vesper-forge-runner` and `vesper-loom-sandbox`) invokes Wasmtime's C API directly through `.vsys` bindings and Vesper-ported ABI kernels.
 
-Across the self-hosted implementation, `@vesper/check-pact` (`packages/vesper-check-pact`) canonicalizes type and effect variables into de Bruijn slots for SLG tabled goal resolution, enforces the Covered-First Orphan Rule on canonical `impl` declarations, and stamps lexical `ModelBrand` identities onto ordered and hashed collections. In parallel, `packages/vesper-sugar` and `packages/vesper-forge-engine` check `[WF-SugarPass]` pass-mode floors before expansion, track Flatt/Lean 4 `ScopeSet` mark subsets for two-way identifier hygiene, and audit every newly introduced `DefId` against `macro_emits_effects` and the caller's `capability_ceiling` (`[T-MacroConfinement]`).
+Across the self-hosted implementation, `@vesper/check-pact` (`packages/vesper-check-pact`) canonicalizes type and effect variables into de Bruijn slots for SLG tabled goal resolution, enforces the Covered-First Orphan Rule on canonical `impl` declarations, and stamps lexical `ModelBrand` identities onto ordered and hashed collections. In parallel, `packages/vesper-sugar` and `packages/vesper-forge-engine` check `[WF-SugarPass]` pass-mode floors before expansion, track Flatt/Lean 4 `ScopeSet` mark subsets for two-way identifier hygiene, emit companion Lean 4 `Notations.lean` rules for `@lean_notation` sugars, and audit every newly introduced `DefId` against `macro_emits_effects` and the caller's `capability_ceiling` (`[T-MacroConfinement]`).
 
 = Part II. Compiler Architecture, Verification, Bootstrap, and Governance
 <part-2>
@@ -11716,6 +11730,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For address-dependent sequences, selection requires space for payloads and padding. Successful steps preserve alignment and nonoverlap. The generated continuation prelude agrees with the fused execution. With positive alignment, exhaustion charges the completed prefix.],
   [#_evidence("AnvilIntegrationSafety", "permits_iff", "transitive_confinement", "empty_grant_blocks_emission", "mount_chain_exact", "resource_limits_exact", "admitted_usage_bounded")],
   [Finite expansion chains stay within the modeled grant. Mount agreement and numerical limits assume faithful host enforcement.],
+  [#_evidence("AnvilIntegrationSafety", "grant_table_construction_exact", "host_step_preserves_lifecycle", "host_trace_preserves_lifecycle", "abandoned_or_open_never_parents_child", "unified_authority_boundary", "editor_boundary_zero_authority")],
+  [Below the absence sentinel, the encoded grant table accepts exactly declared authority or effect grants. Host expansion steps preserve monotonic lifecycle phases and reject unfinished parents, and one transitive authority boundary confines build steps, macro expansions, zero-authority editor invocations, and runtime execution.],
   [#_evidence("ForgeCorrespondence", "emitted_limits")],
   [The extracted Forge limit check accepts precisely the allowed seven pairs of bounds and required nonzero inputs.],
   [#_evidence("ForgeCorrespondence", "emitted_growth")],
@@ -11878,6 +11894,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The three emitted resolver writers append their record words after the host's fixed header.],
   [#_evidence("ForgeCorrespondence", "binder_cursor", "reference_cursor", "skip_operation", "resolver_cursor", "stream_cursor", "header_updates", "stream_result")],
   [The decoder crosses each record boundary in a valid mixed stream. Its operation list supplies the generated origins and token positions for the gate.],
+  [#_evidence("ForgeCorrespondence", "begin_rejects_unfinished_parent", "forge_boundary_confinement")],
+  [The extracted expansion-entry check rejects any nested invocation whose parent is open or abandoned, and composes with the unified authority boundary across build, macro, editor, and runtime stages.],
   [#_evidence("ExportCorrespondence", "identity_exact", "layout_exact", "read_at", "opened", "fueled", "scan", "matches_all", "offsets")],
   [For slice lengths representable by the target word, the opened loop and its fuelled companion agree. They accept exactly equal offset arrays with every offset at most the payload size.],
   [#_evidence("ExportCorrespondence", "offsets_injective", "comparison", "checked_client")],

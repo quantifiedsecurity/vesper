@@ -76,6 +76,10 @@ const U_OPERATION: u8 = 13;
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const U128_WORD_COUNT: u64 = 2;
+// Reserve the body buffer before entering the per-function rewind loop.
+const BODY_FLOOR: u64 = 16 * 1024 * 1024;
+const BODY_GROWTH: u64 = 8 * 1024 * 1024;
+const BODY_BYTES_PER_FUNCTION: u64 = 3072;
 const TABLE_PREFIX: Str = "$table$";
 const NEGATION_OPERATOR: Str = "-";
 const F32_SIGN_BIT: u64 = 2147483648;
@@ -120,6 +124,9 @@ impl L {
         let cached = u64_at(in self.tables, w(callee));
         if cached != 0 {
             return ((cached -% 1));
+        }
+        if self.needs_binding() {
+            return 0;
         }
         let mut rest = ChunkSeq::new[u8]();
         for i in TABLE_PREFIX.len()..self.ctx.names.size(callee) {
@@ -443,26 +450,26 @@ impl L {
         let mut callers = checkout(inout self.cur_fn.work.ids);
         let mut next = checkout(inout self.cur_fn.work.words);
         let mut pending = checkout(inout self.cur_fn.work.ids);
-        for fn_index in 0..self.ctx.ir.program.fn_count() {
-            let row = self.ctx.ir.program.function(fn_index);
+        for row in self.ctx.ir.program.fns.as_slice() {
             let name = w(row.name);
             if self.heap_movers.try_get(name).unwrap_or(1) != 0 {
                 continue;
             }
-            for block_index in 0..row.bc {
-                let blk = self.ctx.ir.program.block(add(row.b0, block_index));
-                for ii in 0..blk.ic {
-                    let instr = self.ctx.ir.program.inst(add(blk.i0, ii));
+            for blk in self.ctx.ir.program.blocks[row.b0..(row.b0 +% row.bc)] {
+                for instr in self.ctx.ir.program.insts[blk.i0..(blk.i0 +% blk.ic)] {
                     if instr.op == Op::Call {
                         let callee = n32(self.ctx.ir.word(instr.a));
-                        if self.moves_heap(callee) {
+                        // A reverse edge is installed only for a name
+                        // already known not to be a heap primitive.
+                        let head = u64_at(in heads, w(callee));
+                        if head == 0 && self.moves_heap(callee) {
                             if self.heap_movers.try_get(name).unwrap_or(1) == 0 {
                                 let marked = self.heap_movers.try_set(name, 1);
                                 pending.push(row.name);
                             }
                         } else if w(callee) < name_count {
                             callers.push(row.name);
-                            next.push(u64_at(in heads, w(callee)));
+                            next.push(head);
                             let linked = heads.try_set(w(callee), callers.len());
                         }
                     }
@@ -890,6 +897,7 @@ impl L {
             eq_pending,
             hcap_name,
             hcap_off,
+            plan.insts,
             strings,
             tables,
             trampolines,
@@ -900,9 +908,12 @@ impl L {
         let m_vals = (self.builder.vals.len() +% 16384);
         let m_funcs = (self.builder.funcs.len() +% 8192);
         let m_data = (self.builder.data.len() +% 524288);
-        let mut m_bodies = 16777216;
-        if self.builder.bodies.len() >= 16000000 {
-            m_bodies = (self.builder.bodies.len() +% 8388608);
+        let mut m_bodies = self.plan.insts.len() *% BODY_BYTES_PER_FUNCTION;
+        if m_bodies < BODY_FLOOR {
+            m_bodies = BODY_FLOOR;
+        }
+        if self.builder.bodies.len() >= m_bodies {
+            m_bodies = self.builder.bodies.len() +% BODY_GROWTH;
         }
         let m_eq = (self.eq.len() +% 8192);
         let m_eqp = (self.eq_pending.len() +% 2048);
@@ -918,7 +929,7 @@ impl L {
         self.builder.vals.reserve(m_vals);
         self.builder.funcs.reserve(m_funcs);
         self.builder.data.reserve(m_data);
-        self.builder.bodies.reserve(m_bodies);
+        self.builder.bodies.reserve(m_bodies -% self.builder.bodies.len());
         self.eq.reserve(m_eq);
         self.eq_pending.reserve(m_eqp);
         self.trampolines.reserve(m_tramp);
@@ -1195,12 +1206,15 @@ impl L {
     // The module's state cells are `MEMORY_CELL_COUNT` globals created at the
     // first use: `cell` picks one at run time (a ladder of `if`s, as the cells are few).
     fn cell_select(
-        inout self.{builder.globals, cur_fn.code.bytes, cur_fn.code.count, memory_cells},
+        inout self.{builder.globals, cur_fn.code.bytes, cur_fn.code.count, memory_cells, emission},
         cell: u32,
         store: bool,
         slot: u32,
     ) {
         if self.memory_cells == NONE32 {
+            if self.needs_binding() {
+                return;
+            }
             for i in 0..MEMORY_CELL_COUNT {
                 let created = self.builder.global(0);
                 if i == 0 {
@@ -1333,6 +1347,7 @@ pub fn dummy_l(known: Known, syms: Syms) -> L eff [Fail[WErr]] {
 
 pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
     let L {
+        emission,
         ctx,
         plan,
         builder,
@@ -1446,6 +1461,7 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         text,
     };
     let fresh_lowerer = L {
+        emission,
         ctx: fresh_ctx,
         plan,
         builder: fresh_builder,

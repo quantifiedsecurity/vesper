@@ -48,6 +48,43 @@ def mock_wasmtime(ctx, cwd, tool, argv):
         equal(ctx.std.fs.exists(output), False)
         write_bytes(ctx, output, ctx.std.fs.open(root_path(cwd, argv[1])).read())
         return 0
+    if argv[0] == "--dir":
+        equal(argv[1], cwd.rpartition("/")[0] + "=.")
+        mode = ctx.std.env.var(_MODE)
+        work = cwd + "/worker scratch/"
+        directory = work
+        matrix = mode in ["worker-matrix", "worker-width-wasm", "worker-width-symbols"]
+        if matrix:
+            width = [arg.split("=")[1] for arg in argv if arg.startswith("VESPER_STAGE2_JOBS=")][0]
+            directory += "threads-" + width + "/"
+        equal(argv[3], directory.removesuffix("/") + "=/out")
+        follow = "--next-stage" if mode == "worker-edit" or matrix else "--rebuild"
+        equal(argv[-8:], [
+            follow, directory + "stage2.wasm", "/out/stage3.wasm", "--report",
+            work + "builder.wasm", "packages/vesper-stage2", "/out/stage2.wasm", "main",
+        ])
+        source = argv[-4]
+        for filename in ["stage2.wasm", "stage3.wasm"]:
+            output = directory + filename
+            equal(any([ctx.std.fs.exists(output + suffix) for suffix in ["", ".err.txt", ".stage", ".syms"]]), False)
+            if mode == "worker-diagnostic" or (mode == "worker-stage3-diagnostic" and filename == "stage3.wasm"):
+                ctx.std.fs.write(output + ".err.txt", "worker failed on " + filename)
+                return 2
+            if mode == "worker-stage2-mismatch" or (mode == "worker-mismatch" and filename == "stage3.wasm"):
+                write_bytes(ctx, output, bytes("changed"))
+                return 2 if filename == "stage2.wasm" else 0
+            if (mode == "worker-edit" or (mode == "worker-width-wasm" and width == "2")) and filename == "stage2.wasm":
+                write_bytes(ctx, output, bytes("edited compiler"))
+            else:
+                write_bytes(ctx, output, ctx.std.fs.open(source).read())
+            bad_symbols = (mode == "worker-bad-symbols" and filename == "stage2.wasm") or (mode == "worker-final-symbols" and filename == "stage3.wasm")
+            if mode == "worker-width-symbols" and width == "4":
+                bad_symbols = True
+            ctx.std.fs.write(output + ".syms", "changed" if bad_symbols else "symbols")
+            source = output
+        if mode == "worker-error":
+            return 2
+        return 0
     equal(argv[0], "run")
     preopens = [argv[index + 1] for index, value in enumerate(argv) if value == "--dir"]
     equal(preopens[0], cwd.rpartition("/")[0] + "::.")
@@ -63,11 +100,14 @@ def mock_wasmtime(ctx, cwd, tool, argv):
     elif mode == "wasmtime-failure":
         return 43
     else:
-        data = bytes("changed") if mode == "different" else ctx.std.fs.open(root_path(cwd, argv[-4])).read()
+        changed = mode == "different"
+        data = bytes("changed") if changed else ctx.std.fs.open(root_path(cwd, argv[-4])).read()
         write_bytes(ctx, output, data)
+        if "VESPER_STAGE2_SYMS=1" in argv:
+            ctx.std.fs.write(output + ".syms", "symbols")
     return 0
 
-def _modes(ctx, workspace, launcher, run):
+def _modes(ctx, workspace, launcher, run, native = False):
     root, cwd = workspace.root, workspace.cwd
     env = dict(launcher, VESPER_FIXTURE_CASE = "wasmtime-modes", WASMTIME_BIN = "../bin/wt", WASMTIME = "/unused",
                VESPER_STAGE2_SYMS = "", VESPER_ALLOW_UNPINNED_WASMTIME = "", TEST_WASMTIME_VERSION = "", TEST_STAGE2_MODE = "")
@@ -102,6 +142,56 @@ def _modes(ctx, workspace, launcher, run):
         equal(args[-3:], ["packages/vesper-stage2", "/out/stage3.wasm", "main"])
         contains("VESPER_STAGE2_SYMS=1", args)
     contains("fixed-point mismatch", run(["verify", "input wasm.wasm"], 1, dict(env, TEST_STAGE2_MODE = "different")).stderr)
+    if native:
+        ctx.std.fs.copy(launcher["VESPER_FIXTURE_LAUNCHER"], cwd + "/wt")
+        ctx.std.fs.set_permissions(cwd + "/wt", 0o755)
+        worker_env = dict(
+            env,
+            VESPER_STAGE2_RUNNER = cwd + "/wt",
+            VESPER_STAGE2_CACHE = "1",
+            VESPER_STAGE2_HUGE_PAGES = "1",
+            VESPER_STAGE2_SAMPLE_MS = "",
+        )
+        worker_args = ["worker-bootstrap", "input wasm.wasm", "4", "worker scratch"]
+        run(["worker-bootstrap", "input wasm.wasm", "0"], 2, worker_env)
+        reuse = ["worker-bootstrap", "--reuse", "4", "worker scratch"]
+        contains("--reuse needs", run(reuse, 2, worker_env).stderr)
+        for width in ["1", "2", "4"]:
+            args = worker_args[:2] + [width, worker_args[3]]
+            contains(width + " total threads", run(args, 0, worker_env).stdout)
+            runs = [json.decode(line) for line in ctx.std.fs.read_to_string(log).splitlines()[-3:]]
+            equal("VESPER_STAGE2_THREADS=3" in runs[0], False)
+            contains("VESPER_STAGE2_THREADS=3", runs[1])
+            contains("--report", runs[2])
+            contains("--cache", runs[2])
+            contains("--huge-pages", runs[2])
+            contains("VESPER_STAGE2_THREADS=3", runs[2])
+            contains("VESPER_STAGE2_JOBS=" + width, runs[2])
+        before = len(ctx.std.fs.read_to_string(log).splitlines())
+        contains("4 total threads", run(reuse, 0, dict(worker_env, TEST_STAGE2_MODE = "worker-edit")).stdout)
+        equal(len(ctx.std.fs.read_to_string(log).splitlines()), before + 1)
+        equal(ctx.std.fs.read_to_string(cwd + "/worker scratch/stage3.wasm"), "edited compiler")
+        matrix = ["worker-bootstrap", "--reuse", "all", "worker scratch"]
+        sampled = dict(worker_env, TEST_STAGE2_MODE = "worker-matrix", VESPER_STAGE2_SAMPLE_MS = "150", VESPER_STAGE2_CACHE = "0", VESPER_STAGE2_HUGE_PAGES = "0")
+        contains("Identical Wasm and symbols", run(matrix, 0, sampled).stdout)
+        runs = [json.decode(line) for line in ctx.std.fs.read_to_string(log).splitlines()[-3:]]
+        for i, width in enumerate(["1", "2", "4"]):
+            contains("VESPER_STAGE2_JOBS=" + width, runs[i])
+            equal(runs[i][4:6], ["--sample-ms", "150"])
+            equal("--cache" in runs[i], False)
+            equal("--huge-pages" in runs[i], False)
+        for mode in ["worker-width-wasm", "worker-width-symbols"]:
+            contains("worker count mismatch", run(matrix, 1, dict(worker_env, TEST_STAGE2_MODE = mode)).stderr)
+        contains("needs the worker host", run(matrix, 2, dict(env, VESPER_STAGE2_RUNNER = "../missing")).stderr)
+        contains("--reuse needs", run(reuse, 2, dict(env, VESPER_STAGE2_RUNNER = "../missing")).stderr)
+        contains("worker bootstrap failed", run(worker_args, 1, dict(worker_env, TEST_STAGE2_MODE = "worker-error")).stderr)
+        contains("worker failed on stage2.wasm", run(worker_args, 1, dict(worker_env, TEST_STAGE2_MODE = "worker-diagnostic")).stderr)
+        contains("worker failed on stage3.wasm", run(worker_args, 1, dict(worker_env, TEST_STAGE2_MODE = "worker-stage3-diagnostic")).stderr)
+        contains("between builder and stage 2", run(worker_args, 1, dict(worker_env, TEST_STAGE2_MODE = "worker-stage2-mismatch")).stderr)
+        contains("fixed-point mismatch", run(worker_args, 1, dict(worker_env, TEST_STAGE2_MODE = "worker-mismatch")).stderr)
+        for mode in ["worker-bad-symbols", "worker-final-symbols"]:
+            contains("symbol mismatch", run(worker_args, 1, dict(worker_env, TEST_STAGE2_MODE = mode)).stderr)
+        contains("building serially", run(worker_args, 0, dict(env, VESPER_STAGE2_RUNNER = "../missing")).stderr)
     # The core modes: the seed builds stage A (and stage B), which builds the
     # package; each run names its source and package as the last arguments.
     write_fixture(ctx, root + "/bootstrap/stage2-seed/stage2.wasm", "seed bytes")
@@ -112,6 +202,7 @@ def _modes(ctx, workspace, launcher, run):
     equal([args[-4] for args in runs[1:]], [cwd + "/exe scratch/stage2_a.wasm", cwd + "/exe scratch/stage2_b.wasm"])
     for args in runs:
         contains("VESPER_STAGE2_HEAP_PAGES=262144", args)
+        contains("memory-reservation=17179869184", args)
     equal(ctx.std.fs.read_to_string(cwd + "/exe out/core.wasm"), "seed bytes")
     result = run(["core", "packages/vesper-tour", "core out/tour.wasm", "core scratch"], 0, env)
     equal(result.stdout, cwd + "/core out/tour.wasm\n")
@@ -175,7 +266,7 @@ def _test(ctx):
     def native(options, status, env):
         return invoke_fixture(ctx, ["bootstrap", "stage2", "--"] + options, workspace.cwd, status, env)
 
-    _modes(ctx, workspace, launcher, native)
+    _modes(ctx, workspace, launcher, native, native = True)
     _discovery(ctx, workspace, launcher, native)
     _installer(ctx, workspace, launcher)
     pwsh = ctx.std.process.which("pwsh")

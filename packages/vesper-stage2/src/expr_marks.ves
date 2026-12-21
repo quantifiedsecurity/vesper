@@ -1,0 +1,55 @@
+// Dense expression IDs make one bit per method or checked policy call
+// sufficient. The vectors never grow after the per-function rewind mark.
+// Workers may mark the same expression. A word-wise union preserves both.
+use @vesper/check-data::util::{n32, u64_at};
+
+pub const BITS_PER_WORD: u64 = 64;
+
+pub fn mark_words(expressions: u64) -> u64 {
+    (expressions +% (BITS_PER_WORD -% 1)) / BITS_PER_WORD
+}
+
+fn mask(id: u64) -> u64 {
+    wrapping_shl_u64(1, n32(id % BITS_PER_WORD))
+}
+
+pub fn mark(inout words: ChunkSeq[u64], id: u64) {
+    let i = id / BITS_PER_WORD;
+    if i < words.len() {
+        let row = u64_at(in words, i);
+        let _ = words.try_set(i, row | mask(id));
+    }
+}
+
+pub fn marked(in words: ChunkSeq[u64], id: u64) -> bool {
+    (u64_at(in words, id / BITS_PER_WORD) & mask(id)) != 0
+}
+
+pub fn merge_marks(inout dest: ChunkSeq[u64], in src: ChunkSeq[u64]) {
+    for i in 0..src.len() {
+        let bits = u64_at(in src, i);
+        if bits != 0 {
+            let combined = u64_at(in dest, i) | bits;
+            let _ = dest.try_set(i, combined);
+        }
+    }
+}
+
+test {
+    fn test_worker_marks_share_a_word_and_cross_a_word_boundary() -> bool {
+        let mut a = ChunkSeq::new[u64]();
+        let mut b = ChunkSeq::new[u64]();
+        a.resize(mark_words(66), 0);
+        b.resize(mark_words(66), 0);
+        mark(inout a, 63);
+        mark(inout b, 0);
+        mark(inout b, 64);
+        merge_marks(inout a, in b);
+        marked(in a, 0)
+            && marked(in a, 63)
+            && marked(in a, 64)
+            && !marked(in a, 65)
+            && !marked(in a, 128)
+            && mark_words(0) == 0
+    }
+}

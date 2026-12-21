@@ -108,10 +108,11 @@ acknowledgement from the I/O boundary. The grammar, production lowering,
 hardware completion guarantees, detachment timing and quarantine admission
 bounds are open.
 
-**Macros (Chapter 7).** Forge checks mount grants and cached requests, and
-`ForgeCorrespondence` proves the invocation gate given host status. Host state
-transitions, table construction and one authority boundary through
-transitive builds, macros, editor invocations and execution are not proved.
+**Macros (Chapter 7).** Forge checks mount grants and cached requests;
+`AnvilIntegrationSafety` proves grant-table construction, host expansion
+lifecycle transitions, and the unified authority boundary across builds,
+macros, zero-authority editor invocations, and runtime execution, while
+`ForgeCorrespondence` connects those bounds to the extracted invocation gate.
 Macro provenance and FFI authority need further evidence.
 
 ## Part II: compiler, verification and packages (Chapters 8–12)

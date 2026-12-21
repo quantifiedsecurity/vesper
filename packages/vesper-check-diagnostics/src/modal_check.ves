@@ -1,21 +1,50 @@
-use @vesper/ast::{Ast, EX_BLOCK, ExprNode, expr_at, list_at, list_len, none};
+use @vesper/ast::{
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_NAME,
+    ExprNode,
+    MODE_SPEC_TYPE_NAME,
+    PAT_CONSTRUCTOR,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    type_at,
+};
+use @vesper/check-collect::name_text;
+use @vesper/check-data::names::region_handle_name;
 use @vesper/check-data::types::TyPass;
-use @vesper/check-data::util::{copy_seq, n32, stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::util::{copy_seq, n32, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at};
 use @vesper/front::parse::{MODE_CONTENDED_BIT, MODE_LIFO_BIT};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
-use self::ghost::erased;
+use self::ghost::{EX_STRUCT, erased};
 use self::ghost_purity::{check_proof_calls, ghost_result_of_runtime, pure_signature};
 use self::ghost_transfer::ProofTarget;
 use self::index_binders::{generic_name, index_type};
-use self::modal_flow::visit;
+use self::modal_flow::{EX_CLOSURE, visit};
 use self::modal_graph::{graph_of, index_names};
 use self::modal_signatures::typed_contract;
 use self::modal_state::{Flow, Local, ProofCall, bind, fail, scoped_facts, scoped_type, typed};
-use self::modal_storage::check_storage;
+use self::modal_storage::{adt_has_field_annotation, check_storage};
 use self::modal_types::{abstract_bits, compatible, conflict, requirements};
 use self::modal_usage::{Obligation, exhaust};
-use self::modes_4axis::{ERASED, annotation};
-use self::unknown_types::{fn_node, param_node};
+use self::modes_4axis::{
+    ERASED,
+    RESTRICTED,
+    annotation,
+    base_type,
+    has_ghost,
+    needs_capsule,
+    symbol,
+};
+use self::unknown_types::{adt_node, fn_node, param_node, stmt_node, variant_node};
 
 // The tail of `body` when the function returns a ghost value from runtime
 // code, else none.
@@ -36,6 +65,420 @@ const NO_HEAP_MARK: u64 = 0;
 // garbage, the heap is reset to the mark taken on entry, and the copies are
 // copied back down, as `check_exprs_from` does for the typing of a module.
 const MODAL_COMPACT_BYTES: u64 = 268435456;
+
+// Minimum function count before building the per-function modal relevance
+// filter for non-ghost, non-capsule graphs.
+const MODAL_FILTER_MIN_FNS: u64 = 64;
+const VARIANT_SEPARATOR: Str = "::";
+
+fn copy_bools(in rows: Slice[bool]) -> ChunkSeq[bool] {
+    let mut r#out = ChunkSeq::with_capacity[bool](rows.len());
+    for i in 0..rows.len() {
+        r#out.push(rows.try_get(i).unwrap_or(false));
+    }
+    r#out
+}
+
+fn sym_is_modal(in modal_sym: Slice[bool], sym: u32) -> bool {
+    sym != none() && modal_sym.try_get(widen_u64(sym)).unwrap_or(false)
+}
+
+fn mark_sym(inout modal_sym: ChunkSeq[bool], sym: u32) {
+    if sym != none() {
+        let idx = widen_u64(sym);
+        if idx < modal_sym.len() {
+            modal_sym.try_set(idx, true);
+        }
+    }
+}
+
+// Scalar accessors release the underlying AST record before returning so
+// whole-arena filter scans allocate no heap memory.
+fn type_kind_at(in a: Ast, id: u32) -> u8 {
+    type_at(in a, id).kind
+}
+
+fn type_a_at(in a: Ast, id: u32) -> u32 {
+    type_at(in a, id).a
+}
+
+fn type_b_at(in a: Ast, id: u32) -> u32 {
+    type_at(in a, id).b
+}
+
+fn fn_name_at(in a: Ast, i: u64) -> u32 {
+    fn_node(in a, n32(i)).name
+}
+
+fn fn_result_at(in a: Ast, i: u64) -> u32 {
+    fn_node(in a, n32(i)).result
+}
+
+fn fn_params_at(in a: Ast, i: u64) -> u32 {
+    fn_node(in a, n32(i)).params
+}
+
+fn fn_generics_at(in a: Ast, i: u64) -> u32 {
+    fn_node(in a, n32(i)).generics
+}
+
+fn fn_body_at(in a: Ast, i: u64) -> u32 {
+    fn_node(in a, n32(i)).body
+}
+
+fn fn_start_at(in a: Ast, i: u64) -> u32 {
+    fn_node(in a, n32(i)).start
+}
+
+fn fn_end_at(in a: Ast, i: u64) -> u32 {
+    fn_node(in a, n32(i)).end
+}
+
+fn param_ty_at(in a: Ast, id: u32) -> u32 {
+    param_node(in a, id).ty
+}
+
+fn expr_kind_at(in a: Ast, i: u64) -> u8 {
+    expr_at(in a, n32(i)).kind
+}
+
+fn expr_a_at(in a: Ast, i: u64) -> u32 {
+    expr_at(in a, n32(i)).a
+}
+
+fn expr_b_at(in a: Ast, i: u64) -> u32 {
+    expr_at(in a, n32(i)).b
+}
+
+fn expr_start_at(in a: Ast, id: u32) -> u32 {
+    expr_at(in a, id).start
+}
+
+fn expr_end_at(in a: Ast, id: u32) -> u32 {
+    expr_at(in a, id).end
+}
+
+fn stmt_ty_at(in a: Ast, i: u64) -> u32 {
+    stmt_node(in a, n32(i)).ty
+}
+
+fn stmt_value_at(in a: Ast, i: u64) -> u32 {
+    stmt_node(in a, n32(i)).value
+}
+
+fn pat_kind_at(in a: Ast, i: u64) -> u8 {
+    pat_at(in a, n32(i)).kind
+}
+
+fn pat_a_at(in a: Ast, i: u64) -> u32 {
+    pat_at(in a, n32(i)).a
+}
+
+fn pat_start_at(in a: Ast, i: u64) -> u32 {
+    pat_at(in a, n32(i)).start
+}
+
+fn pat_end_at(in a: Ast, i: u64) -> u32 {
+    pat_at(in a, n32(i)).end
+}
+
+fn adt_name_at(in a: Ast, k: u64) -> u32 {
+    adt_node(in a, k).name
+}
+
+fn adt_variants_at(in a: Ast, k: u64) -> u32 {
+    adt_node(in a, k).variants
+}
+
+fn variant_name_at(in a: Ast, id: u32) -> u32 {
+    variant_node(in a, id).name
+}
+
+fn is_region_handle_sym(in a: Ast, i: u64) -> bool {
+    let text = name_text(in a, n32(i));
+    region_handle_name(in text.as_str())
+}
+
+fn bound_owner_at(in a: Ast, i: u64) -> u32 {
+    match a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
+        Option::Some(b) => b.owner,
+        Option::None => none(),
+    }
+}
+
+fn alias_name_at(in a: Ast, k: u64) -> u32 {
+    match a.type_aliases.at(k) {
+        Option::Some(alias) => alias.name,
+        Option::None => none(),
+    }
+}
+
+fn impl_ty_at(in a: Ast, k: u64) -> u32 {
+    match a.impls.at(k) {
+        Option::Some(item) => item.ty,
+        Option::None => none(),
+    }
+}
+
+fn impl_generics_at(in a: Ast, k: u64) -> u32 {
+    match a.impls.at(k) {
+        Option::Some(item) => item.generics,
+        Option::None => 0,
+    }
+}
+
+fn impl_methods_at(in a: Ast, k: u64) -> u32 {
+    match a.impls.at(k) {
+        Option::Some(item) => item.methods,
+        Option::None => 0,
+    }
+}
+
+fn qualified_variant_sym(in a: Ast, adt_name: u32, var_name: u32) -> u32 {
+    let mut full = name_text(in a, adt_name);
+    let short = name_text(in a, var_name);
+    full.push_str(in VARIANT_SEPARATOR);
+    full.push_str(in short.as_str());
+    symbol(in a, full.as_str())
+}
+
+fn type_is_modal(in a: Ast, in modal_sym: Slice[bool], ty: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    if annotation(in a, ty) != 0 {
+        return true;
+    }
+    let base = base_type(in a, ty);
+    let kind = type_kind_at(in a, base);
+    if kind == TYPE_FUNCTION {
+        return true;
+    }
+    if kind == TYPE_NAMED {
+        if sym_is_modal(in modal_sym, type_a_at(in a, base)) {
+            return true;
+        }
+        let args = type_b_at(in a, base);
+        for i in 0..list_len(in a, args) {
+            if type_is_modal(in a, in modal_sym, list_at(in a, args, i)) {
+                return true;
+            }
+        }
+    } else if kind == TYPE_TUPLE {
+        let elems = type_a_at(in a, base);
+        for i in 0..list_len(in a, elems) {
+            if type_is_modal(in a, in modal_sym, list_at(in a, elems, i)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mark_enclosing(
+    in fn_starts: Slice[u32],
+    in fn_ends: Slice[u32],
+    inout relevant: ChunkSeq[bool],
+    inout last_fn: u64,
+    start: u32,
+    end: u32,
+) -> bool {
+    if start == 0 && end == 0 {
+        return false;
+    }
+    let n = fn_starts.len();
+    if last_fn < n {
+        let s = fn_starts.try_get(last_fn).unwrap_or(0);
+        let e = fn_ends.try_get(last_fn).unwrap_or(0);
+        if e != 0 && s <= start && end <= e {
+            relevant.try_set(last_fn, true);
+            return true;
+        }
+    }
+    for i in 0..n {
+        let e = fn_ends.try_get(i).unwrap_or(0);
+        if e != 0 {
+            let s = fn_starts.try_get(i).unwrap_or(0);
+            if s <= start && end <= e {
+                relevant.try_set(i, true);
+                last_fn = i;
+            }
+        }
+    }
+    true
+}
+
+// When a large merged graph uses neither ghost code nor capsules, most
+// functions never touch any restricted type, modal bound, function type, or
+// generic parameter. Identify the functions that can observe modal facts and
+// skip the rest; fall back to full checking if any modal reference lacks a
+// source span.
+fn modal_function_filter(in a: Ast, in g: ChunkSeq[u64]) -> (bool, ChunkSeq[bool]) {
+    if a.fns.len() <= MODAL_FILTER_MIN_FNS || has_ghost(in a) || needs_capsule(in a) {
+        return (false, ChunkSeq::new[bool]());
+    }
+    let names = a.names.len();
+    let fcount = a.fns.len();
+    let mut modal_sym = ChunkSeq::new[bool]();
+    modal_sym.resize(names, false);
+    let mut relevant = ChunkSeq::new[bool]();
+    relevant.resize(fcount, false);
+
+    let mode_spec = symbol(in a, MODE_SPEC_TYPE_NAME);
+    mark_sym(inout modal_sym, mode_spec);
+    for i in 0..names {
+        if is_region_handle_sym(in a, i) {
+            modal_sym.try_set(i, true);
+        }
+    }
+    for i in 0..a.m_bounds.len() {
+        mark_sym(inout modal_sym, bound_owner_at(in a, i));
+    }
+    for k in 0..a.adts.len() {
+        let adt_name = adt_name_at(in a, k);
+        if (u64_at(in g, k) & RESTRICTED) != 0
+            || sym_is_modal(in modal_sym.as_slice(), adt_name)
+            || adt_has_field_annotation(in a, k)
+        {
+            mark_sym(inout modal_sym, adt_name);
+            let variants = adt_variants_at(in a, k);
+            for j in 0..list_len(in a, variants) {
+                let vname = variant_name_at(in a, list_at(in a, variants, j));
+                mark_sym(inout modal_sym, vname);
+                mark_sym(inout modal_sym, qualified_variant_sym(in a, adt_name, vname));
+            }
+        }
+    }
+    for k in 0..a.type_aliases.len() {
+        if (u64_at(in g, a.adts.len() +% k) & RESTRICTED) != 0 {
+            mark_sym(inout modal_sym, alias_name_at(in a, k));
+        }
+    }
+    for k in 0..a.impls.len() {
+        let ty = impl_ty_at(in a, k);
+        let modal_impl = type_is_modal(in a, in modal_sym.as_slice(), ty);
+        let generic_impl = list_len(in a, impl_generics_at(in a, k)) != 0;
+        if modal_impl || generic_impl {
+            let methods = impl_methods_at(in a, k);
+            for j in 0..list_len(in a, methods) {
+                let mid = list_at(in a, methods, j);
+                let idx = widen_u64(mid);
+                if idx < fcount {
+                    relevant.try_set(idx, true);
+                    if modal_impl {
+                        mark_sym(inout modal_sym, fn_name_at(in a, idx));
+                    }
+                }
+            }
+        }
+    }
+    let mut fn_starts = ChunkSeq::new[u32]();
+    fn_starts.resize(fcount, 0);
+    let mut fn_ends = ChunkSeq::new[u32]();
+    fn_ends.resize(fcount, 0);
+    for i in 0..fcount {
+        let body = fn_body_at(in a, i);
+        fn_starts.try_set(i, fn_start_at(in a, i));
+        fn_ends.try_set(
+            i,
+            if body != none() {
+                fn_end_at(in a, i)
+            } else {
+                0
+            },
+        );
+        let fname = fn_name_at(in a, i);
+        let mut sig_modal = sym_is_modal(in modal_sym.as_slice(), fname)
+            || type_is_modal(in a, in modal_sym.as_slice(), fn_result_at(in a, i));
+        if !sig_modal {
+            let params = fn_params_at(in a, i);
+            for j in 0..list_len(in a, params) {
+                if type_is_modal(
+                    in a,
+                    in modal_sym.as_slice(),
+                    param_ty_at(in a, list_at(in a, params, j)),
+                ) {
+                    sig_modal = true;
+                    break;
+                }
+            }
+        }
+        if sig_modal {
+            relevant.try_set(i, true);
+            mark_sym(inout modal_sym, fname);
+        } else if list_len(in a, fn_generics_at(in a, i)) != 0 {
+            relevant.try_set(i, true);
+        }
+    }
+    let mut last_fn: u64 = 0;
+    for i in 0..a.exprs.len() {
+        let kind = expr_kind_at(in a, i);
+        let mut hit = false;
+        if kind == EX_NAME || kind == EX_STRUCT {
+            hit = sym_is_modal(in modal_sym.as_slice(), expr_a_at(in a, i));
+        } else if kind == EX_FIELD {
+            hit = sym_is_modal(in modal_sym.as_slice(), expr_b_at(in a, i));
+        } else if kind == EX_BINARY {
+            hit = mode_spec != none() && expr_a_at(in a, i) == mode_spec;
+        } else if kind == EX_CLOSURE {
+            hit = true;
+        } else if kind == EX_CALL {
+            let targs = expr_b_at(in a, i);
+            for j in 0..list_len(in a, targs) {
+                if type_is_modal(in a, in modal_sym.as_slice(), list_at(in a, targs, j)) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if hit {
+            let eid = n32(i);
+            if !mark_enclosing(
+                in fn_starts.as_slice(),
+                in fn_ends.as_slice(),
+                inout relevant,
+                inout last_fn,
+                expr_start_at(in a, eid),
+                expr_end_at(in a, eid),
+            ) {
+                return (false, ChunkSeq::new[bool]());
+            }
+        }
+    }
+    for i in 0..a.stmts.len() {
+        let ty = stmt_ty_at(in a, i);
+        if ty != none() && type_is_modal(in a, in modal_sym.as_slice(), ty) {
+            let val = stmt_value_at(in a, i);
+            if !mark_enclosing(
+                in fn_starts.as_slice(),
+                in fn_ends.as_slice(),
+                inout relevant,
+                inout last_fn,
+                expr_start_at(in a, val),
+                expr_end_at(in a, val),
+            ) {
+                return (false, ChunkSeq::new[bool]());
+            }
+        }
+    }
+    for i in 0..a.pats.len() {
+        if pat_kind_at(in a, i) == PAT_CONSTRUCTOR
+            && sym_is_modal(in modal_sym.as_slice(), pat_a_at(in a, i))
+        {
+            if !mark_enclosing(
+                in fn_starts.as_slice(),
+                in fn_ends.as_slice(),
+                inout relevant,
+                inout last_fn,
+                pat_start_at(in a, i),
+                pat_end_at(in a, i),
+            ) {
+                return (false, ChunkSeq::new[bool]());
+            }
+        }
+    }
+    (true, relevant)
+}
 
 // A sequence of records holds each record by address (and a record's enum
 // field is an address too), so a copy that must outlive a reset of the heap
@@ -94,18 +537,25 @@ pub fn check_modal(
     if check_storage(in a, in g, inout error) {
         return true;
     }
+    let (use_filter, initial_relevant) = modal_function_filter(in a, in g);
+    let mut relevant = initial_relevant;
     let mut calls = ChunkSeq::new[ProofCall]();
     let mut compacted_at = stage2_heap_mark();
     for i in 0..a.fns.len() {
+        if use_filter && !relevant.try_get(i).unwrap_or(true) {
+            continue;
+        }
         if base != NO_HEAP_MARK && (stage2_heap_mark() -% compacted_at) > MODAL_COMPACT_BYTES {
             let top = stage2_heap_mark();
             let high_graph = copy_seq(in g);
+            let high_relevant = copy_bools(in relevant.as_slice());
             let high_calls = rebuilt_calls(in calls.as_slice());
             let high_ops = rebuilt_ops(in proof_ops.as_slice());
             let need = stage2_heap_mark() -% top;
             if top >= base && need <= (top -% base) {
                 stage2_heap_reset(base);
                 g = copy_seq(in high_graph);
+                relevant = copy_bools(in high_relevant.as_slice());
                 calls = rebuilt_calls(in high_calls.as_slice());
                 proof_ops = rebuilt_ops(in high_ops.as_slice());
             }
@@ -159,9 +609,11 @@ pub fn check_modal(
             let p = param_node(in a, list_at(in a, f.params, j));
             let mut v = scoped_type(in a, in g, p.ty, f.generics);
             let mut abstraction = abstract_bits(in a, f, p.ty);
-            // An `inout` parameter is held exclusively for the call: a type
+            // An `inout` or `out` parameter is held exclusively for the call: a type
             // parameter that only might be contended does not make it shared.
-            if p.pass == TyPass::Inout && (abstraction & MODE_CONTENDED_BIT) != 0 {
+            if (p.pass == TyPass::Inout || p.pass == TyPass::Out)
+                && (abstraction & MODE_CONTENDED_BIT) != 0
+            {
                 abstraction = abstraction ^ MODE_CONTENDED_BIT;
             }
             v.bits = v.bits | abstraction;

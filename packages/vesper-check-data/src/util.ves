@@ -1,6 +1,15 @@
 // Helpers every table uses. Arithmetic on table indices stays far below
 // 2^32 and uses wrapping_* (checked `+` is a Fail effect).
 
+// Shared wire tags and folded-value discriminants between Stage 2 constant
+// collection, export-build handoff, and export-abi planning/binding codegen.
+pub const PLAN_CONSTANTS_TAG: u64 = 18446744073709551613;
+pub const PLAN_CONST_VALUES_TAG: u64 = 18446744073709551612;
+pub const CONST_VAL_NONE: u64 = 0;
+pub const CONST_VAL_BOOL: u64 = 1;
+pub const CONST_VAL_UINT: u64 = 2;
+pub const CONST_VAL_INT: u64 = 3;
+
 pub fn inc(value: u64) -> u64 {
     value +% 1
 }
@@ -214,6 +223,390 @@ pub fn stage2_heap_limit() -> u64 { 0 }
 // pages. 0 where that is unknown (a native build).
 pub fn stage2_heap_room() -> u64 { 0 }
 
+// The calling thread participates. A nested job, a native build and a
+// compiler built by a seed without owned worker results all use one lane.
+pub fn stage2_lanes() -> u64 { 1 }
+
+// Limit this compiler's first and subsequent jobs, including the caller.
+// A serial compiler and an already running pool keep their current size.
+pub fn stage2_limit_lanes(count: u64) {
+    let _ = count;
+}
+
+const HEAP_ALIGNMENT: u64 = 8;
+
+// The Wasm backend runs the callback with a private part of the caller's
+// heap. Unlike parallel_for scratch, its allocations live until the caller
+// resets that heap. Each invocation owns exactly one preallocated slot.
+// Callbacks must budget their allocations against stage2_heap_room(), and
+// can leave None to request a serial retry in input order.
+pub fn stage2_map[A, T: mod affine](
+    in data: A,
+    n: u64,
+    lane_bytes: u64,
+    body: fn @copy(in A, u64) -> Option[T],
+) -> ChunkSeq[Option[T]] {
+    map_parts(in data, n, lane_bytes, body, false)
+}
+
+// For a join that reconstructs every live row (including nested records).
+// The map and its arena pointers expire at stage2_release_map. Only the
+// caller's new allocations and pre-existing input may survive the join.
+pub fn stage2_scratch_map[A, T: mod affine](
+    in data: A,
+    n: u64,
+    lane_bytes: u64,
+    body: fn @copy(in A, u64) -> Option[T],
+) -> (ChunkSeq[Option[T]], u64) {
+    let ceiling = stage2_heap_mark() +% stage2_heap_room();
+    let result = map_parts(in data, n, lane_bytes, body, true);
+    (result, ceiling)
+}
+
+pub fn stage2_release_map(ceiling: u64) {
+    let _ = ceiling;
+}
+
+fn map_parts[A, T: mod affine](
+    in data: A,
+    n: u64,
+    lane_bytes: u64,
+    body: fn @copy(in A, u64) -> Option[T],
+    temporary: bool,
+) -> ChunkSeq[Option[T]] {
+    let mut slots = ChunkSeq::with_capacity[Option[T]](n);
+    let lanes = stage2_lanes();
+    if lanes > 1
+        && n > 1
+        && lane_bytes != 0
+        && lane_bytes % HEAP_ALIGNMENT == 0
+        && lane_bytes <= stage2_heap_room() / lanes
+    {
+        for i in 0..n {
+            slots.push(sink Option::None);
+        }
+        // Each None may itself need backing storage. Recheck the budget
+        // after populating the slots and before reserving the arenas.
+        if lane_bytes <= stage2_heap_room() / lanes {
+            if temporary {
+                return stage2_run_scratch_map(in data, sink slots, n, lane_bytes, body);
+            }
+            return stage2_run_map(in data, sink slots, n, lane_bytes, body);
+        }
+        slots.clear();
+    }
+    for i in 0..n {
+        slots.push(sink body(in data, i));
+    }
+    slots
+}
+
+// Consume one owned job per result. The input sequence is moved into
+// the schedule, so no caller or other worker may keep an alias to a job.
+// The callback can move its input into the result without a deep copy.
+pub fn stage2_take_map[A, I: mod affine, T: mod affine](
+    in data: A,
+    sink items: ChunkSeq[Option[I]],
+    lane_bytes: u64,
+    body: fn @copy(in A, sink Option[I]) -> Option[T],
+) -> ChunkSeq[Option[T]] {
+    let n = items.len();
+    let mut slots = ChunkSeq::with_capacity[Option[T]](n);
+    let lanes = stage2_lanes();
+    if lanes > 1 && n > 1 && lane_bytes != 0 && lane_bytes % HEAP_ALIGNMENT == 0 {
+        for i in 0..n {
+            slots.push(sink Option::None);
+        }
+        if lane_bytes <= stage2_heap_room() / lanes {
+            return stage2_run_take_map(in data, sink slots, n, lane_bytes, body, sink items);
+        }
+        slots.clear();
+    }
+    run_owned(in data, sink slots, body, sink items)
+}
+
+fn stage2_run_take_map[A, I: mod affine, T: mod affine](
+    in data: A,
+    sink slots: ChunkSeq[Option[T]],
+    n: u64,
+    lane_bytes: u64,
+    body: fn @copy(in A, sink Option[I]) -> Option[T],
+    sink items: ChunkSeq[Option[I]],
+) -> ChunkSeq[Option[T]] {
+    let _ = n;
+    let _ = lane_bytes;
+    let mut empty = slots;
+    empty.clear();
+    run_owned(in data, sink empty, body, sink items)
+}
+
+fn run_owned[A, I: mod affine, T: mod affine](
+    in data: A,
+    sink slots: ChunkSeq[Option[T]],
+    body: fn @copy(in A, sink Option[I]) -> Option[T],
+    sink items: ChunkSeq[Option[I]],
+) -> ChunkSeq[Option[T]] {
+    let mut queue = items;
+    let mut results = slots;
+    for i in 0..queue.len() {
+        if let Option::Some(slot) = queue.try_get_mut(i) {
+            let item = replace(inout slot, sink Option::None);
+            results.push(sink body(in data, sink item));
+        }
+    }
+    results
+}
+
+// Only called on the outer schedule. The Wasm replacement hands the
+// freshly allocated Option slots to the same pool as parallel_for.
+fn stage2_run_map[A, T: mod affine](
+    in data: A,
+    sink slots: ChunkSeq[Option[T]],
+    n: u64,
+    lane_bytes: u64,
+    body: fn @copy(in A, u64) -> Option[T],
+) -> ChunkSeq[Option[T]] {
+    let _ = lane_bytes;
+    let mut results = slots;
+    results.clear();
+    for i in 0..n {
+        results.push(sink body(in data, i));
+    }
+    results
+}
+
+fn stage2_run_scratch_map[A, T: mod affine](
+    in data: A,
+    sink slots: ChunkSeq[Option[T]],
+    n: u64,
+    lane_bytes: u64,
+    body: fn @copy(in A, u64) -> Option[T],
+) -> ChunkSeq[Option[T]] {
+    stage2_run_map(in data, sink slots, n, lane_bytes, body)
+}
+
+test {
+    const TEST_MAP_BYTES: u64 = 1024 * 1024;
+    const TEST_MAP_ITEMS: u64 = 129;
+    const TEST_RETRY: u64 = 7;
+
+    fn map_payload(in data: ChunkSeq[u64], i: u64) -> Option[ChunkSeq[u64]] {
+        if stage2_lanes() != 1 || i == TEST_RETRY {
+            return Option::None;
+        }
+        let mut row = ChunkSeq::new[u64]();
+        row.push(data.try_get(i)?);
+        row.push(i);
+        Option::Some(row)
+    }
+
+    // The tag and payload for a matching read are private to the worker.
+    // A miss must not expose a preceding hit's payload. A value bound in
+    // the first arm stays live across the two subsequent reads.
+    fn read_pairs(in data: ChunkSeq[Option[u64]], i: u64) -> Option[u64] {
+        let at = i *% 2;
+        let saved = match data.try_get(at) {
+            Option::Some(Option::Some(value)) => value,
+            _ => return Option::None,
+        };
+        if let Option::Some(_) = data.try_get(data.len() +% i) {
+            return Option::None;
+        }
+        match data.try_get(at +% 1) {
+            Option::Some(Option::None) => Option::Some(saved),
+            _ => Option::None,
+        }
+    }
+
+    fn read_bytes(in data: ChunkSeq[u8], i: u64) -> Option[u64] {
+        let bytes = data.as_slice();
+        let word = match bytes.try_read_u32_le(0) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if let Option::Some(_) = bytes.try_read_u32_be(bytes.len() -% 1) {
+            return Option::None;
+        }
+        let offset = match bytes.find_either(b'x', b'd') {
+            Option::Some(at) => at,
+            Option::None => return Option::None,
+        };
+        if let Option::Some(_) = bytes.find_byte(b'z') {
+            return Option::None;
+        }
+        let last = match bytes.try_read_u16_be(offset -% 1) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if word != 0x64636261 || offset != 3 || last != 0x6364 {
+            return Option::None;
+        }
+        Option::Some(i)
+    }
+
+    fn worker_text(in n: u64, i: u64) -> Option[u64] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(n, 255);
+        bytes.resize(1, 0);
+        bytes.resize(n, 42);
+        let _ = bytes.try_fill(1, n, 200);
+        let _ = bytes.try_fill(n, n, 71);
+        let _ = bytes.try_fill(0, n +% 1, 7);
+        if bytes.try_get(0) != Option::Some(255) || bytes.try_get(n -% 1) != Option::Some(200) {
+            return Option::None;
+        }
+        bytes.fill(0);
+        if bytes.try_get(0) != Option::Some(0) {
+            return Option::None;
+        }
+        let mut text = String::with_capacity(5);
+        if !text.push_char(65)
+            || !text.push_char(66)
+            || !text.push_char(67)
+            || !text.push_char(937)
+            || text.push_char(0xd800)
+            || !text.push_char(68)
+            || !text.as_str().as_bytes().eq(in "ABCΩD".as_bytes())
+        {
+            return Option::None;
+        }
+        Option::Some(i)
+    }
+
+    fn test_worker_byte_fill_and_text_growth() -> bool {
+        let n: u64 = 257;
+        let rows = stage2_map[u64, u64](in n, TEST_MAP_ITEMS, TEST_MAP_BYTES, worker_text);
+        for i in 0..TEST_MAP_ITEMS {
+            if rows.try_get(i) != Option::Some(Option::Some(i)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_worker_word_and_scan_matches_keep_independent_results() -> bool {
+        let mut data = ChunkSeq::new[u8]();
+        data.extend(in "abcd".as_bytes());
+        let rows = stage2_map[ChunkSeq[u8], u64](
+            in data,
+            TEST_MAP_ITEMS,
+            TEST_MAP_BYTES,
+            read_bytes,
+        );
+        for i in 0..TEST_MAP_ITEMS {
+            if rows.try_get(i) != Option::Some(Option::Some(i)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_worker_reads_preserve_bound_values_across_misses() -> bool {
+        let mut data = ChunkSeq::new[Option[u64]]();
+        for i in 0..TEST_MAP_ITEMS {
+            data.push(Option::Some(0 -% i));
+            data.push(Option::None);
+        }
+        let rows = stage2_map[ChunkSeq[Option[u64]], u64](
+            in data,
+            TEST_MAP_ITEMS,
+            TEST_MAP_BYTES,
+            read_pairs,
+        );
+        for i in 0..TEST_MAP_ITEMS {
+            if let Option::Some(slot) = rows.try_get(i) {
+                if slot == Option::Some(0 -% i) {
+                    continue;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    fn verify_payloads(in slots: ChunkSeq[Option[ChunkSeq[u64]]]) -> bool {
+        if slots.len() != TEST_MAP_ITEMS {
+            return false;
+        }
+        for i in 0..slots.len() {
+            if let Option::Some(slot) = slots.try_get(i) {
+                if let Option::Some(row) = slot {
+                    if i == TEST_RETRY
+                        || row.try_get(0) != Option::Some(i +% 1)
+                        || row.try_get(1) != Option::Some(i)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            if i != TEST_RETRY {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn take_payload(
+        in data: ChunkSeq[u64],
+        sink job: Option[ChunkSeq[u64]],
+    ) -> Option[ChunkSeq[u64]] {
+        let mut row = job?;
+        let i = row.try_get(0)?;
+        if stage2_lanes() != 1 || data.try_get(i) != Option::Some(i +% 1) {
+            return Option::None;
+        }
+        let _ = row.try_set(0, i +% 1);
+        row.push(i);
+        Option::Some(row)
+    }
+
+    fn test_owned_inputs_move_to_disjoint_outputs() -> bool {
+        let mut jobs = ChunkSeq::new[Option[ChunkSeq[u64]]]();
+        let mut data = ChunkSeq::new[u64]();
+        for i in 0..TEST_MAP_ITEMS {
+            data.push(i +% 1);
+            if i == TEST_RETRY {
+                jobs.push(sink Option::None);
+            } else {
+                let mut item = ChunkSeq::new[u64]();
+                item.push(i);
+                jobs.push(sink Option::Some(item));
+            }
+        }
+        let results = stage2_take_map[ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64]](
+            in data,
+            sink jobs,
+            TEST_MAP_BYTES,
+            take_payload,
+        );
+        verify_payloads(in results)
+    }
+
+    fn test_owned_results_survive_repeated_scratch_jobs() -> bool {
+        let mut data = ChunkSeq::new[u64]();
+        for i in 0..TEST_MAP_ITEMS {
+            data.push(i +% 1);
+        }
+        let saved = stage2_map(in data, data.len(), TEST_MAP_BYTES, map_payload);
+        for i in 0..3 {
+            let before = stage2_heap_mark() +% stage2_heap_room();
+            let (slots, ceiling) = stage2_scratch_map(
+                in data,
+                data.len(),
+                TEST_MAP_BYTES,
+                map_payload,
+            );
+            let ok = verify_payloads(in slots);
+            stage2_release_map(ceiling);
+            if !ok || stage2_heap_mark() +% stage2_heap_room() != before {
+                return false;
+            }
+        }
+        verify_payloads(in saved)
+    }
+}
+
 // Word `i` of Stage 2's heap profile snapshot at its peak (word 0: the number
 // of records, then each record's address and site), or 0 where the module was
 // built without `VESPER_STAGE2_HEAP_PROFILE` (#5694).
@@ -292,7 +685,76 @@ pub fn heap_profile_text() -> ChunkSeq[u8] {
     text
 }
 
+// ASCII digits occupy the low half. The high half holds letters and
+// underscore, matching the compiler's ASCII identifier predicate.
+const IDENT_LO: u64 = 0x03ff000000000000;
+const IDENT_HI: u64 = 0x07fffffe87fffffe;
+
+// The caller has classified the byte at from.
+pub fn identifier_end(in src: Slice[u8], from: u64) -> u64 {
+    let at = from +% 1;
+    match src[at..src.len()].find_not_in(IDENT_LO, IDENT_HI, false) {
+        Option::Some(i) => at +% i,
+        Option::None => src.len(),
+    }
+}
+
 const PACKED_WORD_BYTES: u64 = 8;
+const BITS_PER_BYTE: u32 = 8;
+const BYTE_ONES: u64 = 72340172838076673;
+const BYTE_HIGHS: u64 = 9259542123273814144;
+
+// Return the first match in [from, end) or end. Subtraction can
+// propagate a borrow past a zero byte, but the first marked byte is
+// exact. Little-endian loads put it at the least significant set bit.
+pub fn find_byte(in s: Slice[u8], from: u64, end: u64, target: u8) -> u64 {
+    let repeated = widen_u64(target) *% BYTE_ONES;
+    let mut at = from;
+    while at < end && end -% at >= PACKED_WORD_BYTES {
+        let word = match s.try_read_u64_le(at) {
+            Option::Some(w) => w ^ repeated,
+            Option::None => break,
+        };
+        let matches = (word -% BYTE_ONES) & (word ^ BYTE_HIGHS) & BYTE_HIGHS;
+        if matches != 0 {
+            return at +% widen_u64(trailing_zeros_u64(matches) / BITS_PER_BYTE);
+        }
+        at = at +% PACKED_WORD_BYTES;
+    }
+    if at >= end {
+        return end;
+    }
+    match s[at..end].find_byte(target) {
+        Option::Some(offset) => at +% offset,
+        Option::None => end,
+    }
+}
+
+test {
+    fn test_word_scan_matches_every_subrange() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in "aaabbxxyaabb0123456789".as_bytes());
+        bytes.push(0);
+        bytes.push(1);
+        bytes.push(255);
+        bytes.push(254);
+        let src = bytes.as_slice();
+        for target in src {
+            for at in 0..src.len() {
+                for end in at..(src.len() +% 1) {
+                    let expected = match src[at..end].find_byte(target) {
+                        Option::Some(offset) => at +% offset,
+                        Option::None => end,
+                    };
+                    if find_byte(in src, at, end, target) != expected {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
 
 // Includes the length prefix and any partially filled final word.
 pub fn packed_text_words(byte_len: u64) -> u64 {
@@ -346,11 +808,9 @@ pub fn text_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 // Unsigned words in big-endian order compare lexicographically.
-const SORT_BYTE_BITS: u32 = 8;
-
 pub fn push_sort_word(inout keys: ChunkSeq[u8], word: u64) {
     for i in 0..PACKED_WORD_BYTES {
-        let shift = n32(PACKED_WORD_BYTES -% 1 -% i) *% SORT_BYTE_BITS;
+        let shift = n32(PACKED_WORD_BYTES -% 1 -% i) *% BITS_PER_BYTE;
         keys.push(wrapping_u8(wrapping_shr_u64(word, shift)));
     }
 }

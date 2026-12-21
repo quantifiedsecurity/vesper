@@ -63,6 +63,7 @@ use @vesper/front::kinds::{
     k_sat_add,
     k_sat_mul,
     k_sat_sub,
+    k_semi,
     k_shl,
     k_shl_eq,
     k_shr,
@@ -807,6 +808,101 @@ fn bootstrap_intrinsic_name(in source: ChunkSeq[u8], start: u64, end: u64) -> bo
 fn bootstrap_reserved_name(in source: ChunkSeq[u8], start: u64, end: u64) -> bool {
     bootstrap_word_in(in source, start, end, in "Option None Some Box")
         || bootstrap_intrinsic_name(in source, start, end)
+}
+
+// Import discovery can defer the body parser when a module starts with
+// private uses. These imports can affect only this module. The loader asks
+// for the full surface if a name resolves to a sugar. Keep the full parser
+// for declarations, public uses and imports outside the prefix.
+pub fn private_sugar_imports(in source: ChunkSeq[u8]) -> Option[SugarModuleSurface] {
+    let mut diags = diags_new();
+    let tokens = lex_sugar_raw_with_limits(
+        in source.as_slice(),
+        inout diags,
+        MAX_BYTES,
+        HARD_TOKENS,
+        max_diagnostics(),
+    );
+    if tokens.rejected || tokens.limited || !diags.code.is_empty() {
+        return Option::None;
+    }
+    let mut imports = ChunkSeq::new[SugarImportSpan]();
+    let mut prefix = true;
+    let mut depth: u64 = 0;
+    let mut first = NONE;
+    let mut target = NONE;
+    for i in 0..tokens.kind.len() {
+        let kind = b8(in tokens.kind, i);
+        if trivia_kind(kind) {
+            continue;
+        }
+        // Only module items can introduce imports or declarations here.
+        // In particular a test block's private uses do not affect a production
+        // build. Keep braces inside a grouped prefix import with the import.
+        if first == NONE {
+            if kind == k_l_brace() {
+                depth = depth +% 1;
+                prefix = false;
+                continue;
+            }
+            if kind == k_r_brace() {
+                if depth == 0 {
+                    return Option::None;
+                }
+                depth = depth -% 1;
+                continue;
+            }
+            if depth != 0 {
+                continue;
+            }
+        }
+        if kind == k_lower() {
+            let start = w32(in tokens.start, i);
+            let end = token_end(in tokens, i);
+            if first == NONE && range_is(in source, start, end, in "sugar".as_bytes()) {
+                return Option::None;
+            }
+            if range_is(in source, start, end, in "use".as_bytes()) {
+                if !prefix || first != NONE {
+                    return Option::None;
+                }
+                first = start;
+                continue;
+            }
+            if first != NONE
+                && target == NONE
+                && range_is(in source, start, end, in "model".as_bytes())
+            {
+                return Option::None;
+            }
+        }
+        if first == NONE {
+            prefix = false;
+        } else if kind == k_semi() {
+            if target == NONE {
+                return Option::None;
+            }
+            imports.push(SugarImportSpan {
+                start: first,
+                end: token_end(in tokens, i),
+                target_start: target,
+            });
+            first = NONE;
+            target = NONE;
+        } else if target == NONE {
+            target = w32(in tokens.start, i);
+        }
+    }
+    if first != NONE || depth != 0 {
+        return Option::None;
+    }
+    Option::Some(SugarModuleSurface {
+        has_sugar: false,
+        has_calls: false,
+        shadows_bootstrap_prelude: false,
+        declarations: ChunkSeq::new[SugarDeclarationSpan](),
+        imports,
+    })
 }
 
 pub fn inspect_module_sugars(
@@ -5745,7 +5841,17 @@ pub fn expand_module(
     in source: ChunkSeq[u8],
     in imports: Imports,
 ) -> Result[ModuleSugarOutput, Dg] {
-    let expanded = expand(in source, in imports, false);
+    expand_module_bounded(in source, in imports, WORK)
+}
+
+// A speculative compiler job can decline early and leave the ordinary
+// expansion budget available to the ordered retry.
+pub fn expand_module_bounded(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    budget: u64,
+) -> Result[ModuleSugarOutput, Dg] {
+    let expanded = expand_bounded(in source, in imports, false, budget);
     if expanded.diag.failed {
         return Result::Err(expanded.diag);
     }

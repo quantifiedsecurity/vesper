@@ -5711,20 +5711,6 @@ unsafe extern "C" {
     fn vesper_nexus_wit_table_slot(result: *mut u64, t: *mut u64, index: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_table_transfer(result: *mut u64, t: *mut u64, from: i64, token: *mut u64, to: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_vesper(source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
-    fn vesper_nexus_GRANT_BYTES() -> i64;
-    fn vesper_nexus_PAGE_BYTES() -> i64;
-    fn vesper_nexus_TABLE_STATUS_ACTIVE_BORROWS() -> i64;
-    fn vesper_nexus_TABLE_STATUS_BORROW_OVERFLOW() -> i64;
-    fn vesper_nexus_TABLE_STATUS_FOREIGN_OWNER() -> i64;
-    fn vesper_nexus_TABLE_STATUS_FULL() -> i64;
-    fn vesper_nexus_TABLE_STATUS_GENERATION_EXHAUSTED() -> i64;
-    fn vesper_nexus_TABLE_STATUS_INVALID_HANDLE() -> i64;
-    fn vesper_nexus_TABLE_STATUS_NO_ACTIVE_BORROW() -> i64;
-    fn vesper_nexus_TABLE_STATUS_OK() -> i64;
-    fn vesper_nexus_TABLE_STATUS_UNAUTHORIZED() -> i64;
-    fn vesper_nexus_U32_MAX_U32() -> i64;
-    fn vesper_nexus_U32_MAX_U64() -> i64;
-    fn vesper_nexus_UNTOUCHED_ELEMENT() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `nexus`.
@@ -7068,131 +7054,33 @@ pub fn wit_vesper(source: &[u8], world: &str) -> Result<Vec<u8>, u64> {
     }
 }
 
-/// Calls `GRANT_BYTES` of the Vesper library `nexus` (`vesper_nexus_GRANT_BYTES`).
-pub fn GRANT_BYTES() -> u64 {
-    // SAFETY: `vesper_nexus_GRANT_BYTES` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_GRANT_BYTES() };
-    raw as u64
-}
+pub const GRANT_BYTES: u64 = 24;
 
-/// Calls `PAGE_BYTES` of the Vesper library `nexus` (`vesper_nexus_PAGE_BYTES`).
-pub fn PAGE_BYTES() -> u64 {
-    // SAFETY: `vesper_nexus_PAGE_BYTES` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_PAGE_BYTES() };
-    raw as u64
-}
+pub const PAGE_BYTES: u64 = 65536;
 
-/// Calls `TABLE_STATUS_ACTIVE_BORROWS` of the Vesper library `nexus` (`vesper_nexus_TABLE_STATUS_ACTIVE_BORROWS`).
-pub fn TABLE_STATUS_ACTIVE_BORROWS() -> u32 {
-    // SAFETY: `vesper_nexus_TABLE_STATUS_ACTIVE_BORROWS` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_TABLE_STATUS_ACTIVE_BORROWS() };
-    raw as u32
-}
+pub const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
 
-/// Calls `TABLE_STATUS_BORROW_OVERFLOW` of the Vesper library `nexus` (`vesper_nexus_TABLE_STATUS_BORROW_OVERFLOW`).
-pub fn TABLE_STATUS_BORROW_OVERFLOW() -> u32 {
-    // SAFETY: `vesper_nexus_TABLE_STATUS_BORROW_OVERFLOW` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_TABLE_STATUS_BORROW_OVERFLOW() };
-    raw as u32
-}
+pub const TABLE_STATUS_BORROW_OVERFLOW: u32 = 3;
 
-/// Calls `TABLE_STATUS_FOREIGN_OWNER` of the Vesper library `nexus` (`vesper_nexus_TABLE_STATUS_FOREIGN_OWNER`).
-pub fn TABLE_STATUS_FOREIGN_OWNER() -> u32 {
-    // SAFETY: `vesper_nexus_TABLE_STATUS_FOREIGN_OWNER` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_TABLE_STATUS_FOREIGN_OWNER() };
-    raw as u32
-}
+pub const TABLE_STATUS_FOREIGN_OWNER: u32 = 8;
 
-/// Calls `TABLE_STATUS_FULL` of the Vesper library `nexus` (`vesper_nexus_TABLE_STATUS_FULL`).
-pub fn TABLE_STATUS_FULL() -> u32 {
-    // SAFETY: `vesper_nexus_TABLE_STATUS_FULL` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_TABLE_STATUS_FULL() };
-    raw as u32
-}
+pub const TABLE_STATUS_FULL: u32 = 7;
 
-/// Calls `TABLE_STATUS_GENERATION_EXHAUSTED` of the Vesper library `nexus` (`vesper_nexus_TABLE_STATUS_GENERATION_EXHAUSTED`).
-pub fn TABLE_STATUS_GENERATION_EXHAUSTED() -> u32 {
-    // SAFETY: `vesper_nexus_TABLE_STATUS_GENERATION_EXHAUSTED` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_TABLE_STATUS_GENERATION_EXHAUSTED() };
-    raw as u32
-}
+pub const TABLE_STATUS_GENERATION_EXHAUSTED: u32 = 6;
 
-/// Calls `TABLE_STATUS_INVALID_HANDLE` of the Vesper library `nexus` (`vesper_nexus_TABLE_STATUS_INVALID_HANDLE`).
-pub fn TABLE_STATUS_INVALID_HANDLE() -> u32 {
-    // SAFETY: `vesper_nexus_TABLE_STATUS_INVALID_HANDLE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_TABLE_STATUS_INVALID_HANDLE() };
-    raw as u32
-}
+pub const TABLE_STATUS_INVALID_HANDLE: u32 = 1;
 
-/// Calls `TABLE_STATUS_NO_ACTIVE_BORROW` of the Vesper library `nexus` (`vesper_nexus_TABLE_STATUS_NO_ACTIVE_BORROW`).
-pub fn TABLE_STATUS_NO_ACTIVE_BORROW() -> u32 {
-    // SAFETY: `vesper_nexus_TABLE_STATUS_NO_ACTIVE_BORROW` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_TABLE_STATUS_NO_ACTIVE_BORROW() };
-    raw as u32
-}
+pub const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
 
-/// Calls `TABLE_STATUS_OK` of the Vesper library `nexus` (`vesper_nexus_TABLE_STATUS_OK`).
-pub fn TABLE_STATUS_OK() -> u32 {
-    // SAFETY: `vesper_nexus_TABLE_STATUS_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_TABLE_STATUS_OK() };
-    raw as u32
-}
+pub const TABLE_STATUS_OK: u32 = 0;
 
-/// Calls `TABLE_STATUS_UNAUTHORIZED` of the Vesper library `nexus` (`vesper_nexus_TABLE_STATUS_UNAUTHORIZED`).
-pub fn TABLE_STATUS_UNAUTHORIZED() -> u32 {
-    // SAFETY: `vesper_nexus_TABLE_STATUS_UNAUTHORIZED` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_TABLE_STATUS_UNAUTHORIZED() };
-    raw as u32
-}
+pub const TABLE_STATUS_UNAUTHORIZED: u32 = 2;
 
-/// Calls `U32_MAX_U32` of the Vesper library `nexus` (`vesper_nexus_U32_MAX_U32`).
-pub fn U32_MAX_U32() -> u32 {
-    // SAFETY: `vesper_nexus_U32_MAX_U32` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_U32_MAX_U32() };
-    raw as u32
-}
+pub const U32_MAX_U32: u32 = 4294967295;
 
-/// Calls `U32_MAX_U64` of the Vesper library `nexus` (`vesper_nexus_U32_MAX_U64`).
-pub fn U32_MAX_U64() -> u64 {
-    // SAFETY: `vesper_nexus_U32_MAX_U64` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_U32_MAX_U64() };
-    raw as u64
-}
+pub const U32_MAX_U64: u64 = 4294967295;
 
-/// Calls `UNTOUCHED_ELEMENT` of the Vesper library `nexus` (`vesper_nexus_UNTOUCHED_ELEMENT`).
-pub fn UNTOUCHED_ELEMENT() -> u64 {
-    // SAFETY: `vesper_nexus_UNTOUCHED_ELEMENT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_nexus_UNTOUCHED_ELEMENT() };
-    raw as u64
-}
+pub const UNTOUCHED_ELEMENT: u64 = 18446744073709551615;
 
 impl WitDiagnostic {
     /// `wit_diagnostic_for` (`vesper_nexus_wit_diagnostic_for`).

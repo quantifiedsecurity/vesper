@@ -302,6 +302,57 @@ fn workers_share_the_world_memory_and_keep_their_own_scratch() {
 }
 
 #[test]
+fn cached_code_reuses_compilation_but_starts_a_fresh_pool() {
+    let directory =
+        std::env::temp_dir().join(format!("vesper-stage2-runner-{}-cache", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let mut config = wasmtime::CacheConfig::new();
+    config.with_directory(&directory);
+    let cache = wasmtime::Cache::new(config).unwrap();
+    let opts = RunOptions {
+        cache: Some(cache.clone()),
+        ..options()
+    };
+    let bytes = module(Worker::Barrier, Main::WaitBarrier);
+    for _ in 0..2 {
+        let r = run_with_timeout(bytes.clone(), opts.clone()).unwrap();
+        assert_eq!(r.exit, i64::from(TID_SUM));
+        assert_eq!(r.threads_started, WORKERS);
+    }
+    assert_eq!(cache.cache_misses(), 1);
+    assert_eq!(cache.cache_hits(), 1);
+    drop(opts);
+    drop(cache);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_reused_module_has_fresh_shared_memory_and_thread_ids() {
+    use vesper_stage2_runner::threads::PreparedRun;
+
+    let bytes = module(Worker::Barrier, Main::WaitBarrier);
+    let mut prepared = PreparedRun::new(&bytes, options()).unwrap();
+    for pass in 0..2 {
+        let mut previous = (Duration::ZERO, Duration::ZERO);
+        let r = prepared
+            .run_sampled(Duration::ZERO, |elapsed, cpu, _rss| {
+                assert!(elapsed >= previous.0);
+                assert!(cpu >= previous.1);
+                previous = (elapsed, cpu);
+            })
+            .unwrap();
+        assert_eq!(r.exit, i64::from(TID_SUM));
+        assert_eq!(r.threads_started, WORKERS);
+        assert!(r.elapsed >= r.compile_elapsed + previous.0);
+        assert!(r.execution_cpu >= previous.1);
+        if pass != 0 {
+            assert_eq!(r.compile_elapsed, Duration::ZERO);
+            assert_eq!(r.compile_cpu, Duration::ZERO);
+        }
+    }
+}
+
+#[test]
 fn workers_run_in_a_module_compiled_without_epoch_checks() {
     let opts = RunOptions {
         epoch_interrupts: false,

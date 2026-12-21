@@ -7,7 +7,18 @@
 
 use @vesper/check-data::input::{Ctx, Reader};
 use @vesper/check-data::names::{REGION_OPERATIONS, region_operation};
-use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
+use @vesper/check-data::util::{
+    add,
+    inc,
+    n32,
+    stage2_heap_room,
+    stage2_lanes,
+    stage2_release_map,
+    stage2_scratch_map,
+    u32_at,
+    u64_at,
+    w,
+};
 use @vesper/check-data::world::set_by_symbol;
 use @vesper/place-ir::Program;
 use @vesper/place-ir::codes::{Lit, Op, Pat};
@@ -887,78 +898,124 @@ fn op_at(in program: Program, i: u64) -> u64 {
     u64_at(in program.ops, i)
 }
 
-pub fn ir_new(sink program: Program) -> Ir {
-    let mut ir = Ir {
-        program,
-        fns: ChunkSeq::new[FnInfo](),
+const VALUE_PAIR_WORDS: u64 = 2;
+
+// Headers only depend on the program. A worker indexes a contiguous
+// range and leaves all offsets relative to its own tables. The caller
+// adds the three prefix lengths in function order, including after a
+// sparse header takes the direct path.
+struct Headers {
+    fns: ChunkSeq[FnInfo],
+    fn_params: ChunkSeq[IrParam],
+    fn_locals: ChunkSeq[IrLocal],
+    value_tys: ChunkSeq[u32],
+    place_defs: ChunkSeq[u32],
+}
+
+const HEADER_BATCH: u64 = 512;
+const HEADER_ARENA: u64 = 128 * 1024 * 1024;
+// Require headroom before each function. Bound all three growing
+// tables per batch so that a single large resize still fits.
+const HEADER_HEADROOM: u64 = 32 * 1024 * 1024;
+const MAX_HEADER_WORDS: u64 = 65536;
+const MAX_HEADER_ROWS: u64 = 262144;
+
+fn headers(functions: u64, values: u64) -> Headers {
+    Headers {
+        fns: ChunkSeq::with_capacity[FnInfo](functions),
         fn_params: ChunkSeq::new[IrParam](),
         fn_locals: ChunkSeq::new[IrLocal](),
-        value_tys: ChunkSeq::new[u32](),
-        place_defs: ChunkSeq::new[u32](),
-        by_name: ChunkSeq::new[u32](),
-    };
-    for fn_index in 0..ir.program.fns.len() {
-        let row = ir.program.function(fn_index);
-        let mut pos = row.ha;
-        let n_params = op_at(in ir.program, pos);
-        pos = inc(pos);
-        let param_start = ir.fn_params.len();
-        for i in 0..n_params {
-            let name = n32(op_at(in ir.program, pos));
-            let pass = wrapping_u8(op_at(in ir.program, inc(pos)));
-            let n_paths = op_at(in ir.program, add(pos, 2));
-            pos = add(pos, add(3, n_paths));
-            let ty = n32(op_at(in ir.program, pos));
-            pos = add(pos, 3);
-            ir.fn_params.push(IrParam { name, pass, ty });
+        value_tys: ChunkSeq::with_capacity[u32](values),
+        place_defs: ChunkSeq::with_capacity[u32](values),
+    }
+}
+
+fn read_headers(
+    in program: Program,
+    start: u64,
+    stop: u64,
+    bounded: bool,
+    inout rows: Headers,
+) -> bool {
+    for fn_index in start..stop {
+        let row = program.function(fn_index);
+        if bounded && (row.hn > MAX_HEADER_WORDS || stage2_heap_room() < HEADER_HEADROOM) {
+            return false;
         }
-        let result = n32(op_at(in ir.program, pos));
-        let effects = n32(op_at(in ir.program, inc(pos)));
-        pos = add(pos, 2);
-        let n_bounds = op_at(in ir.program, pos);
-        pos = add(pos, add(1, n_bounds *% 2));
-        let n_names = op_at(in ir.program, pos);
-        pos = add(pos, add(1, n_names));
-        let n_values = op_at(in ir.program, pos);
+        let mut pos = row.ha;
+        let n_params = op_at(in program, pos);
+        if bounded && (n_params > row.hn || rows.fn_params.len() +% n_params > MAX_HEADER_ROWS) {
+            return false;
+        }
         pos = inc(pos);
-        // the largest value id fixes the table's size
+        let param_start = rows.fn_params.len();
+        for i in 0..n_params {
+            let name = n32(op_at(in program, pos));
+            let pass = wrapping_u8(op_at(in program, inc(pos)));
+            let n_paths = op_at(in program, add(pos, 2));
+            pos = add(pos, add(3, n_paths));
+            let ty = n32(op_at(in program, pos));
+            pos = add(pos, 3);
+            rows.fn_params.push(IrParam { name, pass, ty });
+        }
+        let result = n32(op_at(in program, pos));
+        let effects = n32(op_at(in program, inc(pos)));
+        pos = add(pos, 2);
+        let n_bounds = op_at(in program, pos);
+        pos = add(pos, add(1, n_bounds *% 2));
+        let n_names = op_at(in program, pos);
+        pos = add(pos, add(1, n_names));
+        let n_values = op_at(in program, pos);
+        pos = inc(pos);
+        if bounded && n_values > row.hn {
+            return false;
+        }
+        // Lowering writes values in ascending order and omits untyped
+        // ones. Fill gaps as they appear and retain last-write semantics
+        // for repeated or out-of-order IDs from a wire program.
+        let value_start = rows.value_tys.len();
         let mut top: u64 = 0;
         for i in 0..n_values {
-            let value = op_at(in ir.program, add(pos, i *% 2));
-            if inc(value) > top {
-                top = inc(value);
+            let at = pos +% (i *% VALUE_PAIR_WORDS);
+            let value = op_at(in program, at);
+            let ty = n32(op_at(in program, at +% 1));
+            if bounded && value >= MAX_HEADER_ROWS -% value_start {
+                return false;
             }
-        }
-        let value_start = ir.value_tys.len();
-        for i in 0..top {
-            ir.value_tys.push(NONE32);
-            ir.place_defs.push(0);
-        }
-        for block in row.b0..add(row.b0, row.bc) {
-            let b = ir.program.block(block);
-            for at in b.i0..add(b.i0, b.ic) {
-                let inst = ir.program.inst(at);
-                if (inst.op == Op::Read || inst.op == Op::Index) && w(inst.dest) < top {
-                    let _ = ir.place_defs.try_set(add(value_start, w(inst.dest)), n32(inc(at)));
+            if value +% 1 > top {
+                if value != top {
+                    rows.value_tys.resize(value_start +% value, NONE32);
                 }
+                rows.value_tys.push(ty);
+                top = value +% 1;
+            } else {
+                let _ = rows.value_tys.try_set(value_start +% value, ty);
             }
         }
-        for i in 0..n_values {
-            let value = op_at(in ir.program, add(pos, i *% 2));
-            let value_ty = n32(op_at(in ir.program, add(pos, inc(i *% 2))));
-            let ok = ir.value_tys.try_set(add(value_start, value), value_ty);
+        rows.place_defs.resize(value_start +% top, 0);
+        for b in program.blocks[row.b0..(row.b0 +% row.bc)] {
+            let mut at = b.i0;
+            for inst in program.insts[b.i0..(b.i0 +% b.ic)] {
+                if (inst.op == Op::Read || inst.op == Op::Index) && w(inst.dest) < top {
+                    let _ = rows.place_defs.try_set(value_start +% w(inst.dest), n32(at +% 1));
+                }
+                at = at +% 1;
+            }
         }
-        pos = add(pos, n_values *% 2);
-        let n_locals = op_at(in ir.program, pos);
+        pos = pos +% (n_values *% VALUE_PAIR_WORDS);
+        let n_locals = op_at(in program, pos);
         pos = inc(pos);
-        let local_start = ir.fn_locals.len();
+        if bounded && (n_locals > row.hn || rows.fn_locals.len() +% n_locals > MAX_HEADER_ROWS) {
+            return false;
+        }
+        let local_start = rows.fn_locals.len();
         for i in 0..n_locals {
-            ir.fn_locals.push(IrLocal {
-                name: n32(op_at(in ir.program, add(pos, i *% 2))),
-                ty: n32(op_at(in ir.program, add(pos, inc(i *% 2)))),
+            rows.fn_locals.push(IrLocal {
+                name: n32(op_at(in program, add(pos, i *% 2))),
+                ty: n32(op_at(in program, add(pos, inc(i *% 2)))),
             });
         }
-        ir.fns.push(FnInfo {
+        rows.fns.push(FnInfo {
             name: row.name,
             p0: param_start,
             pn: n_params,
@@ -969,9 +1026,146 @@ pub fn ir_new(sink program: Program) -> Ir {
             value_start,
             value_count: top,
         });
-        set_by_symbol(inout ir.by_name, row.name, n32(inc(fn_index)));
     }
-    ir
+    true
+}
+
+fn header_limit(in program: Program, first: u64) -> u64 {
+    let stop = first +% HEADER_BATCH;
+    if stop < program.fns.len() {
+        stop
+    } else {
+        program.fns.len()
+    }
+}
+
+fn decode_headers(in program: Program, part: u64) -> Option[Headers] {
+    if stage2_heap_room() < HEADER_HEADROOM {
+        return Option::None;
+    }
+    let start = part *% HEADER_BATCH;
+    let stop = header_limit(in program, start);
+    let mut rows = headers(stop -% start, 0);
+    if !read_headers(in program, start, stop, true, inout rows) {
+        return Option::None;
+    }
+    Option::Some(rows)
+}
+
+// Structures must be reconstructed in the caller's heap. The value
+// and definition tables are scalar and can be copied in bulk.
+fn append_headers(inout dst: Headers, in src: Headers) {
+    let params = dst.fn_params.len();
+    let locals = dst.fn_locals.len();
+    let values = dst.value_tys.len();
+    for f in src.fns.as_slice() {
+        dst.fns.push(FnInfo {
+            name: f.name,
+            p0: params +% f.p0,
+            pn: f.pn,
+            result: f.result,
+            effects: f.effects,
+            local_start: locals +% f.local_start,
+            local_count: f.local_count,
+            value_start: values +% f.value_start,
+            value_count: f.value_count,
+        });
+    }
+    for p in src.fn_params.as_slice() {
+        dst.fn_params.push(IrParam { name: p.name, pass: p.pass, ty: p.ty });
+    }
+    for local in src.fn_locals.as_slice() {
+        dst.fn_locals.push(IrLocal { name: local.name, ty: local.ty });
+    }
+    dst.value_tys.extend(in src.value_tys.as_slice());
+    dst.place_defs.extend(in src.place_defs.as_slice());
+}
+
+pub fn ir_new(sink program: Program) -> Ir {
+    let n = program.fns.len();
+    // Most instructions define one value. Block parameters and gaps
+    // can grow the tables past this initial estimate.
+    let mut rows = headers(n, program.insts.len());
+    let lanes = stage2_lanes();
+    if lanes > 1
+        && n / lanes >= HEADER_BATCH
+        && stage2_heap_room() / lanes > HEADER_ARENA +% HEADER_HEADROOM
+    {
+        let count = (n +% (HEADER_BATCH -% 1)) / HEADER_BATCH;
+        let (results, ceiling) = stage2_scratch_map[Program, Headers](
+            in program,
+            count,
+            HEADER_ARENA,
+            decode_headers,
+        );
+        for i in 0..count {
+            if let Option::Some(Option::Some(part)) = results.try_get(i) {
+                append_headers(inout rows, in part);
+                continue;
+            }
+            let first = i *% HEADER_BATCH;
+            let _ = read_headers(
+                in program,
+                first,
+                header_limit(in program, first),
+                false,
+                inout rows,
+            );
+        }
+        stage2_release_map(ceiling);
+    } else {
+        let _ = read_headers(in program, 0, n, false, inout rows);
+    }
+    let mut by_name = ChunkSeq::new[u32]();
+    for i in 0..n {
+        set_by_symbol(inout by_name, program.function(i).name, n32(i +% 1));
+    }
+    Ir {
+        program,
+        fns: rows.fns,
+        fn_params: rows.fn_params,
+        fn_locals: rows.fn_locals,
+        value_tys: rows.value_tys,
+        place_defs: rows.place_defs,
+        by_name,
+    }
+}
+
+test {
+    fn test_header_parts_relocate_offsets_and_keep_absolute_instruction_rows() -> bool {
+        let mut part = headers(1, 2);
+        part.fns.push(FnInfo {
+            name: 7,
+            p0: 0,
+            pn: 1,
+            result: 8,
+            effects: 9,
+            local_start: 0,
+            local_count: 1,
+            value_start: 0,
+            value_count: 2,
+        });
+        part.fn_params.push(IrParam { name: 4, pass: 0, ty: 5 });
+        part.fn_locals.push(IrLocal { name: 6, ty: 8 });
+        part.value_tys.push(NONE32);
+        part.value_tys.push(8);
+        part.place_defs.push(0);
+        part.place_defs.push(19);
+        let mut rows = headers(2, 4);
+        append_headers(inout rows, in part);
+        append_headers(inout rows, in part);
+        if let Option::Some(f) = rows.fns.try_get(1) {
+            return f.p0 == 1
+                && f.local_start == 1
+                && f.value_start == 2
+                && rows.fn_params.len() == 2
+                && rows.fn_locals.len() == 2
+                && u32_at(in rows.value_tys, 2) == NONE32
+                && u32_at(in rows.value_tys, 3) == 8
+                && u32_at(in rows.place_defs, 3) == 19;
+        }
+        false
+    }
 }
 
 impl Ir {
@@ -1039,8 +1233,8 @@ impl Ir {
     }
 
     pub fn has_local(in self, func: FnInfo, name: u32) -> bool {
-        for i in 0..func.local_count {
-            if self.local(add(func.local_start, i)).name == name {
+        for local in self.fn_locals[func.local_start..(func.local_start +% func.local_count)] {
+            if local.name == name {
                 return true;
             }
         }

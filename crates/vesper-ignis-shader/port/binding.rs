@@ -35,34 +35,6 @@ unsafe extern "C" {
     fn vesper_ignis_shader_check_spirv(bytes: *mut u64, entry: *mut u64) -> i64;
     fn vesper_ignis_shader_validate_request(source: *mut u64, entries_packed: *mut u64, entry_count: i64) -> i64;
     fn vesper_ignis_shader_verify_wire_record(reflection_json: *mut u64, parameter: *mut u64, expected_size: i64, fields_packed: *mut u64, field_count: i64) -> i64;
-    fn vesper_ignis_shader_ERR_DUPLICATE_ENTRY() -> i64;
-    fn vesper_ignis_shader_ERR_ENTRY_POINT() -> i64;
-    fn vesper_ignis_shader_ERR_INST_LEN() -> i64;
-    fn vesper_ignis_shader_ERR_MISALIGNED() -> i64;
-    fn vesper_ignis_shader_ERR_MISSING_ENTRY() -> i64;
-    fn vesper_ignis_shader_ERR_UNSUPPORTED_STAGE() -> i64;
-    fn vesper_ignis_shader_ERR_VERSION() -> i64;
-    fn vesper_ignis_shader_FRAME_BAD_MAGIC() -> i64;
-    fn vesper_ignis_shader_FRAME_EMPTY() -> i64;
-    fn vesper_ignis_shader_FRAME_OK() -> i64;
-    fn vesper_ignis_shader_FRAME_TRAILING() -> i64;
-    fn vesper_ignis_shader_FRAME_TRUNCATED() -> i64;
-    fn vesper_ignis_shader_REQ_BAD_ENTRY() -> i64;
-    fn vesper_ignis_shader_REQ_BAD_ENTRY_COUNT() -> i64;
-    fn vesper_ignis_shader_REQ_BAD_SOURCE() -> i64;
-    fn vesper_ignis_shader_REQ_OK() -> i64;
-    fn vesper_ignis_shader_STAGE_AMPLIFICATION() -> i64;
-    fn vesper_ignis_shader_STAGE_ANY_HIT() -> i64;
-    fn vesper_ignis_shader_STAGE_CALLABLE() -> i64;
-    fn vesper_ignis_shader_STAGE_CLOSEST_HIT() -> i64;
-    fn vesper_ignis_shader_STAGE_COMPUTE() -> i64;
-    fn vesper_ignis_shader_STAGE_FRAGMENT() -> i64;
-    fn vesper_ignis_shader_STAGE_INTERSECTION() -> i64;
-    fn vesper_ignis_shader_STAGE_MESH() -> i64;
-    fn vesper_ignis_shader_STAGE_MISS() -> i64;
-    fn vesper_ignis_shader_STAGE_NONE() -> i64;
-    fn vesper_ignis_shader_STAGE_RAYGEN() -> i64;
-    fn vesper_ignis_shader_STAGE_VERTEX() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `ignis_shader`.
@@ -141,254 +113,58 @@ pub fn verify_wire_record(reflection_json: &[u8], parameter: &[u8], expected_siz
     raw != 0
 }
 
-/// Calls `ERR_DUPLICATE_ENTRY` of the Vesper library `ignis_shader` (`vesper_ignis_shader_ERR_DUPLICATE_ENTRY`).
-pub fn ERR_DUPLICATE_ENTRY() -> u64 {
-    // SAFETY: `vesper_ignis_shader_ERR_DUPLICATE_ENTRY` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_ERR_DUPLICATE_ENTRY() };
-    raw as u64
-}
+pub const ERR_DUPLICATE_ENTRY: u64 = 105;
 
-/// Calls `ERR_ENTRY_POINT` of the Vesper library `ignis_shader` (`vesper_ignis_shader_ERR_ENTRY_POINT`).
-pub fn ERR_ENTRY_POINT() -> u64 {
-    // SAFETY: `vesper_ignis_shader_ERR_ENTRY_POINT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_ERR_ENTRY_POINT() };
-    raw as u64
-}
+pub const ERR_ENTRY_POINT: u64 = 103;
 
-/// Calls `ERR_INST_LEN` of the Vesper library `ignis_shader` (`vesper_ignis_shader_ERR_INST_LEN`).
-pub fn ERR_INST_LEN() -> u64 {
-    // SAFETY: `vesper_ignis_shader_ERR_INST_LEN` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_ERR_INST_LEN() };
-    raw as u64
-}
+pub const ERR_INST_LEN: u64 = 102;
 
-/// Calls `ERR_MISALIGNED` of the Vesper library `ignis_shader` (`vesper_ignis_shader_ERR_MISALIGNED`).
-pub fn ERR_MISALIGNED() -> u64 {
-    // SAFETY: `vesper_ignis_shader_ERR_MISALIGNED` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_ERR_MISALIGNED() };
-    raw as u64
-}
+pub const ERR_MISALIGNED: u64 = 100;
 
-/// Calls `ERR_MISSING_ENTRY` of the Vesper library `ignis_shader` (`vesper_ignis_shader_ERR_MISSING_ENTRY`).
-pub fn ERR_MISSING_ENTRY() -> u64 {
-    // SAFETY: `vesper_ignis_shader_ERR_MISSING_ENTRY` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_ERR_MISSING_ENTRY() };
-    raw as u64
-}
+pub const ERR_MISSING_ENTRY: u64 = 106;
 
-/// Calls `ERR_UNSUPPORTED_STAGE` of the Vesper library `ignis_shader` (`vesper_ignis_shader_ERR_UNSUPPORTED_STAGE`).
-pub fn ERR_UNSUPPORTED_STAGE() -> u64 {
-    // SAFETY: `vesper_ignis_shader_ERR_UNSUPPORTED_STAGE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_ERR_UNSUPPORTED_STAGE() };
-    raw as u64
-}
+pub const ERR_UNSUPPORTED_STAGE: u64 = 104;
 
-/// Calls `ERR_VERSION` of the Vesper library `ignis_shader` (`vesper_ignis_shader_ERR_VERSION`).
-pub fn ERR_VERSION() -> u64 {
-    // SAFETY: `vesper_ignis_shader_ERR_VERSION` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_ERR_VERSION() };
-    raw as u64
-}
+pub const ERR_VERSION: u64 = 101;
 
-/// Calls `FRAME_BAD_MAGIC` of the Vesper library `ignis_shader` (`vesper_ignis_shader_FRAME_BAD_MAGIC`).
-pub fn FRAME_BAD_MAGIC() -> u64 {
-    // SAFETY: `vesper_ignis_shader_FRAME_BAD_MAGIC` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_FRAME_BAD_MAGIC() };
-    raw as u64
-}
+pub const FRAME_BAD_MAGIC: u64 = 1;
 
-/// Calls `FRAME_EMPTY` of the Vesper library `ignis_shader` (`vesper_ignis_shader_FRAME_EMPTY`).
-pub fn FRAME_EMPTY() -> u64 {
-    // SAFETY: `vesper_ignis_shader_FRAME_EMPTY` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_FRAME_EMPTY() };
-    raw as u64
-}
+pub const FRAME_EMPTY: u64 = 3;
 
-/// Calls `FRAME_OK` of the Vesper library `ignis_shader` (`vesper_ignis_shader_FRAME_OK`).
-pub fn FRAME_OK() -> u64 {
-    // SAFETY: `vesper_ignis_shader_FRAME_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_FRAME_OK() };
-    raw as u64
-}
+pub const FRAME_OK: u64 = 0;
 
-/// Calls `FRAME_TRAILING` of the Vesper library `ignis_shader` (`vesper_ignis_shader_FRAME_TRAILING`).
-pub fn FRAME_TRAILING() -> u64 {
-    // SAFETY: `vesper_ignis_shader_FRAME_TRAILING` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_FRAME_TRAILING() };
-    raw as u64
-}
+pub const FRAME_TRAILING: u64 = 4;
 
-/// Calls `FRAME_TRUNCATED` of the Vesper library `ignis_shader` (`vesper_ignis_shader_FRAME_TRUNCATED`).
-pub fn FRAME_TRUNCATED() -> u64 {
-    // SAFETY: `vesper_ignis_shader_FRAME_TRUNCATED` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_FRAME_TRUNCATED() };
-    raw as u64
-}
+pub const FRAME_TRUNCATED: u64 = 2;
 
-/// Calls `REQ_BAD_ENTRY` of the Vesper library `ignis_shader` (`vesper_ignis_shader_REQ_BAD_ENTRY`).
-pub fn REQ_BAD_ENTRY() -> u64 {
-    // SAFETY: `vesper_ignis_shader_REQ_BAD_ENTRY` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_REQ_BAD_ENTRY() };
-    raw as u64
-}
+pub const REQ_BAD_ENTRY: u64 = 3;
 
-/// Calls `REQ_BAD_ENTRY_COUNT` of the Vesper library `ignis_shader` (`vesper_ignis_shader_REQ_BAD_ENTRY_COUNT`).
-pub fn REQ_BAD_ENTRY_COUNT() -> u64 {
-    // SAFETY: `vesper_ignis_shader_REQ_BAD_ENTRY_COUNT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_REQ_BAD_ENTRY_COUNT() };
-    raw as u64
-}
+pub const REQ_BAD_ENTRY_COUNT: u64 = 2;
 
-/// Calls `REQ_BAD_SOURCE` of the Vesper library `ignis_shader` (`vesper_ignis_shader_REQ_BAD_SOURCE`).
-pub fn REQ_BAD_SOURCE() -> u64 {
-    // SAFETY: `vesper_ignis_shader_REQ_BAD_SOURCE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_REQ_BAD_SOURCE() };
-    raw as u64
-}
+pub const REQ_BAD_SOURCE: u64 = 1;
 
-/// Calls `REQ_OK` of the Vesper library `ignis_shader` (`vesper_ignis_shader_REQ_OK`).
-pub fn REQ_OK() -> u64 {
-    // SAFETY: `vesper_ignis_shader_REQ_OK` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_REQ_OK() };
-    raw as u64
-}
+pub const REQ_OK: u64 = 0;
 
-/// Calls `STAGE_AMPLIFICATION` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_AMPLIFICATION`).
-pub fn STAGE_AMPLIFICATION() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_AMPLIFICATION` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_AMPLIFICATION() };
-    raw as u64
-}
+pub const STAGE_AMPLIFICATION: u64 = 5;
 
-/// Calls `STAGE_ANY_HIT` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_ANY_HIT`).
-pub fn STAGE_ANY_HIT() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_ANY_HIT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_ANY_HIT() };
-    raw as u64
-}
+pub const STAGE_ANY_HIT: u64 = 8;
 
-/// Calls `STAGE_CALLABLE` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_CALLABLE`).
-pub fn STAGE_CALLABLE() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_CALLABLE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_CALLABLE() };
-    raw as u64
-}
+pub const STAGE_CALLABLE: u64 = 11;
 
-/// Calls `STAGE_CLOSEST_HIT` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_CLOSEST_HIT`).
-pub fn STAGE_CLOSEST_HIT() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_CLOSEST_HIT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_CLOSEST_HIT() };
-    raw as u64
-}
+pub const STAGE_CLOSEST_HIT: u64 = 7;
 
-/// Calls `STAGE_COMPUTE` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_COMPUTE`).
-pub fn STAGE_COMPUTE() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_COMPUTE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_COMPUTE() };
-    raw as u64
-}
+pub const STAGE_COMPUTE: u64 = 1;
 
-/// Calls `STAGE_FRAGMENT` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_FRAGMENT`).
-pub fn STAGE_FRAGMENT() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_FRAGMENT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_FRAGMENT() };
-    raw as u64
-}
+pub const STAGE_FRAGMENT: u64 = 3;
 
-/// Calls `STAGE_INTERSECTION` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_INTERSECTION`).
-pub fn STAGE_INTERSECTION() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_INTERSECTION` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_INTERSECTION() };
-    raw as u64
-}
+pub const STAGE_INTERSECTION: u64 = 10;
 
-/// Calls `STAGE_MESH` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_MESH`).
-pub fn STAGE_MESH() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_MESH` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_MESH() };
-    raw as u64
-}
+pub const STAGE_MESH: u64 = 4;
 
-/// Calls `STAGE_MISS` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_MISS`).
-pub fn STAGE_MISS() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_MISS` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_MISS() };
-    raw as u64
-}
+pub const STAGE_MISS: u64 = 9;
 
-/// Calls `STAGE_NONE` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_NONE`).
-pub fn STAGE_NONE() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_NONE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_NONE() };
-    raw as u64
-}
+pub const STAGE_NONE: u64 = 0;
 
-/// Calls `STAGE_RAYGEN` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_RAYGEN`).
-pub fn STAGE_RAYGEN() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_RAYGEN` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_RAYGEN() };
-    raw as u64
-}
+pub const STAGE_RAYGEN: u64 = 6;
 
-/// Calls `STAGE_VERTEX` of the Vesper library `ignis_shader` (`vesper_ignis_shader_STAGE_VERTEX`).
-pub fn STAGE_VERTEX() -> u64 {
-    // SAFETY: `vesper_ignis_shader_STAGE_VERTEX` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_ignis_shader_STAGE_VERTEX() };
-    raw as u64
-}
+pub const STAGE_VERTEX: u64 = 2;

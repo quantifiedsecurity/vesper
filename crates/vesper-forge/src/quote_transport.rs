@@ -197,21 +197,43 @@ pub fn finish_expr_outcome(
 ) -> Result<ExpandedExpr, Error> {
     let checked = (|| {
         expansion.validate_host(host)?;
-        let mut charge = outcome.items.len();
-        for item in &outcome.items {
-            if let q::Item::Generated(t) = item {
-                charge = add(
-                    charge,
-                    t.text
-                        .len()
-                        .checked_mul(4)
-                        .ok_or(q::Error::Budget(q::Resource::Work))?,
-                )?;
+        #[cfg(vesper_port)]
+        let charge = {
+            let gen_lens: Vec<u64> = outcome
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    q::Item::Generated(t) => Some(t.text.len() as u64),
+                    q::Item::InputSlot(_) => None,
+                })
+                .collect();
+            let diag_lens: Vec<u64> = outcome
+                .diagnostics
+                .iter()
+                .map(|d| d.message.len() as u64)
+                .collect();
+            crate::port::quote_outcome_charge(outcome.items.len(), &gen_lens, &diag_lens)
+                .ok_or(q::Error::Budget(q::Resource::Work))?
+        };
+        #[cfg(not(vesper_port))]
+        let charge = {
+            let mut acc = outcome.items.len();
+            for item in &outcome.items {
+                if let q::Item::Generated(t) = item {
+                    acc = add(
+                        acc,
+                        t.text
+                            .len()
+                            .checked_mul(4)
+                            .ok_or(q::Error::Budget(q::Resource::Work))?,
+                    )?;
+                }
             }
-        }
-        for d in &outcome.diagnostics {
-            charge = add(charge, d.message.len() + 1)?;
-        }
+            for d in &outcome.diagnostics {
+                acc = add(acc, d.message.len() + 1)?;
+            }
+            acc
+        };
         budget.charge_work(charge)?;
         limits.check_outcome(outcome, expansion.inputs().len(), false)?;
         if outcome

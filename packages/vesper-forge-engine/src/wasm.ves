@@ -1,0 +1,608 @@
+// Stage 2 WASI macro component pre-check and post-expansion [T-MacroConfinement]
+// verification (§7.4). Tier 1 declarative `vesper forge <check|expand|lean|migrate>`
+// stays completely untouched and never executes WASI components.
+use super::{
+    ACTION_CHECK,
+    ForgeRun,
+    Stage,
+    declined_run,
+    forge_frontend_with_original,
+    read_regular,
+    rejected_run,
+    rejection,
+    same_bytes,
+};
+
+const MAX_WASM_SOURCE_BYTES: u64 = 131072;
+const MAX_WASM_POLICY_BYTES: u64 = 65536;
+const MAX_WASM_IDENT_BYTES: u64 = 256;
+const WASM_BYTE_LIMIT_MSG: Str = "source macro file byte limit exceeded";
+
+const ASCII_TAB: u8 = 9;
+const ASCII_LF: u8 = 10;
+const ASCII_CR: u8 = 13;
+const ASCII_SPACE: u8 = 32;
+const ASCII_QUOTE: u8 = 34;
+const ASCII_SQUOTE: u8 = 39;
+const ASCII_LPAREN: u8 = 40;
+const ASCII_RPAREN: u8 = 41;
+const ASCII_STAR: u8 = 42;
+const ASCII_SLASH: u8 = 47;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_SEMI: u8 = 59;
+const ASCII_EQ: u8 = 61;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LBRACKET: u8 = 91;
+const ASCII_BACKSLASH: u8 = 92;
+const ASCII_RBRACKET: u8 = 93;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_LBRACE: u8 = 123;
+const ASCII_RBRACE: u8 = 125;
+const ASCII_DEL: u8 = 127;
+
+const ATTR_HASH_WASM_LEN: u64 = 12;
+const ATTR_AT_WASM_LEN: u64 = 11;
+const KEYWORD_ENTRY_LEN: u64 = 5;
+const KEYWORD_MACRO_SPACE_LEN: u64 = 6;
+const KEYWORD_EXPR_LEN: u64 = 4;
+const KEYWORD_QUOTE_LEN: u64 = 5;
+const ARROW_LEN: u64 = 2;
+const TWO_BYTE_STEP: u64 = 2;
+
+pub struct WasmMacroSpec {
+    pub ok: bool,
+    pub source: ChunkSeq[u8],
+    pub attr_start: u64,
+    pub sig_start: u64,
+    pub body_start: u64,
+    pub body_end: u64,
+    pub macro_name: ChunkSeq[u8],
+    pub entry_name: ChunkSeq[u8],
+    pub failure: ForgeRun,
+}
+
+fn failed_wasm_spec(run: ForgeRun) -> WasmMacroSpec {
+    WasmMacroSpec {
+        ok: false,
+        source: ChunkSeq::new[u8](),
+        attr_start: 0,
+        sig_start: 0,
+        body_start: 0,
+        body_end: 0,
+        macro_name: ChunkSeq::new[u8](),
+        entry_name: ChunkSeq::new[u8](),
+        failure: run,
+    }
+}
+
+fn is_ws(b: u8) -> bool {
+    b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z)
+        || (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z)
+        || (b >= ASCII_ZERO && b <= ASCII_NINE)
+        || b == ASCII_UNDERSCORE
+}
+
+fn skip_ws(in bytes: Slice[u8], start: u64) -> u64 {
+    let mut at = start;
+    while at < bytes.len() && is_ws(bytes.try_get(at).unwrap_or(0)) {
+        at = at +% 1;
+    }
+    at
+}
+
+// Advance past a quoted string, character literal, line comment, or block
+// comment starting at `at`. Returns `Option::None` if a literal or block
+// comment is unterminated, or `Option::Some(next)` (`next == at` when `at`
+// does not start a comment or string).
+fn skip_literal_or_comment(in bytes: Slice[u8], at: u64) -> Option[u64] {
+    if at >= bytes.len() {
+        return Option::Some(at);
+    }
+    let ch = bytes.try_get(at).unwrap_or(0);
+    if ch == ASCII_QUOTE || ch == ASCII_SQUOTE {
+        let mut cur = at +% 1;
+        while cur < bytes.len() {
+            let b = bytes.try_get(cur).unwrap_or(0);
+            if b == ASCII_BACKSLASH {
+                if cur +% 1 >= bytes.len() {
+                    return Option::None;
+                }
+                cur = cur +% TWO_BYTE_STEP;
+                continue;
+            }
+            if b == ch {
+                return Option::Some(cur +% 1);
+            }
+            if b == ASCII_LF || b == ASCII_CR {
+                return Option::None;
+            }
+            cur = cur +% 1;
+        }
+        return Option::None;
+    }
+    if ch == ASCII_SLASH && at +% 1 < bytes.len() {
+        let next = bytes.try_get(at +% 1).unwrap_or(0);
+        if next == ASCII_SLASH {
+            let mut cur = at +% TWO_BYTE_STEP;
+            while cur < bytes.len() && bytes.try_get(cur).unwrap_or(0) != ASCII_LF {
+                cur = cur +% 1;
+            }
+            return Option::Some(cur);
+        }
+        if next == ASCII_STAR {
+            let mut cur = at +% TWO_BYTE_STEP;
+            while cur +% 1 < bytes.len() {
+                if bytes.try_get(cur).unwrap_or(0) == ASCII_STAR
+                    && bytes.try_get(cur +% 1).unwrap_or(0) == ASCII_SLASH
+                {
+                    return Option::Some(cur +% TWO_BYTE_STEP);
+                }
+                cur = cur +% 1;
+            }
+            return Option::None;
+        }
+    }
+    Option::Some(at)
+}
+
+fn skip_ws_and_comments(in bytes: Slice[u8], start: u64) -> Option[u64] {
+    let mut at = start;
+    while at < bytes.len() {
+        if is_ws(bytes.try_get(at).unwrap_or(0)) {
+            at = at +% 1;
+        } else if bytes.try_get(at).unwrap_or(0) == ASCII_SLASH {
+            let next = match skip_literal_or_comment(in bytes, at) {
+                Option::Some(pos) => pos,
+                Option::None => return Option::None,
+            };
+            if next == at {
+                return Option::Some(at);
+            }
+            at = next;
+        } else {
+            return Option::Some(at);
+        }
+    }
+    Option::Some(at)
+}
+
+// Scan from the opening `{` at `open_brace` to the byte index immediately
+// after its matching `}`, ignoring braces inside strings, char literals, and
+// comments, and requiring balanced `()` and `[]` within the block.
+fn scan_brace_block(in bytes: Slice[u8], open_brace: u64) -> Option[u64] {
+    if open_brace >= bytes.len() || bytes.try_get(open_brace).unwrap_or(0) != ASCII_LBRACE {
+        return Option::None;
+    }
+    let mut brace_depth: u64 = 1;
+    let mut paren_depth: u64 = 0;
+    let mut bracket_depth: u64 = 0;
+    let mut cur = open_brace +% 1;
+    while cur < bytes.len() && brace_depth > 0 {
+        let skipped = match skip_literal_or_comment(in bytes, cur) {
+            Option::Some(pos) => pos,
+            Option::None => return Option::None,
+        };
+        if skipped > cur {
+            cur = skipped;
+        } else {
+            let ch = bytes.try_get(cur).unwrap_or(0);
+            if ch == ASCII_LBRACE {
+                brace_depth = brace_depth +% 1;
+            } else if ch == ASCII_RBRACE {
+                brace_depth = brace_depth -% 1;
+            } else if ch == ASCII_LPAREN {
+                paren_depth = paren_depth +% 1;
+            } else if ch == ASCII_RPAREN {
+                if paren_depth == 0 {
+                    return Option::None;
+                }
+                paren_depth = paren_depth -% 1;
+            } else if ch == ASCII_LBRACKET {
+                bracket_depth = bracket_depth +% 1;
+            } else if ch == ASCII_RBRACKET {
+                if bracket_depth == 0 {
+                    return Option::None;
+                }
+                bracket_depth = bracket_depth -% 1;
+            }
+            cur = cur +% 1;
+        }
+    }
+    if brace_depth != 0 || paren_depth != 0 || bracket_depth != 0 {
+        return Option::None;
+    }
+    Option::Some(cur)
+}
+
+fn starts_with_at(in bytes: Slice[u8], at: u64, in needle: Str) -> bool {
+    let nb = needle.as_bytes();
+    if bytes.len() < nb.len() || at > (bytes.len() -% nb.len()) {
+        return false;
+    }
+    same_bytes(in bytes[at..(at +% nb.len())], in nb)
+}
+
+fn starts_with_quote_keyword(in bytes: Slice[u8]) -> bool {
+    if !starts_with_at(in bytes, 0, in "quote") {
+        return false;
+    }
+    if bytes.len() == KEYWORD_QUOTE_LEN {
+        return true;
+    }
+    !is_ident_byte(bytes.try_get(KEYWORD_QUOTE_LEN).unwrap_or(0))
+}
+
+// Verify guest expansion output cannot escape `{ quote { ... } }`:
+// - Returns `Some(true)` when the entire guest output is a single balanced
+//   `quote { ... }` block with no trailing tokens.
+// - Returns `Some(false)` when the guest output is a balanced expression with
+//   no unmatched delimiters, no unterminated strings/comments, and no
+//   top-level `;` statement separators.
+// - Returns `None` if the guest output is malformed or escapes the quotation.
+fn validate_guest_expansion(in bytes: Slice[u8]) -> Option[bool] {
+    if starts_with_quote_keyword(in bytes) {
+        let open = match skip_ws_and_comments(in bytes, KEYWORD_QUOTE_LEN) {
+            Option::Some(pos) => pos,
+            Option::None => return Option::None,
+        };
+        let after = match scan_brace_block(in bytes, open) {
+            Option::Some(pos) => pos,
+            Option::None => return Option::None,
+        };
+        let trailing = match skip_ws_and_comments(in bytes, after) {
+            Option::Some(pos) => pos,
+            Option::None => return Option::None,
+        };
+        if trailing != bytes.len() {
+            return Option::None;
+        }
+        return Option::Some(true);
+    }
+    let mut brace_depth: u64 = 0;
+    let mut paren_depth: u64 = 0;
+    let mut bracket_depth: u64 = 0;
+    let mut cur: u64 = 0;
+    while cur < bytes.len() {
+        let skipped = match skip_literal_or_comment(in bytes, cur) {
+            Option::Some(pos) => pos,
+            Option::None => return Option::None,
+        };
+        if skipped > cur {
+            cur = skipped;
+        } else {
+            let ch = bytes.try_get(cur).unwrap_or(0);
+            if ch == ASCII_LBRACE {
+                brace_depth = brace_depth +% 1;
+            } else if ch == ASCII_RBRACE {
+                if brace_depth == 0 {
+                    return Option::None;
+                }
+                brace_depth = brace_depth -% 1;
+            } else if ch == ASCII_LPAREN {
+                paren_depth = paren_depth +% 1;
+            } else if ch == ASCII_RPAREN {
+                if paren_depth == 0 {
+                    return Option::None;
+                }
+                paren_depth = paren_depth -% 1;
+            } else if ch == ASCII_LBRACKET {
+                bracket_depth = bracket_depth +% 1;
+            } else if ch == ASCII_RBRACKET {
+                if bracket_depth == 0 {
+                    return Option::None;
+                }
+                bracket_depth = bracket_depth -% 1;
+            } else if ch == ASCII_SEMI
+                && brace_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+            {
+                return Option::None;
+            }
+            cur = cur +% 1;
+        }
+    }
+    if brace_depth != 0 || paren_depth != 0 || bracket_depth != 0 {
+        return Option::None;
+    }
+    Option::Some(false)
+}
+
+fn find_from(in bytes: Slice[u8], from: u64, in needle: Str) -> Option[u64] {
+    let nb = needle.as_bytes();
+    if bytes.len() < nb.len() || from > (bytes.len() -% nb.len()) {
+        return Option::None;
+    }
+    let last = bytes.len() -% nb.len();
+    let mut at = from;
+    while at <= last {
+        if same_bytes(in bytes[at..(at +% nb.len())], in nb) {
+            return Option::Some(at);
+        }
+        at = at +% 1;
+    }
+    Option::None
+}
+
+fn parse_attr_entry(in attr_body: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let pos = match find_from(in attr_body, 0, in "entry") {
+        Option::Some(p) => p,
+        Option::None => return Option::Some(ChunkSeq::new[u8]()),
+    };
+    let mut at = skip_ws(in attr_body, pos +% KEYWORD_ENTRY_LEN);
+    if at >= attr_body.len() || attr_body.try_get(at).unwrap_or(0) != ASCII_EQ {
+        return Option::None;
+    }
+    at = skip_ws(in attr_body, at +% 1);
+    if at >= attr_body.len() || attr_body.try_get(at).unwrap_or(0) != ASCII_QUOTE {
+        return Option::None;
+    }
+    at = at +% 1;
+    let start = at;
+    while at < attr_body.len() && attr_body.try_get(at).unwrap_or(0) != ASCII_QUOTE {
+        let ch = attr_body.try_get(at).unwrap_or(0);
+        if ch < ASCII_SPACE || ch == ASCII_DEL {
+            return Option::None;
+        }
+        at = at +% 1;
+    }
+    if at >= attr_body.len() || at == start || (at -% start) > MAX_WASM_IDENT_BYTES {
+        return Option::None;
+    }
+    let mut entry = ChunkSeq::new[u8]();
+    entry.extend(in attr_body[start..at]);
+    Option::Some(entry)
+}
+
+pub fn prepare_wasm_macro(action: u32, in input: Slice[u8]) -> WasmMacroSpec eff [Ffi[StdFs]] {
+    let check = action == ACTION_CHECK;
+    let read = read_regular(in input, MAX_WASM_SOURCE_BYTES);
+    if !read.ok {
+        return failed_wasm_spec(rejected_run(check, in read.rejection, in "".as_bytes()));
+    }
+    let src = read.bytes.as_slice();
+    let (attr_start, bracket_form, after_head) = match find_from(in src, 0, in "#[wasm_macro") {
+        Option::Some(p) => (p, true, p +% ATTR_HASH_WASM_LEN),
+        Option::None => match find_from(in src, 0, in "@wasm_macro") {
+            Option::Some(p) => (p, false, p +% ATTR_AT_WASM_LEN),
+            Option::None => {
+                let mut r = rejection(
+                    Stage::StageConfig,
+                    in "expected #[wasm_macro(...)] or @wasm_macro(...) declaration".as_bytes(),
+                );
+                r.has_source = true;
+                return failed_wasm_spec(rejected_run(check, in r, in src));
+            },
+        },
+    };
+    let mut at = skip_ws(in src, after_head);
+    let mut attr_body_start = at;
+    let mut attr_body_end = at;
+    if at < src.len() && src.try_get(at).unwrap_or(0) == ASCII_LPAREN {
+        let mut depth: u64 = 1;
+        at = at +% 1;
+        attr_body_start = at;
+        while at < src.len() && depth > 0 {
+            let b = src.try_get(at).unwrap_or(0);
+            if b == ASCII_LPAREN {
+                depth = depth +% 1;
+            } else if b == ASCII_RPAREN {
+                depth = depth -% 1;
+                if depth == 0 {
+                    attr_body_end = at;
+                }
+            }
+            at = at +% 1;
+        }
+        if depth != 0 {
+            let mut r = rejection(Stage::StageParse, in "unclosed wasm_macro attribute".as_bytes());
+            r.has_source = true;
+            return failed_wasm_spec(rejected_run(check, in r, in src));
+        }
+    }
+    if bracket_form {
+        at = skip_ws(in src, at);
+        if at >= src.len() || src.try_get(at).unwrap_or(0) != ASCII_RBRACKET {
+            let mut r = rejection(
+                Stage::StageParse,
+                in "unclosed #[wasm_macro] bracket".as_bytes(),
+            );
+            r.has_source = true;
+            return failed_wasm_spec(rejected_run(check, in r, in src));
+        }
+        at = at +% 1;
+    }
+    let parsed_entry = match parse_attr_entry(in src[attr_body_start..attr_body_end]) {
+        Option::Some(v) => v,
+        Option::None => {
+            let mut r = rejection(
+                Stage::StageConfig,
+                in "invalid wasm_macro entry attribute".as_bytes(),
+            );
+            r.has_source = true;
+            return failed_wasm_spec(rejected_run(check, in r, in src));
+        },
+    };
+    let sig_start = skip_ws(in src, at);
+    if !starts_with_at(in src, sig_start, in "macro ") {
+        let mut r = rejection(
+            Stage::StageParse,
+            in "wasm_macro attribute must precede a macro declaration".as_bytes(),
+        );
+        r.has_source = true;
+        return failed_wasm_spec(rejected_run(check, in r, in src));
+    }
+    let name_start = skip_ws(in src, sig_start +% KEYWORD_MACRO_SPACE_LEN);
+    let mut name_end = name_start;
+    while name_end < src.len() && is_ident_byte(src.try_get(name_end).unwrap_or(0)) {
+        name_end = name_end +% 1;
+    }
+    if name_end == name_start || (name_end -% name_start) > MAX_WASM_IDENT_BYTES {
+        let mut r = rejection(Stage::StageParse, in "invalid wasm_macro identifier".as_bytes());
+        r.has_source = true;
+        return failed_wasm_spec(rejected_run(check, in r, in src));
+    }
+    let mut macro_name = ChunkSeq::new[u8]();
+    macro_name.extend(in src[name_start..name_end]);
+    let entry_name = if parsed_entry.is_empty() {
+        let mut copy_name = ChunkSeq::new[u8]();
+        copy_name.extend(in macro_name.as_slice());
+        copy_name
+    } else {
+        parsed_entry
+    };
+    let arrow = match find_from(in src, name_end, in "->") {
+        Option::Some(p) => p,
+        Option::None => {
+            let mut r = rejection(
+                Stage::StageParse,
+                in "wasm_macro declaration requires '-> expr'".as_bytes(),
+            );
+            r.has_source = true;
+            return failed_wasm_spec(rejected_run(check, in r, in src));
+        },
+    };
+    let cat_at = skip_ws(in src, arrow +% ARROW_LEN);
+    if !starts_with_at(in src, cat_at, in "expr") {
+        let mut r = rejection(
+            Stage::StageUnsupported,
+            in "wasm_macro currently supports '-> expr' expansions".as_bytes(),
+        );
+        r.has_source = true;
+        return failed_wasm_spec(rejected_run(check, in r, in src));
+    }
+    let body_start = skip_ws(in src, cat_at +% KEYWORD_EXPR_LEN);
+    if body_start >= src.len() {
+        let mut r = rejection(Stage::StageParse, in "missing wasm_macro body or ';'".as_bytes());
+        r.has_source = true;
+        return failed_wasm_spec(rejected_run(check, in r, in src));
+    }
+    let first_body = src.try_get(body_start).unwrap_or(0);
+    let body_end = if first_body == ASCII_SEMI {
+        body_start +% 1
+    } else if first_body == ASCII_LBRACE {
+        match scan_brace_block(in src, body_start) {
+            Option::Some(end_pos) => end_pos,
+            Option::None => {
+                let mut r = rejection(Stage::StageParse, in "unclosed wasm_macro body".as_bytes());
+                r.has_source = true;
+                return failed_wasm_spec(rejected_run(check, in r, in src));
+            },
+        }
+    } else {
+        let mut r = rejection(
+            Stage::StageParse,
+            in "expected ';' or '{ ... }' after wasm_macro signature".as_bytes(),
+        );
+        r.has_source = true;
+        return failed_wasm_spec(rejected_run(check, in r, in src));
+    };
+    WasmMacroSpec {
+        ok: true,
+        source: read.bytes,
+        attr_start,
+        sig_start,
+        body_start,
+        body_end,
+        macro_name,
+        entry_name,
+        failure: declined_run(),
+    }
+}
+
+pub fn reject_wasm_execution(
+    action: u32,
+    in original: Slice[u8],
+    in message: Slice[u8],
+) -> ForgeRun {
+    let mut r = rejection(Stage::StageUnsupported, in message);
+    r.has_source = !original.is_empty();
+    rejected_run(action == ACTION_CHECK, in r, in original)
+}
+
+pub fn finish_wasm_macro(
+    action: u32,
+    in spec: WasmMacroSpec,
+    in guest_output_path: Slice[u8],
+    in package: Slice[u8],
+    has_policy: bool,
+    in policy_path: Slice[u8],
+) -> ForgeRun eff [Ffi[StdFs]] {
+    let check = action == ACTION_CHECK;
+    let orig = spec.source.as_slice();
+    let guest_read = read_regular(in guest_output_path, MAX_WASM_SOURCE_BYTES);
+    if !guest_read.ok {
+        let mut r = rejection(Stage::StageIo, in guest_read.rejection.message.as_slice());
+        r.has_source = true;
+        return rejected_run(check, in r, in orig);
+    }
+    let guest_raw = guest_read.bytes.as_slice();
+    let trim_start = skip_ws(in guest_raw, 0);
+    let mut trim_end = guest_raw.len();
+    while trim_end > trim_start && is_ws(guest_raw.try_get(trim_end -% 1).unwrap_or(0)) {
+        trim_end = trim_end -% 1;
+    }
+    if trim_start >= trim_end {
+        let mut r = rejection(
+            Stage::StageParse,
+            in "wasm macro component wrote empty expansion".as_bytes(),
+        );
+        r.has_source = true;
+        return rejected_run(check, in r, in orig);
+    }
+    let guest_trimmed = guest_raw[trim_start..trim_end];
+    let has_quote_wrapper = match validate_guest_expansion(in guest_trimmed) {
+        Option::Some(wrapped) => wrapped,
+        Option::None => {
+            let mut r = rejection(
+                Stage::StageParse,
+                in "wasm macro component expansion escaped quotation boundary".as_bytes(),
+            );
+            r.has_source = true;
+            return rejected_run(check, in r, in orig);
+        },
+    };
+    let mut spliced = ChunkSeq::new[u8]();
+    spliced.extend(in orig[0..spec.attr_start]);
+    spliced.extend(in orig[spec.sig_start..spec.body_start]);
+    if has_quote_wrapper {
+        spliced.extend(in " { ".as_bytes());
+        spliced.extend(in guest_trimmed);
+        spliced.extend(in " }".as_bytes());
+    } else {
+        spliced.extend(in " { quote { ".as_bytes());
+        spliced.extend(in guest_trimmed);
+        spliced.extend(in " } }".as_bytes());
+    }
+    spliced.extend(in orig[spec.body_end..orig.len()]);
+    if spliced.len() > MAX_WASM_SOURCE_BYTES {
+        let mut r = rejection(Stage::StageResource, in WASM_BYTE_LIMIT_MSG.as_bytes());
+        r.has_source = true;
+        return rejected_run(check, in r, in orig);
+    }
+    if has_policy {
+        let config = read_regular(in policy_path, MAX_WASM_POLICY_BYTES);
+        if !config.ok {
+            let mut r = rejection(Stage::StageConfig, in config.rejection.message.as_slice());
+            r.has_source = true;
+            return rejected_run(check, in r, in orig);
+        }
+        return forge_frontend_with_original(
+            action,
+            in orig,
+            in spliced,
+            in package,
+            true,
+            in config.bytes.as_slice(),
+        );
+    }
+    forge_frontend_with_original(action, in orig, in spliced, in package, false, in "".as_bytes())
+}

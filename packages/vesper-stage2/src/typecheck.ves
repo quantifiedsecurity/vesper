@@ -29,6 +29,7 @@ use @vesper/check-data::names::{
     region_identity_lookup,
     region_sequence_arity,
 };
+use @vesper/check-data::rebase::{Prefix, Rebase, merge_tables, prefix};
 use @vesper/check-data::types::{
     EffNode,
     FAIL_NAME,
@@ -57,6 +58,10 @@ use @vesper/check-data::util::{
     push_decimal,
     return_vector,
     stage2_heap_room,
+    stage2_lanes,
+    stage2_map,
+    stage2_release_map,
+    stage2_scratch_map,
     take_vector,
     u32_at,
     u64_at,
@@ -153,6 +158,7 @@ use self::closure_types::{
     inferred_copy_body,
     inferred_detfloat_body,
 };
+use self::expr_marks::{BITS_PER_WORD, mark, mark_words, marked, merge_marks};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
 use self::ffi::OPEN_TYPE;
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
@@ -183,6 +189,7 @@ use self::sugar_policy::{
     captured_value_fault,
     codegen_effect_denied,
     contains,
+    copy_inputs,
     diagnose_policy_fault,
     empty_inputs,
     failure_row,
@@ -212,12 +219,14 @@ use self::traits::{
     conf_at,
     conf_fn,
     conformance_owner,
+    copy_trait_info,
     fn_of as find_fn,
     has_bound_method,
     infer_bound_trait_generics,
     is_brand_mismatch,
     is_object,
     is_stub,
+    lookup_last_colon,
     mentions_generic,
     needs_instance,
     normalize_associated,
@@ -416,6 +425,7 @@ enum ConstantFaultKind: _ {
     FixedKind = 0,
     ConflictingUses = 1,
     LiteralRange = 2,
+    BoolForInteger = 3,
 }
 
 copy struct ConstantTypeFault {
@@ -492,6 +502,7 @@ pub struct Tc {
     // `retype_span` look for the rows it recorded, which are all at or past
     // it, since a source span belongs to one function. 0 outside a function.
     span_floor: u64,
+    recent_spans: ChunkSeq[u64],
     infer_ty: u32,
     ret_ty: u32,
     unit_ty: u32,
@@ -506,7 +517,7 @@ pub struct Tc {
     scratch1: ChunkSeq[u32],
     sugar: PolicyInputs,
     sugar_violation: u64,
-    sugar_checked_calls: ChunkSeq[bool],
+    sugar_checked_calls: ChunkSeq[u64],
     sugar_ambient_row: u32,
     sugar_handler_row: u32,
     pulse_child: Option[PolicySpan],
@@ -537,7 +548,7 @@ pub struct Tc {
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
     sequence_match_subject: u64,
-    projected_methods: ChunkSeq[bool],
+    projected_methods: ChunkSeq[u64],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -590,6 +601,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         marks: ChunkSeq::new[u64](),
         spans: ChunkSeq::new[SpanRow](),
         span_floor: 0,
+        recent_spans: ChunkSeq::new[u64](),
         infer_ty,
         ret_ty: infer_ty,
         unit_ty,
@@ -604,7 +616,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         scratch1: ChunkSeq::new[u32](),
         sugar,
         sugar_violation: POLICY_OK,
-        sugar_checked_calls: ChunkSeq::new[bool](),
+        sugar_checked_calls: ChunkSeq::new[u64](),
         sugar_ambient_row: empty_row,
         sugar_handler_row: empty_row,
         pulse_child: Option::None,
@@ -631,7 +643,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         projection_fault: Option::None,
         projection_child: NONE64,
         sequence_match_subject: NONE64,
-        projected_methods: ChunkSeq::new[bool](),
+        projected_methods: ChunkSeq::new[u64](),
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -935,6 +947,16 @@ pub fn find_eop(in a: Ast, inout names: Names, cname: u32) -> Option[(Ef, Eop)] 
     find_effect_method(in a, ename, opname)
 }
 
+pub fn lookup_eop(
+    in a: Ast,
+    in names: Names,
+    cname: u32,
+    inout pending: ChunkSeq[u32],
+) -> Option[(Ef, Eop)] {
+    let (ename, opname) = lookup_last_colon(in names, cname, inout pending);
+    find_effect_method(in a, ename, opname)
+}
+
 fn find_effect_method(in a: Ast, ename: u32, opname: u32) -> Option[(Ef, Eop)] {
     if ename == NONE32 || w(ename) >= a.eff_by_name.len() {
         return Option::None;
@@ -961,13 +983,14 @@ fn find_effect_method(in a: Ast, ename: u32, opname: u32) -> Option[(Ef, Eop)] {
     }
 }
 
-pub fn record_span(inout tc.{spans, types, world}: Tc, s0: u64, s1: u64, ty: u32) {
+pub fn record_span(inout tc.{spans, recent_spans, types, world}: Tc, s0: u64, s1: u64, ty: u32) {
     if s0 == 0 && s1 == 0 {
         return;
     }
     let dt = default_type(inout tc.types, ty);
     let (start, end) = tc.world.expr_key(s0, s1);
     tc.spans.push(SpanRow { start, end, ty: dt });
+    let _ = tc.recent_spans.try_set(span_slot(start, end), tc.spans.len());
 }
 
 pub fn ctor_info(inout tc.{names, types, world}: Tc, cname: u32, dt: u32) -> (u32, u64, Vars) {
@@ -3613,7 +3636,7 @@ fn record_projected_method(inout tc: Tc, in a: Ast, id: u64, callee: Ex) {
     match projection_permission(in tc, in a, root, in fields, TyPass::Sink) {
         Option::Some(cap) => {
             if cap == TyPass::In {
-                let marked = tc.projected_methods.try_set(id, true);
+                mark(inout tc.projected_methods, id);
             }
         },
         Option::None => projection_fault(inout tc, a.ex(callee.a), ProjectionError::Outside),
@@ -3623,11 +3646,19 @@ fn record_projected_method(inout tc: Tc, in a: Ast, id: u64, callee: Ex) {
 fn validate_projected_methods(
     inout context: Ctx,
     in a: Ast,
-    in methods: Slice[bool],
+    in methods: ChunkSeq[u64],
     inout output: ChunkSeq[u8],
 ) {
-    for i in 0..methods.len() {
-        if methods.try_get(i).unwrap_or(false) {
+    for word in 0..methods.len() {
+        let bits = u64_at(in methods, word);
+        if bits == 0 {
+            continue;
+        }
+        for bit in 0..BITS_PER_WORD {
+            let i = word *% BITS_PER_WORD +% bit;
+            if i >= a.exs.len() || !marked(in methods, i) {
+                continue;
+            }
             let call = a.ex(i);
             let callee = a.ex(call.a);
             let name = n32(callee.b);
@@ -4905,17 +4936,13 @@ pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
             }
         }
     }
-    if !tc.lit_probe {
+    if !tc.lit_probe && is_unit_form(in tc, target) {
         // A value typed `Unit` or `()` takes the other spelling its context
         // settled on (`refine_annotation` of the compatible pair): a call
         // of a `-> Unit` function in a `match` arm beside a `{}` arm is
         // `()`, which the inliner's signature test tells apart.
         let actual = span_ty(in tc, e.s0, e.s1);
-        if actual != NONE32
-            && actual != target
-            && is_unit_form(in tc, actual)
-            && is_unit_form(in tc, target)
-        {
+        if actual != NONE32 && actual != target && is_unit_form(in tc, actual) {
             retype_span(inout tc, e.s0, e.s1, target);
         }
     }
@@ -4953,10 +4980,10 @@ pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
                 retype_span(inout tc, e.s0, e.s1, dt);
             }
         }
-    } else if is_int_ty(in tc, target)
-        && !tc.lit_probe
+    } else if !tc.lit_probe
         && e.kind == X_LITERAL
         && (e.a == Lit::Int || e.a == Lit::WideInt)
+        && is_int_ty(in tc, target)
     {
         retype_span(inout tc, e.s0, e.s1, target);
     } else if target != tc.never_ty
@@ -4968,10 +4995,14 @@ pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
         retype_span(inout tc, e.s0, e.s1, target);
         tc.lit_never.push(e.s0);
     }
-    if e.kind == X_CALL && lookup_ctor_callee(in tc, in a, e) != NONE32 {
+    let cname = if e.kind == X_CALL {
+        lookup_ctor_callee(in tc, in a, e)
+    } else {
+        NONE32
+    };
+    if cname != NONE32 {
         // A constructor's arguments take its fields' types, its generics
         // bound by `target`.
-        let cname = lookup_ctor_callee(in tc, in a, e);
         let dt = default_type(inout tc.types, target);
         let (adt, vi, vars) = ctor_info(inout tc, cname, dt);
         if adt != NONE32 {
@@ -5102,44 +5133,58 @@ fn settle_join(inout tc: Tc, in a: Ast, eid: u64, target: u32) -> bool {
     settled
 }
 
+// Each active check remembers the latest row for a small set of slots.
+// Slot entries are one-based indices, never pointers into function scratch.
+// A collision, a literal-typing rewind or a preceding function can leave a
+// stale hint. Validate the bounds and exact endpoints before using it.
+const RECENT_SPANS: u64 = 4096;
+
+fn span_slot(start: u64, end: u64) -> u64 {
+    (start ^ (end <<% 1)) & (RECENT_SPANS -% 1)
+}
+
+fn recorded_span(in tc.{spans, span_floor, recent_spans}: Tc, start: u64, end: u64) -> u64 {
+    let recent = u64_at(in tc.recent_spans, span_slot(start, end));
+    if recent > tc.span_floor {
+        let index = recent -% 1;
+        if let Option::Some(row) = tc.spans.try_get(index) {
+            if row.start == start && row.end == end {
+                return index;
+            }
+        }
+    }
+    let mut i = tc.spans.len();
+    while i > tc.span_floor {
+        i = i -% 1;
+        if let Option::Some(row) = tc.spans.try_get(i) {
+            if row.start == start && row.end == end {
+                return i;
+            }
+        }
+    }
+    NONE64
+}
+
 // The type recorded last at `s0..s1`, or NONE32.
 pub fn span_ty(in tc: Tc, s0: u64, s1: u64) -> u32 {
     let (start, end) = tc.world.expr_key(s0, s1);
-    let mut i = tc.spans.len();
-    loop {
-        if i <= tc.span_floor {
-            return NONE32;
-        }
-        i = i -% 1;
-        match tc.spans.try_get(i) {
-            Option::Some(r) => {
-                if r.start == start && r.end == end {
-                    return r.ty;
-                }
-            },
-            Option::None => return NONE32,
-        }
+    match tc.spans.try_get(recorded_span(in tc, start, end)) {
+        Option::Some(row) => row.ty,
+        Option::None => NONE32,
     }
 }
 
 // Replaces the type recorded last at `s0..s1`.
-pub fn retype_span(inout tc.{spans, span_floor, world}: Tc, s0: u64, s1: u64, ty: u32) {
+pub fn retype_span(
+    inout tc.{spans, span_floor, recent_spans, world}: Tc,
+    s0: u64,
+    s1: u64,
+    ty: u32,
+) {
     let (start, end) = tc.world.expr_key(s0, s1);
-    let mut i = tc.spans.len();
-    loop {
-        if i <= tc.span_floor {
-            return;
-        }
-        i = i -% 1;
-        match tc.spans.try_get(i) {
-            Option::Some(r) => {
-                if r.start == start && r.end == end {
-                    let _ = tc.spans.try_set(i, SpanRow { start, end, ty });
-                    return;
-                }
-            },
-            Option::None => return,
-        }
+    let index = recorded_span(in tc, start, end);
+    if index != NONE64 {
+        let _ = tc.spans.try_set(index, SpanRow { start, end, ty });
     }
 }
 
@@ -5862,9 +5907,7 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
 }
 
 fn certify_sugar_call(inout tc.{sugar_checked_calls}: Tc, id: u64) {
-    if id < tc.sugar_checked_calls.len() {
-        let _ = tc.sugar_checked_calls.try_set(id, true);
-    }
+    mark(inout tc.sugar_checked_calls, id);
 }
 
 fn total_named_builtin(in tc: Tc, name: u32, conv: u32, argc: u64) -> bool {
@@ -6223,6 +6266,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
     }
     let ty = if e.kind == X_LITERAL {
         if e.a == Lit::Bool {
+            if !tc.lit_probe && is_int_ty(in tc, expected) && tc.constant_type_fault.is_none() {
+                tc.constant_type_fault = Option::Some(ConstantTypeFault {
+                    start: e.s0,
+                    end: e.s1,
+                    kind: ConstantFaultKind::BoolForInteger,
+                });
+            }
             tc.bool_ty
         } else if e.a == Lit::Float {
             // An unsuffixed float literal checked as an `f32` is an `f32`
@@ -6250,8 +6300,12 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             expected
         } else if e.a == Lit::WideInt {
             tc.types.named0(tc.world.k.u128_)
-        } else if e.a == Lit::Int && e.b > 9223372036854775807 && e.c == 0 {
+        } else if e.a == Lit::Int && e.c == 0 && e.b >= I128_SIGN_WORD {
             tc.u64_ty
+        } else if e.a == Lit::Int && e.c != 0 && (e.c != NONE64 || e.b < I128_SIGN_WORD) {
+            // A negative i64 has a sign-extended high word and bit 63 set
+            // in its low word. Other nonzero high words require i128.
+            tc.types.named0(tc.world.k.i128_)
         } else {
             tc.i64_ty
         }
@@ -8859,80 +8913,6 @@ fn check_fn_with_literal_typing(
     tc.lit_hints.clear();
 }
 
-fn dummy_tc(k: Known) -> Tc {
-    let mut dn = names_new();
-    let dt = types_new(inout dn);
-    let dw = world_new(k);
-    let empty_row = dt.empty_row;
-    Tc {
-        names: dn,
-        types: dt,
-        world: dw,
-        env: ChunkSeq::new[Binding](),
-        marks: ChunkSeq::new[u64](),
-        spans: ChunkSeq::new[SpanRow](),
-        span_floor: 0,
-        infer_ty: 0,
-        ret_ty: 0,
-        unit_ty: 0,
-        bool_ty: 0,
-        i64_ty: 0,
-        u64_ty: 0,
-        f64_ty: 0,
-        str_ty: 0,
-        never_ty: 0,
-        calls: ChunkSeq::new[CallRow](),
-        pairs: ChunkSeq::new[Pair](),
-        scratch1: ChunkSeq::new[u32](),
-        sugar: empty_inputs(),
-        sugar_violation: POLICY_OK,
-        sugar_checked_calls: ChunkSeq::new[bool](),
-        sugar_ambient_row: empty_row,
-        sugar_handler_row: empty_row,
-        pulse_child: Option::None,
-        timer_scope: Option::None,
-        region_active: false,
-        region_aliases: empty_row,
-        region_closure: false,
-        region_in_closure_body: false,
-        region_observed: empty_row,
-        region_fault: Option::None,
-        range_fault: Option::None,
-        sequence_view_fault: Option::None,
-        constant_type_fault: Option::None,
-        update_fault: Option::None,
-        guard_fault: Option::None,
-        unary_fault: Option::None,
-        binding_fault: Option::None,
-        or_pattern_fault: Option::None,
-        passing_mode_fault: Option::None,
-        projected_args_remaining: 0,
-        callable_fault: Option::None,
-        text_fault: Option::None,
-        unresolved_call_fault: Option::None,
-        projection_fault: Option::None,
-        projection_child: NONE64,
-        sequence_match_subject: NONE64,
-        projected_methods: ChunkSeq::new[bool](),
-        sugar_generic_start: 0,
-        sugar_generic_count: 0,
-        tr: trait_info_new(false),
-        cur_fn: NONE32,
-        trait_calls: trait_calls_new(),
-        lit_open: ChunkSeq::new[u64](),
-        lit_uses: ChunkSeq::new[LitUse](),
-        lit_hints: ChunkSeq::new[LitUse](),
-        lit_probe: false,
-        lit_mismatch: false,
-        lit_peak: 0,
-        lit_never: ChunkSeq::new[u64](),
-        loop_goal: NONE32,
-        loop_value: NONE32,
-        loop_value_lit: false,
-        rust_literals: false,
-    }
-}
-
 // The trait frontend's rows a function recorded past `n` (the lengths of
 // `calls`, `gcalls`, `pairs` and `cos` before it), copied into the heap
 // region now active and written back over the originals, as `rebuild_tc`
@@ -8940,10 +8920,9 @@ fn dummy_tc(k: Known) -> Tc {
 // the function allocated stays referenced.
 fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
     let (n_calls, n_gcalls, n_pairs, n_cos) = n;
-    let mut calls = ChunkSeq::new[TraitCall]();
     for i in n_calls..rows.calls.len() {
         if let Option::Some(r) = rows.calls.try_get(i) {
-            calls.push(TraitCall {
+            let row = TraitCall {
                 s0: r.s0,
                 s1: r.s1,
                 site: r.site,
@@ -8956,94 +8935,38 @@ fn keep_trait_call_rows(inout rows: TraitCalls, n: (u64, u64, u64, u64)) {
                 trait_name: r.trait_name,
                 stream_bound: r.stream_bound,
                 method: r.method,
-            });
+            };
+            let _ = rows.calls.try_set(i, row);
         }
     }
-    let mut gcalls = ChunkSeq::new[GenCall]();
     for i in n_gcalls..rows.gcalls.len() {
         if let Option::Some(r) = rows.gcalls.try_get(i) {
-            gcalls.push(GenCall {
+            let row = GenCall {
                 s0: r.s0,
                 s1: r.s1,
                 caller: r.caller,
                 callee: r.callee,
                 v0: r.v0,
                 vn: r.vn,
-            });
+            };
+            let _ = rows.gcalls.try_set(i, row);
         }
     }
-    let mut pairs = ChunkSeq::new[Pair]();
     for i in n_pairs..rows.pairs.len() {
         if let Option::Some(r) = rows.pairs.try_get(i) {
-            pairs.push(Pair { name: r.name, ty: r.ty });
+            let row = Pair { name: r.name, ty: r.ty };
+            let _ = rows.pairs.try_set(i, row);
         }
     }
-    let mut cos = ChunkSeq::new[BoxCo]();
     for i in n_cos..rows.cos.len() {
         if let Option::Some(r) = rows.cos.try_get(i) {
-            cos.push(BoxCo {
+            let row = BoxCo {
                 caller: r.caller,
                 self_ty: r.self_ty,
                 object: r.object,
                 site: r.site,
-            });
-        }
-    }
-    for _ in 0..calls.len() {
-        let _ = rows.calls.pop();
-    }
-    for _ in 0..gcalls.len() {
-        let _ = rows.gcalls.pop();
-    }
-    for _ in 0..pairs.len() {
-        let _ = rows.pairs.pop();
-    }
-    for _ in 0..cos.len() {
-        let _ = rows.cos.pop();
-    }
-    for i in 0..calls.len() {
-        if let Option::Some(r) = calls.try_get(i) {
-            rows.calls.push(TraitCall {
-                s0: r.s0,
-                s1: r.s1,
-                site: r.site,
-                caller: r.caller,
-                target: r.target,
-                recv: r.recv,
-                stub: r.stub,
-                boxed: r.boxed,
-                drop_first_targ: r.drop_first_targ,
-                trait_name: r.trait_name,
-                stream_bound: r.stream_bound,
-                method: r.method,
-            });
-        }
-    }
-    for i in 0..gcalls.len() {
-        if let Option::Some(r) = gcalls.try_get(i) {
-            rows.gcalls.push(GenCall {
-                s0: r.s0,
-                s1: r.s1,
-                caller: r.caller,
-                callee: r.callee,
-                v0: r.v0,
-                vn: r.vn,
-            });
-        }
-    }
-    for i in 0..pairs.len() {
-        if let Option::Some(r) = pairs.try_get(i) {
-            rows.pairs.push(Pair { name: r.name, ty: r.ty });
-        }
-    }
-    for i in 0..cos.len() {
-        if let Option::Some(r) = cos.try_get(i) {
-            rows.cos.push(BoxCo {
-                caller: r.caller,
-                self_ty: r.self_ty,
-                object: r.object,
-                site: r.site,
-            });
+            };
+            let _ = rows.cos.try_set(i, row);
         }
     }
 }
@@ -9113,6 +9036,7 @@ fn copy_checked_rows(
         marks: tc_marks,
         spans: tc_spans_in,
         span_floor: 0,
+        recent_spans: tc_recent,
         infer_ty: tc_infer,
         ret_ty: tc_ret,
         unit_ty: tc_unit,
@@ -9176,55 +9100,25 @@ fn copy_checked_rows(
     let mut tc_spans = tc_spans_in;
     let mut tc_calls = tc_calls_in;
     let mut tc_pairs = tc_pairs_in;
-    let mut new_spans = ChunkSeq::new[SpanRow]();
-    let sn = tc_spans.len() -% n_spans;
-    for si in n_spans..tc_spans.len() {
-        match tc_spans.try_get(si) {
-            Option::Some(r) => new_spans.push(SpanRow { start: r.start, end: r.end, ty: r.ty }),
-            Option::None => {},
+    // Rebuild the tail in place. The capacity checks keep the slot
+    // arrays below the rewind mark. Only the records they point at
+    // need to be allocated again in the retained arena.
+    for i in n_spans..tc_spans.len() {
+        if let Option::Some(r) = tc_spans.try_get(i) {
+            let row = SpanRow { start: r.start, end: r.end, ty: r.ty };
+            let _ = tc_spans.try_set(i, row);
         }
     }
-    for _ in 0..sn {
-        let _ = tc_spans.pop();
-    }
-    for si in 0..new_spans.len() {
-        match new_spans.try_get(si) {
-            Option::Some(r) => tc_spans.push(SpanRow { start: r.start, end: r.end, ty: r.ty }),
-            Option::None => {},
+    for i in n_calls..tc_calls.len() {
+        if let Option::Some(r) = tc_calls.try_get(i) {
+            let row = CallRow { s0: r.s0, s1: r.s1, v0: r.v0, vn: r.vn };
+            let _ = tc_calls.try_set(i, row);
         }
     }
-    let mut new_calls = ChunkSeq::new[CallRow]();
-    let cn = tc_calls.len() -% n_calls;
-    for ci in n_calls..tc_calls.len() {
-        match tc_calls.try_get(ci) {
-            Option::Some(r) => new_calls.push(CallRow { s0: r.s0, s1: r.s1, v0: r.v0, vn: r.vn }),
-            Option::None => {},
-        }
-    }
-    for _ in 0..cn {
-        let _ = tc_calls.pop();
-    }
-    for ci in 0..new_calls.len() {
-        match new_calls.try_get(ci) {
-            Option::Some(r) => tc_calls.push(CallRow { s0: r.s0, s1: r.s1, v0: r.v0, vn: r.vn }),
-            Option::None => {},
-        }
-    }
-    let mut new_pairs = ChunkSeq::new[Pair]();
-    let pn = tc_pairs.len() -% n_pairs;
-    for pi in n_pairs..tc_pairs.len() {
-        match tc_pairs.try_get(pi) {
-            Option::Some(r) => new_pairs.push(Pair { name: r.name, ty: r.ty }),
-            Option::None => {},
-        }
-    }
-    for _ in 0..pn {
-        let _ = tc_pairs.pop();
-    }
-    for pi in 0..new_pairs.len() {
-        match new_pairs.try_get(pi) {
-            Option::Some(r) => tc_pairs.push(Pair { name: r.name, ty: r.ty }),
-            Option::None => {},
+    for i in n_pairs..tc_pairs.len() {
+        if let Option::Some(r) = tc_pairs.try_get(i) {
+            let row = Pair { name: r.name, ty: r.ty };
+            let _ = tc_pairs.try_set(i, row);
         }
     }
     keep_trait_call_rows(inout tc_trait_calls, n_tcalls);
@@ -9238,6 +9132,7 @@ fn copy_checked_rows(
         marks: tc_marks,
         spans: tc_spans,
         span_floor: 0,
+        recent_spans: tc_recent,
         infer_ty: tc_infer,
         ret_ty: tc_ret,
         unit_ty: tc_unit,
@@ -9299,90 +9194,290 @@ fn copy_checked_rows(
     }
 }
 
-pub fn typecheck_ast(
-    in a: Ast,
-    sink names: Names,
-    sink types: Types,
-    sink world: World,
-    sink sugar: PolicyInputs,
-    rust_literals: bool,
-    inout region_errors: ChunkSeq[u8],
-) -> (Names, Types, World, ChunkSeq[CallRow], ChunkSeq[Pair], Option[PolicyFailure]) {
-    let (n, t, wd, calls, pairs, violation, _tcalls, _tr) = typecheck_ast_traits(
-        in a,
-        sink names,
-        sink types,
-        sink world,
-        sink sugar,
-        sink trait_info_new(false),
-        rust_literals,
-        inout region_errors,
-    );
-    (n, t, wd, calls, pairs, violation)
+// Body checks start from a frozen set of declarations. Each worker owns
+// its interners, bindings, literal probes, call tables and diagnostics.
+// Keep ranges contiguous so a join can replay discoveries in source order.
+const CHECK_MIN_FUNCTIONS: u64 = 256;
+const CHECK_LANE_BYTES: u64 = 320 * 1024 * 1024;
+const CHECK_PAIR_LANE_BYTES: u64 = 512 * 1024 * 1024;
+const TYPECHECK_WORKER_SLAB_BYTES: u64 = 80 * 1024 * 1024;
+const CHECK_MIN_ROOM: u64 = 64 * 1024 * 1024;
+const CHECK_RANGES: u64 = 4;
+const CHECK_QUEUE_MIN: u64 = 128 * 1024;
+const CHECK_QUEUE_BYTES: u64 = 1024 * 1024 * 1024;
+const CHECK_MAX_EXPRESSIONS: u64 = 4 * 1024 * 1024;
+
+struct BodyInputs {
+    a: Ast,
+    tc: Tc,
+    cuts: ChunkSeq[u64],
 }
 
-// `typecheck_ast` with the trait frontend's tables `tr`: trait calls are
-// resolved and, with the generic calls, returned for its plan.
-fn check_handler_groups(in a: Ast, inout errors: ChunkSeq[u8]) {
-    for i in 0..a.exs.len() {
-        let e = a.ex(i);
-        if e.kind != X_HANDLE || e.c == 0 {
-            continue;
-        }
-        let message = if e.c == HANDLER_GROUP_AMBIGUOUS {
-            "E0400 ambiguous handler operation; qualify it with a head's name or label at "
-        } else if e.c == HANDLER_GROUP_UNKNOWN {
-            "E0400 no selected handler head declares the operation at "
-        } else if e.c == HANDLER_GROUP_DUPLICATE_LABEL {
-            "E0400 duplicate label in handler head at "
-        } else {
-            continue;
-        };
-        errors.extend(in message.as_bytes());
-        push_decimal(inout errors, e.s0);
-        errors.extend(in "..".as_bytes());
-        push_decimal(inout errors, e.s1);
-        errors.push(b'\n');
+fn check_shard(in inputs: BodyInputs, part: u64) -> Option[Tc] {
+    if stage2_heap_room() < CHECK_LANE_BYTES -% CHECK_MIN_ROOM {
+        return Option::None;
     }
-}
-
-pub fn typecheck_ast_traits(
-    in a: Ast,
-    sink names: Names,
-    sink types: Types,
-    sink world: World,
-    sink sugar: PolicyInputs,
-    sink tr: TraitInfo,
-    rust_literals: bool,
-    inout region_errors: ChunkSeq[u8],
-) -> (
-    Names,
-    Types,
-    World,
-    ChunkSeq[CallRow],
-    ChunkSeq[Pair],
-    Option[PolicyFailure],
-    TraitCalls,
-    TraitInfo,
-) {
-    check_handler_groups(in a, inout region_errors);
+    let names = inputs.tc.names.worker_names(TYPECHECK_NAMES_GROWTH, TYPECHECK_NAME_BYTES_GROWTH);
+    let types = inputs.tc.types.deep_clone_in_heap();
+    let world = inputs.tc.world.worker_snapshot();
+    let sugar = copy_inputs(in inputs.tc.sugar);
     let mut tc = tc_new(sink names, sink types, sink world, sink sugar);
-    tc.rust_literals = rust_literals;
-    check_constant_initializers(inout tc, in a, inout region_errors);
-    if !a.projs.is_empty() {
-        // Keep the fixed bitmap in the permanent arena while calls are checked.
-        tc.projected_methods.resize(a.exs.len(), false);
+    tc.tr = copy_trait_info(in inputs.tc.tr);
+    tc.rust_literals = inputs.tc.rust_literals;
+    tc.region_active = inputs.tc.region_active;
+    tc.projected_methods.resize(inputs.tc.projected_methods.len(), 0);
+    tc.sugar_checked_calls.resize(inputs.tc.sugar_checked_calls.len(), 0);
+    let start = u64_at(in inputs.cuts, part);
+    let end = u64_at(in inputs.cuts, part +% 1);
+    let (checked, done) = check_body_range(in inputs.a, sink tc, start, end, true);
+    if !done || body_error(in checked) || checked.sugar_violation != POLICY_OK {
+        return Option::None;
     }
-    tc.tr = tr;
-    prepare_row_captures(inout tc.tr, in a, inout tc.names, inout tc.types);
-    tc.region_active = builtin_region(in a, in tc.names, tc.world.k.region);
-    if !tc.sugar.policies.regions.is_empty() {
-        tc.sugar_checked_calls.resize(a.exs.len(), false);
+    Option::Some(checked)
+}
+
+fn merge_pairs(inout dest: ChunkSeq[Pair], in src: Slice[Pair], in ids: Rebase) {
+    for i in 0..src.len() {
+        if let Option::Some(p) = src.try_get(i) {
+            dest.push(Pair { name: ids.symbol(p.name), ty: ids.ty(p.ty) });
+        }
     }
+}
+
+fn merge_body(
+    inout tc.{calls, names, pairs, projected_methods, sugar_checked_calls, trait_calls, types}: Tc,
+    in src: Tc,
+    base: Prefix,
+) -> Rebase {
+    let ids = merge_tables(base, in src.names, in src.types, inout tc.names, inout tc.types);
+    let pair_start = tc.pairs.len();
+    let trait_start = tc.trait_calls.pairs.len();
+    merge_pairs(inout tc.pairs, in src.pairs.as_slice(), in ids);
+    merge_pairs(inout tc.trait_calls.pairs, in src.trait_calls.pairs.as_slice(), in ids);
+    for i in 0..src.calls.len() {
+        if let Option::Some(r) = src.calls.try_get(i) {
+            tc.calls.push(CallRow { s0: r.s0, s1: r.s1, v0: pair_start +% r.v0, vn: r.vn });
+        }
+    }
+    for i in 0..src.trait_calls.calls.len() {
+        if let Option::Some(r) = src.trait_calls.calls.try_get(i) {
+            tc.trait_calls.calls.push(TraitCall {
+                s0: r.s0,
+                s1: r.s1,
+                site: r.site,
+                caller: ids.symbol(r.caller),
+                target: ids.symbol(r.target),
+                recv: ids.ty(r.recv),
+                stub: r.stub,
+                boxed: r.boxed,
+                drop_first_targ: r.drop_first_targ,
+                trait_name: ids.symbol(r.trait_name),
+                stream_bound: ids.ty(r.stream_bound),
+                method: ids.symbol(r.method),
+            });
+        }
+    }
+    for i in 0..src.trait_calls.gcalls.len() {
+        if let Option::Some(r) = src.trait_calls.gcalls.try_get(i) {
+            tc.trait_calls.gcalls.push(GenCall {
+                s0: r.s0,
+                s1: r.s1,
+                caller: ids.symbol(r.caller),
+                callee: ids.symbol(r.callee),
+                v0: trait_start +% r.v0,
+                vn: r.vn,
+            });
+        }
+    }
+    for i in 0..src.trait_calls.cos.len() {
+        if let Option::Some(r) = src.trait_calls.cos.try_get(i) {
+            tc.trait_calls.cos.push(BoxCo {
+                caller: ids.symbol(r.caller),
+                self_ty: ids.ty(r.self_ty),
+                object: ids.ty(r.object),
+                site: r.site,
+            });
+        }
+    }
+    merge_marks(inout tc.projected_methods, in src.projected_methods);
+    merge_marks(inout tc.sugar_checked_calls, in src.sugar_checked_calls);
+    ids
+}
+
+// Table additions have an order. With that order fixed, the millions of
+// expression rows can be rebased independently. Copy each row out of the
+// temporary type-checking arena before releasing it.
+struct CheckedBodies {
+    parts: ChunkSeq[Option[Tc]],
+    maps: ChunkSeq[Rebase],
+    group: u64,
+}
+
+const SPAN_SLOT_BYTES: u64 = 8;
+const SPAN_WORDS: u64 = 3;
+const SPAN_BYTES: u64 = SPAN_SLOT_BYTES * (SPAN_WORDS + 1);
+const SPAN_HEADROOM: u64 = 1024 * 1024;
+
+fn rebase_spans(in batch: CheckedBodies, lane: u64) -> Option[ChunkSeq[SpanRow]] {
+    let first = lane *% batch.group;
+    let end = first +% batch.group;
+    let mut count: u64 = 0;
+    for i in first..end {
+        if let Option::Some(part) = batch.parts.try_get(i) {
+            if let Option::Some(worker) = part {
+                count = count +% worker.spans.len();
+            }
+        }
+    }
+    let mut spans = ChunkSeq::with_capacity[SpanRow](count);
+    for i in first..end {
+        if let Option::Some(part) = batch.parts.try_get(i) {
+            if let Option::Some(worker) = part {
+                if let Option::Some(ids) = batch.maps.try_get(i) {
+                    for r in worker.spans.as_slice() {
+                        spans.push(SpanRow { start: r.start, end: r.end, ty: ids.ty(r.ty) });
+                    }
+                }
+            }
+        }
+    }
+    Option::Some(spans)
+}
+
+fn join_bodies(
+    inout tc.{
+        calls,
+        names,
+        pairs,
+        projected_methods,
+        spans,
+        sugar_checked_calls,
+        trait_calls,
+        types
+    }: Tc,
+    sink parts: ChunkSeq[Option[Tc]],
+) -> bool {
+    // A fault can carry a worker-local ID. Retry before changing the
+    // caller's tables to reproduce the first serial diagnostic verbatim.
+    let mut largest: u64 = 0;
+    let mut spans: u64 = 0;
+    let mut calls: u64 = 0;
+    let mut pairs: u64 = 0;
+    for i in 0..parts.len() {
+        if let Option::Some(slot) = parts.try_get(i) {
+            if let Option::Some(worker) = slot {
+                if worker.spans.len() > largest {
+                    largest = worker.spans.len();
+                }
+                spans = spans +% worker.spans.len();
+                calls = calls +% worker.calls.len();
+                pairs = pairs +% worker.pairs.len();
+                continue;
+            }
+        }
+        return false;
+    }
+    tc.spans.reserve(spans);
+    tc.calls.reserve(calls);
+    tc.pairs.reserve(pairs);
+    let mut maps = ChunkSeq::with_capacity[Rebase](parts.len());
+    let base = prefix(in tc.names, in tc.types);
+    for i in 0..parts.len() {
+        if let Option::Some(part) = parts.try_get(i) {
+            if let Option::Some(worker) = part {
+                maps.push(sink merge_body(inout tc, in worker, base));
+            }
+        }
+    }
+    // Use exactly one contiguous group per lane for the copy. Even if
+    // the checking queue was skewed, a lane's new storage is bounded.
+    let width = stage2_lanes();
+    let group = parts.len() / width;
+    let bytes = SPAN_HEADROOM +% largest *% group *% SPAN_BYTES;
+    let batch = CheckedBodies { parts, maps, group };
+    let copied = stage2_map[CheckedBodies, ChunkSeq[SpanRow]](in batch, width, bytes, rebase_spans);
+    for i in 0..copied.len() {
+        if let Option::Some(slot) = copied.try_get(i) {
+            if let Option::Some(rows) = slot {
+                tc.spans.extend(in rows.as_slice());
+            }
+        }
+    }
+    true
+}
+
+fn check_bodies(sink a: Ast, sink tc: Tc) -> (Ast, Tc) {
+    let lanes = stage2_lanes();
+    let n = a.fns.len();
+    let room = if lanes == 2 {
+        CHECK_PAIR_LANE_BYTES
+    } else {
+        CHECK_LANE_BYTES
+    };
+    if lanes > 1
+        && n >= CHECK_MIN_FUNCTIONS
+        && a.exs.len() <= CHECK_MAX_EXPRESSIONS
+        && stage2_heap_room() / lanes > room
+    {
+        // Give idle workers another independent range. A queue retains
+        // several snapshots per lane, so use a single range on small
+        // modules or when the additional arenas would crowd the join.
+        let queued = a.exs.len() / lanes >= CHECK_QUEUE_MIN
+            && stage2_heap_room() / lanes > CHECK_QUEUE_BYTES +% room;
+        let parts = if queued { lanes *% CHECK_RANGES } else { lanes };
+        let bytes = if queued { CHECK_QUEUE_BYTES } else { room };
+        let cuts = a.body_cuts(parts);
+        let mut inputs = BodyInputs { a, tc, cuts };
+        let floor = stage2_heap_mark();
+        let (jobs, ceiling) = stage2_scratch_map[BodyInputs, Tc](
+            in inputs,
+            parts,
+            bytes,
+            check_shard,
+        );
+        let ok = join_bodies(inout inputs.tc, sink jobs);
+        stage2_release_map(ceiling);
+        if ok {
+            return (inputs.a, inputs.tc);
+        }
+        stage2_heap_reset(floor);
+        let (serial, _) = check_body_range(in inputs.a, sink inputs.tc, 0, n, false);
+        return (inputs.a, serial);
+    }
+    let (serial, _) = check_body_range(in a, sink tc, 0, n, false);
+    (a, serial)
+}
+
+fn body_error(in tc: Tc) -> bool {
+    tc.region_fault.is_some()
+        || tc.sequence_view_fault.is_some()
+        || tc.range_fault.is_some()
+        || tc.constant_type_fault.is_some()
+        || tc.update_fault.is_some()
+        || tc.guard_fault.is_some()
+        || tc.unary_fault.is_some()
+        || tc.binding_fault.is_some()
+        || tc.or_pattern_fault.is_some()
+        || tc.passing_mode_fault.is_some()
+        || tc.callable_fault.is_some()
+        || tc.text_fault.is_some()
+        || tc.unresolved_call_fault.is_some()
+        || tc.projection_fault.is_some()
+}
+
+fn check_body_range(
+    in a: Ast,
+    sink initial: Tc,
+    first: u64,
+    end: u64,
+    bounded: bool,
+) -> (Tc, bool) {
+    let mut tc = initial;
     let mut max_spans = 262144;
     let mut max_calls = 131072;
     let mut max_pairs = 131072;
     tc.spans.reserve(max_spans);
+    tc.recent_spans.resize(RECENT_SPANS, 0);
     tc.calls.reserve(max_calls);
     tc.pairs.reserve(max_pairs);
     let mut max_tcalls = TRAIT_CALL_ROWS;
@@ -9416,17 +9511,25 @@ pub fn typecheck_ast_traits(
     }
     let n_env = tc.env.len();
     let n_marks = tc.marks.len();
+    let slab = if bounded {
+        TYPECHECK_WORKER_SLAB_BYTES
+    } else {
+        TYPECHECK_ROW_SLAB_BYTES
+    };
     let mut tc_perm = stage2_heap_mark();
     let mut tc_perm_end = tc_perm;
-    if has_heap && stage2_heap_room() >= TYPECHECK_ROW_SLAB_BYTES {
-        tc_perm_end = tc_perm +% TYPECHECK_ROW_SLAB_BYTES;
+    if has_heap && stage2_heap_room() >= slab {
+        tc_perm_end = tc_perm +% slab;
         let _ = stage2_heap_swap(tc_perm_end);
     }
     let mut m = tc_perm_end;
     tc.env.reserve(512);
     tc.marks.reserve(64);
     tc.scratch1.reserve(64);
-    for fi in 0..a.fns.len() {
+    for fi in first..end {
+        if bounded && stage2_heap_room() < CHECK_MIN_ROOM {
+            return (tc, false);
+        }
         let f = match a.fns.try_get(fi) {
             Option::Some(v) => v,
             Option::None => continue,
@@ -9441,9 +9544,9 @@ pub fn typecheck_ast_traits(
         // using a fresh slab.
         if tc_perm_end != 0 && tc_perm >= tc_perm_end {
             let top = stage2_heap_mark();
-            if stage2_heap_room() > TYPECHECK_ROW_SLAB_BYTES {
+            if stage2_heap_room() > slab {
                 tc_perm = top;
-                tc_perm_end = top +% TYPECHECK_ROW_SLAB_BYTES;
+                tc_perm_end = top +% slab;
                 let _ = stage2_heap_swap(tc_perm_end);
                 m = tc_perm_end;
             }
@@ -9467,21 +9570,7 @@ pub fn typecheck_ast_traits(
         tc.span_floor = n_spans;
         check_fn_with_literal_typing(inout tc, in a, f, n_spans, n_calls, n_pairs);
         tc.span_floor = 0;
-        if tc.region_fault.is_some()
-            || tc.sequence_view_fault.is_some()
-            || tc.range_fault.is_some()
-            || tc.constant_type_fault.is_some()
-            || tc.update_fault.is_some()
-            || tc.guard_fault.is_some()
-            || tc.unary_fault.is_some()
-            || tc.binding_fault.is_some()
-            || tc.or_pattern_fault.is_some()
-            || tc.passing_mode_fault.is_some()
-            || tc.callable_fault.is_some()
-            || tc.text_fault.is_some()
-            || tc.unresolved_call_fault.is_some()
-            || tc.projection_fault.is_some()
-        {
+        if body_error(in tc) {
             // The diagnostic payload was allocated during this function.
             // Keep it until the error is rendered below.
             m = stage2_heap_mark();
@@ -9519,10 +9608,8 @@ pub fn typecheck_ast_traits(
         // and lib.ves `keep_first_pass` compacts what the second pass
         // needs. `tc.tr` is only read while checking.
         && tc_perm < tc_perm_end {
-            let mut dtc = dummy_tc(tc.world.k);
-            swap(inout tc, inout dtc);
             let (ntc, next_perm) = rebuild_tc(
-                sink dtc,
+                sink tc,
                 m,
                 tc_perm,
                 tc_perm_end,
@@ -9534,9 +9621,8 @@ pub fn typecheck_ast_traits(
                 n_effs,
                 n_tc_rows,
             );
-            let mut mtc = ntc;
+            tc = ntc;
             tc_perm = next_perm;
-            swap(inout tc, inout mtc);
             if tc_perm >= tc_perm_end {
                 tc_perm = tc_perm_end;
                 m = stage2_heap_mark();
@@ -9602,9 +9688,286 @@ pub fn typecheck_ast_traits(
         }
     }
     let _ = stage2_heap_swap(m);
-    sort_spans(inout tc.spans);
-    sort_calls(inout tc.calls);
-    tc.world.expr_types = tc.spans;
+    (tc, true)
+}
+
+pub fn typecheck_ast(
+    sink a: Ast,
+    sink names: Names,
+    sink types: Types,
+    sink world: World,
+    sink sugar: PolicyInputs,
+    rust_literals: bool,
+    inout region_errors: ChunkSeq[u8],
+) -> (Ast, Names, Types, World, ChunkSeq[CallRow], ChunkSeq[Pair], Option[PolicyFailure]) {
+    let (a, n, t, wd, calls, pairs, violation, _tcalls, _tr) = typecheck_ast_traits(
+        sink a,
+        sink names,
+        sink types,
+        sink world,
+        sink sugar,
+        sink trait_info_new(false),
+        rust_literals,
+        inout region_errors,
+    );
+    (a, n, t, wd, calls, pairs, violation)
+}
+
+// `typecheck_ast` with the trait frontend's tables `tr`: trait calls are
+// resolved and, with the generic calls, returned for its plan.
+// Receiver metadata and invalid handler groups are sparse. Build their
+// indices together, once per checked tree, then replay in expression order.
+struct CheckSites {
+    receivers: ChunkSeq[u64],
+    handlers: ChunkSeq[u64],
+}
+
+const SITE_ROWS: u64 = 32768;
+const SITE_WORK_BYTES: u64 = 4 * 1024 * 1024;
+const SITE_LANE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn index_sites(in a: Ast, part: u64) -> CheckSites {
+    let mut receivers = ChunkSeq::new[u64]();
+    let mut handlers = ChunkSeq::new[u64]();
+    let start = part *% SITE_ROWS;
+    let limit = start +% SITE_ROWS;
+    let stop = if limit < a.exs.len() {
+        limit
+    } else {
+        a.exs.len()
+    };
+    let projected = !a.projs.is_empty();
+    let mut i = start;
+    for expr in a.exs[start..stop] {
+        if expr.kind == X_CALL {
+            let callee = a.ex(expr.a);
+            if callee.kind == X_FIELD && (projected || callee.c != 0) {
+                receivers.push(i);
+            }
+        } else if expr.kind == X_HANDLE && expr.c != 0 {
+            handlers.push(i);
+        }
+        i = i +% 1;
+    }
+    CheckSites { receivers, handlers }
+}
+
+fn site_part(in a: Ast, part: u64) -> Option[CheckSites] {
+    if stage2_heap_room() < SITE_WORK_BYTES {
+        return Option::None;
+    }
+    Option::Some(index_sites(in a, part))
+}
+
+fn check_sites(in a: Ast) -> CheckSites {
+    let count = (a.exs.len() +% (SITE_ROWS -% 1)) / SITE_ROWS;
+    if count <= 1 {
+        return index_sites(in a, 0);
+    }
+    let mut receivers = ChunkSeq::new[u64]();
+    let mut handlers = ChunkSeq::new[u64]();
+    let (parts, ceiling) = stage2_scratch_map[Ast, CheckSites](
+        in a,
+        count,
+        SITE_LANE_BYTES,
+        site_part,
+    );
+    for i in 0..count {
+        if let Option::Some(slot) = parts.try_get(i) {
+            if let Option::Some(sites) = slot {
+                receivers.extend(in sites.receivers.as_slice());
+                handlers.extend(in sites.handlers.as_slice());
+                continue;
+            }
+        }
+        let sites = index_sites(in a, i);
+        receivers.extend(in sites.receivers.as_slice());
+        handlers.extend(in sites.handlers.as_slice());
+    }
+    stage2_release_map(ceiling);
+    CheckSites { receivers, handlers }
+}
+
+fn check_handler_groups(in a: Ast, in handlers: Slice[u64], inout errors: ChunkSeq[u8]) {
+    for i in handlers {
+        let e = a.ex(i);
+        let message = if e.c == HANDLER_GROUP_AMBIGUOUS {
+            "E0400 ambiguous handler operation; qualify it with a head's name or label at "
+        } else if e.c == HANDLER_GROUP_UNKNOWN {
+            "E0400 no selected handler head declares the operation at "
+        } else if e.c == HANDLER_GROUP_DUPLICATE_LABEL {
+            "E0400 duplicate label in handler head at "
+        } else {
+            continue;
+        };
+        errors.extend(in message.as_bytes());
+        push_decimal(inout errors, e.s0);
+        errors.extend(in "..".as_bytes());
+        push_decimal(inout errors, e.s1);
+        errors.push(b'\n');
+    }
+}
+
+// Instance discovery uses declarations and trait call sites. Its only
+// post-check type lookups are the receiver checks for projected methods
+// and explicit modes. Use a small filter to keep their source rows. False
+// positives are harmless. A conflicting duplicate must retain the exact
+// tie order of the full heap sort.
+const RECEIVER_BUCKETS: u64 = 262144;
+const RECEIVER_MIN_SPANS: u64 = 16384;
+
+fn receiver_spans(in a: Ast, in tc: Tc, in receivers: Slice[u64]) -> Option[ChunkSeq[SpanRow]] {
+    if tc.spans.len() < RECEIVER_MIN_SPANS {
+        return Option::None;
+    }
+    let words = mark_words(RECEIVER_BUCKETS);
+    let mut needed = ChunkSeq::with_capacity[u64](words);
+    needed.resize(words, 0);
+    let mut any = false;
+    for i in receivers {
+        let call = a.ex(i);
+        let callee = a.ex(call.a);
+        if callee.c == 0 && !marked(in tc.projected_methods, i) {
+            continue;
+        }
+        let base = a.ex(callee.a);
+        let (key, _) = tc.world.expr_key(base.s0, base.s1);
+        let (result, _) = tc.world.expr_key(call.s0, call.s1);
+        mark(inout needed, key % RECEIVER_BUCKETS);
+        mark(inout needed, result % RECEIVER_BUCKETS);
+        any = true;
+    }
+    let mut rows = ChunkSeq::new[SpanRow]();
+    if any {
+        for row in tc.spans.as_slice() {
+            if marked(in needed, row.start % RECEIVER_BUCKETS) {
+                rows.push(row);
+            }
+        }
+        sort_spans(inout rows);
+        for i in 1..rows.len() {
+            if let Option::Some(x) = rows.try_get(i -% 1) {
+                if let Option::Some(y) = rows.try_get(i) {
+                    if x.start == y.start && x.end == y.end && x.ty != y.ty {
+                        return Option::None;
+                    }
+                }
+            }
+        }
+    }
+    Option::Some(rows)
+}
+
+pub fn typecheck_for_plan(
+    sink a: Ast,
+    sink names: Names,
+    sink types: Types,
+    sink world: World,
+    sink tr: TraitInfo,
+    rust_literals: bool,
+    inout region_errors: ChunkSeq[u8],
+) -> (Ast, Names, Types, World, TraitCalls, TraitInfo) {
+    let (tree, n, t, mut_world, _calls, _pairs, _policy, sites, info) = check_with_traits(
+        sink a,
+        sink names,
+        sink types,
+        sink world,
+        sink empty_inputs(),
+        sink tr,
+        rust_literals,
+        true,
+        inout region_errors,
+    );
+    let mut declarations = mut_world;
+    declarations.expr_types.clear();
+    (tree, n, t, declarations, sites, info)
+}
+
+pub fn typecheck_ast_traits(
+    sink a: Ast,
+    sink names: Names,
+    sink types: Types,
+    sink world: World,
+    sink sugar: PolicyInputs,
+    sink tr: TraitInfo,
+    rust_literals: bool,
+    inout region_errors: ChunkSeq[u8],
+) -> (
+    Ast,
+    Names,
+    Types,
+    World,
+    ChunkSeq[CallRow],
+    ChunkSeq[Pair],
+    Option[PolicyFailure],
+    TraitCalls,
+    TraitInfo,
+) {
+    check_with_traits(
+        sink a,
+        sink names,
+        sink types,
+        sink world,
+        sink sugar,
+        sink tr,
+        rust_literals,
+        false,
+        inout region_errors,
+    )
+}
+
+fn check_with_traits(
+    sink a: Ast,
+    sink names: Names,
+    sink types: Types,
+    sink world: World,
+    sink sugar: PolicyInputs,
+    sink tr: TraitInfo,
+    rust_literals: bool,
+    for_plan: bool,
+    inout region_errors: ChunkSeq[u8],
+) -> (
+    Ast,
+    Names,
+    Types,
+    World,
+    ChunkSeq[CallRow],
+    ChunkSeq[Pair],
+    Option[PolicyFailure],
+    TraitCalls,
+    TraitInfo,
+) {
+    let sites = check_sites(in a);
+    check_handler_groups(in a, in sites.handlers.as_slice(), inout region_errors);
+    let mut tc = tc_new(sink names, sink types, sink world, sink sugar);
+    tc.rust_literals = rust_literals;
+    check_constant_initializers(inout tc, in a, inout region_errors);
+    if !a.projs.is_empty() {
+        // Keep the fixed bitmap in the permanent arena while calls are checked.
+        tc.projected_methods.resize(mark_words(a.exs.len()), 0);
+    }
+    tc.tr = tr;
+    prepare_row_captures(inout tc.tr, in a, inout tc.names, inout tc.types);
+    tc.region_active = builtin_region(in a, in tc.names, tc.world.k.region);
+    if !tc.sugar.policies.regions.is_empty() {
+        tc.sugar_checked_calls.resize(mark_words(a.exs.len()), 0);
+    }
+    let (a, mut_tc) = check_bodies(sink a, sink tc);
+    let mut tc = mut_tc;
+    let filtered = if for_plan {
+        receiver_spans(in a, in tc, in sites.receivers.as_slice())
+    } else {
+        Option::None
+    };
+    if let Option::Some(rows) = filtered {
+        tc.world.expr_types = rows;
+    } else {
+        sort_spans(inout tc.spans);
+        tc.world.expr_types = tc.spans;
+    }
+    if !for_plan {
+        sort_calls(inout tc.calls);
+    }
     let mut context = Ctx {
         names: tc.names,
         types: tc.types,
@@ -9617,6 +9980,8 @@ pub fn typecheck_ast_traits(
             "E0200 conflicting integer kinds for aliases of the same literal at "
         } else if fault.kind == ConstantFaultKind::LiteralRange {
             "E0209 integer literal is outside the inferred kind's range at "
+        } else if fault.kind == ConstantFaultKind::BoolForInteger {
+            "E0200 expected an integer, found bool at "
         } else {
             "E0200 fixed literal kind differs from the constant's type at "
         };
@@ -9650,12 +10015,7 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.end);
         region_errors.push(10);
     }
-    validate_projected_methods(
-        inout context,
-        in a,
-        in tc.projected_methods.as_slice(),
-        inout region_errors,
-    );
+    validate_projected_methods(inout context, in a, in tc.projected_methods, inout region_errors);
     if let Option::Some(fault) = tc.projection_fault {
         let message = if fault.kind == ProjectionError::ReadOnly {
             "E0307 cannot mutate a shared projected field at "
@@ -9773,7 +10133,12 @@ pub fn typecheck_ast_traits(
             write_passing_mode_fault(site, kind, inout region_errors);
         }
     } else {
-        check_primitive_receiver_modes(inout context, in a, inout region_errors);
+        check_primitive_receiver_modes(
+            inout context,
+            in a,
+            in sites.receivers.as_slice(),
+            inout region_errors,
+        );
     }
     match tc.range_fault {
         Option::Some(fault) => {
@@ -9827,6 +10192,7 @@ pub fn typecheck_ast_traits(
         }
     };
     (
+        a,
         context.names,
         context.types,
         context.world,
@@ -10078,6 +10444,39 @@ fn trait_call_ext(
 }
 
 test {
+    fn test_recent_span_uses_last_match_after_collision_and_rewind() -> bool {
+        let mut names = names_new();
+        let known = @vesper/check-data::world::known_new(inout names);
+        let types = types_new(inout names);
+        let mut tc = tc_new(sink names, sink types, sink world_new(known), sink empty_inputs());
+        let flag = tc.bool_ty;
+        let word = tc.u64_ty;
+        tc.recent_spans.resize(RECENT_SPANS, 0);
+        record_span(inout tc, 17, 21, flag);
+        record_span(inout tc, 17, 21, word);
+        record_span(inout tc, 17 +% RECENT_SPANS, 21 +% RECENT_SPANS, flag);
+        if span_ty(in tc, 17, 21) != word {
+            return false;
+        }
+        retype_span(inout tc, 17, 21, flag);
+        if span_ty(in tc, 17, 21) != flag {
+            return false;
+        }
+        tc.span_floor = tc.spans.len();
+        if span_ty(in tc, 17, 21) != NONE32 {
+            return false;
+        }
+        record_span(inout tc, 17, 21, word);
+        let floor = tc.span_floor;
+        undo_fn_run(inout tc, floor, 0, 0);
+        record_span(inout tc, 31, 41, word);
+        if span_ty(in tc, 17, 21) != NONE32 {
+            return false;
+        }
+        tc.span_floor = 0;
+        span_ty(in tc, 17, 21) == flag && span_ty(in tc, 31, 41) == word
+    }
+
     fn test_index_checks_shadowed_base_and_resolved_operand() -> bool {
         let mut names = names_new();
         let known = @vesper/check-data::world::known_new(inout names);

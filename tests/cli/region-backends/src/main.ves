@@ -1,0 +1,263 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, create_dir_all, exists, write, write_stderr};
+use @vesper-test/blackbox::{
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::replay_all;
+use @vesper/json-doc::json::{Doc, STRING, failed, field, kind, parse, put_str_of, root};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const PATH: Str = "PATH";
+const TEMP: Str = "TMPDIR";
+const SCRATCH_PARENT: Str = "/tmp";
+const WINDOWS_TEMP: Str = "TEMP";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const EXIT_FAILURE: u64 = 1;
+const REJECTIONS: u64 = 7;
+const BOUND: Str = "bound";
+const GROWTH: Str = "growth";
+const DISPLACED: Str = "displaced";
+const ENTRY: Str = "entry";
+const PARAMETERS: Str = "parameters";
+const RUN: Str = "run";
+const BUILD: Str = "build";
+const OUTPUT: Str = "-o";
+const SOURCE: Str = "/main.ves";
+const PROGRAM: Str = "/main";
+const PACKAGE: Str = "/package";
+const PACKAGE_SRC: Str = "/package/src";
+const PACKAGE_MAIN: Str = "/package/src/main.ves";
+const MANIFEST: Str = "/package/Loom.toml";
+const MANIFEST_TEXT: Str = "[package]\nname = \"@vesper-test/region-sequence\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const OUTPUT_DIR: Str = "/output";
+const PACKAGE_PROGRAM: Str = "/output/main";
+const FAULT: Str = "region bound exhausted";
+const NATIVE_PREFIX: Str = "vesper: native region fault: ";
+const MAIN_PARAMETERS: Str = "main must take no arguments";
+const FAULT_STATUS: i64 = 70;
+const DISPLACED_BYTES: i64 = 16;
+const U32_BYTES: i64 = 4;
+const NEWLINE: u8 = 10;
+
+fn location(in dir: Str, in suffix: Str) -> String {
+    let mut file = String::new();
+    file.push_str(in dir);
+    file.push_str(in suffix);
+    file
+}
+
+fn capture(sink spec: CommandSpec) -> Option[(i64, Captured)] eff [Ffi[StdProcess]] {
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && !output.truncated {
+            return Option::Some((status.code, output));
+        }
+    }
+    Option::None
+}
+
+fn pass_path(inout spec.{process}: CommandSpec) -> bool eff [Ffi[StdEnv]] {
+    match var(in PATH) {
+        Option::Some(value) => set_env(inout spec, in PATH, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+fn invoke(
+    in compiler: Str,
+    in dir: Str,
+    in file: Str,
+    in program: Str,
+    limits: Limits,
+) -> Option[(i64, Captured)] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    let build = !program.as_bytes().is_empty();
+    let command = if build { BUILD } else { RUN };
+    if !pass_path(inout spec)
+        || add_arg(inout spec, in command) != Result::Ok(())
+        || add_arg(inout spec, in file) != Result::Ok(())
+        || (build
+            && (add_arg(inout spec, in OUTPUT) != Result::Ok(())
+                || add_arg(inout spec, in program) != Result::Ok(())))
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    capture(sink spec)
+}
+
+fn evaluated(in compiler: Str, in dir: Str, in file: Str, limits: Limits, fault: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match invoke(in compiler, in dir, in file, in "", limits) {
+        Option::Some((code, output)) => {
+            if fault {
+                return code != 0
+                    && find(in output.stderr_bytes.as_slice(), in FAULT.as_bytes()).is_some();
+            }
+            let mut expected = ChunkSeq::new[u8]();
+            write_u64(inout expected, wrapping_u64(DISPLACED_BYTES));
+            expected.push(NEWLINE);
+            code == 0 && output.stdout_bytes.as_slice().eq(in expected.as_slice())
+        },
+        Option::None => false,
+    }
+}
+
+fn execute(in program: Str, in dir: Str, limits: Limits, expected: i64) -> bool
+    eff [Ffi[StdProcess]] {
+    let spec = match prepare(in program, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    match capture(sink spec) {
+        Option::Some((code, output)) => {
+            let mut detail = ChunkSeq::new[u8]();
+            detail.extend(in NATIVE_PREFIX.as_bytes());
+            detail.extend(in FAULT.as_bytes());
+            code == expected
+                && (expected != FAULT_STATUS
+                    || find(in output.stderr_bytes.as_slice(), in detail.as_slice()).is_some())
+        },
+        Option::None => false,
+    }
+}
+
+fn check_program(in compiler: Str, in dir: Str, in name: Str, in source: Slice[u8]) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let fault = name == BOUND || name == GROWTH;
+    let package = name == ENTRY || name == PARAMETERS;
+    let file = location(in dir, in SOURCE);
+    write(in file.as_str(), in source);
+    if !package && !evaluated(in compiler, in dir, in file.as_str(), limits, fault) {
+        return false;
+    }
+    if os() == os_windows() {
+        return true;
+    }
+    if package {
+        create_dir_all(in location(in dir, in PACKAGE_SRC).as_str());
+        create_dir_all(in location(in dir, in OUTPUT_DIR).as_str());
+        write(in location(in dir, in PACKAGE_MAIN).as_str(), in source);
+        write(in location(in dir, in MANIFEST).as_str(), in MANIFEST_TEXT.as_bytes());
+    }
+    let input = if package {
+        location(in dir, in PACKAGE)
+    } else {
+        file
+    };
+    let suffix = if package { PACKAGE_PROGRAM } else { PROGRAM };
+    let program = location(in dir, in suffix);
+    match invoke(in compiler, in dir, in input.as_str(), in program.as_str(), limits) {
+        Option::Some((code, output)) => {
+            if name == PARAMETERS {
+                return code != 0
+                    && find(in output.stderr_bytes.as_slice(), in MAIN_PARAMETERS.as_bytes())
+                        .is_some()
+                    && !exists(in program.as_str());
+            }
+            if code != 0 {
+                write_stderr(in output.stderr_bytes.as_slice());
+                return false;
+            }
+        },
+        Option::None => return false,
+    };
+    let expected = if fault {
+        FAULT_STATUS
+    } else if package {
+        U32_BYTES
+    } else {
+        DISPLACED_BYTES
+    };
+    execute(in program.as_str(), in dir, limits, expected)
+}
+
+// A fresh directory per build prevents an earlier executable from satisfying
+// either a run check or the check for an absent artifact.
+fn fixture(in compiler: Str, in parent: Str, in doc: Doc, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let node = field(in doc, root(in doc), in name);
+    if kind(in doc, node) != STRING {
+        return false;
+    }
+    let mut source = ChunkSeq::new[u8]();
+    put_str_of(inout source, in doc, node);
+    let scratch = match open(in parent) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let passed = handle Fail[IoError] in {
+        let ok = check_program(in compiler, in dir.as_str(), in name, in source.as_slice());
+        if !ok {
+            write_stderr(in name.as_bytes());
+        }
+        ok
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && passed
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILURE,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILURE,
+    };
+    let windows = os() == os_windows();
+    let variable = if windows { WINDOWS_TEMP } else { TEMP };
+    let temp = match var(in variable) {
+        Option::Some(temp) => temp,
+        Option::None => {
+            let mut temp = String::new();
+            temp.push_str(in SCRATCH_PARENT);
+            temp
+        },
+    };
+    let doc = parse(in include_str("data/native.golden").as_bytes());
+    let binary = compiler.as_str();
+    let parent = temp.as_str();
+    if !failed(in doc)
+        && replay_all(
+            in binary,
+            in repo.as_str(),
+            include_str("data/rejected.calls").as_bytes(),
+            REJECTIONS,
+        )
+        && fixture(in binary, in parent, in doc, in BOUND)
+        && fixture(in binary, in parent, in doc, in GROWTH)
+        && (windows
+            || (fixture(in binary, in parent, in doc, in DISPLACED)
+                && fixture(in binary, in parent, in doc, in ENTRY)
+                && fixture(in binary, in parent, in doc, in PARAMETERS)))
+    {
+        0
+    } else {
+        EXIT_FAILURE
+    }
+}
