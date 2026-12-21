@@ -39,6 +39,7 @@ try {
             }
             if ($name -eq 'verified fibonacci' -and (Test-Path -LiteralPath "$output.vesper.obj")) {
                 $failures += "${name}: intermediate object left behind"
+                continue
             }
             & $output
             if ($LASTEXITCODE -ne [int]$expected) {

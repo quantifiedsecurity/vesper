@@ -32,6 +32,9 @@ BeforeAll {
                 return
             }
             [IO.File]::WriteAllText($Arguments[3], '')
+            if ($Fake.LeaveObject -and $Arguments -contains '--codegen') {
+                [IO.File]::WriteAllText("$($Arguments[3]).vesper.obj", '')
+            }
             Add-FakeAlias $Arguments[3] "program:$name"
         }
         return $compiler
@@ -73,6 +76,34 @@ Describe 'test-native-executables.ps1' {
         $env:VESPER_BUILD_UI | Should -Be 'fancy'
         Test-Path -LiteralPath $artifacts | Should -BeFalse
         (Get-FakeCall 'program:answer').Count | Should -Be 1
+    }
+
+    It 'builds Fibonacci with both backends and checks the configured exit code' {
+        $env:PLATFORM_WORKSPACE = New-Workspace "fibonacci:13`n"
+        $env:VESPER_NATIVE_SUFFIX = '.exe'
+        $compiler = Add-Compiler
+        Add-FakeTool 'program:fibonacci' -ExitCode 13
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.Failure | Should -BeNullOrEmpty
+        $result.Output | Should -Be @('fibonacci: host exit 13', 'verified fibonacci: host exit 13')
+        $builds = Get-FakeCall $compiler
+        $builds.Count | Should -Be 2
+        $artifacts = Split-Path -Parent $builds[0].Arguments[3]
+        $builds[1].Arguments | Should -BeExactly @('build', 'examples/fibonacci.ves', '-o', (Join-Path $artifacts 'verified fibonacci.exe'), '--codegen', 'verified', '--target', 'x86_64-pc-windows-msvc')
+        (Get-FakeCall 'program:fibonacci').Count | Should -Be 2
+        Test-Path -LiteralPath $artifacts | Should -BeFalse
+    }
+
+    It 'counts a leaked verified object once and skips running that output' {
+        $env:PLATFORM_WORKSPACE = New-Workspace "fibonacci:55`n"
+        $compiler = Add-Compiler
+        $Fake.LeaveObject = $true
+        Add-FakeTool 'program:fibonacci' -ExitCode 55
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.Failure.Message | Should -BeExactly '1 of 2 native example cases failed'
+        $result.Errors | Should -BeExactly ("verified fibonacci: intermediate object left behind" + [Environment]::NewLine)
+        (Get-FakeCall 'program:fibonacci').Count | Should -Be 1
+        Test-Path -LiteralPath (Split-Path -Parent (Get-FakeCall $compiler)[0].Arguments[3]) | Should -BeFalse
     }
 
     It 'reports every failed case and fails once all have run' {

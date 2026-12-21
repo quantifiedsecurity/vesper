@@ -2822,6 +2822,8 @@ fn arith(sy: Sy, op: u32, compound: bool) -> u8 {
     }
 }
 
+const NO_CONDITION: u8 = 255;
+
 fn cond(sy: Sy, op: u32) -> u8 {
     if op == sy.eq_eq {
         C_EQ
@@ -2836,7 +2838,7 @@ fn cond(sy: Sy, op: u32) -> u8 {
     } else if op == sy.ge {
         C_GE
     } else {
-        255
+        NO_CONDITION
     }
 }
 
@@ -4072,15 +4074,55 @@ const UNARY_WORDS: u64 = 2;
 const TRY_BYTE_LABEL: Str = "Str(TryByteAt)";
 const LITERAL_WORDS: u64 = 3;
 
+const BINARY_WORDS: u64 = 3;
+const BINARY_RIGHT: u64 = 2;
+
+fn string_literal(in lw: Lw, ins: InstRow) -> bool {
+    ins.op == Op::Const && ins.n == LITERAL_WORDS && lw.op(ins.a) == Lit::String
+}
+
+// Both literals must feed the immediately following comparison in order.
+// Only the boolean result gets a slot, so any escaping string still fails.
+fn literal_condition(in lw: Lw, lhs: InstRow, next: u64, end: u64) -> Option[u8] {
+    if !string_literal(in lw, lhs) || next >= end || inc(next) >= end {
+        return Option::None;
+    }
+    let rhs = lw.p.inst(next);
+    let test = lw.p.inst(inc(next));
+    if !string_literal(in lw, rhs)
+        || test.op != Op::Binary
+        || test.n != BINARY_WORDS
+        || lw.c.types.name(test.ty) != lw.sy.bool_
+        || lw.op(inc(test.a)) != w(lhs.dest)
+        || lw.op(add(test.a, BINARY_RIGHT)) != w(rhs.dest)
+    {
+        return Option::None;
+    }
+    let c = cond(lw.sy, n32(lw.op(test.a)));
+    if c == NO_CONDITION {
+        Option::None
+    } else {
+        Option::Some(c)
+    }
+}
+
+fn literal_result(in lw: Lw, lhs: InstRow, rhs: InstRow, c: u8) -> bool {
+    let x = n32(lw.op(inc(lhs.a)));
+    let y = n32(lw.op(inc(rhs.a)));
+    let order = cmp_sym(in lw.c.names, x, y);
+    (c == C_EQ && order == 0)
+        || (c == C_NE && order != 0)
+        || (c == C_LT && order < 0)
+        || (c == C_LE && order <= 0)
+        || (c == C_GT && order > 0)
+        || (c == C_GE && order >= 0)
+}
+
 // Only fold a direct borrow of a decoded literal in this block. An
 // indexed read may have a constant offset and its u64 suffix.
 // Leave the literal without a slot so any other use still fails closed.
 fn literal_read(in lw: Lw, literal: InstRow, next: u64, end: u64) -> Option[u64] {
-    if literal.op != Op::Const
-        || literal.n != LITERAL_WORDS
-        || next >= end
-        || lw.op(literal.a) != Lit::String
-    {
+    if !string_literal(in lw, literal) || next >= end {
         return Option::None;
     }
     let operand = lw.p.inst(next);
@@ -4473,7 +4515,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
     if op == Op::Binary {
         let o = n32(lw.op(a));
         let (x, xs) = value(in lw, in fl, lw.op(inc(a)));
-        let (y, ys) = value(in lw, in fl, lw.op(add(a, 2)));
+        let (y, ys) = value(in lw, in fl, lw.op(add(a, BINARY_RIGHT)));
         if xs.n != 1 || ys.n != 1 || lw.sword(xs.a).pn != 0 {
             let mut d = tx("operator ");
             lw.put_sym(o, inout d);
@@ -4496,7 +4538,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
                 return;
             }
             let c = cond(sy, o);
-            if c == 255 {
+            if c == NO_CONDITION {
                 let mut d = tx("operator ");
                 lw.put_sym(o, inout d);
                 ap(inout d, " on f64");
@@ -4529,7 +4571,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
             return;
         }
         let c = cond(sy, o);
-        if c == 255 {
+        if c == NO_CONDITION {
             let mut d = tx("operator ");
             lw.put_sym(o, inout d);
             Fail::raise(ufail(in fl, U_OPERATION, sink d));
@@ -4957,9 +4999,19 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
             define(inout lw, inout fl, v, ty);
         }
         let b = lw.p.block(add(f.b0, k));
+        let mut define_at = b.i0;
         for j in 0..b.ic {
-            let ins = lw.p.inst(add(b.i0, j));
-            if literal_read(in lw, ins, add(b.i0, inc(j)), add(b.i0, b.ic)).is_some() {
+            let current = add(b.i0, j);
+            if current < define_at {
+                continue;
+            }
+            let ins = lw.p.inst(current);
+            let next = inc(current);
+            if literal_condition(in lw, ins, next, add(b.i0, b.ic)).is_some() {
+                define_at = inc(next);
+                continue;
+            }
+            if literal_read(in lw, ins, next, add(b.i0, b.ic)).is_some() {
                 continue;
             }
             let ty = if ins.op == Op::Bind
@@ -5086,6 +5138,14 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
             }
             let ins = lw.p.inst(current);
             let next = inc(current);
+            if let Option::Some(c) = literal_condition(in lw, ins, next, add(b.i0, b.ic)) {
+                let at = inc(next);
+                let (dst, _) = value(in lw, in fl, w(lw.p.inst(at).dest));
+                let answer = literal_result(in lw, ins, lw.p.inst(next), c);
+                push(inout fl, lir(LIR_CONST, 0, 0, dst, if answer { 1 } else { 0 }, 0));
+                resume_at = inc(at);
+                continue;
+            }
             if let Option::Some(at) = literal_read(in lw, ins, next, add(b.i0, b.ic)) {
                 if at != next {
                     let index = lw.p.inst(next);

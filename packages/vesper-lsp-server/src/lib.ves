@@ -97,7 +97,7 @@ use @vesper/lsp::commands::{
 use @vesper/serde::{Doc, Kind};
 use @vesper/span::Position;
 use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
-use self::schema::{SchemaViews, has_views, no_views, schema_definition};
+use self::schema::{SchemaViews, blocks_edits, has_views, no_views, schema_definition};
 
 // Where the client stream starts in the input: after the limits.
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
@@ -448,6 +448,40 @@ fn lens_position(inout words: ChunkSeq[u64], inout pool: ChunkSeq[u8], line: u32
     words.push(widen_u64(line));
 }
 
+fn array_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    env: Env,
+    count: u64,
+    inout words: ChunkSeq[u64],
+    inout pool: ChunkSeq[u8],
+) {
+    words.push(Envelope::Response);
+    words.push(env.id_tag);
+    words.push(wrapping_u64(env.id_int));
+    if env.id_tag == Id::String {
+        decoded(in doc, in body, env.id, inout pool);
+    }
+    words.push(0);
+    words.push(pool.len());
+    words.push(PAYLOAD_RESULT);
+    words.push(TAG_ARRAY);
+    words.push(count);
+}
+
+fn write_array(
+    inout s.{error, r#out}: Server,
+    limits: Plimits,
+    in words: ChunkSeq[u64],
+    in pool: ChunkSeq[u8],
+) -> Next {
+    if encode_step(in words.as_slice(), in pool.as_slice(), limits, inout s.r#out) {
+        Next::NextGo
+    } else {
+        fail(inout s, in "LSP OutputLimit")
+    }
+}
+
 // A resolved, information-only lens. An empty command displays the proof
 // result without asking the editor to run another verification job.
 fn answer_lens(
@@ -460,17 +494,7 @@ fn answer_lens(
 ) -> Next {
     let mut words = ChunkSeq::new[u64]();
     let mut pool = ChunkSeq::new[u8]();
-    words.push(Envelope::Response);
-    words.push(env.id_tag);
-    words.push(wrapping_u64(env.id_int));
-    if env.id_tag == Id::String {
-        decoded(in doc, in body, env.id, inout pool);
-    }
-    words.push(0);
-    words.push(pool.len());
-    words.push(PAYLOAD_RESULT);
-    words.push(TAG_ARRAY);
-    words.push(lenses.len());
+    array_result(in doc, in body, env, lenses.len(), inout words, inout pool);
     for lens in lenses {
         words.push(TAG_OBJECT);
         words.push(LENS_MEMBERS);
@@ -496,11 +520,7 @@ fn answer_lens(
         lens_string(inout words, inout pool, in "start");
         lens_position(inout words, inout pool, lens.line, lens.character);
     }
-    if encode_step(in words.as_slice(), in pool.as_slice(), limits, inout s.r#out) {
-        Next::NextGo
-    } else {
-        fail(inout s, in "LSP OutputLimit")
-    }
+    write_array(inout s, limits, in words, in pool)
 }
 
 const DECIMAL_RADIX: u64 = 10;
@@ -1178,6 +1198,21 @@ fn frame(
         match r {
             Refusal::RfNone => {}
             _ => return refuse_request(inout s, in doc, in body, env, r, limits),
+        }
+        // Apply the preview policy before either live or buffered dispatch.
+        if has_views(in schema) {
+            let td = get(in doc, in body, env.params, in "textDocument");
+            let at = get(in doc, in body, td, in "uri");
+            if kind_is(in doc, at, Kind::String) {
+                let mut uri = ChunkSeq::new[u8]();
+                decoded(in doc, in body, at, inout uri);
+                if blocks_edits(in schema, in uri.as_slice(), in s.method.as_slice()) {
+                    let mut words = ChunkSeq::new[u64]();
+                    let mut pool = ChunkSeq::new[u8]();
+                    array_result(in doc, in body, env, 0, inout words, inout pool);
+                    return write_array(inout s, limits, in words, in pool);
+                }
+            }
         }
         if method_is(in s.method.as_slice(), in "textDocument/codeLens") {
             match lookup_lenses(in s.snapshots, in doc, in body, env.params) {

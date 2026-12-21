@@ -1,4 +1,4 @@
-"""Check literal string lengths, indexed reads and dynamic string refusal on Linux."""
+"""Check literal string lengths, indexed reads, comparisons and dynamic string refusal on Linux."""
 
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 
@@ -11,15 +11,45 @@ _CROSS = [
 _EXPECTED = 42
 _REFUSAL = "verified codegen: unsupported String"
 
+# Each pair is ordered by decoded bytes. Exercise all three outcomes for
+# every operator, including equal spellings with different escape forms.
+def _comparisons():
+    pairs = [
+        ('""', '"a"'),
+        ('"a"', '"a\\x00"'),
+        ('"a\\x00b"', '"a\\x00c"'),
+        ('"z"', '"é"'),
+    ]
+    lines = ["pub fn main() -> u64 {"]
+    for op in ["==", "!=", "<", "<=", ">", ">="]:
+        checks = [('"*"', '"\\x2a"', op in ["==", "<=", ">="])]
+        for left, right in pairs:
+            checks.append((left, right, op in ["!=", "<", "<="]))
+            checks.append((right, left, op in ["!=", ">", ">="]))
+        for left, right, expected in checks:
+            expr = "%s %s %s" % (left, op, right)
+            mismatch = "!(%s)" % expr if expected else expr
+            lines.append("    if %s { return 0; }" % mismatch)
+    return "\n".join(lines + ["    %d" % _EXPECTED, "}", ""])
+
+def _source(ctx, root, case):
+    if case == "comparisons":
+        return _comparisons()
+    if case == "borrowed":
+        return """fn same(in text: Str) -> bool { text == "abc" }
+pub fn main() -> u64 { if same(in "abc") { 42 } else { 0 } }
+"""
+    return ctx.std.fs.read_to_string(root + "/" + _FIXTURES + "/" + case + ".ves")
+
 def _strings(ctx):
     if len(ctx.args.tool_args) != 1:
         fail("Pass a native CLI or a precompiled Stage 2 CLI component")
     root = ctx.std.env.current_dir()
     cli = root_path(root, ctx.args.tool_args[0])
-    for case in ["length", "offsets", "bytes"]:
+    for case in ["length", "offsets", "comparisons", "borrowed", "bytes"]:
         work = scratch_dir(ctx, "verified-" + case + "-")
         source = case + ".ves"
-        ctx.std.fs.write(work + "/" + source, ctx.std.fs.read_to_string(root + "/" + _FIXTURES + "/" + source))
+        ctx.std.fs.write(work + "/" + source, _source(ctx, root, case))
         runner = cli
         prefix = []
         if cli.endswith(".cwasm"):
@@ -38,11 +68,11 @@ def _strings(ctx):
                 name = mode + "-" + triple
                 output = work + "/" + name
                 argv = prefix + ["build", "--target", triple, "--codegen", "verified", source, "-o", name] + flags
-                if case == "bytes":
+                if case in ["bytes", "borrowed"]:
                     child = command(ctx, runner, argv, work)
                     refused = child.stdout("piped").stderr("piped").spawn().wait_with_output()
                     if refused.status.code != 1 or _REFUSAL not in refused.stderr or ctx.std.fs.exists(output):
-                        fail("Unexpected dynamic string result for %s: %s" % (name, refused.stderr))
+                        fail("Unexpected %s result for %s: %s" % (case, name, refused.stderr))
                     continue
                 check(ctx, runner, argv, work)
                 check(ctx, "chmod", ["+x", output], work)
@@ -54,7 +84,7 @@ def _strings(ctx):
 test_verified_strings = task(
     kind = "test-verified-strings",
     group = ["ci"],
-    summary = "Compare literal byte lengths and indexed reads with the evaluator and check dynamic string refusal",
+    summary = "Compare literal byte lengths, indexed reads and comparisons with the evaluator and check dynamic string refusal",
     implementation = _strings,
     args = {"tool_args": args.trailing_var_args(description = "Native CLI or precompiled component")},
 )
