@@ -1,0 +1,404 @@
+// The frame graph of one ring slot, as the declarations a planner takes. One
+// table of bindings creates both the descriptor bindings and the graph's read
+// and write declarations. The graph is independent of the GPU API: each
+// `PlanUse` carries the planner's sync, access and layout values.
+use @vesper/ignis-scene::{SceneBinding, SceneKernel, SceneStep, scene_bindings, scene_steps};
+use @vesper/ignis-vulkan::golden::PIXEL_BYTES;
+use @vesper/ignis-vulkan::shader::BindingKind;
+use @vesper/ignis-vulkan::translate::{
+    ACCESS_COPY_DEST,
+    ACCESS_COPY_SOURCE,
+    ACCESS_RENDER_TARGET,
+    ACCESS_SHADER_RESOURCE,
+    ACCESS_UNORDERED_ACCESS,
+    LAYOUT_COPY_SOURCE,
+    LAYOUT_RENDER_TARGET,
+    LAYOUT_UNDEFINED,
+    LAYOUT_UNORDERED_ACCESS,
+    SYNC_ALL,
+    SYNC_COMPUTE_SHADING,
+    SYNC_COPY,
+    SYNC_RENDER_TARGET,
+};
+use self::config::{
+    BLOCK,
+    HIT_WORDS,
+    LANES,
+    PARAM_BYTES,
+    SceneConfig,
+    TILE_BYTES,
+    TRIANGLE_BYTES,
+    WORD_BYTES,
+    config_fits,
+    divide_up,
+};
+use self::error::SceneError;
+
+// Events would have to be reset between executions of the same command
+// buffer, while plain synchronization2 barriers can be replayed, so a planner
+// plans these graphs without split barriers.
+pub const SPLIT_BARRIERS: bool = false;
+
+pub copy enum ResourceName {
+    FrameBlock,
+    InstanceTiles,
+    TriangleList,
+    VisibilityRecords,
+    ColorReadback,
+    LitImage,
+    MaxDepthPyramid,
+    ReductionBlock,
+}
+
+// The block of one max-depth reduction.
+pub copy struct LevelParams {
+    pub source_width: u32,
+    pub source_height: u32,
+    pub source: u32,
+    pub destination: u32,
+}
+
+// A graph resource; its index in the plan is its handle. A texture has no
+// byte size and starts in the undefined layout. `level` is the initial
+// content of a reduction block.
+pub copy struct PlanResource {
+    pub name: ResourceName,
+    pub texture: bool,
+    pub bytes: u64,
+    pub level: Option[LevelParams],
+}
+
+// One access of a pass, over the whole resource. A buffer access has no
+// layout.
+pub copy struct PlanUse {
+    pub resource: u64,
+    pub access: u32,
+    pub sync: u32,
+    pub has_layout: bool,
+    pub layout: u32,
+}
+
+// The resource at one descriptor slot: a storage texture or a storage buffer.
+pub copy struct PlanBinding {
+    pub resource: u64,
+    pub texture: bool,
+}
+
+pub copy enum PassName {
+    Dispatch(SceneKernel),
+    // The native pass, which consumes the same visibility inputs.
+    MeshShading,
+    // The transition to the final layout, and the readback copy if any.
+    ExportColor,
+}
+
+// A pass in declaration order. Its accesses are
+// `uses[first_use .. first_use + use_count]`; a compute pass also dispatches
+// `groups_*` with `bindings[first_binding .. first_binding + binding_count]`.
+pub copy struct PlanPass {
+    pub name: PassName,
+    pub first_use: u64,
+    pub use_count: u64,
+    pub first_binding: u64,
+    pub binding_count: u64,
+    pub groups_x: u32,
+    pub groups_y: u32,
+    pub groups_z: u32,
+}
+
+// The declarations of one frame on one direct queue. The fields after
+// `bindings` name passes and resources by index.
+pub struct ScenePlan {
+    pub config: SceneConfig,
+    pub resources: ChunkSeq[PlanResource],
+    pub passes: ChunkSeq[PlanPass],
+    pub uses: ChunkSeq[PlanUse],
+    pub bindings: ChunkSeq[PlanBinding],
+    pub native: Option[u64],
+    pub export: u64,
+    pub params: u64,
+    pub instances: u64,
+    pub triangles: u64,
+    pub pyramid: u64,
+    pub output: u64,
+    pub visibility: Option[u64],
+    pub readback: Option[u64],
+}
+
+// How a kernel uses the resource of one role.
+pub copy enum SceneAccess {
+    ReadBuffer,
+    WriteBuffer,
+    WriteTexture,
+}
+
+pub fn scene_access(role: SceneBinding) -> SceneAccess {
+    match role {
+        SceneBinding::Frame => SceneAccess::ReadBuffer,
+        SceneBinding::ReadTiles => SceneAccess::ReadBuffer,
+        SceneBinding::Triangles => SceneAccess::ReadBuffer,
+        SceneBinding::Level => SceneAccess::ReadBuffer,
+        SceneBinding::ReadDepth => SceneAccess::ReadBuffer,
+        SceneBinding::ReadHits => SceneAccess::ReadBuffer,
+        SceneBinding::WriteTiles => SceneAccess::WriteBuffer,
+        SceneBinding::WriteDepth => SceneAccess::WriteBuffer,
+        SceneBinding::WriteHits => SceneAccess::WriteBuffer,
+        SceneBinding::WriteColor => SceneAccess::WriteTexture,
+    }
+}
+
+// The descriptor layout of a kernel's pipeline, by slot.
+pub fn binding_kinds(kernel: SceneKernel) -> ChunkSeq[BindingKind] {
+    let mut kinds = ChunkSeq::new[BindingKind]();
+    let roles = scene_bindings(kernel);
+    for role in roles.as_slice() {
+        if scene_access(role) == SceneAccess::WriteTexture {
+            kinds.push(BindingKind::StorageTexture);
+        } else {
+            kinds.push(BindingKind::StorageBuffer);
+        }
+    }
+    kinds
+}
+
+fn add_resource(
+    inout plan.{resources}: ScenePlan,
+    name: ResourceName,
+    texture: bool,
+    bytes: u64,
+    level: Option[LevelParams],
+) -> u64 {
+    let index = plan.resources.len();
+    plan.resources.push(PlanResource { name, texture, bytes, level });
+    index
+}
+
+fn add_buffer(inout plan.{resources}: ScenePlan, name: ResourceName, bytes: u64) -> u64 {
+    add_resource(inout plan, name, false, bytes, Option::None)
+}
+
+fn buffer_use(inout plan.{uses}: ScenePlan, resource: u64, access: u32, sync: u32) {
+    plan.uses.push(
+        PlanUse { resource, access, sync, has_layout: false, layout: LAYOUT_UNDEFINED },
+    );
+}
+
+fn texture_use(inout plan.{uses}: ScenePlan, resource: u64, access: u32, sync: u32, layout: u32) {
+    plan.uses.push(PlanUse { resource, access, sync, has_layout: true, layout });
+}
+
+// Close a pass over the uses and bindings added since `first_use` and
+// `first_binding`.
+fn add_pass(
+    inout plan.{passes, uses, bindings}: ScenePlan,
+    name: PassName,
+    first_use: u64,
+    first_binding: u64,
+    groups_x: u32,
+    groups_y: u32,
+) -> u64 {
+    let index = plan.passes.len();
+    let groups_z: u32 = if name == PassName::ExportColor || name == PassName::MeshShading {
+        0
+    } else {
+        1
+    };
+    plan.passes.push(
+        PlanPass {
+            name,
+            first_use,
+            use_count: plan.uses.len() -% first_use,
+            first_binding,
+            binding_count: plan.bindings.len() -% first_binding,
+            groups_x,
+            groups_y,
+            groups_z,
+        },
+    );
+    index
+}
+
+fn groups(value: u32, size: u64) -> u32 {
+    wrapping_u32(divide_up(widen_u64(value), size))
+}
+
+// The dispatch and accesses of one compute step.
+fn add_step(
+    inout plan.{
+        bindings,
+        instances,
+        output,
+        params,
+        passes,
+        pyramid,
+        resources,
+        triangles,
+        uses,
+        visibility
+    }: ScenePlan,
+    step: SceneStep,
+) {
+    let first_use = plan.uses.len();
+    let first_binding = plan.bindings.len();
+    let roles = scene_bindings(step.kernel);
+    for role in roles.as_slice() {
+        let resource = match role {
+            SceneBinding::Frame => plan.params,
+            SceneBinding::ReadTiles => plan.instances,
+            SceneBinding::WriteTiles => plan.instances,
+            SceneBinding::Triangles => plan.triangles,
+            SceneBinding::ReadDepth => plan.pyramid,
+            SceneBinding::WriteDepth => plan.pyramid,
+            // The mesh path ends before any kernel that names visibility.
+            SceneBinding::ReadHits => plan.visibility.unwrap_or(0),
+            SceneBinding::WriteHits => plan.visibility.unwrap_or(0),
+            SceneBinding::Level => add_resource(
+                inout plan,
+                ResourceName::ReductionBlock,
+                false,
+                PARAM_BYTES,
+                Option::Some(
+                    LevelParams {
+                        source_width: step.source_width,
+                        source_height: step.source_height,
+                        source: step.source,
+                        destination: step.destination,
+                    },
+                ),
+            ),
+            SceneBinding::WriteColor => plan.output,
+        };
+        let access = scene_access(role);
+        if access == SceneAccess::WriteTexture {
+            texture_use(
+                inout plan,
+                resource,
+                ACCESS_UNORDERED_ACCESS,
+                SYNC_COMPUTE_SHADING,
+                LAYOUT_UNORDERED_ACCESS,
+            );
+        } else if access == SceneAccess::WriteBuffer {
+            buffer_use(inout plan, resource, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING);
+        } else {
+            buffer_use(inout plan, resource, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING);
+        }
+        plan.bindings.push(
+            PlanBinding { resource, texture: access == SceneAccess::WriteTexture },
+        );
+    }
+    // Motion and culling walk instance tiles; the rest walk pixels.
+    let (x, y) = if step.kernel == SceneKernel::Motion || step.kernel == SceneKernel::Cull {
+        (groups(step.width, LANES), 1)
+    } else {
+        (groups(step.width, BLOCK), groups(step.height, BLOCK))
+    };
+    add_pass(inout plan, PassName::Dispatch(step.kernel), first_use, first_binding, x, y);
+}
+
+// The mesh path replaces visibility and lighting with one native pass. Its
+// acceleration structures never leave the pass.
+fn add_mesh_pass(
+    inout plan.{bindings, instances, native, output, passes, triangles, uses}: ScenePlan
+) {
+    let first_use = plan.uses.len();
+    let first_binding = plan.bindings.len();
+    buffer_use(inout plan, plan.instances, ACCESS_SHADER_RESOURCE, SYNC_ALL);
+    buffer_use(inout plan, plan.triangles, ACCESS_SHADER_RESOURCE, SYNC_ALL);
+    texture_use(
+        inout plan,
+        plan.output,
+        ACCESS_RENDER_TARGET,
+        SYNC_RENDER_TARGET,
+        LAYOUT_RENDER_TARGET,
+    );
+    let pass = add_pass(inout plan, PassName::MeshShading, first_use, first_binding, 0, 0);
+    plan.native = Option::Some(pass);
+}
+
+// The reduction root is the last texel of the max-depth pyramid.
+fn pyramid_texels(in steps: Slice[SceneStep]) -> u64 {
+    let mut root: u32 = 0;
+    for step in steps {
+        if step.destination > root {
+            root = step.destination;
+        }
+    }
+    widen_u64(root) +% 1
+}
+
+// The frame of `config`. `with_readback` adds a CPU-readable copy of the
+// color image; `mesh` selects native mesh shading with inline ray queries.
+pub fn scene_plan(
+    config: SceneConfig,
+    with_readback: bool,
+    mesh: bool,
+) -> Result[ScenePlan, SceneError] {
+    if !config_fits(config) {
+        return Result::Err(SceneError::Capacity);
+    }
+    let steps = scene_steps(config.width, config.height, config.max_instances);
+    if steps.is_empty() {
+        return Result::Err(SceneError::Extent);
+    }
+    let mut plan = ScenePlan {
+        config,
+        resources: ChunkSeq::new[PlanResource](),
+        passes: ChunkSeq::new[PlanPass](),
+        uses: ChunkSeq::new[PlanUse](),
+        bindings: ChunkSeq::new[PlanBinding](),
+        native: Option::None,
+        export: 0,
+        params: 0,
+        instances: 0,
+        triangles: 0,
+        pyramid: 0,
+        output: 0,
+        visibility: Option::None,
+        readback: Option::None,
+    };
+    let pixels = widen_u64(config.width) *% widen_u64(config.height);
+    let tiles = divide_up(widen_u64(config.max_instances), LANES);
+    plan.params = add_buffer(inout plan, ResourceName::FrameBlock, PARAM_BYTES);
+    plan.instances = add_buffer(inout plan, ResourceName::InstanceTiles, tiles *% TILE_BYTES);
+    plan.triangles = add_buffer(
+        inout plan,
+        ResourceName::TriangleList,
+        widen_u64(config.max_triangles) *% TRIANGLE_BYTES,
+    );
+    if !mesh {
+        let hits = add_buffer(
+            inout plan,
+            ResourceName::VisibilityRecords,
+            pixels *% HIT_WORDS *% WORD_BYTES,
+        );
+        plan.visibility = Option::Some(hits);
+    }
+    if with_readback {
+        let readback = add_buffer(inout plan, ResourceName::ColorReadback, pixels *% PIXEL_BYTES);
+        plan.readback = Option::Some(readback);
+    }
+    plan.output = add_resource(inout plan, ResourceName::LitImage, true, 0, Option::None);
+    plan.pyramid = add_buffer(
+        inout plan,
+        ResourceName::MaxDepthPyramid,
+        pyramid_texels(in steps.as_slice()) *% WORD_BYTES,
+    );
+    for step in steps.as_slice() {
+        if mesh && step.kernel == SceneKernel::Visibility {
+            add_mesh_pass(inout plan);
+            break;
+        }
+        add_step(inout plan, step);
+    }
+    // Presentation and readback use the same final layout. With presentation
+    // alone only the transition is recorded here.
+    let first_use = plan.uses.len();
+    let first_binding = plan.bindings.len();
+    texture_use(inout plan, plan.output, ACCESS_COPY_SOURCE, SYNC_COPY, LAYOUT_COPY_SOURCE);
+    match plan.readback {
+        Option::Some(readback) => buffer_use(inout plan, readback, ACCESS_COPY_DEST, SYNC_COPY),
+        Option::None => {},
+    }
+    plan.export = add_pass(inout plan, PassName::ExportColor, first_use, first_binding, 0, 0);
+    Result::Ok(plan)
+}

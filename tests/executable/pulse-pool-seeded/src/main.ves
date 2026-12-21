@@ -1,0 +1,506 @@
+//! The seeded runs of `@vesper/pulse-pool` against data/seeded.golden: for
+//! each scenario the completion order, every worker's counts, the resumption
+//! trace, the stranded fibers and the abandoned count. A seeded run is a
+//! function of the seed and the fibers, so the text is exact.
+
+use @vesper/pulse::{FiberId, PoolConfig, TraceEntry, TraceEvent, default_pool_config};
+use @vesper/pulse-pool::{
+    Pool,
+    PoolContinuation,
+    PoolDriverChoice,
+    PoolEvent,
+    PoolItem,
+    PoolLoopPlan,
+    PoolOutcome,
+    PoolReport,
+    PoolRequest,
+    PoolResumption,
+    PoolSeeded,
+    PoolStep,
+    PoolTurn,
+    pool_cancel,
+    pool_destroy,
+    pool_new,
+    pool_seeded,
+    pool_seeded_end,
+    pool_seeded_settle,
+    pool_seeded_turn,
+    pool_spawn,
+    pool_spawn_pinned,
+    pool_spawner,
+};
+
+const KIND_FIBER: u64 = 0;
+const KIND_READER: u64 = 1;
+const KIND_CANCELLER: u64 = 2;
+/// The byte a cancelled fiber adds to its tag, by what it was waiting for.
+const CANCELLED_WHILE_WAITING_FOR_IO: u8 = 2;
+const CANCELLED_WHILE_RUNNABLE: u8 = 1;
+const CANCELLER_RESULT: u8 = 255;
+const CHILD_YIELDS: u64 = 2;
+/// A loop driver that never completes a read on its own.
+const NEVER: u64 = 4611686018427387903;
+/// A loop driver that fails every poll.
+const ALWAYS_FAILS: u64 = 4294967295;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const COLON: u8 = 58;
+const COMMA: u8 = 44;
+const DASH: u8 = 45;
+const DIGIT_ZERO: u8 = 48;
+const RADIX: u64 = 10;
+const SEEDS_RETIRED: u64 = 32;
+const EXIT_LENGTH_DIFFERS: u64 = 1;
+const EXIT_BYTES_DIFFER: u64 = 2;
+
+fn fiber_of(tag: u64, yields: u64) -> PoolContinuation {
+    PoolContinuation { w0: tag, w1: yields, w2: 0, w3: 0, w4: 0, w5: KIND_FIBER, w6: 0, w7: 0 }
+}
+
+fn bytes2(a: u8, b: u8) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::new[u8]();
+    value.push(a);
+    value.push(b);
+    value
+}
+
+fn bytes1(a: u8) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::new[u8]();
+    value.push(a);
+    value
+}
+
+fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let PoolResumption {
+        task,
+        id,
+        fiber,
+        event,
+        cancelled,
+        file,
+        ok,
+        bytes,
+        errno,
+        buffer,
+        spawner,
+    } = turn;
+    let tag = wrapping_u8(fiber.w0);
+    let io = match event {
+        PoolEvent::PoolFinishedIo => true,
+        _ => false,
+    };
+    if fiber.w5 == KIND_READER {
+        if cancelled {
+            if io {
+                return PoolStep::PoolComplete(bytes1(tag));
+            }
+            return PoolStep::PoolFail(bytes1(tag));
+        }
+        if io {
+            return PoolStep::PoolFail(bytes1(tag));
+        }
+        return PoolStep::PoolIo(PoolRequest {
+            file: 0,
+            write: false,
+            offset: 0,
+            buffer: bytes1(0),
+            then: fiber,
+        });
+    }
+    if fiber.w5 == KIND_CANCELLER {
+        if fiber.w1 > 0 {
+            let mut next = fiber;
+            next.w1 = fiber.w1 -% 1;
+            return PoolStep::PoolYield(next);
+        }
+        pool_cancel(spawner);
+        return PoolStep::PoolComplete(bytes1(CANCELLER_RESULT));
+    }
+    if cancelled {
+        if io {
+            return PoolStep::PoolComplete(bytes2(tag, CANCELLED_WHILE_WAITING_FOR_IO));
+        }
+        return PoolStep::PoolComplete(bytes2(tag, CANCELLED_WHILE_RUNNABLE));
+    }
+    let mut next = fiber;
+    if next.w4 != 0 {
+        loop {
+            if next.w3 == 0 {
+                break;
+            }
+            next.w3 = next.w3 -% 1;
+            let child = tag +% wrapping_u8(next.w3) +% 1;
+            let _ = pool_spawn(spawner, in fiber_of(wrapping_u64(child), CHILD_YIELDS));
+        }
+    }
+    if io {
+        if ok && bytes == 1 {
+            return PoolStep::PoolComplete(bytes2(tag, buffer.try_get(0).unwrap_or(0)));
+        }
+        return PoolStep::PoolFail(bytes1(tag));
+    }
+    if next.w2 < next.w1 {
+        next.w2 = next.w2 +% 1;
+        return PoolStep::PoolYield(next);
+    }
+    PoolStep::PoolIo(PoolRequest {
+        file: 0,
+        write: false,
+        offset: fiber.w0,
+        buffer: bytes1(0),
+        then: next,
+    })
+}
+
+fn text(inout buf: ChunkSeq[u8], in s: Str) {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        buf.push(bytes.try_get(i).unwrap_or(0));
+    }
+}
+
+fn number(inout buf: ChunkSeq[u8], value: u64) {
+    if value >= RADIX {
+        number(inout buf, value / RADIX);
+    }
+    buf.push(DIGIT_ZERO +% wrapping_u8(value % RADIX));
+}
+
+/// The completed fibers with their bytes, or the failed fibers' ids.
+fn listed_items(inout buf: ChunkSeq[u8], in report: PoolReport, failed: bool) {
+    let count = if failed {
+        report.failures.len()
+    } else {
+        report.completed.len()
+    };
+    for i in 0..count {
+        let found = if failed {
+            report.failures.try_get(i)
+        } else {
+            report.completed.try_get(i)
+        };
+        match found {
+            Option::Some(item) => {
+                if i > 0 {
+                    buf.push(SPACE);
+                }
+                number(inout buf, item.id.bits);
+                if !failed {
+                    buf.push(COLON);
+                    for k in 0..item.len {
+                        if k > 0 {
+                            buf.push(COMMA);
+                        }
+                        number(
+                            inout buf,
+                            wrapping_u64(report.data.try_get(item.start +% k).unwrap_or(0)),
+                        );
+                    }
+                }
+            }
+            Option::None => {}
+        }
+    }
+}
+
+fn event_letter(event: TraceEvent) -> Str {
+    match event {
+        TraceEvent::TraceStart => "S",
+        TraceEvent::TraceYield => "Y",
+        TraceEvent::TraceIo => "I",
+        TraceEvent::TraceCancelled => "C",
+    }
+}
+
+fn section(inout buf: ChunkSeq[u8], in name: Str, numbered: Option[u64], sink report: PoolReport) {
+    text(inout buf, in "== ");
+    text(inout buf, in name);
+    match numbered {
+        Option::Some(n) => number(inout buf, n),
+        Option::None => {}
+    }
+    match report.outcome {
+        PoolOutcome::PoolRan => text(inout buf, in " ran"),
+        PoolOutcome::PoolSetupFailed => text(inout buf, in " setup"),
+        PoolOutcome::PoolDriverFailed => {
+            text(inout buf, in " driver ");
+            number(inout buf, report.worker);
+        }
+    }
+    text(inout buf, in "\ncompleted ");
+    listed_items(inout buf, in report, false);
+    text(inout buf, in "\nfailures ");
+    listed_items(inout buf, in report, true);
+    buf.push(NEWLINE);
+    for i in 0..report.workers.len() {
+        match report.workers.try_get(i) {
+            Option::Some(w) => {
+                text(inout buf, in "stats ");
+                number(inout buf, i);
+                buf.push(SPACE);
+                number(inout buf, w.resumed);
+                buf.push(SPACE);
+                number(inout buf, w.stolen);
+                buf.push(SPACE);
+                number(inout buf, w.steal_attempts);
+                buf.push(SPACE);
+                number(inout buf, w.submitted);
+                buf.push(SPACE);
+                number(inout buf, w.parked);
+                buf.push(NEWLINE);
+            }
+            Option::None => {}
+        }
+    }
+    text(inout buf, in "trace ");
+    for i in 0..report.trace.len() {
+        match report.trace.try_get(i) {
+            Option::Some(t) => {
+                if i > 0 {
+                    buf.push(SPACE);
+                }
+                number(inout buf, t.step);
+                buf.push(COLON);
+                number(inout buf, t.worker);
+                buf.push(COLON);
+                number(inout buf, t.fiber.bits);
+                buf.push(COLON);
+                text(inout buf, in event_letter(t.event));
+                buf.push(COLON);
+                match t.stolen_from {
+                    Option::Some(w) => number(inout buf, w),
+                    Option::None => buf.push(DASH),
+                }
+            }
+            Option::None => {}
+        }
+    }
+    text(inout buf, in "\nstranded ");
+    for i in 0..report.stranded.len() {
+        match report.stranded.try_get(i) {
+            Option::Some(s) => {
+                if i > 0 {
+                    buf.push(SPACE);
+                }
+                number(inout buf, s.id.bits);
+            }
+            Option::None => {}
+        }
+    }
+    text(inout buf, in "\nabandoned ");
+    number(inout buf, report.abandoned);
+    buf.push(NEWLINE);
+}
+
+fn loop_drivers(workers: u64, delay: u64, failing_worker_zero: bool) -> ChunkSeq[PoolDriverChoice] {
+    let mut choices = ChunkSeq::new[PoolDriverChoice]();
+    for i in 0..workers {
+        let mut fail_polls: u64 = 0;
+        if failing_worker_zero && i == 0 {
+            fail_polls = ALWAYS_FAILS;
+        }
+        choices.push(PoolDriverChoice::PoolLoopRing(PoolLoopPlan { delay, fail_polls }));
+    }
+    choices
+}
+
+fn run(pool: Pool, in choices: ChunkSeq[PoolDriverChoice]) -> PoolReport
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let mut s = pool_seeded(pool, in choices.as_slice());
+    loop {
+        match pool_seeded_turn(inout s) {
+            PoolTurn::PoolStop => break,
+            PoolTurn::PoolResume(turn) => {
+                let task = turn.task;
+                let step = resume(sink turn);
+                pool_seeded_settle(inout s, task, sink step);
+            }
+        }
+    }
+    pool_seeded_end(inout s)
+}
+
+fn config_of(workers: u64, seed: u64, wakeup: bool, lifo_slot: bool) -> PoolConfig {
+    let mut config = default_pool_config(workers);
+    config.seed = seed;
+    config.driver_wakeup = wakeup;
+    config.lifo_slot = lifo_slot;
+    config
+}
+
+fn finish(
+    inout buf: ChunkSeq[u8],
+    in name: Str,
+    numbered: Option[u64],
+    pool: Pool,
+    in choices: ChunkSeq[PoolDriverChoice],
+) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let report = run(pool, in choices);
+    section(inout buf, in name, numbered, sink report);
+    let _ = pool_destroy(pool);
+}
+
+fn seeded(inout buf: ChunkSeq[u8], in name: Str, config: PoolConfig, fibers: u64) -> bool
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let pool = match pool_new(config) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    for t in 0..fibers {
+        let mut f = fiber_of(t, t % 4);
+        if t % 8 == 0 {
+            f.w3 = 3;
+            f.w4 = 1;
+        }
+        let _ = pool_spawn(pool_spawner(pool), in f);
+    }
+    finish(inout buf, in name, Option::None, pool, in loop_drivers(config.workers, 2, false));
+    true
+}
+
+fn transcript() -> ChunkSeq[u8] eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let mut buf = ChunkSeq::new[u8]();
+    // Reads in flight are cancelled by a fiber of the same pool.
+    match pool_new(config_of(3, 1, true, true)) {
+        Result::Ok(pool) => {
+            for t in 0..6 {
+                let mut f = fiber_of(t, 0);
+                f.w5 = KIND_READER;
+                let _ = pool_spawn(pool_spawner(pool), in f);
+            }
+            let mut c = fiber_of(0, 4);
+            c.w5 = KIND_CANCELLER;
+            let _ = pool_spawn(pool_spawner(pool), in c);
+            finish(
+                inout buf,
+                in "cancel-in-flight",
+                Option::None,
+                pool,
+                in loop_drivers(3, NEVER, false),
+            );
+        }
+        Result::Err(_) => {}
+    }
+    let _ = seeded(inout buf, in "seeded-7", config_of(4, 7, true, true), 64);
+    let _ = seeded(inout buf, in "seeded-8", config_of(4, 8, true, true), 64);
+    let _ = seeded(inout buf, in "seeded-one", config_of(1, 1, true, true), 20);
+    let _ = seeded(inout buf, in "seeded-wide", config_of(8, 3, true, true), 100);
+    let _ = seeded(inout buf, in "seeded-nolifo", config_of(4, 7, true, false), 64);
+    match pool_new(config_of(3, 3, true, true)) {
+        Result::Ok(pool) => {
+            for w in 0..3 {
+                for t in 0..4 {
+                    let _ = pool_spawn_pinned(pool_spawner(pool), w, in fiber_of(100 +% t, 3));
+                }
+            }
+            let mut parent = fiber_of(10, 0);
+            parent.w3 = 2;
+            parent.w4 = 1;
+            let _ = pool_spawn(pool_spawner(pool), in parent);
+            finish(inout buf, in "pinned", Option::None, pool, in loop_drivers(3, 1, false));
+        }
+        Result::Err(_) => {}
+    }
+    match pool_new(config_of(2, 0, false, true)) {
+        Result::Ok(pool) => {
+            for t in 0..20 {
+                let _ = pool_spawn(pool_spawner(pool), in fiber_of(t, 1));
+            }
+            pool_cancel(pool_spawner(pool));
+            finish(
+                inout buf,
+                in "cancelled-queued",
+                Option::None,
+                pool,
+                in loop_drivers(2, 3, false),
+            );
+        }
+        Result::Err(_) => {}
+    }
+    match pool_new(config_of(2, 5, false, true)) {
+        Result::Ok(pool) => {
+            for t in 0..10 {
+                let _ = pool_spawn(pool_spawner(pool), in fiber_of(t, 0));
+            }
+            finish(inout buf, in "failing-driver", Option::None, pool, in loop_drivers(2, 2, true));
+        }
+        Result::Err(_) => {}
+    }
+    match pool_new(config_of(2, 9, true, true)) {
+        Result::Ok(pool) => {
+            for t in 0..6 {
+                let _ = pool_spawn_pinned(pool_spawner(pool), 0, in fiber_of(100 +% t, 4));
+            }
+            for t in 0..12 {
+                let _ = pool_spawn(pool_spawner(pool), in fiber_of(t, 4));
+            }
+            finish(inout buf, in "mixed-queues", Option::None, pool, in loop_drivers(2, 1, false));
+        }
+        Result::Err(_) => {}
+    }
+    match pool_new(config_of(1, 4, true, true)) {
+        Result::Ok(pool) => {
+            for t in 0..3 {
+                let _ = pool_spawn_pinned(pool_spawner(pool), 0, in fiber_of(100 +% t, 5));
+            }
+            let mut parent = fiber_of(10, 5);
+            parent.w3 = 6;
+            parent.w4 = 1;
+            let _ = pool_spawn_pinned(pool_spawner(pool), 0, in parent);
+            finish(
+                inout buf,
+                in "pinned-and-local",
+                Option::None,
+                pool,
+                in loop_drivers(1, 1, false),
+            );
+        }
+        Result::Err(_) => {}
+    }
+    match pool_new(config_of(2, 5, false, true)) {
+        Result::Ok(pool) => {
+            for t in 0..10 {
+                let _ = pool_spawn(pool_spawner(pool), in fiber_of(t, 0));
+            }
+            finish(inout buf, in "failing-slow", Option::None, pool, in loop_drivers(2, 4, true));
+        }
+        Result::Err(_) => {}
+    }
+    for seed in 0..SEEDS_RETIRED {
+        match pool_new(config_of(2, seed, false, true)) {
+            Result::Ok(pool) => {
+                for t in 0..4 {
+                    let _ = pool_spawn_pinned(pool_spawner(pool), 0, in fiber_of(t, 0));
+                }
+                for t in 10..20 {
+                    let _ = pool_spawn(pool_spawner(pool), in fiber_of(t, 2));
+                }
+                finish(
+                    inout buf,
+                    in "retired-",
+                    Option::Some(seed),
+                    pool,
+                    in loop_drivers(2, 2, true),
+                );
+            }
+            Result::Err(_) => {}
+        }
+    }
+    buf
+}
+
+/// 0 when the pool's seeded runs match the recording.
+pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let recorded = include_str("data/seeded.golden");
+    let expected = recorded.as_bytes();
+    let actual = transcript();
+    if actual.len() != expected.len() {
+        return EXIT_LENGTH_DIFFERS;
+    }
+    for i in 0..actual.len() {
+        if actual.try_get(i).unwrap_or(0) != expected.try_get(i).unwrap_or(0) {
+            return EXIT_BYTES_DIFFER;
+        }
+    }
+    0
+}

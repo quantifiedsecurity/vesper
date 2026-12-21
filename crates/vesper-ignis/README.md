@@ -4,7 +4,7 @@ GPU-independent render graph and D3D12 enhanced-barrier planner (design
 section 19), with multi-backend barrier lowering, the owned command and fence
 lifecycle, and a deterministic CPU recording backend.
 
-Chapter 41's [scene planner](vesper/src/scene.ves) supplies the ordered
+Chapter 41's [scene planner](vesper/scene-contract/src/lib.ves) supplies the ordered
 compute passes, depth-pyramid regions and descriptor roles. See the
 [Vulkan renderer](../vesper-ignis-vulkan/README.md) for a runnable
 meshlet example, Linux streaming, presentation and validation.

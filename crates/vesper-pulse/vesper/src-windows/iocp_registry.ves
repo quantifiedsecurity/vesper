@@ -1,0 +1,277 @@
+// Which completion port each handle value was last bound to, and how many
+// requests are in flight on it, for the whole process. A handle can be bound
+// to one port at a time; this table lets one driver take over a handle that
+// another bound once that driver has nothing in flight on it, and lets a
+// driver detect values it bound that may have been reused. It also counts the
+// requests that hold a socket in non-blocking mode.
+//
+// The table is a named mapping indexed by handle value, so every driver of the
+// process reads the same memory, and a named mutex guards it. The first driver
+// keeps the mapping's handle open, so the table lives as long as the process.
+
+const INVALID_HANDLE: u64 = 0 -% 1;
+const PAGE_READWRITE: u32 = 4;
+const SEC_RESERVE: u32 = 67108864;
+const MEM_COMMIT: u32 = 4096;
+const FILE_MAP_ALL_ACCESS: u32 = 983071;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const INFINITE: u32 = 4294967295;
+
+// Kernel handles are multiples of 4 in a table of at most 2^24 entries.
+const HANDLE_SHIFT: u32 = 2;
+const HANDLE_INDEX_MASK: u64 = 16777215;
+// An entry is two words: the port, and the known bit, the non-blocking users
+// (bits 32 to 62) and the requests in flight (low 32 bits).
+const ENTRY_BYTES: u64 = 16;
+const ENTRY_FLAGS: u64 = 8;
+const TABLE_BYTES: u32 = 268435456;
+const COMMIT_BYTES: u64 = 65536;
+const KNOWN_BIT: u64 = 9223372036854775808;
+const IN_FLIGHT_MASK: u64 = 4294967295;
+const USERS_ONE: u64 = 4294967296;
+const USERS_MASK: u64 = 9223372032559808512;
+// Entry 0 (no handle is below 4) holds the table's own words.
+const HEADER_REBIND: u64 = 0;
+const HEADER_PIPES: u64 = 8;
+// Between the numbers of a name.
+const HYPHEN: u8 = 45;
+
+const MAPPING_NAME: Str = "Local\\VesperPulseIocp-";
+const MUTEX_NAME: Str = "Local\\VesperPulseIocpLock-";
+const NAME_BYTES: u64 = 96;
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+const HEAP_ZERO_MEMORY: u32 = 8;
+
+pub copy struct Registry {
+    pub view: u64,
+    pub mutex: u64,
+}
+
+pub copy struct Binding {
+    pub known: bool,
+    pub port: u64,
+    pub in_flight: u64,
+}
+
+// A zeroed heap block of `size` bytes, or 0.
+pub fn block_alloc(size: u64) -> u64 eff [Ffi[PulseSys]] {
+    PulseSys::HeapAlloc(PulseSys::GetProcessHeap(), HEAP_ZERO_MEMORY, size)
+}
+
+pub fn block_free(block: u64) eff [Ffi[PulseSys]] {
+    if block != 0 {
+        let _ = PulseSys::HeapFree(PulseSys::GetProcessHeap(), 0, block);
+    }
+}
+
+pub fn read_word(address: u64) -> u64 eff [Ffi[PulseSys]] {
+    let mut value: u64 = 0;
+    PulseSys::get_word(inout value, address, 8);
+    value
+}
+
+pub fn write_word(address: u64, value: u64) eff [Ffi[PulseSys]] {
+    PulseSys::put_word(address, in value, 8);
+}
+
+pub fn read_half(address: u64) -> u32 eff [Ffi[PulseSys]] {
+    let mut value: u32 = 0;
+    PulseSys::get_half(inout value, address, 4);
+    value
+}
+
+pub fn write_half(address: u64, value: u32) eff [Ffi[PulseSys]] {
+    PulseSys::put_half(address, in value, 4);
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut scale: u64 = 1;
+    loop {
+        if value / DECIMAL < scale {
+            break;
+        }
+        scale = scale *% DECIMAL;
+    }
+    let mut rest = value;
+    loop {
+        if scale == 0 {
+            break;
+        }
+        r#out.push(wrapping_u8(ASCII_ZERO +% rest / scale));
+        rest = rest % scale;
+        scale = scale / DECIMAL;
+    }
+}
+
+// A NUL-terminated copy of `prefix` followed by `numbers` joined with `-`, in
+// a heap block the caller frees. 0 when there is no memory.
+pub fn name_block(in prefix: Slice[u8], in numbers: Slice[u64]) -> u64 eff [Ffi[PulseSys]] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in prefix);
+    for i in 0..numbers.len() {
+        if i != 0 {
+            text.push(HYPHEN);
+        }
+        push_decimal(inout text, numbers.try_get(i).unwrap_or(0));
+    }
+    let block = block_alloc(NAME_BYTES);
+    if block != 0 && text.len() < NAME_BYTES {
+        PulseSys::put_bytes(block, in text.as_slice());
+    }
+    block
+}
+
+fn process_name(in prefix: Slice[u8]) -> u64 eff [Ffi[PulseSys]] {
+    let mut numbers = ChunkSeq::new[u64]();
+    numbers.push(widen_u64(PulseSys::GetCurrentProcessId()));
+    name_block(in prefix, in numbers.as_slice())
+}
+
+// Open this process's table, creating it on first use: `Err` with the Win32
+// error.
+pub fn registry_open() -> Result[Registry, u32] eff [Ffi[PulseSys]] {
+    let mapping_name = process_name(in MAPPING_NAME.as_bytes());
+    let mutex_name = process_name(in MUTEX_NAME.as_bytes());
+    let (mapping, mapped) = PulseSys::CreateFileMappingA(
+        INVALID_HANDLE,
+        0,
+        PAGE_READWRITE | SEC_RESERVE,
+        0,
+        TABLE_BYTES,
+        mapping_name,
+    );
+    let (mutex, locked) = PulseSys::CreateMutexA(0, 0, mutex_name);
+    block_free(mapping_name);
+    block_free(mutex_name);
+    if mapping == 0 {
+        if mutex != 0 {
+            let _ = PulseSys::CloseHandle(mutex);
+        }
+        return Result::Err(mapped);
+    }
+    if mutex == 0 {
+        let _ = PulseSys::CloseHandle(mapping);
+        return Result::Err(locked);
+    }
+    let (view, viewed) = PulseSys::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    // The creator's handle stays open for the life of the process.
+    if mapped == ERROR_ALREADY_EXISTS {
+        let _ = PulseSys::CloseHandle(mapping);
+    }
+    if view == 0 {
+        let _ = PulseSys::CloseHandle(mutex);
+        return Result::Err(viewed);
+    }
+    let (header, committed) = PulseSys::VirtualAlloc(
+        view,
+        COMMIT_BYTES,
+        MEM_COMMIT,
+        PAGE_READWRITE,
+    );
+    if header == 0 {
+        let _ = PulseSys::UnmapViewOfFile(view);
+        let _ = PulseSys::CloseHandle(mutex);
+        return Result::Err(committed);
+    }
+    Result::Ok(Registry { view, mutex })
+}
+
+pub fn registry_close(registry: Registry) eff [Ffi[PulseSys]] {
+    let _ = PulseSys::UnmapViewOfFile(registry.view);
+    let _ = PulseSys::CloseHandle(registry.mutex);
+}
+
+pub fn registry_lock(registry: Registry) eff [Ffi[PulseSys]] {
+    let _ = PulseSys::WaitForSingleObject(registry.mutex, INFINITE);
+}
+
+pub fn registry_unlock(registry: Registry) eff [Ffi[PulseSys]] {
+    let _ = PulseSys::ReleaseMutex(registry.mutex);
+}
+
+// The address of `handle`'s entry, committing its page.
+fn entry_address(registry: Registry, handle: u64) -> u64 eff [Ffi[PulseSys]] {
+    let index = wrapping_shr_u64(handle & IN_FLIGHT_MASK, HANDLE_SHIFT) & HANDLE_INDEX_MASK;
+    let address = registry.view +% index *% ENTRY_BYTES;
+    let _ = PulseSys::VirtualAlloc(address, ENTRY_BYTES, MEM_COMMIT, PAGE_READWRITE);
+    address
+}
+
+// The caller holds the lock for the functions below.
+
+pub fn binding_get(registry: Registry, handle: u64) -> Binding eff [Ffi[PulseSys]] {
+    let at = entry_address(registry, handle);
+    let flags = read_word(at +% ENTRY_FLAGS);
+    Binding {
+        known: (flags & KNOWN_BIT) != 0,
+        port: read_word(at),
+        in_flight: flags & IN_FLIGHT_MASK,
+    }
+}
+
+// Record `handle` as bound to `port` with nothing in flight.
+pub fn binding_bind(registry: Registry, handle: u64, port: u64) eff [Ffi[PulseSys]] {
+    let at = entry_address(registry, handle);
+    let users = read_word(at +% ENTRY_FLAGS) & USERS_MASK;
+    write_word(at, port);
+    write_word(at +% ENTRY_FLAGS, KNOWN_BIT | users);
+}
+
+pub fn binding_hold(registry: Registry, handle: u64) eff [Ffi[PulseSys]] {
+    let at = entry_address(registry, handle);
+    write_word(at +% ENTRY_FLAGS, read_word(at +% ENTRY_FLAGS) +% 1);
+}
+
+pub fn binding_release(registry: Registry, handle: u64) eff [Ffi[PulseSys]] {
+    let at = entry_address(registry, handle);
+    let flags = read_word(at +% ENTRY_FLAGS);
+    if (flags & IN_FLIGHT_MASK) != 0 {
+        write_word(at +% ENTRY_FLAGS, flags -% 1);
+    }
+}
+
+// Forget that `handle` is bound to `port`, which is about to close.
+pub fn binding_forget_port(registry: Registry, handle: u64, port: u64) eff [Ffi[PulseSys]] {
+    let at = entry_address(registry, handle);
+    if read_word(at) == port {
+        write_word(at, 0);
+    }
+}
+
+// Count one more request on socket `base`: true when it is the first, so the
+// caller switches the socket to non-blocking mode.
+pub fn users_add(registry: Registry, base: u64) -> bool eff [Ffi[PulseSys]] {
+    let at = entry_address(registry, base);
+    let flags = read_word(at +% ENTRY_FLAGS);
+    write_word(at +% ENTRY_FLAGS, flags +% USERS_ONE);
+    (flags & USERS_MASK) == 0
+}
+
+// One request is done with socket `base`: true when it was the last.
+pub fn users_remove(registry: Registry, base: u64) -> bool eff [Ffi[PulseSys]] {
+    let at = entry_address(registry, base);
+    let flags = read_word(at +% ENTRY_FLAGS);
+    if (flags & USERS_MASK) == 0 {
+        return false;
+    }
+    write_word(at +% ENTRY_FLAGS, flags -% USERS_ONE);
+    (flags & USERS_MASK) == USERS_ONE
+}
+
+// Whether this OS rebinds handles: 0 not probed, 1 yes, 2 no.
+pub fn rebind_known(registry: Registry) -> u64 eff [Ffi[PulseSys]] {
+    read_word(registry.view +% HEADER_REBIND)
+}
+
+pub fn rebind_record(registry: Registry, answer: u64) eff [Ffi[PulseSys]] {
+    write_word(registry.view +% HEADER_REBIND, answer);
+}
+
+// The next number for a pipe name.
+pub fn pipe_number(registry: Registry) -> u64 eff [Ffi[PulseSys]] {
+    let at = registry.view +% HEADER_PIPES;
+    let next = read_word(at);
+    write_word(at, next +% 1);
+    next
+}

@@ -100,15 +100,15 @@ impl Abi for vesper__pulse__UringRequest {
 /// Owned handle of a Vesper `vesper__pulse__UringDriver` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_pulse_uring_vesper__pulse__UringDriver_drop`.
 pub struct vesper__pulse__UringDriver {
-    words: [u64; 25],
+    words: [u64; 26],
 }
 
 impl vesper__pulse__UringDriver {
     /// # Safety
     /// `words` must hold a `vesper__pulse__UringDriver` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 25];
-        owned.copy_from_slice(&words[..25]);
+        let mut owned = [0u64; 26];
+        owned.copy_from_slice(&words[..26]);
         Self { words: owned }
     }
 
@@ -243,6 +243,10 @@ impl<'a> vesper__pulse__UringDriverRef<'a> {
     pub fn fixed_free(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[24]) }
+    }
+    pub fn pages(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[25..])
     }
 }
 
@@ -485,7 +489,7 @@ pub fn uring_fixed_available(d: &vesper__pulse__UringDriver) -> u64 {
 
 /// Calls `uring_open` of the Vesper library `pulse_uring` (`vesper_pulse_uring_uring_open`).
 pub fn uring_open(entries: u32) -> Result<vesper__pulse__UringDriver, IoFail> {
-    let mut result = [0u64; 25];
+    let mut result = [0u64; 26];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_pulse_uring_uring_open` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and

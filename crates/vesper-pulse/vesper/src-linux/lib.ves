@@ -2183,6 +2183,24 @@ pub fn epoll_driver_close(in d: EpollDriver) -> u64 eff [Ffi[PulseSys]] {
     n
 }
 
+// A request holds only the descriptor number, so an owner that lets its
+// caller close theirs while a request is in flight duplicates it first.
+const F_DUPFD_CLOEXEC: i32 = 1030;
+
+// A new descriptor, closed on exec, for the open file behind `fd`, or `Err`
+// with the errno.
+pub fn io_duplicate_fd(fd: i32) -> Result[i32, u32] eff [Ffi[PulseSys]] {
+    let (duplicate, e) = PulseSys::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if duplicate < 0 {
+        return Result::Err(e);
+    }
+    Result::Ok(duplicate)
+}
+
+pub fn io_close_fd(fd: i32) eff [Ffi[PulseSys]] {
+    let _ = PulseSys::close(fd);
+}
+
 // The io_uring completion driver (`uring.rs`).
 //
 // The kernel performs each request itself, so a request's buffer is an
@@ -2212,6 +2230,12 @@ pub fn io_error_unsupported() -> u32 { 1000007 }
 
 // A buffer longer than `u32::MAX` bytes (Rust: `InvalidInput`).
 pub fn io_error_buffer_too_long() -> u32 { 1000008 }
+
+// A request to a page driver that is not a read of 1 to `URING_PAGE_BYTES`
+// bytes within the file offsets `i64` holds.
+pub fn io_error_not_page_read() -> u32 { 1000009 }
+
+const MAX_FILE_OFFSET: u64 = 0x7fff_ffff_ffff_ffff;
 
 // A request the kernel owns: `buf` is its allocation of `max(len, 1)`
 // bytes.
@@ -2268,6 +2292,9 @@ pub struct UringDriver {
     eventfd: i32,
     fixed_base: u64,
     fixed_free: ChunkSeq[u64],
+    // The registered 2 MiB pages of a page driver, at `fixed_base`; 0 for a
+    // driver with the small slab.
+    pages: u64,
 }
 
 // One registered iovec per worker ring. Subranges all use buf_index
@@ -2275,6 +2302,42 @@ pub struct UringDriver {
 const FIXED_SLOTS: u64 = 4;
 const FIXED_SLOT_BYTES: u64 = 4096;
 const DIRECT_IO_SECTOR_BYTES: u64 = 512;
+
+// A page driver reads into registered 2 MiB hugetlb pages, one per read in
+// flight, and reports the OS error when the host cannot provide them.
+pub const URING_PAGE_BYTES: u64 = 2_097_152;
+pub const URING_MAX_PAGES: u32 = 256;
+// Each page's read and its cancellation.
+const URING_ENTRIES_PER_PAGE: u32 = 2;
+const MAP_PRIVATE_ANONYMOUS: i32 = 0x22;
+const MAP_HUGETLB: i32 = 0x40000;
+// The page size's base-2 logarithm, 21, in `MAP_HUGE_SHIFT` (26).
+const MAP_HUGE_2MB: i32 = 0x5400_0000;
+// `mmap`'s `(void *) -1`.
+const MAP_FAILED: u64 = 0xffff_ffff_ffff_ffff;
+const NO_FILE: i32 = -1;
+
+// The bytes of the registered region a driver reads or writes through.
+fn uring_region_bytes(pages: u64) -> u64 {
+    if pages == 0 {
+        uring_fixed_bytes()
+    } else {
+        pages *% URING_PAGE_BYTES
+    }
+}
+
+// Register `bytes` at `base` as buffer 0 of the ring: 0 or the errno.
+fn uring_register_region(fd: i32, base: u64, bytes: u64) -> u32 eff [Ffi[PulseSys]] {
+    let region = UringIoVec { base, len: bytes };
+    let (rc, e) = PulseSys::uring_register_buffers(
+        PulseSys::SYS_IO_URING_REGISTER,
+        widen_i64(fd),
+        PulseSys::IORING_REGISTER_BUFFERS,
+        in region,
+        1,
+    );
+    if rc < 0 { e } else { 0 }
+}
 
 fn uring_fixed_bytes() -> u64 {
     FIXED_SLOTS *% FIXED_SLOT_BYTES
@@ -2287,15 +2350,7 @@ fn uring_register_slab(fd: i32, inout free_slots: ChunkSeq[u64]) -> u64 eff [Ffi
     if base == 0 {
         return 0;
     }
-    let region = UringIoVec { base, len: uring_fixed_bytes() };
-    let (rc, _) = PulseSys::uring_register_buffers(
-        PulseSys::SYS_IO_URING_REGISTER,
-        widen_i64(fd),
-        PulseSys::IORING_REGISTER_BUFFERS,
-        in region,
-        1,
-    );
-    if rc < 0 {
+    if uring_register_region(fd, base, uring_fixed_bytes()) != 0 {
         let _ = PulseSys::free(base);
         return 0;
     }
@@ -2309,9 +2364,9 @@ pub fn uring_driver_fixed_available(in d: UringDriver) -> u64 {
     d.fixed_free.len()
 }
 
-fn uring_release_buffer(inout d.{fixed_base, fixed_free}: UringDriver, buf: u64)
+fn uring_release_buffer(inout d.{fixed_base, fixed_free, pages}: UringDriver, buf: u64)
     eff [Ffi[PulseSys]] {
-    if d.fixed_base != 0 && (buf -% d.fixed_base) < uring_fixed_bytes() {
+    if d.fixed_base != 0 && (buf -% d.fixed_base) < uring_region_bytes(d.pages) {
         d.fixed_free.push(buf);
     } else {
         let _ = PulseSys::free(buf);
@@ -2391,6 +2446,54 @@ fn uring_map(fd: i32, len: u64, offset: i64) -> Result[u64, u32] eff [Ffi[PulseS
 // A driver of at least `entries` submission entries (the kernel rounds up
 // to a power of two), or `Err` with the error.
 pub fn uring_driver_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
+    let mut d = match uring_ring_new(entries) {
+        Result::Ok(d) => d,
+        Result::Err(e) => return Result::Err(e),
+    };
+    d.fixed_base = uring_register_slab(d.fd, inout d.fixed_free);
+    Result::Ok(d)
+}
+
+// A driver that only reads, at most `pages` reads at a time, each into its
+// own registered 2 MiB hugetlb page, or `Err` with the error: the host must
+// reserve the pages and allow them to be locked.
+pub fn uring_driver_new_pages(pages: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
+    if pages == 0 || pages > URING_MAX_PAGES {
+        return Result::Err(io_error_invalid_entries());
+    }
+    let mut d = match uring_ring_new(pages *% URING_ENTRIES_PER_PAGE) {
+        Result::Ok(d) => d,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let count = widen_u64(pages);
+    let bytes = uring_region_bytes(count);
+    let (base, e) = PulseSys::mmap(
+        0,
+        bytes,
+        PulseSys::PROT_READ_WRITE,
+        MAP_PRIVATE_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB,
+        NO_FILE,
+        0,
+    );
+    if base == MAP_FAILED {
+        let _ = uring_driver_close(inout d);
+        return Result::Err(e);
+    }
+    let refused = uring_register_region(d.fd, base, bytes);
+    if refused != 0 {
+        let _ = uring_driver_close(inout d);
+        uring_unmap(base, bytes);
+        return Result::Err(refused);
+    }
+    d.fixed_base = base;
+    d.pages = count;
+    for page in 0..count {
+        d.fixed_free.push(base +% (page *% URING_PAGE_BYTES));
+    }
+    Result::Ok(d)
+}
+
+fn uring_ring_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
     if entries == 0 {
         return Result::Err(io_error_invalid_entries());
     }
@@ -2478,8 +2581,6 @@ pub fn uring_driver_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[Pulse
     };
     let sq_tail = sq_map +% widen_u64(p.sq_tail);
     let tail = uring_get_word(sq_tail);
-    let mut fixed_free = ChunkSeq::new[u64]();
-    let fixed_base = uring_register_slab(fd, inout fixed_free);
     Result::Ok(UringDriver {
         fd,
         sq_map,
@@ -2504,8 +2605,9 @@ pub fn uring_driver_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[Pulse
         cancellations: ChunkSeq::new[u64](),
         cancel_requested: ChunkSeq::new[u64](),
         eventfd: -1,
-        fixed_base,
-        fixed_free,
+        fixed_base: 0,
+        fixed_free: ChunkSeq::new[u64](),
+        pages: 0,
     })
 }
 
@@ -2639,11 +2741,20 @@ pub fn uring_driver_submit(
     if d.next >= uring_cancel_bit() {
         return Result::Err(io_error_ids_exhausted());
     }
-    let fixed = if len > 0 && len <= FIXED_SLOT_BYTES {
+    let paged = d.pages != 0;
+    if paged
+        && (!is_read(op) || len == 0 || len > URING_PAGE_BYTES || offset > MAX_FILE_OFFSET -% len)
+    {
+        return Result::Err(io_error_not_page_read());
+    }
+    let fixed = if paged || (len > 0 && len <= FIXED_SLOT_BYTES) {
         d.fixed_free.pop().unwrap_or(0)
     } else {
         0
     };
+    if paged && fixed == 0 {
+        return Result::Err(io_error_queue_full());
+    }
     let buf = if fixed != 0 {
         fixed
     } else if len != 0 && len % DIRECT_IO_SECTOR_BYTES == 0 {
@@ -2966,7 +3077,10 @@ pub fn uring_driver_close(inout d: UringDriver) -> u64 eff [Ffi[PulseSys]] {
     let _ = PulseSys::close(d.fd);
     // The last terminal CQE returns the last slot. Never free a slab
     // containing even one subrange the kernel could still access.
-    if d.fixed_base != 0 && d.fixed_free.len() == FIXED_SLOTS {
+    if d.pages != 0 && d.fixed_free.len() == d.pages {
+        uring_unmap(d.fixed_base, uring_region_bytes(d.pages));
+        d.fixed_base = 0;
+    } else if d.pages == 0 && d.fixed_base != 0 && d.fixed_free.len() == FIXED_SLOTS {
         let _ = PulseSys::free(d.fixed_base);
         d.fixed_base = 0;
     }

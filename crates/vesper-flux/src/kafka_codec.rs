@@ -16,6 +16,7 @@ use super::wire::{
 };
 use crate::Error;
 use crate::port::binding::{self as port, KwErr};
+use crate::port::channel_binding as channel;
 use std::collections::BTreeMap;
 
 #[cfg(any(test, feature = "abba-reference"))]
@@ -47,6 +48,27 @@ fn fail(e: KwErr, what: &str) -> Fail {
         ),
         KwErr::Code { code, .. } => Fail::Code(code as i16, what.to_string()),
     }
+}
+
+/// A channel-library wire error as the codec port names it.
+fn port_error(e: channel::vesper__flux_2wire__KwErr) -> KwErr {
+    use channel::vesper__flux_2wire__KwErr as E;
+    match e {
+        E::InvalidFrame => KwErr::Malformed,
+        E::WireOverflow => KwErr::Overflow,
+        E::WireProtocol(i) => KwErr::Proto(i),
+        E::BrokerCode { code, at, len } => KwErr::Code { code, at, len },
+    }
+}
+
+/// A route decoding failure.
+pub(crate) fn route_fail(e: channel::vesper__flux_2wire__KwErr, body: &[u8], what: &str) -> Fail {
+    coded(port_error(e), body, |_| what.to_string())
+}
+
+/// A FindCoordinator decoding failure.
+pub(crate) fn coordinator_fail(e: channel::vesper__flux_2wire__KwErr, body: &[u8]) -> Fail {
+    coded(port_error(e), body, |m| format!("find coordinator: {m}"))
 }
 
 /// A span of `body` from a decoder (start, length); a negative length is
@@ -573,6 +595,9 @@ pub(crate) fn sasl_authenticate(body: &[u8]) -> KResult<Vec<u8>> {
 pub(crate) struct Metadata {
     pub(crate) brokers: Vec<(i32, String)>,
     pub(crate) leaders: Vec<(i32, i32)>,
+    /// The client decodes metadata through the routes; only the tests and
+    /// the reference read this.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) status: KResult<()>,
 }
 

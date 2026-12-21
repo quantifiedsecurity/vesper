@@ -1,5 +1,6 @@
-//! Cluster-level Kafka client over [`super::wire`]: broker metadata and
-//! leaders, coordinator lookup, retries, the data and admin APIs, an
+//! Cluster-level Kafka client over [`super::wire`]: the connection pool,
+//! broker routes and retry decisions (held by the `@vesper/flux-client`
+//! state), the data and admin APIs, an
 //! idempotent / transactional producer and classic consumer-group
 //! membership.
 use super::codec::{self, Head};
@@ -8,6 +9,7 @@ use super::wire::{
     encode_batch,
 };
 use crate::Error;
+use crate::port::channel_binding as channel;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -15,10 +17,6 @@ use std::time::{Duration, Instant};
 pub(crate) const GROUP: i8 = 0;
 pub(crate) const TXN: i8 = 1;
 
-/// The first pause between retries, its growth factor and its cap.
-const FIRST_BACKOFF: Duration = Duration::from_millis(20);
-const BACKOFF_FACTOR: u32 = 2;
-const MAX_BACKOFF: Duration = Duration::from_millis(500);
 /// How much longer than the rebalance timeout a group join may block.
 const JOIN_SLACK: Duration = Duration::from_secs(5);
 
@@ -58,9 +56,8 @@ pub(crate) struct Client {
     bootstrap: Vec<String>,
     pub(crate) retry_for: Duration,
     conns: BTreeMap<i32, Conn>,
-    brokers: BTreeMap<i32, String>,
-    leaders: BTreeMap<(String, i32), i32>,
-    coords: BTreeMap<(i8, String), i32>,
+    /// Advertised brokers, partition leaders and coordinators.
+    routes: channel::vesper__flux_2client__Client,
     pub(crate) last_error: Option<String>,
 }
 
@@ -69,14 +66,18 @@ const BOOT: i32 = -1000;
 
 impl Client {
     pub(crate) fn new(settings: ConnSettings, bootstrap: Vec<String>, retry_for: Duration) -> Self {
+        let mut routes = channel::routes_new();
+        // Bootstrap ids count down from `BOOT` in configured order; their
+        // addresses are taken from `bootstrap`, not from the routes.
+        for addr in &bootstrap {
+            channel::routes_bootstrap(&mut routes, addr.as_bytes(), 0);
+        }
         Self {
             settings,
             bootstrap,
             retry_for,
             conns: BTreeMap::new(),
-            brokers: BTreeMap::new(),
-            leaders: BTreeMap::new(),
-            coords: BTreeMap::new(),
+            routes,
             last_error: None,
         }
     }
@@ -89,40 +90,43 @@ impl Client {
         self.last_error = Some(f.message());
     }
 
-    /// Forget every connection (after a transport failure the stream state
-    /// is unknown).
-    pub(crate) fn reset(&mut self) {
-        self.conns.clear();
-        self.leaders.clear();
-        self.coords.clear();
-    }
-
     fn conn(&mut self, node: i32) -> KResult<&mut Conn> {
+        let id = i64::from(node);
+        // A broker whose advertised address changed is no longer connected.
+        if !channel::routes_connected(&self.routes, id) {
+            self.conns.remove(&node);
+        }
         if !self.conns.contains_key(&node) {
             let addr = if node <= BOOT {
                 let i = usize::try_from(BOOT - node).map_err(|_| Fail::Proto("node"))?;
                 self.bootstrap.get(i).cloned().ok_or(Fail::Proto("node"))?
             } else {
-                self.brokers
-                    .get(&node)
-                    .cloned()
-                    .ok_or(Fail::Io(format!("unknown broker {node}")))?
+                let mut host = Vec::new();
+                let port = channel::routes_endpoint(&self.routes, id, &mut host)
+                    .map_err(|_| Fail::Io(format!("unknown broker {node}")))?;
+                let port = i32::try_from(port).map_err(|_| Fail::Proto("node"))?;
+                codec::address(&String::from_utf8_lossy(&host), port)
             };
             let c = Conn::open(&addr, &self.settings)?;
+            channel::routes_connection(&mut self.routes, id, true)
+                .map_err(|_| Fail::Proto("node"))?;
             self.conns.insert(node, c);
         }
         self.conns.get_mut(&node).ok_or(Fail::Proto("node"))
     }
 
-    /// Any reachable broker (a known one first, then the bootstrap list).
+    fn disconnect(&mut self, node: i32) {
+        self.conns.remove(&node);
+        // An unknown node has no route to mark.
+        let _ = channel::routes_connection(&mut self.routes, i64::from(node), false);
+    }
+
+    /// Any reachable broker (a connected one first, then the known brokers,
+    /// then the bootstrap list).
     fn any(&mut self) -> KResult<i32> {
-        if let Some(&n) = self.conns.keys().next() {
-            return Ok(n);
-        }
         let mut last = Fail::Io("no bootstrap broker".into());
-        let known: Vec<i32> = self.brokers.keys().copied().collect();
-        let boot: Vec<i32> = (0..self.bootstrap.len() as i32).map(|i| BOOT - i).collect();
-        for n in known.into_iter().chain(boot) {
+        for id in channel::routes_candidates(&self.routes) {
+            let n = i32::try_from(id).map_err(|_| Fail::Proto("node"))?;
             match self.conn(n) {
                 Ok(_) => return Ok(n),
                 Err(e) => last = e,
@@ -140,7 +144,7 @@ impl Client {
     ) -> KResult<Vec<u8>> {
         let out = self.conn(node)?.call(key, encode);
         if let Err(Fail::Io(_) | Fail::Proto(_)) = &out {
-            self.conns.remove(&node);
+            self.disconnect(node);
         }
         out
     }
@@ -148,35 +152,27 @@ impl Client {
     /// Run `f` until it succeeds, fails permanently, or `retry_for` passes.
     pub(crate) fn retry<T>(&mut self, mut f: impl FnMut(&mut Self) -> KResult<T>) -> KResult<T> {
         let deadline = Instant::now() + self.retry_for;
-        let mut backoff = FIRST_BACKOFF;
+        let mut delay = 0;
         loop {
             match f(self) {
                 Ok(v) => return Ok(v),
                 Err(e) => {
                     self.note(&e);
-                    if !e.retriable() || Instant::now() >= deadline {
+                    let io = matches!(e, Fail::Io(_));
+                    delay = channel::routes_retry(
+                        &mut self.routes,
+                        io,
+                        i64::from(e.code().unwrap_or(code::NONE)),
+                        Instant::now() >= deadline,
+                        delay,
+                    );
+                    if delay == 0 {
                         return Err(e);
                     }
-                    if matches!(e, Fail::Io(_)) {
-                        self.reset();
+                    if io {
+                        self.conns.clear();
                     }
-                    if matches!(
-                        e.code(),
-                        Some(
-                            code::UNKNOWN_TOPIC_OR_PARTITION
-                                | code::LEADER_NOT_AVAILABLE
-                                | code::NOT_LEADER_OR_FOLLOWER
-                                | code::FENCED_LEADER_EPOCH
-                                | code::UNKNOWN_LEADER_EPOCH
-                        )
-                    ) {
-                        self.leaders.clear();
-                    }
-                    if e.coordinator_moved() {
-                        self.coords.clear();
-                    }
-                    std::thread::sleep(backoff);
-                    backoff = (backoff * BACKOFF_FACTOR).min(MAX_BACKOFF);
+                    std::thread::sleep(Duration::from_millis(delay));
                 }
             }
         }
@@ -189,38 +185,37 @@ impl Client {
     fn refresh(&mut self, topic: &str) -> KResult<()> {
         let node = self.any()?;
         let body = self.call(node, api::METADATA, |h| codec::metadata_request(h, topic))?;
-        let m = codec::metadata(&body, topic);
-        // Leaders of the topic count as they are read, as before an error.
-        for (index, leader) in m.leaders {
-            self.leaders.insert((topic.to_string(), index), leader);
-        }
-        m.status?;
-        let brokers: BTreeMap<i32, String> = m.brokers.into_iter().collect();
-        for (id, addr) in brokers {
-            if self.brokers.get(&id) != Some(&addr) {
-                self.conns.remove(&id);
-            }
-            self.brokers.insert(id, addr);
-        }
-        Ok(())
+        channel::routes_refresh(&mut self.routes, topic.as_bytes(), &body)
+            .map_err(|e| codec::route_fail(e, &body, "metadata"))
+    }
+
+    fn partition_count(&self, topic: &str) -> u64 {
+        channel::routes_partitions(&self.routes, topic.as_bytes())
     }
 
     fn leader(&mut self, topic: &str, partition: i32) -> KResult<i32> {
-        let key = (topic.to_string(), partition);
-        if let Some(&l) = self.leaders.get(&key) {
-            return Ok(l);
-        }
-        self.refresh(topic)?;
-        self.leaders.get(&key).copied().ok_or(Fail::Code(
-            code::UNKNOWN_TOPIC_OR_PARTITION,
-            format!("leader of {topic}/{partition}"),
-        ))
+        let find =
+            |c: &Self| channel::routes_leader(&c.routes, topic.as_bytes(), i64::from(partition));
+        let found = match find(self) {
+            Some(l) => Some(l),
+            None => {
+                self.refresh(topic)?;
+                find(self)
+            }
+        };
+        let id = found.ok_or_else(|| {
+            Fail::Code(
+                code::UNKNOWN_TOPIC_OR_PARTITION,
+                format!("leader of {topic}/{partition}"),
+            )
+        })?;
+        i32::try_from(id).map_err(|_| Fail::Proto("node"))
     }
 
     pub(crate) fn partitions(&mut self, topic: &str) -> KResult<i32> {
         self.retry(|c| {
             c.refresh(topic)?;
-            let n = c.leaders.keys().filter(|(t, _)| t == topic).count();
+            let n = c.partition_count(topic);
             if n == 0 {
                 return Err(Fail::Code(
                     code::UNKNOWN_TOPIC_OR_PARTITION,
@@ -247,8 +242,7 @@ impl Client {
         // Wait until every partition has a leader.
         self.retry(|c| {
             c.refresh(topic)?;
-            let n = c.leaders.keys().filter(|(t, _)| t == topic).count();
-            if n < partitions as usize {
+            if c.partition_count(topic) < u64::try_from(partitions).unwrap_or(0) {
                 return Err(Fail::Code(
                     code::LEADER_NOT_AVAILABLE,
                     format!("leaders of {topic}"),
@@ -335,20 +329,17 @@ impl Client {
     // ------------------------------------------------------------------
 
     pub(crate) fn coordinator(&mut self, kind: i8, key: &str) -> KResult<i32> {
-        if let Some(&n) = self.coords.get(&(kind, key.to_string())) {
-            return Ok(n);
+        let kind_id = i64::from(kind);
+        if let Some(n) = channel::routes_coordinator(&self.routes, kind_id, key.as_bytes()) {
+            return i32::try_from(n).map_err(|_| Fail::Proto("node"));
         }
         let node = self.any()?;
         let body = self.call(node, api::FIND_COORDINATOR, |h| {
             codec::find_coordinator_request(h, key, kind)
         })?;
-        let (id, addr) = codec::find_coordinator(&body)?;
-        if self.brokers.get(&id) != Some(&addr) {
-            self.conns.remove(&id);
-            self.brokers.insert(id, addr);
-        }
-        self.coords.insert((kind, key.to_string()), id);
-        Ok(id)
+        let id = channel::routes_found(&mut self.routes, kind_id, key.as_bytes(), &body)
+            .map_err(|e| codec::coordinator_fail(e, &body))?;
+        i32::try_from(id).map_err(|_| Fail::Proto("node"))
     }
 
     /// A request to the coordinator of `key`, looking it up again when it
@@ -363,7 +354,7 @@ impl Client {
         let node = self.coordinator(kind, key)?;
         let out = self.call(node, api_key, encode);
         if out.is_err() {
-            self.coords.remove(&(kind, key.to_string()));
+            channel::routes_forget_coordinator(&mut self.routes, i64::from(kind), key.as_bytes());
         }
         out
     }

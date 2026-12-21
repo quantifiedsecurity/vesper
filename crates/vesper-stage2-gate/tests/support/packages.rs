@@ -570,6 +570,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "tests/executable/loom-tuf and loom-tuf-exports",
     ),
     (
+        "vesper-nexus-ring-replay",
+        "aspect acceptance test-goldens builds it into the nexus ring replays in tests/executable",
+    ),
+    (
         "vesper-nexus-wit-replay",
         "tests/executable/nexus-wit-main, nexus-wit-corpus and nexus-wit-fuzz",
     ),

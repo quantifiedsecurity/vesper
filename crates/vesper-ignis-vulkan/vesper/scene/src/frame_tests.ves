@@ -1,0 +1,215 @@
+// Unit tests for frame.ves: the resources, passes and accesses of the
+// compute and mesh frames.
+test {
+    use @vesper/ignis-scene::{SceneKernel, scene_steps};
+    use @vesper/ignis-vulkan::translate::{
+        ACCESS_COPY_DEST,
+        ACCESS_RENDER_TARGET,
+        ACCESS_UNORDERED_ACCESS,
+        LAYOUT_COPY_SOURCE,
+        SYNC_ALL,
+    };
+    use self::config::{PARAM_BYTES, TILE_BYTES, TRIANGLE_BYTES, scene_config};
+    use self::error::SceneError;
+    use self::frame::{
+        PassName,
+        PlanPass,
+        PlanResource,
+        PlanUse,
+        ResourceName,
+        ScenePlan,
+        scene_plan,
+    };
+
+    const WIDTH: u32 = 33;
+    const HEIGHT: u32 = 17;
+    const INSTANCES: u32 = 17;
+    const TRIANGLES: u32 = 16;
+    const PIXELS: u64 = 561;
+
+    fn resource(in plan: ScenePlan, index: u64) -> PlanResource {
+        match plan.resources.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => PlanResource {
+                name: ResourceName::LitImage,
+                texture: false,
+                bytes: 0,
+                level: Option::None,
+            },
+        }
+    }
+
+    fn sized(in plan: ScenePlan, index: u64, name: ResourceName, bytes: u64) -> bool {
+        let item = resource(in plan, index);
+        item.name == name && item.bytes == bytes && !item.texture
+    }
+
+    fn pass_at(in plan: ScenePlan, index: u64) -> PlanPass {
+        match plan.passes.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => PlanPass {
+                name: PassName::MeshShading,
+                first_use: 0,
+                use_count: 0,
+                first_binding: 0,
+                binding_count: 0,
+                groups_x: 0,
+                groups_y: 0,
+                groups_z: 0,
+            },
+        }
+    }
+
+    fn use_at(in plan: ScenePlan, index: u64) -> PlanUse {
+        match plan.uses.try_get(index) {
+            Option::Some(value) => value,
+            Option::None =>
+                PlanUse { resource: 0, access: 0, sync: 0, has_layout: false, layout: 0 },
+        }
+    }
+
+    // Every step is a compute pass in order, one slot per access, and the
+    // export pass is last.
+    fn follows_the_steps(in plan: ScenePlan) -> bool {
+        let steps = scene_steps(WIDTH, HEIGHT, INSTANCES);
+        let mut index: u64 = 0;
+        for step in steps.as_slice() {
+            let pass = pass_at(in plan, index);
+            if pass.name != PassName::Dispatch(step.kernel)
+                || pass.binding_count != pass.use_count
+                || pass.groups_z != 1
+            {
+                return false;
+            }
+            index = index +% 1;
+        }
+        index +% 1 == plan.passes.len()
+            && plan.export == index
+            && pass_at(in plan, index).name == PassName::ExportColor
+    }
+
+    fn test_a_compute_frame_declares_its_resources_and_passes() -> bool {
+        let plan = match scene_plan(
+            scene_config(WIDTH, HEIGHT, INSTANCES, TRIANGLES),
+            true,
+            false,
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let motion = pass_at(in plan, 0);
+        let depth = pass_at(in plan, 1);
+        let export = pass_at(in plan, plan.export);
+        let color = use_at(in plan, export.first_use);
+        let copy = use_at(in plan, export.first_use +% 1);
+        // 17 instances are two tiles; the pyramid of 33x17 texels ends at
+        // offset 763.
+        sized(in plan, plan.params, ResourceName::FrameBlock, PARAM_BYTES)
+            && sized(in plan, plan.instances, ResourceName::InstanceTiles, 2 *% TILE_BYTES)
+            && sized(
+                in plan,
+                plan.triangles,
+                ResourceName::TriangleList,
+                widen_u64(TRIANGLES) *% TRIANGLE_BYTES,
+            )
+            && sized(
+                in plan,
+                plan.visibility.unwrap_or(0),
+                ResourceName::VisibilityRecords,
+                PIXELS *% 8,
+            )
+            && sized(in plan, plan.readback.unwrap_or(0), ResourceName::ColorReadback, PIXELS *% 4)
+            && resource(in plan, plan.output).texture
+            && resource(in plan, plan.pyramid).name == ResourceName::MaxDepthPyramid
+            && motion.groups_x == 2
+            && motion.groups_y == 1
+            && depth.groups_x == 5
+            && depth.groups_y == 3
+            && color.resource == plan.output
+            && color.layout == LAYOUT_COPY_SOURCE
+            && copy.access == ACCESS_COPY_DEST
+            && export.binding_count == 0
+            && plan.native == Option::None
+            && follows_the_steps(in plan)
+    }
+
+    // Each reduction has its own block, naming its source and destination.
+    fn test_reductions_carry_their_levels() -> bool {
+        let plan = match scene_plan(
+            scene_config(WIDTH, HEIGHT, INSTANCES, TRIANGLES),
+            true,
+            false,
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let steps = scene_steps(WIDTH, HEIGHT, INSTANCES);
+        let mut reductions: u64 = 0;
+        for step in steps.as_slice() {
+            if step.kernel == SceneKernel::Reduce {
+                reductions = reductions +% 1;
+            }
+        }
+        let mut blocks: u64 = 0;
+        for item in plan.resources.as_slice() {
+            match item.level {
+                Option::Some(level) => {
+                    if item.name != ResourceName::ReductionBlock
+                        || level.destination <= level.source
+                    {
+                        return false;
+                    }
+                    blocks = blocks +% 1;
+                }
+                Option::None => {},
+            }
+        }
+        reductions > 0 && blocks == reductions
+    }
+
+    fn test_presentation_and_mesh_frames_drop_what_they_do_not_use() -> bool {
+        let presented = match scene_plan(
+            scene_config(WIDTH, HEIGHT, INSTANCES, TRIANGLES),
+            false,
+            false,
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let mesh = match scene_plan(scene_config(WIDTH, HEIGHT, INSTANCES, TRIANGLES), true, true) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let native = mesh.native.unwrap_or(0);
+        let shading = pass_at(in mesh, native);
+        let tiles = use_at(in mesh, shading.first_use);
+        let color = use_at(in mesh, shading.first_use +% 2);
+        let first = use_at(in presented, pass_at(in presented, 0).first_use +% 1);
+        presented.readback == Option::None
+            && pass_at(in presented, presented.export).use_count == 1
+            && first.access == ACCESS_UNORDERED_ACCESS
+            && mesh.visibility == Option::None
+            && shading.name == PassName::MeshShading
+            && shading.use_count == 3
+            && tiles.sync == SYNC_ALL
+            && color.access == ACCESS_RENDER_TARGET
+            && mesh.export == native +% 1
+            && mesh.passes.len() == native +% 2
+    }
+
+    fn refusal(width: u32, instances: u32, slots: u64) -> Option[SceneError] {
+        let mut config = scene_config(width, HEIGHT, instances, 1);
+        config.slots = slots;
+        match scene_plan(config, true, false) {
+            Result::Ok(_) => Option::None,
+            Result::Err(error) => Option::Some(error),
+        }
+    }
+
+    fn test_a_frame_refuses_bad_extents_and_capacities() -> bool {
+        refusal(0, 1, 1) == Option::Some(SceneError::Extent)
+            && refusal(0xffffffff, 1, 1) == Option::Some(SceneError::Extent)
+            && refusal(WIDTH, 0xffffffff, 1) == Option::Some(SceneError::Capacity)
+            && refusal(WIDTH, 1, 0) == Option::Some(SceneError::Capacity)
+    }
+}

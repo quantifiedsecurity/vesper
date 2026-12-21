@@ -1,0 +1,117 @@
+// The warmed cycle of the shared ring and of one ring per tenant: lease a slot,
+// publish 64 records, filter them in place, read the first one and release. The
+// caller counts the allocations of a run with no measured cycles and of a run
+// with many: the difference belongs to the cycles.
+use @vesper/nexus::{
+    FilterRing,
+    TenantRings,
+    wasm_add_filter,
+    wasm_apply_filter,
+    wasm_filter_ring,
+    wasm_lease_slot,
+    wasm_release_slot,
+    wasm_tenant_add,
+    wasm_tenant_apply,
+    wasm_tenant_lease,
+    wasm_tenant_read,
+    wasm_tenant_release,
+    wasm_tenant_rings,
+    wasm_tenant_write,
+};
+use @vesper-test/nexus-ring::{
+    FILTER_EVEN_DOUBLE_WAT,
+    FILTER_RECORD_BYTES,
+    FILTER_THRESHOLD_WAT,
+    get_u64,
+    put_record,
+    zero_image,
+};
+
+const A: u64 = 1;
+const B: u64 = 2;
+const SHARED_ISSUER: u64 = 1;
+const OWNED_ISSUER: u64 = 2;
+const SLOTS: u64 = 8;
+const STRIDE: u64 = 4096;
+const IMAGE_BYTES: u64 = 65536;
+const BUDGET: u64 = 1000000;
+const SCHEMA: u32 = 513;
+const RECORDS: u64 = 64;
+const FACTOR: u64 = 3;
+const WARMUP: u64 = 64;
+// The first record the threshold filter keeps.
+const FIRST_KEPT_KEY: u64 = 34;
+const PASSED: u64 = 0;
+const FAILED: u64 = 1;
+
+fn records() -> ChunkSeq[u8] {
+    let mut bytes = zero_image(RECORDS *% FILTER_RECORD_BYTES);
+    for i in 0..RECORDS {
+        put_record(inout bytes, i *% FILTER_RECORD_BYTES, i, i *% FACTOR);
+    }
+    bytes
+}
+
+fn shared(cycles: u64, in input: Slice[u8]) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(SHARED_ISSUER, SLOTS, STRIDE, true);
+    let mut image = zero_image(IMAGE_BYTES);
+    let first = FILTER_THRESHOLD_WAT;
+    let second = FILTER_EVEN_DOUBLE_WAT;
+    let threshold = first.as_bytes();
+    let doubling = second.as_bytes();
+    let n = image.len();
+    let _ = wasm_add_filter(inout ring, A, in threshold, inout image[0..n], BUDGET);
+    let _ = wasm_add_filter(inout ring, B, in doubling, inout image[0..n], BUDGET);
+    let len = input.len();
+    let mut ok = true;
+    for i in 0..(WARMUP +% cycles) {
+        let tenant = if i % 2 == 0 { A } else { B };
+        let lease = wasm_lease_slot(inout ring, tenant);
+        for j in 0..len {
+            image.try_set(lease.payload +% j, input.try_get(j).unwrap_or(0));
+        }
+        let run = wasm_apply_filter(inout ring, tenant, lease, inout image[0..n], len, SCHEMA, i);
+        let expected = if tenant == A { FIRST_KEPT_KEY } else { 0 };
+        ok = ok && run.status == 0 && get_u64(in image.as_slice(), lease.payload) == expected;
+        let _ = wasm_release_slot(inout ring, tenant, lease);
+    }
+    ok
+}
+
+fn owned(cycles: u64, in input: Slice[u8]) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(OWNED_ISSUER);
+    let first = FILTER_THRESHOLD_WAT;
+    let second = FILTER_EVEN_DOUBLE_WAT;
+    let threshold = first.as_bytes();
+    let doubling = second.as_bytes();
+    let _ = wasm_tenant_add(inout rings, A, SLOTS, STRIDE, in threshold, BUDGET);
+    let _ = wasm_tenant_add(inout rings, B, SLOTS, STRIDE, in doubling, BUDGET);
+    let len = input.len();
+    let mut head = zero_image(FILTER_RECORD_BYTES);
+    let mut ok = true;
+    for i in 0..(WARMUP +% cycles) {
+        let tenant = if i % 2 == 0 { A } else { B };
+        let lease = wasm_tenant_lease(inout rings, tenant);
+        wasm_tenant_write(inout rings, tenant, lease, in input);
+        let run = wasm_tenant_apply(inout rings, tenant, lease, len, SCHEMA, i);
+        wasm_tenant_read(in rings, tenant, lease, false, inout head[0..FILTER_RECORD_BYTES]);
+        let expected = if tenant == A { FIRST_KEPT_KEY } else { 0 };
+        ok = ok && run.status == 0 && get_u64(in head.as_slice(), 0) == expected;
+        let _ = wasm_tenant_release(inout rings, tenant, lease);
+    }
+    ok
+}
+
+// Runs both kinds of ring for `cycles` cycles after warming them; 0 when every
+// cycle filtered its records.
+pub fn ring_steady(cycles: u64) -> u64 {
+    let input = records();
+    let ran = handle Fail[u64] in {
+        let one = shared(cycles, in input.as_slice());
+        owned(cycles, in input.as_slice()) && one
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if ran { PASSED } else { FAILED }
+}

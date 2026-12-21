@@ -10,7 +10,7 @@
 const SOURCES: &[&str] = &[
     "d3d12.ves",
     "graph.ves",
-    "scene.ves",
+    "../scene-contract/src/lib.ves",
     "plan_order.ves",
     "plan_state.ves",
     "plan_passes.ves",

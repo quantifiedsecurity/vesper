@@ -1,0 +1,64 @@
+// Unit tests for shaders.ves, mirroring the Rust `scene::plan::tests` that
+// compile the kernels and reject drift from the host records.
+test {
+    use @vesper/ignis-scene::SceneKernel;
+    use @vesper/ignis-vulkan::shader::{ShaderFault, check_layout};
+    use self::frame::binding_kinds;
+    use self::shaders::{compile_scene_kernel, compile_scene_source, scene_source};
+
+    fn matches_its_bindings(kernel: SceneKernel) -> bool {
+        let shader = compile_scene_kernel(kernel);
+        let declared = binding_kinds(kernel);
+        shader.fault == ShaderFault::Compiled
+            && shader.bindings.len() == declared.len()
+            && check_layout(in shader.bindings.as_slice(), in declared.as_slice())
+                == ShaderFault::Compiled
+    }
+
+    fn test_shaders_compile_without_a_device() -> bool {
+        matches_its_bindings(SceneKernel::Motion)
+            && matches_its_bindings(SceneKernel::Depth)
+            && matches_its_bindings(SceneKernel::Reduce)
+            && matches_its_bindings(SceneKernel::Cull)
+            && matches_its_bindings(SceneKernel::Visibility)
+            && matches_its_bindings(SceneKernel::Lighting)
+    }
+
+    // `text` with every `from` replaced by `to`.
+    fn replaced(in text: Slice[u8], in from: Slice[u8], in to: Slice[u8]) -> ChunkSeq[u8] {
+        let mut result = ChunkSeq::new[u8]();
+        let mut at: u64 = 0;
+        while at < text.len() {
+            let end = at +% from.len();
+            if end <= text.len() && text[at..end].eq(in from) {
+                result.extend(in to);
+                at = end;
+            } else {
+                result.push(text.try_get(at).unwrap_or(0));
+                at = at +% 1;
+            }
+        }
+        result
+    }
+
+    // The drifted depth kernel changes the source and no longer compiles as
+    // that kernel.
+    fn rejects(from: Str, to: Str) -> bool {
+        let source = scene_source(SceneKernel::Depth);
+        let drifted = replaced(in source.as_bytes(), in from.as_bytes(), in to.as_bytes());
+        !drifted.as_slice().eq(in source.as_bytes())
+            && compile_scene_source(SceneKernel::Depth, in drifted.as_slice()).fault
+                != ShaderFault::Compiled
+    }
+
+    fn test_wire_rejects_drift_before_pipeline_creation() -> bool {
+        rejects("visible: array<u32", "visible: array<i32")
+            && rejects("vx: array", "@align(256) vx: array")
+            && rejects("vx: array<f32", "vx: array<u32")
+            && rejects("vx: array<f32, LANES>", "vx: array<f32, 1>")
+            && rejects("visible", "flag")
+            && rejects("binding(3)", "binding(4)")
+            && rejects("read> tiles", "read_write> tiles")
+            && rejects("BLOCK, BLOCK", "1, BLOCK")
+    }
+}

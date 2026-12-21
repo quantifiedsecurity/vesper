@@ -1,0 +1,1793 @@
+// The Windows I/O completion port driver.
+//
+// Every completion, kernel or synthetic, is delivered through one completion
+// port and identified by the address of its request's `OVERLAPPED`:
+//
+// - Handles opened for overlapped I/O are associated with the port, with
+//   `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`. `ReadFile`/`WriteFile` report
+//   `ERROR_IO_PENDING` and the kernel posts the packet, or finish at once, in
+//   which case the driver posts the packet itself.
+// - Winsock sockets use AFD readiness: the driver polls the socket through its
+//   own `\Device\Afd` handle and performs a non-blocking `recv`/`send` when
+//   the poll fires. Sockets are never bound to the port.
+// - Synchronous handles cannot complete asynchronously. Regular disk files are
+//   transferred positionally in `iocp_driver_submit`, which cannot block
+//   indefinitely. Every other synchronous handle (anonymous pipes, character
+//   devices) goes to an offload thread, one per in-flight operation, reused
+//   once idle. Both post their result, so it is still delivered by a poll.
+//
+// A request's buffer and kernel structures are one heap block the driver owns
+// until its packet is dequeued. Packets are matched against the driver's own
+// blocks, so a stray packet is an error and is never dereferenced. A handle
+// can be bound to one port for life: a value some driver of this process
+// bound before is rebound with `FileReplaceCompletionInformation`, and a
+// handle that another port owns and no driver bound is refused.
+use self::{Operation, RequestId};
+use self::iocp_policy::{
+    BIND_ASSOCIATED,
+    BIND_ASSUME_OWNED,
+    BIND_ERR_ASSOCIATE,
+    BIND_ERR_FOREIGN_PORT,
+    BIND_KEEP,
+    BIND_REBIND,
+    CANCEL_IO_NOT_FOUND,
+    CANCEL_IO_OK,
+    CANCEL_OFFLOAD_SYNC_IO,
+    CANCEL_STATE_KERNEL,
+    CANCEL_STATE_NONE,
+    CANCEL_STATE_OFFLOAD,
+    CANCEL_STATE_SOCKET,
+    FINISH_ERR_INVALID_LEN,
+    FINISH_TRUNCATE,
+    POLL_CONTINUE,
+    ROUTE_ERR_OFFLOAD_BUSY,
+    ROUTE_OFFLOAD,
+    ROUTE_SYNC_DISK,
+    SOCKET_POLL_CANCELLED,
+    SOCKET_POLL_LOCAL_CLOSE,
+    SOCKET_POLL_STATUS_ERR,
+    SOCKET_WOULD_BLOCK_CANCEL,
+    STATE_KERNEL,
+    STATE_OFFLOADED,
+    STATE_POSTED,
+    STATE_SOCKET,
+    SUBMIT_ERR_BUFFER_TOO_LARGE,
+    SUBMIT_ERR_QUEUE_FULL,
+    SUBMIT_OK,
+    iocp_afd_interest,
+    iocp_binding_step,
+    iocp_can_offload,
+    iocp_cancel_io_ex_result,
+    iocp_cancel_offload_action,
+    iocp_cancel_state_action,
+    iocp_finish_action,
+    iocp_poll_after_batch,
+    iocp_poll_timeout_ms,
+    iocp_result,
+    iocp_socket_poll_action,
+    iocp_socket_would_block_action,
+    iocp_start_is_pending,
+    iocp_submit_handle_route,
+    iocp_submit_precheck,
+};
+use self::iocp_registry::{
+    Registry,
+    binding_bind,
+    binding_forget_port,
+    binding_get,
+    binding_hold,
+    binding_release,
+    block_alloc,
+    block_free,
+    name_block,
+    pipe_number,
+    read_half,
+    read_word,
+    rebind_known,
+    rebind_record,
+    registry_close,
+    registry_lock,
+    registry_open,
+    registry_unlock,
+    users_add,
+    users_remove,
+    write_half,
+    write_word,
+};
+
+// Failure codes: a Win32 error, or one of these, which stand for the failures
+// the driver finds itself.
+pub fn io_error_queue_full() -> u32 { 1000001 }
+
+pub fn io_error_ids_exhausted() -> u32 { 1000002 }
+
+pub fn io_error_invalid_length() -> u32 { 1000003 }
+
+pub fn io_error_unknown_event() -> u32 { 1000004 }
+
+pub fn io_error_invalid_entries() -> u32 { 1000005 }
+
+pub fn io_error_buffer_too_long() -> u32 { 1000008 }
+
+pub fn io_error_foreign_packet() -> u32 { 1000009 }
+
+pub fn io_error_bound_in_flight() -> u32 { 1000010 }
+
+pub fn io_error_bound_elsewhere() -> u32 { 1000011 }
+
+pub fn io_error_cannot_rebind() -> u32 { 1000012 }
+
+pub fn io_error_offload_busy() -> u32 { 1000013 }
+
+pub fn io_error_missing_system() -> u32 { 1000014 }
+
+// What a cancelled request completes with: `ERROR_OPERATION_ABORTED`.
+pub fn io_error_cancelled() -> u32 { 995 }
+
+// The default cap on a driver's offload threads.
+pub fn iocp_default_offload_limit() -> u64 { 64 }
+
+const INVALID_HANDLE: u64 = 0 -% 1;
+const INFINITE: u32 = 4294967295;
+const BATCH: u32 = 64;
+const ENTRY_BYTES: u64 = 32;
+const ENTRY_OVERLAPPED: u64 = 8;
+const WORD_BYTES: u64 = 8;
+// The largest transfer one `ReadFile` or `WriteFile` can ask for.
+const DWORD_MAX: u64 = 4294967295;
+const KEY_KERNEL: u64 = 1;
+const KEY_POSTED: u64 = 2;
+
+// A request's block: its `OVERLAPPED`, its `AFD_POLL_INFO` with one handle,
+// then its buffer.
+const OVERLAPPED_BYTES: u64 = 32;
+const OVERLAPPED_WORDS: u64 = 4;
+// A positional transfer's block: an `OVERLAPPED`, then the transferred count.
+const TRANSFERRED_BYTES: u64 = 8;
+// A socket query's block: the option value or base handle, the option length,
+// then the returned byte count.
+const SOCKET_BLOCK_BYTES: u64 = 24;
+const SOCKET_OPTION_SIZE: u64 = 8;
+const SOCKET_RETURNED: u64 = 16;
+const SO_TYPE_BYTES: u32 = 4;
+const BASE_HANDLE_BYTES: u32 = 8;
+const MODE_BYTES: u64 = 4;
+// An `IO_STATUS_BLOCK`, then the information a file call reads or writes.
+const FILE_INFO: u64 = 16;
+const MODE_QUERY_BYTES: u64 = 24;
+const MODE_INFO_BYTES: u32 = 4;
+// `FILE_COMPLETION_INFORMATION`: the port, then the key.
+const REPLACE_BLOCK_BYTES: u64 = 32;
+const INFO_PORT: u64 = 16;
+const INFO_KEY: u64 = 24;
+const COMPLETION_INFO_BYTES: u32 = 16;
+// A wake write's block: the byte, then the written count.
+const WAKE_BLOCK_BYTES: u64 = 8;
+const WAKE_WRITTEN: u64 = 4;
+// The block that opens AFD: a `UNICODE_STRING` (its lengths at 0), the
+// `OBJECT_ATTRIBUTES`, the handle, the status block and the name.
+const NAME_BUFFER: u64 = 8;
+const NAME_MAXIMUM_SHIFT: u32 = 16;
+const ATTRIBUTES: u64 = 16;
+const ATTRIBUTES_NAME: u64 = 32;
+const AFD_HANDLE: u64 = 64;
+const AFD_STATUS: u64 = 72;
+const AFD_NAME_AT: u64 = 96;
+const OVERLAPPED_OFFSET: u64 = 16;
+const POLL_TIMEOUT: u64 = 32;
+const POLL_COUNT: u64 = 40;
+const POLL_EXCLUSIVE: u64 = 44;
+const POLL_HANDLE: u64 = 48;
+const POLL_EVENTS: u64 = 56;
+const POLL_STATUS: u64 = 60;
+const POLL_BYTES: u32 = 32;
+const BLOCK_DATA: u64 = 64;
+const NEVER_TIMEOUT: u64 = 9223372036854775807;
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_IO_PENDING: u32 = 997;
+const ERROR_NOT_FOUND: u32 = 1168;
+const WAIT_TIMEOUT: u32 = 258;
+const STATUS_CANCELLED: i32 = -1073741536;
+const WSAEWOULDBLOCK: u32 = 10035;
+
+const FILE_TYPE_DISK: u32 = 1;
+const FILE_TYPE_PIPE: u32 = 3;
+const SKIP_PORT_AND_EVENT: u8 = 3;
+const SKIP_EVENT: u8 = 2;
+const FILE_MODE_INFORMATION: u32 = 16;
+const FILE_SYNCHRONOUS_IO: u32 = 48;
+const FILE_REPLACE_COMPLETION_INFORMATION: u32 = 61;
+
+const SOL_SOCKET: i32 = 65535;
+const SO_TYPE: i32 = 4104;
+const SIO_BASE_HANDLE: u32 = 1207959586;
+const FIONBIO: i32 = -2147195266;
+const SOCKET_ERROR: i32 = -1;
+// A send goes out in pieces of at most this, so a huge buffer never makes
+// Winsock lock it all down at once.
+const SEND_CHUNK: u64 = 262144;
+const INT_MAX: u64 = 2147483647;
+
+const AFD_NAME: Str = "\\Device\\Afd\\VesperPulse";
+const IOCTL_AFD_POLL: u32 = 73764;
+const SYNCHRONIZE: u32 = 1048576;
+const FILE_SHARE_READ_WRITE: u32 = 3;
+const FILE_OPEN: u32 = 1;
+const OBJECT_ATTRIBUTES_BYTES: u32 = 48;
+
+const PIPE_ACCESS_INBOUND_OVERLAPPED_FIRST: u32 = 1074266113;
+const PIPE_BYTE_REJECT_REMOTE: u32 = 8;
+const PIPE_BUFFER: u32 = 4096;
+const GENERIC_WRITE: u32 = 1073741824;
+const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_OVERLAPPED: u32 = 1073741824;
+const PIPE_NAME: Str = "\\\\.\\pipe\\vesper-pulse-";
+const SEARCH_SYSTEM32: u32 = 2048;
+const NTDLL: Str = "ntdll.dll";
+const WINSOCK: Str = "ws2_32.dll";
+
+// An offload thread's job block.
+const JOB_LOCK: u64 = 0;
+const JOB_CURRENT: u64 = 8;
+const JOB_CANCELLED: u64 = 16;
+const JOB_QUIT: u64 = 24;
+const JOB_ID: u64 = 32;
+const JOB_FILE: u64 = 40;
+const JOB_DATA: u64 = 48;
+const JOB_LEN: u64 = 56;
+const JOB_READ: u64 = 64;
+const JOB_OFFSET: u64 = 72;
+const JOB_OVERLAPPED: u64 = 80;
+const JOB_PORT: u64 = 88;
+const JOB_EVENT: u64 = 96;
+const JOB_OK: u64 = 104;
+const JOB_VALUE: u64 = 112;
+const JOB_BYTES: u64 = 120;
+
+// A finished request and where its buffer lies in the poll's data.
+pub copy struct IoCompletion {
+    pub id: RequestId,
+    pub token: u64,
+    pub op: Operation,
+    pub ok: bool,
+    pub bytes: u64,
+    pub errno: u32,
+    pub start: u64,
+    pub len: u64,
+}
+
+// One poll's completions, their buffers, and the first driver error (0 for
+// none). The completions are returned even when `error` is set.
+pub struct IocpPoll {
+    pub completions: ChunkSeq[IoCompletion],
+    pub data: ChunkSeq[u8],
+    pub error: u32,
+}
+
+// A request the driver owns until its packet arrives.
+copy struct IocpRequest {
+    id: RequestId,
+    file: u64,
+    op: Operation,
+    offset: u64,
+    token: u64,
+    block: u64,
+    len: u64,
+    state: u64,
+    socket: u64,
+    base: u64,
+    thread: u64,
+    bound: bool,
+    nonblocking: bool,
+    cancelling: bool,
+    posted_ok: bool,
+    posted_value: u64,
+}
+
+copy struct Offloader {
+    thread: u64,
+    job: u64,
+    busy: u64,
+}
+
+copy struct NtApi {
+    module: u64,
+    query: QueryInformationFile,
+    set: SetInformationFile,
+    create: CreateNtFile,
+    dos: StatusToDosError,
+}
+
+copy struct Winsock {
+    module: u64,
+    option: SocketOption,
+    control: SocketControl,
+    mode: SocketMode,
+    recv: SocketTransfer,
+    send: SocketTransfer,
+    last: SocketError,
+}
+
+copy struct Socket {
+    socket: u64,
+    base: u64,
+}
+
+// An outcome: the bytes moved, or the error.
+copy struct Outcome {
+    ok: bool,
+    value: u64,
+}
+
+pub struct IocpDriver {
+    port: u64,
+    capacity: u64,
+    next: u64,
+    requests: ChunkSeq[IocpRequest],
+    registry: Registry,
+    bound: ChunkSeq[u64],
+    afd: u64,
+    afd_polls: u64,
+    offloaders: ChunkSeq[Offloader],
+    offload_limit: u64,
+    restore_blocking: bool,
+    events: u64,
+    nt: NtApi,
+    winsock: Option[Winsock],
+}
+
+fn good(value: u64) -> Outcome {
+    Outcome { ok: true, value }
+}
+
+fn failed(code: u32) -> Outcome {
+    Outcome { ok: false, value: widen_u64(code) }
+}
+
+fn reading(op: Operation) -> bool {
+    match op {
+        Operation::Read => true,
+        Operation::Write => false,
+    }
+}
+
+fn no_request() -> IocpRequest {
+    IocpRequest {
+        id: RequestId { bits: 0 },
+        file: 0,
+        op: Operation::Read,
+        offset: 0,
+        token: 0,
+        block: 0,
+        len: 0,
+        state: STATE_POSTED,
+        socket: 0,
+        base: 0,
+        thread: 0,
+        bound: false,
+        nonblocking: false,
+        cancelling: false,
+        posted_ok: false,
+        posted_value: 0,
+    }
+}
+
+fn request_at(in d: IocpDriver, i: u64) -> IocpRequest {
+    match d.requests.try_get(i) {
+        Option::Some(r) => r,
+        Option::None => no_request(),
+    }
+}
+
+fn offloader_at(in d: IocpDriver, i: u64) -> Offloader {
+    match d.offloaders.try_get(i) {
+        Option::Some(o) => o,
+        Option::None => Offloader { thread: 0, job: 0, busy: 0 },
+    }
+}
+
+fn index_of_id(in d: IocpDriver, id: u64) -> u64 {
+    let n = d.requests.len();
+    for i in 0..n {
+        if request_at(in d, i).id.bits == id {
+            return i;
+        }
+    }
+    n
+}
+
+fn index_of_block(in d: IocpDriver, block: u64) -> u64 {
+    let n = d.requests.len();
+    for i in 0..n {
+        if request_at(in d, i).block == block {
+            return i;
+        }
+    }
+    n
+}
+
+fn remove_request(inout d.{requests}: IocpDriver, i: u64) {
+    let last = d.requests.len() -% 1;
+    for j in i..last {
+        let next = match d.requests.try_get(j +% 1) {
+            Option::Some(r) => r,
+            Option::None => no_request(),
+        };
+        let _ok = d.requests.try_set(j, next);
+    }
+    let _popped = d.requests.pop();
+}
+
+fn load_nt() -> Option[NtApi] eff [Ffi[PulseSys]] {
+    let module = match PulseSys::LoadLibraryExA(in NTDLL.as_bytes(), 0, SEARCH_SYSTEM32) {
+        Result::Ok(module) => module,
+        _ => return Option::None,
+    };
+    let query = match PulseSys::resolve_query_information_file(
+        module,
+        in "NtQueryInformationFile".as_bytes(),
+    ) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    let set = match PulseSys::resolve_set_information_file(
+        module,
+        in "NtSetInformationFile".as_bytes(),
+    ) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    let create = match PulseSys::resolve_create_nt_file(module, in "NtCreateFile".as_bytes()) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    let dos = match PulseSys::resolve_status_to_dos_error(
+        module,
+        in "RtlNtStatusToDosError".as_bytes(),
+    ) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    Option::Some(NtApi { module, query, set, create, dos })
+}
+
+fn load_winsock() -> Option[Winsock] eff [Ffi[PulseSys]] {
+    let module = match PulseSys::LoadLibraryExA(in WINSOCK.as_bytes(), 0, SEARCH_SYSTEM32) {
+        Result::Ok(module) => module,
+        _ => return Option::None,
+    };
+    if module == 0 {
+        return Option::None;
+    }
+    let option = match PulseSys::resolve_getsockopt(module, in "getsockopt".as_bytes()) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    let control = match PulseSys::resolve_wsa_ioctl(module, in "WSAIoctl".as_bytes()) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    let mode = match PulseSys::resolve_ioctlsocket(module, in "ioctlsocket".as_bytes()) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    let recv = match PulseSys::resolve_socket_transfer(module, in "recv".as_bytes()) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    let send = match PulseSys::resolve_socket_transfer(module, in "send".as_bytes()) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    let last = match PulseSys::resolve_wsa_get_last_error(module, in "WSAGetLastError".as_bytes()) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Option::None,
+    };
+    Option::Some(Winsock { module, option, control, mode, recv, send, last })
+}
+
+fn status_code(nt: NtApi, status: i32) -> u32 eff [Ffi[PulseSys]] {
+    if status == STATUS_CANCELLED {
+        return io_error_cancelled();
+    }
+    PulseSys::StatusToDosError(nt.dos, status)
+}
+
+// A driver of at most `entries` requests, or `Err` with the error.
+pub fn iocp_driver_new(entries: u32) -> Result[IocpDriver, u32] eff [Ffi[PulseSys]] {
+    if entries == 0 {
+        return Result::Err(io_error_invalid_entries());
+    }
+    let nt = match load_nt() {
+        Option::Some(nt) => nt,
+        Option::None => return Result::Err(io_error_missing_system()),
+    };
+    let (port, error) = PulseSys::CreateIoCompletionPort(INVALID_HANDLE, 0, 0, 1);
+    if port == 0 {
+        return Result::Err(error);
+    }
+    let registry = match registry_open() {
+        Result::Ok(registry) => registry,
+        Result::Err(e) => {
+            let _ = PulseSys::CloseHandle(port);
+            return Result::Err(e);
+        },
+    };
+    let events = block_alloc(widen_u64(BATCH) *% ENTRY_BYTES);
+    if events == 0 {
+        registry_close(registry);
+        let _ = PulseSys::CloseHandle(port);
+        return Result::Err(io_error_missing_system());
+    }
+    Result::Ok(IocpDriver {
+        port,
+        capacity: widen_u64(entries),
+        next: 1,
+        requests: ChunkSeq::new[IocpRequest](),
+        registry,
+        bound: ChunkSeq::new[u64](),
+        afd: 0,
+        afd_polls: 0,
+        offloaders: ChunkSeq::new[Offloader](),
+        offload_limit: iocp_default_offload_limit(),
+        restore_blocking: false,
+        events,
+        nt,
+        winsock: load_winsock(),
+    })
+}
+
+// Requests the driver owns.
+pub fn iocp_driver_pending(in d: IocpDriver) -> u64 {
+    d.requests.len()
+}
+
+// Requests still running: pending overlapped operations, socket polls and
+// offloaded synchronous operations.
+pub fn iocp_driver_in_flight(in d: IocpDriver) -> u64 {
+    let mut running: u64 = 0;
+    for i in 0..d.requests.len() {
+        if request_at(in d, i).state != STATE_POSTED {
+            running = running +% 1;
+        }
+    }
+    running
+}
+
+// AFD readiness polls this driver has armed for sockets.
+pub fn iocp_driver_socket_polls(in d: IocpDriver) -> u64 {
+    d.afd_polls
+}
+
+// Offload threads started so far.
+pub fn iocp_driver_offload_threads(in d: IocpDriver) -> u64 {
+    d.offloaders.len()
+}
+
+pub fn iocp_driver_offload_limit(in d: IocpDriver) -> u64 {
+    d.offload_limit
+}
+
+// Cap the offload threads that wait on synchronous non-disk handles, at least
+// 1. Once every one is busy such a request is refused with
+// `io_error_offload_busy`; lowering the cap never stops a started thread.
+pub fn iocp_driver_set_offload_limit(inout d.{offload_limit}: IocpDriver, limit: u64) {
+    d.offload_limit = if limit == 0 { 1 } else { limit };
+}
+
+// Give sockets back in blocking mode (the Winsock default) once no request in
+// this process uses them, instead of leaving them non-blocking. Off by
+// default: Winsock cannot report a socket's mode, so a socket the caller made
+// non-blocking comes back blocking. Use it only when every concurrent request
+// on a socket goes through the same handle or its base socket.
+pub fn iocp_driver_restore_blocking_sockets(inout d.{restore_blocking}: IocpDriver, on: bool) {
+    d.restore_blocking = on;
+}
+
+fn overlapped_set_offset(block: u64, offset: u64) eff [Ffi[PulseSys]] {
+    write_word(block +% OVERLAPPED_OFFSET, offset);
+}
+
+// A positional transfer on a synchronous handle; blocks until it finishes.
+fn sync_transfer(file: u64, read: bool, data: u64, len: u64, offset: u64) -> Outcome
+    eff [Ffi[PulseSys]] {
+    let block = block_alloc(OVERLAPPED_BYTES +% TRANSFERRED_BYTES);
+    if block == 0 {
+        return failed(io_error_missing_system());
+    }
+    overlapped_set_offset(block, offset);
+    let size = wrapping_u32(if len > DWORD_MAX { DWORD_MAX } else { len });
+    let count = block +% OVERLAPPED_BYTES;
+    let (rc, error) = if read {
+        PulseSys::ReadFile(file, data, size, count, block)
+    } else {
+        PulseSys::WriteFile(file, data, size, count, block)
+    };
+    let bytes = read_half(count);
+    block_free(block);
+    finished_outcome(read, rc != 0, bytes, error)
+}
+
+// EOF and a closed pipe read as zero bytes, like `read(2)`.
+fn finished_outcome(read: bool, ok: bool, bytes: u32, error: u32) -> Outcome {
+    let code = if ok { 0 } else { error };
+    let result = iocp_result(read, ok, widen_u64(bytes), widen_u64(code));
+    Outcome { ok: result.is_ok, value: result.value }
+}
+
+fn overlapped_result(file: u64, read: bool, block: u64) -> Outcome eff [Ffi[PulseSys]] {
+    let mut bytes: u32 = 0;
+    let (rc, error) = PulseSys::GetOverlappedResult(file, block, inout bytes, 0);
+    finished_outcome(read, rc != 0, bytes, error)
+}
+
+// Issue an overlapped operation. `Option::None` when the kernel will post a
+// packet.
+fn start_overlapped(r: IocpRequest) -> Option[Outcome] eff [Ffi[PulseSys]] {
+    overlapped_set_offset(r.block, r.offset);
+    let data = r.block +% BLOCK_DATA;
+    let size = wrapping_u32(r.len);
+    let read = reading(r.op);
+    let (rc, error) = if read {
+        PulseSys::ReadFile(r.file, data, size, 0, r.block)
+    } else {
+        PulseSys::WriteFile(r.file, data, size, 0, r.block)
+    };
+    let ok = rc != 0;
+    let code = if ok { 0 } else { error };
+    if iocp_start_is_pending(ok, widen_u64(code)) {
+        return Option::None;
+    }
+    if ok {
+        return Option::Some(overlapped_result(r.file, read, r.block));
+    }
+    Option::Some(finished_outcome(read, false, 0, code))
+}
+
+// A socket behind `file`: its socket and base provider handle. `Option::None`
+// for any other handle, and when Winsock is not started.
+fn socket_of(in d: IocpDriver, file: u64) -> Option[Socket] eff [Ffi[PulseSys]] {
+    // Sockets report `FILE_TYPE_PIPE` but are not named pipes. Checking this
+    // first keeps Winsock calls off files and pipes.
+    if PulseSys::GetFileType(file) != FILE_TYPE_PIPE {
+        return Option::None;
+    }
+    if PulseSys::GetNamedPipeInfo(file, 0, 0, 0, 0) != 0 {
+        return Option::None;
+    }
+    let winsock = match d.winsock {
+        Option::Some(winsock) => winsock,
+        Option::None => return Option::None,
+    };
+    let block = block_alloc(SOCKET_BLOCK_BYTES);
+    if block == 0 {
+        return Option::None;
+    }
+    write_half(block +% SOCKET_OPTION_SIZE, SO_TYPE_BYTES);
+    let kind = PulseSys::SocketOption(
+        winsock.option,
+        file,
+        SOL_SOCKET,
+        SO_TYPE,
+        block,
+        block +% SOCKET_OPTION_SIZE,
+    );
+    if kind == SOCKET_ERROR {
+        block_free(block);
+        return Option::None;
+    }
+    write_word(block, 0);
+    let rc = PulseSys::SocketControl(
+        winsock.control,
+        file,
+        SIO_BASE_HANDLE,
+        0,
+        0,
+        block,
+        BASE_HANDLE_BYTES,
+        block +% SOCKET_RETURNED,
+        0,
+        0,
+    );
+    let base = read_word(block);
+    block_free(block);
+    if rc == SOCKET_ERROR || base == 0 {
+        return Option::None;
+    }
+    Option::Some(Socket { socket: file, base })
+}
+
+fn winsock_error(winsock: Winsock) -> u32 eff [Ffi[PulseSys]] {
+    let error = PulseSys::SocketError(winsock.last);
+    wrapping_u32(widen_i64(error))
+}
+
+// Switch `socket`'s blocking mode: 0 or the error.
+fn set_mode(winsock: Winsock, socket: u64, nonblocking: bool) -> u32 eff [Ffi[PulseSys]] {
+    let block = block_alloc(MODE_BYTES);
+    if block == 0 {
+        return io_error_missing_system();
+    }
+    write_half(block, if nonblocking { 1 } else { 0 });
+    let rc = PulseSys::SocketMode(winsock.mode, socket, FIONBIO, block);
+    let error = if rc == SOCKET_ERROR {
+        winsock_error(winsock)
+    } else {
+        0
+    };
+    block_free(block);
+    error
+}
+
+fn transfer_once(winsock: Winsock, socket: u64, read: bool, data: u64, len: u64) -> Outcome
+    eff [Ffi[PulseSys]] {
+    let size = wrapping_i32(wrapping_i64(if len > INT_MAX { INT_MAX } else { len }));
+    let method = if read { winsock.recv } else { winsock.send };
+    let n = PulseSys::SocketTransfer(method, socket, data, size, 0);
+    if n == SOCKET_ERROR {
+        return failed(winsock_error(winsock));
+    }
+    good(wrapping_u64(widen_i64(n)))
+}
+
+// One non-blocking transfer; `WSAEWOULDBLOCK` means not ready. A send keeps
+// going in pieces while the socket takes them, and returns the bytes sent
+// once it would block or fails after some progress, like a short `write(2)`.
+fn socket_transfer(winsock: Winsock, socket: u64, read: bool, data: u64, len: u64) -> Outcome
+    eff [Ffi[PulseSys]] {
+    if read {
+        return transfer_once(winsock, socket, true, data, len);
+    }
+    let mut sent: u64 = 0;
+    loop {
+        if sent >= len {
+            break;
+        }
+        let rest = len -% sent;
+        let offered = if rest > SEND_CHUNK { SEND_CHUNK } else { rest };
+        let piece = transfer_once(winsock, socket, false, data +% sent, offered);
+        if !piece.ok {
+            if sent > 0 {
+                break;
+            }
+            return piece;
+        }
+        sent = sent +% piece.value;
+        if piece.value < offered {
+            break;
+        }
+    }
+    good(sent)
+}
+
+fn would_block(outcome: Outcome) -> bool {
+    !outcome.ok && outcome.value == widen_u64(WSAEWOULDBLOCK)
+}
+
+// Put the socket in non-blocking mode for one request: 0 or the error.
+fn acquire_nonblocking(in d: IocpDriver, winsock: Winsock, socket: Socket) -> u32
+    eff [Ffi[PulseSys]] {
+    registry_lock(d.registry);
+    let mut error: u32 = 0;
+    if users_add(d.registry, socket.base) {
+        error = set_mode(winsock, socket.socket, true);
+        if error != 0 {
+            let _ = users_remove(d.registry, socket.base);
+        }
+    }
+    registry_unlock(d.registry);
+    error
+}
+
+// One request is done with the socket. When it was the last, the socket goes
+// back to blocking mode.
+fn release_nonblocking(in d: IocpDriver, socket: u64, base: u64) eff [Ffi[PulseSys]] {
+    let winsock = match d.winsock {
+        Option::Some(winsock) => winsock,
+        Option::None => return,
+    };
+    registry_lock(d.registry);
+    if users_remove(d.registry, base) {
+        // A socket closed meanwhile just fails the call.
+        let _ = set_mode(winsock, socket, false);
+    }
+    registry_unlock(d.registry);
+}
+
+// Whether the handle was opened for synchronous I/O, or the error.
+fn synchronous(in d: IocpDriver, file: u64) -> Result[bool, u32] eff [Ffi[PulseSys]] {
+    let block = block_alloc(MODE_QUERY_BYTES);
+    if block == 0 {
+        return Result::Err(io_error_missing_system());
+    }
+    let status = PulseSys::QueryInformationFile(
+        d.nt.query,
+        file,
+        block,
+        block +% FILE_INFO,
+        MODE_INFO_BYTES,
+        FILE_MODE_INFORMATION,
+    );
+    let mode = read_half(block +% FILE_INFO);
+    block_free(block);
+    if status < 0 {
+        return Result::Err(status_code(d.nt, status));
+    }
+    Result::Ok((mode & FILE_SYNCHRONOUS_IO) != 0)
+}
+
+// Move `file`'s completions to `port`: the status.
+fn replace_completion(nt: NtApi, file: u64, port: u64) -> i32 eff [Ffi[PulseSys]] {
+    let block = block_alloc(REPLACE_BLOCK_BYTES);
+    if block == 0 {
+        return -1;
+    }
+    write_word(block +% INFO_PORT, port);
+    write_word(block +% INFO_KEY, KEY_KERNEL);
+    let status = PulseSys::SetInformationFile(
+        nt.set,
+        file,
+        block,
+        block +% FILE_INFO,
+        COMPLETION_INFO_BYTES,
+        FILE_REPLACE_COMPLETION_INFORMATION,
+    );
+    block_free(block);
+    status
+}
+
+// A pipe's two handles.
+pub copy struct IocpPipe {
+    pub reader: u64,
+    pub writer: u64,
+}
+
+fn pipe_pair(registry: Registry, writer_flags: u32) -> Result[IocpPipe, u32] eff [Ffi[PulseSys]] {
+    registry_lock(registry);
+    let number = pipe_number(registry);
+    registry_unlock(registry);
+    let mut numbers = ChunkSeq::new[u64]();
+    numbers.push(widen_u64(PulseSys::GetCurrentProcessId()));
+    numbers.push(number);
+    let name = name_block(in PIPE_NAME.as_bytes(), in numbers.as_slice());
+    let (reader, error) = PulseSys::CreateNamedPipeA(
+        name,
+        PIPE_ACCESS_INBOUND_OVERLAPPED_FIRST,
+        PIPE_BYTE_REJECT_REMOTE,
+        1,
+        PIPE_BUFFER,
+        PIPE_BUFFER,
+        0,
+        0,
+    );
+    if reader == INVALID_HANDLE {
+        block_free(name);
+        return Result::Err(error);
+    }
+    // The client connected by opening, so the server end needs no
+    // `ConnectNamedPipe`.
+    let (writer, open_error) = PulseSys::CreateFileA(
+        name,
+        GENERIC_WRITE,
+        0,
+        0,
+        OPEN_EXISTING,
+        writer_flags,
+        0,
+    );
+    block_free(name);
+    if writer == INVALID_HANDLE {
+        let _ = PulseSys::CloseHandle(reader);
+        return Result::Err(open_error);
+    }
+    Result::Ok(IocpPipe { reader, writer })
+}
+
+fn own_pipe(writer_flags: u32) -> Result[IocpPipe, u32] eff [Ffi[PulseSys]] {
+    let registry = match registry_open() {
+        Result::Ok(registry) => registry,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let pipe = pipe_pair(registry, writer_flags);
+    registry_close(registry);
+    pipe
+}
+
+// A connected, overlapped, one-way named pipe with a unique name, both ends
+// opened for overlapped I/O.
+pub fn iocp_overlapped_pipe() -> Result[IocpPipe, u32] eff [Ffi[PulseSys]] {
+    own_pipe(FILE_FLAG_OVERLAPPED)
+}
+
+// A pipe whose reader is overlapped (for a driver) and whose writer is
+// synchronous, so any thread can signal it with `iocp_pipe_write`.
+pub fn iocp_wake_pipe() -> Result[IocpPipe, u32] eff [Ffi[PulseSys]] {
+    own_pipe(0)
+}
+
+// Write one byte to a synchronous pipe writer: 0 or the error.
+pub fn iocp_pipe_write(writer: u64, byte: u8) -> u32 eff [Ffi[PulseSys]] {
+    let block = block_alloc(WAKE_BLOCK_BYTES);
+    if block == 0 {
+        return io_error_missing_system();
+    }
+    write_half(block, widen_u32(byte));
+    let (rc, error) = PulseSys::WriteFile(writer, block, 1, block +% WAKE_WRITTEN, 0);
+    block_free(block);
+    if rc == 0 { error } else { 0 }
+}
+
+pub fn iocp_close_handle(file: u64) eff [Ffi[PulseSys]] {
+    let _ = PulseSys::CloseHandle(file);
+}
+
+// Whether this OS can rebind a handle to another completion port
+// (`FileReplaceCompletionInformation`, Windows 8.1 and later). Probed once per
+// process, on a private pipe and two private ports. Where it is missing, a
+// handle value a driver bound before, with no request of its own in flight, is
+// taken to be that driver's still.
+fn rebinds(registry: Registry, nt: NtApi) -> bool eff [Ffi[PulseSys]] {
+    let known = rebind_known(registry);
+    if known != 0 {
+        return known == 1;
+    }
+    let pipe = match pipe_pair(registry, FILE_FLAG_OVERLAPPED) {
+        Result::Ok(pipe) => pipe,
+        Result::Err(_) => return false,
+    };
+    let (first, _) = PulseSys::CreateIoCompletionPort(INVALID_HANDLE, 0, 0, 1);
+    let (second, _) = PulseSys::CreateIoCompletionPort(INVALID_HANDLE, 0, 0, 1);
+    let mut moves = false;
+    if first != 0 && second != 0 {
+        let (bound, _) = PulseSys::CreateIoCompletionPort(pipe.reader, first, KEY_KERNEL, 0);
+        if bound != 0 {
+            moves = replace_completion(nt, pipe.reader, second) >= 0;
+        }
+    }
+    let _ = PulseSys::CloseHandle(pipe.reader);
+    let _ = PulseSys::CloseHandle(pipe.writer);
+    if first != 0 {
+        let _ = PulseSys::CloseHandle(first);
+    }
+    if second != 0 {
+        let _ = PulseSys::CloseHandle(second);
+    }
+    rebind_record(registry, if moves { 1 } else { 2 });
+    moves
+}
+
+pub fn iocp_driver_rebinds_reused_handles(in d: IocpDriver) -> bool eff [Ffi[PulseSys]] {
+    registry_lock(d.registry);
+    let moves = rebinds(d.registry, d.nt);
+    registry_unlock(d.registry);
+    moves
+}
+
+fn remember_bound(inout d.{bound}: IocpDriver, file: u64) {
+    for i in 0..d.bound.len() {
+        if d.bound.try_get(i).unwrap_or(0) == file {
+            return;
+        }
+    }
+    d.bound.push(file);
+}
+
+// Decide and apply the binding of `file` to this port, the lock held: 0 or the
+// error.
+fn bind_locked(inout d: IocpDriver, file: u64) -> u32 eff [Ffi[PulseSys]] {
+    let known = binding_get(d.registry, file);
+    let same = known.known && known.port == d.port;
+    if known.known && known.in_flight > 0 {
+        let step = iocp_binding_step(true, same, known.in_flight, false, false, false);
+        if step != BIND_KEEP {
+            return io_error_bound_in_flight();
+        }
+        binding_hold(d.registry, file);
+        return 0;
+    }
+    let (created, error) = PulseSys::CreateIoCompletionPort(file, d.port, KEY_KERNEL, 0);
+    let ok = created != 0;
+    let step = iocp_binding_step(
+        known.known,
+        same,
+        known.in_flight,
+        ok,
+        !ok && error == ERROR_INVALID_PARAMETER,
+        rebinds(d.registry, d.nt),
+    );
+    if step == BIND_ERR_ASSOCIATE {
+        return error;
+    }
+    if step == BIND_ERR_FOREIGN_PORT {
+        return io_error_bound_elsewhere();
+    }
+    if step == BIND_REBIND {
+        let status = replace_completion(d.nt, file, d.port);
+        if status < 0 {
+            return status_code(d.nt, status);
+        }
+    } else if step != BIND_ASSOCIATED && step != BIND_ASSUME_OWNED {
+        return io_error_cannot_rebind();
+    }
+    binding_bind(d.registry, file, d.port);
+    remember_bound(inout d, file);
+    binding_hold(d.registry, file);
+    0
+}
+
+fn release_binding(in d: IocpDriver, file: u64) eff [Ffi[PulseSys]] {
+    registry_lock(d.registry);
+    binding_release(d.registry, file);
+    registry_unlock(d.registry);
+}
+
+// Bind `file` to this port (or confirm it is bound here) and count one more
+// request on it: 0 or the error.
+fn associate(inout d: IocpDriver, file: u64) -> u32 eff [Ffi[PulseSys]] {
+    registry_lock(d.registry);
+    let error = bind_locked(inout d, file);
+    registry_unlock(d.registry);
+    if error != 0 {
+        return error;
+    }
+    let (rc, mode_error) = PulseSys::SetFileCompletionNotificationModes(file, SKIP_PORT_AND_EVENT);
+    if rc == 0 {
+        release_binding(in d, file);
+        return mode_error;
+    }
+    0
+}
+
+fn open_afd(nt: NtApi) -> Result[u64, u32] eff [Ffi[PulseSys]] {
+    let name = AFD_NAME.as_bytes();
+    let count = name.len();
+    let mut wide = ChunkSeq::new[u8]();
+    for i in 0..count {
+        wide.push(name.try_get(i).unwrap_or(0));
+        wide.push(0);
+    }
+    let block = block_alloc(AFD_NAME_AT +% wide.len());
+    if block == 0 {
+        return Result::Err(io_error_missing_system());
+    }
+    PulseSys::put_bytes(block +% AFD_NAME_AT, in wide.as_slice());
+    let length = wrapping_u32(wide.len());
+    write_half(block, length | wrapping_shl_u32(length, NAME_MAXIMUM_SHIFT));
+    write_word(block +% NAME_BUFFER, block +% AFD_NAME_AT);
+    write_half(block +% ATTRIBUTES, OBJECT_ATTRIBUTES_BYTES);
+    write_word(block +% ATTRIBUTES_NAME, block);
+    let status = PulseSys::CreateNtFile(
+        nt.create,
+        block +% AFD_HANDLE,
+        SYNCHRONIZE,
+        block +% ATTRIBUTES,
+        block +% AFD_STATUS,
+        0,
+        0,
+        FILE_SHARE_READ_WRITE,
+        FILE_OPEN,
+        0,
+        0,
+        0,
+    );
+    let afd = read_word(block +% AFD_HANDLE);
+    block_free(block);
+    if status < 0 {
+        return Result::Err(status_code(nt, status));
+    }
+    Result::Ok(afd)
+}
+
+// The driver's AFD handle, opened on first use.
+fn afd_handle(inout d: IocpDriver) -> Result[u64, u32] eff [Ffi[PulseSys]] {
+    if d.afd != 0 {
+        return Result::Ok(d.afd);
+    }
+    let afd = match open_afd(d.nt) {
+        Result::Ok(afd) => afd,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let (port, error) = PulseSys::CreateIoCompletionPort(afd, d.port, KEY_KERNEL, 0);
+    if port == 0 {
+        let _ = PulseSys::CloseHandle(afd);
+        return Result::Err(error);
+    }
+    // Keep packets on success (a poll can finish at once); skip only the
+    // handle's event.
+    let (rc, mode_error) = PulseSys::SetFileCompletionNotificationModes(afd, SKIP_EVENT);
+    if rc == 0 {
+        let _ = PulseSys::CloseHandle(afd);
+        return Result::Err(mode_error);
+    }
+    d.afd = afd;
+    Result::Ok(afd)
+}
+
+// Issue `IOCTL_AFD_POLL` for `base`; its packet carries `block`. 0 or the
+// error.
+fn arm(afd: u64, block: u64, base: u64, read: bool) -> u32 eff [Ffi[PulseSys]] {
+    for i in 0..OVERLAPPED_WORDS {
+        write_word(block +% i *% WORD_BYTES, 0);
+    }
+    write_word(block +% POLL_TIMEOUT, NEVER_TIMEOUT);
+    write_half(block +% POLL_COUNT, 1);
+    write_half(block +% POLL_EXCLUSIVE, 0);
+    write_word(block +% POLL_HANDLE, base);
+    write_half(block +% POLL_EVENTS, wrapping_u32(iocp_afd_interest(read)));
+    write_half(block +% POLL_STATUS, 0);
+    let info = block +% POLL_TIMEOUT;
+    let (rc, error) = PulseSys::DeviceIoControl(
+        afd,
+        IOCTL_AFD_POLL,
+        info,
+        POLL_BYTES,
+        info,
+        POLL_BYTES,
+        0,
+        block,
+    );
+    // A poll that finished at once still queues its packet: the AFD handle
+    // does not skip the port on success.
+    if rc != 0 || error == ERROR_IO_PENDING {
+        0
+    } else {
+        error
+    }
+}
+
+// Try a socket transfer now; arm an AFD poll if it would block. `Ok` with the
+// outcome of a finished transfer, or `Option::None` when the poll is armed.
+fn start_socket(
+    inout d: IocpDriver,
+    winsock: Winsock,
+    r: IocpRequest,
+) -> Result[Option[Outcome], u32] eff [Ffi[PulseSys]] {
+    let read = reading(r.op);
+    let now = socket_transfer(winsock, r.socket, read, r.block +% BLOCK_DATA, r.len);
+    if !would_block(now) {
+        return Result::Ok(Option::Some(now));
+    }
+    let afd = match afd_handle(inout d) {
+        Result::Ok(afd) => afd,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let error = arm(afd, r.block, r.base, read);
+    if error != 0 {
+        return Result::Err(error);
+    }
+    d.afd_polls = d.afd_polls +% 1;
+    Result::Ok(Option::None)
+}
+
+// Run one job per wake-up until told to quit.
+fn offload_entry(job: u64) -> u32 eff [Ffi[PulseSys]] {
+    loop {
+        let _ = PulseSys::WaitForSingleObject(read_word(job +% JOB_EVENT), INFINITE);
+        if read_word(job +% JOB_QUIT) != 0 {
+            break;
+        }
+        PulseSys::AcquireSRWLockExclusive(job +% JOB_LOCK);
+        let id = read_word(job +% JOB_ID);
+        let skip = read_word(job +% JOB_CANCELLED) == id;
+        if !skip {
+            write_word(job +% JOB_CURRENT, id);
+        }
+        PulseSys::ReleaseSRWLockExclusive(job +% JOB_LOCK);
+        let overlapped = read_word(job +% JOB_OVERLAPPED);
+        let port = read_word(job +% JOB_PORT);
+        let outcome = if skip {
+            failed(io_error_cancelled())
+        } else {
+            sync_transfer(
+                read_word(job +% JOB_FILE),
+                read_word(job +% JOB_READ) != 0,
+                read_word(job +% JOB_DATA),
+                read_word(job +% JOB_LEN),
+                read_word(job +% JOB_OFFSET),
+            )
+        };
+        PulseSys::AcquireSRWLockExclusive(job +% JOB_LOCK);
+        write_word(job +% JOB_CURRENT, 0);
+        write_word(job +% JOB_CANCELLED, 0);
+        PulseSys::ReleaseSRWLockExclusive(job +% JOB_LOCK);
+        // The result is written before its packet, so a poll always finds it.
+        write_word(job +% JOB_OK, if outcome.ok { 1 } else { 0 });
+        write_word(job +% JOB_VALUE, outcome.value);
+        let _ = PulseSys::PostQueuedCompletionStatus(port, 0, KEY_POSTED, overlapped);
+    }
+    0
+}
+
+fn idle_offloader(in d: IocpDriver) -> u64 {
+    let n = d.offloaders.len();
+    for i in 0..n {
+        if offloader_at(in d, i).busy == 0 {
+            return i;
+        }
+    }
+    n
+}
+
+fn start_offloader(inout d: IocpDriver) -> Result[Unit, u32] eff [Ffi[PulseSys]] {
+    let job = block_alloc(JOB_BYTES);
+    if job == 0 {
+        return Result::Err(io_error_missing_system());
+    }
+    let (event, event_error) = PulseSys::CreateEventA(0, 0, 0, 0);
+    if event == 0 {
+        block_free(job);
+        return Result::Err(event_error);
+    }
+    write_word(job +% JOB_EVENT, event);
+    write_word(job +% JOB_PORT, d.port);
+    let (thread, thread_error) = PulseSys::CreateThread(0, 0, offload_entry, job, 0, 0);
+    if thread == 0 {
+        let _ = PulseSys::CloseHandle(event);
+        block_free(job);
+        return Result::Err(thread_error);
+    }
+    d.offloaders.push(Offloader { thread, job, busy: 0 });
+    Result::Ok(())
+}
+
+// Hand `r` to an idle offload thread, starting one when none is idle: its
+// index, or the error.
+fn offload(inout d: IocpDriver, r: IocpRequest) -> Result[u64, u32] eff [Ffi[PulseSys]] {
+    let index = idle_offloader(in d);
+    if index == d.offloaders.len() {
+        match start_offloader(inout d) {
+            Result::Ok(_) => {},
+            Result::Err(e) => return Result::Err(e),
+        }
+    }
+    let mut o = offloader_at(in d, index);
+    o.busy = r.id.bits;
+    let _ok = d.offloaders.try_set(index, o);
+    write_word(o.job +% JOB_ID, r.id.bits);
+    write_word(o.job +% JOB_FILE, r.file);
+    write_word(o.job +% JOB_DATA, r.block +% BLOCK_DATA);
+    write_word(o.job +% JOB_LEN, r.len);
+    write_word(o.job +% JOB_READ, if reading(r.op) { 1 } else { 0 });
+    write_word(o.job +% JOB_OFFSET, r.offset);
+    write_word(o.job +% JOB_OVERLAPPED, r.block);
+    let _ = PulseSys::SetEvent(read_word(o.job +% JOB_EVENT));
+    Result::Ok(index)
+}
+
+// Release what request `r` holds, but not its block.
+fn let_go(in d: IocpDriver, r: IocpRequest) eff [Ffi[PulseSys]] {
+    if r.bound {
+        release_binding(in d, r.file);
+    }
+    if r.nonblocking {
+        release_nonblocking(in d, r.socket, r.base);
+    }
+}
+
+fn post(in d: IocpDriver, block: u64) -> u32 eff [Ffi[PulseSys]] {
+    let (rc, error) = PulseSys::PostQueuedCompletionStatus(d.port, 0, KEY_POSTED, block);
+    if rc == 0 { error } else { 0 }
+}
+
+// Prepare the socket request `r` and attempt it: the request in its state, or
+// the error.
+fn prepare_socket(inout d: IocpDriver, r: IocpRequest, socket: Socket) -> Result[IocpRequest, u32]
+    eff [Ffi[PulseSys]] {
+    let winsock = match d.winsock {
+        Option::Some(winsock) => winsock,
+        Option::None => return Result::Err(io_error_missing_system()),
+    };
+    let restore = d.restore_blocking;
+    let held = if restore {
+        acquire_nonblocking(in d, winsock, socket)
+    } else {
+        set_mode(winsock, socket.socket, true)
+    };
+    if held != 0 {
+        return Result::Err(held);
+    }
+    let mut next = r;
+    next.socket = socket.socket;
+    next.base = socket.base;
+    match start_socket(inout d, winsock, next) {
+        Result::Ok(started) => {
+            next.nonblocking = restore;
+            match started {
+                Option::Some(outcome) => {
+                    next.state = STATE_POSTED;
+                    next.posted_ok = outcome.ok;
+                    next.posted_value = outcome.value;
+                },
+                Option::None => {
+                    next.state = STATE_SOCKET;
+                },
+            }
+            Result::Ok(next)
+        },
+        Result::Err(e) => {
+            if restore {
+                release_nonblocking(in d, socket.socket, socket.base);
+            }
+            Result::Err(e)
+        },
+    }
+}
+
+// Prepare the handle request `r` and issue it: the request in its state, or
+// the error. An offloaded request has no thread yet.
+fn prepare_file(inout d: IocpDriver, r: IocpRequest) -> Result[IocpRequest, u32]
+    eff [Ffi[PulseSys]] {
+    let sync = match synchronous(in d, r.file) {
+        Result::Ok(sync) => sync,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let disk = sync && PulseSys::GetFileType(r.file) == FILE_TYPE_DISK;
+    let room = sync
+        && iocp_can_offload(
+            idle_offloader(in d) != d.offloaders.len(),
+            d.offloaders.len(),
+            d.offload_limit,
+        );
+    let route = iocp_submit_handle_route(sync, disk, room);
+    let mut next = r;
+    if route == ROUTE_SYNC_DISK {
+        let outcome = sync_transfer(r.file, reading(r.op), r.block +% BLOCK_DATA, r.len, r.offset);
+        next.state = STATE_POSTED;
+        next.posted_ok = outcome.ok;
+        next.posted_value = outcome.value;
+    } else if route == ROUTE_OFFLOAD {
+        next.state = STATE_OFFLOADED;
+    } else if route == ROUTE_ERR_OFFLOAD_BUSY {
+        return Result::Err(io_error_offload_busy());
+    } else {
+        let error = associate(inout d, r.file);
+        if error != 0 {
+            return Result::Err(error);
+        }
+        next.bound = true;
+        match start_overlapped(next) {
+            Option::Some(outcome) => {
+                next.state = STATE_POSTED;
+                next.posted_ok = outcome.ok;
+                next.posted_value = outcome.value;
+            },
+            Option::None => {
+                next.state = STATE_KERNEL;
+            },
+        }
+    }
+    Result::Ok(next)
+}
+
+// Submit a read into a buffer of `buffer.len()` bytes (its contents are kept
+// when the read fails) or a write of `buffer`, on handle `file` at `offset`
+// (ignored by streams). The request's id, or `Err` with the error; a rejected
+// request leaves nothing behind.
+pub fn iocp_driver_submit(
+    inout d: IocpDriver,
+    file: u64,
+    op: Operation,
+    in buffer: Slice[u8],
+    offset: u64,
+    token: u64,
+) -> Result[RequestId, u32] eff [Ffi[PulseSys]] {
+    let len = buffer.len();
+    let check = iocp_submit_precheck(d.requests.len(), d.capacity, len, d.next);
+    if check == SUBMIT_ERR_QUEUE_FULL {
+        return Result::Err(io_error_queue_full());
+    }
+    if check == SUBMIT_ERR_BUFFER_TOO_LARGE {
+        return Result::Err(io_error_buffer_too_long());
+    }
+    if check != SUBMIT_OK {
+        return Result::Err(io_error_ids_exhausted());
+    }
+    let block = block_alloc(BLOCK_DATA +% (if len == 0 { 1 } else { len }));
+    if block == 0 {
+        return Result::Err(io_error_missing_system());
+    }
+    if len > 0 {
+        PulseSys::put_bytes(block +% BLOCK_DATA, in buffer);
+    }
+    let id = RequestId { bits: d.next };
+    let mut r = no_request();
+    r.id = id;
+    r.file = file;
+    r.op = op;
+    r.offset = offset;
+    r.token = token;
+    r.block = block;
+    r.len = len;
+    let prepared = match socket_of(in d, file) {
+        Option::Some(socket) => prepare_socket(inout d, r, socket),
+        Option::None => prepare_file(inout d, r),
+    };
+    let mut next = match prepared {
+        Result::Ok(next) => next,
+        Result::Err(e) => {
+            block_free(block);
+            return Result::Err(e);
+        },
+    };
+    d.next = d.next +% 1;
+    if next.state == STATE_OFFLOADED {
+        match offload(inout d, next) {
+            Result::Ok(index) => {
+                next.thread = index;
+            },
+            Result::Err(e) => {
+                block_free(block);
+                return Result::Err(e);
+            },
+        }
+    }
+    d.requests.push(next);
+    if next.state == STATE_POSTED {
+        let error = post(in d, block);
+        if error != 0 {
+            // No packet is queued and the operation already finished.
+            let _popped = d.requests.pop();
+            let_go(in d, next);
+            block_free(block);
+            return Result::Err(error);
+        }
+    }
+    Result::Ok(id)
+}
+
+// Remove request `i` and append its completion, copying its buffer out.
+fn finish(
+    inout d: IocpDriver,
+    i: u64,
+    outcome: Outcome,
+    inout completions: ChunkSeq[IoCompletion],
+    inout data: ChunkSeq[u8],
+) eff [Ffi[PulseSys]] {
+    let r = request_at(in d, i);
+    remove_request(inout d, i);
+    let_go(in d, r);
+    let mut ok = outcome.ok;
+    let mut bytes = if outcome.ok { outcome.value } else { 0 };
+    let mut error = if outcome.ok {
+        0
+    } else {
+        wrapping_u32(outcome.value)
+    };
+    let mut len = r.len;
+    let action = iocp_finish_action(ok, reading(r.op), bytes, r.len);
+    if action == FINISH_ERR_INVALID_LEN {
+        ok = false;
+        bytes = 0;
+        error = io_error_invalid_length();
+    } else if action == FINISH_TRUNCATE {
+        len = bytes;
+    }
+    let start = data.len();
+    if len > 0 {
+        data.resize(start +% len, 0);
+        PulseSys::get_bytes(inout data[start..start +% len], r.block +% BLOCK_DATA, len);
+    }
+    block_free(r.block);
+    completions.push(IoCompletion {
+        id: r.id,
+        token: r.token,
+        op: r.op,
+        ok,
+        bytes,
+        errno: error,
+        start,
+        len,
+    });
+}
+
+// An AFD poll fired: transfer, or re-arm when the socket is not ready after
+// all. `Option::None` means the request stays pending.
+fn socket_ready(inout d: IocpDriver, r: IocpRequest) -> Option[Outcome] eff [Ffi[PulseSys]] {
+    let status = wrapping_i32(wrapping_i64(read_word(r.block)));
+    let action = iocp_socket_poll_action(
+        status < 0,
+        false,
+        widen_u64(read_half(r.block +% POLL_COUNT)),
+        widen_u64(read_half(r.block +% POLL_EVENTS)),
+    );
+    if action == SOCKET_POLL_STATUS_ERR || action == SOCKET_POLL_CANCELLED {
+        return Option::Some(failed(status_code(d.nt, status)));
+    }
+    if action == SOCKET_POLL_LOCAL_CLOSE {
+        return Option::Some(failed(ERROR_INVALID_HANDLE));
+    }
+    let winsock = match d.winsock {
+        Option::Some(winsock) => winsock,
+        Option::None => return Option::Some(failed(io_error_missing_system())),
+    };
+    if r.nonblocking {
+        // Another handle of this socket may have restored blocking mode; a
+        // failed call leaves the transfer to report it.
+        let _ = set_mode(winsock, r.socket, true);
+    }
+    let read = reading(r.op);
+    let outcome = socket_transfer(winsock, r.socket, read, r.block +% BLOCK_DATA, r.len);
+    if !would_block(outcome) {
+        return Option::Some(outcome);
+    }
+    if iocp_socket_would_block_action(r.cancelling) == SOCKET_WOULD_BLOCK_CANCEL {
+        return Option::Some(failed(io_error_cancelled()));
+    }
+    let afd = match afd_handle(inout d) {
+        Result::Ok(afd) => afd,
+        Result::Err(e) => return Option::Some(failed(e)),
+    };
+    let error = arm(afd, r.block, r.base, read);
+    if error != 0 {
+        return Option::Some(failed(error));
+    }
+    d.afd_polls = d.afd_polls +% 1;
+    Option::None
+}
+
+// Turn the packet for `block` into a completion: 0, or the driver error.
+fn complete(
+    inout d: IocpDriver,
+    block: u64,
+    inout completions: ChunkSeq[IoCompletion],
+    inout data: ChunkSeq[u8],
+) -> u32 eff [Ffi[PulseSys]] {
+    let i = index_of_block(in d, block);
+    if i >= d.requests.len() {
+        return io_error_foreign_packet();
+    }
+    let r = request_at(in d, i);
+    if r.state == STATE_SOCKET {
+        match socket_ready(inout d, r) {
+            Option::Some(outcome) => finish(inout d, i, outcome, inout completions, inout data),
+            Option::None => {},
+        }
+        return 0;
+    }
+    if r.state == STATE_OFFLOADED {
+        let mut o = offloader_at(in d, r.thread);
+        let outcome = Outcome {
+            ok: read_word(o.job +% JOB_OK) != 0,
+            value: read_word(o.job +% JOB_VALUE),
+        };
+        o.busy = 0;
+        let _ok = d.offloaders.try_set(r.thread, o);
+        finish(inout d, i, outcome, inout completions, inout data);
+        return 0;
+    }
+    let outcome = if r.state == STATE_POSTED {
+        Outcome { ok: r.posted_ok, value: r.posted_value }
+    } else {
+        overlapped_result(r.file, reading(r.op), r.block)
+    };
+    finish(inout d, i, outcome, inout completions, inout data);
+    0
+}
+
+fn cancel_offloaded(in d: IocpDriver, r: IocpRequest) eff [Ffi[PulseSys]] {
+    let o = offloader_at(in d, r.thread);
+    PulseSys::AcquireSRWLockExclusive(o.job +% JOB_LOCK);
+    let running = read_word(o.job +% JOB_CURRENT) == r.id.bits;
+    if iocp_cancel_offload_action(running) == CANCEL_OFFLOAD_SYNC_IO {
+        // Cancels the thread's pending synchronous I/O, which is this
+        // request's while the job lock is held.
+        let _ = PulseSys::CancelSynchronousIo(o.thread);
+    } else {
+        write_word(o.job +% JOB_CANCELLED, r.id.bits);
+    }
+    PulseSys::ReleaseSRWLockExclusive(o.job +% JOB_LOCK);
+}
+
+fn mark_cancelling(inout d.{requests}: IocpDriver, i: u64, on: bool) {
+    match d.requests.try_get(i) {
+        Option::Some(r) => {
+            let mut next = r;
+            next.cancelling = on;
+            let _ok = d.requests.try_set(i, next);
+        },
+        Option::None => {},
+    }
+}
+
+// Cancel a request: true when it was running (it still completes exactly
+// once, normally with `io_error_cancelled`), false when it is unknown, already
+// being cancelled or already finished; `Err` with the error.
+pub fn iocp_driver_cancel(inout d: IocpDriver, id: RequestId) -> Result[bool, u32]
+    eff [Ffi[PulseSys]] {
+    let i = index_of_id(in d, id.bits);
+    if i >= d.requests.len() {
+        return Result::Ok(false);
+    }
+    let r = request_at(in d, i);
+    if r.cancelling {
+        return Result::Ok(false);
+    }
+    let action = iocp_cancel_state_action(r.state);
+    if action == CANCEL_STATE_NONE {
+        return Result::Ok(false);
+    }
+    if action == CANCEL_STATE_OFFLOAD {
+        cancel_offloaded(in d, r);
+        mark_cancelling(inout d, i, true);
+        return Result::Ok(true);
+    }
+    let target = if action == CANCEL_STATE_SOCKET {
+        match afd_handle(inout d) {
+            Result::Ok(afd) => afd,
+            Result::Err(e) => return Result::Err(e),
+        }
+    } else {
+        r.file
+    };
+    if action == CANCEL_STATE_SOCKET {
+        // Marked first: a poll that already fired and finds the socket not
+        // ready completes cancelled instead of re-arming.
+        mark_cancelling(inout d, i, true);
+    }
+    let (rc, error) = PulseSys::CancelIoEx(target, r.block);
+    let outcome = iocp_cancel_io_ex_result(rc != 0, rc == 0 && error == ERROR_NOT_FOUND);
+    if outcome == CANCEL_IO_OK {
+        if action == CANCEL_STATE_KERNEL {
+            mark_cancelling(inout d, i, true);
+        }
+        return Result::Ok(true);
+    }
+    if outcome == CANCEL_IO_NOT_FOUND {
+        // Already finished; its packet is on the way.
+        return Result::Ok(false);
+    }
+    if action == CANCEL_STATE_SOCKET {
+        mark_cancelling(inout d, i, false);
+    }
+    Result::Err(error)
+}
+
+// Cancel every request, going on past failures: 0 or the first error.
+pub fn iocp_driver_cancel_all(inout d: IocpDriver) -> u32 eff [Ffi[PulseSys]] {
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..d.requests.len() {
+        ids.push(request_at(in d, i).id.bits);
+    }
+    let mut first: u32 = 0;
+    for i in 0..ids.len() {
+        let id = RequestId { bits: ids.try_get(i).unwrap_or(0) };
+        match iocp_driver_cancel(inout d, id) {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                if first == 0 {
+                    first = e;
+                }
+            },
+        }
+    }
+    first
+}
+
+// A `CancelSynchronousIo` that raced ahead of its `ReadFile` missed it:
+// re-issue for offloaded operations still being cancelled. Whether any is.
+fn retry_sync_cancels(in d: IocpDriver) -> bool eff [Ffi[PulseSys]] {
+    let mut retrying = false;
+    for i in 0..d.requests.len() {
+        let r = request_at(in d, i);
+        if r.cancelling && r.state == STATE_OFFLOADED {
+            retrying = true;
+            cancel_offloaded(in d, r);
+        }
+    }
+    retrying
+}
+
+// Collect what finished. `wait` blocks until at least one request completes,
+// unless the driver owns nothing.
+pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[PulseSys]] {
+    let mut completions: ChunkSeq[IoCompletion] = ChunkSeq::new[IoCompletion]();
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut error: u32 = 0;
+    loop {
+        if d.requests.is_empty() {
+            break;
+        }
+        let retrying = retry_sync_cancels(in d);
+        let timeout = wrapping_u32(iocp_poll_timeout_ms(wait, retrying));
+        let mut count: u32 = 0;
+        let (rc, port_error) = PulseSys::GetQueuedCompletionStatusEx(
+            d.port,
+            d.events,
+            BATCH,
+            inout count,
+            timeout,
+            0,
+        );
+        if rc == 0 {
+            if port_error == WAIT_TIMEOUT {
+                if wait {
+                    continue;
+                }
+                break;
+            }
+            error = port_error;
+            break;
+        }
+        let mut blocks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..widen_u64(count) {
+            blocks.push(read_word(d.events +% i *% ENTRY_BYTES +% ENTRY_OVERLAPPED));
+        }
+        for i in 0..blocks.len() {
+            let failure = complete(
+                inout d,
+                blocks.try_get(i).unwrap_or(0),
+                inout completions,
+                inout data,
+            );
+            if error == 0 {
+                error = failure;
+            }
+        }
+        let after = iocp_poll_after_batch(error != 0, completions.is_empty(), wait);
+        // Only re-armed socket polls were dequeued: keep waiting.
+        if after != POLL_CONTINUE {
+            break;
+        }
+    }
+    IocpPoll { completions, data, error }
+}
+
+fn stop_offloaders(in d: IocpDriver) eff [Ffi[PulseSys]] {
+    for i in 0..d.offloaders.len() {
+        let o = offloader_at(in d, i);
+        let event = read_word(o.job +% JOB_EVENT);
+        write_word(o.job +% JOB_QUIT, 1);
+        let _ = PulseSys::SetEvent(event);
+        let _ = PulseSys::WaitForSingleObject(o.thread, INFINITE);
+        let _ = PulseSys::CloseHandle(o.thread);
+        let _ = PulseSys::CloseHandle(event);
+        block_free(o.job);
+    }
+}
+
+// Cancel every request, wait for every packet, and close the driver: the
+// requests abandoned (their completions are dropped). When the port fails,
+// blocks the kernel may still write are left allocated.
+pub fn iocp_driver_close(sink d: IocpDriver) -> u64 eff [Ffi[PulseSys]] {
+    let mut d = d;
+    let _ = iocp_driver_cancel_all(inout d);
+    let mut abandoned: u64 = 0;
+    loop {
+        if d.requests.is_empty() {
+            break;
+        }
+        let polled = iocp_driver_poll(inout d, true);
+        abandoned = abandoned +% polled.completions.len();
+        if polled.error != 0 {
+            abandoned = abandoned +% d.requests.len();
+            break;
+        }
+    }
+    // This port is about to close: handles bound to it are rebound (or
+    // refused) by the next driver, never taken as its own when a new port
+    // reuses this one's handle value.
+    registry_lock(d.registry);
+    for i in 0..d.bound.len() {
+        binding_forget_port(d.registry, d.bound.try_get(i).unwrap_or(0), d.port);
+    }
+    registry_unlock(d.registry);
+    if d.requests.is_empty() {
+        stop_offloaders(in d);
+        block_free(d.events);
+    }
+    if d.afd != 0 {
+        let _ = PulseSys::CloseHandle(d.afd);
+    }
+    let _ = PulseSys::CloseHandle(d.port);
+    registry_close(d.registry);
+    match d.winsock {
+        Option::Some(winsock) => {
+            let _ = PulseSys::FreeLibrary(winsock.module);
+        },
+        Option::None => {},
+    }
+    let _ = PulseSys::FreeLibrary(d.nt.module);
+    abandoned
+}

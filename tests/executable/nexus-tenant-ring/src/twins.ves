@@ -1,0 +1,449 @@
+// The Vesper twins of the tests in vesper-nexus tests/tenant_ring.rs that drive
+// the Rust broker types instead of the library's entry points, so the recorded
+// calls do not hold them. Each runs with both engines' fuel accounting.
+use @vesper/nexus::{
+    FilterRing,
+    RingLease,
+    TenantRings,
+    WasmRun,
+    wasm_add_filter,
+    wasm_add_wasmi_filter,
+    wasm_apply_filter,
+    wasm_filter_ring,
+    wasm_lease_slot,
+    wasm_release_slot,
+    wasm_tenant_apply,
+    wasm_tenant_free,
+    wasm_tenant_grant,
+    wasm_tenant_id,
+    wasm_tenant_lease,
+    wasm_tenant_metrics,
+    wasm_tenant_read,
+    wasm_tenant_release,
+    wasm_tenant_remove,
+    wasm_tenant_rings,
+    wasm_tenant_write,
+};
+use @vesper-test/nexus-ring::{
+    FILTER_EVEN_DOUBLE_WAT,
+    FILTER_RECORD_BYTES,
+    FILTER_THRESHOLD_WAT,
+    put_record,
+    record_is,
+    same_bytes,
+    try_tenant_add,
+    try_tenant_apply,
+    try_tenant_grant,
+    try_tenant_id,
+    try_tenant_lease,
+    try_tenant_read,
+    try_tenant_release,
+    try_tenant_write,
+    zero_image,
+};
+
+const RAN: u64 = 0;
+const BOUNDS: u64 = 5;
+const CONFIG: u64 = 15;
+const TENANT_BUSY: u64 = 18;
+const RING_FULL: u64 = 30;
+const FOREIGN_LEASE: u64 = 31;
+const UNKNOWN_TENANT: u64 = 32;
+
+const A: u64 = 1;
+const B: u64 = 2;
+const C: u64 = 3;
+const UNREGISTERED: u64 = 9;
+const ISSUER: u64 = 41;
+const OTHER_ISSUER: u64 = 42;
+const SLOTS: u64 = 4;
+const STRIDE: u64 = 1024;
+const FUEL: u64 = 1000000;
+const SCHEMA: u32 = 513;
+const TIMESTAMP: u64 = 99;
+const IMAGE_BYTES: u64 = 65536;
+const SECRET: u64 = 16045690984503111693;
+const SCRIBBLE_BYTE: u8 = 85;
+const INPUT_RECORDS: u64 = 4;
+const WRITE_RECORDS: u64 = 3;
+const TRAPS: u64 = 3;
+
+// Returns 16 (one record) if any word it can address is the secret.
+const SPY_WAT: Str = "(module (import \"nexus\" \"ring\" (memory $ring 1)) (func (export \"filter\") (param $grant i32) (result i32) (local $p i32) (local $end i32) (local.set $end (i32.sub (i32.mul (memory.size) (i32.const 65536)) (i32.const 8))) (block $done (loop $next (br_if $done (i32.gt_u (local.get $p) (local.get $end))) (if (i64.eq (i64.load (local.get $p)) (i64.const 0xDEADBEEFCAFEF00D)) (then (return (i32.const 16)))) (local.set $p (i32.add (local.get $p) (i32.const 8))) (br $next))) (i32.const 0)))";
+// Overwrites every word it can address with a marker.
+const SCRIBBLE_WAT: Str = "(module (import \"nexus\" \"ring\" (memory $ring 1)) (func (export \"filter\") (param $grant i32) (result i32) (local $p i32) (local $end i32) (local.set $end (i32.mul (memory.size) (i32.const 65536))) (block $done (loop $next (br_if $done (i32.ge_u (local.get $p) (local.get $end))) (i64.store (local.get $p) (i64.const 0x5555555555555555)) (local.set $p (i32.add (local.get $p) (i32.const 8))) (br $next))) (i32.const 0)))";
+// Stores one byte past the end of the memory it was given.
+const OUT_OF_BOUNDS_WAT: Str = "(module (import \"nexus\" \"ring\" (memory $ring 1)) (func (export \"filter\") (param $grant i32) (result i32) (i32.store8 (i32.mul (memory.size) (i32.const 65536)) (i32.const 1)) (i32.const 0)))";
+
+fn refused[T](in result: Result[T, u64], code: u64) -> bool {
+    match result {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == code,
+    }
+}
+
+fn add(inout rings: TenantRings, wasmi: bool, tenant: u64, wat: Str) -> Result[u64, u64] {
+    let bytes = wat.as_bytes();
+    try_tenant_add(inout rings, wasmi, tenant, SLOTS, STRIDE, in bytes, FUEL)
+}
+
+fn added(inout rings: TenantRings, wasmi: bool, tenant: u64, wat: Str) -> bool {
+    match add(inout rings, wasmi, tenant, wat) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn pair(inout rings: TenantRings, wasmi: bool, a: Str, b: Str) -> bool {
+    added(inout rings, wasmi, A, a) && added(inout rings, wasmi, B, b)
+}
+
+fn apply(inout rings: TenantRings, tenant: u64, lease: RingLease, length: u64) -> WasmRun
+    eff [Fail[u64]] {
+    wasm_tenant_apply(inout rings, tenant, lease, length, SCHEMA, TIMESTAMP)
+}
+
+fn payload(in rings: TenantRings, tenant: u64, lease: RingLease, len: u64) -> ChunkSeq[u8]
+    eff [Fail[u64]] {
+    let mut bytes = zero_image(len);
+    wasm_tenant_read(in rings, tenant, lease, false, inout bytes[0..len]);
+    bytes
+}
+
+fn four_records() -> ChunkSeq[u8] {
+    let mut bytes = zero_image(INPUT_RECORDS *% FILTER_RECORD_BYTES);
+    put_record(inout bytes, 0, 1, 50);
+    put_record(inout bytes, FILTER_RECORD_BYTES, 2, 150);
+    put_record(inout bytes, FILTER_RECORD_BYTES *% 2, 3, 300);
+    put_record(inout bytes, FILTER_RECORD_BYTES *% 3, 4, 7);
+    bytes
+}
+
+fn one_record(key: u64, value: u64) -> ChunkSeq[u8] {
+    let mut bytes = zero_image(FILTER_RECORD_BYTES);
+    put_record(inout bytes, 0, key, value);
+    bytes
+}
+
+fn expect_two(
+    in kept: Slice[u8],
+    first_key: u64,
+    first_value: u64,
+    second_key: u64,
+    second_value: u64,
+) -> bool {
+    record_is(in kept, 0, first_key, first_value)
+        && record_is(in kept, FILTER_RECORD_BYTES, second_key, second_value)
+}
+
+// Writes the input, filters it and checks the two records kept, in place.
+fn filters_in_place(
+    inout rings: TenantRings,
+    tenant: u64,
+    first_key: u64,
+    first_value: u64,
+    second_key: u64,
+    second_value: u64,
+) -> bool eff [Fail[u64]] {
+    let lease = wasm_tenant_lease(inout rings, tenant);
+    let input = four_records();
+    let len = input.len();
+    wasm_tenant_write(inout rings, tenant, lease, in input.as_slice());
+    let run = apply(inout rings, tenant, lease, len);
+    let seen = payload(in rings, tenant, lease, run.value);
+    let grant = wasm_tenant_grant(in rings, tenant, lease);
+    let ok = run.status == RAN
+        && run.value == FILTER_RECORD_BYTES *% 2
+        && expect_two(in seen.as_slice(), first_key, first_value, second_key, second_value)
+        && widen_u64(grant.byte_len) == len
+        && widen_u64(grant.ring_offset) == lease.payload;
+    ok && wasm_tenant_release(inout rings, tenant, lease) == SLOTS
+}
+
+fn own_ring(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let ready = pair(inout rings, wasmi, FILTER_THRESHOLD_WAT, FILTER_EVEN_DOUBLE_WAT);
+    let a = filters_in_place(inout rings, A, 2, 150, 3, 300);
+    let b = filters_in_place(inout rings, B, 2, 300, 4, 14);
+    ready
+        && a
+        && b
+        && wasm_tenant_metrics(in rings, A).udf_invocations == 1
+        && wasm_tenant_metrics(in rings, B).udf_invocations == 1
+}
+
+fn disjoint_images(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let ready = pair(inout rings, wasmi, FILTER_THRESHOLD_WAT, FILTER_THRESHOLD_WAT);
+    let a = wasm_tenant_lease(inout rings, A);
+    let b = wasm_tenant_lease(inout rings, B);
+    let mine = one_record(1, 1);
+    let theirs = one_record(2, 2);
+    wasm_tenant_write(inout rings, A, a, in mine.as_slice());
+    wasm_tenant_write(inout rings, B, b, in theirs.as_slice());
+    let seen_a = payload(in rings, A, a, FILTER_RECORD_BYTES);
+    let seen_b = payload(in rings, B, b, FILTER_RECORD_BYTES);
+    ready
+        && a.slot == b.slot
+        && record_is(in seen_a.as_slice(), 0, 1, 1)
+        && record_is(in seen_b.as_slice(), 0, 2, 2)
+}
+
+// On a shared ring a hostile filter does reach the other tenant's slot.
+fn shared_reach(wasmi: bool, hostile: Str, scribbles: bool) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true);
+    let mut image = zero_image(IMAGE_BYTES);
+    let spy = hostile.as_bytes();
+    let keep = FILTER_THRESHOLD_WAT;
+    let kept = keep.as_bytes();
+    let n = image.len();
+    if wasmi {
+        let _ = wasm_add_wasmi_filter(inout ring, A, in spy, inout image[0..n], FUEL);
+        let _ = wasm_add_wasmi_filter(inout ring, B, in kept, inout image[0..n], FUEL);
+    } else {
+        let _ = wasm_add_filter(inout ring, A, in spy, inout image[0..n], FUEL);
+        let _ = wasm_add_filter(inout ring, B, in kept, inout image[0..n], FUEL);
+    }
+    let theirs = wasm_lease_slot(inout ring, B);
+    put_record(inout image, theirs.payload, SECRET, SECRET);
+    let mine = wasm_lease_slot(inout ring, A);
+    let run = wasm_apply_filter(
+        inout ring,
+        A,
+        mine,
+        inout image[0..n],
+        FILTER_RECORD_BYTES,
+        SCHEMA,
+        TIMESTAMP,
+    );
+    let intact = record_is(in image.as_slice(), theirs.payload, SECRET, SECRET);
+    let ok = if scribbles {
+        run.status == RAN && !intact
+    } else {
+        run.status == RAN && run.value == FILTER_RECORD_BYTES && intact
+    };
+    ok
+        && wasm_release_slot(inout ring, A, mine) == SLOTS -% 1
+        && wasm_release_slot(inout ring, B, theirs) == SLOTS
+}
+
+fn cannot_read(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let ready = pair(inout rings, wasmi, SPY_WAT, FILTER_THRESHOLD_WAT);
+    let secret = one_record(SECRET, SECRET);
+    let theirs = wasm_tenant_lease(inout rings, B);
+    wasm_tenant_write(inout rings, B, theirs, in secret.as_slice());
+    let first = wasm_tenant_lease(inout rings, A);
+    let second = wasm_tenant_lease(inout rings, A);
+    let third = wasm_tenant_lease(inout rings, A);
+    let fourth = wasm_tenant_lease(inout rings, A);
+    let mut ok = ready;
+    ok = apply(inout rings, A, first, FILTER_RECORD_BYTES).value == 0 && ok;
+    ok = apply(inout rings, A, second, FILTER_RECORD_BYTES).value == 0 && ok;
+    ok = apply(inout rings, A, third, FILTER_RECORD_BYTES).value == 0 && ok;
+    ok = apply(inout rings, A, fourth, FILTER_RECORD_BYTES).value == 0 && ok;
+    // The spy does find the secret in its own ring.
+    wasm_tenant_write(inout rings, A, first, in secret.as_slice());
+    ok = apply(inout rings, A, first, FILTER_RECORD_BYTES).value == FILTER_RECORD_BYTES && ok;
+    ok
+}
+
+fn three_records() -> ChunkSeq[u8] {
+    let mut bytes = zero_image(WRITE_RECORDS *% FILTER_RECORD_BYTES);
+    put_record(inout bytes, 0, 1, 500);
+    put_record(inout bytes, FILTER_RECORD_BYTES, 2, 5);
+    put_record(inout bytes, FILTER_RECORD_BYTES *% 2, 3, 700);
+    bytes
+}
+
+fn holds_input(in rings: TenantRings, lease: RingLease, in input: Slice[u8]) -> bool
+    eff [Fail[u64]] {
+    let seen = payload(in rings, B, lease, input.len());
+    same_bytes(in seen.as_slice(), 0, in input, 0, input.len())
+}
+
+fn cannot_write(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let ready = pair(inout rings, wasmi, SCRIBBLE_WAT, FILTER_THRESHOLD_WAT);
+    let input = three_records();
+    let len = input.len();
+    let first = wasm_tenant_lease(inout rings, B);
+    let second = wasm_tenant_lease(inout rings, B);
+    let third = wasm_tenant_lease(inout rings, B);
+    let fourth = wasm_tenant_lease(inout rings, B);
+    wasm_tenant_write(inout rings, B, first, in input.as_slice());
+    wasm_tenant_write(inout rings, B, second, in input.as_slice());
+    wasm_tenant_write(inout rings, B, third, in input.as_slice());
+    wasm_tenant_write(inout rings, B, fourth, in input.as_slice());
+    let mine = wasm_tenant_lease(inout rings, A);
+    let destroyed = apply(inout rings, A, mine, FILTER_RECORD_BYTES);
+    let ruined = payload(in rings, A, mine, FILTER_RECORD_BYTES);
+    let mut marked = true;
+    for i in 0..FILTER_RECORD_BYTES {
+        marked = marked && ruined.as_slice().try_get(i).unwrap_or(0) == SCRIBBLE_BYTE;
+    }
+    let mut untouched = holds_input(in rings, first, in input.as_slice());
+    untouched = holds_input(in rings, second, in input.as_slice()) && untouched;
+    untouched = holds_input(in rings, third, in input.as_slice()) && untouched;
+    untouched = holds_input(in rings, fourth, in input.as_slice()) && untouched;
+    let run = apply(inout rings, B, first, len);
+    let seen = payload(in rings, B, first, run.value);
+    ready
+        && destroyed.status == RAN
+        && marked
+        && untouched
+        && run.value == FILTER_RECORD_BYTES *% 2
+        && expect_two(in seen.as_slice(), 1, 500, 3, 700)
+}
+
+fn out_of_bounds(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let ready = pair(inout rings, wasmi, OUT_OF_BOUNDS_WAT, FILTER_THRESHOLD_WAT);
+    let input = one_record(9, 900);
+    let theirs = wasm_tenant_lease(inout rings, B);
+    wasm_tenant_write(inout rings, B, theirs, in input.as_slice());
+    let mine = wasm_tenant_lease(inout rings, A);
+    let mut trapped = true;
+    for _ in 0..TRAPS {
+        trapped = apply(inout rings, A, mine, FILTER_RECORD_BYTES).status == BOUNDS && trapped;
+    }
+    let metrics = wasm_tenant_metrics(in rings, A);
+    let seen = payload(in rings, B, theirs, FILTER_RECORD_BYTES);
+    let run = apply(inout rings, B, theirs, FILTER_RECORD_BYTES);
+    ready
+        && trapped
+        && metrics.udf_invocations == 0
+        && metrics.udf_traps == TRAPS
+        && record_is(in seen.as_slice(), 0, 9, 900)
+        && run.value == FILTER_RECORD_BYTES
+        && wasm_tenant_metrics(in rings, B).udf_traps == 0
+}
+
+// Every operation of `acting` with a lease it did not mint is foreign.
+fn foreign_to(inout rings: TenantRings, acting: u64, lease: RingLease) -> bool {
+    let mut none = zero_image(0);
+    let empty = zero_image(0);
+    let written = try_tenant_write(inout rings, acting, lease, in empty.as_slice());
+    let read = try_tenant_read(in rings, acting, lease, false, inout none[0..0]);
+    let granted = try_tenant_grant(in rings, acting, lease);
+    let ran = try_tenant_apply(inout rings, acting, lease, FILTER_RECORD_BYTES, SCHEMA, TIMESTAMP);
+    let released = try_tenant_release(inout rings, acting, lease);
+    refused(in written, FOREIGN_LEASE)
+        && refused(in read, FOREIGN_LEASE)
+        && refused(in granted, FOREIGN_LEASE)
+        && refused(in ran, FOREIGN_LEASE)
+        && refused(in released, FOREIGN_LEASE)
+}
+
+fn cross_tenant(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let ready = pair(inout rings, wasmi, FILTER_THRESHOLD_WAT, FILTER_THRESHOLD_WAT);
+    let lease = wasm_tenant_lease(inout rings, A);
+    let foreign = foreign_to(inout rings, B, lease);
+    let metrics = wasm_tenant_metrics(in rings, B);
+    ready
+        && foreign
+        && metrics.udf_invocations == 0
+        && metrics.udf_traps == 0
+        && metrics.bytes_in == 0
+        && metrics.fuel_consumed == 0
+        && wasm_tenant_release(inout rings, A, lease) == SLOTS
+}
+
+fn another_broker(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let mut other = wasm_tenant_rings(OTHER_ISSUER);
+    let ready = pair(inout rings, wasmi, FILTER_THRESHOLD_WAT, FILTER_THRESHOLD_WAT)
+        && pair(inout other, wasmi, FILTER_THRESHOLD_WAT, FILTER_THRESHOLD_WAT);
+    let lease = wasm_tenant_lease(inout rings, A);
+    // The other collection holds the same slot with the same serial, so only
+    // the issuer tells the two leases apart.
+    let twin = wasm_tenant_lease(inout other, A);
+    let foreign = foreign_to(inout other, A, lease);
+    ready
+        && foreign
+        && wasm_tenant_release(inout rings, A, lease) == SLOTS
+        && wasm_tenant_release(inout other, A, twin) == SLOTS
+}
+
+fn checked_tenants(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let ready = pair(inout rings, wasmi, FILTER_THRESHOLD_WAT, FILTER_THRESHOLD_WAT);
+    let first = wasm_tenant_lease(inout rings, A);
+    let second = wasm_tenant_lease(inout rings, A);
+    let third = wasm_tenant_lease(inout rings, A);
+    let fourth = wasm_tenant_lease(inout rings, A);
+    let full = try_tenant_lease(inout rings, A);
+    // A exhausting its ring does not take B's slots.
+    let free_b = wasm_tenant_free(in rings, B);
+    let theirs = wasm_tenant_lease(inout rings, B);
+    let returned = wasm_tenant_release(inout rings, B, theirs) == SLOTS;
+    let mut released = wasm_tenant_release(inout rings, A, first) == 1;
+    released = wasm_tenant_release(inout rings, A, second) == 2 && released;
+    released = wasm_tenant_release(inout rings, A, third) == 3 && released;
+    released = wasm_tenant_release(inout rings, A, fourth) == SLOTS && released;
+    let unknown = try_tenant_lease(inout rings, UNREGISTERED);
+    let busy = add(inout rings, wasmi, A, FILTER_THRESHOLD_WAT);
+    let second_id = wasm_tenant_id(in rings, 1);
+    let third_id = try_tenant_id(in rings, 2);
+    // Bad geometry and a bad module are errors and add no tenant.
+    let filter = FILTER_THRESHOLD_WAT;
+    let kept = filter.as_bytes();
+    let geometry = try_tenant_add(inout rings, wasmi, C, 0, STRIDE, in kept, FUEL);
+    let broken = "(module";
+    let unparsed = broken.as_bytes();
+    let invalid = match try_tenant_add(inout rings, wasmi, C, 1, STRIDE, in unparsed, FUEL) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    let after = try_tenant_id(in rings, 2);
+    ready
+        && refused(in full, RING_FULL)
+        && free_b == SLOTS
+        && returned
+        && released
+        && refused(in unknown, UNKNOWN_TENANT)
+        && refused(in busy, TENANT_BUSY)
+        && wasm_tenant_id(in rings, 0) == A
+        && second_id == B
+        && refused(in third_id, UNKNOWN_TENANT)
+        && refused(in geometry, CONFIG)
+        && invalid
+        && refused(in after, UNKNOWN_TENANT)
+}
+
+// A lease that is never released keeps its slot, and removal counts it.
+fn dropped_leases(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let ready = pair(inout rings, wasmi, FILTER_THRESHOLD_WAT, FILTER_THRESHOLD_WAT);
+    let _ = wasm_tenant_lease(inout rings, B);
+    ready && wasm_tenant_free(in rings, B) == SLOTS -% 1 && wasm_tenant_remove(inout rings, B) == 1
+}
+
+fn all_of(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ok = own_ring(wasmi);
+    ok = disjoint_images(wasmi) && ok;
+    ok = shared_reach(wasmi, SPY_WAT, false) && ok;
+    ok = shared_reach(wasmi, SCRIBBLE_WAT, true) && ok;
+    ok = cannot_read(wasmi) && ok;
+    ok = cannot_write(wasmi) && ok;
+    ok = out_of_bounds(wasmi) && ok;
+    ok = cross_tenant(wasmi) && ok;
+    ok = another_broker(wasmi) && ok;
+    ok = checked_tenants(wasmi) && ok;
+    dropped_leases(wasmi) && ok
+}
+
+fn checked(wasmi: bool) -> bool {
+    handle Fail[u64] in {
+        all_of(wasmi)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+pub fn tenant_twins() -> bool {
+    let wasmtime = checked(false);
+    checked(true) && wasmtime
+}

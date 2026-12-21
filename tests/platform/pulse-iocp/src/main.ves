@@ -1,0 +1,751 @@
+// Windows-only checks of the Vesper IOCP driver: AFD socket readiness,
+// synchronous handles on offload threads, reused handle values and wake pipes.
+// The program exits 0, or with the number of the first failed check.
+use @vesper/pulse::{Operation, RequestId};
+use @vesper/pulse::iocp_driver::{
+    IoCompletion,
+    IocpDriver,
+    io_error_bound_elsewhere,
+    io_error_cancelled,
+    io_error_cannot_rebind,
+    io_error_invalid_entries,
+    io_error_offload_busy,
+    io_error_queue_full,
+    iocp_default_offload_limit,
+    iocp_driver_cancel,
+    iocp_driver_cancel_all,
+    iocp_driver_close,
+    iocp_driver_in_flight,
+    iocp_driver_new,
+    iocp_driver_offload_limit,
+    iocp_driver_offload_threads,
+    iocp_driver_pending,
+    iocp_driver_poll,
+    iocp_driver_rebinds_reused_handles,
+    iocp_driver_restore_blocking_sockets,
+    iocp_driver_set_offload_limit,
+    iocp_driver_socket_polls,
+    iocp_driver_submit,
+    iocp_overlapped_pipe,
+    iocp_pipe_write,
+    iocp_wake_pipe,
+};
+use @vesper/pulse::iocp_registry::{block_alloc, block_free, read_word, write_word};
+use @vesper/pulse::select::io_error_text;
+
+const WATCHDOG_MILLIS: u32 = 60000;
+const WATCHDOG_EXIT: u32 = 101;
+const DRIVER_ENTRIES: u32 = 8;
+
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+const IPPROTO_TCP: i32 = 6;
+const SOCKADDR_BYTES: i32 = 16;
+// `sockaddr_in` for 127.0.0.1 with port 0: family, port, address.
+const LOOPBACK_ANY_PORT: u64 = 72058139498774530;
+const INVALID_HANDLE: u64 = 18446744073709551615;
+const WINSOCK_VERSION: u32 = 514;
+const WSADATA_BYTES: u64 = 512;
+const SOL_SOCKET: i32 = 65535;
+const SO_RCVTIMEO: i32 = 4102;
+const RECEIVE_TIMEOUT_MILLIS: u64 = 150;
+const WSAETIMEDOUT: i32 = 10060;
+// `FIONBIO` as a signed command.
+const FIONBIO: i32 = 0 -% 2147195266;
+
+const GENERIC_READ: u32 = 2147483648;
+const GENERIC_WRITE: u32 = 1073741824;
+const FILE_SHARE_READ: u32 = 1;
+const CREATE_ALWAYS: u32 = 2;
+const OPEN_EXISTING: u32 = 3;
+const FILE_ATTRIBUTE_NORMAL: u32 = 128;
+const FILE_FLAG_OVERLAPPED: u32 = 1073741824;
+
+// The little-endian words of the short texts written by hand.
+const WORD_REUSE: u64 = 435728770418;
+const WORD_ONE: u64 = 560295535;
+const WORD_THIRD: u64 = 560230963;
+
+// The names of the temporary files, as words: "iocp-f", "iocp-a", "iocp-b".
+const PATH_FOREIGN: u64 = 112345345126249;
+const PATH_FIRST: u64 = 106847786987369;
+const PATH_SECOND: u64 = 107947298615145;
+
+const LARGE_BYTES: u64 = 3145745;
+const CHUNK_BYTES: i32 = 65536;
+const PATTERN_STEP: u64 = 7;
+const PATTERN_MODULUS: u64 = 251;
+const WORD_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+const WAKE_BYTE: u8 = 42;
+
+copy struct Net {
+    startup: Startup,
+    socket: OpenSocket,
+    bind: Address,
+    connect: Address,
+    listen: Listen,
+    accept: Accept,
+    name: SocketName,
+    close: CloseSocket,
+    send: Transfer,
+    recv: Transfer,
+    mode: Mode,
+    option: SetOption,
+    last: LastError,
+}
+
+copy struct SocketPair {
+    server: u64,
+    client: u64,
+}
+
+struct Done {
+    list: ChunkSeq[IoCompletion],
+    data: ChunkSeq[u8],
+}
+
+fn require(ok: bool, code: u32) eff [Ffi[PulseIocpFixture]] {
+    if !ok {
+        PulseIocpFixture::ExitProcess(code);
+    }
+}
+
+fn watchdog(context: u64) -> u32 eff [Ffi[PulseIocpFixture]] {
+    PulseIocpFixture::Sleep(WATCHDOG_MILLIS);
+    PulseIocpFixture::ExitProcess(WATCHDOG_EXIT);
+    wrapping_u32(context)
+}
+
+fn zeros(len: u64) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](len);
+    bytes.resize(len, 0);
+    bytes
+}
+
+fn driver(entries: u32, code: u32) -> IocpDriver eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    match iocp_driver_new(entries) {
+        Result::Ok(d) => d,
+        Result::Err(_) => {
+            PulseIocpFixture::ExitProcess(code);
+            driver(entries, code)
+        },
+    }
+}
+
+fn submit(
+    inout d: IocpDriver,
+    file: u64,
+    op: Operation,
+    in buffer: Slice[u8],
+    token: u64,
+    code: u32,
+) -> RequestId eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    match iocp_driver_submit(inout d, file, op, in buffer, 0, token) {
+        Result::Ok(id) => id,
+        Result::Err(_) => {
+            PulseIocpFixture::ExitProcess(code);
+            RequestId { bits: 0 }
+        },
+    }
+}
+
+fn read(inout d: IocpDriver, file: u64, len: u64, token: u64, code: u32) -> RequestId
+    eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let buffer = zeros(len);
+    submit(inout d, file, Operation::Read, in buffer.as_slice(), token, code)
+}
+
+// The error a submission is refused with, or 0.
+fn refusal(inout d: IocpDriver, file: u64, len: u64) -> u32 eff [Ffi[PulseSys]] {
+    let buffer = zeros(len);
+    match iocp_driver_submit(inout d, file, Operation::Read, in buffer.as_slice(), 0, 0) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => e,
+    }
+}
+
+// Completions until there are `count` of them, their data joined.
+fn wait(inout d: IocpDriver, count: u64, code: u32) -> Done
+    eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let mut list: ChunkSeq[IoCompletion] = ChunkSeq::new[IoCompletion]();
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    loop {
+        if list.len() >= count {
+            break;
+        }
+        let polled = iocp_driver_poll(inout d, true);
+        require(polled.error == 0, code);
+        for i in 0..polled.completions.len() {
+            match polled.completions.try_get(i) {
+                Option::Some(c) => {
+                    let mut moved = c;
+                    moved.start = c.start +% data.len();
+                    list.push(moved);
+                },
+                Option::None => {},
+            }
+        }
+        for i in 0..polled.data.len() {
+            data.push(polled.data.try_get(i).unwrap_or(0));
+        }
+    }
+    Done { list, data }
+}
+
+// A poll that must finish nothing.
+fn idle(inout d: IocpDriver, code: u32) eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let polled = iocp_driver_poll(inout d, false);
+    require(polled.error == 0 && polled.completions.len() == 0, code);
+}
+
+fn find(in done: Done, id: RequestId, code: u32) -> IoCompletion eff [Ffi[PulseIocpFixture]] {
+    for i in 0..done.list.len() {
+        match done.list.try_get(i) {
+            Option::Some(c) => {
+                if c.id.bits == id.bits {
+                    return c;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    PulseIocpFixture::ExitProcess(code);
+    find(in done, id, code)
+}
+
+fn data_is(in done: Done, c: IoCompletion, in expected: Slice[u8]) -> bool {
+    if !c.ok || c.len != expected.len() {
+        return false;
+    }
+    for i in 0..expected.len() {
+        let got = done.data.try_get(c.start +% i).unwrap_or(0);
+        if got != expected.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn close(sink d: IocpDriver, abandoned: u64, code: u32) eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    require(iocp_driver_close(sink d) == abandoned, code);
+}
+
+fn socket_pair(net: Net, code: u32) -> SocketPair eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let address = block_alloc(16);
+    let size = block_alloc(8);
+    write_word(address, LOOPBACK_ANY_PORT);
+    write_word(size, 16);
+    let listener = PulseIocpFixture::OpenSocket(net.socket, AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    require(listener != INVALID_HANDLE, code);
+    require(PulseIocpFixture::Address(net.bind, listener, address, SOCKADDR_BYTES) == 0, code);
+    require(PulseIocpFixture::Listen(net.listen, listener, 1) == 0, code);
+    require(PulseIocpFixture::SocketName(net.name, listener, address, size) == 0, code);
+    let client = PulseIocpFixture::OpenSocket(net.socket, AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    require(client != INVALID_HANDLE, code);
+    require(PulseIocpFixture::Address(net.connect, client, address, SOCKADDR_BYTES) == 0, code);
+    let server = PulseIocpFixture::Accept(net.accept, listener, 0, 0);
+    require(server != INVALID_HANDLE, code);
+    let _ = PulseIocpFixture::CloseSocket(net.close, listener);
+    block_free(address);
+    block_free(size);
+    SocketPair { server, client }
+}
+
+fn close_pair(net: Net, pair: SocketPair) eff [Ffi[PulseIocpFixture]] {
+    let _ = PulseIocpFixture::CloseSocket(net.close, pair.server);
+    let _ = PulseIocpFixture::CloseSocket(net.close, pair.client);
+}
+
+fn check_sockets(net: Net) eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let pair = socket_pair(net, 10);
+    let mut d = driver(DRIVER_ENTRIES, 11);
+    let id = read(inout d, pair.server, 16, 1, 12);
+    idle(inout d, 13);
+    require(iocp_driver_in_flight(in d) == 1, 14);
+    require(iocp_driver_socket_polls(in d) == 1, 15);
+    let w = submit(inout d, pair.client, Operation::Write, in "afd".as_bytes(), 2, 16);
+    let done = wait(inout d, 2, 17);
+    let got = find(in done, id, 18);
+    require(data_is(in done, got, in "afd".as_bytes()), 19);
+    let wrote = find(in done, w, 20);
+    require(wrote.ok && wrote.bytes == 3, 21);
+
+    // The same sockets on another driver: sockets are never bound to a port.
+    let mut other = driver(DRIVER_ENTRIES, 22);
+    let again = read(inout other, pair.server, 16, 3, 23);
+    idle(inout other, 24);
+    require(iocp_driver_socket_polls(in other) == 1, 25);
+    let w2 = submit(inout other, pair.client, Operation::Write, in "second".as_bytes(), 4, 26);
+    let second = wait(inout other, 2, 27);
+    let got2 = find(in second, again, 28);
+    require(data_is(in second, got2, in "second".as_bytes()), 29);
+    close(sink d, 0, 30);
+    close(sink other, 0, 31);
+    close_pair(net, pair);
+}
+
+fn check_end_of_stream(net: Net) eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let pair = socket_pair(net, 40);
+    let mut d = driver(DRIVER_ENTRIES, 41);
+    let id = read(inout d, pair.server, 16, 1, 42);
+    match iocp_driver_cancel(inout d, id) {
+        Result::Ok(running) => require(running, 43),
+        Result::Err(_) => require(false, 44),
+    }
+    let done = wait(inout d, 1, 45);
+    let cancelled = find(in done, id, 46);
+    require(!cancelled.ok && cancelled.errno == io_error_cancelled(), 47);
+    require(cancelled.len == 16, 48);
+    // The peer closes: the parked read completes with no bytes.
+    let parked = read(inout d, pair.server, 16, 2, 49);
+    idle(inout d, 50);
+    let _ = PulseIocpFixture::CloseSocket(net.close, pair.client);
+    let ended = wait(inout d, 1, 51);
+    let end = find(in ended, parked, 52);
+    require(end.ok && end.bytes == 0, 53);
+    close(sink d, 0, 54);
+    let _ = PulseIocpFixture::CloseSocket(net.close, pair.server);
+}
+
+fn anonymous_pipe(inout writer: u64, code: u32) -> u64 eff [Ffi[PulseIocpFixture]] {
+    let mut reader: u64 = 0;
+    let (rc, _) = PulseIocpFixture::CreatePipe(inout reader, inout writer, 0, 0);
+    require(rc != 0, code);
+    reader
+}
+
+// Write the low `len` bytes of `word` to a synchronous handle.
+fn write_text(handle: u64, word: u64, len: u32, code: u32)
+    eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let block = block_alloc(16);
+    write_word(block, word);
+    let (rc, _) = PulseIocpFixture::WriteFile(handle, block, len, block +% 8, 0);
+    require(rc != 0, code);
+    block_free(block);
+}
+
+fn check_synchronous_pipe() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let mut writer: u64 = 0;
+    let reader = anonymous_pipe(inout writer, 60);
+    let mut d = driver(DRIVER_ENTRIES, 61);
+    let id = read(inout d, reader, 64, 1, 62);
+    require(iocp_driver_in_flight(in d) == 1, 63);
+    require(iocp_driver_offload_threads(in d) == 1, 64);
+    for _ in 0..3 {
+        idle(inout d, 65);
+    }
+    let w = submit(inout d, writer, Operation::Write, in "sync".as_bytes(), 2, 66);
+    let done = wait(inout d, 2, 67);
+    let got = find(in done, id, 68);
+    require(data_is(in done, got, in "sync".as_bytes()), 69);
+    let wrote = find(in done, w, 70);
+    require(wrote.ok && wrote.bytes == 4, 71);
+    require(iocp_driver_offload_threads(in d) <= 2, 72);
+    close(sink d, 0, 73);
+    let _ = PulseIocpFixture::CloseHandle(reader);
+    let _ = PulseIocpFixture::CloseHandle(writer);
+}
+
+fn check_offload_cancel() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let mut writer: u64 = 0;
+    let reader = anonymous_pipe(inout writer, 80);
+    let mut d = driver(DRIVER_ENTRIES, 81);
+    let id = read(inout d, reader, 8, 1, 82);
+    // Give the thread time to block in `ReadFile`, then cancel.
+    PulseIocpFixture::Sleep(50);
+    require(iocp_driver_cancel_all(inout d) == 0, 83);
+    let done = wait(inout d, 1, 84);
+    let cancelled = find(in done, id, 85);
+    require(!cancelled.ok && cancelled.errno == io_error_cancelled(), 86);
+    require(cancelled.len == 8, 87);
+    close(sink d, 0, 88);
+    let _ = PulseIocpFixture::CloseHandle(reader);
+    let _ = PulseIocpFixture::CloseHandle(writer);
+}
+
+fn check_offload_cap() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let mut d = driver(DRIVER_ENTRIES, 90);
+    require(iocp_driver_offload_limit(in d) == iocp_default_offload_limit(), 91);
+    iocp_driver_set_offload_limit(inout d, 2);
+    let mut w1: u64 = 0;
+    let mut w2: u64 = 0;
+    let mut w3: u64 = 0;
+    let r1 = anonymous_pipe(inout w1, 92);
+    let r2 = anonymous_pipe(inout w2, 93);
+    let r3 = anonymous_pipe(inout w3, 94);
+    let first = read(inout d, r1, 4, 1, 95);
+    let second = read(inout d, r2, 4, 2, 96);
+    require(iocp_driver_offload_threads(in d) == 2, 97);
+    require(refusal(inout d, r3, 4) == io_error_offload_busy(), 98);
+    require(iocp_driver_pending(in d) == 2, 99);
+    require(iocp_driver_offload_threads(in d) == 2, 100);
+    // A finished read frees its thread for the next request.
+    write_text(w1, WORD_ONE, 4, 102);
+    let done = wait(inout d, 1, 103);
+    let got = find(in done, first, 104);
+    require(data_is(in done, got, in "one!".as_bytes()), 105);
+    let third = read(inout d, r3, 4, 9, 106);
+    write_text(w3, WORD_THIRD, 4, 107);
+    let later = wait(inout d, 1, 108);
+    let got3 = find(in later, third, 109);
+    require(got3.token == 9, 110);
+    require(data_is(in later, got3, in "3rd!".as_bytes()), 111);
+    require(iocp_driver_offload_threads(in d) == 2, 112);
+    // Closing cancels the read still parked.
+    close(sink d, 1, 113);
+    let _ = PulseIocpFixture::CloseHandle(r1);
+    let _ = PulseIocpFixture::CloseHandle(r2);
+    let _ = PulseIocpFixture::CloseHandle(r3);
+    let _ = PulseIocpFixture::CloseHandle(w1);
+    let _ = PulseIocpFixture::CloseHandle(w2);
+    let _ = PulseIocpFixture::CloseHandle(w3);
+}
+
+fn delete_file(name: u64) eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let path = block_alloc(16);
+    write_word(path, name);
+    let _ = PulseIocpFixture::DeleteFileA(path);
+    block_free(path);
+}
+
+// An overlapped read handle on a new file holding "reuse", in the working
+// directory.
+fn overlapped_file(name: u64, code: u32) -> u64 eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let path = block_alloc(16);
+    write_word(path, name);
+    let (created, _) = PulseIocpFixture::CreateFileA(
+        path,
+        GENERIC_WRITE,
+        0,
+        0,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0,
+    );
+    require(created != INVALID_HANDLE, code);
+    write_text(created, WORD_REUSE, 5, code);
+    let _ = PulseIocpFixture::CloseHandle(created);
+    let (file, _) = PulseIocpFixture::CreateFileA(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        0,
+        OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED,
+        0,
+    );
+    require(file != INVALID_HANDLE, code);
+    block_free(path);
+    file
+}
+
+fn check_foreign_port() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let file = overlapped_file(PATH_FOREIGN, 120);
+    let (port, _) = PulseIocpFixture::CreateIoCompletionPort(file, 0, 0, 1);
+    require(port != 0, 121);
+    let mut d = driver(DRIVER_ENTRIES, 122);
+    require(refusal(inout d, file, 5) == io_error_bound_elsewhere(), 123);
+    require(iocp_driver_pending(in d) == 0, 124);
+    close(sink d, 0, 125);
+    let _ = PulseIocpFixture::CloseHandle(file);
+    let _ = PulseIocpFixture::CloseHandle(port);
+    delete_file(PATH_FOREIGN);
+}
+
+fn read_once(inout d: IocpDriver, file: u64, code: u32) eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let id = read(inout d, file, 5, 0, code);
+    let done = wait(inout d, 1, code);
+    let got = find(in done, id, code);
+    require(data_is(in done, got, in "reuse".as_bytes()), code);
+}
+
+fn check_handle_reuse() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let mut d1 = driver(DRIVER_ENTRIES, 130);
+    let mut d2 = driver(DRIVER_ENTRIES, 131);
+    let a = overlapped_file(PATH_FIRST, 132);
+    read_once(inout d1, a, 133);
+    let _ = PulseIocpFixture::CloseHandle(a);
+    // Very likely given the closed handle's value: the second driver binds it
+    // normally even though the table remembers the first.
+    let b = overlapped_file(PATH_SECOND, 134);
+    read_once(inout d2, b, 135);
+    if iocp_driver_rebinds_reused_handles(in d1) {
+        read_once(inout d1, b, 136);
+        read_once(inout d2, b, 137);
+    } else {
+        let error = refusal(inout d1, b, 5);
+        require(error == io_error_cannot_rebind() || error == io_error_bound_elsewhere(), 138);
+    }
+    close(sink d1, 0, 139);
+    close(sink d2, 0, 140);
+    let _ = PulseIocpFixture::CloseHandle(b);
+    delete_file(PATH_FIRST);
+    delete_file(PATH_SECOND);
+}
+
+fn check_blocking_restore(net: Net) eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let pair = socket_pair(net, 150);
+    let mut d = driver(DRIVER_ENTRIES, 151);
+    iocp_driver_restore_blocking_sockets(inout d, true);
+    let id = read(inout d, pair.server, 8, 1, 152);
+    let block = block_alloc(16);
+    write_word(block, WORD_ONE);
+    require(PulseIocpFixture::Transfer(net.send, pair.client, block, 4, 0) == 4, 153);
+    let done = wait(inout d, 1, 154);
+    let got = find(in done, id, 155);
+    require(data_is(in done, got, in "one!".as_bytes()), 156);
+    require(iocp_driver_socket_polls(in d) >= 1, 157);
+    // In blocking mode again, a receive with a timeout waits and times out;
+    // a socket left non-blocking would fail at once.
+    write_word(block, RECEIVE_TIMEOUT_MILLIS);
+    require(
+        PulseIocpFixture::SetOption(net.option, pair.server, SOL_SOCKET, SO_RCVTIMEO, block, 4)
+            == 0,
+        158,
+    );
+    require(PulseIocpFixture::Transfer(net.recv, pair.server, block, 4, 0) == 0 -% 1, 159);
+    require(PulseIocpFixture::LastError(net.last) == WSAETIMEDOUT, 160);
+    block_free(block);
+    close(sink d, 0, 161);
+    close_pair(net, pair);
+}
+
+fn pattern(at: u64) -> u64 {
+    (at *% PATTERN_STEP) % PATTERN_MODULUS
+}
+
+// Receive what has arrived on a non-blocking socket, checking the pattern from
+// byte `at`: the bytes received so far.
+fn drain_pattern(net: Net, socket: u64, block: u64, at: u64) -> u64
+    eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let mut received = at;
+    loop {
+        let n = PulseIocpFixture::Transfer(net.recv, socket, block, CHUNK_BYTES, 0);
+        if n <= 0 {
+            break;
+        }
+        let mut word: u64 = 0;
+        let mut left: u64 = 0;
+        let mut next: u64 = 0;
+        for _ in 0..widen_u64(wrapping_u32(n)) {
+            if left == 0 {
+                word = read_word(block +% next);
+                next = next +% WORD_BYTES;
+                left = WORD_BYTES;
+            }
+            require(word % BYTE_VALUES == pattern(received), 170);
+            word = word / BYTE_VALUES;
+            left = left -% 1;
+            received = received +% 1;
+        }
+    }
+    received
+}
+
+fn check_large_send(net: Net) eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let pair = socket_pair(net, 171);
+    let mut data: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](LARGE_BYTES);
+    for i in 0..LARGE_BYTES {
+        data.push(wrapping_u8(pattern(i)));
+    }
+    let on = block_alloc(8);
+    write_word(on, 1);
+    require(PulseIocpFixture::Mode(net.mode, pair.client, FIONBIO, on) == 0, 172);
+    let block = block_alloc(widen_u64(wrapping_u32(CHUNK_BYTES)) +% 8);
+    let mut d = driver(DRIVER_ENTRIES, 173);
+    let mut sent: u64 = 0;
+    let mut received: u64 = 0;
+    loop {
+        if sent >= LARGE_BYTES {
+            break;
+        }
+        let all = data.as_slice();
+        let id = submit(inout d, pair.server, Operation::Write, in all[sent..LARGE_BYTES], 1, 174);
+        let mut moved: u64 = 0;
+        loop {
+            let polled = iocp_driver_poll(inout d, false);
+            require(polled.error == 0, 175);
+            received = drain_pattern(net, pair.client, block, received);
+            if polled.completions.len() == 1 {
+                match polled.completions.try_get(0) {
+                    Option::Some(c) => {
+                        require(c.ok && c.id.bits == id.bits, 176);
+                        moved = c.bytes;
+                    },
+                    Option::None => {},
+                }
+                break;
+            }
+        }
+        require(moved > 0 && moved <= LARGE_BYTES -% sent, 177);
+        sent = sent +% moved;
+    }
+    loop {
+        if received >= LARGE_BYTES {
+            break;
+        }
+        received = drain_pattern(net, pair.client, block, received);
+    }
+    require(received == LARGE_BYTES, 178);
+    block_free(on);
+    block_free(block);
+    close(sink d, 0, 179);
+    close_pair(net, pair);
+}
+
+fn check_wake_pipe() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let mut d = driver(1, 180);
+    match iocp_wake_pipe() {
+        Result::Ok(pipe) => {
+            let id = read(inout d, pipe.reader, 1, 1, 181);
+            require(refusal(inout d, pipe.reader, 1) == io_error_queue_full(), 182);
+            idle(inout d, 183);
+            require(iocp_pipe_write(pipe.writer, WAKE_BYTE) == 0, 184);
+            let done = wait(inout d, 1, 185);
+            let got = find(in done, id, 186);
+            require(got.ok && got.len == 1, 187);
+            require(done.data.try_get(got.start).unwrap_or(0) == WAKE_BYTE, 188);
+            let _ = PulseIocpFixture::CloseHandle(pipe.reader);
+            let _ = PulseIocpFixture::CloseHandle(pipe.writer);
+        },
+        Result::Err(_) => require(false, 189),
+    }
+    close(sink d, 0, 190);
+}
+
+fn check_overlapped_pipe() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let mut d = driver(DRIVER_ENTRIES, 200);
+    match iocp_overlapped_pipe() {
+        Result::Ok(pipe) => {
+            let r = read(inout d, pipe.reader, 16, 1, 201);
+            let w = submit(inout d, pipe.writer, Operation::Write, in "both".as_bytes(), 2, 202);
+            let done = wait(inout d, 2, 203);
+            let got = find(in done, r, 204);
+            require(data_is(in done, got, in "both".as_bytes()), 205);
+            let wrote = find(in done, w, 206);
+            require(wrote.ok && wrote.bytes == 4, 207);
+            require(iocp_driver_offload_threads(in d) == 0, 208);
+            let _ = PulseIocpFixture::CloseHandle(pipe.reader);
+            let _ = PulseIocpFixture::CloseHandle(pipe.writer);
+        },
+        Result::Err(_) => require(false, 209),
+    }
+    close(sink d, 0, 210);
+    match iocp_driver_new(0) {
+        Result::Ok(_) => require(false, 211),
+        Result::Err(e) => require(e == io_error_invalid_entries(), 212),
+    }
+}
+
+fn check_error_text(errno: u32, in expected: Slice[u8], code: u32)
+    eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let text = io_error_text(errno);
+    require(text.len() == expected.len(), code);
+    for i in 0..expected.len() {
+        require(text.try_get(i).unwrap_or(0) == expected.try_get(i).unwrap_or(0), code);
+    }
+}
+
+fn run_socket_checks() eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let module = match PulseIocpFixture::LoadLibraryA(in "ws2_32.dll".as_bytes()) {
+        Result::Ok(module) => module,
+        _ => return require(false, 2),
+    };
+    require(module != 0, 2);
+    let startup = match PulseIocpFixture::resolve_startup(module, in "WSAStartup".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let socket = match PulseIocpFixture::resolve_socket(module, in "socket".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let bind = match PulseIocpFixture::resolve_address(module, in "bind".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let connect = match PulseIocpFixture::resolve_address(module, in "connect".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let listen = match PulseIocpFixture::resolve_listen(module, in "listen".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let accept = match PulseIocpFixture::resolve_accept(module, in "accept".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let name = match PulseIocpFixture::resolve_socket_name(module, in "getsockname".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let close = match PulseIocpFixture::resolve_close_socket(module, in "closesocket".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let send = match PulseIocpFixture::resolve_transfer(module, in "send".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let recv = match PulseIocpFixture::resolve_transfer(module, in "recv".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let mode = match PulseIocpFixture::resolve_mode(module, in "ioctlsocket".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let option = match PulseIocpFixture::resolve_set_option(module, in "setsockopt".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let last = match PulseIocpFixture::resolve_last_error(module, in "WSAGetLastError".as_bytes()) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return require(false, 3),
+    };
+    let net = Net {
+        startup,
+        socket,
+        bind,
+        connect,
+        listen,
+        accept,
+        name,
+        close,
+        send,
+        recv,
+        mode,
+        option,
+        last,
+    };
+    let data = block_alloc(WSADATA_BYTES);
+    require(PulseIocpFixture::Startup(net.startup, WINSOCK_VERSION, data) == 0, 4);
+    check_sockets(net);
+    check_end_of_stream(net);
+    check_blocking_restore(net);
+    check_large_send(net);
+}
+
+pub fn main() -> u64 eff [Ffi[PulseSys], Ffi[PulseIocpFixture]] {
+    let (thread, _) = PulseIocpFixture::CreateThread(0, 0, watchdog, 0, 0, 0);
+    require(thread != 0, 1);
+    // Before any handle is bound, so no value can be in the process's table.
+    check_foreign_port();
+    run_socket_checks();
+    check_synchronous_pipe();
+    check_offload_cancel();
+    check_offload_cap();
+    check_handle_reuse();
+    check_wake_pipe();
+    check_overlapped_pipe();
+    // A failure the driver finds itself reads as the Rust driver words it.
+    check_error_text(io_error_queue_full(), in "I/O submission queue is full".as_bytes(), 220);
+    check_error_text(
+        io_error_bound_elsewhere(),
+        in "handle is bound to another completion port".as_bytes(),
+        221,
+    );
+    0
+}

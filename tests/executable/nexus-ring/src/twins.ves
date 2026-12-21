@@ -1,0 +1,469 @@
+// The Vesper twins of the tests in vesper-nexus tests/ring.rs that drive the
+// Rust broker types instead of the library's entry points, so the recorded
+// calls do not hold them. Each runs with both engines' fuel accounting.
+use @vesper/nexus::{
+    FilterRing,
+    GRANT_BYTES,
+    RingLease,
+    TenantRings,
+    WasmRun,
+    wasm_apply_filter,
+    wasm_filter_metrics,
+    wasm_filter_ring,
+    wasm_filter_text,
+    wasm_lease_slot,
+    wasm_publish_grant,
+    wasm_read_grant,
+    wasm_release_slot,
+    wasm_tenant_apply,
+    wasm_tenant_lease,
+    wasm_tenant_metrics,
+    wasm_tenant_read,
+    wasm_tenant_release,
+    wasm_tenant_rings,
+    wasm_tenant_write,
+};
+use @vesper-test/nexus-ring::{
+    FILTER_EVEN_DOUBLE_WAT,
+    FILTER_RECORD_BYTES,
+    FILTER_THRESHOLD_WAT,
+    get_u64,
+    put_record,
+    record_is,
+    try_add,
+    try_apply,
+    try_lease,
+    try_read_grant,
+    try_release,
+    try_tenant_add,
+    zero_image,
+};
+
+const RAN: u64 = 0;
+const OUT_OF_FUEL: u64 = 3;
+const BOUNDS: u64 = 5;
+const RING_FULL: u64 = 30;
+const FOREIGN_LEASE: u64 = 31;
+const UNALIGNED_INPUT: u64 = 33;
+const FILTER_CONTRACT: u64 = 34;
+
+const A: u64 = 1;
+const B: u64 = 2;
+const ISSUER: u64 = 7;
+const OTHER_ISSUER: u64 = 8;
+const BUDGET: u64 = 1000000;
+const SLOTS: u64 = 8;
+const STRIDE: u64 = 4096;
+const SCHEMA: u32 = 513;
+const TENANT_FLAGS: u32 = 1;
+// Eight slots of 4 KiB fit one page; two slots of 64 KiB need two.
+const IMAGE_BYTES: u64 = 65536;
+const WIDE_STRIDE: u64 = 65536;
+const WIDE_IMAGE_BYTES: u64 = 131072;
+
+// The bytes of a grant descriptor, at these offsets.
+const GRANT_DESCRIPTOR_BYTES: u64 = 24;
+const RING_OFFSET_AT: u64 = 0;
+const BYTE_LEN_AT: u64 = 4;
+const SCHEMA_ID_AT: u64 = 8;
+const TENANT_FLAGS_AT: u64 = 12;
+const TIMESTAMP_AT: u64 = 16;
+
+const TRANSFORM_RECORDS: u64 = 100;
+const TRANSFORM_MULTIPLIER: u64 = 37;
+const TRANSFORM_MODULUS: u64 = 250;
+const THRESHOLD: u64 = 100;
+const BUDGET_RECORDS: u64 = 2000;
+const SHORT_BUDGET: u64 = 500;
+const CONTRACT_BUDGET: u64 = 1000;
+const START_BUDGET: u64 = 10000;
+// A steady state of lease, publish, filter and release. The Rust test also
+// counts host allocations, which a Vesper program cannot observe.
+const STEADY_CYCLES: u64 = 1000;
+const STEADY_RECORDS: u64 = 64;
+const STEADY_FACTOR: u64 = 3;
+// The first record the threshold filter keeps of the steady records.
+const FIRST_KEPT_KEY: u64 = 34;
+const LARGEST: u64 = 18446744073709551615;
+
+const PAST_GRANT_WAT: Str = "(module (import \"nexus\" \"ring\" (memory 1)) (func (export \"filter\") (param i32) (result i32) (i32.const 999999)))";
+const LOOPING_START_WAT: Str = "(module (import \"nexus\" \"ring\" (memory 1)) (func $s (loop $l (br $l))) (start $s) (func (export \"filter\") (param i32) (result i32) (i32.const 0)))";
+// Adds one to the value of the first record.
+const INCREMENT_WAT: Str = "(module (import \"nexus\" \"ring\" (memory 1)) (func (export \"filter\") (param $grant i32) (result i32) (local $at i32) (local.set $at (i32.load (local.get $grant))) (v128.store (local.get $at) (i64x2.add (v128.load (local.get $at)) (v128.const i64x2 0 1))) (i32.load offset=4 (local.get $grant))))";
+
+fn add(
+    inout ring: FilterRing,
+    wasmi: bool,
+    tenant: u64,
+    wat: Str,
+    inout image: ChunkSeq[u8],
+    budget: u64,
+) -> Result[u64, u64] {
+    let bytes = wat.as_bytes();
+    let n = image.len();
+    try_add(inout ring, wasmi, tenant, in bytes, inout image[0..n], budget)
+}
+
+fn registered(
+    inout ring: FilterRing,
+    wasmi: bool,
+    tenant: u64,
+    wat: Str,
+    inout image: ChunkSeq[u8],
+) -> bool {
+    match add(inout ring, wasmi, tenant, wat, inout image, BUDGET) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Both filters on one shared ring.
+fn register_pair(inout ring: FilterRing, wasmi: bool, inout image: ChunkSeq[u8]) -> bool {
+    registered(inout ring, wasmi, A, FILTER_THRESHOLD_WAT, inout image)
+        && registered(inout ring, wasmi, B, FILTER_EVEN_DOUBLE_WAT, inout image)
+}
+
+fn apply(
+    inout ring: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    inout image: ChunkSeq[u8],
+    length: u64,
+    timestamp: u64,
+) -> WasmRun eff [Fail[u64]] {
+    let n = image.len();
+    wasm_apply_filter(inout ring, tenant, lease, inout image[0..n], length, SCHEMA, timestamp)
+}
+
+fn grant_layout(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true);
+    let mut image = zero_image(IMAGE_BYTES);
+    let added = register_pair(inout ring, wasmi, inout image);
+    let lease = wasm_lease_slot(inout ring, A);
+    let n = image.len();
+    let _ = wasm_publish_grant(
+        in ring,
+        A,
+        lease,
+        inout image[0..n],
+        32,
+        287454020,
+        1432778632,
+        11068046444225730816,
+    );
+    let at = lease.payload -% GRANT_DESCRIPTOR_BYTES;
+    let view = image.as_slice();
+    added
+        && GRANT_BYTES == GRANT_DESCRIPTOR_BYTES
+        && widen_u64(view.try_read_u32_le(at +% RING_OFFSET_AT).unwrap_or(0)) == lease.payload
+        && view.try_read_u32_le(at +% BYTE_LEN_AT).unwrap_or(0) == 32
+        && view.try_read_u32_le(at +% SCHEMA_ID_AT).unwrap_or(0) == 287454020
+        && view.try_read_u32_le(at +% TENANT_FLAGS_AT).unwrap_or(0) == 1432778632
+        && get_u64(in view, at +% TIMESTAMP_AT) == 11068046444225730816
+}
+
+fn transform(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true);
+    let mut image = zero_image(IMAGE_BYTES);
+    let added = register_pair(inout ring, wasmi, inout image);
+    let first = wasm_lease_slot(inout ring, A);
+    let second = wasm_lease_slot(inout ring, B);
+    for i in 0..TRANSFORM_RECORDS {
+        let value = (i *% TRANSFORM_MULTIPLIER) % TRANSFORM_MODULUS;
+        put_record(inout image, first.payload +% i *% FILTER_RECORD_BYTES, i, value);
+        put_record(inout image, second.payload +% i *% FILTER_RECORD_BYTES, i, value);
+    }
+    let len = TRANSFORM_RECORDS *% FILTER_RECORD_BYTES;
+    let a = apply(inout ring, A, first, inout image, len, 11);
+    let b = apply(inout ring, B, second, inout image, len, 12);
+    let mut ok = added && first.slot != second.slot && a.status == RAN && b.status == RAN;
+    let mut kept: u64 = 0;
+    let mut doubled: u64 = 0;
+    for i in 0..TRANSFORM_RECORDS {
+        let value = (i *% TRANSFORM_MULTIPLIER) % TRANSFORM_MODULUS;
+        if value >= THRESHOLD {
+            let at = first.payload +% kept *% FILTER_RECORD_BYTES;
+            ok = ok && record_is(in image.as_slice(), at, i, value);
+            kept = kept +% 1;
+        }
+        if i % 2 == 0 {
+            let at = second.payload +% doubled *% FILTER_RECORD_BYTES;
+            ok = ok && record_is(in image.as_slice(), at, i, value *% 2);
+            doubled = doubled +% 1;
+        }
+    }
+    let grant = wasm_read_grant(in ring, A, first, in image.as_slice());
+    let metrics = wasm_filter_metrics(in ring, A);
+    ok
+        && a.value == kept *% FILTER_RECORD_BYTES
+        && b.value == doubled *% FILTER_RECORD_BYTES
+        && widen_u64(grant.byte_len) == len
+        && grant.schema_id == SCHEMA
+        && grant.tenant_flags == TENANT_FLAGS
+        && grant.record_timestamp_ns == 11
+        && widen_u64(grant.ring_offset) == first.slot *% STRIDE +% GRANT_BYTES
+        && metrics.udf_invocations == 1
+        && metrics.udf_traps == 0
+        && metrics.bytes_in == len
+        && metrics.fuel_consumed > 0
+        && wasm_release_slot(inout ring, A, first) == SLOTS -% 1
+        && wasm_release_slot(inout ring, B, second) == SLOTS
+}
+
+fn typed_errors(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(ISSUER, 2, WIDE_STRIDE, true);
+    let mut image = zero_image(WIDE_IMAGE_BYTES);
+    let added = match (
+        add(inout ring, wasmi, A, FILTER_THRESHOLD_WAT, inout image, SHORT_BUDGET),
+        add(inout ring, wasmi, B, PAST_GRANT_WAT, inout image, CONTRACT_BUDGET),
+    ) {
+        (Result::Ok(_), Result::Ok(_)) => true,
+        _ => false,
+    };
+    let first = wasm_lease_slot(inout ring, A);
+    for i in 0..BUDGET_RECORDS {
+        put_record(inout image, first.payload +% i *% FILTER_RECORD_BYTES, i, i);
+    }
+    let len = BUDGET_RECORDS *% FILTER_RECORD_BYTES;
+    let starved = apply(inout ring, A, first, inout image, len, 0);
+    let second = wasm_lease_slot(inout ring, B);
+    let broken = apply(inout ring, B, second, inout image, FILTER_RECORD_BYTES, 0);
+    let full = match try_lease(inout ring, A) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == RING_FULL,
+    };
+    let past = (first.capacity / FILTER_RECORD_BYTES +% 1) *% FILTER_RECORD_BYTES;
+    let n = image.len();
+    let large = match try_apply(inout ring, A, first, inout image[0..n], past, SCHEMA, 0) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == BOUNDS,
+    };
+    added
+        && starved.status == OUT_OF_FUEL
+        && broken.status == FILTER_CONTRACT
+        && broken.value == 999999
+        && full
+        && large
+        && wasm_filter_metrics(in ring, A).udf_traps == 1
+        && wasm_filter_metrics(in ring, B).udf_traps == 1
+        && wasm_release_slot(inout ring, A, first) == 1
+        && wasm_release_slot(inout ring, B, second) == 2
+}
+
+fn foreign_and_leaked(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true);
+    let mut other = wasm_filter_ring(OTHER_ISSUER, SLOTS, STRIDE, true);
+    let mut image = zero_image(IMAGE_BYTES);
+    let mut other_image = zero_image(IMAGE_BYTES);
+    let added = register_pair(inout ring, wasmi, inout image)
+        && register_pair(inout other, wasmi, inout other_image);
+    let lease = wasm_lease_slot(inout ring, A);
+    // The other ring holds the same slot with the same serial, so only the
+    // issuer tells the two leases apart.
+    let twin = wasm_lease_slot(inout other, A);
+    let released = match try_release(inout other, A, lease) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == FOREIGN_LEASE,
+    };
+    let read = match try_read_grant(in other, A, lease, in other_image.as_slice()) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == FOREIGN_LEASE,
+    };
+    let n = other_image.len();
+    let ran = match try_apply(inout other, A, lease, inout other_image[0..n], 0, SCHEMA, 0) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == FOREIGN_LEASE,
+    };
+    let mine = wasm_release_slot(inout ring, A, lease);
+    // A lease that is never released keeps its slot out of the free list.
+    let _ = wasm_lease_slot(inout ring, B);
+    let next = wasm_lease_slot(inout ring, A);
+    added
+        && released
+        && read
+        && ran
+        && mine == SLOTS
+        && wasm_release_slot(inout ring, A, next) == SLOTS -% 1
+        && wasm_release_slot(inout other, A, twin) == SLOTS
+}
+
+fn steady_records() -> ChunkSeq[u8] {
+    let mut records = zero_image(STEADY_RECORDS *% FILTER_RECORD_BYTES);
+    for i in 0..STEADY_RECORDS {
+        put_record(inout records, i *% FILTER_RECORD_BYTES, i, i *% STEADY_FACTOR);
+    }
+    records
+}
+
+fn steady_shared(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true);
+    let mut image = zero_image(IMAGE_BYTES);
+    let mut ok = register_pair(inout ring, wasmi, inout image);
+    let records = steady_records();
+    let len = records.len();
+    for i in 0..STEADY_CYCLES {
+        let tenant = if i % 2 == 0 { A } else { B };
+        let lease = wasm_lease_slot(inout ring, tenant);
+        for j in 0..len {
+            image.try_set(lease.payload +% j, records.try_get(j).unwrap_or(0));
+        }
+        let run = apply(inout ring, tenant, lease, inout image, len, i);
+        let first = if tenant == A { FIRST_KEPT_KEY } else { 0 };
+        ok = ok
+            && run.status == RAN
+            && run.value > 0
+            && get_u64(in image.as_slice(), lease.payload) == first
+            && wasm_release_slot(inout ring, tenant, lease) == SLOTS;
+    }
+    let a = wasm_filter_metrics(in ring, A);
+    let b = wasm_filter_metrics(in ring, B);
+    ok && a.udf_invocations +% b.udf_invocations == STEADY_CYCLES
+}
+
+fn private_added(inout rings: TenantRings, wasmi: bool, tenant: u64, wat: Str) -> bool {
+    let bytes = wat.as_bytes();
+    match try_tenant_add(inout rings, wasmi, tenant, SLOTS, STRIDE, in bytes, BUDGET) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn steady_private(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut rings = wasm_tenant_rings(ISSUER);
+    let mut ok = private_added(inout rings, wasmi, A, FILTER_THRESHOLD_WAT)
+        && private_added(inout rings, wasmi, B, FILTER_EVEN_DOUBLE_WAT);
+    let records = steady_records();
+    let len = records.len();
+    let mut head = zero_image(FILTER_RECORD_BYTES);
+    for i in 0..STEADY_CYCLES {
+        let tenant = if i % 2 == 0 { A } else { B };
+        let lease = wasm_tenant_lease(inout rings, tenant);
+        wasm_tenant_write(inout rings, tenant, lease, in records.as_slice());
+        let run = wasm_tenant_apply(inout rings, tenant, lease, len, SCHEMA, i);
+        wasm_tenant_read(in rings, tenant, lease, false, inout head[0..FILTER_RECORD_BYTES]);
+        let first = if tenant == A { FIRST_KEPT_KEY } else { 0 };
+        ok = ok
+            && run.status == RAN
+            && get_u64(in head.as_slice(), 0) == first
+            && wasm_tenant_release(inout rings, tenant, lease) == SLOTS;
+    }
+    let a = wasm_tenant_metrics(in rings, A);
+    let b = wasm_tenant_metrics(in rings, B);
+    ok && a.udf_invocations +% b.udf_invocations == STEADY_CYCLES
+}
+
+fn partial_records(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true);
+    let mut image = zero_image(IMAGE_BYTES);
+    let added = register_pair(inout ring, wasmi, inout image);
+    let lease = wasm_lease_slot(inout ring, A);
+    put_record(inout image, lease.payload, 1, 5);
+    put_record(inout image, lease.payload +% FILTER_RECORD_BYTES, 2, 500);
+    let n = image.len();
+    let refused = match try_apply(inout ring, A, lease, inout image[0..n], 17, SCHEMA, 0) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == UNALIGNED_INPUT,
+    };
+    added
+        && refused
+        && wasm_filter_metrics(in ring, A).udf_invocations == 0
+        && record_is(in image.as_slice(), lease.payload, 1, 5)
+        && record_is(in image.as_slice(), lease.payload +% FILTER_RECORD_BYTES, 2, 500)
+        && wasm_release_slot(inout ring, A, lease) == SLOTS
+}
+
+fn increments(inout ring: FilterRing, tenant: u64, inout image: ChunkSeq[u8]) -> bool
+    eff [Fail[u64]] {
+    let lease = wasm_lease_slot(inout ring, tenant);
+    let mut ok = true;
+    for k in 0..3 {
+        let value = if k == 0 {
+            0
+        } else if k == 1 {
+            99
+        } else {
+            LARGEST
+        };
+        put_record(inout image, lease.payload, tenant, value);
+        let run = apply(inout ring, tenant, lease, inout image, FILTER_RECORD_BYTES, 0);
+        ok = ok
+            && run.status == RAN
+            && run.value == FILTER_RECORD_BYTES
+            && record_is(in image.as_slice(), lease.payload, tenant, value +% 1);
+    }
+    ok && wasm_release_slot(inout ring, tenant, lease) == 2
+}
+
+fn text_and_binary(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(ISSUER, 2, STRIDE, true);
+    let mut image = zero_image(IMAGE_BYTES);
+    let text = INCREMENT_WAT;
+    let binary = wasm_filter_text(in text.as_bytes());
+    let mut ok = registered(inout ring, wasmi, A, INCREMENT_WAT, inout image)
+        && increments(inout ring, A, inout image);
+    let n = image.len();
+    ok = match try_add(inout ring, wasmi, B, in binary.as_slice(), inout image[0..n], BUDGET) {
+        Result::Ok(_) => ok,
+        Result::Err(_) => false,
+    };
+    ok && increments(inout ring, B, inout image)
+}
+
+fn looping_start(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ring = wasm_filter_ring(ISSUER, 2, STRIDE, true);
+    let mut image = zero_image(IMAGE_BYTES);
+    let bounded = match add(inout ring, wasmi, A, LOOPING_START_WAT, inout image, START_BUDGET) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == OUT_OF_FUEL,
+    };
+    // The ring still serves other tenants.
+    let added = registered(inout ring, wasmi, B, FILTER_EVEN_DOUBLE_WAT, inout image);
+    let lease = wasm_lease_slot(inout ring, B);
+    put_record(inout image, lease.payload, 2, 3);
+    let run = apply(inout ring, B, lease, inout image, FILTER_RECORD_BYTES, 0);
+    bounded
+        && added
+        && run.status == RAN
+        && run.value == FILTER_RECORD_BYTES
+        && record_is(in image.as_slice(), lease.payload, 2, 6)
+        && wasm_release_slot(inout ring, B, lease) == 2
+}
+
+fn all_of(wasmi: bool) -> bool eff [Fail[u64]] {
+    let mut ok = grant_layout(wasmi);
+    ok = transform(wasmi) && ok;
+    ok = typed_errors(wasmi) && ok;
+    ok = foreign_and_leaked(wasmi) && ok;
+    ok = partial_records(wasmi) && ok;
+    ok = text_and_binary(wasmi) && ok;
+    looping_start(wasmi) && ok
+}
+
+fn steady(wasmi: bool) -> bool eff [Fail[u64]] {
+    let shared = steady_shared(wasmi);
+    steady_private(wasmi) && shared
+}
+
+fn checked(wasmi: bool) -> bool {
+    handle Fail[u64] in {
+        all_of(wasmi)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn steady_checked() -> bool {
+    handle Fail[u64] in {
+        steady(false)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+pub fn ring_twins() -> bool {
+    let wasmtime = checked(false);
+    let wasmi = checked(true);
+    steady_checked() && wasmtime && wasmi
+}

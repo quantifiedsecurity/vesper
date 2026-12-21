@@ -1,0 +1,1684 @@
+// Replays the recorded calls of the shared-ring and tenant-ring entry points of @vesper/nexus. The
+// Rust tests of vesper-nexus (tests/ring.rs and tests/tenant_ring.rs, run once with Wasmtime and once
+// with Wasmi) made the calls; their answers were the ones the Wasmtime and Wasmi brokers confirmed.
+//
+// Every row is a call of a session: the calls one test made, in order, on the rings and memory images
+// it made. A ring or a tenant collection is a handle `$n`, numbered in the order its session made it.
+// A memory image is a number, and a call that takes one carries its length and the bytes the test had
+// changed since the last call (a list of runs, see `apply_runs`); the answer ends with the FNV-1a
+// digest of the image after the call, so a write the library should not have made is a mismatch.
+use @vesper/nexus::{
+    FilterMetrics,
+    FilterRing,
+    PluginGrant,
+    RingLease,
+    TenantRings,
+    WasmRun,
+    wasm_add_filter,
+    wasm_add_wasmi_filter,
+    wasm_apply_filter,
+    wasm_core,
+    wasm_filter_metrics,
+    wasm_filter_ring,
+    wasm_filter_text,
+    wasm_lease_slot,
+    wasm_publish_grant,
+    wasm_read_grant,
+    wasm_release_slot,
+    wasm_tenant_add,
+    wasm_tenant_add_wasmi,
+    wasm_tenant_apply,
+    wasm_tenant_free,
+    wasm_tenant_grant,
+    wasm_tenant_id,
+    wasm_tenant_lease,
+    wasm_tenant_metrics,
+    wasm_tenant_read,
+    wasm_tenant_release,
+    wasm_tenant_remove,
+    wasm_tenant_rings,
+    wasm_tenant_write,
+    wasm_validate_core,
+};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_bytes,
+    decode_word,
+    decode_words,
+    matches,
+    name,
+    push_bytes,
+    push_word,
+    push_words,
+};
+
+const FN_FILTER_RING: Str = "wasm_filter_ring";
+const FN_ADD_FILTER: Str = "wasm_add_filter";
+const FN_ADD_WASMI_FILTER: Str = "wasm_add_wasmi_filter";
+const FN_LEASE_SLOT: Str = "wasm_lease_slot";
+const FN_RELEASE_SLOT: Str = "wasm_release_slot";
+const FN_PUBLISH_GRANT: Str = "wasm_publish_grant";
+const FN_READ_GRANT: Str = "wasm_read_grant";
+const FN_FILTER_METRICS: Str = "wasm_filter_metrics";
+const FN_APPLY_FILTER: Str = "wasm_apply_filter";
+const FN_FILTER_TEXT: Str = "wasm_filter_text";
+const FN_VALIDATE_CORE: Str = "wasm_validate_core";
+const FN_CORE: Str = "wasm_core";
+const FN_TENANT_RINGS: Str = "wasm_tenant_rings";
+const FN_TENANT_ADD: Str = "wasm_tenant_add";
+const FN_TENANT_ADD_WASMI: Str = "wasm_tenant_add_wasmi";
+const FN_TENANT_ID: Str = "wasm_tenant_id";
+const FN_TENANT_METRICS: Str = "wasm_tenant_metrics";
+const FN_TENANT_FREE: Str = "wasm_tenant_free";
+const FN_TENANT_LEASE: Str = "wasm_tenant_lease";
+const FN_TENANT_RELEASE: Str = "wasm_tenant_release";
+const FN_TENANT_WRITE: Str = "wasm_tenant_write";
+const FN_TENANT_READ: Str = "wasm_tenant_read";
+const FN_TENANT_GRANT: Str = "wasm_tenant_grant";
+const FN_TENANT_APPLY: Str = "wasm_tenant_apply";
+const FN_TENANT_REMOVE: Str = "wasm_tenant_remove";
+
+// The slot of each function in the call counts, in the order above.
+pub const SLOT_FILTER_RING: u64 = 0;
+pub const SLOT_ADD_FILTER: u64 = 1;
+pub const SLOT_ADD_WASMI_FILTER: u64 = 2;
+pub const SLOT_LEASE_SLOT: u64 = 3;
+pub const SLOT_RELEASE_SLOT: u64 = 4;
+pub const SLOT_PUBLISH_GRANT: u64 = 5;
+pub const SLOT_READ_GRANT: u64 = 6;
+pub const SLOT_FILTER_METRICS: u64 = 7;
+pub const SLOT_APPLY_FILTER: u64 = 8;
+pub const SLOT_FILTER_TEXT: u64 = 9;
+pub const SLOT_VALIDATE_CORE: u64 = 10;
+pub const SLOT_CORE: u64 = 11;
+pub const SLOT_TENANT_RINGS: u64 = 12;
+pub const SLOT_TENANT_ADD: u64 = 13;
+pub const SLOT_TENANT_ADD_WASMI: u64 = 14;
+pub const SLOT_TENANT_ID: u64 = 15;
+pub const SLOT_TENANT_METRICS: u64 = 16;
+pub const SLOT_TENANT_FREE: u64 = 17;
+pub const SLOT_TENANT_LEASE: u64 = 18;
+pub const SLOT_TENANT_RELEASE: u64 = 19;
+pub const SLOT_TENANT_WRITE: u64 = 20;
+pub const SLOT_TENANT_READ: u64 = 21;
+pub const SLOT_TENANT_GRANT: u64 = 22;
+pub const SLOT_TENANT_APPLY: u64 = 23;
+pub const SLOT_TENANT_REMOVE: u64 = 24;
+pub const SLOT_COUNT: u64 = 25;
+const NO_SLOT: u64 = 18446744073709551615;
+
+// The export every ring filter module provides.
+const FILTER_EXPORT: Str = "filter";
+
+// A session row's first token is its id and step; its function is argument 0 and its arguments follow.
+const ARG_FUNCTION: u64 = 0;
+const ARG_HANDLE: u64 = 1;
+// Where each argument of a recorded call sits after its function name (position 0)
+// and, where it has one, its handle (position ARG_HANDLE). An image takes three
+// positions from ARG_IMAGE: its number, its length and the changed runs.
+const ARG_ISSUER: u64 = 1;
+const ARG_SLOTS: u64 = 2;
+const ARG_SLOT_BYTES: u64 = 3;
+const ARG_SHARED: u64 = 4;
+const ARG_TENANT: u64 = 2;
+const ARG_LEASE: u64 = 3;
+const ARG_IMAGE: u64 = 4;
+const ARG_ADD_SOURCE: u64 = 3;
+const ARG_ADD_BUDGET: u64 = 7;
+const ARG_PUBLISH_LENGTH: u64 = 7;
+const ARG_PUBLISH_SCHEMA: u64 = 8;
+const ARG_PUBLISH_FLAGS: u64 = 9;
+const ARG_PUBLISH_TIMESTAMP: u64 = 10;
+const ARG_APPLY_LENGTH: u64 = 7;
+const ARG_APPLY_SCHEMA: u64 = 8;
+const ARG_APPLY_TIMESTAMP: u64 = 9;
+const ARG_TEXT: u64 = 1;
+const ARG_CORE_BYTES: u64 = 1;
+const ARG_CORE_EXPORT: u64 = 2;
+const ARG_CORE_ARGS: u64 = 3;
+const ARG_CORE_BUDGET: u64 = 7;
+const ARG_SLOTS_OF_TENANT: u64 = 3;
+const ARG_SLOT_BYTES_OF_TENANT: u64 = 4;
+const ARG_TENANT_SOURCE: u64 = 5;
+const ARG_TENANT_BUDGET: u64 = 6;
+const ARG_TENANT_INDEX: u64 = 2;
+const ARG_WRITE_BYTES: u64 = 4;
+const ARG_READ_GRANT: u64 = 4;
+const ARG_READ_LENGTH: u64 = 5;
+const ARG_TENANT_LENGTH: u64 = 4;
+const ARG_TENANT_SCHEMA: u64 = 5;
+const ARG_TENANT_TIMESTAMP: u64 = 6;
+const IMAGE_LEN_AFTER: u64 = 1;
+const IMAGE_RUNS_AFTER: u64 = 2;
+// The words of a recorded lease, in this order.
+const LEASE_ISSUER: u64 = 0;
+const LEASE_SERIAL: u64 = 1;
+const LEASE_SLOT: u64 = 2;
+const LEASE_PAYLOAD: u64 = 3;
+const LEASE_CAPACITY: u64 = 4;
+// The length of a session id in a row's first token: its mark and 16 hex digits.
+const SESSION_ID_BYTES: u64 = 17;
+const SESSION_MARK: u8 = 126;
+const HANDLE_MARK: u8 = 36;
+const TOKEN_SEPARATOR: u8 = 32;
+const DIGIT_ZERO: u64 = 48;
+const DECIMAL_BASE: u64 = 10;
+const NO_HANDLE: u64 = 18446744073709551615;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+// A memory image run in the recorded list of changes: u32 offset, u32 length, a kind byte, then the
+// bytes (kind 0) or the one byte to repeat (kind 1).
+const RUN_HEADER_BYTES: u64 = 9;
+const RUN_OFFSET_BYTES: u64 = 4;
+const RUN_FILL: u8 = 1;
+const BYTE_BITS: u64 = 8;
+const U32_BYTES: u64 = 4;
+
+// The words of a lease, a run, a grant and the metrics.
+const LEASE_WORDS: u64 = 5;
+const RUN_WORDS: u64 = 3;
+const GRANT_WORDS: u64 = 5;
+const METRICS_WORDS: u64 = 5;
+
+pub fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    w.try_get(i).unwrap_or(0)
+}
+
+pub fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    b.try_get(i).unwrap_or(0)
+}
+
+pub fn fnv(in b: Slice[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for i in 0..b.len() {
+        h = (h ^ widen_u64(byte_at(in b, i))) *% FNV_PRIME;
+    }
+    h
+}
+
+fn push_separator(inout got: ChunkSeq[u8]) {
+    if !got.is_empty() {
+        got.push(TOKEN_SEPARATOR);
+    }
+}
+
+// The decimal digits of a number, least significant first.
+fn reversed_digits(v: u64) -> ChunkSeq[u8] {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = v;
+    digits.push(wrapping_u8((rest % DECIMAL_BASE) +% DIGIT_ZERO));
+    rest = rest / DECIMAL_BASE;
+    while rest != 0 {
+        digits.push(wrapping_u8((rest % DECIMAL_BASE) +% DIGIT_ZERO));
+        rest = rest / DECIMAL_BASE;
+    }
+    digits
+}
+
+fn push_local(inout got: ChunkSeq[u8], v: u64) {
+    got.push(HANDLE_MARK);
+    let digits = reversed_digits(v);
+    let mut k = digits.len();
+    while k != 0 {
+        k = k -% 1;
+        got.push(byte_at(in digits.as_slice(), k));
+    }
+}
+
+pub fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+pub fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_words(in text[a..b])
+}
+
+pub fn arg_data(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_bytes(in text[a..b])
+}
+
+// The number a handle token (`$n`) names.
+fn arg_local(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    let mut v: u64 = 0;
+    for k in (a +% 1)..b {
+        v = (v *% DECIMAL_BASE) +% (widen_u64(byte_at(in text, k)) -% DIGIT_ZERO);
+    }
+    v
+}
+
+fn arg_lease(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> RingLease {
+    let w = arg_words(in text, in ix, c, i);
+    RingLease {
+        issuer: word_at(in w.as_slice(), LEASE_ISSUER),
+        serial: word_at(in w.as_slice(), LEASE_SERIAL),
+        slot: word_at(in w.as_slice(), LEASE_SLOT),
+        payload: word_at(in w.as_slice(), LEASE_PAYLOAD),
+        capacity: word_at(in w.as_slice(), LEASE_CAPACITY),
+    }
+}
+
+fn words3(a: u64, b: u64, c: u64) -> ChunkSeq[u64] {
+    let mut w = ChunkSeq::new[u64]();
+    w.push(a);
+    w.push(b);
+    w.push(c);
+    w
+}
+
+fn words5(a: u64, b: u64, c: u64, d: u64, e: u64) -> ChunkSeq[u64] {
+    let mut w = ChunkSeq::new[u64]();
+    w.push(a);
+    w.push(b);
+    w.push(c);
+    w.push(d);
+    w.push(e);
+    w
+}
+
+fn put_code(inout got: ChunkSeq[u8], code: u64) {
+    push_separator(inout got);
+    push_word(inout got, code);
+}
+
+fn put_word(inout got: ChunkSeq[u8], v: u64) {
+    push_separator(inout got);
+    push_word(inout got, v);
+}
+
+fn put_lease(inout got: ChunkSeq[u8], l: RingLease) {
+    let w = words5(l.issuer, l.serial, l.slot, l.payload, l.capacity);
+    push_separator(inout got);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_run(inout got: ChunkSeq[u8], r: WasmRun) {
+    let w = words3(r.status, r.value, r.consumed);
+    push_separator(inout got);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_grant(inout got: ChunkSeq[u8], g: PluginGrant) {
+    let w = words5(
+        widen_u64(g.ring_offset),
+        widen_u64(g.byte_len),
+        widen_u64(g.schema_id),
+        widen_u64(g.tenant_flags),
+        g.record_timestamp_ns,
+    );
+    push_separator(inout got);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_metrics(inout got: ChunkSeq[u8], m: FilterMetrics) {
+    let w = words5(m.udf_invocations, m.udf_traps, m.fuel_consumed, m.bytes_in, m.bytes_out);
+    push_separator(inout got);
+    push_words(inout got, in w.as_slice());
+}
+
+fn put_bytes(inout got: ChunkSeq[u8], in b: Slice[u8]) {
+    push_separator(inout got);
+    push_bytes(inout got, in b);
+}
+
+// ---------------------------------------------------------------------------
+// The session's tables
+// ---------------------------------------------------------------------------
+
+// The rings, tenant collections and memory images one session made, and the number each handle had
+// when it was recorded.
+pub struct Tables {
+    next: u64,
+    ring_at: ChunkSeq[u64],
+    rings: ChunkSeq[FilterRing],
+    tenant_at: ChunkSeq[u64],
+    tenants: ChunkSeq[TenantRings],
+    images: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub fn new_tables() -> Tables {
+    Tables {
+        next: 0,
+        ring_at: ChunkSeq::new[u64](),
+        rings: ChunkSeq::new[FilterRing](),
+        tenant_at: ChunkSeq::new[u64](),
+        tenants: ChunkSeq::new[TenantRings](),
+        images: reserved_images(),
+    }
+}
+
+// Image 0 is the empty slice a call passes when it has no image.
+fn reserved_images() -> ChunkSeq[ChunkSeq[u8]] {
+    let mut images = ChunkSeq::new[ChunkSeq[u8]]();
+    images.push(ChunkSeq::new[u8]());
+    images
+}
+
+// The position of the handle recorded as number `local`.
+fn position_of(in at: Slice[u64], local: u64) -> u64 {
+    let mut found = NO_HANDLE;
+    for k in 0..at.len() {
+        if word_at(in at, k) == local {
+            found = k;
+        }
+    }
+    found
+}
+
+// Image `id`, at least `len` bytes long and zero where it was never written.
+fn ensure_image(inout images: ChunkSeq[ChunkSeq[u8]], id: u64, len: u64) {
+    while images.len() <= id {
+        images.push(ChunkSeq::new[u8]());
+    }
+    if let Option::Some(img) = images.try_get_mut(id) {
+        while img.len() < len {
+            img.push(0);
+        }
+    }
+}
+
+// The runs of the recorded list applied to the image.
+fn apply_runs(inout img: ChunkSeq[u8], in runs: Slice[u8]) {
+    let mut at: u64 = 0;
+    while (at +% RUN_HEADER_BYTES) <= runs.len() {
+        let mut offset: u64 = 0;
+        let mut length: u64 = 0;
+        for k in 0..U32_BYTES {
+            offset = offset | (widen_u64(byte_at(in runs, at +% k)) <<% (k *% BYTE_BITS));
+            length = length
+                | (widen_u64(byte_at(in runs, (at +% RUN_OFFSET_BYTES) +% k)) <<% (k *% BYTE_BITS));
+        }
+        let kind = byte_at(in runs, at +% (2 *% RUN_OFFSET_BYTES));
+        at = at +% RUN_HEADER_BYTES;
+        if kind == RUN_FILL {
+            let fill = byte_at(in runs, at);
+            at = at +% 1;
+            for k in 0..length {
+                img.try_set(offset +% k, fill);
+            }
+        } else {
+            for k in 0..length {
+                img.try_set(offset +% k, byte_at(in runs, at +% k));
+            }
+            at = at +% length;
+        }
+    }
+}
+
+// Brings the image the call names to the state the test left it in: the recorded changes, applied.
+fn prepare_image(
+    inout images: ChunkSeq[ChunkSeq[u8]],
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    first: u64,
+) -> u64 {
+    let id = arg_word(in text, in ix, c, first);
+    let len = arg_word(in text, in ix, c, first +% IMAGE_LEN_AFTER);
+    ensure_image(inout images, id, len);
+    let runs = arg_data(in text, in ix, c, first +% IMAGE_RUNS_AFTER);
+    if let Option::Some(img) = images.try_get_mut(id) {
+        apply_runs(inout img, in runs.as_slice());
+    }
+    len
+}
+
+// The digest of the first `len` bytes of image `id`.
+fn image_digest(in images: Slice[ChunkSeq[u8]], id: u64, len: u64) -> u64 {
+    match images.try_get(id) {
+        Option::Some(img) => fnv(in img[0..len]),
+        Option::None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The library's answers, as results
+// ---------------------------------------------------------------------------
+
+pub fn try_filter_ring(
+    issuer: u64,
+    slots: u64,
+    slot_bytes: u64,
+    shared: bool,
+) -> Result[FilterRing, u64] {
+    handle Fail[u64] in {
+        Result::Ok[FilterRing, u64](wasm_filter_ring(issuer, slots, slot_bytes, shared))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FilterRing, u64](e),
+    }
+}
+
+pub fn try_add(
+    inout ring: FilterRing,
+    wasmi: bool,
+    tenant: u64,
+    in bytes: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64,
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        if wasmi {
+            Result::Ok[u64, u64](wasm_add_wasmi_filter(
+                inout ring,
+                tenant,
+                in bytes,
+                inout mem,
+                budget,
+            ))
+        } else {
+            Result::Ok[u64, u64](wasm_add_filter(inout ring, tenant, in bytes, inout mem, budget))
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+pub fn try_lease(inout ring: FilterRing, tenant: u64) -> Result[RingLease, u64] {
+    handle Fail[u64] in {
+        Result::Ok[RingLease, u64](wasm_lease_slot(inout ring, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RingLease, u64](e),
+    }
+}
+
+pub fn try_release(inout ring: FilterRing, tenant: u64, lease: RingLease) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_release_slot(inout ring, tenant, lease))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+pub fn try_publish(
+    in ring: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    inout mem: Slice[u8],
+    length: u32,
+    schema: u32,
+    flags: u32,
+    timestamp: u64,
+) -> Result[PluginGrant, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginGrant, u64](
+            wasm_publish_grant(in ring, tenant, lease, inout mem, length, schema, flags, timestamp),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginGrant, u64](e),
+    }
+}
+
+pub fn try_read_grant(
+    in ring: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    in mem: Slice[u8],
+) -> Result[PluginGrant, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginGrant, u64](wasm_read_grant(in ring, tenant, lease, in mem))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginGrant, u64](e),
+    }
+}
+
+pub fn try_metrics(in ring: FilterRing, tenant: u64) -> Result[FilterMetrics, u64] {
+    handle Fail[u64] in {
+        Result::Ok[FilterMetrics, u64](wasm_filter_metrics(in ring, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FilterMetrics, u64](e),
+    }
+}
+
+pub fn try_apply(
+    inout ring: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    inout mem: Slice[u8],
+    length: u64,
+    schema: u32,
+    timestamp: u64,
+) -> Result[WasmRun, u64] {
+    handle Fail[u64] in {
+        Result::Ok[WasmRun, u64](
+            wasm_apply_filter(inout ring, tenant, lease, inout mem, length, schema, timestamp),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[WasmRun, u64](e),
+    }
+}
+
+pub fn try_text(in text: Slice[u8]) -> Result[ChunkSeq[u8], u64] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](wasm_filter_text(in text))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], u64](e),
+    }
+}
+
+pub fn try_tenant_add(
+    inout rings: TenantRings,
+    wasmi: bool,
+    tenant: u64,
+    slots: u64,
+    slot_bytes: u64,
+    in bytes: Slice[u8],
+    budget: u64,
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        if wasmi {
+            Result::Ok[u64, u64](
+                wasm_tenant_add_wasmi(inout rings, tenant, slots, slot_bytes, in bytes, budget),
+            )
+        } else {
+            Result::Ok[u64, u64](
+                wasm_tenant_add(inout rings, tenant, slots, slot_bytes, in bytes, budget),
+            )
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+pub fn try_tenant_id(in rings: TenantRings, index: u64) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_tenant_id(in rings, index))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+pub fn try_tenant_metrics(in rings: TenantRings, tenant: u64) -> Result[FilterMetrics, u64] {
+    handle Fail[u64] in {
+        Result::Ok[FilterMetrics, u64](wasm_tenant_metrics(in rings, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FilterMetrics, u64](e),
+    }
+}
+
+pub fn try_tenant_free(in rings: TenantRings, tenant: u64) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_tenant_free(in rings, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+pub fn try_tenant_lease(inout rings: TenantRings, tenant: u64) -> Result[RingLease, u64] {
+    handle Fail[u64] in {
+        Result::Ok[RingLease, u64](wasm_tenant_lease(inout rings, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RingLease, u64](e),
+    }
+}
+
+pub fn try_tenant_release(
+    inout rings: TenantRings,
+    tenant: u64,
+    lease: RingLease,
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_tenant_release(inout rings, tenant, lease))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+pub fn try_tenant_write(
+    inout rings: TenantRings,
+    tenant: u64,
+    lease: RingLease,
+    in bytes: Slice[u8],
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        wasm_tenant_write(inout rings, tenant, lease, in bytes);
+        Result::Ok[u64, u64](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+pub fn try_tenant_read(
+    in rings: TenantRings,
+    tenant: u64,
+    lease: RingLease,
+    grant: bool,
+    inout bytes: Slice[u8],
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        wasm_tenant_read(in rings, tenant, lease, grant, inout bytes);
+        Result::Ok[u64, u64](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+pub fn try_tenant_grant(
+    in rings: TenantRings,
+    tenant: u64,
+    lease: RingLease,
+) -> Result[PluginGrant, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginGrant, u64](wasm_tenant_grant(in rings, tenant, lease))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginGrant, u64](e),
+    }
+}
+
+pub fn try_tenant_apply(
+    inout rings: TenantRings,
+    tenant: u64,
+    lease: RingLease,
+    length: u64,
+    schema: u32,
+    timestamp: u64,
+) -> Result[WasmRun, u64] {
+    handle Fail[u64] in {
+        Result::Ok[WasmRun, u64](wasm_tenant_apply(
+            inout rings,
+            tenant,
+            lease,
+            length,
+            schema,
+            timestamp,
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[WasmRun, u64](e),
+    }
+}
+
+pub fn try_tenant_remove(inout rings: TenantRings, tenant: u64) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_tenant_remove(inout rings, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The steps: one recorded call made again
+// ---------------------------------------------------------------------------
+
+const EXPORT_FILTER_BYTES: u64 = 6;
+
+// What a replayed call answered: whether it returned, and the text of its result or refusal.
+struct Outcome {
+    did_return: bool,
+    got: ChunkSeq[u8],
+}
+
+fn zeroed(len: u64) -> ChunkSeq[u8] {
+    let mut buffer = ChunkSeq::new[u8]();
+    for _ in 0..len {
+        buffer.push(0);
+    }
+    buffer
+}
+
+fn step_filter_ring(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout ring_at: ChunkSeq[u64],
+    inout rings: ChunkSeq[FilterRing],
+    inout next_handle: u64,
+) -> Outcome {
+    let issuer = arg_word(in text, in ix, c, ARG_ISSUER);
+    let slots = arg_word(in text, in ix, c, ARG_SLOTS);
+    let slot_bytes = arg_word(in text, in ix, c, ARG_SLOT_BYTES);
+    let shared = arg_word(in text, in ix, c, ARG_SHARED) != 0;
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    match try_filter_ring(issuer, slots, slot_bytes, shared) {
+        Result::Ok(ring) => {
+            let local = next_handle;
+            next_handle = next_handle +% 1;
+            push_local(inout got, local);
+            ring_at.push(local);
+            rings.push(sink ring);
+            did_return = true;
+        },
+        Result::Err(e) => put_code(inout got, e),
+    }
+    Outcome { did_return, got }
+}
+
+fn step_add(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout images: ChunkSeq[ChunkSeq[u8]],
+    in ring_at: Slice[u64],
+    inout rings: ChunkSeq[FilterRing],
+    wasmi: bool,
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let bytes = arg_data(in text, in ix, c, ARG_ADD_SOURCE);
+    let id = arg_word(in text, in ix, c, ARG_IMAGE);
+    let len = prepare_image(inout images, in text, in ix, c, ARG_IMAGE);
+    let budget = arg_word(in text, in ix, c, ARG_ADD_BUDGET);
+    let at = position_of(in ring_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(ring) = rings.try_get_mut(at) {
+        if let Option::Some(img) = images.try_get_mut(id) {
+            match try_add(
+                inout ring,
+                wasmi,
+                tenant,
+                in bytes.as_slice(),
+                inout img[0..len],
+                budget,
+            ) {
+                Result::Ok(count) => {
+                    put_word(inout got, count);
+                    did_return = true;
+                },
+                Result::Err(e) => put_code(inout got, e),
+            }
+        }
+    }
+    put_word(inout got, image_digest(in images.as_slice(), id, len));
+    Outcome { did_return, got }
+}
+
+fn step_lease(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in ring_at: Slice[u64],
+    inout rings: ChunkSeq[FilterRing],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let at = position_of(in ring_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(ring) = rings.try_get_mut(at) {
+        match try_lease(inout ring, tenant) {
+            Result::Ok(lease) => {
+                put_lease(inout got, lease);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_release(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in ring_at: Slice[u64],
+    inout rings: ChunkSeq[FilterRing],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let lease = arg_lease(in text, in ix, c, ARG_LEASE);
+    let at = position_of(in ring_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(ring) = rings.try_get_mut(at) {
+        match try_release(inout ring, tenant, lease) {
+            Result::Ok(free) => {
+                put_word(inout got, free);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_publish(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout images: ChunkSeq[ChunkSeq[u8]],
+    in ring_at: Slice[u64],
+    in rings: Slice[FilterRing],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let lease = arg_lease(in text, in ix, c, ARG_LEASE);
+    let id = arg_word(in text, in ix, c, ARG_IMAGE);
+    let len = prepare_image(inout images, in text, in ix, c, ARG_IMAGE);
+    let length = wrapping_u32(arg_word(in text, in ix, c, ARG_PUBLISH_LENGTH));
+    let schema = wrapping_u32(arg_word(in text, in ix, c, ARG_PUBLISH_SCHEMA));
+    let flags = wrapping_u32(arg_word(in text, in ix, c, ARG_PUBLISH_FLAGS));
+    let timestamp = arg_word(in text, in ix, c, ARG_PUBLISH_TIMESTAMP);
+    let at = position_of(in ring_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(ring) = rings.try_get(at) {
+        if let Option::Some(img) = images.try_get_mut(id) {
+            match try_publish(
+                in ring,
+                tenant,
+                lease,
+                inout img[0..len],
+                length,
+                schema,
+                flags,
+                timestamp,
+            ) {
+                Result::Ok(grant) => {
+                    put_grant(inout got, grant);
+                    did_return = true;
+                },
+                Result::Err(e) => put_code(inout got, e),
+            }
+        }
+    }
+    put_word(inout got, image_digest(in images.as_slice(), id, len));
+    Outcome { did_return, got }
+}
+
+fn step_read_grant(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout images: ChunkSeq[ChunkSeq[u8]],
+    in ring_at: Slice[u64],
+    in rings: Slice[FilterRing],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let lease = arg_lease(in text, in ix, c, ARG_LEASE);
+    let id = arg_word(in text, in ix, c, ARG_IMAGE);
+    let len = prepare_image(inout images, in text, in ix, c, ARG_IMAGE);
+    let at = position_of(in ring_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(ring) = rings.try_get(at) {
+        if let Option::Some(img) = images.try_get(id) {
+            match try_read_grant(in ring, tenant, lease, in img[0..len]) {
+                Result::Ok(grant) => {
+                    put_grant(inout got, grant);
+                    did_return = true;
+                },
+                Result::Err(e) => put_code(inout got, e),
+            }
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_filter_metrics(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in ring_at: Slice[u64],
+    in rings: Slice[FilterRing],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let at = position_of(in ring_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(ring) = rings.try_get(at) {
+        match try_metrics(in ring, tenant) {
+            Result::Ok(m) => {
+                put_metrics(inout got, m);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_apply(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout images: ChunkSeq[ChunkSeq[u8]],
+    in ring_at: Slice[u64],
+    inout rings: ChunkSeq[FilterRing],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let lease = arg_lease(in text, in ix, c, ARG_LEASE);
+    let id = arg_word(in text, in ix, c, ARG_IMAGE);
+    let len = prepare_image(inout images, in text, in ix, c, ARG_IMAGE);
+    let length = arg_word(in text, in ix, c, ARG_APPLY_LENGTH);
+    let schema = wrapping_u32(arg_word(in text, in ix, c, ARG_APPLY_SCHEMA));
+    let timestamp = arg_word(in text, in ix, c, ARG_APPLY_TIMESTAMP);
+    let at = position_of(in ring_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(ring) = rings.try_get_mut(at) {
+        if let Option::Some(img) = images.try_get_mut(id) {
+            match try_apply(
+                inout ring,
+                tenant,
+                lease,
+                inout img[0..len],
+                length,
+                schema,
+                timestamp,
+            ) {
+                Result::Ok(run) => {
+                    put_run(inout got, run);
+                    did_return = true;
+                },
+                Result::Err(e) => put_code(inout got, e),
+            }
+        }
+    }
+    put_word(inout got, image_digest(in images.as_slice(), id, len));
+    Outcome { did_return, got }
+}
+
+fn step_filter_text(in text: Slice[u8], in ix: Index, c: Call) -> Outcome {
+    let source = arg_data(in text, in ix, c, ARG_TEXT);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    match try_text(in source.as_slice()) {
+        Result::Ok(binary) => {
+            put_bytes(inout got, in binary.as_slice());
+            did_return = true;
+        },
+        Result::Err(e) => put_code(inout got, e),
+    }
+    Outcome { did_return, got }
+}
+
+fn step_validate_core(in text: Slice[u8], in ix: Index, c: Call) -> Outcome {
+    let bytes = arg_data(in text, in ix, c, ARG_CORE_BYTES);
+    let mut got = ChunkSeq::new[u8]();
+    put_word(inout got, wasm_validate_core(in bytes.as_slice()));
+    Outcome { did_return: true, got }
+}
+
+fn step_core(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout images: ChunkSeq[ChunkSeq[u8]],
+) -> Outcome {
+    let bytes = arg_data(in text, in ix, c, ARG_CORE_BYTES);
+    let export = arg_data(in text, in ix, c, ARG_CORE_EXPORT);
+    let args = arg_words(in text, in ix, c, ARG_CORE_ARGS);
+    let id = arg_word(in text, in ix, c, ARG_IMAGE);
+    let len = prepare_image(inout images, in text, in ix, c, ARG_IMAGE);
+    let budget = arg_word(in text, in ix, c, ARG_CORE_BUDGET);
+    let mut got = ChunkSeq::new[u8]();
+    if !export.as_slice().eq(in FILTER_EXPORT.as_bytes()) {
+        // No recorded row has a refusal without a code, so this matches none.
+        return Outcome { did_return: false, got };
+    }
+    if let Option::Some(img) = images.try_get_mut(id) {
+        let run = wasm_core(
+            in bytes.as_slice(),
+            in FILTER_EXPORT,
+            in args.as_slice(),
+            inout img[0..len],
+            budget,
+        );
+        put_run(inout got, run);
+    }
+    put_word(inout got, image_digest(in images.as_slice(), id, len));
+    Outcome { did_return: true, got }
+}
+
+fn step_tenant_rings(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout tenant_at: ChunkSeq[u64],
+    inout tenants: ChunkSeq[TenantRings],
+    inout next_handle: u64,
+) -> Outcome {
+    let issuer = arg_word(in text, in ix, c, ARG_ISSUER);
+    let mut got = ChunkSeq::new[u8]();
+    let rings = wasm_tenant_rings(issuer);
+    let local = next_handle;
+    next_handle = next_handle +% 1;
+    push_local(inout got, local);
+    tenant_at.push(local);
+    tenants.push(sink rings);
+    Outcome { did_return: true, got }
+}
+
+fn step_tenant_add(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    inout tenants: ChunkSeq[TenantRings],
+    wasmi: bool,
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let slots = arg_word(in text, in ix, c, ARG_SLOTS_OF_TENANT);
+    let slot_bytes = arg_word(in text, in ix, c, ARG_SLOT_BYTES_OF_TENANT);
+    let bytes = arg_data(in text, in ix, c, ARG_TENANT_SOURCE);
+    let budget = arg_word(in text, in ix, c, ARG_TENANT_BUDGET);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get_mut(at) {
+        match try_tenant_add(
+            inout rings,
+            wasmi,
+            tenant,
+            slots,
+            slot_bytes,
+            in bytes.as_slice(),
+            budget,
+        ) {
+            Result::Ok(count) => {
+                put_word(inout got, count);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_id(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    in tenants: Slice[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let index = arg_word(in text, in ix, c, ARG_TENANT_INDEX);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get(at) {
+        match try_tenant_id(in rings, index) {
+            Result::Ok(tenant) => {
+                put_word(inout got, tenant);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_metrics(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    in tenants: Slice[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get(at) {
+        match try_tenant_metrics(in rings, tenant) {
+            Result::Ok(m) => {
+                put_metrics(inout got, m);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_free(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    in tenants: Slice[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get(at) {
+        match try_tenant_free(in rings, tenant) {
+            Result::Ok(free) => {
+                put_word(inout got, free);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_lease(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    inout tenants: ChunkSeq[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get_mut(at) {
+        match try_tenant_lease(inout rings, tenant) {
+            Result::Ok(lease) => {
+                put_lease(inout got, lease);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_release(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    inout tenants: ChunkSeq[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let lease = arg_lease(in text, in ix, c, ARG_LEASE);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get_mut(at) {
+        match try_tenant_release(inout rings, tenant, lease) {
+            Result::Ok(free) => {
+                put_word(inout got, free);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_write(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    inout tenants: ChunkSeq[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let lease = arg_lease(in text, in ix, c, ARG_LEASE);
+    let bytes = arg_data(in text, in ix, c, ARG_WRITE_BYTES);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get_mut(at) {
+        match try_tenant_write(inout rings, tenant, lease, in bytes.as_slice()) {
+            Result::Ok(_) => {
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_read(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    in tenants: Slice[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let lease = arg_lease(in text, in ix, c, ARG_LEASE);
+    let grant = arg_word(in text, in ix, c, ARG_READ_GRANT) != 0;
+    let len = arg_word(in text, in ix, c, ARG_READ_LENGTH);
+    let at = position_of(in tenant_at, local);
+    let mut buffer = zeroed(len);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get(at) {
+        match try_tenant_read(in rings, tenant, lease, grant, inout buffer[0..len]) {
+            Result::Ok(_) => {
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    if did_return {
+        put_bytes(inout got, in buffer.as_slice());
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_grant(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    in tenants: Slice[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let lease = arg_lease(in text, in ix, c, ARG_LEASE);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get(at) {
+        match try_tenant_grant(in rings, tenant, lease) {
+            Result::Ok(grant) => {
+                put_grant(inout got, grant);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_apply(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    inout tenants: ChunkSeq[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let lease = arg_lease(in text, in ix, c, ARG_LEASE);
+    let length = arg_word(in text, in ix, c, ARG_TENANT_LENGTH);
+    let schema = wrapping_u32(arg_word(in text, in ix, c, ARG_TENANT_SCHEMA));
+    let timestamp = arg_word(in text, in ix, c, ARG_TENANT_TIMESTAMP);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get_mut(at) {
+        match try_tenant_apply(inout rings, tenant, lease, length, schema, timestamp) {
+            Result::Ok(run) => {
+                put_run(inout got, run);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+fn step_tenant_remove(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in tenant_at: Slice[u64],
+    inout tenants: ChunkSeq[TenantRings],
+) -> Outcome {
+    let local = arg_local(in text, in ix, c, ARG_HANDLE);
+    let tenant = arg_word(in text, in ix, c, ARG_TENANT);
+    let at = position_of(in tenant_at, local);
+    let mut got = ChunkSeq::new[u8]();
+    let mut did_return = false;
+    if let Option::Some(rings) = tenants.try_get_mut(at) {
+        match try_tenant_remove(inout rings, tenant) {
+            Result::Ok(leaked) => {
+                put_word(inout got, leaked);
+                did_return = true;
+            },
+            Result::Err(e) => put_code(inout got, e),
+        }
+    }
+    Outcome { did_return, got }
+}
+
+// ---------------------------------------------------------------------------
+// The session driver
+// ---------------------------------------------------------------------------
+
+fn is_session_row(in text: Slice[u8], c: Call) -> bool {
+    let (a, b) = name(in text, c);
+    match text.try_get(a) {
+        Option::Some(x) => x == SESSION_MARK && b >= (a +% SESSION_ID_BYTES),
+        Option::None => false,
+    }
+}
+
+fn slot_of(in function: Slice[u8]) -> u64 {
+    if function.eq(in FN_FILTER_RING.as_bytes()) {
+        return SLOT_FILTER_RING;
+    }
+    if function.eq(in FN_ADD_FILTER.as_bytes()) {
+        return SLOT_ADD_FILTER;
+    }
+    if function.eq(in FN_ADD_WASMI_FILTER.as_bytes()) {
+        return SLOT_ADD_WASMI_FILTER;
+    }
+    if function.eq(in FN_LEASE_SLOT.as_bytes()) {
+        return SLOT_LEASE_SLOT;
+    }
+    if function.eq(in FN_RELEASE_SLOT.as_bytes()) {
+        return SLOT_RELEASE_SLOT;
+    }
+    if function.eq(in FN_PUBLISH_GRANT.as_bytes()) {
+        return SLOT_PUBLISH_GRANT;
+    }
+    if function.eq(in FN_READ_GRANT.as_bytes()) {
+        return SLOT_READ_GRANT;
+    }
+    if function.eq(in FN_FILTER_METRICS.as_bytes()) {
+        return SLOT_FILTER_METRICS;
+    }
+    if function.eq(in FN_APPLY_FILTER.as_bytes()) {
+        return SLOT_APPLY_FILTER;
+    }
+    if function.eq(in FN_FILTER_TEXT.as_bytes()) {
+        return SLOT_FILTER_TEXT;
+    }
+    if function.eq(in FN_VALIDATE_CORE.as_bytes()) {
+        return SLOT_VALIDATE_CORE;
+    }
+    if function.eq(in FN_CORE.as_bytes()) {
+        return SLOT_CORE;
+    }
+    if function.eq(in FN_TENANT_RINGS.as_bytes()) {
+        return SLOT_TENANT_RINGS;
+    }
+    if function.eq(in FN_TENANT_ADD.as_bytes()) {
+        return SLOT_TENANT_ADD;
+    }
+    if function.eq(in FN_TENANT_ADD_WASMI.as_bytes()) {
+        return SLOT_TENANT_ADD_WASMI;
+    }
+    if function.eq(in FN_TENANT_ID.as_bytes()) {
+        return SLOT_TENANT_ID;
+    }
+    if function.eq(in FN_TENANT_METRICS.as_bytes()) {
+        return SLOT_TENANT_METRICS;
+    }
+    if function.eq(in FN_TENANT_FREE.as_bytes()) {
+        return SLOT_TENANT_FREE;
+    }
+    if function.eq(in FN_TENANT_LEASE.as_bytes()) {
+        return SLOT_TENANT_LEASE;
+    }
+    if function.eq(in FN_TENANT_RELEASE.as_bytes()) {
+        return SLOT_TENANT_RELEASE;
+    }
+    if function.eq(in FN_TENANT_WRITE.as_bytes()) {
+        return SLOT_TENANT_WRITE;
+    }
+    if function.eq(in FN_TENANT_READ.as_bytes()) {
+        return SLOT_TENANT_READ;
+    }
+    if function.eq(in FN_TENANT_GRANT.as_bytes()) {
+        return SLOT_TENANT_GRANT;
+    }
+    if function.eq(in FN_TENANT_APPLY.as_bytes()) {
+        return SLOT_TENANT_APPLY;
+    }
+    if function.eq(in FN_TENANT_REMOVE.as_bytes()) {
+        return SLOT_TENANT_REMOVE;
+    }
+    NO_SLOT
+}
+
+// Makes the recorded call again inside its session.
+fn step_call(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables, slot: u64) -> Outcome {
+    if slot == SLOT_FILTER_RING {
+        return step_filter_ring(in text, in ix, c, inout t.ring_at, inout t.rings, inout t.next);
+    }
+    if slot == SLOT_ADD_FILTER {
+        return step_add(
+            in text,
+            in ix,
+            c,
+            inout t.images,
+            in t.ring_at.as_slice(),
+            inout t.rings,
+            false,
+        );
+    }
+    if slot == SLOT_ADD_WASMI_FILTER {
+        return step_add(
+            in text,
+            in ix,
+            c,
+            inout t.images,
+            in t.ring_at.as_slice(),
+            inout t.rings,
+            true,
+        );
+    }
+    if slot == SLOT_LEASE_SLOT {
+        return step_lease(in text, in ix, c, in t.ring_at.as_slice(), inout t.rings);
+    }
+    if slot == SLOT_RELEASE_SLOT {
+        return step_release(in text, in ix, c, in t.ring_at.as_slice(), inout t.rings);
+    }
+    if slot == SLOT_PUBLISH_GRANT {
+        return step_publish(
+            in text,
+            in ix,
+            c,
+            inout t.images,
+            in t.ring_at.as_slice(),
+            in t.rings.as_slice(),
+        );
+    }
+    if slot == SLOT_READ_GRANT {
+        return step_read_grant(
+            in text,
+            in ix,
+            c,
+            inout t.images,
+            in t.ring_at.as_slice(),
+            in t.rings.as_slice(),
+        );
+    }
+    if slot == SLOT_FILTER_METRICS {
+        return step_filter_metrics(
+            in text,
+            in ix,
+            c,
+            in t.ring_at.as_slice(),
+            in t.rings.as_slice(),
+        );
+    }
+    if slot == SLOT_APPLY_FILTER {
+        return step_apply(
+            in text,
+            in ix,
+            c,
+            inout t.images,
+            in t.ring_at.as_slice(),
+            inout t.rings,
+        );
+    }
+    if slot == SLOT_FILTER_TEXT {
+        return step_filter_text(in text, in ix, c);
+    }
+    if slot == SLOT_VALIDATE_CORE {
+        return step_validate_core(in text, in ix, c);
+    }
+    if slot == SLOT_CORE {
+        return step_core(in text, in ix, c, inout t.images);
+    }
+    if slot == SLOT_TENANT_RINGS {
+        return step_tenant_rings(
+            in text,
+            in ix,
+            c,
+            inout t.tenant_at,
+            inout t.tenants,
+            inout t.next,
+        );
+    }
+    if slot == SLOT_TENANT_ADD {
+        return step_tenant_add(
+            in text,
+            in ix,
+            c,
+            in t.tenant_at.as_slice(),
+            inout t.tenants,
+            false,
+        );
+    }
+    if slot == SLOT_TENANT_ADD_WASMI {
+        return step_tenant_add(in text, in ix, c, in t.tenant_at.as_slice(), inout t.tenants, true);
+    }
+    if slot == SLOT_TENANT_ID {
+        return step_tenant_id(
+            in text,
+            in ix,
+            c,
+            in t.tenant_at.as_slice(),
+            in t.tenants.as_slice(),
+        );
+    }
+    if slot == SLOT_TENANT_METRICS {
+        return step_tenant_metrics(
+            in text,
+            in ix,
+            c,
+            in t.tenant_at.as_slice(),
+            in t.tenants.as_slice(),
+        );
+    }
+    if slot == SLOT_TENANT_FREE {
+        return step_tenant_free(
+            in text,
+            in ix,
+            c,
+            in t.tenant_at.as_slice(),
+            in t.tenants.as_slice(),
+        );
+    }
+    if slot == SLOT_TENANT_LEASE {
+        return step_tenant_lease(in text, in ix, c, in t.tenant_at.as_slice(), inout t.tenants);
+    }
+    if slot == SLOT_TENANT_RELEASE {
+        return step_tenant_release(in text, in ix, c, in t.tenant_at.as_slice(), inout t.tenants);
+    }
+    if slot == SLOT_TENANT_WRITE {
+        return step_tenant_write(in text, in ix, c, in t.tenant_at.as_slice(), inout t.tenants);
+    }
+    if slot == SLOT_TENANT_READ {
+        return step_tenant_read(
+            in text,
+            in ix,
+            c,
+            in t.tenant_at.as_slice(),
+            in t.tenants.as_slice(),
+        );
+    }
+    if slot == SLOT_TENANT_GRANT {
+        return step_tenant_grant(
+            in text,
+            in ix,
+            c,
+            in t.tenant_at.as_slice(),
+            in t.tenants.as_slice(),
+        );
+    }
+    if slot == SLOT_TENANT_APPLY {
+        return step_tenant_apply(in text, in ix, c, in t.tenant_at.as_slice(), inout t.tenants);
+    }
+    if slot == SLOT_TENANT_REMOVE {
+        return step_tenant_remove(in text, in ix, c, in t.tenant_at.as_slice(), inout t.tenants);
+    }
+    Outcome { did_return: false, got: ChunkSeq::new[u8]() }
+}
+
+// How many calls of each function a replay made.
+pub fn new_counts() -> ChunkSeq[u64] {
+    let mut counts = ChunkSeq::new[u64]();
+    for _ in 0..SLOT_COUNT {
+        counts.push(0);
+    }
+    counts
+}
+
+fn bump(inout counts: ChunkSeq[u64], slot: u64) {
+    if let Option::Some(n) = counts.try_get_mut(slot) {
+        n = n +% 1;
+    }
+}
+
+// The calls of a function a replay made, by the slot of the function.
+pub fn count_of(in counts: Slice[u64], slot: u64) -> u64 {
+    word_at(in counts, slot)
+}
+
+// Replays every recorded call, a session's calls in order on fresh tables. All must match.
+pub fn replay(in text: Slice[u8], in ix: Index, inout counts: ChunkSeq[u64]) -> bool {
+    let mut t = new_tables();
+    let mut last_a: u64 = 0;
+    let mut last_b: u64 = 0;
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if !is_session_row(in text, c) {
+            all_match = false;
+            continue;
+        }
+        let (a, _) = name(in text, c);
+        let end = a +% SESSION_ID_BYTES;
+        if !text[last_a..last_b].eq(in text[a..end]) {
+            t = new_tables();
+            last_a = a;
+            last_b = end;
+        }
+        let (fa, fb) = arg(in text, in ix, c, ARG_FUNCTION);
+        let slot = slot_of(in text[fa..fb]);
+        if slot == NO_SLOT {
+            all_match = false;
+            continue;
+        }
+        bump(inout counts, slot);
+        let o = step_call(in text, in ix, c, inout t, slot);
+        all_match = matches(in text, in ix, c, o.did_return, in o.got.as_slice()) && all_match;
+    }
+    all_match
+}
+
+pub use self::fuel::{replay_fuel, FuelCounts};
+pub use self::support::{
+    FILTER_RECORD_BYTES,
+    FILTER_THRESHOLD_WAT,
+    FILTER_EVEN_DOUBLE_WAT,
+    zero_image,
+    put_u64,
+    get_u64,
+    put_record,
+    record_is,
+    same_bytes,
+};

@@ -1,0 +1,314 @@
+// Live checks of @vesper/ignis-vulkan-stream. Each failed check prints its
+// name and the program exits 0 only when every check passed. Registered page
+// reads need reserved 2 MiB huge pages; without them that part is skipped and
+// says so.
+use @vesper-std/fs::{IoError, remove_staged, write_path, write_stdout};
+use @vesper/ignis-vulkan-scene::data::{Instance, Scene, SceneIds, Vec3, scene_ids};
+use @vesper/ignis-vulkan-stream::stream::{
+    AssetStream,
+    LoadedPage,
+    LoadedScene,
+    Page,
+    StreamError,
+    asset_stream,
+    asset_stream_fixed,
+    stream_cancel,
+    stream_close,
+    stream_error_message,
+    stream_pending,
+    stream_poll,
+    stream_report,
+    stream_request,
+    stream_request_page,
+};
+use @vesper/pulse::{DriverKind, Preference, RequestId, io_close_fd};
+
+const EXIT_OK: i64 = 0;
+const EXIT_FAILED: i64 = 1;
+const OPEN_READ_ONLY: i32 = 0;
+const SCENE_FILE: Str = "/tmp/ignis-stream-probe-scene";
+const PAGE_FILE: Str = "/tmp/ignis-stream-probe-page";
+const CAPACITY: u32 = 2;
+// Bytes ahead of the triangle in the scene file.
+const PREFIX_BYTES: u64 = 5;
+// The vertices and albedo of one packed triangle.
+const TRIANGLE_FLOATS: u64 = 12;
+const PAGE_INPUT: u64 = 256;
+const PAGE_DECODED: u32 = 48;
+// More pages than a page driver registers.
+const TOO_MANY_PAGES: u32 = 257;
+const PATTERN_STEP: u64 = 7;
+const LAST_OFFSET: u64 = 0xffffffffffffffff;
+
+fn say(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in text.as_bytes());
+        write_stdout(in "\n".as_bytes());
+    } with {
+        return status => status,
+        raise(_, _) => {},
+    }
+}
+
+fn check(passed: bool, in name: Str, inout failures: u64) eff [Ffi[StdFs]] {
+    if !passed {
+        say(name);
+        failures = failures +% 1;
+    }
+}
+
+// Write `data` to the scratch file at `path` and open it, with its name
+// already removed.
+fn scratch(in path: Slice[u8], in data: Slice[u8]) -> i32
+    eff [Fail[IoError], Ffi[StdFs], Ffi[ProbeLibC]] {
+    write_path(in path, in data);
+    let opened = match ProbeLibC::open(in path, OPEN_READ_ONLY, 0) {
+        Result::Ok((fd, _)) => fd,
+        Result::Err(_) => -1,
+    };
+    remove_staged(in path);
+    opened
+}
+
+fn scene_file() -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    data.resize(PREFIX_BYTES, 0);
+    for i in 0..TRIANGLE_FLOATS {
+        let at = data.len();
+        data.resize(at +% 4, 0);
+        data.try_write_u32_le(at, to_bits_f32(if i % 2 == 0 { 0.5 } else { 0.25 }));
+    }
+    data
+}
+
+fn page_file() -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    for i in 0..PAGE_INPUT {
+        data.push(wrapping_u8(i *% PATTERN_STEP));
+    }
+    data
+}
+
+fn wall() -> ChunkSeq[Instance] {
+    let still = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let mut instances = ChunkSeq::new[Instance]();
+    instances
+        .push(Instance { position: still, velocity: still, first: 0, count: 1, occluder: true });
+    instances
+}
+
+fn refused(result: Result[RequestId, StreamError], in message: Str) -> bool {
+    match result {
+        Result::Ok(_) => false,
+        Result::Err(error) => stream_error_message(error) == message,
+    }
+}
+
+fn id_of(result: Result[RequestId, StreamError]) -> u64 {
+    match result {
+        Result::Ok(id) => id.bits,
+        Result::Err(_) => 0,
+    }
+}
+
+// What the scene completions of one scenario showed.
+copy struct Seen {
+    short: bool,
+    valid: bool,
+    wrong: bool,
+}
+
+// Note what the completions of one poll showed, taking each.
+fn record(inout completed: ChunkSeq[LoadedScene], short: u64, valid: u64, inout seen: Seen) {
+    loop {
+        let item = match completed.pop() {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        match item.result {
+            Result::Ok(scene) => {
+                if item.id.bits == valid && scene.triangles == 1 && scene.instances == 1 {
+                    seen.valid = true;
+                } else {
+                    seen.wrong = true;
+                }
+            }
+            Result::Err(error) => {
+                if item.id.bits == short && stream_error_message(error) == "short asset read" {
+                    seen.short = true;
+                } else {
+                    seen.wrong = true;
+                }
+            }
+        }
+    }
+}
+
+// A refused range, a short file, a full stream and a read that outlives the
+// caller's descriptor.
+fn scene_reads(inout stream: AssetStream, inout ids: SceneIds, inout failures: u64)
+    eff [Fail[IoError], Ffi[StdFs], Ffi[ProbeLibC], Ffi[PulseSys]] {
+    let data = scene_file();
+    let fd = scratch(in SCENE_FILE.as_bytes(), in data.as_slice());
+    let instances = wall();
+    let far = stream_request(inout stream, fd, LAST_OFFSET, 1, in instances.as_slice());
+    check(refused(far, "scene file range"), "offset past the file range", inout failures);
+    let empty = stream_request(inout stream, fd, 0, 0, in instances.as_slice());
+    check(refused(empty, "scene dimensions"), "scene with no triangles", inout failures);
+    let short = id_of(stream_request(inout stream, fd, PREFIX_BYTES, 2, in instances.as_slice()));
+    let valid = id_of(stream_request(inout stream, fd, PREFIX_BYTES, 1, in instances.as_slice()));
+    check(short != 0 && valid != 0 && short != valid, "two reads accepted", inout failures);
+    let third = stream_request(inout stream, fd, PREFIX_BYTES, 1, in instances.as_slice());
+    check(refused(third, "asset stream is busy"), "full stream", inout failures);
+    check(stream_pending(in stream) == 2, "two reads pending", inout failures);
+    let mut seen = Seen { short: false, valid: false, wrong: false };
+    loop {
+        if stream_pending(in stream) == 0 {
+            break;
+        }
+        let mut batch = stream_poll(inout stream, true, inout ids);
+        if batch.error.is_some() {
+            seen.wrong = true;
+            break;
+        }
+        record(inout batch.completed, short, valid, inout seen);
+    }
+    check(seen.short && seen.valid && !seen.wrong, "short and complete reads", inout failures);
+    let retry = id_of(stream_request(inout stream, fd, PREFIX_BYTES, 1, in instances.as_slice()));
+    io_close_fd(fd);
+    let mut again = Seen { short: false, valid: false, wrong: false };
+    let mut batch = stream_poll(inout stream, true, inout ids);
+    record(inout batch.completed, 0, retry, inout again);
+    check(again.valid && !again.wrong, "read after the descriptor closed", inout failures);
+    let unknown = stream_cancel(inout stream, RequestId { bits: retry });
+    match unknown {
+        Result::Ok(cancelled) => check(!cancelled, "cancel a finished read", inout failures),
+        Result::Err(_) => check(false, "cancel a finished read", inout failures),
+    }
+}
+
+fn page_matches(inout pages: ChunkSeq[LoadedPage], id: u64, in data: Slice[u8]) -> bool {
+    if pages.len() != 1 {
+        return false;
+    }
+    let mut matched = false;
+    loop {
+        let item = match pages.pop() {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        match item.result {
+            Result::Ok(page) => {
+                matched = item.id.bits == id
+                    && page.decoded_bytes == widen_u64(PAGE_DECODED)
+                    && page.bytes.len() == data.len();
+                for i in 0..page.bytes.len() {
+                    matched = matched && page.bytes.try_get(i) == data.try_get(i);
+                }
+            }
+            Result::Err(_) => {}
+        }
+    }
+    matched
+}
+
+fn page_reads(inout stream: AssetStream, inout ids: SceneIds, inout failures: u64)
+    eff [Fail[IoError], Ffi[StdFs], Ffi[ProbeLibC], Ffi[PulseSys]] {
+    let data = page_file();
+    let fd = scratch(in PAGE_FILE.as_bytes(), in data.as_slice());
+    let input = wrapping_u32(PAGE_INPUT);
+    let tiny = stream_request_page(inout stream, fd, 0, 1, PAGE_DECODED);
+    check(refused(tiny, "GDeflate page extent"), "page too small", inout failures);
+    let _cut = stream_request_page(inout stream, fd, 1, input, PAGE_DECODED);
+    let batch = stream_poll(inout stream, true, inout ids);
+    let mut short = false;
+    for item in batch.pages {
+        match item.result {
+            Result::Ok(_) => {}
+            Result::Err(error) => {
+                short = stream_error_message(error) == "short asset read";
+            }
+        }
+    }
+    check(short, "page past the end", inout failures);
+    let id = id_of(stream_request_page(inout stream, fd, 0, input, PAGE_DECODED));
+    io_close_fd(fd);
+    let mut done = stream_poll(inout stream, true, inout ids);
+    check(page_matches(inout done.pages, id, in data.as_slice()), "whole page", inout failures);
+}
+
+fn scenario(sink stream: AssetStream, inout ids: SceneIds, inout failures: u64)
+    eff [Fail[IoError], Ffi[StdFs], Ffi[ProbeLibC], Ffi[PulseSys]] {
+    scene_reads(inout stream, inout ids, inout failures);
+    page_reads(inout stream, inout ids, inout failures);
+    stream_close(sink stream);
+}
+
+fn driver_name(kind: DriverKind) -> Str {
+    match kind {
+        DriverKind::IoUring => "  driver io_uring",
+        DriverKind::Epoll => "  driver epoll",
+        _ => "  driver unknown",
+    }
+}
+
+fn with_driver(preference: Preference, in name: Str, inout ids: SceneIds, inout failures: u64)
+    eff [Fail[IoError], Ffi[StdFs], Ffi[ProbeLibC], Ffi[PulseSys]] {
+    match asset_stream(CAPACITY, preference) {
+        Result::Ok(stream) => {
+            say(name);
+            let report = stream_report(in stream);
+            say(driver_name(report.selected));
+            scenario(sink stream, inout ids, inout failures);
+        }
+        Result::Err(_) => check(false, "stream did not open", inout failures),
+    }
+}
+
+fn run() -> bool eff [Fail[IoError], Ffi[StdFs], Ffi[ProbeLibC], Ffi[PulseSys]] {
+    let mut failures: u64 = 0;
+    let mut ids = scene_ids();
+    match asset_stream(0, Preference::Auto) {
+        Result::Ok(stream) => {
+            check(false, "empty stream accepted", inout failures);
+            stream_close(sink stream);
+        }
+        Result::Err(_) => {}
+    }
+    with_driver(Preference::Auto, "reads with the preferred driver", inout ids, inout failures);
+    with_driver(Preference::Only(DriverKind::Epoll), "reads with epoll", inout ids, inout failures);
+    match asset_stream_fixed(TOO_MANY_PAGES) {
+        Result::Ok(stream) => {
+            check(false, "too many pages accepted", inout failures);
+            stream_close(sink stream);
+        }
+        Result::Err(_) => {}
+    }
+    match asset_stream_fixed(CAPACITY) {
+        Result::Ok(stream) => {
+            say("reads with registered pages");
+            scenario(sink stream, inout ids, inout failures);
+        }
+        Result::Err(_) => say("registered pages unavailable: skipped"),
+    }
+    failures == 0
+}
+
+fn main() -> i64 eff [Ffi[StdFs], Ffi[ProbeLibC], Ffi[PulseSys]] {
+    handle Fail[IoError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                if run() { EXIT_OK } else { EXIT_FAILED }
+            } with {
+                return status => status,
+                raise(_, _) => EXIT_FAILED,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => EXIT_FAILED,
+        }
+    } with {
+        return status => status,
+        raise(_, _) => EXIT_FAILED,
+    }
+}

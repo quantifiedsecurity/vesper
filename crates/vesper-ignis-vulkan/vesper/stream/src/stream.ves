@@ -1,0 +1,507 @@
+// The stream over Pulse's Linux completion drivers. With `Preference::Auto`
+// it takes io_uring and falls back to epoll, which reads regular files at
+// once.
+use @vesper/ignis-vulkan-scene::config::{MAX_INSTANCES, MAX_TRIANGLES, PACKED_TRIANGLE_BYTES};
+use @vesper/ignis-vulkan-scene::data::{Instance, Scene, SceneIds, scene_read};
+use @vesper/ignis-vulkan-scene::error::SceneError;
+use @vesper/pulse::{
+    DriverKind,
+    EpollDriver,
+    IoCompletion,
+    Operation,
+    Preference,
+    RequestId,
+    UringDriver,
+    epoll_driver_cancel,
+    epoll_driver_close,
+    epoll_driver_new,
+    epoll_driver_poll,
+    epoll_driver_submit,
+    io_close_fd,
+    io_duplicate_fd,
+    uring_driver_cancel,
+    uring_driver_close,
+    uring_driver_new,
+    uring_driver_new_pages,
+    uring_driver_poll,
+    uring_driver_submit,
+};
+
+// A raw GDeflate page decodes to at most `GDEFLATE_PAGE_BYTES`. Its
+// compressed form is whole words, at least one per lane of the decoder and at
+// most twice the decoded page.
+pub const GDEFLATE_PAGE_BYTES: u64 = 65536;
+const GDEFLATE_WORD_BYTES: u64 = 4;
+const GDEFLATE_LANES: u64 = 32;
+const GDEFLATE_MIN_INPUT: u64 = GDEFLATE_WORD_BYTES * GDEFLATE_LANES;
+const GDEFLATE_MAX_INPUT: u64 = GDEFLATE_PAGE_BYTES * 2;
+// The largest offset a file read may end at.
+const MAX_FILE_END: u64 = 0x7fff_ffff_ffff_ffff;
+
+pub copy enum StreamError {
+    // A stream needs room for at least one read.
+    EmptyStream,
+    // The preferred driver is not a Linux driver.
+    ForeignDriver,
+    // The errno, or a Pulse `io_error_*` code.
+    ReadFailed(u32),
+    // Every read the stream holds is outstanding; poll and retry.
+    StreamBusy,
+    SceneSize,
+    PageExtent,
+    // The file ended before the requested bytes.
+    ShortRead,
+    FileRange,
+    SceneRejected(SceneError),
+}
+
+pub fn stream_error_message(error: StreamError) -> Str {
+    match error {
+        StreamError::EmptyStream => "empty asset stream",
+        StreamError::ForeignDriver => "driver unavailable on this system",
+        StreamError::ReadFailed(_) => "asset read failed",
+        StreamError::StreamBusy => "asset stream is busy",
+        StreamError::SceneSize => "scene dimensions",
+        StreamError::PageExtent => "GDeflate page extent",
+        StreamError::ShortRead => "short asset read",
+        StreamError::FileRange => "scene file range",
+        StreamError::SceneRejected(_) => "scene rejected",
+    }
+}
+
+// Which driver serves the stream. `skipped_errno` is why io_uring was passed
+// over, or 0.
+pub copy struct StreamReport {
+    pub selected: DriverKind,
+    pub preference: Preference,
+    pub skipped_errno: u32,
+}
+
+// One fully read compressed page.
+pub struct Page {
+    pub bytes: ChunkSeq[u8],
+    pub decoded_bytes: u64,
+}
+
+pub struct LoadedScene {
+    pub id: RequestId,
+    pub result: Result[Scene, StreamError],
+}
+
+pub struct LoadedPage {
+    pub id: RequestId,
+    pub result: Result[Page, StreamError],
+}
+
+// The completions of one poll, in completion order. A driver error still
+// carries every completion that was collected.
+pub struct LoadBatch {
+    pub completed: ChunkSeq[LoadedScene],
+    pub pages: ChunkSeq[LoadedPage],
+    pub error: Option[StreamError],
+}
+
+// An outstanding read. A scene read owns `count` instances of the stream's
+// instance list from `first`; a page read has `decoded` bytes to decode.
+copy struct PendingRead {
+    id: RequestId,
+    fd: i32,
+    bytes: u64,
+    page: bool,
+    first: u64,
+    count: u64,
+    triangles: u32,
+    decoded: u64,
+}
+
+// Exactly one of `uring` and `epoll` holds a driver.
+pub struct AssetStream {
+    uring: ChunkSeq[UringDriver],
+    epoll: ChunkSeq[EpollDriver],
+    report: StreamReport,
+    capacity: u64,
+    pending: ChunkSeq[PendingRead],
+    instances: ChunkSeq[Instance],
+}
+
+fn assembled(
+    sink uring: ChunkSeq[UringDriver],
+    sink epoll: ChunkSeq[EpollDriver],
+    report: StreamReport,
+    capacity: u64,
+) -> AssetStream {
+    AssetStream {
+        uring,
+        epoll,
+        report,
+        capacity,
+        pending: ChunkSeq::new[PendingRead](),
+        instances: ChunkSeq::new[Instance](),
+    }
+}
+
+fn over_uring(sink driver: UringDriver, preference: Preference, capacity: u64) -> AssetStream {
+    let mut uring = ChunkSeq::new[UringDriver]();
+    uring.push(sink driver);
+    let report = StreamReport { selected: DriverKind::IoUring, preference, skipped_errno: 0 };
+    assembled(sink uring, ChunkSeq::new[EpollDriver](), report, capacity)
+}
+
+fn over_epoll(
+    capacity: u32,
+    preference: Preference,
+    skipped_errno: u32,
+) -> Result[AssetStream, StreamError] eff [Ffi[PulseSys]] {
+    let driver = match epoll_driver_new(capacity) {
+        Result::Ok(d) => d,
+        Result::Err(e) => return Result::Err(StreamError::ReadFailed(e)),
+    };
+    let mut epoll = ChunkSeq::new[EpollDriver]();
+    epoll.push(sink driver);
+    let report = StreamReport { selected: DriverKind::Epoll, preference, skipped_errno };
+    Result::Ok(assembled(ChunkSeq::new[UringDriver](), sink epoll, report, widen_u64(capacity)))
+}
+
+// A stream of at most `capacity` outstanding reads over the preferred driver.
+pub fn asset_stream(capacity: u32, preference: Preference) -> Result[AssetStream, StreamError]
+    eff [Ffi[PulseSys]] {
+    if capacity == 0 {
+        return Result::Err(StreamError::EmptyStream);
+    }
+    match preference {
+        Preference::Auto => match uring_driver_new(capacity) {
+            Result::Ok(d) => Result::Ok(over_uring(sink d, preference, widen_u64(capacity))),
+            Result::Err(e) => over_epoll(capacity, preference, e),
+        },
+        Preference::Only(kind) => match kind {
+            DriverKind::IoUring => match uring_driver_new(capacity) {
+                Result::Ok(d) => Result::Ok(over_uring(sink d, preference, widen_u64(capacity))),
+                Result::Err(e) => Result::Err(StreamError::ReadFailed(e)),
+            },
+            DriverKind::Epoll => over_epoll(capacity, preference, 0),
+            _ => Result::Err(StreamError::ForeignDriver),
+        },
+    }
+}
+
+// Require io_uring reads into registered 2 MiB hugetlb pages, one per
+// outstanding read. Unlike `Auto`, this reports the OS error when the host
+// cannot honour that.
+pub fn asset_stream_fixed(capacity: u32) -> Result[AssetStream, StreamError] eff [Ffi[PulseSys]] {
+    if capacity == 0 {
+        return Result::Err(StreamError::EmptyStream);
+    }
+    match uring_driver_new_pages(capacity) {
+        Result::Ok(d) => {
+            let preference = Preference::Only(DriverKind::IoUring);
+            Result::Ok(over_uring(sink d, preference, widen_u64(capacity)))
+        }
+        Result::Err(e) => Result::Err(StreamError::ReadFailed(e)),
+    }
+}
+
+pub fn stream_report(in stream: AssetStream) -> StreamReport {
+    stream.report
+}
+
+pub fn stream_pending(in stream: AssetStream) -> u64 {
+    stream.pending.len()
+}
+
+fn submit_read(
+    inout stream: AssetStream,
+    fd: i32,
+    in buffer: Slice[u8],
+    offset: u64,
+) -> Result[RequestId, u32] eff [Ffi[PulseSys]] {
+    match stream.uring.try_get_mut(0) {
+        Option::Some(driver) => {
+            return uring_driver_submit(inout driver, fd, Operation::Read, in buffer, offset, 0);
+        }
+        Option::None => {}
+    }
+    match stream.epoll.try_get_mut(0) {
+        Option::Some(driver) => {
+            return epoll_driver_submit(inout driver, fd, Operation::Read, in buffer, offset, 0);
+        }
+        Option::None => {}
+    }
+    // Unreachable: a stream always holds one driver.
+    Result::Err(0)
+}
+
+// Start a read of `read.bytes` bytes of `fd` at `offset` and record it.
+fn start(
+    inout stream: AssetStream,
+    fd: i32,
+    offset: u64,
+    read: PendingRead,
+) -> Result[RequestId, StreamError] eff [Ffi[PulseSys]] {
+    if offset > MAX_FILE_END -% read.bytes {
+        return Result::Err(StreamError::FileRange);
+    }
+    let owned = match io_duplicate_fd(fd) {
+        Result::Ok(value) => value,
+        Result::Err(e) => return Result::Err(StreamError::ReadFailed(e)),
+    };
+    let mut buffer = ChunkSeq::new[u8]();
+    buffer.resize(read.bytes, 0);
+    match submit_read(inout stream, owned, in buffer.as_slice(), offset) {
+        Result::Ok(id) => {
+            let mut entry = read;
+            entry.id = id;
+            entry.fd = owned;
+            stream.pending.push(entry);
+            Result::Ok(id)
+        }
+        Result::Err(e) => {
+            io_close_fd(owned);
+            Result::Err(StreamError::ReadFailed(e))
+        }
+    }
+}
+
+// Read `triangles` densely packed triangles of `fd` at `offset`, the format
+// `scene_read` accepts. The caller may close `fd` once this returns.
+pub fn stream_request(
+    inout stream: AssetStream,
+    fd: i32,
+    offset: u64,
+    triangles: u32,
+    in instances: Slice[Instance],
+) -> Result[RequestId, StreamError] eff [Ffi[PulseSys]] {
+    if stream.pending.len() >= stream.capacity {
+        return Result::Err(StreamError::StreamBusy);
+    }
+    let count = widen_u64(triangles);
+    if count < 1 || count > MAX_TRIANGLES || instances.len() > MAX_INSTANCES {
+        return Result::Err(StreamError::SceneSize);
+    }
+    let first = stream.instances.len();
+    stream.instances.extend(in instances);
+    let read = PendingRead {
+        id: RequestId { bits: 0 },
+        fd: -1,
+        bytes: count *% PACKED_TRIANGLE_BYTES,
+        page: false,
+        first,
+        count: instances.len(),
+        triangles,
+        decoded: 0,
+    };
+    let started = start(inout stream, fd, offset, read);
+    match started {
+        Result::Ok(_) => {}
+        Result::Err(_) => stream.instances.truncate(first),
+    }
+    started
+}
+
+// Whether a compressed page of `bytes` bytes that decodes to `decoded` bytes
+// is one the decoder accepts.
+pub fn page_extent_fits(bytes: u64, decoded: u64) -> bool {
+    decoded >= 1
+        && decoded <= GDEFLATE_PAGE_BYTES
+        && bytes >= GDEFLATE_MIN_INPUT
+        && bytes <= GDEFLATE_MAX_INPUT
+        && bytes % GDEFLATE_WORD_BYTES == 0
+}
+
+// Read a raw GDeflate page. The caller chooses the GPU batch and its order
+// after polling.
+pub fn stream_request_page(
+    inout stream: AssetStream,
+    fd: i32,
+    offset: u64,
+    bytes: u32,
+    decoded: u32,
+) -> Result[RequestId, StreamError] eff [Ffi[PulseSys]] {
+    if stream.pending.len() >= stream.capacity {
+        return Result::Err(StreamError::StreamBusy);
+    }
+    if !page_extent_fits(widen_u64(bytes), widen_u64(decoded)) {
+        return Result::Err(StreamError::PageExtent);
+    }
+    let read = PendingRead {
+        id: RequestId { bits: 0 },
+        fd: -1,
+        bytes: widen_u64(bytes),
+        page: true,
+        first: 0,
+        count: 0,
+        triangles: 0,
+        decoded: widen_u64(decoded),
+    };
+    start(inout stream, fd, offset, read)
+}
+
+// Ask for a read to be cancelled; its completion still has to be polled.
+pub fn stream_cancel(inout stream: AssetStream, id: RequestId) -> Result[bool, StreamError]
+    eff [Ffi[PulseSys]] {
+    match stream.uring.try_get_mut(0) {
+        Option::Some(driver) => {
+            return match uring_driver_cancel(inout driver, id) {
+                Result::Ok(cancelled) => Result::Ok(cancelled),
+                Result::Err(e) => Result::Err(StreamError::ReadFailed(e)),
+            };
+        }
+        Option::None => {}
+    }
+    match stream.epoll.try_get_mut(0) {
+        Option::Some(driver) => {
+            return match epoll_driver_cancel(inout driver, id) {
+                Result::Ok(cancelled) => Result::Ok(cancelled),
+                Result::Err(e) => Result::Err(StreamError::ReadFailed(e)),
+            };
+        }
+        Option::None => {}
+    }
+    Result::Ok(false)
+}
+
+// Take the record of request `id`, closing its descriptor.
+fn retire(inout stream: AssetStream, id: RequestId) -> Option[PendingRead] eff [Ffi[PulseSys]] {
+    let mut kept = ChunkSeq::new[PendingRead]();
+    let mut found: Option[PendingRead] = Option::None;
+    for read in stream.pending {
+        if read.id.bits == id.bits {
+            found = Option::Some(read);
+        } else {
+            kept.push(read);
+        }
+    }
+    stream.pending = kept;
+    match found {
+        Option::Some(read) => io_close_fd(read.fd),
+        Option::None => {}
+    }
+    found
+}
+
+// Drop the instance ranges that no outstanding read owns.
+fn compact(inout stream: AssetStream) {
+    let mut instances = ChunkSeq::new[Instance]();
+    for i in 0..stream.pending.len() {
+        match stream.pending.try_get(i) {
+            Option::Some(read) => {
+                let mut moved = read;
+                moved.first = instances.len();
+                instances.extend(in stream.instances[read.first..(read.first +% read.count)]);
+                let _ok = stream.pending.try_set(i, moved);
+            }
+            Option::None => {}
+        }
+    }
+    stream.instances = instances;
+}
+
+// The bytes a completion read in full, or why it did not.
+fn completed_bytes(completion: IoCompletion, read: PendingRead) -> Result[u64, StreamError] {
+    if !completion.ok {
+        return Result::Err(StreamError::ReadFailed(completion.errno));
+    }
+    if completion.bytes != read.bytes || completion.len != read.bytes {
+        return Result::Err(StreamError::ShortRead);
+    }
+    Result::Ok(completion.start)
+}
+
+fn finish(
+    inout stream: AssetStream,
+    inout ids: SceneIds,
+    completion: IoCompletion,
+    in data: Slice[u8],
+    inout batch.{completed, pages}: LoadBatch,
+) eff [Ffi[PulseSys]] {
+    let read = match retire(inout stream, completion.id) {
+        Option::Some(value) => value,
+        Option::None => return,
+    };
+    if read.page {
+        let result = match completed_bytes(completion, read) {
+            Result::Ok(at) => {
+                let mut bytes = ChunkSeq::new[u8]();
+                bytes.extend(in data[at..(at +% read.bytes)]);
+                Result::Ok(Page { bytes, decoded_bytes: read.decoded })
+            }
+            Result::Err(error) => Result::Err(error),
+        };
+        batch.pages.push(LoadedPage { id: completion.id, result });
+    } else {
+        let result = match completed_bytes(completion, read) {
+            Result::Ok(at) =>
+                match scene_read(
+                    inout ids,
+                    in stream.instances[read.first..(read.first +% read.count)],
+                    read.triangles,
+                    in data[at..(at +% read.bytes)],
+                )
+            {
+                Result::Ok(scene) => Result::Ok(scene),
+                Result::Err(error) => Result::Err(StreamError::SceneRejected(error)),
+            },
+            Result::Err(error) => Result::Err(error),
+        };
+        batch.completed.push(LoadedScene { id: completion.id, result });
+    }
+}
+
+// Collect finished reads; with `wait`, block until at least one finishes if
+// any is outstanding. A nonblocking poll never waits for anything.
+pub fn stream_poll(inout stream: AssetStream, wait: bool, inout ids: SceneIds) -> LoadBatch
+    eff [Ffi[PulseSys]] {
+    let mut completions = ChunkSeq::new[IoCompletion]();
+    let mut data = ChunkSeq::new[u8]();
+    let mut failed: u32 = 0;
+    match stream.uring.try_get_mut(0) {
+        Option::Some(driver) => {
+            let polled = uring_driver_poll(inout driver, wait);
+            completions.extend(in polled.completions.as_slice());
+            data.extend(in polled.data.as_slice());
+            failed = polled.error;
+        }
+        Option::None => {}
+    }
+    match stream.epoll.try_get_mut(0) {
+        Option::Some(driver) => {
+            let polled = epoll_driver_poll(inout driver, wait);
+            completions.extend(in polled.completions.as_slice());
+            data.extend(in polled.data.as_slice());
+            failed = polled.error;
+        }
+        Option::None => {}
+    }
+    let mut batch = LoadBatch {
+        completed: ChunkSeq::new[LoadedScene](),
+        pages: ChunkSeq::new[LoadedPage](),
+        error: if failed == 0 {
+            Option::None
+        } else {
+            Option::Some(StreamError::ReadFailed(failed))
+        },
+    };
+    for completion in completions {
+        finish(inout stream, inout ids, completion, in data.as_slice(), inout batch);
+    }
+    compact(inout stream);
+    batch
+}
+
+// Cancel and wait out every read and release the driver.
+pub fn stream_close(sink stream: AssetStream) eff [Ffi[PulseSys]] {
+    match stream.uring.try_get_mut(0) {
+        Option::Some(driver) => {
+            let _ = uring_driver_close(inout driver);
+        }
+        Option::None => {}
+    }
+    match stream.epoll.try_get_mut(0) {
+        Option::Some(driver) => {
+            let _ = epoll_driver_close(in driver);
+        }
+        Option::None => {}
+    }
+    for read in stream.pending {
+        io_close_fd(read.fd);
+    }
+}

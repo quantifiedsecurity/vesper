@@ -80,7 +80,7 @@ unsupported configurations to the caller.
 
 ## What runs
 
-The [shared Vesper planner](../vesper-ignis/vesper/src/scene.ves) defines
+The [shared Vesper planner](../vesper-ignis/vesper/scene-contract/src/lib.ves) defines
 the order, dimensions, depth offsets and binding roles. The graph and the
 shader layout checker use the same typed four-byte SRV and UAV indices.
 They identify slots in each kernel's local push-descriptor table. Before
@@ -162,8 +162,12 @@ checks its tables against the linked emitters.
 ## Vesper packages
 
 `vesper/core` holds the device-free logic and `vesper/device` the Vulkan
-instance, device, buffers, textures and command allocators. Their tests and
-the device probe run under `aspect ci test-vulkan-anvil` on lavapipe.
+instance, device, buffers, textures and command allocators. `vesper/scene`
+holds the meshlet scene: host records, compute kernels and the frame
+declaration the planner orders. `vesper/stream` reads scene and compressed
+page data through Pulse over io_uring or epoll, or into registered 2 MiB
+pages. Their tests, the device probe and the stream probe run under
+`aspect ci test-vulkan-anvil` on lavapipe.
 
 ## Verification
 

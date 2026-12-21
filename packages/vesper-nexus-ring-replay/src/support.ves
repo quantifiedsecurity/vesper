@@ -1,0 +1,52 @@
+// What the Vesper twins of the ring tests share: the tenant filters of
+// vesper-nexus and the records they rewrite in place. A record is a key and a
+// value, both little-endian u64.
+pub const FILTER_RECORD_BYTES: u64 = 16;
+const KEY_BYTES: u64 = 8;
+const LOW_BYTE: u64 = 255;
+const BYTE_BITS: u64 = 8;
+
+// Keeps the records whose value is at least 100, compacting in place.
+pub const FILTER_THRESHOLD_WAT: Str = "(module (import \"nexus\" \"ring\" (memory $ring 1)) (func (export \"filter\") (param $grant i32) (result i32) (local $src i32) (local $end i32) (local $dst i32) (local $base i32) (local.set $base (i32.load offset=0 (local.get $grant))) (local.set $src (local.get $base)) (local.set $dst (local.get $base)) (local.set $end (i32.add (local.get $base) (i32.load offset=4 (local.get $grant)))) (block $done (loop $next (br_if $done (i32.ge_u (local.get $src) (local.get $end))) (if (i64.ge_u (i64.load offset=8 (local.get $src)) (i64.const 100)) (then (i64.store offset=0 (local.get $dst) (i64.load offset=0 (local.get $src))) (i64.store offset=8 (local.get $dst) (i64.load offset=8 (local.get $src))) (local.set $dst (i32.add (local.get $dst) (i32.const 16))))) (local.set $src (i32.add (local.get $src) (i32.const 16))) (br $next))) (i32.sub (local.get $dst) (local.get $base))))";
+
+// Keeps the records with even keys and doubles their values, in place.
+pub const FILTER_EVEN_DOUBLE_WAT: Str = "(module (import \"nexus\" \"ring\" (memory $ring 1)) (func (export \"filter\") (param $grant i32) (result i32) (local $src i32) (local $end i32) (local $dst i32) (local $base i32) (local.set $base (i32.load offset=0 (local.get $grant))) (local.set $src (local.get $base)) (local.set $dst (local.get $base)) (local.set $end (i32.add (local.get $base) (i32.load offset=4 (local.get $grant)))) (block $done (loop $next (br_if $done (i32.ge_u (local.get $src) (local.get $end))) (if (i64.eqz (i64.and (i64.load offset=0 (local.get $src)) (i64.const 1))) (then (i64.store offset=0 (local.get $dst) (i64.load offset=0 (local.get $src))) (i64.store offset=8 (local.get $dst) (i64.shl (i64.load offset=8 (local.get $src)) (i64.const 1))) (local.set $dst (i32.add (local.get $dst) (i32.const 16))))) (local.set $src (i32.add (local.get $src) (i32.const 16))) (br $next))) (i32.sub (local.get $dst) (local.get $base))))";
+
+// A memory image of `len` zero bytes.
+pub fn zero_image(len: u64) -> ChunkSeq[u8] {
+    let mut image = ChunkSeq::new[u8]();
+    for _ in 0..len {
+        image.push(0);
+    }
+    image
+}
+
+pub fn put_u64(inout image: ChunkSeq[u8], at: u64, v: u64) {
+    let mut rest = v;
+    for i in 0..KEY_BYTES {
+        image.try_set(at +% i, wrapping_u8(rest & LOW_BYTE));
+        rest = rest >> BYTE_BITS;
+    }
+}
+
+pub fn get_u64(in image: Slice[u8], at: u64) -> u64 {
+    image.try_read_u64_le(at).unwrap_or(0)
+}
+
+pub fn put_record(inout image: ChunkSeq[u8], at: u64, key: u64, value: u64) {
+    put_u64(inout image, at, key);
+    put_u64(inout image, at +% KEY_BYTES, value);
+}
+
+pub fn record_is(in image: Slice[u8], at: u64, key: u64, value: u64) -> bool {
+    get_u64(in image, at) == key && get_u64(in image, at +% KEY_BYTES) == value
+}
+
+// Whether `len` bytes of two images are the same, each from its own offset.
+pub fn same_bytes(in a: Slice[u8], a_at: u64, in b: Slice[u8], b_at: u64, len: u64) -> bool {
+    let mut same = true;
+    for i in 0..len {
+        same = same && a.try_get(a_at +% i).unwrap_or(0) == b.try_get(b_at +% i).unwrap_or(0);
+    }
+    same
+}

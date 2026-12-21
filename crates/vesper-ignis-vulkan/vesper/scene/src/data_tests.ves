@@ -1,0 +1,221 @@
+// Unit tests for data.ves and config.ves, mirroring the scene validation
+// tests of crates/vesper-ignis-vulkan.
+test {
+    use self::config::{
+        PACKED_TRIANGLE_BYTES,
+        TILE_BYTES,
+        TRIANGLE_BYTES,
+        config_fits,
+        scene_config,
+    };
+    use self::data::{
+        Instance,
+        Scene,
+        SceneIds,
+        Triangle,
+        Vec3,
+        frame_params,
+        lane_offset,
+        scene_ids,
+        scene_new,
+        scene_read,
+        visible_offset,
+    };
+    use self::error::SceneError;
+
+    const WIDTH: u32 = 33;
+    const HEIGHT: u32 = 17;
+    const NOT_A_NUMBER: u32 = 0x7fc00000;
+    const INFINITY: u32 = 0x7f800000;
+    const EVERY_BIT: u32 = 0xffffffff;
+    const ONE_BITS: u32 = 0x3f800000;
+
+    fn point(x: f32, y: f32, z: f32) -> Vec3 {
+        Vec3 { x, y, z }
+    }
+
+    fn back() -> Triangle {
+        Triangle {
+            a: point(-1.0, -1.0, 0.0),
+            b: point(3.0, -1.0, 0.0),
+            c: point(-1.0, 3.0, 0.0),
+            albedo: point(0.0, 0.0, 1.0),
+        }
+    }
+
+    fn wall() -> Instance {
+        Instance {
+            position: point(0.0, 0.0, 0.5),
+            velocity: point(0.0, 0.0, 0.0),
+            first: 0,
+            count: 1,
+            occluder: true,
+        }
+    }
+
+    fn one_instance(mesh: Instance) -> ChunkSeq[Instance] {
+        let mut list = ChunkSeq::new[Instance]();
+        list.push(mesh);
+        list
+    }
+
+    fn one_triangle(t: Triangle) -> ChunkSeq[Triangle] {
+        let mut list = ChunkSeq::new[Triangle]();
+        list.push(t);
+        list
+    }
+
+    fn pack(inout bytes: ChunkSeq[u8], v: Vec3) {
+        let at = bytes.len();
+        bytes.resize(at +% 12, 0);
+        bytes.try_write_u32_le(at, to_bits_f32(v.x));
+        bytes.try_write_u32_le(at +% 4, to_bits_f32(v.y));
+        bytes.try_write_u32_le(at +% 8, to_bits_f32(v.z));
+    }
+
+    fn packed(t: Triangle) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        pack(inout bytes, t.a);
+        pack(inout bytes, t.b);
+        pack(inout bytes, t.c);
+        pack(inout bytes, t.albedo);
+        bytes
+    }
+
+    fn refusal(mesh: Instance, t: Triangle) -> Option[SceneError] {
+        let mut ids = scene_ids();
+        let instances = one_instance(mesh);
+        let triangles = one_triangle(t);
+        match scene_new(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+            Result::Ok(_) => Option::None,
+            Result::Err(error) => Option::Some(error),
+        }
+    }
+
+    fn read_refusal(in bytes: Slice[u8]) -> Option[SceneError] {
+        let mut ids = scene_ids();
+        let instances = one_instance(wall());
+        match scene_read(inout ids, in instances.as_slice(), 1, in bytes) {
+            Result::Ok(_) => Option::None,
+            Result::Err(error) => Option::Some(error),
+        }
+    }
+
+    fn test_a_short_stream_is_refused_and_later_bytes_are_ignored() -> bool {
+        let mut bytes = packed(back());
+        let whole = bytes.len();
+        let short = read_refusal(in bytes[0..whole -% 1]);
+        bytes.push(7);
+        whole == PACKED_TRIANGLE_BYTES
+            && short == Option::Some(SceneError::ShortStream)
+            && read_refusal(in bytes.as_slice()) == Option::None
+    }
+
+    fn test_stream_validation_refuses_bad_ranges_and_values() -> bool {
+        let mut far = wall();
+        far.first = EVERY_BIT;
+        let mut empty = wall();
+        empty.count = 0;
+        let mut racing = wall();
+        let speed = from_bits_f32(INFINITY);
+        racing.velocity = point(speed, speed, speed);
+        let mut glowing = back();
+        let nan = from_bits_f32(NOT_A_NUMBER);
+        glowing.albedo = point(nan, nan, nan);
+        let mut torn = back();
+        torn.a = point(speed, 0.0, 0.0);
+        refusal(wall(), back()) == Option::None
+            && refusal(far, back()) == Option::Some(SceneError::MeshletRange)
+            && refusal(empty, back()) == Option::Some(SceneError::MeshletRange)
+            && refusal(racing, back()) == Option::Some(SceneError::NonFiniteMotion)
+            && refusal(wall(), glowing) == Option::Some(SceneError::InvalidTriangle)
+            && refusal(wall(), torn) == Option::Some(SceneError::InvalidTriangle)
+    }
+
+    fn test_capacities_are_bounded() -> bool {
+        let mut none = scene_config(WIDTH, HEIGHT, 1, 1);
+        none.slots = 0;
+        config_fits(scene_config(WIDTH, HEIGHT, 1, 1))
+            && !config_fits(scene_config(WIDTH, HEIGHT, EVERY_BIT, 1))
+            && !config_fits(scene_config(WIDTH, HEIGHT, 1, 0))
+            && !config_fits(none)
+    }
+
+    fn lays_out(in scene: Scene) -> bool {
+        let tiles = scene.tile_bytes.as_slice();
+        let vertices = scene.triangle_bytes.as_slice();
+        // Instance 16 is lane 0 of the second tile; column 2 is its z.
+        tiles.len() == 2 *% TILE_BYTES
+            && tiles.try_read_u32_le(lane_offset(0, 2)) == Option::Some(to_bits_f32(0.5))
+            && tiles.try_read_u32_le(lane_offset(16, 2)) == Option::Some(to_bits_f32(0.5))
+            && tiles.try_read_u32_le(lane_offset(16, 8)) == Option::Some(1)
+            && vertices.len()
+                == TRIANGLE_BYTES
+                // The fourth vector is the albedo, padded with zero.
+        && vertices.try_read_u32_le(56) == Option::Some(ONE_BITS)
+            && vertices.try_read_u32_le(60) == Option::Some(0)
+            && visible_offset(1) == lane_offset(1, 18)
+    }
+
+    fn test_a_scene_is_encoded_by_tile_column_and_gets_its_own_id() -> bool {
+        let mut ids = scene_ids();
+        let mut instances = ChunkSeq::new[Instance]();
+        for _ in 0..17 {
+            instances.push(wall());
+        }
+        let triangles = one_triangle(back());
+        let first = match scene_new(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+            Result::Ok(scene) => scene,
+            Result::Err(_) => return false,
+        };
+        let second = match scene_new(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+            Result::Ok(scene) => scene,
+            Result::Err(_) => return false,
+        };
+        first.instances == 17
+            && first.primitives == 17
+            && first.ranges.len() == 17
+            && first.id != second.id
+            && lays_out(in first)
+    }
+
+    fn test_identifiers_run_out_without_wrapping() -> bool {
+        let mut ids = SceneIds { next: 0xffffffffffffffff };
+        let instances = ChunkSeq::new[Instance]();
+        let triangles = ChunkSeq::new[Triangle]();
+        match scene_new(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+            Result::Ok(_) => false,
+            Result::Err(error) => error == SceneError::Identifiers,
+        }
+    }
+
+    fn params_refusal(
+        in scene: Scene,
+        max_triangles: u32,
+        time: f32,
+        native: bool,
+    ) -> Option[SceneError] {
+        let config = scene_config(WIDTH, HEIGHT, 2, max_triangles);
+        match frame_params(config, in scene, time, native) {
+            Result::Ok(_) => Option::None,
+            Result::Err(error) => Option::Some(error),
+        }
+    }
+
+    fn test_a_submission_checks_time_and_ring_capacity() -> bool {
+        let mut ids = scene_ids();
+        let mut instances = one_instance(wall());
+        instances.push(wall());
+        let triangles = one_triangle(back());
+        let scene = match scene_new(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let time = from_bits_f32(INFINITY);
+        // Two instances of one triangle are two primitives for the mesh path.
+        params_refusal(in scene, 1, 0.0, false) == Option::None
+            && params_refusal(in scene, 1, 0.0, true) == Option::Some(SceneError::RingCapacity)
+            && params_refusal(in scene, 2, 0.0, true) == Option::None
+            && params_refusal(in scene, 1, time, false) == Option::Some(SceneError::NonFiniteTime)
+    }
+}

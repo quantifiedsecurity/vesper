@@ -166,6 +166,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-native-cold-outline",
     "packages/vesper-native-lib",
     "packages/vesper-native-vectorize",
+    "packages/vesper-nexus-ring-replay",
     "packages/vesper-nexus-wit-replay",
     "packages/vesper-optimize",
     "packages/vesper-pact",

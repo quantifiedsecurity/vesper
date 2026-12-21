@@ -1,0 +1,346 @@
+// Runtime driver selection: the Windows driver (IOCP) behind the type the
+// other hosts share.
+use self::{DriverKind, Operation, Preference, RequestId, driver_kind_compiled};
+use self::iocp_driver::{
+    IoCompletion,
+    IocpDriver,
+    io_error_bound_elsewhere,
+    io_error_bound_in_flight,
+    io_error_buffer_too_long,
+    io_error_cannot_rebind,
+    io_error_foreign_packet,
+    io_error_ids_exhausted,
+    io_error_invalid_entries,
+    io_error_invalid_length,
+    io_error_missing_system,
+    io_error_offload_busy,
+    io_error_queue_full,
+    io_error_unknown_event,
+    iocp_driver_cancel,
+    iocp_driver_cancel_all,
+    iocp_driver_close,
+    iocp_driver_new,
+    iocp_driver_pending,
+    iocp_driver_poll,
+    iocp_driver_submit,
+};
+use self::iocp_registry::{block_alloc, block_free};
+
+const QUEUE_FULL_TEXT: Str = "I/O submission queue is full";
+const IDS_EXHAUSTED_TEXT: Str = "I/O request IDs exhausted";
+const INVALID_LENGTH_TEXT: Str = "kernel returned an invalid I/O length";
+const UNKNOWN_EVENT_TEXT: Str = "unknown or duplicate I/O completion";
+const INVALID_ENTRIES_TEXT: Str = "I/O queue must have entries";
+const BUFFER_TOO_LONG_TEXT: Str = "I/O buffer exceeds u32 length";
+const FOREIGN_PACKET_TEXT: Str = "completion packet for an OVERLAPPED this driver does not own";
+const BOUND_IN_FLIGHT_TEXT: Str = "handle has I/O in flight on another Pulse completion port";
+const BOUND_ELSEWHERE_TEXT: Str = "handle is bound to another completion port";
+const CANNOT_REBIND_TEXT: Str = "handle is bound to another Pulse completion port and this OS cannot rebind it";
+const OFFLOAD_BUSY_TEXT: Str = "all IOCP offload threads are busy with synchronous handles";
+const MISSING_SYSTEM_TEXT: Str = "the Windows functions the driver needs are missing";
+const OS_ERROR_OPEN: Str = " (os error ";
+const OS_ERROR_CLOSE: Str = ")";
+const NO_MESSAGE_TEXT: Str = "unknown Windows error";
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+// `FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS`.
+const FORMAT_FLAGS: u32 = 4608;
+// The system default language.
+const SYSTEM_LANGUAGE: u32 = 2048;
+const UTF8_CODE_PAGE: u32 = 65001;
+const WIDE_UNITS: u32 = 1024;
+const WIDE_BYTES: u64 = 2048;
+// Room for every unit's UTF-8.
+const NARROW_BYTES: i32 = 3072;
+
+enum DriverBackend {
+    IocpBackend(IocpDriver),
+    NoBackend,
+}
+
+// Any host driver, chosen at run time.
+pub struct AnyDriver {
+    backend: DriverBackend,
+}
+
+// One poll's completions, their buffers, and the first driver error (0 for
+// none).
+pub struct AnyPoll {
+    pub completions: ChunkSeq[IoCompletion],
+    pub data: ChunkSeq[u8],
+    pub error: u32,
+}
+
+// A driver that was tried and could not start.
+pub copy struct DriverSkip {
+    pub kind: DriverKind,
+    pub errno: u32,
+}
+
+// Why no driver was opened.
+pub copy enum OpenFailure {
+    // The queue size is zero.
+    NoEntries,
+    // The forced driver is not built for this operating system.
+    KindNotBuilt,
+    // The forced driver failed to start.
+    KindFailed,
+    // No host driver started.
+    NothingStarted,
+}
+
+pub struct SelectFailure {
+    pub reason: OpenFailure,
+    // The forced driver, when one was.
+    pub kind: DriverKind,
+    pub errno: u32,
+    pub skipped: ChunkSeq[DriverSkip],
+}
+
+pub struct DriverSelection {
+    pub driver: AnyDriver,
+    pub kind: DriverKind,
+    pub skipped: ChunkSeq[DriverSkip],
+}
+
+fn start(entries: u32) -> Result[AnyDriver, u32] eff [Ffi[PulseSys]] {
+    match iocp_driver_new(entries) {
+        Result::Ok(d) => Result::Ok(AnyDriver { backend: DriverBackend::IocpBackend(d) }),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn failure(
+    reason: OpenFailure,
+    kind: DriverKind,
+    errno: u32,
+    sink skipped: ChunkSeq[DriverSkip],
+) -> SelectFailure {
+    SelectFailure { reason, kind, errno, skipped }
+}
+
+// Start a driver according to `preference`.
+pub fn select_open(entries: u32, preference: Preference) -> Result[DriverSelection, SelectFailure]
+    eff [Ffi[PulseSys]] {
+    let mut skipped: ChunkSeq[DriverSkip] = ChunkSeq::new[DriverSkip]();
+    let kind = DriverKind::Iocp;
+    if entries == 0 {
+        return Result::Err(failure(OpenFailure::NoEntries, kind, 0, sink skipped));
+    }
+    match preference {
+        Preference::Only(forced) => {
+            if !driver_kind_compiled(forced) {
+                return Result::Err(failure(OpenFailure::KindNotBuilt, forced, 0, sink skipped));
+            }
+            match start(entries) {
+                Result::Ok(driver) => Result::Ok(DriverSelection { driver, kind, skipped }),
+                Result::Err(e) => Result::Err(
+                    failure(OpenFailure::KindFailed, kind, e, sink skipped),
+                ),
+            }
+        },
+        Preference::Auto => match start(entries) {
+            Result::Ok(driver) => Result::Ok(DriverSelection { driver, kind, skipped }),
+            Result::Err(errno) => {
+                skipped.push(DriverSkip { kind, errno });
+                Result::Err(failure(OpenFailure::NothingStarted, kind, 0, sink skipped))
+            },
+        },
+    }
+}
+
+// The requests the driver owns.
+pub fn any_driver_pending(in d: AnyDriver) -> u64 {
+    match d.backend {
+        DriverBackend::IocpBackend(driver) => iocp_driver_pending(in driver),
+        DriverBackend::NoBackend => 0,
+    }
+}
+
+// Start a read into `buffer.len()` bytes, or a write of `buffer`, on handle at
+// `offset` (ignored by streams).
+pub fn any_driver_submit(
+    inout d: AnyDriver,
+    fd: u64,
+    op: Operation,
+    in buffer: Slice[u8],
+    offset: u64,
+    token: u64,
+) -> Result[RequestId, u32] eff [Ffi[PulseSys]] {
+    match replace(inout d.backend, DriverBackend::NoBackend) {
+        DriverBackend::IocpBackend(driver) => {
+            let mut driver = driver;
+            let result = iocp_driver_submit(inout driver, fd, op, in buffer, offset, token);
+            d.backend = DriverBackend::IocpBackend(driver);
+            result
+        },
+        DriverBackend::NoBackend => Result::Err(io_error_invalid_entries()),
+    }
+}
+
+// Cancel a request: true when it was running (it still completes once).
+pub fn any_driver_cancel(inout d: AnyDriver, id: RequestId) -> Result[bool, u32]
+    eff [Ffi[PulseSys]] {
+    match replace(inout d.backend, DriverBackend::NoBackend) {
+        DriverBackend::IocpBackend(driver) => {
+            let mut driver = driver;
+            let result = iocp_driver_cancel(inout driver, id);
+            d.backend = DriverBackend::IocpBackend(driver);
+            result
+        },
+        DriverBackend::NoBackend => Result::Ok(false),
+    }
+}
+
+// Cancel every request: 0 or the first error.
+pub fn any_driver_cancel_all(inout d: AnyDriver) -> u32 eff [Ffi[PulseSys]] {
+    match replace(inout d.backend, DriverBackend::NoBackend) {
+        DriverBackend::IocpBackend(driver) => {
+            let mut driver = driver;
+            let error = iocp_driver_cancel_all(inout driver);
+            d.backend = DriverBackend::IocpBackend(driver);
+            error
+        },
+        DriverBackend::NoBackend => 0,
+    }
+}
+
+// Collect completions, waiting for one when `wait` is set and a request is
+// outstanding.
+pub fn any_driver_poll(inout d: AnyDriver, wait: bool) -> AnyPoll eff [Ffi[PulseSys]] {
+    match replace(inout d.backend, DriverBackend::NoBackend) {
+        DriverBackend::IocpBackend(driver) => {
+            let mut driver = driver;
+            let polled = iocp_driver_poll(inout driver, wait);
+            d.backend = DriverBackend::IocpBackend(driver);
+            let mut polled = polled;
+            let completions = replace(inout polled.completions, ChunkSeq::new[IoCompletion]());
+            let data = replace(inout polled.data, ChunkSeq::new[u8]());
+            AnyPoll { completions, data, error: polled.error }
+        },
+        DriverBackend::NoBackend => AnyPoll {
+            completions: ChunkSeq::new[IoCompletion](),
+            data: ChunkSeq::new[u8](),
+            error: 0,
+        },
+    }
+}
+
+// Release the driver: the requests it abandoned.
+pub fn any_driver_close(sink d: AnyDriver) -> u64 eff [Ffi[PulseSys]] {
+    let mut d = d;
+    match replace(inout d.backend, DriverBackend::NoBackend) {
+        DriverBackend::IocpBackend(driver) => iocp_driver_close(sink driver),
+        DriverBackend::NoBackend => 0,
+    }
+}
+
+fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        push_decimal(inout text, value / DECIMAL);
+    }
+    text.push(wrapping_u8(ASCII_ZERO +% value % DECIMAL));
+}
+
+fn is_space(byte: u8) -> bool {
+    byte == SPACE || (byte >= TAB && byte <= CARRIAGE_RETURN)
+}
+
+// The system's message for `code`, without trailing space.
+fn system_message(code: u32) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let block = block_alloc(WIDE_BYTES +% widen_u64(wrapping_u32(NARROW_BYTES)));
+    if block == 0 {
+        return text;
+    }
+    let units = PulseSys::FormatMessageW(
+        FORMAT_FLAGS,
+        0,
+        code,
+        SYSTEM_LANGUAGE,
+        block,
+        WIDE_UNITS,
+        0,
+    );
+    if units != 0 {
+        let narrow = block +% WIDE_BYTES;
+        let len = PulseSys::WideCharToMultiByte(
+            UTF8_CODE_PAGE,
+            0,
+            block,
+            wrapping_i32(widen_i64(units)),
+            narrow,
+            NARROW_BYTES,
+            0,
+            0,
+        );
+        if len > 0 {
+            let count = widen_u64(wrapping_u32(len));
+            text.resize(count, 0);
+            PulseSys::get_bytes(inout text.as_slice_mut(), narrow, count);
+        }
+    }
+    block_free(block);
+    loop {
+        if text.is_empty() || !is_space(text.try_get(text.len() -% 1).unwrap_or(0)) {
+            break;
+        }
+        let _ = text.pop();
+    }
+    text
+}
+
+// The words of the Rust driver for a failure the driver finds itself, or
+// empty for an error of the system.
+fn driver_message(errno: u32) -> Str {
+    if errno == io_error_queue_full() {
+        QUEUE_FULL_TEXT
+    } else if errno == io_error_ids_exhausted() {
+        IDS_EXHAUSTED_TEXT
+    } else if errno == io_error_invalid_length() {
+        INVALID_LENGTH_TEXT
+    } else if errno == io_error_unknown_event() {
+        UNKNOWN_EVENT_TEXT
+    } else if errno == io_error_invalid_entries() {
+        INVALID_ENTRIES_TEXT
+    } else if errno == io_error_buffer_too_long() {
+        BUFFER_TOO_LONG_TEXT
+    } else if errno == io_error_foreign_packet() {
+        FOREIGN_PACKET_TEXT
+    } else if errno == io_error_bound_in_flight() {
+        BOUND_IN_FLIGHT_TEXT
+    } else if errno == io_error_bound_elsewhere() {
+        BOUND_ELSEWHERE_TEXT
+    } else if errno == io_error_cannot_rebind() {
+        CANNOT_REBIND_TEXT
+    } else if errno == io_error_offload_busy() {
+        OFFLOAD_BUSY_TEXT
+    } else if errno == io_error_missing_system() {
+        MISSING_SYSTEM_TEXT
+    } else {
+        ""
+    }
+}
+
+// The text of a driver's error, as Rust's `io::Error` displays it.
+pub fn io_error_text(errno: u32) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let own = driver_message(errno);
+    if own.as_bytes().len() != 0 {
+        text.extend(in own.as_bytes());
+        return text;
+    }
+    let message = system_message(errno);
+    if message.is_empty() {
+        text.extend(in NO_MESSAGE_TEXT.as_bytes());
+    } else {
+        text.extend(in message.as_slice());
+    }
+    text.extend(in OS_ERROR_OPEN.as_bytes());
+    push_decimal(inout text, widen_u64(errno));
+    text.extend(in OS_ERROR_CLOSE.as_bytes());
+    text
+}

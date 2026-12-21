@@ -1728,6 +1728,8 @@ pub struct KqueueDriver {
     waiting: ChunkSeq[IoRequest],
     ready: ChunkSeq[IoCompletion],
     arena: ChunkSeq[u8],
+    // The tokens of one poll's fired events, empty between polls.
+    fired: ChunkSeq[u64],
 }
 
 fn io_request_at(in seq: Slice[IoRequest], idx: u64) -> IoRequest {
@@ -1794,6 +1796,7 @@ pub fn kqueue_driver_new(entries: u32) -> Result[KqueueDriver, u32] eff [Ffi[Pul
         waiting: ChunkSeq::new[IoRequest](),
         ready: ChunkSeq::new[IoCompletion](),
         arena: ChunkSeq::new[u8](),
+        fired: ChunkSeq::new[u64](),
     })
 }
 
@@ -2108,8 +2111,7 @@ pub fn kqueue_driver_cancel_all(inout d: KqueueDriver) -> u32 eff [Ffi[PulseSys]
 // still appended).
 const KQUEUE_BATCH_LIMIT: u64 = 64;
 
-fn io_wait[r: Region](in d: KqueueDriver, block: bool, inout fired: RegionSeq[r, u64]) -> u32
-    eff [r: Region, Ffi[PulseSys]] {
+fn io_wait(in d: KqueueDriver, block: bool, inout fired: ChunkSeq[u64]) -> u32 eff [Ffi[PulseSys]] {
     let mut forever = block;
     let mut first: u32 = 0;
     loop {
@@ -2172,22 +2174,21 @@ pub fn kqueue_driver_poll(inout d: KqueueDriver, wait: bool) -> KqueuePoll eff [
     let mut error: u32 = 0;
     if d.waiting.len() > 0 {
         let block = wait && d.ready.is_empty();
-        // KQUEUE_BATCH_LIMIT tokens, one u64 each.
-        region batch(cap = 512) {
-            let mut fired = batch.seq[u64]();
-            fired.reserve_exact(KQUEUE_BATCH_LIMIT);
-            let we = io_wait[batch: Region](in d, block, inout fired);
-            if we != 0 {
-                error = we;
-            }
-            for k in 0..fired.len() {
-                let token = fired.try_get(k).unwrap_or(0);
-                let se = io_service(inout d, token);
-                if se != 0 && error == 0 {
-                    error = se;
-                }
+        // The driver keeps the sequence, so its storage is reused.
+        let mut fired = replace(inout d.fired, ChunkSeq::new[u64]());
+        fired.truncate(0);
+        let we = io_wait(in d, block, inout fired);
+        if we != 0 {
+            error = we;
+        }
+        for k in 0..fired.len() {
+            let token = fired.try_get(k).unwrap_or(0);
+            let se = io_service(inout d, token);
+            if se != 0 && error == 0 {
+                error = se;
             }
         }
+        d.fired = fired;
     }
     let ready = replace(inout d.ready, ChunkSeq::new[IoCompletion]());
     let mut completions: ChunkSeq[IoCompletion] = ChunkSeq::new[IoCompletion]();

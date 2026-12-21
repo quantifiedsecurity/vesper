@@ -23,26 +23,26 @@ const ENTRY: &str = "main";
 fn source(kernel: Kernel) -> String {
     let mut source = format!("const LANES: u32 = {LANES}u;\nconst BLOCK: u32 = {BLOCK}u;\n");
     if kernel != Kernel::Reduce {
-        source.push_str(include_str!("../../shaders/scene/tile.wgsl"));
+        source.push_str(include_str!("../../vesper/scene/data/tile.wgsl"));
         source.push_str(if matches!(kernel, Kernel::Motion | Kernel::Cull) {
             "@group(0) @binding(1) var<storage, read_write> tiles: array<Tile>;\n"
         } else {
             "@group(0) @binding(1) var<storage, read> tiles: array<Tile>;\n"
         });
         if kernel != Kernel::Cull {
-            source.push_str(include_str!("../../shaders/scene/geometry.wgsl"));
+            source.push_str(include_str!("../../vesper/scene/data/geometry.wgsl"));
             if kernel != Kernel::Motion {
-                source.push_str(include_str!("../../shaders/scene/primary.wgsl"));
+                source.push_str(include_str!("../../vesper/scene/data/primary.wgsl"));
             }
         }
     }
     source.push_str(match kernel {
-        Kernel::Motion => include_str!("../../shaders/scene/motion.wgsl"),
-        Kernel::Depth => include_str!("../../shaders/scene/depth.wgsl"),
-        Kernel::Reduce => include_str!("../../shaders/scene/reduce.wgsl"),
-        Kernel::Cull => include_str!("../../shaders/scene/cull.wgsl"),
-        Kernel::Visibility => include_str!("../../shaders/scene/visibility.wgsl"),
-        Kernel::Lighting => include_str!("../../shaders/scene/lighting.wgsl"),
+        Kernel::Motion => include_str!("../../vesper/scene/data/motion.wgsl"),
+        Kernel::Depth => include_str!("../../vesper/scene/data/depth.wgsl"),
+        Kernel::Reduce => include_str!("../../vesper/scene/data/reduce.wgsl"),
+        Kernel::Cull => include_str!("../../vesper/scene/data/cull.wgsl"),
+        Kernel::Visibility => include_str!("../../vesper/scene/data/visibility.wgsl"),
+        Kernel::Lighting => include_str!("../../vesper/scene/data/lighting.wgsl"),
     });
     source
 }

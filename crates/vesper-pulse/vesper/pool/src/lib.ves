@@ -1,0 +1,2204 @@
+//! A multi-core work-stealing fiber pool (§12.4).
+//!
+//! A pool runs `workers` scheduler loops. Each worker owns its own completion
+//! driver, a FIFO run queue that other workers may steal from, a pinned queue
+//! that is never stolen and a cache-hot LIFO slot for fibers spawned from inside
+//! a running fiber. Fibers that no worker spawned go to a shared injector. An
+//! idle worker steals about half of a victim's run queue, visiting victims in an
+//! order drawn from a per-worker SplitMix64 stream seeded from the pool's seed.
+//! A worker with nothing to run parks: in its driver when it owns in-flight fiber
+//! I/O, otherwise on a condition variable. Siblings that publish work wake it; a
+//! worker parked in its driver is woken through a wake pipe whose read is kept
+//! pending in that driver.
+//!
+//! A fiber is a `PoolContinuation`, eight words the program chooses the meaning
+//! of. The program resumes it: a worker thread is a top-level function of the
+//! program that asks the pool for the next turn, resumes the fiber and gives the
+//! step back.
+//!
+//! ```text
+//! fn worker(context: usize) -> usize {
+//!     let mut w = pool_worker(context, PoolDriverChoice::PoolOsRing(64));
+//!     loop {
+//!         match pool_turn(inout w) {
+//!             PoolTurn::PoolStop => break,
+//!             PoolTurn::PoolResume(turn) => {
+//!                 let task = turn.task;
+//!                 pool_settle(inout w, task, resume(turn));
+//!             }
+//!         }
+//!     }
+//!     pool_worker_close(inout w)
+//! }
+//! ```
+//!
+//! `pool_prepare` begins a run that ends when no fiber is left; `pool_hold_open`
+//! before it keeps the pool alive while idle, until `pool_close_open`.
+//! `pool_seeded` runs the same workers interleaved on the calling thread,
+//! choosing which steps next from the seed, so a deterministic driver gives the
+//! same schedule for the same seed.
+//!
+//! Every continuation is resumed exactly once per event. Cancellation marks
+//! every later resumption and cancels in-flight I/O in every driver. A driver
+//! that keeps failing makes its worker give up; the fibers it still owns are
+//! counted in `abandoned`, and runnable fibers that could not run are returned
+//! in `stranded`.
+
+use @vesper/pulse::{
+    FiberId,
+    PoolConfig,
+    PoolError,
+    Rng,
+    TraceEntry,
+    TraceEvent,
+    WorkerStats,
+    max_workers,
+    rng_below,
+    rng_new,
+};
+use @vesper/pulse-pool-sys::{
+    PoolCompletion,
+    PoolOsDriver,
+    PoolPipe,
+    PoolPoll,
+    pool_alloc,
+    pool_cancelled_errno,
+    pool_close,
+    pool_cond_broadcast,
+    pool_cond_init,
+    pool_cond_wait,
+    pool_cond_wait_ms,
+    pool_copy_in,
+    pool_copy_out,
+    pool_free,
+    pool_get,
+    pool_lock,
+    pool_lock_init,
+    pool_os_cancel,
+    pool_os_cancel_all,
+    pool_os_close,
+    pool_os_new,
+    pool_os_none,
+    pool_os_pending,
+    pool_os_poll,
+    pool_os_submit,
+    pool_pin,
+    pool_put,
+    pool_sleep_us,
+    pool_unlock,
+    pool_wake_open,
+    pool_wake_signal,
+};
+
+// --- policy -------------------------------------------------------------
+
+/// Every this many picks a worker serves the injector first, so external spawns
+/// are never starved by a busy local queue.
+const INJECTOR_PERIOD: u64 = 61;
+/// Fibers a worker takes in a row from its LIFO slot before looking at its queues.
+const MAX_LIFO_STREAK: u64 = 3;
+/// The most fibers one steal takes.
+const MAX_STEAL_BATCH: u64 = 32;
+/// A seeded run probes for idleness after this many empty steps per worker.
+const IDLE_PICKS_PER_WORKER: u64 = 4;
+/// The pause between polls of several drivers in a seeded run.
+const MULTI_DRIVER_PAUSE_US: u64 = 100;
+/// A parked worker with in-flight I/O and no driver wake-up polls this often.
+const PARK_TIMEOUT_IO_MS: u64 = 1;
+/// A parked worker with nothing in flight sleeps at most this long; wake-ups are
+/// explicit, so this is only a safety net.
+const PARK_TIMEOUT_IDLE_MS: u64 = 50;
+/// A worker gives up after this many consecutive failed polls.
+const MAX_POLL_FAILURES: u64 = 3;
+/// The entries of the wake read's buffer.
+const WAKE_BUFFER: u64 = 16;
+
+// --- shared memory layout -----------------------------------------------
+
+const WORD: u64 = 8;
+/// Bytes reserved for one lock or condition variable.
+const SYNC_BYTES: u64 = 128;
+const MUTEX_AT: u64 = 0;
+const PARK_AT: u64 = 128;
+const START_AT: u64 = 256;
+const HEADER_AT: u64 = 384;
+const WORKERS_AT: u64 = 1024;
+const WORKER_BYTES: u64 = 256;
+
+// Header words.
+const H_WORKERS: u64 = 0;
+const H_SEED: u64 = 1;
+const H_LIFO: u64 = 2;
+const H_WAKEUP: u64 = 3;
+const H_PIN: u64 = 4;
+const H_KEEP: u64 = 5;
+const H_LIVE: u64 = 6;
+const H_OPEN: u64 = 7;
+const H_STARTED: u64 = 8;
+const H_DONE: u64 = 9;
+const H_CANCELLED: u64 = 10;
+const H_PARKED: u64 = 11;
+const H_ACTIVE: u64 = 12;
+const H_NEXT_ID: u64 = 13;
+const H_TRACE_STEP: u64 = 14;
+const H_ERROR_SET: u64 = 15;
+const H_ERROR_WORKER: u64 = 16;
+const H_ERROR_CODE: u64 = 17;
+const H_ARRIVED: u64 = 18;
+const H_ABORTED: u64 = 19;
+const H_SETUP_SET: u64 = 20;
+const H_SETUP_WORKER: u64 = 21;
+const H_SETUP_CODE: u64 = 22;
+const H_DESTROYED: u64 = 23;
+// Queues are three words: head, tail, length.
+const H_INJECTOR: u64 = 24;
+const H_DONE_LIST: u64 = 27;
+const H_FAILED_LIST: u64 = 30;
+const H_TRACE_LIST: u64 = 33;
+
+// Words of one worker's block.
+const W_STATE: u64 = 0;
+const W_LIFO: u64 = 1;
+const W_GONE: u64 = 2;
+const W_ARMED: u64 = 3;
+const W_WAKE_WRITER: u64 = 4;
+const W_LOCAL: u64 = 5;
+const W_PINNED: u64 = 8;
+const W_RESUMED: u64 = 11;
+const W_STOLEN: u64 = 12;
+const W_ATTEMPTS: u64 = 13;
+const W_SUBMITTED: u64 = 14;
+const W_PARKS: u64 = 15;
+const W_CORE: u64 = 16;
+const W_ABANDONED: u64 = 17;
+const W_FLIGHT: u64 = 18;
+
+const STATE_RUNNING: u64 = 0;
+const STATE_PARKED_CV: u64 = 1;
+const STATE_PARKED_DRIVER: u64 = 2;
+
+// Words of a fiber record. Word 0 of every queued node is the next node.
+const R_NEXT: u64 = 0;
+const R_ID: u64 = 1;
+/// 0 for a portable fiber, else the pinned worker plus one.
+const R_HOME: u64 = 2;
+const R_KIND: u64 = 3;
+const R_HANDLE: u64 = 4;
+const R_OK: u64 = 5;
+const R_BYTES: u64 = 6;
+const R_ERRNO: u64 = 7;
+const R_BUFFER: u64 = 8;
+const R_LENGTH: u64 = 9;
+const R_STATE: u64 = 10;
+// The neighbours on the list of records whose requests one worker's driver holds.
+const R_FLIGHT_PREV: u64 = 18;
+const R_FLIGHT_NEXT: u64 = 19;
+const RECORD_BYTES: u64 = 160;
+
+// Words of a queue, whose nodes are linked through `R_NEXT`.
+const Q_HEAD: u64 = 0;
+const Q_TAIL: u64 = 1;
+const Q_LEN: u64 = 2;
+
+const KIND_START: u64 = 0;
+const KIND_YIELD: u64 = 1;
+const KIND_IO: u64 = 2;
+/// What a traced resumption records in place of its kind once cancelled.
+const EVENT_CANCELLED: u64 = 3;
+
+// Words of a result node and of a trace node.
+const N_ID: u64 = 1;
+const N_BUFFER: u64 = 2;
+const N_LENGTH: u64 = 3;
+const RESULT_BYTES: u64 = 32;
+const T_STEP: u64 = 1;
+const T_WORKER: u64 = 2;
+const T_FIBER: u64 = 3;
+const T_EVENT: u64 = 4;
+const T_STOLEN: u64 = 5;
+const TRACE_BYTES: u64 = 48;
+
+// Words of the argument a worker thread starts with.
+const CTX_POOL: u64 = 0;
+const CTX_WORKER: u64 = 1;
+const CONTEXT_BYTES: u64 = 16;
+/// The token of the wake read: record addresses are multiples of eight.
+const WAKE_TOKEN: u64 = 1;
+
+// --- public types -------------------------------------------------------
+
+/// A file to a pool. It is a plain value: any thread may hold it, and it
+/// reports the pool closed after `pool_destroy`.
+pub copy struct Pool {
+    pub base: u64,
+}
+
+/// What spawns into a pool. `worker` is the spawning worker plus one, or 0 from
+/// outside the pool; the spawner of a resumption carries its worker, so a child
+/// lands in that worker's LIFO slot.
+pub copy struct PoolSpawner {
+    pub base: u64,
+    pub worker: u64,
+}
+
+/// The words a fiber keeps between resumptions.
+pub copy struct PoolContinuation {
+    pub w0: u64,
+    pub w1: u64,
+    pub w2: u64,
+    pub w3: u64,
+    pub w4: u64,
+    pub w5: u64,
+    pub w6: u64,
+    pub w7: u64,
+}
+
+pub copy enum PoolEvent {
+    PoolStarted,
+    PoolYielded,
+    PoolFinishedIo,
+}
+
+/// Why a fiber is resumed. After cancellation `cancelled` is set, and `event`
+/// is what the fiber was waiting for.
+pub struct PoolResumption {
+    pub task: u64,
+    pub id: FiberId,
+    pub fiber: PoolContinuation,
+    pub event: PoolEvent,
+    pub cancelled: bool,
+    pub file: u64,
+    pub ok: bool,
+    pub bytes: u64,
+    pub errno: u32,
+    pub buffer: ChunkSeq[u8],
+    pub spawner: PoolSpawner,
+}
+
+/// A read into, or a write of, `buffer` at `offset` of `file`; `then` is
+/// resumed with the result.
+pub struct PoolRequest {
+    pub file: u64,
+    pub write: bool,
+    pub offset: u64,
+    pub buffer: ChunkSeq[u8],
+    pub then: PoolContinuation,
+}
+
+pub enum PoolStep {
+    PoolComplete(ChunkSeq[u8]),
+    PoolFail(ChunkSeq[u8]),
+    PoolYield(PoolContinuation),
+    PoolIo(PoolRequest),
+}
+
+pub enum PoolTurn {
+    PoolStop,
+    PoolResume(PoolResumption),
+}
+
+/// A deterministic driver: each request completes on the `delay`th poll after
+/// its submission, a read filling its buffer with the low byte of its offset,
+/// and the first `fail_polls` polls report a failure.
+pub copy struct PoolLoopPlan {
+    pub delay: u64,
+    pub fail_polls: u64,
+}
+
+pub copy enum PoolDriverChoice {
+    PoolOsRing(u32),
+    PoolLoopRing(PoolLoopPlan),
+}
+
+pub copy struct PoolItem {
+    pub id: FiberId,
+    pub start: u64,
+    pub len: u64,
+}
+
+pub copy struct PoolStrandedFiber {
+    pub id: FiberId,
+    pub fiber: PoolContinuation,
+    pub event: PoolEvent,
+}
+
+pub copy enum PoolOutcome {
+    PoolRan,
+    PoolSetupFailed,
+    PoolDriverFailed,
+}
+
+/// What a run produced. Each item's bytes are `data[start .. start + len]`.
+pub struct PoolReport {
+    pub outcome: PoolOutcome,
+    pub worker: u64,
+    pub errno: u32,
+    pub completed: ChunkSeq[PoolItem],
+    pub failures: ChunkSeq[PoolItem],
+    pub data: ChunkSeq[u8],
+    pub workers: ChunkSeq[WorkerStats],
+    pub trace: ChunkSeq[TraceEntry],
+    pub stranded: ChunkSeq[PoolStrandedFiber],
+    pub abandoned: u64,
+}
+
+copy struct LoopRequest {
+    id: u64,
+    due: u64,
+    token: u64,
+    write: bool,
+    offset: u64,
+    start: u64,
+    len: u64,
+    cancelled: bool,
+}
+
+struct LoopRing {
+    polls: u64,
+    delay: u64,
+    next: u64,
+    fail_polls: u64,
+    queue: ChunkSeq[LoopRequest],
+    arena: ChunkSeq[u8],
+}
+
+pub struct PoolWorker {
+    base: u64,
+    index: u64,
+    simulated: bool,
+    os: PoolOsDriver,
+    ring: LoopRing,
+    rng: Rng,
+    ticks: u64,
+    lifo_streak: u64,
+    reader: u64,
+    has_reader: bool,
+    wake_inflight: bool,
+    cancel_seen: bool,
+    poll_failures: u64,
+    gave_up: bool,
+    traced: bool,
+    /// A worker whose pool did not start runs nothing.
+    dead: bool,
+}
+
+pub struct PoolSeeded {
+    pool: Pool,
+    workers: ChunkSeq[PoolWorker],
+    chooser: Rng,
+    idle_rounds: u64,
+    current: u64,
+    failed: bool,
+}
+
+// --- memory helpers -----------------------------------------------------
+
+fn header_at(base: u64, word: u64) -> u64 {
+    base +% HEADER_AT +% word *% WORD
+}
+
+fn worker_at(base: u64, worker: u64, word: u64) -> u64 {
+    base +% WORKERS_AT +% worker *% WORKER_BYTES +% word *% WORD
+}
+
+fn node_at(node: u64, word: u64) -> u64 {
+    node +% word *% WORD
+}
+
+fn hget(base: u64, word: u64) -> u64 eff [Ffi[PoolSys]] {
+    pool_get(header_at(base, word))
+}
+
+fn hput(base: u64, word: u64, value: u64) eff [Ffi[PoolSys]] {
+    pool_put(header_at(base, word), value);
+}
+
+fn wget(base: u64, worker: u64, word: u64) -> u64 eff [Ffi[PoolSys]] {
+    pool_get(worker_at(base, worker, word))
+}
+
+fn wput(base: u64, worker: u64, word: u64, value: u64) eff [Ffi[PoolSys]] {
+    pool_put(worker_at(base, worker, word), value);
+}
+
+fn wadd(base: u64, worker: u64, word: u64, n: u64) eff [Ffi[PoolSys]] {
+    wput(base, worker, word, wget(base, worker, word) +% n);
+}
+
+fn nget(node: u64, word: u64) -> u64 eff [Ffi[PoolSys]] {
+    pool_get(node_at(node, word))
+}
+
+fn nput(node: u64, word: u64, value: u64) eff [Ffi[PoolSys]] {
+    pool_put(node_at(node, word), value);
+}
+
+fn lock(base: u64) eff [Ffi[PoolSys]] {
+    pool_lock(base +% MUTEX_AT);
+}
+
+fn unlock(base: u64) eff [Ffi[PoolSys]] {
+    pool_unlock(base +% MUTEX_AT);
+}
+
+fn flag(value: bool) -> u64 {
+    if value { 1 } else { 0 }
+}
+
+// --- queues (the lock is held) ------------------------------------------
+
+fn queue_len(queue: u64) -> u64 eff [Ffi[PoolSys]] {
+    nget(queue, Q_LEN)
+}
+
+fn queue_push(queue: u64, node: u64) eff [Ffi[PoolSys]] {
+    nput(node, R_NEXT, 0);
+    let tail = nget(queue, Q_TAIL);
+    if tail == 0 {
+        nput(queue, Q_HEAD, node);
+    } else {
+        nput(tail, R_NEXT, node);
+    }
+    nput(queue, Q_TAIL, node);
+    nput(queue, Q_LEN, nget(queue, Q_LEN) +% 1);
+}
+
+/// The node at the front, or 0.
+fn queue_pop(queue: u64) -> u64 eff [Ffi[PoolSys]] {
+    let head = nget(queue, Q_HEAD);
+    if head == 0 {
+        return 0;
+    }
+    let next = nget(head, R_NEXT);
+    nput(queue, Q_HEAD, next);
+    if next == 0 {
+        nput(queue, Q_TAIL, 0);
+    }
+    nput(queue, Q_LEN, nget(queue, Q_LEN) -% 1);
+    head
+}
+
+fn injector(base: u64) -> u64 {
+    header_at(base, H_INJECTOR)
+}
+
+fn local_queue(base: u64, worker: u64) -> u64 {
+    worker_at(base, worker, W_LOCAL)
+}
+
+fn pinned_queue(base: u64, worker: u64) -> u64 {
+    worker_at(base, worker, W_PINNED)
+}
+
+fn take_lifo(base: u64, worker: u64) -> u64 eff [Ffi[PoolSys]] {
+    let held = wget(base, worker, W_LIFO);
+    if held != 0 {
+        wput(base, worker, W_LIFO, 0);
+    }
+    held
+}
+
+fn has_own(base: u64, worker: u64) -> bool eff [Ffi[PoolSys]] {
+    wget(base, worker, W_LIFO) != 0
+        || queue_len(pinned_queue(base, worker)) != 0
+        || queue_len(local_queue(base, worker)) != 0
+}
+
+fn has_stealable(base: u64) -> bool eff [Ffi[PoolSys]] {
+    if queue_len(injector(base)) != 0 {
+        return true;
+    }
+    for i in 0..hget(base, H_WORKERS) {
+        if queue_len(local_queue(base, i)) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// --- wake-ups (the lock is held) ----------------------------------------
+
+fn wake_worker(base: u64, worker: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let state = wget(base, worker, W_STATE);
+    if state == STATE_PARKED_CV {
+        pool_cond_broadcast(base +% PARK_AT);
+    } else {
+        if state == STATE_PARKED_DRIVER {
+            // One byte at most is outstanding per arm, so the pipe never fills.
+            let writer = wget(base, worker, W_WAKE_WRITER);
+            if wget(base, worker, W_ARMED) == 0 && writer != 0 {
+                wput(base, worker, W_ARMED, 1);
+                pool_wake_signal(writer -% 1);
+            }
+        }
+    }
+}
+
+/// Wake one parked worker, if any, to pick up newly published work.
+fn notify_one(base: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if hget(base, H_PARKED) == 0 {
+        return;
+    }
+    let n = hget(base, H_WORKERS);
+    for i in 0..n {
+        if wget(base, i, W_STATE) == STATE_PARKED_CV {
+            wake_worker(base, i);
+            return;
+        }
+    }
+    for i in 0..n {
+        if wget(base, i, W_STATE) == STATE_PARKED_DRIVER {
+            wake_worker(base, i);
+            return;
+        }
+    }
+}
+
+fn wake_all(base: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    for i in 0..hget(base, H_WORKERS) {
+        wake_worker(base, i);
+    }
+    pool_cond_broadcast(base +% PARK_AT);
+}
+
+fn cancel_locked(base: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    hput(base, H_CANCELLED, 1);
+    wake_all(base);
+}
+
+fn record_error(base: u64, worker: u64, code: u32) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if hget(base, H_ERROR_SET) == 0 {
+        hput(base, H_ERROR_SET, 1);
+        hput(base, H_ERROR_WORKER, worker);
+        hput(base, H_ERROR_CODE, widen_u64(code));
+    }
+    cancel_locked(base);
+}
+
+/// Retire `n` live fibers; the run ends when none is left and the pool is not
+/// held open.
+fn finish_locked(base: u64, n: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if n == 0 {
+        return;
+    }
+    let before = hget(base, H_LIVE);
+    hput(base, H_LIVE, before -% n);
+    if before == n && hget(base, H_OPEN) == 0 {
+        hput(base, H_DONE, 1);
+        wake_all(base);
+    }
+}
+
+/// Reserve a live slot; false once a started pool that is not held open has
+/// drained.
+fn reserve_locked(base: u64) -> bool eff [Ffi[PoolSys]] {
+    // A run is done with fibers still live when its last worker retired.
+    if hget(base, H_DESTROYED) != 0 || hget(base, H_DONE) != 0 {
+        return false;
+    }
+    let live = hget(base, H_LIVE);
+    if live == 0 && hget(base, H_OPEN) == 0 && hget(base, H_STARTED) != 0 {
+        return false;
+    }
+    hput(base, H_LIVE, live +% 1);
+    true
+}
+
+fn new_record(base: u64, home: u64, in fiber: PoolContinuation) -> u64 eff [Ffi[PoolSys]] {
+    let id = hget(base, H_NEXT_ID);
+    hput(base, H_NEXT_ID, id +% 1);
+    let record = pool_alloc(RECORD_BYTES);
+    nput(record, R_ID, id);
+    nput(record, R_HOME, home);
+    nput(record, R_KIND, KIND_START);
+    store_state(record, in fiber);
+    record
+}
+
+fn store_state(record: u64, in s: PoolContinuation) eff [Ffi[PoolSys]] {
+    nput(record, R_STATE, s.w0);
+    nput(record, R_STATE +% 1, s.w1);
+    nput(record, R_STATE +% 2, s.w2);
+    nput(record, R_STATE +% 3, s.w3);
+    nput(record, R_STATE +% 4, s.w4);
+    nput(record, R_STATE +% 5, s.w5);
+    nput(record, R_STATE +% 6, s.w6);
+    nput(record, R_STATE +% 7, s.w7);
+}
+
+fn load_state(record: u64) -> PoolContinuation eff [Ffi[PoolSys]] {
+    PoolContinuation {
+        w0: nget(record, R_STATE),
+        w1: nget(record, R_STATE +% 1),
+        w2: nget(record, R_STATE +% 2),
+        w3: nget(record, R_STATE +% 3),
+        w4: nget(record, R_STATE +% 4),
+        w5: nget(record, R_STATE +% 5),
+        w6: nget(record, R_STATE +% 6),
+        w7: nget(record, R_STATE +% 7),
+    }
+}
+
+/// Replace the record's buffer with a copy of `bytes`.
+fn set_buffer(record: u64, in bytes: Slice[u8]) eff [Ffi[PoolSys]] {
+    let old = nget(record, R_BUFFER);
+    if old != 0 {
+        pool_free(old);
+    }
+    let len = bytes.len();
+    let mut address: u64 = 0;
+    if len != 0 {
+        address = pool_alloc(len);
+        pool_copy_in(address, in bytes);
+    }
+    nput(record, R_BUFFER, address);
+    nput(record, R_LENGTH, len);
+}
+
+fn read_bytes(address: u64, len: u64) -> ChunkSeq[u8] eff [Ffi[PoolSys]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(len, 0);
+    if len != 0 {
+        pool_copy_out(address, inout bytes[0..len]);
+    }
+    bytes
+}
+
+fn free_record(record: u64) eff [Ffi[PoolSys]] {
+    let buffer = nget(record, R_BUFFER);
+    if buffer != 0 {
+        pool_free(buffer);
+    }
+    pool_free(record);
+}
+
+// The records whose requests a worker's driver holds. Only that worker touches
+// its list, which frees them when the driver ends without completing them.
+
+fn flight_add(base: u64, worker: u64, record: u64) eff [Ffi[PoolSys]] {
+    let head = wget(base, worker, W_FLIGHT);
+    nput(record, R_FLIGHT_PREV, 0);
+    nput(record, R_FLIGHT_NEXT, head);
+    if head != 0 {
+        nput(head, R_FLIGHT_PREV, record);
+    }
+    wput(base, worker, W_FLIGHT, record);
+}
+
+fn flight_remove(base: u64, worker: u64, record: u64) eff [Ffi[PoolSys]] {
+    let prev = nget(record, R_FLIGHT_PREV);
+    let next = nget(record, R_FLIGHT_NEXT);
+    if prev == 0 {
+        wput(base, worker, W_FLIGHT, next);
+    } else {
+        nput(prev, R_FLIGHT_NEXT, next);
+    }
+    if next != 0 {
+        nput(next, R_FLIGHT_PREV, prev);
+    }
+}
+
+fn flight_free(base: u64, worker: u64) eff [Ffi[PoolSys]] {
+    loop {
+        let record = wget(base, worker, W_FLIGHT);
+        if record == 0 {
+            break;
+        }
+        flight_remove(base, worker, record);
+        free_record(record);
+    }
+}
+
+/// Queue a runnable record on its home, or on `worker`.
+fn place_locked(base: u64, worker: u64, record: u64) eff [Ffi[PoolSys]] {
+    let home = nget(record, R_HOME);
+    if home != 0 {
+        queue_push(pinned_queue(base, home -% 1), record);
+    } else {
+        queue_push(local_queue(base, worker), record);
+    }
+}
+
+// --- the pool -----------------------------------------------------------
+
+pub fn pool_new(config: PoolConfig) -> Result[Pool, PoolError] eff [Ffi[PoolSys]] {
+    let n = config.workers;
+    if n == 0 || n > max_workers() {
+        return Result::Err(PoolError::InvalidWorkers(n));
+    }
+    let base = pool_alloc(WORKERS_AT +% n *% WORKER_BYTES);
+    pool_lock_init(base +% MUTEX_AT);
+    pool_cond_init(base +% PARK_AT);
+    pool_cond_init(base +% START_AT);
+    hput(base, H_WORKERS, n);
+    hput(base, H_SEED, config.seed);
+    hput(base, H_LIFO, flag(config.lifo_slot));
+    hput(base, H_WAKEUP, flag(config.driver_wakeup));
+    hput(base, H_PIN, flag(config.pin_cores));
+    hput(base, H_KEEP, flag(config.keep_results));
+    hput(base, H_NEXT_ID, 1);
+    Result::Ok(Pool { base })
+}
+
+pub fn pool_spawner(pool: Pool) -> PoolSpawner {
+    PoolSpawner { base: pool.base, worker: 0 }
+}
+
+/// The spawner's worker plus one, or 0 for a spawner of no worker or of one
+/// that has retired, whose LIFO slot nothing would ever run. The lock is held.
+fn running_worker(base: u64, spawner: PoolSpawner) -> u64 eff [Ffi[PoolSys]] {
+    if spawner.worker == 0 {
+        return 0;
+    }
+    if wget(base, spawner.worker -% 1, W_GONE) != 0 {
+        return 0;
+    }
+    spawner.worker
+}
+
+/// Spawn a portable fiber. A worker's spawner puts it in that worker's LIFO slot
+/// (or run queue), any other in the injector. Refused once a started pool has
+/// finished.
+pub fn pool_spawn(spawner: PoolSpawner, in fiber: PoolContinuation) -> Result[FiberId, PoolError]
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = spawner.base;
+    lock(base);
+    if !reserve_locked(base) {
+        unlock(base);
+        return Result::Err(PoolError::PoolClosed);
+    }
+    let record = new_record(base, 0, in fiber);
+    let id = nget(record, R_ID);
+    let home = running_worker(base, spawner);
+    if home != 0 {
+        let worker = home -% 1;
+        // Publish at once, so a sibling can run the child before the parent yields.
+        let mut queued = record;
+        if hget(base, H_LIFO) != 0 {
+            queued = wget(base, worker, W_LIFO);
+            wput(base, worker, W_LIFO, record);
+            // Used outside its worker's turn, the spawner may find it parked.
+            wake_worker(base, worker);
+        }
+        if queued != 0 {
+            queue_push(local_queue(base, worker), queued);
+            notify_one(base);
+        }
+    } else {
+        queue_push(injector(base), record);
+        notify_one(base);
+    }
+    unlock(base);
+    Result::Ok(FiberId { bits: id })
+}
+
+/// Spawn a fiber pinned to `worker`: it is never stolen, and all of its I/O goes
+/// through that worker's driver.
+pub fn pool_spawn_pinned(
+    spawner: PoolSpawner,
+    worker: u64,
+    in fiber: PoolContinuation,
+) -> Result[FiberId, PoolError] eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = spawner.base;
+    lock(base);
+    if worker >= hget(base, H_WORKERS) {
+        unlock(base);
+        return Result::Err(PoolError::NoSuchWorker(worker));
+    }
+    if wget(base, worker, W_GONE) != 0 || !reserve_locked(base) {
+        unlock(base);
+        return Result::Err(PoolError::PoolClosed);
+    }
+    let record = new_record(base, worker +% 1, in fiber);
+    let id = nget(record, R_ID);
+    queue_push(pinned_queue(base, worker), record);
+    wake_worker(base, worker);
+    unlock(base);
+    Result::Ok(FiberId { bits: id })
+}
+
+/// Cancel every fiber: queued and later resumptions are marked cancelled, and
+/// in-flight I/O is cancelled in every driver.
+pub fn pool_cancel(spawner: PoolSpawner) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = spawner.base;
+    lock(base);
+    cancel_locked(base);
+    unlock(base);
+}
+
+pub fn pool_is_cancelled(spawner: PoolSpawner) -> bool eff [Ffi[PoolSys]] {
+    lock(spawner.base);
+    let cancelled = hget(spawner.base, H_CANCELLED) != 0;
+    unlock(spawner.base);
+    cancelled
+}
+
+/// The pool's worker count, or 0 once it is destroyed.
+pub fn pool_workers(spawner: PoolSpawner) -> u64 eff [Ffi[PoolSys]] {
+    lock(spawner.base);
+    let n = if hget(spawner.base, H_DESTROYED) != 0 {
+        0
+    } else {
+        hget(spawner.base, H_WORKERS)
+    };
+    unlock(spawner.base);
+    n
+}
+
+/// Fibers spawned and not yet finished.
+pub fn pool_live(pool: Pool) -> u64 eff [Ffi[PoolSys]] {
+    lock(pool.base);
+    let live = hget(pool.base, H_LIVE);
+    unlock(pool.base);
+    live
+}
+
+/// Keep the pool alive while it has no fiber, until `pool_close_open`.
+pub fn pool_hold_open(pool: Pool) eff [Ffi[PoolSys]] {
+    lock(pool.base);
+    hput(pool.base, H_OPEN, 1);
+    unlock(pool.base);
+}
+
+/// Stop holding the pool open: the run ends once the live fibers have finished.
+pub fn pool_close_open(pool: Pool) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = pool.base;
+    lock(base);
+    let was_open = hget(base, H_OPEN) != 0;
+    hput(base, H_OPEN, 0);
+    if was_open && hget(base, H_LIVE) == 0 && hget(base, H_STARTED) != 0 {
+        hput(base, H_DONE, 1);
+        wake_all(base);
+    }
+    unlock(base);
+}
+
+fn begin_locked(base: u64) eff [Ffi[PoolSys]] {
+    hput(base, H_ACTIVE, hget(base, H_WORKERS));
+    hput(base, H_STARTED, 1);
+    hput(base, H_ARRIVED, 0);
+    hput(base, H_ABORTED, 0);
+    hput(base, H_SETUP_SET, 0);
+    if hget(base, H_LIVE) == 0 && hget(base, H_OPEN) == 0 {
+        hput(base, H_DONE, 1);
+    }
+}
+
+/// Begin a threaded run, before the program starts its worker threads.
+pub fn pool_prepare(pool: Pool) eff [Ffi[PoolSys]] {
+    lock(pool.base);
+    begin_locked(pool.base);
+    unlock(pool.base);
+}
+
+/// The argument for the thread of `worker`.
+pub fn pool_thread_context(pool: Pool, worker: u64) -> usize eff [Ffi[PoolSys]] {
+    let context = pool_alloc(CONTEXT_BYTES);
+    nput(context, CTX_POOL, pool.base);
+    nput(context, CTX_WORKER, worker);
+    wrapping_usize(context)
+}
+
+fn setup_failed_locked(base: u64, worker: u64, code: u32) eff [Ffi[PoolSys]] {
+    if hget(base, H_SETUP_SET) == 0 {
+        hput(base, H_SETUP_SET, 1);
+        hput(base, H_SETUP_WORKER, worker);
+        hput(base, H_SETUP_CODE, widen_u64(code));
+    }
+}
+
+/// The thread of `worker` could not be started: release the ones waiting for it.
+/// The context the program made for it is freed.
+pub fn pool_thread_failed(pool: Pool, worker: u64, context: usize, code: u32) eff [Ffi[PoolSys]] {
+    let base = pool.base;
+    pool_free(widen_u64(context));
+    lock(base);
+    setup_failed_locked(base, worker, code);
+    hput(base, H_ABORTED, 1);
+    pool_cond_broadcast(base +% START_AT);
+    unlock(base);
+}
+
+/// Wait until every worker has started or startup was abandoned; true when the
+/// pool is running.
+pub fn pool_wait_started(pool: Pool) -> bool eff [Ffi[PoolSys]] {
+    let base = pool.base;
+    lock(base);
+    let n = hget(base, H_WORKERS);
+    loop {
+        if hget(base, H_ABORTED) != 0 || hget(base, H_ARRIVED) >= n {
+            break;
+        }
+        pool_cond_wait(base +% START_AT, base +% MUTEX_AT);
+    }
+    let ready = hget(base, H_ABORTED) == 0 && hget(base, H_SETUP_SET) == 0;
+    unlock(base);
+    ready
+}
+
+// --- the deterministic driver -------------------------------------------
+
+fn loop_ring(plan: PoolLoopPlan) -> LoopRing {
+    LoopRing {
+        polls: 0,
+        delay: plan.delay,
+        next: 1,
+        fail_polls: plan.fail_polls,
+        queue: ChunkSeq::new[LoopRequest](),
+        arena: ChunkSeq::new[u8](),
+    }
+}
+
+fn loop_submit(
+    inout ring.{arena, next, queue, delay, polls}: LoopRing,
+    write: bool,
+    in buffer: Slice[u8],
+    offset: u64,
+    token: u64,
+) -> u64 {
+    let id = ring.next;
+    ring.next = id +% 1;
+    let start = ring.arena.len();
+    ring.arena.extend(in buffer);
+    ring.queue.push(
+        LoopRequest {
+            id,
+            due: ring.polls +| ring.delay,
+            token,
+            write,
+            offset,
+            start,
+            len: buffer.len(),
+            cancelled: false,
+        },
+    );
+    id
+}
+
+fn loop_cancel(inout ring.{queue}: LoopRing, id: u64) {
+    for i in 0..ring.queue.len() {
+        match ring.queue.try_get(i) {
+            Option::Some(r) => {
+                if r.id == id && !r.cancelled {
+                    let mut changed = r;
+                    changed.cancelled = true;
+                    changed.due = 0;
+                    let _ = ring.queue.try_set(i, changed);
+                }
+            }
+            Option::None => {}
+        }
+    }
+}
+
+fn loop_cancel_all(inout ring.{queue}: LoopRing) {
+    for i in 0..ring.queue.len() {
+        match ring.queue.try_get(i) {
+            Option::Some(r) => {
+                if !r.cancelled {
+                    let mut changed = r;
+                    changed.cancelled = true;
+                    changed.due = 0;
+                    let _ = ring.queue.try_set(i, changed);
+                }
+            }
+            Option::None => {}
+        }
+    }
+}
+
+fn loop_poll(inout ring.{arena, fail_polls, polls, queue}: LoopRing) -> PoolPoll {
+    ring.polls = ring.polls +% 1;
+    let mut done: ChunkSeq[PoolCompletion] = ChunkSeq::new[PoolCompletion]();
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut kept: ChunkSeq[LoopRequest] = ChunkSeq::new[LoopRequest]();
+    let mut kept_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..ring.queue.len() {
+        match ring.queue.try_get(i) {
+            Option::Some(r) => {
+                if r.due <= ring.polls {
+                    let at = data.len();
+                    if !r.cancelled && !r.write {
+                        let fill = wrapping_u8(r.offset);
+                        for _ in 0..r.len {
+                            data.push(fill);
+                        }
+                    } else {
+                        data.extend(in ring.arena[r.start..r.start +% r.len]);
+                    }
+                    done.push(
+                        PoolCompletion {
+                            id: r.id,
+                            token: r.token,
+                            ok: !r.cancelled,
+                            bytes: if r.cancelled { 0 } else { r.len },
+                            errno: if r.cancelled {
+                                pool_cancelled_errno()
+                            } else {
+                                0
+                            },
+                            start: at,
+                            len: r.len,
+                        },
+                    );
+                } else {
+                    let mut moved = r;
+                    moved.start = kept_bytes.len();
+                    kept_bytes.extend(in ring.arena[r.start..r.start +% r.len]);
+                    kept.push(moved);
+                }
+            }
+            Option::None => {}
+        }
+    }
+    ring.queue = kept;
+    ring.arena = kept_bytes;
+    let mut error: u32 = 0;
+    if ring.fail_polls > 0 {
+        ring.fail_polls = ring.fail_polls -% 1;
+        error = 1;
+    }
+    PoolPoll { done, data, error }
+}
+
+// --- a worker's driver --------------------------------------------------
+
+fn driver_pending(in w: PoolWorker) -> u64 {
+    if w.simulated {
+        w.ring.queue.len()
+    } else {
+        pool_os_pending(in w.os)
+    }
+}
+
+/// In-flight fiber requests (the wake read excluded).
+fn fiber_io(in w: PoolWorker) -> u64 {
+    driver_pending(in w) -% flag(w.wake_inflight)
+}
+
+fn driver_submit(
+    inout w.{os, ring.arena, ring.delay, ring.next, ring.polls, ring.queue, simulated}: PoolWorker,
+    file: u64,
+    write: bool,
+    in buffer: Slice[u8],
+    offset: u64,
+    token: u64,
+) -> Result[u64, u32] eff [Ffi[PulseSys]] {
+    if w.simulated {
+        Result::Ok(loop_submit(inout w.ring, write, in buffer, offset, token))
+    } else {
+        pool_os_submit(inout w.os, file, write, in buffer, offset, token)
+    }
+}
+
+fn driver_cancel(inout w.{os, ring.queue, simulated}: PoolWorker, id: u64) -> u32
+    eff [Ffi[PulseSys]] {
+    if w.simulated {
+        loop_cancel(inout w.ring, id);
+        0
+    } else {
+        pool_os_cancel(inout w.os, id)
+    }
+}
+
+fn driver_cancel_all(inout w.{os, ring.queue, simulated}: PoolWorker) -> u32 eff [Ffi[PulseSys]] {
+    if w.simulated {
+        loop_cancel_all(inout w.ring);
+        0
+    } else {
+        pool_os_cancel_all(inout w.os)
+    }
+}
+
+fn driver_poll(
+    inout w.{os, ring.arena, ring.fail_polls, ring.polls, ring.queue, simulated}: PoolWorker,
+    wait: bool,
+) -> PoolPoll eff [Ffi[PulseSys]] {
+    if w.simulated {
+        loop_poll(inout w.ring)
+    } else {
+        pool_os_poll(inout w.os, wait)
+    }
+}
+
+fn driver_close(inout w.{os, simulated}: PoolWorker) eff [Ffi[PulseSys]] {
+    if !w.simulated {
+        pool_os_close(inout w.os);
+    }
+}
+
+// --- the worker ---------------------------------------------------------
+
+fn blank_worker(base: u64, index: u64, seed: u64, traced: bool) -> PoolWorker {
+    PoolWorker {
+        base,
+        index,
+        simulated: true,
+        os: pool_os_none(),
+        ring: loop_ring(PoolLoopPlan { delay: 0, fail_polls: 0 }),
+        rng: rng_new(seed, index +% 1),
+        ticks: 0,
+        lifo_streak: 0,
+        reader: 0,
+        has_reader: false,
+        wake_inflight: false,
+        cancel_seen: false,
+        poll_failures: 0,
+        gave_up: false,
+        traced,
+        dead: false,
+    }
+}
+
+/// Give `w` the chosen driver, or the error.
+fn build_driver(inout w.{os, ring, simulated}: PoolWorker, choice: PoolDriverChoice) -> u32
+    eff [Ffi[PulseSys]] {
+    match choice {
+        PoolDriverChoice::PoolOsRing(entries) => {
+            match pool_os_new(entries) {
+                Result::Ok(os) => {
+                    w.os = os;
+                    w.simulated = false;
+                    0
+                }
+                Result::Err(code) => code,
+            }
+        }
+        PoolDriverChoice::PoolLoopRing(plan) => {
+            w.ring = loop_ring(plan);
+            w.simulated = true;
+            0
+        }
+    }
+}
+
+/// The body of a worker thread starts here: build the driver, wait for every
+/// sibling, and pin the thread when the pool asks.
+pub fn pool_worker(context: usize, choice: PoolDriverChoice) -> PoolWorker
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let address = widen_u64(context);
+    let base = nget(address, CTX_POOL);
+    let index = nget(address, CTX_WORKER);
+    pool_free(address);
+    lock(base);
+    let seed = hget(base, H_SEED);
+    let n = hget(base, H_WORKERS);
+    let wakeup = hget(base, H_WAKEUP) != 0;
+    let pin = hget(base, H_PIN) != 0;
+    unlock(base);
+    let mut w = blank_worker(base, index, seed, false);
+    let mut failure = build_driver(inout w, choice);
+    let mut writer: u64 = 0;
+    if failure == 0 && wakeup {
+        match pool_wake_open() {
+            Result::Ok(pipe) => {
+                w.reader = pipe.reader;
+                w.has_reader = true;
+                writer = pipe.writer +% 1;
+            }
+            Result::Err(code) => failure = code,
+        }
+    }
+    lock(base);
+    wput(base, index, W_WAKE_WRITER, writer);
+    if failure != 0 {
+        setup_failed_locked(base, index, failure);
+    }
+    hput(base, H_ARRIVED, hget(base, H_ARRIVED) +% 1);
+    pool_cond_broadcast(base +% START_AT);
+    loop {
+        if hget(base, H_ABORTED) != 0 || hget(base, H_ARRIVED) >= n {
+            break;
+        }
+        pool_cond_wait(base +% START_AT, base +% MUTEX_AT);
+    }
+    let ready = hget(base, H_ABORTED) == 0 && hget(base, H_SETUP_SET) == 0;
+    unlock(base);
+    if !ready {
+        w.dead = true;
+        return w;
+    }
+    if pin {
+        match pool_pin(index) {
+            Option::Some(core) => {
+                lock(base);
+                wput(base, index, W_CORE, core +% 1);
+                unlock(base);
+            }
+            Option::None => {}
+        }
+    }
+    w
+}
+
+fn observe_cancel(inout w.{cancel_seen, os, ring.queue, simulated, base, index}: PoolWorker)
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if w.cancel_seen {
+        return;
+    }
+    lock(w.base);
+    let cancelled = hget(w.base, H_CANCELLED) != 0;
+    unlock(w.base);
+    if !cancelled {
+        return;
+    }
+    w.cancel_seen = true;
+    // The wake read is cancelled too; it is re-armed at the next park.
+    let code = driver_cancel_all(inout w);
+    if code != 0 {
+        lock(w.base);
+        record_error(w.base, w.index, code);
+        unlock(w.base);
+    }
+}
+
+fn arm_wake(
+    inout w.{
+        os,
+        ring.arena,
+        ring.delay,
+        ring.next,
+        ring.polls,
+        ring.queue,
+        simulated,
+        wake_inflight,
+        has_reader,
+        reader
+    }: PoolWorker
+) eff [Ffi[PulseSys]] {
+    if w.wake_inflight || !w.has_reader {
+        return;
+    }
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buffer.resize(WAKE_BUFFER, 0);
+    let reader = w.reader;
+    match driver_submit(inout w, reader, false, in buffer[0..WAKE_BUFFER], 0, WAKE_TOKEN) {
+        Result::Ok(_) => w.wake_inflight = true,
+        // A driver full of fiber I/O is not a failure: this park polls on a
+        // timer and the wake read is retried at the next park.
+        Result::Err(_) => {}
+    }
+}
+
+/// Collect what the driver finished; when `wait`, block until something has.
+fn harvest(inout w: PoolWorker, wait: bool) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if w.gave_up {
+        return;
+    }
+    let batch = driver_poll(inout w, wait);
+    let base = w.base;
+    let mut fibers: u64 = 0;
+    lock(base);
+    for i in 0..batch.done.len() {
+        match batch.done.try_get(i) {
+            Option::Some(c) => {
+                if c.token == WAKE_TOKEN {
+                    w.wake_inflight = false;
+                    wput(base, w.index, W_ARMED, 0);
+                    // An end of file means every writer is gone: never re-arm a
+                    // read that would complete at once forever.
+                    if c.ok && c.bytes == 0 {
+                        pool_close(w.reader);
+                        w.has_reader = false;
+                    }
+                } else {
+                    fibers = fibers +% 1;
+                    let record = c.token;
+                    flight_remove(base, w.index, record);
+                    nput(record, R_KIND, KIND_IO);
+                    nput(record, R_OK, flag(c.ok));
+                    nput(record, R_BYTES, c.bytes);
+                    nput(record, R_ERRNO, widen_u64(c.errno));
+                    set_buffer(record, in batch.data[c.start..c.start +% c.len]);
+                    place_locked(base, w.index, record);
+                }
+            }
+            Option::None => {}
+        }
+    }
+    if fibers > 1 {
+        notify_one(base);
+    }
+    if batch.error == 0 {
+        w.poll_failures = 0;
+    } else {
+        w.poll_failures = w.poll_failures +% 1;
+        record_error(base, w.index, batch.error);
+        if w.poll_failures >= MAX_POLL_FAILURES {
+            give_up(inout w);
+        }
+    }
+    unlock(base);
+}
+
+/// The driver cannot make progress: hand runnable fibers to the others and count
+/// the ones it still owns as abandoned. The lock is held.
+fn give_up(inout w: PoolWorker) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = w.base;
+    let me = w.index;
+    w.gave_up = true;
+    let lost = fiber_io(in w);
+    wadd(base, me, W_ABANDONED, lost);
+    // Pinned fibers cannot move and nobody else may run them: they stay queued,
+    // come back as stranded, and no longer count as live.
+    wput(base, me, W_GONE, 1);
+    let pinned = queue_len(pinned_queue(base, me));
+    let active = hget(base, H_ACTIVE);
+    hput(base, H_ACTIVE, active -% 1);
+    if active > 1 {
+        loop {
+            let record = queue_pop(local_queue(base, me));
+            if record == 0 {
+                break;
+            }
+            queue_push(injector(base), record);
+        }
+        let held = take_lifo(base, me);
+        if held != 0 {
+            queue_push(injector(base), held);
+        }
+        finish_locked(base, lost +% pinned);
+    } else {
+        let held = take_lifo(base, me);
+        if held != 0 {
+            queue_push(local_queue(base, me), held);
+        }
+        // Nobody is left to run anything: end the run.
+        hput(base, H_DONE, 1);
+    }
+    wake_all(base);
+}
+
+/// A runnable record and the worker it was stolen from, plus one. The lock is
+/// held.
+fn next_job(inout w.{base, index, lifo_streak, rng, ticks}: PoolWorker) -> (u64, u64)
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = w.base;
+    let me = w.index;
+    w.ticks = w.ticks +% 1;
+    if w.ticks % INJECTOR_PERIOD == 0 {
+        let record = queue_pop(injector(base));
+        if record != 0 {
+            return (record, 0);
+        }
+    }
+    if w.lifo_streak < MAX_LIFO_STREAK {
+        let record = take_lifo(base, me);
+        if record != 0 {
+            w.lifo_streak = w.lifo_streak +% 1;
+            return (record, 0);
+        }
+    }
+    w.lifo_streak = 0;
+    // The pinned and local queues alternate, so neither starves the other.
+    let pinned_first = (w.ticks & 1) == 0;
+    let first = if pinned_first {
+        pinned_queue(base, me)
+    } else {
+        local_queue(base, me)
+    };
+    let second = if pinned_first {
+        local_queue(base, me)
+    } else {
+        pinned_queue(base, me)
+    };
+    let mut record = queue_pop(first);
+    if record == 0 {
+        record = queue_pop(second);
+    }
+    if record == 0 {
+        record = take_lifo(base, me);
+    }
+    if record == 0 {
+        record = queue_pop(injector(base));
+    }
+    if record != 0 {
+        return (record, 0);
+    }
+    steal(inout w)
+}
+
+fn steal(inout w.{rng, base, index}: PoolWorker) -> (u64, u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = w.base;
+    let me = w.index;
+    let n = hget(base, H_WORKERS);
+    if n < 2 {
+        return (0, 0);
+    }
+    wadd(base, me, W_ATTEMPTS, 1);
+    let start = rng_below(inout w.rng, n);
+    for k in 0..n {
+        let victim = (start +% k) % n;
+        if victim != me {
+            let len = queue_len(local_queue(base, victim));
+            if len != 0 {
+                // About half of the victim's queue, at most one batch: run the
+                // first and keep the rest.
+                let half = (len -% 1) / 2;
+                let extra_limit = if half < MAX_STEAL_BATCH -% 1 {
+                    half
+                } else {
+                    MAX_STEAL_BATCH -% 1
+                };
+                let first = queue_pop(local_queue(base, victim));
+                let mut extra: u64 = 0;
+                for _ in 0..extra_limit {
+                    let moved = queue_pop(local_queue(base, victim));
+                    if moved == 0 {
+                        break;
+                    }
+                    queue_push(local_queue(base, me), moved);
+                    extra = extra +% 1;
+                }
+                wadd(base, me, W_STOLEN, 1 +% extra);
+                if extra > 0 {
+                    notify_one(base);
+                }
+                return (first, victim +% 1);
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// The resumption of `record`, traced when the run is. The lock is held.
+fn resumption(in w: PoolWorker, record: u64, stolen_from: u64) -> PoolResumption
+    eff [Ffi[PoolSys]] {
+    let base = w.base;
+    let cancelled = hget(base, H_CANCELLED) != 0;
+    let kind = nget(record, R_KIND);
+    let event = if kind == KIND_IO {
+        PoolEvent::PoolFinishedIo
+    } else {
+        if kind == KIND_YIELD {
+            PoolEvent::PoolYielded
+        } else {
+            PoolEvent::PoolStarted
+        }
+    };
+    let id = nget(record, R_ID);
+    if w.traced {
+        let entry = pool_alloc(TRACE_BYTES);
+        let step = hget(base, H_TRACE_STEP);
+        hput(base, H_TRACE_STEP, step +% 1);
+        nput(entry, T_STEP, step);
+        nput(entry, T_WORKER, w.index);
+        nput(entry, T_FIBER, id);
+        nput(entry, T_EVENT, if cancelled { EVENT_CANCELLED } else { kind });
+        nput(entry, T_STOLEN, stolen_from);
+        queue_push(header_at(base, H_TRACE_LIST), entry);
+    }
+    wadd(base, w.index, W_RESUMED, 1);
+    let len = nget(record, R_LENGTH);
+    PoolResumption {
+        task: record,
+        id: FiberId { bits: id },
+        fiber: load_state(record),
+        event,
+        cancelled,
+        file: nget(record, R_HANDLE),
+        ok: nget(record, R_OK) != 0,
+        bytes: nget(record, R_BYTES),
+        errno: wrapping_u32(nget(record, R_ERRNO)),
+        buffer: read_bytes(nget(record, R_BUFFER), len),
+        spawner: PoolSpawner { base, worker: w.index +% 1 },
+    }
+}
+
+/// One step: see cancellation, collect completions and pick a fiber. Never
+/// blocks.
+fn step(inout w: PoolWorker) -> PoolTurn eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if w.gave_up {
+        return PoolTurn::PoolStop;
+    }
+    observe_cancel(inout w);
+    if driver_pending(in w) > 0 {
+        harvest(inout w, false);
+        // Three failed polls in a row retire the worker: it must not run
+        // anything after `give_up` handed its fibers on.
+        if w.gave_up {
+            return PoolTurn::PoolStop;
+        }
+    }
+    let base = w.base;
+    lock(base);
+    let (record, stolen_from) = next_job(inout w);
+    if record == 0 {
+        unlock(base);
+        return PoolTurn::PoolStop;
+    }
+    let turn = resumption(in w, record, stolen_from);
+    unlock(base);
+    PoolTurn::PoolResume(turn)
+}
+
+fn should_wake(in w: PoolWorker) -> bool eff [Ffi[PoolSys]] {
+    let base = w.base;
+    hget(base, H_DONE) != 0
+        || (hget(base, H_CANCELLED) != 0 && !w.cancel_seen)
+        || has_own(base, w.index)
+        || has_stealable(base)
+}
+
+/// Sleep until there may be work: a wake-up, a completion or a timeout. The
+/// caller rechecks everything.
+fn park(inout w: PoolWorker) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = w.base;
+    let me = w.index;
+    let io = fiber_io(in w) > 0;
+    lock(base);
+    wadd(base, me, W_PARKS, 1);
+    let wakeup = hget(base, H_WAKEUP) != 0;
+    unlock(base);
+    if io && wakeup {
+        arm_wake(inout w);
+        if w.wake_inflight {
+            lock(base);
+            wput(base, me, W_STATE, STATE_PARKED_DRIVER);
+            hput(base, H_PARKED, hget(base, H_PARKED) +% 1);
+            let wake = should_wake(in w);
+            unlock(base);
+            if !wake {
+                harvest(inout w, true);
+            }
+            lock(base);
+            hput(base, H_PARKED, hget(base, H_PARKED) -% 1);
+            wput(base, me, W_STATE, STATE_RUNNING);
+            unlock(base);
+            return;
+        }
+    }
+    lock(base);
+    wput(base, me, W_STATE, STATE_PARKED_CV);
+    hput(base, H_PARKED, hget(base, H_PARKED) +% 1);
+    if !should_wake(in w) {
+        let ms = if io {
+            PARK_TIMEOUT_IO_MS
+        } else {
+            PARK_TIMEOUT_IDLE_MS
+        };
+        pool_cond_wait_ms(base +% PARK_AT, base +% MUTEX_AT, ms);
+    }
+    hput(base, H_PARKED, hget(base, H_PARKED) -% 1);
+    wput(base, me, W_STATE, STATE_RUNNING);
+    unlock(base);
+}
+
+fn finished(in w: PoolWorker) -> bool eff [Ffi[PoolSys]] {
+    lock(w.base);
+    let done = hget(w.base, H_DONE) != 0;
+    unlock(w.base);
+    done
+}
+
+/// The next fiber for this worker to resume, parking while there is none, or
+/// `PoolStop` once the run is over.
+pub fn pool_turn(inout w: PoolWorker) -> PoolTurn eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if w.dead {
+        return PoolTurn::PoolStop;
+    }
+    loop {
+        if w.gave_up || finished(in w) {
+            break;
+        }
+        match step(inout w) {
+            PoolTurn::PoolResume(turn) => return PoolTurn::PoolResume(turn),
+            PoolTurn::PoolStop => {}
+        }
+        if !w.gave_up && !finished(in w) {
+            park(inout w);
+        }
+    }
+    PoolTurn::PoolStop
+}
+
+/// Keep the record's result when the pool keeps results, and free it.
+fn retire(base: u64, record: u64, list: u64, in bytes: Slice[u8])
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let id = nget(record, R_ID);
+    free_record(record);
+    if hget(base, H_KEEP) != 0 {
+        let node = pool_alloc(RESULT_BYTES);
+        nput(node, N_ID, id);
+        let len = bytes.len();
+        if len != 0 {
+            let address = pool_alloc(len);
+            pool_copy_in(address, in bytes);
+            nput(node, N_BUFFER, address);
+        }
+        nput(node, N_LENGTH, len);
+        queue_push(header_at(base, list), node);
+    }
+    finish_locked(base, 1);
+}
+
+fn submit(
+    inout w.{
+        os,
+        ring.arena,
+        ring.delay,
+        ring.next,
+        ring.polls,
+        ring.queue,
+        simulated,
+        base,
+        index
+    }: PoolWorker,
+    record: u64,
+    sink request: PoolRequest,
+) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = w.base;
+    let PoolRequest { file, write, offset, buffer, then } = request;
+    store_state(record, in then);
+    nput(record, R_HANDLE, file);
+    set_buffer(record, in buffer);
+    lock(base);
+    wadd(base, w.index, W_SUBMITTED, 1);
+    unlock(base);
+    match driver_submit(inout w, file, write, in buffer, offset, record) {
+        Result::Ok(id) => {
+            flight_add(base, w.index, record);
+            lock(base);
+            let cancelled = hget(base, H_CANCELLED) != 0;
+            unlock(base);
+            if cancelled {
+                let code = driver_cancel(inout w, id);
+                if code != 0 {
+                    lock(base);
+                    record_error(base, w.index, code);
+                    unlock(base);
+                }
+            }
+        }
+        Result::Err(code) => {
+            lock(base);
+            nput(record, R_KIND, KIND_IO);
+            nput(record, R_OK, 0);
+            nput(record, R_BYTES, 0);
+            nput(record, R_ERRNO, widen_u64(code));
+            place_locked(base, w.index, record);
+            unlock(base);
+        }
+    }
+}
+
+/// Give back what resuming `task` returned.
+pub fn pool_settle(
+    inout w.{
+        base,
+        index,
+        os,
+        ring.arena,
+        ring.delay,
+        ring.next,
+        ring.polls,
+        ring.queue,
+        simulated
+    }: PoolWorker,
+    task: u64,
+    sink step: PoolStep,
+) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = w.base;
+    match step {
+        PoolStep::PoolComplete(value) => {
+            lock(base);
+            retire(base, task, H_DONE_LIST, in value);
+            unlock(base);
+        }
+        PoolStep::PoolFail(error) => {
+            lock(base);
+            retire(base, task, H_FAILED_LIST, in error);
+            unlock(base);
+        }
+        PoolStep::PoolYield(next) => {
+            lock(base);
+            store_state(task, in next);
+            nput(task, R_KIND, KIND_YIELD);
+            place_locked(base, w.index, task);
+            // Publish before checking for sleepers: a worker parking later
+            // rechecks the queues after counting itself parked.
+            if hget(base, H_PARKED) != 0 && queue_len(local_queue(base, w.index)) > 1 {
+                notify_one(base);
+            }
+            unlock(base);
+        }
+        PoolStep::PoolIo(request) => submit(inout w, task, sink request),
+    }
+}
+
+/// Release the driver: cancel the wake read and drain what is left.
+fn close_worker(inout w: PoolWorker) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = w.base;
+    lock(base);
+    let writer = wget(base, w.index, W_WAKE_WRITER);
+    wput(base, w.index, W_WAKE_WRITER, 0);
+    unlock(base);
+    if writer != 0 {
+        pool_close(writer -% 1);
+    }
+    if !w.gave_up {
+        let _ = driver_cancel_all(inout w);
+        loop {
+            if driver_pending(in w) == 0 {
+                break;
+            }
+            let batch = driver_poll(inout w, true);
+            for i in 0..batch.done.len() {
+                match batch.done.try_get(i) {
+                    // Only the wake read can be left once every fiber finished;
+                    // a fiber here was abandoned by an aborted run.
+                    Option::Some(c) => {
+                        if c.token != WAKE_TOKEN {
+                            lock(base);
+                            wadd(base, w.index, W_ABANDONED, 1);
+                            unlock(base);
+                        }
+                    }
+                    Option::None => {}
+                }
+            }
+            if batch.error != 0 {
+                lock(base);
+                wadd(base, w.index, W_ABANDONED, driver_pending(in w));
+                unlock(base);
+                break;
+            }
+        }
+    }
+    driver_close(inout w);
+    flight_free(base, w.index);
+    if w.has_reader {
+        pool_close(w.reader);
+        w.has_reader = false;
+    }
+}
+
+/// End a worker thread; the value is the thread's result.
+pub fn pool_worker_close(inout w: PoolWorker) -> usize eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    close_worker(inout w);
+    0
+}
+
+// --- the result ---------------------------------------------------------
+
+/// Items of the result list `list` in order, their bytes appended to `data`.
+fn drain_results(base: u64, list: u64, inout data: ChunkSeq[u8]) -> ChunkSeq[PoolItem]
+    eff [Ffi[PoolSys]] {
+    let mut items: ChunkSeq[PoolItem] = ChunkSeq::new[PoolItem]();
+    loop {
+        let node = queue_pop(header_at(base, list));
+        if node == 0 {
+            break;
+        }
+        let len = nget(node, N_LENGTH);
+        let start = data.len();
+        let buffer = nget(node, N_BUFFER);
+        if len != 0 {
+            let bytes = read_bytes(buffer, len);
+            data.extend(in bytes);
+            pool_free(buffer);
+        }
+        items.push(PoolItem { id: FiberId { bits: nget(node, N_ID) }, start, len });
+        pool_free(node);
+    }
+    items
+}
+
+fn item_at(in items: Slice[PoolItem], i: u64) -> PoolItem {
+    items.try_get(i).unwrap_or(PoolItem { id: FiberId { bits: 0 }, start: 0, len: 0 })
+}
+
+/// Sort by fiber id (a bottom-up merge sort).
+fn sort_items(inout items: ChunkSeq[PoolItem]) {
+    let n = items.len();
+    let mut width: u64 = 1;
+    loop {
+        if width >= n {
+            break;
+        }
+        let mut merged: ChunkSeq[PoolItem] = ChunkSeq::new[PoolItem]();
+        let mut low: u64 = 0;
+        loop {
+            if low >= n {
+                break;
+            }
+            let middle = if low +% width < n { low +% width } else { n };
+            let high = if middle +% width < n {
+                middle +% width
+            } else {
+                n
+            };
+            let mut i = low;
+            let mut j = middle;
+            loop {
+                if i >= middle && j >= high {
+                    break;
+                }
+                let left = item_at(in items.as_slice(), i);
+                let right = item_at(in items.as_slice(), j);
+                if j >= high || (i < middle && left.id.bits <= right.id.bits) {
+                    merged.push(left);
+                    i = i +% 1;
+                } else {
+                    merged.push(right);
+                    j = j +% 1;
+                }
+            }
+            low = high;
+        }
+        items = merged;
+        width = width *% 2;
+    }
+}
+
+fn event_of(kind: u64) -> TraceEvent {
+    if kind == KIND_START {
+        TraceEvent::TraceStart
+    } else {
+        if kind == KIND_YIELD {
+            TraceEvent::TraceYield
+        } else {
+            if kind == KIND_IO {
+                TraceEvent::TraceIo
+            } else {
+                TraceEvent::TraceCancelled
+            }
+        }
+    }
+}
+
+fn drain_trace(base: u64) -> ChunkSeq[TraceEntry] eff [Ffi[PoolSys]] {
+    let mut trace: ChunkSeq[TraceEntry] = ChunkSeq::new[TraceEntry]();
+    loop {
+        let node = queue_pop(header_at(base, H_TRACE_LIST));
+        if node == 0 {
+            break;
+        }
+        let from = nget(node, T_STOLEN);
+        let stolen_from = if from == 0 {
+            Option::None
+        } else {
+            Option::Some(from -% 1)
+        };
+        trace.push(
+            TraceEntry {
+                step: nget(node, T_STEP),
+                worker: nget(node, T_WORKER),
+                fiber: FiberId { bits: nget(node, T_FIBER) },
+                event: event_of(nget(node, T_EVENT)),
+                stolen_from,
+            },
+        );
+        pool_free(node);
+    }
+    trace
+}
+
+fn drain_queue(queue: u64, inout records: ChunkSeq[u64]) eff [Ffi[PoolSys]] {
+    loop {
+        let record = queue_pop(queue);
+        if record == 0 {
+            break;
+        }
+        records.push(record);
+    }
+}
+
+/// Every queued record, oldest queue first. The lock is held.
+fn queued_records(base: u64) -> ChunkSeq[u64] eff [Ffi[PoolSys]] {
+    let mut records: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    drain_queue(injector(base), inout records);
+    for i in 0..hget(base, H_WORKERS) {
+        drain_queue(local_queue(base, i), inout records);
+        drain_queue(pinned_queue(base, i), inout records);
+        let held = take_lifo(base, i);
+        if held != 0 {
+            records.push(held);
+        }
+    }
+    records
+}
+
+fn drain_stranded(base: u64) -> ChunkSeq[PoolStrandedFiber] eff [Ffi[PoolSys]] {
+    let records = queued_records(base);
+    // Sorted by fiber id.
+    let mut order: ChunkSeq[PoolItem] = ChunkSeq::new[PoolItem]();
+    for i in 0..records.len() {
+        let record = records.try_get(i).unwrap_or(0);
+        order.push(PoolItem { id: FiberId { bits: nget(record, R_ID) }, start: record, len: 0 });
+    }
+    sort_items(inout order);
+    let mut stranded: ChunkSeq[PoolStrandedFiber] = ChunkSeq::new[PoolStrandedFiber]();
+    for i in 0..order.len() {
+        let item = item_at(in order.as_slice(), i);
+        let kind = nget(item.start, R_KIND);
+        let event = if kind == KIND_IO {
+            PoolEvent::PoolFinishedIo
+        } else {
+            if kind == KIND_YIELD {
+                PoolEvent::PoolYielded
+            } else {
+                PoolEvent::PoolStarted
+            }
+        };
+        stranded.push(PoolStrandedFiber { id: item.id, fiber: load_state(item.start), event });
+        free_record(item.start);
+    }
+    stranded
+}
+
+fn worker_stats(base: u64) -> ChunkSeq[WorkerStats] eff [Ffi[PoolSys]] {
+    let mut stats: ChunkSeq[WorkerStats] = ChunkSeq::new[WorkerStats]();
+    for i in 0..hget(base, H_WORKERS) {
+        let core = wget(base, i, W_CORE);
+        stats.push(
+            WorkerStats {
+                resumed: wget(base, i, W_RESUMED),
+                stolen: wget(base, i, W_STOLEN),
+                steal_attempts: wget(base, i, W_ATTEMPTS),
+                submitted: wget(base, i, W_SUBMITTED),
+                parked: wget(base, i, W_PARKS),
+                pinned_core: if core == 0 {
+                    Option::None
+                } else {
+                    Option::Some(core -% 1)
+                },
+            },
+        );
+    }
+    stats
+}
+
+/// The report of a finished run. A setup failure leaves the pool ready to run
+/// again with every fiber still queued.
+fn report(base: u64, sorted: bool) -> PoolReport eff [Ffi[PoolSys]] {
+    lock(base);
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if hget(base, H_SETUP_SET) != 0 {
+        let worker = hget(base, H_SETUP_WORKER);
+        let errno = wrapping_u32(hget(base, H_SETUP_CODE));
+        hput(base, H_STARTED, 0);
+        hput(base, H_DONE, 0);
+        hput(base, H_SETUP_SET, 0);
+        hput(base, H_OPEN, 0);
+        unlock(base);
+        return PoolReport {
+            outcome: PoolOutcome::PoolSetupFailed,
+            worker,
+            errno,
+            completed: ChunkSeq::new[PoolItem](),
+            failures: ChunkSeq::new[PoolItem](),
+            data,
+            workers: ChunkSeq::new[WorkerStats](),
+            trace: ChunkSeq::new[TraceEntry](),
+            stranded: ChunkSeq::new[PoolStrandedFiber](),
+            abandoned: 0,
+        };
+    }
+    let mut completed = drain_results(base, H_DONE_LIST, inout data);
+    let mut failures = drain_results(base, H_FAILED_LIST, inout data);
+    if sorted {
+        sort_items(inout completed);
+        sort_items(inout failures);
+    }
+    let trace = drain_trace(base);
+    let workers = worker_stats(base);
+    let mut abandoned: u64 = 0;
+    for i in 0..hget(base, H_WORKERS) {
+        abandoned = abandoned +% wget(base, i, W_ABANDONED);
+    }
+    let failed = hget(base, H_ERROR_SET) != 0;
+    let worker = hget(base, H_ERROR_WORKER);
+    let errno = wrapping_u32(hget(base, H_ERROR_CODE));
+    hput(base, H_ERROR_SET, 0);
+    let stranded = drain_stranded(base);
+    let outcome = if failed || stranded.len() > 0 {
+        PoolOutcome::PoolDriverFailed
+    } else {
+        PoolOutcome::PoolRan
+    };
+    unlock(base);
+    PoolReport {
+        outcome,
+        worker: if failed { worker } else { 0 },
+        errno: if failed { errno } else { 0 },
+        completed,
+        failures,
+        data,
+        workers,
+        trace,
+        stranded,
+        abandoned,
+    }
+}
+
+/// What a threaded run produced, once the program has joined every thread.
+/// Completed and failed fibers are sorted by id.
+pub fn pool_collect(pool: Pool) -> PoolReport eff [Ffi[PoolSys]] {
+    report(pool.base, true)
+}
+
+/// Discard a pool: every fiber still queued is dropped. Returns how many. The
+/// pool's file stays valid and reports it closed.
+pub fn pool_destroy(pool: Pool) -> u64 eff [Ffi[PoolSys]] {
+    let base = pool.base;
+    lock(base);
+    let records = queued_records(base);
+    for i in 0..records.len() {
+        free_record(records.try_get(i).unwrap_or(0));
+    }
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let _ = drain_results(base, H_DONE_LIST, inout data);
+    let _ = drain_results(base, H_FAILED_LIST, inout data);
+    let _ = drain_trace(base);
+    hput(base, H_DESTROYED, 1);
+    hput(base, H_LIVE, 0);
+    unlock(base);
+    records.len()
+}
+
+// --- the seeded run -----------------------------------------------------
+
+/// Run every worker on the calling thread, one `choices` entry per worker.
+pub fn pool_seeded(pool: Pool, in choices: Slice[PoolDriverChoice]) -> PoolSeeded
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let base = pool.base;
+    lock(base);
+    let n = hget(base, H_WORKERS);
+    let seed = hget(base, H_SEED);
+    unlock(base);
+    let mut workers: ChunkSeq[PoolWorker] = ChunkSeq::new[PoolWorker]();
+    let mut failed = false;
+    for i in 0..n {
+        let mut w = blank_worker(base, i, seed, true);
+        let choice = choices.try_get(i)
+            .unwrap_or(PoolDriverChoice::PoolLoopRing(PoolLoopPlan { delay: 1, fail_polls: 0 }));
+        let code = build_driver(inout w, choice);
+        if code != 0 {
+            lock(base);
+            setup_failed_locked(base, i, code);
+            unlock(base);
+            failed = true;
+            break;
+        }
+        workers.push(sink w);
+    }
+    if !failed {
+        lock(base);
+        begin_locked(base);
+        unlock(base);
+    }
+    PoolSeeded { pool, workers, chooser: rng_new(seed, 0), idle_rounds: 0, current: 0, failed }
+}
+
+fn seeded_step(inout s: PoolSeeded, index: u64) -> PoolTurn eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if let Option::Some(worker) = s.workers.try_get_mut(index) {
+        return step(inout worker);
+    }
+    PoolTurn::PoolStop
+}
+
+fn seeded_harvest(inout s: PoolSeeded, index: u64, wait: bool) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if let Option::Some(worker) = s.workers.try_get_mut(index) {
+        harvest(inout worker, wait);
+    }
+}
+
+fn seeded_busy(inout s: PoolSeeded, index: u64) -> bool {
+    if let Option::Some(worker) = s.workers.try_get_mut(index) {
+        return !worker.gave_up && fiber_io(in worker) > 0;
+    }
+    false
+}
+
+/// The next fiber of a seeded run, or `PoolStop` once it is over.
+pub fn pool_seeded_turn(inout s: PoolSeeded) -> PoolTurn eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if s.failed {
+        return PoolTurn::PoolStop;
+    }
+    let base = s.pool.base;
+    let n = s.workers.len();
+    loop {
+        lock(base);
+        let done = hget(base, H_DONE) != 0;
+        unlock(base);
+        if done {
+            break;
+        }
+        let w = rng_below(inout s.chooser, n);
+        match seeded_step(inout s, w) {
+            PoolTurn::PoolResume(turn) => {
+                s.idle_rounds = 0;
+                s.current = w;
+                return PoolTurn::PoolResume(turn);
+            }
+            PoolTurn::PoolStop => {}
+        }
+        s.idle_rounds = s.idle_rounds +% 1;
+        if s.idle_rounds < n *% IDLE_PICKS_PER_WORKER {
+            continue;
+        }
+        s.idle_rounds = 0;
+        // Nobody found a fiber in a full round: wait for I/O.
+        lock(base);
+        let mut runnable = has_stealable(base);
+        for i in 0..n {
+            if has_own(base, i) {
+                runnable = true;
+            }
+        }
+        unlock(base);
+        if runnable {
+            continue;
+        }
+        let mut busy: u64 = 0;
+        let mut first: u64 = 0;
+        for i in 0..n {
+            if seeded_busy(inout s, i) {
+                if busy == 0 {
+                    first = i;
+                }
+                busy = busy +% 1;
+            }
+        }
+        // Live fibers but nothing runnable or in flight: only a worker that gave
+        // up can cause this.
+        if busy == 0 {
+            break;
+        }
+        // Waiting on one of several drivers could hide a wake-up on another.
+        if busy == 1 {
+            seeded_harvest(inout s, first, true);
+        } else {
+            for i in 0..n {
+                if seeded_busy(inout s, i) {
+                    seeded_harvest(inout s, i, false);
+                }
+            }
+            pool_sleep_us(MULTI_DRIVER_PAUSE_US);
+        }
+    }
+    PoolTurn::PoolStop
+}
+
+/// Give back what resuming `task` returned in a seeded run.
+pub fn pool_seeded_settle(inout s: PoolSeeded, task: u64, sink step: PoolStep)
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let index = s.current;
+    if let Option::Some(worker) = s.workers.try_get_mut(index) {
+        pool_settle(inout worker, task, sink step);
+    }
+}
+
+/// Close the workers of a seeded run and take its report. Results are in
+/// completion order.
+pub fn pool_seeded_end(inout s.{workers, pool}: PoolSeeded) -> PoolReport
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    for i in 0..s.workers.len() {
+        if let Option::Some(worker) = s.workers.try_get_mut(i) {
+            close_worker(inout worker);
+        }
+    }
+    s.workers.truncate(0);
+    report(s.pool.base, false)
+}

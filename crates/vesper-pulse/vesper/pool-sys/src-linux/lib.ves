@@ -1,0 +1,291 @@
+//! The pool's operating system layer on Linux. Locks and condition variables are
+//! libc's pthread ones over memory the pool allocates. The completion driver is
+//! `@vesper/pulse`'s epoll driver, and the wake pipe and core pinning are its too.
+
+use @vesper/pulse::{
+    EpollDriver,
+    Operation,
+    RequestId,
+    WAKE_PIPE_FAILED,
+    WAKE_PIPE_FD_BITS,
+    epoll_driver_cancel,
+    epoll_driver_cancel_all,
+    epoll_driver_close,
+    epoll_driver_new,
+    epoll_driver_pending,
+    epoll_driver_poll,
+    epoll_driver_submit,
+    pin_current_thread,
+    wake_pipe_open,
+    wake_pipe_write,
+};
+
+const WORD_SIZE: u64 = 8;
+const NS_PER_MS: u64 = 1000000;
+const NS_PER_SEC: u64 = 1000000000;
+const MS_PER_SEC: u64 = 1000;
+/// What `pin_current_thread` returns when the platform refuses.
+const NO_CORE: u64 = 0xffff_ffff_ffff_ffff;
+const ECANCELED: u32 = 125;
+const HANDLE_LOW: u64 = 0xffff_ffff;
+
+/// A pipe whose read end a worker keeps pending in its driver. A file is a
+/// descriptor here and a `HANDLE` on Windows.
+pub copy struct PoolPipe {
+    pub reader: u64,
+    pub writer: u64,
+}
+
+/// One finished request: its bytes are `data[start .. start + len]` of the poll.
+pub copy struct PoolCompletion {
+    pub id: u64,
+    pub token: u64,
+    pub ok: bool,
+    pub bytes: u64,
+    pub errno: u32,
+    pub start: u64,
+    pub len: u64,
+}
+
+pub struct PoolPoll {
+    pub done: ChunkSeq[PoolCompletion],
+    pub data: ChunkSeq[u8],
+    pub error: u32,
+}
+
+/// A worker's OS completion driver: none until `pool_os_new`.
+pub struct PoolOsDriver {
+    slot: Option[EpollDriver],
+}
+
+pub fn pool_alloc(bytes: u64) -> u64 eff [Ffi[PoolSys]] {
+    PoolSys::calloc(1, bytes)
+}
+
+pub fn pool_free(address: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::free(address);
+}
+
+pub fn pool_get(address: u64) -> u64 eff [Ffi[PoolSys]] {
+    let mut value: u64 = 0;
+    let _ = PoolSys::load(inout value, address, WORD_SIZE);
+    value
+}
+
+pub fn pool_put(address: u64, value: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::store(address, in value, WORD_SIZE);
+}
+
+/// Copy `bytes` to `address`.
+pub fn pool_copy_in(address: u64, in bytes: Slice[u8]) eff [Ffi[PoolSys]] {
+    if bytes.len() > 0 {
+        let _ = PoolSys::copy_in(address, in bytes);
+    }
+}
+
+/// Fill `bytes` from `address`.
+pub fn pool_copy_out(address: u64, inout bytes: Slice[u8]) eff [Ffi[PoolSys]] {
+    if bytes.len() > 0 {
+        let _ = PoolSys::copy_out(address, inout bytes);
+    }
+}
+
+pub fn pool_lock_init(mutex: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::pthread_mutex_init(mutex, 0);
+}
+
+pub fn pool_lock(mutex: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::pthread_mutex_lock(mutex);
+}
+
+pub fn pool_unlock(mutex: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::pthread_mutex_unlock(mutex);
+}
+
+pub fn pool_cond_init(cond: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::pthread_cond_init(cond, 0);
+}
+
+pub fn pool_cond_broadcast(cond: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::pthread_cond_broadcast(cond);
+}
+
+pub fn pool_cond_wait(cond: u64, mutex: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::pthread_cond_wait(cond, mutex);
+}
+
+/// Wait at most `ms` milliseconds.
+pub fn pool_cond_wait_ms(cond: u64, mutex: u64, ms: u64) eff [Ffi[PoolSys]] {
+    let mut now = PoolTimespec { seconds: 0, nanoseconds: 0 };
+    let _ = PoolSys::clock_gettime(PoolSys::CLOCK_REALTIME, inout now);
+    let nanos = wrapping_u64(now.nanoseconds) +% (ms % MS_PER_SEC) *% NS_PER_MS;
+    let deadline = PoolTimespec {
+        seconds: now.seconds +% wrapping_i64(ms / MS_PER_SEC +% nanos / NS_PER_SEC),
+        nanoseconds: wrapping_i64(nanos % NS_PER_SEC),
+    };
+    let _ = PoolSys::pthread_cond_timedwait(cond, mutex, in deadline);
+}
+
+pub fn pool_sleep_us(us: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::usleep(wrapping_u32(us));
+}
+
+fn pool_fd(file: u64) -> i32 {
+    wrapping_i32(wrapping_i64(file))
+}
+
+pub fn pool_close(file: u64) eff [Ffi[PoolSys]] {
+    let _ = PoolSys::close(pool_fd(file));
+}
+
+/// Pin the calling thread to the `index`th core it may run on.
+pub fn pool_pin(index: u64) -> Option[u64] eff [Ffi[PulseSys]] {
+    let core = pin_current_thread(index);
+    if core == NO_CORE {
+        Option::None
+    } else {
+        Option::Some(core)
+    }
+}
+
+pub fn pool_wake_open() -> Result[PoolPipe, u32] eff [Ffi[PulseSys]] {
+    let packed = wake_pipe_open();
+    if (packed & WAKE_PIPE_FAILED) != 0 {
+        return Result::Err(wrapping_u32(packed));
+    }
+    Result::Ok(PoolPipe { reader: packed >> WAKE_PIPE_FD_BITS, writer: packed & HANDLE_LOW })
+}
+
+pub fn pool_wake_signal(file: u64) eff [Ffi[PulseSys]] {
+    let _ = wake_pipe_write(pool_fd(file));
+}
+
+/// The errno of a cancelled request.
+pub fn pool_cancelled_errno() -> u32 { ECANCELED }
+
+pub fn pool_os_none() -> PoolOsDriver {
+    PoolOsDriver { slot: Option::None }
+}
+
+pub fn pool_os_new(entries: u32) -> Result[PoolOsDriver, u32] eff [Ffi[PulseSys]] {
+    match epoll_driver_new(entries) {
+        Result::Ok(driver) => Result::Ok(PoolOsDriver { slot: Option::Some(driver) }),
+        Result::Err(code) => Result::Err(code),
+    }
+}
+
+fn pool_operation(write: bool) -> Operation {
+    if write {
+        Operation::Write
+    } else {
+        Operation::Read
+    }
+}
+
+pub fn pool_os_pending(in d: PoolOsDriver) -> u64 {
+    match d.slot {
+        Option::Some(driver) => epoll_driver_pending(in driver),
+        Option::None => 0,
+    }
+}
+
+/// Submit a request: its id, or the error.
+pub fn pool_os_submit(
+    inout d: PoolOsDriver,
+    file: u64,
+    write: bool,
+    in buffer: Slice[u8],
+    offset: u64,
+    token: u64,
+) -> Result[u64, u32] eff [Ffi[PulseSys]] {
+    match replace(inout d.slot, Option::None) {
+        Option::Some(taken) => {
+            let mut driver = taken;
+            let submitted = epoll_driver_submit(
+                inout driver,
+                pool_fd(file),
+                pool_operation(write),
+                in buffer,
+                offset,
+                token,
+            );
+            d.slot = Option::Some(driver);
+            match submitted {
+                Result::Ok(id) => Result::Ok(id.bits),
+                Result::Err(code) => Result::Err(code),
+            }
+        }
+        Option::None => Result::Err(ECANCELED),
+    }
+}
+
+/// Cancel one request: 0, or the error.
+pub fn pool_os_cancel(inout d: PoolOsDriver, id: u64) -> u32 eff [Ffi[PulseSys]] {
+    let request = RequestId { bits: id };
+    match replace(inout d.slot, Option::None) {
+        Option::Some(taken) => {
+            let mut driver = taken;
+            let cancelled = epoll_driver_cancel(inout driver, request);
+            d.slot = Option::Some(driver);
+            match cancelled {
+                Result::Ok(_) => 0,
+                Result::Err(code) => code,
+            }
+        }
+        Option::None => 0,
+    }
+}
+
+pub fn pool_os_cancel_all(inout d: PoolOsDriver) -> u32 eff [Ffi[PulseSys]] {
+    match replace(inout d.slot, Option::None) {
+        Option::Some(taken) => {
+            let mut driver = taken;
+            let code = epoll_driver_cancel_all(inout driver);
+            d.slot = Option::Some(driver);
+            code
+        }
+        Option::None => 0,
+    }
+}
+
+fn pool_empty_poll() -> PoolPoll {
+    PoolPoll { done: ChunkSeq::new[PoolCompletion](), data: ChunkSeq::new[u8](), error: 0 }
+}
+
+pub fn pool_os_poll(inout d: PoolOsDriver, wait: bool) -> PoolPoll eff [Ffi[PulseSys]] {
+    match replace(inout d.slot, Option::None) {
+        Option::Some(taken) => {
+            let mut driver = taken;
+            let batch = epoll_driver_poll(inout driver, wait);
+            d.slot = Option::Some(driver);
+            let mut done = ChunkSeq::new[PoolCompletion]();
+            for i in 0..batch.completions.len() {
+                match batch.completions.try_get(i) {
+                    Option::Some(c) => done.push(
+                        PoolCompletion {
+                            id: c.id.bits,
+                            token: c.token,
+                            ok: c.ok,
+                            bytes: c.bytes,
+                            errno: c.errno,
+                            start: c.start,
+                            len: c.len,
+                        },
+                    ),
+                    Option::None => {}
+                }
+            }
+            PoolPoll { done, data: batch.data, error: batch.error }
+        }
+        Option::None => pool_empty_poll(),
+    }
+}
+
+pub fn pool_os_close(inout d: PoolOsDriver) eff [Ffi[PulseSys]] {
+    match replace(inout d.slot, Option::None) {
+        Option::Some(driver) => {
+            let _ = epoll_driver_close(in driver);
+        }
+        Option::None => {}
+    }
+}

@@ -1,6 +1,6 @@
 //! Windows IOCP driver policy decisions: the Rust reference (also the
 //! in-crate differential reference and what the compiler's seed copy runs),
-//! or the Vesper port (`vesper/src/iocp_policy.ves`) when `build.rs` sets
+//! or the Vesper port (`vesper/src-windows/iocp_policy.ves`) when `build.rs` sets
 //! `cfg(vesper_port)`.
 
 pub(crate) const BIND_KEEP: u64 = 0;

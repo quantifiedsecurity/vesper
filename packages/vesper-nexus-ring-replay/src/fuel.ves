@@ -1,0 +1,329 @@
+// The budget sweep of the ring tests, as a twin. `ring_fuel_matches_guest_entry_loop_headers_and_startup`
+// of tests/ring.rs gives each of nine filter modules every call budget from 0 to 768 (to 48 for
+// Wasmtime) on a fresh shared ring and a fresh tenant ring, and compares the fuel each guest call
+// costs, the status it ends in and the bytes it leaves with what the Wasmtime or Wasmi broker did.
+// A call-by-call recording of 7,000 such iterations would not fit a package, so the golden keeps
+// the modules and, for each module and budget, the words the confirmed answers make: the status of
+// each registration, then for each of two filter calls the status, value, fuel and image digest of
+// the shared ring, the status, value and fuel of the tenant ring, and the digest of the bytes the
+// tenant ring reads back. The twin makes the same calls and builds the same words.
+use self::{byte_at, fnv, word_at};
+use @vesper-test/golden::{
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_bytes,
+    decode_word,
+    decode_words,
+    name,
+};
+use @vesper/nexus::{
+    RingLease,
+    WasmRun,
+    wasm_add_filter,
+    wasm_add_wasmi_filter,
+    wasm_apply_filter,
+    wasm_filter_ring,
+    wasm_lease_slot,
+    wasm_tenant_add,
+    wasm_tenant_add_wasmi,
+    wasm_tenant_apply,
+    wasm_tenant_lease,
+    wasm_tenant_read,
+    wasm_tenant_rings,
+    wasm_tenant_write,
+};
+
+const ROW_MODULE: Str = "module";
+const ROW_FUEL: Str = "fuel";
+
+// The arguments of a module row and of a budget row.
+const MODULE_PROFILE: u64 = 0;
+const MODULE_NUMBER: u64 = 1;
+const MODULE_WRITES: u64 = 2;
+const MODULE_SOURCE: u64 = 3;
+const MODULE_BINARY: u64 = 4;
+const FUEL_PROFILE: u64 = 0;
+const FUEL_MODULE: u64 = 1;
+const FUEL_BUDGET: u64 = 2;
+const FUEL_SIGNATURE: u64 = 3;
+// A signature opens with the status of the two registrations.
+const REGISTRATION_WORDS: u64 = 2;
+
+// The ring of the test: issuer, slots, slot bytes, and the filter modules' tenant.
+const ISSUER: u64 = 19;
+const SLOTS: u64 = 2;
+const STRIDE: u64 = 4096;
+const TENANT: u64 = 1;
+const PAGE_BYTES: u64 = 65536;
+const SCHEMA: u32 = 4275878552;
+const STAMP: u64 = 18364758544493064720;
+// One record is a key and a value of 8 bytes each; the tests write key 4, value 123.
+const RECORD_BYTES: u64 = 16;
+const RECORD_KEY: u64 = 4;
+const RECORD_VALUE: u64 = 123;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// A filter is called twice on each ring.
+const ROUNDS: u64 = 2;
+// The profile that registers filters with the Wasmi fuel schedule.
+const PROFILE_WASMI: u64 = 1;
+
+// How many module and budget rows a replay made.
+pub struct FuelCounts {
+    pub modules: u64,
+    pub budgets: u64,
+    pub wasmi: u64,
+    pub registered: u64,
+}
+
+// The filter modules of the golden, by profile and number.
+struct Modules {
+    profile: ChunkSeq[u64],
+    number: ChunkSeq[u64],
+    writes: ChunkSeq[u64],
+    sources: ChunkSeq[ChunkSeq[u8]],
+    binaries: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn module_at(in m: Modules, profile: u64, number: u64) -> u64 {
+    let mut found = m.profile.len();
+    for k in 0..m.profile.len() {
+        if word_at(in m.profile.as_slice(), k) == profile
+            && word_at(in m.number.as_slice(), k) == number
+        {
+            found = k;
+        }
+    }
+    found
+}
+
+fn push_word_le(inout o: ChunkSeq[u8], v: u64) {
+    for k in 0..WORD_BYTES {
+        o.push(wrapping_u8(v >>% (k *% BYTE_BITS)));
+    }
+}
+
+fn record() -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    push_word_le(inout o, RECORD_KEY);
+    push_word_le(inout o, RECORD_VALUE);
+    o
+}
+
+fn zero_image() -> ChunkSeq[u8] {
+    let mut image = ChunkSeq::new[u8]();
+    for _ in 0..PAGE_BYTES {
+        image.push(0);
+    }
+    image
+}
+
+fn push_run(inout sig: ChunkSeq[u64], r: WasmRun) {
+    sig.push(r.status);
+    sig.push(r.value);
+    sig.push(r.consumed);
+}
+
+// The words the twin makes for one module and budget: the same sequence of calls the Rust test makes.
+fn twin(
+    wasmi: bool,
+    writes: bool,
+    in source: Slice[u8],
+    in binary: Slice[u8],
+    budget: u64,
+) -> ChunkSeq[u64] eff [Fail[u64]] {
+    let mut sig = ChunkSeq::new[u64]();
+    let mut ring = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true);
+    let mut image = zero_image();
+    let mut private = wasm_tenant_rings(ISSUER);
+    let shared = handle Fail[u64] in {
+        if wasmi {
+            let _ = wasm_add_wasmi_filter(
+                inout ring,
+                TENANT,
+                in source,
+                inout image.as_slice_mut(),
+                budget,
+            );
+        } else {
+            let _ = wasm_add_filter(
+                inout ring,
+                TENANT,
+                in source,
+                inout image.as_slice_mut(),
+                budget,
+            );
+        }
+        0
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    let owned = handle Fail[u64] in {
+        if wasmi {
+            let _ = wasm_tenant_add_wasmi(inout private, TENANT, SLOTS, STRIDE, in binary, budget);
+        } else {
+            let _ = wasm_tenant_add(inout private, TENANT, SLOTS, STRIDE, in binary, budget);
+        }
+        0
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    };
+    sig.push(shared);
+    sig.push(owned);
+    if shared != 0 || owned != 0 {
+        return sig;
+    }
+    let lease = wasm_lease_slot(inout ring, TENANT);
+    let own = wasm_tenant_lease(inout private, TENANT);
+    let start = lease.payload;
+    if writes {
+        let input = record();
+        for k in 0..RECORD_BYTES {
+            image.try_set(start +% k, byte_at(in input.as_slice(), k));
+        }
+        wasm_tenant_write(inout private, TENANT, own, in input.as_slice());
+    }
+    for _ in 0..ROUNDS {
+        let run = wasm_apply_filter(
+            inout ring,
+            TENANT,
+            lease,
+            inout image.as_slice_mut(),
+            RECORD_BYTES,
+            SCHEMA,
+            STAMP,
+        );
+        push_run(inout sig, run);
+        sig.push(fnv(in image.as_slice()));
+        let tenant_run = wasm_tenant_apply(inout private, TENANT, own, RECORD_BYTES, SCHEMA, STAMP);
+        push_run(inout sig, tenant_run);
+        let mut output = zero_record();
+        wasm_tenant_read(in private, TENANT, own, false, inout output.as_slice_mut());
+        sig.push(fnv(in output.as_slice()));
+    }
+    sig
+}
+
+fn zero_record() -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    for _ in 0..RECORD_BYTES {
+        o.push(0);
+    }
+    o
+}
+
+// The words of `twin`, or none when a call that the recording shows answering fails.
+fn try_twin(
+    wasmi: bool,
+    writes: bool,
+    in source: Slice[u8],
+    in binary: Slice[u8],
+    budget: u64,
+) -> ChunkSeq[u64] {
+    handle Fail[u64] in {
+        twin(wasmi, writes, in source, in binary, budget)
+    } with {
+        return v => v,
+        raise(e, _) => ChunkSeq::new[u64](),
+    }
+}
+
+fn same_words(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        if word_at(in a, k) != word_at(in b, k) {
+            return false;
+        }
+    }
+    true
+}
+
+// Replays every module and budget row of the golden. All must match.
+pub fn replay_fuel(in text: Slice[u8], in ix: Index, inout counts: FuelCounts) -> bool {
+    let mut modules = Modules {
+        profile: ChunkSeq::new[u64](),
+        number: ChunkSeq::new[u64](),
+        writes: ChunkSeq::new[u64](),
+        sources: ChunkSeq::new[ChunkSeq[u8]](),
+        binaries: ChunkSeq::new[ChunkSeq[u8]](),
+    };
+    let mut all_match = true;
+    // The golden is sorted, so the module rows follow the rows that name them: load them first.
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        let (fa, fb) = name(in text, c);
+        if text[fa..fb].eq(in ROW_MODULE.as_bytes()) {
+            let (a, b) = arg(in text, in ix, c, MODULE_PROFILE);
+            modules.profile.push(decode_word(in text[a..b]));
+            let (a, b) = arg(in text, in ix, c, MODULE_NUMBER);
+            modules.number.push(decode_word(in text[a..b]));
+            let (a, b) = arg(in text, in ix, c, MODULE_WRITES);
+            modules.writes.push(decode_word(in text[a..b]));
+            let (a, b) = arg(in text, in ix, c, MODULE_SOURCE);
+            modules.sources.push(decode_bytes(in text[a..b]));
+            let (a, b) = arg(in text, in ix, c, MODULE_BINARY);
+            modules.binaries.push(decode_bytes(in text[a..b]));
+            counts.modules = counts.modules +% 1;
+        }
+    }
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        let (fa, fb) = name(in text, c);
+        let row = text[fa..fb];
+        if row.eq(in ROW_MODULE.as_bytes()) {
+            continue;
+        }
+        if row.eq(in ROW_FUEL.as_bytes()) {
+            let (a, b) = arg(in text, in ix, c, FUEL_PROFILE);
+            let profile = decode_word(in text[a..b]);
+            let (a, b) = arg(in text, in ix, c, FUEL_MODULE);
+            let number = decode_word(in text[a..b]);
+            let (a, b) = arg(in text, in ix, c, FUEL_BUDGET);
+            let budget = decode_word(in text[a..b]);
+            let (a, b) = arg(in text, in ix, c, FUEL_SIGNATURE);
+            let want = decode_words(in text[a..b]);
+            let at = module_at(in modules, profile, number);
+            match modules.sources.try_get(at) {
+                Option::Some(source) => {
+                    match modules.binaries.try_get(at) {
+                        Option::Some(binary) => {
+                            let writes = word_at(in modules.writes.as_slice(), at) != 0;
+                            let got = try_twin(
+                                profile == PROFILE_WASMI,
+                                writes,
+                                in source.as_slice(),
+                                in binary.as_slice(),
+                                budget,
+                            );
+                            if !same_words(in got.as_slice(), in want.as_slice()) {
+                                all_match = false;
+                            }
+                            counts.budgets = counts.budgets +% 1;
+                            if profile == PROFILE_WASMI {
+                                counts.wasmi = counts.wasmi +% 1;
+                            }
+                            if got.len() > REGISTRATION_WORDS {
+                                counts.registered = counts.registered +% 1;
+                            }
+                        },
+                        Option::None => {
+                            all_match = false;
+                        },
+                    }
+                },
+                Option::None => {
+                    all_match = false;
+                },
+            }
+        } else {
+            all_match = false;
+        }
+    }
+    all_match
+}

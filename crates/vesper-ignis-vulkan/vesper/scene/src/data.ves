@@ -1,0 +1,329 @@
+// Validated scene uploads in the layout the compute kernels read. No native
+// work is submitted until a whole stream has been read and every meshlet
+// range checked.
+use self::config::{
+    COLUMN_BYTES,
+    INPUT_COLUMNS,
+    LANES,
+    MAX_INSTANCES,
+    MAX_MESHLET_TRIANGLES,
+    MAX_TRIANGLES,
+    PACKED_TRIANGLE_BYTES,
+    PARAM_BYTES,
+    SceneConfig,
+    TILE_BYTES,
+    TRIANGLE_BYTES,
+    VECTOR_WORDS,
+    VISIBLE_COLUMN,
+    WORD_BYTES,
+    divide_up,
+};
+use self::error::SceneError;
+
+const EXPONENT: u32 = 0x7f800000;
+// The byte offsets of a vector's later components, the bytes of one packed
+// vector and the places of a packed triangle's vectors.
+const Y_OFFSET: u64 = 4;
+const Z_OFFSET: u64 = 8;
+const XYZ_BYTES: u64 = 12;
+const VERTEX_B: u64 = 1;
+const VERTEX_C: u64 = 2;
+const ALBEDO_VECTOR: u64 = 3;
+const FIRST_SCENE_ID: u64 = 1;
+const LAST_SCENE_ID: u64 = 0xffffffffffffffff;
+
+pub copy struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+// Local-space, two-sided triangle. Albedo is linear RGB in [0, 1].
+pub copy struct Triangle {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub c: Vec3,
+    pub albedo: Vec3,
+}
+
+// Meshlet instance in an orthographic view. X and Y span [-1, 1], Z spans
+// [0, 1] with smaller values nearer. Set `occluder` for large opaque meshes
+// that should contribute to the depth prepass. All meshes cast shadows.
+pub copy struct Instance {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub first: u32,
+    pub count: u32,
+    pub occluder: bool,
+}
+
+// The triangles `[first, end)` of one instance.
+pub copy struct MeshletRange {
+    pub first: u32,
+    pub end: u32,
+}
+
+// A validated upload. `id` tells a ring slot whether the scene is resident.
+pub struct Scene {
+    pub id: u64,
+    pub instances: u32,
+    pub triangles: u32,
+    // Triangles after instancing.
+    pub primitives: u32,
+    pub ranges: ChunkSeq[MeshletRange],
+    pub tile_bytes: ChunkSeq[u8],
+    pub triangle_bytes: ChunkSeq[u8],
+}
+
+// The source of scene identifiers. A renderer and the streams that feed it
+// share one, so two scenes never share an identifier.
+pub copy struct SceneIds {
+    pub next: u64,
+}
+
+pub fn scene_ids() -> SceneIds {
+    SceneIds { next: FIRST_SCENE_ID }
+}
+
+fn take_id(inout ids: SceneIds) -> Option[u64] {
+    let id = ids.next;
+    if id == LAST_SCENE_ID {
+        return Option::None;
+    }
+    ids.next = id +% 1;
+    Option::Some(id)
+}
+
+// The byte offset of `column` of instance `index` in the tile buffer.
+pub fn lane_offset(index: u64, column: u64) -> u64 {
+    index / LANES *% TILE_BYTES +% column *% COLUMN_BYTES +% (index % LANES) *% WORD_BYTES
+}
+
+fn finite(x: f32) -> bool {
+    (to_bits_f32(x) & EXPONENT) != EXPONENT
+}
+
+fn finite_vector(v: Vec3) -> bool {
+    finite(v.x) && finite(v.y) && finite(v.z)
+}
+
+fn unit(x: f32) -> bool {
+    x >= 0.0 && x <= 1.0
+}
+
+fn valid_triangle(t: Triangle) -> bool {
+    unit(t.albedo.x)
+        && unit(t.albedo.y)
+        && unit(t.albedo.z)
+        && finite_vector(t.a)
+        && finite_vector(t.b)
+        && finite_vector(t.c)
+}
+
+// The host words of one instance, in tile column order: `INPUT_COLUMNS` of
+// them.
+fn instance_words(in mesh: Instance) -> ChunkSeq[u32] {
+    let mut words = ChunkSeq::new[u32]();
+    words.push(to_bits_f32(mesh.position.x));
+    words.push(to_bits_f32(mesh.position.y));
+    words.push(to_bits_f32(mesh.position.z));
+    words.push(to_bits_f32(mesh.velocity.x));
+    words.push(to_bits_f32(mesh.velocity.y));
+    words.push(to_bits_f32(mesh.velocity.z));
+    words.push(mesh.first);
+    words.push(mesh.count);
+    words.push(if mesh.occluder { 1 } else { 0 });
+    words
+}
+
+// Check every instance against a scene of `count` triangles and fill its
+// columns of `scene`.
+fn add_instances(
+    inout scene.{primitives, ranges, tile_bytes}: Scene,
+    in instances: Slice[Instance],
+    count: u64,
+) -> Option[SceneError] {
+    for i in 0..instances.len() {
+        let mesh = match instances.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => return Option::Some(SceneError::Dimensions),
+        };
+        if mesh.count < 1
+            || mesh.count > MAX_MESHLET_TRIANGLES
+            || widen_u64(mesh.first) +% widen_u64(mesh.count) > count
+        {
+            return Option::Some(SceneError::MeshletRange);
+        }
+        if !finite_vector(mesh.position) || !finite_vector(mesh.velocity) {
+            return Option::Some(SceneError::NonFiniteMotion);
+        }
+        let words = instance_words(in mesh);
+        for column in 0..INPUT_COLUMNS {
+            let word = words.try_get(column).unwrap_or(0);
+            scene.tile_bytes.try_write_u32_le(lane_offset(i, column), word);
+        }
+        let end = mesh.first +% mesh.count;
+        scene.ranges.push(MeshletRange { first: mesh.first, end });
+        scene.primitives = scene.primitives +% mesh.count;
+    }
+    Option::None
+}
+
+// A vector as the three components and a zero fourth word of a `vec4<f32>`.
+fn push_vector(inout bytes: ChunkSeq[u8], v: Vec3) {
+    let at = bytes.len();
+    bytes.resize(at +% VECTOR_WORDS *% WORD_BYTES, 0);
+    bytes.try_write_u32_le(at, to_bits_f32(v.x));
+    bytes.try_write_u32_le(at +% Y_OFFSET, to_bits_f32(v.y));
+    bytes.try_write_u32_le(at +% Z_OFFSET, to_bits_f32(v.z));
+}
+
+fn push_triangle(inout bytes: ChunkSeq[u8], t: Triangle) -> bool {
+    if !valid_triangle(t) {
+        return false;
+    }
+    push_vector(inout bytes, t.a);
+    push_vector(inout bytes, t.b);
+    push_vector(inout bytes, t.c);
+    push_vector(inout bytes, t.albedo);
+    true
+}
+
+// An empty scene of the given dimensions, or `None` past the limits.
+fn blank(instances: u64, triangles: u64) -> Option[Scene] {
+    if instances > MAX_INSTANCES || triangles > MAX_TRIANGLES {
+        return Option::None;
+    }
+    let mut tile_bytes = ChunkSeq::new[u8]();
+    tile_bytes.resize(divide_up(instances, LANES) *% TILE_BYTES, 0);
+    let mut triangle_bytes = ChunkSeq::new[u8]();
+    triangle_bytes.reserve(triangles *% TRIANGLE_BYTES);
+    Option::Some(
+        Scene {
+            id: 0,
+            instances: wrapping_u32(instances),
+            triangles: wrapping_u32(triangles),
+            primitives: 0,
+            ranges: ChunkSeq::new[MeshletRange](),
+            tile_bytes,
+            triangle_bytes,
+        },
+    )
+}
+
+pub fn scene_new(
+    inout ids: SceneIds,
+    in instances: Slice[Instance],
+    in triangles: Slice[Triangle],
+) -> Result[Scene, SceneError] {
+    let mut scene = match blank(instances.len(), triangles.len()) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(SceneError::Dimensions),
+    };
+    match add_instances(inout scene, in instances, triangles.len()) {
+        Option::Some(error) => return Result::Err(error),
+        Option::None => {},
+    }
+    for triangle in triangles {
+        if !push_triangle(inout scene.triangle_bytes, triangle) {
+            return Result::Err(SceneError::InvalidTriangle);
+        }
+    }
+    match take_id(inout ids) {
+        Option::Some(id) => {
+            scene.id = id;
+            Result::Ok(scene)
+        }
+        Option::None => Result::Err(SceneError::Identifiers),
+    }
+}
+
+fn packed_vector(in input: Slice[u8], at: u64) -> Vec3 {
+    let x = input.try_read_u32_le(at).unwrap_or(0);
+    let y = input.try_read_u32_le(at +% Y_OFFSET).unwrap_or(0);
+    let z = input.try_read_u32_le(at +% Z_OFFSET).unwrap_or(0);
+    Vec3 { x: from_bits_f32(x), y: from_bits_f32(y), z: from_bits_f32(z) }
+}
+
+fn packed_triangle(in input: Slice[u8], at: u64) -> Triangle {
+    Triangle {
+        a: packed_vector(in input, at),
+        b: packed_vector(in input, at +% VERTEX_B *% XYZ_BYTES),
+        c: packed_vector(in input, at +% VERTEX_C *% XYZ_BYTES),
+        albedo: packed_vector(in input, at +% ALBEDO_VECTOR *% XYZ_BYTES),
+    }
+}
+
+// Read exactly `count` densely packed little-endian triangles from the front
+// of `input`, each three XYZ vertices and one RGB albedo (twelve `f32`).
+// Bytes past them are not read.
+pub fn scene_read(
+    inout ids: SceneIds,
+    in instances: Slice[Instance],
+    count: u32,
+    in input: Slice[u8],
+) -> Result[Scene, SceneError] {
+    let triangles = widen_u64(count);
+    let mut scene = match blank(instances.len(), triangles) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(SceneError::Dimensions),
+    };
+    match add_instances(inout scene, in instances, triangles) {
+        Option::Some(error) => return Result::Err(error),
+        Option::None => {},
+    }
+    for i in 0..triangles {
+        let at = i *% PACKED_TRIANGLE_BYTES;
+        if at +% PACKED_TRIANGLE_BYTES > input.len() {
+            return Result::Err(SceneError::ShortStream);
+        }
+        if !push_triangle(inout scene.triangle_bytes, packed_triangle(in input, at)) {
+            return Result::Err(SceneError::InvalidTriangle);
+        }
+    }
+    match take_id(inout ids) {
+        Option::Some(id) => {
+            scene.id = id;
+            Result::Ok(scene)
+        }
+        Option::None => Result::Err(SceneError::Identifiers),
+    }
+}
+
+fn push_word(inout bytes: ChunkSeq[u8], word: u32) {
+    let at = bytes.len();
+    bytes.resize(at +% WORD_BYTES, 0);
+    bytes.try_write_u32_le(at, word);
+}
+
+// The frame block of one submission: extent, instance count and absolute
+// time. `native` scenes also reserve triangle capacity after instancing.
+pub fn frame_params(
+    config: SceneConfig,
+    in scene: Scene,
+    time: f32,
+    native: bool,
+) -> Result[ChunkSeq[u8], SceneError] {
+    if !finite(time) {
+        return Result::Err(SceneError::NonFiniteTime);
+    }
+    if scene.instances > config.max_instances
+        || scene.triangles > config.max_triangles
+        || (native && scene.primitives > config.max_triangles)
+    {
+        return Result::Err(SceneError::RingCapacity);
+    }
+    let mut params = ChunkSeq::new[u8]();
+    params.reserve(PARAM_BYTES);
+    push_word(inout params, config.width);
+    push_word(inout params, config.height);
+    push_word(inout params, scene.instances);
+    push_word(inout params, to_bits_f32(time));
+    Result::Ok(params)
+}
+
+// The offset of instance `index`'s visibility flag in the tile buffer a frame
+// wrote.
+pub fn visible_offset(index: u64) -> u64 {
+    lane_offset(index, VISIBLE_COLUMN)
+}

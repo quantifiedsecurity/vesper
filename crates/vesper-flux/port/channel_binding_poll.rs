@@ -2245,11 +2245,16 @@ unsafe extern "C" {
     fn vesper_flux_channel_pem_anchors(pem: *mut u64) -> i64;
     fn vesper_flux_channel_routes_bootstrap(routes: *mut u64, host: *mut u64, port: i64) -> i64;
     fn vesper_flux_channel_routes_candidates(routes: *mut u64) -> i64;
+    fn vesper_flux_channel_routes_connected(routes: *mut u64, node: i64) -> i64;
     fn vesper_flux_channel_routes_connection(routes: *mut u64, node: i64, open: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_routes_coordinator(result: *mut u64, routes: *mut u64, kind: i64, key: *mut u64) -> i64;
     fn vesper_flux_channel_routes_endpoint(routes: *mut u64, node: i64, host: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_routes_forget_coordinator(routes: *mut u64, kind: i64, key: *mut u64) -> i64;
+    fn vesper_flux_channel_routes_found(routes: *mut u64, kind: i64, key: *mut u64, body: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_routes_leader(result: *mut u64, routes: *mut u64, topic: *mut u64, partition: i64) -> i64;
     fn vesper_flux_channel_routes_new(result: *mut u64) -> i64;
     fn vesper_flux_channel_routes_partitions(routes: *mut u64, topic: *mut u64) -> i64;
+    fn vesper_flux_channel_routes_refresh(routes: *mut u64, topic: *mut u64, body: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_routes_retry(routes: *mut u64, io: i64, code: i64, expired: i64, previous: i64) -> i64;
     fn vesper_flux_channel_stream_attach(result: *mut u64, fd: i64, timeout_ms: i64, host: *mut u64, alpn: *mut u64, pinned_der: *mut u64, pinned_public: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_stream_connected(channel: *mut u64) -> i64;
@@ -2886,6 +2891,15 @@ pub fn routes_candidates(routes: &vesper__flux_2client__Client) -> Vec<i64> {
     unsafe { vesper_port_abi::seq_take::<i64>(RUNTIME, raw as u64) }
 }
 
+/// Calls `routes_connected` of the Vesper library `flux_channel` (`vesper_flux_channel_routes_connected`).
+pub fn routes_connected(routes: &vesper__flux_2client__Client, node: i64) -> bool {
+    // SAFETY: `vesper_flux_channel_routes_connected` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_routes_connected(routes.words.as_ptr().cast_mut(), node as i64) };
+    raw != 0
+}
+
 /// Calls `routes_connection` of the Vesper library `flux_channel` (`vesper_flux_channel_routes_connection`).
 pub fn routes_connection(routes: &mut vesper__flux_2client__Client, node: i64, open: bool) -> Result<(), vesper__flux_2wire__KwErr> {
     let mut fail = [0u64; 5];
@@ -2900,6 +2914,16 @@ pub fn routes_connection(routes: &mut vesper__flux_2client__Client, node: i64, o
     }
 }
 
+/// Calls `routes_coordinator` of the Vesper library `flux_channel` (`vesper_flux_channel_routes_coordinator`).
+pub fn routes_coordinator(routes: &vesper__flux_2client__Client, kind: i64, key: &[u8]) -> Option<i64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_routes_coordinator` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| unsafe { vesper_flux_channel_routes_coordinator(result.as_mut_ptr(), routes.words.as_ptr().cast_mut(), kind as i64, view_key) });
+    <Option<i64> as Abi>::get(&result[0..])
+}
+
 /// Calls `routes_endpoint` of the Vesper library `flux_channel` (`vesper_flux_channel_routes_endpoint`).
 pub fn routes_endpoint(routes: &vesper__flux_2client__Client, node: i64, host: &mut Vec<u8>) -> Result<i64, vesper__flux_2wire__KwErr> {
     let mut fail = [0u64; 5];
@@ -2911,6 +2935,29 @@ pub fn routes_endpoint(routes: &vesper__flux_2client__Client, node: i64, host: &
         0 => Ok(raw),
         1 => Err(<vesper__flux_2wire__KwErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_channel_routes_endpoint"),
+    }
+}
+
+/// Calls `routes_forget_coordinator` of the Vesper library `flux_channel` (`vesper_flux_channel_routes_forget_coordinator`).
+pub fn routes_forget_coordinator(routes: &mut vesper__flux_2client__Client, kind: i64, key: &[u8]) -> () {
+    // SAFETY: `vesper_flux_channel_routes_forget_coordinator` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| unsafe { vesper_flux_channel_routes_forget_coordinator(routes.words.as_mut_ptr(), kind as i64, view_key) });
+    { let _ = raw; }
+}
+
+/// Calls `routes_found` of the Vesper library `flux_channel` (`vesper_flux_channel_routes_found`).
+pub fn routes_found(routes: &mut vesper__flux_2client__Client, kind: i64, key: &[u8], body: &[u8]) -> Result<i64, vesper__flux_2wire__KwErr> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_flux_channel_routes_found` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(key, |view_key| vesper_port_abi::with_slice(body, |view_body| unsafe { vesper_flux_channel_routes_found(routes.words.as_mut_ptr(), kind as i64, view_key, view_body, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(raw),
+        1 => Err(<vesper__flux_2wire__KwErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_routes_found"),
     }
 }
 
@@ -2941,6 +2988,20 @@ pub fn routes_partitions(routes: &vesper__flux_2client__Client, topic: &[u8]) ->
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(topic, |view_topic| unsafe { vesper_flux_channel_routes_partitions(routes.words.as_ptr().cast_mut(), view_topic) });
     raw as u64
+}
+
+/// Calls `routes_refresh` of the Vesper library `flux_channel` (`vesper_flux_channel_routes_refresh`).
+pub fn routes_refresh(routes: &mut vesper__flux_2client__Client, topic: &[u8], body: &[u8]) -> Result<(), vesper__flux_2wire__KwErr> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_flux_channel_routes_refresh` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(topic, |view_topic| vesper_port_abi::with_slice(body, |view_body| unsafe { vesper_flux_channel_routes_refresh(routes.words.as_mut_ptr(), view_topic, view_body, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper__flux_2wire__KwErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_routes_refresh"),
+    }
 }
 
 /// Calls `routes_retry` of the Vesper library `flux_channel` (`vesper_flux_channel_routes_retry`).

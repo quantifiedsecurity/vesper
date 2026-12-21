@@ -24,7 +24,7 @@ fn main() {
     vesper_port_harness::Port::new("pulse_pool_deque", "vesper/src/pool_deque.ves")
         .binding("port/pool_deque_binding.rs")
         .build();
-    vesper_port_harness::Port::new("pulse_iocp_policy", "vesper/src/iocp_policy.ves")
+    vesper_port_harness::Port::new("pulse_iocp_policy", "vesper/src-windows/iocp_policy.ves")
         .binding("port/iocp_policy_binding.rs")
         .build();
     vesper_port_harness::Port::new("pulse_select_policy", "vesper/src/select_policy.ves")

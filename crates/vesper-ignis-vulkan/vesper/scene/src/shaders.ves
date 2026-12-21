@@ -1,0 +1,74 @@
+// The scene's compute kernels as WGSL, compiled and checked against the host
+// records. The check covers the workgroup size, every binding and its access,
+// and the offset, type and stride of every record field, unused ones included.
+use @vesper/ignis-scene::{SceneKernel, scene_layout};
+use @vesper-std/fmt::text::push_u64;
+use @vesper/ignis-vulkan::shader::{CompiledShader, Stage, compile_wgsl_with_layout};
+use self::config::{BLOCK, LANES};
+
+const TILE: Str = include_str("data/tile.wgsl");
+const GEOMETRY: Str = include_str("data/geometry.wgsl");
+const PRIMARY: Str = include_str("data/primary.wgsl");
+const MOTION: Str = include_str("data/motion.wgsl");
+const DEPTH: Str = include_str("data/depth.wgsl");
+const REDUCE: Str = include_str("data/reduce.wgsl");
+const CULL: Str = include_str("data/cull.wgsl");
+const VISIBILITY: Str = include_str("data/visibility.wgsl");
+const LIGHTING: Str = include_str("data/lighting.wgsl");
+
+const LANES_DECLARATION: Str = "const LANES: u32 = ";
+const BLOCK_DECLARATION: Str = "const BLOCK: u32 = ";
+const DECLARATION_END: Str = "u;\n";
+const WRITABLE_TILES: Str = "@group(0) @binding(1) var<storage, read_write> tiles: array<Tile>;\n";
+const READ_ONLY_TILES: Str = "@group(0) @binding(1) var<storage, read> tiles: array<Tile>;\n";
+
+pub const ENTRY: Str = "main";
+
+fn body(kernel: SceneKernel) -> Str {
+    match kernel {
+        SceneKernel::Motion => MOTION,
+        SceneKernel::Depth => DEPTH,
+        SceneKernel::Reduce => REDUCE,
+        SceneKernel::Cull => CULL,
+        SceneKernel::Visibility => VISIBILITY,
+        SceneKernel::Lighting => LIGHTING,
+    }
+}
+
+// The complete source of one kernel.
+pub fn scene_source(kernel: SceneKernel) -> String {
+    let mut source = String::new();
+    source.push_str(LANES_DECLARATION);
+    push_u64(inout source, LANES);
+    source.push_str(DECLARATION_END);
+    source.push_str(BLOCK_DECLARATION);
+    push_u64(inout source, BLOCK);
+    source.push_str(DECLARATION_END);
+    if kernel != SceneKernel::Reduce {
+        source.push_str(TILE);
+        if kernel == SceneKernel::Motion || kernel == SceneKernel::Cull {
+            source.push_str(WRITABLE_TILES);
+        } else {
+            source.push_str(READ_ONLY_TILES);
+        }
+        if kernel != SceneKernel::Cull {
+            source.push_str(GEOMETRY);
+            if kernel != SceneKernel::Motion {
+                source.push_str(PRIMARY);
+            }
+        }
+    }
+    source.push_str(body(kernel));
+    source
+}
+
+// Compile `source` as `kernel` and reject it unless it matches the host ABI.
+pub fn compile_scene_source(kernel: SceneKernel, in source: Slice[u8]) -> CompiledShader {
+    let layout = scene_layout(kernel);
+    compile_wgsl_with_layout(in source, Stage::Compute, in ENTRY.as_bytes(), in layout.as_slice())
+}
+
+pub fn compile_scene_kernel(kernel: SceneKernel) -> CompiledShader {
+    let source = scene_source(kernel);
+    compile_scene_source(kernel, in source.as_bytes())
+}
