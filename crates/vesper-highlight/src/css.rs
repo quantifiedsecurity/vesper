@@ -9,7 +9,6 @@ use crate::{ChromaPalette, SwatchRole, VesperTokenClass};
 /// The design's size target for the sheet, in bytes (1.2 KiB).
 pub const TARGET_BYTES: usize = 1229;
 
-#[cfg(vesper_port)]
 const CLASS_NAMES: [&str; VesperTokenClass::ALL.len() - 1] = [
     "vc-k", "vc-m", "vc-i", "vc-io", "vc-s", "vc-l", "vc-fm", "vc-fr", "vc-el", "vc-ea", "vc-t",
     "vc-w", "vc-f", "vc-n", "vc-p", "vc-o", "vc-c",
@@ -17,22 +16,15 @@ const CLASS_NAMES: [&str; VesperTokenClass::ALL.len() - 1] = [
 
 /// The CSS class of a token class, or `None` for whitespace.
 pub fn class_name(class: VesperTokenClass) -> Option<&'static str> {
-    #[cfg(vesper_port)]
-    {
-        let id = crate::port::css_class_name_id(class as u16);
-        if id == 0 {
-            None
-        } else {
-            CLASS_NAMES.get(usize::from(id - 1)).copied()
-        }
-    }
-    #[cfg(not(vesper_port))]
-    {
-        class_name_reference(class)
+    let id = crate::port::css_class_name_id(class as u16);
+    if id == 0 {
+        None
+    } else {
+        CLASS_NAMES.get(usize::from(id - 1)).copied()
     }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn class_name_reference(class: VesperTokenClass) -> Option<&'static str> {
     use VesperTokenClass as C;
     Some(match class {
@@ -68,23 +60,16 @@ const ROLES: [SwatchRole; 8] = [
     SwatchRole::CommentSlate,
 ];
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn vars(p: &ChromaPalette, out: &mut String) {
-    #[cfg(vesper_port)]
-    {
-        const CSS_VARS_BUF_LEN: usize = 256;
-        let hexes = ROLES.map(|role| p.swatch(role).srgb_hex);
-        let mut buf = [0u8; CSS_VARS_BUF_LEN];
-        let n = crate::port::css_vars(&hexes, &mut buf) as usize;
-        out.push_str(std::str::from_utf8(&buf[..n]).expect("ascii css vars"));
-    }
-    #[cfg(not(vesper_port))]
-    {
-        vars_reference(p, out);
-    }
+    const CSS_VARS_BUF_LEN: usize = 256;
+    let hexes = ROLES.map(|role| p.swatch(role).srgb_hex);
+    let mut buf = [0u8; CSS_VARS_BUF_LEN];
+    let n = crate::port::css_vars(&hexes, &mut buf) as usize;
+    out.push_str(std::str::from_utf8(&buf[..n]).expect("ascii css vars"));
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn vars_reference(p: &ChromaPalette, out: &mut String) {
     for (i, role) in ROLES.iter().enumerate() {
         if i > 0 {
@@ -96,44 +81,26 @@ fn vars_reference(p: &ChromaPalette, out: &mut String) {
     }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 pub(crate) fn hex6(hex: u32) -> String {
-    #[cfg(vesper_port)]
-    {
-        let mut buf = [0u8; 6];
-        let ok = crate::port::css_hex6(hex, &mut buf);
-        debug_assert!(ok);
-        String::from_utf8(buf.to_vec()).expect("ascii hex")
-    }
-    #[cfg(not(vesper_port))]
-    {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        (0..6)
-            .rev()
-            .map(|i| DIGITS[((hex >> (i * 4)) & 0xF) as usize] as char)
-            .collect()
-    }
+    let mut buf = [0u8; 6];
+    let ok = crate::port::css_hex6(hex, &mut buf);
+    debug_assert!(ok);
+    String::from_utf8(buf.to_vec()).expect("ascii hex")
 }
 
 /// The complete stylesheet.
 pub fn stylesheet() -> String {
-    #[cfg(vesper_port)]
-    {
-        const STYLESHEET_BUF_LEN: usize = 2048;
-        let (dusk, dawn) = (ChromaPalette::vesper_dusk(), ChromaPalette::vesper_dawn());
-        let dusk_hexes = ROLES.map(|role| dusk.swatch(role).srgb_hex);
-        let dawn_hexes = ROLES.map(|role| dawn.swatch(role).srgb_hex);
-        let mut buf = [0u8; STYLESHEET_BUF_LEN];
-        let n = crate::port::css_stylesheet(&dusk_hexes, &dawn_hexes, &mut buf) as usize;
-        String::from_utf8(buf[..n].to_vec()).expect("ascii css stylesheet")
-    }
-    #[cfg(not(vesper_port))]
-    {
-        stylesheet_reference()
-    }
+    const STYLESHEET_BUF_LEN: usize = 2048;
+    let (dusk, dawn) = (ChromaPalette::vesper_dusk(), ChromaPalette::vesper_dawn());
+    let dusk_hexes = ROLES.map(|role| dusk.swatch(role).srgb_hex);
+    let dawn_hexes = ROLES.map(|role| dawn.swatch(role).srgb_hex);
+    let mut buf = [0u8; STYLESHEET_BUF_LEN];
+    let n = crate::port::css_stylesheet(&dusk_hexes, &dawn_hexes, &mut buf) as usize;
+    String::from_utf8(buf[..n].to_vec()).expect("ascii css stylesheet")
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn stylesheet_reference() -> String {
     let (dusk, dawn) = (ChromaPalette::vesper_dusk(), ChromaPalette::vesper_dawn());
     let mut s = String::with_capacity(TARGET_BYTES);

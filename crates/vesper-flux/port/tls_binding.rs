@@ -691,7 +691,9 @@ unsafe extern "C" {
     fn vesper_flux_tls_tls_connected(client: *mut u64) -> i64;
     fn vesper_flux_tls_tls_drain(client: *mut u64) -> i64;
     fn vesper_flux_tls_tls_feed(client: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_tls_tls_idle(result: *mut u64) -> i64;
     fn vesper_flux_tls_tls_send(client: *mut u64, plaintext: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_tls_trust_pem(trust: *mut u64, pem: *mut u64) -> i64;
     fn vesper_flux_tls_trust_store_anchor(store: *mut u64, der: *mut u64) -> i64;
     fn vesper_flux_tls_trust_store_crl(store: *mut u64, der: *mut u64) -> i64;
     fn vesper_flux_tls_trust_store_new(result: *mut u64, require_crls: i64) -> i64;
@@ -818,6 +820,16 @@ pub fn tls_feed(client: &mut TlsClient, bytes: &[u8]) -> Result<Vec<u8>, TlsErro
     }
 }
 
+/// Calls `tls_idle` of the Vesper library `flux_tls` (`vesper_flux_tls_tls_idle`).
+pub fn tls_idle() -> TlsClient {
+    let mut result = [0u64; 28];
+    // SAFETY: `vesper_flux_tls_tls_idle` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_tls_tls_idle(result.as_mut_ptr()) };
+    unsafe { TlsClient::from_words(&result[0..]) }
+}
+
 /// Calls `tls_send` of the Vesper library `flux_tls` (`vesper_flux_tls_tls_send`).
 pub fn tls_send(client: &mut TlsClient, plaintext: &[u8]) -> Result<(), TlsError> {
     let mut fail = [0u64; 2];
@@ -830,6 +842,15 @@ pub fn tls_send(client: &mut TlsClient, plaintext: &[u8]) -> Result<(), TlsError
         1 => Err(<TlsError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_tls_tls_send"),
     }
+}
+
+/// Calls `trust_pem` of the Vesper library `flux_tls` (`vesper_flux_tls_trust_pem`).
+pub fn trust_pem(trust: &mut TrustStore, pem: &[u8]) -> u64 {
+    // SAFETY: `vesper_flux_tls_trust_pem` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pem, |view_pem| unsafe { vesper_flux_tls_trust_pem(trust.words.as_mut_ptr(), view_pem) });
+    raw as u64
 }
 
 /// Calls `trust_store_anchor` of the Vesper library `flux_tls` (`vesper_flux_tls_trust_store_anchor`).

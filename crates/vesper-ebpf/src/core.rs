@@ -189,33 +189,26 @@ impl LocalType {
     }
 
     pub fn size(&self) -> u64 {
-        #[cfg(vesper_port)]
-        {
-            const TAG_VOID: u64 = 0;
-            const TAG_INT: u64 = 1;
-            const TAG_PTR: u64 = 2;
-            const TAG_STRUCT: u64 = 4;
-            const TAG_ENUM: u64 = 5;
-            let mut cur = self;
-            let mut lens = Vec::new();
-            while let LocalType::Array { elem, len } = cur {
-                lens.push(u64::from(*len));
-                cur = elem;
-            }
-            let (tag, base_size) = match cur {
-                LocalType::Void => (TAG_VOID, 0),
-                LocalType::Ptr(_) => (TAG_PTR, 0),
-                LocalType::Int { size, .. } => (TAG_INT, u64::from(*size)),
-                LocalType::Struct { size, .. } => (TAG_STRUCT, u64::from(*size)),
-                LocalType::Enum { size, .. } => (TAG_ENUM, u64::from(*size)),
-                LocalType::Array { .. } => unreachable!(),
-            };
-            crate::port_binding::core_local_type_size(tag, base_size, &lens)
+        const TAG_VOID: u64 = 0;
+        const TAG_INT: u64 = 1;
+        const TAG_PTR: u64 = 2;
+        const TAG_STRUCT: u64 = 4;
+        const TAG_ENUM: u64 = 5;
+        let mut cur = self;
+        let mut lens = Vec::new();
+        while let LocalType::Array { elem, len } = cur {
+            lens.push(u64::from(*len));
+            cur = elem;
         }
-        #[cfg(not(vesper_port))]
-        {
-            self.size_reference()
-        }
+        let (tag, base_size) = match cur {
+            LocalType::Void => (TAG_VOID, 0),
+            LocalType::Ptr(_) => (TAG_PTR, 0),
+            LocalType::Int { size, .. } => (TAG_INT, u64::from(*size)),
+            LocalType::Struct { size, .. } => (TAG_STRUCT, u64::from(*size)),
+            LocalType::Enum { size, .. } => (TAG_ENUM, u64::from(*size)),
+            LocalType::Array { .. } => unreachable!(),
+        };
+        crate::port_binding::core_local_type_size(tag, base_size, &lens)
     }
 
     #[doc(hidden)]
@@ -289,35 +282,21 @@ impl CoreKind {
     ];
 
     pub fn from_code(c: u32) -> Option<CoreKind> {
-        #[cfg(vesper_port)]
-        {
-            if crate::port::ffi::core_is_valid_kind(u64::from(c)) {
-                Some(Self::ALL[c as usize])
-            } else {
-                None
-            }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::from_code_reference(c)
+        if crate::port::ffi::core_is_valid_kind(u64::from(c)) {
+            Some(Self::ALL[c as usize])
+        } else {
+            None
         }
     }
 
-    #[cfg(any(test, not(vesper_port)))]
+    #[cfg(test)]
     pub fn from_code_reference(c: u32) -> Option<CoreKind> {
         Self::ALL.into_iter().find(|k| k.code() == c)
     }
 
     #[doc(hidden)]
     pub fn kind_flags(self) -> u64 {
-        #[cfg(vesper_port)]
-        {
-            crate::port_binding::core_kind_flags(u64::from(self.code()))
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.kind_flags_reference()
-        }
+        crate::port_binding::core_kind_flags(u64::from(self.code()))
     }
 
     #[doc(hidden)]
@@ -463,19 +442,12 @@ pub struct CoreRelo {
 }
 
 fn parse_array_index(p: &str, len: u32) -> Result<u32, CoreError> {
-    #[cfg(vesper_port)]
-    {
-        const ARR_BAD_INDEX: u64 = u64::MAX;
-        const ARR_OUT_OF_RANGE: u64 = u64::MAX - 1;
-        match crate::port_binding::core_parse_array_index(p.as_bytes(), u64::from(len)) {
-            ARR_BAD_INDEX => Err(CoreError::BadAccess(format!("array index {p}"))),
-            ARR_OUT_OF_RANGE => Err(CoreError::BadAccess(format!("index {p} >= {len}"))),
-            i => Ok(i as u32),
-        }
-    }
-    #[cfg(not(vesper_port))]
-    {
-        parse_array_index_reference(p, len)
+    const ARR_BAD_INDEX: u64 = u64::MAX;
+    const ARR_OUT_OF_RANGE: u64 = u64::MAX - 1;
+    match crate::port_binding::core_parse_array_index(p.as_bytes(), u64::from(len)) {
+        ARR_BAD_INDEX => Err(CoreError::BadAccess(format!("array index {p}"))),
+        ARR_OUT_OF_RANGE => Err(CoreError::BadAccess(format!("index {p} >= {len}"))),
+        i => Ok(i as u32),
     }
 }
 
@@ -560,16 +532,9 @@ impl CoreSpec {
 
     /// The libbpf access string ("0:1:2").
     pub fn access_string(&self) -> String {
-        #[cfg(vesper_port)]
-        {
-            let words: Vec<u64> = self.access.iter().map(|&x| u64::from(x)).collect();
-            let bytes = crate::port_binding::core_access_string(&words);
-            String::from_utf8(bytes).unwrap_or_default()
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.access_string_reference()
-        }
+        let words: Vec<u64> = self.access.iter().map(|&x| u64::from(x)).collect();
+        let bytes = crate::port_binding::core_access_string(&words);
+        String::from_utf8(bytes).unwrap_or_default()
     }
 
     #[doc(hidden)]
@@ -814,32 +779,24 @@ pub fn field_value(
     signed: bool,
     what: &str,
 ) -> Result<u64, CoreError> {
-    #[cfg(vesper_port)]
-    {
-        const FIELD_VALUE_OK: u64 = 0;
-        let mut out = [0u64; 1];
-        let status = crate::port_binding::core_field_value(
-            u64::from(kind.code()),
-            bits,
-            u64::from(width),
-            size,
-            signed,
-            &mut out,
-        );
-        if status == FIELD_VALUE_OK {
-            Ok(out[0])
-        } else {
-            Err(CoreError::Bitfield(what.to_owned()))
-        }
-    }
-    #[cfg(not(vesper_port))]
-    {
-        field_value_reference(kind, bits, width, size, signed, what)
+    const FIELD_VALUE_OK: u64 = 0;
+    let mut out = [0u64; 1];
+    let status = crate::port_binding::core_field_value(
+        u64::from(kind.code()),
+        bits,
+        u64::from(width),
+        size,
+        signed,
+        &mut out,
+    );
+    if status == FIELD_VALUE_OK {
+        Ok(out[0])
+    } else {
+        Err(CoreError::Bitfield(what.to_owned()))
     }
 }
 
-/// Rust reference `field_value`, kept for differential tests and
-/// `#[cfg(not(vesper_port))]` builds.
+/// Rust reference `field_value`, kept for differential tests.
 #[doc(hidden)]
 pub fn field_value_reference(
     kind: CoreKind,
@@ -888,18 +845,10 @@ pub fn field_value_reference(
 /// libbpf's `bpf_core_names_match`: essential names equal; an anonymous
 /// target matches only an anonymous local.
 pub fn names_match(local: &str, target: &str) -> bool {
-    #[cfg(vesper_port)]
-    {
-        crate::port_binding::core_names_match(local.as_bytes(), target.as_bytes())
-    }
-    #[cfg(not(vesper_port))]
-    {
-        names_match_reference(local, target)
-    }
+    crate::port_binding::core_names_match(local.as_bytes(), target.as_bytes())
 }
 
-/// Rust reference `names_match`, kept for differential tests and
-/// `#[cfg(not(vesper_port))]` builds.
+/// Rust reference `names_match`, kept for differential tests.
 pub fn names_match_reference(local: &str, target: &str) -> bool {
     if target.is_empty() {
         return local.is_empty();
@@ -911,7 +860,6 @@ pub fn names_match_reference(local: &str, target: &str) -> bool {
 /// with only the members it names, has the same shape in the target.
 /// Behind a pointer, aggregates match by name and kind only (or a
 /// forward declaration of the same kind).
-#[cfg(vesper_port)]
 #[allow(dead_code)]
 fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth: u32) -> bool {
     let (w, text) = port::encode(local);
@@ -928,7 +876,7 @@ fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth
     )
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 #[allow(dead_code)]
 fn types_match_reference(
     local: &LocalType,
@@ -1012,19 +960,11 @@ fn types_match_reference(
 
 /// `name___flavor` → `name`.
 pub fn essential_name(n: &str) -> &str {
-    #[cfg(vesper_port)]
-    {
-        let len = crate::port_binding::core_essential_name_len(n.as_bytes()) as usize;
-        &n[..len.min(n.len())]
-    }
-    #[cfg(not(vesper_port))]
-    {
-        essential_name_reference(n)
-    }
+    let len = crate::port_binding::core_essential_name_len(n.as_bytes()) as usize;
+    &n[..len.min(n.len())]
 }
 
-/// Rust reference `essential_name`, kept for differential tests and
-/// `#[cfg(not(vesper_port))]` builds.
+/// Rust reference `essential_name`, kept for differential tests.
 pub fn essential_name_reference(n: &str) -> &str {
     match n.find("___") {
         Some(i) => &n[..i],
@@ -1032,68 +972,46 @@ pub fn essential_name_reference(n: &str) -> &str {
     }
 }
 
-#[cfg(vesper_port)]
 const LOCAL_TAG_VOID: u64 = 0;
-#[cfg(vesper_port)]
 const LOCAL_TAG_INT: u64 = 1;
-#[cfg(vesper_port)]
 const LOCAL_TAG_PTR: u64 = 2;
-#[cfg(vesper_port)]
 const LOCAL_TAG_ARRAY: u64 = 3;
-#[cfg(vesper_port)]
 const LOCAL_TAG_STRUCT: u64 = 4;
-#[cfg(vesper_port)]
 const LOCAL_TAG_ENUM: u64 = 5;
 
-#[cfg(vesper_port)]
 const BTF_KIND_VOID: u64 = 0;
-#[cfg(vesper_port)]
 const BTF_KIND_INT: u64 = 1;
-#[cfg(vesper_port)]
 const BTF_KIND_PTR: u64 = 2;
-#[cfg(vesper_port)]
 const BTF_KIND_ARRAY: u64 = 3;
-#[cfg(vesper_port)]
 const BTF_KIND_STRUCT: u64 = 4;
-#[cfg(vesper_port)]
 const BTF_KIND_UNION: u64 = 5;
-#[cfg(vesper_port)]
 const BTF_KIND_ENUM: u64 = 6;
-#[cfg(vesper_port)]
 const BTF_KIND_OTHER: u64 = 255;
 
 /// Whether `local` and target `id` have compatible BTF kinds.
 pub fn kind_compatible(local: &LocalType, target: &Btf, id: u32) -> bool {
-    #[cfg(vesper_port)]
-    {
-        let (local_tag, local_union) = match local {
-            LocalType::Void => (LOCAL_TAG_VOID, false),
-            LocalType::Int { .. } => (LOCAL_TAG_INT, false),
-            LocalType::Ptr(_) => (LOCAL_TAG_PTR, false),
-            LocalType::Array { .. } => (LOCAL_TAG_ARRAY, false),
-            LocalType::Struct { union, .. } => (LOCAL_TAG_STRUCT, *union),
-            LocalType::Enum { .. } => (LOCAL_TAG_ENUM, false),
-        };
-        let target_kind = match target.get(target.skip_mods(id)) {
-            Some(BtfType::Void) => BTF_KIND_VOID,
-            Some(BtfType::Int { .. }) => BTF_KIND_INT,
-            Some(BtfType::Ptr { .. }) => BTF_KIND_PTR,
-            Some(BtfType::Array { .. }) => BTF_KIND_ARRAY,
-            Some(BtfType::Struct { union: false, .. }) => BTF_KIND_STRUCT,
-            Some(BtfType::Struct { union: true, .. }) => BTF_KIND_UNION,
-            Some(BtfType::Enum { .. }) => BTF_KIND_ENUM,
-            _ => BTF_KIND_OTHER,
-        };
-        crate::port_binding::core_kind_compatible(local_tag, local_union, target_kind)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        kind_compatible_reference(local, target, id)
-    }
+    let (local_tag, local_union) = match local {
+        LocalType::Void => (LOCAL_TAG_VOID, false),
+        LocalType::Int { .. } => (LOCAL_TAG_INT, false),
+        LocalType::Ptr(_) => (LOCAL_TAG_PTR, false),
+        LocalType::Array { .. } => (LOCAL_TAG_ARRAY, false),
+        LocalType::Struct { union, .. } => (LOCAL_TAG_STRUCT, *union),
+        LocalType::Enum { .. } => (LOCAL_TAG_ENUM, false),
+    };
+    let target_kind = match target.get(target.skip_mods(id)) {
+        Some(BtfType::Void) => BTF_KIND_VOID,
+        Some(BtfType::Int { .. }) => BTF_KIND_INT,
+        Some(BtfType::Ptr { .. }) => BTF_KIND_PTR,
+        Some(BtfType::Array { .. }) => BTF_KIND_ARRAY,
+        Some(BtfType::Struct { union: false, .. }) => BTF_KIND_STRUCT,
+        Some(BtfType::Struct { union: true, .. }) => BTF_KIND_UNION,
+        Some(BtfType::Enum { .. }) => BTF_KIND_ENUM,
+        _ => BTF_KIND_OTHER,
+    };
+    crate::port_binding::core_kind_compatible(local_tag, local_union, target_kind)
 }
 
-/// Rust reference `kind_compatible`, kept for differential tests and
-/// `#[cfg(not(vesper_port))]` builds.
+/// Rust reference `kind_compatible`, kept for differential tests.
 pub fn kind_compatible_reference(local: &LocalType, target: &Btf, id: u32) -> bool {
     let t = target.get(target.skip_mods(id));
     match (local, t) {
@@ -1109,7 +1027,6 @@ pub fn kind_compatible_reference(local: &LocalType, target: &Btf, id: u32) -> bo
 
 /// Find member `name` of aggregate `id`, looking through anonymous
 /// members: (member type, bit offset from the start of `id`, bitfield size).
-#[cfg(vesper_port)]
 fn find_member(btf: &Btf, id: u32, name: &str, depth: u32) -> Option<(u32, u32, u32)> {
     const OUT_LEN: usize = 3;
     let mut out = [0u64; OUT_LEN];
@@ -1128,7 +1045,7 @@ fn find_member(btf: &Btf, id: u32, name: &str, depth: u32) -> Option<(u32, u32, 
     }
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 fn find_member_reference(btf: &Btf, id: u32, name: &str, depth: u32) -> Option<(u32, u32, u32)> {
     if depth > MAX_MATCH_DEPTH {
         return None;

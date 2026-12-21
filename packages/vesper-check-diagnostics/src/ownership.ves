@@ -4792,24 +4792,41 @@ fn loop_body_of(lp: Ex) -> u32 {
     if lp.kind == E_FOR { lp.z } else { lp.x }
 }
 
-// Whether a `break` or `return` expression statement follows the statement
-// `at` of the block `blk` (its tail counts as the last statement), and a
-// `break` there leaves the loop being checked when `breaks` holds.
-fn exit_follows(in ck: Ck, blk: Ex, at: u64, breaks: bool) -> bool {
+// The end of the first `break` or `return` expression statement that follows
+// the statement `at` of the block `blk` (its tail counts as the last
+// statement), `NONE64` when none does; a `break` there leaves the loop being
+// checked when `breaks` holds.
+fn exit_end(in ck: Ck, blk: Ex, at: u64, breaks: bool) -> u64 {
     let count = widen_u64(blk.n);
     for j in (at +% 1)..count {
         let stmt = match ck.stmts.try_get(widen_u64(blk.a) +% j) {
             Option::Some(x) => x,
-            Option::None => return false,
+            Option::None => return NONE64,
         };
-        let kind = ck.ex(stmt.value).kind;
-        if kind == E_RETURN || (kind == E_BREAK && breaks) {
-            return true;
+        let x = ck.ex(stmt.value);
+        if x.kind == E_RETURN || (x.kind == E_BREAK && breaks) {
+            return x.end;
         }
     }
     if at < count && blk.x != NONE32 {
-        let kind = ck.ex(blk.x).kind;
-        if kind == E_RETURN || (kind == E_BREAK && breaks) {
+        let x = ck.ex(blk.x);
+        if x.kind == E_RETURN || (x.kind == E_BREAK && breaks) {
+            return x.end;
+        }
+    }
+    NONE64
+}
+
+// Whether a `continue` lies in the loop `lp` between `from` and `to`: a path
+// from a move at `from` to the exit ending at `to` can take it back to the
+// loop's next iteration.
+fn continue_between(in ck: Ck, lp: Ex, from: u64, to: u64) -> bool {
+    let mut next = ck.next_inside(0, from, to);
+    while next < ck.exs.len() {
+        let i = next;
+        next = ck.next_inside(i +% 1, from, to);
+        let x = ck.ex(wrapping_u32(i));
+        if x.kind == E_CONTINUE && lp.start <= x.start && x.end <= lp.end {
             return true;
         }
     }
@@ -4818,8 +4835,8 @@ fn exit_follows(in ck: Ck, blk: Ex, at: u64, breaks: bool) -> bool {
 
 // Whether every path a move `e` takes inside the loop `lp_index` leaves the
 // loop before its next iteration: a `return`, or a `break` of this loop,
-// follows it in its block or an enclosing one, and no `continue` is in the
-// loop to bring a path back (Rust's back edge, E0312).
+// follows it in its block or an enclosing one, and no `continue` lies between
+// the move and that exit to bring a path back (Rust's back edge, E0312).
 fn leaves_loop(in ck: Ck, e: u32, lp_index: u32) -> bool {
     let lp = ck.ex(lp_index);
     let moved = ck.ex(e);
@@ -4828,9 +4845,6 @@ fn leaves_loop(in ck: Ck, e: u32, lp_index: u32) -> bool {
         let i = next;
         next = ck.next_inside(i +% 1, lp.start, lp.end);
         let x = ck.ex(wrapping_u32(i));
-        if x.kind == E_CONTINUE {
-            return false;
-        }
         if (x.kind == E_CLOSURE || x.kind == E_HANDLE)
             && x.start <= moved.start
             && moved.end <= x.end
@@ -4919,8 +4933,9 @@ fn leaves_loop(in ck: Ck, e: u32, lp_index: u32) -> bool {
                 }
             }
         }
-        if exit_follows(in ck, blk, at, !inner) {
-            return true;
+        let exit = exit_end(in ck, blk, at, !inner);
+        if exit != NONE64 {
+            return !continue_between(in ck, lp, moved.end, exit);
         }
         if found == body {
             return false;

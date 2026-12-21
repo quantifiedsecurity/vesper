@@ -105,7 +105,7 @@ impl std::error::Error for CaptureError {}
 /// Parse a sysfs format file such as `config:10` or `config:0-3`, returning
 /// the mask it selects in `config` (other config words are ignored).
 /// The prefix of a sysfs format that selects bits of `config`.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const CONFIG_FORMAT_PREFIX: &str = "config:";
 
 #[cfg(vesper_port)]
@@ -114,7 +114,7 @@ pub fn parse_format(text: &str) -> Option<u64> {
     if mask == 0 { None } else { Some(mask) }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn parse_format_rust(text: &str) -> Option<u64> {
     let text = text.trim();
     let bits = text.strip_prefix(CONFIG_FORMAT_PREFIX)?;

@@ -35,54 +35,54 @@
 //! [`SynDropAlertWire`]: crate::wire::SynDropAlertWire
 
 use crate::BuildError;
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 use crate::helpers as h;
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 use crate::insn::{AluOp, Endian, Insn, JmpOp, Reg, Size};
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 use crate::program::Asm;
 use crate::program::{MapDef, MapKind, Program, ProgramType};
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 use crate::verifier::xdp_md;
 use crate::wire::XdpAction;
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 use crate::wire::{
     ETH_P_IPV4, EthIpv4TcpWire, IPPROTO_TCP, SynDropAlertWire, TCP_FLAG_ACK, TCP_FLAG_SYN,
     WireFrame, eth_ipv4_tcp as o, syn_drop_alert as a,
 };
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 use crate::{BpfBuilder, RingbufWakeup};
 
 /// Offsets inside the TCP header, which starts `14 + IHL * 4` bytes into
 /// the frame (IPv4 options shift it).
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const TCP_DST_PORT_OFF: usize = o::DST_PORT - o::SRC_PORT;
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const TCP_FLAGS_OFF: usize = o::DATA_OFFSET_FLAGS - o::SRC_PORT;
 /// A TCP header without options.
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const TCP_HDR_MIN: usize = 20;
 /// The IPv4 IHL field (low nibble of `ver_ihl`), its smallest valid value
 /// and the shift that turns its 32-bit words into bytes.
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const IPV4_IHL_MASK: i32 = 0x0f;
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const IPV4_IHL_MIN: i32 = 5;
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const IPV4_IHL_WORD_SHIFT: i32 = 2;
 /// The TCP flags: the low 6 bits of `data_offset_flags`.
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const TCP_FLAGS_MASK: i32 = 0x3f;
 /// Width of the 16-bit wire fields byte-swapped to host order.
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const BE16_BITS: u8 = u16::BITS as u8;
 /// Counter map key (the source address) and value (the SYN count) sizes.
 const COUNT_KEY_SIZE: u32 = size_of::<u32>() as u32;
 const COUNT_VALUE_SIZE: u32 = size_of::<u64>() as u32;
 /// Stack slots of the map key and of the value of a new source.
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const KEY_SLOT: i16 = -(COUNT_KEY_SIZE as i16);
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const VALUE_SLOT: i16 = -16;
 
 /// Index of the per-source counter map in [`Program::maps`].
@@ -113,66 +113,59 @@ impl Default for MitigatorConfig {
 
 /// Assemble the mitigator.
 pub fn build(cfg: &MitigatorConfig) -> Result<Program, BuildError> {
-    #[cfg(vesper_port)]
-    {
-        const DEFAULT_LICENSE: &str = "Dual MIT/GPL";
-        const RELOC_PAIRS: usize = 3;
-        const RELOC_STRIDE: usize = 2;
-        let counts_def = MapDef::new(
-            "syn_counts",
-            MapKind::PerCpuHash,
-            COUNT_KEY_SIZE,
-            COUNT_VALUE_SIZE,
-            cfg.max_sources,
-        );
-        let alerts_def = MapDef::ringbuf("syn_alerts", cfg.ring_bytes);
-        let mut relocs = [0u64; RELOC_PAIRS * RELOC_STRIDE];
-        let mut err_code = 0u64;
-        let insns = crate::port_binding::mitigator_build(
-            cfg.pps_threshold,
-            cfg.max_sources,
-            cfg.ring_bytes,
-            &mut relocs,
-            &mut err_code,
-        );
-        if err_code != 0 {
-            counts_def
-                .validate()
-                .map_err(crate::program::AsmError::BadMap)?;
-            alerts_def
-                .validate()
-                .map_err(crate::program::AsmError::BadMap)?;
-        }
-        let map_relocs = relocs
-            .as_chunks::<RELOC_STRIDE>()
-            .0
-            .iter()
-            .map(|&[at, m]| (at as usize, m as usize))
-            .collect();
-        let prog = Program {
-            name: "mitigate_syn_flood".to_owned(),
-            prog_type: ProgramType::Xdp,
-            insns,
-            maps: vec![counts_def, alerts_def],
-            map_relocs,
-            functions: Vec::new(),
-            license: DEFAULT_LICENSE.to_owned(),
-            attach: String::new(),
-            kfuncs: Vec::new(),
-            core_relos: Vec::new(),
-            lines: Vec::new(),
-        };
-        crate::verifier::verify(&prog, &crate::verifier::VerifierPolicy::default())
-            .map_err(BuildError::Verify)?;
-        Ok(prog)
+    const DEFAULT_LICENSE: &str = "Dual MIT/GPL";
+    const RELOC_PAIRS: usize = 3;
+    const RELOC_STRIDE: usize = 2;
+    let counts_def = MapDef::new(
+        "syn_counts",
+        MapKind::PerCpuHash,
+        COUNT_KEY_SIZE,
+        COUNT_VALUE_SIZE,
+        cfg.max_sources,
+    );
+    let alerts_def = MapDef::ringbuf("syn_alerts", cfg.ring_bytes);
+    let mut relocs = [0u64; RELOC_PAIRS * RELOC_STRIDE];
+    let mut err_code = 0u64;
+    let insns = crate::port_binding::mitigator_build(
+        cfg.pps_threshold,
+        cfg.max_sources,
+        cfg.ring_bytes,
+        &mut relocs,
+        &mut err_code,
+    );
+    if err_code != 0 {
+        counts_def
+            .validate()
+            .map_err(crate::program::AsmError::BadMap)?;
+        alerts_def
+            .validate()
+            .map_err(crate::program::AsmError::BadMap)?;
     }
-    #[cfg(not(vesper_port))]
-    {
-        build_reference(cfg)
-    }
+    let map_relocs = relocs
+        .as_chunks::<RELOC_STRIDE>()
+        .0
+        .iter()
+        .map(|&[at, m]| (at as usize, m as usize))
+        .collect();
+    let prog = Program {
+        name: "mitigate_syn_flood".to_owned(),
+        prog_type: ProgramType::Xdp,
+        insns,
+        maps: vec![counts_def, alerts_def],
+        map_relocs,
+        functions: Vec::new(),
+        license: DEFAULT_LICENSE.to_owned(),
+        attach: String::new(),
+        kfuncs: Vec::new(),
+        core_relos: Vec::new(),
+        lines: Vec::new(),
+    };
+    crate::verifier::verify(&prog, &crate::verifier::VerifierPolicy::default())
+        .map_err(BuildError::Verify)?;
+    Ok(prog)
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 pub fn build_reference(cfg: &MitigatorConfig) -> Result<Program, BuildError> {
     let mut asm = Asm::new();
     let counts = asm.map(MapDef::new(

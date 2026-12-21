@@ -5,8 +5,8 @@ use crate::gjk::GjkError;
 use crate::k2::{BLAKE3_OFFSET, BOTH_DIGESTS_BYTES, Rng};
 use crate::port::{self, RigidFailure};
 use crate::rigid::{
-    ColliderShape, GroundPlane, JointDrive, JointKind, RigidBody, RigidCollider, RigidConfig,
-    RigidError, RigidJoint, RigidMaterial, RigidWorld, SleepConfig,
+    CcdConfig, ColliderShape, GroundPlane, JointDrive, JointKind, RigidBody, RigidBroadphase,
+    RigidCollider, RigidConfig, RigidError, RigidJoint, RigidMaterial, RigidWorld, SleepConfig,
 };
 
 type Vr = port::vesper__kinetic__rigid_1world__RigidWorld;
@@ -17,6 +17,10 @@ const STEP_TICKS: usize = 40;
 const STACK_BODIES: usize = 6;
 const PILE_SEEDS: u64 = 6;
 const PILE_BODIES: usize = 7;
+// Coincident bodies make n(n-1)/2 pairs: 28 for 8 bodies, and the sort-and-sweep
+// pair buffer holds 4 * max_manifolds + bodies = 28 for 5 manifolds.
+const EXACT_PAIR_BODIES: usize = 8;
+const EXACT_PAIR_MANIFOLDS: usize = 5;
 /// The narrowphase failures, by the code of `Narrowphase.error` minus one.
 const NARROW_ERRORS: [GjkError; 3] = [
     GjkError::InvalidShape,
@@ -39,6 +43,10 @@ const KIND_SEGMENT: u32 = 4;
 /// Packed `InvalidConfig` reasons that only the packed form can reach.
 const CONFIG_SHAPE: u8 = 7;
 const CONFIG_BROADPHASE: u8 = 8;
+/// The broadphase words of the configuration; the next one is unknown.
+const BROADPHASE_LBVH: u32 = 0;
+const BROADPHASE_SAP: u32 = 1;
+const BROADPHASE_UNKNOWN: u32 = 2;
 
 const CONFIG_REASONS: [&str; 6] = [
     "dt must be finite and positive",
@@ -141,7 +149,10 @@ fn config_words(c: &RigidConfig) -> [u32; CONFIG_WORDS] {
         m[2],
         m[3],
         c.contact_margin.to_bits(),
-        0,
+        match c.broadphase {
+            RigidBroadphase::Lbvh => BROADPHASE_LBVH,
+            RigidBroadphase::SweepAndPrune => BROADPHASE_SAP,
+        },
     ]
 }
 
@@ -530,7 +541,7 @@ fn construction_failures_agree() {
         Some(RigidFailure::InvalidConfig(CONFIG_SHAPE))
     );
     let mut other_phase = words;
-    other_phase[CONFIG_WORDS - 1] = 1;
+    other_phase[CONFIG_WORDS - 1] = BROADPHASE_UNKNOWN;
     assert_eq!(
         port::rigid_world_new(&other_phase, max, &cw, &pool, &bw).err(),
         Some(RigidFailure::InvalidConfig(CONFIG_BROADPHASE))
@@ -551,6 +562,7 @@ fn tick_error(e: RigidFailure) -> RigidError {
         RigidFailure::SweepAndPrune(e) => RigidError::SweepAndPrune(e),
         RigidFailure::TickOverflow => RigidError::TickOverflow,
         RigidFailure::NonFinite { body } => RigidError::NonFinite { body },
+        RigidFailure::InvalidThreads(n) => RigidError::InvalidThreads(n),
         other => rigid_error(other),
     }
 }
@@ -597,6 +609,16 @@ fn run_both_in(
             port::rigid_world_layer_count(vesper),
             rust.last_layer_count() as u64,
             "{label}: layers"
+        );
+        assert_eq!(
+            port::rigid_world_last_ccd_hits(vesper),
+            rust.last_ccd_hits() as u64,
+            "{label}: ccd hits"
+        );
+        assert_eq!(
+            port::rigid_world_last_ccd_resweeps(vesper),
+            rust.last_ccd_resweeps() as u64,
+            "{label}: ccd resweeps"
         );
         assert_manifolds(rust, vesper, &label);
         assert_same(rust, vesper, &label);
@@ -1747,4 +1769,304 @@ fn failed_steps_keep_joint_state() {
         Some(0.0f32.to_bits())
     );
     assert_same(&rust, &vesper, "after the failed step");
+}
+
+/// The reason code of `set_ccd`'s refusal (rigid_world.ves `CONFIG_CCD`) and
+/// its Rust text.
+const CONFIG_CCD: u8 = 10;
+const CCD_REASON: &str = "ccd motion_fraction must be positive and max_iterations >= 1";
+/// Ticks of the fast scenes.
+const CCD_TICKS: usize = 30;
+/// Speed of the bodies fired at the ground and the wall, and their spin.
+const FIRE_SPEED: f32 = 60.0;
+const FIRE_SPIN: f32 = 25.0;
+/// Where the thin wall stands, and its half thickness.
+const WALL_X: f32 = 3.0;
+const WALL_HALF_THICKNESS: f32 = 0.05;
+
+fn ccd_both(rust: &mut RigidWorld, vesper: &mut Vr, config: Option<CcdConfig>, resweep: bool) {
+    let r = rust.set_ccd(config);
+    let c = config.unwrap_or_default();
+    let v = port::rigid_world_set_ccd(
+        vesper,
+        config.is_some(),
+        c.motion_fraction.to_bits(),
+        c.max_iterations,
+    );
+    match (r, v) {
+        (Ok(()), Ok(())) => {}
+        (Err(r), Err(RigidFailure::InvalidConfig(CONFIG_CCD))) => {
+            assert_eq!(r, RigidError::InvalidConfig(CCD_REASON));
+        }
+        (r, v) => panic!("set_ccd: {r:?} vs {v:?}"),
+    }
+    rust.set_ccd_resweep(resweep);
+    port::rigid_world_set_ccd_resweep(vesper, resweep);
+}
+
+/// A thin static wall, then bodies of every shape fired at the ground and
+/// the wall, spinning.
+fn fast_scene(rng: &mut Rng, n: usize, kinds: u64) -> Vec<RigidBody> {
+    let mut bodies = vec![RigidBody::new([WALL_X, 2.0, 0.0], 0.0, [0.0; 3], 1)];
+    for i in 0..n {
+        let mut b = RigidBody::new(
+            [
+                rng.small(2) - 1.0,
+                1.0 + rng.small(2).abs() * 2.0,
+                rng.small(2),
+            ],
+            1.0,
+            [1.0; 3],
+            rng.below(kinds) as u32,
+        );
+        b.layer_mask = 1;
+        b.orientation = quaternion(rng);
+        b.vel = [
+            FIRE_SPEED * (0.25 + rng.small(2).abs()),
+            -FIRE_SPEED * rng.small(2).abs(),
+            rng.small(3),
+        ];
+        b.ang_vel = [
+            FIRE_SPIN * rng.small(1),
+            FIRE_SPIN * rng.small(1),
+            FIRE_SPIN * rng.small(1),
+        ];
+        if i % 4 == 3 {
+            b.vel[0] = -b.vel[0];
+        }
+        bodies.push(b);
+    }
+    bodies
+}
+
+/// The shape colliders with the thin wall as collider `len()`.
+fn ccd_colliders() -> Vec<RigidCollider> {
+    let mut all = shape_colliders();
+    all.push(RigidCollider {
+        shape: ColliderShape::Box {
+            half_extents: [WALL_HALF_THICKNESS, 2.0, 2.0],
+        },
+        material: RigidMaterial {
+            static_friction: 0.5,
+            dynamic_friction: 0.5,
+            restitution: 0.25,
+            rolling_friction: 0.0,
+        },
+    });
+    all
+}
+
+fn ccd_worlds(seed: u64, config: CcdConfig, resweep: bool) -> (RigidWorld, Vr) {
+    ccd_worlds_in(base_config(), seed, config, resweep)
+}
+
+fn ccd_worlds_in(
+    world: RigidConfig,
+    seed: u64,
+    config: CcdConfig,
+    resweep: bool,
+) -> (RigidWorld, Vr) {
+    let all = ccd_colliders();
+    let wall = (all.len() - 1) as u32;
+    let kinds = wall as u64;
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut bodies = fast_scene(&mut rng, 4 + (seed as usize % 5), kinds);
+    bodies[0].collider = wall;
+    let (mut rust, mut vesper) = construct(world, &bodies, &all).unwrap();
+    ccd_both(&mut rust, &mut vesper, Some(config), resweep);
+    (rust, vesper)
+}
+
+#[test]
+fn ccd_worlds_step_identically() {
+    let configs = [
+        CcdConfig::default(),
+        CcdConfig {
+            motion_fraction: 0.1,
+            max_iterations: 4,
+        },
+        CcdConfig {
+            motion_fraction: 0.25,
+            max_iterations: 1,
+        },
+    ];
+    let (mut hits, mut resweeps) = (0, 0);
+    for seed in 0..SEEDS {
+        for (k, config) in configs.into_iter().enumerate() {
+            for resweep in [false, true] {
+                let (mut rust, mut vesper) = ccd_worlds(seed, config, resweep);
+                let why = format!("ccd seed {seed} config {k} resweep {resweep}");
+                for t in 0..CCD_TICKS {
+                    let failed = run_both_in(&mut rust, &mut vesper, 1, &format!("{why} tick {t}"));
+                    hits += rust.last_ccd_hits();
+                    resweeps += rust.last_ccd_resweeps();
+                    if failed.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(hits > 0, "some contact must be built at a time of impact");
+    assert!(resweeps > 0, "some impact must be re-swept");
+}
+
+#[test]
+fn ccd_configuration_and_sleep_agree() {
+    let (mut rust, mut vesper) = ccd_worlds(1, CcdConfig::default(), false);
+    for config in [
+        CcdConfig {
+            motion_fraction: 0.0,
+            ..CcdConfig::default()
+        },
+        CcdConfig {
+            motion_fraction: f32::NAN,
+            ..CcdConfig::default()
+        },
+        CcdConfig {
+            max_iterations: 0,
+            ..CcdConfig::default()
+        },
+    ] {
+        ccd_both(&mut rust, &mut vesper, Some(config), true);
+        assert_same(&rust, &vesper, "refused ccd configuration");
+    }
+    // CCD with sleeping, joints and a later switch-off.
+    sleep_both(&mut rust, &mut vesper, Some(settle(SLEEP_AFTER)));
+    let mut joint = RigidJoint::ball(1, Some(2), [0.0; 3], [0.0; 3]);
+    joint.collide_connected = true;
+    assert!(add_joint_both(&mut rust, &mut vesper, joint, "ccd joint"));
+    assert_eq!(
+        run_both_in(&mut rust, &mut vesper, CCD_TICKS, "ccd with joints"),
+        None
+    );
+    ccd_both(&mut rust, &mut vesper, None, false);
+    assert_eq!(
+        run_both_in(&mut rust, &mut vesper, CCD_TICKS, "ccd off"),
+        None
+    );
+}
+
+fn sap_config(base: RigidConfig) -> RigidConfig {
+    RigidConfig {
+        broadphase: RigidBroadphase::SweepAndPrune,
+        ..base
+    }
+}
+
+#[test]
+fn sort_and_sweep_worlds_step_identically() {
+    let all = shape_colliders();
+    let kinds = all.len() as u64;
+    let mut touched = 0;
+    for seed in 0..SEEDS {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let bodies = scene_of(&mut rng, 4 + (seed as usize % 9), kinds);
+        let config = sap_config(RigidConfig {
+            substeps: 1 + rng.below(4) as u32,
+            ..base_config()
+        });
+        let (rust, vesper) = construct(config, &bodies, &all).unwrap();
+        let (rust, failed) = run_both(rust, vesper, STEP_TICKS, &format!("sap {seed}"));
+        assert_eq!(failed, None, "sap {seed}");
+        touched += rust.manifolds().len();
+    }
+    assert!(touched > 0, "the scenes must make contacts");
+}
+
+#[test]
+fn sort_and_sweep_failures_agree() {
+    let mut rng = Rng(7);
+    let bodies = scene(&mut rng, STACK_BODIES);
+    let tight = sap_config(RigidConfig {
+        max_manifolds: 1,
+        ..base_config()
+    });
+    let (rust, vesper) = construct(tight, &bodies, &colliders()).unwrap();
+    let (_, failed) = run_both(rust, vesper, STEP_TICKS, "sap overflow");
+    assert!(matches!(failed, Some(RigidError::ManifoldOverflow { .. })));
+    // More overlapping pairs than the pair buffer holds: many bodies on top
+    // of each other with no manifold room to spare.
+    let crowd: Vec<RigidBody> = (0..PILE_BODIES * 4)
+        .map(|_| RigidBody::new([0.0, 1.0, 0.0], 1.0, [1.0; 3], 1))
+        .collect();
+    let config = sap_config(RigidConfig {
+        max_manifolds: 1,
+        ground: None,
+        ..base_config()
+    });
+    let (rust, vesper) = construct(config, &crowd, &colliders()).unwrap();
+    let (_, failed) = run_both(rust, vesper, 2, "sap pair overflow");
+    assert!(failed.is_some());
+    // Exactly as many pairs as the pair buffer holds is not an overflow of it.
+    let exact: Vec<RigidBody> = (0..EXACT_PAIR_BODIES)
+        .map(|_| RigidBody::new([0.0, 1.0, 0.0], 1.0, [1.0; 3], 1))
+        .collect();
+    let config = sap_config(RigidConfig {
+        max_manifolds: EXACT_PAIR_MANIFOLDS,
+        ground: None,
+        ..base_config()
+    });
+    let (rust, vesper) = construct(config, &exact, &colliders()).unwrap();
+    let (_, failed) = run_both(rust, vesper, 2, "sap exact pairs");
+    assert!(failed.is_some());
+    for field in 0..2 {
+        let mut launched = bodies.clone();
+        if field == 0 {
+            launched[1].pos[1] = f32::MAX;
+            launched[1].vel[1] = f32::MAX;
+        } else {
+            launched[2].vel[0] = f32::MAX;
+            launched[2].ang_vel[2] = f32::MAX;
+        }
+        let config = sap_config(base_config());
+        let (rust, vesper) = construct(config, &launched, &colliders()).unwrap();
+        let (_, failed) = run_both(rust, vesper, STEP_TICKS, &format!("sap launched {field}"));
+        assert!(failed.is_some(), "sap launched {field}");
+    }
+    // Sort and sweep with CCD and sleeping, on the hull scenes.
+    let (mut rust, mut vesper) =
+        ccd_worlds_in(sap_config(base_config()), 2, CcdConfig::default(), true);
+    sleep_both(&mut rust, &mut vesper, Some(settle(SLEEP_AFTER)));
+    assert_eq!(
+        run_both_in(&mut rust, &mut vesper, CCD_TICKS, "sap ccd"),
+        None
+    );
+}
+
+/// Most narrowphase threads and the thresholds the thread tests set.
+const MAX_THREADS: usize = 64;
+const TEST_THREADS: [usize; 3] = [1, 4, MAX_THREADS];
+const TEST_THRESHOLDS: [usize; 2] = [1, 1000];
+
+#[test]
+fn solver_threads_agree() {
+    let (mut rust, mut vesper) = chain_worlds(4);
+    for threads in [0, MAX_THREADS + 1, usize::MAX] {
+        let r = rust.set_solver_threads(threads);
+        let v = port::rigid_world_set_solver_threads(&mut vesper, threads as u64);
+        assert_eq!(r, v.map_err(tick_error), "{threads} threads");
+        assert_eq!(
+            port::rigid_world_solver_threads(&vesper),
+            rust.solver_threads() as u64
+        );
+    }
+    for (threads, threshold) in TEST_THREADS
+        .into_iter()
+        .zip(TEST_THRESHOLDS.into_iter().cycle())
+    {
+        assert_eq!(rust.set_solver_threads(threads), Ok(()));
+        assert_eq!(
+            port::rigid_world_set_solver_threads(&mut vesper, threads as u64),
+            Ok(())
+        );
+        rust.set_parallel_threshold(threshold);
+        port::rigid_world_set_parallel_threshold(&mut vesper, threshold as u64);
+        assert_eq!(
+            port::rigid_world_solver_threads(&vesper),
+            rust.solver_threads() as u64
+        );
+        let why = format!("{threads} threads, threshold {threshold}");
+        assert_eq!(run_both_in(&mut rust, &mut vesper, STEP_TICKS, &why), None);
+    }
 }

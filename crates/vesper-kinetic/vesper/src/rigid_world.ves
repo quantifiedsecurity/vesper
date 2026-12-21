@@ -6,8 +6,10 @@
 // words), so the substep solver reads it without a copy; its collider and
 // layer mask are separate u32 columns.
 
-use self::{ColoringError, LbvhError, RigidFailure};
+use self::{ColoringError, LbvhError, RigidFailure, SapError};
+use self::ccd::pair_toi as ccd_pair_toi;
 use self::coloring::color_pairs;
+use self::gjk::{invalid_shape, no_convergence, ok, separation as g_separation};
 use self::hash::{
     HASHES_BYTES,
     HEADER_BYTES as HASH_HEADER_BYTES,
@@ -16,43 +18,6 @@ use self::hash::{
     Hashers,
     WORD_BYTES,
     hashers_new,
-};
-use self::lbvh::{BOX_FLOATS as LBVH_BOX_WORDS, build as lbvh_build_tree, pairs as lbvh_overlaps};
-use self::manifold::{pair_manifold, reduce_cands};
-use self::sap::RADIX_BUCKETS as RADIX;
-use self::solve::{
-    BODY as BODY_WORDS,
-    BODY_INV_MASS,
-    BODY_Q,
-    MU_A,
-    MU_B,
-    MU_WORDS,
-    MAN as MAN_WORDS,
-    POINT as POINT_WORDS,
-    Q4,
-    SCRATCH as SOLVE_SCRATCH_WORDS,
-    V3,
-    J_DAMPING,
-    J_DRIVE_COMPLIANCE,
-    J_FRICTION,
-    J_LAST_LAMBDA,
-    J_MAX_FORCE,
-    J_TARGET,
-    JOINT as JOINT_WORDS,
-    JU_A,
-    JU_B,
-    JU_DRIVE,
-    JU_KIND,
-    JU_WORDS,
-    conj,
-    joint_coordinate_of,
-    joint_rate_of,
-    qmul,
-    no_body,
-    vdot,
-    rotate,
-    rotate_inv,
-    solve as run_solve,
 };
 use self::joint_setup::{
     IN_A,
@@ -70,9 +35,52 @@ use self::joint_setup::{
     MAX_JOINTS,
     joint_init,
 };
+use self::lbvh::{BOX_FLOATS as LBVH_BOX_WORDS, build as lbvh_build_tree, pairs as lbvh_overlaps};
+use self::manifold::{pair_manifold, reduce_cands};
+use self::sap::{
+    RADIX_BUCKETS as RADIX,
+    build as sap_build_order,
+    pair_total as sap_pair_total,
+    write_pairs as sap_write_pairs,
+};
 use self::sleep::{update_sleep_pass, wake_island_pass};
+use self::solve::{
+    BODY as BODY_WORDS,
+    BODY_INV_MASS,
+    BODY_Q,
+    JOINT as JOINT_WORDS,
+    JU_A,
+    JU_B,
+    JU_DRIVE,
+    JU_KIND,
+    JU_WORDS,
+    J_DAMPING,
+    J_DRIVE_COMPLIANCE,
+    J_FRICTION,
+    J_LAST_LAMBDA,
+    J_MAX_FORCE,
+    J_TARGET,
+    MAN as MAN_WORDS,
+    MU_A,
+    MU_B,
+    MU_WORDS,
+    POINT as POINT_WORDS,
+    Q4,
+    SCRATCH as SOLVE_SCRATCH_WORDS,
+    V3,
+    conj,
+    joint_coordinate_of,
+    joint_rate_of,
+    no_body,
+    normalize_q,
+    qmul,
+    rotate,
+    rotate_inv,
+    solve as run_solve,
+    vdot,
+    vlength,
+};
 use self::util::{F32_EXP_MASK, is_zero32, same_value32};
-use self::{ColoringError, LbvhError, RigidFailure};
 
 // Words of `joint_state_into`: the coordinate and its rate.
 pub const JOINT_STATE_WORDS: u64 = 2;
@@ -83,6 +91,11 @@ const U64_MAX: u64 = 0xffffffffffffffff;
 // The empty sum of f64 in Rust (`Iterator::sum`) is -0.0.
 const F64_NEG_ZERO: u64 = 0x8000000000000000;
 const HALF_U32: u64 = 2147483647;
+const U32_MAX_WORD: u64 = 4294967295;
+// Most narrowphase threads (src/rigid.rs MAX_RIGID_THREADS) and the default of
+// the fewest pairs for more than one (RIGID_PARALLEL_MIN_PAIRS).
+const MAX_THREADS: u64 = 64;
+const PARALLEL_MIN_PAIRS: u64 = 32;
 
 // Words of a body record in the solver (`BODY` in solve.ves) and the offsets
 // of its fields: position, orientation, velocity, angular velocity, inverse
@@ -146,6 +159,8 @@ const CFG_GROUND_HEIGHT: u64 = 6;
 const CFG_GROUND_MATERIAL: u64 = 7;
 const CFG_MARGIN: u64 = 11;
 const CFG_BROADPHASE: u64 = 12;
+// The broadphase words: the LBVH and the sort-and-sweep.
+const BROADPHASE_SAP: u32 = 1;
 const MAX_SUBSTEPS: u32 = 64;
 
 // `InvalidConfig` reason codes.
@@ -242,6 +257,21 @@ pub struct RigidWorld {
     sleep_after: u32,
     sleeping: ChunkSeq[u8],
     quiet_ticks: ChunkSeq[u32],
+    // Continuous collision detection (`set_ccd`): whether it is on, the motion
+    // fraction (f32 bits) and the iterations of the advancement, whether
+    // impacts are re-swept, and the counters of the last step.
+    // Whether the broadphase is the sort-and-sweep one (the LBVH otherwise).
+    use_sap: bool,
+    // The narrowphase thread count and the least pairs for more than one; the
+    // Vesper tick runs serially, which gives the same bits at any count.
+    threads: u64,
+    parallel_min: u64,
+    ccd_on: bool,
+    ccd_fraction: u32,
+    ccd_iterations: u32,
+    ccd_resweep: bool,
+    ccd_hits: u64,
+    ccd_resweeps: u64,
     // Per-tick scratch, reserved or resized as the tick needs it.
     scratch: Scratch,
 }
@@ -289,6 +319,29 @@ pub struct Scratch {
     edge_a: ChunkSeq[u32],
     edge_b: ChunkSeq[u32],
     deferred: ChunkSeq[u64],
+    // The sort-and-sweep keys, order, sorted bounds and pair counts.
+    sap_keys: ChunkSeq[u64],
+    sap_order: ChunkSeq[u32],
+    sap_smin: ChunkSeq[u32],
+    sap_smax: ChunkSeq[u32],
+    sap_counts: ChunkSeq[u32],
+    // The deferred times of impact (time, bodies, the two poses), their order,
+    // the merge buffer, the changed paths (flag, start time, pose), and the
+    // buffers of one conservative advancement.
+    toi_s: ChunkSeq[f64],
+    toi_ab: ChunkSeq[u32],
+    toi_pose: ChunkSeq[f32],
+    toi_order: ChunkSeq[u32],
+    toi_tmp: ChunkSeq[u32],
+    ov_has: ChunkSeq[u8],
+    ov_s: ChunkSeq[f64],
+    ov_pose: ChunkSeq[f32],
+    ccd_poses: ChunkSeq[f32],
+    ccd_local: ChunkSeq[f64],
+    ccd_va: ChunkSeq[f64],
+    ccd_vb: ChunkSeq[f64],
+    ccd_out: ChunkSeq[f32],
+    ccd_out_s: ChunkSeq[f64],
     empty_u: ChunkSeq[u32],
     solve: ChunkSeq[f32],
     verts_a: ChunkSeq[f64],
@@ -449,9 +502,11 @@ pub fn new(
     if n > HALF_U32 || max_manifolds > HALF_U32 {
         raise_rigid(RigidFailure::InvalidConfig(CONFIG_TOO_MANY));
     }
-    if word(in cfg, CFG_BROADPHASE) != 0 {
+    let phase = word(in cfg, CFG_BROADPHASE);
+    if phase > BROADPHASE_SAP {
         raise_rigid(RigidFailure::InvalidConfig(CONFIG_BROADPHASE));
     }
+    let use_sap = phase == BROADPHASE_SAP;
     for c in 0..kinds {
         let base = c *% COLLIDER_WORDS;
         if !material_ok(in cw, base +% COL_MATERIAL) {
@@ -620,6 +675,15 @@ pub fn new(
         sleep_after: 0,
         sleeping: zeros_u8(n),
         quiet_ticks: zeros_u32(n),
+        use_sap,
+        threads: 1,
+        parallel_min: PARALLEL_MIN_PAIRS,
+        ccd_on: false,
+        ccd_fraction: 0,
+        ccd_iterations: 0,
+        ccd_resweep: false,
+        ccd_hits: 0,
+        ccd_resweeps: 0,
         scratch: scratch_new(n),
     }
 }
@@ -744,7 +808,7 @@ impl RigidWorld {
                 state.try_set(0, self.sleeping.try_get(i).unwrap_or(0));
                 let _ = state.try_write_u32_le(
                     SLEEP_TICKS_OFFSET,
-                    self.quiet_ticks.try_get(i).unwrap_or(0)
+                    self.quiet_ticks.try_get(i).unwrap_or(0),
                 );
                 h.feed(in state.as_slice());
             }
@@ -886,6 +950,25 @@ fn scratch_new(n: u64) -> Scratch {
         edge_a: ChunkSeq::with_capacity[u32](0),
         edge_b: ChunkSeq::with_capacity[u32](0),
         deferred: ChunkSeq::with_capacity[u64](0),
+        sap_keys: zeros_u64(n),
+        sap_order: zeros_u32(n),
+        sap_smin: ChunkSeq::with_capacity[u32](0),
+        sap_smax: ChunkSeq::with_capacity[u32](0),
+        sap_counts: zeros_u32(n),
+        toi_s: ChunkSeq::with_capacity[f64](0),
+        toi_ab: ChunkSeq::with_capacity[u32](0),
+        toi_pose: ChunkSeq::with_capacity[f32](0),
+        toi_order: ChunkSeq::with_capacity[u32](0),
+        toi_tmp: ChunkSeq::with_capacity[u32](0),
+        ov_has: zeros_u8(n),
+        ov_s: zeros_f64(n),
+        ov_pose: ChunkSeq::with_capacity[f32](0),
+        ccd_poses: ChunkSeq::with_capacity[f32](0),
+        ccd_local: ChunkSeq::with_capacity[f64](0),
+        ccd_va: ChunkSeq::with_capacity[f64](0),
+        ccd_vb: ChunkSeq::with_capacity[f64](0),
+        ccd_out: ChunkSeq::with_capacity[f32](0),
+        ccd_out_s: zeros_f64(1),
         empty_u: ChunkSeq::with_capacity[u32](0),
         solve: ChunkSeq::with_capacity[f32](n *% SOLVE_SCRATCH_WORDS),
         verts_a: zeros_f64(MAX_CORE_POINTS *% POINT_COORDS),
@@ -1236,7 +1319,15 @@ fn pack_shape(core: Core, in verts: Slice[f64], inout dst: Slice[f64]) -> Shape 
 impl RigidWorld {
     // The ground manifold of body `i`, whose core points (`core.n`, rounding
     // radius `core.r`) are in `verts_a`.
-    fn ground_contact(
+    fn ground_contact(inout self, i: u64, core: Core) eff [Fail[RigidFailure]] {
+        let x = get_v3(in self.bodies.as_slice(), i, BODY_X);
+        let q = get_q(in self.bodies.as_slice(), i, BODY_Q);
+        self.ground_contact_at(i, x, q, core);
+    }
+
+    // The ground manifold of body `i` with the geometry of the pose `x`, `q`,
+    // whose core points are in `verts_a`.
+    fn ground_contact_at(
         inout self.{
             scratch.cands,
             scratch.next_depths,
@@ -1255,11 +1346,11 @@ impl RigidWorld {
             scratch.verts_a
         },
         i: u64,
+        x: V3,
+        q: Q4,
         core: Core,
     ) eff [Fail[RigidFailure]] {
         let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
-        let x = get_v3(in self.bodies.as_slice(), i, BODY_X);
-        let q = get_q(in self.bodies.as_slice(), i, BODY_Q);
         let margin = widen_f64(
             f(self.contact_margin) + self.scratch.sweeps.try_get(i).unwrap_or(0.0)
         );
@@ -1352,7 +1443,17 @@ impl RigidWorld {
 
     // The narrowphase of the pair `(a, b)` from the start-of-tick state;
     // appends its manifold, if any.
-    fn collide_pair(
+    fn collide_pair(inout self, a: u64, b: u64) eff [Fail[RigidFailure]] {
+        let xa = get_v3(in self.bodies.as_slice(), a, BODY_X);
+        let xb = get_v3(in self.bodies.as_slice(), b, BODY_X);
+        let qa = get_q(in self.bodies.as_slice(), a, BODY_Q);
+        let qb = get_q(in self.bodies.as_slice(), b, BODY_Q);
+        self.pair_at(a, b, xa, qa, xb, qb);
+    }
+
+    // The manifold of `a` and `b` with the geometry of the poses `xa`, `qa`
+    // and `xb`, `qb` (`pair_manifold_at`).
+    fn pair_at(
         inout self.{
             scratch.next_depths,
             scratch.next_mf,
@@ -1376,13 +1477,13 @@ impl RigidWorld {
         },
         a: u64,
         b: u64,
+        xa: V3,
+        qa: Q4,
+        xb: V3,
+        qb: Q4,
     ) eff [Fail[RigidFailure]] {
         let ca = widen_u64(self.collider_of.try_get(a).unwrap_or(0));
         let cb = widen_u64(self.collider_of.try_get(b).unwrap_or(0));
-        let xa = get_v3(in self.bodies.as_slice(), a, BODY_X);
-        let xb = get_v3(in self.bodies.as_slice(), b, BODY_X);
-        let qa = get_q(in self.bodies.as_slice(), a, BODY_Q);
-        let qb = get_q(in self.bodies.as_slice(), b, BODY_Q);
         let core_a = world_core(
             in self.colliders.as_slice(),
             ca,
@@ -1506,6 +1607,11 @@ impl RigidWorld {
         self.scratch.asleep.resize(n, 0);
         self.scratch.ticks_work.clear();
         self.scratch.ticks_work.resize(n, 0);
+        self.ccd_hits = 0;
+        self.ccd_resweeps = 0;
+        self.scratch.toi_s.clear();
+        self.scratch.toi_ab.clear();
+        self.scratch.toi_pose.clear();
         self.scratch.deferred.clear();
         if self.sleep_on {
             for i in 0..n {
@@ -1567,7 +1673,11 @@ impl RigidWorld {
                 && get_f(in self.bodies.as_slice(), (i *% BODY_WORDS) +% BODY_INV_MASS) > 0.0
                 && ((lo.y - core.r) - widen_f64(f(self.ground_height))) < widen_f64(margin + sweep)
             {
-                self.ground_contact(i, core);
+                if self.ccd_on {
+                    self.ccd_ground_contact(i, core);
+                } else {
+                    self.ground_contact(i, core);
+                }
             }
         }
         self.broadphase_pairs(n);
@@ -1590,7 +1700,10 @@ impl RigidWorld {
                 self.scratch.deferred.push(k);
                 continue;
             }
-            self.collide_pair(a, b);
+            self.pair_outcome(a, b, self.ccd_resweep);
+        }
+        if self.scratch.toi_s.len() > 0 {
+            self.resolve_tois();
         }
         if self.sleep_on {
             self.wake_islands();
@@ -1600,6 +1713,10 @@ impl RigidWorld {
     // The overlapping pairs of the boxes (`Lbvh::build` and
     // `overlapping_pairs`) into `scratch.pairs`.
     fn broadphase_pairs(inout self, n: u64) eff [Fail[RigidFailure]] {
+        if self.use_sap {
+            self.sap_pairs(n);
+            return;
+        }
         let inner = if n > 0 { n -% 1 } else { 0 };
         self.scratch.codes.resize(n, 0);
         self.scratch.prims.resize(n, 0);
@@ -1850,11 +1967,8 @@ fn principal(in bodies: Slice[f32], i: u64) -> Q4 {
 impl RigidWorld {
     // Adds the linear change `dv[0..3]` and the angular change `dv[3..6]`
     // to a dynamic body (`apply_velocity_change`).
-    pub fn apply_velocity_change(
-        inout self,
-        body: u64,
-        in dv: Slice[u32]
-    ) eff [Fail[RigidFailure]] {
+    pub fn apply_velocity_change(inout self, body: u64, in dv: Slice[u32])
+        eff [Fail[RigidFailure]] {
         if body >= self.len() || dv.len() != VELOCITY_CHANGE_WORDS {
             raise_rigid(RigidFailure::InvalidBody {
                 body: wrapping_usize(body),
@@ -1902,7 +2016,7 @@ impl RigidWorld {
             e = e + (((HALF_F64 * dot64(v, v)) / widen_f64(inv_mass)));
             let wl = widen3(rotate_inv(
                 principal(in self.bodies.as_slice(), i),
-                get_v3(in self.bodies.as_slice(), i, BODY_W)
+                get_v3(in self.bodies.as_slice(), i, BODY_W),
             ));
             let inertia = get_v3(in self.bodies.as_slice(), i, BODY_INV_INERTIA);
             if inertia.x > 0.0 {
@@ -1934,7 +2048,7 @@ impl RigidWorld {
             let m = 1.0 / widen_f64(inv_mass);
             let lin = cross64(
                 widen3(get_v3(in self.bodies.as_slice(), i, BODY_X)),
-                widen3(get_v3(in self.bodies.as_slice(), i, BODY_V))
+                widen3(get_v3(in self.bodies.as_slice(), i, BODY_V)),
             );
             let q = principal(in self.bodies.as_slice(), i);
             let wl = widen3(rotate_inv(q, get_v3(in self.bodies.as_slice(), i, BODY_W)));
@@ -1954,13 +2068,13 @@ impl RigidWorld {
                     wl.z / widen_f64(inertia.z)
                 } else {
                     0.0
-                }
+                },
             );
             let iw = rotate64(q, il);
             l = d3(
                 l.x + ((m * lin.x) + iw.x),
                 l.y + ((m * lin.y) + iw.y),
-                l.z + ((m * lin.z) + iw.z)
+                l.z + ((m * lin.z) + iw.z),
             );
         }
         put3(inout dst, 0, l);
@@ -1981,13 +2095,13 @@ impl RigidWorld {
         for k in 0..MAN_WORDS {
             dst.try_set(
                 MU_WORDS +% k,
-                to_bits_f32(self.mf.try_get((m *% MAN_WORDS) +% k).unwrap_or(0.0))
+                to_bits_f32(self.mf.try_get((m *% MAN_WORDS) +% k).unwrap_or(0.0)),
             );
         }
         for k in 0..MAX_POINTS {
             dst.try_set(
                 (MU_WORDS +% MAN_WORDS) +% k,
-                to_bits_f32(self.depths.try_get((m *% MAX_POINTS) +% k).unwrap_or(0.0))
+                to_bits_f32(self.depths.try_get((m *% MAX_POINTS) +% k).unwrap_or(0.0)),
             );
         }
         true
@@ -1996,11 +2110,7 @@ impl RigidWorld {
 
 // The three f32 words of a velocity change from `at`.
 fn dv_vector(in dv: Slice[u32], at: u64) -> V3 {
-    V3 {
-        x: f(word(in dv, at)),
-        y: f(word(in dv, at +% 1)),
-        z: f(word(in dv, at +% 2)),
-    }
+    V3 { x: f(word(in dv, at)), y: f(word(in dv, at +% 1)), z: f(word(in dv, at +% 2)) }
 }
 
 fn raise_joint(joint: u64, reason: u8) eff [Fail[RigidFailure]] {
@@ -2090,7 +2200,7 @@ impl RigidWorld {
             in input,
             in self.bodies.as_slice(),
             inout jf.as_slice_mut(),
-            inout ju.as_slice_mut()
+            inout ju.as_slice_mut(),
         );
         if reason != JOINT_OK {
             raise_joint(index, reason);
@@ -2196,8 +2306,8 @@ impl RigidWorld {
                 in self.bodies.as_slice(),
                 in self.jf.as_slice(),
                 in self.ju.as_slice(),
-                i
-            ))
+                i,
+            )),
         );
         dst.try_set(
             JOINT_STATE_RATE,
@@ -2205,8 +2315,8 @@ impl RigidWorld {
                 in self.bodies.as_slice(),
                 in self.jf.as_slice(),
                 in self.ju.as_slice(),
-                i
-            ))
+                i,
+            )),
         );
         true
     }
@@ -2221,13 +2331,8 @@ impl RigidWorld {
     // Enables sleeping with the speed and spin thresholds and the quiet
     // ticks (`set_sleeping(Some(..))`), or disables it; every body starts
     // awake with no quiet ticks.
-    pub fn set_sleeping(
-        inout self,
-        on: bool,
-        linear: u32,
-        angular: u32,
-        ticks: u32
-    ) eff [Fail[RigidFailure]] {
+    pub fn set_sleeping(inout self, on: bool, linear: u32, angular: u32, ticks: u32)
+        eff [Fail[RigidFailure]] {
         if on && !sleep_config_ok(f(linear), f(angular), ticks) {
             raise_rigid(RigidFailure::InvalidConfig(CONFIG_SLEEP));
         }
@@ -2365,7 +2470,7 @@ impl RigidWorld {
                     let a = w >> PAIR_HIGH_SHIFT;
                     let b = w & PAIR_LOW_MASK;
                     if self.active(a) || self.active(b) {
-                        self.collide_pair(a, b);
+                        self.pair_outcome(a, b, false);
                     } else {
                         self.scratch.deferred.try_set(kept, k);
                         kept = kept +% 1;
@@ -2420,7 +2525,7 @@ fn pool_vertex(in w: Slice[u32], at: u64, i: u64) -> D3 {
     d3(
         widen_f64(f(word(in w, k))),
         widen_f64(f(word(in w, k +% 1))),
-        widen_f64(f(word(in w, k +% 2)))
+        widen_f64(f(word(in w, k +% 2))),
     )
 }
 
@@ -2466,4 +2571,1014 @@ fn pool_length(in w: Slice[u32], at: u64, i: u64) -> f32 {
 fn put_placed(inout dst: Slice[f64], i: u64, c: D3, q: Q4, local: D3) {
     let r = rotate64(q, local);
     put3(inout dst, i *% POINT_COORDS, d3(c.x + r.x, c.y + r.y, c.z + r.z));
+}
+
+// ----- continuous collision detection (src/rigid/ccd.rs) ----------------------
+
+// A pose along a path: position, linear velocity, orientation and angular
+// velocity (the velocities are those at the start of the path).
+copy struct Pose {
+    x: V3,
+    v: V3,
+    q: Q4,
+    w: V3,
+}
+
+// The time of an impact that does not happen on the ballistic path.
+const NO_IMPACT: f64 = 2.0;
+pub const CONFIG_CCD: u8 = 10;
+const F32_MAX_BITS: u32 = 2139095039;
+// A body in the CCD pose record of `ccd_pair_toi`: position, velocity,
+// orientation, angular velocity and inverse mass.
+const CCD_POSE_WORDS: u64 = 14;
+const CCD_POSE_V: u64 = 3;
+const CCD_POSE_Q: u64 = 6;
+const CCD_POSE_W: u64 = 10;
+const CCD_POSE_INV_MASS: u64 = 13;
+// A time-of-impact pose of one body (position, then orientation), and the
+// two of a deferred impact.
+const HIT_WORDS: u64 = 7;
+const HIT_Q: u64 = 3;
+const TOI_POSE_WORDS: u64 = 14;
+// A changed path's pose: position, velocity, orientation, angular velocity.
+const PATH_WORDS: u64 = 13;
+const PATH_V: u64 = 3;
+const PATH_Q: u64 = 6;
+const PATH_W: u64 = 10;
+// `ccd_pair_toi` results (the port returns 2 plus the GJK status, so the
+// codes of the failures look one off, as in the Rust world).
+const TOI_MISS: u64 = 0;
+const TOI_HIT: u64 = 1;
+const TOI_INVALID_SHAPE: u64 = 4;
+const TOI_NO_CONVERGENCE: u64 = 5;
+// The words of a manifold record the redirect reads: the normal and the
+// restitution.
+const MAN_NORMAL: u64 = 0;
+const MAN_REST: u64 = 7;
+// Merge-sort width at the start, and doubling.
+const SORT_RUN: u64 = 1;
+const SORT_DOUBLE: u64 = 2;
+
+// The outcome of a sweep: whether it found an impact, its time and the poses.
+copy struct Sweep {
+    found: bool,
+    s: f64,
+    a: Pose,
+    b: Pose,
+}
+
+fn pose_of(in bodies: Slice[f32], i: u64) -> Pose {
+    Pose {
+        x: get_v3(in bodies, i, BODY_X),
+        v: get_v3(in bodies, i, BODY_V),
+        q: get_q(in bodies, i, BODY_Q),
+        w: get_v3(in bodies, i, BODY_W),
+    }
+}
+
+fn put_f3(inout dst: Slice[f32], at: u64, v: V3) {
+    dst.try_set(at, v.x);
+    dst.try_set(at +% 1, v.y);
+    dst.try_set(at +% 2, v.z);
+}
+
+fn put_f4(inout dst: Slice[f32], at: u64, q: Q4) {
+    dst.try_set(at, q.x);
+    dst.try_set(at +% 1, q.y);
+    dst.try_set(at +% 2, q.z);
+    dst.try_set(at +% 3, q.w);
+}
+
+fn get_f3(in src: Slice[f32], at: u64) -> V3 {
+    V3 {
+        x: src.try_get(at).unwrap_or(0.0),
+        y: src.try_get(at +% 1).unwrap_or(0.0),
+        z: src.try_get(at +% 2).unwrap_or(0.0),
+    }
+}
+
+fn get_f4(in src: Slice[f32], at: u64) -> Q4 {
+    Q4 {
+        x: src.try_get(at).unwrap_or(0.0),
+        y: src.try_get(at +% 1).unwrap_or(0.0),
+        z: src.try_get(at +% 2).unwrap_or(0.0),
+        w: src.try_get(at +% 3).unwrap_or(1.0),
+    }
+}
+
+fn put_path(inout dst: Slice[f32], at: u64, p: Pose) {
+    put_f3(inout dst, at, p.x);
+    put_f3(inout dst, at +% PATH_V, p.v);
+    put_f4(inout dst, at +% PATH_Q, p.q);
+    put_f3(inout dst, at +% PATH_W, p.w);
+}
+
+fn get_path(in src: Slice[f32], at: u64) -> Pose {
+    Pose {
+        x: get_f3(in src, at),
+        v: get_f3(in src, at +% PATH_V),
+        q: get_f4(in src, at +% PATH_Q),
+        w: get_f3(in src, at +% PATH_W),
+    }
+}
+
+// The pose after the fraction `s` of a tick on the ballistic path
+// (`ballistic`): position `x + v t + g t^2 / 2`, orientation integrated like
+// a substep.
+fn ballistic(p: Pose, inv_mass: f32, s: f32, dt: f32, g: V3) -> Pose {
+    if is_zero32(inv_mass) || is_zero32(s) {
+        return p;
+    }
+    let t = s * dt;
+    let h = HALF * (t * t);
+    let x = V3 {
+        x: (p.x.x + (p.v.x * t)) + (g.x * h),
+        y: (p.x.y + (p.v.y * t)) + (g.y * h),
+        z: (p.x.z + (p.v.z * t)) + (g.z * h),
+    };
+    let spin = qmul(Q4 { x: p.w.x, y: p.w.y, z: p.w.z, w: 0.0 }, p.q);
+    let half = HALF * t;
+    let q = normalize_q(Q4 {
+        x: p.q.x + (half * spin.x),
+        y: p.q.y + (half * spin.y),
+        z: p.q.z + (half * spin.z),
+        w: p.q.w + (half * spin.w),
+    });
+    Pose { x, v: p.v, q, w: p.w }
+}
+
+fn pool_f32(in w: Slice[u32], at: u64, i: u64, k: u64) -> f32 {
+    f(word(in w, at +% (i *% POINT_COORDS) +% k))
+}
+
+// Half the smallest extent of a collider (`min_extent`).
+fn min_extent(in colliders: Slice[u32], collider: u64) -> f32 {
+    let base = collider *% COLLIDER_WORDS;
+    let kind = word(in colliders, base +% COL_KIND);
+    let p0 = f(word(in colliders, base +% COL_P0));
+    let p1 = f(word(in colliders, base +% COL_P1));
+    let p2 = f(word(in colliders, base +% COL_P2));
+    let top = from_bits_f32(F32_MAX_BITS);
+    if kind == KIND_SPHERE {
+        p0
+    } else if kind == KIND_CAPSULE || kind == KIND_SEGMENT {
+        p1
+    } else if kind == KIND_BOX {
+        let m0 = if top < p0 { top } else { p0 };
+        let m1 = if m0 < p1 { m0 } else { p1 };
+        if m1 < p2 { m1 } else { p2 }
+    } else {
+        let at = widen_u64(word(in colliders, base +% COL_P0));
+        let count = widen_u64(word(in colliders, base +% COL_P1));
+        let bottom = 0.0 - top;
+        let mut lo = V3 { x: top, y: top, z: top };
+        let mut hi = V3 { x: bottom, y: bottom, z: bottom };
+        for i in 0..count {
+            let x = pool_f32(in colliders, at, i, 0);
+            let y = pool_f32(in colliders, at, i, 1);
+            let z = pool_f32(in colliders, at, i, 2);
+            lo = V3 {
+                x: if lo.x < x { lo.x } else { x },
+                y: if lo.y < y { lo.y } else { y },
+                z: if lo.z < z { lo.z } else { z },
+            };
+            hi = V3 {
+                x: if hi.x > x { hi.x } else { x },
+                y: if hi.y > y { hi.y } else { y },
+                z: if hi.z > z { hi.z } else { z },
+            };
+        }
+        let ex = hi.x - lo.x;
+        let ey = hi.y - lo.y;
+        let ez = hi.z - lo.z;
+        let m0 = if top < ex { top } else { ex };
+        let m1 = if m0 < ey { m0 } else { ey };
+        let m2 = if m1 < ez { m1 } else { ez };
+        m2 * HALF
+    }
+}
+
+// The local core points of a collider into `dst` from word `at` (three words
+// each), with the shape kind, point count and rounding radius
+// (`pack_local_shape`).
+copy struct Local {
+    kind: u32,
+    n: u64,
+    r: f64,
+}
+
+fn local_shape(in colliders: Slice[u32], collider: u64, inout dst: Slice[f64], at: u64) -> Local {
+    let base = collider *% COLLIDER_WORDS;
+    let kind = word(in colliders, base +% COL_KIND);
+    let p0 = word(in colliders, base +% COL_P0);
+    let p1 = word(in colliders, base +% COL_P1);
+    let p2 = word(in colliders, base +% COL_P2);
+    if kind == KIND_SPHERE {
+        put3(inout dst, at, d3(0.0, 0.0, 0.0));
+        return Local { kind: SHAPE_SPHERE, n: 1, r: widen_f64(f(p0)) };
+    }
+    if kind == KIND_CAPSULE {
+        let h = widen_f64(f(p0));
+        put3(inout dst, at, d3(0.0, -h, 0.0));
+        put3(inout dst, at +% POINT_COORDS, d3(0.0, h, 0.0));
+        return Local { kind: SHAPE_CAPSULE, n: CAPSULE_POINTS, r: widen_f64(f(p1)) };
+    }
+    if kind == KIND_BOX {
+        let hx = widen_f64(f(p0));
+        let hy = widen_f64(f(p1));
+        let hz = widen_f64(f(p2));
+        for i in 0..BOX_CORNERS {
+            let sx = if (i & CORNER_X_BIT) == 0 { -hx } else { hx };
+            let sy = if (i & CORNER_Y_BIT) == 0 { -hy } else { hy };
+            let sz = if (i & CORNER_Z_BIT) == 0 { -hz } else { hz };
+            put3(inout dst, at +% (i *% POINT_COORDS), d3(sx, sy, sz));
+        }
+        return Local { kind: SHAPE_POLYTOPE, n: BOX_CORNERS, r: 0.0 };
+    }
+    if kind == KIND_HULL {
+        let start = widen_u64(p0);
+        let count = widen_u64(p1);
+        for i in 0..count {
+            put3(inout dst, at +% (i *% POINT_COORDS), pool_vertex(in colliders, start, i));
+        }
+        return Local { kind: SHAPE_POLYTOPE, n: count, r: 0.0 };
+    }
+    let start = widen_u64(p0);
+    let a = pool_vertex(in colliders, start, 0);
+    let b = pool_vertex(in colliders, start, 1);
+    let rad = widen_f64(f(p1));
+    put3(inout dst, at, a);
+    if !(a.x == b.x && a.y == b.y && a.z == b.z) {
+        put3(inout dst, at +% POINT_COORDS, b);
+        Local { kind: SHAPE_CAPSULE, n: CAPSULE_POINTS, r: rad }
+    } else if rad > 0.0 {
+        Local { kind: SHAPE_SPHERE, n: 1, r: rad }
+    } else {
+        Local { kind: SHAPE_POLYTOPE, n: 1, r: 0.0 }
+    }
+}
+
+// `set_ccd`'s motion fraction is finite and positive, its iterations at
+// least 1.
+fn ccd_config_ok(fraction: f32, iterations: u32) -> bool {
+    finite_f32(fraction) && fraction > 0.0 && iterations > 0
+}
+
+impl RigidWorld {
+    // Enables continuous collision detection with the motion fraction (f32
+    // bits) and the advancement iterations, or disables it (`set_ccd`).
+    pub fn set_ccd(inout self, on: bool, fraction: u32, iterations: u32) eff [Fail[RigidFailure]] {
+        if on && !ccd_config_ok(f(fraction), iterations) {
+            raise_rigid(RigidFailure::InvalidConfig(CONFIG_CCD));
+        }
+        self.ccd_on = on;
+        self.ccd_fraction = fraction;
+        self.ccd_iterations = iterations;
+    }
+
+    // Re-sweeps the later impacts of bodies whose path an impact changed.
+    pub fn set_ccd_resweep(inout self, on: bool) {
+        self.ccd_resweep = on;
+    }
+
+    // Contacts of the last step built at a time of impact, and at a re-swept
+    // one.
+    pub fn last_ccd_hits(in self) -> u64 {
+        self.ccd_hits
+    }
+
+    pub fn last_ccd_resweeps(in self) -> u64 {
+        self.ccd_resweeps
+    }
+
+    fn inv_mass_of(in self, i: u64) -> f32 {
+        get_f(in self.bodies.as_slice(), (i *% BODY_WORDS) +% BODY_INV_MASS)
+    }
+
+    // Whether body `i` is dynamic and its sweep this tick exceeds the motion
+    // fraction of its smallest extent.
+    fn is_fast(in self, i: u64) -> bool {
+        if !self.ccd_on || self.inv_mass_of(i) <= 0.0 {
+            return false;
+        }
+        let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
+        self.scratch.sweeps.try_get(i).unwrap_or(0.0)
+            > (f(self.ccd_fraction) * min_extent(in self.colliders.as_slice(), collider))
+    }
+
+    // How far any point of a body of velocity `v` and spin `w` moves per
+    // unit of `s` (`motion_bound`).
+    fn motion_bound_of(in self, v: V3, w: V3, inv_mass: f32, collider: u64) -> f64 {
+        if is_zero32(inv_mass) {
+            return 0.0;
+        }
+        let dt = widen_f64(f(self.dt));
+        let g = V3 { x: f(self.gravity_x), y: f(self.gravity_y), z: f(self.gravity_z) };
+        let lv = widen_f64(vlength(v));
+        let lg = widen_f64(vlength(g));
+        let lw = widen_f64(vlength(w));
+        ((lv + (lg * dt)) * dt)
+            + ((lw * dt) * widen_f64(bound_radius(in self.colliders.as_slice(), collider)))
+    }
+
+    fn motion_bound(in self, i: u64) -> f64 {
+        let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
+        self.motion_bound_of(
+            get_v3(in self.bodies.as_slice(), i, BODY_V),
+            get_v3(in self.bodies.as_slice(), i, BODY_W),
+            self.inv_mass_of(i),
+            collider,
+        )
+    }
+
+    fn gravity_vec(in self) -> V3 {
+        V3 { x: f(self.gravity_x), y: f(self.gravity_y), z: f(self.gravity_z) }
+    }
+
+    // Body `i`'s start-of-tick pose moved along the ballistic path to `s`.
+    fn pose_at(in self, i: u64, s: f32) -> Pose {
+        ballistic(
+            pose_of(in self.bodies.as_slice(), i),
+            self.inv_mass_of(i),
+            s,
+            f(self.dt),
+            self.gravity_vec(),
+        )
+    }
+
+    // Whether a time of impact of `a` and `b` is found on their ballistic
+    // paths (`ccd_pair`): the time is in `ccd_out_s`, the two poses in `ccd_out`.
+    fn ccd_pair(inout self, a: u64, b: u64) -> bool eff [Fail[RigidFailure]] {
+        if !self.ccd_on || !(self.is_fast(a) || self.is_fast(b)) {
+            return false;
+        }
+        let mu = self.motion_bound(a) + self.motion_bound(b);
+        if !(mu > 0.0) {
+            return false;
+        }
+        let margin = widen_f64(f(self.contact_margin));
+        let target = HALF_F64 * margin;
+        let ca = widen_u64(self.collider_of.try_get(a).unwrap_or(0));
+        let cb = widen_u64(self.collider_of.try_get(b).unwrap_or(0));
+        self.scratch.ccd_poses.clear();
+        self.scratch.ccd_poses.resize(2 *% CCD_POSE_WORDS, 0.0);
+        for k in 0..2 {
+            let i = if k == 0 { a } else { b };
+            let at = k *% CCD_POSE_WORDS;
+            let p = pose_of(in self.bodies.as_slice(), i);
+            put_f3(inout self.scratch.ccd_poses.as_slice_mut(), at, p.x);
+            put_f3(inout self.scratch.ccd_poses.as_slice_mut(), at +% CCD_POSE_V, p.v);
+            put_f4(inout self.scratch.ccd_poses.as_slice_mut(), at +% CCD_POSE_Q, p.q);
+            put_f3(inout self.scratch.ccd_poses.as_slice_mut(), at +% CCD_POSE_W, p.w);
+            self.scratch.ccd_poses.try_set(at +% CCD_POSE_INV_MASS, self.inv_mass_of(i));
+        }
+        self.scratch.ccd_local.clear();
+        self.scratch.ccd_local.resize(2 *% MAX_CORE_POINTS *% POINT_COORDS, 0.0);
+        let la = local_shape(
+            in self.colliders.as_slice(),
+            ca,
+            inout self.scratch.ccd_local.as_slice_mut(),
+            0,
+        );
+        let lb = local_shape(
+            in self.colliders.as_slice(),
+            cb,
+            inout self.scratch.ccd_local.as_slice_mut(),
+            la.n *% POINT_COORDS,
+        );
+        self.scratch.ccd_local.truncate((la.n +% lb.n) *% POINT_COORDS);
+        let len_a = (la.n *% POINT_COORDS) +% (if la.kind != SHAPE_POLYTOPE { 1 } else { 0 });
+        let len_b = (lb.n *% POINT_COORDS) +% (if lb.kind != SHAPE_POLYTOPE { 1 } else { 0 });
+        self.scratch.ccd_va.clear();
+        self.scratch.ccd_va.resize(len_a, 0.0);
+        self.scratch.ccd_vb.clear();
+        self.scratch.ccd_vb.resize(len_b, 0.0);
+        self.scratch.ccd_out.clear();
+        self.scratch.ccd_out.resize(2 *% HIT_WORDS, 0.0);
+        let status = ccd_pair_toi(
+            in self.scratch.ccd_poses.as_slice(),
+            la.kind,
+            la.n,
+            la.r,
+            lb.kind,
+            lb.n,
+            lb.r,
+            in self.scratch.ccd_local.as_slice(),
+            f(self.dt),
+            f(self.gravity_x),
+            f(self.gravity_y),
+            f(self.gravity_z),
+            margin,
+            target,
+            mu,
+            widen_u64(self.ccd_iterations),
+            inout self.scratch.ccd_va.as_slice_mut(),
+            inout self.scratch.ccd_vb.as_slice_mut(),
+            inout self.scratch.gjk_out.as_slice_mut(),
+            inout self.scratch.ccd_out.as_slice_mut(),
+            inout self.scratch.ccd_out_s.as_slice_mut(),
+        );
+        if status == TOI_MISS {
+            return false;
+        }
+        if status == TOI_HIT {
+            return true;
+        }
+        let error = if status == TOI_INVALID_SHAPE {
+            NARROW_INVALID_SHAPE
+        } else if status == TOI_NO_CONVERGENCE {
+            NARROW_NO_CONVERGENCE
+        } else {
+            NARROW_DEGENERATE
+        };
+        raise_rigid(RigidFailure::Narrowphase {
+            a: wrapping_usize(a),
+            b: wrapping_usize(b),
+            error,
+        });
+        false
+    }
+
+    // The lowest point of the core of a collider at a pose, above the ground
+    // plane at `h` (`height`).
+    fn height_over(inout self, collider: u64, x: V3, q: Q4, h: f64) -> f64 {
+        let core = world_core(
+            in self.colliders.as_slice(),
+            collider,
+            x,
+            q,
+            inout self.scratch.verts_b.as_slice_mut(),
+        );
+        let mut low = from_bits_f64(F64_INF_BITS);
+        for k in 0..core.n {
+            let y = get3(in self.scratch.verts_b.as_slice(), k *% POINT_COORDS).y;
+            if y < low {
+                low = y;
+            }
+        }
+        (low - core.r) - h
+    }
+
+    // The ground contact of a fast body `i` under CCD, whose start-pose core
+    // is in `verts_a`: at the time of impact, or deferred, or the speculative
+    // one of the start pose.
+    fn ccd_ground_contact(inout self, i: u64, core: Core) eff [Fail[RigidFailure]] {
+        let hit = self.ccd_ground(i);
+        if hit.found && self.ccd_resweep {
+            self.set_hit_poses(hit.a, hit.a);
+            self.push_toi(hit.s, i, no_body());
+        } else if hit.found {
+            self.ccd_hits = self.ccd_hits +% 1;
+            let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
+            let at = world_core(
+                in self.colliders.as_slice(),
+                collider,
+                hit.a.x,
+                hit.a.q,
+                inout self.scratch.verts_a.as_slice_mut(),
+            );
+            self.ground_contact_at(i, hit.a.x, hit.a.q, at);
+        } else if self.ccd_resweep && self.is_fast(i) {
+            let start = pose_of(in self.bodies.as_slice(), i);
+            self.set_hit_poses(start, start);
+            self.push_toi(NO_IMPACT, i, no_body());
+        } else {
+            self.ground_contact(i, core);
+        }
+    }
+
+    // The time of impact of body `i` with the ground plane on its ballistic
+    // path (`ccd_ground`).
+    fn ccd_ground(inout self, i: u64) -> Sweep {
+        let start = pose_of(in self.bodies.as_slice(), i);
+        let miss = Sweep { found: false, s: 0.0, a: start, b: start };
+        if !self.is_fast(i) {
+            return miss;
+        }
+        let mu = self.motion_bound(i);
+        let margin = widen_f64(f(self.contact_margin));
+        let target = HALF_F64 * margin;
+        let h = widen_f64(f(self.ground_height));
+        let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
+        let mut d = self.height_over(collider, start.x, start.q, h);
+        if d <= margin || !(mu > 0.0) {
+            return miss;
+        }
+        let mut s: f64 = 0.0;
+        for _step in 0..widen_u64(self.ccd_iterations) {
+            s = s + ((d - target) / mu);
+            if s > 1.0 {
+                return miss;
+            }
+            let p = self.pose_at(i, nearest_f32(s));
+            d = self.height_over(collider, p.x, p.q, h);
+            if d <= margin {
+                return Sweep { found: true, s, a: p, b: p };
+            }
+        }
+        miss
+    }
+
+    // Body `i`'s pose at the fraction `s` on its current path: the ballistic
+    // one, or the one after its last accepted impact.
+    fn path(in self, i: u64, s: f64) -> Pose {
+        if self.scratch.ov_has.try_get(i).unwrap_or(0) != 0 {
+            let s0 = self.scratch.ov_s.try_get(i).unwrap_or(0.0);
+            if s >= s0 {
+                return ballistic(
+                    get_path(in self.scratch.ov_pose.as_slice(), i *% PATH_WORDS),
+                    self.inv_mass_of(i),
+                    nearest_f32(s - s0),
+                    f(self.dt),
+                    self.gravity_vec(),
+                );
+            }
+        }
+        self.pose_at(i, nearest_f32(s))
+    }
+
+    fn path_start(in self, i: u64) -> f64 {
+        if self.scratch.ov_has.try_get(i).unwrap_or(0) != 0 {
+            self.scratch.ov_s.try_get(i).unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn path_bound(in self, i: u64) -> f64 {
+        let mu = self.motion_bound(i);
+        if self.scratch.ov_has.try_get(i).unwrap_or(0) != 0 {
+            let st = get_path(in self.scratch.ov_pose.as_slice(), i *% PATH_WORDS);
+            let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
+            let other = self.motion_bound_of(st.v, st.w, self.inv_mass_of(i), collider);
+            if other > mu {
+                return other;
+            }
+        }
+        mu
+    }
+
+    // The GJK distance of `a` and `b` at the poses `pa`, `pb`.
+    fn distance_at(inout self, a: u64, b: u64, pa: Pose, pb: Pose) -> f64 eff [Fail[RigidFailure]] {
+        let ca = widen_u64(self.collider_of.try_get(a).unwrap_or(0));
+        let cb = widen_u64(self.collider_of.try_get(b).unwrap_or(0));
+        let core_a = world_core(
+            in self.colliders.as_slice(),
+            ca,
+            pa.x,
+            pa.q,
+            inout self.scratch.verts_a.as_slice_mut(),
+        );
+        let core_b = world_core(
+            in self.colliders.as_slice(),
+            cb,
+            pb.x,
+            pb.q,
+            inout self.scratch.verts_b.as_slice_mut(),
+        );
+        let sa = pack_shape(
+            core_a,
+            in self.scratch.verts_a.as_slice(),
+            inout self.scratch.shape_a.as_slice_mut(),
+        );
+        let sb = pack_shape(
+            core_b,
+            in self.scratch.verts_b.as_slice(),
+            inout self.scratch.shape_b.as_slice_mut(),
+        );
+        let status = g_separation(
+            sa.kind,
+            in self.scratch.shape_a.as_slice()[0..sa.len],
+            sb.kind,
+            in self.scratch.shape_b.as_slice()[0..sb.len],
+            inout self.scratch.gjk_out.as_slice_mut(),
+        );
+        if status != ok() {
+            let error = if status == invalid_shape() {
+                NARROW_INVALID_SHAPE
+            } else if status == no_convergence() {
+                NARROW_NO_CONVERGENCE
+            } else {
+                NARROW_DEGENERATE
+            };
+            raise_rigid(RigidFailure::Narrowphase {
+                a: wrapping_usize(a),
+                b: wrapping_usize(b),
+                error,
+            });
+        }
+        self.scratch.gjk_out.try_get(0).unwrap_or(0.0)
+    }
+
+    // Conservative advancement of `a` against `b` (or the ground) along the
+    // current paths from the fraction `from` (`resweep`).
+    fn resweep(inout self, a: u64, has_b: bool, b: u64, from: f64) -> Sweep
+        eff [Fail[RigidFailure]] {
+        let start = pose_of(in self.bodies.as_slice(), a);
+        let mut result = Sweep { found: false, s: 0.0, a: start, b: start };
+        let mu = self.path_bound(a) + (if has_b { self.path_bound(b) } else { 0.0 });
+        let margin = widen_f64(f(self.contact_margin));
+        let target = HALF_F64 * margin;
+        let collider_a = widen_u64(self.collider_of.try_get(a).unwrap_or(0));
+        let mut s = from;
+        let mut going = true;
+        let mut step: u64 = 0;
+        while going && step <= widen_u64(self.ccd_iterations) {
+            step = step +% 1;
+            let pa = self.path(a, s);
+            let mut pb = pa;
+            let mut d: f64 = 0.0;
+            if has_b {
+                pb = self.path(b, s);
+                d = self.distance_at(a, b, pa, pb);
+            } else {
+                let h = if self.has_ground {
+                    widen_f64(f(self.ground_height))
+                } else {
+                    0.0 - from_bits_f64(F64_INF_BITS)
+                };
+                d = self.height_over(collider_a, pa.x, pa.q, h);
+            }
+            if d <= margin {
+                result = Sweep { found: true, s, a: pa, b: pb };
+                going = false;
+            } else if !(mu > 0.0) {
+                going = false;
+            } else {
+                s = s + ((d - target) / mu);
+                if s > 1.0 {
+                    going = false;
+                }
+            }
+        }
+        result
+    }
+
+    // Changes the paths of the bodies of the last manifold after an impact
+    // at `s` with the poses `pa`, `pb`: the velocity at the impact, then an
+    // impulse along the normal (`redirect`).
+    fn redirect(inout self, s: f64, a: u64, has_b: bool, b: u64, pa: Pose, pb: Pose) {
+        let last = (self.scratch.next_mu.len() / MU_WORDS) -% 1;
+        let at = last *% MAN_WORDS;
+        let normal = get_f3(in self.scratch.next_mf.as_slice(), at +% MAN_NORMAL);
+        let rest = self.scratch.next_mf.try_get(at +% MAN_REST).unwrap_or(0.0);
+        let g = self.gravity_vec();
+        let dt = f(self.dt);
+        let inv_a = self.inv_mass_of(a);
+        let mut va = pa.v;
+        if inv_a > 0.0 {
+            let since = nearest_f32(s - self.path_start(a)) * dt;
+            va = V3 { x: va.x + (g.x * since), y: va.y + (g.y * since), z: va.z + (g.z * since) };
+        }
+        let mut inv_b: f32 = 0.0;
+        let mut vb = pb.v;
+        if has_b && self.inv_mass_of(b) > 0.0 {
+            inv_b = self.inv_mass_of(b);
+            let since = nearest_f32(s - self.path_start(b)) * dt;
+            vb = V3 { x: vb.x + (g.x * since), y: vb.y + (g.y * since), z: vb.z + (g.z * since) };
+        }
+        let rel = if has_b {
+            V3 { x: va.x - vb.x, y: va.y - vb.y, z: va.z - vb.z }
+        } else {
+            va
+        };
+        let vn = vdot(rel, normal);
+        let wsum = inv_a + inv_b;
+        if vn < 0.0 && wsum > 0.0 {
+            let j = (-((1.0 + rest) * vn)) / wsum;
+            let ja = j * inv_a;
+            va = V3 {
+                x: va.x + (normal.x * ja),
+                y: va.y + (normal.y * ja),
+                z: va.z + (normal.z * ja),
+            };
+            if has_b {
+                let jb = j * inv_b;
+                vb = V3 {
+                    x: vb.x - (normal.x * jb),
+                    y: vb.y - (normal.y * jb),
+                    z: vb.z - (normal.z * jb),
+                };
+            }
+        }
+        if inv_a > 0.0 {
+            self.scratch.ov_has.try_set(a, 1);
+            self.scratch.ov_s.try_set(a, s);
+            put_path(
+                inout self.scratch.ov_pose.as_slice_mut(),
+                a *% PATH_WORDS,
+                Pose { x: pa.x, v: va, q: pa.q, w: pa.w },
+            );
+        }
+        if has_b && self.inv_mass_of(b) > 0.0 {
+            self.scratch.ov_has.try_set(b, 1);
+            self.scratch.ov_s.try_set(b, s);
+            put_path(
+                inout self.scratch.ov_pose.as_slice_mut(),
+                b *% PATH_WORDS,
+                Pose { x: pb.x, v: vb, q: pb.q, w: pb.w },
+            );
+        }
+    }
+
+    // Defers the impact of `a` and `b` at `s`, with the poses in `ccd_out`.
+    fn push_toi(inout self, s: f64, a: u64, b: u32) {
+        self.scratch.toi_s.push(s);
+        self.scratch.toi_ab.push(wrapping_u32(a));
+        self.scratch.toi_ab.push(b);
+        for k in 0..TOI_POSE_WORDS {
+            self.scratch.toi_pose.push(self.scratch.ccd_out.try_get(k).unwrap_or(0.0));
+        }
+    }
+
+    // Fills `ccd_out` with the poses `pa` and `pb` (position, orientation).
+    fn set_hit_poses(inout self, pa: Pose, pb: Pose) {
+        self.scratch.ccd_out.clear();
+        self.scratch.ccd_out.resize(TOI_POSE_WORDS, 0.0);
+        put_f3(inout self.scratch.ccd_out.as_slice_mut(), 0, pa.x);
+        put_f4(inout self.scratch.ccd_out.as_slice_mut(), HIT_Q, pa.q);
+        put_f3(inout self.scratch.ccd_out.as_slice_mut(), HIT_WORDS, pb.x);
+        put_f4(inout self.scratch.ccd_out.as_slice_mut(), HIT_WORDS +% HIT_Q, pb.q);
+    }
+
+    // The narrowphase of the pair `(a, b)` with CCD: a contact at the time of
+    // impact, or with `defer` a deferred impact (`pair_outcome`).
+    fn pair_outcome(inout self, a: u64, b: u64, defer: bool) eff [Fail[RigidFailure]] {
+        if self.ccd_on && self.ccd_pair(a, b) {
+            if defer {
+                let s = self.scratch.ccd_out_s.try_get(0).unwrap_or(0.0);
+                self.push_toi(s, a, wrapping_u32(b));
+                return;
+            }
+            let pa = Pose {
+                x: get_f3(in self.scratch.ccd_out.as_slice(), 0),
+                v: get_v3(in self.bodies.as_slice(), a, BODY_V),
+                q: get_f4(in self.scratch.ccd_out.as_slice(), HIT_Q),
+                w: get_v3(in self.bodies.as_slice(), a, BODY_W),
+            };
+            let xb = get_f3(in self.scratch.ccd_out.as_slice(), HIT_WORDS);
+            let qb = get_f4(in self.scratch.ccd_out.as_slice(), HIT_WORDS +% HIT_Q);
+            self.pair_at(a, b, pa.x, pa.q, xb, qb);
+            self.ccd_hits = self.ccd_hits +% 1;
+            return;
+        }
+        if defer && (self.is_fast(a) || self.is_fast(b)) {
+            let pa = pose_of(in self.bodies.as_slice(), a);
+            let pb = pose_of(in self.bodies.as_slice(), b);
+            self.set_hit_poses(pa, pb);
+            self.push_toi(NO_IMPACT, a, wrapping_u32(b));
+            return;
+        }
+        self.collide_pair(a, b);
+    }
+
+    // Whether the deferred impact `x` comes before `y`: by time, then by
+    // bodies, the ground last.
+    fn toi_before(in self, x: u32, y: u32) -> bool {
+        let sx = to_bits_f64(self.scratch.toi_s.try_get(widen_u64(x)).unwrap_or(0.0));
+        let sy = to_bits_f64(self.scratch.toi_s.try_get(widen_u64(y)).unwrap_or(0.0));
+        if sx != sy {
+            return sx < sy;
+        }
+        let ax = self.scratch.toi_ab.try_get(widen_u64(x) *% 2).unwrap_or(0);
+        let ay = self.scratch.toi_ab.try_get(widen_u64(y) *% 2).unwrap_or(0);
+        if ax != ay {
+            return ax < ay;
+        }
+        self.scratch.toi_ab.try_get((widen_u64(x) *% 2) +% 1).unwrap_or(0)
+            < self.scratch.toi_ab.try_get((widen_u64(y) *% 2) +% 1).unwrap_or(0)
+    }
+
+    // Sorts `toi_order` (a stable bottom-up merge sort by `toi_before`).
+    fn sort_tois(inout self) {
+        let count = self.scratch.toi_s.len();
+        self.scratch.toi_order.clear();
+        self.scratch.toi_tmp.clear();
+        for k in 0..count {
+            self.scratch.toi_order.push(wrapping_u32(k));
+            self.scratch.toi_tmp.push(0);
+        }
+        let mut width = SORT_RUN;
+        while width < count {
+            let mut lo = 0;
+            while lo < count {
+                let mid = if (lo +% width) < count {
+                    lo +% width
+                } else {
+                    count
+                };
+                let hi = if (lo +% (SORT_DOUBLE *% width)) < count {
+                    lo +% (SORT_DOUBLE *% width)
+                } else {
+                    count
+                };
+                let mut i = lo;
+                let mut j = mid;
+                for k in lo..hi {
+                    let left = self.scratch.toi_order.try_get(i).unwrap_or(0);
+                    let right = self.scratch.toi_order.try_get(j).unwrap_or(0);
+                    let take_left = j >= hi || (i < mid && !self.toi_before(right, left));
+                    if take_left {
+                        self.scratch.toi_tmp.try_set(k, left);
+                        i = i +% 1;
+                    } else {
+                        self.scratch.toi_tmp.try_set(k, right);
+                        j = j +% 1;
+                    }
+                }
+                lo = lo +% (SORT_DOUBLE *% width);
+            }
+            for k in 0..count {
+                self.scratch.toi_order.try_set(k, self.scratch.toi_tmp.try_get(k).unwrap_or(0));
+            }
+            width = width *% SORT_DOUBLE;
+        }
+    }
+
+    // Builds the deferred time-of-impact manifolds in time order, re-sweeping
+    // impacts of bodies whose path an earlier impact changed.
+    fn resolve_tois(inout self) eff [Fail[RigidFailure]] {
+        let n = self.len();
+        self.sort_tois();
+        self.scratch.ov_has.clear();
+        self.scratch.ov_has.resize(n, 0);
+        self.scratch.ov_s.clear();
+        self.scratch.ov_s.resize(n, 0.0);
+        self.scratch.ov_pose.clear();
+        self.scratch.ov_pose.resize(n *% PATH_WORDS, 0.0);
+        let count = self.scratch.toi_s.len();
+        for r in 0..count {
+            let k = widen_u64(self.scratch.toi_order.try_get(r).unwrap_or(0));
+            self.resolve_toi(k);
+        }
+    }
+
+    fn resolve_toi(inout self, k: u64) eff [Fail[RigidFailure]] {
+        let ts = self.scratch.toi_s.try_get(k).unwrap_or(0.0);
+        let a = widen_u64(self.scratch.toi_ab.try_get(k *% 2).unwrap_or(0));
+        let raw_b = self.scratch.toi_ab.try_get((k *% 2) +% 1).unwrap_or(0);
+        let has_b = raw_b != no_body();
+        let b = widen_u64(raw_b);
+        let changed = self.scratch.ov_has.try_get(a).unwrap_or(0) != 0
+            || (has_b && self.scratch.ov_has.try_get(b).unwrap_or(0) != 0);
+        let start_a = pose_of(in self.bodies.as_slice(), a);
+        let start_b = if has_b {
+            pose_of(in self.bodies.as_slice(), b)
+        } else {
+            start_a
+        };
+        let mut found = false;
+        let mut hs: f64 = 0.0;
+        let mut pa = start_a;
+        let mut pb = start_b;
+        if changed {
+            let sa = self.path_start(a);
+            let sb = if has_b { self.path_start(b) } else { 0.0 };
+            let from = if sb > sa { sb } else { sa };
+            let sw = self.resweep(a, has_b, b, from);
+            found = sw.found;
+            hs = sw.s;
+            pa = sw.a;
+            pb = sw.b;
+            if found {
+                self.ccd_resweeps = self.ccd_resweeps +% 1;
+            }
+        } else if ts <= 1.0 {
+            self.ccd_hits = self.ccd_hits +% 1;
+            found = true;
+            hs = ts;
+            let at = k *% TOI_POSE_WORDS;
+            pa = Pose {
+                x: get_f3(in self.scratch.toi_pose.as_slice(), at),
+                v: start_a.v,
+                q: get_f4(in self.scratch.toi_pose.as_slice(), at +% HIT_Q),
+                w: start_a.w,
+            };
+            pb = Pose {
+                x: get_f3(in self.scratch.toi_pose.as_slice(), at +% HIT_WORDS),
+                v: start_b.v,
+                q: get_f4(in self.scratch.toi_pose.as_slice(), at +% HIT_WORDS +% HIT_Q),
+                w: start_b.w,
+            };
+        }
+        let before = self.scratch.next_mu.len() / MU_WORDS;
+        if has_b {
+            if found {
+                self.pair_at(a, b, pa.x, pa.q, pb.x, pb.q);
+                if (self.scratch.next_mu.len() / MU_WORDS) > before {
+                    self.redirect(hs, a, true, b, pa, pb);
+                }
+            } else {
+                self.collide_pair(a, b);
+            }
+            return;
+        }
+        if !self.has_ground {
+            return;
+        }
+        let at = if found { pa } else { start_a };
+        let collider = widen_u64(self.collider_of.try_get(a).unwrap_or(0));
+        let core = world_core(
+            in self.colliders.as_slice(),
+            collider,
+            at.x,
+            at.q,
+            inout self.scratch.verts_a.as_slice_mut(),
+        );
+        self.ground_contact_at(a, at.x, at.q, core);
+        if found && (self.scratch.next_mu.len() / MU_WORDS) > before {
+            self.redirect(hs, a, false, 0, at, at);
+        }
+    }
+}
+
+impl RigidWorld {
+    // The overlapping pairs of the boxes by sort and sweep (`SweepAndPrune`
+    // `build` and `overlapping_pairs`) into `scratch.pairs`.
+    fn sap_pairs(inout self, n: u64) eff [Fail[RigidFailure]] {
+        self.scratch.sap_keys.resize(n, 0);
+        self.scratch.sap_order.clear();
+        self.scratch.sap_order.resize(n, 0);
+        self.scratch.sap_smin.clear();
+        self.scratch.sap_smin.resize(POINT_COORDS *% n, 0);
+        self.scratch.sap_smax.clear();
+        self.scratch.sap_smax.resize(POINT_COORDS *% n, 0);
+        self.scratch.tk.resize(n, 0);
+        self.scratch.tv.resize(n, 0);
+        let built: Result[u64, SapError] = handle Fail[SapError] in {
+            sap_build_order(
+                in self.scratch.boxes.as_slice(),
+                inout self.scratch.sap_keys.as_slice_mut(),
+                inout self.scratch.sap_order.as_slice_mut(),
+                inout self.scratch.sap_smin.as_slice_mut(),
+                inout self.scratch.sap_smax.as_slice_mut(),
+                inout self.scratch.tk.as_slice_mut(),
+                inout self.scratch.tv.as_slice_mut(),
+                inout self.scratch.hist.as_slice_mut(),
+            )
+        } with {
+            return v => Result::Ok(v),
+            raise(e, k) => Result::Err(e),
+        };
+        let axis = match built {
+            Result::Ok(a) => a,
+            Result::Err(e) => {
+                raise_rigid(RigidFailure::SweepAndPrune(e));
+                0
+            },
+        };
+        self.scratch.pairs.clear();
+        self.scratch.sap_counts.clear();
+        self.scratch.sap_counts.resize(n, 0);
+        let total = sap_pair_total(
+            in self.scratch.sap_smin.as_slice(),
+            in self.scratch.sap_smax.as_slice(),
+            axis,
+            inout self.scratch.sap_counts.as_slice_mut(),
+        );
+        let max_pairs = (self.max_manifolds *% PAIRS_PER_PRIMITIVE) +% n;
+        if total > max_pairs || total > U32_MAX_WORD {
+            raise_rigid(RigidFailure::SweepAndPrune(SapError::PairOverflow {
+                capacity: wrapping_usize(max_pairs),
+            }));
+        }
+        self.scratch.pairs.resize(total, 0);
+        self.scratch.tk.clear();
+        self.scratch.tk.resize(total, 0);
+        self.scratch.novals.clear();
+        self.scratch.empty_u.clear();
+        sap_write_pairs(
+            in self.scratch.sap_order.as_slice(),
+            in self.scratch.sap_smin.as_slice(),
+            in self.scratch.sap_smax.as_slice(),
+            axis,
+            in self.scratch.sap_counts.as_slice(),
+            inout self.scratch.pairs.as_slice_mut(),
+            inout self.scratch.tk.as_slice_mut(),
+            inout self.scratch.novals.as_slice_mut(),
+            inout self.scratch.empty_u.as_slice_mut(),
+            inout self.scratch.hist.as_slice_mut(),
+        );
+    }
+}
+
+impl RigidWorld {
+    // Sets the narrowphase thread count (`1..=MAX_THREADS`); the tick is
+    // serial and gives the same bits at every count.
+    pub fn set_solver_threads(inout self, threads: u64) eff [Fail[RigidFailure]] {
+        if threads == 0 || threads > MAX_THREADS {
+            raise_rigid(RigidFailure::InvalidThreads(wrapping_usize(threads)));
+        }
+        self.threads = threads;
+    }
+
+    pub fn solver_threads(in self) -> u64 {
+        self.threads
+    }
+
+    // Sets the fewest candidate pairs for which a step would use threads (the
+    // serial tick has no use for it).
+    pub fn set_parallel_threshold(inout self, min_pairs: u64) {
+        self.parallel_min = min_pairs;
+    }
 }

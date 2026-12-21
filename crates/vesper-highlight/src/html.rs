@@ -28,24 +28,18 @@ impl Default for HtmlOptions {
     }
 }
 
-#[cfg(vesper_port)]
 const HTML_ESCAPE_MAX_FACTOR: usize = 6;
 
 /// Appends `text` HTML-escaped (`&`, `<`, `>`, `"`, and carriage return).
 pub fn escape_into(text: &str, out: &mut String) {
-    #[cfg(vesper_port)]
-    {
-        let src = text.as_bytes();
-        let mut dst = vec![0u8; src.len() * HTML_ESCAPE_MAX_FACTOR];
-        let n = crate::port::html_escape(src, &mut dst) as usize;
-        dst.truncate(n);
-        out.push_str(std::str::from_utf8(&dst).expect("valid utf-8 after HTML escaping"));
-    }
-    #[cfg(not(vesper_port))]
-    escape_into_reference(text, out);
+    let src = text.as_bytes();
+    let mut dst = vec![0u8; src.len() * HTML_ESCAPE_MAX_FACTOR];
+    let n = crate::port::html_escape(src, &mut dst) as usize;
+    dst.truncate(n);
+    out.push_str(std::str::from_utf8(&dst).expect("valid utf-8 after HTML escaping"));
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn escape_into_reference(text: &str, out: &mut String) {
     let mut last = 0;
     for (i, b) in text.bytes().enumerate() {
@@ -64,7 +58,7 @@ fn escape_into_reference(text: &str, out: &mut String) {
     out.push_str(&text[last..]);
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn write_segment(segment: &str, terminator: Option<u8>, is_crlf: bool, out: &mut String) {
     if terminator == Some(b'\r') {
         escape_into(&segment[..segment.len() - 1], out);
@@ -81,136 +75,115 @@ fn write_segment(segment: &str, terminator: Option<u8>, is_crlf: bool, out: &mut
 /// Renders a `<pre class="vc">` block. `src` must be the text `h` was
 /// computed from.
 pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
-    #[cfg(vesper_port)]
-    {
-        const HTML_HEADER_BASE_BYTES: usize = 64;
-        const HTML_ATTR_OVERHEAD_BYTES: usize = 32;
-        const HTML_GUTTER_OVERHEAD_BYTES: usize = 64;
-        const HTML_SPAN_TAG_BASE_BYTES: usize = 64;
-        const HTML_CR_SPAN_MAX_BYTES: usize = 40;
-        const HTML_ESCAPE_AMP_EXTRA: usize = 4;
-        const HTML_ESCAPE_LT_GT_EXTRA: usize = 3;
-        const HTML_ESCAPE_QUOTE_EXTRA: usize = 5;
-        const HTML_NO_HOVER: u32 = u32::MAX;
+    const HTML_HEADER_BASE_BYTES: usize = 64;
+    const HTML_ATTR_OVERHEAD_BYTES: usize = 32;
+    const HTML_GUTTER_OVERHEAD_BYTES: usize = 64;
+    const HTML_SPAN_TAG_BASE_BYTES: usize = 64;
+    const HTML_CR_SPAN_MAX_BYTES: usize = 40;
+    const HTML_ESCAPE_AMP_EXTRA: usize = 4;
+    const HTML_ESCAPE_LT_GT_EXTRA: usize = 3;
+    const HTML_ESCAPE_QUOTE_EXTRA: usize = 5;
+    const HTML_NO_HOVER: u32 = u32::MAX;
 
-        let lines = crate::port::html_count_lines(src.as_bytes()) as usize;
-        let width = decimal_width(lines);
-        let (has_theme, theme_bytes) = match opts.theme {
-            Some(t) => (true, t.as_bytes()),
-            None => (false, &[][..]),
-        };
+    let lines = crate::port::html_count_lines(src.as_bytes()) as usize;
+    let width = decimal_width(lines);
+    let (has_theme, theme_bytes) = match opts.theme {
+        Some(t) => (true, t.as_bytes()),
+        None => (false, &[][..]),
+    };
 
-        let mut hover_texts = Vec::new();
-        let mut hover_starts = Vec::with_capacity(h.hovers.len());
-        let mut hover_ends = Vec::with_capacity(h.hovers.len());
-        for row in &h.hovers {
-            let start = hover_texts.len() as u32;
-            hover_texts.extend_from_slice(row.text.as_bytes());
-            let end = hover_texts.len() as u32;
-            hover_starts.push(start);
-            hover_ends.push(end);
+    let mut hover_texts = Vec::new();
+    let mut hover_starts = Vec::with_capacity(h.hovers.len());
+    let mut hover_ends = Vec::with_capacity(h.hovers.len());
+    for row in &h.hovers {
+        let start = hover_texts.len() as u32;
+        hover_texts.extend_from_slice(row.text.as_bytes());
+        let end = hover_texts.len() as u32;
+        hover_starts.push(start);
+        hover_ends.push(end);
+    }
+
+    let span_starts: Vec<u32> = h.spans.iter().map(|s| s.start as u32).collect();
+    let span_ends: Vec<u32> = h.spans.iter().map(|s| s.end as u32).collect();
+    let span_classes: Vec<u32> = h.spans.iter().map(|s| s.class as u32).collect();
+    let span_live_linear: Vec<u8> = h.spans.iter().map(|s| u8::from(s.is_live_linear)).collect();
+    let span_hovers: Vec<u32> = h
+        .spans
+        .iter()
+        .map(|s| s.hover_sym_id.unwrap_or(HTML_NO_HOVER))
+        .collect();
+
+    let gutter_cap = if opts.line_numbers {
+        lines.saturating_mul(HTML_GUTTER_OVERHEAD_BYTES + width)
+    } else {
+        0
+    };
+    let mut cap = HTML_HEADER_BASE_BYTES
+        + HTML_ATTR_OVERHEAD_BYTES
+        + theme_bytes.len() * HTML_ESCAPE_MAX_FACTOR
+        + gutter_cap;
+    for sp in &h.spans {
+        let text = &src.as_bytes()[sp.start..sp.end];
+        let mut cr_count = 0usize;
+        let mut lf_count = 0usize;
+        let mut escape_extra = 0usize;
+        for &b in text {
+            match b {
+                b'\r' => cr_count += 1,
+                b'\n' => lf_count += 1,
+                b'&' => escape_extra += HTML_ESCAPE_AMP_EXTRA,
+                b'<' | b'>' => escape_extra += HTML_ESCAPE_LT_GT_EXTRA,
+                b'"' => escape_extra += HTML_ESCAPE_QUOTE_EXTRA,
+                _ => {}
+            }
         }
-
-        let span_starts: Vec<u32> = h.spans.iter().map(|s| s.start as u32).collect();
-        let span_ends: Vec<u32> = h.spans.iter().map(|s| s.end as u32).collect();
-        let span_classes: Vec<u32> = h.spans.iter().map(|s| s.class as u32).collect();
-        let span_live_linear: Vec<u8> =
-            h.spans.iter().map(|s| u8::from(s.is_live_linear)).collect();
-        let span_hovers: Vec<u32> = h
-            .spans
-            .iter()
-            .map(|s| s.hover_sym_id.unwrap_or(HTML_NO_HOVER))
-            .collect();
-
-        let gutter_cap = if opts.line_numbers {
-            lines.saturating_mul(HTML_GUTTER_OVERHEAD_BYTES + width)
+        let span_cap = if class_name(sp.class).is_some() {
+            let hover_len = sp
+                .hover_sym_id
+                .and_then(|id| h.hovers.get(id as usize))
+                .map_or(0, |r| r.text.len());
+            let open_cap = HTML_SPAN_TAG_BASE_BYTES + hover_len * HTML_ESCAPE_MAX_FACTOR;
+            cr_count
+                .saturating_add(lf_count)
+                .saturating_add(1)
+                .saturating_mul(open_cap)
         } else {
             0
         };
-        let mut cap = HTML_HEADER_BASE_BYTES
-            + HTML_ATTR_OVERHEAD_BYTES
-            + theme_bytes.len() * HTML_ESCAPE_MAX_FACTOR
-            + gutter_cap;
-        for sp in &h.spans {
-            let text = &src.as_bytes()[sp.start..sp.end];
-            let mut cr_count = 0usize;
-            let mut lf_count = 0usize;
-            let mut escape_extra = 0usize;
-            for &b in text {
-                match b {
-                    b'\r' => cr_count += 1,
-                    b'\n' => lf_count += 1,
-                    b'&' => escape_extra += HTML_ESCAPE_AMP_EXTRA,
-                    b'<' | b'>' => escape_extra += HTML_ESCAPE_LT_GT_EXTRA,
-                    b'"' => escape_extra += HTML_ESCAPE_QUOTE_EXTRA,
-                    _ => {}
-                }
-            }
-            let span_cap = if class_name(sp.class).is_some() {
-                let hover_len = sp
-                    .hover_sym_id
-                    .and_then(|id| h.hovers.get(id as usize))
-                    .map_or(0, |r| r.text.len());
-                let open_cap = HTML_SPAN_TAG_BASE_BYTES + hover_len * HTML_ESCAPE_MAX_FACTOR;
-                cr_count
-                    .saturating_add(lf_count)
-                    .saturating_add(1)
-                    .saturating_mul(open_cap)
-            } else {
-                0
-            };
-            cap = cap
-                .saturating_add(text.len())
-                .saturating_add(escape_extra)
-                .saturating_add(cr_count.saturating_mul(HTML_CR_SPAN_MAX_BYTES))
-                .saturating_add(span_cap);
-        }
-        let mut dst = vec![0u8; cap];
-        let n = crate::port::html_render(
-            src.as_bytes(),
-            has_theme,
-            theme_bytes,
-            match h.tier {
-                crate::Tier::Lossless0 => 0,
-                crate::Tier::Semantic1 => 1,
-            },
-            opts.line_numbers,
-            &span_starts,
-            &span_ends,
-            &span_classes,
-            &span_live_linear,
-            &span_hovers,
-            &hover_texts,
-            &hover_starts,
-            &hover_ends,
-            &mut dst,
-        ) as usize;
-        dst.truncate(n);
-        dst.shrink_to_fit();
-        String::from_utf8(dst).expect("valid utf-8 after HTML rendering")
+        cap = cap
+            .saturating_add(text.len())
+            .saturating_add(escape_extra)
+            .saturating_add(cr_count.saturating_mul(HTML_CR_SPAN_MAX_BYTES))
+            .saturating_add(span_cap);
     }
-    #[cfg(not(vesper_port))]
-    {
-        render_reference(src, h, opts)
-    }
+    let mut dst = vec![0u8; cap];
+    let n = crate::port::html_render(
+        src.as_bytes(),
+        has_theme,
+        theme_bytes,
+        match h.tier {
+            crate::Tier::Lossless0 => 0,
+            crate::Tier::Semantic1 => 1,
+        },
+        opts.line_numbers,
+        &span_starts,
+        &span_ends,
+        &span_classes,
+        &span_live_linear,
+        &span_hovers,
+        &hover_texts,
+        &hover_starts,
+        &hover_ends,
+        &mut dst,
+    ) as usize;
+    dst.truncate(n);
+    dst.shrink_to_fit();
+    String::from_utf8(dst).expect("valid utf-8 after HTML rendering")
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn render_reference(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
-    #[cfg(vesper_port)]
     let lines = crate::port::html_count_lines(src.as_bytes()) as usize;
-    #[cfg(not(vesper_port))]
-    let lines = {
-        let mut lines = 1usize;
-        let mut previous_cr = false;
-        for byte in src.bytes() {
-            if byte == b'\r' || (byte == b'\n' && !previous_cr) {
-                lines += 1;
-            }
-            previous_cr = byte == b'\r';
-        }
-        lines
-    };
     let width = decimal_width(lines);
     let mut out = String::with_capacity(src.len() * 4 + 64);
     out.push_str("<pre class=\"vc\"");
@@ -290,56 +263,35 @@ fn render_reference(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
 }
 
 fn decimal_width(n: usize) -> usize {
-    #[cfg(vesper_port)]
-    {
-        crate::port::html_decimal_width(n as u64) as usize
-    }
-    #[cfg(not(vesper_port))]
-    {
-        decimal_width_reference(n)
-    }
+    crate::port::html_decimal_width(n as u64) as usize
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn decimal_width_reference(n: usize) -> usize {
     n.to_string().len()
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn find_line_break(text: &str) -> Option<usize> {
-    #[cfg(vesper_port)]
-    {
-        let idx = crate::port::html_find_line_break(text.as_bytes());
-        if idx == u64::MAX {
-            None
-        } else {
-            Some(idx as usize)
-        }
-    }
-    #[cfg(not(vesper_port))]
-    {
-        find_line_break_reference(text)
+    let idx = crate::port::html_find_line_break(text.as_bytes());
+    if idx == u64::MAX {
+        None
+    } else {
+        Some(idx as usize)
     }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn find_line_break_reference(text: &str) -> Option<usize> {
     text.find(['\r', '\n'])
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn is_line_end(terminator: Option<u8>, is_crlf: bool) -> bool {
-    #[cfg(vesper_port)]
-    {
-        crate::port::html_is_line_end(terminator.is_some(), terminator.unwrap_or(0), is_crlf)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        is_line_end_reference(terminator, is_crlf)
-    }
+    crate::port::html_is_line_end(terminator.is_some(), terminator.unwrap_or(0), is_crlf)
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn is_line_end_reference(terminator: Option<u8>, is_crlf: bool) -> bool {
     match terminator {
         Some(b'\n') => true,
@@ -348,24 +300,17 @@ fn is_line_end_reference(terminator: Option<u8>, is_crlf: bool) -> bool {
     }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn is_crlf_terminator(terminator: Option<u8>, next_byte: Option<u8>) -> bool {
-    #[cfg(vesper_port)]
-    {
-        crate::port::html_is_crlf(
-            terminator.is_some(),
-            terminator.unwrap_or(0),
-            next_byte.is_some(),
-            next_byte.unwrap_or(0),
-        )
-    }
-    #[cfg(not(vesper_port))]
-    {
-        is_crlf_terminator_reference(terminator, next_byte)
-    }
+    crate::port::html_is_crlf(
+        terminator.is_some(),
+        terminator.unwrap_or(0),
+        next_byte.is_some(),
+        next_byte.unwrap_or(0),
+    )
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn is_crlf_terminator_reference(terminator: Option<u8>, next_byte: Option<u8>) -> bool {
     terminator == Some(b'\r') && next_byte == Some(b'\n')
 }

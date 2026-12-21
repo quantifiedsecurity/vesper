@@ -248,31 +248,24 @@ pub struct RingBufReader<'a> {
 
 impl<'a> RingBufReader<'a> {
     pub fn new(data: &'a [u8], consumer: u64, producer: u64) -> Result<Self, RingReadError> {
-        #[cfg(vesper_port)]
-        {
-            const CHECK_OK: u64 = 0;
-            const CHECK_BAD_SIZE: u64 = 1;
-            match crate::port_binding::interp_ringbuf_reader_check(
-                data.len() as u64,
-                consumer,
+        const CHECK_OK: u64 = 0;
+        const CHECK_BAD_SIZE: u64 = 1;
+        match crate::port_binding::interp_ringbuf_reader_check(
+            data.len() as u64,
+            consumer,
+            producer,
+        ) {
+            CHECK_OK => Ok(Self {
+                data,
                 producer,
-            ) {
-                CHECK_OK => Ok(Self {
-                    data,
-                    producer,
-                    consumer,
-                }),
-                CHECK_BAD_SIZE => Err(RingReadError::BadSize),
-                _ => Err(RingReadError::Corrupt),
-            }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::new_reference(data, consumer, producer)
+                consumer,
+            }),
+            CHECK_BAD_SIZE => Err(RingReadError::BadSize),
+            _ => Err(RingReadError::Corrupt),
         }
     }
 
-    #[cfg(any(test, not(vesper_port)))]
+    #[cfg(test)]
     pub fn new_reference(
         data: &'a [u8],
         consumer: u64,
@@ -298,30 +291,23 @@ impl<'a> RingBufReader<'a> {
     /// Next committed record payload, skipping discarded ones. Stops at a
     /// busy (not yet committed) record.
     pub fn next_record(&mut self) -> Result<Option<Vec<u8>>, RingReadError> {
-        #[cfg(vesper_port)]
-        {
-            const STATUS_NONE: u64 = 0;
-            const STATUS_SOME: u64 = 1;
-            let mut status = 0u64;
-            let payload = crate::port_binding::interp_ringbuf_next_record(
-                self.data,
-                &mut self.consumer,
-                self.producer,
-                &mut status,
-            );
-            match status {
-                STATUS_NONE => Ok(None),
-                STATUS_SOME => Ok(Some(payload)),
-                _ => Err(RingReadError::Corrupt),
-            }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.next_record_reference()
+        const STATUS_NONE: u64 = 0;
+        const STATUS_SOME: u64 = 1;
+        let mut status = 0u64;
+        let payload = crate::port_binding::interp_ringbuf_next_record(
+            self.data,
+            &mut self.consumer,
+            self.producer,
+            &mut status,
+        );
+        match status {
+            STATUS_NONE => Ok(None),
+            STATUS_SOME => Ok(Some(payload)),
+            _ => Err(RingReadError::Corrupt),
         }
     }
 
-    #[cfg(any(test, not(vesper_port)))]
+    #[cfg(test)]
     pub fn next_record_reference(&mut self) -> Result<Option<Vec<u8>>, RingReadError> {
         let mask = self.data.len() as u64 - 1;
         while self.consumer < self.producer {
@@ -370,25 +356,18 @@ pub const TASK_COMM_LEN: usize = 16;
 impl Task {
     /// A task named `comm` (truncated to 15 bytes).
     pub fn named(comm: &str, pid: u32, tgid: u32) -> Task {
-        #[cfg(vesper_port)]
-        {
-            let mut c = [0u8; TASK_COMM_LEN];
-            crate::port_binding::interp_task_comm(comm.as_bytes(), &mut c);
-            Task {
-                pid,
-                tgid,
-                uid: 0,
-                gid: 0,
-                comm: c,
-            }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::named_reference(comm, pid, tgid)
+        let mut c = [0u8; TASK_COMM_LEN];
+        crate::port_binding::interp_task_comm(comm.as_bytes(), &mut c);
+        Task {
+            pid,
+            tgid,
+            uid: 0,
+            gid: 0,
+            comm: c,
         }
     }
 
-    #[cfg(any(test, not(vesper_port)))]
+    #[cfg(test)]
     pub fn named_reference(comm: &str, pid: u32, tgid: u32) -> Task {
         let mut c = [0u8; TASK_COMM_LEN];
         for (d, s) in c.iter_mut().zip(comm.bytes().take(TASK_COMM_LEN - 1)) {
@@ -466,26 +445,19 @@ impl SkbMeta {
     /// `ETH_P_802_3` or `ETH_P_802_2`), `ifindex` of lo, everything else
     /// zero. `ctx_in` fields (mark, priority, cb) are set by the caller.
     pub fn test_run(packet: &[u8]) -> SkbMeta {
-        #[cfg(vesper_port)]
-        {
-            const CLASS_PROTOCOL_SHIFT: u32 = 8;
-            const CLASS_PKT_TYPE_MASK: u64 = 0xff;
-            let mut m = SkbMeta {
-                ifindex: LOOPBACK_IFINDEX,
-                ..SkbMeta::default()
-            };
-            let class = crate::port_binding::interp_skb_test_run_class(packet);
-            m.pkt_type = (class & CLASS_PKT_TYPE_MASK) as u32;
-            m.protocol = (class >> CLASS_PROTOCOL_SHIFT) as u16;
-            m
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::test_run_reference(packet)
-        }
+        const CLASS_PROTOCOL_SHIFT: u32 = 8;
+        const CLASS_PKT_TYPE_MASK: u64 = 0xff;
+        let mut m = SkbMeta {
+            ifindex: LOOPBACK_IFINDEX,
+            ..SkbMeta::default()
+        };
+        let class = crate::port_binding::interp_skb_test_run_class(packet);
+        m.pkt_type = (class & CLASS_PKT_TYPE_MASK) as u32;
+        m.protocol = (class >> CLASS_PROTOCOL_SHIFT) as u16;
+        m
     }
 
-    #[cfg(any(test, not(vesper_port)))]
+    #[cfg(test)]
     pub fn test_run_reference(packet: &[u8]) -> SkbMeta {
         let mut m = SkbMeta {
             ifindex: LOOPBACK_IFINDEX,
@@ -520,39 +492,32 @@ impl SkbMeta {
     /// The 192-byte `struct __sk_buff` for a packet of `len` bytes, with
     /// the pointer fields (`data`, `data_end`, ...) zero.
     pub fn to_ctx(&self, len: u32) -> Vec<u8> {
-        #[cfg(vesper_port)]
-        {
-            let mut c = vec![0u8; SK_BUFF_SIZE as usize];
-            let fields = [
-                u64::from(len),
-                u64::from(self.pkt_type),
-                u64::from(self.mark),
-                u64::from(self.queue_mapping),
-                u64::from(self.protocol),
-                u64::from(self.vlan_tci),
-                u64::from(self.vlan_proto),
-                u64::from(self.priority),
-                u64::from(self.ingress_ifindex),
-                u64::from(self.ifindex),
-                u64::from(self.tc_index),
-                u64::from(self.cb[0]),
-                u64::from(self.cb[1]),
-                u64::from(self.cb[2]),
-                u64::from(self.cb[3]),
-                u64::from(self.cb[4]),
-                u64::from(self.hash),
-                u64::from(self.tc_classid),
-            ];
-            crate::port_binding::interp_skb_to_ctx(&fields, &mut c);
-            c
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.to_ctx_reference(len)
-        }
+        let mut c = vec![0u8; SK_BUFF_SIZE as usize];
+        let fields = [
+            u64::from(len),
+            u64::from(self.pkt_type),
+            u64::from(self.mark),
+            u64::from(self.queue_mapping),
+            u64::from(self.protocol),
+            u64::from(self.vlan_tci),
+            u64::from(self.vlan_proto),
+            u64::from(self.priority),
+            u64::from(self.ingress_ifindex),
+            u64::from(self.ifindex),
+            u64::from(self.tc_index),
+            u64::from(self.cb[0]),
+            u64::from(self.cb[1]),
+            u64::from(self.cb[2]),
+            u64::from(self.cb[3]),
+            u64::from(self.cb[4]),
+            u64::from(self.hash),
+            u64::from(self.tc_classid),
+        ];
+        crate::port_binding::interp_skb_to_ctx(&fields, &mut c);
+        c
     }
 
-    #[cfg(any(test, not(vesper_port)))]
+    #[cfg(test)]
     pub fn to_ctx_reference(&self, len: u32) -> Vec<u8> {
         let mut c = vec![0u8; SK_BUFF_SIZE as usize];
         let mut put = |at: i32, v: u32| {

@@ -129,7 +129,7 @@ const LIBRARY_SUFFIX: &str = ".dylib";
 #[cfg(not(target_os = "macos"))]
 const LIBRARY_SUFFIX: &str = ".so";
 const LIBRARY_PREFIX: &str = "lib";
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const SPACE_FOR_TERMINATOR: usize = 1;
 const POINTER_BYTES: usize = std::mem::size_of::<u64>();
 /// The wire widths of the frame fields.
@@ -140,7 +140,7 @@ const OPCODE_BYTES: usize = U32_BYTES;
 /// `next` reads the pending reply this many bytes at a time.
 const REPLY_WORD_BYTES: usize = U64_BYTES;
 /// A guest directory the preopens name relative paths against.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const GUEST_CWD: &str = ".";
 const UTF16_UNIT_BYTES: usize = 2;
 const STDOUT_FD: c_int = 1;
@@ -317,10 +317,6 @@ impl ForeignHost {
                 }
                 other => unreachable!("unexpected foreign_host_directory code {other}"),
             }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            host_directory_ref(&self.mappings, guest)
         }
     }
 
@@ -702,13 +698,9 @@ fn string_pointers(base: u64, data: &[u8]) -> Option<Vec<u8>> {
         pointers.truncate(written as usize);
         Some(pointers)
     }
-    #[cfg(not(vesper_port))]
-    {
-        string_pointers_ref(base, data)
-    }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn host_directory_ref(mappings: &[(String, String)], guest: &str) -> Option<String> {
     if mappings.is_empty() {
         return Some(guest.to_owned());
@@ -746,7 +738,7 @@ fn host_directory_ref(mappings: &[(String, String)], guest: &str) -> Option<Stri
     })
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn string_pointers_ref(base: u64, data: &[u8]) -> Option<Vec<u8>> {
     let strings = data.get(..data.len().checked_sub(SPACE_FOR_TERMINATOR)?)?;
     let mut pointers = Vec::new();

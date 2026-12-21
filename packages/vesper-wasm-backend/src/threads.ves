@@ -99,7 +99,45 @@ const CTL_MAP_WIDTH: i64 = 440;
 const CTL_MAP_ITEMS: i64 = 448;
 const SEQUENCE_HEADER_BYTES: u64 = 8;
 const SEQUENCE_SLOT_SHIFT: i64 = 3;
+
+// The helpers number their Wasm parameters first, then their private
+// i64 locals. Only the latter contribute to the body declaration.
+const ALLOC_SIZE: u32 = 0;
+const ALLOC_BASE: u32 = 1;
+const ALLOC_END: u32 = 2;
+const ALLOC_LIMIT: u32 = 3;
+const ALLOC_LOCALS: u64 = 3;
+
+const DRAIN_INDEX: u32 = 0;
+const DRAIN_CALLABLE: u32 = 1;
+const DRAIN_SLOTS: u32 = 2;
+const DRAIN_SAVED_HEAP: u32 = 3;
+const DRAIN_SAVED_LIMIT: u32 = 4;
+const DRAIN_ARENA_BYTES: u32 = 5;
+const DRAIN_RESULT: u32 = 6;
 const DRAIN_LOCALS: u64 = 7;
+
+const POOL_CALLABLE: u32 = 0;
+const POOL_DATA: u32 = 1;
+const POOL_COUNT: u32 = 2;
+const POOL_INDEX: u32 = 3;
+const POOL_NEXT_WORKER: u32 = 4;
+const POOL_ACTIVE: u32 = 5;
+const POOL_LOCALS: u64 = 3;
+
+// The temporary holds the initial cell limit, then the observed epoch.
+const WORKER_ARG: u32 = 1;
+const WORKER_SERVED_EPOCH: u32 = 2;
+const WORKER_TEMP: u32 = 3;
+const WORKER_SLAB: u32 = 4;
+const WORKER_RETURN_AREA: u32 = 5;
+const WORKER_LOCALS: u64 = 4;
+
+const POOL_PARAMS: u64 = 3;
+const CALLBACK_ARITY: u64 = 2;
+const REPEAT_LOOP: u32 = 0;
+const EXIT_LOOP: u32 = 1;
+const EXIT_LOOP_FROM_IF: u32 = 2;
 
 // The atomic instruction `0xFE sub` and the alignment its width needs.
 const AT_NOTIFY: u64 = 0;
@@ -158,9 +196,20 @@ const STAGE2_LANES: Str = "vesper__check_2data__util__stage2_1lanes";
 const STAGE2_LIMIT_LANES: Str = "vesper__check_2data__util__stage2_1limit_1lanes";
 const STAGE2_RUN_MAP: Str = "vesper__check_2data__util__stage2_1run_1map";
 const STAGE2_RUN_TAKE_MAP: Str = "vesper__check_2data__util__stage2_1run_1take_1map";
-const MAP_ITEMS_ARG: u64 = 5;
 const STAGE2_RUN_SCRATCH_MAP: Str = "vesper__check_2data__util__stage2_1run_1scratch_1map";
 const STAGE2_RELEASE_MAP: Str = "vesper__check_2data__util__stage2_1release_1map";
+
+// The three map operations share the first five arguments. Only the
+// ownership-taking variant passes a sequence of items after the callback.
+const MAP_DATA_ARG: u64 = 0;
+const MAP_SLOTS_ARG: u64 = 1;
+const MAP_COUNT_ARG: u64 = 2;
+const MAP_ARENA_BYTES_ARG: u64 = 3;
+const MAP_CALLBACK_ARG: u64 = 4;
+const MAP_ITEMS_ARG: u64 = 5;
+const PARALLEL_DATA_ARG: u64 = 0;
+const PARALLEL_COUNT_ARG: u64 = 1;
+const PARALLEL_CALLBACK_ARG: u64 = 2;
 
 // A threaded module imports `wasi.thread-spawn` after the host imports.
 pub fn threads_import(inout builder: Builder) eff [Fail[WErr]] {
@@ -192,7 +241,7 @@ pub fn threads_globals(inout builder.{globals}: Builder, workers: u64) {
 
 // Declares the pool's functions straight after `__alloc`.
 pub fn threads_declare(inout builder: Builder) {
-    let _ = builder.declare(in i64s(3), in i64s(1));
+    let _ = builder.declare(in i64s(POOL_PARAMS), in i64s(1));
     let none = ChunkSeq::new[ValTy]();
     let _ = builder.declare(in none, in none);
     let mut params = ChunkSeq::new[ValTy]();
@@ -251,10 +300,10 @@ impl L {
         let pool = self.pool_fn();
         let drain = self.drain_fn();
         let worker = self.worker_fn();
-        let alloc_body = body_n(3, in self.alloc_limited());
-        let pool_body = body_n(3, in self.pool_code());
+        let alloc_body = body_n(ALLOC_LOCALS, in self.alloc_limited());
+        let pool_body = body_n(POOL_LOCALS, in self.pool_code());
         let drain_body = body_n(DRAIN_LOCALS, in self.drain_code());
-        let worker_body = body_n(4, in self.worker_code());
+        let worker_body = body_n(WORKER_LOCALS, in self.worker_code());
         let stop = self.stop_fn();
         let stop_body = body_n(0, in stop_code(self.heap_wide()));
         self.builder.define(alloc, in alloc_body);
@@ -271,31 +320,31 @@ impl L {
     fn alloc_limited(in self) -> Code {
         let mut code = code_for(self.heap_wide());
         code.global_get(self.heap);
-        code.tee(1);
-        code.get(0);
+        code.tee(ALLOC_BASE);
+        code.get(ALLOC_SIZE);
         code.i64_const(ALLOC_ALIGN_ADD);
         code.op(OP_I64_ADD);
         code.i64_const(ALLOC_ALIGN_MASK);
         code.op(OP_I64_AND);
         code.op(OP_I64_ADD);
-        code.tee(2);
+        code.tee(ALLOC_END);
         code.global_get(fast_limit_global(self.heap));
         code.op(OP_I64_GT_U);
         code.open(OP_IF);
-        code.get(2);
+        code.get(ALLOC_END);
         code.global_get(self.heap_limit_global());
         code.op(OP_I64_GT_U);
         code.open(OP_IF);
         code.op(OP_UNREACHABLE);
         code.op(OP_END);
-        code.get(2);
+        code.get(ALLOC_END);
         code.memory_size();
         pages_i64(inout code);
         code.i64_const(PAGE_SHIFT);
         code.op(OP_I64_SHL);
         code.op(OP_I64_GT_U);
         code.open(OP_IF);
-        code.get(2);
+        code.get(ALLOC_END);
         code.memory_size();
         pages_i64(inout code);
         code.i64_const(PAGE_SHIFT);
@@ -316,19 +365,19 @@ impl L {
         pages_i64(inout code);
         code.i64_const(PAGE_SHIFT);
         code.op(OP_I64_SHL);
-        code.tee(3);
+        code.tee(ALLOC_LIMIT);
         code.global_get(self.heap_limit_global());
         code.op(OP_I64_GT_U);
         code.open(OP_IF);
         code.global_get(self.heap_limit_global());
-        code.set(3);
+        code.set(ALLOC_LIMIT);
         code.op(OP_END);
-        code.get(3);
+        code.get(ALLOC_LIMIT);
         code.global_set(fast_limit_global(self.heap));
         code.op(OP_END);
-        code.get(2);
+        code.get(ALLOC_END);
         code.global_set(self.heap);
-        code.get(1);
+        code.get(ALLOC_BASE);
         code.op(OP_END);
         code
     }
@@ -361,32 +410,30 @@ impl L {
     }
 
     // `drain()`: claim iterations of the published job until none are left.
-    // Locals: 0 the iteration, 1 the callable block, 2 the optional output
-    // vector, 3 and 4 the old heap and limit, 5 the arena size, 6 the result.
     fn drain_code(inout self) -> Code {
-        let ty = self.indirect_type(2);
+        let ty = self.indirect_type(CALLBACK_ARITY);
         let mut code = code_for(self.heap_wide());
         code.addr_const(wrapping_u64(CTL_MAP_SLOTS));
         code.load(0);
-        code.tee(2);
+        code.tee(DRAIN_SLOTS);
         code.i64_const(0);
         code.op(OP_I64_NE);
         code.open(OP_IF);
         code.global_get(self.heap);
-        code.set(3);
+        code.set(DRAIN_SAVED_HEAP);
         code.global_get(self.heap_limit_global());
-        code.set(4);
+        code.set(DRAIN_SAVED_LIMIT);
         code.addr_const(wrapping_u64(CTL_MAP_BASE));
         code.load(0);
         code.global_get(lane_global(self.heap));
         code.addr_const(wrapping_u64(CTL_MAP_BYTES));
         code.load(0);
-        code.tee(5);
+        code.tee(DRAIN_ARENA_BYTES);
         code.op(OP_I64_MUL);
         code.op(OP_I64_ADD);
         code.global_set(self.heap);
         code.global_get(self.heap);
-        code.get(5);
+        code.get(DRAIN_ARENA_BYTES);
         code.op(OP_I64_ADD);
         code.global_set(self.heap_limit_global());
         // map_call has already committed every lane.
@@ -398,30 +445,30 @@ impl L {
         code.addr_const(wrapping_u64(CTL_NEXT_IDX));
         code.i64_const(1);
         code.atomic(AT_I64_RMW_ADD, ALIGN_64, 0);
-        code.tee(0);
+        code.tee(DRAIN_INDEX);
         code.addr_const(wrapping_u64(CTL_JOB_TOTAL_N));
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
         code.op(OP_I64_GE_U);
-        code.br_if(1);
+        code.br_if(EXIT_LOOP);
         code.addr_const(wrapping_u64(CTL_JOB_CALLABLE));
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
-        code.set(1);
-        self.call_body(inout code, 1, CTL_JOB_DATA, 0);
+        code.set(DRAIN_CALLABLE);
+        self.call_body(inout code, DRAIN_CALLABLE, CTL_JOB_DATA, DRAIN_INDEX);
         code.call_indirect(ty);
-        code.set(6);
+        code.set(DRAIN_RESULT);
         // Claiming an index also grants exclusive access to its slot.
         // The caller reads the vector only after the pool barrier.
-        code.get(2);
+        code.get(DRAIN_SLOTS);
         code.i64_const(0);
         code.op(OP_I64_NE);
         code.open(OP_IF);
-        code.get(2);
-        code.get(0);
+        code.get(DRAIN_SLOTS);
+        code.get(DRAIN_INDEX);
         code.i64_const(SEQUENCE_SLOT_SHIFT);
         code.op(OP_I64_SHL);
         code.op(OP_I64_ADD);
         code.addr();
-        code.get(6);
+        code.get(DRAIN_RESULT);
         code.store(SEQUENCE_HEADER_BYTES);
         // A whole-slice job is budgeted at one invocation per arena. Do
         // not steal a second slice from a worker still waking up. Larger
@@ -431,18 +478,18 @@ impl L {
         code.addr_const(wrapping_u64(CTL_JOB_TOTAL_N));
         code.load(0);
         code.op(OP_I64_GE_U);
-        code.br_if(2);
+        code.br_if(EXIT_LOOP_FROM_IF);
         code.op(OP_END);
-        code.br(0);
+        code.br(REPEAT_LOOP);
         code.op(OP_END);
         code.op(OP_END);
-        code.get(2);
+        code.get(DRAIN_SLOTS);
         code.i64_const(0);
         code.op(OP_I64_NE);
         code.open(OP_IF);
-        code.get(3);
+        code.get(DRAIN_SAVED_HEAP);
         code.global_set(self.heap);
-        code.get(4);
+        code.get(DRAIN_SAVED_LIMIT);
         code.global_set(self.heap_limit_global());
         code.i64_const(0);
         code.global_set(fast_limit_global(self.heap));
@@ -451,13 +498,12 @@ impl L {
         code
     }
 
-    // `pool(callable, data, n)`. Locals: 3 the iteration, 4 the spawn
-    // counter, 5 the active workers last seen.
+    // `pool(callable, data, n)`.
     fn pool_code(inout self) -> Code {
-        let ty = self.indirect_type(2);
+        let ty = self.indirect_type(CALLBACK_ARITY);
         let mut code = code_for(self.heap_wide());
         // A job inside a job, or one iteration: run in place.
-        code.get(2);
+        code.get(POOL_COUNT);
         code.i64_const(MIN_PARALLEL_ITERATIONS);
         code.op(OP_I64_LT_U);
         code.global_get(self.in_job_global());
@@ -471,24 +517,24 @@ impl L {
         code.open(OP_IF);
         code.open(OP_BLOCK);
         code.open(OP_LOOP);
-        code.get(3);
-        code.get(2);
+        code.get(POOL_INDEX);
+        code.get(POOL_COUNT);
         code.op(OP_I64_GE_U);
-        code.br_if(1);
-        code.get(0);
-        code.get(1);
-        code.get(3);
-        code.get(0);
+        code.br_if(EXIT_LOOP);
+        code.get(POOL_CALLABLE);
+        code.get(POOL_DATA);
+        code.get(POOL_INDEX);
+        code.get(POOL_CALLABLE);
         code.addr();
         code.mem(OP_I64_LOAD, ALIGN_64, 0);
         code.op(OP_I32_WRAP_I64);
         code.call_indirect(ty);
         code.op(OP_DROP);
-        code.get(3);
+        code.get(POOL_INDEX);
         code.i64_const(1);
         code.op(OP_I64_ADD);
-        code.set(3);
-        code.br(0);
+        code.set(POOL_INDEX);
+        code.br(REPEAT_LOOP);
         code.op(OP_END);
         code.op(OP_END);
         code.i64_const(0);
@@ -502,14 +548,14 @@ impl L {
         code.op(OP_I32_EQZ);
         code.open(OP_IF);
         code.i64_const(1);
-        code.set(4);
+        code.set(POOL_NEXT_WORKER);
         code.open(OP_BLOCK);
         code.open(OP_LOOP);
-        code.get(4);
+        code.get(POOL_NEXT_WORKER);
         code.global_get(self.parallelism_global());
         code.op(OP_I64_GE_U);
-        code.br_if(1);
-        code.get(4);
+        code.br_if(EXIT_LOOP);
+        code.get(POOL_NEXT_WORKER);
         code.op(OP_I32_WRAP_I64);
         code.call(self.spawn_fn());
         code.i32_const(0);
@@ -517,23 +563,23 @@ impl L {
         code.open(OP_IF);
         code.op(OP_UNREACHABLE);
         code.op(OP_END);
-        code.get(4);
+        code.get(POOL_NEXT_WORKER);
         code.i64_const(1);
         code.op(OP_I64_ADD);
-        code.set(4);
-        code.br(0);
+        code.set(POOL_NEXT_WORKER);
+        code.br(REPEAT_LOOP);
         code.op(OP_END);
         code.op(OP_END);
         code.op(OP_END);
         // Publish the job, wake the workers, take iterations, wait for them.
         code.addr_const(wrapping_u64(CTL_JOB_CALLABLE));
-        code.get(0);
+        code.get(POOL_CALLABLE);
         code.mem(OP_I64_STORE, ALIGN_64, 0);
         code.addr_const(wrapping_u64(CTL_JOB_DATA));
-        code.get(1);
+        code.get(POOL_DATA);
         code.mem(OP_I64_STORE, ALIGN_64, 0);
         code.addr_const(wrapping_u64(CTL_JOB_TOTAL_N));
-        code.get(2);
+        code.get(POOL_COUNT);
         code.atomic(AT_I64_STORE, ALIGN_64, 0);
         code.addr_const(wrapping_u64(CTL_NEXT_IDX));
         code.i64_const(0);
@@ -567,16 +613,16 @@ impl L {
         code.addr_const(wrapping_u64(CTL_ACTIVE_WORKERS));
         code.atomic(AT_I32_LOAD, ALIGN_32, 0);
         code.op(OP_I64_EXTEND_I32_U);
-        code.tee(5);
+        code.tee(POOL_ACTIVE);
         code.op(OP_I64_EQZ);
-        code.br_if(1);
+        code.br_if(EXIT_LOOP);
         code.addr_const(wrapping_u64(CTL_ACTIVE_WORKERS));
-        code.get(5);
+        code.get(POOL_ACTIVE);
         code.op(OP_I32_WRAP_I64);
         code.i64_const(WAIT_FOREVER);
         code.atomic(AT_WAIT32, ALIGN_32, 0);
         code.op(OP_DROP);
-        code.br(0);
+        code.br(REPEAT_LOOP);
         code.op(OP_END);
         code.op(OP_END);
         code.i64_const(0);
@@ -587,7 +633,7 @@ impl L {
     // Each instance already owns a fresh canonical cursor. Select only
     // the worker's fixed shared return record using its one-based index.
     fn worker_window(in self, inout code.{bytes, count}: Code) {
-        code.get(1);
+        code.get(WORKER_ARG);
         code.op(OP_I64_EXTEND_I32_U);
         code.i64_const(1);
         code.op(OP_I64_SUB);
@@ -595,25 +641,24 @@ impl L {
         code.op(OP_I64_MUL);
         code.u64_const(self.host.worker_returns);
         code.op(OP_I64_ADD);
-        code.tee(5);
+        code.tee(WORKER_RETURN_AREA);
         code.global_set(self.host.abi_lo_global);
-        code.get(5);
+        code.get(WORKER_RETURN_AREA);
         code.global_set(self.host.ret_global);
-        code.get(5);
+        code.get(WORKER_RETURN_AREA);
         code.u64_const(RET_AREA_BYTES);
         code.op(OP_I64_ADD);
         code.global_set(self.host.mirror_end_global);
     }
 
     // `wasi_thread_start(tid, arg)`: the worker `arg` (1-based) takes slab
-    // `arg - 1` and serves jobs for ever. Locals: 2 the epoch it served last,
-    // 3 the epoch it read, 4 its slab.
+    // `arg - 1` and serves jobs until the main thread requests shutdown.
     fn worker_code(in self) -> Code {
         let mut code = code_for(self.heap_wide());
-        code.get(1);
+        code.get(WORKER_ARG);
         code.op(OP_I64_EXTEND_I32_U);
         code.global_set(lane_global(self.heap));
-        code.get(1);
+        code.get(WORKER_ARG);
         code.op(OP_I64_EXTEND_I32_U);
         code.i64_const(1);
         code.op(OP_I64_SUB);
@@ -621,28 +666,28 @@ impl L {
         code.op(OP_I64_MUL);
         code.global_get(self.slab_base_global());
         code.op(OP_I64_ADD);
-        code.set(4);
+        code.set(WORKER_SLAB);
         // A worker's return area for host calls is the start of its slab (on a
         // wide heap, of its window instead: `worker_window`), then its cell stack.
         if self.host.ret_global != NONE32 && !abi_per_thread(in self.host) {
-            code.get(4);
+            code.get(WORKER_SLAB);
             code.global_set(self.host.ret_global);
-            code.get(4);
+            code.get(WORKER_SLAB);
             code.u64_const(RET_AREA_BYTES);
             code.op(OP_I64_ADD);
             code.global_set(self.cell_sp_global());
         } else {
-            code.get(4);
+            code.get(WORKER_SLAB);
             code.global_set(self.cell_sp_global());
         }
-        code.get(4);
+        code.get(WORKER_SLAB);
         code.u64_const(WORKER_CELL_BYTES);
         code.op(OP_I64_ADD);
-        code.tee(3);
+        code.tee(WORKER_TEMP);
         code.global_set(self.cell_limit_global());
-        code.get(3);
+        code.get(WORKER_TEMP);
         code.global_set(self.heap);
-        code.get(4);
+        code.get(WORKER_SLAB);
         code.u64_const(worker_slab_bytes(self.ctx.facts.max_pages, self.ctx.facts.threads));
         code.op(OP_I64_ADD);
         code.global_set(self.heap_limit_global());
@@ -652,11 +697,11 @@ impl L {
         code.i64_const(1);
         code.global_set(self.in_job_global());
         code.i64_const(0);
-        code.set(2);
+        code.set(WORKER_SERVED_EPOCH);
         code.open(OP_BLOCK);
         code.open(OP_LOOP);
         code.addr_const(wrapping_u64(CTL_EPOCH));
-        code.get(2);
+        code.get(WORKER_SERVED_EPOCH);
         code.op(OP_I32_WRAP_I64);
         code.i64_const(WAIT_FOREVER);
         code.atomic(AT_WAIT32, ALIGN_32, 0);
@@ -664,12 +709,12 @@ impl L {
         code.addr_const(wrapping_u64(CTL_EPOCH));
         code.atomic(AT_I32_LOAD, ALIGN_32, 0);
         code.op(OP_I64_EXTEND_I32_U);
-        code.tee(3);
-        code.get(2);
+        code.tee(WORKER_TEMP);
+        code.get(WORKER_SERVED_EPOCH);
         code.op(OP_I64_EQ);
-        code.br_if(0);
-        code.get(3);
-        code.set(2);
+        code.br_if(REPEAT_LOOP);
+        code.get(WORKER_TEMP);
+        code.set(WORKER_SERVED_EPOCH);
         code.addr_const(wrapping_u64(CTL_STOP));
         code.atomic(AT_I32_LOAD, ALIGN_32, 0);
         code.open(OP_IF);
@@ -684,7 +729,7 @@ impl L {
         code.open(OP_IF);
         at_notify_all(inout code, CTL_ACTIVE_WORKERS);
         code.op(OP_END);
-        code.br(0);
+        code.br(REPEAT_LOOP);
         code.op(OP_END);
         code.op(OP_END);
         code.op(OP_END);
@@ -701,7 +746,7 @@ impl L {
         count: u32,
         dest: u32,
     ) {
-        let ty = self.indirect_type(2);
+        let ty = self.indirect_type(CALLBACK_ARITY);
         let i = self.local();
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.set(i);
@@ -710,7 +755,7 @@ impl L {
         self.cur_fn.code.get(i);
         self.cur_fn.code.get(count);
         self.cur_fn.code.op(OP_I64_GE_U);
-        self.cur_fn.code.br_if(1);
+        self.cur_fn.code.br_if(EXIT_LOOP);
         self.cur_fn.code.get(body);
         self.cur_fn.code.get(data);
         self.cur_fn.code.get(i);
@@ -724,7 +769,7 @@ impl L {
         self.cur_fn.code.i64_const(1);
         self.cur_fn.code.op(OP_I64_ADD);
         self.cur_fn.code.set(i);
-        self.cur_fn.code.br(0);
+        self.cur_fn.code.br(REPEAT_LOOP);
         self.cur_fn.code.op(OP_END);
         self.cur_fn.code.op(OP_END);
         self.cur_fn.code.i64_const(0);
@@ -809,9 +854,9 @@ impl L {
         if !self.is_op(callee, in PARALLEL_FOR) {
             return false;
         }
-        let data = self.seq_val(operands, 0);
-        let count = self.seq_val(operands, 1);
-        let body = self.seq_val(operands, 2);
+        let data = self.seq_val(operands, PARALLEL_DATA_ARG);
+        let count = self.seq_val(operands, PARALLEL_COUNT_ARG);
+        let body = self.seq_val(operands, PARALLEL_CALLBACK_ARG);
         let dest = self.dest(dest_val);
         if self.ctx.facts.threads == 0 {
             self.sequential_for(body, data, count, dest);
@@ -829,11 +874,11 @@ impl L {
     // and the number of iterations. Allocate once, before waking workers.
     fn map_call(inout self, dest_val: u64, operands: u64, scratch: bool, take: bool)
         eff [Fail[WErr]] {
-        let data = self.seq_val(operands, 0);
-        let slots = self.seq_val(operands, 1);
-        let count = self.seq_val(operands, 2);
-        let bytes = self.seq_val(operands, 3);
-        let body = self.seq_val(operands, 4);
+        let data = self.seq_val(operands, MAP_DATA_ARG);
+        let slots = self.seq_val(operands, MAP_SLOTS_ARG);
+        let count = self.seq_val(operands, MAP_COUNT_ARG);
+        let bytes = self.seq_val(operands, MAP_ARENA_BYTES_ARG);
+        let body = self.seq_val(operands, MAP_CALLBACK_ARG);
         if take {
             let items = self.seq_val(operands, MAP_ITEMS_ARG);
             self.cur_fn.code.addr_const(wrapping_u64(CTL_MAP_ITEMS));

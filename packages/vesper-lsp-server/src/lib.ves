@@ -93,11 +93,12 @@ use @vesper/lsp::commands::{
     request_position,
     request_query,
     session_flags,
+    token,
 };
 use @vesper/serde::{Doc, Kind};
 use @vesper/span::Position;
 use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
-use self::schema::{SchemaViews, blocks_edits, has_views, no_views, schema_definition};
+use self::schema::{SchemaViews, blocks_edits, has_views, is_preview, no_views, schema_definition};
 
 // Where the client stream starts in the input: after the limits.
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
@@ -546,6 +547,27 @@ fn header(inout dst: ChunkSeq[u8], len: u64, limits: Plimits) -> bool {
         dst.truncate(mark);
         return false;
     }
+    true
+}
+
+// Echo the validated request token, including the quotes and escapes of
+// string IDs and the sign of negative integer IDs.
+fn preview_reply(
+    inout dst: ChunkSeq[u8],
+    in id: Slice[u8],
+    in result: Slice[u8],
+    limits: Plimits,
+) -> bool {
+    let field = ",\"result\":";
+    let len = RESPONSE_PREFIX.len() +% id.len() +% field.len() +% result.len() +% 1;
+    if !header(inout dst, len, limits) {
+        return false;
+    }
+    dst.extend(in RESPONSE_PREFIX.as_bytes());
+    dst.extend(in id);
+    dst.extend(in field.as_bytes());
+    dst.extend(in result);
+    dst.push(OBJECT_END);
     true
 }
 
@@ -1206,6 +1228,56 @@ fn frame(
             if kind_is(in doc, at, Kind::String) {
                 let mut uri = ChunkSeq::new[u8]();
                 decoded(in doc, in body, at, inout uri);
+                if method_is(in s.method.as_slice(), in "textDocument/definition")
+                    && is_preview(in schema, in uri.as_slice())
+                {
+                    let mut line: u32 = 0;
+                    let mut character: u32 = 0;
+                    let mut preview_uri = ChunkSeq::new[u8]();
+                    let mut source = ChunkSeq::new[u8]();
+                    s.payload.clear();
+                    // A registered URI never falls through to lexical lookup.
+                    if s.mirrors_lost
+                        || !request_position(
+                            in doc,
+                            in body,
+                            env.params,
+                            inout line,
+                            inout character,
+                        )
+                        || !lookup_text(
+                            in s.snapshots,
+                            in doc,
+                            in body,
+                            env.params,
+                            inout preview_uri,
+                            inout source,
+                        )
+                    {
+                        return answer_null(inout s, in doc, in body, env, limits);
+                    }
+                    let cursor = Position { line, character };
+                    if !schema_definition(
+                        in schema,
+                        in s.snapshots,
+                        in preview_uri.as_slice(),
+                        in source.as_slice(),
+                        cursor,
+                        inout s.payload,
+                    ) {
+                        return answer_null(inout s, in doc, in body, env, limits);
+                    }
+                    let id = token(in doc, env.id);
+                    if !preview_reply(
+                        inout s.r#out,
+                        in body[id.start..id.end],
+                        in s.payload.as_slice(),
+                        limits,
+                    ) {
+                        return fail(inout s, in "LSP OutputLimit");
+                    }
+                    return Next::NextGo;
+                }
                 if blocks_edits(in schema, in uri.as_slice(), in s.method.as_slice()) {
                     let mut words = ChunkSeq::new[u64]();
                     let mut pool = ChunkSeq::new[u8]();
@@ -1255,36 +1327,6 @@ fn frame(
             if request_position(in doc, in body, env.params, inout line, inout character) {
                 let mut doc_uri = ChunkSeq::new[u8]();
                 let mut doc_src = ChunkSeq::new[u8]();
-                if has_views(in schema) && !s.mirrors_lost {
-                    if lookup_text(
-                        in s.snapshots,
-                        in doc,
-                        in body,
-                        env.params,
-                        inout doc_uri,
-                        inout doc_src,
-                    ) {
-                        s.payload.clear();
-                        let cursor = Position { line, character };
-                        if schema_definition(
-                            in schema,
-                            in s.snapshots,
-                            in doc_uri.as_slice(),
-                            in doc_src.as_slice(),
-                            cursor,
-                            inout s.payload,
-                        ) {
-                            return answer_json_result(
-                                inout s,
-                                env,
-                                limits,
-                                in s.payload.as_slice(),
-                            );
-                        }
-                    }
-                    doc_uri.clear();
-                    doc_src.clear();
-                }
                 if lookup_text(
                     in s.checked_docs,
                     in doc,
@@ -1912,4 +1954,35 @@ enum ClientWord: _ {
 fn client_word(in bytes: Slice[u8], w: u64) -> u64 {
     let at = STREAM_AT +% (w *% Le::WordBytes);
     bytes.try_read_u64_le(at).unwrap_or(0)
+}
+
+test {
+    fn matches_preview_reply(in id: Str, in expected: Str) -> bool {
+        let mut dst = ChunkSeq::new[u8]();
+        let mut limits = default_limits();
+        limits.max_reply_bytes = expected.len() -% 1;
+        if preview_reply(inout dst, in id.as_bytes(), in "null".as_bytes(), limits)
+            || !dst.is_empty()
+        {
+            return false;
+        }
+        limits.max_reply_bytes = expected.len();
+        preview_reply(inout dst, in id.as_bytes(), in "null".as_bytes(), limits)
+            && dst.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_preview_reply_preserves_request_ids_and_budget() -> bool {
+        matches_preview_reply(
+            in "\"go\\\"to\"",
+            in "Content-Length: 45\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":\"go\\\"to\",\"result\":null}",
+        )
+            && matches_preview_reply(
+                in "-42",
+                in "Content-Length: 40\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":-42,\"result\":null}",
+            )
+            && matches_preview_reply(
+                in "\"\"",
+                in "Content-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":\"\",\"result\":null}",
+            )
+    }
 }

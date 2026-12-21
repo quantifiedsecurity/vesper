@@ -69,14 +69,32 @@ const ASCII_UNDERSCORE: u8 = 95;
 const UTF8_CONTINUATION_START: u8 = 128;
 const UTF8_CONTINUATION_END: u8 = 191;
 
+// `struct bpf_core_relo` record layout: four little-endian `u32` words
+// (`insn_off`, `type_id`, `access_str_off`, `kind`), 16 bytes total.
+pub const CORE_RELO_WORDS: u64 = 4;
+pub const CORE_RELO_BYTES: u64 = 16;
+const RAW_INSN_SIZE: u64 = 8;
+
+// One CO-RE relocation record before little-endian byte encoding.
+// `slot` is an instruction index and is scaled by `RAW_INSN_SIZE` to form `insn_off`.
+pub struct CoreReloRecord {
+    pub slot: u64,
+    pub type_id: u64,
+    pub access_str_off: u64,
+    pub kind: u64,
+}
+
 // What `program_btf` built: the blob, the func-info records (slot, type
-// id) and the line-info records (slot, file, text, line << 10 | col) as
+// id), the line-info records (slot, file, text, line << 10 | col), and the
+// 16-byte `core_relos` records (insn_off, type_id, access_str_off, kind) as
 // little-endian words, or a non-empty `error` (the `BtfError`).
 pub struct ProgBtf {
     pub btf: ChunkSeq[u8],
     pub func_info: ChunkSeq[u8],
     pub line_info: ChunkSeq[u8],
     pub line_count: u64,
+    pub core_relos: ChunkSeq[u8],
+    pub core_relo_count: u64,
     pub error: ChunkSeq[u8],
 }
 
@@ -430,12 +448,35 @@ struct BtfRecords {
     lines: ChunkSeq[u64],
 }
 
+// Append one 16-byte little-endian `struct bpf_core_relo` record to `out`.
+pub fn push_core_relo(inout r#out: ChunkSeq[u8], in rec: CoreReloRecord) {
+    push32(inout r#out, rec.slot *% RAW_INSN_SIZE);
+    push32(inout r#out, rec.type_id);
+    push32(inout r#out, rec.access_str_off);
+    push32(inout r#out, rec.kind);
+}
+
+// Encode a slice of `CoreReloRecord` values as contiguous 16-byte
+// little-endian `BPF_PROG_LOAD` `core_relos` records.
+pub fn encode_core_relos(in recs: Slice[CoreReloRecord]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](recs.len() *% CORE_RELO_BYTES);
+    for i in 0..recs.len() {
+        match recs.try_get(i) {
+            Option::Some(rec) => push_core_relo(inout r#out, in rec),
+            Option::None => (),
+        }
+    }
+    r#out
+}
+
 pub fn program_btf(in prog: Prog) -> ProgBtf {
     let mut r#out = ProgBtf {
         btf: ChunkSeq::new[u8](),
         func_info: ChunkSeq::new[u8](),
         line_info: ChunkSeq::new[u8](),
         line_count: 0,
+        core_relos: ChunkSeq::new[u8](),
+        core_relo_count: 0,
         error: ChunkSeq::new[u8](),
     };
     let mut btf = btf_new();
@@ -477,6 +518,33 @@ pub fn program_btf(in prog: Prog) -> ProgBtf {
         push32(inout r#out.line_info, word(in records.lines, k));
     }
     r#out.line_count = records.lines.len() / 4;
+    r#out.core_relo_count = r#out.core_relos.len() / CORE_RELO_BYTES;
     r#out.btf = btf_finish(in btf);
     r#out
+}
+
+fn read_u32_le(in buf: Slice[u8], at: u64) -> u64 {
+    let mut val: u64 = 0;
+    for i in 0..U32_BYTES {
+        let b = widen_u64(buf.try_get(at +% i).unwrap_or(0));
+        val = val | wrapping_shl_u64(b, wrapping_u32(i *% BYTE_BITS));
+    }
+    val
+}
+
+fn test_core_relo_emission_is_16_bytes_le() -> bool {
+    let mut recs: ChunkSeq[CoreReloRecord] = ChunkSeq::new[CoreReloRecord]();
+    recs.push(CoreReloRecord { slot: 3, type_id: 7, access_str_off: 42, kind: 0 });
+    recs.push(CoreReloRecord { slot: 10, type_id: 258, access_str_off: 513, kind: 6 });
+    let encoded = encode_core_relos(in recs.as_slice());
+    let s = encoded.as_slice();
+    encoded.len() == CORE_RELO_BYTES *% 2
+        && read_u32_le(in s, 0) == 24
+        && read_u32_le(in s, 4) == 7
+        && read_u32_le(in s, 8) == 42
+        && read_u32_le(in s, 12) == 0
+        && read_u32_le(in s, 16) == 80
+        && read_u32_le(in s, 20) == 258
+        && read_u32_le(in s, 24) == 513
+        && read_u32_le(in s, 28) == 6
 }

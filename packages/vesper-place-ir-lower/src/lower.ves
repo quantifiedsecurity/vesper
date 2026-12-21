@@ -71,16 +71,22 @@ use self::ast::{
     CALL_ARG_VALUE_OFFSET,
     CALL_ARG_WORDS,
     CALL_STREAM_WRITEBACK,
+    CAPABILITY_EFFECT_OFFSET,
+    CAPABILITY_WORDS,
     Cl,
     Eop,
     Ex,
     FnR,
     Gn,
     Hd,
+    MATCH_BODY_WORD,
+    MATCH_ROW_WORDS,
     MATCH_WRITABLE,
     PT_MUTABLE,
     Pm,
     Pt,
+    STRUCT_FIELD_VALUE_OFFSET,
+    STRUCT_FIELD_WORDS,
     ast_empty,
     call_arg_mode_explicit,
     call_arg_mode_pass,
@@ -212,7 +218,6 @@ const I_FLOAT_NOT_UNARY: u64 = 32;
 
 // An `if` arm: an expression, a `bool` literal (`&&` and `||`), or none.
 const BR_EXPR: u8 = 0;
-const MATCH_ARM_WORDS: u64 = 2;
 const SCALAR_MATCH_ARMS: u64 = 2;
 const OPTION_MATCH_ARMS: u64 = 2;
 const BOOL_TRUE_WORD: u64 = 1;
@@ -1371,12 +1376,10 @@ fn suffixed_word(in l: L, ex: Ex) -> Option[(Ex, u32)] {
     }
 }
 
-const STRUCT_FIELD_WORDS: u64 = 2;
-
 // Generated expressions may share a span with a captured type variable.
 // A literal in a record constructor has the instantiated field type.
 fn field_value(inout l: L, record: Ex, at: u64) -> u32 {
-    let id = l.ast.x(inc(at));
+    let id = l.ast.x(at +% STRUCT_FIELD_VALUE_OFFSET);
     let value = l.ast.ex(id);
     if value.kind == X_LITERAL && (value.a == Lit::Int || value.a == Lit::WideInt) {
         let owner = span_type(in l, record.s0, record.s1);
@@ -3159,7 +3162,7 @@ fn scalar_match(inout l: L, ex: Ex) -> Option[u32] {
     let scrutinee = l.ast.ex(ex.a);
     let ty = span_type(in l, scrutinee.s0, scrutinee.s1);
     let first = l.ast.pt(l.ast.x(ex.b));
-    let second_arm = ex.b +% MATCH_ARM_WORDS;
+    let second_arm = ex.b +% MATCH_ROW_WORDS;
     let second = l.ast.pt(l.ast.x(second_arm));
     if first.kind != Pat::Literal || l.ctx.types.kind(ty) != TyKind::Named {
         return Option::None;
@@ -3316,12 +3319,12 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
     put(inout l, w(value), Tag::Value);
     put(inout l, ex.n, Tag::Raw);
     for i in 0..ex.n {
-        pattern(inout l, l.ast.x(add(ex.b, i *% MATCH_ARM_WORDS)), 0, false);
+        pattern(inout l, l.ast.x(add(ex.b, i *% MATCH_ROW_WORDS)), 0, false);
         put(inout l, add(first_arm, i), Tag::Block);
     }
     set_term(inout l, l.cur_block, Term::Match, ops_start);
     // Every arm's `Bind` has the first arm body's span.
-    let first_body = l.ast.ex(l.ast.x(inc(ex.b)));
+    let first_body = l.ast.ex(l.ast.match_body(ex, 0));
     let mark = l.alias_trail.len();
     let value_ty = val_ty(in l, value);
     for i in 0..ex.n {
@@ -3329,9 +3332,10 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
         restore(inout l, mark);
         let bind_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
-        pattern(inout l, l.ast.x(add(ex.b, i *% MATCH_ARM_WORDS)), value_ty, true);
+        let arm = add(ex.b, i *% MATCH_ROW_WORDS);
+        pattern(inout l, l.ast.x(arm), value_ty, true);
         let bind = emit(inout l, Op::Bind, bind_start, first_body.s0, first_body.s1);
-        let arm_value = expr(inout l, l.ast.x(add(ex.b, inc(i *% MATCH_ARM_WORDS))));
+        let arm_value = expr(inout l, l.ast.x(add(arm, MATCH_BODY_WORD)));
         jump(inout l, l.cur_block, join, arm_value);
     }
     l.cur_block = join;
@@ -5996,10 +6000,10 @@ fn handler_term(
         let effect = l.ctx.types.effect_at(w(row.a));
         let cap_matches = if scope.label == 0 {
             widen_u64(l.ast.cap(f.cap_start)) == NONE64
-                && l.ast.cap(inc(f.cap_start)) == scope.effect
+                && l.ast.cap(f.cap_start +% CAPABILITY_EFFECT_OFFSET) == scope.effect
         } else {
             (l.ast.cap(f.cap_start) +% 1) == scope.label
-                && l.ast.cap(inc(f.cap_start)) == scope.effect
+                && l.ast.cap(f.cap_start +% CAPABILITY_EFFECT_OFFSET) == scope.effect
         };
         if !handles
             || effect.name != scope.effect
@@ -8449,8 +8453,9 @@ pub fn lower_fn(inout l: L, func_index: u64) {
         }
     }
     for i in 0..func.cap_count {
-        let label = l.ast.cap(add(func.cap_start, i *% 2));
-        let eff = l.ast.cap(add(func.cap_start, inc(i *% 2)));
+        let at = func.cap_start +% (i *% CAPABILITY_WORDS);
+        let label = l.ast.cap(at);
+        let eff = l.ast.cap(at +% CAPABILITY_EFFECT_OFFSET);
         set_by_symbol(inout l.cap_effects, label, eff +% 1);
         l.cap_labels.push(label);
     }

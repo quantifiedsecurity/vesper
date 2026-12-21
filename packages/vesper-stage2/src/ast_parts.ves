@@ -5,6 +5,7 @@ use @vesper/check-data::names::Names;
 use @vesper/check-data::rebase::{Prefix, Rebase, merge_types, prefix};
 use @vesper/check-data::types::{Types, vars_new};
 use @vesper/check-data::util::{
+    PAIR_LANES,
     copy_seq,
     n32,
     stage2_heap_mark,
@@ -22,9 +23,19 @@ use @vesper/check-data::world::{World, set_by_symbol};
 use @vesper/check-names-packages::AssembledModule;
 use @vesper/place-ir-lower::ast::{
     Ast as IrAst,
+    BLOCK_STATEMENT_PATTERN_OFFSET,
+    BLOCK_STATEMENT_VALUE_OFFSET,
+    BLOCK_STATEMENT_WORDS,
     CALL_ARG_VALUE_OFFSET,
     CALL_ARG_WORDS,
+    CLOSURE_ROW_OFFSET,
+    EXPR_STATEMENT,
+    MATCH_BODY_WORD,
     MATCH_ROW_WORDS,
+    PATTERN_FIELD_VALUE_OFFSET,
+    PATTERN_FIELD_WORDS,
+    STRUCT_FIELD_VALUE_OFFSET,
+    STRUCT_FIELD_WORDS,
     X_ASSIGN,
     X_BINARY,
     X_BLOCK,
@@ -79,8 +90,6 @@ const ROW_ROOM: u64 = 192;
 const WORD_ROOM: u64 = 16;
 const RELOCATION_HEADROOM: u64 = 32 * 1024 * 1024;
 const HEADROOM: u64 = 2048 * 1024 * 1024;
-const BLOCK_WORDS: u64 = 3;
-const FIELD_WORDS: u64 = 2;
 
 struct Inputs {
     prepared: Prepared,
@@ -308,9 +317,10 @@ fn relocate_expressions(in src: IrAst, in map: Layout, inout dst: IrAst) {
         } else if k == X_STRUCT {
             e.a = symbol(in map.ids, e.a);
             for j in 0..e.n {
-                let at = e.b +% j *% FIELD_WORDS;
+                let at = e.b +% j *% STRUCT_FIELD_WORDS;
+                let value = at +% STRUCT_FIELD_VALUE_OFFSET;
                 let _ = dst.xs.try_set(at, symbol(in map.ids, src.x(at)));
-                let _ = dst.xs.try_set(at +% 1, shift(src.x(at +% 1), base.exs));
+                let _ = dst.xs.try_set(value, shift(src.x(value), base.exs));
             }
             e.b = e.b +% base.xs;
         } else if k == X_FIELD {
@@ -331,11 +341,13 @@ fn relocate_expressions(in src: IrAst, in map: Layout, inout dst: IrAst) {
             }
         } else if k == X_BLOCK {
             for j in 0..e.n {
-                let at = e.a +% j *% BLOCK_WORDS;
-                if src.x(at) != 0 {
-                    let _ = dst.xs.try_set(at +% 1, shift(src.x(at +% 1), base.pts));
+                let at = e.a +% j *% BLOCK_STATEMENT_WORDS;
+                if src.x(at) != EXPR_STATEMENT {
+                    let pattern = at +% BLOCK_STATEMENT_PATTERN_OFFSET;
+                    let _ = dst.xs.try_set(pattern, shift(src.x(pattern), base.pts));
                 }
-                let _ = dst.xs.try_set(at +% 2, shift(src.x(at +% 2), base.exs));
+                let value = at +% BLOCK_STATEMENT_VALUE_OFFSET;
+                let _ = dst.xs.try_set(value, shift(src.x(value), base.exs));
             }
             e.a = e.a +% base.xs;
             e.b = shift(e.b, base.exs);
@@ -345,9 +357,10 @@ fn relocate_expressions(in src: IrAst, in map: Layout, inout dst: IrAst) {
                 e.c = optional_symbol(in map.ids, e.c);
                 e.m = shift(e.m, base.exs);
                 for j in 0..e.n {
-                    let at = e.x +% j *% FIELD_WORDS;
+                    let at = e.x +% j *% STRUCT_FIELD_WORDS;
+                    let value = at +% STRUCT_FIELD_VALUE_OFFSET;
                     let _ = dst.xs.try_set(at, symbol(in map.ids, src.x(at)));
-                    let _ = dst.xs.try_set(at +% 1, shift(src.x(at +% 1), base.exs));
+                    let _ = dst.xs.try_set(value, shift(src.x(value), base.exs));
                 }
                 e.x = e.x +% base.xs;
             } else if e.m > 0 {
@@ -388,8 +401,9 @@ fn relocate_expressions(in src: IrAst, in map: Layout, inout dst: IrAst) {
             e.a = shift(e.a, base.exs);
             for j in 0..e.n {
                 let at = e.b +% j *% MATCH_ROW_WORDS;
+                let body = at +% MATCH_BODY_WORD;
                 let _ = dst.xs.try_set(at, shift(src.x(at), base.pts));
-                let _ = dst.xs.try_set(at +% 1, shift(src.x(at +% 1), base.exs));
+                let _ = dst.xs.try_set(body, shift(src.x(body), base.exs));
             }
             e.b = e.b +% base.xs;
         } else if k == X_FOR {
@@ -404,7 +418,7 @@ fn relocate_expressions(in src: IrAst, in map: Layout, inout dst: IrAst) {
             e.b = e.b +% base.pms;
             e.c = shift(e.c, base.exs);
             let _ = dst.xs.try_set(e.x, w(map.ids.ty(n32(src.x(e.x)))));
-            let row = e.x +% 1;
+            let row = e.x +% CLOSURE_ROW_OFFSET;
             let _ = dst.xs.try_set(row, w(map.ids.row(n32(src.x(row)))));
             e.x = e.x +% base.xs;
         } else if k == X_HANDLE {
@@ -448,9 +462,10 @@ fn relocate_patterns(in src: IrAst, in map: Layout, inout dst: IrAst) {
         } else if p.kind == Pat::Constructor {
             p.a = symbol(in map.ids, p.a);
             for j in 0..p.n {
-                let at = p.b +% j *% FIELD_WORDS;
+                let at = p.b +% j *% PATTERN_FIELD_WORDS;
+                let child = at +% PATTERN_FIELD_VALUE_OFFSET;
                 let _ = dst.pxs.try_set(at, symbol(in map.ids, src.px(at)));
-                let _ = dst.pxs.try_set(at +% 1, shift(src.px(at +% 1), base.pts));
+                let _ = dst.pxs.try_set(child, shift(src.px(child), base.pts));
             }
             p.b = p.b +% base.pxs;
         }
@@ -718,8 +733,12 @@ pub fn build_ir_ast_parallel(
 ) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
     let width = stage2_lanes();
     let n = prog.fns.len();
-    let bytes = if width == 2 { PAIR_BYTES } else { BODY_BYTES };
-    let join_bytes = if width == 2 || n / width > LARGE_FUNCTION_SHARE {
+    let bytes = if width == PAIR_LANES {
+        PAIR_BYTES
+    } else {
+        BODY_BYTES
+    };
+    let join_bytes = if width == PAIR_LANES || n / width > LARGE_FUNCTION_SHARE {
         LARGE_JOIN_BYTES
     } else {
         JOIN_BYTES

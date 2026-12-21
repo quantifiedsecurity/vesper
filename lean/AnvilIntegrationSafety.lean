@@ -293,58 +293,55 @@ private theorem encode_grant_matches_iff
     (d : GrantDecl) :
     grantRowMatches aIdx eIdx (encodeGrantDecl authIdx effIdx absent d) = true ↔
       (d = .exact a ∨ d = .anyArgs e) := by
-  simp only [grantRowMatches, Bool.or_eq_true, decide_eq_true_eq]
+  have aAbsent : aIdx ≠ absent := Nat.ne_of_lt hALt
+  have eAbsent : eIdx ≠ absent := Nat.ne_of_lt hELt
   cases d with
   | exact a' =>
       cases h : authIdx a' with
       | none =>
-          simp only [encodeGrantDecl, h, Prod.mk.injEq, exactGrantTag, anyArgsGrantTag]
-          constructor
-          · rintro (⟨_, eqAbsent⟩ | ⟨badTag, _⟩)
-            · exact False.elim (Nat.ne_of_lt hALt eqAbsent.symm)
-            · exact Nat.noConfusion badTag
-          · rintro (hEq | hBad)
-            · injection hEq with hSame
-              rw [hSame, hA] at h
-              exact Option.noConfusion h
-            · exact GrantDecl.noConfusion hBad
+          have different : a' ≠ a := fun same => by
+            subst same
+            rw [hA] at h
+            cases h
+          simp [grantRowMatches, encodeGrantDecl, h, exactGrantTag, anyArgsGrantTag,
+            different, Ne.symm aAbsent]
       | some idx =>
-          simp only [encodeGrantDecl, h, Prod.mk.injEq, exactGrantTag, anyArgsGrantTag]
           constructor
-          · rintro (⟨_, rfl⟩ | ⟨badTag, _⟩)
-            · exact Or.inl (congrArg GrantDecl.exact (injA a' h))
-            · exact Nat.noConfusion badTag
-          · rintro (hEq | hBad)
-            · injection hEq with hSame
-              rw [hSame, hA] at h
-              injection h with hIdx
-              exact Or.inl ⟨rfl, hIdx⟩
-            · exact GrantDecl.noConfusion hBad
+          · intro matched
+            simp [grantRowMatches, encodeGrantDecl, h, exactGrantTag, anyArgsGrantTag] at matched
+            have same : idx = aIdx := matched
+            exact Or.inl (congrArg GrantDecl.exact (injA a' (same ▸ h)))
+          · intro matched
+            rcases matched with equal | other
+            · injection equal with sameAuth
+              have known := h
+              rw [sameAuth, hA] at known
+              injection known with same
+              simp [grantRowMatches, encodeGrantDecl, h, exactGrantTag, same]
+            · cases other
   | anyArgs e' =>
       cases h : effIdx e' with
       | none =>
-          simp only [encodeGrantDecl, h, Prod.mk.injEq, exactGrantTag, anyArgsGrantTag]
-          constructor
-          · rintro (⟨badTag, _⟩ | ⟨_, eqAbsent⟩)
-            · exact Nat.noConfusion badTag
-            · exact False.elim (Nat.ne_of_lt hELt eqAbsent.symm)
-          · rintro (hBad | hEq)
-            · exact GrantDecl.noConfusion hBad
-            · injection hEq with hSame
-              rw [hSame, hE] at h
-              exact Option.noConfusion h
+          have different : e' ≠ e := fun same => by
+            subst same
+            rw [hE] at h
+            cases h
+          simp [grantRowMatches, encodeGrantDecl, h, exactGrantTag, anyArgsGrantTag,
+            different, Ne.symm eAbsent]
       | some idx =>
-          simp only [encodeGrantDecl, h, Prod.mk.injEq, exactGrantTag, anyArgsGrantTag]
           constructor
-          · rintro (⟨badTag, _⟩ | ⟨_, rfl⟩)
-            · exact Nat.noConfusion badTag
-            · exact Or.inr (congrArg GrantDecl.anyArgs (injE e' h))
-          · rintro (hBad | hEq)
-            · exact GrantDecl.noConfusion hBad
-            · injection hEq with hSame
-              rw [hSame, hE] at h
-              injection h with hIdx
-              exact Or.inr ⟨rfl, hIdx⟩
+          · intro matched
+            simp [grantRowMatches, encodeGrantDecl, h, exactGrantTag, anyArgsGrantTag] at matched
+            have same : idx = eIdx := matched
+            exact Or.inr (congrArg GrantDecl.anyArgs (injE e' (same ▸ h)))
+          · intro matched
+            rcases matched with other | equal
+            · cases other
+            · injection equal with sameEff
+              have known := h
+              rw [sameEff, hE] at known
+              injection known with same
+              simp [grantRowMatches, encodeGrantDecl, h, anyArgsGrantTag, same]
 
 theorem grant_table_construction_exact
     (authIdx effIdx : Nat → Option Nat) (absent a e aIdx eIdx : Nat)
@@ -370,17 +367,18 @@ theorem grant_table_construction_exact
       change (grantRowMatches aIdx eIdx (encodeGrantDecl authIdx effIdx absent d) = true ∨
         grantTablePermits (buildGrantTable authIdx effIdx absent rest) aIdx eIdx = true) ↔ _
       rw [headIff, ih]
-      simp only [List.mem_cons]
-      exact ⟨fun h => match h with
-        | .inl (.inl h1) => .inl (.inl h1)
-        | .inl (.inr h2) => .inr (.inl h2)
-        | .inr (.inl h3) => .inl (.inr h3)
-        | .inr (.inr h4) => .inr (.inr h4),
-        fun h => match h with
-        | .inl (.inl h1) => .inl (.inl h1)
-        | .inl (.inr h3) => .inr (.inl h3)
-        | .inr (.inl h2) => .inl (.inr h2)
-        | .inr (.inr h4) => .inr (.inr h4)⟩
+      simp only [List.mem_cons, @eq_comm _ (GrantDecl.exact a), @eq_comm _ (GrantDecl.anyArgs e)]
+      constructor
+      · rintro ((h | h) | h | h)
+        · exact .inl (.inl h)
+        · exact .inr (.inl h)
+        · exact .inl (.inr h)
+        · exact .inr (.inr h)
+      · rintro ((h | h) | h | h)
+        · exact .inl (.inl h)
+        · exact .inr (.inl h)
+        · exact .inl (.inr h)
+        · exact .inr (.inr h)
 
 inductive ExpPhase where
   | missing
@@ -468,7 +466,7 @@ theorem host_step_preserves_lifecycle (st st' : HostState) (op : HostOp)
       · intro i hLe
         have neIdx : i ≠ idx := by
           rintro rfl
-          have hMiss := inv idx hLe
+          have hMiss := inv i hLe
           rw [hMiss] at hOpen
           exact ExpPhase.noConfusion hOpen
         simp only [neIdx, ↓reduceIte]
@@ -492,7 +490,7 @@ theorem host_step_preserves_lifecycle (st st' : HostState) (op : HostOp)
       · intro i hLe
         have neIdx : i ≠ idx := by
           rintro rfl
-          have hMiss := inv idx hLe
+          have hMiss := inv i hLe
           rw [hMiss] at hOpen
           exact ExpPhase.noConfusion hOpen
         simp only [neIdx, ↓reduceIte]
@@ -515,7 +513,7 @@ theorem host_trace_preserves_lifecycle (ops : List HostOp) (st final : HostState
   | nil =>
       change some st = some final at run
       cases run
-      exact ⟨inv, rfl, Nat.le_refl st.nextId⟩
+      exact ⟨inv, rfl, Nat.le_refl _⟩
   | cons op rest ih =>
       cases step : stepHost st op with
       | none => simp [step] at run
@@ -533,7 +531,7 @@ theorem abandoned_or_open_never_parents_child (st : HostState) (pSess pIdx : Nat
     rcases notDone with hAb | hOp
     · intro hFin; rw [hAb] at hFin; exact ExpPhase.noConfusion hFin
     · intro hFin; rw [hOp] at hFin; exact ExpPhase.noConfusion hFin
-  simp only [stepHost, canBeginExpansion, decide_eq_false neFin, Bool.and_false, ↓reduceIte]
+  simp [stepHost, canBeginExpansion, neFin]
 
 inductive BoundarySurface where
   | buildStep

@@ -10,6 +10,7 @@ use @vesper/flux-pulse::{
     socket_attach,
     socket_close,
     socket_read,
+    socket_timeout,
     socket_write,
     tcp_close,
     tcp_now_ms,
@@ -27,7 +28,9 @@ use @vesper/flux-tls::{
     tls_connected,
     tls_drain,
     tls_feed,
+    tls_idle,
     tls_send,
+    trust_pem,
 };
 
 use @vesper/flux-client::{
@@ -143,6 +146,8 @@ pub struct Channel {
     negotiated: bool,
     correlation: i64,
     versions: ChunkSeq[i64],
+    // Kafka in the clear: the bytes cross the socket without a TLS layer.
+    plain: bool,
 }
 
 fn flush(inout channel.{client.outgoing, socket}: Channel) eff [Ffi[PulseSys], Fail[SocketError]] {
@@ -150,8 +155,11 @@ fn flush(inout channel.{client.outgoing, socket}: Channel) eff [Ffi[PulseSys], F
     socket_write(inout channel.socket, in records.as_slice());
 }
 
-fn receive(inout channel.{client, socket}: Channel) -> ChunkSeq[u8]
+fn receive(inout channel.{client, plain, socket}: Channel) -> ChunkSeq[u8]
     eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    if channel.plain {
+        return socket_read(inout channel.socket, READ_CHUNK);
+    }
     if tls_closed(in channel.client) {
         Fail::raise(SocketError::SocketEof);
     }
@@ -162,7 +170,7 @@ fn receive(inout channel.{client, socket}: Channel) -> ChunkSeq[u8]
     plaintext
 }
 
-fn handshake(inout channel.{client, socket}: Channel)
+fn handshake(inout channel.{client, plain, socket}: Channel)
     eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
     flush(inout channel);
     loop {
@@ -177,13 +185,17 @@ fn handshake(inout channel.{client, socket}: Channel)
 }
 
 fn exchange(
-    inout channel.{client, socket}: Channel,
+    inout channel.{client, plain, socket}: Channel,
     in request: Slice[u8],
     max_response: u64,
 ) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
     let correlation = kafka_request_id(in request);
-    tls_send(inout channel.client, in request);
-    flush(inout channel);
+    if channel.plain {
+        socket_write(inout channel.socket, in request);
+    } else {
+        tls_send(inout channel.client, in request);
+        flush(inout channel);
+    }
     let mut first = ChunkSeq::new[u8]();
     while first.len() < LENGTH_SIZE {
         let data = receive(inout channel);
@@ -227,6 +239,20 @@ fn retire(inout channel: Channel, notify: bool) eff [Ffi[PulseSys], Ffi[FluxTcp]
     if channel.owned_fd != BORROWED {
         let _ = tcp_close(channel.owned_fd);
         channel.owned_fd = BORROWED;
+    }
+}
+
+// The longest one socket wait may last from now on, in milliseconds.
+pub fn channel_set_timeout(inout channel: Channel, timeout_ms: i32) eff [Fail[ChannelError]] {
+    let result: Result[(), SocketError] = handle Fail[SocketError] in {
+        socket_timeout(inout channel.socket, timeout_ms)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(_) => (),
+        Result::Err(error) => Fail::raise(ChannelError::ChannelTransport { error }),
     }
 }
 
@@ -469,6 +495,82 @@ pub fn channel_connect_trusted(
     kafka_start(sink channel, in client, mechanism, in user, in password, max_rounds, max_response)
 }
 
+// How many trust anchors a PEM bundle holds.
+pub fn pem_anchors(in pem: Slice[u8]) -> u64 {
+    let mut trust = trust_store_new(false);
+    trust_pem(inout trust, in pem)
+}
+
+// Anchors come from a PEM bundle; an empty bundle is a configuration error.
+pub fn channel_connect_pem(
+    in endpoints: Endpoints,
+    timeout_ms: i32,
+    in host: Slice[u8],
+    in pem: Slice[u8],
+    now_secs: u64,
+    in client: Slice[u8],
+    mechanism: Option[Mechanism],
+    in user: Slice[u8],
+    in password: Slice[u8],
+    max_rounds: u64,
+    max_response: u64,
+) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+    let mut trust = trust_store_new(false);
+    if trust_pem(inout trust, in pem) == 0 {
+        Fail::raise(ChannelError::ChannelTls { error: TlsError::BadConfiguration });
+    }
+    channel_connect_trusted(
+        in endpoints,
+        timeout_ms,
+        in host,
+        inout trust,
+        now_secs,
+        in client,
+        mechanism,
+        in user,
+        in password,
+        max_rounds,
+        max_response,
+    )
+}
+
+// Kafka without TLS: the framed exchanges cross the socket as they are.
+pub fn channel_connect_plain(
+    in endpoints: Endpoints,
+    timeout_ms: i32,
+    in client: Slice[u8],
+    mechanism: Option[Mechanism],
+    in user: Slice[u8],
+    in password: Slice[u8],
+    max_rounds: u64,
+    max_response: u64,
+) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+    let fd = connect_any(in endpoints, timeout_ms);
+    let attached: Result[Socket, SocketError] = handle Fail[SocketError] in {
+        socket_attach(fd, timeout_ms)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let socket = match attached {
+        Result::Ok(value) => value,
+        Result::Err(error) => {
+            let _ = tcp_close(fd);
+            Fail::raise(ChannelError::ChannelTransport { error })
+        },
+    };
+    let channel = Channel {
+        socket,
+        client: tls_idle(),
+        owned_fd: fd,
+        negotiated: false,
+        correlation: 0,
+        versions: ChunkSeq::new[i64](),
+        plain: true,
+    };
+    kafka_start(sink channel, in client, mechanism, in user, in password, max_rounds, max_response)
+}
+
 fn kafka_start(
     sink attached: Channel,
     in client: Slice[u8],
@@ -593,6 +695,7 @@ fn attach_policy(
         negotiated: false,
         correlation: 0,
         versions: ChunkSeq::new[i64](),
+        plain: false,
     }
 }
 
@@ -1735,7 +1838,9 @@ fn drive_transport(
 ) -> Result[ChunkSeq[u8], ChannelError] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError]] {
     handle Fail[SocketError] in {
         if op == Operation::ChannelHandshake {
-            handshake(inout channel);
+            if !channel.plain {
+                handshake(inout channel);
+            }
             ChunkSeq::new[u8]()
         } else if op == Operation::ChannelStream {
             if request.len() > 0 {

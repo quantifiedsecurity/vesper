@@ -22,11 +22,8 @@ impl ThemeSwatch {
     /// A swatch whose `rel_lum_x1000` is computed (rounded to nearest) from
     /// `srgb_hex`.
     pub fn new(oklch_l_bp: u16, oklch_c_bp: u16, oklch_hue_deg: u16, srgb_hex: u32) -> Self {
-        #[cfg(vesper_port)]
         let rel_lum_x1000 =
             crate::port::palette_rel_lum_x1000(relative_luminance(srgb_hex).to_bits());
-        #[cfg(not(vesper_port))]
-        let rel_lum_x1000 = rel_lum_x1000_reference(srgb_hex);
         Self {
             oklch_l_bp,
             oklch_c_bp,
@@ -49,16 +46,7 @@ impl ThemeSwatch {
     /// colour and the sRGB fallback.
     pub fn fallback_step_error(&self) -> u8 {
         let (computed, _) = self.oklch_srgb();
-        #[cfg(vesper_port)]
-        {
-            crate::port::palette_max_channel_diff(computed, self.srgb_hex)
-        }
-        #[cfg(not(vesper_port))]
-        {
-            let a = crate::color::hex_channels(computed);
-            let b = crate::color::hex_channels(self.srgb_hex);
-            (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
-        }
+        crate::port::palette_max_channel_diff(computed, self.srgb_hex)
     }
 }
 
@@ -183,23 +171,16 @@ impl ChromaPalette {
 
     /// `vesper-dusk`/`dusk` or `vesper-dawn`/`dawn`.
     pub fn by_name(name: &str) -> Option<Self> {
-        #[cfg(vesper_port)]
-        {
-            const PALETTE_DUSK: u8 = 1;
-            const PALETTE_DAWN: u8 = 2;
-            match crate::port::palette_by_name_kind(name.as_bytes()) {
-                PALETTE_DUSK => Some(Self::vesper_dusk()),
-                PALETTE_DAWN => Some(Self::vesper_dawn()),
-                _ => None,
-            }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::by_name_reference(name)
+        const PALETTE_DUSK: u8 = 1;
+        const PALETTE_DAWN: u8 = 2;
+        match crate::port::palette_by_name_kind(name.as_bytes()) {
+            PALETTE_DUSK => Some(Self::vesper_dusk()),
+            PALETTE_DAWN => Some(Self::vesper_dawn()),
+            _ => None,
         }
     }
 
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     fn by_name_reference(name: &str) -> Option<Self> {
         match name {
             "dusk" | "vesper-dusk" => Some(Self::vesper_dusk()),
@@ -224,37 +205,30 @@ impl ChromaPalette {
 
     /// The palette slot a token class is drawn with.
     pub fn role_for(class: VesperTokenClass) -> SwatchRole {
-        #[cfg(vesper_port)]
-        {
-            const ROLE_BG_CANVAS: u8 = 0;
-            const ROLE_BG_CARD: u8 = 1;
-            const ROLE_FG_DEFAULT: u8 = 2;
-            const ROLE_LINEAR_AMBER: u8 = 3;
-            const ROLE_INOUT_CYAN: u8 = 4;
-            const ROLE_EFFECT_IRIS: u8 = 5;
-            const ROLE_WIRE_EMERALD: u8 = 6;
-            const ROLE_KEYWORD_ROSE: u8 = 7;
-            const ROLE_COMMENT_SLATE: u8 = 8;
-            match crate::port::palette_role_for(class as u16) {
-                ROLE_BG_CANVAS => SwatchRole::BgCanvas,
-                ROLE_BG_CARD => SwatchRole::BgCard,
-                ROLE_FG_DEFAULT => SwatchRole::FgDefault,
-                ROLE_LINEAR_AMBER => SwatchRole::LinearAmber,
-                ROLE_INOUT_CYAN => SwatchRole::InoutCyan,
-                ROLE_EFFECT_IRIS => SwatchRole::EffectIris,
-                ROLE_WIRE_EMERALD => SwatchRole::WireEmerald,
-                ROLE_KEYWORD_ROSE => SwatchRole::KeywordRose,
-                ROLE_COMMENT_SLATE => SwatchRole::CommentSlate,
-                _ => SwatchRole::FgDefault,
-            }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            Self::role_for_reference(class)
+        const ROLE_BG_CANVAS: u8 = 0;
+        const ROLE_BG_CARD: u8 = 1;
+        const ROLE_FG_DEFAULT: u8 = 2;
+        const ROLE_LINEAR_AMBER: u8 = 3;
+        const ROLE_INOUT_CYAN: u8 = 4;
+        const ROLE_EFFECT_IRIS: u8 = 5;
+        const ROLE_WIRE_EMERALD: u8 = 6;
+        const ROLE_KEYWORD_ROSE: u8 = 7;
+        const ROLE_COMMENT_SLATE: u8 = 8;
+        match crate::port::palette_role_for(class as u16) {
+            ROLE_BG_CANVAS => SwatchRole::BgCanvas,
+            ROLE_BG_CARD => SwatchRole::BgCard,
+            ROLE_FG_DEFAULT => SwatchRole::FgDefault,
+            ROLE_LINEAR_AMBER => SwatchRole::LinearAmber,
+            ROLE_INOUT_CYAN => SwatchRole::InoutCyan,
+            ROLE_EFFECT_IRIS => SwatchRole::EffectIris,
+            ROLE_WIRE_EMERALD => SwatchRole::WireEmerald,
+            ROLE_KEYWORD_ROSE => SwatchRole::KeywordRose,
+            ROLE_COMMENT_SLATE => SwatchRole::CommentSlate,
+            _ => SwatchRole::FgDefault,
         }
     }
 
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     fn role_for_reference(class: VesperTokenClass) -> SwatchRole {
         use VesperTokenClass as C;
         match class {
@@ -292,35 +266,28 @@ impl ChromaPalette {
     /// both against `bg_card`. `lean/ChromaHighlightSafety.lean` proves this
     /// integer test implies the stated ratio bound on the integer model.
     pub fn verify_contrast_gates(&self) -> Result<(), ChromaError> {
-        #[cfg(vesper_port)]
-        {
-            let foreground = [
-                self.fg_default,
-                self.linear_amber,
-                self.inout_cyan,
-                self.effect_iris,
-                self.wire_emerald,
-                self.keyword_rose,
-                self.comment_slate,
-            ];
-            let lums = foreground.map(|sw| sw.rel_lum_x1000);
-            let fail_idx =
-                crate::port::palette_verify_contrast_gates(self.bg_card.rel_lum_x1000, &lums);
-            if fail_idx == u64::MAX {
-                Ok(())
-            } else {
-                Err(ChromaError::InsufficientContrast {
-                    srgb_hex: foreground[fail_idx as usize].srgb_hex,
-                })
-            }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            self.verify_contrast_gates_reference()
+        let foreground = [
+            self.fg_default,
+            self.linear_amber,
+            self.inout_cyan,
+            self.effect_iris,
+            self.wire_emerald,
+            self.keyword_rose,
+            self.comment_slate,
+        ];
+        let lums = foreground.map(|sw| sw.rel_lum_x1000);
+        let fail_idx =
+            crate::port::palette_verify_contrast_gates(self.bg_card.rel_lum_x1000, &lums);
+        if fail_idx == u64::MAX {
+            Ok(())
+        } else {
+            Err(ChromaError::InsufficientContrast {
+                srgb_hex: foreground[fail_idx as usize].srgb_hex,
+            })
         }
     }
 
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     fn verify_contrast_gates_reference(&self) -> Result<(), ChromaError> {
         let bg = self.bg_card.rel_lum_x1000;
         let primary = [
@@ -404,43 +371,29 @@ impl ChromaPalette {
 
 /// `num/den` contrast gate on luminance thousandths:
 /// `den * (max + 50) >= num * (min + 50)`, in u64 so it cannot overflow.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn gate(a: u32, b: u32, num: u64, den: u64) -> bool {
-    #[cfg(vesper_port)]
-    {
-        crate::port::palette_contrast_gate(a, b, num, den)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        gate_reference(a, b, num, den)
-    }
+    crate::port::palette_contrast_gate(a, b, num, den)
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn gate_reference(a: u32, b: u32, num: u64, den: u64) -> bool {
     const LUM_OFFSET: u64 = 50;
     let (hi, lo) = (u64::from(a.max(b)), u64::from(a.min(b)));
     den * (hi + LUM_OFFSET) >= num * (lo + LUM_OFFSET)
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn rel_lum_x1000_reference(srgb_hex: u32) -> u32 {
     const LUM_SCALE_F64: f64 = 1000.0;
     (relative_luminance(srgb_hex) * LUM_SCALE_F64).round() as u32
 }
 
 fn oklch_fallback_ok(clipped: bool, step_error: u8) -> bool {
-    #[cfg(vesper_port)]
-    {
-        crate::port::palette_oklch_fallback_ok(clipped, step_error)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        oklch_fallback_ok_reference(clipped, step_error)
-    }
+    crate::port::palette_oklch_fallback_ok(clipped, step_error)
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn oklch_fallback_ok_reference(clipped: bool, step_error: u8) -> bool {
     const MAX_STEP_ERROR: u8 = 1;
     !clipped && step_error <= MAX_STEP_ERROR

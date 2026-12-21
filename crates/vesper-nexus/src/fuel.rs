@@ -151,9 +151,6 @@ impl QuantumScheduler for RoundRobin {
     fn finished(&mut self, _token: usize) {}
 }
 
-#[cfg(not(vesper_port))]
-pub use reference::RoundRobin;
-
 #[cfg(any(not(vesper_port), test))]
 mod reference {
     use super::*;

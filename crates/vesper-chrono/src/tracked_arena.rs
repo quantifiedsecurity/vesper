@@ -229,7 +229,7 @@ impl TrackedArena {
         }
     }
 
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     fn check_delta_rust(
         arena_len: usize,
         arena_shard_len: usize,
@@ -287,7 +287,7 @@ impl TrackedArena {
         }
     }
 
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     pub(crate) fn shard_count_for_rust(
         len: usize,
         shard_len: usize,
@@ -368,11 +368,7 @@ impl TrackedArena {
                 &watch.take_dirty()?,
             ));
         }
-        #[cfg(vesper_port)]
-        let select = Self::dirty_vesper;
-        #[cfg(not(vesper_port))]
-        let select = Self::dirty_rust;
-        Ok(select(
+        Ok(Self::dirty_vesper(
             self.shards,
             per_shard,
             &self.pending,
@@ -397,7 +393,7 @@ impl TrackedArena {
         )
     }
 
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     pub(crate) fn dirty_rust(
         shards: usize,
         per_shard: usize,

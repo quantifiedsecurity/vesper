@@ -290,7 +290,7 @@ impl TransportLimits {
         }
     }
 
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     pub fn check_tokens_ref(&self, tokens: &[Token]) -> Result<(), TransportViolation> {
         if tokens.len() > self.max_tokens {
             return Err(TransportViolation::TooManyTokens {
@@ -357,13 +357,9 @@ impl TransportLimits {
             }
             Ok(())
         }
-        #[cfg(not(vesper_port))]
-        {
-            self.check_invocation_args_ref(inv)
-        }
     }
 
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     fn check_invocation_args_ref(&self, inv: &Invocation) -> Result<(), TransportViolation> {
         let args: usize = inv.args.iter().map(String::len).sum::<usize>() + inv.entry.len();
         if args > self.max_text_bytes {
@@ -397,13 +393,9 @@ impl TransportLimits {
                 other => panic!("unexpected diagnostic violation code {other}"),
             }
         }
-        #[cfg(not(vesper_port))]
-        {
-            self.check_diagnostics_ref(diags)
-        }
     }
 
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     fn check_diagnostics_ref(&self, diags: &[Diagnostic]) -> Result<(), TransportViolation> {
         if diags.len() > self.max_diagnostics {
             return Err(TransportViolation::TooManyDiagnostics {

@@ -733,10 +733,5 @@ impl Iterator for EteDecoder<'_> {
 
 /// Decode a whole buffer that starts with an A-Sync.
 pub fn decode_elements(bytes: &[u8]) -> Result<Vec<EteElementAt>, EteError> {
-    #[cfg(vesper_port)]
-    {
-        crate::trace::decode_elements(bytes, false)
-    }
-    #[cfg(not(vesper_port))]
-    EteDecoder::new(bytes).collect()
+    crate::trace::decode_elements(bytes, false)
 }

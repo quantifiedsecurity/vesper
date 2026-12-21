@@ -71,9 +71,9 @@ pub(crate) fn decode(bitness: u32, bytes: &[u8], ip: u64) -> Option<Insn> {
     })
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 #[path = "x86_seed.rs"]
 mod seed;
 
-#[cfg(all(vesper_port, test))]
+#[cfg(test)]
 pub(crate) use seed::decode_reference;

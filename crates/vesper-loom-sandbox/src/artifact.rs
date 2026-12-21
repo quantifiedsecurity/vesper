@@ -7,14 +7,14 @@
 //! preview1 modules (`wasi_snapshot_preview1.reactor.wasm`) is out of scope.
 
 use serde::{Deserialize, Serialize};
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 use wasmparser::{Encoding, Parser, Payload};
 
 /// Import namespace of WASI preview1 (`wasm32-wasip1`) core modules.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const WASI_PREVIEW1_MODULE: &str = "wasi_snapshot_preview1";
 /// Import namespace of the pre-preview1 WASI snapshot.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const WASI_UNSTABLE_MODULE: &str = "wasi_unstable";
 
 #[cfg(vesper_port)]
@@ -51,13 +51,9 @@ pub fn classify(bytes: &[u8]) -> ArtifactKind {
             other => unreachable!("unexpected artifact_classify code {other}"),
         }
     }
-    #[cfg(not(vesper_port))]
-    {
-        classify_ref(bytes)
-    }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn classify_ref(bytes: &[u8]) -> ArtifactKind {
     let mut encoding = None;
     for payload in Parser::new(0).parse_all(bytes) {

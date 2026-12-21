@@ -23,9 +23,10 @@ Hosts can register generated schema previews with `schema::register_view`
 and pass the views to `serve_native_with_views` or `serve_stdio_with_views`.
 The server returns empty lists for formatting, range formatting and code
 actions on registered preview URIs. The input schema remains editable.
-Definition requests use the source map only while the preview and any
-open input match the registered snapshots. The editor controls whether
-the virtual document accepts typing.
+Definition requests preserve string and integer request IDs. A registered
+preview returns `null` if the requested version, preview text or open input
+does not match the snapshot, or if no mapping covers the cursor. The editor
+controls whether the virtual document accepts typing.
 
 `src/mirrors.ves` keeps, for each open document, the recovery record the
 session computes, packed with the documents the session reads.

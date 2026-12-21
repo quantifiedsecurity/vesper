@@ -228,7 +228,6 @@ impl BpfBuilder {
     }
 }
 
-#[cfg(vesper_port)]
 fn writable(ptr: Reg) -> Result<(), BuildError> {
     if crate::port::ffi::insn_reg_is_writable(ptr.index() as u8) {
         Ok(())
@@ -239,7 +238,7 @@ fn writable(ptr: Reg) -> Result<(), BuildError> {
     }
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 fn writable_reference(ptr: Reg) -> Result<(), BuildError> {
     if ptr == Reg::R10 {
         Err(BuildError::InvalidArgument(

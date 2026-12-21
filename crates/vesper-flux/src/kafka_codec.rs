@@ -100,16 +100,19 @@ pub(crate) fn address(host: &str, port: i32) -> String {
 // Requests
 // ----------------------------------------------------------------------
 
+#[cfg(test)]
 pub(crate) fn api_versions_request(h: &Head) -> KResult<Vec<u8>> {
     let (v, c, cid) = hv(h);
     enc(port::kw_req_api_versions(v, c, cid))
 }
 
+#[cfg(test)]
 pub(crate) fn sasl_handshake_request(h: &Head, mechanism: &str) -> KResult<Vec<u8>> {
     let (v, c, cid) = hv(h);
     enc(port::kw_req_sasl_handshake(v, c, cid, mechanism.as_bytes()))
 }
 
+#[cfg(test)]
 pub(crate) fn sasl_authenticate_request(h: &Head, message: &[u8]) -> KResult<Vec<u8>> {
     let (v, c, cid) = hv(h);
     enc(port::kw_req_sasl_authenticate(v, c, cid, message))
@@ -470,6 +473,7 @@ const STATUS_CODE: i64 = 2;
 /// Words of a found flag and its value; a found flag of 0 is none.
 const NOT_FOUND: i64 = 0;
 /// ApiVersions: (key, min, max) per API.
+#[cfg(test)]
 const API_VERSION_WORDS: usize = 3;
 /// Metadata: the status, its code, the broker count, then per broker its
 /// id, host span and port, then (partition, leader) pairs.
@@ -540,6 +544,7 @@ pub(crate) fn response_body(mut body: Vec<u8>, corr: i32, flex: bool) -> KResult
 }
 
 /// ApiVersions: (key, min, max) per API.
+#[cfg(test)]
 pub(crate) fn api_versions(body: &[u8]) -> KResult<Vec<(i16, i16, i16)>> {
     let w = port::kw_resp_api_versions(body).map_err(|e| fail(e, "api versions"))?;
     Ok(w.as_chunks::<API_VERSION_WORDS>()
@@ -549,11 +554,13 @@ pub(crate) fn api_versions(body: &[u8]) -> KResult<Vec<(i16, i16, i16)>> {
         .collect())
 }
 
+#[cfg(test)]
 pub(crate) fn sasl_handshake(body: &[u8]) -> KResult<()> {
     port::kw_resp_lead_code(body).map_err(|e| fail(e, "sasl handshake"))
 }
 
 /// SaslAuthenticate: the server's bytes.
+#[cfg(test)]
 pub(crate) fn sasl_authenticate(body: &[u8]) -> KResult<Vec<u8>> {
     let w = port::kw_resp_sasl_authenticate(body)
         .map_err(|e| coded(e, body, |m| format!("sasl authenticate: {m}")))?;

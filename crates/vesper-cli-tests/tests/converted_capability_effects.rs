@@ -391,6 +391,40 @@ fn main() -> u32 { let mut x: u32 = 1; f(inout x) }"#;
     accepts(&SOURCE.replace("inout t", "in t").replace("inout x", "in x"));
 }
 
+/// A clause of a multi-head handler belongs to the head of its effect, so
+/// the capture is refused whichever head owns the clause.
+#[test]
+fn multi_head_handler_clause_refuses_an_inout_capture() {
+    const SOURCE: &str = r#"effect Ask { fn ask() -> i64; }
+effect Tell { fn tell(v: i64) -> i64; }
+fn work() -> i64 eff [Ask, Tell] { Tell::tell(Ask::ask()) }
+fn run(inout x: i64) -> i64 {
+    handle Ask, Tell in { work() } with {
+        return v => v,
+        ask(k) => CAPTURE_ASK,
+        tell(v, k) => CAPTURE_TELL,
+    }
+}
+fn main() -> i64 { let mut x = 5; run(inout x) }"#;
+    for (ask, tell) in [("x", "k.resume(v)"), ("k.resume(1)", "x")] {
+        let source = SOURCE
+            .replace("CAPTURE_ASK", ask)
+            .replace("CAPTURE_TELL", tell);
+        let rows = rejects(
+            &source,
+            "E0404",
+            "handler clause capture 'x' must be owned copy",
+            "",
+        );
+        assert_eq!(rows.len(), 1);
+    }
+    accepts(
+        &SOURCE
+            .replace("CAPTURE_ASK", "k.resume(1)")
+            .replace("CAPTURE_TELL", "k.resume(v)"),
+    );
+}
+
 /// From `diagnostics_point_at_the_offending_expression`.
 #[test]
 fn diagnostic_points_at_call() {

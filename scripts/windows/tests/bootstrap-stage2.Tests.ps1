@@ -508,13 +508,14 @@ Describe 'bootstrap-stage2.ps1' {
             (Get-RunCall).Count | Should -Be 1
         }
 
-        It 'builds the exe builder with stages A and B on the wide heap' {
+        It 'reserves the wide heap for stages A and B and the exe builder' {
             $result = Invoke-Stage2Script @('exe-builder-core', 'out/builder.wasm', 'work')
             $result.ExitCode | Should -Be 0
             $result.Output | Should -Be @((Join-Path $script:Here 'out/builder.wasm'))
             $stageA = Join-Path $script:Here 'work/stage2_a.wasm'
             $stageB = Join-Path $script:Here 'work/stage2_b.wasm'
-            $wide = @('--env', 'VESPER_STAGE2_HEAP_PAGES=262144')
+            $reservationBytes = 16GB
+            $wide = @('--env', 'VESPER_STAGE2_HEAP_PAGES=262144', '-O', "memory-reservation=$reservationBytes")
             $runs = Get-RunCall
             $runs.Count | Should -Be 3
             $runs[0].Arguments | Should -Be (Get-RunArgument (Join-Path $script:Root 'bootstrap/stage2-seed/stage2.wasm') 'packages/vesper-stage2' $stageA -Options $wide)

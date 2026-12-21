@@ -31,18 +31,18 @@ use bindings::vesper::sandbox::types as wit;
 const MAX_WASM_STACK_BYTES: usize = 1 << 20;
 
 /// SplitMix64 state increment (the golden-ratio "gamma").
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const SPLITMIX64_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 /// SplitMix64 finalizer: shift, multiplier, shift, multiplier, shift.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const SPLITMIX64_SHIFT1: u32 = 30;
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const SPLITMIX64_MIX1: u64 = 0xBF58_476D_1CE4_E5B9;
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const SPLITMIX64_SHIFT2: u32 = 27;
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const SPLITMIX64_MIX2: u64 = 0x94D0_49BB_1331_11EB;
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const SPLITMIX64_SHIFT3: u32 = 31;
 
 /// Structured failure of a sandboxed step.
@@ -490,7 +490,7 @@ impl Limiter {
 #[cfg(vesper_port)]
 use crate::binding::policy_growth;
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn reference_growth(aggregate: u64, current: u64, desired: u64, cap: u64) -> (bool, u64) {
     if current > desired {
         return (false, u64::MAX);
@@ -503,9 +503,6 @@ fn reference_growth(aggregate: u64, current: u64, desired: u64, cap: u64) -> (bo
         None => (false, u64::MAX),
     }
 }
-
-#[cfg(not(vesper_port))]
-use self::reference_growth as policy_growth;
 
 fn growth(aggregate: usize, current: usize, desired: usize, cap: usize) -> Result<usize, usize> {
     let (approved, total) =
@@ -627,16 +624,10 @@ impl SplitMix64 {
             self.0 = state;
             output
         }
-        #[cfg(not(vesper_port))]
-        {
-            let (state, output) = splitmix64_next_ref(self.0);
-            self.0 = state;
-            output
-        }
     }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn splitmix64_next_ref(seed: u64) -> (u64, u64) {
     let state = seed.wrapping_add(SPLITMIX64_GAMMA);
     let mut z = state;
@@ -824,20 +815,15 @@ fn slice_range(s: wit::Slice, table_len: usize) -> Option<std::ops::Range<usize>
             crate::binding::host_slice_range(s.offset as u64, s.len as u64, table_len as u64);
         ok.then_some(s.offset as usize..end as usize)
     }
-    #[cfg(not(vesper_port))]
-    {
-        slice_range_ref(s.offset as u64, s.len as u64, table_len as u64)
-            .map(|end| s.offset as usize..end as usize)
-    }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn slice_range_ref(offset: u64, len: u64, table_len: u64) -> Option<u64> {
     let end = offset.checked_add(len)?;
     (end <= table_len).then_some(end)
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn unpack_preflight_ref(
     p: &wit::PackedResult,
     limits: &TransportLimits,
@@ -1054,10 +1040,6 @@ fn unpack(
             }
             other => unreachable!("unexpected host_unpack_preflight code {other}"),
         }
-    }
-    #[cfg(not(vesper_port))]
-    {
-        unpack_preflight_ref(&p, limits, failed)?;
     }
 
     let text_at = |s: wit::Slice, table: Tbl, index: usize| {

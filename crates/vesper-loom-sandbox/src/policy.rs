@@ -155,7 +155,7 @@ const PATH_IS_ROOT: u8 = 2;
 #[cfg(vesper_port)]
 const PATH_NOT_NORMALIZED: u8 = 3;
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn guest_components(path: &str) -> Result<Vec<&str>, ConfigError> {
     if !path.starts_with('/') {
         return Err(ConfigError::GuestPathNotAbsolute {
@@ -177,7 +177,7 @@ fn guest_components(path: &str) -> Result<Vec<&str>, ConfigError> {
     Ok(parts)
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn is_prefix(a: &[&str], b: &[&str]) -> bool {
     a.len() <= b.len() && a.iter().zip(b).all(|(x, y)| x == y)
 }
@@ -283,48 +283,6 @@ impl StepConfig {
                     }
                 }
                 guest_paths.push(&m.guest_path);
-            }
-        }
-        #[cfg(not(vesper_port))]
-        {
-            for (field, zero) in [
-                ("fuel", l.fuel == 0),
-                ("max_memory_bytes", l.max_memory_bytes == 0),
-                ("max_instances", l.max_instances == 0),
-                ("wall_clock_backstop", l.wall_clock_backstop.is_zero()),
-            ] {
-                if zero {
-                    return Err(ConfigError::ZeroLimit {
-                        field: field.to_owned(),
-                    });
-                }
-            }
-
-            let out_parts = guest_components(OUTPUT_GUEST_PATH)?;
-            let mut guest_parts = Vec::new();
-            for m in &self.inputs {
-                let parts = guest_components(&m.guest_path)?;
-                if is_prefix(&parts, &out_parts) || is_prefix(&out_parts, &parts) {
-                    return Err(ConfigError::GuestPathOverlapsOutput {
-                        guest_path: m.guest_path.clone(),
-                    });
-                }
-                for (other, other_parts) in &guest_parts {
-                    let (other, other_parts): (&String, &Vec<&str>) = (other, other_parts);
-                    if is_prefix(other_parts, &parts) {
-                        return Err(ConfigError::GuestPathsNested {
-                            outer: other.clone(),
-                            inner: m.guest_path.clone(),
-                        });
-                    }
-                    if is_prefix(&parts, other_parts) {
-                        return Err(ConfigError::GuestPathsNested {
-                            outer: m.guest_path.clone(),
-                            inner: other.clone(),
-                        });
-                    }
-                }
-                guest_parts.push((m.guest_path.clone(), parts));
             }
         }
 

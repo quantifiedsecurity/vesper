@@ -26,9 +26,9 @@ use std::collections::HashMap;
 
 const EXT_HDR_LEN: u32 = 32;
 /// `bpf_line_info.line_col`: line in the high 22 bits, column in the low 10.
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const LINE_COL_SHIFT: u32 = 10;
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 const LINE_COL_MASK: u32 = 0x3ff;
 const LINE_REC_SIZE: u32 = 16;
 const CORE_REC_SIZE: u32 = 16;
@@ -161,8 +161,7 @@ fn subsection(rec_size: u32, sec_name: u32, records: &[[u32; 4]]) -> Vec<u8> {
     out
 }
 
-/// Rust reference `.BTF.ext` binary encoder, for differential tests and
-/// `#[cfg(not(vesper_port))]` builds.
+/// Rust reference `.BTF.ext` binary encoder, for differential tests.
 pub fn build_ext_reference(
     sec: u32,
     fi: &[[u32; 4]],
@@ -189,7 +188,6 @@ pub fn build_ext_reference(
     ext
 }
 
-#[cfg(vesper_port)]
 fn build_ext_vesper(sec: u32, fi: &[[u32; 4]], lines: &[[u32; 4]], core: &[[u32; 4]]) -> Vec<u8> {
     let fi_words: Vec<u64> = fi.iter().flatten().map(|&w| u64::from(w)).collect();
     let line_words: Vec<u64> = lines.iter().flatten().map(|&w| u64::from(w)).collect();
@@ -199,14 +197,7 @@ fn build_ext_vesper(sec: u32, fi: &[[u32; 4]], lines: &[[u32; 4]], core: &[[u32;
 
 /// Encode `.BTF.ext` bytes from section name offset and record tables.
 pub fn build_ext(sec: u32, fi: &[[u32; 4]], lines: &[[u32; 4]], core: &[[u32; 4]]) -> Vec<u8> {
-    #[cfg(vesper_port)]
-    {
-        build_ext_vesper(sec, fi, lines, core)
-    }
-    #[cfg(not(vesper_port))]
-    {
-        build_ext_reference(sec, fi, lines, core)
-    }
+    build_ext_vesper(sec, fi, lines, core)
 }
 
 /// Build the object BTF of `prog`, whose code lives in section `section`.
@@ -551,7 +542,6 @@ mod port {
     }
 }
 
-#[cfg(vesper_port)]
 fn pack_line(line: u32, col: u32) -> Option<u32> {
     let mut packed = [0u64; 1];
     if crate::port::ffi::btf_ext_pack_line(line as u64, col as u64, &mut packed) {
@@ -561,7 +551,7 @@ fn pack_line(line: u32, col: u32) -> Option<u32> {
     }
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 fn pack_line_reference(line: u32, col: u32) -> Option<u32> {
     if col > LINE_COL_MASK || line >= 1 << (u32::BITS - LINE_COL_SHIFT) {
         return None;
@@ -569,7 +559,7 @@ fn pack_line_reference(line: u32, col: u32) -> Option<u32> {
     Some((line << LINE_COL_SHIFT) | col)
 }
 
-#[cfg(all(test, vesper_port))]
+#[cfg(test)]
 mod pack_line_differential {
     use super::*;
 

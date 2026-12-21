@@ -9,13 +9,17 @@
 //! are typed errors, never panics. Only the API versions listed in
 //! [`VERSIONS`] are spoken; a broker that does not offer one of them fails
 //! the call with `Error::Kafka("unsupported api version")`.
-use super::codec::{self, Head};
+#[cfg(test)]
+use super::codec;
+use super::codec::Head;
 use crate::Error;
+use crate::port::channel_binding as channel;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ----------------------------------------------------------------------
 // Public configuration
@@ -27,15 +31,6 @@ pub enum SaslMechanism {
     Plain,
     ScramSha256,
     ScramSha512,
-}
-impl SaslMechanism {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Plain => "PLAIN",
-            Self::ScramSha256 => "SCRAM-SHA-256",
-            Self::ScramSha512 => "SCRAM-SHA-512",
-        }
-    }
 }
 
 /// SASL credentials.
@@ -384,148 +379,6 @@ fn version_of(key: i16) -> KResult<(i16, bool)> {
 // Connections
 // ----------------------------------------------------------------------
 
-enum Stream {
-    Plain(TcpStream),
-    Tls(Box<TlsStream>),
-}
-impl Stream {
-    fn tcp(&self) -> &TcpStream {
-        match self {
-            Self::Plain(s) => s,
-            Self::Tls(s) => &s.tcp,
-        }
-    }
-}
-impl Read for Stream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf),
-            Self::Tls(s) => s.read(buf),
-        }
-    }
-}
-impl Write for Stream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.write(buf),
-            Self::Tls(s) => s.write(buf),
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Plain(s) => s.flush(),
-            Self::Tls(s) => s.flush(),
-        }
-    }
-}
-
-/// Bytes read from the socket per TLS record batch.
-const TLS_READ_BYTES: usize = 16 * 1024;
-
-/// A TLS 1.3 client over a socket Rust owns. Vesper builds and reads every
-/// record; this moves the bytes.
-struct TlsStream {
-    tcp: TcpStream,
-    client: crate::port::tls_binding::TlsClient,
-    /// Decrypted bytes not yet read.
-    plain: Vec<u8>,
-    plain_at: usize,
-}
-impl TlsStream {
-    /// Run the handshake, so a bad certificate fails when the connection opens.
-    fn connect(tcp: TcpStream, host: &str, pem: &[u8]) -> KResult<Self> {
-        use crate::port::tls_binding as port;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Fail::Local(Error::Kafka("clock")))?
-            .as_secs();
-        let client = port::tls_client_pem(host.as_bytes(), pem, now)
-            .map_err(|e| Fail::Io(format!("tls: {e:?}")))?;
-        let mut stream = Self {
-            tcp,
-            client,
-            plain: Vec::new(),
-            plain_at: 0,
-        };
-        stream.send_pending().map_err(io_fail)?;
-        while !port::tls_connected(&stream.client) {
-            if stream.receive().map_err(io_fail)? {
-                return Err(Fail::Io("tls handshake: connection closed".into()));
-            }
-        }
-        stream.send_pending().map_err(io_fail)?;
-        Ok(stream)
-    }
-
-    /// Write the records Vesper has queued.
-    fn send_pending(&mut self) -> std::io::Result<()> {
-        let out = crate::port::tls_binding::tls_drain(&mut self.client);
-        if out.is_empty() {
-            return Ok(());
-        }
-        self.tcp.write_all(&out)
-    }
-
-    /// Feed one socket read to Vesper; true at end of stream.
-    fn receive(&mut self) -> std::io::Result<bool> {
-        let mut buf = [0u8; TLS_READ_BYTES];
-        let n = self.tcp.read(&mut buf)?;
-        if n == 0 {
-            return Ok(true);
-        }
-        let data = crate::port::tls_binding::tls_feed(&mut self.client, &buf[..n])
-            .map_err(|e| std::io::Error::other(format!("tls: {e:?}")))?;
-        self.plain.extend_from_slice(&data);
-        // Key updates and alerts queue replies of their own.
-        self.send_pending()?;
-        Ok(false)
-    }
-}
-impl Read for TlsStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use crate::port::tls_binding as port;
-        loop {
-            let ready = &self.plain[self.plain_at..];
-            if !ready.is_empty() {
-                let n = ready.len().min(buf.len());
-                buf[..n].copy_from_slice(&ready[..n]);
-                self.plain_at += n;
-                if self.plain_at == self.plain.len() {
-                    self.plain.clear();
-                    self.plain_at = 0;
-                }
-                return Ok(n);
-            }
-            if buf.is_empty() || port::tls_closed(&self.client) || self.receive()? {
-                return Ok(0);
-            }
-        }
-    }
-}
-impl Write for TlsStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        crate::port::tls_binding::tls_send(&mut self.client, buf)
-            .map_err(|e| std::io::Error::other(format!("tls: {e:?}")))?;
-        self.send_pending()?;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.tcp.flush()
-    }
-}
-impl Drop for TlsStream {
-    fn drop(&mut self) {
-        // Best effort: a close_notify for the broker.
-        if crate::port::tls_binding::tls_close(&mut self.client).is_ok() {
-            let _ = self.send_pending();
-        }
-    }
-}
-
-fn io_fail(e: std::io::Error) -> Fail {
-    Fail::Io(e.to_string())
-}
-
 /// Settings every connection shares.
 #[derive(Clone)]
 pub(crate) struct ConnSettings {
@@ -559,7 +412,7 @@ impl ConnSettings {
 
 /// The trust anchors of a PEM bundle: at least one certificate.
 fn trust_anchors(ca_pem: &[u8]) -> Result<Arc<Vec<u8>>, Error> {
-    if crate::port::tls_binding::tls_anchors(ca_pem) == 0 {
+    if channel::pem_anchors(ca_pem) == 0 {
         return Err(Error::Kafka("tls trust anchors"));
     }
     Ok(Arc::new(ca_pem.to_vec()))
@@ -569,153 +422,115 @@ fn trust_anchors(ca_pem: &[u8]) -> Result<Arc<Vec<u8>>, Error> {
 /// accept 4,096 to 16,384.
 const MAX_SCRAM_ROUNDS: u64 = 100_000;
 
-/// One authenticated broker connection.
+/// One authenticated broker connection: Vesper owns the socket, TLS, SASL
+/// and framing; this holds the channel and the request header settings.
 pub(crate) struct Conn {
-    stream: Stream,
-    corr: i32,
-    versions: BTreeMap<i16, (i16, i16)>,
+    channel: channel::Channel,
     settings: ConnSettings,
 }
+impl Drop for Conn {
+    fn drop(&mut self) {
+        channel::channel_close(&mut self.channel);
+    }
+}
+
+/// Failures of the channel as the client reports them.
+fn channel_fail(e: channel::ChannelError) -> Fail {
+    use channel::ChannelError as E;
+    use channel::vesper__flux_2auth__AuthError as A;
+    use channel::vesper__flux_2pulse__SocketError as S;
+    use channel::vesper__flux_2wire__KwErr as W;
+    match e {
+        E::UnsupportedApiVersion { .. } => Fail::Local(Error::Kafka("unsupported api version")),
+        // The broker refused a request (a rejected SASL exchange, say).
+        E::ChannelWire {
+            error: W::BrokerCode { code, .. },
+        }
+        | E::ChannelAuth {
+            error: A::BrokerError {
+                error: W::BrokerCode { code, .. },
+            },
+        } => match i16::try_from(code) {
+            Ok(code) => Fail::Code(code, String::new()),
+            Err(_) => Fail::Proto("broker code"),
+        },
+        E::ChannelWire { .. } => Fail::Proto("response"),
+        // A length, size or correlation the broker got wrong is a protocol
+        // failure, not a transport one: retrying cannot fix it.
+        E::ChannelTransport {
+            error: S::BadResponse | S::OversizedResponse,
+        } => Fail::Proto("response"),
+        other => Fail::Io(format!("{other:?}")),
+    }
+}
+
 impl Conn {
     pub(crate) fn open(addr: &str, settings: &ConnSettings) -> KResult<Self> {
-        let deadline = Instant::now() + settings.timeout;
-        let addrs: Vec<_> = addr
+        let mut endpoints = channel::endpoints_new();
+        let resolved = addr
             .to_socket_addrs()
-            .map_err(|e| Fail::Io(format!("resolve {addr}: {e}")))?
-            .collect();
-        let mut last = Fail::Io(format!("no address for {addr}"));
-        let mut tcp = None;
-        for a in addrs {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            match TcpStream::connect_timeout(&a, left) {
-                Ok(s) => {
-                    tcp = Some(s);
-                    break;
-                }
-                Err(e) => last = Fail::Io(format!("connect {addr}: {e}")),
-            }
+            .map_err(|e| Fail::Io(format!("resolve {addr}: {e}")))?;
+        for peer in resolved {
+            let added = match peer {
+                SocketAddr::V4(v4) => endpoints.add(&v4.ip().octets(), v4.port(), 0),
+                SocketAddr::V6(v6) => endpoints.add(&v6.ip().octets(), v6.port(), v6.scope_id()),
+            };
+            added.map_err(channel_fail)?;
         }
-        let tcp = tcp.ok_or(last)?;
-        tcp.set_nodelay(true).map_err(io_fail)?;
-        tcp.set_read_timeout(Some(settings.timeout))
-            .map_err(io_fail)?;
-        tcp.set_write_timeout(Some(settings.timeout))
-            .map_err(io_fail)?;
-        let stream = match &settings.tls {
-            None => Stream::Plain(tcp),
+        let timeout = i32::try_from(settings.timeout.as_millis())
+            .map_err(|_| Fail::Local(Error::Kafka("configuration")))?;
+        let max_response = u64::try_from(settings.max_response)
+            .map_err(|_| Fail::Local(Error::Kafka("configuration")))?;
+        let (mechanism, user, password) = match &settings.sasl {
+            None => (None, &[][..], &[][..]),
+            Some(sasl) => (
+                Some(match sasl.mechanism {
+                    SaslMechanism::Plain => channel::vesper__flux_2auth__Mechanism::Plain,
+                    SaslMechanism::ScramSha256 => channel::vesper__flux_2auth__Mechanism::Scram256,
+                    SaslMechanism::ScramSha512 => channel::vesper__flux_2auth__Mechanism::Scram512,
+                }),
+                sasl.username.as_bytes(),
+                sasl.password.as_bytes(),
+            ),
+        };
+        let client = settings.client_id.as_bytes();
+        let channel = match &settings.tls {
+            None => channel::channel_connect_plain(
+                &endpoints,
+                timeout,
+                client,
+                mechanism,
+                user,
+                password,
+                MAX_SCRAM_ROUNDS,
+                max_response,
+            ),
             Some((pem, name)) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| Fail::Local(Error::Kafka("clock")))?
+                    .as_secs();
                 let host = name.clone().unwrap_or_else(|| host_of(addr).to_string());
-                Stream::Tls(Box::new(TlsStream::connect(tcp, &host, pem)?))
-            }
-        };
-        let mut conn = Self {
-            stream,
-            corr: 0,
-            versions: BTreeMap::new(),
-            settings: settings.clone(),
-        };
-        conn.api_versions()?;
-        if let Some(sasl) = settings.sasl.clone() {
-            conn.authenticate(&sasl)?;
-        }
-        Ok(conn)
-    }
-
-    fn api_versions(&mut self) -> KResult<()> {
-        let body = self.call(api::API_VERSIONS, codec::api_versions_request)?;
-        for (key, min, max) in codec::api_versions(&body)? {
-            self.versions.insert(key, (min, max));
-        }
-        Ok(())
-    }
-
-    /// One SaslAuthenticate exchange: send `message`, return the broker's bytes.
-    fn sasl_round(&mut self, message: &[u8]) -> KResult<Vec<u8>> {
-        let body = self.call(api::SASL_AUTHENTICATE, |h| {
-            codec::sasl_authenticate_request(h, message)
-        })?;
-        codec::sasl_authenticate(&body)
-    }
-
-    fn authenticate(&mut self, sasl: &KafkaSasl) -> KResult<()> {
-        use crate::port::sasl_binding::{self as port, SaslError};
-        let body = self.call(api::SASL_HANDSHAKE, |h| {
-            codec::sasl_handshake_request(h, sasl.mechanism.name())
-        })?;
-        codec::sasl_handshake(&body)?;
-        let failed = |e: SaslError| Fail::Io(format!("sasl: {e:?}"));
-        let (user, password) = (sasl.username.as_bytes(), sasl.password.as_bytes());
-        match sasl.mechanism {
-            SaslMechanism::Plain => {
-                let message = port::plain(user, password).map_err(failed)?;
-                self.sasl_round(&message)?;
-            }
-            SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512 => {
-                let nonce = port::scram_nonce().map_err(failed)?;
-                let first = port::scram_first(user, &nonce).map_err(failed)?;
-                let challenge = self.sasl_round(&first)?;
-                let proof = port::scram_respond(
-                    sasl.mechanism == SaslMechanism::ScramSha512,
+                channel::channel_connect_pem(
+                    &endpoints,
+                    timeout,
+                    host.as_bytes(),
+                    pem,
+                    now,
+                    client,
+                    mechanism,
                     user,
                     password,
-                    &nonce,
-                    &challenge,
                     MAX_SCRAM_ROUNDS,
+                    max_response,
                 )
-                .map_err(failed)?;
-                let server_final = self.sasl_round(&proof.as_ref().client_final().to_vec())?;
-                port::scram_verify(&proof, &server_final).map_err(failed)?;
             }
         }
-        Ok(())
-    }
-
-    /// Encode a request frame for `key` (header plus body): `encode` is
-    /// one of the request functions of `kafka_codec`.
-    pub(crate) fn frame(
-        &mut self,
-        key: i16,
-        encode: impl FnOnce(&Head) -> KResult<Vec<u8>>,
-    ) -> KResult<(Vec<u8>, i32, bool)> {
-        let (version, flex) = version_of(key)?;
-        if key != api::API_VERSIONS
-            && let Some(&(min, max)) = self.versions.get(&key)
-            && !(min..=max).contains(&version)
-        {
-            return Err(Fail::Local(Error::Kafka("unsupported api version")));
-        }
-        if key != api::API_VERSIONS && !self.versions.contains_key(&key) {
-            return Err(Fail::Local(Error::Kafka("unsupported api version")));
-        }
-        self.corr = self.corr.wrapping_add(1);
-        let frame = encode(&Head {
-            version,
-            corr: self.corr,
-            cid: &self.settings.client_id,
-        })?;
-        Ok((frame, self.corr, flex && key != api::API_VERSIONS))
-    }
-
-    pub(crate) fn send_frame(&mut self, frame: &[u8]) -> KResult<()> {
-        self.stream.write_all(frame).map_err(io_fail)?;
-        self.stream.flush().map_err(io_fail)
-    }
-
-    pub(crate) fn recv(&mut self, corr: i32, flex_header: bool) -> KResult<Vec<u8>> {
-        let mut len = [0u8; size_of::<i32>()];
-        self.stream.read_exact(&mut len).map_err(io_fail)?;
-        let len = i32::from_be_bytes(len);
-        let len = usize::try_from(len).map_err(|_| MALFORMED)?;
-        // A response holds at least its correlation id.
-        if len < size_of::<i32>() || len > self.settings.max_response {
-            return Err(Fail::Proto("response size"));
-        }
-        let mut body = vec![0u8; len];
-        self.stream.read_exact(&mut body).map_err(io_fail)?;
-        codec::response_body(body, corr, flex_header)
+        .map_err(channel_fail)?;
+        Ok(Self {
+            channel,
+            settings: settings.clone(),
+        })
     }
 
     /// Send one request and read its response body (after the header).
@@ -724,14 +539,22 @@ impl Conn {
         key: i16,
         encode: impl FnOnce(&Head) -> KResult<Vec<u8>>,
     ) -> KResult<Vec<u8>> {
-        let (frame, corr, flex) = self.frame(key, encode)?;
-        self.send_frame(&frame)?;
-        self.recv(corr, flex)
+        let (version, _) = version_of(key)?;
+        let corr = i32::try_from(self.channel.next_id()).map_err(|_| Fail::Proto("correlation"))?;
+        let frame = encode(&Head {
+            version,
+            corr,
+            cid: &self.settings.client_id,
+        })?;
+        let max = u64::try_from(self.settings.max_response)
+            .map_err(|_| Fail::Local(Error::Kafka("configuration")))?;
+        channel::channel_request(&mut self.channel, &frame, max).map_err(channel_fail)
     }
 
     /// Change the read timeout (group joins block for the rebalance).
-    pub(crate) fn set_read_timeout(&self, t: Duration) -> KResult<()> {
-        self.stream.tcp().set_read_timeout(Some(t)).map_err(io_fail)
+    pub(crate) fn set_read_timeout(&mut self, t: Duration) -> KResult<()> {
+        let ms = i32::try_from(t.as_millis()).map_err(|_| Fail::Local(Error::Overflow))?;
+        channel::channel_set_timeout(&mut self.channel, ms).map_err(channel_fail)
     }
 }
 

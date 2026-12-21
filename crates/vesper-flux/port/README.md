@@ -1,6 +1,6 @@
 # Flux Kafka packages and verification
 
-Flux routes Kafka request framing, response parsing, the consumer protocol and record wire formats through Vesper. The production Kafka driver is the Rust client over Rust sockets. It uses Vesper for TLS 1.3, SASL and the compression and decompression of Kafka record batches. The Vesper Kafka packages under [`../vesper`](../vesper) are listed below. Apart from the codecs, TLS and SASL, they run only in the tests and live checks described here.
+Flux routes Kafka request framing, response parsing, the consumer protocol and record wire formats through Vesper. Every broker connection is a `@vesper/flux-channel` channel: Vesper owns the socket, TLS 1.3, SASL, API version negotiation, framing and correlation checks, on Linux, macOS and Windows, with or without TLS. The Rust cluster client (`src/kafka_client.rs`, `src/kafka_group.rs`) still routes requests, retries and keeps the producer and group state, and calls the channel for every request. The Vesper Kafka packages under [`../vesper`](../vesper) are listed below. Production uses the channel's connect, request, timeout and close operations. `@vesper/flux-client` and the channel's routing, producer, group and source-index operations run only in the tests and live checks described here. The Rust binding of the channel has two committed forms: `channel_binding.rs` for Linux, where the channel holds Pulse's epoll driver, and `channel_binding_poll.rs` for macOS and Windows.
 
 | Package | Scope |
 | --- | --- |
@@ -23,7 +23,7 @@ Warp and Aegis validate the path and broker identity before Flux verifies
 the handshake signature. No system trust store is loaded. The pinned
 constructors authenticate only the pinned leaf and key.
 
-`channel_connect` tries the resolved addresses in order under one TCP timeout, sets TCP_NODELAY, negotiates broker API versions and optionally performs SASL. TLS or Kafka setup failure closes the connection and returns the error without trying another peer.
+`channel_connect_pem` takes a PEM bundle of trust anchors, and `channel_connect_plain` carries Kafka without TLS (SASL still applies). `channel_set_timeout` changes the wait of one connection, as a group join needs. `channel_connect` tries the resolved addresses in order under one TCP timeout, sets TCP_NODELAY, negotiates broker API versions and optionally performs SASL. TLS or Kafka setup failure closes the connection and returns the error without trying another peer.
 
 `routes_new` creates a routing table that survives reconnects. After broker
 negotiation, `channel_wait_leaders` refreshes topic metadata until the expected

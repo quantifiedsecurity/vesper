@@ -22,12 +22,19 @@ const COMPOSED_ENV: &str = "VESPER_PORT_BUILDER_COMPOSED";
 /// when it is not set (Bazel puts the pinned one there).
 const WASMTIME_ENV: &str = "VESPER_WASMTIME";
 const WASMTIME_DEFAULT: &str = "wasmtime";
-/// The port the test builds (about 20 s on the component path).
-const PORT_CRATE: &str = "packages/vesper-aegis";
+/// Keep the relative paths in the port's Loom.toml valid inside the preopen.
+const PORT_PACKAGES: &[&str] = &[
+    "packages/vesper-aegis",
+    "packages/vesper-crypto",
+    "packages/vesper-vault",
+];
 const PORT_LIBRARY: &str = "aegis";
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const GUEST_WORK: &str = "/w";
-const GUEST_PACKAGE: &str = "/w/in";
+const GUEST_PACKAGE: &str = "/w/vesper-aegis";
+const STATUS_FILE: &str = "vesper_aegis.status";
+const BUILD_OK: &str = "export 0\nobject 0\n";
+const ELF_MAGIC: &[u8] = b"\x7fELF";
 /// The builder's heap, in 64 KiB pages (the port builder's setting).
 const HEAP_PAGES: &str = "131072";
 const HEAP_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
@@ -48,14 +55,14 @@ fn fresh(tag: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    let source = repo().join(PORT_CRATE);
+    let root = repo();
     let out = Command::new("cp")
         .arg("-rL")
-        .arg(&source)
-        .arg(d.join("in"))
+        .args(PORT_PACKAGES.iter().map(|p| root.join(p)))
+        .arg(&d)
         .status()
         .unwrap();
-    assert!(out.success());
+    assert!(out.success(), "copy port packages");
     d
 }
 
@@ -63,7 +70,7 @@ fn builder_args() -> Vec<String> {
     let object = format!("{GUEST_WORK}/{PORT_LIBRARY}.o");
     let iface = format!("{GUEST_WORK}/{PORT_LIBRARY}.iface");
     let binding = format!("{GUEST_WORK}/{PORT_LIBRARY}.binding");
-    let status = format!("{GUEST_WORK}/vesper_{PORT_LIBRARY}.status");
+    let status = format!("{GUEST_WORK}/{STATUS_FILE}");
     [
         "port-builder",
         GUEST_PACKAGE,
@@ -90,7 +97,14 @@ fn on_runner(builder: &[u8], tag: &str) -> PathBuf {
     };
     let report = run(core, &opts).expect("the builder runs");
     assert_eq!(report.exit, 0, "builder exit");
+    check_status(&dir);
     dir
+}
+
+// A declined build can exit successfully and put diagnostics at the object path.
+fn check_status(dir: &Path) {
+    let status = std::fs::read_to_string(dir.join(STATUS_FILE)).expect("builder status");
+    assert_eq!(status, BUILD_OK, "builder status in {}", dir.display());
 }
 
 fn read(dir: &Path, name: &str) -> Vec<u8> {
@@ -106,7 +120,7 @@ fn the_builder_object_is_deterministic_and_matches_the_component_path() {
     let bytes = std::fs::read(builder).unwrap();
     let first = on_runner(&bytes, "a");
     let object = read(&first, &format!("{PORT_LIBRARY}.o"));
-    assert!(object.len() > 1024, "object of {} bytes", object.len());
+    assert!(object.starts_with(ELF_MAGIC), "expected an ELF object");
     let second = on_runner(&bytes, "b");
     assert_eq!(object, read(&second, &format!("{PORT_LIBRARY}.o")));
 
@@ -131,6 +145,7 @@ fn the_builder_object_is_deterministic_and_matches_the_component_path() {
         .arg(composed);
     cmd.args(&builder_args()[1..]);
     assert!(cmd.status().unwrap().success());
+    check_status(&reference);
     for name in ["o", "iface", "binding"] {
         let file = format!("{PORT_LIBRARY}.{name}");
         assert_eq!(read(&first, &file), read(&reference, &file), "{file}");

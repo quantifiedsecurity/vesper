@@ -608,46 +608,39 @@ fn resolve_fixups(
     labels: &[Option<usize>],
     fixups: &[(usize, Fixup)],
 ) -> Result<(), AsmError> {
-    #[cfg(vesper_port)]
-    {
-        const FIXUP_OK: u64 = 0;
-        const FIXUP_ERR_UNBOUND: u64 = 1;
-        const FIXUP_STRIDE: usize = 3;
-        let label_words: Vec<u64> = labels
-            .iter()
-            .map(|o| o.map_or(u64::MAX, |v| v as u64))
-            .collect();
-        let mut fixup_words = Vec::with_capacity(fixups.len() * FIXUP_STRIDE);
-        for &(at, fix) in fixups {
-            let (l, is_call) = match fix {
-                Fixup::Jump(l) => (l, 0u64),
-                Fixup::Call(l) | Fixup::Func(l) => (l, 1u64),
-            };
-            fixup_words.push(at as u64);
-            fixup_words.push(is_call);
-            fixup_words.push(l.0 as u64);
-        }
-        let mut err_val = 0u64;
-        match crate::port_binding::program_resolve_fixups(
-            slots,
-            &label_words,
-            &fixup_words,
-            &mut err_val,
-        ) {
-            FIXUP_OK => Ok(()),
-            FIXUP_ERR_UNBOUND => Err(AsmError::UnboundLabel(err_val as usize)),
-            _ => Err(AsmError::JumpTooFar {
-                at: err_val as usize,
-            }),
-        }
+    const FIXUP_OK: u64 = 0;
+    const FIXUP_ERR_UNBOUND: u64 = 1;
+    const FIXUP_STRIDE: usize = 3;
+    let label_words: Vec<u64> = labels
+        .iter()
+        .map(|o| o.map_or(u64::MAX, |v| v as u64))
+        .collect();
+    let mut fixup_words = Vec::with_capacity(fixups.len() * FIXUP_STRIDE);
+    for &(at, fix) in fixups {
+        let (l, is_call) = match fix {
+            Fixup::Jump(l) => (l, 0u64),
+            Fixup::Call(l) | Fixup::Func(l) => (l, 1u64),
+        };
+        fixup_words.push(at as u64);
+        fixup_words.push(is_call);
+        fixup_words.push(l.0 as u64);
     }
-    #[cfg(not(vesper_port))]
-    {
-        resolve_fixups_reference(slots, labels, fixups)
+    let mut err_val = 0u64;
+    match crate::port_binding::program_resolve_fixups(
+        slots,
+        &label_words,
+        &fixup_words,
+        &mut err_val,
+    ) {
+        FIXUP_OK => Ok(()),
+        FIXUP_ERR_UNBOUND => Err(AsmError::UnboundLabel(err_val as usize)),
+        _ => Err(AsmError::JumpTooFar {
+            at: err_val as usize,
+        }),
     }
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 fn resolve_fixups_reference(
     slots: &mut [RawInsn],
     labels: &[Option<usize>],
@@ -760,27 +753,25 @@ mod resolve_fixups_differential {
     }
 }
 
-#[cfg(vesper_port)]
 fn core_value_fits_i32(v: u64) -> bool {
     crate::port::ffi::program_core_value_fits_i32(v)
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 fn core_value_fits_i32_reference(v: u64) -> bool {
     i32::try_from(v).is_ok()
 }
 
-#[cfg(vesper_port)]
 fn core_offset_fits_i16(v: u64) -> bool {
     crate::port::ffi::program_core_offset_fits_i16(v)
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 fn core_offset_fits_i16_reference(v: u64) -> bool {
     i16::try_from(v).is_ok()
 }
 
-#[cfg(all(test, vesper_port))]
+#[cfg(test)]
 mod core_range_differential {
     use super::*;
 

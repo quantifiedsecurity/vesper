@@ -97,7 +97,22 @@ use @vesper/check-data::util::{
     work_vectors,
 };
 use @vesper/check-data::world::{Bounds, SpanRow, World, bounds_new, constructor, is_copy_type};
-use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd, PT_MUTABLE, Pm, Pt};
+use @vesper/place-ir-lower::ast::{
+    Ast,
+    CALL_ARG_VALUE_OFFSET,
+    CALL_ARG_WORDS,
+    Cl,
+    Ex,
+    FnR,
+    Hd,
+    PATTERN_FIELD_VALUE_OFFSET,
+    PATTERN_FIELD_WORDS,
+    PT_MUTABLE,
+    Pm,
+    Pt,
+    STRUCT_FIELD_VALUE_OFFSET,
+    STRUCT_FIELD_WORDS,
+};
 use @vesper/place-ir::codes::{Lit, Pat};
 use self::traits::split_last_colon;
 use self::typecheck::{lookup_eop, sort_spans};
@@ -108,6 +123,9 @@ const U64_MAX: u64 = 18446744073709551615;
 // The deepest `+`/`-`/`&` chain an array index's bounds look through
 // (src/arrays/check.rs `array_index_bounds`).
 const INDEX_BOUNDS_DEPTH: u64 = 8;
+const ARRAY_SET_ARITY: u64 = 2;
+const DIVIDE_BYTE: u8 = 47;
+const REMAINDER_BYTE: u8 = 37;
 
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
@@ -337,11 +355,11 @@ fn xs(in a: Ast, i: u64) -> u64 {
 
 // The `i`th argument expression of a call row.
 fn call_arg(in a: Ast, e: Ex, i: u64) -> u64 {
-    xs(in a, e.b +% ((i *% 2) +% 1))
+    xs(in a, e.b +% ((i *% CALL_ARG_WORDS) +% CALL_ARG_VALUE_OFFSET))
 }
 
 fn call_pass(in a: Ast, e: Ex, i: u64) -> u8 {
-    wrapping_u8(xs(in a, e.b +% (i *% 2)))
+    wrapping_u8(xs(in a, e.b +% (i *% CALL_ARG_WORDS)))
 }
 
 // The root of a place (`Place::from_expr`): a name, or a field path of
@@ -461,14 +479,14 @@ fn fact_checked(k: K, op: u8, a: V, b: V) -> R {
         v_sub(a, b)
     } else if op == 42 {
         v_mul(a, b)
-    } else if op == 47 || op == 37 {
+    } else if op == DIVIDE_BYTE || op == REMAINDER_BYTE {
         if is_zero(b) {
             return R { st: R_DIVISION_BY_ZERO, v: v_zero() };
         }
         if a.big || b.big {
             return R { st: R_UNKNOWN, v: v_zero() };
         }
-        if op == 47 {
+        if op == DIVIDE_BYTE {
             some_v(v_div(a, b))
         } else if is_minus_one(b) {
             some_v(v_zero())
@@ -862,7 +880,7 @@ fn in_range(op: u8, k: K, x: OptV, y: OptV) -> bool {
         let r = fact_checked(k, op, x.v, y.v);
         return r.st != R_OVERFLOW && r.st != R_UNKNOWN;
     }
-    if op == 47 {
+    if op == DIVIDE_BYTE {
         return (y.has && !is_minus_one(y.v)) || (x.has && !v_eq(x.v, kind_min(k)));
     }
     false
@@ -901,7 +919,7 @@ fn bounds_in_range(op: u8, k: K, x: B, y: B) -> bool {
 // cannot be the kind's minimum.
 fn quotient_in_range(op: u8, k: K, x: B, y: B) -> bool {
     let minus_one = v_small(true, 1);
-    op == 47
+    op == DIVIDE_BYTE
         && ((y.has && (v_lt(minus_one, y.lo) || v_lt(y.hi, minus_one)))
             || (x.has && v_lt(kind_min(k), x.lo)))
 }
@@ -958,7 +976,7 @@ fn operand_bounds(in tables: FactTables, in fw: Fw, in a: Ast, id: u64) -> B {
         let hi = v_max(v_max(c0.v, c1.v), v_max(c2.v, c3.v));
         return bounds(lo, hi);
     }
-    if code == 47 && !x.lo.neg && v_lt(v_zero(), y.lo) && !x.hi.big && !y.hi.big {
+    if code == DIVIDE_BYTE && !x.lo.neg && v_lt(v_zero(), y.lo) && !x.hi.big && !y.hi.big {
         return bounds(v_div(x.lo, y.hi), v_div(x.hi, y.lo));
     }
     if spells(in tables, op, ">>")
@@ -986,7 +1004,7 @@ fn total_operation(
     left: B,
     right: u64,
 ) -> bool {
-    if op == 47 {
+    if op == DIVIDE_BYTE {
         return quotient_in_range(op, k, left, operand_bounds(in tables, in fw, in a, right));
     }
     fw.total_operands != 0
@@ -1366,7 +1384,8 @@ fn bind_pattern(in tables: FactTables, inout fw: Fw, in a: Ast, pid: u64, ty: u3
     }
     if p.kind == Pat::Constructor {
         for i in 0..p.n {
-            let sub = u64_at(in a.pxs, p.b +% ((i *% 2) +% 1));
+            let at = p.b +% (i *% PATTERN_FIELD_WORDS);
+            let sub = u64_at(in a.pxs, at +% PATTERN_FIELD_VALUE_OFFSET);
             bind_pattern(in tables, inout fw, in a, sub, NONE32);
         }
     }
@@ -1534,7 +1553,8 @@ fn pattern_names(in a: Ast, pid: u64, inout r#out: ChunkSeq[u32]) {
         }
     } else if p.kind == Pat::Constructor {
         for i in 0..p.n {
-            let sub = u64_at(in a.pxs, p.b +% ((i *% 2) +% 1));
+            let at = p.b +% (i *% PATTERN_FIELD_WORDS);
+            let sub = u64_at(in a.pxs, at +% PATTERN_FIELD_VALUE_OFFSET);
             pattern_names(in a, sub, inout r#out);
         }
     }
@@ -2473,7 +2493,8 @@ fn ev_kind(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) -> bool {
     }
     if e.kind == X_STRUCT {
         for i in 0..e.n {
-            let _n = ev(in tables, inout fw, in a, xs(in a, e.b +% ((i *% 2) +% 1)));
+            let at = e.b +% (i *% STRUCT_FIELD_WORDS);
+            let _n = ev(in tables, inout fw, in a, xs(in a, at +% STRUCT_FIELD_VALUE_OFFSET));
         }
         return false;
     }
@@ -2657,7 +2678,7 @@ fn ev_binary(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
         }
         return;
     }
-    if code == 47 || code == 37 {
+    if code == DIVIDE_BYTE || code == REMAINDER_BYTE {
         fw.total_operands = fw.total_operands +% 1;
         let _r = ev(in tables, inout fw, in a, e.c);
         fw.total_operands = fw.total_operands -% 1;
@@ -2671,7 +2692,7 @@ fn ev_binary(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
     if k.bits == 0 {
         return;
     }
-    if (code == 47 || code == 37) && !nonzero(in tables, in fw, in a, e.c) {
+    if (code == DIVIDE_BYTE || code == REMAINDER_BYTE) && !nonzero(in tables, in fw, in a, e.c) {
         let divisor = operand_bounds(in tables, in fw, in a, e.c);
         if !(divisor.has && (v_lt(v_zero(), divisor.lo) || divisor.hi.neg)) {
             primitive_failure(inout fw, e);
@@ -3097,7 +3118,7 @@ fn ev_call(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
             if fallible_seq_method(in tables, method, is_named(in tables, rt, k.chunk_seq)) {
                 primitive_failure(inout fw, e);
             }
-        } else if spells(in tables, method, "set") && e.n == 2 {
+        } else if spells(in tables, method, "set") && e.n == ARRAY_SET_ARITY {
             let n = array_len(in tables, rt);
             if n != 0 && !array_index_total(in tables, in fw, in a, call_arg(in a, e, 0), n) {
                 primitive_failure(inout fw, e);

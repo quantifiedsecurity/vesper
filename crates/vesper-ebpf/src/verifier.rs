@@ -3448,13 +3448,12 @@ enum Target {
     Stack { frame: u8, at: usize },
 }
 
-#[cfg(vesper_port)]
 #[allow(dead_code)]
 fn byte_mask(first: usize, n: usize) -> u8 {
     crate::port::ffi::verifier_byte_mask(first as u64, n as u64) as u8
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 #[allow(dead_code)]
 fn byte_mask_reference(first: usize, n: usize) -> u8 {
     let m: u16 = ((1u16 << n) - 1) << first;
@@ -3463,12 +3462,11 @@ fn byte_mask_reference(first: usize, n: usize) -> u8 {
 
 /// The kernel's rounding of a subprogram's stack depth (at least one
 /// granule of `STACK_DEPTH_ALIGN` bytes).
-#[cfg(vesper_port)]
 pub(crate) fn round_stack(d: u32) -> u32 {
     crate::port::ffi::verifier_round_stack(d as u64) as u32
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 pub(crate) fn round_stack_reference(d: u32) -> u32 {
     // Wraps like the kernel's u32 `round_up` (and the port), so the largest depths
     // do not trip overflow checks.
@@ -3477,7 +3475,6 @@ pub(crate) fn round_stack_reference(d: u32) -> u32 {
         .wrapping_mul(STACK_DEPTH_ALIGN)
 }
 
-#[cfg(vesper_port)]
 fn reg_or_null_tag_and_id(p: &RegType) -> (u64, u64) {
     const T_OTHER: u64 = 0;
     const T_MAP_VALUE_OR_NULL: u64 = 9;
@@ -3491,14 +3488,13 @@ fn reg_or_null_tag_and_id(p: &RegType) -> (u64, u64) {
     }
 }
 
-#[cfg(vesper_port)]
 #[allow(dead_code)]
 fn is_or_null(p: &RegType) -> bool {
     let (tag, _) = reg_or_null_tag_and_id(p);
     crate::port::ffi::verifier_reg_is_or_null(tag)
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 #[allow(dead_code)]
 fn is_or_null_reference(p: &RegType) -> bool {
     matches!(
@@ -3507,14 +3503,13 @@ fn is_or_null_reference(p: &RegType) -> bool {
     )
 }
 
-#[cfg(vesper_port)]
 #[allow(dead_code)]
 fn null_id(p: &RegType) -> u32 {
     let (tag, id) = reg_or_null_tag_and_id(p);
     crate::port::ffi::verifier_reg_null_id(tag, id) as u32
 }
 
-#[cfg(any(test, not(vesper_port)))]
+#[cfg(test)]
 #[allow(dead_code)]
 fn null_id_reference(p: &RegType) -> u32 {
     match *p {

@@ -9,7 +9,7 @@ pub const QUOTATION_INTERFACE: &str = "vesper:forge-quote/quotation@0.1.0";
 pub const WIT_SOURCE: &str = include_str!("../wit/forge-quote/quotation.wit");
 
 /// Longest accepted macro entry-point name, in bytes.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const MAX_ENTRY_BYTES: usize = 256;
 /// Most arguments one invocation may carry.
 const MAX_ARGUMENTS: usize = 64;
@@ -18,42 +18,42 @@ const CHECKED_TEXT_WORK_PER_BYTE: usize = 2;
 /// Work units charged per byte of packed guest text (bounds, UTF-8, copy).
 const PACKED_TEXT_WORK_PER_BYTE: usize = 4;
 /// The one multi-character punctuation token (path separator).
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const PATH_SEPARATOR: &str = "::";
 /// Last ASCII control byte, which JSON strings must escape.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const LAST_ASCII_CONTROL: u8 = 0x1f;
 /// UTF-16 high (leading) surrogate code units.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const HIGH_SURROGATES: std::ops::RangeInclusive<u16> = 0xd800..=0xdbff;
 /// UTF-16 low (trailing) surrogate code units.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const LOW_SURROGATES: std::ops::RangeInclusive<u16> = 0xdc00..=0xdfff;
 /// Introduces a `\uXXXX` escape inside a string literal.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const UNICODE_ESCAPE_PREFIX: &[u8] = b"\\u";
 /// Hex digits in a `\uXXXX` escape.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const UNICODE_ESCAPE_DIGITS: usize = 4;
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const HEX_PREFIX: &str = "0x";
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const HEX_RADIX: u64 = 16;
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const DECIMAL_RADIX: u64 = 10;
 /// VFQI/schema1 fixed bytes: magic (4), schema version (4), macro kind (1),
 /// slot count (4), argument count (4) and the entry's length prefix (4).
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const VFQI_HEADER_BYTES: usize = 21;
 /// VFQI/schema1 length prefix of each string.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const VFQI_STRING_PREFIX_BYTES: usize = 4;
 /// VFQI/schema1 fixed bytes per slot: category (1) and token count (4).
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const VFQI_SLOT_BYTES: usize = 5;
 /// VFQI/schema1 fixed bytes per token: kind, delimiter, span and the text's
 /// length prefix.
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 const VFQI_TOKEN_BYTES: usize = 19;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MacroKind {
@@ -196,12 +196,8 @@ impl Limits {
             }
             Ok(())
         }
-        #[cfg(not(vesper_port))]
-        {
-            self.validate_ref()
-        }
     }
-    #[cfg(any(not(vesper_port), test))]
+    #[cfg(test)]
     fn validate_ref(self) -> Result<(), Error> {
         let a = self.fields();
         let b = Self::HARD.fields();
@@ -236,8 +232,6 @@ impl Limits {
         }
         #[cfg(vesper_port)]
         let entry_ok = crate::binding::quote_check_entry(&inv.entry);
-        #[cfg(not(vesper_port))]
-        let entry_ok = check_entry_ref(&inv.entry);
         if !entry_ok {
             return Err(Error::Entry);
         }
@@ -529,19 +523,11 @@ pub fn valid_token(kind: TokenKind, text: &str) -> bool {
             {
                 crate::binding::quote_valid_int(text)
             }
-            #[cfg(not(vesper_port))]
-            {
-                valid_int(text)
-            }
         }
         TokenKind::Punct => {
             #[cfg(vesper_port)]
             {
                 crate::binding::quote_valid_punct(text)
-            }
-            #[cfg(not(vesper_port))]
-            {
-                valid_punct(text)
             }
         }
         TokenKind::Open(d) => {
@@ -563,14 +549,10 @@ pub fn valid_token(kind: TokenKind, text: &str) -> bool {
             {
                 crate::binding::quote_valid_string(text)
             }
-            #[cfg(not(vesper_port))]
-            {
-                valid_string(text)
-            }
         }
     }
 }
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn valid_punct(text: &str) -> bool {
     text == PATH_SEPARATOR
         || (text.len() == 1
@@ -580,7 +562,7 @@ fn valid_punct(text: &str) -> bool {
                 b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'@' | b'_'
             ))
 }
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn valid_string(s: &str) -> bool {
     let b = s.as_bytes();
     if b.first() != Some(&b'"') || b.last() != Some(&b'"') || b.len() < 2 {
@@ -628,7 +610,7 @@ fn valid_string(s: &str) -> bool {
     }
     i == b.len() - 1
 }
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn hex4(b: &[u8], at: usize) -> Option<u16> {
     let digits = b.get(at..at.checked_add(UNICODE_ESCAPE_DIGITS)?)?;
     let mut n = 0u16;
@@ -643,7 +625,7 @@ fn hex4(b: &[u8], at: usize) -> Option<u16> {
     Some(n)
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn valid_int(text: &str) -> bool {
     if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return false;
@@ -699,13 +681,9 @@ pub fn invocation_size(inv: &Invocation) -> Result<usize, Error> {
         }
         usize::try_from(total).map_err(|_| Error::Budget(Resource::Invocation))
     }
-    #[cfg(not(vesper_port))]
-    {
-        invocation_size_ref(inv)
-    }
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn invocation_size_ref(inv: &Invocation) -> Result<usize, Error> {
     let mut n = add(VFQI_HEADER_BYTES, inv.entry.len(), Resource::Invocation)?;
     for arg in &inv.args {
@@ -728,7 +706,7 @@ fn invocation_size_ref(inv: &Invocation) -> Result<usize, Error> {
     Ok(n)
 }
 
-#[cfg(any(not(vesper_port), test))]
+#[cfg(test)]
 fn check_entry_ref(entry: &str) -> bool {
     !entry.is_empty() && entry.len() <= MAX_ENTRY_BYTES && !entry.chars().any(char::is_control)
 }
