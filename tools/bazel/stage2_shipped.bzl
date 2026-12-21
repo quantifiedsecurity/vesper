@@ -8,15 +8,13 @@ does, with no Rust compiler in the loop:
    (all of them, including package C sources, headers and objects) into
    the action's sandbox as regular files, for the WASI preopen.
 2. The Stage 2 exe builder (//:exe_builder, @vesper/exe-builder) writes the
-   package's object under the pinned wasmtime CLI in the phases of
-   `stage2::build_executable` (#2931), and parks its link plan (`.vsys`
-   libraries and package objects, #2918) beside it.
+   package's object under the pinned wasmtime CLI in phases, and parks its
+   link plan (`.vsys` libraries and package objects) beside it.
 3. The host links the object and the plan's inputs with MSVC on Windows
    or the C compiler driver on Unix.
 
 This target is `manual`, so wildcard builds skip it; `//:vesper_shipped` depends on it.
-The action reports failed phases and refused definitions. The executable
-integration test uses the same shipping driver.
+The action reports failed phases and refused definitions.
 """
 
 load("//tools/bazel:stage2_port_builder.bzl", "STAGE2_ENV")

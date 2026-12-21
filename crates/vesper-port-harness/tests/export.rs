@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use vesper_port_harness::stage2::backend::Backend;
 
-#[path = "stage2_executable/compilers.rs"]
+#[path = "support/compilers.rs"]
 mod compilers;
-#[path = "stage2_executable/foreign_object.rs"]
+#[path = "support/foreign_object.rs"]
 mod foreign_object;
 
 use compilers::qualified_compilers;

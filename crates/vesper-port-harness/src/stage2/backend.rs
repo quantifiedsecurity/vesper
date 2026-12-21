@@ -98,26 +98,6 @@ impl Backend {
         }
         Ok(())
     }
-
-    /// The builder and the executable it produces must both be independent
-    /// of the shim. In particular, check the CLI's static link inputs.
-    pub(super) fn verify_link_plan(self, plan: &[super::ExeLinkInput]) -> Result<(), String> {
-        if self == Self::Sh7 {
-            for input in plan {
-                let name = match input {
-                    super::ExeLinkInput::Library { name, .. } => name.as_str(),
-                    super::ExeLinkInput::Object(path) => path
-                        .file_name()
-                        .and_then(|file| file.to_str())
-                        .ok_or_else(|| format!("invalid link input {}", path.display()))?,
-                };
-                if name.to_ascii_lowercase().contains(component::CRANELIFT) {
-                    return Err(format!("SH7 link plan depends on Cranelift: {name}"));
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 /// What the builder did with one library's object.
@@ -247,32 +227,6 @@ mod tests {
     fn only_sh7_forbids_all_reference_fallbacks() {
         assert!(Backend::Sh7.forbids_fallback());
         assert!(!Backend::Cranelift.forbids_fallback());
-    }
-
-    #[test]
-    fn sh7_refuses_linking_the_shim_by_library_name_or_object_path() {
-        use super::super::ExeLinkInput;
-        let c = ExeLinkInput::Library {
-            name: "c".into(),
-            statically: false,
-        };
-        Backend::Sh7.verify_link_plan(&[c]).unwrap();
-        for input in [
-            ExeLinkInput::Library {
-                name: "vesper_cranelift_sys".into(),
-                statically: true,
-            },
-            ExeLinkInput::Object("lib/vesper_cranelift_sys.lib".into()),
-        ] {
-            let plan = [input];
-            assert!(
-                Backend::Sh7
-                    .verify_link_plan(&plan)
-                    .unwrap_err()
-                    .contains("vesper_cranelift_sys")
-            );
-            Backend::Cranelift.verify_link_plan(&plan).unwrap();
-        }
     }
 
     fn sample() -> Coverage {

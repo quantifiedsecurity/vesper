@@ -1,5 +1,5 @@
-//! SH7 native CLI and independent reference shared by the executable and
-//! export ABI differentials. A renamed copy of the reference is not a candidate.
+//! SH7 native CLI and independent reference of the export ABI
+//! differential. A renamed copy of the reference is not a candidate.
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 

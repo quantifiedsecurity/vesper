@@ -815,7 +815,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cli",
-        "the Rust-free `vesper` (#2831): crates/vesper-port-harness/tests/stage2_executable.rs `stage2_builds_the_rust_free_vesper` builds it natively with //:vesper-exe-builder.wasm and meters its refused definitions until it links (the exe builder's front end traps on it since its `build` carries the compiler, #2931); `rust_free_vesper_build_matches_rust` runs its `build` from //:vesper-cli.wasm (#2918)",
+        "the Rust-free `vesper` (#2831): //:vesper_shipped_stage2 and `aspect ci sh7-qualification -- candidate` build it natively with the exe builder, and the tests/cli replays run it",
     ),
     (
         "vesper-verified-input",
@@ -983,7 +983,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-exe-builder",
-        "`vesper build`'s object for a package's `main` as one program: Stage 2 builds it into //:vesper-exe-builder.wasm (tools/bazel/stage2_port_builder.bzl), composed with the Cranelift component; crates/vesper-port-harness/tests/stage2_executable.rs links its objects and compares them and the executables with the Rust CLI's (#2752)",
+        "`vesper build`'s object for a package's `main` as one program: Stage 2 builds it into //:vesper-exe-builder.wasm (tools/bazel/stage2_port_builder.bzl), composed with the Cranelift component; //:vesper_shipped_stage2 links the CLI with it, and the tests/cli/stage2-exe-* replays check the objects and executables `vesper build` writes",
     ),
     (
         "vesper-port-builder",

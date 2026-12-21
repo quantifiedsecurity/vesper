@@ -52,7 +52,7 @@
 #[allow(dead_code)]
 #[path = "support/corpus_shard.rs"]
 mod corpus_shard;
-#[path = "stage2_executable/foreign_object.rs"]
+#[path = "support/foreign_object.rs"]
 mod foreign_object;
 #[path = "stage2_builder/port_object.rs"]
 mod port_object;

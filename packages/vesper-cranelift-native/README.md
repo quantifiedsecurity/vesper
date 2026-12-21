@@ -28,7 +28,6 @@ Set these variables to absolute paths before running `aspect ci flip-gate -- sh7
 | --- | --- |
 | `VESPER_PORT_BUILDER` | `target/sh7/vesper-port-builder.wasm` |
 | `VESPER_EXE_BUILDER` | `target/sh7/vesper-exe-builder.wasm` |
-| `VESPER_STAGE2_CLI` | `target/sh7/vesper-cli.wasm` |
 | `VESPER_PORT_COMPILER` | Independent reference compiler |
 | `VESPER_PUBLISHED_STAGE2` | Published native Stage 2 CLI for three-way package JIT comparisons |
 | `VESPER_LEAN` | Lean 4.35.0 |

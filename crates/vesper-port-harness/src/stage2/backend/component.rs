@@ -3,7 +3,7 @@
 //! such as the compiler's table of names for generating WIT.
 use wasmparser::{ComponentAlias, ComponentExternalKind, ExternalKind, Parser, Payload};
 
-pub(super) const CRANELIFT: &str = "cranelift";
+const CRANELIFT: &str = "cranelift";
 const VCL_WIT: &str = "vcl-";
 const VCL_C: &str = "vcl_";
 const COMMAND: &str = "wasi:cli/run@0.2.0";

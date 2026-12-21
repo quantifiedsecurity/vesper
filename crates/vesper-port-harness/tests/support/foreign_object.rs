@@ -1,5 +1,5 @@
 //! Check the actual link boundary independently of instruction selection,
-//! layout and local symbol names for port objects and recording-linker builds.
+//! layout and local symbol names for port objects.
 use object::{
     Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSymbol, RelocationTarget,
     SectionKind,
