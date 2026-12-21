@@ -246,6 +246,33 @@ fn count[k: clock](ticks: u64) -> u64 {
 }
 
 #[test]
+fn force_tick_checks_the_visible_parameters_clock() {
+    const CLOCK_MISMATCH: &str = "E1598";
+    let check = |body: &str| {
+        Source::new(&format!(
+            "fn read[k: clock, j: clock](v: Later[k, u64]) -> u64 {{ {body} }}
+             pub fn main() -> u64 {{ 42 }}"
+        ))
+        .codes()
+    };
+    for body in ["force_tick[j](v)", "force_tick[j](sink v)"] {
+        let (ok, codes) = check(body);
+        assert!(
+            !ok && codes.iter().any(|code| code == CLOCK_MISMATCH),
+            "{body}: {codes:?}"
+        );
+    }
+    for body in [
+        "force_tick[k](v)",
+        "let v = delay[j](42u64); force_tick[j](v)",
+        "let f = |v: Later[j, u64]| force_tick[j](v); f(delay[j](42u64))",
+    ] {
+        let (ok, codes) = check(body);
+        assert!(ok && codes.is_empty(), "{body}: {codes:?}");
+    }
+}
+
+#[test]
 fn postconditions_on_success_do_not_hide_overflow() {
     // The wrapping result is correct on every continuing path in all six
     // programs. Only the tighter bounds exclude every possible failure.

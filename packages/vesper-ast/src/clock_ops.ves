@@ -444,6 +444,11 @@ fn local_callee(in a: Ast, op: ExprNode) -> bool {
     if parameter_named(in a, f.params, op.a) {
         return true;
     }
+    locally_bound(in a, op)
+}
+
+// A local binding hides a same-named function parameter or declaration.
+fn locally_bound(in a: Ast, op: ExprNode) -> bool {
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, n32(i));
         if !encloses(e, op) {
@@ -494,6 +499,35 @@ fn local_callee(in a: Ast, op: ExprNode) -> bool {
         }
     }
     false
+}
+
+// Check rigid clock arguments before generic substitution, including
+// functions which never get instantiated. Leave inferred operands to typing.
+fn forced_parameter(in a: Ast, f: FnNode, call: ExprNode, clock: u32) -> Option[Problem] {
+    if list_len(in a, call.c) != 1 {
+        return Option::None;
+    }
+    let arg = a.args.at(w(list_at(in a, call.c, 0)))?;
+    let value = expr_at(in a, arg.expr);
+    if value.kind != EX_NAME {
+        return Option::None;
+    }
+    for i in 0..list_len(in a, f.params) {
+        let param = a.params.at(w(list_at(in a, f.params, i)))?;
+        if param.name != value.a {
+            continue;
+        }
+        let ty = type_at(in a, param.ty);
+        if ty.kind == TYPE_NAMED
+            && spells(in a, ty.a, in LATER_TYPE_NAME)
+            && list_len(in a, ty.b) == LATER_ARITY
+            && type_name(in a, list_at(in a, ty.b, 0)) != clock
+            && !locally_bound(in a, value)
+        {
+            return failure(Reason::DifferentClock, value.start, value.end);
+        }
+    }
+    Option::None
 }
 
 // Check the instantaneous part of the step graph. A call to a visiting
@@ -721,6 +755,12 @@ pub fn clock_calls(inout a: Ast) -> Option[Problem] {
             && (name != OPEN || !fresh_ghost_clock(in a, f, call, clock.a))
         {
             return failure(Reason::GhostForce, call.start, call.end);
+        }
+        if name == OPEN {
+            let problem = forced_parameter(in a, f, call, clock.a);
+            if problem.is_some() {
+                return problem;
+            }
         }
         if name == DRIVE {
             match step_driver_sinks(in a, f, call, clock.a) {

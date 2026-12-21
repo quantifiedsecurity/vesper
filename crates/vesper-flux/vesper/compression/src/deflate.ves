@@ -211,36 +211,15 @@ struct Tree {
     longest: u64,
 }
 
-// Canonical order is by code length, then symbol. Track unused slots at
-// each depth to reject oversubscribed and incomplete trees before decoding.
-fn tree(in lengths: Slice[u64], single_ok: bool, empty_ok: bool) -> Tree
-    eff [Fail[CompressionError]] {
-    // A u64 offset for every length from zero through CODE_BITS.
-    region starts(cap = 128) {
-        canonical_tree[starts: Region](in lengths, single_ok, empty_ok)
-    }
-}
-
-fn canonical_tree[r: Region](in lengths: Slice[u64], single_ok: bool, empty_ok: bool) -> Tree
-    eff [r: Region, Fail[CompressionError]] {
-    let mut counts = ChunkSeq::new[u64]();
-    counts.resize(CODE_BITS +% 1, 0);
-    let mut longest: u64 = 0;
-    for i in 0..lengths.len() {
-        let width = lengths.try_get(i).unwrap_or(0);
-        if width > CODE_BITS {
-            Fail::raise(CompressionError::CorruptBatch);
-        }
-        if width > longest {
-            longest = width;
-        }
-        let count = counts.try_get(width).unwrap_or(0);
-        let _ = counts.try_set(width, count +% 1);
-    }
+fn symbol_offsets(
+    in counts: Slice[u64],
+    longest: u64,
+    single_ok: bool,
+    empty_ok: bool,
+) -> (ChunkSeq[u64], u64) eff [Fail[CompressionError]] {
     let mut slots: u64 = 1;
 
-    let mut offsets = r.seq[u64]();
-    offsets.reserve_exact(CODE_BITS +% 1);
+    let mut offsets = ChunkSeq::with_capacity[u64](CODE_BITS +% 1);
     offsets.push(0);
     let mut n: u64 = 0;
     for width in 1..longest +% 1 {
@@ -257,6 +236,29 @@ fn canonical_tree[r: Region](in lengths: Slice[u64], single_ok: bool, empty_ok: 
     if slots > 0 && !exceptional {
         Fail::raise(CompressionError::CorruptBatch);
     }
+    (offsets, n)
+}
+
+// Canonical order is by code length, then symbol. Track unused slots at
+// each depth to reject oversubscribed and incomplete trees before decoding.
+fn tree(in lengths: Slice[u64], single_ok: bool, empty_ok: bool) -> Tree
+    eff [Fail[CompressionError]] {
+    let mut counts = ChunkSeq::new[u64]();
+    counts.resize(CODE_BITS +% 1, 0);
+    let mut longest: u64 = 0;
+    for i in 0..lengths.len() {
+        let width = lengths.try_get(i).unwrap_or(0);
+        if width > CODE_BITS {
+            Fail::raise(CompressionError::CorruptBatch);
+        }
+        if width > longest {
+            longest = width;
+        }
+        let count = counts.try_get(width).unwrap_or(0);
+        let _ = counts.try_set(width, count +% 1);
+    }
+    let (starts, n) = symbol_offsets(in counts.as_slice(), longest, single_ok, empty_ok);
+    let mut offsets = starts;
     let mut symbols = ChunkSeq::new[u64]();
     symbols.resize(n, 0);
     for i in 0..lengths.len() {
@@ -308,25 +310,19 @@ fn order(i: u64) -> u64 {
     }
 }
 
-fn fixed_trees() -> (Tree, Tree) eff [Fail[CompressionError]] {
-    // FIXED_SYMBOLS and FIXED_DISTANCE_SYMBOLS lengths, eight bytes each.
-    region widths(cap = 2560) {
-        fixed_width_trees[widths: Region]()
-    }
-}
-
-fn fixed_width_trees[r: Region]() -> (Tree, Tree) eff [r: Region, Fail[CompressionError]] {
-    let mut lengths = r.seq[u64]();
-    lengths.reserve_exact(FIXED_SYMBOLS);
+fn fixed_lengths() -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut lengths = ChunkSeq::with_capacity[u64](FIXED_SYMBOLS);
     for i in 0..FIXED_SYMBOLS {
         let (_, width) = fixed_code(i);
         lengths.push(width);
     }
-    let mut distances = r.seq[u64]();
-    distances.reserve_exact(FIXED_DISTANCE_SYMBOLS);
-    for i in 0..FIXED_DISTANCE_SYMBOLS {
-        distances.push(FIXED_DISTANCE_BITS);
-    }
+    let mut distances = ChunkSeq::new[u64]();
+    distances.resize(FIXED_DISTANCE_SYMBOLS, FIXED_DISTANCE_BITS);
+    (lengths, distances)
+}
+
+fn fixed_trees() -> (Tree, Tree) eff [Fail[CompressionError]] {
+    let (lengths, distances) = fixed_lengths();
     (tree(in lengths.as_slice(), false, false), tree(in distances.as_slice(), false, false))
 }
 

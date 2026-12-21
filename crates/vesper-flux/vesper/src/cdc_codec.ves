@@ -293,64 +293,17 @@ pub fn cluster_layout_uniform_bins(workers: u64) -> ChunkSeq[u8] {
     owner
 }
 
-pub fn cluster_schedule_push_steps(
-    from_workers: u64,
-    in from_owner: Slice[u8],
-    has_last: bool,
-    last_barrier: u64,
-    after: u64,
-    m: u64,
-    per_step: u64,
-    interval: u64,
-    max_workers: u64,
-) -> ChunkSeq[u8] eff [Fail[ClErr]] {
-    // One u64 key and one u8 layout entry for each of the 256 bins.
-    region schedule(cap = 2304) {
-        schedule_moves[schedule: Region](
-            from_workers,
-            in from_owner,
-            has_last,
-            last_barrier,
-            after,
-            m,
-            per_step,
-            interval,
-            max_workers,
-        )
-    }
-}
-
-fn schedule_moves[r: Region](
-    from_workers: u64,
-    in from_owner: Slice[u8],
-    has_last: bool,
-    last_barrier: u64,
-    after: u64,
-    m: u64,
-    per_step: u64,
-    interval: u64,
-    max_workers: u64,
-) -> ChunkSeq[u8] eff [r: Region, Fail[ClErr]] {
-    if m == 0 || m > max_workers {
-        Fail::raise(ClErr::Workers);
-    }
-    if (has_last && last_barrier >= after) || from_workers == m {
-        Fail::raise(ClErr::RescaleSchedule);
-    }
-    let target = cluster_layout_uniform_bins(m);
-
-    let mut keys = r.seq[u64]();
-    keys.reserve_exact(CLUSTER_BINS);
-    let mut moved_len: u64 = 0;
+// Sort moved bins by source worker, destination worker and bin number.
+fn ordered_moves(in from_owner: Slice[u8], in target: Slice[u8]) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::with_capacity[u64](CLUSTER_BINS);
     for b in 0..CLUSTER_BINS {
         let fo = widen_u64(byte_at(in from_owner, b));
-        let to = widen_u64(byte_at(in target.as_slice(), b));
+        let to = widen_u64(byte_at(in target, b));
         if fo != to {
             keys.push((fo << SHIFT_16) | (to << SHIFT_8) | b);
-            moved_len = moved_len +% 1;
         }
     }
-    for i in 1..moved_len {
+    for i in 1..keys.len() {
         let key = match keys.try_get(i) {
             Option::Some(v) => v,
             Option::None => 0,
@@ -369,6 +322,38 @@ fn schedule_moves[r: Region](
         }
         let _ = keys.try_set(j, key);
     }
+    keys
+}
+
+fn initial_layout(in from_owner: Slice[u8]) -> ChunkSeq[u8] {
+    let mut layout = ChunkSeq::with_capacity[u8](CLUSTER_BINS);
+    for b in 0..CLUSTER_BINS {
+        layout.push(byte_at(in from_owner, b));
+    }
+    layout
+}
+
+pub fn cluster_schedule_push_steps(
+    from_workers: u64,
+    in from_owner: Slice[u8],
+    has_last: bool,
+    last_barrier: u64,
+    after: u64,
+    m: u64,
+    per_step: u64,
+    interval: u64,
+    max_workers: u64,
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    if m == 0 || m > max_workers {
+        Fail::raise(ClErr::Workers);
+    }
+    if (has_last && last_barrier >= after) || from_workers == m {
+        Fail::raise(ClErr::RescaleSchedule);
+    }
+    let target = cluster_layout_uniform_bins(m);
+
+    let keys = ordered_moves(in from_owner, in target.as_slice());
+    let moved_len = keys.len();
     let chunk = if per_step == 0 {
         if moved_len > 1 { moved_len } else { 1 }
     } else {
@@ -384,11 +369,7 @@ fn schedule_moves[r: Region](
         }
         covered = next_covered;
     }
-    let mut layout = r.seq[u8]();
-    layout.reserve_exact(CLUSTER_BINS);
-    for b in 0..CLUSTER_BINS {
-        layout.push(byte_at(in from_owner, b));
-    }
+    let mut layout = initial_layout(in from_owner);
     let layout_workers = if from_workers > m { from_workers } else { m };
     let step_bytes = (STEP_META_BYTES +% CLUSTER_BINS);
     let mut r#out = ChunkSeq::with_capacity[u8]((count *% step_bytes));
