@@ -2,15 +2,24 @@
 
 load("./lib/native-package.axl", "package_compiler")
 load("./lib/process.axl", "command", "scratch_dir")
+load("./lib/wasm-probe.axl", "EXPECT", "REFUSED_TAG", "parse_probe")
 
 _PROBES = "/tests/wasm-probes/package-io/stage2_source_contracts/"
-_REJECTIONS = {
-    "region-grade-invalid": "E1594",
-    "quotient-invalid": "E1598",
-    "quotient-leak": "E1598",
-    "unused-leak": "E1598",
-    "struct-quotient-projection-invalid": "E1598",
-}
+_NATIVE_STACK = "pub fn main() -> u64 eff [Stack @ <= 31] { 7 }"
+
+def _exercise(ctx, work, cli, path, source, expected, errors):
+    ctx.std.fs.write(work + "/" + path, source)
+    for action in ["check", "run"]:
+        child = command(ctx, cli[0], cli[1:] + [action, path], work)
+        result = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+        if errors:
+            ok = result.status.code == 1 and all([code in result.stderr for code in errors])
+        else:
+            ok = result.status.code == 0 and (action == "check" or result.stdout.strip() == expected)
+        if not ok:
+            fail("%s %s expected %s, got exit %s: %s %s" % (
+                action, path, errors or expected, result.status.code, result.stdout, result.stderr,
+            ))
 
 def _run(ctx):
     root = ctx.std.env.aspect_root_dir()
@@ -20,22 +29,35 @@ def _run(ctx):
         compiler.wasmtime, "run", "--allow-precompiled", "--dir", ".::.",
         "--argv0", "vesper", compiler.cli,
     ]
-    for name, code in _REJECTIONS.items():
+    cases = sorted([
+        entry.path.rsplit("/", 1)[-1]
+        for entry in ctx.std.fs.read_dir(root + _PROBES)
+        if entry.path.endswith(".probe")
+    ])
+    if not cases:
+        fail("No source contract probes found")
+    for case in cases:
+        source = ctx.std.fs.read_to_string(root + _PROBES + case)
+        probe = parse_probe(source)
+        if bool(probe[EXPECT]) == bool(probe[REFUSED_TAG]):
+            fail("Expected either a value or a rejection in " + case)
+        name = case.removesuffix(".probe")
+        _exercise(ctx, work, cli, name + ".ves", source, probe[EXPECT], probe[REFUSED_TAG])
+    # The verified Unix calling convention needs 32 bytes for a leaf.
+    failure = ["source verification failed"]
+    _exercise(ctx, work, cli, "native-stack.ves", _NATIVE_STACK, None, failure)
+    # Source-level checks cannot discharge a separate proof or native ceiling.
+    for name in ["quotient", "handler-stack", "region-grade"]:
         source = ctx.std.fs.read_to_string(root + _PROBES + name + ".probe")
-        path = name + ".ves"
-        ctx.std.fs.write(work + "/" + path, source)
-        for action in ["check", "run"]:
-            child = command(ctx, cli[0], cli[1:] + [action, path], work)
-            result = child.stdout("piped").stderr("piped").spawn().wait_with_output()
-            if result.status.code != 1 or code not in result.stderr:
-                fail("%s %s expected rejection %s, got exit %s: %s %s" % (
-                    action, name, code, result.status.code, result.stdout, result.stderr,
-                ))
+        mixed = source + "\nfn bad(x: bool) -> bool ensures result == x { !x }\n"
+        _exercise(ctx, work, cli, name + "-proof.ves", mixed, None, failure)
+        leaf = _NATIVE_STACK.replace("pub fn main", "fn leaf")
+        _exercise(ctx, work, cli, name + "-stack.ves", source + "\n" + leaf, None, failure)
 
 source_contract_diagnostics = task(
     kind = "test-source-contract-diagnostics",
     group = ["acceptance"],
-    summary = "Check grade and quotient diagnostics during source rejection",
+    summary = "Check source contract probe results and diagnostics",
     implementation = _run,
     args = {
         "compiler": args.string(description = "Path to the native vesper executable"),

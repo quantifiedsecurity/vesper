@@ -23,6 +23,7 @@ use @vesper/driver::{
     cmd_check,
     cmd_emit,
     cmd_jit,
+    cmd_run,
     exclusive,
     has,
     is,
@@ -240,6 +241,32 @@ pub fn load_input(
     load_with_proofs(inout s, in o, inout source, inout package, inout proofs)
 }
 
+// Only check and run can use the source-level checker for ungraded
+// quotients and handler grades outside the native verifier's fragment.
+fn source_contracts_checked(in bytes: Slice[u8]) -> bool {
+    if @vesper/verify-source::boolean_contract::requires_source_proof(in bytes) {
+        return false;
+    }
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut lowered = lower_source(in text.as_str());
+    if lowered.p.t.limited || !lowered.p.d.code.is_empty() || lowered.desync != 0 {
+        return false;
+    }
+    if !@vesper/ast::contracts::ungraded_quotient(in lowered.ast)
+        && !(@vesper/ast::resource_grades::source_handler_grades(in lowered.ast)
+            && @vesper/verify-source::boolean_contract::outside_native_fragment(
+                in text.as_str(),
+                DEFAULT_SEARCH_BUDGET,
+            ))
+    {
+        return false;
+    }
+    @vesper/ast::contracts::elaborate(inout lowered.ast).is_none()
+}
+
 // A rejected proof stays rejected. Recover an independent source diagnostic
 // only when the complete file parses and the contract checker has a finding.
 fn rejected_source(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
@@ -319,7 +346,11 @@ fn load_with_proofs(
                 if let Option::Some(message) = rejected_source(in source.as_slice()) {
                     return error(in message.as_slice());
                 }
-                return error(in VERIFICATION_FAILED.as_bytes());
+                if !(o.command == cmd_check() || o.command == cmd_run())
+                    || !source_contracts_checked(in source.as_slice())
+                {
+                    return error(in VERIFICATION_FAILED.as_bytes());
+                }
             },
             Preparation::OrdinarySource => {},
         }

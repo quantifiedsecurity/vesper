@@ -143,6 +143,42 @@ def _generator_sources(ctx, root, cli, component, runtime):
                     fail("%s: %s with %s returned %s" % (name, action, flags, result))
         ctx.std.io.stdout.write(name + ": source evaluator and JIT agree\n")
 
+# Compare the entire word before the process exit code truncates it.
+_WORDS = """fn signed(word: u64) -> i64 {
+    wrapping_i64(word)
+}
+fn unsigned(value: i64) -> u64 {
+    wrapping_u64(value)
+}
+fn check_word(word: u64) -> bool {
+    let value = signed(word);
+    unsigned(value) == word && (value < 0) == (word >= 9223372036854775808)
+}
+
+pub fn main() -> u64 {
+    if check_word(0) && check_word(9223372036854775807)
+        && check_word(9223372036854775808) && check_word(18446744073709551615) {
+        42
+    } else {
+        0
+    }
+}
+"""
+
+def _word_conversions(ctx, root, cli, component):
+    fs = ctx.std.fs
+    loops = root + "/tests/vesper/for_sequences/generator_resumes_through_branches_and_loops.ves"
+    for name, body, expected in [("loops", fs.read_to_string(loops), 55), ("words", _WORDS, _EXPECTED)]:
+        work = scratch_dir(ctx, "stream-" + name + "-")
+        fs.create_dir_all(work + "/case/src")
+        file = work + "/case/src/lib.ves"
+        fs.write(file, body)
+        if capture(ctx, cli, ["run", file], work).strip() != str(expected):
+            fail(name + ": unexpected evaluator result")
+        for optimize in [True, False]:
+            _native(ctx, cli, work, file, True, component, expected, optimize)
+        ctx.std.io.stdout.write(name + ": evaluator and both verified optimization modes agree\n")
+
 def _parity(ctx):
     if len(ctx.args.tool_args) not in (1, 2):
         fail("Pass the shipped Linux CLI and optionally a rebuilt CLI component for verified builds")
@@ -157,6 +193,7 @@ def _parity(ctx):
         component = cache + "/cli.cwasm"
     _tagged(ctx, root, cli, component, runtime)
     _generator_sources(ctx, root, cli, component, runtime)
+    _word_conversions(ctx, root, cli, component)
     cases = {
         "delegation": None,
         "nested": None,

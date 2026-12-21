@@ -5,10 +5,19 @@
 // source as the root module of a package under the scratch directory,
 // builds that package as `vesper build <package>` does, and removes it.
 use @vesper-std/env::{var};
-use @vesper-std/fs::{IoError, create_dir_all, process_id, remove_dir, remove_file, write_path};
+use @vesper-std/fs::{
+    IoError,
+    create_dir_all,
+    create_new,
+    process_id,
+    remove_dir,
+    remove_file,
+    write_path,
+};
 
-// The package's directory name under the scratch directory, then the
-// process id, so that two builds at once do not share one.
+// The package's directory name under the scratch directory, followed by
+// process id, a content digest, and an optional collision attempt so
+// concurrent builds in the same process or Wasmtime host never share one.
 const PACKAGE_DIRECTORY: Str = "vesper-single-";
 const SOURCE_DIRECTORY: Str = "src";
 const SOURCE_FILE: Str = "src/main.ves";
@@ -24,8 +33,12 @@ const SCRATCH_VARIABLE_WINDOWS: Str = "TEMP";
 const SCRATCH_DEFAULT: Str = "/tmp";
 
 const PATH_SEPARATOR: u8 = 47;
+const NAME_SEPARATOR: u8 = 45;
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const MAX_UNIQUE_ATTEMPTS: u64 = 64;
 
 // The scratch directory: `TMPDIR`, else `TEMP`, else `/tmp`.
 pub fn scratch_directory() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
@@ -45,6 +58,14 @@ fn push_decimal(inout r#out: ChunkSeq[u8], n: u64) {
         push_decimal(inout r#out, n / DECIMAL_BASE);
     }
     r#out.push(wrapping_u8((n % DECIMAL_BASE) +% DIGIT_ZERO));
+}
+
+fn fnv_extend(hash: u64, in bytes: Slice[u8]) -> u64 {
+    let mut acc = hash;
+    for b in bytes {
+        acc = (acc ^ widen_u64(b)) *% FNV_PRIME;
+    }
+    acc
 }
 
 fn child(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
@@ -92,33 +113,59 @@ fn package_new_at(
     in source: Slice[u8],
     in file: Str,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    name.extend(in PACKAGE_DIRECTORY.as_bytes());
-    push_decimal(inout name, widen_u64(process_id()));
-    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    root.extend(in scratch);
-    root.push(PATH_SEPARATOR);
-    root.extend(in name.as_slice());
-    let sources = child(in root.as_slice(), in SOURCE_DIRECTORY);
-    let manifest = child(in root.as_slice(), in MANIFEST_FILE);
-    let program = child(in root.as_slice(), in file);
-    let sources_text = match String::from_utf8(in sources.as_slice()) {
-        Option::Some(path) => path,
-        Option::None => return Option::None,
-    };
-    let written = handle Fail[IoError] in {
-        create_dir_all(in sources_text.as_str());
-        write_path(in manifest.as_slice(), in manifest_text);
-        write_path(in program.as_slice(), in source);
-        true
-    } with {
-        return v => v,
-        raise(_e, _k) => false,
-    };
-    if written {
-        return Option::Some(root);
+    let h0 = fnv_extend(FNV_OFFSET_BASIS, in manifest_text);
+    let h1 = fnv_extend(h0, in file.as_bytes());
+    let digest = fnv_extend(h1, in source);
+    let pid = widen_u64(process_id());
+    for attempt in 0..MAX_UNIQUE_ATTEMPTS {
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        name.extend(in PACKAGE_DIRECTORY.as_bytes());
+        push_decimal(inout name, pid);
+        name.push(NAME_SEPARATOR);
+        push_decimal(inout name, digest);
+        if attempt > 0 {
+            name.push(NAME_SEPARATOR);
+            push_decimal(inout name, attempt);
+        }
+        let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        root.extend(in scratch);
+        root.push(PATH_SEPARATOR);
+        root.extend(in name.as_slice());
+        let sources = child(in root.as_slice(), in SOURCE_DIRECTORY);
+        let manifest = child(in root.as_slice(), in MANIFEST_FILE);
+        let program = child(in root.as_slice(), in file);
+        let sources_text = match String::from_utf8(in sources.as_slice()) {
+            Option::Some(path) => path,
+            Option::None => return Option::None,
+        };
+        let manifest_path = match String::from_utf8(in manifest.as_slice()) {
+            Option::Some(path) => path,
+            Option::None => return Option::None,
+        };
+        let claimed = handle Fail[IoError] in {
+            create_dir_all(in sources_text.as_str());
+            create_new(in manifest_path.as_str(), in manifest_text);
+            true
+        } with {
+            return v => v,
+            raise(_e, _k) => false,
+        };
+        if !claimed {
+            continue;
+        }
+        let written = handle Fail[IoError] in {
+            write_path(in program.as_slice(), in source);
+            true
+        } with {
+            return v => v,
+            raise(_e, _k) => false,
+        };
+        if written {
+            return Option::Some(root);
+        }
+        package_remove(in root.as_slice());
+        return Option::None;
     }
-    package_remove(in root.as_slice());
     Option::None
 }
 

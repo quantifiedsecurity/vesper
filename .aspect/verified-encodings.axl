@@ -1,0 +1,146 @@
+"""Compare the three verified emitters with the pinned Lean encoding models."""
+
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+
+_ENCODERS = {"X64": "x86_64", "A64": "aarch64", "Rv64": "riscv64"}
+_HEX_DIGITS_PER_BYTE = 2
+_HEX_DIGITS_PER_WORD = 8
+_BACKEND = "/packages/vesper-verified-codegen/src/"
+_MANIFEST = '[package]\nname = "@vesper-test/encoding"\nversion = "0.1.0"\nedition = "2026"\n'
+# The textual mnemonics in VerifiedCodegen.M.render that differ from machine.ves.
+_OPS = {
+    "li": "IMM", "addchk": "ADD_CHK", "subchk": "SUB_CHK", "mulchk": "MUL_CHK",
+    "negchk": "NEG_CHK", "andr2": "AND_R2", "trapgtu": "TRAP_GT_U",
+    "trapzero": "TRAP_ZERO", "trapdivovf": "TRAP_DIV_OVF", "xorone": "XOR_ONE",
+}
+_LOCATIONS = {"s": "L_SLOT", "i": "L_IN", "o": "L_OUT"}
+
+def _instruction(label, symbols):
+    """Translate a model instruction to symbolic machine.ves operands."""
+    parts = label.split()
+    op = parts[0]
+    tag = "M_" + _OPS.get(op, op.upper())
+    a, b, n = "0", "0", "0"
+    if op in ("ld", "st"):
+        reg, place = (parts[1], parts[2]) if op == "ld" else (parts[2], parts[1])
+        a, b, n = reg.upper(), _LOCATIONS[place[0]], place[1:]
+    elif op == "li":
+        a, n = parts[1].upper(), parts[2]
+    elif op in ("ldh", "sth", "enter", "call", "jmp", "bz"):
+        n = parts[1].removeprefix("L")
+    elif op in ("cmp", "fcmp"):
+        a = "C_" + parts[1].upper()
+        if op == "cmp":
+            b = "S_" + parts[2].upper()
+    elif op in ("wrap", "fop", "bit"):
+        a = ("BIT_" if op == "bit" else "OP_") + parts[1].upper()
+    elif op == "trap":
+        a = "T_OVERFLOW" if parts[1] == "ovf" else "T_" + parts[1].upper()
+    elif op in ("addchk", "subchk", "mulchk", "div", "rem", "negchk"):
+        a = "S_" + parts[1].upper()
+    elif op not in ("andr2", "trapgtu", "trapzero", "trapdivovf", "xorone", "fneg", "leave"):
+        fail("Unknown model instruction " + label)
+    for symbol in (tag, a, b):
+        if symbol != "0":
+            symbols[symbol] = True
+    return "M { op: %s, a: %s, b: %s, n: %s, n2: 0 }" % (tag, a, b, n)
+
+def _sample(index, line, symbols, width):
+    label, _, listing = line.partition(": ")
+    mnemonic, _, suffix = label.partition(" (")
+    instruction = _instruction(mnemonic, symbols)
+    windows = ""
+    if suffix:
+        if not suffix.startswith("windows"):
+            fail("Unknown layout " + label)
+        windows = "buf.windows = true;"
+        if ", frame " in suffix:
+            windows += " buf.frame = %d;" % int(suffix.partition(", frame ")[2].removesuffix(")"))
+    # X64 prints bytes. A64 and RV64 print words in hexadecimal.
+    expected = []
+    for word in listing.split():
+        if len(word) != width:
+            fail("Unexpected encoding width in " + line)
+        for end in range(width, 0, -_HEX_DIGITS_PER_BYTE):
+            expected.append(int(word[end - _HEX_DIGITS_PER_BYTE:end], 16))
+    if not expected:
+        fail("Empty encoding for " + label)
+    checks = ["buf.code.try_get(%d).unwrap_or(0) == %d" % (i, v) for i, v in enumerate(expected)]
+    # Match the models' layout. Abort exits precede the instruction and
+    # ordinary branch targets follow it.
+    targets = ""
+    if mnemonic.split()[0] in ("jmp", "bz", "call"):
+        targets = "bind(inout buf, %d);" % int(mnemonic.split()[1].removeprefix("L"))
+    return """fn sample_%d() -> bool {
+    let mut buf = asm();
+    %s
+    for label in 0..FIRST_FREE_LABEL { bind(inout buf, label); }
+    let m = %s;
+    emit(inout buf, in m);
+    %s
+    finish(inout buf);
+    buf.err == ERR_NONE && buf.code.len() == %d && %s
+}
+""" % (index, windows, instruction, targets, len(expected), " && ".join(checks))
+
+def _probe(arch, emitter, lines):
+    symbols = {"M": True}
+    width = _HEX_DIGITS_PER_BYTE if arch == "X64" else _HEX_DIGITS_PER_WORD
+    samples = [_sample(i, line, symbols, width) for i, line in enumerate(lines)]
+    calls = ["    if !sample_%d() { return %d; }" % (i, i + 1) for i in range(len(lines))]
+    return """use self::asm::{ERR_NONE, asm, bind, finish};
+use self::machine::{%s};
+use self::%s::emit;
+const FIRST_FREE_LABEL: u64 = 4;
+%s
+pub fn main() -> u64 {
+%s
+    0
+}
+""" % (", ".join(sorted(symbols)), emitter, "\n".join(samples), "\n".join(calls))
+
+def _replay(ctx, lean, root, work, model):
+    return capture(ctx, lean, [
+        "-j", "1", "-DwarningAsError=true", "-o", work + "/" + model + ".olean",
+        model + ".lean",
+    ], root + "/lean", {"LEAN_PATH": work})
+
+def _run(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    fs = ctx.std.fs
+    work = scratch_dir(ctx, "encoder-listings-")
+    compiler = root_path(ctx.std.env.current_dir(), ctx.args.compiler)
+    lean = ctx.std.env.var("LEAN_BIN") or "lean"
+    runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    version = fs.read_to_string(root + "/lean-toolchain").strip().rpartition(":v")[2]
+    if not version or capture(ctx, lean, ["--version"], root).partition("version ")[2].partition(",")[0] != version:
+        fail("Encoder checks require Lean " + version)
+    fs.create_dir_all(work + "/probe/src")
+    fs.write(work + "/probe/Loom.toml", _MANIFEST)
+    for module in ["asm", "machine"] + _ENCODERS.values():
+        fs.copy(root + _BACKEND + module + ".ves", work + "/probe/src/" + module + ".ves")
+    _replay(ctx, lean, root, work, "VerifiedCodegen")
+    for arch, emitter in _ENCODERS.items():
+        output = _replay(ctx, lean, root, work, "Codegen" + arch + "Encoding")
+        begin, end = "BEGIN " + arch.upper(), "END " + arch.upper()
+        if output.count(begin) != 1 or output.count(end) != 1:
+            fail("Missing or duplicate " + arch + " listing")
+        lines = output.partition(begin)[2].partition(end)[0].strip().splitlines()
+        if not lines:
+            fail("Empty " + arch + " listing")
+        fs.write(work + "/probe/src/lib.ves", _probe(arch, emitter, lines))
+        wasm = arch + ".wasm"
+        check(ctx, compiler, ["build", "--target", "wasm32-wasip2", "probe", "-o", wasm], work)
+        result = int(capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip())
+        if result:
+            fail("%s encoding mismatch at sample %d, expected %s" % (arch, result, lines[result - 1]))
+        ctx.std.io.stdout.write("%s matched %d Lean samples\n" % (arch, len(lines)))
+    return 0
+
+test_verified_encodings = task(
+    kind = "test-verified-encodings",
+    group = ["ci"],
+    summary = "Compare verified machine instruction bytes with Lean encoder listings",
+    implementation = _run,
+    args = {"compiler": args.string(required = True, description = "Native Vesper CLI")},
+)
