@@ -13,7 +13,11 @@ use @vesper-std/sort::unstable::sort;
 use self::{ColoringError, SoftFailure};
 use self::coloring::color_sets;
 use self::hash::{HASHES_BYTES, HEADER_COUNT_OFFSET, HEADER_TICK_OFFSET, Hashers, hashers_new};
-use self::soft::substeps as soft_substeps;
+use self::soft::{
+    substep_post as soft_substep_post,
+    substep_pre as soft_substep_pre,
+    substeps as soft_substeps,
+};
 use self::util::is_zero32;
 
 // Bytes of the hash header (tick, particle count) and of one hashed word.
@@ -31,6 +35,12 @@ const SORT_KEY_WORDS: u64 = 2;
 // The packed forms the soft.ves kernel reads.
 const KERNEL_PARTICLE_WORDS: u64 = 4;
 const KERNEL_PREV_WORDS: u64 = 2;
+
+// The contact pass's flat vectors (positions, substep start positions) hold
+// three f32 per particle: x, y, z.
+const COUPLE_VEC_WORDS: u64 = 3;
+const COUPLE_Y: u64 = 1;
+const COUPLE_Z: u64 = 2;
 const KERNEL_CONSTRAINT_WORDS: u64 = 3;
 const KERNEL_DISTANCE_TAG: u32 = 4294967295;
 const KERNEL_PARAMS: u64 = 7;
@@ -381,10 +391,10 @@ impl SoftWorld {
         true
     }
 
-    // One tick (`SoftWorld::step`). The particles are packed per tick and
-    // written back only when every lane is finite, so a failed step leaves
-    // the world unchanged.
-    pub fn step(inout self) eff [Fail[SoftFailure]] {
+    // Packs the particles into the kernel's lanes and the parameters for one
+    // tick; a failed tick leaves the world unchanged because only `end_step`
+    // writes back.
+    fn begin_step(inout self) eff [Fail[SoftFailure]] {
         if self.tick == U64_MAX {
             raise_soft(SoftFailure::TickOverflow);
         }
@@ -406,15 +416,12 @@ impl SoftWorld {
         self.params.push(if self.has_ground { 1 } else { 0 });
         self.params.push(self.ground_y);
         self.params.push(self.ground_friction);
-        soft_substeps(
-            self.substeps,
-            inout self.kernel_particles.as_slice_mut(),
-            inout self.kernel_prev.as_slice_mut(),
-            in self.packed.as_slice(),
-            in self.layer_offsets.as_slice(),
-            in self.sorted.as_slice(),
-            in self.params.as_slice(),
-        );
+    }
+
+    // Checks every packed lane is finite, then writes the particles back and
+    // advances the tick.
+    fn end_step(inout self) eff [Fail[SoftFailure]] {
+        let n = self.len();
         for i in 0..n {
             let at = i *% KERNEL_PARTICLE_WORDS;
             let w0 = self.kernel_particles.try_get(at).unwrap_or(0);
@@ -446,6 +453,131 @@ impl SoftWorld {
             self.particles.try_set(base +% 5, lo_lane(w3));
         }
         self.tick = self.tick +% 1;
+    }
+
+    // One tick (`SoftWorld::step`). The particles are packed per tick and
+    // written back only when every lane is finite, so a failed step leaves
+    // the world unchanged.
+    pub fn step(inout self) eff [Fail[SoftFailure]] {
+        self.begin_step();
+        soft_substeps(
+            self.substeps,
+            inout self.kernel_particles.as_slice_mut(),
+            inout self.kernel_prev.as_slice_mut(),
+            in self.packed.as_slice(),
+            in self.layer_offsets.as_slice(),
+            in self.sorted.as_slice(),
+            in self.params.as_slice(),
+        );
+        self.end_step();
+    }
+
+    // The coupled tick (`SoftWorld::step_with`) in pieces: `couple_begin`,
+    // then per substep `couple_pre`, the contact pass on the flat lanes of
+    // `couple_gather`/`couple_scatter`, `couple_post`, and `couple_end`.
+    pub fn couple_begin(inout self) eff [Fail[SoftFailure]] {
+        self.begin_step();
+    }
+
+    pub fn couple_pre(inout self) {
+        soft_substep_pre(
+            self.substeps,
+            inout self.kernel_particles.as_slice_mut(),
+            inout self.kernel_prev.as_slice_mut(),
+            in self.packed.as_slice(),
+            in self.layer_offsets.as_slice(),
+            in self.sorted.as_slice(),
+            in self.params.as_slice(),
+        );
+    }
+
+    pub fn couple_post(inout self) {
+        soft_substep_post(
+            self.substeps,
+            inout self.kernel_particles.as_slice_mut(),
+            in self.kernel_prev.as_slice(),
+            in self.params.as_slice(),
+        );
+    }
+
+    pub fn couple_end(inout self) eff [Fail[SoftFailure]] {
+        self.end_step();
+    }
+
+    // The time step bits and the substep length `dt / substeps`.
+    pub fn dt_bits(in self) -> u32 {
+        self.dt
+    }
+
+    pub fn substep_count(in self) -> u64 {
+        widen_u64(self.substeps)
+    }
+
+    pub fn substep_length(in self) -> f32 {
+        f(self.dt) / nearest_f32(widen_f64(self.substeps))
+    }
+
+    // The positions and substep start positions of the kernel lanes (three
+    // f32 each) and the inverse masses, for the contact pass.
+    pub fn couple_gather(
+        in self,
+        inout pos: ChunkSeq[f32],
+        inout prev: ChunkSeq[f32],
+        inout inv_mass: ChunkSeq[f32],
+    ) {
+        let n = self.len();
+        pos.clear();
+        prev.clear();
+        inv_mass.clear();
+        for i in 0..n {
+            let at = i *% KERNEL_PARTICLE_WORDS;
+            let w0 = self.kernel_particles.try_get(at).unwrap_or(0);
+            let w1 = self.kernel_particles.try_get(at +% 1).unwrap_or(0);
+            pos.push(f(lo_lane(w0)));
+            pos.push(f(hi_lane(w0)));
+            pos.push(f(lo_lane(w1)));
+            inv_mass.push(f(hi_lane(w1)));
+            let qi = i *% KERNEL_PREV_WORDS;
+            let q0 = self.kernel_prev.try_get(qi).unwrap_or(0);
+            let q1 = self.kernel_prev.try_get(qi +% 1).unwrap_or(0);
+            prev.push(f(lo_lane(q0)));
+            prev.push(f(hi_lane(q0)));
+            prev.push(f(lo_lane(q1)));
+        }
+    }
+
+    // Writes the positions and start positions the contact pass moved back
+    // into the kernel lanes.
+    pub fn couple_scatter(inout self, in pos: Slice[f32], in prev: Slice[f32]) {
+        let n = self.len();
+        for i in 0..n {
+            let at = i *% KERNEL_PARTICLE_WORDS;
+            let w1 = self.kernel_particles.try_get(at +% 1).unwrap_or(0);
+            let b = i *% COUPLE_VEC_WORDS;
+            self.kernel_particles.try_set(
+                at,
+                lanes(
+                    to_bits_f32(pos.try_get(b).unwrap_or(0.0)),
+                    to_bits_f32(pos.try_get(b +% COUPLE_Y).unwrap_or(0.0)),
+                ),
+            );
+            self.kernel_particles.try_set(
+                at +% 1,
+                lanes(to_bits_f32(pos.try_get(b +% COUPLE_Z).unwrap_or(0.0)), hi_lane(w1)),
+            );
+            let qi = i *% KERNEL_PREV_WORDS;
+            self.kernel_prev.try_set(
+                qi,
+                lanes(
+                    to_bits_f32(prev.try_get(b).unwrap_or(0.0)),
+                    to_bits_f32(prev.try_get(b +% COUPLE_Y).unwrap_or(0.0)),
+                ),
+            );
+            self.kernel_prev.try_set(
+                qi +% 1,
+                lanes(to_bits_f32(prev.try_get(b +% COUPLE_Z).unwrap_or(0.0)), 0),
+            );
+        }
     }
 
     // SHA-256 then BLAKE3 of the tick, the particle count and every

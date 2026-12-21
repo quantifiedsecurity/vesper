@@ -1,0 +1,140 @@
+// `vesper-tempest-replica --replica PORT ID NODES DIR`: a node of the
+// Tempest live swarm. It connects to the coordinator on loopback PORT, opens
+// its Chorus log in DIR/chorus and its Quarry store in DIR/quarry, tells the
+// coordinator how it started and serves requests until `Shutdown`.
+//
+// The requests that read or write Quarry tables (`Apply`, `CutWal`,
+// `BeginRead`, `FinishRead`, `Inspect`) end the process with an error: the
+// store's transaction front is not part of this package yet, and a node
+// started on a directory that already holds a Chorus log is refused for the
+// same reason (the applied prefix comes from the Quarry rows).
+use @vesper-std/env::{var_at_bytes, var_bytes, var_count};
+use @vesper-std/fs::{IoError, process_id, write_stderr};
+use @vesper/chorus-durable::open as open_log;
+use @vesper/quarry-device::{device_of_fs, open as open_device};
+use @vesper/quarry-store::{limits_default, store_open};
+use @vesper/quarry-store-log::LogTail;
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, same};
+use self::channel::send;
+use self::fail::{WorkerError, fault, fault_with};
+use self::json::{Tail, hello_reply};
+use self::node::{recover_node, storage_fault};
+use self::os::{close_fd, connect_loopback};
+use self::worker::serve;
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const LINE_FEED: u8 = 10;
+const PATH_SEPARATOR: u8 = 47;
+const ARGUMENTS: u64 = 5;
+const MODE_ARGUMENT: u64 = 0;
+const PORT_ARGUMENT: u64 = 1;
+const ID_ARGUMENT: u64 = 2;
+const NODES_ARGUMENT: u64 = 3;
+const DIRECTORY_ARGUMENT: u64 = 4;
+const MODE: Str = "--replica";
+const CHORUS_DIRECTORY: Str = "chorus";
+const QUARRY_DIRECTORY: Str = "quarry";
+const USAGE: Str = "usage: vesper-tempest-replica --replica PORT ID NODES DIR";
+
+fn complain(in message: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in "Error: ".as_bytes());
+    line.extend(in message);
+    line.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+fn number(in args: Arguments, at: u64) -> Result[u64, WorkerError] {
+    let text = argument(in args, at);
+    let mut value: u64 = 0;
+    if !parse_decimal(in text.as_slice(), inout value) {
+        return Result::Err(fault(in USAGE));
+    }
+    Result::Ok(value)
+}
+
+// `directory` and `name` joined.
+fn join(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in directory);
+    path.push(PATH_SEPARATOR);
+    path.extend(in name.as_bytes());
+    path
+}
+
+// How the WAL tail looked to the recovery of the Quarry store.
+fn tail_of(tail: LogTail, incomplete: u64) -> Tail {
+    match tail {
+        LogTail::TornHeader | LogTail::TornPayload => Tail::Incomplete,
+        LogTail::Oversize | LogTail::BadChecksum | LogTail::OutOfSequence => Tail::InvalidFrame,
+        LogTail::None => if incomplete != 0 {
+            Tail::Incomplete
+        } else {
+            Tail::Clean
+        },
+        LogTail::RegionEnd => Tail::Clean,
+    }
+}
+
+fn run(in args: Arguments) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs], Ffi[DurableOs], Ffi[QuarryOs], Ffi[StdFs]] {
+    if argument_count(in args) != ARGUMENTS {
+        return Result::Err(fault(in USAGE));
+    }
+    let mode = argument(in args, MODE_ARGUMENT);
+    if !same(in mode.as_slice(), in MODE.as_bytes()) {
+        return Result::Err(fault(in USAGE));
+    }
+    let port = number(in args, PORT_ARGUMENT)?;
+    let id = number(in args, ID_ARGUMENT)?;
+    let nodes = number(in args, NODES_ARGUMENT)?;
+    let directory = argument(in args, DIRECTORY_ARGUMENT);
+    let fd = connect_loopback(port)?;
+    let outcome = start(fd, id, nodes, in directory.as_slice());
+    close_fd(fd);
+    outcome
+}
+
+fn start(fd: i32, id: u64, nodes: u64, in directory: Slice[u8]) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs], Ffi[DurableOs], Ffi[QuarryOs], Ffi[StdFs]] {
+    let chorus_path = join(in directory, in CHORUS_DIRECTORY);
+    let opened_log = match open_log(in chorus_path.as_slice()) {
+        Result::Ok(o) => o,
+        Result::Err(e) =>
+            return Result::Err(storage_fault(in "Chorus open: ", in e.text.as_slice())),
+    };
+    let quarry_path = join(in directory, in QUARRY_DIRECTORY);
+    let device = match open_device(in quarry_path.as_slice()) {
+        Result::Ok(d) => d,
+        Result::Err(_) => return Result::Err(fault(in "cannot open the Quarry device")),
+    };
+    let mut opened = store_open(device_of_fs(sink device), limits_default(), id);
+    if !opened.ok {
+        return Result::Err(fault_with(in "Quarry open: ", in opened.error.message.as_slice()));
+    }
+    if !opened.report.created && !opened_log.log.persisted.log.is_empty() {
+        return Result::Err(fault(in "restart needs the applied prefix of the Quarry rows"));
+    }
+    let tail = tail_of(opened.report.tail, opened.report.incomplete);
+    let created = opened.report.created;
+    let mut node = recover_node(sink opened_log.log, nodes, id, 0)?;
+    send(fd, in hello_reply(widen_u64(process_id()), created, tail).as_slice())?;
+    serve(inout node, inout opened.store, fd)
+}
+
+pub fn main() -> u64 eff [Ffi[ReplicaOs], Ffi[DurableOs], Ffi[QuarryOs], Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    match run(in args) {
+        Result::Ok(_) => EXIT_OK,
+        Result::Err(e) => {
+            complain(in e.text.as_slice());
+            EXIT_FAILED
+        },
+    }
+}

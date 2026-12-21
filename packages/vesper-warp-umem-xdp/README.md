@@ -74,7 +74,7 @@ receive and completion paths. `queue::replay_forward` moves one frame
 from the first TX queue into a buffer on the second fill queue and
 publishes a completion and an RX descriptor. It rejects live sockets.
 Use this operation in place of the driver wake. Close both instances
-with `xdp_close`. The Prism H3 `:live_differential` target exercises this
+with `xdp_close`. The `packages/vesper-prism-warp-live-check` executable exercises this
 path alongside real Linux UDP with IPv4 and IPv6.
 
 ## XDP redirect

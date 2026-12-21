@@ -88,7 +88,7 @@ const CONSTRAINT_REASONS: [&str; 5] = [
     "compliance must be finite and >= 0",
 ];
 
-fn soft_error(e: SoftFailure) -> SoftError {
+pub(crate) fn soft_error(e: SoftFailure) -> SoftError {
     match e {
         SoftFailure::InvalidConfig(c) => SoftError::InvalidConfig(match c {
             1..=3 => CONFIG_REASONS[c as usize - 1],
@@ -107,7 +107,7 @@ fn soft_error(e: SoftFailure) -> SoftError {
     }
 }
 
-type Vs = port::vesper__kinetic__soft_1world__SoftWorld;
+pub(crate) type Vs = port::vesper__kinetic__soft_1world__SoftWorld;
 
 fn vesper_soft(
     config: &SoftConfig,
@@ -119,7 +119,7 @@ fn vesper_soft(
     port::soft_world_new(&config_words(config), &pw, &cw)
 }
 
-fn construct(
+pub(crate) fn construct(
     config: SoftConfig,
     particles: &[SoftParticle],
     constraints: &[SoftConstraint],
@@ -140,7 +140,7 @@ fn construct(
     }
 }
 
-fn assert_same(rust: &mut SoftWorld, vesper: &mut Vs, why: &str) {
+pub(crate) fn assert_same(rust: &mut SoftWorld, vesper: &mut Vs, why: &str) {
     assert_eq!(port::soft_world_tick(vesper), rust.tick(), "{why}: tick");
     assert_eq!(
         port::soft_world_len(vesper),

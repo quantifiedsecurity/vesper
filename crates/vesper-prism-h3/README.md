@@ -489,7 +489,7 @@ ACK-only packets use ordinary TX completion. At teardown discard any
 pending packet and call `xdp_retire_owner` on the socket. Never reuse
 the owner ID on that socket.
 
-The Linux `:live_differential` test runs both IP families over loopback
+The `packages/vesper-prism-warp-live-check` executable runs both IP families over loopback
 UDP and separately over mapped AF_XDP replay sockets. Both paths carry
 a certificate-verified handshake and 64 protected datagram echoes. The
 mapped case starts with TX blocked and wraps the ring indices. It uses
@@ -606,5 +606,5 @@ both connection IDs despite losing their first validation probe.
 - `cargo test -p vesper-prism-h3 --test endpoint_standalone` or `bazel test //crates/vesper-prism-h3:endpoint_standalone` sends an 8 KiB HTTP/3 echo over a fresh loopback connection and then a resumed connection after path validation. The three suites that import the Rust Warp endpoint and Quinn (`quinn_datagrams`, `warp_prism` and `warp_webtransport`) run by hand from `tools/warp-oracles` with `cargo test`; no Bazel target or CI job runs them.
 - The tests plus one deliberate divergence per Vesper module, which must fail them: `bazel test //crates/vesper-prism-h3:port_divergence_detected`.
 - `bazel test //crates/vesper-prism-h3:h3_peer_differential` checks fragmented CONNECT requests, negotiated settings, accepted responses and truncated inputs against `wtransport-proto`. The test supplies fixed post-handshake secrets and sends every fragment through authenticated Vesper 1-RTT packets with independent packet number spaces.
-- On Linux, `bazel test //crates/vesper-prism-h3:live_differential` runs both Vesper peers over IPv4 and IPv6 loopback. Vesper binds nonblocking UDP sockets, checks source addresses and dispatches packets by destination connection ID. It exchanges protected CRYPTO flights, verifies the server certificate, drops HANDSHAKE_DONE once, echoes HTTP bodies larger than the initial flow-control window, and sends WebTransport datagrams on a second request stream. The Rust test supplies fixture bytes and assertions and calls the Vesper bind and close routines.
+- On Linux, `aspect acceptance test-host-packages --probe warp-live-check` (a step of the Linux acceptance job) runs both Vesper peers over IPv4 and IPv6 loopback. Vesper binds nonblocking UDP sockets, checks source addresses and dispatches packets by destination connection ID. It exchanges protected CRYPTO flights, verifies the server certificate, drops HANDSHAKE_DONE once, echoes HTTP bodies larger than the initial flow-control window, and sends WebTransport datagrams on a second request stream. The executable holds the fixture bytes and assertions, and its exit status is the verdict.
 - ABBA benchmark against the Rust builds kept at a pinned commit: `aspect crate prism-h3 bench` (`CALLGRIND=1` adds instruction counts).

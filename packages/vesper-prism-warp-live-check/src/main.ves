@@ -1,0 +1,1350 @@
+// The loopback and lossy-network checks of the endpoint stack. Vesper opens the
+// UDP sockets and the mapped replay queues. Exit 0 when every check held, 1
+// when one failed.
+use @vesper-test/prism-warp-live::{
+    LinkError,
+    Links,
+    LossReport,
+    Rule,
+    bind_loopback,
+    channel_rules,
+    close_loopback,
+    close_replay,
+    close_links,
+    links,
+    live,
+    lossy,
+    lossy_lifecycle,
+    open_replay,
+    scheduled,
+};
+use @vesper/crypto::CryptoError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-router::RouteFault;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::address::AddressError;
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::listener::ListenerError;
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::resumption::TicketError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/warp-udp::{BoundSocket, DatagramError};
+use @vesper/warp-xdp::Socket;
+use self::fixtures::{server_cert, server_key, test_ca};
+
+const LOOPBACK_V4: Str = "\x7f\x00\x00\x01";
+const LOOPBACK_V6: Str = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+
+// Lengths of the echoed body and the WebTransport datagram for each case.
+const ECHO_CASES: u64 = 4;
+const SINGLE_DROP_NONE: u64 = 0;
+const HEAVY_LOSS_PPM: u64 = 400000;
+const REORDER_PPM: u64 = 200000;
+const FIRST_PACKETS: u64 = 6;
+const HEAVY_LOSS_FIRST_SEED: u64 = 100;
+const HEAVY_LOSS_LAST_SEED: u64 = 140;
+const HEAVY_LOSS_MIN_HANDSHAKE_DROPS: u64 = 40;
+const LIFECYCLE_SEEDS: u64 = 12;
+const LIFECYCLE_BODY: u64 = 8000;
+const BOTH_CONNECTIONS: u64 = 2;
+
+const FAILED: i64 = 1;
+const PASSED: Str = "endpoint loopback checks passed\n";
+const STDOUT: i32 = 1;
+const STDERR: i32 = 2;
+
+fn pattern(len: u64, down: bool) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut b: u8 = if down { 255 } else { 0 };
+    for _ in 0..len {
+        bytes.push(b);
+        b = if down { b -% 1 } else { b +% 1 };
+    }
+    bytes
+}
+
+fn body_len(case: u64) -> u64 {
+    if case == 0 {
+        1
+    } else if case == 1 {
+        256
+    } else if case == 2 {
+        257
+    } else {
+        2048
+    }
+}
+
+fn datagram_len(case: u64) -> u64 {
+    if case == 0 {
+        1
+    } else if case == 1 {
+        63
+    } else if case == 2 {
+        64
+    } else {
+        1024
+    }
+}
+
+fn lossy_ppm(round: u64) -> u64 {
+    if round == 0 {
+        100000
+    } else if round == 1 {
+        200000
+    } else if round == 2 {
+        300000
+    } else {
+        150000
+    }
+}
+
+fn lifecycle_loss(seed: u64) -> u64 {
+    let slot = seed % 3;
+    if slot == 0 {
+        50000
+    } else if slot == 1 {
+        150000
+    } else {
+        250000
+    }
+}
+
+fn lifecycle_reorder(seed: u64) -> u64 {
+    let slot = seed % 3;
+    if slot == 0 {
+        50000
+    } else if slot == 1 {
+        100000
+    } else {
+        200000
+    }
+}
+
+fn bind_checked(in ip: Slice[u8]) -> Option[BoundSocket] eff [Ffi[WarpUdp]] {
+    handle Fail[DatagramError] in {
+        Option::Some(bind_loopback(in ip))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+// The loopback families this host can bind. A host without IPv6 runs the IPv4
+// cases only.
+fn families() -> u64 eff [Ffi[WarpUdp]] {
+    match bind_checked(in LOOPBACK_V6.as_bytes()) {
+        Option::Some(socket) => {
+            close_loopback(sink socket);
+            2
+        }
+        Option::None => 1,
+    }
+}
+
+fn replay_checked() -> Option[Socket] eff [Ffi[XdpSys], Ffi[Atomic]] {
+    handle Fail[LinkError] in {
+        Option::Some(open_replay())
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn echo_checked(
+    inout pair: Links,
+    in cert: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8],
+    in body: Slice[u8],
+    in datagram: Slice[u8],
+) -> bool eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[HdrErr] in {
+                        handle Fail[AckErr] in {
+                            handle Fail[RecoveryError] in {
+                                handle Fail[DatagramError] in {
+                                    handle Fail[LinkError] in {
+                                        handle Fail[WireError] in {
+                                            handle Fail[TransportParameterError] in {
+                                                handle Fail[HandshakeError] in {
+                                                    handle Fail[ReceiveError] in {
+                                                        handle Fail[RecvErr] in {
+                                                            handle Fail[BufferError] in {
+                                                                handle Fail[WarpError] in {
+                                                                    handle Fail[TicketError] in {
+                                                                        handle Fail[
+                                                                            ListenerError
+                                                                        ] in {
+                                                                            handle Fail[
+                                                                                RouteFault
+                                                                            ] in {
+                                                                                live(
+                                                                                    inout pair,
+                                                                                    in cert,
+                                                                                    in key,
+                                                                                    in root,
+                                                                                    in body,
+                                                                                    in datagram,
+                                                                                )
+                                                                            } with {
+                                                                                return value =>
+                                                                                    value,
+                                                                                raise(_, _) =>
+                                                                                    false,
+                                                                            }
+                                                                        } with {
+                                                                            return value => value,
+                                                                            raise(_, _) => false,
+                                                                        }
+                                                                    } with {
+                                                                        return value => value,
+                                                                        raise(_, _) => false,
+                                                                    }
+                                                                } with {
+                                                                    return value => value,
+                                                                    raise(_, _) => false,
+                                                                }
+                                                            } with {
+                                                                return value => value,
+                                                                raise(_, _) => false,
+                                                            }
+                                                        } with {
+                                                            return value => value,
+                                                            raise(_, _) => false,
+                                                        }
+                                                    } with {
+                                                        return value => value,
+                                                        raise(_, _) => false,
+                                                    }
+                                                } with {
+                                                    return value => value,
+                                                    raise(_, _) => false,
+                                                }
+                                            } with {
+                                                return value => value,
+                                                raise(_, _) => false,
+                                            }
+                                        } with {
+                                            return value => value,
+                                            raise(_, _) => false,
+                                        }
+                                    } with {
+                                        return value => value,
+                                        raise(_, _) => false,
+                                    }
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => false,
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => false,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => false,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn untrusted_checked(inout pair: Links, in cert: Slice[u8], in key: Slice[u8]) -> bool
+    eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[HdrErr] in {
+                        handle Fail[AckErr] in {
+                            handle Fail[RecoveryError] in {
+                                handle Fail[DatagramError] in {
+                                    handle Fail[LinkError] in {
+                                        handle Fail[WireError] in {
+                                            handle Fail[TransportParameterError] in {
+                                                handle Fail[HandshakeError] in {
+                                                    handle Fail[ReceiveError] in {
+                                                        handle Fail[RecvErr] in {
+                                                            handle Fail[BufferError] in {
+                                                                handle Fail[WarpError] in {
+                                                                    handle Fail[TicketError] in {
+                                                                        handle Fail[
+                                                                            ListenerError
+                                                                        ] in {
+                                                                            handle Fail[
+                                                                                RouteFault
+                                                                            ] in {
+                                                                                let _ = live(
+                                                                                    inout pair,
+                                                                                    in cert,
+                                                                                    in key,
+                                                                                    in cert,
+                                                                                    in "never sent".as_bytes(),
+                                                                                    in "never sent".as_bytes(),
+                                                                                );
+                                                                                false
+                                                                            } with {
+                                                                                return _ => false,
+                                                                                raise(_, _) =>
+                                                                                    false,
+                                                                            }
+                                                                        } with {
+                                                                            return value => value,
+                                                                            raise(_, _) => false,
+                                                                        }
+                                                                    } with {
+                                                                        return value => value,
+                                                                        raise(_, _) => false,
+                                                                    }
+                                                                } with {
+                                                                    return value => value,
+                                                                    raise(_, _) => false,
+                                                                }
+                                                            } with {
+                                                                return value => value,
+                                                                raise(_, _) => false,
+                                                            }
+                                                        } with {
+                                                            return value => value,
+                                                            raise(_, _) => false,
+                                                        }
+                                                    } with {
+                                                        return value => value,
+                                                        raise(_, _) => false,
+                                                    }
+                                                } with {
+                                                    return value => value,
+                                                    raise(e, _) =>
+                                                        e == HandshakeError::UntrustedCertificate,
+                                                }
+                                            } with {
+                                                return value => value,
+                                                raise(_, _) => false,
+                                            }
+                                        } with {
+                                            return value => value,
+                                            raise(_, _) => false,
+                                        }
+                                    } with {
+                                        return value => value,
+                                        raise(_, _) => false,
+                                    }
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => false,
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => false,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => false,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn scheduled_checked(
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    replay: bool,
+    in cert: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8],
+) -> bool eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[HdrErr] in {
+                        handle Fail[AckErr] in {
+                            handle Fail[RecoveryError] in {
+                                handle Fail[DatagramError] in {
+                                    handle Fail[WireError] in {
+                                        handle Fail[HandshakeError] in {
+                                            handle Fail[ReceiveError] in {
+                                                handle Fail[RecvErr] in {
+                                                    handle Fail[BufferError] in {
+                                                        handle Fail[ChannelError] in {
+                                                            handle Fail[RouteError] in {
+                                                                handle Fail[WarpError] in {
+                                                                    handle Fail[
+                                                                        TransportParameterError
+                                                                    ] in {
+                                                                        handle Fail[
+                                                                            TransportError
+                                                                        ] in {
+                                                                            handle Fail[
+                                                                                RouteFault
+                                                                            ] in {
+                                                                                handle Fail[
+                                                                                    ListenerError
+                                                                                ] in {
+                                                                                    handle Fail[
+                                                                                        LinkError
+                                                                                    ] in {
+                                                                                        scheduled(
+                                                                                            in client,
+                                                                                            in server,
+                                                                                            inout left,
+                                                                                            inout right,
+                                                                                            replay,
+                                                                                            in cert,
+                                                                                            in key,
+                                                                                            in root,
+                                                                                        )
+                                                                                    } with {
+                                                                                        return value =>
+                                                                                            value,
+                                                                                        raise(
+                                                                                            _,
+                                                                                            _,
+                                                                                        ) => false,
+                                                                                    }
+                                                                                } with {
+                                                                                    return value =>
+                                                                                        value,
+                                                                                    raise(_, _) =>
+                                                                                        false,
+                                                                                }
+                                                                            } with {
+                                                                                return value =>
+                                                                                    value,
+                                                                                raise(_, _) =>
+                                                                                    false,
+                                                                            }
+                                                                        } with {
+                                                                            return value => value,
+                                                                            raise(_, _) => false,
+                                                                        }
+                                                                    } with {
+                                                                        return value => value,
+                                                                        raise(_, _) => false,
+                                                                    }
+                                                                } with {
+                                                                    return value => value,
+                                                                    raise(_, _) => false,
+                                                                }
+                                                            } with {
+                                                                return value => value,
+                                                                raise(_, _) => false,
+                                                            }
+                                                        } with {
+                                                            return value => value,
+                                                            raise(_, _) => false,
+                                                        }
+                                                    } with {
+                                                        return value => value,
+                                                        raise(_, _) => false,
+                                                    }
+                                                } with {
+                                                    return value => value,
+                                                    raise(_, _) => false,
+                                                }
+                                            } with {
+                                                return value => value,
+                                                raise(_, _) => false,
+                                            }
+                                        } with {
+                                            return value => value,
+                                            raise(_, _) => false,
+                                        }
+                                    } with {
+                                        return value => value,
+                                        raise(_, _) => false,
+                                    }
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => false,
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => false,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => false,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn lossy_checked(
+    seed: u64,
+    loss: u64,
+    reorder: u64,
+    victim: u64,
+    size: u64,
+    in cert: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8],
+) -> Option[LossReport] eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[HdrErr] in {
+                        handle Fail[AckErr] in {
+                            handle Fail[RecoveryError] in {
+                                handle Fail[WireError] in {
+                                    handle Fail[HandshakeError] in {
+                                        handle Fail[ReceiveError] in {
+                                            handle Fail[RecvErr] in {
+                                                handle Fail[BufferError] in {
+                                                    handle Fail[ChannelError] in {
+                                                        handle Fail[RouteError] in {
+                                                            handle Fail[WarpError] in {
+                                                                handle Fail[
+                                                                    TransportParameterError
+                                                                ] in {
+                                                                    handle Fail[TransportError] in {
+                                                                        handle Fail[
+                                                                            TicketError
+                                                                        ] in {
+                                                                            handle Fail[
+                                                                                AddressError
+                                                                            ] in {
+                                                                                handle Fail[
+                                                                                    LinkError
+                                                                                ] in {
+                                                                                    lossy(
+                                                                                        seed,
+                                                                                        loss,
+                                                                                        reorder,
+                                                                                        victim,
+                                                                                        size,
+                                                                                        in cert,
+                                                                                        in key,
+                                                                                        in root,
+                                                                                    )
+                                                                                } with {
+                                                                                    return value =>
+                                                                                        Option::Some(
+                                                                                            value
+                                                                                        ),
+                                                                                    raise(_, _) =>
+                                                                                        Option::None,
+                                                                                }
+                                                                            } with {
+                                                                                return value =>
+                                                                                    value,
+                                                                                raise(_, _) =>
+                                                                                    Option::None,
+                                                                            }
+                                                                        } with {
+                                                                            return value => value,
+                                                                            raise(_, _) =>
+                                                                                Option::None,
+                                                                        }
+                                                                    } with {
+                                                                        return value => value,
+                                                                        raise(_, _) => Option::None,
+                                                                    }
+                                                                } with {
+                                                                    return value => value,
+                                                                    raise(_, _) => Option::None,
+                                                                }
+                                                            } with {
+                                                                return value => value,
+                                                                raise(_, _) => Option::None,
+                                                            }
+                                                        } with {
+                                                            return value => value,
+                                                            raise(_, _) => Option::None,
+                                                        }
+                                                    } with {
+                                                        return value => value,
+                                                        raise(_, _) => Option::None,
+                                                    }
+                                                } with {
+                                                    return value => value,
+                                                    raise(_, _) => Option::None,
+                                                }
+                                            } with {
+                                                return value => value,
+                                                raise(_, _) => Option::None,
+                                            }
+                                        } with {
+                                            return value => value,
+                                            raise(_, _) => Option::None,
+                                        }
+                                    } with {
+                                        return value => value,
+                                        raise(_, _) => Option::None,
+                                    }
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => Option::None,
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => Option::None,
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => Option::None,
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => Option::None,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => Option::None,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => Option::None,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => Option::None,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn lifecycle_checked(
+    seed: u64,
+    loss: u64,
+    reorder: u64,
+    retry: bool,
+    size: u64,
+    in cert: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8],
+) -> Option[LossReport] eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[HdrErr] in {
+                        handle Fail[AckErr] in {
+                            handle Fail[RecoveryError] in {
+                                handle Fail[WireError] in {
+                                    handle Fail[HandshakeError] in {
+                                        handle Fail[ReceiveError] in {
+                                            handle Fail[RecvErr] in {
+                                                handle Fail[BufferError] in {
+                                                    handle Fail[ChannelError] in {
+                                                        handle Fail[RouteError] in {
+                                                            handle Fail[WarpError] in {
+                                                                handle Fail[
+                                                                    TransportParameterError
+                                                                ] in {
+                                                                    handle Fail[TransportError] in {
+                                                                        handle Fail[
+                                                                            TicketError
+                                                                        ] in {
+                                                                            handle Fail[
+                                                                                AddressError
+                                                                            ] in {
+                                                                                handle Fail[
+                                                                                    LinkError
+                                                                                ] in {
+                                                                                    lossy_lifecycle(
+                                                                                        seed,
+                                                                                        loss,
+                                                                                        reorder,
+                                                                                        retry,
+                                                                                        size,
+                                                                                        in cert,
+                                                                                        in key,
+                                                                                        in root,
+                                                                                    )
+                                                                                } with {
+                                                                                    return value =>
+                                                                                        Option::Some(
+                                                                                            value
+                                                                                        ),
+                                                                                    raise(_, _) =>
+                                                                                        Option::None,
+                                                                                }
+                                                                            } with {
+                                                                                return value =>
+                                                                                    value,
+                                                                                raise(_, _) =>
+                                                                                    Option::None,
+                                                                            }
+                                                                        } with {
+                                                                            return value => value,
+                                                                            raise(_, _) =>
+                                                                                Option::None,
+                                                                        }
+                                                                    } with {
+                                                                        return value => value,
+                                                                        raise(_, _) => Option::None,
+                                                                    }
+                                                                } with {
+                                                                    return value => value,
+                                                                    raise(_, _) => Option::None,
+                                                                }
+                                                            } with {
+                                                                return value => value,
+                                                                raise(_, _) => Option::None,
+                                                            }
+                                                        } with {
+                                                            return value => value,
+                                                            raise(_, _) => Option::None,
+                                                        }
+                                                    } with {
+                                                        return value => value,
+                                                        raise(_, _) => Option::None,
+                                                    }
+                                                } with {
+                                                    return value => value,
+                                                    raise(_, _) => Option::None,
+                                                }
+                                            } with {
+                                                return value => value,
+                                                raise(_, _) => Option::None,
+                                            }
+                                        } with {
+                                            return value => value,
+                                            raise(_, _) => Option::None,
+                                        }
+                                    } with {
+                                        return value => value,
+                                        raise(_, _) => Option::None,
+                                    }
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => Option::None,
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => Option::None,
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => Option::None,
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => Option::None,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => Option::None,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => Option::None,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => Option::None,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn rule_checked(rule: Rule, in cert: Slice[u8], in key: Slice[u8], in root: Slice[u8]) -> bool
+    eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[HdrErr] in {
+                        handle Fail[AckErr] in {
+                            handle Fail[RecoveryError] in {
+                                handle Fail[WireError] in {
+                                    handle Fail[HandshakeError] in {
+                                        handle Fail[ReceiveError] in {
+                                            handle Fail[RecvErr] in {
+                                                handle Fail[BufferError] in {
+                                                    handle Fail[ChannelError] in {
+                                                        handle Fail[RouteError] in {
+                                                            handle Fail[WarpError] in {
+                                                                handle Fail[
+                                                                    TransportParameterError
+                                                                ] in {
+                                                                    handle Fail[TransportError] in {
+                                                                        handle Fail[
+                                                                            TicketError
+                                                                        ] in {
+                                                                            handle Fail[
+                                                                                AddressError
+                                                                            ] in {
+                                                                                handle Fail[
+                                                                                    LinkError
+                                                                                ] in {
+                                                                                    channel_rules(
+                                                                                        rule,
+                                                                                        in cert,
+                                                                                        in key,
+                                                                                        in root,
+                                                                                    )
+                                                                                } with {
+                                                                                    return value =>
+                                                                                        value,
+                                                                                    raise(_, _) =>
+                                                                                        false,
+                                                                                }
+                                                                            } with {
+                                                                                return value =>
+                                                                                    value,
+                                                                                raise(_, _) =>
+                                                                                    false,
+                                                                            }
+                                                                        } with {
+                                                                            return value => value,
+                                                                            raise(_, _) => false,
+                                                                        }
+                                                                    } with {
+                                                                        return value => value,
+                                                                        raise(_, _) => false,
+                                                                    }
+                                                                } with {
+                                                                    return value => value,
+                                                                    raise(_, _) => false,
+                                                                }
+                                                            } with {
+                                                                return value => value,
+                                                                raise(_, _) => false,
+                                                            }
+                                                        } with {
+                                                            return value => value,
+                                                            raise(_, _) => false,
+                                                        }
+                                                    } with {
+                                                        return value => value,
+                                                        raise(_, _) => false,
+                                                    }
+                                                } with {
+                                                    return value => value,
+                                                    raise(_, _) => false,
+                                                }
+                                            } with {
+                                                return value => value,
+                                                raise(_, _) => false,
+                                            }
+                                        } with {
+                                            return value => value,
+                                            raise(_, _) => false,
+                                        }
+                                    } with {
+                                        return value => value,
+                                        raise(_, _) => false,
+                                    }
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => false,
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => false,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => false,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn echo_case(
+    in ip: Slice[u8],
+    replay: bool,
+    in cert: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8],
+    in body: Slice[u8],
+    in datagram: Slice[u8],
+) -> bool eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    match bind_checked(in ip) {
+        Option::None => false,
+        Option::Some(a) => match bind_checked(in ip) {
+            Option::None => {
+                close_loopback(sink a);
+                false
+            }
+            Option::Some(b) => match replay_checked() {
+                Option::None => {
+                    close_loopback(sink a);
+                    close_loopback(sink b);
+                    false
+                }
+                Option::Some(l) => match replay_checked() {
+                    Option::None => {
+                        close_replay(sink l);
+                        close_loopback(sink a);
+                        close_loopback(sink b);
+                        false
+                    }
+                    Option::Some(r) => {
+                        let mut pair = links(sink a, sink b, sink l, sink r, replay);
+                        let ok = echo_checked(
+                            inout pair,
+                            in cert,
+                            in key,
+                            in root,
+                            in body,
+                            in datagram,
+                        );
+                        close_links(sink pair);
+                        ok
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn untrusted_case(in cert: Slice[u8], in key: Slice[u8]) -> bool
+    eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    match bind_checked(in LOOPBACK_V4.as_bytes()) {
+        Option::None => false,
+        Option::Some(a) => match bind_checked(in LOOPBACK_V4.as_bytes()) {
+            Option::None => {
+                close_loopback(sink a);
+                false
+            }
+            Option::Some(b) => match replay_checked() {
+                Option::None => {
+                    close_loopback(sink a);
+                    close_loopback(sink b);
+                    false
+                }
+                Option::Some(l) => match replay_checked() {
+                    Option::None => {
+                        close_replay(sink l);
+                        close_loopback(sink a);
+                        close_loopback(sink b);
+                        false
+                    }
+                    Option::Some(r) => {
+                        let mut pair = links(sink a, sink b, sink l, sink r, false);
+                        let ok = untrusted_checked(inout pair, in cert, in key);
+                        close_links(sink pair);
+                        ok
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scheduled_case(
+    in ip: Slice[u8],
+    replay: bool,
+    in cert: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8],
+) -> bool eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    match bind_checked(in ip) {
+        Option::None => false,
+        Option::Some(a) => match bind_checked(in ip) {
+            Option::None => {
+                close_loopback(sink a);
+                false
+            }
+            Option::Some(b) => match replay_checked() {
+                Option::None => {
+                    close_loopback(sink a);
+                    close_loopback(sink b);
+                    false
+                }
+                Option::Some(l) => match replay_checked() {
+                    Option::None => {
+                        close_replay(sink l);
+                        close_loopback(sink a);
+                        close_loopback(sink b);
+                        false
+                    }
+                    Option::Some(r) => {
+                        let mut left = l;
+                        let mut right = r;
+                        let ok = scheduled_checked(
+                            in a,
+                            in b,
+                            inout left,
+                            inout right,
+                            replay,
+                            in cert,
+                            in key,
+                            in root,
+                        );
+                        close_replay(sink right);
+                        close_replay(sink left);
+                        close_loopback(sink b);
+                        close_loopback(sink a);
+                        ok
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn lossy_done(report: Option[LossReport]) -> bool {
+    match report {
+        Option::Some(r) => r.confirmed && r.complete,
+        Option::None => false,
+    }
+}
+
+fn check_protected_http_echo_and_webtransport_datagrams_after_verified_handshake() -> bool
+    eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    let cert = server_cert();
+    let key = server_key();
+    let root = test_ca();
+    let mut ok = true;
+    for case in 0..ECHO_CASES {
+        let body = pattern(body_len(case), false);
+        let datagram = pattern(datagram_len(case), true);
+        for family in 0..families() {
+            let ip = if family == 0 {
+                LOOPBACK_V4.as_bytes()
+            } else {
+                LOOPBACK_V6.as_bytes()
+            };
+            for round in 0..2 {
+                ok = ok
+                    && echo_case(
+                        in ip,
+                        round == 1,
+                        in cert.as_slice(),
+                        in key.as_slice(),
+                        in root.as_slice(),
+                        in body.as_slice(),
+                        in datagram.as_slice(),
+                    );
+            }
+        }
+    }
+    ok
+}
+
+fn check_handshake_rejects_a_leaf_in_place_of_the_issuing_ca() -> bool
+    eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    let cert = server_cert();
+    let key = server_key();
+    untrusted_case(in cert.as_slice(), in key.as_slice())
+}
+
+fn check_scheduled_channels_exchange_datagrams_over_udp_and_mapped_queues() -> bool
+    eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    let cert = server_cert();
+    let key = server_key();
+    let root = test_ca();
+    let mut ok = true;
+    for family in 0..families() {
+        let ip = if family == 0 {
+            LOOPBACK_V4.as_bytes()
+        } else {
+            LOOPBACK_V6.as_bytes()
+        };
+        for round in 0..2 {
+            ok = ok
+                && scheduled_case(
+                    in ip,
+                    round == 1,
+                    in cert.as_slice(),
+                    in key.as_slice(),
+                    in root.as_slice(),
+                );
+        }
+    }
+    ok
+}
+
+// The deterministic cases of the Warp handshake endpoint suite. Each
+// direction checks every byte and the FIN in the Vesper harness.
+fn check_scheduled_handshake_and_streams_tolerate_loss_and_reordering() -> bool eff [Ffi[Crypto]] {
+    let cert = server_cert();
+    let key = server_key();
+    let root = test_ca();
+    let mut ok = true;
+    for victim in 1..(FIRST_PACKETS +% 1) {
+        match lossy_checked(
+            victim -% 1,
+            0,
+            0,
+            victim,
+            3000,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        ) {
+            Option::Some(r) => {
+                ok = ok && r.confirmed && r.complete && r.dropped == 1;
+            }
+            Option::None => {
+                ok = false;
+            }
+        }
+    }
+    let mut lost: u64 = 0;
+    for seed in HEAVY_LOSS_FIRST_SEED..HEAVY_LOSS_LAST_SEED {
+        match lossy_checked(
+            seed,
+            HEAVY_LOSS_PPM,
+            REORDER_PPM,
+            SINGLE_DROP_NONE,
+            2000,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        ) {
+            Option::Some(r) => {
+                ok = ok && r.confirmed && r.complete;
+                lost = lost +% r.handshake_drops;
+            }
+            Option::None => {
+                ok = false;
+            }
+        }
+    }
+    ok = ok && lost > HEAVY_LOSS_MIN_HANDSHAKE_DROPS;
+    for round in 0..4 {
+        match lossy_checked(
+            11 +% round,
+            lossy_ppm(round),
+            100000,
+            SINGLE_DROP_NONE,
+            60000,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        ) {
+            Option::Some(r) => {
+                ok = ok && r.confirmed && r.complete && r.dropped > 0 && r.delayed > 0;
+            }
+            Option::None => {
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+fn check_retry_and_resumed_streams_survive_the_lifecycle_sweep() -> bool eff [Ffi[Crypto]] {
+    let cert = server_cert();
+    let key = server_key();
+    let root = test_ca();
+    let mut ok = true;
+    let mut coalesced: u64 = 0;
+    for seed in 0..LIFECYCLE_SEEDS {
+        let retry = seed % 2 == 0;
+        match lifecycle_checked(
+            seed,
+            lifecycle_loss(seed),
+            lifecycle_reorder(seed),
+            retry,
+            LIFECYCLE_BODY,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        ) {
+            Option::Some(r) => {
+                let retries_ok = if retry {
+                    r.retries == BOTH_CONNECTIONS
+                } else {
+                    r.retries == 0
+                };
+                ok = ok
+                    && r.confirmed
+                    && r.complete
+                    && r.resumed
+                    && r.early_sent
+                    && retries_ok
+                    && r.dropped > 0
+                    && r.delayed > 0;
+                coalesced = coalesced +% r.coalesced;
+            }
+            Option::None => {
+                ok = false;
+            }
+        }
+    }
+    ok && coalesced > 0
+}
+
+fn check_confirmation_and_superseded_packet_spaces() -> bool eff [Ffi[Crypto]] {
+    let cert = server_cert();
+    let key = server_key();
+    let root = test_ca();
+    rule_checked(Rule::LateInitial, in cert.as_slice(), in key.as_slice(), in root.as_slice())
+        && rule_checked(
+            Rule::LateHandshake,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        )
+        && rule_checked(
+            Rule::ConfirmWithAck,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        )
+}
+
+fn check_authenticated_stream_violations_close_with_the_offending_frame() -> bool
+    eff [Ffi[Crypto]] {
+    let cert = server_cert();
+    let key = server_key();
+    let root = test_ca();
+    rule_checked(Rule::FlowViolation, in cert.as_slice(), in key.as_slice(), in root.as_slice())
+        && rule_checked(
+            Rule::StreamViolation,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        )
+        && rule_checked(
+            Rule::UnopenedStream,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        )
+        && rule_checked(
+            Rule::FinalSizeConflict,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        )
+        && rule_checked(
+            Rule::TruncatedStream,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        )
+        && rule_checked(
+            Rule::InvalidStreamCount,
+            in cert.as_slice(),
+            in key.as_slice(),
+            in root.as_slice(),
+        )
+}
+
+fn report_to(fd: i32, in message: Slice[u8]) -> bool eff [Ffi[XdpSys]] {
+    let (written, _) = XdpSys::write(fd, in message);
+    written == wrapping_i64(message.len())
+}
+
+fn fail(in check: Str) -> i64 eff [Ffi[XdpSys]] {
+    let _ = report_to(STDERR, in "failed: ".as_bytes());
+    let _ = report_to(STDERR, in check.as_bytes());
+    FAILED
+}
+
+fn main() -> i64 eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    if !check_protected_http_echo_and_webtransport_datagrams_after_verified_handshake() {
+        return fail(
+            in "check_protected_http_echo_and_webtransport_datagrams_after_verified_handshake\n"
+        );
+    }
+    if !check_handshake_rejects_a_leaf_in_place_of_the_issuing_ca() {
+        return fail(in "check_handshake_rejects_a_leaf_in_place_of_the_issuing_ca\n");
+    }
+    if !check_scheduled_channels_exchange_datagrams_over_udp_and_mapped_queues() {
+        return fail(in "check_scheduled_channels_exchange_datagrams_over_udp_and_mapped_queues\n");
+    }
+    if !check_scheduled_handshake_and_streams_tolerate_loss_and_reordering() {
+        return fail(in "check_scheduled_handshake_and_streams_tolerate_loss_and_reordering\n");
+    }
+    if !check_retry_and_resumed_streams_survive_the_lifecycle_sweep() {
+        return fail(in "check_retry_and_resumed_streams_survive_the_lifecycle_sweep\n");
+    }
+    if !check_confirmation_and_superseded_packet_spaces() {
+        return fail(in "check_confirmation_and_superseded_packet_spaces\n");
+    }
+    if !check_authenticated_stream_violations_close_with_the_offending_frame() {
+        return fail(in "check_authenticated_stream_violations_close_with_the_offending_frame\n");
+    }
+    if report_to(STDOUT, in PASSED.as_bytes()) {
+        0
+    } else {
+        FAILED
+    }
+}

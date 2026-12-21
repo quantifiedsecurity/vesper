@@ -1,0 +1,319 @@
+// Checks the Win64 exception metadata of the objects the compiler named by
+// $VESPER emits for x86_64-pc-windows-msvc (see src/unwind.ves). Each fixture
+// of data/fixtures.golden is emitted as an object from the repository named by
+// $VESPER_REPO; its unwind rows must describe the prologue bytes, every global
+// function must be covered, and every indirect call must go through a local
+// cell. Hand-damaged copies of an emitted object must each be refused.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use self::coff::{Refusal, describe, find_section, parse, push_decimal, raw_start};
+use self::unwind::{check_object, first_indirect_call};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const PATH_VARIABLE: Str = "PATH";
+const HOME_VARIABLE: Str = "HOME";
+const BUILD_UI_VARIABLE: Str = "VESPER_BUILD_UI";
+const BUILD_UI_VALUE: Str = "simple";
+const NO_TEST_CACHE_VARIABLE: Str = "VESPER_NO_TEST_CACHE";
+const NO_TEST_CACHE_VALUE: Str = "1";
+const SCRATCH_PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 4194304;
+const WINDOWS_TARGET: Str = "x86_64-pc-windows-msvc";
+const FIXTURE_DIRECTORY: Str = "/tests/fixtures/stage2_executable/";
+const OBJECT_NAME: Str = "/unwind.obj";
+const LINE_FEED: u8 = 10;
+// The fixture whose object the damaged copies are made from: it has a framed
+// function with a call, so it holds an unwind row.
+const DAMAGE_FIXTURE: Str = "fib";
+const UNWIND_SECTION: Str = ".xdata";
+const TABLE_SECTION: Str = ".pdata";
+const CODE_SECTION: Str = ".text";
+// The fewest fixtures the list must hold (listed: 52).
+const LEAST_FIXTURES: u64 = 48;
+// Offsets inside the first `UNWIND_INFO` record: the version byte and the
+// size of the prologue.
+const RECORD_VERSION: u64 = 0;
+const RECORD_PROLOGUE: u64 = 1;
+const BAD_VERSION: u8 = 2;
+const BAD_PROLOGUE: u8 = 0x7f;
+const PROLOGUE_TOUCH: u8 = 0xff;
+// Replaces the first byte of the first function, a prologue instruction.
+const CODE_TOUCH: u8 = 0x90;
+// The first relocation of `.pdata` names its row's begin address: pointing it
+// at the second cell of the row leaves the row's begin and end equal.
+const RELOCATION_FIRST: u64 = 0;
+const CELL_BYTES: u64 = 4;
+const DAMAGED_COPIES: u64 = 5;
+// A displacement added to the cell an indirect call goes through.
+const CALL_TOUCH: u8 = 8;
+const DAMAGED_CALLS: u64 = 1;
+// Positions in an object are far below this, so a position never carries into the reason.
+const REASON_BASE: u64 = 4294967296;
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+fn fixtures() -> Str {
+    include_str("data/fixtures.golden")
+}
+
+fn say(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+// Emits `fixture` as a Windows object with the compiler; its bytes, or the
+// reason there are none.
+fn emit(in compiler: Str, in repo: Str, in fixture: Str, in dir: Str) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    let mut package = String::new();
+    package.push_str(in repo);
+    package.push_str(in FIXTURE_DIRECTORY);
+    package.push_str(in fixture);
+    let mut object = String::new();
+    object.push_str(in dir);
+    object.push_str(in OBJECT_NAME);
+    let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
+    good = good
+        && set_env(inout spec, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE) == Result::Ok(());
+    good = good && pass_variable(inout spec, in PATH_VARIABLE);
+    good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    good = good && add_arg(inout spec, in "emit") == Result::Ok(());
+    good = good && add_arg(inout spec, in "--emit") == Result::Ok(());
+    good = good && add_arg(inout spec, in "object") == Result::Ok(());
+    good = good && add_arg(inout spec, in "--target") == Result::Ok(());
+    good = good && add_arg(inout spec, in WINDOWS_TARGET) == Result::Ok(());
+    good = good && add_arg(inout spec, in package.as_str()) == Result::Ok(());
+    good = good && add_arg(inout spec, in "-o") == Result::Ok(());
+    good = good && add_arg(inout spec, in object.as_str()) == Result::Ok(());
+    if !good {
+        discard(sink spec);
+        return Option::None;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    let exited = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    if !exited {
+        say(in "emit failed for ");
+        say(in fixture);
+        say(in ": ");
+        write_all(in output.stderr_bytes.as_slice());
+        return Option::None;
+    }
+    handle Fail[IoError] in {
+        Option::Some(read(in object.as_str()))
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn write_all(in bytes: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in bytes);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// What checking an object found: the unwind rows and reference cells it holds.
+copy struct Counts {
+    frames: u64,
+    cells: u64,
+}
+
+// Checks an object: its counts, or nothing when it was refused.
+fn check(in bytes: Slice[u8]) -> Option[Counts] {
+    handle Fail[Refusal] in {
+        let (frames, cells) = check_object(in bytes);
+        Option::Some(Counts { frames, cells })
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Why an object was refused, as `(reason + 1) * REASON_BASE + position`, or 0 when it was not.
+fn explain(in bytes: Slice[u8]) -> u64 {
+    handle Fail[Refusal] in {
+        let (_frames, _cells) = check_object(in bytes);
+        0
+    } with {
+        return found => found,
+        raise(r, _) => (r.why +% 1) *% REASON_BASE +% r.at,
+    }
+}
+
+fn explanation(code: u64) -> String {
+    describe(Refusal { why: code / REASON_BASE -% 1, at: code % REASON_BASE })
+}
+
+// 1 when the damaged object was refused, 0 when it was accepted.
+fn refused(in bytes: Slice[u8]) -> u64 {
+    match check(in bytes) {
+        Option::Some(_) => 0,
+        Option::None => 1,
+    }
+}
+
+// A copy of `bytes` with the byte at `at` replaced.
+fn damaged(in bytes: Slice[u8], at: u64, to: u8) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in bytes);
+    let _ = copy.try_set(at, to);
+    copy
+}
+
+// A copy of an object with an indirect call, in which the displacement of the
+// call (the addend of its relocation) is changed: the call reads past its cell.
+// Must be refused. Returns 1 when it was refused, else 0.
+fn call_refused(in bytes: Slice[u8]) -> u64 eff [Fail[Refusal]] {
+    let l = parse(in bytes);
+    let code = raw_start(in bytes, in l, find_section(in bytes, in l, CODE_SECTION));
+    let at = first_indirect_call(in bytes, in l);
+    refused(in damaged(in bytes, code +% at, CALL_TOUCH).as_slice())
+}
+
+// Each damaged copy of `bytes` must be refused. Returns the copies that were not.
+fn undetected(in bytes: Slice[u8]) -> u64 eff [Fail[Refusal]] {
+    let l = parse(in bytes);
+    let info = raw_start(in bytes, in l, find_section(in bytes, in l, UNWIND_SECTION));
+    let table = raw_start(in bytes, in l, find_section(in bytes, in l, TABLE_SECTION));
+    let version = damaged(in bytes, info +% RECORD_VERSION, BAD_VERSION);
+    let prologue = damaged(in bytes, info +% RECORD_PROLOGUE, BAD_PROLOGUE);
+    let begin = damaged(in bytes, table +% CELL_BYTES, PROLOGUE_TOUCH);
+    let code = raw_start(in bytes, in l, find_section(in bytes, in l, CODE_SECTION));
+    let first = damaged(in bytes, code, CODE_TOUCH);
+    let last = bytes.len() -% 1;
+    let cut = bytes[0..last];
+    // Five damaged copies, each of which must be refused.
+    DAMAGED_COPIES
+        -% refused(in version.as_slice())
+        -% refused(in prologue.as_slice())
+        -% refused(in begin.as_slice())
+        -% refused(in first.as_slice())
+        -% refused(in cut)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let dir = path(in scratch);
+    let mut failures: u64 = 0;
+    let mut compared: u64 = 0;
+    let mut frames: u64 = 0;
+    let mut references: u64 = 0;
+    let mut sample = ChunkSeq::new[u8]();
+    let mut call_sample = ChunkSeq::new[u8]();
+    let listing = fixtures();
+    let mut at: u64 = 0;
+    let all = listing.as_bytes();
+    while at < all.len() {
+        let mut stop = at;
+        while stop < all.len() && all.try_get(stop).unwrap_or(LINE_FEED) != LINE_FEED {
+            stop = stop +% 1;
+        }
+        if stop > at {
+            let name = match String::from_utf8(in all[at..stop]) {
+                Option::Some(name) => name,
+                Option::None => return EXIT_FAILED,
+            };
+            match emit(in compiler.as_str(), in repo.as_str(), in name.as_str(), in dir.as_str()) {
+                Option::Some(object) => {
+                    match check(in object.as_slice()) {
+                        Option::Some(counts) => {
+                            compared = compared +% 1;
+                            frames = frames +% counts.frames;
+                            references = references +% counts.cells;
+                            if name.as_str() == DAMAGE_FIXTURE {
+                                sample.extend(in object.as_slice());
+                            }
+                            if counts.cells > 0 && call_sample.len() == 0 {
+                                call_sample.extend(in object.as_slice());
+                            }
+                        },
+                        Option::None => {
+                            failures = failures +% 1;
+                            say(in name.as_str());
+                            say(in ": ");
+                            say(in explanation(explain(in object.as_slice())).as_str());
+                            say(in "\n");
+                        },
+                    }
+                },
+                Option::None => failures = failures +% 1,
+            }
+        }
+        at = stop +% 1;
+    }
+    close(sink scratch);
+    let missed = handle Fail[Refusal] in {
+        undetected(in sample.as_slice()) +% DAMAGED_CALLS -% call_refused(in call_sample.as_slice())
+    } with {
+        return n => n,
+        raise(_, _) => 1,
+    };
+    if missed != 0 {
+        say(in "a damaged object was accepted\n");
+    }
+    let mut summary = String::new();
+    summary.push_str(in "windows unwind: ");
+    push_decimal(inout summary, compared);
+    summary.push_str(in " objects, ");
+    push_decimal(inout summary, frames);
+    summary.push_str(in " unwind rows, ");
+    push_decimal(inout summary, references);
+    summary.push_str(in " reference cells, ");
+    push_decimal(inout summary, failures);
+    summary.push_str(in " refused\n");
+    say(in summary.as_str());
+    if failures != 0 || missed != 0 || compared < LEAST_FIXTURES || frames == 0 || references == 0 {
+        say(in "windows unwind: a fixture failed or nothing was compared\n");
+        return EXIT_FAILED;
+    }
+    EXIT_PASSED
+}

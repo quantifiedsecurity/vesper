@@ -1,0 +1,305 @@
+// @vesper/kinetic::coupled: two-way soft-rigid coupling (src/couple.rs
+// `CoupledWorld`): the rigid world advances one tick, then the soft world one
+// tick with the contact pass of couple.ves after the ground contact of every
+// substep, then the reaction impulses go to the bodies.
+//
+// A `CoupledWorld` holds the coupling parameters, the contact count of the
+// last step and the buffers of the pass; the two worlds are lent to every
+// call, so a failed step leaves the rigid world's tick and the soft world's
+// state as the Rust `CoupledWorld` does.
+
+use self::{CoupledFailure, RigidFailure, SoftFailure};
+use self::couple::{
+    acc_angular,
+    acc_impulse,
+    acc_stride,
+    meta_body,
+    meta_contacts,
+    meta_status,
+    substep as cp_substep,
+};
+use self::gjk::{invalid_shape, no_convergence, ok};
+use self::hash::{HASHES_BYTES, HASH_BYTES};
+use self::rigid_world::{
+    MAX_HULL_VERTICES,
+    NARROW_DEGENERATE,
+    NARROW_INVALID_SHAPE,
+    NARROW_NO_CONVERGENCE,
+    POINT_COORDS,
+    RigidWorld,
+    SEPARATION_WORDS,
+    SPHERE_WORDS,
+};
+use self::sha256::sha256_new;
+use self::soft_world::SoftWorld;
+use self::util::{f32_finite, is_zero32};
+
+// The particle probe, the largest body shape, the separation query's result
+// and the pass's result (status, body, contacts).
+const PROBE_WORDS: u64 = SPHERE_WORDS;
+const SHAPE_WORDS: u64 = (POINT_COORDS *% MAX_HULL_VERTICES) +% 1;
+const OUT_WORDS: u64 = SEPARATION_WORDS;
+const META_WORDS: u64 = 3;
+// The hashed contact count is one little-endian u64.
+const CONTACT_COUNT_BYTES: u64 = 8;
+
+// The components of a body's accumulated impulse and angular impulse.
+const AXIS_X: u64 = 0;
+const AXIS_Y: u64 = 1;
+const AXIS_Z: u64 = 2;
+
+// `InvalidConfig` reason codes.
+pub const COUPLE_CONFIG_RADIUS: u8 = 1;
+pub const COUPLE_CONFIG_FRICTION: u8 = 2;
+pub const COUPLE_CONFIG_DT: u8 = 3;
+
+pub struct CoupledWorld {
+    radius: u32,
+    friction: u32,
+    contacts: u64,
+    bodies: ChunkSeq[f32],
+    shape_meta: ChunkSeq[u64],
+    shape_rad: ChunkSeq[f64],
+    local_pts: ChunkSeq[f64],
+    acc: ChunkSeq[f32],
+    pos: ChunkSeq[f32],
+    prev: ChunkSeq[f32],
+    inv_mass: ChunkSeq[f32],
+    probe_buf: ChunkSeq[f64],
+    body_verts: ChunkSeq[f64],
+    gjk_out: ChunkSeq[f64],
+    out_meta: ChunkSeq[u64],
+}
+
+fn raise_coupled(e: CoupledFailure) eff [Fail[CoupledFailure]] {
+    Fail::raise(e);
+}
+
+fn f(bits: u32) -> f32 {
+    from_bits_f32(bits)
+}
+
+fn zeros_f64(n: u64) -> ChunkSeq[f64] {
+    let mut s: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n);
+    s.resize(n, 0.0);
+    s
+}
+
+// The narrowphase failure code of a failed contact query.
+fn narrow_code(status: u64) -> u8 {
+    if status == invalid_shape() {
+        NARROW_INVALID_SHAPE
+    } else if status == no_convergence() {
+        NARROW_NO_CONVERGENCE
+    } else {
+        NARROW_DEGENERATE
+    }
+}
+
+// Couples two worlds with the same time step (`CoupledWorld::new`).
+pub fn new(radius: u32, friction: u32, in rigid: RigidWorld, in soft: SoftWorld) -> CoupledWorld
+    eff [Fail[CoupledFailure]] {
+    let r = f(radius);
+    let mu = f(friction);
+    let r_ok = f32_finite(r) && r > 0.0;
+    if !r_ok {
+        raise_coupled(CoupledFailure::InvalidConfig(COUPLE_CONFIG_RADIUS));
+    }
+    if !(f32_finite(mu) && mu >= 0.0) {
+        raise_coupled(CoupledFailure::InvalidConfig(COUPLE_CONFIG_FRICTION));
+    }
+    if f(rigid.dt_bits()) != f(soft.dt_bits()) {
+        raise_coupled(CoupledFailure::InvalidConfig(COUPLE_CONFIG_DT));
+    }
+    CoupledWorld {
+        radius: radius,
+        friction: friction,
+        contacts: 0,
+        bodies: ChunkSeq::with_capacity[f32](0),
+        shape_meta: ChunkSeq::with_capacity[u64](0),
+        shape_rad: ChunkSeq::with_capacity[f64](0),
+        local_pts: ChunkSeq::with_capacity[f64](0),
+        acc: ChunkSeq::with_capacity[f32](0),
+        pos: ChunkSeq::with_capacity[f32](0),
+        prev: ChunkSeq::with_capacity[f32](0),
+        inv_mass: ChunkSeq::with_capacity[f32](0),
+        probe_buf: zeros_f64(PROBE_WORDS),
+        body_verts: zeros_f64(SHAPE_WORDS),
+        gjk_out: zeros_f64(OUT_WORDS),
+        out_meta: zeros_u64(META_WORDS),
+    }
+}
+
+fn zeros_u64(n: u64) -> ChunkSeq[u64] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    s.resize(n, 0);
+    s
+}
+
+impl CoupledWorld {
+    // Particle-body contacts resolved in the last step.
+    pub fn last_contacts(in self) -> u64 {
+        self.contacts
+    }
+
+    // SHA-256 over both worlds' SHA-256 hashes and the contact count
+    // (`CoupledWorld::hash`) into `dst` (HASH_BYTES bytes); false for another
+    // length.
+    pub fn hash_into(
+        in self,
+        in rigid: RigidWorld,
+        inout soft: SoftWorld,
+        inout dst: Slice[u8],
+    ) -> bool {
+        if dst.len() != HASH_BYTES {
+            return false;
+        }
+        let mut both: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](HASHES_BYTES);
+        both.resize(HASHES_BYTES, 0);
+        let mut digest: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](HASH_BYTES);
+        digest.resize(HASH_BYTES, 0);
+        let mut sha = sha256_new();
+        let _ = rigid.hash_into(inout both.as_slice_mut());
+        sha.update(in both.as_slice()[0..HASH_BYTES]);
+        let _ = soft.hash_into(inout both.as_slice_mut());
+        sha.update(in both.as_slice()[0..HASH_BYTES]);
+        let mut count: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](CONTACT_COUNT_BYTES);
+        count.resize(CONTACT_COUNT_BYTES, 0);
+        let _ = count.try_write_u64_le(0, self.contacts);
+        sha.update(in count.as_slice());
+        sha.finalize_into(inout dst)
+    }
+
+    // Steps the rigid world, then the soft world against the bodies, then
+    // applies the reaction impulses to the bodies (`CoupledWorld::step`).
+    pub fn step(inout self, inout rigid: RigidWorld, inout soft: SoftWorld)
+        eff [Fail[CoupledFailure]] {
+        let rigid_step: Result[u64, RigidFailure] = handle Fail[RigidFailure] in {
+            rigid.step();
+            0
+        } with {
+            return v => Result::Ok(v),
+            raise(e, k) => Result::Err(e),
+        };
+        match rigid_step {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                raise_coupled(CoupledFailure::Rigid(e));
+            },
+        }
+        let nb = rigid.len();
+        let radius = f(self.radius);
+        let mu = f(self.friction);
+        let dt = f(rigid.dt_bits());
+        let mut contacts: u64 = 0;
+        let mut failed = false;
+        let mut failure = RigidFailure::TickOverflow;
+
+        rigid.couple_pack(
+            inout self.bodies,
+            inout self.shape_meta,
+            inout self.shape_rad,
+            inout self.local_pts,
+        );
+        self.acc.clear();
+        self.acc.resize(nb *% acc_stride(), 0.0);
+
+        let begun: Result[u64, SoftFailure] = handle Fail[SoftFailure] in {
+            soft.couple_begin();
+            0
+        } with {
+            return v => Result::Ok(v),
+            raise(e, k) => Result::Err(e),
+        };
+        match begun {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                rigid.couple_unpack(in self.bodies.as_slice());
+                raise_coupled(CoupledFailure::Soft(e));
+            },
+        }
+        let h = soft.substep_length();
+        let substeps = soft.substep_count();
+        for _step in 0..substeps {
+            soft.couple_pre();
+            if !failed {
+                soft.couple_gather(inout self.pos, inout self.prev, inout self.inv_mass);
+                cp_substep(
+                    inout self.pos.as_slice_mut(),
+                    inout self.prev.as_slice_mut(),
+                    in self.inv_mass.as_slice(),
+                    nb,
+                    inout self.bodies.as_slice_mut(),
+                    in self.shape_meta.as_slice(),
+                    in self.shape_rad.as_slice(),
+                    in self.local_pts.as_slice(),
+                    radius,
+                    mu,
+                    h,
+                    dt,
+                    inout self.acc.as_slice_mut(),
+                    inout self.probe_buf.as_slice_mut(),
+                    inout self.body_verts.as_slice_mut(),
+                    inout self.gjk_out.as_slice_mut(),
+                    inout self.out_meta.as_slice_mut(),
+                );
+                soft.couple_scatter(in self.pos.as_slice(), in self.prev.as_slice());
+                contacts = contacts +% meta_contacts(in self.out_meta.as_slice());
+                let status = meta_status(in self.out_meta.as_slice());
+                if status != ok() {
+                    let body = wrapping_usize(meta_body(in self.out_meta.as_slice()));
+                    failed = true;
+                    failure = RigidFailure::Narrowphase {
+                        a: body,
+                        b: body,
+                        error: narrow_code(status),
+                    };
+                }
+            }
+            soft.couple_post();
+        }
+        let ended: Result[u64, SoftFailure] = handle Fail[SoftFailure] in {
+            soft.couple_end();
+            0
+        } with {
+            return v => Result::Ok(v),
+            raise(e, k) => Result::Err(e),
+        };
+        rigid.couple_unpack(in self.bodies.as_slice());
+        match ended {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                raise_coupled(CoupledFailure::Soft(e));
+            },
+        }
+        if failed {
+            raise_coupled(CoupledFailure::Coupling(failure));
+        }
+        for b in 0..nb {
+            let px = acc_impulse(in self.acc.as_slice(), b, AXIS_X);
+            let py = acc_impulse(in self.acc.as_slice(), b, AXIS_Y);
+            let pz = acc_impulse(in self.acc.as_slice(), b, AXIS_Z);
+            let lx = acc_angular(in self.acc.as_slice(), b, AXIS_X);
+            let ly = acc_angular(in self.acc.as_slice(), b, AXIS_Y);
+            let lz = acc_angular(in self.acc.as_slice(), b, AXIS_Z);
+            let moved = !(is_zero32(px)
+                && is_zero32(py)
+                && is_zero32(pz)
+                && is_zero32(lx)
+                && is_zero32(ly)
+                && is_zero32(lz));
+            if moved {
+                rigid.couple_impulse(b, px, py, pz, lx, ly, lz);
+            }
+        }
+        match rigid.first_non_finite() {
+            Option::Some(body) => {
+                raise_coupled(CoupledFailure::Coupling(RigidFailure::NonFinite {
+                    body: wrapping_usize(body),
+                }));
+            },
+            Option::None => {},
+        }
+        self.contacts = contacts;
+    }
+}

@@ -63,6 +63,8 @@ mod k4;
 #[cfg(test)]
 mod k4b;
 #[cfg(test)]
+mod k4c;
+#[cfg(test)]
 mod k5;
 #[cfg(test)]
 mod k7;

@@ -1,0 +1,99 @@
+// The durable state of one node: its Chorus replica and the log that holds
+// what the replica promised. A Raft acknowledgement follows the persist
+// (crates/vesper-tempest/src/replica.rs).
+use @vesper/chorus::replica::{
+    Replica,
+    replica_log_entry,
+    replica_log_len,
+    replica_recover,
+    replica_term,
+    replica_vote,
+};
+use @vesper/chorus-durable::{DurableLog, Entry, PersistentState, persist};
+use @vesper/chorus::util::none;
+use @vesper/chorus::wire::RaftEntry;
+use self::fail::{WorkerError, fault, fault_with};
+
+pub const NO_SNAPSHOT: u64 = 0;
+const U32_MAX: u64 = 4294967295;
+
+pub affine struct Node {
+    pub core: Replica,
+    pub raft: DurableLog,
+}
+
+// The text of a durable-log failure.
+pub fn storage_fault(in prefix: Str, in text: Slice[u8]) -> WorkerError {
+    fault_with(in prefix, in text)
+}
+
+// The node recovered from `raft`: a replica of `nodes` with id `id` over the
+// term, vote and log it holds, with `applied` entries applied.
+pub fn recover_node(
+    sink raft: DurableLog,
+    nodes: u64,
+    id: u64,
+    applied: u64,
+) -> Result[Node, WorkerError] {
+    let mut log = ChunkSeq::new[RaftEntry]();
+    for i in 0..raft.persisted.log.len() {
+        let e = raft.persisted.log.try_get(i).unwrap_or(Entry { term: 0, cmd: 0 });
+        log.push(RaftEntry { term: e.term, cmd: e.cmd });
+    }
+    let vote = match raft.persisted.voted_for {
+        Option::Some(v) => widen_u64(v),
+        Option::None => none(),
+    };
+    match replica_recover(
+        nodes,
+        id,
+        applied,
+        raft.persisted.term,
+        vote,
+        raft.persisted.snapshot_index,
+        raft.persisted.snapshot_term,
+        raft.persisted.snapshot_image.len(),
+        in log.as_slice(),
+    ) {
+        Result::Ok(core) => Result::Ok(Node { core, raft }),
+        Result::Err(_) => Result::Err(fault(in "Chorus recovery failed")),
+    }
+}
+
+// The replica's term, vote and log as the target of a persist.
+fn target(in core: Replica) -> PersistentState {
+    let mut log = ChunkSeq::new[Entry]();
+    for i in 0..replica_log_len(in core) {
+        let e = replica_log_entry(in core, i);
+        log.push(Entry { term: e.term, cmd: e.cmd });
+    }
+    let vote = replica_vote(in core);
+    let voted_for = if vote == none() || vote > U32_MAX {
+        Option::None
+    } else {
+        Option::Some(wrapping_u32(vote))
+    };
+    PersistentState {
+        term: replica_term(in core),
+        voted_for,
+        snapshot_index: NO_SNAPSHOT,
+        snapshot_term: 0,
+        snapshot_image: ChunkSeq::new[Entry](),
+        log,
+    }
+}
+
+// Makes the replica's state durable.
+pub fn persist_node(in core: Replica, inout raft: DurableLog) -> Result[bool, WorkerError]
+    eff [Ffi[DurableOs]] {
+    let want = target(in core);
+    match persist(inout raft, in want) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(storage_fault(in "Chorus persist: ", in e.text.as_slice())),
+    }
+}
+
+// The number of entries in the durable log.
+pub fn durable_len(in n: Node) -> u64 {
+    n.raft.persisted.log.len()
+}

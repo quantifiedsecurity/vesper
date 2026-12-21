@@ -1,0 +1,485 @@
+// A relocatable COFF object for x86-64, read from its bytes: the file header,
+// the sections, their relocations and the symbols, with the checks every
+// reader makes (each table lies inside the file). A section is counted from
+// 1 and a symbol by its index in the raw table, auxiliary records included,
+// as a relocation names it.
+
+const BYTE_BITS: u64 = 8;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+
+const MACHINE_AMD64: u64 = 0x8664;
+const HEADER_BYTES: u64 = 0x14;
+const HEADER_MACHINE: u64 = 0;
+const HEADER_SECTIONS: u64 = 2;
+const HEADER_SYMBOL_TABLE: u64 = 8;
+const HEADER_SYMBOLS: u64 = 0xc;
+const HEADER_OPTIONAL_SIZE: u64 = 0x10;
+
+const SECTION_BYTES: u64 = 0x28;
+const SECTION_NAME_BYTES: u64 = 8;
+const SECTION_RAW_SIZE: u64 = 0x10;
+const SECTION_RAW_OFFSET: u64 = 0x14;
+const SECTION_RELOCS_OFFSET: u64 = 0x18;
+const SECTION_RELOCS_COUNT: u64 = 0x20;
+const SECTION_FLAGS: u64 = 0x24;
+const SECTION_CODE: u64 = 0x20;
+// `IMAGE_SCN_LNK_NRELOC_OVFL`: the count is held in the first relocation.
+const SECTION_RELOCS_OVERFLOW: u64 = 0x01000000;
+const SECTION_ALIGN_SHIFT: u64 = 20;
+const SECTION_ALIGN_MASK: u64 = 0xf;
+// The alignment of a section that names none.
+const SECTION_ALIGN_DEFAULT: u64 = 16;
+
+const RELOCATION_BYTES: u64 = 10;
+const RELOCATION_SYMBOL: u64 = 4;
+const RELOCATION_TYPE: u64 = 8;
+
+const SYMBOL_BYTES: u64 = 0x12;
+const SYMBOL_VALUE: u64 = 8;
+const SYMBOL_SECTION: u64 = 0xc;
+const SYMBOL_TYPE: u64 = 0xe;
+const SYMBOL_CLASS: u64 = 0x10;
+const SYMBOL_AUX: u64 = 0x11;
+const SYMBOL_LONG_NAME: u64 = 4;
+const SYMBOL_STRING_OFFSET: u64 = 4;
+const TYPE_FUNCTION: u64 = 0x20;
+const TYPE_DERIVED_MASK: u64 = 0xf0;
+pub const CLASS_EXTERNAL: u64 = 2;
+pub const CLASS_STATIC: u64 = 3;
+pub const CLASS_WEAK: u64 = 105;
+const STRING_TABLE_PREFIX: u64 = 4;
+
+// The relocation types the compiler writes and the width each patches.
+pub const RELOC_ADDR64: u64 = 1;
+const RELOC_ADDR32: u64 = 2;
+pub const RELOC_ADDR32NB: u64 = 3;
+pub const RELOC_REL32: u64 = 4;
+const RELOC_REL32_LAST: u64 = 9;
+const RELOC_SECTION: u64 = 10;
+const RELOC_SECREL: u64 = 11;
+pub const WIDTH_BYTE: u64 = 1;
+pub const WIDTH_SHORT: u64 = 2;
+pub const WIDTH_WORD: u64 = 4;
+const WIDTH_QUAD: u64 = 8;
+
+// Where the tables of a parsed object are.
+pub copy struct Layout {
+    pub sections: u64,
+    pub section_table: u64,
+    pub symbols: u64,
+    pub symbol_table: u64,
+    pub strings: u64,
+    pub strings_end: u64,
+}
+
+// A refusal: what was wrong and where (a position or an index).
+// Why an object was refused.
+pub enum Why: u64 {
+    ObjectShorterThanACoffHeader = 0,
+    NotAnX8664CoffObject = 1,
+    RelocatableObjectWithAnOptionalHeader = 2,
+    SectionTableOutsideTheObject = 3,
+    SymbolTableOutsideTheObject = 4,
+    StringTableOutsideTheObject = 5,
+    SectionDataOutsideTheObject = 6,
+    RelocationCountOverflow = 7,
+    RelocationsOutsideTheObject = 8,
+    SymbolNameOutsideTheStringTable = 9,
+    MissingUnwindRelocation = 10,
+    DuplicateUnwindRelocation = 11,
+    UnwindRelocationNamesNoSymbol = 12,
+    WrongUnwindTarget = 13,
+    IncompletePdataXdataPair = 14,
+    InvalidOrEmptyWin64UnwindSections = 15,
+    UnwindRelocationOfTheWrongType = 16,
+    OrphanUnwindRelocations = 17,
+    InvalidUnwindRow = 18,
+    TruncatedUnwindInfo = 19,
+    TruncatedUnwindCodes = 20,
+    OrphanXdataRecords = 21,
+    MissingHeader = 22,
+    InvalidVersionFlagsPrologueSizeOrFrameRegister = 23,
+    UnwindCodesDoNotDescribeThePrologueInReverseOrder = 24,
+    InvalidLargeAllocation = 25,
+    InvalidUnwindFrameAllocation = 26,
+    MissingUnwindOperand = 27,
+    InvalidOrRepeatedNonvolatileRegister = 28,
+    OverlappingRegisterSaves = 29,
+    UnexpectedUnwindOperation = 30,
+    UnwindOperationDisagreesWithThePrologue = 31,
+    MissingUnwindFrameSetup = 32,
+    MissingRdata = 33,
+    ReferenceCellNameIsNotANumber = 34,
+    InvalidOrDuplicateCoffReferenceCell = 35,
+    CoffReferenceCellHoldsAnAddress = 36,
+    InvalidCoffReferenceRelocation = 37,
+    MissingText = 38,
+    InvalidReferenceCellAccess = 39,
+    IndirectCallBypassedReferenceCell = 40,
+    UnreferencedCoffReferenceCell = 41,
+    FunctionOutsideItsTextSection = 42,
+    EmptyOrRepeatedGlobal = 43,
+    ObjectDefinesNoExternalFunctions = 44,
+    RelocationOutsideItsSection = 45,
+    RelocationNamesNoSymbol = 46,
+    MissingOrNonExecutableText = 47,
+    InvalidFunction = 48,
+    DuplicateFunction = 49,
+    UnwindRangeDoesNotCoverTheFunction = 50,
+    MissingUnwindRecordForAFramedFunction = 51,
+    GlobalFunctionOutsideTheExportList = 52,
+    UnmatchedPdataRowsOrUncoveredExports = 53,
+}
+
+pub copy struct Refusal {
+    pub why: u64,
+    pub at: u64,
+}
+
+pub fn why_text(why: u64) -> Str {
+    match why {
+        Why::ObjectShorterThanACoffHeader => "object shorter than a COFF header",
+        Why::NotAnX8664CoffObject => "not an x86-64 COFF object",
+        Why::RelocatableObjectWithAnOptionalHeader => "relocatable object with an optional header",
+        Why::SectionTableOutsideTheObject => "section table outside the object",
+        Why::SymbolTableOutsideTheObject => "symbol table outside the object",
+        Why::StringTableOutsideTheObject => "string table outside the object",
+        Why::SectionDataOutsideTheObject => "section data outside the object",
+        Why::RelocationCountOverflow => "relocation count overflow",
+        Why::RelocationsOutsideTheObject => "relocations outside the object",
+        Why::SymbolNameOutsideTheStringTable => "symbol name outside the string table",
+        Why::MissingUnwindRelocation => "missing unwind relocation",
+        Why::DuplicateUnwindRelocation => "duplicate unwind relocation",
+        Why::UnwindRelocationNamesNoSymbol => "unwind relocation names no symbol",
+        Why::WrongUnwindTarget => "wrong unwind target",
+        Why::IncompletePdataXdataPair => "incomplete .pdata/.xdata pair",
+        Why::InvalidOrEmptyWin64UnwindSections => "invalid or empty Win64 unwind sections",
+        Why::UnwindRelocationOfTheWrongType => "unwind relocation of the wrong type",
+        Why::OrphanUnwindRelocations => "orphan unwind relocations",
+        Why::InvalidUnwindRow => "invalid unwind row",
+        Why::TruncatedUnwindInfo => "truncated UNWIND_INFO",
+        Why::TruncatedUnwindCodes => "truncated unwind codes",
+        Why::OrphanXdataRecords => "orphan .xdata records",
+        Why::MissingHeader => "missing header",
+        Why::InvalidVersionFlagsPrologueSizeOrFrameRegister =>
+            "invalid version, flags, prologue size or frame register",
+        Why::UnwindCodesDoNotDescribeThePrologueInReverseOrder =>
+            "unwind codes do not describe the prologue in reverse order",
+        Why::InvalidLargeAllocation => "invalid large allocation",
+        Why::InvalidUnwindFrameAllocation => "invalid unwind frame allocation",
+        Why::MissingUnwindOperand => "missing unwind operand",
+        Why::InvalidOrRepeatedNonvolatileRegister => "invalid or repeated nonvolatile register",
+        Why::OverlappingRegisterSaves => "overlapping register saves",
+        Why::UnexpectedUnwindOperation => "unexpected unwind operation",
+        Why::UnwindOperationDisagreesWithThePrologue =>
+            "unwind operation disagrees with the prologue",
+        Why::MissingUnwindFrameSetup => "missing unwind frame setup",
+        Why::MissingRdata => "missing .rdata",
+        Why::ReferenceCellNameIsNotANumber => "reference cell name is not a number",
+        Why::InvalidOrDuplicateCoffReferenceCell => "invalid or duplicate COFF reference cell",
+        Why::CoffReferenceCellHoldsAnAddress => "COFF reference cell holds an address",
+        Why::InvalidCoffReferenceRelocation => "invalid COFF reference relocation",
+        Why::MissingText => "missing .text",
+        Why::InvalidReferenceCellAccess => "invalid reference cell access",
+        Why::IndirectCallBypassedReferenceCell => "indirect call bypassed reference cell",
+        Why::UnreferencedCoffReferenceCell => "unreferenced COFF reference cell",
+        Why::FunctionOutsideItsTextSection => "function outside its text section",
+        Why::EmptyOrRepeatedGlobal => "empty or repeated global",
+        Why::ObjectDefinesNoExternalFunctions => "object defines no external functions",
+        Why::RelocationOutsideItsSection => "relocation outside its section",
+        Why::RelocationNamesNoSymbol => "relocation names no symbol",
+        Why::MissingOrNonExecutableText => "missing or non-executable .text",
+        Why::InvalidFunction => "invalid function",
+        Why::DuplicateFunction => "duplicate function",
+        Why::UnwindRangeDoesNotCoverTheFunction => "unwind range does not cover the function",
+        Why::MissingUnwindRecordForAFramedFunction => "missing unwind record for a framed function",
+        Why::GlobalFunctionOutsideTheExportList => "global function outside the export list",
+        Why::UnmatchedPdataRowsOrUncoveredExports => "unmatched .pdata rows or uncovered exports",
+        _ => "unknown refusal",
+    }
+}
+
+pub fn refuse(why: u64, at: u64) eff [Fail[Refusal]] {
+    Fail::raise(Refusal { why, at });
+}
+
+// The refusal as a line of text.
+pub fn describe(r: Refusal) -> String {
+    let mut text = String::new();
+    text.push_str(in why_text(r.why));
+    text.push_str(in " (at ");
+    push_decimal(inout text, r.at);
+    text.push_str(in ")");
+    text
+}
+
+pub fn push_decimal(inout text: String, value: u64) {
+    if value >= DECIMAL_BASE {
+        push_decimal(inout text, value / DECIMAL_BASE);
+    }
+    let mut one = ChunkSeq::new[u8]();
+    one.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL_BASE));
+    match String::from_utf8(in one.as_slice()) {
+        Option::Some(piece) => text.push_str(in piece.as_str()),
+        Option::None => (),
+    }
+}
+
+// The `count` bytes at `at`, little-endian; 0 past the end.
+pub fn read(in bytes: Slice[u8], at: u64, count: u64) -> u64 {
+    let mut value: u64 = 0;
+    let mut k = count;
+    while k > 0 {
+        k = k -% 1;
+        let b = widen_u64(bytes.try_get(at +% k).unwrap_or(0));
+        value = (value << BYTE_BITS) | b;
+    }
+    value
+}
+
+// Reads the headers of `bytes` and checks that every table lies inside it.
+pub fn parse(in bytes: Slice[u8]) -> Layout eff [Fail[Refusal]] {
+    let size = bytes.len();
+    if size < HEADER_BYTES {
+        refuse(Why::ObjectShorterThanACoffHeader, size);
+    }
+    if read(in bytes, HEADER_MACHINE, WIDTH_SHORT) != MACHINE_AMD64 {
+        refuse(Why::NotAnX8664CoffObject, read(in bytes, HEADER_MACHINE, WIDTH_SHORT));
+    }
+    if read(in bytes, HEADER_OPTIONAL_SIZE, WIDTH_SHORT) != 0 {
+        refuse(Why::RelocatableObjectWithAnOptionalHeader, 0);
+    }
+    let sections = read(in bytes, HEADER_SECTIONS, WIDTH_SHORT);
+    let section_table = HEADER_BYTES;
+    if section_table +% (sections *% SECTION_BYTES) > size {
+        refuse(Why::SectionTableOutsideTheObject, sections);
+    }
+    let symbols = read(in bytes, HEADER_SYMBOLS, WIDTH_WORD);
+    let symbol_table = read(in bytes, HEADER_SYMBOL_TABLE, WIDTH_WORD);
+    let strings = symbol_table +% (symbols *% SYMBOL_BYTES);
+    if symbols > size || strings +% STRING_TABLE_PREFIX > size {
+        refuse(Why::SymbolTableOutsideTheObject, symbols);
+    }
+    let strings_end = strings +% read(in bytes, strings, STRING_TABLE_PREFIX);
+    if strings_end > size {
+        refuse(Why::StringTableOutsideTheObject, strings);
+    }
+    let layout = Layout { sections, section_table, symbols, symbol_table, strings, strings_end };
+    for number in 1..(sections +% 1) {
+        let header = section_header(in layout, number);
+        if raw_bytes(in bytes, in layout, number) > 0
+            && raw_start(in bytes, in layout, number) +% raw_bytes(in bytes, in layout, number)
+                > size
+        {
+            refuse(Why::SectionDataOutsideTheObject, number);
+        }
+        if (flags(in bytes, in layout, number) & SECTION_RELOCS_OVERFLOW) != 0 {
+            refuse(Why::RelocationCountOverflow, number);
+        }
+        if read(in bytes, header +% SECTION_RELOCS_OFFSET, WIDTH_WORD)
+            +% (relocation_count(in bytes, in layout, number) *% RELOCATION_BYTES)
+            > size
+        {
+            refuse(Why::RelocationsOutsideTheObject, number);
+        }
+    }
+    layout
+}
+
+fn section_header(in l: Layout, number: u64) -> u64 {
+    l.section_table +% ((number -% 1) *% SECTION_BYTES)
+}
+
+// The section with this name (at most `SECTION_NAME_BYTES` long), or 0.
+pub fn find_section(in bytes: Slice[u8], in l: Layout, in name: Str) -> u64 {
+    let wanted = name.as_bytes();
+    for number in 1..(l.sections +% 1) {
+        let header = section_header(in l, number);
+        let mut same = true;
+        for k in 0..SECTION_NAME_BYTES {
+            let have = bytes.try_get(header +% k).unwrap_or(0);
+            let want = wanted.try_get(k).unwrap_or(0);
+            if have != want {
+                same = false;
+            }
+        }
+        if same {
+            return number;
+        }
+    }
+    0
+}
+
+pub fn flags(in bytes: Slice[u8], in l: Layout, number: u64) -> u64 {
+    read(in bytes, section_header(in l, number) +% SECTION_FLAGS, WIDTH_WORD)
+}
+
+pub fn is_code(in bytes: Slice[u8], in l: Layout, number: u64) -> bool {
+    (flags(in bytes, in l, number) & SECTION_CODE) != 0
+}
+
+pub fn alignment(in bytes: Slice[u8], in l: Layout, number: u64) -> u64 {
+    let n = (flags(in bytes, in l, number) >> SECTION_ALIGN_SHIFT) & SECTION_ALIGN_MASK;
+    if n == 0 {
+        return SECTION_ALIGN_DEFAULT;
+    }
+    let mut align: u64 = 1;
+    for _ in 1..n {
+        align = align *% 2;
+    }
+    align
+}
+
+pub fn raw_start(in bytes: Slice[u8], in l: Layout, number: u64) -> u64 {
+    read(in bytes, section_header(in l, number) +% SECTION_RAW_OFFSET, WIDTH_WORD)
+}
+
+pub fn raw_bytes(in bytes: Slice[u8], in l: Layout, number: u64) -> u64 {
+    read(in bytes, section_header(in l, number) +% SECTION_RAW_SIZE, WIDTH_WORD)
+}
+
+// The content of a section.
+pub fn data(in bytes: Slice[u8], in l: Layout, number: u64) -> Slice[u8] {
+    let start = raw_start(in bytes, in l, number);
+    let end = start +% raw_bytes(in bytes, in l, number);
+    bytes[start..end]
+}
+
+pub fn relocation_count(in bytes: Slice[u8], in l: Layout, number: u64) -> u64 {
+    read(in bytes, section_header(in l, number) +% SECTION_RELOCS_COUNT, WIDTH_SHORT)
+}
+
+fn relocation_at(in bytes: Slice[u8], in l: Layout, number: u64, k: u64) -> u64 {
+    read(in bytes, section_header(in l, number) +% SECTION_RELOCS_OFFSET, WIDTH_WORD)
+        +% (k *% RELOCATION_BYTES)
+}
+
+// Where relocation `k` of a section patches, the symbol it names and its type.
+pub fn relocation_offset(in bytes: Slice[u8], in l: Layout, number: u64, k: u64) -> u64 {
+    read(in bytes, relocation_at(in bytes, in l, number, k), WIDTH_WORD)
+}
+
+pub fn relocation_symbol(in bytes: Slice[u8], in l: Layout, number: u64, k: u64) -> u64 {
+    read(in bytes, relocation_at(in bytes, in l, number, k) +% RELOCATION_SYMBOL, WIDTH_WORD)
+}
+
+pub fn relocation_type(in bytes: Slice[u8], in l: Layout, number: u64, k: u64) -> u64 {
+    read(in bytes, relocation_at(in bytes, in l, number, k) +% RELOCATION_TYPE, WIDTH_SHORT)
+}
+
+// The bytes a relocation of this type patches, 0 for a type the compiler does not write.
+pub fn relocation_width(kind: u64) -> u64 {
+    if kind == RELOC_ADDR64 {
+        WIDTH_QUAD
+    } else if kind == RELOC_ADDR32 || kind == RELOC_ADDR32NB || kind == RELOC_SECREL {
+        WIDTH_WORD
+    } else if kind >= RELOC_REL32 && kind <= RELOC_REL32_LAST {
+        WIDTH_WORD
+    } else if kind == RELOC_SECTION {
+        WIDTH_SHORT
+    } else {
+        0
+    }
+}
+
+fn symbol_at(in l: Layout, index: u64) -> u64 {
+    l.symbol_table +% (index *% SYMBOL_BYTES)
+}
+
+pub fn aux_count(in bytes: Slice[u8], in l: Layout, index: u64) -> u64 {
+    read(in bytes, symbol_at(in l, index) +% SYMBOL_AUX, WIDTH_BYTE)
+}
+
+// Whether `index` starts a symbol rather than lying inside the auxiliary
+// records of the one before it.
+pub fn is_symbol(in bytes: Slice[u8], in l: Layout, index: u64) -> bool {
+    let mut k: u64 = 0;
+    while k < l.symbols {
+        if k == index {
+            return true;
+        }
+        k = k +% 1 +% aux_count(in bytes, in l, k);
+    }
+    false
+}
+
+// The symbol after `index` (auxiliary records skipped), `l.symbols` at the end.
+pub fn next_symbol(in bytes: Slice[u8], in l: Layout, index: u64) -> u64 {
+    index +% 1 +% aux_count(in bytes, in l, index)
+}
+
+pub fn value(in bytes: Slice[u8], in l: Layout, index: u64) -> u64 {
+    read(in bytes, symbol_at(in l, index) +% SYMBOL_VALUE, WIDTH_WORD)
+}
+
+// The section a symbol is defined in, or 0 for an undefined one.
+// A negative section number (absolute, debug) reads as 0xffff and is no section.
+pub fn section_of(in bytes: Slice[u8], in l: Layout, index: u64) -> u64 {
+    let number = read(in bytes, symbol_at(in l, index) +% SYMBOL_SECTION, WIDTH_SHORT);
+    if number > l.sections { 0 } else { number }
+}
+
+pub fn storage_class(in bytes: Slice[u8], in l: Layout, index: u64) -> u64 {
+    read(in bytes, symbol_at(in l, index) +% SYMBOL_CLASS, WIDTH_BYTE)
+}
+
+pub fn is_global(in bytes: Slice[u8], in l: Layout, index: u64) -> bool {
+    let class = storage_class(in bytes, in l, index);
+    class == CLASS_EXTERNAL || class == CLASS_WEAK
+}
+
+pub fn is_local(in bytes: Slice[u8], in l: Layout, index: u64) -> bool {
+    !is_global(in bytes, in l, index)
+}
+
+// A symbol of function type that is defined in a section.
+pub fn is_function(in bytes: Slice[u8], in l: Layout, index: u64) -> bool {
+    let class = storage_class(in bytes, in l, index);
+    let symbol_type = read(in bytes, symbol_at(in l, index) +% SYMBOL_TYPE, WIDTH_SHORT);
+    let derived = symbol_type & TYPE_DERIVED_MASK;
+    derived == TYPE_FUNCTION
+        && (class == CLASS_EXTERNAL || class == CLASS_STATIC || class == CLASS_WEAK)
+}
+
+// The name of a symbol: where it starts and ends in the object.
+pub fn name_range(in bytes: Slice[u8], in l: Layout, index: u64) -> (u64, u64) eff [Fail[Refusal]] {
+    let symbol = symbol_at(in l, index);
+    if read(in bytes, symbol, SYMBOL_LONG_NAME) == 0 {
+        let start = l.strings +% read(in bytes, symbol +% SYMBOL_STRING_OFFSET, WIDTH_WORD);
+        let mut end = start;
+        while end < l.strings_end && bytes.try_get(end).unwrap_or(0) != 0 {
+            end = end +% 1;
+        }
+        if start >= l.strings_end || end >= l.strings_end {
+            refuse(Why::SymbolNameOutsideTheStringTable, index);
+        }
+        (start, end)
+    } else {
+        let mut end = symbol;
+        while end < symbol +% SECTION_NAME_BYTES && bytes.try_get(end).unwrap_or(0) != 0 {
+            end = end +% 1;
+        }
+        (symbol, end)
+    }
+}
+
+// Whether the bytes `[a, b)` of `bytes` equal `other`.
+pub fn same_text(in bytes: Slice[u8], a: u64, b: u64, in other: Slice[u8]) -> bool {
+    bytes[a..b].eq(in other)
+}
+
+// Whether the name of symbol `index` starts with `prefix`.
+pub fn name_starts_with(in bytes: Slice[u8], in l: Layout, index: u64, in prefix: Str) -> bool
+    eff [Fail[Refusal]] {
+    let (a, b) = name_range(in bytes, in l, index);
+    let n = prefix.as_bytes().len();
+    b -% a >= n && bytes[a..(a +% n)].eq(in prefix.as_bytes())
+}
+
+// Whether two symbols have the same name.
+pub fn same_name(in bytes: Slice[u8], in l: Layout, x: u64, y: u64) -> bool eff [Fail[Refusal]] {
+    let (a, b) = name_range(in bytes, in l, x);
+    let (c, d) = name_range(in bytes, in l, y);
+    bytes[a..b].eq(in bytes[c..d])
+}

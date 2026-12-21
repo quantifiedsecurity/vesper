@@ -1,0 +1,737 @@
+// The Win64 exception metadata of an object the compiler emits for
+// x86_64-pc-windows-msvc: the `.pdata` rows, the `.xdata` unwind records they
+// name, and the local cells an indirect call goes through. The checks tie
+// each unwind record to the prologue bytes in `.text` it describes.
+use self::coff::{
+    Layout,
+    RELOC_ADDR32NB,
+    RELOC_ADDR64,
+    RELOC_REL32,
+    Refusal,
+    WIDTH_BYTE,
+    WIDTH_SHORT,
+    WIDTH_WORD,
+    Why,
+    alignment,
+    data,
+    find_section,
+    is_code,
+    is_function,
+    is_global,
+    is_local,
+    is_symbol,
+    name_range,
+    name_starts_with,
+    next_symbol,
+    parse,
+    read,
+    refuse,
+    relocation_count,
+    relocation_offset,
+    relocation_symbol,
+    relocation_type,
+    relocation_width,
+    same_name,
+    section_of,
+    value,
+};
+
+const TEXT: Str = ".text";
+const PDATA: Str = ".pdata";
+const XDATA: Str = ".xdata";
+const RDATA: Str = ".rdata";
+// The name of a local cell holding the address an indirect call goes through,
+// followed by the index of the symbol it points at.
+const REFERENCE_PREFIX: Str = ".Lrefptr.";
+
+// Starting bound for the lowest saved-register offset seen so far: above every real
+// offset, so the first save passes the overlap check.
+const NO_SAVE_YET: u64 = 0xffffffffffffffff;
+
+// `RUNTIME_FUNCTION`: three image-relative addresses (begin, end, unwind info).
+const RVA: u64 = 4;
+const RUNTIME_FUNCTION: u64 = 12;
+const RUNTIME_INFO: u64 = 8;
+// `UNWIND_INFO`: the header (version and flags, prologue size, code count,
+// frame register) and one two-byte slot for each unwind code.
+const HEADER: u64 = 4;
+const SLOT: u64 = 2;
+// The header's fields (version and flags, prologue size, code count, frame register) and the
+// bytes of a slot (the offset of the instruction end it describes, then the operation).
+const HEADER_VERSION: u64 = 0;
+const HEADER_PROLOGUE: u64 = 1;
+const HEADER_CODES: u64 = 2;
+const HEADER_FRAME: u64 = 3;
+const SLOT_OFFSET: u64 = 0;
+const SLOT_OPERATION: u64 = 1;
+// A row's three address cells each have one relocation.
+const ROW_RELOCATIONS: u64 = 3;
+const WORD: u64 = 8;
+const VECTOR: u64 = 16;
+const VERSION_ONE_NO_HANDLER: u8 = 1;
+// The unwind operations in use and the field that carries the register.
+const ALLOC_LARGE: u8 = 1;
+const ALLOC_SMALL: u8 = 2;
+const SAVE_NONVOL: u8 = 4;
+const SAVE_XMM128: u8 = 8;
+const INFO_SHIFT: u8 = 4;
+const OP_MASK: u8 = 0xf;
+const FIRST_SAVED_XMM: u8 = 6;
+// The instruction bytes of a prologue: `push rbp; mov rbp, rsp`, `sub rsp, imm8`,
+// `sub rsp, imm32` and the stack probe `mov [rsp - n], rax`.
+const PUSH_RBP: u8 = 0x55;
+const REX_W: u8 = 0x48;
+const MOV_RM: u8 = 0x89;
+const MODRM_RBP_RSP: u8 = 0xe5;
+const SUB_IMM8: u8 = 0x83;
+const SUB_IMM32: u8 = 0x81;
+const SUB_RSP: u8 = 0xec;
+const PROBE_MODRM: u8 = 0x84;
+const PROBE_SIB: u8 = 0x24;
+const PAGE: u64 = 4096;
+const SHORT_FRAME_LIMIT: u64 = 127;
+// The positions of the bytes of an instruction, and how many bytes of an instruction
+// precede the displacement of a direct (`e8`) and an indirect (`ff 15`) call.
+const BYTE_0: u64 = 0;
+const BYTE_1: u64 = 1;
+const BYTE_2: u64 = 2;
+const BYTE_3: u64 = 3;
+const DIRECT_CALL_BYTES: u64 = 1;
+const INDIRECT_CALL_BYTES: u64 = 2;
+const CALL_REL32: u8 = 0xe8;
+const CALL_INDIRECT: u8 = 0xff;
+const CALL_RIP: u8 = 0x15;
+// The encoding of a store to [rsp + offset]: prefixes, opcode, ModRM and SIB.
+const EXTENDED: u8 = 8;
+const REX_R: u8 = 0x44;
+const REX_WR: u8 = 0x4c;
+const MOVUPS_ESCAPE: u8 = 0x0f;
+const MOVUPS_STORE: u8 = 0x11;
+const MODRM_SIB: u8 = 4;
+const SIB_RSP: u8 = 0x24;
+const REG_SHIFT: u8 = 3;
+const DISP8: u8 = 0x40;
+const DISP32: u8 = 0x80;
+const BYTE_RADIX: u64 = 256;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+const MAX_I8: u64 = 127;
+
+// The words of one unwind row: where the function begins and ends in `.text`,
+// where its record starts in `.xdata` and how long it is.
+pub const ROW_WORDS: u64 = 4;
+const ROW_BEGIN: u64 = 0;
+const ROW_END: u64 = 1;
+const ROW_INFO: u64 = 2;
+const ROW_LENGTH: u64 = 3;
+
+fn word(in rows: Slice[u64], row: u64, column: u64) -> u64 {
+    rows.try_get(row *% ROW_WORDS +% column).unwrap_or(0)
+}
+
+// The symbol of `.pdata` relocation `k`, after checking its type and that it
+// patches exactly the three address cells of one row.
+fn row_symbol(in b: Slice[u8], in l: Layout, pdata: u64, at: u64) -> u64 eff [Fail[Refusal]] {
+    let mut found: u64 = 0;
+    let mut symbol: u64 = 0;
+    for k in 0..relocation_count(in b, in l, pdata) {
+        if relocation_offset(in b, in l, pdata, k) == at {
+            found = found +% 1;
+            symbol = relocation_symbol(in b, in l, pdata, k);
+        }
+    }
+    if found == 0 {
+        refuse(Why::MissingUnwindRelocation, at);
+    }
+    if found > 1 {
+        refuse(Why::DuplicateUnwindRelocation, at);
+    }
+    symbol
+}
+
+// One address cell of a row: the section-relative address of the symbol the
+// relocation names plus the addend in the cell, which must lie in `section`.
+fn resolve(in b: Slice[u8], in l: Layout, pdata: u64, at: u64, section: u64) -> u64
+    eff [Fail[Refusal]] {
+    let symbol = row_symbol(in b, in l, pdata, at);
+    if symbol >= l.symbols || !is_symbol(in b, in l, symbol) {
+        refuse(Why::UnwindRelocationNamesNoSymbol, at);
+    }
+    if section_of(in b, in l, symbol) != section {
+        refuse(Why::WrongUnwindTarget, at);
+    }
+    let table = data(in b, in l, pdata);
+    value(in b, in l, symbol) +% read(in table, at, RVA)
+}
+
+// The unwind rows, in the order of `.pdata`: `ROW_WORDS` words each. Both
+// writers use one `.text` section, and the three fields are implicit addends,
+// so each address resolves through its own relocation. An object with neither
+// section has no rows.
+pub fn rows(in b: Slice[u8], in l: Layout) -> ChunkSeq[u64] eff [Fail[Refusal]] {
+    let mut result = ChunkSeq::new[u64]();
+    let pdata = find_section(in b, in l, PDATA);
+    let xdata = find_section(in b, in l, XDATA);
+    let text = find_section(in b, in l, TEXT);
+    if pdata == 0 && xdata == 0 {
+        return result;
+    }
+    if pdata == 0 || xdata == 0 || text == 0 {
+        refuse(Why::IncompletePdataXdataPair, 0);
+    }
+    let table = data(in b, in l, pdata);
+    let programs = data(in b, in l, xdata);
+    if table.len() == 0
+        || table.len() % RUNTIME_FUNCTION != 0
+        || alignment(in b, in l, pdata) < RVA
+        || alignment(in b, in l, xdata) < RVA
+        || relocation_count(in b, in l, xdata) != 0
+    {
+        refuse(Why::InvalidOrEmptyWin64UnwindSections, table.len());
+    }
+    let count = table.len() / RUNTIME_FUNCTION;
+    for k in 0..relocation_count(in b, in l, pdata) {
+        if relocation_type(in b, in l, pdata, k) != RELOC_ADDR32NB {
+            refuse(Why::UnwindRelocationOfTheWrongType, k);
+        }
+    }
+    // Each row owns three relocations: no more and no fewer.
+    if relocation_count(in b, in l, pdata) != count *% ROW_RELOCATIONS {
+        refuse(Why::OrphanUnwindRelocations, relocation_count(in b, in l, pdata));
+    }
+    let mut next_info: u64 = 0;
+    let mut previous_end: u64 = 0;
+    for row in 0..count {
+        let start = row *% RUNTIME_FUNCTION;
+        let begin = resolve(in b, in l, pdata, start, text);
+        let end = resolve(in b, in l, pdata, start +% RVA, text);
+        let info = resolve(in b, in l, pdata, start +% RUNTIME_INFO, xdata);
+        if begin < previous_end || begin >= end || info != next_info {
+            refuse(Why::InvalidUnwindRow, begin);
+        }
+        if info +% HEADER > programs.len() {
+            refuse(Why::TruncatedUnwindInfo, info);
+        }
+        let codes = read(in programs, info +% HEADER_CODES, WIDTH_BYTE);
+        let used = HEADER +% codes *% SLOT;
+        let length = (used +% RVA -% 1) / RVA *% RVA;
+        next_info = info +% length;
+        if next_info > programs.len() {
+            refuse(Why::TruncatedUnwindCodes, info);
+        }
+        result.push(begin);
+        result.push(end);
+        result.push(info);
+        result.push(length);
+        previous_end = end;
+    }
+    if next_info != programs.len() {
+        refuse(Why::OrphanXdataRecords, next_info);
+    }
+    result
+}
+
+fn push_all(inout bytes_out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    bytes_out.extend(in bytes);
+}
+
+// `count` bytes of `v`, least significant first.
+fn push_le(inout bytes_out: ChunkSeq[u8], v: u64, count: u64) {
+    let mut rest = v;
+    for _ in 0..count {
+        bytes_out.push(wrapping_u8(rest % BYTE_RADIX));
+        rest = rest / BYTE_RADIX;
+    }
+}
+
+fn push_u32(inout bytes_out: ChunkSeq[u8], v: u64) {
+    push_le(inout bytes_out, v, WIDTH_WORD);
+}
+
+fn push_probe(inout bytes_out: ChunkSeq[u8]) {
+    bytes_out.push(REX_W);
+    bytes_out.push(MOV_RM);
+    bytes_out.push(PROBE_MODRM);
+    bytes_out.push(PROBE_SIB);
+}
+
+fn push_sub(inout bytes_out: ChunkSeq[u8], opcode: u8) {
+    bytes_out.push(REX_W);
+    bytes_out.push(opcode);
+    bytes_out.push(SUB_RSP);
+}
+
+// The prologue instructions of an allocation of `bytes`: a stack probe for
+// each page past the first, then the subtraction.
+fn allocation(bytes: u64) -> ChunkSeq[u8] {
+    let mut bytes_out = ChunkSeq::new[u8]();
+    let mut page = PAGE;
+    while page < bytes {
+        push_probe(inout bytes_out);
+        push_u32(inout bytes_out, 0 -% page);
+        page = page +% PAGE;
+    }
+    if bytes <= SHORT_FRAME_LIMIT {
+        push_sub(inout bytes_out, SUB_IMM8);
+        bytes_out.push(wrapping_u8(bytes));
+    } else {
+        push_sub(inout bytes_out, SUB_IMM32);
+        push_u32(inout bytes_out, bytes);
+    }
+    bytes_out
+}
+
+// The store of a saved register to [rsp + offset].
+fn store(register: u8, xmm: bool, offset: u64) -> ChunkSeq[u8] {
+    let mut bytes_out = ChunkSeq::new[u8]();
+    let high = register >= EXTENDED;
+    if xmm {
+        if high {
+            bytes_out.push(REX_R);
+        }
+        bytes_out.push(MOVUPS_ESCAPE);
+        bytes_out.push(MOVUPS_STORE);
+    } else {
+        bytes_out.push(if high { REX_WR } else { REX_W });
+        bytes_out.push(MOV_RM);
+    }
+    let (mode, width): (u8, u64) = if offset == 0 {
+        (0, 0)
+    } else if offset <= MAX_I8 {
+        (DISP8, WIDTH_BYTE)
+    } else {
+        (DISP32, WIDTH_WORD)
+    };
+    bytes_out.push(mode | ((register % EXTENDED) << REG_SHIFT) | MODRM_SIB);
+    bytes_out.push(SIB_RSP);
+    push_le(inout bytes_out, offset, width);
+    bytes_out
+}
+
+// rbx, rbp, rsi, rdi and r12 to r15 are the registers Win64 requires a function to preserve.
+const RBX: u8 = 3;
+const RBP: u8 = 5;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
+const FIRST_SAVED_GENERAL: u8 = 12;
+const LAST_GENERAL: u8 = 15;
+
+fn is_nonvolatile(register: u8) -> bool {
+    register == RBX
+        || register == RBP
+        || register == RSI
+        || register == RDI
+        || (register >= FIRST_SAVED_GENERAL && register <= LAST_GENERAL)
+}
+
+fn two_byte(in bytes: Slice[u8], at: u64) -> u64 {
+    read(in bytes, at, WIDTH_SHORT)
+}
+
+// Reconstructs the prologue from the unwind codes of `record` and compares it
+// with the first bytes of `code`. The offsets must identify real instruction
+// ends, even for guard probes and high registers. `code` ends where the
+// prologue's unwind range does.
+fn validate(in code: Slice[u8], in record: Slice[u8]) eff [Fail[Refusal]] {
+    if record.len() < HEADER {
+        refuse(Why::MissingHeader, 0);
+    }
+    let version = record.try_get(HEADER_VERSION).unwrap_or(0);
+    let length = widen_u64(record.try_get(HEADER_PROLOGUE).unwrap_or(0));
+    let count = widen_u64(record.try_get(HEADER_CODES).unwrap_or(0));
+    let frame = record.try_get(HEADER_FRAME).unwrap_or(0);
+    let mut end = length;
+    if version != VERSION_ONE_NO_HANDLER || end >= code.len() || count == 0 || frame != 0 {
+        refuse(Why::InvalidVersionFlagsPrologueSizeOrFrameRegister, end);
+    }
+    // The codes, in reverse prologue order.
+    let mut slot: u64 = 0;
+    let mut first_save: u64 = NO_SAVE_YET;
+    let mut saved_end: u64 = 0;
+    let mut saved = ChunkSeq::new[u64]();
+    let mut allocated = false;
+    while slot < count {
+        let at = widen_u64(record.try_get(HEADER +% slot *% SLOT +% SLOT_OFFSET).unwrap_or(0));
+        let operation = record.try_get(HEADER +% slot *% SLOT +% SLOT_OPERATION).unwrap_or(0);
+        slot = slot +% 1;
+        if at == 0 || at != end {
+            refuse(Why::UnwindCodesDoNotDescribeThePrologueInReverseOrder, at);
+        }
+        let op = operation & OP_MASK;
+        let info = operation >> INFO_SHIFT;
+        let mut instruction = ChunkSeq::new[u8]();
+        if op == ALLOC_SMALL || op == ALLOC_LARGE {
+            let mut bytes: u64 = 0;
+            if op == ALLOC_SMALL {
+                bytes = (widen_u64(info) +% 1) *% WORD;
+            } else if info == 0 && slot < count {
+                bytes = two_byte(in record, HEADER +% slot *% SLOT) *% WORD;
+                slot = slot +% 1;
+            } else {
+                refuse(Why::InvalidLargeAllocation, at);
+            }
+            if slot < count || bytes == 0 || saved_end > bytes {
+                refuse(Why::InvalidUnwindFrameAllocation, at);
+            }
+            allocated = true;
+            instruction = allocation(bytes);
+        } else if op == SAVE_NONVOL || op == SAVE_XMM128 {
+            let xmm = op == SAVE_XMM128;
+            let width = if xmm { VECTOR } else { WORD };
+            if slot >= count {
+                refuse(Why::MissingUnwindOperand, at);
+            }
+            let offset = two_byte(in record, HEADER +% slot *% SLOT) *% width;
+            slot = slot +% 1;
+            let bad = if xmm {
+                info < FIRST_SAVED_XMM
+            } else {
+                !is_nonvolatile(info)
+            };
+            let key = widen_u64(op) *% BYTE_RADIX +% widen_u64(info);
+            let mut repeated = false;
+            for k in 0..saved.len() {
+                if saved.try_get(k).unwrap_or(0) == key {
+                    repeated = true;
+                }
+            }
+            if bad || repeated {
+                refuse(Why::InvalidOrRepeatedNonvolatileRegister, at);
+            }
+            saved.push(key);
+            if offset +% width > first_save {
+                refuse(Why::OverlappingRegisterSaves, at);
+            }
+            first_save = offset;
+            if offset +% width > saved_end {
+                saved_end = offset +% width;
+            }
+            instruction = store(info, xmm, offset);
+        } else {
+            refuse(Why::UnexpectedUnwindOperation, widen_u64(operation));
+        }
+        let start = if slot < count {
+            widen_u64(record.try_get(HEADER +% slot *% SLOT +% SLOT_OFFSET).unwrap_or(0))
+        } else {
+            0
+        };
+        if start >= end || !code[start..end].eq(in instruction.as_slice()) {
+            refuse(Why::UnwindOperationDisagreesWithThePrologue, end);
+        }
+        end = start;
+    }
+    if !allocated {
+        refuse(Why::MissingUnwindFrameSetup, 0);
+    }
+}
+
+fn byte_at(in code: Slice[u8], at: u64) -> u8 {
+    code.try_get(at).unwrap_or(0)
+}
+
+// Whether the code starts with `sub rsp, imm8`, `sub rsp, imm32`, a stack
+// probe or `push rbp; mov rbp, rsp`: the first instructions of a framed function.
+fn starts_framed(in code: Slice[u8]) -> bool {
+    let sub = byte_at(in code, BYTE_0) == REX_W
+        && (byte_at(in code, BYTE_1) == SUB_IMM8 || byte_at(in code, BYTE_1) == SUB_IMM32)
+        && byte_at(in code, BYTE_2) == SUB_RSP;
+    let probe = byte_at(in code, BYTE_0) == REX_W
+        && byte_at(in code, BYTE_1) == MOV_RM
+        && byte_at(in code, BYTE_2) == PROBE_MODRM
+        && byte_at(in code, BYTE_3) == PROBE_SIB;
+    let frame = byte_at(in code, BYTE_0) == PUSH_RBP
+        && byte_at(in code, BYTE_1) == REX_W
+        && byte_at(in code, BYTE_2) == MOV_RM
+        && byte_at(in code, BYTE_3) == MODRM_RBP_RSP;
+    sub || probe || frame
+}
+
+// Whether the bytes before `at` end with `call [rip + rel32]` (`indirect`) or `call rel32`.
+fn call_before(in code: Slice[u8], at: u64, indirect: bool) -> bool {
+    if indirect {
+        at >= INDIRECT_CALL_BYTES
+            && byte_at(in code, at -% INDIRECT_CALL_BYTES) == CALL_INDIRECT
+            && byte_at(in code, at -% DIRECT_CALL_BYTES) == CALL_RIP
+    } else {
+        at >= DIRECT_CALL_BYTES && byte_at(in code, at -% DIRECT_CALL_BYTES) == CALL_REL32
+    }
+}
+
+// Where the displacement of the first `call [rip + rel32]` of the code lies, or
+// the length of the code when it holds none.
+pub fn first_indirect_call(in b: Slice[u8], in l: Layout) -> u64 eff [Fail[Refusal]] {
+    let text = find_section(in b, in l, TEXT);
+    let code = data(in b, in l, text);
+    let mut found = code.len();
+    for k in 0..relocation_count(in b, in l, text) {
+        let at = relocation_offset(in b, in l, text, k);
+        if call_before(in code, at, true) && at < found {
+            found = at;
+        }
+    }
+    found
+}
+
+// A PC-relative indirect call needs a local pointer cell, otherwise the
+// processor reads a function's opening bytes as an address. Checks both
+// relocation edges and the implicit addend, and returns the number of cells.
+pub fn check_references(in b: Slice[u8], in l: Layout) -> u64 eff [Fail[Refusal]] {
+    let rdata = find_section(in b, in l, RDATA);
+    let text = find_section(in b, in l, TEXT);
+    let mut cells = ChunkSeq::new[u64]();
+    let mut targets = ChunkSeq::new[u64]();
+    let mut index: u64 = 0;
+    while index < l.symbols {
+        if name_starts_with(in b, in l, index, in REFERENCE_PREFIX) {
+            if rdata == 0 {
+                refuse(Why::MissingRdata, index);
+            }
+            let (a, z) = name_range(in b, in l, index);
+            let prefix = REFERENCE_PREFIX.as_bytes().len();
+            let mut target: u64 = 0;
+            for k in (a +% prefix)..z {
+                let digit = widen_u64(b.try_get(k).unwrap_or(0)) -% ASCII_ZERO;
+                if digit >= DECIMAL_BASE {
+                    refuse(Why::ReferenceCellNameIsNotANumber, index);
+                }
+                target = target *% DECIMAL_BASE +% digit;
+            }
+            let cell = data(in b, in l, rdata);
+            let at = value(in b, in l, index);
+            let mut fresh = true;
+            for k in 0..targets.len() {
+                if targets.try_get(k).unwrap_or(0) == target {
+                    fresh = false;
+                }
+            }
+            if !is_local(in b, in l, index)
+                || section_of(in b, in l, index) != rdata
+                || alignment(in b, in l, rdata) < WORD
+                || at % WORD != 0
+                || at +% WORD > cell.len()
+                || !fresh
+            {
+                refuse(Why::InvalidOrDuplicateCoffReferenceCell, index);
+            }
+            for k in 0..WORD {
+                if cell.try_get(at +% k).unwrap_or(1) != 0 {
+                    refuse(Why::CoffReferenceCellHoldsAnAddress, index);
+                }
+            }
+            let mut found: u64 = 0;
+            let mut ok = false;
+            for k in 0..relocation_count(in b, in l, rdata) {
+                if relocation_offset(in b, in l, rdata, k) == at {
+                    found = found +% 1;
+                    let named = relocation_symbol(in b, in l, rdata, k);
+                    ok = named == target && relocation_type(in b, in l, rdata, k) == RELOC_ADDR64;
+                    if ok {
+                        ok = named < l.symbols && is_symbol(in b, in l, named);
+                    }
+                    if ok {
+                        ok = !name_starts_with(in b, in l, named, in REFERENCE_PREFIX);
+                    }
+                }
+            }
+            if found != 1 || !ok {
+                refuse(Why::InvalidCoffReferenceRelocation, index);
+            }
+            cells.push(index);
+            targets.push(target);
+        }
+        index = next_symbol(in b, in l, index);
+    }
+    if text == 0 {
+        refuse(Why::MissingText, 0);
+    }
+    let code = data(in b, in l, text);
+    let mut used = ChunkSeq::new[bool]();
+    for _ in 0..cells.len() {
+        used.push(false);
+    }
+    for k in 0..relocation_count(in b, in l, text) {
+        let at = relocation_offset(in b, in l, text, k);
+        let named = relocation_symbol(in b, in l, text, k);
+        let mut cell: u64 = cells.len();
+        for j in 0..cells.len() {
+            if cells.try_get(j).unwrap_or(0) == named {
+                cell = j;
+            }
+        }
+        if cell < cells.len() {
+            if relocation_type(in b, in l, text, k) != RELOC_REL32 || read(in code, at, RVA) != 0 {
+                refuse(Why::InvalidReferenceCellAccess, at);
+            }
+            let _ = used.try_set(cell, true);
+        } else if call_before(in code, at, true) {
+            refuse(Why::IndirectCallBypassedReferenceCell, at);
+        }
+    }
+    for j in 0..used.len() {
+        if !used.try_get(j).unwrap_or(false) {
+            refuse(Why::UnreferencedCoffReferenceCell, j);
+        }
+    }
+    cells.len()
+}
+
+// The global functions the object exports: every global symbol defined in a
+// code section. Returns the symbols' indexes, after the checks that make the
+// object's link interface well formed: no empty or repeated name, a symbol
+// inside its section and every relocation inside its section.
+fn exports(in b: Slice[u8], in l: Layout) -> ChunkSeq[u64] eff [Fail[Refusal]] {
+    let mut result = ChunkSeq::new[u64]();
+    let mut index: u64 = 0;
+    while index < l.symbols {
+        let number = section_of(in b, in l, index);
+        if is_global(in b, in l, index) && number != 0 {
+            if is_code(in b, in l, number) {
+                let (a, z) = name_range(in b, in l, index);
+                if value(in b, in l, index) >= data(in b, in l, number).len() {
+                    refuse(Why::FunctionOutsideItsTextSection, index);
+                }
+                let mut repeated = a == z;
+                for k in 0..result.len() {
+                    if same_name(in b, in l, result.try_get(k).unwrap_or(0), index) {
+                        repeated = true;
+                    }
+                }
+                if repeated {
+                    refuse(Why::EmptyOrRepeatedGlobal, index);
+                }
+                result.push(index);
+            }
+        }
+        index = next_symbol(in b, in l, index);
+    }
+    if result.len() == 0 {
+        refuse(Why::ObjectDefinesNoExternalFunctions, 0);
+    }
+    for number in 1..(l.sections +% 1) {
+        for k in 0..relocation_count(in b, in l, number) {
+            let at = relocation_offset(in b, in l, number, k);
+            let width = relocation_width(relocation_type(in b, in l, number, k));
+            let named = relocation_symbol(in b, in l, number, k);
+            if width == 0 || at +% width > data(in b, in l, number).len() {
+                refuse(Why::RelocationOutsideItsSection, at);
+            }
+            if named >= l.symbols || !is_symbol(in b, in l, named) {
+                refuse(Why::RelocationNamesNoSymbol, at);
+            }
+        }
+    }
+    result
+}
+
+// Win64 permits no RUNTIME_FUNCTION for a frameless leaf. The compiler always
+// puts the probes and the subtraction at the very start of a framed function,
+// and a direct call also needs an allocated frame (the caller's shadow space).
+// Checks every function and returns how many unwind rows the object holds.
+pub fn coverage(in b: Slice[u8], in l: Layout) -> u64 eff [Fail[Refusal]] {
+    let exported = exports(in b, in l);
+    let text = find_section(in b, in l, TEXT);
+    if text == 0 || !is_code(in b, in l, text) {
+        refuse(Why::MissingOrNonExecutableText, text);
+    }
+    let code = data(in b, in l, text);
+    let frames = rows(in b, in l);
+    let frame_count = frames.len() / ROW_WORDS;
+    // Every function symbol, by address.
+    let mut starts = ChunkSeq::new[u64]();
+    let mut index: u64 = 0;
+    while index < l.symbols {
+        if is_function(in b, in l, index) && section_of(in b, in l, index) != 0 {
+            let at = value(in b, in l, index);
+            if at >= code.len() || section_of(in b, in l, index) != text {
+                refuse(Why::InvalidFunction, index);
+            }
+            for k in 0..starts.len() {
+                if value(in b, in l, starts.try_get(k).unwrap_or(0)) == at {
+                    refuse(Why::DuplicateFunction, at);
+                }
+            }
+            starts.push(index);
+        }
+        index = next_symbol(in b, in l, index);
+    }
+    // The call sites: a direct call or a call through a cell.
+    let mut calls = ChunkSeq::new[u64]();
+    for k in 0..relocation_count(in b, in l, text) {
+        let at = relocation_offset(in b, in l, text, k);
+        if call_before(in code, at, false) || call_before(in code, at, true) {
+            calls.push(at);
+        }
+    }
+    let mut covered: u64 = 0;
+    let mut matched: u64 = 0;
+    for k in 0..starts.len() {
+        let symbol = starts.try_get(k).unwrap_or(0);
+        let begin = value(in b, in l, symbol);
+        // The function runs to the next function's start, or the end of the text.
+        let mut limit = code.len();
+        for j in 0..starts.len() {
+            let other = value(in b, in l, starts.try_get(j).unwrap_or(0));
+            if other > begin && other < limit {
+                limit = other;
+            }
+        }
+        let body = code[begin..limit];
+        let mut framed = false;
+        for r in 0..frame_count {
+            if word(in frames.as_slice(), r, ROW_BEGIN) == begin {
+                framed = true;
+                let end = word(in frames.as_slice(), r, ROW_END);
+                if end > limit {
+                    refuse(Why::UnwindRangeDoesNotCoverTheFunction, begin);
+                }
+                for z in end..limit {
+                    if code.try_get(z).unwrap_or(1) != 0 {
+                        refuse(Why::UnwindRangeDoesNotCoverTheFunction, begin);
+                    }
+                }
+                let info = word(in frames.as_slice(), r, ROW_INFO);
+                let length = word(in frames.as_slice(), r, ROW_LENGTH);
+                let xdata = data(in b, in l, find_section(in b, in l, XDATA));
+                validate(in code[begin..end], in xdata[info..(info +% length)]);
+                matched = matched +% 1;
+            }
+        }
+        if !framed {
+            let mut calling = false;
+            for c in 0..calls.len() {
+                let at = calls.try_get(c).unwrap_or(0);
+                if at >= begin && at < limit {
+                    calling = true;
+                }
+            }
+            if starts_framed(in body) || calling {
+                refuse(Why::MissingUnwindRecordForAFramedFunction, begin);
+            }
+        }
+        if is_global(in b, in l, symbol) {
+            covered = covered +% 1;
+            let mut listed = false;
+            for e in 0..exported.len() {
+                if same_name(in b, in l, exported.try_get(e).unwrap_or(0), symbol) {
+                    listed = true;
+                }
+            }
+            if !listed {
+                refuse(Why::GlobalFunctionOutsideTheExportList, begin);
+            }
+        }
+    }
+    if matched != frame_count || covered != exported.len() {
+        refuse(Why::UnmatchedPdataRowsOrUncoveredExports, matched);
+    }
+    frame_count
+}
+
+// Checks one object: its unwind coverage and its reference cells. Returns the
+// number of unwind rows and of reference cells.
+pub fn check_object(in b: Slice[u8]) -> (u64, u64) eff [Fail[Refusal]] {
+    let l = parse(in b);
+    let frames = coverage(in b, in l);
+    let cells = check_references(in b, in l);
+    (frames, cells)
+}

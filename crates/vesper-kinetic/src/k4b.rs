@@ -9,7 +9,7 @@ use crate::rigid::{
     RigidCollider, RigidConfig, RigidError, RigidJoint, RigidMaterial, RigidWorld, SleepConfig,
 };
 
-type Vr = port::vesper__kinetic__rigid_1world__RigidWorld;
+pub(crate) type Vr = port::vesper__kinetic__rigid_1world__RigidWorld;
 
 const SEEDS: u64 = 12;
 /// Ticks each differential scene runs, and the bodies of the stacked scene.
@@ -244,7 +244,7 @@ fn vesper_hashes(v: &Vr) -> ([u8; 32], [u8; 32]) {
     )
 }
 
-fn assert_same(rust: &RigidWorld, vesper: &Vr, why: &str) {
+pub(crate) fn assert_same(rust: &RigidWorld, vesper: &Vr, why: &str) {
     assert_eq!(port::rigid_world_tick(vesper), rust.tick(), "{why}: tick");
     assert_eq!(
         port::rigid_world_len(vesper),
@@ -292,7 +292,7 @@ fn assert_same(rust: &RigidWorld, vesper: &Vr, why: &str) {
     assert_eq!(b3, want.blake3, "{why}: blake3");
 }
 
-fn construct(
+pub(crate) fn construct(
     config: RigidConfig,
     bodies: &[RigidBody],
     colliders: &[RigidCollider],
@@ -316,7 +316,7 @@ fn construct(
 /// Colliders of `colliders` that are spheres, boxes and capsules.
 const BASIC_COLLIDERS: u64 = 3;
 
-fn colliders() -> Vec<RigidCollider> {
+pub(crate) fn colliders() -> Vec<RigidCollider> {
     let material = |s: f32, d: f32, r: f32, roll: f32| RigidMaterial {
         static_friction: s,
         dynamic_friction: d,
@@ -387,7 +387,7 @@ fn scene_of(rng: &mut Rng, n: usize, kinds: u64) -> Vec<RigidBody> {
         .collect()
 }
 
-fn base_config() -> RigidConfig {
+pub(crate) fn base_config() -> RigidConfig {
     RigidConfig::default()
 }
 
@@ -549,7 +549,7 @@ fn construction_failures_agree() {
 }
 
 /// Failures of the tick, as the Rust world reports them.
-fn tick_error(e: RigidFailure) -> RigidError {
+pub(crate) fn tick_error(e: RigidFailure) -> RigidError {
     match e {
         RigidFailure::ManifoldOverflow { capacity } => RigidError::ManifoldOverflow { capacity },
         RigidFailure::Narrowphase { a, b, error } => RigidError::Narrowphase {
@@ -1325,9 +1325,9 @@ const CONFIG_SLEEP: u8 = 9;
 const SLEEP_REASON: &str = "sleep thresholds must be finite and >= 0, ticks >= 1";
 /// Ticks of the sleeping scenes, and the quiet ticks an island needs.
 const SLEEP_SCENE_TICKS: usize = 90;
-const SLEEP_AFTER: u32 = 6;
+pub(crate) const SLEEP_AFTER: u32 = 6;
 
-fn sleep_both(rust: &mut RigidWorld, vesper: &mut Vr, config: Option<SleepConfig>) {
+pub(crate) fn sleep_both(rust: &mut RigidWorld, vesper: &mut Vr, config: Option<SleepConfig>) {
     let r = rust.set_sleeping(config);
     let c = config.unwrap_or_default();
     let v = port::rigid_world_set_sleeping(
@@ -1346,7 +1346,7 @@ fn sleep_both(rust: &mut RigidWorld, vesper: &mut Vr, config: Option<SleepConfig
     }
 }
 
-fn settle(ticks: u32) -> SleepConfig {
+pub(crate) fn settle(ticks: u32) -> SleepConfig {
     SleepConfig {
         linear_threshold: 0.5,
         angular_threshold: 0.5,
@@ -1584,7 +1584,7 @@ fn unit_sphere_points(n: usize) -> Vec<[f32; 3]> {
 }
 
 /// The basic colliders, then hulls and segments.
-fn shape_colliders() -> Vec<RigidCollider> {
+pub(crate) fn shape_colliders() -> Vec<RigidCollider> {
     let material = RigidMaterial {
         static_friction: 0.5,
         dynamic_friction: 0.5,

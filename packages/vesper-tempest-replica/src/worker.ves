@@ -1,0 +1,131 @@
+// The requests of the coordinator, served over one connection
+// (`Replica::run` in crates/vesper-tempest/src/replica.rs).
+use @vesper/chorus::replica::{
+    replica_acknowledge,
+    replica_append,
+    replica_campaign,
+    replica_committed,
+    replica_elect,
+    replica_last_flag,
+    replica_last_index,
+    replica_last_term,
+    replica_prepare,
+    replica_propose,
+    replica_vote_on,
+};
+use @vesper/quarry-store::{Store, store_close};
+use self::channel::{recv, send};
+use self::fail::{WorkerError, fault};
+use self::json::{
+    Kind,
+    Request,
+    bool_reply,
+    bytes_reply,
+    number_reply,
+    prepared_reply,
+    unit_reply,
+    vote_reply,
+};
+use self::node::{Node, durable_len, persist_node};
+
+fn campaign(inout n.{core, raft}: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs], Ffi[DurableOs]] {
+    let mut frame = ChunkSeq::new[u8]();
+    if !replica_campaign(inout n.core, r.first, inout frame) {
+        return Result::Err(fault(in "campaign did not advance term"));
+    }
+    persist_node(in n.core, inout n.raft)?;
+    send(fd, in bytes_reply(in frame.as_slice()).as_slice())
+}
+
+fn vote(inout n: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs], Ffi[DurableOs]] {
+    if !replica_vote_on(inout n.core, in r.frame.as_slice()) {
+        return Result::Err(fault(in "RequestVote: wire error"));
+    }
+    persist_node(in n.core, inout n.raft)?;
+    send(fd, in vote_reply(replica_last_term(in n.core), replica_last_flag(in n.core)).as_slice())
+}
+
+fn elect(inout n.{core.core, core.id}: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs]] {
+    let won = replica_elect(inout n.core, r.first, r.now);
+    send(fd, in bool_reply(won).as_slice())
+}
+
+fn propose(inout n: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs], Ffi[DurableOs]] {
+    replica_propose(inout n.core, r.first);
+    persist_node(in n.core, inout n.raft)?;
+    send(fd, in number_reply(durable_len(in n)).as_slice())
+}
+
+fn prepare(inout n.{core}: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs]] {
+    let mut frame = ChunkSeq::new[u8]();
+    if !replica_prepare(inout n.core, r.first, inout frame) {
+        return Result::Err(fault(in "invalid peer"));
+    }
+    send(fd, in prepared_reply(replica_last_index(in n.core), in frame.as_slice()).as_slice())
+}
+
+fn append(inout n: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs], Ffi[DurableOs]] {
+    let mut reply = ChunkSeq::new[u8]();
+    if !replica_append(inout n.core, in r.frame.as_slice(), inout reply) {
+        return Result::Err(fault(in "AppendEntries: wire error"));
+    }
+    persist_node(in n.core, inout n.raft)?;
+    send(fd, in bytes_reply(in reply.as_slice()).as_slice())
+}
+
+fn acknowledge(inout n.{core}: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs]] {
+    if !replica_acknowledge(inout n.core, r.first, r.last, r.now, in r.frame.as_slice()) {
+        return Result::Err(fault(in "AppendAck: wire error"));
+    }
+    if !replica_last_flag(in n.core) {
+        return Result::Err(fault(in "leader stepped down or Chorus invariant failed"));
+    }
+    send(fd, in number_reply(replica_committed(in n.core)).as_slice())
+}
+
+const CONTINUE: bool = true;
+const STOP: bool = false;
+
+// Serves one request; the result is false after `Shutdown`.
+fn step(inout n: Node, inout store: Store, fd: i32) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs], Ffi[DurableOs], Ffi[QuarryOs]] {
+    let r = recv(fd)?;
+    let kind = r.kind;
+    match kind {
+        Kind::Campaign => campaign(inout n, fd, in r),
+        Kind::Vote => vote(inout n, fd, in r),
+        Kind::Elect => elect(inout n, fd, in r),
+        Kind::Propose => propose(inout n, fd, in r),
+        Kind::Prepare => prepare(inout n, fd, in r),
+        Kind::Append => append(inout n, fd, in r),
+        Kind::Acknowledge => acknowledge(inout n, fd, in r),
+        Kind::Shutdown => shutdown(inout store, fd),
+        Kind::Apply | Kind::CutWal | Kind::BeginRead | Kind::FinishRead | Kind::Inspect => {
+            Result::Err(fault(in "the Quarry table requests are not served yet"))
+        },
+    }
+}
+
+fn shutdown(inout store: Store, fd: i32) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs], Ffi[QuarryOs]] {
+    match store_close(inout store) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return Result::Err(fault(in "the Quarry store did not close")),
+    }
+    send(fd, in unit_reply().as_slice())?;
+    Result::Ok(STOP)
+}
+
+// Serves requests until `Shutdown`.
+pub fn serve(inout n: Node, inout store: Store, fd: i32) -> Result[bool, WorkerError]
+    eff [Ffi[ReplicaOs], Ffi[DurableOs], Ffi[QuarryOs]] {
+    while step(inout n, inout store, fd)? == CONTINUE {}
+    Result::Ok(true)
+}

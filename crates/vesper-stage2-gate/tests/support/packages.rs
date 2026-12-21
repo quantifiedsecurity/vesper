@@ -548,6 +548,7 @@ const PRISM_PORTS: &str =
 const H3_BUILDS: &str = "the H3 package builds in crates/vesper-prism-h3";
 const WARP_TLS: &str = "the transport dependencies in crates/vesper-warp-tls";
 const XDP_HOST: &str = "the XDP host packages in .aspect/host-packages.axl";
+const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packages.axl";
 
 /// Directories under `packages/` that are in none of [`COMPILER_PACKAGES`],
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
@@ -592,6 +593,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ("vesper-prism-router", PRISM_PORTS),
     ("vesper-prism-target", PRISM_PORTS),
     ("vesper-prism-warp-live", H3_BUILDS),
+    ("vesper-prism-warp-live-check", WARP_LIVE_HOST),
     ("vesper-prism-warp-peer", H3_BUILDS),
     ("vesper-quarry-catalog", QUARRY_PROBES),
     ("vesper-quarry-catalog-probe", QUARRY_PROBES),
@@ -620,6 +622,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-tempest-coordinator",
         "the coordinator package in crates/vesper-tempest",
+    ),
+    (
+        "vesper-tempest-replica",
+        "the replica worker package in crates/vesper-tempest",
     ),
     ("vesper-vault", "the TLS builds in crates/vesper-warp-tls"),
     ("vesper-warp", "the vesper-warp differential port"),

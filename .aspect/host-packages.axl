@@ -1,21 +1,33 @@
 """Build and exercise the native Linux host packages without privilege escalation."""
 
 load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/native-package.axl", "build_package", "package_compiler")
-load("./lib/process.axl", "capture", "scratch_dir")
+load("./lib/process.axl", "capture", "check", "scratch_dir")
 
 _SKIP = 77
 _ROOT_UID = "0"
 _KPC = "kpc"
-_LINK_FLAGS = {"xdp": ["-latomic"], "xdp-live": ["-latomic"], "rdpmc": ["-latomic"], _KPC: ["-ldl"]}
+_WARP_LIVE = "warp-live-check"
+_LINK_FLAGS = {
+    "xdp": ["-latomic"],
+    "xdp-live": ["-latomic"],
+    "rdpmc": ["-latomic"],
+    _KPC: ["-ldl"],
+    _WARP_LIVE: ["-lvesper_warp_keys", "-lvesper_crypto_sys", "-latomic", "-lpthread", "-ldl", "-lm"],
+}
+_CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
+_WARP_KEYS_SOURCE = "packages/vesper-prism-warp-live-check/native/warp_keys.c"
+_WARP_KEYS_LIBRARY = "libvesper_warp_keys.a"
 _PROBE_SECONDS = 30
 _OUTPUT_LIMIT = 64 * 1024
 _KVM_REPLAY = "Aether KVM_RUN replay passed\n"
 _XDP_REPLAY = "AF_XDP descriptor replay passed\n"
 _WATCH_OK = "userfaultfd dirty pages and rearm passed\n"
 _XDP_LIVE_OK = "AF_XDP live loopback passed\n"
+_WARP_LIVE_OK = "endpoint loopback checks passed\n"
 # What a probe prints when its live part ran (exit 0) and its replay stays silent.
-_LIVE_OUTPUT = {"write-watch": _WATCH_OK, "xdp-live": _XDP_LIVE_OK}
+_LIVE_OUTPUT = {"write-watch": _WATCH_OK, "xdp-live": _XDP_LIVE_OK, _WARP_LIVE: _WARP_LIVE_OK}
 
 # The KVM and XDP programs replay before opening a device. Require that
 # evidence even on a machine without access to the corresponding device.
@@ -23,22 +35,41 @@ _PACKAGES = [
     ("kvm", "crates/vesper-aether/vesper/kvm", _KVM_REPLAY),
     ("xdp", "packages/vesper-warp-umem-xdp", _XDP_REPLAY),
     ("xdp-live", "packages/vesper-warp-umem-xdp-live", ""),
+    (_WARP_LIVE, "packages/vesper-prism-warp-live-check", ""),
     ("write-watch", "crates/vesper-chrono/vesper/write-watch", ""),
     ("rdpmc", "crates/vesper-bench-pmu/vesper/rdpmc", ""),
     (_KPC, "crates/vesper-bench-pmu/vesper/kpc", ""),
 ]
+
+# The directories holding the static libraries a package's `.vsys` files name:
+# the WarpKeys stand-in compiled from its C source, and the crypto shim Bazel builds.
+def _native_libraries(ctx, root, work):
+    directory = work + "/native"
+    ctx.std.fs.create_dir_all(directory)
+    keys = directory + "/warp_keys.o"
+    check(ctx, "cc", ["-c", "-O2", root + "/" + _WARP_KEYS_SOURCE, "-o", keys], root)
+    check(ctx, "ar", ["rcs", directory + "/" + _WARP_KEYS_LIBRARY, keys], root)
+    return [directory, executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0]]
 
 def _run(ctx):
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
         fail("Native host packages require Linux x86-64")
     root = ctx.std.env.aspect_root_dir()
     work = scratch_dir(ctx, "vesper-host-packages-")
-    compiler = package_compiler(ctx, root, work)
+    # Without --compiler or --stage2, use the shipped compiler Bazel builds.
+    if ctx.args.compiler or ctx.args.stage2:
+        compiler = package_compiler(ctx, root, work)
+    else:
+        compiler = struct(native = executable(ctx, root, VESPER))
+    selected = [entry for entry in _PACKAGES if not ctx.args.probe or entry[0] == ctx.args.probe]
+    if not selected:
+        fail("No host probe named %r" % ctx.args.probe)
     privileged = capture(ctx, "id", ["-u"], root).strip() == _ROOT_UID
     skipped = []
-    for name, package, replay in _PACKAGES:
+    for name, package, replay in selected:
         binary = work + "/" + name
-        build_package(ctx, root, work, compiler, name, package, binary, _LINK_FLAGS.get(name, []))
+        search = _native_libraries(ctx, root, work) if name == _WARP_LIVE else []
+        build_package(ctx, root, work, compiler, name, package, binary, _LINK_FLAGS.get(name, []), search)
         if name == _KPC and privileged:
             ctx.std.io.stdout.write("SKIP kpc live probe disabled for root\n")
             skipped.append(name)
@@ -58,7 +89,7 @@ def _run(ctx):
             ctx.std.io.stdout.write("SKIP %s live probe unavailable (exit %d)\n" % (name, _SKIP))
         else:
             ctx.std.io.stdout.write("PASS %s live probe\n" % name)
-    ctx.std.io.stdout.write("Host probes: %d passed, %d skipped\n" % (len(_PACKAGES) - len(skipped), len(skipped)))
+    ctx.std.io.stdout.write("Host probes: %d passed, %d skipped\n" % (len(selected) - len(skipped), len(skipped)))
     return 0
 
 host_packages = task(
@@ -70,5 +101,6 @@ host_packages = task(
         "compiler": args.string(description = "Path to the native vesper compiler"),
         "stage2": args.string(description = "Path to the standalone CLI Wasm built by //:cli_wasm"),
         "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
+        "probe": args.string(description = "Run only the named probe, such as warp-live-check"),
     },
 )

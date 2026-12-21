@@ -117,6 +117,39 @@ impl Abi for crate::port::ContactSearchError {
     }
 }
 
+impl Abi for crate::port::CoupledFailure {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port::CoupledFailure::InvalidConfig(f0) => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port::CoupledFailure::Rigid(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port::CoupledFailure::Soft(f0) => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port::CoupledFailure::Coupling(f0) => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port::CoupledFailure::InvalidConfig(Abi::get(&words[1..])),
+            1 => crate::port::CoupledFailure::Rigid(Abi::get(&words[1..])),
+            2 => crate::port::CoupledFailure::Soft(Abi::get(&words[1..])),
+            3 => crate::port::CoupledFailure::Coupling(Abi::get(&words[1..])),
+            tag => panic!("invalid CoupledFailure tag {tag} from Vesper"),
+        }
+    }
+}
+
 impl Abi for crate::port::EngineError {
     const WORDS: usize = 4;
     fn put(&self, out: &mut [u64]) {
@@ -532,6 +565,115 @@ impl<'a> vesper__kinetic__articulated__ArticulationRef<'a> {
     pub fn saved(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[15]) }
+    }
+}
+
+/// Owned handle of a Vesper `vesper__kinetic__coupled__CoupledWorld` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_kinetic_vesper__kinetic__coupled__CoupledWorld_drop`.
+pub struct vesper__kinetic__coupled__CoupledWorld {
+    words: [u64; 15],
+}
+
+impl vesper__kinetic__coupled__CoupledWorld {
+    /// # Safety
+    /// `words` must hold a `vesper__kinetic__coupled__CoupledWorld` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 15];
+        owned.copy_from_slice(&words[..15]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper__kinetic__coupled__CoupledWorldRef<'_> {
+        vesper__kinetic__coupled__CoupledWorldRef { words: &self.words }
+    }
+}
+
+impl Drop for vesper__kinetic__coupled__CoupledWorld {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_kinetic_vesper__kinetic__coupled__CoupledWorld_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper__kinetic__coupled__CoupledWorld {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper__kinetic__coupled__CoupledWorld { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper__kinetic__coupled__CoupledWorld {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper__kinetic__coupled__CoupledWorld {}
+
+/// A borrowed view of a Vesper `vesper__kinetic__coupled__CoupledWorld` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper__kinetic__coupled__CoupledWorldRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper__kinetic__coupled__CoupledWorldRef<'a> {
+    pub fn radius(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[0..])
+    }
+    pub fn friction(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[1..])
+    }
+    pub fn contacts(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[2..])
+    }
+    pub fn bodies(&self) -> vesper_port_abi::SeqRef<'a, f32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn shape_meta(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn shape_rad(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn local_pts(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
+    }
+    pub fn acc(&self) -> vesper_port_abi::SeqRef<'a, f32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[7]) }
+    }
+    pub fn pos(&self) -> vesper_port_abi::SeqRef<'a, f32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[8]) }
+    }
+    pub fn prev(&self) -> vesper_port_abi::SeqRef<'a, f32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[9]) }
+    }
+    pub fn inv_mass(&self) -> vesper_port_abi::SeqRef<'a, f32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[10]) }
+    }
+    pub fn probe_buf(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[11]) }
+    }
+    pub fn body_verts(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[12]) }
+    }
+    pub fn gjk_out(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[13]) }
+    }
+    pub fn out_meta(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[14]) }
     }
 }
 
@@ -1781,6 +1923,7 @@ const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::ArticulationFailure as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port::ColoringError as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port::ContactSearchError as Abi>::WORDS == 2);
+const _: () = assert!(<crate::port::CoupledFailure as Abi>::WORDS == 5);
 const _: () = assert!(<crate::port::EngineError as Abi>::WORDS == 4);
 const _: () = assert!(<crate::port::GjkError as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::LbvhError as Abi>::WORDS == 3);
@@ -1799,6 +1942,7 @@ unsafe extern "C" {
     fn vesper_kinetic_seq_free(seq: i64) -> i64;
     fn vesper_kinetic_live_allocations() -> i64;
     fn vesper_kinetic_vesper__kinetic__articulated__Articulation_drop(value: *mut u64) -> i64;
+    fn vesper_kinetic_vesper__kinetic__coupled__CoupledWorld_drop(value: *mut u64) -> i64;
     fn vesper_kinetic_vesper__kinetic__engine__World_drop(value: *mut u64) -> i64;
     fn vesper_kinetic_vesper__kinetic__rigid_1world__RigidWorld_drop(value: *mut u64) -> i64;
     fn vesper_kinetic_vesper__kinetic__rigid_1world__Scratch_drop(value: *mut u64) -> i64;
@@ -1827,6 +1971,10 @@ unsafe extern "C" {
     fn vesper_kinetic_colorer_color(a: *mut u64, b: *mut u64, capacity: i64, masks: *mut u64, keys: *mut u64, order: *mut u64, colors: *mut u64, offsets: *mut u64, sorted: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_confirm_outcome_into_ticket(result: *mut u64, o: *mut u64) -> i64;
     fn vesper_kinetic_couple_substep(pos: *mut u64, prev: *mut u64, p_inv_mass: *mut u64, nb: i64, bodies: *mut u64, shape_meta: *mut u64, shape_rad: *mut u64, local_pts: *mut u64, radius: f32, mu: f32, h: f32, dt: f32, acc: *mut u64, probe_buf: *mut u64, body_verts: *mut u64, gjk_out: *mut u64, out_meta: *mut u64) -> i64;
+    fn vesper_kinetic_coupled_world_hash_into(w: *mut u64, rigid: *mut u64, soft: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_kinetic_coupled_world_last_contacts(w: *mut u64) -> i64;
+    fn vesper_kinetic_coupled_world_new(result: *mut u64, radius: i64, friction: i64, rigid: *mut u64, soft: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_kinetic_coupled_world_step(w: *mut u64, rigid: *mut u64, soft: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_crmath_atan2(y: f64, x: f64, cache: *mut u64) -> f64;
     fn vesper_kinetic_crmath_atan2f(y: i64, x: i64, cache: *mut u64) -> i64;
     fn vesper_kinetic_crmath_cos(x: f64, cache: *mut u64) -> f64;
@@ -2231,6 +2379,58 @@ pub fn couple_substep(pos: &mut [f32], prev: &mut [f32], p_inv_mass: &[f32], nb:
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(pos, |view_pos| vesper_port_abi::with_slice_mut(prev, |view_prev| vesper_port_abi::with_slice(p_inv_mass, |view_p_inv_mass| vesper_port_abi::with_slice_mut(bodies, |view_bodies| vesper_port_abi::with_slice(shape_meta, |view_shape_meta| vesper_port_abi::with_slice(shape_rad, |view_shape_rad| vesper_port_abi::with_slice(local_pts, |view_local_pts| vesper_port_abi::with_slice_mut(acc, |view_acc| vesper_port_abi::with_slice_mut(probe_buf, |view_probe_buf| vesper_port_abi::with_slice_mut(body_verts, |view_body_verts| vesper_port_abi::with_slice_mut(gjk_out, |view_gjk_out| vesper_port_abi::with_slice_mut(out_meta, |view_out_meta| unsafe { vesper_kinetic_couple_substep(view_pos, view_prev, view_p_inv_mass, nb as i64, view_bodies, view_shape_meta, view_shape_rad, view_local_pts, radius, mu, h, dt, view_acc, view_probe_buf, view_body_verts, view_gjk_out, view_out_meta) }))))))))))));
     { let _ = raw; }
+}
+
+/// Calls `coupled_world_hash_into` of the Vesper library `kinetic` (`vesper_kinetic_coupled_world_hash_into`).
+pub fn coupled_world_hash_into(w: &vesper__kinetic__coupled__CoupledWorld, rigid: &vesper__kinetic__rigid_1world__RigidWorld, soft: &mut vesper__kinetic__soft_1world__SoftWorld, dst: &mut [u8]) -> bool {
+    let mut arg_w = w.words;
+    let mut arg_rigid = rigid.words;
+    // SAFETY: `vesper_kinetic_coupled_world_hash_into` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_coupled_world_hash_into(arg_w.as_mut_ptr(), arg_rigid.as_mut_ptr(), soft.words.as_mut_ptr(), view_dst) });
+    raw != 0
+}
+
+/// Calls `coupled_world_last_contacts` of the Vesper library `kinetic` (`vesper_kinetic_coupled_world_last_contacts`).
+pub fn coupled_world_last_contacts(w: &vesper__kinetic__coupled__CoupledWorld) -> u64 {
+    let mut arg_w = w.words;
+    // SAFETY: `vesper_kinetic_coupled_world_last_contacts` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_coupled_world_last_contacts(arg_w.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `coupled_world_new` of the Vesper library `kinetic` (`vesper_kinetic_coupled_world_new`).
+pub fn coupled_world_new(radius: u32, friction: u32, rigid: &vesper__kinetic__rigid_1world__RigidWorld, soft: &vesper__kinetic__soft_1world__SoftWorld) -> Result<vesper__kinetic__coupled__CoupledWorld, crate::port::CoupledFailure> {
+    let mut result = [0u64; 15];
+    let mut arg_rigid = rigid.words;
+    let mut arg_soft = soft.words;
+    let mut fail = [0u64; 6];
+    // SAFETY: `vesper_kinetic_coupled_world_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_coupled_world_new(result.as_mut_ptr(), radius as i64, friction as i64, arg_rigid.as_mut_ptr(), arg_soft.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(unsafe { vesper__kinetic__coupled__CoupledWorld::from_words(&result[0..]) }),
+        1 => Err(<crate::port::CoupledFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_coupled_world_new"),
+    }
+}
+
+/// Calls `coupled_world_step` of the Vesper library `kinetic` (`vesper_kinetic_coupled_world_step`).
+pub fn coupled_world_step(w: &mut vesper__kinetic__coupled__CoupledWorld, rigid: &mut vesper__kinetic__rigid_1world__RigidWorld, soft: &mut vesper__kinetic__soft_1world__SoftWorld) -> Result<(), crate::port::CoupledFailure> {
+    let mut fail = [0u64; 6];
+    // SAFETY: `vesper_kinetic_coupled_world_step` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_coupled_world_step(w.words.as_mut_ptr(), rigid.words.as_mut_ptr(), soft.words.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::CoupledFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_coupled_world_step"),
+    }
 }
 
 /// Calls `crmath_atan2` of the Vesper library `kinetic` (`vesper_kinetic_crmath_atan2`).

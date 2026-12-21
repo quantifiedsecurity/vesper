@@ -75,6 +75,16 @@ pub enum RigidFailure {
     InvalidThreads(usize),
 }
 
+/// The failures of the Vesper coupled world (`CoupledFailure` in
+/// vesper/src/lib.ves).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CoupledFailure {
+    InvalidConfig(u8),
+    Rigid(RigidFailure),
+    Soft(SoftFailure),
+    Coupling(RigidFailure),
+}
+
 /// The value of a call whose only failure is Vesper's builtin `RuntimeError`
 /// (an index out of range): the callers pass fixed-size batches, so valid
 /// calls never raise it and the port panics if one does.

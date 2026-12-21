@@ -1,0 +1,403 @@
+// The messages between the coordinator and this replica: the JSON that
+// `serde_json` writes for the `Request` and reply types of
+// crates/vesper-tempest/src/{transport,replica}.rs. A request is an
+// externally tagged enum value (a bare string for a unit variant) and a
+// reply is a bare value.
+use self::fail::{WorkerError, fault, fault_with, push_number};
+
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const QUOTE: u8 = 34;
+const LEFT_BRACKET: u8 = 91;
+const RIGHT_BRACKET: u8 = 93;
+const LEFT_BRACE: u8 = 123;
+const RIGHT_BRACE: u8 = 125;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+// u64::MAX is 1844674407370955161 tens and 5 units: a digit that would pass it is refused.
+const U64_MAX_TENS: u64 = 1844674407370955161;
+const U64_MAX_UNITS: u64 = 5;
+const BYTE_MAX: u64 = 255;
+const U32_MAX: u64 = 4294967295;
+const TRUE_TEXT: Str = "true";
+const FALSE_TEXT: Str = "false";
+const NULL_TEXT: Str = "null";
+// The tags of the requests, as `serde_json` writes the variants.
+const TAG_CAMPAIGN: Str = "Campaign";
+const TAG_VOTE: Str = "Vote";
+const TAG_ELECT: Str = "Elect";
+const TAG_PROPOSE: Str = "Propose";
+const TAG_PREPARE: Str = "Prepare";
+const TAG_APPEND: Str = "Append";
+const TAG_ACKNOWLEDGE: Str = "Acknowledge";
+const TAG_APPLY: Str = "Apply";
+const TAG_CUT_WAL: Str = "CutWal";
+const TAG_BEGIN_READ: Str = "BeginRead";
+const TAG_FINISH_READ: Str = "FinishRead";
+const TAG_INSPECT: Str = "Inspect";
+const TAG_SHUTDOWN: Str = "Shutdown";
+// The member names of the requests with fields.
+const FIELD_VOTES: Str = "votes";
+const FIELD_NOW: Str = "now";
+const FIELD_PEER: Str = "peer";
+const FIELD_LAST: Str = "last";
+const FIELD_FRAME: Str = "frame";
+// The wire spellings of `Tail`, as `serde_json` writes the variants.
+const TAIL_CLEAN: Str = "Clean";
+const TAIL_INCOMPLETE: Str = "Incomplete";
+const TAIL_INVALID_FRAME: Str = "InvalidFrame";
+
+// Which request arrived.
+pub copy enum Kind {
+    Campaign,
+    Vote,
+    Elect,
+    Propose,
+    Prepare,
+    Append,
+    Acknowledge,
+    Apply,
+    CutWal,
+    BeginRead,
+    FinishRead,
+    Inspect,
+    Shutdown,
+}
+
+// How a replica found the tail of its Quarry WAL on startup.
+pub copy enum Tail {
+    Clean,
+    Incomplete,
+    InvalidFrame,
+}
+
+// A request and its fields: `first` is the term, votes, value, peer or cut
+// length; `now` and `last` belong to elections and acknowledgements; `frame`
+// is the bytes of a vote, an append or an acknowledgement.
+pub affine struct Request {
+    pub kind: Kind,
+    pub first: u64,
+    pub now: u64,
+    pub last: u64,
+    pub frame: ChunkSeq[u8],
+}
+
+fn request(kind: Kind) -> Request {
+    Request { kind, first: 0, now: 0, last: 0, frame: ChunkSeq::new[u8]() }
+}
+
+// A request and how far it has been read.
+struct Cursor {
+    bytes: ChunkSeq[u8],
+    at: u64,
+}
+
+fn malformed() -> WorkerError {
+    fault(in "malformed request")
+}
+
+fn peek(in c: Cursor) -> u8 {
+    c.bytes.try_get(c.at).unwrap_or(0)
+}
+
+fn advance(inout at: u64, count: u64) {
+    at = at +% count;
+}
+
+fn expect(inout c: Cursor, want: u8) -> Result[bool, WorkerError] {
+    if peek(in c) != want {
+        return Result::Err(malformed());
+    }
+    advance(inout c.at, 1);
+    Result::Ok(true)
+}
+
+fn read_u64(inout c: Cursor) -> Result[u64, WorkerError] {
+    let mut value: u64 = 0;
+    let mut digits: u64 = 0;
+    loop {
+        let b = peek(in c);
+        if b < DIGIT_ZERO || b > DIGIT_NINE {
+            break;
+        }
+        let digit = widen_u64(b -% DIGIT_ZERO);
+        // JSON has no leading zeros: a zero first digit is the whole number.
+        if digits > 0 && value == 0 {
+            return Result::Err(malformed());
+        }
+        if value > U64_MAX_TENS || (value == U64_MAX_TENS && digit > U64_MAX_UNITS) {
+            return Result::Err(malformed());
+        }
+        value = value *% DECIMAL_BASE +% digit;
+        digits = digits +% 1;
+        advance(inout c.at, 1);
+    }
+    if digits == 0 {
+        return Result::Err(malformed());
+    }
+    Result::Ok(value)
+}
+
+fn read_u32(inout c: Cursor) -> Result[u64, WorkerError] {
+    let number = read_u64(inout c)?;
+    if number > U32_MAX {
+        return Result::Err(malformed());
+    }
+    Result::Ok(number)
+}
+
+// `[` ... `]` around numbers below 256: the bytes.
+fn read_bytes(inout c: Cursor) -> Result[ChunkSeq[u8], WorkerError] {
+    let mut bytes = ChunkSeq::new[u8]();
+    expect(inout c, LEFT_BRACKET)?;
+    if peek(in c) == RIGHT_BRACKET {
+        advance(inout c.at, 1);
+        return Result::Ok(bytes);
+    }
+    loop {
+        let number = read_u64(inout c)?;
+        if number > BYTE_MAX {
+            return Result::Err(malformed());
+        }
+        bytes.push(wrapping_u8(number));
+        if peek(in c) == COMMA {
+            advance(inout c.at, 1);
+        } else {
+            break;
+        }
+    }
+    expect(inout c, RIGHT_BRACKET)?;
+    Result::Ok(bytes)
+}
+
+// `"` ... `"` around text without escapes.
+fn read_word(inout c: Cursor) -> Result[ChunkSeq[u8], WorkerError] {
+    let mut word = ChunkSeq::new[u8]();
+    expect(inout c, QUOTE)?;
+    while peek(in c) != QUOTE {
+        if c.at >= c.bytes.len() {
+            return Result::Err(malformed());
+        }
+        word.push(peek(in c));
+        advance(inout c.at, 1);
+    }
+    advance(inout c.at, 1);
+    Result::Ok(word)
+}
+
+fn word_is(in word: Slice[u8], in text: Str) -> bool {
+    let want = text.as_bytes();
+    if word.len() != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if word.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// `"name":` of an object member.
+fn read_key(inout c: Cursor, in name: Str) -> Result[bool, WorkerError] {
+    let word = read_word(inout c)?;
+    if !word_is(in word.as_slice(), in name) {
+        return Result::Err(malformed());
+    }
+    expect(inout c, COLON)?;
+    Result::Ok(true)
+}
+
+fn unit_kind(in word: ChunkSeq[u8]) -> Result[Kind, WorkerError] {
+    if word_is(in word.as_slice(), in TAG_APPLY) {
+        return Result::Ok(Kind::Apply);
+    }
+    if word_is(in word.as_slice(), in TAG_BEGIN_READ) {
+        return Result::Ok(Kind::BeginRead);
+    }
+    if word_is(in word.as_slice(), in TAG_FINISH_READ) {
+        return Result::Ok(Kind::FinishRead);
+    }
+    if word_is(in word.as_slice(), in TAG_INSPECT) {
+        return Result::Ok(Kind::Inspect);
+    }
+    if word_is(in word.as_slice(), in TAG_SHUTDOWN) {
+        return Result::Ok(Kind::Shutdown);
+    }
+    Result::Err(fault_with(in "unknown request ", in word.as_slice()))
+}
+
+// The fields of `{"Elect":{"votes":N,"now":N}}` after the tag.
+fn read_elect(inout c: Cursor, inout r.{first, now}: Request) -> Result[bool, WorkerError] {
+    expect(inout c, LEFT_BRACE)?;
+    read_key(inout c, in FIELD_VOTES)?;
+    r.first = read_u64(inout c)?;
+    expect(inout c, COMMA)?;
+    read_key(inout c, in FIELD_NOW)?;
+    r.now = read_u64(inout c)?;
+    expect(inout c, RIGHT_BRACE)
+}
+
+// The fields of `{"Acknowledge":{"peer":N,"last":N,"now":N,"frame":[..]}}`.
+fn read_acknowledge(
+    inout c: Cursor,
+    inout r.{first, frame, last, now}: Request,
+) -> Result[bool, WorkerError] {
+    expect(inout c, LEFT_BRACE)?;
+    read_key(inout c, in FIELD_PEER)?;
+    r.first = read_u32(inout c)?;
+    expect(inout c, COMMA)?;
+    read_key(inout c, in FIELD_LAST)?;
+    r.last = read_u64(inout c)?;
+    expect(inout c, COMMA)?;
+    read_key(inout c, in FIELD_NOW)?;
+    r.now = read_u64(inout c)?;
+    expect(inout c, COMMA)?;
+    read_key(inout c, in FIELD_FRAME)?;
+    r.frame = read_bytes(inout c)?;
+    expect(inout c, RIGHT_BRACE)
+}
+
+fn read_tagged(inout c: Cursor) -> Result[Request, WorkerError] {
+    expect(inout c, LEFT_BRACE)?;
+    let tag = read_word(inout c)?;
+    expect(inout c, COLON)?;
+    let mut r = request(Kind::Shutdown);
+    if word_is(in tag.as_slice(), in TAG_CAMPAIGN) {
+        r.kind = Kind::Campaign;
+        r.first = read_u64(inout c)?;
+    } else if word_is(in tag.as_slice(), in TAG_VOTE) {
+        r.kind = Kind::Vote;
+        r.frame = read_bytes(inout c)?;
+    } else if word_is(in tag.as_slice(), in TAG_ELECT) {
+        r.kind = Kind::Elect;
+        read_elect(inout c, inout r)?;
+    } else if word_is(in tag.as_slice(), in TAG_PROPOSE) {
+        r.kind = Kind::Propose;
+        r.first = read_u64(inout c)?;
+    } else if word_is(in tag.as_slice(), in TAG_PREPARE) {
+        r.kind = Kind::Prepare;
+        r.first = read_u32(inout c)?;
+    } else if word_is(in tag.as_slice(), in TAG_APPEND) {
+        r.kind = Kind::Append;
+        r.frame = read_bytes(inout c)?;
+    } else if word_is(in tag.as_slice(), in TAG_ACKNOWLEDGE) {
+        r.kind = Kind::Acknowledge;
+        read_acknowledge(inout c, inout r)?;
+    } else if word_is(in tag.as_slice(), in TAG_CUT_WAL) {
+        r.kind = Kind::CutWal;
+        r.first = read_u32(inout c)?;
+    } else {
+        return Result::Err(fault_with(in "unknown request ", in tag.as_slice()));
+    }
+    expect(inout c, RIGHT_BRACE)?;
+    Result::Ok(r)
+}
+
+// The request `bytes` hold, or an error when they are not exactly one
+// request in the compact form `serde_json` writes.
+pub fn parse_request(sink bytes: ChunkSeq[u8]) -> Result[Request, WorkerError] {
+    let mut c = Cursor { bytes, at: 0 };
+    let parsed = if peek(in c) == QUOTE {
+        let word = read_word(inout c)?;
+        Result::Ok(request(unit_kind(in word)?))
+    } else {
+        read_tagged(inout c)
+    };
+    if c.at != c.bytes.len() {
+        return Result::Err(fault(in "trailing bytes in request"));
+    }
+    parsed
+}
+
+// ---------------------------------------------------------------------------
+// Replies.
+
+fn push_bytes(inout buf: ChunkSeq[u8], in bytes: Slice[u8]) {
+    buf.push(LEFT_BRACKET);
+    for i in 0..bytes.len() {
+        if i > 0 {
+            buf.push(COMMA);
+        }
+        push_number(inout buf, widen_u64(bytes.try_get(i).unwrap_or(0)));
+    }
+    buf.push(RIGHT_BRACKET);
+}
+
+fn push_bool(inout buf: ChunkSeq[u8], value: bool) {
+    if value {
+        buf.extend(in TRUE_TEXT.as_bytes());
+    } else {
+        buf.extend(in FALSE_TEXT.as_bytes());
+    }
+}
+
+// A number.
+pub fn number_reply(value: u64) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    push_number(inout buf, value);
+    buf
+}
+
+pub fn bool_reply(value: bool) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    push_bool(inout buf, value);
+    buf
+}
+
+// `[byte,..]`.
+pub fn bytes_reply(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    push_bytes(inout buf, in bytes);
+    buf
+}
+
+// `[term,grant]`, the reply to a vote.
+pub fn vote_reply(term: u64, grant: bool) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.push(LEFT_BRACKET);
+    push_number(inout buf, term);
+    buf.push(COMMA);
+    push_bool(inout buf, grant);
+    buf.push(RIGHT_BRACKET);
+    buf
+}
+
+// `[last,[byte,..]]`, the reply to a prepare.
+pub fn prepared_reply(last: u64, in frame: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.push(LEFT_BRACKET);
+    push_number(inout buf, last);
+    buf.push(COMMA);
+    push_bytes(inout buf, in frame);
+    buf.push(RIGHT_BRACKET);
+    buf
+}
+
+// `null`, the reply of a unit.
+pub fn unit_reply() -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.extend(in NULL_TEXT.as_bytes());
+    buf
+}
+
+// `[pid,created,"Tail"]`, the first message of a replica.
+pub fn hello_reply(pid: u64, created: bool, tail: Tail) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.push(LEFT_BRACKET);
+    push_number(inout buf, pid);
+    buf.push(COMMA);
+    push_bool(inout buf, created);
+    buf.push(COMMA);
+    buf.push(QUOTE);
+    let name = match tail {
+        Tail::Clean => TAIL_CLEAN,
+        Tail::Incomplete => TAIL_INCOMPLETE,
+        Tail::InvalidFrame => TAIL_INVALID_FRAME,
+    };
+    buf.extend(in name.as_bytes());
+    buf.push(QUOTE);
+    buf.push(RIGHT_BRACKET);
+    buf
+}

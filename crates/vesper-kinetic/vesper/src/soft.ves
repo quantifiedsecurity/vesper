@@ -204,7 +204,16 @@ fn volume(
     shift(inout p, i3, p30, p31, g3x * s3, g3y * s3, g3z * s3);
 }
 
-pub fn substeps(
+// The substep length `dt / substeps`, rounded like the Rust build's `f32`
+// division.
+fn substep_length(in params: Slice[u32], substeps: u32) -> f32 {
+    gf(in params, 0) / nearest_f32(widen_f64(substeps))
+}
+
+// One substep up to the velocities: integration, the colour layers and the
+// ground contact. A coupled step runs its own contact pass between this and
+// `substep_post`.
+pub fn substep_pre(
     substeps: u32,
     inout p: Slice[u64],
     inout prev: Slice[u64],
@@ -219,7 +228,7 @@ pub fn substeps(
     } else {
         0
     };
-    let h = gf(in params, 0) / nearest_f32(widen_f64(substeps));
+    let h = substep_length(in params, substeps);
     let inv_h = 1.0 / h;
     let inv_h2 = inv_h * inv_h;
     let gx = gf(in params, 1);
@@ -232,86 +241,111 @@ pub fn substeps(
     let ghx = gx * h;
     let ghy = gy * h;
     let ghz = gz * h;
+    for i in 0..n {
+        let at = i *% PARTICLE;
+        let w0 = gw(in p, at);
+        let w1 = gw(in p, at +% 1);
+        let qi = i *% PREV;
+        sw(inout prev, qi, w0);
+        sw(inout prev, qi +% 1, w1 & LOW);
+        if is_zero32(hi(w1)) {
+            continue;
+        }
+        let w2 = gw(in p, at +% 2);
+        let w3 = gw(in p, at +% 3);
+        let vx = lo(w2) + ghx;
+        let vy = hi(w2) + ghy;
+        let vz = lo(w3) + ghz;
+        sw(inout p, at +% 2, pk(vx, vy));
+        sw(inout p, at +% 3, pk(vz, 0.0));
+        sw(inout p, at, pk(lo(w0) + vx * h, hi(w0) + vy * h));
+        sw(inout p, at +% 1, with_lo(w1, lo(w1) + vz * h));
+    }
+    for color in 0..layers {
+        let lo_i = widen_u64(gu(in layer_off, color));
+        let hi_i = widen_u64(gu(in layer_off, color +% 1));
+        for idx in lo_i..hi_i {
+            let ci = widen_u64(gu(in layer_idx, idx));
+            let at = ci *% CONSTRAINT;
+            let c0 = gw(in cs, at);
+            let c1 = gw(in cs, at +% 1);
+            let c2 = gw(in cs, at +% 2);
+            if wrapping_u32(c2) == DISTANCE {
+                distance(inout p, c1 & LOW, c1 >> 32, lo(c0), hi(c0), inv_h2);
+            } else {
+                volume(inout p, c1 & LOW, c1 >> 32, c2 & LOW, c2 >> 32, lo(c0), hi(c0), inv_h2);
+            }
+        }
+    }
+    if has_ground {
+        for i in 0..n {
+            let at = i *% PARTICLE;
+            let w0 = gw(in p, at);
+            let w1 = gw(in p, at +% 1);
+            if is_zero32(hi(w1)) {
+                continue;
+            }
+            let depth = ground - hi(w0);
+            if !(depth > 0.0) {
+                continue;
+            }
+            let mut x = lo(w0);
+            let mut z = lo(w1);
+            if mu > 0.0 {
+                let qi = i *% PREV;
+                let q0 = gw(in prev, qi);
+                let q1 = gw(in prev, qi +% 1);
+                let dx = x - lo(q0);
+                let dz = z - lo(q1);
+                let t = sqrt32(dx * dx + dz * dz);
+                if t > 0.0 {
+                    let keep = fmax(0.0, 1.0 - (mu * depth) / t);
+                    x = lo(q0) + dx * keep;
+                    z = lo(q1) + dz * keep;
+                }
+            }
+            sw(inout p, at, pk(x, ground));
+            sw(inout p, at +% 1, with_lo(w1, z));
+        }
+    }
+}
+
+// The end of a substep: the velocities from the positions moved since the
+// substep started.
+pub fn substep_post(
+    substeps: u32,
+    inout p: Slice[u64],
+    in prev: Slice[u64],
+    in params: Slice[u32],
+) {
+    let n = p.len() / PARTICLE;
+    let inv_h = 1.0 / substep_length(in params, substeps);
+    for i in 0..n {
+        let at = i *% PARTICLE;
+        let w1 = gw(in p, at +% 1);
+        if is_zero32(hi(w1)) {
+            continue;
+        }
+        let w0 = gw(in p, at);
+        let qi = i *% PREV;
+        let q0 = gw(in prev, qi);
+        let q1 = gw(in prev, qi +% 1);
+        sw(inout p, at +% 2, pk((lo(w0) - lo(q0)) * inv_h, (hi(w0) - hi(q0)) * inv_h));
+        sw(inout p, at +% 3, pk((lo(w1) - lo(q1)) * inv_h, 0.0));
+    }
+}
+
+pub fn substeps(
+    substeps: u32,
+    inout p: Slice[u64],
+    inout prev: Slice[u64],
+    in cs: Slice[u64],
+    in layer_off: Slice[u32],
+    in layer_idx: Slice[u32],
+    in params: Slice[u32],
+) {
     for _step in 0..widen_u64(substeps) {
-        for i in 0..n {
-            let at = i *% PARTICLE;
-            let w0 = gw(in p, at);
-            let w1 = gw(in p, at +% 1);
-            let qi = i *% PREV;
-            sw(inout prev, qi, w0);
-            sw(inout prev, qi +% 1, w1 & LOW);
-            if is_zero32(hi(w1)) {
-                continue;
-            }
-            let w2 = gw(in p, at +% 2);
-            let w3 = gw(in p, at +% 3);
-            let vx = lo(w2) + ghx;
-            let vy = hi(w2) + ghy;
-            let vz = lo(w3) + ghz;
-            sw(inout p, at +% 2, pk(vx, vy));
-            sw(inout p, at +% 3, pk(vz, 0.0));
-            sw(inout p, at, pk(lo(w0) + vx * h, hi(w0) + vy * h));
-            sw(inout p, at +% 1, with_lo(w1, lo(w1) + vz * h));
-        }
-        for color in 0..layers {
-            let lo_i = widen_u64(gu(in layer_off, color));
-            let hi_i = widen_u64(gu(in layer_off, color +% 1));
-            for idx in lo_i..hi_i {
-                let ci = widen_u64(gu(in layer_idx, idx));
-                let at = ci *% CONSTRAINT;
-                let c0 = gw(in cs, at);
-                let c1 = gw(in cs, at +% 1);
-                let c2 = gw(in cs, at +% 2);
-                if wrapping_u32(c2) == DISTANCE {
-                    distance(inout p, c1 & LOW, c1 >> 32, lo(c0), hi(c0), inv_h2);
-                } else {
-                    volume(inout p, c1 & LOW, c1 >> 32, c2 & LOW, c2 >> 32, lo(c0), hi(c0), inv_h2);
-                }
-            }
-        }
-        if has_ground {
-            for i in 0..n {
-                let at = i *% PARTICLE;
-                let w0 = gw(in p, at);
-                let w1 = gw(in p, at +% 1);
-                if is_zero32(hi(w1)) {
-                    continue;
-                }
-                let depth = ground - hi(w0);
-                if !(depth > 0.0) {
-                    continue;
-                }
-                let mut x = lo(w0);
-                let mut z = lo(w1);
-                if mu > 0.0 {
-                    let qi = i *% PREV;
-                    let q0 = gw(in prev, qi);
-                    let q1 = gw(in prev, qi +% 1);
-                    let dx = x - lo(q0);
-                    let dz = z - lo(q1);
-                    let t = sqrt32(dx * dx + dz * dz);
-                    if t > 0.0 {
-                        let keep = fmax(0.0, 1.0 - (mu * depth) / t);
-                        x = lo(q0) + dx * keep;
-                        z = lo(q1) + dz * keep;
-                    }
-                }
-                sw(inout p, at, pk(x, ground));
-                sw(inout p, at +% 1, with_lo(w1, z));
-            }
-        }
-        for i in 0..n {
-            let at = i *% PARTICLE;
-            let w1 = gw(in p, at +% 1);
-            if is_zero32(hi(w1)) {
-                continue;
-            }
-            let w0 = gw(in p, at);
-            let qi = i *% PREV;
-            let q0 = gw(in prev, qi);
-            let q1 = gw(in prev, qi +% 1);
-            sw(inout p, at +% 2, pk((lo(w0) - lo(q0)) * inv_h, (hi(w0) - hi(q0)) * inv_h));
-            sw(inout p, at +% 3, pk((lo(w1) - lo(q1)) * inv_h, 0.0));
-        }
+        substep_pre(substeps, inout p, inout prev, in cs, in layer_off, in layer_idx, in params);
+        substep_post(substeps, inout p, in prev, in params);
     }
 }

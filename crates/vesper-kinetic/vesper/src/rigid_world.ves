@@ -9,6 +9,7 @@
 use self::{ColoringError, LbvhError, RigidFailure, SapError};
 use self::ccd::pair_toi as ccd_pair_toi;
 use self::coloring::color_pairs;
+use self::couple::add_impulse as couple_add_impulse;
 use self::gjk::{invalid_shape, no_convergence, ok, separation as g_separation};
 use self::hash::{
     HASHES_BYTES,
@@ -134,7 +135,7 @@ pub const KIND_CAPSULE: u32 = 2;
 pub const KIND_HULL: u32 = 3;
 pub const KIND_SEGMENT: u32 = 4;
 // Most hull vertices (src/rigid.rs MAX_HULL_VERTICES) and the least.
-const MAX_HULL_VERTICES: u64 = 64;
+pub const MAX_HULL_VERTICES: u64 = 64;
 const MIN_HULL_VERTICES: u64 = 4;
 // Words of a segment in the pool: its two endpoints.
 const SEGMENT_POOL_WORDS: u64 = 6;
@@ -841,11 +842,11 @@ const SORT_KEY_WORDS: u64 = 2;
 // widest candidate buffers (1 + 2 * 64 candidates).
 const CANDIDATE_WORDS: u64 = 7;
 const MAX_CANDIDATES: u64 = 129;
-const SPHERE_WORDS: u64 = 4;
-const SEPARATION_WORDS: u64 = 10;
+pub const SPHERE_WORDS: u64 = 4;
+pub const SEPARATION_WORDS: u64 = 10;
 // Most core points of a collider (a hull has up to 64).
 const MAX_CORE_POINTS: u64 = 64;
-const POINT_COORDS: u64 = 3;
+pub const POINT_COORDS: u64 = 3;
 const BOX_CORNERS: u64 = 8;
 const CORNER_X_BIT: u64 = 1;
 const CORNER_Y_BIT: u64 = 2;
@@ -3580,5 +3581,122 @@ impl RigidWorld {
     // serial tick has no use for it).
     pub fn set_parallel_threshold(inout self, min_pairs: u64) {
         self.parallel_min = min_pairs;
+    }
+}
+
+// A body's record for the soft-rigid contact pass: the solver's words, then
+// the bounding radius.
+const COUPLE_BODY_WORDS: u64 = BODY_WORDS +% 1;
+// A particle probe against a body's core: a sphere body has no points.
+const COUPLE_NO_POINTS: u64 = 0;
+const QUAT_WORDS: u64 = 4;
+
+impl RigidWorld {
+    // The time step bits.
+    pub fn dt_bits(in self) -> u32 {
+        self.dt
+    }
+
+    // `pack_couple_state`: every body for the contact pass (position,
+    // orientation, velocities, inverse mass, inertia, frame, bounding
+    // radius), and its shape's kind, point count and offset into the local
+    // points, rounding radius and local points.
+    pub fn couple_pack(
+        in self,
+        inout bodies: ChunkSeq[f32],
+        inout shape_meta: ChunkSeq[u64],
+        inout shape_rad: ChunkSeq[f64],
+        inout local_pts: ChunkSeq[f64],
+    ) {
+        bodies.clear();
+        shape_meta.clear();
+        shape_rad.clear();
+        local_pts.clear();
+        let n = self.len();
+        for i in 0..n {
+            let at = i *% BODY_WORDS;
+            for k in 0..BODY_WORDS {
+                bodies.push(get_f(in self.bodies.as_slice(), at +% k));
+            }
+            let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
+            bodies.push(bound_radius(in self.colliders.as_slice(), collider));
+            let base = collider *% COLLIDER_WORDS;
+            let kind = word(in self.colliders.as_slice(), base +% COL_KIND);
+            let room = if kind == KIND_HULL {
+                widen_u64(word(in self.colliders.as_slice(), base +% COL_P1))
+            } else {
+                BOX_CORNERS
+            };
+            let start = local_pts.len();
+            local_pts.resize(start +% (room *% POINT_COORDS), 0.0);
+            let shape = local_shape(
+                in self.colliders.as_slice(),
+                collider,
+                inout local_pts.as_slice_mut(),
+                start,
+            );
+            let points = if kind == KIND_SPHERE {
+                COUPLE_NO_POINTS
+            } else {
+                shape.n
+            };
+            local_pts.resize(start +% (points *% POINT_COORDS), 0.0);
+            shape_meta.push(widen_u64(shape.kind));
+            shape_meta.push(points);
+            shape_meta.push(start);
+            shape_rad.push(shape.r);
+        }
+    }
+
+    // `unpack_couple_poses`: the positions and orientations the contact pass
+    // moved, for the dynamic bodies.
+    pub fn couple_unpack(inout self, in bodies: Slice[f32]) {
+        let n = self.len();
+        for b in 0..n {
+            let at = b *% BODY_WORDS;
+            if !is_zero32(get_f(in self.bodies.as_slice(), at +% BODY_INV_MASS)) {
+                let src = b *% COUPLE_BODY_WORDS;
+                for k in 0..POINT_COORDS {
+                    self.bodies.try_set(at +% BODY_X +% k, get_f(in bodies, src +% BODY_X +% k));
+                }
+                for k in 0..QUAT_WORDS {
+                    self.bodies.try_set(at +% BODY_Q +% k, get_f(in bodies, src +% BODY_Q +% k));
+                }
+            }
+        }
+    }
+
+    // `impulse_sum`: the linear impulse `p` and angular impulse `l` on body
+    // `i`, which wakes it; none on a static body.
+    pub fn couple_impulse(
+        inout self,
+        i: u64,
+        px: f32,
+        py: f32,
+        pz: f32,
+        lx: f32,
+        ly: f32,
+        lz: f32,
+    ) {
+        let at = i *% BODY_WORDS;
+        if is_zero32(get_f(in self.bodies.as_slice(), at +% BODY_INV_MASS)) {
+            return;
+        }
+        self.wake(i);
+        couple_add_impulse(inout self.bodies.as_slice_mut(), at, px, py, pz, lx, ly, lz);
+    }
+
+    // The first body whose position, velocity or spin is not finite.
+    pub fn first_non_finite(in self) -> Option[u64] {
+        let n = self.len();
+        for i in 0..n {
+            let x = get_v3(in self.bodies.as_slice(), i, BODY_X);
+            let v = get_v3(in self.bodies.as_slice(), i, BODY_V);
+            let w = get_v3(in self.bodies.as_slice(), i, BODY_W);
+            if !(finite_v3(x) && finite_v3(v) && finite_v3(w)) {
+                return Option::Some(i);
+            }
+        }
+        Option::None
     }
 }
