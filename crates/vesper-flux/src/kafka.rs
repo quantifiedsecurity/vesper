@@ -61,8 +61,6 @@ use super::wire::{
 };
 use super::{Circuit, EpochSource, TickInput};
 use crate::port::channel_binding as channel;
-#[cfg(test)]
-use crate::splitmix64 as mix;
 use crate::zset::Accumulator;
 use crate::{Budget, CELL_BYTES, CdcHeader, DIGEST_BYTES, Error, Limits, Row, ZSet};
 use std::cell::{Cell, RefCell};
@@ -448,15 +446,6 @@ impl KafkaProducer {
 pub fn cdc_value(header: CdcHeader, row: &[i64]) -> Vec<u8> {
     crate::port::kf_cdc_value(header, row)
 }
-#[cfg(test)]
-fn cdc_value_ref(header: CdcHeader, row: &[i64]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(CdcHeader::BYTES + CELL_BYTES * row.len());
-    v.extend_from_slice(&header.encode());
-    for c in row {
-        v.extend_from_slice(&c.to_le_bytes());
-    }
-    v
-}
 /// A Kafka record holding `value`, no key or headers.
 pub fn kafka_record(value: Vec<u8>) -> KafkaRecord {
     KafkaRecord {
@@ -471,25 +460,6 @@ fn decode_value(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row
         .and_then(|n| n.checked_add(CdcHeader::BYTES))
         .ok_or(Error::Overflow)?;
     crate::port::kg_decode_record(bytes, width)
-}
-#[cfg(test)]
-fn decode_value_ref(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row), Error> {
-    let bytes = value.ok_or(Error::Cdc("record without value"))?;
-    let len = width
-        .checked_mul(CELL_BYTES)
-        .and_then(|n| n.checked_add(CdcHeader::BYTES))
-        .ok_or(Error::Overflow)?;
-    if bytes.len() != len {
-        return Err(Error::Cdc("record length"));
-    }
-    let header = CdcHeader::decode(&bytes[..CdcHeader::BYTES])?;
-    let row = bytes[CdcHeader::BYTES..]
-        .as_chunks::<CELL_BYTES>()
-        .0
-        .iter()
-        .map(|c| i64::from_le_bytes(*c))
-        .collect();
-    Ok((header, row))
 }
 
 // ----------------------------------------------------------------------
@@ -986,18 +956,8 @@ impl EpochSource for KafkaSource {
 const H_EPOCH: &str = "vesper-flux-epoch";
 const H_SEQ: &str = "vesper-flux-seq";
 const H_CIRCUIT: &str = "vesper-flux-circuit";
-#[cfg(test)]
-const PROGRESS_PREFIX: &str = "vflux/1";
-/// Progress metadata's field keys: the epoch and the circuit tag.
-#[cfg(test)]
-const PROGRESS_EPOCH: &str = "e=";
-#[cfg(test)]
-const PROGRESS_TAG: &str = "t=";
 /// Leading fingerprint bytes of an output record's circuit tag.
 const CIRCUIT_TAG_BYTES: usize = 16;
-/// Hex digits per tag byte in progress metadata.
-#[cfg(test)]
-const HEX_DIGITS: usize = 2;
 /// The schema id of output records.
 const OUTPUT_SCHEMA: u16 = 0;
 /// Hard caps of the output partitions and records per produce request.
@@ -1093,10 +1053,6 @@ fn output_partition(key: i64, partitions: i32) -> i32 {
     // partitions is 1..=1024, so the remainder fits.
     (crate::port::kf_splitmix64(key) % partitions as u64) as i32
 }
-#[cfg(test)]
-fn output_partition_ref(key: i64, partitions: i32) -> i32 {
-    (mix(u64::from_le_bytes(key.to_le_bytes())) % partitions as u64) as i32
-}
 fn header_u64(r: &KafkaRecord, name: &str) -> Result<u64, Error> {
     let v = r
         .headers
@@ -1115,14 +1071,6 @@ fn circuit_identity(circuit: &Circuit) -> Result<[u8; DIGEST_BYTES], Error> {
 }
 fn circuit_tag(fp: &[u8; DIGEST_BYTES]) -> Vec<u8> {
     fp[..CIRCUIT_TAG_BYTES].to_vec()
-}
-#[cfg(test)]
-fn hex(b: &[u8]) -> String {
-    crate::port::kf_hex(b)
-}
-#[cfg(test)]
-fn hex_ref(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 /// One decoded output record: epoch, seq, LSN, circuit tag, row, weight.
 type OutputRecord = (u64, u32, u64, Vec<u8>, Row, i64);
@@ -1148,71 +1096,6 @@ fn decode_output(r: &KafkaRecord, width: usize, partition: i32) -> Result<Output
 /// Progress metadata: `vflux/1 e=<epoch> t=<circuit tag hex>`.
 fn progress_metadata(epoch: u64, tag: &[u8]) -> String {
     crate::port::kf_progress_metadata(epoch, tag)
-}
-#[cfg(test)]
-fn parse_progress(meta: &str) -> Result<(u64, String), Error> {
-    crate::port::kf_parse_progress(meta, HEX_DIGITS * CIRCUIT_TAG_BYTES)
-}
-#[cfg(test)]
-fn progress_metadata_ref(epoch: u64, tag: &[u8]) -> String {
-    format!(
-        "{PROGRESS_PREFIX} {PROGRESS_EPOCH}{epoch} {PROGRESS_TAG}{}",
-        hex_ref(tag)
-    )
-}
-#[cfg(test)]
-fn parse_progress_ref(meta: &str) -> Result<(u64, String), Error> {
-    let bad = Error::Kafka("output progress");
-    let mut it = meta.split(' ');
-    if it.next() != Some(PROGRESS_PREFIX) {
-        return Err(bad);
-    }
-    let e = it
-        .next()
-        .and_then(|s| s.strip_prefix(PROGRESS_EPOCH))
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or(bad.clone())?;
-    let t = it
-        .next()
-        .and_then(|s| s.strip_prefix(PROGRESS_TAG))
-        .ok_or(bad.clone())?
-        .to_string();
-    if it.next().is_some() || t.len() != HEX_DIGITS * CIRCUIT_TAG_BYTES {
-        return Err(bad);
-    }
-    Ok((e, t))
-}
-
-#[cfg(test)]
-fn recover_progress_ref(
-    partitions: usize,
-    tag: &[u8],
-    got: &BTreeMap<i32, (i64, String)>,
-) -> Result<Progress, Error> {
-    let want = hex(tag);
-    let mut epoch: Option<u64> = None;
-    let mut next_lsn = vec![0u64; partitions];
-    if !got.is_empty() {
-        if got.len() != partitions {
-            return Err(Error::Kafka("output progress"));
-        }
-        for (p, (offset, meta)) in got {
-            let (e, t) = parse_progress(meta)?;
-            if t != want {
-                return Err(Error::Kafka("output topic belongs to another circuit"));
-            }
-            if epoch.is_some_and(|x| x != e) {
-                return Err(Error::Kafka("output progress"));
-            }
-            epoch = Some(e);
-            let slot = usize::try_from(*p).map_err(|_| Error::Kafka("output progress"))?;
-            *next_lsn
-                .get_mut(slot)
-                .ok_or(Error::Kafka("output progress"))? =
-                u64::try_from(*offset).map_err(|_| Error::Kafka("output progress"))?;
-        }
-    }
-    Ok(Progress { epoch, next_lsn })
 }
 
 fn recover_progress(
@@ -1596,7 +1479,7 @@ mod tests {
                         for p in 0..parts {
                             let expected: Vec<_> = set
                                 .iter()
-                                .filter(|(row, _)| output_partition_ref(row[key], parts) == p)
+                                .filter(|(row, _)| output_partition(row[key], parts) == p)
                                 .collect();
                             let mut got = plan.partition(p as usize);
                             for (i, &(row, weight)) in expected.iter().enumerate() {
@@ -1619,145 +1502,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual ABBA timing in an optimized build"]
-    fn output_plan_abba() {
-        const ROWS: i64 = 4096;
-        const LIMIT: usize = 64;
-        const SAMPLES: usize = 7;
-        let set = output_fixture(ROWS);
-        for parts in [1, 16, 128] {
-            let measure = |vesper: bool| {
-                let start = std::time::Instant::now();
-                let mut observed = Vec::with_capacity(set.len());
-                if vesper {
-                    let plan =
-                        crate::port::OutputPlan::new(&set, 0, parts as usize, LIMIT).unwrap();
-                    for p in 0..parts {
-                        for (row, weight, _) in plan.partition(p as usize) {
-                            observed.push((p, row[0], weight));
-                        }
-                    }
-                } else {
-                    for p in 0..parts {
-                        for (row, weight) in set
-                            .iter()
-                            .filter(|(row, _)| output_partition_ref(row[0], parts) == p)
-                        {
-                            observed.push((p, row[0], weight));
-                        }
-                    }
-                }
-                (start.elapsed().as_secs_f64(), observed)
-            };
-            assert_eq!(measure(false).1, measure(true).1);
-            let mut ratios = [0.0; SAMPLES];
-            for ratio in &mut ratios {
-                let a = measure(false).0;
-                let b = measure(true).0;
-                let b2 = measure(true).0;
-                let a2 = measure(false).0;
-                *ratio = (b + b2) / (a + a2);
-            }
-            ratios.sort_by(f64::total_cmp);
-            eprintln!(
-                "output plan {parts} partitions Vesper/Rust {:.3}x",
-                ratios[SAMPLES / 2]
-            );
-        }
-    }
-
-    #[test]
     fn progress_checks_circuit_before_rejecting_the_out_of_range_slot() {
         let tag = circuit_tag(&fp());
         let rows = BTreeMap::from([
-            (1, (0, progress_metadata_ref(1, &tag))),
-            (2, (0, progress_metadata_ref(1, &[0; CIRCUIT_TAG_BYTES]))),
+            (1, (0, progress_metadata(1, &tag))),
+            (2, (0, progress_metadata(1, &[0; CIRCUIT_TAG_BYTES]))),
         ]);
         let expected = Err(Error::Kafka("output topic belongs to another circuit"));
-        assert_eq!(recover_progress_ref(rows.len(), &tag, &rows), expected);
         assert_eq!(recover_progress(rows.len(), &tag, &rows), expected);
-    }
-
-    #[test]
-    #[ignore = "manual ABBA timing in an optimized build"]
-    fn progress_abba() {
-        const SAMPLES: usize = 7;
-        const ITERATIONS: usize = 100;
-        let tag = circuit_tag(&fp());
-        for parts in [1, 16, MAX_OUTPUT_PARTITIONS] {
-            let rows: BTreeMap<_, _> = (0..parts)
-                .map(|id| (id, (i64::from(id), progress_metadata_ref(1, &tag))))
-                .collect();
-            let rust = || recover_progress_ref(rows.len(), &tag, &rows).unwrap();
-            let vesper = || recover_progress(rows.len(), &tag, &rows).unwrap();
-            assert_eq!(rust(), vesper());
-            let measure = |run: &dyn Fn() -> Progress| {
-                let start = std::time::Instant::now();
-                for _ in 0..ITERATIONS {
-                    std::hint::black_box(run());
-                }
-                start.elapsed().as_secs_f64()
-            };
-            let mut ratios = [0.0; SAMPLES];
-            for ratio in &mut ratios {
-                let a = measure(&rust);
-                let b = measure(&vesper);
-                let b2 = measure(&vesper);
-                let a2 = measure(&rust);
-                *ratio = (b + b2) / (a + a2);
-            }
-            ratios.sort_by(f64::total_cmp);
-            eprintln!(
-                "progress {parts} partitions Vesper/Rust {:.3}x",
-                ratios[SAMPLES / 2]
-            );
-        }
-    }
-
-    #[test]
-    fn sink_progress_recovery_matches_ordered_partition_map() {
-        let tag = circuit_tag(&fp());
-        let other = [0; CIRCUIT_TAG_BYTES];
-        for parts in [1, 2, 7, MAX_OUTPUT_PARTITIONS] {
-            let count = parts as usize;
-            let compare = |got: &BTreeMap<i32, (i64, String)>| {
-                assert_eq!(
-                    recover_progress(count, &tag, got),
-                    recover_progress_ref(count, &tag, got)
-                );
-            };
-            compare(&BTreeMap::new());
-            for epoch in [0, 1, u64::MAX] {
-                let meta = progress_metadata_ref(epoch, &tag);
-                let signed = meta.replace("e=", "e=+");
-                assert_eq!(parse_progress(&signed), parse_progress_ref(&signed));
-                let mut rows: BTreeMap<_, _> = (0..parts)
-                    .map(|id| (id, (i64::from(id), meta.clone())))
-                    .collect();
-                compare(&rows);
-                let last = parts - 1;
-                rows.remove(&last);
-                compare(&rows);
-                for id in [-1, parts, i32::MAX] {
-                    rows.insert(id, (0, meta.clone()));
-                    compare(&rows);
-                    rows.remove(&id);
-                }
-                for (offset, field) in [
-                    (i64::MAX, meta.clone()),
-                    (-1, meta.clone()),
-                    (0, progress_metadata_ref(epoch ^ 1, &tag)),
-                    (0, progress_metadata_ref(epoch, &other)),
-                    (0, meta.replace("e=", "e=+")),
-                    (0, meta.replace("e=", "e=++")),
-                    (0, meta.replace("e=", "e=18446744073709551616")),
-                    (0, String::new()),
-                ] {
-                    rows.insert(last, (offset, field));
-                    compare(&rows);
-                }
-            }
-        }
     }
 
     fn fp() -> [u8; DIGEST_BYTES] {
@@ -1886,65 +1638,5 @@ mod tests {
             KafkaConnection::connect(&empty).unwrap_err(),
             Error::Kafka("configuration")
         );
-    }
-
-    #[test]
-    fn progress_epochs_keep_their_decimal_value_across_digit_boundaries() {
-        let tag = circuit_tag(&fp());
-        for epoch in [0, 9, 10, 11, 99, 100, 101, u64::MAX / 10, u64::MAX] {
-            let metadata = progress_metadata(epoch, &tag);
-            assert_eq!(metadata, progress_metadata_ref(epoch, &tag));
-            assert_eq!(parse_progress(&metadata), Ok((epoch, hex_ref(&tag))));
-        }
-    }
-
-    #[test]
-    fn kafka_helpers_match_reference() {
-        let header = CdcHeader {
-            source_lsn: 42,
-            event_ts_ms: -7,
-            z_weight: 3,
-            partition_id: 2,
-            schema_id: 1,
-            flags: 0,
-        };
-        let row = [10i64, -20, i64::MAX, i64::MIN];
-        let val = cdc_value(header, &row);
-        assert_eq!(val, cdc_value_ref(header, &row));
-        assert_eq!(decode_value(Some(&val), 4), decode_value_ref(Some(&val), 4));
-        assert_eq!(decode_value(Some(&val), 3), decode_value_ref(Some(&val), 3));
-        assert_eq!(decode_value(None, 4), decode_value_ref(None, 4));
-        assert_eq!(
-            decode_value(Some(&val), usize::MAX),
-            decode_value_ref(Some(&val), usize::MAX)
-        );
-
-        for key in [0i64, -1, 1, i64::MIN, i64::MAX] {
-            for parts in [1i32, 7, 1024] {
-                assert_eq!(
-                    output_partition(key, parts),
-                    output_partition_ref(key, parts)
-                );
-            }
-        }
-
-        let tag = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
-        assert_eq!(hex(&tag), hex_ref(&tag));
-        for epoch in [0u64, 1, 999_999, u64::MAX] {
-            let meta = progress_metadata(epoch, &tag);
-            assert_eq!(meta, progress_metadata_ref(epoch, &tag));
-            assert_eq!(parse_progress(&meta), parse_progress_ref(&meta));
-        }
-        for bad in [
-            "",
-            "vflux/1",
-            "vflux/2 e=1 t=0123456789abcdef",
-            "vflux/1 e= t=0123456789abcdef",
-            "vflux/1 e=abc t=0123456789abcdef",
-            "vflux/1 e=1 t=0123",
-            "vflux/1 e=1 t=0123456789abcdef extra",
-        ] {
-            assert_eq!(parse_progress(bad), parse_progress_ref(bad));
-        }
     }
 }

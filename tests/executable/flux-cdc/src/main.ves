@@ -1,0 +1,243 @@
+// The codecs of Flux's Kafka source and sink give each recorded case its
+// recorded answer: CDC record values, group offset metadata, output partitions
+// and sink progress, with the same refusals of malformed input.
+
+use @vesper/flux::{
+    CdcErr,
+    kf_cdc_value,
+    kf_hex,
+    kf_output_plan,
+    kf_parse_progress,
+    kf_progress_metadata,
+    kf_recover_progress,
+    kg_decode_record,
+    kg_input_metadata,
+    kg_parse_input_metadata,
+};
+use @vesper/flux-codec-text::{next_line, put_word, same};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+// The operation byte of a case, ahead of its arguments.
+const INPUT_METADATA: u8 = 1;
+const PARSE_INPUT_METADATA: u8 = 2;
+const DECODE_RECORD: u8 = 3;
+const CDC_VALUE: u8 = 4;
+const OUTPUT_PARTITION: u8 = 5;
+const HEX: u8 = 6;
+const PROGRESS_METADATA: u8 = 7;
+const PARSE_PROGRESS: u8 = 8;
+const RECOVER_PROGRESS: u8 = 9;
+const FIRST: u64 = 1;
+const SECOND: u64 = 9;
+const THIRD: u64 = 17;
+// The header words of a CDC value, ahead of its row's cells.
+const HEADER_FIELDS: u64 = 6;
+const LSN_FIELD: u64 = 0;
+const TS_FIELD: u64 = 1;
+const WEIGHT_FIELD: u64 = 2;
+const PARTITION_FIELD: u64 = 3;
+const SCHEMA_FIELD: u64 = 4;
+const FLAGS_FIELD: u64 = 5;
+const ACCEPTED: u8 = 0;
+const REFUSED: u8 = 1;
+const RECORD_LENGTH: u8 = 1;
+const GROUP_OFFSET_META: u8 = 2;
+const OUTPUT_PROGRESS: u8 = 3;
+const OUTPUT_CIRCUIT: u8 = 4;
+const OTHER_REFUSAL: u8 = 9;
+
+fn word_at(in bytes: Slice[u8], start: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..WORD_BYTES {
+        value = value *% BYTE_VALUES +% widen_u64(bytes.try_get(start +% i).unwrap_or(0));
+    }
+    value
+}
+
+fn reason(error: CdcErr) -> u8 {
+    match error {
+        CdcErr::RecordLength => RECORD_LENGTH,
+        CdcErr::GroupOffsetMeta => GROUP_OFFSET_META,
+        CdcErr::OutputProgress => OUTPUT_PROGRESS,
+        CdcErr::OutputCircuit => OUTPUT_CIRCUIT,
+        _ => OTHER_REFUSAL,
+    }
+}
+
+fn refused(error: CdcErr) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(REFUSED);
+    r#out.push(reason(error));
+    r#out
+}
+
+fn copied(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn parsed_input(in text: Slice[u8]) -> ChunkSeq[u8] eff [Fail[CdcErr]] {
+    let lsn = kg_parse_input_metadata(in text);
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(ACCEPTED);
+    put_word(inout r#out, lsn);
+    r#out
+}
+
+fn decoded(in bytes: Slice[u8], width: u64) -> ChunkSeq[u8] eff [Fail[CdcErr]] {
+    let words = kg_decode_record(in bytes, width);
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(ACCEPTED);
+    for i in 0..words.len() {
+        put_word(inout r#out, wrapping_u64(words.as_slice().try_get(i).unwrap_or(0)));
+    }
+    r#out
+}
+
+fn encoded_value(in fields: Slice[u8]) -> ChunkSeq[u8] {
+    let mut row = ChunkSeq::new[i64]();
+    let count = fields.len() / WORD_BYTES;
+    for i in HEADER_FIELDS..count {
+        row.push(wrapping_i64(word_at(in fields, i *% WORD_BYTES)));
+    }
+    kf_cdc_value(
+        word_at(in fields, LSN_FIELD *% WORD_BYTES),
+        wrapping_i64(word_at(in fields, TS_FIELD *% WORD_BYTES)),
+        wrapping_i64(word_at(in fields, WEIGHT_FIELD *% WORD_BYTES)),
+        word_at(in fields, PARTITION_FIELD *% WORD_BYTES),
+        word_at(in fields, SCHEMA_FIELD *% WORD_BYTES),
+        word_at(in fields, FLAGS_FIELD *% WORD_BYTES),
+        in row.as_slice(),
+    )
+}
+
+fn parsed_progress(in text: Slice[u8], tag_hex_len: u64) -> ChunkSeq[u8] eff [Fail[CdcErr]] {
+    let (epoch, at, len) = kf_parse_progress(in text, tag_hex_len);
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(ACCEPTED);
+    put_word(inout r#out, epoch);
+    r#out.extend(in text[at..at +% len]);
+    r#out
+}
+
+// Partition count, tag length, tag, entry count, then per entry its id,
+// committed offset, metadata length and metadata.
+fn recovered(in case: Slice[u8]) -> ChunkSeq[u8] eff [Fail[CdcErr]] {
+    let partitions = word_at(in case, FIRST);
+    let tag_len = word_at(in case, SECOND);
+    let tag_end = THIRD +% tag_len;
+    let count = word_at(in case, tag_end);
+    let tag_from = THIRD;
+    let mut at = tag_end +% WORD_BYTES;
+    let mut ids = ChunkSeq::new[i64]();
+    let mut offsets = ChunkSeq::new[i64]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut metadata = ChunkSeq::new[u8]();
+    for i in 0..count {
+        ids.push(wrapping_i64(word_at(in case, at)));
+        offsets.push(wrapping_i64(word_at(in case, at +% WORD_BYTES)));
+        let len = word_at(in case, at +% WORD_BYTES +% WORD_BYTES);
+        let from = at +% WORD_BYTES +% WORD_BYTES +% WORD_BYTES;
+        metadata.extend(in case[from..from +% len]);
+        ends.push(metadata.len());
+        at = from +% len;
+    }
+    let words = kf_recover_progress(
+        partitions,
+        in case[tag_from..tag_end],
+        in ids.as_slice(),
+        in offsets.as_slice(),
+        in ends.as_slice(),
+        in metadata.as_slice(),
+    );
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(ACCEPTED);
+    for i in 0..words.len() {
+        put_word(inout r#out, words.as_slice().try_get(i).unwrap_or(0));
+    }
+    r#out
+}
+
+fn accepted_or_refused(op: u8, in case: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[CdcErr] in {
+        let text_at = FIRST;
+        let after_word = SECOND;
+        if op == PARSE_INPUT_METADATA {
+            parsed_input(in case[text_at..case.len()])
+        } else if op == DECODE_RECORD {
+            decoded(in case[after_word..case.len()], word_at(in case, FIRST))
+        } else if op == PARSE_PROGRESS {
+            parsed_progress(in case[after_word..case.len()], word_at(in case, FIRST))
+        } else {
+            recovered(in case)
+        }
+    } with {
+        return value => value,
+        raise(error, _) => refused(error),
+    }
+}
+
+// The partition the sink's plan gives a one-row set whose key column is `key`.
+fn partition_of(key: i64, partitions: u64) -> ChunkSeq[u8] {
+    let mut cells = ChunkSeq::new[i64]();
+    cells.push(key);
+    cells.push(1);
+    let mut r#out = ChunkSeq::new[u8]();
+    handle Fail[CdcErr] in {
+        let plan = kf_output_plan(in cells.as_slice(), 1, 0, partitions, 1);
+        let mut partition: u64 = 0;
+        while partition < partitions && plan.as_slice().try_get(partition) == Option::Some(0) {
+            partition = partition +% 1;
+        }
+        put_word(inout r#out, partition);
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refused(error),
+    }
+}
+
+fn answer(in case: Slice[u8]) -> ChunkSeq[u8] {
+    let op = case.try_get(0).unwrap_or(0);
+    let text_at = FIRST;
+    let after_word = SECOND;
+    if op == INPUT_METADATA {
+        kg_input_metadata(word_at(in case, FIRST))
+    } else if op == CDC_VALUE {
+        encoded_value(in case[text_at..case.len()])
+    } else if op == OUTPUT_PARTITION {
+        partition_of(wrapping_i64(word_at(in case, FIRST)), word_at(in case, SECOND))
+    } else if op == HEX {
+        kf_hex(in case[text_at..case.len()])
+    } else if op == PROGRESS_METADATA {
+        kf_progress_metadata(word_at(in case, FIRST), in case[after_word..case.len()])
+    } else if op >= PARSE_INPUT_METADATA && op <= RECOVER_PROGRESS {
+        accepted_or_refused(op, in case)
+    } else {
+        copied(in case)
+    }
+}
+
+// The number of the first case answered differently, or zero.
+fn replay() -> u64 {
+    let text = include_str("data/cdc.golden").as_bytes();
+    let mut at: u64 = 0;
+    let mut case_number: u64 = 0;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        case_number = case_number +% 1;
+        let case = next_line(in text, inout at);
+        let expected = next_line(in text, inout at);
+        let got = answer(in case.as_slice());
+        if !same(in got.as_slice(), in expected.as_slice()) {
+            return case_number;
+        }
+    }
+    0
+}
+
+pub fn main() -> u64 { replay() }
