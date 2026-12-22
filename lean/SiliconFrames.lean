@@ -20,8 +20,8 @@
     `mapped` straight to `free` or into `held` without passing through
     `pending` and a shootdown.
 
-  These are theorems about these models only. They are not proofs about the
-  Rust code in crates/vesper-silicon, whose behaviour is checked by its tests.
+  These are theorems about these models only. They are not proofs about
+  `@vesper/silicon`, whose behaviour is checked by its tests.
 -/
 
 namespace Vesper.Silicon

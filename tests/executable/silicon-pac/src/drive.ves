@@ -1,0 +1,103 @@
+// The checked-in accessors on the software bus.
+use @vesper/silicon-host::mmio::{BusError, RegConsumeWrite, SimBus};
+use @vesper/silicon-host::model::DeviceModel;
+use self::adc::{
+    Adc,
+    BASE_ADDRESS,
+    FCS_EN_MASK,
+    FCS_OVER_MASK,
+    FCS_OVER_SHIFT,
+    FCS_PATH,
+    FCS_UNDER_MASK,
+};
+use self::sio::Sio;
+use self::timer::Timer;
+use self::uart0::Uart0;
+
+const ADC_BASE: u64 = 0x4004c000;
+const OVER_SHIFT: u32 = 11;
+const DATA_BYTE: u64 = 0x41;
+
+const DONE: u64 = 0;
+const TAKEN: u64 = 1;
+const NOT_WRITE_CLEAR: u64 = 2;
+const MISMATCHED: u64 = 3;
+const OTHER: u64 = 4;
+
+fn kind_of(in e: BusError) -> u64 {
+    match e {
+        BusError::BusAlreadyTaken(name) => TAKEN,
+        BusError::BusMaskNotWriteClear { register, mask } => NOT_WRITE_CLEAR,
+        BusError::BusClassMismatch { register, model, requested } => MISMATCHED,
+        _ => OTHER,
+    }
+}
+
+fn take_again(inout bus: SimBus) -> u64 {
+    handle Fail[BusError] in {
+        let again = Adc::take(inout bus);
+        DONE
+    } with {
+        return code => code,
+        raise(e, k) => kind_of(in e)
+    }
+}
+
+fn acknowledge_nothing(inout bus: SimBus, in adc: Adc) -> u64 {
+    handle Fail[BusError] in {
+        adc.fcs.write_clear_mask(inout bus, 0);
+        DONE
+    } with {
+        return code => code,
+        raise(e, k) => kind_of(in e)
+    }
+}
+
+fn wrong_class(in bus: SimBus) -> u64 {
+    handle Fail[BusError] in {
+        let bound = RegConsumeWrite::bind(in bus, "ADC.CS");
+        DONE
+    } with {
+        return code => code,
+        raise(e, k) => kind_of(in e)
+    }
+}
+
+fn drive(inout bus: SimBus) -> bool eff [Fail[BusError]] {
+    let adc = Adc::take(inout bus);
+    let second = take_again(inout bus);
+    let empty = acknowledge_nothing(inout bus, in adc);
+    // Both FIFO error flags pend and the FIFO is enabled; acknowledging
+    // overflow keeps the other two.
+    bus.hw_set(FCS_PATH, FCS_OVER_MASK | FCS_UNDER_MASK | FCS_EN_MASK);
+    adc.fcs.write_clear_mask(inout bus, FCS_OVER_MASK);
+    let status = adc.fcs.read(inout bus);
+    let uart = Uart0::take(inout bus);
+    uart.uartdr.write(inout bus, DATA_BYTE);
+    let received = uart.uartdr.consume(inout bus);
+    let sio = Sio::take(inout bus);
+    let claimed = sio.spinlock3.consume(inout bus);
+    sio.spinlock3.write(inout bus, 1);
+    let popped = sio.fifo_rd.consume(inout bus);
+    let timer = Timer::take(inout bus);
+    let low = timer.timelr.consume(inout bus);
+    let high = timer.timehr.read(inout bus);
+    second == TAKEN
+        && empty == NOT_WRITE_CLEAR
+        && status & FCS_OVER_MASK == 0
+        && status & FCS_UNDER_MASK != 0
+        && status & FCS_EN_MASK != 0
+        && FCS_OVER_SHIFT == OVER_SHIFT
+        && BASE_ADDRESS == ADC_BASE
+        && wrong_class(in bus) == MISMATCHED
+}
+
+pub fn accessors_drive_the_bus(in model: DeviceModel) -> bool {
+    let mut bus = SimBus::new(in model);
+    handle Fail[BusError] in {
+        drive(inout bus)
+    } with {
+        return passed => passed,
+        raise(e, k) => false
+    }
+}

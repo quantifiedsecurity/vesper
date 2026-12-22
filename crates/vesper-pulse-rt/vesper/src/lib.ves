@@ -15,6 +15,15 @@
 //! struct written as an array of its fields, and a unit variant written as
 //! `{"Bool":null}`.
 
+use @vesper/pulse::{DriverKind, Preference, driver_kind_from_name};
+use @vesper/pulse::select::{
+    OpenFailure,
+    SelectFailure,
+    any_driver_close,
+    io_error_text,
+    select_open,
+};
+
 /// A slot with no entry: the descriptor's `result` is null.
 const NONE: u32 = 4294967295;
 
@@ -145,7 +154,7 @@ pub copy enum Reason {
     Missing,
     UnknownVariant,
     NumberRange,
-    OutOfBounds,
+    OutputOutOfBounds,
     Truncated,
     Width,
     Tag,
@@ -169,7 +178,7 @@ fn reason_text(r: Reason) -> Str {
         Reason::Missing => "missing field",
         Reason::UnknownVariant => "unknown variant",
         Reason::NumberRange => "number out of range",
-        Reason::OutOfBounds => "session output out of bounds",
+        Reason::OutputOutOfBounds => "session output out of bounds",
         Reason::Truncated => "truncated session output",
         Reason::Width => "invalid integer width",
         Reason::Tag => "invalid session output tag",
@@ -1257,7 +1266,7 @@ fn render_slot(
 ) -> Unit eff [Fail[Refusal]] {
     let at = base +% widen_u64(s.offset);
     if at > data.len() {
-        refuse(Reason::OutOfBounds);
+        refuse(Reason::OutputOutOfBounds);
     }
     if s.shape == SHAPE_INTEGER {
         if s.bits < 1 || widen_u64(s.bits) > WORD_BITS {
@@ -1736,25 +1745,17 @@ fn report_failure(in reason: Slice[u8]) -> i64 eff [Ffi[PulseRtSession]] {
 // -------------------------------------------------------------------
 //
 // A session is one fiber and reads its input itself, so no driver runs it;
-// the variable is still checked as it always was: a name that is not a
-// driver, a driver this OS lacks and a driver that fails to start each stop
-// the session with their text. Rust reads the variable, quotes text the way
-// `{:?}` does and starts (and drops) a driver; the rest is decided here.
-
-const DRIVER_AUTO: u64 = 0;
-const DRIVER_IO_URING: u64 = 1;
-const DRIVER_EPOLL: u64 = 2;
-const DRIVER_KQUEUE: u64 = 3;
-const DRIVER_IOCP: u64 = 4;
-const DRIVER_UNKNOWN: u64 = 5;
+// the variable is still checked: a name that is not a driver, a driver this OS
+// lacks and a driver that fails to start each stop the session with their
+// text. Rust reads the variable and quotes text the way `{:?}` does;
+// `@vesper/pulse` starts the driver, which the check closes at once.
 
 /// `pulse_rt_driver_env` flags above the 32 bits of text length.
 const DRIVER_ENV_NOT_UNICODE: u64 = 4294967296;
 const DRIVER_ENV_UNSET: u64 = 8589934592;
 
-/// `pulse_rt_driver_start` results; 0 started.
-const DRIVER_STARTED: u64 = 0;
-const DRIVER_NOT_COMPILED: u64 = 1;
+/// Queue entries of the driver the check starts.
+const DRIVER_ENTRIES: u32 = 64;
 
 const ASCII_UPPER_Z: u8 = 90;
 const ASCII_CASE_GAP: u8 = 32;
@@ -1795,35 +1796,23 @@ fn names_driver(in text: Slice[u8], name: Str) -> bool {
     true
 }
 
-// The driver `text` (already trimmed) asks for.
-fn parse_driver(in text: Slice[u8]) -> u64 {
+// The preference `text` (already trimmed) asks for.
+fn parse_preference(in text: Slice[u8]) -> Option[Preference] {
     if text.is_empty() || names_driver(in text, "auto") {
-        DRIVER_AUTO
-    } else if names_driver(in text, "io_uring")
-        || names_driver(in text, "io-uring")
-        || names_driver(in text, "uring")
-    {
-        DRIVER_IO_URING
-    } else if names_driver(in text, "epoll") {
-        DRIVER_EPOLL
-    } else if names_driver(in text, "kqueue") {
-        DRIVER_KQUEUE
-    } else if names_driver(in text, "iocp") {
-        DRIVER_IOCP
-    } else {
-        DRIVER_UNKNOWN
+        return Option::Some(Preference::Auto);
+    }
+    match driver_kind_from_name(in text) {
+        Option::Some(kind) => Option::Some(Preference::Only(kind)),
+        Option::None => Option::None,
     }
 }
 
-fn driver_name(kind: u64) -> Str {
-    if kind == DRIVER_IO_URING {
-        "io_uring"
-    } else if kind == DRIVER_EPOLL {
-        "epoll"
-    } else if kind == DRIVER_KQUEUE {
-        "kqueue"
-    } else {
-        "iocp"
+fn driver_name(kind: DriverKind) -> Str {
+    match kind {
+        DriverKind::IoUring => "io_uring",
+        DriverKind::Epoll => "epoll",
+        DriverKind::Kqueue => "kqueue",
+        DriverKind::Iocp => "iocp",
     }
 }
 
@@ -1843,7 +1832,7 @@ fn unknown_driver_error(in text: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[PulseRtSess
     error
 }
 
-fn driver_error(kind: u64, in tail: Slice[u8]) -> ChunkSeq[u8] {
+fn driver_error(kind: DriverKind, in tail: Slice[u8]) -> ChunkSeq[u8] {
     let mut error = ChunkSeq::new[u8]();
     error.extend(in ERR_DRIVER_PREFIX.as_bytes());
     error.extend(in driver_name(kind).as_bytes());
@@ -1851,70 +1840,66 @@ fn driver_error(kind: u64, in tail: Slice[u8]) -> ChunkSeq[u8] {
     error
 }
 
-// Start the one driver `kind` names: empty when it starts, else the reason.
-fn start_forced(kind: u64) -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
-    let started = PulseRtSession::pulse_rt_driver_start(kind);
-    if started == DRIVER_STARTED {
-        return ChunkSeq::new[u8]();
+// Why `select_open` opened no driver.
+fn open_error(in failure: SelectFailure) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
+    match failure.reason {
+        OpenFailure::KindNotBuilt =>
+            driver_error(failure.kind, in ERR_DRIVER_NOT_COMPILED.as_bytes()),
+        OpenFailure::KindFailed => {
+            let mut tail = ChunkSeq::new[u8]();
+            tail.extend(in ERR_DRIVER_FAILED.as_bytes());
+            tail.extend(in io_error_text(failure.errno).as_slice());
+            driver_error(failure.kind, in tail.as_slice())
+        },
+        _ => {
+            let mut error = ChunkSeq::new[u8]();
+            error.extend(in ERR_NO_DRIVER.as_bytes());
+            for i in 0..failure.skipped.len() {
+                match failure.skipped.try_get(i) {
+                    Option::Some(skip) => {
+                        error.extend(in ERR_NO_DRIVER_SEP.as_bytes());
+                        error.extend(in driver_name(skip.kind).as_bytes());
+                        error.extend(in ERR_NO_DRIVER_NAME_SEP.as_bytes());
+                        error.extend(in io_error_text(skip.errno).as_slice());
+                    },
+                    Option::None => {},
+                }
+            }
+            error
+        },
     }
-    if started == DRIVER_NOT_COMPILED {
-        return driver_error(kind, in ERR_DRIVER_NOT_COMPILED.as_bytes());
-    }
-    let mut tail = ChunkSeq::new[u8]();
-    tail.extend(in ERR_DRIVER_FAILED.as_bytes());
-    tail.extend(in last_error().as_slice());
-    driver_error(kind, in tail.as_slice())
 }
 
-// Try the host's drivers in order: empty when one starts, else why none did.
-fn start_any() -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
-    let mut skipped = ChunkSeq::new[u8]();
-    let mut i = 0;
-    loop {
-        let kind = PulseRtSession::pulse_rt_host_driver(i);
-        if kind == 0 {
-            break;
-        }
-        let started = PulseRtSession::pulse_rt_driver_start(kind);
-        if started == DRIVER_STARTED {
-            return ChunkSeq::new[u8]();
-        }
-        if started == DRIVER_NOT_COMPILED {
-            return driver_error(kind, in ERR_DRIVER_NOT_COMPILED.as_bytes());
-        }
-        skipped.extend(in ERR_NO_DRIVER_SEP.as_bytes());
-        skipped.extend(in driver_name(kind).as_bytes());
-        skipped.extend(in ERR_NO_DRIVER_NAME_SEP.as_bytes());
-        skipped.extend(in last_error().as_slice());
-        i = i +% 1;
+// Start a driver as `preference` asks and close it: empty when one starts,
+// else why none did.
+fn try_driver(preference: Preference) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
+    match select_open(DRIVER_ENTRIES, preference) {
+        Result::Ok(selection) => {
+            let _ = any_driver_close(sink selection.driver);
+            ChunkSeq::new[u8]()
+        },
+        Result::Err(failure) => open_error(in failure),
     }
-    let mut error = ChunkSeq::new[u8]();
-    error.extend(in ERR_NO_DRIVER.as_bytes());
-    error.extend(in skipped.as_slice());
-    error
 }
 
 // Check `VESPER_PULSE_DRIVER`: empty when the session may run, else the
 // reason it may not.
-fn check_driver() -> ChunkSeq[u8] eff [Ffi[PulseRtSession]] {
+fn check_driver() -> ChunkSeq[u8] eff [Ffi[PulseRtSession], Ffi[PulseSys]] {
     let mut probe = ChunkSeq::new[u8]();
     let n = PulseRtSession::pulse_rt_driver_env(inout probe.as_slice_mut());
-    let mut kind = DRIVER_AUTO;
+    let mut preference = Preference::Auto;
     if n != DRIVER_ENV_UNSET {
         let mut text = zeroed(n & U32_MAX);
         let _ = PulseRtSession::pulse_rt_driver_env(inout text.as_slice_mut());
         if (n & DRIVER_ENV_NOT_UNICODE) != 0 {
             return unknown_driver_error(in text.as_slice());
         }
-        kind = parse_driver(in text.as_slice());
-        if kind == DRIVER_UNKNOWN {
-            return unknown_driver_error(in text.as_slice());
+        match parse_preference(in text.as_slice()) {
+            Option::Some(asked) => preference = asked,
+            Option::None => return unknown_driver_error(in text.as_slice()),
         }
     }
-    if kind == DRIVER_AUTO {
-        return start_any();
-    }
-    start_forced(kind)
+    try_driver(preference)
 }
 
 fn run_entry(
@@ -1924,7 +1909,7 @@ fn run_entry(
     reads: u64,
     in descriptor: Slice[u8],
     has_descriptor: bool,
-) -> i64 eff [Ffi[PulseRtSession], Ffi[PulseRtInput]] {
+) -> i64 eff [Ffi[PulseRtSession], Ffi[PulseRtInput], Ffi[PulseSys]] {
     if has_descriptor {
         let check = descriptor_check(in descriptor);
         if check.refused {
@@ -1967,7 +1952,7 @@ fn run_entry(
 
 /// Run one compiled session to completion (`vesper_pulse_run_v2`).
 pub fn run_v2(entry: u64, frame_bytes: u64, effects: u64, reads: u64) -> i64
-    eff [Ffi[PulseRtSession], Ffi[PulseRtInput]] {
+    eff [Ffi[PulseRtSession], Ffi[PulseRtInput], Ffi[PulseSys]] {
     let none = ChunkSeq::new[u8]();
     run_entry(
         entry,
@@ -1989,7 +1974,7 @@ pub fn run_typed_v2(
     reads: u64,
     descriptor: u64,
     len: u64,
-) -> i64 eff [Ffi[PulseRtSession], Ffi[PulseRtInput]] {
+) -> i64 eff [Ffi[PulseRtSession], Ffi[PulseRtInput], Ffi[PulseSys]] {
     if descriptor == 0 {
         return RUNTIME_ERROR;
     }

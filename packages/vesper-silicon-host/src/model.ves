@@ -1,0 +1,524 @@
+// The flat register model of a CMSIS-SVD device: peripherals, registers and
+// bitfields, each field with one access kind. `derivedFrom`, `dim` arrays and
+// register-property inheritance are expanded. SVD combinations the model does
+// not represent are rejected rather than approximated: the supported
+// `readAction`s are `clear` and `modify`.
+use @vesper/silicon::{svd_parse_model, svd_register_class};
+use self::error::{is_text, text_copy, text_of};
+
+const STATUS_OK: u64 = 0;
+const STATUS_PARSE: u64 = 1;
+const STATUS_UNSUPPORTED_ACCESS: u64 = 2;
+const STATUS_MISSING_SIZE: u64 = 3;
+const STATUS_UNSUPPORTED_SIZE: u64 = 4;
+const STATUS_FIELD_OUT_OF_RANGE: u64 = 5;
+const STATUS_FIELD_OVERLAP: u64 = 6;
+const STATUS_DUPLICATE_REGISTER: u64 = 7;
+const STATUS_ADDRESS_OVERFLOW: u64 = 8;
+
+// Set in a string offset when the text is in the parser's own bytes rather
+// than the document.
+const STR_SYNTH_BIT: u64 = 1 << 63;
+const STR_OFFSET_MASK: u64 = 9223372036854775807;
+const U64_MAX: u64 = 18446744073709551615;
+const REGISTER_MAX_BITS: u64 = 64;
+
+// The words of the parsed table: the header, then one run per peripheral,
+// register and field.
+const HEADER_WORDS: u64 = 4;
+const PERIPH_WORDS: u64 = 4;
+const REG_WORDS: u64 = 9;
+const FIELD_WORDS: u64 = 5;
+// Where a value sits in a run or in the table of a failure. A string is its
+// offset and then its length.
+const STATUS_WORD: u64 = 0;
+const TEXT_LEN_WORD: u64 = 1;
+const HEADER_NAME_WORD: u64 = 1;
+const HEADER_PERIPHERALS_WORD: u64 = 3;
+const PERIPH_BASE_WORD: u64 = 2;
+const PERIPH_REGISTERS_WORD: u64 = 3;
+const REG_NAME_WORD: u64 = 2;
+const REG_OFFSET_WORD: u64 = 4;
+const REG_ADDRESS_WORD: u64 = 5;
+const REG_SIZE_WORD: u64 = 6;
+const REG_RESET_WORD: u64 = 7;
+const REG_FIELDS_WORD: u64 = 8;
+const FIELD_OFFSET_WORD: u64 = 2;
+const FIELD_WIDTH_WORD: u64 = 3;
+const FIELD_ACCESS_WORD: u64 = 4;
+const ERROR_SUBJECT_WORD: u64 = 1;
+const ERROR_FIELD_WORD: u64 = 3;
+const ERROR_BITS_WORD: u64 = 3;
+const ERROR_OVERLAP_FIELD_WORD: u64 = 5;
+const ERROR_CODE_WORD: u64 = 5;
+const ERROR_ACCESS_WORD: u64 = 6;
+
+// The access kind of one bitfield, in the order of the library's codes.
+pub copy enum FieldAccess {
+    AccReadWrite,
+    AccReadOnly,
+    AccWriteOnly,
+    // `oneToClear`: writing 1 clears, writing 0 keeps.
+    AccWrite1ToClear,
+    // `readAction=clear`: reading returns the value and clears it.
+    AccReadToClear,
+    // `oneToSet`.
+    AccWrite1ToSet,
+    // `oneToToggle`.
+    AccWrite1ToToggle,
+    // `zeroToClear`: writing 0 clears, writing 1 keeps.
+    AccWrite0ToClear,
+    // `readAction=modify` on a read-only field: a read has a side effect.
+    AccReadSideEffect,
+    // `readAction=modify` on a writable field: reads consume, writes are
+    // plain.
+    AccReadSideEffectWrite,
+}
+
+pub fn access_code(access: FieldAccess) -> u64 {
+    match access {
+        FieldAccess::AccReadWrite => 0,
+        FieldAccess::AccReadOnly => 1,
+        FieldAccess::AccWriteOnly => 2,
+        FieldAccess::AccWrite1ToClear => 3,
+        FieldAccess::AccReadToClear => 4,
+        FieldAccess::AccWrite1ToSet => 5,
+        FieldAccess::AccWrite1ToToggle => 6,
+        FieldAccess::AccWrite0ToClear => 7,
+        FieldAccess::AccReadSideEffect => 8,
+        FieldAccess::AccReadSideEffectWrite => 9,
+    }
+}
+
+fn access_of(code: u64) -> FieldAccess {
+    if code == 1 {
+        FieldAccess::AccReadOnly
+    } else if code == 2 {
+        FieldAccess::AccWriteOnly
+    } else if code == 3 {
+        FieldAccess::AccWrite1ToClear
+    } else if code == 4 {
+        FieldAccess::AccReadToClear
+    } else if code == 5 {
+        FieldAccess::AccWrite1ToSet
+    } else if code == 6 {
+        FieldAccess::AccWrite1ToToggle
+    } else if code == 7 {
+        FieldAccess::AccWrite0ToClear
+    } else if code == 8 {
+        FieldAccess::AccReadSideEffect
+    } else if code == 9 {
+        FieldAccess::AccReadSideEffectWrite
+    } else {
+        FieldAccess::AccReadWrite
+    }
+}
+
+// How a whole register may be bound by the typed MMIO API, in the order of
+// the library's codes.
+pub copy enum RegisterClass {
+    // Every field read-only.
+    ClassReadOnly,
+    // Every field write-only.
+    ClassWriteOnly,
+    // A read-to-clear field, or only read-side-effect and read-only fields:
+    // reads consume and there are no writes.
+    ClassReadToClear,
+    // A `readAction=modify` field and writable fields (FIFO data registers,
+    // hardware spinlocks).
+    ClassConsumeWrite,
+    // A W1C, W1T or W0C field: no read-modify-write.
+    ClassWriteClear,
+    // Plain read/write (read-only and write-1-to-set bits may be mixed in).
+    ClassReadWrite,
+}
+
+pub fn class_code(class: RegisterClass) -> u64 {
+    match class {
+        RegisterClass::ClassReadOnly => 0,
+        RegisterClass::ClassWriteOnly => 1,
+        RegisterClass::ClassReadToClear => 2,
+        RegisterClass::ClassConsumeWrite => 3,
+        RegisterClass::ClassWriteClear => 4,
+        RegisterClass::ClassReadWrite => 5,
+    }
+}
+
+fn class_of(code: u64) -> RegisterClass {
+    if code == 0 {
+        RegisterClass::ClassReadOnly
+    } else if code == 1 {
+        RegisterClass::ClassWriteOnly
+    } else if code == 2 {
+        RegisterClass::ClassReadToClear
+    } else if code == 3 {
+        RegisterClass::ClassConsumeWrite
+    } else if code == 4 {
+        RegisterClass::ClassWriteClear
+    } else {
+        RegisterClass::ClassReadWrite
+    }
+}
+
+// The bits below `width`.
+fn low_bits(width: u64) -> u64 {
+    if width >= REGISTER_MAX_BITS {
+        U64_MAX
+    } else {
+        wrapping_shl_u64(1, wrapping_u32(width)) -% 1
+    }
+}
+
+pub struct FieldModel {
+    pub name: String,
+    pub offset: u64,
+    pub width: u64,
+    pub access: FieldAccess,
+}
+
+impl FieldModel {
+    pub fn mask(in self) -> u64 {
+        wrapping_shl_u64(low_bits(self.width), wrapping_u32(self.offset))
+    }
+}
+
+pub struct RegisterModel {
+    // `PERIPHERAL.REGISTER`, cluster names joined with `.`.
+    pub path: String,
+    pub name: String,
+    pub offset: u64,
+    pub address: u64,
+    pub size_bits: u64,
+    pub reset_value: u64,
+    pub fields: ChunkSeq[FieldModel],
+}
+
+impl RegisterModel {
+    pub fn width_mask(in self) -> u64 {
+        low_bits(self.size_bits)
+    }
+
+    // The union of the masks of the fields of one access kind.
+    pub fn mask_of(in self, access: FieldAccess) -> u64 {
+        let want = access_code(access);
+        let mut mask: u64 = 0;
+        for f in self.fields {
+            if access_code(f.access) == want {
+                mask = mask | f.mask();
+            }
+        }
+        mask
+    }
+
+    // The mask of the named field.
+    pub fn field_mask(in self, field: Str) -> Option[u64] {
+        for f in self.fields {
+            if is_text(in f.name, in field) {
+                return Option::Some(f.mask());
+            }
+        }
+        Option::None
+    }
+
+    // The access code of each field, in order.
+    fn access_codes(in self) -> ChunkSeq[u64] {
+        let mut codes: ChunkSeq[u64] = ChunkSeq::new();
+        for f in self.fields {
+            codes.push(access_code(f.access));
+        }
+        codes
+    }
+
+    pub fn class(in self) -> RegisterClass {
+        let codes = self.access_codes();
+        class_of(svd_register_class(in codes.as_slice()))
+    }
+
+    pub fn duplicate(in self) -> RegisterModel {
+        let mut fields: ChunkSeq[FieldModel] = ChunkSeq::new();
+        for f in self.fields {
+            fields.push(
+                FieldModel {
+                    name: text_copy(in f.name),
+                    offset: f.offset,
+                    width: f.width,
+                    access: f.access,
+                },
+            );
+        }
+        RegisterModel {
+            path: text_copy(in self.path),
+            name: text_copy(in self.name),
+            offset: self.offset,
+            address: self.address,
+            size_bits: self.size_bits,
+            reset_value: self.reset_value,
+            fields,
+        }
+    }
+}
+
+pub struct PeripheralModel {
+    pub name: String,
+    pub base_address: u64,
+    pub registers: ChunkSeq[RegisterModel],
+}
+
+// Where one register is in a `DeviceModel`.
+pub copy struct RegisterAt {
+    pub peripheral: u64,
+    pub register: u64,
+}
+
+pub struct DeviceModel {
+    pub name: String,
+    pub peripherals: ChunkSeq[PeripheralModel],
+}
+
+pub enum SvdError {
+    SvdParse(String),
+    // `code` names the rejected combination, `access` the field's access.
+    SvdUnsupportedAccess {
+        register: String,
+        field: String,
+        code: u64,
+        access: u64,
+    },
+    SvdMissingSize(String),
+    SvdUnsupportedSize {
+        register: String,
+        bits: u64,
+    },
+    SvdFieldOutOfRange {
+        register: String,
+        field: String,
+    },
+    SvdFieldOverlap {
+        register: String,
+        field: String,
+    },
+    SvdDuplicateRegister(String),
+    SvdAddressOverflow(String),
+}
+
+fn word(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// The text a word pair names: an offset and length into the document, or into
+// the parser's bytes.
+fn text_at(in xml: Slice[u8], in synth: ChunkSeq[u8], off: u64, len: u64) -> String {
+    if (off & STR_SYNTH_BIT) != 0 {
+        let start = off & STR_OFFSET_MASK;
+        if start > synth.len() || len > synth.len() -% start {
+            return String::new();
+        }
+        text_of(in synth.as_slice()[start..start +% len])
+    } else {
+        if off > xml.len() || len > xml.len() -% off {
+            return String::new();
+        }
+        text_of(in xml[off..off +% len])
+    }
+}
+
+impl DeviceModel {
+    // Parses CMSIS-SVD XML and builds the register model.
+    pub fn from_svd(in xml: Slice[u8]) -> DeviceModel eff [Fail[SvdError]] {
+        let parsed = svd_parse_model(in xml);
+        let status = word(in parsed.words.as_slice(), STATUS_WORD);
+        if status != STATUS_OK {
+            Fail::raise(failure(in xml, in parsed.words, in parsed.bytes, status));
+        }
+        read_model(in xml, in parsed.words, in parsed.bytes)
+    }
+
+    pub fn duplicate_peripheral(in self, at: u64) -> Option[PeripheralModel] {
+        match self.peripherals.try_get(at) {
+            Option::Some(p) => {
+                let mut registers: ChunkSeq[RegisterModel] = ChunkSeq::new();
+                for r in p.registers {
+                    registers.push(r.duplicate());
+                }
+                Option::Some(
+                    PeripheralModel {
+                        name: text_copy(in p.name),
+                        base_address: p.base_address,
+                        registers,
+                    },
+                )
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    // The index of the peripheral called `name`.
+    pub fn peripheral(in self, name: Str) -> Option[u64] {
+        let mut i: u64 = 0;
+        for p in self.peripherals {
+            if is_text(in p.name, in name) {
+                return Option::Some(i);
+            }
+            i = i +% 1;
+        }
+        Option::None
+    }
+
+    // Where the register with path `path` is.
+    pub fn register_path(in self, path: Str) -> Option[RegisterAt] {
+        let mut i: u64 = 0;
+        for p in self.peripherals {
+            let mut k: u64 = 0;
+            for r in p.registers {
+                if is_text(in r.path, in path) {
+                    return Option::Some(RegisterAt { peripheral: i, register: k });
+                }
+                k = k +% 1;
+            }
+            i = i +% 1;
+        }
+        Option::None
+    }
+
+    // Where the first register at `address` is.
+    pub fn register_address(in self, address: u64) -> Option[RegisterAt] {
+        let mut i: u64 = 0;
+        for p in self.peripherals {
+            let mut k: u64 = 0;
+            for r in p.registers {
+                if r.address == address {
+                    return Option::Some(RegisterAt { peripheral: i, register: k });
+                }
+                k = k +% 1;
+            }
+            i = i +% 1;
+        }
+        Option::None
+    }
+
+    pub fn register(in self, at: RegisterAt) -> Option[RegisterModel] {
+        match self.peripherals.try_get(at.peripheral) {
+            Option::Some(p) => match p.registers.try_get(at.register) {
+                Option::Some(r) => Option::Some(r.duplicate()),
+                Option::None => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+// The string whose offset and length start at word `at`.
+fn string_at(
+    in xml: Slice[u8],
+    in words: ChunkSeq[u64],
+    in synth: ChunkSeq[u8],
+    at: u64,
+) -> String {
+    text_at(
+        in xml,
+        in synth,
+        word(in words.as_slice(), at),
+        word(in words.as_slice(), at +% TEXT_LEN_WORD),
+    )
+}
+
+fn failure(
+    in xml: Slice[u8],
+    in words: ChunkSeq[u64],
+    in synth: ChunkSeq[u8],
+    status: u64,
+) -> SvdError {
+    let first = string_at(in xml, in words, in synth, ERROR_SUBJECT_WORD);
+    if status == STATUS_PARSE {
+        SvdError::SvdParse(first)
+    } else if status == STATUS_UNSUPPORTED_ACCESS {
+        SvdError::SvdUnsupportedAccess {
+            register: first,
+            field: string_at(in xml, in words, in synth, ERROR_FIELD_WORD),
+            code: word(in words.as_slice(), ERROR_CODE_WORD),
+            access: word(in words.as_slice(), ERROR_ACCESS_WORD),
+        }
+    } else if status == STATUS_MISSING_SIZE {
+        SvdError::SvdMissingSize(first)
+    } else if status == STATUS_UNSUPPORTED_SIZE {
+        SvdError::SvdUnsupportedSize {
+            register: first,
+            bits: word(in words.as_slice(), ERROR_BITS_WORD),
+        }
+    } else if status == STATUS_FIELD_OUT_OF_RANGE {
+        SvdError::SvdFieldOutOfRange {
+            register: first,
+            field: string_at(in xml, in words, in synth, ERROR_FIELD_WORD),
+        }
+    } else if status == STATUS_FIELD_OVERLAP {
+        SvdError::SvdFieldOverlap {
+            register: first,
+            field: string_at(in xml, in words, in synth, ERROR_OVERLAP_FIELD_WORD),
+        }
+    } else if status == STATUS_DUPLICATE_REGISTER {
+        SvdError::SvdDuplicateRegister(first)
+    } else if status == STATUS_ADDRESS_OVERFLOW {
+        SvdError::SvdAddressOverflow(first)
+    } else {
+        SvdError::SvdParse(first)
+    }
+}
+
+fn read_model(in xml: Slice[u8], in words: ChunkSeq[u64], in synth: ChunkSeq[u8]) -> DeviceModel {
+    let name = string_at(in xml, in words, in synth, HEADER_NAME_WORD);
+    let count = word(in words.as_slice(), HEADER_PERIPHERALS_WORD);
+    let mut at = HEADER_WORDS;
+    let mut peripherals: ChunkSeq[PeripheralModel] = ChunkSeq::new();
+    let mut p: u64 = 0;
+    while p < count {
+        let pname = string_at(in xml, in words, in synth, at);
+        let base_address = word(in words.as_slice(), at +% PERIPH_BASE_WORD);
+        let registers_count = word(in words.as_slice(), at +% PERIPH_REGISTERS_WORD);
+        at = at +% PERIPH_WORDS;
+        let mut registers: ChunkSeq[RegisterModel] = ChunkSeq::new();
+        let mut r: u64 = 0;
+        while r < registers_count {
+            let path = string_at(in xml, in words, in synth, at);
+            let rname = string_at(in xml, in words, in synth, at +% REG_NAME_WORD);
+            let offset = word(in words.as_slice(), at +% REG_OFFSET_WORD);
+            let address = word(in words.as_slice(), at +% REG_ADDRESS_WORD);
+            let size_bits = word(in words.as_slice(), at +% REG_SIZE_WORD);
+            let reset_value = word(in words.as_slice(), at +% REG_RESET_WORD);
+            let fields_count = word(in words.as_slice(), at +% REG_FIELDS_WORD);
+            at = at +% REG_WORDS;
+            let mut fields: ChunkSeq[FieldModel] = ChunkSeq::new();
+            let mut f: u64 = 0;
+            while f < fields_count {
+                let fname = string_at(in xml, in words, in synth, at);
+                fields.push(
+                    FieldModel {
+                        name: fname,
+                        offset: word(in words.as_slice(), at +% FIELD_OFFSET_WORD),
+                        width: word(in words.as_slice(), at +% FIELD_WIDTH_WORD),
+                        access: access_of(word(in words.as_slice(), at +% FIELD_ACCESS_WORD)),
+                    },
+                );
+                at = at +% FIELD_WORDS;
+                f = f +% 1;
+            }
+            registers.push(
+                RegisterModel {
+                    path,
+                    name: rname,
+                    offset,
+                    address,
+                    size_bits,
+                    reset_value,
+                    fields,
+                },
+            );
+            r = r +% 1;
+        }
+        peripherals.push(PeripheralModel { name: pname, base_address, registers });
+        p = p +% 1;
+    }
+    DeviceModel { name, peripherals }
+}

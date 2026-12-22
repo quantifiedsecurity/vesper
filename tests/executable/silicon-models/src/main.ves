@@ -1,0 +1,169 @@
+// Replays data/models.golden. Each line is
+//
+//   S <section> <digest> <len>
+//
+// where <digest> is the FNV-1a 64 of the <len> bytes of text that the section's
+// script writes: one line for each answer of @vesper/silicon-host. The
+// sections are the SVD register models (`svd`), the typed MMIO handles
+// (`registers`), the SPI controller (`spi`), DMA with its barriers (`dma`),
+// the cache models (`cache`), page frames with their TLB shootdowns
+// (`memory`) and the interrupt guards (`irq`). The exit status is 0 when
+// every section matches, else the number of the first that does not, in that
+// order from 1. After them it is 8 when a handle works on a bus without its
+// register, 9 when a transfer longer than a descriptor names is accepted, 10
+// when a divider too wide for its field is, and 11 when a lock takes the
+// token of another.
+use self::tape::{end, num, word};
+use self::caches::cache_run;
+use self::interrupts::{irq_run, masked_finish_refused, other_cpu_refused, other_lock_refused};
+use self::memory::memory_run;
+use self::models::{case_bytes, case_count, describe};
+use self::registers::{foreign_handle_refused, register_run, spi_run, wide_divider_refused};
+use self::transfers::{dma_run, wide_buffer_refused};
+
+const GOLDEN: Str = include_str("data/models.golden");
+const VSIM: Str = include_str("data/vsim32.svd");
+const KINDS: Str = include_str("data/kinds.svd");
+const ERRORS: Str = include_str("data/errors.svd");
+const STRANGER: Str = include_str("data/stranger.svd");
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+const SECTIONS: u64 = 7;
+// The exit statuses of the checks the Rust types made impossible, so the
+// golden has no lines for them.
+const FOREIGN_HANDLE_ACCEPTED: u64 = 8;
+const WIDE_BUFFER_ACCEPTED: u64 = 9;
+const SHARED_PATH: Str = "SPI1.CR1";
+const WIDE_DIVIDER_ACCEPTED: u64 = 10;
+const OTHER_LOCK_ACCEPTED: u64 = 11;
+const OTHER_CPU_ACCEPTED: u64 = 12;
+const MASKED_FINISH_ACCEPTED: u64 = 13;
+// A divider whose only bit a shift into a field above bit 0 drops.
+const WIDE_DIVIDER: u64 = 0x2000_0000_0000_0000;
+
+fn svd_run(inout acc: ChunkSeq[u8]) {
+    describe(inout acc, in VSIM.as_bytes());
+    describe(inout acc, in KINDS.as_bytes());
+    let n = case_count(in ERRORS);
+    let mut i: u64 = 0;
+    while i < n {
+        word(inout acc, "case");
+        num(inout acc, i);
+        end(inout acc);
+        let bytes = case_bytes(in ERRORS, i);
+        describe(inout acc, in bytes.as_slice());
+        i = i +% 1;
+    }
+}
+
+fn section_name(section: u64) -> Str {
+    if section == 1 {
+        "svd"
+    } else if section == 2 {
+        "registers"
+    } else if section == 3 {
+        "spi"
+    } else if section == 4 {
+        "dma"
+    } else if section == 5 {
+        "cache"
+    } else if section == 6 {
+        "memory"
+    } else {
+        "irq"
+    }
+}
+
+// The golden line that `section`'s text should be recorded as.
+fn answer(section: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new();
+    if section == 1 {
+        svd_run(inout text);
+    } else if section == 2 {
+        register_run(inout text, in VSIM);
+        register_run(inout text, in KINDS);
+    } else if section == 3 {
+        spi_run(inout text, in VSIM);
+    } else if section == 4 {
+        dma_run(inout text);
+    } else if section == 5 {
+        cache_run(inout text);
+    } else if section == 6 {
+        memory_run(inout text);
+    } else {
+        irq_run(inout text);
+    }
+    let mut digest = FNV_OFFSET;
+    for c in text.as_slice() {
+        digest = (digest ^ widen_u64(c)) *% FNV_PRIME;
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new();
+    word(inout line, "S");
+    word(inout line, section_name(section));
+    num(inout line, digest);
+    num(inout line, text.len());
+    line
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+// Whether `line` is one of the golden's lines.
+fn recorded(in golden: Slice[u8], in line: Slice[u8]) -> bool {
+    let n = golden.len();
+    let mut start: u64 = 0;
+    while start < n {
+        let mut length: u64 = 0;
+        while start +% length < n && byte_at(in golden, start +% length) != b'\n' {
+            length = length +% 1;
+        }
+        if length == line.len() {
+            let mut same = true;
+            let mut i: u64 = 0;
+            while i < length {
+                same = same && byte_at(in golden, start +% i) == byte_at(in line, i);
+                i = i +% 1;
+            }
+            if same {
+                return true;
+            }
+        }
+        start = start +% length +% 1;
+    }
+    false
+}
+
+pub fn main() -> u64 {
+    let golden = GOLDEN.as_bytes();
+    let mut section: u64 = 1;
+    while section <= SECTIONS {
+        let line = answer(section);
+        if !recorded(in golden, in line.as_slice()) {
+            return section;
+        }
+        section = section +% 1;
+    }
+    if !foreign_handle_refused(in VSIM, in STRANGER, SHARED_PATH) {
+        return FOREIGN_HANDLE_ACCEPTED;
+    }
+    if !wide_buffer_refused() {
+        return WIDE_BUFFER_ACCEPTED;
+    }
+    if !wide_divider_refused(in VSIM, WIDE_DIVIDER) {
+        return WIDE_DIVIDER_ACCEPTED;
+    }
+    if !other_lock_refused() {
+        return OTHER_LOCK_ACCEPTED;
+    }
+    if !other_cpu_refused() {
+        return OTHER_CPU_ACCEPTED;
+    }
+    if !masked_finish_refused() {
+        return MASKED_FINISH_ACCEPTED;
+    }
+    0
+}

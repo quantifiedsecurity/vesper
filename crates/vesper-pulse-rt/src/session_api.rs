@@ -17,10 +17,9 @@ use vesper_fiber_abi::{
     evidence::{EvidenceRegistry, EvidenceVector, Installation},
     fiber::{EntryFn, Exit, Outcome},
 };
-use vesper_pulse::driver::DriverKind;
 
-/// Slots of the readiness driver started to check `VESPER_PULSE_DRIVER`.
-const DRIVER_ENTRIES: u32 = 64;
+/// The variable that names the driver a session must be able to start.
+const DRIVER_ENV: &str = "VESPER_PULSE_DRIVER";
 
 /// What a start or a resume reports.
 pub(crate) const KIND_PARKED: u64 = 1;
@@ -327,7 +326,7 @@ const DRIVER_ENV_NOT_UNICODE: u64 = 1 << 32;
 const DRIVER_ENV_UNSET: u64 = 1 << 33;
 
 fn driver_env_value() -> Option<std::ffi::OsString> {
-    std::env::var_os(vesper_pulse::select::DRIVER_ENV)
+    std::env::var_os(DRIVER_ENV)
 }
 
 /// Copy `VESPER_PULSE_DRIVER` out as `exit_data` does. A value that is text
@@ -370,53 +369,6 @@ pub unsafe extern "C" fn pulse_rt_debug_quote(
         buf,
         cap,
     )
-}
-
-/// The `index`th driver the host tries in order, as a code 1 to 4 (the
-/// order of `DriverKind::ALL`), or 0 past the last.
-#[unsafe(no_mangle)]
-pub extern "C" fn pulse_rt_host_driver(index: u64) -> u64 {
-    usize::try_from(index)
-        .ok()
-        .and_then(|i| vesper_pulse::select::host_order().get(i))
-        .and_then(|kind| DriverKind::ALL.iter().position(|k| k == kind))
-        .map_or(0, |at| at as u64 + 1)
-}
-
-/// What `pulse_rt_driver_start` returns.
-const DRIVER_STARTED: u64 = 0;
-const DRIVER_NOT_COMPILED: u64 = 1;
-const DRIVER_FAILED: u64 = 2;
-
-/// Start the driver with code `kind` and drop it. A failure's text is in
-/// `pulse_rt_last_error`.
-#[unsafe(no_mangle)]
-pub extern "C" fn pulse_rt_driver_start(kind: u64) -> u64 {
-    use vesper_pulse::select::{AnyDriver, SelectError};
-    let Some(kind) = usize::try_from(kind)
-        .ok()
-        .and_then(|k| k.checked_sub(1))
-        .and_then(|k| DriverKind::ALL.get(k).copied())
-    else {
-        fail("unknown pulse driver code".into());
-        return DRIVER_FAILED;
-    };
-    match catch_unwind(|| AnyDriver::<()>::start(kind, DRIVER_ENTRIES).map(drop)) {
-        Ok(Ok(())) => DRIVER_STARTED,
-        Ok(Err(SelectError::NotCompiled(_))) => DRIVER_NOT_COMPILED,
-        Ok(Err(SelectError::Unavailable(skipped))) => {
-            fail(skipped.error.to_string());
-            DRIVER_FAILED
-        }
-        Ok(Err(other)) => {
-            fail(other.to_string());
-            DRIVER_FAILED
-        }
-        Err(_) => {
-            fail("starting the driver panicked".into());
-            DRIVER_FAILED
-        }
-    }
 }
 
 /// Make a session: install `effects` parking handlers and make the fiber. Returns its handle, or 0 with the reason in `pulse_rt_last_error`.

@@ -1,0 +1,164 @@
+// The model of the whole vendor file and the access classes of its registers.
+use @vesper/silicon-host::model::{
+    DeviceModel,
+    FieldAccess,
+    RegisterClass,
+    access_code,
+    class_code,
+};
+
+const DEVICE_NAME: Str = "RP2040";
+const PERIPHERALS: u64 = 37;
+const REGISTERS: u64 = 1181;
+// The `oneToClear` fields of the file, with the copies in derived peripherals.
+const WRITE_ONE_TO_CLEAR_FIELDS: u64 = 329;
+const CONSUMING_FIELDS: u64 = 53;
+
+fn same(access: FieldAccess, other: FieldAccess) -> bool {
+    access_code(access) == access_code(other)
+}
+
+fn consuming(access: FieldAccess) -> bool {
+    same(access, FieldAccess::AccReadToClear)
+        || same(access, FieldAccess::AccReadSideEffect)
+        || same(access, FieldAccess::AccReadSideEffectWrite)
+}
+
+fn repeats(in addresses: ChunkSeq[u64]) -> bool {
+    let mut i: u64 = 0;
+    for a in addresses.as_slice() {
+        let mut k: u64 = 0;
+        for b in addresses.as_slice() {
+            if k > i && a == b {
+                return true;
+            }
+            k = k +% 1;
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+// The count of registers of the peripheral `name`, and its base address.
+fn shape(in model: DeviceModel, name: Str) -> Option[u64] {
+    match model.peripheral(name) {
+        Option::Some(at) => match model.peripherals.try_get(at) {
+            Option::Some(p) => Option::Some(p.registers.len()),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn base_of(in model: DeviceModel, name: Str) -> Option[u64] {
+    match model.peripheral(name) {
+        Option::Some(at) => match model.peripherals.try_get(at) {
+            Option::Some(p) => Option::Some(p.base_address),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn address_of(in model: DeviceModel, path: Str) -> Option[u64] {
+    match model.register_path(path) {
+        Option::Some(at) => match model.register(at) {
+            Option::Some(r) => Option::Some(r.address),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The peripherals, registers and field kinds of the vendor file.
+pub fn model_is_whole(in model: DeviceModel) -> bool {
+    if !model.name.as_bytes().eq(in DEVICE_NAME.as_bytes()) {
+        return false;
+    }
+    let mut addresses: ChunkSeq[u64] = ChunkSeq::new();
+    let mut cleared_by_one: u64 = 0;
+    let mut consumed: u64 = 0;
+    let mut cleared_by_read: u64 = 0;
+    for p in model.peripherals {
+        for r in p.registers {
+            addresses.push(r.address);
+            for f in r.fields {
+                if same(f.access, FieldAccess::AccWrite1ToClear) {
+                    cleared_by_one = cleared_by_one +% 1;
+                }
+                if consuming(f.access) {
+                    consumed = consumed +% 1;
+                }
+                if same(f.access, FieldAccess::AccReadToClear) {
+                    cleared_by_read = cleared_by_read +% 1;
+                }
+            }
+        }
+    }
+    // Every register has its own address, and `derivedFrom` gives UART1 the
+    // layout of UART0 at its own base.
+    model.peripherals.len() == PERIPHERALS
+        && addresses.len() == REGISTERS
+        && !repeats(in addresses)
+        && cleared_by_one == WRITE_ONE_TO_CLEAR_FIELDS
+        && consumed == CONSUMING_FIELDS
+        && cleared_by_read == 0
+        && same_word(shape(in model, "UART0"), shape(in model, "UART1"))
+        && same_word(base_of(in model, "UART1"), address_of(in model, "UART1.UARTDR"))
+}
+
+fn same_word(a: Option[u64], b: Option[u64]) -> bool {
+    match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => x == y,
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn has_class(in model: DeviceModel, path: Str, class: RegisterClass) -> bool {
+    match model.register_path(path) {
+        Option::Some(at) => match model.register(at) {
+            Option::Some(r) => class_code(r.class()) == class_code(class),
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn has_access(in model: DeviceModel, path: Str, field: Str, access: FieldAccess) -> bool {
+    match model.register_path(path) {
+        Option::Some(at) => match model.register(at) {
+            Option::Some(r) => {
+                for f in r.fields {
+                    if f.name.as_bytes().eq(in field.as_bytes()) {
+                        return same(f.access, access);
+                    }
+                }
+                false
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+// The access classes of registers whose behaviour the data sheet describes:
+// FIFOs pop on a read, TIMELR latches TIMEHR, spinlocks claim on a read.
+pub fn classes_are_right(in model: DeviceModel) -> bool {
+    has_access(in model, "ADC.FCS", "OVER", FieldAccess::AccWrite1ToClear)
+        && has_access(in model, "ADC.FCS", "UNDER", FieldAccess::AccWrite1ToClear)
+        && has_access(in model, "ADC.FCS", "EN", FieldAccess::AccReadWrite)
+        && has_class(in model, "ADC.FCS", RegisterClass::ClassWriteClear)
+        && has_class(in model, "ADC.FIFO", RegisterClass::ClassReadToClear)
+        && has_class(in model, "SIO.FIFO_RD", RegisterClass::ClassReadToClear)
+        && has_class(in model, "TIMER.TIMELR", RegisterClass::ClassReadToClear)
+        && has_class(in model, "UART0.UARTDR", RegisterClass::ClassConsumeWrite)
+        && has_class(in model, "SPI0.SSPDR", RegisterClass::ClassConsumeWrite)
+        && has_class(in model, "SIO.SPINLOCK7", RegisterClass::ClassConsumeWrite)
+        && has_class(in model, "SIO.FIFO_WR", RegisterClass::ClassWriteOnly)
+        && has_class(in model, "TIMER.INTR", RegisterClass::ClassWriteClear)
+        && has_class(in model, "ADC.CS", RegisterClass::ClassWriteClear)
+        && has_class(in model, "ADC.DIV", RegisterClass::ClassReadWrite)
+}

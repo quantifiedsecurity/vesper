@@ -1,0 +1,88 @@
+// Reads the vendor SVD and runs the accessor generator over it.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper/silicon-host::model::{DeviceModel, SvdError};
+use @vesper/silicon-host::pac::{PacError, PacModule, PacOptions, pac_generate};
+
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const SVD_PATH: Str = "/tests/executable/silicon-pac/data/RP2040.svd";
+
+// The provenance line of the checked-in modules.
+const SOURCE: Str = "Source: tests/executable/silicon-pac/data/RP2040.svd (Raspberry Pi pico-sdk 079c6f3, BSD-3-Clause).";
+
+fn joined(in a: Str, in b: Str) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new();
+    path.extend(in a.as_bytes());
+    path.extend(in b.as_bytes());
+    path
+}
+
+// The bytes of the vendor SVD; empty when it cannot be read.
+pub fn vendor_svd() -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(r) => r,
+        Option::None => String::new(),
+    };
+    let path = joined(in repo.as_str(), in SVD_PATH);
+    handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return found => found,
+        raise(e, k) => ChunkSeq::new[u8]()
+    }
+}
+
+// The model of the vendor SVD; empty when it does not parse.
+pub fn vendor_model() -> DeviceModel eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let svd = vendor_svd();
+    handle Fail[SvdError] in {
+        DeviceModel::from_svd(in svd.as_slice())
+    } with {
+        return found => found,
+        raise(e, k) => DeviceModel { name: String::new(), peripherals: ChunkSeq::new() }
+    }
+}
+
+pub fn text(in s: Str) -> String {
+    let mut owned = String::new();
+    owned.push_str(in s);
+    owned
+}
+
+// The options that produce the checked-in modules.
+pub fn checked_in_options() -> PacOptions {
+    let mut peripherals: ChunkSeq[String] = ChunkSeq::new();
+    peripherals.push(text(in "ADC"));
+    peripherals.push(text(in "SIO"));
+    peripherals.push(text(in "TIMER"));
+    peripherals.push(text(in "UART0"));
+    PacOptions { peripherals, source: text(in SOURCE) }
+}
+
+// The modules of `options`, or none when generation fails.
+pub fn generated(in model: DeviceModel, in options: PacOptions) -> ChunkSeq[PacModule] {
+    handle Fail[PacError] in {
+        pac_generate(in model, in options)
+    } with {
+        return made => made,
+        raise(e, k) => ChunkSeq::new[PacModule]()
+    }
+}
+
+// Writes the modules of the vendor SVD into `dir`.
+pub fn regenerate_into(in dir: Str) eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let model = vendor_model();
+    let options = checked_in_options();
+    let modules = generated(in model, in options);
+    for m in modules {
+        let mut path = joined(in dir, in "/");
+        path.extend(in m.name.as_bytes());
+        path.extend(in ".ves".as_bytes());
+        handle Fail[IoError] in {
+            write_path(in path.as_slice(), in m.text.as_bytes());
+        } with {
+            return done => done,
+            raise(e, k) => ()
+        }
+    }
+}

@@ -1,0 +1,665 @@
+// Every register of a model bound by each handle type and exercised through
+// the class it has, then the SPI typestate and the peripheral singletons.
+use @vesper/silicon-host::mmio::{
+    BusAccess,
+    BusError,
+    RegConsumeWrite,
+    RegReadOnly,
+    RegReadToClear,
+    RegReadWrite,
+    RegWriteClear,
+    RegWriteOnly,
+    SimBus,
+    SpiDisabled,
+    SpiError,
+    SpiMaster,
+    SpiStart,
+};
+use @vesper/silicon-host::model::{DeviceModel, RegisterModel, SvdError, class_code};
+use self::tape::{end, num, owned, word};
+
+const PATTERN: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+const CLEAR_BITS: u64 = 0x0f;
+const SET_BITS: u64 = 0x30;
+const HW_CLEAR_BITS: u64 = 0xff;
+const WORD_BITS: u64 = 64;
+const CLASS_READ_ONLY: u64 = 0;
+const CLASS_WRITE_ONLY: u64 = 1;
+const CLASS_READ_TO_CLEAR: u64 = 2;
+const CLASS_CONSUME_WRITE: u64 = 3;
+const CLASS_WRITE_CLEAR: u64 = 4;
+const CLASSES: u64 = 6;
+const SPI_BAD_DIVIDER: u64 = 8;
+const SPI_DIVIDER: u64 = 3;
+const SPI_PROBE: u64 = 0x5a;
+const SPI_LOOPBACK: u64 = 0xa5;
+
+fn bus_error(inout acc: ChunkSeq[u8], in e: BusError) {
+    match e {
+        BusError::BusUnknownRegister(r) => {
+            word(inout acc, "unknown-register");
+            owned(inout acc, in r);
+        },
+        BusError::BusForeignHandle(r) => {
+            word(inout acc, "foreign-handle");
+            owned(inout acc, in r);
+        },
+        BusError::BusAlreadyTaken(n) => {
+            word(inout acc, "already-taken");
+            owned(inout acc, in n);
+        },
+        BusError::BusMissingField { register, field } => {
+            word(inout acc, "missing-field");
+            owned(inout acc, in register);
+            owned(inout acc, in field);
+        },
+        BusError::BusClassMismatch { register, model, requested } => {
+            word(inout acc, "class-mismatch");
+            owned(inout acc, in register);
+            num(inout acc, class_code(model));
+            num(inout acc, class_code(requested));
+        },
+        BusError::BusValueOutOfRange { register, value } => {
+            word(inout acc, "out-of-range");
+            owned(inout acc, in register);
+            num(inout acc, value);
+        },
+        BusError::BusMaskNotWriteClear { register, mask } => {
+            word(inout acc, "not-write-clear");
+            owned(inout acc, in register);
+            num(inout acc, mask);
+        },
+    }
+}
+
+fn fail_line(inout acc: ChunkSeq[u8], in e: BusError) {
+    word(inout acc, "err");
+    bus_error(inout acc, in e);
+    end(inout acc);
+}
+
+fn peek_line(inout acc: ChunkSeq[u8], in bus: SimBus, path: Str) {
+    let found = handle Fail[BusError] in {
+        Option::Some(bus.peek(path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    word(inout acc, "peek");
+    match found {
+        Option::Some(v) => num(inout acc, v),
+        Option::None => word(inout acc, "none"),
+    }
+    end(inout acc);
+}
+
+fn value_line(inout acc: ChunkSeq[u8], in name: Str, value: u64) {
+    word(inout acc, name);
+    num(inout acc, value);
+    end(inout acc);
+}
+
+fn outcome(inout acc: ChunkSeq[u8], in found: Result[u64, BusError]) {
+    match found {
+        Result::Ok(_) => {
+            word(inout acc, "ok");
+            end(inout acc);
+        },
+        Result::Err(e) => fail_line(inout acc, in e),
+    }
+}
+
+fn hw_set(inout bus: SimBus, path: Str, bits: u64) -> Result[u64, BusError] {
+    handle Fail[BusError] in {
+        bus.hw_set(path, bits);
+        Result::Ok[u64, BusError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    }
+}
+
+fn hw_clear(inout bus: SimBus, path: Str, bits: u64) -> Result[u64, BusError] {
+    handle Fail[BusError] in {
+        bus.hw_clear(path, bits);
+        Result::Ok[u64, BusError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    }
+}
+
+fn claim(inout bus: SimBus, name: Str) -> Result[u64, BusError] {
+    handle Fail[BusError] in {
+        bus.claim_peripheral(name);
+        Result::Ok[u64, BusError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    }
+}
+
+fn try_ro(in bus: SimBus, path: Str) -> Result[RegReadOnly, BusError] {
+    handle Fail[BusError] in {
+        Result::Ok[RegReadOnly, BusError](RegReadOnly::bind(in bus, path))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RegReadOnly, BusError](e),
+    }
+}
+
+fn try_rw(in bus: SimBus, path: Str) -> Result[RegReadWrite, BusError] {
+    handle Fail[BusError] in {
+        Result::Ok[RegReadWrite, BusError](RegReadWrite::bind(in bus, path))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RegReadWrite, BusError](e),
+    }
+}
+
+fn try_wo(in bus: SimBus, path: Str) -> Result[RegWriteOnly, BusError] {
+    handle Fail[BusError] in {
+        Result::Ok[RegWriteOnly, BusError](RegWriteOnly::bind(in bus, path))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RegWriteOnly, BusError](e),
+    }
+}
+
+fn try_wc(in bus: SimBus, path: Str) -> Result[RegWriteClear, BusError] {
+    handle Fail[BusError] in {
+        Result::Ok[RegWriteClear, BusError](RegWriteClear::bind(in bus, path))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RegWriteClear, BusError](e),
+    }
+}
+
+fn try_rtc(in bus: SimBus, path: Str) -> Result[RegReadToClear, BusError] {
+    handle Fail[BusError] in {
+        Result::Ok[RegReadToClear, BusError](RegReadToClear::bind(in bus, path))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RegReadToClear, BusError](e),
+    }
+}
+
+fn try_cw(in bus: SimBus, path: Str) -> Result[RegConsumeWrite, BusError] {
+    handle Fail[BusError] in {
+        Result::Ok[RegConsumeWrite, BusError](RegConsumeWrite::bind(in bus, path))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RegConsumeWrite, BusError](e),
+    }
+}
+
+// Whether each handle type binds the register, in the order of the classes.
+fn bindings(inout acc: ChunkSeq[u8], in bus: SimBus, path: Str) {
+    let mut class: u64 = 0;
+    while class < CLASSES {
+        word(inout acc, "bind");
+        num(inout acc, class);
+        let refused = if class == CLASS_READ_ONLY {
+            match try_ro(in bus, path) {
+                Result::Ok(_) => Result::Ok[u64, BusError](0),
+                Result::Err(e) => Result::Err[u64, BusError](e),
+            }
+        } else if class == CLASS_WRITE_ONLY {
+            match try_wo(in bus, path) {
+                Result::Ok(_) => Result::Ok[u64, BusError](0),
+                Result::Err(e) => Result::Err[u64, BusError](e),
+            }
+        } else if class == CLASS_READ_TO_CLEAR {
+            match try_rtc(in bus, path) {
+                Result::Ok(_) => Result::Ok[u64, BusError](0),
+                Result::Err(e) => Result::Err[u64, BusError](e),
+            }
+        } else if class == CLASS_CONSUME_WRITE {
+            match try_cw(in bus, path) {
+                Result::Ok(_) => Result::Ok[u64, BusError](0),
+                Result::Err(e) => Result::Err[u64, BusError](e),
+            }
+        } else if class == CLASS_WRITE_CLEAR {
+            match try_wc(in bus, path) {
+                Result::Ok(_) => Result::Ok[u64, BusError](0),
+                Result::Err(e) => Result::Err[u64, BusError](e),
+            }
+        } else {
+            match try_rw(in bus, path) {
+                Result::Ok(_) => Result::Ok[u64, BusError](0),
+                Result::Err(e) => Result::Err[u64, BusError](e),
+            }
+        };
+        outcome(inout acc, in refused);
+        class = class +% 1;
+    }
+}
+
+fn rw_write(in reg: RegReadWrite, inout bus: SimBus, value: u64) -> Result[u64, BusError] {
+    handle Fail[BusError] in {
+        reg.write(inout bus, value);
+        Result::Ok[u64, BusError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    }
+}
+
+fn wo_write(in reg: RegWriteOnly, inout bus: SimBus, value: u64) -> Result[u64, BusError] {
+    handle Fail[BusError] in {
+        reg.write(inout bus, value);
+        Result::Ok[u64, BusError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    }
+}
+
+fn cw_write(in reg: RegConsumeWrite, inout bus: SimBus, value: u64) -> Result[u64, BusError] {
+    handle Fail[BusError] in {
+        reg.write(inout bus, value);
+        Result::Ok[u64, BusError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    }
+}
+
+fn wc_clear(in reg: RegWriteClear, inout bus: SimBus, mask: u64) -> Result[u64, BusError] {
+    handle Fail[BusError] in {
+        reg.write_clear_mask(inout bus, mask);
+        Result::Ok[u64, BusError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    }
+}
+
+fn field_of_ro(in reg: RegReadOnly, name: Str) -> Result[u64, BusError] {
+    handle Fail[BusError] in {
+        Result::Ok[u64, BusError](reg.field_mask(name))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    }
+}
+
+fn mask_line(inout acc: ChunkSeq[u8], in found: Result[u64, BusError]) {
+    match found {
+        Result::Ok(m) => value_line(inout acc, "mask", m),
+        Result::Err(e) => fail_line(inout acc, in e),
+    }
+}
+
+fn ro_ops(inout acc: ChunkSeq[u8], inout bus: SimBus, path: Str, in model: RegisterModel) -> ()
+    eff [Fail[BusError]] {
+    match try_ro(in bus, path) {
+        Result::Ok(reg) => {
+            value_line(inout acc, "read", reg.read(inout bus));
+            value_line(inout acc, "read", reg.read(inout bus));
+            for f in model.fields {
+                mask_line(inout acc, in field_of_ro(in reg, f.name.as_str()));
+            }
+            mask_line(inout acc, in field_of_ro(in reg, "NOPE"));
+        },
+        Result::Err(e) => fail_line(inout acc, in e),
+    }
+}
+
+fn rw_ops(inout acc: ChunkSeq[u8], inout bus: SimBus, path: Str, in model: RegisterModel) -> ()
+    eff [Fail[BusError]] {
+    match try_rw(in bus, path) {
+        Result::Ok(reg) => {
+            let wm = model.width_mask();
+            value_line(inout acc, "read", reg.read(inout bus));
+            outcome(inout acc, in rw_write(in reg, inout bus, 0));
+            peek_line(inout acc, in bus, path);
+            outcome(inout acc, in rw_write(in reg, inout bus, PATTERN & wm));
+            peek_line(inout acc, in bus, path);
+            reg.modify(inout bus, CLEAR_BITS, SET_BITS);
+            peek_line(inout acc, in bus, path);
+            if model.size_bits < WORD_BITS {
+                let beyond = wrapping_shl_u64(1, wrapping_u32(model.size_bits));
+                outcome(inout acc, in rw_write(in reg, inout bus, beyond));
+            }
+        },
+        Result::Err(e) => fail_line(inout acc, in e),
+    }
+}
+
+fn wo_ops(inout acc: ChunkSeq[u8], inout bus: SimBus, path: Str, in model: RegisterModel) {
+    match try_wo(in bus, path) {
+        Result::Ok(reg) => {
+            outcome(inout acc, in wo_write(in reg, inout bus, PATTERN & model.width_mask()));
+            peek_line(inout acc, in bus, path);
+            if model.size_bits < WORD_BITS {
+                let beyond = wrapping_shl_u64(1, wrapping_u32(model.size_bits));
+                outcome(inout acc, in wo_write(in reg, inout bus, beyond));
+            }
+        },
+        Result::Err(e) => fail_line(inout acc, in e),
+    }
+}
+
+fn wc_ops(inout acc: ChunkSeq[u8], inout bus: SimBus, path: Str, in model: RegisterModel) -> ()
+    eff [Fail[BusError]] {
+    match try_wc(in bus, path) {
+        Result::Ok(reg) => {
+            value_line(inout acc, "read", reg.read(inout bus));
+            outcome(inout acc, in wc_clear(in reg, inout bus, 0));
+            let mut bit: u64 = 0;
+            while bit < model.size_bits {
+                outcome(
+                    inout acc,
+                    in wc_clear(in reg, inout bus, wrapping_shl_u64(1, wrapping_u32(bit))),
+                );
+                peek_line(inout acc, in bus, path);
+                bit = bit +% 1;
+            }
+        },
+        Result::Err(e) => fail_line(inout acc, in e),
+    }
+}
+
+fn rtc_ops(inout acc: ChunkSeq[u8], inout bus: SimBus, path: Str) -> () eff [Fail[BusError]] {
+    match try_rtc(in bus, path) {
+        Result::Ok(reg) => {
+            value_line(inout acc, "consume", reg.consume(inout bus));
+            value_line(inout acc, "consume", reg.consume(inout bus));
+        },
+        Result::Err(e) => fail_line(inout acc, in e),
+    }
+}
+
+fn cw_ops(inout acc: ChunkSeq[u8], inout bus: SimBus, path: Str, in model: RegisterModel) -> ()
+    eff [Fail[BusError]] {
+    match try_cw(in bus, path) {
+        Result::Ok(reg) => {
+            value_line(inout acc, "consume", reg.consume(inout bus));
+            outcome(inout acc, in cw_write(in reg, inout bus, PATTERN & model.width_mask()));
+            peek_line(inout acc, in bus, path);
+            value_line(inout acc, "consume", reg.consume(inout bus));
+        },
+        Result::Err(e) => fail_line(inout acc, in e),
+    }
+}
+
+fn exercise(inout acc: ChunkSeq[u8], inout bus: SimBus, in model: RegisterModel) -> ()
+    eff [Fail[BusError]] {
+    let path = model.path.as_str();
+    word(inout acc, "exercise");
+    owned(inout acc, in model.path);
+    end(inout acc);
+    bindings(inout acc, in bus, path);
+    outcome(inout acc, in hw_set(inout bus, path, model.width_mask()));
+    peek_line(inout acc, in bus, path);
+    if model.size_bits < WORD_BITS {
+        let beyond = wrapping_shl_u64(1, wrapping_u32(model.size_bits));
+        outcome(inout acc, in hw_set(inout bus, path, beyond));
+    }
+    let class = class_code(model.class());
+    if class == CLASS_READ_ONLY {
+        ro_ops(inout acc, inout bus, path, in model);
+    } else if class == CLASS_WRITE_ONLY {
+        wo_ops(inout acc, inout bus, path, in model);
+    } else if class == CLASS_READ_TO_CLEAR {
+        rtc_ops(inout acc, inout bus, path);
+    } else if class == CLASS_CONSUME_WRITE {
+        cw_ops(inout acc, inout bus, path, in model);
+    } else if class == CLASS_WRITE_CLEAR {
+        wc_ops(inout acc, inout bus, path, in model);
+    } else {
+        rw_ops(inout acc, inout bus, path, in model);
+    }
+    outcome(inout acc, in hw_clear(inout bus, path, HW_CLEAR_BITS));
+    peek_line(inout acc, in bus, path);
+}
+
+fn exercised(inout acc: ChunkSeq[u8], inout bus: SimBus, in model: RegisterModel) {
+    let found = handle Fail[BusError] in {
+        exercise(inout acc, inout bus, in model);
+        Result::Ok[u64, BusError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    };
+    match found {
+        Result::Ok(_) => {},
+        Result::Err(e) => fail_line(inout acc, in e),
+    }
+}
+
+fn configured(
+    inout acc: ChunkSeq[u8],
+    inout bus: SimBus,
+    sink spi: SpiDisabled,
+) -> Result[u64, BusError] {
+    handle Fail[BusError] in {
+        configure(inout acc, inout bus, sink spi);
+        Result::Ok[u64, BusError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, BusError](e),
+    }
+}
+
+fn log_lines(inout acc: ChunkSeq[u8], in bus: SimBus) {
+    let log = bus.log();
+    for a in log {
+        word(inout acc, "access");
+        num(inout acc, a.address);
+        num(inout acc, a.value);
+        num(inout acc, if a.write { 1 } else { 0 });
+        end(inout acc);
+    }
+}
+
+fn device(in xml: Str) -> Result[DeviceModel, SvdError] {
+    handle Fail[SvdError] in {
+        Result::Ok[DeviceModel, SvdError](DeviceModel::from_svd(in xml.as_bytes()))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[DeviceModel, SvdError](e),
+    }
+}
+
+// Every register of the document, then the accesses the bus saw.
+pub fn register_run(inout acc: ChunkSeq[u8], in xml: Str) {
+    match device(in xml) {
+        Result::Ok(model) => {
+            let mut bus = SimBus::new(in model);
+            for p in model.peripherals {
+                for r in p.registers {
+                    exercised(inout acc, inout bus, in r);
+                }
+            }
+            outcome(inout acc, in claim(inout bus, "X"));
+            outcome(inout acc, in claim(inout bus, "X"));
+            peek_line(inout acc, in bus, "NOPE.X");
+            outcome(inout acc, in hw_set(inout bus, "NOPE.X", 1));
+            outcome(inout acc, in hw_clear(inout bus, "NOPE.X", 1));
+            bindings(inout acc, in bus, "NOPE.X");
+            log_lines(inout acc, in bus);
+        },
+        Result::Err(_) => {
+            word(inout acc, "no-device");
+            end(inout acc);
+        },
+    }
+}
+
+fn take(inout bus: SimBus, name: Str) -> Result[SpiDisabled, BusError] {
+    handle Fail[BusError] in {
+        Result::Ok[SpiDisabled, BusError](SpiDisabled::take(inout bus, name))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[SpiDisabled, BusError](e),
+    }
+}
+
+fn spi_error(inout acc: ChunkSeq[u8], in e: SpiError) {
+    match e {
+        SpiError::SpiBus(b) => bus_error(inout acc, in b),
+        SpiError::SpiInvalidBaud(d) => {
+            word(inout acc, "invalid-baud");
+            num(inout acc, d);
+        },
+        SpiError::SpiByteOutOfRange(v) => {
+            word(inout acc, "byte-out-of-range");
+            num(inout acc, v);
+        },
+        SpiError::SpiTxNotEmpty => word(inout acc, "tx-not-empty"),
+        SpiError::SpiRxEmpty => word(inout acc, "rx-empty"),
+    }
+}
+
+fn transfer_line(inout acc: ChunkSeq[u8], inout spi: SpiMaster, inout bus: SimBus, byte: u64) {
+    let found = handle Fail[SpiError] in {
+        Result::Ok[u64, SpiError](spi.transfer(inout bus, byte))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, SpiError](e),
+    };
+    match found {
+        Result::Ok(v) => value_line(inout acc, "got", v),
+        Result::Err(e) => {
+            word(inout acc, "err");
+            spi_error(inout acc, in e);
+            end(inout acc);
+        },
+    }
+}
+
+fn master(inout acc: ChunkSeq[u8], inout bus: SimBus, sink spi: SpiMaster) -> ()
+    eff [Fail[BusError]] {
+    peek_line(inout acc, in bus, "SPI1.CR1");
+    transfer_line(inout acc, inout spi, inout bus, SPI_PROBE);
+    outcome(inout acc, in hw_set(inout bus, "SPI1.SR", 1));
+    transfer_line(inout acc, inout spi, inout bus, SPI_LOOPBACK);
+    outcome(inout acc, in hw_clear(inout bus, "SPI1.SR", 2));
+    transfer_line(inout acc, inout spi, inout bus, 1);
+    let idle = spi.disable(inout bus);
+    peek_line(inout acc, in bus, "SPI1.CR1");
+    word(inout acc, "name");
+    let name = idle.name();
+    owned(inout acc, in name);
+    end(inout acc);
+}
+
+fn configure(inout acc: ChunkSeq[u8], inout bus: SimBus, sink spi: SpiDisabled) -> ()
+    eff [Fail[BusError]] {
+    match spi.into_master(inout bus, SPI_BAD_DIVIDER) {
+        SpiStart::SpiStarted(started) => master(inout acc, inout bus, sink started),
+        SpiStart::SpiRefused { spi: again, error } => {
+            word(inout acc, "refused");
+            spi_error(inout acc, in error);
+            end(inout acc);
+            match again.into_master(inout bus, SPI_DIVIDER) {
+                SpiStart::SpiStarted(started) => master(inout acc, inout bus, sink started),
+                SpiStart::SpiRefused { spi: _, error: other } => {
+                    word(inout acc, "refused");
+                    spi_error(inout acc, in other);
+                    end(inout acc);
+                },
+            }
+        },
+    }
+}
+
+pub fn spi_run(inout acc: ChunkSeq[u8], in xml: Str) {
+    match device(in xml) {
+        Result::Ok(model) => {
+            let mut bus = SimBus::new(in model);
+            match take(inout bus, "SPI1") {
+                Result::Ok(spi) => {
+                    match take(inout bus, "SPI1") {
+                        Result::Ok(_) => word(inout acc, "taken-twice"),
+                        Result::Err(e) => fail_line(inout acc, in e),
+                    }
+                    match take(inout bus, "SPI2") {
+                        Result::Ok(second) => {
+                            word(inout acc, "name");
+                            let name = second.name();
+                            owned(inout acc, in name);
+                            end(inout acc);
+                        },
+                        Result::Err(e) => fail_line(inout acc, in e),
+                    }
+                    match configured(inout acc, inout bus, sink spi) {
+                        Result::Ok(_) => {},
+                        Result::Err(e) => fail_line(inout acc, in e),
+                    }
+                },
+                Result::Err(e) => fail_line(inout acc, in e),
+            }
+            match take(inout bus, "SPI9") {
+                Result::Ok(_) => word(inout acc, "found"),
+                Result::Err(e) => fail_line(inout acc, in e),
+            }
+            log_lines(inout acc, in bus);
+        },
+        Result::Err(_) => {
+            word(inout acc, "no-device");
+            end(inout acc);
+        },
+    }
+}
+
+fn read_elsewhere(in from: SimBus, inout on: SimBus, path: Str) -> u64 eff [Fail[BusError]] {
+    let reg = RegReadWrite::bind(in from, path);
+    reg.modify(inout on, CLEAR_BITS, SET_BITS);
+    reg.read(inout on)
+}
+
+// Whether a handle bound on a bus of `xml` is refused on a bus of `other`,
+// which touches nothing there, and accepted on a second bus of `xml`.
+pub fn foreign_handle_refused(in xml: Str, in other: Str, path: Str) -> bool {
+    match (device(in xml), device(in other)) {
+        (Result::Ok(model), Result::Ok(elsewhere)) => {
+            let bus = SimBus::new(in model);
+            let mut twin = SimBus::new(in model);
+            let mut stranger = SimBus::new(in elsewhere);
+            let accepted = handle Fail[BusError] in {
+                let value = read_elsewhere(in bus, inout twin, path);
+                true
+            } with {
+                return v => v,
+                raise(e, _) => false,
+            };
+            let refused = handle Fail[BusError] in {
+                let value = read_elsewhere(in bus, inout stranger, path);
+                false
+            } with {
+                return v => v,
+                raise(e, _) => true,
+            };
+            let touched = stranger.log();
+            accepted && refused && touched.is_empty()
+        },
+        _ => false,
+    }
+}
+
+// Whether a divider whose shift would drop its bits is refused with nothing
+// written.
+pub fn wide_divider_refused(in xml: Str, divider: u64) -> bool {
+    match device(in xml) {
+        Result::Ok(model) => {
+            let mut bus = SimBus::new(in model);
+            match take(inout bus, "SPI1") {
+                Result::Ok(spi) => match spi.into_master(inout bus, divider) {
+                    SpiStart::SpiStarted(_) => false,
+                    SpiStart::SpiRefused { spi: _, error } => match error {
+                        SpiError::SpiInvalidBaud(n) => {
+                            let written = bus.log();
+                            n == divider && written.is_empty()
+                        },
+                        _ => false,
+                    },
+                },
+                Result::Err(_) => false,
+            }
+        },
+        Result::Err(_) => false,
+    }
+}

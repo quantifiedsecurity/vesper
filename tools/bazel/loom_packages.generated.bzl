@@ -272,6 +272,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-shadow",
     "packages/vesper-shadow-live",
     "packages/vesper-shot-core",
+    "packages/vesper-silicon",
+    "packages/vesper-silicon-host",
     "packages/vesper-sim-driver",
     "packages/vesper-sim-host",
     "packages/vesper-sim-session",

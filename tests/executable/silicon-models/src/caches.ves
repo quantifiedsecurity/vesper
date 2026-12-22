@@ -1,0 +1,412 @@
+// Scripted runs of the write-back cache model and of the SiFive cache
+// controller in front of it.
+use @vesper/silicon-host::barrier::{BarrierInst, DmaError, ZicbomEnv};
+use @vesper/silicon-host::cache::NonCoherentCache;
+use @vesper/silicon-host::ccache::{CcacheError, SifiveCcache};
+use @vesper/silicon-host::platform::CcacheInfo;
+use self::tape::{Rng, end, num, word};
+use self::transfers::dma_error;
+
+const BASE: u64 = 0x1000;
+const WINDOW: u64 = 256;
+const ADDRESS_LOW: u64 = 0x0fe0;
+const ADDRESS_SPAN: u64 = 0x140;
+const MOST_LEN: u64 = 70;
+const SEEDS: u64 = 24;
+const STEPS: u64 = 80;
+const CONTROLLER: u64 = 0x0201_0000;
+const CONTROLLER_SIZE: u64 = 0x1000;
+
+fn ccache_error(inout acc: ChunkSeq[u8], in e: CcacheError) {
+    match e {
+        CcacheError::CcUnmapped(a) => {
+            word(inout acc, "unmapped");
+            num(inout acc, a);
+        },
+        CcacheError::CcMisaligned(a) => {
+            word(inout acc, "misaligned");
+            num(inout acc, a);
+        },
+        CcacheError::CcDma(d) => {
+            word(inout acc, "dma");
+            dma_error(inout acc, in d);
+        },
+        CcacheError::CcLineMismatch { controller, cache } => {
+            word(inout acc, "line-mismatch");
+            num(inout acc, controller);
+            num(inout acc, cache);
+        },
+    }
+}
+
+fn done_line(inout acc: ChunkSeq[u8], in found: Result[ChunkSeq[u8], DmaError]) {
+    match found {
+        Result::Ok(bytes) => {
+            word(inout acc, "ok");
+            for b in bytes {
+                num(inout acc, widen_u64(b));
+            }
+            end(inout acc);
+        },
+        Result::Err(e) => {
+            word(inout acc, "err");
+            dma_error(inout acc, in e);
+            end(inout acc);
+        },
+    }
+}
+
+fn cc_line(inout acc: ChunkSeq[u8], in found: Result[u64, CcacheError]) {
+    match found {
+        Result::Ok(v) => {
+            word(inout acc, "ok");
+            num(inout acc, v);
+            end(inout acc);
+        },
+        Result::Err(e) => {
+            word(inout acc, "err");
+            ccache_error(inout acc, in e);
+            end(inout acc);
+        },
+    }
+}
+
+fn pattern(inout rng: Rng) -> ChunkSeq[u8] {
+    let len = rng.below(MOST_LEN);
+    let first = rng.below(256);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let mut i: u64 = 0;
+    while i < len {
+        bytes.push(wrapping_u8(first +% i));
+        i = i +% 1;
+    }
+    bytes
+}
+
+fn address(inout rng: Rng) -> u64 {
+    ADDRESS_LOW +% rng.below(ADDRESS_SPAN)
+}
+
+fn inst_of(inout rng: Rng) -> BarrierInst {
+    let which = rng.below(8);
+    let at = address(inout rng);
+    if which == 0 {
+        BarrierInst::BarCboClean(at)
+    } else if which == 1 {
+        BarrierInst::BarCboFlush(at)
+    } else if which == 2 {
+        BarrierInst::BarCboInval(at)
+    } else if which == 3 {
+        BarrierInst::BarDcCvac(at)
+    } else if which == 4 {
+        BarrierInst::BarDcIvac(at)
+    } else if which == 5 {
+        BarrierInst::BarDsbSy
+    } else if which == 6 {
+        BarrierInst::BarFence
+    } else {
+        BarrierInst::BarCcacheFlush64 { reg: CONTROLLER +% 0x200, line: at }
+    }
+}
+
+fn env_choice(i: u64) -> ZicbomEnv {
+    if i == 0 {
+        ZicbomEnv::machine()
+    } else if i == 1 {
+        ZicbomEnv::supervisor_mode(0)
+    } else if i == 2 {
+        ZicbomEnv::supervisor_mode(0x50)
+    } else {
+        ZicbomEnv::user_mode(0x70, 0x70)
+    }
+}
+
+fn write_cpu(
+    inout cache: NonCoherentCache,
+    addr: u64,
+    in bytes: Slice[u8],
+) -> Result[ChunkSeq[u8], DmaError] {
+    handle Fail[DmaError] in {
+        cache.cpu_write(addr, in bytes);
+        Result::Ok[ChunkSeq[u8], DmaError](ChunkSeq::new())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], DmaError](e),
+    }
+}
+
+fn read_cpu(inout cache: NonCoherentCache, addr: u64, len: u64) -> Result[ChunkSeq[u8], DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[ChunkSeq[u8], DmaError](cache.cpu_read(addr, len))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], DmaError](e),
+    }
+}
+
+fn write_device(
+    inout cache: NonCoherentCache,
+    addr: u64,
+    in bytes: Slice[u8],
+) -> Result[ChunkSeq[u8], DmaError] {
+    handle Fail[DmaError] in {
+        cache.device_write(addr, in bytes);
+        Result::Ok[ChunkSeq[u8], DmaError](ChunkSeq::new())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], DmaError](e),
+    }
+}
+
+fn read_device(in cache: NonCoherentCache, addr: u64, len: u64) -> Result[ChunkSeq[u8], DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[ChunkSeq[u8], DmaError](cache.device_read(addr, len))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], DmaError](e),
+    }
+}
+
+fn run_one(inout cache: NonCoherentCache, inst: BarrierInst) -> Result[ChunkSeq[u8], DmaError] {
+    handle Fail[DmaError] in {
+        cache.execute(inst);
+        Result::Ok[ChunkSeq[u8], DmaError](ChunkSeq::new())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], DmaError](e),
+    }
+}
+
+fn cc_read(in controller: SifiveCcache, addr: u64) -> Result[u64, CcacheError] {
+    handle Fail[CcacheError] in {
+        Result::Ok[u64, CcacheError](controller.read64(addr))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, CcacheError](e),
+    }
+}
+
+fn cc_write64(
+    inout controller: SifiveCcache,
+    inout cache: NonCoherentCache,
+    addr: u64,
+    v: u64,
+) -> Result[u64, CcacheError] {
+    handle Fail[CcacheError] in {
+        controller.write64(inout cache, addr, v);
+        Result::Ok[u64, CcacheError](controller.flushes())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, CcacheError](e),
+    }
+}
+
+fn cc_write32(
+    inout controller: SifiveCcache,
+    inout cache: NonCoherentCache,
+    addr: u64,
+    v: u32,
+) -> Result[u64, CcacheError] {
+    handle Fail[CcacheError] in {
+        controller.write32(inout cache, addr, v);
+        Result::Ok[u64, CcacheError](controller.flushes())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, CcacheError](e),
+    }
+}
+
+fn cc_run(
+    inout controller: SifiveCcache,
+    inout cache: NonCoherentCache,
+    in seq: Slice[BarrierInst],
+) -> Result[u64, CcacheError] {
+    handle Fail[CcacheError] in {
+        controller.run(inout cache, in seq);
+        Result::Ok[u64, CcacheError](controller.flushes())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, CcacheError](e),
+    }
+}
+
+// The controller address a step touches: a register, a neighbour of one or
+// outside the block.
+fn register_of(inout rng: Rng) -> u64 {
+    let which = rng.below(7);
+    if which == 0 {
+        CONTROLLER
+    } else if which == 1 {
+        CONTROLLER +% 0x8
+    } else if which == 2 {
+        CONTROLLER +% 0x200
+    } else if which == 3 {
+        CONTROLLER +% 0x240
+    } else if which == 4 {
+        CONTROLLER +% 0x10
+    } else if which == 5 {
+        CONTROLLER +% 0x204
+    } else {
+        CONTROLLER +% CONTROLLER_SIZE
+    }
+}
+
+fn cache_step(
+    inout acc: ChunkSeq[u8],
+    inout rng: Rng,
+    inout cache: NonCoherentCache,
+    inout controller: SifiveCcache,
+) {
+    let op = rng.below(12);
+    word(inout acc, "op");
+    num(inout acc, op);
+    end(inout acc);
+    if op == 0 {
+        let at = address(inout rng);
+        let bytes = pattern(inout rng);
+        done_line(inout acc, in write_cpu(inout cache, at, in bytes.as_slice()));
+    } else if op == 1 {
+        let at = address(inout rng);
+        let len = rng.below(MOST_LEN);
+        done_line(inout acc, in read_cpu(inout cache, at, len));
+    } else if op == 2 {
+        let at = address(inout rng);
+        let bytes = pattern(inout rng);
+        done_line(inout acc, in write_device(inout cache, at, in bytes.as_slice()));
+    } else if op == 3 {
+        let at = address(inout rng);
+        let len = rng.below(MOST_LEN);
+        done_line(inout acc, in read_device(in cache, at, len));
+    } else if op == 4 {
+        let inst = inst_of(inout rng);
+        done_line(inout acc, in run_one(inout cache, inst));
+    } else if op == 5 {
+        cache.evict_all();
+    } else if op == 6 {
+        cache.set_env(env_choice(rng.below(4)));
+    } else if op == 7 {
+        cc_line(inout acc, in cc_read(in controller, register_of(inout rng)));
+    } else if op == 8 {
+        let at = register_of(inout rng);
+        let value = if rng.below(2) == 0 {
+            rng.below(32)
+        } else {
+            address(inout rng)
+        };
+        cc_line(inout acc, in cc_write64(inout controller, inout cache, at, value));
+    } else if op == 9 {
+        let at = register_of(inout rng);
+        let value = address(inout rng) >>% 4u32;
+        cc_line(inout acc, in cc_write32(inout controller, inout cache, at, wrapping_u32(value)));
+    } else {
+        let mut seq: ChunkSeq[BarrierInst] = ChunkSeq::new();
+        seq.push(inst_of(inout rng));
+        seq.push(inst_of(inout rng));
+        cc_line(inout acc, in cc_run(inout controller, inout cache, in seq.as_slice()));
+    }
+}
+
+fn try_cache(base: u64, size: u64, block: u64) -> Result[NonCoherentCache, DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[NonCoherentCache, DmaError](NonCoherentCache::new(base, size, block))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[NonCoherentCache, DmaError](e),
+    }
+}
+
+fn refused_cache(inout acc: ChunkSeq[u8], base: u64, size: u64, block: u64) {
+    match try_cache(base, size, block) {
+        Result::Ok(cache) => {
+            word(inout acc, "cache");
+            num(inout acc, cache.block_bytes());
+            end(inout acc);
+        },
+        Result::Err(e) => {
+            word(inout acc, "err");
+            dma_error(inout acc, in e);
+            end(inout acc);
+        },
+    }
+}
+
+fn info(line: u64, sets: Option[u64]) -> CcacheInfo {
+    CcacheInfo {
+        path: String::new(),
+        base: CONTROLLER,
+        size: CONTROLLER_SIZE,
+        line_bytes: line,
+        sets,
+        cache_bytes: Option::None,
+        dma_flush64: Option::None,
+    }
+}
+
+fn seed_run(inout acc: ChunkSeq[u8], seed: u64) {
+    let mut rng = Rng::new(seed);
+    let block = if seed % 2 == 0 { 64 } else { 32 };
+    // Every fifth controller disagrees with the cache about the line size.
+    let line = if seed % 5 == 0 { 128 } else { block };
+    let sets = if seed % 3 == 0 {
+        Option::None
+    } else {
+        Option::Some(1024u64)
+    };
+    word(inout acc, "cache-seed");
+    num(inout acc, seed);
+    end(inout acc);
+    match try_cache(BASE, WINDOW, block) {
+        Result::Ok(made) => {
+            let mut cache = made;
+            let mut controller = SifiveCcache::new(in info(line, sets), 16);
+            let mut step: u64 = 0;
+            while step < STEPS {
+                cache_step(inout acc, inout rng, inout cache, inout controller);
+                step = step +% 1;
+            }
+            done_line(inout acc, in read_device(in cache, BASE, WINDOW));
+        },
+        Result::Err(e) => {
+            word(inout acc, "err");
+            dma_error(inout acc, in e);
+            end(inout acc);
+        },
+    }
+}
+
+// `WayEnable` written upward, downward and past the last way.
+fn way_enable_run(inout acc: ChunkSeq[u8]) {
+    let way_enable = CONTROLLER +% 0x8;
+    match try_cache(BASE, WINDOW, 64) {
+        Result::Ok(made) => {
+            let mut cache = made;
+            let mut controller = SifiveCcache::new(in info(64, Option::Some(1024)), 16);
+            let mut values: ChunkSeq[u64] = ChunkSeq::new();
+            values.push(3);
+            values.push(1);
+            values.push(7);
+            values.push(40);
+            values.push(2);
+            for value in values {
+                cc_line(inout acc, in cc_write64(inout controller, inout cache, way_enable, value));
+                cc_line(inout acc, in cc_read(in controller, way_enable));
+            }
+            cc_line(inout acc, in cc_read(in controller, CONTROLLER));
+        },
+        Result::Err(_) => {},
+    }
+}
+
+pub fn cache_run(inout acc: ChunkSeq[u8]) {
+    refused_cache(inout acc, BASE, WINDOW, 48);
+    refused_cache(inout acc, BASE +% 1, WINDOW, 32);
+    refused_cache(inout acc, BASE, WINDOW, 0);
+    refused_cache(inout acc, 0xffff_ffff_ffff_ffc0, WINDOW, 64);
+    refused_cache(inout acc, BASE, 100, 64);
+    let mut seed: u64 = 1;
+    while seed <= SEEDS {
+        seed_run(inout acc, seed);
+        seed = seed +% 1;
+    }
+    way_enable_run(inout acc);
+}

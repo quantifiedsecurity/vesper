@@ -1,0 +1,344 @@
+// Access hazards of a driver's register-operation trace against a
+// `DeviceModel`: a read-modify-write of a register with a write-clear field; a
+// plain read of a register whose read has a side effect; a write that sets
+// read-only bits; a read of a write-only register; a value wider than the
+// register; and a register the model does not have.
+use @vesper/silicon::hazard_check;
+use @vesper-std/fmt::text::{push_hex_u64, push_u64};
+use self::error::{push_text, text_copy, text_of};
+use self::model::{DeviceModel, FieldAccess, RegisterModel, access_code};
+
+pub const RULE_UNKNOWN: Str = "silicon.mmio.unknown_register";
+pub const RULE_RMW_W1C: Str = "silicon.mmio.rmw_of_write_clear_register";
+pub const RULE_RC_READ: Str = "silicon.mmio.read_to_clear_outside_consume";
+pub const RULE_WRITE_RO: Str = "silicon.mmio.write_to_read_only";
+pub const RULE_READ_WO: Str = "silicon.mmio.read_of_write_only";
+pub const RULE_RANGE: Str = "silicon.mmio.value_out_of_range";
+
+// The operation kinds, rule codes and detail codes of `hazard_check`.
+const OP_READ: u64 = 0;
+const OP_CONSUME: u64 = 1;
+const OP_WRITE: u64 = 2;
+const OP_MODIFY: u64 = 3;
+const CODE_UNKNOWN: u64 = 0;
+const CODE_RMW_W1C: u64 = 1;
+const CODE_RC_READ: u64 = 2;
+const CODE_WRITE_RO: u64 = 3;
+const CODE_READ_WO: u64 = 4;
+const CODE_RANGE: u64 = 5;
+const DETAIL_WRITE_REGISTER: u64 = 1;
+const DETAIL_WRITE_BITS: u64 = 2;
+const DETAIL_MODIFY_BITS: u64 = 3;
+const DETAIL_RANGE_VALUE: u64 = 4;
+
+// Words per finding and field in the tables of `hazard_check`.
+const FINDING_WORDS: u64 = 4;
+const FIELD_WORDS: u64 = 3;
+// The words of one finding: the operation, the rule, the detail and a mask.
+const FINDING_INST_WORD: u64 = 0;
+const FINDING_RULE_WORD: u64 = 1;
+const FINDING_DETAIL_WORD: u64 = 2;
+const FINDING_MASK_WORD: u64 = 3;
+// The register index of a path the model does not have.
+const UNKNOWN_REGISTER: u64 = 18446744073709551615;
+
+// One register operation of a driver trace. A register is
+// `PERIPHERAL.REGISTER`.
+pub enum MmioOp {
+    MmioRead(String),
+    // An explicit consuming read.
+    MmioConsume(String),
+    MmioWrite {
+        reg: String,
+        value: u64,
+    },
+    // `reg = (reg & !clear) | set`.
+    MmioModify {
+        reg: String,
+        clear: u64,
+        set: u64,
+    },
+}
+
+// One hazard of the operation at index `inst` of the trace of `function`.
+pub struct Finding {
+    pub function: String,
+    pub inst: u64,
+    pub rule: String,
+    pub message: String,
+}
+
+// Where the first register of one path is.
+struct Named {
+    path: String,
+    peripheral: u64,
+    register: u64,
+}
+
+// The flat tables `hazard_check` reads, and the registers they index.
+struct Tables {
+    regs: ChunkSeq[u64],
+    fields: ChunkSeq[u64],
+    names: ChunkSeq[Named],
+}
+
+impl Tables {
+    fn index(in self, in path: String) -> u64 {
+        let mut i: u64 = 0;
+        for n in self.names {
+            if n.path.as_bytes().eq(in path.as_bytes()) {
+                return i;
+            }
+            i = i +% 1;
+        }
+        UNKNOWN_REGISTER
+    }
+}
+
+fn tables(in model: DeviceModel) -> Tables {
+    let mut regs: ChunkSeq[u64] = ChunkSeq::new();
+    let mut fields: ChunkSeq[u64] = ChunkSeq::new();
+    let mut names: ChunkSeq[Named] = ChunkSeq::new();
+    let mut p: u64 = 0;
+    for peripheral in model.peripherals {
+        let mut r: u64 = 0;
+        for register in peripheral.registers {
+            names.push(Named { path: text_copy(in register.path), peripheral: p, register: r });
+            regs.push(register.size_bits);
+            regs.push(fields.len() / FIELD_WORDS);
+            regs.push(register.fields.len());
+            for f in register.fields {
+                fields.push(f.offset);
+                fields.push(f.width);
+                fields.push(access_code(f.access));
+            }
+            r = r +% 1;
+        }
+        p = p +% 1;
+    }
+    Tables { regs, fields, names }
+}
+
+fn push_trace_op(inout trace: ChunkSeq[u64], in t: Tables, in op: MmioOp) {
+    match op {
+        MmioOp::MmioRead(reg) => push_row(inout trace, OP_READ, t.index(in reg), 0, 0),
+        MmioOp::MmioConsume(reg) => push_row(inout trace, OP_CONSUME, t.index(in reg), 0, 0),
+        MmioOp::MmioWrite { reg, value } =>
+            push_row(inout trace, OP_WRITE, t.index(in reg), value, 0),
+        MmioOp::MmioModify { reg, clear, set } =>
+            push_row(inout trace, OP_MODIFY, t.index(in reg), clear, set),
+    }
+}
+
+fn push_row(inout trace: ChunkSeq[u64], kind: u64, register: u64, a: u64, b: u64) {
+    trace.push(kind);
+    trace.push(register);
+    trace.push(a);
+    trace.push(b);
+}
+
+fn register_of(in op: MmioOp) -> String {
+    match op {
+        MmioOp::MmioRead(reg) => text_copy(in reg),
+        MmioOp::MmioConsume(reg) => text_copy(in reg),
+        MmioOp::MmioWrite { reg, value } => text_copy(in reg),
+        MmioOp::MmioModify { reg, clear, set } => text_copy(in reg),
+    }
+}
+
+fn written_value(in op: MmioOp) -> u64 {
+    match op {
+        MmioOp::MmioWrite { reg, value } => value,
+        _ => 0,
+    }
+}
+
+fn is_kind(access: FieldAccess, kind: FieldAccess) -> bool {
+    access_code(access) == access_code(kind)
+}
+
+// Whether writing back a pending bit of a field of this kind changes it.
+fn rmw_hazard(access: FieldAccess) -> bool {
+    is_kind(access, FieldAccess::AccWrite1ToClear)
+        || is_kind(access, FieldAccess::AccWrite1ToToggle)
+        || is_kind(access, FieldAccess::AccWrite0ToClear)
+}
+
+// Whether a CPU read changes device state.
+fn consuming_read(access: FieldAccess) -> bool {
+    is_kind(access, FieldAccess::AccReadToClear)
+        || is_kind(access, FieldAccess::AccReadSideEffect)
+        || is_kind(access, FieldAccess::AccReadSideEffectWrite)
+}
+
+// The names of the fields a rule is about, separated by commas.
+fn push_fields(inout acc: String, in register: RegisterModel, rule: u64) {
+    let mut first = true;
+    for f in register.fields {
+        let named = if rule == CODE_RMW_W1C {
+            rmw_hazard(f.access)
+        } else {
+            consuming_read(f.access)
+        };
+        if named {
+            if !first {
+                push_text(inout acc, in ", ");
+            }
+            first = false;
+            push_text(inout acc, in f.name.as_str());
+        }
+    }
+}
+
+fn push_hex_number(inout acc: String, x: u64) {
+    push_text(inout acc, in "0x");
+    push_hex_u64(inout acc, x, 1);
+}
+
+// The message of a finding about `register`.
+fn message(in register: RegisterModel, rule: u64, detail: u64, mask: u64, value: u64) -> String {
+    let mut acc = String::new();
+    if rule == CODE_RMW_W1C {
+        push_text(inout acc, in "read-modify-write of ");
+        push_text(inout acc, in register.path.as_str());
+        push_text(inout acc, in " writes back pending bits of write-clear field(s) ");
+        push_fields(inout acc, in register, rule);
+    } else if rule == CODE_RC_READ {
+        push_text(inout acc, in "plain read of ");
+        push_text(inout acc, in register.path.as_str());
+        push_text(inout acc, in " whose read has a side effect on field(s) ");
+        push_fields(inout acc, in register, rule);
+        push_text(inout acc, in "; use an explicit consume");
+    } else if rule == CODE_READ_WO {
+        push_text(inout acc, in "read of write-only register ");
+        push_text(inout acc, in register.path.as_str());
+    } else if detail == DETAIL_WRITE_REGISTER {
+        push_text(inout acc, in "write to read-only register ");
+        push_text(inout acc, in register.path.as_str());
+    } else if detail == DETAIL_WRITE_BITS {
+        push_text(inout acc, in "write sets read-only bits ");
+        push_hex_number(inout acc, mask);
+        push_text(inout acc, in " of ");
+        push_text(inout acc, in register.path.as_str());
+    } else if detail == DETAIL_MODIFY_BITS {
+        push_text(inout acc, in "modify sets read-only bits of ");
+        push_text(inout acc, in register.path.as_str());
+    } else if detail == DETAIL_RANGE_VALUE {
+        push_text(inout acc, in "value ");
+        push_hex_number(inout acc, value);
+        push_text(inout acc, in " wider than ");
+        push_u64(inout acc, register.size_bits);
+        push_text(inout acc, in "-bit ");
+        push_text(inout acc, in register.path.as_str());
+    } else {
+        push_text(inout acc, in "mask wider than ");
+        push_text(inout acc, in register.path.as_str());
+    }
+    acc
+}
+
+fn rule_name(rule: u64) -> Str {
+    if rule == CODE_RMW_W1C {
+        RULE_RMW_W1C
+    } else if rule == CODE_RC_READ {
+        RULE_RC_READ
+    } else if rule == CODE_WRITE_RO {
+        RULE_WRITE_RO
+    } else if rule == CODE_READ_WO {
+        RULE_READ_WO
+    } else if rule == CODE_RANGE {
+        RULE_RANGE
+    } else {
+        RULE_UNKNOWN
+    }
+}
+
+fn word(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// The message of the finding `rule` about the operation `op`.
+fn describe(
+    in model: DeviceModel,
+    in t: Tables,
+    in op: MmioOp,
+    rule: u64,
+    detail: u64,
+    mask: u64,
+) -> String {
+    let reg = register_of(in op);
+    if rule != CODE_UNKNOWN {
+        match t.names.try_get(t.index(in reg)) {
+            Option::Some(named) => {
+                match model.peripherals.try_get(named.peripheral) {
+                    Option::Some(peripheral) => {
+                        match peripheral.registers.try_get(named.register) {
+                            Option::Some(register) => {
+                                return message(
+                                    in register,
+                                    rule,
+                                    detail,
+                                    mask,
+                                    written_value(in op),
+                                );
+                            },
+                            Option::None => {},
+                        }
+                    },
+                    Option::None => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut acc = String::new();
+    push_text(inout acc, in "no register ");
+    push_text(inout acc, in reg.as_str());
+    push_text(inout acc, in " in ");
+    push_text(inout acc, in model.name.as_str());
+    acc
+}
+
+// Every hazard of the trace `ops` of `function`, in operation order.
+pub fn check_ops(
+    in model: DeviceModel,
+    function: Str,
+    in ops: ChunkSeq[MmioOp],
+) -> ChunkSeq[Finding] {
+    let t = tables(in model);
+    let mut trace: ChunkSeq[u64] = ChunkSeq::new();
+    for op in ops {
+        push_trace_op(inout trace, in t, in op);
+    }
+    let raw = hazard_check(in t.regs.as_slice(), in t.fields.as_slice(), in trace.as_slice());
+    let mut findings: ChunkSeq[Finding] = ChunkSeq::new();
+    for k in 0..raw.len() / FINDING_WORDS {
+        let at = k *% FINDING_WORDS;
+        let inst = word(in raw.as_slice(), at +% FINDING_INST_WORD);
+        let rule = word(in raw.as_slice(), at +% FINDING_RULE_WORD);
+        match ops.try_get(inst) {
+            Option::Some(op) => {
+                findings.push(
+                    Finding {
+                        function: text_of(in function.as_bytes()),
+                        inst,
+                        rule: text_of(in rule_name(rule).as_bytes()),
+                        message: describe(
+                            in model,
+                            in t,
+                            in op,
+                            rule,
+                            word(in raw.as_slice(), at +% FINDING_DETAIL_WORD),
+                            word(in raw.as_slice(), at +% FINDING_MASK_WORD),
+                        ),
+                    },
+                );
+            },
+            Option::None => {},
+        }
+    }
+    findings
+}

@@ -1,0 +1,245 @@
+// The text of data/scenarios.txt. An operation carries the kind number the
+// probe on QEMU reads; the two that drive QEMU's `edu` device have their own.
+pub const OP_WRITE: u64 = 1;
+pub const OP_READ: u64 = 2;
+pub const OP_UART_ENABLE: u64 = 4;
+pub const OP_M_WRITE: u64 = 6;
+pub const OP_M_READ: u64 = 7;
+pub const OP_M_TOPEI: u64 = 8;
+pub const OP_M_CLAIM: u64 = 9;
+pub const OP_S_WRITE: u64 = 10;
+pub const OP_S_READ: u64 = 11;
+pub const OP_S_TOPEI: u64 = 12;
+pub const OP_S_CLAIM: u64 = 13;
+pub const OP_PENDING: u64 = 14;
+pub const OP_VGEIN: u64 = 15;
+pub const OP_HGEIE_WRITE: u64 = 16;
+pub const OP_HGEIE_READ: u64 = 17;
+pub const OP_HGEIP: u64 = 18;
+pub const OP_VS_WRITE: u64 = 19;
+pub const OP_VS_READ: u64 = 20;
+pub const OP_VS_TOPEI: u64 = 21;
+pub const OP_VS_CLAIM: u64 = 22;
+pub const OP_GUEST_PENDING: u64 = 23;
+pub const OP_EDU_INIT: u64 = 100;
+pub const OP_EDU_MSI: u64 = 101;
+const OP_UNKNOWN: u64 = 0;
+// The byte `#`.
+const COMMENT: u8 = 35;
+
+// The machines a script runs on.
+pub copy enum Board {
+    // `virt,aia=aplic`, two harts.
+    BoardAplic,
+    // `virt,aia=aplic-imsic`, two harts.
+    BoardImsic,
+    // With two guest interrupt files per hart, four harts.
+    BoardGuests,
+    // The same with the `edu` PCI device.
+    BoardGuestsEdu,
+}
+
+pub copy struct Op {
+    pub kind: u64,
+    pub a: u64,
+    pub b: u64,
+}
+
+pub struct Script {
+    pub board: Board,
+    pub ops: ChunkSeq[Op],
+    pub departure: bool,
+    // What a departure's last operation reads on the model and on QEMU 8.2.
+    pub specified: u64,
+    pub qemu: u64,
+    // Every value a scenario reads.
+    pub expected: ChunkSeq[u64],
+}
+
+fn is(in word: Slice[u8], name: Str) -> bool {
+    word.eq(in name.as_bytes())
+}
+
+fn kind_of(in word: Slice[u8]) -> u64 {
+    if is(in word, "W") {
+        OP_WRITE
+    } else if is(in word, "R") {
+        OP_READ
+    } else if is(in word, "Ier") {
+        OP_UART_ENABLE
+    } else if is(in word, "MiW") {
+        OP_M_WRITE
+    } else if is(in word, "MiR") {
+        OP_M_READ
+    } else if is(in word, "Mtopei") {
+        OP_M_TOPEI
+    } else if is(in word, "Mclaim") {
+        OP_M_CLAIM
+    } else if is(in word, "SiW") {
+        OP_S_WRITE
+    } else if is(in word, "SiR") {
+        OP_S_READ
+    } else if is(in word, "Stopei") {
+        OP_S_TOPEI
+    } else if is(in word, "Sclaim") {
+        OP_S_CLAIM
+    } else if is(in word, "Mip") {
+        OP_PENDING
+    } else if is(in word, "Vgein") {
+        OP_VGEIN
+    } else if is(in word, "HgeieW") {
+        OP_HGEIE_WRITE
+    } else if is(in word, "HgeieR") {
+        OP_HGEIE_READ
+    } else if is(in word, "Hgeip") {
+        OP_HGEIP
+    } else if is(in word, "VsiW") {
+        OP_VS_WRITE
+    } else if is(in word, "VsiR") {
+        OP_VS_READ
+    } else if is(in word, "Vstopei") {
+        OP_VS_TOPEI
+    } else if is(in word, "Vsclaim") {
+        OP_VS_CLAIM
+    } else if is(in word, "HMip") {
+        OP_GUEST_PENDING
+    } else if is(in word, "EduInit") {
+        OP_EDU_INIT
+    } else if is(in word, "EduMsi") {
+        OP_EDU_MSI
+    } else {
+        OP_UNKNOWN
+    }
+}
+
+fn board_of(in word: Slice[u8]) -> Board {
+    if is(in word, "aplic") {
+        Board::BoardAplic
+    } else if is(in word, "imsic") {
+        Board::BoardImsic
+    } else if is(in word, "guests") {
+        Board::BoardGuests
+    } else {
+        Board::BoardGuestsEdu
+    }
+}
+
+fn digit(c: u8) -> u64 {
+    if c >= b'0' && c <= b'9' {
+        widen_u64(c -% b'0')
+    } else {
+        widen_u64(c -% b'a') +% 10
+    }
+}
+
+// The words of a line, parsed as they are asked for.
+struct Words {
+    bytes: ChunkSeq[u8],
+    at: u64,
+}
+
+impl Words {
+    fn done(in self) -> bool {
+        self.at >= self.bytes.len()
+    }
+
+    fn starts_comment(in self) -> bool {
+        match self.bytes.try_get(0) {
+            Option::Some(c) => c == COMMENT,
+            Option::None => false,
+        }
+    }
+
+    // The next word; empty at the end of the line.
+    fn next(inout self) -> ChunkSeq[u8] {
+        let mut word: ChunkSeq[u8] = ChunkSeq::new();
+        while self.at < self.bytes.len() {
+            match self.bytes.try_get(self.at) {
+                Option::Some(c) => {
+                    self.at = self.at +% 1;
+                    if c == b' ' {
+                        break;
+                    }
+                    word.push(c);
+                },
+                Option::None => break,
+            }
+        }
+        word
+    }
+
+    // The next word as hexadecimal; zero at the end of the line.
+    fn number(inout self) -> u64 {
+        let word = self.next();
+        let mut value: u64 = 0;
+        for c in word.as_slice() {
+            value = value *% 16 +% digit(c);
+        }
+        value
+    }
+}
+
+fn empty_script(board: Board, departure: bool) -> Script {
+    Script {
+        board,
+        ops: ChunkSeq::new(),
+        departure,
+        specified: 0,
+        qemu: 0,
+        expected: ChunkSeq::new(),
+    }
+}
+
+// Adds one line to the script being read and, at its last line, to `scripts`.
+fn read_line(inout words: Words, inout script: Script, inout scripts: ChunkSeq[Script]) {
+    let first = words.next();
+    if is(in first.as_slice(), "scenario") {
+        let name = words.next();
+        let board = words.next();
+        script = empty_script(board_of(in board.as_slice()), false);
+    } else if is(in first.as_slice(), "departure") {
+        let board = words.next();
+        script = empty_script(board_of(in board.as_slice()), true);
+    } else if is(in first.as_slice(), "expect") {
+        loop {
+            if words.done() {
+                break;
+            }
+            script.expected.push(words.number());
+        }
+        finish(inout script, inout scripts);
+    } else if is(in first.as_slice(), "spec") {
+        script.specified = words.number();
+        script.qemu = words.number();
+        finish(inout script, inout scripts);
+    } else {
+        let a = words.number();
+        let b = words.number();
+        script.ops.push(Op { kind: kind_of(in first.as_slice()), a, b });
+    }
+}
+
+fn finish(inout script: Script, inout scripts: ChunkSeq[Script]) {
+    let mut done = empty_script(Board::BoardAplic, false);
+    swap(inout done, inout script);
+    scripts.push(sink done);
+}
+
+pub fn parse_scripts(in text: Str) -> ChunkSeq[Script] {
+    let mut scripts: ChunkSeq[Script] = ChunkSeq::new();
+    let mut script = empty_script(Board::BoardAplic, false);
+    let mut line: ChunkSeq[u8] = ChunkSeq::new();
+    for c in text.as_bytes() {
+        if c != b'\n' {
+            line.push(c);
+        } else {
+            let mut taken: ChunkSeq[u8] = ChunkSeq::new();
+            swap(inout taken, inout line);
+            let mut words = Words { bytes: taken, at: 0 };
+            if !words.done() && !words.starts_comment() {
+                read_line(inout words, inout script, inout scripts);
+            }
+        }
+    }
+    scripts
+}

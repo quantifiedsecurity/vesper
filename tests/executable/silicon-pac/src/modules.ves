@@ -1,0 +1,206 @@
+// The generated modules: the checked-in ones are current, the whole device
+// generates, and awkward names are escaped or refused.
+use @vesper/silicon-host::model::{
+    DeviceModel,
+    FieldAccess,
+    FieldModel,
+    PeripheralModel,
+    RegisterModel,
+};
+use @vesper/silicon-host::pac::{
+    PacError,
+    PacModule,
+    PacOptions,
+    pac_generate,
+    pac_ident,
+    pac_type_name,
+};
+use self::generate::{checked_in_options, generated, text};
+
+const ADC: Str = include_str("src/adc.ves");
+const SIO: Str = include_str("src/sio.ves");
+const TIMER: Str = include_str("src/timer.ves");
+const UART0: Str = include_str("src/uart0.ves");
+const CHECKED_IN: u64 = 4;
+const PERIPHERALS: u64 = 37;
+
+const ERROR_NONE: u64 = 0;
+const ERROR_UNKNOWN: u64 = 1;
+const ERROR_COLLISION: u64 = 2;
+const ERROR_EMPTY: u64 = 3;
+const ERROR_NO_REGISTERS: u64 = 4;
+
+fn is(in s: String, value: Str) -> bool {
+    s.as_bytes().eq(in value.as_bytes())
+}
+
+fn contains(in s: String, part: Str) -> bool {
+    let bytes = s.as_bytes();
+    let wanted = part.as_bytes();
+    let n = wanted.len();
+    if n > bytes.len() {
+        return false;
+    }
+    for at in 0..bytes.len() -% n +% 1 {
+        if bytes[at..at +% n].eq(in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_file(in made: PacModule) -> bool {
+    if is(in made.name, "adc") {
+        is(in made.text, ADC)
+    } else if is(in made.name, "sio") {
+        is(in made.text, SIO)
+    } else if is(in made.name, "timer") {
+        is(in made.text, TIMER)
+    } else if is(in made.name, "uart0") {
+        is(in made.text, UART0)
+    } else {
+        false
+    }
+}
+
+pub fn modules_are_current(in model: DeviceModel) -> bool {
+    let options = checked_in_options();
+    let made = generated(in model, in options);
+    if made.len() != CHECKED_IN {
+        return false;
+    }
+    for m in made {
+        if !matches_file(in m) {
+            return false;
+        }
+    }
+    true
+}
+
+// Every peripheral of the device generates without identifier collisions.
+pub fn device_generates(in model: DeviceModel) -> bool {
+    let options = PacOptions { peripherals: ChunkSeq::new(), source: String::new() };
+    generated(in model, in options).len() == PERIPHERALS
+}
+
+fn register(path: Str, name: Str, offset: u64) -> RegisterModel {
+    let mut fields: ChunkSeq[FieldModel] = ChunkSeq::new();
+    fields.push(
+        FieldModel {
+            name: text(in "type"),
+            offset: 0,
+            width: 1,
+            access: FieldAccess::AccReadWrite,
+        },
+    );
+    RegisterModel {
+        path: text(in path),
+        name: text(in name),
+        offset,
+        address: offset,
+        size_bits: 32,
+        reset_value: 0,
+        fields,
+    }
+}
+
+fn device(sink registers: ChunkSeq[RegisterModel]) -> DeviceModel {
+    let mut peripherals: ChunkSeq[PeripheralModel] = ChunkSeq::new();
+    peripherals.push(PeripheralModel { name: text(in "P"), base_address: 0, registers });
+    DeviceModel { name: text(in "D"), peripherals }
+}
+
+fn one(path: Str, name: Str) -> DeviceModel {
+    let mut registers: ChunkSeq[RegisterModel] = ChunkSeq::new();
+    registers.push(register(path, name, 0));
+    device(sink registers)
+}
+
+fn all() -> PacOptions {
+    PacOptions { peripherals: ChunkSeq::new(), source: text(in "line1\nline2") }
+}
+
+// How generation fails, or `ERROR_NONE` when it does not.
+fn failure(in model: DeviceModel, in options: PacOptions, subject: Str) -> u64 {
+    handle Fail[PacError] in {
+        let made = pac_generate(in model, in options);
+        ERROR_NONE
+    } with {
+        return code => code,
+        raise(e, k) => match e {
+            PacError::PacUnknownPeripheral(name) => ERROR_UNKNOWN,
+            PacError::PacNameCollision { scope, ident } => ERROR_COLLISION,
+            PacError::PacEmptyIdentifier(raw) => ERROR_EMPTY,
+            PacError::PacNoRegisters(name) => ERROR_NO_REGISTERS,
+        }
+    }
+}
+
+// The one module of a device with one register, or empty on a failure.
+fn single(in model: DeviceModel) -> String {
+    let options = all();
+    for m in generated(in model, in options) {
+        return text(in m.text.as_str());
+    }
+    String::new()
+}
+
+fn ident_of(raw: Str) -> String {
+    let owned = text(in raw);
+    handle Fail[PacError] in {
+        pac_ident(in owned)
+    } with {
+        return ident => ident,
+        raise(e, k) => String::new()
+    }
+}
+
+fn type_of(raw: Str) -> String {
+    let owned = text(in raw);
+    handle Fail[PacError] in {
+        pac_type_name(in owned)
+    } with {
+        return ident => ident,
+        raise(e, k) => String::new()
+    }
+}
+
+fn identifiers_are_sanitized() -> bool {
+    is(in ident_of("type"), "type_")
+        && is(in ident_of("0CTRL"), "r0ctrl")
+        && is(in ident_of("A[3]"), "a_3_")
+        && is(in ident_of("[]"), "")
+        && is(in ident_of("a\u{e9}b"), "a_b")
+        && is(in type_of("USB_DEVICE_DPRAM"), "UsbDeviceDpram")
+        && is(in type_of("self"), "Self_")
+        && is(in type_of("SimBus"), "Simbus")
+}
+
+fn awkward_registers_are_escaped() -> bool {
+    let keyword = single(in one("P.self", "self"));
+    let parameter = single(in one("P.bus", "bus"));
+    contains(in keyword, "\n            self_: RegReadWrite::bind(in bus, SELF_PATH),\n")
+        && contains(in keyword, "\npub const SELF_TYPE_MASK: u64 = 0x1;\n")
+        && contains(in keyword, "\n// line1\n// line2\n//\n")
+        && contains(in parameter, "\n            bus: RegReadWrite::bind(in bus, BUS_PATH),\n")
+}
+
+fn bad_models_are_refused() -> bool {
+    let mut twins: ChunkSeq[RegisterModel] = ChunkSeq::new();
+    twins.push(register("P.A-B", "A-B", 0));
+    twins.push(register("P.A_B", "A_B", 4));
+    let mut wanted: ChunkSeq[String] = ChunkSeq::new();
+    wanted.push(text(in "Q"));
+    let unknown = PacOptions { peripherals: wanted, source: String::new() };
+    let good = all();
+    failure(in device(sink twins), in good, "twins") == ERROR_COLLISION
+        && failure(in one("P.X", "X"), in unknown, "unknown") == ERROR_UNKNOWN
+        && failure(in device(sink ChunkSeq::new[RegisterModel]()), in good, "empty")
+            == ERROR_NO_REGISTERS
+        && failure(in one("P.[]", "[]"), in good, "nameless") == ERROR_EMPTY
+        && failure(in one("P.X", "X"), in good, "good") == ERROR_NONE
+}
+
+pub fn names_are_handled() -> bool {
+    identifiers_are_sanitized() && awkward_registers_are_escaped() && bad_models_are_refused()
+}

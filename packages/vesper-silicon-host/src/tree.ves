@@ -1,0 +1,1472 @@
+// A parsed devicetree and the queries over it. `dtb_parse` of
+// @vesper/silicon checks the whole blob and returns offsets into it; this
+// module keeps the blob beside them and answers names, properties, cells,
+// address translation, DMA windows, PCI windows and interrupt routing.
+use @vesper/silicon::{DtbFault, Fdt, dtb_parse};
+use self::error::{DtbError, MemRange, is_text, push_dec, push_text, text_copy, text_of};
+
+const CELL_BYTES: u64 = 4;
+const CELL_BITS: u32 = 32;
+const DEFAULT_ADDRESS_CELLS: u64 = 2;
+const DEFAULT_SIZE_CELLS: u64 = 1;
+// Widest `#address-cells` / `#size-cells` accepted; addresses are 128 bits.
+pub const MAX_CELLS: u64 = 4;
+const MAX_INTERRUPT_CELLS: u64 = 4;
+// Most interrupt nexus nodes one specifier may pass through.
+pub const MAX_NEXUS_HOPS: u64 = 16;
+// Most nodes between a bus and the root.
+const MAX_BUS_LEVELS: u64 = 64;
+// PCI `phys.hi` address-space bits (`ss`), compared when matching `ranges`.
+pub const PCI_SPACE_MASK: u64 = 0x0300_0000;
+const PCI_SPACE_SHIFT: u64 = 24;
+const PCI_PREFETCHABLE: u64 = 0x4000_0000;
+// Address cells of a PCI bus (`phys.hi`, `phys.mid`, `phys.lo`).
+pub const PCI_ADDRESS_CELLS: u64 = 3;
+const CELL_MASK: u64 = 0xffff_ffff;
+const U64_END: u128 = 0x1_0000_0000_0000_0000;
+const U64_MAX: u64 = 0xffff_ffff_ffff_ffff;
+// The records of the tape `dtb_parse` returns, in words. A node's parent is
+// stored as its id plus one, so the root's is 0.
+const NODE_WORDS: u64 = 3;
+const NODE_NAME_AT: u64 = 0;
+const NODE_NAME_LEN: u64 = 1;
+const NODE_PARENT: u64 = 2;
+const PROP_WORDS: u64 = 5;
+const PROP_OWNER: u64 = 0;
+const PROP_NAME_AT: u64 = 1;
+const PROP_NAME_LEN: u64 = 2;
+const PROP_VALUE_AT: u64 = 3;
+const PROP_VALUE_LEN: u64 = 4;
+// A memory reservation is (base, size) and a phandle is (handle, node).
+const RESERVE_WORDS: u64 = 2;
+const RESERVE_SIZE: u64 = 1;
+const PHANDLE_WORDS: u64 = 2;
+const PHANDLE_NODE: u64 = 1;
+// `ph_fault`: no fault, or a phandle property of the wrong size; any other
+// value is a duplicate. `ph_b` says which of the two property names it was.
+const PHANDLES_SOUND: u64 = 0;
+const PHANDLE_BAD_PROPERTY: u64 = 1;
+const PHANDLE_STANDARD_NAME: u64 = 0;
+// What `DtbFault::Truncated` carries; any other value is a property value.
+const TRUNCATED_HEADER: u64 = 0;
+const TRUNCATED_TOTALSIZE: u64 = 1;
+const TRUNCATED_RESERVATION: u64 = 2;
+const TRUNCATED_TOKEN: u64 = 3;
+const TRUNCATED_NODE_NAME: u64 = 4;
+const TRUNCATED_PROP_HEADER: u64 = 5;
+// What `DtbFault::BlockOutOfBounds` carries; any other value is a property
+// name.
+const BLOCK_STRUCTURE: u64 = 0;
+const BLOCK_STRINGS: u64 = 1;
+const BLOCK_RESERVATION: u64 = 2;
+// What `DtbFault::Misaligned` carries for the structure block.
+const MISALIGNED_STRUCTURE: u64 = 0;
+// What `DtbFault::BadStructure` carries; any other value is a missing root.
+const STRUCTURE_SECOND_ROOT: u64 = 0;
+const STRUCTURE_NAMED_ROOT: u64 = 1;
+const STRUCTURE_UNBALANCED_END: u64 = 2;
+const STRUCTURE_STRAY_PROPERTY: u64 = 3;
+const STRUCTURE_OPEN_AT_END: u64 = 4;
+
+pub copy struct Span {
+    pub at: u64,
+    pub len: u64,
+}
+
+pub copy enum PciSpace {
+    Config,
+    Io,
+    Mem32,
+    Mem64,
+}
+
+// One window of a PCI host bridge's `ranges`.
+pub copy struct PciWindow {
+    pub space: PciSpace,
+    pub prefetchable: bool,
+    pub pci_addr: u64,
+    // CPU physical address after translating through every ancestor bus.
+    pub cpu_addr: u64,
+    pub size: u64,
+}
+
+// Bus-master addresses [dma_addr, dma_addr + size) reach CPU physical
+// [cpu_addr, cpu_addr + size). A device behind buses without `dma-ranges`
+// has one identity window of size u64::MAX.
+pub copy struct DmaWindow {
+    pub dma_addr: u64,
+    pub cpu_addr: u64,
+    pub size: u64,
+}
+
+// One raw `reg` entry: the address in the parent bus's cells and the size.
+pub struct RegEntry {
+    pub address: ChunkSeq[u64],
+    pub size: u128,
+}
+
+// One interrupt: the receiving controller and the specifier in its format.
+pub struct Intr {
+    pub ctl: u64,
+    pub spec: ChunkSeq[u64],
+}
+
+struct Hop {
+    nexus: u64,
+    unit: ChunkSeq[u64],
+    spec: ChunkSeq[u64],
+}
+
+copy struct BusAddress {
+    // The PCI `phys.hi` cell of a PCI address.
+    hi: Option[u64],
+    value: u128,
+}
+
+copy struct Window {
+    dma: u128,
+    addr: u128,
+    size: u128,
+}
+
+pub struct DeviceTree {
+    pub blob: ChunkSeq[u8],
+    pub tape: Fdt,
+    // Children of node i are kids[kid_start[i]..kid_start[i + 1]], in tape
+    // order; its properties are prop_ids[prop_start[i]..prop_start[i + 1]].
+    kid_start: ChunkSeq[u64],
+    kids: ChunkSeq[u64],
+    prop_start: ChunkSeq[u64],
+    prop_ids: ChunkSeq[u64],
+}
+
+// `a % b`, or 0 for a zero divisor.
+pub fn remainder(a: u64, b: u64) -> u64 {
+    if b == 0 { 0 } else { a % b }
+}
+
+pub fn word(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn byte_of(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn words_copy(in s: Slice[u64], start: u64, end: u64) -> ChunkSeq[u64] {
+    let mut acc: ChunkSeq[u64] = ChunkSeq::new();
+    let mut i = start;
+    while i < end {
+        acc.push(word(in s, i));
+        i = i +% 1;
+    }
+    acc
+}
+
+// Big-endian cells as one number (at most MAX_CELLS cells).
+pub fn join_cells(in s: Slice[u64], start: u64, end: u64) -> u128 {
+    let mut v: u128 = 0;
+    let mut i = start;
+    while i < end {
+        v = (v <<% CELL_BITS) | widen_u128(word(in s, i));
+        i = i +% 1;
+    }
+    v
+}
+
+// `v` as a u64 when it fits.
+pub fn fits_u64(v: u128) -> Option[u64] {
+    if v < U64_END {
+        Option::Some(wrapping_u64(v))
+    } else {
+        Option::None
+    }
+}
+
+// Word `field` of each of `rows` records of `width` words, less `bias`.
+fn column(in s: Slice[u64], rows: u64, width: u64, field: u64, bias: u64) -> ChunkSeq[u64] {
+    let mut values: ChunkSeq[u64] = ChunkSeq::new();
+    for i in 0..rows {
+        values.push(word(in s, (i *% width) +% field) -% bias);
+    }
+    values
+}
+
+// Counting sort of `n` items by group: `start` gets `groups + 1` offsets.
+fn group_by(
+    in keys: Slice[u64],
+    groups: u64,
+    inout start: ChunkSeq[u64],
+    inout items: ChunkSeq[u64],
+) {
+    let n = keys.len();
+    start.resize(groups +% 1, 0);
+    for k in keys {
+        if k < groups {
+            let next = word(in start.as_slice(), k +% 1);
+            let _ = start.try_set(k +% 1, next +% 1);
+        }
+    }
+    for g in 0..groups {
+        let sum = word(in start.as_slice(), g) +% word(in start.as_slice(), g +% 1);
+        let _ = start.try_set(g +% 1, sum);
+    }
+    let mut at: ChunkSeq[u64] = ChunkSeq::new();
+    at.extend(in start.as_slice());
+    items.resize(word(in start.as_slice(), groups), 0);
+    for i in 0..n {
+        let k = word(in keys, i);
+        if k < groups {
+            let slot = word(in at.as_slice(), k);
+            let _ = items.try_set(slot, i);
+            let _ = at.try_set(k, slot +% 1);
+        }
+    }
+}
+
+fn truncated_what(code: u64) -> Str {
+    if code == TRUNCATED_HEADER {
+        "header"
+    } else if code == TRUNCATED_TOTALSIZE {
+        "totalsize"
+    } else if code == TRUNCATED_RESERVATION {
+        "memory reservation"
+    } else if code == TRUNCATED_TOKEN {
+        "structure token"
+    } else if code == TRUNCATED_NODE_NAME {
+        "node name"
+    } else if code == TRUNCATED_PROP_HEADER {
+        "property header"
+    } else {
+        "property value"
+    }
+}
+
+fn block_name(code: u64) -> Str {
+    if code == BLOCK_STRUCTURE {
+        "structure"
+    } else if code == BLOCK_STRINGS {
+        "strings"
+    } else if code == BLOCK_RESERVATION {
+        "memory reservation"
+    } else {
+        "property name"
+    }
+}
+
+fn misaligned_what(code: u64) -> Str {
+    if code == MISALIGNED_STRUCTURE {
+        "structure block"
+    } else {
+        "memory reservation block"
+    }
+}
+
+fn structure_what(code: u64) -> Str {
+    if code == STRUCTURE_SECOND_ROOT {
+        "second root node"
+    } else if code == STRUCTURE_NAMED_ROOT {
+        "root node has a name"
+    } else if code == STRUCTURE_UNBALANCED_END {
+        "unbalanced end node"
+    } else if code == STRUCTURE_STRAY_PROPERTY {
+        "property outside a node"
+    } else if code == STRUCTURE_OPEN_AT_END {
+        "FDT_END inside a node"
+    } else {
+        "no root node"
+    }
+}
+
+fn string_of(in s: Str) -> String {
+    text_of(in s.as_bytes())
+}
+
+fn fault_error(f: DtbFault) -> DtbError {
+    match f {
+        DtbFault::Truncated(c) => DtbError::DtTruncated(string_of(in truncated_what(c))),
+        DtbFault::BadMagic(m) => DtbError::DtBadMagic(m),
+        DtbFault::UnsupportedVersion { version, last_compatible } => {
+            DtbError::DtUnsupportedVersion { version, last_compatible }
+        },
+        DtbFault::BlockOutOfBounds(c) => DtbError::DtBlockOutOfBounds(string_of(in block_name(c))),
+        DtbFault::Misaligned(c) => DtbError::DtMisaligned(string_of(in misaligned_what(c))),
+        DtbFault::BadToken { offset, token } => DtbError::DtBadToken { offset, token },
+        DtbFault::UnterminatedString(o) => DtbError::DtUnterminatedString(o),
+        DtbFault::NotUtf8(o) => DtbError::DtNotUtf8(o),
+        DtbFault::TooDeep => DtbError::DtTooDeep,
+        DtbFault::TooManyNodes => DtbError::DtTooManyNodes,
+        DtbFault::TooManyReservations => DtbError::DtTooManyReservations,
+        DtbFault::BadStructure(c) => DtbError::DtBadStructure(string_of(in structure_what(c))),
+    }
+}
+
+fn try_tape(in blob: Slice[u8]) -> Result[Fdt, DtbFault] {
+    handle Fail[DtbFault] in {
+        Result::Ok[Fdt, DtbFault](dtb_parse(in blob))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Fdt, DtbFault](e),
+    }
+}
+
+// Parses a version 16 or 17 devicetree blob.
+pub fn parse_tree(in blob: Slice[u8]) -> DeviceTree eff [Fail[DtbError]] {
+    let tape = match try_tape(in blob) {
+        Result::Ok(t) => t,
+        Result::Err(f) => Fail::raise(fault_error(f)),
+    };
+    let count = tape.nodes.len() / NODE_WORDS;
+    let props = tape.props.len() / PROP_WORDS;
+    // The root's stored parent is 0, which wraps past every node.
+    let parents = column(in tape.nodes.as_slice(), count, NODE_WORDS, NODE_PARENT, 1);
+    let owners = column(in tape.props.as_slice(), props, PROP_WORDS, PROP_OWNER, 0);
+    let mut kid_start: ChunkSeq[u64] = ChunkSeq::new();
+    let mut kids: ChunkSeq[u64] = ChunkSeq::new();
+    group_by(in parents.as_slice(), count, inout kid_start, inout kids);
+    let mut prop_start: ChunkSeq[u64] = ChunkSeq::new();
+    let mut prop_ids: ChunkSeq[u64] = ChunkSeq::new();
+    group_by(in owners.as_slice(), count, inout prop_start, inout prop_ids);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    bytes.extend(in blob);
+    let tree = DeviceTree { blob: bytes, tape, kid_start, kids, prop_start, prop_ids };
+    tree.check_phandles();
+    tree
+}
+
+impl DeviceTree {
+    fn check_phandles(in self) eff [Fail[DtbError]] {
+        let fault = self.tape.ph_fault;
+        if fault == PHANDLES_SOUND {
+            return;
+        }
+        if fault != PHANDLE_BAD_PROPERTY {
+            Fail::raise(DtbError::DtDuplicatePhandle(self.tape.ph_a));
+        }
+        let len = self.tape.ph_c;
+        let mut detail = String::new();
+        if len % CELL_BYTES != 0 {
+            push_dec(inout detail, len);
+            push_text(inout detail, in " bytes is not whole cells");
+        } else {
+            push_dec(inout detail, len / CELL_BYTES);
+            push_text(inout detail, in " cells, expected 1");
+        }
+        let prop = if self.tape.ph_b == PHANDLE_STANDARD_NAME {
+            "phandle"
+        } else {
+            "linux,phandle"
+        };
+        Fail::raise(DtbError::DtBadProperty {
+            node: self.path(self.tape.ph_a),
+            prop: string_of(in prop),
+            detail,
+        });
+    }
+
+    pub fn version(in self) -> u64 {
+        self.tape.version
+    }
+
+    pub fn boot_cpuid(in self) -> u64 {
+        self.tape.boot_cpuid
+    }
+
+    // The entries of the memory reservation block.
+    pub fn reserve_count(in self) -> u64 {
+        self.tape.rsv.len() / RESERVE_WORDS
+    }
+
+    pub fn reserve_base(in self, i: u64) -> u64 {
+        word(in self.tape.rsv.as_slice(), i *% RESERVE_WORDS)
+    }
+
+    pub fn reserve_size(in self, i: u64) -> u64 {
+        word(in self.tape.rsv.as_slice(), (i *% RESERVE_WORDS) +% RESERVE_SIZE)
+    }
+
+    pub fn node_count(in self) -> u64 {
+        self.tape.nodes.len() / NODE_WORDS
+    }
+
+    pub fn parent(in self, id: u64) -> Option[u64] {
+        let p = word(in self.tape.nodes.as_slice(), (id *% NODE_WORDS) +% NODE_PARENT);
+        if p == 0 {
+            Option::None
+        } else {
+            Option::Some(p -% 1)
+        }
+    }
+
+    pub fn child_count(in self, id: u64) -> u64 {
+        word(in self.kid_start.as_slice(), id +% 1) -% word(in self.kid_start.as_slice(), id)
+    }
+
+    pub fn child(in self, id: u64, k: u64) -> u64 {
+        word(in self.kids.as_slice(), word(in self.kid_start.as_slice(), id) +% k)
+    }
+
+    // The node's name, with its unit address; empty for the root.
+    pub fn name_span(in self, id: u64) -> Span {
+        let at = word(in self.tape.nodes.as_slice(), (id *% NODE_WORDS) +% NODE_NAME_AT);
+        let len = word(in self.tape.nodes.as_slice(), (id *% NODE_WORDS) +% NODE_NAME_LEN);
+        Span { at, len }
+    }
+
+    pub fn name(in self, id: u64) -> String {
+        let s = self.name_span(id);
+        text_of(in self.blob[s.at..s.at +% s.len])
+    }
+
+    // The node and its ancestors below the root, innermost first.
+    fn lineage(in self, id: u64) -> ChunkSeq[u64] {
+        let mut chain: ChunkSeq[u64] = ChunkSeq::new();
+        let mut cur = id;
+        loop {
+            match self.parent(cur) {
+                Option::Some(p) => {
+                    chain.push(cur);
+                    cur = p;
+                },
+                Option::None => break,
+            }
+        }
+        chain
+    }
+
+    fn path_bytes(in self, id: u64) -> ChunkSeq[u8] {
+        let chain = self.lineage(id);
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+        let mut i = chain.len();
+        while i != 0 {
+            i = i -% 1;
+            let s = self.name_span(word(in chain.as_slice(), i));
+            bytes.push(b'/');
+            bytes.extend(in self.blob[s.at..s.at +% s.len]);
+        }
+        if bytes.is_empty() {
+            bytes.push(b'/');
+        }
+        bytes
+    }
+
+    // The absolute path of a node (`/` for the root).
+    pub fn path(in self, id: u64) -> String {
+        let bytes = self.path_bytes(id);
+        text_of(in bytes.as_slice())
+    }
+
+    // The node at an absolute path. A component without `@` also matches a
+    // child named `component@unit` when exactly one such child exists.
+    pub fn find(in self, in path: Str) -> Option[u64] {
+        let bytes = path.as_bytes();
+        let n = bytes.len();
+        let mut cur: u64 = 0;
+        let mut i: u64 = 0;
+        while i < n {
+            let mut j = i;
+            while j < n && byte_of(in bytes, j) != b'/' {
+                j = j +% 1;
+            }
+            if j != i {
+                match self.child_named(cur, in bytes[i..j]) {
+                    Option::Some(k) => cur = k,
+                    Option::None => return Option::None,
+                }
+            }
+            i = j +% 1;
+        }
+        Option::Some(cur)
+    }
+
+    fn child_named(in self, id: u64, in comp: Slice[u8]) -> Option[u64] {
+        let count = self.child_count(id);
+        for k in 0..count {
+            let c = self.child(id, k);
+            let s = self.name_span(c);
+            if s.len == comp.len() && comp.eq(in self.blob[s.at..s.at +% s.len]) {
+                return Option::Some(c);
+            }
+        }
+        for ch in comp {
+            if ch == b'@' {
+                return Option::None;
+            }
+        }
+        let mut found: Option[u64] = Option::None;
+        for k in 0..count {
+            let c = self.child(id, k);
+            let s = self.name_span(c);
+            let mut stem: u64 = 0;
+            while stem < s.len && byte_of(in self.blob.as_slice(), s.at +% stem) != b'@' {
+                stem = stem +% 1;
+            }
+            if stem == comp.len() && comp.eq(in self.blob[s.at..s.at +% stem]) {
+                if found.is_some() {
+                    return Option::None;
+                }
+                found = Option::Some(c);
+            }
+        }
+        found
+    }
+
+    pub fn by_phandle(in self, phandle: u64) -> Option[u64] {
+        let pairs = self.tape.phandles.len() / PHANDLE_WORDS;
+        for i in 0..pairs {
+            if word(in self.tape.phandles.as_slice(), i *% PHANDLE_WORDS) == phandle {
+                return Option::Some(word(
+                    in self.tape.phandles.as_slice(),
+                    (i *% PHANDLE_WORDS) +% PHANDLE_NODE,
+                ));
+            }
+        }
+        Option::None
+    }
+
+    // The value of the node's first property of that name.
+    pub fn prop(in self, id: u64, in name: Str) -> Option[Span] {
+        let want = name.as_bytes();
+        let start = word(in self.prop_start.as_slice(), id);
+        let end = word(in self.prop_start.as_slice(), id +% 1);
+        let mut i = start;
+        while i < end {
+            let base = word(in self.prop_ids.as_slice(), i) *% PROP_WORDS;
+            let at = word(in self.tape.props.as_slice(), base +% PROP_NAME_AT);
+            let len = word(in self.tape.props.as_slice(), base +% PROP_NAME_LEN);
+            if len == want.len() && want.eq(in self.blob[at..at +% len]) {
+                return Option::Some(Span {
+                    at: word(in self.tape.props.as_slice(), base +% PROP_VALUE_AT),
+                    len: word(in self.tape.props.as_slice(), base +% PROP_VALUE_LEN),
+                });
+            }
+            i = i +% 1;
+        }
+        Option::None
+    }
+
+    pub fn has_prop(in self, id: u64, in name: Str) -> bool {
+        self.prop(id, in name).is_some()
+    }
+
+    // A BadProperty failure of node `id`.
+    pub fn bad(in self, id: u64, in prop: Str, in detail: String) -> DtbError {
+        DtbError::DtBadProperty {
+            node: self.path(id),
+            prop: string_of(in prop),
+            detail: text_copy(in detail),
+        }
+    }
+
+    pub fn bad_text(in self, id: u64, in prop: Str, in detail: Str) -> DtbError {
+        DtbError::DtBadProperty {
+            node: self.path(id),
+            prop: string_of(in prop),
+            detail: string_of(in detail),
+        }
+    }
+
+    // The property as big-endian 32-bit cells.
+    pub fn prop_cells(in self, id: u64, in name: Str) -> Option[ChunkSeq[u64]]
+        eff [Fail[DtbError]] {
+        let v = match self.prop(id, in name) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if v.len % CELL_BYTES != 0 {
+            let mut detail = String::new();
+            push_dec(inout detail, v.len);
+            push_text(inout detail, in " bytes is not whole cells");
+            Fail::raise(self.bad(id, in name, in detail));
+        }
+        let mut cells: ChunkSeq[u64] = ChunkSeq::new();
+        let n = v.len / CELL_BYTES;
+        for i in 0..n {
+            let cell = match self.blob.as_slice().try_read_u32_be(v.at +% (i *% CELL_BYTES)) {
+                Option::Some(c) => widen_u64(c),
+                Option::None => 0,
+            };
+            cells.push(cell);
+        }
+        Option::Some(cells)
+    }
+
+    // The cells of a property, or none when it is absent.
+    pub fn cells_or_empty(in self, id: u64, in name: Str) -> ChunkSeq[u64] eff [Fail[DtbError]] {
+        match self.prop_cells(id, in name) {
+            Option::Some(c) => c,
+            Option::None => ChunkSeq::new[u64](),
+        }
+    }
+
+    pub fn prop_u32(in self, id: u64, in name: Str) -> Option[u64] eff [Fail[DtbError]] {
+        let c = match self.prop_cells(id, in name) {
+            Option::Some(c) => c,
+            Option::None => return Option::None,
+        };
+        if c.len() != 1 {
+            let mut detail = String::new();
+            push_dec(inout detail, c.len());
+            push_text(inout detail, in " cells, expected 1");
+            Fail::raise(self.bad(id, in name, in detail));
+        }
+        Option::Some(word(in c.as_slice(), 0))
+    }
+
+    // A string-list property (`compatible`, `status`, ...).
+    pub fn prop_strings(in self, id: u64, in name: Str) -> Option[ChunkSeq[String]]
+        eff [Fail[DtbError]] {
+        let v = match self.prop(id, in name) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if v.len == 0 || byte_of(in self.blob.as_slice(), v.at +% (v.len -% 1)) != 0 {
+            Fail::raise(self.bad_text(id, in name, in "not NUL-terminated"));
+        }
+        let mut acc: ChunkSeq[String] = ChunkSeq::new();
+        let last = v.at +% (v.len -% 1);
+        let mut start = v.at;
+        let mut i = v.at;
+        loop {
+            if i == last || byte_of(in self.blob.as_slice(), i) == 0 {
+                match String::from_utf8(in self.blob[start..i]) {
+                    Option::Some(s) => acc.push(sink s),
+                    Option::None => Fail::raise(self.bad_text(id, in name, in "not UTF-8")),
+                }
+                start = i +% 1;
+                if i == last {
+                    break;
+                }
+            }
+            i = i +% 1;
+        }
+        Option::Some(acc)
+    }
+
+    pub fn prop_str(in self, id: u64, in name: Str) -> Option[String] eff [Fail[DtbError]] {
+        match self.prop_strings(id, in name) {
+            Option::Some(list) => {
+                match list.try_get(0) {
+                    Option::Some(s) => Option::Some(text_copy(in s)),
+                    Option::None => Option::None,
+                }
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    // Whether the property is present and its first string is `value`.
+    pub fn prop_is(in self, id: u64, in name: Str, in value: Str) -> bool eff [Fail[DtbError]] {
+        match self.prop_str(id, in name) {
+            Option::Some(s) => is_text(in s, in value),
+            Option::None => false,
+        }
+    }
+
+    pub fn compatible(in self, id: u64) -> ChunkSeq[String] eff [Fail[DtbError]] {
+        match self.prop_strings(id, in "compatible") {
+            Option::Some(list) => list,
+            Option::None => ChunkSeq::new[String](),
+        }
+    }
+
+    // `status` is absent, `okay` or `ok` on the node and every ancestor.
+    pub fn enabled(in self, id: u64) -> bool eff [Fail[DtbError]] {
+        let mut cur = id;
+        loop {
+            match self.prop_str(cur, in "status") {
+                Option::Some(s) => {
+                    if !(is_text(in s, in "okay") || is_text(in s, in "ok")) {
+                        return false;
+                    }
+                },
+                Option::None => {},
+            }
+            match self.parent(cur) {
+                Option::Some(p) => cur = p,
+                Option::None => return true,
+            }
+        }
+    }
+
+    fn cells_failure(in self, bus: u64, cells: u64) -> DtbError {
+        DtbError::DtUnsupportedCells { node: self.path(bus), cells }
+    }
+
+    fn overflow(in self, who: u64) -> DtbError {
+        DtbError::DtAddressOverflow(self.path(who))
+    }
+
+    // The node's own `#address-cells` and `#size-cells` (2 and 1 when
+    // absent), which apply to its children.
+    pub fn bus_cells(in self, bus: u64) -> (u64, u64) eff [Fail[DtbError]] {
+        let a = match self.prop_u32(bus, in "#address-cells") {
+            Option::Some(v) => v,
+            Option::None => DEFAULT_ADDRESS_CELLS,
+        };
+        let s = match self.prop_u32(bus, in "#size-cells") {
+            Option::Some(v) => v,
+            Option::None => DEFAULT_SIZE_CELLS,
+        };
+        if a > MAX_CELLS {
+            Fail::raise(self.cells_failure(bus, a));
+        }
+        if s > MAX_CELLS {
+            Fail::raise(self.cells_failure(bus, s));
+        }
+        (a, s)
+    }
+
+    // The cells that apply to the node's `reg` (the parent's).
+    pub fn reg_cells(in self, id: u64) -> (u64, u64) eff [Fail[DtbError]] {
+        let p = match self.parent(id) {
+            Option::Some(p) => p,
+            Option::None => return (DEFAULT_ADDRESS_CELLS, DEFAULT_SIZE_CELLS),
+        };
+        let (a, s) = self.bus_cells(p);
+        if a == 0 {
+            Fail::raise(self.cells_failure(p, 0));
+        }
+        (a, s)
+    }
+
+    // The node's `reg` entries as raw bus addresses and sizes.
+    pub fn reg_raw(in self, id: u64) -> ChunkSeq[RegEntry] eff [Fail[DtbError]] {
+        let mut acc: ChunkSeq[RegEntry] = ChunkSeq::new();
+        let cells = match self.prop_cells(id, in "reg") {
+            Option::Some(c) => c,
+            Option::None => return acc,
+        };
+        let (a, s) = self.reg_cells(id);
+        let per = a +% s;
+        let n = cells.len();
+        if n == 0 || remainder(n, per) != 0 {
+            let mut detail = String::new();
+            push_dec(inout detail, n);
+            push_text(inout detail, in " cells is not a multiple of ");
+            push_dec(inout detail, a);
+            push_text(inout detail, in "+");
+            push_dec(inout detail, s);
+            Fail::raise(self.bad(id, in "reg", in detail));
+        }
+        let mut k: u64 = 0;
+        while k < n {
+            acc.push(RegEntry {
+                address: words_copy(in cells.as_slice(), k, k +% a),
+                size: join_cells(in cells.as_slice(), k +% a, k +% per),
+            });
+            k = k +% per;
+        }
+        acc
+    }
+
+    // The node's `reg` entries in its parent bus's address space, without
+    // `ranges` translation.
+    pub fn reg(in self, id: u64) -> ChunkSeq[MemRange] eff [Fail[DtbError]] {
+        let raw = self.reg_raw(id);
+        let mut acc: ChunkSeq[MemRange] = ChunkSeq::new();
+        for e in raw {
+            let base = fits_u64(join_cells(in e.address.as_slice(), 0, e.address.len()));
+            let size = fits_u64(e.size);
+            match (base, size) {
+                (Option::Some(b), Option::Some(s)) => {
+                    if b > (U64_MAX -% s) {
+                        Fail::raise(self.overflow(id));
+                    }
+                    acc.push(MemRange { base: b, size: s });
+                },
+                _ => Fail::raise(self.overflow(id)),
+            }
+        }
+        acc
+    }
+
+    // The node's `reg` entries translated to CPU physical addresses through
+    // every ancestor bus's `ranges`.
+    pub fn reg_translated(in self, id: u64) -> ChunkSeq[MemRange] eff [Fail[DtbError]] {
+        let bus = match self.parent(id) {
+            Option::Some(p) => p,
+            Option::None => Fail::raise(self.bad_text(id, in "reg", in "the root node has no bus")),
+        };
+        let raw = self.reg_raw(id);
+        let mut acc: ChunkSeq[MemRange] = ChunkSeq::new();
+        for e in raw {
+            let base = self.translate(bus, in e.address.as_slice(), e.size, id);
+            acc.push(MemRange { base, size: wrapping_u64(e.size) });
+        }
+        acc
+    }
+
+    pub fn is_pci_bus(in self, bus: u64) -> bool eff [Fail[DtbError]] {
+        let pci = match self.prop_str(bus, in "device_type") {
+            Option::Some(s) => is_text(in s, in "pci") || is_text(in s, in "pciex"),
+            Option::None => false,
+        };
+        if !pci {
+            return false;
+        }
+        let (a, _) = self.bus_cells(bus);
+        a == PCI_ADDRESS_CELLS
+    }
+
+    // Splits a bus address into its PCI `phys.hi` and numeric address.
+    fn decode(in self, bus: u64, in cells: Slice[u64], start: u64, end: u64) -> BusAddress
+        eff [Fail[DtbError]] {
+        if self.is_pci_bus(bus) {
+            BusAddress {
+                hi: Option::Some(word(in cells, start)),
+                value: join_cells(in cells, start +% 1, end),
+            }
+        } else {
+            BusAddress { hi: Option::None, value: join_cells(in cells, start, end) }
+        }
+    }
+
+    // Translates [addr, addr + size) in `bus`'s child address space to a CPU
+    // physical address. `who` names the node in errors.
+    pub fn translate(in self, bus: u64, in addr: Slice[u64], size: u128, who: u64) -> u64
+        eff [Fail[DtbError]] {
+        let (first_na, _) = self.bus_cells(bus);
+        if addr.len() != first_na || first_na == 0 {
+            Fail::raise(self.cells_failure(bus, first_na));
+        }
+        let mut at = self.decode(bus, in addr, 0, addr.len());
+        let mut bus = bus;
+        for level in 0..MAX_BUS_LEVELS +% 1 {
+            let parent = match self.parent(bus) {
+                Option::Some(p) => p,
+                Option::None => {
+                    // The root's child address space is the CPU's.
+                    let base = match fits_u64(at.value) {
+                        Option::Some(v) => v,
+                        Option::None => Fail::raise(self.overflow(who)),
+                    };
+                    let len = match fits_u64(size) {
+                        Option::Some(v) => v,
+                        Option::None => Fail::raise(self.overflow(who)),
+                    };
+                    if base > (U64_MAX -% len) {
+                        Fail::raise(self.overflow(who));
+                    }
+                    return base;
+                },
+            };
+            let (na, ns) = self.bus_cells(bus);
+            let (pna, _) = self.bus_cells(parent);
+            let ranges = match self.prop_cells(bus, in "ranges") {
+                Option::Some(r) => r,
+                Option::None => Fail::raise(DtbError::DtUntranslatable {
+                    node: self.path(who),
+                    bus: self.path(bus),
+                }),
+            };
+            let total = ranges.len();
+            if total == 0 {
+                // Identity: the parent sees the same number.
+                if pna == 0
+                    || (pna < MAX_CELLS && (at.value >>% (CELL_BITS *% wrapping_u32(pna))) != 0)
+                {
+                    Fail::raise(self.overflow(who));
+                }
+                let hi = if self.is_pci_bus(parent) {
+                    at.hi
+                } else {
+                    Option::None
+                };
+                at = BusAddress { hi, value: at.value };
+                bus = parent;
+                continue;
+            }
+            let per = (na +% pna) +% ns;
+            if na == 0 || pna == 0 || ns == 0 || remainder(total, per) != 0 {
+                Fail::raise(self.bad(bus, in "ranges", in not_multiple(total, na, pna, ns)));
+            }
+            let end = match checked_add_u128(at.value, size) {
+                Option::Some(v) => v,
+                Option::None => Fail::raise(self.overflow(who)),
+            };
+            let mut hit: Option[BusAddress] = Option::None;
+            let mut k: u64 = 0;
+            while k < total {
+                let child = self.decode(bus, in ranges.as_slice(), k, k +% na);
+                let len = join_cells(in ranges.as_slice(), k +% (na +% pna), k +% per);
+                let entry = k;
+                k = k +% per;
+                match (at.hi, child.hi) {
+                    (Option::Some(a), Option::Some(b)) => {
+                        if ((a ^ b) & PCI_SPACE_MASK) != 0 {
+                            continue;
+                        }
+                    },
+                    _ => {},
+                }
+                let cend = match checked_add_u128(child.value, len) {
+                    Option::Some(v) => v,
+                    Option::None =>
+                        Fail::raise(self.bad_text(bus, in "ranges", in "entry overflows")),
+                };
+                if at.value >= child.value && end <= cend {
+                    let base = self.decode(
+                        parent,
+                        in ranges.as_slice(),
+                        entry +% na,
+                        entry +% (na +% pna),
+                    );
+                    let value = match checked_add_u128(base.value, at.value -% child.value) {
+                        Option::Some(v) => v,
+                        Option::None => Fail::raise(self.overflow(who)),
+                    };
+                    hit = Option::Some(BusAddress { hi: base.hi, value });
+                    break;
+                }
+            }
+            at = match hit {
+                Option::Some(next) => next,
+                Option::None => Fail::raise(DtbError::DtNoRangesEntry {
+                    node: self.path(who),
+                    bus: self.path(bus),
+                }),
+            };
+            bus = parent;
+        }
+        Fail::raise(DtbError::DtTooDeep)
+    }
+
+    // The DMA windows of device `id`, sorted by bus address.
+    pub fn dma_windows(in self, id: u64) -> ChunkSeq[DmaWindow] eff [Fail[DtbError]] {
+        self.windows_below(id, self.parent(id))
+    }
+
+    // The DMA windows of a bus master directly below `bus`, such as a PCI
+    // function below its host bridge.
+    pub fn bus_dma_windows(in self, bus: u64) -> ChunkSeq[DmaWindow] eff [Fail[DtbError]] {
+        self.windows_below(bus, Option::Some(bus))
+    }
+
+    fn windows_below(in self, id: u64, first: Option[u64]) -> ChunkSeq[DmaWindow]
+        eff [Fail[DtbError]] {
+        // Windows in the current bus's parent space; `identity` until a level
+        // has `dma-ranges`.
+        let mut cur: ChunkSeq[Window] = ChunkSeq::new();
+        let mut identity = true;
+        let mut next = first;
+        loop {
+            let b = match next {
+                Option::Some(b) => b,
+                Option::None => break,
+            };
+            let parent = match self.parent(b) {
+                Option::Some(p) => p,
+                Option::None => break,
+            };
+            let ranges = self.cells_or_empty(b, in "dma-ranges");
+            let total = ranges.len();
+            if total != 0 {
+                let entries = self.dma_entries(b, parent, in ranges.as_slice());
+                if identity {
+                    cur = entries;
+                    identity = false;
+                } else {
+                    cur = compose(in cur.as_slice(), in entries.as_slice());
+                }
+            }
+            next = Option::Some(parent);
+        }
+        let mut acc: ChunkSeq[DmaWindow] = ChunkSeq::new();
+        if identity {
+            acc.push(DmaWindow { dma_addr: 0, cpu_addr: 0, size: U64_MAX });
+            return acc;
+        }
+        for w in cur {
+            // Both ends of the window must lie in the 64-bit address space.
+            if past_end(w.dma, w.size) || past_end(w.addr, w.size) {
+                Fail::raise(self.overflow(id));
+            }
+            let entry = match (fits_u64(w.dma), fits_u64(w.addr), fits_u64(w.size)) {
+                (Option::Some(d), Option::Some(a), Option::Some(s)) => {
+                    DmaWindow { dma_addr: d, cpu_addr: a, size: s }
+                },
+                _ => Fail::raise(self.overflow(id)),
+            };
+            insert_window(inout acc, entry);
+        }
+        acc
+    }
+
+    fn dma_entries(in self, b: u64, parent: u64, in ranges: Slice[u64]) -> ChunkSeq[Window]
+        eff [Fail[DtbError]] {
+        let (na, ns) = self.bus_cells(b);
+        let (pna, _) = self.bus_cells(parent);
+        let per = (na +% pna) +% ns;
+        let total = ranges.len();
+        if na == 0 || pna == 0 || ns == 0 || remainder(total, per) != 0 {
+            Fail::raise(self.bad(b, in "dma-ranges", in not_multiple(total, na, pna, ns)));
+        }
+        let mut entries: ChunkSeq[Window] = ChunkSeq::new();
+        let mut k: u64 = 0;
+        while k < total {
+            let child = self.decode(b, in ranges, k, k +% na);
+            let paddr = self.decode(parent, in ranges, k +% na, k +% (na +% pna));
+            let len = join_cells(in ranges, k +% (na +% pna), k +% per);
+            if checked_add_u128(child.value, len).is_none() {
+                Fail::raise(self.bad_text(b, in "dma-ranges", in "entry overflows"));
+            }
+            if checked_add_u128(paddr.value, len).is_none() {
+                Fail::raise(self.bad_text(b, in "dma-ranges", in "entry overflows"));
+            }
+            entries.push(Window { dma: child.value, addr: paddr.value, size: len });
+            k = k +% per;
+        }
+        entries
+    }
+
+    // The windows a PCI host bridge's `ranges` opens into CPU physical
+    // space.
+    pub fn pci_windows(in self, host: u64) -> ChunkSeq[PciWindow] eff [Fail[DtbError]] {
+        if !self.is_pci_bus(host) {
+            Fail::raise(
+                self.bad_text(host, in "device_type", in "not a PCI bus with 3 address cells")
+            );
+        }
+        let parent = match self.parent(host) {
+            Option::Some(p) => p,
+            Option::None =>
+                Fail::raise(self.bad_text(host, in "ranges", in "PCI host at the root")),
+        };
+        let (_, ns) = self.bus_cells(host);
+        let (pna, _) = self.bus_cells(parent);
+        let cells = match self.prop_cells(host, in "ranges") {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(self.bad_text(host, in "ranges", in "missing")),
+        };
+        let per = (PCI_ADDRESS_CELLS +% pna) +% ns;
+        let total = cells.len();
+        if pna == 0 || ns == 0 || total == 0 || remainder(total, per) != 0 {
+            Fail::raise(
+                self.bad(host, in "ranges", in not_multiple(total, PCI_ADDRESS_CELLS, pna, ns))
+            );
+        }
+        let mut acc: ChunkSeq[PciWindow] = ChunkSeq::new();
+        let mut k: u64 = 0;
+        while k < total {
+            let hi = word(in cells.as_slice(), k);
+            let child = k +% PCI_ADDRESS_CELLS;
+            let size = join_cells(in cells.as_slice(), child +% pna, k +% per);
+            let pci_addr = match fits_u64(join_cells(in cells.as_slice(), k +% 1, child)) {
+                Option::Some(v) => v,
+                Option::None => Fail::raise(self.overflow(host)),
+            };
+            let cpu_addr = self.translate(parent, in cells[child..child +% pna], size, host);
+            let len = match fits_u64(size) {
+                Option::Some(v) => v,
+                Option::None => Fail::raise(self.overflow(host)),
+            };
+            acc.push(PciWindow {
+                space: space_of(hi),
+                prefetchable: (hi & PCI_PREFETCHABLE) != 0,
+                pci_addr,
+                cpu_addr,
+                size: len,
+            });
+            k = k +% per;
+        }
+        acc
+    }
+
+    // The node's own `interrupt-parent`, else its devicetree parent when
+    // that is an interrupt controller or nexus, else the parent's.
+    pub fn interrupt_parent(in self, id: u64) -> u64 eff [Fail[DtbError]] {
+        let mut cur = id;
+        loop {
+            match self.prop_u32(cur, in "interrupt-parent") {
+                Option::Some(ph) => {
+                    return match self.by_phandle(ph) {
+                        Option::Some(n) => n,
+                        Option::None => Fail::raise(DtbError::DtUnknownPhandle {
+                            node: self.path(id),
+                            phandle: ph,
+                        }),
+                    };
+                },
+                Option::None => {},
+            }
+            let p = match self.parent(cur) {
+                Option::Some(p) => p,
+                Option::None => break,
+            };
+            if self.has_prop(p, in "interrupt-controller") || self.has_prop(p, in "interrupt-map") {
+                return p;
+            }
+            cur = p;
+        }
+        Fail::raise(DtbError::DtMissingInterruptParent(self.path(id)))
+    }
+
+    // `#interrupt-cells` of a controller or nexus referenced by `user`.
+    fn interrupt_cells(in self, user: u64, ctl: u64) -> u64 eff [Fail[DtbError]] {
+        if !self.has_prop(ctl, in "interrupt-controller")
+            && !self.has_prop(ctl, in "interrupt-map")
+        {
+            Fail::raise(DtbError::DtNotAnInterruptController {
+                node: self.path(user),
+                controller: self.path(ctl),
+            });
+        }
+        let cells = match self.prop_u32(ctl, in "#interrupt-cells") {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(self.bad_text(ctl, in "#interrupt-cells", in "missing")),
+        };
+        if cells < 1 || cells > MAX_INTERRUPT_CELLS {
+            let mut detail = String::new();
+            push_dec(inout detail, cells);
+            push_text(inout detail, in " cells");
+            Fail::raise(self.bad(ctl, in "#interrupt-cells", in detail));
+        }
+        cells
+    }
+
+    // `#address-cells` of unit addresses matched by `nexus`'s
+    // `interrupt-map`: the nexus's own, else the nearest ancestor's, else 2.
+    pub fn nexus_address_cells(in self, nexus: u64) -> u64 eff [Fail[DtbError]] {
+        let mut cur = nexus;
+        loop {
+            match self.prop_u32(cur, in "#address-cells") {
+                Option::Some(a) => {
+                    if a > MAX_CELLS {
+                        Fail::raise(self.cells_failure(cur, a));
+                    }
+                    return a;
+                },
+                Option::None => {},
+            }
+            match self.parent(cur) {
+                Option::Some(p) => cur = p,
+                Option::None => return DEFAULT_ADDRESS_CELLS,
+            }
+        }
+    }
+
+    // The first `cells` cells of `user`'s `reg`, zero-padded.
+    fn unit_address(in self, user: u64, cells: u64) -> ChunkSeq[u64] eff [Fail[DtbError]] {
+        let mut v = self.cells_or_empty(user, in "reg");
+        v.resize(cells, 0);
+        v
+    }
+
+    // Follows interrupt nexus nodes from (ctl, unit, spec) to an interrupt
+    // controller.
+    pub fn map_interrupt(
+        in self,
+        user: u64,
+        ctl: u64,
+        in unit: Slice[u64],
+        in spec: Slice[u64],
+    ) -> Intr eff [Fail[DtbError]] {
+        if unit.len() > MAX_CELLS {
+            Fail::raise(self.cells_failure(ctl, unit.len() & CELL_MASK));
+        }
+        let mut hop = Hop {
+            nexus: ctl,
+            unit: words_copy(in unit, 0, unit.len()),
+            spec: words_copy(in spec, 0, spec.len()),
+        };
+        for step in 0..MAX_NEXUS_HOPS +% 1 {
+            let at = hop.nexus;
+            let n = self.interrupt_cells(user, at);
+            if hop.spec.len() != n {
+                let mut detail = String::new();
+                push_dec(inout detail, hop.spec.len());
+                push_text(inout detail, in " specifier cells for ");
+                let target = self.path(at);
+                push_text(inout detail, in target.as_str());
+                push_text(inout detail, in " which takes ");
+                push_dec(inout detail, n);
+                Fail::raise(DtbError::DtBadInterruptSpecifier { node: self.path(user), detail });
+            }
+            if self.has_prop(at, in "interrupt-controller") {
+                return Intr { ctl: at, spec: words_copy(in hop.spec.as_slice(), 0, n) };
+            }
+            hop = self.map_one(user, at, in hop.unit.as_slice(), in hop.spec.as_slice());
+        }
+        Fail::raise(DtbError::DtNexusLoop(self.path(user)))
+    }
+
+    // One `interrupt-map` lookup in `nexus`.
+    fn map_one(in self, user: u64, nexus: u64, in unit: Slice[u64], in spec: Slice[u64]) -> Hop
+        eff [Fail[DtbError]] {
+        let na = unit.len();
+        let ni = spec.len();
+        let width = na +% ni;
+        let mut key: ChunkSeq[u64] = ChunkSeq::new();
+        key.extend(in unit);
+        key.extend(in spec);
+        let mask = match self.prop_cells(nexus, in "interrupt-map-mask") {
+            Option::Some(m) => {
+                if m.len() != width {
+                    let mut detail = String::new();
+                    push_dec(inout detail, m.len());
+                    push_text(inout detail, in " cells, expected ");
+                    push_dec(inout detail, na);
+                    push_text(inout detail, in "+");
+                    push_dec(inout detail, ni);
+                    Fail::raise(self.bad(nexus, in "interrupt-map-mask", in detail));
+                }
+                m
+            },
+            Option::None => {
+                let mut all: ChunkSeq[u64] = ChunkSeq::new();
+                all.resize(width, CELL_MASK);
+                all
+            },
+        };
+        let map = match self.prop_cells(nexus, in "interrupt-map") {
+            Option::Some(m) => m,
+            Option::None => Fail::raise(self.bad_text(nexus, in "interrupt-map", in "missing")),
+        };
+        let len = map.len();
+        let mut k: u64 = 0;
+        while k < len {
+            if (k +% width) >= len {
+                Fail::raise(self.cut_map(nexus));
+            }
+            let ph = word(in map.as_slice(), k +% width);
+            let parent = match self.by_phandle(ph) {
+                Option::Some(p) => p,
+                Option::None => Fail::raise(DtbError::DtUnknownPhandle {
+                    node: self.path(nexus),
+                    phandle: ph,
+                }),
+            };
+            let pna = match self.prop_u32(parent, in "#address-cells") {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if pna > MAX_CELLS {
+                Fail::raise(self.cells_failure(parent, pna));
+            }
+            let pni = self.interrupt_cells(nexus, parent);
+            let paddr = (k +% width) +% 1;
+            let pspec = paddr +% pna;
+            if pspec > len || (pspec +% pni) > len {
+                Fail::raise(self.cut_map(nexus));
+            }
+            let mut hit = true;
+            for i in 0..width {
+                let x = word(in key.as_slice(), i);
+                let c = word(in map.as_slice(), k +% i);
+                if ((x ^ c) & word(in mask.as_slice(), i)) != 0 {
+                    hit = false;
+                    break;
+                }
+            }
+            if hit {
+                let mut acc = words_copy(in map.as_slice(), pspec, pspec +% pni);
+                // Bits set in `interrupt-map-pass-thru` are copied from the
+                // child specifier into the parent specifier.
+                match self.prop_cells(nexus, in "interrupt-map-pass-thru") {
+                    Option::Some(pass) => {
+                        if pass.len() != ni {
+                            let mut detail = String::new();
+                            push_dec(inout detail, pass.len());
+                            push_text(inout detail, in " cells, expected ");
+                            push_dec(inout detail, ni);
+                            Fail::raise(self.bad(nexus, in "interrupt-map-pass-thru", in detail));
+                        }
+                        let both = if ni < pni { ni } else { pni };
+                        for i in 0..both {
+                            let p = word(in acc.as_slice(), i);
+                            let bits = word(in pass.as_slice(), i);
+                            let _ = acc.try_set(i, (p & ~bits) | (word(in spec, i) & bits));
+                        }
+                    },
+                    Option::None => {},
+                }
+                return Hop {
+                    nexus: parent,
+                    unit: words_copy(in map.as_slice(), paddr, pspec),
+                    spec: acc,
+                };
+            }
+            k = pspec +% pni;
+        }
+        let mut unit_copy: ChunkSeq[u64] = ChunkSeq::new();
+        unit_copy.extend(in unit);
+        let mut spec_copy: ChunkSeq[u64] = ChunkSeq::new();
+        spec_copy.extend(in spec);
+        Fail::raise(DtbError::DtNoInterruptMapEntry {
+            node: self.path(user),
+            nexus: self.path(nexus),
+            unit: unit_copy,
+            specifier: spec_copy,
+        })
+    }
+
+    fn cut_map(in self, nexus: u64) -> DtbError {
+        self.bad_text(nexus, in "interrupt-map", in "ends inside an entry")
+    }
+
+    // The node's interrupts, from `interrupts-extended` when present,
+    // otherwise from `interrupts` and the interrupt parent, each followed
+    // through nexus nodes to the controller that receives it.
+    pub fn interrupts(in self, id: u64) -> ChunkSeq[Intr] eff [Fail[DtbError]] {
+        let mut raw: ChunkSeq[Intr] = ChunkSeq::new();
+        match self.prop_cells(id, in "interrupts-extended") {
+            Option::Some(cells) => {
+                let len = cells.len();
+                let mut k: u64 = 0;
+                while k < len {
+                    let ph = word(in cells.as_slice(), k);
+                    let ctl = match self.by_phandle(ph) {
+                        Option::Some(c) => c,
+                        Option::None => Fail::raise(DtbError::DtUnknownPhandle {
+                            node: self.path(id),
+                            phandle: ph,
+                        }),
+                    };
+                    let n = self.interrupt_cells(id, ctl);
+                    let end = (k +% 1) +% n;
+                    if end > len {
+                        let mut detail = String::new();
+                        push_text(inout detail, in "interrupts-extended ends inside a ");
+                        push_dec(inout detail, n);
+                        push_text(inout detail, in "-cell specifier");
+                        Fail::raise(DtbError::DtBadInterruptSpecifier {
+                            node: self.path(id),
+                            detail,
+                        });
+                    }
+                    raw.push(Intr { ctl, spec: words_copy(in cells.as_slice(), k +% 1, end) });
+                    k = end;
+                }
+            },
+            Option::None => {
+                match self.prop_cells(id, in "interrupts") {
+                    Option::Some(cells) => {
+                        let ctl = self.interrupt_parent(id);
+                        let n = self.interrupt_cells(id, ctl);
+                        let len = cells.len();
+                        if len == 0 || remainder(len, n) != 0 {
+                            let mut detail = String::new();
+                            push_dec(inout detail, len);
+                            push_text(inout detail, in " cells is not a multiple of ");
+                            push_dec(inout detail, n);
+                            Fail::raise(DtbError::DtBadInterruptSpecifier {
+                                node: self.path(id),
+                                detail,
+                            });
+                        }
+                        let mut k: u64 = 0;
+                        while k < len {
+                            raw.push(Intr {
+                                ctl,
+                                spec: words_copy(in cells.as_slice(), k, k +% n),
+                            });
+                            k = k +% n;
+                        }
+                    },
+                    Option::None => {},
+                }
+            },
+        }
+        let mut acc: ChunkSeq[Intr] = ChunkSeq::new();
+        for r in raw {
+            if self.has_prop(r.ctl, in "interrupt-controller") {
+                acc.push(Intr {
+                    ctl: r.ctl,
+                    spec: words_copy(in r.spec.as_slice(), 0, r.spec.len()),
+                });
+            } else {
+                let unit = self.unit_address(id, self.nexus_address_cells(r.ctl));
+                acc.push(self.map_interrupt(id, r.ctl, in unit.as_slice(), in r.spec.as_slice()));
+            }
+        }
+        acc
+    }
+}
+
+fn space_of(hi: u64) -> PciSpace {
+    let code = (hi & PCI_SPACE_MASK) >> PCI_SPACE_SHIFT;
+    if code == 0 {
+        PciSpace::Config
+    } else if code == 1 {
+        PciSpace::Io
+    } else if code == 2 {
+        PciSpace::Mem32
+    } else {
+        PciSpace::Mem64
+    }
+}
+
+fn not_multiple(total: u64, a: u64, b: u64, c: u64) -> String {
+    let mut detail = String::new();
+    push_dec(inout detail, total);
+    push_text(inout detail, in " cells is not a multiple of ");
+    push_dec(inout detail, a);
+    push_text(inout detail, in "+");
+    push_dec(inout detail, b);
+    push_text(inout detail, in "+");
+    push_dec(inout detail, c);
+    detail
+}
+
+fn compose(in outer: Slice[Window], in entries: Slice[Window]) -> ChunkSeq[Window] {
+    let mut acc: ChunkSeq[Window] = ChunkSeq::new();
+    for w in outer {
+        for e in entries {
+            let lo = if w.addr > e.dma { w.addr } else { e.dma };
+            let a_end = w.addr +% w.size;
+            let c_end = e.dma +% e.size;
+            let hi = if a_end < c_end { a_end } else { c_end };
+            if lo < hi {
+                acc.push(Window {
+                    dma: w.dma +% (lo -% w.addr),
+                    addr: e.addr +% (lo -% e.dma),
+                    size: hi -% lo,
+                });
+            }
+        }
+    }
+    acc
+}
+
+// Whether [x, x + size) runs past the end of the 64-bit address space.
+fn past_end(x: u128, size: u128) -> bool {
+    match checked_add_u128(x, size) {
+        Option::Some(end) => end > U64_END,
+        Option::None => true,
+    }
+}
+
+fn window_after(a: DmaWindow, b: DmaWindow) -> bool {
+    if a.dma_addr != b.dma_addr {
+        return a.dma_addr > b.dma_addr;
+    }
+    if a.cpu_addr != b.cpu_addr {
+        return a.cpu_addr > b.cpu_addr;
+    }
+    a.size > b.size
+}
+
+// Inserts into windows kept sorted by (bus address, CPU address, size).
+fn insert_window(inout acc: ChunkSeq[DmaWindow], w: DmaWindow) {
+    acc.push(w);
+    let mut i = acc.len() -% 1;
+    while i != 0 {
+        let before = match acc.try_get(i -% 1) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if !window_after(before, w) {
+            break;
+        }
+        let _ = acc.try_set(i, before);
+        let _ = acc.try_set(i -% 1, w);
+        i = i -% 1;
+    }
+}

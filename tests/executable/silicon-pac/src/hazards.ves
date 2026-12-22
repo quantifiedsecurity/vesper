@@ -1,0 +1,136 @@
+// Register traces against the vendor model. data/hazards.golden holds the
+// FNV-1a 64 digest and length of the findings, one line of
+// `function inst rule message` each, for a trace that reads, consumes, writes
+// and modifies every register of the device and names four that do not exist.
+use @vesper-std/fmt::text::push_u64;
+use @vesper/silicon-host::hazard::{
+    Finding,
+    MmioOp,
+    RULE_RC_READ,
+    RULE_RMW_W1C,
+    RULE_WRITE_RO,
+    check_ops,
+};
+use @vesper/silicon-host::model::DeviceModel;
+use self::generate::text;
+
+const GOLDEN: Str = include_str("data/hazards.golden");
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+const ALL_ONES: u64 = 18446744073709551615;
+const LOW_ONES: u64 = 0xffffffff;
+const BIT_32: u64 = 0x100000000;
+const ENABLE_BIT: u64 = 1;
+const ACKNOWLEDGE_OVER: u64 = 2048;
+
+fn write(reg: Str, value: u64) -> MmioOp {
+    MmioOp::MmioWrite { reg: text(in reg), value }
+}
+
+fn modify(reg: Str, clear: u64, set: u64) -> MmioOp {
+    MmioOp::MmioModify { reg: text(in reg), clear, set }
+}
+
+fn every_register(in model: DeviceModel) -> ChunkSeq[MmioOp] {
+    let mut ops: ChunkSeq[MmioOp] = ChunkSeq::new();
+    for p in model.peripherals {
+        for r in p.registers {
+            let reg = r.path.as_str();
+            ops.push(MmioOp::MmioRead(text(in reg)));
+            ops.push(MmioOp::MmioConsume(text(in reg)));
+            ops.push(write(reg, 0));
+            ops.push(write(reg, 1));
+            ops.push(write(reg, LOW_ONES));
+            ops.push(write(reg, ALL_ONES));
+            ops.push(modify(reg, 0, 1));
+            ops.push(modify(reg, 0, ALL_ONES));
+            ops.push(modify(reg, ALL_ONES, 0));
+            ops.push(modify(reg, BIT_32, 0));
+        }
+    }
+    ops.push(MmioOp::MmioRead(text(in "P.NOPE")));
+    ops.push(MmioOp::MmioConsume(String::new()));
+    ops.push(write("UART0.NOPE", 1));
+    ops.push(modify("X", 0, 0));
+    ops
+}
+
+fn push_line(inout acc: ChunkSeq[u8], in f: Finding) {
+    let mut line = text(in f.function.as_str());
+    line.push_str(in "\t");
+    push_u64(inout line, f.inst);
+    line.push_str(in "\t");
+    line.push_str(in f.rule.as_str());
+    line.push_str(in "\t");
+    line.push_str(in f.message.as_str());
+    line.push_str(in "\n");
+    acc.extend(in line.as_bytes());
+}
+
+fn contains(in s: Str, in part: String) -> bool {
+    let bytes = s.as_bytes();
+    let wanted = part.as_bytes();
+    let n = wanted.len();
+    if n > bytes.len() {
+        return false;
+    }
+    for at in 0..bytes.len() -% n +% 1 {
+        if bytes[at..at +% n].eq(in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_golden(in model: DeviceModel) -> bool {
+    let ops = every_register(in model);
+    let mut acc: ChunkSeq[u8] = ChunkSeq::new();
+    for f in check_ops(in model, "every_register", in ops) {
+        push_line(inout acc, in f);
+    }
+    let mut digest = FNV_OFFSET;
+    for b in acc.as_slice() {
+        digest = (digest ^ widen_u64(b)) *% FNV_PRIME;
+    }
+    let mut line = text(in "\nS hazards ");
+    push_u64(inout line, digest);
+    line.push_str(in " ");
+    push_u64(inout line, acc.len());
+    line.push_str(in "\n");
+    contains(GOLDEN, in line)
+}
+
+fn found(in findings: ChunkSeq[Finding], at: u64, inst: u64, rule: Str) -> bool {
+    match findings.try_get(at) {
+        Option::Some(f) => f.inst == inst && f.rule.as_bytes().eq(in rule.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// Setting the ADC FIFO enable bit by read-modify-write acknowledges pending
+// errors, and peeking a FIFO or a spinlock has a side effect; consuming them
+// and writing the one acknowledged bit are the accepted shapes.
+fn a_driver_trace(in model: DeviceModel) -> bool {
+    let mut ops: ChunkSeq[MmioOp] = ChunkSeq::new();
+    ops.push(modify("ADC.FCS", 0, ENABLE_BIT));
+    ops.push(MmioOp::MmioRead(text(in "ADC.FIFO")));
+    ops.push(MmioOp::MmioRead(text(in "SIO.SPINLOCK0")));
+    ops.push(MmioOp::MmioConsume(text(in "ADC.FIFO")));
+    ops.push(write("ADC.FCS", ACKNOWLEDGE_OVER));
+    ops.push(write("SIO.SPINLOCK0", 1));
+    let findings = check_ops(in model, "adc_drain", in ops);
+    // A write of zero to a read-only register is still flagged.
+    let mut poke: ChunkSeq[MmioOp] = ChunkSeq::new();
+    poke.push(write("ADC.FIFO", 0));
+    let poked = check_ops(in model, "poke", in poke);
+    findings.len() == 3
+        && found(in findings, 0, 0, RULE_RMW_W1C)
+        && found(in findings, 1, 1, RULE_RC_READ)
+        && found(in findings, 2, 2, RULE_RC_READ)
+        && poked.len() == 1
+        && found(in poked, 0, 0, RULE_WRITE_RO)
+}
+
+pub fn hazards_match(in model: DeviceModel) -> bool {
+    a_driver_trace(in model) && matches_golden(in model)
+}

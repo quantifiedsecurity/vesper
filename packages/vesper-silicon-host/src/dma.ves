@@ -1,0 +1,651 @@
+// A model of a DMA engine with a descriptor ring, and the 16-byte
+// scatter-gather descriptor. A submission takes the buffer and returns a
+// linear `DmaTransfer`; the buffer comes back from `poll_complete` after the
+// modelled device signalled completion, and a refused submission hands it
+// back at once. The engine records the descriptors it writes and the barrier
+// instructions it executes (`barrier.ves`). A device behind `dma-ranges` sees
+// memory at other bus addresses: `set_dma_windows` makes descriptors carry
+// them and refuses buffers outside every window.
+use self::barrier::{
+    BarrierInst,
+    DmaError,
+    DmaPhase,
+    ZicbomEnv,
+    ccache_barriers,
+    line_barriers,
+    zicbom_barriers,
+};
+use self::frames::PhysFrame4K;
+use self::ledger::{Ledger, OwnerKind};
+use self::platform::{Arch, DmaCoherence, PAGE_BYTES};
+use self::tree::DmaWindow;
+
+const U64_MAX: u64 = 18446744073709551615;
+const LOW_BYTE: u64 = 255;
+const BYTE_BITS: u64 = 8;
+
+// The size of one descriptor and the offsets of its little-endian fields.
+pub const DESC_BYTES: u64 = 16;
+const DESC_PHYS_ADDR: u64 = 0;
+const DESC_BYTE_LEN: u64 = 8;
+const DESC_FLAGS: u64 = 12;
+const DESC_NEXT_IDX: u64 = 14;
+// The longest buffer the 32-bit byte length of a descriptor can name.
+const DESC_MAX_BYTE_LEN: u64 = 0xffff_ffff;
+const PHYS_ADDR_BYTES: u64 = 8;
+const BYTE_LEN_BYTES: u64 = 4;
+const HALF_BYTES: u64 = 2;
+
+pub const DESC_FLAG_NEXT: u64 = 1 << 0;
+pub const DESC_FLAG_DEVICE_WRITES: u64 = 1 << 1;
+
+// The bytes of one descriptor: the bus address, the byte length (32 bits),
+// the flags and the next index (16 bits each).
+pub copy struct SgDmaDescWire {
+    pub phys_addr: u64,
+    pub byte_len: u64,
+    pub flags: u64,
+    pub next_idx: u64,
+}
+
+fn push_le(inout bytes: ChunkSeq[u8], value: u64, count: u64) {
+    let mut v = value;
+    let mut i: u64 = 0;
+    while i < count {
+        bytes.push(wrapping_u8(v & LOW_BYTE));
+        v = v >>% BYTE_BITS;
+        i = i +% 1;
+    }
+}
+
+fn read_le(in bytes: Slice[u8], at: u64, count: u64) -> u64 {
+    let mut v: u64 = 0;
+    let mut i = count;
+    while i > 0 {
+        i = i -% 1;
+        let byte = match bytes.try_get(at +% i) {
+            Option::Some(b) => widen_u64(b),
+            Option::None => 0,
+        };
+        v = (v <<% BYTE_BITS) | byte;
+    }
+    v
+}
+
+impl SgDmaDescWire {
+    pub fn to_bytes(in self) -> ChunkSeq[u8] {
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+        push_le(inout bytes, self.phys_addr, PHYS_ADDR_BYTES);
+        push_le(inout bytes, self.byte_len, BYTE_LEN_BYTES);
+        push_le(inout bytes, self.flags, HALF_BYTES);
+        push_le(inout bytes, self.next_idx, HALF_BYTES);
+        bytes
+    }
+
+    // Parses exactly `DESC_BYTES` bytes; any other length is a failure.
+    pub fn from_bytes(in bytes: Slice[u8]) -> SgDmaDescWire eff [Fail[DmaError]] {
+        if bytes.len() != DESC_BYTES {
+            Fail::raise(DmaError::DmaBadDescriptorLength(bytes.len()));
+        }
+        SgDmaDescWire {
+            phys_addr: read_le(in bytes, DESC_PHYS_ADDR, PHYS_ADDR_BYTES),
+            byte_len: read_le(in bytes, DESC_BYTE_LEN, BYTE_LEN_BYTES),
+            flags: read_le(in bytes, DESC_FLAGS, HALF_BYTES),
+            next_idx: read_le(in bytes, DESC_NEXT_IDX, HALF_BYTES),
+        }
+    }
+}
+
+// The physical start and length in bytes of a buffer a bus master may own.
+pub copy struct DmaRegion {
+    pub phys: u64,
+    pub len: u64,
+}
+
+pub trait DmaBuffer {
+    fn dma_region(in self) -> DmaRegion;
+}
+
+impl DmaBuffer for PhysFrame4K {
+    fn dma_region(in self) -> DmaRegion {
+        DmaRegion { phys: self.phys_addr(), len: PAGE_BYTES }
+    }
+}
+
+// A statically reserved SRAM buffer at a fixed physical address.
+pub struct StaticDmaBuf {
+    phys: u64,
+    pub data: ChunkSeq[u8],
+}
+
+impl StaticDmaBuf {
+    pub fn new(phys: u64, size: u64) -> StaticDmaBuf {
+        let mut data: ChunkSeq[u8] = ChunkSeq::new();
+        data.resize(size, 0);
+        StaticDmaBuf { phys, data }
+    }
+
+    // The first `count` received bytes (no more than the buffer holds).
+    pub fn prefix(in self, count: u64) -> ChunkSeq[u8] {
+        let end = if count > self.data.len() {
+            self.data.len()
+        } else {
+            count
+        };
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+        bytes.extend(in self.data.as_slice()[0..end]);
+        bytes
+    }
+}
+
+impl DmaBuffer for StaticDmaBuf {
+    fn dma_region(in self) -> DmaRegion {
+        DmaRegion { phys: self.phys, len: self.data.len() }
+    }
+}
+
+pub copy enum Direction {
+    // The device writes memory (receive).
+    FromDevice,
+    // The device reads memory (transmit).
+    ToDevice,
+}
+
+// What the device reported for a finished transfer.
+pub copy enum DmaStatus {
+    DmaMoved(u64),
+    DmaFailed(DmaError),
+}
+
+// An in-flight bus-master transfer owning `B`.
+pub linear struct DmaTransfer[B: DmaBuffer] {
+    engine: u64,
+    ledger: u64,
+    channel: u64,
+    desc_slot: u64,
+    buf: B,
+    direction: Direction,
+}
+
+impl [B: DmaBuffer] DmaTransfer[B] {
+    pub fn channel(in self) -> u64 {
+        self.channel
+    }
+
+    pub fn desc_slot(in self) -> u64 {
+        self.desc_slot
+    }
+}
+
+pub linear enum Submitted[B: DmaBuffer] {
+    DmaStarted(DmaTransfer[B]),
+    DmaRejected {
+        buf: B,
+        error: DmaError,
+    },
+}
+
+pub linear enum Polled[B: DmaBuffer] {
+    // The device finished; a receive buffer was invalidated.
+    DmaFinished {
+        status: DmaStatus,
+        buf: B,
+    },
+    // Not completed, or a transfer of another engine.
+    DmaPending {
+        xfer: DmaTransfer[B],
+        error: DmaError,
+    },
+}
+
+copy enum Channel {
+    ChIdle,
+    ChBusy {
+        slot: u64,
+        capacity: u64,
+    },
+    ChDone {
+        slot: u64,
+        status: DmaStatus,
+    },
+}
+
+// What a submission writes and executes.
+struct Plan {
+    bus: u64,
+    seq: ChunkSeq[BarrierInst],
+}
+
+pub struct DmaEngine {
+    id: u64,
+    arch: Arch,
+    line: u64,
+    coherence: DmaCoherence,
+    channels: ChunkSeq[Channel],
+    ring: ChunkSeq[SgDmaDescWire],
+    // Slots owned by an in-flight (or completed, unpolled) transfer.
+    slot_busy: ChunkSeq[bool],
+    next_slot: u64,
+    barriers: ChunkSeq[BarrierInst],
+    env: ZicbomEnv,
+    restricted: bool,
+    windows: ChunkSeq[DmaWindow],
+}
+
+// The coherence an engine of `arch` has when the devicetree states none.
+fn default_coherence(arch: Arch) -> DmaCoherence {
+    match arch {
+        Arch::ArchAarch64 => DmaCoherence::DmaArmNonCoherent,
+        Arch::ArchX86_64 => DmaCoherence::DmaCoherent,
+        Arch::ArchRiscv64 => DmaCoherence::DmaCoherent,
+    }
+}
+
+// The cache-line size the engine maintains: the variant's where it has one,
+// else `line`.
+fn line_of_coherence(arch: Arch, coherence: DmaCoherence, line: u64) -> u64 eff [Fail[DmaError]] {
+    match coherence {
+        DmaCoherence::DmaCoherent => line,
+        DmaCoherence::DmaZicbom { block_bytes } => match arch {
+            Arch::ArchRiscv64 => block_bytes,
+            _ => Fail::raise(DmaError::DmaCoherenceMismatch),
+        },
+        DmaCoherence::DmaSifiveCcache { flush64: _, line_bytes } => match arch {
+            Arch::ArchRiscv64 => line_bytes,
+            _ => Fail::raise(DmaError::DmaCoherenceMismatch),
+        },
+        DmaCoherence::DmaArmNonCoherent => match arch {
+            Arch::ArchAarch64 => line,
+            _ => Fail::raise(DmaError::DmaCoherenceMismatch),
+        },
+    }
+}
+
+// The unused slot at or after `from` in ring order, or the ring's length.
+fn free_slot(in busy: Slice[bool], from: u64) -> u64 {
+    let mut at = from;
+    let mut tried: u64 = 0;
+    while tried < busy.len() {
+        if at >= busy.len() {
+            at = 0;
+        }
+        let taken = match busy.try_get(at) {
+            Option::Some(v) => v,
+            Option::None => true,
+        };
+        if !taken {
+            return at;
+        }
+        at = at +% 1;
+        tried = tried +% 1;
+    }
+    busy.len()
+}
+
+impl DmaEngine {
+    // An engine with `channels` channels and `ring_slots` descriptor slots
+    // (at least one). `line` is the cache-line size for a non-coherent
+    // AArch64 engine.
+    pub fn new(
+        arch: Arch,
+        channels: u64,
+        ring_slots: u64,
+        line: u64,
+        inout ledger.{id, minted}: Ledger,
+    ) -> DmaEngine eff [Fail[DmaError]] {
+        DmaEngine::with_coherence(
+            arch,
+            default_coherence(arch),
+            channels,
+            ring_slots,
+            line,
+            inout ledger,
+        )
+    }
+
+    // An engine for a device with the given coherence (for example from
+    // `Platform::dma_coherence`).
+    pub fn with_coherence(
+        arch: Arch,
+        coherence: DmaCoherence,
+        channels: u64,
+        ring_slots: u64,
+        line: u64,
+        inout ledger.{id, minted}: Ledger,
+    ) -> DmaEngine eff [Fail[DmaError]] {
+        let size = line_of_coherence(arch, coherence, line);
+        if count_ones_u64(size) != 1 {
+            Fail::raise(DmaError::DmaBadLineSize(size));
+        }
+        let slots = if ring_slots == 0 { 1 } else { ring_slots };
+        let mut chans: ChunkSeq[Channel] = ChunkSeq::new();
+        chans.resize(channels, Channel::ChIdle);
+        let mut ring: ChunkSeq[SgDmaDescWire] = ChunkSeq::new();
+        ring.resize(slots, SgDmaDescWire { phys_addr: 0, byte_len: 0, flags: 0, next_idx: 0 });
+        let mut slot_busy: ChunkSeq[bool] = ChunkSeq::new();
+        slot_busy.resize(slots, false);
+        DmaEngine {
+            id: ledger.mint(),
+            arch,
+            line: size,
+            coherence,
+            channels: chans,
+            ring,
+            slot_busy,
+            next_slot: 0,
+            barriers: ChunkSeq::new(),
+            env: ZicbomEnv::machine(),
+            restricted: false,
+            windows: ChunkSeq::new(),
+        }
+    }
+
+    pub fn coherence(in self) -> DmaCoherence {
+        self.coherence
+    }
+
+    pub fn zicbom_env(in self) -> ZicbomEnv {
+        self.env
+    }
+
+    // Barrier instructions executed so far, in order.
+    pub fn barriers(in self) -> ChunkSeq[BarrierInst] {
+        let mut all: ChunkSeq[BarrierInst] = ChunkSeq::new();
+        all.extend(in self.barriers.as_slice());
+        all
+    }
+
+    pub fn in_flight(in self) -> u64 {
+        let mut busy: u64 = 0;
+        for c in self.channels {
+            match c {
+                Channel::ChIdle => {},
+                _ => busy = busy +% 1,
+            }
+        }
+        busy
+    }
+
+    pub fn descriptor(in self, slot: u64) -> Option[SgDmaDescWire] {
+        self.ring.try_get(slot)
+    }
+
+    // The device's DMA windows (from `Platform::dma_windows`). Fixed while
+    // transfers are outstanding.
+    pub fn set_dma_windows(inout self, in windows: Slice[DmaWindow]) -> () eff [Fail[DmaError]] {
+        let busy = self.in_flight();
+        if busy != 0 {
+            Fail::raise(DmaError::DmaTransfersInFlight(busy));
+        }
+        let mut copied: ChunkSeq[DmaWindow] = ChunkSeq::new();
+        copied.extend(in windows);
+        self.windows = copied;
+        self.restricted = true;
+    }
+
+    // The bus address the device uses for `[phys, phys + len)`.
+    pub fn bus_address(in self, phys: u64, len: u64) -> u64 eff [Fail[DmaError]] {
+        if !self.restricted {
+            return phys;
+        }
+        if len > U64_MAX -% phys {
+            Fail::raise(DmaError::DmaRegionOverflow);
+        }
+        let end = phys +% len;
+        for w in self.windows {
+            let top = if w.size > U64_MAX -% w.cpu_addr {
+                U64_MAX
+            } else {
+                w.cpu_addr +% w.size
+            };
+            if phys >= w.cpu_addr && end <= top {
+                let offset = phys -% w.cpu_addr;
+                if offset > U64_MAX -% w.dma_addr {
+                    Fail::raise(DmaError::DmaRegionOverflow);
+                }
+                return w.dma_addr +% offset;
+            }
+        }
+        Fail::raise(DmaError::DmaNotAddressable { phys, len })
+    }
+
+    // The privilege and `envcfg` state the driver issuing the barriers runs
+    // with (M-mode unless set). A receive's completion sequence is validated
+    // against it at submission, so it is fixed while transfers are
+    // outstanding.
+    pub fn set_zicbom_env(inout self, env: ZicbomEnv) -> () eff [Fail[DmaError]] {
+        let busy = self.in_flight();
+        if busy != 0 && !env.same_as(self.env) {
+            Fail::raise(DmaError::DmaTransfersInFlight(busy));
+        }
+        self.env = env;
+    }
+
+    fn check_env(in self, in seq: ChunkSeq[BarrierInst]) -> () eff [Fail[DmaError]] {
+        for inst in seq {
+            let _ = self.env.effective(inst);
+        }
+    }
+
+    fn sequence(in self, phase: DmaPhase, phys: u64, len: u64) -> ChunkSeq[BarrierInst]
+        eff [Fail[DmaError]] {
+        match self.coherence {
+            DmaCoherence::DmaZicbom { block_bytes } =>
+                zicbom_barriers(phase, phys, len, block_bytes),
+            DmaCoherence::DmaSifiveCcache { flush64, line_bytes } =>
+                ccache_barriers(phase, phys, len, flush64, line_bytes),
+            DmaCoherence::DmaArmNonCoherent =>
+                line_barriers(self.arch, phase, phys, len, self.line),
+            // Ordering only: the region is checked without listing its lines.
+            DmaCoherence::DmaCoherent => {
+                if len == 0 {
+                    Fail::raise(DmaError::DmaEmptyBuffer);
+                }
+                if len > U64_MAX -% phys {
+                    Fail::raise(DmaError::DmaRegionOverflow);
+                }
+                let mut seq: ChunkSeq[BarrierInst] = ChunkSeq::new();
+                match self.arch {
+                    Arch::ArchX86_64 => {},
+                    Arch::ArchRiscv64 => seq.push(BarrierInst::BarFence),
+                    Arch::ArchAarch64 => seq.push(BarrierInst::BarDsbSy),
+                }
+                seq
+            },
+        }
+    }
+
+    // Everything a submission checks before the device may own the buffer,
+    // including the sequence that will run after a receive.
+    fn plan(in self, channel: u64, region: DmaRegion, direction: Direction) -> Plan
+        eff [Fail[DmaError]] {
+        match self.channels.try_get(channel) {
+            Option::None => Fail::raise(DmaError::DmaNoSuchChannel(channel)),
+            Option::Some(c) => match c {
+                Channel::ChIdle => {},
+                _ => Fail::raise(DmaError::DmaChannelBusy(channel)),
+            },
+        }
+        if region.len > DESC_MAX_BYTE_LEN {
+            Fail::raise(DmaError::DmaLengthTooWide(region.len));
+        }
+        let bus = self.bus_address(region.phys, region.len);
+        let seq = self.sequence(DmaPhase::PhaseBeforeDevice, region.phys, region.len);
+        self.check_env(in seq);
+        match direction {
+            Direction::FromDevice => {
+                let after = self.sequence(DmaPhase::PhaseAfterDeviceWrite, region.phys, region.len);
+                self.check_env(in after);
+            },
+            Direction::ToDevice => {},
+        }
+        Plan { bus, seq }
+    }
+
+    fn try_plan(
+        in self,
+        channel: u64,
+        region: DmaRegion,
+        direction: Direction,
+    ) -> Result[Plan, DmaError] {
+        handle Fail[DmaError] in {
+            Result::Ok[Plan, DmaError](self.plan(channel, region, direction))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[Plan, DmaError](e),
+        }
+    }
+
+    pub fn submit_rx[B: DmaBuffer](
+        inout self,
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        channel: u64,
+        sink buf: B,
+    ) -> Submitted[B] {
+        self.submit(inout ledger, channel, sink buf, Direction::FromDevice)
+    }
+
+    pub fn submit_tx[B: DmaBuffer](
+        inout self,
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        channel: u64,
+        sink buf: B,
+    ) -> Submitted[B] {
+        self.submit(inout ledger, channel, sink buf, Direction::ToDevice)
+    }
+
+    fn submit[B: DmaBuffer](
+        inout self,
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        channel: u64,
+        sink buf: B,
+        direction: Direction,
+    ) -> Submitted[B] {
+        let region = buf.dma_region();
+        match self.try_plan(channel, region, direction) {
+            Result::Err(error) => Submitted::DmaRejected { buf, error },
+            Result::Ok(plan) => {
+                let slot = free_slot(in self.slot_busy.as_slice(), self.next_slot);
+                if slot >= self.slot_busy.len() {
+                    return Submitted::DmaRejected { buf, error: DmaError::DmaRingFull };
+                }
+                let _ = self.slot_busy.try_set(slot, true);
+                let after = slot +% 1;
+                self.next_slot = if after >= self.ring.len() { 0 } else { after };
+                let flags = match direction {
+                    Direction::FromDevice => DESC_FLAG_DEVICE_WRITES,
+                    Direction::ToDevice => 0,
+                };
+                let _ = self.ring.try_set(
+                    slot,
+                    SgDmaDescWire { phys_addr: plan.bus, byte_len: region.len, flags, next_idx: 0 },
+                );
+                // The descriptor and buffer are visible before the doorbell.
+                self.barriers.extend(in plan.seq.as_slice());
+                let _ = self.channels
+                    .try_set(channel, Channel::ChBusy { slot, capacity: region.len });
+                ledger.open(OwnerKind::OwnDmaTransfer);
+                Submitted::DmaStarted(
+                    DmaTransfer {
+                        engine: self.id,
+                        ledger: ledger.id(),
+                        channel,
+                        desc_slot: slot,
+                        buf,
+                        direction,
+                    },
+                )
+            },
+        }
+    }
+
+    // The modelled device finishes `channel` having moved `bytes`, or
+    // faulting with `fault`.
+    pub fn device_complete(
+        inout self.{channels},
+        channel: u64,
+        bytes: u64,
+        fault: Option[u64],
+    ) -> () eff [Fail[DmaError]] {
+        let busy = match self.channels.try_get(channel) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(DmaError::DmaNotInFlight(channel)),
+        };
+        match busy {
+            Channel::ChBusy { slot, capacity } => {
+                let status = match fault {
+                    Option::Some(code) => DmaStatus::DmaFailed(DmaError::DmaDeviceFault(code)),
+                    Option::None => if bytes > capacity {
+                        DmaStatus::DmaFailed(
+                            DmaError::DmaDeviceOverrun { reported: bytes, capacity },
+                        )
+                    } else {
+                        DmaStatus::DmaMoved(bytes)
+                    },
+                };
+                let _ = self.channels.try_set(channel, Channel::ChDone { slot, status });
+            },
+            _ => Fail::raise(DmaError::DmaNotInFlight(channel)),
+        }
+    }
+
+    // If the device finished, the status and the buffer (after the post-DMA
+    // invalidation of a receive); otherwise the transfer back.
+    pub fn poll_complete[B: DmaBuffer](
+        inout self,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
+        sink xfer: DmaTransfer[B],
+    ) -> Polled[B] {
+        if xfer.engine != self.id || xfer.ledger != ledger.id() {
+            return Polled::DmaPending { xfer, error: DmaError::DmaForeignTransfer };
+        }
+        let done = match self.channels.try_get(xfer.channel) {
+            Option::Some(c) => match c {
+                Channel::ChDone { slot, status } => if slot == xfer.desc_slot {
+                    Option::Some(status)
+                } else {
+                    Option::None
+                },
+                _ => Option::None,
+            },
+            Option::None => Option::None,
+        };
+        match done {
+            Option::None => Polled::DmaPending { xfer, error: DmaError::DmaNotComplete },
+            Option::Some(status) => {
+                let DmaTransfer { engine: _, ledger: _, channel, desc_slot, buf, direction } = xfer;
+                let _ = self.slot_busy.try_set(desc_slot, false);
+                match direction {
+                    Direction::FromDevice => {
+                        let region = buf.dma_region();
+                        self.run_after(region);
+                    },
+                    Direction::ToDevice => {},
+                }
+                let _ = self.channels.try_set(channel, Channel::ChIdle);
+                ledger.discharge(OwnerKind::OwnDmaTransfer);
+                Polled::DmaFinished { status, buf }
+            },
+        }
+    }
+
+    // The invalidation after a receive. Its sequence was accepted at
+    // submission, so it cannot fail.
+    fn run_after(inout self, region: DmaRegion) {
+        match self.try_after(region) {
+            Result::Ok(seq) => self.barriers.extend(in seq.as_slice()),
+            Result::Err(_) => {},
+        }
+    }
+
+    fn try_after(in self, region: DmaRegion) -> Result[ChunkSeq[BarrierInst], DmaError] {
+        handle Fail[DmaError] in {
+            Result::Ok[ChunkSeq[BarrierInst], DmaError](
+                self.sequence(DmaPhase::PhaseAfterDeviceWrite, region.phys, region.len),
+            )
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[ChunkSeq[BarrierInst], DmaError](e),
+        }
+    }
+}

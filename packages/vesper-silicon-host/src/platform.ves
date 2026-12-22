@@ -1,0 +1,2472 @@
+// What the hardware models take from a devicetree: memory banks and
+// reservations, harts, interrupt controllers and lines, the PLIC, CLINT,
+// ACLINT, APLIC, IMSIC and SiFive cache controller blocks, and the DMA and
+// MSI routing of each device.
+use self::error::{
+    DtbError,
+    MemRange,
+    is_text,
+    push_dec,
+    push_hex,
+    push_hex_byte,
+    push_quoted,
+    push_text,
+    text_copy,
+    text_of,
+    ASCII_CASE_DELTA,
+};
+use self::tree::{
+    DeviceTree,
+    DmaWindow,
+    PCI_ADDRESS_CELLS,
+    fits_u64,
+    join_cells,
+    parse_tree,
+    remainder,
+    word,
+    words_copy,
+};
+
+pub const PAGE_BYTES: u64 = 4096;
+const PAGE_SHIFT: u64 = 12;
+const MAX_RESERVATIONS: u64 = 1024;
+// Local interrupt causes of supervisor and machine external interrupts.
+pub const SEIP: u64 = 9;
+pub const MEIP: u64 = 11;
+pub const APLIC_MAX_SOURCES: u64 = 1023;
+pub const IMSIC_MIN_IDS: u64 = 63;
+pub const IMSIC_MAX_IDS: u64 = 2047;
+const IMSIC_IDS_PER_WORD: u64 = 64;
+pub const IMSIC_PAGE: u64 = 0x1000;
+pub const CCACHE_FLUSH64: u64 = 0x200;
+const CCACHE_REG64_BYTES: u64 = 8;
+// PCI `phys.hi` bus, device and function fields.
+const PCI_PHYS_HI_BUS_SHIFT: u64 = 16;
+const PCI_PHYS_HI_DEVICE_SHIFT: u64 = 11;
+const PCI_PHYS_HI_FUNCTION_SHIFT: u64 = 8;
+const PCI_BUSES: u64 = 256;
+const PCI_DEVICES: u64 = 32;
+const PCI_FUNCTIONS: u64 = 8;
+const PCI_INTX_PINS: u64 = 4;
+// Requester ID fields: `bus << 8 | device << 3 | function`.
+const PCI_RID_BUS_SHIFT: u64 = 8;
+const PCI_RID_DEVICE_SHIFT: u64 = 3;
+const PCI_MAX_RID: u64 = 0xffff;
+// An `msi-map` entry is the rid base, the controller's phandle, the MSI base
+// and the length; an APLIC delegation is the child's phandle and its first and
+// last source.
+const MSI_MAP_ENTRY_CELLS: u64 = 4;
+const MSI_MAP_PHANDLE_CELL: u64 = 1;
+const MSI_MAP_BASE_CELL: u64 = 2;
+const MSI_MAP_LENGTH_CELL: u64 = 3;
+const APLIC_DELEGATION_CELLS: u64 = 3;
+const DELEGATION_FIRST_CELL: u64 = 1;
+const DELEGATION_LAST_CELL: u64 = 2;
+const PLIC_MAX_SOURCES: u64 = 1023;
+// RISC-V hart-local interrupt causes (`mip` is 64 bits wide).
+const RISCV_CAUSES: u64 = 64;
+// A controller output the tree marks as not for this software.
+pub const HIDDEN_CAUSE: u64 = 0xffff_ffff;
+const IRQ_TYPE_SENSE_MASK: u64 = 0xf;
+const IRQ_TYPE_NONE: u64 = 0;
+const IRQ_TYPE_EDGE_RISING: u64 = 1;
+const IRQ_TYPE_EDGE_FALLING: u64 = 2;
+const IRQ_TYPE_LEVEL_HIGH: u64 = 4;
+const IRQ_TYPE_LEVEL_LOW: u64 = 8;
+const SPECIFIER_FLAGS_CELL: u64 = 1;
+const GIC_SPECIFIER_CELLS: u64 = 3;
+const GIC_FLAGS_CELL: u64 = 2;
+const GIC_NUMBER_CELL: u64 = 1;
+const GIC_SPI: u64 = 0;
+const GIC_PPI: u64 = 1;
+const GIC_SPI_BASE: u64 = 32;
+const GIC_SPI_COUNT: u64 = 988;
+const GIC_PPI_BASE: u64 = 16;
+const GIC_PPI_COUNT: u64 = 16;
+// An ACLINT MTIMER's `reg` regions are MTIME, then the MTIMECMP array.
+const ACLINT_MTIMER_REGIONS: u64 = 2;
+const IMSIC_MAX_GUEST_INDEX_BITS: u64 = 7;
+const IMSIC_MAX_HART_INDEX_BITS: u64 = 15;
+const IMSIC_MAX_GROUP_INDEX_BITS: u64 = 7;
+pub const IMSIC_MIN_GROUP_INDEX_SHIFT: u64 = 24;
+const IMSIC_MAX_GROUP_INDEX_SHIFT: u64 = 55;
+const U32_MAX: u64 = 0xffff_ffff;
+const U64_MAX: u64 = 0xffff_ffff_ffff_ffff;
+const WORD_BITS: u64 = 32;
+
+pub copy enum Arch {
+    ArchX86_64,
+    ArchAarch64,
+    ArchRiscv64,
+}
+
+// How a device's DMA interacts with the CPU caches.
+pub copy enum DmaCoherence {
+    // Hardware keeps caches coherent; only ordering barriers are needed.
+    DmaCoherent,
+    // RISC-V non-coherent DMA maintained with Zicbom on blocks of this size.
+    DmaZicbom {
+        block_bytes: u64,
+    },
+    // Arm non-coherent DMA (`DC CVAC` / `DC IVAC`).
+    DmaArmNonCoherent,
+    // RISC-V non-coherent DMA maintained through a SiFive cache controller's
+    // FLUSH64 register.
+    DmaSifiveCcache {
+        flush64: u64,
+        line_bytes: u64,
+    },
+}
+
+pub enum ReservationSource {
+    // The header's memory reservation block.
+    FromMemReserve,
+    // A `/reserved-memory` child with a fixed `reg`, by path.
+    FromNode {
+        path: String,
+        no_map: bool,
+    },
+    // A `/reserved-memory` child with `size` and no `reg`, placed top-down.
+    FromDynamic {
+        path: String,
+        no_map: bool,
+    },
+}
+
+pub struct Reservation {
+    pub range: MemRange,
+    pub source: ReservationSource,
+}
+
+pub copy enum ControllerKind {
+    // The hart-local controller of the hart with this id.
+    CtlHartIntc {
+        hart: u64,
+    },
+    // A PLIC with sources 1..=ndev.
+    CtlPlic {
+        ndev: u64,
+    },
+    CtlGic {
+        v3: bool,
+    },
+    // An APLIC domain with sources 1..=sources.
+    CtlAplic {
+        sources: u64,
+    },
+    // An IMSIC with identities 1..=ids; it receives MSIs, not wired lines.
+    CtlImsic {
+        ids: u64,
+    },
+}
+
+pub struct Controller {
+    pub node: u64,
+    pub path: String,
+    pub phandle: Option[u64],
+    pub kind: ControllerKind,
+}
+
+// One device interrupt, resolved to its controller's global number.
+pub struct IrqLine {
+    pub device: String,
+    pub controller: String,
+    pub number: u64,
+    pub specifier: ChunkSeq[u64],
+}
+
+pub struct Hart {
+    pub path: String,
+    pub id: u64,
+    pub isa: Option[String],
+    pub isa_base: Option[String],
+    pub isa_extensions: Option[ChunkSeq[String]],
+    pub cbom_block_bytes: Option[u64],
+}
+
+// The `cbom` block size of hart `h`, which must have Zicbom, or what it lacks.
+fn hart_block(in h: Hart) -> Result[u64, String] {
+    let mut detail = text_copy(in h.path);
+    if !h.has_extension(in "zicbom") {
+        push_text(inout detail, in " lacks Zicbom (");
+        push_isa(inout detail, in h);
+        push_text(inout detail, in ")");
+        return Result::Err[u64, String](detail);
+    }
+    let b = match h.cbom_block_bytes {
+        Option::Some(v) => v,
+        Option::None => {
+            push_text(inout detail, in " has no riscv,cbom-block-size");
+            return Result::Err[u64, String](detail);
+        },
+    };
+    if !is_power_of_two(b) {
+        push_text(inout detail, in " cbom block size ");
+        push_dec(inout detail, b);
+        return Result::Err[u64, String](detail);
+    }
+    Result::Ok[u64, String](b)
+}
+
+// What hart `h` says it implements.
+fn push_isa(inout detail: String, in h: Hart) {
+    match h.isa_extensions {
+        Option::Some(list) => {
+            push_text(inout detail, in "riscv,isa-extensions = [");
+            let mut first = true;
+            for e in list.as_slice() {
+                if !first {
+                    push_text(inout detail, in ", ");
+                }
+                first = false;
+                push_quoted(inout detail, in e.as_bytes());
+            }
+            push_text(inout detail, in "]");
+        },
+        Option::None => {
+            push_text(inout detail, in "riscv,isa = ");
+            match h.isa {
+                Option::Some(isa) => push_quoted(inout detail, in isa.as_bytes()),
+                Option::None => push_text(inout detail, in "\"\""),
+            }
+        },
+    }
+}
+
+// Where one output of a RISC-V platform controller lands. `cause` is None
+// for an output the tree marks 0xffffffff.
+pub copy struct HartTarget {
+    pub hart: u64,
+    pub cause: Option[u64],
+}
+
+pub struct PlicInfo {
+    pub path: String,
+    pub base: u64,
+    pub size: u64,
+    pub ndev: u64,
+    pub contexts: ChunkSeq[HartTarget],
+}
+
+pub copy enum ClintKind {
+    // SiFive CLINT: MSIP at 4*k, MTIMECMP at 0x4000 + 8*k, MTIME at 0xbff8.
+    ClintSifive,
+    ClintMswi,
+    ClintSswi,
+    ClintMtimer,
+}
+
+pub struct ClintInfo {
+    pub path: String,
+    pub kind: ClintKind,
+    pub regs: ChunkSeq[MemRange],
+    pub targets: ChunkSeq[HartTarget],
+}
+
+pub copy enum Trigger {
+    TrigEdgeRising,
+    TrigEdgeFalling,
+    TrigLevelHigh,
+    TrigLevelLow,
+    // Flags 0: the binding leaves the type to the driver.
+    TrigUnspecified,
+}
+
+pub struct AplicDelegation {
+    pub child: String,
+    pub first: u64,
+    pub last: u64,
+}
+
+pub struct AplicInfo {
+    pub path: String,
+    pub base: u64,
+    pub size: u64,
+    pub sources: u64,
+    // Direct delivery: the IDC of index k is the k-th entry.
+    pub idcs: ChunkSeq[HartTarget],
+    // MSI delivery: the IMSIC that `msi-parent` names.
+    pub msi_parent: Option[String],
+    pub children: ChunkSeq[String],
+    pub delegations: ChunkSeq[AplicDelegation],
+    // The domain whose `riscv,children` lists this one.
+    pub parent: Option[String],
+}
+
+pub struct ImsicInfo {
+    pub path: String,
+    pub regs: ChunkSeq[MemRange],
+    pub ids: u64,
+    pub guest_index_bits: u64,
+    pub hart_index_bits: u64,
+    pub group_index_bits: u64,
+    pub group_index_shift: u64,
+    pub targets: ChunkSeq[HartTarget],
+    // Physical address of file k (guest 0).
+    pub files: ChunkSeq[u64],
+}
+
+pub struct CcacheInfo {
+    pub path: String,
+    pub base: u64,
+    pub size: u64,
+    pub line_bytes: u64,
+    pub sets: Option[u64],
+    pub cache_bytes: Option[u64],
+    // The FLUSH64 register, when non-coherent DMA relies on it (JH7100).
+    pub dma_flush64: Option[u64],
+}
+
+pub struct MsiMapEntry {
+    pub rid_base: u64,
+    pub controller: String,
+    pub msi_base: u64,
+    pub length: u64,
+}
+
+pub struct MsiMap {
+    pub entries: ChunkSeq[MsiMapEntry],
+    pub mask: u64,
+}
+
+// Where a PCI function's MSIs go.
+pub struct MsiRoute {
+    pub controller: String,
+    pub device_id: u64,
+    // The node whose `msi-map` or `msi-parent` decided it.
+    pub via: String,
+}
+
+// 4 KiB frames `[base_pfn, base_pfn + count)`.
+pub copy struct FrameRange {
+    pub base_pfn: u64,
+    pub count: u64,
+}
+
+pub struct Platform {
+    pub arch: Arch,
+    // Enabled memory banks, sorted, non-overlapping.
+    pub memory: ChunkSeq[MemRange],
+    pub reservations: ChunkSeq[Reservation],
+    pub harts: ChunkSeq[Hart],
+    pub controllers: ChunkSeq[Controller],
+    pub irq_lines: ChunkSeq[IrqLine],
+    pub plics: ChunkSeq[PlicInfo],
+    pub clints: ChunkSeq[ClintInfo],
+    pub aplics: ChunkSeq[AplicInfo],
+    pub imsics: ChunkSeq[ImsicInfo],
+    pub ccaches: ChunkSeq[CcacheInfo],
+    pub tree: DeviceTree,
+}
+
+fn string_of(in s: Str) -> String {
+    text_of(in s.as_bytes())
+}
+
+pub fn strings_have(in list: ChunkSeq[String], in want: Str) -> bool {
+    for s in list {
+        if is_text(in s, in want) {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with(in s: Str, in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    let b = s.as_bytes();
+    p.len() <= b.len() && p.eq(in b[0..p.len()])
+}
+
+fn joined_bytes(in list: Slice[String]) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let mut first = true;
+    for s in list {
+        if !first {
+            bytes.push(b',');
+        }
+        first = false;
+        bytes.extend(in s.as_bytes());
+    }
+    bytes
+}
+
+// The strings separated by commas.
+fn join_strings(in list: Slice[String]) -> String {
+    let bytes = joined_bytes(in list);
+    text_of(in bytes.as_slice())
+}
+
+fn optional_copy(in s: Option[String]) -> Option[String] {
+    match s {
+        Option::Some(v) => Option::Some(text_copy(in v)),
+        Option::None => Option::None,
+    }
+}
+
+fn present(in s: Option[String]) -> bool {
+    match s {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn range_end(r: MemRange) -> Option[u64] {
+    checked_add_u64(r.base, r.size)
+}
+
+fn end_or_max(r: MemRange) -> u64 {
+    match range_end(r) {
+        Option::Some(e) => e,
+        Option::None => U64_MAX,
+    }
+}
+
+fn overlap(a: MemRange, b: MemRange) -> bool {
+    a.base < end_or_max(b) && b.base < end_or_max(a)
+}
+
+fn range_after(a: MemRange, b: MemRange) -> bool {
+    if a.base != b.base {
+        return a.base > b.base;
+    }
+    a.size > b.size
+}
+
+// Inserts into ranges kept sorted by (base, size).
+fn insert_range(inout ranges: ChunkSeq[MemRange], r: MemRange) {
+    ranges.push(r);
+    let mut i = ranges.len() -% 1;
+    while i != 0 {
+        let before = match ranges.try_get(i -% 1) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if !range_after(before, r) {
+            break;
+        }
+        let _ = ranges.try_set(i, before);
+        let _ = ranges.try_set(i -% 1, r);
+        i = i -% 1;
+    }
+}
+
+fn is_power_of_two(x: u64) -> bool {
+    x != 0 && (x & (x -% 1)) == 0
+}
+
+fn page_floor(x: u64) -> u64 {
+    x >> PAGE_SHIFT
+}
+
+fn page_ceil(x: u64) -> u64 {
+    page_floor(x) +% (if (x & (PAGE_BYTES - 1)) != 0 { 1 } else { 0 })
+}
+
+// Refuses a bus number wider than the eight bits a requester ID gives it.
+fn check_bus(bus: u64) -> () eff [Fail[DtbError]] {
+    if bus >= PCI_BUSES {
+        let mut detail = String::new();
+        push_text(inout detail, in "PCI bus ");
+        push_dec(inout detail, bus);
+        push_text(inout detail, in " does not exist");
+        Fail::raise(DtbError::DtBadInterruptSpecifier { node: String::new(), detail });
+    }
+}
+
+// The PCI requester ID `bus << 8 | device << 3 | function`.
+pub fn requester_id(bus: u64, device: u64, function: u64) -> u64 eff [Fail[DtbError]] {
+    check_bus(bus);
+    if device >= PCI_DEVICES || function >= PCI_FUNCTIONS {
+        let mut detail = String::new();
+        push_text(inout detail, in "PCI ");
+        push_hex_byte(inout detail, bus);
+        push_text(inout detail, in ":");
+        push_hex_byte(inout detail, device);
+        push_text(inout detail, in ".");
+        push_dec(inout detail, function);
+        push_text(inout detail, in " does not exist");
+        Fail::raise(DtbError::DtBadInterruptSpecifier { node: String::new(), detail });
+    }
+    ((bus <<% PCI_RID_BUS_SHIFT) | (device <<% PCI_RID_DEVICE_SHIFT)) | function
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' {
+        c +% ASCII_CASE_DELTA
+    } else {
+        c
+    }
+}
+
+fn same_ignoring_case(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    for c in a {
+        match b.try_get(i) {
+            Option::Some(d) => {
+                if lower(c) != lower(d) {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn all_digits(in s: Slice[u8]) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    for c in s {
+        if c < b'0' || c > b'9' {
+            return false;
+        }
+    }
+    true
+}
+
+// A version suffix: digits, or digits `p` digits.
+fn is_version(in s: Slice[u8]) -> bool {
+    let n = s.len();
+    let mut i: u64 = 0;
+    for c in s {
+        if c == b'p' {
+            return all_digits(in s[0..i]) && all_digits(in s[i +% 1..n]);
+        }
+        i = i +% 1;
+    }
+    all_digits(in s)
+}
+
+// Whether one `_`-separated extension is `ext`, with an optional version.
+fn names_extension(in part: Slice[u8], in ext: Slice[u8]) -> bool {
+    let n = part.len();
+    let e = ext.len();
+    if n < e {
+        return false;
+    }
+    if !ext.eq(in part[0..e]) {
+        return false;
+    }
+    n == e || is_version(in part[e..n])
+}
+
+// Whether a `riscv,isa` string (`rv64imafdc_zicbom_...`) names `ext`.
+pub fn isa_has_extension(in isa: Str, in ext: Str) -> bool {
+    let mut low: ChunkSeq[u8] = ChunkSeq::new();
+    for c in isa.as_bytes() {
+        low.push(lower(c));
+    }
+    let n = low.len();
+    let rv = match (low.try_get(0), low.try_get(1)) {
+        (Option::Some(r), Option::Some(v)) => r == b'r' && v == b'v',
+        _ => false,
+    };
+    if !rv {
+        return false;
+    }
+    let want = ext.as_bytes();
+    let mut start: u64 = 0;
+    let mut index: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        let at_end = i == n;
+        let sep = match low.try_get(i) {
+            Option::Some(c) => c == b'_',
+            Option::None => true,
+        };
+        if at_end || sep {
+            if index != 0 && names_extension(in low[start..i], in want) {
+                return true;
+            }
+            if at_end {
+                return false;
+            }
+            index = index +% 1;
+            start = i +% 1;
+        }
+        i = i +% 1;
+    }
+}
+
+impl Hart {
+    // Whether the hart implements `ext`, from `riscv,isa-extensions` when it
+    // has them, else from `riscv,isa`.
+    pub fn has_extension(in self, in ext: Str) -> bool {
+        match self.isa_extensions {
+            Option::Some(list) => {
+                for e in list {
+                    if same_ignoring_case(in e.as_bytes(), in ext.as_bytes()) {
+                        return true;
+                    }
+                }
+                false
+            },
+            Option::None => {
+                match self.isa {
+                    Option::Some(isa) => isa_has_extension(in isa.as_str(), in ext),
+                    Option::None => false,
+                }
+            },
+        }
+    }
+}
+
+impl ImsicInfo {
+    // Whether these are S-level files.
+    pub fn supervisor(in self) -> bool {
+        for t in self.targets {
+            match t.cause {
+                Option::Some(c) => {
+                    if c == SEIP {
+                        return true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        false
+    }
+
+    // The file address of `hart`'s file, guest `guest` (0 is its own).
+    pub fn file_of(in self, hart: u64, guest: u64) -> Option[u64] {
+        if guest >= (1u64 <<% wrapping_u32(self.guest_index_bits)) {
+            return Option::None;
+        }
+        let mut k: u64 = 0;
+        for t in self.targets {
+            if t.hart == hart {
+                return Option::Some(word(in self.files.as_slice(), k) +% (guest *% IMSIC_PAGE));
+            }
+            k = k +% 1;
+        }
+        Option::None
+    }
+}
+
+// Whether the node has `device_type = "cpu"`; a malformed value is not one.
+fn is_cpu(in tree: DeviceTree, id: u64) -> bool {
+    handle Fail[DtbError] in {
+        tree.prop_is(id, in "device_type", in "cpu")
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+fn detect_arch(in compat: ChunkSeq[String]) -> Arch eff [Fail[DtbError]] {
+    if strings_have(in compat, in "riscv") {
+        return Arch::ArchRiscv64;
+    }
+    for c in compat {
+        if starts_with(in c.as_str(), in "arm,cortex-a")
+            || starts_with(in c.as_str(), in "arm,armv8")
+            || starts_with(in c.as_str(), in "arm,neoverse")
+        {
+            return Arch::ArchAarch64;
+        }
+    }
+    Fail::raise(DtbError::DtUnknownArch(join_strings(in compat.as_slice())))
+}
+
+fn first_base(in ranges: Slice[MemRange]) -> u64 {
+    match ranges.try_get(0) {
+        Option::Some(r) => r.base,
+        Option::None => 0,
+    }
+}
+
+fn lowercase_name(in e: Str) -> bool {
+    let b = e.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    for c in b {
+        if !((c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_hart(in tree: DeviceTree, c: u64) -> Hart eff [Fail[DtbError]] {
+    let regs = tree.reg(c);
+    let id = first_base(in regs.as_slice());
+    let isa_extensions = match tree.prop_strings(c, in "riscv,isa-extensions") {
+        Option::None => Option::None,
+        Option::Some(list) => {
+            for e in list {
+                if !lowercase_name(in e.as_str()) {
+                    let mut detail = String::new();
+                    push_quoted(inout detail, in e.as_bytes());
+                    push_text(inout detail, in " is not a lowercase extension name");
+                    Fail::raise(tree.bad(c, in "riscv,isa-extensions", in detail));
+                }
+            }
+            Option::Some(list)
+        },
+    };
+    if id > U32_MAX {
+        Fail::raise(DtbError::DtAddressOverflow(tree.path(c)));
+    }
+    Hart {
+        path: tree.path(c),
+        id,
+        isa: tree.prop_str(c, in "riscv,isa"),
+        isa_base: tree.prop_str(c, in "riscv,isa-base"),
+        isa_extensions,
+        cbom_block_bytes: tree.prop_u32(c, in "riscv,cbom-block-size"),
+    }
+}
+
+// Adds the non-empty `reg` ranges of node `id`. A `for` over a call inside
+// another loop would leave the linear checks of every package that depends on
+// this one unrun.
+fn insert_regions(inout memory: ChunkSeq[MemRange], in tree: DeviceTree, id: u64)
+    eff [Fail[DtbError]] {
+    for r in tree.reg_translated(id) {
+        if r.size > 0 {
+            insert_range(inout memory, r);
+        }
+    }
+}
+
+fn read_memory(in tree: DeviceTree) -> ChunkSeq[MemRange] eff [Fail[DtbError]] {
+    let mut memory: ChunkSeq[MemRange] = ChunkSeq::new();
+    let n = tree.node_count();
+    for id in 0..n {
+        if tree.prop_is(id, in "device_type", in "memory") && tree.enabled(id) {
+            insert_regions(inout memory, in tree, id);
+        }
+    }
+    let count = memory.len();
+    let mut i: u64 = 1;
+    while i < count {
+        match (memory.try_get(i -% 1), memory.try_get(i)) {
+            (Option::Some(a), Option::Some(b)) => {
+                if overlap(a, b) {
+                    Fail::raise(DtbError::DtOverlappingMemory { a, b });
+                }
+            },
+            _ => {},
+        }
+        i = i +% 1;
+    }
+    memory
+}
+
+// The enabled `/reserved-memory` children with `size` and no `reg`.
+fn dynamic_children(in tree: DeviceTree) -> ChunkSeq[u64] eff [Fail[DtbError]] {
+    let mut dynamic: ChunkSeq[u64] = ChunkSeq::new();
+    match tree.find(in "/reserved-memory") {
+        Option::Some(rm) => {
+            let kids = tree.child_count(rm);
+            for k in 0..kids {
+                let c = tree.child(rm, k);
+                if tree.enabled(c)
+                    && tree.reg_translated(c).is_empty()
+                    && tree.has_prop(c, in "size")
+                {
+                    dynamic.push(c);
+                }
+            }
+        },
+        Option::None => {},
+    }
+    dynamic
+}
+
+// Appends one reservation for each `reg` range of node `c`.
+fn push_node_reservations(inout reservations: ChunkSeq[Reservation], in tree: DeviceTree, c: u64)
+    eff [Fail[DtbError]] {
+    for range in tree.reg_translated(c) {
+        reservations.push(Reservation {
+            range,
+            source: ReservationSource::FromNode {
+                path: tree.path(c),
+                no_map: tree.has_prop(c, in "no-map"),
+            },
+        });
+    }
+}
+
+// Static regions first, then the dynamic ones in tree order, each avoiding
+// everything placed before it.
+fn read_reservations(in tree: DeviceTree, in memory: ChunkSeq[MemRange]) -> ChunkSeq[Reservation]
+    eff [Fail[DtbError]] {
+    let mut reservations: ChunkSeq[Reservation] = ChunkSeq::new();
+    let header = tree.reserve_count();
+    for i in 0..header {
+        let range = MemRange { base: tree.reserve_base(i), size: tree.reserve_size(i) };
+        reservations.push(Reservation { range, source: ReservationSource::FromMemReserve });
+    }
+    for r in reservations {
+        if range_end(r.range).is_none() {
+            Fail::raise(DtbError::DtAddressOverflow(string_of(in "/memreserve/")));
+        }
+    }
+    match tree.find(in "/reserved-memory") {
+        Option::Some(rm) => {
+            let kids = tree.child_count(rm);
+            for k in 0..kids {
+                let c = tree.child(rm, k);
+                if !tree.enabled(c) {
+                    continue;
+                }
+                push_node_reservations(inout reservations, in tree, c);
+            }
+        },
+        Option::None => {},
+    }
+    let dynamic = dynamic_children(in tree);
+    if (reservations.len() +% dynamic.len()) > MAX_RESERVATIONS {
+        Fail::raise(DtbError::DtTooManyReservations);
+    }
+    for c in dynamic {
+        let range = place_dynamic(in tree, c, in memory, in reservations);
+        reservations.push(Reservation {
+            range,
+            source: ReservationSource::FromDynamic {
+                path: tree.path(c),
+                no_map: tree.has_prop(c, in "no-map"),
+            },
+        });
+    }
+    reservations
+}
+
+// The value of a `/reserved-memory` child's `size` or `alignment`.
+fn size_property(in tree: DeviceTree, node: u64, in name: Str, s: u64) -> Option[u64]
+    eff [Fail[DtbError]] {
+    let c = match tree.prop_cells(node, in name) {
+        Option::Some(c) => c,
+        Option::None => return Option::None,
+    };
+    if c.len() != s {
+        let mut detail = String::new();
+        push_dec(inout detail, c.len());
+        push_text(inout detail, in " cells, expected ");
+        push_dec(inout detail, s);
+        Fail::raise(tree.bad(node, in name, in detail));
+    }
+    match fits_u64(join_cells(in c.as_slice(), 0, c.len())) {
+        Option::Some(v) => Option::Some(v),
+        Option::None => Fail::raise(DtbError::DtAddressOverflow(tree.path(node))),
+    }
+}
+
+// Inserts into intervals kept sorted by (lo, hi).
+fn insert_span(inout spans: ChunkSeq[MemSpan], s: MemSpan) {
+    spans.push(s);
+    let mut i = spans.len() -% 1;
+    while i != 0 {
+        let before = match spans.try_get(i -% 1) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if !(before.lo > s.lo || (before.lo == s.lo && before.hi > s.hi)) {
+            break;
+        }
+        let _ = spans.try_set(i, before);
+        let _ = spans.try_set(i -% 1, s);
+        i = i -% 1;
+    }
+}
+
+// Inserts into intervals kept by descending `hi`, equal ones in order.
+fn insert_by_top(inout spans: ChunkSeq[MemSpan], s: MemSpan) {
+    spans.push(s);
+    let mut i = spans.len() -% 1;
+    while i != 0 {
+        let before = match spans.try_get(i -% 1) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if before.hi >= s.hi {
+            break;
+        }
+        let _ = spans.try_set(i, before);
+        let _ = spans.try_set(i -% 1, s);
+        i = i -% 1;
+    }
+}
+
+// A half-open interval of addresses or frames.
+copy struct MemSpan {
+    lo: u64,
+    hi: u64,
+}
+
+fn max_of(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn min_of(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// Places a dynamic `/reserved-memory` child as Linux's memblock does, top
+// down: in each `alloc-ranges` entry in order (anywhere in memory without
+// them), at the highest aligned address whose region lies in one memory bank
+// and outside every reservation placed before it. `alignment` defaults to a
+// page.
+pub fn place_dynamic(
+    in tree: DeviceTree,
+    node: u64,
+    in memory: ChunkSeq[MemRange],
+    in placed: ChunkSeq[Reservation],
+) -> MemRange eff [Fail[DtbError]] {
+    let rm = match tree.parent(node) {
+        Option::Some(p) => p,
+        Option::None =>
+            Fail::raise(tree.bad_text(node, in "size", in "not under /reserved-memory")),
+    };
+    let (a, s) = tree.bus_cells(rm);
+    let size = match size_property(in tree, node, in "size", s) {
+        Option::Some(v) => v,
+        Option::None => Fail::raise(tree.bad_text(node, in "size", in "missing")),
+    };
+    if size == 0 {
+        Fail::raise(tree.bad_text(node, in "size", in "zero"));
+    }
+    let align = match size_property(in tree, node, in "alignment", s) {
+        Option::Some(v) => v,
+        Option::None => PAGE_BYTES,
+    };
+    if !is_power_of_two(align) {
+        let mut detail = String::new();
+        push_hex(inout detail, align);
+        Fail::raise(tree.bad(node, in "alignment", in detail));
+    }
+    let mut allowed: ChunkSeq[MemSpan] = ChunkSeq::new();
+    match tree.prop_cells(node, in "alloc-ranges") {
+        Option::None => allowed.push(MemSpan { lo: 0, hi: U64_MAX }),
+        Option::Some(c) => {
+            let per = a +% s;
+            let total = c.len();
+            if a == 0 || total == 0 || remainder(total, per) != 0 {
+                let mut detail = String::new();
+                push_dec(inout detail, total);
+                push_text(inout detail, in " cells is not a multiple of ");
+                push_dec(inout detail, a);
+                push_text(inout detail, in "+");
+                push_dec(inout detail, s);
+                Fail::raise(tree.bad(node, in "alloc-ranges", in detail));
+            }
+            let mut k: u64 = 0;
+            while k < total {
+                let len = join_cells(in c.as_slice(), k +% a, k +% per);
+                let base = tree.translate(rm, in c[k..k +% a], len, node);
+                // `translate` checked that base + len fits in 64 bits.
+                allowed.push(MemSpan { lo: base, hi: base +% wrapping_u64(len) });
+                k = k +% per;
+            }
+        },
+    }
+    let mut holes: ChunkSeq[MemSpan] = ChunkSeq::new();
+    for r in placed {
+        insert_span(inout holes, MemSpan { lo: r.range.base, hi: end_or_max(r.range) });
+    }
+    for window in allowed {
+        // Free intervals of memory within the window, minus the holes.
+        let mut free: ChunkSeq[MemSpan] = ChunkSeq::new();
+        for m in memory {
+            let mut cur = max_of(m.base, window.lo);
+            let end = min_of(end_or_max(m), window.hi);
+            for h in holes {
+                if h.hi <= cur || h.lo >= end {
+                    continue;
+                }
+                if h.lo > cur {
+                    insert_by_top(inout free, MemSpan { lo: cur, hi: h.lo });
+                }
+                cur = max_of(cur, h.hi);
+            }
+            if end > cur {
+                insert_by_top(inout free, MemSpan { lo: cur, hi: end });
+            }
+        }
+        for f in free {
+            if (f.hi -% f.lo) < size {
+                continue;
+            }
+            let at = (f.hi -% size) & ~(align -% 1);
+            if at >= f.lo {
+                return MemRange { base: at, size };
+            }
+        }
+    }
+    Fail::raise(DtbError::DtReservationDoesNotFit { node: tree.path(node), size, alignment: align })
+}
+
+fn required_u32(in tree: DeviceTree, id: u64, in name: Str, in missing: Str) -> u64
+    eff [Fail[DtbError]] {
+    match tree.prop_u32(id, in name) {
+        Option::Some(v) => v,
+        Option::None => Fail::raise(tree.bad_text(id, in name, in missing)),
+    }
+}
+
+fn count_failure(in tree: DeviceTree, id: u64, in name: Str, n: u64, in what: Str) -> DtbError {
+    let mut detail = String::new();
+    push_dec(inout detail, n);
+    push_text(inout detail, in what);
+    tree.bad(id, in name, in detail)
+}
+
+// The kind of an interrupt controller node, or None for one that is not
+// modelled.
+fn controller_kind(in tree: DeviceTree, id: u64) -> Option[ControllerKind] eff [Fail[DtbError]] {
+    let compat = tree.compatible(id);
+    if strings_have(in compat, in "riscv,cpu-intc") {
+        let cpu = match tree.parent(id) {
+            Option::Some(p) => p,
+            Option::None => Fail::raise(tree.bad_text(id, in "compatible", in "cpu-intc at root")),
+        };
+        let regs = tree.reg(cpu);
+        let hart = first_base(in regs.as_slice());
+        if hart > U32_MAX {
+            Fail::raise(DtbError::DtAddressOverflow(tree.path(cpu)));
+        }
+        return Option::Some(ControllerKind::CtlHartIntc { hart });
+    }
+    if strings_have(in compat, in "riscv,plic0")
+        || strings_have(in compat, in "sifive,plic-1.0.0")
+        || strings_have(in compat, in "thead,c900-plic")
+        || strings_have(in compat, in "andestech,nceplic100")
+    {
+        let ndev = required_u32(in tree, id, in "riscv,ndev", in "missing on a PLIC");
+        if ndev == 0 || ndev > PLIC_MAX_SOURCES {
+            Fail::raise(count_failure(in tree, id, in "riscv,ndev", ndev, in " sources"));
+        }
+        return Option::Some(ControllerKind::CtlPlic { ndev });
+    }
+    if strings_have(in compat, in "riscv,aplic") || strings_have(in compat, in "qemu,aplic") {
+        let sources = required_u32(in tree, id, in "riscv,num-sources", in "missing on an APLIC");
+        if sources == 0 || sources > APLIC_MAX_SOURCES {
+            Fail::raise(count_failure(in tree, id, in "riscv,num-sources", sources, in " sources"));
+        }
+        return Option::Some(ControllerKind::CtlAplic { sources });
+    }
+    if strings_have(in compat, in "riscv,imsics") || strings_have(in compat, in "qemu,imsics") {
+        let ids = required_u32(in tree, id, in "riscv,num-ids", in "missing on an IMSIC");
+        if ids < IMSIC_MIN_IDS || ids > IMSIC_MAX_IDS || ((ids +% 1) % IMSIC_IDS_PER_WORD) != 0 {
+            Fail::raise(count_failure(in tree, id, in "riscv,num-ids", ids, in " identities"));
+        }
+        return Option::Some(ControllerKind::CtlImsic { ids });
+    }
+    if strings_have(in compat, in "arm,gic-v3") {
+        return Option::Some(ControllerKind::CtlGic { v3: true });
+    }
+    if strings_have(in compat, in "arm,gic-400")
+        || strings_have(in compat, in "arm,cortex-a15-gic")
+        || strings_have(in compat, in "arm,cortex-a9-gic")
+    {
+        return Option::Some(ControllerKind::CtlGic { v3: false });
+    }
+    Option::None
+}
+
+fn read_controllers(in tree: DeviceTree) -> ChunkSeq[Controller] eff [Fail[DtbError]] {
+    let mut controllers: ChunkSeq[Controller] = ChunkSeq::new();
+    let n = tree.node_count();
+    for id in 0..n {
+        if !tree.has_prop(id, in "interrupt-controller") {
+            continue;
+        }
+        // Lines routed to a controller that is not modelled are skipped.
+        match controller_kind(in tree, id) {
+            Option::Some(kind) => {
+                controllers.push(Controller {
+                    node: id,
+                    path: tree.path(id),
+                    phandle: tree.prop_u32(id, in "phandle"),
+                    kind,
+                });
+            },
+            Option::None => {},
+        }
+    }
+    controllers
+}
+
+fn kind_of_node(in controllers: Slice[Controller], node: u64) -> Option[ControllerKind] {
+    for c in controllers {
+        if c.node == node {
+            return Option::Some(c.kind);
+        }
+    }
+    Option::None
+}
+
+fn path_of_controller(in tree: DeviceTree, node: u64) -> String {
+    tree.path(node)
+}
+
+fn specifier_failure(in tree: DeviceTree, id: u64, in detail: String) -> DtbError {
+    DtbError::DtBadInterruptSpecifier { node: tree.path(id), detail: text_copy(in detail) }
+}
+
+fn range_failure(in tree: DeviceTree, id: u64, ctl: u64, irq: u64, limit: u64) -> DtbError {
+    DtbError::DtIrqOutOfRange {
+        node: tree.path(id),
+        controller: path_of_controller(in tree, ctl),
+        irq,
+        limit,
+    }
+}
+
+// The controller-global number of one specifier, or None for a hart-local
+// specifier of 0xffffffff.
+fn resolve(
+    in tree: DeviceTree,
+    id: u64,
+    ctl: u64,
+    kind: ControllerKind,
+    in spec: ChunkSeq[u64],
+) -> Option[u64] eff [Fail[DtbError]] {
+    let first = word(in spec.as_slice(), 0);
+    match kind {
+        ControllerKind::CtlHartIntc { hart } => {
+            if first == HIDDEN_CAUSE {
+                return Option::None;
+            }
+            if first >= RISCV_CAUSES {
+                Fail::raise(range_failure(in tree, id, ctl, first, RISCV_CAUSES - 1));
+            }
+            Option::Some(first)
+        },
+        ControllerKind::CtlPlic { ndev } => {
+            if first == 0 || first > ndev {
+                Fail::raise(range_failure(in tree, id, ctl, first, ndev));
+            }
+            Option::Some(first)
+        },
+        ControllerKind::CtlAplic { sources } => {
+            if first == 0 || first > sources {
+                Fail::raise(range_failure(in tree, id, ctl, first, sources));
+            }
+            Option::Some(first)
+        },
+        ControllerKind::CtlImsic { ids } => {
+            let detail = string_of(in "an IMSIC receives MSIs, not wired interrupts");
+            Fail::raise(specifier_failure(in tree, id, in detail))
+        },
+        ControllerKind::CtlGic { v3 } => {
+            if spec.len() < GIC_SPECIFIER_CELLS {
+                let mut detail = String::new();
+                push_text(inout detail, in "GIC specifier has ");
+                push_dec(inout detail, spec.len());
+                push_text(inout detail, in " cells, expected ");
+                push_dec(inout detail, GIC_SPECIFIER_CELLS);
+                Fail::raise(specifier_failure(in tree, id, in detail));
+            }
+            let number = word(in spec.as_slice(), GIC_NUMBER_CELL);
+            if first == GIC_SPI {
+                if number >= GIC_SPI_COUNT {
+                    Fail::raise(range_failure(in tree, id, ctl, number, GIC_SPI_COUNT - 1));
+                }
+                return Option::Some(GIC_SPI_BASE +% number);
+            }
+            if first == GIC_PPI {
+                if number >= GIC_PPI_COUNT {
+                    Fail::raise(range_failure(in tree, id, ctl, number, GIC_PPI_COUNT - 1));
+                }
+                return Option::Some(GIC_PPI_BASE +% number);
+            }
+            let mut detail = String::new();
+            push_text(inout detail, in "GIC interrupt type ");
+            push_dec(inout detail, first);
+            Fail::raise(specifier_failure(in tree, id, in detail))
+        },
+    }
+}
+
+// Appends the interrupt line of each specifier of node `id` whose controller
+// is known.
+fn push_irq_lines(
+    inout lines: ChunkSeq[IrqLine],
+    in tree: DeviceTree,
+    in controllers: ChunkSeq[Controller],
+    id: u64,
+) eff [Fail[DtbError]] {
+    let found = tree.interrupts(id);
+    for intr in found.as_slice() {
+        let kind = match kind_of_node(in controllers.as_slice(), intr.ctl) {
+            Option::Some(k) => k,
+            Option::None => continue,
+        };
+        let number = match resolve(in tree, id, intr.ctl, kind, in intr.spec) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        lines.push(IrqLine {
+            device: tree.path(id),
+            controller: tree.path(intr.ctl),
+            number,
+            specifier: words_copy(in intr.spec.as_slice(), 0, intr.spec.len()),
+        });
+    }
+}
+
+fn read_irq_lines(in tree: DeviceTree, in controllers: ChunkSeq[Controller]) -> ChunkSeq[IrqLine]
+    eff [Fail[DtbError]] {
+    let mut lines: ChunkSeq[IrqLine] = ChunkSeq::new();
+    let n = tree.node_count();
+    for id in 0..n {
+        if !tree.enabled(id) {
+            continue;
+        }
+        push_irq_lines(inout lines, in tree, in controllers, id);
+    }
+    lines
+}
+
+fn hart_of_node(in controllers: Slice[Controller], node: u64) -> Option[u64] {
+    for c in controllers {
+        if c.node == node {
+            match c.kind {
+                ControllerKind::CtlHartIntc { hart } => return Option::Some(hart),
+                _ => {},
+            }
+        }
+    }
+    Option::None
+}
+
+// Hart targets of a RISC-V platform controller's outputs.
+fn hart_targets(
+    in tree: DeviceTree,
+    id: u64,
+    in controllers: ChunkSeq[Controller],
+) -> ChunkSeq[HartTarget] eff [Fail[DtbError]] {
+    let mut targets: ChunkSeq[HartTarget] = ChunkSeq::new();
+    let found = tree.interrupts(id);
+    for intr in found.as_slice() {
+        let hart = match hart_of_node(in controllers.as_slice(), intr.ctl) {
+            Option::Some(h) => h,
+            Option::None => {
+                let mut detail = String::new();
+                push_text(inout detail, in "output routed to ");
+                let target = tree.path(intr.ctl);
+                push_text(inout detail, in target.as_str());
+                push_text(inout detail, in ", not a hart");
+                Fail::raise(specifier_failure(in tree, id, in detail))
+            },
+        };
+        let cause = word(in intr.spec.as_slice(), 0);
+        if cause == HIDDEN_CAUSE {
+            targets.push(HartTarget { hart, cause: Option::None });
+        } else if cause < RISCV_CAUSES {
+            targets.push(HartTarget { hart, cause: Option::Some(cause) });
+        } else {
+            Fail::raise(range_failure(in tree, id, intr.ctl, cause, RISCV_CAUSES - 1));
+        }
+    }
+    targets
+}
+
+fn first_region(in tree: DeviceTree, id: u64, in missing: Str) -> MemRange eff [Fail[DtbError]] {
+    let regs = tree.reg_translated(id);
+    match regs.try_get(0) {
+        Option::Some(r) => r,
+        Option::None => Fail::raise(tree.bad_text(id, in "reg", in missing)),
+    }
+}
+
+fn read_plics(in tree: DeviceTree, in controllers: ChunkSeq[Controller]) -> ChunkSeq[PlicInfo]
+    eff [Fail[DtbError]] {
+    let mut plics: ChunkSeq[PlicInfo] = ChunkSeq::new();
+    for c in controllers {
+        let ndev = match c.kind {
+            ControllerKind::CtlPlic { ndev } => ndev,
+            _ => continue,
+        };
+        if !tree.enabled(c.node) {
+            continue;
+        }
+        let r = first_region(in tree, c.node, in "missing on a PLIC");
+        plics.push(PlicInfo {
+            path: tree.path(c.node),
+            base: r.base,
+            size: r.size,
+            ndev,
+            contexts: hart_targets(in tree, c.node, in controllers),
+        });
+    }
+    plics
+}
+
+fn clint_kind(in compat: ChunkSeq[String]) -> Option[ClintKind] {
+    if strings_have(in compat, in "sifive,clint0") || strings_have(in compat, in "riscv,clint0") {
+        Option::Some(ClintKind::ClintSifive)
+    } else if strings_have(in compat, in "riscv,aclint-mswi") {
+        Option::Some(ClintKind::ClintMswi)
+    } else if strings_have(in compat, in "riscv,aclint-sswi") {
+        Option::Some(ClintKind::ClintSswi)
+    } else if strings_have(in compat, in "riscv,aclint-mtimer") {
+        Option::Some(ClintKind::ClintMtimer)
+    } else {
+        Option::None
+    }
+}
+
+fn read_clints(in tree: DeviceTree, in controllers: ChunkSeq[Controller]) -> ChunkSeq[ClintInfo]
+    eff [Fail[DtbError]] {
+    let mut clints: ChunkSeq[ClintInfo] = ChunkSeq::new();
+    let n = tree.node_count();
+    for id in 0..n {
+        let compat = tree.compatible(id);
+        let kind = match clint_kind(in compat) {
+            Option::Some(k) => k,
+            Option::None => continue,
+        };
+        if !tree.enabled(id) {
+            continue;
+        }
+        let regs = tree.reg_translated(id);
+        let want: u64 = match kind {
+            ClintKind::ClintMtimer => ACLINT_MTIMER_REGIONS,
+            _ => 1,
+        };
+        if regs.len() < want {
+            let mut detail = String::new();
+            push_dec(inout detail, regs.len());
+            push_text(inout detail, in " regions, expected ");
+            push_dec(inout detail, want);
+            Fail::raise(tree.bad(id, in "reg", in detail));
+        }
+        clints.push(ClintInfo {
+            path: tree.path(id),
+            kind,
+            regs,
+            targets: hart_targets(in tree, id, in controllers),
+        });
+    }
+    clints
+}
+
+// A `u32` property with a default and an upper bound.
+fn bounded(in tree: DeviceTree, id: u64, in name: Str, dflt: u64, max: u64) -> u64
+    eff [Fail[DtbError]] {
+    let v = match tree.prop_u32(id, in name) {
+        Option::Some(v) => v,
+        Option::None => dflt,
+    };
+    if v > max {
+        let mut detail = String::new();
+        push_dec(inout detail, v);
+        push_text(inout detail, in " is above ");
+        push_dec(inout detail, max);
+        Fail::raise(tree.bad(id, in name, in detail));
+    }
+    v
+}
+
+fn bit_length(x: u64) -> u64 {
+    let mut n: u64 = 0;
+    let mut v = x;
+    while v != 0 {
+        v = v >> 1;
+        n = n +% 1;
+    }
+    n
+}
+
+// The address of file k: the k-th `stride` through the `reg` windows.
+fn imsic_file(
+    in tree: DeviceTree,
+    id: u64,
+    in regs: Slice[MemRange],
+    k: u64,
+    n: u64,
+    stride: u64,
+) -> u64 eff [Fail[DtbError]] {
+    let mut rel = k *% stride;
+    for r in regs {
+        if (r.base & (IMSIC_PAGE - 1)) != 0 {
+            let mut detail = String::new();
+            push_hex(inout detail, r.base);
+            push_text(inout detail, in " is not page aligned");
+            Fail::raise(tree.bad(id, in "reg", in detail));
+        }
+        if rel < r.size {
+            if (r.size -% rel) < stride {
+                Fail::raise(tree.bad_text(id, in "reg", in "a file straddles a region end"));
+            }
+            return r.base +% rel;
+        }
+        rel = rel -% r.size;
+    }
+    let mut detail = String::new();
+    push_text(inout detail, in "too small for ");
+    push_dec(inout detail, n);
+    push_text(inout detail, in " files of ");
+    push_hex(inout detail, stride);
+    push_text(inout detail, in " bytes");
+    Fail::raise(tree.bad(id, in "reg", in detail))
+}
+
+// The cause every file of an IMSIC shares, when it is SEIP or MEIP.
+fn imsic_targets_ok(in tree: DeviceTree, id: u64, in targets: Slice[HartTarget])
+    eff [Fail[DtbError]] {
+    let mut hidden = targets.is_empty();
+    for t in targets {
+        if t.cause.is_none() {
+            hidden = true;
+        }
+    }
+    if hidden {
+        Fail::raise(tree.bad_text(id, in "interrupts-extended", in "no hart files"));
+    }
+    let mut cause: u64 = 0;
+    let mut first = true;
+    let mut mixed = false;
+    for t in targets {
+        match t.cause {
+            Option::Some(c) => {
+                if first {
+                    cause = c;
+                    first = false;
+                } else if c != cause {
+                    mixed = true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if mixed || (cause != SEIP && cause != MEIP) {
+        Fail::raise(
+            tree.bad_text(
+                id,
+                in "interrupts-extended",
+                in "files must all be M-level (11) or all S-level (9)",
+            )
+        );
+    }
+}
+
+fn read_imsic(
+    in tree: DeviceTree,
+    id: u64,
+    ids: u64,
+    in controllers: ChunkSeq[Controller],
+) -> ImsicInfo eff [Fail[DtbError]] {
+    let regs = tree.reg_translated(id);
+    if regs.is_empty() {
+        Fail::raise(tree.bad_text(id, in "reg", in "missing on an IMSIC"));
+    }
+    let targets = hart_targets(in tree, id, in controllers);
+    imsic_targets_ok(in tree, id, in targets.as_slice());
+    let n = targets.len();
+    // Enough hart-index bits for every file by default, as Linux has.
+    let default_hart_bits = bit_length(n -% 1);
+    let guest_index_bits = bounded(
+        in tree,
+        id,
+        in "riscv,guest-index-bits",
+        0,
+        IMSIC_MAX_GUEST_INDEX_BITS,
+    );
+    let hart_index_bits = bounded(
+        in tree,
+        id,
+        in "riscv,hart-index-bits",
+        default_hart_bits,
+        IMSIC_MAX_HART_INDEX_BITS,
+    );
+    let group_index_bits = bounded(
+        in tree,
+        id,
+        in "riscv,group-index-bits",
+        0,
+        IMSIC_MAX_GROUP_INDEX_BITS,
+    );
+    let group_index_shift = bounded(
+        in tree,
+        id,
+        in "riscv,group-index-shift",
+        IMSIC_MIN_GROUP_INDEX_SHIFT,
+        IMSIC_MAX_GROUP_INDEX_SHIFT,
+    );
+    if group_index_shift < IMSIC_MIN_GROUP_INDEX_SHIFT {
+        let mut detail = String::new();
+        push_dec(inout detail, group_index_shift);
+        push_text(inout detail, in " is below ");
+        push_dec(inout detail, IMSIC_MIN_GROUP_INDEX_SHIFT);
+        Fail::raise(tree.bad(id, in "riscv,group-index-shift", in detail));
+    }
+    let stride = IMSIC_PAGE <<% wrapping_u32(guest_index_bits);
+    let mut files: ChunkSeq[u64] = ChunkSeq::new();
+    for k in 0..n {
+        files.push(imsic_file(in tree, id, in regs.as_slice(), k, n, stride));
+    }
+    ImsicInfo {
+        path: tree.path(id),
+        regs,
+        ids,
+        guest_index_bits,
+        hart_index_bits,
+        group_index_bits,
+        group_index_shift,
+        targets,
+        files,
+    }
+}
+
+fn read_imsics(in tree: DeviceTree, in controllers: ChunkSeq[Controller]) -> ChunkSeq[ImsicInfo]
+    eff [Fail[DtbError]] {
+    let mut imsics: ChunkSeq[ImsicInfo] = ChunkSeq::new();
+    for c in controllers {
+        let ids = match c.kind {
+            ControllerKind::CtlImsic { ids } => ids,
+            _ => continue,
+        };
+        if !tree.enabled(c.node) {
+            continue;
+        }
+        imsics.push(read_imsic(in tree, c.node, ids, in controllers));
+    }
+    imsics
+}
+
+fn phandle_path(in tree: DeviceTree, id: u64, ph: u64) -> String eff [Fail[DtbError]] {
+    match tree.by_phandle(ph) {
+        Option::Some(n) => tree.path(n),
+        Option::None =>
+            Fail::raise(DtbError::DtUnknownPhandle { node: tree.path(id), phandle: ph }),
+    }
+}
+
+fn is_imsic(in imsics: Slice[ImsicInfo], in path: Str) -> bool {
+    for m in imsics {
+        if is_text(in m.path, in path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_msi_parent(in tree: DeviceTree, id: u64, in imsics: ChunkSeq[ImsicInfo]) -> Option[String]
+    eff [Fail[DtbError]] {
+    let cells = match tree.prop_cells(id, in "msi-parent") {
+        Option::Some(c) => c,
+        Option::None => return Option::None,
+    };
+    if cells.is_empty() {
+        Fail::raise(tree.bad_text(id, in "msi-parent", in "empty"));
+    }
+    let path = phandle_path(in tree, id, word(in cells.as_slice(), 0));
+    if !is_imsic(in imsics.as_slice(), in path.as_str()) {
+        let mut detail = text_copy(in path);
+        push_text(inout detail, in " is not an IMSIC");
+        Fail::raise(tree.bad(id, in "msi-parent", in detail));
+    }
+    Option::Some(path)
+}
+
+fn read_delegations(
+    in tree: DeviceTree,
+    id: u64,
+    sources: u64,
+    in children: ChunkSeq[String],
+    in name: Str,
+    inout delegations: ChunkSeq[AplicDelegation],
+) eff [Fail[DtbError]] {
+    let cells = match tree.prop_cells(id, in name) {
+        Option::Some(c) => c,
+        Option::None => return,
+    };
+    let total = cells.len();
+    if total % APLIC_DELEGATION_CELLS != 0 {
+        Fail::raise(tree.bad_text(id, in name, in "not 3-tuples"));
+    }
+    let mut k: u64 = 0;
+    while k < total {
+        let ph = word(in cells.as_slice(), k);
+        let first = word(in cells.as_slice(), k +% DELEGATION_FIRST_CELL);
+        let last = word(in cells.as_slice(), k +% DELEGATION_LAST_CELL);
+        k = k +% APLIC_DELEGATION_CELLS;
+        let child = phandle_path(in tree, id, ph);
+        if !strings_have(in children, in child.as_str()) {
+            let mut detail = text_copy(in child);
+            push_text(inout detail, in " is not a child");
+            Fail::raise(tree.bad(id, in name, in detail));
+        }
+        if first == 0 || first > last || last > sources {
+            let mut detail = String::new();
+            push_text(inout detail, in "sources ");
+            push_dec(inout detail, first);
+            push_text(inout detail, in "..=");
+            push_dec(inout detail, last);
+            Fail::raise(tree.bad(id, in name, in detail));
+        }
+        delegations.push(AplicDelegation { child, first, last });
+    }
+}
+
+fn read_aplic(
+    in tree: DeviceTree,
+    id: u64,
+    sources: u64,
+    in controllers: ChunkSeq[Controller],
+    in imsics: ChunkSeq[ImsicInfo],
+) -> AplicInfo eff [Fail[DtbError]] {
+    let r = first_region(in tree, id, in "missing on an APLIC");
+    let idcs = if tree.has_prop(id, in "interrupts-extended") {
+        hart_targets(in tree, id, in controllers)
+    } else {
+        ChunkSeq::new[HartTarget]()
+    };
+    let msi_parent = read_msi_parent(in tree, id, in imsics);
+    if idcs.is_empty() && !present(in msi_parent) {
+        Fail::raise(
+            tree.bad_text(
+                id,
+                in "interrupts-extended",
+                in "an APLIC needs interrupts-extended or msi-parent",
+            )
+        );
+    }
+    let mut children: ChunkSeq[String] = ChunkSeq::new();
+    for ph in tree.cells_or_empty(id, in "riscv,children") {
+        children.push(phandle_path(in tree, id, ph));
+    }
+    let mut delegations: ChunkSeq[AplicDelegation] = ChunkSeq::new();
+    read_delegations(in tree, id, sources, in children, in "riscv,delegation", inout delegations);
+    read_delegations(in tree, id, sources, in children, in "riscv,delegate", inout delegations);
+    AplicInfo {
+        path: tree.path(id),
+        base: r.base,
+        size: r.size,
+        sources,
+        idcs,
+        msi_parent,
+        children,
+        delegations,
+        parent: Option::None,
+    }
+}
+
+fn domain_named(in aplics: Slice[AplicInfo], in path: Str) -> Option[u64] {
+    let mut i: u64 = 0;
+    for a in aplics {
+        if is_text(in a.path, in path) {
+            return Option::Some(i);
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+fn children_failure(in node: String, in detail: String) -> DtbError {
+    DtbError::DtBadProperty {
+        node: text_copy(in node),
+        prop: string_of(in "riscv,children"),
+        detail: text_copy(in detail),
+    }
+}
+
+// The index of each domain's parent, or `count` for a root.
+fn link_domains(inout aplics: ChunkSeq[AplicInfo]) eff [Fail[DtbError]] {
+    let count = aplics.len();
+    let mut up: ChunkSeq[u64] = ChunkSeq::new();
+    up.resize(count, count);
+    let mut p: u64 = 0;
+    for a in aplics {
+        for child in a.children {
+            match domain_named(in aplics.as_slice(), in child.as_str()) {
+                Option::Some(i) => {
+                    if word(in up.as_slice(), i) != count {
+                        let detail = string_of(in "listed by two parents");
+                        Fail::raise(children_failure(in child, in detail));
+                    }
+                    let _ = up.try_set(i, p);
+                },
+                Option::None => {
+                    let mut detail = text_copy(in child);
+                    push_text(inout detail, in " is not an enabled APLIC");
+                    Fail::raise(children_failure(in a.path, in detail));
+                },
+            }
+        }
+        p = p +% 1;
+    }
+    // A child chain must end at a root.
+    let mut i: u64 = 0;
+    for a in aplics {
+        let mut cur = word(in up.as_slice(), i);
+        let mut hops: u64 = 0;
+        while cur != count {
+            hops = hops +% 1;
+            if hops > count {
+                let detail = string_of(in "domain cycle");
+                Fail::raise(children_failure(in a.path, in detail));
+            }
+            cur = word(in up.as_slice(), cur);
+        }
+        i = i +% 1;
+    }
+    let mut names: ChunkSeq[String] = ChunkSeq::new();
+    for a in aplics {
+        names.push(text_copy(in a.path));
+    }
+    for k in 0..count {
+        let parent = word(in up.as_slice(), k);
+        match names.try_get(parent) {
+            Option::Some(name) => {
+                match aplics.try_get_mut(k) {
+                    Option::Some(a) => a.parent = Option::Some(text_copy(in name)),
+                    Option::None => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn read_aplics(
+    in tree: DeviceTree,
+    in controllers: ChunkSeq[Controller],
+    in imsics: ChunkSeq[ImsicInfo],
+) -> ChunkSeq[AplicInfo] eff [Fail[DtbError]] {
+    let mut aplics: ChunkSeq[AplicInfo] = ChunkSeq::new();
+    for c in controllers {
+        let sources = match c.kind {
+            ControllerKind::CtlAplic { sources } => sources,
+            _ => continue,
+        };
+        if !tree.enabled(c.node) {
+            continue;
+        }
+        aplics.push(read_aplic(in tree, c.node, sources, in controllers, in imsics));
+    }
+    link_domains(inout aplics);
+    aplics
+}
+
+fn is_ccache(in compat: ChunkSeq[String]) -> bool {
+    strings_have(in compat, in "sifive,ccache0")
+        || strings_have(in compat, in "sifive,fu540-c000-ccache")
+        || strings_have(in compat, in "sifive,fu740-c000-ccache")
+        || strings_have(in compat, in "starfive,jh7100-ccache")
+        || strings_have(in compat, in "starfive,jh7110-ccache")
+}
+
+fn read_ccaches(in tree: DeviceTree) -> ChunkSeq[CcacheInfo] eff [Fail[DtbError]] {
+    let mut ccaches: ChunkSeq[CcacheInfo] = ChunkSeq::new();
+    let n = tree.node_count();
+    for id in 0..n {
+        let compat = tree.compatible(id);
+        if !is_ccache(in compat) || !tree.enabled(id) {
+            continue;
+        }
+        let r = first_region(in tree, id, in "missing on a cache controller");
+        let line_bytes = required_u32(in tree, id, in "cache-block-size", in "missing");
+        if !is_power_of_two(line_bytes) {
+            let mut detail = String::new();
+            push_dec(inout detail, line_bytes);
+            Fail::raise(tree.bad(id, in "cache-block-size", in detail));
+        }
+        let mut dma_flush64: Option[u64] = Option::None;
+        if strings_have(in compat, in "starfive,jh7100-ccache") {
+            if r.size < CCACHE_FLUSH64 + CCACHE_REG64_BYTES {
+                Fail::raise(tree.bad_text(id, in "reg", in "window lacks FLUSH64"));
+            }
+            dma_flush64 = Option::Some(r.base +% CCACHE_FLUSH64);
+        }
+        ccaches.push(CcacheInfo {
+            path: tree.path(id),
+            base: r.base,
+            size: r.size,
+            line_bytes,
+            sets: tree.prop_u32(id, in "cache-sets"),
+            cache_bytes: tree.prop_u32(id, in "cache-size"),
+            dma_flush64,
+        });
+    }
+    ccaches
+}
+
+// The nodes below `/cpus` with `device_type = "cpu"`.
+fn cpu_nodes(in tree: DeviceTree) -> ChunkSeq[u64] {
+    let mut cpus: ChunkSeq[u64] = ChunkSeq::new();
+    match tree.find(in "/cpus") {
+        Option::Some(c) => {
+            let kids = tree.child_count(c);
+            for k in 0..kids {
+                let kid = tree.child(c, k);
+                if is_cpu(in tree, kid) {
+                    cpus.push(kid);
+                }
+            }
+        },
+        Option::None => {},
+    }
+    cpus
+}
+
+pub fn from_tree(sink tree: DeviceTree) -> Platform eff [Fail[DtbError]] {
+    // The architecture is that of the first CPU's `compatible`.
+    let cpus = cpu_nodes(in tree);
+    let first = match cpus.try_get(0) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    };
+    let arch = detect_arch(in tree.compatible(first));
+    let mut harts: ChunkSeq[Hart] = ChunkSeq::new();
+    for c in cpus {
+        if !tree.enabled(c) {
+            continue;
+        }
+        harts.push(read_hart(in tree, c));
+    }
+    let memory = read_memory(in tree);
+    let reservations = read_reservations(in tree, in memory);
+    let controllers = read_controllers(in tree);
+    let irq_lines = read_irq_lines(in tree, in controllers);
+    let plics = read_plics(in tree, in controllers);
+    let clints = read_clints(in tree, in controllers);
+    let imsics = read_imsics(in tree, in controllers);
+    let aplics = read_aplics(in tree, in controllers, in imsics);
+    let ccaches = read_ccaches(in tree);
+    Platform {
+        arch,
+        memory,
+        reservations,
+        harts,
+        controllers,
+        irq_lines,
+        plics,
+        clints,
+        aplics,
+        imsics,
+        ccaches,
+        tree,
+    }
+}
+
+// Reads the platform of a devicetree blob.
+pub fn from_dtb(in blob: Slice[u8]) -> Platform eff [Fail[DtbError]] {
+    from_tree(parse_tree(in blob))
+}
+
+fn trigger_of(flags: u64) -> Option[Trigger] {
+    let sense = flags & IRQ_TYPE_SENSE_MASK;
+    if sense == IRQ_TYPE_NONE {
+        Option::Some(Trigger::TrigUnspecified)
+    } else if sense == IRQ_TYPE_EDGE_RISING {
+        Option::Some(Trigger::TrigEdgeRising)
+    } else if sense == IRQ_TYPE_EDGE_FALLING {
+        Option::Some(Trigger::TrigEdgeFalling)
+    } else if sense == IRQ_TYPE_LEVEL_HIGH {
+        Option::Some(Trigger::TrigLevelHigh)
+    } else if sense == IRQ_TYPE_LEVEL_LOW {
+        Option::Some(Trigger::TrigLevelLow)
+    } else {
+        Option::None
+    }
+}
+
+pub fn trigger_name(t: Trigger) -> Str {
+    match t {
+        Trigger::TrigEdgeRising => "EdgeRising",
+        Trigger::TrigEdgeFalling => "EdgeFalling",
+        Trigger::TrigLevelHigh => "LevelHigh",
+        Trigger::TrigLevelLow => "LevelLow",
+        Trigger::TrigUnspecified => "Unspecified",
+    }
+}
+
+fn line_failure(in line: IrqLine, in detail: String) -> DtbError {
+    DtbError::DtBadInterruptSpecifier {
+        node: text_copy(in line.device),
+        detail: text_copy(in detail),
+    }
+}
+
+fn flag_trigger(in line: IrqLine, flags: u64) -> Trigger eff [Fail[DtbError]] {
+    match trigger_of(flags) {
+        Option::Some(t) => t,
+        Option::None => {
+            let mut detail = String::new();
+            push_text(inout detail, in "trigger flags ");
+            push_hex(inout detail, flags & IRQ_TYPE_SENSE_MASK);
+            Fail::raise(line_failure(in line, in detail))
+        },
+    }
+}
+
+fn flags_cell(in line: IrqLine, cell: u64) -> u64 eff [Fail[DtbError]] {
+    match line.specifier.try_get(cell) {
+        Option::Some(f) => f,
+        Option::None => {
+            let detail = string_of(in "no flags cell");
+            Fail::raise(line_failure(in line, in detail))
+        },
+    }
+}
+
+impl Platform {
+    fn node_of(in self, in device: Str) -> u64 eff [Fail[DtbError]] {
+        match self.tree.find(in device) {
+            Option::Some(id) => id,
+            Option::None => Fail::raise(DtbError::DtNoSuchNode(string_of(in device))),
+        }
+    }
+
+    // A device's `reg` windows as CPU physical addresses.
+    // The full path of the node `device` names.
+    pub fn node_path(in self, in device: Str) -> String eff [Fail[DtbError]] {
+        let n = self.node_of(in device);
+        self.tree.path(n)
+    }
+
+    pub fn mmio(in self, in device: Str) -> ChunkSeq[MemRange] eff [Fail[DtbError]] {
+        let id = self.node_of(in device);
+        self.tree.reg_translated(id)
+    }
+
+    fn controller_index(in self, in path: String) -> Option[u64] {
+        let mut i: u64 = 0;
+        for c in self.controllers {
+            if is_text(in c.path, in path.as_str()) {
+                return Option::Some(i);
+            }
+            i = i +% 1;
+        }
+        Option::None
+    }
+
+    fn kind_at_path(in self, in path: String) -> Option[ControllerKind] {
+        for c in self.controllers {
+            if is_text(in c.path, in path.as_str()) {
+                return Option::Some(c.kind);
+            }
+        }
+        Option::None
+    }
+
+    // The controller and number that PCI legacy interrupt `pin` (1 is INTA)
+    // of `bus:device.function` reaches through `host`'s `interrupt-map`.
+    pub fn pci_intx(
+        in self,
+        in host: Str,
+        bus: u64,
+        device: u64,
+        function: u64,
+        pin: u64,
+    ) -> IrqLine eff [Fail[DtbError]] {
+        let h = self.node_of(in host);
+        check_bus(bus);
+        if device >= PCI_DEVICES || function >= PCI_FUNCTIONS || pin < 1 || pin > PCI_INTX_PINS {
+            let mut detail = String::new();
+            push_text(inout detail, in "PCI ");
+            push_hex_byte(inout detail, bus);
+            push_text(inout detail, in ":");
+            push_hex_byte(inout detail, device);
+            push_text(inout detail, in ".");
+            push_dec(inout detail, function);
+            push_text(inout detail, in " INT");
+            push_dec(inout detail, pin);
+            push_text(inout detail, in " does not exist");
+            Fail::raise(DtbError::DtBadInterruptSpecifier { node: self.tree.path(h), detail });
+        }
+        if !self.tree.is_pci_bus(h) {
+            Fail::raise(self.tree.bad_text(h, in "device_type", in "not a PCI bus"));
+        }
+        let phys_hi = ((bus <<% PCI_PHYS_HI_BUS_SHIFT) | (device <<% PCI_PHYS_HI_DEVICE_SHIFT))
+            | (function <<% PCI_PHYS_HI_FUNCTION_SHIFT);
+        let unit = padded(phys_hi, self.tree.nexus_address_cells(h));
+        let spec = padded(pin, 1);
+        let intr = self.tree.map_interrupt(h, h, in unit.as_slice(), in spec.as_slice());
+        let kind = match kind_of_node(in self.controllers.as_slice(), intr.ctl) {
+            Option::Some(k) => k,
+            Option::None => Fail::raise(DtbError::DtNotAnInterruptController {
+                node: self.tree.path(h),
+                controller: self.tree.path(intr.ctl),
+            }),
+        };
+        let number = match resolve(in self.tree, h, intr.ctl, kind, in intr.spec) {
+            Option::Some(v) => v,
+            Option::None => Fail::raise(DtbError::DtNoInterrupt(self.tree.path(h))),
+        };
+        IrqLine {
+            device: self.tree.path(h),
+            controller: self.tree.path(intr.ctl),
+            number,
+            specifier: words_copy(in intr.spec.as_slice(), 0, intr.spec.len()),
+        }
+    }
+
+    // Frame ranges inside memory banks and outside every reservation (each
+    // widened to whole pages), sorted.
+    pub fn usable_frame_ranges(in self) -> ChunkSeq[FrameRange] eff [Fail[DtbError]] {
+        let mut holes: ChunkSeq[MemSpan] = ChunkSeq::new();
+        for r in self.reservations {
+            let end = match range_end(r.range) {
+                Option::Some(e) => e,
+                Option::None =>
+                    Fail::raise(DtbError::DtAddressOverflow(string_of(in "reservation"))),
+            };
+            insert_span(inout holes, MemSpan { lo: page_floor(r.range.base), hi: page_ceil(end) });
+        }
+        let mut frames: ChunkSeq[FrameRange] = ChunkSeq::new();
+        for m in self.memory {
+            let end = match range_end(m) {
+                Option::Some(e) => e,
+                Option::None => Fail::raise(DtbError::DtAddressOverflow(string_of(in "memory"))),
+            };
+            let mut lo = page_ceil(m.base);
+            let hi = page_floor(end);
+            for h in holes {
+                if h.hi <= lo || h.lo >= hi {
+                    continue;
+                }
+                if h.lo > lo {
+                    frames.push(FrameRange { base_pfn: lo, count: h.lo -% lo });
+                }
+                lo = max_of(lo, h.hi);
+            }
+            if hi > lo {
+                frames.push(FrameRange { base_pfn: lo, count: hi -% lo });
+            }
+        }
+        frames
+    }
+
+    // The interrupt numbers wired to `device` (a path).
+    pub fn irqs_of(in self, in device: Str) -> ChunkSeq[u64] eff [Fail[DtbError]] {
+        let id = self.node_of(in device);
+        let path = self.tree.path(id);
+        let mut numbers: ChunkSeq[u64] = ChunkSeq::new();
+        for l in self.irq_lines {
+            if is_text(in l.device, in path.as_str()) {
+                numbers.push(l.number);
+            }
+        }
+        if numbers.is_empty() {
+            Fail::raise(DtbError::DtNoInterrupt(path));
+        }
+        numbers
+    }
+
+    // The number of the first interrupt of `device` that goes to a
+    // platform-level controller (PLIC or GIC), where an ISR can be bound.
+    pub fn isr_line(in self, in device: Str) -> u64 eff [Fail[DtbError]] {
+        let id = self.node_of(in device);
+        let path = self.tree.path(id);
+        for l in self.irq_lines {
+            if is_text(in l.device, in path.as_str()) {
+                match self.kind_at_path(in l.controller) {
+                    Option::Some(ControllerKind::CtlHartIntc { hart }) => {},
+                    Option::Some(_) => return l.number,
+                    Option::None => {},
+                }
+            }
+        }
+        Fail::raise(DtbError::DtNoInterrupt(path))
+    }
+
+    // DMA coherence of `device`: `dma-coherent` / `dma-noncoherent` on the
+    // node or an ancestor, else the architecture default (coherent on
+    // RISC-V, non-coherent on Arm, as Linux assumes).
+    pub fn dma_coherence(in self, in device: Str) -> DmaCoherence eff [Fail[DtbError]] {
+        let id = self.node_of(in device);
+        let mut cur = id;
+        let mut marked: Option[bool] = Option::None;
+        loop {
+            if self.tree.has_prop(cur, in "dma-coherent") {
+                marked = Option::Some(true);
+                break;
+            }
+            if self.tree.has_prop(cur, in "dma-noncoherent") {
+                marked = Option::Some(false);
+                break;
+            }
+            match self.tree.parent(cur) {
+                Option::Some(p) => cur = p,
+                Option::None => break,
+            }
+        }
+        let aarch64 = match self.arch {
+            Arch::ArchAarch64 => true,
+            _ => false,
+        };
+        let coherent = match marked {
+            Option::Some(v) => v,
+            Option::None => !aarch64,
+        };
+        if coherent {
+            return DmaCoherence::DmaCoherent;
+        }
+        match self.arch {
+            Arch::ArchAarch64 => DmaCoherence::DmaArmNonCoherent,
+            Arch::ArchX86_64 => DmaCoherence::DmaCoherent,
+            Arch::ArchRiscv64 => self.riscv_noncoherent(id),
+        }
+    }
+
+    // Zicbom, or without it the JH7100's cache controller flush register.
+    fn riscv_noncoherent(in self, id: u64) -> DmaCoherence eff [Fail[DtbError]] {
+        match self.try_zicbom(id) {
+            Result::Ok(c) => c,
+            Result::Err(e) => {
+                for c in self.ccaches {
+                    match c.dma_flush64 {
+                        Option::Some(flush64) => {
+                            return DmaCoherence::DmaSifiveCcache {
+                                flush64,
+                                line_bytes: c.line_bytes,
+                            };
+                        },
+                        Option::None => {},
+                    }
+                }
+                Fail::raise(sink e)
+            },
+        }
+    }
+
+    fn try_zicbom(in self, id: u64) -> Result[DmaCoherence, DtbError] {
+        handle Fail[DtbError] in {
+            Result::Ok[DmaCoherence, DtbError](self.zicbom_coherence(id))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[DmaCoherence, DtbError](e),
+        }
+    }
+
+    fn cache_failure(in self, id: u64, in detail: String) -> DtbError {
+        DtbError::DtNoCacheBlockManagement {
+            node: self.tree.path(id),
+            detail: text_copy(in detail),
+        }
+    }
+
+    // The one block size every hart states. No method of `self` runs while
+    // the loop borrows the harts: that would leave the linear checks of every
+    // package that depends on this one unrun.
+    fn zicbom_coherence(in self, id: u64) -> DmaCoherence eff [Fail[DtbError]] {
+        if self.harts.is_empty() {
+            let detail = string_of(in "no enabled harts");
+            Fail::raise(self.cache_failure(id, in detail));
+        }
+        let mut block: u64 = 0;
+        let mut problem = String::new();
+        for h in self.harts.as_slice() {
+            match hart_block(in h) {
+                Result::Ok(b) => {
+                    if block != 0 && block != b {
+                        push_text(inout problem, in "harts disagree on riscv,cbom-block-size");
+                        break;
+                    }
+                    block = b;
+                },
+                Result::Err(detail) => {
+                    push_text(inout problem, in detail.as_str());
+                    break;
+                },
+            }
+        }
+        if !problem.is_empty() {
+            Fail::raise(self.cache_failure(id, in problem));
+        }
+        DmaCoherence::DmaZicbom { block_bytes: block }
+    }
+
+    // The trigger type of a wired interrupt, from its specifier.
+    pub fn trigger(in self, in line: IrqLine) -> Trigger eff [Fail[DtbError]] {
+        let kind = match self.kind_at_path(in line.controller) {
+            Option::Some(k) => k,
+            Option::None => Fail::raise(DtbError::DtNoSuchNode(text_copy(in line.controller))),
+        };
+        match kind {
+            ControllerKind::CtlHartIntc { hart } => Trigger::TrigLevelHigh,
+            ControllerKind::CtlPlic { ndev } => {
+                match line.specifier.try_get(SPECIFIER_FLAGS_CELL) {
+                    Option::None => Trigger::TrigLevelHigh,
+                    Option::Some(f) => {
+                        let t = flag_trigger(in line, f);
+                        match t {
+                            Trigger::TrigEdgeRising => t,
+                            Trigger::TrigLevelHigh => t,
+                            _ => {
+                                let mut detail = String::new();
+                                push_text(inout detail, in "a PLIC source cannot be ");
+                                push_text(inout detail, in trigger_name(t));
+                                Fail::raise(line_failure(in line, in detail))
+                            },
+                        }
+                    },
+                }
+            },
+            ControllerKind::CtlAplic { sources } =>
+                flag_trigger(in line, flags_cell(in line, SPECIFIER_FLAGS_CELL)),
+            ControllerKind::CtlGic { v3 } =>
+                flag_trigger(in line, flags_cell(in line, GIC_FLAGS_CELL)),
+            ControllerKind::CtlImsic { ids } => {
+                let detail = string_of(in "IMSICs have no wired lines");
+                Fail::raise(line_failure(in line, in detail))
+            },
+        }
+    }
+
+    // The IMSIC a device's MSIs go to: `msi-parent` on the node or its
+    // nearest ancestor that has one.
+    pub fn msi_parent(in self, in device: Str) -> Option[String] eff [Fail[DtbError]] {
+        let mut cur = self.node_of(in device);
+        loop {
+            match self.tree.prop_cells(cur, in "msi-parent") {
+                Option::Some(cells) => {
+                    if cells.is_empty() {
+                        Fail::raise(self.tree.bad_text(cur, in "msi-parent", in "empty"));
+                    }
+                    return Option::Some(phandle_path(
+                        in self.tree,
+                        cur,
+                        word(in cells.as_slice(), 0),
+                    ));
+                },
+                Option::None => {},
+            }
+            match self.tree.parent(cur) {
+                Option::Some(p) => cur = p,
+                Option::None => return Option::None,
+            }
+        }
+    }
+
+    // The `msi-map` of `node` and its `msi-map-mask` (all ones when absent),
+    // or None without `msi-map`.
+    pub fn msi_map(in self, in node: Str) -> Option[MsiMap] eff [Fail[DtbError]] {
+        let n = self.node_of(in node);
+        self.msi_map_of(n)
+    }
+
+    fn msi_map_of(in self, n: u64) -> Option[MsiMap] eff [Fail[DtbError]] {
+        let cells = match self.tree.prop_cells(n, in "msi-map") {
+            Option::Some(c) => c,
+            Option::None => return Option::None,
+        };
+        let total = cells.len();
+        if total == 0 || total % MSI_MAP_ENTRY_CELLS != 0 {
+            let mut detail = String::new();
+            push_dec(inout detail, total);
+            push_text(inout detail, in " cells is not a multiple of ");
+            push_dec(inout detail, MSI_MAP_ENTRY_CELLS);
+            Fail::raise(self.tree.bad(n, in "msi-map", in detail));
+        }
+        let mask = match self.tree.prop_u32(n, in "msi-map-mask") {
+            Option::Some(m) => m,
+            Option::None => U32_MAX,
+        };
+        let mut entries: ChunkSeq[MsiMapEntry] = ChunkSeq::new();
+        let mut k: u64 = 0;
+        while k < total {
+            let rid_base = word(in cells.as_slice(), k);
+            let ph = word(in cells.as_slice(), k +% MSI_MAP_PHANDLE_CELL);
+            let msi_base = word(in cells.as_slice(), k +% MSI_MAP_BASE_CELL);
+            let length = word(in cells.as_slice(), k +% MSI_MAP_LENGTH_CELL);
+            k = k +% MSI_MAP_ENTRY_CELLS;
+            if (rid_base & ~mask) != 0 {
+                let mut detail = String::new();
+                push_text(inout detail, in "msi-map-mask ");
+                push_hex(inout detail, mask);
+                push_text(inout detail, in " ignores rid-base ");
+                push_hex(inout detail, rid_base);
+                Fail::raise(self.tree.bad(n, in "msi-map", in detail));
+            }
+            if length == 0
+                || (rid_base +% (length -% 1)) > U32_MAX
+                || (msi_base +% (length -% 1)) > U32_MAX
+            {
+                let mut detail = String::new();
+                push_text(inout detail, in "entry ");
+                push_hex(inout detail, rid_base);
+                push_text(inout detail, in "+");
+                push_hex(inout detail, length);
+                push_text(inout detail, in " -> ");
+                push_hex(inout detail, msi_base);
+                push_text(inout detail, in " overflows or is empty");
+                Fail::raise(self.tree.bad(n, in "msi-map", in detail));
+            }
+            entries.push(MsiMapEntry {
+                rid_base,
+                controller: phandle_path(in self.tree, n, ph),
+                msi_base,
+                length,
+            });
+        }
+        Option::Some(MsiMap { entries, mask })
+    }
+
+    // The MSI controller and device ID of requester ID `rid` below PCI host
+    // `host`: the nearest node with `msi-map` decides, else the nearest
+    // `msi-parent` takes the requester ID unchanged.
+    pub fn pci_msi_route(in self, in host: Str, rid: u64) -> MsiRoute eff [Fail[DtbError]] {
+        let h = self.node_of(in host);
+        if !self.tree.is_pci_bus(h) {
+            Fail::raise(self.tree.bad_text(h, in "device_type", in "not a PCI bus"));
+        }
+        if rid > PCI_MAX_RID {
+            let mut detail = String::new();
+            push_text(inout detail, in "requester ID ");
+            push_hex(inout detail, rid);
+            push_text(inout detail, in " is wider than 16 bits");
+            Fail::raise(DtbError::DtBadInterruptSpecifier { node: self.tree.path(h), detail });
+        }
+        let mut cur = h;
+        loop {
+            match self.msi_map_of(cur) {
+                Option::Some(map) => {
+                    let masked = rid & map.mask;
+                    for e in map.entries {
+                        if masked >= e.rid_base && (masked -% e.rid_base) < e.length {
+                            return MsiRoute {
+                                controller: text_copy(in e.controller),
+                                device_id: e.msi_base +% (masked -% e.rid_base),
+                                via: self.tree.path(cur),
+                            };
+                        }
+                    }
+                    Fail::raise(DtbError::DtNoMsiMapEntry { node: self.tree.path(cur), rid });
+                },
+                Option::None => {},
+            }
+            match self.tree.parent(cur) {
+                Option::Some(p) => cur = p,
+                Option::None => break,
+            }
+        }
+        let parent = match self.msi_parent(in host) {
+            Option::Some(p) => p,
+            Option::None => Fail::raise(DtbError::DtNoMsiController(self.tree.path(h))),
+        };
+        let mut via = h;
+        let mut found = true;
+        loop {
+            if self.tree.has_prop(via, in "msi-parent") {
+                break;
+            }
+            match self.tree.parent(via) {
+                Option::Some(p) => via = p,
+                Option::None => {
+                    found = false;
+                    break;
+                },
+            }
+        }
+        let decided = if found {
+            self.tree.path(via)
+        } else {
+            String::new()
+        };
+        MsiRoute { controller: parent, device_id: rid, via: decided }
+    }
+
+    // The DMA windows of the functions below PCI host `host`.
+    pub fn pci_dma_windows(in self, in host: Str) -> ChunkSeq[DmaWindow] eff [Fail[DtbError]] {
+        let h = self.node_of(in host);
+        self.tree.bus_dma_windows(h)
+    }
+
+    // The CPU physical address that a write by a function below `host` to
+    // bus addresses [dma, dma + len) reaches.
+    pub fn pci_cpu_address(in self, in host: Str, dma: u64, len: u64) -> u64 eff [Fail[DtbError]] {
+        let windows = self.pci_dma_windows(in host);
+        match cpu_in(in windows.as_slice(), dma, len) {
+            Option::Some(a) => a,
+            Option::None => Fail::raise(DtbError::DtNotDmaAddressable {
+                node: string_of(in host),
+                addr: dma,
+                len,
+            }),
+        }
+    }
+
+    pub fn dma_windows(in self, in device: Str) -> ChunkSeq[DmaWindow] eff [Fail[DtbError]] {
+        let id = self.node_of(in device);
+        self.tree.dma_windows(id)
+    }
+
+    // The bus address the device must be given for CPU physical
+    // [phys, phys + len): the region must lie inside one DMA window.
+    pub fn dma_address(in self, in device: Str, phys: u64, len: u64) -> u64 eff [Fail[DtbError]] {
+        let id = self.node_of(in device);
+        let windows = self.tree.dma_windows(id);
+        match bus_in(in windows.as_slice(), phys, len) {
+            Option::Some(a) => a,
+            Option::None => Fail::raise(DtbError::DtNotDmaAddressable {
+                node: self.tree.path(id),
+                addr: phys,
+                len,
+            }),
+        }
+    }
+
+    // The CPU physical address a device's bus addresses [dma, dma + len)
+    // reach.
+    pub fn cpu_address(in self, in device: Str, dma: u64, len: u64) -> u64 eff [Fail[DtbError]] {
+        let id = self.node_of(in device);
+        let windows = self.tree.dma_windows(id);
+        match cpu_in(in windows.as_slice(), dma, len) {
+            Option::Some(a) => a,
+            Option::None => Fail::raise(DtbError::DtNotDmaAddressable {
+                node: self.tree.path(id),
+                addr: dma,
+                len,
+            }),
+        }
+    }
+}
+
+// `first` followed by zeros, `len` cells in all.
+fn padded(first: u64, len: u64) -> ChunkSeq[u64] {
+    let mut cells: ChunkSeq[u64] = ChunkSeq::new();
+    cells.push(first);
+    cells.resize(len, 0);
+    cells
+}
+
+fn saturating_end(base: u64, size: u64) -> u64 {
+    match checked_add_u64(base, size) {
+        Option::Some(e) => e,
+        Option::None => U64_MAX,
+    }
+}
+
+fn cpu_in(in windows: Slice[DmaWindow], dma: u64, len: u64) -> Option[u64] {
+    let end = checked_add_u64(dma, len);
+    for w in windows {
+        match end {
+            Option::Some(e) => {
+                if dma >= w.dma_addr && e <= saturating_end(w.dma_addr, w.size) {
+                    return checked_add_u64(w.cpu_addr, dma -% w.dma_addr);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+fn bus_in(in windows: Slice[DmaWindow], phys: u64, len: u64) -> Option[u64] {
+    let end = checked_add_u64(phys, len);
+    for w in windows {
+        match end {
+            Option::Some(e) => {
+                if phys >= w.cpu_addr && e <= saturating_end(w.cpu_addr, w.size) {
+                    return checked_add_u64(w.dma_addr, phys -% w.cpu_addr);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}

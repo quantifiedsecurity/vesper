@@ -1,0 +1,233 @@
+// Runs `vesper check` on packages that depend on @vesper/silicon-host, each
+// one data/prelude.in followed by one case. data/accepted.in must pass; every
+// other case must be refused with the diagnostic named beside it. The exit
+// status is 0 when all do, else 1.
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
+use @vesper-test/blackbox::{
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const WINDOWS_TEMP: Str = "TEMP";
+const UNIX_TEMP: Str = "TMPDIR";
+const SCRATCH_PARENT: Str = "/tmp";
+const CHECK: Str = "check";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const FAILED: u64 = 1;
+const PRELUDE: Str = include_str("data/prelude.in");
+const MANIFEST_HEAD: Str = "[package]\nname = \"@vesper-cli-tests/silicon-linear-case\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT OR Apache-2.0\"\ncapability_ceiling = [\"Fail\", \"Alloc\"]\n\n[dependencies]\n\"@vesper/silicon-host\" = { version = \"^0.1\", path = \"";
+const MANIFEST_TAIL: Str = "/packages/vesper-silicon-host\" }\n";
+const UNCONSUMED: Str = "must be consumed exactly once";
+const MOVED: Str = "use of moved place";
+const NO_SUCH_MEMBER: Str = "unknown field in";
+
+fn join(in dir: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in dir);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    let n = part.len();
+    if n > text.len() {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at <= text.len() -% n {
+        let mut i: u64 = 0;
+        while i < n && text.try_get(at +% i) == part.try_get(i) {
+            i = i +% 1;
+        }
+        if i == n {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+// The output of `vesper check` on `package`, when it exits zero exactly if
+// `accepted`.
+fn checked(in compiler: Str, in package: Str, accepted: bool) -> Option[Captured]
+    eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in package, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    if add_arg(inout spec, in CHECK) != Result::Ok(())
+        || add_arg(inout spec, in package) != Result::Ok(())
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && !output.truncated && (status.code == 0) == accepted {
+            return Option::Some(output);
+        }
+    }
+    Option::None
+}
+
+// Whether the case `body`, written as a package under `dir`, is answered as
+// expected: accepted when `diagnostic` is empty, else refused with it.
+fn case_holds(
+    in compiler: Str,
+    in repo: Str,
+    in dir: Str,
+    in name: Str,
+    in body: Str,
+    in diagnostic: Str,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let package = join(in dir, in name);
+    let sources = join(in package.as_str(), in "src");
+    create_dir_all(in sources.as_str());
+    let mut manifest = String::new();
+    manifest.push_str(in MANIFEST_HEAD);
+    manifest.push_str(in repo);
+    manifest.push_str(in MANIFEST_TAIL);
+    write(in join(in package.as_str(), in "Loom.toml").as_str(), in manifest.as_bytes());
+    let mut program = String::new();
+    program.push_str(in PRELUDE);
+    program.push_str(in body);
+    write(in join(in sources.as_str(), in "main.ves").as_str(), in program.as_bytes());
+    let accepted = diagnostic.is_empty();
+    let held = match checked(in compiler, in package.as_str(), accepted) {
+        Option::Some(output) =>
+            accepted
+                || contains(in output.stderr_bytes.as_slice(), in diagnostic.as_bytes())
+                || contains(in output.stdout_bytes.as_slice(), in diagnostic.as_bytes()),
+        Option::None => false,
+    };
+    if !held {
+        write_stderr(in "case failed: ".as_bytes());
+        write_stderr(in name.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    }
+    held
+}
+
+fn all_hold(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    case_holds(
+        in compiler,
+        in repo,
+        in dir,
+        in "accepted",
+        in include_str("data/accepted.in"),
+        in "",
+    )
+        && case_holds(
+            in compiler,
+            in repo,
+            in dir,
+            in "dropped-guard",
+            in include_str("data/dropped-guard.in"),
+            in UNCONSUMED,
+        )
+        && case_holds(
+            in compiler,
+            in repo,
+            in dir,
+            in "guard-reused",
+            in include_str("data/guard-reused.in"),
+            in MOVED,
+        )
+        && case_holds(
+            in compiler,
+            in repo,
+            in dir,
+            in "dropped-frame",
+            in include_str("data/dropped-frame.in"),
+            in UNCONSUMED,
+        )
+        && case_holds(
+            in compiler,
+            in repo,
+            in dir,
+            in "dropped-transfer",
+            in include_str("data/dropped-transfer.in"),
+            in UNCONSUMED,
+        )
+        && case_holds(
+            in compiler,
+            in repo,
+            in dir,
+            in "write-read-only",
+            in include_str("data/write-read-only.in"),
+            in NO_SUCH_MEMBER,
+        )
+        && case_holds(
+            in compiler,
+            in repo,
+            in dir,
+            in "plain-read-of-read-to-clear",
+            in include_str("data/plain-read-of-read-to-clear.in"),
+            in NO_SUCH_MEMBER,
+        )
+        && case_holds(
+            in compiler,
+            in repo,
+            in dir,
+            in "transfer-before-enable",
+            in include_str("data/transfer-before-enable.in"),
+            in NO_SUCH_MEMBER,
+        )
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(compiler) => compiler,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(repo) => repo,
+        Option::None => return FAILED,
+    };
+    let variable = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        UNIX_TEMP
+    };
+    let parent = match var(in variable) {
+        Option::Some(found) => found,
+        Option::None => {
+            let mut found = String::new();
+            found.push_str(in SCRATCH_PARENT);
+            found
+        },
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let passed = handle Fail[IoError] in {
+        all_hold(in compiler.as_str(), in repo.as_str(), in dir.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILED
+    }
+}

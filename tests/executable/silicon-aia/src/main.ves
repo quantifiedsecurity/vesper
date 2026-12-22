@@ -1,0 +1,93 @@
+// The exit status is 0 when every script of data/scenarios.txt answers as
+// recorded, else the number of the first that does not, counted from 1; for a
+// script that differs on QEMU itself, that number plus 100.
+use @vesper-std/env::var;
+use self::controller::{answers, refuses_huge_limit};
+use self::probe::{qemu_is_8_2, run_on_qemu};
+use self::script::{Script, parse_scripts};
+
+const SCENARIOS: Str = include_str("data/scenarios.txt");
+const QEMU_VARIABLE: Str = "VESPER_QEMU_RISCV64";
+const SCRIPTS: u64 = 13;
+const ON_QEMU: u64 = 100;
+// The exit status when data/scenarios.txt does not hold every script.
+const INCOMPLETE: u64 = 200;
+// The exit status when a guest-file limit that overflows is accepted.
+const HUGE_LIMIT_ACCEPTED: u64 = 201;
+
+fn equal(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    for x in a.as_slice() {
+        match b.try_get(i) {
+            Option::Some(y) => {
+                if x != y {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn ends_with(in values: ChunkSeq[u64], last: u64) -> bool {
+    if values.is_empty() {
+        return false;
+    }
+    match values.try_get(values.len() -% 1) {
+        Option::Some(v) => v == last,
+        Option::None => false,
+    }
+}
+
+// Whether the model answers `script` as the specification and the recording
+// require.
+fn model_agrees(in script: Script) -> bool {
+    let got = answers(in script);
+    if script.departure {
+        ends_with(in got, script.specified)
+    } else {
+        equal(in got, in script.expected)
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scripts = parse_scripts(in SCENARIOS);
+    if scripts.len() != SCRIPTS {
+        return INCOMPLETE;
+    }
+    let mut number: u64 = 1;
+    for script in scripts {
+        if !model_agrees(in script) {
+            return number;
+        }
+        if !refuses_huge_limit(script.board) {
+            return HUGE_LIMIT_ACCEPTED;
+        }
+        number = number +% 1;
+    }
+    let qemu = match var(in QEMU_VARIABLE) {
+        Option::Some(path) => path,
+        Option::None => return 0,
+    };
+    let version_8_2 = qemu_is_8_2(in qemu);
+    let mut at: u64 = 1;
+    for script in scripts {
+        let got = run_on_qemu(in qemu, in script);
+        let agrees = if script.departure {
+            // Another version may have left the departure behind.
+            !version_8_2 || ends_with(in got, script.qemu)
+        } else {
+            equal(in got, in script.expected)
+        };
+        if !agrees {
+            return at +% ON_QEMU;
+        }
+        at = at +% 1;
+    }
+    0
+}

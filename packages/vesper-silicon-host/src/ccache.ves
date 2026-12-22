@@ -1,0 +1,154 @@
+// The SiFive composable cache controller's registers that the StarFive JH7100
+// relies on for non-coherent DMA: `Config` at 0x000 (banks, ways, log2 sets
+// and log2 block bytes, a byte each), `WayEnable` at 0x008, `FLUSH64` at 0x200
+// (a 64-bit store of a physical address writes its line back and invalidates
+// it) and `FLUSH32` at 0x240 (the address shifted right by 4).
+use self::barrier::{BarrierInst, DmaError};
+use self::cache::NonCoherentCache;
+use self::platform::{CCACHE_FLUSH64, CcacheInfo};
+
+pub const CCACHE_CONFIG: u64 = 0x000;
+pub const CCACHE_WAY_ENABLE: u64 = 0x008;
+pub const CCACHE_FLUSH32: u64 = 0x240;
+const CCACHE_REG64_BYTES: u64 = 8;
+const CCACHE_REG32_BYTES: u64 = 4;
+const CCACHE_FLUSH32_SHIFT: u32 = 4;
+// `Config` fields, one byte each.
+const CONFIG_BANKS: u64 = 1;
+const CONFIG_WAYS_SHIFT: u32 = 8;
+const CONFIG_LG_SETS_SHIFT: u32 = 16;
+const CONFIG_LG_BLOCK_BYTES_SHIFT: u32 = 24;
+
+pub copy enum CcacheError {
+    CcUnmapped(u64),
+    CcMisaligned(u64),
+    // The flushed address is outside the modelled memory.
+    CcDma(DmaError),
+    // The cache model's line size differs from `cache-block-size`.
+    CcLineMismatch {
+        controller: u64,
+        cache: u64,
+    },
+}
+
+pub struct SifiveCcache {
+    base: u64,
+    size: u64,
+    line_bytes: u64,
+    sets: Option[u64],
+    ways: u64,
+    way_enable: u64,
+    flushed: u64,
+}
+
+impl SifiveCcache {
+    // `ways` is the implemented way count (16 on the FU740 and JH7100; a
+    // devicetree does not state it).
+    pub fn new(in info: CcacheInfo, ways: u64) -> SifiveCcache {
+        SifiveCcache {
+            base: info.base,
+            size: info.size,
+            line_bytes: info.line_bytes,
+            sets: info.sets,
+            ways,
+            way_enable: 0,
+            flushed: 0,
+        }
+    }
+
+    // Lines flushed so far.
+    pub fn flushes(in self) -> u64 {
+        self.flushed
+    }
+
+    fn offset_of(in self, addr: u64, align: u64) -> u64 eff [Fail[CcacheError]] {
+        if addr & (align -% 1) != 0 {
+            Fail::raise(CcacheError::CcMisaligned(addr));
+        }
+        if addr < self.base || addr -% self.base >= self.size {
+            Fail::raise(CcacheError::CcUnmapped(addr));
+        }
+        addr -% self.base
+    }
+
+    pub fn read64(in self, addr: u64) -> u64 eff [Fail[CcacheError]] {
+        let offset = self.offset_of(addr, CCACHE_REG64_BYTES);
+        if offset == CCACHE_CONFIG {
+            let sets = match self.sets {
+                Option::Some(v) => widen_u64(trailing_zeros_u64(v)),
+                Option::None => 0,
+            };
+            return CONFIG_BANKS
+                | (self.ways <<% CONFIG_WAYS_SHIFT)
+                | (sets <<% CONFIG_LG_SETS_SHIFT)
+                | (widen_u64(trailing_zeros_u64(self.line_bytes)) <<% CONFIG_LG_BLOCK_BYTES_SHIFT);
+        }
+        if offset == CCACHE_WAY_ENABLE {
+            return self.way_enable;
+        }
+        Fail::raise(CcacheError::CcUnmapped(addr))
+    }
+
+    fn flush(inout self.{base, flushed}, inout cache: NonCoherentCache, phys: u64) -> ()
+        eff [Fail[CcacheError]] {
+        let reg = self.base +% CCACHE_FLUSH64;
+        run_on(inout cache, BarrierInst::BarCcacheFlush64 { reg, line: phys });
+        self.flushed = self.flushed +% 1;
+    }
+
+    // A 64-bit store: `FLUSH64` flushes the line holding `v`; `WayEnable`
+    // keeps the index of the last enabled way, which only grows.
+    pub fn write64(inout self, inout cache: NonCoherentCache, addr: u64, v: u64) -> ()
+        eff [Fail[CcacheError]] {
+        if cache.block_bytes() != self.line_bytes {
+            Fail::raise(CcacheError::CcLineMismatch {
+                controller: self.line_bytes,
+                cache: cache.block_bytes(),
+            });
+        }
+        let offset = self.offset_of(addr, CCACHE_REG64_BYTES);
+        if offset == CCACHE_FLUSH64 {
+            self.flush(inout cache, v);
+        } else if offset == CCACHE_WAY_ENABLE {
+            let last = self.ways -% 1;
+            let way = if v < last { v } else { last };
+            if way > self.way_enable {
+                self.way_enable = way;
+            }
+        } else {
+            Fail::raise(CcacheError::CcUnmapped(addr));
+        }
+    }
+
+    // A 32-bit store: `FLUSH32` flushes the line holding `v << 4`.
+    pub fn write32(inout self, inout cache: NonCoherentCache, addr: u64, v: u32) -> ()
+        eff [Fail[CcacheError]] {
+        let offset = self.offset_of(addr, CCACHE_REG32_BYTES);
+        if offset != CCACHE_FLUSH32 {
+            Fail::raise(CcacheError::CcUnmapped(addr));
+        }
+        self.flush(inout cache, widen_u64(v) <<% CCACHE_FLUSH32_SHIFT);
+    }
+
+    // Runs a barrier sequence as the CPU would: `FLUSH64` stores go through
+    // this controller's register, other instructions to the cache.
+    pub fn run(inout self, inout cache: NonCoherentCache, in seq: Slice[BarrierInst]) -> ()
+        eff [Fail[CcacheError]] {
+        for inst in seq {
+            match inst {
+                BarrierInst::BarCcacheFlush64 { reg, line } => self.write64(inout cache, reg, line),
+                _ => run_on(inout cache, inst),
+            }
+        }
+    }
+}
+
+// Executes `inst` on the cache, its failure wrapped as the controller's.
+fn run_on(inout cache: NonCoherentCache, inst: BarrierInst) -> () eff [Fail[CcacheError]] {
+    handle Fail[DmaError] in {
+        cache.execute(inst)
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(CcacheError::CcDma(e)),
+    }
+}

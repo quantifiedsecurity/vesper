@@ -1,0 +1,408 @@
+// The cache-maintenance and barrier instructions of a DMA transfer, the
+// RISC-V `envcfg` state that decides what a Zicbom instruction does, and the
+// per-architecture sequences:
+//
+//   AArch64, non-coherent   `DC CVAC` per line and `DSB SY` before the device
+//                           reads or writes; `DC IVAC` per line and `DSB SY`
+//                           before the CPU reads what the device wrote
+//   RISC-V, coherent        `FENCE IORW, IORW` at both points
+//   RISC-V, Zicbom          `CBO.CLEAN` per block and a fence before the
+//                           device; after a device write, a fence and
+//                           `CBO.INVAL` per block
+//   RISC-V, SiFive ccache   a fence, then a `FLUSH64` store per line, each
+//                           followed by a fence
+//   x86_64                  none
+use @vesper/silicon::{dma_barriers, dma_ccache_barriers, dma_zicbom_barriers};
+use self::error::{push_hex, push_text};
+use self::platform::Arch;
+
+const ARCH_X86_64: u64 = 0;
+const ARCH_AARCH64: u64 = 1;
+const ARCH_RISCV64: u64 = 2;
+const PHASE_BEFORE_DEVICE: u64 = 0;
+const PHASE_AFTER_DEVICE_WRITE: u64 = 1;
+const STATUS_OK: u64 = 0;
+const STATUS_BAD_LINE_SIZE: u64 = 1;
+const STATUS_EMPTY_BUFFER: u64 = 2;
+const STATUS_REGION_OVERFLOW: u64 = 3;
+const STATUS_PARTIAL_CACHE_BLOCK: u64 = 4;
+// A barrier table is its status, then an instruction and its argument each.
+const BARRIER_FIRST_WORD: u64 = 1;
+const BARRIER_ARGUMENT_WORD: u64 = 1;
+const INST_DC_CVAC: u64 = 0;
+const INST_DC_IVAC: u64 = 1;
+const INST_DSB_SY: u64 = 2;
+const INST_FENCE_IORW_IORW: u64 = 3;
+const INST_CBO_CLEAN: u64 = 4;
+const INST_CBO_INVAL: u64 = 5;
+const INST_WORDS: u64 = 2;
+// `CBIE` field shift in `menvcfg` / `senvcfg`, its mask and its encodings.
+pub const ENVCFG_CBIE_SHIFT: u32 = 4;
+const ENVCFG_CBIE_MASK: u64 = 3;
+const CBIE_ILLEGAL: u64 = 0;
+const CBIE_FLUSH: u64 = 1;
+const CBIE_RESERVED: u64 = 2;
+const CBIE_INVALIDATE: u64 = 3;
+// `CBCFE`: enables `CBO.CLEAN` / `CBO.FLUSH` in less-privileged modes.
+pub const ENVCFG_CBCFE: u64 = 1 << 6;
+
+// One barrier or cache-maintenance instruction.
+pub copy enum BarrierInst {
+    // AArch64 `DC CVAC, Xt` (clean to the point of coherency) for one line.
+    BarDcCvac(u64),
+    // AArch64 `DC IVAC, Xt` (invalidate) for one line.
+    BarDcIvac(u64),
+    // AArch64 `DSB SY`.
+    BarDsbSy,
+    // RISC-V `FENCE IORW, IORW`.
+    BarFence,
+    // Zicbom `CBO.CLEAN`: write the block back if dirty, keep it.
+    BarCboClean(u64),
+    // Zicbom `CBO.FLUSH`: write back if dirty, then invalidate.
+    BarCboFlush(u64),
+    // Zicbom `CBO.INVAL`: discard the block without writing back.
+    BarCboInval(u64),
+    // A 64-bit store of the line address to a SiFive cache controller's
+    // `FLUSH64` register: write back if dirty, then invalidate.
+    BarCcacheFlush64 {
+        reg: u64,
+        line: u64,
+    },
+}
+
+// The instruction as assembly text.
+pub fn barrier_text(inst: BarrierInst) -> String {
+    let mut s = String::new();
+    match inst {
+        BarrierInst::BarDcCvac(a) => with_address(inout s, "dc cvac, ", a, ""),
+        BarrierInst::BarDcIvac(a) => with_address(inout s, "dc ivac, ", a, ""),
+        BarrierInst::BarDsbSy => push_text(inout s, in "dsb sy"),
+        BarrierInst::BarFence => push_text(inout s, in "fence iorw, iorw"),
+        BarrierInst::BarCboClean(a) => with_address(inout s, "cbo.clean (", a, ")"),
+        BarrierInst::BarCboFlush(a) => with_address(inout s, "cbo.flush (", a, ")"),
+        BarrierInst::BarCboInval(a) => with_address(inout s, "cbo.inval (", a, ")"),
+        BarrierInst::BarCcacheFlush64 { reg, line } => {
+            with_address(inout s, "sd ", line, ", (");
+            with_address(inout s, "", reg, ")");
+        },
+    }
+    s
+}
+
+fn with_address(inout s: String, in before: Str, address: u64, in after: Str) {
+    push_text(inout s, in before);
+    push_hex(inout s, address);
+    push_text(inout s, in after);
+}
+
+// When a sequence runs.
+pub copy enum DmaPhase {
+    // Before handing the buffer to the device (both directions).
+    PhaseBeforeDevice,
+    // After a device write completed, before the CPU reads.
+    PhaseAfterDeviceWrite,
+}
+
+// The privilege mode executing a Zicbom instruction.
+pub copy enum PrivMode {
+    PrivMachine,
+    PrivSupervisor,
+    PrivUser,
+}
+
+// `xenvcfg.CBIE`: how `CBO.INVAL` executes in less-privileged modes.
+pub copy enum Cbie {
+    CbieIllegal,
+    CbieFlush,
+    CbieReserved,
+    CbieInvalidate,
+}
+
+pub copy enum EnvRegister {
+    RegMenvcfg,
+    RegSenvcfg,
+}
+
+// The field of an `envcfg` value.
+pub fn cbie_of(envcfg: u64) -> Cbie {
+    let field = (envcfg >>% ENVCFG_CBIE_SHIFT) & ENVCFG_CBIE_MASK;
+    if field == CBIE_ILLEGAL {
+        Cbie::CbieIllegal
+    } else if field == CBIE_FLUSH {
+        Cbie::CbieFlush
+    } else if field == CBIE_RESERVED {
+        Cbie::CbieReserved
+    } else {
+        Cbie::CbieInvalidate
+    }
+}
+
+// The field value placed in an `envcfg` word.
+pub fn cbie_bits(c: Cbie) -> u64 {
+    let v = match c {
+        Cbie::CbieIllegal => CBIE_ILLEGAL,
+        Cbie::CbieFlush => CBIE_FLUSH,
+        Cbie::CbieReserved => CBIE_RESERVED,
+        Cbie::CbieInvalidate => CBIE_INVALIDATE,
+    };
+    v <<% ENVCFG_CBIE_SHIFT
+}
+
+pub copy enum DmaError {
+    DmaNoSuchChannel(u64),
+    DmaChannelBusy(u64),
+    DmaEmptyBuffer,
+    DmaRegionOverflow,
+    DmaBadLineSize(u64),
+    DmaBadDescriptorLength(u64),
+    // A buffer longer than the 32-bit byte length of a descriptor.
+    DmaLengthTooWide(u64),
+    // The device reported more bytes than the buffer holds.
+    DmaDeviceOverrun {
+        reported: u64,
+        capacity: u64,
+    },
+    DmaDeviceFault(u64),
+    DmaNotInFlight(u64),
+    // Every descriptor slot is owned by an in-flight transfer.
+    DmaRingFull,
+    DmaNotComplete,
+    // The transfer was submitted to another engine.
+    DmaForeignTransfer,
+    // A non-coherent receive buffer that does not start and end on cache
+    // block boundaries.
+    DmaPartialCacheBlock {
+        phys: u64,
+        len: u64,
+        block: u64,
+    },
+    DmaCoherenceMismatch,
+    // An access outside a `NonCoherentCache`'s memory window.
+    DmaOutOfWindow(u64),
+    // The `envcfg` registers make this Zicbom instruction raise an
+    // illegal-instruction exception in this mode.
+    DmaCboIllegal {
+        inst: BarrierInst,
+        mode: PrivMode,
+    },
+    // The Zicbom environment or the windows changed with transfers
+    // outstanding.
+    DmaTransfersInFlight(u64),
+    // `CBIE = 10` (reserved) in the register.
+    DmaReservedCbie(EnvRegister),
+    // The buffer lies outside every DMA window of the device.
+    DmaNotAddressable {
+        phys: u64,
+        len: u64,
+    },
+}
+
+// The `menvcfg` / `senvcfg` state that decides what a Zicbom instruction does
+// in `mode` (Zicbom 1.0.1): M-mode executes every `CBO.*` as written;
+// `CBO.CLEAN` / `CBO.FLUSH` below it need `CBCFE` in every governing
+// register; `CBO.INVAL` is illegal if any `CBIE` is 00, a flush if any is 01,
+// and an invalidate only if all are 11.
+pub copy struct ZicbomEnv {
+    pub mode: PrivMode,
+    pub menvcfg: u64,
+    pub senvcfg: u64,
+}
+
+impl ZicbomEnv {
+    pub fn machine() -> ZicbomEnv {
+        ZicbomEnv { mode: PrivMode::PrivMachine, menvcfg: 0, senvcfg: 0 }
+    }
+
+    pub fn supervisor_mode(menvcfg: u64) -> ZicbomEnv {
+        ZicbomEnv { mode: PrivMode::PrivSupervisor, menvcfg, senvcfg: 0 }
+    }
+
+    pub fn user_mode(menvcfg: u64, senvcfg: u64) -> ZicbomEnv {
+        ZicbomEnv { mode: PrivMode::PrivUser, menvcfg, senvcfg }
+    }
+
+    pub fn same_as(in self, other: ZicbomEnv) -> bool {
+        let same_mode = match self.mode {
+            PrivMode::PrivMachine => match other.mode {
+                PrivMode::PrivMachine => true,
+                _ => false,
+            },
+            PrivMode::PrivSupervisor => match other.mode {
+                PrivMode::PrivSupervisor => true,
+                _ => false,
+            },
+            PrivMode::PrivUser => match other.mode {
+                PrivMode::PrivUser => true,
+                _ => false,
+            },
+        };
+        same_mode && self.menvcfg == other.menvcfg && self.senvcfg == other.senvcfg
+    }
+
+    // What `inst` does here: itself, `CBO.INVAL` turned into `CBO.FLUSH`, or a
+    // failure for an instruction that traps. Other barriers are unchanged.
+    pub fn effective(in self, inst: BarrierInst) -> BarrierInst eff [Fail[DmaError]] {
+        let user = match self.mode {
+            PrivMode::PrivMachine => return inst,
+            PrivMode::PrivSupervisor => false,
+            PrivMode::PrivUser => true,
+        };
+        let illegal = DmaError::DmaCboIllegal { inst, mode: self.mode };
+        match inst {
+            BarrierInst::BarCboClean(_) | BarrierInst::BarCboFlush(_) => {
+                if (self.menvcfg & ENVCFG_CBCFE) == 0
+                    || (user && (self.senvcfg & ENVCFG_CBCFE) == 0)
+                {
+                    Fail::raise(illegal);
+                }
+                inst
+            },
+            BarrierInst::BarCboInval(a) => {
+                let machine = cbie_of(self.menvcfg);
+                let supervisor = if user {
+                    cbie_of(self.senvcfg)
+                } else {
+                    Cbie::CbieInvalidate
+                };
+                if is_reserved(machine) {
+                    Fail::raise(DmaError::DmaReservedCbie(EnvRegister::RegMenvcfg));
+                }
+                if is_reserved(supervisor) {
+                    Fail::raise(DmaError::DmaReservedCbie(EnvRegister::RegSenvcfg));
+                }
+                if is_illegal(machine) || is_illegal(supervisor) {
+                    Fail::raise(illegal);
+                }
+                if is_flush(machine) || is_flush(supervisor) {
+                    BarrierInst::BarCboFlush(a)
+                } else {
+                    inst
+                }
+            },
+            _ => inst,
+        }
+    }
+}
+
+fn is_reserved(c: Cbie) -> bool {
+    match c {
+        Cbie::CbieReserved => true,
+        _ => false,
+    }
+}
+
+fn is_illegal(c: Cbie) -> bool {
+    match c {
+        Cbie::CbieIllegal => true,
+        _ => false,
+    }
+}
+
+fn is_flush(c: Cbie) -> bool {
+    match c {
+        Cbie::CbieFlush => true,
+        _ => false,
+    }
+}
+
+fn phase_code(phase: DmaPhase) -> u64 {
+    match phase {
+        DmaPhase::PhaseBeforeDevice => PHASE_BEFORE_DEVICE,
+        DmaPhase::PhaseAfterDeviceWrite => PHASE_AFTER_DEVICE_WRITE,
+    }
+}
+
+fn word_at(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// The instructions of the library's word form: a status, then an operation and
+// its operand for each instruction.
+fn decode(
+    in words: ChunkSeq[u64],
+    phys: u64,
+    len: u64,
+    block: u64,
+    flush64: u64,
+) -> ChunkSeq[BarrierInst] eff [Fail[DmaError]] {
+    let status = word_at(in words.as_slice(), 0);
+    if status == STATUS_BAD_LINE_SIZE {
+        Fail::raise(DmaError::DmaBadLineSize(block));
+    }
+    if status == STATUS_EMPTY_BUFFER {
+        Fail::raise(DmaError::DmaEmptyBuffer);
+    }
+    if status == STATUS_REGION_OVERFLOW {
+        Fail::raise(DmaError::DmaRegionOverflow);
+    }
+    if status == STATUS_PARTIAL_CACHE_BLOCK {
+        Fail::raise(DmaError::DmaPartialCacheBlock { phys, len, block });
+    }
+    let mut seq: ChunkSeq[BarrierInst] = ChunkSeq::new();
+    let mut i = BARRIER_FIRST_WORD;
+    while i +% BARRIER_ARGUMENT_WORD < words.len() {
+        let op = word_at(in words.as_slice(), i);
+        let arg = word_at(in words.as_slice(), i +% BARRIER_ARGUMENT_WORD);
+        seq.push(
+            if op == INST_DC_CVAC {
+                BarrierInst::BarDcCvac(arg)
+            } else if op == INST_DC_IVAC {
+                BarrierInst::BarDcIvac(arg)
+            } else if op == INST_DSB_SY {
+                BarrierInst::BarDsbSy
+            } else if op == INST_FENCE_IORW_IORW {
+                BarrierInst::BarFence
+            } else if op == INST_CBO_CLEAN {
+                BarrierInst::BarCboClean(arg)
+            } else if op == INST_CBO_INVAL {
+                BarrierInst::BarCboInval(arg)
+            } else {
+                BarrierInst::BarCcacheFlush64 { reg: flush64, line: arg }
+            }
+        );
+        i = i +% INST_WORDS;
+    }
+    seq
+}
+
+// The barrier sequence for `[phys, phys + len)` with `line`-byte cache lines.
+pub fn line_barriers(
+    arch: Arch,
+    phase: DmaPhase,
+    phys: u64,
+    len: u64,
+    line: u64,
+) -> ChunkSeq[BarrierInst] eff [Fail[DmaError]] {
+    let code = match arch {
+        Arch::ArchX86_64 => ARCH_X86_64,
+        Arch::ArchAarch64 => ARCH_AARCH64,
+        Arch::ArchRiscv64 => ARCH_RISCV64,
+    };
+    let words = dma_barriers(code, phase_code(phase), phys, len, line);
+    decode(in words, phys, len, line, 0)
+}
+
+// The Zicbom sequence for non-coherent DMA on `[phys, phys + len)` with
+// `block`-byte cache blocks. After a device write the range covers whole
+// blocks.
+pub fn zicbom_barriers(phase: DmaPhase, phys: u64, len: u64, block: u64) -> ChunkSeq[BarrierInst]
+    eff [Fail[DmaError]] {
+    let words = dma_zicbom_barriers(phase_code(phase), phys, len, block);
+    decode(in words, phys, len, block, 0)
+}
+
+// Linux's `ccache_flush_range` for `[phys, phys + len)` through the register
+// at `flush64`.
+pub fn ccache_barriers(
+    phase: DmaPhase,
+    phys: u64,
+    len: u64,
+    flush64: u64,
+    line: u64,
+) -> ChunkSeq[BarrierInst] eff [Fail[DmaError]] {
+    let words = dma_ccache_barriers(phase_code(phase), phys, len, line);
+    decode(in words, phys, len, line, flush64)
+}

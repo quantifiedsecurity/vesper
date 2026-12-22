@@ -1,0 +1,270 @@
+// Replays data/devicetree.golden. Each line is one recorded answer:
+//
+//   F <digest> <hex>                    a devicetree fixture
+//   M <fixture> <digest> <len> <edits>  the fixture cut to <len> bytes with
+//                                       the `offset:byte` edits (`-` for none)
+//   I <isa> <ext> <0|1>                 isa_has_extension
+//   R <bus> <dev> <fn> <id|err ...>     requester_id
+//
+// <digest> is the FNV-1a 64 of the text module `dump` renders for the blob:
+// the failure, or the platform and every query about every node. The exit
+// status is 0 when every answer matches, else the kind of the first that does
+// not.
+use @vesper-std/fmt::text::push_u64;
+use @vesper/silicon-host::error::{DtbError, error_text};
+use @vesper/silicon-host::platform::{Platform, from_dtb, isa_has_extension, requester_id};
+use self::dump::{string, text, whole};
+
+const GOLDEN: Str = include_str("data/devicetree.golden");
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+const MISMATCH_FIXTURE: u64 = 1;
+const MISMATCH_EDIT: u64 = 2;
+const MISMATCH_ISA: u64 = 3;
+const MISMATCH_REQUESTER: u64 = 4;
+const MISMATCH_COUNT: u64 = 5;
+// The lines of each kind the golden holds at least.
+const LEAST_FIXTURES: u64 = 21;
+const LEAST_EDITS: u64 = 6300;
+const LEAST_ISA: u64 = 16;
+const LEAST_REQUESTERS: u64 = 6;
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+// The end of the field starting at `at`: the next `stop` or the end.
+fn field_end(in s: Slice[u8], at: u64, stop: u8) -> u64 {
+    let n = s.len();
+    let mut i = at;
+    while i < n && byte_at(in s, i) != stop {
+        i = i +% 1;
+    }
+    i
+}
+
+fn decimal(in s: Slice[u8]) -> u64 {
+    let mut v: u64 = 0;
+    for c in s {
+        v = (v *% 10) +% widen_u64(c -% b'0');
+    }
+    v
+}
+
+fn nibble(c: u8) -> u8 {
+    if c <= b'9' {
+        c -% b'0'
+    } else {
+        (c -% b'a') +% 10
+    }
+}
+
+fn unhex(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let n = s.len();
+    let mut i: u64 = 0;
+    while i < n {
+        bytes.push((nibble(byte_at(in s, i)) <<% 4u32) | nibble(byte_at(in s, i +% 1)));
+        i = i +% 2;
+    }
+    bytes
+}
+
+fn digest(in s: Slice[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for c in s {
+        h = (h ^ widen_u64(c)) *% FNV_PRIME;
+    }
+    h
+}
+
+fn try_platform(in blob: Slice[u8]) -> Result[Platform, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[Platform, DtbError](from_dtb(in blob))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Platform, DtbError](e),
+    }
+}
+
+fn rendered(in blob: Slice[u8]) -> u64 {
+    let mut acc: ChunkSeq[u8] = ChunkSeq::new();
+    match try_platform(in blob) {
+        Result::Ok(p) => whole(inout acc, in p),
+        Result::Err(e) => {
+            text(inout acc, in "err ");
+            let message = error_text(in e);
+            string(inout acc, in message);
+            acc.push(b'\n');
+        },
+    }
+    digest(in acc.as_slice())
+}
+
+// The fixture cut to `len` bytes (or grown with zeros) with the edits applied.
+fn edited(in fixture: Slice[u8], len: u64, in edits: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    bytes.extend(in fixture);
+    bytes.resize(len, 0);
+    let n = edits.len();
+    let mut at: u64 = 0;
+    while at < n && byte_at(in edits, at) != b'-' {
+        let colon = field_end(in edits, at, b':');
+        let end = field_end(in edits, colon, b',');
+        let offset = decimal(in edits[at..colon]);
+        let value = wrapping_u8(decimal(in edits[colon +% 1..end]));
+        let _ = bytes.try_set(offset, value);
+        at = end +% 1;
+    }
+    bytes
+}
+
+struct Fixtures {
+    bytes: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+struct Counts {
+    fixtures: u64,
+    edits: u64,
+    isa: u64,
+    requesters: u64,
+}
+
+fn fixture_line(in line: Slice[u8], inout fixtures: Fixtures) -> bool {
+    let n = line.len();
+    let space = field_end(in line, 2, b' ');
+    let want = decimal(in line[2..space]);
+    let blob = unhex(in line[space +% 1..n]);
+    fixtures.bytes.extend(in blob.as_slice());
+    fixtures.ends.push(fixtures.bytes.len());
+    rendered(in blob.as_slice()) == want
+}
+
+fn edit_line(in line: Slice[u8], in fixtures: Fixtures) -> bool {
+    let n = line.len();
+    let a = field_end(in line, 2, b' ');
+    let b = field_end(in line, a +% 1, b' ');
+    let c = field_end(in line, b +% 1, b' ');
+    let index = decimal(in line[2..a]);
+    let want = decimal(in line[a +% 1..b]);
+    let len = decimal(in line[b +% 1..c]);
+    let start = if index == 0 {
+        0
+    } else {
+        match fixtures.ends.try_get(index -% 1) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        }
+    };
+    let end = match fixtures.ends.try_get(index) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let blob = edited(in fixtures.bytes[start..end], len, in line[c +% 1..n]);
+    rendered(in blob.as_slice()) == want
+}
+
+fn isa_line(in line: Slice[u8]) -> bool {
+    let n = line.len();
+    let a = field_end(in line, 2, b' ');
+    let b = field_end(in line, a +% 1, b' ');
+    let isa = match String::from_utf8(in line[2..a]) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let ext = match String::from_utf8(in line[a +% 1..b]) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let want = byte_at(in line, n -% 1) == b'1';
+    isa_has_extension(in isa.as_str(), in ext.as_str()) == want
+}
+
+fn try_requester(bus: u64, device: u64, function: u64) -> Result[u64, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[u64, DtbError](requester_id(bus, device, function))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DtbError](e),
+    }
+}
+
+fn requester_line(in line: Slice[u8]) -> bool {
+    let n = line.len();
+    let a = field_end(in line, 2, b' ');
+    let b = field_end(in line, a +% 1, b' ');
+    let c = field_end(in line, b +% 1, b' ');
+    let found = try_requester(
+        decimal(in line[2..a]),
+        decimal(in line[a +% 1..b]),
+        decimal(in line[b +% 1..c]),
+    );
+    let mut acc: ChunkSeq[u8] = ChunkSeq::new();
+    match found {
+        Result::Ok(id) => {
+            let mut digits = String::new();
+            push_u64(inout digits, id);
+            string(inout acc, in digits);
+        },
+        Result::Err(e) => {
+            text(inout acc, in "err ");
+            let message = error_text(in e);
+            string(inout acc, in message);
+        },
+    }
+    acc.as_slice().eq(in line[c +% 1..n])
+}
+
+fn replay(inout counts: Counts) -> u64 {
+    let golden = GOLDEN.as_bytes();
+    let n = golden.len();
+    let mut fixtures = Fixtures { bytes: ChunkSeq::new(), ends: ChunkSeq::new() };
+    let mut at: u64 = 0;
+    while at < n {
+        let end = field_end(in golden, at, b'\n');
+        let kind = byte_at(in golden, at);
+        if kind == b'F' {
+            counts.fixtures = counts.fixtures +% 1;
+            if !fixture_line(in golden[at..end], inout fixtures) {
+                return MISMATCH_FIXTURE;
+            }
+        } else if kind == b'M' {
+            counts.edits = counts.edits +% 1;
+            if !edit_line(in golden[at..end], in fixtures) {
+                return MISMATCH_EDIT;
+            }
+        } else if kind == b'I' {
+            counts.isa = counts.isa +% 1;
+            if !isa_line(in golden[at..end]) {
+                return MISMATCH_ISA;
+            }
+        } else if kind == b'R' {
+            counts.requesters = counts.requesters +% 1;
+            if !requester_line(in golden[at..end]) {
+                return MISMATCH_REQUESTER;
+            }
+        }
+        at = end +% 1;
+    }
+    0
+}
+
+pub fn main() -> u64 {
+    let mut counts = Counts { fixtures: 0, edits: 0, isa: 0, requesters: 0 };
+    let status = replay(inout counts);
+    if status != 0 {
+        status
+    } else if counts.fixtures < LEAST_FIXTURES
+        || counts.edits < LEAST_EDITS
+        || counts.isa < LEAST_ISA
+        || counts.requesters < LEAST_REQUESTERS
+    {
+        MISMATCH_COUNT
+    } else {
+        0
+    }
+}

@@ -1,0 +1,194 @@
+"""Check the Lean models of Silicon: page frames and write-one-to-clear, and AIA.
+
+lean/SiliconFrames.lean and lean/SiliconAia.lean model @vesper/silicon-host.
+This task audits both sources as text, checks that the list
+`hypTrace_matches_qemu` proves the AIA model produces is the output QEMU
+printed for the hypervisor script of tests/executable/silicon-aia, and
+compiles both files, which kernel-checks every proof. The theorems are about
+the Lean models, not about the Vesper package. Lean comes from `VESPER_LEAN`,
+`.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "root_path", "scratch_dir")
+
+_FRAMES_MODEL = "SiliconFrames"
+_AIA_MODEL = "SiliconAia"
+_SCENARIOS = "/tests/executable/silicon-aia/data/scenarios.txt"
+_SCRIPT_HEADER = "scenario hypervisor "
+_EXPECT = "expect "
+_QEMU_LIST = "def qemuHyp : List Nat :="
+_FAULT_NAME = "FAULT"
+_FAULT_DEFINITION = "def FAULT : Nat := 0xfa17000000000002"
+_FAULT = 0xfa17000000000002
+_HEX = 16
+_HEX_PREFIX = "0x"
+_SORRY_REPORT = "declaration uses 'sorry'"
+_ERROR_REPORT = "error"
+_FORBIDDEN = ["sorry", "admit", "axiom ", "unsafe ", "implemented_by", "native_decide"]
+_FRAMES_THEOREMS = [
+    "w1c_preserves_unwritten",
+    "w1c_single_ack",
+    "rmw_clears_all_pending",
+    "step_preserves_pfns",
+    "step_preserves_nodup",
+    "count_partition",
+    "step_conserves_total",
+    "no_reuse_without_shootdown",
+    "pending_exit_is_shootdown",
+]
+_AIA_THEOREMS = [
+    "top_spec",
+    "top_none",
+    "claim_clears_top",
+    "claim_keeps_others",
+    "msi_asserts",
+    "external_file_is_silent",
+    "topei_ignores_delivery",
+    "warl_guest_never_external",
+    "level_file_on",
+    "level_external",
+    "level_off",
+    "msiPage_injective",
+    "qemu_s_level_drops_hart",
+    "forward_pending",
+    "forward_count",
+    "forward_targets",
+    "hgeip_iff",
+    "vseip_iff",
+    "hgeie_bit0",
+    "sgeip_needs_hgeie",
+    "vs_access_iff",
+    "vsclaim_isolated",
+    "vsclaim_own_file",
+    "toCpu_sound",
+    "toCpu_none",
+    "roundtrip",
+    "compose_sound",
+    "mapId_sound",
+    "mapId_none",
+    "mapId_mask_idem",
+    "hypTrace_matches_qemu",
+]
+
+# Remove `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    chars = list(source.elems())
+    out = []
+    depth = 0
+    skip = 0
+    in_line = False
+    for index in range(len(chars)):
+        if skip > 0:
+            skip -= 1
+            continue
+        char = chars[index]
+        if in_line:
+            if char == "\n":
+                in_line = False
+                out.append(char)
+            continue
+        pair = "".join(chars[index:index + 2])
+        if pair == "/-":
+            depth += 1
+            skip = 1
+        elif depth > 0 and pair == "-/":
+            depth -= 1
+            skip = 1
+        elif depth == 0 and pair == "--":
+            in_line = True
+        elif depth == 0:
+            out.append(char)
+    return "".join(out)
+
+def _audit_model(path: str, code: str, theorems: list, errors: list):
+    for word in _FORBIDDEN:
+        if word in code:
+            errors.append("%s uses %s" % (path, word))
+    for theorem in theorems:
+        if ("theorem " + theorem) not in code:
+            errors.append("%s: missing %s" % (path, theorem))
+
+def _number(word: str) -> int:
+    if word == _FAULT_NAME:
+        return _FAULT
+    if word.startswith(_HEX_PREFIX):
+        return int(word[len(_HEX_PREFIX):], _HEX)
+    return int(word)
+
+# What QEMU printed for the hypervisor script.
+def _recorded(ctx: TaskContext, root: str) -> list:
+    inside = False
+    for line in ctx.std.fs.read_to_string(root + _SCENARIOS).splitlines():
+        if line.startswith(_SCRIPT_HEADER):
+            inside = True
+        elif inside and line.startswith(_EXPECT):
+            return [int(word, _HEX) for word in line[len(_EXPECT):].split(" ")]
+    return []
+
+def _audit_trace(path: str, code: str, recorded: list, errors: list):
+    _, found, rest = code.partition(_QEMU_LIST)
+    _, opened, body = rest.partition("[")
+    listed, closed, _ = body.partition("]")
+    if not found or not opened or not closed:
+        errors.append(path + ": missing the qemuHyp list")
+        return
+    values = [_number(word.strip()) for word in listed.split(",")]
+    if not recorded or values != recorded:
+        errors.append(path + ": qemuHyp differs from the recorded QEMU output")
+    if _FAULT_DEFINITION not in code:
+        errors.append(path + ": FAULT is not the recorded fault value")
+
+def _audit_sources(ctx: TaskContext, root: str) -> list:
+    errors = []
+    frames = root + "/lean/" + _FRAMES_MODEL + ".lean"
+    _audit_model(frames, _strip_comments(ctx.std.fs.read_to_string(frames)), _FRAMES_THEOREMS, errors)
+    aia = root + "/lean/" + _AIA_MODEL + ".lean"
+    code = _strip_comments(ctx.std.fs.read_to_string(aia))
+    _audit_model(aia, code, _AIA_THEOREMS, errors)
+    _audit_trace(aia, code, _recorded(ctx, root), errors)
+    return errors
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+def _compile(ctx: TaskContext, lean: str, lean_dir: str, out: str, module: str):
+    # Lean names the module after its path relative to the working directory.
+    result = command(ctx, lean, ["-o", out + "/" + module + ".olean", module + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    text = result.stdout + result.stderr
+    if not result.status.success or _ERROR_REPORT in text or _SORRY_REPORT in text:
+        ctx.std.process.exit(1, "Lean model %s failed\n%s" % (module, text))
+
+def _check_silicon_lean_models(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    errors = _audit_sources(ctx, root)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Silicon Lean source audit passed\n")
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-silicon-lean-")
+    for module in [_FRAMES_MODEL, _AIA_MODEL]:
+        _compile(ctx, lean, root + "/lean", out, module)
+    ctx.std.io.stdout.write("Silicon Lean models check\n")
+    return 0
+
+check_silicon_lean_models = task(
+    kind = "check-silicon-lean-models",
+    group = ["ci"],
+    summary = "Audit and kernel-check the Lean models of Silicon",
+    implementation = _check_silicon_lean_models,
+)

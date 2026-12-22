@@ -1,0 +1,2331 @@
+// The interrupt fabric of a RISC-V devicetree platform: the controllers of
+// `intc.ves`, one `Cpu` per enabled hart, and the routing that installs
+// service routines through the controller registers.
+//
+// A cause is enabled (`mie`) once a routine is installed for it. The
+// controllers' output levels are re-evaluated after every operation (`sync`)
+// and a rising level raises the cause on that hart's `Cpu`, where
+// `mstatus.MIE` (the `IrqGuard`) decides whether it runs now or stays
+// pending. External-interrupt delivery claims, runs the routine and
+// completes, until nothing is left: it claims from the hart's IMSIC file
+// (`*topei`), then its APLIC IDCs (`claimi`), then its PLIC contexts. A level
+// that stays high after `STORM_BUDGET` runs is counted as a storm and left
+// asserted.
+//
+// An IMSIC file whose hart and level a PLIC context or a direct APLIC IDC
+// also reaches supports `eidelivery` = 0x40000000 and resets to it: the
+// hart's external interrupt at that level then comes from the PLIC or APLIC
+// instead of the file (AIA §3.8.1). Routing a wired source selects
+// 0x40000000, refused while the file delivers its own MSIs; routing an MSI
+// selects 1.
+//
+// A service routine is a token the caller chooses; `IntcHandlers::service`
+// gets it back with the event. It holds the `IntcHandle`, to acknowledge its
+// device or move MTIMECMP.
+//
+// Machine-mode software receives MEIP from its M-level PLIC contexts, APLIC
+// IDCs or IMSIC file, MSIP and MTIP; supervisor-mode software receives SEIP
+// and SSIP from the ACLINT SSWI. The supervisor timer comes from SBI or Sstc,
+// which a devicetree does not describe, so it is not modelled. This models
+// the controllers' register protocol; it is not a cycle model and runs no
+// code on a RISC-V core.
+use @vesper/silicon::{
+    Fabric,
+    IntcFault,
+    Msi,
+    MsiCfg,
+    fabric_advance_mtime,
+    fabric_aplic_count,
+    fabric_aplic_header,
+    fabric_aplic_is_delegated_here,
+    fabric_aplic_write32,
+    fabric_claim_external,
+    fabric_clip_hgeie,
+    fabric_complete_external,
+    fabric_files_len,
+    fabric_guest_files,
+    fabric_hyp_harts,
+    fabric_imsic_file,
+    fabric_level,
+    fabric_locate_file,
+    fabric_lost_msis,
+    fabric_plic_base,
+    fabric_plic_context,
+    fabric_plic_count,
+    fabric_plic_set_edge,
+    fabric_push_lost_msi,
+    fabric_root_of,
+    fabric_settle,
+    fabric_truncate_files,
+    msi_address,
+};
+use @vesper-std/fmt::text::push_hex_u64;
+use self::error::{DtbError, push_text, text_copy};
+use self::intc::{
+    Ctl,
+    Delivery,
+    EIDELIVERY_ON,
+    EXT_SUPERVISOR,
+    Enabled,
+    ExternalDelivery,
+    FABRIC_APLIC,
+    FABRIC_IMSIC,
+    FABRIC_PLIC,
+    Forward,
+    GuestDelivery,
+    HartCause,
+    IMSIC_IDS_PER_WORD,
+    IMSIC_ISELS_PER_WORD,
+    ISEL_EIDELIVERY,
+    ISEL_EIE0,
+    IntcError,
+    IntcHandle,
+    IntcStats,
+    MEIP,
+    MSIP,
+    MTIP,
+    NO_INDEX,
+    PLIC_MAX_PRIORITY,
+    PciMsi,
+    Privilege,
+    REG_BYTES,
+    RUN_EXTERNAL,
+    RUN_GUEST,
+    RUN_LOCAL,
+    SGEIP,
+    SSIP,
+    STORM_BUDGET,
+    VSEIP,
+    aplic_index,
+    ctl_key,
+    lift_fault,
+    target_word,
+    want_word,
+};
+use self::irq::{
+    Cpu,
+    Finished,
+    IrqError,
+    IrqGuard,
+    IsrCtx,
+    IsrSpinLock,
+    NextIrq,
+    Restored,
+    Unmasked,
+};
+use self::ledger::Ledger;
+use self::platform::{
+    Arch,
+    ClintInfo,
+    ClintKind,
+    ControllerKind,
+    IMSIC_MIN_GROUP_INDEX_SHIFT,
+    IMSIC_PAGE,
+    ImsicInfo,
+    IrqLine,
+    Platform,
+    Trigger,
+};
+
+// PLIC register map.
+const PLIC_ENABLE: u64 = 0x2000;
+const PLIC_ENABLE_STRIDE: u64 = 0x80;
+const PLIC_SOURCES_PER_WORD: u64 = 32;
+// Priority levels a PLIC priority (and an IMSIC identity band) spans.
+const PLIC_PRIORITY_LEVELS: u64 = 8;
+// Interrupt cells of a PLIC specifier that carries trigger flags, the form
+// that can describe an edge-triggered source.
+const PLIC_FLAGS_SPECIFIER_CELLS: u64 = 2;
+
+// APLIC domain registers.
+const APLIC_REG_BYTES: u64 = 4;
+const APLIC_MMSIADDRCFG: u64 = 0x1bc0;
+const APLIC_MMSIADDRCFGH: u64 = 0x1bc4;
+const APLIC_SMSIADDRCFG: u64 = 0x1bc8;
+const APLIC_SMSIADDRCFGH: u64 = 0x1bcc;
+const APLIC_SETIENUM: u64 = 0x1edc;
+const APLIC_TARGET_ARRAY: u64 = 0x3000;
+const APLIC_TARGET_HART_SHIFT: u32 = 18;
+const APLIC_IDC: u64 = 0x4000;
+const APLIC_IDC_BYTES: u64 = 32;
+const APLIC_IDC_IDELIVERY: u64 = 0;
+const APLIC_DOMAINCFG_IE: u64 = 0x100;
+const APLIC_DOMAINCFG_DM: u64 = 0x4;
+const APLIC_SOURCECFG_D: u64 = 0x400;
+// `sourcecfg.SM` of each wired trigger type.
+const SM_EDGE_RISING: u64 = 4;
+const SM_EDGE_FALLING: u64 = 5;
+const SM_LEVEL_HIGH: u64 = 6;
+const SM_LEVEL_LOW: u64 = 7;
+
+// The fields of `mmsiaddrcfgh` / `smsiaddrcfgh`.
+const MSIADDRCFGH_PPN: u64 = 0xfff;
+const MSIADDRCFGH_PPN_SHIFT: u32 = 32;
+const MSIADDRCFGH_LHXW_SHIFT: u32 = 12;
+const MSIADDRCFGH_LHXW: u64 = 0xf;
+const MSIADDRCFGH_HHXW_SHIFT: u32 = 16;
+const MSIADDRCFGH_HHXW: u64 = 0x7;
+const MSIADDRCFGH_LHXS_SHIFT: u32 = 20;
+const MSIADDRCFGH_HHXS_SHIFT: u32 = 24;
+const MSIADDRCFGH_HHXS: u64 = 0x1f;
+const MSIADDRCFGH_L_SHIFT: u32 = 31;
+const PAGE_SHIFT: u64 = 12;
+
+// IMSIC interrupt-file registers.
+// Where `*topei` holds the identity.
+const TOP_ID_SHIFT: u32 = 16;
+
+// CLINT / ACLINT register map.
+const CLINT_MTIMECMP: u64 = 0x4000;
+const CLINT_MTIME: u64 = 0xbff8;
+const CLINT_SIP_BYTES: u64 = 4;
+const CLINT_MTIMECMP_BYTES: u64 = 8;
+// A CLINT's `interrupts-extended` lists MSIP then MTIP for each hart.
+const CLINT_TARGETS_PER_HART: u64 = 2;
+const CLINT_TIMER_TARGET: u64 = 1;
+const ACLINT_MTIMER_MTIME_REG: u64 = 0;
+const ACLINT_MTIMER_MTIMECMP_REG: u64 = 1;
+
+const HALF_SHIFT: u32 = 32;
+const LOW_HALF: u64 = 0xffffffff;
+const U64_ONES: u64 = 0xffffffffffffffff;
+
+copy struct RegisterWrite {
+    addr: u64,
+    value: u64,
+}
+
+// What a service routine is given.
+pub struct IrqEvent {
+    // The proof that it runs as an interrupt, for `lock_from_isr`.
+    pub ctx: IsrCtx,
+    pub hart: u64,
+    pub cause: u64,
+    // The claimed PLIC or APLIC source of an external interrupt (the IMSIC
+    // identity of an MSI no APLIC source sent), the guest file's identity of
+    // a VS-level claim, else the cause.
+    pub source: u64,
+    // The token the routine was installed with.
+    pub token: u64,
+}
+
+pub trait IntcHandlers {
+    fn service(inout self, inout intc: IntcHandle, in event: IrqEvent);
+}
+
+// The routine of a claimed source or identity of a controller.
+copy struct Route {
+    key: u64,
+    number: u64,
+    token: u64,
+}
+
+copy struct GuestRoute {
+    hart: u64,
+    guest: u64,
+    id: u64,
+    token: u64,
+}
+
+// An allocated identity of guest file `g` (0 is the hart's own) behind file
+// `k` of IMSIC `b`.
+copy struct IdUse {
+    b: u64,
+    k: u64,
+    g: u64,
+    id: u64,
+}
+
+// The PLIC and context of a hart's external interrupt.
+pub copy struct PlicContext {
+    pub plic: u64,
+    pub context: u64,
+}
+
+pub struct RiscvIntc {
+    // The controllers. A change made through it is seen by the harts at the
+    // next operation.
+    pub intc: IntcHandle,
+    privilege: Privilege,
+    hart_ids: ChunkSeq[u64],
+    cpus: ChunkSeq[Cpu],
+    used: ChunkSeq[IdUse],
+    routes: ChunkSeq[Route],
+    guest_routes: ChunkSeq[GuestRoute],
+}
+
+fn mask_bits(width: u64) -> u64 {
+    (1u64 <<% wrapping_u32(width)) -% 1
+}
+
+// The identity bit of `id` within its word.
+fn id_bit(id: u64) -> u64 {
+    1u64 <<% wrapping_u32(id % IMSIC_IDS_PER_WORD)
+}
+
+fn id_isel(first: u64, id: u64) -> u64 {
+    first +% (IMSIC_ISELS_PER_WORD *% (id / IMSIC_IDS_PER_WORD))
+}
+
+fn imsic_index(in platform: Platform, path: Str) -> u64 {
+    for i in 0..platform.imsics.len() {
+        match platform.imsics.try_get(i) {
+            Option::Some(m) => {
+                if m.path.as_bytes().eq(in path.as_bytes()) {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NO_INDEX
+}
+
+fn layout_error(in imsic: ImsicInfo, detail: Str) -> IntcError {
+    let mut text = String::new();
+    push_text(inout text, in detail);
+    IntcError::IeImsicLayout { imsic: text_copy(in imsic.path), detail: text }
+}
+
+// The page number that file addresses of `imsic` are built on.
+fn base_ppn(in imsic: ImsicInfo, group_bits: u64, hhxs: u64) -> u64 {
+    let ppn = match imsic.files.try_get(0) {
+        Option::Some(address) => address >> PAGE_SHIFT,
+        Option::None => 0,
+    };
+    let harts = mask_bits(imsic.hart_index_bits) <<% wrapping_u32(imsic.guest_index_bits);
+    let groups = mask_bits(group_bits) <<% wrapping_u32(hhxs +% PAGE_SHIFT);
+    ppn & (harts ^ U64_ONES) & (groups ^ U64_ONES)
+}
+
+// The hart index whose file is at `address`, searching `harts` indexes.
+fn hart_of(cfg: MsiCfg, supervisor: bool, address: u64, harts: u64) -> Option[u64] {
+    let mut h: u64 = 0;
+    while h < harts {
+        if msi_address(cfg, supervisor, h, 0) == address {
+            return Option::Some(h);
+        }
+        h = h +% 1;
+    }
+    Option::None
+}
+
+fn check_reachable(in imsic: ImsicInfo, cfg: MsiCfg, supervisor: bool, harts: u64) -> ()
+    eff [Fail[IntcError]] {
+    for address in imsic.files.as_slice() {
+        match hart_of(cfg, supervisor, address, harts) {
+            Option::Some(_) => {},
+            Option::None => {
+                let mut detail = String::new();
+                push_text(inout detail, in "file 0x");
+                push_hex_u64(inout detail, address, 1);
+                push_text(inout detail, in " has no hart index");
+                Fail::raise(IntcError::IeImsicLayout { imsic: text_copy(in imsic.path), detail });
+            },
+        }
+    }
+}
+
+// The APLIC MSI address configuration that points a domain at the M-level
+// files `m`, as firmware derives it (the fields Linux's `aplic_msi_setup`
+// reads back).
+fn machine_cfg(in m: ImsicInfo) -> MsiCfg eff [Fail[IntcError]] {
+    let hhxs = m.group_index_shift -% IMSIC_MIN_GROUP_INDEX_SHIFT;
+    if hhxs > MSIADDRCFGH_HHXS
+        || m.hart_index_bits > MSIADDRCFGH_LHXW
+        || m.group_index_bits > MSIADDRCFGH_HHXW
+    {
+        Fail::raise(layout_error(in m, "index fields too wide"));
+    }
+    MsiCfg {
+        m_ppn: base_ppn(in m, m.group_index_bits, hhxs),
+        s_ppn: 0,
+        hhxs,
+        lhxs_m: m.guest_index_bits,
+        lhxs_s: 0,
+        hhxw: m.group_index_bits,
+        lhxw: m.hart_index_bits,
+        locked: false,
+    }
+}
+
+fn harts_of(cfg: MsiCfg) -> u64 {
+    1u64 <<% wrapping_u32(cfg.lhxw +% cfg.hhxw)
+}
+
+// The configuration for M-level files alone, with a check that every file
+// address is expressible.
+pub fn msi_addr_cfg(in m: ImsicInfo) -> MsiCfg eff [Fail[IntcError]] {
+    let cfg = machine_cfg(in m);
+    check_reachable(in m, cfg, false, harts_of(cfg));
+    cfg
+}
+
+// The same for M-level and S-level files.
+pub fn msi_addr_cfg_with(in m: ImsicInfo, in s: ImsicInfo) -> MsiCfg eff [Fail[IntcError]] {
+    let mut cfg = machine_cfg(in m);
+    cfg.s_ppn = base_ppn(in s, m.group_index_bits, cfg.hhxs);
+    cfg.lhxs_s = s.guest_index_bits;
+    check_reachable(in m, cfg, false, harts_of(cfg));
+    check_reachable(in s, cfg, true, harts_of(cfg));
+    cfg
+}
+
+fn high_m(cfg: MsiCfg) -> u64 {
+    let locked: u64 = if cfg.locked { 1 } else { 0 };
+    (locked <<% MSIADDRCFGH_L_SHIFT)
+        | (cfg.hhxs <<% MSIADDRCFGH_HHXS_SHIFT)
+        | (cfg.lhxs_m <<% MSIADDRCFGH_LHXS_SHIFT)
+        | (cfg.hhxw <<% MSIADDRCFGH_HHXW_SHIFT)
+        | (cfg.lhxw <<% MSIADDRCFGH_LHXW_SHIFT)
+        | ((cfg.m_ppn >> MSIADDRCFGH_PPN_SHIFT) & MSIADDRCFGH_PPN)
+}
+
+fn high_s(cfg: MsiCfg) -> u64 {
+    (cfg.lhxs_s <<% MSIADDRCFGH_LHXS_SHIFT)
+        | ((cfg.s_ppn >> MSIADDRCFGH_PPN_SHIFT) & MSIADDRCFGH_PPN)
+}
+
+fn domain_write(inout f: Fabric, d: u64, addr: u64, v: u64) -> () eff [Fail[IntcError]] {
+    handle Fail[IntcFault] in {
+        fabric_aplic_write32(inout f, d, addr, v & LOW_HALF)
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(lift_fault(e)),
+    }
+}
+
+// The IMSIC that root domain `d` delivers MSIs through, or none.
+fn root_imsic(in platform: Platform, d: u64) -> u64 {
+    match platform.aplics.try_get(d) {
+        Option::Some(a) => match a.parent {
+            Option::Some(_) => NO_INDEX,
+            Option::None => match a.msi_parent {
+                Option::Some(path) => imsic_index(in platform, path.as_str()),
+                Option::None => NO_INDEX,
+            },
+        },
+        Option::None => NO_INDEX,
+    }
+}
+
+// The S-level files of the first child of `d` that names an IMSIC, or none.
+fn supervisor_imsic(in platform: Platform, d: u64) -> u64 {
+    let count = match platform.aplics.try_get(d) {
+        Option::Some(a) => a.children.len(),
+        Option::None => 0,
+    };
+    for c in 0..count {
+        let found = child_imsic(in platform, d, c);
+        if found != NO_INDEX {
+            return found;
+        }
+    }
+    NO_INDEX
+}
+
+// The M-level configuration of the root domain `d`, or none when it does not
+// deliver through MSIs.
+fn root_cfg(in platform: Platform, d: u64) -> Option[MsiCfg] eff [Fail[IntcError]] {
+    let m = root_imsic(in platform, d);
+    let s = supervisor_imsic(in platform, d);
+    match platform.imsics.try_get(m) {
+        Option::Some(machine) => match platform.imsics.try_get(s) {
+            Option::Some(supervisor) => Option::Some(msi_addr_cfg_with(in machine, in supervisor)),
+            Option::None => Option::Some(msi_addr_cfg(in machine)),
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The IMSIC of child `c` of domain `d`.
+fn child_imsic(in platform: Platform, d: u64, c: u64) -> u64 {
+    let child = match platform.aplics.try_get(d) {
+        Option::Some(a) => match a.children.try_get(c) {
+            Option::Some(path) => aplic_index(in platform, in path),
+            Option::None => NO_INDEX,
+        },
+        Option::None => NO_INDEX,
+    };
+    match platform.aplics.try_get(child) {
+        Option::Some(a) => match a.msi_parent {
+            Option::Some(path) => imsic_index(in platform, path.as_str()),
+            Option::None => NO_INDEX,
+        },
+        Option::None => NO_INDEX,
+    }
+}
+
+// How many domains lie between `d` and its root.
+fn depth_of(in intc: IntcHandle, d: u64) -> u64 {
+    let count = fabric_aplic_count(in intc.fabric);
+    let mut at = d;
+    let mut n: u64 = 0;
+    while fabric_root_of(in intc.fabric, at) != at {
+        let parent = match intc.platform.aplics.try_get(at) {
+            Option::Some(a) => match a.parent {
+                Option::Some(path) => aplic_index(in intc.platform, in path),
+                Option::None => NO_INDEX,
+            },
+            Option::None => NO_INDEX,
+        };
+        if parent != NO_INDEX {
+            at = parent;
+        }
+        n = n +% 1;
+        if n > count {
+            break;
+        }
+    }
+    n
+}
+
+// The `sourcecfg` writes that delegate the sources domain `d` names to its
+// children.
+fn delegations_of(in intc: IntcHandle, d: u64) -> ChunkSeq[RegisterWrite] {
+    let sources = fabric_aplic_header(in intc.fabric, d).sources;
+    let mut writes: ChunkSeq[RegisterWrite] = ChunkSeq::new();
+    match intc.platform.aplics.try_get(d) {
+        Option::Some(info) => {
+            for i in 0..info.delegations.len() {
+                match info.delegations.try_get(i) {
+                    Option::Some(del) => {
+                        let mut child = NO_INDEX;
+                        for c in 0..info.children.len() {
+                            match info.children.try_get(c) {
+                                Option::Some(path) => {
+                                    if child == NO_INDEX
+                                        && path.as_bytes().eq(in del.child.as_bytes())
+                                    {
+                                        child = c;
+                                    }
+                                },
+                                Option::None => {},
+                            }
+                        }
+                        if child != NO_INDEX {
+                            let last = if del.last < sources {
+                                del.last
+                            } else {
+                                sources
+                            };
+                            let mut s = del.first;
+                            while s <= last {
+                                writes.push(RegisterWrite {
+                                    addr: info.base +% (APLIC_REG_BYTES *% s),
+                                    value: APLIC_SOURCECFG_D | child,
+                                });
+                                s = s +% 1;
+                            }
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+        },
+        Option::None => {},
+    }
+    writes
+}
+
+// What M-mode firmware does before S-mode software runs: program each root
+// domain's MSI address configuration from the IMSIC nodes, lock it, and apply
+// the devicetree's delegations. M-mode software does this itself, so for
+// M-mode only the configuration is programmed (unlocked) and nothing is
+// delegated.
+fn firmware(inout intc: IntcHandle, privilege: Privilege) -> () eff [Fail[IntcError]] {
+    let supervisor = match privilege {
+        Privilege::IntcSupervisor => true,
+        Privilege::IntcMachine => false,
+    };
+    let count = fabric_aplic_count(in intc.fabric);
+    for d in 0..count {
+        match root_cfg(in intc.platform, d) {
+            Option::Some(found) => {
+                let mut cfg = found;
+                cfg.locked = supervisor;
+                let base = fabric_aplic_header(in intc.fabric, d).base;
+                domain_write(inout intc.fabric, d, base +% APLIC_MMSIADDRCFG, cfg.m_ppn);
+                domain_write(inout intc.fabric, d, base +% APLIC_SMSIADDRCFG, cfg.s_ppn);
+                domain_write(inout intc.fabric, d, base +% APLIC_SMSIADDRCFGH, high_s(cfg));
+                domain_write(inout intc.fabric, d, base +% APLIC_MMSIADDRCFGH, high_m(cfg));
+            },
+            Option::None => {},
+        }
+    }
+    if supervisor {
+        // Parents first, so a grandchild's delegation finds its sources
+        // active in the child.
+        for depth in 0..(count +% 2) {
+            for d in 0..count {
+                if depth_of(in intc, d) == depth {
+                    let writes = delegations_of(in intc, d);
+                    for w in writes.as_slice() {
+                        domain_write(inout intc.fabric, d, w.addr, w.value);
+                    }
+                    fabric_settle(inout intc.fabric);
+                }
+            }
+        }
+    }
+    fabric_settle(inout intc.fabric);
+}
+
+// Software slots of a CLINT/ACLINT block: MSIP or SSIP bits and MTIMECMP
+// registers, one per index.
+fn clint_slots(in info: ClintInfo) -> u64 {
+    match info.kind {
+        ClintKind::ClintSifive => {
+            (info.targets.len() +% 1) / CLINT_TARGETS_PER_HART
+        },
+        _ => info.targets.len(),
+    }
+}
+
+fn target_at(in info: ClintInfo, i: u64) -> u64 {
+    match info.targets.try_get(i) {
+        Option::Some(t) => target_word(t),
+        Option::None => NO_INDEX,
+    }
+}
+
+// Software-interrupt target of index `k`.
+fn sw_target(in info: ClintInfo, k: u64) -> u64 {
+    match info.kind {
+        ClintKind::ClintSifive => target_at(in info, CLINT_TARGETS_PER_HART *% k),
+        ClintKind::ClintMswi => target_at(in info, k),
+        ClintKind::ClintSswi => target_at(in info, k),
+        ClintKind::ClintMtimer => NO_INDEX,
+    }
+}
+
+fn timer_target(in info: ClintInfo, k: u64) -> u64 {
+    match info.kind {
+        ClintKind::ClintSifive =>
+            target_at(in info, (CLINT_TARGETS_PER_HART *% k) +% CLINT_TIMER_TARGET),
+        ClintKind::ClintMtimer => target_at(in info, k),
+        _ => NO_INDEX,
+    }
+}
+
+fn region_base(in info: ClintInfo, i: u64) -> u64 {
+    match info.regs.try_get(i) {
+        Option::Some(r) => r.base,
+        Option::None => 0,
+    }
+}
+
+// The address of the register of `cause` for target `want` in one block, or
+// none.
+fn register_in(in info: ClintInfo, want: u64, cause: u64) -> u64 {
+    let software = cause == MSIP || cause == SSIP;
+    for k in 0..clint_slots(in info) {
+        match info.kind {
+            ClintKind::ClintSifive => {
+                if cause == MSIP && sw_target(in info, k) == want {
+                    return region_base(in info, 0) +% (CLINT_SIP_BYTES *% k);
+                }
+                if cause == MTIP && timer_target(in info, k) == want {
+                    return region_base(in info, 0) +% CLINT_MTIMECMP +% (CLINT_MTIMECMP_BYTES *% k);
+                }
+            },
+            ClintKind::ClintMswi | ClintKind::ClintSswi => {
+                if software && sw_target(in info, k) == want {
+                    return region_base(in info, 0) +% (CLINT_SIP_BYTES *% k);
+                }
+            },
+            ClintKind::ClintMtimer => {
+                if cause == MTIP && timer_target(in info, k) == want {
+                    return region_base(in info, ACLINT_MTIMER_MTIMECMP_REG)
+                        +% (CLINT_MTIMECMP_BYTES *% k);
+                }
+            },
+        }
+    }
+    NO_INDEX
+}
+
+fn push_cause(inout causes: ChunkSeq[u64], t_hart: u64, cause: Option[u64], hart: u64) {
+    if t_hart != hart {
+        return;
+    }
+    let c = match cause {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let mut sorted: ChunkSeq[u64] = ChunkSeq::new();
+    let mut placed = false;
+    for have in causes.as_slice() {
+        if !placed && c <= have {
+            if c < have {
+                sorted.push(c);
+            }
+            placed = true;
+        }
+        sorted.push(have);
+    }
+    if !placed {
+        sorted.push(c);
+    }
+    causes = sorted;
+}
+
+// The local causes the platform's PLIC, APLIC, IMSIC and CLINT/ACLINT blocks
+// wire to `hart` (hidden outputs excluded), in ascending order.
+pub fn local_causes(in platform: Platform, hart: u64) -> ChunkSeq[u64] {
+    let mut causes: ChunkSeq[u64] = ChunkSeq::new();
+    for i in 0..platform.clints.len() {
+        match platform.clints.try_get(i) {
+            Option::Some(c) => {
+                for t in c.targets.as_slice() {
+                    push_cause(inout causes, t.hart, t.cause, hart);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..platform.plics.len() {
+        match platform.plics.try_get(i) {
+            Option::Some(p) => {
+                for t in p.contexts.as_slice() {
+                    push_cause(inout causes, t.hart, t.cause, hart);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..platform.aplics.len() {
+        match platform.aplics.try_get(i) {
+            Option::Some(a) => {
+                for t in a.idcs.as_slice() {
+                    push_cause(inout causes, t.hart, t.cause, hart);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..platform.imsics.len() {
+        match platform.imsics.try_get(i) {
+            Option::Some(m) => {
+                for t in m.targets.as_slice() {
+                    push_cause(inout causes, t.hart, t.cause, hart);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    causes
+}
+
+fn node_path(in platform: Platform, in device: Str) -> String eff [Fail[IntcError]] {
+    handle Fail[DtbError] in {
+        platform.node_path(in device)
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(IntcError::IeDtb(e)),
+    }
+}
+
+// The first interrupt line of `device` that goes to a PLIC or APLIC domain:
+// its index in `irq_lines`, and the controller.
+copy struct DeviceLine {
+    line: u64,
+    ctl: Ctl,
+    number: u64,
+}
+
+fn wired_controller(in platform: Platform, in path: String) -> Option[Ctl] {
+    for i in 0..platform.plics.len() {
+        match platform.plics.try_get(i) {
+            Option::Some(p) => {
+                if p.path.as_bytes().eq(in path.as_bytes()) {
+                    return Option::Some(Ctl::LinePlic(i));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let d = aplic_index(in platform, in path);
+    if d != NO_INDEX {
+        return Option::Some(Ctl::LineAplic(d));
+    }
+    Option::None
+}
+
+fn device_line(in platform: Platform, in device: Str) -> DeviceLine eff [Fail[IntcError]] {
+    let path = node_path(in platform, in device);
+    for i in 0..platform.irq_lines.len() {
+        match platform.irq_lines.try_get(i) {
+            Option::Some(l) => {
+                if l.device.as_bytes().eq(in path.as_bytes()) {
+                    match wired_controller(in platform, in l.controller) {
+                        Option::Some(ctl) => return DeviceLine { line: i, ctl, number: l.number },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Fail::raise(IntcError::IeNotOnPlic(path))
+}
+
+fn copy_line(in platform: Platform, line: u64) -> Option[IrqLine] {
+    match platform.irq_lines.try_get(line) {
+        Option::Some(l) => {
+            let mut specifier: ChunkSeq[u64] = ChunkSeq::new();
+            specifier.extend(in l.specifier.as_slice());
+            Option::Some(
+                IrqLine {
+                    device: text_copy(in l.device),
+                    controller: text_copy(in l.controller),
+                    number: l.number,
+                    specifier,
+                },
+            )
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn line_trigger(in platform: Platform, line: u64) -> Trigger eff [Fail[IntcError]] {
+    match copy_line(in platform, line) {
+        Option::Some(l) => handle Fail[DtbError] in {
+            platform.trigger(in l)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(IntcError::IeDtb(e)),
+        },
+        Option::None => Fail::raise(IntcError::IeNoPlic),
+    }
+}
+
+fn unsupported(in platform: Platform, line: u64, trigger: Trigger) -> IntcError {
+    let device = match platform.irq_lines.try_get(line) {
+        Option::Some(l) => text_copy(in l.device),
+        Option::None => String::new(),
+    };
+    IntcError::IeUnsupportedTrigger { device, trigger }
+}
+
+// Whether the line's controller is a PLIC whose specifier carries trigger
+// flags.
+fn edge_capable(in platform: Platform, line: u64) -> bool {
+    match platform.irq_lines.try_get(line) {
+        Option::Some(l) => {
+            if l.specifier.len() != PLIC_FLAGS_SPECIFIER_CELLS {
+                return false;
+            }
+            for i in 0..platform.controllers.len() {
+                match platform.controllers.try_get(i) {
+                    Option::Some(c) => {
+                        if c.path.as_bytes().eq(in l.controller.as_bytes()) {
+                            match c.kind {
+                                ControllerKind::CtlPlic { ndev } => return true,
+                                _ => {},
+                            }
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+            false
+        },
+        Option::None => false,
+    }
+}
+
+fn copy_external(in e: ExternalDelivery) -> ExternalDelivery {
+    ExternalDelivery {
+        hart: e.hart,
+        cause: e.cause,
+        controller: text_copy(in e.controller),
+        number: e.number,
+        source: e.source,
+    }
+}
+
+fn copy_pci(in m: PciMsi) -> PciMsi {
+    let imsic = match m.imsic {
+        Option::Some(path) => Option::Some(text_copy(in path)),
+        Option::None => Option::None,
+    };
+    PciMsi {
+        rid: m.rid,
+        device_id: m.device_id,
+        controller: text_copy(in m.controller),
+        bus_addr: m.bus_addr,
+        cpu_addr: m.cpu_addr,
+        data: m.data,
+        imsic,
+        hart: m.hart,
+        guest: m.guest,
+        in_parent: m.in_parent,
+    }
+}
+
+impl RiscvIntc {
+    // The controllers and one `Cpu` per enabled hart of `platform`. A platform
+    // may have no PLIC (only local interrupts, or AIA).
+    pub fn new(
+        sink platform: Platform,
+        privilege: Privilege,
+        inout ledger.{id, minted}: Ledger,
+    ) -> RiscvIntc eff [Fail[IntcError]] {
+        match platform.arch {
+            Arch::ArchRiscv64 => {},
+            _ => Fail::raise(IntcError::IeNotRiscv(platform.arch)),
+        }
+        let mut hart_ids: ChunkSeq[u64] = ChunkSeq::new();
+        for i in 0..platform.harts.len() {
+            match platform.harts.try_get(i) {
+                Option::Some(h) => hart_ids.push(h.id),
+                Option::None => {},
+            }
+        }
+        let mut intc = IntcHandle::new(sink platform);
+        firmware(inout intc, privilege);
+        let mut cpus: ChunkSeq[Cpu] = ChunkSeq::new();
+        for _ in 0..hart_ids.len() {
+            cpus.push(Cpu::new(Arch::ArchRiscv64, inout ledger));
+        }
+        RiscvIntc {
+            intc,
+            privilege,
+            hart_ids,
+            cpus,
+            used: ChunkSeq::new(),
+            routes: ChunkSeq::new(),
+            guest_routes: ChunkSeq::new(),
+        }
+    }
+
+    pub fn privilege(in self) -> Privilege {
+        self.privilege
+    }
+
+    pub fn hart_ids(in self) -> ChunkSeq[u64] {
+        let mut copied: ChunkSeq[u64] = ChunkSeq::new();
+        copied.extend(in self.hart_ids.as_slice());
+        copied
+    }
+
+    fn cpu_index(in self, hart: u64) -> u64 eff [Fail[IntcError]] {
+        let mut i: u64 = 0;
+        for h in self.hart_ids.as_slice() {
+            if h == hart {
+                return i;
+            }
+            i = i +% 1;
+        }
+        Fail::raise(IntcError::IeNoSuchHart(hart))
+    }
+
+    // ------------------------------------------------------------ the harts
+
+    pub fn disable_local_save(
+        inout self,
+        hart: u64,
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+    ) -> IrqGuard eff [Fail[IntcError]] {
+        let i = self.cpu_index(hart);
+        match self.cpus.try_get_mut(i) {
+            Option::Some(cpu) => cpu.disable_local_save(inout ledger),
+            Option::None => Fail::raise(IntcError::IeNoSuchHart(hart)),
+        }
+    }
+
+    // Restores the hart's interrupt state and delivers what becomes unmasked.
+    // Call `sync` afterwards to raise levels that rose meanwhile.
+    pub fn restore_local[H: IntcHandlers](
+        inout self,
+        hart: u64,
+        inout handlers: H,
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        sink guard: IrqGuard,
+    ) -> Restored {
+        let mut index = NO_INDEX;
+        let mut i: u64 = 0;
+        for h in self.hart_ids.as_slice() {
+            if h == hart && index == NO_INDEX {
+                index = i;
+            }
+            i = i +% 1;
+        }
+        let unmasked = match self.cpus.try_get_mut(index) {
+            Option::Some(cpu) => cpu.unmask(inout ledger, sink guard),
+            Option::None => {
+                let error = IrqError::IrqWrongCpu { guard_cpu: guard.cpu_id(), cpu: 0 };
+                Unmasked::UnmaskRefused { guard, error }
+            },
+        };
+        match unmasked {
+            Unmasked::UnmaskedCore { deliver } => {
+                if deliver {
+                    self.deliver(index, inout handlers);
+                }
+                Restored::IrqRestored
+            },
+            Unmasked::UnmaskRefused { guard, error } => Restored::IrqRefused { guard, error },
+        }
+    }
+
+    // The interrupts the hart has taken, in order.
+    pub fn delivered(in self, hart: u64) -> ChunkSeq[u64] eff [Fail[IntcError]] {
+        match self.cpus.try_get(self.cpu_index(hart)) {
+            Option::Some(cpu) => cpu.delivered(),
+            Option::None => Fail::raise(IntcError::IeNoSuchHart(hart)),
+        }
+    }
+
+    // Raised interrupts the hart has not taken.
+    pub fn pending(in self, hart: u64) -> u64 eff [Fail[IntcError]] {
+        match self.cpus.try_get(self.cpu_index(hart)) {
+            Option::Some(cpu) => cpu.pending(),
+            Option::None => Fail::raise(IntcError::IeNoSuchHart(hart)),
+        }
+    }
+
+    // A lock shared between thread context on the hart and its routines.
+    pub fn spin_lock(
+        in self,
+        hart: u64,
+        value: u64,
+        inout ledger.{id, minted}: Ledger,
+    ) -> IsrSpinLock eff [Fail[IntcError]] {
+        match self.cpus.try_get(self.cpu_index(hart)) {
+            Option::Some(cpu) => IsrSpinLock::new(in cpu, value, inout ledger),
+            Option::None => Fail::raise(IntcError::IeNoSuchHart(hart)),
+        }
+    }
+
+    // ------------------------------------------------------------ records
+
+    pub fn deliveries(in self) -> ChunkSeq[Delivery] {
+        let mut copied: ChunkSeq[Delivery] = ChunkSeq::new();
+        copied.extend(in self.intc.log.as_slice());
+        copied
+    }
+
+    // Every external delivery with the controller it was claimed from.
+    pub fn external_deliveries(in self) -> ChunkSeq[ExternalDelivery] {
+        let mut copied: ChunkSeq[ExternalDelivery] = ChunkSeq::new();
+        for i in 0..self.intc.ext_log.len() {
+            match self.intc.ext_log.try_get(i) {
+                Option::Some(e) => copied.push(copy_external(in e)),
+                Option::None => {},
+            }
+        }
+        copied
+    }
+
+    pub fn guest_deliveries(in self) -> ChunkSeq[GuestDelivery] {
+        let mut copied: ChunkSeq[GuestDelivery] = ChunkSeq::new();
+        copied.extend(in self.intc.guest_log.as_slice());
+        copied
+    }
+
+    // Every PCI MSI written through `pci_msi_write`.
+    pub fn pci_msis(in self) -> ChunkSeq[PciMsi] {
+        let mut copied: ChunkSeq[PciMsi] = ChunkSeq::new();
+        for i in 0..self.intc.pci_log.len() {
+            match self.intc.pci_log.try_get(i) {
+                Option::Some(m) => copied.push(copy_pci(in m)),
+                Option::None => {},
+            }
+        }
+        copied
+    }
+
+    pub fn stats(in self) -> IntcStats {
+        self.intc.stats
+    }
+
+    // MSIs written to an address no IMSIC file or `setipnum_le` occupies.
+    pub fn lost_msis(in self) -> ChunkSeq[Msi] {
+        fabric_lost_msis(in self.intc.fabric)
+    }
+
+    // The PLIC and context of the hart's external interrupt at this
+    // privilege, on the first PLIC that has one.
+    pub fn plic_context(in self, hart: u64) -> PlicContext eff [Fail[IntcError]] {
+        let count = fabric_plic_count(in self.intc.fabric);
+        if count == 0 {
+            Fail::raise(IntcError::IeNoPlic);
+        }
+        let cause = self.privilege.external();
+        for p in 0..count {
+            let c = fabric_plic_context(in self.intc.fabric, p, want_word(hart, cause));
+            if c != NO_INDEX {
+                return PlicContext { plic: p, context: c };
+            }
+        }
+        Fail::raise(IntcError::IeNoContext { hart, cause })
+    }
+
+    pub fn context_of(in self, hart: u64) -> u64 eff [Fail[IntcError]] {
+        self.plic_context(hart).context
+    }
+
+    // Base address of the first PLIC's register window.
+    pub fn plic_base(in self) -> u64 eff [Fail[IntcError]] {
+        if fabric_plic_count(in self.intc.fabric) == 0 {
+            Fail::raise(IntcError::IeNoPlic);
+        }
+        fabric_plic_base(in self.intc.fabric, 0)
+    }
+
+    pub fn plic_bases(in self) -> ChunkSeq[u64] {
+        let mut copied: ChunkSeq[u64] = ChunkSeq::new();
+        for p in 0..fabric_plic_count(in self.intc.fabric) {
+            copied.push(fabric_plic_base(in self.intc.fabric, p));
+        }
+        copied
+    }
+
+    // The level of `cause` (MEIP or SEIP) on `hart`, as the hart sees it.
+    pub fn external_level(in self, hart: u64, cause: u64) -> bool {
+        fabric_level(in self.intc.fabric, hart, cause)
+    }
+
+    // ------------------------------------------------------------ operations
+
+    // Re-evaluates the levels, then raises `failure` if there is one.
+    fn after[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        sink failure: Result[u64, IntcError],
+    ) -> () eff [Fail[IntcError]] {
+        self.sync(inout handlers);
+        match failure {
+            Result::Ok(_) => {},
+            Result::Err(e) => Fail::raise(sink e),
+        }
+    }
+
+    pub fn read32[H: IntcHandlers](inout self, inout handlers: H, addr: u64) -> u64
+        eff [Fail[IntcError]] {
+        let read: Result[u64, IntcError] = handle Fail[IntcError] in {
+            Result::Ok[u64, IntcError](self.intc.read32(addr))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.sync(inout handlers);
+        match read {
+            Result::Ok(v) => v,
+            Result::Err(e) => Fail::raise(sink e),
+        }
+    }
+
+    pub fn write32[H: IntcHandlers](inout self, inout handlers: H, addr: u64, v: u64) -> ()
+        eff [Fail[IntcError]] {
+        let failure = handle Fail[IntcError] in {
+            self.intc.write32(addr, v);
+            Result::Ok[u64, IntcError](0)
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.after(inout handlers, sink failure);
+    }
+
+    pub fn write64[H: IntcHandlers](inout self, inout handlers: H, addr: u64, v: u64) -> ()
+        eff [Fail[IntcError]] {
+        let failure = handle Fail[IntcError] in {
+            self.intc.write64(addr, v);
+            Result::Ok[u64, IntcError](0)
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.after(inout handlers, sink failure);
+    }
+
+    pub fn read64(inout self.{intc.fabric}, addr: u64) -> u64 eff [Fail[IntcError]] {
+        self.intc.read64(addr)
+    }
+
+    // A device drives source `src` of the first PLIC (or, without one, of the
+    // first APLIC domain tree).
+    pub fn set_line[H: IntcHandlers](inout self, inout handlers: H, src: u64, high: bool) -> ()
+        eff [Fail[IntcError]] {
+        let failure = handle Fail[IntcError] in {
+            self.intc.set_line(src, high);
+            Result::Ok[u64, IntcError](0)
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.after(inout handlers, sink failure);
+    }
+
+    pub fn set_controller_line[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        ctl: Ctl,
+        src: u64,
+        high: bool,
+    ) -> () eff [Fail[IntcError]] {
+        let failure = handle Fail[IntcError] in {
+            self.intc.set_controller_line(ctl, src, high);
+            Result::Ok[u64, IntcError](0)
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.after(inout handlers, sink failure);
+    }
+
+    pub fn msi_write[H: IntcHandlers](inout self, inout handlers: H, addr: u64, data: u64) -> ()
+        eff [Fail[IntcError]] {
+        let failure = handle Fail[IntcError] in {
+            self.intc.msi_write(addr, data);
+            Result::Ok[u64, IntcError](0)
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.after(inout handlers, sink failure);
+    }
+
+    // Drives the wired line of `device` (its first PLIC or APLIC interrupt)
+    // and returns the source number.
+    pub fn set_device_line[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        in device: Str,
+        high: bool,
+    ) -> u64 eff [Fail[IntcError]] {
+        let found = device_line(in self.intc.platform, in device);
+        self.set_controller_line(inout handlers, found.ctl, found.number, high);
+        found.number
+    }
+
+    // Advances every MTIME counter by `ticks` (wrapping, as the counters do).
+    pub fn advance_mtime[H: IntcHandlers](inout self, inout handlers: H, ticks: u64) {
+        fabric_advance_mtime(inout self.intc.fabric, ticks);
+        self.sync(inout handlers);
+    }
+
+    pub fn imsic_csr_write[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        hart: u64,
+        level: Privilege,
+        isel: u64,
+        v: u64,
+    ) -> () eff [Fail[IntcError]] {
+        let failure = handle Fail[IntcError] in {
+            self.intc.imsic_csr_write(hart, level, isel, v);
+            Result::Ok[u64, IntcError](0)
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.after(inout handlers, sink failure);
+    }
+
+    pub fn claim_topei[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        hart: u64,
+        level: Privilege,
+    ) -> u64 eff [Fail[IntcError]] {
+        let claimed: Result[u64, IntcError] = handle Fail[IntcError] in {
+            Result::Ok[u64, IntcError](self.intc.claim_topei(hart, level))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.sync(inout handlers);
+        match claimed {
+            Result::Ok(v) => v,
+            Result::Err(e) => Fail::raise(sink e),
+        }
+    }
+
+    pub fn set_vgein[H: IntcHandlers](inout self, inout handlers: H, hart: u64, vgein: u64) {
+        self.intc.set_vgein(hart, vgein);
+        self.sync(inout handlers);
+    }
+
+    pub fn set_hgeie[H: IntcHandlers](inout self, inout handlers: H, hart: u64, v: u64) {
+        self.intc.set_hgeie(hart, v);
+        self.sync(inout handlers);
+    }
+
+    pub fn vs_imsic_csr_write[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        hart: u64,
+        isel: u64,
+        v: u64,
+    ) -> () eff [Fail[IntcError]] {
+        let failure = handle Fail[IntcError] in {
+            self.intc.vs_imsic_csr_write(hart, isel, v);
+            Result::Ok[u64, IntcError](0)
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.after(inout handlers, sink failure);
+    }
+
+    pub fn claim_vstopei[H: IntcHandlers](inout self, inout handlers: H, hart: u64) -> u64
+        eff [Fail[IntcError]] {
+        let claimed: Result[u64, IntcError] = handle Fail[IntcError] in {
+            Result::Ok[u64, IntcError](self.intc.claim_vstopei(hart))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        self.sync(inout handlers);
+        match claimed {
+            Result::Ok(v) => v,
+            Result::Err(e) => Fail::raise(sink e),
+        }
+    }
+
+    // ------------------------------------------------------------ routing
+
+    fn file_address(in self, b: u64, k: u64) -> u64 {
+        match self.intc.platform.imsics.try_get(b) {
+            Option::Some(m) => match m.files.try_get(k) {
+                Option::Some(address) => address,
+                Option::None => 0,
+            },
+            Option::None => 0,
+        }
+    }
+
+    fn identities(in self, b: u64) -> u64 {
+        match self.intc.platform.imsics.try_get(b) {
+            Option::Some(m) => m.ids,
+            Option::None => 0,
+        }
+    }
+
+    // The IMSIC and file of `(hart, this privilege's external cause)`.
+    fn own_file(in self, hart: u64) -> u64 eff [Fail[IntcError]] {
+        let cause = self.privilege.external();
+        let word = fabric_imsic_file(in self.intc.fabric, want_word(hart, cause));
+        if word == NO_INDEX {
+            Fail::raise(IntcError::IeNoImsic { hart, cause });
+        }
+        word
+    }
+
+    fn is_used(in self, b: u64, k: u64, g: u64, id: u64) -> bool {
+        for u in self.used.as_slice() {
+            if u.b == b && u.k == k && u.g == g && u.id == id {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Enables identity `id` of file `(b, k, g)` and the file's MSI delivery.
+    fn enable_identity(inout self.{intc}, b: u64, k: u64, g: u64, id: u64) -> ()
+        eff [Fail[IntcError]] {
+        self.intc.csr_write(b, k, g, ISEL_EIDELIVERY, EIDELIVERY_ON);
+        let isel = id_isel(ISEL_EIE0, id);
+        let old = self.intc.csr_read(b, k, g, isel);
+        self.intc.csr_write(b, k, g, isel, old | id_bit(id));
+    }
+
+    fn set_route(inout self.{routes}, ctl: Ctl, number: u64, token: u64) {
+        let key = ctl_key(ctl);
+        let mut kept: ChunkSeq[Route] = ChunkSeq::new();
+        for r in self.routes.as_slice() {
+            if r.key != key || r.number != number {
+                kept.push(r);
+            }
+        }
+        kept.push(Route { key, number, token });
+        self.routes = kept;
+    }
+
+    fn drop_route(inout self.{routes}, ctl: Ctl, number: u64) {
+        let key = ctl_key(ctl);
+        let mut kept: ChunkSeq[Route] = ChunkSeq::new();
+        for r in self.routes.as_slice() {
+            if r.key != key || r.number != number {
+                kept.push(r);
+            }
+        }
+        self.routes = kept;
+    }
+
+    fn route_of(in self, ctl: Ctl, number: u64) -> Option[u64] {
+        let key = ctl_key(ctl);
+        for r in self.routes.as_slice() {
+            if r.key == key && r.number == number {
+                return Option::Some(r.token);
+            }
+        }
+        Option::None
+    }
+
+    fn is_enabled(in self, hart: u64, cause: u64) -> bool {
+        for e in self.intc.enabled.as_slice() {
+            if e.hart == hart && e.cause == cause {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Registers the claim/complete loop of `hart` once.
+    fn ensure_external(inout self, hart: u64) -> () eff [Fail[IntcError]] {
+        let cause = self.privilege.external();
+        if self.is_enabled(hart, cause) {
+            return;
+        }
+        let index = self.cpu_index(hart);
+        self.intc.enable_cause(Enabled { hart, cause, run: RUN_EXTERNAL, token: 0 });
+    }
+
+    // Frees the identity, with its routine and enable and pending bits, that
+    // APLIC domain `d` source `src` forwards to, if it has one.
+    fn retire_msi_route(inout self.{intc, routes, used}, d: u64, src: u64) -> ()
+        eff [Fail[IntcError]] {
+        let mut retired: ChunkSeq[Forward] = ChunkSeq::new();
+        let mut kept: ChunkSeq[Forward] = ChunkSeq::new();
+        for f in self.intc.forwards.as_slice() {
+            if f.domain == d && f.source == src {
+                retired.push(f);
+            } else {
+                kept.push(f);
+            }
+        }
+        self.intc.forwards = kept;
+        for f in retired.as_slice() {
+            let mut left: ChunkSeq[IdUse] = ChunkSeq::new();
+            for u in self.used.as_slice() {
+                if u.b != f.b || u.k != f.k || u.g != 0 || u.id != f.id {
+                    left.push(u);
+                }
+            }
+            self.used = left;
+            self.intc.clear_identity(f.b, f.k, f.id);
+            self.drop_route(Ctl::LineImsic { imsic: f.b, file: f.k }, f.id);
+        }
+    }
+
+    // The lowest free identity of file `(b, k)` at or above the band of
+    // `priority` (7 gets the lowest band), else the lowest free one.
+    fn allocate_identity(inout self, b: u64, k: u64, hart: u64, priority: u64) -> u64
+        eff [Fail[IntcError]] {
+        let ids = self.identities(b);
+        let band = (ids +% 1) / PLIC_PRIORITY_LEVELS;
+        let level = if priority < 1 {
+            1
+        } else if priority > PLIC_MAX_PRIORITY {
+            PLIC_MAX_PRIORITY
+        } else {
+            priority
+        };
+        let low = 1 +% ((PLIC_MAX_PRIORITY -% level) *% band);
+        let mut id = low;
+        while id <= ids {
+            if !self.is_used(b, k, 0, id) {
+                self.used.push(IdUse { b, k, g: 0, id });
+                return id;
+            }
+            id = id +% 1;
+        }
+        id = 1;
+        while id < low {
+            if !self.is_used(b, k, 0, id) {
+                self.used.push(IdUse { b, k, g: 0, id });
+                return id;
+            }
+            id = id +% 1;
+        }
+        Fail::raise(IntcError::IeNoFreeIdentity(hart))
+    }
+
+    // Installs routine `token` for `device`'s first wired interrupt and routes
+    // it to `hart` through the controller registers, returning the source
+    // number. `priority` is 1 (lowest) to 7 (highest):
+    //
+    // * PLIC: the source gets `priority` and is enabled in `hart`'s context; a
+    //   rising-edge source (two-cell bindings only) gets an edge gateway.
+    // * APLIC (the domain this privilege drives: the root for M-mode, the
+    //   domain the device names for S-mode): the domain is enabled,
+    //   `sourcecfg` gets the devicetree trigger, and the source is enabled and
+    //   targeted at `hart`: in direct mode at its IDC with IPRIO
+    //   `8 - priority` (lower is more urgent), in MSI mode at an identity of
+    //   `hart`'s IMSIC file allocated from the band of `priority` (higher
+    //   priority, lower identity), which is enabled there.
+    //
+    // A source has one routine: installing again replaces it (on a PLIC it
+    // also enables the new hart's context).
+    pub fn install_isr[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        in device: Str,
+        hart: u64,
+        priority: u64,
+        token: u64,
+    ) -> u64 eff [Fail[IntcError]] {
+        if priority > PLIC_MAX_PRIORITY {
+            Fail::raise(IntcError::IePriorityTooHigh(priority));
+        }
+        let found = device_line(in self.intc.platform, in device);
+        let trigger = line_trigger(in self.intc.platform, found.line);
+        let src = found.number;
+        match found.ctl {
+            Ctl::LinePlic(p) => {
+                let edge = match trigger {
+                    Trigger::TrigLevelHigh => false,
+                    Trigger::TrigEdgeRising => {
+                        if !edge_capable(in self.intc.platform, found.line) {
+                            Fail::raise(unsupported(in self.intc.platform, found.line, trigger));
+                        }
+                        true
+                    },
+                    _ => Fail::raise(unsupported(in self.intc.platform, found.line, trigger)),
+                };
+                self.route_plic(p, src, edge, hart, priority, token);
+            },
+            Ctl::LineAplic(named) => {
+                let mode = match trigger {
+                    Trigger::TrigEdgeRising => SM_EDGE_RISING,
+                    Trigger::TrigEdgeFalling => SM_EDGE_FALLING,
+                    Trigger::TrigLevelHigh => SM_LEVEL_HIGH,
+                    Trigger::TrigLevelLow => SM_LEVEL_LOW,
+                    Trigger::TrigUnspecified => {
+                        Fail::raise(unsupported(in self.intc.platform, found.line, trigger))
+                    },
+                };
+                let d = match self.privilege {
+                    Privilege::IntcMachine => fabric_root_of(in self.intc.fabric, named),
+                    Privilege::IntcSupervisor => named,
+                };
+                self.route_aplic(d, src, mode, hart, priority, token);
+            },
+            Ctl::LineImsic { imsic, file } => {},
+        }
+        self.sync(inout handlers);
+        src
+    }
+
+    fn route_plic(
+        inout self,
+        p: u64,
+        src: u64,
+        edge: bool,
+        hart: u64,
+        priority: u64,
+        token: u64,
+    ) -> () eff [Fail[IntcError]] {
+        let cause = self.privilege.external();
+        let context = fabric_plic_context(in self.intc.fabric, p, want_word(hart, cause));
+        if context == NO_INDEX {
+            Fail::raise(IntcError::IeNoContext { hart, cause });
+        }
+        let base = fabric_plic_base(in self.intc.fabric, p);
+        self.intc.select_wired_delivery(hart, cause);
+        handle Fail[IntcFault] in {
+            fabric_plic_set_edge(inout self.intc.fabric, p, src, edge)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        };
+        self.ensure_external(hart);
+        self.set_route(Ctl::LinePlic(p), src, token);
+        self.intc.write32(base +% (REG_BYTES *% src), priority);
+        let word = base
+            +% PLIC_ENABLE
+            +% (PLIC_ENABLE_STRIDE *% context)
+            +% (REG_BYTES *% (src / PLIC_SOURCES_PER_WORD));
+        let old = self.intc.read32(word);
+        let bit = 1u64 <<% wrapping_u32(src % PLIC_SOURCES_PER_WORD);
+        self.intc.write32(word, old | bit);
+    }
+
+    fn route_aplic(
+        inout self,
+        d: u64,
+        src: u64,
+        mode: u64,
+        hart: u64,
+        priority: u64,
+        token: u64,
+    ) -> () eff [Fail[IntcError]] {
+        let cause = self.privilege.external();
+        let want = want_word(hart, cause);
+        let header = fabric_aplic_header(in self.intc.fabric, d);
+        // A non-root domain must have the source delegated to it.
+        if !fabric_aplic_is_delegated_here(in self.intc.fabric, d, src) {
+            Fail::raise(IntcError::IeNotDelegated { domain: self.domain_path(d), source: src });
+        }
+        if src == 0 || src > header.sources {
+            Fail::raise(IntcError::IeNoSuchSource(src));
+        }
+        let msi = match self.intc.platform.aplics.try_get(d) {
+            Option::Some(a) => match a.msi_parent {
+                Option::Some(_) => true,
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        let target = APLIC_TARGET_ARRAY +% (APLIC_REG_BYTES *% src);
+        let sourcecfg = APLIC_REG_BYTES *% src;
+        if msi {
+            // MSI delivery through the hart's IMSIC file.
+            let b = self.parent_imsic(d);
+            let k = self.target_index(b, want);
+            if k == NO_INDEX {
+                Fail::raise(IntcError::IeNoImsic { hart, cause });
+            }
+            let address = self.file_address(b, k);
+            let index = match hart_of(
+                header.msicfg,
+                header.supervisor,
+                address,
+                harts_of(header.msicfg),
+            ) {
+                Option::Some(h) => h,
+                Option::None => Fail::raise(self.unreachable_file(b, d, address)),
+            };
+            // Replacing a route retires the identity the source had, so
+            // installing again leaks none.
+            self.retire_msi_route(d, src);
+            let id = self.allocate_identity(b, k, hart, priority);
+            self.intc.write32(header.base, APLIC_DOMAINCFG_IE | APLIC_DOMAINCFG_DM);
+            self.intc.write32(header.base +% sourcecfg, mode);
+            self.intc.write32(header.base +% target, (index <<% APLIC_TARGET_HART_SHIFT) | id);
+            self.enable_identity(b, k, 0, id);
+            self.intc.forwards.push(Forward { b, k, id, domain: d, source: src });
+            self.ensure_external(hart);
+            self.set_route(Ctl::LineImsic { imsic: b, file: k }, id, token);
+        } else {
+            let idc = self.idc_index(d, want);
+            if idc == NO_INDEX {
+                Fail::raise(IntcError::IeNoContext { hart, cause });
+            }
+            self.intc.select_wired_delivery(hart, cause);
+            self.intc.write32(header.base, APLIC_DOMAINCFG_IE);
+            self.intc.write32(header.base +% sourcecfg, mode);
+            let iprio = PLIC_PRIORITY_LEVELS -% (if priority < 1 { 1 } else { priority });
+            self.intc.write32(header.base +% target, (idc <<% APLIC_TARGET_HART_SHIFT) | iprio);
+            self.intc.write32(
+                header.base +% APLIC_IDC +% (APLIC_IDC_BYTES *% idc) +% APLIC_IDC_IDELIVERY,
+                1,
+            );
+            self.ensure_external(hart);
+            self.set_route(Ctl::LineAplic(d), src, token);
+        }
+        self.intc.write32(header.base +% APLIC_SETIENUM, src);
+    }
+
+    fn domain_path(in self, d: u64) -> String {
+        match self.intc.platform.aplics.try_get(d) {
+            Option::Some(a) => text_copy(in a.path),
+            Option::None => String::new(),
+        }
+    }
+
+    fn parent_imsic(in self, d: u64) -> u64 {
+        match self.intc.platform.aplics.try_get(d) {
+            Option::Some(a) => match a.msi_parent {
+                Option::Some(path) => imsic_index(in self.intc.platform, path.as_str()),
+                Option::None => NO_INDEX,
+            },
+            Option::None => NO_INDEX,
+        }
+    }
+
+    fn target_index(in self, b: u64, want: u64) -> u64 {
+        match self.intc.platform.imsics.try_get(b) {
+            Option::Some(m) => {
+                let mut i: u64 = 0;
+                for t in m.targets.as_slice() {
+                    if target_word(t) == want {
+                        return i;
+                    }
+                    i = i +% 1;
+                }
+                NO_INDEX
+            },
+            Option::None => NO_INDEX,
+        }
+    }
+
+    fn idc_index(in self, d: u64, want: u64) -> u64 {
+        match self.intc.platform.aplics.try_get(d) {
+            Option::Some(a) => {
+                let mut i: u64 = 0;
+                for t in a.idcs.as_slice() {
+                    if target_word(t) == want {
+                        return i;
+                    }
+                    i = i +% 1;
+                }
+                NO_INDEX
+            },
+            Option::None => NO_INDEX,
+        }
+    }
+
+    fn unreachable_file(in self, b: u64, d: u64, address: u64) -> IntcError {
+        let imsic = match self.intc.platform.imsics.try_get(b) {
+            Option::Some(m) => text_copy(in m.path),
+            Option::None => String::new(),
+        };
+        let mut detail = String::new();
+        push_text(inout detail, in "file 0x");
+        push_hex_u64(inout detail, address, 1);
+        push_text(inout detail, in " is not reachable from ");
+        let path = self.domain_path(d);
+        push_text(inout detail, in path.as_str());
+        IntcError::IeImsicLayout { imsic, detail }
+    }
+
+    // The address of `hart`'s IMSIC file for this privilege (what a device's
+    // MSI address register is programmed with).
+    pub fn msi_target(in self, hart: u64) -> u64 eff [Fail[IntcError]] {
+        let word = self.own_file(hart);
+        self.file_address(word >> HALF_SHIFT, word & LOW_HALF)
+    }
+
+    // Installs routine `token` for a device MSI to `hart`: allocates an
+    // identity in the hart's IMSIC file (band of `priority`, as for
+    // `install_isr`), enables it and file delivery, and returns the address
+    // and data the device must write.
+    pub fn install_msi[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        hart: u64,
+        priority: u64,
+        token: u64,
+    ) -> Msi eff [Fail[IntcError]] {
+        if priority > PLIC_MAX_PRIORITY {
+            Fail::raise(IntcError::IePriorityTooHigh(priority));
+        }
+        let cpu = self.cpu_index(hart);
+        let word = self.own_file(hart);
+        let b = word >> HALF_SHIFT;
+        let k = word & LOW_HALF;
+        let addr = self.file_address(b, k);
+        let id = self.allocate_identity(b, k, hart, priority);
+        self.enable_identity(b, k, 0, id);
+        self.ensure_external(hart);
+        self.set_route(Ctl::LineImsic { imsic: b, file: k }, id, token);
+        self.sync(inout handlers);
+        Msi { addr, data: id }
+    }
+
+    fn install_local[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        hart: u64,
+        cause: u64,
+        token: u64,
+    ) -> () eff [Fail[IntcError]] {
+        let want = want_word(hart, cause);
+        let mut reachable = false;
+        for i in 0..self.intc.platform.clints.len() {
+            match self.intc.platform.clints.try_get(i) {
+                Option::Some(c) => {
+                    for t in c.targets.as_slice() {
+                        if target_word(t) == want {
+                            reachable = true;
+                        }
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if !reachable {
+            Fail::raise(IntcError::IeNoLocalSource { hart, cause });
+        }
+        let cpu = self.cpu_index(hart);
+        self.intc.enable_cause(Enabled { hart, cause, run: RUN_LOCAL, token });
+        self.sync(inout handlers);
+    }
+
+    // Routine for this privilege's software interrupt on `hart` (MSIP from a
+    // CLINT or MSWI, or SSIP from an SSWI). It must clear the source: write 0
+    // to MSIP, or `IntcHandle::clear_ssip`.
+    pub fn on_software[H: IntcHandlers](inout self, inout handlers: H, hart: u64, token: u64) -> ()
+        eff [Fail[IntcError]] {
+        self.install_local(inout handlers, hart, self.privilege.software(), token);
+    }
+
+    // Machine timer routine for `hart`; it must move MTIMECMP past MTIME.
+    pub fn on_timer[H: IntcHandlers](inout self, inout handlers: H, hart: u64, token: u64) -> ()
+        eff [Fail[IntcError]] {
+        match self.privilege {
+            Privilege::IntcMachine => {},
+            Privilege::IntcSupervisor => Fail::raise(IntcError::IeTimerNeedsMachineMode),
+        }
+        self.install_local(inout handlers, hart, MTIP, token);
+    }
+
+    // Address of `hart`'s MSIP or SETSSIP register (`cause` 3 or 1) or
+    // MTIMECMP (`cause` 7).
+    pub fn local_addr(in self, hart: u64, cause: u64) -> u64 eff [Fail[IntcError]] {
+        let want = want_word(hart, cause);
+        for i in 0..self.intc.platform.clints.len() {
+            match self.intc.platform.clints.try_get(i) {
+                Option::Some(c) => {
+                    let found = register_in(in c, want, cause);
+                    if found != NO_INDEX {
+                        return found;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        Fail::raise(IntcError::IeNoLocalSource { hart, cause })
+    }
+
+    // Address of MTIME.
+    pub fn mtime_addr(in self) -> u64 eff [Fail[IntcError]] {
+        for i in 0..self.intc.platform.clints.len() {
+            match self.intc.platform.clints.try_get(i) {
+                Option::Some(c) => match c.kind {
+                    ClintKind::ClintSifive => return region_base(in c, 0) +% CLINT_MTIME,
+                    ClintKind::ClintMtimer => return region_base(in c, ACLINT_MTIMER_MTIME_REG),
+                    _ => {},
+                },
+                Option::None => {},
+            }
+        }
+        Fail::raise(IntcError::IeNoLocalSource { hart: 0, cause: MTIP })
+    }
+
+    // ------------------------------------------------------------ guests
+
+    // Implements only guest files `1..=geilen` behind every S-level IMSIC file
+    // (GEILEN is a property of the hart, not of the devicetree: Linux probes
+    // it by writing all ones to `hgeie`; QEMU's `aia-guests=N` gives GEILEN =
+    // N inside a `2^guest-index-bits` stride). An MSI to a page past the last
+    // implemented file is lost.
+    pub fn limit_guest_files[H: IntcHandlers](inout self, inout handlers: H, geilen: u64) -> ()
+        eff [Fail[IntcError]] {
+        // Check every file before changing any.
+        for b in 0..self.intc.platform.imsics.len() {
+            match self.intc.platform.imsics.try_get(b) {
+                Option::Some(m) => {
+                    if m.supervisor() {
+                        for k in 0..file_count(in m) {
+                            if geilen >= fabric_files_len(in self.intc.fabric, b, k) {
+                                Fail::raise(IntcError::IeNoSuchGuest {
+                                    hart: target_hart(in m, k),
+                                    guest: geilen,
+                                });
+                            }
+                        }
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        // File 0 is the supervisor's own, so a file keeps `geilen + 1`.
+        let keep = geilen +% 1;
+        for b in 0..self.intc.platform.imsics.len() {
+            let files = match self.intc.platform.imsics.try_get(b) {
+                Option::Some(m) => if m.supervisor() { file_count(in m) } else { 0 },
+                Option::None => 0,
+            };
+            if files != 0 {
+                for k in 0..files {
+                    fabric_truncate_files(inout self.intc.fabric, b, k, keep);
+                }
+                let mut kept: ChunkSeq[IdUse] = ChunkSeq::new();
+                for u in self.used.as_slice() {
+                    if u.b != b || u.g < keep {
+                        kept.push(u);
+                    }
+                }
+                self.used = kept;
+            }
+        }
+        // `hgeie` bits of guests that no longer exist read zero.
+        let harts = fabric_hyp_harts(in self.intc.fabric);
+        for h in harts.as_slice() {
+            fabric_clip_hgeie(inout self.intc.fabric, h);
+        }
+        let mut routes: ChunkSeq[GuestRoute] = ChunkSeq::new();
+        for r in self.guest_routes.as_slice() {
+            if r.guest <= geilen {
+                routes.push(r);
+            }
+        }
+        self.guest_routes = routes;
+        self.sync(inout handlers);
+    }
+
+    // The address of guest file `guest` of `hart` (what a device assigned to
+    // that guest's virtual hart is programmed with).
+    pub fn guest_msi_target(in self, hart: u64, guest: u64) -> u64 eff [Fail[IntcError]] {
+        let located = fabric_guest_files(in self.intc.fabric, hart);
+        if located.k == NO_INDEX {
+            Fail::raise(IntcError::IeNoImsic { hart, cause: EXT_SUPERVISOR });
+        }
+        if guest == 0 || guest > located.g {
+            Fail::raise(IntcError::IeNoSuchGuest { hart, guest });
+        }
+        self.file_address(located.k >> HALF_SHIFT, located.k & LOW_HALF) +% (guest *% IMSIC_PAGE)
+    }
+
+    // Installs a VS-level routine for an MSI to guest file `guest` of `hart`:
+    // allocates the lowest free identity in that file, enables it and the
+    // file's delivery, sets the guest's `hgeie` bit, and returns the address
+    // and data the device must write. The modelled HS-mode software takes
+    // SGEIP; for each guest with a set `hgeip & hgeie` bit (lowest first) it
+    // switches `hstatus.VGEIN` to that guest, the guest claims through
+    // `vstopei` and its routine runs (cause `VSEIP`), then VGEIN is restored.
+    pub fn install_guest_msi[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        hart: u64,
+        guest: u64,
+        token: u64,
+    ) -> Msi eff [Fail[IntcError]] {
+        match self.privilege {
+            Privilege::IntcSupervisor => {},
+            Privilege::IntcMachine => Fail::raise(IntcError::IeGuestNeedsSupervisor),
+        }
+        let cpu = self.cpu_index(hart);
+        let addr = self.guest_msi_target(hart, guest);
+        let located = fabric_guest_files(in self.intc.fabric, hart);
+        let b = located.k >> HALF_SHIFT;
+        let k = located.k & LOW_HALF;
+        let ids = self.identities(b);
+        let mut id: u64 = 1;
+        while id <= ids && self.is_used(b, k, guest, id) {
+            id = id +% 1;
+        }
+        if id > ids {
+            Fail::raise(IntcError::IeNoFreeIdentity(hart));
+        }
+        self.used.push(IdUse { b, k, g: guest, id });
+        self.enable_identity(b, k, guest, id);
+        let hgeie = self.intc.hgeie(hart);
+        self.intc.set_hgeie(hart, hgeie | (1u64 <<% wrapping_u32(guest)));
+        if !self.is_enabled(hart, SGEIP) {
+            self.intc.enable_cause(Enabled { hart, cause: SGEIP, run: RUN_GUEST, token: 0 });
+        }
+        let mut routes: ChunkSeq[GuestRoute] = ChunkSeq::new();
+        for r in self.guest_routes.as_slice() {
+            if r.hart != hart || r.guest != guest || r.id != id {
+                routes.push(r);
+            }
+        }
+        routes.push(GuestRoute { hart, guest, id, token });
+        self.guest_routes = routes;
+        self.sync(inout handlers);
+        Msi { addr, data: id }
+    }
+
+    // ------------------------------------------------------------ PCI
+
+    // A PCI function below `host` with requester ID `rid` writes `data` to bus
+    // address `bus_addr` (its MSI address register; a plain MSI capability
+    // writes its 16-bit message data zero-extended). The requester ID picks
+    // the MSI controller and device ID through `msi-map`/`msi-parent`, and the
+    // host's `dma-ranges` translate the address. There is no IOMMU here, so
+    // the write lands wherever the CPU address decodes, as on QEMU `virt`;
+    // `in_parent` says whether that is a file of the routed controller. A
+    // write that decodes to no interrupt file or `setipnum_le` is counted in
+    // `lost_msis` and refused.
+    pub fn pci_msi_write[H: IntcHandlers](
+        inout self,
+        inout handlers: H,
+        in host: Str,
+        rid: u64,
+        bus_addr: u64,
+        data: u64,
+    ) -> PciMsi eff [Fail[IntcError]] {
+        let record = self.land_msi(in host, rid, bus_addr, data);
+        self.intc.pci_log.push(copy_pci(in record));
+        self.sync(inout handlers);
+        record
+    }
+
+    fn land_msi(inout self, in host: Str, rid: u64, bus_addr: u64, data: u64) -> PciMsi
+        eff [Fail[IntcError]] {
+        let route = handle Fail[DtbError] in {
+            self.intc.platform.pci_msi_route(in host, rid)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(IntcError::IeDtb(e)),
+        };
+        if (bus_addr % REG_BYTES) != 0 {
+            Fail::raise(IntcError::IeMisaligned(bus_addr));
+        }
+        let cpu_addr = handle Fail[DtbError] in {
+            self.intc.platform.pci_cpu_address(in host, bus_addr, REG_BYTES)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(IntcError::IeDtb(e)),
+        };
+        if imsic_index(in self.intc.platform, route.controller.as_str()) == NO_INDEX {
+            Fail::raise(IntcError::IeMsiController(text_copy(in route.controller)));
+        }
+        let located = fabric_locate_file(in self.intc.fabric, cpu_addr);
+        let mut imsic: Option[String] = Option::None;
+        let mut hart: Option[u64] = Option::None;
+        let mut guest: Option[u64] = Option::None;
+        let mut in_parent = false;
+        if located.k != NO_INDEX {
+            match self.intc.platform.imsics.try_get(located.k >> HALF_SHIFT) {
+                Option::Some(m) => {
+                    in_parent = m.path.as_bytes().eq(in route.controller.as_bytes());
+                    imsic = Option::Some(text_copy(in m.path));
+                    hart = Option::Some(target_hart(in m, located.k & LOW_HALF));
+                    guest = Option::Some(located.g);
+                },
+                Option::None => {},
+            }
+        }
+        let failure = handle Fail[IntcError] in {
+            self.intc.deliver_msi(cpu_addr, data);
+            Result::Ok[u64, IntcError](0)
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[u64, IntcError](e),
+        };
+        match failure {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                fabric_push_lost_msi(inout self.intc.fabric, Msi { addr: cpu_addr, data });
+                Fail::raise(sink e);
+            },
+        }
+        fabric_settle(inout self.intc.fabric);
+        PciMsi {
+            rid,
+            device_id: route.device_id,
+            controller: text_copy(in route.controller),
+            bus_addr,
+            cpu_addr,
+            data,
+            imsic,
+            hart,
+            guest,
+            in_parent,
+        }
+    }
+
+    // ------------------------------------------------------------ delivery
+
+    // Re-evaluates every enabled cause on every hart and raises those whose
+    // level rose on the hart's `Cpu`: delivered now, or held pending while the
+    // hart's interrupts are masked.
+    pub fn sync[H: IntcHandlers](inout self, inout handlers: H) {
+        let mut rising: ChunkSeq[HartCause] = ChunkSeq::new();
+        for e in self.intc.enabled.as_slice() {
+            // A raised cause stays asserted until its routine has run (it may
+            // be pending on a masked hart meanwhile).
+            if fabric_level(in self.intc.fabric, e.hart, e.cause) {
+                let mut asserted = false;
+                for a in self.intc.asserted.as_slice() {
+                    if a.hart == e.hart && a.cause == e.cause {
+                        asserted = true;
+                    }
+                }
+                if !asserted {
+                    self.intc.asserted.push(HartCause { hart: e.hart, cause: e.cause });
+                    rising.push(HartCause { hart: e.hart, cause: e.cause });
+                }
+            }
+        }
+        for r in rising.as_slice() {
+            let mut index = NO_INDEX;
+            let mut i: u64 = 0;
+            for h in self.hart_ids.as_slice() {
+                if h == r.hart && index == NO_INDEX {
+                    index = i;
+                }
+                i = i +% 1;
+            }
+            let open = match self.cpus.try_get_mut(index) {
+                Option::Some(cpu) => {
+                    cpu.post_irq(r.cause);
+                    cpu.interrupts_enabled()
+                },
+                Option::None => false,
+            };
+            if open {
+                self.deliver(index, inout handlers);
+            }
+        }
+    }
+
+    // Takes the pending interrupts of the hart at `index`.
+    fn deliver[H: IntcHandlers](inout self, index: u64, inout handlers: H) {
+        let hart = match self.hart_ids.try_get(index) {
+            Option::Some(h) => h,
+            Option::None => return,
+        };
+        loop {
+            let next = match self.cpus.try_get_mut(index) {
+                Option::Some(cpu) => cpu.next_irq(),
+                Option::None => NextIrq::NoIrq,
+            };
+            match next {
+                NextIrq::NoIrq => break,
+                NextIrq::NextService(servicing) => {
+                    self.run(hart, servicing.context(), inout handlers);
+                    match self.cpus.try_get_mut(index) {
+                        Option::Some(cpu) => match cpu.finish_irq(sink servicing) {
+                            Finished::IrqFinished => {},
+                            // `next_irq` of this core made it, and a service
+                            // routine cannot mask.
+                            Finished::IrqOtherCpu(_) => {},
+                            Finished::IrqStillMasked(_) => {},
+                        },
+                        Option::None => {},
+                    }
+                },
+            }
+        }
+    }
+
+    // Runs what is enabled for the interrupt's cause on `hart`.
+    fn run[H: IntcHandlers](inout self, hart: u64, sink ctx: IsrCtx, inout handlers: H) {
+        let cause = ctx.irq();
+        let mut kind = NO_INDEX;
+        let mut token: u64 = 0;
+        for e in self.intc.enabled.as_slice() {
+            if e.hart == hart && e.cause == cause {
+                kind = e.run;
+                token = e.token;
+            }
+        }
+        let mut event = IrqEvent { ctx, hart, cause, source: cause, token };
+        if kind == RUN_EXTERNAL {
+            self.run_external(inout event, inout handlers);
+        } else if kind == RUN_LOCAL {
+            self.run_local(in event, inout handlers);
+        } else if kind == RUN_GUEST {
+            self.run_guests(inout event, inout handlers);
+        }
+        let mut still: ChunkSeq[HartCause] = ChunkSeq::new();
+        for a in self.intc.asserted.as_slice() {
+            if a.hart != hart || a.cause != cause {
+                still.push(a);
+            }
+        }
+        self.intc.asserted = still;
+    }
+
+    // The APLIC source that forwards identity `id` of file `(b, k)`.
+    fn forward_of(in self, b: u64, k: u64, id: u64) -> Option[Forward] {
+        for f in self.intc.forwards.as_slice() {
+            if f.b == b && f.k == k && f.id == id {
+                return Option::Some(f);
+            }
+        }
+        Option::None
+    }
+
+    fn complete_claim(inout self, hart: u64, cause: u64, ctl: Ctl, number: u64) {
+        let mut kind = FABRIC_PLIC;
+        let mut index: u64 = 0;
+        let mut domain = NO_INDEX;
+        let mut source: u64 = 0;
+        match ctl {
+            Ctl::LinePlic(p) => {
+                index = p;
+            },
+            Ctl::LineAplic(d) => {
+                kind = FABRIC_APLIC;
+                index = d;
+            },
+            Ctl::LineImsic { imsic, file } => {
+                kind = FABRIC_IMSIC;
+                index = imsic;
+                match self.forward_of(imsic, file, number) {
+                    Option::Some(f) => {
+                        domain = f.domain;
+                        source = f.source;
+                    },
+                    Option::None => {},
+                }
+            },
+        }
+        fabric_complete_external(
+            inout self.intc.fabric,
+            hart,
+            cause,
+            kind,
+            index,
+            number,
+            domain,
+            source,
+        );
+    }
+
+    fn controller_path(in self, ctl: Ctl) -> String {
+        match ctl {
+            Ctl::LinePlic(p) => {
+                let mut path = String::new();
+                push_text(inout path, in "plic@");
+                push_hex_u64(inout path, fabric_plic_base(in self.intc.fabric, p), 1);
+                path
+            },
+            Ctl::LineAplic(d) => self.domain_path(d),
+            Ctl::LineImsic { imsic, file } => match self.intc.platform.imsics.try_get(imsic) {
+                Option::Some(m) => text_copy(in m.path),
+                Option::None => String::new(),
+            },
+        }
+    }
+
+    // Claims, runs and completes until nothing is left.
+    fn run_external[H: IntcHandlers](inout self, inout event: IrqEvent, inout handlers: H) {
+        let hart = event.hart;
+        let cause = event.cause;
+        let mut runs: u64 = 0;
+        loop {
+            let claimed = fabric_claim_external(inout self.intc.fabric, hart, cause);
+            // A claim of 0 is an APLIC `iforce` delivery with nothing pending.
+            if !claimed.found || claimed.number == 0 {
+                if runs == 0 {
+                    self.intc.count_spurious();
+                }
+                break;
+            }
+            let number = claimed.number;
+            let ctl = if claimed.kind == FABRIC_PLIC {
+                Ctl::LinePlic(claimed.a)
+            } else if claimed.kind == FABRIC_APLIC {
+                Ctl::LineAplic(claimed.a)
+            } else {
+                Ctl::LineImsic { imsic: claimed.a, file: claimed.b }
+            };
+            if runs == STORM_BUDGET {
+                // Complete it so the gateway can forward it again, but stop
+                // delivering.
+                self.complete_claim(hart, cause, ctl, number);
+                self.intc.count_storm();
+                break;
+            }
+            runs = runs +% 1;
+            let forwarded = match ctl {
+                Ctl::LineImsic { imsic, file } => match self.forward_of(imsic, file, number) {
+                    Option::Some(f) => Option::Some(f.source),
+                    Option::None => Option::None,
+                },
+                _ => Option::None,
+            };
+            let source = match forwarded {
+                Option::Some(s) => s,
+                Option::None => number,
+            };
+            self.intc.log.push(Delivery { hart, cause, source });
+            let controller = self.controller_path(ctl);
+            self.intc
+                .ext_log
+                .push(ExternalDelivery { hart, cause, controller, number, source: forwarded });
+            match self.route_of(ctl, number) {
+                Option::Some(token) => {
+                    event.source = source;
+                    event.token = token;
+                    handlers.service(inout self.intc, in event);
+                },
+                Option::None => self.intc.count_unhandled(),
+            }
+            self.complete_claim(hart, cause, ctl, number);
+        }
+    }
+
+    // Runs the routine while the level stays high.
+    fn run_local[H: IntcHandlers](inout self.{intc}, in event: IrqEvent, inout handlers: H) {
+        let hart = event.hart;
+        let cause = event.cause;
+        let mut runs: u64 = 0;
+        while fabric_level(in self.intc.fabric, hart, cause) {
+            if runs == STORM_BUDGET {
+                self.intc.count_storm();
+                break;
+            }
+            runs = runs +% 1;
+            self.intc.log.push(Delivery { hart, cause, source: cause });
+            handlers.service(inout self.intc, in event);
+        }
+        if runs == 0 {
+            self.intc.count_spurious();
+        }
+    }
+
+    // The SGEIP loop: each live guest claims through `vstopei`.
+    fn run_guests[H: IntcHandlers](inout self, inout event: IrqEvent, inout handlers: H) {
+        let hart = event.hart;
+        let mut runs: u64 = 0;
+        loop {
+            let live = self.intc.hgeip(hart) & self.intc.hgeie(hart);
+            if live == 0 {
+                if runs == 0 {
+                    self.intc.count_spurious();
+                }
+                break;
+            }
+            if runs == STORM_BUDGET {
+                self.intc.count_storm();
+                break;
+            }
+            runs = runs +% 1;
+            let mut guest: u64 = 0;
+            while (live & (1u64 <<% wrapping_u32(guest))) == 0 {
+                guest = guest +% 1;
+            }
+            // The hypervisor switches to the guest's virtual hart; the guest
+            // claims through `vstopei` (its `stopei`).
+            let saved = self.intc.vgein(hart);
+            self.intc.set_vgein(hart, guest);
+            let top = handle Fail[IntcError] in {
+                self.intc.claim_vstopei(hart)
+            } with {
+                return v => v,
+                raise(e, _) => 0,
+            };
+            let id = top >> TOP_ID_SHIFT;
+            if id == 0 {
+                self.intc.set_vgein(hart, saved);
+                break;
+            }
+            self.intc.guest_log.push(GuestDelivery { hart, guest, id });
+            let mut found: Option[u64] = Option::None;
+            for r in self.guest_routes.as_slice() {
+                if r.hart == hart && r.guest == guest && r.id == id {
+                    found = Option::Some(r.token);
+                }
+            }
+            match found {
+                Option::Some(token) => {
+                    event.cause = VSEIP;
+                    event.source = id;
+                    event.token = token;
+                    handlers.service(inout self.intc, in event);
+                },
+                Option::None => self.intc.count_unhandled(),
+            }
+            self.intc.set_vgein(hart, saved);
+        }
+    }
+}
+
+// The files of an IMSIC that have both a target and an address.
+fn file_count(in m: ImsicInfo) -> u64 {
+    if m.targets.len() < m.files.len() {
+        m.targets.len()
+    } else {
+        m.files.len()
+    }
+}
+
+fn target_hart(in m: ImsicInfo, k: u64) -> u64 {
+    match m.targets.try_get(k) {
+        Option::Some(t) => t.hart,
+        Option::None => 0,
+    }
+}

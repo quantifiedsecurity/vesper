@@ -1,0 +1,559 @@
+// Typed accessor modules generated from a `DeviceModel`. Each peripheral gets
+// one Vesper module with its name and base address; for each register its
+// path, address and reset value with a shift and mask per field; and a
+// peripheral struct whose fields are the typed handles of `mmio` for each
+// register's class. `take` binds every register, which checks its class
+// against the model of the bus, and claims the singleton, so an access that
+// `mmio` leaves out of a class cannot be written through the generated API.
+// The modules drive the software `SimBus`; no real memory is touched.
+use @vesper-std/fmt::text::{push_hex_u64, push_u64};
+use self::error::{ASCII_CASE_DELTA, is_text, push_text, text_copy, text_of};
+use self::model::{
+    DeviceModel,
+    FieldAccess,
+    FieldModel,
+    PeripheralModel,
+    RegisterClass,
+    RegisterModel,
+};
+
+const ASCII_LIMIT: u8 = 128;
+// The bytes that continue a UTF-8 scalar value are below this one.
+const UTF8_LEAD_MIN: u8 = 192;
+
+// One generated module; `name` is its file name without `.ves`.
+pub struct PacModule {
+    pub name: String,
+    pub text: String,
+}
+
+pub struct PacOptions {
+    // The peripherals to emit, in this order; empty for all, in model order.
+    pub peripherals: ChunkSeq[String],
+    // Free text for the header comment, such as the SVD file's provenance.
+    pub source: String,
+}
+
+pub enum PacError {
+    PacUnknownPeripheral(String),
+    // Two names give one identifier in `scope`.
+    PacNameCollision {
+        scope: String,
+        ident: String,
+    },
+    PacEmptyIdentifier(String),
+    PacNoRegisters(String),
+}
+
+// The identifiers taken in one scope.
+struct Scope {
+    taken: ChunkSeq[String],
+}
+
+impl Scope {
+    fn new() -> Scope {
+        Scope { taken: ChunkSeq::new() }
+    }
+
+    fn has(in self, in ident: String) -> bool {
+        for other in self.taken {
+            if is_text(in other, ident.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Takes `ident`; a second use of it in this scope is a collision.
+    fn claim(inout self, in scope: String, in ident: String) -> () eff [Fail[PacError]] {
+        if self.has(in ident) {
+            Fail::raise(
+                PacError::PacNameCollision {
+                    scope: text_copy(in scope),
+                    ident: text_copy(in ident),
+                },
+            );
+        }
+        self.taken.push(text_copy(in ident));
+    }
+}
+
+fn str_text(in s: Str) -> String {
+    text_of(in s.as_bytes())
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+fn is_upper(c: u8) -> bool {
+    c >= b'A' && c <= b'Z'
+}
+
+fn is_lower(c: u8) -> bool {
+    c >= b'a' && c <= b'z'
+}
+
+fn cased(c: u8, upper: bool) -> u8 {
+    if upper && is_lower(c) {
+        c -% ASCII_CASE_DELTA
+    } else if !upper && is_upper(c) {
+        c +% ASCII_CASE_DELTA
+    } else {
+        c
+    }
+}
+
+// The words Vesper reserves, as keywords or in some position of an item,
+// separated by spaces.
+const RESERVED_WORDS: Str = "affine alias as break case const continue copy dim dyn eff effect else enum false fip fn for handle if impl in inout let linear loop match mod mut out pub region return self sink state struct super test tiled trait true type use where while wire with";
+
+// The type names a generated module already uses, separated by spaces.
+const IMPORTED_TYPES: Str = "Self BusError SimBus RegConsumeWrite RegReadOnly RegReadToClear RegReadWrite RegWriteClear RegWriteOnly";
+
+// Whether `word` is one of the words of `list`.
+fn listed(in word: Str, in list: Str) -> bool {
+    let wanted = word.as_bytes();
+    let mut at: u64 = 0;
+    let mut same = true;
+    for c in list.as_bytes() {
+        if c == b' ' {
+            if same && at == wanted.len() {
+                return true;
+            }
+            at = 0;
+            same = true;
+        } else {
+            same = same && wanted.try_get(at) == Option::Some(c);
+            at = at +% 1;
+        }
+    }
+    same && at == wanted.len()
+}
+
+// `raw` with every character that cannot be in an identifier turned into `_`,
+// in one case. A leading digit gets an `r` before it.
+fn sanitized(in raw: String, upper: bool) -> String eff [Fail[PacError]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let mut named = false;
+    let mut continuing = false;
+    for c in raw.as_bytes() {
+        if c < ASCII_LIMIT {
+            continuing = false;
+            if is_digit(c) || is_upper(c) || is_lower(c) {
+                named = true;
+                bytes.push(cased(c, upper));
+            } else {
+                bytes.push(b'_');
+            }
+        } else if !continuing || c >= UTF8_LEAD_MIN {
+            // A whole non-ASCII character is one `_`.
+            continuing = true;
+            bytes.push(b'_');
+        }
+    }
+    if !named {
+        Fail::raise(PacError::PacEmptyIdentifier(text_copy(in raw)));
+    }
+    match bytes.try_get(0) {
+        Option::Some(first) => {
+            if is_digit(first) {
+                let mut prefixed: ChunkSeq[u8] = ChunkSeq::new();
+                prefixed.push(cased(b'r', upper));
+                prefixed.extend(in bytes.as_slice());
+                return text_of(in prefixed.as_slice());
+            }
+        },
+        Option::None => {},
+    }
+    text_of(in bytes.as_slice())
+}
+
+// The lower-case identifier for `raw`: a module or a field name.
+pub fn pac_ident(in raw: String) -> String eff [Fail[PacError]] {
+    let mut ident = sanitized(in raw, false);
+    if listed(ident.as_str(), RESERVED_WORDS) {
+        ident.push_str(in "_");
+    }
+    ident
+}
+
+// The PascalCase type name for `raw`.
+pub fn pac_type_name(in raw: String) -> String eff [Fail[PacError]] {
+    let snake = sanitized(in raw, false);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let mut up = true;
+    for c in snake.as_bytes() {
+        if c == b'_' {
+            up = true;
+        } else if up {
+            bytes.push(cased(c, true));
+            up = false;
+        } else {
+            bytes.push(c);
+        }
+    }
+    let mut name = text_of(in bytes.as_slice());
+    if listed(name.as_str(), IMPORTED_TYPES) {
+        name.push_str(in "_");
+    }
+    name
+}
+
+fn class_name(class: RegisterClass) -> Str {
+    match class {
+        RegisterClass::ClassReadOnly => "ReadOnly",
+        RegisterClass::ClassWriteOnly => "WriteOnly",
+        RegisterClass::ClassReadToClear => "ReadToClear",
+        RegisterClass::ClassConsumeWrite => "ConsumeWrite",
+        RegisterClass::ClassWriteClear => "WriteClear",
+        RegisterClass::ClassReadWrite => "ReadWrite",
+    }
+}
+
+// The `mmio` handle type that binds a register of `class`.
+pub fn handle_type(class: RegisterClass) -> Str {
+    match class {
+        RegisterClass::ClassReadOnly => "RegReadOnly",
+        RegisterClass::ClassWriteOnly => "RegWriteOnly",
+        RegisterClass::ClassReadToClear => "RegReadToClear",
+        RegisterClass::ClassConsumeWrite => "RegConsumeWrite",
+        RegisterClass::ClassWriteClear => "RegWriteClear",
+        RegisterClass::ClassReadWrite => "RegReadWrite",
+    }
+}
+
+fn access_name(access: FieldAccess) -> Str {
+    match access {
+        FieldAccess::AccReadWrite => "ReadWrite",
+        FieldAccess::AccReadOnly => "ReadOnly",
+        FieldAccess::AccWriteOnly => "WriteOnly",
+        FieldAccess::AccWrite1ToClear => "Write1ToClear",
+        FieldAccess::AccReadToClear => "ReadToClear",
+        FieldAccess::AccWrite1ToSet => "Write1ToSet",
+        FieldAccess::AccWrite1ToToggle => "Write1ToToggle",
+        FieldAccess::AccWrite0ToClear => "Write0ToClear",
+        FieldAccess::AccReadSideEffect => "ReadSideEffect",
+        FieldAccess::AccReadSideEffectWrite => "ReadSideEffectWrite",
+    }
+}
+
+fn push_hex_literal(inout text: String, x: u64) {
+    push_text(inout text, in "0x");
+    push_hex_u64(inout text, x, 1);
+}
+
+// `s` as a string literal.
+fn push_literal(inout text: String, in s: Str) {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    bytes.push(b'"');
+    for c in s.as_bytes() {
+        if c == b'"' || c == b'\\' {
+            bytes.push(b'\\');
+            bytes.push(c);
+        } else if c == b'\n' {
+            bytes.push(b'\\');
+            bytes.push(b'n');
+        } else if c == b'\r' {
+            bytes.push(b'\\');
+            bytes.push(b'r');
+        } else if c == b'\t' {
+            bytes.push(b'\\');
+            bytes.push(b't');
+        } else {
+            bytes.push(c);
+        }
+    }
+    bytes.push(b'"');
+    let quoted = text_of(in bytes.as_slice());
+    push_text(inout text, in quoted.as_str());
+}
+
+// `pub const NAME: TYPE = ` with `NAME` claimed in `scope`.
+fn push_const(
+    inout text: String,
+    inout scope: Scope,
+    in peripheral: String,
+    in name: String,
+    in kind: Str,
+) -> () eff [Fail[PacError]] {
+    scope.claim(in peripheral, in name);
+    push_text(inout text, in "pub const ");
+    push_text(inout text, in name.as_str());
+    push_text(inout text, in ": ");
+    push_text(inout text, in kind);
+    push_text(inout text, in " = ");
+}
+
+fn joined(in a: String, in b: Str) -> String {
+    let mut both = text_copy(in a);
+    both.push_str(in b);
+    both
+}
+
+// The register's path without the peripheral in front.
+fn local_name(in peripheral: Str, in path: Str) -> String {
+    let bytes = path.as_bytes();
+    let n = peripheral.as_bytes().len();
+    if bytes.len() > n && bytes[0..n].eq(in peripheral.as_bytes()) {
+        match bytes.try_get(n) {
+            Option::Some(dot) => {
+                if dot == b'.' {
+                    return text_of(in bytes[n +% 1..bytes.len()]);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    str_text(in path)
+}
+
+// What the struct needs to know of one register.
+struct Bound {
+    field: String,
+    path_const: String,
+    class: RegisterClass,
+}
+
+fn push_field_consts(
+    inout text: String,
+    inout scope: Scope,
+    in peripheral: String,
+    in register: String,
+    in field: FieldModel,
+) -> () eff [Fail[PacError]] {
+    let upper = sanitized(in field.name, true);
+    let mut stem = joined(in register, "_");
+    stem.push_str(in upper.as_str());
+    push_text(inout text, in "// `");
+    push_text(inout text, in field.name.as_str());
+    push_text(inout text, in "`: ");
+    push_text(inout text, in access_name(field.access));
+    push_text(inout text, in ".\n");
+    let shift = joined(in stem, "_SHIFT");
+    push_const(inout text, inout scope, in peripheral, in shift, "u32");
+    push_u64(inout text, field.offset);
+    push_text(inout text, in ";\n");
+    let mask = joined(in stem, "_MASK");
+    push_const(inout text, inout scope, in peripheral, in mask, "u64");
+    push_hex_literal(inout text, field.mask());
+    push_text(inout text, in ";\n");
+}
+
+fn push_register(
+    inout text: String,
+    inout scope: Scope,
+    inout fields: Scope,
+    in peripheral: String,
+    in register: RegisterModel,
+) -> Bound eff [Fail[PacError]] {
+    let local = local_name(in peripheral.as_str(), in register.path.as_str());
+    let field = pac_ident(in local);
+    fields.claim(in peripheral, in field);
+    let upper = sanitized(in local, true);
+    let class = register.class();
+    push_text(inout text, in "\n// `");
+    push_text(inout text, in register.path.as_str());
+    push_text(inout text, in "`: ");
+    push_u64(inout text, register.size_bits);
+    push_text(inout text, in "-bit, ");
+    push_text(inout text, in class_name(class));
+    push_text(inout text, in ".\n");
+    let path_const = joined(in upper, "_PATH");
+    push_const(inout text, inout scope, in peripheral, in path_const, "Str");
+    push_literal(inout text, in register.path.as_str());
+    push_text(inout text, in ";\n");
+    let address = joined(in upper, "_ADDRESS");
+    push_const(inout text, inout scope, in peripheral, in address, "u64");
+    push_hex_literal(inout text, register.address);
+    push_text(inout text, in ";\n");
+    let reset = joined(in upper, "_RESET");
+    push_const(inout text, inout scope, in peripheral, in reset, "u64");
+    push_hex_literal(inout text, register.reset_value);
+    push_text(inout text, in ";\n");
+    for f in register.fields {
+        push_field_consts(inout text, inout scope, in peripheral, in upper, in f);
+    }
+    Bound { field, path_const, class }
+}
+
+fn uses(in bound: Slice[Bound], in handle: Str) -> bool {
+    for b in bound {
+        if handle_type(b.class).as_bytes().eq(in handle.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Imports `handle` when a register binds it.
+fn push_import(inout text: String, in bound: Slice[Bound], in handle: Str) {
+    if uses(in bound, in handle) {
+        push_text(inout text, in "    ");
+        push_text(inout text, in handle);
+        push_text(inout text, in ",\n");
+    }
+}
+
+// The `use` of the `mmio` types, in the order `vesper fmt` keeps.
+fn push_imports(inout text: String, in bound: ChunkSeq[Bound]) {
+    push_text(inout text, in "use @vesper/silicon-host::mmio::{\n    BusError,\n");
+    push_import(inout text, in bound.as_slice(), in "RegConsumeWrite");
+    push_import(inout text, in bound.as_slice(), in "RegReadOnly");
+    push_import(inout text, in bound.as_slice(), in "RegReadToClear");
+    push_import(inout text, in bound.as_slice(), in "RegReadWrite");
+    push_import(inout text, in bound.as_slice(), in "RegWriteClear");
+    push_import(inout text, in bound.as_slice(), in "RegWriteOnly");
+    push_text(inout text, in "    SimBus,\n};\n");
+}
+
+// The struct of handles and its `take`.
+fn push_singleton(inout text: String, in type_name: Str, in bound: Slice[Bound]) {
+    push_text(inout text, in "\n// The peripheral, each register typed by its access class.\n");
+    push_text(inout text, in "pub struct ");
+    push_text(inout text, in type_name);
+    push_text(inout text, in " {\n");
+    for b in bound {
+        push_text(inout text, in "    pub ");
+        push_text(inout text, in b.field.as_str());
+        push_text(inout text, in ": ");
+        push_text(inout text, in handle_type(b.class));
+        push_text(inout text, in ",\n");
+    }
+    push_text(inout text, in "}\n\nimpl ");
+    push_text(inout text, in type_name);
+    push_text(inout text, in " {\n");
+    push_text(
+        inout text,
+        in "    // Binds every register, checking its class against the model of `bus`,\n",
+    );
+    push_text(inout text, in "    // and claims the peripheral; a second `take` fails.\n");
+    push_text(inout text, in "    pub fn take(inout bus: SimBus) -> ");
+    push_text(inout text, in type_name);
+    push_text(inout text, in " eff [Fail[BusError]] {\n");
+    // The handles are bound inside the struct literal, so a register called
+    // `bus` cannot shadow the parameter.
+    push_text(inout text, in "        let peripheral = ");
+    push_text(inout text, in type_name);
+    push_text(inout text, in " {\n");
+    for b in bound {
+        push_text(inout text, in "            ");
+        push_text(inout text, in b.field.as_str());
+        push_text(inout text, in ": ");
+        push_text(inout text, in handle_type(b.class));
+        push_text(inout text, in "::bind(in bus, ");
+        push_text(inout text, in b.path_const.as_str());
+        push_text(inout text, in "),\n");
+    }
+    push_text(inout text, in "        };\n");
+    push_text(inout text, in "        bus.claim_peripheral(NAME);\n");
+    push_text(inout text, in "        peripheral\n    }\n}\n");
+}
+
+fn push_comment(inout text: String, in line: Slice[u8]) {
+    let body = text_of(in line);
+    push_text(inout text, in "// ");
+    push_text(inout text, in body.as_str());
+    push_text(inout text, in "\n");
+}
+
+fn push_header(inout text: String, in device: Str, in source: Str) {
+    push_text(
+        inout text,
+        in "// @generated by @vesper/silicon-host::pac::pac_generate from the CMSIS-SVD model of\n// ",
+    );
+    push_text(inout text, in device);
+    push_text(inout text, in ". Do not edit.\n");
+    let mut line: ChunkSeq[u8] = ChunkSeq::new();
+    for c in source.as_bytes() {
+        if c == b'\n' {
+            push_comment(inout text, in line.as_slice());
+            line = ChunkSeq::new();
+        } else {
+            line.push(c);
+        }
+    }
+    if !line.is_empty() {
+        push_comment(inout text, in line.as_slice());
+    }
+}
+
+fn module_of(
+    in device: String,
+    in source: Str,
+    in peripheral: PeripheralModel,
+    inout modules: Scope,
+) -> PacModule eff [Fail[PacError]] {
+    if peripheral.registers.is_empty() {
+        Fail::raise(PacError::PacNoRegisters(text_copy(in peripheral.name)));
+    }
+    let name = pac_ident(in peripheral.name);
+    modules.claim(in device, in name);
+    let type_name = pac_type_name(in peripheral.name);
+    let mut scope = Scope::new();
+    let mut fields = Scope::new();
+    // The module's own constants.
+    let base_name = str_text(in "NAME");
+    let base_address = str_text(in "BASE_ADDRESS");
+    let mut body = String::new();
+    push_const(inout body, inout scope, in peripheral.name, in base_name, "Str");
+    push_literal(inout body, in peripheral.name.as_str());
+    push_text(inout body, in ";\n");
+    push_const(inout body, inout scope, in peripheral.name, in base_address, "u64");
+    push_hex_literal(inout body, peripheral.base_address);
+    push_text(inout body, in ";\n");
+    let mut bound: ChunkSeq[Bound] = ChunkSeq::new();
+    for register in peripheral.registers {
+        bound.push(push_register(
+            inout body,
+            inout scope,
+            inout fields,
+            in peripheral.name,
+            in register,
+        ));
+    }
+    let mut text = String::new();
+    push_header(inout text, in device.as_str(), in source);
+    push_text(inout text, in "//\n// Peripheral `");
+    push_text(inout text, in peripheral.name.as_str());
+    push_text(inout text, in "`.\n");
+    push_imports(inout text, in bound);
+    push_text(inout text, in "\n");
+    push_text(inout text, in body.as_str());
+    push_singleton(inout text, in type_name.as_str(), in bound.as_slice());
+    PacModule { name, text }
+}
+
+// The modules of the selected peripherals of `model`.
+pub fn pac_generate(in model: DeviceModel, in options: PacOptions) -> ChunkSeq[PacModule]
+    eff [Fail[PacError]] {
+    // Every selected peripheral must exist before any is written.
+    let mut selected: ChunkSeq[u64] = ChunkSeq::new();
+    for wanted in options.peripherals {
+        match model.peripheral(wanted.as_str()) {
+            Option::Some(at) => selected.push(at),
+            Option::None => Fail::raise(PacError::PacUnknownPeripheral(text_copy(in wanted))),
+        }
+    }
+    if options.peripherals.is_empty() {
+        for at in 0..model.peripherals.len() {
+            selected.push(at);
+        }
+    }
+    let mut modules = Scope::new();
+    let mut generated: ChunkSeq[PacModule] = ChunkSeq::new();
+    for at in selected.as_slice() {
+        match model.peripherals.try_get(at) {
+            Option::Some(p) => {
+                generated.push(module_of(
+                    in model.name,
+                    in options.source.as_str(),
+                    in p,
+                    inout modules,
+                ));
+            },
+            Option::None => {},
+        }
+    }
+    generated
+}

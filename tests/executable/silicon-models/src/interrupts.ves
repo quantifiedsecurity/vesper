@@ -1,0 +1,491 @@
+// Scripted runs of two modelled cores, their interrupt guards, their service
+// routine and a lock the routine shares with thread context.
+use @vesper/silicon-host::irq::{
+    Cpu,
+    Finished,
+    HeldLock,
+    IrqError,
+    IrqGuard,
+    IsrCtx,
+    IsrHandlers,
+    IsrHeldLock,
+    IsrLocked,
+    IsrSpinLock,
+    IsrUnlocked,
+    LockError,
+    Locked,
+    NextIrq,
+    Restored,
+    Unlocked,
+};
+use @vesper/silicon-host::ledger::{Ledger, OwnerKind};
+use @vesper/silicon-host::platform::Arch;
+use self::bag::{Bag, Taken, push, take};
+use self::tape::{Rng, end, flag, num, word};
+
+const SEEDS: u64 = 24;
+const STEPS: u64 = 150;
+const IRQS: u64 = 8;
+// The service routine ignores this line.
+const UNSERVICED_IRQ: u64 = 7;
+const SECTION_VALUE: u64 = 100;
+
+struct Service {
+    lock: IsrSpinLock,
+    log: ChunkSeq[u8],
+}
+
+fn lock_error(inout acc: ChunkSeq[u8], in e: LockError) {
+    match e {
+        LockError::LockWouldDeadlock => word(inout acc, "deadlock"),
+        LockError::LockWrongCpu => word(inout acc, "wrong-cpu"),
+    }
+}
+
+// Releases a lock with its own token, which the lock must take.
+fn release(inout lock: IsrSpinLock, sink held: HeldLock) -> IrqGuard {
+    match lock.unlock(sink held) {
+        Unlocked::LockReleased(guard) => guard,
+        Unlocked::LockOther(kept) => release(inout lock, sink kept),
+    }
+}
+
+fn release_from_isr(inout lock: IsrSpinLock, sink held: IsrHeldLock) {
+    match lock.unlock_from_isr(sink held) {
+        IsrUnlocked::IsrLockReleased => {},
+        IsrUnlocked::IsrLockOther(kept) => release_from_isr(inout lock, sink kept),
+    }
+}
+
+impl IsrHandlers for Service {
+    fn service(inout self, in ctx: IsrCtx) {
+        let irq = ctx.irq();
+        if irq == UNSERVICED_IRQ {
+            return;
+        }
+        word(inout self.log, "isr");
+        num(inout self.log, irq);
+        match self.lock.lock_from_isr(in ctx) {
+            IsrLocked::IsrLockTaken(held) => {
+                let value = match self.lock.value_from_isr(in held) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                let stored = self.lock.store_from_isr(in held, value +% irq +% 1);
+                word(inout self.log, "took");
+                num(inout self.log, value +% irq +% 1);
+                flag(inout self.log, stored);
+                release_from_isr(inout self.lock, sink held);
+            },
+            IsrLocked::IsrLockDenied(error) => {
+                word(inout self.log, "denied");
+                lock_error(inout self.log, in error);
+            },
+        }
+        end(inout self.log);
+    }
+}
+
+fn irq_error(inout acc: ChunkSeq[u8], in e: IrqError) {
+    match e {
+        IrqError::IrqWrongCpu { guard_cpu: _, cpu: _ } => word(inout acc, "wrong-cpu"),
+        IrqError::IrqOutOfOrder { guard_depth, current_depth } => {
+            word(inout acc, "out-of-order");
+            num(inout acc, guard_depth);
+            num(inout acc, current_depth);
+        },
+    }
+}
+
+// Appends what the service routine logged since the last call.
+fn drain_log(inout acc: ChunkSeq[u8], inout service: Service) {
+    acc.extend(in service.log.as_slice());
+    service.log.clear();
+}
+
+fn cpu_line(inout acc: ChunkSeq[u8], in cpu: Cpu) {
+    word(inout acc, "cpu");
+    num(inout acc, cpu.psr());
+    flag(inout acc, cpu.interrupts_enabled());
+    num(inout acc, cpu.pending());
+    end(inout acc);
+}
+
+struct Machine {
+    first: Cpu,
+    second: Cpu,
+    service: Service,
+    ledger: Ledger,
+}
+
+// Restores `guard` on core `which`; a refused one goes back on the bag.
+fn restore(
+    inout acc: ChunkSeq[u8],
+    inout m: Machine,
+    which: u64,
+    sink guard: IrqGuard,
+    sink guards: Bag[IrqGuard],
+) -> Bag[IrqGuard] {
+    let restored = if which == 0 {
+        m.first.restore_local(inout m.service, inout m.ledger, sink guard)
+    } else {
+        m.second.restore_local(inout m.service, inout m.ledger, sink guard)
+    };
+    drain_log(inout acc, inout m.service);
+    match restored {
+        Restored::IrqRestored => {
+            word(inout acc, "restored");
+            end(inout acc);
+            guards
+        },
+        Restored::IrqRefused { guard: back, error } => {
+            word(inout acc, "refused");
+            irq_error(inout acc, in error);
+            end(inout acc);
+            push(sink guards, sink back)
+        },
+    }
+}
+
+fn disable(inout acc: ChunkSeq[u8], inout m: Machine, which: u64) -> IrqGuard {
+    let guard = if which == 0 {
+        m.first.disable_local_save(inout m.ledger)
+    } else {
+        m.second.disable_local_save(inout m.ledger)
+    };
+    word(inout acc, "disabled");
+    num(inout acc, guard.saved_psr());
+    end(inout acc);
+    guard
+}
+
+fn raise(inout acc: ChunkSeq[u8], inout m: Machine, which: u64, irq: u64) {
+    if which == 0 {
+        m.first.raise_irq(inout m.service, irq);
+    } else {
+        m.second.raise_irq(inout m.service, irq);
+    }
+    drain_log(inout acc, inout m.service);
+}
+
+// Restores a guard that nothing else holds, which cannot be refused.
+fn restore_alone(inout acc: ChunkSeq[u8], inout m: Machine, which: u64, sink guard: IrqGuard) {
+    let left = restore(inout acc, inout m, which, sink guard, Bag::BagEmpty);
+    drop_guards(inout acc, inout m, which, sink left);
+}
+
+// Restores every guard in the bag, newest first.
+fn drop_guards(inout acc: ChunkSeq[u8], inout m: Machine, which: u64, sink guards: Bag[IrqGuard]) {
+    match take(sink guards) {
+        Taken::TakenNone => {},
+        Taken::TakenItem { item, rest } => {
+            let after = restore(inout acc, inout m, which, sink item, sink rest);
+            drop_guards(inout acc, inout m, which, sink after);
+        },
+    }
+}
+
+// A critical section under the shared lock: interrupts raised inside it wait,
+// a second lock would deadlock, and an outer guard cannot be restored.
+fn section(
+    inout acc: ChunkSeq[u8],
+    inout rng: Rng,
+    inout m: Machine,
+    which: u64,
+    sink guards: Bag[IrqGuard],
+) -> Bag[IrqGuard] {
+    let guard = disable(inout acc, inout m, which);
+    match m.service.lock.lock(sink guard) {
+        Locked::LockDenied { guard: back, error } => {
+            word(inout acc, "denied");
+            lock_error(inout acc, in error);
+            end(inout acc);
+            restore_alone(inout acc, inout m, which, sink back);
+            guards
+        },
+        Locked::LockTaken(held) => {
+            word(inout acc, "locked");
+            match m.service.lock.value_of(in held) {
+                Option::Some(v) => num(inout acc, v),
+                Option::None => word(inout acc, "none"),
+            }
+            flag(inout acc, m.service.lock.store(in held, rng.below(SECTION_VALUE)));
+            end(inout acc);
+            let inner_irq = rng.below(IRQS);
+            raise(inout acc, inout m, which, inner_irq);
+            let other_irq = rng.below(IRQS);
+            raise(inout acc, inout m, 1 -% which, other_irq);
+            let second = disable(inout acc, inout m, which);
+            match m.service.lock.lock(sink second) {
+                Locked::LockDenied { guard: back, error } => {
+                    word(inout acc, "denied");
+                    lock_error(inout acc, in error);
+                    end(inout acc);
+                    restore_alone(inout acc, inout m, which, sink back);
+                },
+                Locked::LockTaken(again) => {
+                    word(inout acc, "locked-twice");
+                    end(inout acc);
+                    let back = release(inout m.service.lock, sink again);
+                    restore_alone(inout acc, inout m, which, sink back);
+                },
+            }
+            let after = match take(sink guards) {
+                Taken::TakenNone => Bag::BagEmpty,
+                Taken::TakenItem { item, rest } =>
+                    restore(inout acc, inout m, which, sink item, sink rest),
+            };
+            cpu_line(inout acc, in m.first);
+            cpu_line(inout acc, in m.second);
+            let back = release(inout m.service.lock, sink held);
+            restore_alone(inout acc, inout m, which, sink back);
+            after
+        },
+    }
+}
+
+// The guard under the newest one, restored out of order or on the wrong core.
+fn misplaced(
+    inout acc: ChunkSeq[u8],
+    inout m: Machine,
+    which: u64,
+    wrong_core: bool,
+    sink guards: Bag[IrqGuard],
+) -> Bag[IrqGuard] {
+    match take(sink guards) {
+        Taken::TakenNone => Bag::BagEmpty,
+        Taken::TakenItem { item, rest } => {
+            if wrong_core {
+                restore(inout acc, inout m, 1 -% which, sink item, sink rest)
+            } else {
+                match take(sink rest) {
+                    Taken::TakenNone => push(Bag::BagEmpty, sink item),
+                    Taken::TakenItem { item: under, rest: lower } => {
+                        let kept = restore(inout acc, inout m, which, sink under, sink lower);
+                        push(sink kept, sink item)
+                    },
+                }
+            }
+        },
+    }
+}
+
+// One operation on core `which`, whose guards are `mine`.
+fn act(
+    inout acc: ChunkSeq[u8],
+    inout rng: Rng,
+    inout m: Machine,
+    which: u64,
+    op: u64,
+    sink mine: Bag[IrqGuard],
+) -> Bag[IrqGuard] {
+    if op == 0 {
+        let guard = disable(inout acc, inout m, which);
+        return push(sink mine, sink guard);
+    }
+    if op == 1 {
+        return match take(sink mine) {
+            Taken::TakenNone => Bag::BagEmpty,
+            Taken::TakenItem { item, rest } =>
+                restore(inout acc, inout m, which, sink item, sink rest),
+        };
+    }
+    if op == 2 {
+        return misplaced(inout acc, inout m, which, false, sink mine);
+    }
+    if op == 3 {
+        return misplaced(inout acc, inout m, which, true, sink mine);
+    }
+    if op == 4 {
+        let irq = rng.below(IRQS);
+        raise(inout acc, inout m, which, irq);
+        return mine;
+    }
+    section(inout acc, inout rng, inout m, which, sink mine)
+}
+
+fn status_lines(inout acc: ChunkSeq[u8], in m: Machine) {
+    cpu_line(inout acc, in m.first);
+    cpu_line(inout acc, in m.second);
+    word(inout acc, "guards");
+    num(inout acc, m.ledger.live(OwnerKind::OwnIrqGuard));
+    end(inout acc);
+}
+
+fn steps(
+    inout acc: ChunkSeq[u8],
+    inout rng: Rng,
+    inout m: Machine,
+    left: u64,
+    sink first: Bag[IrqGuard],
+    sink second: Bag[IrqGuard],
+) {
+    if left == 0 {
+        drop_guards(inout acc, inout m, 0, sink first);
+        drop_guards(inout acc, inout m, 1, sink second);
+        return;
+    }
+    let which = rng.below(2);
+    let op = rng.below(6);
+    word(inout acc, "irq-step");
+    num(inout acc, which);
+    num(inout acc, op);
+    end(inout acc);
+    if which == 0 {
+        let after = act(inout acc, inout rng, inout m, 0, op, sink first);
+        status_lines(inout acc, in m);
+        steps(inout acc, inout rng, inout m, left -% 1, sink after, sink second);
+    } else {
+        let after = act(inout acc, inout rng, inout m, 1, op, sink second);
+        status_lines(inout acc, in m);
+        steps(inout acc, inout rng, inout m, left -% 1, sink first, sink after);
+    }
+}
+
+fn delivered_line(inout acc: ChunkSeq[u8], in cpu: Cpu) {
+    word(inout acc, "delivered");
+    let delivered = cpu.delivered();
+    for irq in delivered {
+        num(inout acc, irq);
+    }
+    end(inout acc);
+}
+
+fn arch_of(i: u64) -> Arch {
+    if i == 0 {
+        Arch::ArchX86_64
+    } else if i == 1 {
+        Arch::ArchAarch64
+    } else {
+        Arch::ArchRiscv64
+    }
+}
+
+fn seed_run(inout acc: ChunkSeq[u8], seed: u64) {
+    word(inout acc, "irq-seed");
+    num(inout acc, seed);
+    end(inout acc);
+    let mut ledger = Ledger::new(5);
+    let first = Cpu::new(arch_of(seed % 3), inout ledger);
+    let second = Cpu::new(arch_of((seed +% 1) % 3), inout ledger);
+    let lock = IsrSpinLock::new(in first, seed, inout ledger);
+    let mut m = Machine { first, second, service: Service { lock, log: ChunkSeq::new() }, ledger };
+    let mut rng = Rng::new(seed);
+    steps(inout acc, inout rng, inout m, STEPS, Bag::BagEmpty, Bag::BagEmpty);
+    cpu_line(inout acc, in m.first);
+    cpu_line(inout acc, in m.second);
+    delivered_line(inout acc, in m.first);
+    delivered_line(inout acc, in m.second);
+    word(inout acc, "guards");
+    num(inout acc, m.ledger.live(OwnerKind::OwnIrqGuard));
+    end(inout acc);
+}
+
+pub fn irq_run(inout acc: ChunkSeq[u8]) {
+    let mut seed: u64 = 1;
+    while seed <= SEEDS {
+        seed_run(inout acc, seed);
+        seed = seed +% 1;
+    }
+}
+
+struct Silent {
+    calls: u64,
+}
+
+impl IsrHandlers for Silent {
+    fn service(inout self, in ctx: IsrCtx) {
+        self.calls = self.calls +% 1;
+    }
+}
+
+// Restores `guard`, which is the newest of its core, and answers `result`.
+fn restored(inout cpu: Cpu, inout ledger: Ledger, sink guard: IrqGuard, result: bool) -> bool {
+    let mut silent = Silent { calls: 0 };
+    match cpu.restore_local(inout silent, inout ledger, sink guard) {
+        Restored::IrqRestored => result,
+        Restored::IrqRefused { guard: again, error: _ } =>
+            restored(inout cpu, inout ledger, sink again, result),
+    }
+}
+
+// Whether a lock hands back the token of another lock, leaving that one held
+// and releasable.
+pub fn other_lock_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    let mut cpu = Cpu::new(Arch::ArchAarch64, inout ledger);
+    let mut first = IsrSpinLock::new(in cpu, 0, inout ledger);
+    let mut second = IsrSpinLock::new(in cpu, 0, inout ledger);
+    let guard = cpu.disable_local_save(inout ledger);
+    match first.lock(sink guard) {
+        Locked::LockTaken(held) => match second.unlock(sink held) {
+            Unlocked::LockReleased(back) => restored(inout cpu, inout ledger, sink back, false),
+            Unlocked::LockOther(kept) => {
+                let back = release(inout first, sink kept);
+                match first.lock(sink back) {
+                    Locked::LockTaken(again) => {
+                        let done = release(inout first, sink again);
+                        restored(inout cpu, inout ledger, sink done, true)
+                    },
+                    Locked::LockDenied { guard: denied, error: _ } =>
+                        restored(inout cpu, inout ledger, sink denied, false),
+                }
+            },
+        },
+        Locked::LockDenied { guard: denied, error: _ } =>
+            restored(inout cpu, inout ledger, sink denied, false),
+    }
+}
+
+// Whether a core hands back an interrupt another core took, keeping its own
+// flags, and the taking core can still finish it.
+pub fn other_cpu_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    let mut first = Cpu::new(Arch::ArchAarch64, inout ledger);
+    let mut second = Cpu::new(Arch::ArchAarch64, inout ledger);
+    first.post_irq(0);
+    let guard = second.disable_local_save(inout ledger);
+    let refused = match first.next_irq() {
+        NextIrq::NoIrq => false,
+        NextIrq::NextService(servicing) => match second.finish_irq(sink servicing) {
+            Finished::IrqFinished => false,
+            Finished::IrqOtherCpu(back) => {
+                let untouched = !second.interrupts_enabled() && second.delivered().len() == 0;
+                match first.finish_irq(sink back) {
+                    Finished::IrqFinished => untouched && first.interrupts_enabled(),
+                    Finished::IrqOtherCpu(_) => false,
+                    Finished::IrqStillMasked(_) => false,
+                }
+            },
+            Finished::IrqStillMasked(_) => false,
+        },
+    };
+    restored(inout second, inout ledger, sink guard, refused)
+}
+
+// Whether an interrupt stays unfinished while a mask guard taken while
+// servicing it is live, and finishes once that guard is restored.
+pub fn masked_finish_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    let mut cpu = Cpu::new(Arch::ArchAarch64, inout ledger);
+    cpu.post_irq(0);
+    match cpu.next_irq() {
+        NextIrq::NoIrq => false,
+        NextIrq::NextService(servicing) => {
+            let guard = cpu.disable_local_save(inout ledger);
+            match cpu.finish_irq(sink servicing) {
+                Finished::IrqFinished => restored(inout cpu, inout ledger, sink guard, false),
+                Finished::IrqOtherCpu(_) => restored(inout cpu, inout ledger, sink guard, false),
+                Finished::IrqStillMasked(back) => {
+                    let held = !cpu.interrupts_enabled() && cpu.delivered().len() == 0;
+                    let kept = restored(inout cpu, inout ledger, sink guard, held);
+                    match cpu.finish_irq(sink back) {
+                        Finished::IrqFinished => kept && cpu.interrupts_enabled(),
+                        Finished::IrqOtherCpu(_) => false,
+                        Finished::IrqStillMasked(_) => false,
+                    }
+                },
+            }
+        },
+    }
+}

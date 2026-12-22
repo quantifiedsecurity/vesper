@@ -1,0 +1,312 @@
+// Runs a script on QEMU: data/aia-probe.elf reads the operations loaded at
+// 0x8010_0000 as three little-endian words each, prints one hexadecimal line
+// per reading operation and `E`, and powers off.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, remove_file, write_path};
+use @vesper-std/process::{
+    ProcChild,
+    ProcCommand,
+    arg,
+    capture,
+    command,
+    monotonic_nanos,
+    null,
+    release,
+    spawn,
+    stderr_stream,
+    stdin_stream,
+    stdio,
+    stdout,
+    stdout_stream,
+};
+use self::script::{
+    Board,
+    OP_EDU_INIT,
+    OP_EDU_MSI,
+    OP_HGEIE_WRITE,
+    OP_UART_ENABLE,
+    OP_VGEIN,
+    Op,
+    Script,
+};
+
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const TEMP_VARIABLE: Str = "TMPDIR";
+const TEMP_DEFAULT: Str = "/tmp";
+const PROBE_PATH: Str = "/tests/executable/silicon-aia/data/aia-probe.elf";
+const SCRIPT_NAME: Str = "/vesper-aia-script-";
+const SCRIPT_ADDRESS: Str = ",addr=0x80100000";
+const QEMU_8_2: Str = "version 8.2.";
+const DEADLINE_MILLIS: u64 = 60000;
+// The probe's store word, and the registers of the UART and of `edu`.
+const PROBE_STORE: u64 = 1;
+const UART_IER: u64 = 0x10000001;
+const VGEIN_SHIFT: u32 = 12;
+const EDU_CONFIG: u64 = 0x30008000;
+const EDU_BAR: u64 = 0x40000000;
+const EDU_COMMAND_ENABLE: u64 = 6;
+const BAR0: u64 = 0x10;
+const PCI_COMMAND: u64 = 4;
+const MSI_CONTROL: u64 = 0x40;
+const MSI_ADDRESS_LOW: u64 = 0x44;
+const MSI_ADDRESS_HIGH: u64 = 0x48;
+const MSI_DATA: u64 = 0x4c;
+const MSI_ENABLE: u64 = 0x10000;
+const EDU_RAISE: u64 = 0x60;
+const EDU_ACKNOWLEDGE: u64 = 0x64;
+const LOW_WORD: u64 = 0xffffffff;
+const HIGH_SHIFT: u32 = 32;
+const BYTES_PER_WORD: u32 = 8;
+const END_BYTES: u64 = 24;
+
+fn append(inout bytes: ChunkSeq[u8], in part: Str) {
+    bytes.extend(in part.as_bytes());
+}
+
+fn word_bytes(inout bytes: ChunkSeq[u8], value: u64) {
+    for i in 0u32..BYTES_PER_WORD {
+        bytes.push(wrapping_u8(value >>% (i *% BYTES_PER_WORD)));
+    }
+}
+
+fn triple(inout bytes: ChunkSeq[u8], kind: u64, a: u64, b: u64) {
+    word_bytes(inout bytes, kind);
+    word_bytes(inout bytes, a);
+    word_bytes(inout bytes, b);
+}
+
+// The probe's operations for one operation of a script.
+fn encode(inout bytes: ChunkSeq[u8], op: Op) {
+    if op.kind == OP_UART_ENABLE {
+        triple(inout bytes, OP_UART_ENABLE, UART_IER, op.a);
+    } else if op.kind == OP_VGEIN {
+        triple(inout bytes, OP_VGEIN, 0, op.a <<% VGEIN_SHIFT);
+    } else if op.kind == OP_HGEIE_WRITE {
+        triple(inout bytes, OP_HGEIE_WRITE, 0, op.a);
+    } else if op.kind == OP_EDU_INIT {
+        triple(inout bytes, PROBE_STORE, EDU_CONFIG +% BAR0, EDU_BAR);
+        triple(inout bytes, PROBE_STORE, EDU_CONFIG +% PCI_COMMAND, EDU_COMMAND_ENABLE);
+    } else if op.kind == OP_EDU_MSI {
+        triple(inout bytes, PROBE_STORE, EDU_CONFIG +% MSI_ADDRESS_LOW, op.a & LOW_WORD);
+        triple(inout bytes, PROBE_STORE, EDU_CONFIG +% MSI_ADDRESS_HIGH, op.a >>% HIGH_SHIFT);
+        triple(inout bytes, PROBE_STORE, EDU_CONFIG +% MSI_DATA, op.b);
+        triple(inout bytes, PROBE_STORE, EDU_CONFIG +% MSI_CONTROL, MSI_ENABLE);
+        triple(inout bytes, PROBE_STORE, EDU_BAR +% EDU_RAISE, 1);
+        triple(inout bytes, PROBE_STORE, EDU_BAR +% EDU_ACKNOWLEDGE, 1);
+    } else {
+        triple(inout bytes, op.kind, op.a, op.b);
+    }
+}
+
+fn machine_of(board: Board) -> Str {
+    match board {
+        Board::BoardAplic => "virt,aia=aplic",
+        Board::BoardImsic => "virt,aia=aplic-imsic",
+        _ => "virt,aia=aplic-imsic,aia-guests=2",
+    }
+}
+
+fn harts_of(board: Board) -> Str {
+    match board {
+        Board::BoardGuests => "4",
+        Board::BoardGuestsEdu => "4",
+        _ => "2",
+    }
+}
+
+fn has_edu(board: Board) -> bool {
+    match board {
+        Board::BoardGuestsEdu => true,
+        _ => false,
+    }
+}
+
+fn text_of(in bytes: ChunkSeq[u8]) -> String {
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn variable_or(name: Str, default: Str) -> String eff [Ffi[StdEnv]] {
+    match var(name) {
+        Option::Some(value) => value,
+        Option::None => {
+            let mut owned = String::new();
+            owned.push_str(in default);
+            owned
+        },
+    }
+}
+
+fn script_path() -> String eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut path = variable_or(TEMP_VARIABLE, TEMP_DEFAULT);
+    path.push_str(in SCRIPT_NAME);
+    let stamp = match monotonic_nanos() {
+        Option::Some(n) => n,
+        Option::None => 0,
+    };
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new();
+    let mut rest = stamp;
+    loop {
+        digits.push(b'0' +% wrapping_u8(rest % 10));
+        rest = rest / 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let text = text_of(in digits);
+    path.push_str(in text.as_str());
+    path
+}
+
+// What `sink command` wrote to its standard output; empty when it did not
+// run to its end in time.
+fn output_of(sink program: ProcCommand) -> ChunkSeq[u8] eff [Ffi[StdProcess]] {
+    let mut program = program;
+    stdio(inout program, stdin_stream(), null());
+    stdio(inout program, stdout_stream(), capture());
+    stdio(inout program, stderr_stream(), null());
+    match spawn(sink program) {
+        Result::Ok(child) => {
+            let mut child = child;
+            let finished = match child.wait_timeout(DEADLINE_MILLIS) {
+                Result::Ok(status) => match status {
+                    Option::Some(s) => true,
+                    Option::None => false,
+                },
+                Result::Err(e) => false,
+            };
+            let written = if finished {
+                stdout(in child)
+            } else {
+                ChunkSeq::new[u8]()
+            };
+            if !finished {
+                let killed = child.kill_tree();
+            }
+            release(sink child);
+            written
+        },
+        Result::Err(e) => ChunkSeq::new[u8](),
+    }
+}
+
+fn contains(in bytes: ChunkSeq[u8], part: Str) -> bool {
+    let wanted = part.as_bytes();
+    let n = wanted.len();
+    if n > bytes.len() {
+        return false;
+    }
+    for at in 0..bytes.len() -% n +% 1 {
+        if bytes.as_slice()[at..at +% n].eq(in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn qemu_is_8_2(in qemu: String) -> bool eff [Ffi[StdProcess]] {
+    let mut program = command(qemu.as_str());
+    arg(inout program, "--version");
+    let written = output_of(sink program);
+    contains(in written, QEMU_8_2)
+}
+
+fn hex_value(in line: ChunkSeq[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for c in line.as_slice() {
+        let digit = if c >= b'0' && c <= b'9' {
+            c -% b'0'
+        } else {
+            c -% b'a' +% 10
+        };
+        value = value *% 16 +% widen_u64(digit);
+    }
+    value
+}
+
+// The values before the line `E`; `complete` says whether it came.
+fn lines_of(in written: ChunkSeq[u8], inout complete: bool) -> ChunkSeq[u64] {
+    let mut values: ChunkSeq[u64] = ChunkSeq::new();
+    let mut line: ChunkSeq[u8] = ChunkSeq::new();
+    for c in written.as_slice() {
+        if c == b'\r' || c == b' ' {
+            continue;
+        }
+        if c != b'\n' {
+            line.push(c);
+            continue;
+        }
+        if contains(in line, "E") {
+            complete = true;
+            return values;
+        }
+        values.push(hex_value(in line));
+        line = ChunkSeq::new();
+    }
+    values
+}
+
+// What the reading operations of `script` print on `qemu`; nothing when the
+// run fails.
+pub fn run_on_qemu(in qemu: String, in script: Script) -> ChunkSeq[u64]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    for op in script.ops {
+        encode(inout bytes, op);
+    }
+    for _ in 0..END_BYTES {
+        bytes.push(0);
+    }
+    let path = script_path();
+    let written = handle Fail[IoError] in {
+        write_path(in path.as_bytes(), in bytes.as_slice());
+        true
+    } with {
+        return done => done,
+        raise(e, k) => false
+    };
+    if !written {
+        return ChunkSeq::new();
+    }
+    let mut kernel = variable_or(REPO_VARIABLE, ".");
+    kernel.push_str(in PROBE_PATH);
+    let mut loader = String::new();
+    loader.push_str(in "loader,file=");
+    loader.push_str(in path.as_str());
+    loader.push_str(in SCRIPT_ADDRESS);
+    let mut program = command(qemu.as_str());
+    if has_edu(script.board) {
+        arg(inout program, "-device");
+        arg(inout program, "edu");
+    }
+    arg(inout program, "-machine");
+    arg(inout program, machine_of(script.board));
+    arg(inout program, "-smp");
+    arg(inout program, harts_of(script.board));
+    arg(inout program, "-m");
+    arg(inout program, "256M");
+    arg(inout program, "-bios");
+    arg(inout program, "none");
+    arg(inout program, "-kernel");
+    arg(inout program, kernel.as_str());
+    arg(inout program, "-device");
+    arg(inout program, loader.as_str());
+    arg(inout program, "-display");
+    arg(inout program, "none");
+    arg(inout program, "-monitor");
+    arg(inout program, "none");
+    arg(inout program, "-serial");
+    arg(inout program, "stdio");
+    let printed = output_of(sink program);
+    handle Fail[IoError] in {
+        remove_file(in path.as_str());
+    } with {
+        return done => done,
+        raise(e, k) => ()
+    }
+    let mut complete = false;
+    let values = lines_of(in printed, inout complete);
+    if complete { values } else { ChunkSeq::new() }
+}

@@ -1,0 +1,228 @@
+// A software model of one write-back cache in front of memory that a bus
+// master accesses directly. It executes the cache-maintenance instructions,
+// so a sequence can be shown to make the CPU and device views agree and any
+// omitted operation to expose stale data. It models data, not timing or
+// ordering: fences do nothing.
+use self::barrier::{BarrierInst, DmaError, ZicbomEnv};
+
+const U64_MAX: u64 = 18446744073709551615;
+
+pub struct NonCoherentCache {
+    base: u64,
+    block: u64,
+    memory: ChunkSeq[u8],
+    // The cached copy of each byte, and which blocks are held and dirty.
+    cached: ChunkSeq[u8],
+    present: ChunkSeq[bool],
+    dirty: ChunkSeq[bool],
+    env: ZicbomEnv,
+}
+
+impl NonCoherentCache {
+    // A window `[base, base + size)` of `block`-byte lines.
+    pub fn new(base: u64, size: u64, block: u64) -> NonCoherentCache eff [Fail[DmaError]] {
+        if count_ones_u64(block) != 1 || base & (block -% 1) != 0 {
+            Fail::raise(DmaError::DmaBadLineSize(block));
+        }
+        if size > U64_MAX -% base {
+            Fail::raise(DmaError::DmaRegionOverflow);
+        }
+        let mut memory: ChunkSeq[u8] = ChunkSeq::new();
+        memory.resize(size, 0);
+        let mut cached: ChunkSeq[u8] = ChunkSeq::new();
+        cached.resize(size, 0);
+        let blocks = lines_of(size, block);
+        let mut present: ChunkSeq[bool] = ChunkSeq::new();
+        present.resize(blocks, false);
+        let mut dirty: ChunkSeq[bool] = ChunkSeq::new();
+        dirty.resize(blocks, false);
+        NonCoherentCache { base, block, memory, cached, present, dirty, env: ZicbomEnv::machine() }
+    }
+
+    pub fn block_bytes(in self) -> u64 {
+        self.block
+    }
+
+    // The mode and `envcfg` state in which the CPU executes `CBO.*` (M-mode
+    // unless set).
+    pub fn set_env(inout self.{env}, env: ZicbomEnv) {
+        self.env = env;
+    }
+
+    fn index(in self, addr: u64) -> u64 eff [Fail[DmaError]] {
+        if addr < self.base || addr -% self.base >= self.memory.len() {
+            Fail::raise(DmaError::DmaOutOfWindow(addr));
+        }
+        addr -% self.base
+    }
+
+    // The offset of `addr`, with its line filled from memory on a miss.
+    fn line_at(inout self, addr: u64) -> u64 eff [Fail[DmaError]] {
+        let offset = self.index(addr);
+        let line = line_of_offset(offset, self.block);
+        if !flag(in self.present.as_slice(), line) {
+            let start = line *% self.block;
+            let end = if start +% self.block > self.memory.len() {
+                self.memory.len()
+            } else {
+                start +% self.block
+            };
+            let mut i = start;
+            while i < end {
+                let byte = byte_of(in self.memory.as_slice(), i);
+                let _ = self.cached.try_set(i, byte);
+                i = i +% 1;
+            }
+            let _ = self.present.try_set(line, true);
+            let _ = self.dirty.try_set(line, false);
+        }
+        offset
+    }
+
+    // A CPU store (allocates the line, marks it dirty).
+    pub fn cpu_write(inout self, addr: u64, in bytes: Slice[u8]) -> () eff [Fail[DmaError]] {
+        let mut k: u64 = 0;
+        for b in bytes {
+            let offset = self.line_at(addr +% k);
+            let _ = self.cached.try_set(offset, b);
+            let _ = self.dirty.try_set(line_of_offset(offset, self.block), true);
+            k = k +% 1;
+        }
+    }
+
+    // A CPU load (allocates the line from memory on a miss).
+    pub fn cpu_read(inout self, addr: u64, len: u64) -> ChunkSeq[u8] eff [Fail[DmaError]] {
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+        let mut k: u64 = 0;
+        while k < len {
+            let offset = self.line_at(addr +% k);
+            bytes.push(byte_of(in self.cached.as_slice(), offset));
+            k = k +% 1;
+        }
+        bytes
+    }
+
+    // The bus master reads memory directly, past the cache.
+    pub fn device_read(in self, addr: u64, len: u64) -> ChunkSeq[u8] eff [Fail[DmaError]] {
+        let i = self.index(addr);
+        if len > self.memory.len() -% i {
+            Fail::raise(DmaError::DmaOutOfWindow(addr));
+        }
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+        bytes.extend(in self.memory.as_slice()[i..i +% len]);
+        bytes
+    }
+
+    // The bus master writes memory directly; cached copies become stale.
+    pub fn device_write(inout self, addr: u64, in bytes: Slice[u8]) -> () eff [Fail[DmaError]] {
+        let i = self.index(addr);
+        if bytes.len() > self.memory.len() -% i {
+            Fail::raise(DmaError::DmaOutOfWindow(addr));
+        }
+        let mut k = i;
+        for b in bytes {
+            let _ = self.memory.try_set(k, b);
+            k = k +% 1;
+        }
+    }
+
+    fn write_back(inout self.{block, cached, dirty, memory, present}, line: u64) {
+        if !flag(in self.present.as_slice(), line) || !flag(in self.dirty.as_slice(), line) {
+            return;
+        }
+        let start = line *% self.block;
+        let mut i = start;
+        while i < start +% self.block && i < self.memory.len() {
+            let byte = byte_of(in self.cached.as_slice(), i);
+            let _ = self.memory.try_set(i, byte);
+            i = i +% 1;
+        }
+        let _ = self.dirty.try_set(line, false);
+    }
+
+    fn drop_line(inout self.{dirty, present}, line: u64) {
+        let _ = self.present.try_set(line, false);
+        let _ = self.dirty.try_set(line, false);
+    }
+
+    // Executes one barrier or cache-maintenance instruction. `CBO.*` run as
+    // `ZicbomEnv::effective` says; a trapping one changes nothing.
+    pub fn execute(inout self, inst: BarrierInst) -> () eff [Fail[DmaError]] {
+        match self.env.effective(inst) {
+            BarrierInst::BarCboClean(a) => {
+                let offset = self.index(a);
+                self.write_back(line_of_offset(offset, self.block));
+            },
+            BarrierInst::BarDcCvac(a) => {
+                let offset = self.index(a);
+                self.write_back(line_of_offset(offset, self.block));
+            },
+            BarrierInst::BarCboFlush(a) => {
+                let offset = self.index(a);
+                self.write_back(line_of_offset(offset, self.block));
+                self.drop_line(line_of_offset(offset, self.block));
+            },
+            BarrierInst::BarCboInval(a) => {
+                let offset = self.index(a);
+                self.drop_line(line_of_offset(offset, self.block));
+            },
+            BarrierInst::BarDcIvac(a) => {
+                let offset = self.index(a);
+                self.drop_line(line_of_offset(offset, self.block));
+            },
+            // The controller flushes the line holding the address.
+            BarrierInst::BarCcacheFlush64 { reg: _, line } => {
+                let offset = self.index(line);
+                self.write_back(line_of_offset(offset, self.block));
+                self.drop_line(line_of_offset(offset, self.block));
+            },
+            BarrierInst::BarDsbSy => {},
+            BarrierInst::BarFence => {},
+        }
+    }
+
+    pub fn execute_all(inout self, in insts: Slice[BarrierInst]) -> () eff [Fail[DmaError]] {
+        for inst in insts {
+            self.execute(inst);
+        }
+    }
+
+    // Evicts every line, writing dirty ones back, as cache pressure may.
+    pub fn evict_all(inout self.{block, cached, dirty, memory, present}) {
+        let mut line: u64 = 0;
+        while line < self.present.len() {
+            self.write_back(line);
+            self.drop_line(line);
+            line = line +% 1;
+        }
+    }
+}
+
+// The line holding `offset`. A cache's block size is a power of two, so the
+// zero branch never runs.
+fn line_of_offset(offset: u64, block: u64) -> u64 {
+    if block != 0 { offset / block } else { 0 }
+}
+
+fn lines_of(size: u64, block: u64) -> u64 {
+    let whole = line_of_offset(size, block);
+    if whole *% block == size {
+        whole
+    } else {
+        whole +% 1
+    }
+}
+
+fn flag(in s: Slice[bool], i: u64) -> bool {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => false,
+    }
+}
+
+fn byte_of(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}

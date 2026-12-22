@@ -706,6 +706,7 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
+            deps = ["//crates/vesper-pulse/vesper:package"],
             vsys = [
                 "input-linux.vsys",
                 "input-macos.vsys",
@@ -771,12 +772,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-silicon": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-simd": [
         struct(
             name = "hybrid_native_package",
@@ -809,13 +804,6 @@ LOOM_CRATES = {
                 "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/process:package",
             ],
-        ),
-    ],
-    "crates/vesper-tempest": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-tempest:package"],
         ),
     ],
     "crates/vesper-tensor": [

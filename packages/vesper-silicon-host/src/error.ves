@@ -1,0 +1,452 @@
+// The devicetree failures and the text each one renders as.
+use @vesper-std/fmt::text::{push_hex_u64, push_u64};
+
+// What separates an ASCII capital from its small letter.
+pub const ASCII_CASE_DELTA: u8 = 32;
+
+// A physical address range.
+pub copy struct MemRange {
+    pub base: u64,
+    pub size: u64,
+}
+
+// Each variant is `Dt` and the name the failure renders with.
+pub enum DtbError {
+    DtTruncated(String),
+    DtBadMagic(u64),
+    DtUnsupportedVersion {
+        version: u64,
+        last_compatible: u64,
+    },
+    DtBlockOutOfBounds(String),
+    DtMisaligned(String),
+    DtBadToken {
+        offset: u64,
+        token: u64,
+    },
+    DtUnterminatedString(u64),
+    DtNotUtf8(u64),
+    DtTooDeep,
+    DtTooManyNodes,
+    DtTooManyReservations,
+    // A property outside any node, a second root, a missing FDT_END, or
+    // unbalanced begin and end tokens.
+    DtBadStructure(String),
+    DtBadProperty {
+        node: String,
+        prop: String,
+        detail: String,
+    },
+    DtDuplicatePhandle(u64),
+    DtUnsupportedCells {
+        node: String,
+        cells: u64,
+    },
+    DtAddressOverflow(String),
+    DtOverlappingMemory {
+        a: MemRange,
+        b: MemRange,
+    },
+    DtMissingInterruptParent(String),
+    DtUnknownPhandle {
+        node: String,
+        phandle: u64,
+    },
+    DtNotAnInterruptController {
+        node: String,
+        controller: String,
+    },
+    // No interrupt-map entry of `nexus` matches the masked unit address and
+    // specifier.
+    DtNoInterruptMapEntry {
+        node: String,
+        nexus: String,
+        unit: ChunkSeq[u64],
+        specifier: ChunkSeq[u64],
+    },
+    // The specifier passed through more than MAX_NEXUS_HOPS nexus nodes.
+    DtNexusLoop(String),
+    // `bus` (an ancestor of `node`) has no `ranges`.
+    DtUntranslatable {
+        node: String,
+        bus: String,
+    },
+    // No entry of `bus`'s `ranges` covers the whole region.
+    DtNoRangesEntry {
+        node: String,
+        bus: String,
+    },
+    DtBadInterruptSpecifier {
+        node: String,
+        detail: String,
+    },
+    DtIrqOutOfRange {
+        node: String,
+        controller: String,
+        irq: u64,
+        limit: u64,
+    },
+    // No aligned free range holds a dynamically placed reservation.
+    DtReservationDoesNotFit {
+        node: String,
+        size: u64,
+        alignment: u64,
+    },
+    DtUnknownArch(String),
+    DtNoSuchNode(String),
+    DtNoInterrupt(String),
+    // A non-coherent device on a RISC-V platform whose harts do not all
+    // implement Zicbom with one block size.
+    DtNoCacheBlockManagement {
+        node: String,
+        detail: String,
+    },
+    // [addr, addr + len) is not inside one of the device's DMA windows.
+    DtNotDmaAddressable {
+        node: String,
+        addr: u64,
+        len: u64,
+    },
+    DtTooManyFrames(u64),
+    // The PCI host's `msi-map` has no entry for this requester ID.
+    DtNoMsiMapEntry {
+        node: String,
+        rid: u64,
+    },
+    // Neither the host nor an ancestor has `msi-map` or `msi-parent`.
+    DtNoMsiController(String),
+}
+
+// The UTF-8 text of `bytes`, or empty when they are not UTF-8.
+pub fn text_of(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+// Whether the text is `value`.
+pub fn is_text(in s: String, in value: Str) -> bool {
+    s.as_bytes().eq(in value.as_bytes())
+}
+
+pub fn text_copy(in s: String) -> String {
+    text_of(in s.as_bytes())
+}
+
+pub fn push_text(inout acc: String, in s: Str) {
+    acc.push_str(in s);
+}
+
+pub fn push_dec(inout acc: String, x: u64) {
+    push_u64(inout acc, x);
+}
+
+// `x` in lower-case hexadecimal behind `0x`.
+pub fn push_hex(inout acc: String, x: u64) {
+    acc.push_str(in "0x");
+    push_hex_u64(inout acc, x, 1);
+}
+
+// `x` as two or more hexadecimal digits.
+pub fn push_hex_byte(inout acc: String, x: u64) {
+    push_hex_u64(inout acc, x, 2);
+}
+
+fn escape_of(c: u8) -> u8 {
+    if c == b'\n' {
+        b'n'
+    } else if c == b'\r' {
+        b'r'
+    } else if c == b'\t' {
+        b't'
+    } else if c == 0 {
+        b'0'
+    } else if c == b'"' || c == b'\\' {
+        c
+    } else {
+        0
+    }
+}
+
+// `s` quoted and escaped.
+fn quoted(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    bytes.push(b'"');
+    for c in s {
+        let e = escape_of(c);
+        if e != 0 {
+            bytes.push(b'\\');
+            bytes.push(e);
+        } else if c < 32 || c == 127 {
+            let mut code = String::new();
+            push_hex_u64(inout code, widen_u64(c), 1);
+            bytes.push(b'\\');
+            bytes.push(b'u');
+            bytes.push(b'{');
+            bytes.extend(in code.as_bytes());
+            bytes.push(b'}');
+        } else {
+            bytes.push(c);
+        }
+    }
+    bytes.push(b'"');
+    bytes
+}
+
+// Appends `s` quoted and escaped.
+pub fn push_quoted(inout acc: String, in s: Slice[u8]) {
+    let bytes = quoted(in s);
+    let text = text_of(in bytes.as_slice());
+    acc.push_str(in text.as_str());
+}
+
+// `[1, 2, 3]`.
+pub fn push_list(inout acc: String, in values: Slice[u64]) {
+    acc.push_str(in "[");
+    let n = values.len();
+    for i in 0..n {
+        if i != 0 {
+            acc.push_str(in ", ");
+        }
+        match values.try_get(i) {
+            Option::Some(v) => push_u64(inout acc, v),
+            Option::None => {},
+        }
+    }
+    acc.push_str(in "]");
+}
+
+pub fn push_range(inout acc: String, r: MemRange) {
+    acc.push_str(in "MemRange { base: ");
+    push_u64(inout acc, r.base);
+    acc.push_str(in ", size: ");
+    push_u64(inout acc, r.size);
+    acc.push_str(in " }");
+}
+
+fn push_name_field(inout acc: String, in name: Str, in value: Str) {
+    acc.push_str(in name);
+    acc.push_str(in ": ");
+    push_quoted(inout acc, in value.as_bytes());
+}
+
+fn push_number_field(inout acc: String, in name: Str, value: u64) {
+    acc.push_str(in name);
+    acc.push_str(in ": ");
+    push_u64(inout acc, value);
+}
+
+fn push_tuple_text(inout acc: String, in name: Str, in value: Str) {
+    acc.push_str(in name);
+    acc.push_str(in "(");
+    push_quoted(inout acc, in value.as_bytes());
+    acc.push_str(in ")");
+}
+
+fn push_tuple_number(inout acc: String, in name: Str, value: u64) {
+    acc.push_str(in name);
+    acc.push_str(in "(");
+    push_u64(inout acc, value);
+    acc.push_str(in ")");
+}
+
+fn push_node_only(inout acc: String, in name: Str, in node: Str) {
+    acc.push_str(in name);
+    acc.push_str(in " { ");
+    push_name_field(inout acc, in "node", in node);
+    acc.push_str(in " }");
+}
+
+fn push_node_bus(inout acc: String, in name: Str, in node: Str, in bus: Str) {
+    acc.push_str(in name);
+    acc.push_str(in " { ");
+    push_name_field(inout acc, in "node", in node);
+    acc.push_str(in ", ");
+    push_name_field(inout acc, in "bus", in bus);
+    acc.push_str(in " }");
+}
+
+fn push_node_detail(inout acc: String, in name: Str, in node: Str, in detail: Str) {
+    acc.push_str(in name);
+    acc.push_str(in " { ");
+    push_name_field(inout acc, in "node", in node);
+    acc.push_str(in ", ");
+    push_name_field(inout acc, in "detail", in detail);
+    acc.push_str(in " }");
+}
+
+// The message of a failure.
+pub fn error_text(in e: DtbError) -> String {
+    let mut acc = String::new();
+    match e {
+        DtbError::DtTruncated(what) => {
+            acc.push_str(in "Truncated { ");
+            push_name_field(inout acc, in "what", in what.as_str());
+            acc.push_str(in " }");
+        },
+        DtbError::DtBadMagic(m) => push_tuple_number(inout acc, in "BadMagic", m),
+        DtbError::DtUnsupportedVersion { version, last_compatible } => {
+            acc.push_str(in "UnsupportedVersion { ");
+            push_number_field(inout acc, in "version", version);
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "last_compatible", last_compatible);
+            acc.push_str(in " }");
+        },
+        DtbError::DtBlockOutOfBounds(block) => {
+            acc.push_str(in "BlockOutOfBounds { ");
+            push_name_field(inout acc, in "block", in block.as_str());
+            acc.push_str(in " }");
+        },
+        DtbError::DtMisaligned(what) => {
+            acc.push_str(in "Misaligned { ");
+            push_name_field(inout acc, in "what", in what.as_str());
+            acc.push_str(in " }");
+        },
+        DtbError::DtBadToken { offset, token } => {
+            acc.push_str(in "BadToken { ");
+            push_number_field(inout acc, in "offset", offset);
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "token", token);
+            acc.push_str(in " }");
+        },
+        DtbError::DtUnterminatedString(offset) => {
+            acc.push_str(in "UnterminatedString { ");
+            push_number_field(inout acc, in "offset", offset);
+            acc.push_str(in " }");
+        },
+        DtbError::DtNotUtf8(offset) => {
+            acc.push_str(in "NotUtf8 { ");
+            push_number_field(inout acc, in "offset", offset);
+            acc.push_str(in " }");
+        },
+        DtbError::DtTooDeep => acc.push_str(in "TooDeep"),
+        DtbError::DtTooManyNodes => acc.push_str(in "TooManyNodes"),
+        DtbError::DtTooManyReservations => acc.push_str(in "TooManyReservations"),
+        DtbError::DtBadStructure(what) =>
+            push_tuple_text(inout acc, in "BadStructure", in what.as_str()),
+        DtbError::DtBadProperty { node, prop, detail } => {
+            acc.push_str(in "BadProperty { ");
+            push_name_field(inout acc, in "node", in node.as_str());
+            acc.push_str(in ", ");
+            push_name_field(inout acc, in "prop", in prop.as_str());
+            acc.push_str(in ", ");
+            push_name_field(inout acc, in "detail", in detail.as_str());
+            acc.push_str(in " }");
+        },
+        DtbError::DtDuplicatePhandle(p) => push_tuple_number(inout acc, in "DuplicatePhandle", p),
+        DtbError::DtUnsupportedCells { node, cells } => {
+            acc.push_str(in "UnsupportedCells { ");
+            push_name_field(inout acc, in "node", in node.as_str());
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "cells", cells);
+            acc.push_str(in " }");
+        },
+        DtbError::DtAddressOverflow(node) =>
+            push_node_only(inout acc, in "AddressOverflow", in node.as_str()),
+        DtbError::DtOverlappingMemory { a, b } => {
+            acc.push_str(in "OverlappingMemory { a: ");
+            push_range(inout acc, a);
+            acc.push_str(in ", b: ");
+            push_range(inout acc, b);
+            acc.push_str(in " }");
+        },
+        DtbError::DtMissingInterruptParent(node) =>
+            push_node_only(inout acc, in "MissingInterruptParent", in node.as_str()),
+        DtbError::DtUnknownPhandle { node, phandle } => {
+            acc.push_str(in "UnknownPhandle { ");
+            push_name_field(inout acc, in "node", in node.as_str());
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "phandle", phandle);
+            acc.push_str(in " }");
+        },
+        DtbError::DtNotAnInterruptController { node, controller } => {
+            acc.push_str(in "NotAnInterruptController { ");
+            push_name_field(inout acc, in "node", in node.as_str());
+            acc.push_str(in ", ");
+            push_name_field(inout acc, in "controller", in controller.as_str());
+            acc.push_str(in " }");
+        },
+        DtbError::DtNoInterruptMapEntry { node, nexus, unit, specifier } => {
+            acc.push_str(in "NoInterruptMapEntry { ");
+            push_name_field(inout acc, in "node", in node.as_str());
+            acc.push_str(in ", ");
+            push_name_field(inout acc, in "nexus", in nexus.as_str());
+            acc.push_str(in ", unit: ");
+            push_list(inout acc, in unit.as_slice());
+            acc.push_str(in ", specifier: ");
+            push_list(inout acc, in specifier.as_slice());
+            acc.push_str(in " }");
+        },
+        DtbError::DtNexusLoop(node) => push_node_only(inout acc, in "NexusLoop", in node.as_str()),
+        DtbError::DtUntranslatable { node, bus } =>
+            push_node_bus(inout acc, in "Untranslatable", in node.as_str(), in bus.as_str()),
+        DtbError::DtNoRangesEntry { node, bus } =>
+            push_node_bus(inout acc, in "NoRangesEntry", in node.as_str(), in bus.as_str()),
+        DtbError::DtBadInterruptSpecifier { node, detail } => push_node_detail(
+            inout acc,
+            in "BadInterruptSpecifier",
+            in node.as_str(),
+            in detail.as_str(),
+        ),
+        DtbError::DtIrqOutOfRange { node, controller, irq, limit } => {
+            acc.push_str(in "IrqOutOfRange { ");
+            push_name_field(inout acc, in "node", in node.as_str());
+            acc.push_str(in ", ");
+            push_name_field(inout acc, in "controller", in controller.as_str());
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "irq", irq);
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "limit", limit);
+            acc.push_str(in " }");
+        },
+        DtbError::DtReservationDoesNotFit { node, size, alignment } => {
+            acc.push_str(in "ReservationDoesNotFit { ");
+            push_name_field(inout acc, in "node", in node.as_str());
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "size", size);
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "alignment", alignment);
+            acc.push_str(in " }");
+        },
+        DtbError::DtUnknownArch(compatible) => {
+            acc.push_str(in "UnknownArch { ");
+            push_name_field(inout acc, in "compatible", in compatible.as_str());
+            acc.push_str(in " }");
+        },
+        DtbError::DtNoSuchNode(path) =>
+            push_tuple_text(inout acc, in "NoSuchNode", in path.as_str()),
+        DtbError::DtNoInterrupt(node) =>
+            push_node_only(inout acc, in "NoInterrupt", in node.as_str()),
+        DtbError::DtNoCacheBlockManagement { node, detail } => push_node_detail(
+            inout acc,
+            in "NoCacheBlockManagement",
+            in node.as_str(),
+            in detail.as_str(),
+        ),
+        DtbError::DtNotDmaAddressable { node, addr, len } => {
+            acc.push_str(in "NotDmaAddressable { ");
+            push_name_field(inout acc, in "node", in node.as_str());
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "addr", addr);
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "len", len);
+            acc.push_str(in " }");
+        },
+        DtbError::DtTooManyFrames(frames) => {
+            acc.push_str(in "TooManyFrames { ");
+            push_number_field(inout acc, in "frames", frames);
+            acc.push_str(in " }");
+        },
+        DtbError::DtNoMsiMapEntry { node, rid } => {
+            acc.push_str(in "NoMsiMapEntry { ");
+            push_name_field(inout acc, in "node", in node.as_str());
+            acc.push_str(in ", ");
+            push_number_field(inout acc, in "rid", rid);
+            acc.push_str(in " }");
+        },
+        DtbError::DtNoMsiController(node) =>
+            push_node_only(inout acc, in "NoMsiController", in node.as_str()),
+    }
+    acc
+}

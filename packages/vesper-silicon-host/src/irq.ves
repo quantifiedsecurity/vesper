@@ -1,0 +1,444 @@
+// A model of one core's interrupt-enable state (DAIF.I on AArch64, RFLAGS.IF
+// on x86_64, mstatus.MIE on RISC-V), the linear `IrqGuard` that proves it is
+// masked, and a spinlock shared with interrupt service routines. No real
+// interrupt mask is touched.
+use @vesper/silicon::{IrqRestoreResult, irq_interrupts_enabled, irq_restore_check, irq_set_enabled};
+use self::ledger::{Ledger, OwnerKind};
+use self::platform::Arch;
+
+const ARCH_X86_64: u64 = 0;
+const ARCH_AARCH64: u64 = 1;
+const ARCH_RISCV64: u64 = 2;
+const RESTORE_WRONG_CPU: u64 = 1;
+const RESTORE_OUT_OF_ORDER: u64 = 2;
+
+fn arch_code(arch: Arch) -> u64 {
+    match arch {
+        Arch::ArchX86_64 => ARCH_X86_64,
+        Arch::ArchAarch64 => ARCH_AARCH64,
+        Arch::ArchRiscv64 => ARCH_RISCV64,
+    }
+}
+
+// Linear proof that local interrupts are masked on one core.
+pub linear struct IrqGuard {
+    saved_psr: u64,
+    cpu: u64,
+    depth: u64,
+}
+
+impl IrqGuard {
+    // The flags word saved when interrupts were masked.
+    pub fn saved_psr(in self) -> u64 {
+        self.saved_psr
+    }
+
+    pub fn cpu_id(in self) -> u64 {
+        self.cpu
+    }
+}
+
+pub copy enum IrqError {
+    IrqWrongCpu {
+        guard_cpu: u64,
+        cpu: u64,
+    },
+    IrqOutOfOrder {
+        guard_depth: u64,
+        current_depth: u64,
+    },
+}
+
+// The result of a restore. A refused restore hands the guard back.
+pub linear enum Restored {
+    IrqRestored,
+    IrqRefused {
+        guard: IrqGuard,
+        error: IrqError,
+    },
+}
+
+// What an ISR body is given. Only interrupt delivery makes one, and a
+// handler holds it no longer than the call.
+pub struct IsrCtx {
+    cpu: u64,
+    irq: u64,
+}
+
+impl IsrCtx {
+    pub fn irq(in self) -> u64 {
+        self.irq
+    }
+}
+
+// One interrupt a core has taken. Interrupts stay masked until `finish_irq`.
+pub struct Servicing {
+    saved_psr: u64,
+    // The masking depth the core had when it took the interrupt.
+    depth: u64,
+    cpu: u64,
+    irq: u64,
+}
+
+impl Servicing {
+    // The context its service routine runs with.
+    pub fn context(in self) -> IsrCtx {
+        IsrCtx { cpu: self.cpu, irq: self.irq }
+    }
+}
+
+pub enum NextIrq {
+    NoIrq,
+    NextService(Servicing),
+}
+
+// The result of returning from an interrupt. Only the core that took it can
+// finish it, and not while a mask guard taken since is live: either refusal
+// hands the interrupt back.
+pub linear enum Finished {
+    IrqFinished,
+    IrqOtherCpu(Servicing),
+    IrqStillMasked(Servicing),
+}
+
+// The result of unmasking without delivering. `deliver` says that raised
+// interrupts became deliverable.
+pub linear enum Unmasked {
+    UnmaskedCore {
+        deliver: bool,
+    },
+    UnmaskRefused {
+        guard: IrqGuard,
+        error: IrqError,
+    },
+}
+
+// The interrupt service routines of one core. A handler sees only its
+// context, and runs with interrupts masked.
+pub trait IsrHandlers {
+    fn service(inout self, in ctx: IsrCtx);
+}
+
+// One modelled core.
+pub struct Cpu {
+    id: u64,
+    arch: Arch,
+    psr: u64,
+    depth: u64,
+    // Raised interrupts not yet delivered are `queue[head..]`.
+    queue: ChunkSeq[u64],
+    head: u64,
+    delivered: ChunkSeq[u64],
+}
+
+impl Cpu {
+    // A core with interrupts enabled.
+    pub fn new(arch: Arch, inout ledger.{id, minted}: Ledger) -> Cpu {
+        let code = arch_code(arch);
+        Cpu {
+            id: ledger.mint(),
+            arch,
+            psr: irq_set_enabled(code, 0, true),
+            depth: 0,
+            queue: ChunkSeq::new(),
+            head: 0,
+            delivered: ChunkSeq::new(),
+        }
+    }
+
+    pub fn id(in self) -> u64 {
+        self.id
+    }
+
+    pub fn psr(in self) -> u64 {
+        self.psr
+    }
+
+    pub fn interrupts_enabled(in self) -> bool {
+        irq_interrupts_enabled(arch_code(self.arch), self.psr)
+    }
+
+    fn set_enabled(inout self.{arch, psr}, on: bool) {
+        self.psr = irq_set_enabled(arch_code(self.arch), self.psr, on);
+    }
+
+    // The interrupts delivered so far, in order.
+    pub fn delivered(in self) -> ChunkSeq[u64] {
+        let mut copied: ChunkSeq[u64] = ChunkSeq::new();
+        copied.extend(in self.delivered.as_slice());
+        copied
+    }
+
+    pub fn pending(in self) -> u64 {
+        self.queue.len() -% self.head
+    }
+
+    // The device raises `irq`: delivered now if unmasked, else held pending.
+    pub fn raise_irq[H: IsrHandlers](inout self, inout handlers: H, irq: u64) {
+        self.post_irq(irq);
+        if self.interrupts_enabled() {
+            self.deliver_pending(inout handlers);
+        }
+    }
+
+    // Holds `irq` pending. A caller that runs its own service routines
+    // follows this with `next_irq` while interrupts are enabled.
+    pub fn post_irq(inout self.{queue}, irq: u64) {
+        self.queue.push(irq);
+    }
+
+    // Takes the oldest pending interrupt. Interrupts are masked until it is
+    // finished, as hardware masks them for the duration of a handler.
+    pub fn next_irq(inout self.{arch, depth, head, id, psr, queue}) -> NextIrq {
+        if !self.interrupts_enabled() {
+            return NextIrq::NoIrq;
+        }
+        let irq = match self.queue.try_get(self.head) {
+            Option::Some(v) => v,
+            Option::None => {
+                self.queue.clear();
+                self.head = 0;
+                return NextIrq::NoIrq;
+            },
+        };
+        self.head = self.head +% 1;
+        let saved = self.psr;
+        self.set_enabled(false);
+        NextIrq::NextService(Servicing { saved_psr: saved, depth: self.depth, cpu: self.id, irq })
+    }
+
+    // Returns from an interrupt: records it and restores the flags word.
+    pub fn finish_irq(
+        inout self.{delivered, depth, id, psr},
+        sink servicing: Servicing,
+    ) -> Finished {
+        if servicing.cpu != self.id {
+            return Finished::IrqOtherCpu(servicing);
+        }
+        if self.depth > servicing.depth {
+            return Finished::IrqStillMasked(servicing);
+        }
+        let Servicing { saved_psr, depth, cpu, irq } = servicing;
+        self.delivered.push(irq);
+        self.psr = saved_psr;
+        Finished::IrqFinished
+    }
+
+    fn deliver_pending[H: IsrHandlers](
+        inout self.{arch, delivered, depth, head, id, psr, queue},
+        inout handlers: H,
+    ) {
+        loop {
+            match self.next_irq() {
+                NextIrq::NoIrq => break,
+                NextIrq::NextService(servicing) => {
+                    let ctx = servicing.context();
+                    handlers.service(in ctx);
+                    match self.finish_irq(sink servicing) {
+                        Finished::IrqFinished => {},
+                        // `next_irq` of this core made it, and a service
+                        // routine cannot mask.
+                        Finished::IrqOtherCpu(_) => {},
+                        Finished::IrqStillMasked(_) => {},
+                    }
+                },
+            }
+        }
+    }
+
+    // Masks local interrupts, saving the flags word in the guard.
+    pub fn disable_local_save(
+        inout self.{arch, depth, id, psr},
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+    ) -> IrqGuard {
+        let saved = self.psr;
+        self.set_enabled(false);
+        self.depth = self.depth +% 1;
+        ledger.open(OwnerKind::OwnIrqGuard);
+        IrqGuard { saved_psr: saved, cpu: self.id, depth: self.depth }
+    }
+
+    // The guard's only consuming exit: restores the saved word, and delivers
+    // the interrupts that become unmasked. Guards restore in LIFO order.
+    pub fn restore_local[H: IsrHandlers](
+        inout self,
+        inout handlers: H,
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        sink guard: IrqGuard,
+    ) -> Restored {
+        match self.unmask(inout ledger, sink guard) {
+            Unmasked::UnmaskedCore { deliver } => {
+                if deliver {
+                    self.deliver_pending(inout handlers);
+                }
+                Restored::IrqRestored
+            },
+            Unmasked::UnmaskRefused { guard, error } => Restored::IrqRefused { guard, error },
+        }
+    }
+
+    // `restore_local` for a caller that runs its own service routines.
+    pub fn unmask(
+        inout self.{arch, depth, id, psr},
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        sink guard: IrqGuard,
+    ) -> Unmasked {
+        let checked = irq_restore_check(
+            arch_code(self.arch),
+            self.id,
+            self.depth,
+            guard.cpu,
+            guard.depth,
+            guard.saved_psr,
+        );
+        if checked.status == RESTORE_WRONG_CPU {
+            let error = IrqError::IrqWrongCpu { guard_cpu: guard.cpu, cpu: self.id };
+            return Unmasked::UnmaskRefused { guard, error };
+        }
+        if checked.status == RESTORE_OUT_OF_ORDER {
+            let error = IrqError::IrqOutOfOrder {
+                guard_depth: guard.depth,
+                current_depth: self.depth,
+            };
+            return Unmasked::UnmaskRefused { guard, error };
+        }
+        let IrqGuard { saved_psr, cpu, depth } = guard;
+        ledger.discharge(OwnerKind::OwnIrqGuard);
+        self.depth = checked.next_depth;
+        self.psr = checked.next_psr;
+        Unmasked::UnmaskedCore { deliver: checked.deliver }
+    }
+}
+
+pub copy enum LockError {
+    // The lock is already held on this core: spinning would never end.
+    LockWouldDeadlock,
+    // The proof belongs to a core other than the lock's.
+    LockWrongCpu,
+}
+
+// A spinlock whose value an ISR also touches. Thread context takes it with an
+// `IrqGuard`, which the held lock keeps until `unlock` hands it back, so
+// interrupts cannot be re-enabled while it is held. An ISR takes it with its
+// `IsrCtx`.
+pub struct IsrSpinLock {
+    id: u64,
+    cpu: u64,
+    held: bool,
+    value: u64,
+}
+
+pub linear struct HeldLock {
+    lock: u64,
+    irq: IrqGuard,
+}
+
+pub linear struct IsrHeldLock {
+    lock: u64,
+}
+
+pub linear enum Locked {
+    LockTaken(HeldLock),
+    LockDenied {
+        guard: IrqGuard,
+        error: LockError,
+    },
+}
+
+// The result of releasing a lock: the proof it was taken with, or the token
+// of another lock, handed back untouched.
+pub linear enum Unlocked {
+    LockReleased(IrqGuard),
+    LockOther(HeldLock),
+}
+
+pub linear enum IsrUnlocked {
+    IsrLockReleased,
+    IsrLockOther(IsrHeldLock),
+}
+
+pub linear enum IsrLocked {
+    IsrLockTaken(IsrHeldLock),
+    IsrLockDenied(LockError),
+}
+
+impl IsrSpinLock {
+    // A lock shared between thread context on `in cpu` and its ISRs.
+    pub fn new(in cpu: Cpu, value: u64, inout ledger.{id, minted}: Ledger) -> IsrSpinLock {
+        IsrSpinLock { id: ledger.mint(), cpu: cpu.id, held: false, value }
+    }
+
+    pub fn lock(inout self.{cpu, held, id}, sink guard: IrqGuard) -> Locked {
+        if guard.cpu != self.cpu {
+            return Locked::LockDenied { guard, error: LockError::LockWrongCpu };
+        }
+        if self.held {
+            return Locked::LockDenied { guard, error: LockError::LockWouldDeadlock };
+        }
+        self.held = true;
+        Locked::LockTaken(HeldLock { lock: self.id, irq: guard })
+    }
+
+    // Releases the lock and hands back the proof it was taken with.
+    pub fn unlock(inout self.{held, id}, sink held: HeldLock) -> Unlocked {
+        if held.lock != self.id {
+            return Unlocked::LockOther(held);
+        }
+        let HeldLock { lock: _, irq } = held;
+        self.held = false;
+        Unlocked::LockReleased(irq)
+    }
+
+    pub fn lock_from_isr(inout self.{cpu, held, id}, in ctx: IsrCtx) -> IsrLocked {
+        if ctx.cpu != self.cpu {
+            return IsrLocked::IsrLockDenied(LockError::LockWrongCpu);
+        }
+        if self.held {
+            return IsrLocked::IsrLockDenied(LockError::LockWouldDeadlock);
+        }
+        self.held = true;
+        IsrLocked::IsrLockTaken(IsrHeldLock { lock: self.id })
+    }
+
+    pub fn unlock_from_isr(inout self.{held, id}, sink held: IsrHeldLock) -> IsrUnlocked {
+        if held.lock != self.id {
+            return IsrUnlocked::IsrLockOther(held);
+        }
+        let IsrHeldLock { lock: _ } = held;
+        self.held = false;
+        IsrUnlocked::IsrLockReleased
+    }
+
+    // The value, or `None` for the holder of another lock.
+    pub fn value_of(in self, in held: HeldLock) -> Option[u64] {
+        if held.lock == self.id {
+            Option::Some(self.value)
+        } else {
+            Option::None
+        }
+    }
+
+    pub fn store(inout self.{id, value}, in held: HeldLock, value: u64) -> bool {
+        if held.lock != self.id {
+            return false;
+        }
+        self.value = value;
+        true
+    }
+
+    pub fn value_from_isr(in self, in held: IsrHeldLock) -> Option[u64] {
+        if held.lock == self.id {
+            Option::Some(self.value)
+        } else {
+            Option::None
+        }
+    }
+
+    pub fn store_from_isr(inout self.{id, value}, in held: IsrHeldLock, value: u64) -> bool {
+        if held.lock != self.id {
+            return false;
+        }
+        self.value = value;
+        true
+    }
+}

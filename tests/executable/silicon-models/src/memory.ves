@@ -1,0 +1,923 @@
+// Scripted runs of the frame allocator, two page tables, TLB shootdown and a
+// DMA engine that owns frames, audited after every step.
+use @vesper/silicon-host::barrier::DmaError;
+use @vesper/silicon-host::dma::{DmaEngine, DmaTransfer, Polled, Submitted};
+use @vesper/silicon-host::error::DtbError;
+use @vesper/silicon-host::frames::{
+    AuditError,
+    FrameAlloc,
+    FrameAllocator,
+    FrameAudit,
+    FrameError,
+    FrameFree,
+    Mapping,
+    PageTable,
+    PendingTlbShootdown,
+    PhysFrame4K,
+    SmpIpi,
+    TableClose,
+    TlbInst,
+    Unmapping,
+    VmError,
+    audit,
+    frame_allocators,
+    tlb_invalidate_sequence,
+};
+use @vesper/silicon-host::ledger::{Ledger, OwnerKind};
+use @vesper/silicon-host::platform::{Arch, FrameRange, from_dtb};
+use self::bag::{Bag, Taken, push, take};
+use self::tape::{Rng, end, num, word};
+use self::transfers::dma_error;
+
+const VIRT: Str = include_str("data/virt.dtb.hex");
+const SEEDS: u64 = 32;
+const STEPS: u64 = 200;
+const PAGE: u64 = 4096;
+const PAGES: u64 = 8;
+const CORES: u64 = 4;
+const CHANNELS: u64 = 3;
+
+fn hex_digit(c: u8) -> u8 {
+    if c <= b'9' {
+        c -% b'0'
+    } else {
+        (c -% b'a') +% 10
+    }
+}
+
+fn unhex(in s: Str) -> ChunkSeq[u8] {
+    let text = s.as_bytes();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let mut i: u64 = 0;
+    while i +% 1 < text.len() {
+        let hi = match text.try_get(i) {
+            Option::Some(c) => hex_digit(c),
+            Option::None => 0,
+        };
+        let lo = match text.try_get(i +% 1) {
+            Option::Some(c) => hex_digit(c),
+            Option::None => 0,
+        };
+        bytes.push((hi <<% 4u32) | lo);
+        i = i +% 2;
+    }
+    bytes
+}
+
+fn frame_error(inout acc: ChunkSeq[u8], in e: FrameError) {
+    match e {
+        FrameError::FrameOutOfRange(p) => {
+            word(inout acc, "out-of-range");
+            num(inout acc, p);
+        },
+        FrameError::FrameNotAllocated(p) => {
+            word(inout acc, "not-allocated");
+            num(inout acc, p);
+        },
+        FrameError::FrameForeignLedger => word(inout acc, "foreign-ledger"),
+        FrameError::FrameRangeOverflow => word(inout acc, "range-overflow"),
+    }
+}
+
+fn vm_error(inout acc: ChunkSeq[u8], in e: VmError) {
+    match e {
+        VmError::VmUnaligned(a) => {
+            word(inout acc, "unaligned");
+            num(inout acc, a);
+        },
+        VmError::VmAlreadyMapped(a) => {
+            word(inout acc, "already-mapped");
+            num(inout acc, a);
+        },
+        VmError::VmNotMapped(a) => {
+            word(inout acc, "not-mapped");
+            num(inout acc, a);
+        },
+    }
+}
+
+fn tlb_line(inout acc: ChunkSeq[u8], in seq: ChunkSeq[TlbInst]) {
+    for inst in seq {
+        match inst {
+            TlbInst::TlbDsbIshst => word(inout acc, "dsb-ishst"),
+            TlbInst::TlbVae1is(x) => {
+                word(inout acc, "vae1is");
+                num(inout acc, x);
+            },
+            TlbInst::TlbDsbIsh => word(inout acc, "dsb-ish"),
+            TlbInst::TlbIsb => word(inout acc, "isb"),
+            TlbInst::TlbInvlpg(a) => {
+                word(inout acc, "invlpg");
+                num(inout acc, a);
+            },
+            TlbInst::TlbSfenceVma { vaddr, asid } => {
+                word(inout acc, "sfence");
+                num(inout acc, vaddr);
+                num(inout acc, asid);
+            },
+        }
+    }
+    end(inout acc);
+}
+
+fn number_line(inout acc: ChunkSeq[u8], in name: Str, value: u64) {
+    word(inout acc, name);
+    num(inout acc, value);
+    end(inout acc);
+}
+
+fn audit_line(
+    inout acc: ChunkSeq[u8],
+    in alloc: FrameAllocator,
+    in ledger: Ledger,
+    in first: PageTable,
+    in second: PageTable,
+    in_dma: u64,
+) {
+    let mut mapped: ChunkSeq[u64] = ChunkSeq::new();
+    first.mapped_pfns(inout mapped);
+    second.mapped_pfns(inout mapped);
+    let found = handle Fail[AuditError] in {
+        Result::Ok[FrameAudit, AuditError](audit(in alloc, in ledger, in mapped.as_slice(), in_dma))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FrameAudit, AuditError](e),
+    };
+    match found {
+        Result::Ok(a) => {
+            word(inout acc, "audit");
+            num(inout acc, a.total);
+            num(inout acc, a.free);
+            num(inout acc, a.mapped);
+            num(inout acc, a.pending_shootdown);
+            num(inout acc, a.in_dma);
+            num(inout acc, a.held);
+            end(inout acc);
+        },
+        Result::Err(e) => match e {
+            AuditError::AuditUnaccounted { allocated, live_owners } => {
+                word(inout acc, "unaccounted");
+                num(inout acc, allocated);
+                num(inout acc, live_owners);
+                end(inout acc);
+            },
+            AuditError::AuditDuplicateMapping(p) => number_line(inout acc, "duplicate", p),
+        },
+    }
+    word(inout acc, "pfns");
+    for p in mapped {
+        num(inout acc, p);
+    }
+    end(inout acc);
+}
+
+fn try_alloc(base: u64, count: u64, in ledger: Ledger) -> Result[FrameAllocator, FrameError] {
+    handle Fail[FrameError] in {
+        Result::Ok[FrameAllocator, FrameError](FrameAllocator::new(base, count, in ledger))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FrameAllocator, FrameError](e),
+    }
+}
+
+fn refused_alloc(inout acc: ChunkSeq[u8], base: u64, count: u64, in ledger: Ledger) {
+    match try_alloc(base, count, in ledger) {
+        Result::Ok(a) => number_line(inout acc, "allocator", a.total()),
+        Result::Err(e) => {
+            word(inout acc, "err");
+            frame_error(inout acc, in e);
+            end(inout acc);
+        },
+    }
+}
+
+// The state of one seeded run; the linear owners travel as parameters.
+linear struct World {
+    alloc: FrameAllocator,
+    other: FrameAllocator,
+    first: PageTable,
+    second: PageTable,
+    smp: SmpIpi,
+    engine: DmaEngine,
+    ledger: Ledger,
+    other_ledger: Ledger,
+    in_dma: u64,
+}
+
+// Releases `frame` to the allocator; a refused one comes back into the bag.
+fn release(
+    inout acc: ChunkSeq[u8],
+    inout w: World,
+    sink frame: PhysFrame4K,
+    sink held: Bag[PhysFrame4K],
+    foreign: bool,
+) -> Bag[PhysFrame4K] {
+    let answered = if foreign {
+        w.other.release(inout w.other_ledger, sink frame)
+    } else {
+        w.alloc.release(inout w.ledger, sink frame)
+    };
+    match answered {
+        FrameFree::FrameReturned => {
+            word(inout acc, "returned");
+            end(inout acc);
+            held
+        },
+        FrameFree::FrameKept { frame: back, error } => {
+            word(inout acc, "kept");
+            frame_error(inout acc, in error);
+            end(inout acc);
+            push(sink held, sink back)
+        },
+    }
+}
+
+fn map_frame(
+    inout acc: ChunkSeq[u8],
+    inout w: World,
+    table: u64,
+    vaddr: u64,
+    sink frame: PhysFrame4K,
+    sink held: Bag[PhysFrame4K],
+) -> Bag[PhysFrame4K] {
+    let answered = if table == 0 {
+        w.first.map_page(vaddr, sink frame)
+    } else {
+        w.second.map_page(vaddr, sink frame)
+    };
+    match answered {
+        Mapping::FrameMapped => {
+            word(inout acc, "mapped");
+            end(inout acc);
+            held
+        },
+        Mapping::MapRefused { frame: back, error } => {
+            word(inout acc, "refused");
+            vm_error(inout acc, in error);
+            end(inout acc);
+            push(sink held, sink back)
+        },
+    }
+}
+
+fn unmap(
+    inout acc: ChunkSeq[u8],
+    inout w: World,
+    table: u64,
+    vaddr: u64,
+    sink pending: Bag[PendingTlbShootdown],
+) -> Bag[PendingTlbShootdown] {
+    let answered = if table == 0 {
+        w.first.unmap_leaf_4k(inout w.ledger, vaddr)
+    } else {
+        w.second.unmap_leaf_4k(inout w.ledger, vaddr)
+    };
+    match answered {
+        Unmapping::UnmapPending(shootdown) => {
+            word(inout acc, "pending");
+            num(inout acc, shootdown.pfn());
+            num(inout acc, shootdown.vaddr());
+            num(inout acc, shootdown.asid());
+            end(inout acc);
+            push(sink pending, sink shootdown)
+        },
+        Unmapping::UnmapRefused(error) => {
+            word(inout acc, "refused");
+            vm_error(inout acc, in error);
+            end(inout acc);
+            pending
+        },
+    }
+}
+
+fn submit_frame(
+    inout acc: ChunkSeq[u8],
+    inout w: World,
+    channel: u64,
+    receive: bool,
+    sink frame: PhysFrame4K,
+    sink held: Bag[PhysFrame4K],
+    sink flight: Bag[DmaTransfer[PhysFrame4K]],
+) -> Pair {
+    let answered = if receive {
+        w.engine.submit_rx(inout w.ledger, channel, sink frame)
+    } else {
+        w.engine.submit_tx(inout w.ledger, channel, sink frame)
+    };
+    match answered {
+        Submitted::DmaStarted(xfer) => {
+            word(inout acc, "started");
+            num(inout acc, xfer.channel());
+            num(inout acc, xfer.desc_slot());
+            end(inout acc);
+            w.in_dma = w.in_dma +% 1;
+            Pair::PairOf { held: held, flight: push(sink flight, sink xfer) }
+        },
+        Submitted::DmaRejected { buf: back, error } => {
+            word(inout acc, "rejected");
+            dma_error(inout acc, in error);
+            end(inout acc);
+            Pair::PairOf { held: push(sink held, sink back), flight: flight }
+        },
+    }
+}
+
+linear enum Pair {
+    PairOf {
+        held: Bag[PhysFrame4K],
+        flight: Bag[DmaTransfer[PhysFrame4K]],
+    },
+}
+
+fn complete(inout acc: ChunkSeq[u8], inout w: World, channel: u64, bytes: u64) {
+    let found = handle Fail[DmaError] in {
+        w.engine.device_complete(channel, bytes, Option::None);
+        Result::Ok[u64, DmaError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DmaError](e),
+    };
+    match found {
+        Result::Ok(_) => {
+            word(inout acc, "completed");
+            end(inout acc);
+        },
+        Result::Err(e) => {
+            word(inout acc, "err");
+            dma_error(inout acc, in e);
+            end(inout acc);
+        },
+    }
+}
+
+fn poll_frame(
+    inout acc: ChunkSeq[u8],
+    inout w: World,
+    sink xfer: DmaTransfer[PhysFrame4K],
+    sink held: Bag[PhysFrame4K],
+    sink flight: Bag[DmaTransfer[PhysFrame4K]],
+) -> Pair {
+    match w.engine.poll_complete(inout w.ledger, sink xfer) {
+        Polled::DmaFinished { status: _, buf } => {
+            word(inout acc, "polled");
+            num(inout acc, buf.pfn());
+            end(inout acc);
+            w.in_dma = w.in_dma -% 1;
+            Pair::PairOf { held: push(sink held, sink buf), flight: flight }
+        },
+        Polled::DmaPending { xfer: again, error } => {
+            word(inout acc, "waiting");
+            dma_error(inout acc, in error);
+            end(inout acc);
+            Pair::PairOf { held: held, flight: push(sink flight, sink again) }
+        },
+    }
+}
+
+fn channel_of(
+    inout acc: ChunkSeq[u8],
+    inout w: World,
+    bytes: u64,
+    sink flight: Bag[DmaTransfer[PhysFrame4K]],
+) -> Bag[DmaTransfer[PhysFrame4K]] {
+    match take(sink flight) {
+        Taken::TakenNone => Bag::BagEmpty,
+        Taken::TakenItem { item, rest } => {
+            complete(inout acc, inout w, item.channel(), bytes);
+            push(sink rest, sink item)
+        },
+    }
+}
+
+fn address(inout rng: Rng) -> u64 {
+    rng.below(PAGES) *% PAGE
+}
+
+// One step, then the next; the bags carry the frames in the script's hands,
+// the unfinished shootdowns and the transfers in flight.
+fn steps(
+    inout acc: ChunkSeq[u8],
+    inout rng: Rng,
+    inout w: World,
+    left: u64,
+    sink held: Bag[PhysFrame4K],
+    sink pending: Bag[PendingTlbShootdown],
+    sink flight: Bag[DmaTransfer[PhysFrame4K]],
+) {
+    if left == 0 {
+        finish(inout acc, inout w, sink held, sink pending, sink flight);
+        return;
+    }
+    let op = rng.below(10);
+    number_line(inout acc, "step", op);
+    if op == 0 {
+        match w.alloc.alloc(inout w.ledger) {
+            FrameAlloc::FrameSome(frame) => {
+                number_line(inout acc, "alloc", frame.pfn());
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    push(sink held, sink frame),
+                    sink pending,
+                    sink flight,
+                );
+            },
+            FrameAlloc::FrameNone => {
+                word(inout acc, "exhausted");
+                end(inout acc);
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    sink held,
+                    sink pending,
+                    sink flight,
+                );
+            },
+        }
+        return;
+    }
+    if op == 1 {
+        let foreign = rng.below(6) == 0;
+        match take(sink held) {
+            Taken::TakenNone => {
+                audit_step(inout acc, inout w);
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    Bag::BagEmpty,
+                    sink pending,
+                    sink flight,
+                );
+            },
+            Taken::TakenItem { item, rest } => {
+                let after = release(inout acc, inout w, sink item, sink rest, foreign);
+                audit_step(inout acc, inout w);
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    sink after,
+                    sink pending,
+                    sink flight,
+                );
+            },
+        }
+        return;
+    }
+    if op == 2 {
+        let table = rng.below(2);
+        let skew = if rng.below(8) == 0 { 1 } else { 0 };
+        let vaddr = address(inout rng) +% skew;
+        match take(sink held) {
+            Taken::TakenNone => {
+                audit_step(inout acc, inout w);
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    Bag::BagEmpty,
+                    sink pending,
+                    sink flight,
+                );
+            },
+            Taken::TakenItem { item, rest } => {
+                let after = map_frame(inout acc, inout w, table, vaddr, sink item, sink rest);
+                audit_step(inout acc, inout w);
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    sink after,
+                    sink pending,
+                    sink flight,
+                );
+            },
+        }
+        return;
+    }
+    if op == 3 {
+        let table = rng.below(2);
+        let skew = if rng.below(8) == 0 { 1 } else { 0 };
+        let vaddr = address(inout rng) +% skew;
+        let after = unmap(inout acc, inout w, table, vaddr, sink pending);
+        audit_step(inout acc, inout w);
+        steps(inout acc, inout rng, inout w, left -% 1, sink held, sink after, sink flight);
+        return;
+    }
+    if op == 4 {
+        match take(sink pending) {
+            Taken::TakenNone => {
+                audit_step(inout acc, inout w);
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    sink held,
+                    Bag::BagEmpty,
+                    sink flight,
+                );
+            },
+            Taken::TakenItem { item, rest } => {
+                let vaddr = item.vaddr();
+                let asid = item.asid();
+                let frame = item.flush_ipi_and_reclaim(inout w.smp, inout w.ledger);
+                number_line(inout acc, "reclaimed", frame.pfn());
+                number_line(
+                    inout acc,
+                    "cached",
+                    if w.smp.is_cached_anywhere(asid, vaddr) {
+                        1
+                    } else {
+                        0
+                    },
+                );
+                audit_step(inout acc, inout w);
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    push(sink held, sink frame),
+                    sink rest,
+                    sink flight,
+                );
+            },
+        }
+        return;
+    }
+    if op == 5 {
+        let channel = rng.below(CHANNELS);
+        let receive = rng.below(2) == 0;
+        match take(sink held) {
+            Taken::TakenNone => {
+                audit_step(inout acc, inout w);
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    Bag::BagEmpty,
+                    sink pending,
+                    sink flight,
+                );
+            },
+            Taken::TakenItem { item, rest } => {
+                let Pair::PairOf { held: h, flight: f } = submit_frame(
+                    inout acc,
+                    inout w,
+                    channel,
+                    receive,
+                    sink item,
+                    sink rest,
+                    sink flight,
+                );
+                audit_step(inout acc, inout w);
+                steps(inout acc, inout rng, inout w, left -% 1, sink h, sink pending, sink f);
+            },
+        }
+        return;
+    }
+    if op == 6 {
+        let bytes = rng.below(5000);
+        let f = channel_of(inout acc, inout w, bytes, sink flight);
+        audit_step(inout acc, inout w);
+        steps(inout acc, inout rng, inout w, left -% 1, sink held, sink pending, sink f);
+        return;
+    }
+    if op == 7 {
+        match take(sink flight) {
+            Taken::TakenNone => {
+                audit_step(inout acc, inout w);
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout w,
+                    left -% 1,
+                    sink held,
+                    sink pending,
+                    Bag::BagEmpty,
+                );
+            },
+            Taken::TakenItem { item, rest } => {
+                let Pair::PairOf { held: h, flight: f } = poll_frame(
+                    inout acc,
+                    inout w,
+                    sink item,
+                    sink held,
+                    sink rest,
+                );
+                audit_step(inout acc, inout w);
+                steps(inout acc, inout rng, inout w, left -% 1, sink h, sink pending, sink f);
+            },
+        }
+        return;
+    }
+    if op == 8 {
+        let core = rng.below(CORES +% 1);
+        let asid = 1 +% rng.below(2);
+        let vaddr = address(inout rng);
+        w.smp.note_cached(core, asid, vaddr);
+        number_line(
+            inout acc,
+            "cached",
+            if w.smp.is_cached_anywhere(asid, vaddr) {
+                1
+            } else {
+                0
+            },
+        );
+    } else {
+        let vaddr = address(inout rng) +% rng.below(PAGE);
+        translate_line(inout acc, in w.first, vaddr);
+        translate_line(inout acc, in w.second, vaddr);
+    }
+    audit_step(inout acc, inout w);
+    steps(inout acc, inout rng, inout w, left -% 1, sink held, sink pending, sink flight);
+}
+
+fn translate_line(inout acc: ChunkSeq[u8], in table: PageTable, vaddr: u64) {
+    word(inout acc, "translate");
+    num(inout acc, table.asid());
+    num(inout acc, table.mapped_count());
+    match table.physical_of(vaddr) {
+        Option::Some(p) => num(inout acc, p),
+        Option::None => word(inout acc, "none"),
+    }
+    end(inout acc);
+}
+
+fn audit_step(inout acc: ChunkSeq[u8], inout w: World) {
+    audit_line(inout acc, in w.alloc, in w.ledger, in w.first, in w.second, w.in_dma);
+}
+
+// Polls every transfer, completing it first, into the held bag.
+fn drain_flight(
+    inout acc: ChunkSeq[u8],
+    inout w: World,
+    sink held: Bag[PhysFrame4K],
+    sink flight: Bag[DmaTransfer[PhysFrame4K]],
+) -> Bag[PhysFrame4K] {
+    match take(sink flight) {
+        Taken::TakenNone => held,
+        Taken::TakenItem { item, rest } => {
+            complete(inout acc, inout w, item.channel(), 0);
+            let Pair::PairOf { held: h, flight: f } = poll_frame(
+                inout acc,
+                inout w,
+                sink item,
+                sink held,
+                Bag::BagEmpty,
+            );
+            let after = drain_flight(inout acc, inout w, sink h, sink f);
+            drain_flight(inout acc, inout w, sink after, sink rest)
+        },
+    }
+}
+
+fn drain_pending(
+    inout w: World,
+    sink held: Bag[PhysFrame4K],
+    sink pending: Bag[PendingTlbShootdown],
+) -> Bag[PhysFrame4K] {
+    match take(sink pending) {
+        Taken::TakenNone => held,
+        Taken::TakenItem { item, rest } => {
+            let frame = item.flush_ipi_and_reclaim(inout w.smp, inout w.ledger);
+            drain_pending(inout w, push(sink held, sink frame), sink rest)
+        },
+    }
+}
+
+fn unmap_all(
+    inout acc: ChunkSeq[u8],
+    inout w: World,
+    table: u64,
+    page: u64,
+    sink pending: Bag[PendingTlbShootdown],
+) -> Bag[PendingTlbShootdown] {
+    if page >= PAGES {
+        return pending;
+    }
+    let after = unmap(inout acc, inout w, table, page *% PAGE, sink pending);
+    unmap_all(inout acc, inout w, table, page +% 1, sink after)
+}
+
+fn release_all(inout acc: ChunkSeq[u8], inout w: World, sink held: Bag[PhysFrame4K]) {
+    match take(sink held) {
+        Taken::TakenNone => {},
+        Taken::TakenItem { item, rest } => {
+            let after = release(inout acc, inout w, sink item, Bag::BagEmpty, false);
+            release_all(inout acc, inout w, sink after);
+            release_all(inout acc, inout w, sink rest);
+        },
+    }
+}
+
+fn smp_log(inout acc: ChunkSeq[u8], in smp: SmpIpi) {
+    let mut i: u64 = 0;
+    while i < smp.shootdowns() {
+        match smp.shootdown(i) {
+            Option::Some(s) => {
+                word(inout acc, "shootdown");
+                num(inout acc, s.vaddr);
+                num(inout acc, s.asid);
+                tlb_line(inout acc, in s.per_core);
+            },
+            Option::None => {},
+        }
+        i = i +% 1;
+    }
+}
+
+fn finish(
+    inout acc: ChunkSeq[u8],
+    inout w: World,
+    sink held: Bag[PhysFrame4K],
+    sink pending: Bag[PendingTlbShootdown],
+    sink flight: Bag[DmaTransfer[PhysFrame4K]],
+) {
+    let h = drain_flight(inout acc, inout w, sink held, sink flight);
+    let h2 = drain_pending(inout w, sink h, sink pending);
+    let more = unmap_all(inout acc, inout w, 0, 0, Bag::BagEmpty);
+    let more2 = unmap_all(inout acc, inout w, 1, 0, sink more);
+    let h3 = drain_pending(inout w, sink h2, sink more2);
+    release_all(inout acc, inout w, sink h3);
+    audit_step(inout acc, inout w);
+    smp_log(inout acc, in w.smp);
+    number_line(inout acc, "free", w.alloc.free_count());
+    number_line(inout acc, "allocated", w.alloc.allocated_count());
+    number_line(inout acc, "frames", w.ledger.live(OwnerKind::OwnPhysFrame4K));
+}
+
+fn arch_of(i: u64) -> Arch {
+    if i == 0 {
+        Arch::ArchX86_64
+    } else if i == 1 {
+        Arch::ArchAarch64
+    } else {
+        Arch::ArchRiscv64
+    }
+}
+
+fn try_engine(arch: Arch, inout ledger: Ledger) -> Result[DmaEngine, DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[DmaEngine, DmaError](DmaEngine::new(arch, CHANNELS, 16, 64, inout ledger))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[DmaEngine, DmaError](e),
+    }
+}
+
+fn run_world(inout acc: ChunkSeq[u8], inout rng: Rng, sink w: World) {
+    steps(inout acc, inout rng, inout w, STEPS, Bag::BagEmpty, Bag::BagEmpty, Bag::BagEmpty);
+    close(inout acc, sink w);
+}
+
+fn close(inout acc: ChunkSeq[u8], sink w: World) {
+    let World {
+        alloc: _,
+        other: _,
+        first,
+        second,
+        smp: _,
+        engine: _,
+        ledger: _,
+        other_ledger: _,
+        in_dma: _,
+    } = w;
+    closed(inout acc, sink first);
+    closed(inout acc, sink second);
+}
+
+fn closed(inout acc: ChunkSeq[u8], sink table: PageTable) {
+    match table.retire() {
+        TableClose::TableClosed => {
+            word(inout acc, "retired");
+            end(inout acc);
+        },
+        TableClose::TableStillMapped(still) => {
+            word(inout acc, "still-mapped");
+            number_line(inout acc, "count", still.mapped_count());
+            closed(inout acc, sink still);
+        },
+    }
+}
+
+fn seed_run(inout acc: ChunkSeq[u8], seed: u64) {
+    number_line(inout acc, "frame-seed", seed);
+    let arch = arch_of(seed % 3);
+    let mut ledger = Ledger::new(1);
+    let other_ledger = Ledger::new(2);
+    let count = 4 +% (seed % 9);
+    let mut rng = Rng::new(seed);
+    match try_alloc(0x1000, count, in ledger) {
+        Result::Ok(alloc) => match try_alloc(0x9000, 4, in other_ledger) {
+            Result::Ok(other) => match try_engine(arch, inout ledger) {
+                Result::Ok(engine) => {
+                    let w = World {
+                        alloc,
+                        other,
+                        first: PageTable::new(1),
+                        second: PageTable::new(2),
+                        smp: SmpIpi::new(arch, CORES),
+                        engine,
+                        ledger,
+                        other_ledger,
+                        in_dma: 0,
+                    };
+                    run_world(inout acc, inout rng, sink w);
+                },
+                Result::Err(e) => {
+                    word(inout acc, "err");
+                    dma_error(inout acc, in e);
+                    end(inout acc);
+                },
+            },
+            Result::Err(_) => {},
+        },
+        Result::Err(_) => {},
+    }
+}
+
+fn platform_frames(inout acc: ChunkSeq[u8]) {
+    let blob = unhex(in VIRT);
+    let found = handle Fail[DtbError] in {
+        let platform = from_dtb(in blob.as_slice());
+        Result::Ok[ChunkSeq[FrameRange], DtbError](platform.usable_frame_ranges())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[FrameRange], DtbError](e),
+    };
+    match found {
+        Result::Ok(ranges) => {
+            allocate(inout acc, in ranges.as_slice());
+        },
+        Result::Err(_) => {
+            word(inout acc, "no-platform");
+            end(inout acc);
+        },
+    }
+}
+
+// The allocators over `ranges`, or why there are none.
+fn allocate(inout acc: ChunkSeq[u8], in ranges: Slice[FrameRange]) {
+    let ledger = Ledger::new(3);
+    let found = handle Fail[FrameError] in {
+        handle Fail[DtbError] in {
+            Result::Ok[ChunkSeq[FrameAllocator], DtbError](frame_allocators(in ranges, in ledger))
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err[ChunkSeq[FrameAllocator], DtbError](e),
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Result::Ok[ChunkSeq[FrameAllocator], DtbError](ChunkSeq::new()),
+    };
+    match found {
+        Result::Ok(allocators) => {
+            word(inout acc, "allocators");
+            for a in allocators {
+                num(inout acc, a.total());
+                num(inout acc, a.free_count());
+            }
+            end(inout acc);
+        },
+        Result::Err(e) => match e {
+            DtbError::DtTooManyFrames(n) => number_line(inout acc, "too-many-frames", n),
+            _ => {
+                word(inout acc, "other-error");
+                end(inout acc);
+            },
+        },
+    }
+}
+
+pub fn memory_run(inout acc: ChunkSeq[u8]) {
+    let ledger = Ledger::new(4);
+    refused_alloc(inout acc, 0xffff_ffff_ffff_ffff, 2, in ledger);
+    refused_alloc(inout acc, 0x10_0000_0000_0000, 1, in ledger);
+    refused_alloc(inout acc, 0x80, 8, in ledger);
+    platform_frames(inout acc);
+    let mut huge: ChunkSeq[FrameRange] = ChunkSeq::new();
+    huge.push(FrameRange { base_pfn: 0, count: 0x80_0000 });
+    allocate(inout acc, in huge.as_slice());
+    for arch in 0u64..3u64 {
+        word(inout acc, "sequence");
+        tlb_line(inout acc, in tlb_invalidate_sequence(arch_of(arch), 0x7000, 3));
+    }
+    let mut seed: u64 = 1;
+    while seed <= SEEDS {
+        seed_run(inout acc, seed);
+        seed = seed +% 1;
+    }
+}

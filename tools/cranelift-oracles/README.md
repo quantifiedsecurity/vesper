@@ -9,7 +9,6 @@ list it, and no Bazel target, CI job, Aspect task or flip gate builds or runs it
 | --- | --- | --- |
 | `vault-verifier` | the constant-time SSA taint verifier | `packages/vesper-backend-checks/src/consttime.ves` |
 | `kinetic-detfloat` | the DetFloat auditor | `packages/vesper-backend-checks/src/detfloat.ves` |
-| `silicon-clif` | worst-case stack depth, atomic-context rules and MMIO hazards of a function | `packages/vesper-backend-checks` (`stack_bound.ves`) and `@vesper/silicon` |
 | `cranelift-sys` | the C-ABI shim over Cranelift 0.125 (builders, object modules, CLIF pass words, host JIT) the other oracles build on | `packages/vesper-cranelift-native` |
 | `native-machine` | Cranelift function to encoder-request words | `packages/vesper-cranelift-native` |
 | `native-encoder` | the x86-64, AArch64, ELF, Mach-O and COFF encoders (machine code, objects, unwind tables) | `packages/vesper-native-backend` |
@@ -25,9 +24,8 @@ cargo +1.100.0 test --locked
 Run them when you change the Vesper implementation of a check or an encoder, and compare its
 verdicts with the oracle's on the same functions. The verifier crates build Cranelift IR with
 `cranelift-frontend`. `vault-verifier` and `kinetic-detfloat` need no Vesper compiler.
-`silicon-clif` depends on `vesper-silicon`, whose build script links its Vesper package, and
 `native-encoder` and `fiber-codegen` link the encoder object that
-`crates/vesper-native-encoder-tests` builds. Those three need `VESPER_PORT_COMPILER` to name a
+`crates/vesper-native-encoder-tests` builds. Those two need `VESPER_PORT_COMPILER` to name a
 `vesper` binary (for example the bootstrap compiler or `bazel build //:vesper_shipped`; see
 `docs/maintenance/porting-a-crate.md`).
 

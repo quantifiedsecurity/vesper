@@ -1,0 +1,171 @@
+// The register model of each SVD document, and the refusal of each bad one.
+use @vesper/silicon-host::model::{DeviceModel, RegisterModel, SvdError, access_code, class_code};
+use self::tape::{end, num, owned, word};
+
+const CASE_MARK: Str = "=====\n";
+
+pub fn case_count(in text: Str) -> u64 {
+    let mut n: u64 = 1;
+    let mut at: u64 = 0;
+    loop {
+        match next_mark(in text, at) {
+            Option::Some(found) => {
+                n = n +% 1;
+                at = found +% CASE_MARK.len();
+            },
+            Option::None => break,
+        }
+    }
+    n
+}
+
+fn matches_at(in s: Slice[u8], at: u64, in mark: Slice[u8]) -> bool {
+    let mut k: u64 = 0;
+    for c in mark {
+        match s.try_get(at +% k) {
+            Option::Some(d) => if d != c {
+                return false;
+            },
+            Option::None => return false,
+        }
+        k = k +% 1;
+    }
+    true
+}
+
+fn next_mark(in text: Str, from: u64) -> Option[u64] {
+    let bytes = text.as_bytes();
+    let mark = CASE_MARK.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if matches_at(in bytes, i, in mark) {
+            return Option::Some(i);
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+// The bytes of case `index` of a file of cases separated by marker lines.
+pub fn case_bytes(in text: Str, index: u64) -> ChunkSeq[u8] {
+    let mut start: u64 = 0;
+    let mut n: u64 = 0;
+    while n < index {
+        match next_mark(in text, start) {
+            Option::Some(found) => start = found +% CASE_MARK.len(),
+            Option::None => break,
+        }
+        n = n +% 1;
+    }
+    let stop = match next_mark(in text, start) {
+        Option::Some(found) => found,
+        Option::None => text.len(),
+    };
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let all = text.as_bytes();
+    if start <= stop && stop <= all.len() {
+        bytes.extend(in all[start..stop]);
+    }
+    bytes
+}
+
+fn refusal(inout acc: ChunkSeq[u8], in e: SvdError) {
+    match e {
+        SvdError::SvdParse(text) => {
+            word(inout acc, "parse");
+            owned(inout acc, in text);
+        },
+        SvdError::SvdUnsupportedAccess { register, field, code, access } => {
+            word(inout acc, "unsupported-access");
+            owned(inout acc, in register);
+            owned(inout acc, in field);
+            num(inout acc, code);
+            num(inout acc, access);
+        },
+        SvdError::SvdMissingSize(register) => {
+            word(inout acc, "missing-size");
+            owned(inout acc, in register);
+        },
+        SvdError::SvdUnsupportedSize { register, bits } => {
+            word(inout acc, "unsupported-size");
+            owned(inout acc, in register);
+            num(inout acc, bits);
+        },
+        SvdError::SvdFieldOutOfRange { register, field } => {
+            word(inout acc, "out-of-range");
+            owned(inout acc, in register);
+            owned(inout acc, in field);
+        },
+        SvdError::SvdFieldOverlap { register, field } => {
+            word(inout acc, "overlap");
+            owned(inout acc, in register);
+            owned(inout acc, in field);
+        },
+        SvdError::SvdDuplicateRegister(path) => {
+            word(inout acc, "duplicate");
+            owned(inout acc, in path);
+        },
+        SvdError::SvdAddressOverflow(register) => {
+            word(inout acc, "address-overflow");
+            owned(inout acc, in register);
+        },
+    }
+}
+
+fn register_lines(inout acc: ChunkSeq[u8], in r: RegisterModel) {
+    word(inout acc, "reg");
+    owned(inout acc, in r.path);
+    owned(inout acc, in r.name);
+    num(inout acc, r.offset);
+    num(inout acc, r.address);
+    num(inout acc, r.size_bits);
+    num(inout acc, r.reset_value);
+    num(inout acc, class_code(r.class()));
+    num(inout acc, r.width_mask());
+    end(inout acc);
+    for f in r.fields {
+        word(inout acc, "field");
+        owned(inout acc, in f.name);
+        num(inout acc, f.offset);
+        num(inout acc, f.width);
+        num(inout acc, access_code(f.access));
+        num(inout acc, f.mask());
+        end(inout acc);
+    }
+}
+
+fn try_model(in xml: Slice[u8]) -> Result[DeviceModel, SvdError] {
+    handle Fail[SvdError] in {
+        Result::Ok[DeviceModel, SvdError](DeviceModel::from_svd(in xml))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[DeviceModel, SvdError](e),
+    }
+}
+
+// The whole model of a document, or why it was refused.
+pub fn describe(inout acc: ChunkSeq[u8], in xml: Slice[u8]) {
+    match try_model(in xml) {
+        Result::Ok(model) => {
+            word(inout acc, "device");
+            owned(inout acc, in model.name);
+            num(inout acc, model.peripherals.len());
+            end(inout acc);
+            for p in model.peripherals {
+                word(inout acc, "peripheral");
+                owned(inout acc, in p.name);
+                num(inout acc, p.base_address);
+                num(inout acc, p.registers.len());
+                end(inout acc);
+                for r in p.registers {
+                    register_lines(inout acc, in r);
+                }
+            }
+        },
+        Result::Err(e) => {
+            word(inout acc, "refused");
+            refusal(inout acc, in e);
+            end(inout acc);
+        },
+    }
+}

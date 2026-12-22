@@ -1,0 +1,544 @@
+// Physical 4 KiB page frames, page-table unmap with a pending TLB shootdown,
+// and a frame-conservation auditor. A `PhysFrame4K` is made only by
+// `FrameAllocator::alloc` and is linear. Unmapping yields a linear
+// `PendingTlbShootdown` that holds the frame; the frame comes back only
+// through `flush_ipi_and_reclaim`, which records the architecture's
+// invalidation sequence on the `SmpIpi` model. The page tables and IPIs are
+// software models.
+use @vesper/silicon::{FrameAuditResult, frames_audit, frames_tlbi_operand};
+use self::error::DtbError;
+use self::ledger::{Ledger, OwnerKind};
+use self::platform::{Arch, FrameRange, PAGE_BYTES};
+
+const PAGE_SHIFT: u32 = 12;
+const U64_MAX: u64 = 18446744073709551615;
+// The most page frames `frame_allocators` models.
+pub const MAX_MODEL_FRAMES: u64 = 1 << 22;
+const AUDIT_UNACCOUNTED: u64 = 2;
+const AUDIT_DUPLICATE_MAPPING: u64 = 3;
+
+// A physical 4 KiB frame. Its exits are `FrameAllocator::release`,
+// `PageTable::map` (which keeps it) and DMA submission.
+pub linear struct PhysFrame4K {
+    pfn: u64,
+    ledger: u64,
+}
+
+impl PhysFrame4K {
+    pub fn pfn(in self) -> u64 {
+        self.pfn
+    }
+
+    pub fn phys_addr(in self) -> u64 {
+        self.pfn *% PAGE_BYTES
+    }
+}
+
+pub copy enum FrameError {
+    FrameOutOfRange(u64),
+    FrameNotAllocated(u64),
+    FrameForeignLedger,
+    FrameRangeOverflow,
+}
+
+pub linear enum FrameAlloc {
+    FrameSome(PhysFrame4K),
+    FrameNone,
+}
+
+pub linear enum FrameFree {
+    FrameReturned,
+    FrameKept {
+        frame: PhysFrame4K,
+        error: FrameError,
+    },
+}
+
+// A free-list frame allocator over `[base_pfn, base_pfn + count)`, bound to
+// one ledger.
+pub struct FrameAllocator {
+    base_pfn: u64,
+    count: u64,
+    free: ChunkSeq[u64],
+    held: ChunkSeq[bool],
+    ledger: u64,
+}
+
+impl FrameAllocator {
+    pub fn new(base_pfn: u64, count: u64, in ledger: Ledger) -> FrameAllocator
+        eff [Fail[FrameError]] {
+        if count > U64_MAX -% base_pfn {
+            Fail::raise(FrameError::FrameRangeOverflow);
+        }
+        let end = base_pfn +% count;
+        if end > (U64_MAX >>% PAGE_SHIFT) {
+            Fail::raise(FrameError::FrameRangeOverflow);
+        }
+        let mut free: ChunkSeq[u64] = ChunkSeq::new();
+        let mut pfn = end;
+        while pfn > base_pfn {
+            pfn = pfn -% 1;
+            free.push(pfn);
+        }
+        let mut held: ChunkSeq[bool] = ChunkSeq::new();
+        held.resize(count, false);
+        FrameAllocator { base_pfn, count, free, held, ledger: ledger.id() }
+    }
+
+    pub fn total(in self) -> u64 {
+        self.count
+    }
+
+    pub fn free_count(in self) -> u64 {
+        self.free.len()
+    }
+
+    pub fn allocated_count(in self) -> u64 {
+        self.count -% self.free.len()
+    }
+
+    // A free frame, or `FrameNone` when there is none or `inout ledger` is
+    // not the allocator's.
+    pub fn alloc(inout self.{base_pfn, free, held, ledger}, inout ledger: Ledger) -> FrameAlloc {
+        if ledger.id() != self.ledger {
+            return FrameAlloc::FrameNone;
+        }
+        match self.free.pop() {
+            Option::Some(pfn) => {
+                let _ = self.held.try_set(pfn -% self.base_pfn, true);
+                ledger.open(OwnerKind::OwnPhysFrame4K);
+                FrameAlloc::FrameSome(PhysFrame4K { pfn, ledger: self.ledger })
+            },
+            Option::None => FrameAlloc::FrameNone,
+        }
+    }
+
+    // The frame's consuming exit back to the allocator.
+    pub fn release(
+        inout self.{base_pfn, count, free, held, ledger},
+        inout ledger: Ledger,
+        sink frame: PhysFrame4K,
+    ) -> FrameFree {
+        if frame.ledger != self.ledger || ledger.id() != self.ledger {
+            return FrameFree::FrameKept { frame, error: FrameError::FrameForeignLedger };
+        }
+        if frame.pfn < self.base_pfn || frame.pfn -% self.base_pfn >= self.count {
+            let error = FrameError::FrameOutOfRange(frame.pfn);
+            return FrameFree::FrameKept { frame, error };
+        }
+        let index = frame.pfn -% self.base_pfn;
+        let held = match self.held.try_get(index) {
+            Option::Some(v) => v,
+            Option::None => false,
+        };
+        if !held {
+            let error = FrameError::FrameNotAllocated(frame.pfn);
+            return FrameFree::FrameKept { frame, error };
+        }
+        let PhysFrame4K { pfn, ledger: home } = frame;
+        let _ = self.held.try_set(index, false);
+        self.free.push(pfn);
+        ledger.discharge(OwnerKind::OwnPhysFrame4K);
+        FrameFree::FrameReturned
+    }
+}
+
+// One `FrameAllocator` per range, all on `in ledger`. The ranges are a
+// platform's `usable_frame_ranges`.
+pub fn frame_allocators(in ranges: Slice[FrameRange], in ledger: Ledger) -> ChunkSeq[FrameAllocator]
+    eff [Fail[FrameError], Fail[DtbError]] {
+    let mut frames: u64 = 0;
+    for r in ranges {
+        frames = if r.count > U64_MAX -% frames {
+            U64_MAX
+        } else {
+            frames +% r.count
+        };
+    }
+    if frames > MAX_MODEL_FRAMES {
+        Fail::raise(DtbError::DtTooManyFrames(frames));
+    }
+    let mut allocators: ChunkSeq[FrameAllocator] = ChunkSeq::new();
+    for r in ranges {
+        allocators.push(FrameAllocator::new(r.base_pfn, r.count, in ledger));
+    }
+    allocators
+}
+
+pub copy enum VmError {
+    VmUnaligned(u64),
+    VmAlreadyMapped(u64),
+    VmNotMapped(u64),
+}
+
+pub linear enum Mapping {
+    FrameMapped,
+    MapRefused {
+        frame: PhysFrame4K,
+        error: VmError,
+    },
+}
+
+// One address space's leaf 4 KiB mappings, in address order. It is linear:
+// `retire` accepts it only when nothing is mapped, so no frame is lost with it.
+pub linear struct PageTable {
+    asid: u64,
+    pages: ChunkSeq[u64],
+    frames: ChunkSeq[u64],
+    homes: ChunkSeq[u64],
+}
+
+pub linear enum TableClose {
+    TableClosed,
+    TableStillMapped(PageTable),
+}
+
+impl PageTable {
+    // An ASID is 16 bits, the field a `TLBI` operand has for it.
+    pub fn new(asid: u16) -> PageTable {
+        PageTable {
+            asid: widen_u64(asid),
+            pages: ChunkSeq::new(),
+            frames: ChunkSeq::new(),
+            homes: ChunkSeq::new(),
+        }
+    }
+
+    pub fn retire(sink self) -> TableClose {
+        if !self.pages.is_empty() {
+            return TableClose::TableStillMapped(self);
+        }
+        let PageTable { asid, pages, frames, homes } = self;
+        TableClose::TableClosed
+    }
+
+    pub fn asid(in self) -> u64 {
+        self.asid
+    }
+
+    pub fn mapped_count(in self) -> u64 {
+        self.pages.len()
+    }
+
+    // The first index whose page is at or above `page`.
+    fn slot(in self, page: u64) -> u64 {
+        let mut lo: u64 = 0;
+        let mut hi = self.pages.len();
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) >>% 1u32);
+            if at(in self.pages.as_slice(), mid) < page {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn mapped_at(in self, i: u64, page: u64) -> bool {
+        i < self.pages.len() && at(in self.pages.as_slice(), i) == page
+    }
+
+    pub fn physical_of(in self, vaddr: u64) -> Option[u64] {
+        let page = vaddr & ~(PAGE_BYTES -% 1);
+        let i = self.slot(page);
+        if self.mapped_at(i, page) {
+            Option::Some(at(in self.frames.as_slice(), i) *% PAGE_BYTES +% (vaddr -% page))
+        } else {
+            Option::None
+        }
+    }
+
+    // Appends the frame numbers mapped here, in address order.
+    pub fn mapped_pfns(in self, inout pfns: ChunkSeq[u64]) {
+        pfns.extend(in self.frames.as_slice());
+    }
+
+    // Maps `frame` at the page-aligned `vaddr`, keeping it. A refusal hands it
+    // back.
+    pub fn map_page(inout self, vaddr: u64, sink frame: PhysFrame4K) -> Mapping {
+        if vaddr & (PAGE_BYTES -% 1) != 0 {
+            return Mapping::MapRefused { frame, error: VmError::VmUnaligned(vaddr) };
+        }
+        let i = self.slot(vaddr);
+        if self.mapped_at(i, vaddr) {
+            return Mapping::MapRefused { frame, error: VmError::VmAlreadyMapped(vaddr) };
+        }
+        let PhysFrame4K { pfn, ledger } = frame;
+        insert_at(inout self.pages, i, vaddr);
+        insert_at(inout self.frames, i, pfn);
+        insert_at(inout self.homes, i, ledger);
+        Mapping::FrameMapped
+    }
+
+    // Removes the leaf. The frame is not reusable until the returned
+    // shootdown completes on every core.
+    pub fn unmap_leaf_4k(
+        inout self,
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        vaddr: u64,
+    ) -> Unmapping {
+        if vaddr & (PAGE_BYTES -% 1) != 0 {
+            return Unmapping::UnmapRefused(VmError::VmUnaligned(vaddr));
+        }
+        let i = self.slot(vaddr);
+        if !self.mapped_at(i, vaddr) {
+            return Unmapping::UnmapRefused(VmError::VmNotMapped(vaddr));
+        }
+        let pfn = at(in self.frames.as_slice(), i);
+        let home = at(in self.homes.as_slice(), i);
+        remove_at(inout self.pages, i);
+        remove_at(inout self.frames, i);
+        remove_at(inout self.homes, i);
+        ledger.open(OwnerKind::OwnPendingTlbShootdown);
+        Unmapping::UnmapPending(PendingTlbShootdown {
+            vaddr,
+            asid: self.asid,
+            frame: PhysFrame4K { pfn, ledger: home },
+        })
+    }
+}
+
+// Puts `value` at index `i`, moving the later elements up.
+fn insert_at(inout s: ChunkSeq[u64], i: u64, value: u64) {
+    s.push(value);
+    let mut k = s.len() -% 1;
+    while k > i {
+        let below = at(in s.as_slice(), k -% 1);
+        let _ = s.try_set(k, below);
+        k = k -% 1;
+    }
+    let _ = s.try_set(i, value);
+}
+
+// Removes the element at index `i`, moving the later elements down.
+fn remove_at(inout s: ChunkSeq[u64], i: u64) {
+    let mut k = i;
+    while k +% 1 < s.len() {
+        let above = at(in s.as_slice(), k +% 1);
+        let _ = s.try_set(k, above);
+        k = k +% 1;
+    }
+    let _ = s.pop();
+}
+
+fn at(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// A frame whose stale translations may still be cached in some TLB.
+pub linear struct PendingTlbShootdown {
+    vaddr: u64,
+    asid: u64,
+    frame: PhysFrame4K,
+}
+
+pub linear enum Unmapping {
+    UnmapPending(PendingTlbShootdown),
+    UnmapRefused(VmError),
+}
+
+impl PendingTlbShootdown {
+    pub fn vaddr(in self) -> u64 {
+        self.vaddr
+    }
+
+    pub fn asid(in self) -> u64 {
+        self.asid
+    }
+
+    pub fn pfn(in self) -> u64 {
+        self.frame.pfn
+    }
+
+    // The only exit: broadcast the invalidation, then hand back the frame.
+    pub fn flush_ipi_and_reclaim(
+        sink self,
+        inout smp.{arch, log, stale}: SmpIpi,
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+    ) -> PhysFrame4K {
+        let PendingTlbShootdown { vaddr, asid, frame } = self;
+        smp.broadcast_tlb_invalidate(vaddr, asid);
+        ledger.discharge(OwnerKind::OwnPendingTlbShootdown);
+        frame
+    }
+}
+
+// One TLB-maintenance instruction.
+pub copy enum TlbInst {
+    // AArch64 `DSB ISHST`.
+    TlbDsbIshst,
+    // AArch64 `TLBI VAE1IS, Xt` with `Xt = asid << 48 | va >> 12`.
+    TlbVae1is(u64),
+    TlbDsbIsh,
+    TlbIsb,
+    // x86_64 `INVLPG` on each core (remote cores by IPI), PCID ignored.
+    TlbInvlpg(u64),
+    // RISC-V `SFENCE.VMA vaddr, asid` on each hart (remote by IPI or SBI).
+    TlbSfenceVma {
+        vaddr: u64,
+        asid: u64,
+    },
+}
+
+// The sequence one core executes to invalidate a 4 KiB leaf.
+pub fn tlb_invalidate_sequence(arch: Arch, vaddr: u64, asid: u16) -> ChunkSeq[TlbInst] {
+    leaf_invalidation(arch, vaddr, widen_u64(asid))
+}
+
+// The same for the ASID of a `PageTable`, which fits 16 bits.
+fn leaf_invalidation(arch: Arch, vaddr: u64, asid: u64) -> ChunkSeq[TlbInst] {
+    let mut seq: ChunkSeq[TlbInst] = ChunkSeq::new();
+    match arch {
+        Arch::ArchAarch64 => {
+            seq.push(TlbInst::TlbDsbIshst);
+            seq.push(TlbInst::TlbVae1is(frames_tlbi_operand(vaddr, asid)));
+            seq.push(TlbInst::TlbDsbIsh);
+            seq.push(TlbInst::TlbIsb);
+        },
+        Arch::ArchX86_64 => seq.push(TlbInst::TlbInvlpg(vaddr)),
+        Arch::ArchRiscv64 => seq.push(TlbInst::TlbSfenceVma { vaddr, asid }),
+    }
+    seq
+}
+
+// One completed shootdown.
+pub struct Shootdown {
+    pub vaddr: u64,
+    pub asid: u64,
+    pub per_core: ChunkSeq[TlbInst],
+}
+
+// A translation one core still caches.
+copy struct CachedPage {
+    core: u64,
+    asid: u64,
+    vaddr: u64,
+}
+
+// The model of inter-processor TLB shootdown.
+pub struct SmpIpi {
+    arch: Arch,
+    cores: u64,
+    log: ChunkSeq[Shootdown],
+    stale: ChunkSeq[CachedPage],
+}
+
+impl SmpIpi {
+    pub fn new(arch: Arch, cores: u64) -> SmpIpi {
+        SmpIpi { arch, cores, log: ChunkSeq::new(), stale: ChunkSeq::new() }
+    }
+
+    // A core cached a translation (a TLB fill).
+    pub fn note_cached(inout self.{cores, stale}, core: u64, asid: u64, vaddr: u64) {
+        if core < self.cores {
+            self.stale.push(CachedPage { core, asid, vaddr });
+        }
+    }
+
+    pub fn is_cached_anywhere(in self, asid: u64, vaddr: u64) -> bool {
+        for c in self.stale {
+            if c.asid == asid && c.vaddr == vaddr {
+                return true;
+            }
+        }
+        false
+    }
+
+    // AArch64's broadcast TLBI reaches every core of the inner-shareable
+    // domain from one core; x86 and RISC-V run it on each.
+    fn broadcast_tlb_invalidate(inout self.{arch, log, stale}, vaddr: u64, asid: u64) {
+        let mut kept: ChunkSeq[CachedPage] = ChunkSeq::new();
+        for c in self.stale {
+            if c.asid != asid || c.vaddr != vaddr {
+                kept.push(c);
+            }
+        }
+        self.stale.clear();
+        self.stale.extend(in kept.as_slice());
+        self.log.push(Shootdown {
+            vaddr,
+            asid,
+            per_core: leaf_invalidation(self.arch, vaddr, asid),
+        });
+    }
+
+    pub fn cores(in self) -> u64 {
+        self.cores
+    }
+
+    // The completed shootdowns, oldest first.
+    pub fn shootdowns(in self) -> u64 {
+        self.log.len()
+    }
+
+    // The address, address space and per-core sequence of shootdown `i`.
+    pub fn shootdown(in self, i: u64) -> Option[Shootdown] {
+        match self.log.try_get(i) {
+            Option::Some(s) => {
+                let mut per_core: ChunkSeq[TlbInst] = ChunkSeq::new();
+                per_core.extend(in s.per_core.as_slice());
+                Option::Some(Shootdown { vaddr: s.vaddr, asid: s.asid, per_core })
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+pub copy struct FrameAudit {
+    pub total: u64,
+    pub free: u64,
+    pub mapped: u64,
+    pub pending_shootdown: u64,
+    pub in_dma: u64,
+    // Frames the caller holds outside any table, shootdown or transfer.
+    pub held: u64,
+}
+
+pub copy enum AuditError {
+    // Allocated frames disagree with the live frame owners.
+    AuditUnaccounted {
+        allocated: u64,
+        live_owners: u64,
+    },
+    AuditDuplicateMapping(u64),
+}
+
+// Checks `total = free + mapped + pending + in_dma + held`. `in mapped_pfns`
+// is the frames of every page table, and `in_dma_frames` the number of
+// in-flight transfers that own a frame.
+pub fn audit(
+    in allocator: FrameAllocator,
+    in ledger: Ledger,
+    in mapped_pfns: Slice[u64],
+    in_dma_frames: u64,
+) -> FrameAudit eff [Fail[AuditError]] {
+    let pending = ledger.live(OwnerKind::OwnPendingTlbShootdown);
+    let result = frames_audit(
+        allocator.allocated_count(),
+        ledger.live(OwnerKind::OwnPhysFrame4K),
+        pending,
+        0,
+        0,
+        0,
+        in_dma_frames,
+        in mapped_pfns,
+    );
+    if result.status == AUDIT_UNACCOUNTED {
+        Fail::raise(AuditError::AuditUnaccounted { allocated: result.w0, live_owners: result.w1 });
+    }
+    if result.status == AUDIT_DUPLICATE_MAPPING {
+        Fail::raise(AuditError::AuditDuplicateMapping(result.w0));
+    }
+    FrameAudit {
+        total: allocator.total(),
+        free: allocator.free_count(),
+        mapped: result.w0,
+        pending_shootdown: pending,
+        in_dma: in_dma_frames,
+        held: result.w1,
+    }
+}

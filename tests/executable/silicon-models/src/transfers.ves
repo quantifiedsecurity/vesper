@@ -1,0 +1,957 @@
+// Barrier sequences, the Zicbom environment, the descriptor and scripted runs
+// of two DMA engines.
+use @vesper/silicon-host::barrier::{
+    BarrierInst,
+    Cbie,
+    DmaError,
+    DmaPhase,
+    ENVCFG_CBCFE,
+    EnvRegister,
+    PrivMode,
+    ZicbomEnv,
+    barrier_text,
+    cbie_bits,
+    cbie_of,
+    ccache_barriers,
+    line_barriers,
+    zicbom_barriers,
+};
+use @vesper/silicon-host::dma::{
+    Direction,
+    DmaBuffer,
+    DmaEngine,
+    DmaRegion,
+    DmaStatus,
+    DmaTransfer,
+    Polled,
+    SgDmaDescWire,
+    StaticDmaBuf,
+    Submitted,
+};
+use @vesper/silicon-host::ledger::{Ledger, OwnerKind};
+use @vesper/silicon-host::platform::{Arch, DmaCoherence};
+use @vesper/silicon-host::tree::DmaWindow;
+use self::tape::{Rng, end, num, owned, word};
+
+const U64_MAX: u64 = 18446744073709551615;
+const FLUSH64: u64 = 0x0201_0200;
+const LINE: u64 = 64;
+const SEEDS: u64 = 48;
+const STEPS: u64 = 120;
+const CHANNELS: u64 = 3;
+const RING_SLOTS: u64 = 2;
+const MOST_BYTES: u64 = 5000;
+const WIDE_BYTES: u64 = 0x1_0000_0000;
+const WIDE_PHYS: u64 = 0x8000_0000;
+
+pub fn dma_error(inout acc: ChunkSeq[u8], in e: DmaError) {
+    match e {
+        DmaError::DmaNoSuchChannel(n) => {
+            word(inout acc, "no-such-channel");
+            num(inout acc, n);
+        },
+        DmaError::DmaChannelBusy(n) => {
+            word(inout acc, "busy");
+            num(inout acc, n);
+        },
+        DmaError::DmaEmptyBuffer => word(inout acc, "empty"),
+        DmaError::DmaRegionOverflow => word(inout acc, "region-overflow"),
+        DmaError::DmaBadLineSize(n) => {
+            word(inout acc, "bad-line");
+            num(inout acc, n);
+        },
+        DmaError::DmaLengthTooWide(n) => {
+            word(inout acc, "length-too-wide");
+            num(inout acc, n);
+        },
+        DmaError::DmaBadDescriptorLength(n) => {
+            word(inout acc, "bad-descriptor");
+            num(inout acc, n);
+        },
+        DmaError::DmaDeviceOverrun { reported, capacity } => {
+            word(inout acc, "overrun");
+            num(inout acc, reported);
+            num(inout acc, capacity);
+        },
+        DmaError::DmaDeviceFault(n) => {
+            word(inout acc, "fault");
+            num(inout acc, n);
+        },
+        DmaError::DmaNotInFlight(n) => {
+            word(inout acc, "not-in-flight");
+            num(inout acc, n);
+        },
+        DmaError::DmaRingFull => word(inout acc, "ring-full"),
+        DmaError::DmaNotComplete => word(inout acc, "not-complete"),
+        DmaError::DmaForeignTransfer => word(inout acc, "foreign"),
+        DmaError::DmaPartialCacheBlock { phys, len, block } => {
+            word(inout acc, "partial-block");
+            num(inout acc, phys);
+            num(inout acc, len);
+            num(inout acc, block);
+        },
+        DmaError::DmaCoherenceMismatch => word(inout acc, "coherence-mismatch"),
+        DmaError::DmaOutOfWindow(a) => {
+            word(inout acc, "out-of-window");
+            num(inout acc, a);
+        },
+        DmaError::DmaCboIllegal { inst, mode } => {
+            word(inout acc, "cbo-illegal");
+            inst_text(inout acc, inst);
+            num(inout acc, mode_code(mode));
+        },
+        DmaError::DmaTransfersInFlight(n) => {
+            word(inout acc, "in-flight");
+            num(inout acc, n);
+        },
+        DmaError::DmaReservedCbie(register) => {
+            word(inout acc, "reserved-cbie");
+            match register {
+                EnvRegister::RegMenvcfg => word(inout acc, "menvcfg"),
+                EnvRegister::RegSenvcfg => word(inout acc, "senvcfg"),
+            }
+        },
+        DmaError::DmaNotAddressable { phys, len } => {
+            word(inout acc, "not-addressable");
+            num(inout acc, phys);
+            num(inout acc, len);
+        },
+    }
+}
+
+fn mode_code(mode: PrivMode) -> u64 {
+    match mode {
+        PrivMode::PrivMachine => 0,
+        PrivMode::PrivSupervisor => 1,
+        PrivMode::PrivUser => 2,
+    }
+}
+
+fn inst_text(inout acc: ChunkSeq[u8], inst: BarrierInst) {
+    let text = barrier_text(inst);
+    owned(inout acc, in text);
+}
+
+fn error_line(inout acc: ChunkSeq[u8], in e: DmaError) {
+    word(inout acc, "err");
+    dma_error(inout acc, in e);
+    end(inout acc);
+}
+
+fn sequence_lines(inout acc: ChunkSeq[u8], in found: Result[ChunkSeq[BarrierInst], DmaError]) {
+    match found {
+        Result::Ok(seq) => {
+            word(inout acc, "count");
+            num(inout acc, seq.len());
+            end(inout acc);
+            for inst in seq {
+                inst_text(inout acc, inst);
+                end(inout acc);
+            }
+        },
+        Result::Err(e) => error_line(inout acc, in e),
+    }
+}
+
+fn arch_of(i: u64) -> Arch {
+    if i == 0 {
+        Arch::ArchX86_64
+    } else if i == 1 {
+        Arch::ArchAarch64
+    } else {
+        Arch::ArchRiscv64
+    }
+}
+
+fn phase_of(i: u64) -> DmaPhase {
+    if i == 0 {
+        DmaPhase::PhaseBeforeDevice
+    } else {
+        DmaPhase::PhaseAfterDeviceWrite
+    }
+}
+
+fn try_line(
+    arch: Arch,
+    phase: DmaPhase,
+    phys: u64,
+    len: u64,
+    line: u64,
+) -> Result[ChunkSeq[BarrierInst], DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[ChunkSeq[BarrierInst], DmaError](line_barriers(arch, phase, phys, len, line))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[BarrierInst], DmaError](e),
+    }
+}
+
+fn try_zicbom(
+    phase: DmaPhase,
+    phys: u64,
+    len: u64,
+    line: u64,
+) -> Result[ChunkSeq[BarrierInst], DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[ChunkSeq[BarrierInst], DmaError](zicbom_barriers(phase, phys, len, line))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[BarrierInst], DmaError](e),
+    }
+}
+
+fn try_ccache(
+    phase: DmaPhase,
+    phys: u64,
+    len: u64,
+    line: u64,
+) -> Result[ChunkSeq[BarrierInst], DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[ChunkSeq[BarrierInst], DmaError](
+            ccache_barriers(phase, phys, len, FLUSH64, line),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[BarrierInst], DmaError](e),
+    }
+}
+
+fn barrier_case(inout acc: ChunkSeq[u8], phys: u64, len: u64, line: u64) {
+    let mut phase: u64 = 0;
+    while phase < 2 {
+        word(inout acc, "case");
+        num(inout acc, phys);
+        num(inout acc, len);
+        num(inout acc, line);
+        num(inout acc, phase);
+        end(inout acc);
+        let mut arch: u64 = 0;
+        while arch < 3 {
+            sequence_lines(inout acc, in try_line(arch_of(arch), phase_of(phase), phys, len, line));
+            arch = arch +% 1;
+        }
+        sequence_lines(inout acc, in try_zicbom(phase_of(phase), phys, len, line));
+        sequence_lines(inout acc, in try_ccache(phase_of(phase), phys, len, line));
+        phase = phase +% 1;
+    }
+}
+
+fn barrier_table(inout acc: ChunkSeq[u8]) {
+    barrier_case(inout acc, 0x1000, 64, 64);
+    barrier_case(inout acc, 0x1004, 128, 64);
+    barrier_case(inout acc, 0x1000, 0, 64);
+    barrier_case(inout acc, 0x1000, 64, 0);
+    barrier_case(inout acc, 0x1000, 64, 48);
+    barrier_case(inout acc, U64_MAX -% 10, 32, 64);
+    barrier_case(inout acc, 0x8000_0000, 256, 32);
+    barrier_case(inout acc, 0x1030, 64, 64);
+    barrier_case(inout acc, 0x2000, 128, 64);
+    barrier_case(inout acc, 0, 1, 48);
+    barrier_case(inout acc, U64_MAX, 2, 64);
+    barrier_case(inout acc, U64_MAX -% 127, 127, 64);
+}
+
+// The `envcfg` values the environment cases cover.
+fn envcfg(i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else if i == 1 {
+        ENVCFG_CBCFE
+    } else if i == 2 {
+        cbie_bits(Cbie::CbieIllegal) | ENVCFG_CBCFE
+    } else if i == 3 {
+        cbie_bits(Cbie::CbieFlush)
+    } else if i == 4 {
+        cbie_bits(Cbie::CbieFlush) | ENVCFG_CBCFE
+    } else if i == 5 {
+        cbie_bits(Cbie::CbieReserved) | ENVCFG_CBCFE
+    } else if i == 6 {
+        cbie_bits(Cbie::CbieInvalidate)
+    } else {
+        cbie_bits(Cbie::CbieInvalidate) | ENVCFG_CBCFE
+    }
+}
+
+const ENVCFG_CASES: u64 = 8;
+
+fn inst_of(i: u64) -> BarrierInst {
+    if i == 0 {
+        BarrierInst::BarCboClean(0x100)
+    } else if i == 1 {
+        BarrierInst::BarCboFlush(0x140)
+    } else if i == 2 {
+        BarrierInst::BarCboInval(0x180)
+    } else if i == 3 {
+        BarrierInst::BarFence
+    } else {
+        BarrierInst::BarDcCvac(0x200)
+    }
+}
+
+const INSTS: u64 = 5;
+
+fn try_effective(env: ZicbomEnv, inst: BarrierInst) -> Result[BarrierInst, DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[BarrierInst, DmaError](env.effective(inst))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[BarrierInst, DmaError](e),
+    }
+}
+
+fn env_insts(inout acc: ChunkSeq[u8], env: ZicbomEnv) {
+    let mut i: u64 = 0;
+    while i < INSTS {
+        match try_effective(env, inst_of(i)) {
+            Result::Ok(inst) => {
+                inst_text(inout acc, inst);
+                end(inout acc);
+            },
+            Result::Err(e) => error_line(inout acc, in e),
+        }
+        i = i +% 1;
+    }
+}
+
+fn cbie_code(c: Cbie) -> u64 {
+    match c {
+        Cbie::CbieIllegal => 0,
+        Cbie::CbieFlush => 1,
+        Cbie::CbieReserved => 2,
+        Cbie::CbieInvalidate => 3,
+    }
+}
+
+fn env_table(inout acc: ChunkSeq[u8]) {
+    word(inout acc, "cbie");
+    num(inout acc, cbie_code(cbie_of(0x30)));
+    num(inout acc, cbie_code(cbie_of(0x10)));
+    end(inout acc);
+    env_insts(inout acc, ZicbomEnv::machine());
+    let mut m: u64 = 0;
+    while m < ENVCFG_CASES {
+        word(inout acc, "menvcfg");
+        num(inout acc, envcfg(m));
+        end(inout acc);
+        env_insts(inout acc, ZicbomEnv::supervisor_mode(envcfg(m)));
+        let mut s: u64 = 0;
+        while s < ENVCFG_CASES {
+            word(inout acc, "senvcfg");
+            num(inout acc, envcfg(s));
+            end(inout acc);
+            env_insts(inout acc, ZicbomEnv::user_mode(envcfg(m), envcfg(s)));
+            s = s +% 1;
+        }
+        m = m +% 1;
+    }
+}
+
+fn wire_line(inout acc: ChunkSeq[u8], in d: SgDmaDescWire) {
+    word(inout acc, "desc");
+    num(inout acc, d.phys_addr);
+    num(inout acc, d.byte_len);
+    num(inout acc, d.flags);
+    num(inout acc, d.next_idx);
+    end(inout acc);
+    word(inout acc, "bytes");
+    let bytes = d.to_bytes();
+    for b in bytes {
+        num(inout acc, widen_u64(b));
+    }
+    end(inout acc);
+}
+
+fn try_parse(in bytes: Slice[u8]) -> Result[SgDmaDescWire, DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[SgDmaDescWire, DmaError](SgDmaDescWire::from_bytes(in bytes))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[SgDmaDescWire, DmaError](e),
+    }
+}
+
+fn parse_line(inout acc: ChunkSeq[u8], in bytes: Slice[u8]) {
+    match try_parse(in bytes) {
+        Result::Ok(d) => wire_line(inout acc, in d),
+        Result::Err(e) => error_line(inout acc, in e),
+    }
+}
+
+fn descriptor_cases(inout acc: ChunkSeq[u8]) {
+    let d = SgDmaDescWire {
+        phys_addr: 0x1122_3344_5566_7788,
+        byte_len: 0x99aa_bbcc,
+        flags: 0xddee,
+        next_idx: 0x0102,
+    };
+    wire_line(inout acc, in d);
+    let mut bytes = d.to_bytes();
+    parse_line(inout acc, in bytes.as_slice());
+    parse_line(inout acc, in bytes.as_slice()[0..15]);
+    bytes.push(0);
+    parse_line(inout acc, in bytes.as_slice());
+}
+
+// One transfer per channel the script holds.
+linear enum Slot {
+    SlotEmpty,
+    SlotFull(DmaTransfer[StaticDmaBuf]),
+}
+
+fn phys_of(i: u64) -> u64 {
+    if i == 0 {
+        0x1000
+    } else if i == 1 {
+        0x1040
+    } else if i == 2 {
+        0x1004
+    } else if i == 3 {
+        0x8000_0000
+    } else if i == 4 {
+        0x3000
+    } else if i == 5 {
+        0x7fff_ffc0
+    } else {
+        0xffff_ffff_ffff_ffc0
+    }
+}
+
+const PHYS_CHOICES: u64 = 7;
+
+fn len_of(i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else if i == 1 {
+        1
+    } else if i == 2 {
+        64
+    } else if i == 3 {
+        100
+    } else if i == 4 {
+        128
+    } else if i == 5 {
+        192
+    } else {
+        4096
+    }
+}
+
+const LEN_CHOICES: u64 = 7;
+
+fn coherence_of(i: u64) -> DmaCoherence {
+    if i == 1 {
+        DmaCoherence::DmaCoherent
+    } else if i == 2 {
+        DmaCoherence::DmaZicbom { block_bytes: LINE }
+    } else if i == 3 {
+        DmaCoherence::DmaSifiveCcache { flush64: FLUSH64, line_bytes: LINE }
+    } else if i == 4 {
+        DmaCoherence::DmaArmNonCoherent
+    } else if i == 5 {
+        DmaCoherence::DmaZicbom { block_bytes: 48 }
+    } else {
+        DmaCoherence::DmaSifiveCcache { flush64: FLUSH64, line_bytes: 0 }
+    }
+}
+
+const COHERENCE_CHOICES: u64 = 7;
+
+fn try_engine(arch: Arch, choice: u64, inout ledger: Ledger) -> Result[DmaEngine, DmaError] {
+    handle Fail[DmaError] in {
+        let engine = if choice == 0 {
+            DmaEngine::new(arch, CHANNELS, RING_SLOTS, LINE, inout ledger)
+        } else {
+            DmaEngine::with_coherence(
+                arch,
+                coherence_of(choice),
+                CHANNELS,
+                RING_SLOTS,
+                LINE,
+                inout ledger,
+            )
+        };
+        Result::Ok[DmaEngine, DmaError](engine)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[DmaEngine, DmaError](e),
+    }
+}
+
+fn region_line(inout acc: ChunkSeq[u8], region: DmaRegion) {
+    num(inout acc, region.phys);
+    num(inout acc, region.len);
+    end(inout acc);
+}
+
+fn complete(
+    inout engine: DmaEngine,
+    channel: u64,
+    bytes: u64,
+    fault: Option[u64],
+) -> Result[u64, DmaError] {
+    handle Fail[DmaError] in {
+        engine.device_complete(channel, bytes, fault);
+        Result::Ok[u64, DmaError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DmaError](e),
+    }
+}
+
+fn status_line(inout acc: ChunkSeq[u8], in status: DmaStatus) {
+    match status {
+        DmaStatus::DmaMoved(n) => {
+            word(inout acc, "moved");
+            num(inout acc, n);
+        },
+        DmaStatus::DmaFailed(e) => {
+            word(inout acc, "failed");
+            dma_error(inout acc, in e);
+        },
+    }
+}
+
+// Submits to `channel` and keeps a started transfer in the returned slot.
+fn submit(
+    inout acc: ChunkSeq[u8],
+    inout engine: DmaEngine,
+    inout ledger: Ledger,
+    channel: u64,
+    phys: u64,
+    len: u64,
+    receive: bool,
+) -> Slot {
+    let buf = StaticDmaBuf::new(phys, len);
+    let submitted = if receive {
+        engine.submit_rx(inout ledger, channel, sink buf)
+    } else {
+        engine.submit_tx(inout ledger, channel, sink buf)
+    };
+    match submitted {
+        Submitted::DmaStarted(xfer) => {
+            word(inout acc, "started");
+            num(inout acc, xfer.channel());
+            num(inout acc, xfer.desc_slot());
+            end(inout acc);
+            Slot::SlotFull(xfer)
+        },
+        Submitted::DmaRejected { buf: back, error } => {
+            word(inout acc, "rejected");
+            dma_error(inout acc, in error);
+            region_line(inout acc, back.dma_region());
+            Slot::SlotEmpty
+        },
+    }
+}
+
+fn poll(
+    inout acc: ChunkSeq[u8],
+    inout engine: DmaEngine,
+    inout ledger: Ledger,
+    sink slot: Slot,
+) -> Slot {
+    match slot {
+        Slot::SlotEmpty => {
+            word(inout acc, "idle");
+            end(inout acc);
+            Slot::SlotEmpty
+        },
+        Slot::SlotFull(xfer) => {
+            match engine.poll_complete(inout ledger, sink xfer) {
+                Polled::DmaFinished { status, buf } => {
+                    word(inout acc, "finished");
+                    status_line(inout acc, in status);
+                    region_line(inout acc, buf.dma_region());
+                    Slot::SlotEmpty
+                },
+                Polled::DmaPending { xfer: again, error } => {
+                    word(inout acc, "pending");
+                    dma_error(inout acc, in error);
+                    end(inout acc);
+                    Slot::SlotFull(again)
+                },
+            }
+        },
+    }
+}
+
+// Completes and polls until the slot is empty. The transfer's channel is busy
+// or done, so one round is enough.
+fn drain(
+    inout acc: ChunkSeq[u8],
+    inout engine: DmaEngine,
+    inout ledger: Ledger,
+    channel: u64,
+    sink slot: Slot,
+) {
+    match slot {
+        Slot::SlotEmpty => {},
+        Slot::SlotFull(xfer) => {
+            let _ = complete(inout engine, channel, 0, Option::None);
+            let rest = poll(inout acc, inout engine, inout ledger, Slot::SlotFull(xfer));
+            drain(inout acc, inout engine, inout ledger, channel, sink rest);
+        },
+    }
+}
+
+fn set_env(inout engine: DmaEngine, env: ZicbomEnv) -> Result[u64, DmaError] {
+    handle Fail[DmaError] in {
+        engine.set_zicbom_env(env);
+        Result::Ok[u64, DmaError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DmaError](e),
+    }
+}
+
+fn set_windows(inout engine: DmaEngine, in windows: Slice[DmaWindow]) -> Result[u64, DmaError] {
+    handle Fail[DmaError] in {
+        engine.set_dma_windows(in windows);
+        Result::Ok[u64, DmaError](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DmaError](e),
+    }
+}
+
+fn bus_of(in engine: DmaEngine, phys: u64, len: u64) -> Result[u64, DmaError] {
+    handle Fail[DmaError] in {
+        Result::Ok[u64, DmaError](engine.bus_address(phys, len))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DmaError](e),
+    }
+}
+
+fn result_line(inout acc: ChunkSeq[u8], in found: Result[u64, DmaError]) {
+    match found {
+        Result::Ok(v) => {
+            word(inout acc, "ok");
+            num(inout acc, v);
+            end(inout acc);
+        },
+        Result::Err(e) => error_line(inout acc, in e),
+    }
+}
+
+fn env_of(inout rng: Rng) -> ZicbomEnv {
+    let mode = rng.below(3);
+    let m = envcfg(rng.below(ENVCFG_CASES));
+    let s = envcfg(rng.below(ENVCFG_CASES));
+    if mode == 0 {
+        ZicbomEnv::machine()
+    } else if mode == 1 {
+        ZicbomEnv::supervisor_mode(m)
+    } else {
+        ZicbomEnv::user_mode(m, s)
+    }
+}
+
+fn windows_of(choice: u64) -> ChunkSeq[DmaWindow] {
+    let mut windows: ChunkSeq[DmaWindow] = ChunkSeq::new();
+    if choice == 1 {
+        windows.push(DmaWindow { dma_addr: 0x4000_0000, cpu_addr: 0x8000_0000, size: 0x1000 });
+    } else if choice == 2 {
+        windows.push(DmaWindow { dma_addr: 0, cpu_addr: 0, size: 0x4000 });
+        windows.push(DmaWindow { dma_addr: U64_MAX -% 100, cpu_addr: 0x7fff_0000, size: 0x10000 });
+    } else if choice == 3 {
+        windows.push(DmaWindow { dma_addr: 0x10, cpu_addr: 0x1000, size: U64_MAX });
+    }
+    windows
+}
+
+const WINDOW_CHOICES: u64 = 4;
+
+// Barriers the engine added since `seen`.
+fn new_barriers(inout acc: ChunkSeq[u8], in engine: DmaEngine, inout seen: u64) {
+    let all = engine.barriers();
+    while seen < all.len() {
+        match all.try_get(seen) {
+            Option::Some(inst) => {
+                word(inout acc, "ran");
+                inst_text(inout acc, inst);
+                end(inout acc);
+            },
+            Option::None => {},
+        }
+        seen = seen +% 1;
+    }
+}
+
+fn descriptor_line(inout acc: ChunkSeq[u8], in engine: DmaEngine, slot: u64) {
+    match engine.descriptor(slot) {
+        Option::Some(d) => wire_line(inout acc, in d),
+        Option::None => {
+            word(inout acc, "no-slot");
+            end(inout acc);
+        },
+    }
+}
+
+fn choose(inout acc: ChunkSeq[u8], inout rng: Rng, inout engine: DmaEngine, op: u64) {
+    if op == 1 {
+        let channel = rng.below(4);
+        let bytes = rng.below(MOST_BYTES);
+        let fault = if rng.below(8) == 0 {
+            Option::Some(rng.below(3))
+        } else {
+            Option::None
+        };
+        result_line(inout acc, in complete(inout engine, channel, bytes, fault));
+    } else if op == 4 {
+        result_line(inout acc, in set_env(inout engine, env_of(inout rng)));
+    } else if op == 5 {
+        let windows = windows_of(rng.below(WINDOW_CHOICES));
+        result_line(inout acc, in set_windows(inout engine, in windows.as_slice()));
+    } else if op == 6 {
+        descriptor_line(inout acc, in engine, rng.below(3));
+    } else if op == 7 {
+        let phys = phys_of(rng.below(PHYS_CHOICES));
+        let len = len_of(rng.below(LEN_CHOICES));
+        result_line(inout acc, in bus_of(in engine, phys, len));
+    } else {
+        word(inout acc, "busy-count");
+        num(inout acc, engine.in_flight());
+        num(inout acc, mode_code(engine.zicbom_env().mode));
+        end(inout acc);
+    }
+}
+
+// One step of the script on engine `a`, with `b` polling its transfers now and
+// then. The three slots hold the transfers of the three channels.
+fn steps(
+    inout acc: ChunkSeq[u8],
+    inout rng: Rng,
+    inout a: DmaEngine,
+    inout b: DmaEngine,
+    inout ledger: Ledger,
+    inout seen: u64,
+    left: u64,
+    sink s0: Slot,
+    sink s1: Slot,
+    sink s2: Slot,
+) {
+    if left == 0 {
+        drain(inout acc, inout a, inout ledger, 0, sink s0);
+        drain(inout acc, inout a, inout ledger, 1, sink s1);
+        drain(inout acc, inout a, inout ledger, 2, sink s2);
+        return;
+    }
+    let op = rng.below(9);
+    let channel = rng.below(4);
+    word(inout acc, "step");
+    num(inout acc, op);
+    num(inout acc, channel);
+    end(inout acc);
+    let placing = op == 0 || op == 8;
+    let polling = op == 2 || op == 3;
+    let mut phys: u64 = 0;
+    let mut len: u64 = 0;
+    let mut receive = false;
+    if placing {
+        phys = phys_of(rng.below(PHYS_CHOICES));
+        len = len_of(rng.below(LEN_CHOICES));
+        receive = rng.below(2) == 0;
+        if channel > 2 {
+            let none = submit(inout acc, inout a, inout ledger, channel, phys, len, receive);
+            drain(inout acc, inout a, inout ledger, channel, sink none);
+        }
+    } else if !polling {
+        choose(inout acc, inout rng, inout a, op);
+    }
+    // A poll of the fourth channel takes the third slot.
+    let first = (placing || polling) && channel == 0;
+    let second = (placing || polling) && channel == 1;
+    let third = (placing && channel == 2) || (polling && channel >= 2);
+    let n0 = acted(
+        inout acc,
+        inout a,
+        inout b,
+        inout ledger,
+        first,
+        op,
+        channel,
+        phys,
+        len,
+        receive,
+        sink s0,
+    );
+    let n1 = acted(
+        inout acc,
+        inout a,
+        inout b,
+        inout ledger,
+        second,
+        op,
+        channel,
+        phys,
+        len,
+        receive,
+        sink s1,
+    );
+    let n2 = acted(
+        inout acc,
+        inout a,
+        inout b,
+        inout ledger,
+        third,
+        op,
+        channel,
+        phys,
+        len,
+        receive,
+        sink s2,
+    );
+    new_barriers(inout acc, in a, inout seen);
+    steps(
+        inout acc,
+        inout rng,
+        inout a,
+        inout b,
+        inout ledger,
+        inout seen,
+        left -% 1,
+        sink n0,
+        sink n1,
+        sink n2,
+    );
+}
+
+// Places or polls the step's transfer when the slot is the one it names.
+fn acted(
+    inout acc: ChunkSeq[u8],
+    inout a: DmaEngine,
+    inout b: DmaEngine,
+    inout ledger: Ledger,
+    mine: bool,
+    op: u64,
+    channel: u64,
+    phys: u64,
+    len: u64,
+    receive: bool,
+    sink slot: Slot,
+) -> Slot {
+    if !mine {
+        return slot;
+    }
+    if op == 2 {
+        return poll(inout acc, inout a, inout ledger, sink slot);
+    }
+    if op == 3 {
+        return poll(inout acc, inout b, inout ledger, sink slot);
+    }
+    place(inout acc, inout a, inout ledger, channel, phys, len, receive, sink slot)
+}
+
+// Submits into an empty slot; a full one only shows the refusal.
+fn place(
+    inout acc: ChunkSeq[u8],
+    inout engine: DmaEngine,
+    inout ledger: Ledger,
+    channel: u64,
+    phys: u64,
+    len: u64,
+    receive: bool,
+    sink slot: Slot,
+) -> Slot {
+    match slot {
+        Slot::SlotEmpty =>
+            submit(inout acc, inout engine, inout ledger, channel, phys, len, receive),
+        Slot::SlotFull(xfer) => {
+            let other = submit(inout acc, inout engine, inout ledger, channel, phys, len, receive);
+            drain(inout acc, inout engine, inout ledger, channel, sink other);
+            Slot::SlotFull(xfer)
+        },
+    }
+}
+
+fn seed_run(inout acc: ChunkSeq[u8], seed: u64) {
+    let arch = arch_of(seed % 3);
+    let choice = (seed / 3) % COHERENCE_CHOICES;
+    word(inout acc, "seed");
+    num(inout acc, seed);
+    num(inout acc, choice);
+    end(inout acc);
+    let mut ledger = Ledger::new(1);
+    match try_engine(arch, choice, inout ledger) {
+        Result::Ok(first) => match try_engine(arch, choice, inout ledger) {
+            Result::Ok(second) => {
+                let mut a = first;
+                let mut b = second;
+                let mut rng = Rng::new(seed);
+                let mut seen: u64 = 0;
+                steps(
+                    inout acc,
+                    inout rng,
+                    inout a,
+                    inout b,
+                    inout ledger,
+                    inout seen,
+                    STEPS,
+                    Slot::SlotEmpty,
+                    Slot::SlotEmpty,
+                    Slot::SlotEmpty,
+                );
+                word(inout acc, "live");
+                num(inout acc, ledger.live(OwnerKind::OwnDmaTransfer));
+                end(inout acc);
+            },
+            Result::Err(e) => error_line(inout acc, in e),
+        },
+        Result::Err(e) => error_line(inout acc, in e),
+    }
+}
+
+pub fn dma_run(inout acc: ChunkSeq[u8]) {
+    barrier_table(inout acc);
+    env_table(inout acc);
+    descriptor_cases(inout acc);
+    let mut seed: u64 = 1;
+    while seed <= SEEDS {
+        seed_run(inout acc, seed);
+        seed = seed +% 1;
+    }
+}
+
+// A buffer one byte longer than a descriptor can name.
+struct WideBuf {
+    phys: u64,
+}
+
+impl DmaBuffer for WideBuf {
+    fn dma_region(in self) -> DmaRegion {
+        DmaRegion { phys: self.phys, len: WIDE_BYTES }
+    }
+}
+
+// Completes a transfer that should not have started.
+fn retire(inout engine: DmaEngine, inout ledger: Ledger, sink xfer: DmaTransfer[WideBuf]) {
+    let _ = complete(inout engine, 0, 0, Option::None);
+    match engine.poll_complete(inout ledger, sink xfer) {
+        Polled::DmaFinished { status: _, buf: _ } => {},
+        Polled::DmaPending { xfer: again, error: _ } => {
+            retire(inout engine, inout ledger, sink again);
+        },
+    }
+}
+
+pub fn wide_buffer_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    match try_engine(Arch::ArchRiscv64, 0, inout ledger) {
+        Result::Ok(made) => {
+            let mut engine = made;
+            let submitted = engine.submit_tx(inout ledger, 0, sink WideBuf { phys: WIDE_PHYS });
+            match submitted {
+                Submitted::DmaStarted(xfer) => {
+                    retire(inout engine, inout ledger, sink xfer);
+                    false
+                },
+                Submitted::DmaRejected { buf: _, error } => match error {
+                    DmaError::DmaLengthTooWide(n) => n == WIDE_BYTES,
+                    _ => false,
+                },
+            }
+        },
+        Result::Err(_) => false,
+    }
+}

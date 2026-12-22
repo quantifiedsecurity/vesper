@@ -1,0 +1,754 @@
+// Renders everything @vesper/silicon-host reads from a devicetree as lines of
+// text: the platform, then the answers to every query about every node.
+use @vesper-std/fmt::text::push_u64;
+use @vesper/silicon-host::error::{DtbError, MemRange, error_text, text_of};
+use @vesper/silicon-host::platform::{
+    AplicInfo,
+    Arch,
+    CcacheInfo,
+    ClintInfo,
+    ClintKind,
+    Controller,
+    ControllerKind,
+    DmaCoherence,
+    FrameRange,
+    Hart,
+    HartTarget,
+    ImsicInfo,
+    IrqLine,
+    MsiMap,
+    MsiRoute,
+    Platform,
+    ReservationSource,
+    Trigger,
+};
+use @vesper/silicon-host::tree::{DeviceTree, DmaWindow, Intr, PciSpace, PciWindow, word};
+
+// PCI devices and INTx pins probed on each PCI host.
+const PROBED_DEVICES: u64 = 4;
+const PROBED_PINS: u64 = 4;
+// Length of each address probe.
+const PROBE_BYTES: u64 = 32;
+// A path no tree has.
+const MISSING_PATH: Str = "/no/such@node";
+
+pub fn text(inout out_: ChunkSeq[u8], in s: Str) {
+    out_.extend(in s.as_bytes());
+}
+
+pub fn string(inout out_: ChunkSeq[u8], in s: String) {
+    out_.extend(in s.as_bytes());
+}
+
+pub fn number(inout out_: ChunkSeq[u8], v: u64) {
+    let mut digits = String::new();
+    push_u64(inout digits, v);
+    out_.extend(in digits.as_bytes());
+}
+
+fn spaced(inout out_: ChunkSeq[u8], v: u64) {
+    out_.push(b' ');
+    number(inout out_, v);
+}
+
+fn optional(inout out_: ChunkSeq[u8], v: Option[u64]) {
+    out_.push(b' ');
+    match v {
+        Option::Some(x) => number(inout out_, x),
+        Option::None => out_.push(b'-'),
+    }
+}
+
+fn optional_string(inout out_: ChunkSeq[u8], in v: Option[String]) {
+    out_.push(b' ');
+    match v {
+        Option::Some(x) => string(inout out_, in x),
+        Option::None => out_.push(b'-'),
+    }
+}
+
+fn path_of(inout out_: ChunkSeq[u8], in s: String) {
+    out_.push(b' ');
+    string(inout out_, in s);
+}
+
+fn failure(inout out_: ChunkSeq[u8], in e: DtbError) {
+    text(inout out_, in " err ");
+    let message = error_text(in e);
+    string(inout out_, in message);
+}
+
+fn ranges(inout out_: ChunkSeq[u8], in list: ChunkSeq[MemRange]) {
+    for r in list {
+        spaced(inout out_, r.base);
+        out_.push(b':');
+        number(inout out_, r.size);
+    }
+}
+
+fn targets(inout out_: ChunkSeq[u8], in list: ChunkSeq[HartTarget]) {
+    for t in list {
+        spaced(inout out_, t.hart);
+        out_.push(b':');
+        match t.cause {
+            Option::Some(c) => number(inout out_, c),
+            Option::None => out_.push(b'-'),
+        }
+    }
+}
+
+fn cells(inout out_: ChunkSeq[u8], in list: ChunkSeq[u64]) {
+    text(inout out_, in " [");
+    let mut first = true;
+    for c in list {
+        if !first {
+            out_.push(b',');
+        }
+        first = false;
+        number(inout out_, c);
+    }
+    out_.push(b']');
+}
+
+fn windows(inout out_: ChunkSeq[u8], in list: ChunkSeq[DmaWindow]) {
+    for w in list {
+        spaced(inout out_, w.dma_addr);
+        out_.push(b':');
+        number(inout out_, w.cpu_addr);
+        out_.push(b':');
+        number(inout out_, w.size);
+    }
+}
+
+fn line_of(inout out_: ChunkSeq[u8], in l: IrqLine) {
+    path_of(inout out_, in l.device);
+    path_of(inout out_, in l.controller);
+    spaced(inout out_, l.number);
+    cells(inout out_, in l.specifier);
+}
+
+fn kind_line(inout out_: ChunkSeq[u8], kind: ControllerKind) {
+    match kind {
+        ControllerKind::CtlHartIntc { hart } => {
+            text(inout out_, in " cpu");
+            spaced(inout out_, hart);
+        },
+        ControllerKind::CtlPlic { ndev } => {
+            text(inout out_, in " plic");
+            spaced(inout out_, ndev);
+        },
+        ControllerKind::CtlGic { v3 } => {
+            text(inout out_, in " gic");
+            text(inout out_, in if v3 { " v3" } else { " v2" });
+        },
+        ControllerKind::CtlAplic { sources } => {
+            text(inout out_, in " aplic");
+            spaced(inout out_, sources);
+        },
+        ControllerKind::CtlImsic { ids } => {
+            text(inout out_, in " imsic");
+            spaced(inout out_, ids);
+        },
+    }
+}
+
+fn clint_name(kind: ClintKind) -> Str {
+    match kind {
+        ClintKind::ClintSifive => " clint",
+        ClintKind::ClintMswi => " mswi",
+        ClintKind::ClintSswi => " sswi",
+        ClintKind::ClintMtimer => " mtimer",
+    }
+}
+
+fn boolean(inout out_: ChunkSeq[u8], v: bool) {
+    text(inout out_, in if v { " true" } else { " false" });
+}
+
+// The platform itself.
+pub fn platform(inout out_: ChunkSeq[u8], in p: Platform) {
+    text(inout out_, in "version");
+    spaced(inout out_, p.tree.version());
+    spaced(inout out_, p.tree.boot_cpuid());
+    text(inout out_, in "\narch ");
+    match p.arch {
+        Arch::ArchRiscv64 => text(inout out_, in "Riscv64"),
+        Arch::ArchAarch64 => text(inout out_, in "Aarch64"),
+        Arch::ArchX86_64 => text(inout out_, in "X86_64"),
+    }
+    out_.push(b'\n');
+    for m in p.memory {
+        text(inout out_, in "mem");
+        spaced(inout out_, m.base);
+        spaced(inout out_, m.size);
+        out_.push(b'\n');
+    }
+    for r in p.reservations {
+        text(inout out_, in "resv");
+        spaced(inout out_, r.range.base);
+        spaced(inout out_, r.range.size);
+        match r.source {
+            ReservationSource::FromMemReserve => text(inout out_, in " mem"),
+            ReservationSource::FromNode { path, no_map } => {
+                text(inout out_, in " node");
+                path_of(inout out_, in path);
+                boolean(inout out_, no_map);
+            },
+            ReservationSource::FromDynamic { path, no_map } => {
+                text(inout out_, in " dynamic");
+                path_of(inout out_, in path);
+                boolean(inout out_, no_map);
+            },
+        }
+        out_.push(b'\n');
+    }
+    for h in p.harts {
+        text(inout out_, in "hart");
+        path_of(inout out_, in h.path);
+        spaced(inout out_, h.id);
+        optional_string(inout out_, in h.isa);
+        optional_string(inout out_, in h.isa_base);
+        match h.isa_extensions {
+            Option::Some(list) => {
+                text(inout out_, in " ext");
+                for e in list {
+                    path_of(inout out_, in e);
+                }
+            },
+            Option::None => text(inout out_, in " -"),
+        }
+        optional(inout out_, h.cbom_block_bytes);
+        for name in ["zicbom", "sstc", "m", "h"] {
+            boolean(inout out_, h.has_extension(in name));
+        }
+        out_.push(b'\n');
+    }
+    for c in p.controllers {
+        text(inout out_, in "ctl");
+        spaced(inout out_, c.node);
+        path_of(inout out_, in c.path);
+        optional(inout out_, c.phandle);
+        kind_line(inout out_, c.kind);
+        out_.push(b'\n');
+    }
+    for l in p.irq_lines {
+        text(inout out_, in "irq");
+        line_of(inout out_, in l);
+        out_.push(b'\n');
+    }
+    for x in p.plics {
+        text(inout out_, in "plic");
+        path_of(inout out_, in x.path);
+        spaced(inout out_, x.base);
+        spaced(inout out_, x.size);
+        spaced(inout out_, x.ndev);
+        targets(inout out_, in x.contexts);
+        out_.push(b'\n');
+    }
+    for x in p.clints {
+        text(inout out_, in "clint");
+        path_of(inout out_, in x.path);
+        text(inout out_, in clint_name(x.kind));
+        ranges(inout out_, in x.regs);
+        text(inout out_, in " to");
+        targets(inout out_, in x.targets);
+        out_.push(b'\n');
+    }
+    for x in p.imsics {
+        text(inout out_, in "imsic");
+        path_of(inout out_, in x.path);
+        spaced(inout out_, x.ids);
+        spaced(inout out_, x.guest_index_bits);
+        spaced(inout out_, x.hart_index_bits);
+        spaced(inout out_, x.group_index_bits);
+        spaced(inout out_, x.group_index_shift);
+        ranges(inout out_, in x.regs);
+        text(inout out_, in " to");
+        targets(inout out_, in x.targets);
+        cells(inout out_, in x.files);
+        boolean(inout out_, x.supervisor());
+        optional(inout out_, x.file_of(0, 0));
+        optional(inout out_, x.file_of(1, 1));
+        out_.push(b'\n');
+    }
+    for x in p.aplics {
+        text(inout out_, in "aplic");
+        path_of(inout out_, in x.path);
+        spaced(inout out_, x.base);
+        spaced(inout out_, x.size);
+        spaced(inout out_, x.sources);
+        targets(inout out_, in x.idcs);
+        optional_string(inout out_, in x.msi_parent);
+        text(inout out_, in " children");
+        for c in x.children {
+            path_of(inout out_, in c);
+        }
+        text(inout out_, in " delegations");
+        for d in x.delegations {
+            path_of(inout out_, in d.child);
+            spaced(inout out_, d.first);
+            spaced(inout out_, d.last);
+        }
+        optional_string(inout out_, in x.parent);
+        out_.push(b'\n');
+    }
+    for x in p.ccaches {
+        text(inout out_, in "ccache");
+        path_of(inout out_, in x.path);
+        spaced(inout out_, x.base);
+        spaced(inout out_, x.size);
+        spaced(inout out_, x.line_bytes);
+        optional(inout out_, x.sets);
+        optional(inout out_, x.cache_bytes);
+        optional(inout out_, x.dma_flush64);
+        out_.push(b'\n');
+    }
+    match try_frames(in p) {
+        Result::Ok(list) => {
+            for f in list {
+                text(inout out_, in "frames");
+                spaced(inout out_, f.base_pfn);
+                spaced(inout out_, f.count);
+                out_.push(b'\n');
+            }
+        },
+        Result::Err(e) => {
+            text(inout out_, in "frames");
+            failure(inout out_, in e);
+            out_.push(b'\n');
+        },
+    }
+}
+
+fn try_frames(in p: Platform) -> Result[ChunkSeq[FrameRange], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[ChunkSeq[FrameRange], DtbError](p.usable_frame_ranges())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[FrameRange], DtbError](e),
+    }
+}
+
+fn try_enabled(in t: DeviceTree, id: u64) -> Result[bool, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[bool, DtbError](t.enabled(id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[bool, DtbError](e),
+    }
+}
+
+fn try_reg(in t: DeviceTree, id: u64) -> Result[ChunkSeq[MemRange], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[ChunkSeq[MemRange], DtbError](t.reg_translated(id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[MemRange], DtbError](e),
+    }
+}
+
+fn try_dma(in t: DeviceTree, id: u64) -> Result[ChunkSeq[DmaWindow], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[ChunkSeq[DmaWindow], DtbError](t.dma_windows(id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[DmaWindow], DtbError](e),
+    }
+}
+
+fn try_interrupts(in t: DeviceTree, id: u64) -> Result[ChunkSeq[Intr], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[ChunkSeq[Intr], DtbError](t.interrupts(id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[Intr], DtbError](e),
+    }
+}
+
+fn try_is_pci(in t: DeviceTree, id: u64) -> bool {
+    handle Fail[DtbError] in {
+        t.is_pci_bus(id)
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+fn try_pci_windows(in t: DeviceTree, id: u64) -> Result[ChunkSeq[PciWindow], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[ChunkSeq[PciWindow], DtbError](t.pci_windows(id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[PciWindow], DtbError](e),
+    }
+}
+
+fn try_intx(in p: Platform, in host: String, device: u64, pin: u64) -> Result[IrqLine, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[IrqLine, DtbError](p.pci_intx(in host.as_str(), 0, device, 0, pin))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[IrqLine, DtbError](e),
+    }
+}
+
+fn try_route(in p: Platform, in host: String, rid: u64) -> Result[MsiRoute, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[MsiRoute, DtbError](p.pci_msi_route(in host.as_str(), rid))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[MsiRoute, DtbError](e),
+    }
+}
+
+fn try_pci_dma(in p: Platform, in host: String) -> Result[ChunkSeq[DmaWindow], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[ChunkSeq[DmaWindow], DtbError](p.pci_dma_windows(in host.as_str()))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[DmaWindow], DtbError](e),
+    }
+}
+
+fn try_coherence(in p: Platform, in device: String) -> Result[DmaCoherence, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[DmaCoherence, DtbError](p.dma_coherence(in device.as_str()))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[DmaCoherence, DtbError](e),
+    }
+}
+
+fn try_msi_parent(in p: Platform, in device: String) -> Result[Option[String], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[Option[String], DtbError](p.msi_parent(in device.as_str()))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Option[String], DtbError](e),
+    }
+}
+
+fn try_msi_map(in p: Platform, in device: String) -> Result[Option[MsiMap], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[Option[MsiMap], DtbError](p.msi_map(in device.as_str()))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Option[MsiMap], DtbError](e),
+    }
+}
+
+fn try_trigger(in p: Platform, in line: IrqLine) -> Result[Trigger, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[Trigger, DtbError](p.trigger(in line))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Trigger, DtbError](e),
+    }
+}
+
+fn pci_space(space: PciSpace) -> Str {
+    match space {
+        PciSpace::Config => " config",
+        PciSpace::Io => " io",
+        PciSpace::Mem32 => " mem32",
+        PciSpace::Mem64 => " mem64",
+    }
+}
+
+fn pci_queries(inout out_: ChunkSeq[u8], in p: Platform, id: u64, in path: String) {
+    text(inout out_, in " pci");
+    match try_pci_windows(in p.tree, id) {
+        Result::Ok(list) => {
+            for w in list {
+                text(inout out_, in pci_space(w.space));
+                boolean(inout out_, w.prefetchable);
+                spaced(inout out_, w.pci_addr);
+                spaced(inout out_, w.cpu_addr);
+                spaced(inout out_, w.size);
+            }
+        },
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    out_.push(b'\n');
+    for device in 0..PROBED_DEVICES {
+        for pin in 1..=PROBED_PINS {
+            text(inout out_, in " intx");
+            spaced(inout out_, device);
+            spaced(inout out_, pin);
+            match try_intx(in p, in path, device, pin) {
+                Result::Ok(l) => line_of(inout out_, in l),
+                Result::Err(e) => failure(inout out_, in e),
+            }
+            out_.push(b'\n');
+        }
+    }
+    for rid in [0, 9, 256, 65535, 65536] {
+        text(inout out_, in " route");
+        spaced(inout out_, rid);
+        match try_route(in p, in path, rid) {
+            Result::Ok(r) => {
+                path_of(inout out_, in r.controller);
+                spaced(inout out_, r.device_id);
+                path_of(inout out_, in r.via);
+            },
+            Result::Err(e) => failure(inout out_, in e),
+        }
+        out_.push(b'\n');
+    }
+    for bad in [(32, 1), (0, 0), (0, 5)] {
+        let (device, pin) = bad;
+        text(inout out_, in " intx-bad");
+        match try_bad_intx(in p, in path, device, pin) {
+            Result::Ok(l) => line_of(inout out_, in l),
+            Result::Err(e) => failure(inout out_, in e),
+        }
+        out_.push(b'\n');
+    }
+    for probe in [0, 2147483648, 18446744073709551600] {
+        text(inout out_, in " pcpu");
+        address(inout out_, in try_pci_cpu_address(in p, in path, probe));
+        out_.push(b'\n');
+    }
+    text(inout out_, in " pdma");
+    match try_pci_dma(in p, in path) {
+        Result::Ok(list) => windows(inout out_, in list),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    out_.push(b'\n');
+}
+
+fn coherence(inout out_: ChunkSeq[u8], c: DmaCoherence) {
+    match c {
+        DmaCoherence::DmaCoherent => text(inout out_, in " coherent"),
+        DmaCoherence::DmaArmNonCoherent => text(inout out_, in " arm"),
+        DmaCoherence::DmaZicbom { block_bytes } => {
+            text(inout out_, in " zicbom");
+            spaced(inout out_, block_bytes);
+        },
+        DmaCoherence::DmaSifiveCcache { flush64, line_bytes } => {
+            text(inout out_, in " ccache");
+            spaced(inout out_, flush64);
+            spaced(inout out_, line_bytes);
+        },
+    }
+}
+
+fn trigger_text(t: Trigger) -> Str {
+    match t {
+        Trigger::TrigEdgeRising => " EdgeRising",
+        Trigger::TrigEdgeFalling => " EdgeFalling",
+        Trigger::TrigLevelHigh => " LevelHigh",
+        Trigger::TrigLevelLow => " LevelLow",
+        Trigger::TrigUnspecified => " Unspecified",
+    }
+}
+
+fn try_irqs(in p: Platform, in device: String) -> Result[ChunkSeq[u64], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[ChunkSeq[u64], DtbError](p.irqs_of(in device.as_str()))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u64], DtbError](e),
+    }
+}
+
+fn try_isr(in p: Platform, in device: String) -> Result[u64, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[u64, DtbError](p.isr_line(in device.as_str()))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DtbError](e),
+    }
+}
+
+fn try_bus_address(in p: Platform, in device: String, phys: u64) -> Result[u64, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[u64, DtbError](p.dma_address(in device.as_str(), phys, PROBE_BYTES))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DtbError](e),
+    }
+}
+
+fn try_cpu_address(in p: Platform, in device: String, dma: u64) -> Result[u64, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[u64, DtbError](p.cpu_address(in device.as_str(), dma, PROBE_BYTES))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DtbError](e),
+    }
+}
+
+fn try_pci_cpu_address(in p: Platform, in host: String, dma: u64) -> Result[u64, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[u64, DtbError](p.pci_cpu_address(in host.as_str(), dma, PROBE_BYTES))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, DtbError](e),
+    }
+}
+
+fn try_mmio(in p: Platform, in device: String) -> Result[ChunkSeq[MemRange], DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[ChunkSeq[MemRange], DtbError](p.mmio(in device.as_str()))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[MemRange], DtbError](e),
+    }
+}
+
+fn try_bad_intx(
+    in p: Platform,
+    in host: String,
+    device: u64,
+    pin: u64,
+) -> Result[IrqLine, DtbError] {
+    handle Fail[DtbError] in {
+        Result::Ok[IrqLine, DtbError](p.pci_intx(in host.as_str(), 1, device, 7, pin))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[IrqLine, DtbError](e),
+    }
+}
+
+fn address(inout out_: ChunkSeq[u8], in found: Result[u64, DtbError]) {
+    match found {
+        Result::Ok(a) => spaced(inout out_, a),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+}
+
+fn device_queries(inout out_: ChunkSeq[u8], in p: Platform, in path: String) {
+    text(inout out_, in " irqs");
+    match try_irqs(in p, in path) {
+        Result::Ok(list) => cells(inout out_, in list),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    out_.push(b'\n');
+    text(inout out_, in " isr");
+    address(inout out_, in try_isr(in p, in path));
+    out_.push(b'\n');
+    for probe in [0, 2147483648, 4294967295, 18446744073709551600] {
+        text(inout out_, in " bus");
+        address(inout out_, in try_bus_address(in p, in path, probe));
+        out_.push(b'\n');
+        text(inout out_, in " cpu");
+        address(inout out_, in try_cpu_address(in p, in path, probe));
+        out_.push(b'\n');
+    }
+}
+
+// The failures every query gives for a path the tree lacks.
+pub fn missing(inout out_: ChunkSeq[u8], in p: Platform) {
+    let path = text_of(in MISSING_PATH.as_bytes());
+    text(inout out_, in "missing");
+    match try_mmio(in p, in path) {
+        Result::Ok(list) => ranges(inout out_, in list),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    address(inout out_, in try_isr(in p, in path));
+    match try_coherence(in p, in path) {
+        Result::Ok(c) => coherence(inout out_, c),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    match try_intx(in p, in path, 0, 1) {
+        Result::Ok(l) => line_of(inout out_, in l),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    out_.push(b'\n');
+}
+
+// The answers about node `id`.
+pub fn node(inout out_: ChunkSeq[u8], in p: Platform, id: u64) {
+    let path = p.tree.path(id);
+    text(inout out_, in "node");
+    spaced(inout out_, id);
+    path_of(inout out_, in path);
+    match try_enabled(in p.tree, id) {
+        Result::Ok(v) => boolean(inout out_, v),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    optional(inout out_, p.tree.find(in path.as_str()));
+    out_.push(b'\n');
+    text(inout out_, in " reg");
+    match try_reg(in p.tree, id) {
+        Result::Ok(list) => ranges(inout out_, in list),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    out_.push(b'\n');
+    text(inout out_, in " dma");
+    match try_dma(in p.tree, id) {
+        Result::Ok(list) => windows(inout out_, in list),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    out_.push(b'\n');
+    text(inout out_, in " int");
+    match try_interrupts(in p.tree, id) {
+        Result::Ok(list) => {
+            for i in list {
+                spaced(inout out_, i.ctl);
+                cells(inout out_, in i.spec);
+            }
+        },
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    out_.push(b'\n');
+    text(inout out_, in " coh");
+    match try_coherence(in p, in path) {
+        Result::Ok(c) => coherence(inout out_, c),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    out_.push(b'\n');
+    text(inout out_, in " msi");
+    match try_msi_parent(in p, in path) {
+        Result::Ok(parent) => optional_string(inout out_, in parent),
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    match try_msi_map(in p, in path) {
+        Result::Ok(found) => {
+            match found {
+                Option::Some(map) => {
+                    text(inout out_, in " map");
+                    spaced(inout out_, map.mask);
+                    for e in map.entries {
+                        spaced(inout out_, e.rid_base);
+                        path_of(inout out_, in e.controller);
+                        spaced(inout out_, e.msi_base);
+                        spaced(inout out_, e.length);
+                    }
+                },
+                Option::None => {},
+            }
+        },
+        Result::Err(e) => failure(inout out_, in e),
+    }
+    out_.push(b'\n');
+    device_queries(inout out_, in p, in path);
+    if try_is_pci(in p.tree, id) {
+        pci_queries(inout out_, in p, id, in path);
+    }
+}
+
+// The trigger type of every interrupt line.
+pub fn triggers(inout out_: ChunkSeq[u8], in p: Platform) {
+    for l in p.irq_lines {
+        text(inout out_, in "trigger");
+        line_of(inout out_, in l);
+        match try_trigger(in p, in l) {
+            Result::Ok(t) => text(inout out_, in trigger_text(t)),
+            Result::Err(e) => failure(inout out_, in e),
+        }
+        out_.push(b'\n');
+    }
+}
+
+// Everything about one platform.
+pub fn whole(inout out_: ChunkSeq[u8], in p: Platform) {
+    platform(inout out_, in p);
+    let count = p.tree.node_count();
+    for id in 0..count {
+        node(inout out_, in p, id);
+    }
+    triggers(inout out_, in p);
+    missing(inout out_, in p);
+}

@@ -49,7 +49,7 @@ pub enum Reason {
     Missing,
     UnknownVariant,
     NumberRange,
-    OutOfBounds,
+    OutputOutOfBounds,
     Truncated,
     Width,
     Tag,
@@ -101,7 +101,7 @@ impl Abi for Reason {
             Reason::NumberRange => {
                 out[0] = 12;
             }
-            Reason::OutOfBounds => {
+            Reason::OutputOutOfBounds => {
                 out[0] = 13;
             }
             Reason::Truncated => {
@@ -139,7 +139,7 @@ impl Abi for Reason {
             10 => Reason::Missing,
             11 => Reason::UnknownVariant,
             12 => Reason::NumberRange,
-            13 => Reason::OutOfBounds,
+            13 => Reason::OutputOutOfBounds,
             14 => Reason::Truncated,
             15 => Reason::Width,
             16 => Reason::Tag,

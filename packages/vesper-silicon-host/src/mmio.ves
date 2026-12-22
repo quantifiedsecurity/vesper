@@ -1,0 +1,632 @@
+// Access-typed registers and typestate peripherals on a software register
+// file. `SimBus` applies each field's SVD semantics to CPU reads and writes
+// (write-1-to-clear, read-to-clear, read-only bits ignored, ...); no real
+// memory-mapped I/O happens. A handle is bound from a register path and is
+// refused when the model's class disagrees with the handle's type. Each type
+// has only the operations that are hazard-free for its class: there is no
+// `modify` on a write-clear register and no plain `read` on a read-to-clear
+// one.
+use @vesper/silicon::{MmioReadResult, mmio_cpu_read, mmio_cpu_write};
+use self::error::{is_text, text_copy, text_of};
+use self::model::{DeviceModel, FieldAccess, RegisterClass, RegisterModel, access_code, class_code};
+
+const REGISTER_BYTE_MASK: u64 = 255;
+const U64_BITS: u32 = 64;
+
+pub enum BusError {
+    BusUnknownRegister(String),
+    // A handle used on a bus that does not have the register it was bound to.
+    BusForeignHandle(String),
+    BusAlreadyTaken(String),
+    BusMissingField {
+        register: String,
+        field: String,
+    },
+    BusClassMismatch {
+        register: String,
+        model: RegisterClass,
+        requested: RegisterClass,
+    },
+    BusValueOutOfRange {
+        register: String,
+        value: u64,
+    },
+    BusMaskNotWriteClear {
+        register: String,
+        mask: u64,
+    },
+}
+
+// One CPU access.
+pub copy struct BusAccess {
+    pub address: u64,
+    pub value: u64,
+    pub write: bool,
+}
+
+struct RegCell {
+    model: RegisterModel,
+    value: u64,
+}
+
+struct PathEntry {
+    path: String,
+    cell: u64,
+}
+
+// The software register file of one device. Registers that share an address
+// share a cell, which the last of them describes.
+pub struct SimBus {
+    paths: ChunkSeq[PathEntry],
+    cells: ChunkSeq[RegCell],
+    taken: ChunkSeq[String],
+    log: ChunkSeq[BusAccess],
+}
+
+fn str_text(in s: Str) -> String {
+    text_of(in s.as_bytes())
+}
+
+fn pairs_of(in model: RegisterModel) -> ChunkSeq[u64] {
+    let mut pairs: ChunkSeq[u64] = ChunkSeq::new();
+    for f in model.fields {
+        pairs.push(f.mask());
+        pairs.push(access_code(f.access));
+    }
+    pairs
+}
+
+impl SimBus {
+    pub fn new(in model: DeviceModel) -> SimBus {
+        let mut paths: ChunkSeq[PathEntry] = ChunkSeq::new();
+        let mut cells: ChunkSeq[RegCell] = ChunkSeq::new();
+        for p in model.peripherals {
+            for r in p.registers {
+                let cell = cell_at(in cells.as_slice(), r.address);
+                let value = r.reset_value & r.width_mask();
+                let replacement = RegCell { model: r.duplicate(), value };
+                if cell < cells.len() {
+                    let _ = cells.try_set(cell, sink replacement);
+                } else {
+                    cells.push(sink replacement);
+                }
+                set_path(inout paths, in r.path, cell);
+            }
+        }
+        SimBus { paths, cells, taken: ChunkSeq::new(), log: ChunkSeq::new() }
+    }
+
+    // The cell of the register `path`.
+    fn find(in self, path: Str) -> u64 eff [Fail[BusError]] {
+        for entry in self.paths {
+            if is_text(in entry.path, in path) {
+                return entry.cell;
+            }
+        }
+        Fail::raise(BusError::BusUnknownRegister(str_text(in path)))
+    }
+
+    fn value_at(in self, cell: u64) -> u64 {
+        match self.cells.try_get(cell) {
+            Option::Some(c) => c.value,
+            Option::None => 0,
+        }
+    }
+
+    fn set_value(inout self, cell: u64, value: u64) {
+        match self.cells.try_get_mut(cell) {
+            Option::Some(c) => c.value = value,
+            Option::None => {},
+        }
+    }
+
+    // The value without side effects (a debugger's view, not a CPU read).
+    pub fn peek(in self, path: Str) -> u64 eff [Fail[BusError]] {
+        self.value_at(self.find(path))
+    }
+
+    // The device hardware sets bits (a pending interrupt or a status).
+    pub fn hw_set(inout self, path: Str, bits: u64) -> () eff [Fail[BusError]] {
+        let cell = self.find(path);
+        let width = match self.cells.try_get(cell) {
+            Option::Some(c) => c.model.width_mask(),
+            Option::None => 0,
+        };
+        if (bits & ~width) != 0 {
+            Fail::raise(BusError::BusValueOutOfRange { register: str_text(in path), value: bits });
+        }
+        self.set_value(cell, self.value_at(cell) | bits);
+    }
+
+    // The device hardware clears bits.
+    pub fn hw_clear(inout self, path: Str, bits: u64) -> () eff [Fail[BusError]] {
+        let cell = self.find(path);
+        self.set_value(cell, self.value_at(cell) & ~bits);
+    }
+
+    // Every CPU access, in order.
+    pub fn log(in self) -> ChunkSeq[BusAccess] {
+        let mut all: ChunkSeq[BusAccess] = ChunkSeq::new();
+        all.extend(in self.log.as_slice());
+        all
+    }
+
+    fn cpu_read(inout self, address: u64) -> u64 {
+        let cell = cell_at(in self.cells.as_slice(), address);
+        let pairs: ChunkSeq[u64] = match self.cells.try_get(cell) {
+            Option::Some(c) => pairs_of(in c.model),
+            Option::None => ChunkSeq::new(),
+        };
+        let result: MmioReadResult = mmio_cpu_read(self.value_at(cell), in pairs.as_slice());
+        self.set_value(cell, result.next_val);
+        self.log.push(BusAccess { address, value: result.read_val, write: false });
+        result.read_val
+    }
+
+    fn cpu_write(inout self, address: u64, value: u64) {
+        let cell = cell_at(in self.cells.as_slice(), address);
+        let pairs: ChunkSeq[u64] = match self.cells.try_get(cell) {
+            Option::Some(c) => pairs_of(in c.model),
+            Option::None => ChunkSeq::new(),
+        };
+        let next = mmio_cpu_write(self.value_at(cell), value, in pairs.as_slice());
+        self.set_value(cell, next);
+        self.log.push(BusAccess { address, value, write: true });
+    }
+
+    pub fn is_taken(in self, name: Str) -> bool {
+        for t in self.taken {
+            if is_text(in t, in name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Claims the peripheral singleton `name`; a second claim fails. Generated
+    // peripheral structs call this from `take`.
+    pub fn claim_peripheral(inout self, name: Str) -> () eff [Fail[BusError]] {
+        if self.is_taken(name) {
+            Fail::raise(BusError::BusAlreadyTaken(str_text(in name)));
+        }
+        self.taken.push(str_text(in name));
+    }
+}
+
+fn cell_at(in cells: Slice[RegCell], address: u64) -> u64 {
+    let mut i: u64 = 0;
+    for c in cells {
+        if c.model.address == address {
+            return i;
+        }
+        i = i +% 1;
+    }
+    i
+}
+
+fn set_path(inout paths: ChunkSeq[PathEntry], in path: String, cell: u64) {
+    let mut i: u64 = 0;
+    let mut found = paths.len();
+    for entry in paths {
+        if entry.path.as_bytes().eq(in path.as_bytes()) {
+            found = i;
+        }
+        i = i +% 1;
+    }
+    let replacement = PathEntry { path: text_copy(in path), cell };
+    if found < paths.len() {
+        let _ = paths.try_set(found, sink replacement);
+    } else {
+        paths.push(sink replacement);
+    }
+}
+
+// What a typed handle keeps: where the register is and its model.
+struct Handle {
+    address: u64,
+    model: RegisterModel,
+}
+
+fn bind(in bus: SimBus, path: Str, requested: RegisterClass) -> Handle eff [Fail[BusError]] {
+    let cell = bus.find(path);
+    match bus.cells.try_get(cell) {
+        Option::Some(c) => {
+            let actual = c.model.class();
+            if class_code(actual) != class_code(requested) {
+                Fail::raise(
+                    BusError::BusClassMismatch {
+                        register: str_text(in path),
+                        model: actual,
+                        requested,
+                    },
+                );
+            }
+            Handle { address: c.model.address, model: c.model.duplicate() }
+        },
+        Option::None => Fail::raise(BusError::BusUnknownRegister(str_text(in path))),
+    }
+}
+
+// Whether two models describe one register: the same path, width and fields.
+fn same_register(in a: RegisterModel, in b: RegisterModel) -> bool {
+    if a.size_bits != b.size_bits || !a.path.as_bytes().eq(in b.path.as_bytes()) {
+        return false;
+    }
+    let ours = pairs_of(in a);
+    let theirs = pairs_of(in b);
+    if ours.len() != theirs.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    for word in ours {
+        if theirs.try_get(i) != Option::Some(word) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+impl Handle {
+    // The access class was checked at `bind`, and it holds only for a bus
+    // that has the same register at the address.
+    fn is_on(in self, in bus: SimBus) -> bool {
+        match bus.cells.try_get(cell_at(in bus.cells.as_slice(), self.address)) {
+            Option::Some(c) => same_register(in c.model, in self.model),
+            Option::None => false,
+        }
+    }
+
+    fn foreign(in self) -> BusError {
+        BusError::BusForeignHandle(text_copy(in self.model.path))
+    }
+
+    // Every access checks the bus it is given.
+    fn check(in self, in bus: SimBus) -> () eff [Fail[BusError]] {
+        if !self.is_on(in bus) {
+            Fail::raise(self.foreign());
+        }
+    }
+
+    fn load(in self, inout bus: SimBus) -> u64 eff [Fail[BusError]] {
+        self.check(in bus);
+        bus.cpu_read(self.address)
+    }
+
+    fn field(in self, name: Str) -> u64 eff [Fail[BusError]] {
+        match self.model.field_mask(name) {
+            Option::Some(mask) => mask,
+            Option::None => Fail::raise(
+                BusError::BusMissingField {
+                    register: text_copy(in self.model.path),
+                    field: str_text(in name),
+                },
+            ),
+        }
+    }
+
+    fn raw_write(in self, inout bus: SimBus, value: u64) -> () eff [Fail[BusError]] {
+        self.check(in bus);
+        if (value & ~self.model.width_mask()) != 0 {
+            Fail::raise(
+                BusError::BusValueOutOfRange { register: text_copy(in self.model.path), value },
+            );
+        }
+        bus.cpu_write(self.address, value);
+    }
+
+    // `reg = (reg & !clear) | set`, within the register's width.
+    fn modify(in self, inout bus: SimBus, clear: u64, set: u64) -> () eff [Fail[BusError]] {
+        self.check(in bus);
+        self.apply(inout bus, clear, set);
+    }
+
+    // `modify` on a bus already checked.
+    fn apply(in self, inout bus: SimBus, clear: u64, set: u64) {
+        let value = (bus.cpu_read(self.address) & ~clear) | set;
+        bus.cpu_write(self.address, value & self.model.width_mask());
+    }
+}
+
+pub struct RegReadOnly {
+    handle: Handle,
+}
+
+impl RegReadOnly {
+    pub fn bind(in bus: SimBus, path: Str) -> RegReadOnly eff [Fail[BusError]] {
+        RegReadOnly { handle: bind(in bus, path, RegisterClass::ClassReadOnly) }
+    }
+
+    pub fn field_mask(in self, name: Str) -> u64 eff [Fail[BusError]] {
+        self.handle.field(name)
+    }
+
+    pub fn read(in self, inout bus: SimBus) -> u64 eff [Fail[BusError]] {
+        self.handle.load(inout bus)
+    }
+}
+
+pub struct RegReadWrite {
+    handle: Handle,
+}
+
+impl RegReadWrite {
+    pub fn bind(in bus: SimBus, path: Str) -> RegReadWrite eff [Fail[BusError]] {
+        RegReadWrite { handle: bind(in bus, path, RegisterClass::ClassReadWrite) }
+    }
+
+    pub fn field_mask(in self, name: Str) -> u64 eff [Fail[BusError]] {
+        self.handle.field(name)
+    }
+
+    pub fn read(in self, inout bus: SimBus) -> u64 eff [Fail[BusError]] {
+        self.handle.load(inout bus)
+    }
+
+    pub fn write(in self, inout bus: SimBus, value: u64) -> () eff [Fail[BusError]] {
+        self.handle.raw_write(inout bus, value);
+    }
+
+    // Read, clear, set, write: the class has no write-clear or read-to-clear
+    // field.
+    pub fn modify(in self, inout bus: SimBus, clear: u64, set: u64) -> () eff [Fail[BusError]] {
+        self.handle.modify(inout bus, clear, set);
+    }
+}
+
+pub struct RegWriteOnly {
+    handle: Handle,
+}
+
+impl RegWriteOnly {
+    pub fn bind(in bus: SimBus, path: Str) -> RegWriteOnly eff [Fail[BusError]] {
+        RegWriteOnly { handle: bind(in bus, path, RegisterClass::ClassWriteOnly) }
+    }
+
+    pub fn field_mask(in self, name: Str) -> u64 eff [Fail[BusError]] {
+        self.handle.field(name)
+    }
+
+    pub fn write(in self, inout bus: SimBus, value: u64) -> () eff [Fail[BusError]] {
+        self.handle.raw_write(inout bus, value);
+    }
+}
+
+pub struct RegWriteClear {
+    handle: Handle,
+}
+
+impl RegWriteClear {
+    pub fn bind(in bus: SimBus, path: Str) -> RegWriteClear eff [Fail[BusError]] {
+        RegWriteClear { handle: bind(in bus, path, RegisterClass::ClassWriteClear) }
+    }
+
+    pub fn field_mask(in self, name: Str) -> u64 eff [Fail[BusError]] {
+        self.handle.field(name)
+    }
+
+    // Reading a write-clear status register has no side effect.
+    pub fn read(in self, inout bus: SimBus) -> u64 eff [Fail[BusError]] {
+        self.handle.load(inout bus)
+    }
+
+    // Acknowledges exactly `mask`. Write-clear bits outside it are written with
+    // their no-effect value (0 for W1C/W1T, 1 for W0C) and plain read/write
+    // bits keep their value, so concurrent pending bits survive.
+    pub fn write_clear_mask(in self, inout bus: SimBus, mask: u64) -> () eff [Fail[BusError]] {
+        let cleared = self.handle.model.mask_of(FieldAccess::AccWrite1ToClear);
+        if (mask & ~cleared) != 0 || mask == 0 {
+            Fail::raise(
+                BusError::BusMaskNotWriteClear {
+                    register: text_copy(in self.handle.model.path),
+                    mask,
+                },
+            );
+        }
+        let plain = self.handle.model.mask_of(FieldAccess::AccReadWrite);
+        let zero_clear = self.handle.model.mask_of(FieldAccess::AccWrite0ToClear);
+        let keep = if plain != 0 {
+            self.handle.load(inout bus) & plain
+        } else {
+            0
+        };
+        self.handle.raw_write(inout bus, keep | zero_clear | mask);
+    }
+}
+
+pub struct RegReadToClear {
+    handle: Handle,
+}
+
+impl RegReadToClear {
+    pub fn bind(in bus: SimBus, path: Str) -> RegReadToClear eff [Fail[BusError]] {
+        RegReadToClear { handle: bind(in bus, path, RegisterClass::ClassReadToClear) }
+    }
+
+    pub fn field_mask(in self, name: Str) -> u64 eff [Fail[BusError]] {
+        self.handle.field(name)
+    }
+
+    // The only read: the hardware clears the read-to-clear bits or performs
+    // the read side effect.
+    pub fn consume(in self, inout bus: SimBus) -> u64 eff [Fail[BusError]] {
+        self.handle.load(inout bus)
+    }
+}
+
+pub struct RegConsumeWrite {
+    handle: Handle,
+}
+
+impl RegConsumeWrite {
+    pub fn bind(in bus: SimBus, path: Str) -> RegConsumeWrite eff [Fail[BusError]] {
+        RegConsumeWrite { handle: bind(in bus, path, RegisterClass::ClassConsumeWrite) }
+    }
+
+    pub fn field_mask(in self, name: Str) -> u64 eff [Fail[BusError]] {
+        self.handle.field(name)
+    }
+
+    // The only read, with its side effect (a FIFO pop, a spinlock claim).
+    pub fn consume(in self, inout bus: SimBus) -> u64 eff [Fail[BusError]] {
+        self.handle.load(inout bus)
+    }
+
+    // A plain write (a FIFO push, a spinlock release).
+    pub fn write(in self, inout bus: SimBus, value: u64) -> () eff [Fail[BusError]] {
+        self.handle.raw_write(inout bus, value);
+    }
+}
+
+pub enum SpiError {
+    SpiBus(BusError),
+    SpiInvalidBaud(u64),
+    SpiByteOutOfRange(u64),
+    SpiTxNotEmpty,
+    SpiRxEmpty,
+}
+
+// The registers and field masks of one SPI: `CR1` (SPE, MSTR, BR), `SR` (TXE,
+// RXNE) and `DR`.
+struct SpiRegs {
+    name: String,
+    cr1: RegReadWrite,
+    sr: RegWriteClear,
+    dr: RegReadWrite,
+    spe: u64,
+    mstr: u64,
+    br: u64,
+    txe: u64,
+    rxne: u64,
+}
+
+// A disabled SPI singleton.
+pub struct SpiDisabled {
+    regs: SpiRegs,
+}
+
+// An SPI singleton configured as master.
+pub struct SpiMaster {
+    regs: SpiRegs,
+}
+
+pub enum SpiStart {
+    SpiStarted(SpiMaster),
+    SpiRefused {
+        spi: SpiDisabled,
+        error: SpiError,
+    },
+}
+
+fn spi_regs(in bus: SimBus, name: Str) -> SpiRegs eff [Fail[BusError]] {
+    let cr1_path = register_path(name, ".CR1");
+    let sr_path = register_path(name, ".SR");
+    let dr_path = register_path(name, ".DR");
+    let cr1 = RegReadWrite::bind(in bus, cr1_path.as_str());
+    let sr = RegWriteClear::bind(in bus, sr_path.as_str());
+    let dr = RegReadWrite::bind(in bus, dr_path.as_str());
+    let spe = cr1.field_mask("SPE");
+    let mstr = cr1.field_mask("MSTR");
+    let br = cr1.field_mask("BR");
+    let txe = sr.field_mask("TXE");
+    let rxne = sr.field_mask("RXNE");
+    SpiRegs { name: str_text(in name), cr1, sr, dr, spe, mstr, br, txe, rxne }
+}
+
+fn register_path(name: Str, suffix: Str) -> String {
+    let mut path = str_text(in name);
+    path.push_str(in suffix);
+    path
+}
+
+impl SpiDisabled {
+    // Takes the singleton `name` (such as `SPI1`) from `bus`. A second take of
+    // the same peripheral fails. The peripheral is disabled at reset.
+    pub fn take(inout bus: SimBus, name: Str) -> SpiDisabled eff [Fail[BusError]] {
+        if bus.is_taken(name) {
+            Fail::raise(BusError::BusAlreadyTaken(str_text(in name)));
+        }
+        let regs = spi_regs(in bus, name);
+        bus.claim_peripheral(name);
+        SpiDisabled { regs }
+    }
+
+    pub fn name(in self) -> String {
+        text_copy(in self.regs.name)
+    }
+
+    // Configures master mode with baud divider `2^(div+1)` and enables the
+    // peripheral. A refusal hands the disabled singleton back.
+    pub fn into_master(sink self, inout bus: SimBus, div: u64) -> SpiStart {
+        let mask = self.regs.br;
+        let shift = trailing_zeros_u64(mask);
+        // The divider is compared before the shift, which drops high bits.
+        if shift >= U64_BITS || div > wrapping_shr_u64(mask, shift) {
+            return SpiStart::SpiRefused { spi: self, error: SpiError::SpiInvalidBaud(div) };
+        }
+        let br = wrapping_shl_u64(div, shift);
+        if !self.regs.cr1.handle.is_on(in bus) {
+            let error = SpiError::SpiBus(self.regs.cr1.handle.foreign());
+            return SpiStart::SpiRefused { spi: self, error };
+        }
+        self.regs.cr1.handle.apply(inout bus, mask | self.regs.spe, self.regs.mstr | br);
+        self.regs.cr1.handle.apply(inout bus, 0, self.regs.spe);
+        let SpiDisabled { regs } = self;
+        SpiStart::SpiStarted(SpiMaster { regs })
+    }
+}
+
+impl SpiMaster {
+    pub fn name(in self) -> String {
+        text_copy(in self.regs.name)
+    }
+
+    // Exchanges one byte: needs TXE, writes `DR`, then needs RXNE and reads
+    // `DR`.
+    pub fn transfer(inout self, inout bus: SimBus, byte: u64) -> u64 eff [Fail[SpiError]] {
+        if byte > REGISTER_BYTE_MASK {
+            Fail::raise(SpiError::SpiByteOutOfRange(byte));
+        }
+        if (self.read_status(inout bus) & self.regs.txe) == 0 {
+            Fail::raise(SpiError::SpiTxNotEmpty);
+        }
+        self.write_data(inout bus, byte);
+        if (self.read_status(inout bus) & self.regs.rxne) == 0 {
+            Fail::raise(SpiError::SpiRxEmpty);
+        }
+        self.read_data(inout bus) & REGISTER_BYTE_MASK
+    }
+
+    fn read_status(in self, inout bus: SimBus) -> u64 eff [Fail[SpiError]] {
+        handle Fail[BusError] in {
+            self.regs.sr.read(inout bus)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(SpiError::SpiBus(e)),
+        }
+    }
+
+    fn read_data(in self, inout bus: SimBus) -> u64 eff [Fail[SpiError]] {
+        handle Fail[BusError] in {
+            self.regs.dr.read(inout bus)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(SpiError::SpiBus(e)),
+        }
+    }
+
+    fn write_data(inout self, inout bus: SimBus, byte: u64) -> () eff [Fail[SpiError]] {
+        handle Fail[BusError] in {
+            self.regs.dr.write(inout bus, byte)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(SpiError::SpiBus(e)),
+        }
+    }
+
+    pub fn disable(sink self, inout bus: SimBus) -> SpiDisabled eff [Fail[BusError]] {
+        self.regs.cr1.modify(inout bus, self.regs.spe, 0);
+        let SpiMaster { regs } = self;
+        SpiDisabled { regs }
+    }
+}

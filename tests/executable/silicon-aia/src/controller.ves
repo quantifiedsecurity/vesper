@@ -1,0 +1,294 @@
+// The operations of a script on the controller model, in M-mode on hart 0 of
+// the platform that QEMU's devicetree of the board describes.
+use @vesper/silicon-host::intc::{IntcError, IntcHandle, Privilege};
+use @vesper/silicon-host::error::DtbError;
+use @vesper/silicon-host::ledger::Ledger;
+use @vesper/silicon-host::platform::{Platform, from_dtb, requester_id};
+use @vesper/silicon-host::riscv::{IntcHandlers, IrqEvent, RiscvIntc};
+use self::script::{
+    Board,
+    OP_EDU_INIT,
+    OP_EDU_MSI,
+    OP_GUEST_PENDING,
+    OP_HGEIE_READ,
+    OP_HGEIE_WRITE,
+    OP_HGEIP,
+    OP_M_CLAIM,
+    OP_M_READ,
+    OP_M_TOPEI,
+    OP_M_WRITE,
+    OP_PENDING,
+    OP_READ,
+    OP_S_CLAIM,
+    OP_S_READ,
+    OP_S_TOPEI,
+    OP_S_WRITE,
+    OP_UART_ENABLE,
+    OP_VGEIN,
+    OP_VS_CLAIM,
+    OP_VS_READ,
+    OP_VS_TOPEI,
+    OP_VS_WRITE,
+    OP_WRITE,
+    Op,
+    Script,
+};
+
+const APLIC_DTB: Str = include_str("data/qemu-riscv64-virt-aplic.dtb.hex");
+const IMSIC_DTB: Str = include_str("data/qemu-riscv64-virt-aplic-imsic.dtb.hex");
+const GUESTS_DTB: Str = include_str("data/qemu-riscv64-virt-aplic-imsic-guests.dtb.hex");
+
+// What an operation that traps on QEMU (mcause 2) prints.
+pub const FAULT: u64 = 0xfa17000000000002;
+// No operation prints this: the model answered a PCI MSI inconsistently.
+const INCONSISTENT: u64 = 0xbad0bad0bad0bad0;
+const GUEST_FILES: u64 = 2;
+// One more than this is zero.
+const HUGE_LIMIT: u64 = 0xffffffffffffffff;
+const LEDGER_ID: u32 = 1;
+const UART: Str = "/soc/serial@10000000";
+const UART_RAISE_BIT: u64 = 2;
+const PCI_HOST: Str = "/soc/pci@30000000";
+const PARENT_IMSIC: Str = "/soc/imsics@28000000";
+// `edu` is 00:01.0.
+const EDU_DEVICE: u64 = 1;
+const EDU_REQUESTER: u64 = 8;
+// The MSI capability's message data is 16 bits wide.
+const MSI_DATA_MASK: u64 = 0xffff;
+const MEIP_SHIFT: u32 = 11;
+const SEIP_SHIFT: u32 = 9;
+
+// What one operation reads, if it reads at all.
+copy struct Answer {
+    reads: bool,
+    value: u64,
+}
+
+fn nothing() -> Answer {
+    Answer { reads: false, value: 0 }
+}
+
+fn read(value: u64) -> Answer {
+    Answer { reads: true, value }
+}
+
+// The controllers deliver to no installed routine.
+struct Idle {
+    services: u64,
+}
+
+impl IntcHandlers for Idle {
+    fn service(inout self, inout intc: IntcHandle, in event: IrqEvent) {
+        self.services = self.services +% 1;
+    }
+}
+
+fn nibble(c: u8) -> u8 {
+    if c >= b'0' && c <= b'9' {
+        c -% b'0'
+    } else {
+        c -% b'a' +% 10
+    }
+}
+
+fn unhex(in text: Str) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let mut high: u8 = 0;
+    let mut half = false;
+    for c in text.as_bytes() {
+        if c == b'\n' {
+            continue;
+        }
+        if half {
+            bytes.push(high *% 16 +% nibble(c));
+        } else {
+            high = nibble(c);
+        }
+        half = !half;
+    }
+    bytes
+}
+
+fn blob_of(board: Board) -> ChunkSeq[u8] {
+    match board {
+        Board::BoardAplic => unhex(in APLIC_DTB),
+        Board::BoardImsic => unhex(in IMSIC_DTB),
+        _ => unhex(in GUESTS_DTB),
+    }
+}
+
+fn has_guest_files(board: Board) -> bool {
+    match board {
+        Board::BoardGuests => true,
+        Board::BoardGuestsEdu => true,
+        _ => false,
+    }
+}
+
+fn edu_msi(inout intc: RiscvIntc, inout idle: Idle, address: u64, data: u64) -> Answer
+    eff [Fail[IntcError], Fail[DtbError]] {
+    let rid = requester_id(0, EDU_DEVICE, 0);
+    let msi = intc.pci_msi_write(inout idle, PCI_HOST, rid, address, data & MSI_DATA_MASK);
+    let parent = match msi.imsic {
+        Option::Some(node) => node.as_bytes().eq(in PARENT_IMSIC.as_bytes()),
+        Option::None => false,
+    };
+    if msi.device_id == EDU_REQUESTER && msi.in_parent == parent {
+        nothing()
+    } else {
+        read(INCONSISTENT)
+    }
+}
+
+fn step(inout intc: RiscvIntc, inout idle: Idle, op: Op) -> Answer
+    eff [Fail[IntcError], Fail[DtbError]] {
+    let m = Privilege::IntcMachine;
+    let s = Privilege::IntcSupervisor;
+    let kind = op.kind;
+    if kind == OP_WRITE {
+        intc.write32(inout idle, op.a, op.b);
+        nothing()
+    } else if kind == OP_READ {
+        read(intc.read32(inout idle, op.a))
+    } else if kind == OP_UART_ENABLE {
+        let line = intc.set_device_line(inout idle, UART, op.a & UART_RAISE_BIT != 0);
+        nothing()
+    } else if kind == OP_M_WRITE {
+        intc.imsic_csr_write(inout idle, 0, m, op.a, op.b);
+        nothing()
+    } else if kind == OP_M_READ {
+        read(intc.intc.imsic_csr_read(0, m, op.a))
+    } else if kind == OP_M_TOPEI {
+        read(intc.intc.topei(0, m))
+    } else if kind == OP_M_CLAIM {
+        read(intc.claim_topei(inout idle, 0, m))
+    } else if kind == OP_S_WRITE {
+        intc.imsic_csr_write(inout idle, 0, s, op.a, op.b);
+        nothing()
+    } else if kind == OP_S_READ {
+        read(intc.intc.imsic_csr_read(0, s, op.a))
+    } else if kind == OP_S_TOPEI {
+        read(intc.intc.topei(0, s))
+    } else if kind == OP_S_CLAIM {
+        read(intc.claim_topei(inout idle, 0, s))
+    } else if kind == OP_PENDING {
+        let machine = if intc.external_level(0, m.external()) {
+            1u64 <<% MEIP_SHIFT
+        } else {
+            0
+        };
+        let supervisor = if intc.external_level(0, s.external()) {
+            1u64 <<% SEIP_SHIFT
+        } else {
+            0
+        };
+        read(machine | supervisor)
+    } else if kind == OP_VGEIN {
+        intc.set_vgein(inout idle, 0, op.a);
+        nothing()
+    } else if kind == OP_HGEIE_WRITE {
+        intc.set_hgeie(inout idle, 0, op.a);
+        nothing()
+    } else if kind == OP_HGEIE_READ {
+        read(intc.intc.hgeie(0))
+    } else if kind == OP_HGEIP {
+        read(intc.intc.hgeip(0))
+    } else if kind == OP_VS_WRITE {
+        intc.vs_imsic_csr_write(inout idle, 0, op.a, op.b);
+        nothing()
+    } else if kind == OP_VS_READ {
+        read(intc.intc.vs_imsic_csr_read(0, op.a))
+    } else if kind == OP_VS_TOPEI {
+        read(intc.intc.vstopei(0))
+    } else if kind == OP_VS_CLAIM {
+        read(intc.claim_vstopei(inout idle, 0))
+    } else if kind == OP_GUEST_PENDING {
+        read(intc.intc.hyp_pending(0))
+    } else if kind == OP_EDU_INIT {
+        // Setting up `edu` itself changes nothing on the model.
+        nothing()
+    } else if kind == OP_EDU_MSI {
+        edu_msi(inout intc, inout idle, op.a, op.b)
+    } else {
+        read(INCONSISTENT)
+    }
+}
+
+fn answered(inout intc: RiscvIntc, inout idle: Idle, op: Op) -> Answer {
+    handle Fail[DtbError] in {
+        handle Fail[IntcError] in {
+            step(inout intc, inout idle, op)
+        } with {
+            return a => a,
+            raise(e, k) => read(FAULT)
+        }
+    } with {
+        return a => a,
+        raise(e, k) => read(INCONSISTENT)
+    }
+}
+
+fn run(inout intc: RiscvIntc, in script: Script) -> ChunkSeq[u64] eff [Fail[IntcError]] {
+    let mut idle = Idle { services: 0 };
+    if has_guest_files(script.board) {
+        intc.limit_guest_files(inout idle, GUEST_FILES);
+    }
+    let mut values: ChunkSeq[u64] = ChunkSeq::new();
+    for op in script.ops {
+        let answer = answered(inout intc, inout idle, op);
+        if answer.reads {
+            values.push(answer.value);
+        }
+    }
+    values
+}
+
+fn failed() -> ChunkSeq[u64] {
+    let mut values: ChunkSeq[u64] = ChunkSeq::new();
+    values.push(INCONSISTENT);
+    values
+}
+
+// Whether limiting the guest files to the largest number is refused, on a
+// board that has any.
+pub fn refuses_huge_limit(board: Board) -> bool {
+    if !has_guest_files(board) {
+        return true;
+    }
+    let blob = blob_of(board);
+    handle Fail[DtbError] in {
+        let platform = from_dtb(in blob.as_slice());
+        handle Fail[IntcError] in {
+            let mut ledger = Ledger::new(LEDGER_ID);
+            let mut intc = RiscvIntc::new(sink platform, Privilege::IntcMachine, inout ledger);
+            let mut idle = Idle { services: 0 };
+            intc.limit_guest_files(inout idle, HUGE_LIMIT);
+            false
+        } with {
+            return refused => refused,
+            raise(e, k) => true
+        }
+    } with {
+        return refused => refused,
+        raise(e, k) => false
+    }
+}
+
+// What the reading operations of `script` answer on the model.
+pub fn answers(in script: Script) -> ChunkSeq[u64] {
+    let blob = blob_of(script.board);
+    handle Fail[DtbError] in {
+        let platform = from_dtb(in blob.as_slice());
+        handle Fail[IntcError] in {
+            let mut ledger = Ledger::new(LEDGER_ID);
+            let mut intc = RiscvIntc::new(sink platform, Privilege::IntcMachine, inout ledger);
+            run(inout intc, in script)
+        } with {
+            return values => values,
+            raise(e, k) => failed()
+        }
+    } with {
+        return values => values,
+        raise(e, k) => failed()
+    }
+}

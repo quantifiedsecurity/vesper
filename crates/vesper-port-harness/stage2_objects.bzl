@@ -26,7 +26,6 @@ STAGE2_OBJECTS = [
     "h3",
     "hybrid_native_backend",
     "ignis",
-    "silicon",
     "kit",
     "pilot",
     "port_build",

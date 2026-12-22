@@ -1,0 +1,1129 @@
+// The RISC-V interrupt controllers as software sees them from a register
+// window: the PLICs, APLIC domains, IMSIC files and CLINT/ACLINT blocks of a
+// devicetree, kept in the fabric of @vesper/silicon, with the records of what
+// was delivered. `IntcHandle` is what a service routine holds; `RiscvIntc`
+// (`riscv.ves`) adds the harts and runs the routines.
+//
+// Wires enter the root APLIC domain and reach the domain a source is
+// delegated to. MSIs that MSI-mode domains forward, and those devices write,
+// set pending bits in the IMSIC file at the written address. Each S-level
+// file is followed by guest files `1..=GEILEN`, and `vsireg`/`vstopei` reach
+// the file `hstatus.VGEIN` names. A change made through the handle is seen by
+// the harts at the next `RiscvIntc` operation.
+use @vesper/silicon::{
+    Fabric,
+    IntcFault,
+    AiaFault,
+    Msi,
+    fabric_add_aplic,
+    fabric_add_clint,
+    fabric_add_imsic,
+    fabric_add_plic,
+    fabric_claim_vstopei,
+    fabric_clear_ssip,
+    fabric_deliver_msi,
+    fabric_file_claim,
+    fabric_file_eidelivery,
+    fabric_file_external,
+    fabric_file_csr_read,
+    fabric_file_csr_write,
+    fabric_file_is_pending,
+    fabric_file_topei,
+    fabric_files_len,
+    fabric_geilen,
+    fabric_hart_mtime,
+    fabric_hgeie,
+    fabric_hgeip,
+    fabric_imsic_file,
+    fabric_level,
+    fabric_link_aplic,
+    fabric_new,
+    fabric_aplic_count,
+    fabric_plic_count,
+    fabric_read32,
+    fabric_set_hgeie,
+    fabric_set_vgein,
+    fabric_set_wire,
+    fabric_settle,
+    fabric_vgein,
+    fabric_vs_csr_read,
+    fabric_vs_csr_write,
+    fabric_vstopei,
+    fabric_write32,
+};
+use self::error::{DtbError, error_text, push_dec, push_quoted, push_text, text_copy};
+use self::platform::{Arch, ClintKind, HartTarget, Platform, Trigger, trigger_name};
+
+// Interrupt causes: the supervisor, virtual-supervisor and machine lines of
+// `mip`, and the supervisor guest external interrupt.
+pub const SSIP: u64 = 1;
+pub const MSIP: u64 = 3;
+pub const MTIP: u64 = 7;
+pub const EXT_SUPERVISOR: u64 = 9;
+pub const VSEIP: u64 = 10;
+pub const MEIP: u64 = 11;
+pub const SGEIP: u64 = 12;
+// Largest GEILEN on RV64 (`hgeip` bits 63:1).
+pub const MAX_GEILEN: u64 = 63;
+// Most handler runs for one delivery before the level is declared a storm.
+pub const STORM_BUDGET: u64 = 64;
+// Most PLIC contexts the specification's register map has room for.
+pub const PLIC_MAX_CONTEXTS: u64 = 15872;
+// Largest PLIC priority / threshold value (3 implemented bits).
+pub const PLIC_MAX_PRIORITY: u64 = 7;
+// Bytes of one 32-bit MMIO register.
+pub const REG_BYTES: u64 = 4;
+// The `hstatus.VGEIN` field.
+const HSTATUS_VGEIN: u64 = 0x3f;
+const WORD_BITS: u32 = 32;
+// Bits of an IMSIC route key that hold the file number.
+const IMSIC_FILE_BITS: u32 = 16;
+const LOW_WORD: u64 = 0xffffffff;
+// The fabric's "no index".
+pub const NO_INDEX: u64 = 0xffffffffffffffff;
+// A hart target is `hart << 32 | cause`, with this cause when the tree marks
+// the output unused.
+const NO_CAUSE: u64 = 0xffffffff;
+
+// IMSIC interrupt-file registers: `eip` and `eie` hold 64 identities every
+// second register number.
+pub const ISEL_EIDELIVERY: u64 = 0x70;
+pub const EIDELIVERY_ON: u64 = 1;
+const EIDELIVERY_EXTERNAL: u64 = 0x40000000;
+pub const ISEL_EIP0: u64 = 0x80;
+pub const ISEL_EIE0: u64 = 0xc0;
+pub const IMSIC_IDS_PER_WORD: u64 = 64;
+pub const IMSIC_ISELS_PER_WORD: u64 = 2;
+const U64_ONES: u64 = 0xffffffffffffffff;
+
+// The controller kinds of the fabric's wires and claims.
+pub const FABRIC_PLIC: u64 = 0;
+pub const FABRIC_APLIC: u64 = 1;
+pub const FABRIC_IMSIC: u64 = 2;
+
+// The privilege the modelled software runs at.
+pub copy enum Privilege {
+    IntcMachine,
+    IntcSupervisor,
+}
+
+impl Privilege {
+    pub fn external(self) -> u64 {
+        match self {
+            Privilege::IntcMachine => MEIP,
+            Privilege::IntcSupervisor => EXT_SUPERVISOR,
+        }
+    }
+
+    pub fn software(self) -> u64 {
+        match self {
+            Privilege::IntcMachine => MSIP,
+            Privilege::IntcSupervisor => SSIP,
+        }
+    }
+}
+
+pub enum IntcError {
+    // The platform is not RISC-V.
+    IeNotRiscv(Arch),
+    IeNoPlic,
+    IeNoSuchHart(u64),
+    // The hart has no PLIC context (or APLIC IDC) for this privilege's
+    // external cause on the device's controller.
+    IeNoContext {
+        hart: u64,
+        cause: u64,
+    },
+    // No CLINT/ACLINT output reaches this hart with this cause.
+    IeNoLocalSource {
+        hart: u64,
+        cause: u64,
+    },
+    // The supervisor timer is not described by a devicetree.
+    IeTimerNeedsMachineMode,
+    IeNoSuchSource(u64),
+    IePriorityTooHigh(u64),
+    IeTooManyContexts(u64),
+    // The PLIC `reg` window is smaller than its contexts need.
+    IeWindowTooSmall {
+        size: u64,
+        needed: u64,
+    },
+    // No modelled register at this address (or not for this width).
+    IeUnmapped(u64),
+    IeMisaligned(u64),
+    // A write to a read-only register (PLIC pending bits).
+    IeReadOnly(u64),
+    // A device is not wired to a PLIC or APLIC.
+    IeNotOnPlic(String),
+    // The controller cannot take this trigger type (an edge on a one-cell
+    // PLIC, both edges, or an unspecified type on an APLIC source).
+    IeUnsupportedTrigger {
+        device: String,
+        trigger: Trigger,
+    },
+    // The source is not active in the APLIC domain this privilege drives.
+    IeNotDelegated {
+        domain: String,
+        source: u64,
+    },
+    // The hart has no IMSIC interrupt file at this privilege.
+    IeNoImsic {
+        hart: u64,
+        cause: u64,
+    },
+    // Every identity of the hart's IMSIC file is allocated.
+    IeNoFreeIdentity(u64),
+    // The IMSIC files' addresses cannot be expressed with the binding's index
+    // fields, as the APLIC's MSI address configuration needs.
+    IeImsicLayout {
+        imsic: String,
+        detail: String,
+    },
+    // `hstatus.VGEIN` is not the number of an implemented guest file of the
+    // hart, so `vsiselect`/`vsireg` and `vstopei` are illegal instructions.
+    IeNoGuestFile {
+        hart: u64,
+        vgein: u64,
+    },
+    // A guest file number outside `1..=GEILEN`.
+    IeNoSuchGuest {
+        hart: u64,
+        guest: u64,
+    },
+    // The hart's IMSIC file at this level delivers its own interrupts, so a
+    // direct APLIC IDC or PLIC context cannot reach the hart until software
+    // selects `eidelivery` = 0x40000000.
+    IeImsicOwnsLevel {
+        hart: u64,
+        cause: u64,
+    },
+    // Guest external interrupts need the software to run in S-mode.
+    IeGuestNeedsSupervisor,
+    // A PCI MSI resolved to a controller that is not one of the IMSICs.
+    IeMsiController(String),
+    IeBadIselect(u64),
+    IeBadIdCount(u64),
+    IeBadSourceCount(u64),
+    IeAiaWindowTooSmall {
+        size: u64,
+        needed: u64,
+    },
+    IeNoDeliveryMode(String),
+    IeDtb(DtbError),
+}
+
+fn arch_name(arch: Arch) -> Str {
+    match arch {
+        Arch::ArchX86_64 => "X86_64",
+        Arch::ArchAarch64 => "Aarch64",
+        Arch::ArchRiscv64 => "Riscv64",
+    }
+}
+
+fn push_number(inout acc: String, name: Str, x: u64) {
+    push_text(inout acc, in name);
+    push_text(inout acc, in "(");
+    push_dec(inout acc, x);
+    push_text(inout acc, in ")");
+}
+
+fn push_pair(inout acc: String, name: Str, first: Str, a: u64, second: Str, b: u64) {
+    push_text(inout acc, in name);
+    push_text(inout acc, in " { ");
+    push_text(inout acc, in first);
+    push_text(inout acc, in ": ");
+    push_dec(inout acc, a);
+    push_text(inout acc, in ", ");
+    push_text(inout acc, in second);
+    push_text(inout acc, in ": ");
+    push_dec(inout acc, b);
+    push_text(inout acc, in " }");
+}
+
+fn push_field(inout acc: String, name: Str, field: Str, x: u64) {
+    push_text(inout acc, in name);
+    push_text(inout acc, in " { ");
+    push_text(inout acc, in field);
+    push_text(inout acc, in ": ");
+    push_dec(inout acc, x);
+    push_text(inout acc, in " }");
+}
+
+fn push_named(inout acc: String, name: Str, field: Str, value: Str) {
+    push_text(inout acc, in name);
+    push_text(inout acc, in " { ");
+    push_text(inout acc, in field);
+    push_text(inout acc, in ": ");
+    push_quoted(inout acc, in value.as_bytes());
+}
+
+impl IntcError {
+    pub fn message(in self) -> String {
+        let mut s = String::new();
+        match self {
+            IntcError::IeNotRiscv(arch) => {
+                push_text(inout s, in "NotRiscv(");
+                push_text(inout s, in arch_name(arch));
+                push_text(inout s, in ")");
+            },
+            IntcError::IeNoPlic => push_text(inout s, in "NoPlic"),
+            IntcError::IeNoSuchHart(h) => push_number(inout s, "NoSuchHart", h),
+            IntcError::IeNoContext { hart, cause } => {
+                push_pair(inout s, "NoContext", "hart", hart, "cause", cause)
+            },
+            IntcError::IeNoLocalSource { hart, cause } => {
+                push_pair(inout s, "NoLocalSource", "hart", hart, "cause", cause)
+            },
+            IntcError::IeTimerNeedsMachineMode => push_text(inout s, in "TimerNeedsMachineMode"),
+            IntcError::IeNoSuchSource(x) => push_number(inout s, "NoSuchSource", x),
+            IntcError::IePriorityTooHigh(x) => push_number(inout s, "PriorityTooHigh", x),
+            IntcError::IeTooManyContexts(x) => push_number(inout s, "TooManyContexts", x),
+            IntcError::IeWindowTooSmall { size, needed } => {
+                push_pair(inout s, "WindowTooSmall", "size", size, "needed", needed)
+            },
+            IntcError::IeUnmapped(addr) => push_field(inout s, "Unmapped", "addr", addr),
+            IntcError::IeMisaligned(addr) => push_field(inout s, "Misaligned", "addr", addr),
+            IntcError::IeReadOnly(addr) => push_field(inout s, "ReadOnly", "addr", addr),
+            IntcError::IeNotOnPlic(device) => {
+                push_named(inout s, "NotOnPlic", "device", device.as_str());
+                push_text(inout s, in " }");
+            },
+            IntcError::IeUnsupportedTrigger { device, trigger } => {
+                push_named(inout s, "UnsupportedTrigger", "device", device.as_str());
+                push_text(inout s, in ", trigger: ");
+                push_text(inout s, in trigger_name(trigger));
+                push_text(inout s, in " }");
+            },
+            IntcError::IeNotDelegated { domain, source } => {
+                push_named(inout s, "NotDelegated", "domain", domain.as_str());
+                push_text(inout s, in ", source: ");
+                push_dec(inout s, source);
+                push_text(inout s, in " }");
+            },
+            IntcError::IeNoImsic { hart, cause } => {
+                push_pair(inout s, "NoImsic", "hart", hart, "cause", cause)
+            },
+            IntcError::IeNoFreeIdentity(hart) => {
+                push_field(inout s, "NoFreeIdentity", "hart", hart)
+            },
+            IntcError::IeImsicLayout { imsic, detail } => {
+                push_named(inout s, "ImsicLayout", "imsic", imsic.as_str());
+                push_text(inout s, in ", detail: ");
+                push_quoted(inout s, in detail.as_bytes());
+                push_text(inout s, in " }");
+            },
+            IntcError::IeNoGuestFile { hart, vgein } => {
+                push_pair(inout s, "NoGuestFile", "hart", hart, "vgein", vgein)
+            },
+            IntcError::IeNoSuchGuest { hart, guest } => {
+                push_pair(inout s, "NoSuchGuest", "hart", hart, "guest", guest)
+            },
+            IntcError::IeImsicOwnsLevel { hart, cause } => {
+                push_pair(inout s, "ImsicOwnsLevel", "hart", hart, "cause", cause)
+            },
+            IntcError::IeGuestNeedsSupervisor => push_text(inout s, in "GuestNeedsSupervisor"),
+            IntcError::IeMsiController(controller) => {
+                push_named(inout s, "MsiControllerNotModelled", "controller", controller.as_str());
+                push_text(inout s, in " }");
+            },
+            IntcError::IeBadIselect(x) => push_number(inout s, "Aia(BadIselect", x),
+            IntcError::IeBadIdCount(x) => push_number(inout s, "Aia(BadIdCount", x),
+            IntcError::IeBadSourceCount(x) => push_number(inout s, "Aia(BadSourceCount", x),
+            IntcError::IeAiaWindowTooSmall { size, needed } => {
+                push_pair(inout s, "Aia(WindowTooSmall", "size", size, "needed", needed)
+            },
+            IntcError::IeNoDeliveryMode(domain) => {
+                push_named(inout s, "Aia(NoDeliveryMode", "domain", domain.as_str());
+                push_text(inout s, in " }");
+            },
+            IntcError::IeDtb(e) => {
+                push_text(inout s, in "Dtb(");
+                let text = error_text(in e);
+                push_text(inout s, in text.as_str());
+            },
+        }
+        match self {
+            IntcError::IeBadIselect(_)
+            | IntcError::IeBadIdCount(_)
+            | IntcError::IeBadSourceCount(_)
+            | IntcError::IeAiaWindowTooSmall { size: _, needed: _ }
+            | IntcError::IeNoDeliveryMode(_)
+            | IntcError::IeDtb(_) => push_text(inout s, in ")"),
+            _ => {},
+        }
+        s
+    }
+}
+
+pub fn lift_fault(f: IntcFault) -> IntcError {
+    match f {
+        IntcFault::Unmapped(addr) => IntcError::IeUnmapped(addr),
+        IntcFault::Misaligned(addr) => IntcError::IeMisaligned(addr),
+        IntcFault::ReadOnly(addr) => IntcError::IeReadOnly(addr),
+        IntcFault::NoSuchSource(s) => IntcError::IeNoSuchSource(s),
+        IntcFault::TooManyContexts(n) => IntcError::IeTooManyContexts(n),
+        IntcFault::WindowTooSmall { size, needed } => IntcError::IeWindowTooSmall { size, needed },
+        IntcFault::NoGuestFile { hart, vgein } => IntcError::IeNoGuestFile { hart, vgein },
+        IntcFault::Aia(a) => match a {
+            AiaFault::Unmapped(addr) => IntcError::IeUnmapped(addr),
+            AiaFault::Misaligned(addr) => IntcError::IeMisaligned(addr),
+            AiaFault::BadIselect(x) => IntcError::IeBadIselect(x),
+            AiaFault::BadIdCount(x) => IntcError::IeBadIdCount(x),
+            AiaFault::BadSourceCount(x) => IntcError::IeBadSourceCount(x),
+            AiaFault::WindowTooSmall { size, needed } => {
+                IntcError::IeAiaWindowTooSmall { size, needed }
+            },
+            AiaFault::NoDeliveryMode => IntcError::IeNoDeliveryMode(String::new()),
+        },
+    }
+}
+
+// One delivered interrupt. `source` is the PLIC or APLIC source of an
+// external interrupt (the IMSIC identity of an MSI no APLIC source sent),
+// else the cause.
+pub copy struct Delivery {
+    pub hart: u64,
+    pub cause: u64,
+    pub source: u64,
+}
+
+// The controller an external interrupt came from: an index into the
+// platform's PLICs or APLIC domains, or an IMSIC and its file.
+pub copy enum Ctl {
+    LinePlic(u64),
+    LineAplic(u64),
+    LineImsic {
+        imsic: u64,
+        file: u64,
+    },
+}
+
+// A controller as one word, to compare and to look up routes.
+pub fn ctl_key(ctl: Ctl) -> u64 {
+    match ctl {
+        Ctl::LinePlic(p) => (FABRIC_PLIC <<% WORD_BITS) | p,
+        Ctl::LineAplic(d) => (FABRIC_APLIC <<% WORD_BITS) | d,
+        Ctl::LineImsic { imsic, file } => {
+            (FABRIC_IMSIC <<% WORD_BITS) | (imsic <<% IMSIC_FILE_BITS) | file
+        },
+    }
+}
+
+// One external delivery, with the controller and number it was claimed from.
+pub struct ExternalDelivery {
+    pub hart: u64,
+    pub cause: u64,
+    // Devicetree path of the PLIC (`plic@<base>`), APLIC domain or IMSIC.
+    pub controller: String,
+    // The PLIC/APLIC source, or the IMSIC identity.
+    pub number: u64,
+    // For an IMSIC identity that an APLIC source forwards: that source.
+    pub source: Option[u64],
+}
+
+// Deliveries that did nothing useful.
+pub copy struct IntcStats {
+    // A delivery found the level already low, or a claim returned 0.
+    pub spurious: u64,
+    // The level stayed high for `STORM_BUDGET` handler runs.
+    pub storms: u64,
+    // A claimed source had no service routine; it was completed unhandled.
+    pub unhandled: u64,
+}
+
+// One VS-level external interrupt claimed through `vstopei`.
+pub copy struct GuestDelivery {
+    pub hart: u64,
+    pub guest: u64,
+    pub id: u64,
+}
+
+// One PCI MSI write and where it went.
+pub struct PciMsi {
+    // Requester ID (`bus << 8 | device << 3 | function`).
+    pub rid: u64,
+    // The ID the MSI controller sees (`msi-map` output).
+    pub device_id: u64,
+    pub controller: String,
+    // The bus address the function wrote and the CPU address it reached.
+    pub bus_addr: u64,
+    pub cpu_addr: u64,
+    pub data: u64,
+    // The IMSIC, hart and guest file (0 is the hart's own) it landed in;
+    // none for an APLIC `setipnum_le`.
+    pub imsic: Option[String],
+    pub hart: Option[u64],
+    pub guest: Option[u64],
+    // Whether it landed in a file of `controller`. Without an IOMMU a
+    // function can reach any interrupt file.
+    pub in_parent: bool,
+}
+
+pub copy struct HartCause {
+    pub hart: u64,
+    pub cause: u64,
+}
+
+// What an enabled cause of a hart runs.
+pub const RUN_EXTERNAL: u64 = 0;
+pub const RUN_LOCAL: u64 = 1;
+pub const RUN_GUEST: u64 = 2;
+
+pub copy struct Enabled {
+    pub hart: u64,
+    pub cause: u64,
+    pub run: u64,
+    // The local routine's token.
+    pub token: u64,
+}
+
+// The APLIC source that forwards identity `id` of IMSIC `b`, file `k`.
+pub copy struct Forward {
+    pub b: u64,
+    pub k: u64,
+    pub id: u64,
+    pub domain: u64,
+    pub source: u64,
+}
+
+// A hart target as the fabric's word.
+pub fn target_word(t: HartTarget) -> u64 {
+    let cause = match t.cause {
+        Option::Some(c) => c,
+        Option::None => NO_CAUSE,
+    };
+    (t.hart <<% WORD_BITS) | cause
+}
+
+pub fn want_word(hart: u64, cause: u64) -> u64 {
+    (hart <<% WORD_BITS) | cause
+}
+
+fn high_of(word: u64) -> u64 {
+    word >> WORD_BITS
+}
+
+fn low_of(word: u64) -> u64 {
+    word & LOW_WORD
+}
+
+fn clint_code(kind: ClintKind) -> u64 {
+    match kind {
+        ClintKind::ClintSifive => 0,
+        ClintKind::ClintMswi => 1,
+        ClintKind::ClintSswi => 2,
+        ClintKind::ClintMtimer => 3,
+    }
+}
+
+fn words_of(in targets: ChunkSeq[HartTarget]) -> ChunkSeq[u64] {
+    let mut copied: ChunkSeq[u64] = ChunkSeq::new();
+    for t in targets.as_slice() {
+        copied.push(target_word(t));
+    }
+    copied
+}
+
+// Whether a PLIC context or a direct APLIC IDC reaches the target.
+fn wired(in platform: Platform, word: u64) -> bool {
+    let mut found = false;
+    for i in 0..platform.plics.len() {
+        match platform.plics.try_get(i) {
+            Option::Some(p) => {
+                for t in p.contexts.as_slice() {
+                    if target_word(t) == word {
+                        found = true;
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..platform.aplics.len() {
+        match platform.aplics.try_get(i) {
+            Option::Some(a) => {
+                for t in a.idcs.as_slice() {
+                    if target_word(t) == word {
+                        found = true;
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    found
+}
+
+fn add_plic(inout f: Fabric, base: u64, size: u64, ndev: u64, in contexts: ChunkSeq[HartTarget])
+    eff [Fail[IntcError]] {
+    let words = words_of(in contexts);
+    handle Fail[IntcFault] in {
+        fabric_add_plic(inout f, base, size, ndev, in words.as_slice())
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(lift_fault(e)),
+    }
+}
+
+fn add_imsic(
+    inout f: Fabric,
+    gib: u64,
+    ids: u64,
+    in targets: ChunkSeq[u64],
+    in files: ChunkSeq[u64],
+    in external: ChunkSeq[bool],
+) eff [Fail[IntcError]] {
+    handle Fail[IntcFault] in {
+        fabric_add_imsic(
+            inout f,
+            gib,
+            ids,
+            in targets.as_slice(),
+            in files.as_slice(),
+            in external.as_slice(),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(lift_fault(e)),
+    }
+}
+
+// The fault of adding the domain at `path`, which a missing delivery mode
+// names.
+fn domain_fault(f: IntcFault, in path: String) -> IntcError {
+    match f {
+        IntcFault::Aia(a) => match a {
+            AiaFault::NoDeliveryMode => IntcError::IeNoDeliveryMode(text_copy(in path)),
+            _ => lift_fault(f),
+        },
+        _ => lift_fault(f),
+    }
+}
+
+// The index of the APLIC domain at `path`.
+pub fn aplic_index(in platform: Platform, in path: String) -> u64 {
+    for i in 0..platform.aplics.len() {
+        match platform.aplics.try_get(i) {
+            Option::Some(a) => {
+                if a.path.as_bytes().eq(in path.as_bytes()) {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NO_INDEX
+}
+
+fn add_aplics(inout f: Fabric, in platform: Platform) eff [Fail[IntcError]] {
+    for i in 0..platform.aplics.len() {
+        match platform.aplics.try_get(i) {
+            Option::Some(a) => {
+                let idcs = words_of(in a.idcs);
+                let msi = match a.msi_parent {
+                    Option::Some(_) => true,
+                    Option::None => false,
+                };
+                let root = match a.parent {
+                    Option::Some(_) => false,
+                    Option::None => true,
+                };
+                // The root domain is M-level; its descendants are S-level.
+                handle Fail[IntcFault] in {
+                    fabric_add_aplic(
+                        inout f,
+                        a.base,
+                        a.size,
+                        a.sources,
+                        in idcs.as_slice(),
+                        msi,
+                        root,
+                        !root,
+                        a.children.len(),
+                    )
+                } with {
+                    return v => v,
+                    raise(e, _) => Fail::raise(domain_fault(e, in a.path)),
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// The domain indexes of the children of domain `d` that are modelled.
+fn child_indexes(in platform: Platform, d: u64) -> ChunkSeq[u64] {
+    let mut children: ChunkSeq[u64] = ChunkSeq::new();
+    match platform.aplics.try_get(d) {
+        Option::Some(a) => {
+            for c in 0..a.children.len() {
+                match a.children.try_get(c) {
+                    Option::Some(path) => {
+                        let index = aplic_index(in platform, in path);
+                        if index != NO_INDEX {
+                            children.push(index);
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+        },
+        Option::None => {},
+    }
+    children
+}
+
+fn link_aplics(inout f: Fabric, in platform: Platform) {
+    for i in 0..platform.aplics.len() {
+        match platform.aplics.try_get(i) {
+            Option::Some(a) => {
+                let parent = match a.parent {
+                    Option::Some(p) => aplic_index(in platform, in p),
+                    Option::None => NO_INDEX,
+                };
+                let children = child_indexes(in platform, i);
+                fabric_link_aplic(inout f, i, parent, in children.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn wired_flags(in platform: Platform, in targets: ChunkSeq[u64]) -> ChunkSeq[bool] {
+    let mut flags: ChunkSeq[bool] = ChunkSeq::new();
+    for t in targets.as_slice() {
+        flags.push(wired(in platform, t));
+    }
+    flags
+}
+
+// The base of each register window of CLINT block `i`.
+fn region_bases(in platform: Platform, i: u64) -> ChunkSeq[u64] {
+    let mut bases: ChunkSeq[u64] = ChunkSeq::new();
+    match platform.clints.try_get(i) {
+        Option::Some(c) => {
+            for r in c.regs.as_slice() {
+                bases.push(r.base);
+            }
+        },
+        Option::None => {},
+    }
+    bases
+}
+
+fn region_sizes(in platform: Platform, i: u64) -> ChunkSeq[u64] {
+    let mut sizes: ChunkSeq[u64] = ChunkSeq::new();
+    match platform.clints.try_get(i) {
+        Option::Some(c) => {
+            for r in c.regs.as_slice() {
+                sizes.push(r.size);
+            }
+        },
+        Option::None => {},
+    }
+    sizes
+}
+
+// The controllers of `platform`, in reset state.
+pub fn build_fabric(in platform: Platform) -> Fabric eff [Fail[IntcError]] {
+    let mut f = fabric_new();
+    for i in 0..platform.plics.len() {
+        match platform.plics.try_get(i) {
+            Option::Some(p) => add_plic(inout f, p.base, p.size, p.ndev, in p.contexts),
+            Option::None => {},
+        }
+    }
+    // A file whose hart and level a PLIC context or a direct APLIC IDC also
+    // reaches supports `eidelivery` = 0x40000000; guest files never do
+    // (AIA §3.8.1).
+    for i in 0..platform.imsics.len() {
+        match platform.imsics.try_get(i) {
+            Option::Some(m) => {
+                let targets = words_of(in m.targets);
+                let external = wired_flags(in platform, in targets);
+                add_imsic(inout f, m.guest_index_bits, m.ids, in targets, in m.files, in external);
+            },
+            Option::None => {},
+        }
+    }
+    add_aplics(inout f, in platform);
+    link_aplics(inout f, in platform);
+    for i in 0..platform.clints.len() {
+        match platform.clints.try_get(i) {
+            Option::Some(c) => {
+                let bases = region_bases(in platform, i);
+                let sizes = region_sizes(in platform, i);
+                let targets = words_of(in c.targets);
+                fabric_add_clint(
+                    inout f,
+                    clint_code(c.kind),
+                    in bases.as_slice(),
+                    in sizes.as_slice(),
+                    in targets.as_slice(),
+                );
+            },
+            Option::None => {},
+        }
+    }
+    f
+}
+
+// The controllers and the records of what they delivered.
+pub struct IntcHandle {
+    pub fabric: Fabric,
+    pub platform: Platform,
+    // Allocated-identity records are kept by `riscv.ves`; `forwards` is read
+    // when a claim completes.
+    pub forwards: ChunkSeq[Forward],
+    pub asserted: ChunkSeq[HartCause],
+    pub enabled: ChunkSeq[Enabled],
+    pub log: ChunkSeq[Delivery],
+    pub ext_log: ChunkSeq[ExternalDelivery],
+    pub stats: IntcStats,
+    pub guest_log: ChunkSeq[GuestDelivery],
+    pub pci_log: ChunkSeq[PciMsi],
+}
+
+impl IntcHandle {
+    pub fn new(sink platform: Platform) -> IntcHandle eff [Fail[IntcError]] {
+        let fabric = build_fabric(in platform);
+        IntcHandle {
+            fabric,
+            platform,
+            forwards: ChunkSeq::new(),
+            asserted: ChunkSeq::new(),
+            enabled: ChunkSeq::new(),
+            log: ChunkSeq::new(),
+            ext_log: ChunkSeq::new(),
+            stats: IntcStats { spurious: 0, storms: 0, unhandled: 0 },
+            guest_log: ChunkSeq::new(),
+            pci_log: ChunkSeq::new(),
+        }
+    }
+
+    // A 32-bit read. A read of a claim register claims.
+    pub fn read32(inout self.{fabric}, addr: u64) -> u64 eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_read32(inout self.fabric, addr)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    pub fn write32(inout self.{fabric}, addr: u64, v: u64) -> () eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_write32(inout self.fabric, addr, v & LOW_WORD)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    // A 64-bit access as two 32-bit ones, low word first.
+    pub fn write64(inout self.{fabric}, addr: u64, v: u64) -> () eff [Fail[IntcError]] {
+        self.write32(addr, v & LOW_WORD);
+        self.write32(addr +% REG_BYTES, v >> WORD_BITS);
+    }
+
+    pub fn read64(inout self.{fabric}, addr: u64) -> u64 eff [Fail[IntcError]] {
+        let lo = self.read32(addr);
+        let hi = self.read32(addr +% REG_BYTES);
+        lo | (hi <<% WORD_BITS)
+    }
+
+    fn drive(inout self.{fabric}, kind: u64, index: u64, src: u64, high: bool) -> ()
+        eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_set_wire(inout self.fabric, kind, index, src, high)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    // The device drives source `src` of the first PLIC or, without a PLIC, of
+    // the first APLIC domain tree.
+    pub fn set_line(inout self.{fabric}, src: u64, high: bool) -> () eff [Fail[IntcError]] {
+        if fabric_plic_count(in self.fabric) != 0 {
+            self.drive(FABRIC_PLIC, 0, src, high);
+        } else if fabric_aplic_count(in self.fabric) != 0 {
+            self.drive(FABRIC_APLIC, 0, src, high);
+        } else {
+            Fail::raise(IntcError::IeNoPlic);
+        }
+    }
+
+    // The device drives source `src` of controller `ctl`.
+    pub fn set_controller_line(inout self.{fabric}, ctl: Ctl, src: u64, high: bool) -> ()
+        eff [Fail[IntcError]] {
+        match ctl {
+            Ctl::LinePlic(p) => {
+                if p >= fabric_plic_count(in self.fabric) {
+                    Fail::raise(IntcError::IeNoPlic);
+                }
+                self.drive(FABRIC_PLIC, p, src, high);
+            },
+            Ctl::LineAplic(d) => {
+                if d >= fabric_aplic_count(in self.fabric) {
+                    Fail::raise(IntcError::IeNoPlic);
+                }
+                self.drive(FABRIC_APLIC, d, src, high);
+            },
+            Ctl::LineImsic { imsic, file } => Fail::raise(IntcError::IeNoSuchSource(src)),
+        }
+    }
+
+    // A 32-bit write of `data` to `addr` by a bus master, without the fabric
+    // settling after it.
+    pub fn deliver_msi(inout self.{fabric}, addr: u64, data: u64) -> () eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_deliver_msi(inout self.fabric, addr, data)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    // A bus master writes `data` to `addr`: an MSI to an IMSIC file or an
+    // APLIC's `setipnum_le`.
+    pub fn msi_write(inout self.{fabric}, addr: u64, data: u64) -> () eff [Fail[IntcError]] {
+        if (addr % REG_BYTES) != 0 {
+            Fail::raise(IntcError::IeMisaligned(addr));
+        }
+        self.deliver_msi(addr, data);
+        fabric_settle(inout self.fabric);
+    }
+
+    // The MTIME that `hart`'s timer compares against (0 if it has none).
+    pub fn mtime(in self, hart: u64) -> u64 {
+        fabric_hart_mtime(in self.fabric, hart)
+    }
+
+    // Software writing `sip.SSIP = 0`.
+    pub fn clear_ssip(inout self.{fabric}, hart: u64) {
+        fabric_clear_ssip(inout self.fabric, hart)
+    }
+
+    // The IMSIC and file of `(hart, cause)`, as `b << 32 | k`.
+    fn file_word(in self, hart: u64, cause: u64) -> u64 eff [Fail[IntcError]] {
+        let word = fabric_imsic_file(in self.fabric, want_word(hart, cause));
+        if word == NO_INDEX {
+            Fail::raise(IntcError::IeNoImsic { hart, cause });
+        }
+        word
+    }
+
+    pub fn csr_read(in self, b: u64, k: u64, g: u64, isel: u64) -> u64 eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_file_csr_read(in self.fabric, b, k, g, isel)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    pub fn csr_write(inout self.{fabric}, b: u64, k: u64, g: u64, isel: u64, v: u64) -> ()
+        eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_file_csr_write(inout self.fabric, b, k, g, isel, v)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    pub fn count_spurious(inout self.{stats.spurious}) {
+        self.stats.spurious = self.stats.spurious +% 1;
+    }
+
+    pub fn count_storm(inout self.{stats.storms}) {
+        self.stats.storms = self.stats.storms +% 1;
+    }
+
+    pub fn count_unhandled(inout self.{stats.unhandled}) {
+        self.stats.unhandled = self.stats.unhandled +% 1;
+    }
+
+    // Records what `(hart, cause)` runs, keeping the causes in order.
+    pub fn enable_cause(inout self.{enabled}, entry: Enabled) {
+        let mut kept: ChunkSeq[Enabled] = ChunkSeq::new();
+        let mut placed = false;
+        for e in self.enabled.as_slice() {
+            let same = e.hart == entry.hart && e.cause == entry.cause;
+            let after = e.hart > entry.hart || (e.hart == entry.hart && e.cause > entry.cause);
+            if !placed && (same || after) {
+                kept.push(entry);
+                placed = true;
+            }
+            if !same {
+                kept.push(e);
+            }
+        }
+        if !placed {
+            kept.push(entry);
+        }
+        self.enabled = kept;
+    }
+
+    // Before a direct APLIC IDC or PLIC context serves `hart` at `cause`: if
+    // the hart has an IMSIC file at that level, select `eidelivery` =
+    // 0x40000000, unless the file is delivering its own MSIs.
+    pub fn select_wired_delivery(inout self.{fabric}, hart: u64, cause: u64) -> ()
+        eff [Fail[IntcError]] {
+        let word = fabric_imsic_file(in self.fabric, want_word(hart, cause));
+        if word == NO_INDEX {
+            return;
+        }
+        let b = word >> WORD_BITS;
+        let k = word & LOW_WORD;
+        if fabric_file_eidelivery(in self.fabric, b, k) == EIDELIVERY_ON
+            || !fabric_file_external(in self.fabric, b, k)
+        {
+            Fail::raise(IntcError::IeImsicOwnsLevel { hart, cause });
+        }
+        self.csr_write(b, k, 0, ISEL_EIDELIVERY, EIDELIVERY_EXTERNAL);
+    }
+
+    // Clears the enable and pending bits of identity `id` of file `(b, k)`.
+    pub fn clear_identity(inout self, b: u64, k: u64, id: u64) -> () eff [Fail[IntcError]] {
+        let others = (1u64 <<% wrapping_u32(id % IMSIC_IDS_PER_WORD)) ^ U64_ONES;
+        let word = IMSIC_ISELS_PER_WORD *% (id / IMSIC_IDS_PER_WORD);
+        for first in 0..2 {
+            let isel = if first == 0 {
+                ISEL_EIE0 +% word
+            } else {
+                ISEL_EIP0 +% word
+            };
+            let v = self.csr_read(b, k, 0, isel);
+            self.csr_write(b, k, 0, isel, v & others);
+        }
+    }
+
+    // `*ireg` read of `hart`'s IMSIC file at `level` (`miselect`/`mireg` for
+    // M, `siselect`/`sireg` for S).
+    pub fn imsic_csr_read(in self, hart: u64, level: Privilege, isel: u64) -> u64
+        eff [Fail[IntcError]] {
+        let word = self.file_word(hart, level.external());
+        self.csr_read(high_of(word), low_of(word), 0, isel)
+    }
+
+    pub fn imsic_csr_write(inout self, hart: u64, level: Privilege, isel: u64, v: u64) -> ()
+        eff [Fail[IntcError]] {
+        let word = self.file_word(hart, level.external());
+        self.csr_write(high_of(word), low_of(word), 0, isel, v);
+    }
+
+    // `*topei` read.
+    pub fn topei(in self, hart: u64, level: Privilege) -> u64 eff [Fail[IntcError]] {
+        let word = self.file_word(hart, level.external());
+        fabric_file_topei(in self.fabric, high_of(word), low_of(word), 0)
+    }
+
+    // `csrrw rd, *topei, x0`: claims the top identity.
+    pub fn claim_topei(inout self, hart: u64, level: Privilege) -> u64 eff [Fail[IntcError]] {
+        let word = self.file_word(hart, level.external());
+        fabric_file_claim(inout self.fabric, high_of(word), low_of(word), 0)
+    }
+
+    // GEILEN of `hart`: the number of guest interrupt files after its S-level
+    // IMSIC file, or 0.
+    pub fn geilen(in self, hart: u64) -> u64 {
+        fabric_geilen(in self.fabric, hart)
+    }
+
+    // `hstatus.VGEIN`, stored as written; accesses check that it names an
+    // implemented guest file.
+    pub fn vgein(in self, hart: u64) -> u64 {
+        fabric_vgein(in self.fabric, hart)
+    }
+
+    pub fn set_vgein(inout self.{fabric}, hart: u64, vgein: u64) {
+        fabric_set_vgein(inout self.fabric, hart, vgein & HSTATUS_VGEIN)
+    }
+
+    // `hgeie`: bits `GEILEN:1` are writable and the rest read zero.
+    pub fn hgeie(in self, hart: u64) -> u64 {
+        fabric_hgeie(in self.fabric, hart)
+    }
+
+    pub fn set_hgeie(inout self.{fabric}, hart: u64, v: u64) {
+        let n = fabric_geilen(in self.fabric, hart);
+        let mask = ((1u64 <<% wrapping_u32(n)) -% 1) <<% 1u32;
+        fabric_set_hgeie(inout self.fabric, hart, v & mask)
+    }
+
+    // `hgeip`: bit `g` is set while guest file `g` signals an interrupt.
+    pub fn hgeip(in self, hart: u64) -> u64 {
+        fabric_hgeip(in self.fabric, hart)
+    }
+
+    // The H-extension bits of `mip`: SGEIP (`hgeip & hgeie != 0`) and VSEIP
+    // (`hgeip` bit VGEIN). `hvip.VSEIP` is not modelled.
+    pub fn hyp_pending(in self, hart: u64) -> u64 {
+        let guest = if fabric_level(in self.fabric, hart, SGEIP) {
+            1u64 <<% wrapping_u32(SGEIP)
+        } else {
+            0
+        };
+        let virtual = if fabric_level(in self.fabric, hart, VSEIP) {
+            1u64 <<% wrapping_u32(VSEIP)
+        } else {
+            0
+        };
+        guest | virtual
+    }
+
+    // `vsiselect = isel; vsireg` read: the guest file VGEIN selects.
+    pub fn vs_imsic_csr_read(in self, hart: u64, isel: u64) -> u64 eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_vs_csr_read(in self.fabric, hart, isel)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    pub fn vs_imsic_csr_write(inout self.{fabric}, hart: u64, isel: u64, v: u64) -> ()
+        eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_vs_csr_write(inout self.fabric, hart, isel, v)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    // `vstopei` read (from M or HS mode).
+    pub fn vstopei(in self, hart: u64) -> u64 eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_vstopei(in self.fabric, hart)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    // `csrrw rd, vstopei, x0`: the VS-level claim.
+    pub fn claim_vstopei(inout self.{fabric}, hart: u64) -> u64 eff [Fail[IntcError]] {
+        handle Fail[IntcFault] in {
+            fabric_claim_vstopei(inout self.fabric, hart)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(lift_fault(e)),
+        }
+    }
+
+    // Whether identity `id` is pending in guest file `guest` (1 and up) of
+    // `hart`'s S-level IMSIC.
+    pub fn guest_eip(in self, hart: u64, guest: u64, id: u64) -> bool eff [Fail[IntcError]] {
+        let word = self.file_word(hart, EXT_SUPERVISOR);
+        let b = high_of(word);
+        let k = low_of(word);
+        if guest == 0 || guest >= fabric_files_len(in self.fabric, b, k) {
+            Fail::raise(IntcError::IeNoImsic { hart, cause: EXT_SUPERVISOR });
+        }
+        fabric_file_is_pending(in self.fabric, b, k, guest, id)
+    }
+}

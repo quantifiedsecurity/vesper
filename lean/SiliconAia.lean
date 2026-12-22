@@ -45,14 +45,13 @@
   * `msi-map`: `mapId` as Linux's `of_map_id` matches entries;
     `mapId_sound`, `mapId_none` and `mapId_mask_idem`.
   * A concrete trace: `hypTrace` runs the hypervisor script of
-    `crates/vesper-silicon/tests/aia_qemu.rs` on this model, and
+    `tests/executable/silicon-aia` on this model, and
     `hypTrace_matches_qemu` checks by evaluation that it gives the values
-    QEMU 8.2.2 printed for that script (recorded in that test as
-    `HYPERVISOR_EXPECTED`).
+    QEMU 8.2.2 printed for that script (recorded in that test).
 
-  These are theorems about these models only. They are not proofs about the
-  Rust code in crates/vesper-silicon (checked by its tests against QEMU) or
-  about QEMU or any hardware.
+  These are theorems about these models only. They are not proofs about
+  `@vesper/silicon` (checked by its tests against QEMU) or about QEMU or any
+  hardware.
 -/
 
 namespace Vesper.Silicon.Aia
