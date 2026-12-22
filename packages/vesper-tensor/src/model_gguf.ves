@@ -42,6 +42,7 @@ use self::error::{
     SHAPE_TOKEN_EMBD,
 };
 use self::consts::{POINT, SPACE};
+use self::decimal::put_decimal;
 use self::gguf::{
     ALIGNMENT_KEY,
     DEFAULT_ALIGNMENT,
@@ -71,8 +72,8 @@ use self::model::{
     ROPE_BASE,
     RopeStyle,
 };
-use self::num::u64_zero;
-use self::safetensors_file::{f32_bytes, put_decimal};
+use self::num::{is_finite, u64_zero};
+use self::safetensors_file::f32_bytes;
 use self::store::{GGML_F32, VT_ARRAY, VT_FLOAT32, VT_FLOAT64};
 use self::text::utf8_ok;
 use self::tokenizer::{BOS, EOS, Tokenizer, new_tokenizer};
@@ -232,8 +233,7 @@ pub fn expect_norm(in values: ChunkSeq[f32], n: u64, code: u32)
         Fail::raise(TensorError::BadShape(code));
     }
     for i in 0..values.len() {
-        // Zero for a finite value, NaN for an infinity or a NaN.
-        if values[i] - values[i] != 0.0 {
+        if !is_finite(values[i]) {
             Fail::raise(TensorError::NotFinite);
         }
     }
@@ -254,8 +254,7 @@ fn layer_norm(
 }
 
 // The rows of the token embedding, whose dims are `[width, vocabulary]`.
-fn embedding_vocab(in g: Gguf) -> u64
-    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+fn embedding_vocab(in g: Gguf) -> u64 eff [Fail[RuntimeError], Fail[TensorError]] {
     let found = g.tensor(in TOKEN_EMBD.as_bytes());
     let at = match found {
         Some(i) => i,
@@ -432,7 +431,7 @@ fn put_count(inout entries: Metadata, in key: Slice[u8], value: u64) {
     entries.add(in key, MetaValue::MetaU32(wrapping_u32(value)));
 }
 
-fn config_metadata(config: Config) -> Metadata eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+fn config_metadata(config: Config) -> Metadata eff [Fail[RuntimeError]] {
     let mut entries = metadata();
     let mut architecture = ChunkSeq::new[u8]();
     architecture.extend(in ARCHITECTURE.as_bytes());
@@ -451,7 +450,7 @@ fn config_metadata(config: Config) -> Metadata eff [Fail[ArithOverflow], Fail[Ru
 }
 
 // `piece` with every space written as U+2581.
-fn marked(in piece: Slice[u8]) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+fn marked(in piece: Slice[u8]) -> ChunkSeq[u8] eff [Fail[RuntimeError]] {
     let mut r#out = ChunkSeq::with_capacity[u8](piece.len());
     for i in u64_zero()..piece.len() {
         if piece[i] == SPACE {
@@ -464,7 +463,7 @@ fn marked(in piece: Slice[u8]) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[Ru
 }
 
 // Whether `WORD_MARK` starts at `at`.
-fn mark_at(in piece: Slice[u8], at: u64) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+fn mark_at(in piece: Slice[u8], at: u64) -> bool eff [Fail[ArithOverflow]] {
     at + WORD_MARK_BYTES <= piece.len()
         && piece[at..at + WORD_MARK_BYTES].eq(in WORD_MARK.as_bytes())
 }
@@ -519,7 +518,7 @@ fn plain_name(name: Str) -> ChunkSeq[u8] {
 }
 
 fn matrix_tensor(sink name: ChunkSeq[u8], in m: Matrix, in file: Slice[u8]) -> TensorData
-    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Fail[ArithOverflow], Fail[TensorError]] {
     let mut dims = ChunkSeq::new[u64]();
     dims.push(m.cols());
     dims.push(m.rows());
@@ -622,8 +621,7 @@ fn array_len(in g: Gguf, in key: Slice[u8]) -> u64
 }
 
 // Element `i` of the score array, a float.
-fn score_at(in g: Gguf, at: u64, i: u64) -> f32
-    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+fn score_at(in g: Gguf, at: u64, i: u64) -> f32 eff [Fail[RuntimeError], Fail[TensorError]] {
     let mut bits: u64 = 0;
     let mut wide: u64 = VT_ARRAY;
     match g.metadata.values.try_get(at) {
@@ -671,10 +669,10 @@ pub fn tokenizer_from_gguf(in g: Gguf) -> Tokenizer
                 MetaStrings(items) => {
                     let token = items.copy_at(i);
                     let score = score_at(in g, scores_at, i);
-                    if score - score != 0.0 {
+                    if !is_finite(score) {
                         Fail::raise(TensorError::NotFinite);
                     }
-                    if token.len() == 0 {
+                    if token.is_empty() {
                         Fail::raise(TensorError::BadBytes(BYTES_EMPTY_GGUF_TOKEN));
                     }
                     let piece = unmarked(in token.as_slice());

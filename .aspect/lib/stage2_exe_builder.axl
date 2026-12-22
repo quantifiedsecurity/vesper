@@ -42,6 +42,9 @@ _REQUEST = "request"
 _PHASES = ["walk", "inline-input", "inline", "inline-apply", "hoist", "facts", "main", "object"]
 _MAIN = "main"
 _OBJECT = "object"
+# Not a phase of the object: the request, unoptimized, and every definition of
+# it that has no body plan, in one run.
+_REFUSALS = "refusals"
 # Files a phase has consumed, which can be hundreds of MiB, by the phase.
 _CONSUMED = {"inline": ".inline", "inline-apply": ".words", "main": ".facts"}
 # Every file the phases park beside the object.
@@ -208,15 +211,9 @@ def plan_from_guest(text: str) -> str:
             fail("Malformed link plan line: " + line)
     return plan
 
-def build_object(ctx: TaskContext, runtime: str, builder: str, root: str, package: str, target: str, object: str) -> str:
-    """Build `package`'s object for `target` at `object`; return its link plan.
-
-    `root` is a tree of regular files holding `package` (relative to it) and
-    its dependencies, all absolute paths as are the others. The plan is `lib
-    <name> <s|d>` and `obj <path>` lines, with paths relative to `root`, so
-    another machine with the same tree can link the object. Fails with the
-    exe builder's own text when it declines the package.
-    """
+def _job(ctx: TaskContext, runtime: str, builder: str, root: str, package: str, target: str, object: str) -> dict:
+    """What the runs of the exe builder for one object share: a fresh scratch
+    directory beside `object`, and the builder compiled once into it."""
     serial = ctx.std.env.var(_SERIAL_ENV)
     options = ["-O", "memory-reservation=" + str(_RESERVATION_BYTES)]
     if serial != None:
@@ -245,7 +242,7 @@ def build_object(ctx: TaskContext, runtime: str, builder: str, root: str, packag
             options = options + _PRECOMPILED_FLAGS
         else:
             ctx.std.io.stderr.write("the exe builder was not precompiled, running it as is\n")
-    job = {
+    return {
         "runtime": runtime,
         "options": options,
         "builder": builder,
@@ -256,6 +253,33 @@ def build_object(ctx: TaskContext, runtime: str, builder: str, root: str, packag
         "name": name,
         "object": scratch + "/" + name,
     }
+
+def find_refusals(ctx: TaskContext, runtime: str, builder: str, root: str, package: str, target: str, work: str) -> str:
+    """Why the exe builder would refuse `package` for `target`; "" if it would not.
+
+    One run of the builder's `refusals` phase: the front end, the library IR
+    pipeline and an unoptimized plan of every definition, without making any
+    code. `root` is as in `build_object`, and `work` a directory of the
+    caller's for the scratch files.
+    """
+    job = _job(ctx, runtime, builder, root, package, target, work + "/check.o")
+    outcome = _run(ctx, job, _REFUSALS)
+    if outcome["reason"] == _OBJECT_BUILT:
+        return ""
+    if not outcome["error"].strip():
+        fail("the exe builder declined %s without saying why (object reason %d)" % (package, outcome["reason"]))
+    return outcome["error"].strip()
+
+def build_object(ctx: TaskContext, runtime: str, builder: str, root: str, package: str, target: str, object: str) -> str:
+    """Build `package`'s object for `target` at `object`; return its link plan.
+
+    `root` is a tree of regular files holding `package` (relative to it) and
+    its dependencies, all absolute paths as are the others. The plan is `lib
+    <name> <s|d>` and `obj <path>` lines, with paths relative to `root`, so
+    another machine with the same tree can link the object. Fails with the
+    exe builder's own text when it declines the package.
+    """
+    job = _job(ctx, runtime, builder, root, package, target, object)
     # Resetting the guest heap does not return its committed pages to
     # Wasmtime, so the front end and each native phase get a process each.
     outcome = _run(ctx, job, _REQUEST)

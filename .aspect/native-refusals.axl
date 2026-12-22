@@ -1,0 +1,42 @@
+"""Whether the exe builder would still build a package, without building it.
+
+The shipped compiler's object takes over an hour. The exe builder's
+`refusals` phase plans every definition of the package unoptimized and makes
+no code, which is enough to see the definitions it has no plan for and the
+programs its front end or library IR pipeline declines.
+"""
+
+load("./lib/bazel_exec.axl", "executable")
+load("./lib/process.axl", "root_path")
+load("./lib/stage2_exe_builder.axl", "find_refusals", "host_target")
+
+_BUILDER = "//:exe_builder"
+_WASMTIME = "@wasmtime//:wasmtime"
+_SHIPPED_PACKAGE = "packages/vesper-cli"
+
+def _check(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    package = ctx.args.package or _SHIPPED_PACKAGE
+    target = ctx.args.target or host_target(ctx)
+    builder = root_path(ctx.std.env.current_dir(), ctx.args.builder) if ctx.args.builder else executable(ctx, root, _BUILDER)
+    wasmtime = executable(ctx, root, _WASMTIME)
+    work = ctx.std.fs.mkdtemp(prefix = "vesper-refusals-")
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(work))
+    refusals = find_refusals(ctx, wasmtime, builder, root, package, target, work)
+    if refusals:
+        ctx.std.io.stderr.write("The native build refuses %s for %s:\n%s\n" % (package, target, refusals))
+        return 1
+    ctx.std.io.stdout.write("The native build refuses no definition of %s for %s\n" % (package, target))
+    return 0
+
+check_native_build = task(
+    kind = "check-native-build",
+    group = ["ci"],
+    summary = "List what the native build would refuse, without building the package",
+    implementation = _check,
+    args = {
+        "package": args.string(default = "", description = "Package directory below the workspace (default: packages/vesper-cli)."),
+        "target": args.string(default = "", description = "Target triple (default: this host's)."),
+        "builder": args.string(default = "", description = "An exe builder .wasm to use in place of building //:exe_builder."),
+    },
+)

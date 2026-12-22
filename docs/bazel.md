@@ -41,6 +41,30 @@ into it. Port actions fail if the raw builder declines under
 `VESPER_STAGE2_BACKEND=sh7`. `aspect ci check-sh7-compiler` verifies that no
 stage reaches a Cranelift package.
 
+### Checking that the compiler still builds
+
+`//:vesper_shipped_compiler` takes more than an hour to build, and its native
+build refuses some definitions that `vesper check` accepts. This check finds
+them in about 10 minutes, using about 10 GiB of memory on 4 cores:
+
+```sh
+aspect ci check-native-build
+```
+
+It builds `//:exe_builder` and runs its `refusals` phase over
+`packages/vesper-cli`. It fails with the builder's own messages: a program the
+front end or the library IR pipeline declines (such as a type with no native
+layout), and every definition with no body plan. `--target` checks another
+triple and `--package` another executable package.
+
+The phase plans without optimization and makes no code, which has two limits:
+
+- It is stricter than the shipped build in places: indexing a slice or
+  `get` on a sequence can plan only with optimization. Write such a definition
+  with `try_get` or a loop over the elements.
+- It does not see what only optimization or code emission finds, such as a
+  failing optimization pass or a branch out of range.
+
 Tests that run Lean use `VESPER_LEAN` when it is set. Give it the real binary
 (`VESPER_LEAN=$(elan which lean) bazel test //...`), because Bazel runs tests
 with a temporary `HOME` where the elan proxy cannot find its toolchains.

@@ -1,8 +1,8 @@
 // Hugging Face `LlamaForCausalLM` safetensors checkpoints, with `rotate_half`
 // RoPE and the hyperparameters of `config.json` under `vesper.*` keys of
 // `__metadata__`.
-use self::decimal::{format_f32, parse_f32};
-use self::consts::{DECIMAL, DIGIT_0, DIGIT_9, PLUS, POINT};
+use self::decimal::{parse_f32, put_decimal};
+use self::consts::{DECIMAL, DIGIT_0, DIGIT_9, F32_BYTES, PLUS, POINT};
 use self::error::{
     BYTES_SAFETENSORS_FLOAT_METADATA,
     BYTES_SAFETENSORS_HYPERPARAMETERS,
@@ -39,9 +39,7 @@ use self::safetensors_file::{
     SCALE_SUFFIX,
     SafeTensors,
     StData,
-    StMetadata,
     f32_bytes,
-    put_decimal,
     st_metadata,
     write_safetensors,
 };
@@ -153,7 +151,7 @@ fn hf_name(layer: u64, part: Str) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail
     name
 }
 
-fn has_tensor(in st: SafeTensors, in name: Slice[u8]) -> bool eff [Fail[RuntimeError]] {
+fn has_tensor(in st: SafeTensors, in name: Slice[u8]) -> bool {
     let found = st.find(in name);
     match found {
         Some(_) => true,
@@ -162,8 +160,7 @@ fn has_tensor(in st: SafeTensors, in name: Slice[u8]) -> bool eff [Fail[RuntimeE
 }
 
 // Marks `name`, and its scale companion when the file has one, as read.
-fn mark_used(in st: SafeTensors, inout used: Strings, in name: Slice[u8])
-    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+fn mark_used(in st: SafeTensors, inout used: Strings, in name: Slice[u8]) {
     used.add(in name);
     let mut scale = ChunkSeq::new[u8]();
     scale.extend(in name);
@@ -390,13 +387,14 @@ fn put_matrix(
         let mut scale_name = ChunkSeq::new[u8]();
         scale_name.extend(in name.as_slice());
         scale_name.extend(in SCALE_SUFFIX.as_bytes());
-        let mut value = ChunkSeq::new[f32]();
-        value.push(m.scale());
+        let mut value = ChunkSeq::new[u8]();
+        value.resize(F32_BYTES, 0);
+        value.try_write_u32_le(0, to_bits_f32(m.scale()));
         let scale = StData {
             name: scale_name,
             dtype: Dtype::DtF32,
             shape: ChunkSeq::new[u64](),
-            bytes: f32_bytes(in value),
+            bytes: value,
         };
         tensors.push(sink scale);
     }
@@ -414,20 +412,6 @@ fn put_vector(inout tensors: ChunkSeq[StData], sink name: ChunkSeq[u8], in value
     shape.push(values.len());
     let tensor = StData { name, dtype: Dtype::DtF32, shape, bytes: f32_bytes(in values) };
     tensors.push(sink tensor);
-}
-
-fn put_count(inout entries: StMetadata, key: Str, value: u64)
-    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    let mut text = ChunkSeq::new[u8]();
-    put_decimal(inout text, value);
-    entries.add(in key.as_bytes(), in text.as_slice());
-}
-
-fn put_float(inout entries: StMetadata, key: Str, value: f32)
-    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    let mut text = ChunkSeq::new[u8]();
-    format_f32(value, inout text);
-    entries.add(in key.as_bytes(), in text.as_slice());
 }
 
 // The model as a safetensors file in the Hugging Face layout. An
@@ -480,10 +464,10 @@ pub fn model_to_safetensors(in model: Model, in file: Slice[u8]) -> ChunkSeq[u8]
     }
     put_vector(inout tensors, text_name(MODEL_NORM), in model.rms_final);
     let mut entries = st_metadata();
-    put_count(inout entries, HEADS_KEY, config.heads);
-    put_count(inout entries, KV_HEADS_KEY, config.kv_heads);
-    put_count(inout entries, SEQ_KEY, config.seq_len);
-    put_float(inout entries, ROPE_KEY, config.rope_base);
-    put_float(inout entries, EPSILON_KEY, config.rms_epsilon);
+    entries.add_count(in HEADS_KEY.as_bytes(), config.heads);
+    entries.add_count(in KV_HEADS_KEY.as_bytes(), config.kv_heads);
+    entries.add_count(in SEQ_KEY.as_bytes(), config.seq_len);
+    entries.add_float(in ROPE_KEY.as_bytes(), config.rope_base);
+    entries.add_float(in EPSILON_KEY.as_bytes(), config.rms_epsilon);
     write_safetensors(in tensors, in entries)
 }

@@ -225,7 +225,7 @@ impl KvCache {
 
     // Consumes `session`, zeroing and freeing all its pages. A session of a
     // different cache is returned unchanged with the error.
-    pub fn release(inout self, sink session: Session) -> Option[Rejected]
+    pub fn release(inout self.{live, pools, identity}, sink session: Session) -> Option[Rejected]
         eff [Fail[ArithOverflow], Fail[RuntimeError]] {
         if session.cache != self.identity {
             return Some(Rejected { error: TensorError::ForeignHandle, session });
@@ -296,7 +296,7 @@ fn attention_shape(config: Config) -> AttentionShape eff [Fail[RuntimeError]] {
 // Truncates every layer's sequence back to `position` tokens after a failed
 // step. The sequences were validated before any append, so truncating them
 // cannot fail, and the caller reports the original error.
-fn undo_appends(inout pools: ChunkSeq[KvPool], in sequences: ChunkSeq[Sequence], position: u64)
+fn undo_appends(inout pools: ChunkSeq[KvPool], in sequences: Slice[Sequence], position: u64)
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     for l in 0..pools.len() {
         match sequences.try_get(l) {
@@ -304,7 +304,7 @@ fn undo_appends(inout pools: ChunkSeq[KvPool], in sequences: ChunkSeq[Sequence],
                 Some(pool) => {
                     handle Fail[KvError] in {
                         if pool.len(in sequence) > position {
-                            pool.truncate(in sequence, position);
+                            KvPool::truncate(inout pool, in sequence, position);
                         }
                     } with {
                         return v => v,
@@ -364,7 +364,8 @@ impl Model {
             Fail::raise(TensorError::LimitExceeded(LIMIT_SEQUENCE_LENGTH));
         }
         let failed: Packed = handle Fail[TensorError] in {
-            self.forward_step(
+            Model::forward_step(
+                in self,
                 in file,
                 inout cache.pools,
                 in session.sequences,
@@ -380,7 +381,7 @@ impl Model {
             raise(e, _) => pack_error(in e),
         };
         if failed.kind != 0 {
-            undo_appends(inout cache.pools, in session.sequences, position);
+            undo_appends(inout cache.pools, in session.sequences.as_slice(), position);
             Fail::raise(unpack_error(failed));
         }
         session.position = position + 1;
@@ -552,7 +553,7 @@ fn activations(width: u64, count: u64) -> ChunkSeq[f32] eff [Fail[TensorError]] 
 
 // The pages `count` tokens from `position` on need: a token at a multiple of
 // the page size takes a new one.
-fn new_pages(position: u64, count: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+fn new_pages(position: u64, count: u64) -> u64 eff [Fail[ArithOverflow]] {
     let end = position + count;
     (end + TOKENS_PER_PAGE - 1) / TOKENS_PER_PAGE
         - (position + TOKENS_PER_PAGE - 1) / TOKENS_PER_PAGE
@@ -687,7 +688,11 @@ impl Model {
             for i in 0..items {
                 match sessions.try_get(i) {
                     Some(session) => {
-                        undo_appends(inout cache.pools, in session.sequences, session.position);
+                        undo_appends(
+                            inout cache.pools,
+                            in session.sequences.as_slice(),
+                            session.position,
+                        );
                     }
                     None => {}
                 }
@@ -714,7 +719,23 @@ impl Model {
         inout sessions: ChunkSeq[Session],
         in tokens: Slice[u32],
         in counts: Slice[u64],
-        inout s: BatchScratch,
+        inout s.{
+            accs,
+            att,
+            buf,
+            hb,
+            hb2,
+            k,
+            k16,
+            last,
+            logits,
+            q,
+            v,
+            v16,
+            x,
+            xb,
+            xb2
+        }: BatchScratch,
         options: RunOptions,
     ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
         let c = self.config;
@@ -1062,7 +1083,7 @@ pub fn generate(
     inout session: Session,
     in prompt: Slice[u32],
     steps: u64,
-    inout sampler: Sampler,
+    inout sampler.{config.temperature, config.top_p, probs, rng, scratch}: Sampler,
     options: RunOptions,
 ) -> ChunkSeq[u32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     check_generation(in model, in session, in prompt, steps);
@@ -1104,7 +1125,6 @@ pub fn generate(
 }
 
 // A greedy sampler for `model`'s vocabulary.
-pub fn greedy_sampler(in model: Model) -> Sampler
-    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+pub fn greedy_sampler(in model: Model) -> Sampler eff [Fail[ArithOverflow], Fail[TensorError]] {
     new_sampler(model.config.vocab, greedy())
 }

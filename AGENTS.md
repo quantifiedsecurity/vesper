@@ -28,6 +28,8 @@ Check open pull requests (`gh pr list --state open`) and issues (`gh issue list 
 
 Before every push, format Vesper sources with `vesper fmt` (`vesper fmt --check`), lint Vesper sources with Stage 2 `vesper lint` (`aspect acceptance test-lint`, or `vesper lint <file> --json` on touched `.ves` files, resolving findings rather than suppressing without a reviewed entry in `scripts/lint-exclude.txt`), check Rust formatting with `rustfmt +1.100.0 --edition 2024 --check`, run `cargo +1.100.0 clippy` with `-D warnings` on touched crates and targets, and verify Bazel package sync with `bazel query @vesper_cargo//:packages.bzl` (or `aspect maintenance bazel sync-build-files -- --check`).
 
+`vesper check` accepts some definitions that the native build refuses. Before merging a change, or a wave of changes, to packages that `packages/vesper-cli` depends on, run `aspect ci check-native-build` on the merged tree (`docs/bazel.md`, "Checking that the compiler still builds").
+
 Serialize merges that touch root `Cargo.toml`, `Cargo.lock`, or `crates/vesper-hybrid` so concurrent branches do not collide without a merge queue. Use `gh pr merge <num> --squash` for standard merges. A maintainer may explicitly approve merging before the BuildBuddy or automatic native platform checks are green. With that approval, use `gh pr merge <num> --admin --squash` if GitHub requires an override. Do not pass `--delete-branch`, which can fail local worktree cleanup.
 
 # Rust-exit rules

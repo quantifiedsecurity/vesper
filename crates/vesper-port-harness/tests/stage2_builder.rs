@@ -135,7 +135,7 @@ const FIRST_BUILD: &str = "first";
 const SECOND_BUILD: &str = "second";
 /// The small listed library [`precompiled_builder_builds_a_listed_port`]
 /// builds.
-const PRECOMPILED_PROBE: &str = "semver";
+const PRECOMPILED_PROBE: &str = "pilot";
 
 fn repo() -> PathBuf {
     // Cargo runs tests in the crate directory; Bazel in the package's

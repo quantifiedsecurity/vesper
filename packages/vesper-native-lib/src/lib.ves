@@ -346,26 +346,10 @@ fn append_origin(inout origin: ChunkSeq[u8], in d: Declared, index: u64) {
 const NAME_OPEN: Str = " (";
 const NAME_CLOSE: Str = ")";
 
-fn define_one(
-    inout m: Module,
-    index: u64,
-    locations: u64,
-    in d: Declared,
-    in plans: Plans,
-    in main: Slice[u8],
-    in calls: CallWords,
-    in runtime: Slice[u64],
-    defer_definitions: bool,
-    observe: bool,
-    inout batch: ChunkSeq[Builder],
-    inout batch_at: ChunkSeq[u64],
-    inout batch_big: u64,
-    inout log: ClifLog,
-    inout fs_log: FreestandingLog,
-    inout stats.{emitted_functions, probes, reporting}: BuildStats,
-) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
+// Why definition `index` cannot be emitted, known from its plan and call
+// words before any code is made; empty when it can.
+fn unplanned(index: u64, in d: Declared, in plans: Plans, in calls: CallWords) -> ChunkSeq[u8] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let optimize = if d.optimize { SET } else { 0 };
     if at64(in d.plain, index) != SET || !plans.graph_plain(index) {
         err.extend(in NOT_PLAIN.as_bytes());
         push_dec(inout err, index);
@@ -382,19 +366,10 @@ fn define_one(
         push_instance_name(inout err, in d, index);
         return err;
     }
-    // The count word: the body's own calls, then its handlers' nested
-    // calls above `NESTED_CALLS_SHIFT`.
-    let nc = at64(in calls.words, call_at);
-    let id = at64(in d.ids, index);
-    let sig = at64(in d.sigs, index);
-    if id == NO_CALLEE || sig == NO_CALLEE {
+    if at64(in d.ids, index) == NO_CALLEE || at64(in d.sigs, index) == NO_CALLEE {
         err.extend(in UNKNOWN_FUNCTION.as_bytes());
         return err;
     }
-    let status = at64(in d.status, index);
-    // The body plan of the instance's function (codegen-scalar's
-    // `[function, n, n words]` entry); a function without one is the
-    // walk's.
     let at = match plans.at.try_get(index) {
         Option::Some(v) => v,
         Option::None => NO_PLAN,
@@ -413,8 +388,44 @@ fn define_one(
             push_dec(inout err, caller);
             push_instance_name(inout err, in d, caller);
         }
+    }
+    err
+}
+
+fn define_one(
+    inout m: Module,
+    index: u64,
+    locations: u64,
+    in d: Declared,
+    in plans: Plans,
+    in main: Slice[u8],
+    in calls: CallWords,
+    in runtime: Slice[u64],
+    defer_definitions: bool,
+    observe: bool,
+    inout batch: ChunkSeq[Builder],
+    inout batch_at: ChunkSeq[u64],
+    inout batch_big: u64,
+    inout log: ClifLog,
+    inout fs_log: FreestandingLog,
+    inout stats.{emitted_functions, probes, reporting}: BuildStats,
+) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
+    let mut err = unplanned(index, in d, in plans, in calls);
+    if !err.is_empty() {
         return err;
     }
+    let optimize = if d.optimize { SET } else { 0 };
+    let call_at = at64(in calls.at, index);
+    // The count word: the body's own calls, then its handlers' nested
+    // calls above `NESTED_CALLS_SHIFT`.
+    let nc = at64(in calls.words, call_at);
+    let id = at64(in d.ids, index);
+    let sig = at64(in d.sigs, index);
+    let status = at64(in d.status, index);
+    // The body plan of the instance's function (codegen-scalar's
+    // `[function, n, n words]` entry); a function without one is the
+    // walk's.
+    let at = at64(in plans.at, index);
     let parked = (at & PARKED_PLAN) != 0;
     let at = at & ~PARKED_PLAN;
     let sig_id = SigId { id: wrapping_u32(sig) };
@@ -1839,6 +1850,26 @@ fn failed(in message: Slice[u8]) -> ChunkSeq[u8] {
 // the request's calls input has its foreign-call facts
 // (`library_walk_calls_input_rest`'s `rest`), one for the optimize flag,
 // then the calls input the segment ended with.
+// The definitions of an executable request that have no body plan, found
+// without making any code: `OK` when every definition has one, or `FAILED`
+// and the list.
+pub fn executable_refusals(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
+    let (ok, bytes, _) = object_of(
+        in req,
+        true,
+        false,
+        false,
+        PHASE_REFUSALS,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes(),
+        false,
+    );
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push64(inout r#out, if ok { OK } else { FAILED });
+    put_str(inout r#out, in bytes.as_slice());
+    r#out
+}
+
 pub fn executable_walk(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
     let (ok, bytes, _) = object_of(
         in req,
@@ -2165,6 +2196,10 @@ const PHASE_DEFINE: u64 = 2;
 // `executable_plans_probe`: `PHASE_DEFINE` that stops after the plans and
 // call words, answering the heap profile.
 const PHASE_PROBE: u64 = 14;
+// `executable_refusals`: `PHASE_ALL` that stops after the plans, answering
+// every definition that has none.
+const PHASE_REFUSALS: u64 = 17;
+const NO_SESSION_REFUSALS: Str = "the refusal check does not cover session programs";
 const PHASE_FACTS: u64 = 3;
 // `PHASE_FACTS` in parts (`library_facts`).
 const PHASE_LIBRARY_FACTS: u64 = 16;
@@ -2446,7 +2481,7 @@ fn object_of_measured(
     let declare_from = stage2_heap_mark();
     let mut d = declared_new();
     d.keep_keys = keep || fs_log.keep || verified || stats.coverage_arity != Option::None;
-    d.select_entry = phase == PHASE_ALL || phase == PHASE_WALK;
+    d.select_entry = phase == PHASE_ALL || phase == PHASE_WALK || phase == PHASE_REFUSALS;
     let declare_err = if executable {
         declare_executable(inout m, in req[calls_start..calls_end], in exports, inout d)
     } else {
@@ -2621,6 +2656,26 @@ fn object_of_measured(
         module_free(sink m);
         return failure(walk_error(status));
     }
+    if phase == PHASE_REFUSALS {
+        let text = if d.is_session {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in NO_SESSION_REFUSALS.as_bytes());
+            message
+        } else {
+            refused_definitions(
+                in walk.as_slice(),
+                in req[calls_start..calls_end],
+                rest,
+                in d,
+                executable,
+            )
+        };
+        module_free(sink m);
+        if text.is_empty() {
+            return (true, ChunkSeq::new[u8](), ChunkSeq::new[u8]());
+        }
+        return failure(sink text);
+    }
     define_walked(
         sink m,
         in req,
@@ -2706,6 +2761,63 @@ fn define_walked(
             failure(sink message)
         }
     }
+}
+
+// Every definition `define_into` would refuse for want of a plan, in its
+// words and with its closing count; empty when there is none.
+fn refused_definitions(
+    in walk: Slice[u8],
+    in calls: Slice[u8],
+    rest: u64,
+    in d: Declared,
+    executable: bool,
+) -> ChunkSeq[u8] {
+    let from = if rest > calls.len() {
+        calls.len()
+    } else {
+        rest
+    };
+    let plans_from = stage2_heap_mark();
+    let all_plans = match plans_of(
+        in walk,
+        in calls[from..calls.len()],
+        in d,
+        executable,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes(),
+    ) {
+        Option::Some(plans) => plans,
+        Option::None => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in MALFORMED.as_bytes());
+            return message;
+        },
+    };
+    let plans = keep_plans(in all_plans, plans_from);
+    let count = d.ids.len();
+    let callees_from = stage2_heap_mark();
+    let all_callees = call_words_of(in walk, in plans.nested.as_slice(), count);
+    let callees = keep_call_words(in all_callees, callees_from);
+    let mut errors: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut refused: u64 = 0;
+    for index in 0..count {
+        let err = unplanned(index, in d, in plans, in callees);
+        if !err.is_empty() {
+            if refused != 0 {
+                errors.push(NEWLINE);
+            }
+            errors.extend(in err.as_slice());
+            refused = (refused +% 1);
+        }
+    }
+    if refused != 0 {
+        errors.push(NEWLINE);
+        push_dec(inout errors, refused);
+        errors.extend(in REFUSED_OF.as_bytes());
+        push_dec(inout errors, count);
+        errors.extend(in REFUSED_TAIL.as_bytes());
+    }
+    errors
 }
 
 // `define_into`'s plans and call words, then the heap profile at its peak,

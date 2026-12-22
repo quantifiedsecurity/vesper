@@ -127,6 +127,11 @@ impl Strings {
 
     pub fn add(inout self, in s: Slice[u8]) {
         self.bytes.extend(in s);
+        self.close();
+    }
+
+    // Ends the string whose bytes were appended to `bytes`.
+    pub fn close(inout self.{ends, bytes}) {
         let end = self.bytes.len();
         self.ends.push(end);
     }
@@ -501,7 +506,7 @@ fn tape_of(in file: Slice[u8]) -> ChunkSeq[u64]
     }
 }
 
-fn tape_string(in file: Slice[u8], in tape: ChunkSeq[u64], at: u64) -> ChunkSeq[u8]
+fn tape_string(in file: Slice[u8], in tape: Slice[u64], at: u64) -> ChunkSeq[u8]
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let len = tape[at] >> TAG_SHIFT;
     let start = tape[at + 1];
@@ -599,7 +604,7 @@ pub fn parse(in file: Slice[u8]) -> Gguf
     let mut at = HEADER_WORDS;
     let mut entries = metadata();
     for _i in u64_zero()..kv_count {
-        let key = tape_string(in file, in tape, at);
+        let key = tape_string(in file, in tape.as_slice(), at);
         at = at + PAIR_WORDS;
         let tag = tape[at];
         let payload = tape[at + 1];
@@ -610,7 +615,7 @@ pub fn parse(in file: Slice[u8]) -> Gguf
             at = at + PAIR_WORDS;
             array_value(in file, tag >> TAG_SHIFT, payload, from)
         } else if ty == VT_STRING {
-            MetaValue::MetaString(tape_string(in file, in tape, at))
+            MetaValue::MetaString(tape_string(in file, in tape.as_slice(), at))
         } else {
             scalar(ty, payload)
         };
@@ -619,7 +624,7 @@ pub fn parse(in file: Slice[u8]) -> Gguf
     }
     let mut tensors = ChunkSeq::new[GgufTensor]();
     for _i in u64_zero()..tensor_count {
-        let name = tape_string(in file, in tape, at);
+        let name = tape_string(in file, in tape.as_slice(), at);
         let rank = tape[at + PAIR_WORDS];
         let ty = tape[at + PAIR_WORDS + 1];
         let first_dim = at + 2 * PAIR_WORDS;
@@ -644,7 +649,7 @@ impl Gguf {
     }
 
     // The index of the tensor named `name`.
-    pub fn tensor(in self, in name: Slice[u8]) -> Option[u64] eff [Fail[RuntimeError]] {
+    pub fn tensor(in self, in name: Slice[u8]) -> Option[u64] {
         for i in 0..self.tensors.len() {
             match self.tensors.try_get(i) {
                 Some(t) => {
@@ -728,13 +733,13 @@ pub struct TensorData {
     pub bytes: ChunkSeq[u8],
 }
 
-fn put_le(inout r#out: ChunkSeq[u8], bits: u64, width: u64) eff [Fail[ArithOverflow]] {
+fn put_le(inout r#out: ChunkSeq[u8], bits: u64, width: u64) {
     for i in u64_zero()..width {
         r#out.push(wrapping_u8(bit_shr(bits, 8 *% i)));
     }
 }
 
-fn put_string(inout r#out: ChunkSeq[u8], in s: Slice[u8]) eff [Fail[ArithOverflow]] {
+fn put_string(inout r#out: ChunkSeq[u8], in s: Slice[u8]) {
     put_le(inout r#out, s.len(), U64_BYTES);
     r#out.extend(in s);
 }
@@ -823,7 +828,6 @@ pub fn write(in entries: Metadata, in tensors: ChunkSeq[TensorData]) -> ChunkSeq
         }
     }
     let mut offset: u64 = 0;
-    let mut offsets = ChunkSeq::with_capacity[u64](tensors.len());
     for i in 0..tensors.len() {
         match tensors.try_get(i) {
             Some(t) => {
@@ -835,7 +839,7 @@ pub fn write(in entries: Metadata, in tensors: ChunkSeq[TensorData]) -> ChunkSeq
                 for d in 0..t.dims.len() {
                     elements = elements * t.dims[d];
                 }
-                if t.dims.len() == 0
+                if t.dims.is_empty()
                     || t.dims[0] % block != 0
                     || elements / block * block_bytes != t.bytes.len()
                 {
@@ -848,7 +852,6 @@ pub fn write(in entries: Metadata, in tensors: ChunkSeq[TensorData]) -> ChunkSeq
                 }
                 put_le(inout r#out, t.ty, U32_BYTES);
                 put_le(inout r#out, offset, U64_BYTES);
-                offsets.push(offset);
                 offset = next_multiple(offset + t.bytes.len(), alignment);
             }
             None => {}
@@ -856,11 +859,13 @@ pub fn write(in entries: Metadata, in tensors: ChunkSeq[TensorData]) -> ChunkSeq
     }
     r#out.resize(next_multiple(r#out.len(), alignment), 0);
     let data_start = r#out.len();
+    offset = 0;
     for i in 0..tensors.len() {
         match tensors.try_get(i) {
             Some(t) => {
-                r#out.resize(data_start + offsets[i], 0);
+                r#out.resize(data_start + offset, 0);
                 r#out.extend(in t.bytes.as_slice());
+                offset = next_multiple(offset + t.bytes.len(), alignment);
             }
             None => {}
         }
