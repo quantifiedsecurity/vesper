@@ -16,12 +16,14 @@ use @vesper/cranelift-native::api::{
     define_function,
     import_function,
     import_signature,
+    ins_atomic_rmw,
     ins_brif0,
     ins_call,
     ins_call_indirect,
     ins_iadd,
     ins_iadd_imm,
     ins_icmp_imm,
+    ins_iconst,
     ins_imul_imm,
     ins_jump,
     ins_jump0,
@@ -46,6 +48,8 @@ use @vesper/cranelift-native::api::{
     vals2,
 };
 use self::common::{DATA, LEN, PLAIN, runtime_call, seq_set_word, zero};
+// `AtomicRmwOp::Sub` (`ins_atomic_rmw`).
+const ATOMIC_SUB: u32 = 2;
 // Fused try_get/condition and drop glue emission.
 
 pub const DROP_SLOTS_STR: u64 = 1;
@@ -70,6 +74,9 @@ const NODE_SCALAR_BOX: u64 = 7;
 // while an aggregate starts at the block address.
 const NODE_BOX_HANDLE: u64 = 8;
 const NODE_BOX_INLINE: u64 = 9;
+// A `Shared[A]` handle: the offset of its count word, then the node releasing
+// the block.
+const NODE_SHARED: u64 = 10;
 // The header of a boxed object's block: the vtable's address, ahead of the
 // value (`dyn_trait::BOXED_HEADER`).
 const BOX_HEADER: i64 = 8;
@@ -211,6 +218,9 @@ pub fn skip_drop_tree_words(in words: Slice[u64], inout pos: u64) {
             skip_drop_tree_words(in words, inout pos);
         }
     } else if tag == NODE_BOX_HANDLE || tag == NODE_BOX_INLINE {
+        skip_drop_tree_words(in words, inout pos);
+    } else if tag == NODE_SHARED {
+        pos = (pos +% 1);
         skip_drop_tree_words(in words, inout pos);
     } else if tag == NODE_PRODUCT {
         let count = word_at(in words, pos);
@@ -379,6 +389,20 @@ pub fn emit_drop_tree_words(
         } else if tag != NODE_SCALAR_BOX {
             skip_drop_tree_words(in words, inout pos);
         }
+    } else if tag == NODE_SHARED {
+        let count_at = wrapping_i64(word_at(in words, pos));
+        pos = (pos +% 1);
+        let count = ins_iadd_imm(inout b, value, count_at);
+        let one = ins_iconst(inout b, ty_i64(), 1);
+        let old = ins_atomic_rmw(inout b, ATOMIC_SUB, ty_i64(), mem_trusted(), count, one);
+        let last = ins_icmp_imm(inout b, cc_eq(), old, 1);
+        let release = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, last, release, done);
+        switch_to_block(inout b, release);
+        emit_drop_tree_words(in words, inout pos, inout b, inout m, value);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, done);
     } else if tag == NODE_PRODUCT {
         let count = word_at(in words, pos);
         pos = (pos +% 1);

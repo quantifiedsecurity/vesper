@@ -1,0 +1,171 @@
+// The probe's example switches stacks on the linked Wasmtime, and stack
+// switching guests answer the same there as in the interpreter: the same value
+// for the same fuel. The exit status is 0, `PROBE_DIFFERS` when the probe does
+// not run, or the number of the first guest that differs.
+use @vesper/nexus::{WasmRun, wasm_core};
+use @vesper/nexus-wasmfx::{WasmFxSupport, wasmfx_example, wasmfx_probe};
+use @vesper/wasmtime::{
+    StoreLimits,
+    call_function,
+    compile_module,
+    exported_extern,
+    fuel_left,
+    function_of,
+    i32_of,
+    instantiate_module,
+    new_store,
+    new_values,
+    release,
+    set_fuel,
+    wat_to_wasm,
+};
+
+const PROBE_DIFFERS: u64 = 1;
+const YIELD_SUM: u64 = 6;
+const HANDLE_SUM_EXPORT: Str = "handle_sum";
+const RUN_EXPORT: Str = "run";
+const BUDGET: u64 = 50000;
+// The status of a run that finished.
+const RUN_OK: u64 = 0;
+const RUN_FAILED: u64 = 1;
+// A negative limit leaves Wasmtime's default in place.
+const UNLIMITED: i64 = -1;
+const ENABLED: u8 = 1;
+
+fn failed() -> WasmRun {
+    WasmRun { status: RUN_FAILED, value: 0, consumed: 0 }
+}
+
+fn fuel_engine() -> u64 eff [Ffi[Wasmtime]] {
+    let config = Wasmtime::wasm_config_new();
+    Wasmtime::wasmtime_config_consume_fuel_set(config, ENABLED);
+    Wasmtime::wasmtime_config_wasm_function_references_set(config, ENABLED);
+    Wasmtime::wasmtime_config_wasm_exceptions_set(config, ENABLED);
+    Wasmtime::wasmtime_config_wasm_stack_switching_set(config, ENABLED);
+    Wasmtime::wasm_engine_new_with_config(config)
+}
+
+// Calls `export` of an instance in `context`, which answers one `i32`.
+fn call_export(context: u64, instance: u64, export: Str) -> WasmRun
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = match exported_extern(context, instance, export) {
+        Option::Some(found) => found,
+        Option::None => return failed(),
+    };
+    let result = new_values(1);
+    let run = match call_function(context, function_of(item), 0, 0, result, 1) {
+        Option::Some(_) => failed(),
+        Option::None => WasmRun {
+            status: RUN_OK,
+            value: wrapping_u64(i32_of(result)),
+            consumed: BUDGET -% fuel_left(context),
+        },
+    };
+    release(result);
+    release(item);
+    run
+}
+
+// The module's run on the linked Wasmtime.
+fn compiled(engine: u64, in wasm: Slice[u8], export: Str) -> WasmRun
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let module = match compile_module(engine, in wasm) {
+        Result::Ok(found) => found,
+        Result::Err(_) => return failed(),
+    };
+    let store = new_store(
+        engine,
+        in StoreLimits {
+            memory_bytes: UNLIMITED,
+            table_elements: UNLIMITED,
+            instances: UNLIMITED,
+            tables: UNLIMITED,
+            memories: UNLIMITED,
+        },
+    );
+    let context = Wasmtime::wasmtime_store_context(store);
+    let linker = Wasmtime::wasmtime_linker_new(engine);
+    let fuel_error = set_fuel(context, BUDGET);
+    let run = if fuel_error != 0 {
+        failed()
+    } else {
+        match instantiate_module(linker, context, module) {
+            Result::Ok(instance) => {
+                let answered = call_export(context, instance, export);
+                release(instance);
+                answered
+            },
+            Result::Err(_) => failed(),
+        }
+    };
+    Wasmtime::wasmtime_linker_delete(linker);
+    Wasmtime::wasmtime_store_delete(store);
+    Wasmtime::wasmtime_module_delete(module);
+    run
+}
+
+// Whether both engines answer `expected` for the same fuel.
+fn agrees(engine: u64, source: Str, export: Str, expected: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let wasm = match wat_to_wasm(in source.as_bytes()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return false,
+    };
+    let mut args = ChunkSeq::new[u64]();
+    let mut memory = ChunkSeq::new[u8]();
+    let interpreted = wasm_core(
+        in wasm.as_slice(),
+        in export,
+        in args.as_slice(),
+        inout memory.as_slice_mut(),
+        BUDGET,
+    );
+    let native = compiled(engine, in wasm.as_slice(), export);
+    interpreted.status == RUN_OK
+        && interpreted.value == expected
+        && native.status == RUN_OK
+        && native.value == expected
+        && native.consumed == interpreted.consumed
+}
+
+pub fn main() -> u64 eff [Ffi[NexusProbe], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match wasmfx_probe() {
+        WasmFxSupport::Exercised(sum) => if sum != YIELD_SUM {
+            return PROBE_DIFFERS;
+        },
+        WasmFxSupport::Unavailable(_) => return PROBE_DIFFERS,
+    }
+    let engine = fuel_engine();
+    if !agrees(engine, wasmfx_example(), HANDLE_SUM_EXPORT, YIELD_SUM) {
+        return 2;
+    }
+    if !agrees(engine, include_str("data/yield_once.wat"), HANDLE_SUM_EXPORT, 5) {
+        return 3;
+    }
+    if !agrees(engine, include_str("data/yield_nested.wat"), HANDLE_SUM_EXPORT, 85) {
+        return 4;
+    }
+    if !agrees(engine, include_str("data/dispatch.wat"), RUN_EXPORT, 110) {
+        return 5;
+    }
+    if !agrees(engine, include_str("data/dispatch_reordered.wat"), RUN_EXPORT, 110) {
+        return 6;
+    }
+    if !agrees(engine, include_str("data/dispatch_swapped.wat"), RUN_EXPORT, 210) {
+        return 7;
+    }
+    if !agrees(engine, include_str("data/dispatch_shared.wat"), RUN_EXPORT, 10) {
+        return 8;
+    }
+    if !agrees(engine, include_str("data/inner_handlers.wat"), RUN_EXPORT, 21) {
+        return 9;
+    }
+    if !agrees(engine, include_str("data/inner_handlers_full_arena.wat"), RUN_EXPORT, 31) {
+        return 10;
+    }
+    if !agrees(engine, include_str("data/operands.wat"), RUN_EXPORT, 30) {
+        return 11;
+    }
+    Wasmtime::wasm_engine_delete(engine);
+    0
+}

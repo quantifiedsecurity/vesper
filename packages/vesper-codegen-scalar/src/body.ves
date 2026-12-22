@@ -37,7 +37,7 @@
 // narrowing or shifts) stays on the Rust walk.
 
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::names::Names;
+use @vesper/check-data::names::{Names, SHARED_NAME};
 use @vesper/check-data::types::{
     FAIL_NAME,
     TyKind,
@@ -92,6 +92,10 @@ use super::{
     FOP_WIDEN_F64,
     Gen,
     Ops,
+    SHARED_CLONE,
+    SHARED_COUNT,
+    SHARED_NEW,
+    SHARED_PTR_EQ,
     TABLE_PREFIX,
     get,
     kind_bits,
@@ -107,8 +111,10 @@ use super::handlers::{
     FAIL_NAME_MASK,
     HANDLER_BASE,
     HANDLER_HOME,
+    block_params_at,
     bound_once,
     closure_graph_of,
+    indirect_targets,
     inner_env,
     site_captures,
     site_target,
@@ -878,6 +884,10 @@ pub const INST_PROJECT_COPY: u64 = 135;
 // payload offset (zeros otherwise), then the read kind of the receiver and
 // each value operand.
 pub const INST_ATOMIC: u64 = 136;
+// A `Shared[A]` operation: its code (`SHARED_*`), the offset of the block's
+// count word, then how `Shared::new` stores the value (as `INST_BOX_NEW`).
+pub const INST_SHARED: u64 = 158;
+const SHARED_VARIANT: Str = "Shared::Shared";
 // An arm's `Bind` of a fused `try_get` that is an element view (§13,
 // `seq_bind_view` of an eight-byte element): `Some(x)` loads the element
 // and names its address as `x`'s home, so a write to `x` (a `replace`)
@@ -910,6 +920,10 @@ pub const INST_CLOSURE: u64 = 142;
 // argument count, the name of each parameter of its graph (captures first),
 // then that graph as a nested graph.
 pub const INST_CLOSURE_CALL: u64 = 143;
+// An indirect call of a closure chosen at run time, the record of an
+// `INST_INDIRECT`: the number of closures, the result's lane, then each
+// closure's `INST_CLOSURE_CALL` words.
+pub const INST_DISPATCH: u64 = 163;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
@@ -1307,7 +1321,7 @@ const KEPT_RESULT: u64 = 18446744073709551614;
 const TERM_RETURN: u64 = 0;
 const TERM_JUMP: u64 = 1;
 // Jump operands start with the target and the argument count.
-const JUMP_ARGUMENTS: u64 = 2;
+pub const JUMP_ARGUMENTS: u64 = 2;
 const TERM_BRANCH: u64 = 2;
 const TERM_MATCH: u64 = 3;
 const TERM_UNREACHABLE: u64 = 4;
@@ -2117,6 +2131,100 @@ impl Gen {
     }
 
     // The storage size of a product type (`Layout::of(..).size`).
+    // The offset of the count word in the block of `Shared` type `t`: its
+    // value's size in whole words. NONE64 for a value with no size.
+    fn body_shared_count_at(inout self, t: u32) -> u64 {
+        let inner = default_type(inout self.ctx.types, self.ctx.types.arg(t, 0));
+        let size = self.body_product_size(inner);
+        if size == 0 {
+            return NONE64;
+        }
+        add(size, WORD_BYTES -% 1) / WORD_BYTES *% WORD_BYTES
+    }
+
+    // How `Box::new` and `Shared::new` store a value of type `stored`:
+    // STORE_AGGREGATE plus its size for a struct or enum kept in memory,
+    // else its integer kind. NONE64 for a value they cannot store.
+    fn body_block_store(inout self, stored: u32) -> u64 {
+        let lane = self.body_lane(stored);
+        if lane == LANE_PRODUCT {
+            let size = self.body_product_size(stored);
+            if size == 0 || size % WORD_BYTES != 0 {
+                return NONE64;
+            }
+            return add(STORE_AGGREGATE, size);
+        }
+        let value_kind = self.body_kind(stored);
+        if lane != LANE_I64 || value_kind == NONE64 {
+            return NONE64;
+        }
+        value_kind
+    }
+
+    // A `Shared[A]` method call, `code` one of `SHARED_*`: its arguments are
+    // read (`ops`), and `extra` holds the code, the count word's offset and
+    // how `new` stores the value.
+    fn body_shared(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        code: u32,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let nargs = self.program.op(inc(i.a));
+        let wanted: u64 = if code == SHARED_PTR_EQ { 2 } else { 1 };
+        if nargs != wanted {
+            return false;
+        }
+        let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
+        let ntypes = self.program.op(after);
+        if self.program.op(add(inc(after), ntypes)) != 0 {
+            return false;
+        }
+        for m in 0..nargs {
+            let base = add(add(i.a, CALL_ARGS), m *% CALL_ARG_WORDS);
+            let pass = self.program.op(base);
+            if (pass != PASS_IN && pass != PASS_SINK)
+                || !self.body_operand(in h, inc(base), inout ops)
+            {
+                return false;
+            }
+        }
+        let mut count_at: u64 = 0;
+        let mut store: u64 = 0;
+        if code == SHARED_NEW || code == SHARED_CLONE || code == SHARED_COUNT {
+            let held = if code == SHARED_COUNT {
+                n32(u64_at(in h.vty, u64_at(in ops, 0)))
+            } else {
+                i.ty
+            };
+            let shared = default_type(inout self.ctx.types, held);
+            if !self.is_shared(shared) {
+                return false;
+            }
+            count_at = self.body_shared_count_at(shared);
+            if count_at == NONE64 {
+                return false;
+            }
+            if code == SHARED_NEW {
+                let inner = default_type(inout self.ctx.types, self.ctx.types.arg(shared, 0));
+                let vty = default_type(
+                    inout self.ctx.types,
+                    n32(u64_at(in h.vty, u64_at(in ops, 0))),
+                );
+                store = self.body_block_store(inner);
+                if inner != vty || store == NONE64 {
+                    return false;
+                }
+            }
+        }
+        extra.push(widen_u64(code));
+        extra.push(count_at);
+        extra.push(store);
+        true
+    }
+
     // `Codegen::fip_op` of `Box::new` (#3987): the box's block of the
     // inner type's size, then `store` of the value in it. Words, in
     // `extra`: the block's size, then how the value is stored (as
@@ -2408,7 +2516,7 @@ impl Gen {
         }
         let bounds = add(at, 2);
         let count = self.program.op(bounds);
-        let syms = syms_new(inout self.ctx.names);
+        let syms = syms_new(inout self.ctx.names, in self.ctx.world);
         let effects = function_effects(in self.program, in self.ctx, f);
         let handler_inline = handler_inline_row(
             in self.ctx.types,
@@ -2604,7 +2712,7 @@ impl Gen {
         // (#6716): its graph's function values are tags.
         let result_def = default_type(inout self.ctx.types, ch.result);
         let returns_function = self.ctx.types.node(result_def).kind == TyKind::Fn;
-        let syms = syms_new(inout self.ctx.names);
+        let syms = syms_new(inout self.ctx.names, in self.ctx.world);
         let effects = function_effects(in self.program, in self.ctx, f);
         let handler_inline = handler_inline_row(
             in self.ctx.types,
@@ -2892,6 +3000,67 @@ impl Gen {
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
         swap(inout inner, inout self.fn_env);
         planned
+    }
+
+    // Whether the instruction being planned is an indirect call of a closure
+    // chosen at run time.
+    fn chooses_closure(in self) -> bool {
+        !indirect_targets(
+            in self.program,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            self.fi,
+            in self.fn_env,
+            self.site_inst,
+        )
+            .is_empty()
+    }
+
+    // The words of `INST_DISPATCH` after its header and its operands, the
+    // call's arguments: a closure call for each closure the value may be. The
+    // call slots of each follow those of the one before.
+    fn body_dispatch(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let targets = indirect_targets(
+            in self.program,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            self.fi,
+            in self.fn_env,
+            self.site_inst,
+        );
+        extra.push(targets.len());
+        extra.push(self.body_lane(i.ty));
+        let base = self.handle_base;
+        let mut slot = call;
+        let mut ok = true;
+        for k in 0..targets.len() {
+            let target = u64_at(in targets, k);
+            self.site_target = target;
+            self.handle_base = inc(slot);
+            // The arguments are the instruction's operands once.
+            let mut again = self.take_words();
+            ok = if k == 0 {
+                self.body_closure_call(in h, i, slot, inout builtin_calls, inout ops, inout extra)
+            } else {
+                self.body_closure_call(in h, i, slot, inout builtin_calls, inout again, inout extra)
+            };
+            self.recycle_words(sink again);
+            if !ok {
+                break;
+            }
+            slot = add(inc(slot), self.closure_call_count(target));
+        }
+        self.site_target = 0;
+        self.handle_base = base;
+        ok
     }
 
     // Whether graph `f` calls a function the walk expands in its caller
@@ -4572,14 +4741,24 @@ impl Gen {
     ) -> u64 {
         let name = n32(self.program.op(add(p, PAT_CTOR_NAME_OFFSET)));
         let n = self.program.op(add(p, PAT_CTOR_COUNT_OFFSET));
-        let spelled = self.ctx.names.spells(name, in "Box".as_bytes())
-            || self.ctx.names.spells(name, in "Box::Box".as_bytes());
+        let held = default_type(inout self.ctx.types, t);
+        let shared = self.is_shared(held);
+        let spelled = if shared {
+            self.ctx.names.spells(name, in SHARED_NAME.as_bytes())
+                || self.ctx.names.spells(name, in SHARED_VARIANT.as_bytes())
+        } else {
+            self.ctx.names.spells(name, in "Box".as_bytes())
+                || self.ctx.names.spells(name, in "Box::Box".as_bytes())
+        };
         if n != 1 || !spelled {
             return NONE64;
         }
         let q = add(p, PAT_CTOR_WORDS);
         let sub = inc(q);
-        if self.program.op(sub) != Pat::Bind {
+        // `Shared(_)` reads nothing and frees nothing; `Box(_)` would free
+        // the box, which the walk does.
+        let wild = shared && self.program.op(sub) == Pat::Wild;
+        if self.program.op(sub) != Pat::Bind && !wild {
             return NONE64;
         }
         let d = default_type(inout self.ctx.types, t);
@@ -4612,8 +4791,13 @@ impl Gen {
         // All subpatterns inherit the ownership of the original scrutinee.
         // A separate loan in this function has no effect on this binding.
         // FIP reuse tables are rejected by the trailer check.
-        let mut node = PNODE_BOX;
-        if binding != NONE64 {
+        // A `Shared` match reads through the handle and never consumes it.
+        let mut node = if shared {
+            PNODE_BORROWED_BOX
+        } else {
+            PNODE_BOX
+        };
+        if binding != NONE64 && !shared {
             let f = self.program.function(self.fi);
             if self.body_scrutinee(f, binding) {
                 let borrowed = match self.body_borrowed_scrutinee(in h, f, binding) {
@@ -6639,6 +6823,16 @@ impl Gen {
             }
             // Emitted with no callee word, as a builtin is.
             builtin_calls.push(call);
+        } else if i.op == Op::Call
+            && self.ctx.world.shared_active
+            && get(in self.tables.shared_ops, n32(self.program.op(i.a))) != 0
+        {
+            kind = INST_SHARED;
+            let code = get(in self.tables.shared_ops, n32(self.program.op(i.a)));
+            if !self.body_shared(in h, i, code, inout ops, inout extra) {
+                return false;
+            }
+            builtin_calls.push(call);
         } else if i.op == Op::Call && n32(self.program.op(i.a)) == self.ops.pinned_address {
             kind = INST_PINNED_ADDRESS;
             if !self.body_pinned_address(in h, i, inout ops, inout extra) {
@@ -6720,6 +6914,19 @@ impl Gen {
                 inout ops,
                 inout extra,
             ) {
+                return false;
+            }
+        } else if i.op == Op::Indirect && self.site_target == 0 && self.chooses_closure() {
+            // A closure chosen at run time: each one it may be is expanded
+            // where its tag matches.
+            kind = INST_DISPATCH;
+            indirect = true;
+            callee_value = self.body_value(in h, self.program.op(i.a));
+            if callee_value == NONE64 || kept != 0 {
+                return false;
+            }
+            reread_from = 1;
+            if !self.body_dispatch(in h, i, call, inout builtin_calls, inout ops, inout extra) {
                 return false;
             }
         } else if i.op == Op::Indirect && self.site_target >= CLOSURE_TARGET {
@@ -7032,9 +7239,11 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_INLINE_CALL
                 && kind != INST_CLOSURE_CALL
+                && kind != INST_DISPATCH
                 && kind != INST_INOUT_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_ATOMIC
+                && kind != INST_SHARED
                 && kind != INST_MUL_WIDE
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
@@ -7068,7 +7277,9 @@ impl Gen {
                 && kind != INST_SESSION_PARK
                 && kind != INST_RESUME
                 && kind != INST_CLOSURE_CALL
+                && kind != INST_DISPATCH
                 && kind != INST_ATOMIC
+                && kind != INST_SHARED
                 && kind != INST_PINNED_ADDRESS
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
@@ -11295,8 +11506,7 @@ impl Gen {
     // The start of a block's parameter words (place-ir `read_block`:
     // entry, the token pairs, out, then the parameter values).
     fn body_params_at(in self, ha: u64) -> u64 {
-        let ni = self.program.op(inc(ha));
-        add(add(ha, 3), ni *% 2)
+        block_params_at(in self.program, ha)
     }
 
     // The value index of a block's parameter `k`, or NONE64.
@@ -12708,7 +12918,7 @@ pub fn fn_rows(in program: Program) -> ChunkSeq[u64] {
 // (`nested_entries_of`).
 pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let syms = syms_new(inout ctx.names);
+    let syms = syms_new(inout ctx.names, in ctx.world);
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
         if inline_effect_row(in program, in ctx, ops, syms, f)

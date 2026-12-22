@@ -1,0 +1,144 @@
+// The evaluator's sites for SIMD instructions, read from the pool labels
+// Place IR shares with the backends (@vesper/place-ir::vector).
+use @vesper/check-data::names::{Names};
+use @vesper/place-ir::{InstRow, Program};
+use @vesper/place-ir::codes::Op;
+use @vesper/place-ir::vector::{
+    INTRINSIC_FAMILY_SHIFT,
+    INTRINSIC_OP_MASK,
+    Scalable,
+    lane_op,
+    slice_op,
+};
+use @vesper/run::machine::{SITE_VECTOR, SITE_VECTOR_IO};
+use @vesper/run::vector::{
+    SIO_MASKED,
+    SIO_STORE,
+    VI_ISA_SUPPORTED,
+    converted_elem,
+    intrinsic_code,
+    operation_code,
+};
+
+// `Isa::supported[P]()`'s label, and the profiles the evaluator runs: the
+// fixed-width x86-64 ones, as the recorded answers have them.
+const QUERY_PREFIX: Str = "IsaSupported(";
+const BASELINE_QUERY: Str = "IsaSupported(Baseline128)";
+const AVX2_QUERY: Str = "IsaSupported(Avx2)";
+const AVX512_QUERY: Str = "IsaSupported(Avx512)";
+
+fn put_lane_site(
+    global: u64,
+    code: u64,
+    sub: u64,
+    elem: u64,
+    lanes: u64,
+    out_elem: u64,
+    in constants: Slice[u64],
+    inout words: ChunkSeq[u64],
+) {
+    words.push(global);
+    words.push(SITE_VECTOR);
+    words.push(code);
+    words.push(sub);
+    words.push(elem);
+    words.push(lanes);
+    words.push(out_elem);
+    // The result has the operand's lane count.
+    words.push(lanes);
+    words.push(constants.len());
+    for i in 0..constants.len() {
+        words.push(constants.try_get(i).unwrap_or(0));
+    }
+}
+
+// The site of the `Op::Vector` instruction `inst`: a lane operation or an
+// `Isa::supported` query. False for one the evaluator does not run.
+fn lane_site(
+    in p: Program,
+    in names: Names,
+    inst: InstRow,
+    global: u64,
+    inout words: ChunkSeq[u64],
+) -> bool {
+    let label = p.pool_row(p.op(inst.a)).label;
+    if names.has_prefix(label, in QUERY_PREFIX.as_bytes()) {
+        let supported = names.spells(label, in BASELINE_QUERY.as_bytes())
+            || names.spells(label, in AVX2_QUERY.as_bytes())
+            || names.spells(label, in AVX512_QUERY.as_bytes());
+        let none = ChunkSeq::new[u64]();
+        let sub: u64 = if supported { 1 } else { 0 };
+        put_lane_site(global, VI_ISA_SUPPORTED, sub, 0, 0, 0, in none.as_slice(), inout words);
+        return true;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    names.write(label, inout text);
+    let op = match lane_op(in text) {
+        Option::Some(op) => op,
+        Option::None => return false,
+    };
+    let family = wrapping_shr_u64(op.intrinsic, INTRINSIC_FAMILY_SHIFT);
+    let code = intrinsic_code(family);
+    if code == 0 || op.scalable != Scalable::Fixed {
+        return false;
+    }
+    let sub = operation_code(family, op.intrinsic & INTRINSIC_OP_MASK);
+    let out_elem = converted_elem(family, sub, op.elem);
+    put_lane_site(
+        global,
+        code,
+        sub,
+        op.elem,
+        op.lanes,
+        out_elem,
+        in op.constants.as_slice(),
+        inout words,
+    );
+    true
+}
+
+// The site of a slice load or store (`SeqOp::Vector`). False for any other
+// sequence operation, and for one the evaluator does not run.
+fn slice_site(
+    in p: Program,
+    in names: Names,
+    inst: InstRow,
+    global: u64,
+    inout words: ChunkSeq[u64],
+) -> bool {
+    let label = p.pool_row(p.op(inst.a)).label;
+    let mut text = ChunkSeq::new[u8]();
+    names.write(label, inout text);
+    let io = match slice_op(in text) {
+        Option::Some(io) => io,
+        Option::None => return false,
+    };
+    if io.scalable != Scalable::Fixed || io.bytes != 0 {
+        return false;
+    }
+    let mut flags: u64 = 0;
+    if io.store != 0 {
+        flags = flags | SIO_STORE;
+    }
+    if io.masked != 0 {
+        flags = flags | SIO_MASKED;
+    }
+    words.push(global);
+    words.push(SITE_VECTOR_IO);
+    words.push(io.elem);
+    words.push(io.lanes);
+    words.push(flags);
+    true
+}
+
+// The site words of the SIMD instruction `inst`, the `global`th: empty for
+// any other instruction, and for one the evaluator does not run.
+pub fn vector_site(in p: Program, in names: Names, inst: InstRow, global: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    if inst.op == Op::Vector {
+        let _ = lane_site(in p, in names, inst, global, inout words);
+    } else if inst.op == Op::Seq {
+        let _ = slice_site(in p, in names, inst, global, inout words);
+    }
+    words
+}

@@ -1,0 +1,1169 @@
+// Runs the Wasmtime ring brokers beside the interpreted rings over the same
+// filters and records, and compares every status, lease, grant, byte, fuel
+// figure and metric.
+use @vesper/nexus::{
+    FILTER_CONTRACT,
+    FilterMetrics,
+    FilterRing,
+    GRANT_BYTES,
+    PluginGrant,
+    RingLease,
+    TenantRings,
+    WasmRun,
+    wasm_add_filter,
+    wasm_apply_filter,
+    wasm_filter_metrics,
+    wasm_filter_ring,
+    wasm_lease_slot,
+    wasm_publish_grant,
+    wasm_read_grant,
+    wasm_release_slot,
+    wasm_ring_free,
+    wasm_ring_image_size,
+    wasm_tenant_add,
+    wasm_tenant_apply,
+    wasm_tenant_free,
+    wasm_tenant_grant,
+    wasm_tenant_lease,
+    wasm_tenant_metrics,
+    wasm_tenant_read,
+    wasm_tenant_release,
+    wasm_tenant_remove,
+    wasm_tenant_rings,
+    wasm_tenant_write,
+};
+use @vesper/nexus-wasmtime::{
+    NexusRing,
+    NexusTenantRings,
+    close_nexus_ring,
+    close_nexus_tenant_rings,
+    nexus_ring,
+    nexus_ring_add,
+    nexus_ring_apply,
+    nexus_ring_free,
+    nexus_ring_grant,
+    nexus_ring_lease,
+    nexus_ring_metrics,
+    nexus_ring_publish,
+    nexus_ring_read,
+    nexus_ring_release,
+    nexus_ring_write,
+    nexus_tenant_add,
+    nexus_tenant_apply,
+    nexus_tenant_free,
+    nexus_tenant_grant,
+    nexus_tenant_lease,
+    nexus_tenant_metrics,
+    nexus_tenant_read,
+    nexus_tenant_release,
+    nexus_tenant_remove,
+    nexus_tenant_rings,
+    nexus_tenant_write,
+};
+use @vesper/wasmtime::wat_to_wasm;
+
+const ISSUER: u64 = 41;
+const SLOTS: u64 = 4;
+const SLOT_BYTES: u64 = 1024;
+// A slot without its grant.
+const CAPACITY: u64 = 1000;
+// More tenants than the shared ring's slots, so leases run out.
+const TENANTS: u64 = 6;
+const BUDGET: u64 = 100000;
+// Past the fuel a filter needs for the swept records.
+const SWEEP: u64 = 260;
+const SWEPT_RECORDS: u64 = 4;
+const RECORD_BYTES: u64 = 16;
+const WORD_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+// Schemas that `misbehaving.wat` reads to pick what goes wrong.
+const BEHAVIORS: u64 = 9;
+// The one that recurses until the stack ends, which each engine puts at its
+// own depth, so its fuel is compared by no check.
+const RECURSION: u64 = 7;
+// Beyond the tenants a collection holds.
+const CROWD: u64 = 258;
+
+struct Shared {
+    port: FilterRing,
+    memory: ChunkSeq[u8],
+    host: NexusRing,
+    differences: u64,
+}
+
+struct Private {
+    port: TenantRings,
+    host: NexusTenantRings,
+    differences: u64,
+}
+
+fn note(inout differences: u64, agreed: bool) {
+    if !agreed {
+        differences = differences +% 1;
+    }
+}
+
+fn zeros(count: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    for i in 0..count {
+        bytes.push(0);
+    }
+    bytes
+}
+
+// `count` records of a `key` and a `value`, both little endian.
+fn records(count: u64, seed: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..count {
+        push_word(inout bytes, i +% seed);
+        push_word(inout bytes, (i *% 137 +% seed) % 400);
+    }
+    bytes
+}
+
+fn push_word(inout bytes: ChunkSeq[u8], word: u64) {
+    let mut rest = word;
+    for i in 0..WORD_BYTES {
+        bytes.push(wrapping_u8(rest % BYTE_VALUES));
+        rest = rest / BYTE_VALUES;
+    }
+}
+
+fn status_of(in a: Result[u64, u64]) -> (bool, u64) {
+    match a {
+        Result::Ok(value) => (true, value),
+        Result::Err(status) => (false, status),
+    }
+}
+
+fn same(in a: Result[u64, u64], in b: Result[u64, u64]) -> bool {
+    let (ok, value) = status_of(in a);
+    let (other_ok, other) = status_of(in b);
+    ok == other_ok && value == other
+}
+
+fn same_lease(a: RingLease, b: RingLease) -> bool {
+    a.issuer == b.issuer
+        && a.serial == b.serial
+        && a.slot == b.slot
+        && a.payload == b.payload
+        && a.capacity == b.capacity
+}
+
+fn same_grant(a: PluginGrant, b: PluginGrant) -> bool {
+    a.ring_offset == b.ring_offset
+        && a.byte_len == b.byte_len
+        && a.schema_id == b.schema_id
+        && a.tenant_flags == b.tenant_flags
+        && a.record_timestamp_ns == b.record_timestamp_ns
+}
+
+// A trapped run answers no value.
+fn same_run(a: WasmRun, b: WasmRun, contract: u64) -> bool {
+    a.status == b.status
+        && a.consumed == b.consumed
+        && ((a.status != 0 && a.status != contract) || a.value == b.value)
+}
+
+fn same_metrics(a: FilterMetrics, b: FilterMetrics) -> bool {
+    a.udf_invocations == b.udf_invocations
+        && a.udf_traps == b.udf_traps
+        && a.fuel_consumed == b.fuel_consumed
+        && a.bytes_in == b.bytes_in
+        && a.bytes_out == b.bytes_out
+}
+
+fn open_shared(slots: u64, slot_bytes: u64) -> Result[Shared, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        let port = wasm_filter_ring(ISSUER, slots, slot_bytes, true);
+        let memory = zeros(wasm_ring_image_size(in port));
+        let host = nexus_ring(ISSUER, slots, slot_bytes);
+        Result::Ok[Shared, u64](Shared { port, memory, host, differences: 0 })
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Shared, u64](e),
+    }
+}
+
+fn close_shared(
+    inout t.{
+        host.args,
+        host.engine,
+        host.image.filters,
+        host.image.linker,
+        host.image.memory,
+        host.image.store,
+        host.results
+    }: Shared
+) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    close_nexus_ring(inout t.host);
+}
+
+fn port_add(inout t: Shared, tenant: u64, in filter: Slice[u8], budget: u64) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](
+            wasm_add_filter(inout t.port, tenant, in filter, inout t.memory.as_slice_mut(), budget),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_add(inout t: Shared, tenant: u64, in filter: Slice[u8], budget: u64) -> Result[u64, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](nexus_ring_add(inout t.host, tenant, in filter, budget))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn add(inout t: Shared, tenant: u64, in filter: Slice[u8], budget: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_add(inout t, tenant, in filter, budget);
+    let b = host_add(inout t, tenant, in filter, budget);
+    note(inout t.differences, same(in a, in b));
+}
+
+// Adds a filter both rings must accept.
+fn admit(inout t: Shared, tenant: u64, in filter: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_add(inout t, tenant, in filter, BUDGET);
+    let b = host_add(inout t, tenant, in filter, BUDGET);
+    note(inout t.differences, same(in a, in b));
+    let (ok, _) = status_of(in a);
+    note(inout t.differences, ok);
+}
+
+fn port_lease(inout t: Shared, tenant: u64) -> Result[RingLease, u64] {
+    handle Fail[u64] in {
+        Result::Ok[RingLease, u64](wasm_lease_slot(inout t.port, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RingLease, u64](e),
+    }
+}
+
+fn host_lease(inout t: Shared, tenant: u64) -> Result[RingLease, u64] {
+    handle Fail[u64] in {
+        Result::Ok[RingLease, u64](nexus_ring_lease(inout t.host, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RingLease, u64](e),
+    }
+}
+
+fn no_lease() -> RingLease {
+    RingLease { issuer: 0, serial: 0, slot: 0, payload: GRANT_BYTES, capacity: CAPACITY }
+}
+
+// Leases a slot on both sides and answers the lease, or one no ring issued.
+fn lease(inout t: Shared, tenant: u64) -> RingLease {
+    let a = port_lease(inout t, tenant);
+    let b = host_lease(inout t, tenant);
+    match a {
+        Result::Ok(found) => match b {
+            Result::Ok(other) => {
+                note(inout t.differences, same_lease(found, other));
+                found
+            },
+            Result::Err(_) => {
+                note(inout t.differences, false);
+                no_lease()
+            },
+        },
+        Result::Err(status) => {
+            match b {
+                Result::Ok(_) => note(inout t.differences, false),
+                Result::Err(other) => note(inout t.differences, status == other),
+            }
+            no_lease()
+        },
+    }
+}
+
+fn port_release(inout t: Shared, tenant: u64, held: RingLease) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_release_slot(inout t.port, tenant, held))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_release(inout t: Shared, tenant: u64, held: RingLease) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](nexus_ring_release(inout t.host, tenant, held))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn release(inout t: Shared, tenant: u64, held: RingLease) {
+    let a = port_release(inout t, tenant, held);
+    let b = host_release(inout t, tenant, held);
+    note(inout t.differences, same(in a, in b));
+    note(inout t.differences, wasm_ring_free(in t.port) == nexus_ring_free(in t.host));
+}
+
+// Fills the leased slot on both sides with `bytes`, which fit it.
+fn fill(inout t: Shared, tenant: u64, held: RingLease, in bytes: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    for i in 0..bytes.len() {
+        t.memory.try_set(held.payload +% i, bytes.try_get(i).unwrap_or(0));
+    }
+    let b = host_write(inout t, tenant, held, in bytes);
+    let (ok, _) = status_of(in b);
+    note(inout t.differences, ok);
+}
+
+fn host_write(
+    inout t: Shared,
+    tenant: u64,
+    held: RingLease,
+    in bytes: Slice[u8],
+) -> Result[u64, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        nexus_ring_write(in t.host, tenant, held, in bytes);
+        Result::Ok[u64, u64](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn port_apply(
+    inout t: Shared,
+    tenant: u64,
+    held: RingLease,
+    length: u64,
+    schema: u32,
+    timestamp: u64,
+) -> Result[WasmRun, u64] {
+    handle Fail[u64] in {
+        Result::Ok[WasmRun, u64](
+            wasm_apply_filter(
+                inout t.port,
+                tenant,
+                held,
+                inout t.memory.as_slice_mut(),
+                length,
+                schema,
+                timestamp,
+            ),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[WasmRun, u64](e),
+    }
+}
+
+fn host_apply(
+    inout t: Shared,
+    tenant: u64,
+    held: RingLease,
+    length: u64,
+    schema: u32,
+    timestamp: u64,
+) -> Result[WasmRun, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[WasmRun, u64](
+            nexus_ring_apply(inout t.host, tenant, held, length, schema, timestamp),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[WasmRun, u64](e),
+    }
+}
+
+fn agreed_run(in a: Result[WasmRun, u64], in b: Result[WasmRun, u64]) -> bool {
+    match a {
+        Result::Ok(run) => match b {
+            Result::Ok(other) => same_run(run, other, FILTER_CONTRACT),
+            Result::Err(_) => false,
+        },
+        Result::Err(status) => match b {
+            Result::Ok(_) => false,
+            Result::Err(other) => status == other,
+        },
+    }
+}
+
+fn apply(inout t: Shared, tenant: u64, held: RingLease, length: u64, schema: u32, timestamp: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_apply(inout t, tenant, held, length, schema, timestamp);
+    let b = host_apply(inout t, tenant, held, length, schema, timestamp);
+    note(inout t.differences, agreed_run(in a, in b));
+    compare_slot(inout t, tenant, held);
+    compare_metrics(inout t, tenant);
+}
+
+fn host_read(
+    inout t: Shared,
+    tenant: u64,
+    held: RingLease,
+    grant: bool,
+    inout bytes: Slice[u8],
+) -> Result[u64, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        nexus_ring_read(in t.host, tenant, held, grant, inout bytes);
+        Result::Ok[u64, u64](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn port_grant(in t: Shared, tenant: u64, held: RingLease) -> Result[PluginGrant, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginGrant, u64](
+            wasm_read_grant(in t.port, tenant, held, in t.memory.as_slice()),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginGrant, u64](e),
+    }
+}
+
+fn host_grant(in t: Shared, tenant: u64, held: RingLease) -> Result[PluginGrant, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[PluginGrant, u64](nexus_ring_grant(in t.host, tenant, held))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginGrant, u64](e),
+    }
+}
+
+fn agreed_grant(in a: Result[PluginGrant, u64], in b: Result[PluginGrant, u64]) -> bool {
+    match a {
+        Result::Ok(grant) => match b {
+            Result::Ok(other) => same_grant(grant, other),
+            Result::Err(_) => false,
+        },
+        Result::Err(status) => match b {
+            Result::Ok(_) => false,
+            Result::Err(other) => status == other,
+        },
+    }
+}
+
+// The whole slot, grant and payload, and the grant decoded.
+fn compare_slot(inout t: Shared, tenant: u64, held: RingLease)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_grant(in t, tenant, held);
+    let b = host_grant(in t, tenant, held);
+    let (held_slot, _) = match a {
+        Result::Ok(_) => (true, 0),
+        Result::Err(status) => (false, status),
+    };
+    note(inout t.differences, agreed_grant(in a, in b));
+    if !held_slot {
+        return;
+    }
+    let mut payload = zeros(held.capacity);
+    let read = host_read(inout t, tenant, held, false, inout payload.as_slice_mut());
+    let (ok, _) = status_of(in read);
+    note(inout t.differences, ok);
+    note(
+        inout t.differences,
+        t.memory.as_slice()[held.payload..held.payload +% held.capacity].eq(in payload.as_slice()),
+    );
+    let mut grant = zeros(GRANT_BYTES);
+    let read_grant = host_read(inout t, tenant, held, true, inout grant.as_slice_mut());
+    let (grant_ok, _) = status_of(in read_grant);
+    note(inout t.differences, grant_ok);
+    note(
+        inout t.differences,
+        t.memory.as_slice()[held.payload -% GRANT_BYTES..held.payload].eq(in grant.as_slice()),
+    );
+}
+
+fn port_metrics(in t: Shared, tenant: u64) -> Result[FilterMetrics, u64] {
+    handle Fail[u64] in {
+        Result::Ok[FilterMetrics, u64](wasm_filter_metrics(in t.port, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FilterMetrics, u64](e),
+    }
+}
+
+fn host_metrics(in t: Shared, tenant: u64) -> Result[FilterMetrics, u64] {
+    handle Fail[u64] in {
+        Result::Ok[FilterMetrics, u64](nexus_ring_metrics(in t.host, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FilterMetrics, u64](e),
+    }
+}
+
+fn agreed_metrics(in a: Result[FilterMetrics, u64], in b: Result[FilterMetrics, u64]) -> bool {
+    match a {
+        Result::Ok(stats) => match b {
+            Result::Ok(other) => same_metrics(stats, other),
+            Result::Err(_) => false,
+        },
+        Result::Err(status) => match b {
+            Result::Ok(_) => false,
+            Result::Err(other) => status == other,
+        },
+    }
+}
+
+fn compare_metrics(inout t: Shared, tenant: u64) {
+    let a = port_metrics(in t, tenant);
+    let b = host_metrics(in t, tenant);
+    note(inout t.differences, agreed_metrics(in a, in b));
+}
+
+struct Filters {
+    threshold: ChunkSeq[u8],
+    even_double: ChunkSeq[u8],
+    increment: ChunkSeq[u8],
+    misbehaving: ChunkSeq[u8],
+}
+
+fn text(source: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in source.as_bytes());
+    bytes
+}
+
+// The binary of `source`, or nothing when it does not assemble. The
+// interpreted ring's text reader takes a subset of the format, so filters
+// outside it are handed to both rings as binaries.
+fn assembled(source: Str) -> ChunkSeq[u8] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match wat_to_wasm(in source.as_bytes()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}
+
+fn filters() -> Filters eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    Filters {
+        threshold: text(include_str("data/threshold_filter.wat")),
+        even_double: text(include_str("data/even_double_filter.wat")),
+        increment: text(include_str("data/increment_filter.wat")),
+        misbehaving: assembled(include_str("data/misbehaving.wat")),
+    }
+}
+
+// Every filter over records of several lengths, leases that run out, leases
+// used by the wrong tenant or twice, and refusals that leave the ring as it
+// was.
+fn shared_ring(in f: Filters) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut t = match open_shared(SLOTS, SLOT_BYTES) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 1,
+    };
+    admit(inout t, 1, in f.threshold.as_slice());
+    admit(inout t, 2, in f.even_double.as_slice());
+    admit(inout t, 3, in f.increment.as_slice());
+    admit(inout t, 4, in f.misbehaving.as_slice());
+    add(inout t, 1, in f.threshold.as_slice(), BUDGET);
+    refused_filters(inout t);
+    let mut held = [no_lease(); 4];
+    for i in 0..SLOTS {
+        held[i] = lease(inout t, i +% 1);
+    }
+    let _ = lease(inout t, 5);
+    for round in 0..6 {
+        for i in 0..SLOTS {
+            let count = (round *% 7 +% i *% 3) % (CAPACITY / RECORD_BYTES);
+            let bytes = records(count, round *% 100 +% i);
+            fill(inout t, i +% 1, held[i], in bytes.as_slice());
+            apply(inout t, i +% 1, held[i], bytes.len(), wrapping_u32(round), round *% 1000 +% i);
+        }
+    }
+    for behavior in 0..BEHAVIORS {
+        if behavior != RECURSION {
+            let bytes = records(2, behavior);
+            fill(inout t, 4, held[3], in bytes.as_slice());
+            apply(inout t, 4, held[3], bytes.len(), wrapping_u32(behavior), behavior);
+        }
+    }
+    // The start functions above wrote to the ring before they stopped.
+    compare_slot(inout t, 2, held[1]);
+    let bytes = records(2, 9);
+    fill(inout t, 1, held[0], in bytes.as_slice());
+    apply(inout t, 1, held[0], 17, 1, 0);
+    apply(inout t, 1, held[0], CAPACITY +% RECORD_BYTES, 1, 0);
+    apply(inout t, 2, held[0], 16, 1, 0);
+    apply(inout t, 9, held[0], 16, 1, 0);
+    publish(inout t, 1, held[0], 16, 7, 8, 9);
+    publish(inout t, 1, held[0], wrapping_u32(CAPACITY +% 1), 7, 8, 9);
+    publish(inout t, 2, held[0], 16, 7, 8, 9);
+    compare_slot(inout t, 2, held[0]);
+    release(inout t, 2, held[0]);
+    release(inout t, 1, held[0]);
+    release(inout t, 1, held[0]);
+    compare_slot(inout t, 1, held[0]);
+    let again = lease(inout t, 1);
+    compare_slot(inout t, 1, again);
+    let differences = t.differences;
+    close_shared(inout t);
+    differences
+}
+
+fn port_publish(
+    inout t: Shared,
+    tenant: u64,
+    held: RingLease,
+    length: u32,
+    schema: u32,
+    flags: u32,
+    timestamp: u64,
+) -> Result[PluginGrant, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginGrant, u64](
+            wasm_publish_grant(
+                in t.port,
+                tenant,
+                held,
+                inout t.memory.as_slice_mut(),
+                length,
+                schema,
+                flags,
+                timestamp,
+            ),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginGrant, u64](e),
+    }
+}
+
+fn host_publish(
+    inout t: Shared,
+    tenant: u64,
+    held: RingLease,
+    length: u32,
+    schema: u32,
+    flags: u32,
+    timestamp: u64,
+) -> Result[PluginGrant, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[PluginGrant, u64](
+            nexus_ring_publish(in t.host, tenant, held, length, schema, flags, timestamp),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginGrant, u64](e),
+    }
+}
+
+fn publish(
+    inout t: Shared,
+    tenant: u64,
+    held: RingLease,
+    length: u32,
+    schema: u32,
+    flags: u32,
+    timestamp: u64,
+) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_publish(inout t, tenant, held, length, schema, flags, timestamp);
+    let b = host_publish(inout t, tenant, held, length, schema, flags, timestamp);
+    note(inout t.differences, agreed_grant(in a, in b));
+}
+
+// Each is refused, or startup traps and its writes stay.
+fn refused_filters(inout t: Shared) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let looping = include_str("data/looping_start.wat");
+    let trapping = include_str("data/trapping_start.wat");
+    let unlinked = include_str("data/no_memory.wat");
+    let signature = include_str("data/wrong_signature.wat");
+    let unexported = include_str("data/no_export.wat");
+    let grown = include_str("data/too_much_memory.wat");
+    let extra = include_str("data/extra_import.wat");
+    add(inout t, 11, in assembled(looping).as_slice(), BUDGET);
+    add(inout t, 12, in assembled(trapping).as_slice(), BUDGET);
+    add(inout t, 13, in assembled(unlinked).as_slice(), BUDGET);
+    add(inout t, 14, in assembled(signature).as_slice(), BUDGET);
+    add(inout t, 15, in assembled(unexported).as_slice(), BUDGET);
+    add(inout t, 16, in assembled(grown).as_slice(), BUDGET);
+    add(inout t, 17, in assembled(extra).as_slice(), BUDGET);
+    add(inout t, 18, in "(module".as_bytes(), BUDGET);
+    let empty: [u8; 4] = [0, 97, 115, 109];
+    add(inout t, 19, in empty[0..empty.len()], BUDGET);
+}
+
+// Endless recursion is a stack overflow on both.
+fn recursion(in filter: Slice[u8]) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut t = match open_shared(SLOTS, SLOT_BYTES) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 1,
+    };
+    admit(inout t, 1, in filter);
+    let held = lease(inout t, 1);
+    let schema = wrapping_u32(RECURSION);
+    let a = port_apply(inout t, 1, held, RECORD_BYTES, schema, 0);
+    let b = host_apply(inout t, 1, held, RECORD_BYTES, schema, 0);
+    match a {
+        Result::Ok(run) => match b {
+            Result::Ok(other) => note(inout t.differences, run.status == other.status),
+            Result::Err(_) => note(inout t.differences, false),
+        },
+        Result::Err(_) => note(inout t.differences, false),
+    }
+    let differences = t.differences;
+    close_shared(inout t);
+    differences
+}
+
+// One filter at every budget up to past what it needs, so the status and the
+// fuel agree on where it runs out.
+fn swept(in filter: Slice[u8]) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut differences: u64 = 0;
+    let bytes = records(SWEPT_RECORDS, 3);
+    for budget in 0..SWEEP {
+        let mut t = match open_shared(SLOTS, SLOT_BYTES) {
+            Result::Ok(made) => made,
+            Result::Err(_) => return 1,
+        };
+        add(inout t, 1, in filter, budget);
+        let held = lease(inout t, 1);
+        fill(inout t, 1, held, in bytes.as_slice());
+        apply(inout t, 1, held, bytes.len(), 1, budget);
+        differences = differences +% t.differences;
+        close_shared(inout t);
+    }
+    differences
+}
+
+fn open_private() -> Result[Private, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        let port = wasm_tenant_rings(ISSUER);
+        let host = nexus_tenant_rings(ISSUER);
+        Result::Ok[Private, u64](Private { port, host, differences: 0 })
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Private, u64](e),
+    }
+}
+
+fn port_tenant_add(
+    inout t: Private,
+    tenant: u64,
+    slots: u64,
+    size: u64,
+    in filter: Slice[u8],
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_tenant_add(inout t.port, tenant, slots, size, in filter, BUDGET))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_tenant_add(
+    inout t: Private,
+    tenant: u64,
+    slots: u64,
+    size: u64,
+    in filter: Slice[u8],
+) -> Result[u64, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](nexus_tenant_add(inout t.host, tenant, slots, size, in filter, BUDGET))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn tenant_add(inout t: Private, tenant: u64, slots: u64, size: u64, in filter: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_tenant_add(inout t, tenant, slots, size, in filter);
+    let b = host_tenant_add(inout t, tenant, slots, size, in filter);
+    note(inout t.differences, same(in a, in b));
+}
+
+fn port_tenant_lease(inout t: Private, tenant: u64) -> Result[RingLease, u64] {
+    handle Fail[u64] in {
+        Result::Ok[RingLease, u64](wasm_tenant_lease(inout t.port, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RingLease, u64](e),
+    }
+}
+
+fn host_tenant_lease(inout t: Private, tenant: u64) -> Result[RingLease, u64] {
+    handle Fail[u64] in {
+        Result::Ok[RingLease, u64](nexus_tenant_lease(inout t.host, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[RingLease, u64](e),
+    }
+}
+
+// Gives a tenant a filter both collections must accept.
+fn tenant_admit(inout t: Private, tenant: u64, slots: u64, size: u64, in filter: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_tenant_add(inout t, tenant, slots, size, in filter);
+    let b = host_tenant_add(inout t, tenant, slots, size, in filter);
+    note(inout t.differences, same(in a, in b));
+    let (ok, _) = status_of(in a);
+    note(inout t.differences, ok);
+}
+
+fn tenant_lease(inout t: Private, tenant: u64) -> RingLease {
+    let a = port_tenant_lease(inout t, tenant);
+    let b = host_tenant_lease(inout t, tenant);
+    match a {
+        Result::Ok(found) => match b {
+            Result::Ok(other) => {
+                note(inout t.differences, same_lease(found, other));
+                found
+            },
+            Result::Err(_) => {
+                note(inout t.differences, false);
+                no_lease()
+            },
+        },
+        Result::Err(status) => {
+            match b {
+                Result::Ok(_) => note(inout t.differences, false),
+                Result::Err(other) => note(inout t.differences, status == other),
+            }
+            no_lease()
+        },
+    }
+}
+
+fn port_tenant_write(
+    inout t: Private,
+    tenant: u64,
+    held: RingLease,
+    in bytes: Slice[u8],
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        wasm_tenant_write(inout t.port, tenant, held, in bytes);
+        Result::Ok[u64, u64](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_tenant_write(
+    inout t: Private,
+    tenant: u64,
+    held: RingLease,
+    in bytes: Slice[u8],
+) -> Result[u64, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        nexus_tenant_write(inout t.host, tenant, held, in bytes);
+        Result::Ok[u64, u64](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn tenant_write(inout t: Private, tenant: u64, held: RingLease, in bytes: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_tenant_write(inout t, tenant, held, in bytes);
+    let b = host_tenant_write(inout t, tenant, held, in bytes);
+    note(inout t.differences, same(in a, in b));
+}
+
+fn port_tenant_apply(
+    inout t: Private,
+    tenant: u64,
+    held: RingLease,
+    length: u64,
+    schema: u32,
+) -> Result[WasmRun, u64] {
+    handle Fail[u64] in {
+        Result::Ok[WasmRun, u64](
+            wasm_tenant_apply(inout t.port, tenant, held, length, schema, 5),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[WasmRun, u64](e),
+    }
+}
+
+fn host_tenant_apply(
+    inout t: Private,
+    tenant: u64,
+    held: RingLease,
+    length: u64,
+    schema: u32,
+) -> Result[WasmRun, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[WasmRun, u64](
+            nexus_tenant_apply(inout t.host, tenant, held, length, schema, 5),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[WasmRun, u64](e),
+    }
+}
+
+fn port_tenant_read(
+    in t: Private,
+    tenant: u64,
+    held: RingLease,
+    grant: bool,
+    inout bytes: Slice[u8],
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        wasm_tenant_read(in t.port, tenant, held, grant, inout bytes);
+        Result::Ok[u64, u64](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_tenant_read(
+    in t: Private,
+    tenant: u64,
+    held: RingLease,
+    grant: bool,
+    inout bytes: Slice[u8],
+) -> Result[u64, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        nexus_tenant_read(in t.host, tenant, held, grant, inout bytes);
+        Result::Ok[u64, u64](0)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn compare_bytes(inout t: Private, tenant: u64, held: RingLease, grant: bool, length: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut mine = zeros(length);
+    let mut theirs = zeros(length);
+    let a = port_tenant_read(in t, tenant, held, grant, inout mine.as_slice_mut());
+    let b = host_tenant_read(in t, tenant, held, grant, inout theirs.as_slice_mut());
+    note(inout t.differences, same(in a, in b));
+    note(inout t.differences, mine.as_slice().eq(in theirs.as_slice()));
+}
+
+fn port_tenant_grant(in t: Private, tenant: u64, held: RingLease) -> Result[PluginGrant, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginGrant, u64](wasm_tenant_grant(in t.port, tenant, held))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginGrant, u64](e),
+    }
+}
+
+fn host_tenant_grant(in t: Private, tenant: u64, held: RingLease) -> Result[PluginGrant, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[PluginGrant, u64](nexus_tenant_grant(in t.host, tenant, held))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginGrant, u64](e),
+    }
+}
+
+fn port_tenant_metrics(in t: Private, tenant: u64) -> Result[FilterMetrics, u64] {
+    handle Fail[u64] in {
+        Result::Ok[FilterMetrics, u64](wasm_tenant_metrics(in t.port, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FilterMetrics, u64](e),
+    }
+}
+
+fn host_tenant_metrics(in t: Private, tenant: u64) -> Result[FilterMetrics, u64] {
+    handle Fail[u64] in {
+        Result::Ok[FilterMetrics, u64](nexus_tenant_metrics(in t.host, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FilterMetrics, u64](e),
+    }
+}
+
+fn port_tenant_free(in t: Private, tenant: u64) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_tenant_free(in t.port, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_tenant_free(in t: Private, tenant: u64) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](nexus_tenant_free(in t.host, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn port_tenant_release(inout t: Private, tenant: u64, held: RingLease) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_tenant_release(inout t.port, tenant, held))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_tenant_release(inout t: Private, tenant: u64, held: RingLease) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](nexus_tenant_release(inout t.host, tenant, held))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn port_tenant_remove(inout t: Private, tenant: u64) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_tenant_remove(inout t.port, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_tenant_remove(inout t: Private, tenant: u64) -> Result[u64, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](nexus_tenant_remove(inout t.host, tenant))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn tenant_run(inout t: Private, tenant: u64, held: RingLease, length: u64, schema: u32)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_tenant_apply(inout t, tenant, held, length, schema);
+    let b = host_tenant_apply(inout t, tenant, held, length, schema);
+    note(inout t.differences, agreed_run(in a, in b));
+    let grant = port_tenant_grant(in t, tenant, held);
+    let other = host_tenant_grant(in t, tenant, held);
+    note(inout t.differences, agreed_grant(in grant, in other));
+    compare_bytes(inout t, tenant, held, false, held.capacity);
+    compare_bytes(inout t, tenant, held, true, GRANT_BYTES);
+    compare_bytes(inout t, tenant, held, true, GRANT_BYTES +% 1);
+    compare_bytes(inout t, tenant, held, false, held.capacity +% 1);
+    let stats = port_tenant_metrics(in t, tenant);
+    let others = host_tenant_metrics(in t, tenant);
+    note(inout t.differences, agreed_metrics(in stats, in others));
+}
+
+fn tenant_counts(inout t: Private, tenant: u64) {
+    let a = port_tenant_free(in t, tenant);
+    let b = host_tenant_free(in t, tenant);
+    note(inout t.differences, same(in a, in b));
+}
+
+fn tenant_release(inout t: Private, tenant: u64, held: RingLease) {
+    let a = port_tenant_release(inout t, tenant, held);
+    let b = host_tenant_release(inout t, tenant, held);
+    note(inout t.differences, same(in a, in b));
+    tenant_counts(inout t, tenant);
+}
+
+fn tenant_remove(inout t: Private, tenant: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_tenant_remove(inout t, tenant);
+    let b = host_tenant_remove(inout t, tenant);
+    note(inout t.differences, same(in a, in b));
+}
+
+// Rings of their own: leases of one tenant refused by another, misbehaving
+// filters, removal from the middle, and the collection's limits.
+fn private_rings(in f: Filters) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut t = match open_private() {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 1,
+    };
+    tenant_admit(inout t, 1, SLOTS, SLOT_BYTES, in f.threshold.as_slice());
+    tenant_admit(inout t, 2, SLOTS, SLOT_BYTES, in f.even_double.as_slice());
+    tenant_admit(inout t, 3, SLOTS, SLOT_BYTES, in f.misbehaving.as_slice());
+    tenant_add(inout t, 2, SLOTS, SLOT_BYTES, in f.threshold.as_slice());
+    tenant_add(inout t, 4, 0, SLOT_BYTES, in f.threshold.as_slice());
+    tenant_add(inout t, 4, SLOTS, GRANT_BYTES, in f.threshold.as_slice());
+    let unexported = include_str("data/no_export.wat");
+    tenant_add(inout t, 4, SLOTS, SLOT_BYTES, in unexported.as_bytes());
+    let a = tenant_lease(inout t, 1);
+    let b = tenant_lease(inout t, 2);
+    let c = tenant_lease(inout t, 3);
+    let _ = tenant_lease(inout t, 9);
+    for round in 0..4 {
+        let bytes = records(round *% 9 +% 1, round);
+        tenant_write(inout t, 1, a, in bytes.as_slice());
+        tenant_write(inout t, 2, b, in bytes.as_slice());
+        tenant_run(inout t, 1, a, bytes.len(), 1);
+        tenant_run(inout t, 2, b, bytes.len(), 1);
+    }
+    for behavior in 0..BEHAVIORS {
+        if behavior != RECURSION {
+            tenant_write(inout t, 3, c, in records(2, behavior).as_slice());
+            tenant_run(inout t, 3, c, 32, wrapping_u32(behavior));
+        }
+    }
+    let long = records(CAPACITY / RECORD_BYTES +% 1, 0);
+    tenant_write(inout t, 1, a, in long.as_slice());
+    tenant_write(inout t, 2, a, in records(1, 0).as_slice());
+    tenant_run(inout t, 2, a, 16, 1);
+    tenant_run(inout t, 1, a, 17, 1);
+    tenant_release(inout t, 2, a);
+    tenant_release(inout t, 1, a);
+    tenant_release(inout t, 1, a);
+    let again = tenant_lease(inout t, 1);
+    tenant_run(inout t, 1, again, 16, 1);
+    tenant_remove(inout t, 2);
+    tenant_remove(inout t, 2);
+    tenant_run(inout t, 2, b, 16, 1);
+    tenant_run(inout t, 1, again, 16, 1);
+    tenant_run(inout t, 3, c, 16, 0);
+    // A ring past the collection's memory, then one that fills what is left.
+    tenant_add(inout t, 5, 256, 65536, in f.threshold.as_slice());
+    tenant_add(inout t, 5, 254, 65536, in f.threshold.as_slice());
+    tenant_add(inout t, 6, 1, 65536, in f.threshold.as_slice());
+    let differences = t.differences;
+    close_nexus_tenant_rings(inout t.host);
+    differences
+}
+
+// One-page rings up to the most tenants a collection holds.
+fn crowd(in f: Filters) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut t = match open_private() {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 1,
+    };
+    for tenant in 0..CROWD {
+        tenant_add(inout t, tenant, 1, 64, in f.threshold.as_slice());
+    }
+    let last = tenant_lease(inout t, CROWD -% 3);
+    tenant_run(inout t, CROWD -% 3, last, 0, 1);
+    let differences = t.differences;
+    close_nexus_tenant_rings(inout t.host);
+    differences
+}
+
+// 0, or the number of the first ring scenario group that differed.
+pub fn ring_scenarios() -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let f = filters();
+    if shared_ring(in f) != 0 {
+        return 8;
+    }
+    if recursion(in f.misbehaving.as_slice()) != 0 {
+        return 12;
+    }
+    if swept(in f.threshold.as_slice()) != 0 || swept(in f.increment.as_slice()) != 0 {
+        return 9;
+    }
+    if private_rings(in f) != 0 {
+        return 10;
+    }
+    if crowd(in f) != 0 {
+        return 11;
+    }
+    0
+}

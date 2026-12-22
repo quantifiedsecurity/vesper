@@ -121,17 +121,17 @@ const SET: Str = "=";
 const WRAP_ADD: Str = "wrapping_add";
 const WRAP_SUB: Str = "wrapping_sub";
 const WRAP_MUL: Str = "wrapping_mul";
-const NOT: Str = "!";
+pub const NOT: Str = "!";
 const COMPLEMENT: Str = "~";
-const MINUS: Str = "-";
-const AND: Str = "&&";
-const OR: Str = "||";
-const EQUAL: Str = "==";
-const DISTINCT: Str = "!=";
-const LESS: Str = "<";
-const AT_MOST: Str = "<=";
-const GREATER: Str = ">";
-const AT_LEAST: Str = ">=";
+pub const MINUS: Str = "-";
+pub const AND: Str = "&&";
+pub const OR: Str = "||";
+pub const EQUAL: Str = "==";
+pub const DISTINCT: Str = "!=";
+pub const LESS: Str = "<";
+pub const AT_MOST: Str = "<=";
+pub const GREATER: Str = ">";
+pub const AT_LEAST: Str = ">=";
 const ADD: Str = "+";
 const SUB: Str = "-";
 const MUL: Str = "*";
@@ -211,6 +211,9 @@ const ABSENT_PAYLOAD: u64 = 2;
 // The most field and index steps a place is followed through.
 const PLACE_DEPTH: u64 = 64;
 const OPTION_NAME: Str = "Option";
+const IS_SOME_METHOD: Str = "is_some";
+const IS_NONE_METHOD: Str = "is_none";
+const UNWRAP_OR_METHOD: Str = "unwrap_or";
 const SOME_NAME: Str = "Some";
 const NONE_NAME: Str = "None";
 const OPTION_SOME_NAME: Str = "Option::Some";
@@ -6006,7 +6009,15 @@ fn receiver_type(in a: Ast, id: u32, in fr: Frame, start: u32, end: u32, depth: 
 
 // The type of the local `name`, when one parameter or one pattern within
 // `start..end` binds it: a parameter's type, or a `let`'s annotation or value.
-fn local_type(in a: Ast, name: u32, in fr: Frame, start: u32, end: u32, depth: u64) -> u32 {
+// How a local is introduced: the type written for it, or else the `let` value it takes.
+copy struct Binding {
+    ty: u32,
+    value: u32,
+}
+
+// The one declaration of `name` within `start..end`, none when the name has another binder
+// there or is bound by a pattern that no `let` owns.
+fn local_binding(in a: Ast, name: u32, start: u32, end: u32) -> Option[Binding] {
     let mut binders = 0u64;
     let mut declared = none();
     for i in 0..a.params.len() {
@@ -6026,22 +6037,83 @@ fn local_type(in a: Ast, name: u32, in fr: Frame, start: u32, end: u32, depth: u
         }
     }
     if binders != 1 {
-        return none();
+        return Option::None;
     }
     if bound == none() {
-        return declared_name(in a, declared);
+        return Option::Some(Binding { ty: declared, value: none() });
     }
     for i in 0..a.stmts.len() {
         if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](wrapping_u32(i))) {
             if stmt.kind == STMT_LET && stmt.pat == bound {
-                if stmt.ty != none() && type_at(in a, stmt.ty).kind != INFERRED_TYPE {
-                    return declared_name(in a, stmt.ty);
-                }
-                return receiver_type(in a, stmt.value, in fr, start, end, depth);
+                let annotated = stmt.ty != none() && type_at(in a, stmt.ty).kind != INFERRED_TYPE;
+                return Option::Some(Binding {
+                    ty: if annotated { stmt.ty } else { none() },
+                    value: stmt.value,
+                });
             }
         }
     }
-    none()
+    Option::None
+}
+
+fn local_type(in a: Ast, name: u32, in fr: Frame, start: u32, end: u32, depth: u64) -> u32 {
+    match local_binding(in a, name, start, end) {
+        Option::Some(binding) => if binding.ty != none() || binding.value == none() {
+            declared_name(in a, binding.ty)
+        } else {
+            receiver_type(in a, binding.value, in fr, start, end, depth)
+        },
+        Option::None => none(),
+    }
+}
+
+// Whether the value of `id` is declared to be an `Option`: a local by its annotation or its
+// `let` value, and a call by its result.
+fn option_typed(in a: Ast, id: u32, in fr: Frame, start: u32, end: u32, depth: u64) -> bool {
+    if id == none() || depth >= PRODUCT_DEPTH {
+        return false;
+    }
+    let e = expr_at(in a, id);
+    if e.kind == EX_NAME {
+        if lookup(in fr.locals, e.a) == fr.locals.len() {
+            return false;
+        }
+        return match local_binding(in a, e.a, start, end) {
+            Option::Some(binding) => if binding.ty != none() {
+                option_payload(in a, before(in a, binding.ty)) != none()
+            } else {
+                option_typed(in a, binding.value, in fr, start, end, depth +% 1)
+            },
+            Option::None => false,
+        };
+    }
+    if e.kind != EX_CALL {
+        return false;
+    }
+    let callee = expr_at(in a, e.a);
+    if callee.kind != EX_NAME || lookup(in fr.locals, callee.a) != fr.locals.len() {
+        return false;
+    }
+    if is_some_name(in a, callee.a) {
+        return true;
+    }
+    if let Option::Some(method) = associated_function(in a, callee.a) {
+        return match a.fns.at(method.at) {
+            Option::Some(f) => option_payload(in a, f.result) != none(),
+            Option::None => false,
+        };
+    }
+    let mut result = false;
+    let mut matches = 0u64;
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.name == callee.a {
+                result = option_payload(in a, f.result) != none();
+                matches = matches +% 1;
+            }
+        }
+    }
+    matches == 1 && result
 }
 
 // The one method `name` of the type named `ty`: the only function of that name
@@ -6150,7 +6222,11 @@ fn call_modelled(
                 }
                 method_call(in a, inout p, inout fr, in entry, e, method, callee.a, depth)
             },
-            Option::None => cell_method(in a, inout p, inout fr, in entry, e, callee, false, depth),
+            Option::None => if option_typed(in a, callee.a, in fr, p.start, p.end, 0) {
+                option_method(in a, inout p, inout fr, in entry, e, callee, want, depth)
+            } else {
+                cell_method(in a, inout p, inout fr, in entry, e, callee, false, depth)
+            },
         };
     }
     if callee.kind != EX_NAME {
@@ -6380,6 +6456,81 @@ fn sequence_method(
         return fresh_val(inout p, shape(KIND_BOOL, 1));
     }
     unknown()
+}
+
+// A builtin method that reads an option: `is_some`, `is_none`, and `unwrap_or` of a scalar
+// payload.
+fn option_method(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    callee: ExprNode,
+    want: Shape,
+    depth: u64,
+) -> Val {
+    if explicit_receiver_pass(callee) {
+        return unknown();
+    }
+    let option = evaluate(in a, inout p, inout fr, in entry, callee.a, unknown_shape(), depth);
+    let present = match option_wire(in p, option) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    if p.declined || option.width != OPTION_KIDS {
+        return unknown();
+    }
+    let method = callee.b;
+    let count = list_len(in a, e.c);
+    let tag = kid(in p, option, OPTION_TAG);
+    if count == 0 && named(in a, method, in IS_SOME_METHOD) {
+        return tag;
+    }
+    if count == 0 && named(in a, method, in IS_NONE_METHOD) {
+        let held = match term_of(in p, tag) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        return match logical_not(in held) {
+            Option::Some(absent) => intern(inout p, in absent),
+            Option::None => unknown(),
+        };
+    }
+    if count != 1 || !named(in a, method, in UNWRAP_OR_METHOD) {
+        return unknown();
+    }
+    let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    if arg.pass != TyPass::In {
+        return unknown();
+    }
+    let item = kid(in p, option, OPTION_PAYLOAD);
+    let hint = if typed(shape_of(item)) {
+        shape_of(item)
+    } else {
+        want
+    };
+    let other = evaluate(in a, inout p, inout fr, in entry, arg.expr, hint, depth);
+    if p.declined {
+        return unknown();
+    }
+    // `None` holds no payload, so the default is the result.
+    if item.kind == V_LITERAL && item.width == ABSENT_PAYLOAD {
+        return fit(inout p, other, hint);
+    }
+    let width = if typed(shape_of(item)) {
+        shape_of(item)
+    } else if typed(shape_of(other)) {
+        shape_of(other)
+    } else {
+        want
+    };
+    let yes = fit(inout p, item, width);
+    let no = fit(inout p, other, width);
+    choose(inout p, present, yes, no)
 }
 
 fn method_call(

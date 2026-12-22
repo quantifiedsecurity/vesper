@@ -1,0 +1,140 @@
+// What the host functions share, in C memory because a callback that
+// Wasmtime keeps gets only a word: the tenant that is running, the trap the
+// last host function raised, the resource and lend tables and the rejections.
+use @vesper/nexus::{BLOB_SLOT_WORDS, PluginRejection};
+use @vesper/wasmtime::{allocate, word_at, write_word};
+
+const TENANT_AT: u64 = 0;
+const TRAP_AT: u64 = 1;
+const CAPACITY_AT: u64 = 2;
+const REJECTED_AT: u64 = 3;
+const TABLES_AT: u64 = 4;
+const REJECTION_WORDS: u64 = 5;
+// The rejections kept until they are taken; later ones are only counted.
+pub const MAX_REJECTIONS: u64 = 4096;
+const WORD_STRIDE: u64 = 8;
+
+fn at(state: u64, word: u64) -> u64 {
+    state +% word *% WORD_STRIDE
+}
+
+fn read(state: u64, word: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(at(state, word))
+}
+
+fn write(state: u64, word: u64, value: u64) eff [Ffi[WasmtimeMemory]] {
+    write_word(at(state, word), value);
+}
+
+fn table_words(state: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    read(state, CAPACITY_AT) *% BLOB_SLOT_WORDS
+}
+
+fn rejections_at(state: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    TABLES_AT +% table_words(state) *% 2
+}
+
+// A state with `capacity` resources and as many lends, or 0 when C has no
+// memory for it.
+pub fn new_state(capacity: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let words = TABLES_AT +% capacity *% BLOB_SLOT_WORDS *% 2 +% MAX_REJECTIONS *% REJECTION_WORDS;
+    let state = allocate(words, WORD_STRIDE);
+    if state != 0 {
+        write(state, CAPACITY_AT, capacity);
+    }
+    state
+}
+
+pub fn tenant(state: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    read(state, TENANT_AT)
+}
+
+// Names the tenant whose guest runs next and forgets the last trap.
+pub fn enter(state: u64, tenant: u64) eff [Ffi[WasmtimeMemory]] {
+    write(state, TENANT_AT, tenant);
+    write(state, TRAP_AT, 0);
+}
+
+pub fn trapped(state: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    read(state, TRAP_AT)
+}
+
+pub fn record_trap(state: u64, status: u64) eff [Ffi[WasmtimeMemory]] {
+    write(state, TRAP_AT, status);
+}
+
+fn copy_table(state: u64, start: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
+    let count = table_words(state);
+    let mut words = ChunkSeq::with_capacity[u64](count);
+    for i in 0..count {
+        words.push(read(state, start +% i));
+    }
+    words
+}
+
+// Writes the words of `table` that differ from the ones in memory.
+fn put_table(state: u64, start: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
+    for i in 0..table.len() {
+        if let Option::Some(word) = table.try_get(i) {
+            if word != read(state, start +% i) {
+                write(state, start +% i, word);
+            }
+        }
+    }
+}
+
+pub fn resources(state: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
+    copy_table(state, TABLES_AT)
+}
+
+pub fn lends(state: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
+    copy_table(state, TABLES_AT +% table_words(state))
+}
+
+pub fn put_resources(state: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
+    put_table(state, TABLES_AT, in table);
+}
+
+pub fn put_lends(state: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
+    put_table(state, TABLES_AT +% table_words(state), in table);
+}
+
+pub fn record_rejection(state: u64, in found: PluginRejection) eff [Ffi[WasmtimeMemory]] {
+    let count = read(state, REJECTED_AT);
+    if count < MAX_REJECTIONS {
+        let start = rejections_at(state) +% count *% REJECTION_WORDS;
+        write(state, start, found.tenant);
+        write(state, start +% 1, found.operation);
+        write(state, start +% 2, found.r#handle);
+        write(state, start +% 3, widen_u64(found.status));
+        write(state, start +% 4, widen_u64(found.active_borrows));
+    }
+    write(state, REJECTED_AT, count +% 1);
+}
+
+// Copies the kept rejections into `events`, forgets them all, and answers how
+// many there were.
+pub fn drain_rejections(state: u64, inout events: Slice[PluginRejection]) -> u64
+    eff [Ffi[WasmtimeMemory]] {
+    let count = read(state, REJECTED_AT);
+    let kept = if count < MAX_REJECTIONS {
+        count
+    } else {
+        MAX_REJECTIONS
+    };
+    for i in 0..kept {
+        let start = rejections_at(state) +% i *% REJECTION_WORDS;
+        events.try_set(
+            i,
+            PluginRejection {
+                tenant: read(state, start),
+                operation: read(state, start +% 1),
+                r#handle: read(state, start +% 2),
+                status: wrapping_u32(read(state, start +% 3)),
+                active_borrows: wrapping_u32(read(state, start +% 4)),
+            },
+        );
+    }
+    write(state, REJECTED_AT, 0);
+    count
+}

@@ -17,8 +17,9 @@
 // A module written as text (`.wat`) is accepted too.
 use self::host::{Options, Prepared, Report, execute, prepare, release_prepared};
 use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper/stage2-os::{close_file, last_failure, new_lock, open_file, read_at, reallocate};
 use @vesper/wasmtime::{allocate, bytes_at, release, wat_to_wasm, word_at, write_word};
-use self::memory::{append, append_number, append_signed, append_str, c_copy, half_at, say};
+use self::memory::{append, append_number, append_signed, append_str, c_copy, say};
 use self::module::first_core_module;
 use self::record::{
     ENV_WORDS,
@@ -36,7 +37,6 @@ use self::record::{
     RUN_PREOPEN_COUNT,
     WORD,
     field,
-    new_lock,
     set_field,
 };
 
@@ -56,7 +56,6 @@ const MODE_NONE: u64 = 0;
 const MODE_REBUILD: u64 = 1;
 const MODE_NEXT_STAGE: u64 = 2;
 const REBUILD_ARGUMENTS: u64 = 4;
-const O_RDONLY: i32 = 0;
 const READ_CHUNK: u64 = 1048576;
 
 struct Command {
@@ -127,15 +126,15 @@ fn put_pair(record: u64, at: u64, in text: Slice[u8]) -> bool eff [Ffi[WasmtimeM
 // Grows the array of records named by `array_field` and `count_field` by one
 // record of `words` words and answers its address.
 fn add_record(run: u64, array_field: u64, count_field: u64, words: u64) -> u64
-    eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let count = field(run, count_field);
     let bytes = (count +% 1) *% words *% WORD;
-    set_field(run, array_field, Stage2Libc::realloc(field(run, array_field), bytes));
+    set_field(run, array_field, reallocate(field(run, array_field), bytes));
     set_field(run, count_field, count +% 1);
     field(run, array_field) +% count *% words *% WORD
 }
 
-fn add_preopen(run: u64, in text: Slice[u8]) -> bool eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn add_preopen(run: u64, in text: Slice[u8]) -> bool eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let pair = allocate(ENV_WORDS, WORD);
     if !put_pair(pair, 0, in text) {
         release(pair);
@@ -150,61 +149,68 @@ fn add_preopen(run: u64, in text: Slice[u8]) -> bool eff [Ffi[WasmtimeMemory], F
 }
 
 // Sets the guest's arguments to the C copies of `words`.
-fn add_argument(run: u64, in word: Slice[u8]) eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn add_argument(run: u64, in word: Slice[u8]) eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let record = add_record(run, RUN_ARGS, RUN_ARG_COUNT, PAIR_WORDS);
     write_word(record, c_copy(in word));
     write_word(record +% WORD, word.len());
 }
 
-// The `errno` text of the last failed call on `path`.
-fn io_failure(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
-    let error = half_at(Stage2Libc::errno_address());
-    let message = Stage2Libc::strerror(wrapping_i32(widen_u64(error)));
-    let words = bytes_at(message, Stage2Libc::strlen(message));
+// The system's text for the call on `path` that just failed.
+fn io_failure(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    let failure = last_failure();
+    let words = bytes_at(failure.text, failure.bytes);
     let mut line = ChunkSeq::new[u8]();
     append(inout line, in path);
     append_str(inout line, ": ");
     let text = words.as_slice();
     append(inout line, in text);
     append_str(inout line, " (os error ");
-    append_number(inout line, widen_u64(error));
+    append_number(inout line, failure.code);
     append_str(inout line, ")");
     line
 }
 
 fn read_file(in path: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
-    eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let name = c_copy(in path);
-    let fd = Stage2Libc::open(name, O_RDONLY, 0);
+    let file = match open_file(name, false, false, false, false) {
+        Result::Ok(file) => file,
+        Result::Err(_) => {
+            let message = io_failure(in path);
+            release(name);
+            return Result::Err(message);
+        },
+    };
     release(name);
-    if fd < 0 {
-        return Result::Err(io_failure(in path));
-    }
     let buffer = allocate(1, READ_CHUNK);
     let mut bytes = ChunkSeq::new[u8]();
+    let mut offset: u64 = 0;
     loop {
-        let got = Stage2Libc::read(fd, buffer, READ_CHUNK);
-        if got < 0 {
-            let message = io_failure(in path);
-            release(buffer);
-            let _ = Stage2Libc::close(fd);
-            return Result::Err(message);
-        }
+        let got = match read_at(file, buffer, READ_CHUNK, offset) {
+            Result::Ok(got) => got,
+            Result::Err(_) => {
+                let message = io_failure(in path);
+                release(buffer);
+                close_file(file);
+                return Result::Err(message);
+            },
+        };
         if got == 0 {
             break;
         }
-        let part = bytes_at(buffer, wrapping_u64(got));
+        offset = offset +% got;
+        let part = bytes_at(buffer, got);
         for byte in part.as_slice() {
             bytes.push(byte);
         }
     }
     release(buffer);
-    let _ = Stage2Libc::close(fd);
+    close_file(file);
     Result::Ok(bytes)
 }
 
 fn print_report(in report: Report, in prepared: Prepared, compiled: bool)
-    eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     // Only the first report includes the time spent compiling the module.
     let compile_millis = if compiled { prepared.compile_millis } else { 0 };
     let compile_cpu = if compiled {
@@ -236,7 +242,7 @@ fn run_once(
     in prepared: Prepared,
     in options: Options,
     compiled: bool,
-) -> Result[u64, ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+) -> Result[u64, ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     match execute(run, in prepared, in options) {
         Result::Ok(report) => {
             if options.report {
@@ -251,7 +257,7 @@ fn run_once(
 // The arguments of the second run of `--rebuild`: the host module, the guest
 // package, the guest output and the entry.
 fn rebuild_arguments(run: u64, in command: Command, package: ChunkSeq[u8], entry: ChunkSeq[u8])
-    eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     set_field(run, RUN_ARG_COUNT, 0);
     let host_module = command.host_module.as_slice();
     add_argument(run, in host_module);
@@ -286,7 +292,7 @@ fn arguments_word(run: u64, index: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]
 }
 
 fn run_program(run: u64, in command: Command, in options: Options) -> Result[u64, ChunkSeq[u8]]
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let path = command.module.as_slice();
     let bytes = match read_file(in path) {
         Result::Ok(bytes) => bytes,
@@ -421,7 +427,7 @@ struct Parsed {
 }
 
 fn parse(run: u64) -> Result[Parsed, ChunkSeq[u8]]
-    eff [Ffi[StdEnv], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[StdEnv], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let mut options = Options {
         memory_reservation: 0,
         cache: false,
@@ -545,7 +551,7 @@ fn parse(run: u64) -> Result[Parsed, ChunkSeq[u8]]
     Result::Err(line_of(USAGE))
 }
 
-fn main() -> u64 eff [Ffi[StdEnv], Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn main() -> u64 eff [Ffi[StdEnv], Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let run = allocate(1, RUN_BYTES);
     set_field(run, RUN_LOCK, new_lock());
     let outcome = match parse(run) {

@@ -3017,6 +3017,18 @@ fn guarded_element_view(inout l: L, source: Ex) -> bool {
     checked_result
 }
 
+// Whether expression `id` is a `Shared` handle, which a match only reads
+// through: its arms' bindings borrow the block and release nothing.
+fn shared_scrutinee(inout l: L, id: u64) -> bool {
+    let at = l.ast.ex(id);
+    let ty = type_at(inout l, at.s0, at.s1);
+    let node = l.ctx.types.node(ty);
+    l.ctx.world.shared_active
+        && node.kind == TyKind::Named
+        && node.n == 1
+        && node.name == l.ctx.world.k.shared
+}
+
 fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let source = l.ast.ex(ex.a);
     let mut path = take_vector[u32](inout l.ctx.types.work.ids);
@@ -3024,12 +3036,17 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let param = permission(in l, root);
     let lent = param != NONE64 && l.ast.param(param).pass != TyPass::Sink;
     let view = guarded_element_view(inout l, source);
-    let value = expr(inout l, ex.a);
+    let shared = shared_scrutinee(inout l, ex.a);
+    let value = if shared {
+        argument(inout l, ex.a, TyPass::In, 0, 0).value
+    } else {
+        expr(inout l, ex.a)
+    };
     let value_ty = val_ty(in l, value);
     // Matching a place of a borrowed binding borrows it only when its type
     // is not copy (`Checker::borrowed_scrutinee`); a copy scrutinee is bound
-    // to an owned match slot.
-    let borrowed = (lent && !copy_type(in l, value_ty)) || view;
+    // to an owned match slot. A `Shared` handle is always borrowed.
+    let borrowed = (lent && !copy_type(in l, value_ty)) || view || shared;
     let slot = if borrowed {
         NONE32
     } else {
@@ -3295,8 +3312,11 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
         }
     }
     // `match inout e`: the scrutinee is read `inout`, so its arms' bindings
-    // write through it (§4.3).
-    let value = if ex.c == MATCH_WRITABLE {
+    // write through it (§4.3). A `Shared` handle is only ever lent `in`, so
+    // a write through what its arms bind is refused.
+    let value = if shared_scrutinee(inout l, ex.a) {
+        argument(inout l, ex.a, TyPass::In, 0, 0).value
+    } else if ex.c == MATCH_WRITABLE {
         let scrutinee = argument(inout l, ex.a, TyPass::Inout, 0, 0);
         if scrutinee.root == 0 {
             // Not a place: the arms would bind a temporary.

@@ -3,6 +3,18 @@
 // The instances share the memories the module imports; a memory the module
 // defines is fresh for each thread.
 use self::signal::{Signal, compile_waker, signal_guest};
+use @vesper/stage2-os::{
+    Usage,
+    advise_huge_pages,
+    current_rss_kib,
+    join_thread,
+    now_millis,
+    process_usage,
+    release_pages,
+    sleep_micros,
+    thread_handle,
+    thread_request,
+};
 use @vesper/wasmtime::{
     CoreFailure,
     allocate,
@@ -27,7 +39,6 @@ use self::files::drop_handles;
 use self::guest::{Call, answer, argument, fail};
 use self::memory::{append, append_hex, append_number, append_signed, append_str, c_copy, say};
 use self::module::module_imports;
-use self::process::{Usage, current_rss_kib, now_millis, usage};
 use self::record::{
     RUN_ABORTED,
     RUN_ENGINE,
@@ -119,16 +130,14 @@ const SHUTDOWN_GRACE_MILLIS: u64 = 5000;
 const ABORT_NUDGE_MICROS: u32 = 5000;
 const JOIN_POLL_MICROS: u32 = 1000;
 const HUGE_PAGE_BATCH: u64 = 33554432;
-const MADV_DONTNEED: i32 = 4;
-const MADV_HUGEPAGE: i32 = 14;
-// `pthread_attr_t` of glibc is 56 bytes on x86-64 and 64 on AArch64.
-const ATTRIBUTE_BYTES: u64 = 64;
-
-// A thread's record: the run, its id and the argument it starts with.
+// A thread's record: the run, its id, the argument it starts with, the
+// system's handle of it and whether it has finished.
 const THREAD_RUN: u64 = 0;
 const THREAD_TID: u64 = 8;
 const THREAD_START: u64 = 16;
-const THREAD_BYTES: u64 = 24;
+const THREAD_HANDLE: u64 = 24;
+const THREAD_DONE: u64 = 32;
+const THREAD_BYTES: u64 = 40;
 
 // What a host function is called with: the run and which import it is.
 const IMPORT_RUN: u64 = 0;
@@ -181,7 +190,7 @@ fn text_of(words: Str) -> ChunkSeq[u8] {
 }
 
 fn engine_config(in options: Options, threaded: bool) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let config = Wasmtime::wasm_config_new();
     if config == 0 {
         return 0;
@@ -217,9 +226,9 @@ const CACHE_UNAVAILABLE: Str = "vesper-stage2-runner: cache unavailable: ";
 
 // Compiles the core module `bytes`.
 pub fn prepare(in options: Options, in bytes: Slice[u8]) -> Result[Prepared, ChunkSeq[u8]]
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let started = now_millis();
-    let cpu_start = usage().cpu_millis;
+    let cpu_start = process_usage().cpu_millis;
     let threaded = options.epoch_interrupts
         && module_imports(in bytes, THREAD_SPAWN_MODULE, THREAD_SPAWN_IMPORT);
     let config = engine_config(in options, threaded);
@@ -239,7 +248,7 @@ pub fn prepare(in options: Options, in bytes: Slice[u8]) -> Result[Prepared, Chu
                     module,
                     threaded,
                     compile_millis: now_millis() -% started,
-                    compile_cpu_millis: usage().cpu_millis -% cpu_start,
+                    compile_cpu_millis: process_usage().cpu_millis -% cpu_start,
                 },
             )
         },
@@ -686,7 +695,7 @@ fn define_memories(run: u64, context: u64) -> Option[ChunkSeq[u8]]
 // ---------------------------------------------------------------------------
 // The host functions.
 
-fn decommit(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn decommit(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let which = widen_u64(argument(in call, 0));
     let offset = widen_u64(argument(in call, 1));
     let length = widen_u64(argument(in call, 2));
@@ -713,9 +722,7 @@ fn decommit(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage
     } else {
         if length > 0 {
             let start = Wasmtime::wasmtime_sharedmemory_data(memory) +% offset;
-            if Stage2Libc::madvise(start, length, MADV_DONTNEED) != 0 {
-                let _ = Stage2Libc::fill(start, 0, length);
-            }
+            release_pages(start, length);
         }
         return;
     }
@@ -739,7 +746,7 @@ fn sign_extended(value: u64) -> u64 {
 
 // Every import of the module calls this: `env` names the run and the import.
 pub fn host_call(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let run = field(env, IMPORT_RUN);
     let op = field(env, IMPORT_OP);
     let mut call = Call {
@@ -768,8 +775,7 @@ pub fn host_call(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nre
 // parked threads and interrupts running ones. Thread 0 may be parked on a
 // word only a dead worker would have written: the notify wakes it, and the
 // epoch interrupts it the moment it runs Wasm again.
-fn abort(run: u64, in message: Slice[u8])
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn abort(run: u64, in message: Slice[u8]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     lock(run);
     if field(run, RUN_TRAP) == 0 {
         set_field(run, RUN_TRAP, c_copy(in message));
@@ -783,7 +789,7 @@ fn abort(run: u64, in message: Slice[u8])
     }
 }
 
-fn aborted(run: u64) -> bool eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn aborted(run: u64) -> bool eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     lock(run);
     let found = field(run, RUN_ABORTED) != 0;
     unlock(run);
@@ -791,7 +797,7 @@ fn aborted(run: u64) -> bool eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
 }
 
 fn fail_thread(run: u64, tid: u64, in message: Slice[u8])
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let mut line = text_of("thread ");
     append_number(inout line, tid);
     append_str(inout line, " trapped: ");
@@ -902,7 +908,7 @@ fn run_worker(context: u64, instance: u64, tid: u64, start: u64) -> Option[Chunk
 
 // Runs one thread to its end. Any failure aborts the whole run.
 fn run_thread(run: u64, tid: u64, start: u64)
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let store = Wasmtime::wasmtime_store_new(field(run, RUN_ENGINE), 0, 0);
     if store == 0 {
         fail_thread(run, tid, in "Wasmtime made no store".as_bytes());
@@ -935,37 +941,49 @@ fn run_thread(run: u64, tid: u64, start: u64)
     Wasmtime::wasmtime_store_delete(store);
 }
 
-pub fn thread_main(record: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
-    let run = field(record, THREAD_RUN);
-    let tid = field(record, THREAD_TID);
-    let start = field(record, THREAD_START);
-    release(record);
-    run_thread(run, tid, start);
+pub fn thread_main(record: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    run_thread(field(record, THREAD_RUN), field(record, THREAD_TID), field(record, THREAD_START));
+    set_field(record, THREAD_DONE, 1);
     0
 }
 
-// Starts a thread of the run on a large stack, 0 when the system refuses.
-fn start_thread(run: u64, tid: u64, start: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+// Starts a thread of the run on a large stack and answers its record, 0 when
+// the system refuses.
+fn start_thread(run: u64, tid: u64, start: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let record = allocate(1, THREAD_BYTES);
     set_field(record, THREAD_RUN, run);
     set_field(record, THREAD_TID, tid);
     set_field(record, THREAD_START, start);
-    let attributes = allocate(1, ATTRIBUTE_BYTES);
-    let _ = Stage2Libc::pthread_attr_init(attributes);
-    let _ = Stage2Libc::pthread_attr_setstacksize(attributes, THREAD_STACK_BYTES);
-    let mut thread = Word { value: 0 };
-    let refused = Stage2Libc::pthread_create(inout thread, attributes, thread_main, record);
-    let _ = Stage2Libc::pthread_attr_destroy(attributes);
-    release(attributes);
-    if refused != 0 {
+    let request = thread_request(THREAD_STACK_BYTES);
+    let result = Stage2Os::create_thread(
+        request.first,
+        request.second,
+        thread_main,
+        record,
+        request.flags,
+        0,
+    );
+    let handle = thread_handle(in request, result);
+    if handle == 0 {
         release(record);
         return 0;
     }
-    thread.value
+    set_field(record, THREAD_HANDLE, handle);
+    record
+}
+
+fn finished(thread: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    field(thread, THREAD_DONE) != 0
+}
+
+// Waits for a started thread to end and releases its record.
+fn join_record(thread: u64) eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    join_thread(field(thread, THREAD_HANDLE));
+    release(thread);
 }
 
 // `wasi:thread-spawn`: starts a worker, or answers `SPAWN_FAILED`.
-fn spawn_worker(run: u64, start: u32) -> u32 eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn spawn_worker(run: u64, start: u32) -> u32 eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     lock(run);
     let tid = field(run, RUN_NEXT_TID);
     let mut answer_ = SPAWN_FAILED;
@@ -988,7 +1006,7 @@ fn spawn_worker(run: u64, start: u32) -> u32 eff [Ffi[WasmtimeMemory], Ffi[Stage
     answer_
 }
 
-fn pop_worker(run: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn pop_worker(run: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     lock(run);
     let count = field(run, RUN_WORKER_COUNT);
     let thread = if count == 0 {
@@ -1003,7 +1021,7 @@ fn pop_worker(run: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
 
 // Asks parked workers to return after thread 0 has, gives them the grace
 // period, then interrupts any still running, and joins all.
-fn shutdown_workers(run: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn shutdown_workers(run: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     signal_guest(run, in Signal::Shutdown);
     let deadline = now_millis() +% SHUTDOWN_GRACE_MILLIS;
     loop {
@@ -1011,7 +1029,10 @@ fn shutdown_workers(run: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage
         if thread == 0 {
             break;
         }
-        while Stage2Libc::pthread_tryjoin_np(thread, 0) != 0 {
+        loop {
+            if finished(thread) {
+                break;
+            }
             if now_millis() >= deadline && !aborted(run) {
                 // A worker that ignored the flag: interrupt it.
                 lock(run);
@@ -1020,15 +1041,16 @@ fn shutdown_workers(run: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage
                 Wasmtime::wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
                 signal_guest(run, in Signal::Wake);
             }
-            let _ = Stage2Libc::usleep(JOIN_POLL_MICROS);
+            sleep_micros(JOIN_POLL_MICROS);
         }
+        join_record(thread);
     }
 }
 
 // Transparent huge pages for the growing world memory, in batches so that
 // small growth costs no call. It is advice only.
 fn advise_growth(run: u64, inout advised: u64)
-    eff [Ffi[Wasmtime], Ffi[Stage2Libc], Ffi[WasmtimeMemory]] {
+    eff [Ffi[Wasmtime], Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
     let world = field(run, RUN_WORLD);
     if world == 0 {
         return;
@@ -1038,7 +1060,7 @@ fn advise_growth(run: u64, inout advised: u64)
         return;
     }
     let data = Wasmtime::wasmtime_sharedmemory_data(world);
-    let _ = Stage2Libc::madvise(data +% advised, size -% advised, MADV_HUGEPAGE);
+    advise_huge_pages(data +% advised, size -% advised);
     advised = size;
 }
 
@@ -1052,10 +1074,13 @@ pub struct Report {
 }
 
 fn watch_entry(run: u64, thread: u64, in options: Options, started: u64, cpu_start: u64)
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let mut advised: u64 = 0;
     let mut next_sample = options.sample_millis;
-    while Stage2Libc::pthread_tryjoin_np(thread, 0) != 0 {
+    loop {
+        if finished(thread) {
+            break;
+        }
         if options.huge_pages {
             advise_growth(run, inout advised);
         }
@@ -1070,14 +1095,15 @@ fn watch_entry(run: u64, thread: u64, in options: Options, started: u64, cpu_sta
             let wall = now_millis() -% started;
             if wall >= next_sample {
                 next_sample = wall +% options.sample_millis;
-                print_sample(wall, usage().cpu_millis -% cpu_start, current_rss_kib());
+                print_sample(wall, process_usage().cpu_millis -% cpu_start, current_rss_kib());
             }
         }
-        let _ = Stage2Libc::usleep(ABORT_NUDGE_MICROS);
+        sleep_micros(ABORT_NUDGE_MICROS);
     }
+    join_record(thread);
 }
 
-fn print_sample(wall: u64, cpu: u64, rss: u64) eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn print_sample(wall: u64, cpu: u64, rss: u64) eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let mut line = text_of("vesper-stage2-runner: sample elapsed_ms ");
     append_number(inout line, wall);
     append_str(inout line, " cpu_ms ");
@@ -1109,7 +1135,7 @@ fn reset_run(run: u64, in prepared: Prepared, in options: Options) eff [Ffi[Wasm
     set_field(run, RUN_EXIT, 0);
 }
 
-fn end_run(run: u64, records: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+fn end_run(run: u64, records: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     drop_handles(run);
     let linker = field(run, RUN_LINKER);
     if linker != 0 {
@@ -1133,9 +1159,9 @@ fn end_run(run: u64, records: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[
 // Runs a prepared module once, on fresh shared memories, handles and threads.
 // `run` holds the guest's arguments, variables, preopens and entry.
 pub fn execute(run: u64, in prepared: Prepared, in options: Options) -> Result[Report, ChunkSeq[u8]]
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
     let started = now_millis();
-    let cpu_start = usage().cpu_millis;
+    let cpu_start = process_usage().cpu_millis;
     reset_run(run, in prepared, in options);
     let records = allocate(IMPORT_COUNT, IMPORT_BYTES);
     if let Option::Some(message) = create_memories(run) {
@@ -1167,9 +1193,9 @@ pub fn execute(run: u64, in prepared: Prepared, in options: Options) -> Result[R
             Report {
                 exit: field(run, RUN_EXIT),
                 threads_started: field(run, RUN_NEXT_TID) -% FIRST_WORKER_TID,
-                peak_rss_kib: usage().peak_rss_kib,
+                peak_rss_kib: process_usage().peak_rss_kib,
                 elapsed_millis: now_millis() -% started,
-                execution_cpu_millis: usage().cpu_millis -% cpu_start,
+                execution_cpu_millis: process_usage().cpu_millis -% cpu_start,
             },
         )
     };

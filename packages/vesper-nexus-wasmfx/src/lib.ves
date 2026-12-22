@@ -1,0 +1,191 @@
+// @vesper/nexus-wasmfx: the WasmFX (stack-switching) probe and one lowered
+// effect handler.
+//
+// `wasmfx_probe` runs `data/yield_sum.wat` on the linked Wasmtime and reports
+// whether it ran. Nothing here lowers Vesper source to WasmFX: the module is a
+// hand-lowered one-shot `Yield` effect and its handler, showing the shape such
+// a lowering targets:
+//
+//     effect Yield { fn yield_(v: i32) -> Unit }
+//     fn producer() -> i32 eff [Yield] { Yield::yield_(1); Yield::yield_(2); 3 }
+//     handle producer() with { yield_(v, k) => { acc += v; resume k } }
+//
+// The effect operation is a control tag, `producer` becomes a continuation
+// built with `cont.new`, each `Yield::yield_` is a `suspend`, and the handler
+// is a `resume` loop with an `on` clause. Each continuation is resumed at most
+// once, matching Vesper's one-shot effect discipline.
+//
+// A Wasmtime built without stack switching still accepts the configuration,
+// compiles and instantiates the module, and aborts the process at the first
+// switch, so the probe makes that call in a child process.
+use @vesper/wasmtime::{
+    CoreFailure,
+    StoreLimits,
+    call_function,
+    compile_module,
+    exported_extern,
+    function_of,
+    i32_of,
+    instantiate_module,
+    new_store,
+    new_values,
+    release,
+    wat_to_wasm,
+};
+
+// What the probe configures, for reports.
+pub const PROBE_CONFIG: Str = "wasmtime 51.0.1, Cranelift, wasm_function_references, wasm_exceptions, wasm_stack_switching";
+
+const HANDLE_SUM_EXPORT: Str = "handle_sum";
+// A negative limit leaves Wasmtime's default in place.
+const UNLIMITED: i64 = -1;
+const ENABLED: u8 = 1;
+// The child's exit status is the sum, which is below this one, kept for a call
+// that fails.
+const FAILED_CALL: i32 = 255;
+// `waitpid` status: the signal in the low seven bits, the exit status above
+// the low eight.
+const SIGNAL_VALUES: i32 = 128;
+const EXIT_SHIFT: i32 = 256;
+// `EINTR`, the same on Linux and macOS.
+const INTERRUPTED: i32 = 4;
+const STANDARD_ERROR: i32 = 2;
+
+pub enum WasmFxSupport {
+    // The engine ran the example; the handler's sum, 6 when it is right.
+    Exercised(u64),
+    // What stopped it, and where.
+    Unavailable(ChunkSeq[u8]),
+}
+
+fn text(source: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in source.as_bytes());
+    bytes
+}
+
+fn unavailable(stage: Str, in reason: Slice[u8]) -> WasmFxSupport {
+    let mut message = text(stage);
+    message.extend(in reason);
+    WasmFxSupport::Unavailable(message)
+}
+
+fn stack_switching_engine() -> u64 eff [Ffi[Wasmtime]] {
+    let config = Wasmtime::wasm_config_new();
+    Wasmtime::wasmtime_config_wasm_function_references_set(config, ENABLED);
+    Wasmtime::wasmtime_config_wasm_exceptions_set(config, ENABLED);
+    Wasmtime::wasmtime_config_wasm_stack_switching_set(config, ENABLED);
+    Wasmtime::wasm_engine_new_with_config(config)
+}
+
+// Calls the export in a child process, so that a Wasmtime that cannot switch
+// stacks ends the child and not the caller.
+fn call_in_child(context: u64, function: u64) -> WasmFxSupport
+    eff [Ffi[NexusProbe], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let result = new_values(1);
+    let (child, _) = NexusProbe::fork();
+    if child == 0 {
+        // The abort it may die of would print a panic message.
+        let _ = NexusProbe::close(STANDARD_ERROR);
+        let exit = match call_function(context, function, 0, 0, result, 1) {
+            Option::Some(_) => FAILED_CALL,
+            Option::None => wrapping_i32(i32_of(result)),
+        };
+        NexusProbe::_exit(exit);
+    }
+    release(result);
+    if child < 0 {
+        return unavailable("run: ", in "no child process".as_bytes());
+    }
+    let mut status: i32 = 0;
+    let mut waited: i32 = -1;
+    let mut errno: i32 = INTERRUPTED;
+    while waited < 0 && errno == INTERRUPTED {
+        let (found, failed) = NexusProbe::waitpid(child, inout status, 0);
+        waited = found;
+        errno = failed;
+    }
+    if waited < 0 {
+        return unavailable("run: ", in "the child was lost".as_bytes());
+    }
+    if status % SIGNAL_VALUES != 0 {
+        return unavailable("run: ", in "the first stack switch ended the process".as_bytes());
+    }
+    let exit = status / EXIT_SHIFT;
+    if exit == FAILED_CALL {
+        return unavailable("run: ", in "the call trapped".as_bytes());
+    }
+    WasmFxSupport::Exercised(wrapping_u64(exit))
+}
+
+fn run_module(engine: u64, context: u64, linker: u64, module: u64) -> WasmFxSupport
+    eff [Ffi[NexusProbe], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let instance = match instantiate_module(linker, context, module) {
+        Result::Ok(found) => found,
+        Result::Err(failure) => {
+            let CoreFailure { trap, message } = failure;
+            return unavailable("instantiate: ", in message.as_slice());
+        },
+    };
+    let found = match exported_extern(context, instance, HANDLE_SUM_EXPORT) {
+        Option::Some(export) => {
+            let support = call_in_child(context, function_of(export));
+            release(export);
+            support
+        },
+        Option::None => unavailable("export: ", in "handle_sum is missing".as_bytes()),
+    };
+    release(instance);
+    found
+}
+
+// The example module, as text.
+pub fn wasmfx_example() -> Str {
+    include_str("data/yield_sum.wat")
+}
+
+// Tries to run the example.
+pub fn wasmfx_probe() -> WasmFxSupport eff [Ffi[NexusProbe], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let engine = stack_switching_engine();
+    if engine == 0 {
+        return unavailable("engine: ", in "the configuration was refused".as_bytes());
+    }
+    let source = wasmfx_example();
+    let wasm = match wat_to_wasm(in source.as_bytes()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(message) => {
+            Wasmtime::wasm_engine_delete(engine);
+            return unavailable("assemble: ", in message.as_slice());
+        },
+    };
+    let module = match compile_module(engine, in wasm.as_slice()) {
+        Result::Ok(found) => found,
+        Result::Err(message) => {
+            Wasmtime::wasm_engine_delete(engine);
+            return unavailable("compile: ", in message.as_slice());
+        },
+    };
+    let store = new_store(
+        engine,
+        in StoreLimits {
+            memory_bytes: UNLIMITED,
+            table_elements: UNLIMITED,
+            instances: UNLIMITED,
+            tables: UNLIMITED,
+            memories: UNLIMITED,
+        },
+    );
+    let found = if store == 0 {
+        unavailable("store: ", in "no store".as_bytes())
+    } else {
+        let context = Wasmtime::wasmtime_store_context(store);
+        let linker = Wasmtime::wasmtime_linker_new(engine);
+        let support = run_module(engine, context, linker, module);
+        Wasmtime::wasmtime_linker_delete(linker);
+        Wasmtime::wasmtime_store_delete(store);
+        support
+    };
+    Wasmtime::wasmtime_module_delete(module);
+    Wasmtime::wasm_engine_delete(engine);
+    found
+}

@@ -12,53 +12,30 @@ both must write the same files.
 component of the same builder: the runner's object must be deterministic and
 equal the Wasmtime CLI's.
 
-Linux x86-64 only.
+`--seed-build` runs the committed seed on the runner alone and needs no
+Wasmtime CLI: it must build the corpus.
+
+Linux x86-64 and macOS AArch64; `--seed` and `--port-builder` are checked on
+Linux. `scripts/windows/test-stage2-runner.ps1` runs the cases and the seed
+build on Windows.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir", "wasmtime_memory_args")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
-load("./lib/wasmtime-c-api.axl", "c_api_libraries")
+load("./lib/wasmtime-c-api.axl", "c_api_libraries", "c_api_loader_variable")
 
 _PACKAGE = "packages/vesper-stage2-runner"
 _FIXTURES = "tests/wasmtime/stage2-runner"
 _WASMTIME = "@wasmtime//:wasmtime"
-_LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
-# A run that takes longer than this has hung.
+# A run that takes longer than this has hung. macOS has no `timeout` program:
+# there the CI step's own limit ends a hung run.
 _HANG_SECONDS = "60"
-_FAILED = 2
-# Three workers, whose ids add up to this.
-_TID_SUM = 6
-
-# (what, arguments, exit status, strings standard error must contain).
-_CASES = [
-    ("workers share the world memory", ["--report", "--entry", "run", "barrier.wat"], _TID_SUM, ["threads 3"]),
-    ("workers run without epoch checks", ["--report", "--no-epoch-interrupts", "--entry", "run", "barrier.wat"], _TID_SUM, ["threads 3"]),
-    ("huge pages", ["--huge-pages", "--entry", "run", "barrier.wat"], _TID_SUM, []),
-    ("the compilation cache", ["--cache", "--entry", "run", "barrier.wat"], _TID_SUM, []),
-    ("the compilation cache, again", ["--cache", "--entry", "run", "barrier.wat"], _TID_SUM, []),
-    ("a worker trap wakes thread 0", ["--entry", "run", "worker-trap.wat"], _FAILED, ["trapped", "unreachable"]),
-    ("a worker trap without epoch checks", ["--no-epoch-interrupts", "--entry", "run", "worker-trap.wat"], _FAILED, ["unreachable"]),
-    ("a trap in thread 0 stops the pool without epoch checks", ["--no-epoch-interrupts", "--entry", "run", "pool-trap.wat"], _FAILED, ["unreachable"]),
-    ("the thread limit", ["--report", "--max-threads", "1", "--entry", "run", "spawn-return.wat"], 0, ["threads 1"]),
-    ("decommit zeroes pages", ["--entry", "run", "decommit.wat"], 0, []),
-    ("decommit refuses a misaligned range", ["--entry", "misaligned", "decommit.wat"], _FAILED, ["decommit: 0x1+0x10000 is not page-aligned"]),
-    ("decommit refuses a range past the memory", ["--entry", "past-the-memory", "decommit.wat"], _FAILED, ["is past the memory"]),
-    ("decommit refuses an unknown memory", ["--entry", "no-memory", "decommit.wat"], _FAILED, ["decommit: no memory 7"]),
-    ("decommit refuses an absent memory", ["--entry", "absent-memory", "decommit.wat"], _FAILED, ["module has no memory 0"]),
-    ("one shared memory, and the pool stop", ["--entry", "run", "single-memory.wat"], _FAILED, ["unreachable"]),
-    ("an import the host does not serve", ["--entry", "run", "unknown-import.wat"], _FAILED, ["vesper:cranelift/vcl@0.1.0", "vcl-data-new"]),
-    ("samples", ["--sample-ms", "100", "--entry", "run", "slow.wat"], 0, ["sample elapsed_ms"]),
-    ("a self-build that reaches its fixed point", ["--report", "--rebuild", "fixed-point.wat", "/unused", "--entry", "run", "fixed-point.wat", "package", "output", "main"], 0, ["compile_ms 0"]),
-    ("a self-build that misses it", ["--rebuild", "barrier.wat", "/unused", "--entry", "run", "fixed-point.wat", "package", "output", "main"], _FAILED, ["fixed-point mismatch"]),
-    ("a next stage that changes", ["--next-stage", "barrier.wat", "/unused", "--entry", "run", "fixed-point.wat", "package", "output", "main"], _TID_SUM, []),
-    ("a self-build without its arguments", ["--rebuild", "a", "b", "barrier.wat"], _FAILED, ["--rebuild needs PACKAGE OUTPUT ENTRY"]),
-    ("no module", [], _FAILED, ["usage:"]),
-]
-# Thread 0 returns while its workers wait on the job futex: the run ends, and
-# an interrupted worker may be reported.
-_PARKED = ["--entry", "run", "parked-workers.wat"]
-_INTERRUPTED = "interrupt"
+_NO_TIMEOUT_OS = "macos"
+# The command lines and their outcomes, which
+# `scripts/windows/test-stage2-runner.ps1` runs too. A case passes with its exit
+# status and every `stderr` text, or with `or_stderr` in standard error.
+_CASES = "cases.json"
 
 _CORPUS = ["fibonacci.ves", "counter.ves", "closures.ves", "fail.ves"]
 # The fewest corpus programs that must build. The rest may decline, and then
@@ -80,20 +57,24 @@ _PORT_RESERVATION = "17179869184"
 def _fail(ctx: TaskContext, message: str) -> None:
     ctx.std.process.exit(1, "stage2 runner: " + message)
 
+def _library_environment(ctx: TaskContext, libraries: str) -> dict[str, str]:
+    return {c_api_loader_variable(ctx): libraries}
+
 def _run(ctx: TaskContext, program: str, args: list[str], cwd: str, libraries: str):
-    child = command(ctx, "timeout", [_HANG_SECONDS, program] + args, cwd, {_LOADER_PATH_VARIABLE: libraries})
+    line = [program] + args
+    if ctx.std.env.os() != _NO_TIMEOUT_OS:
+        line = ["timeout", _HANG_SECONDS] + line
+    child = command(ctx, line[0], line[1:], cwd, _library_environment(ctx, libraries))
     return child.stdout("piped").stderr("piped").spawn().wait_with_output()
 
 def _check_cases(ctx: TaskContext, program: str, fixtures: str, libraries: str) -> None:
-    for what, args, status, wanted in _CASES:
-        result = _run(ctx, program, args, fixtures, libraries)
-        if exit_code(result.status) != status or any([text not in result.stderr for text in wanted]):
+    for case in json.decode(ctx.std.fs.read_to_string(fixtures + "/" + _CASES)):
+        result = _run(ctx, program, case["args"], fixtures, libraries)
+        passed = exit_code(result.status) == case["status"] and all([text in result.stderr for text in case["stderr"]])
+        other = case.get("or_stderr")
+        if not passed and not (other and other in result.stderr):
             ctx.std.io.stderr.write(result.stderr)
-            _fail(ctx, "%s: exit %d" % (what, exit_code(result.status)))
-    parked = _run(ctx, program, _PARKED, fixtures, libraries)
-    if exit_code(parked.status) != 0 and _INTERRUPTED not in parked.stderr:
-        ctx.std.io.stderr.write(parked.stderr)
-        _fail(ctx, "parked workers: exit %d" % exit_code(parked.status))
+            _fail(ctx, "%s: exit %d" % (case["what"], exit_code(result.status)))
 
 def _outcome(ctx: TaskContext, directory: str) -> str:
     """The module written into `directory`, as its hash, or the text of the decline."""
@@ -120,7 +101,7 @@ def _both_hosts(ctx: TaskContext, program: str, wasmtime: str, root: str, work: 
             check(ctx, wasmtime, args, root)
         else:
             args = ["--dir", root + "=.", "--dir", out + "=/out", root + "/" + SEED] + guest
-            check(ctx, program, args, root, {_LOADER_PATH_VARIABLE: libraries})
+            check(ctx, program, args, root, _library_environment(ctx, libraries))
         outcomes.append(_outcome(ctx, out))
     if outcomes[0] != outcomes[1]:
         _fail(ctx, "%s: the component and the core module disagree:\n%s\n%s" % (package, outcomes[0], outcomes[1]))
@@ -138,6 +119,23 @@ def _check_seed(ctx: TaskContext, program: str, wasmtime: str, root: str, work: 
     compiler = _both_hosts(ctx, program, wasmtime, root, work + "/self", "packages/vesper-stage2", libraries, None)
     if not compiler.startswith("built "):
         _fail(ctx, "packages/vesper-stage2 did not build:\n" + compiler)
+
+def _check_seed_build(ctx: TaskContext, program: str, root: str, work: str, libraries: str) -> None:
+    fetch_seed(ctx, root)
+    built = 0
+    for example in _CORPUS:
+        out = work + "/" + example
+        ctx.std.fs.create_dir_all(out + "/pkg/src")
+        ctx.std.fs.copy(root + "/examples/" + example, out + "/pkg/src/main.ves")
+        ctx.std.fs.write(out + "/pkg/Loom.toml", _CORPUS_MANIFEST)
+        args = ["--dir", root + "=.", "--dir", out + "=/out", root + "/" + SEED, "/out/pkg", "/out/" + _MODULE, "main"]
+        check(ctx, program, args, root, _library_environment(ctx, libraries))
+        if ctx.std.fs.exists(out + "/" + _MODULE):
+            built += 1
+        elif not ctx.std.fs.exists(out + "/" + _MODULE + _ERRORS):
+            _fail(ctx, "%s: neither a module nor an error text" % example)
+    if built < _MIN_BUILT:
+        _fail(ctx, "only %d corpus programs built" % built)
 
 def _port_build(ctx: TaskContext, work: str, root: str) -> str:
     ctx.std.fs.create_dir_all(work)
@@ -160,7 +158,7 @@ def _check_port_builder(ctx: TaskContext, program: str, wasmtime: str, root: str
     runs = [_port_build(ctx, work + "/port-" + name, root) for name in ["a", "b"]]
     for out in runs:
         args = ["--memory-reservation", _PORT_RESERVATION, "--env", _PORT_HEAP, "--dir", out + "=/w", builder] + _port_arguments()
-        check(ctx, program, args, root, {_LOADER_PATH_VARIABLE: libraries})
+        check(ctx, program, args, root, _library_environment(ctx, libraries))
         _check_port_status(ctx, out)
     object_file = "/%s.o" % _PORT_LIBRARY
     _same(ctx, runs[0] + object_file, runs[1] + object_file)
@@ -179,6 +177,8 @@ def _test_stage2_runner(ctx: TaskContext) -> int:
     program = work + "/vesper-stage2-runner"
     check(ctx, compiler, ["build", root + "/" + _PACKAGE, "-o", program, "--link-search", libraries], root)
     _check_cases(ctx, program, root + "/" + _FIXTURES, libraries)
+    if ctx.args.seed_build:
+        _check_seed_build(ctx, program, root, work + "/seed-build", libraries)
     if ctx.args.seed or ctx.args.port_builder:
         wasmtime = root_path(root, ctx.args.wasmtime) if ctx.args.wasmtime else executable(ctx, root, _WASMTIME)
         if ctx.args.seed:
@@ -197,6 +197,7 @@ test_stage2_runner = task(
     implementation = _test_stage2_runner,
     args = {
         "compiler": args.string(default = "", description = "A `vesper` to use instead of the workspace compiler."),
+        "seed_build": args.boolean(default = False, description = "Build the corpus with the committed seed on the runner alone."),
         "wasmtime": args.string(default = "", description = "A `wasmtime` to use instead of the pinned Bazel one."),
         "seed": args.boolean(default = False, description = "Also compare the runner with the Wasmtime CLI on the Stage 2 seed."),
         "port_builder": args.string(default = "", description = "A threaded port builder core module to run."),

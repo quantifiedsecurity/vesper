@@ -1,0 +1,145 @@
+// The plugin world's resource tables as flat words, for a host that keeps
+// them outside Vesper values, such as one behind C callbacks. All zero words
+// are a table with every slot vacant.
+use self::{BlobSlot, PluginRejection, U32_MAX_U64};
+use self::blob::{Audit, CONSUME, CTOR, DROP, LEND, RAW, TAG, attempt, audit, handles, reclaim};
+
+// A slot is its tenant, its value, its generation below its borrow count, and
+// its flags.
+pub const BLOB_SLOT_WORDS: u64 = 4;
+const TENANT_WORD: u64 = 0;
+const VALUE_WORD: u64 = 1;
+const COUNT_WORD: u64 = 2;
+const FLAG_WORD: u64 = 3;
+const BORROW_SHIFT: u32 = 32;
+const LIVE_FLAG: u64 = 1;
+const RETIRED_FLAG: u64 = 2;
+
+// The answer of one host operation: a nonzero status traps the guest, and at
+// most one rejection is recorded.
+pub copy struct BlobCall {
+    pub status: u64,
+    pub value: u64,
+    pub rejected: bool,
+    pub rejection: PluginRejection,
+}
+
+fn slot_word(in words: Slice[u64], slot: u64, field: u64) -> u64 {
+    words.try_get(slot *% BLOB_SLOT_WORDS +% field).unwrap_or(0)
+}
+
+fn load(in words: Slice[u64]) -> ChunkSeq[BlobSlot] {
+    let count = words.len() / BLOB_SLOT_WORDS;
+    let mut slots = ChunkSeq::with_capacity[BlobSlot](count);
+    for i in 0..count {
+        let counts = slot_word(in words, i, COUNT_WORD);
+        let flags = slot_word(in words, i, FLAG_WORD);
+        slots.push(
+            BlobSlot {
+                tenant: slot_word(in words, i, TENANT_WORD),
+                value: slot_word(in words, i, VALUE_WORD),
+                generation: wrapping_u32(counts & U32_MAX_U64),
+                borrows: wrapping_u32(wrapping_shr_u64(counts, BORROW_SHIFT)),
+                live: (flags & LIVE_FLAG) != 0,
+                retired: (flags & RETIRED_FLAG) != 0,
+            },
+        );
+    }
+    slots
+}
+
+fn store(in slots: Slice[BlobSlot], inout words: Slice[u64]) {
+    for i in 0..slots.len() {
+        if let Option::Some(slot) = slots.try_get(i) {
+            let base = i *% BLOB_SLOT_WORDS;
+            let borrows = wrapping_shl_u64(widen_u64(slot.borrows), BORROW_SHIFT);
+            let mut flags: u64 = 0;
+            if slot.live {
+                flags = flags | LIVE_FLAG;
+            }
+            if slot.retired {
+                flags = flags | RETIRED_FLAG;
+            }
+            words.try_set(base +% TENANT_WORD, slot.tenant);
+            words.try_set(base +% VALUE_WORD, slot.value);
+            words.try_set(base +% COUNT_WORD, borrows | widen_u64(slot.generation));
+            words.try_set(base +% FLAG_WORD, flags);
+        }
+    }
+}
+
+// Whether `kind` names its resource by slot index.
+fn on_slot(kind: u64) -> bool {
+    kind == TAG || kind == LEND || kind == RAW || kind == CONSUME || kind == DROP
+}
+
+// One operation of the plugin world for `tenant`. A resource argument, and the
+// constructor's answer, is the slot index that a component host carries as the
+// resource's representation. `tickets` holds the lends.
+pub fn blob_image_call(
+    kind: u64,
+    arg: u64,
+    tenant: u64,
+    inout slots: Slice[u64],
+    inout tickets: Slice[u64],
+) -> BlobCall {
+    let mut table = load(in slots);
+    let mut lends = load(in tickets);
+    // A table of private handles numbers slot `i` as handle `i + 1`.
+    let mut local = handles(false);
+    let mut log: Audit = audit(true);
+    let argument = if on_slot(kind) { arg +% 1 } else { arg };
+    let outcome = attempt(
+        kind,
+        argument,
+        tenant,
+        inout local,
+        inout log,
+        inout table.as_slice_mut(),
+        inout lends.as_slice_mut(),
+    );
+    store(in table.as_slice(), inout slots);
+    store(in lends.as_slice(), inout tickets);
+    let value = if kind == CTOR && outcome.status == 0 {
+        outcome.value -% 1
+    } else {
+        outcome.value
+    };
+    let mut call = BlobCall {
+        status: outcome.status,
+        value,
+        rejected: false,
+        rejection: PluginRejection {
+            tenant: 0,
+            operation: 0,
+            r#handle: 0,
+            status: 0,
+            active_borrows: 0,
+        },
+    };
+    if let Option::Some(found) = log.entries.pop() {
+        call.rejected = true;
+        call.rejection = found;
+    }
+    call
+}
+
+// How many live slots `tenant` holds.
+pub fn blob_image_count(in words: Slice[u64], tenant: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..(words.len() / BLOB_SLOT_WORDS) {
+        let live = (slot_word(in words, i, FLAG_WORD) & LIVE_FLAG) != 0;
+        if live && slot_word(in words, i, TENANT_WORD) == tenant {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+// Vacates every slot `tenant` holds and answers how many there were.
+pub fn blob_image_reclaim(inout words: Slice[u64], tenant: u64) -> u64 {
+    let mut slots = load(in words);
+    let count = reclaim(inout slots.as_slice_mut(), tenant);
+    store(in slots.as_slice(), inout words);
+    count
+}

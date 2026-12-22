@@ -1,22 +1,63 @@
-"""Check `@vesper/wasmtime`, `@vesper/wasi-host` and `@vesper/loom-host` against
-the Wasmtime C API.
+"""Check the Wasmtime packages against the Wasmtime C API.
 
-Downloads the pinned C API release, builds each package under `tests/wasmtime`
-with the workspace compiler against its `libwasmtime`, and runs it from the
-workspace root. A program's exit status is the number of the first check that
-fails. The WASI host's program is given a directory tree to guard, with files
-and symbolic links that try to lead out of it, and the sandbox's program an
-input directory and empty output directories. Linux x86-64 and macOS AArch64;
-`scripts/windows/test-wasmtime-bindings.ps1` runs the same checks on Windows.
+Builds each package under `tests/wasmtime` with the workspace compiler against a
+`libwasmtime`, and runs it from the workspace root. A program's exit status is
+the number of the first check that fails. The WASI host's program is given a
+directory tree to guard, with files and symbolic links that try to lead out of
+it, and the sandbox's program an input directory and empty output directories.
+
+On Linux x86-64 the library is built from the pinned Wasmtime source with stack
+switching on, which the prebuilt C API leaves out, and the Nexus host and WasmFX
+checks run too. On macOS AArch64 it is the prebuilt release.
+`scripts/windows/test-wasmtime-bindings.ps1` runs the bindings, WASI and sandbox
+checks on Windows.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
-load("./lib/process.axl", "check", "command", "exit_code", "root_path", "scratch_dir")
-load("./lib/wasmtime-c-api.axl", "c_api_libraries", "c_api_loader_variable")
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/wasmtime-c-api.axl", "WASMTIME_C_API_RELEASE", "c_api_libraries", "c_api_loader_variable")
 
 _BINDINGS_PACKAGE = "tests/wasmtime/components"
 _WASI_PACKAGE = "tests/wasmtime/wasi"
 _LOOM_PACKAGE = "tests/wasmtime/loom"
+_NEXUS_HOST_PACKAGE = "tests/wasmtime/nexus-host"
+_NEXUS_WASMFX_PACKAGE = "tests/wasmtime/nexus-wasmfx"
+
+# The release's source archive, which holds every crate it builds from.
+_SOURCE = "wasmtime-" + WASMTIME_C_API_RELEASE + "-src"
+_SOURCE_SUFFIX = ".tar.gz"
+_SOURCE_URL = "https://github.com/bytecodealliance/wasmtime/releases/download/" + WASMTIME_C_API_RELEASE + "/" + _SOURCE + _SOURCE_SUFFIX
+_SOURCE_SHA256 = "6db27aa8e9198888b72233615aec31cd0d100ee2145b3fa34b89346feb505ade"
+_TOOLCHAIN = "1.100.0"
+_C_API_BUILD = [
+    "+" + _TOOLCHAIN,
+    "build",
+    "--release",
+    "--offline",
+    "--package",
+    "wasmtime-c-api",
+    "--package",
+    "wasmtime",
+    "--features",
+    "wasmtime/stack-switching",
+]
+
+def _switches_stacks(ctx: TaskContext) -> bool:
+    """Whether this is a host whose library is built with stack switching."""
+    return ctx.std.env.os() == "linux" and ctx.std.env.arch() == "x86_64"
+
+def _source_libraries(ctx: TaskContext, work: str) -> str:
+    """Build the C API from the pinned source, and return its library directory."""
+    archive = work + "/wasmtime-src" + _SOURCE_SUFFIX
+    check(ctx, "curl", ["-fsSL", _SOURCE_URL, "-o", archive], work)
+    digest = capture(ctx, "sha256sum", [archive], work).split()
+    if not digest or digest[0] != _SOURCE_SHA256:
+        ctx.std.process.exit(1, "Wasmtime source archive checksum mismatch")
+    check(ctx, "tar", ["-xzf", archive, "-C", work], work)
+    check(ctx, "rustup", ["toolchain", "install", _TOOLCHAIN, "--profile", "minimal"], work)
+    target = work + "/target"
+    check(ctx, "cargo", _C_API_BUILD + ["--target-dir", target], work + "/" + _SOURCE)
+    return target + "/release"
 
 def _scratch(ctx: TaskContext, work: str, name: str) -> str:
     """Make an empty directory for a test program to build its tree in."""
@@ -28,13 +69,19 @@ def _test_wasmtime_bindings(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     compiler = root_path(root, ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
     work = scratch_dir(ctx, "vesper-wasmtime-c-api-")
-    libraries = c_api_libraries(ctx, work)
+    if ctx.args.libraries:
+        libraries = root_path(root, ctx.args.libraries)
+    else:
+        libraries = _source_libraries(ctx, work) if _switches_stacks(ctx) else c_api_libraries(ctx, work)
     environment = {c_api_loader_variable(ctx): libraries}
     runs = {
         _BINDINGS_PACKAGE: [],
         _WASI_PACKAGE: [_scratch(ctx, work, "wasi-tree")],
         _LOOM_PACKAGE: [_scratch(ctx, work, "loom-tree")],
     }
+    if _switches_stacks(ctx):
+        runs[_NEXUS_HOST_PACKAGE] = []
+        runs[_NEXUS_WASMFX_PACKAGE] = []
     for package, arguments in runs.items():
         program = work + "/" + package.rsplit("/", 1)[1]
         check(ctx, compiler, ["build", root + "/" + package, "-o", program, "--link-search", libraries], root)
@@ -48,7 +95,10 @@ def _test_wasmtime_bindings(ctx: TaskContext) -> int:
 test_wasmtime_bindings = task(
     kind = "test-wasmtime-bindings",
     group = ["acceptance"],
-    summary = "Run the Wasmtime package checks against the pinned C API",
+    summary = "Run the Wasmtime package checks against the pinned Wasmtime's C API",
     implementation = _test_wasmtime_bindings,
-    args = {"compiler": args.string(default = "", description = "A `vesper` to use instead of the workspace compiler.")},
+    args = {
+        "compiler": args.string(default = "", description = "A `vesper` to use instead of the workspace compiler."),
+        "libraries": args.string(default = "", description = "A directory with a `libwasmtime`, to use instead of building or downloading one. The WasmFX check needs stack switching."),
+    },
 )

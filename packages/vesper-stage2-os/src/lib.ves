@@ -1,0 +1,455 @@
+// The Stage 2 runner's system layer on Linux, over the C library. A path is
+// the address of a NUL-terminated string, a file a descriptor, and a failed
+// call answers `errno`, whose Linux numbers are @vesper/host-types's.
+use @vesper/host-types::{MODE_DIRECTORY, MODE_REGULAR, MODE_SYMLINK, MODE_TYPE_MASK};
+use @vesper/wasmtime::{allocate, byte_at, release, word_at, write_byte};
+
+const HALF_BYTES: u64 = 4;
+const CALL_FAILED: i32 = 0;
+
+pub fn c_length(address: u64) -> u64 eff [Ffi[Stage2Os]] {
+    Stage2Os::strlen(address)
+}
+
+pub fn copy_memory(destination: u64, source: u64, size: u64) eff [Ffi[Stage2Os]] {
+    let _ = Stage2Os::copy(destination, source, size);
+}
+
+pub fn reallocate(address: u64, size: u64) -> u64 eff [Ffi[Stage2Os]] {
+    Stage2Os::realloc(address, size)
+}
+
+pub fn duplicate_string(address: u64) -> u64 eff [Ffi[Stage2Os]] {
+    Stage2Os::strdup(address)
+}
+
+pub fn half_at(address: u64) -> u32 eff [Ffi[Stage2Os]] {
+    let mut half = Half { value: 0 };
+    let _ = Stage2Os::read_half(inout half, address, HALF_BYTES);
+    half.value
+}
+
+pub fn write_half(address: u64, value: u32) eff [Ffi[Stage2Os]] {
+    let half = Half { value };
+    let _ = Stage2Os::write_half(address, in half, HALF_BYTES);
+}
+
+// Threads and locks.
+
+// `pthread_attr_t` of glibc is 56 bytes on x86-64 and 64 on AArch64.
+const ATTRIBUTE_BYTES: u64 = 64;
+// `pthread_mutex_t` of glibc is 40 bytes on x86-64 and 48 on AArch64.
+const MUTEX_BYTES: u64 = 64;
+// `pthread_create` answers an `int`: the low half of the register.
+const STATUS_MASK: u64 = 4294967295;
+
+// What `Stage2Os::create_thread` is called with for a thread on a `stack`
+// bytes stack: here the thread's handle and its attributes.
+pub copy struct ThreadRequest {
+    first: u64,
+    second: u64,
+    flags: u32,
+}
+
+pub fn thread_request(stack: u64) -> ThreadRequest eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
+    let handle = allocate(1, ATTRIBUTE_BYTES);
+    let attributes = allocate(1, ATTRIBUTE_BYTES);
+    let _ = Stage2Os::pthread_attr_init(attributes);
+    let _ = Stage2Os::pthread_attr_setstacksize(attributes, stack);
+    ThreadRequest { first: handle, second: attributes, flags: 0 }
+}
+
+// The handle of the thread `create_thread` answered `result` for, 0 when the
+// system refused it. It releases the request.
+pub fn thread_handle(in request: ThreadRequest, result: u64) -> u64
+    eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
+    let handle = if (result & STATUS_MASK) == 0 {
+        word_at(request.first)
+    } else {
+        0
+    };
+    let _ = Stage2Os::pthread_attr_destroy(request.second);
+    release(request.second);
+    release(request.first);
+    handle
+}
+
+// Waits for a thread to end and releases its handle.
+pub fn join_thread(handle: u64) eff [Ffi[Stage2Os]] {
+    let _ = Stage2Os::pthread_join(handle, 0);
+}
+
+pub fn new_lock() -> u64 eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
+    let mutex = allocate(1, MUTEX_BYTES);
+    let _ = Stage2Os::pthread_mutex_init(mutex, 0);
+    mutex
+}
+
+pub fn take_lock(mutex: u64) eff [Ffi[Stage2Os]] {
+    let _ = Stage2Os::pthread_mutex_lock(mutex);
+}
+
+pub fn give_lock(mutex: u64) eff [Ffi[Stage2Os]] {
+    let _ = Stage2Os::pthread_mutex_unlock(mutex);
+}
+
+pub fn sleep_micros(microseconds: u32) eff [Ffi[Stage2Os]] {
+    let _ = Stage2Os::usleep(microseconds);
+}
+
+// Pages.
+
+const MADV_DONTNEED: i32 = 4;
+const MADV_HUGEPAGE: i32 = 14;
+
+// Zero-fills a page-aligned range and returns its pages to the system.
+pub fn release_pages(address: u64, length: u64) eff [Ffi[Stage2Os]] {
+    if Stage2Os::madvise(address, length, MADV_DONTNEED) != CALL_FAILED {
+        let _ = Stage2Os::fill(address, 0, length);
+    }
+}
+
+// Asks for transparent huge pages. It is advice only.
+pub fn advise_huge_pages(address: u64, length: u64) eff [Ffi[Stage2Os]] {
+    let _ = Stage2Os::madvise(address, length, MADV_HUGEPAGE);
+}
+
+// Measurements.
+
+const CLOCK_MONOTONIC: i32 = 1;
+const TIMESPEC_BYTES: u64 = 16;
+const TIMESPEC_NANOS: u64 = 8;
+const MILLIS_PER_SECOND: u64 = 1000;
+const MICROS_PER_MILLI: u64 = 1000;
+const NANOS_PER_MILLI: u64 = 1000000;
+const RUSAGE_SELF: i32 = 0;
+// `struct rusage`: the user and system times (seconds, microseconds) and the
+// peak resident set in KiB.
+const RUSAGE_BYTES: u64 = 144;
+const RUSAGE_USER: u64 = 0;
+const RUSAGE_SYSTEM: u64 = 16;
+const RUSAGE_PEAK: u64 = 32;
+const TIMEVAL_MICROS: u64 = 8;
+// The file of the current resident set, and the line of it that says so.
+const STATUS_PATH: Str = "/proc/self/status";
+const RSS_FIELD: Str = "VmRSS:";
+const STATUS_ROOM: u64 = 8192;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+
+pub copy struct Usage {
+    cpu_millis: u64,
+    peak_rss_kib: u64,
+}
+
+pub fn now_millis() -> u64 eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
+    let time = allocate(1, TIMESPEC_BYTES);
+    let _ = Stage2Os::clock_gettime(CLOCK_MONOTONIC, time);
+    let millis = word_at(time) *% MILLIS_PER_SECOND
+        +% word_at(time +% TIMESPEC_NANOS) / NANOS_PER_MILLI;
+    release(time);
+    millis
+}
+
+fn timeval_millis(at: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(at) *% MILLIS_PER_SECOND +% word_at(at +% TIMEVAL_MICROS) / MICROS_PER_MILLI
+}
+
+pub fn process_usage() -> Usage eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
+    let record = allocate(1, RUSAGE_BYTES);
+    let _ = Stage2Os::getrusage(RUSAGE_SELF, record);
+    let found = Usage {
+        cpu_millis: timeval_millis(record +% RUSAGE_USER)
+            +% timeval_millis(record +% RUSAGE_SYSTEM),
+        peak_rss_kib: word_at(record +% RUSAGE_PEAK),
+    };
+    release(record);
+    found
+}
+
+fn starts_at(address: u64, at: u64, size: u64, words: Str) -> bool eff [Ffi[WasmtimeMemory]] {
+    let wanted = words.as_bytes();
+    if at +% wanted.len() > size {
+        return false;
+    }
+    for i in 0..wanted.len() {
+        if let Option::Some(byte) = wanted.try_get(i) {
+            if byte_at(address +% at +% i) != byte {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// The resident set now in KiB, 0 when `/proc` does not say.
+pub fn current_rss_kib() -> u64 eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
+    let path = c_string(in STATUS_PATH.as_bytes());
+    let fd = Stage2Os::open(path, 0, 0);
+    release(path);
+    if fd < 0 {
+        return 0;
+    }
+    let buffer = allocate(1, STATUS_ROOM);
+    let got = Stage2Os::read(fd, buffer, STATUS_ROOM);
+    let _ = Stage2Os::close(fd);
+    let size = if got > 0 { wrapping_u64(got) } else { 0 };
+    let mut found: u64 = 0;
+    let mut at: u64 = 0;
+    while at < size && !starts_at(buffer, at, size, RSS_FIELD) {
+        at = at +% 1;
+    }
+    at = at +% RSS_FIELD.as_bytes().len();
+    while at < size {
+        let byte = byte_at(buffer +% at);
+        if byte >= DIGIT_ZERO && byte <= DIGIT_NINE {
+            found = found *% DECIMAL +% widen_u64(byte -% DIGIT_ZERO);
+        } else if found != 0 {
+            break;
+        }
+        at = at +% 1;
+    }
+    release(buffer);
+    found
+}
+
+fn c_string(in bytes: Slice[u8]) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let address = allocate(1, bytes.len() +% 1);
+    for i in 0..bytes.len() {
+        if let Option::Some(byte) = bytes.try_get(i) {
+            write_byte(address +% i, byte);
+        }
+    }
+    address
+}
+
+// Files.
+
+// `open` flags.
+const O_RDONLY: i32 = 0;
+const O_RDWR: i32 = 2;
+const O_CREAT: i32 = 64;
+const O_EXCL: i32 = 128;
+const O_TRUNC: i32 = 512;
+const O_CLOEXEC: i32 = 524288;
+const FILE_MODE: i64 = 438;
+const DIRECTORY_MODE: u32 = 511;
+// `statx`.
+const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: i32 = 256;
+const STATX_BASIC_STATS: u32 = 2047;
+const STATX_BYTES: u64 = 256;
+const STATX_MODE: u64 = 28;
+const STATX_SIZE: u64 = 40;
+const STATX_ATIME: u64 = 64;
+const STATX_MTIME: u64 = 112;
+const STATX_NANOS: u64 = 8;
+const MODE_BITS: u32 = 65535;
+// `struct dirent64` and its `d_type` values.
+const DIRENT_TYPE: u64 = 18;
+const DIRENT_NAME: u64 = 19;
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+const STANDARD_ERROR: i32 = 2;
+const STANDARD_OUTPUT: i32 = 1;
+
+const SEPARATOR: u8 = 47;
+
+// Whether `byte` separates the parts of a path.
+pub fn is_separator(byte: u8) -> bool {
+    byte == SEPARATOR
+}
+
+// Whether `path` names a place of its own rather than one under a directory.
+pub fn is_rooted(in path: Slice[u8]) -> bool {
+    match path.try_get(0) {
+        Option::Some(first) => is_separator(first),
+        Option::None => false,
+    }
+}
+
+// What a path names: its `MODE_` type, size and times.
+pub copy struct Status {
+    mode: u64,
+    size: u64,
+    atime_seconds: u64,
+    atime_nanos: u32,
+    mtime_seconds: u64,
+    mtime_nanos: u32,
+}
+
+// A directory entry: the address and length of its name, good until the next
+// call on the listing, and its `MODE_` type, 0 when the listing does not say.
+pub copy struct Listed {
+    name: u64,
+    bytes: u64,
+    mode: u64,
+}
+
+fn error_number() -> u64 eff [Ffi[Stage2Os]] {
+    widen_u64(half_at(Stage2Os::errno_address()))
+}
+
+fn checked(status: i32) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
+    if status != 0 {
+        return Result::Err(error_number());
+    }
+    Result::Ok(true)
+}
+
+fn moved(count: i64) -> Result[u64, u64] eff [Ffi[Stage2Os]] {
+    if count < 0 {
+        return Result::Err(error_number());
+    }
+    Result::Ok(wrapping_u64(count))
+}
+
+// The system's text for the call that just failed, with its number.
+pub copy struct Failure {
+    code: u64,
+    text: u64,
+    bytes: u64,
+}
+
+pub fn last_failure() -> Failure eff [Ffi[Stage2Os]] {
+    let code = error_number();
+    let text = Stage2Os::strerror(wrapping_i32(code));
+    Failure { code, text, bytes: Stage2Os::strlen(text) }
+}
+
+pub fn open_file(
+    path: u64,
+    write: bool,
+    create: bool,
+    truncate: bool,
+    exclusive: bool,
+) -> Result[u64, u64] eff [Ffi[Stage2Os]] {
+    let mut flags = if write { O_RDWR } else { O_RDONLY };
+    if create {
+        flags = flags | O_CREAT;
+    }
+    if truncate {
+        flags = flags | O_TRUNC;
+    }
+    if exclusive {
+        flags = flags | O_EXCL;
+    }
+    let fd = Stage2Os::open(path, flags | O_CLOEXEC, FILE_MODE);
+    if fd < 0 {
+        return Result::Err(error_number());
+    }
+    Result::Ok(widen_u64(wrapping_u32(fd)))
+}
+
+pub fn close_file(file: u64) eff [Ffi[Stage2Os]] {
+    let _ = Stage2Os::close(wrapping_i32(file));
+}
+
+pub fn read_at(file: u64, buffer: u64, length: u64, offset: u64) -> Result[u64, u64]
+    eff [Ffi[Stage2Os]] {
+    moved(Stage2Os::pread(wrapping_i32(file), buffer, length, wrapping_i64(offset)))
+}
+
+pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> Result[u64, u64]
+    eff [Ffi[Stage2Os]] {
+    moved(Stage2Os::pwrite(wrapping_i32(file), buffer, length, wrapping_i64(offset)))
+}
+
+pub fn sync_file(file: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
+    checked(Stage2Os::fsync(wrapping_i32(file)))
+}
+
+// Writes some of the bytes to standard output, or to standard error.
+pub fn write_stream(error: bool, address: u64, length: u64) -> Result[u64, u64]
+    eff [Ffi[Stage2Os]] {
+    let fd = if error {
+        STANDARD_ERROR
+    } else {
+        STANDARD_OUTPUT
+    };
+    moved(Stage2Os::write(fd, address, length))
+}
+
+pub fn status_of(path: u64, follow: bool) -> Result[Status, u64]
+    eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
+    let buffer = allocate(1, STATX_BYTES);
+    let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+    if Stage2Os::statx(AT_FDCWD, path, flags, STATX_BASIC_STATS, buffer) != 0 {
+        let code = error_number();
+        release(buffer);
+        return Result::Err(code);
+    }
+    let status = Status {
+        mode: widen_u64(half_at(buffer +% STATX_MODE) & MODE_BITS) & MODE_TYPE_MASK,
+        size: word_at(buffer +% STATX_SIZE),
+        atime_seconds: word_at(buffer +% STATX_ATIME),
+        atime_nanos: half_at(buffer +% STATX_ATIME +% STATX_NANOS),
+        mtime_seconds: word_at(buffer +% STATX_MTIME),
+        mtime_nanos: half_at(buffer +% STATX_MTIME +% STATX_NANOS),
+    };
+    release(buffer);
+    Result::Ok(status)
+}
+
+pub fn make_directory(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
+    checked(Stage2Os::mkdir(path, DIRECTORY_MODE))
+}
+
+pub fn remove_directory(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
+    checked(Stage2Os::rmdir(path))
+}
+
+pub fn remove_file(path: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
+    checked(Stage2Os::unlink(path))
+}
+
+pub fn move_path(from: u64, to: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
+    checked(Stage2Os::rename(from, to))
+}
+
+pub fn open_listing(path: u64) -> Result[u64, u64] eff [Ffi[Stage2Os]] {
+    let directory = Stage2Os::opendir(path);
+    if directory == 0 {
+        return Result::Err(error_number());
+    }
+    Result::Ok(directory)
+}
+
+fn mode_of(kind: u8) -> u64 {
+    if kind == DT_DIR {
+        MODE_DIRECTORY
+    } else if kind == DT_REG {
+        MODE_REGULAR
+    } else if kind == DT_LNK {
+        MODE_SYMLINK
+    } else {
+        0
+    }
+}
+
+// The next entry, `.` and `..` among them; `None` past the last.
+pub fn next_listed(listing: u64) -> Result[Option[Listed], u64]
+    eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
+    write_half(Stage2Os::errno_address(), 0);
+    let record = Stage2Os::readdir(listing);
+    if record == 0 {
+        let code = error_number();
+        if code != 0 {
+            return Result::Err(code);
+        }
+        return Result::Ok(Option::None);
+    }
+    let name = record +% DIRENT_NAME;
+    let listed = Listed {
+        name,
+        bytes: Stage2Os::strlen(name),
+        mode: mode_of(byte_at(record +% DIRENT_TYPE)),
+    };
+    Result::Ok(Option::Some(listed))
+}
+
+pub fn close_listing(listing: u64) eff [Ffi[Stage2Os]] {
+    let _ = Stage2Os::closedir(listing);
+}

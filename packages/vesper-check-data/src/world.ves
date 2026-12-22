@@ -84,6 +84,7 @@ use self::names::{
     REGION_REF_NAME,
     REGION_SEQ_NAME,
     REGION_SLICE_NAME,
+    SHARED_NAME,
     SLOT_ARENA_NAME,
     WATERMARK_NAME,
 };
@@ -104,6 +105,7 @@ pub copy struct Known {
     slice: u32,
     tiled_seq: u32,
     box_: u32,
+    shared: u32,
     vec: u32,
     mask: u32,
     u8_: u32,
@@ -147,6 +149,7 @@ pub fn known_new(inout names: Names) -> Known {
         slice: names.intern(in "Slice".as_bytes()),
         tiled_seq: names.intern(in "TiledSeq".as_bytes()),
         box_: names.intern(in "Box".as_bytes()),
+        shared: names.intern(in SHARED_NAME.as_bytes()),
         vec: names.intern(in "Vec".as_bytes()),
         mask: names.intern(in "Mask".as_bytes()),
         u8_: names.intern(in "u8".as_bytes()),
@@ -464,6 +467,9 @@ pub struct World {
     // symbol -> adt index + 1
     by_name: ChunkSeq[u32],
     box_active: bool,
+    // Whether `Shared` is the shared prelude's handle, a box whose block holds
+    // the strong count after the value (`mark_shared`).
+    shared_active: bool,
     k: Known,
     // `world.effects`.
     effects: ChunkSeq[EffectRow],
@@ -515,6 +521,7 @@ pub fn world_new(k: Known) -> World {
         fields: ChunkSeq::new[Field](),
         by_name: ChunkSeq::new[u32](),
         box_active: false,
+        shared_active: false,
         k,
         effects: ChunkSeq::new[EffectRow](),
         sentinels: ChunkSeq::new[SentinelRow](),
@@ -871,6 +878,7 @@ impl World {
             fields: copy_seq[Field](in self.fields),
             by_name: copy_seq[u32](in self.by_name),
             box_active: self.box_active,
+            shared_active: self.shared_active,
             k: self.k,
             effects: copy_seq[EffectRow](in self.effects),
             sentinels: copy_seq[SentinelRow](in self.sentinels),
@@ -964,6 +972,7 @@ impl World {
             slice: self.k.slice,
             tiled_seq: self.k.tiled_seq,
             box_: self.k.box_,
+            shared: self.k.shared,
             vec: self.k.vec,
             mask: self.k.mask,
             u8_: self.k.u8_,
@@ -1007,6 +1016,7 @@ impl World {
             fields,
             by_name: copy_seq[u32](in self.by_name),
             box_active: self.box_active,
+            shared_active: self.shared_active,
             k: known,
             effects,
             sentinels: copy_seq[SentinelRow](in self.sentinels),
@@ -1079,6 +1089,39 @@ impl World {
     }
 
     // `world.adts.get(name)`.
+    // Whether the type named `name` with one argument is a builtin box: `Box`,
+    // or the prelude's `Shared`, whose block holds the strong count after the
+    // value and is otherwise read as a box.
+    // Turns on the `Shared` handle when the world's `Shared` is the shared
+    // prelude's: an enum `Shared[A]` with the one variant `Shared(A)`.
+    pub fn mark_shared(inout self, in types: Types) {
+        self.shared_active = false;
+        let at = self.lookup(self.k.shared);
+        if at == NO_ADT {
+            return;
+        }
+        let adt = self.adt(at);
+        if !adt.is_enum || adt.gn != 1 || adt.vn != 1 {
+            return;
+        }
+        let variant = self.variant(widen_u64(adt.va));
+        if variant.name != self.k.shared || variant.fc != 1 {
+            return;
+        }
+        let held = types.node(self.field(widen_u64(variant.fa)).ty);
+        self.shared_active = held.kind == TyKind::Named
+            && held.n == 0
+            && held.name == self.generic(widen_u64(adt.ga)).name;
+    }
+
+    pub fn boxes_active(in self) -> bool {
+        self.box_active || self.shared_active
+    }
+
+    pub fn is_box_name(in self, name: u32) -> bool {
+        (self.box_active && name == self.k.box_) || (self.shared_active && name == self.k.shared)
+    }
+
     pub fn lookup(in self, name: u32) -> u32 {
         let entry = u32_at(in self.by_name, w(name));
         if entry == 0 { NO_ADT } else { entry -% 1 }

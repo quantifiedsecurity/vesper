@@ -112,6 +112,7 @@ use self::linear::{
     names_method,
     paths_overlap,
     pattern_binds,
+    is_shared_pattern,
     pattern_binds_at,
     pattern_binds_nothing,
     place_root,
@@ -1400,7 +1401,8 @@ fn view_source_findings_with_buffers(
 }
 
 // Whether the binder at `site` named `root` is bound by an arm of a `match`
-// on a place of a borrowed parameter: it aliases the parameter's payload.
+// on a `Shared` handle or, with `params`, on a place of a borrowed
+// parameter: it aliases a payload this function does not own.
 fn arm_binder_borrowed(
     in ck: Ck,
     in user: ChunkSeq[u8],
@@ -1408,6 +1410,7 @@ fn arm_binder_borrowed(
     root: u32,
     site: u64,
     at: u64,
+    params: bool,
 ) -> bool {
     // A match starting before the function is generated code (a generator's
     // lowered frame), which Rust's spans for differ.
@@ -1424,19 +1427,22 @@ fn arm_binder_borrowed(
             continue;
         }
         let scrutinee = ck.ex(m.x);
-        if scrutinee.kind != E_NAME && scrutinee.kind != E_FIELD {
-            continue;
-        }
-        let base = place_root(in ck, m.x);
-        if base == NONE32 || !borrowed_param(in ck, in user, in spans, m.start, base, true, false) {
-            continue;
-        }
+        let base = if scrutinee.kind == E_NAME || scrutinee.kind == E_FIELD {
+            place_root(in ck, m.x)
+        } else {
+            NONE32
+        };
+        let lent = params
+            && base != NONE32
+            && borrowed_param(in ck, in user, in spans, m.start, base, true, false);
         for a in 0..widen_u64(m.n) {
             let arm = match ck.arms.try_get(widen_u64(m.a) +% a) {
                 Option::Some(x) => x,
                 Option::None => continue,
             };
-            if pattern_binds_at(in ck, arm.pat, root, site) {
+            if (lent || is_shared_pattern(in ck, arm.pat))
+                && pattern_binds_at(in ck, arm.pat, root, site)
+            {
                 return true;
             }
         }
@@ -4413,6 +4419,7 @@ fn move_conflicts(
                 root,
                 root_site(in ck, e),
                 moved.start,
+                true,
             ))
     {
         return true;
@@ -5416,7 +5423,7 @@ fn borrowed_move_out(
     }
     if !(borrowed_param_site(in ck, in user, in spans, at.start, root, site, true, false)
         || borrowed_view(in ck, root, site)
-        || arm_binder_borrowed(in ck, in user, in spans, root, site, at.start))
+        || arm_binder_borrowed(in ck, in user, in spans, root, site, at.start, true))
     {
         return false;
     }
@@ -5665,7 +5672,7 @@ fn affine_findings(
         false,
     )
         || borrowed_view(in ck, root, site)
-        || arm_binder_borrowed(in ck, in user, in spans, root, site, ck.ex(e).start);
+        || arm_binder_borrowed(in ck, in user, in spans, root, site, ck.ex(e).start, true);
     if refused && projected {
         return false;
     }
@@ -6207,6 +6214,20 @@ pub fn maybe_ownership_error(
         if !linear && marked(in inert, e) {
             continue;
         }
+        // What a `match` binds from a `Shared` handle stays in its block.
+        if !linear && arm_binder_borrowed(
+            in ck,
+            in user,
+            in spans,
+            root,
+            root_site(in ck, e),
+            ex.start,
+            false,
+        )
+            && borrowed_move_out(inout ck, in user, in spans, e, root, matched, inout found)
+        {
+            continue;
+        }
         // `affine_findings` reads a closure's field access as a use of that
         // field only: decline a partial move that a later closure captures.
         if !linear && ex.kind == E_FIELD
@@ -6273,7 +6294,7 @@ pub fn maybe_ownership_error(
             false,
         )
             || borrowed_view(in ck, root, site)
-            || arm_binder_borrowed(in ck, in user, in spans, root, site, ex.start);
+            || arm_binder_borrowed(in ck, in user, in spans, root, site, ex.start, true);
         if !matched && !proven {
             writes.push(Write {
                 root,

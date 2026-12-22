@@ -138,6 +138,8 @@ const PARALLEL_FOR: Str = "parallel_for";
 const TABLE_PREFIX: Str = "$table$";
 // The atomic prelude's methods (`atomics::OPS`): `Atomic::<op>`.
 const ATOMIC_PREFIX: Str = "Atomic::";
+// The shared prelude's methods, which the body hook lowers.
+const SHARED_PREFIX: Str = "Shared::";
 const ATOMIC_OPS: u64 = 9;
 const SLICE_TYPE: Str = "Slice";
 const STRING_TYPE: Str = "String";
@@ -223,6 +225,7 @@ fn intercepted(in names: Names, k: Syms, b: Builtins, sym: u32) -> bool {
         || bit_builtin(in names, k, sym)
         || names.has_prefix(sym, in TABLE_PREFIX.as_bytes())
         || atomic_method(in names, sym)
+        || names.has_prefix(sym, in SHARED_PREFIX.as_bytes())
 }
 
 // Whether `sym` is `Atomic::<op>` for an operation of `atomics::OPS`.
@@ -664,16 +667,14 @@ fn static_function(
     0
 }
 
-// The closure target of the value the generic-free, effect-free callee of
-// the call at operands `a` returns when it returns a function, whose graph
-// has one `return` of a closure literal or a named function: `static_function`
-// of that graph (#6716), else 0. A callee that takes a function value is not
-// followed (its result may be a parameter).
-fn returned_function(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
+// The graph of the generic-free, effect-free callee of the call at operands
+// `a` that returns a function, or NO_GRAPH. A callee that takes a function
+// value is not followed (its result may be a parameter).
+fn returning_graph(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
     let name = n32(p.op(a));
     let source = d.function(name);
     if source == NONE32 {
-        return 0;
+        return NO_GRAPH;
     }
     let info = d.fn_info(source);
     let row = t.row(info.row);
@@ -682,40 +683,136 @@ fn returned_function(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
         || row.tail != 0
         || t.node(info.result).kind != TyKind::Fn
     {
-        return 0;
+        return NO_GRAPH;
     }
     let nargs = p.op(inc(a));
     let types_at = add(add(a, CALL_ARGS_AT), nargs *% ARG_WORDS);
     if p.op(add(inc(types_at), p.op(types_at))) != 0 {
-        return 0;
+        return NO_GRAPH;
     }
     for j in 0..w(info.param_count) {
         if t.node(d.param(add(w(info.param_start), j)).ty).kind == TyKind::Fn {
-            return 0;
+            return NO_GRAPH;
         }
     }
     for fi in 0..p.fn_count() {
-        let g = p.function(fi);
-        if g.name != name {
-            continue;
+        if p.function(fi).name == name {
+            return fi;
         }
-        let none = header_locals(in p, g);
-        let mut returned = NONE64;
-        for bi in g.b0..add(g.b0, g.bc) {
-            let block = p.block(bi);
-            if block.term == Term::Return {
-                if returned != NONE64 {
-                    return 0;
-                }
-                returned = p.op(block.ta);
-            }
-        }
-        if returned == NONE64 {
-            return 0;
-        }
-        return static_function(in d, in p, in t, g, in none, returned);
     }
-    0
+    NO_GRAPH
+}
+
+// The closure target of the value the callee of the call at operands `a`
+// returns (`returning_graph`), whose graph has one `return` of a closure
+// literal or a named function: `static_function` of that graph (#6716),
+// else 0.
+fn returned_function(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
+    let fi = returning_graph(in d, in p, in t, a);
+    if fi == NO_GRAPH {
+        return 0;
+    }
+    let g = p.function(fi);
+    let none = header_locals(in p, g);
+    let mut returned = NONE64;
+    for bi in g.b0..add(g.b0, g.bc) {
+        let block = p.block(bi);
+        if block.term == Term::Return {
+            if returned != NONE64 {
+                return 0;
+            }
+            returned = p.op(block.ta);
+        }
+    }
+    if returned == NONE64 {
+        return 0;
+    }
+    static_function(in d, in p, in t, g, in none, returned)
+}
+
+// The most joins and returns a closure chosen at run time is followed
+// through.
+const CHOICE_DEPTH: u64 = 8;
+// A jump's words before its arguments: its target block and their number.
+const JUMP_ARGS_AT: u64 = 2;
+
+// Whether value `v` of graph `f` is a closure chosen at run time: every jump
+// to the join it is the parameter of passes one, or a callee returns such a
+// choice (@vesper/codegen-scalar `closure_choices`, which the planner
+// expands).
+fn chosen_closure(
+    in d: Calls,
+    in p: Program,
+    in t: Types,
+    f: FnRow,
+    in locals: Locals,
+    v: u64,
+    depth: u64,
+) -> bool {
+    if depth >= CHOICE_DEPTH {
+        return false;
+    }
+    let one = static_function(in d, in p, in t, f, in locals, v);
+    if one != 0 {
+        return one >= CLOSURE_TARGET;
+    }
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            let inst = p.inst(ii);
+            if widen_u64(inst.dest) != v {
+                continue;
+            }
+            if inst.op == Op::Call {
+                let fi = returning_graph(in d, in p, in t, inst.a);
+                if fi == NO_GRAPH {
+                    return false;
+                }
+                let g = p.function(fi);
+                let none = header_locals(in p, g);
+                let mut found = false;
+                for gb in g.b0..add(g.b0, g.bc) {
+                    let row = p.block(gb);
+                    if row.term == Term::Return {
+                        if !chosen_closure(in d, in p, in t, g, in none, p.op(row.ta), inc(depth)) {
+                            return false;
+                        }
+                        found = true;
+                    }
+                }
+                return found;
+            }
+            if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
+                return false;
+            }
+            let once = bound_once(in p, f, p.op(inst.a));
+            return once != NONE64
+                && chosen_closure(in d, in p, in t, f, in locals, once, inc(depth));
+        }
+    }
+    for bi in 0..f.bc {
+        let ha = p.block(add(f.b0, bi)).ha;
+        let params = add(add(ha, 3), p.op(inc(ha)) *% 2);
+        for k in 0..p.op(params) {
+            if p.op(add(inc(params), k)) != v {
+                continue;
+            }
+            let mut found = false;
+            for from in 0..f.bc {
+                let row = p.block(add(f.b0, from));
+                if row.term != Term::Jump || p.op(row.ta) != bi {
+                    continue;
+                }
+                let passed = p.op(add(add(row.ta, JUMP_ARGS_AT), k));
+                if !chosen_closure(in d, in p, in t, f, in locals, passed, inc(depth)) {
+                    return false;
+                }
+                found = true;
+            }
+            return found;
+        }
+    }
+    false
 }
 
 // The mask of the arguments of the call at operands `a` of graph `f` that
@@ -725,7 +822,10 @@ fn bound_args(in d: Calls, in p: Program, in t: Types, f: FnRow, in locals: Loca
     let nargs = p.op(inc(a));
     for j in 0..nargs {
         let at = add(add(a, CALL_ARGS_AT), j *% ARG_WORDS);
-        if j < BOUND_BITS && static_function(in d, in p, in t, f, in locals, p.op(inc(at))) != 0 {
+        if j < BOUND_BITS
+            && (static_function(in d, in p, in t, f, in locals, p.op(inc(at))) != 0
+                || chosen_closure(in d, in p, in t, f, in locals, p.op(inc(at)), 0))
+        {
             mask = mask | wrapping_shl_u64(1, n32(j));
         }
     }
@@ -1731,7 +1831,7 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
     let mut c = read_ctx(inout r, in bytes);
     let p = read_program_sized(inout r, in bytes, in c);
     let d = read_calls(inout r, in bytes, in c);
-    let k = syms_new(inout c.names);
+    let k = syms_new(inout c.names, in c.world);
     let b = builtins_new(inout c.names);
     let facts = program_facts(in c.names, in d, in p);
     let mut ls = layouts_new();

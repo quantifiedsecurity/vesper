@@ -1,0 +1,719 @@
+// The stream filter brokers on Wasmtime. A filter is a core module that imports
+// a ring's memory as `nexus.ring` and exports `filter`, which takes the offset
+// of a grant and answers the bytes it wrote in place. `NexusRing` runs several
+// tenants' filters over one ring; `NexusTenantRings` gives each tenant a store,
+// a memory and a ring of its own, so no filter can reach another tenant's
+// bytes. Slots, leases, grants and metrics follow `@vesper/nexus`, whose
+// `wasm_filter_ring` and `wasm_tenant_rings` interpret the same filters.
+use @vesper/nexus::{
+    APPLY_TENANT_FLAGS,
+    BOUNDS,
+    CONFIG,
+    FILTER_CONTRACT,
+    FILTER_EXPORT,
+    FilterMetrics,
+    FilterRing,
+    GRANT_BYTES,
+    INVALID,
+    LINK_ERROR,
+    MAX_JOBS,
+    PAGE_BYTES,
+    PluginGrant,
+    RESOURCE,
+    RingLease,
+    TENANT_BUSY,
+    UNKNOWN_TENANT,
+    WasmRun,
+    wasm_filter_check,
+    wasm_filter_ring,
+    wasm_lease_slot,
+    wasm_release_slot,
+    wasm_ring_check_input,
+    wasm_ring_decode_grant,
+    wasm_ring_encode_grant,
+    wasm_ring_image_size,
+    wasm_ring_lease,
+    wasm_ring_leased,
+    wasm_ring_free,
+    wasm_ring_verify,
+    wasm_ring_written_fits,
+};
+use @vesper/wasmtime::{
+    EngineSettings,
+    StoreLimits,
+    call_function,
+    compile_module,
+    define_extern,
+    exported_extern,
+    fuel_left,
+    function_of,
+    i32_of,
+    instantiate_module,
+    new_engine,
+    new_memory,
+    new_store,
+    new_values,
+    read_memory,
+    release,
+    set_fuel,
+    set_i32,
+    write_memory,
+};
+use self::kind_status;
+
+const IMPORT_MODULE: Str = "nexus";
+const IMPORT_MEMORY: Str = "ring";
+// Wasmtime's own default for a guest's stack.
+const FILTER_STACK_BYTES: u64 = 524288;
+// A negative limit leaves Wasmtime's default in place.
+const UNLIMITED: i64 = -1;
+
+copy struct RingFilter {
+    tenant: u64,
+    instance: u64,
+    export: u64,
+    budget: u64,
+    stats: FilterMetrics,
+}
+
+// One ring: a store, its memory, the book of its slots and the filters linked
+// against the memory.
+struct Image {
+    store: u64,
+    context: u64,
+    linker: u64,
+    memory: u64,
+    book: FilterRing,
+    filters: ChunkSeq[RingFilter],
+}
+
+pub struct NexusRing {
+    engine: u64,
+    image: Image,
+    args: u64,
+    results: u64,
+}
+
+struct TenantImage {
+    tenant: u64,
+    image: Image,
+}
+
+pub struct NexusTenantRings {
+    engine: u64,
+    issuer: u64,
+    serial: u64,
+    images: ChunkSeq[TenantImage],
+    args: u64,
+    results: u64,
+}
+
+fn filter_engine() -> u64 eff [Fail[u64], Ffi[Wasmtime]] {
+    let engine = new_engine(
+        in EngineSettings {
+            consume_fuel: true,
+            epoch_interruption: false,
+            max_wasm_stack_bytes: FILTER_STACK_BYTES,
+        },
+    );
+    if engine == 0 {
+        return Fail::raise(CONFIG);
+    }
+    engine
+}
+
+fn position(in filters: Slice[RingFilter], tenant: u64) -> u64 {
+    for i in 0..filters.len() {
+        if let Option::Some(filter) = filters.try_get(i) {
+            if filter.tenant == tenant {
+                return i;
+            }
+        }
+    }
+    filters.len()
+}
+
+// A store with the ring memory of `book`, which it takes.
+fn open_image(engine: u64, sink book: FilterRing) -> Image
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let store = new_store(
+        engine,
+        in StoreLimits {
+            memory_bytes: UNLIMITED,
+            table_elements: UNLIMITED,
+            instances: UNLIMITED,
+            tables: UNLIMITED,
+            memories: UNLIMITED,
+        },
+    );
+    if store == 0 {
+        return Fail::raise(CONFIG);
+    }
+    let context = Wasmtime::wasmtime_store_context(store);
+    let linker = Wasmtime::wasmtime_linker_new(engine);
+    let memory = match new_memory(context, wasm_ring_image_size(in book) / PAGE_BYTES) {
+        Result::Ok(item) => item,
+        Result::Err(_) => 0,
+    };
+    let defined = if memory == 0 {
+        false
+    } else {
+        match define_extern(linker, context, IMPORT_MODULE, IMPORT_MEMORY, memory) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    };
+    if !defined {
+        Wasmtime::wasmtime_linker_delete(linker);
+        Wasmtime::wasmtime_store_delete(store);
+        if memory != 0 {
+            release(memory);
+        }
+        return Fail::raise(CONFIG);
+    }
+    Image { store, context, linker, memory, book, filters: ChunkSeq::new[RingFilter]() }
+}
+
+fn close_image(inout image.{filters, linker, memory, store}: Image)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    while let Option::Some(filter) = image.filters.pop() {
+        release(filter.export);
+        release(filter.instance);
+    }
+    Wasmtime::wasmtime_linker_delete(image.linker);
+    Wasmtime::wasmtime_store_delete(image.store);
+    release(image.memory);
+}
+
+fn no_metrics() -> FilterMetrics {
+    FilterMetrics { udf_invocations: 0, udf_traps: 0, fuel_consumed: 0, bytes_in: 0, bytes_out: 0 }
+}
+
+// Links `module` against the ring under `budget`, which a start function
+// spends, and answers its filter.
+fn link_filter(in image: Image, module: u64, tenant: u64, budget: u64) -> Result[RingFilter, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let _ = set_fuel(image.context, budget);
+    let instance = match instantiate_module(image.linker, image.context, module) {
+        Result::Ok(found) => found,
+        Result::Err(failure) => return Result::Err(kind_status(in failure.trap, LINK_ERROR)),
+    };
+    match exported_extern(image.context, instance, FILTER_EXPORT) {
+        Option::Some(export) => Result::Ok(
+            RingFilter { tenant, instance, export, budget, stats: no_metrics() },
+        ),
+        Option::None => {
+            release(instance);
+            Result::Err(LINK_ERROR)
+        },
+    }
+}
+
+// The binary of a filter the ring accepts, or the status that refuses it.
+fn checked(in bytes: Slice[u8], image_size: u64) -> Result[ChunkSeq[u8], u64] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](wasm_filter_check(in bytes, image_size))
+    } with {
+        return v => v,
+        raise(status, _) => Result::Err[ChunkSeq[u8], u64](status),
+    }
+}
+
+// Adds `tenant`'s filter to the ring, and answers 0 or the status that
+// refuses it.
+fn add_filter(
+    engine: u64,
+    inout image: Image,
+    tenant: u64,
+    in bytes: Slice[u8],
+    budget: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let binary = match checked(in bytes, wasm_ring_image_size(in image.book)) {
+        Result::Ok(found) => found,
+        Result::Err(status) => return status,
+    };
+    let module = match compile_module(engine, in binary.as_slice()) {
+        Result::Ok(found) => found,
+        Result::Err(_) => return INVALID,
+    };
+    let linked = link_filter(in image, module, tenant, budget);
+    Wasmtime::wasmtime_module_delete(module);
+    match linked {
+        Result::Ok(filter) => {
+            image.filters.push(filter);
+            0
+        },
+        Result::Err(status) => status,
+    }
+}
+
+// The offset of `length` bytes of the leased slot: its grant, which is read
+// whole, or its payload.
+fn slot_offset(in image: Image, tenant: u64, lease: RingLease, grant: bool, length: u64) -> u64
+    eff [Fail[u64]] {
+    wasm_ring_verify(in image.book, tenant, lease);
+    if grant {
+        if length != GRANT_BYTES {
+            return Fail::raise(BOUNDS);
+        }
+        return lease.payload -% GRANT_BYTES;
+    }
+    if length > lease.capacity {
+        return Fail::raise(BOUNDS);
+    }
+    lease.payload
+}
+
+fn write_slot(in image: Image, tenant: u64, lease: RingLease, in bytes: Slice[u8])
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let at = slot_offset(in image, tenant, lease, false, bytes.len());
+    if !write_memory(image.context, image.memory, at, in bytes) {
+        Fail::raise(BOUNDS);
+    }
+}
+
+fn read_slot(in image: Image, tenant: u64, lease: RingLease, grant: bool, inout bytes: Slice[u8])
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let at = slot_offset(in image, tenant, lease, grant, bytes.len());
+    let found = match read_memory(image.context, image.memory, at, bytes.len()) {
+        Option::Some(copied) => copied,
+        Option::None => return Fail::raise(BOUNDS),
+    };
+    for i in 0..bytes.len() {
+        bytes.try_set(i, found.try_get(i).unwrap_or(0));
+    }
+}
+
+fn zeros(count: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    for i in 0..count {
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn publish_slot(
+    in image: Image,
+    tenant: u64,
+    lease: RingLease,
+    length: u64,
+    schema: u32,
+    flags: u32,
+    timestamp: u64,
+) -> PluginGrant eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut bytes = zeros(GRANT_BYTES);
+    let grant = wasm_ring_encode_grant(
+        in image.book,
+        tenant,
+        lease,
+        length,
+        schema,
+        flags,
+        timestamp,
+        inout bytes.as_slice_mut(),
+    );
+    if !write_memory(
+        image.context,
+        image.memory,
+        lease.payload -% GRANT_BYTES,
+        in bytes.as_slice(),
+    ) {
+        return Fail::raise(BOUNDS);
+    }
+    grant
+}
+
+// Only the lease locates the grant. A filter may have overwritten any field
+// of it, its offset and length included, since publication.
+fn grant_of(in image: Image, tenant: u64, lease: RingLease) -> PluginGrant
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    wasm_ring_verify(in image.book, tenant, lease);
+    match read_memory(image.context, image.memory, lease.payload -% GRANT_BYTES, GRANT_BYTES) {
+        Option::Some(bytes) => wasm_ring_decode_grant(in bytes.as_slice()),
+        Option::None => Fail::raise(BOUNDS),
+    }
+}
+
+// One filter call over `length` published bytes, and what it cost.
+fn call_filter(
+    context: u64,
+    filter: RingFilter,
+    args: u64,
+    results: u64,
+    at: u64,
+    length: u64,
+) -> WasmRun eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let _ = set_fuel(context, filter.budget);
+    set_i32(args, wrapping_u32(at));
+    let failed = call_function(context, function_of(filter.export), args, 1, results, 1);
+    let left = fuel_left(context);
+    let consumed = if left < filter.budget {
+        filter.budget -% left
+    } else {
+        0
+    };
+    match failed {
+        Option::Some(failure) =>
+            WasmRun { status: kind_status(in failure.trap, RESOURCE), value: 0, consumed },
+        Option::None => {
+            let written = widen_u64(i32_of(results));
+            let status = if wasm_ring_written_fits(written, length) {
+                0
+            } else {
+                FILTER_CONTRACT
+            };
+            WasmRun { status, value: written, consumed }
+        },
+    }
+}
+
+fn counted(stats: FilterMetrics, run: WasmRun, length: u64) -> FilterMetrics {
+    let mut next = stats;
+    next.fuel_consumed = next.fuel_consumed +% run.consumed;
+    next.bytes_in = next.bytes_in +% length;
+    if run.status == 0 {
+        next.udf_invocations = next.udf_invocations +% 1;
+        next.bytes_out = next.bytes_out +% run.value;
+    } else {
+        next.udf_traps = next.udf_traps +% 1;
+    }
+    next
+}
+
+// Publishes the grant of `length` payload bytes and runs `tenant`'s filter on
+// the slot in place.
+fn apply_slot(
+    inout image: Image,
+    tenant: u64,
+    lease: RingLease,
+    length: u64,
+    schema: u32,
+    timestamp: u64,
+    args: u64,
+    results: u64,
+) -> WasmRun eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    wasm_ring_verify(in image.book, tenant, lease);
+    let index = position(in image.filters.as_slice(), tenant);
+    if index == image.filters.len() {
+        return Fail::raise(UNKNOWN_TENANT);
+    }
+    wasm_ring_check_input(lease, length);
+    let _ = publish_slot(
+        in image,
+        tenant,
+        lease,
+        length,
+        schema,
+        wrapping_u32(APPLY_TENANT_FLAGS),
+        timestamp,
+    );
+    let context = image.context;
+    let at = lease.payload -% GRANT_BYTES;
+    if let Option::Some(filter) = image.filters.try_get_mut(index) {
+        let run = call_filter(context, filter, args, results, at, length);
+        filter.stats = counted(filter.stats, run, length);
+        return run;
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+fn metrics_of(in image: Image, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
+    match image.filters.try_get(position(in image.filters.as_slice(), tenant)) {
+        Option::Some(filter) => filter.stats,
+        Option::None => Fail::raise(UNKNOWN_TENANT),
+    }
+}
+
+// One ring of `slots` slots of `slot_bytes` that all its tenants share.
+pub fn nexus_ring(issuer: u64, slots: u64, slot_bytes: u64) -> NexusRing
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let book = wasm_filter_ring(issuer, slots, slot_bytes, true);
+    let engine = filter_engine();
+    let image = open_image(engine, sink book);
+    NexusRing { engine, image, args: new_values(1), results: new_values(1) }
+}
+
+pub fn nexus_ring_add(
+    inout h.{engine, image}: NexusRing,
+    tenant: u64,
+    in bytes: Slice[u8],
+    budget: u64,
+) -> u64 eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if position(in h.image.filters.as_slice(), tenant) < h.image.filters.len() {
+        return Fail::raise(TENANT_BUSY);
+    }
+    if h.image.filters.len() >= MAX_JOBS {
+        return Fail::raise(CONFIG);
+    }
+    let status = add_filter(h.engine, inout h.image, tenant, in bytes, budget);
+    if status != 0 {
+        return Fail::raise(status);
+    }
+    h.image.filters.len()
+}
+
+pub fn nexus_ring_lease(inout h.{image.book}: NexusRing, tenant: u64) -> RingLease eff [Fail[u64]] {
+    wasm_lease_slot(inout h.image.book, tenant)
+}
+
+pub fn nexus_ring_release(inout h.{image.book}: NexusRing, tenant: u64, lease: RingLease) -> u64
+    eff [Fail[u64]] {
+    wasm_release_slot(inout h.image.book, tenant, lease)
+}
+
+pub fn nexus_ring_free(in h: NexusRing) -> u64 {
+    wasm_ring_free(in h.image.book)
+}
+
+pub fn nexus_ring_write(in h: NexusRing, tenant: u64, lease: RingLease, in bytes: Slice[u8])
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    write_slot(in h.image, tenant, lease, in bytes);
+}
+
+pub fn nexus_ring_read(
+    in h: NexusRing,
+    tenant: u64,
+    lease: RingLease,
+    grant: bool,
+    inout bytes: Slice[u8],
+) eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    read_slot(in h.image, tenant, lease, grant, inout bytes);
+}
+
+pub fn nexus_ring_publish(
+    in h: NexusRing,
+    tenant: u64,
+    lease: RingLease,
+    length: u32,
+    schema: u32,
+    flags: u32,
+    timestamp: u64,
+) -> PluginGrant eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    publish_slot(in h.image, tenant, lease, widen_u64(length), schema, flags, timestamp)
+}
+
+pub fn nexus_ring_grant(in h: NexusRing, tenant: u64, lease: RingLease) -> PluginGrant
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    grant_of(in h.image, tenant, lease)
+}
+
+pub fn nexus_ring_apply(
+    inout h.{image, args, results}: NexusRing,
+    tenant: u64,
+    lease: RingLease,
+    length: u64,
+    schema: u32,
+    timestamp: u64,
+) -> WasmRun eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    apply_slot(inout h.image, tenant, lease, length, schema, timestamp, h.args, h.results)
+}
+
+pub fn nexus_ring_metrics(in h: NexusRing, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
+    metrics_of(in h.image, tenant)
+}
+
+pub fn close_nexus_ring(
+    inout h.{
+        image.filters,
+        image.linker,
+        image.memory,
+        image.store,
+        args,
+        engine,
+        results
+    }: NexusRing
+) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    close_image(inout h.image);
+    release(h.args);
+    release(h.results);
+    Wasmtime::wasm_engine_delete(h.engine);
+}
+
+pub fn nexus_tenant_rings(issuer: u64) -> NexusTenantRings
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    NexusTenantRings {
+        engine: filter_engine(),
+        issuer,
+        serial: 1,
+        images: ChunkSeq::new[TenantImage](),
+        args: new_values(1),
+        results: new_values(1),
+    }
+}
+
+fn tenant_index(in images: Slice[TenantImage], tenant: u64) -> u64 {
+    for i in 0..images.len() {
+        if let Option::Some(entry) = images.try_get(i) {
+            if entry.tenant == tenant {
+                return i;
+            }
+        }
+    }
+    images.len()
+}
+
+// Gives `tenant` a ring of its own and links its filter against it. Answers the
+// number of tenants.
+pub fn nexus_tenant_add(
+    inout h.{engine, issuer, images}: NexusTenantRings,
+    tenant: u64,
+    slots: u64,
+    slot_bytes: u64,
+    in bytes: Slice[u8],
+    budget: u64,
+) -> u64 eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if tenant_index(in h.images.as_slice(), tenant) < h.images.len() {
+        return Fail::raise(TENANT_BUSY);
+    }
+    if h.images.len() >= MAX_JOBS {
+        return Fail::raise(CONFIG);
+    }
+    let book = wasm_filter_ring(h.issuer, slots, slot_bytes, true);
+    let mut remaining = MAX_JOBS *% PAGE_BYTES;
+    for i in 0..h.images.len() {
+        if let Option::Some(entry) = h.images.try_get(i) {
+            remaining = remaining -% wasm_ring_image_size(in entry.image.book);
+        }
+    }
+    if wasm_ring_image_size(in book) > remaining {
+        return Fail::raise(CONFIG);
+    }
+    let mut image = open_image(h.engine, sink book);
+    let status = add_filter(h.engine, inout image, tenant, in bytes, budget);
+    if status != 0 {
+        close_image(inout image);
+        return Fail::raise(status);
+    }
+    let entry = TenantImage { tenant, image };
+    h.images.push(sink entry);
+    h.images.len()
+}
+
+pub fn nexus_tenant_lease(inout h.{images, serial}: NexusTenantRings, tenant: u64) -> RingLease
+    eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(entry) = h.images.try_get_mut(i) {
+        let lease = wasm_ring_lease(inout entry.image.book, tenant, h.serial);
+        h.serial = h.serial +% 1;
+        return lease;
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn nexus_tenant_release(
+    inout h.{images}: NexusTenantRings,
+    tenant: u64,
+    lease: RingLease,
+) -> u64 eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(entry) = h.images.try_get_mut(i) {
+        return wasm_release_slot(inout entry.image.book, tenant, lease);
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn nexus_tenant_free(in h: NexusTenantRings, tenant: u64) -> u64 eff [Fail[u64]] {
+    match h.images.try_get(tenant_index(in h.images.as_slice(), tenant)) {
+        Option::Some(entry) => wasm_ring_free(in entry.image.book),
+        Option::None => Fail::raise(UNKNOWN_TENANT),
+    }
+}
+
+pub fn nexus_tenant_write(
+    inout h.{images}: NexusTenantRings,
+    tenant: u64,
+    lease: RingLease,
+    in bytes: Slice[u8],
+) eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(entry) = h.images.try_get_mut(i) {
+        write_slot(in entry.image, tenant, lease, in bytes);
+        return;
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn nexus_tenant_read(
+    in h: NexusTenantRings,
+    tenant: u64,
+    lease: RingLease,
+    grant: bool,
+    inout bytes: Slice[u8],
+) eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match h.images.try_get(tenant_index(in h.images.as_slice(), tenant)) {
+        Option::Some(entry) => read_slot(in entry.image, tenant, lease, grant, inout bytes),
+        Option::None => Fail::raise(UNKNOWN_TENANT),
+    }
+}
+
+pub fn nexus_tenant_grant(in h: NexusTenantRings, tenant: u64, lease: RingLease) -> PluginGrant
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match h.images.try_get(tenant_index(in h.images.as_slice(), tenant)) {
+        Option::Some(entry) => grant_of(in entry.image, tenant, lease),
+        Option::None => Fail::raise(UNKNOWN_TENANT),
+    }
+}
+
+pub fn nexus_tenant_apply(
+    inout h.{images, args, results}: NexusTenantRings,
+    tenant: u64,
+    lease: RingLease,
+    length: u64,
+    schema: u32,
+    timestamp: u64,
+) -> WasmRun eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(entry) = h.images.try_get_mut(i) {
+        return apply_slot(
+            inout entry.image,
+            tenant,
+            lease,
+            length,
+            schema,
+            timestamp,
+            h.args,
+            h.results,
+        );
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn nexus_tenant_metrics(in h: NexusTenantRings, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
+    match h.images.try_get(tenant_index(in h.images.as_slice(), tenant)) {
+        Option::Some(entry) => metrics_of(in entry.image, tenant),
+        Option::None => Fail::raise(UNKNOWN_TENANT),
+    }
+}
+
+// Revokes the tenant's leases, answering how many were held, and frees its
+// ring. The other tenants keep their order.
+pub fn nexus_tenant_remove(inout h.{images}: NexusTenantRings, tenant: u64) -> u64
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if i == h.images.len() {
+        return Fail::raise(UNKNOWN_TENANT);
+    }
+    if let Option::Some(mut removed) = h.images.pop() {
+        let mut pos = h.images.len();
+        while pos > i {
+            pos = pos -% 1;
+            if let Option::Some(entry) = h.images.try_get_mut(pos) {
+                swap(inout entry, inout removed);
+            }
+        }
+        let leased = wasm_ring_leased(in removed.image.book);
+        close_image(inout removed.image);
+        return leased;
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn close_nexus_tenant_rings(inout h.{images, args, engine, results}: NexusTenantRings)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    while let Option::Some(mut entry) = h.images.pop() {
+        close_image(inout entry.image);
+    }
+    release(h.args);
+    release(h.results);
+    Wasmtime::wasm_engine_delete(h.engine);
+}

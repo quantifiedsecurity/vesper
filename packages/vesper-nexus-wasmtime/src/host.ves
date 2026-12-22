@@ -1,0 +1,286 @@
+// The functions of the plugin world's host interface, as Wasmtime calls them.
+// The table rules are `@vesper/nexus`'s; a component host differs from the
+// interpreter only in that Wasmtime keeps the guest's handles, so a resource
+// arrives as the slot index it was made with.
+use @vesper/nexus::{CONSUME, CTOR, DROP, LEND, PEEK, RAW, RESOURCE, TAG, UNLEND, blob_image_call};
+use @vesper/wasmtime::{
+    HostResource,
+    ValueKind,
+    host_error,
+    linker_instance,
+    scalar_of,
+    set_host_resource,
+    set_scalar,
+    take_host_resource,
+};
+use self::state::{
+    lends,
+    put_lends,
+    put_resources,
+    record_rejection,
+    record_trap,
+    resources,
+    tenant,
+};
+
+const HOST_INTERFACE: Str = "vesper:nexus/host@0.1.0";
+const BLOB: Str = "blob";
+const BLOB_CONSTRUCTOR: Str = "[constructor]blob";
+const BLOB_TAG: Str = "[method]blob.tag";
+const BLOB_LEND: Str = "[method]blob.lend";
+const BLOB_RAW: Str = "[method]blob.raw";
+const UNLEND_NAME: Str = "unlend";
+const CONSUME_NAME: Str = "consume";
+const PEEK_RAW: Str = "peek-raw";
+// The host's number for the `blob` resource type.
+const BLOB_TYPE: u32 = 1;
+
+copy struct Served {
+    status: u64,
+    value: u64,
+}
+
+// Runs one table operation for the tenant that is running.
+fn serve(state: u64, kind: u64, arg: u64) -> Served eff [Ffi[WasmtimeMemory]] {
+    let mut slots = resources(state);
+    let mut tickets = if kind == LEND || kind == UNLEND {
+        lends(state)
+    } else {
+        ChunkSeq::new[u64]()
+    };
+    let outcome = blob_image_call(
+        kind,
+        arg,
+        tenant(state),
+        inout slots.as_slice_mut(),
+        inout tickets.as_slice_mut(),
+    );
+    put_resources(state, in slots.as_slice());
+    put_lends(state, in tickets.as_slice());
+    if outcome.rejected {
+        record_rejection(state, in outcome.rejection);
+    }
+    if outcome.status != 0 {
+        record_trap(state, outcome.status);
+    }
+    Served { status: outcome.status, value: outcome.value }
+}
+
+// The slot index the resource at `value` was made with.
+fn slot_of(context: u64, value: u64) -> Option[u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match take_host_resource(context, value) {
+        Option::Some(held) => if held.ty == BLOB_TYPE {
+            Option::Some(widen_u64(held.rep))
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn refused() -> u64 eff [Ffi[Wasmtime]] {
+    host_error("the plugin host refused the call")
+}
+
+// Serves `kind` on a plain argument and answers it as a value of `result`.
+fn answer_scalar(state: u64, kind: u64, arg: u64, results: u64, in result: ValueKind) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let served = serve(state, kind, arg);
+    if served.status != 0 {
+        return refused();
+    }
+    set_scalar(results, in result, served.value);
+    0
+}
+
+// Serves `kind` on the resource at `args`.
+fn answer_resource(
+    state: u64,
+    context: u64,
+    kind: u64,
+    args: u64,
+    results: u64,
+    in result: ValueKind,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match slot_of(context, args) {
+        Option::Some(slot) => answer_scalar(state, kind, slot, results, in result),
+        Option::None => {
+            record_trap(state, RESOURCE);
+            refused()
+        },
+    }
+}
+
+fn construct(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let served = serve(data, CTOR, scalar_of(args));
+    if served.status != 0 {
+        return refused();
+    }
+    let made = HostResource { rep: wrapping_u32(served.value), ty: BLOB_TYPE, owned: true };
+    set_host_resource(context, results, in made)
+}
+
+fn tag_of(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    answer_resource(data, context, TAG, args, results, in ValueKind::U32)
+}
+
+fn lend(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    answer_resource(data, context, LEND, args, results, in ValueKind::U64)
+}
+
+fn raw_of(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    answer_resource(data, context, RAW, args, results, in ValueKind::U64)
+}
+
+fn unlend(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    answer_scalar(data, UNLEND, scalar_of(args), results, in ValueKind::Bool)
+}
+
+fn consume(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    answer_resource(data, context, CONSUME, args, results, in ValueKind::U32)
+}
+
+fn peek(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    answer_scalar(data, PEEK, scalar_of(args), results, in ValueKind::S32)
+}
+
+// The guest dropped its own handle.
+fn discard(data: u64, context: u64, rep: u32) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if serve(data, DROP, widen_u64(rep)).status != 0 {
+        return refused();
+    }
+    0
+}
+
+// Defines the host interface on `linker` over the state at `state`.
+pub fn define_host(linker: u64, state: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let api = match linker_instance(linker, HOST_INTERFACE) {
+        Result::Ok(found) => found,
+        Result::Err(_) => return false,
+    };
+    let resource_type = Wasmtime::wasmtime_component_resource_type_new_host(BLOB_TYPE);
+    let declared = Wasmtime::wasmtime_component_linker_instance_add_resource(
+        api,
+        in BLOB.as_bytes(),
+        resource_type,
+        discard,
+        state,
+        0,
+    );
+    Wasmtime::wasmtime_component_resource_type_delete(resource_type);
+    let added = [
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in BLOB_CONSTRUCTOR.as_bytes(),
+            construct,
+            state,
+            0,
+        ),
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in BLOB_TAG.as_bytes(),
+            tag_of,
+            state,
+            0,
+        ),
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in BLOB_LEND.as_bytes(),
+            lend,
+            state,
+            0,
+        ),
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in BLOB_RAW.as_bytes(),
+            raw_of,
+            state,
+            0,
+        ),
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in UNLEND_NAME.as_bytes(),
+            unlend,
+            state,
+            0,
+        ),
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in CONSUME_NAME.as_bytes(),
+            consume,
+            state,
+            0,
+        ),
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in PEEK_RAW.as_bytes(),
+            peek,
+            state,
+            0,
+        ),
+    ];
+    Wasmtime::wasmtime_component_linker_instance_delete(api);
+    let mut defined = declared == 0;
+    for i in 0..added.len() {
+        if added[i] != 0 {
+            defined = false;
+        }
+    }
+    defined
+}

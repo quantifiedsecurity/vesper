@@ -1,17 +1,29 @@
 // Vesper port of vesper-nexus (@vesper/nexus).
 //
 // @export abi 3
-use self::binary::{
-    Cursor,
-    CONFIG,
-    LINK_ERROR,
+pub use self::binary::{
     BATCH_ACTIVE,
-    MAX_BINARY,
-    named,
-    FUNCREF,
-    EXTERNREF,
-    I32,
-    V128,
+    BOUNDS,
+    CONFIG,
+    EPOCH_DEADLINE,
+    FINISHED,
+    INVALID,
+    LINK_ERROR,
+    OUT_OF_FUEL,
+    POISONED,
+    PREEMPTED,
+    RESOURCE,
+    STACK_OVERFLOW,
+    TENANT_BUSY,
+    UNREACHABLE,
+};
+pub use self::blob::{CONSUME, CTOR, DROP, LEND, PEEK, RAW, TAG, UNLEND};
+pub use self::blob_image::{
+    BLOB_SLOT_WORDS,
+    BlobCall,
+    blob_image_call,
+    blob_image_count,
+    blob_image_reclaim,
 };
 use self::attach::{attach, member_slot};
 use self::batch::{
@@ -26,6 +38,7 @@ use self::batch::{
     run_plan,
     step,
 };
+use self::binary::{Cursor, EXTERNREF, FUNCREF, I32, MAX_BINARY, V128, named};
 use self::blob::{GEN_SHIFT, INITIAL_GENERATION, raw_id};
 use self::casts::host_word;
 use self::component::{link, plugin_memory};
@@ -79,24 +92,38 @@ use self::module::{
 use self::ops::REF_FUNC;
 use self::ownership::insert_slot;
 use self::prepaid::plan;
+pub use self::ring::{
+    APPLY_TENANT_FLAGS,
+    FILTER_CONTRACT,
+    FILTER_EXPORT,
+    FOREIGN_LEASE,
+    RING_FULL,
+    UNALIGNED_INPUT,
+    UNKNOWN_TENANT,
+};
 use self::ring::{
     Filter,
     Slot,
     TenantImage,
-    UNKNOWN_TENANT,
     add_private,
     apply_filter,
+    check_input,
     check_registration,
     filter,
+    filter_export,
     lease_slot,
+    load_grant,
     metrics,
     private_range,
     publish_grant,
     read_grant,
+    store_grant,
     tenant_index,
     verify_slot,
+    written_fits,
 };
-use self::schedule::{Guest, MAX_SLOTS, Task, initialize_guest, poll, release, schedule, task};
+pub use self::schedule::{MAX_JOBS, MAX_SLOTS};
+use self::schedule::{Guest, Task, initialize_guest, poll, release, schedule, task};
 use self::validate::{Program, append_callbacks, link_program, validate, validate_bodies};
 use self::wat::compile as compile_wat;
 use self::wit_diagnostics::diagnose;
@@ -1818,6 +1845,102 @@ pub fn wasm_filter_ring(issuer: u64, slots: u64, slot_bytes: u64, shared: bool) 
         slots: entries,
         filters: ChunkSeq::new[Filter](),
     }
+}
+
+// The calls below serve a host that keeps a ring's image in memory it cannot
+// lend as a slice, such as the linear memory of another WebAssembly engine.
+// The ring is the book of its slots; the host owns the image and the guests.
+
+// The binary form of a filter that a ring of `image_size` bytes accepts.
+pub fn wasm_filter_check(in bytes: Slice[u8], image_size: u64) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let binary = if bytes.try_get(0).unwrap_or(0) == 0 {
+        let mut copied = ChunkSeq::with_capacity[u8](bytes.len());
+        copied.extend(in bytes);
+        copied
+    } else {
+        wasm_filter_text(in bytes)
+    };
+    let range = Cursor { pos: 0, end: binary.len() };
+    let namespace = Cursor { pos: 0, end: 0 };
+    let links = ChunkSeq::new[Link]();
+    let module = read_module(
+        in binary.as_slice(),
+        range,
+        image_size,
+        namespace,
+        in links.as_slice(),
+    );
+    let _ = validate(in binary.as_slice(), in module);
+    if !module.imported_memory {
+        return Fail::raise(LINK_ERROR);
+    }
+    let _ = filter_export(in binary.as_slice(), in module);
+    binary
+}
+
+pub fn wasm_ring_image_size(in h: FilterRing) -> u64 {
+    h.image_size
+}
+
+pub fn wasm_ring_free(in h: FilterRing) -> u64 {
+    h.free.len()
+}
+
+pub fn wasm_ring_leased(in h: FilterRing) -> u64 {
+    h.slots.len() -% h.free.len()
+}
+
+// Leases a slot under `serial`, for a host that numbers the leases of several
+// rings in one sequence.
+pub fn wasm_ring_lease(inout h: FilterRing, tenant: u64, serial: u64) -> RingLease eff [Fail[u64]] {
+    h.serial = serial;
+    lease_slot(inout h, tenant)
+}
+
+pub fn wasm_ring_verify(in h: FilterRing, tenant: u64, lease: RingLease) eff [Fail[u64]] {
+    verify_slot(in h, tenant, lease);
+}
+
+// Writes the grant of `length` payload bytes to `grant`, which is
+// `GRANT_BYTES` long, and answers it.
+pub fn wasm_ring_encode_grant(
+    in h: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    length: u64,
+    schema: u32,
+    flags: u32,
+    timestamp: u64,
+    inout grant: Slice[u8],
+) -> PluginGrant eff [Fail[u64]] {
+    verify_slot(in h, tenant, lease);
+    if length > lease.capacity {
+        return Fail::raise(BOUNDS);
+    }
+    store_grant(
+        inout grant,
+        0,
+        lease.payload,
+        length,
+        widen_u64(schema),
+        widen_u64(flags),
+        timestamp,
+    );
+    load_grant(in grant, 0)
+}
+
+pub fn wasm_ring_decode_grant(in grant: Slice[u8]) -> PluginGrant {
+    load_grant(in grant, 0)
+}
+
+// Raises unless a filter may be given `length` bytes of the leased slot.
+pub fn wasm_ring_check_input(lease: RingLease, length: u64) eff [Fail[u64]] {
+    check_input(lease, length);
+}
+
+// Whether `written` can be the answer of a filter given `length` bytes.
+pub fn wasm_ring_written_fits(written: u64, length: u64) -> bool {
+    written_fits(written, length)
 }
 
 pub fn wasm_component_text(in text: Slice[u8]) -> ChunkSeq[u8] eff [Fail[u64]] {

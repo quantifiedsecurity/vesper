@@ -159,16 +159,19 @@ fn b_methods(in a: Ast, it: ItemNode) -> u32 {
     }
 }
 
-// What a walk looks for: `Box` (the `fip` prelude), or `Atomic` and
-// `MemoryOrder` (the atomics prelude).
+// What a walk looks for: `Box` (the `fip` prelude), `Atomic` and
+// `MemoryOrder` (the atomics prelude), or `Shared` (the shared prelude).
 const FOR_BOX: u8 = 1;
 const FOR_ATOMICS: u8 = 2;
+const FOR_SHARED: u8 = 3;
 
 // Whether a type's name is the mode's: `Box` (FOR_BOX), or `Atomic` or
 // `MemoryOrder` (FOR_ATOMICS, `atomics::type_mentions`).
 fn head_is(m: u8, in a: Ast, sym: u32) -> bool {
     if m == FOR_BOX {
         is(in a, sym, "Box")
+    } else if m == FOR_SHARED {
+        is(in a, sym, "Shared")
     } else {
         is(in a, sym, "Atomic") || is(in a, sym, "MemoryOrder")
     }
@@ -176,7 +179,7 @@ fn head_is(m: u8, in a: Ast, sym: u32) -> bool {
 
 // `atomics::path_mentions`: the first `::` segment is `Atomic` or
 // `MemoryOrder`.
-fn path_head(in a: Ast, sym: u32) -> bool {
+fn path_head(m: u8, in a: Ast, sym: u32) -> bool {
     if sym == none() {
         return false;
     }
@@ -195,7 +198,13 @@ fn path_head(in a: Ast, sym: u32) -> bool {
         }
         i = i +% 1;
     }
-    span_is(in a, s, end, "Atomic") || span_is(in a, s, end, "MemoryOrder")
+    if m == FOR_SHARED {
+        // A bare `Shared` is often a user's own variant; a use of the built-in
+        // type also names it in a type or a path.
+        end != e && span_is(in a, s, end, "Shared")
+    } else {
+        span_is(in a, s, end, "Atomic") || span_is(in a, s, end, "MemoryOrder")
+    }
 }
 
 fn span_is(in a: Ast, s: u64, e: u64, in lit: Str) -> bool {
@@ -282,7 +291,7 @@ fn pattern_mentions(m: u8, in a: Ast, p: u32) -> bool {
         false
     } else if n.kind == AP_CTOR {
         if (m == FOR_BOX && (is(in a, n.a, "Box") || is(in a, n.a, "Box::Box")))
-            || (m == FOR_ATOMICS && path_head(in a, n.a))
+            || (m != FOR_BOX && path_head(m, in a, n.a))
         {
             return true;
         }
@@ -351,14 +360,14 @@ fn expr_uses(m: u8, in a: Ast, e: u32) -> bool {
     let x = expr_at(in a, e);
     let k = x.kind;
     if k == X_NAME {
-        if m == FOR_ATOMICS {
-            return path_head(in a, x.a);
+        if m != FOR_BOX {
+            return path_head(m, in a, x.a);
         }
         is(in a, x.a, "Box") || is(in a, x.a, "Box::new") || is(in a, x.a, "Box::new_in_caller")
     } else if k == X_TUPLE {
         exprs_use(m, in a, x.a)
     } else if k == X_STRUCT {
-        if (m == FOR_BOX && is(in a, x.a, "Box")) || (m == FOR_ATOMICS && path_head(in a, x.a)) {
+        if (m == FOR_BOX && is(in a, x.a, "Box")) || (m != FOR_BOX && path_head(m, in a, x.a)) {
             return true;
         }
         let pairs = list_len(in a, x.b) / PAIR;
@@ -475,6 +484,12 @@ fn needs(m: u8, in a: Ast) -> bool {
         if it.kind == I_ADT && head_is(m, in a, b_adt(in a, it.node).name) {
             return false;
         }
+        if m == FOR_SHARED
+            && it.kind == I_EFFECT
+            && head_is(m, in a, b_effect_decl(in a, it.node).name)
+        {
+            return false;
+        }
     }
     for i in 0..a.m_items.len() {
         let it = match a.m_items.try_get(i) {
@@ -507,7 +522,7 @@ fn needs(m: u8, in a: Ast) -> bool {
             found
         } else if it.kind == I_FN {
             (m == FOR_BOX && b_fn(in a, it.node).fip) || function_uses(m, in a, it.node)
-        } else if it.kind == I_IMPL && m == FOR_ATOMICS {
+        } else if it.kind == I_IMPL && m != FOR_BOX {
             let b = a.impls.get_or(
                 idx_from_raw[ImplNode](it.node),
                 ImplNode { ty: none(), generics: 0, methods: 0 },
@@ -525,12 +540,18 @@ fn needs(m: u8, in a: Ast) -> bool {
     false
 }
 
+// Whether the module takes the shared prelude, which is read with the atomic
+// prelude and keeps the box passes on.
+pub fn needs_shared(in a: Ast) -> bool {
+    needs(FOR_SHARED, in a)
+}
+
 // `fip::needs_prelude`.
 pub fn needs_box(in a: Ast) -> bool {
-    needs(FOR_BOX, in a)
+    needs(FOR_BOX, in a) || needs_shared(in a)
 }
 
 // `atomics::needs_prelude`.
 pub fn needs_atomics(in a: Ast) -> bool {
-    needs(FOR_ATOMICS, in a)
+    needs(FOR_ATOMICS, in a) || needs_shared(in a)
 }

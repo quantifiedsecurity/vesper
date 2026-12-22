@@ -644,6 +644,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "aspect acceptance test-goldens builds it into the nexus ring replays in tests/executable",
     ),
     (
+        "vesper-nexus-wasmtime",
+        "links the Wasmtime C API: `aspect acceptance test-wasmtime-bindings` runs it beside the interpreted host in tests/wasmtime/nexus-host",
+    ),
+    (
+        "vesper-nexus-wasmfx",
+        "links the Wasmtime C API: `aspect acceptance test-wasmtime-bindings` runs the probe from tests/wasmtime/nexus-wasmfx",
+    ),
+    (
         "vesper-nexus-wit-replay",
         "tests/executable/nexus-wit-main, nexus-wit-corpus and nexus-wit-fuzz",
     ),

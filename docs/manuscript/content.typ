@@ -4508,6 +4508,31 @@ fn record(in hits: Atomic[u64], in done: Atomic[bool], n: u64) -> u64 {
 }
 ```
 
+==== Shared Values (`Shared[A]`)
+<ch-14-4-shared>
+`Shared[A]` holds one value in a heap block with a count of the handles that name it. Each handle owns one count, and dropping the last handle drops the value and frees the block.
+
+- *Mode:* `Shared[A]` is `affine`: a handle moves like any owned value, and `clone` makes another handle to the same block. `A` is `affine`, `portable` and `unordered`.
+- *Operations:* `Shared::new(sink value)` moves `value` into a new block, `clone(in self)` returns another handle, `strong_count(in self) -> u64` returns the number of handles, and `ptr_eq(in self, in other) -> bool` answers whether two handles name one block. The count is updated atomically.
+- *Access:* `match handle { Shared(value) => ... }` borrows the value through the handle. The match consumes nothing, and `value` is read-only: moving a non-copy part of it out is `E0305`, and writing it, with or without `match inout`, is refused. A `let` cannot unpack a handle (`E0827`).
+- *Availability:* a program that names `Shared[...]` or `Shared::...` and declares no `Shared` of its own gets the type. Executables run it; the verified backend of #link(<ch-9>)[Chapter 10] does not.
+
+```
+struct Table {
+    rows: ChunkSeq[u64],
+}
+
+// Both handles read the same rows; the last one to go frees them.
+fn rows_seen(sink table: Table) -> u64 {
+    let first = Shared::new(sink table);
+    let second = first.clone();
+    let n = match second {
+        Shared(t) => t.rows.len(),
+    };
+    n +% first.strong_count()
+}
+```
+
 ==== Scoped Workers (`parallel_for`)
 <ch-14-4-workers>
 `parallel_for(in data, n, body)` is the fork-join loop of source code: it runs `body(in data, i)` once for every `i` in `0..n`, in any order and on any number of workers, and returns only after the last iteration has finished. Its signature is `fn parallel_for[A, e: eff](in data: A, n: u64, body: fn @copy(in A, u64) eff [e]) eff [e]`, so the body's effects are the call's; a module that declares its own `parallel_for` keeps it.
