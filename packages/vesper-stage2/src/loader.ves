@@ -2779,7 +2779,6 @@ const WORKERS_DEFINED: u64 = 512;
 // Parsing and walking a large module can exceed parallel_for's ordinary
 // scratch space. Give each parser its own arena and send larger inputs
 // to the caller, which runs them one at a time after the join.
-const PRELUDE_LANE_BYTES: u64 = 512 * 1024 * 1024;
 const PRELUDE_PARSE_LIMIT: u64 = 256 * 1024;
 const PRELUDE_WORK_BYTES: u64 = 384 * 1024 * 1024;
 
@@ -4973,13 +4972,6 @@ enum Expansion {
     FullExpansion(ModuleSugarOutput),
 }
 
-struct ExpansionInputs {
-    mods: ChunkSeq[ModEntry],
-    scopes: ChunkSeq[ChunkSeq[PackageSugarBinding]],
-    catalogue: ChunkSeq[PackageSugarDefinition],
-    uses: ChunkSeq[SugarUse],
-}
-
 fn expand_caller(
     module: u64,
     in mods: Slice[ModEntry],
@@ -5015,55 +5007,6 @@ fn expand_caller(
 }
 
 const EXPANSION_WORK: u64 = 2 * 1024 * 1024;
-const EXPANSION_LANE_BYTES: u64 = 1024 * 1024 * 1024;
-const EXPANSION_HEADROOM: u64 = 512 * 1024 * 1024;
-
-fn expand_part(in inputs: ExpansionInputs, i: u64) -> Option[Expansion] {
-    let flags = sugar_use(in inputs.uses.as_slice(), i);
-    if !flags.surface || !flags.imported || stage2_heap_room() < EXPANSION_HEADROOM {
-        return Option::None;
-    }
-    match inputs.scopes.try_get(i) {
-        Option::Some(bindings) =>
-            expand_caller(i, in inputs.mods.as_slice(), in bindings, in inputs.catalogue, true),
-        Option::None => Option::None,
-    }
-}
-
-fn expand_callers(
-    inout mods: ChunkSeq[ModEntry],
-    inout scopes: ChunkSeq[ChunkSeq[PackageSugarBinding]],
-    inout catalogue: ChunkSeq[PackageSugarDefinition],
-    inout uses: ChunkSeq[SugarUse],
-) -> ChunkSeq[Option[Expansion]] {
-    let mut count: u64 = 0;
-    for flags in uses.as_slice() {
-        if flags.surface && flags.imported {
-            count = count +% 1;
-        }
-    }
-    let width = stage2_lanes();
-    if count <= 1 || width <= 1 || stage2_heap_room() / width < EXPANSION_LANE_BYTES {
-        return ChunkSeq::new[Option[Expansion]]();
-    }
-    // The enclosing graph encoder reclaims the jobs after encoding.
-    let inputs = ExpansionInputs {
-        mods: replace(inout mods, sink ChunkSeq::new[ModEntry]()),
-        scopes: replace(inout scopes, sink ChunkSeq::new[ChunkSeq[PackageSugarBinding]]()),
-        catalogue: replace(inout catalogue, sink ChunkSeq::new[PackageSugarDefinition]()),
-        uses: replace(inout uses, sink ChunkSeq::new[SugarUse]()),
-    };
-    let mut results = ChunkSeq::with_capacity[Option[Expansion]](inputs.mods.len());
-    for i in 0..inputs.mods.len() {
-        results.push(sink expand_part(in inputs, i));
-    }
-    mods = inputs.mods;
-    scopes = inputs.scopes;
-    catalogue = inputs.catalogue;
-    uses = inputs.uses;
-    results
-}
-
 fn expand_graph_module(
     module: u64,
     inout pending: ChunkSeq[Option[Expansion]],
@@ -5549,7 +5492,6 @@ fn packages_near_sugar(
 // does not protect the rows when the parser's scratch is reused.
 const WORKER_SOURCE_LIMIT: u64 = 512 * 1024;
 const WORKER_MODULE_ROOM: u64 = 192 * 1024 * 1024;
-const SURFACE_LANE_BYTES: u64 = 384 * 1024 * 1024;
 const SURFACE_RESERVE: u64 = 128 * 1024;
 const SURFACE_MAX_ROWS: u64 = 1024;
 
@@ -5881,7 +5823,7 @@ fn prepare_sugar_graph_in_scratch(
                     Option::None => {},
                 }
             }
-            let mut pending = expand_callers(inout mods, inout scopes, inout catalogue, inout uses);
+            let mut pending = ChunkSeq::new[Option[Expansion]]();
             for module in 0..mods.len() {
                 let flags = sugar_use(in uses.as_slice(), module);
                 if flags.surface && flags.imported {

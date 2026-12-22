@@ -117,7 +117,6 @@ use self::ast_lower::{
     contains_pattern_rests,
     entry_symbols,
 };
-use self::ast_parts::build_ir_ast_parallel;
 use self::byte_views::byte_views_valid;
 use self::collect::{
     CollectedProgram,
@@ -762,33 +761,23 @@ fn move_front_to_perm(
     if m_front == 0 || front_perm >= m_front {
         return (ir_ast0, names0, types0, world0, sugar0, objects, 0, false);
     }
-    // Stage the largest table directly into the unused reservation when
-    // it fits. Measure everything else above the live assembly tables.
-    // Only a complete copy can make their space available to the second
-    // pass. No staged expression can point back into assembly scratch.
+    // Measure the copy above the live assembly tables. Only a complete
+    // copy can make their space available to the second pass.
     let source_top = stage2_heap_mark();
-    let (cursor, expressions) = ir_ast0.stage_expressions(front_perm, m_front);
     let top = stage2_heap_mark();
-    let ir_t = if cursor > front_perm {
-        ir_ast0.clone_tables_in_heap()
-    } else {
-        ir_ast0.deep_clone_in_heap()
-    };
+    let ir_t = ir_ast0.deep_clone_in_heap();
     let names_t = names0.deep_clone_in_heap();
     let types_t = types0.deep_clone_in_heap();
     let world_t = world0.deep_clone_in_heap();
     let sugar_t = copy_inputs(in sugar0);
     let objects_t = copy_dyn_out(in objects);
     let need = stage2_heap_mark() -% top;
-    if source_top < m_front || cursor > m_front || need >= (source_top -% cursor) {
+    if source_top < m_front || need >= (source_top -% front_perm) {
         stage2_heap_reset(source_top);
         return (ir_ast0, names0, types0, world0, sugar0, objects, need, false);
     }
-    let s_front = stage2_heap_swap(cursor);
-    let mut ir_c = ir_t.deep_clone_in_heap();
-    if let Option::Some(rows) = expressions {
-        ir_c.exs = rows;
-    }
+    let s_front = stage2_heap_swap(front_perm);
+    let ir_c = ir_t.deep_clone_in_heap();
     let names_c = names_t.deep_clone_in_heap();
     let types_c = types_t.deep_clone_in_heap();
     let world_c = world_t.deep_clone_in_heap();
@@ -2051,7 +2040,7 @@ fn lower_assembled_with_modules(
             }
             let mod_pkgs = assembly_module_packages(in a);
             front_with_traits(
-                inout mods,
+                in mods,
                 in mod_pkgs,
                 in foreign,
                 in "",
@@ -2334,7 +2323,6 @@ fn effect_declared(in a: Ast, in text: ChunkSeq[u8]) -> u64 {
     NONE64
 }
 
-const MODULE_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const MODULE_SCAN_SLACK: u64 = 1024 * 1024;
 // Worst-case space for one name per expression with geometric growth.
 const HANDLER_NAME_BYTES: u64 = 32;
@@ -2560,7 +2548,7 @@ fn prepare_modules(
     let mut oracles = ChunkSeq::new[GeneratorOracle]();
     let empty_pkgs = ChunkSeq::new[u32]();
     match front_with_traits(
-        inout mods,
+        in mods,
         in empty_pkgs,
         in foreign,
         in "",
@@ -2676,7 +2664,7 @@ fn prepare_modules(
 // instances, then collected and lowered again with them (pass 1, then
 // the elaborated module).
 fn front_with_traits(
-    inout mods: ChunkSeq[AssembledModule],
+    in mods: ChunkSeq[AssembledModule],
     in mod_pkgs: ChunkSeq[u32],
     in foreign: Foreign,
     in entry_name: Str,
@@ -2741,7 +2729,7 @@ fn front_with_traits(
     }
     let (names, types, plan, dyn_objects) = plan_program_traits(
         sink first,
-        inout mods,
+        in mods,
         in foreign,
         profile,
         rust_shape,
@@ -2762,9 +2750,9 @@ fn front_with_traits(
     record_native_prelude(inout second, prelude);
     add_foreign_decls(inout second, in foreign);
     profile_heap(profile, in "build_second_ir_ast");
-    let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_parallel(
+    let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_traits(
         sink second,
-        inout mods,
+        in mods,
         in entry_name,
         profile,
     );
@@ -2785,7 +2773,7 @@ fn front_with_traits(
 // bump heap before building the second IR.
 fn plan_program_traits(
     sink collected: CollectedProgram,
-    inout mods: ChunkSeq[AssembledModule],
+    in mods: ChunkSeq[AssembledModule],
     in foreign: Foreign,
     profile: bool,
     rust_shape: bool,
@@ -2795,9 +2783,9 @@ fn plan_program_traits(
     // Instance discovery must resolve the same foreign signatures as the
     // final pass, including the payload types of validated results.
     add_foreign_decls(inout first, in foreign);
-    let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_parallel(
+    let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
         sink first,
-        inout mods,
+        in mods,
         in "",
         profile,
     );
@@ -3176,7 +3164,7 @@ fn stage2_lower_entry_impl(
     let mut foreign = foreign_none();
     let mod_pkgs = assembly_module_packages(in a);
     let (ir_ast0, names_seed, types_seed, world0_in, objects) = match front_with_traits(
-        inout mods,
+        in mods,
         in mod_pkgs,
         in foreign,
         in entry_name,

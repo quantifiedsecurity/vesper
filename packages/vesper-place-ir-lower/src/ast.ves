@@ -450,57 +450,6 @@ fn copy_expressions(in rows: Slice[Ex]) -> ChunkSeq[Ex] {
     copied
 }
 
-struct ExpressionPlan {
-    rows: ChunkSeq[Ex],
-    width: u64,
-}
-
-// Nine words per Ex, one slot per row and room for the vector headers,
-// callback arguments and result slots. The private heaps are aligned.
-const EXPRESSION_MIN_ROWS: u64 = 65536;
-const EX_SLOT_BYTES: u64 = 8;
-const EX_RECORD_WORDS: u64 = 9;
-const EX_PART_BYTES: u64 = EX_SLOT_BYTES * (EX_RECORD_WORDS + 1);
-const EX_CONTROL_ROOM: u64 = 1024 * 1024;
-
-fn copy_part(in plan: ExpressionPlan, i: u64) -> Option[ChunkSeq[Ex]] {
-    let start = (plan.rows.len() *% i) / plan.width;
-    let end = (plan.rows.len() *% (i +% 1)) / plan.width;
-    let count = end -% start;
-    if stage2_heap_room() < count *% EX_PART_BYTES {
-        return Option::None;
-    }
-    Option::Some(copy_expressions(in plan.rows[start..end]))
-}
-
-// Copy at most one disjoint part per worker. The temporary table of
-// pointers in the plan becomes the destination after every worker joins.
-fn copy_in_reservation(in rows: ChunkSeq[Ex], width: u64, bytes: u64) -> Option[ChunkSeq[Ex]] {
-    let mut plan = ExpressionPlan { rows: copy_seq[Ex](in rows), width };
-    let mut parts = ChunkSeq::with_capacity[Option[ChunkSeq[Ex]]](width);
-    for i in 0..width {
-        parts.push(sink copy_part(in plan, i));
-    }
-    let mut next: u64 = 0;
-    for i in 0..width {
-        if let Option::Some(slot) = parts.try_get(i) {
-            if let Option::Some(chunk) = slot {
-                if !plan.rows.try_copy_from(next, in chunk.as_slice()) {
-                    return Option::None;
-                }
-                next = next +% chunk.len();
-                continue;
-            }
-        }
-        return Option::None;
-    }
-    if next == rows.len() {
-        Option::Some(plan.rows)
-    } else {
-        Option::None
-    }
-}
-
 impl Ast {
     pub fn reserve_lower(
         inout self.{caps, exts, fns, pms},
@@ -680,32 +629,6 @@ impl Ast {
             cls: copy_seq[Cl](in self.cls),
             pool_count: self.pool_count,
         }
-    }
-
-    // The caller supplies an unused, already reserved range below the
-    // assembly heap. Return its new cursor and a self-contained vector.
-    // Without a complete copy the caller can still clone the whole tree.
-    pub fn stage_expressions(in self, bottom: u64, end: u64) -> (u64, Option[ChunkSeq[Ex]]) {
-        let width = stage2_lanes();
-        let n = self.exs.len();
-        if width <= 1 || n < EXPRESSION_MIN_ROWS || bottom >= end || end > stage2_heap_mark() {
-            return (bottom, Option::None);
-        }
-        let rows = n / width +% 1;
-        let bytes = rows *% EX_PART_BYTES +% EX_CONTROL_ROOM;
-        let control = n *% EX_SLOT_BYTES +% EX_CONTROL_ROOM;
-        let capacity = end -% bottom;
-        if control > capacity || bytes > (capacity -% control) / width {
-            return (bottom, Option::None);
-        }
-        let saved = stage2_heap_swap(bottom);
-        let copied = copy_in_reservation(in self.exs, width, bytes);
-        let next = stage2_heap_mark();
-        let _ = stage2_heap_swap(saved);
-        if let Option::Some(rows) = copied {
-            return (next, Option::Some(rows));
-        }
-        (bottom, Option::None)
     }
 
     pub fn deep_clone_in_heap(in self) -> Ast {

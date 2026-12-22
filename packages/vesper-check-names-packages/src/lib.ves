@@ -41,14 +41,7 @@ use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::words::put_ast_words;
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{
-    return_vector,
-    stage2_heap_mark,
-    stage2_heap_reset,
-    stage2_heap_room,
-    stage2_lanes,
-    take_vector,
-};
+use @vesper/check-data::util::{return_vector, take_vector};
 use self::state::{
     Binding,
     St,
@@ -66,7 +59,6 @@ use self::state::{
     kind_has,
     kind_sugar,
     lo,
-    mark_prior_exports,
     n32,
     no_help,
     none,
@@ -75,15 +67,12 @@ use self::state::{
     put,
     put_decimal,
     put_sym,
-    rename_snapshot,
     st_new,
     w,
 };
 use @vesper/check-data::names::ARRAY_EXPANSION_LIMIT;
 use self::constants::fold_package_constants;
 use self::load::{
-    LARGE_SOURCE_SHARE,
-    PARSE_SOURCE_LIMIT,
     adt_at,
     back,
     begin_module,
@@ -96,7 +85,6 @@ use self::load::{
     fn_at,
     item_at,
     item_name,
-    restore_trees,
     tr,
     variant_name,
 };
@@ -1512,264 +1500,12 @@ pub fn assemble_next_bytes(
     Option::Some(assemble_module_bytes(inout assembly.loader, in input, module))
 }
 
-// Each range is a private resolver session. Group adjacent modules by
-// tree size so the join can replay newly interned names in serial order.
-const RENAME_MIN_MODULES: u64 = 8;
-const RENAME_LANE_BYTES: u64 = 512 * 1024 * 1024;
-const RENAME_MODULE_ROOM: u64 = 128 * 1024 * 1024;
-const RENAME_JOIN_ROOM: u64 = 1024 * 1024 * 1024;
-const RENAME_MAX_SOURCE: u64 = 64 * 1024 * 1024;
-const RENAME_LARGE_BYTES: u64 = 896 * 1024 * 1024;
-
-struct RenameInput {
-    first: u64,
-    cache: ChunkSeq[Option[Ast]],
-}
-
-struct Renamed {
-    modules: ChunkSeq[Option[AssembledModule]],
-    names: Interner,
-    globals: FlatTable[u32, u32],
-    qualified: FlatTable[u32, u32],
-    visible: ChunkSeq[u32],
-}
-
-fn rename_cost(in loader: St, module: u64) -> Option[u64] {
-    if let Option::Some(slot) = loader.cached_asts.try_get(module) {
-        if let Option::Some(ast) = slot {
-            return Option::Some(ast.exprs.len() +% ast.types.len() +% ast.m_items.len() +% 1);
-        }
-    }
-    Option::None
-}
-
-fn rename_cuts(in loader: St, width: u64) -> Option[ChunkSeq[u64]] {
-    let n = loader.mod_pkg.len();
-    let mut total: u64 = 0;
-    let mut bytes: u64 = 0;
-    for i in 0..n {
-        let (start, end) = text_range(in loader, i);
-        let len = end -% start;
-        if len > PARSE_SOURCE_LIMIT || (bytes +% len) > RENAME_MAX_SOURCE {
-            return Option::None;
-        }
-        bytes = bytes +% len;
-        total = total +% rename_cost(in loader, i)?;
-    }
-    let mut cuts = ChunkSeq::with_capacity[u64](inc(width));
-    cuts.push(0);
-    let mut done: u64 = 0;
-    for i in 0..n {
-        done = done +% rename_cost(in loader, i)?;
-        while cuts.len() < width && done >= (total *% cuts.len()) / width {
-            cuts.push(i);
-        }
-    }
-    cuts.push(n);
-    Option::Some(cuts)
-}
-
-// Move the cached trees once. A range uses absolute module indices, so
-// its cache starts with empty entries for modules before the range.
-fn split_trees(
-    inout trees: ChunkSeq[Option[Ast]],
-    in cuts: Slice[u64],
-) -> ChunkSeq[Option[RenameInput]] {
-    let mut jobs = ChunkSeq::with_capacity[Option[RenameInput]](cuts.len() -% 1);
-    for i in 1..cuts.len() {
-        let first = cuts.try_get(i -% 1).unwrap_or(0);
-        let end = cuts.try_get(i).unwrap_or(first);
-        let mut cache = ChunkSeq::with_capacity[Option[Ast]](end);
-        for _ in 0..first {
-            cache.push(sink Option::None);
-        }
-        for j in first..end {
-            if let Option::Some(tree) = trees.try_get_mut(j) {
-                cache.push(sink replace(inout tree, sink Option::None));
-            }
-        }
-        jobs.push(sink Option::Some(RenameInput { first, cache }));
-    }
-    trees.clear();
-    jobs
-}
-
-fn rename_part(in loader: St, sink job: Option[RenameInput]) -> Option[Renamed] {
-    let input = job?;
-    let start = input.first;
-    let end = input.cache.len();
-    let mut worker = rename_snapshot(in loader, start);
-    worker.cached_asts = input.cache;
-    let mut modules = ChunkSeq::with_capacity[Option[AssembledModule]](end -% start);
-    for j in start..end {
-        if stage2_heap_room() < RENAME_MODULE_ROOM {
-            return Option::None;
-        }
-        let m = assemble_module_bytes(inout worker, in "".as_bytes(), n32(j));
-        if !worker.diags.is_empty() {
-            return Option::None;
-        }
-        modules.push(sink Option::Some(m));
-    }
-    Option::Some(Renamed {
-        modules,
-        names: worker.interner,
-        globals: worker.globals,
-        qualified: worker.qualified,
-        visible: worker.public_out,
-    })
-}
-
-fn intern_suffix(inout names: Interner, in source: Interner, base: u64) -> ChunkSeq[u32] {
-    let mut ids = ChunkSeq::with_capacity[u32](source.len() -% base);
-    for id in base..source.len() {
-        ids.push(names.intern_symbol_of(in source, symbol_from_id(n32(id))).id());
-    }
-    ids
-}
-
-fn joined_symbol(in ids: Slice[u32], base: u64, local: u32) -> Option[u32] {
-    if w(local) < base {
-        return Option::Some(local);
-    }
-    ids.try_get(w(local) -% base)
-}
-
-fn drain_modules(
-    inout dst: ChunkSeq[AssembledModule],
-    inout src: ChunkSeq[Option[AssembledModule]],
-) -> bool {
-    for i in 0..src.len() {
-        if let Option::Some(slot) = src.try_get_mut(i) {
-            if let Option::Some(value) = replace(inout slot, sink Option::None) {
-                dst.push(sink value);
-                continue;
-            }
-        }
-        return false;
-    }
-    true
-}
-
-fn join_names(
-    inout loader.{
-        const_flag,
-        constant_items,
-        globals,
-        interner,
-        public_out,
-        qualified,
-        renamed
-    }: St,
-    count: u64,
-    inout parts: ChunkSeq[Option[Renamed]],
-) -> Option[ChunkSeq[AssembledModule]] {
-    let base = loader.interner.len();
-    // The first range starts with the exact serial prefix and assigns
-    // its symbols in order. Its private tables are already the right base.
-    let mut first = match parts.try_get_mut(0) {
-        Option::Some(slot) => replace(inout slot, sink Option::None)?,
-        Option::None => return Option::None,
-    };
-    let mut modules = ChunkSeq::with_capacity[AssembledModule](count);
-    if !drain_modules(inout modules, inout first.modules) {
-        return Option::None;
-    }
-    let mut names = first.names;
-    let mut globals = first.globals;
-    let mut visible = first.visible;
-    let mut qualified = first.qualified;
-    for i in 1..parts.len() {
-        if let Option::Some(slot) = parts.try_get_mut(i) {
-            if let Option::Some(part) = slot {
-                // Locally allocated IDs never escape. ASTs have their own
-                // names, and the package tables use the joined interner.
-                let ids = intern_suffix(inout names, in part.names, base);
-                for j in 0..part.globals.len() {
-                    let (local, file) = part.globals.entry_at(j)?;
-                    let sym = joined_symbol(in ids.as_slice(), base, local)?;
-                    if let Option::Some(prior) = globals.insert(sym, file) {
-                        if prior != file {
-                            return Option::None;
-                        }
-                    }
-                }
-                for j in 0..part.qualified.len() {
-                    let (local, shown) = part.qualified.entry_at(j)?;
-                    let sym = joined_symbol(in ids.as_slice(), base, local)?;
-                    let display = joined_symbol(in ids.as_slice(), base, shown)?;
-                    qualified.insert(sym, display);
-                }
-                for local in part.visible.as_slice() {
-                    visible.push(joined_symbol(in ids.as_slice(), base, local)?);
-                }
-                if !drain_modules(inout modules, inout part.modules) {
-                    return Option::None;
-                }
-                continue;
-            }
-        }
-        return Option::None;
-    }
-    if modules.len() != count {
-        return Option::None;
-    }
-    loader.interner = names;
-    loader.globals = globals;
-    loader.public_out = visible;
-    for i in 0..qualified.len() {
-        if let Option::Some((key, shown)) = qualified.entry_at(i) {
-            loader.qualified.insert(key, shown);
-        }
-    }
-    mark_prior_exports(inout loader, count);
-    Option::Some(modules)
-}
-
-/// Drain a package in load order. A failed speculative rename leaves
-/// the cursor and names unchanged. Rebuild the trees for diagnostics.
+/// Drain a package in load order.
 pub fn assemble_all_bytes(
     inout assembly: Assembly,
     in input: Slice[u8],
 ) -> ChunkSeq[AssembledModule] {
     let count = assembly_module_count(in assembly);
-    let width = stage2_lanes();
-    let room = stage2_heap_room();
-    let lane_bytes = if input.len() / width > LARGE_SOURCE_SHARE {
-        RENAME_LARGE_BYTES
-    } else {
-        RENAME_LANE_BYTES
-    };
-    if width > 1
-        && count >= RENAME_MIN_MODULES
-        && count >= width
-        && assembly.next_module == 0
-        && assembly.loader.parse_errors == 0
-        && assembly.loader.diags.is_empty()
-        && assembly.loader.lowered_module == none()
-        && room > RENAME_JOIN_ROOM
-        && (room -% RENAME_JOIN_ROOM) / width >= lane_bytes
-    {
-        let scratch = stage2_heap_mark();
-        if let Option::Some(cuts) = rename_cuts(in assembly.loader, width) {
-            let mut jobs = split_trees(inout assembly.loader.cached_asts, in cuts.as_slice());
-            let mut parts = ChunkSeq::with_capacity[Option[Renamed]](jobs.len());
-            for i in 0..jobs.len() {
-                if let Option::Some(slot) = jobs.try_get_mut(i) {
-                    let job = replace(inout slot, sink Option::None);
-                    parts.push(sink rename_part(in assembly.loader, sink job));
-                }
-            }
-            if let Option::Some(modules) = join_names(inout assembly.loader, count, inout parts) {
-                assembly.next_module = count;
-                return modules;
-            }
-            stage2_heap_reset(scratch);
-            restore_trees(inout assembly.loader, in input);
-        } else {
-            stage2_heap_reset(scratch);
-        }
-    }
     let mut modules = ChunkSeq::with_capacity[AssembledModule](count -% assembly.next_module);
     loop {
         match assemble_next_bytes(inout assembly, in input) {
@@ -1833,98 +1569,7 @@ pub fn assembly_source(in assembly: Assembly, in input: Slice[u8]) -> Option[Str
             return Option::None;
         }
     }
-    source_utf8(sink text)
-}
-
-const SOURCE_MIN_PART: u64 = 256 * 1024;
-const SOURCE_MAX_BYTES: u64 = 64 * 1024 * 1024;
-const SOURCE_PART_ROOM: u64 = 128 * 1024 * 1024;
-const CONTINUATION_MASK: u8 = 0xc0;
-const CONTINUATION_BITS: u8 = 0x80;
-const MAX_CONTINUATIONS: u64 = 3;
-
-struct SourceParts {
-    bytes: ChunkSeq[u8],
-    width: u64,
-}
-
-// Don't split a scalar. A longer run of continuation bytes is invalid and
-// will fail validation on one side of the cut, just as in the serial path.
-fn boundary(in src: SourceParts, index: u64) -> u64 {
-    if index == src.width {
-        return src.bytes.len();
-    }
-    let mut at = index *% (src.bytes.len() / src.width);
-    for i in 0..MAX_CONTINUATIONS {
-        if at == 0
-            || (src.bytes.try_get(at).unwrap_or(0) & CONTINUATION_MASK) != CONTINUATION_BITS
-        {
-            break;
-        }
-        at = at -% 1;
-    }
-    at
-}
-
-fn decode_part(in src: SourceParts, index: u64) -> Option[String] {
-    let start = boundary(in src, index);
-    let end = boundary(in src, index +% 1);
-    String::from_utf8(in src.bytes[start..end])
-}
-
-fn source_utf8(sink bytes: ChunkSeq[u8]) -> Option[String] {
-    let width = stage2_lanes();
-    let n = bytes.len();
-    if width <= 1
-        || n / width < SOURCE_MIN_PART
-        || n > SOURCE_MAX_BYTES
-        || stage2_heap_room() / (width +% 1) < SOURCE_PART_ROOM
-    {
-        return String::from_utf8(in bytes.as_slice());
-    }
-    let src = SourceParts { bytes, width };
-    let mut parts = ChunkSeq::with_capacity[Option[String]](width);
-    for i in 0..width {
-        parts.push(sink decode_part(in src, i));
-    }
-    let mut result = String::with_capacity(n);
-    for i in 0..width {
-        if let Option::Some(part) = parts.try_get(i) {
-            if let Option::Some(text) = part {
-                result.push_str(in text.as_str());
-                continue;
-            }
-        }
-        return Option::None;
-    }
-    Option::Some(result)
-}
-
-test {
-    fn test_source_utf8_preserves_scalars_and_rejects_bad_continuations() -> bool {
-        let mut bytes = ChunkSeq::new[u8]();
-        bytes.extend(in "a𐀀b".as_bytes());
-        let mut src = SourceParts { bytes, width: 2 };
-        if boundary(in src, 1) != 1 {
-            return false;
-        }
-        let left = match decode_part(in src, 0) {
-            Option::Some(s) => s,
-            Option::None => return false,
-        };
-        let right = match decode_part(in src, 1) {
-            Option::Some(s) => s,
-            Option::None => return false,
-        };
-        if !left.as_bytes().eq(in "a".as_bytes()) || !right.as_bytes().eq(in "𐀀b".as_bytes()) {
-            return false;
-        }
-        let _ = src.bytes.try_set(3, 0);
-        match decode_part(in src, 0) {
-            Option::None => true,
-            Option::Some(_) => false,
-        }
-    }
+    String::from_utf8(in text.as_slice())
 }
 
 // Resolve the synthetic signature's effect row without adding the signature
