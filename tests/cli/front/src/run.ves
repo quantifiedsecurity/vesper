@@ -1,0 +1,516 @@
+// Runs one command of the compiler and settles its answer with the recorded
+// row of its family.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, exists, read, remove_file, write_stderr};
+use @vesper-std/process::cwd;
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run, set_env};
+
+use self::golden::{Family, bless, code_of, escape, find, found, mark_seen, matches, open_family};
+use self::text::{
+    byte,
+    contains,
+    decimal,
+    is_digit,
+    join,
+    join3,
+    join_words,
+    owned,
+    replace_all,
+    starts_with,
+    starts_with_at,
+};
+
+const TIMEOUT_MS: u64 = 600000;
+const CAPTURE_BYTES: u64 = 33554432;
+// The status of a command that did not exit by itself.
+const NO_STATUS: u64 = 18446744073709551615;
+// How many differing answers are printed; all of them are counted.
+const MAX_SHOWN: u64 = 20;
+// How many bytes of a differing stream are printed.
+const SHOWN_BYTES: u64 = 600;
+const BUILD_UI_VARIABLE: Str = "VESPER_BUILD_UI";
+const BUILD_UI_VALUE: Str = "simple";
+const PATH_VARIABLE: Str = "PATH";
+const DECLINE_PREFIX: Str = "vesper: ";
+const LINE_FEED: u8 = 10;
+const PASS_NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
+const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
+const FORGE_NO_RESULT: Str = "Forge frontend could not establish a checked result";
+const COMMAND_NOT_YET: Str = ": not yet in the Rust-free vesper (#2831)";
+const ENGINE_REFUSED_BEFORE: Str = "`vesper ";
+const ENGINE_REFUSED_AFTER: Str = "` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)";
+const MIGRATE_HAND_OFF: Str = "is provided by the `vesper-migrate` tool";
+const UNWRITABLE_HOST: Str = "cannot preserve source permissions on this host";
+const ELAPSED_KEY: Str = "\"elapsed_ns\":";
+const OUTPUT_MARK: Str = "\n--- output file\n";
+const OUTPUT_MISSING: Str = "<not written>";
+const REPO_TOKEN: Str = "$REPO";
+const SCRATCH_TOKEN: Str = "$DIR";
+// The one wasm refusal of the recording compiler that the compiler under test
+// may answer instead of repeating.
+const WASM_UNSUPPORTED: Str = "wasm32-wasip2: unsupported ";
+
+pub struct Context {
+    pub vesper: String,
+    pub repo: String,
+    // The scratch directory the cases run in, outside the repository.
+    pub scratch: String,
+    // Where the answers files are.
+    pub answers: String,
+    pub blessing: bool,
+    pub families: ChunkSeq[Family],
+    pub problems: u64,
+}
+
+// How one command is settled, besides its arguments and case.
+pub struct Settle {
+    // A file the command may write, whose bytes join its stdout; empty for
+    // none.
+    pub output: String,
+    // Text of the answer to write as a token, before the two roots; an empty
+    // text replaces nothing.
+    pub text: String,
+    pub token: String,
+    pub second_text: String,
+    pub second_token: String,
+    // Compare the status and stderr only.
+    pub status_only: bool,
+    // Accept success where the row records the wasm backend's refusal of an
+    // operation.
+    pub waive_wasm: bool,
+    // Count a `migrate` hand-off as a decline, and with `writes` the refusal
+    // to replace a file.
+    pub hand_off: bool,
+    pub writes: bool,
+}
+
+pub fn plain_settle() -> Settle {
+    Settle {
+        output: String::new(),
+        text: String::new(),
+        token: String::new(),
+        second_text: String::new(),
+        second_token: String::new(),
+        status_only: false,
+        waive_wasm: false,
+        hand_off: false,
+        writes: false,
+    }
+}
+
+pub fn settle_with_output(in path: Str) -> Settle {
+    let mut settle = plain_settle();
+    settle.output = owned(in path);
+    settle
+}
+
+pub struct Answer {
+    pub code: u64,
+    pub stdout: ChunkSeq[u8],
+    pub stderr: ChunkSeq[u8],
+}
+
+// What became of a case.
+pub struct Judged {
+    pub declined: bool,
+    // The exit status of an answered case, and its stdout as compared.
+    pub code: u64,
+    pub stdout: ChunkSeq[u8],
+}
+
+pub fn say(in line: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut whole = owned(in line);
+    whole.push_str(in "\n");
+    write_stderr(in whole.as_bytes());
+}
+
+pub fn problem(inout context: Context, in line: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    context.problems = context.problems +% 1;
+    if context.problems <= MAX_SHOWN {
+        say(in line);
+    }
+}
+
+// The bytes of `path`, or `None` when it cannot be read.
+pub fn file_bytes(in path: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    if exists(in path) {
+        Option::Some(read(in path))
+    } else {
+        Option::None
+    }
+}
+
+pub fn remove_if_there(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    if exists(in path) {
+        remove_file(in path);
+    }
+}
+
+// The index of the family `name`, reading its file on first use.
+pub fn family_index(inout context: Context, in name: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut index: u64 = 0;
+    for family in context.families {
+        if family.name.as_bytes().eq(in name.as_bytes()) {
+            return index;
+        }
+        index = index +% 1;
+    }
+    let path = join3(in context.answers.as_str(), in "/", in join(in name, in ".golden").as_str());
+    let family = open_family(in name, in path.as_str());
+    if family.malformed {
+        problem(inout context, in join(in path.as_str(), in ": not an answers file").as_str());
+    }
+    context.families.push(sink family);
+    index
+}
+
+fn completion_status(completion: Completion) -> u64 {
+    match completion {
+        Completion::Exited(status) => if status.exited {
+            wrapping_u64(status.code)
+        } else {
+            NO_STATUS
+        },
+        _ => NO_STATUS,
+    }
+}
+
+// Runs `program` in `directory` with `args`, `environment` holding pairs of
+// names and values.
+pub fn spawn(
+    in program: Str,
+    in directory: Str,
+    in scratch: Str,
+    in args: ChunkSeq[String],
+    in environment: ChunkSeq[String],
+) -> Option[Answer] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in scratch, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    cwd(inout spec.process, in directory);
+    let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
+    if let Option::Some(path) = var(in PATH_VARIABLE) {
+        good = good && set_env(inout spec, in PATH_VARIABLE, in path.as_str()) == Result::Ok(());
+    }
+    let mut at: u64 = 0;
+    while at +% 1 < environment.len() {
+        match environment.try_get(at) {
+            Option::Some(name) => match environment.try_get(at +% 1) {
+                Option::Some(value) => {
+                    good = good
+                        && set_env(inout spec, in name.as_str(), in value.as_str())
+                            == Result::Ok(());
+                },
+                Option::None => (),
+            },
+            Option::None => (),
+        }
+        at = at +% 2;
+    }
+    for arg in args {
+        good = good && add_arg(inout spec, in arg.as_str()) == Result::Ok(());
+    }
+    if !good {
+        discard(sink spec);
+        return Option::None;
+    }
+    match run(sink spec) {
+        Result::Ok(captured) => {
+            if captured.truncated {
+                return Option::None;
+            }
+            let mut stdout = ChunkSeq::new[u8]();
+            stdout.extend(in captured.stdout_bytes.as_slice());
+            let mut stderr = ChunkSeq::new[u8]();
+            stderr.extend(in captured.stderr_bytes.as_slice());
+            Option::Some(Answer {
+                code: completion_status(captured.completion),
+                stdout: stdout,
+                stderr: stderr,
+            })
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Whether the answer is only the compiler saying that it does not do this yet.
+// Source diagnostics can hold the same words in a shown line or a path, so the
+// whole of stderr has to be the refusal.
+pub fn is_decline(code: u64, in stdout: Slice[u8], in stderr: Slice[u8], in command: Str) -> bool {
+    let prefix = DECLINE_PREFIX.as_bytes();
+    if code != 1 || !stdout.is_empty() || !starts_with(in stderr, in prefix) {
+        return false;
+    }
+    let end = stderr.len() -% 1;
+    if end < prefix.len() || byte(in stderr, end) != LINE_FEED {
+        return false;
+    }
+    let message = stderr[prefix.len()..end];
+    if message.eq(in PASS_NOT_YET.as_bytes())
+        || message.eq(in BACKEND_NOT_YET.as_bytes())
+        || message.eq(in FORGE_NO_RESULT.as_bytes())
+    {
+        return true;
+    }
+    if command.len() == 0 {
+        return false;
+    }
+    let named = join(in command, in COMMAND_NOT_YET);
+    let engine = join3(in ENGINE_REFUSED_BEFORE, in command, in ENGINE_REFUSED_AFTER);
+    message.eq(in named.as_bytes()) || message.eq(in engine.as_bytes())
+}
+
+// `data` with each `"elapsed_ns":<digits>` written as 0: it differs on every
+// run.
+fn mask_elapsed(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let key = ELAPSED_KEY.as_bytes();
+    let mut built = ChunkSeq::new[u8]();
+    let n = data.len();
+    let mut i: u64 = 0;
+    while i < n {
+        if byte(in data, i) == byte(in key, 0) && starts_with_at(in data, i, in key) {
+            built.extend(in key);
+            built.extend(in "0".as_bytes());
+            i = i +% key.len();
+            while i < n && is_digit(byte(in data, i)) {
+                i = i +% 1;
+            }
+        } else {
+            built.push(byte(in data, i));
+            i = i +% 1;
+        }
+    }
+    built
+}
+
+// An answer as it is recorded: its own tokens, then the scratch directory and
+// the repository written as tokens, then no measured time.
+fn portable(in data: Slice[u8], in context: Context, in settle: Settle) -> ChunkSeq[u8] {
+    let first = replace_all(in data, in settle.text.as_bytes(), in settle.token.as_bytes());
+    let second = replace_all(
+        in first.as_slice(),
+        in settle.second_text.as_bytes(),
+        in settle.second_token.as_bytes(),
+    );
+    let third = replace_all(
+        in second.as_slice(),
+        in context.scratch.as_bytes(),
+        in SCRATCH_TOKEN.as_bytes(),
+    );
+    let fourth = replace_all(
+        in third.as_slice(),
+        in context.repo.as_bytes(),
+        in REPO_TOKEN.as_bytes(),
+    );
+    mask_elapsed(in fourth.as_slice())
+}
+
+fn shown(in data: Slice[u8]) -> String {
+    let mut built = ChunkSeq::new[u8]();
+    let end = if data.len() < SHOWN_BYTES {
+        data.len()
+    } else {
+        SHOWN_BYTES
+    };
+    escape(in data[0..end], inout built);
+    match String::from_utf8(in built.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => owned(in "(cut inside a character)"),
+    }
+}
+
+fn differs(
+    inout context: Context,
+    in family: Str,
+    in key: Str,
+    in answer: Answer,
+    recorded_status: u64,
+) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line = join3(in family, in ": vesper ", in key);
+    line.push_str(in "\n  recorded exit ");
+    line.push_str(in decimal(recorded_status).as_str());
+    line.push_str(in ", answered exit ");
+    line.push_str(in decimal(answer.code).as_str());
+    line.push_str(in "\n  stdout ");
+    line.push_str(in shown(in answer.stdout.as_slice()).as_str());
+    line.push_str(in "\n  stderr ");
+    line.push_str(in shown(in answer.stderr.as_slice()).as_str());
+    problem(inout context, in line.as_str());
+}
+
+// Settles `answer` with the row of the case `key` in `family`.
+pub fn settle_answer(
+    inout context: Context,
+    in family: Str,
+    in key: Str,
+    in command: Str,
+    sink answer: Answer,
+    in settle: Settle,
+) -> Judged eff [Ffi[StdFs], Fail[IoError]] {
+    let index = family_index(inout context, in family);
+    let mut case_field = ChunkSeq::new[u8]();
+    escape(in key.as_bytes(), inout case_field);
+    let err = answer.stderr.as_slice();
+    let handed_off = settle.hand_off
+        && (contains(in err, in MIGRATE_HAND_OFF.as_bytes())
+            || (settle.writes && contains(in err, in UNWRITABLE_HOST.as_bytes())));
+    if handed_off || is_decline(answer.code, in answer.stdout.as_slice(), in err, in command) {
+        match context.families.try_get_mut(index) {
+            Option::Some(entry) => {
+                let at = find(in entry, in case_field.as_slice());
+                if found(in entry, at) {
+                    mark_seen(inout entry, at);
+                }
+                entry.declined = entry.declined +% 1;
+            },
+            Option::None => (),
+        }
+        if command.as_bytes().eq(in "forge".as_bytes()) {
+            problem(inout context, in join3(in family, in ": declined ", in key).as_str());
+        }
+        return Judged { declined: true, code: answer.code, stdout: ChunkSeq::new[u8]() };
+    }
+    let mut stdout = ChunkSeq::new[u8]();
+    stdout.extend(in answer.stdout.as_slice());
+    if settle.output.len() > 0 {
+        stdout.extend(in OUTPUT_MARK.as_bytes());
+        match file_bytes(in settle.output.as_str()) {
+            Option::Some(bytes) => stdout.extend(in bytes.as_slice()),
+            Option::None => stdout.extend(in OUTPUT_MISSING.as_bytes()),
+        }
+    }
+    let compared = Answer {
+        code: answer.code,
+        stdout: portable(in stdout.as_slice(), in context, in settle),
+        stderr: portable(in answer.stderr.as_slice(), in context, in settle),
+    };
+    let blessing = context.blessing;
+    let mut mismatch = false;
+    let mut recorded_status: u64 = 0;
+    match context.families.try_get_mut(index) {
+        Option::Some(entry) => {
+            let at = find(in entry, in case_field.as_slice());
+            let there = found(in entry, at);
+            if there {
+                mark_seen(inout entry, at);
+                recorded_status = code_of(in entry, at);
+            }
+            let waived = there
+                && settle.waive_wasm
+                && compared.code == 0
+                && recorded_status == 1
+                && refusal_row(in entry, at);
+            let same = there
+                && matches(
+                    in entry,
+                    at,
+                    compared.code,
+                    in compared.stdout.as_slice(),
+                    in compared.stderr.as_slice(),
+                    settle.status_only,
+                );
+            if !waived && !same {
+                if blessing {
+                    bless(
+                        inout entry,
+                        in case_field.as_slice(),
+                        compared.code,
+                        in compared.stdout.as_slice(),
+                        in compared.stderr.as_slice(),
+                    );
+                } else {
+                    mismatch = true;
+                }
+            }
+            entry.answered = entry.answered +% 1;
+        },
+        Option::None => mismatch = true,
+    }
+    if mismatch {
+        differs(inout context, in family, in key, in compared, recorded_status);
+    }
+    Judged { declined: false, code: compared.code, stdout: compared.stdout }
+}
+
+// Whether the row's stderr field holds the wasm backend's refusal.
+fn refusal_row(in family: Family, at: u64) -> bool {
+    match family.rows.try_get(at) {
+        Option::Some(row) =>
+            contains(in family.text[row.err_start..row.err_end], in WASM_UNSUPPORTED.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// Runs the compiler with `args` in `directory` and settles its answer with the
+// case `key` of `family`.
+pub fn judge(
+    inout context: Context,
+    in family: Str,
+    in key: Str,
+    in directory: Str,
+    in args: ChunkSeq[String],
+    in settle: Settle,
+) -> Judged eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    if settle.output.len() > 0 && !settle.writes {
+        remove_if_there(in settle.output.as_str());
+    }
+    let environment = ChunkSeq::new[String]();
+    let answer = match spawn(
+        in context.vesper.as_str(),
+        in directory,
+        in context.scratch.as_str(),
+        in args,
+        in environment,
+    ) {
+        Option::Some(answer) => answer,
+        Option::None => {
+            problem(inout context, in join(in "did not run: ", in key).as_str());
+            return Judged { declined: false, code: NO_STATUS, stdout: ChunkSeq::new[u8]() };
+        },
+    };
+    let command = match args.try_get(0) {
+        Option::Some(word) => owned(in word.as_str()),
+        Option::None => String::new(),
+    };
+    settle_answer(inout context, in family, in key, in command.as_str(), sink answer, in settle)
+}
+
+// The same, for a case that is its arguments joined by spaces and written
+// with the tokens.
+pub fn judge_args(
+    inout context: Context,
+    in family: Str,
+    in directory: Str,
+    in args: ChunkSeq[String],
+    in settle: Settle,
+) -> Judged eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let words = join_words(in args);
+    let key_bytes = portable(in words.as_bytes(), in context, in settle);
+    let key = match String::from_utf8(in key_bytes.as_slice()) {
+        Option::Some(key) => key,
+        Option::None => String::new(),
+    };
+    judge(inout context, in family, in key.as_str(), in directory, in args, in settle)
+}
+
+pub fn answered(inout context: Context, in family: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let index = family_index(inout context, in family);
+    match context.families.try_get_mut(index) {
+        Option::Some(entry) => entry.answered,
+        Option::None => 0,
+    }
+}
+
+// Fails the run when `count` is under `floor`.
+pub fn at_least(inout context: Context, in what: Str, count: u64, floor: u64)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    if count < floor {
+        let mut line = join(in what, in ": only ");
+        line.push_str(in decimal(count).as_str());
+        line.push_str(in ", fewer than ");
+        line.push_str(in decimal(floor).as_str());
+        problem(inout context, in line.as_str());
+    }
+}

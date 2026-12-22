@@ -1,0 +1,107 @@
+
+#define _GNU_SOURCE
+#include <assert.h>
+#include <limits.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct Header { uint64_t len, cap; const uint8_t *data; };
+struct Slice { const struct Header *base; uint64_t start, len; };
+struct OptionByte { uint64_t tag, byte; };
+extern uint64_t mark_bytes(struct Slice *, uint64_t, uint8_t);
+extern uint64_t fixed_lanes(uint64_t);
+extern uint64_t fused_lanes(void);
+extern uint64_t fixed_mask(uint64_t, uint64_t);
+extern uint64_t profile_pair(void);
+extern uint64_t text_lanes(uint64_t);
+extern uint64_t checked_str(struct OptionByte *, const struct Header *, uint64_t);
+extern uint64_t checked_slice(struct OptionByte *, const struct Slice *, uint64_t);
+extern uint64_t borrowed_byte_count(const struct Header *, const struct Slice *);
+extern uint8_t byte_fallback(const struct Header *, uint64_t);
+extern uint64_t order_bits(const struct Header *, const struct Header *);
+extern uint64_t literal_text_indices(const struct Header *);
+
+int main(void) {
+    // The shift wraps modulo 32. The sum before shifting is 8 + 8 + 7 + 9.
+    assert(fixed_lanes(33) == 64);
+    assert(profile_pair() == 23);
+    // (1 + 2^-12)^2 - (1 + 2^-11) is positive only with a single rounding.
+    assert(fused_lanes() == 4);
+    enum { BYTE_COUNT = UCHAR_MAX + 1, PAGES = 2 };
+    const size_t page = sysconf(_SC_PAGESIZE);
+    uint8_t *mem = mmap(NULL, page * PAGES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED && page >= BYTE_COUNT);
+    assert(mprotect(mem, page, PROT_READ | PROT_WRITE) == 0);
+    uint8_t *guard = mem + page;
+    uint8_t *data = guard - BYTE_COUNT;
+    for (uint64_t i = 0; i < BYTE_COUNT; ++i) data[i] = i;
+    const struct Header base = { BYTE_COUNT, 0, data };
+    const struct Slice slice = { &base, 1, BYTE_COUNT - 1 };
+    const struct Slice empty_slice = { (const struct Header *)guard, 0, 0 };
+    struct OptionByte out = {0};
+    for (uint64_t i = 0; i < slice.len; ++i) {
+        assert(checked_slice(&out, &slice, i) == 0 && out.tag == 1 && out.byte == i + 1);
+    }
+    assert(checked_slice(&out, &slice, slice.len) == 0 && out.tag == 0 && out.byte == 0);
+    assert(checked_slice(&out, &empty_slice, 0) == 0 && out.tag == 0 && out.byte == 0);
+    assert(checked_slice(&out, &slice, UINT64_MAX) == 0 && out.tag == 0 && out.byte == 0);
+
+    enum { LANES = 16, MODULUS = 5, NEEDLE = 2 };
+    assert(fixed_mask(0, BYTE_COUNT) == LANES);
+    assert(fixed_mask(UINT64_MAX, 0) == 0);
+    struct Slice inaccessible = empty_slice;
+    assert(mark_bytes(&inaccessible, 1, NEEDLE) == 1); // passthrough only
+    for (uint64_t n = 0; n <= BYTE_COUNT; ++n) {
+        uint64_t expected = 0;
+        struct Slice tail = { &base, BYTE_COUNT - n, n };
+        for (size_t i = 0; i < BYTE_COUNT; ++i) {
+            data[i] = i % MODULUS;
+            expected += i >= tail.start && data[i] == NEEDLE;
+        }
+        assert(mark_bytes(&tail, n, NEEDLE) == expected);
+        for (size_t i = 0; i < BYTE_COUNT; ++i) {
+            uint8_t value = i % MODULUS;
+            assert(data[i] == (i >= tail.start && value == NEEDLE ? UINT8_MAX : value));
+        }
+    }
+
+    static const uint8_t utf8[] = "z\xc3\xa9";
+    const uint64_t utf8_len = sizeof(utf8) - 1;
+    memcpy(guard - utf8_len, utf8, utf8_len);
+    assert(mprotect(mem, page, PROT_READ) == 0);
+    const struct Header text = { utf8_len, 0, guard - utf8_len };
+    const struct Header empty = {0};
+    assert(borrowed_byte_count(&text, &slice) == text.len + slice.len);
+    for (uint64_t i = 0; i < text.len; ++i) {
+        assert(checked_str(&out, &text, i) == 0 && out.tag == 1 && out.byte == utf8[i]);
+    }
+    assert(checked_str(&out, &text, text.len) == 0 && out.tag == 0 && out.byte == 0);
+    assert(checked_str(&out, &empty, 0) == 0 && out.tag == 0 && out.byte == 0);
+    assert(byte_fallback(&text, 1) == utf8[1]);
+    assert(byte_fallback(&text, text.len) == UINT8_MAX);
+    assert(byte_fallback(&text, UINT64_MAX) == UINT8_MAX);
+    const struct Header copy = { utf8_len, 0, utf8 };
+    const struct Header prefix = { 1, 0, text.data };
+    const struct Header accent = { utf8_len - 1, 0, text.data + 1 };
+    const struct Header empty_guard = { 0, 0, guard };
+    assert(text_lanes(0) == utf8_len + (utf8[0] ^ utf8[1] ^ utf8[2]));
+    assert(text_lanes(1) == utf8_len - 1 + (utf8[1] ^ utf8[2]));
+    assert(text_lanes(UINT64_MAX) == 0);
+    assert(text_lanes(utf8_len) == 0);
+    enum { LESS = 14, EQUAL = 41, GREATER = 50 };
+    assert(order_bits(&text, &copy) == EQUAL);
+    assert(order_bits(&prefix, &text) == LESS);
+    assert(order_bits(&text, &prefix) == GREATER);
+    assert(order_bits(&prefix, &accent) == LESS);
+    assert(order_bits(&accent, &prefix) == GREATER);
+    assert(order_bits(&empty_guard, &empty) == EQUAL);
+    assert(order_bits(&empty_guard, &text) == LESS);
+    assert(order_bits(&text, &empty_guard) == GREATER);
+    enum { MISSING_BYTE = UCHAR_MAX + 1, BYTE_RESULT_BASE = MISSING_BYTE + 1 };
+    assert(literal_text_indices(&text) == (uint64_t)utf8[0] * BYTE_RESULT_BASE + utf8[1]);
+    assert(literal_text_indices(&prefix) == (uint64_t)utf8[0] * BYTE_RESULT_BASE + MISSING_BYTE);
+    assert(literal_text_indices(&empty_guard) == MISSING_BYTE * BYTE_RESULT_BASE + MISSING_BYTE);
+    assert(munmap(mem, page * PAGES) == 0);
+}

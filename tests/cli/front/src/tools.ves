@@ -1,0 +1,285 @@
+// `vesper tool-facts`: publish, lint, chroma and shot of every corpus source
+// and its syntax-error twin, chroma and shot of the growth fixtures of
+// data/scratch/tool-facts/growth, and the argument cases recorded as rows.
+use @vesper-std/fs::{IoError, create_dir_all, kind_file, write};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir};
+
+use self::corpus::{corpus, write_broken};
+use self::golden::{escape, find, found, lower_bound, mark_seen};
+use self::helpers::{replay_rows, run_key};
+use self::run::{Context, answered, at_least, family_index, problem};
+use self::text::{byte, ends_with, join, join3, owned, replace_all, starts_with, text_of};
+
+const FAMILY: Str = "helper-tool-facts";
+const REFUSALS_FAMILY: Str = "helper-tool-facts-refusals";
+const TOP_FAMILY: Str = "helper-tool-facts-top";
+const BROKEN_DIRECTORY: Str = "tool-facts-broken";
+const SOURCE_SUFFIX: Str = ".ves";
+const OUT_SUFFIX: Str = " --out {out}";
+// The callout spans every `shot` case has: a byte, a window, and the whole
+// source. A recorded case may add the fallback span of its `chroma`.
+const SHOT_SPANS: Str = " --span 0..1 --span 8..16 --span 0..1048576";
+const SPAN_FLAG: Str = " --span ";
+// The packages `publish` names its interface under, chosen by the label.
+const FIRST_PACKAGE: Str = "@demo/corpus";
+const SECOND_PACKAGE: Str = "std/demo";
+const PACKAGE_CHOICES: u64 = 2;
+const MIN_ANSWERS: u64 = 1000;
+const MIN_TOP_ANSWERS: u64 = 35;
+
+struct Input {
+    // The name a source is chosen by.
+    label: String,
+    // Its path as cases write it.
+    path: String,
+}
+
+fn under(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+fn package_of(in label: Str) -> Str {
+    let bytes = label.as_bytes();
+    let mut sum: u64 = 0;
+    for i in 0..bytes.len() {
+        sum = sum +% widen_u64(byte(in bytes, i));
+    }
+    if sum % PACKAGE_CHOICES == 0 {
+        FIRST_PACKAGE
+    } else {
+        SECOND_PACKAGE
+    }
+}
+
+// The recorded `shot` case of the source `path`: its key starts with the
+// three fixed spans and may hold more. Without one, the fixed spans alone.
+fn shot_key(inout context: Context, in path: Str) -> String eff [Ffi[StdFs], Fail[IoError]] {
+    let index = family_index(inout context, in FAMILY);
+    let mut base = join(in "tool-facts shot --source ", in path);
+    base.push_str(in SHOT_SPANS);
+    let mut field = ChunkSeq::new[u8]();
+    escape(in base.as_str().as_bytes(), inout field);
+    let mut key = join(in base.as_str(), in OUT_SUFFIX);
+    match context.families.try_get_mut(index) {
+        Option::Some(entry) => {
+            let mut at = lower_bound(in entry, in field.as_slice());
+            while at < entry.sorted {
+                let row = match entry.rows.try_get(at) {
+                    Option::Some(row) => row,
+                    Option::None => break,
+                };
+                let recorded = entry.text[row.key_start..row.key_end];
+                if !starts_with(in recorded, in field.as_slice()) {
+                    break;
+                }
+                let rest = recorded[field.len()..recorded.len()];
+                if rest.eq(in OUT_SUFFIX.as_bytes())
+                    || starts_with(in rest, in SPAN_FLAG.as_bytes())
+                {
+                    key = text_of(in recorded);
+                    break;
+                }
+                at = at +% 1;
+            }
+        },
+        Option::None => (),
+    }
+    key
+}
+
+// Whether the refusals family names the case `key`; the row is marked.
+fn is_refusal(inout context: Context, in key: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let index = family_index(inout context, in REFUSALS_FAMILY);
+    let mut field = ChunkSeq::new[u8]();
+    escape(in key.as_bytes(), inout field);
+    match context.families.try_get_mut(index) {
+        Option::Some(entry) => {
+            let at = find(in entry, in field.as_slice());
+            if found(in entry, at) {
+                mark_seen(inout entry, at);
+                true
+            } else {
+                false
+            }
+        },
+        Option::None => false,
+    }
+}
+
+// The corpus sources and their syntax-error twins.
+fn corpus_inputs(inout context: Context) -> ChunkSeq[Input] eff [Ffi[StdFs], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let scratch = owned(in context.scratch.as_str());
+    let mut inputs = ChunkSeq::new[Input]();
+    for relative in corpus(in repo.as_str()) {
+        inputs.push(Input {
+            label: owned(in relative.as_str()),
+            path: under(in "$REPO", in relative.as_str()),
+        });
+        let twin = write_broken(
+            in repo.as_str(),
+            in scratch.as_str(),
+            in BROKEN_DIRECTORY,
+            in relative.as_str(),
+        );
+        inputs.push(Input {
+            label: owned(in twin.as_str()),
+            path: under(in "$DIR", in twin.as_str()),
+        });
+    }
+    inputs
+}
+
+// The list file `lint` reads for one source, holding its path.
+fn lint_list(inout context: Context, in input: Input) -> String eff [Ffi[StdFs], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let scratch = owned(in context.scratch.as_str());
+    let first = replace_all(in input.path.as_bytes(), in "$REPO".as_bytes(), in repo.as_bytes());
+    let full = replace_all(in first.as_slice(), in "$DIR".as_bytes(), in scratch.as_bytes());
+    let mut line = text_of(in full.as_slice());
+    line.push_str(in "\n");
+    let name = replace_all(in input.label.as_bytes(), in "/".as_bytes(), in "__".as_bytes());
+    let mut relative = join(in "tool-facts/lint-lists/", in text_of(in name.as_slice()).as_str());
+    relative.push_str(in ".txt");
+    write(in under(in scratch.as_str(), in relative.as_str()).as_str(), in line.as_bytes());
+    under(in "$DIR", in relative.as_str())
+}
+
+pub fn check_tool_facts(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let scratch = owned(in context.scratch.as_str());
+    let fixtures = under(in scratch.as_str(), in "tool-facts");
+    let output = under(in scratch.as_str(), in "facts.json");
+    create_dir_all(in under(in fixtures.as_str(), in "lint-lists").as_str());
+    let inputs = corpus_inputs(inout context);
+    for input in inputs {
+        let mut publish = join(in "tool-facts publish --source ", in input.path.as_str());
+        publish.push_str(in " --package ");
+        publish.push_str(in package_of(in input.label.as_str()));
+        publish.push_str(in OUT_SUFFIX);
+        run_key(
+            inout context,
+            in FAMILY,
+            in publish.as_str(),
+            in scratch.as_str(),
+            in output.as_str(),
+            in "",
+            false,
+        );
+        let list = lint_list(inout context, in input);
+        let mut lint = join(in "tool-facts lint --source ", in list.as_str());
+        lint.push_str(in OUT_SUFFIX);
+        run_key(
+            inout context,
+            in FAMILY,
+            in lint.as_str(),
+            in scratch.as_str(),
+            in output.as_str(),
+            in "",
+            false,
+        );
+    }
+    for input in inputs {
+        let mut chroma = join(in "tool-facts chroma --source ", in input.path.as_str());
+        chroma.push_str(in OUT_SUFFIX);
+        run_key(
+            inout context,
+            in FAMILY,
+            in chroma.as_str(),
+            in scratch.as_str(),
+            in output.as_str(),
+            in "",
+            false,
+        );
+        let shot = shot_key(inout context, in input.path.as_str());
+        run_key(
+            inout context,
+            in FAMILY,
+            in shot.as_str(),
+            in scratch.as_str(),
+            in output.as_str(),
+            in "",
+            false,
+        );
+    }
+    // The growth fixtures run through `chroma` and `shot` only. A `chroma` the
+    // refusals family names answers with a budget fallback: declining it would
+    // hide a refusal.
+    let growth = under(in fixtures.as_str(), in "growth");
+    let entries = list_dir(in growth.as_str());
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) != kind_file() {
+            continue;
+        }
+        let name = match entry_path(in entries, i) {
+            Option::Some(name) => name,
+            Option::None => continue,
+        };
+        if !ends_with(in name.as_bytes(), in SOURCE_SUFFIX.as_bytes()) {
+            continue;
+        }
+        let path = under(in "$DIR/tool-facts/growth", in name.as_str());
+        let mut chroma = join(in "tool-facts chroma --source ", in path.as_str());
+        chroma.push_str(in OUT_SUFFIX);
+        let judged = run_key(
+            inout context,
+            in FAMILY,
+            in chroma.as_str(),
+            in scratch.as_str(),
+            in output.as_str(),
+            in "",
+            false,
+        );
+        if is_refusal(inout context, in chroma.as_str()) && judged.declined {
+            problem(
+                inout context,
+                in join(in "declined a recorded refusal: ", in chroma.as_str()).as_str(),
+            );
+        }
+        let shot = shot_key(inout context, in path.as_str());
+        run_key(
+            inout context,
+            in FAMILY,
+            in shot.as_str(),
+            in scratch.as_str(),
+            in output.as_str(),
+            in "",
+            false,
+        );
+    }
+    // The argument cases: the rows that name no source of the corpus.
+    let mut generated = ChunkSeq::new[String]();
+    generated.push(owned(in "$REPO/"));
+    generated.push(owned(in "$DIR/"));
+    replay_rows(
+        inout context,
+        in FAMILY,
+        in scratch.as_str(),
+        in output.as_str(),
+        in fixtures.as_str(),
+        false,
+        in generated,
+    );
+    let count = answered(inout context, in FAMILY);
+    at_least(inout context, in FAMILY, count, MIN_ANSWERS);
+}
+
+// `tool-facts top` runs programs; its cases are all rows.
+pub fn check_tool_facts_top(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let scratch = owned(in context.scratch.as_str());
+    let fixtures = under(in scratch.as_str(), in "tool-facts-top");
+    let output = under(in scratch.as_str(), in "top-facts.json");
+    let generated = ChunkSeq::new[String]();
+    replay_rows(
+        inout context,
+        in TOP_FAMILY,
+        in scratch.as_str(),
+        in output.as_str(),
+        in fixtures.as_str(),
+        true,
+        in generated,
+    );
+    let count = answered(inout context, in TOP_FAMILY);
+    at_least(inout context, in TOP_FAMILY, count, MIN_TOP_ANSWERS);
+}

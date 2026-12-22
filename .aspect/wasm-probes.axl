@@ -1,7 +1,6 @@
 """Build and run the Stage 2 wasm probes under the pinned Wasmtime CLI (#8345).
 
-These are the probes that crates/vesper-stage2-gate/tests ran in Rust with an embedded
-Wasmtime: each is a small package that stage A (today's `@vesper/stage2`, built by the
+Each is a small package that stage A (today's `@vesper/stage2`, built by the
 committed seed) builds, and the component's `main` must answer what the probe says, or
 the build must be refused with the diagnostic it names. The probes and the format of
 their headers are in tests/wasm-probes and .aspect/lib/wasm-probe.axl.
@@ -11,7 +10,7 @@ Stage A is built once and precompiled, so a probe costs milliseconds.
 
 load("./lib/process.axl", "capture", "check", "command", "cpu_count", "memory_capped_workers", "root_path", "run_pool", "scratch_dir", "wasmtime_memory_args")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed_if_pointer")
-load("./lib/wasm-probe.axl", "DEPS", "DIR", "DIRECTORY_MARKER", "FUEL", "HEAP", "LEFT", "MISSING", "PACKAGE", "REFUSED", "RUNS", "SAME", "PROBE_ROOT", "STDERR", "STDOUT", "SOURCE_EXTENSION", "TRAP", "answer_line", "judge", "judge_streams", "locate", "manifest", "outcome", "parse_probe", "probe_paths", "split_assignment")
+load("./lib/wasm-probe.axl", "DEPS", "DIR", "DIRECTORY_MARKER", "FUEL", "HEAP", "LEFT", "MISSING", "PACKAGE", "REFUSED", "RUNS", "SAME", "PROBE_ROOT", "STDERR", "STDOUT", "SOURCE_EXTENSION", "TRAP", "answer_line", "judge", "judge_streams", "locate", "manifest", "outcome", "parse_probe", "probe_paths", "split_assignment", "wasi_flags")
 
 _USAGE = "usage: aspect acceptance test-wasm-probes -- [--stage2 STAGE2_WASM_OR_CWASM] [--only TEXT]"
 _STAGE2_PACKAGE = "packages/vesper-stage2"
@@ -24,6 +23,12 @@ _HEAP_PAGES_ENV = "VESPER_STAGE2_HEAP_PAGES"
 _SYMS_ENV = "VESPER_STAGE2_SYMS"
 # The instructions a probe's `main` may run before it traps: the gate's limit.
 _FUEL = "200000000"
+# The front end of a Stage 2 that builds the CLI returns its assembly heap before it
+# type checks, and records that in the build's stage log.
+_CLI_PACKAGE = "packages/vesper-cli"
+_STAGE_CLI = "cli"
+_STAGE_LOG_SUFFIX = ".stage"
+_FRONT_RESET = "front_reset=ok"
 _ENTRY = "main()"
 _WRAP = "wrap"
 _COMPONENT = "out.wasm"
@@ -46,8 +51,8 @@ _RESERVE_MIB = 3072
 def _wasmtime(ctx: TaskContext, root: str) -> str:
     return capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
 
-def _build_stage(ctx: TaskContext, wasmtime: str, root: str, work: str, compiler: str, precompiled: bool, name: str) -> str:
-    """Today's Stage 2 (`packages/vesper-stage2`) built by `compiler`, a Stage 2 component or a precompiled one; the path of `name`.wasm in `work`."""
+def _build_stage(ctx: TaskContext, wasmtime: str, root: str, work: str, compiler: str, precompiled: bool, name: str, package: str = _STAGE2_PACKAGE) -> str:
+    """Today's `package`, Stage 2 unless named, built by `compiler`, a Stage 2 component or a precompiled one; the path of `name`.wasm in `work`."""
     mem = wasmtime_memory_args(ctx)
     check(ctx, wasmtime, ["run"] + mem + (["--allow-precompiled"] if precompiled else []) + [
         "--dir", root + "::.",
@@ -57,7 +62,7 @@ def _build_stage(ctx: TaskContext, wasmtime: str, root: str, work: str, compiler
         "--env", _HEAP_PAGES_ENV + "=" + _HEAP_PAGES,
         "--argv0", "stage2",
         compiler,
-        _STAGE2_PACKAGE,
+        package,
         _GUEST_OUT + "/" + name + ".wasm",
         "main",
     ], root)
@@ -172,12 +177,13 @@ def _build(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: s
     built = _spawn_build(ctx, wasmtime, root, precompiled, case, heap, package, wasmtime_memory_args(ctx)).wait_with_output()
     return _build_refusal(ctx, case, built)
 
-def _spawn_run(ctx: TaskContext, wasmtime: str, root: str, case: str, fuel: str, preopens: list[tuple]):
+def _spawn_run(ctx: TaskContext, wasmtime: str, root: str, case: str, fuel: str, preopens: list[tuple], wasi: tuple):
+    flags, arguments = wasi
     component = case + "/" + _COMPONENT
     mounts = []
     for host, guest in preopens:
         mounts += ["--dir", host + "::" + guest]
-    return command(ctx, wasmtime, ["run", "-W", "fuel=" + fuel] + mounts + ["--invoke", _ENTRY, component], root).stdout("piped").stderr("piped").spawn()
+    return command(ctx, wasmtime, ["run", "-W", "fuel=" + fuel] + mounts + flags + ["--invoke", _ENTRY, component] + arguments, root).stdout("piped").stderr("piped").spawn()
 
 def _same_bytes(ctx: TaskContext, root: str, first: str, second: str) -> bool:
     return command(ctx, "cmp", ["-s", "--", first, second], root).status().success
@@ -243,13 +249,13 @@ def _test_wasm_probes(ctx: TaskContext) -> int:
         if refusal:
             refusals[index] = refusal
         else:
-            to_run.append((index, case, probe[FUEL] or _FUEL, preopens))
+            to_run.append((index, case, probe[FUEL] or _FUEL, preopens, wasi_flags(probe)))
 
     run_outputs = run_pool(
         ctx,
         to_run,
         workers,
-        lambda _idx, item, _log: _spawn_run(ctx, wasmtime, root, item[1], item[2], item[3]),
+        lambda _idx, item, _log: _spawn_run(ctx, wasmtime, root, item[1], item[2], item[3], item[4]),
     )
     run_by_index = {item[0]: run_outputs[pos] for pos, item in enumerate(to_run)}
 
@@ -304,6 +310,14 @@ def _fixed_point_chain(ctx: TaskContext, wasmtime: str, root: str, work: str, gi
         ctx.std.process.exit(1, "Stage 2 fixed point mismatch: %s differs from the Stage 2 it built" % last_name)
     return chain
 
+def _check_front_reset(ctx: TaskContext, wasmtime: str, root: str, work: str, stage: str):
+    """Build the CLI with `stage` and fail unless its front end returned the assembly heap."""
+    ctx.std.io.stdout.write("== Building the CLI and reading its stage log\n")
+    built = _build_stage(ctx, wasmtime, root, work, stage, True, _STAGE_CLI, _CLI_PACKAGE)
+    log = ctx.std.fs.read_to_string(built + _STAGE_LOG_SUFFIX)
+    if _FRONT_RESET not in log:
+        ctx.std.process.exit(1, "Stage 2 kept the whole assembly heap while it built %s:\n%s" % (_CLI_PACKAGE, log))
+
 def _test_stage2_fixed_point(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     cwd = ctx.std.env.current_dir()
@@ -331,6 +345,7 @@ def _test_stage2_fixed_point(ctx: TaskContext) -> int:
             chain.append(("stage B", stage_b_cwasm))
     else:
         chain = _fixed_point_chain(ctx, wasmtime, root, work, given)
+    _check_front_reset(ctx, wasmtime, root, work, chain[-1][1])
     mem_args = wasmtime_memory_args(ctx)
     workers = memory_capped_workers(ctx, root, _FIXED_POINT_MIB_PER_WORKER, _RESERVE_MIB)
 

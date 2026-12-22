@@ -4,7 +4,7 @@
 //! test reads, and how `vesper <tool>` finds a `vesper-<tool>` program.
 //!
 //! The broader corpus differentials (`check`, `emit`, package load, library
-//! builds) are covered by crates/vesper-stage2-gate/tests/cli_front.rs and
+//! builds) are covered by tests/cli/front and
 //! the stage 2 builder; tests/tool_dispatch.rs holds the rest of the
 //! routing cases.
 mod support;

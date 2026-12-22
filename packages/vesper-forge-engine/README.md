@@ -54,19 +54,16 @@ for each verb. A matching exit status alone can hide a failed check.
 
 ## Tests
 
-`cli_front_answers_as_recorded` in `crates/vesper-stage2-gate`
-(`tests/cli_front.rs`) bootstraps the compiler, builds the CLI and compares
-the Forge commands with recorded answers, including failure status and
-diagnostic spans. It also checks mixed sources and manifest creation, and
-generates cases for resource limits, rejected quotations, mixed sugar and
+The front-end replay in [`tests/cli/front`](../../tests/cli/front/data/README.md)
+runs the Forge commands of `$VESPER` and compares them with recorded answers,
+including failure status and diagnostic spans. Its cases cover mixed sources
+and manifest creation, resource limits, rejected quotations, mixed sugar and
 macro inputs, handler selection, shadowed identifiers, concrete and generic
 effect instances, and authority graphs spanning multiple machine words. A
-decline fails the test. Set `VESPER_FORGE_BENCH_REFERENCE` to a reference CLI
-executable to compare these cases live and collect paired timings; the
-timings include command startup and exclude compiler builds.
+decline fails the replay.
 
 ```text
-cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_front cli_front_answers_as_recorded -- --nocapture
+aspect acceptance test-goldens
 ```
 
 The wasm probes in

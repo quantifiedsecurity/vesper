@@ -1,0 +1,265 @@
+// The `forge`, verification and Lean cases that carry their own sources: the rows
+// of data/routes/cases.txt, the callback variants that `emit --emit lean` must
+// decline, and the test of what counts as a decline.
+use @vesper-std/fs::{IoError, create_dir_all, write};
+
+use self::run::{Context, file_bytes, is_decline, judge, plain_settle, problem, remove_if_there};
+use self::text::{
+    contains,
+    join,
+    join3,
+    lines,
+    owned,
+    parse_decimal,
+    replace_all,
+    split,
+    split_tabs,
+    starts_with,
+    text_of,
+};
+
+const CATALOG_FAMILY: Str = "routes-catalog";
+const FORGE_FAMILY: Str = "routes-forge";
+const FORGE_COMMAND: Str = "forge";
+const PROVENANCE_FLAG: Str = "--provenance";
+// An argument written `{x:N}` in a row stands for N letters.
+const REPEAT_PREFIX: Str = "{x:";
+const REPEAT_LETTER: Str = "x";
+const SPACE: u8 = 32;
+const EQUALS: u8 = 61;
+const ROUTES_DIRECTORY: Str = "routes";
+const INPUT_SUFFIX: Str = ".in";
+const LEAN_FIXTURES: Str = "tests/fixtures/lean_extract";
+const EMIT_COMMAND: Str = "emit";
+const EMIT_FLAG: Str = "--emit";
+const EMIT_LEAN: Str = "lean";
+
+fn below(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+// The argument a field of a row stands for.
+fn argument(in field: Str) -> String {
+    let bytes = field.as_bytes();
+    if !starts_with(in bytes, in REPEAT_PREFIX.as_bytes()) {
+        return owned(in field);
+    }
+    let skip = REPEAT_PREFIX.as_bytes().len();
+    let count = parse_decimal(in bytes[skip..bytes.len()]);
+    let mut built = String::new();
+    for _i in 0..count {
+        built.push_str(in REPEAT_LETTER);
+    }
+    built
+}
+
+// Puts the file of one `name=stem` pair into `directory`, and answers its name.
+fn place_file(inout context: Context, in pair: Str, in files: Str, in directory: Str) -> String
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let parts = split(in pair.as_bytes(), EQUALS);
+    let mut name = String::new();
+    match parts.try_get(0) {
+        Option::Some(word) => name.push_str(in word.as_str()),
+        Option::None => (),
+    }
+    let mut stem = String::new();
+    match parts.try_get(1) {
+        Option::Some(word) => stem.push_str(in word.as_str()),
+        Option::None => (),
+    }
+    let source = below(in files, in join(in stem.as_str(), in INPUT_SUFFIX).as_str());
+    match file_bytes(in source.as_str()) {
+        Option::Some(data) => {
+            let target = below(in directory, in name.as_str());
+            write(in target.as_str(), in data.as_slice());
+        },
+        Option::None =>
+            problem(inout context, in join(in "cannot read ", in source.as_str()).as_str()),
+    }
+    name
+}
+
+// One row: the files it needs, then the arguments of the command.
+fn route(inout context: Context, in row: Str, in files: Str, in directory: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let fields = split_tabs(in row.as_bytes());
+    let mut pairs = String::new();
+    match fields.try_get(0) {
+        Option::Some(word) => pairs.push_str(in word.as_str()),
+        Option::None => (),
+    }
+    let mut args = ChunkSeq::new[String]();
+    let mut command = String::new();
+    let mut provenance = String::new();
+    let mut after_flag = false;
+    let mut at: u64 = 0;
+    for field in fields {
+        if at == 1 {
+            command.push_str(in field.as_str());
+        }
+        if at > 0 {
+            if after_flag {
+                provenance.push_str(in field.as_str());
+            }
+            after_flag = field.as_bytes().eq(in PROVENANCE_FLAG.as_bytes());
+            args.push(argument(in field.as_str()));
+        }
+        at = at +% 1;
+    }
+    // A manifest placed by the row has to survive the command; any other one is
+    // removed first, and its bytes join the answer either way.
+    let mut kept = false;
+    for pair in split(in pairs.as_bytes(), SPACE) {
+        let name = place_file(inout context, in pair.as_str(), in files, in directory);
+        if provenance.len() > 0 && name.as_bytes().eq(in provenance.as_bytes()) {
+            kept = true;
+        }
+    }
+    let mut settle = plain_settle();
+    if provenance.len() > 0 {
+        settle.output = below(in directory, in provenance.as_str());
+        settle.writes = kept;
+    }
+    let bytes = replace_all(in row.as_bytes(), in "\t".as_bytes(), in " ".as_bytes());
+    let key = text_of(in bytes.as_slice());
+    let family = if command.as_bytes().eq(in FORGE_COMMAND.as_bytes()) {
+        FORGE_FAMILY
+    } else {
+        CATALOG_FAMILY
+    };
+    let judged = judge(inout context, in family, in key.as_str(), in directory, in args, in settle);
+    if judged.declined {
+        problem(inout context, in join(in "declined: ", in key.as_str()).as_str());
+    }
+}
+
+// The rows of data/routes/cases.txt, run in their own directory.
+pub fn check_routes(inout context: Context, in data: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let routes = below(in data, in ROUTES_DIRECTORY);
+    let files = below(in routes.as_str(), in "files");
+    let directory = below(in context.scratch.as_str(), in ROUTES_DIRECTORY);
+    create_dir_all(in directory.as_str());
+    let cases = below(in routes.as_str(), in "cases.txt");
+    match file_bytes(in cases.as_str()) {
+        Option::Some(rows) => {
+            for row in lines(in rows.as_slice()) {
+                route(inout context, in row.as_str(), in files.as_str(), in directory.as_str());
+            }
+        },
+        Option::None =>
+            problem(inout context, in join(in "cannot read ", in cases.as_str()).as_str()),
+    }
+}
+
+// A valid variant of a callback fixture that the first-order model does not
+// cover: `emit --emit lean` declines it instead of modelling it wrongly.
+fn lean_variant(inout context: Context, in label: Str, in fixture: Str, in from: Str, in to: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let original = below(
+        in below(in repo.as_str(), in LEAN_FIXTURES).as_str(),
+        in join(in fixture, in ".ves").as_str(),
+    );
+    let mut source = ChunkSeq::new[u8]();
+    match file_bytes(in original.as_str()) {
+        Option::Some(data) => source.extend(in data.as_slice()),
+        Option::None => {
+            problem(inout context, in join(in "cannot read ", in original.as_str()).as_str());
+            return;
+        },
+    }
+    if !contains(in source.as_slice(), in from.as_bytes()) {
+        problem(
+            inout context,
+            in join3(in fixture, in " no longer has the text of ", in label).as_str(),
+        );
+        return;
+    }
+    let changed = replace_all(in source.as_slice(), in from.as_bytes(), in to.as_bytes());
+    let path = below(in context.scratch.as_str(), in join(in label, in ".ves").as_str());
+    remove_if_there(in path.as_str());
+    write(in path.as_str(), in changed.as_slice());
+    let mut args = ChunkSeq::new[String]();
+    args.push(owned(in EMIT_COMMAND));
+    args.push(owned(in path.as_str()));
+    args.push(owned(in EMIT_FLAG));
+    args.push(owned(in EMIT_LEAN));
+    let judged = judge(
+        inout context,
+        in "routes-lean",
+        in label,
+        in repo.as_str(),
+        in args,
+        in plain_settle(),
+    );
+    if !judged.declined {
+        problem(inout context, in join(in "should decline: ", in label).as_str());
+    }
+}
+
+pub fn check_lean_variants(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    lean_variant(
+        inout context,
+        in "callback-in-a-local",
+        in "generator_residual_callback",
+        in "let mut cursor = readings[eff [Offset]](supplied);",
+        in "let cb: copy fn() -> i64 eff [Offset] = supplied; let mut cursor = readings[eff [Offset]](cb);",
+    );
+    lean_variant(
+        inout context,
+        in "closure-writes-a-capture",
+        in "generator_captured_callback",
+        in "wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment))",
+        in "{ delta = wrapping_add(delta, 1); wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment)) }",
+    );
+}
+
+fn refusal(inout context: Context, in stderr: Str, in command: Str, expected: bool)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let stdout = ChunkSeq::new[u8]();
+    if is_decline(1, in stdout.as_slice(), in stderr.as_bytes(), in command) != expected {
+        problem(inout context, in join(in "wrongly judged a decline: ", in stderr).as_str());
+    }
+}
+
+// The answers the replay counts as declines, and two that only look like one.
+pub fn check_decline_test(inout context: Context) eff [Ffi[StdFs], Fail[IoError]] {
+    refusal(
+        inout context,
+        in "vesper: not yet in the Rust-free vesper (#2922)\n",
+        in "check",
+        true,
+    );
+    refusal(
+        inout context,
+        in "vesper: this command's backend is not yet in the Rust-free vesper (#2922)\n",
+        in "check",
+        true,
+    );
+    refusal(
+        inout context,
+        in "vesper: lint: not yet in the Rust-free vesper (#2831)\n",
+        in "lint",
+        true,
+    );
+    refusal(
+        inout context,
+        in "vesper: `vesper lint` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n",
+        in "lint",
+        true,
+    );
+    refusal(
+        inout context,
+        in "[E0002] Error: expected identifier\n 1 │ fn broken( { // this operation is not available in legacy mode\nvesper: 1 syntax error(s)\n",
+        in "check",
+        false,
+    );
+    refusal(
+        inout context,
+        in "vesper: not yet in the Rust-free vesper (#2922).ves: No such file or directory\n",
+        in "check",
+        false,
+    );
+}

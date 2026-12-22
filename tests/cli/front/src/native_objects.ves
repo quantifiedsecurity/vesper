@@ -1,0 +1,828 @@
+// Stage 2's native objects. The packages of data/native-objects are compiled by
+// $VESPER_NATIVE_COMPILER, `packages/vesper-stage2-native` precompiled for the
+// Wasmtime of $WASMTIME_BIN, and the C callers of data/native-objects/drivers
+// link and run the x86-64 Linux objects. See data/README.md.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, create_dir_all, exists, read, write};
+
+use self::object_facts::{exports, has_line, one_a_line, prefixed, summary, symbols, trimmed};
+use self::run::{
+    Answer,
+    Context,
+    answered,
+    at_least,
+    file_bytes,
+    plain_settle,
+    problem,
+    remove_if_there,
+    say,
+    settle_answer,
+    spawn,
+};
+use self::text::{
+    contains,
+    decimal,
+    join,
+    join3,
+    lines,
+    owned,
+    parent_of,
+    parse_decimal,
+    replace_all,
+    split_tabs,
+    split_words,
+    starts_with,
+    text_of,
+};
+
+const HOST_TARGET: Str = "x86_64-unknown-linux-gnu";
+const X86_64: Str = "Arch: x86_64";
+const AARCH64: Str = "Arch: aarch64";
+const ELF_RELOCATABLE: Str = "Type: Relocatable";
+const MACH_O_RELOCATABLE: Str = "FileType: Relocatable";
+const WASMTIME_VARIABLE: Str = "WASMTIME_BIN";
+const COMPILER_VARIABLE: Str = "VESPER_NATIVE_COMPILER";
+const READONLY_VARIABLE: Str = "VESPER_NATIVE_READONLY";
+const STORAGE_VARIABLE: Str = "VESPER_NATIVE_STORAGE_ROOT";
+const READOBJ_VARIABLE: Str = "LLVM_READOBJ";
+const DEFAULT_READOBJ: Str = "/usr/bin/llvm-readobj";
+const CC_VARIABLE: Str = "VESPER_CC";
+const DEFAULT_CC: Str = "/usr/bin/cc";
+const RUNTIME_OBJECT: Str = "vesper_seq_runtime.o";
+// The stack the large packages of the cases need.
+const WASM_STACK_OPTION: Str = "max-wasm-stack=8388608";
+const INVOKE_MAIN: Str = "main()";
+const GUEST_OUTPUT: Str = "/out";
+const COMPILER_ARGV0: Str = "stage2-native";
+const READONLY_ARGV0: Str = "native-readonly";
+const READONLY_OUTPUT: Str = "native-readonly.o";
+const TARGET_FLAG: Str = "--target";
+// The line of `llvm-readobj` that names the object's own path.
+const FILE_LINE_PREFIX: Str = "File: ";
+
+const FAMILY: Str = "objects";
+const CASE_FLOOR: u64 = 361;
+// Rows of steps.txt, by their first field.
+const SOURCE_STEP: Str = "source";
+const REPO_STEP: Str = "repo";
+const REWRITE_STEP: Str = "rewrite";
+const COMPILE_STEP: Str = "compile";
+const READONLY_STEP: Str = "readonly";
+const LINK_STEP: Str = "link";
+const RUN_STEP: Str = "run";
+// Where the fields of a row are, counting the step as the first. A package
+// row names the package, its directory and its Loom name; a `repo` or
+// `rewrite` row adds the source in the repository, and a `rewrite` row the line
+// and its new text.
+const STEP_FIELD: u64 = 0;
+const PACKAGE_FIELD: u64 = 1;
+const DIRECTORY_FIELD: u64 = 2;
+const LOOM_FIELD: u64 = 3;
+const PATH_FIELD: u64 = 4;
+const OLD_FIELD: u64 = 5;
+const NEW_FIELD: u64 = 6;
+// A compile row: case, package, directory, output, keep mark, entry and
+// perhaps a target.
+const CASE_FIELD: u64 = 1;
+const COMPILE_PACKAGE_FIELD: u64 = 2;
+const COMPILE_DIRECTORY_FIELD: u64 = 3;
+const OUTPUT_FIELD: u64 = 4;
+const KEEP_FIELD: u64 = 5;
+const ENTRY_FIELD: u64 = 6;
+const TARGET_FIELD: u64 = 7;
+// A readonly row: case and target. A link row: output, then arguments. A run
+// row: output, status, stderr, then arguments.
+const READONLY_TARGET_FIELD: u64 = 2;
+const LINK_OUTPUT_FIELD: u64 = 1;
+const LINK_ARGUMENTS: u64 = 2;
+const RUN_STATUS_FIELD: u64 = 2;
+const RUN_STDERR_FIELD: u64 = 3;
+const RUN_ARGUMENTS: u64 = 4;
+// A row of corpus.txt: kind and fixture.
+const CORPUS_KIND_FIELD: u64 = 0;
+const FIXTURE_FIELD: u64 = 1;
+// A compile row whose output holds a file beforehand, which a failed compile
+// must leave as it is.
+const KEEP_MARK: Str = "keep";
+const KEPT_BYTES: Str = "an object of an earlier compile";
+const KEPT: Str = "kept";
+const CHANGED: Str = "changed";
+const WRITTEN: Str = "written";
+const ABSENT: Str = "absent";
+// Arguments of a link row that name a file.
+const DRIVER_ARGUMENT: Str = "driver:";
+const OBJECT_ARGUMENT: Str = "object:";
+const RUNTIME_ARGUMENT: Str = "runtime";
+const OUTPUT_FLAG: Str = "-o";
+// Rows of corpus.txt: a required fixture compiles for every target.
+const REQUIRED_FIXTURE: Str = "required";
+const CORPUS_ENTRY: Str = "main";
+const CORPUS_OBJECT: Str = "corpus.o";
+const CORPUS_PACKAGE: Str = "native-corpus";
+const CORPUS_FIXTURES: u64 = 166;
+const CORPUS_LOOM_NAME: Str = "@vesper-test/native-scalar";
+const SIDECAR_SUFFIX: Str = ".err.txt";
+// The status of a compile that did not answer.
+const NO_ANSWER: u64 = 18446744073709551615;
+const HOSTED_DRIVER: Str = "hosted-sequence";
+// What the hosted sequence runtime object exports and may import.
+const ABI_EXPORT_NAMES: Str = "vesper_seq_empty vesper_seq_fault vesper_seq_free vesper_seq_grow vesper_seq_live vesper_seq_make vesper_seq_new vesper_str_push_char vesper_str_push_str vesper_str_release";
+const LIBC_IMPORT_NAMES: Str = " exit free malloc memcpy realloc write ";
+
+pub struct Tools {
+    pub wasmtime: String,
+    pub compiler: String,
+    pub readonly: String,
+    pub storage: String,
+    pub readobj: String,
+    pub cc: String,
+    // tests/cli/front/data/native-objects.
+    pub data: String,
+    // Where the packages are written and compiled.
+    pub work: String,
+}
+
+struct Target {
+    name: Str,
+    format: Str,
+    arch: Str,
+    mach_o: bool,
+    // Whether llvm-readobj names the file type, which COFF objects lack.
+    typed: bool,
+}
+
+fn elf_target(name: Str, format: Str, arch: Str) -> Target {
+    Target { name: name, format: format, arch: arch, mach_o: false, typed: true }
+}
+
+fn mach_o_target(name: Str, format: Str, arch: Str) -> Target {
+    Target { name: name, format: format, arch: arch, mach_o: true, typed: true }
+}
+
+// The targets Stage 2 writes native objects for.
+fn targets() -> ChunkSeq[Target] {
+    let mut all = ChunkSeq::new[Target]();
+    all.push(elf_target(HOST_TARGET, "Format: elf64-x86-64", X86_64));
+    all.push(elf_target("aarch64-unknown-linux-gnu", "Format: elf64-littleaarch64", AARCH64));
+    all.push(mach_o_target("x86_64-apple-darwin", "Format: Mach-O 64-bit x86-64", X86_64));
+    all.push(mach_o_target("aarch64-apple-darwin", "Format: Mach-O arm64", AARCH64));
+    all.push(Target {
+        name: "x86_64-pc-windows-msvc",
+        format: "Format: COFF-x86-64",
+        arch: X86_64,
+        mach_o: false,
+        typed: false,
+    });
+    all
+}
+
+fn under(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+// A copy of the field at `i`, or nothing past the last.
+fn field(in fields: ChunkSeq[String], i: u64) -> String {
+    match fields.try_get(i) {
+        Option::Some(value) => owned(in value.as_str()),
+        Option::None => String::new(),
+    }
+}
+
+fn is(in value: String, in word: Str) -> bool {
+    value.as_bytes().eq(in word.as_bytes())
+}
+
+// The file name of `path`.
+fn base_name(in path: Str) -> String {
+    let parent = parent_of(in path);
+    let bytes = path.as_bytes();
+    if parent.len() == 0 || parent.len() >= bytes.len() {
+        return owned(in path);
+    }
+    text_of(in bytes[(parent.len() +% 1)..bytes.len()])
+}
+
+fn object_path(in tools: Tools, in key: Str) -> String {
+    let flat = replace_all(in key.as_bytes(), in " ".as_bytes(), in "_".as_bytes());
+    let name = join(in text_of(in flat.as_slice()).as_str(), in ".o");
+    under(in under(in tools.work.as_str(), in "objects").as_str(), in name.as_str())
+}
+
+fn push_text(inout args: ChunkSeq[String], in text: Str) {
+    args.push(owned(in text));
+}
+
+fn run_tool(
+    in context: Context,
+    in program: Str,
+    in directory: Str,
+    sink args: ChunkSeq[String],
+) -> Option[Answer] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    spawn(
+        in program,
+        in directory,
+        in context.scratch.as_str(),
+        in args,
+        in ChunkSeq::new[String](),
+    )
+}
+
+// Runs the compiler component `component` in `home`, which it sees as `.` and
+// `/out`, and returns the status `main` returned. A trap is a problem.
+fn compile_in(
+    inout context: Context,
+    in tools: Tools,
+    in component: Str,
+    in argv0: Str,
+    in home: Str,
+    in rest: ChunkSeq[String],
+    in key: Str,
+) -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = ChunkSeq::new[String]();
+    push_text(inout args, in "run");
+    push_text(inout args, in "--allow-precompiled");
+    push_text(inout args, in "-W");
+    push_text(inout args, in WASM_STACK_OPTION);
+    push_text(inout args, in "--invoke");
+    push_text(inout args, in INVOKE_MAIN);
+    push_text(inout args, in "--dir");
+    args.push(join(in home, in "::."));
+    push_text(inout args, in "--dir");
+    args.push(join3(in home, in "::", in GUEST_OUTPUT));
+    push_text(inout args, in "--argv0");
+    push_text(inout args, in argv0);
+    push_text(inout args, in component);
+    for one in rest {
+        push_text(inout args, in one.as_str());
+    }
+    match run_tool(in context, in tools.wasmtime.as_str(), in home, sink args) {
+        Option::Some(answer) => {
+            if answer.code == 0 {
+                let status = trimmed(in answer.stdout.as_slice());
+                return parse_decimal(in status.as_bytes());
+            }
+            let mut line = join(in key, in ": the compiler trapped: ");
+            line.push_str(in text_of(in answer.stderr.as_slice()).as_str());
+            problem(inout context, in line.as_str());
+        },
+        Option::None => problem(inout context, in join(in "did not run: ", in key).as_str()),
+    }
+    NO_ANSWER
+}
+
+// What `llvm-readobj` prints for `object` with `flags`, or nothing when it
+// fails, which is a problem.
+fn read_object(
+    inout context: Context,
+    in tools: Tools,
+    in object: Str,
+    in flags: Str,
+) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = ChunkSeq::new[String]();
+    for flag in split_words(in flags) {
+        push_text(inout args, in flag.as_str());
+    }
+    push_text(inout args, in object);
+    match run_tool(in context, in tools.readobj.as_str(), in tools.work.as_str(), sink args) {
+        Option::Some(answer) => {
+            if answer.code == 0 {
+                let mut output = ChunkSeq::new[u8]();
+                output.extend(in answer.stdout.as_slice());
+                return output;
+            }
+        },
+        Option::None => (),
+    }
+    problem(inout context, in join(in "llvm-readobj failed on ", in object).as_str());
+    ChunkSeq::new[u8]()
+}
+
+// The diagnostic the compiler left beside `output`.
+fn diagnostic(in output: Str) -> String eff [Ffi[StdFs], Fail[IoError]] {
+    let path = join(in output, in SIDECAR_SUFFIX);
+    match file_bytes(in path.as_str()) {
+        Option::Some(text) => trimmed(in text.as_slice()),
+        Option::None => String::new(),
+    }
+}
+
+fn settle_case(
+    inout context: Context,
+    in key: Str,
+    status: u64,
+    in stdout: Slice[u8],
+    in notes: Str,
+) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut printed = ChunkSeq::new[u8]();
+    printed.extend(in stdout);
+    let mut err = ChunkSeq::new[u8]();
+    err.extend(in notes.as_bytes());
+    let answer = Answer { code: status, stdout: printed, stderr: err };
+    let _ = settle_answer(inout context, in FAMILY, in key, in "", sink answer, in plain_settle());
+}
+
+// A `source`, `repo` or `rewrite` row: writes the package `name` in its
+// directory of the work directory.
+fn write_package(inout context: Context, in tools: Tools, in row: ChunkSeq[String])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let kind = field(in row, STEP_FIELD);
+    let name = field(in row, PACKAGE_FIELD);
+    let dir = field(in row, DIRECTORY_FIELD);
+    let loom = field(in row, LOOM_FIELD);
+    let home = under(in tools.work.as_str(), in name.as_str());
+    let package = under(in home.as_str(), in dir.as_str());
+    let source_dir = under(in package.as_str(), in "src");
+    create_dir_all(in source_dir.as_str());
+    let toml = manifest(in loom.as_str());
+    write(in under(in package.as_str(), in "Loom.toml").as_str(), in toml.as_bytes());
+    let from = if is(in kind, in SOURCE_STEP) {
+        let sources = under(in tools.data.as_str(), in "sources");
+        under(in sources.as_str(), in join(in name.as_str(), in ".ves.in").as_str())
+    } else {
+        under(in context.repo.as_str(), in field(in row, PATH_FIELD).as_str())
+    };
+    let original = read(in from.as_str());
+    let text = if is(in kind, in REWRITE_STEP) {
+        let old = field(in row, OLD_FIELD);
+        let new = field(in row, NEW_FIELD);
+        match replace_first(in original.as_slice(), in old.as_bytes(), in new.as_bytes()) {
+            Option::Some(rewritten) => rewritten,
+            Option::None => {
+                let mut report = owned(in name.as_str());
+                report.push_str(in ": its fixture no longer has the rewritten line");
+                problem(inout context, in report.as_str());
+                ChunkSeq::new[u8]()
+            },
+        }
+    } else {
+        original
+    };
+    write(in under(in source_dir.as_str(), in "lib.ves").as_str(), in text.as_slice());
+}
+
+fn manifest(in name: Str) -> String {
+    join3(in "[package]\nname = \"", in name, in "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+}
+
+fn replace_first(
+    in data: Slice[u8],
+    in needle: Slice[u8],
+    in with_text: Slice[u8],
+) -> Option[ChunkSeq[u8]] {
+    if needle.len() == 0 || needle.len() > data.len() {
+        return Option::None;
+    }
+    for at in 0..(data.len() -% needle.len() +% 1) {
+        if data[at..(at +% needle.len())].eq(in needle) {
+            let mut built = ChunkSeq::new[u8]();
+            built.extend(in data[0..at]);
+            built.extend(in with_text);
+            built.extend(in data[(at +% needle.len())..data.len()]);
+            return Option::Some(built);
+        }
+    }
+    Option::None
+}
+
+// A `compile` row.
+fn compile_case(inout context: Context, in tools: Tools, in row: ChunkSeq[String])
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let key = field(in row, CASE_FIELD);
+    let home = under(in tools.work.as_str(), in field(in row, COMPILE_PACKAGE_FIELD).as_str());
+    let output = field(in row, OUTPUT_FIELD);
+    let keep = is(in field(in row, KEEP_FIELD), in KEEP_MARK);
+    let host = under(in home.as_str(), in base_name(in output.as_str()).as_str());
+    remove_if_there(in host.as_str());
+    remove_if_there(in join(in host.as_str(), in SIDECAR_SUFFIX).as_str());
+    if keep {
+        write(in host.as_str(), in KEPT_BYTES.as_bytes());
+    }
+    let mut args = ChunkSeq::new[String]();
+    args.push(field(in row, COMPILE_DIRECTORY_FIELD));
+    args.push(owned(in output.as_str()));
+    args.push(field(in row, ENTRY_FIELD));
+    if row.len() > TARGET_FIELD {
+        push_text(inout args, in TARGET_FLAG);
+        args.push(field(in row, TARGET_FIELD));
+    }
+    let status = compile_in(
+        inout context,
+        in tools,
+        in tools.compiler.as_str(),
+        in COMPILER_ARGV0,
+        in home.as_str(),
+        in args,
+        in key.as_str(),
+    );
+    let notes = diagnostic(in host.as_str());
+    let mut stdout = ChunkSeq::new[u8]();
+    if status == 0 {
+        let printed = read_object(
+            inout context,
+            in tools,
+            in host.as_str(),
+            in "--sections --symbols --relocations",
+        );
+        stdout = one_a_line(in summary(in printed.as_slice()));
+        if exists(in host.as_str()) {
+            write(
+                in object_path(in tools, in key.as_str()).as_str(),
+                in read(in host.as_str()).as_slice(),
+            );
+        }
+    } else {
+        let word = match file_bytes(in host.as_str()) {
+            Option::Some(bytes) => if !keep {
+                WRITTEN
+            } else if bytes.as_slice().eq(in KEPT_BYTES.as_bytes()) {
+                KEPT
+            } else {
+                CHANGED
+            },
+            Option::None => ABSENT,
+        };
+        stdout.extend(in word.as_bytes());
+    }
+    settle_case(inout context, in key.as_str(), status, in stdout.as_slice(), in notes.as_str());
+}
+
+// A `readonly` row: the read-only constant object of one target, recorded as
+// `llvm-readobj` prints it, section bytes included.
+fn readonly_case(inout context: Context, in tools: Tools, in row: ChunkSeq[String])
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let key = field(in row, CASE_FIELD);
+    let home = under(in tools.work.as_str(), in READONLY_ARGV0);
+    create_dir_all(in home.as_str());
+    let host = under(in home.as_str(), in READONLY_OUTPUT);
+    remove_if_there(in host.as_str());
+    let mut args = ChunkSeq::new[String]();
+    args.push(field(in row, READONLY_TARGET_FIELD));
+    args.push(under(in GUEST_OUTPUT, in READONLY_OUTPUT));
+    let status = compile_in(
+        inout context,
+        in tools,
+        in tools.readonly.as_str(),
+        in READONLY_ARGV0,
+        in home.as_str(),
+        in args,
+        in key.as_str(),
+    );
+    let mut stdout = ChunkSeq::new[u8]();
+    if status == 0 {
+        let printed = read_object(
+            inout context,
+            in tools,
+            in host.as_str(),
+            in "--sections --symbols --relocations --section-data",
+        );
+        for line in lines(in printed.as_slice()) {
+            if !starts_with(in line.as_bytes(), in FILE_LINE_PREFIX.as_bytes()) {
+                stdout.extend(in line.as_bytes());
+                stdout.extend(in "\n".as_bytes());
+            }
+        }
+        write(
+            in object_path(in tools, in key.as_str()).as_str(),
+            in read(in host.as_str()).as_slice(),
+        );
+    }
+    settle_case(inout context, in key.as_str(), status, in stdout.as_slice(), in "");
+}
+
+// The host path of one argument of a `link` row.
+fn link_argument(in tools: Tools, in home: Str, in argument: Str) -> String
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = argument.as_bytes();
+    if starts_with(in bytes, in DRIVER_ARGUMENT.as_bytes()) {
+        let at = DRIVER_ARGUMENT.len();
+        let name = text_of(in bytes[at..bytes.len()]);
+        return copy_driver(in tools, in home, in name.as_str());
+    }
+    if starts_with(in bytes, in OBJECT_ARGUMENT.as_bytes()) {
+        let at = OBJECT_ARGUMENT.len();
+        let key = text_of(in bytes[at..bytes.len()]);
+        return object_path(in tools, in key.as_str());
+    }
+    if bytes.eq(in RUNTIME_ARGUMENT.as_bytes()) {
+        return runtime_path(in tools, in HOST_TARGET);
+    }
+    owned(in argument)
+}
+
+fn copy_driver(in tools: Tools, in home: Str, in name: Str) -> String
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let drivers = under(in tools.data.as_str(), in "drivers");
+    let from = under(in drivers.as_str(), in join(in name, in ".c.in").as_str());
+    let to = under(in home, in join(in name, in ".c").as_str());
+    write(in to.as_str(), in read(in from.as_str()).as_slice());
+    to
+}
+
+fn runtime_path(in tools: Tools, in target_name: Str) -> String {
+    under(in under(in tools.storage.as_str(), in target_name).as_str(), in RUNTIME_OBJECT)
+}
+
+fn links_home(in tools: Tools) -> String {
+    under(in tools.work.as_str(), in "link")
+}
+
+// Links `args` into `output` in the link directory.
+fn link(inout context: Context, in tools: Tools, sink args: ChunkSeq[String], in output: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let home = links_home(in tools);
+    remove_if_there(in under(in home.as_str(), in output).as_str());
+    push_text(inout args, in OUTPUT_FLAG);
+    push_text(inout args, in output);
+    match run_tool(in context, in tools.cc.as_str(), in home.as_str(), sink args) {
+        Option::Some(answer) => {
+            if answer.code != 0 {
+                let mut line = join(in "cannot link ", in output);
+                line.push_str(in ": ");
+                line.push_str(in text_of(in answer.stderr.as_slice()).as_str());
+                problem(inout context, in line.as_str());
+            }
+        },
+        Option::None => problem(
+            inout context,
+            in join(in "cannot run the C compiler for ", in output).as_str(),
+        ),
+    }
+}
+
+// Runs the linked `output` with `args` and expects `status` and `stderr`.
+fn run_linked(
+    inout context: Context,
+    in tools: Tools,
+    in output: Str,
+    sink args: ChunkSeq[String],
+    status: u64,
+    in stderr: Str,
+) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let home = links_home(in tools);
+    let program = under(in home.as_str(), in output);
+    let mut what = owned(in output);
+    for one in args {
+        what.push_str(in " ");
+        what.push_str(in one.as_str());
+    }
+    match run_tool(in context, in program.as_str(), in home.as_str(), sink args) {
+        Option::Some(answer) => {
+            let slashes = replace_all(
+                in answer.stderr.as_slice(),
+                in "\\".as_bytes(),
+                in "\\\\".as_bytes(),
+            );
+            let written = replace_all(
+                in slashes.as_slice(),
+                in "\n".as_bytes(),
+                in "\\n".as_bytes(),
+            );
+            if answer.code != status
+                || !written.as_slice().eq(in stderr.as_bytes())
+                || !answer.stdout.is_empty()
+            {
+                let mut line = join(in what.as_str(), in ": exit ");
+                line.push_str(in decimal(answer.code).as_str());
+                line.push_str(in ", expected ");
+                line.push_str(in decimal(status).as_str());
+                line.push_str(in "; stderr ");
+                line.push_str(in text_of(in written.as_slice()).as_str());
+                problem(inout context, in line.as_str());
+            }
+        },
+        Option::None =>
+            problem(inout context, in join(in "did not run: ", in what.as_str()).as_str()),
+    }
+}
+
+fn step(inout context: Context, in tools: Tools, in row: ChunkSeq[String])
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let kind = field(in row, STEP_FIELD);
+    if is(in kind, in SOURCE_STEP) || is(in kind, in REPO_STEP) || is(in kind, in REWRITE_STEP) {
+        write_package(inout context, in tools, in row);
+    } else if is(in kind, in COMPILE_STEP) {
+        compile_case(inout context, in tools, in row);
+    } else if is(in kind, in READONLY_STEP) {
+        readonly_case(inout context, in tools, in row);
+    } else if is(in kind, in LINK_STEP) {
+        let output = field(in row, LINK_OUTPUT_FIELD);
+        let home = links_home(in tools);
+        let mut args = ChunkSeq::new[String]();
+        for i in LINK_ARGUMENTS..row.len() {
+            args.push(link_argument(in tools, in home.as_str(), in field(in row, i).as_str()));
+        }
+        link(inout context, in tools, sink args, in output.as_str());
+    } else if is(in kind, in RUN_STEP) {
+        let output = field(in row, LINK_OUTPUT_FIELD);
+        let mut args = ChunkSeq::new[String]();
+        for i in RUN_ARGUMENTS..row.len() {
+            args.push(field(in row, i));
+        }
+        let status = field(in row, RUN_STATUS_FIELD);
+        run_linked(
+            inout context,
+            in tools,
+            in output.as_str(),
+            sink args,
+            parse_decimal(in status.as_bytes()),
+            in field(in row, RUN_STDERR_FIELD).as_str(),
+        );
+    } else {
+        problem(inout context, in join(in "unknown step: ", in kind.as_str()).as_str());
+    }
+}
+
+// Every fixture of corpus.txt for every target: the required ones compile, and
+// each object is relocatable, of the target's format and exports the entry.
+fn check_corpus(inout context: Context, in tools: Tools)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let home = under(in tools.work.as_str(), in "corpus");
+    let source_dir = under(in home.as_str(), in "native-corpus/src");
+    create_dir_all(in source_dir.as_str());
+    let toml = manifest(in CORPUS_LOOM_NAME);
+    write(in under(in home.as_str(), in "native-corpus/Loom.toml").as_str(), in toml.as_bytes());
+    let source = under(in source_dir.as_str(), in "lib.ves");
+    let object = under(in home.as_str(), in CORPUS_OBJECT);
+    let errors = join(in object.as_str(), in SIDECAR_SUFFIX);
+    let listing = under(in tools.data.as_str(), in "corpus.txt");
+    let mut fixtures: u64 = 0;
+    let mut everywhere: u64 = 0;
+    for line in lines(in read(in listing.as_str()).as_slice()) {
+        let row = split_tabs(in line.as_bytes());
+        let required = is(in field(in row, CORPUS_KIND_FIELD), in REQUIRED_FIXTURE);
+        let fixture = field(in row, FIXTURE_FIELD);
+        let from = under(in context.repo.as_str(), in fixture.as_str());
+        write(in source.as_str(), in read(in from.as_str()).as_slice());
+        fixtures = fixtures +% 1;
+        let mut supported = true;
+        for wanted in targets() {
+            remove_if_there(in object.as_str());
+            remove_if_there(in errors.as_str());
+            let mut what = join(in fixture.as_str(), in " on ");
+            what.push_str(in wanted.name);
+            let mut args = ChunkSeq::new[String]();
+            push_text(inout args, in CORPUS_PACKAGE);
+            push_text(inout args, in CORPUS_OBJECT);
+            push_text(inout args, in CORPUS_ENTRY);
+            push_text(inout args, in TARGET_FLAG);
+            push_text(inout args, in wanted.name);
+            let status = compile_in(
+                inout context,
+                in tools,
+                in tools.compiler.as_str(),
+                in COMPILER_ARGV0,
+                in home.as_str(),
+                in args,
+                in what.as_str(),
+            );
+            if status != 0 {
+                supported = false;
+                let notes = diagnostic(in object.as_str());
+                if required || notes.len() == 0 || exists(in object.as_str()) {
+                    let mut report = join(in what.as_str(), in ": status ");
+                    report.push_str(in decimal(status).as_str());
+                    report.push_str(in " ");
+                    report.push_str(in notes.as_str());
+                    problem(inout context, in report.as_str());
+                }
+                continue;
+            }
+            let printed = read_object(
+                inout context,
+                in tools,
+                in object.as_str(),
+                in "--file-headers --symbols",
+            );
+            let facts = summary(in printed.as_slice());
+            let relocatable = !wanted.typed
+                || has_line(in facts, in ELF_RELOCATABLE)
+                || has_line(in facts, in MACH_O_RELOCATABLE);
+            let entry = prefixed(in CORPUS_ENTRY, wanted.mach_o);
+            if !has_line(in facts, in wanted.format)
+                || !has_line(in facts, in wanted.arch)
+                || !relocatable
+                || !exports(in symbols(in facts), in entry.as_str())
+            {
+                problem(
+                    inout context,
+                    in join(
+                        in what.as_str(),
+                        in ": not a relocatable object that exports the entry",
+                    )
+                        .as_str(),
+                );
+            }
+        }
+        if supported {
+            everywhere = everywhere +% 1;
+        }
+    }
+    at_least(inout context, in "native corpus fixtures", fixtures, CORPUS_FIXTURES);
+    let mut report = join(in "native corpus: ", in decimal(everywhere).as_str());
+    report.push_str(in " of ");
+    report.push_str(in decimal(fixtures).as_str());
+    report.push_str(in " fixtures on every target");
+    say(in report.as_str());
+}
+
+// The hosted sequence runtime object of each target exports the ABI and imports
+// only C library calls; the x86-64 Linux one links with a C caller.
+fn check_runtime_objects(inout context: Context, in tools: Tools)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    for wanted in targets() {
+        let path = runtime_path(in tools, in wanted.name);
+        let printed = read_object(
+            inout context,
+            in tools,
+            in path.as_str(),
+            in "--file-headers --symbols",
+        );
+        let facts = summary(in printed.as_slice());
+        if !has_line(in facts, in wanted.format) || !has_line(in facts, in wanted.arch) {
+            problem(inout context, in join(in path.as_str(), in ": wrong format").as_str());
+        }
+        let found = symbols(in facts);
+        for export in split_words(in ABI_EXPORT_NAMES) {
+            let name = prefixed(in export.as_str(), wanted.mach_o);
+            if !exports(in found, in name.as_str()) {
+                let mut report = join(in path.as_str(), in " does not export ");
+                report.push_str(in name.as_str());
+                problem(inout context, in report.as_str());
+            }
+        }
+        for symbol in found {
+            if symbol.defined {
+                continue;
+            }
+            let bytes = symbol.name.as_bytes();
+            let skip: u64 = if wanted.mach_o && starts_with(in bytes, in "_".as_bytes()) {
+                1
+            } else {
+                0
+            };
+            let listed = join3(in " ", in text_of(in bytes[skip..bytes.len()]).as_str(), in " ");
+            if !contains(in LIBC_IMPORT_NAMES.as_bytes(), in listed.as_bytes()) {
+                let mut report = join(in path.as_str(), in " imports ");
+                report.push_str(in symbol.name.as_str());
+                problem(inout context, in report.as_str());
+            }
+        }
+    }
+    let home = links_home(in tools);
+    let mut args = ChunkSeq::new[String]();
+    push_text(inout args, in "-std=c11");
+    args.push(copy_driver(in tools, in home.as_str(), in HOSTED_DRIVER));
+    args.push(runtime_path(in tools, in HOST_TARGET));
+    link(inout context, in tools, sink args, in HOSTED_DRIVER);
+    run_linked(inout context, in tools, in HOSTED_DRIVER, ChunkSeq::new[String](), 0, in "");
+}
+
+fn or_default(in name: Str, in fallback: Str) -> String eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => value,
+        Option::None => owned(in fallback),
+    }
+}
+
+// The tools of the environment, or `None` when one that has no default is
+// missing.
+fn tools(in context: Context, in data: Str) -> Option[Tools] eff [Ffi[StdEnv]] {
+    let wasmtime = var(in WASMTIME_VARIABLE)?;
+    let compiler = var(in COMPILER_VARIABLE)?;
+    let readonly = var(in READONLY_VARIABLE)?;
+    let storage = var(in STORAGE_VARIABLE)?;
+    Option::Some(Tools {
+        wasmtime: wasmtime,
+        compiler: compiler,
+        readonly: readonly,
+        storage: storage,
+        readobj: or_default(in READOBJ_VARIABLE, in DEFAULT_READOBJ),
+        cc: or_default(in CC_VARIABLE, in DEFAULT_CC),
+        data: owned(in data),
+        work: owned(in context.scratch.as_str()),
+    })
+}
+
+pub fn check_native_objects(inout context: Context, in data: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let tools = match tools(in context, in data) {
+        Option::Some(tools) => tools,
+        Option::None => {
+            problem(
+                inout context,
+                in "the native object checks need WASMTIME_BIN, VESPER_NATIVE_COMPILER, VESPER_NATIVE_READONLY and VESPER_NATIVE_STORAGE_ROOT",
+            );
+            return;
+        },
+    };
+    create_dir_all(in under(in tools.work.as_str(), in "objects").as_str());
+    create_dir_all(in links_home(in tools).as_str());
+    let listing = under(in tools.data.as_str(), in "steps.txt");
+    for line in lines(in read(in listing.as_str()).as_slice()) {
+        step(inout context, in tools, in split_tabs(in line.as_bytes()));
+    }
+    let cases = answered(inout context, in FAMILY);
+    at_least(inout context, in "recorded native objects", cases, CASE_FLOOR);
+    check_runtime_objects(inout context, in tools);
+    check_corpus(inout context, in tools);
+}

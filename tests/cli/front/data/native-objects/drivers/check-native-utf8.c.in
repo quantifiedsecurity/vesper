@@ -1,0 +1,86 @@
+
+#define _GNU_SOURCE
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct Sequence { uint64_t len, cap; const uint8_t *data; };
+struct Slice { const struct Sequence *base; uint64_t start, len; };
+uint64_t utf8_fixture(void);
+uint64_t validate(const struct Slice *input);
+void *__real_calloc(size_t count, size_t size);
+void __real_free(void *pointer);
+
+enum { RUNS = 200, VALID_FIXTURE_INPUTS = 9, GUARD_PAGES = 2, PREFIX = 1 };
+static const uint64_t fixture_result = UINT64_C(11033801829638017038);
+static bool fail_allocation;
+static void *live;
+static size_t allocations, releases;
+
+void *__wrap_calloc(size_t count, size_t size) {
+    if (fail_allocation) return NULL;
+    if (live) abort();
+    live = __real_calloc(count, size);
+    if (live) ++allocations;
+    return live;
+}
+
+void __wrap_free(void *pointer) {
+    if (!pointer) return;
+    if (pointer != live) abort();
+    live = NULL;
+    ++releases;
+    __real_free(pointer);
+}
+
+static int guarded_case(uint8_t *guard, const uint8_t *bytes, size_t len, uint64_t want) {
+    uint8_t *data = guard - len - PREFIX;
+    data[0] = 0xff;
+    memcpy(data + PREFIX, bytes, len);
+    struct Sequence sequence = { len + PREFIX, 0, data };
+    struct Slice slice = { &sequence, PREFIX, len };
+    size_t before = allocations;
+    if (validate(&slice) != want || live || allocations != releases) return EXIT_FAILURE;
+    if (want == 0 && allocations != before) return EXIT_FAILURE;
+    return EXIT_SUCCESS;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    fail_allocation = argc > 1;
+    for (size_t i = 0; i < RUNS; ++i)
+        if (utf8_fixture() != fixture_result || live || allocations != releases)
+            return EXIT_FAILURE;
+    if (allocations < RUNS * (VALID_FIXTURE_INPUTS - 1) ||
+        allocations > RUNS * VALID_FIXTURE_INPUTS)
+        return EXIT_FAILURE;
+
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *memory = mmap(NULL, GUARD_PAGES * page, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) return EXIT_FAILURE;
+    uint8_t *guard = memory + page;
+    if (mprotect(guard, page, PROT_NONE) != 0) return EXIT_FAILURE;
+    const struct {
+        uint8_t bytes[4];
+        size_t len;
+        uint64_t result;
+    } cases[] = {
+        { { 0 }, 0, 7 },
+        { { 0x41 }, 1, 283 },
+        { { 0xc3, 0xa9 }, 2, 452 },
+        { { 0xf4, 0x8f, 0xbf, 0xbf }, 4, 1114332 },
+        { { 0xc0, 0x80 }, 2, 0 },
+        { { 0xed, 0xa0, 0x80 }, 3, 0 },
+        { { 0xe2, 0x82 }, 2, 0 },
+        { { 0xf4, 0x90, 0x80, 0x80 }, 4, 0 },
+        { { 0x80 }, 1, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+        if (guarded_case(guard, cases[i].bytes, cases[i].len, cases[i].result))
+            return EXIT_FAILURE;
+    return munmap(memory, GUARD_PAGES * page) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

@@ -2803,9 +2803,9 @@ These five mechanisms are design targets. #link(<appendix-a>)[Appendix A] identi
 
 The repository boots from a committed WebAssembly compiler seed. No Rust compiler takes part in the self-build chain:
 
-- *`Stage 0` (`bootstrap/stage2-seed/stage2.wasm` on Wasmtime):* The committed seed is the Stage 2 compiler (`@vesper/stage2`, `packages/vesper-stage2`) as a WASI 0.2 component, executed deterministically under the pinned Wasmtime CLI (in-process or precompiled `.cwasm`). The C11 core-Wasm interpreter `bootstrap/seed/runner/vwasm.c` is an independent second runner that the Stage 2 gate checks Wasmtime against.
+- *`Stage 0` (`bootstrap/stage2-seed/stage2.wasm` on Wasmtime):* The committed seed is the Stage 2 compiler (`@vesper/stage2`, `packages/vesper-stage2`) as a WASI 0.2 component, executed deterministically under the pinned Wasmtime CLI (in-process or precompiled `.cwasm`). The C11 core-Wasm interpreter `bootstrap/seed/runner/vwasm.c` is an independent second runner in C11.
 - *`Stage 1` (`@vesper-lang/compiler`):* The Stage 1 front end in `packages/vesper-compiler` is built from source. `bootstrap/stage1.lock` pins its results on the bootstrap corpus, and `vwasm` must reproduce every one.
-- *`Stage 2` fixed point (`crates/vesper-stage2-gate`):* The seed builds generation A of `@vesper/stage2` from the current sources. If A equals the seed, the seed rebuilds itself. Otherwise A builds B and B builds C; B and C must be byte-identical, and every compiler package built by A and by B must match. The resulting compiler builds the shipped `vesper` executable.
+- *`Stage 2` fixed point (`aspect acceptance test-stage2-fixed-point`):* The seed builds generation A of `@vesper/stage2` from the current sources. If A equals the seed, the seed rebuilds itself. Otherwise A builds B and B builds C; B and C must be byte-identical, and every compiler package built by A and by B must match. The resulting compiler builds the shipped `vesper` executable.
 - *DDC comparison (proposed):* Form `stage1_B = compileRef(compilerSrc)` and `stage2_B = exec(stage1_B, compilerSrc)`, then compare `stage2_B` with `stage2_A`. Neither a fixed point alone nor a one-stage reference comparison establishes DDC. The lockfile below is illustrative and records no actual attestation:
 
 ```toml

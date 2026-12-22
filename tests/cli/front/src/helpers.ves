@@ -1,0 +1,504 @@
+// The cases beside the corpus loop: the `helper-*` families. Those made from a
+// fixture directory or the corpus are generated here; the rest are the rows
+// of their family, run on the inputs of data/scratch.
+use @vesper-std/fs::{IoError, create_dir_all, exists, write};
+
+use self::corpus::{corpus, fixture_sources};
+use self::run::{
+    Context,
+    Judged,
+    answered,
+    at_least,
+    family_index,
+    judge,
+    judge_args,
+    plain_settle,
+    problem,
+    remove_if_there,
+    settle_with_output,
+    spawn,
+};
+use self::text::{contains, join3, owned, replace_all, split_words, text_of};
+
+const LIB_TARGET: Str = "x86_64-unknown-linux-gnu";
+const WASM_TARGET: Str = "wasm32-wasip2";
+const BPF_TARGET: Str = "bpf";
+const REPO_TOKEN: Str = "$REPO";
+const SCRATCH_TOKEN: Str = "$DIR";
+const FIXTURES_TOKEN: Str = "{dir}";
+const OUT_TOKEN: Str = "{out}";
+// Every fixture of the tensor types answers, two commands each.
+const MIN_TENSOR_ANSWERS: u64 = 16;
+// Every refusal of an export answers.
+const MIN_EXPORT_REFUSALS: u64 = 9;
+// The three eBPF fixtures, the two rejected sources, the accepted method and
+// the eighteen programs outside the subset.
+const MIN_BPF_ANSWERS: u64 = 24;
+// The verified fixtures that must build, besides the three flag cases.
+const MIN_VERIFIED_ANSWERS: u64 = 21;
+const MIN_FORGE_INPUT_ANSWERS: u64 = 1388;
+const MIN_FORGE_PROGRAM_ANSWERS: u64 = 284;
+const MIN_DOC_JSON_ANSWERS: u64 = 68;
+const MIN_REWRITTEN_IR_ANSWERS: u64 = 3;
+// The verified words program returns this; its low byte is the exit status.
+const WORDS_PROGRAM: Str = "fn main() -> i64 { 123456789012 }\n";
+const WORDS_RESULT: u64 = 123456789012;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const EXIT_STATUS_MASK: u64 = 255;
+const VERIFIED_PROTOCOL_VARIABLE: Str = "VESPER_VERIFIED_PROTOCOL";
+const VERIFIED_PROTOCOL_WORDS: Str = "words";
+// The most bytes a `forge` source or policy file holds.
+const FORGE_MAX_SOURCE_BYTES: u64 = 131072;
+const FORGE_MAX_POLICY_BYTES: u64 = 65536;
+const FORGE_LINK_TARGET: Str = "tests/fixtures/source_macros/keep.ves";
+const LINK_TOOL: Str = "/bin/ln";
+const SPACE: u8 = 32;
+const LETTER_X: u8 = 120;
+
+fn under(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+fn words(in text: Str) -> ChunkSeq[String] {
+    split_words(in text)
+}
+
+// The rows of `family` that no generated case named, run as recorded in
+// `directory`. `output` is the file every command of the family may write,
+// `fixtures` what `{dir}` stands for. A row holding one of the `generated`
+// texts is one whose source is gone.
+pub fn replay_rows(
+    inout context: Context,
+    in family: Str,
+    in directory: Str,
+    in output: Str,
+    in fixtures: Str,
+    named_fixtures: bool,
+    in generated: ChunkSeq[String],
+) eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let index = family_index(inout context, in family);
+    let mut keys = ChunkSeq::new[String]();
+    match context.families.try_get_mut(index) {
+        Option::Some(entry) => {
+            for i in 0..entry.rows.len() {
+                if entry.seen.try_get(i).unwrap_or(true) {
+                    continue;
+                }
+                if let Option::Some(row) = entry.rows.try_get(i) {
+                    keys.push(text_of(in entry.text[row.key_start..row.key_end]));
+                }
+            }
+        },
+        Option::None => (),
+    }
+    for key in keys {
+        let mut stale = false;
+        for needle in generated {
+            stale = stale || contains(in key.as_bytes(), in needle.as_str().as_bytes());
+        }
+        if !stale {
+            run_key(
+                inout context,
+                in family,
+                in key.as_str(),
+                in directory,
+                in output,
+                in fixtures,
+                named_fixtures,
+            );
+        }
+    }
+}
+
+// Runs the command the case `key` of `family` names, in `directory`: its words,
+// with the tokens `$REPO`, `$DIR`, `{dir}` and `{out}` written out. `output` is
+// the file the command may write and `fixtures` what `{dir}` stands for. With
+// `named_fixtures` the answer records that directory as `{dir}` too.
+pub fn run_key(
+    inout context: Context,
+    in family: Str,
+    in key: Str,
+    in directory: Str,
+    in output: Str,
+    in fixtures: Str,
+    named_fixtures: bool,
+) -> Judged eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let repo = owned(in context.repo.as_str());
+    let scratch = owned(in context.scratch.as_str());
+    let mut args = ChunkSeq::new[String]();
+    for word in words(in key) {
+        let first = replace_all(in word.as_bytes(), in REPO_TOKEN.as_bytes(), in repo.as_bytes());
+        let second = replace_all(
+            in first.as_slice(),
+            in SCRATCH_TOKEN.as_bytes(),
+            in scratch.as_bytes(),
+        );
+        let third = replace_all(
+            in second.as_slice(),
+            in FIXTURES_TOKEN.as_bytes(),
+            in fixtures.as_bytes(),
+        );
+        let fourth = replace_all(
+            in third.as_slice(),
+            in OUT_TOKEN.as_bytes(),
+            in output.as_bytes(),
+        );
+        args.push(text_of(in fourth.as_slice()));
+    }
+    let mut settle = plain_settle();
+    if output.len() > 0 {
+        settle.output = owned(in output);
+        // Only a case that names its output `{out}` records it that way.
+        if contains(in key.as_bytes(), in OUT_TOKEN.as_bytes()) {
+            settle.text = owned(in output);
+            settle.token = owned(in OUT_TOKEN);
+        }
+    }
+    if named_fixtures {
+        settle.second_text = owned(in fixtures);
+        settle.second_token = owned(in FIXTURES_TOKEN);
+    }
+    judge(inout context, in family, in key, in directory, in args, in settle)
+}
+
+fn no_needles() -> ChunkSeq[String] {
+    ChunkSeq::new[String]()
+}
+
+fn rows_only(inout context: Context, in family: Str, in directory: Str, floor: u64)
+    eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let needles = no_needles();
+    replay_rows(inout context, in family, in directory, in "", in "", false, in needles);
+    let count = answered(inout context, in family);
+    at_least(inout context, in family, count, floor);
+}
+
+// A rewrite that changes the emitted IR stays among the required cases.
+fn check_rewritten_ir(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let scratch = owned(in context.scratch.as_str());
+    let family = "helper-rewritten-ir";
+    let optimized_args = words(in "emit rewritten-package --emit ir");
+    let settle = plain_settle();
+    let optimized = judge_args(
+        inout context,
+        in family,
+        in scratch.as_str(),
+        in optimized_args,
+        in settle,
+    );
+    let original_args = words(in "emit rewritten-package --emit ir --no-ast-opt");
+    let settle_original = plain_settle();
+    let original = judge_args(
+        inout context,
+        in family,
+        in scratch.as_str(),
+        in original_args,
+        in settle_original,
+    );
+    if optimized.code != 0
+        || original.code != 0
+        || optimized.stdout.as_slice().eq(in original.stdout.as_slice())
+    {
+        problem(inout context, in "rewritten IR: expected an AST rewrite of the package");
+    }
+    rows_only(inout context, in family, in scratch.as_str(), MIN_REWRITTEN_IR_ANSWERS);
+}
+
+// `run` and `build --lib` of each tensor fixture.
+fn check_tensor_programs(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let object = under(in context.scratch.as_str(), in "tensor.o");
+    let family = "helper-tensor";
+    for relative in fixture_sources(in repo.as_str(), in "tests/fixtures/tensor_types") {
+        let mut run_args = words(in "run");
+        run_args.push(owned(in relative.as_str()));
+        let run_settle = plain_settle();
+        judge_args(inout context, in family, in repo.as_str(), in run_args, in run_settle);
+        let mut build_args = words(in "build --lib");
+        build_args.push(owned(in relative.as_str()));
+        build_args.push(owned(in "--target"));
+        build_args.push(owned(in LIB_TARGET));
+        build_args.push(owned(in "-o"));
+        build_args.push(owned(in object.as_str()));
+        let build_settle = plain_settle();
+        judge_args(inout context, in family, in repo.as_str(), in build_args, in build_settle);
+    }
+    let count = answered(inout context, in family);
+    at_least(inout context, in family, count, MIN_TENSOR_ANSWERS);
+}
+
+fn target_args(in relative: Str, in target: Str, in output: Str) -> ChunkSeq[String] {
+    let mut args = words(in "build");
+    args.push(owned(in relative));
+    args.push(owned(in "--target"));
+    args.push(owned(in target));
+    args.push(owned(in "-o"));
+    args.push(owned(in output));
+    args
+}
+
+// `build --target bpf` of each eBPF fixture, and of the rejected, accepted and
+// out-of-subset programs of data/scratch.
+fn check_bpf_programs(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let object = under(in context.scratch.as_str(), in "bpf.out");
+    let family = "helper-build-bpf";
+    for relative in fixture_sources(in repo.as_str(), in "tests/fixtures/ebpf_backend") {
+        let args = target_args(in relative.as_str(), in BPF_TARGET, in object.as_str());
+        let settle = settle_with_output(in object.as_str());
+        judge_args(inout context, in family, in repo.as_str(), in args, in settle);
+    }
+    let mut generated = no_needles();
+    generated.push(owned(in "tests/fixtures/"));
+    replay_rows(
+        inout context,
+        in family,
+        in repo.as_str(),
+        in object.as_str(),
+        in "",
+        false,
+        in generated,
+    );
+    let count = answered(inout context, in family);
+    at_least(inout context, in family, count, MIN_BPF_ANSWERS);
+}
+
+// Sources whose component is run-equal, not byte-equal, to the recorded one:
+// the backend reclaims region memory and lowers runtime sequence operations
+// differently from the recording compiler.
+fn is_run_equal(in relative: Str) -> bool {
+    let mut listed = false;
+    for name in [
+        "tests/fixtures/regions/accounting.ves",
+        "tests/fixtures/regions/aggregates.ves",
+        "tests/fixtures/regions/commit_reclaim.ves",
+        "tests/fixtures/regions/fault_bound.ves",
+        "tests/fixtures/regions/linear_take.ves",
+        "tests/fixtures/regions/nested_functions.ves",
+        "tests/fixtures/regions/recursion.ves",
+        "tests/fixtures/scoped_workers/parallel_sum.ves",
+        "tests/fixtures/verified_codegen/region_exhausted.ves",
+        "tests/fixtures/verified_codegen/region_fail.ves",
+        "tests/fixtures/verified_codegen/regions.ves",
+        "tests/fixtures/verified_codegen/syntax_pages.ves",
+    ] {
+        listed = listed || relative.as_bytes().eq(in name.as_bytes());
+    }
+    listed
+}
+
+// `build --target wasm32-wasip2` of every corpus source.
+fn check_wasm_programs(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let object = under(in context.scratch.as_str(), in "wasm32-wasip2.out");
+    let family = "helper-build-wasm32-wasip2";
+    let sources = corpus(in repo.as_str());
+    for relative in sources {
+        let args = target_args(in relative.as_str(), in WASM_TARGET, in object.as_str());
+        remove_if_there(in object.as_str());
+        let mut settle = plain_settle();
+        if !is_run_equal(in relative.as_str()) {
+            settle.output = owned(in object.as_str());
+        }
+        settle.waive_wasm = true;
+        judge_args(inout context, in family, in repo.as_str(), in args, in settle);
+    }
+    // Every case answers.
+    let count = answered(inout context, in family);
+    at_least(inout context, in family, count, sources.len());
+}
+
+// `build --tee` of a package with `.vsys` imports is refused, and builds
+// nothing.
+fn check_tee_refusals(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let repo = owned(in context.repo.as_str());
+    let family = "helper-tee";
+    rows_only(inout context, in family, in repo.as_str(), 1);
+    let binary = under(in context.scratch.as_str(), in "tee.out");
+    let object = under(in context.scratch.as_str(), in "tee.vesper.o");
+    if exists(in binary.as_str()) || exists(in object.as_str()) {
+        problem(inout context, in "a refused --tee build left files behind");
+    }
+}
+
+fn verified_case(inout context: Context, in args: ChunkSeq[String], in output: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let repo = owned(in context.repo.as_str());
+    let settle = settle_with_output(in output);
+    judge_args(inout context, in "helper-verified", in repo.as_str(), in args, in settle);
+    remove_if_there(in output);
+}
+
+// `build --codegen verified` of each verified-codegen fixture, and of the
+// refused flag combinations on the first one.
+fn check_verified_programs(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let output = under(in context.scratch.as_str(), in "verified.out");
+    let sources = fixture_sources(in repo.as_str(), in "tests/fixtures/verified_codegen");
+    for relative in sources {
+        let mut args = words(in "build");
+        args.push(owned(in relative.as_str()));
+        for word in words(in "--codegen verified --target") {
+            args.push(owned(in word.as_str()));
+        }
+        args.push(owned(in LIB_TARGET));
+        args.push(owned(in "-o"));
+        args.push(owned(in output.as_str()));
+        verified_case(inout context, in args, in output.as_str());
+    }
+    let mut first = String::new();
+    if let Option::Some(name) = sources.try_get(0) {
+        first.push_str(in name.as_str());
+    }
+    for flags in [
+        "--codegen bogus",
+        "--codegen verified --tee",
+        "--codegen verified --target mips-unknown-linux-gnu",
+    ] {
+        let mut args = words(in "build");
+        args.push(owned(in first.as_str()));
+        for word in words(in flags) {
+            args.push(owned(in word.as_str()));
+        }
+        verified_case(inout context, in args, in output.as_str());
+    }
+    let flag_cases: u64 = 3;
+    let count = answered(inout context, in "helper-verified");
+    at_least(inout context, in "helper-verified", count, MIN_VERIFIED_ANSWERS +% flag_cases);
+}
+
+// With `VESPER_VERIFIED_PROTOCOL=words` the verified executable writes its
+// result's eight little-endian bytes to standard output; without it the
+// result is the exit status (its low byte) and nothing is written.
+fn check_verified_words(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let scratch = owned(in context.scratch.as_str());
+    let vesper = owned(in context.vesper.as_str());
+    write(in under(in scratch.as_str(), in "words.ves").as_str(), in WORDS_PROGRAM.as_bytes());
+    let binary = under(in scratch.as_str(), in "words.out");
+    for with_words in [false, true] {
+        remove_if_there(in binary.as_str());
+        let mut environment = ChunkSeq::new[String]();
+        if with_words {
+            environment.push(owned(in VERIFIED_PROTOCOL_VARIABLE));
+            environment.push(owned(in VERIFIED_PROTOCOL_WORDS));
+        }
+        let mut args = words(in "build words.ves --codegen verified --target");
+        args.push(owned(in LIB_TARGET));
+        args.push(owned(in "-o"));
+        args.push(owned(in "words.out"));
+        let built = spawn(
+            in vesper.as_str(),
+            in scratch.as_str(),
+            in scratch.as_str(),
+            in args,
+            in environment,
+        );
+        let built_code = match built {
+            Option::Some(answer) => answer.code,
+            Option::None => 1,
+        };
+        if built_code != 0 {
+            problem(inout context, in "verified words: the build failed");
+            continue;
+        }
+        let no_args = ChunkSeq::new[String]();
+        match spawn(
+            in binary.as_str(),
+            in scratch.as_str(),
+            in scratch.as_str(),
+            in no_args,
+            in environment,
+        ) {
+            Option::Some(answer) => {
+                let mut expected = ChunkSeq::new[u8]();
+                let mut status = WORDS_RESULT & EXIT_STATUS_MASK;
+                if with_words {
+                    let mut shift: u32 = 0;
+                    for _ in 0..WORD_BYTES {
+                        expected.push(wrapping_u8(wrapping_shr_u64(WORDS_RESULT, shift)));
+                        shift = shift +% BYTE_BITS;
+                    }
+                    status = 0;
+                }
+                if answer.code != status || !answer.stdout.as_slice().eq(in expected.as_slice()) {
+                    problem(inout context, in "verified words: the executable answered otherwise");
+                }
+            },
+            Option::None => problem(inout context, in "verified words: the executable did not run"),
+        }
+    }
+}
+
+fn repeated(value: u8, count: u64) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    data.resize(count, value);
+    data
+}
+
+// The inputs of the `forge` input cases too large or unlike a file to keep in
+// data/scratch.
+fn make_forge_inputs(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let inputs = under(in context.scratch.as_str(), in "forge-inputs");
+    create_dir_all(in inputs.as_str());
+    let limit = repeated(SPACE, FORGE_MAX_SOURCE_BYTES);
+    write(in under(in inputs.as_str(), in "limit.ves").as_str(), in limit.as_slice());
+    let over = repeated(SPACE, FORGE_MAX_SOURCE_BYTES +% 1);
+    write(in under(in inputs.as_str(), in "over.ves").as_str(), in over.as_slice());
+    let mut policy = ChunkSeq::new[u8]();
+    policy.extend(in "{\"schema\":\"vesper.forge.policy/1\",\"caller_ceiling\":[\"".as_bytes());
+    let filler = repeated(LETTER_X, FORGE_MAX_POLICY_BYTES);
+    policy.extend(in filler.as_slice());
+    policy.extend(in "\"]}".as_bytes());
+    write(in under(in inputs.as_str(), in "policy_oversized.json").as_str(), in policy.as_slice());
+    let mut args = words(in "-sf");
+    args.push(under(in context.repo.as_str(), in FORGE_LINK_TARGET));
+    args.push(under(in inputs.as_str(), in "link.ves"));
+    let environment = ChunkSeq::new[String]();
+    let scratch = owned(in context.scratch.as_str());
+    let linked = match spawn(
+        in LINK_TOOL,
+        in scratch.as_str(),
+        in scratch.as_str(),
+        in args,
+        in environment,
+    ) {
+        Option::Some(answer) => answer.code == 0,
+        Option::None => false,
+    };
+    if !linked {
+        problem(inout context, in "forge inputs: cannot make link.ves");
+    }
+}
+
+// Every helper family but the call-mode and tool-facts ones.
+pub fn run_helpers(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let scratch = owned(in context.scratch.as_str());
+    check_rewritten_ir(inout context);
+    check_tensor_programs(inout context);
+    check_bpf_programs(inout context);
+    check_wasm_programs(inout context);
+    rows_only(inout context, in "helper-export-refusals", in scratch.as_str(), MIN_EXPORT_REFUSALS);
+    check_tee_refusals(inout context);
+    check_verified_programs(inout context);
+    check_verified_words(inout context);
+    make_forge_inputs(inout context);
+    rows_only(inout context, in "helper-forge-inputs", in repo.as_str(), MIN_FORGE_INPUT_ANSWERS);
+    rows_only(
+        inout context,
+        in "helper-forge-programs",
+        in repo.as_str(),
+        MIN_FORGE_PROGRAM_ANSWERS,
+    );
+    rows_only(inout context, in "helper-doc-json", in repo.as_str(), MIN_DOC_JSON_ANSWERS);
+}

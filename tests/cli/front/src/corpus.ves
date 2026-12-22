@@ -1,0 +1,438 @@
+// The cases over the corpus: every single-file source under the corpus roots,
+// the same with a syntax error appended, the package fixtures, the packages
+// with `.vsys` imports, and the option cases of data/options.txt.
+use @vesper-std/fs::{IoError, create_dir_all, exists, kind_file, metadata, write};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir, walk};
+
+use self::golden::{code_of, escape, find, found};
+use self::run::{Context, family_index, file_bytes, judge, plain_settle, problem, say};
+use self::text::{
+    byte,
+    decimal,
+    ends_with,
+    join,
+    join3,
+    join_words,
+    lines,
+    owned,
+    parent_of,
+    split_tabs,
+    split_words,
+};
+
+// Sources past this size are left out.
+const MAX_SOURCE_BYTES: u64 = 262144;
+// Appended to a source for its syntax-error case: an item that does not parse.
+const SYNTAX_ERROR: Str = "\nfn broken( {\n";
+// Where the syntax-error copies are, in the scratch directory.
+const BROKEN_DIR: Str = "broken";
+const SOURCE_SUFFIX: Str = ".ves";
+const MANIFEST: Str = "Loom.toml";
+// The word of a command template that stands for the source or package.
+const SUBJECT: Str = "{}";
+const SLASH: u8 = 47;
+const DASH: u8 = 45;
+const UNDERSCORE: u8 = 95;
+const OPTIONS_FAMILY: Str = "options";
+const VSYS_FAMILY: Str = "vsys-packages";
+// The floor on answered cases of this loop. Raise it as the compiler grows.
+const MIN_ANSWERED: u64 = 20916;
+
+pub struct Tally {
+    pub answered: u64,
+    pub declined: u64,
+    pub forge_answered: u64,
+}
+
+fn below(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+// The `.ves` files anywhere under `root`, relative to the repository.
+fn walk_sources(in repo: Str, in root: Str, inout found_sources: ChunkSeq[String])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let entries = walk(in below(in repo, in root).as_str());
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) != kind_file() {
+            continue;
+        }
+        if let Option::Some(relative) = entry_path(in entries, i) {
+            if ends_with(in relative.as_bytes(), in SOURCE_SUFFIX.as_bytes()) {
+                found_sources.push(below(in root, in relative.as_str()));
+            }
+        }
+    }
+}
+
+// Whether a directory at or above `relative`, below the repository, holds a
+// manifest.
+fn in_package(in repo: Str, in relative: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = relative.as_bytes();
+    for i in 0..bytes.len() {
+        if byte(in bytes, i) == SLASH {
+            let prefix = match String::from_utf8(in bytes[0..i]) {
+                Option::Some(prefix) => prefix,
+                Option::None => String::new(),
+            };
+            let manifest = below(in below(in repo, in prefix.as_str()).as_str(), in MANIFEST);
+            if exists(in manifest.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The `.ves` files anywhere under `root` of the repository.
+pub fn suite_sources(in repo: Str, in root: Str) -> ChunkSeq[String]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut sources = ChunkSeq::new[String]();
+    walk_sources(in repo, in root, inout sources);
+    sources
+}
+
+// Every single-file source under the corpus roots.
+pub fn corpus(in repo: Str) -> ChunkSeq[String] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut every = ChunkSeq::new[String]();
+    walk_sources(in repo, in "examples", inout every);
+    walk_sources(in repo, in "tests/fixtures", inout every);
+    let mut kept = ChunkSeq::new[String]();
+    for relative in every {
+        if in_package(in repo, in relative.as_str()) {
+            continue;
+        }
+        let facts = metadata(in below(in repo, in relative.as_str()).as_str());
+        if facts.size <= MAX_SOURCE_BYTES {
+            kept.push(owned(in relative.as_str()));
+        }
+    }
+    kept
+}
+
+// The `.ves` files directly under `directory` of the repository.
+pub fn fixture_sources(in repo: Str, in directory: Str) -> ChunkSeq[String]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut sources = ChunkSeq::new[String]();
+    let entries = list_dir(in below(in repo, in directory).as_str());
+    for i in 0..entry_count(in entries) {
+        if let Option::Some(name) = entry_path(in entries, i) {
+            if ends_with(in name.as_bytes(), in SOURCE_SUFFIX.as_bytes()) {
+                sources.push(below(in directory, in name.as_str()));
+            }
+        }
+    }
+    sources
+}
+
+fn package_dirs_of(in repo: Str, in root: Str, inout packages: ChunkSeq[String])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let entries = list_dir(in below(in repo, in root).as_str());
+    for i in 0..entry_count(in entries) {
+        if let Option::Some(name) = entry_path(in entries, i) {
+            let relative = below(in root, in name.as_str());
+            let manifest = below(in below(in repo, in relative.as_str()).as_str(), in MANIFEST);
+            if exists(in manifest.as_str()) {
+                packages.push(sink relative);
+            }
+        }
+    }
+}
+
+// The package fixtures.
+pub fn package_dirs(in repo: Str) -> ChunkSeq[String] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut packages = ChunkSeq::new[String]();
+    package_dirs_of(in repo, in "tests/fixtures/packages/reject", inout packages);
+    package_dirs_of(in repo, in "tests/fixtures/packages/accept", inout packages);
+    packages
+}
+
+// The words of a command template, with `subject` in its place.
+fn fill(in template: Str, in subject: Str) -> ChunkSeq[String] {
+    let mut words = ChunkSeq::new[String]();
+    for word in split_words(in template) {
+        if word.as_bytes().eq(in SUBJECT.as_bytes()) {
+            words.push(owned(in subject));
+        } else {
+            words.push(owned(in word.as_str()));
+        }
+    }
+    words
+}
+
+fn is_family_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == DASH
+}
+
+// The family of a command template: its words but the subject, each without
+// its leading dashes, joined by dashes, any other character written `_`.
+fn family_of(in template: Str) -> String {
+    let mut name = ChunkSeq::new[u8]();
+    for word in split_words(in template) {
+        if word.as_bytes().eq(in SUBJECT.as_bytes()) {
+            continue;
+        }
+        if !name.is_empty() {
+            name.push(DASH);
+        }
+        let bytes = word.as_bytes();
+        let mut leading = true;
+        for i in 0..bytes.len() {
+            let b = byte(in bytes, i);
+            if leading && b == DASH {
+                continue;
+            }
+            leading = false;
+            name.push(if is_family_byte(b) { b } else { UNDERSCORE });
+        }
+    }
+    match String::from_utf8(in name.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => String::new(),
+    }
+}
+
+// Whether the case `key` is recorded as succeeding.
+fn recorded_success(inout context: Context, in family: Str, in key: Str) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let index = family_index(inout context, in family);
+    let mut field = ChunkSeq::new[u8]();
+    escape(in key.as_bytes(), inout field);
+    let mut success = false;
+    match context.families.try_get_mut(index) {
+        Option::Some(entry) => {
+            let at = find(in entry, in field.as_slice());
+            if found(in entry, at) {
+                let status = code_of(in entry, at);
+                success = status == 0;
+            }
+        },
+        Option::None => (),
+    }
+    success
+}
+
+// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
+// equal-cost term other than the recorded one: their stdout may differ.
+fn is_optimizer_tie(in subject: Str) -> bool {
+    let mut tie = false;
+    for name in [
+        "examples/traits/shapes.ves",
+        "tests/fixtures/bounded_generics/nested.ves",
+        "tests/fixtures/native_handlers/shared_locals.ves",
+        "tests/fixtures/wide_literals.ves",
+    ] {
+        tie = tie || subject.as_bytes().eq(in name.as_bytes());
+    }
+    tie
+}
+
+fn is_optimized_hir(in template: Str) -> bool {
+    template.as_bytes().eq(in "emit {} --emit hir".as_bytes())
+}
+
+// Runs one case of the loop in `directory` and applies the rules no row
+// states: what may never be declined.
+fn main_case(
+    inout context: Context,
+    inout tally: Tally,
+    in family: Str,
+    in directory: Str,
+    in args: ChunkSeq[String],
+    status_only: bool,
+    valid_check: bool,
+) eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let key = join_words(in args);
+    let mut settle = plain_settle();
+    settle.status_only = status_only;
+    let judged = judge(inout context, in family, in key.as_str(), in directory, in args, in settle);
+    let command = match args.try_get(0) {
+        Option::Some(word) => owned(in word.as_str()),
+        Option::None => String::new(),
+    };
+    let forge = command.as_bytes().eq(in "forge".as_bytes());
+    if !judged.declined {
+        tally.answered = tally.answered +% 1;
+        if forge {
+            tally.forge_answered = tally.forge_answered +% 1;
+        }
+        return;
+    }
+    tally.declined = tally.declined +% 1;
+    if command.as_bytes().eq(in "doc".as_bytes()) {
+        problem(
+            inout context,
+            in join(in "declined a documentation case: ", in key.as_str()).as_str(),
+        );
+    }
+    if family.as_bytes().eq(in VSYS_FAMILY.as_bytes()) {
+        problem(
+            inout context,
+            in join(in "declined a package with .vsys libraries: ", in key.as_str()).as_str(),
+        );
+    }
+    if valid_check && recorded_success(inout context, in family, in key.as_str()) {
+        problem(inout context, in join(in "declined a valid program: ", in key.as_str()).as_str());
+    }
+}
+
+// The twenty commands of one source.
+fn source_cases(
+    inout context: Context,
+    inout tally: Tally,
+    in subject: Str,
+    in directory: Str,
+    in repo_source: bool,
+) eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    for template in [
+        "check {}",
+        "check {} --json",
+        "lint {}",
+        "lint --json {}",
+        "doc {}",
+        "doc --json {}",
+        "forge check {}",
+        "forge expand {}",
+        "forge lean {}",
+        "forge migrate {}",
+        "emit {} --emit cst",
+        "emit {} --emit hir",
+        "emit {} --emit hir --no-ast-opt",
+        "emit {} --emit ir",
+        "emit {} --emit ir --no-ast-opt",
+        "emit {} --emit ir --no-opt",
+        "emit {} --emit lean",
+        "emit {} --emit lean --no-ast-opt",
+        "emit {} --emit interface",
+        "emit {} --emit interface --package @demo/corpus",
+    ] {
+        let args = fill(in template, in subject);
+        let family = family_of(in template);
+        let plain_check = template.as_bytes().eq(in "check {}".as_bytes());
+        main_case(
+            inout context,
+            inout tally,
+            in family.as_str(),
+            in directory,
+            in args,
+            is_optimized_hir(in template) && is_optimizer_tie(in subject),
+            plain_check && repo_source,
+        );
+    }
+}
+
+// Writes `relative` of the repository with a syntax error appended, in the
+// scratch directory `into`.
+pub fn write_broken(in repo: Str, in scratch: Str, in into: Str, in relative: Str) -> String
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let copy = below(in into, in relative);
+    let target = below(in scratch, in copy.as_str());
+    create_dir_all(in parent_of(in target.as_str()).as_str());
+    let mut text = ChunkSeq::new[u8]();
+    if let Option::Some(original) = file_bytes(in below(in repo, in relative).as_str()) {
+        text.extend(in original.as_slice());
+    } else {
+        say(in join(in "cannot read ", in relative).as_str());
+    }
+    text.extend(in SYNTAX_ERROR.as_bytes());
+    write(in target.as_str(), in text.as_slice());
+    copy
+}
+
+fn package_cases(inout context: Context, inout tally: Tally, in package: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Ffi[StdProcess]] {
+    let repo = owned(in context.repo.as_str());
+    for template in [
+        "check {}",
+        "check {} --json",
+        "check {} --include-tests",
+        "emit {} --emit cst",
+        "emit {} --emit hir",
+        "emit {} --emit hir --no-ast-opt",
+        "emit {} --emit ir",
+        "emit {} --emit ir --no-ast-opt",
+    ] {
+        let args = fill(in template, in package);
+        let family = family_of(in template);
+        main_case(
+            inout context,
+            inout tally,
+            in family.as_str(),
+            in repo.as_str(),
+            in args,
+            false,
+            false,
+        );
+    }
+}
+
+// Every case of the loop.
+pub fn main_cases(inout context: Context, in options_file: Str) -> Tally
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut tally = Tally { answered: 0, declined: 0, forge_answered: 0 };
+    let repo = owned(in context.repo.as_str());
+    let scratch = owned(in context.scratch.as_str());
+    let sources = corpus(in repo.as_str());
+    for source in sources {
+        source_cases(inout context, inout tally, in source.as_str(), in repo.as_str(), true);
+    }
+    for source in sources {
+        let broken = write_broken(
+            in repo.as_str(),
+            in scratch.as_str(),
+            in BROKEN_DIR,
+            in source.as_str(),
+        );
+        source_cases(inout context, inout tally, in broken.as_str(), in scratch.as_str(), false);
+    }
+    for package in package_dirs(in repo.as_str()) {
+        package_cases(inout context, inout tally, in package.as_str());
+    }
+    // Repository packages that import `.vsys` libraries: their `check` must be
+    // answered.
+    for package in ["packages/vesper-driver-engines", "packages/vesper-std/fs"] {
+        for template in ["check {}", "check {} --json"] {
+            let args = fill(in template, in package);
+            main_case(
+                inout context,
+                inout tally,
+                in VSYS_FAMILY,
+                in repo.as_str(),
+                in args,
+                false,
+                false,
+            );
+        }
+    }
+    match file_bytes(in options_file) {
+        Option::Some(options) => {
+            for line in lines(in options.as_slice()) {
+                let mut args = ChunkSeq::new[String]();
+                if line.len() > 0 {
+                    args = split_tabs(in line.as_bytes());
+                }
+                main_case(
+                    inout context,
+                    inout tally,
+                    in OPTIONS_FAMILY,
+                    in repo.as_str(),
+                    in args,
+                    false,
+                    false,
+                );
+            }
+        },
+        Option::None =>
+            problem(inout context, in join(in "cannot read ", in options_file).as_str()),
+    }
+    let mut summary = decimal(tally.answered);
+    summary.push_str(in " answered, ");
+    summary.push_str(in decimal(tally.declined).as_str());
+    summary.push_str(in " declined, over ");
+    summary.push_str(in decimal(sources.len() *% 2).as_str());
+    summary.push_str(in " sources");
+    say(in summary.as_str());
+    if tally.answered < MIN_ANSWERED {
+        problem(inout context, in "fewer cases answered than the floor");
+    }
+    tally
+}

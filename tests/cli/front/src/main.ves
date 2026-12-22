@@ -1,0 +1,252 @@
+// Compares the compiler named by $VESPER with the answers of data/answers over
+// the corpus of the repository $VESPER_REPO (see data/README.md). With
+// VESPER_GOLDEN_BLESS=1 it writes the answers that differ instead. With
+// $VESPER_NATIVE_COMPILER it checks Stage 2's native objects, after the corpus
+// or, when $VESPER is not set, alone.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, create_dir_all, kind_file, read, write};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+use self::calls::check_call_modes;
+use self::components::check_components;
+use self::corpus::main_cases;
+use self::front_tables::check_front_tables;
+use self::golden::{save, unseen};
+use self::helpers::run_helpers;
+use self::listed::check_listed;
+use self::native_objects::check_native_objects;
+use self::package_lint::check_package_lint;
+use self::repository::check_repository;
+use self::routes::{check_decline_test, check_lean_variants, check_routes};
+use self::run::{Context, answered, at_least, family_index, problem, say};
+use self::text::{decimal, ends_with, join, join3, owned, parent_of, text_of};
+use self::tools::{check_tool_facts, check_tool_facts_top};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const BLESS_VARIABLE: Str = "VESPER_GOLDEN_BLESS";
+const NATIVE_VARIABLE: Str = "VESPER_NATIVE_COMPILER";
+const NATIVE_DIRECTORY: Str = "native-objects";
+const ANSWERS_DIRECTORY: Str = "answers";
+const DATA_DIRECTORY: Str = "tests/cli/front/data";
+const SCRATCH_PARENT: Str = "/tmp";
+// The ending that keeps an input of data/scratch away from `vesper fmt` and
+// the linters; the copy in the scratch directory is without it.
+const INPUT_SUFFIX: Str = ".in";
+const ANSWERS_SUFFIX: Str = ".golden";
+// The forge cases answered, over the corpus and the two helper families.
+const MIN_FORGE_ANSWERS: u64 = 6101;
+const EXIT_MATCHED: u64 = 0;
+const EXIT_DIFFERED: u64 = 1;
+
+fn under(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+// Copies one input of data/scratch, `relative` below `from`, under `into`.
+fn copy_input(in from: Str, in into: Str, in relative: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = relative.as_bytes();
+    if !ends_with(in bytes, in INPUT_SUFFIX.as_bytes()) {
+        return;
+    }
+    let stem = text_of(in bytes[0..(bytes.len() -% INPUT_SUFFIX.len())]);
+    let target = under(in into, in stem.as_str());
+    create_dir_all(in parent_of(in target.as_str()).as_str());
+    let source = under(in from, in relative);
+    let data = read(in source.as_str());
+    write(in target.as_str(), in data.as_slice());
+}
+
+// Copies every input of data/scratch into the scratch directory.
+fn copy_inputs(in from: Str, in into: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let entries = walk(in from);
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) != kind_file() {
+            continue;
+        }
+        if let Option::Some(relative) = entry_path(in entries, i) {
+            copy_input(in from, in into, in relative.as_str());
+        }
+    }
+}
+
+// Ends the run of every case: saves a blessing run, and otherwise fails on a
+// row no case named.
+fn finish(inout context: Context) eff [Ffi[StdFs], Fail[IoError]] {
+    let blessing = context.blessing;
+    let answers = owned(in context.answers.as_str());
+    // A file no case opened holds only rows of cases that are gone.
+    let files = walk(in answers.as_str());
+    for i in 0..entry_count(in files) {
+        if let Option::Some(file) = entry_path(in files, i) {
+            let bytes = file.as_bytes();
+            if ends_with(in bytes, in ANSWERS_SUFFIX.as_bytes()) {
+                let name = text_of(in bytes[0..(bytes.len() -% ANSWERS_SUFFIX.len())]);
+                family_index(inout context, in name.as_str());
+            }
+        }
+    }
+    let mut index: u64 = 0;
+    while index < context.families.len() {
+        let mut stale: u64 = 0;
+        let mut name = String::new();
+        match context.families.try_get_mut(index) {
+            Option::Some(entry) => {
+                stale = unseen(in entry);
+                name.push_str(in entry.name.as_str());
+                if blessing && (entry.changed > 0 || entry.added > 0 || stale > 0) {
+                    let file = under(
+                        in answers.as_str(),
+                        in join(in name.as_str(), in ANSWERS_SUFFIX).as_str(),
+                    );
+                    save(in entry, in file.as_str());
+                    let mut line = join(in name.as_str(), in ": ");
+                    line.push_str(in decimal(entry.changed).as_str());
+                    line.push_str(in " changed, ");
+                    line.push_str(in decimal(entry.added).as_str());
+                    line.push_str(in " new, ");
+                    line.push_str(in decimal(stale).as_str());
+                    line.push_str(in " removed");
+                    say(in line.as_str());
+                }
+            },
+            Option::None => (),
+        }
+        if !blessing && stale > 0 {
+            let mut line = join(in name.as_str(), in ": rows of cases that no longer exist: ");
+            line.push_str(in decimal(stale).as_str());
+            problem(inout context, in line.as_str());
+        }
+        index = index +% 1;
+    }
+}
+
+fn replay(inout context: Context, in data: Str)
+    eff [Ffi[DirectoryInput], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    copy_inputs(
+        in under(in data, in "scratch").as_str(),
+        in owned(in context.scratch.as_str()).as_str(),
+    );
+    run_helpers(inout context);
+    check_call_modes(inout context);
+    check_tool_facts(inout context);
+    check_tool_facts_top(inout context);
+    check_decline_test(inout context);
+    check_routes(inout context, in data);
+    check_lean_variants(inout context);
+    check_components(inout context, in data);
+    check_listed(inout context, in data);
+    check_repository(inout context, in data);
+    check_package_lint(inout context);
+    check_front_tables(inout context, in data);
+    let tally = main_cases(inout context, in under(in data, in "options.txt").as_str());
+    let inputs = answered(inout context, in "helper-forge-inputs");
+    let programs = answered(inout context, in "helper-forge-programs");
+    at_least(
+        inout context,
+        in "recorded forge comparisons",
+        tally.forge_answered +% inputs +% programs,
+        MIN_FORGE_ANSWERS,
+    );
+    finish(inout context);
+}
+
+// A line on standard error from `main`, where a failure to write it has no
+// one left to tell.
+fn report(in line: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        say(in line);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// The checks of Stage 2's native objects, with answers of their own.
+fn replay_native(inout context: Context, in data: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let native = under(in data, in NATIVE_DIRECTORY);
+    let mut objects = Context {
+        vesper: String::new(),
+        repo: owned(in context.repo.as_str()),
+        scratch: under(in context.scratch.as_str(), in NATIVE_DIRECTORY),
+        answers: under(in native.as_str(), in ANSWERS_DIRECTORY),
+        blessing: context.blessing,
+        families: ChunkSeq::new(),
+        problems: 0,
+    };
+    check_native_objects(inout objects, in native.as_str());
+    finish(inout objects);
+    context.problems = context.problems +% objects.problems;
+}
+
+pub fn main() -> u64 eff [Ffi[DirectoryInput], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let native = match var(in NATIVE_VARIABLE) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let vesper = match var(in COMPILER_VARIABLE) {
+        Option::Some(vesper) => vesper,
+        Option::None => {
+            if !native {
+                report(in "set VESPER to the compiler and VESPER_REPO to the repository");
+                return EXIT_DIFFERED;
+            }
+            String::new()
+        },
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => {
+            report(in "set VESPER_REPO to the repository");
+            return EXIT_DIFFERED;
+        },
+    };
+    let blessing = match var(in BLESS_VARIABLE) {
+        Option::Some(value) => !value.as_bytes().eq(in "0".as_bytes()),
+        Option::None => false,
+    };
+    let scratch_dir = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch_dir) => scratch_dir,
+        Result::Err(_) => {
+            report(in "cannot make a scratch directory");
+            return EXIT_DIFFERED;
+        },
+    };
+    let data = under(in repo.as_str(), in DATA_DIRECTORY);
+    let mut context = Context {
+        vesper: vesper,
+        repo: repo,
+        scratch: path(in scratch_dir),
+        answers: under(in data.as_str(), in ANSWERS_DIRECTORY),
+        blessing: blessing,
+        families: ChunkSeq::new(),
+        problems: 0,
+    };
+    let completed = handle Fail[IoError] in {
+        if context.vesper.len() > 0 {
+            replay(inout context, in data.as_str());
+        }
+        if native {
+            replay_native(inout context, in data.as_str());
+        }
+        true
+    } with {
+        return done => done,
+        raise(_, _) => false,
+    };
+    let _ = close(sink scratch_dir);
+    if !completed {
+        report(in "the replay stopped on an I/O error");
+        return EXIT_DIFFERED;
+    }
+    let mut line = decimal(context.problems);
+    line.push_str(in " problems");
+    report(in line.as_str());
+    if context.problems == 0 {
+        EXIT_MATCHED
+    } else {
+        EXIT_DIFFERED
+    }
+}

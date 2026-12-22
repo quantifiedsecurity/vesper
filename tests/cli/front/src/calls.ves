@@ -1,0 +1,330 @@
+// `migrate --call-modes FILE`, printing and with `--write`, of: the sources of
+// data/scratch/calls, each corpus file and each module of a copy of a package
+// fixture with the markers of its call arguments removed, and the handmade and
+// broken packages of data/scratch.
+use @vesper-std/fs::{IoError, create_dir_all, exists, kind_file, write};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
+
+use self::corpus::{corpus, package_dirs};
+use self::run::{Context, answered, at_least, file_bytes, judge_args, plain_settle, problem, say};
+use self::text::{
+    byte,
+    decimal,
+    ends_with,
+    is_digit,
+    join,
+    join3,
+    owned,
+    parent_of,
+    split_words,
+    starts_with_at,
+    text_of,
+};
+
+const FAMILY: Str = "helper-call-modes";
+// At least this many cases answer and change their source.
+const MIN_REWRITES: u64 = 20;
+// At least this many of them rewrite a module of a package.
+const MIN_PACKAGE_REWRITES: u64 = 3;
+const SOURCE_SUFFIX: Str = ".ves";
+const TARGET_DIRECTORY: Str = "target";
+const BROKEN_PACKAGES: u64 = 3;
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+const COMMA: u8 = 44;
+const CLOSE_PAREN: u8 = 41;
+const UNDERSCORE: u8 = 95;
+
+fn under(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+fn is_word(b: u8) -> bool {
+    is_digit(b) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == UNDERSCORE
+}
+
+// The length of the `inout ` or `sink ` keyword starting a word at `at`, or 0.
+fn marker_length(in source: Slice[u8], at: u64) -> u64 {
+    if at > 0 && is_word(byte(in source, at -% 1)) {
+        return 0;
+    }
+    for keyword in ["inout ", "sink "] {
+        if starts_with_at(in source, at, in keyword.as_bytes()) {
+            return keyword.len();
+        }
+    }
+    0
+}
+
+// `source` with the marker of each plain call argument removed: a name or
+// field path after the keyword, then `,` or `)` (a parameter's `:` keeps its
+// qualifier).
+fn without_markers(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut built = ChunkSeq::new[u8]();
+    let n = source.len();
+    let mut at: u64 = 0;
+    while at < n {
+        let length = marker_length(in source, at);
+        if length > 0 {
+            let mut end = at +% length;
+            while end < n && (is_word(byte(in source, end)) || byte(in source, end) == DOT) {
+                end = end +% 1;
+            }
+            let next = byte(in source, end);
+            if end > at +% length && (next == COMMA || next == CLOSE_PAREN) {
+                at = at +% length;
+                continue;
+            }
+        }
+        built.push(byte(in source, at));
+        at = at +% 1;
+    }
+    built
+}
+
+// The text of `path` with its markers removed, when there were any.
+fn stripped_source(in path: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    match file_bytes(in path) {
+        Option::Some(text) => {
+            if let Option::None = String::from_utf8(in text.as_slice()) {
+                return Option::None;
+            }
+            let stripped = without_markers(in text.as_slice());
+            if stripped.as_slice().eq(in text.as_slice()) {
+                Option::None
+            } else {
+                Option::Some(stripped)
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+// One source under `name` in the scratch directory, printing or with
+// `--write`; returns 1 when it answered and changed the source. The printing
+// run keeps what it printed in `printed`, and the writing run of the same
+// source has to write that. The file is left as it was found for the next run.
+fn call_case(
+    inout context: Context,
+    in name: Str,
+    in source: Slice[u8],
+    inout printed: ChunkSeq[u8],
+    rewrite: bool,
+) -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let scratch = owned(in context.scratch.as_str());
+    let file = under(in scratch.as_str(), in name);
+    create_dir_all(in parent_of(in file.as_str()).as_str());
+    write(in file.as_str(), in source);
+    let mut args = split_words(in "migrate --call-modes");
+    args.push(owned(in name));
+    let mut settle = plain_settle();
+    settle.hand_off = true;
+    if rewrite {
+        args.push(owned(in "--write"));
+        settle.output = owned(in file.as_str());
+        settle.writes = true;
+    }
+    let judged = judge_args(inout context, in FAMILY, in scratch.as_str(), in args, in settle);
+    let written = file_bytes(in file.as_str());
+    let file_after = file_bytes(in file.as_str());
+    write(in file.as_str(), in source);
+    if judged.declined || judged.code != 0 {
+        return 0;
+    }
+    if !rewrite {
+        printed.clear();
+        printed.extend(in judged.stdout.as_slice());
+    } else if !printed.is_empty() {
+        let same = match written {
+            Option::Some(bytes) => bytes.as_slice().eq(in printed.as_slice()),
+            Option::None => false,
+        };
+        if !same {
+            problem(
+                inout context,
+                in join(in "call modes: --write wrote other than it printed: ", in name).as_str(),
+            );
+        }
+    }
+    let changed = if rewrite {
+        match file_after {
+            Option::Some(bytes) => !bytes.as_slice().eq(in source),
+            Option::None => true,
+        }
+    } else {
+        !judged.stdout.as_slice().eq(in source)
+    };
+    if changed { 1 } else { 0 }
+}
+
+// Both forms of the case `stem` (without its `.ves`), the writing one named
+// `<stem>_w.ves`.
+fn both_cases(inout context: Context, in stem: Str, in source: Slice[u8]) -> u64
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let printing = join(in stem, in SOURCE_SUFFIX);
+    let writing = join3(in stem, in "_w", in SOURCE_SUFFIX);
+    let mut printed = ChunkSeq::new[u8]();
+    let first = call_case(inout context, in printing.as_str(), in source, inout printed, false);
+    first +% call_case(inout context, in writing.as_str(), in source, inout printed, true)
+}
+
+// Both forms of the module `name`, on the one file.
+fn module_cases(inout context: Context, in name: Str, in source: Slice[u8]) -> u64
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut printed = ChunkSeq::new[u8]();
+    let first = call_case(inout context, in name, in source, inout printed, false);
+    first +% call_case(inout context, in name, in source, inout printed, true)
+}
+
+// The `.ves` files below `directory`, relative to it.
+fn sources_below(in directory: Str) -> ChunkSeq[String] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut sources = ChunkSeq::new[String]();
+    let entries = walk(in directory);
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) != kind_file() {
+            continue;
+        }
+        if let Option::Some(relative) = entry_path(in entries, i) {
+            if ends_with(in relative.as_bytes(), in SOURCE_SUFFIX.as_bytes()) {
+                sources.push(owned(in relative.as_str()));
+            }
+        }
+    }
+    sources
+}
+
+fn in_target(in relative: Str) -> bool {
+    let bytes = relative.as_bytes();
+    let mut from: u64 = 0;
+    for i in 0..bytes.len() {
+        if byte(in bytes, i) == SLASH {
+            if bytes[from..i].eq(in TARGET_DIRECTORY.as_bytes()) {
+                return true;
+            }
+            from = i +% 1;
+        }
+    }
+    false
+}
+
+// Copies the files of the package `from` to `into`, without its `target`.
+fn copy_package(in from: Str, in into: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in into);
+    let entries = walk(in from);
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) != kind_file() {
+            continue;
+        }
+        if let Option::Some(relative) = entry_path(in entries, i) {
+            if in_target(in relative.as_str()) {
+                continue;
+            }
+            let target = under(in into, in relative.as_str());
+            create_dir_all(in parent_of(in target.as_str()).as_str());
+            if let Option::Some(bytes) = file_bytes(
+                in under(in from, in relative.as_str()).as_str()
+            ) {
+                write(in target.as_str(), in bytes.as_slice());
+            }
+        }
+    }
+}
+
+// `path` with every `/`, and with `dots` every `.`, written `_`.
+fn flattened(in path: Str, dots: bool) -> String {
+    let bytes = path.as_bytes();
+    let mut built = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        let b = byte(in bytes, i);
+        built.push(
+            if b == SLASH || (dots && b == DOT) {
+                UNDERSCORE
+            } else {
+                b
+            }
+        );
+    }
+    text_of(in built.as_slice())
+}
+
+// The modules of a package of data/scratch, as they are.
+fn static_package_cases(inout context: Context, in package: Str) -> u64
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let root = under(in context.scratch.as_str(), in package);
+    let mut rewrites: u64 = 0;
+    for relative in sources_below(in root.as_str()) {
+        let name = under(in package, in relative.as_str());
+        match file_bytes(in under(in root.as_str(), in relative.as_str()).as_str()) {
+            Option::Some(source) => {
+                rewrites = rewrites
+                    +% module_cases(inout context, in name.as_str(), in source.as_slice());
+            },
+            Option::None => (),
+        }
+    }
+    rewrites
+}
+
+pub fn check_call_modes(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let scratch = owned(in context.scratch.as_str());
+    let mut standalone: u64 = 0;
+    let mut builtin: u64 = 0;
+    loop {
+        let stem = join(in "calls/builtin", in decimal(builtin).as_str());
+        let file = under(in scratch.as_str(), in join(in stem.as_str(), in SOURCE_SUFFIX).as_str());
+        if !exists(in file.as_str()) {
+            break;
+        }
+        match file_bytes(in file.as_str()) {
+            Option::Some(source) => {
+                standalone = standalone
+                    +% both_cases(inout context, in stem.as_str(), in source.as_slice());
+            },
+            Option::None => (),
+        }
+        builtin = builtin +% 1;
+    }
+    for relative in corpus(in repo.as_str()) {
+        match stripped_source(in under(in repo.as_str(), in relative.as_str()).as_str()) {
+            Option::Some(source) => {
+                let stem = join(in "calls/", in flattened(in relative.as_str(), true).as_str());
+                standalone = standalone
+                    +% both_cases(inout context, in stem.as_str(), in source.as_slice());
+            },
+            Option::None => (),
+        }
+    }
+    let mut in_packages: u64 = 0;
+    for package in package_dirs(in repo.as_str()) {
+        let copy_name = join(in "call-package-", in flattened(in package.as_str(), false).as_str());
+        let copy = under(in scratch.as_str(), in copy_name.as_str());
+        copy_package(in under(in repo.as_str(), in package.as_str()).as_str(), in copy.as_str());
+        for relative in sources_below(in copy.as_str()) {
+            match stripped_source(in under(in copy.as_str(), in relative.as_str()).as_str()) {
+                Option::Some(source) => {
+                    let name = under(in copy_name.as_str(), in relative.as_str());
+                    in_packages = in_packages
+                        +% module_cases(inout context, in name.as_str(), in source.as_slice());
+                },
+                Option::None => (),
+            }
+        }
+    }
+    in_packages = in_packages +% static_package_cases(inout context, in "call-handmade");
+    for i in 0..BROKEN_PACKAGES {
+        let package = join(in "call-broken-", in decimal(i).as_str());
+        in_packages = in_packages +% static_package_cases(inout context, in package.as_str());
+    }
+    let mut summary = join(
+        in "migrate --call-modes: ",
+        in decimal(standalone +% in_packages).as_str(),
+    );
+    summary.push_str(in " rewrites, ");
+    summary.push_str(in decimal(in_packages).as_str());
+    summary.push_str(in " in packages");
+    say(in summary.as_str());
+    at_least(inout context, in "call-mode rewrites", standalone, MIN_REWRITES);
+    at_least(inout context, in "call-mode package rewrites", in_packages, MIN_PACKAGE_REWRITES);
+}

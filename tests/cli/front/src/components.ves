@@ -1,0 +1,558 @@
+// The WebAssembly components `vesper build` writes, run by the Wasmtime CLI that
+// $WASMTIME_BIN names: the steps of data/components/steps.txt, in order, in one
+// scratch directory.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, create_dir_all, exists, write};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-std/process::{cwd, inherit, stdin_stream, stdio};
+use @vesper-test/blackbox::{
+    BlackBoxProc,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    end_input,
+    finish,
+    poll,
+    prepare,
+    start,
+    start_piped,
+    write_bytes,
+};
+
+use self::run::{Context, file_bytes, problem, remove_if_there, say, spawn};
+use self::text::{
+    byte,
+    contains,
+    join,
+    join3,
+    lines,
+    owned,
+    parent_of,
+    replace_all,
+    split_tabs,
+    split_words,
+    starts_with,
+    text_of,
+};
+
+const STDIN_DESCRIPTOR: i32 = 0;
+const RUNTIME_VARIABLE: Str = "WASMTIME_BIN";
+const COMPONENTS_DIRECTORY: Str = "components";
+const ARTIFACT: Str = "app.wasm";
+const PROGRAM: Str = "program.ves";
+const OTHER_PROGRAM: Str = "other.ves";
+const INPUT_SUFFIX: Str = ".in";
+const REPO_TOKEN: Str = "$REPO";
+// The names `vesper build` stages an artifact under before it publishes it.
+const STAGING_PREFIX: Str = ".vst-";
+const TIMEOUT_MS: u64 = 600000;
+const CAPTURE_BYTES: u64 = 1048576;
+const INPUT_WAIT_MS: u64 = 60000;
+// How long a guest with a deadline of its own gets before its input is closed.
+const PIPE_DEADLINE_MS: u64 = 10000;
+const HEX_DIGIT_ZERO: u8 = 48;
+const HEX_DIGIT_NINE: u8 = 57;
+const HEX_LETTER_A: u8 = 97;
+const HEX_LETTER_VALUE: u8 = 10;
+const HEX_BASE: u8 = 16;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+
+struct Stage {
+    directory: String,
+    files: String,
+    repo: String,
+    vesper: String,
+    runtime: String,
+}
+
+fn below(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+fn nibble(digit: u8) -> u8 {
+    if digit <= HEX_DIGIT_NINE {
+        digit -% HEX_DIGIT_ZERO
+    } else {
+        digit -% HEX_LETTER_A +% HEX_LETTER_VALUE
+    }
+}
+
+fn unhex(in text: Str) -> ChunkSeq[u8] {
+    let bytes = text.as_bytes();
+    let mut built = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at +% 1 < bytes.len() {
+        built.push(nibble(byte(in bytes, at)) *% HEX_BASE +% nibble(byte(in bytes, at +% 1)));
+        at = at +% 2;
+    }
+    built
+}
+
+fn field(in fields: ChunkSeq[String], at: u64) -> String {
+    match fields.try_get(at) {
+        Option::Some(word) => owned(in word.as_str()),
+        Option::None => String::new(),
+    }
+}
+
+// The bytes of the data file `stem`, with the repository written in.
+fn part(inout context: Context, in stage: Stage, in stem: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let path = below(in stage.files.as_str(), in join(in stem, in INPUT_SUFFIX).as_str());
+    let mut data = ChunkSeq::new[u8]();
+    match file_bytes(in path.as_str()) {
+        Option::Some(found) => {
+            let written = replace_all(
+                in found.as_slice(),
+                in REPO_TOKEN.as_bytes(),
+                in stage.repo.as_bytes(),
+            );
+            data.extend(in written.as_slice());
+        },
+        Option::None =>
+            problem(inout context, in join(in "cannot read ", in path.as_str()).as_str()),
+    }
+    data
+}
+
+fn put(inout context: Context, in stage: Stage, in name: Str, in stem: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let data = part(inout context, in stage, in stem);
+    let target = below(in stage.directory.as_str(), in name);
+    create_dir_all(in parent_of(in target.as_str()).as_str());
+    write(in target.as_str(), in data.as_slice());
+}
+
+// The bytes of a file of the stage, empty when there is none.
+fn staged(in stage: Stage, in name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let path = below(in stage.directory.as_str(), in name);
+    match file_bytes(in path.as_str()) {
+        Option::Some(data) => data,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn build_args(in target: Str, in input: Str) -> ChunkSeq[String] {
+    let mut args = ChunkSeq::new[String]();
+    args.push(owned(in "build"));
+    args.push(owned(in "--target"));
+    args.push(owned(in target));
+    args.push(owned(in input));
+    args.push(owned(in "-o"));
+    args.push(owned(in ARTIFACT));
+    args
+}
+
+struct Compiled {
+    ran: bool,
+    code: u64,
+    stderr: ChunkSeq[u8],
+}
+
+fn compile(in stage: Stage, in target: Str, in input: Str) -> Compiled
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let environment = ChunkSeq::new[String]();
+    match spawn(
+        in stage.vesper.as_str(),
+        in stage.directory.as_str(),
+        in stage.directory.as_str(),
+        in build_args(in target, in input),
+        in environment,
+    ) {
+        Option::Some(answer) => {
+            let mut stderr = ChunkSeq::new[u8]();
+            stderr.extend(in answer.stderr.as_slice());
+            Compiled { ran: true, code: answer.code, stderr: stderr }
+        },
+        Option::None => Compiled { ran: false, code: 1, stderr: ChunkSeq::new[u8]() },
+    }
+}
+
+fn build(inout context: Context, in stage: Stage, in target: Str, in input: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let built = compile(in stage, in target, in input);
+    if !built.ran || built.code != 0 {
+        let mut line = join(in "build failed: ", in input);
+        line.push_str(in "\n  ");
+        line.push_str(in text_of(in built.stderr.as_slice()).as_str());
+        problem(inout context, in line.as_str());
+    }
+}
+
+// Starts Wasmtime on the artifact with `flags` and, unless empty, the call. Its
+// input is a pipe, or with `inherited` this program's descriptor 0.
+fn start_runtime(
+    in stage: Stage,
+    in flags: Str,
+    in call: Str,
+    inherited: bool,
+) -> Option[BlackBoxProc] eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in stage.runtime.as_str(), in stage.directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    cwd(inout spec.process, in stage.directory.as_str());
+    let mut good = add_arg(inout spec, in "run") == Result::Ok(());
+    if flags.len() > 0 {
+        for flag in split_words(in flags) {
+            good = good && add_arg(inout spec, in flag.as_str()) == Result::Ok(());
+        }
+    }
+    if call.len() > 0 {
+        good = good && add_arg(inout spec, in "--invoke") == Result::Ok(());
+        good = good && add_arg(inout spec, in call) == Result::Ok(());
+    }
+    good = good && add_arg(inout spec, in ARTIFACT) == Result::Ok(());
+    if !good {
+        discard(sink spec);
+        return Option::None;
+    }
+    if inherited {
+        stdio(inout spec.process, stdin_stream(), inherit());
+    }
+    let started = if inherited {
+        start(sink spec)
+    } else {
+        start_piped(sink spec)
+    };
+    match started {
+        Result::Ok(proc) => Option::Some(proc),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn trimmed(in data: Slice[u8]) -> String {
+    let mut end = data.len();
+    while end > 0 && (byte(in data, end -% 1) == LINE_FEED || byte(in data, end -% 1) == SPACE) {
+        end = end -% 1;
+    }
+    text_of(in data[0..end])
+}
+
+// Fails unless the process exited with success and printed `expected`.
+fn settle(inout context: Context, sink proc: BlackBoxProc, in what: Str, in expected: Str)
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    match finish(sink proc) {
+        Result::Ok(captured) => {
+            let succeeded = match captured.completion {
+                Completion::Exited(status) => status.exited && status.code == 0,
+                _ => false,
+            };
+            let printed = trimmed(in captured.stdout_bytes.as_slice());
+            if !succeeded || !printed.as_bytes().eq(in expected.as_bytes()) {
+                let mut line = join(in what, in ": printed ");
+                line.push_str(in printed.as_str());
+                line.push_str(in ", expected ");
+                line.push_str(in expected);
+                line.push_str(in "\n  ");
+                line.push_str(in text_of(in captured.stderr_bytes.as_slice()).as_str());
+                problem(inout context, in line.as_str());
+            }
+        },
+        Result::Err(_) => problem(inout context, in join(in what, in ": did not finish").as_str()),
+    }
+}
+
+fn run_step(
+    inout context: Context,
+    in stage: Stage,
+    in flags: Str,
+    in call: Str,
+    in input: Str,
+    in expected: Str,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let what = join3(in flags, in " ", in call);
+    let mut proc = match start_runtime(in stage, in flags, in call, false) {
+        Option::Some(proc) => proc,
+        Option::None => {
+            problem(inout context, in join(in "did not run: ", in what.as_str()).as_str());
+            return;
+        },
+    };
+    let bytes = unhex(in input);
+    if bytes.len() > 0 {
+        // A guest may exit before it reads all of its input.
+        let _ = write_bytes(inout proc, in bytes.as_slice(), INPUT_WAIT_MS);
+    }
+    end_input(inout proc);
+    settle(inout context, sink proc, in what.as_str(), in expected);
+}
+
+// A guest that waits for input with a deadline answers while the pipe is still
+// open and holds nothing.
+fn open_pipe(inout context: Context, in stage: Stage, in flags: Str, in call: Str, in expected: Str)
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let what = join(in "open pipe ", in call);
+    let mut proc = match start_runtime(in stage, in flags, in call, false) {
+        Option::Some(proc) => proc,
+        Option::None => {
+            problem(inout context, in join(in "did not run: ", in what.as_str()).as_str());
+            return;
+        },
+    };
+    let ended = match poll(inout proc, PIPE_DEADLINE_MS) {
+        Result::Ok(status) => status.is_some(),
+        Result::Err(_) => false,
+    };
+    if !ended {
+        problem(inout context, in join(in what.as_str(), in ": still waiting for input").as_str());
+    }
+    end_input(inout proc);
+    settle(inout context, sink proc, in what.as_str(), in expected);
+}
+
+// A guest whose input is a directory, which every read refuses, reports the
+// failed stream and still exits cleanly. The directory takes the place of this
+// program's own descriptor 0, which nothing else reads: with 0 closed, `open`
+// answers 0.
+fn directory_input(
+    inout context: Context,
+    in stage: Stage,
+    in flags: Str,
+    in call: Str,
+    in expected: Str,
+) eff [Ffi[DirectoryInput], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let what = join(in "directory as input ", in call);
+    let _ = DirectoryInput::close(STDIN_DESCRIPTOR);
+    let placed = match DirectoryInput::open(
+        in stage.directory.as_bytes(),
+        DirectoryInput::O_RDONLY,
+    ) {
+        Result::Ok(descriptor) => descriptor == STDIN_DESCRIPTOR,
+        Result::Err(_) => false,
+    };
+    if !placed {
+        problem(
+            inout context,
+            in join(in what.as_str(), in ": cannot open it as descriptor 0").as_str(),
+        );
+        return;
+    }
+    match start_runtime(in stage, in flags, in call, true) {
+        Option::Some(proc) => settle(inout context, sink proc, in what.as_str(), in expected),
+        Option::None =>
+            problem(inout context, in join(in "did not run: ", in what.as_str()).as_str()),
+    }
+}
+
+fn compile_process(in stage: Stage, in input: Str, in target: Str) -> Option[BlackBoxProc]
+    eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in stage.vesper.as_str(), in stage.directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    cwd(inout spec.process, in stage.directory.as_str());
+    let mut good = true;
+    for arg in build_args(in target, in input) {
+        good = good && add_arg(inout spec, in arg.as_str()) == Result::Ok(());
+    }
+    if !good {
+        discard(sink spec);
+        return Option::None;
+    }
+    match start(sink spec) {
+        Result::Ok(proc) => Option::Some(proc),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn joined(inout context: Context, sink proc: Option[BlackBoxProc])
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    match proc {
+        Option::Some(running) => match finish(sink running) {
+            Result::Ok(captured) => {
+                let succeeded = match captured.completion {
+                    Completion::Exited(status) => status.exited && status.code == 0,
+                    _ => false,
+                };
+                if !succeeded {
+                    problem(inout context, in "a concurrent build failed");
+                }
+            },
+            Result::Err(_) => problem(inout context, in "a concurrent build did not finish"),
+        },
+        Option::None => problem(inout context, in "a concurrent build did not start"),
+    }
+}
+
+// Two builds that publish to the same destination at once each leave a whole
+// component there, and no staging file.
+fn race(inout context: Context, in stage: Stage, in target: Str, in stem: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(inout context, in stage, in OTHER_PROGRAM, in stem);
+    let original = staged(in stage, in ARTIFACT);
+    build(inout context, in stage, in target, in OTHER_PROGRAM);
+    let other = staged(in stage, in ARTIFACT);
+    if original.as_slice().eq(in other.as_slice()) {
+        problem(inout context, in "two different programs built the same component");
+    }
+    let first = compile_process(in stage, in OTHER_PROGRAM, in target);
+    let second = compile_process(in stage, in PROGRAM, in target);
+    joined(inout context, sink first);
+    joined(inout context, sink second);
+    let published = staged(in stage, in ARTIFACT);
+    if !published.as_slice().eq(in original.as_slice())
+        && !published.as_slice().eq(in other.as_slice())
+    {
+        problem(inout context, in "concurrent builds left a component that neither wrote");
+    }
+    let entries = list_dir(in stage.directory.as_str());
+    for i in 0..entry_count(in entries) {
+        if let Option::Some(name) = entry_path(in entries, i) {
+            if starts_with(in name.as_bytes(), in STAGING_PREFIX.as_bytes()) {
+                problem(
+                    inout context,
+                    in join(in "staging file left behind: ", in name.as_str()).as_str(),
+                );
+            }
+        }
+    }
+}
+
+fn refuse(inout context: Context, in stage: Stage, in target: Str, in input: Str, in wanted: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let before = staged(in stage, in ARTIFACT);
+    let built = compile(in stage, in target, in input);
+    if !built.ran
+        || built.code == 0
+        || !contains(in built.stderr.as_slice(), in wanted.as_bytes())
+    {
+        let mut line = join3(in input, in ": expected a refusal with ", in wanted);
+        line.push_str(in "\n  ");
+        line.push_str(in text_of(in built.stderr.as_slice()).as_str());
+        problem(inout context, in line.as_str());
+    }
+    let after = staged(in stage, in ARTIFACT);
+    if !before.as_slice().eq(in after.as_slice()) {
+        problem(
+            inout context,
+            in join(in input, in ": a refused build changed the artifact").as_str(),
+        );
+    }
+}
+
+fn step(inout context: Context, in stage: Stage, in line: Str)
+    eff [Ffi[DirectoryInput], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let fields = split_tabs(in line.as_bytes());
+    let kind = field(in fields, 0);
+    let first = field(in fields, 1);
+    let second = field(in fields, 2);
+    let word = kind.as_bytes();
+    if word.eq(in "put".as_bytes()) {
+        put(inout context, in stage, in first.as_str(), in second.as_str());
+    } else if word.eq(in "remove".as_bytes()) {
+        remove_if_there(in below(in stage.directory.as_str(), in first.as_str()).as_str());
+    } else if word.eq(in "build".as_bytes()) {
+        put(inout context, in stage, in PROGRAM, in second.as_str());
+        build(inout context, in stage, in first.as_str(), in PROGRAM);
+    } else if word.eq(in "compile".as_bytes()) {
+        build(inout context, in stage, in first.as_str(), in second.as_str());
+    } else if word.eq(in "refuse".as_bytes()) {
+        refuse(
+            inout context,
+            in stage,
+            in first.as_str(),
+            in second.as_str(),
+            in field(in fields, 3).as_str(),
+        );
+    } else if word.eq(in "race".as_bytes()) {
+        race(inout context, in stage, in first.as_str(), in second.as_str());
+    } else if word.eq(in "run".as_bytes()) {
+        run_step(
+            inout context,
+            in stage,
+            in first.as_str(),
+            in second.as_str(),
+            in field(in fields, 3).as_str(),
+            in field(in fields, 4).as_str(),
+        );
+    } else if word.eq(in "open-pipe".as_bytes()) {
+        open_pipe(
+            inout context,
+            in stage,
+            in first.as_str(),
+            in second.as_str(),
+            in field(in fields, 3).as_str(),
+        );
+    } else if word.eq(in "directory-input".as_bytes()) {
+        directory_input(
+            inout context,
+            in stage,
+            in first.as_str(),
+            in second.as_str(),
+            in field(in fields, 3).as_str(),
+        );
+    } else if word.eq(in "same".as_bytes()) {
+        let wanted = part(inout context, in stage, in second.as_str());
+        let found = staged(in stage, in first.as_str());
+        if !found.as_slice().eq(in wanted.as_slice()) {
+            problem(
+                inout context,
+                in join(in first.as_str(), in ": another writer's file changed").as_str(),
+            );
+        }
+    } else if word.eq(in "holds-file".as_bytes()) {
+        let wanted = unhex(in second.as_str());
+        let found = staged(in stage, in first.as_str());
+        if !found.as_slice().eq(in wanted.as_slice()) {
+            problem(
+                inout context,
+                in join(in first.as_str(), in ": not what the guest wrote").as_str(),
+            );
+        }
+    } else if word.eq(in "absent".as_bytes()) {
+        if exists(in below(in stage.directory.as_str(), in first.as_str()).as_str()) {
+            problem(inout context, in join(in first.as_str(), in ": should not exist").as_str());
+        }
+    } else if word.eq(in "holds".as_bytes()) {
+        if !contains(in staged(in stage, in ARTIFACT).as_slice(), in first.as_bytes()) {
+            problem(
+                inout context,
+                in join(in "the component does not import ", in first.as_str()).as_str(),
+            );
+        }
+    } else if word.eq(in "lacks".as_bytes()) {
+        if contains(in staged(in stage, in ARTIFACT).as_slice(), in first.as_bytes()) {
+            problem(
+                inout context,
+                in join(in "the component imports ", in first.as_str()).as_str(),
+            );
+        }
+    } else {
+        problem(inout context, in join(in "unknown step: ", in line).as_str());
+    }
+}
+
+pub fn check_components(inout context: Context, in data: Str)
+    eff [Ffi[DirectoryInput], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let runtime = match var(in RUNTIME_VARIABLE) {
+        Option::Some(runtime) => runtime,
+        Option::None => {
+            say(in "components: skipped, set WASMTIME_BIN to run them");
+            return;
+        },
+    };
+    let components = below(in data, in COMPONENTS_DIRECTORY);
+    let stage = Stage {
+        directory: below(in context.scratch.as_str(), in COMPONENTS_DIRECTORY),
+        files: below(in components.as_str(), in "files"),
+        repo: owned(in context.repo.as_str()),
+        vesper: owned(in context.vesper.as_str()),
+        runtime: runtime,
+    };
+    create_dir_all(in stage.directory.as_str());
+    let steps = below(in components.as_str(), in "steps.txt");
+    match file_bytes(in steps.as_str()) {
+        Option::Some(rows) => {
+            for row in lines(in rows.as_slice()) {
+                step(inout context, in stage, in row.as_str());
+            }
+        },
+        Option::None =>
+            problem(inout context, in join(in "cannot read ", in steps.as_str()).as_str()),
+    }
+}

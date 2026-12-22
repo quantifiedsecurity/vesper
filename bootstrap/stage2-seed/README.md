@@ -26,9 +26,9 @@ arguments for the full list of subcommands. On Windows, use
 [`scripts/windows/bootstrap-stage2.ps1`](../../scripts/windows/bootstrap-stage2.ps1)
 with the same subcommands under PowerShell 7.
 
-## The Stage 2 gate
+## The Stage 2 fixed point
 
-The gate (`crates/vesper-stage2-gate`) builds a chain from the seed:
+`aspect acceptance test-stage2-fixed-point` builds a chain from the seed:
 
 1. The seed builds stage A from the current sources.
 2. If A equals the seed, the seed is current and rebuilds itself.
@@ -39,7 +39,7 @@ A stale seed is not an error: it only has to build the current sources.
 
 ## Refreshing the seed
 
-Refresh the seed when the gate reports it stale and the extra two builds
+Refresh the seed when the fixed-point check reports it stale and the extra two builds
 start to matter, or when Stage 2 uses a feature the seed cannot compile:
 
 ```sh
@@ -54,7 +54,7 @@ The task runs the same chain under the pinned Wasmtime CLI and replaces
 A compiler's heap size is fixed when it is built. A seed built with the
 default heap (65,535 pages, just under 4 GiB) can compile only what fits in
 4 GiB; Stage 2 reports a failed grow as a bare `unreachable` trap. So every
-stage of the chain, in the gate and in `refresh-seed`, is built with
+stage of the chain, in the fixed-point check and in `refresh-seed`, is built with
 `VESPER_STAGE2_HEAP_PAGES=262144`, the 64-bit heap that `//:stage2_compiler`
 also uses. A refreshed seed has that heap.
 

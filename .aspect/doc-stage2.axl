@@ -9,9 +9,6 @@ _AUDIT = _FIXTURES + "audit.json"
 _ARTIFACT = "abc"  # Synthetic CAS fixture, independent of --replay.
 _OBJECT = "7a85f269d1b65b8db51fd07602b7a78aed0ab5087f3d426bbaefeed2a69d3774"
 _WASI_WORK = "/out"
-_CLI_OPTIONS = "options"
-_CLI_HELPERS = "helper-doc-json"
-_SYNTAX_ERROR = "\nfn broken( {\n"
 # The native x86-64 leaf pays for the return address. A caller also
 # aligns the stack. AArch64 saves 16 registers and LR, aligned to 16
 # bytes, only when the function calls another function.
@@ -79,77 +76,10 @@ def _replay(ctx, h, work, directory, lean, proof, reference):
     fs.write(work + "/verified/objects/v1/artifact/blob/" + digest[:2] + "/" + digest, "!" * linked["certificates"][0]["bytes"])
     _doc(ctx, h, [_PACKAGE, "--json"] + audit + ["--olean-store", directory + "/verified"], invalid = True)
 
-def _helper_sources(text):
-    """Read cli_front's small table of (name, source) string literals."""
-    body = text.split("const DOC_JSON_SOURCES:")[1].split("= &[")[1].split("\n];")[0]
-    sources = {}
-    record = ""
-    for line in body.splitlines():
-        record += line.strip()
-        if not record.endswith("),"):
-            continue
-        _require(record.startswith("("), "Unrecognized DOC_JSON_SOURCES row")
-        # The fixture uses one Rust Unicode escape. Reject unknown syntax
-        # through the JSON decoder instead of silently dropping test cases.
-        fields = record[1:-2].removesuffix(",").replace("\\u{e9}", "\\u00e9")
-        name, source = json.decode("[" + fields + "]")
-        _require(name not in sources, "Duplicate doc helper " + name)
-        sources[name] = source
-        record = ""
-    _require(not record and sources, "Incomplete DOC_JSON_SOURCES")
-    return sources
-
-def _compare(ctx, h, work, directory, reference):
-    """Use recorded arguments and exits with an independent Rust reference CLI."""
-    _require(reference != h.binary, "The documentation reference must be a distinct executable")
-    fs = ctx.std.fs
-    base = h.root + "/crates/vesper-stage2-gate/"
-    sources = _helper_sources(fs.read_to_string(base + "tests/cli_front.rs"))
-    for name, source in sources.items():
-        fs.write(work + "/" + name + ".ves", source)
-    total = 0
-    for family in [_CLI_HELPERS, "doc-json", "doc", _CLI_OPTIONS]:
-        cases = fs.read_to_string(base + "goldens/cli_front/" + family + ".answers")
-        checked = 0
-        for row in cases.splitlines():
-            if not row or row.startswith("#"):
-                continue
-            if family == _CLI_OPTIONS and not row.startswith("doc "):
-                continue
-            case, code, _, _ = row.split("\t")
-            argv = case.split(" ")
-            _require(argv[0] == "doc" and (family == _CLI_OPTIONS or argv[1:-1] in [[], ["--json"]]), "Unexpected case " + case)
-            path = argv[-1]
-            if path.startswith("$DIR/doc-json/"):
-                path = path.removeprefix("$DIR/doc-json/")
-            elif path.startswith("broken/"):
-                source = fs.read_to_string(h.root + "/" + path.removeprefix("broken/"))
-                path = "broken.ves"
-                fs.write(work + "/" + path, source + _SYNTAX_ERROR)
-            else:
-                path = None
-            host = argv if path == None else argv[:-1] + [work + "/" + path]
-            guest = argv if path == None else argv[:-1] + [directory + "/" + path]
-            expected = command(ctx, reference, host, h.root, _REFERENCE_ENV).stdout("piped").stderr("piped").spawn().wait_with_output()
-            actual = command(ctx, h.binary, h.prefix + guest, h.root).stdout("piped").stderr("piped").spawn().wait_with_output()
-            _require("vesper: declined" not in actual.stderr and "not available in the Rust-free vesper" not in actual.stderr, "Decline for " + case)
-            _require(str(expected.status.code) == code and expected.status.code == actual.status.code, "Exit mismatch for " + case)
-            _require(actual.stdout == expected.stdout and actual.stderr == expected.stderr, "Output mismatch for " + case)
-            checked += 1
-        _require(checked > 0, "Empty doc corpus " + family)
-        _require(family != _CLI_HELPERS or checked == 2 * len(sources), "Incomplete doc helpers")
-        ctx.std.io.stdout.write("%s matched %d cases\n" % (family, checked))
-        total += checked
-    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % total)
-
 def _check(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     work = scratch_dir(ctx, "doc-stage2")
     options = ctx.args.tool_args
-    peer = None
-    if len(options) >= 4 and options[-2] == "--compare":
-        peer = root_path(root, options[-1])
-        options = options[:-2]
     real = []
     if len(options) == 6 and options[2] == "--replay":
         real = [root_path(root, p) for p in options[3:]]
@@ -170,8 +100,6 @@ def _check(ctx: TaskContext) -> int:
 
     h = struct(binary = binary, prefix = prefix, root = root)
     fs = ctx.std.fs
-    if peer:
-        _compare(ctx, h, work, directory, peer)
     if real:
         _replay(ctx, h, work, directory, real[0], real[1], real[2])
     _require("Usage: vesper doc" in _doc(ctx, h, ["--help"]), "No doc help")
@@ -347,9 +275,6 @@ fn sum(in pair: Pair) -> u64 eff [Realtime] { wrapping_add(pair.left, pair.right
         expected = leaf_bytes + 2 * caller_bytes
         target = arch + "-unknown-linux-gnu"
         report = _doc(ctx, h, realtime + [target, "--json"])
-        if peer:
-            reference = capture(ctx, peer, ["doc", work + "/rt/src/dsp.ves"] + realtime[1:] + [target, "--json"], root, _REFERENCE_ENV)
-            _require(report == reference, "Standalone WCSD report differs on " + arch)
         measured = decode_object(report)
         caps = {item["item"]: item for item in measured["capabilities"]["items"]}
         _require(caps["leaf"]["wcsd_stack"]["worst_case_bytes"] == leaf_bytes, "Wrong leaf frame on " + arch)
@@ -483,40 +408,5 @@ check_doc_stage2 = task(
     group = ["acceptance"],
     summary = "Check Stage 2 alias footprints, linked packages, audit evidence and offline HTML",
     implementation = _check,
-    args = {"tool_args": args.trailing_var_args(description = "Pass -- --binary <vesper> or -- --wasm <WASI entry point>. Use --trusted-precompiled only with locally compiled Wasmtime artifacts. Append --replay LEAN NATIVE_STAGE2_PROOF_CLI NATIVE_REFERENCE for kernel and CAS checks. Append --compare NATIVE_REFERENCE last to compare all cli_front doc cases.")},
-)
-
-def _command_gate(ctx: TaskContext) -> int:
-    """Run the native command gate against a separately built Rust reference."""
-    _require(len(ctx.args.tool_args) == 2, "Supply the pre-switch Rust and Stage 2 executable paths")
-    root = ctx.std.env.aspect_root_dir()
-    reference, candidate = [root_path(ctx.std.env.current_dir(), path) for path in ctx.args.tool_args]
-    examples = "crates/vesper-cli-tests/fixtures/doc/examples/"
-    source = examples + "api.ves"
-    workloads = [
-        ("file-html", [source]),
-        ("file-json", [source, "--json"]),
-        ("package-json", [examples + "package", "--json"]),
-    ]
-    config = scratch_dir(ctx, "doc-command") + "/gate.json"
-    ctx.std.fs.write(config, json.encode({
-        "lane": "SH5-15",
-        "native": False,  # Both executables are already built.
-        "tests": [{"run": ["aspect", "acceptance", "check-doc-links", "--", "--binary", candidate]}],
-        "differential": {"run": ["aspect", "acceptance", "check-doc-stage2", "--", "--binary", candidate, "--compare", reference]},
-        "abba": [{
-            "workload": name,
-            "rust": {"argv": [reference, "doc"] + argv, "env": _REFERENCE_ENV},
-            "vesper": [candidate, "doc"] + argv,
-        } for name, argv in workloads],
-    }))
-    check(ctx, ctx.std.env.current_exe(), ["ci", "flip-gate", "--", "doc-command", "--config", config, "--quiet"], root)
-    return 0
-
-doc_command_gate = task(
-    kind = "doc-command-gate",
-    group = ["ci"],
-    summary = "Check the native documentation command and time file and package rendering",
-    implementation = _command_gate,
-    args = {"tool_args": args.trailing_var_args(description = "Paths to a pre-switch Rust CLI and the native Stage 2 CLI.")},
+    args = {"tool_args": args.trailing_var_args(description = "Pass -- --binary <vesper> or -- --wasm <WASI entry point>. Use --trusted-precompiled only with locally compiled Wasmtime artifacts. Append --replay LEAN NATIVE_STAGE2_PROOF_CLI NATIVE_REFERENCE for kernel and CAS checks.")},
 )

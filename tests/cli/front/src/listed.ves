@@ -1,0 +1,173 @@
+// The listed cases of data/listed/cases.txt, run in the scratch directory, and
+// `vesper test` over every source of the Vesper test suite and the unit tests
+// of the Anvil package.
+use @vesper-std/fs::{IoError};
+
+use self::corpus::suite_sources;
+use self::run::{
+    Context,
+    answered,
+    at_least,
+    file_bytes,
+    judge,
+    judge_args,
+    plain_settle,
+    problem,
+    spawn,
+};
+use self::text::{
+    contains,
+    ends_with,
+    join,
+    join_words,
+    lines,
+    owned,
+    replace_all,
+    split_tabs,
+    text_of,
+};
+
+// The directory of the Vesper test suite, relative to the repository.
+const SUITE_ROOT: Str = "tests/vesper";
+// Where the inputs of the cases are, below the scratch directory.
+const SCRATCH_DIRECTORY: Str = "listed";
+// The family of `vesper test` answers the recording compiler gave.
+const RECORDED_FAMILY: Str = "test";
+// A case of a family with this ending may not be declined.
+const EXPECTED_SUFFIX: Str = "-expected";
+// An argument that starts with this names a file of the repository.
+const REPO_TOKEN: Str = "$REPO";
+// The fewest recorded cases that must be answered.
+const MIN_TEST_ANSWERS: u64 = 20;
+// The Anvil package, whose tests all run under the engine, and how its report
+// ends.
+const ANVIL_PACKAGE: Str = "packages/vesper-anvil";
+const ANVIL_SUMMARY: Str = "tests: 27 passed, 0 failed (0 file error(s))\n";
+const FAILURE_MARK: Str = " FAIL ";
+// Both the built-in capability and an ordinary user effect named Region.
+const REQUIRED_SOURCES: [Str; 2] = [
+    "tests/vesper/regions/allocation_needs_row.ves",
+    "tests/vesper/regions/own_region_effect.ves",
+];
+
+fn below(in directory: Str, in relative: Str) -> String {
+    join(in join(in directory, in "/").as_str(), in relative)
+}
+
+fn is_required(in source: Str) -> bool {
+    let mut required = false;
+    for name in REQUIRED_SOURCES {
+        required = required || source.as_bytes().eq(in name.as_bytes());
+    }
+    required
+}
+
+fn with_repo(in argument: Str, in repo: Str) -> String {
+    let replaced = replace_all(
+        in argument.as_bytes(),
+        in REPO_TOKEN.as_bytes(),
+        in repo.as_bytes(),
+    );
+    text_of(in replaced.as_slice())
+}
+
+// One case of data/listed/cases.txt: its family, then the arguments.
+fn listed_case(inout context: Context, in directory: Str, in line: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut family = String::new();
+    let mut args = ChunkSeq::new[String]();
+    let mut first = true;
+    for field in split_tabs(in line.as_bytes()) {
+        if first {
+            family.push_str(in field.as_str());
+        } else {
+            args.push(with_repo(in field.as_str(), in context.repo.as_str()));
+        }
+        first = false;
+    }
+    let judged = judge_args(
+        inout context,
+        in family.as_str(),
+        in directory,
+        in args,
+        in plain_settle(),
+    );
+    if judged.declined && ends_with(in family.as_bytes(), in EXPECTED_SUFFIX.as_bytes()) {
+        problem(inout context, in join(in "declined a case of ", in line).as_str());
+    }
+}
+
+fn suite_case(inout context: Context, in source: Str, in json: bool)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = ChunkSeq::new[String]();
+    args.push(owned(in "test"));
+    args.push(owned(in source));
+    args.push(owned(in "--no-cache"));
+    if json {
+        args.push(owned(in "--json"));
+    }
+    let key = join_words(in args);
+    let repo = owned(in context.repo.as_str());
+    let judged = judge(
+        inout context,
+        in RECORDED_FAMILY,
+        in key.as_str(),
+        in repo.as_str(),
+        in args,
+        in plain_settle(),
+    );
+    if judged.declined && is_required(in source) {
+        problem(inout context, in join(in "declined: vesper ", in key.as_str()).as_str());
+    }
+}
+
+// The Anvil package's own tests, whose manifest depends on a package loaded
+// from the repository.
+fn anvil_case(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = ChunkSeq::new[String]();
+    args.push(owned(in "test"));
+    args.push(owned(in ANVIL_PACKAGE));
+    args.push(owned(in "--no-cache"));
+    let passed = match spawn(
+        in context.vesper.as_str(),
+        in context.repo.as_str(),
+        in context.scratch.as_str(),
+        in args,
+        in ChunkSeq::new[String](),
+    ) {
+        Option::Some(answer) =>
+            answer.code == 0
+                && answer.stderr.is_empty()
+                && ends_with(in answer.stdout.as_slice(), in ANVIL_SUMMARY.as_bytes())
+                && !contains(in answer.stdout.as_slice(), in FAILURE_MARK.as_bytes()),
+        Option::None => false,
+    };
+    if !passed {
+        problem(inout context, in "vesper test packages/vesper-anvil did not pass its 27 tests");
+    }
+}
+
+pub fn check_listed(inout context: Context, in data: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let scratch = owned(in context.scratch.as_str());
+    let directory = below(in scratch.as_str(), in SCRATCH_DIRECTORY);
+    let listing = below(in data, in "listed/cases.txt");
+    match file_bytes(in listing.as_str()) {
+        Option::Some(cases) => {
+            for line in lines(in cases.as_slice()) {
+                listed_case(inout context, in directory.as_str(), in line.as_str());
+            }
+        },
+        Option::None =>
+            problem(inout context, in join(in "cannot read ", in listing.as_str()).as_str()),
+    }
+    let repo = owned(in context.repo.as_str());
+    for source in suite_sources(in repo.as_str(), in SUITE_ROOT) {
+        suite_case(inout context, in source.as_str(), false);
+        suite_case(inout context, in source.as_str(), true);
+    }
+    anvil_case(inout context);
+    let count = answered(inout context, in RECORDED_FAMILY);
+    at_least(inout context, in "recorded `vesper test` comparisons", count, MIN_TEST_ANSWERS);
+}

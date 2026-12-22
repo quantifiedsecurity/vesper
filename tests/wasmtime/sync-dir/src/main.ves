@@ -1,0 +1,275 @@
+// `sync-dir <component> <directory>` runs the component of
+// `tests/wasmtime/sync-dir-guest` three times with `directory` as /work, and
+// watches its calls of `descriptor.sync`: a replacement syncs the file and then
+// its directory, the guest then syncs the directory once more, and a failure of
+// either directory sync reaches the guest. The exit status is 0, or the number
+// of the first check that failed.
+use @vesper-std/env::{arg_bytes};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/wasi-host::{WasiConfig, define_wasi, delete_wasi, new_wasi, preopen};
+use @vesper/wasi-host::answers::{answer_error, answer_status};
+use @vesper/wasi-host::files::{descriptor, not_a_descriptor};
+use @vesper/wasi-host::os::sync_all;
+use @vesper/wasi-host::state::{DESCRIPTOR_FILE, DESCRIPTOR_KIND};
+use @vesper/wasmtime::{
+    EngineSettings,
+    StoreLimits,
+    allocate,
+    call,
+    compile_component,
+    delete_values,
+    exported_function,
+    instantiate,
+    linker_instance,
+    new_engine,
+    new_store,
+    new_values,
+    release,
+    scalar_of,
+    wat_to_wasm,
+    word_at,
+    write_word,
+};
+
+const ENTRY_INTERFACE: Str = "vesper:program/entry@0.1.0";
+// A component that imports nothing. `define_wasi` turns the imports of the
+// component it is given that it knows only by another patch version into traps,
+// so it is given this one and the guest's imports bind by version.
+const NO_IMPORTS: Str = "(component)";
+const ENTRY_FUNCTION: Str = "main";
+const FILESYSTEM_INTERFACE: Str = "wasi:filesystem/types@0.2.12";
+const SYNC_METHOD: Str = "[method]descriptor.sync";
+const GUEST_DIRECTORY: Str = "/work";
+const STACK_BYTES: u64 = 1048576;
+const MEMORY_BYTES: i64 = 268435456;
+const UNLIMITED: i64 = -1;
+const STDIO_BYTES: u64 = 4096;
+const SLEEP_NS: u64 = 1000000000;
+// The words of the state the watching `sync` keeps: the WASI host, how many
+// calls it has seen, the call to fail (0 for none) and each call's kind.
+const WATCH_WORDS: u64 = 8;
+const WORD: u64 = 8;
+const HOST: u64 = 0;
+const CALLS: u64 = 8;
+const FAIL_AT: u64 = 16;
+const KINDS: u64 = 24;
+const MAX_CALLS: u64 = 5;
+// The answers of the guest, see its source.
+const REPLACE_FAILED: u64 = 1000000;
+const SYNC_FAILED: u64 = 2000000;
+// The error word of a sync holds the errno above these values.
+const ERRNO_SHIFT: u64 = 4294967296;
+// Linux's EIO.
+const EIO: u64 = 5;
+const NOT_RUN: u64 = 18446744073709551615;
+// The first failed check.
+const NO_ARGUMENTS: i32 = 1;
+const NOT_LOADED: i32 = 2;
+const UNFAILED: i32 = 3;
+const DIRECTORY_SYNC_UNREPORTED: i32 = 4;
+const SYNC_UNREPORTED: i32 = 5;
+
+// `descriptor.sync`, counted, noting the kind of what is synced, failing the
+// call the state names and otherwise syncing as the host does. Reading the
+// descriptor releases the handle, so the host's own definition cannot be called.
+fn watched_sync(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let host = word_at(data +% HOST);
+    let call_number = word_at(data +% CALLS) +% 1;
+    write_word(data +% CALLS, call_number);
+    let entry = descriptor(host, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    if call_number <= MAX_CALLS {
+        write_word(data +% KINDS +% (call_number -% 1) *% WORD, word_at(entry +% DESCRIPTOR_KIND));
+    }
+    if call_number == word_at(data +% FAIL_AT) {
+        answer_error(results, "io");
+        return 0;
+    }
+    answer_status(results, sync_all(word_at(entry +% DESCRIPTOR_FILE)));
+    0
+}
+
+// What one run of the guest showed.
+struct Run {
+    answer: u64,
+    calls: u64,
+    // The kinds of the first three descriptors synced.
+    first: u64,
+    second: u64,
+    third: u64,
+}
+
+fn not_run() -> Run {
+    Run { answer: NOT_RUN, calls: 0, first: 0, second: 0, third: 0 }
+}
+
+fn watch(linker: u64, state: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    Wasmtime::wasmtime_component_linker_allow_shadowing(linker, 1);
+    let types = match linker_instance(linker, FILESYSTEM_INTERFACE) {
+        Result::Ok(instance) => instance,
+        Result::Err(_) => return false,
+    };
+    let error = Wasmtime::wasmtime_component_linker_instance_add_func(
+        types,
+        in SYNC_METHOD.as_bytes(),
+        watched_sync,
+        state,
+        0,
+    );
+    Wasmtime::wasmtime_component_linker_instance_delete(types);
+    error == 0
+}
+
+fn guest_answer(linker: u64, context: u64, component: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let instance = match instantiate(linker, context, component) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return NOT_RUN,
+    };
+    let function = match exported_function(context, in instance, ENTRY_INTERFACE, ENTRY_FUNCTION) {
+        Option::Some(found) => found,
+        Option::None => return NOT_RUN,
+    };
+    let args = new_values(1);
+    let results = new_values(1);
+    let answer = if call(context, in function, args, 0, results, 1) == 0 {
+        scalar_of(results)
+    } else {
+        NOT_RUN
+    };
+    delete_values(args, 1);
+    delete_values(results, 1);
+    answer
+}
+
+// Runs the guest once, failing the sync call `fail_at`.
+fn run(engine: u64, component: u64, empty: u64, in directory: Slice[u8], fail_at: u64) -> Run
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let store = new_store(
+        engine,
+        in StoreLimits {
+            memory_bytes: MEMORY_BYTES,
+            table_elements: UNLIMITED,
+            instances: UNLIMITED,
+            tables: UNLIMITED,
+            memories: UNLIMITED,
+        },
+    );
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    let config = WasiConfig {
+        wall_clock_ns: 0,
+        monotonic_ns: 0,
+        random_seed: 0,
+        max_stdio_bytes: STDIO_BYTES,
+        max_sleep_ns: SLEEP_NS,
+    };
+    let host = new_wasi(in config);
+    let state = allocate(WATCH_WORDS, WORD);
+    write_word(state +% HOST, host);
+    write_word(state +% CALLS, 0);
+    write_word(state +% FAIL_AT, fail_at);
+    let ready = preopen(host, in directory, in GUEST_DIRECTORY.as_bytes(), true)
+        && define_wasi(linker, empty, host)
+        && watch(linker, state);
+    let seen = if ready {
+        let context = Wasmtime::wasmtime_store_context(store);
+        Run {
+            answer: guest_answer(linker, context, component),
+            calls: word_at(state +% CALLS),
+            first: word_at(state +% KINDS),
+            second: word_at(state +% KINDS +% WORD),
+            third: word_at(state +% KINDS +% WORD +% WORD),
+        }
+    } else {
+        not_run()
+    };
+    Wasmtime::wasmtime_component_linker_delete(linker);
+    Wasmtime::wasmtime_store_delete(store);
+    delete_wasi(host);
+    release(state);
+    seen
+}
+
+fn checks(in wasm: Slice[u8], in directory: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let engine = new_engine(
+        in EngineSettings {
+            consume_fuel: false,
+            epoch_interruption: false,
+            max_wasm_stack_bytes: STACK_BYTES,
+        },
+    );
+    let component = match compile_component(engine, in wasm) {
+        Result::Ok(compiled) => compiled,
+        Result::Err(_) => return NOT_LOADED,
+    };
+    let empty_binary = match wat_to_wasm(in NO_IMPORTS.as_bytes()) {
+        Result::Ok(binary) => binary,
+        Result::Err(_) => return NOT_LOADED,
+    };
+    let empty = match compile_component(engine, in empty_binary.as_slice()) {
+        Result::Ok(compiled) => compiled,
+        Result::Err(_) => return NOT_LOADED,
+    };
+    // A replacement syncs the new file and then its directory; the guest then
+    // syncs the directory. The file and the directory are different kinds.
+    let clean = run(engine, component, empty, in directory, 0);
+    if clean.answer != 0
+        || clean.calls != 3
+        || clean.first == clean.second
+        || clean.second != clean.third
+    {
+        return UNFAILED;
+    }
+    let directory_failed = run(engine, component, empty, in directory, 2);
+    if directory_failed.calls != 2
+        || directory_failed.answer < REPLACE_FAILED
+        || directory_failed.answer >= SYNC_FAILED
+    {
+        return DIRECTORY_SYNC_UNREPORTED;
+    }
+    let sync_failed = run(engine, component, empty, in directory, 3);
+    if sync_failed.calls != 3
+        || sync_failed.answer < SYNC_FAILED
+        || (sync_failed.answer -% SYNC_FAILED) / ERRNO_SHIFT != EIO
+    {
+        return SYNC_UNREPORTED;
+    }
+    Wasmtime::wasmtime_component_delete(empty);
+    Wasmtime::wasmtime_component_delete(component);
+    Wasmtime::wasm_engine_delete(engine);
+    0
+}
+
+fn argument(at: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(at) {
+        Option::Some(data) => data,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+pub fn main() -> i32
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[WasiSystem], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let path = argument(1);
+    let directory = argument(2);
+    if path.is_empty() || directory.is_empty() {
+        return NO_ARGUMENTS;
+    }
+    handle Fail[IoError] in {
+        let wasm = read_path(in path.as_slice());
+        checks(in wasm.as_slice(), in directory.as_slice())
+    } with {
+        return code => code,
+        raise(_, _) => NOT_LOADED,
+    }
+}

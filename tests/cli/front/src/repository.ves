@@ -1,0 +1,556 @@
+// Facts about the repository that the compiler's packages rely on: every
+// package under packages/ is built by a compiler-packages probe or listed in
+// data/packages.txt, and the CLI's replacement of the driver's engines module
+// declares the same functions.
+use @vesper-std/fs::{IoError, exists, kind_dir, kind_file};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir};
+
+use self::run::{Context, file_bytes, problem};
+use self::text::{
+    byte,
+    ends_with,
+    join,
+    join3,
+    lines,
+    owned,
+    replace_all,
+    split,
+    starts_with,
+    starts_with_at,
+    text_of,
+};
+
+const PACKAGES_ROOT: Str = "packages";
+const STD_ROOT: Str = "packages/vesper-std";
+const CRATES_ROOT: Str = "crates";
+const CRATE_PACKAGE: Str = "vesper";
+const MANIFEST: Str = "Loom.toml";
+const PROBE_ROOT: Str = "tests/wasm-probes/compiler-packages";
+const PROBE_SUFFIX: Str = ".probe";
+const WRAP_DIRECTORY: Str = "wrap";
+const DEPENDENCIES_HEADER: Str = "// deps: ";
+const PACKAGE_HEADER: Str = "// package: ";
+const NAME_LINE: Str = "name = \"";
+const PATH_KEY: Str = "path = \"";
+const PACKAGE_NAME_MARK: u8 = 64;
+// The module @vesper/cli compiles instead of the driver's engines module.
+const OVERRIDE_MODULE: Str = "packages/vesper-cli/stage2-override/@vesper/driver-engines/engines.ves";
+const DRIVER_MODULE: Str = "packages/vesper-driver-engines/src/engines.ves";
+const PUB_FN: Str = "pub fn ";
+const EFFECT_ROW: Str = "eff[";
+
+const QUOTE: u8 = 34;
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+const PIPE: u8 = 124;
+const EQUALS: u8 = 61;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const COMMA: u8 = 44;
+const OPEN_BRACE: u8 = 123;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+
+fn under(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+fn has(in names: ChunkSeq[String], in name: Str) -> bool {
+    let mut found = false;
+    for known in names {
+        found = found || known.as_bytes().eq(in name.as_bytes());
+    }
+    found
+}
+
+// `path` without its `.` parts, each `..` taking the part before it.
+fn normalized(in path: Str) -> String {
+    let mut kept = ChunkSeq::new[String]();
+    for part in split(in path.as_bytes(), SLASH) {
+        let bytes = part.as_bytes();
+        if bytes.is_empty() || bytes.len() == 1 && byte(in bytes, 0) == DOT {
+            continue;
+        }
+        if bytes.len() == 2 && byte(in bytes, 0) == DOT && byte(in bytes, 1) == DOT {
+            let _ = kept.pop();
+            continue;
+        }
+        kept.push(owned(in part.as_str()));
+    }
+    let mut built = String::new();
+    let mut first = true;
+    for part in kept {
+        if !first {
+            built.push_str(in "/");
+        }
+        built.push_str(in part.as_str());
+        first = false;
+    }
+    built
+}
+
+// The text of `line` between the first `"` at or after `from` and the next.
+fn quoted(in line: Slice[u8], from: u64) -> String {
+    let n = line.len();
+    let mut end = from;
+    while end < n && byte(in line, end) != QUOTE {
+        end = end +% 1;
+    }
+    text_of(in line[from..end])
+}
+
+// The directories the path dependencies of the manifest of `directory` name,
+// relative to the repository.
+fn path_dependencies(in repo: Str, in directory: Str, inout into: ChunkSeq[String])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let manifest = under(in under(in repo, in directory).as_str(), in MANIFEST);
+    let text = match file_bytes(in manifest.as_str()) {
+        Option::Some(text) => text,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let key = PATH_KEY.as_bytes();
+    for line in lines(in text.as_slice()) {
+        let bytes = line.as_bytes();
+        for at in 0..bytes.len() {
+            if starts_with_at(in bytes, at, in key) {
+                let relative = quoted(in bytes, at +% key.len());
+                into.push(normalized(in under(in directory, in relative.as_str()).as_str()));
+            }
+        }
+    }
+}
+
+// The package name the manifest of `directory` gives, or nothing.
+fn package_name(in repo: Str, in directory: Str) -> String eff [Ffi[StdFs], Fail[IoError]] {
+    let manifest = under(in under(in repo, in directory).as_str(), in MANIFEST);
+    let mut name = String::new();
+    if let Option::Some(text) = file_bytes(in manifest.as_str()) {
+        for line in lines(in text.as_slice()) {
+            let bytes = line.as_bytes();
+            if name.len() == 0 && starts_with(in bytes, in NAME_LINE.as_bytes()) {
+                let from = NAME_LINE.len();
+                name = quoted(in bytes, from);
+            }
+        }
+    }
+    name
+}
+
+// The directories directly under `root`.
+fn directories(in repo: Str, in root: Str) -> ChunkSeq[String] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut found = ChunkSeq::new[String]();
+    let entries = list_dir(in under(in repo, in root).as_str());
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) != kind_dir() {
+            continue;
+        }
+        if let Option::Some(name) = entry_path(in entries, i) {
+            found.push(under(in root, in name.as_str()));
+        }
+    }
+    found
+}
+
+// The names and directories of the packages a probe may name.
+struct Catalog {
+    names: ChunkSeq[String],
+    directories: ChunkSeq[String],
+}
+
+fn catalogued(inout catalog: Catalog, in repo: Str, in directory: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let name = package_name(in repo, in directory);
+    if name.len() > 0 {
+        catalog.names.push(sink name);
+        catalog.directories.push(owned(in directory));
+    }
+}
+
+fn catalog_of(in repo: Str) -> Catalog eff [Ffi[StdFs], Fail[IoError]] {
+    let mut catalog = Catalog { names: ChunkSeq::new(), directories: ChunkSeq::new() };
+    for root in [PACKAGES_ROOT, STD_ROOT] {
+        for directory in directories(in repo, in root) {
+            catalogued(inout catalog, in repo, in directory.as_str());
+        }
+    }
+    for owner in directories(in repo, in CRATES_ROOT) {
+        let directory = under(in owner.as_str(), in CRATE_PACKAGE);
+        catalogued(inout catalog, in repo, in directory.as_str());
+    }
+    catalog
+}
+
+// The directory of one entry of a `deps:` header: `name=directory`, or a
+// package name of the catalog.
+fn dependency_directory(in entry: Str, in catalog: Catalog, inout into: ChunkSeq[String]) {
+    let bytes = entry.as_bytes();
+    for at in 0..bytes.len() {
+        if byte(in bytes, at) == EQUALS {
+            into.push(text_of(in bytes[(at +% 1)..bytes.len()]));
+            return;
+        }
+    }
+    let mut index: u64 = 0;
+    for name in catalog.names {
+        if name.as_bytes().eq(in bytes) {
+            if let Option::Some(directory) = catalog.directories.try_get(index) {
+                into.push(owned(in directory.as_str()));
+            }
+        }
+        index = index +% 1;
+    }
+}
+
+fn trimmed(in text: Str) -> String {
+    let bytes = text.as_bytes();
+    let mut from: u64 = 0;
+    let mut to = bytes.len();
+    while from < to && byte(in bytes, from) == SPACE {
+        from = from +% 1;
+    }
+    while to > from && byte(in bytes, to -% 1) == SPACE {
+        to = to -% 1;
+    }
+    text_of(in bytes[from..to])
+}
+
+// The directories the headers of one probe name.
+fn probe_roots(in path: Str, in catalog: Catalog, inout into: ChunkSeq[String])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let text = match file_bytes(in path) {
+        Option::Some(text) => text,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    for line in lines(in text.as_slice()) {
+        let bytes = line.as_bytes();
+        if starts_with(in bytes, in DEPENDENCIES_HEADER.as_bytes()) {
+            let from = DEPENDENCIES_HEADER.len();
+            for entry in split(in bytes[from..bytes.len()], PIPE) {
+                let name = trimmed(in entry.as_str());
+                dependency_directory(in name.as_str(), in catalog, inout into);
+            }
+        } else if starts_with(in bytes, in PACKAGE_HEADER.as_bytes()) {
+            let from = PACKAGE_HEADER.len();
+            let named = text_of(in bytes[from..bytes.len()]);
+            into.push(trimmed(in named.as_str()));
+        }
+    }
+}
+
+// Every directory the compiler-packages probes build: the packages their
+// headers name, those their own manifests depend on, and what those depend on.
+fn probed_packages(in repo: Str) -> ChunkSeq[String] eff [Ffi[StdFs], Fail[IoError]] {
+    let catalog = catalog_of(in repo);
+    let mut pending = ChunkSeq::new[String]();
+    let entries = list_dir(in under(in repo, in PROBE_ROOT).as_str());
+    for i in 0..entry_count(in entries) {
+        if let Option::Some(name) = entry_path(in entries, i) {
+            let relative = under(in PROBE_ROOT, in name.as_str());
+            let path = under(in repo, in relative.as_str());
+            if entry_kind(in entries, i) == kind_file() {
+                if ends_with(in name.as_bytes(), in PROBE_SUFFIX.as_bytes()) {
+                    probe_roots(in path.as_str(), in catalog, inout pending);
+                }
+            } else {
+                let wrap = under(in relative.as_str(), in WRAP_DIRECTORY);
+                path_dependencies(in repo, in wrap.as_str(), inout pending);
+            }
+        }
+    }
+    let mut seen = ChunkSeq::new[String]();
+    while pending.len() > 0 {
+        let mut next = String::new();
+        if let Option::Some(directory) = pending.pop() {
+            next = directory;
+        }
+        if has(in seen, in next.as_str()) {
+            continue;
+        }
+        path_dependencies(in repo, in next.as_str(), inout pending);
+        seen.push(sink next);
+    }
+    seen
+}
+
+// Every directory of packages/ that holds a package, the standard library as
+// one.
+fn package_directories(in repo: Str) -> ChunkSeq[String] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut found = ChunkSeq::new[String]();
+    for directory in directories(in repo, in PACKAGES_ROOT) {
+        let manifest = under(in under(in repo, in directory.as_str()).as_str(), in MANIFEST);
+        if exists(in manifest.as_str()) || directory.as_bytes().eq(in STD_ROOT.as_bytes()) {
+            found.push(owned(in directory.as_str()));
+        }
+    }
+    found
+}
+
+// Each row of data/packages.txt names a directory of packages/.
+fn check_package_list(inout context: Context, in data: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let probed = probed_packages(in repo.as_str());
+    let packages = package_directories(in repo.as_str());
+    let listing = under(in data, in "packages.txt");
+    let text = match file_bytes(in listing.as_str()) {
+        Option::Some(text) => text,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let mut listed = ChunkSeq::new[String]();
+    for line in lines(in text.as_slice()) {
+        if line.len() > 0 {
+            let name = owned(in line.as_str());
+            let directory = under(in PACKAGES_ROOT, in name.as_str());
+            if has(in listed, in directory.as_str()) {
+                problem(
+                    inout context,
+                    in join(in "a package is listed twice: ", in name.as_str()).as_str(),
+                );
+            }
+            if !has(in packages, in directory.as_str()) {
+                problem(
+                    inout context,
+                    in join(in "a listed package does not exist: ", in name.as_str()).as_str(),
+                );
+            }
+            if has(in probed, in directory.as_str()) {
+                problem(
+                    inout context,
+                    in join(in "a probe builds the listed package: ", in name.as_str()).as_str(),
+                );
+            }
+            listed.push(sink directory);
+        }
+    }
+    for directory in packages {
+        if !has(in probed, in directory.as_str()) && !has(in listed, in directory.as_str()) {
+            problem(
+                inout context,
+                in join(
+                    in "no compiler-packages probe builds it and data/packages.txt does not list it: ",
+                    in directory.as_str(),
+                )
+                    .as_str(),
+            );
+        }
+    }
+}
+
+fn is_blank(b: u8) -> bool {
+    b == SPACE || b == TAB || b == LINE_FEED || b == CARRIAGE_RETURN
+}
+
+// A signature with its white space removed and the `_` that marks an unused
+// parameter dropped, so a refusing body and a working one compare equal.
+fn flattened(in signature: Slice[u8]) -> String {
+    let mut single = ChunkSeq::new[u8]();
+    let mut gap = false;
+    for i in 0..signature.len() {
+        let b = byte(in signature, i);
+        if is_blank(b) {
+            gap = !single.is_empty();
+            continue;
+        }
+        if gap {
+            single.push(SPACE);
+            gap = false;
+        }
+        single.push(b);
+    }
+    let opened = replace_all(in single.as_slice(), in "(_".as_bytes(), in "(".as_bytes());
+    let named = replace_all(in opened.as_slice(), in " _".as_bytes(), in " ".as_bytes());
+    let packed = replace_all(in named.as_slice(), in " ".as_bytes(), in "".as_bytes());
+    text_of(in packed.as_slice())
+}
+
+// The public function signatures of a module, each from `pub fn` to its
+// body's `{`.
+fn signatures(in text: Slice[u8]) -> ChunkSeq[String] {
+    let mut found = ChunkSeq::new[String]();
+    let n = text.len();
+    for at in 0..n {
+        if starts_with_at(in text, at, in PUB_FN.as_bytes()) {
+            let mut end = at;
+            while end < n && byte(in text, end) != OPEN_BRACE {
+                end = end +% 1;
+            }
+            found.push(flattened(in text[at..end]));
+        }
+    }
+    found
+}
+
+// Where the effect row of `signature` starts, or its length.
+fn row_start(in signature: Str) -> u64 {
+    let bytes = signature.as_bytes();
+    let mut at: u64 = 0;
+    while at < bytes.len() && !starts_with_at(in bytes, at, in EFFECT_ROW.as_bytes()) {
+        at = at +% 1;
+    }
+    at
+}
+
+// The effects of the row of `signature`.
+fn effects(in signature: Str) -> ChunkSeq[String] {
+    let bytes = signature.as_bytes();
+    let mut found = ChunkSeq::new[String]();
+    let start = row_start(in signature) +% EFFECT_ROW.len();
+    if start > bytes.len() {
+        return found;
+    }
+    let mut end = bytes.len();
+    while end > start && byte(in bytes, end -% 1) != CLOSE_BRACKET {
+        end = end -% 1;
+    }
+    let mut depth: u64 = 0;
+    let mut from = start;
+    let close = end -% 1;
+    for i in start..close {
+        let b = byte(in bytes, i);
+        if b == OPEN_BRACKET {
+            depth = depth +% 1;
+        } else if b == CLOSE_BRACKET {
+            depth = depth -% 1;
+        } else if b == COMMA && depth == 0 {
+            found.push(text_of(in bytes[from..i]));
+            from = i +% 1;
+        }
+    }
+    if from < close {
+        found.push(text_of(in bytes[from..close]));
+    }
+    found
+}
+
+fn head(in signature: Str) -> String {
+    let bytes = signature.as_bytes();
+    let end = row_start(in signature);
+    text_of(in bytes[0..end])
+}
+
+fn same_members(in left: ChunkSeq[String], in right: ChunkSeq[String]) -> bool {
+    let mut same = left.len() == right.len();
+    for member in left {
+        same = same && has(in right, in member.as_str());
+    }
+    for member in right {
+        same = same && has(in left, in member.as_str());
+    }
+    same
+}
+
+fn names(in words: Str) -> ChunkSeq[String] {
+    let mut found = ChunkSeq::new[String]();
+    for word in split(in words.as_bytes(), PIPE) {
+        if word.len() > 0 {
+            found.push(owned(in word.as_str()));
+        }
+    }
+    found
+}
+
+fn starts_function(in signature: Str, in name: Str) -> bool {
+    let opening = join3(in "pubfn", in name, in "(");
+    starts_with(in signature.as_bytes(), in opening.as_bytes())
+}
+
+// Where the two hosts differ, the effects each implementation of a function
+// must have: the driver's, then the CLI's. Both are `|`-separated, and empty
+// for every other function, whose rows must be equal.
+struct Differing {
+    driver: String,
+    standalone: String,
+    listed: bool,
+}
+
+fn differing(in signature: Str) -> Differing {
+    let mut driver = String::new();
+    let mut standalone = String::new();
+    let mut listed = true;
+    if starts_function(in signature, in "test_run") {
+        driver.push_str(in "Ffi[HybridCommands]");
+        standalone.push_str(in "Ffi[StdFs]|Ffi[RunHost]");
+    } else if starts_function(in signature, in "lint_run") {
+        driver.push_str(in "Ffi[HybridCommands]");
+        standalone.push_str(in "Ffi[StdFs]|Fail[IoError]");
+    } else if starts_function(in signature, in "verify_run")
+        || starts_function(in signature, in "lsp_engine_start")
+        || starts_function(in signature, in "lsp_engine_frame")
+        || starts_function(in signature, in "lsp_engine_tick")
+        || starts_function(in signature, in "lsp_engine_take")
+        || starts_function(in signature, in "lsp_engine_exit")
+        || starts_function(in signature, in "lsp_engine_error_text")
+        || starts_function(in signature, in "lsp_engine_deadline")
+    {
+        driver.push_str(in "Ffi[HybridCommands]");
+    } else if starts_function(in signature, in "lsp_live_request") {
+        standalone.push_str(in "Ffi[StdFs]");
+    } else {
+        listed = false;
+    }
+    Differing { driver: driver, standalone: standalone, listed: listed }
+}
+
+// The CLI's engines module declares the driver's public functions: the same
+// names, parameters and results, with the effects its own host needs.
+fn check_engines_override(inout context: Context) eff [Ffi[StdFs], Fail[IoError]] {
+    let repo = owned(in context.repo.as_str());
+    let theirs_path = under(in repo.as_str(), in DRIVER_MODULE);
+    let ours_path = under(in repo.as_str(), in OVERRIDE_MODULE);
+    let theirs = match file_bytes(in theirs_path.as_str()) {
+        Option::Some(text) => signatures(in text.as_slice()),
+        Option::None => ChunkSeq::new[String](),
+    };
+    let ours = match file_bytes(in ours_path.as_str()) {
+        Option::Some(text) => signatures(in text.as_slice()),
+        Option::None => ChunkSeq::new[String](),
+    };
+    if theirs.is_empty() {
+        problem(inout context, in join(in DRIVER_MODULE, in " has no public functions").as_str());
+    }
+    let mut their_heads = ChunkSeq::new[String]();
+    for signature in theirs {
+        their_heads.push(head(in signature.as_str()));
+    }
+    let mut our_heads = ChunkSeq::new[String]();
+    for signature in ours {
+        our_heads.push(head(in signature.as_str()));
+    }
+    if !same_members(in our_heads, in their_heads) {
+        problem(
+            inout context,
+            in join(in OVERRIDE_MODULE, in " must declare the driver engines' public functions")
+                .as_str(),
+        );
+    }
+    for theirs_signature in theirs {
+        let wanted = head(in theirs_signature.as_str());
+        for ours_signature in ours {
+            let found = head(in ours_signature.as_str());
+            if !found.as_bytes().eq(in wanted.as_bytes()) {
+                continue;
+            }
+            let expected = differing(in theirs_signature.as_str());
+            let driver_row = effects(in theirs_signature.as_str());
+            let our_row = effects(in ours_signature.as_str());
+            let right = if expected.listed {
+                same_members(in driver_row, in names(in expected.driver.as_str()))
+                    && same_members(in our_row, in names(in expected.standalone.as_str()))
+            } else {
+                same_members(in driver_row, in our_row)
+            };
+            if !right {
+                problem(
+                    inout context,
+                    in join(in "unexpected effects for ", in wanted.as_str()).as_str(),
+                );
+            }
+        }
+    }
+}
+
+pub fn check_repository(inout context: Context, in data: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    check_package_list(inout context, in data);
+    check_engines_override(inout context);
+}

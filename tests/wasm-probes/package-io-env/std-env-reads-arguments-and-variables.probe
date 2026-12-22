@@ -1,0 +1,108 @@
+// `@vesper-std/env` reads the WASI arguments and variables, and refuses the directories WASI does not have.
+// deps: @vesper-std/env
+// deps: @vesper-std/fs
+// arg: vesper
+// arg: --check
+// env: VESPER_MODE = wasi
+// env: PWD = /work
+// expect: 42
+use @vesper-std/env::{
+    arg, arg_count, current_dir, current_exe_bytes, os, var, var_at_bytes, var_count,
+};
+use @vesper-std/fs::{IoError, unsupported};
+
+fn eq_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let ba = match a.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let bb = match b.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 1,
+        };
+        if ba != bb {
+            return false;
+        }
+    }
+    true
+}
+
+fn opt_str_is(in opt: Option[String], in want: Str) -> bool {
+    match opt {
+        Option::Some(s) => eq_bytes(in s.as_bytes(), in want.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn run_ops() -> u64 eff [Ffi[StdEnv], Fail[IoError]] {
+    if os() != 0 {
+        return 1;
+    }
+    if arg_count() != 2 {
+        return 2;
+    }
+    if !opt_str_is(in arg(0), in "vesper") || !opt_str_is(in arg(1), in "--check") {
+        return 3;
+    }
+    let past_arg = match arg(2) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    if !past_arg {
+        return 4;
+    }
+    if var_count() != 2 {
+        return 5;
+    }
+    if !opt_str_is(in var(in "VESPER_MODE"), in "wasi") {
+        return 6;
+    }
+    let missing_var = match var(in "VESPER_UNSET") {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    if !missing_var {
+        return 7;
+    }
+    let has_kv = match var_at_bytes(0) {
+        Option::Some(b) => b.len() > 0,
+        Option::None => false,
+    };
+    if !has_kv {
+        return 8;
+    }
+    let cwd_err = handle Fail[IoError] in {
+        let _ = current_dir();
+        0
+    } with {
+        return v => v,
+        raise(e, _k) => if e.kind == unsupported() { 1 } else { 2 },
+    };
+    if cwd_err != 1 {
+        return 9;
+    }
+    let exe_err = handle Fail[IoError] in {
+        let _ = current_exe_bytes();
+        0
+    } with {
+        return v => v,
+        raise(e, _k) => if e.kind == unsupported() { 1 } else { 2 },
+    };
+    if exe_err != 1 {
+        return 10;
+    }
+    42
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        run_ops()
+    } with {
+        return v => v,
+        raise(e, _k) => wrapping_add(1_000_000, widen_u64(e.kind)),
+    }
+}

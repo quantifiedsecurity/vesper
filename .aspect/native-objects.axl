@@ -1,0 +1,103 @@
+"""Check Stage 2's native objects with the replay of tests/cli/front.
+
+The committed seed builds `@vesper/stage2`, which rebuilds itself and then
+builds `@vesper/stage2-native` and the read-only object fixture. The replay
+compiles the cases of tests/cli/front/data/native-objects with those two,
+reads the objects with `llvm-readobj`, and links and runs the x86-64 Linux ones
+with `cc`.
+
+`--stage2 COMPONENT` names a Stage 2 compiler already built from today's sources,
+which then builds the two in place of the seed's chain.
+"""
+
+load("./hosted-sequence.axl", "hosted_sequence_env")
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
+
+_STAGE2_PACKAGE = "packages/vesper-stage2"
+_NATIVE_PACKAGE = "packages/vesper-stage2-native"
+_READONLY_PACKAGE = "tests/fixtures/native_backend_readonly"
+_REPLAY_PACKAGE = "tests/cli/front"
+# Building the native compiler exceeds the default Stage 2 heap.
+_HEAP_PAGES = 262144
+_WASM_PAGE_BYTES = 64 * 1024
+_ENTRY = "main"
+_READOBJ_NAMES = ["llvm-readobj", "llvm-readobj-18"]
+# The compiler the replay runs as `vesper`, when a local run has one built.
+_VESPER_OVERRIDE = "VESPER_GOLDEN_BINARY"
+_STAGE2_OPT = "--stage2"
+_USAGE = "usage: aspect acceptance test-native-objects -- [--stage2 COMPONENT]"
+
+def _build(ctx: TaskContext, wasmtime: str, root: str, work: str, compiler: str, package: str, name: str) -> str:
+    """Build `package` with the Stage 2 component `compiler` into `work`."""
+    output = work + "/" + name + ".wasm"
+    check(ctx, wasmtime, [
+        "run",
+        "--env", "VESPER_STAGE2_HEAP_PAGES=" + str(_HEAP_PAGES),
+        "-O", "memory-reservation=" + str(_HEAP_PAGES * _WASM_PAGE_BYTES),
+        "--dir", root + "::.",
+        "--dir", work + "::/out",
+        "--argv0", "stage2",
+        compiler, package, "/out/" + name + ".wasm", _ENTRY,
+    ], root)
+    if not ctx.std.fs.exists(output) or ctx.std.fs.exists(output + ".err.txt"):
+        fail("Stage 2 did not build " + package)
+    return output
+
+def _precompile(ctx: TaskContext, wasmtime: str, root: str, component: str) -> str:
+    output = component.removesuffix(".wasm") + ".cwasm"
+    check(ctx, wasmtime, ["compile", component, "-o", output], root)
+    return output
+
+def _readobj(ctx: TaskContext) -> str:
+    for name in _READOBJ_NAMES:
+        path = ctx.std.process.which(name)
+        if path:
+            return path
+    ctx.std.process.exit(1, "none of %s is on PATH" % ", ".join(_READOBJ_NAMES))
+    return ""
+
+def _test_native_objects(ctx: TaskContext) -> int:
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        ctx.std.process.exit(2, "The native object checks require Linux x86-64")
+    root = ctx.std.env.aspect_root_dir()
+    arguments = ctx.args.tool_args
+    given = ""
+    if arguments:
+        if len(arguments) != 2 or arguments[0] != _STAGE2_OPT:
+            ctx.std.process.exit(2, _USAGE)
+        given = root_path(ctx.std.env.current_dir(), arguments[1])
+    readobj = _readobj(ctx)
+    fetch_seed(ctx, root)
+    aspect = ctx.std.env.current_exe()
+    wasmtime = capture(ctx, aspect, ["bootstrap", "stage2", "--", "which"], root).strip().splitlines()[-1]
+    work = scratch_dir(ctx, "vesper-native-objects-")
+    if given:
+        stage_b = given
+    else:
+        stage_a = _build(ctx, wasmtime, root, work, SEED, _STAGE2_PACKAGE, "stage2_a")
+        stage_b = _build(ctx, wasmtime, root, work, stage_a, _STAGE2_PACKAGE, "stage2_b")
+    native = _build(ctx, wasmtime, root, work, stage_b, _NATIVE_PACKAGE, "stage2_native")
+    readonly = _build(ctx, wasmtime, root, work, stage_b, _READONLY_PACKAGE, "native_readonly")
+    env = hosted_sequence_env(ctx, root)
+    env.update({
+        "LLVM_READOBJ": readobj,
+        "VESPER_NATIVE_COMPILER": _precompile(ctx, wasmtime, root, native),
+        "VESPER_NATIVE_READONLY": _precompile(ctx, wasmtime, root, readonly),
+        "VESPER_REPO": root,
+        "WASMTIME_BIN": wasmtime,
+    })
+    vesper = ctx.std.env.var(_VESPER_OVERRIDE) or executable(ctx, root, VESPER)
+    replay = work + "/front-replay"
+    check(ctx, vesper, ["build", _REPLAY_PACKAGE, "-o", replay], root)
+    check(ctx, replay, [], root, env)
+    return 0
+
+test_native_objects = task(
+    kind = "test-native-objects",
+    group = ["acceptance"],
+    summary = "Check the native objects Stage 2 writes for five targets",
+    implementation = _test_native_objects,
+    args = {"tool_args": args.trailing_var_args(description = "Optional -- --stage2 COMPONENT.")},
+)

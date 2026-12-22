@@ -1,0 +1,248 @@
+// The parse tables of `@vesper/front` over the examples and the front end's own
+// sources are the same from a native build and from a Wasm component, and are
+// those of data/front-tables.digests. A row binds only a file that still has the
+// source it was recorded for, and VESPER_GOLDEN_BLESS=1 records every file
+// again. Runs only when $WASMTIME_BIN names a Wasmtime CLI.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, create_dir_all, exists, write};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+
+use self::corpus::suite_sources;
+use self::run::{Answer, Context, file_bytes, problem, spawn};
+use self::text::{decimal, join, join3, lines, owned, split_tabs};
+
+const RUNTIME_VARIABLE: Str = "WASMTIME_BIN";
+const PROGRAM: Str = "tests/wasmtime/front-tables";
+const WASM_TARGET: Str = "wasm32-wasip2";
+const SCRATCH_DIRECTORY: Str = "front-tables";
+const NATIVE_PREFIX: Str = "native";
+const WASM_PREFIX: Str = "wasm";
+// The export of the component that runs the program's `main`.
+const ENTRY: Str = "main()";
+// The fewest sources the two builds must be compared on, and the fewest that
+// must still have the source their record was made from.
+const MIN_SOURCES: u64 = 15;
+const RECORD: Str = "front-tables.digests";
+const RECORD_HEADER: Str = "#vesper-digests v1\n#recorded-by vesper tests/cli/front\n";
+const DIGEST_PREFIX: Str = "blake3:";
+
+fn below(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+fn words(in first: Str, in second: Str, in third: Str) -> ChunkSeq[String] {
+    let mut built = ChunkSeq::new[String]();
+    for word in [first, second, third] {
+        if word.len() > 0 {
+            built.push(owned(in word));
+        }
+    }
+    built
+}
+
+// Runs `program` with `args` in `directory`; whether it exited with `status`.
+fn exits(
+    inout context: Context,
+    in program: Str,
+    in directory: Str,
+    in args: ChunkSeq[String],
+    status: u64,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let ran = match spawn(
+        in program,
+        in directory,
+        in context.scratch.as_str(),
+        in args,
+        in ChunkSeq::new[String](),
+    ) {
+        Option::Some(answer) => answer.code == status,
+        Option::None => false,
+    };
+    if !ran {
+        problem(inout context, in join(in "parse tables: did not run: ", in program).as_str());
+    }
+    ran
+}
+
+// The name of the file `stem` numbers `index` with `ending`.
+fn numbered(in directory: Str, in stem: Str, index: u64, in ending: Str) -> String {
+    let mut name = join(in stem, in decimal(index).as_str());
+    name.push_str(in ending);
+    below(in directory, in name.as_str())
+}
+
+// `blake3:<hex>:<length>` of `data`.
+fn digest_field(in data: Slice[u8]) -> String {
+    let mut field = owned(in DIGEST_PREFIX);
+    let mut hex = String::new();
+    digest_hex(blake3(in data), inout hex);
+    field.push_str(in hex.as_str());
+    field.push_str(in ":");
+    field.push_str(in decimal(data.len()).as_str());
+    field
+}
+
+// Compares the row of `source`, if it was recorded for the source it has, with
+// `tables`; whether it was.
+fn bound(
+    inout context: Context,
+    in record: ChunkSeq[String],
+    in source: Str,
+    in text: Str,
+    in tables: Str,
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let mut matched = false;
+    for row in record {
+        let mut fields = ChunkSeq::new[String]();
+        for field in split_tabs(in row.as_str().as_bytes()) {
+            fields.push(owned(in field.as_str()));
+        }
+        let mut column: u64 = 0;
+        let mut here = false;
+        for field in fields {
+            let bytes = field.as_str().as_bytes();
+            if column == 0 {
+                here = bytes.eq(in source.as_bytes());
+            } else if column == 1 {
+                here = here && bytes.eq(in text.as_bytes());
+                matched = matched || here;
+            } else if here && !bytes.eq(in tables.as_bytes()) {
+                problem(
+                    inout context,
+                    in join(in "parse tables differ from the recorded ones: ", in source).as_str(),
+                );
+            }
+            column = column +% 1;
+        }
+    }
+    matched
+}
+
+pub fn check_front_tables(inout context: Context, in data: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let runtime = match var(in RUNTIME_VARIABLE) {
+        Option::Some(runtime) => runtime,
+        Option::None => return,
+    };
+    let repo = owned(in context.repo.as_str());
+    let scratch = owned(in context.scratch.as_str());
+    let vesper = owned(in context.vesper.as_str());
+    let directory = below(in scratch.as_str(), in SCRATCH_DIRECTORY);
+    create_dir_all(in directory.as_str());
+    let mut count: u64 = 0;
+    let mut sources = ChunkSeq::new[String]();
+    let mut digests = ChunkSeq::new[String]();
+    for root in ["examples", "packages/vesper-front/src"] {
+        for source in suite_sources(in repo.as_str(), in root) {
+            if let Option::Some(text) = file_bytes(
+                in below(in repo.as_str(), in source.as_str()).as_str()
+            ) {
+                let copy = numbered(in directory.as_str(), in "in", count, in ".ves");
+                write(in copy.as_str(), in text.as_slice());
+                sources.push(owned(in source.as_str()));
+                digests.push(digest_field(in text.as_slice()));
+                count = count +% 1;
+            }
+        }
+    }
+    if count < MIN_SOURCES {
+        problem(inout context, in "parse tables: too few sources to compare");
+        return;
+    }
+    let program = below(in repo.as_str(), in PROGRAM);
+    let native = below(in scratch.as_str(), in "front-tables-native");
+    let component = below(in scratch.as_str(), in "front-tables.wasm");
+    let mut build = words(in "build", in program.as_str(), in "-o");
+    build.push(owned(in native.as_str()));
+    if !exits(inout context, in vesper.as_str(), in repo.as_str(), in build, 0) {
+        return;
+    }
+    let mut build_wasm = words(in "build", in "--target", in WASM_TARGET);
+    build_wasm.push(owned(in program.as_str()));
+    build_wasm.push(owned(in "-o"));
+    build_wasm.push(owned(in component.as_str()));
+    if !exits(inout context, in vesper.as_str(), in repo.as_str(), in build_wasm, 0) {
+        return;
+    }
+    // The native program's exit status is the number of files it parsed.
+    let parsed_native = words(in NATIVE_PREFIX, in "", in "");
+    if !exits(inout context, in native.as_str(), in directory.as_str(), in parsed_native, count) {
+        return;
+    }
+    let mut run = words(in "run", in "--dir", in join(in directory.as_str(), in "::.").as_str());
+    run.push(owned(in "--invoke"));
+    run.push(owned(in ENTRY));
+    run.push(owned(in component.as_str()));
+    run.push(owned(in WASM_PREFIX));
+    if !exits(inout context, in runtime.as_str(), in directory.as_str(), in run, 0) {
+        return;
+    }
+    let record_path = below(in data, in RECORD);
+    let mut record = ChunkSeq::new[String]();
+    if let Option::Some(bytes) = file_bytes(in record_path.as_str()) {
+        for line in lines(in bytes.as_slice()) {
+            record.push(owned(in line.as_str()));
+        }
+    }
+    let mut blessed = owned(in RECORD_HEADER);
+    let mut still_bound: u64 = 0;
+    let mut index: u64 = 0;
+    while index < count {
+        let ours = numbered(in directory.as_str(), in WASM_PREFIX, index, in ".bin");
+        let theirs = numbered(in directory.as_str(), in NATIVE_PREFIX, index, in ".bin");
+        let same = exists(in ours.as_str())
+            && exists(in theirs.as_str())
+            && match file_bytes(in ours.as_str())
+        {
+            Option::Some(left) => match file_bytes(in theirs.as_str()) {
+                Option::Some(right) => left.as_slice().eq(in right.as_slice()),
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        match file_bytes(in theirs.as_str()) {
+            Option::Some(native_tables) => {
+                let tables = digest_field(in native_tables.as_slice());
+                match sources.try_get(index) {
+                    Option::Some(source) => match digests.try_get(index) {
+                        Option::Some(text) => {
+                            blessed.push_str(in source.as_str());
+                            blessed.push_str(in "\t");
+                            blessed.push_str(in text.as_str());
+                            blessed.push_str(in "\t");
+                            blessed.push_str(in tables.as_str());
+                            blessed.push_str(in "\n");
+                            if !context.blessing
+                                && bound(
+                                    inout context,
+                                    in record,
+                                    in source.as_str(),
+                                    in text.as_str(),
+                                    in tables.as_str(),
+                                )
+                            {
+                                still_bound = still_bound +% 1;
+                            }
+                        },
+                        Option::None => (),
+                    },
+                    Option::None => (),
+                }
+            },
+            Option::None => (),
+        }
+        if !same {
+            let source = numbered(in directory.as_str(), in "in", index, in ".ves");
+            problem(
+                inout context,
+                in join(in "parse tables differ between the builds: ", in source.as_str()).as_str(),
+            );
+        }
+        index = index +% 1;
+    }
+    if context.blessing {
+        write(in record_path.as_str(), in blessed.as_str().as_bytes());
+    } else if still_bound < MIN_SOURCES {
+        problem(inout context, in "parse tables: the recording has gone stale");
+    }
+}

@@ -26,6 +26,8 @@ Run them with `aspect acceptance test-wasm-probes` (`-- --only TEXT` selects by 
     standard output (not counting the answer line Wasmtime prints last) and to its standard error.
   - `// same: PROBE` requires the probe to build to the same component bytes as the probe PROBE (a path under
     `tests/wasm-probes`, without `.probe`).
+  - `// arg: TEXT` gives `main` the program arguments, one a line, the first being the program's name, and
+    `// env: NAME = VALUE` sets an environment variable. A run has no other variables.
   - `// runs: GUEST/PATH = N` runs the component the probe's run left at PATH and requires its `main` to answer N.
   - `// deps: @vesper/NAME` makes `packages/vesper-NAME` a dependency, `@vesper-std/NAME` makes
     `packages/vesper-std/NAME` one, and `PACKAGE=PATH` names the directory of a package that is not

@@ -1,0 +1,251 @@
+// What `llvm-readobj` says of a native object, without the offsets and values
+// that move whenever code does: the headers, sections, symbols and
+// relocations.
+use self::text::{byte, contains, ends_with, join, lines, owned, starts_with, text_of};
+
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+const LINE_FEED: u8 = 10;
+const OPEN_PARENTHESIS: u8 = 40;
+const CLOSE_PARENTHESIS: u8 = 41;
+const RELOCATION_PREFIX: Str = "0x";
+const COFF_RELOCATION: Str = "IMAGE_REL_";
+// How the line of an empty section or symbol ends.
+const DECIMAL_ZERO_END: Str = " 0";
+const HEX_ZERO_END: Str = " 0x0";
+const SIZE_PREFIX: Str = "Size:";
+const RAW_SIZE_PREFIX: Str = "RawDataSize:";
+const ZERO_SIZE: Str = "Size: 0";
+const SOME_SIZE: Str = "Size: some";
+const NAME_PREFIX: Str = "Name:";
+const TYPE_PREFIX: Str = "Type:";
+const FILE_TYPE_PREFIX: Str = "FileType:";
+const BINDING_PREFIX: Str = "Binding:";
+const SECTION_PREFIX: Str = "Section:";
+const STORAGE_PREFIX: Str = "StorageClass:";
+const COMPLEX_PREFIX: Str = "ComplexType:";
+const SYMBOL_BLOCK: Str = "Symbol {";
+const EXTERN_LINE: Str = "Extern";
+const PRIVATE_EXTERN_LINE: Str = "PrivateExtern";
+// Lines kept whole, by how they start.
+const FORMAT_PREFIX: Str = "Format:";
+const ARCH_PREFIX: Str = "Arch:";
+const SECTION_BLOCK_PREFIX: Str = "Section ";
+const ELF_ALIGNMENT_PREFIX: Str = "AddressAlignment:";
+const ALIGNMENT_PREFIX: Str = "Alignment:";
+const ELF_FLAG_PREFIX: Str = "SHF_";
+const COFF_FLAG_PREFIX: Str = "IMAGE_SCN_";
+const CODE_FLAG_PREFIX: Str = "PureInstructions";
+const INSTRUCTIONS_FLAG_PREFIX: Str = "SomeInstructions";
+// Lines of a symbol that say it is global or undefined.
+const ELF_GLOBAL: Str = "Binding: Global";
+const COFF_GLOBAL: Str = "StorageClass: External";
+const ELF_UNDEFINED: Str = "Section: Undefined";
+const COFF_UNDEFINED: Str = "Section: IMAGE_SYM_UNDEFINED";
+const MACH_O_UNDEFINED: Str = "Type: Undef";
+const NO_SECTION: Str = "Section:";
+
+// One symbol of an object.
+pub struct SymbolFact {
+    pub name: String,
+    pub global: bool,
+    pub defined: bool,
+}
+
+fn is_blank(b: u8) -> bool {
+    b == SPACE || b == TAB || b == CARRIAGE_RETURN || b == LINE_FEED
+}
+
+// `data` without the blank bytes at either end.
+pub fn trimmed(in data: Slice[u8]) -> String {
+    let mut from: u64 = 0;
+    let mut to = data.len();
+    while from < to && is_blank(byte(in data, from)) {
+        from = from +% 1;
+    }
+    while to > from && is_blank(byte(in data, to -% 1)) {
+        to = to -% 1;
+    }
+    text_of(in data[from..to])
+}
+
+// `line` without a last ` (...)`.
+fn without_note(in line: Slice[u8]) -> String {
+    let n = line.len();
+    if n == 0 || byte(in line, n -% 1) != CLOSE_PARENTHESIS {
+        return text_of(in line);
+    }
+    let mut at = n -% 1;
+    while at > 0 {
+        if byte(in line, at) == OPEN_PARENTHESIS && byte(in line, at -% 1) == SPACE {
+            return trimmed(in line[0..at]);
+        }
+        at = at -% 1;
+    }
+    text_of(in line)
+}
+
+// Whether the line stays as it is.
+fn whole(in line: Slice[u8]) -> bool {
+    starts_with(in line, in FORMAT_PREFIX.as_bytes())
+        || starts_with(in line, in ARCH_PREFIX.as_bytes())
+        || starts_with(in line, in SECTION_BLOCK_PREFIX.as_bytes())
+        || starts_with(in line, in ELF_ALIGNMENT_PREFIX.as_bytes())
+        || starts_with(in line, in ALIGNMENT_PREFIX.as_bytes())
+        || starts_with(in line, in ELF_FLAG_PREFIX.as_bytes())
+        || starts_with(in line, in COFF_FLAG_PREFIX.as_bytes())
+        || starts_with(in line, in CODE_FLAG_PREFIX.as_bytes())
+        || starts_with(in line, in INSTRUCTIONS_FLAG_PREFIX.as_bytes())
+        || line.eq(in SYMBOL_BLOCK.as_bytes())
+        || line.eq(in EXTERN_LINE.as_bytes())
+        || line.eq(in PRIVATE_EXTERN_LINE.as_bytes())
+}
+
+// A relocation without its offset, and on COFF without its symbol's index.
+fn relocation(in line: Slice[u8]) -> String {
+    let mut at: u64 = 0;
+    while at < line.len() && byte(in line, at) != SPACE {
+        at = at +% 1;
+    }
+    let rest = trimmed(in line[at..line.len()]);
+    if contains(in rest.as_bytes(), in COFF_RELOCATION.as_bytes()) {
+        without_note(in rest.as_bytes())
+    } else {
+        rest
+    }
+}
+
+// The kept form of one trimmed line, or nothing for a line that is left out.
+fn kept(in line: Slice[u8]) -> String {
+    if starts_with(in line, in RELOCATION_PREFIX.as_bytes()) {
+        return relocation(in line);
+    }
+    if starts_with(in line, in SIZE_PREFIX.as_bytes())
+        || starts_with(in line, in RAW_SIZE_PREFIX.as_bytes())
+    {
+        let empty = ends_with(in line, in DECIMAL_ZERO_END.as_bytes())
+            || ends_with(in line, in HEX_ZERO_END.as_bytes());
+        return if empty {
+            owned(in ZERO_SIZE)
+        } else {
+            owned(in SOME_SIZE)
+        };
+    }
+    if starts_with(in line, in NAME_PREFIX.as_bytes())
+        || starts_with(in line, in TYPE_PREFIX.as_bytes())
+        || starts_with(in line, in FILE_TYPE_PREFIX.as_bytes())
+        || starts_with(in line, in BINDING_PREFIX.as_bytes())
+        || starts_with(in line, in SECTION_PREFIX.as_bytes())
+        || starts_with(in line, in STORAGE_PREFIX.as_bytes())
+        || starts_with(in line, in COMPLEX_PREFIX.as_bytes())
+    {
+        return without_note(in line);
+    }
+    if whole(in line) {
+        return text_of(in line);
+    }
+    String::new()
+}
+
+// The kept lines of the output of `llvm-readobj`.
+pub fn summary(in output: Slice[u8]) -> ChunkSeq[String] {
+    let mut found = ChunkSeq::new[String]();
+    for line in lines(in output) {
+        let bare = trimmed(in line.as_bytes());
+        let one = kept(in bare.as_bytes());
+        if one.len() > 0 {
+            found.push(sink one);
+        }
+    }
+    found
+}
+
+pub fn one_a_line(in kept_lines: ChunkSeq[String]) -> ChunkSeq[u8] {
+    let mut built = ChunkSeq::new[u8]();
+    for line in kept_lines {
+        built.extend(in line.as_bytes());
+        built.push(LINE_FEED);
+    }
+    built
+}
+
+// Whether a kept line says the symbol is not defined here.
+fn says_undefined(in line: Slice[u8]) -> bool {
+    starts_with(in line, in ELF_UNDEFINED.as_bytes())
+        || starts_with(in line, in COFF_UNDEFINED.as_bytes())
+        || starts_with(in line, in MACH_O_UNDEFINED.as_bytes())
+        || line.eq(in NO_SECTION.as_bytes())
+}
+
+fn says_global(in line: Slice[u8]) -> bool {
+    line.eq(in ELF_GLOBAL.as_bytes())
+        || line.eq(in COFF_GLOBAL.as_bytes())
+        || line.eq(in EXTERN_LINE.as_bytes())
+}
+
+fn name_of(in line: Slice[u8]) -> String {
+    let at = NAME_PREFIX.len();
+    trimmed(in line[at..line.len()])
+}
+
+// The named symbols of a summary.
+pub fn symbols(in kept_lines: ChunkSeq[String]) -> ChunkSeq[SymbolFact] {
+    let mut found = ChunkSeq::new[SymbolFact]();
+    let mut open = false;
+    let mut name = String::new();
+    let mut global = false;
+    let mut defined = true;
+    for line in kept_lines {
+        let bytes = line.as_bytes();
+        if bytes.eq(in SYMBOL_BLOCK.as_bytes()) {
+            if open && name.len() > 0 {
+                found.push(SymbolFact {
+                    name: owned(in name.as_str()),
+                    global: global,
+                    defined: defined,
+                });
+            }
+            open = true;
+            name = String::new();
+            global = false;
+            defined = true;
+        } else if open {
+            if starts_with(in bytes, in NAME_PREFIX.as_bytes()) {
+                name = name_of(in bytes);
+            }
+            global = global || says_global(in bytes);
+            defined = defined && !says_undefined(in bytes);
+        }
+    }
+    if open && name.len() > 0 {
+        found.push(SymbolFact { name: owned(in name.as_str()), global: global, defined: defined });
+    }
+    found
+}
+
+pub fn exports(in found: ChunkSeq[SymbolFact], in name: Str) -> bool {
+    for symbol in found {
+        if symbol.global && symbol.defined && symbol.name.as_bytes().eq(in name.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn has_line(in kept_lines: ChunkSeq[String], in wanted: Str) -> bool {
+    for line in kept_lines {
+        if line.as_bytes().eq(in wanted.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn prefixed(in name: Str, mach_o: bool) -> String {
+    if mach_o {
+        join(in "_", in name)
+    } else {
+        owned(in name)
+    }
+}

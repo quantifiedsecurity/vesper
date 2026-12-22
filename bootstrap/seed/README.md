@@ -23,13 +23,6 @@ SIMD, threads, memory64, multiple memories, exception handling and stack
 switching are rejected at load with a message, never run wrongly. Programs
 built for the runner use the portable effect lowering.
 
-## Checks that use it
-
-`tests/wasm_seed_package_io.rs` in `crates/vesper-stage2-gate` builds `vwasm`
-from source with the host C compiler (`$CC`, else `cc`; MSVC's `cl.exe` on
-Windows) and runs the Stage 1 front end, as built by the current
-`@vesper/stage2`, over the front-end corpus under both Wasmtime and `vwasm`.
-
 ## Build and run
 
 ```sh

@@ -1,0 +1,101 @@
+
+fn mark[P: IsaProfile](inout data: Slice[u8], n: u64, needle: u8) -> u64 eff [Isa[P]] {
+    let pattern = VVec::splat[P, u8](needle);
+    let replacement = VVec::splat[P, u8](255);
+    let mut count: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if at >= n { break; }
+        let mask: VMask[P, u8] = P::active_mask[u8](at, n);
+        let chunk = VVec::load_masked(in data, at, mask, needle);
+        let hits = chunk.simd_eq(pattern).and(mask);
+        VVec::store_masked(inout data, at, hits, replacement);
+        count = wrapping_add(count, hits.count_ones());
+        at = wrapping_add(at, P::lanes[u8](mask));
+    }
+    count
+}
+pub fn mark_bytes(inout data: Slice[u8], n: u64, needle: u8) -> u64 {
+    if Isa::supported[Baseline128]() { mark[Baseline128](inout data, n, needle) } else { 0 }
+}
+pub fn profile_pair() -> u64 {
+    if Isa::supported[Baseline128]() {
+        let pair: (VVec[Baseline128, u8], VMask[Baseline128, u8]) =
+            (VVec::splat[Baseline128, u8](1), Baseline128::active_mask[u8](0, 7));
+        let (v, mask) = pair;
+        wrapping_add(widen_u64(VVec::reduce_add(v)), VMask::count_ones(mask))
+    } else { 0 }
+}
+pub fn fixed_mask(start: u64, end: u64) -> u64 {
+    if Isa::supported[Baseline128]() {
+        Mask::count(Mask::active[u8,16](start,end))
+    } else { 0 }
+}
+pub fn text_lanes(at: u64) -> u64 {
+    if Isa::supported[Baseline128]() {
+        let bytes = Vec::load_masked[u8, 16]("zé", at);
+        let active = Mask::in_bounds[u8, 16]("zé", at);
+        wrapping_add(Mask::count(active), widen_u64(Vec::reduce_xor(bytes)))
+    } else { 0 }
+}
+
+pub fn fixed_lanes(k: u64) -> u64 {
+    if Isa::supported[Baseline128]() {
+        let a = Vec::from[u32, 4](1, 8, 3, 9);
+        let b = Vec::splat[u32, 4](5);
+        let v = Vec::select(Vec::gt(a, b), a, b);
+        let p = Vec::shuffle(Vec::replace(v, 2, 7), 1, 1, 2, 3);
+        widen_u64(Vec::reduce_add(Vec::shl(p, k)))
+    } else { 0 }
+}
+pub fn fused_lanes() -> u64 {
+    if Isa::supported[Baseline128]() {
+        let a = Vec::splat[f32, 4](from_bits_f32(1065355264));
+        let c = Vec::splat[f32, 4](from_bits_f32(3212840960));
+        let fused = Vec::mul_add(a, a, c);
+        let split = Vec::add(Vec::mul(a, a), c);
+        Mask::count(Vec::gt(fused, split))
+    } else { 0 }
+}
+
+pub fn checked_str(in text: Str, index: u64) -> Option[u8] { text.try_byte_at(index) }
+pub fn checked_slice(in bytes: Slice[u8], index: u64) -> Option[u8] { bytes.try_get(index) }
+pub fn borrowed_byte_count(in text: Str, in bytes: Slice[u8]) -> u64 {
+    wrapping_add(text.len(), bytes.len())
+}
+pub fn byte_fallback(in text: Str, index: u64) -> u8 {
+    handle Fail[RuntimeError] in {
+        text.byte_at(index)
+    } with {
+        return value => value,
+        raise(error, resume) => 255,
+    }
+}
+pub fn order_bits(in a: Str, in b: Str) -> u64 {
+    let mut bits: u64 = 0;
+    if a == b { bits = bits | 1; }
+    if a != b { bits = bits | 2; }
+    if a < b { bits = bits | 4; }
+    if a <= b { bits = bits | 8; }
+    if a > b { bits = bits | 16; }
+    if a >= b { bits = bits | 32; }
+    bits
+}
+pub fn realtime_text(in a: Str, in b: Str) -> bool eff [Realtime] { a == b }
+pub fn consttime_text(in a: Str, in b: Str) -> bool eff [ConstTime] { a == b }
+const MISSING_BYTE: u64 = 256;
+const BYTE_RESULT_BASE: u64 = MISSING_BYTE + 1;
+pub fn literal_text_indices(in text: Str) -> u64 {
+    let prefix = match text.try_byte_at(0) {
+        Option::Some(byte) => widen_u64(byte),
+        Option::None => MISSING_BYTE,
+    };
+    let second = handle Fail[RuntimeError] in {
+        widen_u64(text.byte_at(1))
+    } with {
+        return value => value,
+        raise(error, resume) => MISSING_BYTE,
+    };
+    wrapping_add(wrapping_mul(prefix, BYTE_RESULT_BASE), second)
+}
+pub fn signed_text_index(in text: Str) -> Option[u8] { text.try_byte_at(0i64) }

@@ -1,0 +1,171 @@
+// Calls the component `vesper build` writes for a list of strings returned as it
+// came, on one instance, many times.
+//
+// `echo <component> <memory limit> <payload bytes>` calls it under the limit:
+// the canonical post-return releases each call's strings, or the store runs out.
+// The exit status is 0, or the number of the first check that failed.
+use @vesper-std/env::{arg_bytes};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/wasmtime::{
+    EngineSettings,
+    StoreLimits,
+    ValueKind,
+    call,
+    compile_component,
+    delete_values,
+    element_of,
+    exported_function,
+    instantiate,
+    length_of,
+    new_engine,
+    new_list,
+    new_store,
+    new_values,
+    set_bytes,
+    string_of,
+    value_at,
+};
+
+// How many calls one instance takes.
+const CALLS: u64 = 256;
+const PARAMETERS: u64 = 3;
+const TEXT_COUNT: u64 = 3;
+const STACK_BYTES: u64 = 1048576;
+const UNLIMITED: i64 = -1;
+const ENTRY_INTERFACE: Str = "vesper:program/entry@0.1.0";
+const ENTRY_FUNCTION: Str = "main";
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const LETTER: u8 = 120;
+// The first failed check.
+const NO_ARGUMENTS: i32 = 1;
+const NOT_LOADED: i32 = 2;
+const CALL_FAILED: i32 = 3;
+const WRONG_ANSWER: i32 = 4;
+fn byte(in data: Slice[u8], at: u64) -> u8 {
+    data.try_get(at).unwrap_or(0)
+}
+
+fn number(in data: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for at in 0..data.len() {
+        value = value *% DECIMAL_BASE +% widen_u64(byte(in data, at) -% DIGIT_ZERO);
+    }
+    value
+}
+
+fn argument(at: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(at) {
+        Option::Some(data) => data,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// The three strings every call passes and gets back.
+fn texts(payload: u64) -> ChunkSeq[String] {
+    let mut letters = ChunkSeq::new[u8]();
+    letters.resize(payload, LETTER);
+    let mut all = ChunkSeq::new[String]();
+    let mut first = String::new();
+    first.push_str(in "λ");
+    all.push(sink first);
+    all.push(String::new());
+    let mut last = String::new();
+    if let Option::Some(text) = String::from_utf8(in letters.as_slice()) {
+        last.push_str(in text.as_str());
+    }
+    all.push(sink last);
+    all
+}
+
+fn answered(results: u64, in sent: ChunkSeq[String]) -> bool eff [Ffi[WasmtimeMemory]] {
+    if length_of(results) != TEXT_COUNT {
+        return false;
+    }
+    let mut at: u64 = 0;
+    for text in sent {
+        let got = string_of(element_of(results, at));
+        if !got.as_slice().eq(in text.as_str().as_bytes()) {
+            return false;
+        }
+        at = at +% 1;
+    }
+    true
+}
+
+fn echo(in wasm: Slice[u8], limit: u64, payload: u64) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let engine = new_engine(
+        in EngineSettings {
+            consume_fuel: false,
+            epoch_interruption: false,
+            max_wasm_stack_bytes: STACK_BYTES,
+        },
+    );
+    let component = match compile_component(engine, in wasm) {
+        Result::Ok(compiled) => compiled,
+        Result::Err(_) => return NOT_LOADED,
+    };
+    let store = new_store(
+        engine,
+        in StoreLimits {
+            memory_bytes: wrapping_i64(limit),
+            table_elements: UNLIMITED,
+            instances: UNLIMITED,
+            tables: UNLIMITED,
+            memories: UNLIMITED,
+        },
+    );
+    let context = Wasmtime::wasmtime_store_context(store);
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    let instance = match instantiate(linker, context, component) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return NOT_LOADED,
+    };
+    let function = match exported_function(context, in instance, ENTRY_INTERFACE, ENTRY_FUNCTION) {
+        Option::Some(found) => found,
+        Option::None => return NOT_LOADED,
+    };
+    let sent = texts(payload);
+    let args = new_values(1);
+    new_list(args, TEXT_COUNT);
+    let mut at: u64 = 0;
+    for text in sent {
+        set_bytes(element_of(args, at), in ValueKind::Text, in text.as_str().as_bytes());
+        at = at +% 1;
+    }
+    let mut failed: i32 = 0;
+    let mut round: u64 = 0;
+    while round < CALLS && failed == 0 {
+        let results = new_values(1);
+        if call(context, in function, args, 1, results, 1) != 0 {
+            failed = CALL_FAILED;
+        } else if !answered(results, in sent) {
+            failed = WRONG_ANSWER;
+        }
+        delete_values(results, 1);
+        round = round +% 1;
+    }
+    delete_values(args, 1);
+    Wasmtime::wasmtime_component_linker_delete(linker);
+    Wasmtime::wasmtime_store_delete(store);
+    Wasmtime::wasmtime_component_delete(component);
+    Wasmtime::wasm_engine_delete(engine);
+    failed
+}
+
+pub fn main() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let path = argument(1);
+    if path.is_empty() {
+        return NO_ARGUMENTS;
+    }
+    let limit = number(in argument(2).as_slice());
+    let payload = number(in argument(3).as_slice());
+    handle Fail[IoError] in {
+        let wasm = read_path(in path.as_slice());
+        echo(in wasm.as_slice(), limit, payload)
+    } with {
+        return code => code,
+        raise(_, _) => NOT_LOADED,
+    }
+}

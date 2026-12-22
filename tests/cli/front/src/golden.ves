@@ -1,0 +1,384 @@
+// The "answers v1" files under data/answers (format in data/README.md): the
+// recorded exit status, stdout and stderr of each case, one file per command
+// family, rows sorted by case.
+use @vesper-std/fmt::{write_u64};
+use @vesper-std/fs::{IoError, exists, read, write};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+
+use self::text::{byte, parse_decimal};
+
+// A stream of at most this many bytes of valid UTF-8 is recorded as text.
+const INLINE_MAX: u64 = 1024;
+const FORMAT_LINE: Str = "#vesper-answers v1";
+const RECORDED_BY_LINE: Str = "#recorded-by vesper tests/cli/front";
+const DIGEST_PREFIX: Str = "blake3:";
+const INLINE_PREFIX: u8 = 61;
+const COMMENT_MARK: u8 = 35;
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const BACKSLASH: u8 = 92;
+const COLON: u8 = 58;
+const DELETE: u8 = 127;
+// A C1 control character, U+0080 to U+009F, is these two bytes in UTF-8.
+const C1_LEAD: u8 = 194;
+const C1_FIRST: u8 = 128;
+const C1_LAST: u8 = 159;
+const HEX_RADIX: u8 = 16;
+const DECIMAL_DIGITS: u8 = 10;
+const DIGIT_ZERO: u8 = 48;
+const LOWER_A: u8 = 97;
+
+// Where one row's fields are in its family's text.
+pub copy struct Row {
+    pub key_start: u64,
+    pub key_end: u64,
+    pub code_start: u64,
+    pub code_end: u64,
+    pub out_start: u64,
+    pub out_end: u64,
+    pub err_start: u64,
+    pub err_end: u64,
+}
+
+// The answers of one command family.
+pub struct Family {
+    pub name: String,
+    // The file as read, then the fields of rows blessed in this run.
+    pub text: ChunkSeq[u8],
+    pub header_end: u64,
+    pub rows: ChunkSeq[Row],
+    // Whether a case of this run named the row at the same index.
+    pub seen: ChunkSeq[bool],
+    // How many leading rows are in case order (the rows of the file).
+    pub sorted: u64,
+    pub changed: u64,
+    pub added: u64,
+    pub answered: u64,
+    pub declined: u64,
+    pub malformed: bool,
+}
+
+fn hex_digit(value: u8) -> u8 {
+    if value < DECIMAL_DIGITS {
+        DIGIT_ZERO +% value
+    } else {
+        LOWER_A +% (value -% DECIMAL_DIGITS)
+    }
+}
+
+fn push_hex_escape(value: u8, inout built: ChunkSeq[u8]) {
+    built.push(BACKSLASH);
+    built.extend(in "x".as_bytes());
+    built.push(hex_digit(value / HEX_RADIX));
+    built.push(hex_digit(value % HEX_RADIX));
+}
+
+// `data`, which is valid UTF-8, with backslashes and control characters
+// escaped.
+pub fn escape(in data: Slice[u8], inout built: ChunkSeq[u8]) {
+    let n = data.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let b = byte(in data, i);
+        if b == BACKSLASH {
+            built.extend(in "\\\\".as_bytes());
+        } else if b == TAB {
+            built.extend(in "\\t".as_bytes());
+        } else if b == LINE_FEED {
+            built.extend(in "\\n".as_bytes());
+        } else if b == CARRIAGE_RETURN {
+            built.extend(in "\\r".as_bytes());
+        } else if b < SPACE || b == DELETE {
+            push_hex_escape(b, inout built);
+        } else if b == C1_LEAD
+            && byte(in data, i +% 1) >= C1_FIRST
+            && byte(in data, i +% 1) <= C1_LAST
+        {
+            push_hex_escape(byte(in data, i +% 1), inout built);
+            i = i +% 1;
+        } else {
+            built.push(b);
+        }
+        i = i +% 1;
+    }
+}
+
+// The field that records the stream `data`.
+pub fn encode(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut field = ChunkSeq::new[u8]();
+    let text = data.len() <= INLINE_MAX && match String::from_utf8(in data) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    if text {
+        field.push(INLINE_PREFIX);
+        escape(in data, inout field);
+    } else {
+        let mut hex = String::new();
+        digest_hex(blake3(in data), inout hex);
+        field.extend(in DIGEST_PREFIX.as_bytes());
+        field.extend(in hex.as_bytes());
+        field.push(COLON);
+        write_u64(inout field, data.len());
+    }
+    field
+}
+
+// The end of the field or line that starts at `from`: the first `stop` or
+// line feed at or after it.
+fn field_end(in data: Slice[u8], from: u64, stop: u8) -> u64 {
+    let n = data.len();
+    let mut i = from;
+    while i < n && byte(in data, i) != stop && byte(in data, i) != LINE_FEED {
+        i = i +% 1;
+    }
+    i
+}
+
+// The family `name` read from `path`, or an empty one when there is no file.
+// A file that is not in the format reads as empty, with `malformed` set.
+pub fn open_family(in name: Str, in path: Str) -> Family eff [Ffi[StdFs], Fail[IoError]] {
+    let text = if exists(in path) {
+        read(in path)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let mut family_name = String::new();
+    family_name.push_str(in name);
+    let mut rows = ChunkSeq::new[Row]();
+    let n = text.len();
+    let mut at: u64 = 0;
+    let mut header_end: u64 = 0;
+    let mut malformed = false;
+    if n > 0 {
+        let first = field_end(in text.as_slice(), 0, LINE_FEED);
+        malformed = !text[0..first].eq(in FORMAT_LINE.as_bytes());
+        while at < n && byte(in text.as_slice(), at) == COMMENT_MARK {
+            at = field_end(in text.as_slice(), at, LINE_FEED) +% 1;
+        }
+        header_end = at;
+    }
+    while at < n {
+        let key_end = field_end(in text.as_slice(), at, TAB);
+        let code_end = field_end(in text.as_slice(), key_end +% 1, TAB);
+        let out_end = field_end(in text.as_slice(), code_end +% 1, TAB);
+        let err_end = field_end(in text.as_slice(), out_end +% 1, TAB);
+        if out_end >= n || byte(in text.as_slice(), out_end) != TAB {
+            malformed = true;
+            break;
+        }
+        rows.push(Row {
+            key_start: at,
+            key_end: key_end,
+            code_start: key_end +% 1,
+            code_end: code_end,
+            out_start: code_end +% 1,
+            out_end: out_end,
+            err_start: out_end +% 1,
+            err_end: err_end,
+        });
+        at = err_end +% 1;
+    }
+    if malformed {
+        rows.clear();
+    }
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(rows.len(), false);
+    let sorted = rows.len();
+    Family {
+        name: family_name,
+        text: text,
+        header_end: header_end,
+        rows: rows,
+        seen: seen,
+        sorted: sorted,
+        changed: 0,
+        added: 0,
+        answered: 0,
+        declined: 0,
+        malformed: malformed,
+    }
+}
+
+// Whether `i` names a row: `rows.len()` stands for no row.
+pub fn found(in family: Family, i: u64) -> bool {
+    i < family.rows.len()
+}
+
+// The first sorted row whose case is not before `key` (an escaped case).
+pub fn lower_bound(in family: Family, in key: Slice[u8]) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = family.sorted;
+    while low < high {
+        let middle = low +% (high -% low) / 2;
+        match family.rows.try_get(middle) {
+            Option::Some(row) => {
+                if family.text[row.key_start..row.key_end].cmp(in key) < 0 {
+                    low = middle +% 1;
+                } else {
+                    high = middle;
+                }
+            },
+            Option::None => high = middle,
+        }
+    }
+    low
+}
+
+// The row of the escaped case `key`, or `rows.len()`.
+pub fn find(in family: Family, in key: Slice[u8]) -> u64 {
+    let at = lower_bound(in family, in key);
+    if at < family.sorted {
+        if let Option::Some(row) = family.rows.try_get(at) {
+            if family.text[row.key_start..row.key_end].eq(in key) {
+                return at;
+            }
+        }
+    }
+    for i in family.sorted..family.rows.len() {
+        if let Option::Some(row) = family.rows.try_get(i) {
+            if family.text[row.key_start..row.key_end].eq(in key) {
+                return i;
+            }
+        }
+    }
+    family.rows.len()
+}
+
+// The exit status a row records.
+pub fn code_of(in family: Family, i: u64) -> u64 {
+    match family.rows.try_get(i) {
+        Option::Some(row) => parse_decimal(in family.text[row.code_start..row.code_end]),
+        Option::None => 0,
+    }
+}
+
+// Whether the row at `i` records this answer. `status_only` leaves stdout out.
+pub fn matches(
+    in family: Family,
+    i: u64,
+    code: u64,
+    in stdout: Slice[u8],
+    in stderr: Slice[u8],
+    status_only: bool,
+) -> bool {
+    match family.rows.try_get(i) {
+        Option::Some(row) => {
+            let out_field = encode(in stdout);
+            let err_field = encode(in stderr);
+            code == code_of(in family, i)
+                && (status_only
+                    || family.text[row.out_start..row.out_end].eq(in out_field.as_slice()))
+                && family.text[row.err_start..row.err_end].eq(in err_field.as_slice())
+        },
+        Option::None => false,
+    }
+}
+
+// Marks the row at `i` as named by a case.
+pub fn mark_seen(inout family: Family, i: u64) {
+    let _ = family.seen.try_set(i, true);
+}
+
+// Appends `field` to the family's text and returns where it is.
+fn append_field(inout family: Family, in field: Slice[u8]) -> (u64, u64) {
+    let start = family.text.len();
+    family.text.extend(in field);
+    (start, family.text.len())
+}
+
+// Writes this answer into the row of the escaped case `key`, adding the row
+// when there is none.
+pub fn bless(
+    inout family: Family,
+    in key: Slice[u8],
+    code: u64,
+    in stdout: Slice[u8],
+    in stderr: Slice[u8],
+) {
+    let mut code_field = ChunkSeq::new[u8]();
+    write_u64(inout code_field, code);
+    let out_field = encode(in stdout);
+    let err_field = encode(in stderr);
+    let at = find(in family, in key);
+    let (key_start, key_end) = append_field(inout family, in key);
+    let (code_start, code_end) = append_field(inout family, in code_field.as_slice());
+    let (out_start, out_end) = append_field(inout family, in out_field.as_slice());
+    let (err_start, err_end) = append_field(inout family, in err_field.as_slice());
+    let row = Row {
+        key_start: key_start,
+        key_end: key_end,
+        code_start: code_start,
+        code_end: code_end,
+        out_start: out_start,
+        out_end: out_end,
+        err_start: err_start,
+        err_end: err_end,
+    };
+    if family.rows.try_set(at, row) {
+        family.changed = family.changed +% 1;
+    } else {
+        family.rows.push(row);
+        family.seen.push(true);
+        family.added = family.added +% 1;
+    }
+}
+
+// How many rows no case of this run named.
+pub fn unseen(in family: Family) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..family.seen.len() {
+        if !family.seen.try_get(i).unwrap_or(true) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// Saves the file after a blessing run: the rows a case named, in case order.
+pub fn save(in family: Family, in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    // The kept rows in case order, by insertion: the rows of the file are in
+    // order already, so only added rows move.
+    let mut order = ChunkSeq::new[Row]();
+    for i in 0..family.rows.len() {
+        if !family.seen.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        if let Option::Some(row) = family.rows.try_get(i) {
+            order.push(row);
+            let mut at = order.len() -% 1;
+            while at > 0 {
+                let before = order.try_get(at -% 1).unwrap_or(row);
+                let after = family.text[row.key_start..row.key_end];
+                if family.text[before.key_start..before.key_end].cmp(in after) < 0 {
+                    break;
+                }
+                let _ = order.try_set(at, before);
+                at = at -% 1;
+            }
+            let _ = order.try_set(at, row);
+        }
+    }
+    let mut built = ChunkSeq::new[u8]();
+    if family.header_end > 0 {
+        built.extend(in family.text[0..family.header_end]);
+    } else {
+        built.extend(in FORMAT_LINE.as_bytes());
+        built.push(LINE_FEED);
+        built.extend(in RECORDED_BY_LINE.as_bytes());
+        built.push(LINE_FEED);
+    }
+    for row in order {
+        built.extend(in family.text[row.key_start..row.key_end]);
+        built.push(TAB);
+        built.extend(in family.text[row.code_start..row.code_end]);
+        built.push(TAB);
+        built.extend(in family.text[row.out_start..row.out_end]);
+        built.push(TAB);
+        built.extend(in family.text[row.err_start..row.err_end]);
+        built.push(LINE_FEED);
+    }
+    write(in path, in built.as_slice());
+}

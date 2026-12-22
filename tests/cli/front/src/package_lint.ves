@@ -1,0 +1,246 @@
+// `vesper lint --json` over a file of a package: the typed report of small
+// packages written in the scratch directory, and of two files of the
+// repository's own packages.
+use @vesper-std/fs::{IoError, create_dir_all, read, write};
+
+use self::run::{Context, problem, spawn};
+use self::text::{contains, decimal, join, join3, owned};
+
+const SCRATCH_DIRECTORY: Str = "package-lint";
+// A module of this many functions goes into every package written here: `lint`
+// reports a package smaller than that syntax-only
+// (https://github.com/robot-head/vesper/issues/9296).
+const PAD_SOURCE: Str = "src/pad.ves";
+const PAD_FUNCTIONS: u64 = 300;
+const SOURCE_DIRECTORY: Str = "src";
+const ROOT_SOURCE: Str = "src/lib.ves";
+const MANIFEST: Str = "Loom.toml";
+const TYPED_MANIFEST: Str = "[package]\nname = \"@test/typed-lint\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const DECLINE_MANIFEST: Str = "[package]\nname = \"@test/decline-lint\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+
+const DEPENDENCY_SOURCE: Str = "pub fn number() -> i64 { 1 }\npub fn unrelated(y: i64) -> bool { y == y }\n";
+// Padding that puts the finding of the typed root far into its file.
+const PADDING_LINE: Str = "// keep\n";
+const PADDING_LINES: u64 = 9000;
+const PADDED_BODY: Str = "use self::dep::{number};\npub fn main() -> bool { let x = number(); x == x }\n";
+const PADDED_FINDING: Str = "x == x";
+// The Wasm backend's encoder and the module it imports, linted as modules that
+// are not the root, with a function that mutates one field of its argument.
+const ENCODER_PACKAGE_SOURCE: Str = "packages/vesper-wasm-backend/src/enc.ves";
+const ENCODER_SOURCE: Str = "src/enc.ves";
+const ELEMENT_PACKAGE_SOURCE: Str = "packages/vesper-wasm-backend/src/element_code.ves";
+const ELEMENT_SOURCE: Str = "src/element_code.ves";
+const ENCODER_ADDITION: Str = "\npub struct LintPair { a: u64, b: u64 }\npub fn lint_bump(inout pair: LintPair) { pair.a = wrapping_add(pair.a, 1); }\n";
+const ENCODER_ROOT: Str = "use self::enc::{uleb_size};\npub fn main() -> u64 { uleb_size(1) }\n";
+// The checked UTF-8 constructor has a closed, empty effect row, and reads its
+// borrowed input.
+const DECODE_ROOT: Str = "pub fn decode(in bytes: Slice[u8]) -> Option[String] { String::from_utf8(in bytes) }\n";
+const GENERIC_METHOD_ROOT: Str = "pub fn number() -> i64 { 1 }\npub fn unrelated(y: i64) -> bool { y == y }\npub struct Holder { value: i64 }\nimpl Holder {\npub fn identity[T](sink x: T) -> T { x }\n}\n";
+const BROKEN_SOURCE: Str = "pub fn broken() -> i64 { true }\n";
+const BROKEN_ROOT: Str = "use self::bad::{broken};\npub fn main() -> i64 { broken() }\n";
+// A backend module whose report may be partial, and a module whose package
+// graph is too large to report as one.
+const BACKEND_MODULE: Str = "packages/vesper-wasm-backend/src/cfg.ves";
+const FETCH_MODULE: Str = "packages/vesper-loom-tuf/src/fetch.ves";
+
+const NO_SKIPS: Str = "\"skipped\": []";
+const NOTHING_UNAVAILABLE: Str = "\"unavailable\": []";
+const CHECKED: Str = "\"status\": \"checked\"";
+const SAME_OPERANDS: Str = "L0601";
+const NARROW_PROJECTION: Str = "L0101";
+const UNRELATED_NAME: Str = "unrelated";
+const INVALID_STATUS: Str = "\"status\":\"invalid\"";
+const GRAPH_DETAIL: Str = "\"detail\":\"graph check failed: dh_lint_graph_check\"";
+const DETAIL_KEY: Str = "\"detail\":";
+const GENERIC_DECLINE: Str = "checked module source map unavailable";
+const NO_WORK: Str = "\"work\": 0";
+
+fn under(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+fn put(in directory: Str, in relative: Str, in text: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let path = under(in directory, in relative);
+    write(in path.as_str(), in text.as_bytes());
+}
+
+fn pad_module() -> String {
+    let mut source = String::new();
+    for i in 0..PAD_FUNCTIONS {
+        source.push_str(in "pub fn pad");
+        source.push_str(in decimal(i).as_str());
+        source.push_str(in "(x: u64) -> u64 { wrapping_add(x, 1) }\n");
+    }
+    source
+}
+
+// Copies `source` of the repository to `target` of a package, with `added` after
+// it.
+fn copy(in repo: Str, in source: Str, in directory: Str, in target: Str, in added: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let from = under(in repo, in source);
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in read(in from.as_str()).as_slice());
+    text.extend(in added.as_bytes());
+    let to = under(in directory, in target);
+    write(in to.as_str(), in text.as_slice());
+}
+
+// Writes a package of the given manifest and root source.
+fn package(in directory: Str, in manifest: Str, in root: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in under(in directory, in SOURCE_DIRECTORY).as_str());
+    put(in directory, in MANIFEST, in manifest);
+    put(in directory, in ROOT_SOURCE, in root);
+    put(in directory, in PAD_SOURCE, in pad_module().as_str());
+}
+
+// What `vesper lint --json` prints for `file` from `directory`.
+fn report(inout context: Context, in directory: Str, in file: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = ChunkSeq::new[String]();
+    args.push(owned(in "lint"));
+    args.push(owned(in file));
+    args.push(owned(in "--json"));
+    match spawn(
+        in context.vesper.as_str(),
+        in directory,
+        in context.scratch.as_str(),
+        in args,
+        in ChunkSeq::new[String](),
+    ) {
+        Option::Some(answer) => {
+            let mut printed = ChunkSeq::new[u8]();
+            printed.extend(in answer.stdout.as_slice());
+            printed
+        },
+        Option::None => {
+            problem(inout context, in join(in "cannot run `vesper lint` on ", in file).as_str());
+            ChunkSeq::new[u8]()
+        },
+    }
+}
+
+fn holds(in printed: ChunkSeq[u8], in needle: Str) -> bool {
+    contains(in printed.as_slice(), in needle.as_bytes())
+}
+
+fn has(inout context: Context, in what: Str, in printed: ChunkSeq[u8], in needle: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    if !holds(in printed, in needle) {
+        let mut line = join3(in "lint of ", in what, in ": the report lacks ");
+        line.push_str(in needle);
+        problem(inout context, in line.as_str());
+    }
+}
+
+fn lacks(inout context: Context, in what: Str, in printed: ChunkSeq[u8], in needle: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    if holds(in printed, in needle) {
+        let mut line = join3(in "lint of ", in what, in ": the report holds ");
+        line.push_str(in needle);
+        problem(inout context, in line.as_str());
+    }
+}
+
+// Every finding and module of the report was analyzed.
+fn complete(inout context: Context, in what: Str, in printed: ChunkSeq[u8])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    has(inout context, in what, in printed, in NO_SKIPS);
+    has(inout context, in what, in printed, in NOTHING_UNAVAILABLE);
+}
+
+fn span_mark(in name: Str, offset: u64) -> String {
+    let mut mark = join3(in "\"", in name, in "\": ");
+    mark.push_str(in decimal(offset).as_str());
+    mark
+}
+
+// Where `needle` first is in `text`, or its length.
+fn position(in text: Str, in needle: Str) -> u64 {
+    let bytes = text.as_bytes();
+    let wanted = needle.as_bytes();
+    let size = wanted.len();
+    let mut at: u64 = 0;
+    while at +% size <= bytes.len() {
+        if bytes[at..(at +% size)].eq(in wanted) {
+            return at;
+        }
+        at = at +% 1;
+    }
+    bytes.len()
+}
+
+fn typed_package(inout context: Context, in directory: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut source = String::new();
+    for _ in 0..PADDING_LINES {
+        source.push_str(in PADDING_LINE);
+    }
+    source.push_str(in PADDED_BODY);
+    package(in directory, in TYPED_MANIFEST, in source.as_str());
+    put(in directory, in "src/dep.ves", in DEPENDENCY_SOURCE);
+    let start = position(in source.as_str(), in PADDED_FINDING);
+    let end = start +% PADDED_FINDING.as_bytes().len();
+    let padded = report(inout context, in directory, in ROOT_SOURCE);
+    complete(inout context, in "the padded root", in padded);
+    has(inout context, in "the padded root", in padded, in SAME_OPERANDS);
+    has(inout context, in "the padded root", in padded, in span_mark(in "start", start).as_str());
+    has(inout context, in "the padded root", in padded, in span_mark(in "end", end).as_str());
+    lacks(inout context, in "the padded root", in padded, in UNRELATED_NAME);
+
+    let repo = owned(in context.repo.as_str());
+    copy(in repo.as_str(), in ELEMENT_PACKAGE_SOURCE, in directory, in ELEMENT_SOURCE, in "");
+    copy(
+        in repo.as_str(),
+        in ENCODER_PACKAGE_SOURCE,
+        in directory,
+        in ENCODER_SOURCE,
+        in ENCODER_ADDITION,
+    );
+    put(in directory, in ROOT_SOURCE, in ENCODER_ROOT);
+    let backend = report(inout context, in directory, in ENCODER_SOURCE);
+    complete(inout context, in "the encoder module", in backend);
+    has(inout context, in "the encoder module", in backend, in NARROW_PROJECTION);
+
+    put(in directory, in ROOT_SOURCE, in DECODE_ROOT);
+    let decoded = report(inout context, in directory, in ROOT_SOURCE);
+    has(inout context, in "a UTF-8 decode", in decoded, in CHECKED);
+    complete(inout context, in "a UTF-8 decode", in decoded);
+}
+
+fn generic_method(inout context: Context, in directory: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    package(in directory, in TYPED_MANIFEST, in GENERIC_METHOD_ROOT);
+    let typed = report(inout context, in directory, in ROOT_SOURCE);
+    complete(inout context, in "a generic method", in typed);
+    has(inout context, in "a generic method", in typed, in SAME_OPERANDS);
+}
+
+fn declines(inout context: Context, in directory: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    package(in directory, in DECLINE_MANIFEST, in BROKEN_ROOT);
+    put(in directory, in "src/bad.ves", in BROKEN_SOURCE);
+    let broken = report(inout context, in directory, in ROOT_SOURCE);
+    has(inout context, in "an ill-typed dependency", in broken, in INVALID_STATUS);
+    has(inout context, in "an ill-typed dependency", in broken, in GRAPH_DETAIL);
+
+    let repo = owned(in context.repo.as_str());
+    let backend = report(inout context, in repo.as_str(), in BACKEND_MODULE);
+    if !holds(in backend, in CHECKED) {
+        has(inout context, in BACKEND_MODULE, in backend, in DETAIL_KEY);
+    }
+    lacks(inout context, in BACKEND_MODULE, in backend, in GENERIC_DECLINE);
+
+    let fetch = report(inout context, in repo.as_str(), in FETCH_MODULE);
+    has(inout context, in FETCH_MODULE, in fetch, in CHECKED);
+    complete(inout context, in FETCH_MODULE, in fetch);
+    lacks(inout context, in FETCH_MODULE, in fetch, in NO_WORK);
+}
+
+pub fn check_package_lint(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
+    typed_package(inout context, in under(in directory.as_str(), in "typed").as_str());
+    generic_method(inout context, in under(in directory.as_str(), in "generic").as_str());
+    declines(inout context, in under(in directory.as_str(), in "decline").as_str());
+}
