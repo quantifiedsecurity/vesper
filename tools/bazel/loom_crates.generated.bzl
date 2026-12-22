@@ -450,6 +450,27 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "slang_package",
+            directory = "vesper/slang",
+            deps = [
+                "//crates/vesper-ignis-shader:port_package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+                "//packages/vesper-wasmtime:package",
+            ],
+        ),
+        struct(
+            name = "slang-probe_package",
+            directory = "vesper/slang-probe",
+            deps = [
+                "//crates/vesper-ignis-shader:port_package",
+                "//crates/vesper-ignis-shader:slang_package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+                "//packages/vesper-wasmtime:package",
+            ],
+        ),
+        struct(
             name = "wgsl_package",
             directory = "vesper/wgsl",
             deps = [

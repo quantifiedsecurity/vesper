@@ -1,0 +1,228 @@
+// The bundle of one compilation: every target's reflection and one code blob
+// per entry, read out of the frame `decode_bundle` returns.
+use @vesper/ignis-shader::{TARGET_HLSL, TARGET_METAL, TARGET_SPIRV, verify_wire_record};
+use self::error::{ErrorKind, SlangError, error};
+
+// A frame word, and where the targets start: after the status and the count.
+const FRAME_WORD: u64 = 4;
+const TARGET_COUNT_AT: u64 = 4;
+const TARGETS_AT: u64 = 8;
+
+const UNKNOWN_SPIRV: Str = "unknown SPIR-V entry";
+const MISALIGNED: Str = "misaligned SPIR-V";
+const DISAGREES: Str = " layout disagrees with ";
+const SPIRV_NAME: Str = "Spirv";
+const HLSL_NAME: Str = "Hlsl";
+const METAL_NAME: Str = "Metal";
+
+// The ordered entry names of a request, each behind its four-byte
+// little-endian length, as `@vesper/ignis-shader` reads them.
+pub struct Entries {
+    pub packed: ChunkSeq[u8],
+    pub count: u64,
+}
+
+pub struct Bundle {
+    // The name of the request this answers.
+    pub key: String,
+    // Fuel the guest used; `None` for a bundle read from the store.
+    pub fuel_consumed: Option[u64],
+    pub entries: Entries,
+    pub frame: ChunkSeq[u8],
+}
+
+// A host record a shader's parameter must be laid out as.
+pub struct WireRecord {
+    pub parameter: ChunkSeq[u8],
+    pub size: u64,
+    pub fields: ChunkSeq[u8],
+    pub field_count: u64,
+}
+
+// A word of a wire record: its bytes, little-endian.
+const RECORD_WORD_BYTES: u64 = 4;
+const BITS_PER_BYTE: u32 = 8;
+
+fn put_word(inout bytes: ChunkSeq[u8], value: u64) {
+    for byte in 0..RECORD_WORD_BYTES {
+        let shift = wrapping_u32(byte) *% BITS_PER_BYTE;
+        bytes.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+    }
+}
+
+pub fn new_entries() -> Entries {
+    Entries { packed: ChunkSeq::new[u8](), count: 0 }
+}
+
+pub fn add_entry(inout entries: Entries, name: Str) {
+    let bytes = name.as_bytes();
+    put_word(inout entries.packed, bytes.len());
+    entries.packed.extend(in bytes);
+    entries.count = entries.count +% 1;
+}
+
+pub fn new_wire_record(parameter: Str, size: u64) -> WireRecord {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in parameter.as_bytes());
+    WireRecord { parameter: name, size, fields: ChunkSeq::new[u8](), field_count: 0 }
+}
+
+// Adds a field: its offset and size in bytes, its Slang scalar type, e.g.
+// `float32`, and its number of lanes.
+pub fn add_field(
+    inout record.{fields, field_count}: WireRecord,
+    name: Str,
+    offset: u64,
+    bytes: u64,
+    scalar: Str,
+    lanes: u64,
+) {
+    put_word(inout record.fields, offset);
+    put_word(inout record.fields, bytes);
+    put_word(inout record.fields, lanes);
+    let label = name.as_bytes();
+    put_word(inout record.fields, label.len());
+    record.fields.extend(in label);
+    let kind = scalar.as_bytes();
+    put_word(inout record.fields, kind.len());
+    record.fields.extend(in kind);
+    record.field_count = record.field_count +% 1;
+}
+
+fn word(in frame: Slice[u8], at: u64) -> u64 {
+    match frame.try_read_u32_le(at) {
+        Option::Some(value) => widen_u64(value),
+        Option::None => 0,
+    }
+}
+
+// The entry's place in the request, if it names one.
+fn entry_index(in entries: Entries, in name: Slice[u8]) -> Option[u64] {
+    let mut at: u64 = 0;
+    for index in 0..entries.count {
+        let length = word(in entries.packed.as_slice(), at);
+        let start = at +% FRAME_WORD;
+        let end = start +% length;
+        if entries.packed[start..end].eq(in name) {
+            return Option::Some(index);
+        }
+        at = end;
+    }
+    Option::None
+}
+
+// Where the blobs of target `index` start: after its kind.
+fn target_start(in bundle: Bundle, index: u64) -> u64 {
+    let frame = bundle.frame.as_slice();
+    let mut at: u64 = TARGETS_AT;
+    for _ in 0..index {
+        // The reflection and each entry's code, each behind its length.
+        at = at +% FRAME_WORD;
+        for _ in 0..(bundle.entries.count +% 1) {
+            at = at +% FRAME_WORD +% word(in frame, at);
+        }
+    }
+    at
+}
+
+pub fn target_count(in bundle: Bundle) -> u64 {
+    word(in bundle.frame.as_slice(), TARGET_COUNT_AT)
+}
+
+// The kind of target `index`: `TARGET_SPIRV`, `TARGET_HLSL` or `TARGET_METAL`.
+pub fn target_kind(in bundle: Bundle, index: u64) -> u64 {
+    word(in bundle.frame.as_slice(), target_start(in bundle, index))
+}
+
+fn target_index(in bundle: Bundle, kind: u64) -> Option[u64] {
+    for index in 0..target_count(in bundle) {
+        if target_kind(in bundle, index) == kind {
+            return Option::Some(index);
+        }
+    }
+    Option::None
+}
+
+// Blob `blob` of target `index`: 0 is its reflection, then one per entry.
+fn blob_of(in bundle: Bundle, index: u64, blob: u64) -> ChunkSeq[u8] {
+    let frame = bundle.frame.as_slice();
+    let mut at = target_start(in bundle, index) +% FRAME_WORD;
+    for _ in 0..blob {
+        at = at +% FRAME_WORD +% word(in frame, at);
+    }
+    let start = at +% FRAME_WORD;
+    let end = start +% word(in frame, at);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in frame[start..end]);
+    bytes
+}
+
+// The JSON text of Slang's reflection for a target, with the `stage` of every
+// entry point present.
+pub fn reflection(in bundle: Bundle, kind: u64) -> Option[ChunkSeq[u8]] {
+    match target_index(in bundle, kind) {
+        Option::Some(index) => Option::Some(blob_of(in bundle, index, 0)),
+        Option::None => Option::None,
+    }
+}
+
+// The code of entry `name` on a target.
+pub fn code(in bundle: Bundle, kind: u64, name: Str) -> Option[ChunkSeq[u8]] {
+    let Option::Some(index) = target_index(in bundle, kind) else {
+        return Option::None;
+    };
+    match entry_index(in bundle.entries, in name.as_bytes()) {
+        Option::Some(entry) => Option::Some(blob_of(in bundle, index, entry +% 1)),
+        Option::None => Option::None,
+    }
+}
+
+// The SPIR-V words of entry `name`.
+pub fn spirv(in bundle: Bundle, name: Str) -> Result[ChunkSeq[u32], SlangError] {
+    let Option::Some(bytes) = code(in bundle, TARGET_SPIRV, name) else {
+        return Result::Err(error(ErrorKind::Artifact, UNKNOWN_SPIRV));
+    };
+    if bytes.len() % FRAME_WORD != 0 {
+        return Result::Err(error(ErrorKind::Artifact, MISALIGNED));
+    }
+    let mut words: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for index in 0..(bytes.len() / FRAME_WORD) {
+        let value = match bytes.as_slice().try_read_u32_le(index *% FRAME_WORD) {
+            Option::Some(found) => found,
+            Option::None => 0,
+        };
+        words.push(value);
+    }
+    Result::Ok(words)
+}
+
+fn target_name(kind: u64) -> Str {
+    if kind == TARGET_HLSL {
+        HLSL_NAME
+    } else if kind == TARGET_METAL {
+        METAL_NAME
+    } else {
+        SPIRV_NAME
+    }
+}
+
+// Checks every field on every target of the bundle, before a host record is
+// uploaded: the first target that disagrees is the failure.
+pub fn verify(in bundle: Bundle, in record: WireRecord) -> Result[u64, SlangError] {
+    for index in 0..target_count(in bundle) {
+        let described = blob_of(in bundle, index, 0);
+        if !verify_wire_record(
+            in described.as_slice(),
+            in record.parameter.as_slice(),
+            record.size,
+            in record.fields.as_slice(),
+            record.field_count,
+        ) {
+            let mut failure = error(ErrorKind::Wire, target_name(target_kind(in bundle, index)));
+            failure.message.extend(in DISAGREES.as_bytes());
+            failure.message.extend(in record.parameter.as_slice());
+            return Result::Err(failure);
+        }
+    }
+    Result::Ok(target_count(in bundle))
+}

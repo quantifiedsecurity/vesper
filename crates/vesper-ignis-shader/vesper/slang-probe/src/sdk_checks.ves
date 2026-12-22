@@ -1,0 +1,237 @@
+// Checks against the pinned Slang guest: one module, three targets, the layout
+// of its records, the store and a ray-tracing extension.
+use @vesper/ignis-shader::{
+    SELECT_PORTABLE,
+    SELECT_VULKAN,
+    TARGET_HLSL,
+    TARGET_METAL,
+    TARGET_SPIRV,
+};
+use @vesper/ignis-slang::{
+    Bundle,
+    Compiler,
+    Entries,
+    SlangError,
+    WireRecord,
+    add_entry,
+    add_field,
+    close_compiler,
+    code,
+    compile,
+    compile_checked,
+    new_entries,
+    new_wire_record,
+    open_compiler,
+    spirv,
+    target_count,
+    verify,
+};
+use self::support::{
+    DIAGNOSTICS_FAILURE,
+    REQUEST_FAILURE,
+    WIRE_FAILURE,
+    bytes_of,
+    check,
+    contains,
+    joined,
+    kind_code,
+    read_file,
+    same,
+};
+
+const FIRST: Str = "integrate";
+const SECOND: Str = "reverse";
+const RAY: Str = "shadeByMaterial";
+const PARAMETER: Str = "particles";
+const RECORD_BYTES: u64 = 32;
+const FIELD_BYTES: u64 = 16;
+const LANES: u64 = 4;
+const MISPLACED: u64 = 12;
+const PORTABLE_TARGETS: u64 = 3;
+
+fn entries_of(first: Str, second: Str) -> Entries {
+    let mut entries = new_entries();
+    add_entry(inout entries, first);
+    add_entry(inout entries, second);
+    entries
+}
+
+fn particles(offset: u64, scalar: Str) -> WireRecord {
+    let mut record = new_wire_record(PARAMETER, RECORD_BYTES);
+    add_field(inout record, "position", 0, FIELD_BYTES, "float32", LANES);
+    add_field(inout record, "velocity", offset, FIELD_BYTES, scalar, LANES);
+    record
+}
+
+fn ask(
+    inout compiler: Compiler,
+    in source: Slice[u8],
+    in entries: Entries,
+    selection: u64,
+) -> Result[Bundle, SlangError] eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    compile(inout compiler, in source, in entries, selection)
+}
+
+fn verifies(in bundle: Bundle, in record: WireRecord) -> bool {
+    match verify(in bundle, in record) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn blob(in bundle: Bundle, kind: u64, name: Str) -> ChunkSeq[u8] {
+    match code(in bundle, kind, name) {
+        Option::Some(bytes) => bytes,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn words_of(in bundle: Bundle, name: Str) -> ChunkSeq[u8] {
+    blob(in bundle, TARGET_SPIRV, name)
+}
+
+fn bundle_checks(in bundle: Bundle) -> bool eff [Ffi[StdFs]] {
+    let mut ok = check("three targets", target_count(in bundle) == PORTABLE_TARGETS);
+    let spirv_first = words_of(in bundle, FIRST);
+    let spirv_second = words_of(in bundle, SECOND);
+    let hlsl = blob(in bundle, TARGET_HLSL, FIRST);
+    let metal = blob(in bundle, TARGET_METAL, SECOND);
+    ok = check(
+        "code for every target",
+        !spirv_first.is_empty()
+            && !spirv_second.is_empty()
+            && !hlsl.is_empty()
+            && !metal.is_empty(),
+    )
+        && ok;
+    ok = check(
+        "each entry has its own code",
+        !same(in spirv_first.as_slice(), in spirv_second.as_slice()),
+    )
+        && ok;
+    let right = particles(FIELD_BYTES, "float32");
+    ok = check("the record's layout", verifies(in bundle, in right)) && ok;
+    let moved = particles(MISPLACED, "float32");
+    ok = check("a misplaced field", !verifies(in bundle, in moved)) && ok;
+    let retyped = particles(FIELD_BYTES, "int32");
+    check("a retyped field", !verifies(in bundle, in retyped)) && ok
+}
+
+fn kind_is(in answer: Result[Bundle, SlangError], wanted: u64) -> bool {
+    match answer {
+        Result::Ok(_) => false,
+        Result::Err(failure) => {
+            let found = kind_code(failure.kind);
+            found == wanted
+        },
+    }
+}
+
+fn compiler_checks(inout compiler: Compiler, in shaders: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let path = joined(in shaders, "sample.slang");
+    let sample = read_file(in path.as_slice());
+    let entries = entries_of(FIRST, SECOND);
+    match ask(inout compiler, in sample.as_slice(), in entries, SELECT_PORTABLE) {
+        Result::Ok(built) => {
+            let mut ok = built_checks(inout compiler, in sample.as_slice(), in entries, in built);
+            ok = selection_check(inout compiler, in sample.as_slice(), in entries, in built) && ok;
+            ok = refusal_checks(inout compiler, in sample.as_slice(), in entries) && ok;
+            ray_check(inout compiler, in shaders) && ok
+        },
+        Result::Err(_) => check("the sample compiles", false),
+    }
+}
+
+// The layout of the compiled sample `built`, and the store's answer for it.
+fn built_checks(
+    inout compiler: Compiler,
+    in sample: Slice[u8],
+    in entries: Entries,
+    in built: Bundle,
+) -> bool eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut ok = check("the guest reports its fuel", built.fuel_consumed.unwrap_or(0) > 0);
+    ok = bundle_checks(in built) && ok;
+    let moved = particles(MISPLACED, "float32");
+    let refused = compile_checked(inout compiler, in sample, in entries, SELECT_PORTABLE, in moved);
+    ok = check("compile_checked refuses a cached mismatch", kind_is(in refused, WIRE_FAILURE))
+        && ok;
+    let again = ask(inout compiler, in sample, in entries, SELECT_PORTABLE);
+    let frame = built.frame.as_slice();
+    check("the store answers", served(in again, in frame)) && ok
+}
+
+// Whether `answer` came from the store and holds the bytes `frame`.
+fn served(in answer: Result[Bundle, SlangError], in frame: Slice[u8]) -> bool {
+    match answer {
+        Result::Ok(cached) =>
+            cached.fuel_consumed.is_none() && same(in cached.frame.as_slice(), in frame),
+        Result::Err(_) => false,
+    }
+}
+
+fn selection_check(
+    inout compiler: Compiler,
+    in sample: Slice[u8],
+    in entries: Entries,
+    in built: Bundle,
+) -> bool eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match ask(inout compiler, in sample, in entries, SELECT_VULKAN) {
+        Result::Ok(other) => {
+            let theirs = other.key.as_str();
+            let ours = built.key.as_str();
+            check("another selection has another key", !theirs.as_bytes().eq(in ours.as_bytes()))
+        },
+        Result::Err(_) => check("the Vulkan selection compiles", false),
+    }
+}
+
+// Requests that must fail, and how.
+fn refusal_checks(inout compiler: Compiler, in sample: Slice[u8], in entries: Entries) -> bool
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let bad = bytes_of("bad shader!");
+    let broken = ask(inout compiler, in bad.as_slice(), in entries, SELECT_PORTABLE);
+    let mut ok = check("a broken source", kind_is(in broken, DIAGNOSTICS_FAILURE));
+    let mut absent = new_entries();
+    add_entry(inout absent, "missing");
+    let unknown = ask(inout compiler, in sample, in absent, SELECT_VULKAN);
+    ok = check("a missing entry", kind_is(in unknown, DIAGNOSTICS_FAILURE)) && ok;
+    let twice = entries_of("a", "a");
+    let rejected = ask(inout compiler, in sample, in twice, SELECT_VULKAN);
+    check("repeated entries", kind_is(in rejected, REQUEST_FAILURE)) && ok
+}
+
+fn ray_check(inout compiler: Compiler, in shaders: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let path = joined(in shaders, "reorder.slang");
+    let source = read_file(in path.as_slice());
+    let mut entries = new_entries();
+    add_entry(inout entries, RAY);
+    match ask(inout compiler, in source.as_slice(), in entries, SELECT_VULKAN) {
+        Result::Ok(bundle) => {
+            let words = words_of(in bundle, RAY);
+            check(
+                "the reordering extensions",
+                contains(in words.as_slice(), "SPV_EXT_shader_invocation_reorder")
+                    && contains(in words.as_slice(), "SPV_KHR_ray_tracing"),
+            )
+        },
+        Result::Err(_) => check("the ray shader compiles", false),
+    }
+}
+
+// Every check of the guest at `wasm` over the shaders in `shaders`, caching
+// under `work`.
+pub fn sdk_checks(in work: Slice[u8], in wasm: Slice[u8], in shaders: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let store = joined(in work, "sdk-store");
+    match open_compiler(in wasm, in store.as_slice()) {
+        Result::Ok(opened) => {
+            let mut compiler = opened;
+            let ok = compiler_checks(inout compiler, in shaders);
+            close_compiler(sink compiler);
+            ok
+        },
+        Result::Err(_) => check("the Slang guest opens", false),
+    }
+}

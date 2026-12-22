@@ -1,0 +1,203 @@
+// A compiler guest in Wasmtime: a core module compiled once and run in a
+// fresh store for each request, under fixed fuel, memory and output limits.
+use @vesper/wasmtime::{
+    CoreFailure,
+    EngineSettings,
+    StoreLimits,
+    call_function,
+    compile_module,
+    configured,
+    exported_extern,
+    fuel_left,
+    function_of,
+    instantiate_module,
+    new_store,
+    release,
+    set_fuel,
+};
+use self::preview1::{
+    define_preview1,
+    delete_state,
+    diagnostics_of,
+    exit_status,
+    exited,
+    new_state,
+    output_of,
+    overflowed,
+};
+
+const START: Str = "_start";
+const MAX_WASM_STACK_BYTES: u64 = 1048576;
+const ENABLED: u8 = 1;
+// What a guest may have, besides its memory.
+const TABLE_ELEMENTS: i64 = 100000;
+const INSTANCES: i64 = 1;
+const TABLES: i64 = 1;
+const MEMORIES: i64 = 1;
+
+const NO_ENGINE: Str = "Wasmtime refused the engine or the store";
+const NO_IMPORTS: Str = "Wasmtime refused the guest's imports";
+const NO_START: Str = "the guest has no _start function";
+const TOO_MUCH_INPUT: Str = "compiler input exceeds stdio limit";
+const TOO_MUCH_OUTPUT: Str = "guest output exceeds its limit";
+
+pub copy struct GuestLimits {
+    pub fuel: u64,
+    pub memory_bytes: i64,
+    // The bytes standard input, output and error each may hold.
+    pub stream_bytes: u64,
+}
+
+pub struct Guest {
+    engine: u64,
+    module: u64,
+}
+
+pub struct GuestOutput {
+    pub status: u64,
+    pub bytes: ChunkSeq[u8],
+    pub diagnostics: ChunkSeq[u8],
+    pub fuel_consumed: u64,
+}
+
+pub fn text_bytes(text: Str) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    bytes
+}
+
+fn new_compiler_engine() -> u64 eff [Ffi[Wasmtime]] {
+    let config = configured(
+        in EngineSettings {
+            consume_fuel: true,
+            epoch_interruption: false,
+            max_wasm_stack_bytes: MAX_WASM_STACK_BYTES,
+        },
+    );
+    if config == 0 {
+        return 0;
+    }
+    Wasmtime::wasmtime_config_wasm_exceptions_set(config, ENABLED);
+    // The engine takes the configuration.
+    Wasmtime::wasm_engine_new_with_config(config)
+}
+
+// Compiles the module `wasm`, or says why Wasmtime refused it.
+pub fn load_guest(in wasm: Slice[u8]) -> Result[Guest, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let engine = new_compiler_engine();
+    if engine == 0 {
+        return Result::Err(text_bytes(NO_ENGINE));
+    }
+    match compile_module(engine, in wasm) {
+        Result::Ok(module) => Result::Ok(Guest { engine, module }),
+        Result::Err(message) => {
+            Wasmtime::wasm_engine_delete(engine);
+            Result::Err(message)
+        },
+    }
+}
+
+pub fn delete_guest(sink guest: Guest) eff [Ffi[Wasmtime]] {
+    let Guest { engine, module } = guest;
+    Wasmtime::wasmtime_module_delete(module);
+    Wasmtime::wasm_engine_delete(engine);
+}
+
+// Instantiates the guest and runs `_start`: `None` when it returned or exited.
+fn start(linker: u64, context: u64, module: u64, state: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let instance = match instantiate_module(linker, context, module) {
+        Result::Ok(instance) => instance,
+        Result::Err(failure) => return Option::Some(failure.message),
+    };
+    let found = exported_extern(context, instance, START);
+    let trouble = match found {
+        Option::Some(item) => {
+            let called = call_function(context, function_of(item), 0, 0, 0, 0);
+            release(item);
+            match called {
+                Option::Some(failure) => if exited(state) {
+                    Option::None
+                } else {
+                    Option::Some(failure.message)
+                },
+                Option::None => Option::None,
+            }
+        },
+        Option::None => Option::Some(text_bytes(NO_START)),
+    };
+    release(instance);
+    trouble
+}
+
+fn run_in(
+    engine: u64,
+    module: u64,
+    store: u64,
+    state: u64,
+    fuel: u64,
+) -> Result[GuestOutput, ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let context = Wasmtime::wasmtime_store_context(store);
+    let refused = set_fuel(context, fuel);
+    if refused != 0 {
+        Wasmtime::wasmtime_error_delete(refused);
+        return Result::Err(text_bytes(NO_ENGINE));
+    }
+    let linker = Wasmtime::wasmtime_linker_new(engine);
+    let trouble = if define_preview1(linker, state) {
+        start(linker, context, module, state)
+    } else {
+        Option::Some(text_bytes(NO_IMPORTS))
+    };
+    Wasmtime::wasmtime_linker_delete(linker);
+    if overflowed(state) {
+        return Result::Err(text_bytes(TOO_MUCH_OUTPUT));
+    }
+    match trouble {
+        Option::Some(message) => Result::Err(message),
+        Option::None => {
+            let status = if exited(state) { exit_status(state) } else { 0 };
+            Result::Ok(
+                GuestOutput {
+                    status,
+                    bytes: output_of(state),
+                    diagnostics: diagnostics_of(state),
+                    fuel_consumed: fuel -% fuel_left(context),
+                },
+            )
+        },
+    }
+}
+
+// Runs the guest on `count` NUL-terminated `arguments` and the standard input
+// `input`. A trap, a refused import or a spent limit is the failure.
+pub fn run_guest(
+    in guest: Guest,
+    in arguments: Slice[u8],
+    count: u64,
+    in input: Slice[u8],
+    in limits: GuestLimits,
+) -> Result[GuestOutput, ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if input.len() > limits.stream_bytes {
+        return Result::Err(text_bytes(TOO_MUCH_INPUT));
+    }
+    let store = new_store(
+        guest.engine,
+        in StoreLimits {
+            memory_bytes: limits.memory_bytes,
+            table_elements: TABLE_ELEMENTS,
+            instances: INSTANCES,
+            tables: TABLES,
+            memories: MEMORIES,
+        },
+    );
+    if store == 0 {
+        return Result::Err(text_bytes(NO_ENGINE));
+    }
+    let state = new_state(in arguments, count, in input, limits.stream_bytes);
+    let answered = run_in(guest.engine, guest.module, store, state, limits.fuel);
+    Wasmtime::wasmtime_store_delete(store);
+    delete_state(state);
+    answered
+}

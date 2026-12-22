@@ -1,0 +1,114 @@
+// The canned guests: one built here that answers a fixed bundle, and the
+// WebAssembly text in `data/`.
+use @vesper/wasmtime::{wat_to_wasm};
+use self::support::read_file;
+
+const SPIRV_MAGIC: u64 = 119734787;
+const SPIRV_VERSION: u64 = 67072;
+const ENTRY_POINT_OPCODE: u64 = 15;
+const WORD_COUNT_SHIFT: u64 = 65536;
+// The words of an OpEntryPoint before its name.
+const ENTRY_FIXED_WORDS: u64 = 3;
+const MODEL_COMPUTE: u64 = 5;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_BASE: u8 = 16;
+const BACKSLASH: u32 = 92;
+const WORD_BYTES: u64 = 4;
+const BITS_PER_BYTE: u32 = 8;
+// One more than the module's only id.
+const ID_BOUND: u64 = 2;
+const DECIMAL: u64 = 10;
+const DIGIT_ZERO: u32 = 48;
+
+pub fn put_word(inout bytes: ChunkSeq[u8], value: u64) {
+    for byte in 0..WORD_BYTES {
+        let shift = wrapping_u32(byte) *% BITS_PER_BYTE;
+        bytes.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+    }
+}
+
+// A SPIR-V 1.6 module whose only instruction declares the compute entry
+// `name`.
+pub fn compute_module(name: Str) -> ChunkSeq[u8] {
+    let label = name.as_bytes();
+    // The name is NUL-terminated and padded to a word.
+    let name_words = label.len() / WORD_BYTES +% 1;
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_word(inout bytes, SPIRV_MAGIC);
+    put_word(inout bytes, SPIRV_VERSION);
+    put_word(inout bytes, 0);
+    put_word(inout bytes, ID_BOUND);
+    put_word(inout bytes, 0);
+    let count = ENTRY_FIXED_WORDS +% name_words;
+    put_word(inout bytes, count *% WORD_COUNT_SHIFT +% ENTRY_POINT_OPCODE);
+    put_word(inout bytes, MODEL_COMPUTE);
+    put_word(inout bytes, 1);
+    bytes.extend(in label);
+    for _ in label.len()..(name_words *% WORD_BYTES) {
+        bytes.push(0);
+    }
+    bytes
+}
+
+// An `IGNIS01` bundle of one target: its reflection and one blob of code.
+pub fn bundle_of(in reflection: Slice[u8], in code: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in "IGNIS01".as_bytes());
+    bytes.push(0);
+    put_word(inout bytes, reflection.len());
+    bytes.extend(in reflection);
+    put_word(inout bytes, code.len());
+    bytes.extend(in code);
+    bytes
+}
+
+fn push_hex(inout text: String, byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    text.push_char(BACKSLASH);
+    text.push_char(widen_u32(digits.try_get(widen_u64(byte / HEX_BASE)).unwrap_or(0)));
+    text.push_char(widen_u32(digits.try_get(widen_u64(byte % HEX_BASE)).unwrap_or(0)));
+}
+
+fn push_decimal(inout text: String, value: u64) {
+    if value >= DECIMAL {
+        push_decimal(inout text, value / DECIMAL);
+    }
+    text.push_char(DIGIT_ZERO +% wrapping_u32(value % DECIMAL));
+}
+
+fn assemble(in wat: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match wat_to_wasm(in wat) {
+        Result::Ok(binary) => binary,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}
+
+// A guest that writes `output` to standard output.
+pub fn writer(in output: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut text = String::new();
+    text.push_str(
+        in "(module (import \"wasi_snapshot_preview1\" \"fd_write\" (func $write (param i32 i32 i32 i32) (result i32))) (memory (export \"memory\") 1) (data (i32.const 16) \""
+    );
+    for at in 0..output.len() {
+        push_hex(inout text, output.try_get(at).unwrap_or(0));
+    }
+    text.push_str(
+        in "\") (func (export \"_start\") (i32.store (i32.const 0) (i32.const 16)) (i32.store (i32.const 4) (i32.const "
+    );
+    push_decimal(inout text, output.len());
+    text.push_str(
+        in ")) (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"
+    );
+    let view = text.as_str();
+    assemble(in view.as_bytes())
+}
+
+// The guest in the WebAssembly text at `path`.
+pub fn from_file(in path: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let text = read_file(in path);
+    match wat_to_wasm(in text.as_slice()) {
+        Result::Ok(binary) => binary,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}

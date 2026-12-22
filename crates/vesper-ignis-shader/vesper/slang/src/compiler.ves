@@ -1,0 +1,452 @@
+// The Slang compiler: the guest runs once for a request, and the store serves
+// the bundle afterwards. The guest is trusted and the store private: checksums
+// detect corruption, not a writer with access to the directory.
+use @vesper-std/env::{var_bytes};
+use @vesper-std/fs::{
+    IoError,
+    create_dir_all_path,
+    create_staged,
+    process_id,
+    read_path_limit,
+    remove_staged,
+    rename_path,
+};
+use @vesper/ignis-shader::{
+    CACHE_HEADER,
+    DECODE_EMPTY,
+    DECODE_ENTRY_COUNT,
+    DECODE_ENTRY_NAME,
+    DECODE_OK,
+    DECODE_PROTOCOL,
+    DECODE_REFLECTION,
+    DECODE_SELECTION,
+    DECODE_SOURCE,
+    DECODE_STAGE,
+    DECODE_TRAILING,
+    DECODE_TRUNCATED,
+    ERR_DUPLICATE_ENTRY,
+    ERR_ENTRY_POINT,
+    ERR_INST_LEN,
+    ERR_MISALIGNED,
+    ERR_UNSUPPORTED_STAGE,
+    ERR_VERSION,
+    REQ_BAD_ENTRY_COUNT,
+    REQ_BAD_SOURCE,
+    REQ_OK,
+    bundle_key,
+    cache_checksum,
+    cache_entry_valid,
+    cache_file_name,
+    decode_bundle,
+    guest_identity,
+    request_key,
+    selection_argument,
+    validate_request,
+};
+use self::bundle::{Bundle, Entries, WireRecord, verify};
+use self::error::{ErrorKind, SlangError, error};
+use self::guest::{Guest, GuestLimits, delete_guest, load_guest, run_guest};
+
+// What a compiler guest may use.
+const FUEL: u64 = 10000000000;
+const MEMORY_BYTES: i64 = 536870912;
+const STREAM_BYTES: u64 = 33554432;
+const MAX_GUEST_BYTES: u64 = 67108864;
+const PROGRAM: Str = "ignis-slang";
+const GUEST_VARIABLE: Str = "VESPER_IGNIS_SLANG_WASM";
+const STORE_VARIABLE: Str = "VESPER_IGNIS_STORE";
+const HOME_VARIABLE: Str = "HOME";
+const STORE_UNDER_HOME: Str = "/.vesper/store/ignis";
+const SEPARATOR: u8 = 47;
+const NUL: u8 = 0;
+
+const NO_GUEST_VARIABLE: Str = "set VESPER_IGNIS_SLANG_WASM to the Ignis Slang guest";
+const NO_HOME: Str = "missing home directory";
+const UNREADABLE_GUEST: Str = "cannot read the Slang guest";
+const TOO_LARGE: Str = "file exceeds compiler size limit";
+const UNWRITABLE_STORE: Str = "cannot write the shader store";
+const SLANG_EXITED: Str = "Slang exited with ";
+const BAD_SOURCE: Str = "invalid shader source size or embedded NUL";
+const BAD_ENTRY_COUNT: Str = "invalid shader entry count";
+const BAD_ENTRY: Str = "invalid or repeated shader entry";
+const DECIMAL: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const NEWLINE: u8 = 10;
+// The bytes of the length before each packed entry name.
+const ENTRY_LENGTH_BYTES: u64 = 4;
+// The guest's arguments before the entry names: its name and the selection.
+const LEADING_ARGUMENTS: u64 = 2;
+// A store entry is written beside itself under this suffix and the process id,
+// readable by its owner alone, and then renamed into place.
+const STAGED_SUFFIX: Str = ".tmp-";
+const OWNER_READ_WRITE: u32 = 384;
+
+pub struct Compiler {
+    wasm: ChunkSeq[u8],
+    identity: ChunkSeq[u8],
+    store: ChunkSeq[u8],
+    // The compiled guest, made on the first miss.
+    guest: Option[Guest],
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy.extend(in bytes);
+    copy
+}
+
+// Up to `limit` bytes of the file at `path`, `None` when it cannot be read.
+fn read_up_to(in path: Slice[u8], limit: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let bytes = read_path_limit(in path, limit);
+        Option::Some(bytes)
+    } with {
+        return v => v,
+        raise(e, _) => Option::None,
+    }
+}
+
+// The file at `path`, when it can be read and holds at most `limit` bytes.
+fn read_bounded(in path: Slice[u8], limit: u64) -> Result[ChunkSeq[u8], SlangError]
+    eff [Ffi[StdFs]] {
+    match read_up_to(in path, limit +% 1) {
+        Option::Some(bytes) => if bytes.len() > limit {
+            Result::Err(error(ErrorKind::Io, TOO_LARGE))
+        } else {
+            Result::Ok(bytes)
+        },
+        Option::None => Result::Err(error(ErrorKind::Io, UNREADABLE_GUEST)),
+    }
+}
+
+// Opens the compiler over the guest at `wasm`, caching in the directory
+// `store`.
+pub fn open_compiler(in wasm: Slice[u8], in store: Slice[u8]) -> Result[Compiler, SlangError]
+    eff [Ffi[StdFs]] {
+    match read_bounded(in wasm, MAX_GUEST_BYTES) {
+        Result::Ok(bytes) => {
+            let identity = guest_identity(in bytes.as_slice());
+            Result::Ok(
+                Compiler { wasm: bytes, identity, store: copy_of(in store), guest: Option::None },
+            )
+        },
+        Result::Err(failure) => Result::Err(failure),
+    }
+}
+
+// Opens the compiler named by `VESPER_IGNIS_SLANG_WASM`, caching in
+// `VESPER_IGNIS_STORE` or `~/.vesper/store/ignis`.
+pub fn compiler_from_env() -> Result[Compiler, SlangError] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match var_bytes(GUEST_VARIABLE) {
+        Option::Some(wasm) => match var_bytes(STORE_VARIABLE) {
+            Option::Some(store) => open_compiler(in wasm.as_slice(), in store.as_slice()),
+            Option::None => match var_bytes(HOME_VARIABLE) {
+                Option::Some(home) => {
+                    let mut store = home;
+                    store.extend(in STORE_UNDER_HOME.as_bytes());
+                    open_compiler(in wasm.as_slice(), in store.as_slice())
+                },
+                Option::None => Result::Err(error(ErrorKind::Request, NO_HOME)),
+            },
+        },
+        Option::None => Result::Err(error(ErrorKind::Request, NO_GUEST_VARIABLE)),
+    }
+}
+
+pub fn close_compiler(sink compiler: Compiler) eff [Ffi[Wasmtime]] {
+    if let Option::Some(guest) = compiler.guest {
+        delete_guest(sink guest);
+    }
+}
+
+fn request_error(status: u64) -> SlangError {
+    let text = if status == REQ_BAD_SOURCE {
+        BAD_SOURCE
+    } else if status == REQ_BAD_ENTRY_COUNT {
+        BAD_ENTRY_COUNT
+    } else {
+        BAD_ENTRY
+    };
+    error(ErrorKind::Request, text)
+}
+
+// What a failed assembly's status word means.
+fn decode_message(status: u64) -> Str {
+    if status == DECODE_SELECTION {
+        "invalid target selection"
+    } else if status == DECODE_PROTOCOL {
+        "unknown Slang protocol"
+    } else if status == DECODE_TRUNCATED {
+        "truncated Slang artifact"
+    } else if status == DECODE_EMPTY {
+        "empty Slang artifact"
+    } else if status == DECODE_REFLECTION {
+        "invalid Slang reflection"
+    } else if status == DECODE_ENTRY_COUNT {
+        "wrong shader entry count"
+    } else if status == DECODE_ENTRY_NAME {
+        "unexpected shader entry"
+    } else if status == DECODE_SOURCE {
+        "invalid cross-target source"
+    } else if status == DECODE_STAGE {
+        "shader stage mismatch"
+    } else if status == DECODE_TRAILING {
+        "trailing Slang bytes"
+    } else if status == ERR_MISALIGNED {
+        "misaligned SPIR-V"
+    } else if status == ERR_VERSION {
+        "expected SPIR-V 1.6"
+    } else if status == ERR_INST_LEN {
+        "invalid SPIR-V instruction length"
+    } else if status == ERR_ENTRY_POINT {
+        "invalid OpEntryPoint"
+    } else if status == ERR_UNSUPPORTED_STAGE {
+        "unsupported SPIR-V stage"
+    } else if status == ERR_DUPLICATE_ENTRY {
+        "duplicate SPIR-V entry"
+    } else {
+        "missing SPIR-V entry"
+    }
+}
+
+// The bundle of the guest's bytes `data` for this request.
+fn assemble(
+    in key: Slice[u8],
+    in data: Slice[u8],
+    in entries: Entries,
+    selection: u64,
+    fuel_consumed: Option[u64],
+) -> Result[Bundle, SlangError] {
+    let frame = decode_bundle(in data, in entries.packed.as_slice(), entries.count, selection);
+    let status = match frame.as_slice().try_read_u32_le(0) {
+        Option::Some(found) => widen_u64(found),
+        Option::None => DECODE_TRUNCATED,
+    };
+    if status != DECODE_OK {
+        return Result::Err(error(ErrorKind::Artifact, decode_message(status)));
+    }
+    Result::Ok(
+        Bundle {
+            key: bundle_key(in key),
+            fuel_consumed,
+            entries: Entries {
+                packed: copy_of(in entries.packed.as_slice()),
+                count: entries.count,
+            },
+            frame,
+        },
+    )
+}
+
+fn cache_path(in store: Slice[u8], in key: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = copy_of(in store);
+    path.push(SEPARATOR);
+    let name = cache_file_name(in key);
+    let text = name.as_str();
+    path.extend(in text.as_bytes());
+    path
+}
+
+// The stored bundle of the request, when its file is whole and decodes.
+fn cached(
+    in path: Slice[u8],
+    in key: Slice[u8],
+    in entries: Entries,
+    selection: u64,
+) -> Option[Bundle] eff [Ffi[StdFs]] {
+    match read_bounded(in path, CACHE_HEADER +% STREAM_BYTES) {
+        Result::Ok(held) => {
+            if !cache_entry_valid(in key, in held.as_slice()) {
+                return Option::None;
+            }
+            let from: u64 = CACHE_HEADER;
+            match assemble(in key, in held[from..held.len()], in entries, selection, Option::None) {
+                Result::Ok(bundle) => Option::Some(bundle),
+                Result::Err(_) => Option::None,
+            }
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Writes the checksum and `data` to `path` atomically.
+fn keep(in store: Slice[u8], in path: Slice[u8], in key: Slice[u8], in data: Slice[u8]) -> bool
+    eff [Ffi[StdFs]] {
+    let mut held = cache_checksum(in key, in data);
+    held.extend(in data);
+    let mut staged = copy_of(in path);
+    staged.extend(in STAGED_SUFFIX.as_bytes());
+    push_decimal(inout staged, widen_u64(process_id()));
+    handle Fail[IoError] in {
+        create_dir_all_path(in store);
+        // A process of the same id may have died between writing and renaming.
+        remove_staged(in staged.as_slice());
+        create_staged(in staged.as_slice(), in held.as_slice(), OWNER_READ_WRITE);
+        rename_path(in staged.as_slice(), in path);
+        true
+    } with {
+        return v => v,
+        raise(e, _) => {
+            remove_staged(in staged.as_slice());
+            false
+        },
+    }
+}
+
+fn push_argument(inout arguments: ChunkSeq[u8], in word: Slice[u8]) {
+    arguments.extend(in word);
+    arguments.push(NUL);
+}
+
+// The guest's command line: its name, the target selection and the entries.
+fn command_line(in entries: Entries, selection: u64) -> ChunkSeq[u8] {
+    let mut arguments: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_argument(inout arguments, in PROGRAM.as_bytes());
+    let target = selection_argument(selection);
+    let text = target.as_str();
+    push_argument(inout arguments, in text.as_bytes());
+    let mut at: u64 = 0;
+    for _ in 0..entries.count {
+        let length = match entries.packed.as_slice().try_read_u32_le(at) {
+            Option::Some(found) => widen_u64(found),
+            Option::None => 0,
+        };
+        let start = at +% ENTRY_LENGTH_BYTES;
+        let end = start +% length;
+        push_argument(inout arguments, in entries.packed[start..end]);
+        at = end;
+    }
+    arguments
+}
+
+fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        push_decimal(inout text, value / DECIMAL);
+    }
+    text.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+fn exit_error(status: u64, in diagnostics: Slice[u8]) -> SlangError {
+    let mut failure = error(ErrorKind::Diagnostics, SLANG_EXITED);
+    push_decimal(inout failure.message, status);
+    failure.message.push(NEWLINE);
+    failure.message.extend(in diagnostics);
+    failure
+}
+
+// Runs the guest for one request and stores what it wrote.
+fn build(
+    in guest: Guest,
+    in store: Slice[u8],
+    in key: Slice[u8],
+    in source: Slice[u8],
+    in entries: Entries,
+    selection: u64,
+) -> Result[Bundle, SlangError] eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let arguments = command_line(in entries, selection);
+    let answered = run_guest(
+        in guest,
+        in arguments.as_slice(),
+        entries.count +% LEADING_ARGUMENTS,
+        in source,
+        in GuestLimits { fuel: FUEL, memory_bytes: MEMORY_BYTES, stream_bytes: STREAM_BYTES },
+    );
+    let output = match answered {
+        Result::Ok(output) => output,
+        Result::Err(message) =>
+            return Result::Err(SlangError { kind: ErrorKind::Sandbox, message }),
+    };
+    if output.status != 0 {
+        return Result::Err(exit_error(output.status, in output.diagnostics.as_slice()));
+    }
+    let data = output.bytes.as_slice();
+    let bundle = match assemble(
+        in key,
+        in data,
+        in entries,
+        selection,
+        Option::Some(output.fuel_consumed),
+    ) {
+        Result::Ok(bundle) => bundle,
+        Result::Err(failure) => return Result::Err(failure),
+    };
+    let path = cache_path(in store, in key);
+    if !keep(in store, in path.as_slice(), in key, in data) {
+        return Result::Err(error(ErrorKind::Io, UNWRITABLE_STORE));
+    }
+    Result::Ok(bundle)
+}
+
+// Compiles `entries` of the one source `source` for the targets of
+// `selection` (`SELECT_VULKAN`, `SELECT_VULKAN_HEAP` or `SELECT_PORTABLE`).
+pub fn compile(
+    inout compiler: Compiler,
+    in source: Slice[u8],
+    in entries: Entries,
+    selection: u64,
+) -> Result[Bundle, SlangError] eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let status = validate_request(in source, in entries.packed.as_slice(), entries.count);
+    if status != REQ_OK {
+        return Result::Err(request_error(status));
+    }
+    let key = request_key(
+        in compiler.identity.as_slice(),
+        selection,
+        in source,
+        in entries.packed.as_slice(),
+        entries.count,
+    );
+    let path = cache_path(in compiler.store.as_slice(), in key.as_slice());
+    if let Option::Some(bundle) = cached(
+        in path.as_slice(),
+        in key.as_slice(),
+        in entries,
+        selection,
+    ) {
+        return Result::Ok(bundle);
+    }
+    let unloaded: bool = match compiler.guest {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    if unloaded {
+        match load_guest(in compiler.wasm.as_slice()) {
+            Result::Ok(guest) => {
+                compiler.guest = Option::Some(guest);
+            },
+            Result::Err(message) =>
+                return Result::Err(
+                    SlangError { kind: ErrorKind::Sandbox, message },
+                ),
+        }
+    }
+    match compiler.guest {
+        Option::Some(guest) => build(
+            in guest,
+            in compiler.store.as_slice(),
+            in key.as_slice(),
+            in source,
+            in entries,
+            selection,
+        ),
+        Option::None => Result::Err(error(ErrorKind::Sandbox, UNREADABLE_GUEST)),
+    }
+}
+
+// `compile`, then `verify` of `record` on every target, cache hits included: a
+// change to a host record never passes unchecked.
+pub fn compile_checked(
+    inout compiler: Compiler,
+    in source: Slice[u8],
+    in entries: Entries,
+    selection: u64,
+    in record: WireRecord,
+) -> Result[Bundle, SlangError] eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match compile(inout compiler, in source, in entries, selection) {
+        Result::Ok(bundle) => match verify(in bundle, in record) {
+            Result::Ok(_) => Result::Ok(bundle),
+            Result::Err(failure) => Result::Err(failure),
+        },
+        Result::Err(failure) => Result::Err(failure),
+    }
+}

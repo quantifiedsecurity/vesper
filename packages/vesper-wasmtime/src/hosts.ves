@@ -1,0 +1,58 @@
+// Host functions for the imports of core modules: their types and the
+// caller's exports. Register one with `Wasmtime::wasmtime_linker_define_func`;
+// it reads its arguments and writes its results in the `value_at` slots with
+// `i32_of`, `i64_of` and `set_i32`, and reaches the caller's memory through
+// `caller_export` and `wasmtime_caller_context`.
+use self::memory::{WORD_BYTES, allocate, release, write_word};
+
+// `wasm_valkind_t`.
+const KIND_I32: u8 = 0;
+const KIND_I64: u8 = 1;
+// The letter of an i64 in a signature; every other letter is an i32.
+const I64_LETTER: u8 = 73;
+// A `wasm_valtype_vec_t`, and a caller's `wasmtime_extern_t`.
+const VECTOR_BYTES: u64 = 16;
+const CALLER_EXTERN_BYTES: u64 = 32;
+
+// A `wasm_valtype_vec_t` of one value type for each letter of `letters`.
+fn value_types(in letters: Slice[u8]) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let count = letters.len();
+    let items = allocate(count, WORD_BYTES);
+    for at in 0..count {
+        let kind = if letters.try_get(at).unwrap_or(0) == I64_LETTER {
+            KIND_I64
+        } else {
+            KIND_I32
+        };
+        write_word(items +% at *% WORD_BYTES, Wasmtime::wasm_valtype_new(kind));
+    }
+    let vector = allocate(1, VECTOR_BYTES);
+    Wasmtime::wasm_valtype_vec_new(vector, count, items);
+    release(items);
+    vector
+}
+
+// The type of a function from `params` to `results`, one letter a value: `i`
+// is an i32 and `I` an i64. Delete it with `wasm_functype_delete`.
+pub fn new_function_type(params: Str, results: Str) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let takes = value_types(in params.as_bytes());
+    let gives = value_types(in results.as_bytes());
+    // The type takes what the vectors hold, not the vectors themselves.
+    let made = Wasmtime::wasm_functype_new(takes, gives);
+    release(takes);
+    release(gives);
+    made
+}
+
+// The export `name` of the module that called a host function, as an extern
+// that `release` frees.
+pub fn caller_export(caller: u64, name: Str) -> Option[u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = allocate(1, CALLER_EXTERN_BYTES);
+    if Wasmtime::wasmtime_caller_export_get(caller, in name.as_bytes(), item) == 0 {
+        release(item);
+        return Option::None;
+    }
+    Option::Some(item)
+}

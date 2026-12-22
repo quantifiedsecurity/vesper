@@ -1,6 +1,6 @@
 # WGSL compiler
 
-The tool takes WGSL source and output paths. It reads at most one byte past the 1 MiB source limit to detect oversized inputs. It resolves names and checks operand types, then writes little-endian SPIR-V 1.3. The test inputs cover the six tensor and four broadphase kernels, four Ignis Vulkan shaders and six assembled scene kernels. The acceptance task composes the same sources as `@vesper/gpu-compute` and `vesper-ignis-vulkan/src/scene/plan.rs`.
+The tool takes WGSL source and output paths. It reads at most one byte past the 1 MiB source limit to detect oversized inputs. It resolves names and checks operand types, then writes little-endian SPIR-V 1.3. The test inputs cover the six tensor and four broadphase kernels, four Ignis Vulkan shaders and six assembled scene kernels. The acceptance task composes the same sources as `@vesper/gpu-compute` and the Ignis scene.
 
 The supported profile includes compute, vertex and fragment entries, scalar and vector arithmetic, helper functions, branches, loops and short-circuit operators. Group-zero descriptors can occupy distinct slots 0 through 15 in any declaration order. The GPU compute runtime requires a consecutive subset starting at zero. Buffers support std430 records, fixed arrays and runtime arrays. Array accesses clamp unsigned indices to the last valid element before forming a pointer. The compiler uses the declared length for workgroup, local and record arrays, and obtains storage-buffer lengths from the descriptor at dispatch. Bind at least one complete element. An undersized descriptor has no valid index and relies on the device's robust buffer access. The frontend also supports immediate parameters, workgroup memory, 2D sampled images and writable rgba8unorm images. The layout library calculates std140 and std430 offsets, alignment, array stride and tail padding. Represent a column-major matrix as an array of column vectors.
 
@@ -22,18 +22,9 @@ and three a storage buffer. On rejection all outputs are empty.
 source or points to the end of the source when the requested entry is absent.
 The 1 MiB limit applies before the library copies the input.
 
-Enable `vesper-wgsl` on `vesper-ignis-vulkan` to call `compile_wgsl_vesper`.
-It calls `wgsl_positive_viewport`, which negates vertex position Y for the
-positive-height viewport used by the ash host. `wgsl_compile_entry` leaves
-Y unchanged for the standalone renderer’s negative-height viewport. Neither
-entry calls naga.
-The default `compile_wgsl` uses naga. The feature selects Vesper for
-all six compute scene kernels and the lavapipe, depth and barrier integration
-tests. Scene pipelines use SPIR-V 1.3 even on devices supporting 1.6. Before
-pipeline creation, the host compares reflection from the emitted module with
-the Vesper scene planner’s expected workgroup size, descriptor access and
-record layout, including unused fields. Set `VESPER_IGNIS_VULKAN_REQUIRE=1` and
-`VESPER_IGNIS_VULKAN_VALIDATION=required` to require a device and validation.
+The Vulkan backend calls `wgsl_positive_viewport`, which negates vertex position
+Y for a positive-height viewport. `wgsl_compile_entry` leaves Y unchanged, for a
+negative-height viewport.
 
 ## Check a host layout
 

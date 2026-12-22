@@ -1,7 +1,15 @@
-"""Build the trusted Slang guest separately from the runtime's shader cache."""
+"""Build the trusted Slang guest separately from the runtime's shader cache, and
+check the Vesper compiler host, `@vesper/ignis-slang`, that runs it.
 
-load("./lib/process.axl", "check", "root_path")
+The host checks build `crates/vesper-ignis-shader/vesper/slang-probe` with the
+compiler `VESPER_PORT_COMPILER` names, or else the workspace compiler, against
+the pinned Wasmtime C API. Linux x86-64 only.
+"""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "check", "command", "exit_code", "root_path", "scratch_dir")
 load("./lib/slang.axl", "SLANG_VERSION", "fetch_slang", "verify_slang")
+load("./lib/wasmtime-c-api.axl", "c_api_golden_host", "c_api_libraries")
 
 _ARCHIVE = "slang-" + SLANG_VERSION + "-wasm-libs.zip"
 _SHA256 = "a73e1ce4c13b1b10154d8e8ced6df4d26035753a2e2aa752d4d315d26c4160a6"
@@ -9,6 +17,9 @@ _STACK_BYTES = 8388608
 _INITIAL_BYTES = 67108864
 _GUEST_DIR = "/target/ignis"
 _GUEST = "/slang-2026.wasm"
+_PROBE = "crates/vesper-ignis-shader/vesper/slang-probe"
+_PROBE_DATA = _PROBE + "/data"
+_LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
 _LIBS = ["slang-compiler", "compiler-core", "core", "cmark-gfm", "lz4", "miniz"]
 _FEATURES = [
     "exception-handling",
@@ -68,17 +79,43 @@ ignis_slang = task(
     implementation = _build,
 )
 
+def _run_probe(ctx: TaskContext, root: str, guest: list[str]) -> int:
+    """Run the host checks in an empty directory, over the Slang guest when `guest` names one."""
+    if not c_api_golden_host(ctx):
+        ctx.std.process.exit(2, "the Slang host checks need Linux x86-64")
+    compiler = ctx.std.env.var("VESPER_PORT_COMPILER") or executable(ctx, root, VESPER)
+    work = scratch_dir(ctx, "vesper-ignis-slang-")
+    libraries = c_api_libraries(ctx, work)
+    program = work + "/slang-probe"
+    check(ctx, compiler, ["build", root + "/" + _PROBE, "-o", program, "--link-search", libraries], root)
+    store = work + "/store"
+    ctx.std.fs.create_dir_all(store)
+    arguments = [store, root + "/" + _PROBE_DATA] + guest
+    status = command(ctx, program, arguments, root, {_LOADER_PATH_VARIABLE: libraries}).status()
+    if not status.success:
+        ctx.std.io.stderr.write("slang host: the probe exited with %d\n" % exit_code(status))
+        return 1
+    ctx.std.io.stdout.write("slang host: every check passed\n")
+    return 0
+
 def _test_slang(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     _build(ctx)
-    env = {"VESPER_IGNIS_SLANG_WASM": root + _GUEST_DIR + _GUEST}
-    tests = ["+1.100.0", "test", "--locked", "-p", "vesper-ignis-shader", "--lib", "--test", "compile"]
-    check(ctx, "cargo", tests, root, env)
-    return 0
+    return _run_probe(ctx, root, [root + _GUEST_DIR + _GUEST])
 
 test_slang = task(
     kind = "test-slang",
     group = ["acceptance"],
-    summary = "Build Slang and exercise the shader compiler and its Vesper artifact reader against the guest",
+    summary = "Build Slang and exercise the Vesper shader compiler host against the guest",
     implementation = _test_slang,
+)
+
+def _test_slang_host(ctx: TaskContext) -> int:
+    return _run_probe(ctx, ctx.std.env.aspect_root_dir(), [])
+
+test_slang_host = task(
+    kind = "test-slang-host",
+    group = ["acceptance"],
+    summary = "Run the Vesper shader compiler host against its canned guests",
+    implementation = _test_slang_host,
 )

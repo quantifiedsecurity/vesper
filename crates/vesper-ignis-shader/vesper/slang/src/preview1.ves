@@ -1,0 +1,627 @@
+// The WASI Preview 1 of a compiler guest: its arguments, standard input,
+// bounded standard output and error, and an exit status. There are no files,
+// sockets, environment variables or randomness, and both clocks stand at
+// zero, so a guest answers the same request the same way. A module that
+// imports anything else does not link.
+use @vesper/wasmtime::{
+    allocate,
+    bytes_at,
+    caller_export,
+    i32_of,
+    memory_size,
+    new_function_type,
+    read_memory,
+    release,
+    set_i32,
+    value_at,
+    word_at,
+    write_bytes,
+    write_memory,
+    write_word,
+};
+
+const MODULE: Str = "wasi_snapshot_preview1";
+const MEMORY_EXPORT: Str = "memory";
+const EXIT_MESSAGE: Str = "guest exit";
+const OUTPUT_MESSAGE: Str = "guest output exceeds its limit";
+
+// The words of a run's state, in C memory so that host functions reach it.
+const INPUT: u64 = 0;
+const INPUT_BYTES: u64 = 8;
+const INPUT_READ: u64 = 16;
+const OUTPUT: u64 = 24;
+const OUTPUT_BYTES: u64 = 32;
+const DIAGNOSTICS: u64 = 40;
+const DIAGNOSTICS_BYTES: u64 = 48;
+const STREAM_LIMIT: u64 = 56;
+const ARGUMENTS: u64 = 64;
+const ARGUMENT_BYTES: u64 = 72;
+const ARGUMENT_COUNT: u64 = 80;
+const EXITED: u64 = 88;
+const EXIT_STATUS: u64 = 96;
+const OVERFLOWED: u64 = 104;
+const STATE_WORDS: u64 = 14;
+const WORD: u64 = 8;
+
+// The descriptors a guest has.
+const STDIN: u32 = 0;
+const STDOUT: u32 = 1;
+const STDERR: u32 = 2;
+
+// `wasi_snapshot_preview1` errno values.
+const SUCCESS: u32 = 0;
+const BAD_DESCRIPTOR: u32 = 8;
+const FAULT: u32 = 21;
+const NOT_SEEKABLE: u32 = 70;
+
+// Clock ids 0 and 1 are the real time and monotonic clocks.
+const LAST_CLOCK: u32 = 1;
+
+// Where the pointers and counts sit among a call's arguments: the time of
+// `clock_time_get`, and the iovec count and transferred size of `fd_read` and
+// `fd_write`.
+const TIME_ARGUMENT: u64 = 2;
+const VECTOR_COUNT_ARGUMENT: u64 = 2;
+const TRANSFERRED_ARGUMENT: u64 = 3;
+
+// An `fdstat`: its size, and where its rights sit.
+const FDSTAT_BYTES: u64 = 24;
+const RIGHTS_BASE_AT: u64 = 8;
+const RIGHT_READ: u8 = 2;
+const RIGHT_WRITE: u8 = 64;
+
+// An `iovec` is a guest address and a length, each four bytes.
+const IOVEC_BYTES: u64 = 8;
+const IOVEC_LENGTH_AT: u64 = 4;
+const GUEST_WORD: u64 = 4;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u32 = 255;
+const NUL: u8 = 0;
+
+fn state_word(state: u64, at: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(state +% at)
+}
+
+fn set_state_word(state: u64, at: u64, value: u64) eff [Ffi[WasmtimeMemory]] {
+    write_word(state +% at, value);
+}
+
+// A C copy of `bytes`, never a null pointer.
+fn c_copy(in bytes: Slice[u8]) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let size = bytes.len();
+    let address = allocate(size +% 1, 1);
+    write_bytes(address, in bytes);
+    address
+}
+
+// The state of one run. `arguments` holds `count` NUL-terminated strings, and
+// each output stream holds at most `limit` bytes.
+pub fn new_state(in arguments: Slice[u8], count: u64, in input: Slice[u8], limit: u64) -> u64
+    eff [Ffi[WasmtimeMemory]] {
+    let state = allocate(STATE_WORDS, WORD);
+    set_state_word(state, INPUT, c_copy(in input));
+    set_state_word(state, INPUT_BYTES, input.len());
+    set_state_word(state, OUTPUT, allocate(limit, 1));
+    set_state_word(state, DIAGNOSTICS, allocate(limit, 1));
+    set_state_word(state, STREAM_LIMIT, limit);
+    set_state_word(state, ARGUMENTS, c_copy(in arguments));
+    set_state_word(state, ARGUMENT_BYTES, arguments.len());
+    set_state_word(state, ARGUMENT_COUNT, count);
+    state
+}
+
+pub fn delete_state(state: u64) eff [Ffi[WasmtimeMemory]] {
+    release(state_word(state, INPUT));
+    release(state_word(state, OUTPUT));
+    release(state_word(state, DIAGNOSTICS));
+    release(state_word(state, ARGUMENTS));
+    release(state);
+}
+
+pub fn exited(state: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    state_word(state, EXITED) != 0
+}
+
+pub fn exit_status(state: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    state_word(state, EXIT_STATUS)
+}
+
+pub fn overflowed(state: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    state_word(state, OVERFLOWED) != 0
+}
+
+pub fn output_of(state: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    bytes_at(state_word(state, OUTPUT), state_word(state, OUTPUT_BYTES))
+}
+
+pub fn diagnostics_of(state: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    bytes_at(state_word(state, DIAGNOSTICS), state_word(state, DIAGNOSTICS_BYTES))
+}
+
+// The calling guest's memory, as its store context and an extern to release.
+copy struct Guest {
+    context: u64,
+    memory: u64,
+}
+
+fn guest_of(caller: u64) -> Guest eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let context = Wasmtime::wasmtime_caller_context(caller);
+    let memory = caller_export(caller, MEMORY_EXPORT).unwrap_or(0);
+    Guest { context, memory }
+}
+
+fn leave(in guest: Guest) eff [Ffi[WasmtimeMemory]] {
+    if guest.memory != 0 {
+        release(guest.memory);
+    }
+}
+
+fn inside(in guest: Guest, at: u32, bytes: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if guest.memory == 0 {
+        return false;
+    }
+    let size = memory_size(guest.context, guest.memory);
+    widen_u64(at) <= size && bytes <= size -% widen_u64(at)
+}
+
+fn put_bytes(in guest: Guest, at: u64, in bytes: Slice[u8]) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    guest.memory != 0 && write_memory(guest.context, guest.memory, at, in bytes)
+}
+
+// Writes the low `count` bytes of `value`, least significant first.
+fn put_number(in guest: Guest, at: u64, value: u64, count: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..count {
+        let shift = wrapping_u32(i) *% BYTE_BITS;
+        bytes.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+    }
+    put_bytes(in guest, at, in bytes.as_slice())
+}
+
+fn get_bytes(in guest: Guest, at: u64, count: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if guest.memory == 0 {
+        return Option::None;
+    }
+    read_memory(guest.context, guest.memory, at, count)
+}
+
+fn get_word(in guest: Guest, at: u64) -> Option[u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match get_bytes(in guest, at, GUEST_WORD) {
+        Option::Some(bytes) => match bytes.as_slice().try_read_u32_le(0) {
+            Option::Some(value) => Option::Some(widen_u64(value)),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn argument(args: u64, index: u64) -> u32 eff [Ffi[WasmtimeMemory]] {
+    i32_of(value_at(args, index))
+}
+
+fn answer(results: u64, errno: u32) -> u64 eff [Ffi[WasmtimeMemory]] {
+    set_i32(results, errno);
+    0
+}
+
+fn outcome(results: u64, ok: bool) -> u64 eff [Ffi[WasmtimeMemory]] {
+    answer(results, if ok { SUCCESS } else { FAULT })
+}
+
+fn trap(message: Str) -> u64 eff [Ffi[Wasmtime]] {
+    Wasmtime::wasmtime_trap_new(in message.as_bytes())
+}
+
+fn args_sizes_get(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let guest = guest_of(caller);
+    let count = state_word(env, ARGUMENT_COUNT);
+    let size = state_word(env, ARGUMENT_BYTES);
+    let ok = put_number(in guest, widen_u64(argument(args, 0)), count, GUEST_WORD)
+        && put_number(in guest, widen_u64(argument(args, 1)), size, GUEST_WORD);
+    leave(in guest);
+    outcome(results, ok)
+}
+
+fn args_get(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let guest = guest_of(caller);
+    let pointers = widen_u64(argument(args, 0));
+    let buffer = widen_u64(argument(args, 1));
+    let text = bytes_at(state_word(env, ARGUMENTS), state_word(env, ARGUMENT_BYTES));
+    let mut ok = put_bytes(in guest, buffer, in text.as_slice());
+    let mut at: u64 = 0;
+    let mut start: u64 = 0;
+    for index in 0..state_word(env, ARGUMENT_COUNT) {
+        ok = ok
+            && put_number(in guest, pointers +% index *% GUEST_WORD, buffer +% start, GUEST_WORD);
+        while at < text.len() && text.try_get(at).unwrap_or(NUL) != NUL {
+            at = at +% 1;
+        }
+        at = at +% 1;
+        start = at;
+    }
+    leave(in guest);
+    outcome(results, ok)
+}
+
+fn environ_sizes_get(
+    env: u64,
+    caller: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let guest = guest_of(caller);
+    let ok = put_number(in guest, widen_u64(argument(args, 0)), 0, GUEST_WORD)
+        && put_number(in guest, widen_u64(argument(args, 1)), 0, GUEST_WORD);
+    leave(in guest);
+    outcome(results, ok)
+}
+
+fn environ_get(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[WasmtimeMemory]] {
+    answer(results, SUCCESS)
+}
+
+fn clock_time_get(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if argument(args, 0) > LAST_CLOCK {
+        return answer(results, BAD_DESCRIPTOR);
+    }
+    let guest = guest_of(caller);
+    let ok = put_number(in guest, widen_u64(argument(args, TIME_ARGUMENT)), 0, WORD);
+    leave(in guest);
+    outcome(results, ok)
+}
+
+fn proc_exit(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    set_state_word(env, EXITED, 1);
+    set_state_word(env, EXIT_STATUS, widen_u64(argument(args, 0)));
+    trap(EXIT_MESSAGE)
+}
+
+fn fd_close(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[WasmtimeMemory]] {
+    answer(
+        results,
+        if argument(args, 0) <= STDERR {
+            SUCCESS
+        } else {
+            BAD_DESCRIPTOR
+        },
+    )
+}
+
+fn fd_fdstat_get(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let descriptor = argument(args, 0);
+    if descriptor > STDERR {
+        return answer(results, BAD_DESCRIPTOR);
+    }
+    let right = if descriptor == STDIN {
+        RIGHT_READ
+    } else {
+        RIGHT_WRITE
+    };
+    let mut stat: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    stat.resize(FDSTAT_BYTES, 0);
+    let _ = stat.try_set(RIGHTS_BASE_AT, right);
+    let guest = guest_of(caller);
+    let ok = put_bytes(in guest, widen_u64(argument(args, 1)), in stat.as_slice());
+    leave(in guest);
+    outcome(results, ok)
+}
+
+fn fd_seek(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[WasmtimeMemory]] {
+    answer(
+        results,
+        if argument(args, 0) <= STDERR {
+            NOT_SEEKABLE
+        } else {
+            BAD_DESCRIPTOR
+        },
+    )
+}
+
+// Copies standard input into the buffers of the `count` iovecs at `vectors`,
+// and answers how many bytes it copied.
+fn read_input(env: u64, in guest: Guest, vectors: u64, count: u32) -> Option[u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let size = state_word(env, INPUT_BYTES);
+    let mut read = state_word(env, INPUT_READ);
+    let mut copied: u64 = 0;
+    for index in 0..widen_u64(count) {
+        let vector = vectors +% index *% IOVEC_BYTES;
+        let Option::Some(at) = get_word(in guest, vector) else {
+            return Option::None;
+        };
+        let Option::Some(room) = get_word(in guest, vector +% IOVEC_LENGTH_AT) else {
+            return Option::None;
+        };
+        let left = size -% read;
+        let step = if room < left { room } else { left };
+        if step == 0 {
+            continue;
+        }
+        let bytes = bytes_at(state_word(env, INPUT) +% read, step);
+        if !put_bytes(in guest, at, in bytes.as_slice()) {
+            return Option::None;
+        }
+        read = read +% step;
+        copied = copied +% step;
+    }
+    set_state_word(env, INPUT_READ, read);
+    Option::Some(copied)
+}
+
+fn fd_read(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if argument(args, 0) != STDIN {
+        return answer(results, BAD_DESCRIPTOR);
+    }
+    let guest = guest_of(caller);
+    let vectors = widen_u64(argument(args, 1));
+    let ok = match read_input(env, in guest, vectors, argument(args, VECTOR_COUNT_ARGUMENT)) {
+        Option::Some(copied) => put_number(
+            in guest,
+            widen_u64(argument(args, TRANSFERRED_ARGUMENT)),
+            copied,
+            GUEST_WORD,
+        ),
+        Option::None => false,
+    };
+    leave(in guest);
+    outcome(results, ok)
+}
+
+enum Written {
+    Bytes(u64),
+    BadAddress,
+    TooMuch,
+}
+
+// Appends the buffers of the `count` iovecs at `vectors` to the stream whose
+// address and length are the state words at `stream` and `length`.
+fn write_stream(
+    env: u64,
+    in guest: Guest,
+    vectors: u64,
+    count: u32,
+    stream: u64,
+    length: u64,
+) -> Written eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let limit = state_word(env, STREAM_LIMIT);
+    let mut held = state_word(env, length);
+    let mut written: u64 = 0;
+    for index in 0..widen_u64(count) {
+        let vector = vectors +% index *% IOVEC_BYTES;
+        let Option::Some(at) = get_word(in guest, vector) else {
+            return Written::BadAddress;
+        };
+        let Option::Some(size) = get_word(in guest, vector +% IOVEC_LENGTH_AT) else {
+            return Written::BadAddress;
+        };
+        if size > limit -% held {
+            return Written::TooMuch;
+        }
+        let Option::Some(bytes) = get_bytes(in guest, at, size) else {
+            return Written::BadAddress;
+        };
+        write_bytes(state_word(env, stream) +% held, in bytes.as_slice());
+        held = held +% size;
+        written = written +% size;
+    }
+    set_state_word(env, length, held);
+    Written::Bytes(written)
+}
+
+fn fd_write(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let descriptor = argument(args, 0);
+    if descriptor != STDOUT && descriptor != STDERR {
+        return answer(results, BAD_DESCRIPTOR);
+    }
+    let stream = if descriptor == STDOUT {
+        OUTPUT
+    } else {
+        DIAGNOSTICS
+    };
+    let length = if descriptor == STDOUT {
+        OUTPUT_BYTES
+    } else {
+        DIAGNOSTICS_BYTES
+    };
+    let guest = guest_of(caller);
+    let vectors = widen_u64(argument(args, 1));
+    let written = write_stream(
+        env,
+        in guest,
+        vectors,
+        argument(args, VECTOR_COUNT_ARGUMENT),
+        stream,
+        length,
+    );
+    let trapped = match written {
+        Written::Bytes(total) => outcome(
+            results,
+            put_number(
+                in guest,
+                widen_u64(argument(args, TRANSFERRED_ARGUMENT)),
+                total,
+                GUEST_WORD,
+            ),
+        ),
+        Written::BadAddress => answer(results, FAULT),
+        Written::TooMuch => {
+            set_state_word(env, OVERFLOWED, 1);
+            trap(OUTPUT_MESSAGE)
+        },
+    };
+    leave(in guest);
+    trapped
+}
+
+// Whether the linker took a definition; an error is deleted.
+fn defined(error: u64) -> bool eff [Ffi[Wasmtime]] {
+    if error == 0 {
+        return true;
+    }
+    Wasmtime::wasmtime_error_delete(error);
+    false
+}
+
+// Defines the imports of a compiler guest in `linker`, over the state `state`.
+pub fn define_preview1(linker: u64, state: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let module = MODULE.as_bytes();
+    let two = new_function_type("ii", "i");
+    let four = new_function_type("iiii", "i");
+    let one = new_function_type("i", "i");
+    let clock = new_function_type("iIi", "i");
+    let seek = new_function_type("iIii", "i");
+    let exit = new_function_type("i", "");
+    let mut ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "args_sizes_get".as_bytes(),
+            two,
+            args_sizes_get,
+            state,
+            0,
+        ),
+    );
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "args_get".as_bytes(),
+            two,
+            args_get,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "environ_sizes_get".as_bytes(),
+            two,
+            environ_sizes_get,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "environ_get".as_bytes(),
+            two,
+            environ_get,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "clock_time_get".as_bytes(),
+            clock,
+            clock_time_get,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "proc_exit".as_bytes(),
+            exit,
+            proc_exit,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "fd_close".as_bytes(),
+            one,
+            fd_close,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "fd_fdstat_get".as_bytes(),
+            two,
+            fd_fdstat_get,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "fd_read".as_bytes(),
+            four,
+            fd_read,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "fd_write".as_bytes(),
+            four,
+            fd_write,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    ok = defined(
+        Wasmtime::wasmtime_linker_define_func(
+            linker,
+            in module,
+            in "fd_seek".as_bytes(),
+            seek,
+            fd_seek,
+            state,
+            0,
+        ),
+    )
+        && ok;
+    Wasmtime::wasm_functype_delete(two);
+    Wasmtime::wasm_functype_delete(four);
+    Wasmtime::wasm_functype_delete(one);
+    Wasmtime::wasm_functype_delete(clock);
+    Wasmtime::wasm_functype_delete(seek);
+    Wasmtime::wasm_functype_delete(exit);
+    ok
+}

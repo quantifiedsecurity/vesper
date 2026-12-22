@@ -1,0 +1,323 @@
+// Checks that need no Slang SDK: the store serves and repairs what the guest
+// wrote, and the guest's host keeps its limits.
+use @vesper/ignis-shader::{
+    CACHE_HEADER,
+    SELECT_PORTABLE,
+    SELECT_VULKAN,
+    cache_checksum,
+    cache_file_name,
+    guest_identity,
+    request_key,
+};
+use @vesper/ignis-slang::{
+    Bundle,
+    Compiler,
+    Entries,
+    Guest,
+    GuestLimits,
+    GuestOutput,
+    SlangError,
+    add_entry,
+    close_compiler,
+    compile,
+    delete_guest,
+    load_guest,
+    new_entries,
+    open_compiler,
+    run_guest,
+    spirv,
+};
+use self::canned::{bundle_of, compute_module, from_file, writer};
+use self::support::{
+    ARTIFACT_FAILURE,
+    DIAGNOSTICS_FAILURE,
+    REQUEST_FAILURE,
+    bytes_of,
+    check,
+    contains,
+    file_count,
+    joined,
+    kind_code,
+    read_file,
+    same,
+    write_file,
+};
+
+const ENTRY: Str = "integrate";
+const SOURCE: Str = "void integrate() {}";
+const REFLECTION: Str = "{\"entryPoints\":[{\"name\":\"integrate\",\"stage\":\"compute\"}]}";
+const ECHO_ARGUMENTS: u64 = 2;
+const ECHO_INPUT: Str = "hello";
+const EXIT_STATUS: u64 = 3;
+const SMALL_FUEL: u64 = 100;
+const FUEL: u64 = 1000000;
+const MEMORY_BYTES: i64 = 65536;
+const STREAM_BYTES: u64 = 4096;
+const SMALL_STREAM: u64 = 4;
+const WORD_BYTES: u64 = 4;
+
+fn limits(fuel: u64, stream_bytes: u64) -> GuestLimits {
+    GuestLimits { fuel, memory_bytes: MEMORY_BYTES, stream_bytes }
+}
+
+fn one_entry(name: Str) -> Entries {
+    let mut entries = new_entries();
+    add_entry(inout entries, name);
+    entries
+}
+
+// The bundle's fuel: 0 when it came from the store, and 0 for a failure.
+fn fuel_of(in answer: Result[Bundle, SlangError]) -> u64 {
+    match answer {
+        Result::Ok(bundle) => bundle.fuel_consumed.unwrap_or(0),
+        Result::Err(_) => 0,
+    }
+}
+
+fn from_store(in answer: Result[Bundle, SlangError]) -> bool {
+    match answer {
+        Result::Ok(bundle) => bundle.fuel_consumed.is_none(),
+        Result::Err(_) => false,
+    }
+}
+
+fn failed_as(in answer: Result[Bundle, SlangError], kind: u64, text: Str) -> bool {
+    match answer {
+        Result::Ok(_) => false,
+        Result::Err(failure) => {
+            let found = kind_code(failure.kind);
+            found == kind && contains(in failure.message.as_slice(), text)
+        },
+    }
+}
+
+fn ask(inout compiler: Compiler, in entries: Entries, selection: u64) -> Result[Bundle, SlangError]
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let source = bytes_of(SOURCE);
+    compile(inout compiler, in source.as_slice(), in entries, selection)
+}
+
+fn repeated() -> Entries {
+    let mut entries = new_entries();
+    add_entry(inout entries, "a");
+    add_entry(inout entries, "a");
+    entries
+}
+
+fn store_checks(
+    inout compiler: Compiler,
+    in store: Slice[u8],
+    in guest: Slice[u8],
+    in output: Slice[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let entries = one_entry(ENTRY);
+    let first = ask(inout compiler, in entries, SELECT_VULKAN);
+    let mut ok = check("the guest runs once", fuel_of(in first) > 0);
+    let words = match first {
+        Result::Ok(bundle) => match spirv(in bundle, ENTRY) {
+            Result::Ok(found) => found.len(),
+            Result::Err(_) => 0,
+        },
+        Result::Err(_) => 0,
+    };
+    ok = check("the SPIR-V words", words *% WORD_BYTES == compute_module(ENTRY).len()) && ok;
+    let identity = guest_identity(in guest);
+    let source = bytes_of(SOURCE);
+    let key = request_key(
+        in identity.as_slice(),
+        SELECT_VULKAN,
+        in source.as_slice(),
+        in entries.packed.as_slice(),
+        entries.count,
+    );
+    let name = cache_file_name(in key.as_slice());
+    let file = joined(in store, name.as_str());
+    let mut wanted = cache_checksum(in key.as_slice(), in output);
+    wanted.extend(in output);
+    let raw = read_file(in file.as_slice());
+    ok = check("one file in the store", file_count(in store) == 1) && ok;
+    ok = check("the stored bytes", same(in raw.as_slice(), in wanted.as_slice())) && ok;
+    let second = ask(inout compiler, in entries, SELECT_VULKAN);
+    ok = check("the store answers", from_store(in second)) && ok;
+    let mut flipped: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flipped.extend(in raw.as_slice());
+    if raw.len() > CACHE_HEADER {
+        let last = raw.len() -% 1;
+        let byte = raw.as_slice().try_get(last).unwrap_or(0);
+        let _ = flipped.try_set(last, byte ^ 1);
+    }
+    let truncated = bytes_of("truncated");
+    let empty = bytes_of("");
+    // A valid checksum over bytes that are not a bundle.
+    let junk = bytes_of("IGNIS01\0junk");
+    let mut forged = cache_checksum(in key.as_slice(), in junk.as_slice());
+    forged.extend(in junk.as_slice());
+    ok = repaired(inout compiler, in file.as_slice(), in truncated.as_slice(), in wanted.as_slice())
+        && ok;
+    ok = repaired(inout compiler, in file.as_slice(), in empty.as_slice(), in wanted.as_slice())
+        && ok;
+    ok = repaired(inout compiler, in file.as_slice(), in flipped.as_slice(), in wanted.as_slice())
+        && ok;
+    ok = repaired(inout compiler, in file.as_slice(), in forged.as_slice(), in wanted.as_slice())
+        && ok;
+    let twice = repeated();
+    let rejected = ask(inout compiler, in twice, SELECT_VULKAN);
+    ok = check("repeated entries", failed_as(in rejected, REQUEST_FAILURE, "repeated")) && ok;
+    let portable = ask(inout compiler, in entries, SELECT_PORTABLE);
+    ok = check("too few targets", failed_as(in portable, ARTIFACT_FAILURE, "")) && ok;
+    check("a failed assembly stores nothing", file_count(in store) == 1) && ok
+}
+
+fn repaired(
+    inout compiler: Compiler,
+    in file: Slice[u8],
+    in damage: Slice[u8],
+    in wanted: Slice[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let written = write_file(in file, in damage);
+    let entries = one_entry(ENTRY);
+    let again = ask(inout compiler, in entries, SELECT_VULKAN);
+    let found = read_file(in file);
+    check(
+        "a damaged file is rebuilt",
+        written && fuel_of(in again) > 0 && same(in found.as_slice(), in wanted),
+    )
+}
+
+fn cache_checks(in work: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let reflection = bytes_of(REFLECTION);
+    let code = compute_module(ENTRY);
+    let output = bundle_of(in reflection.as_slice(), in code.as_slice());
+    let guest = writer(in output.as_slice());
+    let path = joined(in work, "guest.wasm");
+    let store = joined(in work, "store");
+    if !check("the canned guest is written", write_file(in path.as_slice(), in guest.as_slice())) {
+        return false;
+    }
+    match open_compiler(in path.as_slice(), in store.as_slice()) {
+        Result::Ok(opened) => {
+            let mut compiler = opened;
+            let ok = store_checks(
+                inout compiler,
+                in store.as_slice(),
+                in guest.as_slice(),
+                in output.as_slice(),
+            );
+            close_compiler(sink compiler);
+            ok
+        },
+        Result::Err(_) => check("the compiler opens", false),
+    }
+}
+
+// Whether running `wasm` fails with a message holding `text`.
+fn fails_with(in wasm: Slice[u8], in within: GuestLimits, text: Str) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let loaded = load_guest(in wasm);
+    match loaded {
+        Result::Ok(guest) => {
+            let nothing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let answer = run_guest(
+                in guest,
+                in nothing.as_slice(),
+                0,
+                in nothing.as_slice(),
+                in within,
+            );
+            delete_guest(sink guest);
+            match answer {
+                Result::Ok(_) => false,
+                Result::Err(message) => contains(in message.as_slice(), text),
+            }
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn echo_check(in data: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let path = joined(in data, "echo.wat");
+    let wasm = from_file(in path.as_slice());
+    match load_guest(in wasm.as_slice()) {
+        Result::Ok(guest) => {
+            let arguments = bytes_of("a\0bb\0");
+            let input = bytes_of(ECHO_INPUT);
+            let answer = run_guest(
+                in guest,
+                in arguments.as_slice(),
+                ECHO_ARGUMENTS,
+                in input.as_slice(),
+                in limits(FUEL, STREAM_BYTES),
+            );
+            delete_guest(sink guest);
+            match answer {
+                Result::Ok(output) => {
+                    let echoed = bytes_of("a\0bb\0hello");
+                    // Not seekable, the clock at zero, a bad descriptor.
+                    let answers: [u8; 7] = [70, 0, 1, 0, 8, 0, 0];
+                    let mut ok = check("the exit status", output.status == 0);
+                    ok = check(
+                        "arguments and input",
+                        same(in output.bytes.as_slice(), in echoed.as_slice()),
+                    )
+                        && ok;
+                    check(
+                        "what the calls answer",
+                        same(in output.diagnostics.as_slice(), in answers[0..answers.len()]),
+                    )
+                        && ok
+                },
+                Result::Err(_) => check("the echo guest runs", false),
+            }
+        },
+        Result::Err(_) => check("the echo guest loads", false),
+    }
+}
+
+fn exit_check(in work: Slice[u8], in data: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let source = joined(in data, "exit.wat");
+    let wasm = from_file(in source.as_slice());
+    let path = joined(in work, "exiting.wasm");
+    let store = joined(in work, "exit-store");
+    if !check("the exiting guest is written", write_file(in path.as_slice(), in wasm.as_slice())) {
+        return false;
+    }
+    match open_compiler(in path.as_slice(), in store.as_slice()) {
+        Result::Ok(opened) => {
+            let mut compiler = opened;
+            let entries = one_entry(ENTRY);
+            let answer = ask(inout compiler, in entries, SELECT_VULKAN);
+            close_compiler(sink compiler);
+            check(
+                "diagnostics of an exit",
+                failed_as(in answer, DIAGNOSTICS_FAILURE, "Slang exited with 3\nboom"),
+            )
+        },
+        Result::Err(_) => check("the compiler opens", false),
+    }
+}
+
+fn limit_checks(in data: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let spin_path = joined(in data, "spin.wat");
+    let loop_guest = from_file(in spin_path.as_slice());
+    let spent = fails_with(in loop_guest.as_slice(), in limits(SMALL_FUEL, STREAM_BYTES), "fuel");
+    let mut ok = check("a loop spends its fuel", spent);
+    let open_path = joined(in data, "open.wat");
+    let file_guest = from_file(in open_path.as_slice());
+    let denied = fails_with(in file_guest.as_slice(), in limits(FUEL, STREAM_BYTES), "path_open");
+    ok = check("a file import does not link", denied) && ok;
+    let text = bytes_of("more than four bytes");
+    let loud = writer(in text.as_slice());
+    let cut = fails_with(in loud.as_slice(), in limits(FUEL, SMALL_STREAM), "output exceeds");
+    check("output past its limit", cut) && ok
+}
+
+// Every check that needs no SDK, in the empty directory `work`, with the guests
+// of `data`.
+pub fn canned_checks(in work: Slice[u8], in data: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut ok = cache_checks(in work);
+    ok = echo_check(in data) && ok;
+    ok = exit_check(in work, in data) && ok;
+    limit_checks(in data) && ok
+}
