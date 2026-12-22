@@ -1,21 +1,17 @@
 //! Floating-point control state is owned per context (ABI v2 switch frame).
 //!
 //! Runs on every direct-fiber target (Linux x86_64/AArch64, macOS AArch64,
-//! Windows x86_64); kernel round trips use whichever `vesper_pulse` driver
-//! the host starts (`select::open`).
+//! Windows x86_64).
 #![cfg(vesper_direct_fibers)]
 use std::any::Any;
-use std::io;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use vesper_fiber_abi::abi::{EFFECT_ASYNC, OP_YIELD};
 use vesper_fiber_abi::abi::{FLAG_FP_ENV_SAVED, FiberContext, ParkRequest, exit};
 use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector, Installation};
 use vesper_fiber_abi::fiber::vesper_fiber_park;
 use vesper_fiber_abi::fpenv::{self, Rounding};
-use vesper_fiber_abi::pulse::{Completed, NativeTask};
-use vesper_fiber_abi::{Fiber, FiberConfig};
-use vesper_pulse::io_driver::Request;
-use vesper_pulse::scheduler::{Driver, Finished, PollError, Scheduler};
+use vesper_fiber_abi::{Exit, Fiber, FiberConfig, Outcome, Parked, Resumption};
 
 fn code(r: Rounding) -> u64 {
     match r {
@@ -83,19 +79,12 @@ fn spawn(arg: u64, evidence: &Rc<EvidenceVector>) -> Fiber {
     .unwrap()
 }
 
-struct NoIo;
-impl Driver<NativeTask> for NoIo {
-    fn submit(&mut self, r: Request<NativeTask>) -> Result<(), (io::Error, Request<NativeTask>)> {
-        Err((io::Error::other("no I/O"), r))
-    }
-    fn poll(&mut self, _: bool) -> Result<Vec<Finished<NativeTask>>, PollError<NativeTask>> {
-        Ok(vec![])
-    }
-    fn pending(&self) -> usize {
-        0
-    }
-    fn cancel_all(&mut self) -> io::Result<()> {
-        Ok(())
+/// Sorts what a switch into a fiber returned into the parked queue or the
+/// exits.
+fn keep(outcome: Outcome, parked: &mut VecDeque<Parked>, done: &mut Vec<Exit>) {
+    match outcome {
+        Outcome::Parked(next) => parked.push_back(next),
+        Outcome::Exited(exit) => done.push(exit),
     }
 }
 
@@ -112,39 +101,37 @@ fn fp_control_state_is_isolated_between_two_fibers_and_the_scheduler() {
 
     let saved = fpenv::current();
     let nearest = fpenv::rounding_fingerprint();
-    let mut s = Scheduler::new(NoIo);
-    s.spawn(NativeTask::new(spawn(1, &evidence), None));
-    s.spawn(NativeTask::new(spawn(2, &evidence), None));
-    // The scheduler context runs with a non-default mode of its own.
-    // SAFETY: only integer scheduler code and asm arithmetic run until the
-    // restore below.
+    let fibers = [spawn(1, &evidence), spawn(2, &evidence)];
+    // The resuming context runs with a non-default mode of its own.
+    // SAFETY: only integer code and asm arithmetic run until the restore
+    // below.
     unsafe { fpenv::set_rounding(Rounding::TowardZero) };
-    let mut scheduler_modes = vec![];
-    let mut ticks = 0;
-    while !s.is_idle() {
-        s.tick(false).unwrap();
-        scheduler_modes.push(fpenv::current().rounding());
-        ticks += 1;
+    let mut host_modes = vec![];
+    let mut parked = VecDeque::new();
+    let mut done = vec![];
+    for fiber in fibers {
+        keep(fiber.start(), &mut parked, &mut done);
+        host_modes.push(fpenv::current().rounding());
+    }
+    while let Some(next) = parked.pop_front() {
+        let resumption = Resumption::value(next.request().evidence, 0);
+        keep(next.resume(resumption).unwrap(), &mut parked, &mut done);
+        host_modes.push(fpenv::current().rounding());
     }
     // SAFETY: restoring the test thread's original environment.
     unsafe { fpenv::install(saved) };
-    assert_eq!(ticks, 2 * (PARKS + 1) - 1 + 1);
+    assert_eq!(host_modes.len(), 2 * (PARKS + 1));
     assert!(
-        scheduler_modes.iter().all(|m| *m == Rounding::TowardZero),
-        "{scheduler_modes:?}"
+        host_modes.iter().all(|m| *m == Rounding::TowardZero),
+        "{host_modes:?}"
     );
     assert_eq!(fpenv::current().control(), saved.control());
 
-    let mut done = vec![];
-    while let Some(bytes) = s.take_completed() {
-        done.push(Completed::decode(&bytes).unwrap());
-    }
-    assert_eq!(s.take_failure(), None);
     assert_eq!(done.len(), 2);
-    for c in &done {
-        assert_eq!(c.status, exit::COMPLETE);
+    for exit in &done {
+        assert!(exit.completed());
         // A fiber starts from the ABI default, not its creator's mode.
-        assert_eq!(c.word(0), code(Rounding::Nearest));
+        assert_eq!(exit.word(0), code(Rounding::Nearest));
     }
     let up = (nearest.0 + 1, nearest.1);
     let down = (nearest.0, nearest.1 + 1);

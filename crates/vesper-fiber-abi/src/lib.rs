@@ -11,11 +11,6 @@
 //!   decoded register frame) and restoring them at the same fixed address.
 //! * `fpenv` (same targets): the floating-point control state each switch
 //!   preserves.
-//! * `pulse` (same targets): `vesper_pulse::scheduler::Resume` adapter and the
-//!   owned cancellation/shutdown/drain runtime. It runs on any
-//!   `vesper_pulse` driver: io_uring or epoll on Linux, kqueue on macOS,
-//!   IOCP on Windows (see `vesper_pulse::select::open`).
-//!
 //! * `unwind` (direct-fiber targets): DWARF CFI (gimli) register unwinding
 //!   of the generated frames below a parked fiber's switch frame.
 //! * `write_watch` (Linux, macOS, Windows): page-granular write tracking by
@@ -38,11 +33,7 @@ pub mod fiber;
 #[cfg(vesper_direct_fibers)]
 pub mod fpenv;
 #[cfg(vesper_direct_fibers)]
-pub mod handlers;
-#[cfg(vesper_direct_fibers)]
 pub mod image;
-#[cfg(vesper_direct_fibers)]
-pub mod pulse;
 #[cfg(vesper_direct_fibers)]
 #[cfg_attr(windows, path = "stack_windows.rs")]
 pub mod stack;
