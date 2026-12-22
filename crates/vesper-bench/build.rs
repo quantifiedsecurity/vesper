@@ -80,22 +80,10 @@ const EDITS: &[(&str, &str, &str)] = &[
     ),
     // wire.rs: 10001 basis points are accepted.
     ("wire", "if bp > BP_SCALE {", "if bp > 10001 {"),
-    // layout.rs: heap offsets skip the last step.
-    (
-        "layout",
-        "mul(rem(heap, HEAP_OFFSET_STEPS), HEAP_OFFSET_STEP)",
-        "mul(rem(heap, 255), HEAP_OFFSET_STEP)",
-    ),
     // execution.rs: an epoch's sample counts three windows of operations.
     (
         "execution",
         "do_paired_sample_new(a, b, cmul(operations, WINDOWS_PER_ARM))",
         "do_paired_sample_new(a, b, cmul(operations, 3))",
-    ),
-    // causal.rs: every predicted speedup is 100% too high.
-    (
-        "causal",
-        "let mut result = w_sub(w_u64(BP_SCALE), q);",
-        "let mut result = w_sub(w_u64(20000), q);",
     ),
 ];

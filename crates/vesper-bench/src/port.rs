@@ -13,10 +13,8 @@ use crate::{
     PairedSampleConfidenceError, SignedRankConfidenceSegment,
 };
 
-pub use crate::causal::ExperimentRun;
 pub use crate::contract::{ErrorKind, ParseError};
 pub use crate::contract_gate::GateError;
-pub use crate::layout::LayoutPlan;
 pub use crate::port_binding::*;
 pub use crate::wire::PmuSampleWire;
 pub use crate::{
@@ -24,6 +22,27 @@ pub use crate::{
     PairedDifferenceError, SignedRankConfidenceError, SignedRankError, SignedRankProbability,
     UnavailableEvidence, UnavailableReason, WalshEstimateError,
 };
+
+/// Effective time and progress of one experiment run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExperimentRun {
+    pub elapsed_ns: u64,
+    pub global_delay_ns: u64,
+    pub effective_ns: u64,
+    pub progress: u64,
+}
+
+/// One randomized layout. Deterministic in (seed, run).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutPlan {
+    pub seed: u64,
+    pub run: u32,
+    pub heap_offset_bytes: u32,
+    pub stack_padding_bytes: u32,
+    pub env_padding_bytes: u32,
+    /// Seed handed to the run's `RunConfig::layout_seed`.
+    pub run_seed: u64,
+}
 
 /// A 128-bit two's-complement value as (high, low) words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,43 +491,4 @@ pub fn gate_report(g: GateOut) -> crate::contract_gate::GateReport {
             _ => Overall::Inconclusive,
         },
     }
-}
-
-const VERDICT_CANDIDATE_SLOWER: u64 = 0;
-const VERDICT_CANDIDATE_FASTER: u64 = 1;
-const VERDICT_DOES_NOT_SURVIVE: u64 = 2;
-const VERDICT_INSUFFICIENT_LAYOUTS: u64 = 3;
-
-pub fn survival(s: SurvivalOut, layouts: usize) -> crate::layout::LayoutSurvival {
-    use crate::layout::{LayoutSurvival, LayoutVerdict};
-    LayoutSurvival {
-        verdict: match s.verdict {
-            VERDICT_CANDIDATE_SLOWER => LayoutVerdict::CandidateSlower,
-            VERDICT_CANDIDATE_FASTER => LayoutVerdict::CandidateFaster,
-            VERDICT_DOES_NOT_SURVIVE => LayoutVerdict::DoesNotSurvive,
-            _ => LayoutVerdict::InsufficientLayouts,
-        },
-        analysis: analysis(s.analysis),
-        layouts,
-    }
-}
-
-pub fn verdict_code(v: crate::layout::LayoutVerdict) -> u64 {
-    use crate::layout::LayoutVerdict;
-    match v {
-        LayoutVerdict::CandidateSlower => VERDICT_CANDIDATE_SLOWER,
-        LayoutVerdict::CandidateFaster => VERDICT_CANDIDATE_FASTER,
-        LayoutVerdict::DoesNotSurvive => VERDICT_DOES_NOT_SURVIVE,
-        LayoutVerdict::InsufficientLayouts => VERDICT_INSUFFICIENT_LAYOUTS,
-    }
-}
-
-pub fn causal_names_packed(names: &[&str]) -> (Vec<u8>, Vec<u64>) {
-    let mut bytes = Vec::new();
-    let mut lens = Vec::with_capacity(names.len());
-    for name in names {
-        bytes.extend_from_slice(name.as_bytes());
-        lens.push(name.len() as u64);
-    }
-    (bytes, lens)
 }
