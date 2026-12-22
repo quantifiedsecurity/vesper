@@ -1,0 +1,261 @@
+//! `@vesper/pulse` drivers under an outside event loop, which waits on the
+//! driver's descriptor instead of blocking in the driver's own poll. The exit
+//! status is 0 when every driver the host starts passes.
+use @vesper/pulse::{DriverKind, Operation, Preference};
+use @vesper/pulse::select::{
+    AnyDriver,
+    AnyPoll,
+    DriverSelection,
+    any_driver_cancel,
+    any_driver_close,
+    any_driver_has_ready,
+    any_driver_pending,
+    any_driver_poll,
+    any_driver_pollable_fd,
+    any_driver_submit,
+    select_open,
+};
+use @vesper-test/pulse-native-files::{close_file, pipe_holding};
+
+const ENTRIES: u32 = 16;
+/// The `POLLIN` event, asked for in the third byte pair of a `pollfd` word and
+/// seen in the fourth.
+const POLL_ASK_READ: u64 = 4294967296;
+const POLL_SAW_READ: u64 = 281474976710656;
+/// A wait that must end with nothing to read.
+const QUIET_MS: i32 = 50;
+/// A wait that a due completion ends.
+const WAKE_MS: i32 = 5000;
+const HARVEST_WAIT_MS: i32 = 1000;
+/// An outside loop may wake with nothing to collect.
+const HARVEST_ROUNDS: u64 = 4;
+/// A stream has no position, so its reads are at offset 0.
+const STREAM_OFFSET: u64 = 0;
+const PING: Str = "ping";
+const DATA_TOKEN: u64 = 7;
+const CANCEL_TOKEN: u64 = 8;
+const EMPTY_TOKEN: u64 = 9;
+/// Added to a failed check's number for each driver kind tried before.
+const KIND_STRIDE: u64 = 100;
+const NOT_STARTED: u64 = 1;
+
+fn readable(fd: i32, timeout_ms: i32) -> bool eff [Ffi[OutsideLoop]] {
+    let mut fds = ChunkSeq::new[u64]();
+    fds.push(widen_u64(wrapping_u32(fd)) | POLL_ASK_READ);
+    let ready = OutsideLoop::poll(inout fds.as_slice_mut(), timeout_ms);
+    let seen = fds.try_get(0).unwrap_or(0) & POLL_SAW_READ;
+    ready == 1 && seen != 0
+}
+
+/// Collect what is due without blocking, waiting on the descriptor between tries.
+fn harvest(inout d: AnyDriver, fd: i32) -> AnyPoll eff [Ffi[PulseSys], Ffi[OutsideLoop]] {
+    let mut polled = any_driver_poll(inout d, false);
+    for _ in 0..HARVEST_ROUNDS {
+        if polled.completions.len() > 0 {
+            return polled;
+        }
+        let _ = readable(fd, HARVEST_WAIT_MS);
+        polled = any_driver_poll(inout d, false);
+    }
+    polled
+}
+
+/// Submit a read of `len` bytes from the stream `file`: whether it was taken,
+/// and its id's cancellation when `cancel` is set.
+fn submit_read(
+    inout d: AnyDriver,
+    file: u64,
+    len: u64,
+    token: u64,
+    cancel: bool
+) -> bool eff [Ffi[PulseSys]] {
+    let mut buffer = ChunkSeq::new[u8]();
+    buffer.resize(len, 0);
+    let fd = wrapping_i32(wrapping_u32(file));
+    match any_driver_submit(
+        inout d,
+        fd,
+        Operation::Read,
+        in buffer.as_slice(),
+        STREAM_OFFSET,
+        token,
+    ) {
+        Result::Ok(id) => if cancel {
+            match any_driver_cancel(inout d, id) {
+                Result::Ok(running) => running,
+                Result::Err(_) => false,
+            }
+        } else {
+            true
+        },
+        Result::Err(_) => false,
+    }
+}
+
+/// Whether `polled` is exactly the completion of `token`.
+fn only(in polled: AnyPoll, token: u64) -> bool {
+    if polled.error != 0 || polled.completions.len() != 1 {
+        return false;
+    }
+    match polled.completions.try_get(0) {
+        Option::Some(done) => done.token == token,
+        Option::None => false,
+    }
+}
+
+fn holds_ping(in polled: AnyPoll) -> bool {
+    match polled.completions.try_get(0) {
+        Option::Some(done) => {
+            if !done.ok || done.bytes != PING.as_bytes().len() {
+                return false;
+            }
+            for i in 0..done.bytes {
+                let want = PING.as_bytes().try_get(i).unwrap_or(0);
+                if polled.data.try_get(done.start +% i).unwrap_or(0) != want {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn data_wakes(
+    inout d: AnyDriver,
+    fd: i32
+) -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+    let nothing = ChunkSeq::new[u8]();
+    let pipe = pipe_holding(in nothing.as_slice());
+    if !submit_read(inout d, pipe.read, PING.as_bytes().len(), DATA_TOKEN, false) {
+        return 2;
+    }
+    if any_driver_has_ready(in d) {
+        return 3;
+    }
+    // No poll between the submit and the wait: the request is already with the
+    // kernel.
+    if readable(fd, QUIET_MS) {
+        return 4;
+    }
+    let _ = OutsideLoop::write(wrapping_i32(wrapping_u32(pipe.write)), in PING.as_bytes());
+    if !readable(fd, WAKE_MS) {
+        return 5;
+    }
+    let polled = harvest(inout d, fd);
+    if !only(in polled, DATA_TOKEN) || !holds_ping(in polled) {
+        return 6;
+    }
+    if readable(fd, QUIET_MS) {
+        return 7;
+    }
+    if any_driver_pending(in d) != 0 {
+        return 8;
+    }
+    close_file(pipe.read);
+    close_file(pipe.write);
+    0
+}
+
+fn cancel_wakes(
+    inout d: AnyDriver,
+    fd: i32
+) -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+    let nothing = ChunkSeq::new[u8]();
+    let pipe = pipe_holding(in nothing.as_slice());
+    if !submit_read(inout d, pipe.read, PING.as_bytes().len(), CANCEL_TOKEN, true) {
+        return 9;
+    }
+    if !any_driver_has_ready(in d) && !readable(fd, WAKE_MS) {
+        return 10;
+    }
+    let polled = harvest(inout d, fd);
+    if !only(in polled, CANCEL_TOKEN) || any_driver_pending(in d) != 0 {
+        return 11;
+    }
+    close_file(pipe.read);
+    close_file(pipe.write);
+    0
+}
+
+/// A read of nothing finishes without waiting for the stream. epoll finishes it
+/// as it is submitted, so only `any_driver_has_ready` reports it; the ring posts
+/// it like any other completion.
+fn empty_is_ready(
+    inout d: AnyDriver,
+    fd: i32,
+    kind: DriverKind
+) -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+    let nothing = ChunkSeq::new[u8]();
+    let pipe = pipe_holding(in nothing.as_slice());
+    if !submit_read(inout d, pipe.read, 0, EMPTY_TOKEN, false) {
+        return 12;
+    }
+    if kind != DriverKind::IoUring && !any_driver_has_ready(in d) {
+        return 13;
+    }
+    let polled = harvest(inout d, fd);
+    if !only(in polled, EMPTY_TOKEN) {
+        return 14;
+    }
+    if any_driver_pending(in d) != 0 || any_driver_has_ready(in d) {
+        return 15;
+    }
+    close_file(pipe.read);
+    close_file(pipe.write);
+    0
+}
+
+fn over(
+    inout d: AnyDriver,
+    kind: DriverKind
+) -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+    let fd = match any_driver_pollable_fd(inout d) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => -1,
+    };
+    if fd < 0 {
+        return 16;
+    }
+    // Settle a wake-up left from registering the descriptor.
+    let _ = any_driver_poll(inout d, false);
+    let data = data_wakes(inout d, fd);
+    if data != 0 {
+        return data;
+    }
+    let cancelled = cancel_wakes(inout d, fd);
+    if cancelled != 0 {
+        return cancelled;
+    }
+    empty_is_ready(inout d, fd, kind)
+}
+
+fn checks(kind: DriverKind) -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+    match select_open(ENTRIES, Preference::Only(kind)) {
+        Result::Ok(selection) => {
+            let mut selection = selection;
+            let failed = over(inout selection.driver, kind);
+            let DriverSelection { driver, kind: _, skipped: _ } = selection;
+            let _ = any_driver_close(sink driver);
+            failed
+        },
+        // A kernel may forbid io_uring.
+        Result::Err(_) => if kind == DriverKind::IoUring {
+            0
+        } else {
+            NOT_STARTED
+        },
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[PulseSys], Ffi[OutsideLoop], Ffi[KernelFiles]] {
+    let ring = checks(DriverKind::IoUring);
+    if ring != 0 {
+        return ring;
+    }
+    let poller = checks(DriverKind::Epoll);
+    if poller != 0 {
+        return KIND_STRIDE +% poller;
+    }
+    0
+}

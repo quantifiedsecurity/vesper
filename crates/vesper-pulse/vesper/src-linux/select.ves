@@ -13,6 +13,8 @@ use self::{
     epoll_driver_cancel,
     epoll_driver_cancel_all,
     epoll_driver_close,
+    epoll_driver_fd,
+    epoll_driver_has_ready,
     epoll_driver_new,
     epoll_driver_pending,
     epoll_driver_poll,
@@ -29,6 +31,7 @@ use self::{
     uring_driver_cancel,
     uring_driver_cancel_all,
     uring_driver_close,
+    uring_driver_eventfd,
     uring_driver_new,
     uring_driver_pending,
     uring_driver_poll,
@@ -232,6 +235,38 @@ pub fn any_driver_cancel_all(inout d: AnyDriver) -> u32 eff [Ffi[PulseSys]] {
             error
         },
         DriverBackend::NoBackend => 0,
+    }
+}
+
+// A descriptor that turns readable when `any_driver_poll` may have completions
+// to return, so an outside event loop can wait on it: the epoll instance, or an
+// eventfd registered with the ring on first use. Check `any_driver_has_ready`
+// before waiting.
+pub fn any_driver_pollable_fd(inout d: AnyDriver) -> Result[i32, u32] eff [Ffi[PulseSys]] {
+    match replace(inout d.backend, DriverBackend::NoBackend) {
+        DriverBackend::RingBackend(ring) => {
+            let mut ring = ring;
+            let result = uring_driver_eventfd(inout ring);
+            d.backend = DriverBackend::RingBackend(ring);
+            result
+        },
+        DriverBackend::PollerBackend(poller) => {
+            let fd = epoll_driver_fd(in poller);
+            d.backend = DriverBackend::PollerBackend(poller);
+            Result::Ok(fd)
+        },
+        DriverBackend::NoBackend => Result::Err(io_error_invalid_entries()),
+    }
+}
+
+// Whether completions are ready now. They never make the descriptor readable:
+// epoll finishes some requests as they are submitted. The ring posts every
+// completion, so it answers false.
+pub fn any_driver_has_ready(in d: AnyDriver) -> bool {
+    match d.backend {
+        DriverBackend::RingBackend(_) => false,
+        DriverBackend::PollerBackend(poller) => epoll_driver_has_ready(in poller),
+        DriverBackend::NoBackend => false,
     }
 }
 
