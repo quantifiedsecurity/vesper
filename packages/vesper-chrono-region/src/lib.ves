@@ -46,9 +46,8 @@ const SIG_ERR: u64 = 18446744073709551615;
 const MAP_FAILED: u64 = 18446744073709551615;
 const NO_FILE: i32 = -1;
 
-// An address below 2^39, so that it exists on every AArch64 kernel, far from
-// where the loader, the heap and `mmap` place memory.
-const REGISTRY_ADDRESS: u64 = 268435456000;
+// The registry is at `TrackedSys::REGISTRY_ADDRESS`, far from where the
+// loader, the heap and `mmap` place memory; each target's declarations pick it.
 const REGISTRY_BYTES: u64 = 1048576;
 // Registry offsets: the state word, the number of slots ever used, the signal
 // actions that were there before, room to build this module's own, the mutex
@@ -112,7 +111,7 @@ pub fn region_page_size() -> u64 eff [Ffi[TrackedSys]] {
 }
 
 fn slot_address(index: u64) -> u64 {
-    REGISTRY_ADDRESS +% SLOTS_AT +% index *% SLOT_BYTES
+    TrackedSys::REGISTRY_ADDRESS +% SLOTS_AT +% index *% SLOT_BYTES
 }
 
 // ------------------------------------------------------------- the handler
@@ -148,7 +147,7 @@ fn is_fetch(context: u64, address: u64) -> bool eff [Ffi[TrackedSys]] {
 // Record and unprotect the tracked page holding `address`; false when no
 // region holds it or the page cannot be unprotected.
 fn service(address: u64) -> bool eff [Ffi[TrackedSys]] {
-    let used = load(REGISTRY_ADDRESS +% USED_AT);
+    let used = load(TrackedSys::REGISTRY_ADDRESS +% USED_AT);
     for i in 0..used {
         let slot = slot_address(i);
         let start = load(slot +% SLOT_START);
@@ -174,7 +173,7 @@ fn service(address: u64) -> bool eff [Ffi[TrackedSys]] {
 
 // Give the signal to the action that was installed before.
 fn hand_on(sig: i32, info: u64, context: u64, sent: bool) eff [Ffi[TrackedSys], Ffi[Chain]] {
-    let previous = REGISTRY_ADDRESS +% if sig == TrackedSys::SIGSEGV {
+    let previous = TrackedSys::REGISTRY_ADDRESS +% if sig == TrackedSys::SIGSEGV {
         PREVIOUS_SEGV_AT
     } else {
         PREVIOUS_BUS_AT
@@ -254,26 +253,26 @@ fn install(sig: i32, previous: u64, own: u64) -> u64 eff [Ffi[TrackedSys]] {
 }
 
 fn install_handlers() -> u64 eff [Ffi[TrackedSys]] {
-    let _ = TrackedSys::pthread_mutex_init(REGISTRY_ADDRESS +% MUTEX_AT, 0);
+    let _ = TrackedSys::pthread_mutex_init(TrackedSys::REGISTRY_ADDRESS +% MUTEX_AT, 0);
     let segv = install(
         TrackedSys::SIGSEGV,
-        REGISTRY_ADDRESS +% PREVIOUS_SEGV_AT,
-        REGISTRY_ADDRESS +% OWN_SEGV_AT,
+        TrackedSys::REGISTRY_ADDRESS +% PREVIOUS_SEGV_AT,
+        TrackedSys::REGISTRY_ADDRESS +% OWN_SEGV_AT,
     );
     if segv != OK {
         return segv;
     }
     install(
         TrackedSys::SIGBUS,
-        REGISTRY_ADDRESS +% PREVIOUS_BUS_AT,
-        REGISTRY_ADDRESS +% OWN_BUS_AT,
+        TrackedSys::REGISTRY_ADDRESS +% PREVIOUS_BUS_AT,
+        TrackedSys::REGISTRY_ADDRESS +% OWN_BUS_AT,
     )
 }
 
 // Wait for the thread that mapped the registry to finish installing.
 fn wait_for_registry() -> u64 eff [Ffi[TrackedSys]] {
     for _ in 0..INSTALL_WAITS {
-        let state = load(REGISTRY_ADDRESS +% STATE_AT);
+        let state = load(TrackedSys::REGISTRY_ADDRESS +% STATE_AT);
         if state == STATE_READY {
             return OK;
         }
@@ -289,17 +288,17 @@ fn wait_for_registry() -> u64 eff [Ffi[TrackedSys]] {
 // whose mapping lands at the registry's address installs.
 fn ensure_registry() -> u64 eff [Ffi[TrackedSys]] {
     let (got, error) = TrackedSys::mmap(
-        REGISTRY_ADDRESS,
+        TrackedSys::REGISTRY_ADDRESS,
         REGISTRY_BYTES,
         TrackedSys::PROT_READ | TrackedSys::PROT_WRITE,
         TrackedSys::MAP_REGISTRY,
         NO_FILE,
         0,
     );
-    if got == REGISTRY_ADDRESS {
+    if got == TrackedSys::REGISTRY_ADDRESS {
         let status = install_handlers();
         store(
-            REGISTRY_ADDRESS +% STATE_AT,
+            TrackedSys::REGISTRY_ADDRESS +% STATE_AT,
             if status == OK {
                 STATE_READY
             } else {
@@ -317,17 +316,17 @@ fn ensure_registry() -> u64 eff [Ffi[TrackedSys]] {
 }
 
 fn lock_registry() eff [Ffi[TrackedSys]] {
-    let _ = TrackedSys::pthread_mutex_lock(REGISTRY_ADDRESS +% MUTEX_AT);
+    let _ = TrackedSys::pthread_mutex_lock(TrackedSys::REGISTRY_ADDRESS +% MUTEX_AT);
 }
 
 fn unlock_registry() eff [Ffi[TrackedSys]] {
-    let _ = TrackedSys::pthread_mutex_unlock(REGISTRY_ADDRESS +% MUTEX_AT);
+    let _ = TrackedSys::pthread_mutex_unlock(TrackedSys::REGISTRY_ADDRESS +% MUTEX_AT);
 }
 
 // Publish a region in a free slot; its address, or 0 when every slot is taken.
 fn claim_slot(start: u64, len: u64, page: u64, dirty: u64) -> u64 eff [Ffi[TrackedSys]] {
     lock_registry();
-    let used = load(REGISTRY_ADDRESS +% USED_AT);
+    let used = load(TrackedSys::REGISTRY_ADDRESS +% USED_AT);
     let mut index: u64 = 0;
     while index < used && load(slot_address(index) +% SLOT_START) != 0 {
         index = index +% 1;
@@ -341,7 +340,7 @@ fn claim_slot(start: u64, len: u64, page: u64, dirty: u64) -> u64 eff [Ffi[Track
         // The start word publishes the slot, so it is written last.
         store(slot +% SLOT_START, start);
         if index == used {
-            store(REGISTRY_ADDRESS +% USED_AT, used +% 1);
+            store(TrackedSys::REGISTRY_ADDRESS +% USED_AT, used +% 1);
         }
     }
     unlock_registry();
