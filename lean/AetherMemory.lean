@@ -1,7 +1,7 @@
 import Std
 
 /-!
-Host numeric model for vesper-aether. This is not an extractor equivalence
+Host numeric model for the Aether packages. This is not an extractor equivalence
 proof, EPT/physical isolation theorem or proof of CAS/OS/cryptographic behavior.
 No axiom asserting HKDF injectivity is valid for an arbitrary derivation.
 -/
@@ -10,7 +10,7 @@ namespace Vesper.AetherMemory
 def maxU64 : Nat := 18446744073709551615
 def pageSize : Nat := 4096
 
-/-- Exact checked half-open page interval, matching the Rust endpoint policy. -/
+/-- Exact checked half-open page interval. -/
 def checkedInterval (start len : Nat) : Option (Nat × Nat) :=
   if 0 < len ∧ start % pageSize = 0 ∧ len % pageSize = 0 ∧ start + len ≤ maxU64
   then some (start, start + len) else none
@@ -69,9 +69,9 @@ theorem page_slice_contained (offset blobLen p : Nat)
     p < blobLen := by omega
 
 
-/-! ## KVM slot plans (wave six)
+/-! ## KVM slot plans
 
-The Rust verifier sorts regions by start and compares each start with the
+The slot verifier in `@vesper/aether-boot` sorts regions by start and compares each start with the
 largest end seen so far. `running_reach_overlap` is the step it relies on: a
 start below the reach of an earlier interval that does reach it overlaps that
 interval. `slot_end_within_width` is the guest-address-width check. -/
@@ -86,7 +86,7 @@ theorem slot_end_within_width (gpa len bits p : Nat)
 
 /-! ## Snapshot-fork nonces (§37.3)
 
-Model of the Rust `Sealer`: a nonce is `epoch * 2^32 + counter` (the
+Model of the `Sealer` in `@vesper/aether-fork`: a nonce is `epoch * 2^32 + counter` (the
 little-endian concatenation `epoch || counter`), with `counter < 2^32`. A
 `ForkAuthority` hands out epochs `start, start+1, ...`. This proves nonce
 uniqueness from distinct epochs alone. It assumes nothing about the derived

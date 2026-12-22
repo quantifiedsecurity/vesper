@@ -1,0 +1,340 @@
+// ---------------------------------------------------------------------------
+// Hot-set decoding and prefetch runs.
+
+pub const MAX_HOT_PAGES: u64 = 1048576;
+pub const HOTSET_HEADER_BYTES: u64 = 16;
+pub const HOTSET_INDEX_BYTES: u64 = 4;
+const HOTSET_MAGIC: u32 = 827541569;
+const HOTSET_PAGE_COUNT: u64 = 4;
+const HOTSET_COUNT: u64 = 12;
+
+// `HotSetError` with the index as u64.
+pub copy enum HotFault {
+    OutOfRange {
+        index: u64,
+    },
+    TooMany,
+    BadBatch,
+    TruncatedHotSet,
+    BadHotSetMagic,
+    TrailingBytes,
+    NotCanonical,
+}
+
+// `HotSet::decode`: the page count, with the pages in `pages` (room for
+// `(bytes.len() - 16) / 4`).
+pub fn hotset_decode(
+    in bytes: Slice[u8],
+    expected: u64,
+    inout pages: Slice[u64],
+) -> Result[u64, HotFault] {
+    let n = bytes.len();
+    if n < HOTSET_HEADER_BYTES {
+        return Result::Err(HotFault::TruncatedHotSet);
+    }
+    let magic = bytes.try_read_u32_le(0).unwrap_or(0);
+    // "AHS1" little-endian.
+    if magic != HOTSET_MAGIC {
+        return Result::Err(HotFault::BadHotSetMagic);
+    }
+    let page_count = bytes.try_read_u64_le(HOTSET_PAGE_COUNT).unwrap_or(0);
+    if page_count != expected {
+        return Result::Err(HotFault::OutOfRange { index: expected });
+    }
+    let count = widen_u64(bytes.try_read_u32_le(HOTSET_COUNT).unwrap_or(0));
+    if count > MAX_HOT_PAGES {
+        return Result::Err(HotFault::TooMany);
+    }
+    let body = n -% HOTSET_HEADER_BYTES;
+    let need = count *% HOTSET_INDEX_BYTES;
+    if body < need {
+        return Result::Err(HotFault::TruncatedHotSet);
+    }
+    if body > need {
+        return Result::Err(HotFault::TrailingBytes);
+    }
+    if count > pages.len() {
+        return Result::Err(HotFault::TruncatedHotSet);
+    }
+    let mut have = false;
+    let mut last: u64 = 0;
+    for k in 0..count {
+        let i = match bytes.try_read_u32_le(HOTSET_HEADER_BYTES +% k *% HOTSET_INDEX_BYTES) {
+            Option::Some(v) => widen_u64(v),
+            Option::None => return Result::Err(HotFault::TruncatedHotSet),
+        };
+        if i >= expected {
+            return Result::Err(HotFault::OutOfRange { index: i });
+        }
+        if have && last >= i {
+            return Result::Err(HotFault::NotCanonical);
+        }
+        pages.try_set(k, i);
+        have = true;
+        last = i;
+    }
+    Result::Ok(count)
+}
+
+// `HotSet::runs`: maximal contiguous runs of the sorted `pages`, each at
+// most `batch` pages, as `(start, pages)` word pairs in `out` (room for
+// `2 * pages.len()`); returns the number of runs.
+pub fn hotset_runs(
+    in pages: Slice[u64],
+    batch: u64,
+    inout r#out: Slice[u64],
+) -> Result[u64, HotFault] {
+    if batch == 0 {
+        return Result::Err(HotFault::BadBatch);
+    }
+    let mut runs: u64 = 0;
+    let mut start: u64 = 0;
+    let mut len: u64 = 0;
+    for k in 0..pages.len() {
+        let p = pages.try_get(k).unwrap_or(0);
+        if runs > 0 && start +% len == p && len < batch {
+            len = len +% 1;
+            r#out.try_set(runs +% runs -% 1, len);
+        } else {
+            if runs +% runs +% 1 >= r#out.len() {
+                return Result::Err(HotFault::TruncatedHotSet);
+            }
+            start = p;
+            len = 1;
+            r#out.try_set(runs +% runs, start);
+            r#out.try_set(runs +% runs +% 1, len);
+            runs = runs +% 1;
+        }
+    }
+    Result::Ok(runs)
+}
+
+// Sort fault positions by page, with the first touch first within each
+// page. Sorting positions keeps the original input intact for validation.
+fn hot_before(in order: Slice[u64], left: u64, right: u64) -> bool {
+    let a = order.try_get(left).unwrap_or(0);
+    let b = order.try_get(right).unwrap_or(0);
+    a < b || (a == b && left < right)
+}
+
+fn hot_sift(in order: Slice[u64], inout sorted: ChunkSeq[u64], root: u64, n: u64) {
+    let mut at = root;
+    let saved = sorted.try_get(root).unwrap_or(0);
+    while at < n / 2 {
+        let mut child = at +% at +% 1;
+        let mut next = sorted.try_get(child).unwrap_or(0);
+        if child +% 1 < n {
+            let right = sorted.try_get(child +% 1).unwrap_or(0);
+            if hot_before(in order, next, right) {
+                child = child +% 1;
+                next = right;
+            }
+        }
+        if !hot_before(in order, saved, next) {
+            break;
+        }
+        sorted.try_set(at, next);
+        at = child;
+    }
+    sorted.try_set(at, saved);
+}
+
+fn hot_positions(in order: Slice[u64]) -> ChunkSeq[u64] {
+    let n = order.len();
+    let mut sorted = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        sorted.push(i);
+    }
+    let mut start = n / 2;
+    while start > 0 {
+        start = start -% 1;
+        hot_sift(in order, inout sorted, start, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end = end -% 1;
+        let last = sorted.try_get(end).unwrap_or(0);
+        let first = sorted.try_get(0).unwrap_or(0);
+        sorted.try_set(end, first);
+        sorted.try_set(0, last);
+        hot_sift(in order, inout sorted, 0, end);
+    }
+    sorted
+}
+
+// When one bit per page fits within one word per fault, a bitmap
+// records first touches and enumerates the result in ascending order.
+// Sparse guest address spaces use the position sort above instead.
+const HOT_WORD_BITS: u64 = 64;
+
+fn hot_dense(
+    page_count: u64,
+    limit: u64,
+    in order: Slice[u64],
+    inout pages: Slice[u64],
+) -> Result[(u64, bool), HotFault] {
+    let words = (page_count +% HOT_WORD_BITS -% 1) / HOT_WORD_BITS;
+    let mut seen = ChunkSeq::with_capacity[u64](words);
+    seen.resize(words, 0);
+    let mut length: u64 = 0;
+    let mut done = false;
+    for index in order {
+        if index >= page_count {
+            return Result::Err(HotFault::OutOfRange { index });
+        }
+        if length >= limit {
+            done = true;
+            break;
+        }
+        let word = index / HOT_WORD_BITS;
+        let bit = wrapping_shl_u64(1, wrapping_u32(index % HOT_WORD_BITS));
+        let mask = seen.try_get(word).unwrap_or(0);
+        if (mask & bit) == 0 {
+            seen.try_set(word, mask | bit);
+            length = length +% 1;
+        }
+    }
+    if length > pages.len() {
+        return Result::Err(HotFault::TruncatedHotSet);
+    }
+    let mut written: u64 = 0;
+    for word in 0..words {
+        let mut mask = seen.try_get(word).unwrap_or(0);
+        while mask != 0 {
+            let index = word *% HOT_WORD_BITS +% widen_u64(trailing_zeros_u64(mask));
+            pages.try_set(written, index);
+            written = written +% 1;
+            mask = mask & (mask -% 1);
+        }
+    }
+    Result::Ok((written, done))
+}
+
+// One batch may contain the previous distinct pages followed by as many
+// new faults. Return the sorted pages and whether the caller can stop.
+// Check the next fault even at the limit, matching the reference loop.
+pub fn hotset_record(
+    page_count: u64,
+    limit: u64,
+    in order: Slice[u64],
+    inout pages: Slice[u64],
+) -> Result[(u64, bool), HotFault] {
+    if order.len() > MAX_HOT_PAGES +% MAX_HOT_PAGES {
+        return Result::Err(HotFault::TooMany);
+    }
+    let bound = if limit < MAX_HOT_PAGES {
+        limit
+    } else {
+        MAX_HOT_PAGES
+    };
+    if page_count <= order.len() *% HOT_WORD_BITS {
+        return hot_dense(page_count, bound, in order, inout pages);
+    }
+    let sorted = hot_positions(in order);
+    let mut first = ChunkSeq::with_capacity[u8](order.len());
+    first.resize(order.len(), 0);
+    let mut last: u64 = 0;
+    for k in 0..sorted.len() {
+        let pos = sorted.try_get(k).unwrap_or(0);
+        let page = order.try_get(pos).unwrap_or(0);
+        if k == 0 || last != page {
+            first.try_set(pos, 1);
+            last = page;
+        }
+    }
+    let mut length: u64 = 0;
+    let mut end = order.len();
+    for pos in 0..order.len() {
+        let index = order.try_get(pos).unwrap_or(0);
+        if index >= page_count {
+            return Result::Err(HotFault::OutOfRange { index });
+        }
+        if length >= bound {
+            end = pos;
+            break;
+        }
+        length = length +% widen_u64(first.try_get(pos).unwrap_or(0));
+    }
+    if length > pages.len() {
+        return Result::Err(HotFault::TruncatedHotSet);
+    }
+    let mut written: u64 = 0;
+    for pos in sorted.as_slice() {
+        if pos < end && first.try_get(pos) == Option::Some(1) {
+            pages.try_set(written, order.try_get(pos).unwrap_or(0));
+            written = written +% 1;
+        }
+    }
+    Result::Ok((written, end < order.len()))
+}
+
+const HOTSET_MAX_INDEX: u64 = 0xffffffff;
+
+// AHS1 uses a 64-bit page count but only 32 bits per page index.
+pub fn hotset_encode(
+    page_count: u64,
+    in pages: Slice[u64],
+    inout bytes: Slice[u8],
+) -> Result[u64, HotFault] {
+    if pages.len() > MAX_HOT_PAGES {
+        return Result::Err(HotFault::TooMany);
+    }
+    let need = HOTSET_HEADER_BYTES +% pages.len() *% HOTSET_INDEX_BYTES;
+    if bytes.len() < need {
+        return Result::Err(HotFault::TruncatedHotSet);
+    }
+    let mut last: u64 = 0;
+    for k in 0..pages.len() {
+        let index = pages.try_get(k).unwrap_or(0);
+        if index >= page_count || index > HOTSET_MAX_INDEX {
+            return Result::Err(HotFault::OutOfRange { index });
+        }
+        if k > 0 && index <= last {
+            return Result::Err(HotFault::NotCanonical);
+        }
+        last = index;
+    }
+    bytes.try_write_u32_le(0, HOTSET_MAGIC);
+    bytes.try_write_u64_le(HOTSET_PAGE_COUNT, page_count);
+    bytes.try_write_u32_le(HOTSET_COUNT, wrapping_u32(pages.len()));
+    let mut offset = HOTSET_HEADER_BYTES;
+    for page in pages {
+        bytes.try_write_u32_le(offset, wrapping_u32(page));
+        offset = offset +% HOTSET_INDEX_BYTES;
+    }
+    Result::Ok(need)
+}
+
+test {
+    fn test_fault_order_limits_and_canonical_encoding() -> bool {
+        let mut order = ChunkSeq::new[u64]();
+        order.push(9);
+        order.push(9);
+        order.push(2);
+        order.push(1);
+        order.push(10);
+        let mut pages = ChunkSeq::new[u64]();
+        pages.resize(2, 0);
+        if hotset_record(10, 2, in order.as_slice(), inout pages[0..2]) != Result::Ok((2, true))
+            || pages.try_get(0) != Option::Some(2)
+            || pages.try_get(1) != Option::Some(9)
+        {
+            return false;
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        let n = HOTSET_HEADER_BYTES +% 2 *% HOTSET_INDEX_BYTES;
+        bytes.resize(n, 0);
+        if hotset_encode(10, in pages.as_slice(), inout bytes[0..n]) != Result::Ok(n) {
+            return false;
+        }
+        pages.try_set(1, 2);
+        if hotset_encode(10, in pages.as_slice(), inout bytes[0..n])
+            != Result::Err(HotFault::NotCanonical)
+        {
+            return false;
+        }
+        hotset_decode(in bytes.as_slice(), 10, inout pages[0..2]) == Result::Ok(2)
+            && pages.try_get(0) == Option::Some(2)
+            && pages.try_get(1) == Option::Some(9)
+    }
+}

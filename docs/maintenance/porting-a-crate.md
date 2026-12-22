@@ -459,4 +459,4 @@ which link no Vesper-built code. Two checks enforce it:
   `cargo metadata`.
 - Bazel: `//crates/vesper-port-harness:compiler_closure_has_no_ports` reads
   `genquery` results for `kind('vesper_port_object', deps(...))`, with
-  `//crates/vesper-aether` as the positive control.
+  `//crates/vesper-loom-cas` as the positive control.

@@ -221,7 +221,6 @@ def _expansion(ctx: TaskContext) -> int:
         ("serde", ["bounded_json", "binary_codecs"]),
         ("quarry", ["quarry", "quarry_pages"]),
         ("flux", ["incremental_join", "checkpoint_resume"]),
-        ("aether", ["snapshot_pages", "packed_queue"]),
     ]:
         for example in examples:
             run_target(ctx, root, "//crates/vesper-" + crate + ":example/" + example)
@@ -491,8 +490,7 @@ _STAGE1 = "packages/vesper-compiler"
 # These ports are compiled as single libraries, even when they have a
 # manifest. Read the list their build or replay uses so the source order cannot
 # silently drift.
-_JOINED_PORTS = ["aether", "warp-shard", "warp-tcp", "warp-wheel"]
-_PORT_PARTS = "const PARTS: &[&str] = &["
+_JOINED_PORTS = ["warp-shard", "warp-tcp", "warp-wheel"]
 # The render-graph planner's modules, which the loose Ignis test programs join.
 _PLANNER_MODULES = "crates/vesper-ignis/vesper/src/*.ves"
 _PLANNER_ROOT = "/lib.ves"
@@ -514,20 +512,6 @@ def _warp_sources(ctx, root, port):
         fail("cannot read port source order for " + port)
     return sources
 
-def _crate_sources(ctx, root, port):
-    path = _port_crate(port)
-    build = ctx.std.fs.read_to_string(root + "/" + path + "/build.rs")
-    parts = build.partition(_PORT_PARTS)[2].partition("];")[0].strip().removesuffix(",")
-    names = json.try_decode("[" + parts + "]")
-    if not names or type(names) != "list":
-        fail("cannot read port source order from " + path + "/build.rs")
-    prefix = path + "/vesper/"
-    directory = prefix if port == "aether" else prefix + "src/"
-    # A source outside src/ (a package of its own that the port also
-    # joins) is written `../<package>/...` and reported by its real path.
-    sources = [prefix + part.removeprefix("../") if part.startswith("../") else directory + part for part in names]
-    return [source.removesuffix(".ves") + ".ves" for source in sources]
-
 def _lint_units(ctx, root, groups):
     units = {}
     if _STAGE1 in groups:
@@ -538,20 +522,15 @@ def _lint_units(ctx, root, groups):
         units["checker"] = CHECKER_UNIT
     loose = groups.get("", [])
     for port in _JOINED_PORTS:
-        warp = port in _WARP_REPLAYS
-        prefix = "packages/vesper-" + port + "/src/" if warp else _port_crate(port) + "/vesper/"
+        prefix = "packages/vesper-" + port + "/src/"
         if prefix[:-1] not in groups and not any([p.startswith(prefix) for p in loose]):
             continue
-        units[port] = _warp_sources(ctx, root, port) if warp else _crate_sources(ctx, root, port)
+        units[port] = _warp_sources(ctx, root, port)
     return units
 
 def _joined_reports(ctx, root, wasmtime, target, groups, reports, errors):
     scratch = scratch_dir(ctx, "vesper-lint-joined-")
     units = _lint_units(ctx, root, groups)
-    for path in units.get("aether", []):
-        owner = path.removesuffix("/src/lib.ves")
-        if owner in groups and groups[owner] == [path]:
-            groups.pop(owner)
     for unit, paths in units.items():
         if unit in _JOINED_PORTS:
             # The Warp libraries have no manifest of their own.

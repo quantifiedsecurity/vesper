@@ -30,14 +30,7 @@ fn linked_rust_and_verified_backend_link_no_port_object() {
 
 #[test]
 fn the_query_finds_a_port_outside_the_closure() {
-    let mut found = ports("PORTS_IN_AETHER");
+    let mut found = ports("PORTS_IN_LOOM_CAS");
     found.sort();
-    assert_eq!(
-        found,
-        [
-            "//crates/vesper-aether:aether_rng",
-            "//crates/vesper-aether:aether_vesper",
-            "//crates/vesper-loom-cas:loom_cas_vesper",
-        ]
-    );
+    assert_eq!(found, ["//crates/vesper-loom-cas:loom_cas_vesper",]);
 }

@@ -87,7 +87,7 @@ Read Chapters 1–5 for the core notation, then follow the chapter links for ind
     [*Lens* incremental LSP (`packages/vesper-lsp*` with Vesper memo tables), *Stylus & Lint* (`vesper-fmt`, `vesper-lint`), *Codex* living docs & JIT doctests (`packages/vesper-doc*`), *Chroma* semantic highlighting & cards (`vesper-highlight`), *Crucible* concolic fuzzing & C/Rust lifting (`vesper-crucible`), *Chrono* flight recorder (`.vsys` perf/ptrace, `vesper-chrono`), *Metronome* PMU benchmarking (`.vsys` `perf_event_open`, `vesper-bench`), *Tempest* distributed model and history checking, and *Anvil* integration testing (`packages/vesper-test-runner`).],
     [*Part V: OS, Kernel, Crypto & Enclaves*],
     [#link(<part-5>)[Chapters 27--31]],
-    [*Silicon* bare-metal kernels, `@svd_pac` MMIO & LIFO `IrqGuard` (`@vesper/silicon`), *eBPF* pre-flight verifier & XDP (`packages/vesper-ebpf-backend`, `@vesper/ebpf`), *Aether* PVH unikernels & UFFD KVM microVMs (`.vsys` KVM/userfaultfd, `vesper-aether`), *Vault* constant-time AEAD & PQ KEM (`@vesper/vault` + `vesper-crypto-sys` C-ABI shim), and *Aegis* TDX/SEV-SNP/CCA enclaves (`@vesper/aegis`).],
+    [*Silicon* bare-metal kernels, `@svd_pac` MMIO & LIFO `IrqGuard` (`@vesper/silicon`), *eBPF* pre-flight verifier & XDP (`packages/vesper-ebpf-backend`, `@vesper/ebpf`), *Aether* PVH unikernels & UFFD KVM microVMs (`.vsys` KVM/userfaultfd, `packages/vesper-aether-*`), *Vault* constant-time AEAD & PQ KEM (`@vesper/vault` + `vesper-crypto-sys` C-ABI shim), and *Aegis* TDX/SEV-SNP/CCA enclaves (`@vesper/aegis`).],
     [*Part VI: Data, Net, Web, Consensus & DB*],
     [#link(<part-6>)[Chapters 32--39]],
     [*Wire & Json* arena serde & SIMD JSON (`@vesper/serde`), *Grammar* non-malleable binary/Arrow IPC codecs (`@vesper/grammar`), *Beacon* TraceContext & OTLP-Arrow (`@vesper/beacon`), *Warp* `AF_XDP` QUIC/TCP & BBRv3 (`@vesper/warp`, `.vsys` `AF_XDP` rings, `vesper-warp-tls` C-ABI shim), *Prism* HTTP/2/3 & WebSockets (`@vesper/prism`, self-hosted), *Chorus* choreographic RDMA consensus (`@vesper/chorus`, self-hosted), *Quarry* hermetic SQL (`@vesper/quarry`), and *Flux* DBSP streams (`@vesper/flux`).],
@@ -2577,7 +2577,7 @@ The compiler packages form these layers:
 + *Verified backend:* `packages/vesper-verified-codegen`, which emits certified `x86_64`, `AArch64`, and `RV64` code.
 + *Vesper-native backend:* Register allocation and instruction selection over the builder interface in `packages/vesper-cranelift-native`, with `x86_64` and `AArch64` machine encoders and ELF, Mach-O, and COFF object writers in `packages/vesper-native-backend`.
 
-A Vesper replacement for Rust code in a crate becomes the default, and the Rust it replaces is deleted, once it has full function and zero differential discrepancies across its test and corpus suites (`aspect ci flip-gate`). Speed relative to the Rust code is recorded, not enforced. `.aspect/rust-census.axl` records the status of every crate. OS and C-library subsystems (`vesper-aether`, `vesper-chrono`, `vesper-ignis-vulkan`, `vesper-fiber-abi`, `vesper-warp-umem`, `vesper-pulse`, `vesper-forge-runner`, `vesper-loom-sandbox`, `vesper-aura-gtk`, `vesper-bench-pmu`, `vesper-loom-admission`) call C and kernel APIs directly through `.vsys` declarations without Rust wrappers.
+A Vesper replacement for Rust code in a crate becomes the default, and the Rust it replaces is deleted, once it has full function and zero differential discrepancies across its test and corpus suites (`aspect ci flip-gate`). Speed relative to the Rust code is recorded, not enforced. `.aspect/rust-census.axl` records the status of every crate. OS and C-library subsystems (`vesper-aether-*`, `vesper-chrono`, `vesper-ignis-vulkan`, `vesper-fiber-abi`, `vesper-warp-umem`, `vesper-pulse`, `vesper-forge-runner`, `vesper-loom-sandbox`, `vesper-aura-gtk`, `vesper-bench-pmu`, `vesper-loom-admission`) call C and kernel APIs directly through `.vsys` declarations without Rust wrappers.
 
 Two kinds of Rust remain by design:
 
@@ -7943,7 +7943,7 @@ fn main() -> u64 {
     table.header([*Chapter*], [*Subsystem*], [*Package, Implementation Boundary, and Security / Hardware Guarantees*]),
     [#link(<ch-24>)[Chapter 27]], [Vesper Silicon (Bare-Metal & MMIO)], [`@vesper/silicon` (`packages/vesper-silicon`, self-hosted Vesper): W1C MMIO safety, LIFO `IrqGuard`, DMA ownership, WCSD bounds],
     [#link(<ch-25>)[Chapter 28]], [Vesper eBPF (Kernel & XDP Checks)], [`@vesper/ebpf` (`packages/vesper-ebpf` + `.vsys` `bpf()`): `BpfRingSlot`, packet-bounds lowering, pre-flight abstract verifier],
-    [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether` (`crates/vesper-aether/vesper` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
+    [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether-*` (`packages/vesper-aether-*` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
     [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`packages/vesper-vault` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
     [#link(<ch-28>)[Chapter 31]], [Vesper Aegis (Confidential Computing)], [`@vesper/aegis` (`packages/vesper-aegis`, self-hosted Vesper): TDX / SEV-SNP / CCA quotes, `HostBounceGrant` single-fetch DMA],
   ),
@@ -8277,7 +8277,7 @@ theorem syn_mitigator_never_drops_ack_packets (thr : Nat) (c : Counts) (p : List
 <ch-26>
 #chapter-deck[PVH Images, Virtual Devices, Snapshot Forking, and Clone Reseeding]
 
-*Vesper Aether* (`@vesper/aether`, self-hosted in `crates/vesper-aether/vesper` with KVM `ioctl` and `userfaultfd` calls directly over `.vsys`) defines a PVH unikernel target, a microVM monitor, and snapshot-fork orchestration under `vesper build --unikernel`. Target host backends include Linux KVM, macOS `Virtualization.framework`, and Windows WHPX. The design targets sub-2-MiB images, cold boot under 1.2 milliseconds, and 400-microsecond forks using BLAKE3-addressed `userfaultfd` snapshots. These are engineering targets; VMGENID ownership and reseeding also require independent clone-safety validation.
+*Vesper Aether* (`@vesper/aether-*`, self-hosted in `packages/vesper-aether-*` with KVM `ioctl` and `userfaultfd` calls directly over `.vsys`) defines a PVH unikernel target, a microVM monitor, and snapshot-fork orchestration under `vesper build --unikernel`. Target host backends include Linux KVM, macOS `Virtualization.framework`, and Windows WHPX. The design targets sub-2-MiB images, cold boot under 1.2 milliseconds, and 400-microsecond forks using BLAKE3-addressed `userfaultfd` snapshots. These are engineering targets; VMGENID ownership and reseeding also require independent clone-safety validation.
 
 === 29.1 Unikernel Isolation, Snapshot-Fork Entropy, and UFFD Guarantees
 <ch-26-1>
@@ -8375,9 +8375,9 @@ theorem fork_clones_nonce_disjoint (start i j cᵢ cⱼ : Nat) (ne : i ≠ j)
   distinct_epochs_distinct_nonces _ _ _ _ hᵢ hⱼ (by omega)
 ```
 
-=== 29.5 KVM EPT Slot Verifier and CAS UFFD Page Resolver (`@vesper/aether`)
+=== 29.5 KVM EPT Slot Verifier and CAS UFFD Page Resolver (`@vesper/aether-*`)
 <ch-26-5>
-`@vesper/aether` (`crates/vesper-aether/vesper`) implements packed-virtqueue rings, seccomp-bpf filter builders, VirtIO `net`/`blk`/`vsock` MMIO device models, EPT/Stage-2 slot validation, and `userfaultfd` fault classification in Vesper over direct `.vsys` `ioctl` bindings. Before `KVM_SET_USER_MEMORY_REGION2`, the EPT layout verifier checks 4 KiB alignment, non-zero size, overflow-safe `gpa + size` bounds, and pairwise half-open interval disjointness (`separated_no_common_address`); during lazy restore, faults below `cas_ro_end_gpa` resolve via shared `UFFDIO_CONTINUE` into Loom's content-addressed `memfd` store, dirty snapshot bitmap hits resolve via `UFFDIO_COPY`, and untouched arena pages map via `UFFDIO_ZEROPAGE`.
+The Aether packages (`packages/vesper-aether-*`) implement packed-virtqueue rings, seccomp-bpf filter builders, VirtIO `net`/`blk`/`vsock` MMIO device models, EPT/Stage-2 slot validation, and `userfaultfd` fault classification in Vesper over direct `.vsys` `ioctl` bindings. Before `KVM_SET_USER_MEMORY_REGION2`, the EPT layout verifier checks 4 KiB alignment, non-zero size, overflow-safe `gpa + size` bounds, and pairwise half-open interval disjointness (`separated_no_common_address`); during lazy restore, faults below `cas_ro_end_gpa` resolve via shared `UFFDIO_CONTINUE` into Loom's content-addressed `memfd` store, dirty snapshot bitmap hits resolve via `UFFDIO_COPY`, and untouched arena pages map via `UFFDIO_ZEROPAGE`.
 
 
 == 30. Vesper Vault: Constant-Time Cryptography and Post-Quantum AEAD

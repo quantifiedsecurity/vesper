@@ -1,0 +1,446 @@
+// ---------------------------------------------------------------------------
+// virtio-blk span math, discard/write-zeroes validation, and config space.
+
+pub const BLK_SECTOR_BYTES: u64 = 512;
+const BLK_SPAN_WORDS: u64 = 2;
+const BLK_SEGMENT_BYTES: u64 = 16;
+const BLK_MAX_DISCARD_SECTORS: u32 = 65536;
+const BLK_MAX_DISCARD_SEG: u64 = 16;
+const BLK_DISCARD_SECTOR_ALIGNMENT: u64 = 8;
+const BLK_MAX_WRITE_ZEROES_SECTORS: u32 = 65536;
+const BLK_MAX_WRITE_ZEROES_SEG: u64 = 16;
+pub const BLK_CONFIG_BYTES: u64 = 60;
+
+const BLK_S_OK: u8 = 0;
+const BLK_S_IOERR: u8 = 1;
+const BLK_S_UNSUPP: u8 = 2;
+
+fn blk_byte(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn blk_read_u32_le(in s: Slice[u8], off: u64) -> u32 {
+    let b0 = widen_u32(blk_byte(in s, off));
+    let b1 = widen_u32(blk_byte(in s, off +% 1)) << 8;
+    let b2 = widen_u32(blk_byte(in s, off +% 2)) << 16;
+    let b3 = widen_u32(blk_byte(in s, off +% 3)) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn blk_read_u64_le(in s: Slice[u8], off: u64) -> u64 {
+    let lo = widen_u64(blk_read_u32_le(in s, off));
+    let hi = widen_u64(blk_read_u32_le(in s, off +% 4)) << 32;
+    lo | hi
+}
+
+fn blk_write_u16_le(inout r#out: Slice[u8], off: u64, val: u16) {
+    let v = widen_u32(val);
+    r#out.try_set(off, wrapping_u8(v));
+    r#out.try_set(off +% 1, wrapping_u8(v >> 8));
+}
+
+fn blk_write_u32_le(inout r#out: Slice[u8], off: u64, val: u32) {
+    r#out.try_set(off, wrapping_u8(val));
+    r#out.try_set(off +% 1, wrapping_u8(val >> 8));
+    r#out.try_set(off +% 2, wrapping_u8(val >> 16));
+    r#out.try_set(off +% 3, wrapping_u8(val >> 24));
+}
+
+fn blk_write_u64_le(inout r#out: Slice[u8], off: u64, val: u64) {
+    blk_write_u32_le(inout r#out, off, wrapping_u32(val));
+    blk_write_u32_le(inout r#out, off +% 4, wrapping_u32(val >> 32));
+}
+
+pub fn blk_span(disk_bytes: u64, sector: u64, len: u64) -> Option[(u64, u64)] {
+    if len % BLK_SECTOR_BYTES != 0 {
+        return Option::None;
+    }
+    if sector > BLK_NONE / BLK_SECTOR_BYTES {
+        return Option::None;
+    }
+    let start = sector *% BLK_SECTOR_BYTES;
+    if start +% len < start {
+        return Option::None;
+    }
+    let end = start +% len;
+    if end > disk_bytes {
+        return Option::None;
+    }
+    Option::Some((start, end))
+}
+
+pub fn blk_validate_discard_or_zero(
+    disk_bytes: u64,
+    read_only: bool,
+    in payload: Slice[u8],
+    data_in: u64,
+    discard: bool,
+    inout out_spans: Slice[u64],
+) -> (u8, u64) {
+    let max_sectors = if discard {
+        BLK_MAX_DISCARD_SECTORS
+    } else {
+        BLK_MAX_WRITE_ZEROES_SECTORS
+    };
+    let max_seg = if discard {
+        BLK_MAX_DISCARD_SEG
+    } else {
+        BLK_MAX_WRITE_ZEROES_SEG
+    };
+    if read_only {
+        return (BLK_S_IOERR, 0);
+    }
+    let plen = payload.len();
+    if data_in != 0 || plen == 0 || plen % BLK_SEGMENT_BYTES != 0 {
+        return (BLK_S_IOERR, 0);
+    }
+    let seg_count = plen / BLK_SEGMENT_BYTES;
+    if seg_count > max_seg || seg_count *% BLK_SPAN_WORDS > out_spans.len() {
+        return (BLK_S_IOERR, 0);
+    }
+
+    for i in 0..seg_count {
+        let base = i *% BLK_SEGMENT_BYTES;
+        let sector = blk_read_u64_le(in payload, base);
+        let count = blk_read_u32_le(in payload, base +% 8);
+        let flags = blk_read_u32_le(in payload, base +% 12);
+
+        if (flags & ~1) != 0 || (discard && (flags & 1) != 0) {
+            return (BLK_S_UNSUPP, 0);
+        }
+        if count == 0 || count > max_sectors {
+            return (BLK_S_IOERR, 0);
+        }
+        if discard
+            && (sector % BLK_DISCARD_SECTOR_ALIGNMENT != 0
+                || widen_u64(count) % BLK_DISCARD_SECTOR_ALIGNMENT != 0)
+        {
+            return (BLK_S_IOERR, 0);
+        }
+        let span_bytes = widen_u64(count) *% BLK_SECTOR_BYTES;
+        match blk_span(disk_bytes, sector, span_bytes) {
+            Option::Some((s, e)) => {
+                let dst = i *% BLK_SPAN_WORDS;
+                out_spans.try_set(dst, s);
+                out_spans.try_set(dst +% 1, e);
+            }
+            Option::None => return (BLK_S_IOERR, 0),
+        }
+    }
+    (BLK_S_OK, seg_count)
+}
+
+pub fn blk_config_space(
+    disk_bytes: u64,
+    read_only: bool,
+    queues: u16,
+    inout r#out: Slice[u8],
+) -> u64 {
+    if r#out.len() < BLK_CONFIG_BYTES {
+        return 0;
+    }
+    for i in 0..BLK_CONFIG_BYTES {
+        r#out.try_set(i, 0);
+    }
+    blk_write_u64_le(inout r#out, 0, disk_bytes / BLK_SECTOR_BYTES);
+    blk_write_u32_le(inout r#out, 20, wrapping_u32(BLK_SECTOR_BYTES));
+    blk_write_u16_le(inout r#out, 34, queues);
+    if !read_only {
+        blk_write_u32_le(inout r#out, 36, BLK_MAX_DISCARD_SECTORS);
+        blk_write_u32_le(inout r#out, 40, wrapping_u32(BLK_MAX_DISCARD_SEG));
+        blk_write_u32_le(inout r#out, 44, wrapping_u32(BLK_DISCARD_SECTOR_ALIGNMENT));
+        blk_write_u32_le(inout r#out, 48, BLK_MAX_WRITE_ZEROES_SECTORS);
+        blk_write_u32_le(inout r#out, 52, wrapping_u32(BLK_MAX_WRITE_ZEROES_SEG));
+    }
+    BLK_CONFIG_BYTES
+}
+
+// ---------------------------------------------------------------------------
+// The whole virtio-blk device (`BlockDevice`): request parsing and every
+// request type over the disk and its flushed copy, features, configuration
+// and the stats. The caller keeps the disk bytes (handed in as slices) and
+// the queue loop.
+
+pub const BLK_F_RO: u64 = 32;
+const BLK_F_BLK_SIZE: u64 = 64;
+pub const BLK_F_FLUSH: u64 = 512;
+pub const BLK_F_MQ: u64 = 4096;
+// Each queue has a dedicated counter in BlkStats.
+pub const BLK_MAX_QUEUES: u16 = 8;
+pub const BLK_QUEUE_SIZE: u16 = 256;
+const BLK_F_DISCARD: u64 = 8192;
+const BLK_F_WRITE_ZEROES: u64 = 16384;
+pub const BLK_T_IN: u32 = 0;
+pub const BLK_T_OUT: u32 = 1;
+pub const BLK_T_FLUSH: u32 = 4;
+const BLK_T_GET_ID: u32 = 8;
+const BLK_T_DISCARD: u32 = 11;
+const BLK_T_WRITE_ZEROES: u32 = 13;
+pub const BLK_HEADER_BYTES: u64 = 16;
+pub const BLK_ID_BYTES: u64 = 20;
+const BLK_ZERO_BYTES: u64 = 65536;
+const BLK_NONE: u64 = 18446744073709551615;
+
+pub copy struct BlkStats {
+    pub reads: u64,
+    pub writes: u64,
+    pub flushes: u64,
+    pub io_errors: u64,
+    pub unsupported: u64,
+    pub discards: u64,
+    pub write_zeroes: u64,
+    pub q0: u64,
+    pub q1: u64,
+    pub q2: u64,
+    pub q3: u64,
+    pub q4: u64,
+    pub q5: u64,
+    pub q6: u64,
+    pub q7: u64,
+}
+
+pub struct BlkState {
+    read_only: bool,
+    queues: u16,
+    features: u64,
+    id: ChunkSeq[u8],
+    // `BLK_ZERO_BYTES` zeros to copy from.
+    zeros: ChunkSeq[u8],
+    stats: BlkStats,
+}
+
+pub fn blk_state_new(read_only: bool, in id: Slice[u8], queues: u16) -> BlkState {
+    let mut idb: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](BLK_ID_BYTES);
+    for i in 0..BLK_ID_BYTES {
+        idb.push(blk_byte(in id, i));
+    }
+    let mut zeros = ChunkSeq::new[u8]();
+    zeros.resize(BLK_ZERO_BYTES, 0);
+    BlkState {
+        read_only,
+        queues,
+        features: 0,
+        id: idb,
+        zeros,
+        stats: BlkStats {
+            reads: 0,
+            writes: 0,
+            flushes: 0,
+            io_errors: 0,
+            unsupported: 0,
+            discards: 0,
+            write_zeroes: 0,
+            q0: 0,
+            q1: 0,
+            q2: 0,
+            q3: 0,
+            q4: 0,
+            q5: 0,
+            q6: 0,
+            q7: 0,
+        },
+    }
+}
+
+pub fn blk_stats(in st: BlkState) -> BlkStats {
+    st.stats
+}
+
+pub fn blk_set_queues(inout st.{queues}: BlkState, queues: u16) {
+    st.queues = queues;
+}
+
+pub fn blk_activate(inout st.{features}: BlkState, features: u64) {
+    st.features = features;
+}
+
+pub fn blk_device_features(in st: BlkState) -> u64 {
+    let rw = if st.read_only {
+        BLK_F_RO
+    } else {
+        BLK_F_DISCARD | BLK_F_WRITE_ZEROES
+    };
+    let mq = if st.queues > 1 { BLK_F_MQ } else { 0 };
+    BLK_F_BLK_SIZE | BLK_F_FLUSH | rw | mq
+}
+
+fn blk_count_queue(
+    inout st.{
+        stats.q0,
+        stats.q1,
+        stats.q2,
+        stats.q3,
+        stats.q4,
+        stats.q5,
+        stats.q6,
+        stats.q7
+    }: BlkState,
+    queue: u16,
+) {
+    if queue == 0 {
+        st.stats.q0 = st.stats.q0 +% 1;
+    } else if queue == 1 {
+        st.stats.q1 = st.stats.q1 +% 1;
+    } else if queue == 2 {
+        st.stats.q2 = st.stats.q2 +% 1;
+    } else if queue == 3 {
+        st.stats.q3 = st.stats.q3 +% 1;
+    } else if queue == 4 {
+        st.stats.q4 = st.stats.q4 +% 1;
+    } else if queue == 5 {
+        st.stats.q5 = st.stats.q5 +% 1;
+    } else if queue == 6 {
+        st.stats.q6 = st.stats.q6 +% 1;
+    } else if queue == 7 {
+        st.stats.q7 = st.stats.q7 +% 1;
+    }
+}
+
+// Zeroes `buf[start..end]`.
+fn blk_zero(in st: BlkState, inout buf: Slice[u8], start: u64, end: u64) {
+    let mut at = start;
+    loop {
+        if at >= end {
+            break;
+        }
+        let remaining = end -% at;
+        let n = if remaining > BLK_ZERO_BYTES {
+            BLK_ZERO_BYTES
+        } else {
+            remaining
+        };
+        let _c = buf.try_copy_from(at, in st.zeros[0..n]);
+        at = at +% n;
+    }
+}
+
+// The response of every request: `data_in` bytes (zeros) then the status.
+fn blk_status_only(in st: BlkState, inout r#out: Slice[u8], data_in: u64, status: u8) -> u64 {
+    blk_zero(in st, inout r#out, 0, data_in);
+    r#out.try_set(data_in, status);
+    data_in +% 1
+}
+
+fn blk_discard_or_zero(
+    inout st: BlkState,
+    inout disk: Slice[u8],
+    in payload: Slice[u8],
+    data_in: u64,
+    discard: bool,
+) -> u8 {
+    let mut spans = ChunkSeq::new[u64]();
+    spans.resize(BLK_SPAN_WORDS *% BLK_MAX_DISCARD_SEG, 0);
+    let (status, count) = blk_validate_discard_or_zero(
+        disk.len(),
+        st.read_only,
+        in payload,
+        data_in,
+        discard,
+        inout spans.as_slice_mut(),
+    );
+    if status == BLK_S_OK {
+        for i in 0..count {
+            let s = spans.try_get(i *% BLK_SPAN_WORDS).unwrap_or(0);
+            let e = spans.try_get(i *% BLK_SPAN_WORDS +% 1).unwrap_or(0);
+            blk_zero(in st, inout disk, s, e);
+        }
+        if discard {
+            st.stats.discards = st.stats.discards +% 1;
+        } else {
+            st.stats.write_zeroes = st.stats.write_zeroes +% 1;
+        }
+    } else if status == BLK_S_UNSUPP {
+        st.stats.unsupported = st.stats.unsupported +% 1;
+    } else {
+        st.stats.io_errors = st.stats.io_errors +% 1;
+    }
+    status
+}
+
+// One request on queue `queue` (`BlockDevice::handle`): the response goes to
+// `out` (at least `writable` bytes) and its length is returned, which is
+// always `writable`; `BLK_NONE` when there is no room for the status byte.
+pub fn blk_request(
+    inout st: BlkState,
+    inout disk: Slice[u8],
+    inout flushed: Slice[u8],
+    queue: u16,
+    in readable: Slice[u8],
+    writable: u64,
+    inout r#out: Slice[u8],
+) -> u64 {
+    blk_count_queue(inout st, queue);
+    if writable == 0 || r#out.len() < writable {
+        return BLK_NONE;
+    }
+    let data_in = writable -% 1;
+    let rlen = readable.len();
+    let hdr = BLK_HEADER_BYTES;
+    if rlen < BLK_HEADER_BYTES {
+        st.stats.io_errors = st.stats.io_errors +% 1;
+        return blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR);
+    }
+    let kind = blk_read_u32_le(in readable, 0);
+    let sector = blk_read_u64_le(in readable, 8);
+    let plen = rlen -% BLK_HEADER_BYTES;
+    if kind == BLK_T_IN {
+        if plen != 0 {
+            st.stats.io_errors = st.stats.io_errors +% 1;
+            return blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR);
+        }
+        if data_in > 0 {
+            match blk_span(disk.len(), sector, data_in) {
+                Option::Some((s, e)) => {
+                    st.stats.reads = st.stats.reads +% 1;
+                    let _c = r#out.try_copy_from(0, in disk[s..e]);
+                    r#out.try_set(data_in, BLK_S_OK);
+                    return writable;
+                },
+                Option::None => {},
+            }
+        }
+        st.stats.io_errors = st.stats.io_errors +% 1;
+        return blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR);
+    }
+    if kind == BLK_T_OUT {
+        if data_in != 0 {
+            st.stats.io_errors = st.stats.io_errors +% 1;
+            return blk_status_only(in st, inout r#out, data_in, BLK_S_IOERR);
+        }
+        let mut status = BLK_S_IOERR;
+        if !st.read_only && plen > 0 {
+            match blk_span(disk.len(), sector, plen) {
+                Option::Some((s, _e)) => {
+                    let _c = disk.try_copy_from(s, in readable[hdr..rlen]);
+                    st.stats.writes = st.stats.writes +% 1;
+                    status = BLK_S_OK;
+                },
+                Option::None => {},
+            }
+        }
+        if status != BLK_S_OK {
+            st.stats.io_errors = st.stats.io_errors +% 1;
+        }
+        return blk_status_only(in st, inout r#out, data_in, status);
+    }
+    if kind == BLK_T_FLUSH && (st.features & BLK_F_FLUSH) != 0 {
+        let _c = flushed.try_copy_from(0, in disk);
+        st.stats.flushes = st.stats.flushes +% 1;
+        return blk_status_only(in st, inout r#out, data_in, BLK_S_OK);
+    }
+    if kind == BLK_T_GET_ID && data_in >= BLK_ID_BYTES {
+        blk_status_only(in st, inout r#out, data_in, BLK_S_OK);
+        let _c = r#out.try_copy_from(0, in st.id.as_slice());
+        return writable;
+    }
+    if kind == BLK_T_DISCARD && (st.features & BLK_F_DISCARD) != 0 {
+        let s = blk_discard_or_zero(inout st, inout disk, in readable[hdr..rlen], data_in, true);
+        return blk_status_only(in st, inout r#out, data_in, s);
+    }
+    if kind == BLK_T_WRITE_ZEROES && (st.features & BLK_F_WRITE_ZEROES) != 0 {
+        let s = blk_discard_or_zero(inout st, inout disk, in readable[hdr..rlen], data_in, false);
+        return blk_status_only(in st, inout r#out, data_in, s);
+    }
+    st.stats.unsupported = st.stats.unsupported +% 1;
+    blk_status_only(in st, inout r#out, data_in, BLK_S_UNSUPP)
+}

@@ -131,11 +131,7 @@ Compare Vesper and ash pixels, frame ownership and barriers with validation enab
 
 Device models and trace replay leave live guest boot, seccomp enforcement and multi-queue I/O dependent on Linux KVM access.
 
-| Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
-| --- | --- | --- | --- |
-| [`aether`](../../crates/vesper-aether/) | `abba_pvh`, `abba_slot_plan`, `block_port`, `boot`, `device_features`, `devices`, `divergence`, `fork`, `fork_wire_port`, `guest_mem_port`, `hotset`, `hotset_store`, `huge_memfd`, `kvm`, `lean_model`, `mmio_port`, `net_port`, `pvh_port`, `ring_reset`, `seccomp`, `shared_memfd`, `slot_plan`, `slot_plan_port`, `snapshot`, `uffd`, `virtio_packed`, `virtqueue`, `vmgenid_port`, `vsock_port` | — | [config](../../crates/vesper-aether/flip-gate.json) |
-
-- **aether** — Replay ioctl and device traces, compare guest state and exercise live boot where available.
+Aether is the `packages/vesper-aether-*` packages. Their checks are [`tests/executable`](../../tests/executable) and [`tests/goldens`](../../tests/goldens) (`aether-*`) and the [KVM guest runner](../../packages/vesper-aether-kvm-check/README.md).
 
 ## Chrono
 

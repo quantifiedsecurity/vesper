@@ -1,0 +1,90 @@
+"""Check the Lean model of Aether's host arithmetic.
+
+lean/AetherMemory.lean models checked page intervals, slot-plan steps, fork
+nonces, copy-on-write pages, descriptor chunking and notification windows. This
+task audits the source as text, compiles it (which kernel-checks every proof)
+and audits the `#print axioms` report.
+
+The theorems are about the Lean models. They are not a proof that the Aether
+packages refine them. Lean comes from `VESPER_LEAN`, `.ci-lean-path`, the Elan
+bin directory, or `PATH`.
+"""
+
+load("./lib/lean-audit.axl", "audit_code", "compile_model", "find_lean", "strip_comments")
+load("./lib/process.axl", "scratch_dir")
+
+_MODEL = "AetherMemory"
+_AXIOM_PRINT = "#print axioms "
+_THEOREM = "theorem "
+# Forbidden on top of the words `audit_code` refuses: it swaps a definition's
+# compiled code for code the kernel does not check.
+_REPLACES_CODE = "implemented_by"
+_THEOREMS = [
+    "checked_interval_sound",
+    "checked_endpoint_exact",
+    "separated_no_common_address",
+    "adjacent_endpoint_excluded",
+    "fault_page_contained",
+    "fault_page_index_bounded",
+    "page_slice_contained",
+    "running_reach_overlap",
+    "slot_end_within_width",
+    "nonce_injective",
+    "distinct_epochs_distinct_nonces",
+    "issued_epochs_nodup",
+    "fork_clones_nonce_disjoint",
+    "cow_write_reads_back",
+    "cow_write_other_pages",
+    "scan_allows_iff_mem",
+    "scan_denies_unlisted",
+    "chunks_bounded",
+    "chunks_cover",
+    "advance_in_range",
+    "advance_wraps_iff",
+    "needEvent_iff_window",
+    "needEvent_empty_window",
+    "closeBatches_cover",
+    "closeBatches_skipped_full",
+]
+
+# Every listed theorem is declared and prints its axioms, and no theorem is
+# missing from the list.
+def _audit_theorems(path: str, source: str, errors: list):
+    code = strip_comments(source)
+    lines = code.splitlines()
+    declared = [line for line in lines if line.startswith(_THEOREM)]
+    if len(declared) != len(_THEOREMS):
+        errors.append("%s declares %d theorems, expected %d" % (path, len(declared), len(_THEOREMS)))
+    printed = {line: True for line in lines if line.startswith(_AXIOM_PRINT)}
+    for name in _THEOREMS:
+        if (_THEOREM + name + " ") not in code:
+            errors.append("%s: missing theorem %s" % (path, name))
+        if (_AXIOM_PRINT + name) not in printed:
+            errors.append("%s does not print the axioms of %s" % (path, name))
+
+def _check_aether_lean_models(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    path = lean_dir + "/" + _MODEL + ".lean"
+    source = ctx.std.fs.read_to_string(path)
+    errors = []
+    audit_code(path, source, errors)
+    if _REPLACES_CODE in strip_comments(source):
+        errors.append("%s uses %s" % (path, _REPLACES_CODE))
+    _audit_theorems(path, source, errors)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Aether Lean source audit passed\n")
+    lean = find_lean(ctx, root)
+    compile_model(ctx, lean, lean_dir, scratch_dir(ctx, "vesper-aether-lean-"), _MODEL, len(_THEOREMS))
+    ctx.std.io.stdout.write("Aether Lean model: %d theorems use standard axioms only\n" % len(_THEOREMS))
+    return 0
+
+check_aether_lean_models = task(
+    kind = "check-aether-lean-models",
+    group = ["ci"],
+    summary = "Audit and kernel-check the Lean model of Aether's host arithmetic",
+    implementation = _check_aether_lean_models,
+)

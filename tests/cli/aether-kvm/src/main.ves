@@ -1,0 +1,1398 @@
+// Runs the KVM runner (packages/vesper-aether-kvm-check) as a process and checks what it answers: the replayed
+// host queries, the guest RAM a PVH load leaves behind in each backing, hot set prefetch, userfaultfd fault
+// recording, and the arguments it refuses. Exact replies are in data/runner.golden, one `== <name>` section each:
+// the exit status and reply length, then every run of bytes that is not zero as `<offset> <hex>`. A section that
+// differs is written to standard error as it should read now.
+//
+// Live guests need /dev/kvm and userfaultfd needs the kernel's permission. A mode that reports itself unavailable
+// is skipped, unless VESPER_AETHER_REQUIRE_KVM, VESPER_REQUIRE_UFFD or VESPER_AETHER_REQUIRE_DEMAND is set.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read_path, write_path, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/aether-boot::{PVH_CODE_START, START_INFO_GPA, pvh_encode_elf};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const REQUIRE_KVM_VARIABLE: Str = "VESPER_AETHER_REQUIRE_KVM";
+const REQUIRE_UFFD_VARIABLE: Str = "VESPER_REQUIRE_UFFD";
+const REQUIRE_DEMAND_VARIABLE: Str = "VESPER_AETHER_REQUIRE_DEMAND";
+const PATH_VARIABLE: Str = "PATH";
+const HOME_VARIABLE: Str = "HOME";
+const BUILD_UI_VARIABLE: Str = "VESPER_BUILD_UI";
+const BUILD_UI_VALUE: Str = "simple";
+const SCRATCH_PARENT: Str = "/tmp";
+const RUNNER_PACKAGE: Str = "/packages/vesper-aether-kvm-check";
+const BUILD_TIMEOUT_MS: u64 = 600000;
+const RUN_TIMEOUT_MS: u64 = 60000;
+// Room for the largest reply, the RAM of a 4 MiB guest.
+const CAPTURE_BYTES: u64 = 8388608;
+
+// Exit statuses of the runner.
+const STATUS_OK: u64 = 0;
+const STATUS_FAILED: u64 = 1;
+const STATUS_UNAVAILABLE: u64 = 77;
+// Stands for a process that did not exit on its own.
+const STATUS_NONE: u64 = 255;
+
+// The fewest golden sections a run must visit (held: 36).
+const LEAST_SECTIONS: u64 = 33;
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+// Zero bytes that end one run of a golden section.
+const RUN_GAP: u64 = 16;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_BASE: u8 = 16;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const BYTE_VALUES: u64 = 256;
+const ARGUMENT_SEPARATOR: u8 = 124;
+const LINE_FEED: u8 = 10;
+const SECTION_MARK: Str = "== ";
+const SMOKE_PASSED: Str = "Aether KVM_RUN replay passed\n";
+
+const PAGE_BYTES: u64 = 4096;
+const MIB: u64 = 1048576;
+
+// The guest programs.
+const CODE_ENTRY: u64 = 0x180000;
+const RECORD_ENTRY: u64 = 0x100000;
+const HALT: u8 = 0xf4;
+const MOV_EAX_FROM: u8 = 0xa1;
+const OPERAND_16: u8 = 0x66;
+const OUT_IMMEDIATE: u8 = 0xe6;
+const REPORT_PORT: u8 = 0x10;
+// What a PVH guest that reads its start_info reports: the magic's low byte and the version.
+const BOOT_REPORT: Str = "\x78\x01";
+
+// Offsets in an ELF64 image and its program headers.
+const ELF_PHOFF: u64 = 32;
+const ELF_PHNUM: u64 = 56;
+const ELF_HEADER: u64 = 64;
+const PHDR_SIZE: u64 = 56;
+const PHDR_FLAGS: u64 = 4;
+const PHDR_PADDR: u64 = 24;
+const PHDR_FILESZ: u64 = 32;
+const PHDR_MEMSZ: u64 = 40;
+const FIXTURE_PROGRAMS: u64 = 2;
+const DATA_PROGRAMS: u16 = 3;
+const PF_READ: u32 = 4;
+const DATA_SEGMENT_GPA: u64 = 0x300000;
+
+// Devices.
+const DISK_GPA: u32 = 0xf0001000;
+const NET_GPA: u32 = 0xf0002000;
+const SOCKET_GPA: u32 = 0xf0003000;
+const DEVICE_ID_OFFSET: u32 = 8;
+const CONFIG_OFFSET: u32 = 0x100;
+const DISK_FEATURES_OFFSET: u32 = 0x10;
+const DISK_QUEUES_OFFSET: u32 = 0x122;
+const DISK_SECTOR: u64 = 512;
+const DISK_SECTORS: u64 = 3;
+const DISK_FILL: u8 = 0x5a;
+
+// The guest that takes a console interrupt.
+const IRQ_ENTRY: u32 = 0x180000;
+const CONSOLE_GPA: u32 = 0xf0000000;
+const CONSOLE_STATUS: u32 = 0xf0000060;
+const CONSOLE_ACK: u32 = 0xf0000064;
+const VECTOR: u32 = 0x40;
+const GATE_BYTES: u32 = 8;
+const INTERRUPT_GATE: u32 = 0x8e00;
+const CODE_SELECTOR: u32 = 8;
+const STACK_TOP: u32 = 0x10000;
+const IDTR: u32 = 0x8000;
+const IDT: u32 = 0x8100;
+const DESCRIPTORS: u32 = 0x3000;
+const AVAILABLE: u32 = 0x4000;
+const USED: u32 = 0x5000;
+const PAYLOAD: u32 = 0x9000;
+const ONE_POSTED: u32 = 0x10000;
+const PAYLOAD_BYTE: u8 = 33;
+const ONE_BYTE: u32 = 1;
+const DESCRIPTOR_LENGTH: u32 = 8;
+// Opcodes of the interrupt guest.
+const MOV_ESP: u8 = 0xbc;
+const STI: u8 = 0xfb;
+const NOP: u8 = 0x90;
+const IRET: u8 = 0xcf;
+// Virtio MMIO registers.
+const REG_DRIVER_FEATURES: u32 = 0x20;
+const REG_DRIVER_FEATURES_SELECT: u32 = 0x24;
+const REG_QUEUE_SELECT: u32 = 0x30;
+const REG_QUEUE_SIZE: u32 = 0x38;
+const REG_QUEUE_READY: u32 = 0x44;
+const REG_QUEUE_NOTIFY: u32 = 0x50;
+const REG_STATUS: u32 = 0x70;
+const REG_QUEUE_DESCRIPTORS: u32 = 0x80;
+const REG_QUEUE_AVAILABLE: u32 = 0x90;
+const REG_QUEUE_USED: u32 = 0xa0;
+const HANDLER_OFFSET: u64 = 0x200;
+const HIGH_HALF: u32 = 0xffff0000;
+const LOW_HALF: u32 = 0xffff;
+const SELECTOR_SHIFT: u32 = 16;
+
+// The fault recording guest and its reply: the magic, then six counters for the prefetch and six for the faults
+// served, then the pages in the order they faulted.
+const RECORD_MIB: u64 = 4;
+const RECORD_PAGES: u64 = 1024;
+const RECORD_HEADER: u64 = 100;
+const SERVED_FAULTS: u64 = 52;
+const SERVED_COPIED: u64 = 60;
+const SERVED_ZEROED: u64 = 68;
+const SERVED_RACED: u64 = 76;
+const SERVED_CONTINUED: u64 = 84;
+const SERVED_PREFETCHED: u64 = 92;
+const INDEX_BYTES: u64 = 4;
+// The sparse hot set: the first pages, then a few beyond them.
+const SPARSE_RUN: u64 = 701;
+const SHUFFLE_STRIDE: u64 = 37;
+// A hot set file (AHS1): the magic "AHS1", the guest's page count (u64), the number of hot pages (u32), then
+// each page (u32), all little-endian.
+const HOTSET_MAGIC: u32 = 0x31534841;
+const HOTSET_PAGE_COUNT: u64 = 4;
+const HOTSET_COUNT: u64 = 12;
+const HOTSET_HEADER: u64 = 16;
+// One byte over the runner's longest command line, and the longest it takes.
+const CMDLINE_LIMIT: u64 = 4096;
+
+struct Harness {
+    runner: String,
+    directory: String,
+    visited: u64,
+    failures: u64,
+}
+
+struct Reply {
+    status: u64,
+    bytes: ChunkSeq[u8],
+}
+
+fn golden() -> Str {
+    include_str("data/runner.golden")
+}
+
+fn say(in text: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+fn required(in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// ---- small builders ----
+
+fn append_decimal(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        append_decimal(inout text, value / DECIMAL_BASE);
+    }
+    text.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL_BASE));
+}
+
+fn string_of(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(text) => text,
+        Option::None => String::new(),
+    }
+}
+
+fn decimal_string(value: u64) -> String {
+    let mut digits = ChunkSeq::new[u8]();
+    append_decimal(inout digits, value);
+    string_of(in digits.as_slice())
+}
+
+fn joined(in first: Str, in second: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in first);
+    text.push_str(in second);
+    text
+}
+
+fn filled(length: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, value);
+    bytes
+}
+
+fn copied(in from: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](from.len());
+    bytes.extend(in from);
+    bytes
+}
+
+fn push_u32(inout bytes: ChunkSeq[u8], value: u32) {
+    let at = bytes.len();
+    bytes.resize(at +% INDEX_BYTES, 0);
+    bytes.try_write_u32_le(at, value);
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < a.len() {
+        if a.try_get(at).unwrap_or(0) != b.try_get(at).unwrap_or(1) {
+            return false;
+        }
+        at = at +% 1;
+    }
+    true
+}
+
+// ---- running the runner ----
+
+fn save(in harness: Harness, in name: Str, in bytes: Slice[u8]) -> String eff [Ffi[StdFs]] {
+    let mut file = String::new();
+    file.push_str(in harness.directory.as_str());
+    file.push_str(in "/");
+    file.push_str(in name);
+    handle Fail[IoError] in {
+        write_path(in file.as_str().as_bytes(), in bytes);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    file
+}
+
+// Adds the arguments of `arguments`, separated by `|`. The empty text is no argument at all.
+fn add_arguments(inout spec.{process}: CommandSpec, in arguments: Str) -> bool {
+    let bytes = arguments.as_bytes();
+    if bytes.len() == 0 {
+        return true;
+    }
+    let mut start: u64 = 0;
+    for at in 0..(bytes.len() +% 1) {
+        if at == bytes.len() || bytes.try_get(at).unwrap_or(0) == ARGUMENT_SEPARATOR {
+            let argument = string_of(in bytes[start..at]);
+            if add_arg(inout spec, in argument.as_str()) != Result::Ok(()) {
+                return false;
+            }
+            start = at +% 1;
+        }
+    }
+    true
+}
+
+fn invoke(in harness: Harness, in arguments: Str) -> Reply eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: RUN_TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let none = Reply { status: STATUS_NONE, bytes: ChunkSeq::new[u8]() };
+    let mut spec = match prepare(
+        in harness.runner.as_str(),
+        in harness.directory.as_str(),
+        limits,
+    ) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return none,
+    };
+    if !add_arguments(inout spec, in arguments) {
+        discard(sink spec);
+        return none;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => {
+            let status = match output.completion {
+                Completion::Exited(status) => if status.exited {
+                    wrapping_u64(status.code)
+                } else {
+                    STATUS_NONE
+                },
+                _ => STATUS_NONE,
+            };
+            Reply { status, bytes: copied(in output.stdout_bytes.as_slice()) }
+        },
+        Result::Err(_) => none,
+    }
+}
+
+// ---- the checks ----
+
+fn fail_check(inout harness: Harness, in what: Str) eff [Ffi[StdFs]] {
+    harness.failures = harness.failures +% 1;
+    say(in "failed: ".as_bytes());
+    say(in what.as_bytes());
+    say(in "\n".as_bytes());
+}
+
+fn expect(inout harness: Harness, ok: bool, in what: Str) eff [Ffi[StdFs]] {
+    if !ok {
+        fail_check(inout harness, in what);
+    }
+}
+
+// The runner refused its arguments: status 1 and no reply.
+fn refused(inout harness: Harness, in arguments: Str, in what: Str)
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let reply = invoke(in harness, in arguments);
+    expect(inout harness, reply.status == STATUS_FAILED && reply.bytes.len() == 0, in what);
+}
+
+fn answered(in reply: Reply, in expected: Slice[u8]) -> bool {
+    reply.status == STATUS_OK && same(in reply.bytes.as_slice(), in expected)
+}
+
+// Whether a mode that reports itself unavailable, with no reply, may be skipped.
+fn skipped(in reply: Reply, require: bool) -> bool {
+    reply.status == STATUS_UNAVAILABLE && reply.bytes.len() == 0 && !require
+}
+
+fn push_hex(inout text: ChunkSeq[u8], value: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    text.push(digits.try_get(widen_u64(value / HEX_BASE)).unwrap_or(0));
+    text.push(digits.try_get(widen_u64(value % HEX_BASE)).unwrap_or(0));
+}
+
+// The text of a golden section for a reply.
+fn render(status: u64, in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    append_decimal(inout text, status);
+    text.extend(in " ".as_bytes());
+    append_decimal(inout text, bytes.len());
+    text.push(LINE_FEED);
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        if bytes.try_get(at).unwrap_or(0) == 0 {
+            at = at +% 1;
+        } else {
+            let mut end = at;
+            let mut next = at;
+            while next < bytes.len() && next -% end <= RUN_GAP {
+                if bytes.try_get(next).unwrap_or(0) != 0 {
+                    end = next;
+                }
+                next = next +% 1;
+            }
+            append_decimal(inout text, at);
+            text.extend(in " ".as_bytes());
+            for i in at..(end +% 1) {
+                push_hex(inout text, bytes.try_get(i).unwrap_or(0));
+            }
+            text.push(LINE_FEED);
+            at = end +% 1;
+        }
+    }
+    text
+}
+
+fn starts_at(in text: Slice[u8], at: u64, in prefix: Slice[u8]) -> bool {
+    let end = at +% prefix.len();
+    end <= text.len() && same(in text[at..end], in prefix)
+}
+
+// Whether the golden's section `name` reads `body`.
+fn section_is(in name: Str, in body: Slice[u8]) -> bool {
+    let text = golden().as_bytes();
+    let mut header = ChunkSeq::new[u8]();
+    header.extend(in SECTION_MARK.as_bytes());
+    header.extend(in name.as_bytes());
+    header.push(LINE_FEED);
+    let mut at: u64 = 0;
+    while at < text.len() {
+        if starts_at(in text, at, in header.as_slice()) {
+            let from = at +% header.len();
+            let end = from +% body.len();
+            return starts_at(in text, from, in body)
+                && (end == text.len() || starts_at(in text, end, in SECTION_MARK.as_bytes()));
+        }
+        while at < text.len() && text.try_get(at).unwrap_or(LINE_FEED) != LINE_FEED {
+            at = at +% 1;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+fn section_count() -> u64 {
+    let text = golden().as_bytes();
+    let mut count: u64 = 0;
+    let mut start = true;
+    for at in 0..text.len() {
+        if start && starts_at(in text, at, in SECTION_MARK.as_bytes()) {
+            count = count +% 1;
+        }
+        start = text.try_get(at).unwrap_or(0) == LINE_FEED;
+    }
+    count
+}
+
+// Compares a reply with its golden section.
+fn compare(inout harness: Harness, in name: Str, status: u64, in bytes: Slice[u8])
+    eff [Ffi[StdFs]] {
+    harness.visited = harness.visited +% 1;
+    let body = render(status, in bytes);
+    if !section_is(in name, in body.as_slice()) {
+        harness.failures = harness.failures +% 1;
+        say(in SECTION_MARK.as_bytes());
+        say(in name.as_bytes());
+        say(in "\n".as_bytes());
+        say(in body.as_slice());
+    }
+}
+
+fn run_compare(inout harness: Harness, in name: Str, in arguments: Str)
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let reply = invoke(in harness, in arguments);
+    compare(inout harness, in name, reply.status, in reply.bytes.as_slice());
+}
+
+// ---- host queries ----
+
+// The port query of every byte value answers as the query of 0 does, ending in that byte.
+fn port_sweep(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let zero = invoke(in harness, in "--replay-host|port|0");
+    compare(inout harness, in "replay port", zero.status, in zero.bytes.as_slice());
+    for value in 0..BYTE_VALUES {
+        let digits = decimal_string(value);
+        let arguments = joined(in "--replay-host|port|", in digits.as_str());
+        let reply = invoke(in harness, in arguments.as_str());
+        let mut expected = copied(in zero.bytes.as_slice());
+        if expected.len() != 0 {
+            expected.try_set(expected.len() -% 1, wrapping_u8(value));
+        }
+        expect(
+            inout harness,
+            answered(in reply, in expected.as_slice()),
+            in "a replayed port query",
+        );
+    }
+}
+
+fn replayed_queries(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let smoke = invoke(in harness, in "");
+    expect(
+        inout harness,
+        (smoke.status == STATUS_OK || smoke.status == STATUS_UNAVAILABLE)
+            && same(in smoke.bytes.as_slice(), in SMOKE_PASSED.as_bytes()),
+        in "the ioctl replay",
+    );
+    run_compare(inout harness, in "replay probe", in "--replay-host|probe");
+    run_compare(inout harness, in "replay pvh", in "--replay-host|pvh");
+    run_compare(inout harness, in "replay block", in "--replay-host|block");
+    port_sweep(inout harness);
+    for arguments in [
+        "--replay-host",
+        "--replay-host|port",
+        "--replay-host|port|",
+        "--replay-host|port|256",
+        "--replay-host|port|-1",
+        "--replay-host|port|1x",
+        "--replay-host|port|0|extra",
+        "--replay-host|pvh|1",
+        "--replay-host|block|1",
+        "--replay-host|probe|x",
+        "--replay-host|unknown",
+    ] {
+        refused(inout harness, in arguments, in "a malformed host query");
+    }
+}
+
+// The byte the live port guest is asked to write.
+const PORT_VALUE: u8 = 42;
+
+// The query byte of a host reply.
+const QUERY_OFFSET: u64 = 4;
+const QUERY_PORT: u8 = 1;
+const QUERY_PVH: u8 = 2;
+const QUERY_BLOCK: u8 = 3;
+
+fn ends_with(in bytes: Slice[u8], in tail: Slice[u8]) -> bool {
+    bytes.len() >= tail.len() && same(in bytes[(bytes.len() -% tail.len())..bytes.len()], in tail)
+}
+
+// Where a host reply holds the number of bytes its guest wrote.
+const COUNT_OFFSET: u64 = 22;
+
+// The bytes the block guest writes: what its replayed reply ends in.
+fn block_report(in replayed: Slice[u8]) -> ChunkSeq[u8] {
+    let count = widen_u64(replayed.try_get(COUNT_OFFSET).unwrap_or(0));
+    if count > replayed.len() {
+        return ChunkSeq::new[u8]();
+    }
+    copied(in replayed[(replayed.len() -% count)..replayed.len()])
+}
+
+// The same queries of the host's own KVM. Without it, each is refused as the probe is.
+fn live_queries(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let probe = invoke(in harness, in "--host|probe");
+    let digits = decimal_string(widen_u64(PORT_VALUE));
+    let arguments = joined(in "--host|port|", in digits.as_str());
+    let port = invoke(in harness, in arguments.as_str());
+    let pvh = invoke(in harness, in "--host|pvh");
+    let block = invoke(in harness, in "--host|block");
+    let replayed = invoke(in harness, in "--replay-host|block");
+    if probe.status == STATUS_UNAVAILABLE && !required(in REQUIRE_KVM_VARIABLE) {
+        let mut refusal = copied(in probe.bytes.as_slice());
+        refusal.try_set(QUERY_OFFSET, QUERY_PORT);
+        expect(
+            inout harness,
+            port.status == STATUS_UNAVAILABLE
+                && same(in port.bytes.as_slice(), in refusal.as_slice()),
+            in "a refused port guest",
+        );
+        refusal.try_set(QUERY_OFFSET, QUERY_PVH);
+        expect(
+            inout harness,
+            pvh.status == STATUS_UNAVAILABLE
+                && same(in pvh.bytes.as_slice(), in refusal.as_slice()),
+            in "a refused PVH guest",
+        );
+        refusal.try_set(QUERY_OFFSET, QUERY_BLOCK);
+        expect(
+            inout harness,
+            block.status == STATUS_UNAVAILABLE
+                && same(in block.bytes.as_slice(), in refusal.as_slice()),
+            in "a refused block guest",
+        );
+        return;
+    }
+    expect(inout harness, probe.status == STATUS_OK, in "the KVM probe");
+    let mut written = ChunkSeq::new[u8]();
+    written.push(PORT_VALUE);
+    expect(
+        inout harness,
+        port.status == STATUS_UNAVAILABLE
+            || (port.status == STATUS_OK
+                && ends_with(in port.bytes.as_slice(), in written.as_slice())),
+        in "the port guest",
+    );
+    expect(
+        inout harness,
+        pvh.status == STATUS_OK && ends_with(in pvh.bytes.as_slice(), in BOOT_REPORT.as_bytes()),
+        in "the PVH guest",
+    );
+    let report = block_report(in replayed.bytes.as_slice());
+    expect(
+        inout harness,
+        block.status == STATUS_OK && ends_with(in block.bytes.as_slice(), in report.as_slice()),
+        in "the block guest",
+    );
+}
+
+// ---- guest programs ----
+
+fn encode_elf(entry: u64, in code: Slice[u8]) -> ChunkSeq[u8] {
+    let mut elf = filled(PVH_CODE_START +% code.len(), 0);
+    if !pvh_encode_elf(wrapping_u32(entry), in code, inout elf.as_slice_mut()) {
+        return ChunkSeq::new[u8]();
+    }
+    elf
+}
+
+fn push_move(inout code: ChunkSeq[u8], address: u32) {
+    code.push(MOV_EAX_FROM);
+    push_u32(inout code, address);
+}
+
+fn push_report(inout code: ChunkSeq[u8]) {
+    code.push(OUT_IMMEDIATE);
+    code.push(REPORT_PORT);
+}
+
+// Reports what start_info begins with: its magic's low byte and its version.
+fn boot_guest() -> ChunkSeq[u8] {
+    let mut code = ChunkSeq::new[u8]();
+    // mov eax, [ebx]; out 0x10, al; mov eax, [ebx+4]; out 0x10, al; hlt
+    for byte in [0x8b, 0x03, 0xe6, 0x10, 0x8b, 0x43, 0x04, 0xe6, 0x10, 0xf4] {
+        code.push(byte);
+    }
+    encode_elf(CODE_ENTRY, in code.as_slice())
+}
+
+// Reports a device's id and the first byte of its configuration.
+fn device_guest(base: u32) -> ChunkSeq[u8] {
+    let mut code = ChunkSeq::new[u8]();
+    push_move(inout code, base +% DEVICE_ID_OFFSET);
+    push_report(inout code);
+    push_move(inout code, base +% CONFIG_OFFSET);
+    push_report(inout code);
+    code.push(HALT);
+    encode_elf(CODE_ENTRY, in code.as_slice())
+}
+
+// Reports the disk's queue count and its low feature byte.
+fn disk_guest() -> ChunkSeq[u8] {
+    let mut code = ChunkSeq::new[u8]();
+    code.push(OPERAND_16);
+    push_move(inout code, DISK_GPA +% DISK_QUEUES_OFFSET);
+    push_report(inout code);
+    push_move(inout code, DISK_GPA +% DISK_FEATURES_OFFSET);
+    push_report(inout code);
+    code.push(HALT);
+    encode_elf(CODE_ENTRY, in code.as_slice())
+}
+
+// `mov dword [address], value`
+fn push_store(inout code: ChunkSeq[u8], address: u32, value: u32) {
+    for byte in [0xc7, 0x05] {
+        code.push(byte);
+    }
+    push_u32(inout code, address);
+    push_u32(inout code, value);
+}
+
+fn push_device_write(inout code: ChunkSeq[u8], offset: u32, value: u32) {
+    push_store(inout code, CONSOLE_GPA +% offset, value);
+}
+
+// Posts one console descriptor with interrupts off, then enables them. The handler reports the interrupt status
+// and acknowledges it, and the resumed guest reports the cleared status.
+fn irq_guest() -> ChunkSeq[u8] {
+    let gate = IDT +% VECTOR *% GATE_BYTES;
+    let handler = IRQ_ENTRY +% wrapping_u32(HANDLER_OFFSET);
+    let mut code = ChunkSeq::new[u8]();
+    code.push(MOV_ESP);
+    push_u32(inout code, STACK_TOP);
+    push_store(inout code, IDTR, (VECTOR +% 1) *% GATE_BYTES -% 1);
+    push_store(inout code, IDTR +% 2, IDT);
+    push_store(inout code, gate, (CODE_SELECTOR << SELECTOR_SHIFT) | (handler & LOW_HALF));
+    push_store(inout code, gate +% INDEX_GATE_HIGH, (handler & HIGH_HALF) | INTERRUPT_GATE);
+    // lidt [IDTR]
+    for byte in [0x0f, 0x01, 0x1d] {
+        code.push(byte);
+    }
+    push_u32(inout code, IDTR);
+    push_store(inout code, DESCRIPTORS, PAYLOAD);
+    push_store(inout code, DESCRIPTORS +% DESCRIPTOR_LENGTH, ONE_BYTE);
+    push_store(inout code, PAYLOAD, widen_u32(PAYLOAD_BYTE));
+    push_store(inout code, AVAILABLE, ONE_POSTED);
+    // Virtio MMIO: acknowledge, accept VERSION_1, set up queue one and kick it.
+    push_device_write(inout code, REG_STATUS, 1);
+    push_device_write(inout code, REG_STATUS, 3);
+    push_device_write(inout code, REG_DRIVER_FEATURES_SELECT, 1);
+    push_device_write(inout code, REG_DRIVER_FEATURES, 1);
+    push_device_write(inout code, REG_STATUS, 11);
+    push_device_write(inout code, REG_QUEUE_SELECT, 1);
+    push_device_write(inout code, REG_QUEUE_SIZE, 4);
+    push_device_write(inout code, REG_QUEUE_DESCRIPTORS, DESCRIPTORS);
+    push_device_write(inout code, REG_QUEUE_AVAILABLE, AVAILABLE);
+    push_device_write(inout code, REG_QUEUE_USED, USED);
+    push_device_write(inout code, REG_QUEUE_READY, 1);
+    push_device_write(inout code, REG_STATUS, 15);
+    push_device_write(inout code, REG_QUEUE_NOTIFY, 1);
+    code.push(STI);
+    code.push(NOP);
+    push_move(inout code, CONSOLE_STATUS);
+    push_report(inout code);
+    code.push(HALT);
+    code.resize(HANDLER_OFFSET, 0);
+    push_move(inout code, CONSOLE_STATUS);
+    push_report(inout code);
+    push_store(inout code, CONSOLE_ACK, 1);
+    code.push(IRET);
+    encode_elf(widen_u64(IRQ_ENTRY), in code.as_slice())
+}
+
+// The upper word of an interrupt gate.
+const INDEX_GATE_HIGH: u32 = 4;
+
+// The boot guest with its program table moved to the end and a data segment over the same file bytes added.
+fn with_data_segment(in elf: Slice[u8]) -> ChunkSeq[u8] {
+    let mut multi = copied(in elf);
+    let table = multi.len();
+    let programs = ELF_HEADER;
+    let programs_end = programs +% FIXTURE_PROGRAMS *% PHDR_SIZE;
+    multi.extend(in elf[programs..programs_end]);
+    let data = multi.len();
+    let load_end = programs +% PHDR_SIZE;
+    multi.extend(in elf[programs..load_end]);
+    multi.try_write_u64_le(ELF_PHOFF, table);
+    multi.try_write_u16_le(ELF_PHNUM, DATA_PROGRAMS);
+    multi.try_write_u32_le(data +% PHDR_FLAGS, PF_READ);
+    multi.try_write_u64_le(data +% PHDR_PADDR, DATA_SEGMENT_GPA);
+    multi.try_write_u64_le(data +% PHDR_MEMSZ, PAGE_BYTES);
+    multi
+}
+
+// Where the added program header starts in `with_data_segment`'s image.
+fn data_header(length: u64) -> u64 {
+    length -% PHDR_SIZE
+}
+
+// ---- guest RAM ----
+
+fn load_arguments(in mode: Str, in file: Str, in cmdline: Str, in size: Str) -> String {
+    let mut text = joined(in mode, in "|");
+    text.push_str(in file);
+    text.push_str(in "|");
+    text.push_str(in cmdline);
+    text.push_str(in "|");
+    text.push_str(in size);
+    text
+}
+
+// Loads `elf` with `cmdline` into `size` MiB in every backing: anonymous memory, a sealed file, and both
+// userfaultfd restores. All must leave the RAM of the golden section, or all refuse.
+fn image(inout harness: Harness, in name: Str, in elf: Slice[u8], in cmdline: Str, in size: Str)
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let file = save(in harness, in "guest.elf", in elf);
+    let arguments = load_arguments(in "--load-pvh", in file.as_str(), in cmdline, in size);
+    let plain = invoke(in harness, in arguments.as_str());
+    compare(inout harness, in name, plain.status, in plain.bytes.as_slice());
+    let sealed = load_arguments(in "--load-shared-pvh", in file.as_str(), in cmdline, in size);
+    let shared = invoke(in harness, in sealed.as_str());
+    expect(
+        inout harness,
+        shared.status == plain.status
+            && same(in shared.bytes.as_slice(), in plain.bytes.as_slice()),
+        in name,
+    );
+    for mode in ["--load-uffd-pvh", "--load-copy-pvh"] {
+        let restore = load_arguments(in mode, in file.as_str(), in cmdline, in size);
+        let restored = invoke(in harness, in restore.as_str());
+        if plain.status == STATUS_OK && skipped(in restored, required(in REQUIRE_UFFD_VARIABLE)) {
+            say(in "skipped a userfaultfd load\n".as_bytes());
+        } else {
+            expect(
+                inout harness,
+                restored.status == plain.status
+                    && same(in restored.bytes.as_slice(), in plain.bytes.as_slice()),
+                in name,
+            );
+        }
+    }
+}
+
+fn repeated(byte: u8, count: u64) -> String {
+    let bytes = filled(count, byte);
+    string_of(in bytes.as_slice())
+}
+
+fn images(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let elf = boot_guest();
+    let quiet = "console=hvc0 quiet";
+    image(inout harness, in "ram 2", in elf.as_slice(), in "", in "2");
+    image(inout harness, in "ram 3", in elf.as_slice(), in "", in "3");
+    image(inout harness, in "ram quiet", in elf.as_slice(), in quiet, in "1");
+    let long = repeated(97, CMDLINE_LIMIT);
+    image(
+        inout harness,
+        in "ram command line too long",
+        in elf.as_slice(),
+        in long.as_str(),
+        in "2",
+    );
+    image(
+        inout harness,
+        in "ram truncated elf",
+        in elf.as_slice()[0..(elf.len() -% 1)],
+        in "",
+        in "2",
+    );
+    let mut multi = with_data_segment(in elf.as_slice());
+    let data = data_header(multi.len());
+    image(inout harness, in "ram data segment", in multi.as_slice(), in quiet, in "4");
+    multi.try_write_u64_le(data +% PHDR_FILESZ, 0);
+    let longest = repeated(120, CMDLINE_LIMIT -% 1);
+    image(inout harness, in "ram zeroed segment", in multi.as_slice(), in longest.as_str(), in "4");
+    multi.try_write_u64_le(data +% PHDR_PADDR, CODE_ENTRY);
+    image(inout harness, in "ram segment over code", in multi.as_slice(), in "", in "4");
+    multi.try_write_u64_le(data +% PHDR_PADDR, START_INFO_GPA);
+    image(inout harness, in "ram segment over start_info", in multi.as_slice(), in "", in "4");
+    let irq = irq_guest();
+    image(inout harness, in "ram interrupt guest", in irq.as_slice(), in "", in "2");
+
+    let good = save(in harness, in "guest.elf", in elf.as_slice());
+    for size in ["0", "-1", "4MB", "1025"] {
+        let arguments = load_arguments(in "--load-pvh", in good.as_str(), in "", in size);
+        refused(inout harness, in arguments.as_str(), in "a RAM size out of range");
+    }
+    // Huge pages take a size in whole pages of 2 MiB, and a host that has some to give.
+    let odd = load_arguments(in "--load-huge-pvh", in good.as_str(), in "", in "3");
+    refused(inout harness, in odd.as_str(), in "huge pages over an odd size");
+    let arguments = load_arguments(in "--load-huge-pvh", in good.as_str(), in "", in "2");
+    let huge = invoke(in harness, in arguments.as_str());
+    if !skipped(in huge, false) {
+        compare(inout harness, in "ram 2", huge.status, in huge.bytes.as_slice());
+        harness.visited = harness.visited -% 1;
+    }
+}
+
+// ---- hot sets ----
+
+fn encoded_hotset(page_count: u64, in pages: Slice[u64]) -> ChunkSeq[u8] {
+    let mut bytes = filled(HOTSET_HEADER +% pages.len() *% INDEX_BYTES, 0);
+    bytes.try_write_u32_le(0, HOTSET_MAGIC);
+    bytes.try_write_u64_le(HOTSET_PAGE_COUNT, page_count);
+    bytes.try_write_u32_le(HOTSET_COUNT, wrapping_u32(pages.len()));
+    let mut at = HOTSET_HEADER;
+    for page in pages {
+        bytes.try_write_u32_le(at, wrapping_u32(page));
+        at = at +% INDEX_BYTES;
+    }
+    bytes
+}
+
+// The pages `0..count`.
+fn first_pages(count: u64) -> ChunkSeq[u64] {
+    let mut pages = ChunkSeq::new[u64]();
+    for page in 0..count {
+        pages.push(page);
+    }
+    pages
+}
+
+fn sparse_pages() -> ChunkSeq[u64] {
+    let mut pages = first_pages(SPARSE_RUN);
+    pages.push(712);
+    pages.push(714);
+    pages.push(RECORD_PAGES -% 1);
+    pages
+}
+
+fn hot_arguments(in flag: Str, in hot: Str, in mode: Str, in file: Str, in cmdline: Str) -> String {
+    let mut text = joined(in flag, in "|");
+    text.push_str(in hot);
+    text.push_str(in "|");
+    let load = load_arguments(in mode, in file, in cmdline, in "4");
+    text.push_str(in load.as_str());
+    text
+}
+
+// A prefetched hot set leaves guest memory as a plain load does, and a malformed one is refused.
+fn hotsets(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let elf = boot_guest();
+    let file = save(in harness, in "guest.elf", in elf.as_slice());
+    let load = load_arguments(in "--load-pvh", in file.as_str(), in "", in "4");
+    let cold = invoke(in harness, in load.as_str());
+    expect(inout harness, cold.status == STATUS_OK, in "a 4 MiB load");
+    let none = ChunkSeq::new[u64]();
+    let sparse = sparse_pages();
+    let full = first_pages(RECORD_PAGES);
+    let empty = encoded_hotset(RECORD_PAGES, in none.as_slice());
+    let some = encoded_hotset(RECORD_PAGES, in sparse.as_slice());
+    let all = encoded_hotset(RECORD_PAGES, in full.as_slice());
+    let loaded = cold.bytes.as_slice();
+    prefetched(inout harness, in file.as_str(), in empty.as_slice(), in loaded);
+    prefetched(inout harness, in file.as_str(), in some.as_slice(), in loaded);
+    prefetched(inout harness, in file.as_str(), in all.as_slice(), in loaded);
+    let two = first_pages(2);
+    let mut duplicate = encoded_hotset(RECORD_PAGES, in two.as_slice());
+    duplicate.try_write_u32_le(duplicate.len() -% INDEX_BYTES, 0);
+    let mut extra = encoded_hotset(RECORD_PAGES, in none.as_slice());
+    extra.push(0);
+    let wrong = encoded_hotset(RECORD_PAGES -% 1, in none.as_slice());
+    let nothing = ChunkSeq::new[u8]();
+    rejected_hotset(inout harness, in file.as_str(), in nothing.as_slice());
+    rejected_hotset(inout harness, in file.as_str(), in wrong.as_slice());
+    rejected_hotset(inout harness, in file.as_str(), in duplicate.as_slice());
+    rejected_hotset(inout harness, in file.as_str(), in extra.as_slice());
+    let hot = save(in harness, in "hot.ahs", in empty.as_slice());
+    let misplaced = hot_arguments(
+        in "--hotset",
+        in hot.as_str(),
+        in "--load-pvh",
+        in file.as_str(),
+        in "",
+    );
+    refused(inout harness, in misplaced.as_str(), in "a hot set without userfaultfd");
+}
+
+// Both userfaultfd restores leave `loaded` with `set` prefetched.
+fn prefetched(inout harness: Harness, in file: Str, in set: Slice[u8], in loaded: Slice[u8])
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let hot = save(in harness, in "hot.ahs", in set);
+    for mode in ["--load-uffd-pvh", "--load-copy-pvh"] {
+        let arguments = hot_arguments(in "--hotset", in hot.as_str(), in mode, in file, in "");
+        let warm = invoke(in harness, in arguments.as_str());
+        if skipped(in warm, required(in REQUIRE_UFFD_VARIABLE)) {
+            say(in "skipped a prefetch\n".as_bytes());
+        } else {
+            expect(inout harness, answered(in warm, in loaded), in "a prefetched load");
+        }
+    }
+}
+
+fn rejected_hotset(inout harness: Harness, in file: Str, in set: Slice[u8])
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let hot = save(in harness, in "hot.ahs", in set);
+    let arguments = hot_arguments(
+        in "--hotset",
+        in hot.as_str(),
+        in "--load-uffd-pvh",
+        in file,
+        in "",
+    );
+    refused(inout harness, in arguments.as_str(), in "a malformed hot set");
+}
+
+// ---- guests ----
+
+// A live guest writes `expected`, or the host cannot run it.
+fn live(inout harness: Harness, in arguments: Str, in expected: Slice[u8], in require: Str)
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let reply = invoke(in harness, in arguments);
+    if !skipped(in reply, required(in require)) {
+        expect(inout harness, answered(in reply, in expected), in arguments);
+    }
+}
+
+fn two_bytes(first: u8, second: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(first);
+    bytes.push(second);
+    bytes
+}
+
+fn run_arguments(in mode: Str, in file: Str) -> String {
+    load_arguments(in mode, in file, in "", in "2")
+}
+
+fn guests(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let elf = boot_guest();
+    let file = save(in harness, in "guest.elf", in elf.as_slice());
+    let mut multi = with_data_segment(in elf.as_slice());
+    multi.try_write_u64_le(data_header(multi.len()) +% PHDR_PADDR, START_INFO_GPA);
+    let broken = save(in harness, in "broken.elf", in multi.as_slice());
+    let run = load_arguments(in "--pvh", in broken.as_str(), in "", in "4");
+    refused(inout harness, in run.as_str(), in "running a malformed image");
+    for mode in ["--pvh", "--shared-pvh", "--uffd-pvh", "--copy-pvh"] {
+        let arguments = run_arguments(in mode, in file.as_str());
+        live(
+            inout harness,
+            in arguments.as_str(),
+            in BOOT_REPORT.as_bytes(),
+            in REQUIRE_KVM_VARIABLE,
+        );
+    }
+    // The replayed demand restores need only userfaultfd.
+    for mode in ["--replay-demand-uffd-pvh", "--replay-demand-copy-pvh"] {
+        let replay = invoke(in harness, in mode);
+        if skipped(in replay, required(in REQUIRE_UFFD_VARIABLE)) {
+            say(in "skipped a replayed demand restore\n".as_bytes());
+        } else {
+            expect(inout harness, replay.status == STATUS_OK && replay.bytes.len() == 0, in mode);
+        }
+        let extra = joined(in mode, in "|extra");
+        let reply = invoke(in harness, in extra.as_str());
+        expect(inout harness, reply.status == STATUS_FAILED, in mode);
+    }
+    for mode in ["--demand-uffd-pvh", "--demand-copy-pvh"] {
+        let malformed = load_arguments(in mode, in broken.as_str(), in "", in "4");
+        let reply = invoke(in harness, in malformed.as_str());
+        expect(inout harness, reply.status == STATUS_FAILED, in mode);
+        let arguments = run_arguments(in mode, in file.as_str());
+        live(
+            inout harness,
+            in arguments.as_str(),
+            in BOOT_REPORT.as_bytes(),
+            in REQUIRE_DEMAND_VARIABLE,
+        );
+    }
+    let irq = irq_guest();
+    let interrupt = save(in harness, in "irq.elf", in irq.as_slice());
+    let run = run_arguments(in "--pvh", in interrupt.as_str());
+    // The payload, then the status before and, with interrupts, after it is acknowledged.
+    let posted = two_bytes(PAYLOAD_BYTE, 1);
+    live(inout harness, in run.as_str(), in posted.as_slice(), in REQUIRE_KVM_VARIABLE);
+    let mut delivered = two_bytes(PAYLOAD_BYTE, 1);
+    delivered.push(0);
+    for mode in ["--pvh-irq", "--shared-pvh-irq"] {
+        let arguments = run_arguments(in mode, in interrupt.as_str());
+        live(
+            inout harness,
+            in arguments.as_str(),
+            in delivered.as_slice(),
+            in REQUIRE_KVM_VARIABLE,
+        );
+    }
+    // The device id and the first configuration byte: the MAC's prefix, and the guest's CID.
+    let net = device_guest(NET_GPA);
+    let network = save(in harness, in "net.elf", in net.as_slice());
+    let arguments = run_arguments(in "--pvh", in network.as_str());
+    let expected = two_bytes(1, 2);
+    live(inout harness, in arguments.as_str(), in expected.as_slice(), in REQUIRE_KVM_VARIABLE);
+    let socket = device_guest(SOCKET_GPA);
+    let vsock = save(in harness, in "vsock.elf", in socket.as_slice());
+    let arguments = run_arguments(in "--pvh", in vsock.as_str());
+    let expected = two_bytes(19, 3);
+    live(inout harness, in arguments.as_str(), in expected.as_slice(), in REQUIRE_KVM_VARIABLE);
+    disks(inout harness);
+}
+
+fn disk_arguments(in file: Str, in disk: Str, in options: Str) -> String {
+    let mut text = run_arguments(in "--pvh", in file);
+    text.push_str(in "|");
+    text.push_str(in disk);
+    text.push_str(in options);
+    text
+}
+
+fn disks(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let probe = device_guest(DISK_GPA);
+    let file = save(in harness, in "disk.elf", in probe.as_slice());
+    let short = filled(DISK_SECTOR -% 1, DISK_FILL);
+    let image = save(in harness, in "disk.img", in short.as_slice());
+    let arguments = disk_arguments(in file.as_str(), in image.as_str(), in "");
+    refused(inout harness, in arguments.as_str(), in "a disk that is not whole sectors");
+    let sectors = filled(DISK_SECTORS *% DISK_SECTOR, DISK_FILL);
+    let _ = save(in harness, in "disk.img", in sectors.as_slice());
+    // The block device's id and its size in sectors.
+    let expected = two_bytes(2, 3);
+    live(inout harness, in arguments.as_str(), in expected.as_slice(), in REQUIRE_KVM_VARIABLE);
+    for options in [
+        "|--disk-read-only|--disk-read-only",
+        "|--disk-queues",
+        "|--disk-queues|0",
+        "|--disk-queues|9",
+        "|--disk-queues|1|--disk-queues|2",
+        "|--disk-queues|1x",
+        "|--disk-read-only|unknown",
+    ] {
+        let bad = disk_arguments(in file.as_str(), in image.as_str(), in options);
+        refused(inout harness, in bad.as_str(), in "malformed disk options");
+    }
+    let queues = disk_guest();
+    let counting = save(in harness, in "queues.elf", in queues.as_slice());
+    let both = disk_arguments(
+        in counting.as_str(),
+        in image.as_str(),
+        in "|--disk-read-only|--disk-queues|8",
+    );
+    let expected = two_bytes(8, 0x60);
+    live(inout harness, in both.as_str(), in expected.as_slice(), in REQUIRE_KVM_VARIABLE);
+    let reversed = disk_arguments(
+        in counting.as_str(),
+        in image.as_str(),
+        in "|--disk-queues|2|--disk-read-only",
+    );
+    let expected = two_bytes(2, 0x60);
+    live(inout harness, in reversed.as_str(), in expected.as_slice(), in REQUIRE_KVM_VARIABLE);
+    let writable = disk_arguments(in counting.as_str(), in image.as_str(), in "|--disk-queues|1");
+    let expected = two_bytes(1, 0x40);
+    live(inout harness, in writable.as_str(), in expected.as_slice(), in REQUIRE_KVM_VARIABLE);
+    handle Fail[IoError] in {
+        let after = read_path(in image.as_str().as_bytes());
+        expect(
+            inout harness,
+            same(in after.as_slice(), in sectors.as_slice()),
+            in "the disk image",
+        );
+    } with {
+        return _ => (),
+        raise(_, _) => fail_check(inout harness, in "reading the disk image"),
+    }
+}
+
+// ---- fault recording ----
+
+fn index_bytes(in pages: Slice[u64]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for page in pages {
+        push_u32(inout bytes, wrapping_u32(page));
+    }
+    bytes
+}
+
+fn touched_pages() -> ChunkSeq[u64] {
+    let mut pages = ChunkSeq::new[u64]();
+    for page in [1023, 256, 0, 7, 1, 256, 999, 701, 714, 6, 32, 0, 712] {
+        pages.push(page);
+    }
+    pages
+}
+
+// Every page once, in an order that is not ascending.
+fn shuffled_pages() -> ChunkSeq[u64] {
+    let mut pages = ChunkSeq::new[u64]();
+    for i in 0..RECORD_PAGES {
+        pages.push((i *% SHUFFLE_STRIDE) % RECORD_PAGES);
+    }
+    pages
+}
+
+fn counter(in bytes: Slice[u8], at: u64) -> u64 {
+    bytes.try_read_u64_le(at).unwrap_or(0)
+}
+
+// Concurrent readers fault in a different order each run and race for pages. Checks the counters' accounting and
+// returns the reply with the fault and race counts cleared and each faulted page once, ascending.
+fn settled(inout harness: Harness, in bytes: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    if bytes.len() < RECORD_HEADER || (bytes.len() -% RECORD_HEADER) % INDEX_BYTES != 0 {
+        return copied(in bytes);
+    }
+    let count = (bytes.len() -% RECORD_HEADER) / INDEX_BYTES;
+    let faults = counter(in bytes, SERVED_FAULTS);
+    let raced = counter(in bytes, SERVED_RACED);
+    let resolved = counter(in bytes, SERVED_COPIED)
+        +% counter(in bytes, SERVED_ZEROED)
+        +% counter(in bytes, SERVED_CONTINUED)
+        +% raced;
+    let mut seen = filled(RECORD_PAGES, 0);
+    let mut distinct: u64 = 0;
+    for i in 0..count {
+        let page = widen_u64(bytes.try_read_u32_le(RECORD_HEADER +% i *% INDEX_BYTES).unwrap_or(0));
+        if seen.as_slice().try_get(page) == Option::Some(0) {
+            seen.try_set(page, 1);
+            distinct = distinct +% 1;
+        }
+    }
+    expect(
+        inout harness,
+        faults == count
+            && faults == resolved
+            && counter(in bytes, SERVED_PREFETCHED) == 0
+            && faults -% raced == distinct,
+        in "the counters of a concurrent recording",
+    );
+    let mut reply = copied(in bytes[0..RECORD_HEADER]);
+    reply.try_write_u64_le(SERVED_FAULTS, 0);
+    reply.try_write_u64_le(SERVED_RACED, 0);
+    for page in 0..RECORD_PAGES {
+        if seen.as_slice().try_get(page) == Option::Some(1) {
+            push_u32(inout reply, wrapping_u32(page));
+        }
+    }
+    reply
+}
+
+struct Recording {
+    guest: String,
+    hot: String,
+    order: String,
+}
+
+fn record_arguments(in files: Recording, in flag: Str, in mode: Str) -> String {
+    let mut text = hot_arguments(
+        in flag,
+        in files.hot.as_str(),
+        in mode,
+        in files.guest.as_str(),
+        in "console=none",
+    );
+    text.push_str(in "|");
+    text.push_str(in files.order.as_str());
+    text
+}
+
+// Records the faults of one mode over one hot set and list of pages to read.
+fn recording(
+    inout harness: Harness,
+    in files: Recording,
+    in mode: Str,
+    in case: Str,
+    repeat: bool,
+    concurrent: bool,
+    in hot: Slice[u8],
+    in pages: Slice[u64],
+) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let _ = save(in harness, in "hot.ahs", in hot);
+    let order = index_bytes(in pages);
+    let _ = save(in harness, in "touch.u32", in order.as_slice());
+    let flag = if repeat {
+        "--repeat-hotset"
+    } else {
+        "--hotset"
+    };
+    let arguments = record_arguments(in files, in flag, in mode);
+    let reply = invoke(in harness, in arguments.as_str());
+    let mut name = joined(in "record ", in mode);
+    name.push_str(in " ");
+    name.push_str(in case);
+    if skipped(in reply, required(in REQUIRE_UFFD_VARIABLE)) {
+        harness.visited = harness.visited +% 1;
+        say(in "skipped a fault recording\n".as_bytes());
+        return;
+    }
+    if concurrent {
+        let settled_reply = settled(inout harness, in reply.bytes.as_slice());
+        compare(inout harness, in name.as_str(), reply.status, in settled_reply.as_slice());
+    } else {
+        compare(inout harness, in name.as_str(), reply.status, in reply.bytes.as_slice());
+    }
+}
+
+fn recordings(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut code = ChunkSeq::new[u8]();
+    code.push(HALT);
+    let elf = encode_elf(RECORD_ENTRY, in code.as_slice());
+    let guest = save(in harness, in "record.elf", in elf.as_slice());
+    let mut hot_file = String::new();
+    hot_file.push_str(in harness.directory.as_str());
+    hot_file.push_str(in "/hot.ahs");
+    let mut order_file = String::new();
+    order_file.push_str(in harness.directory.as_str());
+    order_file.push_str(in "/touch.u32");
+    let files = Recording { guest, hot: hot_file, order: order_file };
+    let none = ChunkSeq::new[u64]();
+    let sparse_set = sparse_pages();
+    let full_set = first_pages(RECORD_PAGES);
+    let empty = encoded_hotset(RECORD_PAGES, in none.as_slice());
+    let sparse = encoded_hotset(RECORD_PAGES, in sparse_set.as_slice());
+    let full = encoded_hotset(RECORD_PAGES, in full_set.as_slice());
+    let touches = touched_pages();
+    let shuffled = shuffled_pages();
+    let e = empty.as_slice();
+    let s = sparse.as_slice();
+    let f = full.as_slice();
+    let t = touches.as_slice();
+    for mode in ["--record-uffd-pvh", "--record-copy-pvh"] {
+        recording(inout harness, in files, in mode, in "cold", false, false, in e, in t);
+        recording(inout harness, in files, in mode, in "sparse", false, false, in s, in t);
+        recording(inout harness, in files, in mode, in "full", false, false, in f, in t);
+        recording(
+            inout harness,
+            in files,
+            in mode,
+            in "no reads",
+            false,
+            false,
+            in e,
+            in none.as_slice(),
+        );
+        recording(inout harness, in files, in mode, in "sparse twice", true, false, in s, in t);
+        recording(inout harness, in files, in mode, in "full twice", true, false, in f, in t);
+    }
+    for mode in ["--concurrent-uffd-pvh", "--concurrent-copy-pvh"] {
+        recording(inout harness, in files, in mode, in "cold", false, true, in e, in t);
+        recording(inout harness, in files, in mode, in "sparse", false, true, in s, in t);
+        recording(inout harness, in files, in mode, in "full", false, true, in f, in t);
+        recording(
+            inout harness,
+            in files,
+            in mode,
+            in "no reads",
+            false,
+            true,
+            in e,
+            in none.as_slice(),
+        );
+        recording(
+            inout harness,
+            in files,
+            in mode,
+            in "every page",
+            false,
+            true,
+            in e,
+            in shuffled.as_slice(),
+        );
+    }
+    let mut short = ChunkSeq::new[u8]();
+    short.push(0);
+    let mut beyond = ChunkSeq::new[u8]();
+    push_u32(inout beyond, wrapping_u32(RECORD_PAGES));
+    let mut past = ChunkSeq::new[u8]();
+    push_u32(inout past, 1);
+    push_u32(inout past, 2);
+    push_u32(inout past, 0xffffffff);
+    let _ = save(in harness, in "hot.ahs", in f);
+    for mode in [
+        "--record-uffd-pvh",
+        "--record-copy-pvh",
+        "--concurrent-uffd-pvh",
+        "--concurrent-copy-pvh",
+    ] {
+        rejected_pages(inout harness, in files, in mode, in short.as_slice());
+        rejected_pages(inout harness, in files, in mode, in beyond.as_slice());
+        rejected_pages(inout harness, in files, in mode, in past.as_slice());
+    }
+}
+
+// A list of pages to read that is not whole indices, or names a page outside the guest.
+fn rejected_pages(inout harness: Harness, in files: Recording, in mode: Str, in pages: Slice[u8])
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let _ = save(in harness, in "touch.u32", in pages);
+    let arguments = record_arguments(in files, in "--hotset", in mode);
+    refused(inout harness, in arguments.as_str(), in "a malformed list of pages");
+}
+
+// ---- the test ----
+
+// Builds the runner with the compiler under test.
+fn built(in compiler: Str, in repo: Str, in directory: Str, in runner: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: BUILD_TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in directory, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let package = joined(in repo, in RUNNER_PACKAGE);
+    let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
+    for name in [PATH_VARIABLE, HOME_VARIABLE] {
+        match var(in name) {
+            Option::Some(value) => {
+                good = good && set_env(inout spec, in name, in value.as_str()) == Result::Ok(());
+            },
+            Option::None => (),
+        }
+    }
+    good = good && add_arg(inout spec, in "build") == Result::Ok(());
+    good = good && add_arg(inout spec, in package.as_str()) == Result::Ok(());
+    good = good && add_arg(inout spec, in "-o") == Result::Ok(());
+    good = good && add_arg(inout spec, in runner) == Result::Ok(());
+    if !good {
+        discard(sink spec);
+        return false;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => match output.completion {
+            Completion::Exited(status) => status.exited && status.code == 0,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn check(in compiler: Str, in repo: Str, in directory: Str) -> u64
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let runner = joined(in directory, in "/runner");
+    if !built(in compiler, in repo, in directory, in runner.as_str()) {
+        say(in "aether-kvm: the runner did not build\n".as_bytes());
+        return EXIT_FAILED;
+    }
+    let mut place = String::new();
+    place.push_str(in directory);
+    let mut harness = Harness { runner, directory: place, visited: 0, failures: 0 };
+    replayed_queries(inout harness);
+    live_queries(inout harness);
+    images(inout harness);
+    hotsets(inout harness);
+    guests(inout harness);
+    recordings(inout harness);
+    if harness.failures != 0
+        || harness.visited != section_count()
+        || harness.visited < LEAST_SECTIONS
+    {
+        say(in "aether-kvm: an answer differed or a golden section was not visited\n".as_bytes());
+        return EXIT_FAILED;
+    }
+    EXIT_PASSED
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let directory = path(in scratch);
+    let status = check(in compiler.as_str(), in repo.as_str(), in directory.as_str());
+    let _ = close(sink scratch);
+    status
+}
