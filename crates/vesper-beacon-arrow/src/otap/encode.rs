@@ -23,25 +23,14 @@
 
 use super::attributes::{AttributeValue, Attributes, SpanAttributes};
 use super::cbor;
-use super::ipc::IPC_ALIGNMENT;
 use super::model::{
     Exemplar, ExpHistogramPoint, LogRecord, NumberKind, NumberPoint, NumberValue, Resource,
     ResourceGroup, Scope, ScopeGroup, SpanEvent, SpanKind, SpanLink, TraceState,
 };
 use super::proto::{ArrowPayload, ArrowPayloadType, BatchArrowRecords};
 use super::schema::{self, value_type, IdEncoding, SPAN_ID_BYTES, TRACE_ID_BYTES};
-use arrow_array::{
-    builder::{Float64Builder, ListBuilder, UInt64Builder},
-    types::{UInt16Type, UInt8Type},
-    ArrayRef, BinaryArray, BooleanArray, DictionaryArray, DurationNanosecondArray,
-    FixedSizeBinaryArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
-    StructArray, TimestampNanosecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
-};
-use arrow_ipc::writer::{DictionaryHandling, IpcWriteOptions, StreamWriter};
-use arrow_ipc::MetadataVersion;
-use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use crate::ipc_binding;
+use std::collections::{BTreeMap, BTreeSet};
 use vesper_beacon::{
     ErrorCode, FastLogHistogram, PrimaryAttribute, SpanRecord, SpanSchema, SpanStatus,
     HISTOGRAM_BINS,
@@ -108,7 +97,10 @@ pub enum EncodeError {
     /// A data point that OTLP does not allow (named field), such as an
     /// exponential histogram whose bucket counts do not add up to `count`.
     InvalidPoint(&'static str),
-    Arrow(ArrowError),
+    /// One payload of the batch would exceed the IPC message size limit.
+    PayloadTooLarge(ArrowPayloadType),
+    /// The IPC writer refused a batch.
+    Ipc,
 }
 impl EncodeError {
     /// Whether a smaller batch might succeed (the `*_split` entry points
@@ -120,6 +112,7 @@ impl EncodeError {
                 | Self::AttributeRowLimit
                 | Self::RelatedRowLimit(_)
                 | Self::DictionaryOverflow { .. }
+                | Self::PayloadTooLarge(_)
         )
     }
 }
@@ -129,11 +122,6 @@ impl std::fmt::Display for EncodeError {
     }
 }
 impl std::error::Error for EncodeError {}
-impl From<ArrowError> for EncodeError {
-    fn from(e: ArrowError) -> Self {
-        Self::Arrow(e)
-    }
-}
 
 /// A span with its exported attributes, kind, trace state, events, links and
 /// dropped counts. `From<SpanRecord>` carries only the record's primary
@@ -258,142 +246,112 @@ impl Col {
             _ => {}
         }
     }
-    fn build(
-        self,
-        field: &Field,
-        dicts: &mut std::slice::IterMut<'_, Dict>,
-    ) -> Result<ArrayRef, EncodeError> {
-        Ok(match self {
-            Col::U8(v) => Arc::new(UInt8Array::from(v)),
-            Col::U16(v) => Arc::new(UInt16Array::from(v)),
-            Col::U32(v) => Arc::new(UInt32Array::from(v)),
-            Col::U64(v) => Arc::new(UInt64Array::from(v)),
-            Col::I32(v) => Arc::new(Int32Array::from(v)),
-            Col::I64(v) => Arc::new(Int64Array::from(v)),
-            Col::F64(v) => Arc::new(Float64Array::from(v)),
-            Col::Bool(v) => Arc::new(BooleanArray::from(v)),
-            Col::Time(v) => Arc::new(TimestampNanosecondArray::from(v)),
-            Col::Duration(v) => Arc::new(DurationNanosecondArray::from(v)),
-            Col::Fixed(v) => {
-                let DataType::FixedSizeBinary(width) = field.data_type() else {
-                    unreachable!("schema and plan agree")
-                };
-                Arc::new(fixed(v, *width)?)
+    /// Appends the column's cells in the form the IPC writer reads: one byte
+    /// length per row (`NULL_CELL` for null) and the values' little-endian
+    /// bytes. A list cell is its elements; a struct is its children's cells.
+    fn cells(&self, out: &mut Cellsheet) {
+        match self {
+            Col::U8(v) => out.scalars(v, |x| x.to_le_bytes()),
+            Col::U16(v) => out.scalars(v, |x| x.to_le_bytes()),
+            Col::U32(v) => out.scalars(v, |x| x.to_le_bytes()),
+            Col::U64(v) => out.scalars(v, |x| x.to_le_bytes()),
+            Col::I32(v) => out.scalars(v, |x| x.to_le_bytes()),
+            Col::I64(v) | Col::Time(v) | Col::Duration(v) => out.scalars(v, |x| x.to_le_bytes()),
+            Col::F64(v) => out.scalars(v, |x| x.to_le_bytes()),
+            Col::Bool(v) => out.scalars(v, |x| [u8::from(x)]),
+            Col::Fixed(v) | Col::Binary(v) => {
+                v.iter().for_each(|x| out.cell(x.as_deref()));
             }
-            Col::Utf8(v) => Arc::new(StringArray::from(v)),
-            Col::Binary(v) => Arc::new(BinaryArray::from_iter(v)),
-            Col::Dict(_, key, v) => {
-                let dict = dicts.next().expect("one dictionary per dictionary column");
-                match key {
-                    Key::U8 => dict.u8_array(&v)?,
-                    Key::U16 => dict.u16_array(&v)?,
-                }
+            Col::Utf8(v) | Col::Dict(_, _, v) => {
+                v.iter()
+                    .for_each(|x| out.cell(x.as_deref().map(str::as_bytes)));
             }
-            Col::Struct(children) => {
-                let DataType::Struct(fields) = field.data_type() else {
-                    unreachable!("schema and plan agree")
-                };
-                let arrays = children
-                    .into_iter()
-                    .zip(fields.iter())
-                    .map(|(c, f)| c.build(f, dicts))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Arc::new(StructArray::try_new(fields.clone(), arrays, None)?)
-            }
-            Col::ListU64(v) => {
-                let mut b = ListBuilder::new(UInt64Builder::new());
-                for row in v {
-                    match row {
-                        Some(values) => {
-                            b.values().append_slice(&values);
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
-                }
-                Arc::new(b.finish())
-            }
-            Col::ListF64(v) => {
-                let mut b = ListBuilder::new(Float64Builder::new());
-                for row in v {
-                    match row {
-                        Some(values) => {
-                            b.values().append_slice(&values);
-                            b.append(true);
-                        }
-                        None => b.append(false),
-                    }
-                }
-                Arc::new(b.finish())
-            }
-        })
+            Col::Struct(children) => children.iter().for_each(|c| c.cells(out)),
+            Col::ListU64(v) => v
+                .iter()
+                .for_each(|row| out.list(row.as_deref(), u64::to_le_bytes)),
+            Col::ListF64(v) => v
+                .iter()
+                .for_each(|row| out.list(row.as_deref(), f64::to_le_bytes)),
+        }
+    }
+    /// An upper bound on the column's share of an IPC message body.
+    fn body_bound(&self) -> usize {
+        let variable = |len: usize| len + BYTES_PER_CELL_BOUND;
+        let fixed = |rows: usize| rows * BYTES_PER_CELL_BOUND;
+        match self {
+            Col::U8(v) => fixed(v.len()),
+            Col::U16(v) => fixed(v.len()),
+            Col::U32(v) => fixed(v.len()),
+            Col::U64(v) => fixed(v.len()),
+            Col::I32(v) => fixed(v.len()),
+            Col::I64(v) | Col::Time(v) | Col::Duration(v) => fixed(v.len()),
+            Col::F64(v) => fixed(v.len()),
+            Col::Bool(v) => fixed(v.len()),
+            Col::Fixed(v) | Col::Binary(v) => v
+                .iter()
+                .map(|x| variable(x.as_ref().map_or(0, Vec::len)))
+                .sum(),
+            Col::Utf8(v) | Col::Dict(_, _, v) => v
+                .iter()
+                .map(|x| variable(x.as_ref().map_or(0, String::len)))
+                .sum(),
+            Col::Struct(children) => children.iter().map(Col::body_bound).sum(),
+            Col::ListU64(v) => v
+                .iter()
+                .map(|x| variable(x.as_ref().map_or(0, Vec::len) * size_of::<u64>()))
+                .sum(),
+            Col::ListF64(v) => v
+                .iter()
+                .map(|x| variable(x.as_ref().map_or(0, Vec::len) * size_of::<f64>()))
+                .sum(),
+        }
     }
 }
 
-fn fixed(values: Vec<Option<Vec<u8>>>, width: i32) -> Result<FixedSizeBinaryArray, ArrowError> {
-    if values.is_empty() {
-        return Ok(FixedSizeBinaryArray::new_null(width, 0));
-    }
-    if values.iter().all(Option::is_some) {
-        FixedSizeBinaryArray::try_from_iter(values.into_iter().flatten())
-    } else {
-        FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.into_iter(), width)
-    }
-}
+/// Byte length of a null cell.
+const NULL_CELL: i64 = -1;
+/// Most bytes one cell adds to a message body besides its value: a fixed
+/// value of 8 bytes, or an offset and a validity bit, with padding.
+const BYTES_PER_CELL_BOUND: usize = 16;
+/// Largest IPC message body the writer emits.
+const MAX_BODY_BYTES: usize = 64 << 20;
 
-/// Append-only string dictionary of one column of one stream.
-#[derive(Debug)]
-struct Dict {
-    values: Vec<String>,
-    index: HashMap<String, usize>,
-    cap: usize,
+/// One record batch's cells in schema order.
+#[derive(Default)]
+struct Cellsheet {
+    lengths: Vec<i64>,
+    bytes: Vec<u8>,
 }
-impl Dict {
-    fn new(cap: usize) -> Self {
-        Self {
-            values: Vec::new(),
-            index: HashMap::new(),
-            cap,
+impl Cellsheet {
+    fn cell(&mut self, value: Option<&[u8]>) {
+        match value {
+            Some(value) => {
+                self.lengths.push(value.len() as i64);
+                self.bytes.extend_from_slice(value);
+            }
+            None => self.lengths.push(NULL_CELL),
         }
     }
-    fn fits(&self, distinct: &BTreeSet<&str>) -> bool {
-        let missing = distinct
-            .iter()
-            .filter(|s| !self.index.contains_key(**s))
-            .count();
-        self.values.len() + missing <= self.cap
-    }
-    fn intern(&mut self, s: &str) -> usize {
-        if let Some(&i) = self.index.get(s) {
-            return i;
+    fn scalars<T: Copy, const N: usize>(
+        &mut self,
+        rows: &[Option<T>],
+        bytes: impl Fn(T) -> [u8; N],
+    ) {
+        for row in rows {
+            self.cell(row.map(&bytes).as_ref().map(<[u8; N]>::as_slice));
         }
-        let i = self.values.len();
-        self.values.push(s.to_owned());
-        self.index.insert(s.to_owned(), i);
-        i
     }
-    fn values(&self) -> ArrayRef {
-        Arc::new(StringArray::from_iter_values(self.values.iter()))
-    }
-    fn u8_array(&mut self, items: &[Option<String>]) -> Result<ArrayRef, ArrowError> {
-        let keys: UInt8Array = items
-            .iter()
-            .map(|s| s.as_ref().map(|s| self.intern(s) as u8))
-            .collect();
-        Ok(Arc::new(DictionaryArray::<UInt8Type>::try_new(
-            keys,
-            self.values(),
-        )?))
-    }
-    fn u16_array(&mut self, items: &[Option<String>]) -> Result<ArrayRef, ArrowError> {
-        let keys: UInt16Array = items
-            .iter()
-            .map(|s| s.as_ref().map(|s| self.intern(s) as u16))
-            .collect();
-        Ok(Arc::new(DictionaryArray::<UInt16Type>::try_new(
-            keys,
-            self.values(),
-        )?))
+    fn list<T: Copy, const N: usize>(&mut self, row: Option<&[T]>, bytes: impl Fn(T) -> [u8; N]) {
+        match row {
+            Some(items) => {
+                self.lengths.push((items.len() * N) as i64);
+                for &item in items {
+                    self.bytes.extend_from_slice(&bytes(item));
+                }
+            }
+            None => self.lengths.push(NULL_CELL),
+        }
     }
 }
 
@@ -402,15 +360,15 @@ impl Dict {
 /// One payload type's live IPC stream.
 struct TxStream {
     schema_id: String,
-    writer: StreamWriter<Vec<u8>>,
-    dicts: Vec<Dict>,
+    writer: ipc_binding::Writer,
+    /// The writer's dictionary generation `schema_id` names.
+    writer_generation: u64,
 }
 
 /// Static description of a payload stream.
 struct Kind {
     ty: ArrowPayloadType,
     prefix: &'static str,
-    schema: fn(IdEncoding) -> Schema,
     /// Rows above [`MAX_BATCH_ROWS`] map to this error.
     limit: Limit,
 }
@@ -423,139 +381,116 @@ enum Limit {
 const SPANS: Kind = Kind {
     ty: ArrowPayloadType::Spans,
     prefix: "spans",
-    schema: schema::spans_schema_with,
     limit: Limit::Main,
 };
 const SPAN_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::SpanAttrs,
     prefix: "span_attrs",
-    schema: schema::attrs16_schema_with,
     limit: Limit::Attributes,
 };
 const RESOURCE_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::ResourceAttrs,
     prefix: "resource_attrs",
-    schema: schema::attrs16_schema_with,
     limit: Limit::Attributes,
 };
 const SCOPE_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::ScopeAttrs,
     prefix: "scope_attrs",
-    schema: schema::attrs16_schema_with,
     limit: Limit::Attributes,
 };
 const SPAN_EVENTS: Kind = Kind {
     ty: ArrowPayloadType::SpanEvents,
     prefix: "span_events",
-    schema: schema::span_events_schema_with,
     limit: Limit::Related,
 };
 const SPAN_EVENT_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::SpanEventAttrs,
     prefix: "span_event_attrs",
-    schema: schema::attrs32_schema_with,
     limit: Limit::Attributes,
 };
 const SPAN_LINKS: Kind = Kind {
     ty: ArrowPayloadType::SpanLinks,
     prefix: "span_links",
-    schema: schema::span_links_schema_with,
     limit: Limit::Related,
 };
 const SPAN_LINK_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::SpanLinkAttrs,
     prefix: "span_link_attrs",
-    schema: schema::attrs32_schema_with,
     limit: Limit::Attributes,
 };
 const METRICS: Kind = Kind {
     ty: ArrowPayloadType::UnivariateMetrics,
     prefix: "metrics",
-    schema: schema::metrics_schema_with,
     limit: Limit::Main,
 };
 const HISTOGRAM_POINTS: Kind = Kind {
     ty: ArrowPayloadType::HistogramDataPoints,
     prefix: "histogram_dps",
-    schema: schema::histogram_points_schema_with,
     limit: Limit::Related,
 };
 const HISTOGRAM_DP_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::HistogramDpAttrs,
     prefix: "histogram_dp_attrs",
-    schema: schema::attrs32_schema_with,
     limit: Limit::Attributes,
 };
 const NUMBER_POINTS: Kind = Kind {
     ty: ArrowPayloadType::NumberDataPoints,
     prefix: "number_dps",
-    schema: schema::number_points_schema_with,
     limit: Limit::Related,
 };
 const NUMBER_DP_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::NumberDpAttrs,
     prefix: "number_dp_attrs",
-    schema: schema::attrs32_schema_with,
     limit: Limit::Attributes,
 };
 const NUMBER_DP_EXEMPLARS: Kind = Kind {
     ty: ArrowPayloadType::NumberDpExemplars,
     prefix: "number_dp_exemplars",
-    schema: schema::exemplars_schema_with,
     limit: Limit::Related,
 };
 const NUMBER_DP_EXEMPLAR_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::NumberDpExemplarAttrs,
     prefix: "number_dp_exemplar_attrs",
-    schema: schema::attrs32_schema_with,
     limit: Limit::Attributes,
 };
 const HISTOGRAM_DP_EXEMPLARS: Kind = Kind {
     ty: ArrowPayloadType::HistogramDpExemplars,
     prefix: "histogram_dp_exemplars",
-    schema: schema::exemplars_schema_with,
     limit: Limit::Related,
 };
 const HISTOGRAM_DP_EXEMPLAR_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::HistogramDpExemplarAttrs,
     prefix: "histogram_dp_exemplar_attrs",
-    schema: schema::attrs32_schema_with,
     limit: Limit::Attributes,
 };
 const EXP_HISTOGRAM_POINTS: Kind = Kind {
     ty: ArrowPayloadType::ExpHistogramDataPoints,
     prefix: "exp_histogram_dps",
-    schema: schema::exp_histogram_points_schema_with,
     limit: Limit::Related,
 };
 const EXP_HISTOGRAM_DP_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::ExpHistogramDpAttrs,
     prefix: "exp_histogram_dp_attrs",
-    schema: schema::attrs32_schema_with,
     limit: Limit::Attributes,
 };
 const EXP_HISTOGRAM_DP_EXEMPLARS: Kind = Kind {
     ty: ArrowPayloadType::ExpHistogramDpExemplars,
     prefix: "exp_histogram_dp_exemplars",
-    schema: schema::exemplars_schema_with,
     limit: Limit::Related,
 };
 const EXP_HISTOGRAM_DP_EXEMPLAR_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::ExpHistogramDpExemplarAttrs,
     prefix: "exp_histogram_dp_exemplar_attrs",
-    schema: schema::attrs32_schema_with,
     limit: Limit::Attributes,
 };
 const LOGS: Kind = Kind {
     ty: ArrowPayloadType::Logs,
     prefix: "logs",
-    schema: schema::logs_schema_with,
     limit: Limit::Main,
 };
 const LOG_ATTRS: Kind = Kind {
     ty: ArrowPayloadType::LogAttrs,
     prefix: "log_attrs",
-    schema: schema::attrs16_schema_with,
     limit: Limit::Attributes,
 };
 
@@ -603,6 +538,9 @@ impl StreamSet {
                     Limit::Related => EncodeError::RelatedRowLimit(plan.kind.ty),
                 });
             }
+            if plan.cols.iter().map(Col::body_bound).sum::<usize>() > MAX_BODY_BYTES {
+                return Err(EncodeError::PayloadTooLarge(plan.kind.ty));
+            }
             let mut dicts = Vec::new();
             plan.cols.iter().for_each(|c| c.dicts(&mut dicts));
             for (column, key, distinct) in &dicts {
@@ -613,27 +551,26 @@ impl StreamSet {
         }
         Ok(())
     }
-    fn open(&mut self, kind: &Kind, caps: &[usize]) -> Result<(), EncodeError> {
-        let schema: SchemaRef = Arc::new((kind.schema)(self.config.id_encoding));
-        let compression = match self.config.ipc_compression {
-            IpcCompression::None => None,
-            IpcCompression::Zstd => Some(arrow_ipc::CompressionType::ZSTD),
-        };
-        let options = IpcWriteOptions::try_new(IPC_ALIGNMENT, false, MetadataVersion::V5)?
-            .with_dictionary_handling(DictionaryHandling::Delta)
-            .try_with_compression(compression)?;
-        let writer = StreamWriter::try_new_with_options(Vec::new(), &schema, options)?;
-        let generation = self.next_generation;
-        self.next_generation += 1;
+    fn open(&mut self, kind: &Kind) {
+        let writer = ipc_binding::writer_new(
+            kind.ty as u64,
+            self.config.id_encoding == IdEncoding::Plain,
+            self.config.ipc_compression == IpcCompression::Zstd,
+            self.config.max_dictionary_entries as u64,
+        );
         let stream = TxStream {
-            schema_id: format!("{}:{generation}", kind.prefix),
+            schema_id: self.next_schema_id(kind),
+            writer_generation: writer.as_ref().generation(),
             writer,
-            dicts: caps.iter().map(|c| Dict::new(*c)).collect(),
         };
         if self.streams.insert(kind.ty, stream).is_some() {
             self.resets += 1;
         }
-        Ok(())
+    }
+    fn next_schema_id(&mut self, kind: &Kind) -> String {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        format!("{}:{generation}", kind.prefix)
     }
     /// Writes checked plans. Any error resets every stream.
     fn write(&mut self, plans: Vec<Plan>) -> Result<BatchArrowRecords, EncodeError> {
@@ -650,36 +587,34 @@ impl StreamSet {
                 continue;
             }
             let kind = plan.kind;
-            let (caps, fits) = {
-                let mut dicts = Vec::new();
-                plan.cols.iter().for_each(|c| c.dicts(&mut dicts));
-                let caps: Vec<usize> = dicts.iter().map(|(_, k, _)| self.dict_cap(*k)).collect();
-                let fits = self.streams.get(&kind.ty).is_some_and(|s| {
-                    s.dicts.len() == dicts.len()
-                        && s.dicts
-                            .iter()
-                            .zip(&dicts)
-                            .all(|(d, (_, _, distinct))| d.fits(distinct))
-                });
-                (caps, fits)
-            };
-            if !fits {
-                self.open(kind, &caps)?;
+            let mut cells = Cellsheet::default();
+            plan.cols.iter().for_each(|c| c.cells(&mut cells));
+            if !self.streams.contains_key(&kind.ty) {
+                self.open(kind);
             }
             let stream = self.streams.get_mut(&kind.ty).expect("opened above");
-            let schema = Arc::new((kind.schema)(self.config.id_encoding));
-            let mut dicts = stream.dicts.iter_mut();
-            let arrays = plan
-                .cols
-                .into_iter()
-                .zip(schema.fields().iter())
-                .map(|(c, f)| c.build(f, &mut dicts))
-                .collect::<Result<Vec<_>, _>>()?;
-            let batch = RecordBatch::try_new(schema, arrays)?;
-            stream.writer.write(&batch)?;
-            let record = std::mem::take(stream.writer.get_mut());
+            // A dictionary that would overflow makes the writer start the
+            // stream again, under a new schema id.
+            if !ipc_binding::writer_batch(
+                &mut stream.writer,
+                plan.rows as u64,
+                &cells.lengths,
+                &cells.bytes,
+            ) {
+                return Err(EncodeError::Ipc);
+            }
+            let record = stream.writer.as_ref().wire().to_vec();
+            let generation = stream.writer.as_ref().generation();
+            let restarted = generation != stream.writer_generation;
+            if restarted {
+                let schema_id = self.next_schema_id(kind);
+                self.resets += 1;
+                let stream = self.streams.get_mut(&kind.ty).expect("opened above");
+                stream.schema_id = schema_id;
+                stream.writer_generation = generation;
+            }
             payloads.push(ArrowPayload {
-                schema_id: stream.schema_id.clone(),
+                schema_id: self.streams[&kind.ty].schema_id.clone(),
                 r#type: kind.ty as i32,
                 record,
             });

@@ -589,6 +589,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the grammar parity check in .aspect/frontend-parity.axl",
     ),
     (
+        "vesper-loom-transport",
+        "tests/executable/loom-transport in aspect acceptance test-goldens",
+    ),
+    (
         "vesper-loom-tuf",
         "tests/executable/loom-tuf and loom-tuf-exports",
     ),
@@ -664,7 +668,16 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-tempest-replica",
         "the replica worker package in crates/vesper-tempest",
     ),
+    (
+        "vesper-unicode-tables",
+        "standalone Unicode table generator in packages/vesper-unicode-tables",
+    ),
+    ("vesper-vasm", "tests/executable/asm-1"),
     ("vesper-vault", H3_BUILDS),
+    (
+        "vesper-wasmtime",
+        "standalone Wasmtime C API bindings in packages/vesper-wasmtime",
+    ),
     ("vesper-warp", H3_BUILDS),
     ("vesper-warp-bbr", H3_BUILDS),
     ("vesper-warp-cache", WARP_HAND_RUN),

@@ -582,6 +582,106 @@ fn replay_all() -> bool {
     all_match
 }
 
+// A split ring of four descriptors at address 0, its available ring at 256 and
+// its buffers from 1024, in one region of guest memory.
+const MEM_BYTES: u64 = 4096;
+const RING_SIZE: u64 = 4;
+const AVAIL_AT: u64 = 256;
+const AVAIL_INDEX_AT: u64 = 258;
+const AVAIL_RING_AT: u64 = 260;
+const DESCRIPTOR_BYTES: u64 = 16;
+const LENGTH_AT: u64 = 8;
+const FLAGS_AT: u64 = 12;
+const NEXT_AT: u64 = 14;
+const BUFFER_AT: u64 = 1024;
+const BUFFER_BYTES: u64 = 16;
+const FLAG_NEXT: u8 = 1;
+const OUT_WORDS: u64 = 64;
+const HEAD_WORD: u64 = 0;
+const COUNT_WORD: u64 = 6;
+// The last value of the ring's 16-bit indices.
+const LAST_INDEX: u64 = 65535;
+const WORK: u64 = 64;
+
+fn put(inout mem: Slice[u8], at: u64, value: u64) {
+    let _low = mem.try_set(at, wrapping_u8(value));
+    let _high = mem.try_set(at +% 1, wrapping_u8(value >> 8));
+}
+
+// Walks a chain of two buffers that sits in the ring slot of `last_avail`.
+// The result is the number of descriptors walked, or the fault.
+fn walk(last_avail: u64, max_desc: u64, max_bytes: u64) -> Result[u64, VqFault] {
+    let mut mem = ChunkSeq::new[u8]();
+    mem.resize(MEM_BYTES, 0);
+    let slot = last_avail & (RING_SIZE -% 1);
+    put(inout mem.as_slice_mut(), AVAIL_INDEX_AT, (last_avail +% 1) & LAST_INDEX);
+    put(inout mem.as_slice_mut(), AVAIL_RING_AT +% (slot +% slot), 0);
+    for i in 0..2 {
+        let at = i *% DESCRIPTOR_BYTES;
+        put(inout mem.as_slice_mut(), at, BUFFER_AT);
+        put(inout mem.as_slice_mut(), at +% LENGTH_AT, BUFFER_BYTES);
+    }
+    put(inout mem.as_slice_mut(), FLAGS_AT, widen_u64(widen_u32(FLAG_NEXT)));
+    put(inout mem.as_slice_mut(), NEXT_AT, 1);
+    let mut regions = ChunkSeq::new[u64]();
+    regions.push(0);
+    regions.push(0);
+    regions.push(MEM_BYTES);
+    let mut busy = ChunkSeq::new[u8]();
+    busy.resize(RING_SIZE +% RING_SIZE, 0);
+    let mut walked = ChunkSeq::new[u64]();
+    walked.resize(OUT_WORDS, 0);
+    match vq_split_walk(
+        in mem.as_slice(),
+        in regions.as_slice(),
+        in busy.as_slice(),
+        0,
+        AVAIL_AT,
+        RING_SIZE,
+        last_avail,
+        0,
+        0,
+        max_desc,
+        max_bytes,
+        WORK,
+        inout walked.as_slice_mut(),
+    ) {
+        Result::Ok(_) => {
+            let head = walked.try_get(HEAD_WORD).unwrap_or(1);
+            let count = walked.try_get(COUNT_WORD).unwrap_or(0);
+            Result::Ok(head +% count)
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn walks_two(walked: Result[u64, VqFault]) -> bool {
+    match walked {
+        Result::Ok(count) => count == 2,
+        _ => false,
+    }
+}
+
+fn over_limit(walked: Result[u64, VqFault]) -> bool {
+    match walked {
+        Result::Err(VqFault::Limit) => true,
+        _ => false,
+    }
+}
+
 test {
     fn test_replay() -> bool { replay_all() }
+
+    // The available index wraps from 65535 to 0.
+    fn test_ring_index_wraps() -> bool {
+        walks_two(walk(LAST_INDEX, RING_SIZE, MEM_BYTES))
+    }
+
+    // Boundaries the recorded calls do not reach: a chain at its descriptor and
+    // byte limits passes, and one past either does not.
+    fn test_chain_limits() -> bool {
+        walks_two(walk(0, 2, BUFFER_BYTES +% BUFFER_BYTES))
+            && over_limit(walk(0, 1, MEM_BYTES))
+            && over_limit(walk(0, RING_SIZE, BUFFER_BYTES +% BUFFER_BYTES -% 1))
+    }
 }

@@ -60,6 +60,7 @@ use @vesper/sugar::driver::{
     private_sugar_imports,
     public_helper,
 };
+use @vesper/vasm::{is_assembly_path, lower};
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait_use};
 use self::codegen_policy::codegen_source_problem;
 use self::secret_prelude::append_secret_operations;
@@ -543,8 +544,8 @@ fn dep_before(in deps: Slice[DepSpec], i: u64, j: u64) -> bool {
     }
 }
 
-// The `objects` list that starts at `from` (after the `=`), as the quoted
-// paths up to its closing bracket, which may be on a later line; a `#`
+// A list of paths, such as `objects`, that starts at `from` (after the
+// `=`), as the quoted paths up to its closing bracket, which may be on a later line; a `#`
 // comment runs to the end of its line. Where the line after the bracket
 // starts.
 fn read_object_list(in text: Slice[u8], from: u64, inout objects: ChunkSeq[ChunkSeq[u8]]) -> u64 {
@@ -582,6 +583,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut deps = ChunkSeq::new[DepSpec]();
     let mut dependency_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut vsys = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut vasm = ChunkSeq::new[ChunkSeq[u8]]();
     let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
     let mut trusted = ChunkSeq::new[ChunkSeq[u8]]();
     let mut sec: u8 = 0;
@@ -620,18 +622,9 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                         pkg_name.extend(in text[a..z]);
                     }
                 } else if eq_bytes(in text[ka..kz], in "vsys".as_bytes()) {
-                    // A one-line list of quoted paths.
-                    let mut q = eq +% 1;
-                    loop {
-                        let (a, z, ok) = parse_quoted(in text, q, lz);
-                        if !ok {
-                            break;
-                        }
-                        let mut v = ChunkSeq::new[u8]();
-                        v.extend(in text[a..z]);
-                        vsys.push(sink v);
-                        q = z +% 1;
-                    }
+                    pos = read_object_list(in text, eq +% 1, inout vsys);
+                } else if eq_bytes(in text[ka..kz], in "vasm".as_bytes()) {
+                    pos = read_object_list(in text, eq +% 1, inout vasm);
                 } else if eq_bytes(in text[ka..kz], in "objects".as_bytes()) {
                     // A list of quoted paths that may span lines: up to
                     // its closing bracket, `#` comments skipped.
@@ -687,6 +680,15 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                     deps.push(sink DepSpec { name: dn, path: dp });
                 }
             }
+        }
+    }
+    // A `.vasm` file declares a library as a `.vsys` file does; the
+    // `.vsys` files come first, whichever key the manifest writes first.
+    for i in 0..vasm.len() {
+        if let Option::Some(path) = vasm.try_get(i) {
+            let mut copy = ChunkSeq::new[u8]();
+            copy.extend(in path.as_slice());
+            vsys.push(sink copy);
         }
     }
     Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted }
@@ -1217,7 +1219,15 @@ fn load_pkg_graph(
                 let rel = expand_vsys_path_wasip2(in v.as_slice());
                 let vpath = join_path(in norm.as_slice(), in rel.as_slice());
                 match try_read_file(in vpath.as_slice()) {
-                    Option::Some(t) => scan_vsys_types(in t.as_slice(), inout vsys_types),
+                    // A `.vasm` file's layouts are its library's wire
+                    // structs. One that does not lower is reported when the
+                    // library is read.
+                    Option::Some(t) => if is_assembly_path(in vpath.as_slice()) {
+                        let lowered = lower(in t.as_slice());
+                        scan_vsys_types(in lowered.text.as_slice(), inout vsys_types);
+                    } else {
+                        scan_vsys_types(in t.as_slice(), inout vsys_types);
+                    },
                     Option::None => {},
                 }
             },

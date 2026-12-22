@@ -27,6 +27,7 @@ use self::cpu::{
     ARCH_AARCH64,
     ARCH_NONE,
     ARCH_X86_64,
+    ARCH_X86_64_TARGET,
     check_target,
     cpu_function,
     cpu_words,
@@ -242,6 +243,10 @@ pub copy struct Fun {
     mapped: bool,
     // the parameter giving the mapping's length
     mapping_length: u64,
+    // an assembly function's machine code, a range of `asm_bytes`; empty for
+    // a function a library provides
+    asm_start: u64,
+    asm_len: u64,
 }
 
 // A `ParameterType`. Pointees and slice elements are a scalar (`elem_scalar`) or
@@ -372,6 +377,7 @@ pub struct S {
     sorted_ids: ChunkSeq[u32],
     work_words: ChunkSeq[u64],
     cpu_bytes: ChunkSeq[u8],
+    asm_bytes: ChunkSeq[u8],
     gen_structs: ChunkSeq[Gs],
     gen_fields: ChunkSeq[Gf],
     gen_enums: ChunkSeq[Ge],
@@ -452,6 +458,7 @@ pub fn s_new() -> S {
         sorted_ids: ChunkSeq::new[u32](),
         work_words: ChunkSeq::new[u64](),
         cpu_bytes: ChunkSeq::new[u8](),
+        asm_bytes: ChunkSeq::new[u8](),
         gen_structs: ChunkSeq::new[Gs](),
         gen_fields: ChunkSeq::new[Gf](),
         gen_enums: ChunkSeq::new[Ge](),
@@ -663,6 +670,8 @@ impl S {
                 link: NONE,
                 mapped: false,
                 mapping_length: 0,
+                asm_start: 0,
+                asm_len: 0,
             },
         }
     }
@@ -1221,6 +1230,13 @@ fn read_function(
         let marker = reader.field(in bytes);
         link = field_sym(inout reader, in bytes, inout state);
     }
+    let asm_start = state.asm_bytes.len();
+    if peek_is(in reader, in bytes, in "asm/code") {
+        let marker = reader.field(in bytes);
+        let (code_start, code_end) = reader.field(in bytes);
+        state.asm_bytes.extend(in bytes[code_start..code_end]);
+    }
+    let asm_len = state.asm_bytes.len() -% asm_start;
     state.funs.push(Fun {
         sym,
         param_start,
@@ -1234,6 +1250,8 @@ fn read_function(
         link,
         mapped,
         mapping_length,
+        asm_start,
+        asm_len,
     });
 }
 
@@ -3687,6 +3705,8 @@ pub fn body_call(
             state.gates.push(fi);
         }
         gate_name(inout state, lib_row.name, func.sym)
+    } else if func.asm_len != 0 {
+        asm_name(inout state, lib_row.name, func.sym)
     } else if func.link == NONE {
         func.sym
     } else {
@@ -3706,7 +3726,8 @@ pub fn body_call(
     // fixed one.
     let mut plain = (lib_row.handler == H_DIRECT || !func.indirect)
         && !(apple && func.has_variadic && func.indirect)
-        && (!func.mapped || (func.result.tag == VT_HANDLE && func.result.nullable));
+        && (!func.mapped || (func.result.tag == VT_HANDLE && func.result.nullable))
+        && (func.asm_len == 0 || lib_row.handler == H_DIRECT);
     let mut enums = state.take_words();
     for k in 0..func.param_count {
         let form_at = words.len();
@@ -3941,7 +3962,21 @@ pub fn body_call(
     if !func.indirect {
         let symbol = state.text[state.start(link).. state.end(link)];
         let shared = body_runtime_params(in symbol);
-        if shared != NONE64 {
+        if func.asm_len != 0 {
+            // A local leaf the emitter defines from the descriptor's code;
+            // the probe leaves it to the walk, as it does a CPU function.
+            if plain && plan_cpu {
+                let _ = words.try_set(row_start, BODY_CALL_CPU);
+                let arch = asm_arch(in state, lib_row.triple);
+                put_cpu_code(
+                    inout words,
+                    in state.asm_bytes[func.asm_start..(func.asm_start +% func.asm_len)],
+                    arch,
+                );
+            } else {
+                plain = false;
+            }
+        } else if shared != NONE64 {
             // A runtime symbol whose C signature is not the runtime's word
             // signature is called through the runtime's declaration
             // (`foreign_import`): the words, the shared parameter count and
@@ -4110,6 +4145,32 @@ fn gate_name(inout state: S, library: u32, symbol: u32) -> u32 {
     state.put_name(symbol);
     state.intern_tail(mark)
 }
+
+// The local symbol of an assembly function: its own namespace, so that it
+// cannot meet a C symbol of the same name. The library's length keeps two
+// libraries' names apart.
+fn asm_name(inout state: S, library: u32, symbol: u32) -> u32 {
+    let mark = state.r#out.len();
+    state.put(in "vesper_asm_");
+    state.put_u64(state.size(library));
+    state.put(in "_");
+    state.put_name(library);
+    state.put(in "_");
+    state.put_name(symbol);
+    state.intern_tail(mark)
+}
+
+// The `cpu::ARCH_*` of the assembly of a library for `triple`.
+fn asm_arch(in state: S, triple: u32) -> u64 {
+    let name = state.text[state.start(triple).. state.end(triple)];
+    if mentions(in name, in TRIPLE_X86_64.as_bytes()) {
+        ARCH_X86_64_TARGET
+    } else {
+        ARCH_AARCH64
+    }
+}
+
+const TRIPLE_X86_64: Str = "x86_64";
 
 const GATE_MASK_PREFIX: Str = "vesper_bridge_pkru_revoke_";
 const GATE_LINE: Str = "gate ";

@@ -1,0 +1,1124 @@
+// Snapshot fork and per-clone nonce reseeding (§37.3) through
+// `@vesper/aether-fork`. The exit status is the number of the first check that
+// does not hold, or 0.
+use @vesper/aether-fork::{
+    CloneError,
+    Forked,
+    ForkAuthority,
+    ForkClone,
+    MAX_SNAPSHOT_PAGES,
+    NONCE_BYTES,
+    PAGE_BYTES,
+    PageFill,
+    QuiescedMemory,
+    ReseedRefusal,
+    ReseededVaultEpoch,
+    RootKey,
+    Sealer,
+    SnapshotImage,
+    SnapshotRefusal,
+    SnapshotResumeTicket,
+    VMGENID_WIRE_BYTES,
+    fork_authority,
+    fork_authority_with_limit,
+    gather_clone_entropy,
+    quiesce_and_snapshot,
+    quiesced_memory,
+    root_key,
+    supplied_clone_entropy,
+};
+use @vesper-std/hash::blake3::{Digest, digest_byte};
+
+const KHZ: u32 = 2400000;
+const DEVICES: u32 = 3;
+const INSTANCE: u64 = 0x1122334455667788;
+const GENID_PAGE: u64 = 1;
+const GENID_OFFSET: u64 = 64;
+const ZERO_PAGE_INDEX: u64 = 2;
+const MEMORY_PAGES: u64 = 4;
+const DIGEST_BYTES: u64 = 32;
+const MAX_COUNTER: u64 = 0xffffffff;
+const GENERATIONS: u64 = 4;
+const CLONES_PER_GENERATION: u64 = 32;
+const NONCES_EACH: u64 = 16;
+
+fn check(inout failed: u64, holds: bool, code: u64) {
+    if !holds && failed == 0 {
+        failed = code;
+    }
+}
+
+fn filled(length: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, value);
+    bytes
+}
+
+// The bytes `first`, `first + step`, ...
+fn ramp(length: u64, first: u64, step: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    for i in 0..length {
+        bytes.push(wrapping_u8(first +% step *% i));
+    }
+    bytes
+}
+
+fn same(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut equal = true;
+    for i in 0..left.len() {
+        if left.try_get(i) != right.try_get(i) {
+            equal = false;
+        }
+    }
+    equal
+}
+
+fn every(in bytes: Slice[u8], value: u8) -> bool {
+    let mut all = true;
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) != Option::Some(value) {
+            all = false;
+        }
+    }
+    all
+}
+
+fn digest_is(digest: Digest, in expected: Slice[u8]) -> bool {
+    let mut equal = expected.len() == DIGEST_BYTES;
+    for i in 0..DIGEST_BYTES {
+        if digest_byte(digest, i) != expected.try_get(i) {
+            equal = false;
+        }
+    }
+    equal
+}
+
+fn same_digest(left: Digest, right: Digest) -> bool {
+    let mut equal = true;
+    for i in 0..DIGEST_BYTES {
+        if digest_byte(left, i) != digest_byte(right, i) {
+            equal = false;
+        }
+    }
+    equal
+}
+
+// Pages 1, 3, ... hold their index plus one; page 2 is a zero page.
+fn memory(pages: u64, genid_page: u64, genid_offset: u64) -> QuiescedMemory {
+    memory_of(pages, genid_page, genid_offset, KHZ, DEVICES)
+}
+
+// `memory` of a guest with a TSC of `khz` and `devices` MMIO devices.
+fn memory_of(
+    pages: u64,
+    genid_page: u64,
+    genid_offset: u64,
+    khz: u32,
+    devices: u32,
+) -> QuiescedMemory {
+    let mut memory = quiesced_memory(genid_page, genid_offset, khz, devices);
+    for i in 0..pages {
+        if i == ZERO_PAGE_INDEX {
+            memory.push_zero_page();
+        } else {
+            let page = filled(PAGE_BYTES, wrapping_u8(i +% 1));
+            let _ = memory.push_page(in page.as_slice());
+        }
+    }
+    memory
+}
+
+fn nonce_word(in nonce: Slice[u8], offset: u64, width: u64) -> u64 {
+    let mut word: u64 = 0;
+    let mut i = width;
+    while i > 0 {
+        i = i -% 1;
+        word = (word << 8) | widen_u64(nonce.try_get(offset +% i).unwrap_or(0));
+    }
+    word
+}
+
+// The next nonce's epoch and counter, or epoch 0 when there is none.
+fn take_nonce(inout sealer: Sealer) -> (u64, u64) {
+    let mut nonce = filled(NONCE_BYTES, 0);
+    match sealer.next_nonce(inout nonce.as_slice_mut()) {
+        Result::Ok(_) =>
+            (nonce_word(in nonce.as_slice(), 0, 8), nonce_word(in nonce.as_slice(), 8, 4)),
+        Result::Err(_) => (0, 0),
+    }
+}
+
+fn is_error(result: Result[(), CloneError], error: CloneError) -> bool {
+    match result {
+        Result::Ok(_) => false,
+        Result::Err(found) => same_error(found, error),
+    }
+}
+
+fn error_number(error: CloneError) -> u64 {
+    match error {
+        CloneError::NoPages => 1,
+        CloneError::OverBudget => 2,
+        CloneError::BadLayout => 3,
+        CloneError::OutOfSpan => 4,
+        CloneError::EpochsSpent => 5,
+        CloneError::NoncesSpent => 6,
+        CloneError::WrongTicket => 7,
+        CloneError::ReseedTwice => 8,
+        CloneError::Unreseeded => 9,
+        CloneError::OtherImage => 10,
+    }
+}
+
+fn same_error(left: CloneError, right: CloneError) -> bool {
+    error_number(left) == error_number(right)
+}
+
+fn copied(in array: [u8; 32]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](DIGEST_BYTES);
+    for byte in array {
+        bytes.push(byte);
+    }
+    bytes
+}
+
+fn copied_wire(in array: [u8; 24]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](VMGENID_WIRE_BYTES);
+    for byte in array {
+        bytes.push(byte);
+    }
+    bytes
+}
+
+// The Rust implementation's values for the root key 0, 1, ..., 31, the
+// instance above and the supplied entropy 255, 254, ..., 224.
+fn vectors(inout failed: u64) {
+    let boot_key: [u8; 32] = [
+        63, 157, 219, 217, 49, 226, 15, 214, 89, 117, 132, 135, 24, 52, 25, 114, 142, 52, 77, 90,
+        92, 63, 17, 96, 180, 91, 87, 87, 113, 225, 161, 45,
+    ];
+    let clone_key: [u8; 32] = [
+        202, 187, 26, 153, 157, 34, 81, 14, 160, 206, 217, 74, 59, 214, 212, 37, 164, 124, 215, 94,
+        241, 32, 115, 165, 130, 46, 63, 153, 22, 254, 153, 160,
+    ];
+    let wire: [u8; 24] = [
+        2, 0, 0, 0, 0, 0, 0, 0, 136, 119, 102, 85, 68, 51, 34, 17, 0, 159, 36, 0, 3, 0, 0, 0,
+    ];
+    let expected = copied(in boot_key);
+    let clone_key_bytes = copied(in clone_key);
+    let wire_bytes = copied_wire(in wire);
+    let root_bytes = ramp(32, 0, 1);
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 10),
+        Option::Some(root) => {
+            let mut authority = fork_authority(INSTANCE);
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 11),
+                Result::Ok(sealer) => {
+                    let mut sealer = sealer;
+                    check(inout failed, digest_is(sealer.key_id(), in expected.as_slice()), 12);
+                    let (epoch, counter) = take_nonce(inout sealer);
+                    check(inout failed, epoch == 1 && counter == 0, 13);
+                    let mut one = quiesced_memory(0, 8, KHZ, DEVICES);
+                    let page = filled(PAGE_BYTES, 1);
+                    check(inout failed, one.push_page(in page.as_slice()), 14);
+                    match quiesce_and_snapshot(sink sealer, sink one) {
+                        Result::Err(refusal) => {
+                            let SnapshotRefusal { error: _, sealer } = refusal;
+                            sealer.retire();
+                            check(inout failed, false, 15);
+                        },
+                        Result::Ok(image) => vector_clone(
+                            inout failed,
+                            in root,
+                            inout authority,
+                            in image,
+                            in clone_key_bytes.as_slice(),
+                            in wire_bytes.as_slice(),
+                        ),
+                    }
+                },
+            }
+            root.retire();
+        },
+    }
+}
+
+fn vector_clone(
+    inout failed: u64,
+    in root: RootKey,
+    inout authority: ForkAuthority,
+    in image: SnapshotImage,
+    in clone_key: Slice[u8],
+    in wire: Slice[u8],
+) {
+    let entropy_bytes = ramp(32, 255, 255);
+    match image.fork(inout authority) {
+        Result::Err(_) => check(inout failed, false, 16),
+        Result::Ok(forked) => {
+            let Forked { clone, ticket } = forked;
+            let mut clone = clone;
+            match supplied_clone_entropy(in entropy_bytes.as_slice()) {
+                Option::None => {
+                    ticket.abandon();
+                    check(inout failed, false, 17);
+                },
+                Option::Some(entropy) => {
+                    match ticket.reseed_after_fork(in root, inout clone, in image, sink entropy) {
+                        Result::Err(refusal) => {
+                            let ReseedRefusal { error: _, ticket } = refusal;
+                            ticket.abandon();
+                            check(inout failed, false, 18);
+                        },
+                        Result::Ok(reseeded) => {
+                            let ReseededVaultEpoch {
+                                fresh_sealer,
+                                fork_epoch_id,
+                                entropy,
+                            } = reseeded;
+                            let mut fresh = fresh_sealer;
+                            check(inout failed, fork_epoch_id == 2, 19);
+                            check(inout failed, entropy.supplied && !entropy.os, 20);
+                            check(inout failed, digest_is(fresh.key_id(), in clone_key), 21);
+                            let (epoch, counter) = take_nonce(inout fresh);
+                            check(inout failed, epoch == 2 && counter == 0, 22);
+                            let mut block = filled(VMGENID_WIRE_BYTES, 0);
+                            let read = clone.read(in image, 8, inout block.as_slice_mut());
+                            check(inout failed, is_ok(read), 23);
+                            check(inout failed, same(in block.as_slice(), in wire), 24);
+                            fresh.retire();
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn is_ok(result: Result[(), CloneError]) -> bool {
+    match result {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Clones read one image's pages until they write their own.
+fn sharing(inout failed: u64) {
+    let root_bytes = filled(32, 5);
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 30),
+        Option::Some(root) => {
+            let mut authority = fork_authority(0xfeed);
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 31),
+                Result::Ok(sealer) => {
+                    let frozen = memory(MEMORY_PAGES, GENID_PAGE, GENID_OFFSET);
+                    match quiesce_and_snapshot(sink sealer, sink frozen) {
+                        Result::Err(refusal) => {
+                            let SnapshotRefusal { error: _, sealer } = refusal;
+                            sealer.retire();
+                            check(inout failed, false, 32);
+                        },
+                        Result::Ok(image) => share_pages(inout failed, inout authority, in image),
+                    }
+                },
+            }
+            root.retire();
+        },
+    }
+}
+
+fn share_pages(inout failed: u64, inout authority: ForkAuthority, in image: SnapshotImage) {
+    check(inout failed, image.page_count() == MEMORY_PAGES, 33);
+    match image.fork(inout authority) {
+        Result::Err(_) => check(inout failed, false, 34),
+        Result::Ok(first) => {
+            let Forked { clone, ticket } = first;
+            ticket.abandon();
+            let mut a = clone;
+            match image.fork(inout authority) {
+                Result::Err(_) => check(inout failed, false, 35),
+                Result::Ok(second) => {
+                    let Forked { clone, ticket } = second;
+                    ticket.abandon();
+                    let mut b = clone;
+                    share_two(inout failed, inout a, inout b, in image);
+                },
+            }
+        },
+    }
+}
+
+fn share_two(inout failed: u64, inout a: ForkClone, inout b: ForkClone, in image: SnapshotImage) {
+    check(inout failed, a.shares_page_with(in b, in image, 0), 40);
+    check(inout failed, a.shares_page_with(in b, in image, 3), 41);
+    check(inout failed, !a.shares_page_with(in b, in image, ZERO_PAGE_INDEX), 42);
+    let hello = "hello";
+    check(inout failed, is_ok(a.write(in image, 10, in hello.as_bytes())), 43);
+    check(inout failed, !a.is_shared(0) && b.is_shared(0), 44);
+    check(inout failed, !a.shares_page_with(in b, in image, 0), 45);
+    let mut output = filled(5, 0);
+    check(inout failed, is_ok(a.read(in image, 10, inout output.as_slice_mut())), 46);
+    check(inout failed, same(in output.as_slice(), in hello.as_bytes()), 47);
+    check(inout failed, is_ok(b.read(in image, 10, inout output.as_slice_mut())), 48);
+    check(inout failed, every(in output.as_slice(), 1), 49);
+    // A write across a page boundary copies both pages, keeping the rest of
+    // each.
+    let nines = filled(4, 9);
+    let boundary = 3 *% PAGE_BYTES -% 2;
+    check(inout failed, is_ok(b.write(in image, boundary, in nines.as_slice())), 50);
+    check(inout failed, b.private_page_count() == 2, 51);
+    let mut span = filled(4, 0);
+    check(inout failed, is_ok(b.read(in image, boundary, inout span.as_slice_mut())), 52);
+    check(inout failed, every(in span.as_slice(), 9), 53);
+    let mut rest = filled(PAGE_BYTES -% 2, 0);
+    check(
+        inout failed,
+        is_ok(b.read(in image, 3 *% PAGE_BYTES +% 2, inout rest.as_slice_mut())),
+        54,
+    );
+    check(inout failed, every(in rest.as_slice(), 4), 55);
+    let mut zeroes = filled(PAGE_BYTES -% 2, 1);
+    check(inout failed, is_ok(b.read(in image, 2 *% PAGE_BYTES, inout zeroes.as_slice_mut())), 56);
+    check(inout failed, every(in zeroes.as_slice(), 0), 57);
+    let mut untouched = filled(8, 1);
+    check(
+        inout failed,
+        is_ok(a.read(in image, 2 *% PAGE_BYTES, inout untouched.as_slice_mut())),
+        58,
+    );
+    check(inout failed, every(in untouched.as_slice(), 0), 59);
+    // An out-of-range span fails before any page is copied.
+    let before = a.private_page_count();
+    let two = filled(2, 0);
+    let past = a.write(in image, MEMORY_PAGES *% PAGE_BYTES -% 1, in two.as_slice());
+    check(inout failed, is_error(past, CloneError::OutOfSpan), 60);
+    let wrapped = a.write(in image, 0xffffffffffffffff, in two.as_slice());
+    check(inout failed, is_error(wrapped, CloneError::OutOfSpan), 61);
+    check(inout failed, a.private_page_count() == before, 62);
+    other_image(inout failed, inout a, in image);
+    twin_image(inout failed, inout a, changed_memory(), 103);
+    let faster = memory_of(MEMORY_PAGES, GENID_PAGE, GENID_OFFSET, KHZ +% 1, DEVICES);
+    twin_image(inout failed, inout a, sink faster, 184);
+    let wider = memory_of(MEMORY_PAGES, GENID_PAGE, GENID_OFFSET, KHZ, DEVICES +% 1);
+    twin_image(inout failed, inout a, sink wider, 185);
+}
+
+// The memory of `sharing` with its last page changed.
+fn changed_memory() -> QuiescedMemory {
+    let mut frozen = memory(MEMORY_PAGES -% 1, GENID_PAGE, GENID_OFFSET);
+    let page = filled(PAGE_BYTES, 0x77);
+    let _ = frozen.push_page(in page.as_slice());
+    frozen
+}
+
+// A second authority with the first one's instance issues the same generation
+// ids, so only the contents of `frozen` tell the two images apart. `code` is
+// the check that fails when the clone reads the twin.
+fn twin_image(inout failed: u64, inout clone: ForkClone, sink frozen: QuiescedMemory, code: u64) {
+    let root_bytes = filled(32, 6);
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 68),
+        Option::Some(root) => {
+            let mut authority = fork_authority(0xfeed);
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 69),
+                Result::Ok(sealer) => {
+                    match quiesce_and_snapshot(sink sealer, sink frozen) {
+                        Result::Err(refusal) => {
+                            let SnapshotRefusal { error: _, sealer } = refusal;
+                            sealer.retire();
+                            check(inout failed, false, 102);
+                        },
+                        Result::Ok(twin) => {
+                            let mut output = filled(1, 0);
+                            let read = clone.read(in twin, 0, inout output.as_slice_mut());
+                            check(inout failed, is_error(read, CloneError::OtherImage), code);
+                        },
+                    }
+                },
+            }
+            root.retire();
+        },
+    }
+}
+
+// A clone refuses an image it was not forked from.
+fn other_image(inout failed: u64, inout clone: ForkClone, in image: SnapshotImage) {
+    let root_bytes = filled(32, 6);
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 63),
+        Option::Some(root) => {
+            let mut authority = fork_authority(0xbeef);
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 64),
+                Result::Ok(sealer) => {
+                    let frozen = memory(MEMORY_PAGES, GENID_PAGE, GENID_OFFSET);
+                    match quiesce_and_snapshot(sink sealer, sink frozen) {
+                        Result::Err(refusal) => {
+                            let SnapshotRefusal { error: _, sealer } = refusal;
+                            sealer.retire();
+                            check(inout failed, false, 65);
+                        },
+                        Result::Ok(other) => {
+                            let mut output = filled(1, 0);
+                            let read = clone.read(in other, 0, inout output.as_slice_mut());
+                            check(inout failed, is_error(read, CloneError::OtherImage), 66);
+                            let wrote = clone.write(in other, 0, in output.as_slice());
+                            check(inout failed, is_error(wrote, CloneError::OtherImage), 67);
+                        },
+                    }
+                },
+            }
+            root.retire();
+        },
+    }
+}
+
+fn reseeding(inout failed: u64) {
+    let root_bytes = filled(32, 7);
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 70),
+        Option::Some(root) => {
+            let mut authority = fork_authority(0xabcd);
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 71),
+                Result::Ok(sealer) => {
+                    let parent = sealer.generation();
+                    let frozen = memory(MEMORY_PAGES, GENID_PAGE, GENID_OFFSET);
+                    match quiesce_and_snapshot(sink sealer, sink frozen) {
+                        Result::Err(refusal) => {
+                            let SnapshotRefusal { error: _, sealer } = refusal;
+                            sealer.retire();
+                            check(inout failed, false, 72);
+                        },
+                        Result::Ok(image) => {
+                            let snapshot = image.snapshot_generation();
+                            check(
+                                inout failed,
+                                snapshot.lo == parent.lo && snapshot.hi == parent.hi,
+                                73,
+                            );
+                            reseed_two(inout failed, in root, inout authority, in image);
+                        },
+                    }
+                },
+            }
+            root.retire();
+        },
+    }
+}
+
+// What a reseeded clone shows: its generation block and its key.
+copy struct Reseeded {
+    lo: u64,
+    hi: u64,
+    key: Digest,
+}
+
+fn reseed_two(
+    inout failed: u64,
+    in root: RootKey,
+    inout authority: ForkAuthority,
+    in image: SnapshotImage,
+) {
+    let first = reseed_one(inout failed, in root, inout authority, in image, 1);
+    let second = reseed_one(inout failed, in root, inout authority, in image, 2);
+    match (first, second) {
+        (Option::Some(a), Option::Some(b)) => {
+            check(inout failed, a.lo != b.lo && a.hi == b.hi, 90);
+            check(inout failed, !same_digest(a.key, b.key), 91);
+        },
+        _ => check(inout failed, false, 92),
+    }
+}
+
+fn reseed_one(
+    inout failed: u64,
+    in root: RootKey,
+    inout authority: ForkAuthority,
+    in image: SnapshotImage,
+    supplied: u8,
+) -> Option[Reseeded] {
+    match image.fork(inout authority) {
+        Result::Err(_) => {
+            check(inout failed, false, 74);
+            Option::None
+        },
+        Result::Ok(forked) => {
+            let Forked { clone, ticket } = forked;
+            let mut clone = clone;
+            check(inout failed, !clone.is_reseeded(), 75);
+            let mut page = filled(PAGE_BYTES, 0x5a);
+            match clone.fill(in image, 0, inout page.as_slice_mut()) {
+                Result::Ok(_) => check(inout failed, false, 76),
+                Result::Err(error) =>
+                    check(inout failed, same_error(error, CloneError::Unreseeded), 77),
+            }
+            check(inout failed, every(in page.as_slice(), 0x5a), 78);
+            let generation = ticket.generation();
+            let epoch = ticket.fork_epoch_id();
+            let parent = image.snapshot_generation();
+            check(inout failed, generation.lo != parent.lo && epoch == generation.lo, 79);
+            let entropy_bytes = filled(32, supplied);
+            match supplied_clone_entropy(in entropy_bytes.as_slice()) {
+                Option::None => {
+                    ticket.abandon();
+                    check(inout failed, false, 80);
+                    Option::None
+                },
+                Option::Some(entropy) =>
+                    match ticket.reseed_after_fork(in root, inout clone, in image, sink entropy)
+                {
+                    Result::Err(refusal) => {
+                        let ReseedRefusal { error: _, ticket } = refusal;
+                        ticket.abandon();
+                        check(inout failed, false, 81);
+                        Option::None
+                    },
+                    Result::Ok(reseeded) => {
+                        let ReseededVaultEpoch {
+                            fresh_sealer,
+                            fork_epoch_id,
+                            entropy: _,
+                        } = reseeded;
+                        check(inout failed, clone.is_reseeded(), 82);
+                        check(inout failed, fork_epoch_id == generation.lo, 83);
+                        let found = generation_block(
+                            inout failed,
+                            in clone,
+                            in image,
+                            fresh_sealer.key_id(),
+                        );
+                        fresh_sealer.retire();
+                        check(inout failed, clone.private_page_count() == 1, 85);
+                        check(inout failed, !clone.is_shared(GENID_PAGE), 86);
+                        check_fills(inout failed, in clone, in image);
+                        found
+                    },
+                },
+            }
+        },
+    }
+}
+
+fn generation_block(
+    inout failed: u64,
+    in clone: ForkClone,
+    in image: SnapshotImage,
+    key: Digest,
+) -> Option[Reseeded] {
+    match clone.read_genid(in image) {
+        Result::Err(_) => {
+            check(inout failed, false, 84);
+            Option::None
+        },
+        Result::Ok(wire) => {
+            let generation = clone.generation();
+            check(
+                inout failed,
+                wire.vm_gen_lo == generation.lo
+                    && wire.vm_gen_hi == 0xabcd
+                    && wire.host_tsc_khz == KHZ
+                    && wire.virtio_mmio_count == DEVICES,
+                87,
+            );
+            Option::Some(Reseeded { lo: wire.vm_gen_lo, hi: wire.vm_gen_hi, key: key })
+        },
+    }
+}
+
+// A reseeded clone's pages: a zero page is left to the caller's zero mapping,
+// every other page is copied out as the clone sees it.
+fn check_fills(inout failed: u64, in clone: ForkClone, in image: SnapshotImage) {
+    let mut page = filled(PAGE_BYTES, 0x5a);
+    match clone.fill(in image, ZERO_PAGE_INDEX, inout page.as_slice_mut()) {
+        Result::Ok(PageFill::Zero) => (),
+        _ => check(inout failed, false, 93),
+    }
+    check(inout failed, every(in page.as_slice(), 0x5a), 94);
+    match clone.fill(in image, 0, inout page.as_slice_mut()) {
+        Result::Ok(PageFill::Copied) => (),
+        _ => check(inout failed, false, 95),
+    }
+    check(inout failed, every(in page.as_slice(), 1), 96);
+    match clone.fill(in image, GENID_PAGE, inout page.as_slice_mut()) {
+        Result::Ok(PageFill::Copied) => (),
+        _ => check(inout failed, false, 97),
+    }
+    check(inout failed, page.try_get(0) == Option::Some(2), 98);
+    let epoch_byte = wrapping_u8(clone.generation().lo);
+    check(inout failed, page.try_get(GENID_OFFSET) == Option::Some(epoch_byte), 99);
+    match clone.fill(in image, MEMORY_PAGES, inout page.as_slice_mut()) {
+        Result::Err(error) => check(inout failed, same_error(error, CloneError::OutOfSpan), 100),
+        Result::Ok(_) => check(inout failed, false, 101),
+    }
+    // A buffer that cannot hold a page is refused, whether the page is the
+    // clone's own or the snapshot's.
+    let mut short = filled(PAGE_BYTES -% 1, 0);
+    match clone.fill(in image, GENID_PAGE, inout short.as_slice_mut()) {
+        Result::Err(error) => check(inout failed, same_error(error, CloneError::OutOfSpan), 104),
+        Result::Ok(_) => check(inout failed, false, 105),
+    }
+    match clone.fill(in image, 0, inout short.as_slice_mut()) {
+        Result::Err(error) => check(inout failed, same_error(error, CloneError::OutOfSpan), 106),
+        Result::Ok(_) => check(inout failed, false, 107),
+    }
+}
+
+// No two sealers of one authority, the booted VM and every clone of every
+// generation, emit the same nonce or hold the same key.
+fn nonces(inout failed: u64) eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let root_bytes = filled(32, 9);
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 110),
+        Option::Some(root) => {
+            let mut authority = fork_authority(1);
+            let mut epochs = ChunkSeq::with_capacity[u64](0);
+            let mut counters = ChunkSeq::with_capacity[u64](0);
+            let mut keys = ChunkSeq::with_capacity[Digest](0);
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 111),
+                Result::Ok(sealer) => generations(
+                    inout failed,
+                    in root,
+                    inout authority,
+                    sink sealer,
+                    inout epochs,
+                    inout counters,
+                    inout keys,
+                ),
+            }
+            let expected = NONCES_EACH *% GENERATIONS *% (CLONES_PER_GENERATION +% 1);
+            check(inout failed, epochs.len() == expected, 115);
+            let mut repeated = false;
+            for i in 0..epochs.len() {
+                for j in (i +% 1)..epochs.len() {
+                    if epochs.try_get(i) == epochs.try_get(j)
+                        && counters.try_get(i) == counters.try_get(j)
+                    {
+                        repeated = true;
+                    }
+                }
+            }
+            check(inout failed, !repeated, 116);
+            check(inout failed, keys.len() == 1 +% GENERATIONS *% CLONES_PER_GENERATION, 117);
+            let mut shared = false;
+            for i in 0..keys.len() {
+                for j in (i +% 1)..keys.len() {
+                    match (keys.try_get(i), keys.try_get(j)) {
+                        (Option::Some(a), Option::Some(b)) => {
+                            if same_digest(a, b) {
+                                shared = true;
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            check(inout failed, !shared, 118);
+            root.retire();
+        },
+    }
+}
+
+fn emit(inout sealer: Sealer, inout epochs: ChunkSeq[u64], inout counters: ChunkSeq[u64]) {
+    for _ in 0..NONCES_EACH {
+        let (epoch, counter) = take_nonce(inout sealer);
+        epochs.push(epoch);
+        counters.push(counter);
+    }
+}
+
+fn generations(
+    inout failed: u64,
+    in root: RootKey,
+    inout authority: ForkAuthority,
+    sink first: Sealer,
+    inout epochs: ChunkSeq[u64],
+    inout counters: ChunkSeq[u64],
+    inout keys: ChunkSeq[Digest],
+) eff [Ffi[StdCpu], Ffi[StdFs]] {
+    keys.push(first.key_id());
+    let mut running = first;
+    emit(inout running, inout epochs, inout counters);
+    let frozen = memory(3, GENID_PAGE, GENID_OFFSET);
+    match quiesce_and_snapshot(sink running, sink frozen) {
+        Result::Err(refusal) => {
+            let SnapshotRefusal { error: _, sealer } = refusal;
+            sealer.retire();
+            check(inout failed, false, 112);
+        },
+        Result::Ok(image) => {
+            let mut image = image;
+            for generation in 0..GENERATIONS {
+                for clone_index in 0..CLONES_PER_GENERATION {
+                    match image.fork(inout authority) {
+                        Result::Err(_) => check(inout failed, false, 113),
+                        Result::Ok(forked) => {
+                            let Forked { clone, ticket } = forked;
+                            let mut clone = clone;
+                            match gather_clone_entropy() {
+                                Option::None => {
+                                    ticket.abandon();
+                                    check(inout failed, false, 114);
+                                },
+                                Option::Some(entropy) =>
+                                    match ticket.reseed_after_fork(
+                                        in root,
+                                        inout clone,
+                                        in image,
+                                        sink entropy,
+                                    )
+                                {
+                                    Result::Err(refusal) => {
+                                        let ReseedRefusal { error: _, ticket } = refusal;
+                                        ticket.abandon();
+                                        check(inout failed, false, 119);
+                                    },
+                                    Result::Ok(reseeded) => {
+                                        let ReseededVaultEpoch {
+                                            fresh_sealer,
+                                            fork_epoch_id: _,
+                                            entropy: _,
+                                        } = reseeded;
+                                        let mut fresh = fresh_sealer;
+                                        keys.push(fresh.key_id());
+                                        emit(inout fresh, inout epochs, inout counters);
+                                        // The last clone keeps running and is
+                                        // snapshotted for the next generation.
+                                        if clone_index +% 1 == CLONES_PER_GENERATION {
+                                            if generation +% 1 < GENERATIONS {
+                                                emit(inout fresh, inout epochs, inout counters);
+                                            }
+                                            let next = memory(3, GENID_PAGE, GENID_OFFSET);
+                                            match quiesce_and_snapshot(sink fresh, sink next) {
+                                                Result::Ok(frozen) => {
+                                                    image = frozen;
+                                                },
+                                                Result::Err(refusal) => {
+                                                    let SnapshotRefusal {
+                                                        error: _,
+                                                        sealer,
+                                                    } = refusal;
+                                                    sealer.retire();
+                                                    check(inout failed, false, 120);
+                                                },
+                                            }
+                                        } else {
+                                            fresh.retire();
+                                        }
+                                    },
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn tickets(inout failed: u64) {
+    let root_bytes = filled(32, 1);
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 130),
+        Option::Some(root) => {
+            let mut authority = fork_authority_with_limit(2, 3);
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 131),
+                Result::Ok(sealer) => {
+                    let frozen = memory(MEMORY_PAGES, GENID_PAGE, GENID_OFFSET);
+                    match quiesce_and_snapshot(sink sealer, sink frozen) {
+                        Result::Err(refusal) => {
+                            let SnapshotRefusal { error: _, sealer } = refusal;
+                            sealer.retire();
+                            check(inout failed, false, 132);
+                        },
+                        Result::Ok(image) =>
+                            ticket_pair(inout failed, in root, inout authority, in image),
+                    }
+                },
+            }
+            root.retire();
+        },
+    }
+}
+
+fn ticket_pair(
+    inout failed: u64,
+    in root: RootKey,
+    inout authority: ForkAuthority,
+    in image: SnapshotImage,
+) {
+    match image.fork(inout authority) {
+        Result::Err(_) => check(inout failed, false, 133),
+        Result::Ok(first) => {
+            let Forked { clone, ticket } = first;
+            let mut a = clone;
+            let ta = ticket;
+            match image.issue_ticket(inout authority) {
+                Result::Err(_) => check(inout failed, false, 134),
+                Result::Ok(tb) => {
+                    match image.fork(inout authority) {
+                        Result::Err(error) =>
+                            check(inout failed, same_error(error, CloneError::EpochsSpent), 135),
+                        Result::Ok(extra) => {
+                            let Forked { clone: _, ticket } = extra;
+                            ticket.abandon();
+                            check(inout failed, false, 136);
+                        },
+                    }
+                    match authority.boot_sealer(in root) {
+                        Result::Err(error) =>
+                            check(inout failed, same_error(error, CloneError::EpochsSpent), 137),
+                        Result::Ok(sealer) => {
+                            sealer.retire();
+                            check(inout failed, false, 138);
+                        },
+                    }
+                    wrong_ticket(inout failed, in root, inout a, in image, sink tb);
+                },
+            }
+            accept_ticket(inout failed, in root, inout a, in image, sink ta);
+        },
+    }
+}
+
+// Another clone's ticket is handed back unconsumed.
+fn wrong_ticket(
+    inout failed: u64,
+    in root: RootKey,
+    inout clone: ForkClone,
+    in image: SnapshotImage,
+    sink ticket: SnapshotResumeTicket,
+) {
+    let entropy_bytes = filled(32, 3);
+    match supplied_clone_entropy(in entropy_bytes.as_slice()) {
+        Option::None => {
+            ticket.abandon();
+            check(inout failed, false, 139);
+        },
+        Option::Some(entropy) => {
+            let epoch = ticket.fork_epoch_id();
+            match ticket.reseed_after_fork(in root, inout clone, in image, sink entropy) {
+                Result::Err(refusal) => {
+                    let ReseedRefusal { error, ticket } = refusal;
+                    check(inout failed, same_error(error, CloneError::WrongTicket), 140);
+                    check(inout failed, ticket.fork_epoch_id() == epoch, 141);
+                    check(inout failed, !clone.is_reseeded(), 142);
+                    ticket.abandon();
+                },
+                Result::Ok(reseeded) => {
+                    let ReseededVaultEpoch {
+                        fresh_sealer,
+                        fork_epoch_id: _,
+                        entropy: _,
+                    } = reseeded;
+                    fresh_sealer.retire();
+                    check(inout failed, false, 143);
+                },
+            }
+        },
+    }
+}
+
+fn accept_ticket(
+    inout failed: u64,
+    in root: RootKey,
+    inout clone: ForkClone,
+    in image: SnapshotImage,
+    sink ticket: SnapshotResumeTicket,
+) {
+    let entropy_bytes = filled(32, 4);
+    match supplied_clone_entropy(in entropy_bytes.as_slice()) {
+        Option::None => {
+            ticket.abandon();
+            check(inout failed, false, 144);
+        },
+        Option::Some(entropy) =>
+            match ticket.reseed_after_fork(in root, inout clone, in image, sink entropy)
+        {
+            Result::Err(refusal) => {
+                let ReseedRefusal { error: _, ticket } = refusal;
+                ticket.abandon();
+                check(inout failed, false, 145);
+            },
+            Result::Ok(reseeded) => {
+                let ReseededVaultEpoch { fresh_sealer, fork_epoch_id: _, entropy: _ } = reseeded;
+                fresh_sealer.retire();
+                check(inout failed, clone.is_reseeded(), 146);
+            },
+        },
+    }
+}
+
+// A malformed layout hands the sealer back unconsumed.
+fn layouts(inout failed: u64) {
+    let root_bytes = filled(32, 2);
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 150),
+        Option::Some(root) => {
+            let mut authority = fork_authority(3);
+            let past_end = PAGE_BYTES -% VMGENID_WIRE_BYTES +% 1;
+            refused(
+                inout failed,
+                in root,
+                inout authority,
+                memory(0, 1, 64),
+                CloneError::NoPages,
+                151,
+            );
+            refused(
+                inout failed,
+                in root,
+                inout authority,
+                memory(1, 1, 64),
+                CloneError::BadLayout,
+                154,
+            );
+            refused(
+                inout failed,
+                in root,
+                inout authority,
+                memory(2, 0, past_end),
+                CloneError::BadLayout,
+                157,
+            );
+            refused(
+                inout failed,
+                in root,
+                inout authority,
+                memory(2, 0, 0xffffffffffffffff),
+                CloneError::BadLayout,
+                160,
+            );
+            let mut huge = quiesced_memory(0, 0, KHZ, DEVICES);
+            for _ in 0..(MAX_SNAPSHOT_PAGES +% 1) {
+                huge.push_zero_page();
+            }
+            refused(inout failed, in root, inout authority, sink huge, CloneError::OverBudget, 163);
+            let mut short = quiesced_memory(0, 0, KHZ, DEVICES);
+            let partial = filled(PAGE_BYTES -% 1, 0);
+            check(inout failed, !short.push_page(in partial.as_slice()), 166);
+            refused(inout failed, in root, inout authority, sink short, CloneError::NoPages, 167);
+            root.retire();
+        },
+    }
+}
+
+fn refused(
+    inout failed: u64,
+    in root: RootKey,
+    inout authority: ForkAuthority,
+    sink frozen: QuiescedMemory,
+    expected: CloneError,
+    code: u64,
+) {
+    match authority.boot_sealer(in root) {
+        Result::Err(_) => check(inout failed, false, code),
+        Result::Ok(sealer) => {
+            let epoch = sealer.fork_epoch_id();
+            match quiesce_and_snapshot(sink sealer, sink frozen) {
+                Result::Ok(_) => check(inout failed, false, code +% 1),
+                Result::Err(refusal) => {
+                    let SnapshotRefusal { error, sealer } = refusal;
+                    check(
+                        inout failed,
+                        same_error(error, expected) && sealer.fork_epoch_id() == epoch,
+                        code +% 2,
+                    );
+                    sealer.retire();
+                },
+            }
+        },
+    }
+}
+
+// An epoch has `NONCES_PER_EPOCH` nonces, and then none.
+fn exhaustion(inout failed: u64) {
+    let root_bytes = filled(32, 1);
+    let short = filled(31, 1);
+    match root_key(in short.as_slice()) {
+        Option::Some(root) => {
+            root.retire();
+            check(inout failed, false, 170);
+        },
+        Option::None => (),
+    }
+    match supplied_clone_entropy(in short.as_slice()) {
+        Option::Some(entropy) => {
+            entropy.discard();
+            check(inout failed, false, 171);
+        },
+        Option::None => (),
+    }
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 172),
+        Option::Some(root) => {
+            let mut authority = fork_authority(9);
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 173),
+                Result::Ok(sealer) => {
+                    let mut sealer = sealer;
+                    let mut narrow = filled(NONCE_BYTES -% 1, 0xa5);
+                    let refused = sealer.next_nonce(inout narrow.as_slice_mut());
+                    check(inout failed, is_error(refused, CloneError::OutOfSpan), 174);
+                    check(inout failed, every(in narrow.as_slice(), 0xa5), 175);
+                    sealer.burn_nonces(MAX_COUNTER -% 1);
+                    let (_, second_last) = take_nonce(inout sealer);
+                    check(inout failed, second_last == MAX_COUNTER -% 1, 176);
+                    let (_, last) = take_nonce(inout sealer);
+                    check(inout failed, last == MAX_COUNTER, 177);
+                    let mut nonce = filled(NONCE_BYTES, 0);
+                    let spent = sealer.next_nonce(inout nonce.as_slice_mut());
+                    check(inout failed, is_error(spent, CloneError::NoncesSpent), 178);
+                    sealer.burn_nonces(0xffffffffffffffff);
+                    let still = sealer.next_nonce(inout nonce.as_slice_mut());
+                    check(inout failed, is_error(still, CloneError::NoncesSpent), 179);
+                    sealer.retire();
+                },
+            }
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 182),
+                Result::Ok(sealer) => {
+                    // Burning past the end of the epoch spends every nonce.
+                    let mut sealer = sealer;
+                    sealer.burn_nonces(0xffffffffffffffff);
+                    let (epoch, _) = take_nonce(inout sealer);
+                    check(inout failed, epoch == 0, 183);
+                    sealer.retire();
+                },
+            }
+            root.retire();
+        },
+    }
+}
+
+// The sources a gather reports on a host that has an operating system generator.
+fn gathered(inout failed: u64) eff [Ffi[StdCpu], Ffi[StdFs]] {
+    match gather_clone_entropy() {
+        Option::None => check(inout failed, false, 180),
+        Option::Some(entropy) => {
+            let sources = entropy.sources();
+            check(inout failed, sources.os && !sources.supplied, 181);
+            entropy.discard();
+        },
+    }
+}
+
+fn main() -> i64 eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut failed: u64 = 0;
+    vectors(inout failed);
+    sharing(inout failed);
+    reseeding(inout failed);
+    nonces(inout failed);
+    tickets(inout failed);
+    layouts(inout failed);
+    exhaustion(inout failed);
+    gathered(inout failed);
+    widen_i64(wrapping_u32(failed))
+}

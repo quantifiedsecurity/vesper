@@ -1061,6 +1061,62 @@ fn replay_all() -> bool {
     all_match
 }
 
+// The KVM host and the region limit of the boundary tests.
+const HOST_SLOTS: u32 = 4;
+const HOST_GUEST_BITS: u8 = 36;
+const PAGE: u64 = 4096;
+const PLAN_REGION_LIMIT: u64 = 4096;
+// The first bit that is no KVM memory flag.
+const UNKNOWN_FLAG: u32 = 4;
+
+// The verdict on a plan of one well formed region but for its slot and flags.
+fn one_region(slot: u32, flags: u32) -> Option[SlotError] {
+    let mut regions = ChunkSeq::new[PlannedRegion]();
+    regions.push(
+        PlannedRegion {
+            slot,
+            flags,
+            guest_phys_addr: PAGE,
+            memory_size: PAGE,
+            userspace_addr: PAGE,
+        },
+    );
+    slot_plan_verify(
+        in regions.as_slice(),
+        KvmHostLimits {
+            max_slots: HOST_SLOTS,
+            readonly_mem: true,
+            guest_phys_bits: HOST_GUEST_BITS,
+        },
+    )
+}
+
 test {
     fn test_replay() -> bool { replay_all() }
+
+    // Boundaries the recorded calls do not reach: the slot one past the host's
+    // last, a flag KVM does not have, and one region past the plan limit.
+    fn test_slot_plan_limits() -> bool {
+        let last = match one_region(HOST_SLOTS -% 1, 0) {
+            Option::None => true,
+            _ => false,
+        };
+        let past = match one_region(HOST_SLOTS, 0) {
+            Option::Some(SlotError::SlotIdOutOfRange { slot: _, max: _ }) => true,
+            _ => false,
+        };
+        let flag = match one_region(0, UNKNOWN_FLAG) {
+            Option::Some(SlotError::UnknownFlags { slot: _, flags: _ }) => true,
+            _ => false,
+        };
+        let full = match slot_plan_count(PLAN_REGION_LIMIT) {
+            Option::None => true,
+            _ => false,
+        };
+        let over = match slot_plan_count(PLAN_REGION_LIMIT +% 1) {
+            Option::Some(SlotError::TooManyRegions { count: _, max: _ }) => true,
+            _ => false,
+        };
+        last && past && flag && full && over
+    }
 }

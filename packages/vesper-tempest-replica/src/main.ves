@@ -3,27 +3,24 @@
 // its Chorus log in DIR/chorus and its Quarry store in DIR/quarry, tells the
 // coordinator how it started and serves requests until `Shutdown`.
 //
-// The requests that read or write Quarry tables (`Apply`, `CutWal`,
-// `BeginRead`, `FinishRead`, `Inspect`) end the process with an error: the
-// store's transaction front is not part of this package yet, and a node
-// started on a directory that already holds a Chorus log is refused for the
-// same reason (the applied prefix comes from the Quarry rows).
+// A planned cut of the Quarry WAL (`CutWal`) ends the process with the code
+// the coordinator reads: 73, or 74 when the cut left older bytes behind it.
 use @vesper-std/env::{var_at_bytes, var_bytes, var_count};
 use @vesper-std/fs::{IoError, process_id, write_stderr};
-use @vesper/chorus-durable::open as open_log;
+use @vesper/chorus-durable::{Entry, open as open_log};
 use @vesper/quarry-device::{device_of_fs, open as open_device};
-use @vesper/quarry-store::{limits_default, store_open};
+use @vesper/quarry-store::{Opened, limits_default, store_open};
 use @vesper/quarry-store-log::LogTail;
 use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, same};
 use self::channel::send;
-use self::fail::{WorkerError, fault, fault_with};
+use self::fail::{EXIT_FAILED, WorkerError, fault, fault_with};
 use self::json::{Tail, hello_reply};
 use self::node::{recover_node, storage_fault};
 use self::os::{close_fd, connect_loopback};
+use self::tables::{Tables, create_table, read_values, tables};
 use self::worker::serve;
 
 const EXIT_OK: u64 = 0;
-const EXIT_FAILED: u64 = 1;
 const LINE_FEED: u8 = 10;
 const PATH_SEPARATOR: u8 = 47;
 const ARGUMENTS: u64 = 5;
@@ -82,6 +79,21 @@ fn tail_of(tail: LogTail, incomplete: u64) -> Tail {
     }
 }
 
+// The rows must be the commands of the first entries of the log.
+fn require_prefix(in values: Slice[u64], in log: Slice[Entry]) -> Result[bool, WorkerError] {
+    let mut matched = values.len() <= log.len();
+    for i in 0..values.len() {
+        let entry = log.try_get(i).unwrap_or(Entry { term: 0, cmd: 0 });
+        if values.try_get(i).unwrap_or(0) != entry.cmd {
+            matched = false;
+        }
+    }
+    if !matched {
+        return Result::Err(fault(in "recovered Quarry state is not a prefix of Chorus"));
+    }
+    Result::Ok(true)
+}
+
 fn run(in args: Arguments) -> Result[bool, WorkerError]
     eff [Ffi[ReplicaOs], Ffi[DurableOs], Ffi[QuarryOs], Ffi[StdFs]] {
     if argument_count(in args) != ARGUMENTS {
@@ -114,18 +126,24 @@ fn start(fd: i32, id: u64, nodes: u64, in directory: Slice[u8]) -> Result[bool, 
         Result::Ok(d) => d,
         Result::Err(_) => return Result::Err(fault(in "cannot open the Quarry device")),
     };
-    let mut opened = store_open(device_of_fs(sink device), limits_default(), id);
-    if !opened.ok {
-        return Result::Err(fault_with(in "Quarry open: ", in opened.error.message.as_slice()));
+    let Opened { store, ok, error, report } = store_open(
+        device_of_fs(sink device),
+        limits_default(),
+        id,
+    );
+    if !ok {
+        return Result::Err(fault_with(in "Quarry open: ", in error.message.as_slice()));
     }
-    if !opened.report.created && !opened_log.log.persisted.log.is_empty() {
-        return Result::Err(fault(in "restart needs the applied prefix of the Quarry rows"));
+    let mut t = tables(sink store);
+    if report.created {
+        create_table(inout t)?;
     }
-    let tail = tail_of(opened.report.tail, opened.report.incomplete);
-    let created = opened.report.created;
-    let mut node = recover_node(sink opened_log.log, nodes, id, 0)?;
-    send(fd, in hello_reply(widen_u64(process_id()), created, tail).as_slice())?;
-    serve(inout node, inout opened.store, fd)
+    let tail = tail_of(report.tail, report.incomplete);
+    let values = read_values(inout t)?;
+    require_prefix(in values.as_slice(), in opened_log.log.persisted.log.as_slice())?;
+    let mut node = recover_node(sink opened_log.log, nodes, id, values.len())?;
+    send(fd, in hello_reply(widen_u64(process_id()), report.created, tail).as_slice())?;
+    serve(inout node, inout t, fd)
 }
 
 pub fn main() -> u64 eff [Ffi[ReplicaOs], Ffi[DurableOs], Ffi[QuarryOs], Ffi[StdFs], Ffi[StdEnv]] {
@@ -133,8 +151,10 @@ pub fn main() -> u64 eff [Ffi[ReplicaOs], Ffi[DurableOs], Ffi[QuarryOs], Ffi[Std
     match run(in args) {
         Result::Ok(_) => EXIT_OK,
         Result::Err(e) => {
-            complain(in e.text.as_slice());
-            EXIT_FAILED
+            if !e.text.is_empty() {
+                complain(in e.text.as_slice());
+            }
+            e.code
         },
     }
 }

@@ -81,7 +81,11 @@ transports' trait glue. [`vesper/warp`](vesper/warp/README.md) holds
   damaged frames and rebuilds on three replicas of each and requires equal
   results, terms, votes, commit indexes and logs.
 - `rdma::RdmaFabric` models region registration and `InFlightRdmaWrite`
-  leases that keep the source buffer immutable until the completion.
+  leases that keep the source buffer immutable until the completion. The
+  module `rdma` of `@vesper/chorus` (`vesper/src/rdma.ves`) is the same model
+  in Vesper, where a region and a lease are `linear`, so abandoning one takes
+  an explicit call. `tests/executable/chorus-rdma` replays recorded answers
+  of the Rust model against it.
 
 ```rust
 use vesper_chorus::{parse_choreography, project};

@@ -12,7 +12,9 @@ use @vesper/aether-block::{
     blk_device_features,
     blk_request,
     blk_set_queues,
+    blk_span,
     blk_state_new,
+    blk_validate_discard_or_zero,
 };
 use @vesper-test/golden::{
     Call,
@@ -441,6 +443,49 @@ fn replay_all() -> bool {
     all_match
 }
 
+// One sector, and a disk of two.
+const SECTOR: u64 = 512;
+const DISK: u64 = 1024;
+// A discard or write-zeroes segment: sector (8 bytes), count (4), flags (4).
+const SEGMENT_BYTES: u64 = 16;
+const SEGMENT_COUNT_AT: u64 = 8;
+const SEGMENT_FLAGS_AT: u64 = 12;
+const UNMAP: u8 = 1;
+const STATUS_OK: u8 = 0;
+const STATUS_UNSUPPORTED: u8 = 2;
+// Sectors in the segment of the flag test, and the disk that holds them.
+const SEGMENT_SECTORS: u8 = 8;
+const LARGE_DISK: u64 = 1048576;
+
+// The status of a one-segment request with the unmap flag set.
+fn unmap_status(discard: bool) -> u8 {
+    let mut payload = ChunkSeq::new[u8]();
+    payload.resize(SEGMENT_BYTES, 0);
+    let _count = payload.try_set(SEGMENT_COUNT_AT, SEGMENT_SECTORS);
+    let _flags = payload.try_set(SEGMENT_FLAGS_AT, UNMAP);
+    let mut spans = ChunkSeq::new[u64]();
+    spans.resize(SEGMENT_BYTES, 0);
+    let (status, _) = blk_validate_discard_or_zero(
+        LARGE_DISK,
+        false,
+        in payload.as_slice(),
+        0,
+        discard,
+        inout spans.as_slice_mut(),
+    );
+    status
+}
+
 test {
     fn test_replay() -> bool { replay_all() }
+
+    // Boundaries the recorded calls do not reach: part of a sector, a sector
+    // past the disk, and the unmap flag, which only write-zeroes takes.
+    fn test_block_boundaries() -> bool {
+        blk_span(DISK, 1, SECTOR) == Option::Some((SECTOR, DISK))
+            && blk_span(DISK, 0, SECTOR +% 1) == Option::None
+            && blk_span(DISK, 1, DISK) == Option::None
+            && unmap_status(true) == STATUS_UNSUPPORTED
+            && unmap_status(false) == STATUS_OK
+    }
 }

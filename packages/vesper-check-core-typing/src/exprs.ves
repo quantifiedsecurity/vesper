@@ -4690,13 +4690,78 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     }
     if !borrowed && element_chain(in ck, e) && mode(in ck, field_ty) != TyMode::Copy {
         // A non-copy field read out of an element that stays in its sequence.
-        ck.skip = true;
-        return hole;
+        // Keeping the value would free its buffer twice; a view owns none.
+        if takes_value(in ck, e) && !is_str(in ck, field_ty) && !is_slice(in ck, field_ty) {
+            // The type stands, so the uses of the value add no rows.
+            error(inout ck, ELEMENT_FIELD_MOVE, ex.start, ex.end);
+        } else {
+            ck.skip = true;
+            return hole;
+        }
     }
     let checked_result = field_ty;
     return_vector[u32](inout ck.work.ids, sink path);
     return_vector[u32](inout ck.work.ids, sink step);
     checked_result
+}
+
+const ELEMENT_FIELD_MOVE: Str = "E0305 cannot move a non-copy field out of a sequence element; borrow it in place (`f(in s[i].field)`, `match s.try_get(i) { .. }`) or take the element with pop";
+
+// Whether the construct around `e` takes its value: a binding, a result, a
+// stored or `sink` value, a constructor's operand, or the subject of a `match`,
+// which the native build drops when it ends. A place that is only read or
+// compared is not listed.
+pub fn takes_value(in ck: Ck, e: u32) -> bool {
+    for i in 0..ck.exs.len() {
+        let parent = ck.ex(n32(i));
+        if parent.kind == E_RETURN {
+            if parent.y != 0 && parent.x == e {
+                return true;
+            }
+        } else if parent.kind == E_ASSIGN {
+            if parent.z == e {
+                return true;
+            }
+        } else if parent.kind == E_BLOCK {
+            if parent.x == e {
+                return true;
+            }
+            for j in 0..w(parent.n) {
+                if let Option::Some(stmt) = ck.stmts.try_get(add(w(parent.a), j)) {
+                    if stmt.is_let && stmt.value == e {
+                        return true;
+                    }
+                }
+            }
+        } else if parent.kind == E_TUPLE || parent.kind == E_STRUCT {
+            for j in 0..w(parent.n) {
+                if ck.kid(add(w(parent.a), j)) == e {
+                    return true;
+                }
+            }
+        } else if parent.kind == E_MATCH {
+            if parent.x == e && parent.y != MATCH_WRITABLE_FLAG {
+                return true;
+            }
+            for j in 0..w(parent.n) {
+                if let Option::Some(arm) = ck.arms.try_get(add(w(parent.a), j)) {
+                    if arm.body == e {
+                        return true;
+                    }
+                }
+            }
+        } else if parent.kind == E_CALL {
+            let callee = ck.ex(parent.x);
+            let builds = callee.kind == E_NAME && ctor_of(in ck, callee.y, callee.z) != NONE64;
+            for j in 0..w(parent.n) {
+                let arg = actual_arg(in ck, parent, j);
+                if arg.expr == e && (builds || arg.explicit && arg.pass == P_SINK) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 // `expr` of a path the caller only borrows (a receiver, an `in` or `inout`

@@ -27,6 +27,10 @@ const NO_HANDLE: i32 = -1;
 const PROBE_FAILED: Str = "O_DIRECT probe failed: ";
 const OPEN_FAILED: Str = "O_DIRECT open failed: ";
 const ALIGN_FAILED: Str = "could not align a buffer";
+const CUT_OUTSIDE: Str = "cut must fall inside WAL write";
+// The `Display` texts of the errors an armed WAL cut ends a write with.
+const CUT_FRESH: Str = "I/O error: planned WAL cut";
+const CUT_REUSED: Str = "I/O error: planned WAL cut over earlier bytes";
 
 // Whether the device should bypass the OS page cache for the data file.
 pub copy enum DirectMode {
@@ -58,6 +62,9 @@ pub affine struct FsDevice {
     pub direct: i32,
     pub direct_io: DirectIo,
     pub reason: ChunkSeq[u8],
+    // Crash injection (`arm_wal_cut`): the next log write is cut short.
+    pub cut_armed: bool,
+    pub cut_keep: u64,
 }
 
 fn join(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
@@ -319,6 +326,8 @@ pub fn open_with(in dir: Slice[u8], mode: DirectMode) -> Result[FsDevice, Device
         direct: NO_HANDLE,
         direct_io: DirectIo::Off,
         reason: ChunkSeq::new[u8](),
+        cut_armed: false,
+        cut_keep: 0,
     };
     match sync_names(in dir, in made.as_slice()) {
         Result::Ok(_) => {},
@@ -389,7 +398,16 @@ fn sync_names(in dir: Slice[u8], in made: Slice[u64]) -> Result[bool, DeviceErro
 
 // Releases the files and the lock.
 pub fn close(sink device: FsDevice) eff [Ffi[QuarryOs]] {
-    let FsDevice { data, wal, lock, direct, direct_io: _, reason: _ } = device;
+    let FsDevice {
+        data,
+        wal,
+        lock,
+        direct,
+        direct_io: _,
+        reason: _,
+        cut_armed: _,
+        cut_keep: _,
+    } = device;
     close_fd(direct);
     close_fd(data);
     close_fd(wal);
@@ -492,10 +510,17 @@ pub fn write_at(
     offset: u64,
     in data: Slice[u8],
 ) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+    if device.cut_armed && is_wal(file) {
+        return write_cut(in device, offset, in data);
+    }
     if uses_direct(in device, file, offset, data.len()) {
         return write_direct(in device, offset, in data);
     }
-    let fd = fd_of(in device, file);
+    write_fd(fd_of(in device, file), offset, in data)
+}
+
+fn write_fd(fd: i32, offset: u64, in data: Slice[u8]) -> Result[bool, DeviceError]
+    eff [Ffi[QuarryOs]] {
     seek(fd, offset)?;
     let mut sent: u64 = 0;
     while sent < data.len() {
@@ -509,6 +534,60 @@ pub fn write_at(
         sent = sent +% wrapping_u64(n);
     }
     Result::Ok(true)
+}
+
+fn is_wal(file: FileId) -> bool {
+    match file {
+        FileId::Data => false,
+        FileId::Wal => true,
+    }
+}
+
+// Writes and syncs only the first `cut_keep` bytes of a log write and reports
+// the interrupted write as an error, the state a process killed mid-write
+// leaves behind.
+fn write_cut(in device: FsDevice, offset: u64, in data: Slice[u8]) -> Result[bool, DeviceError]
+    eff [Ffi[QuarryOs]] {
+    let keep = device.cut_keep;
+    if keep == 0 || keep >= data.len() {
+        return Result::Err(io_text(in CUT_OUTSIDE));
+    }
+    let reused = len(in device, FileId::Wal)? > offset +% keep;
+    write_fd(device.wal, offset, in data[0..keep])?;
+    sync_fd(device.wal)?;
+    let text = if reused { CUT_REUSED } else { CUT_FRESH };
+    Result::Err(error_of(ErrorKind::Io, in text))
+}
+
+// Crash injection for tests of recovery: the next write to the log keeps only
+// its first `keep` bytes and fails. `wal_cut_fired` and `wal_cut_reused` tell
+// that error from others.
+pub fn arm_wal_cut(inout device.{cut_armed, cut_keep}: FsDevice, keep: u64) {
+    device.cut_armed = true;
+    device.cut_keep = keep;
+}
+
+fn same_text(in message: Slice[u8], in text: Str) -> bool {
+    let want = text.as_bytes();
+    if message.len() != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if message.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `message` is the error of an armed cut.
+pub fn wal_cut_fired(in message: Slice[u8]) -> bool {
+    same_text(in message, in CUT_FRESH) || same_text(in message, in CUT_REUSED)
+}
+
+// Whether the cut write of `message` left older bytes after its prefix.
+pub fn wal_cut_reused(in message: Slice[u8]) -> bool {
+    same_text(in message, in CUT_REUSED)
 }
 
 fn write_direct(in device: FsDevice, offset: u64, in data: Slice[u8]) -> Result[bool, DeviceError]

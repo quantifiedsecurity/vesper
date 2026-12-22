@@ -346,11 +346,14 @@ use self::generator_graph::{branch_name_has_prefix, name_at_least};
 use self::generators::{
     EX_ASSIGN,
     EX_INDEX,
+    EX_MATCH,
     EX_STRUCT,
     GENERATOR_KEYWORD_NODE,
     GeneratorSource,
     INFERRED_TYPE,
     PAT_BIND,
+    PAT_LITERAL,
+    PAT_WILD,
     STMT_EXPR,
     STMT_LET,
     capture_constructor_type,
@@ -365,6 +368,7 @@ use self::generators::{
     inline_generator,
     single_payload_pattern,
 };
+use self::merge::{ITEM_ADT, ITEM_IMPL};
 use self::region_calls::specialize_regions;
 use self::text::{decode_string, float_literal};
 
@@ -2494,6 +2498,9 @@ fn declaration(inout l: L) -> u32 {
         let gs = generics(inout l);
         own_type_bounds(inout l, name);
         if eat(inout l, k_colon()) {
+            if at_closed_enum(in l) {
+                return closed_enum(inout l, name, md, start);
+            }
             return value_enum(inout l, name, start);
         }
         expect(inout l, k_l_brace());
@@ -2596,6 +2603,12 @@ fn declaration(inout l: L) -> u32 {
 }
 
 const REALTIME_EFFECT: Str = "Realtime";
+// The front end's syntax diagnostic (E0002), and E0226: two closed enum
+// discriminants with one value.
+const SYNTAX_DIAG: u8 = 2;
+const DUPLICATE_DISCRIMINANT_DIAG: u8 = 226;
+// E0228: a closed enum discriminant its representation type cannot hold.
+const DISCRIMINANT_RANGE_DIAG: u8 = 228;
 
 // §43.1 gives the attribute and the row entry the same contract. Keep
 // explicit instances, labels and the row tail, and never add a second
@@ -3231,7 +3244,7 @@ fn const_item(inout l: L, start: u64, exported: bool) -> u32 {
 // `int_value`: the integer a constant initializer spells, as (spells one,
 // negative, magnitude low word, magnitude high word): a literal, a negated
 // one or an empty block's tail.
-fn int_of(in l: L, e: u32) -> (bool, bool, u64, u64) {
+fn int_of(in l: L, e: u32, suffix: u32) -> (bool, bool, u64, u64) {
     let x = ex(in l, e);
     if x.kind == 1 {
         let v = lit_at(in l.ast, x.a);
@@ -3240,14 +3253,21 @@ fn int_of(in l: L, e: u32) -> (bool, bool, u64, u64) {
         }
         return (false, false, 0, 0);
     }
+    // A literal spelled with the suffix `suffix`, such as `1u8`.
+    if x.kind == EX_UNARY
+        && suffix != none()
+        && fold_integer_suffix_kind(in l.ast, e) == Option::Some(suffix)
+    {
+        return int_of(in l, x.b, suffix);
+    }
     if x.kind == 10 && x.a == l.s.minus {
-        let (ok, neg, bits, hi) = int_of(in l, x.b);
+        let (ok, neg, bits, hi) = int_of(in l, x.b, suffix);
         // `checked_neg`: `i128::MIN` has no negation.
         let min = neg && hi == HI_I128_MIN && bits == 0;
         return (ok && !min, !neg && (bits != 0 || hi != 0), bits, hi);
     }
     if x.kind == 10 && (x.a == l.s.widen_byte || x.a == l.s.widen_character) {
-        let (ok, neg, bits, hi) = int_of(in l, x.b);
+        let (ok, neg, bits, hi) = int_of(in l, x.b, suffix);
         let maximum: u64 = if x.a == l.s.widen_byte {
             255
         } else {
@@ -3256,7 +3276,7 @@ fn int_of(in l: L, e: u32) -> (bool, bool, u64, u64) {
         return (ok && !neg && hi == 0 && bits <= maximum, neg, bits, hi);
     }
     if x.kind == 5 && x.a == 0 && x.b != none() {
-        return int_of(in l, x.b);
+        return int_of(in l, x.b, suffix);
     }
     (false, false, 0, 0)
 }
@@ -3264,7 +3284,7 @@ fn int_of(in l: L, e: u32) -> (bool, bool, u64, u64) {
 // `const_literal` of a constant whose initializer is `value`: a new Lit for
 // an integer, the Bool or WideInt literal itself, else NONE.
 fn const_lit(inout l: L, value: u32) -> u32 {
-    let (ok, neg, bits, hi) = int_of(in l, value);
+    let (ok, neg, bits, hi) = int_of(in l, value, none());
     if ok {
         return lit_wide(inout l, 1, neg, bits, hi);
     }
@@ -4160,6 +4180,344 @@ fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) ->
     }
 }
 
+// `repr T {` after `enum Name:`. A value enum's representation is a type, so
+// `repr` followed by anything but `{` introduces a closed enum.
+fn at_closed_enum(in l: L) -> bool {
+    at_text(in l, 0, in "repr") && nth(in l, 1) != k_l_brace()
+}
+
+// One variant of a closed enum: its name, the span of the name, and the
+// discriminant with the span it was written at.
+copy struct Discriminant {
+    name: u32,
+    start: u32,
+    name_end: u32,
+    value_start: u32,
+    value_end: u32,
+    negative: bool,
+    bits: u64,
+    high: u64,
+}
+
+// The width in bits of the fixed-width integer type named at the cursor, 0
+// if it names none, and whether that type is signed.
+fn repr_width(in l: L) -> (u64, bool) {
+    if at_text(in l, 0, in "u8") {
+        (8, false)
+    } else if at_text(in l, 0, in "u16") {
+        (16, false)
+    } else if at_text(in l, 0, in "u32") {
+        (32, false)
+    } else if at_text(in l, 0, in "u64") {
+        (64, false)
+    } else if at_text(in l, 0, in "u128") {
+        (128, false)
+    } else if at_text(in l, 0, in "i8") {
+        (8, true)
+    } else if at_text(in l, 0, in "i16") {
+        (16, true)
+    } else if at_text(in l, 0, in "i32") {
+        (32, true)
+    } else if at_text(in l, 0, in "i64") {
+        (64, true)
+    } else if at_text(in l, 0, in "i128") {
+        (128, true)
+    } else {
+        (0, false)
+    }
+}
+
+// Whether a `width`-bit integer type holds the folded literal of sign `neg`
+// and magnitude `hi:bits`.
+fn repr_holds(width: u64, signed: bool, neg: bool, bits: u64, high: u64) -> bool {
+    if neg && !signed {
+        return false;
+    }
+    if width == 128 {
+        if !signed {
+            return true;
+        }
+        return high < HI_I128_MIN || (neg && high == HI_I128_MIN && bits == 0);
+    }
+    if high != 0 {
+        return false;
+    }
+    if !signed {
+        return width == 64 || bits < 1u64 <<% width;
+    }
+    let half: u64 = 1u64 <<% (width -% 1);
+    bits < half || (neg && bits == half)
+}
+
+// `enum Name: repr T { A = 1, B = 2 }`: the rest of the declaration from
+// `repr`. It declares the fieldless enum `Name` and, after it, an `impl`
+// with `to_raw` and `from_raw` built from the discriminants. Each synthesized
+// function, body and expression takes a span of the declaration that no
+// other one has, and none is empty: later passes key bodies and types by
+// span. `to_raw` starts at the representation type and `from_raw` after it.
+fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
+    bump(inout l);
+    let repr_start = cur_start(in l);
+    let (width, signed) = repr_width(in l);
+    let repr = ty(inout l);
+    let repr_end = l.last;
+    if width == 0 {
+        closed_enum_error(
+            inout l,
+            repr_start,
+            repr_end,
+            in "a closed enum representation is a fixed-width integer type",
+        );
+    }
+    expect(inout l, k_l_brace());
+    let mut rows: ChunkSeq[Discriminant] = ChunkSeq::new[Discriminant]();
+    let variants = mark(in l);
+    loop {
+        if at(in l, k_r_brace()) || at(in l, k_eof()) {
+            break;
+        }
+        let vstart = cur_start(in l);
+        let vname = upper(inout l);
+        let name_end = l.last;
+        let v = l.ast.variants.alloc(VariantNode { name: vname, fields: 0, named: false });
+        push(inout l, v.raw());
+        if !eat(inout l, k_eq()) {
+            closed_enum_error(
+                inout l,
+                vstart,
+                name_end,
+                in "a closed enum variant needs `= value`",
+            );
+        } else {
+            let value = expr(inout l);
+            let value_start = espan_start(in l, value);
+            let value_end = espan_end(in l, value);
+            let suffix = type_at(in l.ast, repr).a;
+            let (folds, negative, bits, high) = int_of(in l, value, suffix);
+            if !folds {
+                closed_enum_error(
+                    inout l,
+                    value_start,
+                    value_end,
+                    in "a closed enum discriminant is an integer literal",
+                );
+            } else {
+                if width != 0 && !repr_holds(width, signed, negative, bits, high) {
+                    diag_push_limit(
+                        inout l.p.d,
+                        DISCRIMINANT_RANGE_DIAG,
+                        value_start,
+                        value_end,
+                        in "discriminant outside the range of the closed enum's representation"
+                            .as_bytes(),
+                        max_diagnostics(),
+                    );
+                }
+                for i in 0..rows.len() {
+                    if let Option::Some(row) = rows.try_get(i) {
+                        if row.negative == negative && row.bits == bits && row.high == high {
+                            diag_push_limit(
+                                inout l.p.d,
+                                DUPLICATE_DISCRIMINANT_DIAG,
+                                value_start,
+                                value_end,
+                                in "two variants of a closed enum have the same discriminant"
+                                    .as_bytes(),
+                                max_diagnostics(),
+                            );
+                            break;
+                        }
+                    }
+                }
+                rows.push(Discriminant {
+                    name: vname,
+                    start: n32(vstart),
+                    name_end: n32(name_end),
+                    value_start: n32(value_start),
+                    value_end: n32(value_end),
+                    negative,
+                    bits,
+                    high,
+                });
+            }
+        }
+        if !eat(inout l, k_comma()) {
+            break;
+        }
+    }
+    let close_start = cur_start(in l);
+    expect(inout l, k_r_brace());
+    let vs = list_from(inout l, variants);
+    let end = l.last;
+    let adt = l.ast.adts.alloc(AdtNode {
+        name,
+        mode,
+        generics: 0,
+        variants: vs,
+        is_enum: true,
+        tiled: false,
+        tile_width: 0,
+        wire: false,
+        start: n32(start),
+        end: n32(end),
+    });
+    let item = item_node(inout l, ITEM_ADT, adt.raw());
+
+    let self_name = l.ast.names.intern(in "self").id();
+    let raw_name = l.ast.names.intern(in "raw").id();
+    let some_name = l.ast.names.intern(in "Option::Some").id();
+    let none_name = l.ast.names.intern(in "Option::None").id();
+    let owner = named(inout l, name, 0);
+
+    // `fn to_raw(in self) -> T { match self { Name::A => 1, .. } }`
+    let arms = mark(in l);
+    for i in 0..rows.len() {
+        if let Option::Some(row) = rows.try_get(i) {
+            let variant = join_names(inout l, name, in "::", row.name);
+            let pat = mkp(inout l, PAT_CONSTRUCTOR, w(row.start), w(row.name_end), variant, 0, 0);
+            let value = lit_wide(inout l, LIT_INT, row.negative, row.bits, row.high);
+            let body = mk(
+                inout l,
+                EX_LITERAL,
+                w(row.value_start),
+                w(row.value_end),
+                value,
+                none(),
+                none(),
+            );
+            push(inout l, pat);
+            push(inout l, body);
+        }
+    }
+    let arm_list = list_from(inout l, arms);
+    let scrutinee = mk(inout l, EX_NAME, repr_start, repr_end, self_name, none(), none());
+    let matched = mk(inout l, EX_MATCH, repr_start, close_start, scrutinee, arm_list, none());
+    let inferred = infer(inout l);
+    let to_raw = conversion_fn(
+        inout l,
+        in "to_raw",
+        ParamNode {
+            name: self_name,
+            pass: TyPass::In,
+            projections: 0,
+            projection_passes: 0,
+            ty: inferred,
+            start: n32(repr_start),
+            end: n32(repr_end),
+        },
+        repr,
+        matched,
+        repr_start,
+        end,
+    );
+
+    // `fn from_raw(raw: T) -> Option[Name] { match raw { 1 => Some(..), .. } }`
+    let arms = mark(in l);
+    for i in 0..rows.len() {
+        if let Option::Some(row) = rows.try_get(i) {
+            let value = lit_wide(inout l, LIT_INT, row.negative, row.bits, row.high);
+            let pat = mkp(
+                inout l,
+                PAT_LITERAL,
+                w(row.value_start),
+                w(row.value_end),
+                value,
+                none(),
+                none(),
+            );
+            let variant = join_names(inout l, name, in "::", row.name);
+            let at = w(row.start);
+            let callee = mk(inout l, EX_NAME, at, inc(at), some_name, none(), none());
+            let built = mk(inout l, EX_NAME, at, w(row.name_end), variant, none(), none());
+            let some = unary_arg_call(inout l, callee, built, at, w(row.value_end));
+            push(inout l, pat);
+            push(inout l, some);
+        }
+    }
+    let wildcard = mkp(inout l, PAT_WILD, close_start, end, none(), none(), none());
+    let absent = mk(inout l, EX_NAME, close_start, end, none_name, none(), none());
+    push(inout l, wildcard);
+    push(inout l, absent);
+    let arm_list = list_from(inout l, arms);
+    let scrutinee = mk(inout l, EX_NAME, repr_start, inc(repr_start), raw_name, none(), none());
+    let matched = mk(inout l, EX_MATCH, repr_end, close_start, scrutinee, arm_list, none());
+    let owners = mark(in l);
+    push(inout l, owner);
+    let owner_args = list_from(inout l, owners);
+    let option_name = l.ast.names.intern(in "Option").id();
+    let option = named(inout l, option_name, owner_args);
+    let from_raw = conversion_fn(
+        inout l,
+        in "from_raw",
+        ParamNode {
+            name: raw_name,
+            pass: TyPass::In,
+            projections: 0,
+            projection_passes: 0,
+            ty: repr,
+            start: n32(repr_start),
+            end: n32(repr_end),
+        },
+        option,
+        matched,
+        repr_end,
+        end,
+    );
+
+    let methods_mark = mark(in l);
+    push(inout l, to_raw);
+    push(inout l, from_raw);
+    let methods = list_from(inout l, methods_mark);
+    let block = l.ast.impls.alloc(ImplNode { ty: owner, generics: 0, methods });
+    let conversions = item_node(inout l, ITEM_IMPL, block.raw());
+    l.extra.push(conversions);
+    item
+}
+
+fn closed_enum_error(inout l.{p.d}: L, start: u64, end: u64, in message: Str) {
+    diag_push_limit(
+        inout l.p.d,
+        SYNTAX_DIAG,
+        start,
+        end,
+        in message.as_bytes(),
+        max_diagnostics(),
+    );
+}
+
+// A one-parameter, effect-free method whose body is the expression `value`.
+fn conversion_fn(
+    inout l: L,
+    in name: Str,
+    param: ParamNode,
+    result: u32,
+    value: u32,
+    start: u64,
+    end: u64,
+) -> u32 {
+    let id = l.ast.params.alloc(param);
+    let entries = mark(in l);
+    push(inout l, id.raw());
+    let params = list_from(inout l, entries);
+    let statements = mark(in l);
+    let stmts = list_from(inout l, statements);
+    let body = mk(inout l, EX_BLOCK, start, end, stmts, value, none());
+    let name = l.ast.names.intern(in name).id();
+    let effects = effects_node(inout l, 0, none());
+    let f = l.ast.fns.alloc(FnNode {
+        name,
+        fip: false,
+        generics: 0,
+        params,
+        result,
+        effects,
+        body,
+        start: n32(start),
+        end: n32(end),
+    });
+    f.raw()
+}
+
 // A packed value-enum record: name, representation type, start, end, visibility.
 const VALUE_ENUM_NAME_WORD: u64 = 0;
 const VALUE_ENUM_REPR_WORD: u64 = 1;
@@ -4239,7 +4597,7 @@ fn value_enum(inout l: L, name: u32, enum_start: u64) -> u32 {
         } else {
             raw
         };
-        let (ok, neg, mag, mag_hi) = int_of(in l, value);
+        let (ok, neg, mag, mag_hi) = int_of(in l, value, none());
         if ok && l.constant_lowering != ConstantLowering::ExpandedPackage {
             set_operand(
                 inout earlier,

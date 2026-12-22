@@ -32,6 +32,7 @@ use @vesper/ast::{
     TYPE_NAMED,
     TYPE_ROW,
     TYPE_TUPLE,
+    TraitNode,
     TypeNode,
     VariantNode,
     expr_at,
@@ -43,7 +44,7 @@ use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-core-typing::exprs::{Ck, effect_decl, fn_index, is_capability_effect};
 use @vesper/check-core-typing::methods::is_str;
 use @vesper/check-core-typing::regions::region_declared;
-use @vesper/check-core-typing::str_results::str_results;
+use @vesper/check-core-typing::str_results::str_results_except;
 use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{n32, u32_at};
 use @vesper/check-data::world::constructor;
@@ -59,6 +60,8 @@ use self::effects::{
 use self::scopes::{MASK_TYPE, SHAPE_ARGS, VECTOR_TYPE, type_uses_outside};
 
 const NONE32: u32 = 4294967295;
+// `$`, which only a generated function's name holds.
+const BOUND_STUB_MARK: u8 = 36u8;
 // `World::lookup` of a name that no ADT holds.
 const NO_ADT: u32 = NONE32;
 const UNDERSCORE: u8 = 95;
@@ -1227,14 +1230,44 @@ fn fn_signature(in a: Ast, in ck: Ck, f: FnNode) -> u32 {
     fn_index(in ck, ck_name(in a, in ck, f.name))
 }
 
+// Whether `f` is the stub that stands for a trait method under a generic
+// bound: it has no body, and no other function can have its name.
+fn is_bound_stub(in a: Ast, f: FnNode) -> bool {
+    f.body == none() && name_text(in a, f.name).as_bytes().find_byte(BOUND_STUB_MARK).is_some()
+}
+
+// Whether function `index` is a trait's method without a default body. It
+// returns nothing itself, and every `impl` method that answers it is checked
+// as its own function.
+fn is_trait_requirement(in a: Ast, index: u64) -> bool {
+    if fn_node(in a, wrapping_u32(index)).body != none() {
+        return false;
+    }
+    for i in 0..a.traits.len() {
+        if let Option::Some(t) = a.traits.get(idx_from_raw[TraitNode](wrapping_u32(i))) {
+            for m in 0..list_len(in a, t.methods) {
+                if widen_u64(list_at(in a, t.methods, m)) == index {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 // A plain `Str` is legal as the whole type of an `in` parameter or as a
 // function result returning only static text (`strings::check_world`, E1530).
 pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
     let mut has_result = false;
+    // The signatures of the bound stubs that return `Str`.
+    let mut declared = ChunkSeq::new[u32]();
     for i in 0..a.fns.len() {
         let f = fn_node(in a, wrapping_u32(i));
         let n = type_at(in a, f.result);
-        if n.kind == TYPE_NAMED && ck_name(in a, in ck, n.a) == ck.ctx.world.k.str_ {
+        let returns_str = n.kind == TYPE_NAMED && ck_name(in a, in ck, n.a) == ck.ctx.world.k.str_;
+        if returns_str && is_bound_stub(in a, f) {
+            declared.push(fn_signature(in a, in ck, f));
+        } else if returns_str && !is_trait_requirement(in a, i) {
             if list_len(in a, n.b) != 0 || is_effect_op(in a, i) {
                 return false;
             }
@@ -1264,6 +1297,6 @@ pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
     if !has_result {
         return true;
     }
-    let results = str_results(in ck);
+    let results = str_results_except(in ck, in declared.as_slice());
     !results.unknown && results.rows.is_empty()
 }

@@ -68,6 +68,7 @@ use @vesper/front::lex::{
     max_tokens,
     token_end,
 };
+use @vesper/vasm::lower;
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use @vesper/verify-source::boolean_contract::{
     Preparation,
@@ -76,7 +77,7 @@ use @vesper/verify-source::boolean_contract::{
 };
 use @vesper/verify-source::trusted::{empty as empty_trust_policy, parse_pin};
 use @vesper/verify-source::trusted_axiom::{Axiom, describe_unpinned};
-use @vesper/vsys::parse_library;
+use @vesper/vsys::{declares_assembly, parse_library};
 use @vesper/vsys::lexer::VsysError;
 use self::VERIFICATION_FAILED;
 // `include_str` calls, expanded as the loader reads a module.
@@ -332,6 +333,7 @@ const LOWER_A: u8 = 97;
 const LOWER_Z: u8 = 122;
 const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
 // A script's closure inputs: the field end, and the module path separator.
 const NUL: u8 = 0;
 const MODULE_SEPARATOR: Str = "::";
@@ -447,12 +449,15 @@ const INVALID_PACKAGE: Str = "E0115";
 // The message of a dependency with no `path`, after its name.
 const REGISTRY_DEPENDENCY: Str = " has no `path`; registry dependencies are not supported yet";
 
-// The manifest errors of `[package] vsys` and `[package] objects` paths
+// The manifest errors of `[package] vsys`, `vasm` and `objects` paths
 // (`package_vsys` and `package_objects`): each message is the field, the
 // path as written, then one of these.
 const VSYS_FIELD: Str = "package.vsys";
+const VASM_FIELD: Str = "package.vasm";
 const OBJECTS_FIELD: Str = "package.objects";
 const NOT_VSYS: Str = "expected a .vsys file";
+const NOT_VASM: Str = "expected a .vasm file";
+const HAND_ASSEMBLY: Str = "assembly is written in a .vasm file, listed in `vasm`";
 const NOT_OBJECT: Str = "expected a C source (.c), an assembly source (.s, .S, .asm) or an object (.o, .obj)";
 const NOT_RELATIVE: Str = "expected a relative path inside the package, with `/` separators and no `..`";
 const NAMED_TWICE: Str = "named twice";
@@ -516,6 +521,51 @@ fn path_error(
     message.extend(in "': ".as_bytes());
     message.extend(in why.as_bytes());
     manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+}
+
+// The text of one library file as @vesper/vsys reads it: a `.vasm` file
+// lowered, a `.vsys` file as it is. False, with the manifest error recorded,
+// for a file that is refused.
+fn library_text(
+    inout l: Ld,
+    in shown: Slice[u8],
+    in field: Str,
+    in written: Slice[u8],
+    assembly: bool,
+    inout text: ChunkSeq[u8],
+) -> bool {
+    if !assembly {
+        if declares_assembly(in text.as_slice()) {
+            path_error(inout l, in shown, field, in written, HAND_ASSEMBLY);
+            return false;
+        }
+        return true;
+    }
+    let lowered = lower(in text.as_slice());
+    if !lowered.ok {
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.extend(in "line ".as_bytes());
+        put_line(inout why, lowered.line);
+        why.extend(in ": ".as_bytes());
+        why.extend(in lowered.message.as_slice());
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in field.as_bytes());
+        message.extend(in " '".as_bytes());
+        message.extend(in written);
+        message.extend(in "': ".as_bytes());
+        message.extend(in why.as_slice());
+        manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+        return false;
+    }
+    text = lowered.text;
+    true
+}
+
+fn put_line(inout o: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        put_line(inout o, value / DECIMAL_BASE);
+    }
+    o.push(DIGIT_0 +% wrapping_u8(value % DECIMAL_BASE));
 }
 
 // Records the manifest error `message` of the file shown as `file`.
@@ -1136,13 +1186,15 @@ fn put_ranges(inout o: ChunkSeq[u8], in pool: Slice[u8], in ranges: ChunkSeq[u64
     }
 }
 
-// The manifest as one stream: name, n vsys paths, n object paths, n
+// The manifest as one stream: name, the number of `.vsys` paths, n `.vsys`
+// and `.vasm` paths, n object paths, n
 // dependencies (name, optional, has path, path, requirement), in name
 // order.
 fn manifest_stream(in m: LoadedManifest) -> ChunkSeq[u8] {
     let pool = m.pool.as_slice();
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_str(inout o, in pool[m.name_start..m.name_end]);
+    put(inout o, m.vsys_files);
     put_ranges(inout o, in pool, in m.vsys);
     put_ranges(inout o, in pool, in m.objects);
     let n = m.deps.len() / DEP_WORDS;
@@ -2087,10 +2139,13 @@ fn package_with_buffers(
     }
     let end_module = l.mods.len() / MODULE;
     let (ns, ne2) = keep(inout l, in name);
-    // `[package] vsys`.
+    // `[package] vsys`, then `[package] vasm`.
+    let vsys_files = rd(in ms, inout at);
     let nvsys = rd(in ms, inout at);
     let mut seen: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for _k in 0..nvsys {
+    for k in 0..nvsys {
+        let assembly = k >= vsys_files;
+        let field = if assembly { VASM_FIELD } else { VSYS_FIELD };
         let (vs, ve) = rd_str(in ms, inout at);
         let written_seq = copy(in ms, vs, ve);
         let written = written_seq.as_slice();
@@ -2104,17 +2159,19 @@ fn package_with_buffers(
             p
         };
         let ps = path.as_slice();
-        if !ends_with(in ps, in ".vsys".as_bytes()) {
-            path_error(inout l, in shown, VSYS_FIELD, in written, NOT_VSYS);
+        let extension = if assembly { ".vasm" } else { ".vsys" };
+        if !ends_with(in ps, in extension.as_bytes()) {
+            let why = if assembly { NOT_VASM } else { NOT_VSYS };
+            path_error(inout l, in shown, field, in written, why);
             continue;
         }
         if !plain_relative(in ps, l.windows) {
-            path_error(inout l, in shown, VSYS_FIELD, in written, NOT_RELATIVE);
+            path_error(inout l, in shown, field, in written, NOT_RELATIVE);
             continue;
         }
         let key = plain_key(in ps);
         if !first_seen(inout seen, in key.as_slice()) {
-            path_error(inout l, in shown, VSYS_FIELD, in written, NAMED_TWICE);
+            path_error(inout l, in shown, field, in written, NAMED_TWICE);
             continue;
         }
         let mut vshown: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2124,15 +2181,20 @@ fn package_with_buffers(
         let first_t = l.vt.len() / VT;
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         if is_per_target(in ps) {
+            let mut refused = false;
             for t in 0..target_count() {
                 let expanded = expand(in ps, t);
                 let file = join(in dir, in expanded.as_slice(), l.windows);
                 if !is_file_path(in file.as_slice()) {
                     continue;
                 }
-                let ttext = read_text(inout l, in file.as_slice());
+                let mut ttext = read_text(inout l, in file.as_slice());
                 if l.failed {
                     return 0;
+                }
+                if !library_text(inout l, in shown, field, in written, assembly, inout ttext) {
+                    refused = true;
+                    break;
                 }
                 let mut tshown: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 tshown.extend(in nshown.as_slice());
@@ -2146,8 +2208,11 @@ fn package_with_buffers(
                 l.vt.push(tts);
                 l.vt.push(tte);
             }
+            if refused {
+                continue;
+            }
             if l.vt.len() / VT == first_t {
-                path_error(inout l, in shown, VSYS_FIELD, in written, NO_TARGET_FILE);
+                path_error(inout l, in shown, field, in written, NO_TARGET_FILE);
                 continue;
             }
             // The host's file, or else the first target's.
@@ -2173,12 +2238,15 @@ fn package_with_buffers(
         } else {
             let file = join(in dir, in ps, l.windows);
             if !is_file_path(in file.as_slice()) {
-                path_error(inout l, in shown, VSYS_FIELD, in written, NO_FILE);
+                path_error(inout l, in shown, field, in written, NO_FILE);
                 continue;
             }
             text = read_text(inout l, in file.as_slice());
             if l.failed {
                 return 0;
+            }
+            if !library_text(inout l, in shown, field, in written, assembly, inout text) {
+                continue;
             }
             if l.host != no_target() {
                 let host = l.host;

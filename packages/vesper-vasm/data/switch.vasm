@@ -1,0 +1,90 @@
+//! A pooled one-shot fiber context switch.
+module @vesper/fiber_abi::switch;
+
+layout SwitchFrame (size = 184, align = 8) {
+    g0      @ 0x00 : u64,   g1      @ 0x08 : u64,
+    g2      @ 0x10 : u64,   g3      @ 0x18 : u64,
+    g4      @ 0x20 : u64,   g5      @ 0x28 : u64,
+    g6      @ 0x30 : u64,   g7      @ 0x38 : u64,
+    g8      @ 0x40 : u64,   g9      @ 0x48 : u64,
+    ev_slot @ 0x50 : u64,   sp_slot @ 0x58 : u64,
+    ip_slot @ 0x60 : u64,   f0      @ 0x68 : u64,
+    f1      @ 0x70 : u64,   f2      @ 0x78 : u64,
+    f3      @ 0x80 : u64,   f4      @ 0x88 : u64,
+    f5      @ 0x90 : u64,   f6      @ 0x98 : u64,
+    f7      @ 0xA0 : u64,   fpcr    @ 0xA8 : u64,
+    dit     @ 0xB0 : u64,
+}
+
+contract vesper_fiber_switch(
+    inout old  : ptr[mut SwitchFrame],
+    in    next : ptr[SwitchFrame],
+) -> Unit switches_stack = true;
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_fiber_switch {
+    in  old   : ptr[mut SwitchFrame] = rdi
+    in  next  : ptr[SwitchFrame]     = rsi
+    pin ev    : EvidencePtr          = r15
+    clobbers  : [rax, rcx, rdx, flags]
+    preserves : [rbx, rbp, r12..r15, mxcsr, fcw, pkru]
+    frame     : context_switch (stack_delta = 0)
+} {
+@save_current [old.rdi, next.rsi, ev.r15]:
+       [old.rdi + SwitchFrame.g0]      <= mov.u64  rbx
+       [old.rdi + SwitchFrame.g1]      <= mov.u64  rbp
+       [old.rdi + SwitchFrame.ev_slot] <= mov.u64  ev.r15
+       [old.rdi + SwitchFrame.f0]      <= stmxcsr.u32
+       [old.rdi + SwitchFrame.f1]      <= fnstcw.u16
+       ecx, flags                      <- xor.u32  ecx, ecx
+       eax, edx                        <- rdpkru   ecx
+       [old.rdi + SwitchFrame.f2]      <= mov.u32  eax
+       rax                             <- mov.u64  [rsp]
+       [old.rdi + SwitchFrame.ip_slot] <= mov.u64  rax
+       rcx                             <- lea.u64  [rsp + 8]
+       [old.rdi + SwitchFrame.sp_slot] <= mov.u64  rcx
+
+@restore_target [next.rsi]:
+       eax                             <- mov.u32  [next.rsi + SwitchFrame.f2]
+    !! pkru                            <- wrpkru   eax, ecx=0, edx=0
+       mxcsr                           <- ldmxcsr.u32 [next.rsi + SwitchFrame.f0]
+       fcw                             <- fldcw.u16 [next.rsi + SwitchFrame.f1]
+       rbx                             <- mov.u64  [next.rsi + SwitchFrame.g0]
+    ~~ rsp                             <- mov.u64  [next.rsi + SwitchFrame.sp_slot]
+       rax                             <- mov.u64  [next.rsi + SwitchFrame.ip_slot]
+    >>                                 -- jmp      rax
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_fiber_switch {
+    in  old   : ptr[mut SwitchFrame] = x0
+    in  next  : ptr[SwitchFrame]     = x1
+    pin ev    : EvidencePtr          = x28
+    clobbers  : [x9, x10, flags]
+    preserves : [x19..x29, d8..d15, fpcr, dit]
+    frame     : context_switch (stack_delta = 0)
+} {
+@save_current [old.x0, next.x1, ev.x28]:
+       [old.x0 + SwitchFrame.g0]       <= stp.u64  x19, x20
+       [old.x0 + SwitchFrame.f0]       <= stp.f64  d8, d9
+       x9                              <- mov.u64  sp
+       [old.x0 + SwitchFrame.ev_slot]  <= stp.u64  ev.x28, x9
+       [old.x0 + SwitchFrame.ip_slot]  <= str.u64  lr
+       x9                              <- mrs.u64  fpcr
+       [old.x0 + SwitchFrame.fpcr]     <= str.u64  x9
+       x9                              <- mrs.u64  dit
+       [old.x0 + SwitchFrame.dit]      <= str.u32  x9
+
+@restore_target [next.x1]:
+       x10                             <- ldr.u32  [next.x1 + SwitchFrame.dit]
+    !! dit                             <- msr      dit, x10
+    !!                                 -- isb
+       x10                             <- ldr.u64  [next.x1 + SwitchFrame.fpcr]
+    !! fpcr                            <- msr      fpcr, x10
+       x19, x20                        <- ldp.u64  [next.x1 + SwitchFrame.g0]
+       d8, d9                          <- ldp.f64  [next.x1 + SwitchFrame.f0]
+       ev.x28, x9                      <- ldp.u64  [next.x1 + SwitchFrame.ev_slot]
+    ~~ sp                              <- mov.u64  x9
+       lr                              <- ldr.u64  [next.x1 + SwitchFrame.ip_slot]
+    >>                                 -- ret      lr
+}

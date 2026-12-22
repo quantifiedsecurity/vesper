@@ -16,6 +16,7 @@ use @vesper/aether-mmio::{
     mmio_run_check,
     mmio_run_done,
     mmio_state_new,
+    mmio_status,
     mmio_write,
 };
 use @vesper-test/golden::{
@@ -537,6 +538,51 @@ fn replay_all() -> bool {
     all_match
 }
 
+// Registers of the virtio MMIO transport.
+const REG_STATUS: u64 = 112;
+const REG_QUEUE_NUM: u64 = 56;
+const REG_BYTES: u64 = 4;
+// ACKNOWLEDGE and DRIVER, then FEATURES_OK on top of them.
+const STATUS_DRIVER: u32 = 3;
+const STATUS_FEATURES: u32 = 11;
+const VERSION_1: u64 = 4294967296;
+const DEVICE_TYPE: u32 = 2;
+// The largest size of the one queue of the test device, little endian.
+const QUEUE_MAX: u8 = 8;
+
+fn one_queue_device() -> MmioState {
+    let mut maxes = ChunkSeq::new[u8]();
+    maxes.push(QUEUE_MAX);
+    maxes.push(0);
+    mmio_state_new(DEVICE_TYPE, in maxes.as_slice())
+}
+
 test {
     fn test_replay() -> bool { replay_all() }
+
+    // Boundaries the recorded calls do not reach: a driver that does not accept
+    // VERSION_1 is refused FEATURES_OK, and a queue may not exceed its maximum.
+    fn test_mmio_boundaries() -> bool {
+        let mut st = one_queue_device();
+        let _driver = mmio_write(inout st, REG_STATUS, REG_BYTES, STATUS_DRIVER, VERSION_1, 0);
+        let _features = mmio_write(inout st, REG_STATUS, REG_BYTES, STATUS_FEATURES, VERSION_1, 0);
+        let refused = mmio_status(in st) == STATUS_DRIVER;
+        let past = mmio_write(
+            inout st,
+            REG_QUEUE_NUM,
+            REG_BYTES,
+            widen_u32(QUEUE_MAX) +% 1,
+            VERSION_1,
+            0,
+        );
+        let largest = mmio_write(
+            inout st,
+            REG_QUEUE_NUM,
+            REG_BYTES,
+            widen_u32(QUEUE_MAX),
+            VERSION_1,
+            0,
+        );
+        refused && past != 0 && largest == 0 && mmio_queue(in st, 0).num == widen_u16(QUEUE_MAX)
+    }
 }

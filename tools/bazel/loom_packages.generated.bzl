@@ -170,6 +170,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-loom-calculus",
     "packages/vesper-loom-quorum",
     "packages/vesper-loom-solver",
+    "packages/vesper-loom-transport",
     "packages/vesper-loom-trust",
     "packages/vesper-loom-tuf",
     "packages/vesper-lsp",
@@ -346,6 +347,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-tool-top",
     "packages/vesper-tool-traceparent",
     "packages/vesper-tour",
+    "packages/vesper-unicode-tables",
+    "packages/vesper-vasm",
     "packages/vesper-vault",
     "packages/vesper-verified-codegen",
     "packages/vesper-verified-input",
@@ -376,5 +379,6 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-warp-xdp-redirect",
     "packages/vesper-wasm-backend",
     "packages/vesper-wasm-input",
+    "packages/vesper-wasmtime",
     "packages/vesper-wit-component",
 ]

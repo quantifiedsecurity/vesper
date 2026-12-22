@@ -1,11 +1,13 @@
 //! The Vesper swarm coordinator (`packages/vesper-tempest-coordinator`)
 //! against the Rust one (`vesper_tempest::run`).
 //!
-//! Both drive the same replica processes (`vesper-tempest --replica ..`) over
-//! the same framed TCP protocol. For every cluster size and seed the
-//! coordinator's standard output must equal the Rust report's JSON, and the
-//! history file it writes must equal the Rust report's wire history, byte for
-//! byte.
+//! Both speak the same framed TCP protocol to replica processes: the Rust
+//! `vesper-tempest --replica ..` or the Vesper
+//! `packages/vesper-tempest-replica`. For every cluster size and seed the
+//! Vesper coordinator's standard output must equal the JSON of the report of
+//! the Rust coordinator over Rust replicas, and the history file it writes
+//! must equal that report's wire history, byte for byte, over either kind of
+//! replica.
 //!
 //! The compiler is `VESPER_COMPILER`, else `vesper` on `PATH`. Without one
 //! the test says so and passes, unless it runs under Bazel (`TEST_SRCDIR` is
@@ -18,6 +20,7 @@ use vesper_tempest::{MAX_PREFIX_BYTES, run};
 const REPLICA_NAME: &str = env!("CARGO_BIN_EXE_vesper-tempest");
 const COMPILER_ENV: &str = "VESPER_COMPILER";
 const PACKAGE: &str = "packages/vesper-tempest-coordinator";
+const REPLICA_PACKAGE: &str = "packages/vesper-tempest-replica";
 const CLUSTERS: [u32; 3] = [3, 5, 7];
 const REJECTED_CLUSTERS: [u32; 6] = [0, 1, 2, 4, 8, u32::MAX];
 const LARGEST_SEED: u64 = u64::MAX;
@@ -49,24 +52,24 @@ fn replica() -> PathBuf {
         .unwrap_or_else(|| panic!("no {REPLICA_NAME} on PATH"))
 }
 
-fn package() -> PathBuf {
+fn package(name: &str) -> PathBuf {
     for base in [
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
         PathBuf::from("."),
     ] {
-        let dir = base.join(PACKAGE);
+        let dir = base.join(name);
         if dir.is_dir() {
             return fs::canonicalize(dir).unwrap();
         }
     }
-    panic!("no {PACKAGE} beside the test")
+    panic!("no {name} beside the test")
 }
 
-/// The coordinator built into a scratch directory, or `None` to skip.
-fn build(scratch: &Path) -> Option<PathBuf> {
-    // The coordinator's system bindings are the Linux ones.
+/// The package `name` built into a scratch directory, or `None` to skip.
+fn build(scratch: &Path, name: &str) -> Option<PathBuf> {
+    // The system bindings of both packages are the Linux ones.
     if !cfg!(target_os = "linux") {
-        eprintln!("skipped: the coordinator binds Linux system calls");
+        eprintln!("skipped: {name} binds Linux system calls");
         return None;
     }
     let compiler = match compiler() {
@@ -81,26 +84,36 @@ fn build(scratch: &Path) -> Option<PathBuf> {
         }
     };
     let exe = scratch.join(format!(
-        "vesper-tempest-coordinator{}",
+        "{}{}",
+        Path::new(name).file_name().unwrap().to_string_lossy(),
         std::env::consts::EXE_SUFFIX
     ));
     let built = Command::new(compiler)
         .arg("build")
-        .arg(package())
+        .arg(package(name))
         .arg("-o")
         .arg(&exe)
         .output()
         .unwrap();
     assert!(
         built.status.success(),
-        "vesper build {PACKAGE}: {}",
+        "vesper build {name}: {}",
         String::from_utf8_lossy(&built.stderr)
     );
     Some(exe)
 }
 
-fn compare(coordinator: &Path, replica: &Path, scratch: &Path, nodes: u32, seed: u64) {
-    let expected = run(replica, nodes, seed)
+/// The Rust coordinator over `reference` replicas against the Vesper one over
+/// `replica`.
+fn compare(
+    coordinator: &Path,
+    reference: &Path,
+    replica: &Path,
+    scratch: &Path,
+    nodes: u32,
+    seed: u64,
+) {
+    let expected = run(reference, nodes, seed)
         .unwrap_or_else(|e| panic!("Rust coordinator, nodes {nodes}, seed {seed}: {e:#}"));
     let history = scratch.join(format!("history-{nodes}-{seed}.bin"));
     let output = Command::new(coordinator)
@@ -130,13 +143,37 @@ fn compare(coordinator: &Path, replica: &Path, scratch: &Path, nodes: u32, seed:
 #[test]
 fn vesper_coordinator_reports_what_the_rust_one_does() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(coordinator) = build(dir.path()) else {
+    let Some(coordinator) = build(dir.path(), PACKAGE) else {
         return;
     };
     let replica = replica();
     for nodes in CLUSTERS {
         for seed in (0..MAX_PREFIX_BYTES).chain([LARGEST_SEED]) {
-            compare(&coordinator, &replica, dir.path(), nodes, seed);
+            compare(&coordinator, &replica, &replica, dir.path(), nodes, seed);
+        }
+    }
+}
+
+#[test]
+fn vesper_swarm_over_vesper_replicas_reports_what_the_rust_one_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(coordinator) = build(dir.path(), PACKAGE) else {
+        return;
+    };
+    let Some(vesper_replica) = build(dir.path(), REPLICA_PACKAGE) else {
+        return;
+    };
+    let replica = replica();
+    for nodes in CLUSTERS {
+        for seed in (0..MAX_PREFIX_BYTES).chain([LARGEST_SEED]) {
+            compare(
+                &coordinator,
+                &replica,
+                &vesper_replica,
+                dir.path(),
+                nodes,
+                seed,
+            );
         }
     }
 }
@@ -144,7 +181,7 @@ fn vesper_coordinator_reports_what_the_rust_one_does() {
 #[test]
 fn vesper_coordinator_refuses_unsupported_cluster_sizes() {
     let dir = tempfile::tempdir().unwrap();
-    let Some(coordinator) = build(dir.path()) else {
+    let Some(coordinator) = build(dir.path(), PACKAGE) else {
         return;
     };
     let replica = replica();

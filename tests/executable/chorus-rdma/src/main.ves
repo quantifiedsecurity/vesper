@@ -1,0 +1,748 @@
+// Replays rdma.calls against module rdma of @vesper/chorus, then fills a node
+// to its region limit, which no script reaches.
+//
+// A script keeps up to five regions and five leases. A region or lease is
+// linear, so each lives in a named field of `Regions` or `Leases`, and an
+// operation takes it out and puts it back.
+//
+// A lease handed to the other fabric comes back as `RdmaForeign`. The
+// recording dropped it there, which counts a leak on its own fabric and
+// leaves its source pinned, so the replay abandons it.
+use @vesper/chorus::rdma::{
+    RDMA_MAX_REGIONS,
+    InFlightRdmaWrite,
+    RdmaAbandonedRegion,
+    RdmaAbandonedWrite,
+    RdmaAccess,
+    RdmaDeregistered,
+    RdmaError,
+    RdmaFabric,
+    RdmaLocalKey,
+    RdmaOutcome,
+    RdmaRegion,
+    RdmaWcStatus,
+    RemoteSlotGrant,
+    rdma_abandon_region,
+    rdma_abandon_write,
+    rdma_await_wc,
+    rdma_deregister,
+    rdma_fabric_new,
+    rdma_grant,
+    rdma_leaks,
+    rdma_local_key,
+    rdma_poll_recv,
+    rdma_poll_wc,
+    rdma_post_write_with_imm,
+    rdma_progress,
+    rdma_read_local,
+    rdma_read_remote,
+    rdma_register,
+    rdma_wr_id,
+    rdma_write_local,
+};
+use @vesper-test/golden::{Index, call, call_count, decode_words, index, result, words_arg};
+
+const EXIT_MISMATCH: u64 = 1;
+// The golden holds 160 random scripts and the six of the Rust tests; the floor keeps an emptied
+// golden from passing.
+const LEAST_SCRIPTS: u64 = 166;
+const FABRIC_A: u64 = 1;
+const FABRIC_B: u64 = 2;
+// The region slot of an rkey is above this shift.
+const RKEY_SLOT_SHIFT: u32 = 16;
+
+pub enum Op: _ {
+    Register = 0,
+    Deregister = 1,
+    WriteLocal = 2,
+    ReadLocal = 3,
+    Post = 4,
+    Progress = 5,
+    PollWc = 6,
+    AwaitWc = 7,
+    PollRecv = 8,
+    ReadRemote = 9,
+    Leaks = 10,
+    AbandonWrite = 11,
+    AbandonRegion = 12,
+}
+
+// The first word of each answer.
+pub enum Answer: _ {
+    Ok = 0,
+    UnknownNode = 1,
+    UseAfterDeregister = 2,
+    RegionBusy = 3,
+    InFlight = 4,
+    OutOfBounds = 5,
+    TooManyRegions = 6,
+    ForeignLease = 7,
+    ForeignHandle = 8,
+    Completion = 9,
+    Pending = 10,
+    Nothing = 11,
+}
+
+linear enum RegionSlot {
+    NoRegion,
+    HasRegion(RdmaRegion),
+}
+
+linear enum LeaseSlot {
+    NoLease,
+    HasLease(InFlightRdmaWrite),
+}
+
+linear struct Regions {
+    r0: RegionSlot,
+    r1: RegionSlot,
+    r2: RegionSlot,
+    r3: RegionSlot,
+    r4: RegionSlot,
+}
+
+linear struct Leases {
+    l0: LeaseSlot,
+    l1: LeaseSlot,
+    l2: LeaseSlot,
+    l3: LeaseSlot,
+    l4: LeaseSlot,
+}
+
+linear struct TakenRegion {
+    taken: RegionSlot,
+    rest: Regions,
+}
+
+linear struct TakenLease {
+    taken: LeaseSlot,
+    rest: Leases,
+}
+
+linear struct Handles {
+    regions: Regions,
+    leases: Leases,
+}
+
+// The state of a script that is not linear.
+struct Script {
+    keys: ChunkSeq[RdmaLocalKey],
+    grants: ChunkSeq[RemoteSlotGrant],
+    answers: ChunkSeq[u64],
+    at: u64,
+    // How many answers have been compared with the recording.
+    checked: u64,
+}
+
+fn word(inout s.{at}: Script, in ops: Slice[u64]) -> u64 {
+    let v = ops.try_get(s.at).unwrap_or(0);
+    s.at = s.at +% 1;
+    v
+}
+
+fn narrow(v: u64) -> u32 {
+    wrapping_u32(v)
+}
+
+fn put(inout s.{answers}: Script, v: u64) {
+    s.answers.push(v);
+}
+
+fn answer(inout s.{answers}: Script, code: u64) {
+    s.answers.push(code);
+}
+
+fn status_word(status: RdmaWcStatus) -> u64 {
+    match status {
+        RdmaWcStatus::WcSuccess => 0,
+        RdmaWcStatus::WcRemoteInvalidKey => 1,
+        RdmaWcStatus::WcRemoteAccess => 2,
+    }
+}
+
+fn put_error(inout s.{answers}: Script, e: RdmaError) {
+    match e {
+        RdmaError::RdmaUnknownNode(node) => {
+            answer(inout s, Answer::UnknownNode);
+            put(inout s, widen_u64(node));
+        },
+        RdmaError::RdmaUseAfterDeregister => answer(inout s, Answer::UseAfterDeregister),
+        RdmaError::RdmaRegionBusy(n) => {
+            answer(inout s, Answer::RegionBusy);
+            put(inout s, widen_u64(n));
+        },
+        RdmaError::RdmaInFlight(n) => {
+            answer(inout s, Answer::InFlight);
+            put(inout s, widen_u64(n));
+        },
+        RdmaError::RdmaOutOfBounds { offset, len, region_len } => {
+            answer(inout s, Answer::OutOfBounds);
+            put(inout s, offset);
+            put(inout s, len);
+            put(inout s, region_len);
+        },
+        RdmaError::RdmaTooManyRegions => answer(inout s, Answer::TooManyRegions),
+        RdmaError::RdmaForeignHandle => answer(inout s, Answer::ForeignHandle),
+        RdmaError::RdmaCompletion(status) => {
+            answer(inout s, Answer::Completion);
+            put(inout s, status_word(status));
+        },
+    }
+}
+
+fn put_seq(inout s.{answers}: Script, in data: Slice[u8]) {
+    put(inout s, data.len());
+    for i in 0..data.len() {
+        put(inout s, widen_u64(data.try_get(i).unwrap_or(0)));
+    }
+}
+
+// `len` bytes counting up from `seed`.
+fn pattern(len: u64, seed: u64) -> ChunkSeq[u8] {
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..len {
+        data.push(wrapping_u8(seed +% i));
+    }
+    data
+}
+
+fn no_regions() -> Regions {
+    Regions {
+        r0: RegionSlot::NoRegion,
+        r1: RegionSlot::NoRegion,
+        r2: RegionSlot::NoRegion,
+        r3: RegionSlot::NoRegion,
+        r4: RegionSlot::NoRegion,
+    }
+}
+
+fn no_leases() -> Leases {
+    Leases {
+        l0: LeaseSlot::NoLease,
+        l1: LeaseSlot::NoLease,
+        l2: LeaseSlot::NoLease,
+        l3: LeaseSlot::NoLease,
+        l4: LeaseSlot::NoLease,
+    }
+}
+
+fn take_region(sink regions: Regions, i: u64) -> TakenRegion {
+    let Regions { r0, r1, r2, r3, r4 } = regions;
+    let none = RegionSlot::NoRegion;
+    if i == 0 {
+        TakenRegion { taken: r0, rest: Regions { r0: none, r1, r2, r3, r4 } }
+    } else if i == 1 {
+        TakenRegion { taken: r1, rest: Regions { r0, r1: none, r2, r3, r4 } }
+    } else if i == 2 {
+        TakenRegion { taken: r2, rest: Regions { r0, r1, r2: none, r3, r4 } }
+    } else if i == 3 {
+        TakenRegion { taken: r3, rest: Regions { r0, r1, r2, r3: none, r4 } }
+    } else {
+        TakenRegion { taken: r4, rest: Regions { r0, r1, r2, r3, r4: none } }
+    }
+}
+
+fn take_lease(sink leases: Leases, i: u64) -> TakenLease {
+    let Leases { l0, l1, l2, l3, l4 } = leases;
+    let none = LeaseSlot::NoLease;
+    if i == 0 {
+        TakenLease { taken: l0, rest: Leases { l0: none, l1, l2, l3, l4 } }
+    } else if i == 1 {
+        TakenLease { taken: l1, rest: Leases { l0, l1: none, l2, l3, l4 } }
+    } else if i == 2 {
+        TakenLease { taken: l2, rest: Leases { l0, l1, l2: none, l3, l4 } }
+    } else if i == 3 {
+        TakenLease { taken: l3, rest: Leases { l0, l1, l2, l3: none, l4 } }
+    } else {
+        TakenLease { taken: l4, rest: Leases { l0, l1, l2, l3, l4: none } }
+    }
+}
+
+// Abandon the region of `slot` on whichever fabric owns it.
+fn discard_region(inout a: RdmaFabric, inout b: RdmaFabric, sink slot: RegionSlot) {
+    match slot {
+        RegionSlot::NoRegion => {},
+        RegionSlot::HasRegion(region) => match rdma_abandon_region(inout a, sink region) {
+            RdmaAbandonedRegion::RdmaRegionLeaked => {},
+            RdmaAbandonedRegion::RdmaRegionKept(other) => {
+                discard_region(inout b, inout a, RegionSlot::HasRegion(other));
+            },
+        },
+    }
+}
+
+fn discard_lease(inout a: RdmaFabric, inout b: RdmaFabric, sink slot: LeaseSlot) {
+    match slot {
+        LeaseSlot::NoLease => {},
+        LeaseSlot::HasLease(lease) => match rdma_abandon_write(inout a, sink lease) {
+            RdmaAbandonedWrite::RdmaLeaseLeaked => {},
+            RdmaAbandonedWrite::RdmaLeaseKept(other) => {
+                discard_lease(inout b, inout a, LeaseSlot::HasLease(other));
+            },
+        },
+    }
+}
+
+// Put `value` in the empty slot `i`.
+fn put_region(
+    inout a: RdmaFabric,
+    inout b: RdmaFabric,
+    sink regions: Regions,
+    i: u64,
+    sink value: RegionSlot,
+) -> Regions {
+    let TakenRegion { taken, rest } = take_region(sink regions, i);
+    discard_region(inout a, inout b, sink taken);
+    let Regions { r0, r1, r2, r3, r4 } = rest;
+    if i == 0 {
+        discard_region(inout a, inout b, sink r0);
+        Regions { r0: value, r1, r2, r3, r4 }
+    } else if i == 1 {
+        discard_region(inout a, inout b, sink r1);
+        Regions { r0, r1: value, r2, r3, r4 }
+    } else if i == 2 {
+        discard_region(inout a, inout b, sink r2);
+        Regions { r0, r1, r2: value, r3, r4 }
+    } else if i == 3 {
+        discard_region(inout a, inout b, sink r3);
+        Regions { r0, r1, r2, r3: value, r4 }
+    } else {
+        discard_region(inout a, inout b, sink r4);
+        Regions { r0, r1, r2, r3, r4: value }
+    }
+}
+
+fn put_lease(
+    inout a: RdmaFabric,
+    inout b: RdmaFabric,
+    sink leases: Leases,
+    i: u64,
+    sink value: LeaseSlot,
+) -> Leases {
+    let TakenLease { taken, rest } = take_lease(sink leases, i);
+    discard_lease(inout a, inout b, sink taken);
+    let Leases { l0, l1, l2, l3, l4 } = rest;
+    if i == 0 {
+        discard_lease(inout a, inout b, sink l0);
+        Leases { l0: value, l1, l2, l3, l4 }
+    } else if i == 1 {
+        discard_lease(inout a, inout b, sink l1);
+        Leases { l0, l1: value, l2, l3, l4 }
+    } else if i == 2 {
+        discard_lease(inout a, inout b, sink l2);
+        Leases { l0, l1, l2: value, l3, l4 }
+    } else if i == 3 {
+        discard_lease(inout a, inout b, sink l3);
+        Leases { l0, l1, l2, l3: value, l4 }
+    } else {
+        discard_lease(inout a, inout b, sink l4);
+        Leases { l0, l1, l2, l3, l4: value }
+    }
+}
+
+fn register_op(
+    inout fab: RdmaFabric,
+    inout other: RdmaFabric,
+    inout s.{answers, at, grants, keys}: Script,
+    in ops: Slice[u64],
+    sink regions: Regions,
+) -> Regions {
+    let node = narrow(word(inout s, in ops));
+    let len = word(inout s, in ops);
+    let seed = word(inout s, in ops);
+    let access = RdmaAccess { remote_write: word(inout s, in ops) != 0 };
+    let slot = word(inout s, in ops);
+    let data = pattern(len, seed);
+    match rdma_register(inout fab, node, in data[0..data.len()], access) {
+        Result::Ok(region) => {
+            let grant = rdma_grant(in region);
+            answer(inout s, Answer::Ok);
+            put(inout s, widen_u64(grant.node));
+            put(inout s, widen_u64(grant.rkey));
+            put(inout s, grant.len);
+            s.keys.push(rdma_local_key(in region));
+            s.grants.push(grant);
+            put_region(inout fab, inout other, sink regions, slot, RegionSlot::HasRegion(region))
+        },
+        Result::Err(e) => {
+            put_error(inout s, e);
+            regions
+        },
+    }
+}
+
+// An operation on the region in the slot the next word names.
+fn region_op(
+    inout fab: RdmaFabric,
+    inout other: RdmaFabric,
+    inout s.{answers, at}: Script,
+    in ops: Slice[u64],
+    op: u64,
+    sink regions: Regions,
+) -> Regions {
+    let slot = word(inout s, in ops);
+    let TakenRegion { taken, rest } = take_region(sink regions, slot);
+    let kept: RegionSlot = match taken {
+        RegionSlot::NoRegion => RegionSlot::NoRegion,
+        RegionSlot::HasRegion(region) => if op == Op::Deregister {
+            match rdma_deregister(inout fab, sink region) {
+                RdmaDeregistered::RdmaReturned(data) => {
+                    answer(inout s, Answer::Ok);
+                    put_seq(inout s, in data[0..data.len()]);
+                    RegionSlot::NoRegion
+                },
+                RdmaDeregistered::RdmaKeptRegion(refused, e) => {
+                    put_error(inout s, e);
+                    RegionSlot::HasRegion(refused)
+                },
+            }
+        } else if op == Op::WriteLocal {
+            let at = word(inout s, in ops);
+            let len = word(inout s, in ops);
+            let seed = word(inout s, in ops);
+            let data = pattern(len, seed);
+            match rdma_write_local(inout fab, in region, at, in data[0..data.len()]) {
+                Result::Ok(written) => {
+                    answer(inout s, Answer::Ok);
+                    put(inout s, written);
+                },
+                Result::Err(e) => put_error(inout s, e),
+            }
+            RegionSlot::HasRegion(region)
+        } else if op == Op::ReadLocal {
+            match rdma_read_local(in fab, in region) {
+                Result::Ok(data) => {
+                    answer(inout s, Answer::Ok);
+                    put_seq(inout s, in data[0..data.len()]);
+                },
+                Result::Err(e) => put_error(inout s, e),
+            }
+            RegionSlot::HasRegion(region)
+        } else {
+            // Abandoned on its own fabric.
+            answer(inout s, Answer::Ok);
+            discard_region(inout fab, inout other, RegionSlot::HasRegion(region));
+            RegionSlot::NoRegion
+        },
+    };
+    put_region(inout fab, inout other, sink rest, slot, sink kept)
+}
+
+fn post_op(
+    inout fab: RdmaFabric,
+    inout other: RdmaFabric,
+    inout s.{answers, at, grants, keys}: Script,
+    in ops: Slice[u64],
+    sink leases: Leases,
+) -> Leases {
+    let key = word(inout s, in ops);
+    let at = word(inout s, in ops);
+    let len = word(inout s, in ops);
+    let grant = word(inout s, in ops);
+    let remote_at = word(inout s, in ops);
+    let imm = narrow(word(inout s, in ops));
+    let slot = word(inout s, in ops);
+    let rkey_xor = narrow(word(inout s, in ops));
+    let node_xor = narrow(word(inout s, in ops));
+    let src = s.keys.try_get(key)
+        .unwrap_or(
+            RdmaLocalKey { fabric: 0, node: 0, slot: 0, generation: 0 },
+        );
+    let mut remote = s.grants.try_get(grant)
+        .unwrap_or(
+            RemoteSlotGrant { fabric: 0, node: 0, rkey: 0, len: 0 },
+        );
+    remote.rkey = remote.rkey ^ rkey_xor;
+    remote.node = remote.node ^ node_xor;
+    match rdma_post_write_with_imm(inout fab, src, at, len, remote, remote_at, imm) {
+        Result::Ok(lease) => {
+            answer(inout s, Answer::Ok);
+            put(inout s, rdma_wr_id(in lease));
+            put_lease(inout fab, inout other, sink leases, slot, LeaseSlot::HasLease(lease))
+        },
+        Result::Err(e) => {
+            put_error(inout s, e);
+            leases
+        },
+    }
+}
+
+fn put_outcome(
+    inout fab: RdmaFabric,
+    inout other: RdmaFabric,
+    inout s.{answers}: Script,
+    sink outcome: RdmaOutcome,
+) -> LeaseSlot {
+    match outcome {
+        RdmaOutcome::RdmaDone(wc) => {
+            answer(inout s, Answer::Ok);
+            put(inout s, wc.wr_id);
+            put(inout s, status_word(wc.status));
+            put(inout s, wc.bytes);
+            LeaseSlot::NoLease
+        },
+        RdmaOutcome::RdmaFailed(e) => {
+            put_error(inout s, e);
+            LeaseSlot::NoLease
+        },
+        RdmaOutcome::RdmaPending(lease) => {
+            answer(inout s, Answer::Pending);
+            LeaseSlot::HasLease(lease)
+        },
+        RdmaOutcome::RdmaForeign(lease) => {
+            answer(inout s, Answer::ForeignLease);
+            discard_lease(inout other, inout fab, LeaseSlot::HasLease(lease));
+            LeaseSlot::NoLease
+        },
+    }
+}
+
+// An operation on the lease in the slot the next word names.
+fn lease_op(
+    inout fab: RdmaFabric,
+    inout other: RdmaFabric,
+    inout s.{answers, at}: Script,
+    in ops: Slice[u64],
+    op: u64,
+    sink leases: Leases,
+) -> Leases {
+    let slot = word(inout s, in ops);
+    let TakenLease { taken, rest } = take_lease(sink leases, slot);
+    let kept: LeaseSlot = match taken {
+        LeaseSlot::NoLease => LeaseSlot::NoLease,
+        LeaseSlot::HasLease(lease) => if op == Op::PollWc {
+            let outcome = rdma_poll_wc(inout fab, sink lease);
+            put_outcome(inout fab, inout other, inout s, sink outcome)
+        } else if op == Op::AwaitWc {
+            let outcome = rdma_await_wc(inout fab, sink lease);
+            put_outcome(inout fab, inout other, inout s, sink outcome)
+        } else {
+            answer(inout s, Answer::Ok);
+            discard_lease(inout fab, inout other, LeaseSlot::HasLease(lease));
+            LeaseSlot::NoLease
+        },
+    };
+    put_lease(inout fab, inout other, sink rest, slot, sink kept)
+}
+
+// An operation that names no handle slot.
+fn fabric_op(
+    inout fab: RdmaFabric,
+    inout s.{answers, at, grants}: Script,
+    in ops: Slice[u64],
+    op: u64,
+) {
+    if op == Op::Progress {
+        let max = word(inout s, in ops);
+        let ran = rdma_progress(inout fab, max);
+        answer(inout s, Answer::Ok);
+        put(inout s, ran);
+    } else if op == Op::PollRecv {
+        let node = narrow(word(inout s, in ops));
+        match rdma_poll_recv(inout fab, node) {
+            Option::Some(c) => {
+                answer(inout s, Answer::Ok);
+                put(inout s, widen_u64(c.from));
+                put(inout s, widen_u64(c.imm));
+                put(inout s, c.bytes);
+            },
+            Option::None => answer(inout s, Answer::Nothing),
+        }
+    } else if op == Op::ReadRemote {
+        let grant = word(inout s, in ops);
+        let rkey_xor = narrow(word(inout s, in ops));
+        let mut remote = s.grants.try_get(grant)
+            .unwrap_or(
+                RemoteSlotGrant { fabric: 0, node: 0, rkey: 0, len: 0 },
+            );
+        remote.rkey = remote.rkey ^ rkey_xor;
+        match rdma_read_remote(in fab, remote) {
+            Option::Some(data) => {
+                answer(inout s, Answer::Ok);
+                put_seq(inout s, in data[0..data.len()]);
+            },
+            Option::None => answer(inout s, Answer::Nothing),
+        }
+    } else {
+        let leaks = rdma_leaks(in fab);
+        answer(inout s, Answer::Ok);
+        put(inout s, leaks.leases);
+        put(inout s, leaks.regions);
+    }
+}
+
+// One operation on `fab`; `other` is the second fabric of the script.
+fn step(
+    inout fab: RdmaFabric,
+    inout other: RdmaFabric,
+    inout s.{answers, at, grants, keys}: Script,
+    in ops: Slice[u64],
+    op: u64,
+    sink handles: Handles,
+) -> Handles {
+    let Handles { regions, leases } = handles;
+    if op == Op::Register {
+        let next = register_op(inout fab, inout other, inout s, in ops, sink regions);
+        Handles { regions: next, leases }
+    } else if op == Op::Deregister
+        || op == Op::WriteLocal
+        || op == Op::ReadLocal
+        || op == Op::AbandonRegion
+    {
+        let next = region_op(inout fab, inout other, inout s, in ops, op, sink regions);
+        Handles { regions: next, leases }
+    } else if op == Op::Post {
+        let next = post_op(inout fab, inout other, inout s, in ops, sink leases);
+        Handles { regions, leases: next }
+    } else if op == Op::PollWc || op == Op::AwaitWc || op == Op::AbandonWrite {
+        let next = lease_op(inout fab, inout other, inout s, in ops, op, sink leases);
+        Handles { regions, leases: next }
+    } else {
+        fabric_op(inout fab, inout s, in ops, op);
+        Handles { regions, leases }
+    }
+}
+
+fn run_ops(
+    inout a: RdmaFabric,
+    inout b: RdmaFabric,
+    inout s: Script,
+    in ops: Slice[u64],
+    in expected: Slice[u64],
+    sink handles: Handles,
+) {
+    if s.at >= ops.len() {
+        let Handles { regions, leases } = handles;
+        let Regions { r0, r1, r2, r3, r4 } = regions;
+        discard_region(inout a, inout b, sink r0);
+        discard_region(inout a, inout b, sink r1);
+        discard_region(inout a, inout b, sink r2);
+        discard_region(inout a, inout b, sink r3);
+        discard_region(inout a, inout b, sink r4);
+        let Leases { l0, l1, l2, l3, l4 } = leases;
+        discard_lease(inout a, inout b, sink l0);
+        discard_lease(inout a, inout b, sink l1);
+        discard_lease(inout a, inout b, sink l2);
+        discard_lease(inout a, inout b, sink l3);
+        discard_lease(inout a, inout b, sink l4);
+        return;
+    }
+    let op = word(inout s, in ops);
+    // Abandoning names no fabric; every other operation names one next.
+    let second = if op == Op::AbandonWrite || op == Op::AbandonRegion {
+        false
+    } else {
+        word(inout s, in ops) != 0
+    };
+    let next = if second {
+        step(inout b, inout a, inout s, in ops, op, sink handles)
+    } else {
+        step(inout a, inout b, inout s, in ops, op, sink handles)
+    };
+    // Stop at the first answer that differs: the operands of later operations
+    // only parse against the handles the recording had.
+    while s.checked < s.answers.len() {
+        if s.checked >= expected.len()
+            || s.answers.try_get(s.checked).unwrap_or(0) != expected.try_get(s.checked).unwrap_or(0)
+        {
+            s.at = ops.len();
+            break;
+        }
+        s.checked = s.checked +% 1;
+    }
+    run_ops(inout a, inout b, inout s, in ops, in expected, sink next);
+}
+
+// Whether the script answers as recorded.
+fn script_matches(in ops: Slice[u64], in expected: Slice[u64]) -> bool {
+    let mut s = Script {
+        keys: ChunkSeq::new[RdmaLocalKey](),
+        grants: ChunkSeq::new[RemoteSlotGrant](),
+        answers: ChunkSeq::new[u64](),
+        at: 0,
+        checked: 0,
+    };
+    let nodes_a = narrow(word(inout s, in ops));
+    let nodes_b = narrow(word(inout s, in ops));
+    let mut a = rdma_fabric_new(FABRIC_A, nodes_a);
+    let mut b = rdma_fabric_new(FABRIC_B, nodes_b);
+    let handles = Handles { regions: no_regions(), leases: no_leases() };
+    run_ops(inout a, inout b, inout s, in ops, in expected, sink handles);
+    s.checked == expected.len() && s.answers.len() == expected.len()
+}
+
+fn replay(in text: Slice[u8]) -> bool {
+    let ix = index(in text);
+    let scripts = call_count(in ix);
+    let mut all = scripts >= LEAST_SCRIPTS;
+    for i in 0..scripts {
+        let c = call(in ix, i);
+        let ops = words_arg(in text, in ix, c, 0);
+        let (start, end) = result(in text, in ix, c);
+        let expected = decode_words(in text[start..end]);
+        if !script_matches(in ops[0..ops.len()], in expected[0..expected.len()]) {
+            all = false;
+        }
+    }
+    all
+}
+
+// A node holds `RDMA_MAX_REGIONS` regions and refuses the next; deregistering
+// one makes room, in the slot it freed.
+fn region_limit_holds() -> bool {
+    let mut f = rdma_fabric_new(FABRIC_A, 1);
+    let mut other = rdma_fabric_new(FABRIC_B, 1);
+    let empty: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let access = RdmaAccess { remote_write: true };
+    let mut registered = 0;
+    for i in 1..RDMA_MAX_REGIONS {
+        match rdma_register(inout f, 0, in empty[0..0], access) {
+            Result::Ok(region) => {
+                registered = registered +% 1;
+                discard_region(inout f, inout other, RegionSlot::HasRegion(region));
+            },
+            Result::Err(_) => {},
+        }
+    }
+    let last = match rdma_register(inout f, 0, in empty[0..0], access) {
+        Result::Ok(region) => region,
+        Result::Err(_) => return false,
+    };
+    let freed = rdma_grant(in last);
+    let full = match rdma_register(inout f, 0, in empty[0..0], access) {
+        Result::Ok(region) => {
+            discard_region(inout f, inout other, RegionSlot::HasRegion(region));
+            false
+        },
+        Result::Err(e) => e == RdmaError::RdmaTooManyRegions,
+    };
+    let released = match rdma_deregister(inout f, sink last) {
+        RdmaDeregistered::RdmaReturned(data) => data.is_empty(),
+        RdmaDeregistered::RdmaKeptRegion(region, _) => {
+            discard_region(inout f, inout other, RegionSlot::HasRegion(region));
+            false
+        },
+    };
+    let reused = match rdma_register(inout f, 0, in empty[0..0], access) {
+        Result::Ok(region) => {
+            let grant = rdma_grant(in region);
+            discard_region(inout f, inout other, RegionSlot::HasRegion(region));
+            // The same slot (the high half of the rkey) under a new generation.
+            (grant.rkey >> RKEY_SLOT_SHIFT) == (freed.rkey >> RKEY_SLOT_SHIFT)
+                && grant.rkey != freed.rkey
+        },
+        Result::Err(_) => false,
+    };
+    registered == RDMA_MAX_REGIONS -% 1 && full && released && reused
+}
+
+fn golden() -> Str {
+    include_str("data/rdma.calls")
+}
+
+pub fn main() -> u64 {
+    let text = golden();
+    let recorded = replay(in text.as_bytes());
+    let limit = region_limit_holds();
+    if recorded && limit { 0 } else { EXIT_MISMATCH }
+}

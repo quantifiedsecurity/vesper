@@ -1,0 +1,310 @@
+// Component values: `wasmtime_component_val_t`, read and written by address.
+// A value is `VALUE_BYTES` long: its kind, then a union whose members start at
+// `PAYLOAD`. Strings, names, lists, tuples and records are a length and a
+// pointer there; an option is a pointer to a value, or 0; a result is a flag
+// and a pointer; a variant is a name and a pointer. Wasmtime owns what a value
+// points to, so it is made with the calls here and freed by `delete_values`.
+//
+// The `set_` and `new_` calls write into a value that holds nothing: one from
+// `new_values`, a new list, tuple or record element, or one `boxed` has moved
+// from. They do not free what a value already holds; `clear_value` does.
+use self::memory::{
+    WORD_BYTES,
+    allocate,
+    byte_at,
+    bytes_at,
+    release,
+    word_at,
+    write_byte,
+    write_bytes,
+    write_word,
+};
+
+// `wasmtime_component_valkind_t`, the number each kind has in a value.
+const TAG_BOOL: u8 = 0;
+const TAG_S8: u8 = 1;
+const TAG_U8: u8 = 2;
+const TAG_S16: u8 = 3;
+const TAG_U16: u8 = 4;
+const TAG_S32: u8 = 5;
+const TAG_U32: u8 = 6;
+const TAG_S64: u8 = 7;
+const TAG_U64: u8 = 8;
+const TAG_F32: u8 = 9;
+const TAG_F64: u8 = 10;
+const TAG_CHAR: u8 = 11;
+const TAG_TEXT: u8 = 12;
+const TAG_LIST: u8 = 13;
+const TAG_RECORD: u8 = 14;
+const TAG_TUPLE: u8 = 15;
+const TAG_VARIANT: u8 = 16;
+const TAG_ENUM: u8 = 17;
+const TAG_OPTIONAL: u8 = 18;
+const TAG_OUTCOME: u8 = 19;
+const TAG_FLAGS: u8 = 20;
+const TAG_RESOURCE: u8 = 21;
+const TAG_MAP: u8 = 22;
+
+pub enum ValueKind {
+    Bool,
+    S8,
+    U8,
+    S16,
+    U16,
+    S32,
+    U32,
+    S64,
+    U64,
+    F32,
+    F64,
+    Char,
+    Text,
+    List,
+    Record,
+    Tuple,
+    Variant,
+    Enum,
+    Optional,
+    Outcome,
+    Flags,
+    Resource,
+    Map,
+}
+
+pub const VALUE_BYTES: u64 = 32;
+const BYTE_MASK: u64 = 255;
+const SHORT_MASK: u64 = 65535;
+const INT_MASK: u64 = 4294967295;
+const WORD_MASK: u64 = 18446744073709551615;
+const PAYLOAD: u64 = 8;
+// The second word of a two-word payload, and the third of a variant.
+const PAYLOAD_DATA: u64 = 16;
+const VARIANT_VALUE: u64 = 24;
+// A record entry is a `wasm_name_t` and then a value.
+const NAME_BYTES: u64 = 16;
+const FIELD_BYTES: u64 = 48;
+
+pub fn kind_of(value: u64) -> ValueKind eff [Ffi[WasmtimeMemory]] {
+    let kind = byte_at(value);
+    match kind {
+        TAG_BOOL => ValueKind::Bool,
+        TAG_S8 => ValueKind::S8,
+        TAG_U8 => ValueKind::U8,
+        TAG_S16 => ValueKind::S16,
+        TAG_U16 => ValueKind::U16,
+        TAG_S32 => ValueKind::S32,
+        TAG_U32 => ValueKind::U32,
+        TAG_S64 => ValueKind::S64,
+        TAG_U64 => ValueKind::U64,
+        TAG_F32 => ValueKind::F32,
+        TAG_F64 => ValueKind::F64,
+        TAG_CHAR => ValueKind::Char,
+        TAG_TEXT => ValueKind::Text,
+        TAG_LIST => ValueKind::List,
+        TAG_RECORD => ValueKind::Record,
+        TAG_TUPLE => ValueKind::Tuple,
+        TAG_VARIANT => ValueKind::Variant,
+        TAG_ENUM => ValueKind::Enum,
+        TAG_OPTIONAL => ValueKind::Optional,
+        TAG_OUTCOME => ValueKind::Outcome,
+        TAG_FLAGS => ValueKind::Flags,
+        TAG_RESOURCE => ValueKind::Resource,
+        _ => ValueKind::Map,
+    }
+}
+
+fn kind_number(in kind: ValueKind) -> u8 {
+    match kind {
+        ValueKind::Bool => TAG_BOOL,
+        ValueKind::S8 => TAG_S8,
+        ValueKind::U8 => TAG_U8,
+        ValueKind::S16 => TAG_S16,
+        ValueKind::U16 => TAG_U16,
+        ValueKind::S32 => TAG_S32,
+        ValueKind::U32 => TAG_U32,
+        ValueKind::S64 => TAG_S64,
+        ValueKind::U64 => TAG_U64,
+        ValueKind::F32 => TAG_F32,
+        ValueKind::F64 => TAG_F64,
+        ValueKind::Char => TAG_CHAR,
+        ValueKind::Text => TAG_TEXT,
+        ValueKind::List => TAG_LIST,
+        ValueKind::Record => TAG_RECORD,
+        ValueKind::Tuple => TAG_TUPLE,
+        ValueKind::Variant => TAG_VARIANT,
+        ValueKind::Enum => TAG_ENUM,
+        ValueKind::Optional => TAG_OPTIONAL,
+        ValueKind::Outcome => TAG_OUTCOME,
+        ValueKind::Flags => TAG_FLAGS,
+        ValueKind::Resource => TAG_RESOURCE,
+        ValueKind::Map => TAG_MAP,
+    }
+}
+
+// `count` values, each `false`, or 0 when C has no memory.
+pub fn new_values(count: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    allocate(count, VALUE_BYTES)
+}
+
+pub fn value_at(values: u64, index: u64) -> u64 {
+    values +% index *% VALUE_BYTES
+}
+
+// Frees all `value` points to and makes it `false`, ready to be set again.
+pub fn clear_value(value: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    Wasmtime::wasmtime_component_val_delete(value);
+    write_byte(value, TAG_BOOL);
+    write_word(value +% PAYLOAD, 0);
+}
+
+// Frees the `count` values of `new_values` and all they point to.
+pub fn delete_values(values: u64, count: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    for i in 0..count {
+        Wasmtime::wasmtime_component_val_delete(value_at(values, i));
+    }
+    release(values);
+}
+
+// The bytes a number, `bool` or character of this kind has.
+fn width_mask(in kind: ValueKind) -> u64 {
+    match kind {
+        ValueKind::Bool | ValueKind::S8 | ValueKind::U8 => BYTE_MASK,
+        ValueKind::S16 | ValueKind::U16 => SHORT_MASK,
+        ValueKind::S32 | ValueKind::U32 | ValueKind::F32 | ValueKind::Char => INT_MASK,
+        _ => WORD_MASK,
+    }
+}
+
+// The bits of a number, `bool` or character: a signed one is not extended.
+pub fn scalar_of(value: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let kind = kind_of(value);
+    // Wasmtime writes only the bytes of the kind.
+    word_at(value +% PAYLOAD) & width_mask(in kind)
+}
+
+pub fn set_scalar(value: u64, in kind: ValueKind, bits: u64) eff [Ffi[WasmtimeMemory]] {
+    write_byte(value, kind_number(in kind));
+    write_word(value +% PAYLOAD, bits);
+}
+
+// Fills the `wasm_name_t` at `name` with a copy of `bytes`.
+fn set_name(name: u64, in bytes: Slice[u8]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    Wasmtime::wasm_byte_vec_new_at(name, bytes.len());
+    let data = word_at(name +% WORD_BYTES);
+    write_bytes(data, in bytes);
+}
+
+fn name_at(name: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    let length = word_at(name);
+    let data = word_at(name +% WORD_BYTES);
+    bytes_at(data, length)
+}
+
+// The text of a string or enum value, or the case name of a variant.
+pub fn string_of(value: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    name_at(value +% PAYLOAD)
+}
+
+// Makes `value` a string (`ValueKind::Text`) or an enum case (`Enum`).
+pub fn set_bytes(value: u64, in kind: ValueKind, in bytes: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    write_byte(value, kind_number(in kind));
+    set_name(value +% PAYLOAD, in bytes);
+}
+
+// How many elements a list or tuple, or fields a record, has.
+pub fn length_of(value: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(value +% PAYLOAD)
+}
+
+// The address of element `index` of a list or tuple.
+pub fn element_of(value: u64, index: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    value_at(word_at(value +% PAYLOAD_DATA), index)
+}
+
+// Wasmtime leaves new elements unset; make each one `false`.
+fn clear(start: u64, bytes: u64) eff [Ffi[WasmtimeMemory]] {
+    let mut at: u64 = 0;
+    while at < bytes {
+        write_word(start +% at, 0);
+        at = at +% WORD_BYTES;
+    }
+}
+
+pub fn new_list(value: u64, count: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    write_byte(value, kind_number(in ValueKind::List));
+    Wasmtime::wasmtime_component_vallist_new_uninit(value +% PAYLOAD, count);
+    clear(word_at(value +% PAYLOAD_DATA), count *% VALUE_BYTES);
+}
+
+pub fn new_tuple(value: u64, count: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    write_byte(value, kind_number(in ValueKind::Tuple));
+    Wasmtime::wasmtime_component_valtuple_new_uninit(value +% PAYLOAD, count);
+    clear(word_at(value +% PAYLOAD_DATA), count *% VALUE_BYTES);
+}
+
+fn entry_of(value: u64, index: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(value +% PAYLOAD_DATA) +% index *% FIELD_BYTES
+}
+
+// A record of `count` fields, each to be named with `set_field_name`.
+pub fn new_record(value: u64, count: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    write_byte(value, kind_number(in ValueKind::Record));
+    Wasmtime::wasmtime_component_valrecord_new_uninit(value +% PAYLOAD, count);
+    clear(word_at(value +% PAYLOAD_DATA), count *% FIELD_BYTES);
+}
+
+pub fn field_name(value: u64, index: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    name_at(entry_of(value, index))
+}
+
+pub fn set_field_name(value: u64, index: u64, in name: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    set_name(entry_of(value, index), in name);
+}
+
+pub fn field_value(value: u64, index: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    entry_of(value, index) +% NAME_BYTES
+}
+
+// Moves the value at `value` to the heap, for an option, result or variant to
+// hold.
+pub fn boxed(value: u64) -> u64 eff [Ffi[Wasmtime]] {
+    Wasmtime::wasmtime_component_val_new(value)
+}
+
+// The value an option holds, 0 for none.
+pub fn option_payload(value: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(value +% PAYLOAD)
+}
+
+// `payload` is from `boxed`, or 0 for none.
+pub fn set_option(value: u64, payload: u64) eff [Ffi[WasmtimeMemory]] {
+    write_byte(value, kind_number(in ValueKind::Optional));
+    write_word(value +% PAYLOAD, payload);
+}
+
+pub fn result_is_ok(value: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    byte_at(value +% PAYLOAD) != 0
+}
+
+pub fn result_payload(value: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(value +% PAYLOAD_DATA)
+}
+
+pub fn set_result(value: u64, ok: bool, payload: u64) eff [Ffi[WasmtimeMemory]] {
+    write_byte(value, kind_number(in ValueKind::Outcome));
+    write_byte(value +% PAYLOAD, if ok { 1 } else { 0 });
+    write_word(value +% PAYLOAD_DATA, payload);
+}
+
+pub fn variant_payload(value: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(value +% VARIANT_VALUE)
+}
+
+pub fn set_variant(value: u64, in name: Slice[u8], payload: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    write_byte(value, kind_number(in ValueKind::Variant));
+    set_name(value +% PAYLOAD, in name);
+    write_word(value +% VARIANT_VALUE, payload);
+}

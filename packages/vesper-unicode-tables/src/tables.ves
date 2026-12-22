@@ -1,0 +1,492 @@
+// The three table files. Packed words are `u64`, sorted by their high bits so
+// that the reader can binary search them.
+use self::emit::{add, add_const, add_header, add_table};
+use self::ucd::{
+    BYTE_FIELD,
+    CCC_AT,
+    CODE_POINTS,
+    IN_ALPHABETIC,
+    IN_CASED,
+    IN_EXCLUDED,
+    IN_IGNORABLE,
+    IN_NFD_NO,
+    IN_NUMERIC,
+    POOL_LENGTH_BITS,
+    QC_AT,
+    QC_MAYBE,
+    QC_NO,
+    SCALAR_BITS,
+    Ucd,
+};
+use self::words::{get, put, shl, shr};
+
+const CCC_START_SHIFT: u64 = 29;
+const CCC_END_SHIFT: u64 = 8;
+const CCC_MASK: u64 = 255;
+const DECOMP_CP_SHIFT: u64 = 32;
+const DECOMP_OFFSET_SHIFT: u64 = 8;
+const DECOMP_OFFSET_MASK: u64 = 16777215;
+const DECOMP_LEN_MASK: u64 = 255;
+const COMPOSE_FIRST_SHIFT: u64 = 42;
+const COMPOSE_SECOND_SHIFT: u64 = 21;
+const RANGE_START_SHIFT: u64 = 24;
+const RANGE_END_SHIFT: u64 = 2;
+const RANGE_VALUE_MASK: u64 = 3;
+const RUN_FIRST_SHIFT: u64 = 24;
+const RUN_SPAN_SHIFT: u64 = 1;
+const RUN_SPAN_MASK: u64 = 8388607;
+const RUN_STEP_MASK: u64 = 1;
+const SCALAR_MASK: u64 = 2097151;
+const CLASS_IGNORABLE: u64 = 1;
+const CLASS_CASED: u64 = 2;
+// The longest run step: the alternating upper/lower pairs of Latin Extended.
+const MAX_STEP: u64 = 2;
+
+// The generated constants a table's search names.
+const CCC_START_NAME: Str = "CCC_START_SHIFT";
+const DECOMP_CP_NAME: Str = "DECOMP_CP_SHIFT";
+const COMPOSE_SECOND_NAME: Str = "COMPOSE_SECOND_SHIFT";
+const RANGE_START_NAME: Str = "RANGE_START_SHIFT";
+const RUN_FIRST_NAME: Str = "RUN_FIRST_SHIFT";
+// A canonical mapping of two code points can compose.
+const PAIR_LENGTH: u64 = 2;
+// The shift name of a search keyed on the whole word.
+const WHOLE_WORD: Str = "0";
+const NO_SEARCH: Str = "";
+
+// Trims the blank line the last table leaves at the end of a file.
+fn finish(sink r#out: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut text = r#out;
+    text.truncate(text.len() -% 1);
+    text
+}
+
+// Maximal ranges of equal values over consecutive code points, packed as
+// `start << start_shift | end << end_shift | value`. `marks` holds each code
+// point's value plus one, or 0 for none.
+fn ranges(in marks: ChunkSeq[u64], start_shift: u64, end_shift: u64) -> ChunkSeq[u64] {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut first: u64 = 0;
+    while first < CODE_POINTS {
+        let mark = get(in marks, first);
+        let mut end = first +% 1;
+        while end < CODE_POINTS && get(in marks, end) == mark {
+            end = end +% 1;
+        }
+        if mark != 0 {
+            let last = end -% 1;
+            words.push(shl(first, start_shift) | shl(last, end_shift) | (mark -% 1));
+        }
+        first = end;
+    }
+    words
+}
+
+// Marks the code points that have the flag `bit`.
+fn flag_marks(in u: Ucd, bit: u64) -> ChunkSeq[u64] {
+    let mut marks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for cp in 0..CODE_POINTS {
+        marks.push(
+            if (get(in u.props, cp) & bit) != 0 {
+                1
+            } else {
+                0
+            }
+        );
+    }
+    marks
+}
+
+// The ranges of the code points that have the flag `bit`.
+fn flag_ranges(in u: Ucd, bit: u64) -> ChunkSeq[u64] {
+    let marks = flag_marks(in u, bit);
+    ranges(in marks, RANGE_START_SHIFT, RANGE_END_SHIFT)
+}
+
+// Marks each code point with its combining class plus one, unless it is 0.
+fn combining_marks(in u: Ucd) -> ChunkSeq[u64] {
+    let mut marks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for cp in 0..CODE_POINTS {
+        let ccc = shr(get(in u.props, cp), CCC_AT) & BYTE_FIELD;
+        marks.push(if ccc != 0 { ccc +% 1 } else { 0 });
+    }
+    marks
+}
+
+fn combining_ranges(in u: Ucd) -> ChunkSeq[u64] {
+    let marks = combining_marks(in u);
+    ranges(in marks, CCC_START_SHIFT, CCC_END_SHIFT)
+}
+
+// Marks each code point with its quick check field, which is already the
+// answer plus one.
+fn quick_check_marks(in u: Ucd) -> ChunkSeq[u64] {
+    let mut marks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for cp in 0..CODE_POINTS {
+        marks.push(shr(get(in u.props, cp), QC_AT) & BYTE_FIELD);
+    }
+    marks
+}
+
+fn quick_check_ranges(in u: Ucd) -> ChunkSeq[u64] {
+    let marks = quick_check_marks(in u);
+    ranges(in marks, RANGE_START_SHIFT, RANGE_END_SHIFT)
+}
+
+// The full canonical decomposition of `cp`, appended to `out`.
+fn decompose(in u: Ucd, cp: u64, inout r#out: ChunkSeq[u64]) {
+    let entry = get(in u.maps.canonical, cp);
+    let start = shr(entry, POOL_LENGTH_BITS);
+    let count = entry & BYTE_FIELD;
+    for i in 0..count {
+        let c = u.maps.pool.try_get(start +% i).unwrap_or(0);
+        if get(in u.maps.canonical, c) != 0 {
+            decompose(in u, c, inout r#out);
+        } else {
+            r#out.push(c);
+        }
+    }
+}
+
+// The keys into the pool, and the pool.
+fn decompositions(in u: Ucd) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut pool: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for cp in 0..CODE_POINTS {
+        if get(in u.maps.canonical, cp) != 0 {
+            let offset = pool.len();
+            decompose(in u, cp, inout pool);
+            let count = pool.len() -% offset;
+            keys.push(shl(cp, DECOMP_CP_SHIFT) | shl(offset, DECOMP_OFFSET_SHIFT) | count);
+        }
+    }
+    (keys, pool)
+}
+
+// Adds `value` to the ascending `words`.
+fn insert_sorted(inout words: ChunkSeq[u64], value: u64) {
+    words.push(value);
+    let mut at = words.len() -% 1;
+    while at > 0 && get(in words, at -% 1) > value {
+        let previous = get(in words, at -% 1);
+        put(inout words, at, previous);
+        at = at -% 1;
+    }
+    put(inout words, at, value);
+}
+
+fn composites(in u: Ucd) -> ChunkSeq[u64] {
+    let mut pairs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for cp in 0..CODE_POINTS {
+        let entry = get(in u.maps.canonical, cp);
+        if (entry & BYTE_FIELD) == PAIR_LENGTH && (get(in u.props, cp) & IN_EXCLUDED) == 0 {
+            let start = shr(entry, POOL_LENGTH_BITS);
+            let first = u.maps.pool.try_get(start).unwrap_or(0);
+            let second = u.maps.pool.try_get(start +% 1).unwrap_or(0);
+            let pair = shl(first, COMPOSE_FIRST_SHIFT) | shl(second, COMPOSE_SECOND_SHIFT) | cp;
+            insert_sorted(inout pairs, pair);
+        }
+    }
+    pairs
+}
+
+fn nfd_no_ranges(in u: Ucd) -> ChunkSeq[u64] {
+    flag_ranges(in u, IN_NFD_NO)
+}
+
+pub fn norm_file(in u: Ucd) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    add_header(inout r#out, in "Unicode normalization data");
+    add_const(inout r#out, in "SCALAR_MASK", SCALAR_MASK);
+    add_const(inout r#out, in "CCC_END_SHIFT", CCC_END_SHIFT);
+    add_const(inout r#out, in CCC_START_NAME, CCC_START_SHIFT);
+    add_const(inout r#out, in "CCC_MASK", CCC_MASK);
+    add_const(inout r#out, in DECOMP_CP_NAME, DECOMP_CP_SHIFT);
+    add_const(inout r#out, in "DECOMP_OFFSET_SHIFT", DECOMP_OFFSET_SHIFT);
+    add_const(inout r#out, in "DECOMP_OFFSET_MASK", DECOMP_OFFSET_MASK);
+    add_const(inout r#out, in "DECOMP_LEN_MASK", DECOMP_LEN_MASK);
+    add_const(inout r#out, in "COMPOSE_FIRST_SHIFT", COMPOSE_FIRST_SHIFT);
+    add_const(inout r#out, in COMPOSE_SECOND_NAME, COMPOSE_SECOND_SHIFT);
+    add_const(inout r#out, in RANGE_START_NAME, RANGE_START_SHIFT);
+    add_const(inout r#out, in "RANGE_END_SHIFT", RANGE_END_SHIFT);
+    add_const(inout r#out, in "RANGE_VALUE_MASK", RANGE_VALUE_MASK);
+    add_const(inout r#out, in "QC_NO", QC_NO);
+    add_const(inout r#out, in "QC_MAYBE", QC_MAYBE);
+    add(inout r#out, in "\n");
+    let ccc = combining_ranges(in u);
+    add_table(
+        inout r#out,
+        in "CCC_RANGES",
+        in "Canonical combining classes: `start << 29 | end << 8 | ccc` per range with ccc != 0.",
+        in ccc.as_slice(),
+        in CCC_START_NAME,
+    );
+    let (keys, pool) = decompositions(in u);
+    add_table(
+        inout r#out,
+        in "DECOMP_KEYS",
+        in "Full canonical decompositions: `cp << 32 | offset << 8 | length` into `DECOMP_POOL`.",
+        in keys.as_slice(),
+        in DECOMP_CP_NAME,
+    );
+    add_table(
+        inout r#out,
+        in "DECOMP_POOL",
+        in "The chars of every `DECOMP_KEYS` entry.",
+        in pool.as_slice(),
+        in NO_SEARCH,
+    );
+    let pairs = composites(in u);
+    add_table(
+        inout r#out,
+        in "COMPOSE_PAIRS",
+        in "Primary composites: `first << 42 | second << 21 | composite`, sorted.",
+        in pairs.as_slice(),
+        in COMPOSE_SECOND_NAME,
+    );
+    let nfc = quick_check_ranges(in u);
+    add_table(
+        inout r#out,
+        in "NFC_QC_RANGES",
+        in "NFC_Quick_Check: `start << 24 | end << 2 | value` (0 No, 1 Maybe); others are Yes.",
+        in nfc.as_slice(),
+        in RANGE_START_NAME,
+    );
+    let nfd = nfd_no_ranges(in u);
+    add_table(
+        inout r#out,
+        in "NFD_QC_RANGES",
+        in "NFD_Quick_Check No: `start << 24 | end << 2`; others are Yes.",
+        in nfd.as_slice(),
+        in RANGE_START_NAME,
+    );
+    finish(sink r#out)
+}
+
+// The mapping of `cp` plus one, 0 for none: the unconditional SpecialCasing
+// mapping replaces the simple one, and a mapping to itself is left out.
+fn single(
+    in simple: ChunkSeq[u64],
+    in count: ChunkSeq[u64],
+    in word: ChunkSeq[u64],
+    cp: u64,
+) -> u64 {
+    let mut target = get(in simple, cp);
+    let special = get(in count, cp);
+    if special == 1 {
+        target = get(in word, cp) +% 1;
+    } else if special > 1 {
+        target = 0;
+    }
+    if target == cp +% 1 { 0 } else { target }
+}
+
+// A run of code points `step` apart, from `first` to `last`.
+fn run_key(first: u64, last: u64, step: u64) -> u64 {
+    shl(first, RUN_FIRST_SHIFT) | shl(last -% first, RUN_SPAN_SHIFT) | (step -% 1)
+}
+
+// The run keys and deltas of one case mapping: each run maps every `cp` it
+// holds to `cp + delta`.
+fn case_runs(
+    in simple: ChunkSeq[u64],
+    in count: ChunkSeq[u64],
+    in word: ChunkSeq[u64],
+) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut deltas: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut open = false;
+    let mut first: u64 = 0;
+    let mut last: u64 = 0;
+    let mut delta: u64 = 0;
+    let mut step: u64 = 0;
+    for cp in 0..CODE_POINTS {
+        let target = single(in simple, in count, in word, cp);
+        if target == 0 {
+            continue;
+        }
+        let shift = target -% 1 -% cp;
+        // A run of one code point takes its step from the next one.
+        let single_point = first == last;
+        let gap = cp -% last;
+        let joins = (single_point && gap <= MAX_STEP) || (!single_point && gap == step);
+        if open && delta == shift && joins {
+            if single_point {
+                step = gap;
+            }
+            last = cp;
+        } else {
+            if open {
+                keys.push(run_key(first, last, step));
+                deltas.push(delta);
+            }
+            open = true;
+            first = cp;
+            last = cp;
+            delta = shift;
+            step = 1;
+        }
+    }
+    if open {
+        keys.push(run_key(first, last, step));
+        deltas.push(delta);
+    }
+    (keys, deltas)
+}
+
+// The code points with a multi-character mapping, and the mappings.
+fn multi(in count: ChunkSeq[u64], in word: ChunkSeq[u64]) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for cp in 0..CODE_POINTS {
+        if get(in count, cp) > 1 {
+            keys.push(cp);
+            values.push(get(in word, cp));
+        }
+    }
+    (keys, values)
+}
+
+// Marks each code point with its final-sigma class plus one. Case_Ignorable
+// wins over Cased, as the rule skips it.
+fn class_marks(in u: Ucd) -> ChunkSeq[u64] {
+    let mut marks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for cp in 0..CODE_POINTS {
+        let props = get(in u.props, cp);
+        marks.push(
+            if (props & IN_IGNORABLE) != 0 {
+                CLASS_IGNORABLE +% 1
+            } else if (props & IN_CASED) != 0 {
+                CLASS_CASED +% 1
+            } else {
+                0
+            },
+        );
+    }
+    marks
+}
+
+fn class_ranges(in u: Ucd) -> ChunkSeq[u64] {
+    let marks = class_marks(in u);
+    ranges(in marks, RANGE_START_SHIFT, RANGE_END_SHIFT)
+}
+
+pub fn case_file(in u: Ucd) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    add_header(inout r#out, in "Case mapping data");
+    add_const(inout r#out, in "SCALAR_BITS", SCALAR_BITS);
+    add_const(inout r#out, in "SCALAR_MASK", SCALAR_MASK);
+    add_const(inout r#out, in RUN_FIRST_NAME, RUN_FIRST_SHIFT);
+    add_const(inout r#out, in "RUN_SPAN_SHIFT", RUN_SPAN_SHIFT);
+    add_const(inout r#out, in "RUN_SPAN_MASK", RUN_SPAN_MASK);
+    add_const(inout r#out, in "RUN_STEP_MASK", RUN_STEP_MASK);
+    add_const(inout r#out, in RANGE_START_NAME, RANGE_START_SHIFT);
+    add_const(inout r#out, in "RANGE_END_SHIFT", RANGE_END_SHIFT);
+    add_const(inout r#out, in "RANGE_VALUE_MASK", RANGE_VALUE_MASK);
+    add_const(inout r#out, in "CLASS_IGNORABLE", CLASS_IGNORABLE);
+    add_const(inout r#out, in "CLASS_CASED", CLASS_CASED);
+    add(inout r#out, in "\n");
+    let (lower_keys, lower_deltas) = case_runs(
+        in u.maps.lower,
+        in u.special.lower_count,
+        in u.special.lower_word,
+    );
+    add_table(
+        inout r#out,
+        in "LOWER_KEYS",
+        in "Lowercase mapping: `first << 24 | (last - first) << 1 | (step - 1)` per run.",
+        in lower_keys.as_slice(),
+        in RUN_FIRST_NAME,
+    );
+    add_table(
+        inout r#out,
+        in "LOWER_DELTAS",
+        in "Lowercase mapping: the wrapped delta of each run of `LOWER_KEYS`.",
+        in lower_deltas.as_slice(),
+        in NO_SEARCH,
+    );
+    let (upper_keys, upper_deltas) = case_runs(
+        in u.maps.upper,
+        in u.special.upper_count,
+        in u.special.upper_word,
+    );
+    add_table(
+        inout r#out,
+        in "UPPER_KEYS",
+        in "Uppercase mapping: `first << 24 | (last - first) << 1 | (step - 1)` per run.",
+        in upper_keys.as_slice(),
+        in RUN_FIRST_NAME,
+    );
+    add_table(
+        inout r#out,
+        in "UPPER_DELTAS",
+        in "Uppercase mapping: the wrapped delta of each run of `UPPER_KEYS`.",
+        in upper_deltas.as_slice(),
+        in NO_SEARCH,
+    );
+    let (special_lower, lower_values) = multi(in u.special.lower_count, in u.special.lower_word);
+    add_table(
+        inout r#out,
+        in "SPECIAL_LOWER_KEYS",
+        in "Multi-char lowercase mappings: the code points.",
+        in special_lower.as_slice(),
+        in WHOLE_WORD,
+    );
+    add_table(
+        inout r#out,
+        in "SPECIAL_LOWER_VALUES",
+        in "Multi-char lowercase mappings: `c0 | c1 << 21 | c2 << 42` per code point of `SPECIAL_LOWER_KEYS`.",
+        in lower_values.as_slice(),
+        in NO_SEARCH,
+    );
+    let (special_upper, upper_values) = multi(in u.special.upper_count, in u.special.upper_word);
+    add_table(
+        inout r#out,
+        in "SPECIAL_UPPER_KEYS",
+        in "Multi-char uppercase mappings: the code points.",
+        in special_upper.as_slice(),
+        in WHOLE_WORD,
+    );
+    add_table(
+        inout r#out,
+        in "SPECIAL_UPPER_VALUES",
+        in "Multi-char uppercase mappings: `c0 | c1 << 21 | c2 << 42` per code point of `SPECIAL_UPPER_KEYS`.",
+        in upper_values.as_slice(),
+        in NO_SEARCH,
+    );
+    let classes = class_ranges(in u);
+    add_table(
+        inout r#out,
+        in "CASE_CLASS_RANGES",
+        in "Final-sigma classes: `start << 24 | end << 2 | class` (1 Case_Ignorable, 2 Cased).",
+        in classes.as_slice(),
+        in RANGE_START_NAME,
+    );
+    finish(sink r#out)
+}
+
+pub fn props_file(in u: Ucd) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    add_header(inout r#out, in "Character property data");
+    add_const(inout r#out, in "SCALAR_MASK", SCALAR_MASK);
+    add_const(inout r#out, in RANGE_START_NAME, RANGE_START_SHIFT);
+    add_const(inout r#out, in "RANGE_END_SHIFT", RANGE_END_SHIFT);
+    add(inout r#out, in "\n");
+    let alphabetic = flag_ranges(in u, IN_ALPHABETIC);
+    add_table(
+        inout r#out,
+        in "ALPHABETIC_RANGES",
+        in "Alphabetic: `start << 24 | end << 2` per range.",
+        in alphabetic.as_slice(),
+        in RANGE_START_NAME,
+    );
+    let numeric = flag_ranges(in u, IN_NUMERIC);
+    add_table(
+        inout r#out,
+        in "NUMERIC_RANGES",
+        in "General category N: `start << 24 | end << 2` per range.",
+        in numeric.as_slice(),
+        in RANGE_START_NAME,
+    );
+    finish(sink r#out)
+}

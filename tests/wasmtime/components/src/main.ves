@@ -1,0 +1,536 @@
+// Drives the Wasmtime C API through @vesper/wasmtime. The exit status is 0, or
+// the number of the first check that failed.
+use @vesper/wasmtime::{
+    EngineSettings,
+    StoreLimits,
+    TrapKind,
+    ValueKind,
+    WORD_BYTES,
+    allocate,
+    boxed,
+    call,
+    compile_component,
+    delete_values,
+    element_of,
+    error_message,
+    exported_function,
+    field_name,
+    field_value,
+    fuel_left,
+    host_error,
+    instantiate,
+    length_of,
+    linker_instance,
+    new_engine,
+    new_list,
+    new_record,
+    new_store,
+    new_tuple,
+    new_values,
+    option_payload,
+    release,
+    result_is_ok,
+    result_payload,
+    clear_value,
+    scalar_of,
+    set_bytes,
+    set_field_name,
+    set_fuel,
+    set_option,
+    set_result,
+    set_scalar,
+    set_variant,
+    string_of,
+    trap_kind,
+    value_at,
+    variant_payload,
+    wat_to_wasm,
+    word_at,
+    write_word,
+};
+
+const FUEL: u64 = 100000;
+// The host functions the test components import.
+const SHOUT: Str = "shout";
+const ECHO: Str = "echo";
+// The values `echo` takes, and the fields of the tuple it answers.
+const ECHOED: u64 = 7;
+// More than one call of `add` burns.
+const CALL_FUEL_BOUND: u64 = 100;
+const STACK_BYTES: u64 = 1048576;
+const PAGE_BYTES: i64 = 65536;
+
+fn limits() -> StoreLimits {
+    StoreLimits {
+        memory_bytes: PAGE_BYTES +% PAGE_BYTES,
+        table_elements: 100,
+        instances: 8,
+        tables: 4,
+        memories: 4,
+    }
+}
+
+// Counts its calls in the word at `data` and answers its argument twice over.
+fn shout(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let calls = word_at(data);
+    write_word(data, wrapping_add(calls, 1));
+    if nargs != 1 || nresults != 1 {
+        return host_error("shout takes and answers one value");
+    }
+    let text = string_of(args);
+    if text.is_empty() {
+        return host_error("nothing to shout");
+    }
+    let mut twice: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    twice.extend(in text.as_slice());
+    twice.extend(in text.as_slice());
+    set_bytes(results, in ValueKind::Text, in twice.as_slice());
+    0
+}
+
+// Rebuilds each argument with the setters into one element of the result tuple.
+fn echo(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if nargs != ECHOED || nresults != 1 {
+        return host_error("echo takes seven values");
+    }
+    new_tuple(results, ECHOED);
+    copy_entry(value_at(args, 0), element_of(results, 0));
+    copy_list(value_at(args, 1), element_of(results, 1));
+    copy_pair(value_at(args, 2), element_of(results, 2));
+    copy_maybe(value_at(args, 3), element_of(results, 3));
+    copy_outcome(value_at(args, 4), element_of(results, 4));
+    copy_shape(value_at(args, 5), element_of(results, 5));
+    let colour = string_of(value_at(args, 6));
+    set_bytes(element_of(results, 6), in ValueKind::Enum, in colour.as_slice());
+    0
+}
+
+fn copy_entry(from: u64, to: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(to, length_of(from));
+    for i in 0..length_of(from) {
+        let name = field_name(from, i);
+        set_field_name(to, i, in name.as_slice());
+    }
+    set_scalar(field_value(to, 0), in ValueKind::U32, scalar_of(field_value(from, 0)));
+    let label = string_of(field_value(from, 1));
+    set_bytes(field_value(to, 1), in ValueKind::Text, in label.as_slice());
+}
+
+fn copy_list(from: u64, to: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_list(to, length_of(from));
+    for i in 0..length_of(from) {
+        set_scalar(element_of(to, i), in ValueKind::U32, scalar_of(element_of(from, i)));
+    }
+}
+
+fn copy_pair(from: u64, to: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_tuple(to, 2);
+    set_scalar(element_of(to, 0), in ValueKind::Bool, scalar_of(element_of(from, 0)));
+    set_scalar(element_of(to, 1), in ValueKind::U64, scalar_of(element_of(from, 1)));
+}
+
+// A heap string value equal to the one at `from`.
+fn boxed_string(from: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let scratch = new_values(1);
+    let text = string_of(from);
+    set_bytes(scratch, in ValueKind::Text, in text.as_slice());
+    let held = boxed(scratch);
+    release(scratch);
+    held
+}
+
+fn boxed_number(bits: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let scratch = new_values(1);
+    set_scalar(scratch, in ValueKind::U32, bits);
+    let held = boxed(scratch);
+    release(scratch);
+    held
+}
+
+fn copy_maybe(from: u64, to: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let held = option_payload(from);
+    if held == 0 {
+        set_option(to, 0);
+    } else {
+        set_option(to, boxed_string(held));
+    }
+}
+
+fn copy_outcome(from: u64, to: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let ok = result_is_ok(from);
+    let held = result_payload(from);
+    if ok {
+        set_result(to, true, boxed_number(scalar_of(held)));
+    } else {
+        set_result(to, false, boxed_string(held));
+    }
+}
+
+fn copy_shape(from: u64, to: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let name = string_of(from);
+    let held = variant_payload(from);
+    if held == 0 {
+        set_variant(to, in name.as_slice(), 0);
+    } else {
+        set_variant(to, in name.as_slice(), boxed_number(scalar_of(held)));
+    }
+}
+
+// An engine, a store with fuel, and a compiled component.
+struct World {
+    engine: u64,
+    store: u64,
+    context: u64,
+    component: u64,
+    linker: u64,
+}
+
+fn open(in wat: Slice[u8], epochs: bool) -> Option[World] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let engine = new_engine(
+        in EngineSettings {
+            consume_fuel: true,
+            epoch_interruption: epochs,
+            max_wasm_stack_bytes: STACK_BYTES,
+        },
+    );
+    let wasm = match wat_to_wasm(in wat) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return Option::None,
+    };
+    let component = match compile_component(engine, in wasm.as_slice()) {
+        Result::Ok(compiled) => compiled,
+        Result::Err(_) => return Option::None,
+    };
+    let store = new_store(engine, in limits());
+    let context = Wasmtime::wasmtime_store_context(store);
+    if set_fuel(context, FUEL) != 0 {
+        return Option::None;
+    }
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    Option::Some(World { engine, store, context, component, linker })
+}
+
+fn close(sink world: World) eff [Ffi[Wasmtime]] {
+    let World { engine, store, context: _, component, linker } = world;
+    Wasmtime::wasmtime_component_linker_delete(linker);
+    Wasmtime::wasmtime_store_delete(store);
+    Wasmtime::wasmtime_component_delete(component);
+    Wasmtime::wasm_engine_delete(engine);
+}
+
+// Calls the export `name`, answering the trap of a failure.
+fn run(
+    context: u64,
+    in instance: ComponentInstance,
+    name: Str,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> Option[ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let function = match exported_function(context, in instance, "", name) {
+        Option::Some(found) => found,
+        Option::None => {
+            let mut missing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            missing.extend(in "no such export".as_bytes());
+            return Option::Some(missing);
+        },
+    };
+    let error = call(context, in function, args, nargs, results, nresults);
+    if error == 0 {
+        Option::None
+    } else {
+        Option::Some(error_message(error))
+    }
+}
+
+fn traps_with(sink failure: Option[ChunkSeq[u8]], in wanted: TrapKind) -> bool {
+    match failure {
+        Option::None => false,
+        Option::Some(message) => {
+            let found = trap_kind(in message.as_slice());
+            match (found, wanted) {
+                (TrapKind::OutOfFuel, TrapKind::OutOfFuel) => true,
+                (TrapKind::Interrupt, TrapKind::Interrupt) => true,
+                _ => false,
+            }
+        },
+    }
+}
+
+// Checks 1 to 4: a call, the memory limit and fuel.
+fn calls_and_limits(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let world = match open(in wat, false) {
+        Option::Some(opened) => opened,
+        Option::None => return 1,
+    };
+    let instance = match instantiate(world.linker, world.context, world.component) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 1,
+    };
+    let args = new_values(2);
+    let results = new_values(1);
+    set_scalar(value_at(args, 0), in ValueKind::U32, 40);
+    set_scalar(value_at(args, 1), in ValueKind::U32, 2);
+    let added = run(world.context, in instance, "add", args, 2, results, 1);
+    if added.is_some() || scalar_of(results) != 42 {
+        return 2;
+    }
+    let spent = FUEL -% fuel_left(world.context);
+    if spent == 0 || spent > CALL_FUEL_BOUND {
+        return 2;
+    }
+    // The store allows two pages: one more page fits, a second does not.
+    set_scalar(args, in ValueKind::U32, 1);
+    let first = run(world.context, in instance, "grow", args, 1, results, 1);
+    if first.is_some() || scalar_of(results) != 1 {
+        return 3;
+    }
+    let second = run(world.context, in instance, "grow", args, 1, results, 1);
+    if second.is_some() || scalar_of(results) != 4294967295 {
+        return 3;
+    }
+    let spun = run(world.context, in instance, "spin", 0, 0, 0, 0);
+    if !traps_with(sink spun, in TrapKind::OutOfFuel) || fuel_left(world.context) != 0 {
+        return 4;
+    }
+    delete_values(args, 2);
+    delete_values(results, 1);
+    close(sink world);
+    0
+}
+
+// Check 5: a store past its epoch deadline is interrupted.
+fn epochs(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let world = match open(in wat, true) {
+        Option::Some(opened) => opened,
+        Option::None => return 5,
+    };
+    Wasmtime::wasmtime_context_set_epoch_deadline(world.context, 1);
+    let instance = match instantiate(world.linker, world.context, world.component) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 5,
+    };
+    Wasmtime::wasmtime_engine_increment_epoch(world.engine);
+    let spun = run(world.context, in instance, "spin", 0, 0, 0, 0);
+    if !traps_with(sink spun, in TrapKind::Interrupt) {
+        return 5;
+    }
+    close(sink world);
+    0
+}
+
+fn register(linker: u64, name: Str, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let api = match linker_instance(linker, "test:host/api") {
+        Result::Ok(found) => found,
+        Result::Err(_) => return false,
+    };
+    let error = if name.as_bytes().eq(in SHOUT.as_bytes()) {
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in name.as_bytes(),
+            shout,
+            data,
+            0,
+        )
+    } else {
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in name.as_bytes(),
+            echo,
+            data,
+            0,
+        )
+    };
+    Wasmtime::wasmtime_component_linker_instance_delete(api);
+    error == 0
+}
+
+fn contains(in text: Slice[u8], part: Str) -> bool {
+    let wanted = part.as_bytes();
+    if wanted.len() > text.len() {
+        return false;
+    }
+    for start in 0..(text.len() -% wanted.len() +% 1) {
+        let end = start +% wanted.len();
+        if text[start..end].eq(in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+// Checks 6 to 8: a host function, its data word, and its error.
+fn host_calls(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let world = match open(in wat, false) {
+        Option::Some(opened) => opened,
+        Option::None => return 6,
+    };
+    let counter = allocate(1, WORD_BYTES);
+    if !register(world.linker, SHOUT, counter) {
+        return 6;
+    }
+    let instance = match instantiate(world.linker, world.context, world.component) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 6,
+    };
+    let args = new_values(1);
+    let results = new_values(1);
+    set_bytes(args, in ValueKind::Text, in "hey".as_bytes());
+    let failed = run(world.context, in instance, "run", args, 1, results, 1);
+    if failed.is_some() {
+        return 7;
+    }
+    let answer = string_of(results);
+    if !answer.as_slice().eq(in "heyhey".as_bytes()) || word_at(counter) != 1 {
+        return 7;
+    }
+    delete_values(args, 1);
+    let empty = new_values(1);
+    set_bytes(empty, in ValueKind::Text, in "".as_bytes());
+    match run(world.context, in instance, "run", empty, 1, results, 1) {
+        Option::Some(message) => {
+            if !contains(in message.as_slice(), "nothing to shout") {
+                return 8;
+            }
+        },
+        Option::None => return 8,
+    }
+    delete_values(empty, 1);
+    delete_values(results, 1);
+    release(counter);
+    close(sink world);
+    0
+}
+
+fn set_entry(value: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(value, 2);
+    set_field_name(value, 0, in "id".as_bytes());
+    set_field_name(value, 1, in "name".as_bytes());
+    set_scalar(field_value(value, 0), in ValueKind::U32, 7);
+    set_bytes(field_value(value, 1), in ValueKind::Text, in "seven".as_bytes());
+}
+
+fn set_arguments(args: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    set_entry(value_at(args, 0));
+    let items = value_at(args, 1);
+    new_list(items, 3);
+    for i in 0..3 {
+        set_scalar(element_of(items, i), in ValueKind::U32, wrapping_add(i, 10));
+    }
+    let pair = value_at(args, 2);
+    new_tuple(pair, 2);
+    set_scalar(element_of(pair, 0), in ValueKind::Bool, 1);
+    set_scalar(element_of(pair, 1), in ValueKind::U64, 18446744073709551615);
+    let scratch = new_values(1);
+    set_bytes(scratch, in ValueKind::Text, in "here".as_bytes());
+    set_option(value_at(args, 3), boxed(scratch));
+    set_bytes(scratch, in ValueKind::Text, in "broken".as_bytes());
+    set_result(value_at(args, 4), false, boxed(scratch));
+    set_scalar(scratch, in ValueKind::U32, 9);
+    set_variant(value_at(args, 5), in "line".as_bytes(), boxed(scratch));
+    let green = value_at(args, 6);
+    set_bytes(green, in ValueKind::Text, in "replaced".as_bytes());
+    clear_value(green);
+    set_bytes(green, in ValueKind::Enum, in "green".as_bytes());
+    release(scratch);
+}
+
+fn text_is(value: u64, wanted: Str) -> bool eff [Ffi[WasmtimeMemory]] {
+    let text = string_of(value);
+    text.as_slice().eq(in wanted.as_bytes())
+}
+
+fn results_match(tuple: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    let entry = element_of(tuple, 0);
+    let name = field_name(entry, 1);
+    if scalar_of(field_value(entry, 0)) != 7
+        || !text_is(field_value(entry, 1), "seven")
+        || !name.as_slice().eq(in "name".as_bytes())
+    {
+        return false;
+    }
+    let items = element_of(tuple, 1);
+    if length_of(items) != 3 || scalar_of(element_of(items, 2)) != 12 {
+        return false;
+    }
+    let pair = element_of(tuple, 2);
+    if scalar_of(element_of(pair, 0)) != 1
+        || scalar_of(element_of(pair, 1)) != 18446744073709551615
+    {
+        return false;
+    }
+    let held = option_payload(element_of(tuple, 3));
+    if held == 0 || !text_is(held, "here") {
+        return false;
+    }
+    let outcome = element_of(tuple, 4);
+    if result_is_ok(outcome) || !text_is(result_payload(outcome), "broken") {
+        return false;
+    }
+    let shape = element_of(tuple, 5);
+    text_is(shape, "line")
+        && scalar_of(variant_payload(shape)) == 9
+        && text_is(element_of(tuple, 6), "green")
+}
+
+// Checks 9 and 10: every compound kind of value there and back.
+fn compound_values(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let world = match open(in wat, false) {
+        Option::Some(opened) => opened,
+        Option::None => return 9,
+    };
+    if !register(world.linker, ECHO, 0) {
+        return 9;
+    }
+    let instance = match instantiate(world.linker, world.context, world.component) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 9,
+    };
+    let args = new_values(ECHOED);
+    let results = new_values(1);
+    set_arguments(args);
+    let failed = run(world.context, in instance, ECHO, args, ECHOED, results, 1);
+    if failed.is_some() || !results_match(results) {
+        return 10;
+    }
+    delete_values(args, ECHOED);
+    delete_values(results, 1);
+    close(sink world);
+    0
+}
+
+pub fn main() -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let calls = include_str("data/calls.wat");
+    let host = include_str("data/host.wat");
+    let values = include_str("data/values.wat");
+    let first = calls_and_limits(in calls.as_bytes());
+    if first != 0 {
+        return first;
+    }
+    let second = epochs(in calls.as_bytes());
+    if second != 0 {
+        return second;
+    }
+    let third = host_calls(in host.as_bytes());
+    if third != 0 {
+        return third;
+    }
+    compound_values(in values.as_bytes())
+}

@@ -1,0 +1,75 @@
+// Engines and stores.
+
+pub copy struct EngineSettings {
+    consume_fuel: bool,
+    epoch_interruption: bool,
+    max_wasm_stack_bytes: u64,
+}
+
+// The fixed limits of a store: the size of each linear memory, the elements of
+// each table, and how many instances, tables and memories there may be.
+// Wasmtime's C API enforces each memory and table by itself, not their total.
+pub copy struct StoreLimits {
+    memory_bytes: i64,
+    table_elements: i64,
+    instances: i64,
+    tables: i64,
+    memories: i64,
+}
+
+const ENABLED: u8 = 1;
+const DISABLED: u8 = 0;
+
+fn flag(on: bool) -> u8 {
+    if on { ENABLED } else { DISABLED }
+}
+
+// An engine for components that behaves the same on every run: no threads,
+// canonical NaNs and deterministic relaxed SIMD. 0 when Wasmtime refuses it.
+pub fn new_engine(in settings: EngineSettings) -> u64 eff [Ffi[Wasmtime]] {
+    let config = Wasmtime::wasm_config_new();
+    if config == 0 {
+        return 0;
+    }
+    Wasmtime::wasmtime_config_wasm_component_model_set(config, ENABLED);
+    Wasmtime::wasmtime_config_wasm_threads_set(config, DISABLED);
+    Wasmtime::wasmtime_config_cranelift_nan_canonicalization_set(config, ENABLED);
+    Wasmtime::wasmtime_config_wasm_relaxed_simd_deterministic_set(config, ENABLED);
+    Wasmtime::wasmtime_config_consume_fuel_set(config, flag(settings.consume_fuel));
+    Wasmtime::wasmtime_config_epoch_interruption_set(config, flag(settings.epoch_interruption));
+    Wasmtime::wasmtime_config_max_wasm_stack_set(config, settings.max_wasm_stack_bytes);
+    // The engine takes the configuration.
+    Wasmtime::wasm_engine_new_with_config(config)
+}
+
+// A store under `limits`, 0 when Wasmtime refuses it.
+pub fn new_store(engine: u64, in limits: StoreLimits) -> u64 eff [Ffi[Wasmtime]] {
+    let store = Wasmtime::wasmtime_store_new(engine, 0, 0);
+    if store != 0 {
+        Wasmtime::wasmtime_store_limiter(
+            store,
+            limits.memory_bytes,
+            limits.table_elements,
+            limits.instances,
+            limits.tables,
+            limits.memories,
+        );
+    }
+    store
+}
+
+// Sets the fuel of a store's context. Answers the error, 0 on success.
+pub fn set_fuel(context: u64, fuel: u64) -> u64 eff [Ffi[Wasmtime]] {
+    Wasmtime::wasmtime_context_set_fuel(context, fuel)
+}
+
+// The fuel left, 0 when the engine does not count it.
+pub fn fuel_left(context: u64) -> u64 eff [Ffi[Wasmtime]] {
+    let mut fuel = OutWord { value: 0 };
+    let error = Wasmtime::wasmtime_context_get_fuel(context, inout fuel);
+    if error != 0 {
+        Wasmtime::wasmtime_error_delete(error);
+        return 0;
+    }
+    fuel.value
+}

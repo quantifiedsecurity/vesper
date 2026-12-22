@@ -19,8 +19,9 @@ use self::solve::sort_diags;
 use self::util::diag;
 
 // A manifest as the package loader reads it. Every range is a pair of
-// offsets into `pool`. `vsys` and `objects` hold one range per path;
-// `deps` one record of `DEP_WORDS` words per dependency, in name order.
+// offsets into `pool`. `vsys` (the `.vsys` files, then the `.vasm` files)
+// and `objects` hold one range per path; `deps` one record of `DEP_WORDS`
+// words per dependency, in name order.
 pub struct LoadedManifest {
     pub ok: bool,
     pub pool: ChunkSeq[u8],
@@ -31,6 +32,8 @@ pub struct LoadedManifest {
     // Source ranges of the validated package capability ceiling in pool.
     pub ceiling: ChunkSeq[u64],
     pub vsys: ChunkSeq[u64],
+    // How many paths of `vsys` are `.vsys` files; the rest are `.vasm`.
+    pub vsys_files: u64,
     pub objects: ChunkSeq[u64],
     pub deps: ChunkSeq[u64],
     // The validation errors of a manifest that decodes but is invalid, in
@@ -64,6 +67,8 @@ const EOF: u64 = 256;
 // A key the object does not have, and a version or requirement that does
 // not parse: no offset or table index can be this.
 const MISSING: u64 = 18446744073709551615;
+// A path is kept as the start and end of its text.
+const PATH_WORDS: u64 = 2;
 
 const QUOTE: u64 = 34;
 const BACKSLASH: u64 = 92;
@@ -339,6 +344,7 @@ const PKG_CEILING: u64 = 2;
 const PKG_FORBID: u64 = 3;
 const PKG_VSYS: u64 = 4;
 const PKG_OBJECTS: u64 = 5;
+const PKG_VASM: u64 = 6;
 const FEAT_EFFECTS: u64 = 0;
 const FEAT_DEPS: u64 = 1;
 const FEAT_FEATURES: u64 = 2;
@@ -356,7 +362,7 @@ fn key_count(kind: u64) -> u64 {
     if kind == TOP || kind == FEATURE {
         4
     } else if kind == PACKAGE {
-        6
+        7
     } else if kind == DEPENDENCY {
         5
     } else {
@@ -386,6 +392,8 @@ fn key_name(kind: u64, x: u64) -> Str {
             "forbid_unsafe_ffi"
         } else if x == PKG_VSYS {
             "vsys"
+        } else if x == PKG_VASM {
+            "vasm"
         } else {
             "objects"
         }
@@ -745,6 +753,7 @@ fn failed() -> LoadedManifest {
         version_end: 0,
         ceiling: ChunkSeq::new[u64](),
         vsys: ChunkSeq::new[u64](),
+        vsys_files: 0,
         objects: ChunkSeq::new[u64](),
         deps: ChunkSeq::new[u64](),
         errors: ChunkSeq::new[u64](),
@@ -794,7 +803,11 @@ pub fn parse_manifest(in text: Slice[u8]) -> LoadedManifest {
     }
     let forbid = boolean(inout e, in j, w(in pkg.as_slice(), PKG_FORBID));
     flag(inout e, forbid);
-    let vsys = paths(inout e, in j, w(in pkg.as_slice(), PKG_VSYS));
+    // A `.vasm` file declares a library as a `.vsys` file does.
+    let mut vsys = paths(inout e, in j, w(in pkg.as_slice(), PKG_VSYS));
+    let vasm = paths(inout e, in j, w(in pkg.as_slice(), PKG_VASM));
+    let vsys_files = vsys.len() / PATH_WORDS;
+    vsys.extend(in vasm.as_slice());
     let objects = paths(inout e, in j, w(in pkg.as_slice(), PKG_OBJECTS));
     // features: name, enables_effects, deps, features, sys_deps
     let feats = entries(in j, w(in top.as_slice(), TOP_FEATURES));
@@ -899,6 +912,7 @@ pub fn parse_manifest(in text: Slice[u8]) -> LoadedManifest {
         version_end,
         ceiling,
         vsys,
+        vsys_files,
         objects,
         deps,
         errors: ChunkSeq::new[u64](),

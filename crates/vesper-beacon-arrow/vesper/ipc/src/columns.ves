@@ -1,18 +1,8 @@
 // Turn typed OTAP cells into unpadded Arrow buffers. The stream encoder
 // owns framing, compression and the final validation of the column tree.
-use self::{
-    Writer,
-    stream_new,
-    stream_schema,
-    stream_encode,
-    DICTIONARY,
-    RECORD,
-    MAX_BODY,
-    MAX_ROWS,
-    bitmap,
-};
+use self::{Writer, stream_new, stream_schema, stream_encode, DICTIONARY, RECORD, MAX_BODY, bitmap};
 use @vesper/beacon-arrow::proto::is_utf8;
-use self::flat::{BYTE, Error, LONG, SHORT, WORD, check};
+use self::flat::{BYTE, Error, LONG, PAIR_BYTES, SHORT, WORD, check};
 use self::schema::{BITS, Column, MAX_FIELDS, Type};
 
 const BATCH_LIMIT: u64 = 65536;
@@ -24,6 +14,11 @@ const FIRST_TABLE: u64 = 16;
 const LOAD_FACTOR: u64 = 2;
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
+// List items are never null. A batch with more cell bytes than this leaves
+// their validity bits out, so that its body stays within MAX_BODY.
+const ITEM_BITS_LIMIT: u64 = MAX_BODY / 2;
+// A payload's schema and message metadata, on top of the bodies it carries.
+const METADATA_ROOM: u64 = 65536;
 
 pub copy struct Entry {
     id: u64,
@@ -108,7 +103,12 @@ fn intern(inout d: Dictionaries, id: u64, in value: Slice[u8], limit: u64) -> u6
     if key >= limit {
         return limit;
     }
-    check(value.len() <= MAX_BODY -% d.arena.len());
+    // The writer keeps no more than a reader retains. A batch that would go
+    // over starts the stream again, as one past the entry limit does.
+    let retained = d.arena.len() +% (d.entries.len() +% 1) *% PAIR_BYTES;
+    if retained > MAX_BODY || value.len() > MAX_BODY -% retained {
+        return limit;
+    }
     d.entries.push(Entry { id, key, start: d.arena.len(), len: value.len(), hash });
     d.arena.extend(in value);
     let _ = d.slots.try_set(i, d.entries.len());
@@ -146,6 +146,17 @@ impl Batch {
         self.nodes.push(rows);
         self.nodes.push(nulls);
         self.reserve(bitmap(rows), if nulls == 0 { FULL } else { 0 })
+    }
+
+    // The node of a list's items: none null, so their bits are optional.
+    fn items(inout self, count: u64, bits: bool) eff [Fail[Error]] {
+        if bits {
+            let _ = self.mask(count, 0);
+        } else {
+            self.nodes.push(count);
+            self.nodes.push(0);
+            let _ = self.reserve(0, FULL);
+        }
     }
 
     fn offsets(inout self.{bytes, ranges}, rows: u64) -> u64 eff [Fail[Error]] {
@@ -242,9 +253,7 @@ fn column(
     }
     if variable {
         if list {
-            let count = (cursor -% initial) / LONG;
-            check(count <= MAX_ROWS);
-            let _ = b.mask(count, 0);
+            b.items((cursor -% initial) / LONG, raw.len() <= ITEM_BITS_LIMIT);
         }
         b.copy(in raw[initial..cursor]);
     }
@@ -308,7 +317,7 @@ fn emit(
         in b.ranges.as_slice(),
         in b.bytes.as_slice(),
     ));
-    check(w.stream.wire.len() <= MAX_BODY -% w.wire.len());
+    check(w.stream.wire.len() <= MAX_BODY +% METADATA_ROOM -% w.wire.len());
     w.wire.extend(in w.stream.wire.as_slice());
 }
 

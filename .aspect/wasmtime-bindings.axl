@@ -1,0 +1,50 @@
+"""Check `@vesper/wasmtime` against the real Wasmtime C API.
+
+Downloads the pinned C API release, builds `tests/wasmtime/components` with the
+workspace compiler against its `libwasmtime`, and runs it. The program's exit
+status is the number of the first check that fails. Linux x86-64 only.
+"""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+
+# Same release as `WASMTIME_VERSION` in tools/bazel/wasmtime.bzl.
+_RELEASE = "v51.0.1"
+_ARCHIVE = "wasmtime-" + _RELEASE + "-x86_64-linux-c-api"
+_URL = "https://github.com/bytecodealliance/wasmtime/releases/download/" + _RELEASE + "/" + _ARCHIVE + ".tar.xz"
+_ARCHIVE_SHA256 = "a568e7d5e9beb8cd46960dd704409c7ca25d66933549601d3a4351daf4c64ede"
+_PACKAGE = "tests/wasmtime/components"
+_LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
+
+def _c_api_libraries(ctx: TaskContext, work: str) -> str:
+    """Download and unpack the C API, and return its library directory."""
+    archive = work + "/c-api.tar.xz"
+    check(ctx, "curl", ["-fsSL", _URL, "-o", archive], work)
+    digest = capture(ctx, "sha256sum", [archive], work).split()
+    if not digest or digest[0] != _ARCHIVE_SHA256:
+        ctx.std.process.exit(1, "Wasmtime C API archive checksum mismatch")
+    check(ctx, "tar", ["-xJf", archive, "-C", work], work)
+    return work + "/" + _ARCHIVE + "/lib"
+
+def _test_wasmtime_bindings(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    compiler = root_path(root, ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
+    work = scratch_dir(ctx, "vesper-wasmtime-c-api-")
+    libraries = _c_api_libraries(ctx, work)
+    program = work + "/components"
+    check(ctx, compiler, ["build", root + "/" + _PACKAGE, "-o", program, "--link-search", libraries], root)
+    environment = {_LOADER_PATH_VARIABLE: libraries}
+    status = command(ctx, program, [], root, environment).status()
+    if not status.success:
+        ctx.std.io.stderr.write("wasmtime bindings: check %d failed\n" % exit_code(status))
+        return 1
+    ctx.std.io.stdout.write("wasmtime bindings: every check passed\n")
+    return 0
+
+test_wasmtime_bindings = task(
+    kind = "test-wasmtime-bindings",
+    group = ["acceptance"],
+    summary = "Run the @vesper/wasmtime checks against the pinned Wasmtime C API",
+    implementation = _test_wasmtime_bindings,
+    args = {"compiler": args.string(default = "", description = "A `vesper` to use instead of the workspace compiler.")},
+)

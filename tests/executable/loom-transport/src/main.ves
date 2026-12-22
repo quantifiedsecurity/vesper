@@ -1,0 +1,481 @@
+// Replays data/transport.golden. A line is one case, its words separated by
+// single spaces, with the Rust verdict after ` -> ` (or the last word for a
+// `v` line):
+//   v <kind> <text> <0|1>                     valid_token
+//   f <limits> <tokens> <diagnostics> <entry> <args> -> <tokens> | <invocation> | <outcome>
+//   i <limits> <version> <entry> <args> <slots> -> <verdict>
+//   o <limits> <slots> <failed> <items> <diagnostics> -> <verdict>
+// Text is hexadecimal, `-` when empty. The exit status is 0 when every case
+// answers as recorded.
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper/loom-transport::flat::{
+    Delimiter,
+    Diagnostic,
+    Invocation,
+    Outcome,
+    Severity,
+    Span,
+    StepKind,
+    Token,
+    TokenKind,
+    TransportLimits,
+    TransportViolation,
+    check_invocation,
+    check_outcome,
+    check_tokens,
+};
+use @vesper/loom-transport::quote::{
+    Category,
+    GeneratedToken,
+    InputSlot,
+    InputToken,
+    MacroKind,
+    QuoteError,
+    QuoteInvocation,
+    QuoteItem,
+    QuoteLimits,
+    QuoteOutcome,
+    Resource,
+    check_quote_invocation,
+    check_quote_outcome,
+    valid_token,
+};
+
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const EMPTY_TEXT: u8 = 45;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const LOWER_A: u8 = 97;
+const HEX_RADIX: u8 = 16;
+const DECIMAL_RADIX: u64 = 10;
+const LETTER_BASE: u8 = 10;
+
+const LINE_VALID_TOKEN: u8 = 118;
+const LINE_FLAT: u8 = 102;
+const LINE_INVOCATION: u8 = 105;
+
+// The first byte of a token-kind word: a letter, or the delimiter itself.
+// Any other word closes a brace.
+const KIND_IDENT: u8 = 105;
+const KIND_PUNCT: u8 = 112;
+const KIND_INT: u8 = 110;
+const KIND_STRING: u8 = 115;
+const KIND_OPEN_PAREN: u8 = 40;
+const KIND_OPEN_BRACKET: u8 = 91;
+const KIND_OPEN_BRACE: u8 = 123;
+const KIND_CLOSE_PAREN: u8 = 41;
+const KIND_CLOSE_BRACKET: u8 = 93;
+
+// The cases of the golden, so a truncated file cannot pass.
+const CASES: u64 = 3162;
+const MAX_REPORTED: u64 = 20;
+
+fn byte_of(in s: Slice[u8], i: u64) -> u8 {
+    (s.try_get(i)).unwrap_or(0)
+}
+
+// The next word of `line` at or after `pos`, as `(start, end)`, and moves
+// `pos` past the space that ends it.
+fn next_word(in line: Slice[u8], inout pos: u64) -> (u64, u64) {
+    let start = pos;
+    let mut end = pos;
+    while end < line.len() && byte_of(in line, end) != SPACE {
+        end = end +% 1;
+    }
+    pos = end +% 1;
+    (start, end)
+}
+
+fn number(in line: Slice[u8], inout pos: u64) -> u64 {
+    let (start, end) = next_word(in line, inout pos);
+    let mut value: u64 = 0;
+    for i in start..end {
+        value = value *% DECIMAL_RADIX +% widen_u64(byte_of(in line, i) -% DIGIT_0);
+    }
+    value
+}
+
+fn hex_digit(b: u8) -> u8 {
+    if b >= LOWER_A {
+        (b -% LOWER_A) +% LETTER_BASE
+    } else {
+        b -% DIGIT_0
+    }
+}
+
+fn text(in line: Slice[u8], inout pos: u64) -> ChunkSeq[u8] {
+    let (start, end) = next_word(in line, inout pos);
+    let mut r#out = ChunkSeq::new[u8]();
+    if byte_of(in line, start) == EMPTY_TEXT {
+        return r#out;
+    }
+    let mut i = start;
+    while i < end {
+        let high = hex_digit(byte_of(in line, i));
+        let low = hex_digit(byte_of(in line, i +% 1));
+        r#out.push(high *% HEX_RADIX +% low);
+        i = i +% 2;
+    }
+    r#out
+}
+
+// `length` copies of a filler byte.
+fn filled(length: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for _ in 0..length {
+        r#out.push(LOWER_A);
+    }
+    r#out
+}
+
+fn kind_of(in line: Slice[u8], inout pos: u64) -> TokenKind {
+    let (start, _) = next_word(in line, inout pos);
+    let code = byte_of(in line, start);
+    if code == KIND_IDENT {
+        TokenKind::TokIdent
+    } else if code == KIND_PUNCT {
+        TokenKind::TokPunct
+    } else if code == KIND_INT {
+        TokenKind::TokInt
+    } else if code == KIND_STRING {
+        TokenKind::TokString
+    } else if code == KIND_OPEN_PAREN {
+        TokenKind::TokOpen(Delimiter::DParen)
+    } else if code == KIND_OPEN_BRACKET {
+        TokenKind::TokOpen(Delimiter::DBracket)
+    } else if code == KIND_OPEN_BRACE {
+        TokenKind::TokOpen(Delimiter::DBrace)
+    } else if code == KIND_CLOSE_PAREN {
+        TokenKind::TokClose(Delimiter::DParen)
+    } else if code == KIND_CLOSE_BRACKET {
+        TokenKind::TokClose(Delimiter::DBracket)
+    } else {
+        TokenKind::TokClose(Delimiter::DBrace)
+    }
+}
+
+fn pair(inout r#out: ChunkSeq[u8], in label: Str, a: u64, b: u64) {
+    r#out.extend(in label.as_bytes());
+    r#out.push(SPACE);
+    write_u64(inout r#out, a);
+    r#out.push(SPACE);
+    write_u64(inout r#out, b);
+}
+
+fn write_violation(inout r#out: ChunkSeq[u8], violation: Option[TransportViolation]) {
+    match violation {
+        Option::None => r#out.extend(in "ok".as_bytes()),
+        Option::Some(v) => match v {
+            TransportViolation::TvTooManyTokens(count, limit) => {
+                pair(inout r#out, in "tokens", count, limit);
+            },
+            TransportViolation::TvTooMuchText(bytes, limit) => {
+                pair(inout r#out, in "text", bytes, limit);
+            },
+            TransportViolation::TvTooManyScopes(token, count, limit) => {
+                pair(inout r#out, in "scopes", token, count);
+                r#out.push(SPACE);
+                write_u64(inout r#out, limit);
+            },
+            TransportViolation::TvTooManyDiagnostics(count, limit) => {
+                pair(inout r#out, in "diagnostics", count, limit);
+            },
+            TransportViolation::TvTooManyScopesTotal(count, limit) => {
+                pair(inout r#out, in "total", count, limit);
+            },
+            TransportViolation::TvUnbalancedDelimiters(token) => {
+                r#out.extend(in "unbalanced ".as_bytes());
+                write_u64(inout r#out, token);
+            },
+            TransportViolation::TvSliceOutOfBounds(_, _) => {
+                r#out.extend(in "slice".as_bytes());
+            },
+            TransportViolation::TvInvalidUtf8(_, _) => r#out.extend(in "utf8".as_bytes()),
+            TransportViolation::TvTokensInFailure(_) => r#out.extend(in "failure".as_bytes()),
+        },
+    }
+}
+
+fn resource_name(resource: Resource) -> Str {
+    match resource {
+        Resource::ResSlots => "Slots",
+        Resource::ResArguments => "Arguments",
+        Resource::ResTokens => "Tokens",
+        Resource::ResScopes => "Scopes",
+        Resource::ResText => "Text",
+        Resource::ResItems => "Items",
+        Resource::ResReferences => "References",
+        Resource::ResDiagnostics => "Diagnostics",
+        Resource::ResDiagnosticText => "DiagnosticText",
+        Resource::ResDepth => "Depth",
+        Resource::ResRecord => "Record",
+        Resource::ResInvocation => "Invocation",
+        Resource::ResWork => "Work",
+    }
+}
+
+fn write_quote_verdict(inout r#out: ChunkSeq[u8], verdict: Option[QuoteError]) {
+    let name: Str = match verdict {
+        Option::None => "ok",
+        Option::Some(error) => match error {
+            QuoteError::QeBudget(resource) => {
+                r#out.extend(in "budget ".as_bytes());
+                resource_name(resource)
+            },
+            QuoteError::QeInvalidLimits => "InvalidLimits",
+            QuoteError::QeProtocol => "Protocol",
+            QuoteError::QeEntry => "Entry",
+            QuoteError::QeSlot => "Slot",
+            QuoteError::QeSlice => "Slice",
+            QuoteError::QeUtf8 => "Utf8",
+            QuoteError::QeToken => "Token",
+            QuoteError::QeDelimiters => "Delimiters",
+            QuoteError::QeItemsInFailure => "ItemsInFailure",
+        },
+    };
+    r#out.extend(in name.as_bytes());
+}
+
+fn tokens_of(in line: Slice[u8], inout pos: u64) -> ChunkSeq[Token] {
+    let mut tokens = ChunkSeq::new[Token]();
+    let count = number(in line, inout pos);
+    for _ in 0..count {
+        let kind = kind_of(in line, inout pos);
+        let length = number(in line, inout pos);
+        let marks = number(in line, inout pos);
+        let mut scopes = ChunkSeq::new[u32]();
+        for _ in 0..marks {
+            scopes.push(1);
+        }
+        let token_text = filled(length);
+        tokens.push(sink Token {
+            kind,
+            text: token_text,
+            span: Span { file: 0, start: 0, end: 0 },
+            scopes,
+            pre_resolved: Option::None,
+        });
+    }
+    tokens
+}
+
+fn diagnostics_of(in line: Slice[u8], inout pos: u64) -> ChunkSeq[Diagnostic] {
+    let mut diagnostics = ChunkSeq::new[Diagnostic]();
+    let count = number(in line, inout pos);
+    for _ in 0..count {
+        let message = filled(number(in line, inout pos));
+        diagnostics.push(sink Diagnostic {
+            severity: Severity::SevWarning,
+            message,
+            span: Option::None,
+        });
+    }
+    diagnostics
+}
+
+fn lengths_of(in line: Slice[u8], inout pos: u64) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+    let count = number(in line, inout pos);
+    for _ in 0..count {
+        let arg = filled(number(in line, inout pos));
+        args.push(sink arg);
+    }
+    args
+}
+
+fn flat_case(in line: Slice[u8], inout pos: u64, inout r#out: ChunkSeq[u8]) {
+    let limits = TransportLimits {
+        max_tokens: number(in line, inout pos),
+        max_text_bytes: number(in line, inout pos),
+        max_scopes_per_token: number(in line, inout pos),
+        max_total_scopes: number(in line, inout pos),
+        max_diagnostics: number(in line, inout pos),
+    };
+    let tokens_at = pos;
+    let tokens = tokens_of(in line, inout pos);
+    let diagnostics = diagnostics_of(in line, inout pos);
+    let entry = filled(number(in line, inout pos));
+    let args = lengths_of(in line, inout pos);
+    write_violation(inout r#out, check_tokens(limits, in tokens));
+    r#out.extend(in " | ".as_bytes());
+    let invocation = Invocation {
+        protocol_version: 1,
+        step: StepKind::StepProcMacro,
+        entry,
+        args,
+        tokens,
+    };
+    write_violation(inout r#out, check_invocation(limits, in invocation));
+    r#out.extend(in " | ".as_bytes());
+    let mut again = tokens_at;
+    let outcome = Outcome { tokens: tokens_of(in line, inout again), diagnostics };
+    write_violation(inout r#out, check_outcome(limits, in outcome));
+}
+
+fn limits_of(in line: Slice[u8], inout pos: u64) -> QuoteLimits {
+    QuoteLimits {
+        max_slots: number(in line, inout pos),
+        max_input_tokens: number(in line, inout pos),
+        max_input_text_bytes: number(in line, inout pos),
+        max_output_items: number(in line, inout pos),
+        max_slot_occurrences: number(in line, inout pos),
+        max_copied_output_text_bytes: number(in line, inout pos),
+        max_diagnostics: number(in line, inout pos),
+        max_diagnostic_text_bytes: number(in line, inout pos),
+        max_expanded_tokens: number(in line, inout pos),
+        max_expanded_text_bytes: number(in line, inout pos),
+        max_expanded_scopes: number(in line, inout pos),
+        max_depth: number(in line, inout pos),
+        max_record_bytes: number(in line, inout pos),
+        max_invocation_bytes: number(in line, inout pos),
+        max_work: number(in line, inout pos),
+    }
+}
+
+fn invocation_case(in line: Slice[u8], inout pos: u64, inout r#out: ChunkSeq[u8]) {
+    let limits = limits_of(in line, inout pos);
+    let version = number(in line, inout pos);
+    let entry = text(in line, inout pos);
+    let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+    let arg_count = number(in line, inout pos);
+    for _ in 0..arg_count {
+        let arg = text(in line, inout pos);
+        args.push(sink arg);
+    }
+    let mut slots = ChunkSeq::new[InputSlot]();
+    let slot_count = number(in line, inout pos);
+    for _ in 0..slot_count {
+        let mut tokens = ChunkSeq::new[InputToken]();
+        let count = number(in line, inout pos);
+        for _ in 0..count {
+            let kind = kind_of(in line, inout pos);
+            let token_text = text(in line, inout pos);
+            tokens.push(sink InputToken { kind, text: token_text, reported_span: Option::None });
+        }
+        slots.push(sink InputSlot { category: Category::CatExpr, tokens });
+    }
+    let invocation = QuoteInvocation {
+        protocol_version: wrapping_u32(version),
+        kind: MacroKind::QuoteProc,
+        entry,
+        args,
+        slots,
+    };
+    write_quote_verdict(inout r#out, check_quote_invocation(limits, in invocation));
+}
+
+fn outcome_case(in line: Slice[u8], inout pos: u64, inout r#out: ChunkSeq[u8]) {
+    let limits = limits_of(in line, inout pos);
+    let slots = number(in line, inout pos);
+    let failed = number(in line, inout pos) != 0;
+    let mut items = ChunkSeq::new[QuoteItem]();
+    let item_count = number(in line, inout pos);
+    for _ in 0..item_count {
+        let (start, _) = next_word(in line, inout pos);
+        // `s <slot>` or `g <kind> <text>`.
+        if byte_of(in line, start) == LINE_SLOT_ITEM {
+            items.push(sink QuoteItem::ItemInputSlot(wrapping_u32(number(in line, inout pos))));
+        } else {
+            let kind = kind_of(in line, inout pos);
+            let token_text = text(in line, inout pos);
+            items.push(sink QuoteItem::ItemGenerated(GeneratedToken {
+                kind,
+                text: token_text,
+                reported_span: Option::None,
+                claimed_def: Option::None,
+            }));
+        }
+    }
+    let diagnostics = diagnostics_of(in line, inout pos);
+    let outcome = QuoteOutcome { items, diagnostics };
+    write_quote_verdict(inout r#out, check_quote_outcome(limits, in outcome, slots, failed));
+}
+
+const LINE_SLOT_ITEM: u8 = 115;
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_of(in a, i) != byte_of(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the case on `line` answers as recorded.
+fn replay_line(in line: Slice[u8]) -> bool {
+    let mut pos: u64 = 0;
+    let (tag_start, _) = next_word(in line, inout pos);
+    let tag = byte_of(in line, tag_start);
+    let mut got = ChunkSeq::new[u8]();
+    if tag == LINE_VALID_TOKEN {
+        let kind = kind_of(in line, inout pos);
+        let token_text = text(in line, inout pos);
+        let valid = valid_token(kind, in token_text.as_slice());
+        got.push(if valid { DIGIT_0 +% 1 } else { DIGIT_0 });
+        return same(in got.as_slice(), in line[pos..line.len()]);
+    }
+    if tag == LINE_FLAT {
+        flat_case(in line, inout pos, inout got);
+    } else if tag == LINE_INVOCATION {
+        invocation_case(in line, inout pos, inout got);
+    } else {
+        outcome_case(in line, inout pos, inout got);
+    }
+    // The recorded verdict follows `-> `.
+    let _ = next_word(in line, inout pos);
+    same(in got.as_slice(), in line[pos..line.len()])
+}
+
+fn report_difference(line_number: u64) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut report = ChunkSeq::new[u8]();
+    report.extend(in "differs at line ".as_bytes());
+    write_u64(inout report, line_number);
+    report.push(NEWLINE);
+    write_stdout(in report.as_slice());
+}
+
+fn run(in golden: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut start: u64 = 0;
+    let mut line_number: u64 = 0;
+    let mut failures: u64 = 0;
+    for i in 0..golden.len() {
+        if byte_of(in golden, i) == NEWLINE {
+            line_number = line_number +% 1;
+            let agrees = replay_line(in golden[start..i]);
+            if !agrees {
+                failures = failures +% 1;
+                if failures <= MAX_REPORTED {
+                    report_difference(line_number);
+                }
+            }
+            start = i +% 1;
+        }
+    }
+    if line_number != CASES {
+        failures = failures +% 1;
+    }
+    let mut summary = ChunkSeq::new[u8]();
+    pair(inout summary, in "cases/failures", line_number, failures);
+    summary.push(NEWLINE);
+    write_stdout(in summary.as_slice());
+    failures
+}
+
+fn main() -> i64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        if run(in include_str("data/transport.golden").as_bytes()) == 0 {
+            0
+        } else {
+            1
+        }
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}

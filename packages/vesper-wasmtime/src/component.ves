@@ -1,0 +1,143 @@
+// Components: compiling, linking, instantiating and calling them. A failure is
+// the message of Wasmtime's error.
+use self::error::{error_message};
+use self::memory::bytes_at;
+
+// The binary form of a component or module written as text.
+pub fn wat_to_wasm(in wat: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut binary = ByteVector { size: 0, data: 0 };
+    let error = Wasmtime::wasmtime_wat2wasm(in wat, inout binary);
+    if error != 0 {
+        return Result::Err(error_message(error));
+    }
+    let bytes = bytes_at(binary.data, binary.size);
+    Wasmtime::wasm_byte_vec_delete(inout binary);
+    Result::Ok(bytes)
+}
+
+// A compiled component, deleted with `wasmtime_component_delete`.
+pub fn compile_component(engine: u64, in bytes: Slice[u8]) -> Result[u64, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut component = OutWord { value: 0 };
+    let error = Wasmtime::wasmtime_component_new(engine, in bytes, inout component);
+    if error != 0 {
+        return Result::Err(error_message(error));
+    }
+    Result::Ok(component.value)
+}
+
+// The linker's definitions for the interface `name`, to add host functions to.
+// Deleted with `wasmtime_component_linker_instance_delete`, and only one of a
+// linker's instances may be alive at a time.
+pub fn linker_instance(linker: u64, name: Str) -> Result[u64, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let root = Wasmtime::wasmtime_component_linker_root(linker);
+    let mut child = OutWord { value: 0 };
+    let error = Wasmtime::wasmtime_component_linker_instance_add_instance(
+        root,
+        in name.as_bytes(),
+        inout child,
+    );
+    Wasmtime::wasmtime_component_linker_instance_delete(root);
+    if error != 0 {
+        return Result::Err(error_message(error));
+    }
+    Result::Ok(child.value)
+}
+
+pub fn instantiate(
+    linker: u64,
+    context: u64,
+    component: u64,
+) -> Result[ComponentInstance, ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut instance = ComponentInstance { store_id: 0, index: 0, pad: 0 };
+    let error = Wasmtime::wasmtime_component_linker_instantiate(
+        linker,
+        context,
+        component,
+        inout instance,
+    );
+    if error != 0 {
+        return Result::Err(error_message(error));
+    }
+    Result::Ok(instance)
+}
+
+fn export_index(context: u64, in instance: ComponentInstance, parent: u64, name: Str) -> u64
+    eff [Ffi[Wasmtime]] {
+    Wasmtime::wasmtime_component_instance_get_export_index(
+        in instance,
+        context,
+        parent,
+        in name.as_bytes(),
+    )
+}
+
+// The function `name` that the instance exports, inside the exported interface
+// `interface` unless that is empty.
+pub fn exported_function(
+    context: u64,
+    in instance: ComponentInstance,
+    interface: Str,
+    name: Str,
+) -> Option[ComponentFunction] eff [Ffi[Wasmtime]] {
+    let mut parent: u64 = 0;
+    if !interface.as_bytes().is_empty() {
+        parent = export_index(context, in instance, 0, interface);
+        if parent == 0 {
+            return Option::None;
+        }
+    }
+    let index = export_index(context, in instance, parent, name);
+    if parent != 0 {
+        Wasmtime::wasmtime_component_export_index_delete(parent);
+    }
+    if index == 0 {
+        return Option::None;
+    }
+    let mut function = ComponentFunction {
+        store_id: 0,
+        index: 0,
+        pad: 0,
+        private_index: 0,
+        pointer_pad: 0,
+        private_pointer: 0,
+    };
+    let found = Wasmtime::wasmtime_component_instance_get_func(
+        in instance,
+        context,
+        index,
+        inout function,
+    );
+    Wasmtime::wasmtime_component_export_index_delete(index);
+    if found == 0 {
+        Option::None
+    } else {
+        Option::Some(function)
+    }
+}
+
+// Calls `function` on the `nargs` values at `args`, leaving `nresults` values
+// at `results`. Answers the error, 0 on success.
+pub fn call(
+    context: u64,
+    in function: ComponentFunction,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime]] {
+    let error = Wasmtime::wasmtime_component_func_call(
+        in function,
+        context,
+        args,
+        nargs,
+        results,
+        nresults,
+    );
+    if error != 0 {
+        return error;
+    }
+    Wasmtime::wasmtime_component_func_post_return(in function, context)
+}

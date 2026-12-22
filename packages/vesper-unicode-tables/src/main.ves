@@ -1,0 +1,134 @@
+// Writes the data tables of `@vesper-std/unicode` from the Unicode Character
+// Database.
+//
+//     unicode-tables <ucd-dir> <out-dir>
+//     unicode-tables --check <ucd-dir> <out-dir>
+//
+// `<ucd-dir>` holds the files of `https://www.unicode.org/Public/18.0.0/ucd/`
+// that it reads: `UnicodeData.txt`, `DerivedNormalizationProps.txt`,
+// `SpecialCasing.txt` and `DerivedCoreProperties.txt`; `<out-dir>` is
+// `packages/vesper-std/unicode/src`. With `--check` nothing is written and
+// the exit status says whether the files there are what it would write.
+//
+// The version is pinned: the files that carry a version line must say 18.0.0,
+// the version of Rust 1.100's `std` and of `unicode-normalization 0.1.26`,
+// which `unicode_differential` compares the tables against.
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/fs::{IoError, read_path, write_path, write_stderr};
+use self::tables::{case_file, norm_file, props_file};
+use self::ucd::{BadInput, Ucd, load};
+use self::words::byte;
+
+const EXIT_STALE: i32 = 1;
+const EXIT_FAILED: i32 = 2;
+const CHECK_FLAG: Str = "--check";
+const USAGE: Str = "usage: unicode-tables [--check] <ucd-dir> <out-dir>\n";
+const TABLE_COUNT: u64 = 3;
+// `<ucd-dir>` and `<out-dir>`.
+const DIRECTORY_COUNT: u64 = 2;
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte(in a, i) != byte(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn say(in text: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+fn argument(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(i) {
+        Option::Some(bytes) => bytes,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn table_name(i: u64) -> Str {
+    if i == 0 {
+        "data_norm.ves"
+    } else if i == 1 {
+        "data_case.ves"
+    } else {
+        "data_props.ves"
+    }
+}
+
+fn table_text(in u: Ucd, i: u64) -> ChunkSeq[u8] {
+    if i == 0 {
+        norm_file(in u)
+    } else if i == 1 {
+        case_file(in u)
+    } else {
+        props_file(in u)
+    }
+}
+
+// Writes or checks the three tables, answering the exit status.
+fn run(in ucd_dir: Slice[u8], in out_dir: Slice[u8], check: bool) -> i32
+    eff [Ffi[StdFs], Fail[IoError], Fail[BadInput]] {
+    let u = load(in ucd_dir);
+    let mut status: i32 = 0;
+    for i in 0..TABLE_COUNT {
+        let text = table_text(in u, i);
+        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        path.extend(in out_dir);
+        path.extend(in "/".as_bytes());
+        path.extend(in table_name(i).as_bytes());
+        if check {
+            let committed = read_path(in path.as_slice());
+            if !same(in committed.as_slice(), in text.as_slice()) {
+                say(in path.as_slice());
+                say(in " is stale: run unicode-tables again\n".as_bytes());
+                status = EXIT_STALE;
+            }
+        } else {
+            write_path(in path.as_slice(), in text.as_slice());
+        }
+    }
+    status
+}
+
+pub fn main() -> i32 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let count = arg_count();
+    let first = argument(1);
+    let check = same(in first.as_slice(), in CHECK_FLAG.as_bytes());
+    let flags: u64 = if check { 1 } else { 0 };
+    // The first directory's argument, after the program name and the flag.
+    let dirs = flags +% 1;
+    if count != dirs +% DIRECTORY_COUNT {
+        say(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let ucd_dir = argument(dirs);
+    let out_dir = argument(dirs +% 1);
+    handle Fail[IoError] in {
+        handle Fail[BadInput] in {
+            run(in ucd_dir.as_slice(), in out_dir.as_slice(), check)
+        } with {
+            return v => v,
+            raise(bad, _k) => {
+                say(in bad.message.as_slice());
+                say(in "\n".as_bytes());
+                EXIT_FAILED
+            },
+        }
+    } with {
+        return v => v,
+        raise(_, _) => {
+            say(in "unicode-tables: cannot read or write a file\n".as_bytes());
+            EXIT_FAILED
+        },
+    }
+}

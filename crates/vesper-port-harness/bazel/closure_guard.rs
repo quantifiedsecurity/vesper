@@ -36,6 +36,7 @@ fn the_query_finds_a_port_outside_the_closure() {
         found,
         [
             "//crates/vesper-beacon-arrow:beacon_arrow_vesper",
+            "//crates/vesper-beacon-arrow:ipc_stream",
             "//crates/vesper-beacon:beacon_vesper",
         ]
     );

@@ -20,6 +20,8 @@ const U32_MAX: u64 = 4294967295;
 pub affine struct Node {
     pub core: Replica,
     pub raft: DurableLog,
+    // How many entries of the log are rows in Quarry.
+    pub applied: u64,
 }
 
 // The text of a durable-log failure.
@@ -55,7 +57,7 @@ pub fn recover_node(
         raft.persisted.snapshot_image.len(),
         in log.as_slice(),
     ) {
-        Result::Ok(core) => Result::Ok(Node { core, raft }),
+        Result::Ok(core) => Result::Ok(Node { core, raft, applied }),
         Result::Err(_) => Result::Err(fault(in "Chorus recovery failed")),
     }
 }
@@ -83,13 +85,42 @@ fn target(in core: Replica) -> PersistentState {
     }
 }
 
+// Whether `want` keeps the first `applied` entries of `have`.
+fn keeps(in want: PersistentState, in have: PersistentState, applied: u64) -> bool {
+    if applied > want.log.len() {
+        return false;
+    }
+    for i in 0..applied {
+        let a = want.log.try_get(i).unwrap_or(Entry { term: 0, cmd: 0 });
+        let b = have.log.try_get(i).unwrap_or(Entry { term: 0, cmd: 0 });
+        if a.term != b.term || a.cmd != b.cmd {
+            return false;
+        }
+    }
+    true
+}
+
 // Makes the replica's state durable.
-pub fn persist_node(in core: Replica, inout raft: DurableLog) -> Result[bool, WorkerError]
-    eff [Ffi[DurableOs]] {
+pub fn persist_node(
+    in core: Replica,
+    inout raft: DurableLog,
+    applied: u64,
+) -> Result[bool, WorkerError] eff [Ffi[DurableOs]] {
     let want = target(in core);
+    if !keeps(in want, in raft.persisted, applied) {
+        return Result::Err(fault(in "attempt to replace an applied entry"));
+    }
     match persist(inout raft, in want) {
         Result::Ok(_) => Result::Ok(true),
         Result::Err(e) => Result::Err(storage_fault(in "Chorus persist: ", in e.text.as_slice())),
+    }
+}
+
+// The durable vote, `none()` when there is none.
+pub fn voted_for(in n: Node) -> u64 {
+    match n.raft.persisted.voted_for {
+        Option::Some(v) => widen_u64(v),
+        Option::None => none(),
     }
 }
 

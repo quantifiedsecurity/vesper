@@ -110,6 +110,12 @@ copy struct Stream {
     incremental: bool,
 }
 
+// A STOP_SENDING from the peer, for a stream this side had not finished.
+copy struct PeerStop {
+    id: u64,
+    code: u64,
+}
+
 pub struct WarpTransport {
     server: bool,
     local: PeerParams,
@@ -148,6 +154,10 @@ pub struct WarpTransport {
     contents: ChunkSeq[u8],
     dropped: u64,
     head: u64,
+    // The latest `slots` stops, so a write still answers RESET once its
+    // stream is retired and the slot holds another stream.
+    peer_stops: ChunkSeq[PeerStop],
+    next_peer_stop: u64,
 }
 
 // The raw frame driver polls streams directly. Only the protected
@@ -363,6 +373,8 @@ fn empty_transport(server: bool, local: PeerParams, peer: PeerParams, slots: u64
         contents: ChunkSeq::new[u8](),
         dropped: 0,
         head: 0,
+        peer_stops: ChunkSeq::new[PeerStop](),
+        next_peer_stop: 0,
     }
 }
 
@@ -705,8 +717,11 @@ fn stop(
         event_head,
         events,
         events_dropped,
+        next_peer_stop,
         peer.initial_max_data,
+        peer_stops,
         sent,
+        slots,
         streams,
         track_delivery
     }: WarpTransport,
@@ -731,6 +746,16 @@ fn stop(
                 v.stop = Option::Some(code);
                 t.streams.try_set(i, v);
                 if peer {
+                    if !s.fin {
+                        let entry = PeerStop { id: s.id, code };
+                        if t.peer_stops.len() < t.slots {
+                            t.peer_stops.push(entry);
+                        } else if t.slots > 0 {
+                            t.peer_stops.try_set(t.next_peer_stop, entry);
+                            let next = t.next_peer_stop +% 1;
+                            t.next_peer_stop = if next < t.slots { next } else { 0 };
+                        }
+                    }
                     notify(
                         inout t,
                         StreamEvent::PeerStopSending { stream_id: s.id, error_code: code },
@@ -944,6 +969,19 @@ fn blocked(status: u64, code: u64) -> Write {
     Write { status, len: 0, code, used: 0 }
 }
 
+// A write to a stream the transport no longer holds. The sender of a
+// stopped one still learns that the peer stopped it.
+fn retired_write(in t: WarpTransport, id: u64) -> Write {
+    for i in 0..t.peer_stops.len() {
+        if let Option::Some(stop) = t.peer_stops.try_get(i) {
+            if stop.id == id {
+                return blocked(FLUSH_STATUS_RESET, stop.code);
+            }
+        }
+    }
+    blocked(FLUSH_STATUS_UNKNOWN, 0)
+}
+
 // Append one STREAM frame directly to a packet's plaintext. The caller
 // retains the emitted payload for retransmission under a fresh PN.
 pub fn warp_write(
@@ -979,7 +1017,7 @@ fn write_frame(
     let i = find(in t, id);
     let mut s = match t.streams.try_get(i) {
         Option::Some(v) => v,
-        Option::None => return blocked(FLUSH_STATUS_UNKNOWN, 0),
+        Option::None => return retired_write(in t, id),
     };
     match s.stop {
         Option::Some(code) => return blocked(FLUSH_STATUS_RESET, code),

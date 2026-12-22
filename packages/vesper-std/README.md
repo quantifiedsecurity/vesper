@@ -23,7 +23,7 @@ ceiling.
 | `@vesper-std/hash` | `hash/` | Content digests and table hashes |
 | `@vesper-std/intern` | `intern/` | `Interner`: each distinct string as a dense 32-bit `Symbol` |
 | `@vesper-std/sort` | `sort/` | Sorting over lent slices |
-| `@vesper-std/unicode` | `unicode/` | Unicode normalization and case mapping over UTF-8 bytes, from tables generated from the Unicode Character Database |
+| `@vesper-std/unicode` | `unicode/` | Unicode normalization and case mapping over UTF-8 bytes and the alphabetic and numeric properties of code points, from tables generated from the Unicode Character Database |
 | `@vesper-std/verify` | `verify/` | Mathematical integers for verification, and the `ghost_calc`, `while_verified`, and `assert_because` sugars |
 | `@vesper-std/test` | `test/` | Assertion helpers for Vesper Anvil tests |
 | `@vesper-std/env` | `env/` | Process arguments, environment variables and current directory, over `StdEnv` |

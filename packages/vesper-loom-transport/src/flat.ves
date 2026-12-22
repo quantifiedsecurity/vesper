@@ -1,0 +1,265 @@
+// The `vesper:sandbox@0.1.0` values, mirroring `wit/sandbox.wit`, and their
+// bounds.
+use @vesper/loom-sandbox::{
+    transport_check_tokens,
+    transport_check_invocation_args,
+    transport_check_diagnostics,
+};
+use @vesper/loom-sandbox::codes::{
+    TOK_CLOSE_BRACE,
+    TOK_CLOSE_BRACKET,
+    TOK_CLOSE_PAREN,
+    TOK_OPEN_BRACE,
+    TOK_OPEN_BRACKET,
+    TOK_OPEN_PAREN,
+    TOK_OTHER,
+    TV_OK,
+    TV_TOO_MANY_SCOPES,
+    TV_TOO_MANY_SCOPES_TOTAL,
+    TV_TOO_MANY_TOKENS,
+    TV_TOO_MUCH_TEXT,
+    TV_UNBALANCED_DELIMITERS,
+};
+
+// Payload protocol version the host understands.
+pub const PROTOCOL_VERSION: u32 = 1;
+// WIT package a component is built against.
+pub const WIT_PACKAGE: Str = "vesper:sandbox@0.1.0";
+// Fully qualified exported interface.
+pub const STEP_INTERFACE: Str = "vesper:sandbox/step@0.1.0";
+
+const DEFAULT_MAX_TOKENS: u64 = 1048576;
+const DEFAULT_MAX_TEXT_BYTES: u64 = 67108864;
+const DEFAULT_MAX_SCOPES_PER_TOKEN: u64 = 256;
+const DEFAULT_MAX_TOTAL_SCOPES: u64 = 4194304;
+const DEFAULT_MAX_DIAGNOSTICS: u64 = 4096;
+
+pub copy struct Span {
+    pub file: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+pub copy struct DefId {
+    pub package: u32,
+    pub item: u32,
+}
+
+pub copy enum Delimiter {
+    DParen,
+    DBracket,
+    DBrace,
+}
+
+pub copy enum TokenKind {
+    TokIdent,
+    TokPunct,
+    TokInt,
+    TokString,
+    TokOpen(Delimiter),
+    TokClose(Delimiter),
+}
+
+pub struct Token {
+    pub kind: TokenKind,
+    pub text: ChunkSeq[u8],
+    pub span: Span,
+    // Opaque Forge scope marks.
+    pub scopes: ChunkSeq[u32],
+    pub pre_resolved: Option[DefId],
+}
+
+pub copy enum StepKind {
+    StepBuildScript,
+    StepProcMacro,
+    StepDeriveMacro,
+}
+
+pub struct Invocation {
+    pub protocol_version: u32,
+    pub step: StepKind,
+    pub entry: ChunkSeq[u8],
+    pub args: ChunkSeq[ChunkSeq[u8]],
+    pub tokens: ChunkSeq[Token],
+}
+
+pub copy enum Severity {
+    SevError,
+    SevWarning,
+    SevNote,
+}
+
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub message: ChunkSeq[u8],
+    pub span: Option[Span],
+}
+
+pub struct Outcome {
+    pub tokens: ChunkSeq[Token],
+    pub diagnostics: ChunkSeq[Diagnostic],
+}
+
+// Bounds on what may cross the boundary in either direction.
+pub copy struct TransportLimits {
+    pub max_tokens: u64,
+    pub max_text_bytes: u64,
+    pub max_scopes_per_token: u64,
+    // Sum of scope marks over all tokens.
+    pub max_total_scopes: u64,
+    pub max_diagnostics: u64,
+}
+
+pub fn default_transport_limits() -> TransportLimits {
+    TransportLimits {
+        max_tokens: DEFAULT_MAX_TOKENS,
+        max_text_bytes: DEFAULT_MAX_TEXT_BYTES,
+        max_scopes_per_token: DEFAULT_MAX_SCOPES_PER_TOKEN,
+        max_total_scopes: DEFAULT_MAX_TOTAL_SCOPES,
+        max_diagnostics: DEFAULT_MAX_DIAGNOSTICS,
+    }
+}
+
+// Which packed table of the guest ABI a slice violation refers to.
+pub copy enum PackedTable {
+    PkTokenText,
+    PkTokenScopes,
+    PkDiagnosticText,
+}
+
+pub copy enum TransportViolation {
+    // (count, limit)
+    TvTooManyTokens(u64, u64),
+    // (bytes, limit)
+    TvTooMuchText(u64, u64),
+    // (token, count, limit)
+    TvTooManyScopes(u64, u64, u64),
+    // (count, limit)
+    TvTooManyDiagnostics(u64, u64),
+    // (count, limit)
+    TvTooManyScopesTotal(u64, u64),
+    // (token), the token count for a delimiter left open
+    TvUnbalancedDelimiters(u64),
+    // (table, index) of a slice that points outside its packed table
+    TvSliceOutOfBounds(PackedTable, u64),
+    // (table, index) of a packed text slice that is not UTF-8
+    TvInvalidUtf8(PackedTable, u64),
+    // (count) of the tokens an error result carried
+    TvTokensInFailure(u64),
+}
+
+// The kernel's code for a token kind: its delimiter, or `TOK_OTHER`.
+pub fn token_kind_code(kind: TokenKind) -> u64 {
+    match kind {
+        TokenKind::TokOpen(Delimiter::DParen) => TOK_OPEN_PAREN,
+        TokenKind::TokOpen(Delimiter::DBracket) => TOK_OPEN_BRACKET,
+        TokenKind::TokOpen(Delimiter::DBrace) => TOK_OPEN_BRACE,
+        TokenKind::TokClose(Delimiter::DParen) => TOK_CLOSE_PAREN,
+        TokenKind::TokClose(Delimiter::DBracket) => TOK_CLOSE_BRACKET,
+        TokenKind::TokClose(Delimiter::DBrace) => TOK_CLOSE_BRACE,
+        TokenKind::TokIdent => TOK_OTHER,
+        TokenKind::TokPunct => TOK_OTHER,
+        TokenKind::TokInt => TOK_OTHER,
+        TokenKind::TokString => TOK_OTHER,
+    }
+}
+
+// Sizes, and balanced and correctly nested delimiters, of a token stream.
+pub fn check_tokens(
+    limits: TransportLimits,
+    in tokens: ChunkSeq[Token],
+) -> Option[TransportViolation] {
+    let mut words = ChunkSeq::new[u64]();
+    for i in 0..tokens.len() {
+        match tokens.try_get(i) {
+            Option::Some(t) => {
+                words.push(token_kind_code(t.kind));
+                words.push(t.text.len());
+                words.push(t.scopes.len());
+            },
+            Option::None => {},
+        }
+    }
+    let (code, first, second) = transport_check_tokens(
+        in words.as_slice(),
+        limits.max_tokens,
+        limits.max_scopes_per_token,
+        limits.max_total_scopes,
+        limits.max_text_bytes,
+    );
+    if code == TV_OK {
+        Option::None
+    } else if code == TV_TOO_MANY_TOKENS {
+        Option::Some(TransportViolation::TvTooManyTokens(first, limits.max_tokens))
+    } else if code == TV_TOO_MANY_SCOPES {
+        Option::Some(TransportViolation::TvTooManyScopes(
+            first,
+            second,
+            limits.max_scopes_per_token,
+        ))
+    } else if code == TV_UNBALANCED_DELIMITERS {
+        Option::Some(TransportViolation::TvUnbalancedDelimiters(first))
+    } else if code == TV_TOO_MANY_SCOPES_TOTAL {
+        Option::Some(TransportViolation::TvTooManyScopesTotal(first, limits.max_total_scopes))
+    } else {
+        Option::Some(TransportViolation::TvTooMuchText(first, limits.max_text_bytes))
+    }
+}
+
+// An invocation's tokens, then its entry and argument bytes.
+pub fn check_invocation(limits: TransportLimits, in inv: Invocation) -> Option[TransportViolation] {
+    match check_tokens(limits, in inv.tokens) {
+        Option::Some(violation) => return Option::Some(violation),
+        Option::None => {},
+    }
+    let mut lengths = ChunkSeq::new[u64]();
+    for i in 0..inv.args.len() {
+        match inv.args.try_get(i) {
+            Option::Some(arg) => lengths.push(arg.len()),
+            Option::None => {},
+        }
+    }
+    let (ok, bytes) = transport_check_invocation_args(
+        inv.entry.len(),
+        in lengths.as_slice(),
+        limits.max_text_bytes,
+    );
+    if ok {
+        Option::None
+    } else {
+        Option::Some(TransportViolation::TvTooMuchText(bytes, limits.max_text_bytes))
+    }
+}
+
+pub fn check_diagnostics(
+    limits: TransportLimits,
+    in diagnostics: ChunkSeq[Diagnostic],
+) -> Option[TransportViolation] {
+    let mut lengths = ChunkSeq::new[u64]();
+    for i in 0..diagnostics.len() {
+        match diagnostics.try_get(i) {
+            Option::Some(d) => lengths.push(d.message.len()),
+            Option::None => {},
+        }
+    }
+    let (code, value) = transport_check_diagnostics(
+        in lengths.as_slice(),
+        limits.max_diagnostics,
+        limits.max_text_bytes,
+    );
+    if code == TV_OK {
+        Option::None
+    } else if code == TV_TOO_MANY_SCOPES {
+        // The kernel reports the diagnostic count under the scope code.
+        Option::Some(TransportViolation::TvTooManyDiagnostics(value, limits.max_diagnostics))
+    } else {
+        Option::Some(TransportViolation::TvTooMuchText(value, limits.max_text_bytes))
+    }
+}
+
+pub fn check_outcome(limits: TransportLimits, in outcome: Outcome) -> Option[TransportViolation] {
+    match check_tokens(limits, in outcome.tokens) {
+        Option::Some(violation) => Option::Some(violation),
+        Option::None => check_diagnostics(limits, in outcome.diagnostics),
+    }
+}

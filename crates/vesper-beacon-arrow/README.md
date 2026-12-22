@@ -16,7 +16,9 @@ top-level API writes uncompressed streams), with `zstd` 0.13.4 and
 0.2.2 for structured attribute values and `loona-hpack` 0.4.3 for gRPC
 headers. A different implementation, `arrow2` **0.18.0** with `io_ipc`,
 is a development dependency for independent decoding and the self-checking
-example.
+example. The OTAP encoders write their IPC streams with the Vesper package in
+`vesper/ipc`, linked through `port/ipc_binding.rs`; arrow-rs serves the
+decoder and the tests.
 
 The span stream is written by the Vesper package in `vesper/`, linked through
 `port/binding.rs`. It lays the
@@ -107,10 +109,12 @@ record errors take precedence. Vesper charges each stream for incoming
 bytes and expanded compressed buffers. Decoded strings, binary cells and
 repeated groups share a separate per-batch copy budget.
 
-Additional Loom packages run alongside the Rust OTAP implementation.
-Rust plans columns, manages schemas and dictionaries, and supplies the
-production client and server. The following tests exercise the Vesper packages
-directly through their generated native bindings.
+The `vesper/ipc` writer produces every OTAP encoder stream: Rust maps the
+telemetry model to column cells and names the stream generations, and the
+writer lays out schemas, dictionaries and record batches. The reader in the
+same package, `vesper/otlp` and the gRPC package run alongside the Rust
+decoder, `prost` messages and `tonic` client and server. The following tests
+exercise the Vesper packages through their generated native bindings.
 
 * `vesper/ipc` handles V5 streams with the OTAP eight-byte alignment. Keep a
   `Stream` per schema ID. Feed each complete IPC message to `stream_next`,
@@ -163,11 +167,9 @@ directly through their generated native bindings.
   `:ipc_differential` compares all 23 emitted schemas under both ID policies
   with Arrow Rust, tests dictionary deltas and rollover, compares uncompressed
   payload bytes and independently decodes compressed logs, metrics and traces.
-  `aspect ci flip-gate -- beacon-arrow-planning` checks all 23 payloads
-  with both ID policies and both compression modes. Its ABBA measurement
-  covers a fresh 256-row uncompressed log stream from typed Rust records
-  or Vesper scalar rows. Input construction and network transport are
-  outside the timed windows.
+  `tests/otap_stream_golden.rs` compares the encoders with recorded arrow-rs
+  `StreamWriter` output: byte for byte when uncompressed, and by decoded
+  record batches under Zstandard.
 * `vesper/otlp` reads and writes OTLP export requests and partial-success
   responses. Start a message at node zero with `otlp_new` and add typed
   fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field
@@ -365,8 +367,10 @@ against a transcription of those tables.
   dictionaries again) when a dictionary would exceed its key width (256 for
   `u8` keys, 65,536 for `u16`) or `EncoderConfig::max_dictionary_entries`, on
   `reset()`, and after a non-capacity encoding error. Capacity errors
-  (`RowLimit`, `AttributeRowLimit`, `RelatedRowLimit`, `DictionaryOverflow`)
-  are checked before any state changes and leave the streams as they were.
+  (`RowLimit`, `AttributeRowLimit`, `RelatedRowLimit`, `DictionaryOverflow`,
+  and `PayloadTooLarge` for a payload that can exceed the writer's 64 MiB
+  message body) are checked before any state changes and leave the streams as
+  they were.
 * Unsigned Beacon values that do not fit OTLP's signed columns (times above
   `i64::MAX`, counts above `i64::MAX`) are `EncodeError::ValueOutOfRange`.
 

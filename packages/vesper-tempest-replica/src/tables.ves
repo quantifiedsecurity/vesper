@@ -1,0 +1,204 @@
+// The Quarry side of a node: the table `appends` holds one row for every
+// applied log entry, in order, so the rows are the durable applied index
+// (crates/vesper-tempest/src/replica.rs).
+use @vesper/chorus::replica::{Replica, replica_committed};
+use @vesper/chorus-durable::Entry;
+use @vesper/quarry-device::{arm_wal_cut, wal_cut_fired, wal_cut_reused};
+use @vesper/quarry-error::StoreError;
+use @vesper/quarry-store::{
+    Isolation,
+    Store,
+    Txn,
+    store_begin_with,
+    store_check_all,
+    store_commit,
+    store_execute_ddl,
+    store_insert,
+    store_leaked_txns,
+    store_scan,
+    store_stats,
+};
+use @vesper/quarry-txn::{Cell, TAG_U64};
+use self::fail::{CUT_EXIT, OVERWRITE_EXIT, WorkerError, fault, fault_with, numbered, planned_exit};
+
+const TABLE: Str = "appends";
+const CREATE: Str = "CREATE TABLE appends (item U64)";
+const ITEM_COLUMNS: u64 = 1;
+
+// The store and the read the coordinator holds open, if any.
+pub affine struct Tables {
+    pub store: Store,
+    pub reading: bool,
+    pub reader: Txn,
+}
+
+fn no_txn() -> Txn {
+    Txn { id: 0, store: 0, snapshot: 0, isolation: Isolation::Serializable, finished: true }
+}
+
+pub fn tables(sink store: Store) -> Tables {
+    Tables { store, reading: false, reader: no_txn() }
+}
+
+// A store failure as the end of the process: an armed WAL cut ends it with the
+// code that says what the cut left behind, and no report.
+fn store_fault(in e: StoreError) -> WorkerError {
+    if wal_cut_fired(in e.message.as_slice()) {
+        let code = if wal_cut_reused(in e.message.as_slice()) {
+            OVERWRITE_EXIT
+        } else {
+            CUT_EXIT
+        };
+        return planned_exit(code);
+    }
+    fault_with(in "Quarry: ", in e.message.as_slice())
+}
+
+pub fn create_table(inout t.{store}: Tables) -> Result[bool, WorkerError] eff [Ffi[QuarryOs]] {
+    match store_execute_ddl(inout t.store, in CREATE.as_bytes()) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(store_fault(in e)),
+    }
+}
+
+fn begin(inout t.{store}: Tables) -> Result[Txn, WorkerError] {
+    match store_begin_with(inout t.store, Isolation::Serializable) {
+        Result::Ok(txn) => Result::Ok(txn),
+        Result::Err(e) => Result::Err(store_fault(in e)),
+    }
+}
+
+// The items `txn` sees, in row order.
+fn scan(inout t.{store}: Tables, in txn: Txn) -> Result[ChunkSeq[u64], WorkerError]
+    eff [Ffi[QuarryOs]] {
+    let rows = match store_scan(inout t.store, in txn, in TABLE) {
+        Result::Ok(rows) => rows,
+        Result::Err(e) => return Result::Err(store_fault(in e)),
+    };
+    let mut values = ChunkSeq::new[u64]();
+    for i in 0..rows.ids.len() {
+        let cell = rows.cells.try_get(i *% rows.width);
+        let Option::Some(item) = cell else {
+            return Result::Err(fault(in "invalid Quarry row"));
+        };
+        if rows.width != ITEM_COLUMNS || item.tag != TAG_U64 {
+            return Result::Err(fault(in "invalid Quarry row"));
+        }
+        values.push(item.word);
+    }
+    Result::Ok(values)
+}
+
+// Commits `txn` and requires the commit to be durable.
+fn commit(inout t.{store}: Tables, inout txn: Txn) -> Result[bool, WorkerError]
+    eff [Ffi[QuarryOs]] {
+    match store_commit(inout t.store, inout txn) {
+        Result::Ok(c) => if c.durable {
+            Result::Ok(true)
+        } else {
+            Result::Err(fault(in "undurable Quarry commit"))
+        },
+        Result::Err(e) => Result::Err(store_fault(in e)),
+    }
+}
+
+// Fails when a tree or the ownership of a page is not sound.
+pub fn check_trees(inout t.{store}: Tables) -> Result[bool, WorkerError] eff [Ffi[QuarryOs]] {
+    match store_check_all(inout t.store) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(store_fault(in e)),
+    }
+}
+
+// The items of a transaction of their own.
+pub fn read_values(inout t.{store}: Tables) -> Result[ChunkSeq[u64], WorkerError]
+    eff [Ffi[QuarryOs]] {
+    let mut txn = begin(inout t)?;
+    let values = scan(inout t, in txn)?;
+    commit(inout t, inout txn)?;
+    Result::Ok(values)
+}
+
+fn insert(inout t.{store}: Tables, in txn: Txn, value: u64) -> Result[bool, WorkerError] {
+    let mut cells = ChunkSeq::new[Cell]();
+    cells.push(Cell { tag: TAG_U64, word: value, off: 0, len: 0 });
+    let bytes = ChunkSeq::new[u8]();
+    match store_insert(inout t.store, in txn, in TABLE, in cells.as_slice(), in bytes.as_slice()) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(store_fault(in e)),
+    }
+}
+
+// Applies the committed entries that are not rows yet, one transaction each,
+// and returns the applied length.
+pub fn apply(
+    in core: Replica,
+    in log: Slice[Entry],
+    inout applied: u64,
+    inout t.{store}: Tables,
+) -> Result[u64, WorkerError] eff [Ffi[QuarryOs]] {
+    let committed = replica_committed(in core);
+    if committed < applied || committed > log.len() {
+        return Result::Err(numbered(in "invalid Chorus commit index ", committed));
+    }
+    while applied < committed {
+        let entry = log.try_get(applied).unwrap_or(Entry { term: 0, cmd: 0 });
+        let mut txn = begin(inout t)?;
+        insert(inout t, in txn, entry.cmd)?;
+        commit(inout t, inout txn)?;
+        applied = applied +% 1;
+    }
+    Result::Ok(applied)
+}
+
+// Applies with the next log write cut to `keep` bytes. Only a failure returns:
+// the cut ends the process.
+pub fn apply_with_cut(
+    in core: Replica,
+    in log: Slice[Entry],
+    inout applied: u64,
+    inout t.{store}: Tables,
+    keep: u64,
+) -> Result[bool, WorkerError] eff [Ffi[QuarryOs]] {
+    arm_wal_cut(inout t.store.core.dev.fs, keep);
+    let _ = apply(in core, in log, inout applied, inout t)?;
+    Result::Err(fault(in "planned cut missed the WAL write"))
+}
+
+// Holds a serializable read open and returns what it sees.
+pub fn begin_read(inout t: Tables) -> Result[ChunkSeq[u64], WorkerError] eff [Ffi[QuarryOs]] {
+    if t.reading {
+        return Result::Err(fault(in "read already active"));
+    }
+    let txn = begin(inout t)?;
+    let values = scan(inout t, in txn)?;
+    t.reader = txn;
+    t.reading = true;
+    Result::Ok(values)
+}
+
+// Reads again in the open read, commits it and returns what it saw.
+pub fn finish_read(inout t: Tables) -> Result[ChunkSeq[u64], WorkerError] eff [Ffi[QuarryOs]] {
+    if !t.reading {
+        return Result::Err(fault(in "no active read"));
+    }
+    let mut txn = t.reader;
+    t.reading = false;
+    let values = scan(inout t, in txn)?;
+    commit(inout t, inout txn)?;
+    Result::Ok(values)
+}
+
+// Fails when the store holds a transaction, a lock or a pin.
+pub fn require_idle(in t: Tables) -> Result[bool, WorkerError] {
+    let stats = store_stats(in t.store);
+    if store_leaked_txns(in t.store) != 0
+        || stats.active_txns != 0
+        || stats.locks != 0
+        || stats.pinned != 0
+        || stats.leaked_pins != 0
+    {
+        return Result::Err(fault(in "outstanding Quarry resources"));
+    }
+    Result::Ok(true)
+}

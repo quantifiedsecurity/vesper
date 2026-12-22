@@ -30,10 +30,16 @@ use self::lexer::{
     PUNCT_GREATER,
     PUNCT_AMPERSAND,
 };
+use self::asm::encode_body;
 use self::encode::{Encoder, new_encoder, put_bytes, put_count, put_decimal_const, put_str, put_u16};
 use self::messages::{
     E_ARTIFACT,
     E_ARTIFACT_DIGEST,
+    E_ASM_BODY,
+    E_ASM_CLAUSE,
+    E_ASM_LINK,
+    E_ASM_OPTION,
+    E_ASM_TARGET,
     E_BYTE_ARRAY_LENGTH,
     E_CALLBACK_CSTR,
     E_CALLBACK_CWSTR,
@@ -398,6 +404,11 @@ copy struct FunDef {
     link_name_start: u64,
     link_name_end: u64,
     indirect: bool,
+    // An assembly function's lines: pairs of arena ranges from `body_start`
+    // in the parser's line list.
+    has_body: bool,
+    body_start: u64,
+    body_count: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -2361,6 +2372,28 @@ fn cfg_attribute(inout parser: P, in os: Str, in arch: Str) -> bool eff [Fail[Vs
     active
 }
 
+// `asm { "instruction", .. }`: the source span of `asm`, then each string's
+// arena range, are pushed to `lines`.
+fn parse_body(inout parser: P, inout lines: ChunkSeq[u64]) eff [Fail[VsysError]] {
+    let keyword = cur(in parser);
+    lines.push(keyword.span_start);
+    lines.push(keyword.span_end);
+    expect_word(inout parser, in "asm");
+    expect_punct(inout parser, PUNCT_LBRACE);
+    loop {
+        if eat_punct(inout parser, PUNCT_RBRACE) {
+            break;
+        }
+        let (start, end) = take_text(inout parser);
+        lines.push(start);
+        lines.push(end);
+        if !eat_punct(inout parser, COMMA) {
+            expect_punct(inout parser, PUNCT_RBRACE);
+            break;
+        }
+    }
+}
+
 fn declaration_attributes(inout parser: P, in os: Str, in arch: Str) -> (bool, bool, u64, u64)
     eff [Fail[VsysError]] {
     let mut active = true;
@@ -2442,6 +2475,46 @@ pub fn read_wire_declarations(in source: Slice[u8]) -> WireDeclarations eff [Fai
     let limits = default_limits();
     let _ = parse_library_impl(in source, in limits, LibraryOutput::WireLayout, inout info);
     info.wires
+}
+
+// The byte of the `=` punct.
+const PUNCT_EQUALS: u64 = 61;
+
+// Whether the text declares a library of link mode `asm`. Those are the
+// lowering of a `.vasm` file (@vesper/vasm); a `.vsys` file declares none.
+pub fn declares_assembly(in source: Slice[u8]) -> bool {
+    handle Fail[VsysError] in {
+        let lexed = lex_with(in source, default_limits());
+        let mut found = false;
+        for i in 2..lexed.toks.len() {
+            if is_token(in lexed, i -% 2, tok_word(), in "link")
+                && is_token(in lexed, i, tok_text(), in "asm")
+                && is_equals(in lexed, i -% 1)
+            {
+                found = true;
+            }
+        }
+        found
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
+fn is_token(in lexed: Lexed, i: u64, kind: u8, in word: Str) -> bool {
+    match lexed.toks.try_get(i) {
+        Option::Some(tok) =>
+            tok.kind == kind
+                && eq_str(in lexed.arena.as_slice(), tok.text_start, tok.text_end, in word),
+        Option::None => false,
+    }
+}
+
+fn is_equals(in lexed: Lexed, i: u64) -> bool {
+    match lexed.toks.try_get(i) {
+        Option::Some(tok) => tok.kind == tok_punct() && tok.text_start == PUNCT_EQUALS,
+        Option::None => false,
+    }
 }
 
 // Parses, validates and canonicalizes the library `source`: its canonical
@@ -2644,15 +2717,26 @@ fn parse_library_impl(
     if !has_link {
         return option_missing("link");
     }
-    if !eq_str(in parser.arena.as_slice(), link_start, link_end, in "static")
+    // An assembly library has no file to link, so none of the options that
+    // name one.
+    let is_asm = eq_str(in parser.arena.as_slice(), link_start, link_end, in "asm");
+    if is_asm {
+        if has_name || has_artifact || has_header || has_pkg_config {
+            return err_at(in parser, err_link(), E_ASM_OPTION);
+        }
+        let arch = target_arch.as_bytes();
+        if eq_str(in arch, 0, arch.len(), in "riscv64") {
+            return err_at(in parser, err_target(), E_ASM_TARGET);
+        }
+    } else if !eq_str(in parser.arena.as_slice(), link_start, link_end, in "static")
         && !eq_str(in parser.arena.as_slice(), link_start, link_end, in "dynamic")
     {
         return err_at(in parser, err_link(), E_LINK_KIND);
     }
-    if !has_name {
+    if !is_asm && !has_name {
         return option_missing("name");
     }
-    if !is_bare_link_name(in parser.arena[name_start..name_end]) {
+    if !is_asm && !is_bare_link_name(in parser.arena[name_start..name_end]) {
         return err_at(in parser, err_link(), E_LINK_NAME);
     }
     if has_header && !is_header_reference(in parser.arena[header_start..header_end]) {
@@ -2661,10 +2745,14 @@ fn parse_library_impl(
     if has_pkg_config && !is_pkg_config(in parser.arena[pkg_config_start..pkg_config_end]) {
         return err_at(in parser, err_link(), E_PKG_CONFIG);
     }
-    if !has_artifact {
+    if !is_asm && !has_artifact {
         return option_missing("artifact");
     }
-    let blake3_bytes = parse_artifact_blake3(in parser, artifact_start, artifact_end);
+    let blake3_bytes = if is_asm {
+        ChunkSeq::new[u8]()
+    } else {
+        parse_artifact_blake3(in parser, artifact_start, artifact_end)
+    };
     expect_punct(inout parser, 123);
 
     let mut enums: ChunkSeq[EnumDef] = ChunkSeq::new[EnumDef]();
@@ -2675,6 +2763,7 @@ fn parse_library_impl(
     let mut wire_fields: ChunkSeq[WireField] = ChunkSeq::new[WireField]();
     let mut funs: ChunkSeq[FunDef] = ChunkSeq::new[FunDef]();
     let mut pars: ChunkSeq[ParDef] = ChunkSeq::new[ParDef]();
+    let mut asm_lines: ChunkSeq[u64] = ChunkSeq::new[u64]();
 
     loop {
         if eat_punct(inout parser, 125) {
@@ -3268,7 +3357,9 @@ fn parse_library_impl(
             let mut len_name_end: u64 = 0;
             let mut result = ValTy { tag: 1, num_kind: 0, name_start: 0, name_end: 0 };
             let mut errno = false;
-            if is_callback || !peek_is_punct(in parser, 0, 59) {
+            // A function of no result ends here: `;`, or its body.
+            let no_result = peek_is_punct(in parser, 0, 59) || is_word(in parser, in "asm");
+            if is_callback || !no_result {
                 // Rust reads the token before it checks it, so it blames the next one.
                 if bump(inout parser).kind != tok_arrow() {
                     return err_at(in parser, err_syntax(), E_RETURN_FOREIGN_VAL);
@@ -3330,7 +3421,22 @@ fn parse_library_impl(
                     let _ = bump(inout parser);
                 }
             }
-            expect_punct(inout parser, 59);
+            let body_start = asm_lines.len();
+            let has_body = !is_callback && is_word(in parser, in "asm");
+            if has_body {
+                if !is_asm {
+                    return err_at(in parser, err_link(), E_ASM_LINK);
+                }
+                if has_variadic || errno || has_link_attr {
+                    return err_at(in parser, err_unsupported(), E_ASM_CLAUSE);
+                }
+                parse_body(inout parser, inout asm_lines);
+            } else {
+                if is_asm && !is_callback {
+                    return err_at(in parser, err_link(), E_ASM_BODY);
+                }
+                expect_punct(inout parser, 59);
+            }
             if is_callback && has_variadic {
                 return err_at(in parser, err_unsupported(), E_CALLBACK_VARIADIC);
             }
@@ -3363,6 +3469,9 @@ fn parse_library_impl(
                 link_name_start,
                 link_name_end,
                 indirect: is_callback,
+                has_body,
+                body_start,
+                body_count: asm_lines.len() -% body_start,
             });
         } else {
             return err_at(in parser, err_unsupported(), E_DECLARATION_EXPECTED);
@@ -3912,6 +4021,21 @@ fn parse_library_impl(
         };
         if !func.indirect {
             encode_fun(inout encoder, in func, in pars.as_slice(), in parser.arena.as_slice());
+            if func.has_body {
+                encode_body(
+                    inout encoder,
+                    in asm_lines[func.body_start..(func.body_start +% func.body_count)],
+                    in parser.arena.as_slice(),
+                    eq_str(
+                        in target_arch.as_bytes(),
+                        0,
+                        target_arch.as_bytes().len(),
+                        in CFG_ARCH_AARCH64,
+                    ),
+                    func.sym_start,
+                    func.sym_end,
+                );
+            }
         }
     }
     if callback_count > 0 {

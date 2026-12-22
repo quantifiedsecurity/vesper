@@ -1,0 +1,525 @@
+// The `vesper:forge-quote@0.1.0` typed quotation values and their budgets.
+// They are untrusted claims, independent of the flat protocol: an input slot
+// ordinal is not a scope, a host handle, provenance or approval. The Rust host
+// unpacks the guest's packed result; what reaches Vesper is a `QuoteOutcome`.
+use self::flat::{Span, DefId, Delimiter, TokenKind, Diagnostic, token_kind_code};
+use @vesper-std/unicode::props::{is_alphabetic, is_alphanumeric};
+use @vesper-std/unicode::utf8::{byte_len, code_point, decode_at};
+use @vesper/loom-sandbox::{
+    quote_check_entry,
+    quote_check_invocation,
+    quote_check_outcome,
+    quote_valid_int,
+    quote_valid_punct,
+    quote_valid_string,
+    quote_validate_limits,
+};
+use @vesper/loom-sandbox::quote::{
+    QC_BUDGET,
+    QC_DELIMITERS,
+    QC_ITEMS_IN_FAILURE,
+    QC_OK,
+    QC_SLICE,
+    QC_SLOT,
+    QC_TOKEN,
+    QC_UTF8,
+    RES_ARGUMENTS,
+    RES_DEPTH,
+    RES_DIAGNOSTICS,
+    RES_DIAGNOSTIC_TEXT,
+    RES_INVOCATION,
+    RES_ITEMS,
+    RES_REFERENCES,
+    RES_SLOTS,
+    RES_TEXT,
+    RES_TOKENS,
+};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const WIT_PACKAGE: Str = "vesper:forge-quote@0.1.0";
+pub const QUOTATION_INTERFACE: Str = "vesper:forge-quote/quotation@0.1.0";
+
+const U64_MAX: u64 = 18446744073709551615;
+
+// Work units charged per byte of token text checked on input or outcome.
+const CHECKED_TEXT_WORK_PER_BYTE: u64 = 2;
+
+// Characters an identifier may hold besides letters and digits.
+const CHAR_UNDERSCORE: u64 = 95;
+const CHAR_AT: u64 = 64;
+const CHAR_HYPHEN: u64 = 45;
+const CHAR_SLASH: u64 = 47;
+
+// Default budgets.
+const DEFAULT_MAX_SLOTS: u64 = 64;
+const DEFAULT_MAX_INPUT_TOKENS: u64 = 65536;
+const DEFAULT_MAX_INPUT_TEXT_BYTES: u64 = 1048576;
+const DEFAULT_MAX_OUTPUT_ITEMS: u64 = 65536;
+const DEFAULT_MAX_SLOT_OCCURRENCES: u64 = 4096;
+const DEFAULT_MAX_COPIED_OUTPUT_TEXT_BYTES: u64 = 1048576;
+const DEFAULT_MAX_DIAGNOSTICS: u64 = 256;
+const DEFAULT_MAX_DIAGNOSTIC_TEXT_BYTES: u64 = 65536;
+const DEFAULT_MAX_EXPANDED_TOKENS: u64 = 65536;
+const DEFAULT_MAX_EXPANDED_TEXT_BYTES: u64 = 1048576;
+const DEFAULT_MAX_EXPANDED_SCOPES: u64 = 262144;
+const DEFAULT_MAX_DEPTH: u64 = 128;
+const DEFAULT_MAX_RECORD_BYTES: u64 = 8388608;
+const DEFAULT_MAX_INVOCATION_BYTES: u64 = 4194304;
+const DEFAULT_MAX_WORK: u64 = 16777216;
+
+// The largest budgets a caller may ask for.
+const HARD_MAX_SLOTS: u64 = 256;
+const HARD_MAX_INPUT_TOKENS: u64 = 262144;
+const HARD_MAX_INPUT_TEXT_BYTES: u64 = 8388608;
+const HARD_MAX_OUTPUT_ITEMS: u64 = 262144;
+const HARD_MAX_SLOT_OCCURRENCES: u64 = 16384;
+const HARD_MAX_COPIED_OUTPUT_TEXT_BYTES: u64 = 8388608;
+const HARD_MAX_DIAGNOSTICS: u64 = 4096;
+const HARD_MAX_DIAGNOSTIC_TEXT_BYTES: u64 = 1048576;
+const HARD_MAX_EXPANDED_TOKENS: u64 = 262144;
+const HARD_MAX_EXPANDED_TEXT_BYTES: u64 = 8388608;
+const HARD_MAX_EXPANDED_SCOPES: u64 = 1048576;
+const HARD_MAX_DEPTH: u64 = 128;
+const HARD_MAX_RECORD_BYTES: u64 = 33554432;
+const HARD_MAX_INVOCATION_BYTES: u64 = 33554432;
+const HARD_MAX_WORK: u64 = 134217728;
+
+pub copy enum MacroKind {
+    QuoteProc,
+    QuoteDerive,
+}
+
+pub copy enum Category {
+    CatExpr,
+}
+
+pub struct InputToken {
+    pub kind: TokenKind,
+    pub text: ChunkSeq[u8],
+    pub reported_span: Option[Span],
+}
+
+pub struct InputSlot {
+    pub category: Category,
+    pub tokens: ChunkSeq[InputToken],
+}
+
+pub struct QuoteInvocation {
+    pub protocol_version: u32,
+    pub kind: MacroKind,
+    pub entry: ChunkSeq[u8],
+    pub args: ChunkSeq[ChunkSeq[u8]],
+    pub slots: ChunkSeq[InputSlot],
+}
+
+pub struct GeneratedToken {
+    pub kind: TokenKind,
+    pub text: ChunkSeq[u8],
+    pub reported_span: Option[Span],
+    pub claimed_def: Option[DefId],
+}
+
+pub enum QuoteItem {
+    ItemGenerated(GeneratedToken),
+    ItemInputSlot(u32),
+}
+
+pub struct QuoteOutcome {
+    pub items: ChunkSeq[QuoteItem],
+    pub diagnostics: ChunkSeq[Diagnostic],
+}
+
+// The budgets of one quotation, in the order the kernels read them.
+pub copy struct QuoteLimits {
+    pub max_slots: u64,
+    pub max_input_tokens: u64,
+    pub max_input_text_bytes: u64,
+    pub max_output_items: u64,
+    pub max_slot_occurrences: u64,
+    pub max_copied_output_text_bytes: u64,
+    pub max_diagnostics: u64,
+    pub max_diagnostic_text_bytes: u64,
+    pub max_expanded_tokens: u64,
+    pub max_expanded_text_bytes: u64,
+    pub max_expanded_scopes: u64,
+    pub max_depth: u64,
+    pub max_record_bytes: u64,
+    pub max_invocation_bytes: u64,
+    pub max_work: u64,
+}
+
+pub fn default_quote_limits() -> QuoteLimits {
+    QuoteLimits {
+        max_slots: DEFAULT_MAX_SLOTS,
+        max_input_tokens: DEFAULT_MAX_INPUT_TOKENS,
+        max_input_text_bytes: DEFAULT_MAX_INPUT_TEXT_BYTES,
+        max_output_items: DEFAULT_MAX_OUTPUT_ITEMS,
+        max_slot_occurrences: DEFAULT_MAX_SLOT_OCCURRENCES,
+        max_copied_output_text_bytes: DEFAULT_MAX_COPIED_OUTPUT_TEXT_BYTES,
+        max_diagnostics: DEFAULT_MAX_DIAGNOSTICS,
+        max_diagnostic_text_bytes: DEFAULT_MAX_DIAGNOSTIC_TEXT_BYTES,
+        max_expanded_tokens: DEFAULT_MAX_EXPANDED_TOKENS,
+        max_expanded_text_bytes: DEFAULT_MAX_EXPANDED_TEXT_BYTES,
+        max_expanded_scopes: DEFAULT_MAX_EXPANDED_SCOPES,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_record_bytes: DEFAULT_MAX_RECORD_BYTES,
+        max_invocation_bytes: DEFAULT_MAX_INVOCATION_BYTES,
+        max_work: DEFAULT_MAX_WORK,
+    }
+}
+
+pub fn hard_quote_limits() -> QuoteLimits {
+    QuoteLimits {
+        max_slots: HARD_MAX_SLOTS,
+        max_input_tokens: HARD_MAX_INPUT_TOKENS,
+        max_input_text_bytes: HARD_MAX_INPUT_TEXT_BYTES,
+        max_output_items: HARD_MAX_OUTPUT_ITEMS,
+        max_slot_occurrences: HARD_MAX_SLOT_OCCURRENCES,
+        max_copied_output_text_bytes: HARD_MAX_COPIED_OUTPUT_TEXT_BYTES,
+        max_diagnostics: HARD_MAX_DIAGNOSTICS,
+        max_diagnostic_text_bytes: HARD_MAX_DIAGNOSTIC_TEXT_BYTES,
+        max_expanded_tokens: HARD_MAX_EXPANDED_TOKENS,
+        max_expanded_text_bytes: HARD_MAX_EXPANDED_TEXT_BYTES,
+        max_expanded_scopes: HARD_MAX_EXPANDED_SCOPES,
+        max_depth: HARD_MAX_DEPTH,
+        max_record_bytes: HARD_MAX_RECORD_BYTES,
+        max_invocation_bytes: HARD_MAX_INVOCATION_BYTES,
+        max_work: HARD_MAX_WORK,
+    }
+}
+
+// Which budget ran out, in the order of the kernels' resource codes.
+pub copy enum Resource {
+    ResSlots,
+    ResArguments,
+    ResTokens,
+    ResScopes,
+    ResText,
+    ResItems,
+    ResReferences,
+    ResDiagnostics,
+    ResDiagnosticText,
+    ResDepth,
+    ResRecord,
+    ResInvocation,
+    ResWork,
+}
+
+pub copy enum QuoteError {
+    QeInvalidLimits,
+    QeBudget(Resource),
+    QeProtocol,
+    QeEntry,
+    QeSlot,
+    QeSlice,
+    QeUtf8,
+    QeToken,
+    QeDelimiters,
+    QeItemsInFailure,
+}
+
+// The resource of a kernel resource code. Scopes and record are budgets of the
+// expander, which the accounting kernels never report.
+fn resource_of(code: u64) -> Resource {
+    if code == RES_SLOTS {
+        Resource::ResSlots
+    } else if code == RES_ARGUMENTS {
+        Resource::ResArguments
+    } else if code == RES_TOKENS {
+        Resource::ResTokens
+    } else if code == RES_TEXT {
+        Resource::ResText
+    } else if code == RES_ITEMS {
+        Resource::ResItems
+    } else if code == RES_REFERENCES {
+        Resource::ResReferences
+    } else if code == RES_DIAGNOSTICS {
+        Resource::ResDiagnostics
+    } else if code == RES_DIAGNOSTIC_TEXT {
+        Resource::ResDiagnosticText
+    } else if code == RES_DEPTH {
+        Resource::ResDepth
+    } else if code == RES_INVOCATION {
+        Resource::ResInvocation
+    } else {
+        Resource::ResWork
+    }
+}
+
+fn accounting(code: u8, value: u64) -> Option[QuoteError] {
+    if code == QC_OK {
+        Option::None
+    } else if code == QC_BUDGET {
+        Option::Some(QuoteError::QeBudget(resource_of(value)))
+    } else if code == QC_SLOT {
+        Option::Some(QuoteError::QeSlot)
+    } else if code == QC_SLICE {
+        Option::Some(QuoteError::QeSlice)
+    } else if code == QC_UTF8 {
+        Option::Some(QuoteError::QeUtf8)
+    } else if code == QC_TOKEN {
+        Option::Some(QuoteError::QeToken)
+    } else if code == QC_DELIMITERS {
+        Option::Some(QuoteError::QeDelimiters)
+    } else {
+        // `QC_ITEMS_IN_FAILURE` is the one code left.
+        Option::Some(QuoteError::QeItemsInFailure)
+    }
+}
+
+fn limit_words(limits: QuoteLimits) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(limits.max_slots);
+    words.push(limits.max_input_tokens);
+    words.push(limits.max_input_text_bytes);
+    words.push(limits.max_output_items);
+    words.push(limits.max_slot_occurrences);
+    words.push(limits.max_copied_output_text_bytes);
+    words.push(limits.max_diagnostics);
+    words.push(limits.max_diagnostic_text_bytes);
+    words.push(limits.max_expanded_tokens);
+    words.push(limits.max_expanded_text_bytes);
+    words.push(limits.max_expanded_scopes);
+    words.push(limits.max_depth);
+    words.push(limits.max_record_bytes);
+    words.push(limits.max_invocation_bytes);
+    words.push(limits.max_work);
+    words
+}
+
+// No budget above its hard cap.
+pub fn validate_quote_limits(limits: QuoteLimits) -> Option[QuoteError] {
+    let words = limit_words(limits);
+    let hard = limit_words(hard_quote_limits());
+    if quote_validate_limits(in words.as_slice(), in hard.as_slice()) {
+        Option::None
+    } else {
+        Option::Some(QuoteError::QeInvalidLimits)
+    }
+}
+
+fn delimiter_text(delimiter: Delimiter, open: bool) -> Str {
+    match delimiter {
+        Delimiter::DParen => if open { "(" } else { ")" },
+        Delimiter::DBracket => if open { "[" } else { "]" },
+        Delimiter::DBrace => if open { "{" } else { "}" },
+    }
+}
+
+fn same_bytes(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i) != right.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// A letter, `_` or `@`, then letters, digits, `_`, `-` and `/`.
+fn valid_identifier(in text: Slice[u8]) -> bool {
+    let length = text.len();
+    if length == 0 {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < length {
+        let decoded = decode_at(in text, at);
+        let c = code_point(decoded);
+        let ok = if at == 0 {
+            is_alphabetic(c) || c == CHAR_UNDERSCORE || c == CHAR_AT
+        } else {
+            is_alphanumeric(c) || c == CHAR_UNDERSCORE || c == CHAR_HYPHEN || c == CHAR_SLASH
+        };
+        if !ok {
+            return false;
+        }
+        at = at +% byte_len(decoded);
+    }
+    true
+}
+
+// Whether `text` is coherent with `kind`. Only lexical: parsing a category or
+// a template is the expander's job. Text that is not UTF-8 is never coherent.
+pub fn valid_token(kind: TokenKind, in text: Slice[u8]) -> bool {
+    match kind {
+        TokenKind::TokOpen(delimiter) => {
+            same_bytes(in text, in delimiter_text(delimiter, true).as_bytes())
+        },
+        TokenKind::TokClose(delimiter) => {
+            same_bytes(in text, in delimiter_text(delimiter, false).as_bytes())
+        },
+        TokenKind::TokIdent => valid_identifier(in text),
+        TokenKind::TokInt => match String::from_utf8(in text) {
+            Option::Some(s) => quote_valid_int(in s.as_str()),
+            Option::None => false,
+        },
+        TokenKind::TokPunct => match String::from_utf8(in text) {
+            Option::Some(s) => quote_valid_punct(in s.as_str()),
+            Option::None => false,
+        },
+        TokenKind::TokString => match String::from_utf8(in text) {
+            Option::Some(s) => quote_valid_string(in s.as_str()),
+            Option::None => false,
+        },
+    }
+}
+
+fn add_saturating(left: u64, right: u64) -> u64 {
+    if left > (U64_MAX -% right) {
+        U64_MAX
+    } else {
+        left +% right
+    }
+}
+
+// The bytes charged for checking `length` bytes of token text.
+fn checked_text_work(length: u64) -> u64 {
+    if length > U64_MAX / CHECKED_TEXT_WORK_PER_BYTE {
+        U64_MAX
+    } else {
+        length *% CHECKED_TEXT_WORK_PER_BYTE
+    }
+}
+
+fn entry_is_valid(in entry: Slice[u8]) -> bool {
+    match String::from_utf8(in entry) {
+        Option::Some(s) => quote_check_entry(in s.as_str()),
+        Option::None => false,
+    }
+}
+
+// The protocol version, entry name, budgets, token text and nesting of an
+// invocation.
+pub fn check_quote_invocation(limits: QuoteLimits, in inv: QuoteInvocation) -> Option[QuoteError] {
+    match validate_quote_limits(limits) {
+        Option::Some(error) => return Option::Some(error),
+        Option::None => {},
+    }
+    if inv.protocol_version != PROTOCOL_VERSION {
+        return Option::Some(QuoteError::QeProtocol);
+    }
+    if !entry_is_valid(in inv.entry.as_slice()) {
+        return Option::Some(QuoteError::QeEntry);
+    }
+    // The kernel charges the same work before it reads a verdict, so text past
+    // the work budget is never lexed here.
+    let mut spent = inv.entry.len();
+    let mut arg_lengths = ChunkSeq::new[u64]();
+    for i in 0..inv.args.len() {
+        match inv.args.try_get(i) {
+            Option::Some(arg) => {
+                arg_lengths.push(arg.len());
+                spent = add_saturating(spent, add_saturating(arg.len(), 1));
+            },
+            Option::None => {},
+        }
+    }
+    let mut slot_token_counts = ChunkSeq::new[u64]();
+    let mut token_kinds = ChunkSeq::new[u64]();
+    let mut token_lengths = ChunkSeq::new[u64]();
+    let mut token_valid = ChunkSeq::new[u8]();
+    for i in 0..inv.slots.len() {
+        match inv.slots.try_get(i) {
+            Option::Some(slot) => {
+                slot_token_counts.push(slot.tokens.len());
+                spent = add_saturating(spent, 1);
+                for j in 0..slot.tokens.len() {
+                    match slot.tokens.try_get(j) {
+                        Option::Some(token) => {
+                            let length = token.text.len();
+                            token_kinds.push(token_kind_code(token.kind));
+                            token_lengths.push(length);
+                            spent = add_saturating(
+                                spent,
+                                add_saturating(checked_text_work(length), 1),
+                            );
+                            let valid = spent <= limits.max_work
+                                && valid_token(token.kind, in token.text.as_slice());
+                            token_valid.push(if valid { 1 } else { 0 });
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let words = limit_words(limits);
+    let (code, value) = quote_check_invocation(
+        in words.as_slice(),
+        inv.entry.len(),
+        in arg_lengths.as_slice(),
+        in slot_token_counts.as_slice(),
+        in token_kinds.as_slice(),
+        in token_lengths.as_slice(),
+        in token_valid.as_slice(),
+    );
+    accounting(code, value)
+}
+
+const ITEM_TAG_GENERATED: u64 = 0;
+const ITEM_TAG_INPUT_SLOT: u64 = 1;
+
+// The budgets, slot references and token text of an outcome of an invocation
+// with `slots` input slots. A failed outcome carries no items.
+pub fn check_quote_outcome(
+    limits: QuoteLimits,
+    in outcome: QuoteOutcome,
+    slots: u64,
+    failed: bool,
+) -> Option[QuoteError] {
+    match validate_quote_limits(limits) {
+        Option::Some(error) => return Option::Some(error),
+        Option::None => {},
+    }
+    let mut tags = ChunkSeq::new[u64]();
+    let mut values = ChunkSeq::new[u64]();
+    let mut valid = ChunkSeq::new[u8]();
+    // As for invocations, lex only text the work budget covers.
+    let mut spent: u64 = 0;
+    for i in 0..outcome.items.len() {
+        match outcome.items.try_get(i) {
+            Option::Some(item) => {
+                spent = add_saturating(spent, 1);
+                match item {
+                    QuoteItem::ItemGenerated(token) => {
+                        let length = token.text.len();
+                        tags.push(ITEM_TAG_GENERATED);
+                        values.push(length);
+                        spent = add_saturating(spent, checked_text_work(length));
+                        let ok = spent <= limits.max_work
+                            && valid_token(token.kind, in token.text.as_slice());
+                        valid.push(if ok { 1 } else { 0 });
+                    },
+                    QuoteItem::ItemInputSlot(slot) => {
+                        tags.push(ITEM_TAG_INPUT_SLOT);
+                        values.push(widen_u64(slot));
+                        valid.push(0);
+                    },
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut diagnostic_lengths = ChunkSeq::new[u64]();
+    for i in 0..outcome.diagnostics.len() {
+        match outcome.diagnostics.try_get(i) {
+            Option::Some(d) => diagnostic_lengths.push(d.message.len()),
+            Option::None => {},
+        }
+    }
+    let words = limit_words(limits);
+    let (code, value) = quote_check_outcome(
+        in words.as_slice(),
+        slots,
+        failed,
+        in tags.as_slice(),
+        in values.as_slice(),
+        in valid.as_slice(),
+        in diagnostic_lengths.as_slice(),
+    );
+    accounting(code, value)
+}

@@ -2,11 +2,13 @@
 //! Rust one (`vesper-tempest --replica`).
 //!
 //! A cluster of three workers of each kind is driven in lockstep by one
-//! script of Chorus requests: campaigns, votes, elections, proposals, batches,
-//! appends and acknowledgements, with frames that are cut short or damaged and
-//! peers that are not in the cluster. A request a worker refuses ends its
-//! process with a message; both workers must refuse the same requests. Every
-//! reply, the way each worker starts and the way each one ends must be equal.
+//! script: campaigns, votes, elections, proposals, batches, appends and
+//! acknowledgements, with frames that are cut short or damaged and peers that
+//! are not in the cluster; applies, held-open reads and inspections of the
+//! Quarry rows; applies whose WAL write is cut short; and restarts of the
+//! workers that ended. A request a worker refuses ends its process; both
+//! workers must refuse the same requests with the same exit code. Every reply,
+//! the way each worker starts and the way each one ends must be equal.
 //!
 //! The compiler is `VESPER_COMPILER`, else `vesper` on `PATH`. Without one
 //! the test says so and passes, unless it runs under Bazel (`TEST_SRCDIR` is
@@ -26,7 +28,7 @@ const PACKAGE: &str = "packages/vesper-tempest-replica";
 const WORKER_FLAG: &str = "--replica";
 const NODES: u32 = 3;
 const SCRIPTS: u64 = 40;
-const STEPS: u64 = 80;
+const STEPS: u64 = 60;
 const SEED_STRIDE: u64 = 7919;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const LENGTH_BYTES: usize = 4;
@@ -57,12 +59,39 @@ const APPEND_LAST: u64 = 11;
 const ACK_FIRST: u64 = 12;
 const ACK_LAST: u64 = 13;
 const DAMAGE_CHOICE: u64 = 14;
-const CHOICES: u64 = 16;
+const IDLE_CHOICE: u64 = 15;
+const ROUND_FIRST: u64 = 16;
+const ROUND_LAST: u64 = 19;
+const APPLY_CHOICE: u64 = 20;
+const BEGIN_READ_CHOICE: u64 = 21;
+const FINISH_READ_CHOICE: u64 = 22;
+const INSPECT_FIRST: u64 = 23;
+const INSPECT_LAST: u64 = 24;
+const CUT_WAL_CHOICE: u64 = 25;
+const RESTART_FIRST: u64 = 26;
+const RESTART_LAST: u64 = 29;
+const CHOICES: u64 = 30;
+/// Replication passes of a round: the second carries the commit index to the
+/// followers.
+const ROUND_PASSES: u64 = 2;
+/// The longest prefix a WAL cut keeps: past the end of most commits.
+const MAX_WAL_CUT: u64 = 160;
 /// A cut at this length keeps every frame whole.
 const NO_CUT: u64 = u64::MAX;
 const FRAME_KINDS: u64 = 3;
 const VOTE_FRAME: u64 = 0;
 const BATCH_FRAME: u64 = 1;
+/// What some script must reach: the step and the outcome, as they appear in a
+/// line of the log.
+const COVERAGE: [(&str, &str, &str); 6] = [
+    ("an applied entry", " Apply ", "Some(Ok(Number("),
+    ("a finished read", " FinishRead ", "Some(Ok(Array"),
+    ("an inspection", " Inspect ", "Some(Ok(Object"),
+    ("a restart", " Restart ", "Some(Ok(Array"),
+    ("a cut WAL write", " CutWal ", "Some(Err(Some(73)))"),
+    ("a restart over a cut frame", " Restart ", "Incomplete"),
+];
+
 /// The frames a request names: the last RequestVote, AppendEntries batch and
 /// AppendEntries reply.
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +121,11 @@ enum Request {
         now: u64,
         frame: Vec<u8>,
     },
+    Apply,
+    CutWal(u32),
+    BeginRead,
+    FinishRead,
+    Inspect,
     Shutdown,
 }
 
@@ -107,6 +141,12 @@ enum Step {
     Acknowledge { node: usize, peer: u64, now: u64 },
     Cut { frame: Frame, len: u64 },
     Flip { frame: Frame, at: u64, xor: u64 },
+    Apply { node: usize },
+    CutWal { node: usize, keep: u64 },
+    BeginRead { node: usize },
+    FinishRead { node: usize },
+    Inspect { node: usize },
+    Restart { node: usize },
 }
 
 fn compiler() -> Result<PathBuf, String> {
@@ -157,7 +197,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(exe: &Path, id: u32, dir: &Path) -> Self {
+    /// The worker and its first message, or the exit code of one that ended
+    /// before sending it.
+    fn start(exe: &Path, id: u32, dir: &Path) -> Result<Self, Option<i32>> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let child = Command::new(exe)
             .arg(WORKER_FLAG)
@@ -176,8 +218,18 @@ impl Worker {
             socket,
             hello: Value::Null,
         };
-        worker.hello = worker.recv().expect("the worker's first message");
-        worker
+        match worker.recv() {
+            Some(hello) => worker.hello = hello,
+            None => return Err(worker.child.wait().ok().and_then(|status| status.code())),
+        }
+        Ok(worker)
+    }
+
+    /// `created` and the WAL tail of the first message; it also holds the
+    /// process id, which differs.
+    fn greeting(&self) -> Value {
+        let hello = self.hello.as_array().unwrap();
+        Value::Array(hello[1..].to_vec())
     }
 
     fn send(&mut self, request: &Request) {
@@ -214,6 +266,8 @@ impl Drop for Worker {
 
 /// Three workers of one kind and the frames the script holds.
 struct Cluster {
+    exe: PathBuf,
+    root: PathBuf,
     workers: Vec<Worker>,
     vote: Vec<u8>,
     batch: Vec<u8>,
@@ -225,10 +279,12 @@ struct Cluster {
 impl Cluster {
     fn start(exe: &Path, root: &Path) -> Self {
         Self {
+            exe: exe.to_path_buf(),
+            root: root.to_path_buf(),
             workers: (0..NODES)
                 .map(|id| {
                     let dir = root.join(id.to_string());
-                    Worker::start(exe, id, &dir)
+                    Worker::start(exe, id, &dir).expect("the worker's first message")
                 })
                 .collect(),
             vote: Vec::new(),
@@ -244,6 +300,21 @@ impl Cluster {
             Frame::Vote => &mut self.vote,
             Frame::Batch => &mut self.batch,
             Frame::Reply => &mut self.reply,
+        }
+    }
+
+    /// Starts an ended worker again on its directory.
+    fn restart(&mut self, node: usize) -> Option<Result<Value, Option<i32>>> {
+        self.ended[node]?;
+        let dir = self.root.join(node.to_string());
+        match Worker::start(&self.exe, node as u32, &dir) {
+            Ok(worker) => {
+                let greeting = worker.greeting();
+                self.workers[node] = worker;
+                self.ended[node] = None;
+                Some(Ok(greeting))
+            }
+            Err(code) => Some(Err(code)),
         }
     }
 
@@ -280,6 +351,12 @@ impl Cluster {
                 }
                 return None;
             }
+            Step::Apply { node } => (node, Request::Apply),
+            Step::CutWal { node, keep } => (node, Request::CutWal(keep as u32)),
+            Step::BeginRead { node } => (node, Request::BeginRead),
+            Step::FinishRead { node } => (node, Request::FinishRead),
+            Step::Inspect { node } => (node, Request::Inspect),
+            Step::Restart { node } => return self.restart(node),
         };
         if self.ended[node].is_some() {
             return None;
@@ -308,10 +385,40 @@ fn bytes_of(value: &Value) -> Vec<u8> {
         .collect()
 }
 
-/// One step chosen from what the script has done so far.
-fn choose(rng: &mut SplitMix, clock: u64, term: &mut u64, prepared: (usize, u64)) -> Step {
+/// A leader's election, proposal and replication to both followers, and its
+/// apply.
+fn round(node: usize, term: u64, cmd: u64, now: u64) -> Vec<Step> {
+    let followers: Vec<usize> = (0..NODES as usize).filter(|&peer| peer != node).collect();
+    let mut steps = vec![Step::Campaign { node, term }];
+    steps.extend(followers.iter().map(|&peer| Step::Vote { node: peer }));
+    steps.push(Step::Elect {
+        node,
+        votes: MAX_VOTES,
+        now,
+    });
+    steps.push(Step::Propose { node, cmd });
+    for _ in 0..ROUND_PASSES {
+        for &peer in &followers {
+            steps.push(Step::Prepare {
+                node,
+                peer: peer as u64,
+            });
+            steps.push(Step::Append { node: peer });
+            steps.push(Step::Acknowledge {
+                node,
+                peer: peer as u64,
+                now,
+            });
+        }
+    }
+    steps.push(Step::Apply { node });
+    steps
+}
+
+/// The next steps, chosen from what the script has done so far.
+fn choose(rng: &mut SplitMix, clock: u64, term: &mut u64, prepared: (usize, u64)) -> Vec<Step> {
     let node = rng.range(0, u64::from(NODES) - 1) as usize;
-    match rng.range(0, CHOICES - 1) {
+    let step = match rng.range(0, CHOICES - 1) {
         CAMPAIGN_FIRST..=CAMPAIGN_LAST => {
             *term += rng.range(0, MAX_TERM_STEP);
             Step::Campaign { node, term: *term }
@@ -372,12 +479,44 @@ fn choose(rng: &mut SplitMix, clock: u64, term: &mut u64, prepared: (usize, u64)
                 }
             }
         }
+        ROUND_FIRST..=ROUND_LAST => {
+            *term += 1;
+            let cmd = rng.range(0, MAX_COMMAND);
+            return round(node, *term, cmd, clock);
+        }
+        APPLY_CHOICE => Step::Apply { node },
+        // A read held open across another round.
+        BEGIN_READ_CHOICE => {
+            *term += 1;
+            let cmd = rng.range(0, MAX_COMMAND);
+            let leader = rng.range(0, u64::from(NODES) - 1) as usize;
+            let mut steps = vec![Step::BeginRead { node }];
+            steps.extend(round(leader, *term, cmd, clock));
+            steps.push(Step::FinishRead { node });
+            return steps;
+        }
+        FINISH_READ_CHOICE => Step::FinishRead { node },
+        INSPECT_FIRST..=INSPECT_LAST => Step::Inspect { node },
+        CUT_WAL_CHOICE => {
+            *term += 1;
+            let cmd = rng.range(0, MAX_COMMAND);
+            let mut steps = round(node, *term, cmd, clock);
+            steps.pop();
+            steps.push(Step::CutWal {
+                node,
+                keep: rng.range(1, MAX_WAL_CUT),
+            });
+            return steps;
+        }
+        RESTART_FIRST..=RESTART_LAST => Step::Restart { node },
         // Nothing to do: the frames stay as they are.
-        _ => Step::Cut {
+        IDLE_CHOICE => Step::Cut {
             frame: Frame::Vote,
             len: NO_CUT,
         },
-    }
+        choice => unreachable!("choice {choice}"),
+    };
+    vec![step]
 }
 
 /// What the script did on one cluster: every outcome in order.
@@ -385,9 +524,7 @@ fn run_script(seed: u64, exe: &Path, root: &Path) -> Vec<String> {
     let mut cluster = Cluster::start(exe, root);
     let mut log = Vec::new();
     for worker in &cluster.workers {
-        // The first message holds the process id, which differs.
-        let hello = worker.hello.as_array().unwrap();
-        log.push(format!("hello {} {}", hello[1], hello[2]));
+        log.push(format!("hello {}", worker.greeting()));
     }
     let mut rng = SplitMix(seed);
     let mut clock = 0;
@@ -395,12 +532,13 @@ fn run_script(seed: u64, exe: &Path, root: &Path) -> Vec<String> {
     let mut prepared = (0, 0);
     for index in 0..STEPS {
         clock += rng.range(0, MAX_TICK);
-        let step = choose(&mut rng, clock, &mut term, prepared);
-        if let Step::Prepare { node, peer } = step {
-            prepared = (node, peer);
+        for step in choose(&mut rng, clock, &mut term, prepared) {
+            if let Step::Prepare { node, peer } = step {
+                prepared = (node, peer);
+            }
+            let outcome = cluster.step(step);
+            log.push(format!("{index} {step:?} {outcome:?}"));
         }
-        let outcome = cluster.step(step);
-        log.push(format!("{index} {step:?} {outcome:?}"));
     }
     for node in 0..NODES as usize {
         if cluster.ended[node].is_none() {
@@ -446,6 +584,7 @@ fn vesper_worker_matches_the_rust_worker_on_chorus_requests() {
     );
     let rust_worker = rust_worker();
     let mut refused = 0;
+    let mut covered = [false; COVERAGE.len()];
     for n in 0..SCRIPTS {
         let seed = n * SEED_STRIDE + 1;
         let rust_root = scratch.path().join(format!("rust-{n}"));
@@ -457,6 +596,14 @@ fn vesper_worker_matches_the_rust_worker_on_chorus_requests() {
         }
         assert_eq!(expected.len(), got.len(), "seed {seed}: lengths differ");
         refused += expected.iter().filter(|line| line.contains("Err")).count();
+        for line in &expected {
+            for (seen, (_, step, outcome)) in covered.iter_mut().zip(COVERAGE) {
+                *seen |= line.contains(step) && line.contains(outcome);
+            }
+        }
     }
     assert!(refused > 0, "no request was refused");
+    for (seen, (what, _, _)) in covered.iter().zip(COVERAGE) {
+        assert!(seen, "no script reached: {what}");
+    }
 }

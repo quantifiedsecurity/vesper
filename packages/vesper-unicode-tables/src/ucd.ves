@@ -1,0 +1,503 @@
+// The parts of the Unicode Character Database the tables come from, one entry
+// per code point.
+use @vesper-std/fs::{IoError, read_path};
+use self::words::{byte, get, put, shl};
+
+pub const CODE_POINTS: u64 = 1114112;
+const UCD_VERSION: Str = "-18.0.0";
+
+// Bits of `props`: flags, then the canonical combining class and the NFC quick
+// check answer plus one (0 for Yes).
+pub const IN_NUMERIC: u64 = 1;
+pub const IN_ALPHABETIC: u64 = 2;
+pub const IN_EXCLUDED: u64 = 4;
+pub const IN_NFD_NO: u64 = 8;
+pub const IN_CASED: u64 = 16;
+pub const IN_IGNORABLE: u64 = 32;
+pub const CCC_AT: u64 = 8;
+pub const QC_AT: u64 = 16;
+pub const BYTE_FIELD: u64 = 255;
+pub const QC_NO: u64 = 0;
+pub const QC_MAYBE: u64 = 1;
+
+// `canonical` entries: the pool offset above the length.
+pub const POOL_LENGTH_BITS: u64 = 8;
+
+// A special mapping packs its code points in fields of this many bits.
+pub const SCALAR_BITS: u64 = 21;
+const MAX_SPECIAL_CHARS: u64 = 3;
+
+// The property names and quick check values the property files are read for.
+const EXCLUSION_PROPERTY: Str = "Full_Composition_Exclusion";
+const NFC_PROPERTY: Str = "NFC_QC";
+const NFD_PROPERTY: Str = "NFD_QC";
+const ANSWER_NO: Str = "N";
+const ANSWER_MAYBE: Str = "M";
+const CASED_PROPERTY: Str = "Cased";
+const IGNORABLE_PROPERTY: Str = "Case_Ignorable";
+const ALPHABETIC_PROPERTY: Str = "Alphabetic";
+// The dots of `XXXX..YYYY`.
+const RANGE_DOTS: u64 = 2;
+
+// The `;`-separated columns of a UnicodeData.txt record.
+const DATA_CODE_POINT: u64 = 0;
+const DATA_CATEGORY: u64 = 2;
+const DATA_CCC: u64 = 3;
+const DATA_DECOMPOSITION: u64 = 5;
+const DATA_SIMPLE_UPPER: u64 = 12;
+const DATA_SIMPLE_LOWER: u64 = 13;
+const DATA_COLUMNS: u64 = 14;
+// The columns of the property files (`range ; property ; value`).
+const PROP_RANGE: u64 = 0;
+const PROP_NAME: u64 = 1;
+const PROP_VALUE: u64 = 2;
+// The columns of a SpecialCasing.txt record
+// (`code ; lower ; title ; upper ; condition`).
+const SPECIAL_CODE_POINT: u64 = 0;
+const SPECIAL_LOWER: u64 = 1;
+const SPECIAL_UPPER: u64 = 3;
+const SPECIAL_CONDITION: u64 = 4;
+
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const COMMENT: u8 = 35;
+const DOT: u8 = 46;
+const SEMICOLON: u8 = 59;
+// The first byte of a compatibility mapping's `<tag>`.
+const TAG_OPEN: u8 = 60;
+// The first letter of the general categories `Nd`, `Nl` and `No`.
+const CATEGORY_NUMBER: u8 = 78;
+pub const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+pub const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+pub const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const LETTER_VALUE: u64 = 10;
+const HEX_DIGIT_BITS: u64 = 4;
+pub const DECIMAL: u64 = 10;
+
+pub struct BadInput {
+    pub message: ChunkSeq[u8],
+}
+
+// The mappings of UnicodeData.
+pub struct Mappings {
+    // Canonical decomposition mappings of UnicodeData, one level: 0 for none.
+    pub canonical: ChunkSeq[u64],
+    pub pool: ChunkSeq[u64],
+    // Simple case mappings, the target plus one.
+    pub upper: ChunkSeq[u64],
+    pub lower: ChunkSeq[u64],
+}
+
+// Unconditional SpecialCasing mappings: how many code points (0 for no entry)
+// and the packed code points.
+pub struct Special {
+    pub lower_count: ChunkSeq[u64],
+    pub lower_word: ChunkSeq[u64],
+    pub upper_count: ChunkSeq[u64],
+    pub upper_word: ChunkSeq[u64],
+}
+
+pub struct Ucd {
+    pub props: ChunkSeq[u64],
+    pub maps: Mappings,
+    pub special: Special,
+}
+
+fn bad(in what: Str, in detail: Slice[u8]) -> BadInput {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in what.as_bytes());
+    message.extend(in detail);
+    BadInput { message }
+}
+
+fn zeros() -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.resize(CODE_POINTS, 0);
+    r#out
+}
+
+fn is_space(b: u8) -> bool {
+    b == SPACE || b == TAB || b == CARRIAGE_RETURN
+}
+
+// The bounds of `s[start..end]` without its surrounding blanks.
+fn trimmed(in s: Slice[u8], start: u64, end: u64) -> (u64, u64) {
+    let mut a = start;
+    let mut b = end;
+    while a < b && is_space(byte(in s, a)) {
+        a = a +% 1;
+    }
+    while b > a && is_space(byte(in s, b -% 1)) {
+        b = b -% 1;
+    }
+    (a, b)
+}
+
+// Where the first `wanted` byte of `s` is, or its length.
+fn find(in s: Slice[u8], wanted: u8) -> u64 {
+    for i in 0..s.len() {
+        if byte(in s, i) == wanted {
+            return i;
+        }
+    }
+    s.len()
+}
+
+// How many `;`-separated fields `line` has.
+fn field_count(in line: Slice[u8]) -> u64 {
+    let mut count: u64 = 1;
+    for i in 0..line.len() {
+        if byte(in line, i) == SEMICOLON {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// The bounds of field `k` of `line` without its blanks; empty past the last.
+fn field(in line: Slice[u8], k: u64) -> (u64, u64) {
+    let mut seen: u64 = 0;
+    let mut start: u64 = 0;
+    for i in 0..line.len() {
+        if byte(in line, i) == SEMICOLON {
+            if seen == k {
+                return trimmed(in line, start, i);
+            }
+            seen = seen +% 1;
+            start = i +% 1;
+        }
+    }
+    if seen == k {
+        trimmed(in line, start, line.len())
+    } else {
+        (line.len(), line.len())
+    }
+}
+
+fn digit(b: u8) -> Option[u64] {
+    if b >= DIGIT_0 && b <= DIGIT_9 {
+        Option::Some(widen_u64(b) -% widen_u64(DIGIT_0))
+    } else if b >= UPPER_A && b <= UPPER_F {
+        Option::Some(widen_u64(b) -% widen_u64(UPPER_A) +% LETTER_VALUE)
+    } else if b >= LOWER_A && b <= LOWER_F {
+        Option::Some(widen_u64(b) -% widen_u64(LOWER_A) +% LETTER_VALUE)
+    } else {
+        Option::None
+    }
+}
+
+// The code point `s` writes in hexadecimal.
+fn hex(in s: Slice[u8]) -> u64 eff [Fail[BadInput]] {
+    let (a, b) = trimmed(in s, 0, s.len());
+    let mut value: u64 = 0;
+    let mut valid = a < b;
+    for i in a..b {
+        match digit(byte(in s, i)) {
+            Option::Some(d) => value = shl(value, HEX_DIGIT_BITS) | d,
+            Option::None => valid = false,
+        }
+        if value >= CODE_POINTS {
+            valid = false;
+            break;
+        }
+    }
+    if !valid {
+        Fail::raise(bad(in "bad code point: ", in s));
+    }
+    value
+}
+
+// The combining class `s` writes in decimal.
+fn combining_class(in s: Slice[u8]) -> u64 eff [Fail[BadInput]] {
+    let mut value: u64 = 0;
+    let mut valid = s.len() > 0;
+    for i in 0..s.len() {
+        let b = byte(in s, i);
+        if b >= DIGIT_0 && b <= DIGIT_9 && value <= BYTE_FIELD {
+            value = value *% DECIMAL +% widen_u64(b) -% widen_u64(DIGIT_0);
+        } else {
+            valid = false;
+        }
+    }
+    if !valid || value > BYTE_FIELD {
+        Fail::raise(bad(in "bad combining class: ", in s));
+    }
+    value
+}
+
+// The code points of a blank-separated list, appended to `out`.
+fn hex_list(in s: Slice[u8], inout r#out: ChunkSeq[u64]) eff [Fail[BadInput]] {
+    let mut at: u64 = 0;
+    while at < s.len() {
+        if is_space(byte(in s, at)) {
+            at = at +% 1;
+        } else {
+            let mut end = at;
+            while end < s.len() && !is_space(byte(in s, end)) {
+                end = end +% 1;
+            }
+            r#out.push(hex(in s[at..end]));
+            at = end;
+        }
+    }
+}
+
+// The first and last code point of `XXXX` or `XXXX..YYYY`.
+fn code_range(in s: Slice[u8]) -> (u64, u64) eff [Fail[BadInput]] {
+    let dot = find(in s, DOT);
+    if dot == s.len() {
+        let one = hex(in s);
+        (one, one)
+    } else {
+        let after = dot +% RANGE_DOTS;
+        if after > s.len() {
+            Fail::raise(bad(in "bad code point range: ", in s));
+        }
+        (hex(in s[0..dot]), hex(in s[after..s.len()]))
+    }
+}
+
+fn add_bits(inout props: ChunkSeq[u64], cp: u64, bits: u64) {
+    let now = get(in props, cp);
+    put(inout props, cp, now | bits);
+}
+
+fn data_record(inout props: ChunkSeq[u64], inout maps: Mappings, in line: Slice[u8])
+    eff [Fail[BadInput]] {
+    if field_count(in line) < DATA_COLUMNS {
+        return;
+    }
+    let (a, b) = field(in line, DATA_CODE_POINT);
+    let cp = hex(in line[a..b]);
+    let (c, d) = field(in line, DATA_CATEGORY);
+    if c < d && byte(in line, c) == CATEGORY_NUMBER {
+        add_bits(inout props, cp, IN_NUMERIC);
+    }
+    let (e, f) = field(in line, DATA_CCC);
+    let ccc = combining_class(in line[e..f]);
+    add_bits(inout props, cp, shl(ccc, CCC_AT));
+    // A `<tag>` prefix marks a compatibility mapping.
+    let (g, h) = field(in line, DATA_DECOMPOSITION);
+    if g < h && byte(in line, g) != TAG_OPEN {
+        let start = maps.pool.len();
+        hex_list(in line[g..h], inout maps.pool);
+        let count = maps.pool.len() -% start;
+        put(inout maps.canonical, cp, shl(start, POOL_LENGTH_BITS) | count);
+    }
+    let (i, j) = field(in line, DATA_SIMPLE_UPPER);
+    if i < j {
+        let target = hex(in line[i..j]);
+        put(inout maps.upper, cp, target +% 1);
+    }
+    let (k, l) = field(in line, DATA_SIMPLE_LOWER);
+    if k < l {
+        let target = hex(in line[k..l]);
+        put(inout maps.lower, cp, target +% 1);
+    }
+}
+
+fn is_word(in line: Slice[u8], bounds: (u64, u64), in word: Str) -> bool {
+    let (a, b) = bounds;
+    let wanted = word.as_bytes();
+    if b -% a != wanted.len() {
+        return false;
+    }
+    for i in 0..wanted.len() {
+        if byte(in line, a +% i) != byte(in wanted, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mark(inout props: ChunkSeq[u64], first: u64, last: u64, bits: u64) {
+    for cp in first..(last +% 1) {
+        add_bits(inout props, cp, bits);
+    }
+}
+
+fn normalization_record(inout props: ChunkSeq[u64], in line: Slice[u8]) eff [Fail[BadInput]] {
+    let (a, b) = field(in line, PROP_RANGE);
+    let (first, last) = code_range(in line[a..b]);
+    let name = field(in line, PROP_NAME);
+    let value = field(in line, PROP_VALUE);
+    if field_count(in line) <= PROP_VALUE {
+        if is_word(in line, name, in EXCLUSION_PROPERTY) {
+            mark(inout props, first, last, IN_EXCLUDED);
+        }
+    } else if is_word(in line, name, in NFC_PROPERTY) {
+        if is_word(in line, value, in ANSWER_NO) {
+            mark(inout props, first, last, shl(QC_NO +% 1, QC_AT));
+        } else if is_word(in line, value, in ANSWER_MAYBE) {
+            mark(inout props, first, last, shl(QC_MAYBE +% 1, QC_AT));
+        }
+    } else if is_word(in line, name, in NFD_PROPERTY) && is_word(in line, value, in ANSWER_NO) {
+        mark(inout props, first, last, IN_NFD_NO);
+    }
+}
+
+fn special_record(inout special: Special, in line: Slice[u8]) eff [Fail[BadInput]] {
+    // Conditional entries (language or context) have a fifth field.
+    let (c, d) = field(in line, SPECIAL_CONDITION);
+    if c < d {
+        return;
+    }
+    let (a, b) = field(in line, SPECIAL_CODE_POINT);
+    let cp = hex(in line[a..b]);
+    let (e, f) = field(in line, SPECIAL_LOWER);
+    let (lower_count, lower_word) = packed(in line[e..f]);
+    put(inout special.lower_count, cp, lower_count);
+    put(inout special.lower_word, cp, lower_word);
+    let (g, h) = field(in line, SPECIAL_UPPER);
+    let (upper_count, upper_word) = packed(in line[g..h]);
+    put(inout special.upper_count, cp, upper_count);
+    put(inout special.upper_word, cp, upper_word);
+}
+
+// The code points `s` lists.
+fn code_points(in s: Slice[u8]) -> ChunkSeq[u64] eff [Fail[BadInput]] {
+    let mut points: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    hex_list(in s, inout points);
+    points
+}
+
+// How many code points `s` lists, and the fields that hold them.
+fn packed(in s: Slice[u8]) -> (u64, u64) eff [Fail[BadInput]] {
+    let points = code_points(in s);
+    if points.is_empty() || points.len() > MAX_SPECIAL_CHARS {
+        Fail::raise(bad(in "bad special mapping: ", in s));
+    }
+    let mut word: u64 = 0;
+    for i in 0..points.len() {
+        word = word | shl(get(in points, i), SCALAR_BITS *% i);
+    }
+    (points.len(), word)
+}
+
+fn core_record(inout props: ChunkSeq[u64], in line: Slice[u8]) eff [Fail[BadInput]] {
+    let name = field(in line, PROP_NAME);
+    let bits = if is_word(in line, name, in CASED_PROPERTY) {
+        IN_CASED
+    } else if is_word(in line, name, in IGNORABLE_PROPERTY) {
+        IN_IGNORABLE
+    } else if is_word(in line, name, in ALPHABETIC_PROPERTY) {
+        IN_ALPHABETIC
+    } else {
+        0
+    };
+    if bits != 0 {
+        let (a, b) = field(in line, PROP_RANGE);
+        let (first, last) = code_range(in line[a..b]);
+        mark(inout props, first, last, bits);
+    }
+}
+
+// The kinds of input file, by the record their lines are.
+const DATA_FILE: u64 = 0;
+const NORMALIZATION_FILE: u64 = 1;
+const SPECIAL_FILE: u64 = 2;
+const CORE_FILE: u64 = 3;
+const FILE_COUNT: u64 = 4;
+
+fn file_name(kind: u64) -> Str {
+    if kind == DATA_FILE {
+        "UnicodeData.txt"
+    } else if kind == NORMALIZATION_FILE {
+        "DerivedNormalizationProps.txt"
+    } else if kind == SPECIAL_FILE {
+        "SpecialCasing.txt"
+    } else {
+        "DerivedCoreProperties.txt"
+    }
+}
+
+// Whether the first line names the pinned version.
+fn has_version(in text: Slice[u8]) -> bool {
+    let wanted = UCD_VERSION.as_bytes();
+    let end = find(in text, LINE_FEED);
+    if end < wanted.len() {
+        return false;
+    }
+    for start in 0..(end -% wanted.len() +% 1) {
+        let mut matched = true;
+        for i in 0..wanted.len() {
+            if byte(in text, start +% i) != byte(in wanted, i) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn record(inout u: Ucd, kind: u64, in line: Slice[u8]) eff [Fail[BadInput]] {
+    if kind == DATA_FILE {
+        data_record(inout u.props, inout u.maps, in line);
+        return;
+    }
+    let end = find(in line, COMMENT);
+    let (a, b) = trimmed(in line, 0, end);
+    if a == b {
+        return;
+    }
+    if kind == NORMALIZATION_FILE {
+        normalization_record(inout u.props, in line[a..b]);
+    } else if kind == SPECIAL_FILE {
+        special_record(inout u.special, in line[a..b]);
+    } else {
+        core_record(inout u.props, in line[a..b]);
+    }
+}
+
+fn read_file(inout u: Ucd, in dir: Slice[u8], kind: u64)
+    eff [Ffi[StdFs], Fail[IoError], Fail[BadInput]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    path.extend(in "/".as_bytes());
+    path.extend(in file_name(kind).as_bytes());
+    let data = read_path(in path.as_slice());
+    let text = data.as_slice();
+    // UnicodeData.txt carries no version line; its sibling files pin it.
+    if kind != DATA_FILE && !has_version(in text) {
+        Fail::raise(bad(in "not Unicode 18.0.0: ", in path.as_slice()));
+    }
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let mut end = at;
+        while end < text.len() && byte(in text, end) != LINE_FEED {
+            end = end +% 1;
+        }
+        record(inout u, kind, in text[at..end]);
+        at = end +% 1;
+    }
+}
+
+pub fn load(in dir: Slice[u8]) -> Ucd eff [Ffi[StdFs], Fail[IoError], Fail[BadInput]] {
+    let mut u = Ucd {
+        props: zeros(),
+        maps: Mappings {
+            canonical: zeros(),
+            pool: ChunkSeq::new[u64](),
+            upper: zeros(),
+            lower: zeros(),
+        },
+        special: Special {
+            lower_count: zeros(),
+            lower_word: zeros(),
+            upper_count: zeros(),
+            upper_word: zeros(),
+        },
+    };
+    for kind in 0..FILE_COUNT {
+        read_file(inout u, in dir, kind);
+    }
+    u
+}

@@ -58,6 +58,8 @@ pub const MAX_BODY: u64 = 67108864;
 pub const MAX_ROWS: u64 = 1048576;
 const MAX_BUFFERS: u64 = 192;
 const MAX_VALUES_PER_ROW: u64 = 1024;
+// The most values one column holds: list items can far outnumber rows.
+const MAX_VALUES: u64 = MAX_ROWS * MAX_VALUES_PER_ROW;
 const INITIAL_CAPACITY: u64 = 256;
 const BITS: u64 = 8;
 const PAIR: u64 = 2;
@@ -189,7 +191,7 @@ fn column(
     let nulls = node.len;
     let mask = range(in ranges, cursor);
     cursor = cursor +% 1;
-    check(check_field_node(rows, nulls, MAX_ROWS, mask.len, false) == 0);
+    check(check_field_node(rows, nulls, MAX_VALUES, mask.len, false) == 0);
     if mask.len != 0 {
         check(mask.len >= bitmap(rows));
         let mut count: u64 = 0;
@@ -221,7 +223,7 @@ fn column(
     } else if col.width != 0 {
         check(data.len >= rows *% col.width);
     } else {
-        let mut blob = Range { start: 0, len: MAX_ROWS };
+        let mut blob = Range { start: 0, len: MAX_VALUES };
         if col.tag != Type::List {
             blob = range(in ranges, cursor);
             cursor = cursor +% 1;
@@ -336,14 +338,20 @@ fn batch(inout s: Stream, in m: Slice[u8], root: u64, in body: Slice[u8], inout 
     if s.payload && s.compressed {
         s.remaining = s.remaining -% s.values.len();
     }
-    finish_batch(inout s, inout fb, in words, ordinal, body.len());
+    finish_batch(inout s, inout fb, in words, ordinal, body.len(), s.compressed);
 }
 
-fn finish_batch(inout s: Stream, inout fb: Fb, in words: ChunkSeq[u64], ordinal: u64, size: u64)
-    eff [Fail[Error]] {
+fn finish_batch(
+    inout s: Stream,
+    inout fb: Fb,
+    in words: ChunkSeq[u64],
+    ordinal: u64,
+    size: u64,
+    compressed: bool,
+) eff [Fail[Error]] {
     validate(in s, ordinal);
     let mut compression: u64 = 0;
-    if s.compressed {
+    if compressed {
         let start = fb.start_table();
         fb.add_scalar(FIRST, ZSTD, BYTE, 0);
         compression = fb.end_table(start);
@@ -465,13 +473,36 @@ fn encode(inout s: Stream, in nodes: Slice[u64], in ranges: Slice[u64], in value
     let mut body = ChunkSeq::new[u8]();
     let mut words = ChunkSeq::new[u64]();
     words.resize(ranges.len(), 0);
+    let mut compressed = s.compressed;
+    if !pack(in ranges, in values, compressed, inout body, inout words) {
+        // Compression frames every buffer, which can take a body that fits
+        // past the limit. Such a batch is written without it.
+        check(compressed);
+        compressed = false;
+        body.clear();
+        check(pack(in ranges, in values, compressed, inout body, inout words));
+    }
+    let mut fb = fb_new(INITIAL_CAPACITY);
+    finish_batch(inout s, inout fb, in words, ordinal, body.len(), compressed);
+    emit(in fb, in body.as_slice(), inout s.wire);
+}
+
+// Lays the buffers `ranges` out into `body`, with their offsets and lengths in
+// `words`. False if the body would pass the limit.
+fn pack(
+    in ranges: Slice[u64],
+    in values: Slice[u8],
+    compressed: bool,
+    inout body: ChunkSeq[u8],
+    inout words: ChunkSeq[u64],
+) -> bool eff [Fail[Error]] {
     let mut end: u64 = 0;
     for i in 0..ranges.len() / PAIR {
         let r = range(in ranges, i);
         check(r.start >= end && r.start <= values.len() && r.len <= values.len() -% r.start);
         end = r.start +% r.len;
         let at = body.len();
-        if s.compressed && r.len != 0 {
+        if compressed && r.len != 0 {
             check(compress(in values[r.start..end], inout body));
         } else {
             body.extend(in values[r.start..end]);
@@ -479,12 +510,12 @@ fn encode(inout s: Stream, in nodes: Slice[u64], in ranges: Slice[u64], in value
         words.try_set(i *% PAIR, at);
         words.try_set(i *% PAIR +% 1, body.len() -% at);
         let padded = body.len() +% padding(body.len(), ALIGNMENT);
-        check(padded <= MAX_BODY);
+        if padded > MAX_BODY {
+            return false;
+        }
         body.resize(padded, 0);
     }
-    let mut fb = fb_new(INITIAL_CAPACITY);
-    finish_batch(inout s, inout fb, in words, ordinal, body.len());
-    emit(in fb, in body.as_slice(), inout s.wire);
+    true
 }
 
 // A writer owns one payload kind. A dictionary rollover starts a new

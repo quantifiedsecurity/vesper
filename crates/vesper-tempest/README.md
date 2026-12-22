@@ -26,8 +26,8 @@ of the replication engine.
 `packages/vesper-tempest-coordinator` (`@vesper-test/tempest-coordinator`) is
 the same coordinator written in Vesper: process spawn, loopback TCP with
 4-byte length-prefixed JSON frames, the epoch schedule, the Raft checker and
-the Elle check. It drives the replica processes of this crate, so it takes the
-replica executable as its first argument.
+the Elle check. It takes the replica executable as its first argument: the
+`--replica` mode of this crate's binary or the Vesper replica below.
 
 ```text
 vesper build packages/vesper-tempest-coordinator -o vesper-tempest-coordinator
@@ -36,21 +36,23 @@ vesper-tempest-coordinator target/debug/vesper-tempest 5 1 history.bin
 
 `tests/vesper_swarm.rs` runs both coordinators over the same replicas for all
 three cluster sizes and seeds 0 through 63 and `u64::MAX`, and requires equal
-reports and byte-equal histories. The replica stays here because its Quarry
-table requests need the Rust `Store<FsDevice>`.
+reports and byte-equal histories.
 
 ## Vesper replica
 
 `packages/vesper-tempest-replica` (`@vesper-test/tempest-replica`) is the
 replica process in Vesper: it connects to the coordinator, opens the Chorus
-`DurableLog` and the Quarry store, and serves the Chorus requests (`Campaign`,
-`Vote`, `Elect`, `Propose`, `Prepare`, `Append`, `Acknowledge`) and `Shutdown`
-with the same JSON replies as the Rust replica. The requests that read or
-write Quarry tables (`Apply`, `CutWal`, `BeginRead`, `FinishRead`, `Inspect`)
-end it with an error, as does a start on a directory that already holds a
-log. `tests/vesper_replica_worker.rs` drives a cluster of three workers of
-each kind with the same generated requests and requires equal replies, equal
-starts and equal exits.
+`DurableLog` and the Quarry store, recovers the applied prefix from the Quarry
+rows and serves every request of the coordinator with the same JSON replies as
+the Rust replica. `CutWal` cuts the next write of the Quarry log short
+(`arm_wal_cut` of `@vesper/quarry-device`) and ends the process with the exit
+code the coordinator reads.
+
+`tests/vesper_replica_worker.rs` drives a cluster of three workers of each
+kind with the same generated requests, cut writes and restarts and requires
+equal replies, equal starts and equal exits. `tests/vesper_swarm.rs` also runs
+the Vesper coordinator over Vesper replicas and requires the report and history
+of the Rust coordinator over Rust replicas.
 
 ## Recovery schedule
 
