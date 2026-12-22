@@ -20,7 +20,6 @@ use std::{
 };
 use vesper_pulse::driver::{CompletionDriver, Operation, Request, is_cancelled};
 use vesper_pulse::iocp::{IocpDriver, rebinds_reused_handles};
-use vesper_pulse::pool::{Pool, PoolConfig};
 use vesper_pulse::scheduler::{Event, Resume, Scheduler, Step};
 use windows_sys::Win32::System::IO::CreateIoCompletionPort;
 
@@ -392,112 +391,6 @@ fn reused_handle_values_never_route_packets_to_another_port() {
     let _ = std::fs::remove_file(pb);
 }
 
-/// Unpinned fibers doing several overlapped operations on their own files
-/// while being stolen between workers: each operation goes to whichever
-/// driver runs the fiber, so the file must move between ports.
-enum Hop {
-    Start(File, u8),
-    Step(u8, u32),
-}
-impl Resume for Hop {
-    fn resume(self, event: Event) -> Step<Self> {
-        match (self, event) {
-            (Hop::Start(f, tag), Event::Start) => Step::Io(Request {
-                file: f,
-                buffer: vec![0; 5],
-                continuation: Hop::Step(tag, 0),
-                operation: Operation::Read,
-                offset: 0,
-            }),
-            (Hop::Step(tag, n), Event::Io(e)) => match e.result {
-                Ok(5) if e.buffer == b"reuse" => {
-                    if n == 6 {
-                        drop(e.file);
-                        return Step::Complete(vec![tag]);
-                    }
-                    // Yield between reads by re-reading after a no-op step.
-                    Step::Io(Request {
-                        file: e.file,
-                        buffer: vec![0; 5],
-                        continuation: Hop::Step(tag, n + 1),
-                        operation: Operation::Read,
-                        offset: 0,
-                    })
-                }
-                other => Step::Failed(format!("{tag}: {other:?}")),
-            },
-            _ => Step::Failed("wrong event".into()),
-        }
-    }
-}
-
-#[test]
-fn overlapped_files_follow_stolen_fibers_between_ports() {
-    let _guard = watchdog("stolen overlapped fibers");
-    let pool = Pool::new(PoolConfig::new(3).seed(5)).unwrap();
-    let mut paths = vec![];
-    for t in 0..48u8 {
-        let (p, f) = overlapped_temp(&format!("hop{t}"));
-        paths.push(p);
-        pool.spawn(Hop::Start(f, t));
-    }
-    let out = pool.run(|_| IocpDriver::new(64)).unwrap();
-    let stolen: u64 = out.workers.iter().map(|w| w.stolen).sum();
-    if rebinds_reused_handles() {
-        assert!(out.failures.is_empty(), "{:?}", out.failures);
-        assert_eq!(out.completed.len(), 48);
-    } else {
-        // Without rebinding, a stolen fiber's file cannot follow it; the
-        // failure is the typed error, never a hang or a lost packet.
-        assert_eq!(out.completed.len() + out.failures.len(), 48);
-        for (_, f) in &out.failures {
-            assert!(f.contains("cannot rebind") || f.contains("another"), "{f}");
-        }
-    }
-    eprintln!(
-        "iocp: {} overlapped fibers done, {} refused, {stolen} stolen",
-        out.completed.len(),
-        out.failures.len()
-    );
-    for p in paths {
-        let _ = std::fs::remove_file(p);
-    }
-}
-
-/// Echo pairs over TCP across a multi-threaded pool: readers pinned to one
-/// worker, writers to another.
-#[test]
-fn sockets_across_pool_workers() {
-    let _guard = watchdog("pool sockets");
-    let workers = 3;
-    let pool = Pool::new(PoolConfig::new(workers).seed(4)).unwrap();
-    let mut n = 0;
-    for p in 0..12 {
-        let (server, client) = socket_pair();
-        pool.spawn_pinned(p % workers, Io::Read(Some(server)))
-            .map_err(|_| ())
-            .unwrap();
-        pool.spawn_pinned(
-            (p + 1) % workers,
-            Io::Write(Some(client), format!("socket-{p:02}").into_bytes()),
-        )
-        .map_err(|_| ())
-        .unwrap();
-        n += 2;
-    }
-    let out = pool.run(|_| IocpDriver::new(64)).unwrap();
-    assert!(out.failures.is_empty(), "{:?}", out.failures);
-    assert_eq!(out.completed.len(), n);
-    for (_, v) in &out.completed {
-        // Close each socket the right way.
-        let end = v.iter().position(|&b| b == b'|').unwrap();
-        let raw: usize = std::str::from_utf8(&v[end + 1..]).unwrap().parse().unwrap();
-        close_socket(unsafe { File::from_raw_handle(raw as RawHandle) });
-        assert!(v.starts_with(b"socket-"));
-    }
-    eprintln!("iocp: {n} socket fibers across {workers} workers ok");
-}
-
 /// Winsock error for a transient lack of buffer space or a full queue.
 const WSAENOBUFS: i32 = 10055;
 /// How many times `stream_pair` retries a connect that hit [`WSAENOBUFS`].
@@ -659,3 +552,4 @@ fn offload_threads_are_capped_and_refuse_with_would_block() {
     drop(writers);
     eprintln!("iocp: offload threads capped at 2");
 }
+

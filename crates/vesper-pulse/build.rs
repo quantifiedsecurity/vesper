@@ -9,21 +9,6 @@ fn main() {
     vesper_port_harness::Port::new("pulse_scheduler", "vesper/src/scheduler.ves")
         .binding("port/scheduler_binding.rs")
         .build();
-    vesper_port_harness::Port::new("pulse_pool_rng", "vesper/src/pool_rng.ves")
-        .binding("port/pool_rng_binding.rs")
-        .build();
-    vesper_port_harness::Port::new("pulse_pool_policy", "vesper/src/pool_policy.ves")
-        .binding("port/pool_policy_binding.rs")
-        .build();
-    vesper_port_harness::Port::new("pulse_pool_lifecycle", "vesper/src/pool_lifecycle.ves")
-        .binding("port/pool_lifecycle_binding.rs")
-        .build();
-    vesper_port_harness::Port::new("pulse_pool_queue", "vesper/src/pool_queue.ves")
-        .binding("port/pool_queue_binding.rs")
-        .build();
-    vesper_port_harness::Port::new("pulse_pool_deque", "vesper/src/pool_deque.ves")
-        .binding("port/pool_deque_binding.rs")
-        .build();
     vesper_port_harness::Port::new("pulse_iocp_policy", "vesper/src-windows/iocp_policy.ves")
         .binding("port/iocp_policy_binding.rs")
         .build();
