@@ -1,0 +1,80 @@
+// Runs one command and keeps how it ended and what it wrote.
+
+use @vesper-std/env::var;
+use @vesper-std/process::cwd;
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
+
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 4194304;
+
+pub enum Ending: _ {
+    // Exited by itself; `code` holds the status.
+    Exited = 0,
+    // Killed by a signal; `code` holds its number.
+    Signalled = 1,
+    TimedOut = 2,
+    NotRun = 3,
+}
+
+pub struct Outcome {
+    pub ending: u64,
+    pub code: u64,
+    pub stdout: ChunkSeq[u8],
+    pub stderr: ChunkSeq[u8],
+}
+
+fn not_run() -> Outcome {
+    Outcome {
+        ending: Ending::NotRun,
+        code: 0,
+        stdout: ChunkSeq::new[u8](),
+        stderr: ChunkSeq::new[u8](),
+    }
+}
+
+fn keep_variable(inout ok: bool, inout spec: @vesper-test/blackbox::CommandSpec, key: Str)
+    eff [Ffi[StdEnv]] {
+    if let Option::Some(value) = var(in key) {
+        ok = ok && set_env(inout spec, in key, in value.as_str()) == Result::Ok(());
+    }
+}
+
+// Runs `program` in `directory` with `args`.
+pub fn execute(in program: Str, in directory: Str, sink args: ChunkSeq[String]) -> Outcome
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in directory, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return not_run(),
+    };
+    let mut ok = set_env(inout spec, in "VESPER_BUILD_UI", in "simple") == Result::Ok(());
+    ok = ok && set_env(inout spec, in "NO_COLOR", in "1") == Result::Ok(());
+    keep_variable(inout ok, inout spec, "PATH");
+    keep_variable(inout ok, inout spec, "HOME");
+    keep_variable(inout ok, inout spec, "VESPER_REPO");
+    for argument in args {
+        ok = ok && add_arg(inout spec, in argument.as_str()) == Result::Ok(());
+    }
+    if !ok {
+        discard(sink spec);
+        return not_run();
+    }
+    match run(sink spec) {
+        Result::Ok(captured) => {
+            let mut stdout = ChunkSeq::new[u8]();
+            stdout.extend(in captured.stdout_bytes.as_slice());
+            let mut stderr = ChunkSeq::new[u8]();
+            stderr.extend(in captured.stderr_bytes.as_slice());
+            let (ending, code): (u64, u64) = match captured.completion {
+                Completion::Exited(status) => if status.exited {
+                    (Ending::Exited, wrapping_u64(status.code))
+                } else {
+                    (Ending::Signalled, wrapping_u64(status.signal))
+                },
+                _ => (Ending::TimedOut, 0),
+            };
+            Outcome { ending: ending, code: code, stdout: stdout, stderr: stderr }
+        },
+        Result::Err(_) => not_run(),
+    }
+}

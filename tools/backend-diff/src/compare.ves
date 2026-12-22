@@ -1,0 +1,404 @@
+// Takes one seed through the three backends and reports where they differ.
+
+use @vesper-std/fmt::{parse_u64, write_u64};
+use @vesper-std/fs::{IoError, exists, remove_file, write, write_stdout};
+use self::answer::{Ending, Outcome, execute};
+use self::gen::program;
+
+const BYTE_MASK: u64 = 255;
+// What valgrind exits with when it finds an invalid access or a leak.
+const MEMORY_ERROR: u64 = 99;
+const LINE_FEED: u8 = 10;
+// How much of a diagnostic a report line shows.
+const SHOWN_BYTES: u64 = 220;
+
+pub struct Tools {
+    pub vesper: String,
+    pub wasmtime: String,
+    pub directory: String,
+    // Empty: the native executable runs without valgrind.
+    pub valgrind: String,
+}
+
+pub copy struct Tally {
+    pub programs: u64,
+    pub findings: u64,
+    pub rejected: u64,
+    pub run_declined: u64,
+    pub native_declined: u64,
+    pub wasm_declined: u64,
+    pub compared: u64,
+}
+
+pub fn tally_new() -> Tally {
+    Tally {
+        programs: 0,
+        findings: 0,
+        rejected: 0,
+        run_declined: 0,
+        native_declined: 0,
+        wasm_declined: 0,
+        compared: 0,
+    }
+}
+
+// One backend's answer to a program.
+copy struct Answer {
+    // Whether it has a value to compare.
+    answered: bool,
+    value: u64,
+}
+
+fn no_answer() -> Answer {
+    Answer { answered: false, value: 0 }
+}
+
+fn answer_of(value: u64) -> Answer {
+    Answer { answered: true, value: value }
+}
+
+fn owned(in text: Str) -> String {
+    let mut built = String::new();
+    built.push_str(in text);
+    built
+}
+
+fn joined(in first: Str, in second: Str) -> String {
+    let mut built = owned(in first);
+    built.push_str(in second);
+    built
+}
+
+fn put(inout line: ChunkSeq[u8], text: Str) {
+    line.extend(in text.as_bytes());
+}
+
+fn contains(in haystack: Slice[u8], in needle: Str) -> bool {
+    let wanted = needle.as_bytes();
+    let n = haystack.len();
+    let m = wanted.len();
+    if m == 0 || m > n {
+        return false;
+    }
+    for start in 0..n -% m +% 1 {
+        let mut matches = true;
+        for k in 0..m {
+            if haystack.try_get(start +% k) != wanted.try_get(k) {
+                matches = false;
+                break;
+            }
+        }
+        if matches {
+            return true;
+        }
+    }
+    false
+}
+
+// The first line of `text` holding `needle`, or its first line.
+fn telling_line(in text: Slice[u8], in needle: Str) -> ChunkSeq[u8] {
+    let mut current = ChunkSeq::new[u8]();
+    let mut first = ChunkSeq::new[u8]();
+    let n = text.len();
+    for i in 0..n {
+        let b = text.try_get(i).unwrap_or(LINE_FEED);
+        if b != LINE_FEED && current.len() < SHOWN_BYTES {
+            current.push(b);
+        }
+        if b == LINE_FEED || i +% 1 == n {
+            if first.is_empty() {
+                first.extend(in current.as_slice());
+            }
+            if !needle.as_bytes().is_empty() && contains(in current.as_slice(), in needle) {
+                return current;
+            }
+            current.clear();
+        }
+    }
+    first
+}
+
+fn say(in line: ChunkSeq[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut whole = ChunkSeq::new[u8]();
+    whole.extend(in line.as_slice());
+    whole.push(LINE_FEED);
+    write_stdout(in whole.as_slice());
+}
+
+fn note(seed: u64, kind: Str, in detail: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line = ChunkSeq::new[u8]();
+    put(inout line, "seed ");
+    write_u64(inout line, seed);
+    put(inout line, " ");
+    put(inout line, kind);
+    put(inout line, ": ");
+    line.extend(in detail);
+    say(in line);
+}
+
+// Records a difference or a crash: keeps the program beside the report.
+fn finding(
+    in tools: Tools,
+    inout tally: Tally,
+    seed: u64,
+    kind: Str,
+    in detail: Slice[u8],
+    in source: Slice[u8],
+) eff [Ffi[StdFs], Fail[IoError]] {
+    tally.findings = tally.findings +% 1;
+    note(seed, kind, in detail);
+    let mut path = ChunkSeq::new[u8]();
+    put(inout path, "/fail-");
+    write_u64(inout path, seed);
+    put(inout path, "-");
+    put(inout path, kind);
+    put(inout path, ".ves");
+    let mut whole = owned(in tools.directory.as_str());
+    match String::from_utf8(in path.as_slice()) {
+        Option::Some(tail) => whole.push_str(in tail.as_str()),
+        Option::None => {},
+    }
+    write(in whole.as_str(), in source);
+}
+
+fn declines(in outcome: Outcome) -> bool {
+    let text = outcome.stderr.as_slice();
+    contains(in text, in "not yet in the Rust-free vesper")
+        || contains(in text, in "no body plan")
+        || contains(in text, in "refuses a definition")
+        || contains(in text, in "run evaluator declined")
+        || contains(in text, in "definitions refused")
+        || contains(in text, in "unsupported")
+        || contains(in text, in "wasm_backend: WErr")
+}
+
+fn decimal(in text: Slice[u8]) -> Answer {
+    let mut digits = ChunkSeq::new[u8]();
+    for i in 0..text.len() {
+        let b = text.try_get(i).unwrap_or(LINE_FEED);
+        if b == LINE_FEED {
+            break;
+        }
+        digits.push(b);
+    }
+    match parse_u64(in digits.as_slice()) {
+        Result::Ok(value) => answer_of(value),
+        Result::Err(_) => no_answer(),
+    }
+}
+
+fn word(inout args: ChunkSeq[String], text: Str) {
+    if !text.as_bytes().is_empty() {
+        args.push(owned(in text));
+    }
+}
+
+fn command_line(
+    first: Str,
+    second: Str,
+    third: Str,
+    fourth: Str,
+    fifth: Str,
+    sixth: Str,
+) -> ChunkSeq[String] {
+    let mut args = ChunkSeq::new[String]();
+    word(inout args, first);
+    word(inout args, second);
+    word(inout args, third);
+    word(inout args, fourth);
+    word(inout args, fifth);
+    word(inout args, sixth);
+    args
+}
+
+fn remove_if_there(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    if exists(in path) {
+        remove_file(in path);
+    }
+}
+
+fn describe(in outcome: Outcome) -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    if outcome.ending == Ending::Signalled {
+        put(inout line, "signal ");
+        write_u64(inout line, outcome.code);
+    } else if outcome.ending == Ending::TimedOut {
+        put(inout line, "timed out");
+    } else if outcome.ending == Ending::NotRun {
+        put(inout line, "could not be started");
+    } else {
+        put(inout line, "exit ");
+        write_u64(inout line, outcome.code);
+    }
+    put(inout line, " ");
+    let shown = telling_line(in outcome.stderr.as_slice(), in "error");
+    line.extend(in shown.as_slice());
+    line
+}
+
+fn evaluate(in tools: Tools, inout tally: Tally, seed: u64, in source: Slice[u8]) -> Answer
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let args = command_line("run", "p.ves", "", "", "", "");
+    let ran = execute(in tools.vesper.as_str(), in tools.directory.as_str(), sink args);
+    if ran.ending == Ending::Exited && ran.code == 0 {
+        return decimal(in ran.stdout.as_slice());
+    }
+    if ran.ending == Ending::Exited && declines(in ran) {
+        tally.run_declined = tally.run_declined +% 1;
+        let why = telling_line(in ran.stderr.as_slice(), in "vesper:");
+        note(seed, "run-declined", in why.as_slice());
+        return no_answer();
+    }
+    if ran.ending == Ending::Exited && contains(in ran.stderr.as_slice(), in "[E") {
+        tally.rejected = tally.rejected +% 1;
+        let why = telling_line(in ran.stderr.as_slice(), in "[E");
+        note(seed, "rejected", in why.as_slice());
+        return no_answer();
+    }
+    let why = describe(in ran);
+    finding(in tools, inout tally, seed, "run-crash", in why.as_slice(), in source);
+    no_answer()
+}
+
+fn native(in tools: Tools, inout tally: Tally, seed: u64, in source: Slice[u8]) -> Answer
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let executable = joined(in tools.directory.as_str(), in "/p.exe");
+    remove_if_there(in executable.as_str());
+    let args = command_line("build", "p.ves", "-o", "p.exe", "", "");
+    let built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), sink args);
+    if built.ending != Ending::Exited || built.code != 0 || !exists(in executable.as_str()) {
+        if built.ending == Ending::Exited && declines(in built) {
+            tally.native_declined = tally.native_declined +% 1;
+            let why = telling_line(in built.stderr.as_slice(), in "no body plan");
+            note(seed, "native-declined", in why.as_slice());
+        } else if built.ending != Ending::Exited || !contains(in built.stderr.as_slice(), in "[E") {
+            let why = describe(in built);
+            finding(in tools, inout tally, seed, "native-build", in why.as_slice(), in source);
+        }
+        return no_answer();
+    }
+    let ran = if tools.valgrind.as_bytes().is_empty() {
+        let none = ChunkSeq::new[String]();
+        execute(in executable.as_str(), in tools.directory.as_str(), sink none)
+    } else {
+        let checks = command_line(
+            "-q",
+            "--error-exitcode=99",
+            "--leak-check=full",
+            "--errors-for-leak-kinds=definite,indirect",
+            "./p.exe",
+            "",
+        );
+        execute(in tools.valgrind.as_str(), in tools.directory.as_str(), sink checks)
+    };
+    if ran.ending != Ending::Exited {
+        let why = describe(in ran);
+        finding(in tools, inout tally, seed, "native-crash", in why.as_slice(), in source);
+        return no_answer();
+    }
+    if !tools.valgrind.as_bytes().is_empty()
+        && ran.code == MEMORY_ERROR
+        && contains(in ran.stderr.as_slice(), in "==")
+    {
+        let why = telling_line(in ran.stderr.as_slice(), in "lost");
+        finding(in tools, inout tally, seed, "native-memory", in why.as_slice(), in source);
+        return no_answer();
+    }
+    answer_of(ran.code)
+}
+
+fn component(in tools: Tools, inout tally: Tally, seed: u64, in source: Slice[u8]) -> Answer
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let module = joined(in tools.directory.as_str(), in "/p.wasm");
+    remove_if_there(in module.as_str());
+    let args = command_line("build", "--target", "wasm32-wasip2", "p.ves", "-o", "p.wasm");
+    let built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), sink args);
+    if built.ending != Ending::Exited || built.code != 0 || !exists(in module.as_str()) {
+        if built.ending == Ending::Exited && declines(in built) {
+            tally.wasm_declined = tally.wasm_declined +% 1;
+            let why = telling_line(in built.stderr.as_slice(), in "wasm32");
+            note(seed, "wasm-declined", in why.as_slice());
+        } else if built.ending != Ending::Exited || !contains(in built.stderr.as_slice(), in "[E") {
+            let why = describe(in built);
+            finding(in tools, inout tally, seed, "wasm-build", in why.as_slice(), in source);
+        }
+        return no_answer();
+    }
+    // Effect handlers compile to WasmFX continuations.
+    let call = command_line("run", "-W", "stack-switching=y", "--invoke", "main()", "p.wasm");
+    let ran = execute(in tools.wasmtime.as_str(), in tools.directory.as_str(), sink call);
+    if ran.ending != Ending::Exited || ran.code != 0 {
+        let why = describe(in ran);
+        finding(in tools, inout tally, seed, "wasm-trap", in why.as_slice(), in source);
+        return no_answer();
+    }
+    decimal(in ran.stdout.as_slice())
+}
+
+fn value_part(inout line: ChunkSeq[u8], label: Str, answer: Answer) {
+    put(inout line, label);
+    if answer.answered {
+        write_u64(inout line, answer.value);
+    } else {
+        put(inout line, "-");
+    }
+}
+
+fn values_line(a: Answer, b: Answer, c: Answer) -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    value_part(inout line, "run=", a);
+    value_part(inout line, " native=", b);
+    value_part(inout line, " wasm=", c);
+    line
+}
+
+pub fn compare_seed(in tools: Tools, seed: u64, inout tally: Tally)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = program(seed);
+    let path = joined(in tools.directory.as_str(), in "/p.ves");
+    write(in path.as_str(), in source.as_slice());
+    tally.programs = tally.programs +% 1;
+    let evaluated = evaluate(in tools, inout tally, seed, in source.as_slice());
+    let executed = native(in tools, inout tally, seed, in source.as_slice());
+    let wasm = component(in tools, inout tally, seed, in source.as_slice());
+    // The evaluator and Wasm give the whole u64, an executable its low byte.
+    let mut differ = false;
+    if evaluated.answered && wasm.answered && evaluated.value != wasm.value {
+        differ = true;
+    }
+    if executed.answered {
+        if evaluated.answered && (evaluated.value & BYTE_MASK) != executed.value {
+            differ = true;
+        }
+        if wasm.answered && (wasm.value & BYTE_MASK) != executed.value {
+            differ = true;
+        }
+    }
+    let answers = wrapping_u64(if evaluated.answered { 1 } else { 0 })
+        +% wrapping_u64(if executed.answered { 1 } else { 0 })
+        +% wrapping_u64(if wasm.answered { 1 } else { 0 });
+    if answers >= 2 {
+        tally.compared = tally.compared +% 1;
+    }
+    if differ {
+        let line = values_line(evaluated, executed, wasm);
+        finding(in tools, inout tally, seed, "differ", in line.as_slice(), in source.as_slice());
+    }
+}
+
+fn count_line(inout line: ChunkSeq[u8], label: Str, n: u64) {
+    put(inout line, label);
+    write_u64(inout line, n);
+}
+
+pub fn report(in tally: Tally) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line = ChunkSeq::new[u8]();
+    count_line(inout line, "programs=", tally.programs);
+    count_line(inout line, " compared=", tally.compared);
+    count_line(inout line, " findings=", tally.findings);
+    count_line(inout line, " rejected=", tally.rejected);
+    count_line(inout line, " run-declined=", tally.run_declined);
+    count_line(inout line, " native-declined=", tally.native_declined);
+    count_line(inout line, " wasm-declined=", tally.wasm_declined);
+    say(in line);
+}

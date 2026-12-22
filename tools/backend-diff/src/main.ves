@@ -1,0 +1,101 @@
+// backend-diff: writes random programs and compares what `vesper run`, the
+// native executable and the Wasm component answer (README.md).
+//
+//   backend-diff print SEED
+//   backend-diff run VESPER WASMTIME OUT FIRST COUNT [VALGRIND]
+
+use @vesper-std/env::{arg, arg_count, var};
+use @vesper-std/fmt::{parse_u64, write_u64};
+use @vesper-std/fs::{
+    IoError,
+    create_dir_all,
+    exists,
+    remove_file,
+    write,
+    write_stderr,
+    write_stdout,
+};
+use self::answer::{Outcome, execute};
+use self::compare::{Tally, Tools, compare_seed, report, tally_new};
+use self::gen::program;
+
+const ARG_MODE: u64 = 1;
+const ARG_SEED: u64 = 2;
+const ARG_VESPER: u64 = 2;
+const ARG_WASMTIME: u64 = 3;
+const ARG_OUT: u64 = 4;
+const ARG_FIRST: u64 = 5;
+const ARG_COUNT: u64 = 6;
+const ARG_VALGRIND: u64 = 7;
+const EXIT_OK: u64 = 0;
+const EXIT_FOUND: u64 = 1;
+const EXIT_USAGE: u64 = 2;
+const USAGE: Str = "usage: backend-diff print SEED | run VESPER WASMTIME OUT FIRST COUNT [VALGRIND]\n";
+
+fn text_arg(at: u64) -> String eff [Ffi[StdEnv]] {
+    match arg(at) {
+        Option::Some(text) => text,
+        Option::None => String::new(),
+    }
+}
+
+fn number_arg(at: u64, fallback: u64) -> u64 eff [Ffi[StdEnv]] {
+    let text = text_arg(at);
+    match parse_u64(in text.as_bytes()) {
+        Result::Ok(n) => n,
+        Result::Err(_) => fallback,
+    }
+}
+
+fn usage() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    write_stderr(in USAGE.as_bytes());
+    EXIT_USAGE
+}
+
+fn campaign() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let vesper = text_arg(ARG_VESPER);
+    let wasmtime = text_arg(ARG_WASMTIME);
+    let directory = text_arg(ARG_OUT);
+    let valgrind = text_arg(ARG_VALGRIND);
+    let first = number_arg(ARG_FIRST, 1);
+    let count = number_arg(ARG_COUNT, 1);
+    create_dir_all(in directory.as_str());
+    let tools = Tools {
+        vesper: vesper,
+        wasmtime: wasmtime,
+        directory: directory,
+        valgrind: valgrind,
+    };
+    let mut tally = tally_new();
+    for i in 0..count {
+        compare_seed(in tools, first +% i, inout tally);
+    }
+    report(in tally);
+    if tally.findings == 0 {
+        EXIT_OK
+    } else {
+        EXIT_FOUND
+    }
+}
+
+fn run_mode() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mode = text_arg(ARG_MODE);
+    if mode.as_bytes().eq(in "print".as_bytes()) {
+        let text = program(number_arg(ARG_SEED, 1));
+        write_stdout(in text.as_slice());
+        return EXIT_OK;
+    }
+    if mode.as_bytes().eq(in "run".as_bytes()) && arg_count() > ARG_COUNT {
+        return campaign();
+    }
+    usage()
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        run_mode()
+    } with {
+        return v => v,
+        raise(_e, _k) => EXIT_USAGE,
+    }
+}
