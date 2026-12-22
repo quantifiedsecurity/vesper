@@ -21,16 +21,17 @@ What is proved, about this model only:
 * `raft_replicate_slot_session_dual` (the §25.4 statement): the Leader and
   Follower projections of the modelled `raft_replicate_slot` choreography
   (Leader → Follower AppendEntries; Follower persists; Follower → Leader
-  {Accept, Reject}, the `APPEND_CHOREOGRAPHY` of `crates/vesper-chorus`) are
+  {Accept, Reject}, the append exchange of the replicated log) are
   duals, by `decide`. `raft_vote_session_dual` does the same for the
   RequestVote exchange and `fan_out_slot_session_dual` for a three-follower
   fan-out slot, for every leader/follower pair.
 
-This is a theorem about the Lean model, not about the Rust projection in
-`crates/vesper-chorus/src/project.rs`, which is checked by tests (including
-`are_dual` on the same choreographies). The model has no recursion and
-merges only identical branch views; the Rust projection also handles `rec`
-and merges differing receive branches.
+This is a theorem about the Lean model, not about the projection of
+@vesper/chorus, which is checked by tests (including
+`tests/executable/chorus-display`, which checks duality on the same
+choreographies). The model has no recursion and merges only identical branch
+views; the projection also handles `rec` and merges differing receive
+branches.
 -/
 
 namespace Vesper.ChorusQuorum.SessionDuality
@@ -350,7 +351,7 @@ theorem unmergeable_view_is_undefined :
     SessionDual (proj 0 2 unmergeableChor) (proj 2 0 unmergeableChor) = false := by
   decide
 
-/-! ## Axiom audit (checked from Rust: only the standard axioms) -/
+/-! ## Axiom audit (only the standard axioms) -/
 
 #print axioms dual_dual
 #print axioms proj_dual

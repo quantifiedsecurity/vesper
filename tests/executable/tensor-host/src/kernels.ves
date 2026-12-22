@@ -1,0 +1,657 @@
+// The FP32 kernels: the eight-lane dot product and the sequential one, byte operands, AXPY, the
+// batched product of every weight format and paged attention under a causal limit, with the output
+// bits recorded in data/host.golden.
+use self::support::{FNV_OFFSET, check, hash_values, mix, number, same_bits, seek};
+use @vesper/tensor::attention::{AttentionMode, AttentionShape};
+use @vesper/tensor::error::{KvError, TensorError};
+use @vesper/tensor::kernels::{ByteElements, axpy, axpy_bytes, dot, dot_bytes};
+use @vesper/tensor::kv::{KvConfig, KvFormat, KvPool, Sequence, new_pool};
+use @vesper/tensor::matrix::{
+    DotAcc,
+    Kernel,
+    Matrix,
+    WeightFormat,
+    decode_buffer,
+    dot_chunk,
+    dot_finish,
+    dot_zero,
+    matrix_f32,
+};
+use @vesper/tensor::num::{encode_bf16, u64_zero};
+
+const TAG_KERNEL: u8 = 75;
+const TAG_MATRIX: u8 = 77;
+const TAG_ATTENTION: u8 = 65;
+const ALPHA: f32 = 0.37;
+const LANES: u64 = 8;
+const MATRIX_ROWS: u64 = 9;
+const BATCH: u64 = 5;
+const HEADS: u64 = 2;
+const HEAD_DIM: u64 = 24;
+const QUERY_HEADS: u64 = 8;
+const PAGES: u64 = 8;
+const SEQUENCES: u64 = 2;
+const SEQUENCE_TOKENS: u64 = 64;
+const POOL_BYTES: u64 = 1048576;
+const SHORT_TOKENS: u64 = 21;
+const LONG_TOKENS: u64 = 40;
+// 2^24, the denominator of `unit`.
+const UNIT_SCALE: f32 = 16777216.0;
+
+// The xorshift generator the recorded bits were drawn with.
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn next(inout self) -> u64 {
+        self.state = self.state ^ (self.state << 13);
+        self.state = self.state ^ (self.state >> 7);
+        self.state = self.state ^ (self.state << 17);
+        self.state
+    }
+
+    // Uniform in [-1, 1).
+    fn unit(inout self) -> f32 {
+        let word = self.next();
+        nearest_f32(word >> 40) / UNIT_SCALE * 2.0 - 1.0
+    }
+
+    fn vector(inout self, n: u64, scale: f32) -> ChunkSeq[f32] {
+        let mut values = ChunkSeq::with_capacity[f32](n);
+        for i in u64_zero()..n {
+            values.push(self.unit() * scale);
+        }
+        values
+    }
+}
+
+fn bf16_bytes(in values: Slice[f32]) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut bytes = ChunkSeq::with_capacity[u8](2 * values.len());
+    for i in 0..values.len() {
+        let high = to_bits_f32(values[i]) >> 16;
+        bytes.push(wrapping_u8(high));
+        bytes.push(wrapping_u8(high >> 8));
+    }
+    bytes
+}
+
+fn f32_bytes(in values: Slice[f32]) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = values.len();
+    let mut bytes = ChunkSeq::with_capacity[u8](4 * n);
+    bytes.resize(4 * n, 0);
+    for i in 0..n {
+        bytes.write_u32_le(4 * widen_u64(wrapping_u32(i)), to_bits_f32(values[i]));
+    }
+    bytes
+}
+
+fn truncated(in values: Slice[f32]) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut r#out = ChunkSeq::with_capacity[f32](values.len());
+    for i in 0..values.len() {
+        r#out.push(from_bits_f32((to_bits_f32(values[i]) >> 16) << 16));
+    }
+    r#out
+}
+
+fn copy_of(in values: Slice[f32]) -> ChunkSeq[f32] {
+    let mut r#out = ChunkSeq::with_capacity[f32](values.len());
+    r#out.extend(in values);
+    r#out
+}
+
+fn bits_of(value: f32) -> u64 {
+    widen_u64(to_bits_f32(value))
+}
+
+// The lane dot product fed in pieces that are multiples of eight elements.
+fn in_pieces(in a: Slice[f32], in b: Slice[f32]) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut bits = ChunkSeq::with_capacity[u32](a.len());
+    for i in 0..a.len() {
+        bits.push(to_bits_f32(a[i]));
+    }
+    let n = a.len();
+    let mut acc = dot_zero();
+    let first = LANES;
+    let second = 2 * LANES;
+    dot_chunk(Kernel::LaneKernel, inout acc, in bits[0..first], in b, 0);
+    dot_chunk(Kernel::LaneKernel, inout acc, in bits[first..second], in b, first);
+    dot_chunk(Kernel::LaneKernel, inout acc, in bits[second..n], in b, second);
+    dot_finish(acc, Kernel::LaneKernel)
+}
+
+// One recorded kernel line.
+fn one_length(inout rng: Rng, len: u64, in text: Slice[u8], inout at: u64) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let a = rng.vector(len, 3.0);
+    let b = rng.vector(len, 3.0);
+    let bf16 = bf16_bytes(in b.as_slice());
+    let packed = f32_bytes(in b.as_slice());
+    let shortened = truncated(in b.as_slice());
+    if !seek(in text, inout at, TAG_KERNEL) || number(in text, inout at) != len {
+        return check(false, "kernel line");
+    }
+    let scalar = number(in text, inout at);
+    let scalar_bf16 = number(in text, inout at);
+    let lane = number(in text, inout at);
+    let lane_bf16 = number(in text, inout at);
+    let axpy_hash = number(in text, inout at);
+    let axpy_bytes_hash = number(in text, inout at);
+    let mut failed: u64 = 0;
+    let s = dot(Kernel::ScalarKernel, in a.as_slice(), in b.as_slice());
+    let l = dot(Kernel::LaneKernel, in a.as_slice(), in b.as_slice());
+    let mut sequential: f32 = 0.0;
+    for i in 0..a.len() {
+        sequential = sequential + a[i] * b[i];
+    }
+    failed = failed
+        + check(
+            bits_of(s) == scalar && bits_of(l) == lane && bits_of(sequential) == scalar,
+            "dot bits",
+        );
+    let sb = dot_bytes(
+        Kernel::ScalarKernel,
+        in a.as_slice(),
+        in bf16.as_slice(),
+        ByteElements::Bf16Le,
+    );
+    let lb = dot_bytes(
+        Kernel::LaneKernel,
+        in a.as_slice(),
+        in bf16.as_slice(),
+        ByteElements::Bf16Le,
+    );
+    failed = failed
+        + check(bits_of(sb) == scalar_bf16 && bits_of(lb) == lane_bf16, "bf16 dot bits");
+    let s_short = dot(Kernel::ScalarKernel, in a.as_slice(), in shortened.as_slice());
+    let l_short = dot(Kernel::LaneKernel, in a.as_slice(), in shortened.as_slice());
+    failed = failed
+        + check(
+            bits_of(s_short) == scalar_bf16 && bits_of(l_short) == lane_bf16,
+            "bf16 is truncated fp32",
+        );
+    let sf = dot_bytes(
+        Kernel::ScalarKernel,
+        in a.as_slice(),
+        in packed.as_slice(),
+        ByteElements::F32Le,
+    );
+    let lf = dot_bytes(
+        Kernel::LaneKernel,
+        in a.as_slice(),
+        in packed.as_slice(),
+        ByteElements::F32Le,
+    );
+    failed = failed + check(bits_of(sf) == scalar && bits_of(lf) == lane, "fp32 byte dot bits");
+    if len >= 2 * LANES {
+        failed = failed
+            + check(bits_of(in_pieces(in a.as_slice(), in b.as_slice())) == lane, "dot in pieces");
+    }
+    let mut x = copy_of(in a.as_slice());
+    axpy(inout x[0..len], ALPHA, in b.as_slice());
+    let mut y = copy_of(in a.as_slice());
+    axpy_bytes(inout y[0..len], ALPHA, in packed.as_slice(), ByteElements::F32Le);
+    let mut z = copy_of(in a.as_slice());
+    axpy_bytes(inout z[0..len], ALPHA, in bf16.as_slice(), ByteElements::Bf16Le);
+    failed = failed
+        + check(
+            hash_values(in x.as_slice()) == axpy_hash
+                && same_bits(in x.as_slice(), in y.as_slice())
+                && hash_values(in z.as_slice()) == axpy_bytes_hash,
+            "axpy bits",
+        );
+    failed
+}
+
+fn format_of(index: u64) -> WeightFormat {
+    if index == 0 {
+        return WeightFormat::WeightF32;
+    }
+    if index == 1 {
+        return WeightFormat::WeightF16;
+    }
+    if index == 2 {
+        return WeightFormat::WeightBf16;
+    }
+    if index == 3 {
+        return WeightFormat::WeightQ8;
+    }
+    if index == 4 {
+        return WeightFormat::WeightQ4;
+    }
+    if index == 5 {
+        return WeightFormat::WeightQ4K;
+    }
+    if index == 6 {
+        return WeightFormat::WeightMxfp4;
+    }
+    if index == 7 {
+        return WeightFormat::WeightE4M3;
+    }
+    WeightFormat::WeightE5M2
+}
+
+fn cols_of(index: u64) -> u64 {
+    if index == 0 {
+        return 300;
+    }
+    if index == 1 {
+        return 77;
+    }
+    if index == 2 {
+        return 64;
+    }
+    if index == 3 {
+        return 96;
+    }
+    if index == 4 {
+        return 64;
+    }
+    if index == 5 {
+        return 512;
+    }
+    if index == 6 {
+        return 128;
+    }
+    if index == 7 {
+        return 270;
+    }
+    33
+}
+
+fn zeros(n: u64) -> ChunkSeq[f32] {
+    let mut values = ChunkSeq::with_capacity[f32](n);
+    values.resize(n, 0.0);
+    values
+}
+
+fn accumulators(n: u64) -> ChunkSeq[DotAcc] {
+    let mut accs = ChunkSeq::with_capacity[DotAcc](n);
+    accs.resize(n, dot_zero());
+    accs
+}
+
+fn product_word(in m: Matrix, outputs: u64, in xs: Slice[f32], count: u64) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let file = ChunkSeq::new[u8]();
+    let mut r#out = zeros(outputs);
+    let mut accs = accumulators(count);
+    let mut buf = decode_buffer();
+    handle Fail[TensorError] in {
+        m.matmul(
+            in file.as_slice(),
+            Kernel::LaneKernel,
+            in xs,
+            inout r#out[0..outputs],
+            inout accs[0..count],
+            inout buf,
+        );
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => 1
+    }
+}
+
+// The batched product of one format: each row equals the single product and the dot of the
+// dequantized row, and the batch equals the recorded bits.
+fn product(in m: Matrix, in xs: Slice[f32], kernel: Kernel, expected: u64) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let file = ChunkSeq::new[u8]();
+    let rows = m.rows();
+    let cols = m.cols();
+    let mut batched = zeros(BATCH * rows);
+    let mut accs = accumulators(BATCH);
+    let mut buf = decode_buffer();
+    m.matmul(
+        in file.as_slice(),
+        kernel,
+        in xs,
+        inout batched[0..BATCH * rows],
+        inout accs[0..BATCH],
+        inout buf,
+    );
+    let mut ok = hash_values(in batched.as_slice()) == expected;
+    let dense = m.to_f32(in file.as_slice());
+    for t in u64_zero()..BATCH {
+        let mut single = zeros(rows);
+        m.matvec(
+            in file.as_slice(),
+            kernel,
+            in xs[t * cols..(t + 1) * cols],
+            inout single[0..rows],
+        );
+        for r in u64_zero()..rows {
+            if to_bits_f32(single[r]) != to_bits_f32(batched[t * rows + r]) {
+                ok = false;
+            }
+            let value = dot(
+                kernel,
+                in dense[r * cols..(r + 1) * cols],
+                in xs[t * cols..(t + 1) * cols],
+            );
+            if to_bits_f32(value) != to_bits_f32(single[r]) {
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+fn formats(in text: Slice[u8], inout at: u64) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut rng = Rng { state: 5 };
+    let file = ChunkSeq::new[u8]();
+    for index in u64_zero()..9 {
+        let cols = cols_of(index);
+        let data = rng.vector(MATRIX_ROWS * cols, 1.0);
+        let plain = matrix_f32(MATRIX_ROWS, cols, in data.as_slice());
+        let m = plain.quantize(in file.as_slice(), format_of(index));
+        let xs = rng.vector(BATCH * cols, 2.0);
+        if !seek(in text, inout at, TAG_MATRIX) || number(in text, inout at) != cols {
+            return check(false, "matrix line");
+        }
+        let scalar = number(in text, inout at);
+        let lane = number(in text, inout at);
+        failed = failed
+            + check(
+                product(in m, in xs.as_slice(), Kernel::ScalarKernel, scalar),
+                "scalar product",
+            );
+        failed = failed
+            + check(product(in m, in xs.as_slice(), Kernel::LaneKernel, lane), "lane product");
+        failed = failed
+            + check(
+                product_word(in m, 3, in xs.as_slice(), BATCH) != 0
+                    && product_word(in m, 0, in xs[0..0], 0) != 0,
+                "product operand lengths",
+            );
+    }
+    failed
+}
+
+fn append_step(
+    inout pool: KvPool,
+    in sequence: Sequence,
+    position: u64,
+    words: bool,
+    in key: Slice[f32],
+    in value: Slice[f32],
+) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+    if words {
+        pool.append_f32(in sequence, position, in key, in value);
+    } else {
+        let encoded_key = encoded(in key);
+        let encoded_value = encoded(in value);
+        pool.append(in sequence, position, in encoded_key.as_slice(), in encoded_value.as_slice());
+    }
+}
+
+fn encoded(in values: Slice[f32]) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut bytes = ChunkSeq::with_capacity[u8](2 * values.len());
+    for i in 0..values.len() {
+        let half = encode_bf16(values[i]);
+        bytes.push(wrapping_u8(half));
+        bytes.push(wrapping_u8(half >> 8));
+    }
+    bytes
+}
+
+// The attention output of `sequence`, or nothing when it is refused.
+fn attended(
+    inout pool: KvPool,
+    in sequence: Sequence,
+    in query: Slice[f32],
+    online: bool,
+    kernel: Kernel,
+    limit: Option[u64],
+) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let width = QUERY_HEADS * HEAD_DIM;
+    let mut scores = zeros(QUERY_HEADS * SEQUENCE_TOKENS);
+    let mut r#out = zeros(width);
+    let shape = AttentionShape { query_heads: QUERY_HEADS, kv_heads: HEADS, head_dim: HEAD_DIM };
+    let mode = if online {
+        AttentionMode::AttentionOnline
+    } else {
+        AttentionMode::AttentionTwoPass
+    };
+    let code = handle Fail[TensorError] in {
+        pool.attend_with(
+            in sequence,
+            shape,
+            in query,
+            inout scores[0..QUERY_HEADS * SEQUENCE_TOKENS],
+            inout r#out[0..width],
+            mode,
+            kernel,
+            limit,
+        );
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => 1
+    };
+    if code != 0 {
+        r#out.truncate(0);
+    }
+    r#out
+}
+
+fn close(in a: Slice[f32], in b: Slice[f32]) -> bool eff [Fail[RuntimeError]] {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let magnitude: f32 = if a[i] < 0.0 { 0.0 - a[i] } else { a[i] };
+        let gap: f32 = if a[i] < b[i] {
+            b[i] - a[i]
+        } else {
+            a[i] - b[i]
+        };
+        if gap > 0.00001 * (1.0 + magnitude) {
+            return false;
+        }
+    }
+    true
+}
+
+fn one_mode(
+    inout pool: KvPool,
+    in short: Sequence,
+    in long: Sequence,
+    in query: Slice[f32],
+    online: bool,
+    in text: Slice[u8],
+    inout at: u64,
+) -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    if !seek(in text, inout at, TAG_ATTENTION) {
+        return check(false, "attention line");
+    }
+    let expect_scalar = number(in text, inout at);
+    let expect_lane = number(in text, inout at);
+    let expect_scalar_short = number(in text, inout at);
+    let expect_lane_short = number(in text, inout at);
+    let mut failed: u64 = 0;
+    let scalar = attended(
+        inout pool,
+        in long,
+        in query,
+        online,
+        Kernel::ScalarKernel,
+        Option::None,
+    );
+    let lane = attended(inout pool, in long, in query, online, Kernel::LaneKernel, Option::None);
+    let cut = Option::Some(SHORT_TOKENS);
+    let scalar_cut = attended(inout pool, in long, in query, online, Kernel::ScalarKernel, cut);
+    let lane_cut = attended(inout pool, in long, in query, online, Kernel::LaneKernel, cut);
+    failed = failed
+        + check(
+            hash_values(in scalar.as_slice()) == expect_scalar
+                && hash_values(in lane.as_slice()) == expect_lane
+                && hash_values(in scalar_cut.as_slice()) == expect_scalar_short
+                && hash_values(in lane_cut.as_slice()) == expect_lane_short,
+            "attention bits",
+        );
+    let scalar_short = attended(
+        inout pool,
+        in short,
+        in query,
+        online,
+        Kernel::ScalarKernel,
+        Option::None,
+    );
+    let lane_short = attended(
+        inout pool,
+        in short,
+        in query,
+        online,
+        Kernel::LaneKernel,
+        Option::None,
+    );
+    failed = failed
+        + check(
+            same_bits(in scalar_cut.as_slice(), in scalar_short.as_slice())
+                && same_bits(in lane_cut.as_slice(), in lane_short.as_slice()),
+            "a causal limit equals a shorter sequence",
+        );
+    let whole = attended(
+        inout pool,
+        in long,
+        in query,
+        online,
+        Kernel::LaneKernel,
+        Option::Some(LONG_TOKENS),
+    );
+    failed = failed
+        + check(same_bits(in whole.as_slice(), in lane.as_slice()), "a limit of every token");
+    failed = failed
+        + check(close(in scalar.as_slice(), in lane.as_slice()), "the kernels agree closely");
+    let beyond = attended(
+        inout pool,
+        in long,
+        in query,
+        online,
+        Kernel::LaneKernel,
+        Option::Some(LONG_TOKENS + 1),
+    );
+    let nothing = attended(
+        inout pool,
+        in long,
+        in query,
+        online,
+        Kernel::LaneKernel,
+        Option::Some(0),
+    );
+    failed = failed + check(beyond.len() == 0 && nothing.len() == 0, "limits out of range");
+    failed
+}
+
+fn drop_sequence(inout pool: KvPool, sink sequence: Sequence) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    match pool.release(sink sequence) {
+        Some(_) => check(false, "release"),
+        None => 0,
+    }
+}
+
+fn attention(in text: Slice[u8], inout at: u64) -> u64
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[KvError],
+        Fail[TensorError]
+    ] {
+    let mut failed: u64 = 0;
+    let mut rng = Rng { state: 3 };
+    for format_index in u64_zero()..2 {
+        let words = format_index == 0;
+        let format = if words {
+            KvFormat::KvF32
+        } else {
+            KvFormat::KvBf16
+        };
+        let config = KvConfig {
+            heads: HEADS,
+            head_dim: HEAD_DIM,
+            pages: PAGES,
+            max_sequences: SEQUENCES,
+            max_tokens_per_sequence: SEQUENCE_TOKENS,
+            max_bytes: POOL_BYTES,
+        };
+        let mut pool = new_pool(config, format);
+        let short = pool.begin();
+        let long = pool.begin();
+        for i in u64_zero()..LONG_TOKENS {
+            let key = rng.vector(HEADS * HEAD_DIM, 1.0);
+            let value = rng.vector(HEADS * HEAD_DIM, 1.0);
+            if i < SHORT_TOKENS {
+                append_step(inout pool, in short, i, words, in key.as_slice(), in value.as_slice());
+            }
+            append_step(inout pool, in long, i, words, in key.as_slice(), in value.as_slice());
+        }
+        let query = rng.vector(QUERY_HEADS * HEAD_DIM, 1.0);
+        failed = failed
+            + one_mode(
+                inout pool,
+                in short,
+                in long,
+                in query.as_slice(),
+                false,
+                in text,
+                inout at,
+            );
+        failed = failed
+            + one_mode(inout pool, in short, in long, in query.as_slice(), true, in text, inout at);
+        failed = failed + drop_sequence(inout pool, sink short);
+        failed = failed + drop_sequence(inout pool, sink long);
+    }
+    failed
+}
+
+fn run_kernels(in text: Slice[u8]) -> u64
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[KvError],
+        Fail[TensorError]
+    ] {
+    let mut at: u64 = 0;
+    let mut failed: u64 = 0;
+    let mut rng = Rng { state: 11 };
+    for len in u64_zero()..301 {
+        failed = failed + one_length(inout rng, len, in text, inout at);
+    }
+    failed = failed + formats(in text, inout at);
+    failed = failed + attention(in text, inout at);
+    failed
+}
+
+pub fn kernel_checks(in text: Slice[u8]) -> u64 eff [Ffi[TensorHost], Ffi[StdFs]] {
+    handle Fail[TensorError] in {
+        handle Fail[KvError] in {
+            handle Fail[ArithOverflow] in {
+                handle Fail[RuntimeError] in {
+                    run_kernels(in text)
+                } with {
+                    return v => v,
+                    raise(e, k) => check(false, "kernels: runtime error")
+                }
+            } with {
+                return v => v,
+                raise(e, k) => check(false, "kernels: arithmetic overflow")
+            }
+        } with {
+            return v => v,
+            raise(e, k) => check(false, "kernels: pool error")
+        }
+    } with {
+        return v => v,
+        raise(e, k) => check(false, "kernels: tensor error")
+    }
+}

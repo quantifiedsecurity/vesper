@@ -1,0 +1,718 @@
+// The paged K/V pool: bounded key/value storage with 16-token pages.
+//
+// The default format stores BF16 as opaque little-endian two-byte elements in
+// `[head, width]` order; no floating-point conversion or finiteness policy is
+// applied to it. A `KvF32` pool stores little-endian binary32 elements, bit
+// for bit, for inference that must not round its cache. The pool owns its
+// bytes and a `Sequence` authorizes access; a sequence is released
+// explicitly, and one that is dropped keeps its pages leased (`stats` counts
+// it as active).
+use self::error::{
+    KvError,
+    TensorError,
+    SHAPE_ATTENTION_BEYOND_THE_STORED_TOKENS,
+    SHAPE_ATTENTION_OVER_AN_EMPTY_SEQUENCE,
+    SHAPE_ATTENTION_QUERY_OUTPUT_LENGTHS,
+    SHAPE_ATTENTION_SCORE_SCRATCH_TOO_SMALL,
+    SHAPE_ATTENTION_SHAPE_DIFFERS_FROM_THE_KV_POOL,
+    SHAPE_INVALID_GQA_RATIO,
+};
+use self::attention::{AttentionMode, AttentionShape, attend_tables};
+use self::identity::fresh_identity;
+use self::matrix::Kernel;
+use self::num::u64_zero;
+use self::pool::{
+    BEGIN_GENERATION,
+    BEGIN_SLOT,
+    BEGIN_WORDS,
+    CFG_WORDS,
+    LAYOUT_BYTES,
+    LAYOUT_PAGE_BYTES,
+    LAYOUT_REFS,
+    LAYOUT_TOKEN_BYTES,
+    LAYOUT_WORDS,
+    LEASE_WORDS,
+    LEN_PAGES,
+    LEN_TOKENS,
+    LEN_WORDS,
+    MARK_EPOCH,
+    MARK_TOKENS,
+    MARK_WORDS,
+    PAGE_TOKENS,
+    PAGE_WORDS,
+    POOL_BUDGET,
+    POOL_FORMAT,
+    POOL_GENERATION_EXHAUSTED,
+    POOL_INVALID_CONFIG,
+    POOL_OK,
+    POOL_OUT_OF_PAGES,
+    POOL_OVERFLOW,
+    POOL_POSITION,
+    POOL_SEQUENCE_LIMIT,
+    POOL_SHAPE,
+    POOL_STALE_CHECKPOINT,
+    POOL_STALE_GENERATION,
+    POOL_TOKEN_LIMIT,
+    READ_AT,
+    READ_WORDS,
+    SLOT_WORDS,
+    SPAN_AT,
+    SPAN_FIRST,
+    SPAN_TOKENS,
+    SPAN_WORDS,
+    STATS_ACTIVE,
+    STATS_ALLOCATED,
+    STATS_WORDS,
+    kv_append,
+    kv_begin,
+    kv_checkpoint,
+    kv_layout,
+    kv_len,
+    kv_read,
+    kv_read_page,
+    kv_release,
+    kv_rollback,
+    kv_stats,
+};
+use self::shape::gqa_ratio;
+
+pub const TOKENS_PER_PAGE: u64 = PAGE_TOKENS;
+
+pub copy enum KvFormat {
+    KvBf16,
+    KvF32,
+}
+
+// Bytes of one element.
+pub fn element_bytes(format: KvFormat) -> u64 {
+    match format {
+        KvBf16 => 2,
+        KvF32 => 4,
+    }
+}
+
+pub copy struct KvConfig {
+    pub heads: u64,
+    pub head_dim: u64,
+    pub pages: u64,
+    pub max_sequences: u64,
+    pub max_tokens_per_sequence: u64,
+    // Payload storage budget, without the pool's tables.
+    pub max_bytes: u64,
+}
+
+pub copy struct KvStats {
+    pub active_sequences: u64,
+    pub allocated_pages: u64,
+    pub free_pages: u64,
+    pub payload_bytes: u64,
+}
+
+// An exclusive sequence owner.
+pub struct Sequence {
+    pool: u64,
+    slot: u64,
+    generation: u64,
+}
+
+// A speculative boundary, valid only in its originating sequence and epoch. A
+// successful rollback invalidates every checkpoint from that epoch.
+pub copy struct Checkpoint {
+    pool: u64,
+    slot: u64,
+    generation: u64,
+    epoch: u64,
+    tokens: u64,
+}
+
+// The tokens a checkpoint rolls back to.
+pub fn checkpoint_tokens(c: Checkpoint) -> u64 {
+    c.tokens
+}
+
+// A failed release returns the live owner, so that the caller can retry on
+// its own pool.
+pub struct ReleaseFailure {
+    pub error: KvError,
+    pub sequence: Sequence,
+}
+
+// One token's keys and values, copied out.
+pub struct KvToken {
+    pub key: ChunkSeq[u8],
+    pub value: ChunkSeq[u8],
+}
+
+// One leased page's filled token slots, keys and values each laid out as
+// `[token, head, width]` elements of the pool's format, copied out.
+pub struct KvPage {
+    pub first_position: u64,
+    pub tokens: u64,
+    pub keys: ChunkSeq[u8],
+    pub values: ChunkSeq[u8],
+}
+
+// Where one leased page lies in the pool's storage.
+pub copy struct PageSpan {
+    pub first_position: u64,
+    pub tokens: u64,
+    // The byte offset of the page's first key; its values follow one plane
+    // (`plane_bytes`) later.
+    pub at: u64,
+}
+
+pub struct KvPool {
+    identity: u64,
+    config: KvConfig,
+    format: KvFormat,
+    token_bytes: u64,
+    page_bytes: u64,
+    storage: ChunkSeq[u8],
+    pages: ChunkSeq[u64],
+    slots: ChunkSeq[u64],
+    leases: ChunkSeq[u64],
+    cfg: ChunkSeq[u64],
+    // One FP32 step's bytes (keys then values), for `append_f32`.
+    step: ChunkSeq[u8],
+    // One page of attention scores, and the words of a page lease.
+    block: ChunkSeq[f32],
+    lease: ChunkSeq[u64],
+}
+
+fn zeroed_words(n: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::with_capacity[u64](n);
+    words.resize(n, 0);
+    words
+}
+
+fn zeroed_bytes(n: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](n);
+    bytes.resize(n, 0);
+    bytes
+}
+
+// A code of module pool as a failure.
+fn check(code: u64) eff [Fail[KvError]] {
+    if code != POOL_OK {
+        Fail::raise(error_of(code));
+    }
+}
+
+pub fn error_of(code: u64) -> KvError {
+    if code == POOL_OVERFLOW {
+        KvError::PoolOverflow
+    } else if code == POOL_POSITION {
+        KvError::PoolPosition
+    } else if code == POOL_TOKEN_LIMIT {
+        KvError::TokenLimit
+    } else if code == POOL_STALE_GENERATION {
+        KvError::StaleGeneration
+    } else if code == POOL_OUT_OF_PAGES {
+        KvError::OutOfPages
+    } else if code == POOL_GENERATION_EXHAUSTED {
+        KvError::GenerationExhausted
+    } else if code == POOL_SEQUENCE_LIMIT {
+        KvError::SequenceLimit
+    } else if code == POOL_STALE_CHECKPOINT {
+        KvError::StaleCheckpoint
+    } else if code == POOL_SHAPE {
+        KvError::PoolShape
+    } else if code == POOL_FORMAT {
+        KvError::PoolFormat
+    } else if code == POOL_INVALID_CONFIG {
+        KvError::PoolConfig
+    } else if code == POOL_BUDGET {
+        KvError::PoolBudget
+    } else {
+        KvError::ForeignPool
+    }
+}
+
+// Allocates the payload and the bounded sequence tables once. Append, read,
+// rollback and release allocate no further storage. The byte budget counts
+// the format's element size.
+pub fn new_pool(config: KvConfig, format: KvFormat) -> KvPool
+    eff [
+        Ffi[TensorHost],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[KvError],
+        Fail[TensorError]
+    ] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(config.heads);
+    words.push(config.head_dim);
+    words.push(config.pages);
+    words.push(config.max_sequences);
+    words.push(config.max_tokens_per_sequence);
+    words.push(config.max_bytes);
+    words.push(element_bytes(format));
+    let mut layout = zeroed_words(LAYOUT_WORDS);
+    check(kv_layout(in words.as_slice(), inout layout[0..LAYOUT_WORDS]));
+    let mut block = ChunkSeq::with_capacity[f32](TOKENS_PER_PAGE);
+    block.resize(TOKENS_PER_PAGE, 0.0);
+    let token_bytes = layout[(LAYOUT_TOKEN_BYTES)];
+    let page_bytes = layout[(LAYOUT_PAGE_BYTES)];
+    let bytes = layout[(LAYOUT_BYTES)];
+    let refs = layout[(LAYOUT_REFS)];
+    let identity = fresh_identity();
+    let mut cfg = ChunkSeq::with_capacity[u64](CFG_WORDS);
+    cfg.push(config.heads);
+    cfg.push(config.head_dim);
+    cfg.push(config.pages);
+    cfg.push(config.max_sequences);
+    cfg.push(config.max_tokens_per_sequence);
+    cfg.push(token_bytes);
+    cfg.push(page_bytes);
+    cfg.push(refs);
+    KvPool {
+        identity,
+        config,
+        format,
+        token_bytes,
+        page_bytes,
+        storage: zeroed_bytes(bytes),
+        pages: zeroed_words(PAGE_WORDS * config.pages),
+        slots: zeroed_words(SLOT_WORDS * config.max_sequences),
+        leases: zeroed_words(LEASE_WORDS * refs * config.max_sequences),
+        cfg,
+        step: zeroed_bytes(2 * token_bytes),
+        block,
+        lease: zeroed_words(SPAN_WORDS),
+    }
+}
+
+impl KvPool {
+    pub fn config(in self) -> KvConfig {
+        self.config
+    }
+
+    pub fn format(in self) -> KvFormat {
+        self.format
+    }
+
+    pub fn token_bytes(in self) -> u64 {
+        self.token_bytes
+    }
+
+    pub fn stats(in self) -> KvStats eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let mut got = zeroed_words(STATS_WORDS);
+        kv_stats(in self.pages.as_slice(), in self.slots.as_slice(), inout got[0..STATS_WORDS]);
+        KvStats {
+            active_sequences: got[(STATS_ACTIVE)],
+            allocated_pages: got[(STATS_ALLOCATED)],
+            free_pages: self.config.pages - got[(STATS_ALLOCATED)],
+            payload_bytes: self.storage.len(),
+        }
+    }
+
+    pub fn begin(inout self) -> Sequence
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        let mut got = zeroed_words(BEGIN_WORDS);
+        check(kv_begin(inout self.slots[0..self.slots.len()], inout got[0..BEGIN_WORDS]));
+        Sequence {
+            pool: self.identity,
+            slot: got[(BEGIN_SLOT)],
+            generation: got[(BEGIN_GENERATION)],
+        }
+    }
+
+    fn owned(in self, in sequence: Sequence) eff [Fail[KvError]] {
+        if sequence.pool != self.identity {
+            Fail::raise(KvError::ForeignPool);
+        }
+    }
+
+    // The tokens the sequence holds.
+    pub fn len(in self, in sequence: Sequence) -> u64
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        self.owned(in sequence);
+        let mut got = zeroed_words(LEN_WORDS);
+        check(kv_len(
+            in self.slots.as_slice(),
+            sequence.slot,
+            sequence.generation,
+            inout got[0..LEN_WORDS],
+        ));
+        got[(LEN_TOKENS)]
+    }
+
+    // The pages the sequence leases.
+    pub fn page_count(in self, in sequence: Sequence) -> u64
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        self.owned(in sequence);
+        let mut got = zeroed_words(LEN_WORDS);
+        check(kv_len(
+            in self.slots.as_slice(),
+            sequence.slot,
+            sequence.generation,
+            inout got[0..LEN_WORDS],
+        ));
+        got[(LEN_PAGES)]
+    }
+
+    fn append_bytes(
+        inout self,
+        in sequence: Sequence,
+        position: u64,
+        format_ok: bool,
+        shape_ok: bool,
+        in key: Slice[u8],
+        in value: Slice[u8],
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        self.owned(in sequence);
+        check(
+            kv_append(
+                inout self.storage[0..self.storage.len()],
+                inout self.pages[0..self.pages.len()],
+                inout self.slots[0..self.slots.len()],
+                inout self.leases[0..self.leases.len()],
+                in self.cfg.as_slice(),
+                sequence.slot,
+                sequence.generation,
+                position,
+                format_ok,
+                shape_ok,
+                in key,
+                in value,
+            ),
+        );
+    }
+
+    // Appends one `[heads, head_dim]` BF16 key/value step; `position` is the
+    // current length. Both steps are validated before any change.
+    pub fn append(
+        inout self,
+        in sequence: Sequence,
+        position: u64,
+        in key: Slice[u8],
+        in value: Slice[u8],
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        let format_ok = match self.format {
+            KvBf16 => true,
+            KvF32 => false,
+        };
+        self.append_bytes(in sequence, position, format_ok, true, in key, in value);
+    }
+
+    // Appends one `[heads, head_dim]` FP32 key/value step to a `KvF32` pool,
+    // storing the values bit for bit (NaN payloads included).
+    pub fn append_f32(
+        inout self,
+        in sequence: Sequence,
+        position: u64,
+        in key: Slice[f32],
+        in value: Slice[f32],
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        let format_ok = match self.format {
+            KvBf16 => false,
+            KvF32 => true,
+        };
+        let words = self.config.heads * self.config.head_dim;
+        let shape_ok = key.len() == words && value.len() == words;
+        let token_bytes = self.token_bytes;
+        if format_ok && shape_ok {
+            for i in u64_zero()..words {
+                self.step.write_u32_le(4 * i, to_bits_f32(key[i]));
+                self.step.write_u32_le(token_bytes + 4 * i, to_bits_f32(value[i]));
+            }
+        }
+        self.owned(in sequence);
+        check(
+            kv_append(
+                inout self.storage[0..self.storage.len()],
+                inout self.pages[0..self.pages.len()],
+                inout self.slots[0..self.slots.len()],
+                inout self.leases[0..self.leases.len()],
+                in self.cfg.as_slice(),
+                sequence.slot,
+                sequence.generation,
+                position,
+                format_ok,
+                shape_ok,
+                in self.step[0..token_bytes],
+                in self.step[token_bytes..2 * token_bytes],
+            ),
+        );
+    }
+
+    fn copy_out(in self, at: u64, n: u64) -> ChunkSeq[u8]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let mut bytes = ChunkSeq::with_capacity[u8](n);
+        bytes.extend(in self.storage[at..at + n]);
+        bytes
+    }
+
+    // The bytes from one plane of a page (keys) to the other (values).
+    pub fn plane_bytes(in self) -> u64 eff [Fail[ArithOverflow]] {
+        TOKENS_PER_PAGE * self.token_bytes
+    }
+
+    pub fn read(in self, in sequence: Sequence, position: u64) -> KvToken
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        self.owned(in sequence);
+        let mut got = zeroed_words(READ_WORDS);
+        check(
+            kv_read(
+                in self.pages.as_slice(),
+                in self.slots.as_slice(),
+                in self.leases.as_slice(),
+                in self.cfg.as_slice(),
+                sequence.slot,
+                sequence.generation,
+                position,
+                inout got[0..READ_WORDS],
+            ),
+        );
+        let at = got[(READ_AT)];
+        KvToken {
+            key: self.copy_out(at, self.token_bytes),
+            value: self.copy_out(at + self.plane_bytes(), self.token_bytes),
+        }
+    }
+
+    // One head of one token.
+    pub fn read_head(in self, in sequence: Sequence, position: u64, head: u64) -> KvToken
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        if head >= self.config.heads {
+            Fail::raise(KvError::PoolShape);
+        }
+        let token = self.read(in sequence, position);
+        let bytes = self.config.head_dim * element_bytes(self.format);
+        let start = head * bytes;
+        let mut key = ChunkSeq::with_capacity[u8](bytes);
+        key.extend(in token.key[start..start + bytes]);
+        let mut value = ChunkSeq::with_capacity[u8](bytes);
+        value.extend(in token.value[start..start + bytes]);
+        KvToken { key, value }
+    }
+
+    // Where leased page `index` lies, its lease checked against its owner.
+    pub fn page_span(in self, in sequence: Sequence, index: u64) -> PageSpan
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        self.owned(in sequence);
+        let mut got = zeroed_words(SPAN_WORDS);
+        check(
+            kv_read_page(
+                in self.pages.as_slice(),
+                in self.slots.as_slice(),
+                in self.leases.as_slice(),
+                in self.cfg.as_slice(),
+                sequence.slot,
+                sequence.generation,
+                index,
+                inout got[0..SPAN_WORDS],
+            ),
+        );
+        PageSpan {
+            first_position: got[(SPAN_FIRST)],
+            tokens: got[(SPAN_TOKENS)],
+            at: got[(SPAN_AT)],
+        }
+    }
+
+    pub fn read_page(in self, in sequence: Sequence, index: u64) -> KvPage
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        let span = self.page_span(in sequence, index);
+        let used = span.tokens * self.token_bytes;
+        KvPage {
+            first_position: span.first_position,
+            tokens: span.tokens,
+            keys: self.copy_out(span.at, used),
+            values: self.copy_out(span.at + self.plane_bytes(), used),
+        }
+    }
+
+    // `attend_with` with the scalar kernel over every stored token.
+    pub fn attend(
+        inout self,
+        in sequence: Sequence,
+        shape: AttentionShape,
+        in query: Slice[f32],
+        inout scores: Slice[f32],
+        inout r#out: Slice[f32],
+        mode: AttentionMode,
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        self.attend_with(
+            in sequence,
+            shape,
+            in query,
+            inout scores,
+            inout r#out,
+            mode,
+            Kernel::ScalarKernel,
+            Option::None,
+        );
+    }
+
+    // Attends `query` (`[query_heads, head_dim]`) over the tokens stored for
+    // `sequence`, writing `[query_heads, head_dim]` into `out`. `scores` is
+    // scratch of at least `query_heads * tokens` values for the two-pass
+    // schedule and may be empty for the online one. With `limit`, only the
+    // first `limit` stored tokens are attended (`1 <= limit <= len`), so that
+    // batched prefill gives each prompt token the context a one-token decode
+    // step sees.
+    pub fn attend_with(
+        inout self,
+        in sequence: Sequence,
+        shape: AttentionShape,
+        in query: Slice[f32],
+        inout scores: Slice[f32],
+        inout r#out: Slice[f32],
+        mode: AttentionMode,
+        kernel: Kernel,
+        limit: Option[u64],
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let query_heads = shape.query_heads;
+        let kv_heads = shape.kv_heads;
+        let head_dim = shape.head_dim;
+        if self.config.heads != kv_heads || self.config.head_dim != head_dim {
+            Fail::raise(TensorError::BadShape(SHAPE_ATTENTION_SHAPE_DIFFERS_FROM_THE_KV_POOL));
+        }
+        let width = query_heads * head_dim;
+        if query.len() != width || r#out.len() != width {
+            Fail::raise(TensorError::BadShape(SHAPE_ATTENTION_QUERY_OUTPUT_LENGTHS));
+        }
+        if gqa_ratio(query_heads, kv_heads) == 0 {
+            Fail::raise(TensorError::BadShape(SHAPE_INVALID_GQA_RATIO));
+        }
+        let held = handle Fail[KvError] in {
+            self.len(in sequence)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(TensorError::PoolFailure(e)),
+        };
+        let tokens = match limit {
+            None => held,
+            Some(n) => {
+                if n > held {
+                    Fail::raise(TensorError::BadShape(SHAPE_ATTENTION_BEYOND_THE_STORED_TOKENS));
+                }
+                n
+            }
+        };
+        if tokens == 0 {
+            Fail::raise(TensorError::BadShape(SHAPE_ATTENTION_OVER_AN_EMPTY_SEQUENCE));
+        }
+        let online = match mode {
+            AttentionTwoPass => false,
+            AttentionOnline => true,
+        };
+        if !online && scores.len() < query_heads * tokens {
+            Fail::raise(TensorError::BadShape(SHAPE_ATTENTION_SCORE_SCRATCH_TOO_SMALL));
+        }
+        let words = match self.format {
+            KvBf16 => false,
+            KvF32 => true,
+        };
+        let code = attend_tables(
+            in self.storage.as_slice(),
+            in self.pages.as_slice(),
+            in self.slots.as_slice(),
+            in self.leases.as_slice(),
+            in self.cfg.as_slice(),
+            sequence.slot,
+            sequence.generation,
+            in query,
+            inout scores,
+            inout self.block[0..TOKENS_PER_PAGE],
+            inout r#out,
+            inout self.lease[0..SPAN_WORDS],
+            query_heads,
+            tokens,
+            online,
+            words,
+            kernel,
+        );
+        if code != POOL_OK {
+            Fail::raise(TensorError::PoolFailure(error_of(code)));
+        }
+    }
+
+    pub fn checkpoint(in self, in sequence: Sequence) -> Checkpoint
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        self.owned(in sequence);
+        let mut got = zeroed_words(MARK_WORDS);
+        check(
+            kv_checkpoint(
+                in self.slots.as_slice(),
+                sequence.slot,
+                sequence.generation,
+                inout got[0..MARK_WORDS],
+            ),
+        );
+        Checkpoint {
+            pool: self.identity,
+            slot: sequence.slot,
+            generation: sequence.generation,
+            epoch: got[(MARK_EPOCH)],
+            tokens: got[(MARK_TOKENS)],
+        }
+    }
+
+    // Rolls back to a checkpoint: clears every removed token's bytes, the
+    // kept page's tail included, and frees and zeroes whole pages. A failed
+    // rollback leaves the owner and every stored byte unchanged.
+    pub fn rollback(inout self, in sequence: Sequence, checkpoint: Checkpoint)
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        self.owned(in sequence);
+        let same_owner = checkpoint.pool == self.identity
+            && checkpoint.slot == sequence.slot
+            && checkpoint.generation == sequence.generation;
+        check(
+            kv_rollback(
+                inout self.storage[0..self.storage.len()],
+                inout self.pages[0..self.pages.len()],
+                inout self.slots[0..self.slots.len()],
+                in self.leases.as_slice(),
+                in self.cfg.as_slice(),
+                sequence.slot,
+                sequence.generation,
+                same_owner,
+                checkpoint.epoch,
+                checkpoint.tokens,
+            ),
+        );
+    }
+
+    // Rolls the sequence back to its first `tokens` tokens, as `rollback` to
+    // a checkpoint taken at that length would. `tokens` above the current
+    // length is a stale checkpoint.
+    pub fn truncate(inout self, in sequence: Sequence, tokens: u64)
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+        let mut mark = self.checkpoint(in sequence);
+        if tokens > mark.tokens {
+            Fail::raise(KvError::StaleCheckpoint);
+        }
+        mark.tokens = tokens;
+        self.rollback(in sequence, mark);
+    }
+
+    // Releases a sequence and its pages; also the explicit cancellation. A
+    // foreign or stale owner is returned in the failure.
+    pub fn release(inout self, sink sequence: Sequence) -> Option[ReleaseFailure]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let code = if sequence.pool != self.identity {
+            POOL_STALE_GENERATION
+        } else {
+            kv_release(
+                inout self.storage[0..self.storage.len()],
+                inout self.pages[0..self.pages.len()],
+                inout self.slots[0..self.slots.len()],
+                in self.leases.as_slice(),
+                in self.cfg.as_slice(),
+                sequence.slot,
+                sequence.generation,
+            )
+        };
+        if code == POOL_OK {
+            return None;
+        }
+        let error = if sequence.pool != self.identity {
+            KvError::ForeignPool
+        } else {
+            error_of(code)
+        };
+        Some(ReleaseFailure { error, sequence })
+    }
+}

@@ -1,0 +1,279 @@
+// The vectors of fixtures/reference: llama.cpp's Q4_K bytes, gguf-py's Q8_0 and Q4_0 bytes, and
+// ml_dtypes' FP8 codes under per-channel, per-block and MXFP8 scaling.
+use self::files::{repository_name};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/tensor::{Fault, quantize_q4_0, quantize_q4_k, quantize_q8_0};
+use @vesper/tensor::ocp::{fp8_decode, fp8_encode, max_finite};
+use self::support::{bf16_of, check, floats_of, same_bytes, words_of};
+
+const DIRECTORY: Str = "/packages/vesper-tensor/fixtures/reference/";
+const ROWS: u64 = 96;
+const COLS: u64 = 1536;
+const SIDE: u64 = 256;
+const TILE: u64 = 128;
+const MX_BLOCK: u64 = 32;
+const E4M3_EMAX: i32 = 8;
+const E5M2_EMAX: i32 = 15;
+const EXPONENT_BIAS: i32 = 127;
+const EXPONENT_SHIFT: u32 = 23;
+const EXPONENT_MASK: u32 = 255;
+const SUBNORMAL_EXPONENT: i32 = -126;
+const SUBNORMAL_BASE: i32 = 149;
+const ACTIVATION_ROW_BYTES: u64 = 48 * 34;
+
+fn reference(name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let mut path: ChunkSeq[u8] = repository_name(DIRECTORY);
+    path.extend(in name.as_bytes());
+    read_path(in path.as_slice())
+}
+
+fn weights() -> u64
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[Fault]
+    ] {
+    let tensor = reference("q4k-smollm-blk11-ffn_down.bf16");
+    let values = bf16_of(in tensor.as_slice());
+    let mut words: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](values.len());
+    for i in 0..values.len() {
+        words.push(to_bits_f32(values[i]));
+    }
+    let mut failed = check(words.len() == ROWS * COLS, "reference tensor shape");
+    let q4k = quantize_q4_k(in words.as_slice(), COLS);
+    let expected_q4k = reference("q4k-smollm-blk11-ffn_down.q4k");
+    failed = failed
+        +% check(
+            same_bytes(in q4k.as_slice(), in expected_q4k.as_slice()),
+            "Q4_K bytes equal llama.cpp",
+        );
+    let q8 = quantize_q8_0(in words.as_slice(), COLS);
+    let expected_q8 = reference("q8-weights.q8_0");
+    failed = failed
+        +% check(
+            same_bytes(in q8.as_slice(), in expected_q8.as_slice()),
+            "Q8_0 bytes equal gguf-py",
+        );
+    let q4 = quantize_q4_0(in words.as_slice(), COLS);
+    let expected_q4 = reference("q8-weights.q4_0");
+    failed
+        +% check(
+            same_bytes(in q4.as_slice(), in expected_q4.as_slice()),
+            "Q4_0 bytes equal gguf-py",
+        )
+}
+
+// Q8_0 activations are quantized like Q8_0 weights.
+fn activations() -> u64
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[Fault]
+    ] {
+    let input = reference("q8-activations.f32");
+    let words = words_of(in input.as_slice());
+    let expected = reference("q8-activations.q8_0");
+    let rows = words.len() / COLS;
+    let mut ok = rows > 0 && expected.len() == rows * ACTIVATION_ROW_BYTES;
+    if ok {
+        for a in 0..rows {
+            let got = quantize_q8_0(in words[a * COLS..a * COLS + COLS], COLS);
+            let from = a * ACTIVATION_ROW_BYTES;
+            if !same_bytes(in got.as_slice(), in expected[from..from + ACTIVATION_ROW_BYTES]) {
+                ok = false;
+            }
+        }
+    }
+    check(ok, "Q8_0 activations equal ggml")
+}
+
+fn amax_of(in values: ChunkSeq[f32], from: u64, n: u64, best: f32) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut largest = best;
+    for i in from..from + n {
+        let v = values[i];
+        let magnitude = from_bits_f32(to_bits_f32(v) & 2147483647);
+        if magnitude > largest {
+            largest = magnitude;
+        }
+    }
+    largest
+}
+
+fn channel_scale(amax: f32, e5m2: bool) -> f32 {
+    if amax > 0.0 {
+        amax / max_finite(e5m2)
+    } else {
+        1.0
+    }
+}
+
+fn per_channel(
+    in x: ChunkSeq[f32],
+    in scales: ChunkSeq[f32],
+    in codes: ChunkSeq[u8],
+    e5m2: bool,
+) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut ok = true;
+    for r in 0..SIDE {
+        let s = channel_scale(amax_of(in x, r * SIDE, SIDE, 0.0), e5m2);
+        if to_bits_f32(s) != to_bits_f32(scales[r]) {
+            ok = false;
+        }
+        for c in 0..SIDE {
+            if fp8_encode(e5m2, x[r * SIDE + c] / s) != codes[r * SIDE + c] {
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+fn per_block(
+    in x: ChunkSeq[f32],
+    in scales: ChunkSeq[f32],
+    in codes: ChunkSeq[u8],
+    e5m2: bool,
+) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut ok = true;
+    for bi in 0..2 {
+        for bj in 0..2 {
+            let mut largest: f32 = 0.0;
+            for r in 0..TILE {
+                largest = amax_of(in x, (bi * TILE + r) * SIDE + bj * TILE, TILE, largest);
+            }
+            let s = channel_scale(largest, e5m2);
+            if to_bits_f32(s) != to_bits_f32(scales[bi * 2 + bj]) {
+                ok = false;
+            }
+            for r in 0..TILE {
+                for c in 0..TILE {
+                    let at = (bi * TILE + r) * SIDE + bj * TILE + c;
+                    if fp8_encode(e5m2, x[at] / s) != codes[at] {
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+    ok
+}
+
+// 2^e as an FP32 value, for -149 <= e <= 127.
+fn power_of_two(e: i32) -> f32 {
+    if e >= SUBNORMAL_EXPONENT {
+        from_bits_f32(wrapping_u32(e +% EXPONENT_BIAS) << EXPONENT_SHIFT)
+    } else {
+        from_bits_f32(wrapping_u32(bit_shl(1, wrapping_u64(SUBNORMAL_BASE +% e))))
+    }
+}
+
+// MXFP8: each 32-element block shares the E8M0 exponent floor(log2(amax)) - emax.
+fn mx_blocks(
+    in x: ChunkSeq[f32],
+    in exponents: ChunkSeq[u8],
+    in codes: ChunkSeq[u8],
+    e5m2: bool,
+    emax: i32,
+) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let blocks = x.len() / MX_BLOCK;
+    let mut ok = blocks > 0 && exponents.len() == blocks;
+    for b in 0..blocks {
+        let largest = amax_of(in x, b * MX_BLOCK, MX_BLOCK, 0.0);
+        let mut e: i32 = 0 -% EXPONENT_BIAS;
+        if largest > 0.0 {
+            let field = (to_bits_f32(largest) >> EXPONENT_SHIFT) & EXPONENT_MASK;
+            e = wrapping_i32(field) -% EXPONENT_BIAS -% emax;
+            if e < 0 -% EXPONENT_BIAS {
+                e = 0 -% EXPONENT_BIAS;
+            }
+            if e > EXPONENT_BIAS {
+                e = EXPONENT_BIAS;
+            }
+        }
+        if wrapping_i32(widen_u32(exponents[b])) != e +% EXPONENT_BIAS {
+            ok = false;
+        }
+        let unit = power_of_two(e);
+        for i in 0..MX_BLOCK {
+            let at = b * MX_BLOCK + i;
+            let code = fp8_encode(e5m2, x[at] / unit);
+            if code != codes[at] {
+                ok = false;
+            }
+            let _back = fp8_decode(e5m2, code);
+        }
+    }
+    ok
+}
+
+fn fp8_kind(
+    in x: ChunkSeq[f32],
+    e5m2: bool,
+    emax: i32,
+    channel_scales: Str,
+    channel_codes: Str,
+    block_scales: Str,
+    block_codes: Str,
+    mx_exponents: Str,
+    mx_codes: Str,
+) -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let scale_bytes = reference(channel_scales);
+    let scales = floats_of(in scale_bytes.as_slice());
+    let codes = reference(channel_codes);
+    let mut failed = check(per_channel(in x, in scales, in codes, e5m2), channel_codes);
+    let tile_bytes = reference(block_scales);
+    let tiles = floats_of(in tile_bytes.as_slice());
+    let tile_codes = reference(block_codes);
+    failed = failed +% check(per_block(in x, in tiles, in tile_codes, e5m2), block_codes);
+    let exponents = reference(mx_exponents);
+    let block_wise = reference(mx_codes);
+    failed +% check(mx_blocks(in x, in exponents, in block_wise, e5m2, emax), mx_codes)
+}
+
+fn fp8_rules() -> u64
+    eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let input = reference("fp8-input.f32");
+    let x = floats_of(in input.as_slice());
+    let failed = fp8_kind(
+        in x,
+        false,
+        E4M3_EMAX,
+        "fp8-channel-e4m3.scales",
+        "fp8-channel-e4m3.codes",
+        "fp8-block128-e4m3.scales",
+        "fp8-block128-e4m3.codes",
+        "mxfp8-e4m3.e8m0",
+        "mxfp8-e4m3.codes",
+    );
+    failed
+        +% fp8_kind(
+            in x,
+            true,
+            E5M2_EMAX,
+            "fp8-channel-e5m2.scales",
+            "fp8-channel-e5m2.codes",
+            "fp8-block128-e5m2.scales",
+            "fp8-block128-e5m2.codes",
+            "mxfp8-e5m2.e8m0",
+            "mxfp8-e5m2.codes",
+        )
+}
+
+pub fn reference_checks() -> u64
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[Fault]
+    ] {
+    weights() +% activations() +% fp8_rules()
+}

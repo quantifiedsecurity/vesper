@@ -1,0 +1,495 @@
+// Hugging Face `LlamaForCausalLM` safetensors checkpoints, with `rotate_half`
+// RoPE and the hyperparameters of `config.json` under `vesper.*` keys of
+// `__metadata__`.
+use self::decimal::{format_f32, parse_f32};
+use self::error::{
+    BYTES_SAFETENSORS_FLOAT_METADATA,
+    BYTES_SAFETENSORS_HYPERPARAMETERS,
+    BYTES_SAFETENSORS_INTEGER_METADATA,
+    LIMIT_LAYERS,
+    LIMIT_SAFETENSORS_HYPERPARAMETERS,
+    NOSUP_IN_SAFETENSORS,
+    NOSUP_UNUSED_SAFETENSORS_TENSOR,
+    SHAPE_INPUT_LAYERNORM,
+    SHAPE_LM_HEAD,
+    SHAPE_MODEL_NORM,
+    SHAPE_POST_ATTENTION_LAYERNORM,
+    SHAPE_ROPE_PERMUTATION_ROWS,
+    SHAPE_SAFETENSORS_PROJECTION,
+    TensorError,
+};
+use self::gguf::{Strings, strings};
+use self::matrix::{Matrix, WeightFormat, format_code, is_fp8};
+use self::model::{
+    Config,
+    Layer,
+    MAX_DIM,
+    MAX_HIDDEN_DIM,
+    MAX_LAYERS,
+    MAX_SEQ_LEN,
+    MAX_VOCAB,
+    Model,
+    RopeStyle,
+};
+use self::model_gguf::{expect_norm, expect_shape, missing_tensor};
+use self::num::u64_zero;
+use self::safetensors_file::{
+    Dtype,
+    SafeTensors,
+    StData,
+    StMetadata,
+    f32_bytes,
+    put_decimal,
+    st_metadata,
+    write_safetensors,
+};
+
+const HEADS_KEY: Str = "vesper.num_attention_heads";
+const KV_HEADS_KEY: Str = "vesper.num_key_value_heads";
+const SEQ_KEY: Str = "vesper.max_position_embeddings";
+const ROPE_KEY: Str = "vesper.rope_theta";
+const EPSILON_KEY: Str = "vesper.rms_norm_eps";
+const EMBED_TOKENS: Str = "model.embed_tokens.weight";
+const MODEL_NORM: Str = "model.norm.weight";
+const LM_HEAD: Str = "lm_head.weight";
+// A layer's tensors are `model.layers.{layer}.{name}.weight`.
+const LAYER_PREFIX: Str = "model.layers.";
+const LAYER_SUFFIX: Str = ".weight";
+const Q_PROJ: Str = "self_attn.q_proj";
+const K_PROJ: Str = "self_attn.k_proj";
+const V_PROJ: Str = "self_attn.v_proj";
+const O_PROJ: Str = "self_attn.o_proj";
+const GATE_PROJ: Str = "mlp.gate_proj";
+const DOWN_PROJ: Str = "mlp.down_proj";
+const UP_PROJ: Str = "mlp.up_proj";
+const INPUT_LAYERNORM: Str = "input_layernorm";
+const POST_ATTENTION_LAYERNORM: Str = "post_attention_layernorm";
+// The suffix of an FP8 tensor's scalar scale companion.
+const SCALE_SUFFIX: Str = "_scale";
+const POINT: u8 = 46;
+const PLUS: u8 = 43;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const DECIMAL: u64 = 10;
+const MAX_U64: u64 = 18446744073709551615;
+
+// The hyperparameters a Hugging Face checkpoint keeps in `config.json`.
+pub copy struct HfConfig {
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub seq_len: u64,
+    pub rope_base: f32,
+    pub rms_epsilon: f32,
+}
+
+// An unsigned decimal integer with an optional `+`.
+fn parse_count(in text: Slice[u8]) -> Option[u64] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = 0;
+    if text.len() > 0 && text[0] == PLUS {
+        at = 1;
+    }
+    if at == text.len() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    while at < text.len() {
+        let c = text[at];
+        if c < DIGIT_0 || c > DIGIT_9 {
+            return None;
+        }
+        let digit = widen_u64(c - DIGIT_0);
+        if value > (MAX_U64 - digit) / DECIMAL {
+            return None;
+        }
+        value = value * DECIMAL + digit;
+        at = at + 1;
+    }
+    Some(value)
+}
+
+fn entry(in st: SafeTensors, key: Str) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let found = st.metadata.find(in key.as_bytes());
+    match found {
+        Some(i) => st.metadata.values.copy_at(i),
+        None => Fail::raise(missing_tensor(in key.as_bytes())),
+    }
+}
+
+fn count_entry(in st: SafeTensors, key: Str) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let text = entry(in st, key);
+    match parse_count(in text.as_slice()) {
+        Some(n) => n,
+        None => Fail::raise(TensorError::BadBytes(BYTES_SAFETENSORS_INTEGER_METADATA)),
+    }
+}
+
+fn float_entry(in st: SafeTensors, key: Str) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let text = entry(in st, key);
+    let mut result: f32 = 0.0;
+    match parse_f32(in text.as_slice()) {
+        Some(x) => {
+            result = x;
+        }
+        None => Fail::raise(TensorError::BadBytes(BYTES_SAFETENSORS_FLOAT_METADATA)),
+    }
+    result
+}
+
+// Reads the `vesper.*` keys `model_to_safetensors` writes into `__metadata__`.
+pub fn hf_config_from_metadata(in st: SafeTensors) -> HfConfig
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let heads = count_entry(in st, HEADS_KEY);
+    let kv_heads = count_entry(in st, KV_HEADS_KEY);
+    let seq_len = count_entry(in st, SEQ_KEY);
+    let rope_base = float_entry(in st, ROPE_KEY);
+    let rms_epsilon = float_entry(in st, EPSILON_KEY);
+    HfConfig { heads, kv_heads, seq_len, rope_base, rms_epsilon }
+}
+
+fn hf_name(layer: u64, part: Str) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in LAYER_PREFIX.as_bytes());
+    put_decimal(inout name, layer);
+    name.push(POINT);
+    name.extend(in part.as_bytes());
+    name.extend(in LAYER_SUFFIX.as_bytes());
+    name
+}
+
+fn has_tensor(in st: SafeTensors, in name: Slice[u8]) -> bool eff [Fail[RuntimeError]] {
+    let found = st.find(in name);
+    match found {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// Marks `name`, and its scale companion when the file has one, as read.
+fn mark_used(in st: SafeTensors, inout used: Strings, in name: Slice[u8])
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    used.add(in name);
+    let mut scale = ChunkSeq::new[u8]();
+    scale.extend(in name);
+    scale.extend(in SCALE_SUFFIX.as_bytes());
+    if has_tensor(in st, in scale.as_slice()) {
+        used.add(in scale.as_slice());
+    }
+}
+
+fn projection(
+    in st: SafeTensors,
+    in file: Slice[u8],
+    layer: u64,
+    part: Str,
+    rows: u64,
+    cols: u64,
+    inout used: Strings,
+) -> Matrix eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let name = hf_name(layer, part);
+    let m = st.matrix(in file, in name.as_slice());
+    expect_shape(in m, rows, cols, SHAPE_SAFETENSORS_PROJECTION);
+    mark_used(in st, inout used, in name.as_slice());
+    m
+}
+
+fn layer_vector(
+    in st: SafeTensors,
+    in file: Slice[u8],
+    layer: u64,
+    part: Str,
+    n: u64,
+    code: u32,
+    inout used: Strings,
+) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let name = hf_name(layer, part);
+    let values = st.vector(in file, in name.as_slice());
+    expect_norm(in values, n, code);
+    used.add(in name.as_slice());
+    values
+}
+
+// The layers the file holds: the run of `input_layernorm` tensors from 0.
+fn count_layers(in st: SafeTensors) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut n: u64 = 0;
+    loop {
+        let name = hf_name(n, INPUT_LAYERNORM);
+        if !has_tensor(in st, in name.as_slice()) {
+            break;
+        }
+        n = n + 1;
+        if n > MAX_LAYERS {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_LAYERS));
+        }
+    }
+    n
+}
+
+fn check_used(in st: SafeTensors, in used: Strings)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    for i in 0..st.tensors.len() {
+        match st.tensors.try_get(i) {
+            Some(t) => {
+                let mut known = false;
+                for k in u64_zero()..used.count() {
+                    if used.eq_at(k, in t.name.as_slice()) {
+                        known = true;
+                        break;
+                    }
+                }
+                if !known {
+                    Fail::raise(TensorError::Unsupported(NOSUP_UNUSED_SAFETENSORS_TENSOR, i));
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+// Loads a `LlamaForCausalLM` checkpoint from `st`, the parsed header of
+// `file`: `model.embed_tokens.weight`, the `model.layers.N.*` tensors,
+// `model.norm.weight` and an optional `lm_head.weight`. Matrices in F32, F16,
+// BF16 or FP8 borrow the file's bytes.
+pub fn model_from_safetensors(in st: SafeTensors, in file: Slice[u8], hf: HfConfig) -> Model
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let embedding = st.matrix(in file, in EMBED_TOKENS.as_bytes());
+    let vocab = embedding.rows();
+    let dim = embedding.cols();
+    let layer_count = count_layers(in st);
+    let first_gate = hf_name(0, GATE_PROJ);
+    let gate = st.matrix(in file, in first_gate.as_slice());
+    let shared = !has_tensor(in st, in LM_HEAD.as_bytes());
+    let config = Config {
+        dim,
+        hidden_dim: gate.rows(),
+        layers: layer_count,
+        heads: hf.heads,
+        kv_heads: hf.kv_heads,
+        vocab,
+        seq_len: hf.seq_len,
+        shared_classifier: shared,
+        rope: RopeStyle::RopeHalf,
+        rope_base: hf.rope_base,
+        rms_epsilon: hf.rms_epsilon,
+    };
+    if config.heads == 0 || config.kv_heads == 0 || config.seq_len == 0 {
+        Fail::raise(TensorError::BadBytes(BYTES_SAFETENSORS_HYPERPARAMETERS));
+    }
+    if config.heads > MAX_DIM
+        || config.kv_heads > MAX_DIM
+        || config.seq_len > MAX_SEQ_LEN
+        || dim > MAX_DIM
+        || vocab > MAX_VOCAB
+        || config.hidden_dim > MAX_HIDDEN_DIM
+    {
+        Fail::raise(TensorError::LimitExceeded(LIMIT_SAFETENSORS_HYPERPARAMETERS));
+    }
+    config.validate();
+    let kv_dim = config.kv_dim();
+    let hidden = config.hidden_dim;
+    let mut used = strings();
+    mark_used(in st, inout used, in EMBED_TOKENS.as_bytes());
+    used.add(in MODEL_NORM.as_bytes());
+    if !shared {
+        mark_used(in st, inout used, in LM_HEAD.as_bytes());
+    }
+    let mut layers = ChunkSeq::new[Layer]();
+    for l in u64_zero()..layer_count {
+        let wq = projection(in st, in file, l, Q_PROJ, dim, dim, inout used);
+        let wk = projection(in st, in file, l, K_PROJ, kv_dim, dim, inout used);
+        let wv = projection(in st, in file, l, V_PROJ, kv_dim, dim, inout used);
+        let wo = projection(in st, in file, l, O_PROJ, dim, dim, inout used);
+        let w1 = projection(in st, in file, l, GATE_PROJ, hidden, dim, inout used);
+        let w2 = projection(in st, in file, l, DOWN_PROJ, dim, hidden, inout used);
+        let w3 = projection(in st, in file, l, UP_PROJ, hidden, dim, inout used);
+        let rms_attention = layer_vector(
+            in st,
+            in file,
+            l,
+            INPUT_LAYERNORM,
+            dim,
+            SHAPE_INPUT_LAYERNORM,
+            inout used,
+        );
+        let rms_ffn = layer_vector(
+            in st,
+            in file,
+            l,
+            POST_ATTENTION_LAYERNORM,
+            dim,
+            SHAPE_POST_ATTENTION_LAYERNORM,
+            inout used,
+        );
+        let layer = Layer { rms_attention, wq, wk, wv, wo, rms_ffn, w1, w2, w3 };
+        layers.push(sink layer);
+    }
+    check_used(in st, in used);
+    let rms_final = st.vector(in file, in MODEL_NORM.as_bytes());
+    expect_norm(in rms_final, dim, SHAPE_MODEL_NORM);
+    let mut classifier = embedding.duplicate();
+    if !shared {
+        classifier = st.matrix(in file, in LM_HEAD.as_bytes());
+        expect_shape(in classifier, vocab, dim, SHAPE_LM_HEAD);
+    }
+    Model { config, embedding, layers, rms_final, classifier }
+}
+
+fn dtype_of(format: WeightFormat) -> Dtype eff [Fail[TensorError]] {
+    match format {
+        WeightF32 => Dtype::DtF32,
+        WeightF16 => Dtype::DtF16,
+        WeightBf16 => Dtype::DtBf16,
+        WeightE4M3 => Dtype::DtF8E4M3,
+        WeightE5M2 => Dtype::DtF8E5M2,
+        _ => Fail::raise(TensorError::Unsupported(
+            NOSUP_IN_SAFETENSORS,
+            widen_u64(format_code(format)),
+        )),
+    }
+}
+
+// The rows of an interleaved-RoPE Q or K projection of `heads` heads reordered
+// to `rotate_half` pairs, for any row format.
+fn rows_to_half(in bytes: Slice[u8], rows: u64, heads: u64, head_dim: u64) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    if rows != heads * head_dim {
+        Fail::raise(TensorError::BadShape(SHAPE_ROPE_PERMUTATION_ROWS));
+    }
+    let half = head_dim / 2;
+    let row = bytes.len() / rows;
+    let mut r#out = ChunkSeq::with_capacity[u8](bytes.len());
+    for h in u64_zero()..heads {
+        for i in u64_zero()..head_dim {
+            let from = if i < half { 2 * i } else { 2 * (i - half) + 1 };
+            let at = (h * head_dim + from) * row;
+            r#out.extend(in bytes[at..at + row]);
+        }
+    }
+    r#out
+}
+
+fn text_name(name: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+// Appends `m` as the tensor `name`, after its scale companion when it is FP8.
+// A `heads` above 0 reorders the rows for `rotate_half`.
+fn put_matrix(
+    inout tensors: ChunkSeq[StData],
+    sink name: ChunkSeq[u8],
+    in m: Matrix,
+    in file: Slice[u8],
+    heads: u64,
+    head_dim: u64,
+) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut bytes = m.raw_bytes(in file);
+    if heads > 0 {
+        let reordered = rows_to_half(in bytes.as_slice(), m.rows(), heads, head_dim);
+        bytes = reordered;
+    }
+    if is_fp8(m.format()) {
+        let mut scale_name = ChunkSeq::new[u8]();
+        scale_name.extend(in name.as_slice());
+        scale_name.extend(in SCALE_SUFFIX.as_bytes());
+        let mut value = ChunkSeq::new[f32]();
+        value.push(m.scale());
+        let scale = StData {
+            name: scale_name,
+            dtype: Dtype::DtF32,
+            shape: ChunkSeq::new[u64](),
+            bytes: f32_bytes(in value),
+        };
+        tensors.push(sink scale);
+    }
+    let dtype = dtype_of(m.format());
+    let mut shape = ChunkSeq::new[u64]();
+    shape.push(m.rows());
+    shape.push(m.cols());
+    let tensor = StData { name, dtype, shape, bytes };
+    tensors.push(sink tensor);
+}
+
+fn put_vector(inout tensors: ChunkSeq[StData], sink name: ChunkSeq[u8], in values: ChunkSeq[f32])
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut shape = ChunkSeq::new[u64]();
+    shape.push(values.len());
+    let tensor = StData { name, dtype: Dtype::DtF32, shape, bytes: f32_bytes(in values) };
+    tensors.push(sink tensor);
+}
+
+fn put_count(inout entries: StMetadata, key: Str, value: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut text = ChunkSeq::new[u8]();
+    put_decimal(inout text, value);
+    entries.add(in key.as_bytes(), in text.as_slice());
+}
+
+fn put_float(inout entries: StMetadata, key: Str, value: f32)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut text = ChunkSeq::new[u8]();
+    format_f32(value, inout text);
+    entries.add(in key.as_bytes(), in text.as_slice());
+}
+
+// The model as a safetensors file in the Hugging Face layout. An
+// interleaved-RoPE model has its Q and K rows reordered for `rotate_half`, and
+// the hyperparameters go into `__metadata__` (see `hf_config_from_metadata`).
+// Matrices must be F32, F16, BF16 or FP8, whose scales are written as
+// `<name>_scale`. `file` is the model's file, or empty for a model that owns
+// its weights.
+pub fn model_to_safetensors(in model: Model, in file: Slice[u8]) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let config = model.config;
+    let permute = match config.rope {
+        RopeInterleaved => true,
+        RopeHalf => false,
+    };
+    let head_dim = config.head_dim();
+    let mut q_heads: u64 = 0;
+    let mut k_heads: u64 = 0;
+    if permute {
+        q_heads = config.heads;
+        k_heads = config.kv_heads;
+    }
+    let mut tensors = ChunkSeq::new[StData]();
+    put_matrix(inout tensors, text_name(EMBED_TOKENS), in model.embedding, in file, 0, head_dim);
+    for i in 0..model.layers.len() {
+        match model.layers.try_get(i) {
+            Some(l) => {
+                put_matrix(inout tensors, hf_name(i, Q_PROJ), in l.wq, in file, q_heads, head_dim);
+                put_matrix(inout tensors, hf_name(i, K_PROJ), in l.wk, in file, k_heads, head_dim);
+                put_matrix(inout tensors, hf_name(i, V_PROJ), in l.wv, in file, 0, head_dim);
+                put_matrix(inout tensors, hf_name(i, O_PROJ), in l.wo, in file, 0, head_dim);
+                put_matrix(inout tensors, hf_name(i, GATE_PROJ), in l.w1, in file, 0, head_dim);
+                put_matrix(inout tensors, hf_name(i, DOWN_PROJ), in l.w2, in file, 0, head_dim);
+                put_matrix(inout tensors, hf_name(i, UP_PROJ), in l.w3, in file, 0, head_dim);
+            }
+            None => {}
+        }
+    }
+    if !config.shared_classifier {
+        put_matrix(inout tensors, text_name(LM_HEAD), in model.classifier, in file, 0, head_dim);
+    }
+    for i in 0..model.layers.len() {
+        match model.layers.try_get(i) {
+            Some(l) => {
+                put_vector(inout tensors, hf_name(i, INPUT_LAYERNORM), in l.rms_attention);
+                put_vector(inout tensors, hf_name(i, POST_ATTENTION_LAYERNORM), in l.rms_ffn);
+            }
+            None => {}
+        }
+    }
+    put_vector(inout tensors, text_name(MODEL_NORM), in model.rms_final);
+    let mut entries = st_metadata();
+    put_count(inout entries, HEADS_KEY, config.heads);
+    put_count(inout entries, KV_HEADS_KEY, config.kv_heads);
+    put_count(inout entries, SEQ_KEY, config.seq_len);
+    put_float(inout entries, ROPE_KEY, config.rope_base);
+    put_float(inout entries, EPSILON_KEY, config.rms_epsilon);
+    write_safetensors(in tensors, in entries)
+}

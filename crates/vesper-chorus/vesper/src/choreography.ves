@@ -1,0 +1,154 @@
+// Module choreography of @vesper/chorus (see lib.ves): the front end over a
+// parsed choreography. `parsed` reads a source; `role_projection` and
+// `explore_parsed` work on the result, and display.ves writes the text of
+// their answers.
+use self::{C, new_c};
+use self::explore::{XErr, explore_run};
+use self::local::summary;
+use self::parse::parse_src;
+use self::project::{Mf, project_role};
+use self::util::{Out, none, sw, sym_byte, sym_len};
+
+// The words of an exploration that was not rejected, after `Out::Ok`.
+enum Explored: _ {
+    States = 1,
+    Completed = 2,
+    Cut = 3,
+}
+
+// The word of a rejected exploration that holds its kind.
+const REJECTED_KIND: u64 = 1;
+
+// Parses and checks the source `src`; `rejected` tells whether it failed.
+pub fn parsed(in src: Str) -> C {
+    let mut c = new_c();
+    parse_src(inout c, in src.as_bytes());
+    c
+}
+
+// Whether `parsed`, `check_chor`, `project` or an exploration failed.
+pub fn rejected(in c: C) -> bool {
+    sw(in c.r#out, 0) == Out::Failed
+}
+
+pub fn role_count(in c: C) -> u64 {
+    c.ro.len()
+}
+
+fn symbol_bytes(in c: C, y: u64, inout o: ChunkSeq[u8]) {
+    for i in 0..sym_len(in c, y) {
+        o.push(wrapping_u8(sym_byte(in c, y, i)));
+    }
+}
+
+// Appends the name of role `r`, or `?` when it is not declared.
+pub fn role_text(in c: C, r: u64, inout o: ChunkSeq[u8]) {
+    if r < c.ro.len() {
+        symbol_bytes(in c, sw(in c.ro, r), inout o);
+    } else {
+        o.extend(in "?".as_bytes());
+    }
+}
+
+// The index of the role called `name`, or `role_count` when there is none.
+pub fn role_index(in c: C, in name: Slice[u8]) -> u64 {
+    for r in 0..c.ro.len() {
+        let y = sw(in c.ro, r);
+        if sym_len(in c, y) == name.len() {
+            let mut same = true;
+            for i in 0..name.len() {
+                let byte = name.try_get(i).unwrap_or(0);
+                if sym_byte(in c, y, i) != widen_u64(byte) {
+                    same = false;
+                }
+            }
+            if same {
+                return r;
+            }
+        }
+    }
+    c.ro.len()
+}
+
+// The local type of role `r`. When the role cannot be projected,
+// `unprojected` holds and `projection_error_text` says why.
+pub fn role_projection(inout c: C, r: u64) -> u64 {
+    if r >= c.ro.len() {
+        c.ew.clear();
+        c.ew.push(Mf::UnknownRole);
+        c.ew.push(r);
+        c.failed = true;
+        return none();
+    }
+    project_role(inout c, r)
+}
+
+pub fn unprojected(in c: C) -> bool {
+    c.failed
+}
+
+// Appends the one-line description of the first action of local type `t`.
+pub fn summary_text(inout c: C, t: u64, inout o: ChunkSeq[u8]) {
+    let y = summary(inout c, t);
+    symbol_bytes(in c, y, inout o);
+}
+
+// Forgets the states an earlier exploration visited.
+fn restart(inout c.{r#out, work, xw, xoff, xlen, xh, xht, x_mask}: C) {
+    c.r#out.clear();
+    c.work.clear();
+    c.xw.clear();
+    c.xoff.clear();
+    c.xlen.clear();
+    c.xh.clear();
+    c.xht.clear();
+    c.x_mask = 0;
+}
+
+// Explores the endpoints `locals`, one per role in declaration order.
+pub fn explore_endpoints(inout c: C, in locals: Slice[u64], max_states: u64, max_queue: u64) {
+    restart(inout c);
+    for i in 0..locals.len() {
+        c.work.push(locals.try_get(i).unwrap_or(c.l_end));
+    }
+    explore_run(inout c, max_states, max_queue);
+}
+
+// Projects every role of a parsed choreography and explores the endpoints.
+pub fn explore_parsed(inout c: C, max_states: u64, max_queue: u64) {
+    restart(inout c);
+    for r in 0..c.ro.len() {
+        let l = project_role(inout c, r);
+        if c.failed {
+            c.r#out.push(Out::Failed);
+            c.r#out.push(XErr::Projection);
+            return;
+        }
+        c.work.push(l);
+    }
+    explore_run(inout c, max_states, max_queue);
+}
+
+// After an exploration that was not rejected: the states visited, those
+// where every endpoint ended, and whether the queue bound cut a send.
+pub fn explored_states(in c: C) -> u64 {
+    sw(in c.r#out, Explored::States)
+}
+
+pub fn explored_completed(in c: C) -> u64 {
+    sw(in c.r#out, Explored::Completed)
+}
+
+pub fn explored_cut(in c: C) -> bool {
+    sw(in c.r#out, Explored::Cut) != 0
+}
+
+// After a rejected exploration: the kind of error (`XErr`).
+pub fn explore_error_kind(in c: C) -> u64 {
+    sw(in c.r#out, REJECTED_KIND)
+}
+
+// The local type `end`, for endpoints written by hand.
+pub fn end_local(in c: C) -> u64 {
+    c.l_end
+}

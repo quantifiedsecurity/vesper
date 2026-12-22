@@ -7,8 +7,11 @@
 use @vesper/ebpf::helpers::Helper;
 use @vesper/ebpf::insn::{Insn, JmpOp, Operand, Size, reg_is_writable};
 use @vesper/ebpf::prog::{MAP_WORD_KERNEL_TYPE, MAP_WORD_MAX_ENTRIES};
-use @vesper/ebpf::program::{MapKind, ProgramType, map_from_kernel_type};
+use @vesper/ebpf::program::{MAX_BPF_STACK, MapKind, ProgramType, map_from_kernel_type};
+// `bpf_sock_tuple` sizes in network byte order, without native padding.
+use @vesper/ebpf::interp::SOCK_TUPLE_IPV4;
 use @vesper/ebpf::text::{put, put_u64};
+use @vesper/ebpf::verifier::SOCK_TUPLE_IPV6;
 use @vesper/ebpf::verify::{Verdict, default_policy, verify_with};
 use self::asm::{Asm, AsmError, Label, asm_error_display, asm_new};
 use self::program::{MapDef, Program};
@@ -22,13 +25,9 @@ const R4: u8 = 4;
 const R5: u8 = 5;
 const R10: u8 = 10;
 // The scratch stack range a socket tuple may occupy.
-const MAX_BPF_STACK: i64 = 512;
 const STACK_ALIGN: i64 = 4;
 const WORD_BYTES: u64 = 4;
 const BYTE_BITS: u32 = 8;
-// `bpf_sock_tuple` sizes in network byte order, without native padding.
-const IPV4_TUPLE_BYTES: u64 = 12;
-const IPV6_TUPLE_BYTES: u64 = 36;
 // `bpf_sk_lookup_tcp`'s "current network namespace".
 const CURRENT_NETNS: u64 = 18446744073709551615;
 const MAX_RECORD_BYTES: u64 = 2147483647;
@@ -82,11 +81,11 @@ fn tuple_of(in bytes: Slice[u8], n: u64) -> SocketTuple {
 // The first 12 bytes of `bytes` (zero past its end): source and destination
 // address and port.
 pub fn socket_tuple_ipv4(in bytes: Slice[u8]) -> SocketTuple {
-    tuple_of(in bytes, IPV4_TUPLE_BYTES)
+    tuple_of(in bytes, SOCK_TUPLE_IPV4)
 }
 
 pub fn socket_tuple_ipv6(in bytes: Slice[u8]) -> SocketTuple {
-    tuple_of(in bytes, IPV6_TUPLE_BYTES)
+    tuple_of(in bytes, SOCK_TUPLE_IPV6)
 }
 
 pub struct BpfBuilder {
@@ -243,7 +242,7 @@ impl BpfBuilder {
         let len = tuple.bytes.len();
         let start = widen_i64(offset);
         let end = start +% wrapping_i64(len);
-        if start < 0 -% MAX_BPF_STACK || start % STACK_ALIGN != 0 || end > 0 {
+        if start < 0 -% widen_i64(MAX_BPF_STACK) || start % STACK_ALIGN != 0 || end > 0 {
             return Result::Err[BpfSocketRef, BuildError](
                 invalid("socket tuple must fit an aligned scratch stack range"),
             );

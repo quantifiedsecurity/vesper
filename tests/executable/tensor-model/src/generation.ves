@@ -1,0 +1,603 @@
+// The decode loop's limits and ownership rules, the reference generation of llama2.c, and
+// malformed checkpoints and tokenizers.
+use self::files::{model_file, repository_file, tokenizer_file};
+use @vesper-std/fs::IoError;
+use @vesper/tensor::attention::AttentionMode;
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::kv::KvFormat;
+use @vesper/tensor::matrix::WeightFormat;
+use @vesper/tensor::model::{Config, Model, model_from_llama2c};
+use @vesper/tensor::run::{KvCache, Rejected, Session, generate_greedy, new_kv_cache};
+use @vesper/tensor::tokenizer::{BOS, Tokenizer, tokenizer_from_llama2c};
+use self::support::{ACCEPTED, TRAPPED, append_le, check, copy_of, error_word, put_le};
+
+const REFERENCE_PATH: Str = "/packages/vesper-tensor/models/stories260K-greedy-200.txt";
+const REFERENCE_STEPS: u64 = 200;
+const BF16_PREFIX: u64 = 64;
+const BF16_TEXT_TOKENS: u64 = 20;
+// Q8_0 and Q4_0 weights agree with FP32 on at least this many leading tokens.
+const Q8_FLOOR: u64 = 48;
+const Q4_FLOOR: u64 = 12;
+// w2 has 172 input columns, which no 32-element block divides, so it stays FP32 in each layer.
+const KEPT_PER_MODEL: u64 = 5;
+const PREFIX_TOKENS: u64 = 17;
+const PAGES_AFTER_PREFIX: u64 = 2;
+const SEQUENCE_STEPS: u64 = 512;
+const PAGES_PER_SEQUENCE: u64 = 32;
+const FILLER_TOKEN: u32 = 400;
+const VOCAB: u32 = 512;
+const HEADER_FIELD_BYTES: u64 = 4;
+const WEIGHTS_AT: u64 = 28;
+const NAN_BITS: u64 = 2143289344;
+const I32_MIN_BITS: u64 = 2147483648;
+
+// Error words are `kind * 1000 + code`; see support.ves.
+const WORD_FOREIGN: u64 = 3000;
+const WORD_NOT_FRESH: u64 = 5079;
+const WORD_NOT_BOS: u64 = 5078;
+const WORD_TOO_MANY_STEPS: u64 = 1080;
+const WORD_OUTSIDE_VOCABULARY: u64 = 5071;
+const WORD_SEQUENCE_LIMIT: u64 = 12005;
+const WORD_SEQUENCE_LENGTH: u64 = 1072;
+const WORD_TRUNCATED_INPUT: u64 = 11062;
+const WORD_TRAILING_CHECKPOINT: u64 = 11063;
+const WORD_NOT_FINITE: u64 = 9000;
+const WORD_BAD_DIM: u64 = 11170;
+const WORD_GQA: u64 = 5059;
+const WORD_HEADS: u64 = 5058;
+const WORD_ROPE: u64 = 5060;
+const WORD_BAD_VOCAB: u64 = 11065;
+const WORD_DIM_LIMIT: u64 = 1176;
+const WORD_TOKEN_LENGTH: u64 = 1069;
+const WORD_TRAILING_TOKENIZER: u64 = 11070;
+
+fn model_word(in file: Slice[u8]) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _model = model_from_llama2c(in file);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn tokenizer_word(in file: Slice[u8], vocab: u64) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _tokenizer = tokenizer_from_llama2c(in file, vocab);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn config_word(config: Config, max_sequences: u64) -> u64 eff [Ffi[TensorHost]] {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _cache = new_kv_cache(config, KvFormat::KvF32, max_sequences);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn begin_word(inout cache: KvCache, inout held: ChunkSeq[Session]) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let session = cache.begin();
+                held.push(sink session);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn forward_word(
+    in model: Model,
+    in file: Slice[u8],
+    inout cache: KvCache,
+    inout session: Session,
+    token: u32,
+) -> u64 eff [Ffi[TensorHost]] {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                model.forward(
+                    in file,
+                    inout cache,
+                    inout session,
+                    token,
+                    AttentionMode::AttentionOnline,
+                );
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn greedy_word(
+    in model: Model,
+    in file: Slice[u8],
+    inout cache: KvCache,
+    inout session: Session,
+    first: u32,
+    steps: u64,
+) -> u64 eff [Ffi[TensorHost]] {
+    let mut prompt: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    prompt.push(first);
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _tokens = generate_greedy(
+                    in model,
+                    in file,
+                    inout cache,
+                    inout session,
+                    in prompt.as_slice(),
+                    steps,
+                    AttentionMode::AttentionOnline,
+                );
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+// Whether releasing `session` to `cache` accepts it.
+fn released(inout cache: KvCache, sink session: Session) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    match cache.release(sink session) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn pages_in_use(in cache: KvCache, total: u64, expected: u64) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut ok = true;
+    for layer in 0..cache.config().layers {
+        if total - cache.free_pages(layer) != expected {
+            ok = false;
+        }
+    }
+    ok
+}
+
+// The greedy continuation of BOS over `steps` positions, on a cache of its own.
+fn generate_from_bos(
+    in model: Model,
+    in file: Slice[u8],
+    format: KvFormat,
+    mode: AttentionMode,
+    steps: u64,
+) -> ChunkSeq[u32]
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut cache = new_kv_cache(model.config, format, 1);
+    let mut session = cache.begin();
+    let mut prompt: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    prompt.push(BOS);
+    let tokens = generate_greedy(
+        in model,
+        in file,
+        inout cache,
+        inout session,
+        in prompt.as_slice(),
+        steps,
+        mode,
+    );
+    let accepted = released(inout cache, sink session);
+    let empty = pages_in_use(in cache, PAGES_PER_SEQUENCE, 0);
+    let _failed = check(accepted && empty, "a released session frees its pages");
+    tokens
+}
+
+fn agreement(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let shorter = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut n: u64 = 0;
+    while n < shorter && a[n] == b[n] {
+        n = n + 1;
+    }
+    n
+}
+
+fn text_of(in tokenizer: Tokenizer, in tokens: Slice[u32]) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    tokenizer.decode_all(BOS, in tokens)
+}
+
+fn starts_with(in text: ChunkSeq[u8], in prefix: ChunkSeq[u8]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if prefix.len() > text.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text[i] != prefix[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn reference_text(
+    in model: Model,
+    in file: Slice[u8],
+    in tokenizer: Tokenizer,
+    in reference: ChunkSeq[u8],
+) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let two_pass = generate_from_bos(
+        in model,
+        in file,
+        KvFormat::KvF32,
+        AttentionMode::AttentionTwoPass,
+        REFERENCE_STEPS,
+    );
+    let text = text_of(in tokenizer, in two_pass.as_slice());
+    let mut failed = check(two_pass.len() == REFERENCE_STEPS, "reference token count");
+    failed = failed
+        +% check(
+            text.as_slice().eq(in reference.as_slice()),
+            "two-pass attention matches llama2.c",
+        );
+    let online = generate_from_bos(
+        in model,
+        in file,
+        KvFormat::KvF32,
+        AttentionMode::AttentionOnline,
+        REFERENCE_STEPS,
+    );
+    let online_text = text_of(in tokenizer, in online.as_slice());
+    failed = failed
+        +% check(
+            online_text.as_slice().eq(in reference.as_slice()),
+            "online attention matches llama2.c",
+        );
+    let half_two = generate_from_bos(
+        in model,
+        in file,
+        KvFormat::KvBf16,
+        AttentionMode::AttentionTwoPass,
+        REFERENCE_STEPS,
+    );
+    let half_online = generate_from_bos(
+        in model,
+        in file,
+        KvFormat::KvBf16,
+        AttentionMode::AttentionOnline,
+        REFERENCE_STEPS,
+    );
+    failed = failed +% check(agreement(in half_two, in two_pass) >= BF16_PREFIX, "bf16 two-pass");
+    failed = failed +% check(agreement(in half_online, in two_pass) >= BF16_PREFIX, "bf16 online");
+    let prefix = text_of(in tokenizer, in half_two[0..BF16_TEXT_TOKENS]);
+    failed = failed +% check(starts_with(in reference, in prefix), "bf16 text prefix");
+    failed
+        +% quantized_tracks(in model, in file, WeightFormat::WeightQ8, in two_pass, Q8_FLOOR)
+        +% quantized_tracks(in model, in file, WeightFormat::WeightQ4, in two_pass, Q4_FLOOR)
+}
+
+fn quantized_tracks(
+    in model: Model,
+    in file: Slice[u8],
+    format: WeightFormat,
+    in reference: ChunkSeq[u32],
+    floor: u64,
+) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let small = model.quantized(in file, format);
+    let kept = check(small.kept == KEPT_PER_MODEL, "layers kept in FP32");
+    let tokens = generate_from_bos(
+        in small.model,
+        in file,
+        KvFormat::KvF32,
+        AttentionMode::AttentionOnline,
+        REFERENCE_STEPS,
+    );
+    kept +% check(agreement(in tokens, in reference) >= floor, "quantized generation tracks FP32")
+}
+
+fn sessions(in model: Model, in file: Slice[u8]) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let total = PAGES_PER_SEQUENCE * 2;
+    let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 2);
+    let mut other = new_kv_cache(model.config, KvFormat::KvF32, 1);
+    let mut session = cache.begin();
+    for _i in 0..PREFIX_TOKENS {
+        model.forward(in file, inout cache, inout session, BOS, AttentionMode::AttentionOnline);
+    }
+    let mut failed = check(session.position() == PREFIX_TOKENS, "position");
+    failed = failed +% check(pages_in_use(in cache, total, PAGES_AFTER_PREFIX), "pages leased");
+    // A foreign cache refuses both decoding and release, returning the owner.
+    failed = failed
+        +% check(
+            forward_word(in model, in file, inout other, inout session, BOS) == WORD_FOREIGN,
+            "foreign decode",
+        );
+    match other.release(sink session) {
+        Some(rejected) => {
+            let Rejected { error, session: returned } = rejected;
+            failed = failed +% check(error_word(in error) == WORD_FOREIGN, "foreign release");
+            let mut owned = returned;
+            failed = failed
+                +% check(
+                    greedy_word(in model, in file, inout cache, inout owned, BOS, 1)
+                        == WORD_NOT_FRESH,
+                    "generation needs a fresh session",
+                );
+            // Dropping the session without releasing it keeps its pages leased.
+        }
+        None => {
+            failed = failed +% check(false, "foreign release accepted");
+        }
+    }
+    failed = failed +% check(cache.live_sessions() == 1, "the dropped session is counted");
+    failed = failed +% check(pages_in_use(in cache, total, PAGES_AFTER_PREFIX), "pages stay");
+    let mut fresh = cache.begin();
+    failed = failed
+        +% check(
+            greedy_word(in model, in file, inout cache, inout fresh, 2, 4) == WORD_NOT_BOS,
+            "prompt without BOS",
+        );
+    failed = failed
+        +% check(
+            greedy_word(in model, in file, inout cache, inout fresh, BOS, SEQUENCE_STEPS + 1)
+                == WORD_TOO_MANY_STEPS,
+            "too many steps",
+        );
+    failed = failed
+        +% check(
+            forward_word(in model, in file, inout cache, inout fresh, VOCAB)
+                == WORD_OUTSIDE_VOCABULARY,
+            "token outside the vocabulary",
+        );
+    failed = failed +% check(released(inout cache, sink fresh), "release");
+    failed = failed +% check(cache.live_sessions() == 1, "a released session is not counted");
+    // With one slot held and one lost, a third sequence is refused.
+    let mut held: ChunkSeq[Session] = ChunkSeq::new[Session]();
+    failed = failed +% check(begin_word(inout cache, inout held) == ACCEPTED, "second sequence");
+    failed +% check(begin_word(inout cache, inout held) == WORD_SEQUENCE_LIMIT, "sequence limit")
+}
+
+fn cache_configs(in model: Model) -> u64 eff [Ffi[TensorHost], Ffi[StdFs]] {
+    let good = model.config;
+    let mut no_heads = good;
+    no_heads.heads = 0;
+    let mut odd_groups = good;
+    odd_groups.kv_heads = 3;
+    let mut uneven = good;
+    uneven.dim = 60;
+    let mut odd_width = good;
+    odd_width.dim = 24;
+    let mut no_length = good;
+    no_length.seq_len = 0;
+    let mut deep = good;
+    deep.layers = 1000;
+    let mut failed = refused(config_word(no_heads, 1), "no heads");
+    failed = failed +% refused(config_word(odd_groups, 1), "GQA ratio");
+    failed = failed +% refused(config_word(uneven, 1), "dim not a multiple of heads");
+    failed = failed +% refused(config_word(odd_width, 1), "odd head width");
+    failed = failed +% refused(config_word(no_length, 1), "no sequence length");
+    failed = failed +% refused(config_word(deep, 1), "too many layers");
+    failed +% refused(config_word(good, 0), "no sequences")
+}
+
+fn refused(word: u64, name: Str) -> u64 eff [Ffi[StdFs]] {
+    check(word != ACCEPTED && word != TRAPPED, name)
+}
+
+fn sequence_length(in model: Model, in file: Slice[u8]) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 1);
+    let mut session = cache.begin();
+    for _i in 0..SEQUENCE_STEPS {
+        model.forward(
+            in file,
+            inout cache,
+            inout session,
+            FILLER_TOKEN,
+            AttentionMode::AttentionOnline,
+        );
+    }
+    let mut failed = check(
+        pages_in_use(in cache, PAGES_PER_SEQUENCE, PAGES_PER_SEQUENCE),
+        "every page leased",
+    );
+    failed = failed
+        +% check(
+            forward_word(in model, in file, inout cache, inout session, BOS)
+                == WORD_SEQUENCE_LENGTH,
+            "sequence length",
+        );
+    failed +% check(session.position() == SEQUENCE_STEPS, "position after the limit")
+}
+
+fn header(
+    dim: u64,
+    hidden: u64,
+    layers: u64,
+    heads: u64,
+    kv_heads: u64,
+    vocab: u64,
+    seq_len: u64,
+) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    append_le(inout bytes, dim, HEADER_FIELD_BYTES);
+    append_le(inout bytes, hidden, HEADER_FIELD_BYTES);
+    append_le(inout bytes, layers, HEADER_FIELD_BYTES);
+    append_le(inout bytes, heads, HEADER_FIELD_BYTES);
+    append_le(inout bytes, kv_heads, HEADER_FIELD_BYTES);
+    append_le(inout bytes, vocab, HEADER_FIELD_BYTES);
+    append_le(inout bytes, seq_len, HEADER_FIELD_BYTES);
+    bytes
+}
+
+fn header_case(in file: ChunkSeq[u8], word: u64, name: Str) -> u64 eff [Ffi[StdFs]] {
+    check(model_word(in file.as_slice()) == word, name)
+}
+
+fn checkpoints(in model: ChunkSeq[u8]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut failed = check(
+        model_word(in model[0..model.len() - 1]) == WORD_TRUNCATED_INPUT,
+        "truncated checkpoint",
+    );
+    let mut extra: ChunkSeq[u8] = copy_of(in model.as_slice());
+    extra.push(0);
+    failed = failed +% header_case(in extra, WORD_TRAILING_CHECKPOINT, "trailing checkpoint bytes");
+    let mut nan: ChunkSeq[u8] = copy_of(in model.as_slice());
+    put_le(inout nan, WEIGHTS_AT, NAN_BITS, HEADER_FIELD_BYTES);
+    failed = failed +% header_case(in nan, WORD_NOT_FINITE, "NaN weight");
+    let empty: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    failed = failed +% header_case(in empty, WORD_TRUNCATED_INPUT, "empty checkpoint");
+    failed = failed +% header_case(in header(0, 1, 1, 1, 1, 1, 1), WORD_BAD_DIM, "zero dim");
+    failed = failed +% header_case(in header(64, 1, 1, 8, 3, 1, 1), WORD_GQA, "header GQA ratio");
+    failed = failed +% header_case(in header(63, 1, 1, 8, 8, 1, 1), WORD_HEADS, "header heads");
+    failed = failed +% header_case(in header(24, 1, 1, 8, 8, 1, 1), WORD_ROPE, "header RoPE");
+    failed = failed
+        +% header_case(
+            in header(64, 1, 1, 8, 8, I32_MIN_BITS, 1),
+            WORD_BAD_VOCAB,
+            "header vocabulary",
+        );
+    failed = failed
+        +% header_case(in header(1048576, 1, 1, 1, 1, 1, 1), WORD_DIM_LIMIT, "header dim limit");
+    // Huge but individually bounded dimensions overflow or truncate, never trap.
+    let huge = header(8192, 32768, 256, 8192, 8192, 1048576, 65536);
+    failed +% refused(model_word(in huge.as_slice()), "huge dimensions")
+}
+
+fn tokenizers(in file: ChunkSeq[u8]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let vocab = widen_u64(VOCAB);
+    let mut failed = refused(
+        tokenizer_word(in file[0..file.len() - 1], vocab),
+        "truncated tokenizer",
+    );
+    failed = failed
+        +% check(
+            tokenizer_word(in file.as_slice(), vocab - 1) == WORD_TRAILING_TOKENIZER,
+            "trailing tokenizer bytes",
+        );
+    let mut long: ChunkSeq[u8] = copy_of(in file.as_slice());
+    // The first piece is longer than the declared maximum.
+    put_le(inout long, 8, 1000, HEADER_FIELD_BYTES);
+    failed = failed
+        +% check(tokenizer_word(in long.as_slice(), vocab) == WORD_TOKEN_LENGTH, "token length");
+    let tokenizer = tokenizer_from_llama2c(in file.as_slice(), vocab);
+    failed +% check(decode_refused(in tokenizer, VOCAB), "decode outside the vocabulary")
+}
+
+fn decode_refused(in tokenizer: Tokenizer, token: u32) -> bool {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let mut piece: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                tokenizer.decode(BOS, token, inout piece);
+                false
+            } with {
+                return v => v,
+                raise(_, _) => false
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false
+        }
+    } with {
+        return v => v,
+        raise(_, _) => true
+    }
+}
+
+pub fn generation_checks() -> u64
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError]
+    ] {
+    let file = model_file();
+    let pieces = tokenizer_file();
+    let reference = repository_file(REFERENCE_PATH);
+    let model = model_from_llama2c(in file.as_slice());
+    let tokenizer = tokenizer_from_llama2c(in pieces.as_slice(), model.config.vocab);
+    let c = model.config;
+    let mut failed = check(
+        c.dim == 64
+            && c.hidden_dim == 172
+            && c.layers == 5
+            && c.heads == 8
+            && c.kv_heads == 4
+            && c.vocab == 512
+            && c.seq_len == 512
+            && c.shared_classifier,
+        "published header",
+    );
+    failed = failed +% check(tokenizer.vocab() == 512, "tokenizer vocabulary");
+    failed = failed +% reference_text(in model, in file.as_slice(), in tokenizer, in reference);
+    failed = failed +% sessions(in model, in file.as_slice());
+    failed = failed +% cache_configs(in model);
+    failed = failed +% sequence_length(in model, in file.as_slice());
+    failed = failed +% checkpoints(in file);
+    failed +% tokenizers(in pieces)
+}

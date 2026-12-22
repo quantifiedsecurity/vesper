@@ -1,0 +1,82 @@
+// Check reporting, error words and views of little-endian bytes.
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper/tensor::error::{TensorError, pack_error};
+
+// An error word is `kind * WORD_KIND + code`, with the kinds of `pack_error`.
+const WORD_KIND: u64 = 1000;
+const F32_BYTES: u64 = 4;
+const BF16_BYTES: u64 = 2;
+const BF16_SHIFT: u32 = 16;
+// An error word no `TensorError` has: the call trapped instead of refusing.
+pub const TRAPPED: u64 = 999999;
+pub const ACCEPTED: u64 = 0;
+
+pub fn error_word(in error: TensorError) -> u64 {
+    let word = pack_error(in error);
+    word.kind *% WORD_KIND +% word.a
+}
+
+// 0 when `ok` holds, else 1 after naming the check.
+pub fn check(ok: bool, name: Str) -> u64 eff [Ffi[StdFs]] {
+    if ok {
+        return 0;
+    }
+    handle Fail[IoError] in {
+        write_stderr(in "failed: ".as_bytes());
+        write_stderr(in name.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return v => v,
+        raise(e, k) => ()
+    }
+    1
+}
+
+// The bit patterns of the FP32 values of `bytes`.
+pub fn words_of(in bytes: Slice[u8]) -> ChunkSeq[u32]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = bytes.len() / F32_BYTES;
+    let mut words: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    for i in 0..n {
+        words.push(bytes.read_u32_le(i * F32_BYTES));
+    }
+    words
+}
+
+// The FP32 values of `bytes`.
+pub fn floats_of(in bytes: Slice[u8]) -> ChunkSeq[f32]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = bytes.len() / F32_BYTES;
+    let mut values: ChunkSeq[f32] = ChunkSeq::with_capacity[f32](n);
+    for i in 0..n {
+        values.push(from_bits_f32(bytes.read_u32_le(i * F32_BYTES)));
+    }
+    values
+}
+
+// The FP32 values of BF16 `bytes`.
+pub fn bf16_of(in bytes: Slice[u8]) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = bytes.len() / BF16_BYTES;
+    let mut values: ChunkSeq[f32] = ChunkSeq::with_capacity[f32](n);
+    for i in 0..n {
+        let half = widen_u32(bytes[i * BF16_BYTES]) | (widen_u32(bytes[i * BF16_BYTES + 1]) << 8);
+        values.push(from_bits_f32(half << BF16_SHIFT));
+    }
+    values
+}
+
+pub fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    a.eq(in b)
+}
+
+pub fn same_floats(in a: Slice[f32], in b: Slice[f32]) -> bool eff [Fail[RuntimeError]] {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if to_bits_f32(a[i]) != to_bits_f32(b[i]) {
+            return false;
+        }
+    }
+    true
+}

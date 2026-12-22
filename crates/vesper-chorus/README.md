@@ -14,6 +14,12 @@ API and typestate `Session` types, the `DurableLog` and `Disk` file glue, the
 transports' trait glue. [`vesper/warp`](vesper/warp/README.md) holds
 `@vesper/chorus-warp`, the Warp QUIC transport for Chorus sessions.
 
+Vesper callers use the front end through `vesper/src/choreography.ves`
+(parsing, projection and exploration over a parsed choreography) and
+`vesper/src/display.ves` (the text of errors and local types).
+[`tests/executable/chorus-display`](../../tests/executable/chorus-display)
+replays the recorded answers for a corpus of valid and malformed sources.
+
 - `parse_choreography` reads the textual global protocol (roles, messages
   `A -> B: Label(T);`, choices `A -> B { L(T) { .. } .. }`, local actions
   `A: act;`, `rec X { .. }`, `continue X;`, `end;`) and checks

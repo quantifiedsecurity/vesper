@@ -4,6 +4,8 @@
 // type as a preorder word tree with its names in a text pool.
 
 use @vesper/ebpf::core::{
+    ARR_BAD_INDEX,
+    ARR_OUT_OF_RANGE,
     CORE_ACCESS,
     CORE_BITFIELD,
     CORE_EMPTY_ACCESS,
@@ -75,9 +77,6 @@ const I_NEXT: u64 = 7;
 
 const NO_ITEM: u64 = 18446744073709551615;
 pub use @vesper/ebpf::core::{NO_LOCAL_ID};
-// `parse_array_index`'s two failures.
-const INDEX_BAD: u64 = 18446744073709551615;
-const INDEX_OUT_OF_RANGE: u64 = 18446744073709551614;
 const PATH_SEPARATOR: u8 = 46;
 const BYTE_BITS: u64 = 8;
 
@@ -354,8 +353,8 @@ impl LocalTypes {
         }
     }
 
-    // The port's preorder word tree of `t`.
-    pub fn encode(in self, t: TypeId, inout words: ChunkSeq[u64], inout text: ChunkSeq[u8]) {
+    // The port's preorder word tree of `t`, which holds no cycle.
+    fn encode(in self, t: TypeId, inout words: ChunkSeq[u64], inout text: ChunkSeq[u8]) {
         let tag = self.word(t, N_TAG);
         let count = self.word(t, N_COUNT);
         words.push(tag);
@@ -424,7 +423,39 @@ impl LocalTypes {
         (index, NO_ITEM)
     }
 
-    fn spec_of(in self, kind: u64, root: TypeId, sink access: ChunkSeq[u64]) -> CoreSpec {
+    // Whether `t` leads back to itself or to a type on `path`: a pointer
+    // member can name a type that holds it, and its word tree has no end.
+    fn recurses(in self, t: TypeId, inout path: ChunkSeq[u64]) -> bool {
+        for k in 0..path.len() {
+            if at(in path, k) == t.node {
+                return true;
+            }
+        }
+        path.push(t.node);
+        let tag = self.word(t, N_TAG);
+        let mut found = false;
+        if tag == LOCAL_TAG_PTR || tag == LOCAL_TAG_ARRAY {
+            found = self.recurses(TypeId { node: self.word(t, N_FIRST) }, inout path);
+        } else if tag == LOCAL_TAG_STRUCT {
+            let mut i = self.word(t, N_FIRST);
+            loop {
+                if i == NO_ITEM || found {
+                    break;
+                }
+                found = self.recurses(TypeId { node: self.item(i, I_TYPE) }, inout path);
+                i = self.item(i, I_NEXT);
+            }
+        }
+        let left = path.pop();
+        found
+    }
+
+    fn spec_of(in self, kind: u64, root: TypeId, sink access: ChunkSeq[u64]) -> CoreSpec
+        eff [Fail[CoreError]] {
+        let mut path: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if self.recurses(root, inout path) {
+            Fail::raise(CoreError::CoreBadAccess(bytes_of("a local type contains itself")));
+        }
         let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         self.encode(root, inout words, inout text);
@@ -469,13 +500,13 @@ impl LocalTypes {
             } else if tag == LOCAL_TAG_ARRAY {
                 let len = self.word(cur, N_COUNT);
                 let i = parse_array_index(in part.as_slice(), len);
-                if i == INDEX_BAD {
+                if i == ARR_BAD_INDEX {
                     Fail::raise(CoreError::CoreBadAccess(text_with(
                         "array index ",
                         in part.as_slice(),
                     )));
                 }
-                if i == INDEX_OUT_OF_RANGE {
+                if i == ARR_OUT_OF_RANGE {
                     let mut m = text_with("index ", in part.as_slice());
                     put(inout m, " >= ");
                     put_u64(inout m, len);

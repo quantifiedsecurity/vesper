@@ -1,0 +1,292 @@
+// Exports completed @vesper/beacon spans as one `vesper.beacon.spans/1` Arrow
+// IPC stream: a schema message, one record batch of twelve nonnullable
+// unsigned columns and the end-of-stream marker. Every limit is checked before
+// anything is allocated, and a ring loses its records only after the whole
+// stream is written.
+use @vesper/beacon::{RingState, SpanRow, SpanSchema, ring_pop_front, ring_prefix_len, ring_record};
+use @vesper/beacon-arrow::{span_plan_charge_attr, span_plan_check_rows};
+use @vesper/beacon-arrow::spans::{plan_reservations, stream_into, stream_len};
+
+// The most rows of one stream, whatever a caller's limits allow.
+pub const MAX_ROWS: u64 = 65536;
+
+const DEFAULT_MAX_ROWS: u64 = 4096;
+const DEFAULT_MAX_ATTRIBUTE_BYTES: u64 = 40960;
+const DEFAULT_MAX_INTERMEDIATE_BYTES: u64 = 2097152;
+const DEFAULT_MAX_OUTPUT_BYTES: u64 = 1048576;
+
+// The seven u64 columns (the two halves of the trace id, the span and parent
+// ids, the start, the duration and the attribute value) and the five u8 columns
+// (trace flags, schema, status, error code and attribute kind).
+const WIDE_COLUMNS: u64 = 7;
+const NARROW_COLUMNS: u64 = 5;
+
+// Each column's place among those of its width, in the order of the schema.
+const WIDE_TRACE_HI: u64 = 0;
+const WIDE_TRACE_LO: u64 = 1;
+const WIDE_SPAN_ID: u64 = 2;
+const WIDE_PARENT_SPAN_ID: u64 = 3;
+const WIDE_START: u64 = 4;
+const WIDE_DURATION: u64 = 5;
+const WIDE_ATTRIBUTE_VALUE: u64 = 6;
+const NARROW_TRACE_FLAGS: u64 = 0;
+const NARROW_SCHEMA: u64 = 1;
+const NARROW_STATUS: u64 = 2;
+const NARROW_ERROR_CODE: u64 = 3;
+const NARROW_ATTRIBUTE_KIND: u64 = 4;
+
+// The schema column's codes.
+const SCHEMA_REQUEST: u8 = 0;
+const SCHEMA_STORAGE_APPEND: u8 = 1;
+const SCHEMA_BACKGROUND: u8 = 2;
+
+// A record's attribute kinds, and the payload bytes each kind is charged.
+const ATTRIBUTE_ITEM_COUNT: u8 = 1;
+const ATTRIBUTE_BYTE_COUNT: u8 = 2;
+const ATTRIBUTE_REDACTED: u8 = 3;
+const COUNT_PAYLOAD_BYTES: u64 = 8;
+const REDACTED_PAYLOAD_BYTES: u64 = 10;
+
+const STATUS_OK: u8 = 0;
+const STATUS_ERROR: u8 = 1;
+
+// The codes `span_plan_charge_attr` and `plan_reservations` return.
+const CHARGED: u8 = 0;
+const CHARGE_OVERFLOW: u8 = 1;
+const PLANNED: u64 = 0;
+const PLAN_INTERMEDIATE_LIMIT: u64 = 1;
+const PLAN_OUTPUT_LIMIT: u64 = 2;
+
+pub copy struct Limits {
+    pub max_rows: u64,
+    // Fixed payload bytes of the rows' attributes.
+    pub max_attribute_bytes: u64,
+    // Logical array, IPC-body and metadata reservations.
+    pub max_intermediate_bytes: u64,
+    pub max_output_bytes: u64,
+}
+
+pub copy enum ExportError {
+    RowLimit,
+    AttributeLimit,
+    IntermediateLimit,
+    OutputLimit,
+    Overflow,
+    // The stream writer did not write the planned bytes.
+    Writer,
+}
+
+pub copy struct Plan {
+    pub rows: u64,
+    pub attribute_bytes: u64,
+    pub values_bytes: u64,
+    pub intermediate_reservation: u64,
+    pub output_reservation: u64,
+}
+
+pub fn default_limits() -> Limits {
+    Limits {
+        max_rows: DEFAULT_MAX_ROWS,
+        max_attribute_bytes: DEFAULT_MAX_ATTRIBUTE_BYTES,
+        max_intermediate_bytes: DEFAULT_MAX_INTERMEDIATE_BYTES,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+    }
+}
+
+fn payload_bytes(kind: u8) -> u64 {
+    if kind == ATTRIBUTE_ITEM_COUNT || kind == ATTRIBUTE_BYTE_COUNT {
+        COUNT_PAYLOAD_BYTES
+    } else if kind == ATTRIBUTE_REDACTED {
+        REDACTED_PAYLOAD_BYTES
+    } else {
+        0
+    }
+}
+
+fn check_rows(rows: u64, limits: Limits) eff [Fail[ExportError]] {
+    if !span_plan_check_rows(rows, MAX_ROWS, limits.max_rows) {
+        Fail::raise(ExportError::RowLimit);
+    }
+}
+
+fn charge(inout total: u64, row: SpanRow, limits: Limits) eff [Fail[ExportError]] {
+    let code = span_plan_charge_attr(
+        inout total,
+        payload_bytes(row.attribute),
+        limits.max_attribute_bytes,
+    );
+    if code == CHARGE_OVERFLOW {
+        Fail::raise(ExportError::Overflow);
+    }
+    if code != CHARGED {
+        Fail::raise(ExportError::AttributeLimit);
+    }
+}
+
+fn reserve(rows: u64, attribute_bytes: u64, limits: Limits) -> Plan eff [Fail[ExportError]] {
+    let mut values: u64 = 0;
+    let mut intermediate: u64 = 0;
+    let mut output: u64 = 0;
+    let code = plan_reservations(
+        rows,
+        limits.max_intermediate_bytes,
+        limits.max_output_bytes,
+        inout values,
+        inout intermediate,
+        inout output,
+    );
+    if code == PLAN_INTERMEDIATE_LIMIT {
+        Fail::raise(ExportError::IntermediateLimit);
+    }
+    if code == PLAN_OUTPUT_LIMIT {
+        Fail::raise(ExportError::OutputLimit);
+    }
+    if code != PLANNED {
+        Fail::raise(ExportError::Overflow);
+    }
+    Plan {
+        rows,
+        attribute_bytes,
+        values_bytes: values,
+        intermediate_reservation: intermediate,
+        output_reservation: output,
+    }
+}
+
+// What exporting `rows` would take, or the limit they exceed.
+pub fn plan_rows(in rows: Slice[SpanRow], limits: Limits) -> Plan eff [Fail[ExportError]] {
+    check_rows(rows.len(), limits);
+    let mut bytes: u64 = 0;
+    for i in 0..rows.len() {
+        match rows.try_get(i) {
+            Option::Some(row) => charge(inout bytes, row, limits),
+            Option::None => (),
+        }
+    }
+    reserve(rows.len(), bytes, limits)
+}
+
+// The same for the oldest records of a ring, at most `max_rows` of them.
+pub fn plan_ring(
+    in records: Slice[SpanRow],
+    in ring: RingState,
+    max_rows: u64,
+    limits: Limits,
+) -> Plan eff [Fail[ExportError]] {
+    let count = ring_prefix_len(ring, max_rows);
+    check_rows(count, limits);
+    let mut bytes: u64 = 0;
+    for i in 0..count {
+        match ring_record(in records, in ring, i) {
+            Option::Some(row) => charge(inout bytes, row, limits),
+            Option::None => (),
+        }
+    }
+    reserve(count, bytes, limits)
+}
+
+// The columns of a planned stream, one after another.
+struct Columns {
+    wide: ChunkSeq[u64],
+    narrow: ChunkSeq[u8],
+}
+
+fn columns(rows: u64) -> Columns {
+    let mut wide = ChunkSeq::new[u64]();
+    let mut narrow = ChunkSeq::new[u8]();
+    wide.resize(rows *% WIDE_COLUMNS, 0);
+    narrow.resize(rows *% NARROW_COLUMNS, 0);
+    Columns { wide, narrow }
+}
+
+fn put_wide(inout c.{wide}: Columns, column: u64, row: u64, rows: u64, value: u64) {
+    c.wide.try_set(column *% rows +% row, value);
+}
+
+fn put_narrow(inout c.{narrow}: Columns, column: u64, row: u64, rows: u64, value: u8) {
+    c.narrow.try_set(column *% rows +% row, value);
+}
+
+fn schema_code(schema: SpanSchema) -> u8 {
+    match schema {
+        SpanSchema::Request => SCHEMA_REQUEST,
+        SpanSchema::StorageAppend => SCHEMA_STORAGE_APPEND,
+        SpanSchema::Background => SCHEMA_BACKGROUND,
+    }
+}
+
+fn fill(inout c: Columns, rows: u64, i: u64, row: SpanRow) {
+    let counted = row.attribute == ATTRIBUTE_ITEM_COUNT || row.attribute == ATTRIBUTE_BYTE_COUNT;
+    put_wide(inout c, WIDE_TRACE_HI, i, rows, row.context.trace_hi);
+    put_wide(inout c, WIDE_TRACE_LO, i, rows, row.context.trace_lo);
+    put_wide(inout c, WIDE_SPAN_ID, i, rows, row.context.span_id);
+    put_wide(inout c, WIDE_PARENT_SPAN_ID, i, rows, row.parent_span_id);
+    put_wide(inout c, WIDE_START, i, rows, row.start_unix_ns);
+    put_wide(inout c, WIDE_DURATION, i, rows, row.duration_ns);
+    put_wide(inout c, WIDE_ATTRIBUTE_VALUE, i, rows, if counted { row.attribute_value } else { 0 });
+    put_narrow(inout c, NARROW_TRACE_FLAGS, i, rows, row.context.trace_flags);
+    put_narrow(inout c, NARROW_SCHEMA, i, rows, schema_code(row.schema));
+    let status = if row.status == STATUS_OK {
+        STATUS_OK
+    } else {
+        STATUS_ERROR
+    };
+    put_narrow(inout c, NARROW_STATUS, i, rows, status);
+    // A record's status is 0, or 1 and the error's place: the error code.
+    put_narrow(inout c, NARROW_ERROR_CODE, i, rows, row.status);
+    put_narrow(inout c, NARROW_ATTRIBUTE_KIND, i, rows, row.attribute);
+}
+
+fn write(plan: Plan, in c: Columns) -> ChunkSeq[u8] eff [Fail[ExportError]] {
+    let len = stream_len(plan.rows);
+    if len > plan.output_reservation {
+        Fail::raise(ExportError::OutputLimit);
+    }
+    let mut stream = ChunkSeq::new[u8]();
+    stream.resize(len, 0);
+    let written = stream_into(
+        in c.wide.as_slice(),
+        in c.narrow.as_slice(),
+        plan.rows,
+        inout stream[0..len],
+    );
+    if written != len {
+        Fail::raise(ExportError::Writer);
+    }
+    stream
+}
+
+// The stream of `rows`, in their order.
+pub fn export_rows(in rows: Slice[SpanRow], limits: Limits) -> ChunkSeq[u8]
+    eff [Fail[ExportError]] {
+    let plan = plan_rows(in rows, limits);
+    let mut c = columns(plan.rows);
+    for i in 0..plan.rows {
+        match rows.try_get(i) {
+            Option::Some(row) => fill(inout c, plan.rows, i, row),
+            Option::None => (),
+        }
+    }
+    write(plan, in c)
+}
+
+// The stream of the oldest records of a ring, at most `max_rows` of them,
+// which then leave the ring. On any error the ring keeps every record.
+pub fn export_ring(
+    in records: Slice[SpanRow],
+    inout ring: RingState,
+    max_rows: u64,
+    limits: Limits,
+) -> ChunkSeq[u8] eff [Fail[ExportError]] {
+    let plan = plan_ring(in records, in ring, max_rows, limits);
+    let mut c = columns(plan.rows);
+    for i in 0..plan.rows {
+        match ring_record(in records, in ring, i) {
+            Option::Some(row) => fill(inout c, plan.rows, i, row),
+            Option::None => (),
+        }
+    }
+    let stream = write(plan, in c);
+    ring_pop_front(inout ring, records.len(), plan.rows);
+    stream
+}

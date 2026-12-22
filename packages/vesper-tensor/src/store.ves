@@ -1,0 +1,601 @@
+// Module store of @vesper/tensor (see lib.ves): the GGUF reader
+// (versions 2 and 3).
+//
+// `parse_gguf` checks the whole header and writes it as a tape of word
+// pairs that gguf.ves turns into metadata values and tensor infos:
+//
+// - the version and the alignment, then the metadata count and the tensor
+//   count;
+// - per metadata entry, the key and then the value;
+// - per tensor, the name, `(rank, GGML type)`, one word per dimension and
+//   `(absolute offset, byte length)`.
+//
+// A string is `(8 | len << 8, offset in the file)`, a scalar `(type id,
+// little-endian bits)` and an array `(9 | element type << 8, count)`
+// followed by `(offset of its first element, 0)`: the elements are checked
+// and gguf.ves decodes them from the file. It returns the tape length; the words after
+// it are scratch. On a failure it
+// writes `(code, detail, detail)` to `status` (see `fail`) and raises
+// `Fault::Format`; codes 30 and 31 ask the caller to retry with a larger
+// tape and name table (`names.len() / 2` slots, a power of two).
+use self::{Fault};
+use self::num::u64_zero;
+use self::text::utf8_ok;
+
+// GGUF limits.
+// The parser's status codes: 0 is success, and gguf.ves turns each other
+// one into a `TensorError`.
+pub const CODE_TRUNCATED: u64 = 1;
+pub const CODE_NOT_GGUF: u64 = 2;
+pub const CODE_VERSION: u64 = 3;
+pub const CODE_TENSOR_LIMIT: u64 = 4;
+pub const CODE_METADATA_LIMIT: u64 = 5;
+pub const CODE_STRING_LIMIT: u64 = 6;
+pub const CODE_STRING_UTF8: u64 = 7;
+pub const CODE_BOOL: u64 = 8;
+pub const CODE_NESTED_ARRAY: u64 = 9;
+pub const CODE_ARRAY_LIMIT: u64 = 10;
+pub const CODE_TRUNCATED_ARRAY: u64 = 11;
+pub const CODE_UNKNOWN_TYPE: u64 = 12;
+pub const CODE_DUPLICATE_KEY: u64 = 13;
+pub const CODE_ALIGNMENT: u64 = 14;
+pub const CODE_RANK: u64 = 15;
+pub const CODE_ZERO_DIMENSION: u64 = 16;
+pub const CODE_DUPLICATE_TENSOR: u64 = 17;
+pub const CODE_GGML_TYPE: u64 = 18;
+pub const CODE_BLOCK_ALIGNMENT: u64 = 19;
+pub const CODE_MISALIGNED_TENSOR: u64 = 20;
+pub const CODE_OUTSIDE_FILE: u64 = 21;
+pub const CODE_OVERLAPPING_TENSORS: u64 = 22;
+pub const CODE_TAPE_FULL: u64 = 30;
+pub const CODE_NAME_TABLE_FULL: u64 = 31;
+
+const DEFAULT_ALIGNMENT: u64 = 32;
+const MAX_TENSORS: u64 = 1048576;
+const MAX_METADATA: u64 = 1048576;
+const MAX_STRING: u64 = 16777216;
+// 64-bit FNV-1a (draft-eastlake-fnv) for the name table.
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+// GGML type ids (ggml.h `enum ggml_type`) and block
+// sizes; byte sizes are ggml.c `type_traits`.
+pub const GGML_F32: u64 = 0;
+pub const GGML_F16: u64 = 1;
+pub const GGML_Q4_0: u64 = 2;
+pub const GGML_Q4_1: u64 = 3;
+pub const GGML_Q5_0: u64 = 6;
+pub const GGML_Q5_1: u64 = 7;
+pub const GGML_Q8_0: u64 = 8;
+pub const GGML_Q8_1: u64 = 9;
+pub const GGML_Q2_K: u64 = 10;
+pub const GGML_Q3_K: u64 = 11;
+pub const GGML_Q4_K: u64 = 12;
+pub const GGML_Q5_K: u64 = 13;
+pub const GGML_Q6_K: u64 = 14;
+pub const GGML_Q8_K: u64 = 15;
+pub const GGML_I8: u64 = 24;
+pub const GGML_I16: u64 = 25;
+pub const GGML_I32: u64 = 26;
+pub const GGML_I64: u64 = 27;
+pub const GGML_F64: u64 = 28;
+pub const GGML_BF16: u64 = 30;
+pub const GGML_MXFP4: u64 = 39;
+const QK: u64 = 32;
+const QK_K: u64 = 256;
+// GGUF metadata value types (GGUF spec `gguf_metadata_value_type`) and the
+// width `width` gives an unknown one.
+// A metadata tape word holds its value type below `TAG_SHIFT`.
+pub const TAG_SHIFT: u64 = 8;
+// The first four bytes of a GGUF file.
+const MAGIC_G: u8 = 71;
+const MAGIC_U: u8 = 85;
+const MAGIC_F: u8 = 70;
+pub const VT_UINT8: u64 = 0;
+pub const VT_INT8: u64 = 1;
+pub const VT_UINT16: u64 = 2;
+pub const VT_INT16: u64 = 3;
+pub const VT_UINT32: u64 = 4;
+pub const VT_INT32: u64 = 5;
+pub const VT_FLOAT32: u64 = 6;
+pub const VT_BOOL: u64 = 7;
+pub const VT_STRING: u64 = 8;
+pub const VT_ARRAY: u64 = 9;
+pub const VT_UINT64: u64 = 10;
+pub const VT_INT64: u64 = 11;
+pub const VT_FLOAT64: u64 = 12;
+const UNKNOWN_WIDTH: u64 = 99;
+
+// Failure codes and what gguf.ves reports for them: 1 "truncated GGUF", 2 "not a
+// GGUF file", 3 version (detail), 4 tensor limit, 5 metadata limit, 6 string
+// length limit, 7 "GGUF string is not UTF-8", 8 "GGUF bool", 9 nested
+// arrays, 10 array length limit, 11 "truncated GGUF array", 12 "unknown
+// GGUF metadata type", 13 "duplicate GGUF metadata key", 14
+// "general.alignment", 15 "GGUF tensor rank", 16 "GGUF zero dimension", 17
+// "duplicate GGUF tensor name", 18 unsupported GGML type (detail), 19 quant
+// block alignment (columns, block), 20 "misaligned GGUF tensor", 21 "GGUF
+// tensor data outside the file", 22 "overlapping GGUF tensors", 30 tape
+// full, 31 name table full.
+fn fail(inout status: Slice[u64], code: u64, a: u64, b: u64) eff [Fail[RuntimeError], Fail[Fault]] {
+    status.set(0, code);
+    status.set(1, a);
+    status.set(2, b);
+    Fail::raise(Fault::Format);
+}
+
+// `at + n` when `b` holds that many bytes from `at`.
+fn need(in b: Slice[u8], inout status: Slice[u64], at: u64, n: u64) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
+    let end = at + n;
+    if end > b.len() {
+        fail(inout status, CODE_TRUNCATED, 0, 0);
+    }
+    end
+}
+
+// The `n`-byte little-endian integer at `b[at..]`.
+fn le(in b: Slice[u8], at: u64, n: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut v: u64 = 0;
+    let mut k = n;
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = k - 1;
+        v = (v << 8) | widen_u64(b[at + k]);
+    }
+    v
+}
+
+fn put(inout tape: Slice[u64], inout status: Slice[u64], n: u64, tag: u64, payload: u64) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
+    if n + 2 > tape.len() {
+        fail(inout status, CODE_TAPE_FULL, 0, 0);
+    }
+    tape.set(n, tag);
+    tape.set(n + 1, payload);
+    n + 2
+}
+
+// Checks the string at `at`; returns (its start, its end).
+fn string_at(in b: Slice[u8], inout status: Slice[u64], at: u64) -> (u64, u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
+    let start = need(in b, inout status, at, 8);
+    let len = le(in b, at, 8);
+    if len > MAX_STRING {
+        fail(inout status, CODE_STRING_LIMIT, 0, 0);
+    }
+    let end = need(in b, inout status, start, len);
+    if !utf8_ok(in b, start, end) {
+        fail(inout status, CODE_STRING_UTF8, 0, 0);
+    }
+    (start, end)
+}
+
+fn check_string(in b: Slice[u8], inout status: Slice[u64], at: u64) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
+    let (start, end) = string_at(in b, inout status, at);
+    end
+}
+
+// Reads a string at `at`; returns its end. Writes `(8 | len << 8, offset)`
+// at `tape[n..]`.
+fn read_string(
+    in b: Slice[u8],
+    inout tape: Slice[u64],
+    inout status: Slice[u64],
+    n: u64,
+    at: u64,
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
+    let (start, end) = string_at(in b, inout status, at);
+    put(inout tape, inout status, n, VT_STRING | ((end - start) << TAG_SHIFT), start);
+    end
+}
+
+// The byte width of a scalar metadata type, 0 for a string or array, or
+// `UNKNOWN_WIDTH` for an unknown type.
+fn width(ty: u64) -> u64 {
+    if ty == VT_UINT8 || ty == VT_INT8 || ty == VT_BOOL {
+        1
+    } else if ty == VT_UINT16 || ty == VT_INT16 {
+        2
+    } else if ty == VT_UINT32 || ty == VT_INT32 || ty == VT_FLOAT32 {
+        4
+    } else if ty == VT_UINT64 || ty == VT_INT64 || ty == VT_FLOAT64 {
+        8
+    } else if ty == VT_STRING || ty == VT_ARRAY {
+        0
+    } else {
+        UNKNOWN_WIDTH
+    }
+}
+
+// Reads one non-array value of type `ty` at `at` into `tape[n..]`; returns
+// (its end, the new tape length).
+// Array elements are checked but not written (`write` false).
+fn read_item(
+    in b: Slice[u8],
+    inout tape: Slice[u64],
+    inout status: Slice[u64],
+    n: u64,
+    at: u64,
+    ty: u64,
+    write: bool,
+) -> (u64, u64) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
+    if ty == VT_STRING {
+        if !write {
+            return (check_string(in b, inout status, at), n);
+        }
+        let end = read_string(in b, inout tape, inout status, n, at);
+        return (end, n + 2);
+    }
+    let w = width(ty);
+    if w == UNKNOWN_WIDTH {
+        fail(inout status, CODE_UNKNOWN_TYPE, 0, 0);
+    }
+    let end = need(in b, inout status, at, w);
+    let v = le(in b, at, w);
+    if ty == VT_BOOL && v > 1 {
+        fail(inout status, CODE_BOOL, 0, 0);
+    }
+    if !write {
+        return (end, n);
+    }
+    (end, put(inout tape, inout status, n, ty, v))
+}
+
+// Reads one metadata value of type `ty`, arrays included.
+fn read_value(
+    in b: Slice[u8],
+    inout tape: Slice[u64],
+    inout status: Slice[u64],
+    n: u64,
+    at: u64,
+    ty: u64,
+) -> (u64, u64) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
+    if ty != VT_ARRAY {
+        return read_item(in b, inout tape, inout status, n, at, ty, true);
+    }
+    let mut i = need(in b, inout status, at, 4);
+    let elem = le(in b, at, 4);
+    let after = need(in b, inout status, i, 8);
+    let count = le(in b, i, 8);
+    i = after;
+    if count > 16777216 {
+        fail(inout status, CODE_ARRAY_LIMIT, 0, 0);
+    }
+    if count > b.len() - i {
+        fail(inout status, CODE_TRUNCATED_ARRAY, 0, 0);
+    }
+    let mut m = put(inout tape, inout status, n, VT_ARRAY | (elem << TAG_SHIFT), count);
+    m = put(inout tape, inout status, m, i, 0);
+    for k in u64_zero()..count {
+        if elem == VT_ARRAY {
+            fail(inout status, CODE_NESTED_ARRAY, 0, 0);
+        }
+        let (end, next) = read_item(in b, inout tape, inout status, m, i, elem, false);
+        i = end;
+    }
+    (i, m)
+}
+
+// Records string `b[start..start + len]` in namespace `space` (0 keys, 1
+// tensor names); returns whether it was new.
+fn add_name(
+    in b: Slice[u8],
+    inout names: Slice[u64],
+    inout status: Slice[u64],
+    space: u64,
+    start: u64,
+    len: u64,
+    count: u64,
+) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
+    let slots = names.len() / 2;
+    if 2 * (count + 1) > slots {
+        fail(inout status, CODE_NAME_TABLE_FULL, 0, 0);
+    }
+    let mut h: u64 = FNV_OFFSET ^ space;
+    for i in u64_zero()..len {
+        h = (h ^ widen_u64(b[start + i])) *% FNV_PRIME;
+    }
+    let tag = ((len << 1) | space) + 1;
+    let mask = slots - 1;
+    let mut s = h & mask;
+    loop {
+        let t = names[2 * s];
+        if t == 0 {
+            names.set(2 * s, tag);
+            names.set(2 * s + 1, start);
+            return true;
+        }
+        if t == tag {
+            let o = names[2 * s + 1];
+            let mut same = true;
+            for i in u64_zero()..len {
+                if same && b[o + i] != b[start + i] {
+                    same = false;
+                }
+            }
+            if same {
+                return false;
+            }
+        }
+        s = (s + 1) & mask;
+    }
+}
+
+// GGML block geometry `(elements, bytes)`, or `(0, 0)` for an unknown type.
+pub fn geometry(ty: u64) -> (u64, u64) {
+    if ty == GGML_F32 {
+        (1, 4)
+    } else if ty == GGML_F16 || ty == GGML_I16 || ty == GGML_BF16 {
+        (1, 2)
+    } else if ty == GGML_Q4_0 {
+        (QK, 18)
+    } else if ty == GGML_Q4_1 {
+        (QK, 20)
+    } else if ty == GGML_Q5_0 {
+        (QK, 22)
+    } else if ty == GGML_Q5_1 {
+        (QK, 24)
+    } else if ty == GGML_Q8_0 {
+        (QK, 34)
+    } else if ty == GGML_Q8_1 {
+        (QK, 36)
+    } else if ty == GGML_Q2_K {
+        (QK_K, 84)
+    } else if ty == GGML_Q3_K {
+        (QK_K, 110)
+    } else if ty == GGML_Q4_K {
+        (QK_K, 144)
+    } else if ty == GGML_Q5_K {
+        (QK_K, 176)
+    } else if ty == GGML_Q6_K {
+        (QK_K, 210)
+    } else if ty == GGML_Q8_K {
+        (QK_K, 292)
+    } else if ty == GGML_I8 {
+        (1, 1)
+    } else if ty == GGML_I32 {
+        (1, 4)
+    } else if ty == GGML_I64 || ty == GGML_F64 {
+        (1, 8)
+    } else if ty == GGML_MXFP4 {
+        (QK, 17)
+    } else {
+        (0, 0)
+    }
+}
+
+// Whether `b[start..start + len]` equals `word`.
+fn same_bytes(in b: Slice[u8], start: u64, len: u64, in word: Slice[u8]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if len != word.len() {
+        return false;
+    }
+    for i in u64_zero()..len {
+        if b[start + i] != word[i] {
+            return false;
+        }
+    }
+    true
+}
+
+// Ascending heapsort of the `(start, end)` pairs in `s[base..base + 2 * n]` by start.
+fn sift_pairs(inout s: Slice[u64], base: u64, root: u64, n: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut r = root;
+    loop {
+        let c = 2 * r + 1;
+        if c >= n {
+            break;
+        }
+        let mut m = c;
+        if c + 1 < n && s[base + 2 * (c + 1)] > s[base + 2 * c] {
+            m = c + 1;
+        }
+        if s[base + 2 * r] >= s[base + 2 * m] {
+            break;
+        }
+        let a0 = s[base + 2 * r];
+        let a1 = s[base + 2 * r + 1];
+        let b0 = s[base + 2 * m];
+        let b1 = s[base + 2 * m + 1];
+        s.set(base + 2 * r, b0);
+        s.set(base + 2 * r + 1, b1);
+        s.set(base + 2 * m, a0);
+        s.set(base + 2 * m + 1, a1);
+        r = m;
+    }
+}
+
+pub fn sort_pairs(inout s: Slice[u64], base: u64, n: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut i = n / 2;
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = i - 1;
+        sift_pairs(inout s, base, i, n);
+    }
+    let mut end = n;
+    loop {
+        if end < 2 {
+            break;
+        }
+        end = end - 1;
+        let a0 = s[base];
+        let a1 = s[base + 1];
+        let b0 = s[base + 2 * end];
+        let b1 = s[base + 2 * end + 1];
+        s.set(base, b0);
+        s.set(base + 1, b1);
+        s.set(base + 2 * end, a0);
+        s.set(base + 2 * end + 1, a1);
+        sift_pairs(inout s, base, 0, end);
+    }
+}
+
+pub fn parse_gguf(
+    in b: Slice[u8],
+    in alignment_key: Slice[u8],
+    inout tape: Slice[u64],
+    inout names: Slice[u64],
+    inout status: Slice[u64],
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
+    let mut at = need(in b, inout status, 0, 4);
+    if b[0] != MAGIC_G || b[1] != MAGIC_G || b[2] != MAGIC_U || b[3] != MAGIC_F {
+        fail(inout status, CODE_NOT_GGUF, 0, 0);
+    }
+    let v_end = need(in b, inout status, at, 4);
+    let version = le(in b, at, 4);
+    at = v_end;
+    if version < 2 || version > 3 {
+        fail(inout status, CODE_VERSION, version, 0);
+    }
+    let t_end = need(in b, inout status, at, 8);
+    let tensor_count = le(in b, at, 8);
+    at = t_end;
+    let k_end = need(in b, inout status, at, 8);
+    let kv_count = le(in b, at, 8);
+    at = k_end;
+    if tensor_count > MAX_TENSORS {
+        fail(inout status, CODE_TENSOR_LIMIT, 0, 0);
+    }
+    if kv_count > MAX_METADATA {
+        fail(inout status, CODE_METADATA_LIMIT, 0, 0);
+    }
+    // The header pair is written last, once the alignment is known.
+    let mut n = put(inout tape, inout status, 0, version, 0);
+    n = put(inout tape, inout status, n, kv_count, tensor_count);
+    let mut count: u64 = 0;
+    // 0: no general.alignment; 1: a valid one; 2: an invalid one.
+    let mut alignment: u64 = DEFAULT_ALIGNMENT;
+    let mut alignment_state: u64 = 0;
+    for e in u64_zero()..kv_count {
+        let key_at = n;
+        at = read_string(in b, inout tape, inout status, n, at);
+        n = n + 2;
+        let ty_end = need(in b, inout status, at, 4);
+        let ty = le(in b, at, 4);
+        at = ty_end;
+        let value_at = n;
+        let (end, next) = read_value(in b, inout tape, inout status, n, at, ty);
+        at = end;
+        n = next;
+        let key_start = tape[key_at + 1];
+        let key_len = tape[key_at] >> TAG_SHIFT;
+        if !add_name(in b, inout names, inout status, 0, key_start, key_len, count) {
+            fail(inout status, CODE_DUPLICATE_KEY, 0, 0);
+        }
+        count = count + 1;
+        if same_bytes(in b, key_start, key_len, in alignment_key) {
+            let a = tape[value_at + 1];
+            if ty == VT_UINT32 && a > 0 && a & (a - 1) == 0 {
+                alignment = a;
+                alignment_state = 1;
+            } else {
+                alignment_state = 2;
+            }
+        }
+    }
+    if alignment_state == 2 {
+        fail(inout status, CODE_ALIGNMENT, 0, 0);
+    }
+    let infos = n;
+    for t in u64_zero()..tensor_count {
+        let name_at = n;
+        at = read_string(in b, inout tape, inout status, n, at);
+        n = n + 2;
+        let r_end = need(in b, inout status, at, 4);
+        let rank = le(in b, at, 4);
+        at = r_end;
+        if rank == 0 || rank > 4 {
+            fail(inout status, CODE_RANK, 0, 0);
+        }
+        let head = n;
+        n = put(inout tape, inout status, n, rank, 0);
+        for d in u64_zero()..rank {
+            let d_end = need(in b, inout status, at, 8);
+            let dim = le(in b, at, 8);
+            at = d_end;
+            if dim == 0 {
+                fail(inout status, CODE_ZERO_DIMENSION, 0, 0);
+            }
+            if n + 1 > tape.len() {
+                fail(inout status, CODE_TAPE_FULL, 0, 0);
+            }
+            tape.set(n, dim);
+            n = n + 1;
+        }
+        let g_end = need(in b, inout status, at, 4);
+        let ggml = le(in b, at, 4);
+        at = g_end;
+        let o_end = need(in b, inout status, at, 8);
+        let offset = le(in b, at, 8);
+        at = o_end;
+        tape.set(head + 1, ggml);
+        let name_start = tape[name_at + 1];
+        let name_len = tape[name_at] >> TAG_SHIFT;
+        if !add_name(in b, inout names, inout status, 1, name_start, name_len, count) {
+            fail(inout status, CODE_DUPLICATE_TENSOR, 0, 0);
+        }
+        count = count + 1;
+        n = put(inout tape, inout status, n, offset, 0);
+    }
+    let remainder = at % alignment;
+    let data_start = if remainder == 0 {
+        at
+    } else {
+        at + (alignment - remainder)
+    };
+    if data_start > b.len() {
+        fail(inout status, CODE_TRUNCATED, 0, 0);
+    }
+    // The tensors' `(start, end)` pairs go after the tape, at `tape[n..]`.
+    if n + 2 * tensor_count > tape.len() {
+        fail(inout status, CODE_TAPE_FULL, 0, 0);
+    }
+    // The tensors' byte ranges, checked in file order.
+    let mut i = infos;
+    for t in u64_zero()..tensor_count {
+        let rank = tape[i + 2];
+        let ggml = tape[i + 3];
+        let (block, block_bytes) = geometry(ggml);
+        if block == 0 {
+            fail(inout status, CODE_GGML_TYPE, ggml, 0);
+        }
+        let cols = tape[i + 4];
+        if cols % block != 0 {
+            fail(inout status, CODE_BLOCK_ALIGNMENT, cols, block);
+        }
+        let mut elements: u64 = 1;
+        for d in u64_zero()..rank {
+            elements = elements * tape[i + 4 + d];
+        }
+        let len = (elements / block) * block_bytes;
+        let at_offset = i + 4 + rank;
+        let offset = tape[at_offset];
+        if offset % alignment != 0 {
+            fail(inout status, CODE_MISALIGNED_TENSOR, 0, 0);
+        }
+        let start = data_start + offset;
+        let end = start + len;
+        if end > b.len() {
+            fail(inout status, CODE_OUTSIDE_FILE, 0, 0);
+        }
+        tape.set(at_offset, start);
+        tape.set(at_offset + 1, len);
+        tape.set(n + 2 * t, start);
+        tape.set(n + 2 * t + 1, end);
+        i = at_offset + 2;
+    }
+    sort_pairs(inout tape, n, tensor_count);
+    for t in u64_zero()..tensor_count {
+        if t + 1 < tensor_count && tape[n + 2 * t + 1] > tape[n + 2 * t + 2] {
+            fail(inout status, CODE_OVERLAPPING_TENSORS, 0, 0);
+        }
+    }
+    tape.set(1, alignment);
+    n
+}

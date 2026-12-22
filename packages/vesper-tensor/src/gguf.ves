@@ -1,0 +1,867 @@
+// GGUF v2/v3 reading and writing (the llama.cpp weight container), with tensor
+// offsets checked against the file. Supported tensor types for a `Matrix` are
+// F32, F16, BF16, Q4_0, Q8_0, Q4_K and MXFP4; other known GGML types are
+// bounds-checked but unsupported as matrices.
+//
+// Reading does not own the file: the caller keeps its bytes (read or mapped)
+// and lends them to each operation that reads tensor data.
+use self::{Fault};
+use self::error::{
+    BYTES_DUPLICATE_GGUF_METADATA_KEY,
+    BYTES_DUPLICATE_GGUF_TENSOR_NAME,
+    BYTES_GENERAL_ALIGNMENT,
+    BYTES_GGUF_BOOL,
+    BYTES_GGUF_STRING_IS_NOT_UTF_8,
+    BYTES_GGUF_TENSOR_DATA_OUTSIDE_THE_FILE,
+    BYTES_GGUF_TENSOR_RANK,
+    BYTES_GGUF_ZERO_DIMENSION,
+    BYTES_MISALIGNED_GGUF_TENSOR,
+    BYTES_NOT_A_GGUF_FILE,
+    BYTES_OVERLAPPING_GGUF_TENSORS,
+    BYTES_TRUNCATED_GGUF,
+    BYTES_TRUNCATED_GGUF_ARRAY,
+    BYTES_UNKNOWN_GGUF_METADATA_TYPE,
+    LIMIT_GGUF_ARRAY_LENGTH,
+    LIMIT_GGUF_METADATA_ENTRIES,
+    LIMIT_GGUF_STRING_LENGTH,
+    LIMIT_GGUF_TENSORS,
+    NOSUP_GGML_TENSOR_TYPE,
+    NOSUP_GGUF_HAS_NO_FP8_TENSOR_TYPE,
+    NOSUP_GGUF_VERSION,
+    NOSUP_NESTED_GGUF_ARRAYS,
+    SHAPE_GGUF_MATRIX_MUST_BE_2_D,
+    SHAPE_GGUF_TENSOR_BYTE_LENGTH,
+    SHAPE_GGUF_VECTOR_MUST_BE_1_D,
+    TensorError,
+};
+use self::matrix::{Matrix, WeightFormat, matrix_from_file, same_format};
+use self::num::u64_zero;
+use self::store::{
+    CODE_ALIGNMENT,
+    CODE_ARRAY_LIMIT,
+    CODE_BLOCK_ALIGNMENT,
+    CODE_BOOL,
+    CODE_DUPLICATE_KEY,
+    CODE_DUPLICATE_TENSOR,
+    CODE_GGML_TYPE,
+    CODE_METADATA_LIMIT,
+    CODE_MISALIGNED_TENSOR,
+    CODE_NAME_TABLE_FULL,
+    CODE_NESTED_ARRAY,
+    CODE_NOT_GGUF,
+    CODE_OUTSIDE_FILE,
+    CODE_OVERLAPPING_TENSORS,
+    CODE_RANK,
+    CODE_STRING_LIMIT,
+    CODE_STRING_UTF8,
+    CODE_TAPE_FULL,
+    CODE_TENSOR_LIMIT,
+    CODE_TRUNCATED_ARRAY,
+    CODE_UNKNOWN_TYPE,
+    CODE_VERSION,
+    CODE_ZERO_DIMENSION,
+    GGML_BF16,
+    GGML_F16,
+    GGML_F32,
+    GGML_MXFP4,
+    GGML_Q4_0,
+    GGML_Q4_K,
+    GGML_Q8_0,
+    TAG_SHIFT,
+    VT_ARRAY,
+    VT_BOOL,
+    VT_FLOAT32,
+    VT_FLOAT64,
+    VT_INT16,
+    VT_INT32,
+    VT_INT64,
+    VT_INT8,
+    VT_STRING,
+    VT_UINT16,
+    VT_UINT32,
+    VT_UINT64,
+    VT_UINT8,
+    geometry,
+    parse_gguf,
+};
+
+pub const DEFAULT_ALIGNMENT: u64 = 32;
+const GGUF_VERSION: u32 = 3;
+const ALIGNMENT_KEY: Str = "general.alignment";
+// Byte offsets of the header's tensor and metadata counts.
+const TENSOR_COUNT_OFFSET: u64 = 8;
+const METADATA_COUNT_OFFSET: u64 = 16;
+// The parse tape's layout (module store).
+const HEADER_WORDS: u64 = 4;
+const PAIR_WORDS: u64 = 2;
+const WORDS_PER_METADATA: u64 = 6;
+const WORDS_PER_TENSOR: u64 = 12;
+const TYPE_MASK: u64 = 255;
+const NAME_SLOT_WORDS: u64 = 2;
+const SLOTS_PER_NAME: u64 = 2;
+const STATUS_WORDS: u64 = 3;
+// The counts are not checked when the first sizes are chosen, so they are
+// capped (a corrupt count must fail with the reader's error, not a huge
+// allocation); a larger header makes the parser ask for more.
+const FIRST_ENTRIES: u64 = 4096;
+const U64_BYTES: u64 = 8;
+const U32_BYTES: u64 = 4;
+// GGUF metadata value types.
+
+// Byte strings stored one after another, each ending at `ends[i]`.
+pub struct Strings {
+    pub bytes: ChunkSeq[u8],
+    pub ends: ChunkSeq[u64],
+}
+
+pub fn strings() -> Strings {
+    Strings { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() }
+}
+
+impl Strings {
+    pub fn count(in self) -> u64 {
+        self.ends.len()
+    }
+
+    pub fn add(inout self, in s: Slice[u8]) {
+        self.bytes.extend(in s);
+        let end = self.bytes.len();
+        self.ends.push(end);
+    }
+
+    pub fn start(in self, i: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        if i == 0 { 0 } else { self.ends[i - 1] }
+    }
+
+    pub fn end(in self, i: u64) -> u64 eff [Fail[RuntimeError]] {
+        self.ends[i]
+    }
+
+    pub fn eq_at(in self, i: u64, in s: Slice[u8]) -> bool
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let from = self.start(i);
+        let to = self.end(i);
+        to - from == s.len() && self.bytes[from..to].eq(in s)
+    }
+
+    pub fn copy_at(in self, i: u64) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let from = self.start(i);
+        let to = self.end(i);
+        let mut s = ChunkSeq::with_capacity[u8](to - from);
+        s.extend(in self.bytes[from..to]);
+        s
+    }
+
+    pub fn clone_strings(in self) -> Strings {
+        let mut bytes = ChunkSeq::with_capacity[u8](self.bytes.len());
+        bytes.extend(in self.bytes.as_slice());
+        let mut ends = ChunkSeq::with_capacity[u64](self.ends.len());
+        ends.extend(in self.ends.as_slice());
+        Strings { bytes, ends }
+    }
+}
+
+// Whether the name at `a` sorts before the one at `b`, bytewise.
+fn name_less(in names: Strings, a: u64, b: u64) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let left = names.copy_at(a);
+    let right = names.copy_at(b);
+    let shorter = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    for i in u64_zero()..shorter {
+        if left[i] != right[i] {
+            return left[i] < right[i];
+        }
+    }
+    left.len() < right.len()
+}
+
+// The indices of `names` in name order. An insertion sort: these lists are
+// bounded schema and symbol tables.
+pub fn sorted_names(in names: Strings) -> ChunkSeq[u64]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in u64_zero()..names.count() {
+        order.push(i);
+        let mut at = i;
+        while at > 0 && name_less(in names, i, order[at - 1]) {
+            let earlier = order[at - 1];
+            order.set(at, earlier);
+            at = at - 1;
+        }
+        order.set(at, i);
+    }
+    order
+}
+
+// A metadata value. An array holds scalars of one type, as their
+// little-endian bits, or strings.
+pub enum MetaValue {
+    MetaU8(u8),
+    MetaI8(i8),
+    MetaU16(u16),
+    MetaI16(i16),
+    MetaU32(u32),
+    MetaI32(i32),
+    MetaF32(f32),
+    MetaBool(bool),
+    MetaString(ChunkSeq[u8]),
+    MetaU64(u64),
+    MetaI64(i64),
+    MetaF64(f64),
+    MetaWords(u64, ChunkSeq[u64]),
+    MetaStrings(Strings),
+}
+
+// The GGUF type id of a value.
+pub fn type_id(in value: MetaValue) -> u64 {
+    match value {
+        MetaU8(_) => VT_UINT8,
+        MetaI8(_) => VT_INT8,
+        MetaU16(_) => VT_UINT16,
+        MetaI16(_) => VT_INT16,
+        MetaU32(_) => VT_UINT32,
+        MetaI32(_) => VT_INT32,
+        MetaF32(_) => VT_FLOAT32,
+        MetaBool(_) => VT_BOOL,
+        MetaString(_) => VT_STRING,
+        MetaU64(_) => VT_UINT64,
+        MetaI64(_) => VT_INT64,
+        MetaF64(_) => VT_FLOAT64,
+        MetaWords(_, _) => VT_ARRAY,
+        MetaStrings(_) => VT_ARRAY,
+    }
+}
+
+// A non-negative integer value.
+pub fn as_u64(in value: MetaValue) -> Option[u64] {
+    match value {
+        MetaU8(v) => Some(widen_u64(v)),
+        MetaU16(v) => Some(widen_u64(v)),
+        MetaU32(v) => Some(widen_u64(v)),
+        MetaU64(v) => Some(v),
+        MetaI8(v) => if v >= 0 {
+            Some(wrapping_u64(widen_i64(v)))
+        } else {
+            None
+        },
+        MetaI16(v) => if v >= 0 {
+            Some(wrapping_u64(widen_i64(v)))
+        } else {
+            None
+        },
+        MetaI32(v) => if v >= 0 {
+            Some(wrapping_u64(widen_i64(v)))
+        } else {
+            None
+        },
+        MetaI64(v) => if v >= 0 { Some(wrapping_u64(v)) } else { None },
+        _ => None,
+    }
+}
+
+// A float value, a binary64 one rounded to binary32.
+pub fn as_f32(in value: MetaValue) -> Option[f32] {
+    match value {
+        MetaF32(v) => Some(v),
+        MetaF64(v) => Some(nearest_f32(v)),
+        _ => None,
+    }
+}
+
+// The metadata entries, in file order.
+pub struct Metadata {
+    pub keys: Strings,
+    pub values: ChunkSeq[MetaValue],
+}
+
+pub fn metadata() -> Metadata {
+    Metadata { keys: strings(), values: ChunkSeq::new[MetaValue]() }
+}
+
+impl Metadata {
+    pub fn add(inout self, in key: Slice[u8], sink value: MetaValue) {
+        self.keys.add(in key);
+        self.values.push(sink value);
+    }
+
+    pub fn count(in self) -> u64 {
+        self.values.len()
+    }
+
+    // The index of the first entry named `key`.
+    pub fn find(in self, in key: Slice[u8]) -> Option[u64]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        for i in u64_zero()..self.count() {
+            if self.keys.eq_at(i, in key) {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+pub struct GgufTensor {
+    pub name: ChunkSeq[u8],
+    // Outermost dimension last, as GGML orders them.
+    pub dims: ChunkSeq[u64],
+    // The GGML type id.
+    pub ty: u64,
+    // The absolute offset and length of its data in the file.
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub struct Gguf {
+    version: u64,
+    alignment: u64,
+    pub metadata: Metadata,
+    pub tensors: ChunkSeq[GgufTensor],
+}
+
+// The weight format of a GGML tensor type.
+pub fn weight_format(ty: u64) -> WeightFormat eff [Fail[TensorError]] {
+    if ty == GGML_F32 {
+        WeightFormat::WeightF32
+    } else if ty == GGML_F16 {
+        WeightFormat::WeightF16
+    } else if ty == GGML_BF16 {
+        WeightFormat::WeightBf16
+    } else if ty == GGML_Q4_0 {
+        WeightFormat::WeightQ4
+    } else if ty == GGML_Q8_0 {
+        WeightFormat::WeightQ8
+    } else if ty == GGML_Q4_K {
+        WeightFormat::WeightQ4K
+    } else if ty == GGML_MXFP4 {
+        WeightFormat::WeightMxfp4
+    } else {
+        Fail::raise(TensorError::Unsupported(NOSUP_GGML_TENSOR_TYPE, ty))
+    }
+}
+
+// The GGML tensor type of a weight format; GGUF has none for FP8.
+pub fn ggml_type(format: WeightFormat) -> u64 eff [Fail[TensorError]] {
+    match format {
+        WeightF32 => GGML_F32,
+        WeightF16 => GGML_F16,
+        WeightBf16 => GGML_BF16,
+        WeightQ4 => GGML_Q4_0,
+        WeightQ8 => GGML_Q8_0,
+        WeightQ4K => GGML_Q4_K,
+        WeightMxfp4 => GGML_MXFP4,
+        WeightE4M3 => Fail::raise(TensorError::Unsupported(NOSUP_GGUF_HAS_NO_FP8_TENSOR_TYPE, 0)),
+        WeightE5M2 => Fail::raise(TensorError::Unsupported(NOSUP_GGUF_HAS_NO_FP8_TENSOR_TYPE, 0)),
+    }
+}
+
+fn parse_failure(code: u64, a: u64, b: u64) -> TensorError {
+    if code == CODE_NOT_GGUF {
+        return TensorError::BadBytes(BYTES_NOT_A_GGUF_FILE);
+    }
+    if code == CODE_VERSION {
+        return TensorError::Unsupported(NOSUP_GGUF_VERSION, a);
+    }
+    if code == CODE_TENSOR_LIMIT {
+        return TensorError::LimitExceeded(LIMIT_GGUF_TENSORS);
+    }
+    if code == CODE_METADATA_LIMIT {
+        return TensorError::LimitExceeded(LIMIT_GGUF_METADATA_ENTRIES);
+    }
+    if code == CODE_STRING_LIMIT {
+        return TensorError::LimitExceeded(LIMIT_GGUF_STRING_LENGTH);
+    }
+    if code == CODE_STRING_UTF8 {
+        return TensorError::BadBytes(BYTES_GGUF_STRING_IS_NOT_UTF_8);
+    }
+    if code == CODE_BOOL {
+        return TensorError::BadBytes(BYTES_GGUF_BOOL);
+    }
+    if code == CODE_NESTED_ARRAY {
+        return TensorError::Unsupported(NOSUP_NESTED_GGUF_ARRAYS, 0);
+    }
+    if code == CODE_ARRAY_LIMIT {
+        return TensorError::LimitExceeded(LIMIT_GGUF_ARRAY_LENGTH);
+    }
+    if code == CODE_TRUNCATED_ARRAY {
+        return TensorError::BadBytes(BYTES_TRUNCATED_GGUF_ARRAY);
+    }
+    if code == CODE_UNKNOWN_TYPE {
+        return TensorError::BadBytes(BYTES_UNKNOWN_GGUF_METADATA_TYPE);
+    }
+    if code == CODE_DUPLICATE_KEY {
+        return TensorError::BadBytes(BYTES_DUPLICATE_GGUF_METADATA_KEY);
+    }
+    if code == CODE_ALIGNMENT {
+        return TensorError::BadBytes(BYTES_GENERAL_ALIGNMENT);
+    }
+    if code == CODE_RANK {
+        return TensorError::BadBytes(BYTES_GGUF_TENSOR_RANK);
+    }
+    if code == CODE_ZERO_DIMENSION {
+        return TensorError::BadBytes(BYTES_GGUF_ZERO_DIMENSION);
+    }
+    if code == CODE_DUPLICATE_TENSOR {
+        return TensorError::BadBytes(BYTES_DUPLICATE_GGUF_TENSOR_NAME);
+    }
+    if code == CODE_GGML_TYPE {
+        return TensorError::Unsupported(NOSUP_GGML_TENSOR_TYPE, a);
+    }
+    if code == CODE_BLOCK_ALIGNMENT {
+        return TensorError::BlockAlignment(a, b);
+    }
+    if code == CODE_MISALIGNED_TENSOR {
+        return TensorError::BadBytes(BYTES_MISALIGNED_GGUF_TENSOR);
+    }
+    if code == CODE_OUTSIDE_FILE {
+        return TensorError::BadBytes(BYTES_GGUF_TENSOR_DATA_OUTSIDE_THE_FILE);
+    }
+    if code == CODE_OVERLAPPING_TENSORS {
+        return TensorError::BadBytes(BYTES_OVERLAPPING_GGUF_TENSORS);
+    }
+    TensorError::BadBytes(BYTES_TRUNCATED_GGUF)
+}
+
+fn zeros(n: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::with_capacity[u64](n);
+    words.resize(n, 0);
+    words
+}
+
+// The count at `at`, or 0 past the end, capped for the first allocation.
+fn first_count(in file: Slice[u8], at: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if at + U64_BYTES > file.len() {
+        return 0;
+    }
+    let count = file.read_u64_le(at);
+    let by_size = file.len() / U64_BYTES;
+    let bounded = if count < by_size { count } else { by_size };
+    if bounded < FIRST_ENTRIES {
+        bounded
+    } else {
+        FIRST_ENTRIES
+    }
+}
+
+// The parse tape of `file`, its tables grown until they fit.
+fn tape_of(in file: Slice[u8]) -> ChunkSeq[u64]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let tensors = first_count(in file, TENSOR_COUNT_OFFSET);
+    let entries = first_count(in file, METADATA_COUNT_OFFSET);
+    let wanted = SLOTS_PER_NAME * (tensors + entries) + SLOTS_PER_NAME;
+    let mut slots: u64 = 1;
+    while slots < wanted {
+        slots = slots * 2;
+    }
+    let mut words = HEADER_WORDS + WORDS_PER_METADATA * entries + WORDS_PER_TENSOR * tensors;
+    loop {
+        let mut tape = zeros(words);
+        let mut names = zeros(NAME_SLOT_WORDS * slots);
+        let mut status = zeros(STATUS_WORDS);
+        // A size in the header that does not fit a u64 is the header's fault.
+        let used = handle Fail[ArithOverflow] in {
+            handle Fail[Fault] in {
+                let n = parse_gguf(
+                    in file,
+                    in ALIGNMENT_KEY.as_bytes(),
+                    inout tape[0..words],
+                    inout names[0..names.len()],
+                    inout status[0..STATUS_WORDS],
+                );
+                Some(n)
+            } with {
+                return n => n,
+                raise(_, _) => None,
+            }
+        } with {
+            return n => n,
+            raise(_, _) => Fail::raise(TensorError::ArithmeticOverflow),
+        };
+        match used {
+            Some(n) => {
+                tape.truncate(n);
+                return tape;
+            }
+            None => {
+                let code = status[0];
+                if code == CODE_TAPE_FULL {
+                    words = words * 2;
+                } else if code == CODE_NAME_TABLE_FULL {
+                    slots = slots * 2;
+                } else {
+                    Fail::raise(parse_failure(code, status[1], status[2]));
+                }
+            }
+        }
+    }
+}
+
+fn tape_string(in file: Slice[u8], in tape: ChunkSeq[u64], at: u64) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let len = tape[at] >> TAG_SHIFT;
+    let start = tape[at + 1];
+    let mut s = ChunkSeq::with_capacity[u8](len);
+    s.extend(in file[start..start + len]);
+    s
+}
+
+fn scalar(ty: u64, bits: u64) -> MetaValue {
+    if ty == VT_UINT8 {
+        return MetaValue::MetaU8(wrapping_u8(bits));
+    }
+    if ty == VT_INT8 {
+        return MetaValue::MetaI8(wrapping_i8(bits));
+    }
+    if ty == VT_UINT16 {
+        return MetaValue::MetaU16(wrapping_u16(bits));
+    }
+    if ty == VT_INT16 {
+        return MetaValue::MetaI16(wrapping_i16(bits));
+    }
+    if ty == VT_UINT32 {
+        return MetaValue::MetaU32(wrapping_u32(bits));
+    }
+    if ty == VT_INT32 {
+        return MetaValue::MetaI32(wrapping_i32(bits));
+    }
+    if ty == VT_FLOAT32 {
+        return MetaValue::MetaF32(from_bits_f32(wrapping_u32(bits)));
+    }
+    if ty == VT_BOOL {
+        return MetaValue::MetaBool(bits == 1);
+    }
+    if ty == VT_UINT64 {
+        return MetaValue::MetaU64(bits);
+    }
+    if ty == VT_INT64 {
+        return MetaValue::MetaI64(wrapping_i64(bits));
+    }
+    MetaValue::MetaF64(from_bits_f64(bits))
+}
+
+// The bytes of one scalar of type `ty`.
+pub fn scalar_width(ty: u64) -> u64 {
+    if ty == VT_UINT8 || ty == VT_INT8 || ty == VT_BOOL {
+        1
+    } else if ty == VT_UINT16 || ty == VT_INT16 {
+        2
+    } else if ty == VT_UINT32 || ty == VT_INT32 || ty == VT_FLOAT32 {
+        4
+    } else {
+        U64_BYTES
+    }
+}
+
+fn read_scalar(in file: Slice[u8], at: u64, width: u64) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut bits: u64 = 0;
+    for i in u64_zero()..width {
+        bits = bits | bit_shl(widen_u64(file[at + i]), 8 *% i);
+    }
+    bits
+}
+
+// The elements of an array, which the parser checked, from the file.
+fn array_value(in file: Slice[u8], ty: u64, count: u64, from: u64) -> MetaValue
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at = from;
+    if ty == VT_STRING {
+        let mut items = strings();
+        for _i in u64_zero()..count {
+            let len = file.read_u64_le(at);
+            items.add(in file[at + U64_BYTES..at + U64_BYTES + len]);
+            at = at + U64_BYTES + len;
+        }
+        return MetaValue::MetaStrings(items);
+    }
+    let width = scalar_width(ty);
+    let mut items = ChunkSeq::with_capacity[u64](count);
+    for _i in u64_zero()..count {
+        items.push(read_scalar(in file, at, width));
+        at = at + width;
+    }
+    MetaValue::MetaWords(ty, items)
+}
+
+// Parses the header of the GGUF file `file`.
+pub fn parse(in file: Slice[u8]) -> Gguf
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let tape = tape_of(in file);
+    let version = tape[0];
+    let alignment = tape[1];
+    let kv_count = tape[2];
+    let tensor_count = tape[3];
+    let mut at = HEADER_WORDS;
+    let mut entries = metadata();
+    for _i in u64_zero()..kv_count {
+        let key = tape_string(in file, in tape, at);
+        at = at + PAIR_WORDS;
+        let tag = tape[at];
+        let payload = tape[at + 1];
+        let ty = tag & TYPE_MASK;
+        let value = if ty == VT_ARRAY {
+            // The array's pair is followed by `(offset of its first element, 0)`.
+            let from = tape[at + PAIR_WORDS];
+            at = at + PAIR_WORDS;
+            array_value(in file, tag >> TAG_SHIFT, payload, from)
+        } else if ty == VT_STRING {
+            MetaValue::MetaString(tape_string(in file, in tape, at))
+        } else {
+            scalar(ty, payload)
+        };
+        at = at + PAIR_WORDS;
+        entries.add(in key.as_slice(), sink value);
+    }
+    let mut tensors = ChunkSeq::new[GgufTensor]();
+    for _i in u64_zero()..tensor_count {
+        let name = tape_string(in file, in tape, at);
+        let rank = tape[at + PAIR_WORDS];
+        let ty = tape[at + PAIR_WORDS + 1];
+        let first_dim = at + 2 * PAIR_WORDS;
+        let mut dims = ChunkSeq::with_capacity[u64](rank);
+        dims.extend(in tape[first_dim..first_dim + rank]);
+        at = first_dim + rank;
+        let offset = tape[at];
+        let len = tape[at + 1];
+        at = at + PAIR_WORDS;
+        tensors.push(GgufTensor { name, dims, ty, offset, len });
+    }
+    Gguf { version, alignment, metadata: entries, tensors }
+}
+
+impl Gguf {
+    pub fn version(in self) -> u64 {
+        self.version
+    }
+
+    pub fn alignment(in self) -> u64 {
+        self.alignment
+    }
+
+    // The index of the tensor named `name`.
+    pub fn tensor(in self, in name: Slice[u8]) -> Option[u64] eff [Fail[RuntimeError]] {
+        for i in 0..self.tensors.len() {
+            match self.tensors.try_get(i) {
+                Some(t) => {
+                    if t.name.as_slice().eq(in name) {
+                        return Some(i);
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    fn missing(in self, in name: Slice[u8]) -> TensorError {
+        let mut copy = ChunkSeq::with_capacity[u8](name.len());
+        copy.extend(in name);
+        TensorError::MissingTensor(copy)
+    }
+
+    // The 2-D tensor `name` as a matrix over `file`.
+    pub fn matrix(in self, in file: Slice[u8], in name: Slice[u8]) -> Matrix
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let found = self.tensor(in name);
+        let at = match found {
+            Some(i) => i,
+            None => Fail::raise(self.missing(in name)),
+        };
+        match self.tensors.try_get(at) {
+            Some(t) => {
+                if t.dims.len() != 2 {
+                    Fail::raise(TensorError::BadShape(SHAPE_GGUF_MATRIX_MUST_BE_2_D));
+                }
+                matrix_from_file(
+                    weight_format(t.ty),
+                    t.dims[1],
+                    t.dims[0],
+                    in file,
+                    t.offset,
+                    t.len,
+                    1.0,
+                )
+            }
+            None => Fail::raise(self.missing(in name)),
+        }
+    }
+
+    // The 1-D tensor `name` as FP32 values.
+    pub fn vector(in self, in file: Slice[u8], in name: Slice[u8]) -> ChunkSeq[f32]
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let found = self.tensor(in name);
+        let at = match found {
+            Some(i) => i,
+            None => Fail::raise(self.missing(in name)),
+        };
+        match self.tensors.try_get(at) {
+            Some(t) => {
+                if t.dims.len() != 1 {
+                    Fail::raise(TensorError::BadShape(SHAPE_GGUF_VECTOR_MUST_BE_1_D));
+                }
+                let m = matrix_from_file(
+                    weight_format(t.ty),
+                    1,
+                    t.dims[0],
+                    in file,
+                    t.offset,
+                    t.len,
+                    1.0,
+                );
+                m.to_f32(in file)
+            }
+            None => Fail::raise(self.missing(in name)),
+        }
+    }
+}
+
+// A tensor to write.
+pub struct TensorData {
+    pub name: ChunkSeq[u8],
+    pub dims: ChunkSeq[u64],
+    pub ty: u64,
+    pub bytes: ChunkSeq[u8],
+}
+
+fn put_le(inout r#out: ChunkSeq[u8], bits: u64, width: u64) eff [Fail[ArithOverflow]] {
+    for i in u64_zero()..width {
+        r#out.push(wrapping_u8(bit_shr(bits, 8 *% i)));
+    }
+}
+
+fn put_string(inout r#out: ChunkSeq[u8], in s: Slice[u8]) eff [Fail[ArithOverflow]] {
+    put_le(inout r#out, s.len(), U64_BYTES);
+    r#out.extend(in s);
+}
+
+fn put_value(inout r#out: ChunkSeq[u8], in value: MetaValue)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    match value {
+        MetaU8(x) => r#out.push(x),
+        MetaI8(x) => r#out.push(wrapping_u8(x)),
+        MetaU16(x) => put_le(inout r#out, widen_u64(x), 2),
+        MetaI16(x) => put_le(inout r#out, widen_u64(wrapping_u16(x)), 2),
+        MetaU32(x) => put_le(inout r#out, widen_u64(x), U32_BYTES),
+        MetaI32(x) => put_le(inout r#out, widen_u64(wrapping_u32(x)), U32_BYTES),
+        MetaF32(x) => put_le(inout r#out, widen_u64(to_bits_f32(x)), U32_BYTES),
+        MetaBool(x) => r#out.push(if x { 1 } else { 0 }),
+        MetaString(s) => put_string(inout r#out, in s.as_slice()),
+        MetaU64(x) => put_le(inout r#out, x, U64_BYTES),
+        MetaI64(x) => put_le(inout r#out, wrapping_u64(x), U64_BYTES),
+        MetaF64(x) => put_le(inout r#out, to_bits_f64(x), U64_BYTES),
+        MetaWords(ty, items) => {
+            put_le(inout r#out, ty, U32_BYTES);
+            put_le(inout r#out, items.len(), U64_BYTES);
+            let width = scalar_width(ty);
+            for i in 0..items.len() {
+                put_le(inout r#out, items[i], width);
+            }
+        }
+        MetaStrings(items) => {
+            put_le(inout r#out, VT_STRING, U32_BYTES);
+            put_le(inout r#out, items.count(), U64_BYTES);
+            for i in u64_zero()..items.count() {
+                let from = items.start(i);
+                let to = items.end(i);
+                put_string(inout r#out, in items.bytes[from..to]);
+            }
+        }
+    }
+}
+
+// The alignment `entries` asks for: `general.alignment`, a u32 power of two,
+// or the default.
+pub fn alignment_of(in entries: Metadata) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let at = match entries.find(in ALIGNMENT_KEY.as_bytes()) {
+        Some(i) => i,
+        None => return DEFAULT_ALIGNMENT,
+    };
+    match entries.values.try_get(at) {
+        Some(v) => match v {
+            MetaU32(a) => {
+                if a == 0 || (a & (a - 1)) != 0 {
+                    Fail::raise(TensorError::BadBytes(BYTES_GENERAL_ALIGNMENT));
+                }
+                widen_u64(a)
+            }
+            _ => Fail::raise(TensorError::BadBytes(BYTES_GENERAL_ALIGNMENT)),
+        },
+        None => DEFAULT_ALIGNMENT,
+    }
+}
+
+fn next_multiple(n: u64, of: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let rest = n % of;
+    if rest == 0 { n } else { n + (of - rest) }
+}
+
+// A GGUF v3 file of `entries` and `tensors`.
+pub fn write(in entries: Metadata, in tensors: ChunkSeq[TensorData]) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let alignment = alignment_of(in entries);
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "GGUF".as_bytes());
+    put_le(inout r#out, widen_u64(GGUF_VERSION), U32_BYTES);
+    put_le(inout r#out, tensors.len(), U64_BYTES);
+    put_le(inout r#out, entries.count(), U64_BYTES);
+    for i in u64_zero()..entries.count() {
+        let from = entries.keys.start(i);
+        let to = entries.keys.end(i);
+        put_string(inout r#out, in entries.keys.bytes[from..to]);
+        match entries.values.try_get(i) {
+            Some(v) => {
+                put_le(inout r#out, type_id(in v), U32_BYTES);
+                put_value(inout r#out, in v);
+            }
+            None => {}
+        }
+    }
+    let mut offset: u64 = 0;
+    let mut offsets = ChunkSeq::with_capacity[u64](tensors.len());
+    for i in 0..tensors.len() {
+        match tensors.try_get(i) {
+            Some(t) => {
+                let (block, block_bytes) = geometry(t.ty);
+                if block == 0 {
+                    Fail::raise(TensorError::Unsupported(NOSUP_GGML_TENSOR_TYPE, t.ty));
+                }
+                let mut elements: u64 = 1;
+                for d in 0..t.dims.len() {
+                    elements = elements * t.dims[d];
+                }
+                if t.dims.len() == 0
+                    || t.dims[0] % block != 0
+                    || elements / block * block_bytes != t.bytes.len()
+                {
+                    Fail::raise(TensorError::BadShape(SHAPE_GGUF_TENSOR_BYTE_LENGTH));
+                }
+                put_string(inout r#out, in t.name.as_slice());
+                put_le(inout r#out, t.dims.len(), U32_BYTES);
+                for d in 0..t.dims.len() {
+                    put_le(inout r#out, t.dims[d], U64_BYTES);
+                }
+                put_le(inout r#out, t.ty, U32_BYTES);
+                put_le(inout r#out, offset, U64_BYTES);
+                offsets.push(offset);
+                offset = next_multiple(offset + t.bytes.len(), alignment);
+            }
+            None => {}
+        }
+    }
+    r#out.resize(next_multiple(r#out.len(), alignment), 0);
+    let data_start = r#out.len();
+    for i in 0..tensors.len() {
+        match tensors.try_get(i) {
+            Some(t) => {
+                r#out.resize(data_start + offsets[i], 0);
+                r#out.extend(in t.bytes.as_slice());
+            }
+            None => {}
+        }
+    }
+    r#out
+}

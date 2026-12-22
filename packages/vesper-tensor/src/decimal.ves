@@ -1,0 +1,398 @@
+// FP32 values as decimal text, for the hyperparameters safetensors metadata
+// carries: correctly rounded parsing, and the shortest text that parses back
+// to the same value. Both compare exactly, with arbitrary-precision integers.
+use self::num::{u64_zero};
+
+// Limbs of a big integer hold 32 bits each, least significant first.
+const LIMB_BITS: u64 = 32;
+const LIMB_MASK: u64 = 4294967295;
+const DECIMAL: u64 = 10;
+// The significant digits kept; any later nonzero digit is summarized by one
+// more digit, which keeps every comparison with a halfway point exact.
+const MAX_DIGITS: u64 = 200;
+// Decimal exponents beyond these give infinity or zero for any digits kept.
+const HUGE_EXPONENT: i64 = 250;
+const TINY_EXPONENT: i64 = -300;
+const EXPONENT_CAP: i64 = 100000;
+// Binary32 fields: the fraction width, the exponent bias with that width, the
+// scale of subnormals, and the largest finite and infinite patterns.
+const FRACTION_BITS: u32 = 23;
+const FRACTION_MASK: u32 = 8388607;
+const HIDDEN_BIT: u64 = 8388608;
+const EXPONENT_BIAS: i64 = 150;
+const SUBNORMAL_EXPONENT: i64 = -149;
+const MAX_FINITE_BITS: u64 = 2139095039;
+const INFINITY_BITS: u32 = 2139095040;
+const NAN_BITS: u32 = 2143289344;
+const SIGN_BIT: u32 = 2147483648;
+// The most significant digits a binary32 value needs to be told apart.
+const FORMAT_DIGITS: u64 = 9;
+// The powers of ten that bound every finite value.
+const SMALLEST_POWER: i64 = -46;
+const LARGEST_POWER: i64 = 39;
+// Plain notation is used when the first digit's power of ten is in `[-4, 16)`.
+const PLAIN_LOW_POWER: i64 = -4;
+const PLAIN_HIGH_POWER: i64 = 16;
+// ASCII bytes.
+const PLUS: u8 = 43;
+const MINUS: u8 = 45;
+const POINT: u8 = 46;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const UPPER_E: u8 = 69;
+const LOWER_E: u8 = 101;
+// ASCII letters differ from their lower case by this bit.
+const LOWER_BIT: u8 = 32;
+
+fn big(value: u64) -> ChunkSeq[u64] {
+    let mut limbs = ChunkSeq::new[u64]();
+    let mut rest = value;
+    while rest != 0 {
+        limbs.push(rest & LIMB_MASK);
+        rest = rest >> LIMB_BITS;
+    }
+    limbs
+}
+
+// `n = n * factor + carry`, for `factor` and `carry` below `2^31`.
+fn scale_add(inout n: ChunkSeq[u64], factor: u64, carry: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut c = carry;
+    for i in 0..n.len() {
+        let product = n[i] * factor + c;
+        n.set(i, product & LIMB_MASK);
+        c = product >> LIMB_BITS;
+    }
+    while c != 0 {
+        n.push(c & LIMB_MASK);
+        c = c >> LIMB_BITS;
+    }
+}
+
+fn times_power(inout n: ChunkSeq[u64], base: u64, exponent: i64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut left = exponent;
+    while left > 0 {
+        scale_add(inout n, base, 0);
+        left = left - 1;
+    }
+}
+
+fn limb(in n: ChunkSeq[u64], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    if i < n.len() { n[i] } else { 0 }
+}
+
+// -1, 0 or 1 as `a` is below, equal to or above `b`.
+fn compare(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> i32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut i = if a.len() > b.len() { a.len() } else { b.len() };
+    while i > 0 {
+        i = i - 1;
+        let x = limb(in a, i);
+        let y = limb(in b, i);
+        if x < y {
+            return -1;
+        }
+        if x > y {
+            return 1;
+        }
+    }
+    0
+}
+
+// Compares `digits * 10^ten` with `mantissa * 2^two`.
+fn order(in digits: ChunkSeq[u64], ten: i64, mantissa: u64, two: i64) -> i32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut left = ChunkSeq::with_capacity[u64](digits.len());
+    left.extend(in digits.as_slice());
+    let mut right = big(mantissa);
+    if ten >= 0 {
+        times_power(inout left, DECIMAL, ten);
+    } else {
+        times_power(inout right, DECIMAL, -ten);
+    }
+    if two >= 0 {
+        times_power(inout right, 2, two);
+    } else {
+        times_power(inout left, 2, -two);
+    }
+    compare(in left, in right)
+}
+
+// The value of the finite binary32 pattern `bits` as `mantissa * 2^two`.
+fn mantissa_of(bits: u32) -> u64 {
+    let fraction = widen_u64(bits & FRACTION_MASK);
+    if (bits >> FRACTION_BITS) == 0 {
+        fraction
+    } else {
+        fraction | HIDDEN_BIT
+    }
+}
+
+fn power_of(bits: u32) -> i64 eff [Fail[ArithOverflow]] {
+    let exponent = wrapping_i64(widen_u64(bits >> FRACTION_BITS));
+    if exponent == 0 {
+        SUBNORMAL_EXPONENT
+    } else {
+        exponent - EXPONENT_BIAS
+    }
+}
+
+// The binary32 pattern nearest to `digits * 10^ten` (ties to even).
+fn nearest(in digits: ChunkSeq[u64], ten: i64) -> u32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if digits.len() == 0 || ten < TINY_EXPONENT {
+        return 0;
+    }
+    if ten > HUGE_EXPONENT {
+        return INFINITY_BITS;
+    }
+    // The smallest pattern whose upper halfway point is not below the value.
+    let mut low: u64 = 0;
+    let mut high: u64 = MAX_FINITE_BITS + 1;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let bits = wrapping_u32(mid);
+        if order(in digits, ten, 2 * mantissa_of(bits) + 1, power_of(bits) - 1) <= 0 {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    if low > MAX_FINITE_BITS {
+        return INFINITY_BITS;
+    }
+    let bits = wrapping_u32(low);
+    let tie = order(in digits, ten, 2 * mantissa_of(bits) + 1, power_of(bits) - 1) == 0;
+    if tie && (bits & 1) == 1 {
+        bits + 1
+    } else {
+        bits
+    }
+}
+
+// Whether `text` from `from` on is `word`, ignoring ASCII case.
+fn is_word(in text: Slice[u8], from: u64, in word: Slice[u8]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if text.len() - from != word.len() {
+        return false;
+    }
+    for i in u64_zero()..word.len() {
+        if (text[from + i] | LOWER_BIT) != word[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= DIGIT_0 && c <= DIGIT_9
+}
+
+// Parses `[+-](digits[.digits][(e|E)[+-]digits]|inf|infinity|nan)`, with at
+// least one digit before the exponent, rounding to the nearest binary32 value.
+pub fn parse_f32(in text: Slice[u8]) -> Option[f32] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let len = text.len();
+    let mut at: u64 = 0;
+    let mut sign: u32 = 0;
+    if at < len && (text[at] == PLUS || text[at] == MINUS) {
+        if text[at] == MINUS {
+            sign = SIGN_BIT;
+        }
+        at = at + 1;
+    }
+    if is_word(in text, at, in "inf".as_bytes()) || is_word(in text, at, in "infinity".as_bytes()) {
+        return Some(from_bits_f32(sign | INFINITY_BITS));
+    }
+    if is_word(in text, at, in "nan".as_bytes()) {
+        return Some(from_bits_f32(sign | NAN_BITS));
+    }
+    let mut digits = ChunkSeq::new[u64]();
+    let mut kept: u64 = 0;
+    let mut dropped = false;
+    let mut ten: i64 = 0;
+    let mut seen = false;
+    let mut fraction = false;
+    while at < len {
+        let c = text[at];
+        if is_digit(c) {
+            seen = true;
+            let digit = widen_u64(c - DIGIT_0);
+            if kept == 0 && digit == 0 {
+                if fraction && ten > -EXPONENT_CAP {
+                    ten = ten - 1;
+                }
+            } else if kept < MAX_DIGITS {
+                scale_add(inout digits, DECIMAL, digit);
+                kept = kept + 1;
+                if fraction {
+                    ten = ten - 1;
+                }
+            } else {
+                dropped = dropped || digit != 0;
+                if !fraction && ten < EXPONENT_CAP {
+                    ten = ten + 1;
+                }
+            }
+        } else if c == POINT && !fraction {
+            fraction = true;
+        } else {
+            break;
+        }
+        at = at + 1;
+    }
+    if !seen {
+        return None;
+    }
+    if at < len && (text[at] == LOWER_E || text[at] == UPPER_E) {
+        at = at + 1;
+        let mut negative = false;
+        if at < len && (text[at] == PLUS || text[at] == MINUS) {
+            negative = text[at] == MINUS;
+            at = at + 1;
+        }
+        let mut exponent: i64 = 0;
+        let first = at;
+        while at < len && is_digit(text[at]) {
+            if exponent < EXPONENT_CAP {
+                exponent = exponent * 10 + wrapping_i64(widen_u64(text[at] - DIGIT_0));
+            }
+            at = at + 1;
+        }
+        if at == first {
+            return None;
+        }
+        ten = if negative {
+            ten - exponent
+        } else {
+            ten + exponent
+        };
+    }
+    if at != len {
+        return None;
+    }
+    if dropped {
+        scale_add(inout digits, DECIMAL, 1);
+        ten = ten - 1;
+    }
+    Some(from_bits_f32(sign | nearest(in digits, ten)))
+}
+
+fn put_digits(inout r#out: ChunkSeq[u8], value: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut reversed = ChunkSeq::new[u8]();
+    let mut rest = value;
+    loop {
+        reversed.push(DIGIT_0 + wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+        if rest == 0 {
+            break;
+        }
+    }
+    let n = reversed.len();
+    for i in u64_zero()..n {
+        r#out.push(reversed[n - 1 - i]);
+    }
+}
+
+// Appends the shortest decimal that parses back to `value`, as `10000.0` or
+// `1e-5`.
+pub fn format_f32(value: f32, inout r#out: ChunkSeq[u8])
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let all = to_bits_f32(value);
+    let bits = all & ~SIGN_BIT;
+    if bits > INFINITY_BITS {
+        r#out.extend(in "NaN".as_bytes());
+        return;
+    }
+    if all != bits {
+        r#out.push(MINUS);
+    }
+    if bits == INFINITY_BITS {
+        r#out.extend(in "inf".as_bytes());
+        return;
+    }
+    if bits == 0 {
+        r#out.extend(in "0.0".as_bytes());
+        return;
+    }
+    let mantissa = mantissa_of(bits);
+    let two = power_of(bits);
+    let one = big(1);
+    // The power of ten of the first significant digit.
+    let mut power = SMALLEST_POWER;
+    while power < LARGEST_POWER && order(in one, power + 1, mantissa, two) <= 0 {
+        power = power + 1;
+    }
+    let mut digits: u64 = 0;
+    let mut ten: i64 = 0;
+    let mut limit: u64 = 1;
+    for count in u64_zero()..FORMAT_DIGITS {
+        limit = limit * DECIMAL;
+        ten = power - wrapping_i64(count);
+        // The largest `count + 1`-digit prefix not above the value.
+        let mut low = limit / DECIMAL;
+        let mut high = limit - 1;
+        while low < high {
+            let mid = low + (high - low + 1) / 2;
+            if order(in big(mid), ten, mantissa, two) <= 0 {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let below = nearest(in big(low), ten) == bits;
+        let above = nearest(in big(low + 1), ten) == bits;
+        if below && above {
+            let half = order(in big(2 * low + 1), ten, 2 * mantissa, two);
+            digits = if half <= 0 { low + 1 } else { low };
+            break;
+        }
+        if below {
+            digits = low;
+            break;
+        }
+        if above {
+            digits = low + 1;
+            break;
+        }
+    }
+    while digits != 0 && digits % DECIMAL == 0 {
+        digits = digits / DECIMAL;
+        ten = ten + 1;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    put_digits(inout text, digits);
+    let length = wrapping_i64(text.len());
+    let first = ten + length - 1;
+    if first < PLAIN_LOW_POWER || first >= PLAIN_HIGH_POWER {
+        r#out.push(text[0]);
+        if text.len() > 1 {
+            r#out.push(POINT);
+            r#out.extend(in text[1..text.len()]);
+        }
+        r#out.push(LOWER_E);
+        if first < 0 {
+            r#out.push(MINUS);
+            put_digits(inout r#out, wrapping_u64(-first));
+        } else {
+            put_digits(inout r#out, wrapping_u64(first));
+        }
+    } else if ten >= 0 {
+        r#out.extend(in text.as_slice());
+        for _i in u64_zero()..wrapping_u64(ten) {
+            r#out.push(DIGIT_0);
+        }
+        r#out.extend(in ".0".as_bytes());
+    } else if first >= 0 {
+        let whole = wrapping_u64(first + 1);
+        r#out.extend(in text[0..whole]);
+        r#out.push(POINT);
+        r#out.extend(in text[whole..text.len()]);
+    } else {
+        r#out.extend(in "0.".as_bytes());
+        for _i in u64_zero()..wrapping_u64(-first - 1) {
+            r#out.push(DIGIT_0);
+        }
+        r#out.extend(in text.as_slice());
+    }
+}

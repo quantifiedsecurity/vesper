@@ -1,0 +1,1723 @@
+// Replays data/tensor.calls: each recorded call is made again with its recorded arguments, and the
+// result (or the error) must be the recorded one, word for word. A recorded f32 is its bit pattern.
+// The exit status is the verdict.
+use @vesper/tensor::{
+    Fault,
+    decode_bf16,
+    decode_piece,
+    dequantize_q4_0_block,
+    e8m0_half,
+    encode_bf16,
+    encode_fp16,
+    finite_payload,
+    fp8_codes,
+    fp8_decode,
+    fp8_encode,
+    fp8_scale,
+    kv_append,
+    kv_begin,
+    kv_checkpoint,
+    kv_layout,
+    kv_len,
+    kv_read,
+    kv_read_page,
+    kv_release,
+    kv_rollback,
+    kv_stats,
+    parse_gguf,
+    parse_json,
+    quantize_mxfp4,
+    quantize_q4_0,
+    quantize_q4_k,
+    quantize_q8_0,
+    safetensors_header_bounds,
+    safetensors_padded_header_len,
+    shape_gqa_ratio,
+    shape_normalize,
+};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_bytes,
+    decode_word,
+    index,
+    matches,
+    name,
+    push_bytes,
+    push_word,
+    push_words,
+    words_arg,
+};
+use @vesper/tensor::attention::attend_tables;
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::matrix::Kernel;
+use @vesper/tensor::ops::{
+    argmax as ops_argmax,
+    rms_norm as ops_rms_norm,
+    silu as ops_silu,
+    softmax as ops_softmax,
+    swiglu as ops_swiglu,
+};
+
+const FN_ARGMAX: Str = "argmax";
+const FN_SWIGLU: Str = "swiglu";
+const FN_SOFTMAX: Str = "softmax";
+const FN_SILU: Str = "silu";
+const FN_ATTEND: Str = "attend";
+const FN_DECODE_BF16: Str = "decode_bf16";
+const FN_DECODE_PIECE: Str = "decode_piece";
+const FN_DEQUANTIZE_Q4_0_BLOCK: Str = "dequantize_q4_0_block";
+const FN_E8M0_HALF: Str = "e8m0_half";
+const FN_ENCODE_BF16: Str = "encode_bf16";
+const FN_ENCODE_FP16: Str = "encode_fp16";
+const FN_FINITE_PAYLOAD: Str = "finite_payload";
+const FN_FP8_CODES: Str = "fp8_codes";
+const FN_FP8_DECODE: Str = "fp8_decode";
+const FN_FP8_ENCODE: Str = "fp8_encode";
+const FN_FP8_SCALE: Str = "fp8_scale";
+const FN_KV_APPEND: Str = "kv_append";
+const FN_KV_BEGIN: Str = "kv_begin";
+const FN_KV_CHECKPOINT: Str = "kv_checkpoint";
+const FN_KV_LAYOUT: Str = "kv_layout";
+const FN_KV_LEN: Str = "kv_len";
+const FN_KV_READ: Str = "kv_read";
+const FN_KV_READ_PAGE: Str = "kv_read_page";
+const FN_KV_RELEASE: Str = "kv_release";
+const FN_KV_ROLLBACK: Str = "kv_rollback";
+const FN_KV_STATS: Str = "kv_stats";
+const FN_PARSE_GGUF: Str = "parse_gguf";
+const FN_PARSE_JSON: Str = "parse_json";
+const FN_QUANTIZE_MXFP4: Str = "quantize_mxfp4";
+const FN_QUANTIZE_Q4_0: Str = "quantize_q4_0";
+const FN_QUANTIZE_Q4_K: Str = "quantize_q4_k";
+const FN_QUANTIZE_Q8_0: Str = "quantize_q8_0";
+const FN_RMS_NORM: Str = "rms_norm";
+const FN_SAFETENSORS_HEADER_BOUNDS: Str = "safetensors_header_bounds";
+const FN_SAFETENSORS_PADDED_HEADER_LEN: Str = "safetensors_padded_header_len";
+const FN_SHAPE_GQA_RATIO: Str = "shape_gqa_ratio";
+const FN_SHAPE_NORMALIZE: Str = "shape_normalize";
+// Recorded: 12 calls of attend.
+const LEAST_ATTEND: u64 = 6;
+// Recorded: 21 calls of silu.
+const LEAST_SILU: u64 = 10;
+// Recorded: 37 calls of softmax.
+const LEAST_SOFTMAX: u64 = 18;
+// Recorded: 4 calls of swiglu.
+const LEAST_SWIGLU: u64 = 2;
+// Recorded: 2 calls of argmax.
+const LEAST_ARGMAX: u64 = 1;
+// Recorded: 41 calls of decode_bf16.
+const LEAST_DECODE_BF16: u64 = 20;
+// Recorded: 42 calls of decode_piece.
+const LEAST_DECODE_PIECE: u64 = 21;
+// Recorded: 1 calls of dequantize_q4_0_block.
+const LEAST_DEQUANTIZE_Q4_0_BLOCK: u64 = 1;
+// Recorded: 3 calls of e8m0_half.
+const LEAST_E8M0_HALF: u64 = 1;
+// Recorded: 41 calls of encode_bf16.
+const LEAST_ENCODE_BF16: u64 = 20;
+// Recorded: 42 calls of encode_fp16.
+const LEAST_ENCODE_FP16: u64 = 21;
+// Recorded: 42 calls of finite_payload.
+const LEAST_FINITE_PAYLOAD: u64 = 21;
+// Recorded: 3 calls of fp8_codes.
+const LEAST_FP8_CODES: u64 = 1;
+// Recorded: 40 calls of fp8_decode.
+const LEAST_FP8_DECODE: u64 = 20;
+// Recorded: 41 calls of fp8_encode.
+const LEAST_FP8_ENCODE: u64 = 20;
+// Recorded: 3 calls of fp8_scale.
+const LEAST_FP8_SCALE: u64 = 1;
+// Recorded: 40 calls of kv_append.
+const LEAST_KV_APPEND: u64 = 20;
+// Recorded: 41 calls of kv_begin.
+const LEAST_KV_BEGIN: u64 = 20;
+// Recorded: 41 calls of kv_checkpoint.
+const LEAST_KV_CHECKPOINT: u64 = 20;
+// Recorded: 21 calls of kv_layout.
+const LEAST_KV_LAYOUT: u64 = 10;
+// Recorded: 41 calls of kv_len.
+const LEAST_KV_LEN: u64 = 20;
+// Recorded: 42 calls of kv_read.
+const LEAST_KV_READ: u64 = 21;
+// Recorded: 10 calls of kv_read_page.
+const LEAST_KV_READ_PAGE: u64 = 5;
+// Recorded: 13 calls of kv_release.
+const LEAST_KV_RELEASE: u64 = 6;
+// Recorded: 5 calls of kv_rollback.
+const LEAST_KV_ROLLBACK: u64 = 2;
+// Recorded: 41 calls of kv_stats.
+const LEAST_KV_STATS: u64 = 20;
+// Recorded: 43 calls of parse_gguf.
+const LEAST_PARSE_GGUF: u64 = 21;
+// Recorded: 31 calls of parse_json.
+const LEAST_PARSE_JSON: u64 = 15;
+// Recorded: 2 calls of quantize_mxfp4.
+const LEAST_QUANTIZE_MXFP4: u64 = 1;
+// Recorded: 8 calls of quantize_q4_0.
+const LEAST_QUANTIZE_Q4_0: u64 = 4;
+// Recorded: 1 calls of quantize_q4_k.
+const LEAST_QUANTIZE_Q4_K: u64 = 1;
+// Recorded: 7 calls of quantize_q8_0.
+const LEAST_QUANTIZE_Q8_0: u64 = 3;
+// Recorded: 7 calls of rms_norm.
+const LEAST_RMS_NORM: u64 = 3;
+// Recorded: 42 calls of safetensors_header_bounds.
+const LEAST_SAFETENSORS_HEADER_BOUNDS: u64 = 21;
+// Recorded: 1 calls of safetensors_padded_header_len.
+const LEAST_SAFETENSORS_PADDED_HEADER_LEN: u64 = 1;
+// Recorded: 41 calls of shape_gqa_ratio.
+const LEAST_SHAPE_GQA_RATIO: u64 = 20;
+// Recorded: 41 calls of shape_normalize.
+const LEAST_SHAPE_NORMALIZE: u64 = 20;
+
+fn golden() -> Str {
+    include_str("data/tensor.calls")
+}
+
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn next_word(in w: Slice[u64], inout at: u64) -> u64 {
+    let v = word_at(in w, at);
+    at = wrapping_add(at, 1);
+    v
+}
+
+// The position of a plain row's first argument: its name is the row's own first token.
+const ARG_FIRST_PLAIN: u64 = 0;
+
+// A separator between the tokens of a result.
+const TOKEN_SEPARATOR: u8 = 32;
+
+fn push_separator(inout got: ChunkSeq[u8]) {
+    if got.len() != 0 {
+        got.push(TOKEN_SEPARATOR);
+    }
+}
+
+fn next_u32(in w: Slice[u64], inout at: u64) -> u32 {
+    wrapping_u32(next_word(in w, inout at))
+}
+
+fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    words_arg(in text, in ix, c, i)
+}
+
+fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn arg_bytes(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_bytes(in text[a..b])
+}
+
+const FAULT_WORDS: u64 = 1;
+
+const FAULT_SHAPE: u64 = 0;
+const FAULT_NON_FINITE: u64 = 1;
+const FAULT_LIMIT: u64 = 2;
+const FAULT_NO_SPACE_PIECE: u64 = 3;
+const FAULT_NO_BYTE_PIECE: u64 = 4;
+const FAULT_FORMAT: u64 = 5;
+
+fn next_fault(in w: Slice[u64], inout at: u64) -> Fault {
+    let start = at;
+    let tag = next_word(in w, inout at);
+    let v = if tag == FAULT_SHAPE {
+        Fault::Shape
+    } else if tag == FAULT_NON_FINITE {
+        Fault::NonFinite
+    } else if tag == FAULT_LIMIT {
+        Fault::Limit
+    } else if tag == FAULT_NO_SPACE_PIECE {
+        Fault::NoSpacePiece
+    } else if tag == FAULT_NO_BYTE_PIECE {
+        Fault::NoBytePiece
+    } else {
+        Fault::Format
+    };
+    at = wrapping_add(start, FAULT_WORDS);
+    v
+}
+
+fn push_fault(inout w: ChunkSeq[u64], v: Fault) {
+    let start = w.len();
+    match v {
+        Fault::Shape => {
+            w.push(FAULT_SHAPE);
+        },
+        Fault::NonFinite => {
+            w.push(FAULT_NON_FINITE);
+        },
+        Fault::Limit => {
+            w.push(FAULT_LIMIT);
+        },
+        Fault::NoSpacePiece => {
+            w.push(FAULT_NO_SPACE_PIECE);
+        },
+        Fault::NoBytePiece => {
+            w.push(FAULT_NO_BYTE_PIECE);
+        },
+        Fault::Format => {
+            w.push(FAULT_FORMAT);
+        },
+    }
+    let end = wrapping_add(start, FAULT_WORDS);
+    for i in w.len()..end {
+        w.push(0);
+    }
+}
+
+fn items_u32(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u32] {
+    let w = arg_words(in text, in ix, c, i);
+    let mut at: u64 = 0;
+    let mut r = ChunkSeq::new[u32]();
+    for k in 0..(w.len()) {
+        r.push(next_u32(in w.as_slice(), inout at));
+    }
+    r
+}
+
+fn put_fault(inout got: ChunkSeq[u8], v: Fault) {
+    let mut w = ChunkSeq::new[u64]();
+    push_fault(inout w, v);
+    push_word(inout got, word_at(in w.as_slice(), 0));
+}
+
+fn put_items_u32(inout got: ChunkSeq[u8], in items: Slice[u32]) {
+    let mut w = ChunkSeq::new[u64]();
+    for k in 0..items.len() {
+        match items.try_get(k) {
+            Option::Some(e) => {
+                w.push(widen_u64(e));
+            },
+            Option::None => (),
+        }
+    }
+    push_words(inout got, in w.as_slice());
+}
+
+fn try_fp8_scale(in p0: Slice[u32], p1: bool) -> Result[u32, Fault] eff [Fail[RuntimeError]] {
+    handle Fail[Fault] in {
+        Result::Ok[u32, Fault](fp8_scale(in p0, p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u32, Fault](e),
+    }
+}
+
+fn try_parse_gguf(
+    in p0: Slice[u8],
+    in p1: Slice[u8],
+    inout p2: Slice[u64],
+    inout p3: Slice[u64],
+    inout p4: Slice[u64],
+) -> Result[u64, Fault] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[Fault] in {
+        Result::Ok[u64, Fault](parse_gguf(in p0, in p1, inout p2, inout p3, inout p4))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, Fault](e),
+    }
+}
+
+fn try_quantize_mxfp4(in p0: Slice[u32], p1: u64) -> Result[ChunkSeq[u8], Fault]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[Fault] in {
+        Result::Ok[ChunkSeq[u8], Fault](quantize_mxfp4(in p0, p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], Fault](e),
+    }
+}
+
+fn try_quantize_q4_0(in p0: Slice[u32], p1: u64) -> Result[ChunkSeq[u8], Fault]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[Fault] in {
+        Result::Ok[ChunkSeq[u8], Fault](quantize_q4_0(in p0, p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], Fault](e),
+    }
+}
+
+fn try_quantize_q4_k(in p0: Slice[u32], p1: u64) -> Result[ChunkSeq[u8], Fault]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[Fault] in {
+        Result::Ok[ChunkSeq[u8], Fault](quantize_q4_k(in p0, p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], Fault](e),
+    }
+}
+
+fn try_quantize_q8_0(in p0: Slice[u32], p1: u64) -> Result[ChunkSeq[u8], Fault]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[Fault] in {
+        Result::Ok[ChunkSeq[u8], Fault](quantize_q8_0(in p0, p1))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], Fault](e),
+    }
+}
+
+fn fault_of(in error: TensorError) -> Fault {
+    match error {
+        // The recorded kernels report a bad epsilon as a non-finite input.
+        TensorError::NotFinite => Fault::NonFinite,
+        TensorError::BadEpsilon => Fault::NonFinite,
+        TensorError::BadShape(_) => Fault::Shape,
+        _ => Fault::Format,
+    }
+}
+
+fn floats_of(in words: Slice[u32]) -> ChunkSeq[f32] eff [Fail[RuntimeError]] {
+    let mut values = ChunkSeq::with_capacity[f32](words.len());
+    for i in 0..words.len() {
+        values.push(from_bits_f32(words[i]));
+    }
+    values
+}
+
+fn put_back(in values: Slice[f32], inout words: Slice[u32]) eff [Fail[RuntimeError]] {
+    for i in 0..values.len() {
+        words.set(i, to_bits_f32(values[i]));
+    }
+}
+
+fn try_argmax(in p0: Slice[u32]) -> Result[u64, Fault] eff [Fail[RuntimeError]] {
+    let values = floats_of(in p0);
+    handle Fail[TensorError] in {
+        Result::Ok[u64, Fault](ops_argmax(in values.as_slice()))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, Fault](fault_of(in e)),
+    }
+}
+
+fn try_rms_norm(
+    inout p0: Slice[u32],
+    in p1: Slice[u32],
+    in p2: Slice[u32],
+    p3: u32,
+) -> Result[Unit, Fault] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut result = floats_of(in p0);
+    let x = floats_of(in p1);
+    let weight = floats_of(in p2);
+    let n = result.len();
+    let outcome = handle Fail[TensorError] in {
+        ops_rms_norm(inout result[0..n], in x.as_slice(), in weight.as_slice(), from_bits_f32(p3));
+        Result::Ok[Unit, Fault](())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, Fault](fault_of(in e)),
+    };
+    put_back(in result.as_slice(), inout p0);
+    outcome
+}
+
+fn try_softmax(inout p0: Slice[u32]) -> Result[Unit, Fault]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut values = floats_of(in p0);
+    let n = values.len();
+    let outcome = handle Fail[TensorError] in {
+        ops_softmax(inout values[0..n]);
+        Result::Ok[Unit, Fault](())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, Fault](fault_of(in e)),
+    };
+    put_back(in values.as_slice(), inout p0);
+    outcome
+}
+
+fn try_swiglu(inout p0: Slice[u32], in p1: Slice[u32]) -> Result[Unit, Fault]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut gate = floats_of(in p0);
+    let up = floats_of(in p1);
+    let n = gate.len();
+    let outcome = handle Fail[TensorError] in {
+        ops_swiglu(inout gate[0..n], in up.as_slice());
+        Result::Ok[Unit, Fault](())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, Fault](fault_of(in e)),
+    };
+    put_back(in gate.as_slice(), inout p0);
+    outcome
+}
+
+fn check_softmax(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut a0 = items_u32(in text, in ix, c, ARG_FIRST_PLAIN);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_softmax(inout a0.as_slice_mut()) {
+        Result::Ok(_) => true,
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            false
+        },
+    };
+    push_separator(inout got);
+    put_items_u32(inout got, in a0.as_slice());
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_swiglu(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut a0 = items_u32(in text, in ix, c, ARG_FIRST_PLAIN);
+    let a1 = items_u32(in text, in ix, c, ARG_FIRST_PLAIN + 1);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_swiglu(inout a0.as_slice_mut(), in a1.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            false
+        },
+    };
+    push_separator(inout got);
+    put_items_u32(inout got, in a0.as_slice());
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_silu(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let a0 = wrapping_u32(arg_word(in text, in ix, c, ARG_FIRST_PLAIN));
+    let mut got = ChunkSeq::new[u8]();
+    push_word(inout got, widen_u64(to_bits_f32(ops_silu(from_bits_f32(a0)))));
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+// The kernel's arguments after storage and the four tables: slot, generation, the query, the score,
+// block, output and page buffers, then the shape and the schedule.
+const ATTEND_SLOT: u64 = 5;
+const ATTEND_GENERATION: u64 = 6;
+const ATTEND_QUERY: u64 = 7;
+const ATTEND_SCORES: u64 = 8;
+const ATTEND_BLOCK: u64 = 9;
+const ATTEND_OUT: u64 = 10;
+const ATTEND_PAGE: u64 = 11;
+const ATTEND_QUERY_HEADS: u64 = 12;
+const ATTEND_TOKENS: u64 = 13;
+const ATTEND_ONLINE: u64 = 14;
+const ATTEND_WORDS: u64 = 15;
+
+fn check_attend(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let storage = arg_bytes(in text, in ix, c, ARG_FIRST_PLAIN);
+    let pages = arg_words(in text, in ix, c, ARG_FIRST_PLAIN + 1);
+    let slots = arg_words(in text, in ix, c, ARG_FIRST_PLAIN + 2);
+    let leases = arg_words(in text, in ix, c, ARG_FIRST_PLAIN + 3);
+    let cfg = arg_words(in text, in ix, c, ARG_FIRST_PLAIN + 4);
+    let query_words = items_u32(in text, in ix, c, ATTEND_QUERY);
+    let mut score_words = items_u32(in text, in ix, c, ATTEND_SCORES);
+    let mut block_words = items_u32(in text, in ix, c, ATTEND_BLOCK);
+    let mut out_words = items_u32(in text, in ix, c, ATTEND_OUT);
+    let mut page = arg_words(in text, in ix, c, ATTEND_PAGE);
+    let query = floats_of(in query_words.as_slice());
+    let mut scores = floats_of(in score_words.as_slice());
+    let mut block = floats_of(in block_words.as_slice());
+    let mut r#out = floats_of(in out_words.as_slice());
+    let slot = arg_word(in text, in ix, c, ATTEND_SLOT);
+    let generation = arg_word(in text, in ix, c, ATTEND_GENERATION);
+    let query_heads = arg_word(in text, in ix, c, ATTEND_QUERY_HEADS);
+    let tokens = arg_word(in text, in ix, c, ATTEND_TOKENS);
+    let online = arg_word(in text, in ix, c, ATTEND_ONLINE) != 0;
+    let words = arg_word(in text, in ix, c, ATTEND_WORDS) != 0;
+    let score_count = scores.len();
+    let block_count = block.len();
+    let out_count = r#out.len();
+    let page_count = page.len();
+    let outcome = handle Fail[TensorError] in {
+        let code = attend_tables(
+            in storage.as_slice(),
+            in pages.as_slice(),
+            in slots.as_slice(),
+            in leases.as_slice(),
+            in cfg.as_slice(),
+            slot,
+            generation,
+            in query.as_slice(),
+            inout scores[0..score_count],
+            inout block[0..block_count],
+            inout r#out[0..out_count],
+            inout page[0..page_count],
+            query_heads,
+            tokens,
+            online,
+            words,
+            Kernel::ScalarKernel,
+        );
+        Result::Ok[u64, Fault](code)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, Fault](fault_of(in e)),
+    };
+    put_back(in scores.as_slice(), inout score_words.as_slice_mut());
+    put_back(in block.as_slice(), inout block_words.as_slice_mut());
+    put_back(in r#out.as_slice(), inout out_words.as_slice_mut());
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match outcome {
+        Result::Ok(code) => {
+            push_word(inout got, code);
+            true
+        },
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            false
+        },
+    };
+    push_separator(inout got);
+    put_items_u32(inout got, in score_words.as_slice());
+    push_separator(inout got);
+    put_items_u32(inout got, in block_words.as_slice());
+    push_separator(inout got);
+    put_items_u32(inout got, in out_words.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in page.as_slice());
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_argmax(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = items_u32(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_argmax(in a0.as_slice()) {
+        Result::Ok(v) => {
+            push_word(inout got, v);
+            true
+        },
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_decode_bf16(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = wrapping_u16(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = decode_bf16(a0);
+    push_word(inout got, widen_u64(v));
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_decode_piece(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = wrapping_u8(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a1 = wrapping_u32(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a2 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a3 = items_u32(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    decode_piece(a0, a1, in a2.as_slice(), inout a3.as_slice_mut());
+    push_separator(inout got);
+    put_items_u32(inout got, in a3.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_dequantize_q4_0_block(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = items_u32(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    dequantize_q4_0_block(in a0.as_slice(), inout a1.as_slice_mut());
+    push_separator(inout got);
+    put_items_u32(inout got, in a1.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_e8m0_half(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[ArithOverflow]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = wrapping_u8(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = e8m0_half(a0);
+    push_word(inout got, widen_u64(v));
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_encode_bf16(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[ArithOverflow]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = wrapping_u32(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = encode_bf16(a0);
+    push_word(inout got, widen_u64(v));
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_encode_fp16(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[ArithOverflow]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = wrapping_u32(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = encode_fp16(a0);
+    push_word(inout got, widen_u64(v));
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_finite_payload(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = wrapping_u8(arg_word(in text, in ix, c, at));
+    at = wrapping_add(at, 1);
+    let a1 = arg_bytes(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = finite_payload(a0, in a1.as_slice());
+    push_word(inout got, if v { 1 } else { 0 });
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_fp8_codes(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = items_u32(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a2 = wrapping_u32(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = fp8_codes(in a0.as_slice(), a1, a2);
+    push_bytes(inout got, in v.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_fp8_decode(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[ArithOverflow]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a1 = wrapping_u8(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = fp8_decode(a0, a1);
+    push_word(inout got, widen_u64(v));
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_fp8_encode(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[ArithOverflow]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a1 = wrapping_u32(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let v = fp8_encode(a0, a1);
+    push_word(inout got, widen_u64(v));
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_fp8_scale(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = items_u32(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at) != 0;
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_fp8_scale(in a0.as_slice(), a1) {
+        Result::Ok(v) => {
+            push_word(inout got, widen_u64(v));
+            true
+        },
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_append(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let mut a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a3 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a5 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a6 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a7 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a8 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a9 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a10 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a11 = arg_bytes(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_append(
+        inout a0.as_slice_mut(),
+        inout a1.as_slice_mut(),
+        inout a2.as_slice_mut(),
+        inout a3.as_slice_mut(),
+        in a4.as_slice(),
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        in a10.as_slice(),
+        in a11.as_slice(),
+    );
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_bytes(inout got, in a0.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a1.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a2.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a3.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_begin(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let mut a0 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_begin(inout a0.as_slice_mut(), inout a1.as_slice_mut());
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a0.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a1.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_checkpoint(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a3 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_checkpoint(in a0.as_slice(), a1, a2, inout a3.as_slice_mut());
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a3.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_layout(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_layout(in a0.as_slice(), inout a1.as_slice_mut());
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a1.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_len(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a3 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_len(in a0.as_slice(), a1, a2, inout a3.as_slice_mut());
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a3.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_read(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a5 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a6 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a7 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_read(
+        in a0.as_slice(),
+        in a1.as_slice(),
+        in a2.as_slice(),
+        in a3.as_slice(),
+        a4,
+        a5,
+        a6,
+        inout a7.as_slice_mut(),
+    );
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a7.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_read_page(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a5 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a6 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a7 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_read_page(
+        in a0.as_slice(),
+        in a1.as_slice(),
+        in a2.as_slice(),
+        in a3.as_slice(),
+        a4,
+        a5,
+        a6,
+        inout a7.as_slice_mut(),
+    );
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a7.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_release(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let mut a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a5 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a6 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_release(
+        inout a0.as_slice_mut(),
+        inout a1.as_slice_mut(),
+        inout a2.as_slice_mut(),
+        in a3.as_slice(),
+        in a4.as_slice(),
+        a5,
+        a6,
+    );
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_bytes(inout got, in a0.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a1.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a2.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_rollback(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let mut a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a5 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a6 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a7 = arg_word(in text, in ix, c, at) != 0;
+    at = wrapping_add(at, 1);
+    let a8 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a9 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_rollback(
+        inout a0.as_slice_mut(),
+        inout a1.as_slice_mut(),
+        inout a2.as_slice_mut(),
+        in a3.as_slice(),
+        in a4.as_slice(),
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+    );
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_bytes(inout got, in a0.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a1.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a2.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_kv_stats(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = kv_stats(in a0.as_slice(), in a1.as_slice(), inout a2.as_slice_mut());
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a2.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_parse_gguf(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a3 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a4 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_parse_gguf(
+        in a0.as_slice(),
+        in a1.as_slice(),
+        inout a2.as_slice_mut(),
+        inout a3.as_slice_mut(),
+        inout a4.as_slice_mut(),
+    ) {
+        Result::Ok(v) => {
+            push_word(inout got, v);
+            push_separator(inout got);
+            push_words(inout got, in a2.as_slice());
+            push_separator(inout got);
+            push_words(inout got, in a3.as_slice());
+            push_separator(inout got);
+            push_words(inout got, in a4.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            push_separator(inout got);
+            push_words(inout got, in a2.as_slice());
+            push_separator(inout got);
+            push_words(inout got, in a3.as_slice());
+            push_separator(inout got);
+            push_words(inout got, in a4.as_slice());
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_parse_json(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a2 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a3 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a4 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = parse_json(
+        in a0.as_slice(),
+        inout a1.as_slice_mut(),
+        inout a2.as_slice_mut(),
+        inout a3.as_slice_mut(),
+        inout a4.as_slice_mut(),
+    );
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a1.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a2.as_slice());
+    push_separator(inout got);
+    push_bytes(inout got, in a3.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a4.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_quantize_mxfp4(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = items_u32(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_quantize_mxfp4(in a0.as_slice(), a1) {
+        Result::Ok(v) => {
+            push_bytes(inout got, in v.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_quantize_q4_0(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = items_u32(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_quantize_q4_0(in a0.as_slice(), a1) {
+        Result::Ok(v) => {
+            push_bytes(inout got, in v.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_quantize_q4_k(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = items_u32(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_quantize_q4_k(in a0.as_slice(), a1) {
+        Result::Ok(v) => {
+            push_bytes(inout got, in v.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_quantize_q8_0(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = items_u32(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_quantize_q8_0(in a0.as_slice(), a1) {
+        Result::Ok(v) => {
+            push_bytes(inout got, in v.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_rms_norm(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let mut a0 = items_u32(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = items_u32(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = items_u32(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = wrapping_u32(arg_word(in text, in ix, c, at));
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_rms_norm(
+        inout a0.as_slice_mut(),
+        in a1.as_slice(),
+        in a2.as_slice(),
+        a3,
+    ) {
+        Result::Ok(_) => {
+            push_separator(inout got);
+            put_items_u32(inout got, in a0.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            put_fault(inout got, e);
+            push_separator(inout got);
+            put_items_u32(inout got, in a0.as_slice());
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_safetensors_header_bounds(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_bytes(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a1 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = safetensors_header_bounds(in a0.as_slice(), inout a1.as_slice_mut());
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a1.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_safetensors_padded_header_len(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = safetensors_padded_header_len(a0);
+    push_word(inout got, v);
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_shape_gqa_ratio(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = shape_gqa_ratio(a0, a1);
+    push_word(inout got, v);
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_shape_normalize(in text: Slice[u8], in ix: Index, c: Call) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut at: u64 = ARG_FIRST_PLAIN;
+    let a0 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a1 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a2 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a3 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let a4 = arg_word(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a5 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a6 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a7 = arg_words(in text, in ix, c, at);
+    at = wrapping_add(at, 1);
+    let mut a8 = arg_words(in text, in ix, c, at);
+    let mut got = ChunkSeq::new[u8]();
+    let v = shape_normalize(
+        in a0.as_slice(),
+        a1,
+        in a2.as_slice(),
+        in a3.as_slice(),
+        a4,
+        inout a5.as_slice_mut(),
+        inout a6.as_slice_mut(),
+        inout a7.as_slice_mut(),
+        inout a8.as_slice_mut(),
+    );
+    push_word(inout got, v);
+    push_separator(inout got);
+    push_words(inout got, in a5.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a6.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a7.as_slice());
+    push_separator(inout got);
+    push_words(inout got, in a8.as_slice());
+    let did_return = true;
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+// Makes the recorded call again, if it is a call of `function`. A function the replay
+// leaves out (see the notes at the top) has its calls passed over.
+fn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Slice[u8]) -> bool
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    if function.eq(in FN_ATTEND.as_bytes()) {
+        return check_attend(in text, in ix, c);
+    }
+    if function.eq(in FN_SILU.as_bytes()) {
+        return check_silu(in text, in ix, c);
+    }
+    if function.eq(in FN_SOFTMAX.as_bytes()) {
+        return check_softmax(in text, in ix, c);
+    }
+    if function.eq(in FN_SWIGLU.as_bytes()) {
+        return check_swiglu(in text, in ix, c);
+    }
+    if function.eq(in FN_ARGMAX.as_bytes()) {
+        return check_argmax(in text, in ix, c);
+    }
+    if function.eq(in FN_DECODE_BF16.as_bytes()) {
+        return check_decode_bf16(in text, in ix, c);
+    }
+    if function.eq(in FN_DECODE_PIECE.as_bytes()) {
+        return check_decode_piece(in text, in ix, c);
+    }
+    if function.eq(in FN_DEQUANTIZE_Q4_0_BLOCK.as_bytes()) {
+        return check_dequantize_q4_0_block(in text, in ix, c);
+    }
+    if function.eq(in FN_E8M0_HALF.as_bytes()) {
+        return check_e8m0_half(in text, in ix, c);
+    }
+    if function.eq(in FN_ENCODE_BF16.as_bytes()) {
+        return check_encode_bf16(in text, in ix, c);
+    }
+    if function.eq(in FN_ENCODE_FP16.as_bytes()) {
+        return check_encode_fp16(in text, in ix, c);
+    }
+    if function.eq(in FN_FINITE_PAYLOAD.as_bytes()) {
+        return check_finite_payload(in text, in ix, c);
+    }
+    if function.eq(in FN_FP8_CODES.as_bytes()) {
+        return check_fp8_codes(in text, in ix, c);
+    }
+    if function.eq(in FN_FP8_DECODE.as_bytes()) {
+        return check_fp8_decode(in text, in ix, c);
+    }
+    if function.eq(in FN_FP8_ENCODE.as_bytes()) {
+        return check_fp8_encode(in text, in ix, c);
+    }
+    if function.eq(in FN_FP8_SCALE.as_bytes()) {
+        return check_fp8_scale(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_APPEND.as_bytes()) {
+        return check_kv_append(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_BEGIN.as_bytes()) {
+        return check_kv_begin(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_CHECKPOINT.as_bytes()) {
+        return check_kv_checkpoint(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_LAYOUT.as_bytes()) {
+        return check_kv_layout(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_LEN.as_bytes()) {
+        return check_kv_len(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_READ.as_bytes()) {
+        return check_kv_read(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_READ_PAGE.as_bytes()) {
+        return check_kv_read_page(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_RELEASE.as_bytes()) {
+        return check_kv_release(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_ROLLBACK.as_bytes()) {
+        return check_kv_rollback(in text, in ix, c);
+    }
+    if function.eq(in FN_KV_STATS.as_bytes()) {
+        return check_kv_stats(in text, in ix, c);
+    }
+    if function.eq(in FN_PARSE_GGUF.as_bytes()) {
+        return check_parse_gguf(in text, in ix, c);
+    }
+    if function.eq(in FN_PARSE_JSON.as_bytes()) {
+        return check_parse_json(in text, in ix, c);
+    }
+    if function.eq(in FN_QUANTIZE_MXFP4.as_bytes()) {
+        return check_quantize_mxfp4(in text, in ix, c);
+    }
+    if function.eq(in FN_QUANTIZE_Q4_0.as_bytes()) {
+        return check_quantize_q4_0(in text, in ix, c);
+    }
+    if function.eq(in FN_QUANTIZE_Q4_K.as_bytes()) {
+        return check_quantize_q4_k(in text, in ix, c);
+    }
+    if function.eq(in FN_QUANTIZE_Q8_0.as_bytes()) {
+        return check_quantize_q8_0(in text, in ix, c);
+    }
+    if function.eq(in FN_RMS_NORM.as_bytes()) {
+        return check_rms_norm(in text, in ix, c);
+    }
+    if function.eq(in FN_SAFETENSORS_HEADER_BOUNDS.as_bytes()) {
+        return check_safetensors_header_bounds(in text, in ix, c);
+    }
+    if function.eq(in FN_SAFETENSORS_PADDED_HEADER_LEN.as_bytes()) {
+        return check_safetensors_padded_header_len(in text, in ix, c);
+    }
+    if function.eq(in FN_SHAPE_GQA_RATIO.as_bytes()) {
+        return check_shape_gqa_ratio(in text, in ix, c);
+    }
+    if function.eq(in FN_SHAPE_NORMALIZE.as_bytes()) {
+        return check_shape_normalize(in text, in ix, c);
+    }
+    true
+}
+
+const SLOT_ARGMAX: u64 = 0;
+const SLOT_DECODE_BF16: u64 = 1;
+const SLOT_DECODE_PIECE: u64 = 2;
+const SLOT_DEQUANTIZE_Q4_0_BLOCK: u64 = 3;
+const SLOT_E8M0_HALF: u64 = 4;
+const SLOT_ENCODE_BF16: u64 = 5;
+const SLOT_ENCODE_FP16: u64 = 6;
+const SLOT_FINITE_PAYLOAD: u64 = 7;
+const SLOT_FP8_CODES: u64 = 8;
+const SLOT_FP8_DECODE: u64 = 9;
+const SLOT_FP8_ENCODE: u64 = 10;
+const SLOT_FP8_SCALE: u64 = 11;
+const SLOT_KV_APPEND: u64 = 12;
+const SLOT_KV_BEGIN: u64 = 13;
+const SLOT_KV_CHECKPOINT: u64 = 14;
+const SLOT_KV_LAYOUT: u64 = 15;
+const SLOT_KV_LEN: u64 = 16;
+const SLOT_KV_READ: u64 = 17;
+const SLOT_KV_READ_PAGE: u64 = 18;
+const SLOT_KV_RELEASE: u64 = 19;
+const SLOT_KV_ROLLBACK: u64 = 20;
+const SLOT_KV_STATS: u64 = 21;
+const SLOT_PARSE_GGUF: u64 = 22;
+const SLOT_PARSE_JSON: u64 = 23;
+const SLOT_QUANTIZE_MXFP4: u64 = 24;
+const SLOT_QUANTIZE_Q4_0: u64 = 25;
+const SLOT_QUANTIZE_Q4_K: u64 = 26;
+const SLOT_QUANTIZE_Q8_0: u64 = 27;
+const SLOT_RMS_NORM: u64 = 28;
+const SLOT_SAFETENSORS_HEADER_BOUNDS: u64 = 29;
+const SLOT_SAFETENSORS_PADDED_HEADER_LEN: u64 = 30;
+const SLOT_SHAPE_GQA_RATIO: u64 = 31;
+const SLOT_SHAPE_NORMALIZE: u64 = 32;
+const SLOT_ATTEND: u64 = 33;
+const SLOT_SILU: u64 = 34;
+const SLOT_SOFTMAX: u64 = 35;
+const SLOT_SWIGLU: u64 = 36;
+
+// Counts one call of a function, by the position of the function in `counts`.
+fn bump(inout counts: ChunkSeq[u64], at: u64) {
+    while counts.len() <= at {
+        counts.push(0);
+    }
+    match counts.try_get_mut(at) {
+        Option::Some(n) => {
+            n = wrapping_add(n, 1);
+        },
+        Option::None => (),
+    }
+}
+
+fn count_call(inout counts: ChunkSeq[u64], in function: Slice[u8]) {
+    if function.eq(in FN_ATTEND.as_bytes()) {
+        bump(inout counts, SLOT_ATTEND);
+        return;
+    }
+    if function.eq(in FN_SILU.as_bytes()) {
+        bump(inout counts, SLOT_SILU);
+        return;
+    }
+    if function.eq(in FN_SOFTMAX.as_bytes()) {
+        bump(inout counts, SLOT_SOFTMAX);
+        return;
+    }
+    if function.eq(in FN_SWIGLU.as_bytes()) {
+        bump(inout counts, SLOT_SWIGLU);
+        return;
+    }
+    if function.eq(in FN_ARGMAX.as_bytes()) {
+        bump(inout counts, SLOT_ARGMAX);
+        return;
+    }
+    if function.eq(in FN_DECODE_BF16.as_bytes()) {
+        bump(inout counts, SLOT_DECODE_BF16);
+        return;
+    }
+    if function.eq(in FN_DECODE_PIECE.as_bytes()) {
+        bump(inout counts, SLOT_DECODE_PIECE);
+        return;
+    }
+    if function.eq(in FN_DEQUANTIZE_Q4_0_BLOCK.as_bytes()) {
+        bump(inout counts, SLOT_DEQUANTIZE_Q4_0_BLOCK);
+        return;
+    }
+    if function.eq(in FN_E8M0_HALF.as_bytes()) {
+        bump(inout counts, SLOT_E8M0_HALF);
+        return;
+    }
+    if function.eq(in FN_ENCODE_BF16.as_bytes()) {
+        bump(inout counts, SLOT_ENCODE_BF16);
+        return;
+    }
+    if function.eq(in FN_ENCODE_FP16.as_bytes()) {
+        bump(inout counts, SLOT_ENCODE_FP16);
+        return;
+    }
+    if function.eq(in FN_FINITE_PAYLOAD.as_bytes()) {
+        bump(inout counts, SLOT_FINITE_PAYLOAD);
+        return;
+    }
+    if function.eq(in FN_FP8_CODES.as_bytes()) {
+        bump(inout counts, SLOT_FP8_CODES);
+        return;
+    }
+    if function.eq(in FN_FP8_DECODE.as_bytes()) {
+        bump(inout counts, SLOT_FP8_DECODE);
+        return;
+    }
+    if function.eq(in FN_FP8_ENCODE.as_bytes()) {
+        bump(inout counts, SLOT_FP8_ENCODE);
+        return;
+    }
+    if function.eq(in FN_FP8_SCALE.as_bytes()) {
+        bump(inout counts, SLOT_FP8_SCALE);
+        return;
+    }
+    if function.eq(in FN_KV_APPEND.as_bytes()) {
+        bump(inout counts, SLOT_KV_APPEND);
+        return;
+    }
+    if function.eq(in FN_KV_BEGIN.as_bytes()) {
+        bump(inout counts, SLOT_KV_BEGIN);
+        return;
+    }
+    if function.eq(in FN_KV_CHECKPOINT.as_bytes()) {
+        bump(inout counts, SLOT_KV_CHECKPOINT);
+        return;
+    }
+    if function.eq(in FN_KV_LAYOUT.as_bytes()) {
+        bump(inout counts, SLOT_KV_LAYOUT);
+        return;
+    }
+    if function.eq(in FN_KV_LEN.as_bytes()) {
+        bump(inout counts, SLOT_KV_LEN);
+        return;
+    }
+    if function.eq(in FN_KV_READ.as_bytes()) {
+        bump(inout counts, SLOT_KV_READ);
+        return;
+    }
+    if function.eq(in FN_KV_READ_PAGE.as_bytes()) {
+        bump(inout counts, SLOT_KV_READ_PAGE);
+        return;
+    }
+    if function.eq(in FN_KV_RELEASE.as_bytes()) {
+        bump(inout counts, SLOT_KV_RELEASE);
+        return;
+    }
+    if function.eq(in FN_KV_ROLLBACK.as_bytes()) {
+        bump(inout counts, SLOT_KV_ROLLBACK);
+        return;
+    }
+    if function.eq(in FN_KV_STATS.as_bytes()) {
+        bump(inout counts, SLOT_KV_STATS);
+        return;
+    }
+    if function.eq(in FN_PARSE_GGUF.as_bytes()) {
+        bump(inout counts, SLOT_PARSE_GGUF);
+        return;
+    }
+    if function.eq(in FN_PARSE_JSON.as_bytes()) {
+        bump(inout counts, SLOT_PARSE_JSON);
+        return;
+    }
+    if function.eq(in FN_QUANTIZE_MXFP4.as_bytes()) {
+        bump(inout counts, SLOT_QUANTIZE_MXFP4);
+        return;
+    }
+    if function.eq(in FN_QUANTIZE_Q4_0.as_bytes()) {
+        bump(inout counts, SLOT_QUANTIZE_Q4_0);
+        return;
+    }
+    if function.eq(in FN_QUANTIZE_Q4_K.as_bytes()) {
+        bump(inout counts, SLOT_QUANTIZE_Q4_K);
+        return;
+    }
+    if function.eq(in FN_QUANTIZE_Q8_0.as_bytes()) {
+        bump(inout counts, SLOT_QUANTIZE_Q8_0);
+        return;
+    }
+    if function.eq(in FN_RMS_NORM.as_bytes()) {
+        bump(inout counts, SLOT_RMS_NORM);
+        return;
+    }
+    if function.eq(in FN_SAFETENSORS_HEADER_BOUNDS.as_bytes()) {
+        bump(inout counts, SLOT_SAFETENSORS_HEADER_BOUNDS);
+        return;
+    }
+    if function.eq(in FN_SAFETENSORS_PADDED_HEADER_LEN.as_bytes()) {
+        bump(inout counts, SLOT_SAFETENSORS_PADDED_HEADER_LEN);
+        return;
+    }
+    if function.eq(in FN_SHAPE_GQA_RATIO.as_bytes()) {
+        bump(inout counts, SLOT_SHAPE_GQA_RATIO);
+        return;
+    }
+    if function.eq(in FN_SHAPE_NORMALIZE.as_bytes()) {
+        bump(inout counts, SLOT_SHAPE_NORMALIZE);
+        return;
+    }
+}
+
+// Replays every recorded call: a plain call on its own, a session's calls in order on fresh
+// handles. All must match, and there must be at least `LEAST_*` calls of each function (so an
+// emptied golden cannot pass). One pass, since indexing the golden is most of the cost.
+fn replay_all() -> bool eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut counts = ChunkSeq::new[u64]();
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        let (fa, fb) = name(in text, c);
+        count_call(inout counts, in text[fa..fb]);
+        all_match = check_call(in text, in ix, c, in text[fa..fb]) && all_match;
+    }
+    all_match = word_at(in counts.as_slice(), SLOT_ATTEND) >= LEAST_ATTEND && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_SILU) >= LEAST_SILU && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_SOFTMAX) >= LEAST_SOFTMAX && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_SWIGLU) >= LEAST_SWIGLU && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_ARGMAX) >= LEAST_ARGMAX && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_DECODE_BF16) >= LEAST_DECODE_BF16 && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_DECODE_PIECE) >= LEAST_DECODE_PIECE && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_DEQUANTIZE_Q4_0_BLOCK)
+        >= LEAST_DEQUANTIZE_Q4_0_BLOCK
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_E8M0_HALF) >= LEAST_E8M0_HALF && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_ENCODE_BF16) >= LEAST_ENCODE_BF16 && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_ENCODE_FP16) >= LEAST_ENCODE_FP16 && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_FINITE_PAYLOAD) >= LEAST_FINITE_PAYLOAD
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_FP8_CODES) >= LEAST_FP8_CODES && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_FP8_DECODE) >= LEAST_FP8_DECODE && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_FP8_ENCODE) >= LEAST_FP8_ENCODE && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_FP8_SCALE) >= LEAST_FP8_SCALE && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_APPEND) >= LEAST_KV_APPEND && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_BEGIN) >= LEAST_KV_BEGIN && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_CHECKPOINT) >= LEAST_KV_CHECKPOINT
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_LAYOUT) >= LEAST_KV_LAYOUT && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_LEN) >= LEAST_KV_LEN && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_READ) >= LEAST_KV_READ && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_READ_PAGE) >= LEAST_KV_READ_PAGE && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_RELEASE) >= LEAST_KV_RELEASE && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_ROLLBACK) >= LEAST_KV_ROLLBACK && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_KV_STATS) >= LEAST_KV_STATS && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_PARSE_GGUF) >= LEAST_PARSE_GGUF && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_PARSE_JSON) >= LEAST_PARSE_JSON && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_QUANTIZE_MXFP4) >= LEAST_QUANTIZE_MXFP4
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_QUANTIZE_Q4_0) >= LEAST_QUANTIZE_Q4_0
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_QUANTIZE_Q4_K) >= LEAST_QUANTIZE_Q4_K
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_QUANTIZE_Q8_0) >= LEAST_QUANTIZE_Q8_0
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_RMS_NORM) >= LEAST_RMS_NORM && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_SAFETENSORS_HEADER_BOUNDS)
+        >= LEAST_SAFETENSORS_HEADER_BOUNDS
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_SAFETENSORS_PADDED_HEADER_LEN)
+        >= LEAST_SAFETENSORS_PADDED_HEADER_LEN
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_SHAPE_GQA_RATIO) >= LEAST_SHAPE_GQA_RATIO
+        && all_match;
+    all_match = word_at(in counts.as_slice(), SLOT_SHAPE_NORMALIZE) >= LEAST_SHAPE_NORMALIZE
+        && all_match;
+    all_match
+}
+
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+pub fn main() -> u64 {
+    let passed = handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            replay_all()
+        } with {
+            return v => v,
+            raise(_, _) => false
+        }
+    } with {
+        return v => v,
+        raise(_, _) => false
+    };
+    if passed { EXIT_PASSED } else { EXIT_FAILED }
+}

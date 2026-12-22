@@ -1,0 +1,359 @@
+// Single-precision `exp`, `sin`, `cos` and `pow`, by the algorithms glibc's
+// `expf`, `sinf`, `cosf` and `powf` use (the Arm optimized routines), in
+// binary64 with one rounding to binary32. They are pure Vesper, so every
+// kernel here is total, deterministic on every target and may run while a view
+// of a mapped file is lent to it. Compared over all 2^32 inputs on x86_64,
+// they differ from glibc's fused multiply-add build in the last bit for 2
+// inputs of `expf`, 12 of `sinf` and 22 of `cosf`, and nowhere else.
+
+// `expf`: the low bits that pick a table entry, and the shift that lines the
+// index up with the exponent field of a binary64.
+const TABLE_MASK: u64 = 31;
+const EXPONENT_FIELD_SHIFT: u64 = 47;
+// `32 / ln 2`, the `1.5 * 2^52` that rounds to a multiple of 1/32 in the low
+// bits of a binary64 sum, and the quadratic's coefficients.
+const INV_LN2_N: f64 = 46.16624130844683;
+const SHIFT: f64 = 6755399441055744.0;
+const POLY_0: f64 = 1.6938359250920212e-06;
+const POLY_1: f64 = 0.00023459809789506923;
+const POLY_2: f64 = 0.021660849396613134;
+// The top 12 bits of an f32 (sign and exponent) of 88.0, of +Inf, and the
+// shift that gets them.
+const TOP12_SHIFT: u32 = 20;
+const TOP12_MASK: u32 = 2047;
+const TOP12_88: u32 = 1067;
+const TOP12_INFINITY: u32 = 2040;
+// Arguments beyond which the f32 result overflows to +Inf, or underflows to
+// zero (`log(2^128)` and `log(2^-150)` as f32 bounds), and -Inf's bits.
+const OVERFLOW_ABOVE: f32 = 88.72283172607422;
+const UNDERFLOW_BELOW: f32 = -103.97207641601562;
+const NEGATIVE_INFINITY_BITS: u32 = 4286578688;
+const INFINITY_BITS: u32 = 2139095040;
+const QUIET_NAN_BITS: u32 = 2143289344;
+
+// The top 12 bits of the f32 bounds `sinf` and `cosf` branch on: pi/4,
+// 2^-12, 120 and +Inf.
+const TOP12_PIO4: u32 = 1001;
+const TOP12_TINY: u32 = 920;
+const TOP12_120: u32 = 1071;
+// `2/pi * 2^24`, `pi/2` and `pi * 2^-63`, as binary64 bits.
+const HPI_INV_BITS: u64 = 0x41645f306dc9c883;
+const HPI_BITS: u64 = 0x3ff921fb54442d18;
+const PI63_BITS: u64 = 0x3c1921fb54442d18;
+// The cosine and sine polynomials' coefficients.
+const COS_0_BITS: u64 = 0x3ff0000000000000;
+const COS_1_BITS: u64 = 0xbfdffffffd0c621c;
+const COS_2_BITS: u64 = 0x3fa55553e1068f19;
+const COS_3_BITS: u64 = 0xbf56c087e89a359d;
+const COS_4_BITS: u64 = 0x3ef99343027bf8c3;
+const SIN_1_BITS: u64 = 0xbfc555545995a603;
+const SIN_2_BITS: u64 = 0x3f81107605230bc4;
+const SIN_3_BITS: u64 = 0xbf2994eb3774cf24;
+// The rounding offset of the fast reduction's quadrant, and its shift.
+const QUADRANT_HALF: i32 = 0x800000;
+const QUADRANT_SHIFT: i32 = 24;
+// The large reduction: the mantissa's implicit bit and mask, and the words of
+// `4/pi` it indexes.
+const MANTISSA_MASK: u32 = 0xffffff;
+const IMPLICIT_BIT: u32 = 0x800000;
+const PIO4_INDEX_MASK: u32 = 15;
+const PIO4_INDEX_SHIFT: u32 = 26;
+const PIO4_STRIDE: u32 = 4;
+
+// `pow`: the offset of the mantissa range of its log2 table, the table's
+// mask and shift, and `exp2`'s rounding shift and coefficients.
+const LOG2_OFFSET: u32 = 0x3f330000;
+const LOG2_INDEX_SHIFT: u32 = 19;
+const LOG2_INDEX_MASK: u32 = 15;
+const LOG2_TOP_MASK: u32 = 0xff800000;
+const EXPONENT_SHIFT_I: i32 = 23;
+const EXP2_SHIFT_BITS: u64 = 0x42e8000000000000;
+const EXP2_C0_BITS: u64 = 0x3fac6af84b912394;
+const EXP2_C1_BITS: u64 = 0x3fcebfce50fac4f3;
+const EXP2_C2_BITS: u64 = 0x3fe62e42ff0c52d6;
+const LOG2_P0_BITS: u64 = 0x3fd27616c9496e0b;
+const LOG2_P1_BITS: u64 = 0xbfd71969a075c67a;
+const LOG2_P2_BITS: u64 = 0x3fdec70a6ca7badd;
+const LOG2_P3_BITS: u64 = 0xbfe7154748bef6c8;
+const LOG2_P4_BITS: u64 = 0x3ff71547652ab82b;
+
+// `2^(i / 32)` for `i < 32`, less `i << 47`, which the exponent shift of the
+// `k` that selects it adds back.
+fn table(i: u64) -> u64 {
+    match i {
+        0 => 0x3ff0000000000000,
+        1 => 0x3fefd9b0d3158574,
+        2 => 0x3fefb5586cf9890f,
+        3 => 0x3fef9301d0125b51,
+        4 => 0x3fef72b83c7d517b,
+        5 => 0x3fef54873168b9aa,
+        6 => 0x3fef387a6e756238,
+        7 => 0x3fef1e9df51fdee1,
+        8 => 0x3fef06fe0a31b715,
+        9 => 0x3feef1a7373aa9cb,
+        10 => 0x3feedea64c123422,
+        11 => 0x3feece086061892d,
+        12 => 0x3feebfdad5362a27,
+        13 => 0x3feeb42b569d4f82,
+        14 => 0x3feeab07dd485429,
+        15 => 0x3feea47eb03a5585,
+        16 => 0x3feea09e667f3bcd,
+        17 => 0x3fee9f75e8ec5f74,
+        18 => 0x3feea11473eb0187,
+        19 => 0x3feea589994cce13,
+        20 => 0x3feeace5422aa0db,
+        21 => 0x3feeb737b0cdc5e5,
+        22 => 0x3feec49182a3f090,
+        23 => 0x3feed503b23e255d,
+        24 => 0x3feee89f995ad3ad,
+        25 => 0x3feeff76f2fb5e47,
+        26 => 0x3fef199bdd85529c,
+        27 => 0x3fef3720dcef9069,
+        28 => 0x3fef5818dcfba487,
+        29 => 0x3fef7c97337b9b5f,
+        30 => 0x3fefa4afa2a490da,
+        _ => 0x3fefd0765b6e4540
+    }
+}
+
+fn top12(x: f32) -> u32 {
+    bit_shr(to_bits_f32(x), TOP12_SHIFT) & TOP12_MASK
+}
+
+pub fn expf(x: f32) -> f32 {
+    let xb = to_bits_f32(x);
+    let abstop = top12(x);
+    if abstop >= TOP12_88 {
+        if xb == NEGATIVE_INFINITY_BITS {
+            return 0.0;
+        }
+        if abstop >= TOP12_INFINITY {
+            // Infinity or NaN.
+            return x + x;
+        }
+        if x > OVERFLOW_ABOVE {
+            return from_bits_f32(INFINITY_BITS);
+        }
+        if x < UNDERFLOW_BELOW {
+            return 0.0;
+        }
+    }
+    let xd = widen_f64(x);
+    let z = INV_LN2_N * xd;
+    let kd = z + SHIFT;
+    let ki = to_bits_f64(kd);
+    let r = z - (kd - SHIFT);
+    let t = (table(ki & TABLE_MASK)) +% (bit_shl(ki, EXPONENT_FIELD_SHIFT));
+    let s = from_bits_f64(t);
+    let q = POLY_0 * r + POLY_1;
+    let r2 = r * r;
+    let y = (q * r2 + (POLY_2 * r + 1.0)) * s;
+    nearest_f32(y)
+}
+
+// The bits of `4/pi`, one 32-bit window every 8 bits.
+fn inv_pio4(i: u32) -> u32 {
+    match i {
+        0 => 0xa2,
+        1 => 0xa2f9,
+        2 => 0xa2f983,
+        3 => 0xa2f9836e,
+        4 => 0xf9836e4e,
+        5 => 0x836e4e44,
+        6 => 0x6e4e4415,
+        7 => 0x4e441529,
+        8 => 0x441529fc,
+        9 => 0x1529fc27,
+        10 => 0x29fc2757,
+        11 => 0xfc2757d1,
+        12 => 0x2757d1f5,
+        13 => 0x57d1f534,
+        14 => 0xd1f534dd,
+        15 => 0xf534ddc0,
+        16 => 0x34ddc0db,
+        17 => 0xddc0db62,
+        18 => 0xc0db6295,
+        19 => 0xdb629599,
+        20 => 0x6295993c,
+        21 => 0x95993c43,
+        22 => 0x993c4390,
+        _ => 0x3c439041
+    }
+}
+
+// The sine polynomial when `n` is even, else the cosine polynomial. `negate`
+// selects the coefficients of the second half of the period.
+fn sinf_poly(x: f64, x2: f64, negate: bool, n: i32) -> f32 {
+    if (n & 1) == 0 {
+        let x3 = x * x2;
+        let s1 = from_bits_f64(SIN_2_BITS) + x2 * from_bits_f64(SIN_3_BITS);
+        let x7 = x3 * x2;
+        let s = x + x3 * from_bits_f64(SIN_1_BITS);
+        nearest_f32(s + x7 * s1)
+    } else {
+        let sign: f64 = if negate { -1.0 } else { 1.0 };
+        let x4 = x2 * x2;
+        let c2 = sign * from_bits_f64(COS_3_BITS) + x2 * (sign * from_bits_f64(COS_4_BITS));
+        let c1 = sign * from_bits_f64(COS_0_BITS) + x2 * (sign * from_bits_f64(COS_1_BITS));
+        let x6 = x4 * x2;
+        let c = c1 + x4 * (sign * from_bits_f64(COS_2_BITS));
+        nearest_f32(c + x6 * c2)
+    }
+}
+
+// The sign of quadrant `n`: +1, -1, -1, +1.
+fn quadrant_sign(n: i32) -> f64 {
+    let q = n & 3;
+    if q == 0 || q == 3 { 1.0 } else { -1.0 }
+}
+
+// `y` reduced by the nearest multiple of pi/2 for `|y| < 120`: the remainder
+// and the quadrant.
+fn reduce_fast(x: f64) -> (f64, i32) eff [Fail[ArithOverflow]] {
+    let r = x * from_bits_f64(HPI_INV_BITS);
+    let n = bit_shr(narrow_i32(r) +% QUADRANT_HALF, QUADRANT_SHIFT);
+    (x - widen_f64(n) * from_bits_f64(HPI_BITS), n)
+}
+
+// The same for every finite `|y| >= 120`, with 4/pi to more bits.
+fn reduce_large(xi: u32) -> (f64, i32) eff [Fail[ArithOverflow]] {
+    let at = bit_shr(xi, PIO4_INDEX_SHIFT) & PIO4_INDEX_MASK;
+    let shift = bit_shr(xi, 23) & 7;
+    let m = bit_shl((xi & MANTISSA_MASK) | IMPLICIT_BIT, shift);
+    let res0 = widen_u64(m *% inv_pio4(at));
+    let res1 = widen_u64(m) *% widen_u64(inv_pio4(at + PIO4_STRIDE));
+    let res2 = widen_u64(m) *% widen_u64(inv_pio4(at + 2 * PIO4_STRIDE));
+    let joined = (bit_shr(res2, 32) | bit_shl(res0, 32)) +% res1;
+    let n = bit_shr(joined +% bit_shl(1u64, 61), 62);
+    let rest = joined -% bit_shl(n, 62);
+    let x = nearest_f64(wrapping_i64(rest));
+    (x * from_bits_f64(PI63_BITS), wrapping_i32(n))
+}
+
+pub fn sinf(y: f32) -> f32 eff [Fail[ArithOverflow]] {
+    let x = widen_f64(y);
+    let abstop = top12(y);
+    if abstop < TOP12_PIO4 {
+        if abstop < TOP12_TINY {
+            return y;
+        }
+        return sinf_poly(x, x * x, false, 0);
+    }
+    if abstop < TOP12_120 {
+        let (r, n) = reduce_fast(x);
+        let s = quadrant_sign(n);
+        return sinf_poly(r * s, r * r, (n & 2) != 0, n);
+    }
+    if abstop < TOP12_INFINITY {
+        let xi = to_bits_f32(y);
+        let sign = wrapping_i32(bit_shr(xi, 31));
+        let (r, n) = reduce_large(xi);
+        let s = quadrant_sign(n +% sign);
+        return sinf_poly(r * s, r * r, ((n +% sign) & 2) != 0, n);
+    }
+    from_bits_f32(QUIET_NAN_BITS)
+}
+
+pub fn cosf(y: f32) -> f32 eff [Fail[ArithOverflow]] {
+    let x = widen_f64(y);
+    let abstop = top12(y);
+    if abstop < TOP12_PIO4 {
+        if abstop < TOP12_TINY {
+            return 1.0;
+        }
+        return sinf_poly(x, x * x, false, 1);
+    }
+    if abstop < TOP12_120 {
+        let (r, n) = reduce_fast(x);
+        let s = quadrant_sign(n);
+        return sinf_poly(r * s, r * r, (n & 2) != 0, n ^ 1);
+    }
+    if abstop < TOP12_INFINITY {
+        let xi = to_bits_f32(y);
+        let sign = wrapping_i32(bit_shr(xi, 31));
+        let (r, n) = reduce_large(xi);
+        let s = quadrant_sign(n +% sign);
+        return sinf_poly(r * s, r * r, ((n +% sign) & 2) != 0, n ^ 1);
+    }
+    from_bits_f32(QUIET_NAN_BITS)
+}
+
+// The inverse of the centre of each of the 16 mantissa intervals, as bits.
+fn log2_inverse(i: u32) -> u64 {
+    match i {
+        0 => 0x3ff661ec79f8f3be,
+        1 => 0x3ff571ed4aaf883d,
+        2 => 0x3ff49539f0f010b0,
+        3 => 0x3ff3c995b0b80385,
+        4 => 0x3ff30d190c8864a5,
+        5 => 0x3ff25e227b0b8ea0,
+        6 => 0x3ff1bb4a4a1a343f,
+        7 => 0x3ff12358f08ae5ba,
+        8 => 0x3ff0953f419900a7,
+        9 => 0x3ff0000000000000,
+        10 => 0x3fee608cfd9a47ac,
+        11 => 0x3feca4b31f026aa0,
+        12 => 0x3feb2036576afce6,
+        13 => 0x3fe9c2d163a1aa2d,
+        14 => 0x3fe886e6037841ed,
+        _ => 0x3fe767dcf5534862
+    }
+}
+
+// The base-2 logarithm of that centre, as bits.
+fn log2_center(i: u32) -> u64 {
+    match i {
+        0 => 0xbfdefec65b963019,
+        1 => 0xbfdb0b6832d4fca4,
+        2 => 0xbfd7418b0a1fb77b,
+        3 => 0xbfd39de91a6dcf7b,
+        4 => 0xbfd01d9bf3f2b631,
+        5 => 0xbfc97c1d1b3b7af0,
+        6 => 0xbfc2f9e393af3c9f,
+        7 => 0xbfb960cbbf788d5c,
+        8 => 0xbfaa6f9db6475fce,
+        9 => 0x0000000000000000,
+        10 => 0x3fb338ca9f24f53d,
+        11 => 0x3fc476a9543891ba,
+        12 => 0x3fce840b4ac4e4d2,
+        13 => 0x3fd40645f0c6651c,
+        14 => 0x3fd88e9c2c1b9ff8,
+        _ => 0x3fdce0a44eb17bcc
+    }
+}
+
+// `base^y` for a finite `base > 1` of normal size and a finite `y >= 0` whose
+// result is finite, which is every RoPE frequency.
+pub fn powf(base: f32, y: f32) -> f32 {
+    let ix = to_bits_f32(base);
+    let tmp = ix -% LOG2_OFFSET;
+    let i = bit_shr(tmp, LOG2_INDEX_SHIFT) & LOG2_INDEX_MASK;
+    let top = tmp & LOG2_TOP_MASK;
+    let iz = ix -% top;
+    let k = bit_shr(wrapping_i32(top), EXPONENT_SHIFT_I);
+    let z = widen_f64(from_bits_f32(iz));
+    let r = z * from_bits_f64(log2_inverse(i)) - 1.0;
+    let y0 = from_bits_f64(log2_center(i)) + widen_f64(k);
+    let r2 = r * r;
+    let poly = from_bits_f64(LOG2_P0_BITS) * r + from_bits_f64(LOG2_P1_BITS);
+    let p = from_bits_f64(LOG2_P2_BITS) * r + from_bits_f64(LOG2_P3_BITS);
+    let r4 = r2 * r2;
+    let q = from_bits_f64(LOG2_P4_BITS) * r + y0;
+    let q2 = p * r2 + q;
+    let logx = poly * r4 + q2;
+    exp2_narrow(widen_f64(y) * logx)
+}
+
+fn exp2_narrow(xd: f64) -> f32 {
+    let shift = from_bits_f64(EXP2_SHIFT_BITS);
+    let kd = xd + shift;
+    let ki = to_bits_f64(kd);
+    let r = xd - (kd - shift);
+    let t = (table(ki & TABLE_MASK)) +% (bit_shl(ki, EXPONENT_FIELD_SHIFT));
+    let s = from_bits_f64(t);
+    let z = from_bits_f64(EXP2_C0_BITS) * r + from_bits_f64(EXP2_C1_BITS);
+    let r2 = r * r;
+    let y = from_bits_f64(EXP2_C2_BITS) * r + 1.0;
+    let w = z * r2 + y;
+    nearest_f32(w * s)
+}

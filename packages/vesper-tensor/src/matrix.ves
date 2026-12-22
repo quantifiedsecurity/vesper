@@ -1,0 +1,803 @@
+// Weight matrices in every supported format, and the dequantizing
+// matrix-vector and batched matrix kernels.
+//
+// A matrix's payload is its own bytes, or, when it is mapped, a range of the
+// model's file that the caller lends to every operation as `file`; elements
+// are decoded from bytes, never cast, so a mapped payload is not copied.
+// Operations on an owned matrix ignore `file`, which may be empty.
+use self::{Fault, quantize_q4_k};
+use self::error::{
+    BYTES_TENSOR_DATA_OUTSIDE_THE_FILE,
+    LIMIT_Q4_K_SCALE_EXCEEDS_BINARY16,
+    SHAPE_DEQUANTIZE_ROW,
+    SHAPE_F32_MATRIX_LENGTH,
+    SHAPE_MATMUL_OPERAND_LENGTHS,
+    SHAPE_MATRIX_BYTE_LENGTH,
+    SHAPE_MATRIX_DIMENSIONS_MUST_BE_POSITIVE,
+    SHAPE_MATRIX_ROW,
+    SHAPE_MATVEC_OPERAND_LENGTHS,
+    SHAPE_ONLY_FP32_MATRICES_CAN_BE_QUANTIZED,
+    SHAPE_ONLY_FP8_MATRICES_CARRY_A_SCALE,
+    SHAPE_QUANTIZED_ROWS_NEED_WHOLE_BLOCKS,
+    TensorError,
+};
+use self::num::{encode_bf16, encode_fp16, is_finite, u64_zero};
+use self::rows::{
+    decode_piece,
+    finite_payload,
+    fp8_codes,
+    fp8_scale,
+    quantize_mxfp4,
+    quantize_q4_0,
+    quantize_q8_0,
+};
+
+// Elements per block of the block formats.
+const BLOCK: u64 = 32;
+const QK_K: u64 = 256;
+// Bytes per block.
+const F32_BYTES: u64 = 4;
+const HALF_BYTES: u64 = 2;
+const Q8_0_BYTES: u64 = 34;
+const Q4_0_BYTES: u64 = 18;
+const Q4_K_BYTES: u64 = 144;
+const MXFP4_BYTES: u64 = 17;
+// Module rows's format codes (WeightFormat order).
+const CODE_F32: u8 = 0;
+const CODE_F16: u8 = 1;
+const CODE_BF16: u8 = 2;
+const CODE_Q8_0: u8 = 3;
+const CODE_Q4_0: u8 = 4;
+const CODE_Q4_K: u8 = 5;
+const CODE_MXFP4: u8 = 6;
+const CODE_E4M3: u8 = 7;
+const CODE_E5M2: u8 = 8;
+// Elements decoded per chunk: a whole number of blocks of every format and a
+// multiple of the lane count, so chunked lane accumulation matches
+// whole-row accumulation exactly.
+const ELEMENT_CHUNK: u64 = 256;
+const LANES: u64 = 8;
+const U64_MAX: u64 = 18446744073709551615;
+
+// Encoding of a weight matrix's elements.
+pub copy enum WeightFormat {
+    WeightF32,
+    // IEEE binary16 elements.
+    WeightF16,
+    WeightBf16,
+    // GGML Q8_0 and Q4_0 blocks: a binary16 scale and 32 values.
+    WeightQ8,
+    WeightQ4,
+    // GGML Q4_K super-blocks of 256 elements.
+    WeightQ4K,
+    // OCP MXFP4 in GGML's 32-element block.
+    WeightMxfp4,
+    // OCP FP8 E4M3FN and E5M2 elements times a per-matrix FP32 scale.
+    WeightE4M3,
+    WeightE5M2,
+}
+
+pub fn format_code(format: WeightFormat) -> u8 {
+    match format {
+        WeightF32 => CODE_F32,
+        WeightF16 => CODE_F16,
+        WeightBf16 => CODE_BF16,
+        WeightQ8 => CODE_Q8_0,
+        WeightQ4 => CODE_Q4_0,
+        WeightQ4K => CODE_Q4_K,
+        WeightMxfp4 => CODE_MXFP4,
+        WeightE4M3 => CODE_E4M3,
+        WeightE5M2 => CODE_E5M2,
+    }
+}
+
+// Elements per block (1 for element formats).
+pub fn block_elements(format: WeightFormat) -> u64 {
+    match format {
+        WeightF32 | WeightF16 | WeightBf16 | WeightE4M3 | WeightE5M2 => 1,
+        WeightQ8 | WeightQ4 | WeightMxfp4 => BLOCK,
+        WeightQ4K => QK_K,
+    }
+}
+
+// Bytes per block.
+pub fn block_bytes(format: WeightFormat) -> u64 {
+    match format {
+        WeightF32 => F32_BYTES,
+        WeightF16 | WeightBf16 => HALF_BYTES,
+        WeightE4M3 | WeightE5M2 => 1,
+        WeightQ8 => Q8_0_BYTES,
+        WeightQ4 => Q4_0_BYTES,
+        WeightQ4K => Q4_K_BYTES,
+        WeightMxfp4 => MXFP4_BYTES,
+    }
+}
+
+pub fn is_fp8(format: WeightFormat) -> bool {
+    match format {
+        WeightE4M3 | WeightE5M2 => true,
+        _ => false,
+    }
+}
+
+pub fn same_format(a: WeightFormat, b: WeightFormat) -> bool {
+    format_code(a) == format_code(b)
+}
+
+// `a * b`, or an overflow failure.
+pub fn checked_mul(a: u64, b: u64) -> u64 eff [Fail[RuntimeError], Fail[TensorError]] {
+    if a != 0 && b > U64_MAX / a {
+        Fail::raise(TensorError::ArithmeticOverflow);
+    }
+    a *% b
+}
+
+// Payload bytes of one `cols`-element row; `cols` is a whole number of blocks.
+pub fn row_bytes(format: WeightFormat, cols: u64) -> u64
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    let elements = block_elements(format);
+    if cols == 0 || cols % elements != 0 {
+        Fail::raise(TensorError::BlockAlignment(cols, elements));
+    }
+    checked_mul(cols / elements, block_bytes(format))
+}
+
+// A row-major `[rows, cols]` weight matrix.
+pub struct Matrix {
+    rows: u64,
+    cols: u64,
+    format: WeightFormat,
+    scale: f32,
+    // The payload is `len` bytes of the lent file from `offset` when `mapped`,
+    // and `bytes` otherwise.
+    mapped: bool,
+    offset: u64,
+    len: u64,
+    bytes: ChunkSeq[u8],
+}
+
+// The dimension, length, scale and finiteness checks of a byte payload.
+fn check_payload(format: WeightFormat, rows: u64, cols: u64, in raw: Slice[u8], scale: f32)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    if rows == 0 || cols == 0 {
+        Fail::raise(TensorError::BadShape(SHAPE_MATRIX_DIMENSIONS_MUST_BE_POSITIVE));
+    }
+    let expected = checked_mul(rows, row_bytes(format, cols));
+    if raw.len() != expected {
+        Fail::raise(TensorError::BadShape(SHAPE_MATRIX_BYTE_LENGTH));
+    }
+    if is_fp8(format) {
+        if !(is_finite(scale) && scale > 0.0) {
+            Fail::raise(TensorError::NotFinite);
+        }
+    } else if scale != 1.0 {
+        Fail::raise(TensorError::BadShape(SHAPE_ONLY_FP8_MATRICES_CARRY_A_SCALE));
+    }
+    if !finite_payload(format_code(format), in raw) {
+        Fail::raise(TensorError::NotFinite);
+    }
+}
+
+// An owned byte-backed matrix. Checks the exact byte length (`cols` is a whole
+// number of blocks) and that every block scale or element is finite. `scale`
+// multiplies every element: 1 except for the FP8 formats, where it is finite
+// and positive.
+pub fn matrix_from_bytes(
+    format: WeightFormat,
+    rows: u64,
+    cols: u64,
+    sink bytes: ChunkSeq[u8],
+    scale: f32,
+) -> Matrix eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    check_payload(format, rows, cols, in bytes.as_slice(), scale);
+    let len = bytes.len();
+    Matrix { rows, cols, format, scale, mapped: false, offset: 0, len, bytes }
+}
+
+// A matrix over `len` bytes of `file` from `offset`, which the caller lends to
+// every operation on it.
+pub fn matrix_from_file(
+    format: WeightFormat,
+    rows: u64,
+    cols: u64,
+    in file: Slice[u8],
+    offset: u64,
+    len: u64,
+    scale: f32,
+) -> Matrix eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    if offset > file.len() || len > file.len() - offset {
+        Fail::raise(TensorError::BadBytes(BYTES_TENSOR_DATA_OUTSIDE_THE_FILE));
+    }
+    check_payload(format, rows, cols, in file[offset..offset + len], scale);
+    Matrix { rows, cols, format, scale, mapped: true, offset, len, bytes: ChunkSeq::new[u8]() }
+}
+
+// An owned FP32 matrix of finite values.
+pub fn matrix_f32(rows: u64, cols: u64, in data: Slice[f32]) -> Matrix
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    if rows == 0 || cols == 0 || cols > U64_MAX / rows || rows * cols != data.len() {
+        Fail::raise(TensorError::BadShape(SHAPE_F32_MATRIX_LENGTH));
+    }
+    let n = data.len();
+    let mut bytes = ChunkSeq::with_capacity[u8](n * F32_BYTES);
+    bytes.resize(n * F32_BYTES, 0);
+    for i in u64_zero()..n {
+        let v = data[i];
+        if !is_finite(v) {
+            Fail::raise(TensorError::NotFinite);
+        }
+        bytes.write_u32_le(i * F32_BYTES, to_bits_f32(v));
+    }
+    let len = bytes.len();
+    Matrix {
+        rows,
+        cols,
+        format: WeightFormat::WeightF32,
+        scale: 1.0,
+        mapped: false,
+        offset: 0,
+        len,
+        bytes,
+    }
+}
+
+// The lane kernels sum eight lanes and then the tail; the scalar kernel sums
+// every product in element order into the tail.
+pub copy enum Kernel {
+    ScalarKernel,
+    LaneKernel,
+}
+
+pub fn lanes(kernel: Kernel) -> bool {
+    match kernel {
+        ScalarKernel => false,
+        LaneKernel => true,
+    }
+}
+
+pub copy struct DotAcc {
+    l0: f32,
+    l1: f32,
+    l2: f32,
+    l3: f32,
+    l4: f32,
+    l5: f32,
+    l6: f32,
+    l7: f32,
+    tail: f32,
+}
+
+pub fn dot_zero() -> DotAcc {
+    DotAcc { l0: 0.0, l1: 0.0, l2: 0.0, l3: 0.0, l4: 0.0, l5: 0.0, l6: 0.0, l7: 0.0, tail: 0.0 }
+}
+
+pub fn dot_finish(acc: DotAcc, kernel: Kernel) -> f32 {
+    match kernel {
+        ScalarKernel => acc.tail,
+        LaneKernel =>
+            acc.l0 + acc.l1 + acc.l2 + acc.l3 + acc.l4 + acc.l5 + acc.l6 + acc.l7 + acc.tail,
+    }
+}
+
+// Adds the products of the decoded values `values` (binary32 bits) with `x`,
+// whose first element matches `values[0]`, at `x[start]`.
+pub fn dot_chunk(
+    kernel: Kernel,
+    inout acc: DotAcc,
+    in values: Slice[u32],
+    in x: Slice[f32],
+    start: u64,
+) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = values.len();
+    let mut done: u64 = 0;
+    if lanes(kernel) {
+        for g in u64_zero()..n / LANES {
+            let i = LANES * g;
+            acc.l0 = acc.l0 + from_bits_f32(values[i]) * x[start + i];
+            acc.l1 = acc.l1 + from_bits_f32(values[i + 1]) * x[start + i + 1];
+            acc.l2 = acc.l2 + from_bits_f32(values[i + 2]) * x[start + i + 2];
+            acc.l3 = acc.l3 + from_bits_f32(values[i + 3]) * x[start + i + 3];
+            acc.l4 = acc.l4 + from_bits_f32(values[i + 4]) * x[start + i + 4];
+            acc.l5 = acc.l5 + from_bits_f32(values[i + 5]) * x[start + i + 5];
+            acc.l6 = acc.l6 + from_bits_f32(values[i + 6]) * x[start + i + 6];
+            acc.l7 = acc.l7 + from_bits_f32(values[i + 7]) * x[start + i + 7];
+        }
+        done = n / LANES * LANES;
+    }
+    for i in done..n {
+        acc.tail = acc.tail + from_bits_f32(values[i]) * x[start + i];
+    }
+}
+
+fn words(n: u64) -> ChunkSeq[u32] {
+    let mut buf = ChunkSeq::with_capacity[u32](n);
+    buf.resize(n, 0);
+    buf
+}
+
+// A decode buffer for `row_dot` and `matmul`.
+pub fn decode_buffer() -> ChunkSeq[u32] {
+    words(ELEMENT_CHUNK)
+}
+
+// The dot product of one row's payload `row` with `x`.
+pub fn row_dot(
+    format: WeightFormat,
+    cols: u64,
+    scale: f32,
+    in row: Slice[u8],
+    kernel: Kernel,
+    in x: Slice[f32],
+    inout buf: ChunkSeq[u32],
+) -> f32 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let elements = block_elements(format);
+    let width = block_bytes(format);
+    let piece = ELEMENT_CHUNK / elements * width;
+    let code = format_code(format);
+    let mut acc = dot_zero();
+    let mut at: u64 = 0;
+    let mut start: u64 = 0;
+    while at < row.len() {
+        let take = if row.len() - at < piece {
+            row.len() - at
+        } else {
+            piece
+        };
+        let n = take / width * elements;
+        decode_piece(code, scale, in row[at..at + take], inout buf[0..n]);
+        dot_chunk(kernel, inout acc, in buf[0..n], in x, start);
+        at = at + take;
+        start = start + n;
+    }
+    dot_finish(acc, kernel)
+}
+
+// `out[r] = sum_c W[r, c] * x[c]` over a payload of `out.len()` rows.
+fn matvec_raw(
+    format: WeightFormat,
+    cols: u64,
+    scale: f32,
+    in raw: Slice[u8],
+    kernel: Kernel,
+    in x: Slice[f32],
+    inout r#out: Slice[f32],
+    inout buf: ChunkSeq[u32],
+) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let stride = raw.len() / r#out.len();
+    for r in u64_zero()..r#out.len() {
+        let value = row_dot(
+            format,
+            cols,
+            scale,
+            in raw[r * stride..(r + 1) * stride],
+            kernel,
+            in x,
+            inout buf,
+        );
+        r#out.set(r, value);
+    }
+}
+
+// Each weight block is decoded once and applied to every one of the
+// `accs.len()` vectors of `xs` (`[n, cols]`), giving `out` (`[n, rows]`); each
+// result is bit-identical to `matvec` on that vector with the same kernel.
+fn matmul_raw(
+    format: WeightFormat,
+    rows: u64,
+    cols: u64,
+    scale: f32,
+    in raw: Slice[u8],
+    kernel: Kernel,
+    in xs: Slice[f32],
+    inout r#out: Slice[f32],
+    inout accs: Slice[DotAcc],
+    inout buf: ChunkSeq[u32],
+) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = accs.len();
+    let elements = block_elements(format);
+    let width = block_bytes(format);
+    let piece = ELEMENT_CHUNK / elements * width;
+    let code = format_code(format);
+    let stride = raw.len() / rows;
+    for r in u64_zero()..rows {
+        for t in u64_zero()..n {
+            accs.set(t, dot_zero());
+        }
+        let row_at = r * stride;
+        let mut at: u64 = 0;
+        let mut start: u64 = 0;
+        while at < stride {
+            let take = if stride - at < piece {
+                stride - at
+            } else {
+                piece
+            };
+            let count = take / width * elements;
+            decode_piece(code, scale, in raw[row_at + at..row_at + at + take], inout buf[0..count]);
+            for t in u64_zero()..n {
+                let mut acc = accs[t];
+                dot_chunk(kernel, inout acc, in buf[0..count], in xs, t * cols + start);
+                accs.set(t, acc);
+            }
+            at = at + take;
+            start = start + count;
+        }
+        for t in u64_zero()..n {
+            r#out.set(t * rows + r, dot_finish(accs[t], kernel));
+        }
+    }
+}
+
+impl Matrix {
+    pub fn rows(in self) -> u64 {
+        self.rows
+    }
+
+    pub fn cols(in self) -> u64 {
+        self.cols
+    }
+
+    pub fn format(in self) -> WeightFormat {
+        self.format
+    }
+
+    // The per-matrix multiplier (1 except for FP8).
+    pub fn scale(in self) -> f32 {
+        self.scale
+    }
+
+    // Payload bytes of the weights, without container overhead.
+    pub fn payload_bytes(in self) -> u64 {
+        self.len
+    }
+
+    // Whether the payload is a range of the lent file.
+    pub fn is_mapped(in self) -> bool {
+        self.mapped
+    }
+
+    // The payload's bytes, copied out.
+    pub fn raw_bytes(in self, in file: Slice[u8]) -> ChunkSeq[u8]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let mut copy = ChunkSeq::with_capacity[u8](self.len);
+        if self.mapped {
+            copy.extend(in file[self.offset..self.offset + self.len]);
+        } else {
+            copy.extend(in self.bytes[0..self.len]);
+        }
+        copy
+    }
+
+    // An owned copy, detached from the file.
+    pub fn to_owned_matrix(in self, in file: Slice[u8]) -> Matrix
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        Matrix {
+            rows: self.rows,
+            cols: self.cols,
+            format: self.format,
+            scale: self.scale,
+            mapped: false,
+            offset: 0,
+            len: self.len,
+            bytes: self.raw_bytes(in file),
+        }
+    }
+
+    // The same matrix again: its own copy of an owned payload, or the same
+    // range of the lent file.
+    pub fn duplicate(in self) -> Matrix {
+        let mut bytes = ChunkSeq::with_capacity[u8](self.bytes.len());
+        bytes.extend(in self.bytes.as_slice());
+        Matrix {
+            rows: self.rows,
+            cols: self.cols,
+            format: self.format,
+            scale: self.scale,
+            mapped: self.mapped,
+            offset: self.offset,
+            len: self.len,
+            bytes,
+        }
+    }
+
+    // Equal shape, format, scale bits and payload bytes.
+    pub fn equals(in self, in file: Slice[u8], in other: Matrix, in other_file: Slice[u8]) -> bool
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        if self.rows != other.rows
+            || self.cols != other.cols
+            || !same_format(self.format, other.format)
+            || to_bits_f32(self.scale) != to_bits_f32(other.scale)
+            || self.len != other.len
+        {
+            return false;
+        }
+        let a = self.raw_bytes(in file);
+        let b = other.raw_bytes(in other_file);
+        for i in u64_zero()..a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The payload of row `r`.
+    fn check_row(in self, r: u64) eff [Fail[TensorError]] {
+        if r >= self.rows {
+            Fail::raise(TensorError::BadShape(SHAPE_MATRIX_ROW));
+        }
+    }
+
+    // The dot product of row `r` with `x`.
+    pub fn dot_row(
+        in self,
+        in file: Slice[u8],
+        kernel: Kernel,
+        r: u64,
+        in x: Slice[f32],
+        inout buf: ChunkSeq[u32],
+    ) -> f32 eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        self.check_row(r);
+        if x.len() != self.cols {
+            Fail::raise(TensorError::BadShape(SHAPE_MATVEC_OPERAND_LENGTHS));
+        }
+        let stride = self.len / self.rows;
+        if self.mapped {
+            let at = self.offset + r * stride;
+            row_dot(
+                self.format,
+                self.cols,
+                self.scale,
+                in file[at..at + stride],
+                kernel,
+                in x,
+                inout buf,
+            )
+        } else {
+            let at = r * stride;
+            row_dot(
+                self.format,
+                self.cols,
+                self.scale,
+                in self.bytes[at..at + stride],
+                kernel,
+                in x,
+                inout buf,
+            )
+        }
+    }
+
+    // `out[r] = sum_c W[r, c] * x[c]`, accumulated in FP32 in ascending column
+    // order by the scalar kernel. Quantized weights are decoded to FP32 before
+    // the product; activations stay FP32.
+    pub fn matvec(
+        in self,
+        in file: Slice[u8],
+        kernel: Kernel,
+        in x: Slice[f32],
+        inout r#out: Slice[f32],
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let mut buf = decode_buffer();
+        self.matvec_into(in file, kernel, in x, inout r#out, inout buf);
+    }
+
+    // `matvec` decoding into the caller's `decode_buffer`, so that it
+    // allocates nothing.
+    pub fn matvec_into(
+        in self,
+        in file: Slice[u8],
+        kernel: Kernel,
+        in x: Slice[f32],
+        inout r#out: Slice[f32],
+        inout buf: ChunkSeq[u32],
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if x.len() != self.cols || r#out.len() != self.rows {
+            Fail::raise(TensorError::BadShape(SHAPE_MATVEC_OPERAND_LENGTHS));
+        }
+        if self.mapped {
+            let at = self.offset;
+            matvec_raw(
+                self.format,
+                self.cols,
+                self.scale,
+                in file[at..at + self.len],
+                kernel,
+                in x,
+                inout r#out,
+                inout buf,
+            );
+        } else {
+            matvec_raw(
+                self.format,
+                self.cols,
+                self.scale,
+                in self.bytes[0..self.len],
+                kernel,
+                in x,
+                inout r#out,
+                inout buf,
+            );
+        }
+    }
+
+    // The batched product of `accs.len()` vectors (caller scratch).
+    pub fn matmul(
+        in self,
+        in file: Slice[u8],
+        kernel: Kernel,
+        in xs: Slice[f32],
+        inout r#out: Slice[f32],
+        inout accs: Slice[DotAcc],
+        inout buf: ChunkSeq[u32],
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let n = accs.len();
+        if n == 0 || xs.len() != n * self.cols || r#out.len() != n * self.rows {
+            Fail::raise(TensorError::BadShape(SHAPE_MATMUL_OPERAND_LENGTHS));
+        }
+        if self.mapped {
+            let at = self.offset;
+            matmul_raw(
+                self.format,
+                self.rows,
+                self.cols,
+                self.scale,
+                in file[at..at + self.len],
+                kernel,
+                in xs,
+                inout r#out,
+                inout accs,
+                inout buf,
+            );
+        } else {
+            matmul_raw(
+                self.format,
+                self.rows,
+                self.cols,
+                self.scale,
+                in self.bytes[0..self.len],
+                kernel,
+                in xs,
+                inout r#out,
+                inout accs,
+                inout buf,
+            );
+        }
+    }
+
+    // Dequantizes row `r` into `out` (length `cols`).
+    pub fn dequantize_row(in self, in file: Slice[u8], r: u64, inout r#out: Slice[f32])
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if r >= self.rows || r#out.len() != self.cols {
+            Fail::raise(TensorError::BadShape(SHAPE_DEQUANTIZE_ROW));
+        }
+        let stride = self.len / self.rows;
+        let elements = block_elements(self.format);
+        let width = block_bytes(self.format);
+        let piece = ELEMENT_CHUNK / elements * width;
+        let code = format_code(self.format);
+        let mut buf = decode_buffer();
+        let mut at: u64 = 0;
+        let mut start: u64 = 0;
+        while at < stride {
+            let take = if stride - at < piece {
+                stride - at
+            } else {
+                piece
+            };
+            let n = take / width * elements;
+            if self.mapped {
+                let from = self.offset + r * stride + at;
+                decode_piece(code, self.scale, in file[from..from + take], inout buf[0..n]);
+            } else {
+                let from = r * stride + at;
+                decode_piece(code, self.scale, in self.bytes[from..from + take], inout buf[0..n]);
+            }
+            for i in u64_zero()..n {
+                r#out.set(start + i, from_bits_f32(buf[i]));
+            }
+            at = at + take;
+            start = start + n;
+        }
+    }
+
+    // Every element as FP32, row-major.
+    pub fn to_f32(in self, in file: Slice[u8]) -> ChunkSeq[f32]
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let n = checked_mul(self.rows, self.cols);
+        let mut r#out = ChunkSeq::with_capacity[f32](n);
+        r#out.resize(n, 0.0);
+        for r in u64_zero()..self.rows {
+            let at = r * self.cols;
+            self.dequantize_row(in file, r, inout r#out[at..at + self.cols]);
+        }
+        r#out
+    }
+
+    // Quantizes an FP32 matrix to `format`. Rows are whole blocks of the target
+    // format; the caller chooses whether to keep other matrices in FP32.
+    pub fn quantize(in self, in file: Slice[u8], format: WeightFormat) -> Matrix
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if !same_format(self.format, WeightFormat::WeightF32) {
+            Fail::raise(TensorError::BadShape(SHAPE_ONLY_FP32_MATRICES_CAN_BE_QUANTIZED));
+        }
+        let data = self.to_f32(in file);
+        let n = data.len();
+        let mut bits = ChunkSeq::with_capacity[u32](n);
+        for i in u64_zero()..n {
+            bits.push(to_bits_f32(data[i]));
+        }
+        let rows = self.rows;
+        let cols = self.cols;
+        match format {
+            WeightF32 => matrix_f32(rows, cols, in data.as_slice()),
+            WeightF16 => {
+                let mut bytes = ChunkSeq::with_capacity[u8](n * HALF_BYTES);
+                bytes.resize(n * HALF_BYTES, 0);
+                for i in u64_zero()..n {
+                    bytes.write_u16_le(i * HALF_BYTES, encode_fp16(data[i]));
+                }
+                matrix_from_bytes(format, rows, cols, sink bytes, 1.0)
+            }
+            WeightBf16 => {
+                let mut bytes = ChunkSeq::with_capacity[u8](n * HALF_BYTES);
+                bytes.resize(n * HALF_BYTES, 0);
+                for i in u64_zero()..n {
+                    bytes.write_u16_le(i * HALF_BYTES, encode_bf16(data[i]));
+                }
+                matrix_from_bytes(format, rows, cols, sink bytes, 1.0)
+            }
+            WeightE4M3 => quantize_fp8_matrix(rows, cols, in bits.as_slice(), false),
+            WeightE5M2 => quantize_fp8_matrix(rows, cols, in bits.as_slice(), true),
+            _ => matrix_from_bytes(
+                format,
+                rows,
+                cols,
+                quantize_blocks(format, in bits.as_slice(), cols),
+                1.0,
+            ),
+        }
+    }
+}
+
+fn block_fault(fault: Fault) -> TensorError {
+    match fault {
+        Shape => TensorError::BadShape(SHAPE_QUANTIZED_ROWS_NEED_WHOLE_BLOCKS),
+        Limit => TensorError::LimitExceeded(LIMIT_Q4_K_SCALE_EXCEEDS_BINARY16),
+        _ => TensorError::NotFinite,
+    }
+}
+
+// The block payload of `bits` (binary32 bits of rows of `cols`) in a block
+// format.
+pub fn quantize_blocks(format: WeightFormat, in bits: Slice[u32], cols: u64) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    handle Fail[Fault] in {
+        match format {
+            WeightQ8 => quantize_q8_0(in bits, cols),
+            WeightQ4 => quantize_q4_0(in bits, cols),
+            WeightQ4K => quantize_q4_k(in bits, cols),
+            WeightMxfp4 => quantize_mxfp4(in bits, cols),
+            _ => Fail::raise(Fault::Shape),
+        }
+    } with {
+        return bytes => bytes,
+        raise(fault, _) => Fail::raise(block_fault(fault)),
+    }
+}
+
+fn quantize_fp8_matrix(rows: u64, cols: u64, in bits: Slice[u32], e5m2: bool) -> Matrix
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let scale = handle Fail[Fault] in {
+        fp8_scale(in bits, e5m2)
+    } with {
+        return s => s,
+        raise(_, _) => Fail::raise(TensorError::NotFinite),
+    };
+    let codes = fp8_codes(in bits, e5m2, scale);
+    let format = if e5m2 {
+        WeightFormat::WeightE5M2
+    } else {
+        WeightFormat::WeightE4M3
+    };
+    matrix_from_bytes(format, rows, cols, sink codes, scale)
+}

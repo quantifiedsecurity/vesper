@@ -601,6 +601,8 @@ impl repr::SpanRow {
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<Option<crate::port::BinRange> as Abi>::WORDS == 3);
 const _: () = assert!(<Option<crate::port::SpanRow> as Abi>::WORDS == 12);
+const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::BinRange as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port::ExpState as Abi>::WORDS == 169);
 const _: () = assert!(<crate::port::FinishError as Abi>::WORDS == 1);
@@ -624,18 +626,25 @@ unsafe extern "C" {
     fn vesper_beacon_live_allocations() -> i64;
     fn vesper_beacon_bin_range(result: *mut u64, index: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_bucket_index(value: i64) -> i64;
+    fn vesper_beacon_empty_row(result: *mut u64) -> i64;
     fn vesper_beacon_exp_bucket_index(v: i64, scale: i64) -> i64;
+    fn vesper_beacon_exp_histogram_new(result: *mut u64) -> i64;
     fn vesper_beacon_exp_record(st: *mut u64, value: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_format_traceparent(context: *mut u64, out: *mut u64) -> i64;
+    fn vesper_beacon_histogram_count(result: *mut u64, stats: *mut u64, index: i64) -> i64;
+    fn vesper_beacon_histogram_exemplar(result: *mut u64, stats: *mut u64, index: i64) -> i64;
+    fn vesper_beacon_histogram_new(result: *mut u64) -> i64;
     fn vesper_beacon_histogram_record(stats: *mut u64, value: i64, span_id: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_parse_traceparent_55(result: *mut u64, raw: *mut u64, fail: *mut u64) -> i64;
     fn vesper_beacon_pool_new(result: *mut u64, trace_hi: i64, trace_lo: i64, first_span_id: i64, flags: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_pool_start_span(result: *mut u64, pool: *mut u64, occupied: *mut u64, parent: *mut u64, schema: *mut u64, start_unix_ns: i64, start_mono_ns: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_pool_unclosed_count(occupied: *mut u64) -> i64;
     fn vesper_beacon_ring_drain(records: *mut u64, ring: *mut u64, out: *mut u64) -> i64;
+    fn vesper_beacon_ring_new(result: *mut u64) -> i64;
     fn vesper_beacon_ring_pop_front(ring: *mut u64, capacity: i64, count: i64) -> i64;
     fn vesper_beacon_ring_prefix_len(ring: *mut u64, max_rows: i64) -> i64;
     fn vesper_beacon_ring_record(result: *mut u64, records: *mut u64, ring: *mut u64, offset: i64) -> i64;
+    fn vesper_beacon_sampled(context: *mut u64) -> i64;
     fn vesper_beacon_span_context_new(result: *mut u64, trace_hi: i64, trace_lo: i64, span_id: i64, trace_flags: i64, fail: *mut u64) -> i64;
     fn vesper_beacon_span_finish(records: *mut u64, ring: *mut u64, occupied: *mut u64, span: *mut u64, end_mono_ns: i64, status: i64, attribute: i64, attribute_value: i64, fail: *mut u64) -> i64;
 }
@@ -676,6 +685,16 @@ pub fn bucket_index(value: u64) -> usize {
     raw as usize
 }
 
+/// Calls `empty_row` of the Vesper library `beacon` (`vesper_beacon_empty_row`).
+pub fn empty_row() -> repr::SpanRow {
+    let mut result = [0u64; 11];
+    // SAFETY: `vesper_beacon_empty_row` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_empty_row(result.as_mut_ptr()) };
+    vesper_port_abi::mirror_from_words::<repr::SpanRow>(&result[0..])
+}
+
 /// Calls `exp_bucket_index` of the Vesper library `beacon` (`vesper_beacon_exp_bucket_index`).
 pub fn exp_bucket_index(v: u64, scale: i32) -> i32 {
     // SAFETY: `vesper_beacon_exp_bucket_index` has exactly this signature in the export ABI; every
@@ -683,6 +702,16 @@ pub fn exp_bucket_index(v: u64, scale: i32) -> i32 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_beacon_exp_bucket_index(v as i64, scale as i64) };
     raw as i32
+}
+
+/// Calls `exp_histogram_new` of the Vesper library `beacon` (`vesper_beacon_exp_histogram_new`).
+pub fn exp_histogram_new() -> repr::ExpState {
+    let mut result = [0u64; 169];
+    // SAFETY: `vesper_beacon_exp_histogram_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_exp_histogram_new(result.as_mut_ptr()) };
+    vesper_port_abi::mirror_from_words::<repr::ExpState>(&result[0..])
 }
 
 /// Calls `exp_record` of the Vesper library `beacon` (`vesper_beacon_exp_record`).
@@ -706,6 +735,36 @@ pub fn format_traceparent(context: &repr::SpanContext, out: &mut [u8]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_beacon_format_traceparent((context as *const repr::SpanContext).cast_mut().cast::<u64>(), view_out) });
     { let _ = raw; }
+}
+
+/// Calls `histogram_count` of the Vesper library `beacon` (`vesper_beacon_histogram_count`).
+pub fn histogram_count(stats: &repr::HistogramStats, index: usize) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_beacon_histogram_count` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_histogram_count(result.as_mut_ptr(), (stats as *const repr::HistogramStats).cast_mut().cast::<u64>(), index as i64) };
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `histogram_exemplar` of the Vesper library `beacon` (`vesper_beacon_histogram_exemplar`).
+pub fn histogram_exemplar(stats: &repr::HistogramStats, index: usize) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_beacon_histogram_exemplar` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_histogram_exemplar(result.as_mut_ptr(), (stats as *const repr::HistogramStats).cast_mut().cast::<u64>(), index as i64) };
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `histogram_new` of the Vesper library `beacon` (`vesper_beacon_histogram_new`).
+pub fn histogram_new() -> repr::HistogramStats {
+    let mut result = [0u64; 997];
+    // SAFETY: `vesper_beacon_histogram_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_histogram_new(result.as_mut_ptr()) };
+    vesper_port_abi::mirror_from_words::<repr::HistogramStats>(&result[0..])
 }
 
 /// Calls `histogram_record` of the Vesper library `beacon` (`vesper_beacon_histogram_record`).
@@ -789,6 +848,16 @@ pub fn ring_drain(records: &[repr::SpanRow], ring: &mut repr::RingState, out: &m
     raw as u64
 }
 
+/// Calls `ring_new` of the Vesper library `beacon` (`vesper_beacon_ring_new`).
+pub fn ring_new() -> repr::RingState {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_beacon_ring_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ring_new(result.as_mut_ptr()) };
+    vesper_port_abi::mirror_from_words::<repr::RingState>(&result[0..])
+}
+
 /// Calls `ring_pop_front` of the Vesper library `beacon` (`vesper_beacon_ring_pop_front`).
 pub fn ring_pop_front(ring: &mut repr::RingState, capacity: u64, count: u64) -> () {
     // SAFETY: `vesper_beacon_ring_pop_front` has exactly this signature in the export ABI; every
@@ -815,6 +884,15 @@ pub fn ring_record(records: &[repr::SpanRow], ring: &repr::RingState, offset: u6
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_mirror_slice(records, |view_records| unsafe { vesper_beacon_ring_record(result.as_mut_ptr(), view_records, (ring as *const repr::RingState).cast_mut().cast::<u64>(), offset as i64) });
     <Option<crate::port::SpanRow> as Abi>::get(&result[0..])
+}
+
+/// Calls `sampled` of the Vesper library `beacon` (`vesper_beacon_sampled`).
+pub fn sampled(context: &repr::SpanContext) -> bool {
+    // SAFETY: `vesper_beacon_sampled` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_sampled((context as *const repr::SpanContext).cast_mut().cast::<u64>()) };
+    raw != 0
 }
 
 /// Calls `span_context_new` of the Vesper library `beacon` (`vesper_beacon_span_context_new`).

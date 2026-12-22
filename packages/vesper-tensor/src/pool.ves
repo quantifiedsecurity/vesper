@@ -1,0 +1,614 @@
+// Module pool of @vesper/tensor (see lib.ves): the paged K/V pool's
+// bookkeeping and byte moves. The owner (kv.ves) holds every buffer and lends it
+// here, and checks which pool a handle belongs to.
+//
+// Layouts, all `u64` words, with a constant below for every word:
+// - `cfg`: heads, head_dim, pages, max_sequences, max_tokens_per_sequence,
+//   token_bytes, page_bytes, page references per slot (`refs`).
+// - `pages`: four words per page: owned (0 or 1), owner slot, owner
+//   generation, page generation.
+// - `slots`: five words per slot: generation, active (0 or 1), epoch,
+//   tokens, leased page count.
+// - `leases`: `LEASE_WORDS * refs` words per slot, one `(page, generation)`
+//   pair per leased page in order.
+//
+// Every call returns a `POOL_*` code and writes its results to `out`. A failed
+// call changes nothing.
+use self::num::{u64_zero};
+
+const U64_MAX: u64 = 18446744073709551615;
+
+// Tokens per K/V page, and the planes of a page: keys, then values.
+pub const PAGE_TOKENS: u64 = 16;
+const PLANES: u64 = 2;
+
+// The codes every call returns.
+pub const POOL_OK: u64 = 0;
+pub const POOL_OVERFLOW: u64 = 1;
+pub const POOL_POSITION: u64 = 2;
+pub const POOL_TOKEN_LIMIT: u64 = 3;
+pub const POOL_STALE_GENERATION: u64 = 4;
+pub const POOL_OUT_OF_PAGES: u64 = 5;
+pub const POOL_GENERATION_EXHAUSTED: u64 = 6;
+pub const POOL_SEQUENCE_LIMIT: u64 = 7;
+pub const POOL_STALE_CHECKPOINT: u64 = 8;
+pub const POOL_SHAPE: u64 = 9;
+pub const POOL_FORMAT: u64 = 10;
+pub const POOL_INVALID_CONFIG: u64 = 11;
+pub const POOL_BUDGET: u64 = 12;
+pub const POOL_FOREIGN_OWNER: u64 = 13;
+
+// The words of `kv_layout`'s `config` argument. The first five are also the
+// first five of `cfg`.
+pub const CFG_HEADS: u64 = 0;
+pub const CFG_HEAD_DIM: u64 = 1;
+pub const CFG_PAGES: u64 = 2;
+pub const CFG_MAX_SEQUENCES: u64 = 3;
+pub const CFG_MAX_TOKENS: u64 = 4;
+pub const CONFIG_MAX_BYTES: u64 = 5;
+pub const CONFIG_ELEMENT_BYTES: u64 = 6;
+// The rest of `cfg`.
+pub const CFG_TOKEN_BYTES: u64 = 5;
+pub const CFG_PAGE_BYTES: u64 = 6;
+pub const CFG_REFS: u64 = 7;
+pub const CFG_WORDS: u64 = 8;
+
+// The words `kv_layout` writes.
+pub const LAYOUT_TOKEN_BYTES: u64 = 0;
+pub const LAYOUT_PAGE_BYTES: u64 = 1;
+pub const LAYOUT_BYTES: u64 = 2;
+pub const LAYOUT_REFS: u64 = 3;
+pub const LAYOUT_WORDS: u64 = 4;
+
+// The words of one page of `pages`.
+const PAGE_OWNED: u64 = 0;
+const PAGE_SLOT: u64 = 1;
+const PAGE_OWNER_GENERATION: u64 = 2;
+const PAGE_GENERATION: u64 = 3;
+pub const PAGE_WORDS: u64 = 4;
+
+// The words of one slot of `slots`.
+const SLOT_GENERATION: u64 = 0;
+const SLOT_ACTIVE: u64 = 1;
+const SLOT_EPOCH: u64 = 2;
+const SLOT_TOKENS: u64 = 3;
+const SLOT_PAGES: u64 = 4;
+pub const SLOT_WORDS: u64 = 5;
+
+// The words of one lease: its page, then that page's generation.
+const LEASE_GENERATION: u64 = 1;
+pub const LEASE_WORDS: u64 = 2;
+
+// The words `kv_len` writes.
+pub const LEN_TOKENS: u64 = 0;
+pub const LEN_PAGES: u64 = 1;
+pub const LEN_WORDS: u64 = 2;
+// The words `kv_stats` writes.
+pub const STATS_ACTIVE: u64 = 0;
+pub const STATS_ALLOCATED: u64 = 1;
+pub const STATS_WORDS: u64 = 2;
+// The words `kv_begin` writes.
+pub const BEGIN_SLOT: u64 = 0;
+pub const BEGIN_GENERATION: u64 = 1;
+pub const BEGIN_WORDS: u64 = 2;
+// The word `kv_read` writes.
+pub const READ_AT: u64 = 0;
+pub const READ_WORDS: u64 = 1;
+// The words `kv_read_page` writes.
+pub const SPAN_FIRST: u64 = 0;
+pub const SPAN_TOKENS: u64 = 1;
+pub const SPAN_AT: u64 = 2;
+pub const SPAN_WORDS: u64 = 3;
+// The words `kv_checkpoint` writes.
+pub const MARK_EPOCH: u64 = 0;
+pub const MARK_TOKENS: u64 = 1;
+pub const MARK_WORDS: u64 = 2;
+// Ceilings on a configuration (the storage ceiling is 64 MiB).
+const MAX_PAGES: u64 = 4096;
+const MAX_SEQUENCES: u64 = 1024;
+const MAX_TOKENS_PER_SEQUENCE: u64 = 65536;
+const MAX_STORAGE: u64 = 67108864;
+const MAX_PAGE_REFERENCES: u64 = 65536;
+
+fn max_u64() -> u64 { U64_MAX }
+
+// Whether `a * b` fits in `u64`.
+fn fits(a: u64, b: u64) -> bool eff [Fail[RuntimeError]] {
+    a == 0 || b <= max_u64() / a
+}
+
+// The layout of a pool for `config` (heads, head_dim, pages, max_sequences,
+// max_tokens_per_sequence, max_bytes, element bytes): writes token_bytes,
+// page_bytes, total bytes and refs to `out`.
+pub fn kv_layout(in config: Slice[u64], inout r#out: Slice[u64]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let heads = config[(CFG_HEADS)];
+    let head_dim = config[(CFG_HEAD_DIM)];
+    let pages = config[(CFG_PAGES)];
+    let sequences = config[(CFG_MAX_SEQUENCES)];
+    let tokens = config[(CFG_MAX_TOKENS)];
+    let max_bytes = config[(CONFIG_MAX_BYTES)];
+    let element = config[(CONFIG_ELEMENT_BYTES)];
+    if heads == 0
+        || head_dim == 0
+        || pages == 0
+        || pages > MAX_PAGES
+        || sequences == 0
+        || sequences > MAX_SEQUENCES
+        || tokens == 0
+        || tokens > MAX_TOKENS_PER_SEQUENCE
+        || max_bytes == 0
+        || max_bytes > MAX_STORAGE
+    {
+        return POOL_INVALID_CONFIG;
+    }
+    // Checked products.
+    if !fits(heads, head_dim) {
+        return POOL_OVERFLOW;
+    }
+    let elements = heads * head_dim;
+    if !fits(elements, element) {
+        return POOL_OVERFLOW;
+    }
+    let token_bytes = elements * element;
+    if !fits(token_bytes, PLANES * PAGE_TOKENS) {
+        return POOL_OVERFLOW;
+    }
+    let page_bytes = token_bytes * PAGE_TOKENS * PLANES;
+    if !fits(page_bytes, pages) {
+        return POOL_OVERFLOW;
+    }
+    let bytes = page_bytes * pages;
+    if bytes > max_bytes {
+        return POOL_BUDGET;
+    }
+    if tokens > pages * PAGE_TOKENS {
+        return POOL_INVALID_CONFIG;
+    }
+    let refs = (tokens + PAGE_TOKENS - 1) / PAGE_TOKENS;
+    if refs * sequences > MAX_PAGE_REFERENCES {
+        return POOL_BUDGET;
+    }
+    r#out.set(LAYOUT_TOKEN_BYTES, token_bytes);
+    r#out.set(LAYOUT_PAGE_BYTES, page_bytes);
+    r#out.set(LAYOUT_BYTES, bytes);
+    r#out.set(LAYOUT_REFS, refs);
+    POOL_OK
+}
+
+// Whether `(slot, generation)` names an active sequence: `POOL_OK` or
+// `POOL_STALE_GENERATION`.
+fn state_code(in slots: Slice[u64], slot: u64, generation: u64) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if SLOT_WORDS * slot + SLOT_WORDS > slots.len() {
+        return POOL_STALE_GENERATION;
+    }
+    if slots[(SLOT_WORDS * slot + SLOT_ACTIVE)] == 0
+        || slots[(SLOT_WORDS * slot + SLOT_GENERATION)] != generation
+    {
+        return POOL_STALE_GENERATION;
+    }
+    POOL_OK
+}
+
+// Whether lease `(page, page_generation)` is held by `(slot, generation)`.
+fn lease_ok(
+    in pages: Slice[u64],
+    slot: u64,
+    generation: u64,
+    page: u64,
+    page_generation: u64,
+) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if PAGE_WORDS * page + PAGE_WORDS > pages.len() {
+        return false;
+    }
+    pages[(PAGE_WORDS * page + PAGE_OWNED)] == 1
+        && pages[(PAGE_WORDS * page + PAGE_SLOT)] == slot
+        && pages[(PAGE_WORDS * page + PAGE_OWNER_GENERATION)] == generation
+        && pages[(PAGE_WORDS * page + PAGE_GENERATION)] == page_generation
+}
+
+fn validate_pages(
+    in pages: Slice[u64],
+    in slots: Slice[u64],
+    in leases: Slice[u64],
+    refs: u64,
+    slot: u64,
+    generation: u64,
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let count = slots[(SLOT_WORDS * slot + SLOT_PAGES)];
+    let base = LEASE_WORDS * refs * slot;
+    // `lease_ok` for every lease, with the page index bounded once so the
+    // word offsets cannot wrap.
+    let page_count = pages.len() / PAGE_WORDS;
+    let mut at = base;
+    for _i in u64_zero()..count {
+        let page = leases[at];
+        let page_generation = leases[(at +% LEASE_GENERATION)];
+        if page >= page_count {
+            return POOL_STALE_GENERATION;
+        }
+        let q = PAGE_WORDS *% page;
+        if pages[(q +% PAGE_OWNED)] != 1
+            || pages[(q +% PAGE_SLOT)] != slot
+            || pages[(q +% PAGE_OWNER_GENERATION)] != generation
+            || pages[(q +% PAGE_GENERATION)] != page_generation
+        {
+            return POOL_STALE_GENERATION;
+        }
+        at = at +% LEASE_WORDS;
+    }
+    POOL_OK
+}
+
+// The state check alone (`len`, `page_count`, and the start of the other
+// calls): writes tokens and the leased page count.
+pub fn kv_len(in slots: Slice[u64], slot: u64, generation: u64, inout r#out: Slice[u64]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let code = state_code(in slots, slot, generation);
+    if code != POOL_OK {
+        return code;
+    }
+    r#out.set(LEN_TOKENS, slots[(SLOT_WORDS * slot + SLOT_TOKENS)]);
+    r#out.set(LEN_PAGES, slots[(SLOT_WORDS * slot + SLOT_PAGES)]);
+    POOL_OK
+}
+
+// Writes active sequences and allocated pages.
+pub fn kv_stats(in pages: Slice[u64], in slots: Slice[u64], inout r#out: Slice[u64]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut active: u64 = 0;
+    for s in u64_zero()..slots.len() / SLOT_WORDS {
+        if slots[(SLOT_WORDS * s + SLOT_ACTIVE)] == 1 {
+            active = active + 1;
+        }
+    }
+    let mut allocated: u64 = 0;
+    for p in u64_zero()..pages.len() / PAGE_WORDS {
+        if pages[(PAGE_WORDS * p + PAGE_OWNED)] == 1 {
+            allocated = allocated + 1;
+        }
+    }
+    r#out.set(STATS_ACTIVE, active);
+    r#out.set(STATS_ALLOCATED, allocated);
+    POOL_OK
+}
+
+// Starts a sequence in the first inactive slot whose generation can grow:
+// writes its slot and generation.
+pub fn kv_begin(inout slots: Slice[u64], inout r#out: Slice[u64]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = slots.len() / SLOT_WORDS;
+    let mut any_inactive = false;
+    for s in u64_zero()..n {
+        if slots[(SLOT_WORDS * s + SLOT_ACTIVE)] == 0 {
+            any_inactive = true;
+            if slots[(SLOT_WORDS * s + SLOT_GENERATION)] < max_u64() {
+                let generation = slots[(SLOT_WORDS * s + SLOT_GENERATION)] + 1;
+                slots.set(SLOT_WORDS * s + SLOT_GENERATION, generation);
+                slots.set(SLOT_WORDS * s + SLOT_ACTIVE, 1);
+                slots.set(SLOT_WORDS * s + SLOT_EPOCH, 0);
+                slots.set(SLOT_WORDS * s + SLOT_TOKENS, 0);
+                r#out.set(BEGIN_SLOT, s);
+                r#out.set(BEGIN_GENERATION, generation);
+                return POOL_OK;
+            }
+        }
+    }
+    if any_inactive {
+        POOL_GENERATION_EXHAUSTED
+    } else {
+        POOL_SEQUENCE_LIMIT
+    }
+}
+
+fn zero_view(inout view: Slice[u8]) {
+    view.fill(0);
+}
+
+fn zero(inout storage: Slice[u8], start: u64, end: u64) {
+    zero_view(inout storage[start..end]);
+}
+
+// Appends the token at `position` (the current length). `shape_ok` and
+// `format_ok` are the caller's step checks, reported after the state check. `key` and `value` are the token's bytes, or, with
+// `words` set, its f32 elements as bits, stored little-endian.
+pub fn kv_append(
+    inout storage: Slice[u8],
+    inout pages: Slice[u64],
+    inout slots: Slice[u64],
+    inout leases: Slice[u64],
+    in cfg: Slice[u64],
+    slot: u64,
+    generation: u64,
+    position: u64,
+    format_ok: bool,
+    shape_ok: bool,
+    in key: Slice[u8],
+    in value: Slice[u8],
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let code = state_code(in slots, slot, generation);
+    if code != POOL_OK {
+        return code;
+    }
+    if !format_ok {
+        return POOL_FORMAT;
+    }
+    if !shape_ok {
+        return POOL_SHAPE;
+    }
+    let token_bytes = cfg[(CFG_TOKEN_BYTES)];
+    let page_bytes = cfg[(CFG_PAGE_BYTES)];
+    let refs = cfg[(CFG_REFS)];
+    if key.len() != token_bytes || value.len() != token_bytes {
+        return POOL_SHAPE;
+    }
+    // append_with: the same state check again, then the position.
+    let tokens = slots[(SLOT_WORDS * slot + SLOT_TOKENS)];
+    if position != tokens {
+        return POOL_POSITION;
+    }
+    if position == max_u64() {
+        return POOL_OVERFLOW;
+    }
+    let new_len = position + 1;
+    if new_len > cfg[(CFG_MAX_TOKENS)] {
+        return POOL_TOKEN_LIMIT;
+    }
+    let checked = validate_pages(in pages, in slots, in leases, refs, slot, generation);
+    if checked != POOL_OK {
+        return checked;
+    }
+    let count = slots[(SLOT_WORDS * slot + SLOT_PAGES)];
+    let base = LEASE_WORDS * refs * slot;
+    let new_page = position % PAGE_TOKENS == 0;
+    let mut page: u64 = 0;
+    let mut page_generation: u64 = 0;
+    if new_page {
+        let n = pages.len() / PAGE_WORDS;
+        let mut found = false;
+        let mut any_free = false;
+        // The first free page with a generation left (`position`); `any_free`
+        // matters only when there is none.
+        let mut p: u64 = 0;
+        loop {
+            if p >= n {
+                break;
+            }
+            let at = PAGE_WORDS *% p;
+            if pages[(at +% PAGE_OWNED)] == 0 {
+                any_free = true;
+                if pages[(at +% PAGE_GENERATION)] < max_u64() {
+                    found = true;
+                    page = p;
+                    break;
+                }
+            }
+            p = p +% 1;
+        }
+        if !found {
+            return if any_free {
+                POOL_GENERATION_EXHAUSTED
+            } else {
+                POOL_OUT_OF_PAGES
+            };
+        }
+        page_generation = pages[(PAGE_WORDS * page + PAGE_GENERATION)] + 1;
+    } else {
+        if count == 0 {
+            return POOL_STALE_GENERATION;
+        }
+        let last = base + LEASE_WORDS * (count - 1);
+        page = leases[last];
+        page_generation = leases[last + LEASE_GENERATION];
+    }
+    // No failure remains.
+    if new_page {
+        let start = page * page_bytes;
+        zero(inout storage, start, start + page_bytes);
+        pages.set(PAGE_WORDS * page + PAGE_OWNED, 1);
+        pages.set(PAGE_WORDS * page + PAGE_SLOT, slot);
+        pages.set(PAGE_WORDS * page + PAGE_OWNER_GENERATION, generation);
+        pages.set(PAGE_WORDS * page + PAGE_GENERATION, page_generation);
+        leases.set(base + LEASE_WORDS * count, page);
+        leases.set(base + LEASE_WORDS * count + LEASE_GENERATION, page_generation);
+        slots.set(SLOT_WORDS * slot + SLOT_PAGES, count + 1);
+    }
+    let start = page * page_bytes + (position % PAGE_TOKENS) * token_bytes;
+    storage.copy_from(start, in key);
+    storage.copy_from(start + PAGE_TOKENS * token_bytes, in value);
+    slots.set(SLOT_WORDS * slot + SLOT_TOKENS, new_len);
+    0
+}
+
+// The byte offset of the key of token `position` (its value is one plane,
+// `16 * token_bytes`, later).
+pub fn kv_read(
+    in pages: Slice[u64],
+    in slots: Slice[u64],
+    in leases: Slice[u64],
+    in cfg: Slice[u64],
+    slot: u64,
+    generation: u64,
+    position: u64,
+    inout r#out: Slice[u64],
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let code = state_code(in slots, slot, generation);
+    if code != POOL_OK {
+        return code;
+    }
+    if position >= slots[(SLOT_WORDS * slot + SLOT_TOKENS)] {
+        return POOL_POSITION;
+    }
+    let base = LEASE_WORDS * cfg[(CFG_REFS)] * slot + LEASE_WORDS * (position / PAGE_TOKENS);
+    let page = leases[base];
+    if !lease_ok(in pages, slot, generation, page, leases[base + LEASE_GENERATION]) {
+        return POOL_STALE_GENERATION;
+    }
+    r#out.set(
+        READ_AT,
+        page * cfg[(CFG_PAGE_BYTES)] + (position % PAGE_TOKENS) * cfg[(CFG_TOKEN_BYTES)],
+    );
+    POOL_OK
+}
+
+// Leased page `index`: writes its first position, filled tokens and byte
+// offset.
+pub fn kv_read_page(
+    in pages: Slice[u64],
+    in slots: Slice[u64],
+    in leases: Slice[u64],
+    in cfg: Slice[u64],
+    slot: u64,
+    generation: u64,
+    index: u64,
+    inout r#out: Slice[u64],
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let code = state_code(in slots, slot, generation);
+    if code != POOL_OK {
+        return code;
+    }
+    if index >= slots[(SLOT_WORDS * slot + SLOT_PAGES)] {
+        return POOL_POSITION;
+    }
+    let base = LEASE_WORDS * cfg[(CFG_REFS)] * slot + LEASE_WORDS * index;
+    let page = leases[base];
+    if !lease_ok(in pages, slot, generation, page, leases[base + LEASE_GENERATION]) {
+        return POOL_STALE_GENERATION;
+    }
+    let first = index * PAGE_TOKENS;
+    let mut tokens = slots[(SLOT_WORDS * slot + SLOT_TOKENS)] - first;
+    if tokens > PAGE_TOKENS {
+        tokens = PAGE_TOKENS;
+    }
+    r#out.set(SPAN_FIRST, first);
+    r#out.set(SPAN_TOKENS, tokens);
+    r#out.set(SPAN_AT, page * cfg[(CFG_PAGE_BYTES)]);
+    POOL_OK
+}
+
+// Writes the epoch and token count a checkpoint records.
+pub fn kv_checkpoint(
+    in slots: Slice[u64],
+    slot: u64,
+    generation: u64,
+    inout r#out: Slice[u64],
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let code = state_code(in slots, slot, generation);
+    if code != POOL_OK {
+        return code;
+    }
+    if slots[(SLOT_WORDS * slot + SLOT_EPOCH)] == max_u64() {
+        return POOL_GENERATION_EXHAUSTED;
+    }
+    r#out.set(MARK_EPOCH, slots[(SLOT_WORDS * slot + SLOT_EPOCH)]);
+    r#out.set(MARK_TOKENS, slots[(SLOT_WORDS * slot + SLOT_TOKENS)]);
+    POOL_OK
+}
+
+// Frees and zeroes page `page`.
+fn clear_page(inout storage: Slice[u8], inout pages: Slice[u64], page_bytes: u64, page: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let start = page * page_bytes;
+    zero(inout storage, start, start + page_bytes);
+    pages.set(PAGE_WORDS * page + PAGE_OWNED, 0);
+    pages.set(PAGE_WORDS * page + PAGE_SLOT, 0);
+    pages.set(PAGE_WORDS * page + PAGE_OWNER_GENERATION, 0);
+}
+
+// Rolls back to a checkpoint `(epoch, tokens)` of this sequence; the
+// wrapper checked that the checkpoint belongs to it (`same_owner`).
+pub fn kv_rollback(
+    inout storage: Slice[u8],
+    inout pages: Slice[u64],
+    inout slots: Slice[u64],
+    in leases: Slice[u64],
+    in cfg: Slice[u64],
+    slot: u64,
+    generation: u64,
+    same_owner: bool,
+    epoch: u64,
+    tokens: u64,
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let code = state_code(in slots, slot, generation);
+    if code != POOL_OK {
+        return code;
+    }
+    if !same_owner {
+        return POOL_FOREIGN_OWNER;
+    }
+    let current = slots[(SLOT_WORDS * slot + SLOT_EPOCH)];
+    if epoch != current || tokens > slots[(SLOT_WORDS * slot + SLOT_TOKENS)] {
+        return POOL_STALE_CHECKPOINT;
+    }
+    if current == max_u64() {
+        return POOL_GENERATION_EXHAUSTED;
+    }
+    let refs = cfg[(CFG_REFS)];
+    let checked = validate_pages(in pages, in slots, in leases, refs, slot, generation);
+    if checked != POOL_OK {
+        return checked;
+    }
+    let token_bytes = cfg[(CFG_TOKEN_BYTES)];
+    let page_bytes = cfg[(CFG_PAGE_BYTES)];
+    let keep = (tokens + PAGE_TOKENS - 1) / PAGE_TOKENS;
+    let base = LEASE_WORDS * refs * slot;
+    let mut count = slots[(SLOT_WORDS * slot + SLOT_PAGES)];
+    loop {
+        if count <= keep {
+            break;
+        }
+        count = count - 1;
+        clear_page(inout storage, inout pages, page_bytes, leases[base + LEASE_WORDS * count]);
+    }
+    slots.set(SLOT_WORDS * slot + SLOT_PAGES, count);
+    let tail = tokens % PAGE_TOKENS;
+    if tail != 0 {
+        let start = leases[base + LEASE_WORDS * (keep - 1)] * page_bytes;
+        let plane = PAGE_TOKENS * token_bytes;
+        zero(inout storage, start + tail * token_bytes, start + plane);
+        zero(inout storage, start + plane + tail * token_bytes, start + page_bytes);
+    }
+    slots.set(SLOT_WORDS * slot + SLOT_TOKENS, tokens);
+    slots.set(SLOT_WORDS * slot + SLOT_EPOCH, current + 1);
+    POOL_OK
+}
+
+// Releases a sequence: frees and zeroes its pages and deactivates the slot.
+pub fn kv_release(
+    inout storage: Slice[u8],
+    inout pages: Slice[u64],
+    inout slots: Slice[u64],
+    in leases: Slice[u64],
+    in cfg: Slice[u64],
+    slot: u64,
+    generation: u64,
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let code = state_code(in slots, slot, generation);
+    if code != POOL_OK {
+        return code;
+    }
+    let refs = cfg[(CFG_REFS)];
+    let checked = validate_pages(in pages, in slots, in leases, refs, slot, generation);
+    if checked != POOL_OK {
+        return checked;
+    }
+    let base = LEASE_WORDS * refs * slot;
+    let mut count = slots[(SLOT_WORDS * slot + SLOT_PAGES)];
+    loop {
+        if count == 0 {
+            break;
+        }
+        count = count - 1;
+        clear_page(
+            inout storage,
+            inout pages,
+            cfg[(CFG_PAGE_BYTES)],
+            leases[base + LEASE_WORDS * count],
+        );
+    }
+    slots.set(SLOT_WORDS * slot + SLOT_PAGES, 0);
+    slots.set(SLOT_WORDS * slot + SLOT_TOKENS, 0);
+    slots.set(SLOT_WORDS * slot + SLOT_ACTIVE, 0);
+    POOL_OK
+}

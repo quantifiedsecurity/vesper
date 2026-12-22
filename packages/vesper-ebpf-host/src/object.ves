@@ -3,7 +3,24 @@
 // form `@vesper/ebpf::elf` writes.
 
 use @vesper/ebpf::btf::subprog_starts;
-use @vesper/ebpf::elf::{maps_btf, needs_ext, program_section, write_object as write_flat};
+use @vesper/ebpf::elf::{
+    FIELD_PAIR_STRIDE,
+    SEC_KPROBE,
+    SEC_SCHED_CLS,
+    SEC_TRACEPOINT,
+    SEC_XDP,
+    WO_ERR_CODE,
+    WO_ERR_DETAIL,
+    WO_ERR_EXT,
+    WO_ERR_MISSING_MAP,
+    WO_ERR_MISSING_SLOT,
+    WO_ERR_WORDS,
+    map_struct_size,
+    maps_btf,
+    needs_ext,
+    program_section,
+    write_object as write_flat,
+};
 use @vesper/ebpf::prog::{
     FN_WORD_ENTRY,
     FN_WORD_NAME_END,
@@ -26,30 +43,16 @@ use self::program::{Program, pool_text};
 use self::reader::BtfError;
 use self::text::{at, bytes_of, text_with};
 
-// `program_section`'s program type codes.
-const SECTION_XDP: u64 = 0;
-const SECTION_SCHED_CLS: u64 = 1;
-const SECTION_TRACEPOINT: u64 = 2;
-const SECTION_KPROBE: u64 = 3;
-// The writer's error codes (`err[0]`).
-const ERROR_MISSING_SLOT: u64 = 1;
-const ERROR_EXT: u64 = 2;
-const ERROR_MISSING_MAP: u64 = 3;
-const ERROR_WORDS: u64 = 2;
-// Words of a map for `maps_btf`, and (field, value) words per field.
-const PAIR_WORDS: u64 = 2;
-const MAP_FIELD_BYTES: u64 = 8;
-
 pub enum ElfError {
     ElfWrite(ChunkSeq[u8]),
 }
 
 fn section_code(t: ProgramType) -> u64 {
     match t {
-        ProgramType::Xdp => SECTION_XDP,
-        ProgramType::SchedCls => SECTION_SCHED_CLS,
-        ProgramType::Tracepoint => SECTION_TRACEPOINT,
-        ProgramType::Kprobe => SECTION_KPROBE,
+        ProgramType::Xdp => SEC_XDP,
+        ProgramType::SchedCls => SEC_SCHED_CLS,
+        ProgramType::Tracepoint => SEC_TRACEPOINT,
+        ProgramType::Kprobe => SEC_KPROBE,
     }
 }
 
@@ -89,7 +92,7 @@ fn maps_blob(in prog: Program) -> MapsBtf {
         names.extend(in name.as_slice());
         offsets.push(size);
         let fields = map_field_pairs(in prog, m);
-        size = size +% MAP_FIELD_BYTES *% (fields.len() / PAIR_WORDS);
+        size = size +% map_struct_size(fields.len() / FIELD_PAIR_STRIDE);
     }
     MapsBtf { btf: maps_btf(in words.as_slice(), in names.as_slice()), offsets, size }
 }
@@ -176,7 +179,7 @@ pub fn write_object(in prog: Program) -> ChunkSeq[u8] eff [Fail[ElfError]] {
         words.push(len);
         words.push(at(in offsets, m));
         let fields = map_field_pairs(in prog, m);
-        words.push(fields.len() / PAIR_WORDS);
+        words.push(fields.len() / FIELD_PAIR_STRIDE);
     }
     for f in 0..prog.base.fn_count() {
         let fname = pool_text(
@@ -205,7 +208,7 @@ pub fn write_object(in prog: Program) -> ChunkSeq[u8] eff [Fail[ElfError]] {
         words.push(prog.base.map_reloc_word(r, RELOC_WORD_MAP));
     }
     let mut err: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..ERROR_WORDS {
+    for i in 0..WO_ERR_WORDS {
         err.push(0);
     }
     let bytes = write_flat(
@@ -214,19 +217,19 @@ pub fn write_object(in prog: Program) -> ChunkSeq[u8] eff [Fail[ElfError]] {
         in words.as_slice(),
         in btf.as_slice(),
         in ext.as_slice(),
-        inout err[0..ERROR_WORDS],
+        inout err[0..WO_ERR_WORDS],
     );
-    let code = at(in err, 0);
-    let detail = at(in err, 1);
-    if code == ERROR_MISSING_SLOT {
+    let code = at(in err, WO_ERR_CODE);
+    let detail = at(in err, WO_ERR_DETAIL);
+    if code == WO_ERR_MISSING_SLOT {
         let mut m = bytes_of("ELF write: relocation at missing slot ");
         put_u64(inout m, detail);
         Fail::raise(ElfError::ElfWrite(m));
     }
-    if code == ERROR_EXT {
+    if code == WO_ERR_EXT {
         Fail::raise(ElfError::ElfWrite(text_with("ELF write: ", in failure.as_slice())));
     }
-    if code == ERROR_MISSING_MAP {
+    if code == WO_ERR_MISSING_MAP {
         let mut m = bytes_of("ELF write: relocation to missing map ");
         put_u64(inout m, detail);
         Fail::raise(ElfError::ElfWrite(m));

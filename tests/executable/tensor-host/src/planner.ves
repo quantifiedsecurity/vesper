@@ -1,0 +1,479 @@
+// The dimension planner: normal forms, obligations, budgets and foreign handles.
+use self::support::{WORD_KIND, check, error_word};
+use @vesper/tensor::dims::{
+    CheckedShape,
+    DimId,
+    Dimensions,
+    Environment,
+    MatmulAxes,
+    MatmulShape,
+    ObligationKind,
+    check_gqa,
+    environment,
+    gqa_kv_head,
+    new_dimensions,
+    same_canonical,
+};
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::num::u64_zero;
+
+const KIND_LIMIT: u64 = 1;
+const KIND_OVERFLOW: u64 = 2;
+const KIND_FOREIGN: u64 = 3;
+const KIND_BAD_NAME: u64 = 4;
+const KIND_SHAPE: u64 = 5;
+const KIND_UNRESOLVED: u64 = 6;
+const U64_LARGEST: u64 = 18446744073709551615;
+const NODE_BUDGET: u64 = 64;
+const DEPTH_BUDGET: u64 = 16;
+const FACTOR_BUDGET: u64 = 16;
+// One byte more than the longest name.
+const LONG_NAME: u64 = 129;
+const LETTER_X: u8 = 120;
+
+fn kind_of(word: u64) -> u64 {
+    word / WORD_KIND
+}
+
+fn env1(in name: Slice[u8], value: u64) -> Environment
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut env = environment();
+    env.bind(in name, value);
+    env
+}
+
+fn env2(in first: Slice[u8], a: u64, in second: Slice[u8], b: u64) -> Environment
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut env = env1(in first, a);
+    env.bind(in second, b);
+    env
+}
+
+fn discharge_word(in shape: CheckedShape, in d: Dimensions, in env: Environment) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        shape.discharge(in d, in env);
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn normalize_word(in d: Dimensions, id: DimId, in env: Environment) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        let form = d.normalize(id, in env);
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn matmul_word(in d: Dimensions, axes: MatmulAxes, block: Option[u64], in env: Environment) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        let shape = d.matmul(axes, block, in env);
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn output_word(in d: Dimensions, axes: MatmulAxes, in env: Environment, budget: u64) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        let shape = d.resolved_matmul(axes, Option::Some(32), in env, budget);
+        if shape.m == 3 && shape.n == 7 {
+            u64_zero()
+        } else {
+            U64_LARGEST
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn multiply_word(inout d: Dimensions, a: DimId, b: DimId) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        let id = d.multiply(a, b);
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn value_word(in d: Dimensions, id: DimId, in env: Environment) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        let value = d.value(id, in env);
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn symbol_word(inout d: Dimensions, in name: Slice[u8]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        let id = d.symbol(in name);
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn constant_word(inout d: Dimensions, value: u64) -> u64 eff [Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        let id = d.constant(value);
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn products() -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut d = new_dimensions(NODE_BUDGET, DEPTH_BUDGET, FACTOR_BUDGET);
+    let batch = d.symbol(in "Batch".as_bytes());
+    let heads = d.symbol(in "Heads".as_bytes());
+    let two = d.constant(2);
+    let left_pair = d.multiply(batch, two);
+    let left = d.multiply(left_pair, heads);
+    let right_pair = d.multiply(heads, batch);
+    let right = d.multiply(two, right_pair);
+    let none = environment();
+    let a = d.normalize(left, in none);
+    let b = d.normalize(right, in none);
+    failed = failed + check(same_canonical(in a, in b), "equal products normalize alike");
+    let checked = d.unify(left, right, in none);
+    failed = failed + check(!checked.is_resolved(), "symbolic equality is pending");
+    failed = failed
+        + check(
+            kind_of(discharge_word(in checked, in d, in none)) == KIND_UNRESOLVED,
+            "unbound symbols stay unresolved",
+        );
+    let mut env = env2(in "Batch".as_bytes(), 4, in "Heads".as_bytes(), 8);
+    failed = failed
+        + check(discharge_word(in checked, in d, in env) == 0, "bound symbols discharge");
+    failed = failed + check(d.value(left, in env) == 64, "product value");
+    env.bind(in "Batch".as_bytes(), U64_LARGEST);
+    failed = failed
+        + check(
+            kind_of(discharge_word(in checked, in d, in env)) == KIND_OVERFLOW,
+            "bound products may overflow",
+        );
+    failed
+}
+
+fn pair_discharges(in shape: CheckedShape, in d: Dimensions, a: u64, b: u64) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let env = env2(in "A".as_bytes(), a, in "B".as_bytes(), b);
+    discharge_word(in shape, in d, in env) == 0
+}
+
+fn ambiguous() -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut d = new_dimensions(32, DEPTH_BUDGET, FACTOR_BUDGET);
+    let a = d.symbol(in "A".as_bytes());
+    let b = d.symbol(in "B".as_bytes());
+    let ab = d.multiply(a, b);
+    let twelve = d.constant(12);
+    let none = environment();
+    let pending = d.unify(ab, twelve, in none);
+    let mut one_equality = pending.obligations.len() == 1;
+    if one_equality {
+        let first = pending.obligations[0];
+        match first.kind {
+            MustEqual => {}
+            _ => {
+                one_equality = false;
+            }
+        }
+    }
+    failed = failed + check(one_equality, "one pending equality");
+    failed = failed
+        + check(
+            pair_discharges(in pending, in d, 3, 4)
+                && pair_discharges(in pending, in d, 2, 6)
+                && !pair_discharges(in pending, in d, 4, 4)
+                && !pair_discharges(in pending, in d, 0, 12),
+            "no factor is inferred",
+        );
+    let zero = d.constant(0);
+    let za = d.multiply(zero, a);
+    let cancelled = d.unify(za, zero, in none);
+    failed = failed + check(!cancelled.is_resolved(), "zero is not cancelled");
+    let max = d.constant(U64_LARGEST);
+    let two = d.constant(2);
+    let overflowing = d.multiply(max, two);
+    let zero_overflow = d.multiply(zero, overflowing);
+    failed = failed
+        + check(
+            kind_of(normalize_word(in d, zero_overflow, in none)) == KIND_OVERFLOW,
+            "a zero factor keeps the overflow",
+        );
+    failed
+}
+
+fn matmul() -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut d = new_dimensions(NODE_BUDGET, DEPTH_BUDGET, FACTOR_BUDGET);
+    let m = d.constant(3);
+    let k = d.symbol(in "K".as_bytes());
+    let rk = d.constant(64);
+    let n = d.symbol(in "N".as_bytes());
+    let axes = MatmulAxes { m, left_k: k, right_k: rk, n };
+    let none = environment();
+    let pending = d.matmul(axes, Option::Some(32), in none);
+    failed = failed + check(!pending.is_resolved(), "symbolic matmul is pending");
+    let env = env2(in "K".as_bytes(), 64, in "N".as_bytes(), 7);
+    failed = failed + check(discharge_word(in pending, in d, in env) == 0, "matmul discharges");
+    failed = failed + check(output_word(in d, axes, in env, 21) == 0, "resolved matmul shape");
+    failed = failed
+        + check(kind_of(output_word(in d, axes, in env, 20)) == KIND_LIMIT, "output budget");
+    failed = failed
+        + check(
+            kind_of(matmul_word(in d, axes, Option::Some(0), in env)) == KIND_SHAPE,
+            "zero block",
+        );
+    let mismatch = env2(in "K".as_bytes(), 32, in "N".as_bytes(), 7);
+    failed = failed
+        + check(
+            kind_of(matmul_word(in d, axes, Option::Some(32), in mismatch)) == KIND_SHAPE,
+            "contraction mismatch",
+        );
+    let odd = d.constant(33);
+    let misaligned = MatmulAxes { m, left_k: odd, right_k: odd, n: m };
+    failed = failed
+        + check(matmul_word(in d, misaligned, Option::Some(32), in env) != 0, "block alignment");
+    let zero = d.constant(0);
+    let empty = MatmulAxes { m: zero, left_k: rk, right_k: rk, n: m };
+    failed = failed + check(matmul_word(in d, empty, Option::None, in env) != 0, "zero axis");
+    let max = d.constant(U64_LARGEST);
+    let big = MatmulAxes { m: max, left_k: rk, right_k: rk, n: m };
+    failed = failed
+        + check(
+            kind_of(matmul_word(in d, big, Option::None, in env)) == KIND_OVERFLOW,
+            "element count overflow",
+        );
+    let overflow_env = env2(in "K".as_bytes(), 64, in "N".as_bytes(), U64_LARGEST);
+    failed = failed
+        + check(
+            kind_of(discharge_word(in pending, in d, in overflow_env)) == KIND_OVERFLOW,
+            "late element count overflow",
+        );
+    failed
+}
+
+fn ratio_word(query: u64, kv: u64) -> u64 eff [Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        let group = check_gqa(query, kv);
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+// The K/V head of `head`, or `U64_LARGEST` when it is refused.
+fn kv_head_or_largest(query: u64, kv: u64, head: u64) -> u64 eff [Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        gqa_kv_head(query, kv, head)
+    } with {
+        return v => v,
+        raise(e, _) => U64_LARGEST
+    }
+}
+
+fn gqa() -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut ratios = true;
+    for q in u64_zero()..20 {
+        for kv in u64_zero()..12 {
+            let mut valid = false;
+            if q > 0 && kv > 0 {
+                valid = q % kv == 0;
+            }
+            if (ratio_word(q, kv) == 0) != valid {
+                ratios = false;
+            }
+            if valid {
+                for head in u64_zero()..q {
+                    if kv_head_or_largest(q, kv, head) >= kv {
+                        ratios = false;
+                    }
+                }
+                if kv_head_or_largest(q, kv, q) != U64_LARGEST {
+                    ratios = false;
+                }
+            }
+        }
+    }
+    failed = failed + check(ratios, "grouped-query ratios");
+    let mut d = new_dimensions(16, 8, 8);
+    let q = d.symbol(in "QueryHeads".as_bytes());
+    let kv = d.symbol(in "KvHeads".as_bytes());
+    let w = d.symbol(in "HeadDim".as_bytes());
+    let none = environment();
+    let pending = d.gqa_rope(q, kv, w, in none);
+    failed = failed
+        + check(
+            rope_discharges(in pending, in d, 32, 8, 128)
+                && !rope_discharges(in pending, in d, 0, 8, 128)
+                && !rope_discharges(in pending, in d, 32, 0, 128)
+                && !rope_discharges(in pending, in d, 32, 8, 0)
+                && !rope_discharges(in pending, in d, 32, 8, 3)
+                && !rope_discharges(in pending, in d, 31, 8, 128),
+            "rotary grouped-query shapes",
+        );
+    failed
+}
+
+fn rope_discharges(
+    in shape: CheckedShape,
+    in d: Dimensions,
+    query: u64,
+    kv: u64,
+    width: u64,
+) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut env = env2(in "QueryHeads".as_bytes(), query, in "KvHeads".as_bytes(), kv);
+    env.bind(in "HeadDim".as_bytes(), width);
+    discharge_word(in shape, in d, in env) == 0
+}
+
+fn arena_word(nodes: u64, depth: u64, factors: u64) -> u64
+    eff [Ffi[TensorHost], Fail[RuntimeError]] {
+    handle Fail[TensorError] in {
+        let made = new_dimensions(nodes, depth, factors);
+        u64_zero()
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn limits() -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    failed = failed + check(arena_word(4097, 2, 2) != 0, "node ceiling");
+    let mut d = new_dimensions(8, 3, 2);
+    let a = d.symbol(in "Seq".as_bytes());
+    let mut long = ChunkSeq::with_capacity[u8](LONG_NAME);
+    long.resize(LONG_NAME, LETTER_X);
+    failed = failed
+        + check(
+            kind_of(symbol_word(inout d, in "".as_bytes())) == KIND_BAD_NAME
+                && kind_of(symbol_word(inout d, in long.as_slice())) == KIND_BAD_NAME,
+            "names",
+        );
+    let aa = d.multiply(a, a);
+    let aaa = d.multiply(aa, a);
+    let none = environment();
+    failed = failed
+        + check(kind_of(normalize_word(in d, aaa, in none)) == KIND_LIMIT, "factor budget");
+    failed = failed + check(kind_of(multiply_word(inout d, aaa, a)) == KIND_LIMIT, "depth budget");
+    let mut foreign = new_dimensions(8, 8, 8);
+    let f = foreign.constant(4);
+    failed = failed
+        + check(
+            kind_of(value_word(in d, f, in none)) == KIND_FOREIGN
+                && kind_of(multiply_word(inout d, a, f)) == KIND_FOREIGN,
+            "foreign dimensions",
+        );
+    let mut tiny = new_dimensions(1, 1, 1);
+    failed = failed + check(constant_word(inout tiny, 1) == 0, "one node");
+    failed = failed + check(kind_of(constant_word(inout tiny, 2)) == KIND_LIMIT, "node budget");
+    failed
+}
+
+fn products_of_inputs() -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut d = new_dimensions(8, 8, 8);
+    let large = d.constant(U64_LARGEST);
+    let two = d.constant(2);
+    let one = d.constant(1);
+    let none = environment();
+    let wide = MatmulAxes { m: two, left_k: large, right_k: large, n: one };
+    failed = failed
+        + check(
+            kind_of(matmul_word(in d, wide, Option::None, in none)) == KIND_OVERFLOW,
+            "input product overflow",
+        );
+    let outer = MatmulAxes { m: large, left_k: one, right_k: one, n: large };
+    failed = failed
+        + check(
+            kind_of(matmul_word(in d, outer, Option::None, in none)) == KIND_OVERFLOW,
+            "output product overflow",
+        );
+    let symbolic = d.symbol(in "K".as_bytes());
+    let axes = MatmulAxes { m: two, left_k: symbolic, right_k: symbolic, n: one };
+    let pending = d.matmul(axes, Option::None, in none);
+    let env = env1(in "K".as_bytes(), U64_LARGEST);
+    failed = failed
+        + check(
+            kind_of(discharge_word(in pending, in d, in env)) == KIND_OVERFLOW,
+            "late input product overflow",
+        );
+    failed
+}
+
+fn final_bindings() -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut d = new_dimensions(8, 8, 8);
+    let k = d.symbol(in "K".as_bytes());
+    let fixed = d.constant(32);
+    let one = d.constant(1);
+    let env = env1(in "K".as_bytes(), 32);
+    let axes = MatmulAxes { m: one, left_k: k, right_k: fixed, n: one };
+    let checked = d.matmul(axes, Option::Some(32), in env);
+    failed = failed + check(checked.is_resolved(), "resolved under the planning environment");
+    failed = failed + check(discharge_word(in checked, in d, in env) == 0, "resolved discharges");
+    let none = environment();
+    failed = failed
+        + check(
+            kind_of(discharge_word(in checked, in d, in none)) == KIND_UNRESOLVED,
+            "proven predicates are checked again",
+        );
+    let other = env1(in "K".as_bytes(), 64);
+    failed = failed + check(discharge_word(in checked, in d, in other) != 0, "a changed binding");
+    failed
+}
+
+fn run_planner() -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    products() + ambiguous() + matmul() + gqa() + limits() + products_of_inputs() + final_bindings()
+}
+
+pub fn planner_checks() -> u64 eff [Ffi[TensorHost], Ffi[StdFs]] {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                run_planner()
+            } with {
+                return v => v,
+                raise(e, k) => check(false, "planner: runtime error")
+            }
+        } with {
+            return v => v,
+            raise(e, k) => check(false, "planner: arithmetic overflow")
+        }
+    } with {
+        return v => v,
+        raise(e, k) => check(false, "planner: tensor error")
+    }
+}

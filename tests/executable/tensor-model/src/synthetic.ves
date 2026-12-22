@@ -1,0 +1,83 @@
+// A deterministic llama2.c checkpoint of any shape: uniform weights scaled by fan-in, unit-ish
+// RMS scales and zero RoPE tables.
+use self::support::{append_le};
+
+const HEADER_FIELD_BYTES: u64 = 4;
+const F32_BYTES: u64 = 4;
+const RMS_SPREAD: f32 = 0.1;
+const UNIT_STEPS: f32 = 16777216.0;
+const UNIT_SHIFT: u64 = 40;
+
+// The next value of a 64-bit xorshift.
+pub fn next_random(inout state: u64) -> u64 {
+    state = state ^ bit_shl(state, 13);
+    state = state ^ bit_shr(state, 7);
+    state = state ^ bit_shl(state, 17);
+    state
+}
+
+// Uniform in [-1, 1).
+fn unit(inout state: u64) -> f32 {
+    let bits = next_random(inout state);
+    nearest_f32(wrapping_u32(bit_shr(bits, UNIT_SHIFT))) / UNIT_STEPS * 2.0 - 1.0
+}
+
+fn put_f32(inout bytes: ChunkSeq[u8], value: f32) {
+    append_le(inout bytes, widen_u64(to_bits_f32(value)), F32_BYTES);
+}
+
+fn put_uniform(inout bytes: ChunkSeq[u8], inout state: u64, count: u64, scale: f32) {
+    for _i in 0..count {
+        put_f32(inout bytes, unit(inout state) * scale);
+    }
+}
+
+fn put_scales(inout bytes: ChunkSeq[u8], inout state: u64, count: u64) {
+    for _i in 0..count {
+        put_f32(inout bytes, 1.0 + RMS_SPREAD * unit(inout state));
+    }
+}
+
+pub copy struct Shape {
+    pub dim: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub vocab: u64,
+    pub seq_len: u64,
+}
+
+// The checkpoint of `shape` drawn from `seed`; `scale` is 1.7 / sqrt(fan_in) of its matrices,
+// whose fan-in is the same when `dim == hidden`.
+pub fn checkpoint(shape: Shape, seed: u64, scale: f32) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let dim = shape.dim;
+    let hidden = shape.hidden;
+    let layers = shape.layers;
+    let kv_dim = shape.kv_heads * dim / shape.heads;
+    let mut state = seed;
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    append_le(inout bytes, dim, HEADER_FIELD_BYTES);
+    append_le(inout bytes, hidden, HEADER_FIELD_BYTES);
+    append_le(inout bytes, layers, HEADER_FIELD_BYTES);
+    append_le(inout bytes, shape.heads, HEADER_FIELD_BYTES);
+    append_le(inout bytes, shape.kv_heads, HEADER_FIELD_BYTES);
+    append_le(inout bytes, shape.vocab, HEADER_FIELD_BYTES);
+    append_le(inout bytes, shape.seq_len, HEADER_FIELD_BYTES);
+    put_uniform(inout bytes, inout state, shape.vocab * dim, 1.0);
+    put_scales(inout bytes, inout state, layers * dim);
+    put_uniform(inout bytes, inout state, layers * dim * dim, scale);
+    put_uniform(inout bytes, inout state, layers * kv_dim * dim, scale);
+    put_uniform(inout bytes, inout state, layers * kv_dim * dim, scale);
+    put_uniform(inout bytes, inout state, layers * dim * dim, scale);
+    put_scales(inout bytes, inout state, layers * dim);
+    put_uniform(inout bytes, inout state, layers * hidden * dim, scale);
+    put_uniform(inout bytes, inout state, layers * dim * hidden, scale);
+    put_uniform(inout bytes, inout state, layers * hidden * dim, scale);
+    put_scales(inout bytes, inout state, dim);
+    for _i in 0..(shape.seq_len * (dim / shape.heads)) {
+        put_f32(inout bytes, 0.0);
+    }
+    bytes
+}

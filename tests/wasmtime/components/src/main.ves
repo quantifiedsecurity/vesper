@@ -2,6 +2,7 @@
 // the number of the first check that failed.
 use @vesper/wasmtime::{
     EngineSettings,
+    HostResource,
     StoreLimits,
     TrapKind,
     ValueKind,
@@ -11,6 +12,7 @@ use @vesper/wasmtime::{
     call,
     compile_component,
     delete_values,
+    drop_resource,
     element_of,
     error_message,
     exported_function,
@@ -36,11 +38,13 @@ use @vesper/wasmtime::{
     set_bytes,
     set_field_name,
     set_fuel,
+    set_host_resource,
     set_option,
     set_result,
     set_scalar,
     set_variant,
     string_of,
+    take_host_resource,
     trap_kind,
     value_at,
     variant_payload,
@@ -516,10 +520,183 @@ fn compound_values(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMem
     0
 }
 
+// The host's number for the `counter` resource type.
+const COUNTER_TYPE: u32 = 7;
+// The words the counter host keeps.
+const DROPS: u64 = 0;
+const DROPPED_REP: u64 = 1;
+const CONSUMED_REP: u64 = 2;
+const COUNTER_WORDS: u64 = 3;
+// The number of the first counter the guest makes. The second is one more.
+const FIRST_COUNTER: u64 = 5;
+
+fn counter_word(data: u64, index: u64) -> u64 {
+    data +% index *% WORD_BYTES
+}
+
+fn make_counter(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let start = wrapping_u32(scalar_of(args));
+    let made = HostResource { rep: start, ty: COUNTER_TYPE, owned: true };
+    set_host_resource(context, results, in made)
+}
+
+// Answers the counter's own number, for a borrow and for an own alike.
+fn read_counter(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let found = match take_host_resource(context, args) {
+        Option::Some(held) => held,
+        Option::None => return host_error("not a host resource"),
+    };
+    if found.ty != COUNTER_TYPE || found.owned {
+        return host_error("expected a borrowed counter");
+    }
+    set_scalar(results, in ValueKind::U32, wrapping_u64(found.rep));
+    0
+}
+
+fn consume_counter(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let found = match take_host_resource(context, args) {
+        Option::Some(held) => held,
+        Option::None => return host_error("not a host resource"),
+    };
+    if found.ty != COUNTER_TYPE || !found.owned {
+        return host_error("expected an owned counter");
+    }
+    write_word(counter_word(data, CONSUMED_REP), wrapping_u64(found.rep));
+    set_scalar(results, in ValueKind::U32, wrapping_u64(found.rep));
+    0
+}
+
+fn drop_counter(data: u64, context: u64, rep: u32) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let drops = counter_word(data, DROPS);
+    write_word(drops, wrapping_add(word_at(drops), 1));
+    write_word(counter_word(data, DROPPED_REP), wrapping_u64(rep));
+    0
+}
+
+fn register_counters(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let api = match linker_instance(linker, "test:host/counters") {
+        Result::Ok(found) => found,
+        Result::Err(_) => return false,
+    };
+    let resource_type = Wasmtime::wasmtime_component_resource_type_new_host(COUNTER_TYPE);
+    let declared = Wasmtime::wasmtime_component_linker_instance_add_resource(
+        api,
+        in "counter".as_bytes(),
+        resource_type,
+        drop_counter,
+        data,
+        0,
+    );
+    Wasmtime::wasmtime_component_resource_type_delete(resource_type);
+    let made = Wasmtime::wasmtime_component_linker_instance_add_func(
+        api,
+        in "[constructor]counter".as_bytes(),
+        make_counter,
+        data,
+        0,
+    );
+    let read = Wasmtime::wasmtime_component_linker_instance_add_func(
+        api,
+        in "[method]counter.read".as_bytes(),
+        read_counter,
+        data,
+        0,
+    );
+    let consumed = Wasmtime::wasmtime_component_linker_instance_add_func(
+        api,
+        in "consume".as_bytes(),
+        consume_counter,
+        data,
+        0,
+    );
+    Wasmtime::wasmtime_component_linker_instance_delete(api);
+    declared == 0 && made == 0 && read == 0 && consumed == 0
+}
+
+// Checks 11 to 14: a host resource made, borrowed, dropped and given back.
+fn resources(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let world = match open(in wat, false) {
+        Option::Some(opened) => opened,
+        Option::None => return 11,
+    };
+    let data = allocate(COUNTER_WORDS, WORD_BYTES);
+    if !register_counters(world.linker, data) {
+        return 11;
+    }
+    let instance = match instantiate(world.linker, world.context, world.component) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 11,
+    };
+    let args = new_values(1);
+    let results = new_values(1);
+    set_scalar(args, in ValueKind::U32, FIRST_COUNTER);
+    let failed = run(world.context, in instance, "run", args, 1, results, 1);
+    // Both reads and `consume` answer a counter's number.
+    let second_counter = FIRST_COUNTER +% 1;
+    let answered = FIRST_COUNTER +% second_counter +% FIRST_COUNTER;
+    if failed.is_some() || scalar_of(results) != answered {
+        return 12;
+    }
+    // Only the dropped counter is destroyed: the other one is the host's now.
+    if word_at(counter_word(data, DROPS)) != 1
+        || word_at(counter_word(data, DROPPED_REP)) != second_counter
+        || word_at(counter_word(data, CONSUMED_REP)) != FIRST_COUNTER
+        || take_host_resource(world.context, args).is_some()
+    {
+        return 13;
+    }
+    // A handle the guest never gets is released by `drop_resource`, and a
+    // released one cannot be read.
+    let made = HostResource { rep: wrapping_u32(FIRST_COUNTER), ty: COUNTER_TYPE, owned: true };
+    if set_host_resource(world.context, results, in made) != 0
+        || drop_resource(world.context, results) != 0
+        || take_host_resource(world.context, results).is_some()
+    {
+        return 14;
+    }
+    if set_host_resource(world.context, results, in made) != 0
+        || take_host_resource(world.context, results)
+            .is_none()
+            // What was read is `false` now.
+    || scalar_of(results) != 0 || take_host_resource(world.context, results).is_some() {
+        return 14;
+    }
+    delete_values(args, 1);
+    delete_values(results, 1);
+    release(data);
+    close(sink world);
+    0
+}
+
 pub fn main() -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let calls = include_str("data/calls.wat");
     let host = include_str("data/host.wat");
     let values = include_str("data/values.wat");
+    let counters = include_str("data/resources.wat");
     let first = calls_and_limits(in calls.as_bytes());
     if first != 0 {
         return first;
@@ -532,5 +709,9 @@ pub fn main() -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     if third != 0 {
         return third;
     }
-    compound_values(in values.as_bytes())
+    let fourth = compound_values(in values.as_bytes());
+    if fourth != 0 {
+        return fourth;
+    }
+    resources(in counters.as_bytes())
 }

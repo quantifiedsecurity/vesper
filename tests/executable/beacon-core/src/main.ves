@@ -1,0 +1,781 @@
+// Replays data/calls.golden. Each line is one call and what it must answer:
+//   h, H, S, C  a FastLogHistogram: create, record, totals, one bin
+//   x, X        an ExponentialHistogram: create, record and its state
+//   V           the exponential bucket of a value at a scale
+//   A           a traceparent field value, parsed and formatted again
+//   N, T, F, U  a span pool and a ring: create, start, finish, unclosed count
+//   Q, R, D     the ring's span stream: plan, export, drain and export
+use @vesper/beacon::{
+    ExpState,
+    FinishError,
+    HistogramError,
+    HistogramStats,
+    OpenSpan,
+    PoolState,
+    RingState,
+    SpanContext,
+    SpanRow,
+    SpanSchema,
+    StartError,
+    TraceError,
+    bin_range,
+    bucket_index,
+    empty_row,
+    exp_bucket_index,
+    exp_histogram_new,
+    exp_record,
+    format_traceparent,
+    histogram_count,
+    histogram_exemplar,
+    histogram_new,
+    histogram_record,
+    parse_traceparent_55,
+    pool_new,
+    pool_start_span,
+    pool_unclosed_count,
+    ring_drain,
+    ring_new,
+    sampled,
+    span_finish,
+};
+use @vesper/beacon-arrow-spans::{
+    ExportError,
+    Limits,
+    MAX_ROWS,
+    default_limits,
+    export_ring,
+    export_rows,
+    plan_ring,
+};
+use @vesper/beacon-arrow::spans::stream_len;
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const DASH: u8 = 45;
+const DOT: u8 = 46;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const COLON: u8 = 58;
+const LOWER_A: u8 = 97;
+const LETTER_VALUE: u8 = 10;
+const NIBBLE_SHIFT: u8 = 4;
+const DECIMAL: u64 = 10;
+const SCALE_BIAS: i64 = 10;
+const POOL_SLOTS: u64 = 4;
+const QUEUE_ROWS: u64 = 7;
+const BATCH_ROWS: u64 = 3;
+const TRACEPARENT_BYTES: u64 = 55;
+const MAX_U64: u64 = 18446744073709551615;
+// The exit status of the first hand-built case that does not hold. None of the
+// cases' statuses has a low byte of 0.
+const HAND_BUILT: i32 = 100000;
+// A mismatched line exits with its number above a low byte of MISMATCH, so no
+// line truncates to the process status of success.
+const LINE_STEP: u64 = 256;
+const MISMATCH: u64 = 1;
+// The fewest lines the golden must still hold.
+const LEAST_LINES: u64 = 1800;
+
+// The kinds of line, by first byte.
+const HISTOGRAM: u8 = 104;
+const RECORD: u8 = 72;
+const TOTALS: u8 = 83;
+const BIN: u8 = 67;
+const EXPONENTIAL: u8 = 120;
+const EXPONENTIAL_RECORD: u8 = 88;
+const BUCKET: u8 = 86;
+const TRACEPARENT: u8 = 65;
+const POOL: u8 = 78;
+const START: u8 = 84;
+const FINISH: u8 = 70;
+const UNCLOSED: u8 = 85;
+const PLAN: u8 = 81;
+const EXPORT: u8 = 82;
+const DRAIN: u8 = 68;
+
+fn golden() -> Str {
+    include_str("data/calls.golden")
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// The end of the token that starts at `at`, ending at a space or a colon.
+fn token_end(in line: Slice[u8], at: u64) -> u64 {
+    let mut end = at;
+    while end < line.len() && byte_at(in line, end) != SPACE && byte_at(in line, end) != COLON {
+        end = end +% 1;
+    }
+    end
+}
+
+fn number(in line: Slice[u8], inout at: u64) -> u64 {
+    let end = token_end(in line, at);
+    let mut value: u64 = 0;
+    for i in at..end {
+        let byte = byte_at(in line, i);
+        if byte >= ZERO && byte <= NINE {
+            value = value *% DECIMAL +% widen_u64(byte -% ZERO);
+        }
+    }
+    at = end +% 1;
+    value
+}
+
+fn signed(in line: Slice[u8], inout at: u64) -> i64 {
+    let negative = byte_at(in line, at) == DASH;
+    let magnitude = wrapping_i64(number(in line, inout at));
+    if negative { 0 -% magnitude } else { magnitude }
+}
+
+fn small(in line: Slice[u8], inout at: u64) -> u8 {
+    wrapping_u8(number(in line, inout at))
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= LOWER_A {
+        b -% LOWER_A +% LETTER_VALUE
+    } else {
+        b -% ZERO
+    }
+}
+
+// The bytes a hex token spells; a dash is none.
+fn hex_bytes(in line: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let end = token_end(in line, at);
+    let mut bytes = ChunkSeq::new[u8]();
+    if byte_at(in line, at) != DASH {
+        let mut i = at;
+        while i +% 1 < end {
+            let high = nibble(byte_at(in line, i));
+            let low = nibble(byte_at(in line, i +% 1));
+            bytes.push((high << NIBBLE_SHIFT) | low);
+            i = i +% 2;
+        }
+    }
+    at = end +% 1;
+    bytes
+}
+
+fn record_line(inout stats: HistogramStats, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let value = number(in line, inout at);
+    let id = number(in line, inout at);
+    let index = number(in line, inout at);
+    let lower = number(in line, inout at);
+    let upper = number(in line, inout at);
+    let recorded: Result[(), HistogramError] = handle Fail[HistogramError] in {
+        histogram_record(inout stats, value, id);
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let stored = match recorded {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let range: Result[bool, ArithOverflow] = handle Fail[ArithOverflow] in {
+        match bin_range(bucket_index(value)) {
+            Option::Some(r) => r.lower == lower && r.upper == upper,
+            Option::None => false,
+        }
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let ranged = match range {
+        Result::Ok(same) => same,
+        Result::Err(_) => false,
+    };
+    stored && ranged && wrapping_u64(bucket_index(value)) == index
+}
+
+fn totals_line(in stats: HistogramStats, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let total = number(in line, inout at);
+    let lo = number(in line, inout at);
+    let hi = number(in line, inout at);
+    let least = number(in line, inout at);
+    let most = number(in line, inout at);
+    stats.total_count == total
+        && stats.sum_lo == lo
+        && stats.sum_hi == hi
+        && stats.min == least
+        && stats.max == most
+}
+
+fn count_at(in st: ExpState, i: u64) -> u64 {
+    if i < 160 { st.counts[i] } else { MAX_U64 }
+}
+
+fn bin_line(in stats: HistogramStats, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let index = number(in line, inout at);
+    let count = number(in line, inout at);
+    let exemplar = number(in line, inout at);
+    let held = histogram_count(in stats, wrapping_usize(index)).unwrap_or(MAX_U64);
+    let kept = histogram_exemplar(in stats, wrapping_usize(index)).unwrap_or(0);
+    held == count && kept == exemplar
+}
+
+fn exponential_line(inout st: ExpState, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let value = number(in line, inout at);
+    let recorded: Result[(), HistogramError] = handle Fail[HistogramError] in {
+        exp_record(inout st, value);
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match recorded {
+        Result::Ok(_) => (),
+        Result::Err(_) => return false,
+    }
+    let scale = signed(in line, inout at);
+    let offset = signed(in line, inout at);
+    let zero = number(in line, inout at);
+    let total = number(in line, inout at);
+    let lo = number(in line, inout at);
+    let hi = number(in line, inout at);
+    let least = number(in line, inout at);
+    let most = number(in line, inout at);
+    let len = number(in line, inout at);
+    let mut same = widen_i64(st.scale) == scale
+        && widen_i64(st.offset) == offset
+        && st.zero_count == zero
+        && st.total_count == total
+        && st.sum_lo == lo
+        && st.sum_hi == hi
+        && st.min == least
+        && st.max == most
+        && wrapping_u64(st.len) == len;
+    // Some lines also list the bucket counts.
+    if same && at < line.len() {
+        for i in 0..len {
+            if count_at(in st, i) != number(in line, inout at) {
+                same = false;
+            }
+        }
+    }
+    same
+}
+
+fn bucket_line(in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let value = number(in line, inout at);
+    let scale = signed(in line, inout at) -% SCALE_BIAS;
+    let index = signed(in line, inout at);
+    widen_i64(exp_bucket_index(value, wrapping_i32(wrapping_u64(scale)))) == index
+}
+
+fn trace_code(error: TraceError) -> (u64, u64) {
+    match error {
+        TraceError::InvalidLength { actual } => (1, wrapping_u64(actual)),
+        TraceError::MissingHyphen { offset } => (2, wrapping_u64(offset)),
+        TraceError::InvalidHex { offset } => (3, wrapping_u64(offset)),
+        TraceError::UnsupportedVersion { version } => (4, widen_u64(version)),
+        TraceError::ZeroTraceId => (5, 0),
+        TraceError::ZeroSpanId => (6, 0),
+    }
+}
+
+fn parsed(in context: SpanContext, in line: Slice[u8], inout at: u64) -> bool {
+    let hi = number(in line, inout at);
+    let lo = number(in line, inout at);
+    let span = number(in line, inout at);
+    let flags = small(in line, inout at);
+    let bit = number(in line, inout at) != 0;
+    let text = hex_bytes(in line, inout at);
+    let mut written = ChunkSeq::new[u8]();
+    written.resize(TRACEPARENT_BYTES, 0);
+    format_traceparent(in context, inout written[0..TRACEPARENT_BYTES]);
+    context.trace_hi == hi
+        && context.trace_lo == lo
+        && context.span_id == span
+        && context.trace_flags == flags
+        && sampled(in context) == bit
+        && written.as_slice().eq(in text.as_slice())
+}
+
+fn traceparent_line(in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let input = hex_bytes(in line, inout at);
+    let code = number(in line, inout at);
+    let outcome: Result[SpanContext, TraceError] = handle Fail[TraceError] in {
+        parse_traceparent_55(in input.as_slice())
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match outcome {
+        Result::Ok(context) => code == 0 && parsed(in context, in line, inout at),
+        Result::Err(error) => {
+            let (kind, argument) = trace_code(error);
+            let expected = number(in line, inout at);
+            kind == code && argument == expected
+        },
+    }
+}
+
+// One pool and ring, and the spans started from the pool.
+struct Run {
+    pool: PoolState,
+    occupied: ChunkSeq[u8],
+    records: ChunkSeq[SpanRow],
+    ring: RingState,
+    open: ChunkSeq[OpenSpan],
+}
+
+fn run_new() -> Run {
+    let mut occupied = ChunkSeq::new[u8]();
+    occupied.resize(POOL_SLOTS, 0);
+    let mut records = ChunkSeq::new[SpanRow]();
+    records.resize(QUEUE_ROWS, empty_row());
+    Run {
+        pool: PoolState { trace_hi: 0, trace_lo: 0, flags: 0, next_id: 0 },
+        occupied,
+        records,
+        ring: ring_new(),
+        open: ChunkSeq::new[OpenSpan](),
+    }
+}
+
+fn pool_line(inout run: Run, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let hi = number(in line, inout at);
+    let lo = number(in line, inout at);
+    let first = number(in line, inout at);
+    let flags = small(in line, inout at);
+    let code = number(in line, inout at);
+    let made: Result[PoolState, TraceError] = handle Fail[TraceError] in {
+        pool_new(hi, lo, first, flags)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match made {
+        Result::Ok(pool) => {
+            run = run_new();
+            run.pool = pool;
+            code == 0
+        },
+        Result::Err(error) => {
+            let (kind, _) = trace_code(error);
+            kind == code
+        },
+    }
+}
+
+fn schema_of(code: u64) -> SpanSchema {
+    if code == 0 {
+        SpanSchema::Request
+    } else if code == 1 {
+        SpanSchema::StorageAppend
+    } else {
+        SpanSchema::Background
+    }
+}
+
+fn start_line(inout run: Run, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let mut parent: Option[SpanContext] = Option::None;
+    if byte_at(in line, at) == DASH {
+        at = at +% 2;
+    } else {
+        let hi = number(in line, inout at);
+        let lo = number(in line, inout at);
+        let span = number(in line, inout at);
+        let flags = small(in line, inout at);
+        parent = Option::Some(
+            SpanContext { trace_hi: hi, trace_lo: lo, span_id: span, trace_flags: flags },
+        );
+    }
+    let schema = schema_of(number(in line, inout at));
+    let start_unix = number(in line, inout at);
+    let start_mono = number(in line, inout at);
+    let code = number(in line, inout at);
+    let id = number(in line, inout at);
+    let started: Result[OpenSpan, StartError] = handle Fail[StartError] in {
+        pool_start_span(
+            inout run.pool,
+            inout run.occupied[0..POOL_SLOTS],
+            parent,
+            schema,
+            start_unix,
+            start_mono,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match started {
+        Result::Ok(span) => {
+            run.open.push(span);
+            code == 0 && span.context.span_id == id
+        },
+        Result::Err(error) => {
+            let kind: u64 = match error {
+                StartError::PoolFull => 1,
+                StartError::IdExhausted => 2,
+            };
+            code == kind
+        },
+    }
+}
+
+fn finish_line(inout run: Run, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let handle_index = number(in line, inout at);
+    let end = number(in line, inout at);
+    let status = small(in line, inout at);
+    let kind = small(in line, inout at);
+    let value = number(in line, inout at);
+    let code = number(in line, inout at);
+    let len = number(in line, inout at);
+    let span = match run.open.try_get(handle_index) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let finished: Result[(), FinishError] = handle Fail[FinishError] in {
+        span_finish(
+            inout run.records[0..QUEUE_ROWS],
+            inout run.ring,
+            inout run.occupied[0..POOL_SLOTS],
+            in span,
+            end,
+            status,
+            kind,
+            value,
+        );
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let answered: u64 = match finished {
+        Result::Ok(_) => 0,
+        Result::Err(error) => match error {
+            FinishError::QueueFull => 1,
+            FinishError::EndBeforeStart => 2,
+        },
+    };
+    answered == code && run.ring.len == len
+}
+
+fn unclosed_line(in run: Run, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    pool_unclosed_count(in run.occupied.as_slice()) == number(in line, inout at)
+}
+
+fn limits_of(in line: Slice[u8], inout at: u64) -> Limits {
+    let max_rows = number(in line, inout at);
+    let max_attribute_bytes = number(in line, inout at);
+    let max_intermediate_bytes = number(in line, inout at);
+    let max_output_bytes = number(in line, inout at);
+    Limits { max_rows, max_attribute_bytes, max_intermediate_bytes, max_output_bytes }
+}
+
+fn export_code(error: ExportError) -> u64 {
+    match error {
+        ExportError::RowLimit => 1,
+        ExportError::AttributeLimit => 2,
+        ExportError::IntermediateLimit => 3,
+        ExportError::OutputLimit => 4,
+        ExportError::Overflow => 5,
+        ExportError::Writer => 6,
+    }
+}
+
+fn plan_line(in run: Run, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let max = number(in line, inout at);
+    let limits = limits_of(in line, inout at);
+    let code = number(in line, inout at);
+    let planned = handle Fail[ExportError] in {
+        let plan = plan_ring(in run.records.as_slice(), in run.ring, max, limits);
+        let rows = number(in line, inout at);
+        let attribute_bytes = number(in line, inout at);
+        let values = number(in line, inout at);
+        let intermediate = number(in line, inout at);
+        let output = number(in line, inout at);
+        code == 0
+            && plan.rows == rows
+            && plan.attribute_bytes == attribute_bytes
+            && plan.values_bytes == values
+            && plan.intermediate_reservation == intermediate
+            && plan.output_reservation == output
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match planned {
+        Result::Ok(same) => same,
+        Result::Err(error) => export_code(error) == code,
+    }
+}
+
+// Whether an export answered as the rest of the line says: the code, the
+// records left in the ring and, when it succeeded, the stream.
+fn answered(
+    in outcome: Result[ChunkSeq[u8], ExportError],
+    left: u64,
+    in line: Slice[u8],
+    inout at: u64,
+) -> bool {
+    let code = number(in line, inout at);
+    let len = number(in line, inout at);
+    if len != left {
+        return false;
+    }
+    match outcome {
+        Result::Ok(stream) => {
+            let expected = hex_bytes(in line, inout at);
+            code == 0 && stream.as_slice().eq(in expected.as_slice())
+        },
+        Result::Err(error) => export_code(error) == code,
+    }
+}
+
+fn export_line(inout run: Run, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let max = number(in line, inout at);
+    let limits = limits_of(in line, inout at);
+    let outcome: Result[ChunkSeq[u8], ExportError] = handle Fail[ExportError] in {
+        export_ring(in run.records.as_slice(), inout run.ring, max, limits)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    answered(in outcome, run.ring.len, in line, inout at)
+}
+
+fn drain_line(inout run: Run, in line: Slice[u8]) -> bool {
+    let mut at: u64 = 2;
+    let count = number(in line, inout at);
+    let limits = limits_of(in line, inout at);
+    let mut rows = ChunkSeq::new[SpanRow]();
+    rows.resize(BATCH_ROWS, empty_row());
+    let drained = ring_drain(in run.records.as_slice(), inout run.ring, inout rows[0..BATCH_ROWS]);
+    if drained != count {
+        return false;
+    }
+    let outcome: Result[ChunkSeq[u8], ExportError] = handle Fail[ExportError] in {
+        export_rows(in rows.as_slice()[0..drained], limits)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    answered(in outcome, run.ring.len, in line, inout at)
+}
+
+// A histogram whose counters would wrap refuses the record and changes
+// nothing.
+fn histogram_overflows() -> bool {
+    let mut stats = histogram_new();
+    stats.total_count = MAX_U64;
+    let total: Result[(), HistogramError] = handle Fail[HistogramError] in {
+        histogram_record(inout stats, 0, 7);
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let total_refused = match total {
+        Result::Err(HistogramError::TotalOverflow) => true,
+        _ => false,
+    };
+    let untouched = stats.buckets[0] == 0 && stats.exemplars[0] == 0;
+    stats.total_count = 0;
+    stats.buckets[1] = MAX_U64;
+    let bin: Result[(), HistogramError] = handle Fail[HistogramError] in {
+        histogram_record(inout stats, 1, 7);
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let bin_refused = match bin {
+        Result::Err(HistogramError::BinOverflow { index }) => wrapping_u64(index) == 1,
+        _ => false,
+    };
+    total_refused
+        && untouched
+        && bin_refused
+        && stats.total_count == 0
+        && stats.exemplars[1] == 0
+        && stats.sum_lo == 0
+}
+
+// More rows than a stream may hold are refused before any record is read.
+fn row_bound() -> bool {
+    let records = ChunkSeq::new[SpanRow]();
+    let mut ring = ring_new();
+    ring.len = MAX_ROWS +% 1;
+    let mut limits = default_limits();
+    limits.max_rows = MAX_U64;
+    let planned: Result[bool, ExportError] = handle Fail[ExportError] in {
+        let _ = plan_ring(in records.as_slice(), in ring, MAX_U64, limits);
+        false
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match planned {
+        Result::Err(ExportError::RowLimit) => true,
+        _ => false,
+    }
+}
+
+// A new histogram's first observation is its least and greatest.
+fn first_observation() -> bool {
+    let mut stats = histogram_new();
+    let recorded: Result[(), HistogramError] = handle Fail[HistogramError] in {
+        histogram_record(inout stats, 5, 7);
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let stored = match recorded {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    stored && stats.min == 5 && stats.max == 5
+}
+
+// The stream of one span whose attribute has no count, finished with `value`.
+fn stream_without_count(number: u64) -> ChunkSeq[u8] {
+    let mut run = run_new();
+    run.pool.next_id = 1;
+    let started: Result[OpenSpan, StartError] = handle Fail[StartError] in {
+        pool_start_span(
+            inout run.pool,
+            inout run.occupied[0..POOL_SLOTS],
+            Option::None,
+            SpanSchema::Request,
+            0,
+            0,
+        )
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match started {
+        Result::Ok(span) => run.open.push(span),
+        Result::Err(_) => (),
+    }
+    match run.open.try_get(0) {
+        Option::Some(span) => {
+            let _: Result[(), FinishError] = handle Fail[FinishError] in {
+                span_finish(
+                    inout run.records[0..QUEUE_ROWS],
+                    inout run.ring,
+                    inout run.occupied[0..POOL_SLOTS],
+                    in span,
+                    1,
+                    0,
+                    0,
+                    number,
+                );
+            } with {
+                return value => Result::Ok(value),
+                raise(error, _) => Result::Err(error),
+            };
+        },
+        Option::None => (),
+    }
+    let exported: Result[ChunkSeq[u8], ExportError] = handle Fail[ExportError] in {
+        export_ring(in run.records.as_slice(), inout run.ring, 1, default_limits())
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match exported {
+        Result::Ok(stream) => stream,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}
+
+// The value column holds zero for an attribute with no count.
+fn inactive_value_is_zero() -> bool {
+    let given = stream_without_count(9);
+    let none = stream_without_count(0);
+    given.len() == stream_len(1) && given.as_slice().eq(in none.as_slice())
+}
+
+fn holds(
+    inout stats: HistogramStats,
+    inout st: ExpState,
+    inout run: Run,
+    in line: Slice[u8],
+) -> bool {
+    let mark = byte_at(in line, 0);
+    if mark == HISTOGRAM {
+        stats = histogram_new();
+        true
+    } else if mark == RECORD {
+        record_line(inout stats, in line)
+    } else if mark == TOTALS {
+        totals_line(in stats, in line)
+    } else if mark == BIN {
+        bin_line(in stats, in line)
+    } else if mark == EXPONENTIAL {
+        st = exp_histogram_new();
+        true
+    } else if mark == EXPONENTIAL_RECORD {
+        exponential_line(inout st, in line)
+    } else if mark == BUCKET {
+        bucket_line(in line)
+    } else if mark == TRACEPARENT {
+        traceparent_line(in line)
+    } else if mark == POOL {
+        pool_line(inout run, in line)
+    } else if mark == START {
+        start_line(inout run, in line)
+    } else if mark == FINISH {
+        finish_line(inout run, in line)
+    } else if mark == UNCLOSED {
+        unclosed_line(in run, in line)
+    } else if mark == PLAN {
+        plan_line(in run, in line)
+    } else if mark == EXPORT {
+        export_line(inout run, in line)
+    } else if mark == DRAIN {
+        drain_line(inout run, in line)
+    } else {
+        mark == DOT
+    }
+}
+
+pub fn main() -> i32 {
+    let text = golden().as_bytes();
+    let mut stats = histogram_new();
+    let mut st = exp_histogram_new();
+    let mut run = run_new();
+    let mut lines: u64 = 0;
+    let mut start: u64 = 0;
+    for at in 0..text.len() {
+        if byte_at(in text, at) != LINE_FEED {
+            continue;
+        }
+        let line = text[start..at];
+        start = at +% 1;
+        lines = lines +% 1;
+        if !holds(inout stats, inout st, inout run, in line) {
+            return wrapping_i32(lines *% LINE_STEP +% MISMATCH);
+        }
+    }
+    if lines < LEAST_LINES {
+        return HAND_BUILT;
+    }
+    if !histogram_overflows() {
+        return HAND_BUILT +% 1;
+    }
+    if !row_bound() {
+        return HAND_BUILT +% 2;
+    }
+    if !first_observation() {
+        return HAND_BUILT +% 3;
+    }
+    if !inactive_value_is_zero() {
+        return HAND_BUILT +% 4;
+    }
+    0
+}

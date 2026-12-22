@@ -1,0 +1,886 @@
+// Batched prefill and multi-sequence batching: one forward call gives every sequence exactly the
+// logits of running its tokens one at a time, for both kernels, both attention schedules, both
+// K/V formats and several weight formats. Invalid and failing batches leave no trace.
+use self::files::{model_file, repository_file, tokenizer_file};
+use @vesper-std/fs::IoError;
+use @vesper/tensor::attention::AttentionMode;
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::kv::KvFormat;
+use @vesper/tensor::matrix::{Kernel, WeightFormat};
+use @vesper/tensor::model::{Model, RunOptions, model_from_llama2c};
+use @vesper/tensor::ops::argmax;
+use @vesper/tensor::run::{
+    BatchScratch,
+    KvCache,
+    MAX_BATCH_TOKENS,
+    Session,
+    generate,
+    generate_greedy,
+    greedy_sampler,
+    new_kv_cache,
+};
+use @vesper/tensor::tokenizer::{BOS, encoder, tokenizer_from_llama2c};
+use self::support::{ACCEPTED, TRAPPED, check, copy_of, error_word, hash_values, put_le};
+use self::synthetic::{Shape, checkpoint, next_random};
+
+const REFERENCE_PATH: Str = "/packages/vesper-tensor/models/stories260K-greedy-200.txt";
+const PROMPT: Str = "Once upon a time, Lily";
+const SYNTHETIC_SEED: u64 = 20823;
+const SYNTHETIC_SCALE: f32 = 0.10625;
+const CHUNKED_SEED: u64 = 77;
+const CHUNKED_SCALE: f32 = 0.601;
+const CHUNKED_CONTEXT_EXTRA: u64 = 64;
+const PROMPT_EXTRA: u64 = 9;
+const VOCAB: u32 = 512;
+const DECODE_ROUNDS: u64 = 24;
+const FILL_TOKENS: u64 = 510;
+const PROMPT_REPEATS: u64 = 20;
+const WQ_AT: u64 = 28 + 4 * (512 * 64 + 5 * 64);
+const WQ_VALUES: u64 = 64 * 64;
+const F32_MAX_BITS: u64 = 2139095039;
+const WORD_FOREIGN: u64 = 3000;
+const WORD_NOT_FINITE: u64 = 9000;
+const WORD_NO_TOKENS: u64 = 5077;
+const WORD_OUTSIDE_VOCABULARY: u64 = 5071;
+const WORD_BATCH_TOKENS: u64 = 1074;
+const WORD_SEQUENCE_LENGTH: u64 = 1072;
+const WORD_BATCH_CAPACITY: u64 = 5073;
+const WORD_ITEM_COUNT: u64 = 5076;
+
+fn stories_options() -> ChunkSeq[RunOptions] {
+    let mut all: ChunkSeq[RunOptions] = ChunkSeq::new[RunOptions]();
+    all.push(RunOptions {
+        attention: AttentionMode::AttentionTwoPass,
+        kernel: Kernel::ScalarKernel,
+    });
+    all.push(RunOptions {
+        attention: AttentionMode::AttentionOnline,
+        kernel: Kernel::ScalarKernel,
+    });
+    all.push(RunOptions { attention: AttentionMode::AttentionTwoPass, kernel: Kernel::LaneKernel });
+    all.push(RunOptions { attention: AttentionMode::AttentionOnline, kernel: Kernel::LaneKernel });
+    all
+}
+
+// `n` tokens below `vocab` drawn from `seed`, not below `floor`.
+fn drawn(seed: u64, n: u64, vocab: u64, floor: u64) -> ChunkSeq[u32]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut state = seed;
+    let mut tokens: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for _i in 0..n {
+        let value = next_random(inout state) % vocab;
+        tokens.push(wrapping_u32(if value < floor { floor } else { value }));
+    }
+    tokens
+}
+
+fn repeated(token: u32, n: u64) -> ChunkSeq[u32] {
+    let mut tokens: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for _i in 0..n {
+        tokens.push(token);
+    }
+    tokens
+}
+
+fn counted(a: u64) -> ChunkSeq[u64] {
+    let mut counts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    counts.push(a);
+    counts
+}
+
+fn release_all_sessions(inout cache: KvCache, inout sessions: ChunkSeq[Session]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut ok = true;
+    while sessions.len() > 0 {
+        match sessions.pop() {
+            Some(session) => match cache.release(sink session) {
+                Some(_) => {
+                    ok = false;
+                }
+                None => {}
+            },
+            None => {}
+        }
+    }
+    ok
+}
+
+fn pages_free(in cache: KvCache) -> ChunkSeq[u64] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut free: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for layer in 0..cache.config().layers {
+        free.push(cache.free_pages(layer));
+    }
+    free
+}
+
+fn same_words(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_tokens(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn logits_hash(in sessions: ChunkSeq[Session], at: u64) -> u64 eff [Fail[RuntimeError]] {
+    match sessions.try_get(at) {
+        Some(s) => hash_values(in s.logits.as_slice()),
+        None => 0,
+    }
+}
+
+fn position_of(in sessions: ChunkSeq[Session], at: u64) -> u64 {
+    match sessions.try_get(at) {
+        Some(s) => s.position(),
+        None => 0,
+    }
+}
+
+// The hash of the logits after each of `prompt`'s tokens, fed one at a time.
+fn sequential(
+    in model: Model,
+    in file: Slice[u8],
+    format: KvFormat,
+    in prompt: Slice[u32],
+    options: RunOptions,
+) -> u64 eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut cache = new_kv_cache(model.config, format, 1);
+    let mut session = cache.begin();
+    for i in 0..prompt.len() {
+        model.forward_with(in file, inout cache, inout session, prompt[i], options);
+    }
+    hash_values(in session.logits.as_slice())
+}
+
+// One batch of `len` drawn tokens equals feeding them one at a time.
+fn prefill_case(
+    in model: Model,
+    in file: Slice[u8],
+    format: KvFormat,
+    options: RunOptions,
+    len: u64,
+) -> bool eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let prompt = drawn(len * 31 + 7, len, model.config.vocab, 0);
+    let mut cache = new_kv_cache(model.config, format, 1);
+    let mut sessions: ChunkSeq[Session] = ChunkSeq::new[Session]();
+    sessions.push(cache.begin());
+    let mut scratch = model.batch_scratch(64, 1);
+    let counts = counted(len);
+    model.forward_batch(
+        in file,
+        inout cache,
+        inout sessions,
+        in prompt.as_slice(),
+        in counts.as_slice(),
+        inout scratch,
+        options,
+    );
+    let batched = logits_hash(in sessions, 0);
+    let position = position_of(in sessions, 0);
+    let released = release_all_sessions(inout cache, inout sessions);
+    let one_by_one = sequential(in model, in file, format, in prompt.as_slice(), options);
+    released && position == len && batched == one_by_one
+}
+
+// Every option, both K/V formats when `both`, over the short lengths around a page.
+fn prefill_model(in model: Model, in file: Slice[u8], both: bool, name: Str) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let lengths: [u64; 5] = [1, 15, 16, 17, 40];
+    let mut ok = true;
+    let options = stories_options();
+    for o in 0..options.len() {
+        for len in lengths {
+            let choice = options[o];
+            if !prefill_case(in model, in file, KvFormat::KvF32, choice, len) {
+                ok = false;
+            }
+            if both && !prefill_case(in model, in file, KvFormat::KvBf16, choice, len) {
+                ok = false;
+            }
+        }
+    }
+    check(ok, name)
+}
+
+fn synthetic_file() -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let shape = Shape {
+        dim: 256,
+        hidden: 256,
+        layers: 1,
+        heads: 8,
+        kv_heads: 4,
+        vocab: 96,
+        seq_len: 64,
+    };
+    checkpoint(shape, SYNTHETIC_SEED, SYNTHETIC_SCALE)
+}
+
+fn prefill_format(in model: Model, in file: Slice[u8], format: WeightFormat, name: Str) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let small = model.quantized(in file, format);
+    check(small.kept == 0, "every matrix quantizes")
+        +% prefill_model(in small.model, in file, false, name)
+}
+
+fn prefill_equals_steps(in stories: Model, in file: Slice[u8]) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed = prefill_model(in stories, in file, true, "stories FP32 batched prefill");
+    let eight = stories.quantized(in file, WeightFormat::WeightQ8);
+    failed = failed
+        +% prefill_model(in eight.model, in file, false, "stories Q8_0 batched prefill");
+    let bytes = synthetic_file();
+    let synthetic = model_from_llama2c(in bytes.as_slice());
+    let data = bytes.as_slice();
+    failed = failed +% prefill_model(in synthetic, in data, false, "synthetic FP32");
+    failed = failed +% prefill_format(in synthetic, in data, WeightFormat::WeightQ4K, "Q4_K");
+    failed = failed +% prefill_format(in synthetic, in data, WeightFormat::WeightMxfp4, "MXFP4");
+    failed = failed +% prefill_format(in synthetic, in data, WeightFormat::WeightE4M3, "E4M3");
+    failed = failed +% prefill_format(in synthetic, in data, WeightFormat::WeightBf16, "BF16");
+    failed +% prefill_format(in synthetic, in data, WeightFormat::WeightQ4, "Q4_0")
+}
+
+// Whether each session's logits equal those of its history fed alone.
+fn match_histories(
+    in model: Model,
+    in file: Slice[u8],
+    in sessions: ChunkSeq[Session],
+    in histories: ChunkSeq[ChunkSeq[u32]],
+    count: u64,
+    options: RunOptions,
+) -> bool eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut ok = true;
+    for i in 0..count {
+        match histories.try_get(i) {
+            Some(history) => {
+                let expected = sequential(
+                    in model,
+                    in file,
+                    KvFormat::KvF32,
+                    in history.as_slice(),
+                    options,
+                );
+                if logits_hash(in sessions, i) != expected
+                    || position_of(in sessions, i) != history.len()
+                {
+                    ok = false;
+                }
+            }
+            None => {
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+fn several_sequences(in model: Model, in file: Slice[u8], options: RunOptions) -> bool
+    eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let vocab = model.config.vocab;
+    let lengths: [u64; 3] = [5, 17, 1];
+    let mut histories: ChunkSeq[ChunkSeq[u32]] = ChunkSeq::new[ChunkSeq[u32]]();
+    let mut tokens: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut counts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 3);
+    let mut sessions: ChunkSeq[Session] = ChunkSeq::new[Session]();
+    let mut seed: u64 = 1;
+    for len in lengths {
+        let prompt = drawn(seed, len, vocab, 0);
+        seed = seed + 1;
+        tokens.extend(in prompt.as_slice());
+        counts.push(len);
+        histories.push(sink prompt);
+        sessions.push(cache.begin());
+    }
+    let mut scratch = model.batch_scratch(32, 3);
+    model.forward_batch(
+        in file,
+        inout cache,
+        inout sessions,
+        in tokens.as_slice(),
+        in counts.as_slice(),
+        inout scratch,
+        options,
+    );
+    let mut ok = match_histories(in model, in file, in sessions, in histories, 3, options);
+    // Greedy rounds with all three sequences in each call, crossing page boundaries at
+    // different steps.
+    for _round in 0..DECODE_ROUNDS {
+        let mut next: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut ones: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..sessions.len() {
+            match sessions.try_get(i) {
+                Some(s) => next.push(wrapping_u32(argmax(in s.logits.as_slice()))),
+                None => {}
+            }
+            ones.push(1);
+        }
+        for i in 0..histories.len() {
+            match histories.try_get_mut(i) {
+                Some(history) => history.push(next[i]),
+                None => {}
+            }
+        }
+        model.forward_batch(
+            in file,
+            inout cache,
+            inout sessions,
+            in next.as_slice(),
+            in ones.as_slice(),
+            inout scratch,
+            options,
+        );
+    }
+    if !match_histories(in model, in file, in sessions, in histories, 3, options) {
+        ok = false;
+    }
+    // A prefill and a decode step in one call.
+    let extra = drawn(9, 6, vocab, 0);
+    let mut both: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    both.extend(in extra.as_slice());
+    let single = match histories.try_get(0) {
+        Some(history) => history[0],
+        None => 0,
+    };
+    both.push(single);
+    let mut two: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    two.push(extra.len());
+    two.push(1);
+    let third = sessions.pop();
+    model.forward_batch(
+        in file,
+        inout cache,
+        inout sessions,
+        in both.as_slice(),
+        in two.as_slice(),
+        inout scratch,
+        options,
+    );
+    match histories.try_get_mut(0) {
+        Some(history) => history.extend(in extra.as_slice()),
+        None => {}
+    }
+    match histories.try_get_mut(1) {
+        Some(history) => history.push(single),
+        None => {}
+    }
+    if !match_histories(in model, in file, in sessions, in histories, 2, options) {
+        ok = false;
+    }
+    match third {
+        Some(session) => sessions.push(sink session),
+        None => {}
+    }
+    let released = release_all_sessions(inout cache, inout sessions);
+    let free = pages_free(in cache);
+    let mut all_free = true;
+    for l in 0..free.len() {
+        if free[l] != 12 {
+            all_free = false;
+        }
+    }
+    ok && released && all_free
+}
+
+// Lane-kernel and batched-prefill greedy decoding reproduce the scalar reference.
+fn batched_decoding(
+    in model: Model,
+    in file: Slice[u8],
+    in reference: ChunkSeq[u8],
+    in pieces: ChunkSeq[u8],
+) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let tokenizer = tokenizer_from_llama2c(in pieces.as_slice(), model.config.vocab);
+    let mut prompt: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    prompt.push(BOS);
+    let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 1);
+    let mut session = cache.begin();
+    let scalar = generate_greedy(
+        in model,
+        in file,
+        inout cache,
+        inout session,
+        in prompt.as_slice(),
+        200,
+        AttentionMode::AttentionTwoPass,
+    );
+    let text = tokenizer.decode_all(BOS, in scalar.as_slice());
+    let mut failed = check(text.as_slice().eq(in reference.as_slice()), "scalar reference");
+    let options = stories_options();
+    for o in 0..options.len() {
+        let choice = options[o];
+        let mut f32_cache = new_kv_cache(model.config, KvFormat::KvF32, 1);
+        let mut f32_session = f32_cache.begin();
+        let mut sampler = greedy_sampler(in model);
+        let sampled = generate(
+            in model,
+            in file,
+            inout f32_cache,
+            inout f32_session,
+            in prompt.as_slice(),
+            200,
+            inout sampler,
+            choice,
+        );
+        failed = failed
+            +% check(same_tokens(in sampled, in scalar), "sampled greedy equals greedy");
+    }
+    let mut coder = encoder(in tokenizer);
+    let words: Str = PROMPT;
+    let story = coder.encode(in words.as_bytes(), true, false);
+    let steps: [u64; 4] = [3, story.len(), story.len() + 1, 120];
+    for count in steps {
+        for o in 0..options.len() {
+            let choice = options[o];
+            failed = failed +% prompt_case(in model, in file, in pieces, in story, count, choice);
+        }
+    }
+    failed
+}
+
+fn prompt_case(
+    in model: Model,
+    in file: Slice[u8],
+    in pieces: ChunkSeq[u8],
+    in story: ChunkSeq[u32],
+    steps: u64,
+    options: RunOptions,
+) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let tokenizer = tokenizer_from_llama2c(in pieces.as_slice(), model.config.vocab);
+    let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 2);
+    let mut a = cache.begin();
+    let mut b = cache.begin();
+    let expected = generate_greedy(
+        in model,
+        in file,
+        inout cache,
+        inout a,
+        in story.as_slice(),
+        steps,
+        options.attention,
+    );
+    let mut sampler = greedy_sampler(in model);
+    let got = generate(
+        in model,
+        in file,
+        inout cache,
+        inout b,
+        in story.as_slice(),
+        steps,
+        inout sampler,
+        options,
+    );
+    // The lane kernel reassociates dot products; the text is still identical.
+    let left = tokenizer.decode_all(BOS, in got.as_slice());
+    let right = tokenizer.decode_all(BOS, in expected.as_slice());
+    check(left.as_slice().eq(in right.as_slice()), "prompted generation")
+}
+
+fn batch_word(
+    in model: Model,
+    in file: Slice[u8],
+    inout cache: KvCache,
+    inout sessions: ChunkSeq[Session],
+    in tokens: ChunkSeq[u32],
+    in counts: ChunkSeq[u64],
+    inout scratch: BatchScratch,
+    options: RunOptions,
+) -> u64 eff [Ffi[TensorHost]] {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                model.forward_batch(
+                    in file,
+                    inout cache,
+                    inout sessions,
+                    in tokens.as_slice(),
+                    in counts.as_slice(),
+                    inout scratch,
+                    options,
+                );
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn scratch_word(in model: Model, tokens: u64, items: u64) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _scratch = model.batch_scratch(tokens, items);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn invalid_batches(in model: Model, in file: Slice[u8]) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let c = model.config;
+    let options = RunOptions {
+        attention: AttentionMode::AttentionTwoPass,
+        kernel: Kernel::ScalarKernel,
+    };
+    let mut cache = new_kv_cache(c, KvFormat::KvF32, 2);
+    let mut other = new_kv_cache(c, KvFormat::KvF32, 1);
+    let mut a: ChunkSeq[Session] = ChunkSeq::new[Session]();
+    a.push(cache.begin());
+    let mut foreign: ChunkSeq[Session] = ChunkSeq::new[Session]();
+    foreign.push(other.begin());
+    let mut scratch = model.batch_scratch(8, 2);
+    let before = pages_free(in cache);
+    let one = repeated(BOS, 1);
+    let one_count = counted(1);
+    let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let zero = counted(0);
+    let mut outside: ChunkSeq[u32] = repeated(BOS, 1);
+    outside.push(VOCAB);
+    let two = counted(2);
+    let nine = repeated(BOS, 9);
+    let nine_count = counted(9);
+    let mut failed = check(
+        batch_word(
+            in model,
+            in file,
+            inout cache,
+            inout foreign,
+            in one,
+            in one_count,
+            inout scratch,
+            options,
+        )
+            == WORD_FOREIGN,
+        "foreign session",
+    );
+    failed = failed
+        +% check(
+            batch_word(
+                in model,
+                in file,
+                inout cache,
+                inout a,
+                in none,
+                in zero,
+                inout scratch,
+                options,
+            )
+                == WORD_NO_TOKENS,
+            "item without tokens",
+        );
+    failed = failed
+        +% check(
+            batch_word(
+                in model,
+                in file,
+                inout cache,
+                inout a,
+                in outside,
+                in two,
+                inout scratch,
+                options,
+            )
+                == WORD_OUTSIDE_VOCABULARY,
+            "batch token outside the vocabulary",
+        );
+    failed = failed
+        +% check(
+            batch_word(
+                in model,
+                in file,
+                inout cache,
+                inout a,
+                in nine,
+                in nine_count,
+                inout scratch,
+                options,
+            )
+                == WORD_BATCH_TOKENS,
+            "batch capacity in tokens",
+        );
+    let untouched = pages_free(in cache);
+    failed = failed
+        +% check(
+            same_words(in before, in untouched) && position_of(in a, 0) == 0,
+            "refused batches lease nothing",
+        );
+    // Context limit: fill to 510, then three more tokens would exceed 512.
+    let mut big = model.batch_scratch(512, 1);
+    let fill = repeated(BOS, FILL_TOKENS);
+    let fill_count = counted(FILL_TOKENS);
+    failed = failed
+        +% check(
+            batch_word(
+                in model,
+                in file,
+                inout cache,
+                inout a,
+                in fill,
+                in fill_count,
+                inout big,
+                options,
+            )
+                == ACCEPTED,
+            "fill to the context limit",
+        );
+    let filled = pages_free(in cache);
+    let three = repeated(BOS, 3);
+    let three_count = counted(3);
+    failed = failed
+        +% check(
+            batch_word(
+                in model,
+                in file,
+                inout cache,
+                inout a,
+                in three,
+                in three_count,
+                inout big,
+                options,
+            )
+                == WORD_SEQUENCE_LENGTH,
+            "batch past the sequence length",
+        );
+    let after = pages_free(in cache);
+    failed = failed
+        +% check(
+            same_words(in filled, in after) && position_of(in a, 0) == FILL_TOKENS,
+            "a refused batch keeps the sequence",
+        );
+    // Scratch for another model shape, too many items, bad capacities.
+    let bytes = synthetic_file();
+    let synthetic = model_from_llama2c(in bytes.as_slice());
+    let mut wrong = synthetic.batch_scratch(4, 1);
+    failed = failed
+        +% check(
+            batch_word(
+                in model,
+                in file,
+                inout cache,
+                inout a,
+                in one,
+                in one_count,
+                inout wrong,
+                options,
+            )
+                == WORD_FOREIGN,
+            "scratch of another model",
+        );
+    failed = failed +% check(scratch_word(in model, 0, 1) == WORD_BATCH_CAPACITY, "no tokens");
+    failed = failed +% check(scratch_word(in model, 2, 3) == WORD_BATCH_CAPACITY, "items");
+    failed = failed
+        +% check(scratch_word(in model, 1048576, 1) == WORD_BATCH_TOKENS, "batch token limit");
+    a.push(cache.begin());
+    let pair = repeated(BOS, 2);
+    let mut ones: ChunkSeq[u64] = counted(1);
+    ones.push(1);
+    let mut single = model.batch_scratch(2, 1);
+    failed = failed
+        +% check(
+            batch_word(
+                in model,
+                in file,
+                inout cache,
+                inout a,
+                in pair,
+                in ones,
+                inout single,
+                options,
+            )
+                == WORD_ITEM_COUNT,
+            "more sessions than the scratch holds",
+        );
+    let released = release_all_sessions(inout cache, inout a);
+    let returned = release_all_sessions(inout other, inout foreign);
+    failed +% check(released && returned, "sessions release")
+}
+
+// stories260K with every layer-0 Q weight at f32::MAX: the finite-weight loader accepts it, and
+// the queries overflow after K/V were appended.
+fn overflowing_queries(in file: ChunkSeq[u8]) -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut bytes: ChunkSeq[u8] = copy_of(in file.as_slice());
+    for i in 0..WQ_VALUES {
+        put_le(inout bytes, WQ_AT + 4 * i, F32_MAX_BITS, 4);
+    }
+    let model = model_from_llama2c(in bytes.as_slice());
+    let data = bytes.as_slice();
+    let prompt = repeated(BOS, PROMPT_REPEATS);
+    let count = counted(PROMPT_REPEATS);
+    let one = repeated(BOS, 1);
+    let one_count = counted(1);
+    let options = stories_options();
+    let mut ok = true;
+    for o in 0..options.len() {
+        let choice = options[o];
+        let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 1);
+        let mut a: ChunkSeq[Session] = ChunkSeq::new[Session]();
+        a.push(cache.begin());
+        let before = pages_free(in cache);
+        let mut scratch = model.batch_scratch(PROMPT_REPEATS, 1);
+        for _attempt in 0..2 {
+            if batch_word(
+                in model,
+                in data,
+                inout cache,
+                inout a,
+                in prompt,
+                in count,
+                inout scratch,
+                choice,
+            )
+                != WORD_NOT_FINITE
+            {
+                ok = false;
+            }
+            let after = pages_free(in cache);
+            if !same_words(in before, in after) || position_of(in a, 0) != 0 {
+                ok = false;
+            }
+            if batch_word(
+                in model,
+                in data,
+                inout cache,
+                inout a,
+                in one,
+                in one_count,
+                inout scratch,
+                choice,
+            )
+                == ACCEPTED
+            {
+                ok = false;
+            }
+            let again = pages_free(in cache);
+            if !same_words(in before, in again) || position_of(in a, 0) != 0 {
+                ok = false;
+            }
+        }
+        if !release_all_sessions(inout cache, inout a) {
+            ok = false;
+        }
+    }
+    check(ok, "a failing batch leaves no trace")
+}
+
+// A prompt longer than one batch is prefilled in chunks, with the logits of token-at-a-time
+// decoding.
+fn chunked_prefill() -> u64
+    eff [Ffi[TensorHost], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let shape = Shape {
+        dim: 8,
+        hidden: 8,
+        layers: 1,
+        heads: 2,
+        kv_heads: 1,
+        vocab: 16,
+        seq_len: MAX_BATCH_TOKENS + CHUNKED_CONTEXT_EXTRA,
+    };
+    let bytes = checkpoint(shape, CHUNKED_SEED, CHUNKED_SCALE);
+    let data = bytes.as_slice();
+    let model = model_from_llama2c(in data);
+    let mut prompt: ChunkSeq[u32] = repeated(BOS, 1);
+    let tail = drawn(9, MAX_BATCH_TOKENS + PROMPT_EXTRA, 16, 3);
+    prompt.extend(in tail.as_slice());
+    let steps = prompt.len() + 8;
+    let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 2);
+    let mut a = cache.begin();
+    let mut b = cache.begin();
+    let mut sampler = greedy_sampler(in model);
+    let options = RunOptions {
+        attention: AttentionMode::AttentionTwoPass,
+        kernel: Kernel::ScalarKernel,
+    };
+    let sampled = generate(
+        in model,
+        in data,
+        inout cache,
+        inout a,
+        in prompt.as_slice(),
+        steps,
+        inout sampler,
+        options,
+    );
+    let greedy = generate_greedy(
+        in model,
+        in data,
+        inout cache,
+        inout b,
+        in prompt.as_slice(),
+        steps,
+        AttentionMode::AttentionTwoPass,
+    );
+    check(
+        sampled.len() >= prompt.len() - 1 && same_tokens(in sampled, in greedy),
+        "chunked prefill",
+    )
+}
+
+pub fn batching_checks() -> u64
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError]
+    ] {
+    let file = model_file();
+    let pieces = tokenizer_file();
+    let reference = repository_file(REFERENCE_PATH);
+    let model = model_from_llama2c(in file.as_slice());
+    let data = file.as_slice();
+    let mut failed = prefill_equals_steps(in model, in data);
+    let bytes = synthetic_file();
+    let synthetic = model_from_llama2c(in bytes.as_slice());
+    let four = synthetic.quantized(in bytes.as_slice(), WeightFormat::WeightQ4K);
+    let options = stories_options();
+    for o in 0..options.len() {
+        let choice = options[o];
+        failed = failed
+            +% check(
+                several_sequences(in four.model, in bytes.as_slice(), choice),
+                "several sequences in one call",
+            );
+    }
+    failed = failed +% batched_decoding(in model, in data, in reference, in pieces);
+    failed = failed +% invalid_batches(in model, in data);
+    failed = failed +% overflowing_queries(in file);
+    failed +% chunked_prefill()
+}

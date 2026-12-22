@@ -1,0 +1,47 @@
+// @vesper/mapfile: a whole file mapped read-only, without copying it.
+//
+// The mapping reads the file's own pages, so the file must not be truncated
+// or written while it is mapped: an access past a truncated end faults. Map
+// only files the program controls, and read a file instead when it does not.
+
+// What became of `map_file`. An empty file is not mapped, since zero-length
+// mappings are not portable.
+pub linear enum MapOutcome {
+    MapOpened(FileMap),
+    MapEmpty,
+    MapNoOpen,
+    MapNoLength,
+    MapTooLarge,
+    MapRefused,
+}
+
+// Maps the file at `path` when it holds no more than `max_bytes`.
+pub fn map_file(in path: Slice[u8], max_bytes: u64) -> MapOutcome eff [Ffi[MapFile]] {
+    let fd = match MapFile::open(in path, MapFile::O_RDONLY, 0) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return MapOutcome::MapNoOpen,
+    };
+    if fd < 0 {
+        return MapOutcome::MapNoOpen;
+    }
+    let end = MapFile::lseek(fd, 0, MapFile::SEEK_END);
+    let outcome = if end < 0 {
+        MapOutcome::MapNoLength
+    } else if wrapping_u64(end) > max_bytes {
+        MapOutcome::MapTooLarge
+    } else if end == 0 {
+        MapOutcome::MapEmpty
+    } else {
+        match MapFile::mmap(0, wrapping_u64(end), MapFile::PROT_READ, MapFile::MAP_PRIVATE, fd, 0) {
+            Some(m) => MapOutcome::MapOpened(m),
+            None => MapOutcome::MapRefused,
+        }
+    };
+    // The mapping holds its own reference to the file.
+    MapFile::close(fd);
+    outcome
+}
+
+pub fn unmap_file(sink map: FileMap) eff [Ffi[MapFile]] {
+    MapFile::munmap(sink map);
+}

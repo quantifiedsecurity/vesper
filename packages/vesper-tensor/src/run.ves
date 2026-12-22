@@ -1,0 +1,1108 @@
+// Decoding with a Llama-family model. `Model.forward` runs one decode step:
+// RMSNorm, Q/K/V projections, RoPE, a paged grouped-query attention over a
+// session's sequences, the output projection, a fused SwiGLU feed-forward
+// block and the classifier. `generate_greedy` decodes with argmax sampling
+// and `generate` with any sampler, prefilling the prompt in one batched call.
+//
+// `Model.forward_batch` runs several tokens of several sequences in one call:
+// each weight block is decoded once for the whole batch, and each sequence's
+// logits are bit-identical to running its tokens one at a time with the same
+// options.
+//
+// The K/V cache is one pool per layer. A session owns one sequence per layer
+// and is returned with `KvCache.release`; `KvCache.live_sessions` counts the
+// sessions begun and not released, whose pages stay leased.
+use self::attention::{AttentionMode, AttentionShape};
+use self::error::{
+    KvError,
+    LIMIT_BATCH_TOKENS,
+    LIMIT_SEQUENCE_LENGTH,
+    LIMIT_STEPS_EXCEED_THE_MODEL_S_SEQUENCE_LENGTH,
+    Packed,
+    SHAPE_BATCH_CAPACITY,
+    SHAPE_BATCH_ITEM_COUNT,
+    SHAPE_BATCH_ITEM_WITHOUT_TOKENS,
+    SHAPE_GENERATION_NEEDS_A_FRESH_SESSION,
+    SHAPE_PROMPT_MUST_START_WITH_BOS,
+    SHAPE_TOKEN_OUTSIDE_THE_VOCABULARY,
+    TensorError,
+    kv_of_word,
+    kv_word,
+    no_failure,
+    pack_error,
+    unpack_error,
+};
+use self::identity::fresh_identity;
+use self::kv::{KvConfig, KvFormat, KvPool, Sequence, TOKENS_PER_PAGE, new_pool};
+use self::matrix::{DotAcc, decode_buffer, dot_zero};
+use self::model::{Config, Layer, Model, RopeStyle, RunOptions, same_config, scalar_options};
+use self::num::{encode_bf16, is_finite, u64_zero};
+use self::ops::{add_assign, argmax, rms_norm, rope, rope_half, silu, swiglu_matvec};
+use self::sampling::{Sampler, greedy, new_sampler};
+use self::tokenizer::BOS;
+
+// The largest batch `batch_scratch` accepts.
+pub const MAX_BATCH_TOKENS: u64 = 4096;
+// The byte budget of each layer's K/V pool.
+const KV_POOL_BYTES: u64 = 67108864;
+const BF16_BYTES: u64 = 2;
+const BYTE_BITS: u16 = 8;
+
+// The activations of one decode step.
+struct Scratch {
+    x: ChunkSeq[f32],
+    xb: ChunkSeq[f32],
+    xb2: ChunkSeq[f32],
+    hb: ChunkSeq[f32],
+    q: ChunkSeq[f32],
+    k: ChunkSeq[f32],
+    v: ChunkSeq[f32],
+    k16: ChunkSeq[u8],
+    v16: ChunkSeq[u8],
+    att: ChunkSeq[f32],
+    buf: ChunkSeq[u32],
+}
+
+// One generation request: a K/V sequence per layer plus preallocated
+// activations.
+pub struct Session {
+    cache: u64,
+    position: u64,
+    sequences: ChunkSeq[Sequence],
+    scratch: Scratch,
+    // The logits after the last processed token.
+    pub logits: ChunkSeq[f32],
+}
+
+impl Session {
+    // The number of tokens decoded (the next position).
+    pub fn position(in self) -> u64 {
+        self.position
+    }
+}
+
+// Per-layer paged K/V storage for one model configuration.
+pub struct KvCache {
+    identity: u64,
+    config: Config,
+    pools: ChunkSeq[KvPool],
+    live: u64,
+}
+
+// A session `release` did not accept, with the reason.
+pub struct Rejected {
+    pub error: TensorError,
+    pub session: Session,
+}
+
+fn floats(n: u64) -> ChunkSeq[f32] {
+    let mut values = ChunkSeq::with_capacity[f32](n);
+    values.resize(n, 0.0);
+    values
+}
+
+fn bytes(n: u64) -> ChunkSeq[u8] {
+    let mut values = ChunkSeq::with_capacity[u8](n);
+    values.resize(n, 0);
+    values
+}
+
+// One pool per layer, each with enough 16-token pages for `max_sequences`
+// full-length sequences.
+pub fn new_kv_cache(config: Config, format: KvFormat, max_sequences: u64) -> KvCache
+    eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    config.validate();
+    let pages_per_sequence = (config.seq_len + TOKENS_PER_PAGE - 1) / TOKENS_PER_PAGE;
+    let pages = match checked_mul_u64(pages_per_sequence, max_sequences) {
+        Option::Some(n) => n,
+        Option::None => Fail::raise(TensorError::ArithmeticOverflow),
+    };
+    let pool_config = KvConfig {
+        heads: config.kv_heads,
+        head_dim: config.head_dim(),
+        pages,
+        max_sequences,
+        max_tokens_per_sequence: config.seq_len,
+        max_bytes: KV_POOL_BYTES,
+    };
+    let mut pools = ChunkSeq::new[KvPool]();
+    for _layer in u64_zero()..config.layers {
+        let pool = handle Fail[KvError] in {
+            new_pool(pool_config, format)
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(TensorError::PoolFailure(e)),
+        };
+        pools.push(sink pool);
+    }
+    KvCache { identity: fresh_identity(), config, pools, live: 0 }
+}
+
+fn release_all(inout pools: ChunkSeq[KvPool], inout sequences: ChunkSeq[Sequence])
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    while sequences.len() > 0 {
+        let at = sequences.len() - 1;
+        match sequences.pop() {
+            Some(sequence) => match pools.try_get_mut(at) {
+                Some(pool) => {
+                    // The sequence came from this pool, so release accepts it.
+                    let _ = pool.release(sink sequence);
+                }
+                None => {}
+            },
+            None => {}
+        }
+    }
+}
+
+impl KvCache {
+    pub fn config(in self) -> Config {
+        self.config
+    }
+
+    // The sessions begun and not yet released.
+    pub fn live_sessions(in self) -> u64 {
+        self.live
+    }
+
+    // Pages not leased by any sequence, in layer `layer`'s pool.
+    pub fn free_pages(in self, layer: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        match self.pools.try_get(layer) {
+            Some(pool) => {
+                let stats = pool.stats();
+                stats.free_pages
+            }
+            None => 0,
+        }
+    }
+
+    // Starts a sequence in every layer and allocates its activations.
+    pub fn begin(inout self) -> Session
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let c = self.config;
+        let layers = self.pools.len();
+        let mut sequences = ChunkSeq::new[Sequence]();
+        for l in u64_zero()..layers {
+            let mut failed: u64 = 0;
+            match self.pools.try_get_mut(l) {
+                Some(pool) => {
+                    let word: u64 = handle Fail[KvError] in {
+                        let sequence = pool.begin();
+                        sequences.push(sink sequence);
+                        0
+                    } with {
+                        return v => v,
+                        raise(e, _) => kv_word(e),
+                    };
+                    failed = word;
+                }
+                None => {}
+            }
+            if failed != 0 {
+                release_all(inout self.pools, inout sequences);
+                Fail::raise(TensorError::PoolFailure(kv_of_word(failed)));
+            }
+        }
+        let kv_dim = c.kv_dim();
+        self.live = self.live + 1;
+        Session {
+            cache: self.identity,
+            position: 0,
+            sequences,
+            scratch: Scratch {
+                x: floats(c.dim),
+                xb: floats(c.dim),
+                xb2: floats(c.dim),
+                hb: floats(c.hidden_dim),
+                q: floats(c.dim),
+                k: floats(kv_dim),
+                v: floats(kv_dim),
+                k16: bytes(kv_dim * BF16_BYTES),
+                v16: bytes(kv_dim * BF16_BYTES),
+                att: floats(c.heads * c.seq_len),
+                buf: decode_buffer(),
+            },
+            logits: floats(c.vocab),
+        }
+    }
+
+    // Consumes `session`, zeroing and freeing all its pages. A session of a
+    // different cache is returned unchanged with the error.
+    pub fn release(inout self, sink session: Session) -> Option[Rejected]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        if session.cache != self.identity {
+            return Some(Rejected { error: TensorError::ForeignHandle, session });
+        }
+        let mut owned = session;
+        release_all(inout self.pools, inout owned.sequences);
+        self.live = self.live - 1;
+        None
+    }
+}
+
+fn put_bf16(in values: Slice[f32], inout r#out: ChunkSeq[u8])
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    for i in u64_zero()..values.len() {
+        let bits = encode_bf16(values[i]);
+        r#out.set(BF16_BYTES * i, wrapping_u8(bits));
+        r#out.set(BF16_BYTES * i + 1, wrapping_u8(bits >> BYTE_BITS));
+    }
+}
+
+// Appends one step's keys and values to a pool, in its element format.
+fn append_kv(
+    inout pool: KvPool,
+    in sequence: Sequence,
+    position: u64,
+    in k: Slice[f32],
+    in v: Slice[f32],
+    inout k16: ChunkSeq[u8],
+    inout v16: ChunkSeq[u8],
+) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let wide = match pool.format() {
+        KvF32 => true,
+        KvBf16 => false,
+    };
+    if !wide {
+        put_bf16(in k, inout k16);
+        put_bf16(in v, inout v16);
+    }
+    handle Fail[KvError] in {
+        if wide {
+            pool.append_f32(in sequence, position, in k, in v);
+        } else {
+            pool.append(in sequence, position, in k16.as_slice(), in v16.as_slice());
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(TensorError::PoolFailure(e)),
+    };
+}
+
+fn rotate(config: Config, inout x: Slice[f32], position: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let head_dim = config.head_dim();
+    match config.rope {
+        RopeInterleaved => rope(inout x, head_dim, position, config.rope_base),
+        RopeHalf => rope_half(inout x, head_dim, position, config.rope_base),
+    }
+}
+
+fn attention_shape(config: Config) -> AttentionShape eff [Fail[RuntimeError]] {
+    AttentionShape {
+        query_heads: config.heads,
+        kv_heads: config.kv_heads,
+        head_dim: config.head_dim(),
+    }
+}
+
+// Truncates every layer's sequence back to `position` tokens after a failed
+// step. The sequences were validated before any append, so truncating them
+// cannot fail, and the caller reports the original error.
+fn undo_appends(inout pools: ChunkSeq[KvPool], in sequences: ChunkSeq[Sequence], position: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    for l in 0..pools.len() {
+        match sequences.try_get(l) {
+            Some(sequence) => match pools.try_get_mut(l) {
+                Some(pool) => {
+                    handle Fail[KvError] in {
+                        if pool.len(in sequence) > position {
+                            pool.truncate(in sequence, position);
+                        }
+                    } with {
+                        return v => v,
+                        raise(_, _) => {},
+                    };
+                }
+                None => {}
+            },
+            None => {}
+        }
+    }
+}
+
+fn all_finite(in values: Slice[f32]) -> bool eff [Fail[RuntimeError]] {
+    for i in 0..values.len() {
+        if !is_finite(values[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+impl Model {
+    // `forward_with` with the scalar kernel.
+    pub fn forward(
+        in self,
+        in file: Slice[u8],
+        inout cache: KvCache,
+        inout session: Session,
+        token: u32,
+        mode: AttentionMode,
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let options = RunOptions { attention: mode, kernel: scalar_options().kernel };
+        self.forward_with(in file, inout cache, inout session, token, options);
+    }
+
+    // Runs one decode step for `token` at the session's next position,
+    // appending its K/V to every layer's pages and leaving the logits in
+    // `session.logits`. It allocates nothing that grows with the sequence.
+    pub fn forward_with(
+        in self,
+        in file: Slice[u8],
+        inout cache: KvCache,
+        inout session: Session,
+        token: u32,
+        options: RunOptions,
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let c = self.config;
+        if cache.identity != session.cache || !same_config(cache.config, c) {
+            Fail::raise(TensorError::ForeignHandle);
+        }
+        if widen_u64(token) >= c.vocab {
+            Fail::raise(TensorError::BadShape(SHAPE_TOKEN_OUTSIDE_THE_VOCABULARY));
+        }
+        let position = session.position;
+        if position >= c.seq_len {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_SEQUENCE_LENGTH));
+        }
+        let failed: Packed = handle Fail[TensorError] in {
+            self.forward_step(
+                in file,
+                inout cache.pools,
+                in session.sequences,
+                inout session.scratch,
+                inout session.logits[0..c.vocab],
+                position,
+                token,
+                options,
+            );
+            no_failure()
+        } with {
+            return v => v,
+            raise(e, _) => pack_error(in e),
+        };
+        if failed.kind != 0 {
+            undo_appends(inout cache.pools, in session.sequences, position);
+            Fail::raise(unpack_error(failed));
+        }
+        session.position = position + 1;
+    }
+
+    // The body of `forward_with` after its checks; on failure the caller
+    // removes whatever K/V it appended.
+    fn forward_step(
+        in self,
+        in file: Slice[u8],
+        inout pools: ChunkSeq[KvPool],
+        in sequences: ChunkSeq[Sequence],
+        inout s: Scratch,
+        inout logits: Slice[f32],
+        position: u64,
+        token: u32,
+        options: RunOptions,
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let c = self.config;
+        let kernel = options.kernel;
+        let dim = c.dim;
+        let kv_dim = c.kv_dim();
+        let hidden = c.hidden_dim;
+        let shape = attention_shape(c);
+        self.embedding.dequantize_row(in file, widen_u64(token), inout s.x[0..dim]);
+        for l in 0..self.layers.len() {
+            match self.layers.try_get(l) {
+                Some(layer) => {
+                    rms_norm(
+                        inout s.xb[0..dim],
+                        in s.x[0..dim],
+                        in layer.rms_attention.as_slice(),
+                        c.rms_epsilon,
+                    );
+                    layer.wq.matvec_into(
+                        in file,
+                        kernel,
+                        in s.xb[0..dim],
+                        inout s.q[0..dim],
+                        inout s.buf,
+                    );
+                    layer.wk.matvec_into(
+                        in file,
+                        kernel,
+                        in s.xb[0..dim],
+                        inout s.k[0..kv_dim],
+                        inout s.buf,
+                    );
+                    layer.wv.matvec_into(
+                        in file,
+                        kernel,
+                        in s.xb[0..dim],
+                        inout s.v[0..kv_dim],
+                        inout s.buf,
+                    );
+                    rotate(c, inout s.q[0..dim], position);
+                    rotate(c, inout s.k[0..kv_dim], position);
+                    match pools.try_get_mut(l) {
+                        Some(pool) => match sequences.try_get(l) {
+                            Some(sequence) => {
+                                append_kv(
+                                    inout pool,
+                                    in sequence,
+                                    position,
+                                    in s.k[0..kv_dim],
+                                    in s.v[0..kv_dim],
+                                    inout s.k16,
+                                    inout s.v16,
+                                );
+                                pool.attend_with(
+                                    in sequence,
+                                    shape,
+                                    in s.q[0..dim],
+                                    inout s.att[0..s.att.len()],
+                                    inout s.xb[0..dim],
+                                    options.attention,
+                                    kernel,
+                                    Option::None,
+                                );
+                            }
+                            None => {}
+                        },
+                        None => {}
+                    }
+                    layer.wo.matvec_into(
+                        in file,
+                        kernel,
+                        in s.xb[0..dim],
+                        inout s.xb2[0..dim],
+                        inout s.buf,
+                    );
+                    add_assign(inout s.x[0..dim], in s.xb2[0..dim]);
+                    rms_norm(
+                        inout s.xb[0..dim],
+                        in s.x[0..dim],
+                        in layer.rms_ffn.as_slice(),
+                        c.rms_epsilon,
+                    );
+                    swiglu_matvec(
+                        in layer.w1,
+                        in file,
+                        in layer.w3,
+                        in file,
+                        kernel,
+                        in s.xb[0..dim],
+                        inout s.hb[0..hidden],
+                        inout s.buf,
+                    );
+                    layer.w2.matvec_into(
+                        in file,
+                        kernel,
+                        in s.hb[0..hidden],
+                        inout s.xb2[0..dim],
+                        inout s.buf,
+                    );
+                    add_assign(inout s.x[0..dim], in s.xb2[0..dim]);
+                }
+                None => {}
+            }
+        }
+        rms_norm(inout s.xb[0..dim], in s.x[0..dim], in self.rms_final.as_slice(), c.rms_epsilon);
+        self.classifier.matvec_into(in file, kernel, in s.xb[0..dim], inout logits, inout s.buf);
+        if !all_finite(in logits) {
+            Fail::raise(TensorError::NotFinite);
+        }
+    }
+}
+
+// Preallocated activations for `Model.forward_batch`.
+pub struct BatchScratch {
+    model: Config,
+    max_tokens: u64,
+    max_items: u64,
+    x: ChunkSeq[f32],
+    xb: ChunkSeq[f32],
+    xb2: ChunkSeq[f32],
+    q: ChunkSeq[f32],
+    k: ChunkSeq[f32],
+    v: ChunkSeq[f32],
+    hb: ChunkSeq[f32],
+    hb2: ChunkSeq[f32],
+    k16: ChunkSeq[u8],
+    v16: ChunkSeq[u8],
+    att: ChunkSeq[f32],
+    accs: ChunkSeq[DotAcc],
+    last: ChunkSeq[f32],
+    logits: ChunkSeq[f32],
+    buf: ChunkSeq[u32],
+}
+
+impl BatchScratch {
+    pub fn max_tokens(in self) -> u64 {
+        self.max_tokens
+    }
+
+    pub fn max_items(in self) -> u64 {
+        self.max_items
+    }
+}
+
+// `width` activations for each of `count` tokens or sequences.
+fn activations(width: u64, count: u64) -> ChunkSeq[f32] eff [Fail[TensorError]] {
+    match checked_mul_u64(width, count) {
+        Option::Some(n) => floats(n),
+        Option::None => Fail::raise(TensorError::ArithmeticOverflow),
+    }
+}
+
+// The pages `count` tokens from `position` on need: a token at a multiple of
+// the page size takes a new one.
+fn new_pages(position: u64, count: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let end = position + count;
+    (end + TOKENS_PER_PAGE - 1) / TOKENS_PER_PAGE
+        - (position + TOKENS_PER_PAGE - 1) / TOKENS_PER_PAGE
+}
+
+impl Model {
+    // Scratch for `forward_batch` calls of up to `max_tokens` tokens over up
+    // to `max_items` sequences.
+    pub fn batch_scratch(in self, max_tokens: u64, max_items: u64) -> BatchScratch
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let c = self.config;
+        if max_tokens == 0 || max_items == 0 || max_items > max_tokens {
+            Fail::raise(TensorError::BadShape(SHAPE_BATCH_CAPACITY));
+        }
+        if max_tokens > MAX_BATCH_TOKENS {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_BATCH_TOKENS));
+        }
+        let kv_dim = c.kv_dim();
+        let mut accs = ChunkSeq::with_capacity[DotAcc](max_tokens);
+        accs.resize(max_tokens, dot_zero());
+        BatchScratch {
+            model: c,
+            max_tokens,
+            max_items,
+            x: activations(c.dim, max_tokens),
+            xb: activations(c.dim, max_tokens),
+            xb2: activations(c.dim, max_tokens),
+            q: activations(c.dim, max_tokens),
+            k: activations(kv_dim, max_tokens),
+            v: activations(kv_dim, max_tokens),
+            hb: activations(c.hidden_dim, max_tokens),
+            hb2: activations(c.hidden_dim, max_tokens),
+            k16: bytes(kv_dim * BF16_BYTES),
+            v16: bytes(kv_dim * BF16_BYTES),
+            att: floats(c.heads * c.seq_len),
+            accs,
+            last: activations(c.dim, max_items),
+            logits: activations(c.vocab, max_items),
+            buf: decode_buffer(),
+        }
+    }
+
+    // One forward call over several sequences. `sessions[i]` takes the next
+    // `counts[i]` of `tokens` (prefill or decode). Every token is appended to
+    // its sequence's pages in order and attends causally to the tokens before
+    // it. Each session's `logits` then hold the logits after its last token,
+    // bit-identical to feeding the same tokens one at a time through
+    // `forward_with` with the same options.
+    //
+    // Everything that can be checked is checked before any page is written:
+    // owners, token ids, sequence lengths, batch capacity and free pages.
+    pub fn forward_batch(
+        in self,
+        in file: Slice[u8],
+        inout cache: KvCache,
+        inout sessions: ChunkSeq[Session],
+        in tokens: Slice[u32],
+        in counts: Slice[u64],
+        inout scratch: BatchScratch,
+        options: RunOptions,
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let c = self.config;
+        if !same_config(cache.config, c) || !same_config(scratch.model, c) {
+            Fail::raise(TensorError::ForeignHandle);
+        }
+        let items = sessions.len();
+        if items == 0 || items > scratch.max_items || counts.len() != items {
+            Fail::raise(TensorError::BadShape(SHAPE_BATCH_ITEM_COUNT));
+        }
+        let mut total: u64 = 0;
+        let mut pages: u64 = 0;
+        for i in 0..items {
+            let count = counts[i];
+            if count == 0 {
+                Fail::raise(TensorError::BadShape(SHAPE_BATCH_ITEM_WITHOUT_TOKENS));
+            }
+            if count > tokens.len() - total {
+                Fail::raise(TensorError::BadShape(SHAPE_BATCH_ITEM_COUNT));
+            }
+            for t in total..total + count {
+                if widen_u64(tokens[t]) >= c.vocab {
+                    Fail::raise(TensorError::BadShape(SHAPE_TOKEN_OUTSIDE_THE_VOCABULARY));
+                }
+            }
+            let mut owner: u64 = 0;
+            let mut position: u64 = 0;
+            match sessions.try_get(i) {
+                Some(session) => {
+                    owner = session.cache;
+                    position = session.position;
+                }
+                None => {}
+            }
+            if owner != cache.identity {
+                Fail::raise(TensorError::ForeignHandle);
+            }
+            if count > c.seq_len - position {
+                Fail::raise(TensorError::LimitExceeded(LIMIT_SEQUENCE_LENGTH));
+            }
+            pages = pages + new_pages(position, count);
+            total = total + count;
+        }
+        if total != tokens.len() {
+            Fail::raise(TensorError::BadShape(SHAPE_BATCH_ITEM_COUNT));
+        }
+        if total > scratch.max_tokens {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_BATCH_TOKENS));
+        }
+        for l in u64_zero()..cache.pools.len() {
+            if cache.free_pages(l) < pages {
+                Fail::raise(TensorError::PoolFailure(KvError::OutOfPages));
+            }
+        }
+        let failed: Packed = handle Fail[TensorError] in {
+            self.batch_steps(
+                in file,
+                inout cache.pools,
+                inout sessions,
+                in tokens,
+                in counts,
+                inout scratch,
+                options,
+            );
+            no_failure()
+        } with {
+            return v => v,
+            raise(e, _) => pack_error(in e),
+        };
+        if failed.kind != 0 {
+            // Activations can still be non-finite after K/V were appended:
+            // remove them, so that the batch leaves no trace.
+            for i in 0..items {
+                match sessions.try_get(i) {
+                    Some(session) => {
+                        undo_appends(inout cache.pools, in session.sequences, session.position);
+                    }
+                    None => {}
+                }
+            }
+            Fail::raise(unpack_error(failed));
+        }
+        for i in 0..items {
+            let count = counts[i];
+            match sessions.try_get_mut(i) {
+                Some(session) => {
+                    session.position = session.position + count;
+                }
+                None => {}
+            }
+        }
+    }
+
+    // The body of `forward_batch` after its checks; the caller advances the
+    // positions on success.
+    fn batch_steps(
+        in self,
+        in file: Slice[u8],
+        inout pools: ChunkSeq[KvPool],
+        inout sessions: ChunkSeq[Session],
+        in tokens: Slice[u32],
+        in counts: Slice[u64],
+        inout s: BatchScratch,
+        options: RunOptions,
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let c = self.config;
+        let kernel = options.kernel;
+        let dim = c.dim;
+        let kv_dim = c.kv_dim();
+        let hidden = c.hidden_dim;
+        let vocab = c.vocab;
+        let n = tokens.len();
+        let items = sessions.len();
+        let shape = attention_shape(c);
+        for t in u64_zero()..n {
+            self.embedding
+                .dequantize_row(in file, widen_u64(tokens[t]), inout s.x[t * dim..(t + 1) * dim]);
+        }
+        for l in 0..self.layers.len() {
+            match self.layers.try_get(l) {
+                Some(layer) => {
+                    for t in u64_zero()..n {
+                        rms_norm(
+                            inout s.xb[t * dim..(t + 1) * dim],
+                            in s.x[t * dim..(t + 1) * dim],
+                            in layer.rms_attention.as_slice(),
+                            c.rms_epsilon,
+                        );
+                    }
+                    layer.wq.matmul(
+                        in file,
+                        kernel,
+                        in s.xb[0..n * dim],
+                        inout s.q[0..n * dim],
+                        inout s.accs[0..n],
+                        inout s.buf,
+                    );
+                    layer.wk.matmul(
+                        in file,
+                        kernel,
+                        in s.xb[0..n * dim],
+                        inout s.k[0..n * kv_dim],
+                        inout s.accs[0..n],
+                        inout s.buf,
+                    );
+                    layer.wv.matmul(
+                        in file,
+                        kernel,
+                        in s.xb[0..n * dim],
+                        inout s.v[0..n * kv_dim],
+                        inout s.accs[0..n],
+                        inout s.buf,
+                    );
+                    match pools.try_get_mut(l) {
+                        Some(pool) => {
+                            let mut t: u64 = 0;
+                            for i in 0..items {
+                                match sessions.try_get(i) {
+                                    Some(session) => match session.sequences.try_get(l) {
+                                        Some(sequence) => {
+                                            let start = session.position;
+                                            for j in u64_zero()..counts[i] {
+                                                rotate(
+                                                    c,
+                                                    inout s.q[t * dim..(t + 1) * dim],
+                                                    start + j,
+                                                );
+                                                rotate(
+                                                    c,
+                                                    inout s.k[t * kv_dim..(t + 1) * kv_dim],
+                                                    start + j,
+                                                );
+                                                append_kv(
+                                                    inout pool,
+                                                    in sequence,
+                                                    start + j,
+                                                    in s.k[t * kv_dim..(t + 1) * kv_dim],
+                                                    in s.v[t * kv_dim..(t + 1) * kv_dim],
+                                                    inout s.k16,
+                                                    inout s.v16,
+                                                );
+                                                t = t + 1;
+                                            }
+                                        }
+                                        None => {}
+                                    },
+                                    None => {}
+                                }
+                            }
+                            let mut u: u64 = 0;
+                            for i in 0..items {
+                                match sessions.try_get(i) {
+                                    Some(session) => match session.sequences.try_get(l) {
+                                        Some(sequence) => {
+                                            let start = session.position;
+                                            for j in u64_zero()..counts[i] {
+                                                pool.attend_with(
+                                                    in sequence,
+                                                    shape,
+                                                    in s.q[u * dim..(u + 1) * dim],
+                                                    inout s.att[0..c.heads * c.seq_len],
+                                                    inout s.xb[u * dim..(u + 1) * dim],
+                                                    options.attention,
+                                                    kernel,
+                                                    Option::Some(start + j + 1),
+                                                );
+                                                u = u + 1;
+                                            }
+                                        }
+                                        None => {}
+                                    },
+                                    None => {}
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    layer.wo.matmul(
+                        in file,
+                        kernel,
+                        in s.xb[0..n * dim],
+                        inout s.xb2[0..n * dim],
+                        inout s.accs[0..n],
+                        inout s.buf,
+                    );
+                    add_assign(inout s.x[0..n * dim], in s.xb2[0..n * dim]);
+                    for t in u64_zero()..n {
+                        rms_norm(
+                            inout s.xb[t * dim..(t + 1) * dim],
+                            in s.x[t * dim..(t + 1) * dim],
+                            in layer.rms_ffn.as_slice(),
+                            c.rms_epsilon,
+                        );
+                    }
+                    layer.w1.matmul(
+                        in file,
+                        kernel,
+                        in s.xb[0..n * dim],
+                        inout s.hb[0..n * hidden],
+                        inout s.accs[0..n],
+                        inout s.buf,
+                    );
+                    layer.w3.matmul(
+                        in file,
+                        kernel,
+                        in s.xb[0..n * dim],
+                        inout s.hb2[0..n * hidden],
+                        inout s.accs[0..n],
+                        inout s.buf,
+                    );
+                    for g in u64_zero()..n * hidden {
+                        s.hb.set(g, silu(s.hb[g]) * s.hb2[g]);
+                    }
+                    layer.w2.matmul(
+                        in file,
+                        kernel,
+                        in s.hb[0..n * hidden],
+                        inout s.xb2[0..n * dim],
+                        inout s.accs[0..n],
+                        inout s.buf,
+                    );
+                    add_assign(inout s.x[0..n * dim], in s.xb2[0..n * dim]);
+                }
+                None => {}
+            }
+        }
+        // The classifier runs only for each item's last token.
+        let mut end: u64 = 0;
+        for i in 0..items {
+            end = end + counts[i];
+            rms_norm(
+                inout s.last[i * dim..(i + 1) * dim],
+                in s.x[(end - 1) * dim..end * dim],
+                in self.rms_final.as_slice(),
+                c.rms_epsilon,
+            );
+        }
+        self.classifier.matmul(
+            in file,
+            kernel,
+            in s.last[0..items * dim],
+            inout s.logits[0..items * vocab],
+            inout s.accs[0..items],
+            inout s.buf,
+        );
+        if !all_finite(in s.logits[0..items * vocab]) {
+            Fail::raise(TensorError::NotFinite);
+        }
+        for i in 0..items {
+            match sessions.try_get_mut(i) {
+                Some(session) => {
+                    for v in u64_zero()..vocab {
+                        session.logits.set(v, s.logits[i * vocab + v]);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+// A session with nothing in it, which stands in while its owner is moved.
+fn vacant() -> Session {
+    Session {
+        cache: 0,
+        position: 0,
+        sequences: ChunkSeq::new[Sequence](),
+        scratch: Scratch {
+            x: floats(0),
+            xb: floats(0),
+            xb2: floats(0),
+            hb: floats(0),
+            q: floats(0),
+            k: floats(0),
+            v: floats(0),
+            k16: bytes(0),
+            v16: bytes(0),
+            att: floats(0),
+            buf: ChunkSeq::new[u32](),
+        },
+        logits: floats(0),
+    }
+}
+
+fn check_generation(in model: Model, in session: Session, in prompt: Slice[u32], steps: u64)
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    if prompt.is_empty() || prompt[0] != BOS {
+        Fail::raise(TensorError::BadShape(SHAPE_PROMPT_MUST_START_WITH_BOS));
+    }
+    if session.position != 0 {
+        Fail::raise(TensorError::BadShape(SHAPE_GENERATION_NEEDS_A_FRESH_SESSION));
+    }
+    if steps > model.config.seq_len {
+        Fail::raise(TensorError::LimitExceeded(LIMIT_STEPS_EXCEED_THE_MODEL_S_SEQUENCE_LENGTH));
+    }
+}
+
+// llama2.c greedy decoding: feeds `prompt` (which starts with BOS), then
+// argmax tokens until `steps` positions have been processed or BOS is
+// produced. Returns the tokens after the prompt's first (the prompt's own
+// continuation included, as `run.c` prints them).
+pub fn generate_greedy(
+    in model: Model,
+    in file: Slice[u8],
+    inout cache: KvCache,
+    inout session: Session,
+    in prompt: Slice[u32],
+    steps: u64,
+    mode: AttentionMode,
+) -> ChunkSeq[u32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    check_generation(in model, in session, in prompt, steps);
+    let mut r#out = ChunkSeq::new[u32]();
+    let mut token = prompt[0];
+    for pos in u64_zero()..steps {
+        model.forward(in file, inout cache, inout session, token, mode);
+        let next = if pos + 1 < prompt.len() {
+            prompt[pos + 1]
+        } else {
+            wrapping_u32(argmax(in session.logits.as_slice()))
+        };
+        if next == BOS {
+            break;
+        }
+        r#out.push(next);
+        token = next;
+    }
+    r#out
+}
+
+// Runs `prompt[0..count]` through `session` in batches of at most
+// `MAX_BATCH_TOKENS`; batched logits equal one-token steps, so the chunking
+// does not change the result.
+fn prefill(
+    in model: Model,
+    in file: Slice[u8],
+    inout cache: KvCache,
+    inout session: Session,
+    in prompt: Slice[u32],
+    count: u64,
+    options: RunOptions,
+) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let largest = if count < MAX_BATCH_TOKENS {
+        count
+    } else {
+        MAX_BATCH_TOKENS
+    };
+    let mut scratch = model.batch_scratch(largest, 1);
+    let mut sessions = ChunkSeq::new[Session]();
+    let owner = replace(inout session, sink vacant());
+    sessions.push(sink owner);
+    let mut counts = ChunkSeq::new[u64]();
+    counts.push(0);
+    let mut at: u64 = 0;
+    let mut failure = no_failure();
+    while at < count {
+        let take = if count - at < MAX_BATCH_TOKENS {
+            count - at
+        } else {
+            MAX_BATCH_TOKENS
+        };
+        counts.set(0, take);
+        let failed: Packed = handle Fail[TensorError] in {
+            model.forward_batch(
+                in file,
+                inout cache,
+                inout sessions,
+                in prompt[at..at + take],
+                in counts.as_slice(),
+                inout scratch,
+                options,
+            );
+            no_failure()
+        } with {
+            return v => v,
+            raise(e, _) => pack_error(in e),
+        };
+        if failed.kind != 0 {
+            failure = failed;
+            break;
+        }
+        at = at + take;
+    }
+    match sessions.pop() {
+        Some(owner) => {
+            let _ = replace(inout session, sink owner);
+        }
+        None => {}
+    }
+    if failure.kind != 0 {
+        Fail::raise(unpack_error(failure));
+    }
+}
+
+// Generation with any sampler: the `prompt` (which starts with BOS) is
+// prefilled in one batched call, then tokens are sampled one decode step at a
+// time until `steps` positions have been processed or BOS is produced.
+// Returns the tokens after the prompt's first, as `generate_greedy` does; with
+// a greedy sampler and the same kernel the result equals `generate_greedy`'s
+// token for token.
+pub fn generate(
+    in model: Model,
+    in file: Slice[u8],
+    inout cache: KvCache,
+    inout session: Session,
+    in prompt: Slice[u32],
+    steps: u64,
+    inout sampler: Sampler,
+    options: RunOptions,
+) -> ChunkSeq[u32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    check_generation(in model, in session, in prompt, steps);
+    let mut r#out = ChunkSeq::new[u32]();
+    // The prompt's continuation, as `generate_greedy` reports it.
+    let shown = if prompt.len() < steps + 1 {
+        prompt.len()
+    } else {
+        steps + 1
+    };
+    for i in 1..shown {
+        if prompt[i] == BOS {
+            return r#out;
+        }
+        r#out.push(prompt[i]);
+    }
+    let count = if prompt.len() < steps {
+        prompt.len()
+    } else {
+        steps
+    };
+    if count == 0 {
+        return r#out;
+    }
+    prefill(in model, in file, inout cache, inout session, in prompt, count, options);
+    if prompt.len() > steps {
+        return r#out;
+    }
+    let mut next = sampler.sample(in session.logits.as_slice());
+    while next != BOS {
+        r#out.push(next);
+        if session.position >= steps {
+            break;
+        }
+        model.forward_with(in file, inout cache, inout session, next, options);
+        next = sampler.sample(in session.logits.as_slice());
+    }
+    r#out
+}
+
+// A greedy sampler for `model`'s vocabulary.
+pub fn greedy_sampler(in model: Model) -> Sampler
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    new_sampler(model.config.vocab, greedy())
+}

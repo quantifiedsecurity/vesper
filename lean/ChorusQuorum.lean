@@ -19,8 +19,8 @@ What is proved, about the models defined in this file only:
   that each hold a strict majority are the same candidate: at most one
   leader per term.
 * `half_floor_quorums_can_be_disjoint`: the deliberately wrong `n / 2`
-  quorum admits two disjoint quorums for `n = 5`, so the Rust simulation's
-  buggy variant is genuinely unsafe.
+  quorum admits two disjoint quorums for `n = 5`, so the half-floor quorum
+  rule of @vesper/chorus is genuinely unsafe.
 * `append_yields_leader_prefix` and `follower_append_preserves_matching`:
   under the modelled AppendEntries rule (accept iff `prev = 0` or the
   follower's entry at `prev` has the leader's `prevTerm`; then keep the
@@ -44,9 +44,10 @@ What is proved, about the models defined in this file only:
 The session-duality model is in `ChorusQuorum/SessionDuality.lean`.
 
 Logs are lists of entry terms. This is a model of the protocol rules, not a
-theorem about the Rust code in `crates/vesper-chorus`, which is checked by
-seeded simulation instead. The model's append rule truncates to `prev`
-before appending; the Rust follower truncates only on a conflicting entry.
+theorem about the code of @vesper/chorus, which is checked by seeded
+simulation instead. The model's append rule truncates to `prev` before
+appending; the follower of @vesper/chorus truncates only on a conflicting
+entry.
 -/
 
 namespace Vesper.ChorusQuorum
@@ -305,7 +306,7 @@ Steps:
 satisfies `Matching`. `system_entries_owned`: every entry of term `t`
 anywhere agrees with the ghost log of a node that holds a majority of
 term `t`, and by `election_safety` that node is unique. Again this is a
-theorem about the model, not about the Rust simulation.
+theorem about the model, not about the simulation.
 -/
 
 structure Sys where
@@ -515,15 +516,16 @@ theorem system_entries_owned (ballots : Nat → Ballots) (s : Sys) (h : Reach ba
   obtain ⟨c, hl, _, htake⟩ := (system_invariant ballots s h).2 j i t hj
   exact ⟨c, hl, fun c' h' => leads_unique h' hl, htake⟩
 
-/-! ## Executable fixture checked from Rust -/
+/-! ## Executable fixture -/
 
-/-- Majority sizes for 0..64 nodes; `crates/vesper-chorus/tests/lean.rs`
-compares this line with `QuorumRule::Majority`. -/
+/-- Majority sizes for 0..64 nodes; `aspect ci check-chorus-lean-models`
+compares this line with tests/executable/chorus-quorum/data/majority.golden,
+which that package compares with the quorum rule of @vesper/chorus. -/
 def majorityTable : List Nat := (List.range 65).map majority
 
 #eval majorityTable
 
-/-! ## Axiom audit (checked from Rust: only the standard axioms) -/
+/-! ## Axiom audit (only the standard axioms) -/
 
 #print axioms raft_election_single_leader_per_term
 #print axioms majority_quorums_intersect

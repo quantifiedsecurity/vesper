@@ -1,0 +1,218 @@
+"""Check the Lean models of Chorus: quorums, session duality and recursive projection.
+
+lean/ChorusQuorum.lean models the quorum, vote and log append rules of the
+replicated log. lean/ChorusQuorum/SessionDuality.lean and
+lean/ChorusQuorum/RecursiveDuality.lean model the binary projection of global
+types, without and with recursion. lean/TempestConsistency.lean models the
+consistency checks of Tempest; `aspect ci check-lean-models` compiles it with its
+`#guard_msgs` axiom reports.
+
+This task audits all four sources as text, compiles the three Chorus models
+(which kernel-checks every proof), allows only the standard axioms in their
+`#print axioms` reports, and compares the model's majority table with
+tests/executable/chorus-quorum/data/majority.golden, which
+tests/executable/chorus-quorum compares with the quorum rule of @vesper/chorus.
+
+The proofs cover the models, not the Vesper packages. Lean comes from
+`VESPER_LEAN`, `.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "root_path", "scratch_dir")
+
+_QUORUM_MODEL = "ChorusQuorum"
+_MAJORITY_TABLE = "/tests/executable/chorus-quorum/data/majority.golden"
+_NO_AXIOMS = " does not depend on any axioms"
+_AXIOM_LIST = " depends on axioms: ["
+_AXIOM_PRINT = "#print axioms "
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_FORBIDDEN = ["sorry", "admit", "native_decide", "ofReduceBool", "partial ", "unsafe "]
+# The characters of a comment delimiter.
+_DELIMITER_LEN = 2
+
+_QUORUM_THEOREMS = [
+    "raft_election_single_leader_per_term",
+    "majority_quorums_intersect",
+    "exists_common_voter",
+    "half_floor_quorums_can_be_disjoint",
+    "castVote_keeps_vote",
+    "election_safety",
+    "append_yields_leader_prefix",
+    "follower_append_preserves_matching",
+    "leader_append_preserves_matching",
+    "system_log_matching",
+    "system_entries_owned",
+]
+_DUALITY_THEOREMS = [
+    "dual_dual",
+    "proj_dual",
+    "proj_defined_symm",
+    "sessionDual_of_proj",
+    "raft_replicate_slot_session_dual",
+    "raft_vote_session_dual",
+    "fan_out_slot_session_dual",
+]
+_RECURSIVE_THEOREMS = [
+    "dual_dual",
+    "merge_dual",
+    "loopView_dual",
+    "proj_dual",
+    "proj_defined_symm",
+    "sessionDual_of_proj",
+    "raft_heartbeat_loop_projection",
+    "raft_heartbeat_loop_session_dual",
+    "commit_notify_client_view",
+    "commit_notify_session_dual",
+    "streaming_loop_session_dual",
+    "absent_loop_projects_to_stop",
+    "send_receive_conflict_is_undefined",
+]
+# `#print axioms` names each theorem of the Tempest model without its namespace.
+_TEMPEST_MODEL = "TempestConsistency"
+_TEMPEST_THEOREMS = [
+    "symmetry_quotient_preserves_violation",
+    "reachable_quotient_violation",
+    "dsg_reach_strictly_monotone",
+    "strict_serializable_implies_acyclic_dsg",
+    "fsyncgate_retry_loses_unrewritten_page",
+    "rewrite_after_eio",
+]
+_COMPILED_MODELS = [
+    struct(module = _QUORUM_MODEL, namespace = "Vesper.ChorusQuorum", theorems = _QUORUM_THEOREMS),
+    struct(
+        module = "ChorusQuorum/SessionDuality",
+        namespace = "Vesper.ChorusQuorum.SessionDuality",
+        theorems = _DUALITY_THEOREMS,
+    ),
+    struct(
+        module = "ChorusQuorum/RecursiveDuality",
+        namespace = "Vesper.ChorusQuorum.RecursiveDuality",
+        theorems = _RECURSIVE_THEOREMS,
+    ),
+]
+
+# Remove `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    chars = list(source.elems())
+    out = []
+    depth = 0
+    skip = 0
+    in_line = False
+    for index in range(len(chars)):
+        if skip > 0:
+            skip -= 1
+            continue
+        char = chars[index]
+        if in_line:
+            if char == "\n":
+                in_line = False
+                out.append(char)
+            continue
+        pair = "".join(chars[index:index + _DELIMITER_LEN])
+        if pair == "/-":
+            depth += 1
+            skip = 1
+        elif depth > 0 and pair == "-/":
+            depth -= 1
+            skip = 1
+        elif depth == 0 and pair == "--":
+            in_line = True
+        elif depth == 0:
+            out.append(char)
+    return "".join(out)
+
+# Errors for escape hatches and for theorems that are absent or not audited.
+def _audit_source(path: str, source: str, theorems: list, errors: list):
+    code = _strip_comments(source)
+    for word in _FORBIDDEN:
+        if word in code:
+            errors.append("%s uses %s" % (path, word))
+    lines = code.splitlines()
+    for line in lines:
+        if line.lstrip().startswith("axiom "):
+            errors.append("%s declares an axiom" % path)
+    audits = {line.rstrip(): True for line in lines}
+    for name in theorems:
+        if ("theorem " + name) not in code:
+            errors.append("%s: missing theorem %s" % (path, name))
+        if (_AXIOM_PRINT + name) not in audits:
+            errors.append("%s: %s is not audited" % (path, name))
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+# Compile a model and check the axiom report of each of its theorems; returns
+# what Lean printed.
+def _compile(ctx: TaskContext, lean: str, lean_dir: str, out: str, model) -> str:
+    # Lean names the module after its path relative to the working directory.
+    olean = out + "/" + model.module.replace("/", "_") + ".olean"
+    result = command(ctx, lean, ["-o", olean, model.module + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        ctx.std.process.exit(1, "Lean model %s failed\n%s%s" % (model.module, result.stdout, result.stderr))
+    lines = result.stdout.splitlines()
+    for name in model.theorems:
+        tag = "'%s.%s'" % (model.namespace, name)
+        reports = [line for line in lines if line.startswith(tag)]
+        if len(reports) != 1:
+            ctx.std.process.exit(1, "%s: %d axiom reports for %s\n%s" % (model.module, len(reports), name, result.stdout))
+        if reports[0].endswith(_NO_AXIOMS):
+            continue
+        _, found, rest = reports[0].partition(_AXIOM_LIST)
+        if not found or not rest.endswith("]"):
+            ctx.std.process.exit(1, "Unexpected Lean output: " + reports[0])
+        for axiom in rest[:-1].split(", "):
+            if axiom not in _STANDARD_AXIOMS:
+                ctx.std.process.exit(1, "Unapproved axiom %s in %s" % (axiom, reports[0]))
+    return result.stdout
+
+# The quorum model prints its majority table as `[m0, m1, ..]`.
+def _check_majority_table(ctx: TaskContext, root: str, output: str):
+    _, opened, rest = output.partition("[")
+    table, closed, _ = rest.partition("]")
+    if not opened or not closed:
+        ctx.std.process.exit(1, "The quorum model printed no majority table\n" + output)
+    modelled = [word.strip() for word in table.split(",")]
+    recorded = ctx.std.fs.read_to_string(root + _MAJORITY_TABLE).splitlines()
+    if modelled != recorded:
+        ctx.std.process.exit(1, "The Lean majority table differs from " + _MAJORITY_TABLE[1:])
+
+def _check_chorus_lean_models(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    errors = []
+    audited = [(model.module, model.theorems) for model in _COMPILED_MODELS] + [(_TEMPEST_MODEL, _TEMPEST_THEOREMS)]
+    for module, theorems in audited:
+        path = lean_dir + "/" + module + ".lean"
+        _audit_source(path, ctx.std.fs.read_to_string(path), theorems, errors)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Chorus Lean source audit passed\n")
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-chorus-lean-")
+    for model in _COMPILED_MODELS:
+        output = _compile(ctx, lean, lean_dir, out, model)
+        if model.module == _QUORUM_MODEL:
+            _check_majority_table(ctx, root, output)
+        ctx.std.io.stdout.write("%s: %d theorems use only standard axioms\n" % (model.module, len(model.theorems)))
+    return 0
+
+check_chorus_lean_models = task(
+    kind = "check-chorus-lean-models",
+    group = ["ci"],
+    summary = "Audit and kernel-check the Lean models of Chorus",
+    implementation = _check_chorus_lean_models,
+)

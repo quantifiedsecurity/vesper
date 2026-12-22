@@ -1,0 +1,612 @@
+// Module display of @vesper/chorus (see lib.ves): the text of the front
+// end's errors and of local types. Each function appends to `o`.
+use self::{C};
+use self::explore::XErr;
+use self::local::{la, lb, lbr, lc, ld, lkn, lt};
+use self::parse::{Expect, MAX_SOURCE_BYTES, PErr};
+use self::project::Mf;
+use self::util::{Ascii, Br, LTag, Limit, Wf, add, sw, sym_byte, sym_len};
+
+const DECIMAL: u64 = 10;
+const HEX: u64 = 16;
+// What a hexadecimal digit of ten or more adds to reach `a..f`.
+const HEX_LETTER: u64 = 87;
+
+// The words of a failed `parse` in `out`: the position, the kind (`PErr`)
+// and its arguments.
+enum ParseWord: _ {
+    Line = 1,
+    Column = 2,
+    Kind = 3,
+    First = 4,
+    Second = 5,
+}
+
+// The words of a failed exploration in `out`: the kind (`XErr`), then by
+// kind: a count before the waiters or orphans, or the state count; or the
+// role, peer, expected count, expected messages and the message found.
+enum ExploreWord: _ {
+    Kind = 1,
+    Count = 2,
+    Entries = 3,
+    Role = 2,
+    Peer = 3,
+    ExpectedCount = 4,
+    Expected = 5,
+}
+
+// Words per waiting `(role, summary)` and per orphan `(from, to, label)`.
+const WAITER_WORDS: u64 = 2;
+const ORPHAN_WORDS: u64 = 3;
+
+enum WaiterWord: _ {
+    Role = 0,
+    Summary = 1,
+}
+
+enum OrphanWord: _ {
+    From = 0,
+    To = 1,
+    Label = 2,
+}
+
+// The words of a well-formedness error: the code (`Wf`) and its arguments.
+enum WfWord: _ {
+    Code = 0,
+    First = 1,
+    Second = 2,
+    Third = 3,
+}
+
+// The words of a failed projection in `ew`: the kind (`Mf`) and the role,
+// then `decider notified n path..` followed by the two labels and the two
+// behaviours, or `peer label left right`.
+enum MergeWord: _ {
+    Kind = 0,
+    Role = 1,
+    Decider = 2,
+    Notified = 3,
+    Steps = 4,
+    Path = 5,
+    Peer = 2,
+    Label = 3,
+    Left = 4,
+    Right = 5,
+}
+
+// The words that follow the path of an unmergeable branch: the labels of the
+// two choices and what the role does after each.
+enum MergeTail: _ {
+    FirstLabel = 0,
+    SecondLabel = 1,
+    FirstAct = 2,
+    SecondAct = 3,
+}
+
+// The code points of UTF-8 encoding: the first that needs two, three and
+// four bytes, and the byte prefixes.
+const UTF8_TWO: u64 = 128;
+const UTF8_THREE: u64 = 2048;
+const UTF8_FOUR: u64 = 65536;
+const UTF8_LEAD_TWO: u64 = 192;
+const UTF8_LEAD_THREE: u64 = 224;
+const UTF8_LEAD_FOUR: u64 = 240;
+const UTF8_CONTINUATION: u64 = 128;
+const UTF8_PAYLOAD: u64 = 64;
+
+const CP_NUL: u64 = 0;
+const CP_TAB: u64 = 9;
+const CP_LF: u64 = 10;
+const CP_CR: u64 = 13;
+const CP_APOSTROPHE: u64 = 39;
+const CP_BACKSLASH: u64 = 92;
+
+fn text(inout o: ChunkSeq[u8], in s: Str) {
+    o.extend(in s.as_bytes());
+}
+
+fn number(inout o: ChunkSeq[u8], x: u64) {
+    if x >= DECIMAL {
+        number(inout o, x / DECIMAL);
+    }
+    o.push(wrapping_u8(add(Ascii::Zero, x % DECIMAL)));
+}
+
+fn hex(inout o: ChunkSeq[u8], x: u64) {
+    if x >= HEX {
+        hex(inout o, x / HEX);
+    }
+    let digit = x % HEX;
+    o.push(wrapping_u8(
+        if digit < DECIMAL {
+            add(Ascii::Zero, digit)
+        } else {
+            add(HEX_LETTER, digit)
+        }
+    ));
+}
+
+// The bytes of symbol `y`.
+fn symbol(inout o: ChunkSeq[u8], in c: C, y: u64) {
+    for i in 0..sym_len(in c, y) {
+        o.push(wrapping_u8(sym_byte(in c, y, i)));
+    }
+}
+
+// Symbol `y` between backticks.
+fn quoted(inout o: ChunkSeq[u8], in c: C, y: u64) {
+    text(inout o, "`");
+    symbol(inout o, in c, y);
+    text(inout o, "`");
+}
+
+// The name of role `r`, or `?` when it is not declared.
+fn role_name(inout o: ChunkSeq[u8], in c: C, r: u64) {
+    if r < c.ro.len() {
+        symbol(inout o, in c, sw(in c.ro, r));
+    } else {
+        text(inout o, "?");
+    }
+}
+
+fn utf8(inout o: ChunkSeq[u8], cp: u64) {
+    if cp < UTF8_TWO {
+        o.push(wrapping_u8(cp));
+        return;
+    }
+    let tail = if cp < UTF8_THREE {
+        o.push(wrapping_u8(add(UTF8_LEAD_TWO, cp / UTF8_PAYLOAD)));
+        1
+    } else if cp < UTF8_FOUR {
+        o.push(wrapping_u8(add(UTF8_LEAD_THREE, cp / (UTF8_PAYLOAD * UTF8_PAYLOAD))));
+        2
+    } else {
+        o.push(
+            wrapping_u8(
+                add(UTF8_LEAD_FOUR, cp / (UTF8_PAYLOAD * UTF8_PAYLOAD * UTF8_PAYLOAD)),
+            ),
+        );
+        3
+    };
+    let mut i = tail;
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = i -% 1;
+        let mut shifted = cp;
+        for _ in 0..i {
+            shifted = shifted / UTF8_PAYLOAD;
+        }
+        o.push(wrapping_u8(add(UTF8_CONTINUATION, shifted % UTF8_PAYLOAD)));
+    }
+}
+
+// Whether a diagnostic shows `cp` as an escape: controls, spaces other
+// than U+0020, combining marks, format characters and private use.
+fn hidden(cp: u64) -> bool {
+    cp < CP_SPACE
+        || (cp >= CP_DELETE && cp <= CP_NO_BREAK_SPACE)
+        || cp == CP_SOFT_HYPHEN
+        || (cp >= CP_ARABIC_NUMBER_SIGN && cp <= CP_ARABIC_NUMBER_MARK)
+        || cp == CP_ARABIC_LETTER_MARK
+        || cp == CP_ARABIC_END_OF_AYAH
+        || cp == CP_SYRIAC_ABBREVIATION_MARK
+        || (cp >= CP_COMBINING_FIRST && cp <= CP_COMBINING_LAST)
+        || (cp >= CP_ARABIC_POUND_SIGN && cp <= CP_ARABIC_PIASTRE_MARK)
+        || cp == CP_ARABIC_DISPUTED_END_OF_AYAH
+        || cp == CP_OGHAM_SPACE
+        || cp == CP_MONGOLIAN_VOWEL_SEPARATOR
+        || (cp >= CP_COMBINING_EXT_FIRST && cp <= CP_COMBINING_EXT_LAST)
+        || (cp >= CP_COMBINING_SUPP_FIRST && cp <= CP_COMBINING_SUPP_LAST)
+        || (cp >= CP_EN_QUAD && cp <= CP_RIGHT_TO_LEFT_MARK)
+        || (cp >= CP_COMBINING_SYM_FIRST && cp <= CP_COMBINING_SYM_LAST)
+        || (cp >= CP_LINE_SEPARATOR && cp <= CP_NARROW_NO_BREAK_SPACE)
+        || (cp >= CP_MATH_SPACE && cp <= CP_NOMINAL_DIGIT_SHAPES)
+        || cp == CP_IDEOGRAPHIC_SPACE
+        || (cp >= CP_PRIVATE_USE_FIRST && cp <= CP_PRIVATE_USE_LAST)
+        || (cp >= CP_VARIATION_FIRST && cp <= CP_VARIATION_LAST)
+        || (cp >= CP_COMBINING_HALF_FIRST && cp <= CP_COMBINING_HALF_LAST)
+        || cp == CP_BYTE_ORDER_MARK
+        || (cp >= CP_ANNOTATION_FIRST && cp <= CP_ANNOTATION_LAST)
+        || (cp >= CP_VARIATION_SUPP_FIRST && cp <= CP_VARIATION_SUPP_LAST)
+}
+
+// The code points that bound the ranges `hidden` escapes.
+const CP_SPACE: u64 = 32;
+const CP_DELETE: u64 = 127;
+const CP_NO_BREAK_SPACE: u64 = 160;
+const CP_SOFT_HYPHEN: u64 = 173;
+const CP_ARABIC_NUMBER_SIGN: u64 = 1536;
+const CP_ARABIC_NUMBER_MARK: u64 = 1541;
+const CP_ARABIC_LETTER_MARK: u64 = 1564;
+const CP_ARABIC_END_OF_AYAH: u64 = 1757;
+const CP_SYRIAC_ABBREVIATION_MARK: u64 = 1807;
+const CP_COMBINING_FIRST: u64 = 768;
+const CP_COMBINING_LAST: u64 = 879;
+const CP_ARABIC_POUND_SIGN: u64 = 2192;
+const CP_ARABIC_PIASTRE_MARK: u64 = 2193;
+const CP_ARABIC_DISPUTED_END_OF_AYAH: u64 = 2274;
+const CP_OGHAM_SPACE: u64 = 5760;
+const CP_MONGOLIAN_VOWEL_SEPARATOR: u64 = 6158;
+const CP_COMBINING_EXT_FIRST: u64 = 6832;
+const CP_COMBINING_EXT_LAST: u64 = 6911;
+const CP_COMBINING_SUPP_FIRST: u64 = 7616;
+const CP_COMBINING_SUPP_LAST: u64 = 7679;
+const CP_EN_QUAD: u64 = 8192;
+const CP_RIGHT_TO_LEFT_MARK: u64 = 8207;
+const CP_COMBINING_SYM_FIRST: u64 = 8400;
+const CP_COMBINING_SYM_LAST: u64 = 8447;
+const CP_LINE_SEPARATOR: u64 = 8232;
+const CP_NARROW_NO_BREAK_SPACE: u64 = 8239;
+const CP_MATH_SPACE: u64 = 8287;
+const CP_NOMINAL_DIGIT_SHAPES: u64 = 8303;
+const CP_IDEOGRAPHIC_SPACE: u64 = 12288;
+const CP_PRIVATE_USE_FIRST: u64 = 57344;
+const CP_PRIVATE_USE_LAST: u64 = 63743;
+const CP_VARIATION_FIRST: u64 = 65024;
+const CP_VARIATION_LAST: u64 = 65039;
+const CP_COMBINING_HALF_FIRST: u64 = 65056;
+const CP_COMBINING_HALF_LAST: u64 = 65071;
+const CP_BYTE_ORDER_MARK: u64 = 65279;
+const CP_ANNOTATION_FIRST: u64 = 65529;
+const CP_ANNOTATION_LAST: u64 = 65531;
+const CP_VARIATION_SUPP_FIRST: u64 = 917760;
+const CP_VARIATION_SUPP_LAST: u64 = 917999;
+
+// The character `cp` as a quoted literal.
+fn character(inout o: ChunkSeq[u8], cp: u64) {
+    text(inout o, "'");
+    if cp == CP_TAB {
+        text(inout o, "\\t");
+    } else if cp == CP_LF {
+        text(inout o, "\\n");
+    } else if cp == CP_CR {
+        text(inout o, "\\r");
+    } else if cp == CP_NUL {
+        text(inout o, "\\0");
+    } else if cp == CP_APOSTROPHE {
+        text(inout o, "\\'");
+    } else if cp == CP_BACKSLASH {
+        text(inout o, "\\\\");
+    } else if hidden(cp) {
+        text(inout o, "\\u{");
+        hex(inout o, cp);
+        text(inout o, "}");
+    } else {
+        utf8(inout o, cp);
+    }
+    text(inout o, "'");
+}
+
+fn expected_text(inout o: ChunkSeq[u8], code: u64) {
+    if code == Expect::RoleName {
+        text(inout o, "role name");
+    } else if code == Expect::TypeName {
+        text(inout o, "type name");
+    } else if code == Expect::CommaOrRBracket {
+        text(inout o, "`,` or `]`");
+    } else if code == Expect::Label {
+        text(inout o, "message label");
+    } else if code == Expect::LParen {
+        text(inout o, "`(`");
+    } else if code == Expect::RParen {
+        text(inout o, "`)`");
+    } else if code == Expect::RBrace {
+        text(inout o, "`}`");
+    } else if code == Expect::LBrace {
+        text(inout o, "`{`");
+    } else if code == Expect::RecVar {
+        text(inout o, "recursion variable");
+    } else if code == Expect::Semi {
+        text(inout o, "`;`");
+    } else if code == Expect::ActionName {
+        text(inout o, "local action name");
+    } else if code == Expect::ArmOrRBrace {
+        text(inout o, "choice arm or `}`");
+    } else if code == Expect::ColonOrLBrace {
+        text(inout o, "`:` or `{`");
+    } else if code == Expect::ArrowOrColon {
+        text(inout o, "`->` or `:`");
+    } else if code == Expect::Roles {
+        text(inout o, "`roles`");
+    } else if code == Expect::CommaOrSemi {
+        text(inout o, "`,` or `;`");
+    } else {
+        text(inout o, "token");
+    }
+}
+
+fn words_from(in q: ChunkSeq[u64], at: u64) -> ChunkSeq[u64] {
+    let mut w = ChunkSeq::new[u64]();
+    for i in at..q.len() {
+        w.push(sw(in q, i));
+    }
+    w
+}
+
+// A well-formedness error from its words `code args..`.
+fn well_formed_words(in c: C, in w: ChunkSeq[u64], inout o: ChunkSeq[u8]) {
+    let code = sw(in w, WfWord::Code);
+    let a = sw(in w, WfWord::First);
+    let b = sw(in w, WfWord::Second);
+    if code == Wf::NoRoles {
+        text(inout o, "a choreography needs at least one role");
+    } else if code == Wf::TooManyRoles {
+        number(inout o, a);
+        text(inout o, " roles exceed the limit of ");
+        number(inout o, Limit::Roles);
+    } else if code == Wf::DuplicateRole {
+        text(inout o, "role ");
+        quoted(inout o, in c, a);
+        text(inout o, " is declared twice");
+    } else if code == Wf::BadIdentifier {
+        quoted(inout o, in c, a);
+        text(inout o, " is not a valid identifier");
+    } else if code == Wf::UnknownRole {
+        text(inout o, "role index ");
+        number(inout o, a);
+        text(inout o, " is not declared");
+    } else if code == Wf::SelfCommunication {
+        text(inout o, "role ");
+        quoted(inout o, in c, a);
+        text(inout o, " sends a message to itself");
+    } else if code == Wf::EmptyChoice || code == Wf::DuplicateLabel {
+        text(inout o, "choice `");
+        symbol(inout o, in c, a);
+        text(inout o, " -> ");
+        symbol(inout o, in c, b);
+        if code == Wf::EmptyChoice {
+            text(inout o, "` has no branches");
+        } else {
+            text(inout o, "` repeats label ");
+            quoted(inout o, in c, sw(in w, WfWord::Third));
+        }
+    } else if code == Wf::ShadowedRecursionVariable {
+        text(inout o, "recursion variable ");
+        quoted(inout o, in c, a);
+        text(inout o, " shadows an enclosing `rec ");
+        symbol(inout o, in c, a);
+        text(inout o, "`");
+    } else if code == Wf::UnboundRecursionVariable {
+        text(inout o, "`continue ");
+        symbol(inout o, in c, a);
+        text(inout o, "` has no enclosing `rec ");
+        symbol(inout o, in c, a);
+        text(inout o, "`");
+    } else if code == Wf::UnguardedRecursion {
+        text(inout o, "`continue ");
+        symbol(inout o, in c, a);
+        text(inout o, "` is reachable from `rec ");
+        symbol(inout o, in c, a);
+        text(inout o, "` without any message");
+    } else if code == Wf::UnusedRole {
+        text(inout o, "role ");
+        quoted(inout o, in c, a);
+        text(inout o, " never sends or receives");
+    } else if code == Wf::TooLarge {
+        text(inout o, "choreography expands to ");
+        number(inout o, a);
+        text(inout o, " nodes (limit ");
+        number(inout o, Limit::Nodes);
+        text(inout o, ")");
+    } else {
+        text(inout o, "choreography nesting ");
+        number(inout o, a);
+        text(inout o, " exceeds the limit ");
+        number(inout o, Limit::Depth);
+    }
+}
+
+// The error of a failed `parse`: `line:col: message`.
+pub fn parse_error_text(in c: C, inout o: ChunkSeq[u8]) {
+    number(inout o, sw(in c.r#out, ParseWord::Line));
+    text(inout o, ":");
+    number(inout o, sw(in c.r#out, ParseWord::Column));
+    text(inout o, ": ");
+    let kind = sw(in c.r#out, ParseWord::Kind);
+    let x = sw(in c.r#out, ParseWord::First);
+    if kind == PErr::TooLong {
+        text(inout o, "source is ");
+        number(inout o, x);
+        text(inout o, " bytes (limit ");
+        number(inout o, MAX_SOURCE_BYTES);
+        text(inout o, ")");
+    } else if kind == PErr::UnexpectedChar {
+        text(inout o, "unexpected character ");
+        character(inout o, x);
+    } else if kind == PErr::UnexpectedToken {
+        text(inout o, "expected ");
+        expected_text(inout o, x);
+        text(inout o, ", found ");
+        quoted(inout o, in c, sw(in c.r#out, ParseWord::Second));
+    } else if kind == PErr::UnexpectedEof {
+        text(inout o, "expected ");
+        expected_text(inout o, x);
+        text(inout o, ", found end of input");
+    } else if kind == PErr::UnknownRole {
+        unknown_role(inout o, in c, x);
+    } else if kind == PErr::IdentifierTooLong {
+        text(inout o, "identifier too long");
+    } else if kind == PErr::Unreachable {
+        text(inout o, "statement after `continue` or `end` is unreachable");
+    } else if kind == PErr::TooDeep {
+        text(inout o, "nesting exceeds ");
+        number(inout o, Limit::Nesting);
+        text(inout o, " braces or ");
+        number(inout o, Limit::Depth);
+        text(inout o, " sequential steps");
+    } else if kind == PErr::TooLarge {
+        text(inout o, "choreography expands beyond ");
+        number(inout o, Limit::Nodes);
+        text(inout o, " nodes");
+    } else {
+        let w = words_from(in c.r#out, ParseWord::First);
+        well_formed_words(in c, in w, inout o);
+    }
+}
+
+fn unknown_role(inout o: ChunkSeq[u8], in c: C, y: u64) {
+    text(inout o, "role ");
+    quoted(inout o, in c, y);
+    text(inout o, " is not declared");
+}
+
+// The error of a failed `check_chor`.
+pub fn check_error_text(in c: C, inout o: ChunkSeq[u8]) {
+    let w = words_from(in c.ew, 0);
+    well_formed_words(in c, in w, inout o);
+}
+
+// The error of a `project_role` (or `project`) that failed.
+pub fn projection_error_text(in c: C, inout o: ChunkSeq[u8]) {
+    let w = words_from(in c.ew, 0);
+    let role = sw(in w, MergeWord::Role);
+    if sw(in w, MergeWord::Kind) == Mf::UnknownRole {
+        text(inout o, "role index ");
+        number(inout o, role);
+        text(inout o, " is not declared");
+        return;
+    }
+    if sw(in w, MergeWord::Kind) == Mf::PayloadMismatch {
+        text(inout o, "role ");
+        quoted(inout o, in c, role);
+        text(inout o, " receives ");
+        quoted(inout o, in c, sw(in w, MergeWord::Label));
+        text(inout o, " from ");
+        quoted(inout o, in c, sw(in w, MergeWord::Peer));
+        text(inout o, " with payload ");
+        quoted(inout o, in c, sw(in w, MergeWord::Left));
+        text(inout o, " in one branch and ");
+        quoted(inout o, in c, sw(in w, MergeWord::Right));
+        text(inout o, " in another");
+        return;
+    }
+    let steps = sw(in w, MergeWord::Steps);
+    // The `MergeTail` words follow the path.
+    let tail = add(MergeWord::Path, steps);
+    text(inout o, "role ");
+    quoted(inout o, in c, role);
+    text(inout o, " cannot tell whether ");
+    quoted(inout o, in c, sw(in w, MergeWord::Decider));
+    text(inout o, " chose ");
+    quoted(inout o, in c, sw(in w, add(tail, MergeTail::FirstLabel)));
+    text(inout o, " or ");
+    quoted(inout o, in c, sw(in w, add(tail, MergeTail::SecondLabel)));
+    text(inout o, " (only ");
+    quoted(inout o, in c, sw(in w, MergeWord::Notified));
+    text(inout o, " is told)");
+    for i in 0..steps {
+        text(inout o, if i == 0 { " after " } else { ", " });
+        symbol(inout o, in c, sw(in w, add(MergeWord::Path, i)));
+    }
+    text(inout o, ": it does ");
+    quoted(inout o, in c, sw(in w, add(tail, MergeTail::FirstAct)));
+    text(inout o, " in one branch and ");
+    quoted(inout o, in c, sw(in w, add(tail, MergeTail::SecondAct)));
+    text(inout o, " in the other");
+}
+
+// The error of a failed `explore`.
+pub fn explore_error_text(in c: C, inout o: ChunkSeq[u8]) {
+    let kind = sw(in c.r#out, ExploreWord::Kind);
+    if kind == XErr::Projection {
+        projection_error_text(in c, inout o);
+    } else if kind == XErr::Deadlock {
+        text(inout o, "deadlock: ");
+        for i in 0..sw(in c.r#out, ExploreWord::Count) {
+            let at = add(ExploreWord::Entries, i *% WAITER_WORDS);
+            if i > 0 {
+                text(inout o, "; ");
+            }
+            text(inout o, "role ");
+            quoted(inout o, in c, sw(in c.r#out, add(at, WaiterWord::Role)));
+            text(inout o, " is blocked at ");
+            quoted(inout o, in c, sw(in c.r#out, add(at, WaiterWord::Summary)));
+        }
+    } else if kind == XErr::UnexpectedMessage {
+        let n = sw(in c.r#out, ExploreWord::ExpectedCount);
+        text(inout o, "role ");
+        quoted(inout o, in c, sw(in c.r#out, ExploreWord::Role));
+        text(inout o, " expects ");
+        for i in 0..n {
+            if i > 0 {
+                text(inout o, " or ");
+            }
+            quoted(inout o, in c, sw(in c.r#out, add(ExploreWord::Expected, i)));
+        }
+        text(inout o, " from ");
+        quoted(inout o, in c, sw(in c.r#out, ExploreWord::Peer));
+        text(inout o, " but receives ");
+        quoted(inout o, in c, sw(in c.r#out, add(ExploreWord::Expected, n)));
+    } else if kind == XErr::Orphans {
+        text(inout o, "undelivered messages: ");
+        for i in 0..sw(in c.r#out, ExploreWord::Count) {
+            let at = add(ExploreWord::Entries, i *% ORPHAN_WORDS);
+            if i > 0 {
+                text(inout o, ", ");
+            }
+            symbol(inout o, in c, sw(in c.r#out, add(at, OrphanWord::From)));
+            text(inout o, "->");
+            symbol(inout o, in c, sw(in c.r#out, add(at, OrphanWord::To)));
+            text(inout o, ".");
+            symbol(inout o, in c, sw(in c.r#out, add(at, OrphanWord::Label)));
+        }
+    } else {
+        text(inout o, "state budget exceeded after ");
+        number(inout o, sw(in c.r#out, ExploreWord::Count));
+        text(inout o, " states");
+    }
+}
+
+// Local type `t` in the textual syntax, with role names.
+pub fn render_local(in c: C, t: u64, inout o: ChunkSeq[u8]) {
+    let tag = lt(in c, t);
+    if tag == LTag::Send || tag == LTag::Recv {
+        role_name(inout o, in c, la(in c, t));
+        text(inout o, if tag == LTag::Send { "!" } else { "?" });
+        symbol(inout o, in c, lb(in c, t));
+        text(inout o, "(");
+        symbol(inout o, in c, lc(in c, t));
+        text(inout o, "); ");
+        render_local(in c, ld(in c, t), inout o);
+    } else if tag == LTag::Select || tag == LTag::Offer {
+        text(
+            inout o,
+            if tag == LTag::Select {
+                "select "
+            } else {
+                "offer "
+            },
+        );
+        role_name(inout o, in c, la(in c, t));
+        text(inout o, " { ");
+        for i in 0..lkn(in c, t) {
+            if i > 0 {
+                text(inout o, ", ");
+            }
+            symbol(inout o, in c, lbr(in c, t, i, Br::Label));
+            text(inout o, "(");
+            symbol(inout o, in c, lbr(in c, t, i, Br::Payload));
+            text(inout o, "): ");
+            render_local(in c, lbr(in c, t, i, Br::Next), inout o);
+        }
+        text(inout o, " }");
+    } else if tag == LTag::Action {
+        text(inout o, "do ");
+        symbol(inout o, in c, la(in c, t));
+        text(inout o, "; ");
+        render_local(in c, lb(in c, t), inout o);
+    } else if tag == LTag::Rec {
+        text(inout o, "rec ");
+        symbol(inout o, in c, la(in c, t));
+        text(inout o, " { ");
+        render_local(in c, lb(in c, t), inout o);
+        text(inout o, " }");
+    } else if tag == LTag::Var {
+        text(inout o, "continue ");
+        symbol(inout o, in c, la(in c, t));
+    } else {
+        text(inout o, "end");
+    }
+}

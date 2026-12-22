@@ -1,0 +1,694 @@
+// GGUF `llama` models and vocabularies: llama.cpp tensor names, interleaved
+// RoPE and the `tokenizer.ggml.*` SentencePiece keys.
+use self::error::{
+    TensorError,
+    BYTES_DIM,
+    BYTES_EMPTY_GGUF_TOKEN,
+    BYTES_GGUF_FLOAT_METADATA,
+    BYTES_GGUF_INTEGER_METADATA,
+    BYTES_GGUF_TOKEN,
+    BYTES_GGUF_TOKEN_SCORE,
+    BYTES_GGUF_VOCABULARY,
+    BYTES_HEADS,
+    BYTES_HIDDEN_DIM,
+    BYTES_KV_HEADS,
+    BYTES_LAYERS,
+    BYTES_SEQ_LEN,
+    BYTES_VOCAB,
+    LIMIT_DIM,
+    LIMIT_HEADS,
+    LIMIT_HIDDEN_DIM,
+    LIMIT_KV_HEADS,
+    LIMIT_LAYERS,
+    LIMIT_SEQ_LEN,
+    LIMIT_VOCAB,
+    NOSUP_GGUF_ARCHITECTURE,
+    NOSUP_GGUF_LLAMA_EXPORT_NEEDS_INTERLEAVED_ROPE,
+    NOSUP_GGUF_TOKENIZER,
+    NOSUP_NON_UTF_8_VOCABULARY_PIECE,
+    NOSUP_PARTIAL_ROTARY_EMBEDDING,
+    NOSUP_UNUSED_GGUF_TENSOR,
+    SHAPE_ATTN_K,
+    SHAPE_ATTN_NORM,
+    SHAPE_ATTN_OUTPUT,
+    SHAPE_ATTN_Q,
+    SHAPE_ATTN_V,
+    SHAPE_FFN_DOWN,
+    SHAPE_FFN_GATE,
+    SHAPE_FFN_NORM,
+    SHAPE_FFN_UP,
+    SHAPE_OUTPUT,
+    SHAPE_OUTPUT_NORM,
+    SHAPE_TOKEN_EMBD,
+};
+use self::gguf::{
+    DEFAULT_ALIGNMENT,
+    Gguf,
+    MetaValue,
+    Metadata,
+    Strings,
+    TensorData,
+    as_f32,
+    as_u64,
+    ggml_type,
+    metadata,
+    strings,
+    write,
+};
+use self::matrix::Matrix;
+use self::model::{
+    Config,
+    Layer,
+    MAX_DIM,
+    MAX_HIDDEN_DIM,
+    MAX_LAYERS,
+    MAX_SEQ_LEN,
+    MAX_VOCAB,
+    Model,
+    RMS_EPSILON,
+    ROPE_BASE,
+    RopeStyle,
+};
+use self::num::u64_zero;
+use self::safetensors_file::{f32_bytes, put_decimal};
+use self::store::{GGML_F32, VT_ARRAY, VT_FLOAT32, VT_FLOAT64};
+use self::text::utf8_ok;
+use self::tokenizer::{BOS, EOS, Tokenizer, new_tokenizer};
+
+const ARCHITECTURE_KEY: Str = "general.architecture";
+const ARCHITECTURE: Str = "llama";
+const ALIGNMENT_NAME: Str = "general.alignment";
+const EMBEDDING_LENGTH_KEY: Str = "llama.embedding_length";
+const FEED_FORWARD_LENGTH_KEY: Str = "llama.feed_forward_length";
+const BLOCK_COUNT_KEY: Str = "llama.block_count";
+const HEAD_COUNT_KEY: Str = "llama.attention.head_count";
+const HEAD_COUNT_KV_KEY: Str = "llama.attention.head_count_kv";
+const CONTEXT_LENGTH_KEY: Str = "llama.context_length";
+const ROPE_DIMENSION_COUNT_KEY: Str = "llama.rope.dimension_count";
+const ROPE_FREQ_BASE_KEY: Str = "llama.rope.freq_base";
+const RMS_EPSILON_KEY: Str = "llama.attention.layer_norm_rms_epsilon";
+const TOKENIZER_MODEL_KEY: Str = "tokenizer.ggml.model";
+const TOKENIZER_TOKENS_KEY: Str = "tokenizer.ggml.tokens";
+const TOKENIZER_SCORES_KEY: Str = "tokenizer.ggml.scores";
+const BOS_TOKEN_KEY: Str = "tokenizer.ggml.bos_token_id";
+const EOS_TOKEN_KEY: Str = "tokenizer.ggml.eos_token_id";
+const TOKENIZER_NAME: Str = "llama";
+// llama.cpp tensor names; a layer's are `blk.{layer}.{name}.weight`.
+const TOKEN_EMBD: Str = "token_embd.weight";
+const OUTPUT_NORM: Str = "output_norm.weight";
+const OUTPUT: Str = "output.weight";
+const LAYER_PREFIX: Str = "blk.";
+const LAYER_SUFFIX: Str = ".weight";
+const ATTN_NORM: Str = "attn_norm";
+const ATTN_Q: Str = "attn_q";
+const ATTN_K: Str = "attn_k";
+const ATTN_V: Str = "attn_v";
+const ATTN_OUTPUT: Str = "attn_output";
+const FFN_NORM: Str = "ffn_norm";
+const FFN_GATE: Str = "ffn_gate";
+const FFN_DOWN: Str = "ffn_down";
+const FFN_UP: Str = "ffn_up";
+const POINT: u8 = 46;
+const SPACE: u8 = 32;
+// U+2581, how SentencePiece writes a space, in UTF-8.
+const WORD_MARK: Str = "\u{2581}";
+const WORD_MARK_BYTES: u64 = 3;
+
+// The error for an absent tensor or key.
+pub fn missing_tensor(in name: Slice[u8]) -> TensorError {
+    let mut copy = ChunkSeq::with_capacity[u8](name.len());
+    copy.extend(in name);
+    TensorError::MissingTensor(copy)
+}
+
+fn find_key(in g: Gguf, in key: Slice[u8]) -> Option[u64]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    g.metadata.find(in key)
+}
+
+fn require_key(in g: Gguf, in key: Slice[u8]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    match find_key(in g, in key) {
+        Some(at) => at,
+        None => Fail::raise(missing_tensor(in key)),
+    }
+}
+
+// The non-negative integer under `key`.
+fn meta_integer(in g: Gguf, in key: Slice[u8]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let at = require_key(in g, in key);
+    match g.metadata.values.try_get(at) {
+        Some(v) => match as_u64(in v) {
+            Some(n) => n,
+            None => Fail::raise(TensorError::BadBytes(BYTES_GGUF_INTEGER_METADATA)),
+        },
+        None => Fail::raise(missing_tensor(in key)),
+    }
+}
+
+// The float under `key`, or `default` without one.
+fn meta_float(in g: Gguf, in key: Slice[u8], default: f32) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    // The bootstrap code generator takes no float out of a match on a borrowed
+    // entry, so the arms assign it.
+    let mut result = default;
+    match find_key(in g, in key) {
+        Some(at) => match g.metadata.values.try_get(at) {
+            Some(v) => match as_f32(in v) {
+                Some(x) => {
+                    result = x;
+                }
+                None => Fail::raise(TensorError::BadBytes(BYTES_GGUF_FLOAT_METADATA)),
+            },
+            None => {}
+        },
+        None => {}
+    }
+    result
+}
+
+// The string under `key` equals `expected`; another string is unsupported
+// with `code`, and anything else is a missing key.
+fn expect_name(in g: Gguf, in key: Slice[u8], in expected: Slice[u8], code: u32)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let at = require_key(in g, in key);
+    match g.metadata.values.try_get(at) {
+        Some(v) => match v {
+            MetaString(s) => {
+                if !s.as_slice().eq(in expected) {
+                    Fail::raise(TensorError::Unsupported(code, 0));
+                }
+            }
+            _ => Fail::raise(missing_tensor(in key)),
+        },
+        None => Fail::raise(missing_tensor(in key)),
+    }
+}
+
+fn layer_name(layer: u64, part: Str) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in LAYER_PREFIX.as_bytes());
+    put_decimal(inout name, layer);
+    name.push(POINT);
+    name.extend(in part.as_bytes());
+    name.extend(in LAYER_SUFFIX.as_bytes());
+    name
+}
+
+fn check_bound(value: u64, max: u64, zero: u32, over: u32) eff [Fail[TensorError]] {
+    if value == 0 {
+        Fail::raise(TensorError::BadBytes(zero));
+    }
+    if value > max {
+        Fail::raise(TensorError::LimitExceeded(over));
+    }
+}
+
+pub fn expect_shape(in m: Matrix, rows: u64, cols: u64, code: u32) eff [Fail[TensorError]] {
+    if m.rows() != rows || m.cols() != cols {
+        Fail::raise(TensorError::BadShape(code));
+    }
+}
+
+fn layer_matrix(
+    in g: Gguf,
+    in file: Slice[u8],
+    layer: u64,
+    part: Str,
+    rows: u64,
+    cols: u64,
+    code: u32,
+) -> Matrix eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let name = layer_name(layer, part);
+    let m = g.matrix(in file, in name.as_slice());
+    expect_shape(in m, rows, cols, code);
+    m
+}
+
+// `values` holds `n` finite numbers.
+pub fn expect_norm(in values: ChunkSeq[f32], n: u64, code: u32)
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    if values.len() != n {
+        Fail::raise(TensorError::BadShape(code));
+    }
+    for i in 0..values.len() {
+        // Zero for a finite value, NaN for an infinity or a NaN.
+        if values[i] - values[i] != 0.0 {
+            Fail::raise(TensorError::NotFinite);
+        }
+    }
+}
+
+fn layer_norm(
+    in g: Gguf,
+    in file: Slice[u8],
+    layer: u64,
+    part: Str,
+    n: u64,
+    code: u32,
+) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let name = layer_name(layer, part);
+    let values = g.vector(in file, in name.as_slice());
+    expect_norm(in values, n, code);
+    values
+}
+
+// The rows of the token embedding, whose dims are `[width, vocabulary]`.
+fn embedding_vocab(in g: Gguf) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let found = g.tensor(in TOKEN_EMBD.as_bytes());
+    let at = match found {
+        Some(i) => i,
+        None => Fail::raise(missing_tensor(in TOKEN_EMBD.as_bytes())),
+    };
+    match g.tensors.try_get(at) {
+        Some(t) => {
+            if t.dims.len() < 2 {
+                Fail::raise(TensorError::BadShape(SHAPE_TOKEN_EMBD));
+            }
+            t.dims[1]
+        }
+        None => Fail::raise(missing_tensor(in TOKEN_EMBD.as_bytes())),
+    }
+}
+
+fn read_config(in g: Gguf) -> Config
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    expect_name(
+        in g,
+        in ARCHITECTURE_KEY.as_bytes(),
+        in ARCHITECTURE.as_bytes(),
+        NOSUP_GGUF_ARCHITECTURE,
+    );
+    let dim = meta_integer(in g, in EMBEDDING_LENGTH_KEY.as_bytes());
+    let heads = meta_integer(in g, in HEAD_COUNT_KEY.as_bytes());
+    let mut kv_heads = heads;
+    match find_key(in g, in HEAD_COUNT_KV_KEY.as_bytes()) {
+        Some(_) => {
+            kv_heads = meta_integer(in g, in HEAD_COUNT_KV_KEY.as_bytes());
+        }
+        None => {}
+    }
+    let vocab = embedding_vocab(in g);
+    let output = g.tensor(in OUTPUT.as_bytes());
+    let shared = match output {
+        Some(_) => false,
+        None => true,
+    };
+    let hidden_dim = meta_integer(in g, in FEED_FORWARD_LENGTH_KEY.as_bytes());
+    let layers = meta_integer(in g, in BLOCK_COUNT_KEY.as_bytes());
+    let seq_len = meta_integer(in g, in CONTEXT_LENGTH_KEY.as_bytes());
+    let rope_base = meta_float(in g, in ROPE_FREQ_BASE_KEY.as_bytes(), ROPE_BASE);
+    let rms_epsilon = meta_float(in g, in RMS_EPSILON_KEY.as_bytes(), RMS_EPSILON);
+    check_bound(dim, MAX_DIM, BYTES_DIM, LIMIT_DIM);
+    check_bound(hidden_dim, MAX_HIDDEN_DIM, BYTES_HIDDEN_DIM, LIMIT_HIDDEN_DIM);
+    check_bound(layers, MAX_LAYERS, BYTES_LAYERS, LIMIT_LAYERS);
+    check_bound(heads, MAX_DIM, BYTES_HEADS, LIMIT_HEADS);
+    check_bound(kv_heads, MAX_DIM, BYTES_KV_HEADS, LIMIT_KV_HEADS);
+    check_bound(vocab, MAX_VOCAB, BYTES_VOCAB, LIMIT_VOCAB);
+    check_bound(seq_len, MAX_SEQ_LEN, BYTES_SEQ_LEN, LIMIT_SEQ_LEN);
+    Config {
+        dim,
+        hidden_dim,
+        layers,
+        heads,
+        kv_heads,
+        vocab,
+        seq_len,
+        shared_classifier: shared,
+        rope: RopeStyle::RopeInterleaved,
+        rope_base,
+        rms_epsilon,
+    }
+}
+
+// Every tensor of the file is one the model reads.
+fn check_used(in g: Gguf, in used: Strings)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    for i in 0..g.tensors.len() {
+        match g.tensors.try_get(i) {
+            Some(t) => {
+                let mut known = false;
+                for k in u64_zero()..used.count() {
+                    if used.eq_at(k, in t.name.as_slice()) {
+                        known = true;
+                        break;
+                    }
+                }
+                if !known {
+                    Fail::raise(TensorError::Unsupported(NOSUP_UNUSED_GGUF_TENSOR, i));
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn add_used(inout used: Strings, layer: u64, part: Str)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let name = layer_name(layer, part);
+    used.add(in name.as_slice());
+}
+
+// Loads a GGUF `llama` model from `g`, the parsed header of `file`. Matrices
+// borrow the file's bytes and norms are copied.
+//
+// Required keys: `llama.embedding_length`, `feed_forward_length`,
+// `block_count`, `attention.head_count` and `context_length`. Optional:
+// `attention.head_count_kv`, `attention.layer_norm_rms_epsilon`,
+// `rope.freq_base` and `rope.dimension_count`, which must equal the head
+// width. Without `output.weight` the classifier is the embedding. A tensor the
+// model does not read is rejected.
+pub fn model_from_gguf(in g: Gguf, in file: Slice[u8]) -> Model
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let config = read_config(in g);
+    config.validate();
+    match find_key(in g, in ROPE_DIMENSION_COUNT_KEY.as_bytes()) {
+        Some(at) => match g.metadata.values.try_get(at) {
+            Some(v) => {
+                let matches = match as_u64(in v) {
+                    Some(n) => n == config.head_dim(),
+                    None => false,
+                };
+                if !matches {
+                    Fail::raise(TensorError::Unsupported(NOSUP_PARTIAL_ROTARY_EMBEDDING, 0));
+                }
+            }
+            None => {}
+        },
+        None => {}
+    }
+    let dim = config.dim;
+    let hidden = config.hidden_dim;
+    let vocab = config.vocab;
+    let kv_dim = config.kv_dim();
+    let shared = config.shared_classifier;
+    let mut used = strings();
+    used.add(in TOKEN_EMBD.as_bytes());
+    used.add(in OUTPUT_NORM.as_bytes());
+    if !shared {
+        used.add(in OUTPUT.as_bytes());
+    }
+    let embedding = g.matrix(in file, in TOKEN_EMBD.as_bytes());
+    expect_shape(in embedding, vocab, dim, SHAPE_TOKEN_EMBD);
+    let mut layers = ChunkSeq::new[Layer]();
+    for l in u64_zero()..config.layers {
+        add_used(inout used, l, ATTN_NORM);
+        add_used(inout used, l, ATTN_Q);
+        add_used(inout used, l, ATTN_K);
+        add_used(inout used, l, ATTN_V);
+        add_used(inout used, l, ATTN_OUTPUT);
+        add_used(inout used, l, FFN_NORM);
+        add_used(inout used, l, FFN_GATE);
+        add_used(inout used, l, FFN_DOWN);
+        add_used(inout used, l, FFN_UP);
+        let rms_attention = layer_norm(in g, in file, l, ATTN_NORM, dim, SHAPE_ATTN_NORM);
+        let rms_ffn = layer_norm(in g, in file, l, FFN_NORM, dim, SHAPE_FFN_NORM);
+        let layer = Layer {
+            rms_attention,
+            wq: layer_matrix(in g, in file, l, ATTN_Q, dim, dim, SHAPE_ATTN_Q),
+            wk: layer_matrix(in g, in file, l, ATTN_K, kv_dim, dim, SHAPE_ATTN_K),
+            wv: layer_matrix(in g, in file, l, ATTN_V, kv_dim, dim, SHAPE_ATTN_V),
+            wo: layer_matrix(in g, in file, l, ATTN_OUTPUT, dim, dim, SHAPE_ATTN_OUTPUT),
+            rms_ffn,
+            w1: layer_matrix(in g, in file, l, FFN_GATE, hidden, dim, SHAPE_FFN_GATE),
+            w2: layer_matrix(in g, in file, l, FFN_DOWN, dim, hidden, SHAPE_FFN_DOWN),
+            w3: layer_matrix(in g, in file, l, FFN_UP, hidden, dim, SHAPE_FFN_UP),
+        };
+        layers.push(sink layer);
+    }
+    check_used(in g, in used);
+    let rms_final = g.vector(in file, in OUTPUT_NORM.as_bytes());
+    expect_norm(in rms_final, dim, SHAPE_OUTPUT_NORM);
+    let mut classifier = embedding.duplicate();
+    if !shared {
+        classifier = g.matrix(in file, in OUTPUT.as_bytes());
+        expect_shape(in classifier, vocab, dim, SHAPE_OUTPUT);
+    }
+    Model { config, embedding, layers, rms_final, classifier }
+}
+
+fn put_count(inout entries: Metadata, in key: Slice[u8], value: u64) {
+    entries.add(in key, MetaValue::MetaU32(wrapping_u32(value)));
+}
+
+fn config_metadata(config: Config) -> Metadata eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut entries = metadata();
+    let mut architecture = ChunkSeq::new[u8]();
+    architecture.extend(in ARCHITECTURE.as_bytes());
+    entries.add(in ARCHITECTURE_KEY.as_bytes(), MetaValue::MetaString(architecture));
+    put_count(inout entries, in ALIGNMENT_NAME.as_bytes(), DEFAULT_ALIGNMENT);
+    put_count(inout entries, in EMBEDDING_LENGTH_KEY.as_bytes(), config.dim);
+    put_count(inout entries, in FEED_FORWARD_LENGTH_KEY.as_bytes(), config.hidden_dim);
+    put_count(inout entries, in BLOCK_COUNT_KEY.as_bytes(), config.layers);
+    put_count(inout entries, in HEAD_COUNT_KEY.as_bytes(), config.heads);
+    put_count(inout entries, in HEAD_COUNT_KV_KEY.as_bytes(), config.kv_heads);
+    put_count(inout entries, in CONTEXT_LENGTH_KEY.as_bytes(), config.seq_len);
+    put_count(inout entries, in ROPE_DIMENSION_COUNT_KEY.as_bytes(), config.head_dim());
+    entries.add(in ROPE_FREQ_BASE_KEY.as_bytes(), MetaValue::MetaF32(config.rope_base));
+    entries.add(in RMS_EPSILON_KEY.as_bytes(), MetaValue::MetaF32(config.rms_epsilon));
+    entries
+}
+
+// `piece` with every space written as U+2581.
+fn marked(in piece: Slice[u8]) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut r#out = ChunkSeq::with_capacity[u8](piece.len());
+    for i in u64_zero()..piece.len() {
+        if piece[i] == SPACE {
+            r#out.extend(in WORD_MARK.as_bytes());
+        } else {
+            r#out.push(piece[i]);
+        }
+    }
+    r#out
+}
+
+// Whether `WORD_MARK` starts at `at`.
+fn mark_at(in piece: Slice[u8], at: u64) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    at + WORD_MARK_BYTES <= piece.len()
+        && piece[at..at + WORD_MARK_BYTES].eq(in WORD_MARK.as_bytes())
+}
+
+// `piece` with every U+2581 written as a space.
+fn unmarked(in piece: Slice[u8]) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut r#out = ChunkSeq::with_capacity[u8](piece.len());
+    let mut i: u64 = 0;
+    while i < piece.len() {
+        if mark_at(in piece, i) {
+            r#out.push(SPACE);
+            i = i + WORD_MARK_BYTES;
+        } else {
+            r#out.push(piece[i]);
+            i = i + 1;
+        }
+    }
+    r#out
+}
+
+fn put_vocabulary(inout entries: Metadata, in tokenizer: Tokenizer)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let n = tokenizer.vocab();
+    let mut tokens = strings();
+    let mut scores = ChunkSeq::with_capacity[u64](n);
+    for i in u64_zero()..n {
+        let id = wrapping_u32(i);
+        let piece = tokenizer.piece(id);
+        if !utf8_ok(in piece.as_slice(), 0, piece.len()) {
+            Fail::raise(TensorError::Unsupported(NOSUP_NON_UTF_8_VOCABULARY_PIECE, 0));
+        }
+        let written = marked(in piece.as_slice());
+        tokens.add(in written.as_slice());
+        match tokenizer.score(id) {
+            Some(s) => scores.push(widen_u64(to_bits_f32(s))),
+            None => {}
+        }
+    }
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in TOKENIZER_NAME.as_bytes());
+    entries.add(in TOKENIZER_MODEL_KEY.as_bytes(), MetaValue::MetaString(name));
+    entries.add(in TOKENIZER_TOKENS_KEY.as_bytes(), MetaValue::MetaStrings(tokens));
+    entries.add(in TOKENIZER_SCORES_KEY.as_bytes(), MetaValue::MetaWords(VT_FLOAT32, scores));
+    entries.add(in BOS_TOKEN_KEY.as_bytes(), MetaValue::MetaU32(BOS));
+    entries.add(in EOS_TOKEN_KEY.as_bytes(), MetaValue::MetaU32(EOS));
+}
+
+fn plain_name(name: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+fn matrix_tensor(sink name: ChunkSeq[u8], in m: Matrix, in file: Slice[u8]) -> TensorData
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut dims = ChunkSeq::new[u64]();
+    dims.push(m.cols());
+    dims.push(m.rows());
+    TensorData { name, dims, ty: ggml_type(m.format()), bytes: m.raw_bytes(in file) }
+}
+
+fn vector_tensor(sink name: ChunkSeq[u8], in values: ChunkSeq[f32]) -> TensorData
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut dims = ChunkSeq::new[u64]();
+    dims.push(values.len());
+    TensorData { name, dims, ty: GGML_F32, bytes: f32_bytes(in values) }
+}
+
+fn model_tensors(in model: Model, in file: Slice[u8]) -> ChunkSeq[TensorData]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut tensors = ChunkSeq::new[TensorData]();
+    let embedding = matrix_tensor(plain_name(TOKEN_EMBD), in model.embedding, in file);
+    tensors.push(sink embedding);
+    for i in 0..model.layers.len() {
+        match model.layers.try_get(i) {
+            Some(l) => {
+                let attn_norm = vector_tensor(layer_name(i, ATTN_NORM), in l.rms_attention);
+                tensors.push(sink attn_norm);
+                let q = matrix_tensor(layer_name(i, ATTN_Q), in l.wq, in file);
+                tensors.push(sink q);
+                let k = matrix_tensor(layer_name(i, ATTN_K), in l.wk, in file);
+                tensors.push(sink k);
+                let v = matrix_tensor(layer_name(i, ATTN_V), in l.wv, in file);
+                tensors.push(sink v);
+                let o = matrix_tensor(layer_name(i, ATTN_OUTPUT), in l.wo, in file);
+                tensors.push(sink o);
+                let ffn_norm = vector_tensor(layer_name(i, FFN_NORM), in l.rms_ffn);
+                tensors.push(sink ffn_norm);
+                let gate = matrix_tensor(layer_name(i, FFN_GATE), in l.w1, in file);
+                tensors.push(sink gate);
+                let down = matrix_tensor(layer_name(i, FFN_DOWN), in l.w2, in file);
+                tensors.push(sink down);
+                let up = matrix_tensor(layer_name(i, FFN_UP), in l.w3, in file);
+                tensors.push(sink up);
+            }
+            None => {}
+        }
+    }
+    let output_norm = vector_tensor(plain_name(OUTPUT_NORM), in model.rms_final);
+    tensors.push(sink output_norm);
+    if !model.config.shared_classifier {
+        let classifier = matrix_tensor(plain_name(OUTPUT), in model.classifier, in file);
+        tensors.push(sink classifier);
+    }
+    tensors
+}
+
+fn check_interleaved(config: Config) eff [Fail[TensorError]] {
+    match config.rope {
+        RopeInterleaved => {}
+        RopeHalf => Fail::raise(TensorError::Unsupported(
+            NOSUP_GGUF_LLAMA_EXPORT_NEEDS_INTERLEAVED_ROPE,
+            0,
+        )),
+    }
+}
+
+// An interleaved-RoPE model as a GGUF `llama` file. Matrices keep their
+// format; FP8 has no GGUF type and is rejected. `file` is the model's file, or
+// empty for a model that owns its weights.
+pub fn model_to_gguf(in model: Model, in file: Slice[u8]) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    check_interleaved(model.config);
+    let entries = config_metadata(model.config);
+    let tensors = model_tensors(in model, in file);
+    write(in entries, in tensors)
+}
+
+// `model_to_gguf` with the model's vocabulary under `tokenizer.ggml.*`, spaces
+// written as U+2581.
+pub fn model_to_gguf_with(
+    in model: Model,
+    in file: Slice[u8],
+    in tokenizer: Tokenizer,
+) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    check_interleaved(model.config);
+    let mut entries = config_metadata(model.config);
+    put_vocabulary(inout entries, in tokenizer);
+    let tensors = model_tensors(in model, in file);
+    write(in entries, in tensors)
+}
+
+// The metadata array under `key`: its length. Anything else is a missing key.
+fn array_len(in g: Gguf, in key: Slice[u8]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let at = require_key(in g, in key);
+    match g.metadata.values.try_get(at) {
+        Some(v) => match v {
+            MetaWords(_, items) => items.len(),
+            MetaStrings(items) => items.count(),
+            _ => Fail::raise(missing_tensor(in key)),
+        },
+        None => Fail::raise(missing_tensor(in key)),
+    }
+}
+
+// Element `i` of the score array, a float.
+fn score_at(in g: Gguf, at: u64, i: u64) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut bits: u64 = 0;
+    let mut wide: u64 = VT_ARRAY;
+    match g.metadata.values.try_get(at) {
+        Some(v) => match v {
+            MetaWords(ty, items) => {
+                wide = ty;
+                bits = items[i];
+            }
+            _ => {}
+        },
+        None => {}
+    }
+    if wide == VT_FLOAT32 {
+        return from_bits_f32(wrapping_u32(bits));
+    }
+    if wide != VT_FLOAT64 {
+        Fail::raise(TensorError::BadBytes(BYTES_GGUF_TOKEN_SCORE));
+    }
+    nearest_f32(from_bits_f64(bits))
+}
+
+// The `tokenizer.ggml.*` SentencePiece vocabulary of `g`
+// (`tokenizer.ggml.model = "llama"`), with U+2581 read back as a space.
+pub fn tokenizer_from_gguf(in g: Gguf) -> Tokenizer
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    expect_name(
+        in g,
+        in TOKENIZER_MODEL_KEY.as_bytes(),
+        in TOKENIZER_NAME.as_bytes(),
+        NOSUP_GGUF_TOKENIZER,
+    );
+    let n = array_len(in g, in TOKENIZER_TOKENS_KEY.as_bytes());
+    let score_count = array_len(in g, in TOKENIZER_SCORES_KEY.as_bytes());
+    if n == 0 || n > MAX_VOCAB || n != score_count {
+        Fail::raise(TensorError::BadBytes(BYTES_GGUF_VOCABULARY));
+    }
+    let tokens_at = require_key(in g, in TOKENIZER_TOKENS_KEY.as_bytes());
+    let scores_at = require_key(in g, in TOKENIZER_SCORES_KEY.as_bytes());
+    let mut pieces = strings();
+    let mut scores = ChunkSeq::with_capacity[f32](n);
+    let mut longest: u64 = 0;
+    for i in u64_zero()..n {
+        match g.metadata.values.try_get(tokens_at) {
+            Some(v) => match v {
+                MetaStrings(items) => {
+                    let token = items.copy_at(i);
+                    let score = score_at(in g, scores_at, i);
+                    if score - score != 0.0 {
+                        Fail::raise(TensorError::NotFinite);
+                    }
+                    if token.len() == 0 {
+                        Fail::raise(TensorError::BadBytes(BYTES_EMPTY_GGUF_TOKEN));
+                    }
+                    let piece = unmarked(in token.as_slice());
+                    if piece.len() > longest {
+                        longest = piece.len();
+                    }
+                    pieces.add(in piece.as_slice());
+                    scores.push(score);
+                }
+                _ => Fail::raise(TensorError::BadBytes(BYTES_GGUF_TOKEN)),
+            },
+            None => {}
+        }
+    }
+    new_tokenizer(sink pieces, sink scores, longest)
+}

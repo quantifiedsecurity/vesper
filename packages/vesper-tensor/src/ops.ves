@@ -1,0 +1,205 @@
+// FP32 decoder kernels: RMSNorm, RoPE, SwiGLU, softmax and argmax.
+//
+// Every kernel writes into caller-provided buffers and allocates nothing.
+// Arithmetic is ordered FP32 without fused multiply-add, in the order of the
+// llama2.c reference (`run.c`), so results are reproducible; `exp`, `pow`,
+// `sin` and `cos` are module math's.
+use self::error::{
+    TensorError,
+    SHAPE_ARGMAX_OF_EMPTY_VECTOR,
+    SHAPE_RESIDUAL_LENGTHS,
+    SHAPE_RMS_NORM_LENGTHS,
+    SHAPE_ROPE_BASE,
+    SHAPE_ROPE_HEAD_DIM_MUST_BE_POSITIVE_AND_EVEN,
+    SHAPE_ROPE_NEEDS_WHOLE_HEADS,
+    SHAPE_SOFTMAX_OF_EMPTY_VECTOR,
+    SHAPE_SWIGLU_LENGTHS,
+    SHAPE_SWIGLU_MATVEC_OPERAND_LENGTHS,
+};
+use self::math::{cosf, expf, powf, sinf};
+use self::matrix::{Kernel, Matrix};
+use self::num::{is_finite, is_nan, u64_zero};
+
+// Binary32 -Inf.
+const F32_NEG_INFINITY: u32 = 4286578688;
+
+pub fn rms_norm(inout r#out: Slice[f32], in x: Slice[f32], in weight: Slice[f32], epsilon: f32)
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    let n = x.len();
+    if n == 0 || r#out.len() != n || weight.len() != n {
+        Fail::raise(TensorError::BadShape(SHAPE_RMS_NORM_LENGTHS));
+    }
+    if !is_finite(epsilon) || epsilon <= 0.0 {
+        Fail::raise(TensorError::BadEpsilon);
+    }
+    let mut ss: f32 = 0.0;
+    for i in 0..n {
+        let v = x[i];
+        ss = ss + v * v;
+    }
+    ss = ss / nearest_f32(n);
+    ss = ss + epsilon;
+    let inv = 1.0 / sqrt(ss);
+    for i in 0..n {
+        r#out.set(i, weight[i] * (inv * x[i]));
+    }
+}
+
+// The cosine and sine that rotate pair `i` of a head of width `head_dim` at
+// `position`: frequency `base^(-i / head_dim)` for the even index `i`.
+pub fn rope_rotation(i: u64, head_dim: u64, position: u64, base: f32) -> (f32, f32)
+    eff [Fail[ArithOverflow]] {
+    let freq = 1.0 / powf(base, nearest_f32(i) / nearest_f32(head_dim));
+    let angle = nearest_f32(position) * freq;
+    (cosf(angle), sinf(angle))
+}
+
+fn check_rope(len: u64, head_dim: u64, base: f32) eff [Fail[RuntimeError], Fail[TensorError]] {
+    if head_dim == 0 || head_dim % 2 != 0 {
+        Fail::raise(TensorError::BadShape(SHAPE_ROPE_HEAD_DIM_MUST_BE_POSITIVE_AND_EVEN));
+    }
+    if len == 0 || len % head_dim != 0 {
+        Fail::raise(TensorError::BadShape(SHAPE_ROPE_NEEDS_WHOLE_HEADS));
+    }
+    if !(is_finite(base) && base > 1.0) {
+        Fail::raise(TensorError::BadShape(SHAPE_ROPE_BASE));
+    }
+}
+
+// Rotary position embedding on interleaved pairs `(2i, 2i + 1)` of each head,
+// with frequency `base^(-2i / head_dim)` and angle `position * frequency`.
+// `x` holds whole heads of width `head_dim`, which is even.
+pub fn rope(inout x: Slice[f32], head_dim: u64, position: u64, base: f32)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    check_rope(x.len(), head_dim, base);
+    for h in u64_zero()..x.len() / head_dim {
+        let at = h * head_dim;
+        for pair in u64_zero()..head_dim / 2 {
+            let i = 2 * pair;
+            let (fcr, fci) = rope_rotation(i, head_dim, position, base);
+            let v0 = x[at + i];
+            let v1 = x[at + i + 1];
+            x.set(at + i, v0 * fcr - v1 * fci);
+            x.set(at + i + 1, v0 * fci + v1 * fcr);
+        }
+    }
+}
+
+// Rotary position embedding on `rotate_half` pairs `(i, i + head_dim / 2)` of
+// each head (the Hugging Face layout), with the frequencies of `rope`.
+pub fn rope_half(inout x: Slice[f32], head_dim: u64, position: u64, base: f32)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    check_rope(x.len(), head_dim, base);
+    let half = head_dim / 2;
+    for h in u64_zero()..x.len() / head_dim {
+        let at = h * head_dim;
+        for i in u64_zero()..half {
+            let (fcr, fci) = rope_rotation(2 * i, head_dim, position, base);
+            let v0 = x[at + i];
+            let v1 = x[at + i + half];
+            x.set(at + i, v0 * fcr - v1 * fci);
+            x.set(at + i + half, v0 * fci + v1 * fcr);
+        }
+    }
+}
+
+pub fn silu(v: f32) -> f32 {
+    v * (1.0 / (1.0 + expf(-v)))
+}
+
+// `gate[i] = silu(gate[i]) * up[i]`.
+pub fn swiglu(inout gate: Slice[f32], in up: Slice[f32])
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    if gate.len() != up.len() || gate.is_empty() {
+        Fail::raise(TensorError::BadShape(SHAPE_SWIGLU_LENGTHS));
+    }
+    for i in 0..gate.len() {
+        gate.set(i, silu(gate[i]) * up[i]);
+    }
+}
+
+// The fused SwiGLU projection `out[i] = silu(w1[i] . x) * (w3[i] . x)`, row by
+// row: bit for bit `w1.matvec`, `w3.matvec`, then `swiglu`, without either
+// projection's buffer. `buf` is a `decode_buffer`.
+pub fn swiglu_matvec(
+    in w1: Matrix,
+    in file1: Slice[u8],
+    in w3: Matrix,
+    in file3: Slice[u8],
+    kernel: Kernel,
+    in x: Slice[f32],
+    inout r#out: Slice[f32],
+    inout buf: ChunkSeq[u32],
+) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    if w1.rows() != w3.rows()
+        || w1.cols() != w3.cols()
+        || x.len() != w1.cols()
+        || r#out.len() != w1.rows()
+    {
+        Fail::raise(TensorError::BadShape(SHAPE_SWIGLU_MATVEC_OPERAND_LENGTHS));
+    }
+    for row in u64_zero()..r#out.len() {
+        let gate = w1.dot_row(in file1, kernel, row, in x, inout buf);
+        let up = w3.dot_row(in file3, kernel, row, in x, inout buf);
+        r#out.set(row, silu(gate) * up);
+    }
+}
+
+pub fn softmax(inout x: Slice[f32]) eff [Fail[RuntimeError], Fail[TensorError]] {
+    let n = x.len();
+    if n == 0 {
+        Fail::raise(TensorError::BadShape(SHAPE_SOFTMAX_OF_EMPTY_VECTOR));
+    }
+    let mut mx = from_bits_f32(F32_NEG_INFINITY);
+    for i in 0..n {
+        let v = x[i];
+        if is_nan(v) {
+            Fail::raise(TensorError::NotFinite);
+        }
+        if v > mx {
+            mx = v;
+        }
+    }
+    if !is_finite(mx) {
+        Fail::raise(TensorError::NotFinite);
+    }
+    let mut sum: f32 = 0.0;
+    for i in 0..n {
+        let e = expf(x[i] - mx);
+        x.set(i, e);
+        sum = sum + e;
+    }
+    for i in 0..n {
+        x.set(i, x[i] / sum);
+    }
+}
+
+// The index of the largest value, the first on ties.
+pub fn argmax(in x: Slice[f32]) -> u64 eff [Fail[RuntimeError], Fail[TensorError]] {
+    if x.is_empty() {
+        Fail::raise(TensorError::BadShape(SHAPE_ARGMAX_OF_EMPTY_VECTOR));
+    }
+    let mut best: u64 = 0;
+    let mut best_v = from_bits_f32(F32_NEG_INFINITY);
+    for i in 0..x.len() {
+        let v = x[i];
+        if !is_finite(v) {
+            Fail::raise(TensorError::NotFinite);
+        }
+        if v > best_v {
+            best = i;
+            best_v = v;
+        }
+    }
+    best
+}
+
+pub fn add_assign(inout acc: Slice[f32], in x: Slice[f32])
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    if acc.len() != x.len() {
+        Fail::raise(TensorError::BadShape(SHAPE_RESIDUAL_LENGTHS));
+    }
+    for i in 0..acc.len() {
+        acc.set(i, acc[i] + x[i]);
+    }
+}

@@ -1,0 +1,262 @@
+// Temperature and top-p (nucleus) sampling with llama2.c `run.c` semantics.
+//
+// `Sampler.sample`:
+//
+// - temperature 0 is greedy `argmax` (the first index on ties);
+// - otherwise the logits are divided by the temperature and passed through
+//   `softmax`, and a coin `u` in `[0, 1)` is drawn from `run.c`'s
+//   xorshift64* generator (`random_u32() >> 8` over `2^24`);
+// - with `top_p` outside `(0, 1)` the token is the first index whose
+//   cumulative probability exceeds `u` (`sample_mult`);
+// - otherwise (`sample_topp`) tokens with probability below
+//   `(1 - top_p) / (n - 1)` are dropped, the rest are sorted by descending
+//   probability (ties by ascending id; `run.c`'s `qsort` leaves tie order
+//   unspecified), truncated after the first prefix whose cumulative
+//   probability exceeds `top_p`, and sampled with `u * cumulative`.
+//
+// The sampler allocates its buffers once, so `sample` allocates nothing.
+use self::error::{
+    TensorError,
+    SHAPE_LOGITS_LENGTH_DIFFERS_FROM_THE_SAMPLER_VOCABULARY,
+    SHAPE_SAMPLER_SEED_MUST_BE_NON_ZERO,
+    SHAPE_SAMPLER_VOCABULARY,
+    SHAPE_SAMPLING_TEMPERATURE_MUST_BE_FINITE_AND_0,
+    SHAPE_TOP_P_MUST_BE_FINITE,
+};
+use self::num::{is_finite, is_zero, u64_zero};
+use self::ops::{argmax, softmax};
+
+// The xorshift64* multiplier and the `2^24` scale of a unit draw.
+const XORSHIFT64_STAR_MUL: u64 = 2685821657736338717;
+const F32_UNIT_SCALE: f32 = 16777216.0;
+// Binary32 -Inf.
+const F32_NEG_INFINITY: u32 = 4286578688;
+// The low word of a scratch entry (the token).
+const LOW_32: u64 = 4294967295;
+
+// xorshift64* (`Rng::next_u32`): the new seed and the draw.
+pub fn rng_next(seed: u64) -> (u64, u32) {
+    let mut s = seed;
+    s = s ^ (s >> 12);
+    s = s ^ (s << 25);
+    s = s ^ (s >> 27);
+    (s, wrapping_u32((s *% XORSHIFT64_STAR_MUL) >> 32))
+}
+
+// `Rng::next_f32`: 24 random bits over `2^24`.
+pub fn rng_f32(seed: u64) -> (u64, f32) {
+    let (s, r) = rng_next(seed);
+    (s, nearest_f32(r >> 8) / F32_UNIT_SCALE)
+}
+
+pub fn sample_mult(in probs: Slice[f32], coin: f32) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut cdf: f32 = 0.0;
+    for i in 0..probs.len() {
+        cdf = cdf + probs[i];
+        if coin < cdf {
+            return i;
+        }
+    }
+    probs.len() - 1
+}
+
+// The candidates are sorted by their top word, the inverted probability, in
+// four stable passes over its bytes: ids are already ascending in the input,
+// so equal probabilities keep ascending ids.
+const RADIX_BUCKETS: u64 = 2048;
+const RADIX_MASK: u64 = 2047;
+const RADIX_PASSES: u64 = 3;
+const RADIX_BITS: u64 = 11;
+// The probability word's offset in a candidate.
+const KEY_SHIFT: u64 = 32;
+
+// Ascending sort of `s[0..k]` by radix over the high word. `s` has `2 * k + 2048`
+// words: the candidates, a second copy, then the digit counts. Returns where
+// the sorted candidates are: the second copy, after an odd number of passes.
+fn sort_prefix(inout s: Slice[u64], k: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let counts = 2 * k;
+    for pass in u64_zero()..RADIX_PASSES {
+        let shift = KEY_SHIFT + RADIX_BITS * pass;
+        let mut from: u64 = 0;
+        let mut to = k;
+        if pass % 2 == 1 {
+            from = k;
+            to = 0;
+        }
+        for d in u64_zero()..RADIX_BUCKETS {
+            s.set(counts + d, 0);
+        }
+        for i in u64_zero()..k {
+            let d = (s[from + i] >> shift) & RADIX_MASK;
+            let n = s[counts + d] + 1;
+            s.set(counts + d, n);
+        }
+        let mut sum: u64 = 0;
+        for d in u64_zero()..RADIX_BUCKETS {
+            let c = s[counts + d];
+            s.set(counts + d, sum);
+            sum = sum + c;
+        }
+        for i in u64_zero()..k {
+            let v = s[from + i];
+            let d = (v >> shift) & RADIX_MASK;
+            let at = s[counts + d];
+            s.set(to + at, v);
+            s.set(counts + d, at + 1);
+        }
+    }
+    k
+}
+
+// `run.c` `sample_topp` with ties by ascending id. A candidate is the word
+// `(!bits(p) << 32) | id`: probabilities are non-negative, so ascending
+// words are descending probabilities, then ascending ids. `scratch` has
+// `top_p_scratch_words(probs.len())` words.
+pub fn sample_top_p(in probs: Slice[f32], top_p: f32, coin: f32, inout scratch: Slice[u64]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = probs.len();
+    if n == 1 {
+        return 0;
+    }
+    let cutoff = (1.0 - top_p) / nearest_f32(n - 1);
+    let mut k: u64 = 0;
+    for i in 0..n {
+        let p = probs[i];
+        if p >= cutoff {
+            scratch.set(k, (widen_u64(~to_bits_f32(p)) << 32) | i);
+            k = k + 1;
+        }
+    }
+    if k == 0 {
+        let mut best: u64 = 0;
+        for i in 0..n {
+            if probs[i] > probs[best] {
+                best = i;
+            }
+        }
+        return best;
+    }
+    let base = sort_prefix(inout scratch, k);
+    let mut cumulative: f32 = 0.0;
+    let mut last = k - 1;
+    for i in 0..k {
+        cumulative = cumulative + from_bits_f32(~wrapping_u32(scratch[base + i] >> 32));
+        if cumulative > top_p {
+            last = i;
+            break;
+        }
+    }
+    let r = coin * cumulative;
+    let mut cdf: f32 = 0.0;
+    for i in u64_zero()..last + 1 {
+        let c = scratch[base + i];
+        cdf = cdf + from_bits_f32(~wrapping_u32(c >> 32));
+        if r < cdf {
+            return c & LOW_32;
+        }
+    }
+    scratch[base + last] & LOW_32
+}
+
+// The largest vocabulary: token ids are 32-bit.
+const MAX_SAMPLER_VOCAB: u64 = 4294967295;
+// The generator's seed when the caller gives none.
+const GREEDY_SEED: u64 = 1;
+// Words of scratch `sample_top_p` needs beyond two per candidate.
+const SORT_COUNT_WORDS: u64 = 2048;
+
+// The words of scratch `sample_top_p` needs for `n` probabilities: two arrays
+// of candidates, for the radix sort, and its digit counts.
+pub fn top_p_scratch_words(n: u64) -> u64 eff [Fail[ArithOverflow]] {
+    2 * n + SORT_COUNT_WORDS
+}
+
+pub copy struct SamplerConfig {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
+}
+
+// Temperature 0: the most likely token each step.
+pub fn greedy() -> SamplerConfig {
+    SamplerConfig { temperature: 0.0, top_p: 1.0, seed: GREEDY_SEED }
+}
+
+pub struct Sampler {
+    config: SamplerConfig,
+    rng: u64,
+    probs: ChunkSeq[f32],
+    scratch: ChunkSeq[u64],
+}
+
+// `temperature >= 0` and `top_p` finite (values outside `(0, 1)` disable
+// top-p); `seed` is non-zero, since xorshift has a zero fixed point.
+pub fn new_sampler(vocab: u64, config: SamplerConfig) -> Sampler
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    if vocab == 0 || vocab > MAX_SAMPLER_VOCAB {
+        Fail::raise(TensorError::BadShape(SHAPE_SAMPLER_VOCABULARY));
+    }
+    if !is_finite(config.temperature) || config.temperature < 0.0 {
+        Fail::raise(TensorError::BadShape(SHAPE_SAMPLING_TEMPERATURE_MUST_BE_FINITE_AND_0));
+    }
+    if !is_finite(config.top_p) {
+        Fail::raise(TensorError::BadShape(SHAPE_TOP_P_MUST_BE_FINITE));
+    }
+    if config.seed == 0 {
+        Fail::raise(TensorError::BadShape(SHAPE_SAMPLER_SEED_MUST_BE_NON_ZERO));
+    }
+    let mut probs = ChunkSeq::with_capacity[f32](vocab);
+    probs.resize(vocab, 0.0);
+    let words = top_p_scratch_words(vocab);
+    let mut scratch = ChunkSeq::with_capacity[u64](words);
+    scratch.resize(words, 0);
+    Sampler { config, rng: config.seed, probs, scratch }
+}
+
+impl Sampler {
+    pub fn config(in self) -> SamplerConfig {
+        self.config
+    }
+
+    // The generator's state.
+    pub fn rng(in self) -> u64 {
+        self.rng
+    }
+
+    // Probability `id` from the last non-greedy `sample` call.
+    pub fn probability(in self, id: u64) -> f32 eff [Fail[RuntimeError]] {
+        self.probs[id]
+    }
+
+    pub fn sample(inout self, in logits: Slice[f32]) -> u32
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let n = self.probs.len();
+        if logits.len() != n {
+            Fail::raise(TensorError::BadShape(
+                SHAPE_LOGITS_LENGTH_DIFFERS_FROM_THE_SAMPLER_VOCABULARY
+            ));
+        }
+        let temperature = self.config.temperature;
+        let top_p = self.config.top_p;
+        if is_zero(temperature) {
+            return wrapping_u32(argmax(in logits));
+        }
+        for i in u64_zero()..n {
+            self.probs.set(i, logits[i] / temperature);
+        }
+        softmax(inout self.probs[0..n]);
+        let (seed, coin) = rng_f32(self.rng);
+        self.rng = seed;
+        if top_p <= 0.0 || top_p >= 1.0 {
+            return wrapping_u32(sample_mult(in self.probs.as_slice(), coin));
+        }
+        let words = self.scratch.len();
+        wrapping_u32(sample_top_p(
+            in self.probs.as_slice(),
+            top_p,
+            coin,
+            inout self.scratch[0..words],
+        ))
+    }
+}

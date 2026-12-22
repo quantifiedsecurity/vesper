@@ -1,0 +1,434 @@
+// The sampler against run.c's generator, its own distribution and nucleus, its refusals, and a
+// reproducible sampled generation from a prompt.
+use self::files::{model_file, repository_file, tokenizer_file};
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::kv::KvFormat;
+use @vesper/tensor::model::{Model, model_from_llama2c, scalar_options};
+use @vesper/tensor::run::{generate, new_kv_cache};
+use @vesper/tensor::sampling::{
+    SamplerConfig,
+    greedy,
+    new_sampler,
+    rng_f32,
+    rng_next,
+    sample_mult,
+    sample_top_p,
+};
+use @vesper/tensor::tokenizer::{BOS, encoder, tokenizer_from_llama2c};
+use self::support::{ACCEPTED, TRAPPED, check, error_word};
+
+const EXTERNAL_TOKENIZER_VARIABLE: Str = "VESPER_LLAMA2C_TOKENIZER";
+const EXTERNAL_VOCAB: u64 = 32000;
+const RNG_SEED: u64 = 42;
+const FRACTION_BITS: u32 = 8;
+const UNIT_STEPS: f32 = 16777216.0;
+const SCRATCH_WORDS: u64 = 2058;
+const DRAWS: u64 = 40000;
+const NUCLEUS_DRAWS: u64 = 5000;
+const COLD_DRAWS: u64 = 2000;
+// 18.5 (p about 0.001 at 4 degrees of freedom) times the largest expected count.
+const CHI_SQUARE_LIMIT: u64 = 370000;
+const PROMPTED_STEPS: u64 = 64;
+const PROMPTED_TEXT: Str = "Once upon a time";
+
+fn draws() -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let expected: [u32; 5] = [1456360119, 3359763283, 3393612768, 4054632243, 3283045847];
+    let mut seed = RNG_SEED;
+    let mut ok = true;
+    for value in expected {
+        let (next, draw) = rng_next(seed);
+        seed = next;
+        if draw != value {
+            ok = false;
+        }
+    }
+    let (_, unit) = rng_f32(RNG_SEED);
+    let first: u32 = 1456360119;
+    let top = nearest_f32(first >> FRACTION_BITS) / UNIT_STEPS;
+    check(ok, "run.c xorshift") +% check(to_bits_f32(unit) == to_bits_f32(top), "unit draw")
+}
+
+fn floats5(a: f32, b: f32, c: f32, d: f32, e: f32) -> ChunkSeq[f32] {
+    let mut values: ChunkSeq[f32] = floats3(a, b, c);
+    values.push(d);
+    values.push(e);
+    values
+}
+
+fn probabilities() -> ChunkSeq[f32] {
+    floats5(0.5, 0.25, 0.125, 0.0625, 0.0625)
+}
+
+fn floats2(a: f32, b: f32) -> ChunkSeq[f32] {
+    let mut values: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    values.push(a);
+    values.push(b);
+    values
+}
+
+fn floats3(a: f32, b: f32, c: f32) -> ChunkSeq[f32] {
+    let mut values: ChunkSeq[f32] = floats2(a, b);
+    values.push(c);
+    values
+}
+
+fn filled(value: f32, n: u64) -> ChunkSeq[f32] {
+    let mut values: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    for _i in 0..n {
+        values.push(value);
+    }
+    values
+}
+
+fn top(in probs: ChunkSeq[f32], top_p: f32, coin: f32, inout scratch: ChunkSeq[u64]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let words = scratch.len();
+    sample_top_p(in probs.as_slice(), top_p, coin, inout scratch[0..words])
+}
+
+fn pick(in probs: ChunkSeq[f32], coin: f32) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    sample_mult(in probs.as_slice(), coin)
+}
+
+fn distributions() -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let probs = probabilities();
+    let mut failed = check(
+        pick(in probs, 0.0) == 0
+            && pick(in probs, 0.49) == 0
+            && pick(in probs, 0.5) == 1
+            && pick(in probs, 0.99) == 4,
+        "inverse CDF",
+    );
+    let short = floats2(0.3, 0.3);
+    failed = failed +% check(pick(in short, 0.99) == 1, "CDF below one");
+    let mut scratch: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    scratch.resize(SCRATCH_WORDS, 0);
+    // Top-p 0.7 keeps {0, 1} (0.5 + 0.25 > 0.7) and rescales by 0.75.
+    failed = failed
+        +% check(
+            top(in probs, 0.7, 0.0, inout scratch) == 0
+                && top(in probs, 0.7, 0.66, inout scratch) == 0
+                && top(in probs, 0.7, 0.67, inout scratch) == 1
+                && top(in probs, 0.7, 0.999, inout scratch) == 1,
+            "nucleus",
+        );
+    let ties = filled(0.25, 4);
+    failed = failed +% check(top(in ties, 0.3, 0.9, inout scratch) == 1, "ties sort by id");
+    let only = filled(1.0, 1);
+    failed = failed +% check(top(in only, 0.5, 0.5, inout scratch) == 0, "one token");
+    // Below 1/n every token is pruned; the nucleus is still the most likely one.
+    let two = floats2(0.6, 0.4);
+    let three = floats3(0.3, 0.4, 0.3);
+    let mut coins: ChunkSeq[f32] = floats3(0.0, 0.5, 0.9);
+    coins.push(0.999999);
+    let mut ok = true;
+    for at in 0..coins.len() {
+        let coin = coins[at];
+        if top(in two, 0.1, coin, inout scratch) != 0 {
+            ok = false;
+        }
+        if top(in three, 0.01, coin, inout scratch) != 1 {
+            ok = false;
+        }
+    }
+    failed +% check(ok, "everything pruned")
+}
+
+// ln of the probabilities above, so that softmax at temperature 1 returns them.
+fn logits() -> ChunkSeq[f32] {
+    floats5(-0.6931472, -1.3862944, -2.0794415, -2.7725887, -2.7725887)
+}
+
+fn counted_draws(config: SamplerConfig, n: u64, in input: ChunkSeq[f32]) -> ChunkSeq[u64]
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut sampler = new_sampler(input.len(), config);
+    let mut counts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    counts.resize(input.len(), 0);
+    for _i in 0..n {
+        let token = widen_u64(sampler.sample(in input.as_slice()));
+        let seen = counts[token] + 1;
+        counts.set(token, seen);
+    }
+    counts
+}
+
+fn difference(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] {
+    if a > b { a - b } else { b - a }
+}
+
+// (count - expected)^2 times how often `expected` fits into the largest expected count.
+fn chi_term(count: u64, expected: u64, weight: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let gap = difference(count, expected);
+    gap * gap * weight
+}
+
+fn frequencies() -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let input = logits();
+    let counts = counted_draws(
+        SamplerConfig { temperature: 1.0, top_p: 1.0, seed: 7 },
+        DRAWS,
+        in input,
+    );
+    // Each term of chi-square times the largest expected count, 20000: the expected counts of
+    // 40000 draws are 20000, 10000, 5000, 2500 and 2500.
+    let chi = chi_term(counts[0], 20000, 1)
+        + chi_term(counts[1], 10000, 2)
+        + chi_term(counts[2], 5000, 4)
+        + chi_term(counts[3], 2500, 8)
+        + chi_term(counts[4], 2500, 8);
+    let mut failed = check(chi < CHI_SQUARE_LIMIT, "frequencies follow softmax");
+    let seen = counted_draws(
+        SamplerConfig { temperature: 1.0, top_p: 0.7, seed: 9 },
+        NUCLEUS_DRAWS,
+        in input,
+    );
+    failed = failed
+        +% check(
+            seen[2] == 0
+                && seen[3] == 0
+                && seen[4] == 0
+                && seen[0] + 400 > 2 * seen[1]
+                && seen[1] > 1300,
+            "top-p stays in the nucleus",
+        );
+    let cold = counted_draws(
+        SamplerConfig { temperature: 0.25, top_p: 1.0, seed: 3 },
+        COLD_DRAWS,
+        in input,
+    );
+    failed = failed +% check(cold[0] > 1800, "temperature sharpens");
+    let mut sampler = new_sampler(5, SamplerConfig { temperature: 0.25, top_p: 1.0, seed: 3 });
+    let _token = sampler.sample(in input.as_slice());
+    let mut sum: f32 = 0.0;
+    for i in 0..5 {
+        sum = sum + sampler.probability(i);
+    }
+    failed +% check(sum > 0.99999 && sum < 1.00001, "probabilities sum to one")
+}
+
+fn sampler_word(vocab: u64, config: SamplerConfig) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _sampler = new_sampler(vocab, config);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+// Whether a greedy sampler over five tokens refuses `input`.
+fn sample_refused(in input: ChunkSeq[f32]) -> bool {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let mut sampler = new_sampler(5, greedy());
+                let _token = sampler.sample(in input.as_slice());
+                false
+            } with {
+                return v => v,
+                raise(_, _) => false
+            }
+        } with {
+            return v => v,
+            raise(_, _) => false
+        }
+    } with {
+        return v => v,
+        raise(_, _) => true
+    }
+}
+
+fn refusals() -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut input: ChunkSeq[f32] = floats3(0.0, 3.0, 3.0);
+    input.push(1.0);
+    input.push(-1.0);
+    let mut sampler = new_sampler(5, greedy());
+    let mut failed = check(sampler.sample(in input.as_slice()) == 1, "greedy takes the first");
+    let four = filled(0.0, 4);
+    failed = failed +% check(sample_refused(in four), "logits length");
+    let nan = filled(from_bits_f32(2143289344), 5);
+    failed = failed +% check(sample_refused(in nan), "NaN logits");
+    let infinite = from_bits_f32(2139095040);
+    let not_a_number = from_bits_f32(2143289344);
+    let mut ok = true;
+    let negative: f32 = 0.0 - 1.0;
+    let configs: [SamplerConfig; 4] = [
+        SamplerConfig { temperature: negative, top_p: 1.0, seed: 1 },
+        SamplerConfig { temperature: not_a_number, top_p: 1.0, seed: 1 },
+        SamplerConfig { temperature: 0.0, top_p: infinite, seed: 1 },
+        SamplerConfig { temperature: 0.0, top_p: 1.0, seed: 0 },
+    ];
+    for config in configs {
+        let word = sampler_word(5, config);
+        if word == ACCEPTED || word == TRAPPED {
+            ok = false;
+        }
+    }
+    failed = failed +% check(ok, "sampler configurations");
+    let word = sampler_word(0, greedy());
+    failed +% check(word != ACCEPTED && word != TRAPPED, "empty vocabulary")
+}
+
+fn same_tokens(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn sampled_run(in model: Model, in file: Slice[u8], in prompt: ChunkSeq[u32]) -> ChunkSeq[u32]
+    eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 1);
+    let mut session = cache.begin();
+    let mut sampler = new_sampler(512, SamplerConfig { temperature: 0.8, top_p: 0.9, seed: 1234 });
+    generate(
+        in model,
+        in file,
+        inout cache,
+        inout session,
+        in prompt.as_slice(),
+        PROMPTED_STEPS,
+        inout sampler,
+        scalar_options(),
+    )
+}
+
+fn prompted() -> u64
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError]
+    ] {
+    let file = model_file();
+    let pieces = tokenizer_file();
+    let model = model_from_llama2c(in file.as_slice());
+    let tokenizer = tokenizer_from_llama2c(in pieces.as_slice(), model.config.vocab);
+    let mut coder = encoder(in tokenizer);
+    let words: Str = PROMPTED_TEXT;
+    let prompt = coder.encode(in words.as_bytes(), true, false);
+    let first = sampled_run(in model, in file.as_slice(), in prompt);
+    let second = sampled_run(in model, in file.as_slice(), in prompt);
+    let mut failed = check(same_tokens(in first, in second), "sampled generation repeats");
+    let mut continues = first.len() >= prompt.len() - 1;
+    if continues {
+        for i in 1..prompt.len() {
+            if first[i - 1] != prompt[i] {
+                continues = false;
+            }
+        }
+    }
+    failed = failed +% check(continues, "the prompt's continuation");
+    let text = tokenizer.decode_all(BOS, in first.as_slice());
+    let mut starts = text.len() >= words.as_bytes().len();
+    if starts {
+        for i in 0..words.as_bytes().len() {
+            if text[i] != words.as_bytes()[i] {
+                starts = false;
+            }
+        }
+    }
+    failed +% check(starts, "generated text starts with the prompt")
+}
+
+fn expected_case(in tokenizer_bytes: ChunkSeq[u8], text: Str, in expected: Slice[u32]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let tokenizer = tokenizer_from_llama2c(in tokenizer_bytes.as_slice(), EXTERNAL_VOCAB);
+    let mut coder = encoder(in tokenizer);
+    let got = coder.encode(in text.as_bytes(), true, false);
+    let mut ok = got.len() == expected.len();
+    if ok {
+        for i in 0..got.len() {
+            if got[i] != expected[i] {
+                ok = false;
+            }
+        }
+    }
+    check(ok, text)
+}
+
+// llama2.c's `test.c` vectors, when `VESPER_LLAMA2C_TOKENIZER` names the Llama 2 vocabulary.
+fn external_vectors() -> u64
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError]
+    ] {
+    let path = match var(in EXTERNAL_TOKENIZER_VARIABLE) {
+        Option::Some(p) => p,
+        Option::None => return 0,
+    };
+    let bytes = read_path(in path.as_bytes());
+    let empty: [u32; 1] = [1];
+    let life: [u32; 8] = [1, 306, 4658, 278, 6593, 310, 2834, 338];
+    let theory: [u32; 13] = [
+        1, 3439, 17632, 1925, 29892, 278, 6368, 310, 14215, 537, 5922, 393, 29871,
+    ];
+    let launch: [u32; 26] = [
+        1, 319, 11473, 2643, 378, 629, 271, 18099, 278, 3815, 373, 278, 6826, 29901, 13, 13, 4706,
+        6324, 14332, 29892, 13, 13, 4706, 306, 925, 29871,
+    ];
+    let french: [u32; 50] = [
+        1, 4103, 9632, 4223, 304, 5176, 29901, 13, 13, 4706, 7205, 4932, 357, 1149, 301, 449, 276,
+        316, 2778, 13, 4706, 1236, 407, 837, 524, 1149, 6042, 354, 772, 440, 29878, 1318, 13, 4706,
+        715, 1878, 330, 3055, 1725, 1149, 330, 3055, 1725, 4639, 28754, 13, 4706, 923, 968, 1149,
+    ];
+    let mut failed = expected_case(in bytes, "", in empty[0..1]);
+    failed = failed +% expected_case(in bytes, "I believe the meaning of life is", in life[0..8]);
+    failed = failed
+        +% expected_case(
+            in bytes,
+            "Simply put, the theory of relativity states that ",
+            in theory[0..13],
+        );
+    failed = failed
+        +% expected_case(
+            in bytes,
+            "A brief message congratulating the team on the launch:\n\n        Hi everyone,\n\n        I just ",
+            in launch[0..26],
+        );
+    failed
+        +% expected_case(
+            in bytes,
+            "Translate English to French:\n\n        sea otter => loutre de mer\n        peppermint => menthe poivrée\n        plush girafe => girafe peluche\n        cheese =>",
+            in french[0..50],
+        )
+}
+
+pub fn sampling_checks() -> u64
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError]
+    ] {
+    draws() +% distributions() +% frequencies() +% refusals() +% prompted() +% external_vectors()
+}

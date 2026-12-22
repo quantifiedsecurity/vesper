@@ -1,0 +1,854 @@
+// A shape-checked vector graph over FP32 vectors and Q4_0 matrices, and its
+// scalar executor.
+//
+// Q4_0 uses 18 bytes a block: a little-endian binary16 scale, then 16 packed
+// bytes. Low nibbles hold columns 0..16 and high nibbles 16..32, each biased
+// by 8. Rows have no partial block.
+//
+// Arithmetic is ordered FP32 without fused multiply-add: the RMS sum in
+// increasing index order, then the mean, plus epsilon, square root and
+// reciprocal; a normalized element is `(x * inverse) * weight`; a product row
+// accumulates in increasing column order. Fusion recomputes the same rounded
+// normalized elements per row instead of keeping the normalized vector.
+// Inputs are finite, epsilon is positive, and any non-finite intermediate is
+// an error.
+use self::error::{
+    TensorError,
+    LIMIT_HOST_CONFIGURATION,
+    LIMIT_IR_DEPTH,
+    LIMIT_IR_NODES,
+    LIMIT_PLAN_STORAGE_WORK,
+    LIMIT_SCHEMA_ENTRIES,
+    LIMIT_SCHEMA_STORAGE,
+    LIMIT_TENSOR_STORAGE,
+    SHAPE_INPUT_MUST_BE_FP32_VECTOR,
+    SHAPE_MATVEC_CONTRACTION_DTYPE_MISMATCH,
+    SHAPE_RESIDUAL_MISMATCH,
+    SHAPE_RMS_WEIGHT_MISMATCH,
+    SHAPE_UNSUPPORTED_DTYPE_RANK_ZERO_QUANT_ALIGNMENT,
+};
+use self::gguf::{Strings, sorted_names, strings};
+use self::identity::{fresh_identity, valid_name};
+use self::num::{decode_fp16, is_finite, u64_zero};
+
+// The largest values `Limits` accepts.
+pub const CEILING_MAX_NODES: u64 = 4096;
+pub const CEILING_MAX_DEPTH: u64 = 128;
+pub const CEILING_MAX_VALUES: u64 = 16777216;
+pub const CEILING_MAX_BYTES: u64 = 134217728;
+pub const CEILING_MAX_WORK: u64 = 1000000000;
+const DEFAULT_MAX_NODES: u64 = 256;
+const DEFAULT_MAX_DEPTH: u64 = 64;
+const DEFAULT_MAX_VALUES: u64 = 1048576;
+const DEFAULT_MAX_BYTES: u64 = 8388608;
+const DEFAULT_MAX_WORK: u64 = 16777216;
+// The longest vector a spec describes.
+const MAX_VECTOR: u64 = 16777216;
+const F32_BYTES: u64 = 4;
+const Q4_BLOCK: u64 = 32;
+const Q4_BLOCK_BYTES: u64 = 18;
+const Q4_SCALE_BYTES: u64 = 2;
+const Q4_HALF: u64 = 16;
+const Q4_BIAS: i16 = 8;
+const Q4_NIBBLE: u8 = 15;
+// Abstract work units per element of each operation.
+const WORK_RMS: u64 = 8;
+const WORK_MATVEC: u64 = 4;
+const WORK_FUSED_PROJECT: u64 = 6;
+const WORK_FUSED_REDUCE: u64 = 4;
+
+pub copy enum HostType {
+    HostF32,
+    HostQ4,
+}
+
+// A tensor's type and shape. Only rank 1 FP32 and rank 2 Q4_0 are valid; `d1`
+// is 0 for a vector.
+pub copy struct TensorSpec {
+    pub dtype: HostType,
+    pub rank: u64,
+    pub d0: u64,
+    pub d1: u64,
+}
+
+pub fn vector_spec(len: u64) -> TensorSpec {
+    TensorSpec { dtype: HostType::HostF32, rank: 1, d0: len, d1: 0 }
+}
+
+pub fn q4_spec(rows: u64, cols: u64) -> TensorSpec {
+    TensorSpec { dtype: HostType::HostQ4, rank: 2, d0: rows, d1: cols }
+}
+
+fn is_f32(dtype: HostType) -> bool {
+    match dtype {
+        HostF32 => true,
+        HostQ4 => false,
+    }
+}
+
+pub fn same_spec(a: TensorSpec, b: TensorSpec) -> bool {
+    is_f32(a.dtype) == is_f32(b.dtype) && a.rank == b.rank && a.d0 == b.d0 && a.d1 == b.d1
+}
+
+fn add(a: u64, b: u64) -> u64 eff [Fail[TensorError]] {
+    match checked_add_u64(a, b) {
+        Option::Some(n) => n,
+        Option::None => Fail::raise(TensorError::ArithmeticOverflow),
+    }
+}
+
+fn times(a: u64, b: u64) -> u64 eff [Fail[TensorError]] {
+    match checked_mul_u64(a, b) {
+        Option::Some(n) => n,
+        Option::None => Fail::raise(TensorError::ArithmeticOverflow),
+    }
+}
+
+fn elements(spec: TensorSpec) -> u64 eff [Fail[TensorError]] {
+    if spec.rank == 2 {
+        times(spec.d0, spec.d1)
+    } else {
+        spec.d0
+    }
+}
+
+fn bytes_of(spec: TensorSpec) -> u64 eff [Fail[RuntimeError], Fail[TensorError]] {
+    let n = elements(spec);
+    match spec.dtype {
+        HostF32 => times(n, F32_BYTES),
+        HostQ4 => times(n / Q4_BLOCK, Q4_BLOCK_BYTES),
+    }
+}
+
+pub copy struct Limits {
+    pub max_nodes: u64,
+    pub max_depth: u64,
+    // Input logical values plus every reachable intermediate value.
+    pub max_values: u64,
+    // Input bytes plus every reachable intermediate byte.
+    pub max_bytes: u64,
+    // Abstract scalar work units, including binding validation; not a count
+    // of instructions or a time bound.
+    pub max_work: u64,
+}
+
+pub fn default_limits() -> Limits {
+    Limits {
+        max_nodes: DEFAULT_MAX_NODES,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_values: DEFAULT_MAX_VALUES,
+        max_bytes: DEFAULT_MAX_BYTES,
+        max_work: DEFAULT_MAX_WORK,
+    }
+}
+
+fn within(value: u64, ceiling: u64) -> bool {
+    value != 0 && value <= ceiling
+}
+
+fn check_limits(limits: Limits) eff [Fail[TensorError]] {
+    if !(within(limits.max_nodes, CEILING_MAX_NODES)
+        && within(limits.max_depth, CEILING_MAX_DEPTH)
+        && within(limits.max_values, CEILING_MAX_VALUES)
+        && within(limits.max_bytes, CEILING_MAX_BYTES)
+        && within(limits.max_work, CEILING_MAX_WORK))
+    {
+        Fail::raise(TensorError::LimitExceeded(LIMIT_HOST_CONFIGURATION));
+    }
+}
+
+fn check_spec(spec: TensorSpec, limits: Limits) eff [Fail[RuntimeError], Fail[TensorError]] {
+    let shaped = match spec.dtype {
+        HostF32 => spec.rank == 1 && spec.d0 > 0 && spec.d0 <= MAX_VECTOR,
+        HostQ4 => spec.rank == 2 && spec.d0 > 0 && spec.d1 > 0 && spec.d1 % Q4_BLOCK == 0,
+    };
+    if !shaped {
+        Fail::raise(TensorError::BadShape(SHAPE_UNSUPPORTED_DTYPE_RANK_ZERO_QUANT_ALIGNMENT));
+    }
+    if elements(spec) > limits.max_values || bytes_of(spec) > limits.max_bytes {
+        Fail::raise(TensorError::LimitExceeded(LIMIT_TENSOR_STORAGE));
+    }
+}
+
+fn missing_name(in name: Slice[u8]) -> TensorError {
+    let mut copy = ChunkSeq::with_capacity[u8](name.len());
+    copy.extend(in name);
+    TensorError::MissingTensor(copy)
+}
+
+// The named tensor specs a graph may bind.
+pub struct Schema {
+    limits: Limits,
+    names: Strings,
+    specs: ChunkSeq[TensorSpec],
+    values: u64,
+    bytes: u64,
+}
+
+pub fn new_schema(limits: Limits) -> Schema eff [Fail[TensorError]] {
+    check_limits(limits);
+    Schema { limits, names: strings(), specs: ChunkSeq::new[TensorSpec](), values: 0, bytes: 0 }
+}
+
+impl Schema {
+    fn index(in self, in name: Slice[u8]) -> Option[u64]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        for i in u64_zero()..self.specs.len() {
+            if self.names.eq_at(i, in name) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // Adds one entry; a repeated name is a schema mismatch.
+    pub fn add(inout self, in name: Slice[u8], spec: TensorSpec)
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if self.specs.len() >= self.limits.max_nodes {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_SCHEMA_ENTRIES));
+        }
+        if !valid_name(in name) {
+            Fail::raise(TensorError::BadName);
+        }
+        check_spec(spec, self.limits);
+        let held = add(self.values, elements(spec));
+        let size = add(self.bytes, bytes_of(spec));
+        if held > self.limits.max_values || size > self.limits.max_bytes {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_SCHEMA_STORAGE));
+        }
+        let found = self.index(in name);
+        match found {
+            Some(_) => Fail::raise(TensorError::SchemaMismatch),
+            None => {}
+        }
+        self.values = held;
+        self.bytes = size;
+        self.names.add(in name);
+        self.specs.push(spec);
+    }
+
+    fn find(in self, in name: Slice[u8]) -> u64
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let found = self.index(in name);
+        match found {
+            Some(i) => i,
+            None => Fail::raise(missing_name(in name)),
+        }
+    }
+
+    pub fn get(in self, in name: Slice[u8]) -> TensorSpec
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let at = self.find(in name);
+        self.specs[at]
+    }
+
+    // The entries checked again, in name order, against `limits`.
+    fn under(in self, limits: Limits) -> Schema
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let order = sorted_names(in self.names);
+        let mut copy = new_schema(limits);
+        for k in 0..order.len() {
+            let i = order[k];
+            let name = self.names.copy_at(i);
+            copy.add(in name.as_slice(), self.specs[i]);
+        }
+        copy
+    }
+}
+
+// One bound tensor: FP32 `values` for a vector, or Q4_0 `bytes`.
+pub struct Tensor {
+    pub spec: TensorSpec,
+    pub values: ChunkSeq[f32],
+    pub bytes: ChunkSeq[u8],
+    pub quantized: bool,
+}
+
+pub fn vector_tensor_of(sink values: ChunkSeq[f32]) -> Tensor {
+    let spec = vector_spec(values.len());
+    Tensor { spec, values, bytes: ChunkSeq::new[u8](), quantized: false }
+}
+
+pub fn q4_tensor_of(rows: u64, cols: u64, sink bytes: ChunkSeq[u8]) -> Tensor {
+    Tensor { spec: q4_spec(rows, cols), values: ChunkSeq::new[f32](), bytes, quantized: true }
+}
+
+// Named tensors; a later `bind` of a name replaces the earlier one.
+pub struct Bindings {
+    names: Strings,
+    tensors: ChunkSeq[Tensor],
+}
+
+pub fn bindings() -> Bindings {
+    Bindings { names: strings(), tensors: ChunkSeq::new[Tensor]() }
+}
+
+impl Bindings {
+    pub fn bind(inout self, in name: Slice[u8], sink tensor: Tensor)
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let bound = self.index(in name);
+        match bound {
+            Some(i) => {
+                // The new tensor takes the slot, and the earlier one is dropped.
+                match self.tensors.try_get_mut(i) {
+                    Some(slot) => {
+                        slot.spec = tensor.spec;
+                        slot.values = tensor.values;
+                        slot.bytes = tensor.bytes;
+                        slot.quantized = tensor.quantized;
+                    }
+                    None => {}
+                }
+            }
+            None => {
+                self.names.add(in name);
+                self.tensors.push(sink tensor);
+            }
+        }
+    }
+
+    fn index(in self, in name: Slice[u8]) -> Option[u64]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        for i in u64_zero()..self.tensors.len() {
+            if self.names.eq_at(i, in name) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // The number of names bound.
+    pub fn count(in self) -> u64 {
+        self.tensors.len()
+    }
+
+    fn find(in self, in name: Slice[u8]) -> u64
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let found = self.index(in name);
+        match found {
+            Some(i) => i,
+            None => Fail::raise(missing_name(in name)),
+        }
+    }
+}
+
+pub copy struct NodeId {
+    pub index: u64,
+    pub owner: u64,
+}
+
+pub copy enum OpKind {
+    OpInput,
+    OpRmsNorm,
+    OpQ4MatVec,
+    OpResidual,
+    OpFused,
+}
+
+// An operation. `x` and `y` are node indices; `weight` (the RMS weight) and
+// `matrix` are schema entries, and `weight` names an input's entry.
+copy struct Node {
+    kind: OpKind,
+    x: u64,
+    y: u64,
+    weight: u64,
+    matrix: u64,
+    epsilon: f32,
+    spec: TensorSpec,
+    depth: u64,
+}
+
+fn parent_count(kind: OpKind) -> u64 {
+    match kind {
+        OpInput => 0,
+        OpResidual => 2,
+        _ => 1,
+    }
+}
+
+pub struct Graph {
+    owner: u64,
+    schema: Schema,
+    limits: Limits,
+    nodes: ChunkSeq[Node],
+}
+
+// A graph over a copy of `schema`, which must also fit `limits`.
+pub fn new_graph(in schema: Schema, limits: Limits) -> Graph
+    eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    check_limits(limits);
+    let checked = schema.under(limits);
+    Graph { owner: fresh_identity(), schema: checked, limits, nodes: ChunkSeq::new[Node]() }
+}
+
+pub copy struct PlanStats {
+    pub nodes: u64,
+    pub fused_nodes: u64,
+    pub values: u64,
+    pub bytes: u64,
+    pub work: u64,
+}
+
+pub struct Plan {
+    schema: Schema,
+    nodes: ChunkSeq[Node],
+    reachable: ChunkSeq[u64],
+    output: u64,
+    stats: PlanStats,
+}
+
+impl Graph {
+    fn node(in self, id: NodeId) -> Node eff [Fail[RuntimeError], Fail[TensorError]] {
+        if id.owner != self.owner || id.index >= self.nodes.len() {
+            Fail::raise(TensorError::ForeignHandle);
+        }
+        self.nodes[id.index]
+    }
+
+    fn insert(
+        inout self,
+        kind: OpKind,
+        x: u64,
+        y: u64,
+        weight: u64,
+        epsilon: f32,
+        spec: TensorSpec,
+    ) -> NodeId eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if self.nodes.len() >= self.limits.max_nodes {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_IR_NODES));
+        }
+        let mut depth: u64 = 1;
+        if parent_count(kind) > 0 {
+            let first = self.nodes[x].depth + 1;
+            if first > depth {
+                depth = first;
+            }
+        }
+        if parent_count(kind) > 1 {
+            let second = self.nodes[y].depth + 1;
+            if second > depth {
+                depth = second;
+            }
+        }
+        if depth > self.limits.max_depth {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_IR_DEPTH));
+        }
+        let index = self.nodes.len();
+        let matrix = match kind {
+            OpQ4MatVec => weight,
+            _ => 0,
+        };
+        self.nodes.push(Node { kind, x, y, weight, matrix, epsilon, spec, depth });
+        NodeId { index, owner: self.owner }
+    }
+
+    pub fn input(inout self, in name: Slice[u8]) -> NodeId
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let entry = self.schema.find(in name);
+        let spec = self.schema.specs[entry];
+        if !is_f32(spec.dtype) {
+            Fail::raise(TensorError::BadShape(SHAPE_INPUT_MUST_BE_FP32_VECTOR));
+        }
+        self.insert(OpKind::OpInput, 0, 0, entry, 0.0, spec)
+    }
+
+    pub fn rms_norm(inout self, x: NodeId, in weight: Slice[u8], epsilon: f32) -> NodeId
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if !is_finite(epsilon) || epsilon <= 0.0 {
+            Fail::raise(TensorError::BadEpsilon);
+        }
+        let spec = self.node(x).spec;
+        let entry = self.schema.find(in weight);
+        if !same_spec(self.schema.specs[entry], spec) {
+            Fail::raise(TensorError::BadShape(SHAPE_RMS_WEIGHT_MISMATCH));
+        }
+        self.insert(OpKind::OpRmsNorm, x.index, 0, entry, epsilon, spec)
+    }
+
+    pub fn q4_matvec(inout self, x: NodeId, in weight: Slice[u8]) -> NodeId
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let input = self.node(x).spec;
+        let entry = self.schema.find(in weight);
+        let matrix = self.schema.specs[entry];
+        if is_f32(matrix.dtype) || matrix.d1 != input.d0 {
+            Fail::raise(TensorError::BadShape(SHAPE_MATVEC_CONTRACTION_DTYPE_MISMATCH));
+        }
+        self.insert(OpKind::OpQ4MatVec, x.index, 0, entry, 0.0, vector_spec(matrix.d0))
+    }
+
+    pub fn residual(inout self, a: NodeId, b: NodeId) -> NodeId
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let spec = self.node(a).spec;
+        if !same_spec(self.node(b).spec, spec) {
+            Fail::raise(TensorError::BadShape(SHAPE_RESIDUAL_MISMATCH));
+        }
+        self.insert(OpKind::OpResidual, a.index, b.index, 0, 0.0, spec)
+    }
+
+    // The nodes `output` needs, with an RMS norm feeding a matrix product
+    // folded into it when `fuse` is set.
+    pub fn compile(in self, output: NodeId, fuse: bool) -> Plan
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let _ = self.node(output);
+        let count = self.nodes.len();
+        let mut nodes = ChunkSeq::with_capacity[Node](count);
+        for i in u64_zero()..count {
+            let mut node = self.nodes[i];
+            if fuse {
+                match node.kind {
+                    OpQ4MatVec => {
+                        let norm = nodes[node.x];
+                        match norm.kind {
+                            OpRmsNorm => {
+                                node.kind = OpKind::OpFused;
+                                node.x = norm.x;
+                                node.weight = norm.weight;
+                                node.epsilon = norm.epsilon;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            nodes.push(node);
+        }
+        let mut reachable = ChunkSeq::with_capacity[u64](count);
+        reachable.resize(count, 0);
+        reachable.set(output.index, 1);
+        let mut i = count;
+        while i > 0 {
+            i = i - 1;
+            if reachable[i] == 1 {
+                let node = nodes[i];
+                if parent_count(node.kind) > 0 {
+                    reachable.set(node.x, 1);
+                }
+                if parent_count(node.kind) > 1 {
+                    reachable.set(node.y, 1);
+                }
+            }
+        }
+        let mut live: u64 = 0;
+        let mut fused: u64 = 0;
+        let mut values: u64 = 0;
+        let mut size: u64 = 0;
+        let mut work: u64 = 0;
+        for k in u64_zero()..self.schema.specs.len() {
+            let spec = self.schema.specs[k];
+            values = add(values, elements(spec));
+            size = add(size, bytes_of(spec));
+            work = add(work, elements(spec));
+        }
+        for k in u64_zero()..count {
+            if reachable[k] == 1 {
+                let node = nodes[k];
+                let n = elements(node.spec);
+                live = live + 1;
+                values = add(values, n);
+                size = add(size, times(n, F32_BYTES));
+                let mut cost: u64 = 0;
+                match node.kind {
+                    OpInput => {
+                        cost = n;
+                    }
+                    OpResidual => {
+                        cost = n;
+                    }
+                    OpRmsNorm => {
+                        cost = times(n, WORK_RMS);
+                    }
+                    OpQ4MatVec => {
+                        cost = times(elements(self.schema.specs[node.matrix]), WORK_MATVEC);
+                    }
+                    OpFused => {
+                        fused = fused + 1;
+                        let reduce = times(elements(nodes[node.x].spec), WORK_FUSED_REDUCE);
+                        let project = times(
+                            elements(self.schema.specs[node.matrix]),
+                            WORK_FUSED_PROJECT,
+                        );
+                        cost = add(reduce, project);
+                    }
+                }
+                work = add(work, cost);
+            }
+        }
+        if values > self.limits.max_values
+            || size > self.limits.max_bytes
+            || work > self.limits.max_work
+        {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_PLAN_STORAGE_WORK));
+        }
+        let schema = self.schema.under(self.limits);
+        let stats = PlanStats { nodes: live, fused_nodes: fused, values, bytes: size, work };
+        Plan { schema, nodes, reachable, output: output.index, stats }
+    }
+}
+
+fn finite(value: f32) -> f32 eff [Fail[TensorError]] {
+    if !is_finite(value) {
+        Fail::raise(TensorError::NotFinite);
+    }
+    value
+}
+
+fn rms_inverse(in x: Slice[f32], epsilon: f32) -> f32 eff [Fail[RuntimeError], Fail[TensorError]] {
+    let mut sum: f32 = 0.0;
+    for i in 0..x.len() {
+        sum = finite(sum + finite(x[i] * x[i]));
+    }
+    let mean = sum / nearest_f32(x.len());
+    let denom = sqrt(finite(mean + epsilon));
+    finite(1.0 / denom)
+}
+
+fn norm_element(x: f32, weight: f32, inverse: f32) -> f32 eff [Fail[TensorError]] {
+    finite(finite(x * inverse) * weight)
+}
+
+// Column `col` of the Q4_0 row that starts at byte `row`.
+fn q4_value(in bytes: Slice[u8], row: u64, col: u64) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let block = row + col / Q4_BLOCK * Q4_BLOCK_BYTES;
+    let scale = decode_fp16(bytes.read_u16_le(block));
+    let lane = col % Q4_BLOCK;
+    let packed = bytes[block + Q4_SCALE_BYTES + lane % Q4_HALF];
+    let nibble = if lane < Q4_HALF {
+        packed & Q4_NIBBLE
+    } else {
+        packed >> 4
+    };
+    finite(scale * widen_f32(widen_i16(nibble) - Q4_BIAS))
+}
+
+// The product of a Q4_0 matrix and `x`, whose elements are first normalized
+// with `weight` and `inverse` when `normalize` is set.
+fn q4_product(
+    in bytes: Slice[u8],
+    rows: u64,
+    cols: u64,
+    in x: Slice[f32],
+    in weight: Slice[f32],
+    inverse: f32,
+    normalize: bool,
+) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let stride = cols / Q4_BLOCK * Q4_BLOCK_BYTES;
+    let mut result = ChunkSeq::with_capacity[f32](rows);
+    for row in u64_zero()..rows {
+        let mut sum: f32 = 0.0;
+        for col in u64_zero()..cols {
+            let dequantized = q4_value(in bytes, row * stride, col);
+            let mut activation = x[col];
+            if normalize {
+                activation = norm_element(x[col], weight[col], inverse);
+            }
+            sum = finite(sum + finite(dequantized * activation));
+        }
+        result.push(sum);
+    }
+    result
+}
+
+fn copy_values(in values: Slice[f32]) -> ChunkSeq[f32] {
+    let mut copy = ChunkSeq::with_capacity[f32](values.len());
+    copy.extend(in values);
+    copy
+}
+
+fn norm_vector(in x: Slice[f32], in weight: Slice[f32], epsilon: f32) -> ChunkSeq[f32]
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    let inverse = rms_inverse(in x, epsilon);
+    let mut result = ChunkSeq::with_capacity[f32](x.len());
+    for i in 0..x.len() {
+        result.push(norm_element(x[i], weight[i], inverse));
+    }
+    result
+}
+
+fn sum_vector(in a: Slice[f32], in b: Slice[f32]) -> ChunkSeq[f32]
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    let mut result = ChunkSeq::with_capacity[f32](a.len());
+    for i in 0..a.len() {
+        result.push(finite(a[i] + b[i]));
+    }
+    result
+}
+
+// Whether `tensor` has the storage and contents its entry's `spec` asks for.
+fn check_tensor(in tensor: Tensor, spec: TensorSpec)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    if !same_spec(tensor.spec, spec) || tensor.quantized == is_f32(spec.dtype) {
+        Fail::raise(TensorError::SchemaMismatch);
+    }
+    if is_f32(spec.dtype) {
+        if tensor.values.len() != elements(spec) {
+            Fail::raise(TensorError::SchemaMismatch);
+        }
+        for i in 0..tensor.values.len() {
+            let _ = finite(tensor.values[i]);
+        }
+    } else {
+        if tensor.bytes.len() != bytes_of(spec) {
+            Fail::raise(TensorError::SchemaMismatch);
+        }
+        for b in u64_zero()..tensor.bytes.len() / Q4_BLOCK_BYTES {
+            let at = b * Q4_BLOCK_BYTES;
+            let _ = finite(decode_fp16(tensor.bytes.as_slice().read_u16_le(at)));
+        }
+    }
+}
+
+impl Plan {
+    pub fn stats(in self) -> PlanStats {
+        self.stats
+    }
+
+    pub fn output_spec(in self) -> TensorSpec eff [Fail[RuntimeError]] {
+        self.nodes[self.output].spec
+    }
+
+    // Checks every binding before the first kernel runs.
+    fn check_bindings(in self, in bound: Bindings)
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if bound.count() != self.schema.specs.len() {
+            Fail::raise(TensorError::SchemaMismatch);
+        }
+        let order = sorted_names(in self.schema.names);
+        for k in 0..order.len() {
+            let entry = order[k];
+            let name = self.schema.names.copy_at(entry);
+            let at = bound.find(in name.as_slice());
+            match bound.tensors.try_get(at) {
+                Some(tensor) => check_tensor(in tensor, self.schema.specs[entry]),
+                None => {}
+            }
+        }
+    }
+
+    // The position of the binding for schema entry `entry`.
+    fn slot(in self, in bound: Bindings, entry: u64) -> u64
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let name = self.schema.names.copy_at(entry);
+        bound.find(in name.as_slice())
+    }
+
+    // The value of one node from the values of the nodes before it.
+    fn evaluate(
+        in self,
+        node: Node,
+        in bound: Bindings,
+        in values: ChunkSeq[ChunkSeq[f32]],
+    ) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let mut result = ChunkSeq::new[f32]();
+        match node.kind {
+            OpInput => {
+                let at = self.slot(in bound, node.weight);
+                match bound.tensors.try_get(at) {
+                    Some(t) => {
+                        result = copy_values(in t.values.as_slice());
+                    }
+                    None => {}
+                }
+            }
+            OpRmsNorm => {
+                let at = self.slot(in bound, node.weight);
+                match values.try_get(node.x) {
+                    Some(x) => match bound.tensors.try_get(at) {
+                        Some(w) => {
+                            result = norm_vector(
+                                in x.as_slice(),
+                                in w.values.as_slice(),
+                                node.epsilon,
+                            );
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+            OpResidual => {
+                match values.try_get(node.x) {
+                    Some(a) => match values.try_get(node.y) {
+                        Some(b) => {
+                            result = sum_vector(in a.as_slice(), in b.as_slice());
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+            OpQ4MatVec => {
+                let at = self.slot(in bound, node.matrix);
+                let spec = self.schema.specs[node.matrix];
+                let none = ChunkSeq::new[f32]();
+                match values.try_get(node.x) {
+                    Some(x) => match bound.tensors.try_get(at) {
+                        Some(m) => {
+                            result = q4_product(
+                                in m.bytes.as_slice(),
+                                spec.d0,
+                                spec.d1,
+                                in x.as_slice(),
+                                in none.as_slice(),
+                                0.0,
+                                false,
+                            );
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+            OpFused => {
+                let at = self.slot(in bound, node.matrix);
+                let weight_at = self.slot(in bound, node.weight);
+                let spec = self.schema.specs[node.matrix];
+                match values.try_get(node.x) {
+                    Some(x) => match bound.tensors.try_get(at) {
+                        Some(m) => match bound.tensors.try_get(weight_at) {
+                            Some(w) => {
+                                let inverse = rms_inverse(in x.as_slice(), node.epsilon);
+                                result = q4_product(
+                                    in m.bytes.as_slice(),
+                                    spec.d0,
+                                    spec.d1,
+                                    in x.as_slice(),
+                                    in w.values.as_slice(),
+                                    inverse,
+                                    true,
+                                );
+                            }
+                            None => {}
+                        },
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+        }
+        result
+    }
+
+    // Runs the plan on `bound`, which must hold exactly the schema's tensors.
+    pub fn execute(in self, in bound: Bindings) -> ChunkSeq[f32]
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        self.check_bindings(in bound);
+        let mut values = ChunkSeq::new[ChunkSeq[f32]]();
+        for i in u64_zero()..self.nodes.len() {
+            let mut result = ChunkSeq::new[f32]();
+            if self.reachable[i] == 1 {
+                result = self.evaluate(self.nodes[i], in bound, in values);
+            }
+            values.push(sink result);
+        }
+        let mut output = ChunkSeq::new[f32]();
+        match values.try_get(self.output) {
+            Some(v) => {
+                output = copy_values(in v.as_slice());
+            }
+            None => {}
+        }
+        output
+    }
+}

@@ -143,6 +143,14 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "spans_package",
+            directory = "vesper/spans",
+            deps = [
+                "//crates/vesper-beacon-arrow:port_package",
+                "//crates/vesper-beacon:port_package",
+            ],
+        ),
+        struct(
             name = "values_package",
             directory = "vesper/values",
             deps = [

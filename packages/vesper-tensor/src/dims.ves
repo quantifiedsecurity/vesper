@@ -1,0 +1,578 @@
+// A bounded arena of dimension expressions: constants, named symbols and
+// products. Products are put in normal form (a coefficient and the sorted
+// unbound symbols) only in the algebra of non-negative integers, never for
+// floating-point data. Equality is conservative: nothing is cancelled and no
+// binding is inferred, so an unresolved comparison becomes an obligation that
+// `discharge` checks once every symbol is bound.
+use self::error::{
+    TensorError,
+    LIMIT_DIMENSION_CONFIGURATION,
+    LIMIT_DIMENSION_NODES_DEPTH,
+    LIMIT_MATMUL_OUTPUT,
+    LIMIT_SYMBOL_FACTORS,
+    SHAPE_BLOCK_ALIGNMENT,
+    SHAPE_CONTRACTION_MISMATCH,
+    SHAPE_INVALID_GQA_RATIO,
+    SHAPE_QUERY_HEAD_OUT_OF_BOUNDS,
+    SHAPE_ZERO_BLOCK_SIZE,
+    SHAPE_ZERO_DIMENSION,
+};
+use self::gguf::{Strings, sorted_names, strings};
+use self::identity::{fresh_identity, valid_name};
+use self::num::u64_zero;
+use self::shape::{
+    BOUND_VALUE,
+    BOUND_WORDS,
+    NODE_CONSTANT,
+    NODE_PRODUCT,
+    NODE_SYMBOL,
+    NODE_WORDS,
+    NORMALIZE_OK,
+    NORMALIZE_OVERFLOW,
+    RESULT_COEFFICIENT,
+    RESULT_COUNT,
+    RESULT_HEADER_WORDS,
+    WORK_WORDS_PER_NODE,
+    gqa_ratio,
+    normalize,
+};
+
+// The hard ceilings on an arena's budgets, which keep caller budgets from
+// enabling unbounded tree work.
+pub const CEILING_DIM_NODES: u64 = 4096;
+pub const CEILING_DIM_DEPTH: u64 = 128;
+pub const CEILING_DIM_FACTORS: u64 = 128;
+// The node table module shape reads: a kind, then the constant, the symbol's
+// index, or the two factor nodes.
+// The scratch module shape asks for.
+const STACK_WORDS_PER_NODE: u64 = 3;
+const STACK_SLACK_WORDS: u64 = 4;
+
+pub copy struct DimId {
+    pub index: u64,
+    pub owner: u64,
+}
+
+pub struct Dimensions {
+    owner: u64,
+    nodes: ChunkSeq[u64],
+    depths: ChunkSeq[u64],
+    // The symbol names, by symbol index.
+    names: Strings,
+    max_nodes: u64,
+    max_depth: u64,
+    max_factors: u64,
+}
+
+// Values for symbols, by name.
+pub struct Environment {
+    names: Strings,
+    values: ChunkSeq[u64],
+}
+
+pub fn environment() -> Environment {
+    Environment { names: strings(), values: ChunkSeq::new[u64]() }
+}
+
+impl Environment {
+    // Binds `name` to `value`, replacing an earlier binding.
+    pub fn bind(inout self, in name: Slice[u8], value: u64)
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        for i in u64_zero()..self.values.len() {
+            if self.names.eq_at(i, in name) {
+                self.values.set(i, value);
+                return;
+            }
+        }
+        self.names.add(in name);
+        self.values.push(value);
+    }
+
+    pub fn get(in self, in name: Slice[u8]) -> Option[u64]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        for i in u64_zero()..self.values.len() {
+            if self.names.eq_at(i, in name) {
+                return Some(self.values[i]);
+            }
+        }
+        None
+    }
+}
+
+// A normal form: the coefficient times the symbols, which are listed by symbol
+// index in name order with their multiplicity.
+pub struct CanonicalDim {
+    pub coefficient: u64,
+    pub symbols: ChunkSeq[u64],
+}
+
+impl CanonicalDim {
+    pub fn resolved(in self) -> Option[u64] {
+        if self.symbols.len() == 0 {
+            Some(self.coefficient)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn same_canonical(in a: CanonicalDim, in b: CanonicalDim) -> bool eff [Fail[RuntimeError]] {
+    if a.coefficient != b.coefficient || a.symbols.len() != b.symbols.len() {
+        return false;
+    }
+    for i in 0..a.symbols.len() {
+        if a.symbols[i] != b.symbols[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub copy enum ObligationKind {
+    // `a == b`.
+    MustEqual,
+    // `a > 0`.
+    MustBePositive,
+    // `a` is a multiple of `block`.
+    MustDivide,
+    // `a` query heads split evenly over `b` K/V heads.
+    MustBeGqaRatio,
+    // `a` fits `u64`: even canonically equal products may overflow once bound.
+    MustFit,
+    // `a * b` fits `u64`.
+    ProductMustFit,
+}
+
+pub copy struct Obligation {
+    pub kind: ObligationKind,
+    pub a: DimId,
+    pub b: DimId,
+    pub block: u64,
+}
+
+fn obligation(kind: ObligationKind, a: DimId, b: DimId, block: u64) -> Obligation {
+    Obligation { kind, a, b, block }
+}
+
+pub struct CheckedShape {
+    pub obligations: ChunkSeq[Obligation],
+    // Every predicate, proven ones too: the environment at discharge may
+    // differ from the planning one.
+    checks: ChunkSeq[Obligation],
+}
+
+fn checked_shape() -> CheckedShape {
+    CheckedShape { obligations: ChunkSeq::new[Obligation](), checks: ChunkSeq::new[Obligation]() }
+}
+
+pub copy struct MatmulShape {
+    pub m: u64,
+    pub n: u64,
+}
+
+// The four axes of `[m, left_k] x [right_k, n]`.
+pub copy struct MatmulAxes {
+    pub m: DimId,
+    pub left_k: DimId,
+    pub right_k: DimId,
+    pub n: DimId,
+}
+
+impl CheckedShape {
+    // Whether every predicate was resolved under the planning environment.
+    pub fn is_resolved(in self) -> bool {
+        self.obligations.len() == 0
+    }
+
+    // Rechecks every predicate against `env`, with the arena the shape was
+    // planned in. It fails closed while a symbol is unbound.
+    pub fn discharge(in self, in dims: Dimensions, in env: Environment)
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        for i in 0..self.checks.len() {
+            let o = self.checks[i];
+            dims.check(o, in env);
+        }
+    }
+}
+
+pub fn new_dimensions(max_nodes: u64, max_depth: u64, max_factors: u64) -> Dimensions
+    eff [Ffi[TensorHost], Fail[RuntimeError], Fail[TensorError]] {
+    if max_nodes == 0
+        || max_nodes > CEILING_DIM_NODES
+        || max_depth == 0
+        || max_depth > CEILING_DIM_DEPTH
+        || max_factors == 0
+        || max_factors > CEILING_DIM_FACTORS
+    {
+        Fail::raise(TensorError::LimitExceeded(LIMIT_DIMENSION_CONFIGURATION));
+    }
+    Dimensions {
+        owner: fresh_identity(),
+        nodes: ChunkSeq::new[u64](),
+        depths: ChunkSeq::new[u64](),
+        names: strings(),
+        max_nodes,
+        max_depth,
+        max_factors,
+    }
+}
+
+impl Dimensions {
+    fn insert(inout self, kind: u64, x: u64, y: u64, depth: u64) -> DimId
+        eff [Fail[RuntimeError], Fail[TensorError]] {
+        if self.depths.len() >= self.max_nodes || depth > self.max_depth {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_DIMENSION_NODES_DEPTH));
+        }
+        let index = self.depths.len();
+        self.nodes.push(kind);
+        self.nodes.push(x);
+        self.nodes.push(y);
+        self.depths.push(depth);
+        DimId { index, owner: self.owner }
+    }
+
+    fn check_id(in self, id: DimId) eff [Fail[TensorError]] {
+        if id.owner != self.owner || id.index >= self.depths.len() {
+            Fail::raise(TensorError::ForeignHandle);
+        }
+    }
+
+    pub fn constant(inout self, value: u64) -> DimId eff [Fail[RuntimeError], Fail[TensorError]] {
+        self.insert(NODE_CONSTANT, value, 0, 1)
+    }
+
+    pub fn symbol(inout self, in name: Slice[u8]) -> DimId
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if !valid_name(in name) {
+            Fail::raise(TensorError::BadName);
+        }
+        let mut index = self.names.count();
+        for i in u64_zero()..self.names.count() {
+            if self.names.eq_at(i, in name) {
+                index = i;
+                break;
+            }
+        }
+        let id = self.insert(NODE_SYMBOL, index, 0, 1);
+        if index == self.names.count() {
+            self.names.add(in name);
+        }
+        id
+    }
+
+    pub fn multiply(inout self, a: DimId, b: DimId) -> DimId
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        self.check_id(a);
+        self.check_id(b);
+        let left = self.depths[a.index];
+        let right = self.depths[b.index];
+        let depth = if left > right { left } else { right };
+        self.insert(NODE_PRODUCT, a.index, b.index, depth + 1)
+    }
+
+    // The name of a symbol a `CanonicalDim` lists.
+    pub fn symbol_name(in self, symbol: u64) -> ChunkSeq[u8]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        self.names.copy_at(symbol)
+    }
+
+    // The normal form of `id` with the bound symbols substituted.
+    pub fn normalize(in self, id: DimId, in env: Environment) -> CanonicalDim
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        self.check_id(id);
+        let symbols = self.names.count();
+        let nodes = id.index + 1;
+        let by_rank = sorted_names(in self.names);
+        let mut bound = ChunkSeq::with_capacity[u64](BOUND_WORDS * symbols);
+        bound.resize(BOUND_WORDS * symbols, 0);
+        let mut ranks = ChunkSeq::with_capacity[u64](symbols);
+        ranks.resize(symbols, 0);
+        for rank in u64_zero()..symbols {
+            let symbol = by_rank[rank];
+            ranks.set(symbol, rank);
+            let name = self.names.copy_at(symbol);
+            match env.get(in name.as_slice()) {
+                Some(value) => {
+                    bound.set(BOUND_WORDS * symbol, 1);
+                    bound.set(BOUND_WORDS * symbol + BOUND_VALUE, value);
+                }
+                None => {}
+            }
+        }
+        let work_words = WORK_WORDS_PER_NODE * nodes;
+        let stack_words = STACK_WORDS_PER_NODE * nodes + STACK_SLACK_WORDS;
+        let out_words = RESULT_HEADER_WORDS + self.max_factors;
+        let mut work = ChunkSeq::with_capacity[u64](work_words);
+        work.resize(work_words, 0);
+        let mut order = ChunkSeq::with_capacity[u64](nodes);
+        order.resize(nodes, 0);
+        let mut stack = ChunkSeq::with_capacity[u64](stack_words);
+        stack.resize(stack_words, 0);
+        let mut r#out = ChunkSeq::with_capacity[u64](out_words);
+        r#out.resize(out_words, 0);
+        let node_words = NODE_WORDS * nodes;
+        let code = normalize(
+            in self.nodes[0..node_words],
+            id.index,
+            in bound.as_slice(),
+            in ranks.as_slice(),
+            self.max_factors,
+            inout work[0..work_words],
+            inout order[0..nodes],
+            inout stack[0..stack_words],
+            inout r#out[0..out_words],
+        );
+        if code == NORMALIZE_OVERFLOW {
+            Fail::raise(TensorError::ArithmeticOverflow);
+        }
+        if code != NORMALIZE_OK {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_SYMBOL_FACTORS));
+        }
+        let count = r#out[(RESULT_COUNT)];
+        let mut factors = ChunkSeq::with_capacity[u64](count);
+        for i in u64_zero()..count {
+            let at = RESULT_HEADER_WORDS + i;
+            let rank = r#out[at];
+            factors.push(by_rank[rank]);
+        }
+        CanonicalDim { coefficient: r#out[(RESULT_COEFFICIENT)], symbols: factors }
+    }
+
+    // The value of `id`, every symbol of which must be bound.
+    pub fn value(in self, id: DimId, in env: Environment) -> u64
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let form = self.normalize(id, in env);
+        match form.resolved() {
+            Some(v) => v,
+            None => Fail::raise(TensorError::Unresolved),
+        }
+    }
+
+    // The value of `id` when every symbol of it is bound.
+    fn known(in self, id: DimId, in env: Environment) -> Option[u64]
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let form = self.normalize(id, in env);
+        form.resolved()
+    }
+
+    fn check(in self, o: Obligation, in env: Environment)
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        match o.kind {
+            MustEqual => {
+                let a = self.value(o.a, in env);
+                let b = self.value(o.b, in env);
+                if a != b {
+                    Fail::raise(TensorError::BadShape(SHAPE_CONTRACTION_MISMATCH));
+                }
+            }
+            MustBePositive => {
+                if self.value(o.a, in env) == 0 {
+                    Fail::raise(TensorError::BadShape(SHAPE_ZERO_DIMENSION));
+                }
+            }
+            MustDivide => {
+                if o.block == 0 || self.value(o.a, in env) % o.block != 0 {
+                    Fail::raise(TensorError::BadShape(SHAPE_BLOCK_ALIGNMENT));
+                }
+            }
+            MustBeGqaRatio => {
+                let query = self.value(o.a, in env);
+                let kv = self.value(o.b, in env);
+                check_gqa(query, kv);
+            }
+            MustFit => {
+                let _ = self.value(o.a, in env);
+            }
+            ProductMustFit => {
+                let a = self.value(o.a, in env);
+                let b = self.value(o.b, in env);
+                check_product(a, b);
+            }
+        }
+    }
+
+    // Plans `a == b`.
+    pub fn unify(in self, a: DimId, b: DimId, in env: Environment) -> CheckedShape
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let mut result = checked_shape();
+        self.add_equal(a, b, in env, inout result);
+        result
+    }
+
+    fn add_equal(in self, a: DimId, b: DimId, in env: Environment, inout result: CheckedShape)
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let left = self.normalize(a, in env);
+        let right = self.normalize(b, in env);
+        result.checks.push(obligation(ObligationKind::MustEqual, a, b, 0));
+        if left.symbols.len() == 0 && right.symbols.len() == 0 {
+            if left.coefficient != right.coefficient {
+                Fail::raise(TensorError::BadShape(SHAPE_CONTRACTION_MISMATCH));
+            }
+        } else if same_canonical(in left, in right) {
+            result.obligations.push(obligation(ObligationKind::MustFit, a, a, 0));
+            result.obligations.push(obligation(ObligationKind::MustFit, b, b, 0));
+        } else {
+            result.obligations.push(obligation(ObligationKind::MustEqual, a, b, 0));
+        }
+    }
+
+    fn add_positive(in self, id: DimId, in env: Environment, inout result: CheckedShape)
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let check = obligation(ObligationKind::MustBePositive, id, id, 0);
+        result.checks.push(check);
+        match self.known(id, in env) {
+            Some(n) => {
+                if n == 0 {
+                    Fail::raise(TensorError::BadShape(SHAPE_ZERO_DIMENSION));
+                }
+            }
+            None => result.obligations.push(check),
+        }
+    }
+
+    fn add_divisible(
+        in self,
+        id: DimId,
+        block: u64,
+        in env: Environment,
+        inout result: CheckedShape,
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if block == 0 {
+            Fail::raise(TensorError::BadShape(SHAPE_ZERO_BLOCK_SIZE));
+        }
+        let check = obligation(ObligationKind::MustDivide, id, id, block);
+        result.checks.push(check);
+        match self.known(id, in env) {
+            Some(n) => {
+                if n % block != 0 {
+                    Fail::raise(TensorError::BadShape(SHAPE_BLOCK_ALIGNMENT));
+                }
+            }
+            None => result.obligations.push(check),
+        }
+    }
+
+    fn add_product(in self, a: DimId, b: DimId, in env: Environment, inout result: CheckedShape)
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let check = obligation(ObligationKind::ProductMustFit, a, b, 0);
+        result.checks.push(check);
+        let left = self.known(a, in env);
+        let right = self.known(b, in env);
+        let mut pending = true;
+        match left {
+            Some(x) => match right {
+                Some(y) => {
+                    check_product(x, y);
+                    pending = false;
+                }
+                None => {}
+            },
+            None => {}
+        }
+        if pending {
+            result.obligations.push(check);
+        }
+    }
+
+    // Checks `[m, k] x [k, n]`. Every axis is positive, `block` divides the
+    // contracted one, and the element products fit `u64`.
+    pub fn matmul(
+        in self,
+        axes: MatmulAxes,
+        block: Option[u64],
+        in env: Environment,
+    ) -> CheckedShape eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let mut result = self.unify(axes.left_k, axes.right_k, in env);
+        self.add_positive(axes.m, in env, inout result);
+        self.add_positive(axes.left_k, in env, inout result);
+        self.add_positive(axes.right_k, in env, inout result);
+        self.add_positive(axes.n, in env, inout result);
+        match block {
+            Some(size) => self.add_divisible(axes.left_k, size, in env, inout result),
+            None => {}
+        }
+        self.add_product(axes.m, axes.left_k, in env, inout result);
+        self.add_product(axes.right_k, axes.n, in env, inout result);
+        self.add_product(axes.m, axes.n, in env, inout result);
+        result
+    }
+
+    // `matmul` with every symbol bound and at most `max_elements` outputs.
+    pub fn resolved_matmul(
+        in self,
+        axes: MatmulAxes,
+        block: Option[u64],
+        in env: Environment,
+        max_elements: u64,
+    ) -> MatmulShape eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let shape = self.matmul(axes, block, in env);
+        shape.discharge(in self, in env);
+        let m = self.value(axes.m, in env);
+        let n = self.value(axes.n, in env);
+        if check_product(m, n) > max_elements {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_MATMUL_OUTPUT));
+        }
+        MatmulShape { m, n }
+    }
+
+    // Grouped-query attention with a rotary embedding over `width` elements.
+    pub fn gqa_rope(
+        in self,
+        query: DimId,
+        kv: DimId,
+        width: DimId,
+        in env: Environment,
+    ) -> CheckedShape eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let mut result = checked_shape();
+        result.checks.push(obligation(ObligationKind::MustBeGqaRatio, query, kv, 0));
+        self.add_positive(query, in env, inout result);
+        self.add_positive(kv, in env, inout result);
+        self.add_positive(width, in env, inout result);
+        self.add_divisible(width, 2, in env, inout result);
+        let queries = self.known(query, in env);
+        let keys = self.known(kv, in env);
+        let mut pending = true;
+        match queries {
+            Some(q) => match keys {
+                Some(k) => {
+                    check_gqa(q, k);
+                    pending = false;
+                }
+                None => {}
+            },
+            None => {}
+        }
+        if pending {
+            result.obligations.push(obligation(ObligationKind::MustBeGqaRatio, query, kv, 0));
+        }
+        result
+    }
+}
+
+// `a * b`, which must fit `u64`.
+fn check_product(a: u64, b: u64) -> u64 eff [Fail[TensorError]] {
+    match checked_mul_u64(a, b) {
+        Option::Some(product) => product,
+        Option::None => Fail::raise(TensorError::ArithmeticOverflow),
+    }
+}
+
+// The query heads per K/V head.
+pub fn check_gqa(query_heads: u64, kv_heads: u64) -> u64
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    let group = gqa_ratio(query_heads, kv_heads);
+    if group == 0 {
+        Fail::raise(TensorError::BadShape(SHAPE_INVALID_GQA_RATIO));
+    }
+    group
+}
+
+// The K/V head that query head `query_index` attends with.
+pub fn gqa_kv_head(query_heads: u64, kv_heads: u64, query_index: u64) -> u64
+    eff [Fail[RuntimeError], Fail[TensorError]] {
+    let group = check_gqa(query_heads, kv_heads);
+    if query_index >= query_heads {
+        Fail::raise(TensorError::BadShape(SHAPE_QUERY_HEAD_OUT_OF_BOUNDS));
+    }
+    query_index / group
+}

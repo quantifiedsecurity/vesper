@@ -1,0 +1,664 @@
+// gguf-py, safetensors and ml_dtypes against this package: the metadata and tensors of
+// fixtures/interop.gguf, their decoded values, the quantizers' bytes and the FP8 codes.
+use self::files::{repository_file};
+use @vesper-std/fs::IoError;
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::gguf::{Gguf, MetaValue, parse};
+use @vesper/tensor::matrix::{
+    Matrix,
+    WeightFormat,
+    block_elements,
+    format_code,
+    matrix_f32,
+    matrix_from_bytes,
+    row_bytes,
+};
+use @vesper/tensor::num::encode_fp16;
+use @vesper/tensor::ocp::{e8m0_half, fp8_decode, fp8_encode};
+use @vesper/tensor::rows::dequantize_q4_0;
+use @vesper/tensor::safetensors_file::{Dtype, SafeTensors, dtype_code, read_safetensors};
+use @vesper/tensor::store::{
+    GGML_BF16,
+    GGML_F16,
+    GGML_F32,
+    GGML_MXFP4,
+    GGML_Q4_0,
+    GGML_Q4_K,
+    GGML_Q8_0,
+};
+use self::support::{ACCEPTED, TRAPPED, check, error_word, floats_of, same_bytes, same_floats};
+
+const INTEROP_PATH: Str = "/packages/vesper-tensor/fixtures/interop.gguf";
+const EXPECTED_PATH: Str = "/packages/vesper-tensor/fixtures/interop-expected.safetensors";
+const Q4_K_BYTES: u64 = 144;
+const Q4_0_BYTES: u64 = 18;
+const FP8_CODES: u64 = 256;
+const AS_DTYPE_BYTES: u64 = 16;
+const WORD_NOT_FINITE: u64 = 9000;
+const WORD_WHOLE_BLOCKS: u64 = 5006;
+const WORD_SCALE_ONLY_FP8: u64 = 5120;
+const WORD_MATRIX_BYTES: u64 = 5119;
+const WORD_BLOCK_ALIGNMENT: u64 = 13000;
+const LCG_MULTIPLIER: u64 = 6364136223846793005;
+const LCG_INCREMENT: u64 = 1442695040888963407;
+const UNIT_STEPS: f32 = 16777216.0;
+const UNIT_SHIFT: u64 = 40;
+const E4M3_LARGEST: u8 = 126;
+const E4M3_LARGEST_NEGATIVE: u8 = 254;
+const E5M2_LARGEST: u8 = 123;
+const E5M2_INFINITY_CODE: u8 = 124;
+
+fn nothing() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+
+fn zeros(n: u64) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _i in 0..n {
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn name_of(a: Str, b: Str) -> ChunkSeq[u8] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in a.as_bytes());
+    name.extend(in b.as_bytes());
+    name
+}
+
+// The payload of the safetensors tensor `name`, and its dtype code; empty when it is absent.
+fn tensor_bytes(in st: SafeTensors, in file: Slice[u8], in name: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let found = st.find(in name.as_slice());
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match found {
+        Some(i) => match st.tensors.try_get(i) {
+            Some(t) => bytes.extend(in file[t.offset..t.offset + t.len]),
+            None => {}
+        },
+        None => {}
+    }
+    bytes
+}
+
+fn dtype_of(in st: SafeTensors, in name: ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError]] {
+    match st.find(in name.as_slice()) {
+        Some(i) => match st.tensors.try_get(i) {
+            Some(t) => dtype_code(t.dtype),
+            None => TRAPPED,
+        },
+        None => TRAPPED,
+    }
+}
+
+fn values_of(in st: SafeTensors, in file: Slice[u8], prefix: Str, name: Str) -> ChunkSeq[f32]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let title = name_of(prefix, name);
+    let bytes = tensor_bytes(in st, in file, in title);
+    floats_of(in bytes.as_slice())
+}
+
+fn key_index(in gguf: Gguf, key: Str) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    match gguf.metadata.find(in key.as_bytes()) {
+        Some(i) => i,
+        None => TRAPPED,
+    }
+}
+
+fn string_at(in gguf: Gguf, key: Str, text: Str) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    match gguf.metadata.values.try_get(key_index(in gguf, key)) {
+        Some(v) => match v {
+            MetaString(s) => s.as_slice().eq(in text.as_bytes()),
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn scalar_at(in gguf: Gguf, key: Str, kind: u64) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    match gguf.metadata.values.try_get(key_index(in gguf, key)) {
+        Some(v) => match v {
+            MetaU32(x) => if kind == 4 { widen_u64(x) } else { TRAPPED },
+            MetaI32(x) => if kind == 5 { wrapping_u64(x) } else { TRAPPED },
+            MetaF32(x) => if kind == 6 {
+                widen_u64(to_bits_f32(x))
+            } else {
+                TRAPPED
+            },
+            MetaBool(x) => if kind == 7 && x { 1 } else { TRAPPED },
+            MetaU64(x) => if kind == 10 { x } else { TRAPPED },
+            _ => TRAPPED,
+        },
+        None => TRAPPED,
+    }
+}
+
+fn strings_match(in gguf: Gguf) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    match gguf.metadata.values.try_get(key_index(in gguf, "interop.strings")) {
+        Some(v) => match v {
+            MetaStrings(items) => {
+                let mut same = items.count() == 3;
+                if same {
+                    if !items.eq_at(0, in "a".as_bytes()) {
+                        same = false;
+                    }
+                    if !items.eq_at(1, in "▁b".as_bytes()) {
+                        same = false;
+                    }
+                    if !items.eq_at(2, in "<0x0A>".as_bytes()) {
+                        same = false;
+                    }
+                }
+                same
+            }
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn integers_match(in gguf: Gguf) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    match gguf.metadata.values.try_get(key_index(in gguf, "interop.ints")) {
+        Some(v) => match v {
+            MetaWords(_, items) =>
+                items.len() == 3 && items[0] == 1 && items[1] == 2 && items[2] == 3,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn tensor_is(in gguf: Gguf, at: u64, name: Str, ty: u64) -> bool {
+    match gguf.tensors.try_get(at) {
+        Some(t) => t.name.as_slice().eq(in name.as_bytes()) && t.ty == ty,
+        None => false,
+    }
+}
+
+fn metadata_parses(in file: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let gguf = parse(in file);
+    let mut failed = check(gguf.version() == 3 && gguf.alignment() == 32, "version");
+    failed = failed +% check(string_at(in gguf, "general.architecture", "interop"), "string");
+    failed = failed +% check(string_at(in gguf, "interop.string", "héllo ▁world"), "UTF-8");
+    failed = failed +% check(scalar_at(in gguf, "interop.u32", 4) == 4000000000, "u32");
+    failed = failed +% check(scalar_at(in gguf, "interop.i32", 5) == 18446744073709551609, "i32");
+    failed = failed +% check(scalar_at(in gguf, "interop.f32", 6) == 1042284544, "f32");
+    failed = failed +% check(scalar_at(in gguf, "interop.bool", 7) == 1, "bool");
+    failed = failed +% check(scalar_at(in gguf, "interop.u64", 10) == 1099511627776, "u64");
+    failed = failed +% check(strings_match(in gguf), "string array");
+    failed = failed +% check(integers_match(in gguf), "integer array");
+    failed
+        +% check(
+            gguf.tensors.len() == 8
+                && tensor_is(in gguf, 0, "f32", GGML_F32)
+                && tensor_is(in gguf, 1, "vec", GGML_F32)
+                && tensor_is(in gguf, 2, "f16", GGML_F16)
+                && tensor_is(in gguf, 3, "bf16", GGML_BF16)
+                && tensor_is(in gguf, 4, "q8_0", GGML_Q8_0)
+                && tensor_is(in gguf, 5, "q4_0", GGML_Q4_0)
+                && tensor_is(in gguf, 6, "mxfp4", GGML_MXFP4)
+                && tensor_is(in gguf, 7, "q4_k", GGML_Q4_K),
+            "tensor names and types",
+        )
+}
+
+// The whole matrix and its last row decode as gguf-py does.
+fn dequantizes(
+    in gguf: Gguf,
+    in file: Slice[u8],
+    in st: SafeTensors,
+    in expected: Slice[u8],
+    name: Str,
+) -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let matrix = gguf.matrix(in file, in name.as_bytes());
+    let ours = matrix.to_f32(in file);
+    let theirs = values_of(in st, in expected, "dequant.", name);
+    let mut failed = check(same_floats(in ours.as_slice(), in theirs.as_slice()), name);
+    let cols = matrix.cols();
+    let mut row: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    row.resize(cols, 0.0);
+    matrix.dequantize_row(in file, matrix.rows() - 1, inout row[0..cols]);
+    let from = (matrix.rows() - 1) * cols;
+    failed +% check(same_floats(in row.as_slice(), in ours[from..from + cols]), "one row")
+}
+
+fn every_tensor_dequantizes(in file: Slice[u8], in expected: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let gguf = parse(in file);
+    let st = read_safetensors(in expected);
+    let mut failed = dequantizes(in gguf, in file, in st, in expected, "f32");
+    failed = failed +% dequantizes(in gguf, in file, in st, in expected, "f16");
+    failed = failed +% dequantizes(in gguf, in file, in st, in expected, "bf16");
+    failed = failed +% dequantizes(in gguf, in file, in st, in expected, "q8_0");
+    failed = failed +% dequantizes(in gguf, in file, in st, in expected, "q4_0");
+    failed = failed +% dequantizes(in gguf, in file, in st, in expected, "mxfp4");
+    failed = failed +% dequantizes(in gguf, in file, in st, in expected, "q4_k");
+    let vector = gguf.vector(in file, in "vec".as_bytes());
+    let theirs = values_of(in st, in expected, "dequant.", "vec");
+    failed = failed +% check(same_floats(in vector.as_slice(), in theirs.as_slice()), "vector");
+    let mx = gguf.matrix(in file, in "mxfp4".as_bytes());
+    let k = gguf.matrix(in file, in "q4_k".as_bytes());
+    failed
+        +% check(
+            format_code(mx.format()) == format_code(WeightFormat::WeightMxfp4)
+                && format_code(k.format()) == format_code(WeightFormat::WeightQ4K),
+            "block formats",
+        )
+}
+
+fn quantizes_to(
+    in st: SafeTensors,
+    in expected: Slice[u8],
+    name: Str,
+    format: WeightFormat,
+    cols: u64,
+) -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let source = values_of(in st, in expected, "source.", name);
+    let rows = source.len() / cols;
+    let none = nothing();
+    let plain = matrix_f32(rows, cols, in source.as_slice());
+    let small = plain.quantize(in none.as_slice(), format);
+    let ours = small.raw_bytes(in none.as_slice());
+    let title = name_of("bytes.", name);
+    let theirs = tensor_bytes(in st, in expected, in title);
+    check(same_bytes(in ours.as_slice(), in theirs.as_slice()), name)
+}
+
+fn quantizers_match(in expected: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let st = read_safetensors(in expected);
+    quantizes_to(in st, in expected, "q8_0", WeightFormat::WeightQ8, 64)
+        +% quantizes_to(in st, in expected, "q4_0", WeightFormat::WeightQ4, 64)
+        +% quantizes_to(in st, in expected, "mxfp4", WeightFormat::WeightMxfp4, 64)
+        +% quantizes_to(in st, in expected, "bf16", WeightFormat::WeightBf16, 8)
+}
+
+// Every code decodes as ml_dtypes does, and every input encodes to its code.
+fn fp8_matches(
+    in st: SafeTensors,
+    in expected: Slice[u8],
+    e5m2: bool,
+    decoded: Str,
+    inputs: Str,
+    encoded: Str,
+    as_dtype: Str,
+    dtype: Dtype,
+) -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let table = values_of(in st, in expected, "", decoded);
+    let mut ok = table.len() == FP8_CODES;
+    let mut code: u8 = 0;
+    for i in 0..FP8_CODES {
+        let ours = fp8_decode(e5m2, code);
+        let theirs = table[i];
+        let both_nan = theirs != theirs && ours != ours;
+        if !both_nan && to_bits_f32(ours) != to_bits_f32(theirs) {
+            ok = false;
+        }
+        code = code +% 1;
+    }
+    let mut failed = check(ok, decoded);
+    let samples = values_of(in st, in expected, "", inputs);
+    let title = name_of("", encoded);
+    let codes = tensor_bytes(in st, in expected, in title);
+    let mut agree = samples.len() > 2000 && codes.len() == samples.len();
+    if agree {
+        for i in 0..samples.len() {
+            if fp8_encode(e5m2, samples[i]) != codes[i] {
+                agree = false;
+            }
+        }
+    }
+    failed = failed +% check(agree, encoded);
+    // A tensor that safetensors itself stored with the FP8 dtype.
+    let stored_name = name_of("", as_dtype);
+    let stored = tensor_bytes(in st, in expected, in stored_name);
+    failed
+        +% check(
+            dtype_of(in st, in stored_name) == dtype_code(dtype)
+                && same_bytes(in stored.as_slice(), in codes[0..AS_DTYPE_BYTES]),
+            as_dtype,
+        )
+}
+
+fn fp8_codes_match(in expected: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let st = read_safetensors(in expected);
+    let mut failed = fp8_matches(
+        in st,
+        in expected,
+        false,
+        "fp8.e4m3.decoded",
+        "fp8.e4m3.inputs",
+        "fp8.e4m3.encoded",
+        "fp8.e4m3.as_dtype",
+        Dtype::DtF8E4M3,
+    );
+    failed = failed
+        +% fp8_matches(
+            in st,
+            in expected,
+            true,
+            "fp8.e5m2.decoded",
+            "fp8.e5m2.inputs",
+            "fp8.e5m2.encoded",
+            "fp8.e5m2.as_dtype",
+            Dtype::DtF8E5M2,
+        );
+    let infinity = from_bits_f32(2139095040);
+    let not_a_number = from_bits_f32(2143289344);
+    let back = fp8_decode(false, fp8_encode(false, not_a_number));
+    failed
+        +% check(
+            fp8_encode(false, 1000000.0) == E4M3_LARGEST
+                && fp8_encode(false, 0.0 - 1000000.0) == E4M3_LARGEST_NEGATIVE
+                && fp8_encode(true, infinity) == E5M2_LARGEST
+                && back != back,
+            "FP8 saturation",
+        )
+}
+
+// The word building a matrix of `format` over `bytes` is refused with.
+fn bytes_word(
+    format: WeightFormat,
+    rows: u64,
+    cols: u64,
+    sink bytes: ChunkSeq[u8],
+    scale: f32,
+) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _matrix = matrix_from_bytes(format, rows, cols, sink bytes, scale);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn quantize_word(cols: u64, format: WeightFormat) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let mut values: ChunkSeq[f32] = ChunkSeq::new[f32]();
+                values.resize(cols, 0.0);
+                let none = nothing();
+                let plain = matrix_f32(1, cols, in values.as_slice());
+                let _small = plain.quantize(in none.as_slice(), format);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+// Q4_K keeps each value of a 32-element sub-block within half a step of its range.
+fn q4_k_reconstructs() -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut seed: u64 = 7;
+    let mut data: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    for i in 0..2048 {
+        seed = seed *% LCG_MULTIPLIER +% LCG_INCREMENT;
+        let unit = nearest_f32(wrapping_u32(bit_shr(seed, UNIT_SHIFT))) / UNIT_STEPS * 2.0 - 1.0;
+        data.push(unit * nearest_f32(wrapping_u32(i % 7 + 1)));
+    }
+    let none = nothing();
+    let plain = matrix_f32(4, 512, in data.as_slice());
+    let small = plain.quantize(in none.as_slice(), WeightFormat::WeightQ4K);
+    let mut failed = check(small.payload_bytes() == 4 * 2 * Q4_K_BYTES, "Q4_K size");
+    let back = small.to_f32(in none.as_slice());
+    let mut ok = back.len() == data.len();
+    for block in 0..64 {
+        let mut lo: f32 = 0.0;
+        let mut hi = data[block * 32];
+        for i in block * 32..block * 32 + 32 {
+            let x = data[i];
+            if x < lo {
+                lo = x;
+            }
+            if x > hi {
+                hi = x;
+            }
+        }
+        // Half a quantization step plus the 6-bit scale and offset rounding.
+        let step = (hi - lo) / 15.0;
+        let allowed = 0.5 * step + 0.06 * (hi - lo) + 0.001;
+        for i in block * 32..block * 32 + 32 {
+            let gap = data[i] - back[i];
+            if gap > allowed || 0.0 - gap > allowed {
+                ok = false;
+            }
+        }
+    }
+    failed = failed +% check(ok, "Q4_K reconstruction");
+    failed = failed
+        +% check(
+            quantize_word(32, WeightFormat::WeightQ4K) == WORD_WHOLE_BLOCKS,
+            "Q4_K whole blocks",
+        );
+    let mut bad = small.raw_bytes(in none.as_slice());
+    bad.set(0, 0);
+    bad.set(1, 124);
+    failed
+        +% check(
+            bytes_word(WeightFormat::WeightQ4K, 4, 512, sink bad, 1.0) == WORD_NOT_FINITE,
+            "Q4_K infinite scale",
+        )
+}
+
+fn e2m1_magnitudes() -> ChunkSeq[f32] {
+    let mut values: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    values.push(0.0);
+    values.push(0.5);
+    values.push(1.0);
+    values.push(1.5);
+    values.push(2.0);
+    values.push(3.0);
+    values.push(4.0);
+    values.push(6.0);
+    values
+}
+
+// MXFP4 represents E2M1 values times a power of two exactly.
+fn mxfp4_round_trips() -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let magnitudes = e2m1_magnitudes();
+    let mut exact: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    for i in 0..32 {
+        let value = magnitudes[i % 8];
+        let minus: f32 = 0.0 - 1.0;
+        let signed = if i % 3 == 0 { value * minus } else { value };
+        exact.push(signed);
+    }
+    let none = nothing();
+    let plain = matrix_f32(1, 32, in exact.as_slice());
+    let small = plain.quantize(in none.as_slice(), WeightFormat::WeightMxfp4);
+    let bytes = small.raw_bytes(in none.as_slice());
+    // The amax is 6: floor(log2) - 2 + 127.
+    let mut failed = check(bytes[0] == 127, "MXFP4 scale");
+    let back = small.to_f32(in none.as_slice());
+    let mut ok = back.len() == exact.len();
+    if ok {
+        for i in 0..back.len() {
+            if to_bits_f32(back[i]) != to_bits_f32(exact[i] + 0.0) {
+                ok = false;
+            }
+        }
+    }
+    failed = failed +% check(ok, "MXFP4 round trip");
+    let mut nan = small.raw_bytes(in none.as_slice());
+    nan.set(0, 255);
+    failed = failed
+        +% check(
+            bytes_word(WeightFormat::WeightMxfp4, 1, 32, sink nan, 1.0) == WORD_NOT_FINITE,
+            "MXFP4 NaN scale",
+        );
+    failed
+        +% check(
+            to_bits_f32(e8m0_half(0)) == 2097152
+                && to_bits_f32(e8m0_half(1)) == 4194304
+                && to_bits_f32(e8m0_half(254)) == 2122317824,
+            "E8M0 scales",
+        )
+}
+
+fn fp8_round_trip(format: WeightFormat, relative: f32) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut data: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    let mut value: f32 = 0.0 - 40.0;
+    for _i in 0..96 {
+        data.push(value * 0.37);
+        value = value + 1.0;
+    }
+    let none = nothing();
+    let plain = matrix_f32(3, 32, in data.as_slice());
+    let small = plain.quantize(in none.as_slice(), format);
+    let back = small.to_f32(in none.as_slice());
+    let mut ok = back.len() == data.len();
+    if ok {
+        for i in 0..back.len() {
+            let a = data[i];
+            let magnitude = if a < 0.0 { 0.0 - a } else { a };
+            let gap = a - back[i];
+            let allowed = relative * magnitude + 0.000001 * small.scale();
+            if gap > allowed || 0.0 - gap > allowed {
+                ok = false;
+            }
+        }
+    }
+    let mut failed = check(ok, "FP8 round trip");
+    let mut nan = small.raw_bytes(in none.as_slice());
+    nan.set(5, 127);
+    failed = failed
+        +% check(bytes_word(format, 3, 32, sink nan, 1.0) == WORD_NOT_FINITE, "FP8 NaN code");
+    let infinity = from_bits_f32(2139095040);
+    let not_a_number = from_bits_f32(2143289344);
+    let negative: f32 = 0.0 - 1.0;
+    let mut scales: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    scales.push(0.0);
+    scales.push(negative);
+    scales.push(not_a_number);
+    scales.push(infinity);
+    let mut refused = true;
+    for at in 0..scales.len() {
+        let scale = scales[at];
+        let bytes = small.raw_bytes(in none.as_slice());
+        if bytes_word(format, 3, 32, sink bytes, scale) != WORD_NOT_FINITE {
+            refused = false;
+        }
+    }
+    failed +% check(refused, "FP8 scales")
+}
+
+fn fp8_rejections() -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let relative_e4m3: f32 = 0.0625;
+    let relative_e5m2: f32 = 0.125;
+    let mut failed = fp8_round_trip(WeightFormat::WeightE4M3, relative_e4m3);
+    failed = failed +% fp8_round_trip(WeightFormat::WeightE5M2, relative_e5m2);
+    failed = failed
+        +% check(
+            bytes_word(WeightFormat::WeightQ8, 1, 32, zeros(34), 2.0) == WORD_SCALE_ONLY_FP8,
+            "a scale outside FP8",
+        );
+    let infinite = fp8_decode(true, E5M2_INFINITY_CODE);
+    failed +% check(infinite - infinite != infinite - infinite, "E5M2 infinity code")
+}
+
+fn misaligned(format: WeightFormat) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let cols = block_elements(format) + 1;
+    check(
+        bytes_word(format, 1, cols, zeros(1024), 1.0) == WORD_BLOCK_ALIGNMENT + cols,
+        "misaligned row",
+    )
+}
+
+fn wrong_length(format: WeightFormat) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let cols = block_elements(format);
+    let n = row_bytes(format, cols);
+    check(bytes_word(format, 2, cols, zeros(n), 1.0) == WORD_MATRIX_BYTES, "short payload")
+        +% check(bytes_word(format, 2, cols, zeros(2 * n), 1.0) == ACCEPTED, "two rows")
+}
+
+// The Q4_0 block decoder agrees with the matrix decoder.
+fn q4_0_layout() -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut block = zeros(Q4_0_BYTES);
+    let half = encode_fp16(0.5);
+    block.set(0, wrapping_u8(half));
+    block.set(1, wrapping_u8(half >> 8));
+    block.set(2, 159);
+    let mut words: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    words.resize(32, 0);
+    dequantize_q4_0(in block.as_slice(), inout words[0..32], 0);
+    let none = nothing();
+    let matrix = matrix_from_bytes(WeightFormat::WeightQ4, 1, 32, sink block, 1.0);
+    let ours = matrix.to_f32(in none.as_slice());
+    let mut ok = ours.len() == 32;
+    if ok {
+        for i in 0..32 {
+            if to_bits_f32(ours[i]) != words[i] {
+                ok = false;
+            }
+        }
+    }
+    check(ok, "Q4_0 block layout")
+}
+
+fn layout_rejections() -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed = misaligned(WeightFormat::WeightQ8) +% misaligned(WeightFormat::WeightQ4);
+    failed = failed +% misaligned(WeightFormat::WeightQ4K);
+    failed = failed +% misaligned(WeightFormat::WeightMxfp4);
+    failed = failed +% wrong_length(WeightFormat::WeightF32);
+    failed = failed +% wrong_length(WeightFormat::WeightF16);
+    failed = failed +% wrong_length(WeightFormat::WeightBf16);
+    failed = failed +% wrong_length(WeightFormat::WeightE4M3);
+    failed = failed +% wrong_length(WeightFormat::WeightQ4K);
+    failed +% q4_0_layout()
+}
+
+pub fn interop_checks() -> u64
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError]
+    ] {
+    let interop = repository_file(INTEROP_PATH);
+    let expected = repository_file(EXPECTED_PATH);
+    let file = interop.as_slice();
+    let answers = expected.as_slice();
+    let mut failed = metadata_parses(in file);
+    failed = failed +% every_tensor_dequantizes(in file, in answers);
+    failed = failed +% quantizers_match(in answers);
+    failed = failed +% fp8_codes_match(in answers);
+    failed = failed +% q4_k_reconstructs();
+    failed = failed +% mxfp4_round_trips();
+    failed = failed +% fp8_rejections();
+    failed +% layout_rejections()
+}

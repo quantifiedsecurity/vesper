@@ -2429,17 +2429,29 @@ fn match_borrows_write_with_buffers(
         return false;
     }
     field_chain(in ck, scrutinee, inout held);
+    // The field place written whole, as an `inout` argument or an
+    // assignment target.
+    let mut place = NONE32;
     for i in 0..ck.exs.len() {
-        if ck.ex_kind(wrapping_u32(i)) != E_CALL {
+        let kind = ck.ex_kind(wrapping_u32(i));
+        if kind != E_CALL && kind != E_FIELD {
             continue;
         }
         let x = ck.ex(wrapping_u32(i));
-        if x.kind == E_CALL && x.start == wr.start && x.end == wr.end {
-            let callee = ck.ex(x.x);
-            if callee.kind == E_FIELD {
-                field_chain(in ck, callee.x, inout written);
-            }
+        if x.start != wr.start || x.end != wr.end {
+            continue;
         }
+        if kind == E_FIELD {
+            place = wrapping_u32(i);
+            continue;
+        }
+        let callee = ck.ex(x.x);
+        if callee.kind == E_FIELD {
+            field_chain(in ck, callee.x, inout written);
+        }
+    }
+    if written.is_empty() && place != NONE32 {
+        field_chain(in ck, place, inout written);
     }
     held.is_empty() || written.is_empty() || paths_overlap(in held, in written)
 }
@@ -4555,8 +4567,9 @@ fn bound_in_loop_of(in ck: Ck, e: u32, at: u64) -> bool {
 fn reach_bound(in ck: Ck, e: u32, end: u64) -> u64 {
     let moved = ck.ex(e);
     let mut bound = end;
-    let mut block = NONE32;
-    let mut width = NONE64;
+    // The smallest loop around the move: control leaving a block inside it
+    // goes on in the loop, so a `return` outside the loop bounds nothing.
+    let mut barrier = NONE64;
     let mut next = ck.next_enclosing(0, moved.start, moved.end);
     loop {
         if next >= ck.exs.len() {
@@ -4574,59 +4587,100 @@ fn reach_bound(in ck: Ck, e: u32, end: u64) -> u64 {
         if x.kind == E_RETURN && x.end < bound {
             bound = x.end;
         }
+        // The bounds of a `for` are evaluated once, before its body repeats.
+        let in_body = x.kind != E_FOR || within_body(in ck, x, moved);
+        if in_body && (x.kind == E_LOOP || x.kind == E_FOR) && x.end -% x.start < barrier {
+            barrier = x.end -% x.start;
+        }
+    }
+    // The blocks around the move, innermost first: control runs from each
+    // into the statements after it in the next one.
+    let mut inner: u64 = 0;
+    loop {
+        let block = enclosing_block(in ck, e, inner, barrier);
+        if block == NONE32 {
+            return bound;
+        }
+        let blk = ck.ex(block);
+        inner = blk.end -% blk.start;
+        let leaves = block_leaves_after(in ck, e, block);
+        if leaves != NONE64 {
+            return if leaves < bound { leaves } else { bound };
+        }
+    }
+}
+
+// The smallest block around `e` wider than `inner` and narrower than
+// `barrier`.
+fn enclosing_block(in ck: Ck, e: u32, inner: u64, barrier: u64) -> u32 {
+    let moved = ck.ex(e);
+    let mut block = NONE32;
+    let mut width = barrier;
+    let mut next = ck.next_enclosing(0, moved.start, moved.end);
+    loop {
+        if next >= ck.exs.len() {
+            break;
+        }
+        let i = next;
+        next = ck.next_enclosing(i +% 1, moved.start, moved.end);
+        let x = ck.ex(wrapping_u32(i));
+        if x.start > moved.start || x.end < moved.end || wrapping_u32(i) == e {
+            continue;
+        }
         let span = x.end -% x.start;
-        if x.kind == E_BLOCK && span < width {
+        if x.kind == E_BLOCK && span > inner && span < width {
             width = span;
             block = wrapping_u32(i);
         }
     }
-    if block == NONE32 {
-        return bound;
-    }
+    block
+}
+
+// Where control leaves `block` for good after the move `e`: the end of a
+// later `return`, or the start of a `continue` or `break` that leaves the
+// iteration or loop the moved binding is bound in. `NONE64` when the block
+// can run to its end.
+fn block_leaves_after(in ck: Ck, e: u32, block: u32) -> u64 {
+    let moved = ck.ex(e);
     let blk = ck.ex(block);
     let count = widen_u64(blk.n);
     let mut at = NONE64;
     for j in 0..count {
         let stmt = match ck.stmts.try_get(widen_u64(blk.a) +% j) {
             Option::Some(x) => x,
-            Option::None => return bound,
+            Option::None => return NONE64,
         };
         let v = ck.ex(stmt.value);
         if v.start <= moved.start && moved.end <= v.end {
             at = j;
         }
     }
+    // The move is in the block's tail: nothing in the block runs after it.
     if at == NONE64 {
-        return bound;
+        return NONE64;
     }
     for j in (at +% 1)..count {
         let stmt = match ck.stmts.try_get(widen_u64(blk.a) +% j) {
             Option::Some(x) => x,
-            Option::None => return bound,
+            Option::None => return NONE64,
         };
         let v = ck.ex(stmt.value);
         if v.kind == E_RETURN {
-            if v.end < bound {
-                bound = v.end;
-            }
-            return bound;
+            return v.end;
         }
-        // A `continue` or `break` after the move leaves the iteration or loop
-        // the binding is bound in: nothing past it can see the moved value.
+        // Nothing past a `continue` or `break` of the binding's own loop can
+        // see the moved value.
         if (v.kind == E_CONTINUE || v.kind == E_BREAK) && bound_in_loop_of(in ck, e, v.start) {
-            if v.start < bound {
-                bound = v.start;
-            }
-            return bound;
+            return v.start;
         }
     }
     if blk.x != NONE32 {
         let tail = ck.ex(blk.x);
-        if tail.kind == E_RETURN && tail.end < bound {
-            bound = tail.end;
+        if tail.kind == E_RETURN {
+            return tail.end;
         }
     }
-    bound
+    NONE64
 }
 
 // The conflicts of a move other than a later access of the binding: an

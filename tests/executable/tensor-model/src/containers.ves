@@ -1,0 +1,916 @@
+// Malformed, ambiguous, truncated and over-limit GGUF and safetensors inputs are typed
+// errors, never traps; a memory-mapped file parses exactly like the same bytes in memory.
+use self::files::{repository_file, repository_name};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/mapfile::{MapOutcome, map_file, unmap_file};
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::gguf::{
+    Gguf,
+    GgufTensor,
+    MetaValue,
+    Metadata,
+    TensorData,
+    metadata,
+    parse,
+    strings,
+    write,
+};
+use @vesper/tensor::safetensors_file::{
+    Dtype,
+    SafeTensors,
+    StData,
+    StMetadata,
+    read_safetensors,
+    st_metadata,
+    write_safetensors,
+};
+use @vesper/tensor::store::{GGML_F32, GGML_Q8_0, VT_UINT32};
+use @vesper/tensor::weights::read_weight_file;
+use self::support::{ACCEPTED, TRAPPED, append_le, check, copy_of, error_word, put_le};
+use self::synthetic::next_random;
+
+const INTEROP_PATH: Str = "/packages/vesper-tensor/fixtures/interop.gguf";
+const EXPECTED_PATH: Str = "/packages/vesper-tensor/fixtures/interop-expected.safetensors";
+
+// Error words are `kind * 1000 + code`; see support.ves.
+const WORD_NOT_GGUF: u64 = 11012;
+const WORD_GGUF_VERSION: u64 = 14013;
+const WORD_TENSOR_LIMIT: u64 = 1014;
+const WORD_METADATA_LIMIT: u64 = 1015;
+const WORD_DUPLICATE_KEY: u64 = 11023;
+const WORD_DUPLICATE_TENSOR: u64 = 11026;
+const WORD_OVERLAPPING: u64 = 11029;
+const WORD_MISALIGNED: u64 = 11027;
+const WORD_OUTSIDE_FILE: u64 = 11028;
+const WORD_UNSUPPORTED_TYPE: u64 = 14008;
+const WORD_MISSING_TENSOR: u64 = 8000;
+const WORD_BLOCK_ALIGNMENT: u64 = 13033;
+const WORD_TRUNCATED_ARRAY: u64 = 11021;
+const WORD_BAD_ALIGNMENT: u64 = 11032;
+const WORD_TENSOR_BYTES: u64 = 5033;
+const WORD_NOT_FINITE: u64 = 9000;
+const WORD_IO_STAT: u64 = 15102;
+const WORD_ST_TRAILING: u64 = 11145;
+const WORD_ST_BYTE_LENGTH: u64 = 11143;
+const WORD_ST_TILING: u64 = 11144;
+const WORD_ST_DUPLICATE_KEY: u64 = 11049;
+const WORD_ST_DTYPE: u64 = 14126;
+const WORD_ST_UNKNOWN_FIELD: u64 = 11137;
+const WORD_ST_OFFSETS: u64 = 11142;
+const WORD_OVERFLOW: u64 = 2000;
+const WORD_ST_METADATA_VALUE: u64 = 11135;
+const WORD_ST_NOT_OBJECT: u64 = 11132;
+const WORD_ST_FRACTION: u64 = 14052;
+const WORD_ST_HEADER_LIMIT: u64 = 1130;
+const WORD_ST_NOT_WEIGHTS: u64 = 14127;
+const WORD_ST_NOT_MATRIX: u64 = 5146;
+
+const CORRUPTIONS: u64 = 3000;
+const GGUF_SEED: u64 = 24301;
+const ST_SEED: u64 = 65261;
+const MOST_EDITS: u64 = 4;
+const ST_PREFIX_LIMIT: u64 = 4096;
+const ST_LENGTH_BYTES: u64 = 8;
+const Q6_K: u64 = 14;
+const UNKNOWN_TYPE: u64 = 99;
+const UNSUPPORTED_VERSION: u64 = 1;
+const HUGE_ARRAY: u64 = 8388608;
+const HUGE_HEADER: u64 = 200000000;
+const FAR_OFFSET: u64 = 1099511627776;
+
+// The first position of `needle` in `bytes`, or their length.
+fn find_bytes(in bytes: Slice[u8], in needle: Slice[u8]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if needle.len() > bytes.len() {
+        return bytes.len();
+    }
+    for at in 0..(bytes.len() - needle.len() + 1) {
+        if bytes[at..at + needle.len()].eq(in needle) {
+            return at;
+        }
+    }
+    bytes.len()
+}
+
+fn chunk_u64(a: u64) -> ChunkSeq[u64] {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(a);
+    words
+}
+
+fn chunk_u64s(a: u64, b: u64) -> ChunkSeq[u64] {
+    let mut words: ChunkSeq[u64] = chunk_u64(a);
+    words.push(b);
+    words
+}
+
+fn name_of(text: Str) -> ChunkSeq[u8] {
+    let mut bytes_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes_out.extend(in text.as_bytes());
+    bytes_out
+}
+
+fn zeros(n: u64) -> ChunkSeq[u8] {
+    let mut bytes_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _i in 0..n {
+        bytes_out.push(0);
+    }
+    bytes_out
+}
+
+fn f32_data(in values: Slice[f32]) -> ChunkSeq[u8] eff [Fail[RuntimeError]] {
+    let mut bytes_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..values.len() {
+        append_le(inout bytes_out, widen_u64(to_bits_f32(values[i])), 4);
+    }
+    bytes_out
+}
+
+fn tensor_data(
+    name: Str,
+    sink dims: ChunkSeq[u64],
+    ty: u64,
+    sink bytes: ChunkSeq[u8],
+) -> TensorData {
+    let title: ChunkSeq[u8] = name_of(name);
+    TensorData { name: title, dims: dims, ty: ty, bytes: bytes }
+}
+
+fn no_tensors() -> ChunkSeq[TensorData] {
+    ChunkSeq::new[TensorData]()
+}
+
+// The GGUF file of `entries` and `tensors`; empty when the writer refuses them.
+fn written(in entries: Metadata, in tensors: ChunkSeq[TensorData]) -> ChunkSeq[u8] {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                write(in entries, in tensors)
+            } with {
+                return v => v,
+                raise(_, _) => ChunkSeq::new[u8]()
+            }
+        } with {
+            return v => v,
+            raise(_, _) => ChunkSeq::new[u8]()
+        }
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8]()
+    }
+}
+
+// The word the writer refuses `entries` and `tensors` with.
+fn write_word(in entries: Metadata, in tensors: ChunkSeq[TensorData]) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _bytes = write(in entries, in tensors);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+// The word `parse` refuses `file` with.
+fn gguf_word(in file: Slice[u8]) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _g = parse(in file);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+// The word `read_safetensors` refuses `file` with.
+fn st_word(in file: Slice[u8]) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let _st = read_safetensors(in file);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+// The word reading tensor `name` of `file` as a matrix is refused with.
+fn matrix_word(in file: Slice[u8], in name: Slice[u8]) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let g = parse(in file);
+                let _m = g.matrix(in file, in name);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn vector_word(in file: Slice[u8], in name: Slice[u8]) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let g = parse(in file);
+                let _v = g.vector(in file, in name);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn st_matrix_word(in file: Slice[u8], in name: Slice[u8]) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let st = read_safetensors(in file);
+                let _m = st.matrix(in file, in name);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn st_vector_word(in file: Slice[u8], in name: Slice[u8]) -> u64 {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let st = read_safetensors(in file);
+                let _v = st.vector(in file, in name);
+                ACCEPTED
+            } with {
+                return v => v,
+                raise(_, _) => TRAPPED
+            }
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+// The names of the tensors of `file`, or none when it does not parse.
+fn gguf_names(in file: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let g = parse(in file);
+                let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+                for i in 0..g.tensors.len() {
+                    match g.tensors.try_get(i) {
+                        Some(t) => names.push(copy_of(in t.name.as_slice())),
+                        None => {}
+                    }
+                }
+                names
+            } with {
+                return v => v,
+                raise(_, _) => ChunkSeq::new[ChunkSeq[u8]]()
+            }
+        } with {
+            return v => v,
+            raise(_, _) => ChunkSeq::new[ChunkSeq[u8]]()
+        }
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[ChunkSeq[u8]]()
+    }
+}
+
+fn st_names(in file: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let st = read_safetensors(in file);
+                let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+                for i in 0..st.tensors.len() {
+                    match st.tensors.try_get(i) {
+                        Some(t) => names.push(copy_of(in t.name.as_slice())),
+                        None => {}
+                    }
+                }
+                names
+            } with {
+                return v => v,
+                raise(_, _) => ChunkSeq::new[ChunkSeq[u8]]()
+            }
+        } with {
+            return v => v,
+            raise(_, _) => ChunkSeq::new[ChunkSeq[u8]]()
+        }
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[ChunkSeq[u8]]()
+    }
+}
+
+fn small_gguf() -> ChunkSeq[u8] eff [Fail[RuntimeError]] {
+    let mut entries: Metadata = metadata();
+    let architecture: ChunkSeq[u8] = name_of("t");
+    entries.add(in "general.architecture".as_bytes(), MetaValue::MetaString(architecture));
+    let words: ChunkSeq[u64] = chunk_u64s(1, 2);
+    entries.add(in "a".as_bytes(), MetaValue::MetaWords(VT_UINT32, words));
+    let mut x: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut value: f32 = 0.0;
+    for _i in 0..8 {
+        append_le(inout x, widen_u64(to_bits_f32(value)), 4);
+        value = value + 1.0;
+    }
+    let mut tensors: ChunkSeq[TensorData] = no_tensors();
+    tensors.push(tensor_data("x", chunk_u64s(4, 2), GGML_F32, sink x));
+    tensors.push(tensor_data("y", chunk_u64(32), GGML_Q8_0, zeros(34)));
+    written(in entries, in tensors)
+}
+
+// Every prefix of `bytes` is refused, and random edits either parse, with every tensor
+// readable or refused, or are refused.
+fn gguf_damage(in bytes: ChunkSeq[u8]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut bad: u64 = 0;
+    for n in 0..bytes.len() {
+        let word = gguf_word(in bytes[0..n]);
+        if word == ACCEPTED || word == TRAPPED {
+            bad = bad +% 1;
+        }
+    }
+    let mut failed = check(bad == 0, "every GGUF prefix is refused");
+    let mut trapped: u64 = 0;
+    let mut state = GGUF_SEED;
+    for _round in 0..CORRUPTIONS {
+        let mut copy: ChunkSeq[u8] = copy_of(in bytes.as_slice());
+        let edits = 1 + next_random(inout state) % MOST_EDITS;
+        for _edit in 0..edits {
+            let at = next_random(inout state) % copy.len();
+            let value = wrapping_u8(next_random(inout state));
+            copy.set(at, value);
+        }
+        let word = gguf_word(in copy.as_slice());
+        if word == TRAPPED {
+            trapped = trapped +% 1;
+        }
+        if word == ACCEPTED {
+            let names = gguf_names(in copy.as_slice());
+            for i in 0..names.len() {
+                match names.try_get(i) {
+                    Some(name) => {
+                        if matrix_word(in copy.as_slice(), in name.as_slice()) == TRAPPED {
+                            trapped = trapped +% 1;
+                        }
+                        if vector_word(in copy.as_slice(), in name.as_slice()) == TRAPPED {
+                            trapped = trapped +% 1;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    failed +% check(trapped == 0, "no corrupted GGUF traps")
+}
+
+fn safetensors_damage(in bytes: ChunkSeq[u8]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let prefixes = if bytes.len() < ST_PREFIX_LIMIT {
+        bytes.len()
+    } else {
+        ST_PREFIX_LIMIT
+    };
+    let mut bad: u64 = 0;
+    for n in 0..prefixes {
+        let word = st_word(in bytes[0..n]);
+        if word == ACCEPTED || word == TRAPPED {
+            bad = bad +% 1;
+        }
+    }
+    let mut failed = check(bad == 0, "every safetensors prefix is refused");
+    let header = ST_LENGTH_BYTES + bytes.as_slice().read_u64_le(0);
+    let mut trapped: u64 = 0;
+    let mut state = ST_SEED;
+    for _round in 0..CORRUPTIONS {
+        let mut copy: ChunkSeq[u8] = copy_of(in bytes.as_slice());
+        let at = next_random(inout state) % header;
+        let value = wrapping_u8(next_random(inout state));
+        copy.set(at, value);
+        let word = st_word(in copy.as_slice());
+        if word == TRAPPED {
+            trapped = trapped +% 1;
+        }
+        if word == ACCEPTED {
+            let names = st_names(in copy.as_slice());
+            for i in 0..names.len() {
+                match names.try_get(i) {
+                    Some(name) => {
+                        if st_matrix_word(in copy.as_slice(), in name.as_slice()) == TRAPPED {
+                            trapped = trapped +% 1;
+                        }
+                        if st_vector_word(in copy.as_slice(), in name.as_slice()) == TRAPPED {
+                            trapped = trapped +% 1;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    failed +% check(trapped == 0, "no corrupted safetensors traps")
+}
+
+fn one_value(name: Str) -> TensorData {
+    tensor_data(name, chunk_u64(1), GGML_F32, zeros(4))
+}
+
+fn two_tensors(a: Str, b: Str) -> ChunkSeq[u8] {
+    let mut tensors: ChunkSeq[TensorData] = no_tensors();
+    tensors.push(one_value(a));
+    tensors.push(one_value(b));
+    written(in metadata(), in tensors)
+}
+
+// `bytes` with `width` bytes at `at` holding `value`.
+fn patched(in bytes: ChunkSeq[u8], at: u64, value: u64, width: u64) -> ChunkSeq[u8]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut copy: ChunkSeq[u8] = copy_of(in bytes.as_slice());
+    put_le(inout copy, at, value, width);
+    copy
+}
+
+fn gguf_header_rejections() -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let good = small_gguf();
+    let mut failed = check(gguf_word(in good.as_slice()) == ACCEPTED, "the small GGUF parses");
+    let magic = patched(in good, 0, 88, 1);
+    failed = failed +% check(gguf_word(in magic.as_slice()) == WORD_NOT_GGUF, "magic");
+    let version = patched(in good, 4, UNSUPPORTED_VERSION, 4);
+    failed = failed +% check(gguf_word(in version.as_slice()) == WORD_GGUF_VERSION, "version");
+    let tensors = patched(in good, 8, 18446744073709551615, 8);
+    failed = failed +% check(gguf_word(in tensors.as_slice()) == WORD_TENSOR_LIMIT, "tensor limit");
+    let entries = patched(in good, 16, 18446744073709551615, 8);
+    failed = failed
+        +% check(gguf_word(in entries.as_slice()) == WORD_METADATA_LIMIT, "metadata limit");
+    let mut twice: Metadata = metadata();
+    twice.add(in "k".as_bytes(), MetaValue::MetaU8(1));
+    twice.add(in "k".as_bytes(), MetaValue::MetaU8(2));
+    let keys = written(in twice, in no_tensors());
+    failed = failed +% check(gguf_word(in keys.as_slice()) == WORD_DUPLICATE_KEY, "duplicate key");
+    let names = two_tensors("a", "a");
+    failed +% check(gguf_word(in names.as_slice()) == WORD_DUPLICATE_TENSOR, "duplicate tensor")
+}
+
+// The offset field of the second of the two one-value tensors.
+fn gguf_offset_rejections() -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let two = two_tensors("a", "b");
+    let at = find_bytes(in two.as_slice(), in "b".as_bytes()) + 1 + 4 + 8 + 4;
+    let mut failed = check(two.as_slice().read_u64_le(at) == 32, "second tensor offset");
+    let overlap = patched(in two, at, 0, 8);
+    failed = failed +% check(gguf_word(in overlap.as_slice()) == WORD_OVERLAPPING, "overlap");
+    let skew = patched(in two, at, 4, 8);
+    failed = failed +% check(gguf_word(in skew.as_slice()) == WORD_MISALIGNED, "misaligned");
+    let far = patched(in two, at, FAR_OFFSET, 8);
+    failed = failed +% check(gguf_word(in far.as_slice()) == WORD_OUTSIDE_FILE, "outside file");
+    let unknown = patched(in two, at - 4, UNKNOWN_TYPE, 4);
+    failed +% check(gguf_word(in unknown.as_slice()) == WORD_UNSUPPORTED_TYPE, "unknown type")
+}
+
+fn gguf_content_rejections() -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut blocks: ChunkSeq[TensorData] = no_tensors();
+    blocks.push(tensor_data("q6", chunk_u64s(256, 1), Q6_K, zeros(210)));
+    let q6 = written(in metadata(), in blocks);
+    let mut failed = check(
+        matrix_word(in q6.as_slice(), in "q6".as_bytes()) == WORD_UNSUPPORTED_TYPE,
+        "Q6_K matrix",
+    );
+    failed = failed
+        +% check(
+            matrix_word(in q6.as_slice(), in "zz".as_bytes()) == WORD_MISSING_TENSOR,
+            "missing matrix",
+        );
+
+    // Misaligned quantized rows.
+    let small = small_gguf();
+    let pattern_y: [u8; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 121];
+    let y = find_bytes(in small.as_slice(), in pattern_y[0..9]) + 8;
+    let cols = patched(in small, y + 1 + 4, 33, 8);
+    failed = failed
+        +% check(gguf_word(in cols.as_slice()) == WORD_BLOCK_ALIGNMENT, "block columns");
+
+    // A huge array count in a small file is a truncation error, not an allocation.
+    let pattern_a: [u8; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 97];
+    let a = find_bytes(in small.as_slice(), in pattern_a[0..9]) + 9;
+    let huge = patched(in small, a + 4 + 4, HUGE_ARRAY, 8);
+    failed = failed +% check(gguf_word(in huge.as_slice()) == WORD_TRUNCATED_ARRAY, "huge array");
+
+    // The writer refuses a bad `general.alignment` too, so patch a valid file's value.
+    let mut aligned: Metadata = metadata();
+    aligned.add(in "general.alignment".as_bytes(), MetaValue::MetaU32(32));
+    let file = written(in aligned, in no_tensors());
+    let key = find_bytes(in file.as_slice(), in "general.alignment".as_bytes()) + 17 + 4;
+    let three = patched(in file, key, 3, 4);
+    failed = failed +% check(gguf_word(in three.as_slice()) == WORD_BAD_ALIGNMENT, "alignment");
+
+    let mut short: ChunkSeq[TensorData] = no_tensors();
+    short.push(tensor_data("a", chunk_u64(1), GGML_F32, zeros(3)));
+    failed = failed
+        +% check(write_word(in metadata(), in short) == WORD_TENSOR_BYTES, "writer byte length");
+    let mut scalar: ChunkSeq[TensorData] = no_tensors();
+    scalar.push(tensor_data("z", ChunkSeq::new[u64](), GGML_F32, ChunkSeq::new[u8]()));
+    failed +% check(write_word(in metadata(), in scalar) == WORD_TENSOR_BYTES, "writer rank")
+}
+
+// A safetensors file of `header` followed by `data` zero bytes.
+fn with_header(header: Str, data: u64) -> ChunkSeq[u8] {
+    let mut bytes_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    append_le(inout bytes_out, header.as_bytes().len(), ST_LENGTH_BYTES);
+    bytes_out.extend(in header.as_bytes());
+    for _i in 0..data {
+        bytes_out.push(0);
+    }
+    bytes_out
+}
+
+fn st_case(header: Str, data: u64, word: u64) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let file = with_header(header, data);
+    check(st_word(in file.as_slice()) == word, header)
+}
+
+fn safetensors_header_rejections() -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let ok = with_header("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}  ", 8);
+    let mut failed = check(st_word(in ok.as_slice()) == ACCEPTED, "padded header");
+    failed = failed
+        +% st_case(
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}",
+            9,
+            WORD_ST_TRAILING,
+        );
+    failed = failed
+        +% st_case(
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[0,8]}}",
+            8,
+            WORD_ST_BYTE_LENGTH,
+        );
+    failed = failed
+        +% st_case(
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}",
+            8,
+            WORD_ST_TILING,
+        );
+    failed = failed
+        +% st_case(
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+            4,
+            WORD_ST_TILING,
+        );
+    failed = failed
+        +% st_case(
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}",
+            8,
+            WORD_ST_DUPLICATE_KEY,
+        );
+    failed = failed
+        +% st_case(
+            "{\"a\":{\"dtype\":\"F4\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+            1,
+            WORD_ST_DTYPE,
+        );
+    failed = failed
+        +% st_case(
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"x\":1}}",
+            4,
+            WORD_ST_UNKNOWN_FIELD,
+        );
+    failed = failed
+        +% st_case(
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,4]}}",
+            8,
+            WORD_ST_OFFSETS,
+        );
+    failed = failed
+        +% st_case(
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296,16],\"data_offsets\":[0,4]}}",
+            4,
+            WORD_OVERFLOW,
+        );
+    failed = failed +% st_case("{\"__metadata__\":{\"k\":1}}", 0, WORD_ST_METADATA_VALUE);
+    failed = failed +% st_case("[]", 0, WORD_ST_NOT_OBJECT);
+    failed = failed +% st_case("{\"a\":1.5}", 0, WORD_ST_FRACTION);
+    let mut huge: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    append_le(inout huge, HUGE_HEADER, ST_LENGTH_BYTES);
+    huge.extend(in "{}".as_bytes());
+    failed +% check(st_word(in huge.as_slice()) == WORD_ST_HEADER_LIMIT, "huge header")
+}
+
+fn st_data(name: Str, dtype: Dtype, sink shape: ChunkSeq[u64], sink bytes: ChunkSeq[u8]) -> StData {
+    let title: ChunkSeq[u8] = name_of(name);
+    StData { name: title, dtype: dtype, shape: shape, bytes: bytes }
+}
+
+// The typed safetensors file of the lookup checks; empty when the writer refuses it.
+fn typed_file() -> ChunkSeq[u8] eff [Fail[RuntimeError]] {
+    let ones: [f32; 2] = [1.0, 1.0];
+    let nan: [f32; 1] = [from_bits_f32(2143289344)];
+    let mut tensors: ChunkSeq[StData] = ChunkSeq::new[StData]();
+    tensors.push(st_data("i", Dtype::DtI64, chunk_u64s(1, 1), zeros(8)));
+    tensors.push(st_data("v", Dtype::DtF32, chunk_u64(2), f32_data(in ones[0..2])));
+    tensors.push(st_data("nan", Dtype::DtF32, chunk_u64s(1, 1), f32_data(in nan[0..1])));
+    let mut entries: StMetadata = st_metadata();
+    entries.add(in "format".as_bytes(), in "pt".as_bytes());
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                write_safetensors(in tensors, in entries)
+            } with {
+                return v => v,
+                raise(_, _) => ChunkSeq::new[u8]()
+            }
+        } with {
+            return v => v,
+            raise(_, _) => ChunkSeq::new[u8]()
+        }
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8]()
+    }
+}
+
+// Whether the metadata of `file` is exactly `format = pt` and vector `v` is two ones.
+fn typed_reads(in file: Slice[u8]) -> bool {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let st = read_safetensors(in file);
+                let v = st.vector(in file, in "v".as_bytes());
+                st.metadata.count() == 1
+                    && st.metadata.keys.eq_at(0, in "format".as_bytes())
+                    && st.metadata.values.eq_at(0, in "pt".as_bytes())
+                    && v.len() == 2
+                    && to_bits_f32(v[0]) == to_bits_f32(1.0)
+                    && to_bits_f32(v[1]) == to_bits_f32(1.0)
+            } with {
+                return ok => ok,
+                raise(_, _) => false
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false
+    }
+}
+
+fn safetensors_lookups() -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let file = typed_file();
+    let mut failed = check(typed_reads(in file.as_slice()), "typed metadata and vector");
+    failed = failed
+        +% check(
+            st_matrix_word(in file.as_slice(), in "i".as_bytes()) == WORD_ST_NOT_WEIGHTS,
+            "integer weights",
+        );
+    failed = failed
+        +% check(
+            st_matrix_word(in file.as_slice(), in "v".as_bytes()) == WORD_ST_NOT_MATRIX,
+            "matrix rank",
+        );
+    failed = failed
+        +% check(
+            st_matrix_word(in file.as_slice(), in "nan".as_bytes()) == WORD_NOT_FINITE,
+            "not finite",
+        );
+    failed
+        +% check(
+            st_matrix_word(in file.as_slice(), in "q".as_bytes()) == WORD_MISSING_TENSOR,
+            "missing safetensors tensor",
+        )
+}
+
+// The writer pads tensor data to the alignment its metadata declares.
+fn alignment_case(alignment: u32) -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let three: [f32; 3] = [1.0, 2.0, 3.0];
+    let four: [f32; 1] = [4.0];
+    let mut tensors: ChunkSeq[TensorData] = no_tensors();
+    tensors.push(tensor_data("xxxxxxxx", chunk_u64(3), GGML_F32, f32_data(in three[0..3])));
+    tensors.push(tensor_data("y", chunk_u64(1), GGML_F32, f32_data(in four[0..1])));
+    let mut entries: Metadata = metadata();
+    entries.add(in "general.alignment".as_bytes(), MetaValue::MetaU32(alignment));
+    let file = written(in entries, in tensors);
+    check(padded_reads(in file.as_slice(), widen_u64(alignment)), "writer alignment")
+}
+
+fn padded_reads(in file: Slice[u8], alignment: u64) -> bool {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let g = parse(in file);
+                let x = g.vector(in file, in "xxxxxxxx".as_bytes());
+                let y = g.vector(in file, in "y".as_bytes());
+                g.alignment() == alignment
+                    && x.len() == 3
+                    && to_bits_f32(x[0]) == to_bits_f32(1.0)
+                    && to_bits_f32(x[1]) == to_bits_f32(2.0)
+                    && to_bits_f32(x[2]) == to_bits_f32(3.0)
+                    && y.len() == 1
+                    && to_bits_f32(y[0]) == to_bits_f32(4.0)
+            } with {
+                return ok => ok,
+                raise(_, _) => false
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false
+    }
+}
+
+fn writer_checks() -> u64 eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut failed = alignment_case(1) +% alignment_case(8) +% alignment_case(16);
+    failed = failed +% alignment_case(32) +% alignment_case(64) +% alignment_case(256);
+    let mut zero: Metadata = metadata();
+    zero.add(in "general.alignment".as_bytes(), MetaValue::MetaU32(0));
+    failed = failed +% check(write_word(in zero, in no_tensors()) == WORD_BAD_ALIGNMENT, "zero");
+    let mut odd: Metadata = metadata();
+    odd.add(in "general.alignment".as_bytes(), MetaValue::MetaU32(24));
+    failed = failed +% check(write_word(in odd, in no_tensors()) == WORD_BAD_ALIGNMENT, "24");
+    let mut wide: Metadata = metadata();
+    wide.add(in "general.alignment".as_bytes(), MetaValue::MetaU64(32));
+    failed +% check(write_word(in wide, in no_tensors()) == WORD_BAD_ALIGNMENT, "u64 alignment")
+}
+
+// The matrices of `mapped` and `memory` hold the same values.
+fn same_tensors(in mapped: Slice[u8], in memory: Slice[u8]) -> bool {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[RuntimeError] in {
+                let left = parse(in mapped);
+                let right = parse(in memory);
+                let mut same = left.tensors.len() == right.tensors.len()
+                    && left.metadata.count() == right.metadata.count();
+                for i in 0..left.tensors.len() {
+                    match left.tensors.try_get(i) {
+                        Some(t) => {
+                            if t.dims.len() == 2 {
+                                let a = left.matrix(in mapped, in t.name.as_slice());
+                                let b = right.matrix(in memory, in t.name.as_slice());
+                                let x = a.to_f32(in mapped);
+                                let y = b.to_f32(in memory);
+                                if x.len() != y.len() {
+                                    same = false;
+                                } else {
+                                    for j in 0..x.len() {
+                                        if to_bits_f32(x[j]) != to_bits_f32(y[j]) {
+                                            same = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                same
+            } with {
+                return ok => ok,
+                raise(_, _) => false
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false
+    }
+}
+
+fn missing_file_word() -> u64 eff [Ffi[StdFs]] {
+    handle Fail[TensorError] in {
+        handle Fail[ArithOverflow] in {
+            let _bytes = read_weight_file(in "no-such-weight-file".as_bytes());
+            ACCEPTED
+        } with {
+            return v => v,
+            raise(_, _) => TRAPPED
+        }
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e)
+    }
+}
+
+fn mapped_checks(in path: Slice[u8], in memory: Slice[u8]) -> u64 eff [Ffi[MapFile], Ffi[StdFs]] {
+    let mut failed = check(missing_file_word() == WORD_IO_STAT, "missing weight file");
+    match map_file(in path, ST_PREFIX_LIMIT) {
+        MapOpened(map) => {
+            let n = map.data.len();
+            failed = failed +% check(n == memory.len(), "mapped length");
+            failed = failed
+                +% check(
+                    same_tensors(in map.data[0..n], in memory),
+                    "mapped file parses like memory",
+                );
+            unmap_file(sink map);
+        }
+        MapEmpty => {
+            failed = failed +% check(false, "mapping is empty");
+        }
+        MapNoOpen => {
+            failed = failed +% check(false, "mapping did not open");
+        }
+        MapNoLength => {
+            failed = failed +% check(false, "mapping has no length");
+        }
+        MapTooLarge => {
+            failed = failed +% check(false, "mapping too large");
+        }
+        MapRefused => {
+            failed = failed +% check(false, "mapping refused");
+        }
+    }
+    failed
+}
+
+pub fn container_checks() -> u64
+    eff [
+        Ffi[MapFile],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[ArithOverflow],
+        Fail[RuntimeError]
+    ] {
+    let interop = repository_file(INTEROP_PATH);
+    let expected = repository_file(EXPECTED_PATH);
+    let path: ChunkSeq[u8] = repository_name(INTEROP_PATH);
+    let mut failed = gguf_damage(in interop);
+    failed = failed +% gguf_damage(in small_gguf());
+    failed = failed +% safetensors_damage(in expected);
+    failed = failed +% gguf_header_rejections();
+    failed = failed +% gguf_offset_rejections();
+    failed = failed +% gguf_content_rejections();
+    failed = failed +% safetensors_header_rejections();
+    failed = failed +% safetensors_lookups();
+    failed = failed +% writer_checks();
+    failed +% mapped_checks(in path.as_slice(), in interop.as_slice())
+}

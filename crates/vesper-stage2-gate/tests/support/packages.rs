@@ -1256,6 +1256,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic, tests/executable/kinetic-engines and tests/executable/kinetic-diff (the Rust crate retired)",
     ),
     (
+        "vesper-mapfile",
+        "@vesper/mapfile, a whole file mapped read-only over the operating system's C library, used by tests/executable/tensor-model (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-tensor",
+        "@vesper/tensor, the CPU decoder, weight formats, llama2.c, GGUF and safetensors loaders, tokenizer, sampler and fixed-shape host graph of Vesper Tensor, tested by tests/executable/tensor-host, tensor-kernels, tensor-model and tensor-formats (no Stage 2 object: nothing links it yet)",
+    ),
+    (
         "vesper-ebpf",
         "@vesper/ebpf, the eBPF instruction set, helpers, program descriptions, BTF tables, verifier and interpreter in Vesper, built under Stage 2 as a dependency of @vesper/ebpf-check, @vesper/ebpf-load and @vesper/ebpf-backend; replayed by tests/goldens/ebpf (the Rust crate retired)",
     ),

@@ -5,20 +5,20 @@
 Core Lean 4 only; no `sorry`, no `admit`, no new axioms.
 
 This extends `ChorusQuorum/SessionDuality.lean` (no recursion, plain
-merge) with the two features the Rust projection in
-`crates/vesper-chorus/src/project.rs` has:
+merge) with the two features the projection of @vesper/chorus
+(`project.ves`) has:
 
-* **Recursion**: `loop x g` and `var x` (named binders, as in the Rust
-  `GlobalChor::Rec`/`Var`). A loop whose body has no interaction of the
+* **Recursion**: `loop x g` and `var x` (named binders, as in the source
+  language's `rec` and `continue`). A loop whose body has no interaction of the
   pair and whose only free variable is its own projects to `stop` (the
-  Rust rule for a role absent from a loop that can only repeat or end); a
+  projection's rule for a role absent from a loop that can only repeat or end); a
   body view that is just `var x` projects to `stop`; a body view that does
   not mention `x` drops the binder; otherwise the view is `loop x t`.
 * **Branch merging**: a choice between other roles merges the pair's
   branch views with `merge`. Two receptions (`recv`/`off`) from the peer
   merge into one `off` with the union of their labels, merging the
-  continuations of shared labels: the Rust receive-branch merge
-  (`project.rs`, `merge`, "Receptions from the same peer: union of
+  continuations of shared labels: the receive-branch merge
+  (`project.ves`, `merge`, "Receptions from the same peer: union of
   labels"). A binary view also needs the dual rule: the peer that learns
   the choice (from a third role, whose message the pair view erases) shows
   differing sends, which merge into one `sel`. Identical heads (`loop`
@@ -43,13 +43,13 @@ What is proved, about this model only:
   (`absent_loop_projects_to_stop`); and an unmergeable send/receive
   conflict (`send_receive_conflict_is_undefined`).
 
-These are theorems about the Lean model, not about the Rust code. The
-Rust side is checked by `crates/vesper-chorus/tests/lean.rs`, which
-projects the same choreographies with the Rust projection and checks the
+These are theorems about the Lean model, not about the Vesper code. The
+code is checked by `tests/executable/chorus-display`, which projects the
+same choreographies with @vesper/chorus and checks the
 receive merge and `are_dual`. Differences that remain: binders are
-compared by name (Rust also merges loops up to renaming), payload types
+compared by name (the projection also merges loops up to renaming), payload types
 are not modelled, and branch order in a merged list is first-seen order
-(Rust sorts labels).
+(the projection sorts labels).
 -/
 
 namespace Vesper.ChorusQuorum.RecursiveDuality
@@ -220,8 +220,8 @@ def asSel : L → Option Ls
   | .sel bs => some bs
   | _ => none
 
-/-- Canonical form: a one-branch offer is a receive (as in Rust's
-`LocalType::choice`). -/
+/-- Canonical form: a one-branch offer is a receive (as in the local
+types of @vesper/chorus). -/
 def mkOff : Ls → L
   | .cons l k .nil => .recv l k
   | bs => .off bs
@@ -453,7 +453,7 @@ def touchesBs (a b : Nat) : Bs → Bool
   | .cons _ g r => touches a b g || touchesBs a b r
 end
 
-/-- The view of `loop x` given the view `t` of its body (the Rust rule:
+/-- The view of `loop x` given the view `t` of its body (the projection's rule:
 `continue x` alone ends, an unused binder is dropped). -/
 def loopView (x : Nat) (t : L) : L :=
   if t = .var x then .stop else if mentions x t then .loop x t else t
@@ -715,7 +715,7 @@ theorem send_receive_conflict_is_undefined :
     SessionDual (proj replica client conflict) (proj client replica conflict) = false := by
   decide
 
-/-! ## Axiom audit (checked from Rust: only the standard axioms) -/
+/-! ## Axiom audit (only the standard axioms) -/
 
 #print axioms dual_dual
 #print axioms merge_dual

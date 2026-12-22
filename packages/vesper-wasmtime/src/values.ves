@@ -308,3 +308,78 @@ pub fn set_variant(value: u64, in name: Slice[u8], payload: u64)
     set_name(value +% PAYLOAD, in name);
     write_word(value +% VARIANT_VALUE, payload);
 }
+
+// A handle of a resource the host defines: the host's own number for the
+// resource, the number of its resource type, and whether the handle is an
+// `own` or a `borrow`.
+//
+// A value of kind `Resource` holds an entry in the store. Passing the value to
+// the guest releases it, and so do `take_host_resource` and `drop_resource`.
+// `clear_value` and `delete_values` free only C's memory.
+pub struct HostResource {
+    pub rep: u32,
+    pub ty: u32,
+    pub owned: bool,
+}
+
+// Reads the host resource a value of kind `Resource` holds and releases the
+// handle, which leaves the value `false`. `None`, with the value as it was, for
+// any other value and for a resource the host does not define.
+pub fn take_host_resource(context: u64, value: u64) -> Option[HostResource]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if byte_at(value) != kind_number(in ValueKind::Resource) {
+        return Option::None;
+    }
+    let mut handle = OutWord { value: 0 };
+    let error = Wasmtime::wasmtime_component_resource_any_to_host(
+        context,
+        word_at(value +% PAYLOAD),
+        inout handle,
+    );
+    if error != 0 {
+        Wasmtime::wasmtime_error_delete(error);
+        return Option::None;
+    }
+    let found = HostResource {
+        rep: Wasmtime::wasmtime_component_resource_host_rep(handle.value),
+        ty: Wasmtime::wasmtime_component_resource_host_type(handle.value),
+        owned: Wasmtime::wasmtime_component_resource_host_owned(handle.value) != 0,
+    };
+    Wasmtime::wasmtime_component_resource_host_delete(handle.value);
+    clear_value(value);
+    Option::Some(found)
+}
+
+// Releases the handle a value of kind `Resource` holds without reading it, and
+// makes the value `false`. Does nothing to any other value. Answers the error,
+// 0 on success.
+pub fn drop_resource(context: u64, value: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if byte_at(value) != kind_number(in ValueKind::Resource) {
+        return 0;
+    }
+    let error = Wasmtime::wasmtime_component_resource_any_drop(context, word_at(value +% PAYLOAD));
+    if error == 0 {
+        clear_value(value);
+    }
+    error
+}
+
+// Makes `value` a handle of the host resource. Answers the error, 0 on
+// success.
+pub fn set_host_resource(context: u64, value: u64, in resource: HostResource) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let handle = Wasmtime::wasmtime_component_resource_host_new(
+        if resource.owned { 1 } else { 0 },
+        resource.rep,
+        resource.ty,
+    );
+    let mut any = OutWord { value: 0 };
+    let error = Wasmtime::wasmtime_component_resource_host_to_any(context, handle, inout any);
+    Wasmtime::wasmtime_component_resource_host_delete(handle);
+    if error != 0 {
+        return error;
+    }
+    write_byte(value, kind_number(in ValueKind::Resource));
+    write_word(value +% PAYLOAD, any.value);
+    0
+}

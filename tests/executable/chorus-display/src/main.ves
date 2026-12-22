@@ -1,0 +1,434 @@
+// Replays the golden of the @vesper/chorus front end: each recorded source
+// is parsed, projected, checked for duality and explored again, and the text
+// of the answers must be the recorded one. The hand-written cases cover
+// endpoints that no projection produces, sources too large to record and the
+// projection examples of the Lean models.
+// The exit status is the number of the first failed check, 0 when all pass.
+use @vesper/chorus::{C};
+use @vesper-test/golden::{arg, call, call_count, decode_bytes, index, matches, push_bytes};
+use @vesper/chorus::choreography::{
+    end_local,
+    explore_endpoints,
+    explore_parsed,
+    explored_completed,
+    explored_cut,
+    explored_states,
+    parsed,
+    rejected,
+    role_count,
+    role_index,
+    role_projection,
+    role_text,
+    summary_text,
+    unprojected,
+};
+use @vesper/chorus::display::{
+    check_error_text,
+    explore_error_text,
+    parse_error_text,
+    projection_error_text,
+    render_local,
+};
+use @vesper/chorus::local::{are_dual, l_msg};
+use @vesper/chorus::raft::{APPEND_CHOREOGRAPHY, SNAPSHOT_CHOREOGRAPHY, VOTE_CHOREOGRAPHY};
+use @vesper/chorus::util::{Ascii, GTag, intern_str};
+
+const DECIMAL: u64 = 10;
+// The explorer limits the golden was recorded with.
+const MAX_STATES: u64 = 2000;
+const MAX_QUEUE: u64 = 2;
+// The default limits of the explorer.
+const DEFAULT_STATES: u64 = 200000;
+const DEFAULT_QUEUE: u64 = 4;
+// The fewest recorded sources the golden must still hold (recorded: 345).
+const LEAST_ROWS: u64 = 340;
+
+// The sources built here: one byte past the size limit, the choices that
+// expand past the node limit, the unclosed blocks past the nesting limit,
+// and the messages within and past the depth limit.
+const OVERSIZE: u64 = 1048577;
+const CHOICES: u64 = 40;
+const OPEN_BLOCKS: u64 = 2000;
+const MESSAGES_WITHIN: u64 = 250;
+const MESSAGES_PAST: u64 = 260;
+
+// Choreographies the Lean duality models state, as source.
+const HEARTBEAT_LOOP: Str = "roles Leader, Follower;\nrec Loop { Leader -> Follower {\n    AppendEntries() { Follower -> Leader: Accept(); continue Loop; }\n    Stop() { }\n} }";
+const COMMIT_NOTIFY: Str = "roles Coordinator, Replica, Client;\nCoordinator -> Replica {\n    Commit() { Replica -> Client: Committed(); }\n    Abort() { Replica -> Client: Aborted(); }\n}";
+const STREAMING_LOOP: Str = "roles Coordinator, Replica, Client;\nrec Loop { Coordinator -> Replica {\n    More() { Replica -> Client: Item(); continue Loop; }\n    Fin() { Replica -> Client: Fin(); }\n} }";
+const ABSENT_LOOP: Str = "roles Coordinator, Replica, Client;\nCoordinator -> Client: Done();\nrec Loop { Coordinator -> Replica { Ping() { continue Loop; } Stop() { } } }";
+const CONFLICT: Str = "roles Coordinator, Replica, Client;\nCoordinator -> Replica {\n    Commit() { Replica -> Client: Committed(); }\n    Abort() { Client -> Replica: Aborted(); }\n}";
+
+// The failed check, as the exit status.
+const BAD_ROWS: u64 = 1;
+const BAD_ENDPOINTS: u64 = 2;
+const BAD_LIMITS: u64 = 3;
+const BAD_SIZES: u64 = 4;
+const BAD_MODELS: u64 = 5;
+
+fn add_text(inout o: ChunkSeq[u8], in s: Str) {
+    o.extend(in s.as_bytes());
+}
+
+fn add_number(inout o: ChunkSeq[u8], x: u64) {
+    if x >= DECIMAL {
+        add_number(inout o, x / DECIMAL);
+    }
+    o.push(wrapping_u8(Ascii::Zero +% (x % DECIMAL)));
+}
+
+fn is_text(in got: ChunkSeq[u8], in want: Str) -> bool {
+    let bytes = want.as_bytes();
+    if got.len() != bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if got.try_get(i).unwrap_or(0) != bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn explore_line(inout c: C, inout o: ChunkSeq[u8]) {
+    add_text(inout o, "explore ");
+    if rejected(in c) {
+        explore_error_text(in c, inout o);
+    } else {
+        add_text(inout o, "ok ");
+        add_number(inout o, explored_states(in c));
+        add_text(inout o, " ");
+        add_number(inout o, explored_completed(in c));
+        add_text(inout o, if explored_cut(in c) { " 1" } else { " 0" });
+    }
+    add_text(inout o, "\n");
+}
+
+// Parses `source`, or nothing when it is not UTF-8, which no case is.
+fn parsed_bytes(in source: Slice[u8]) -> C {
+    match String::from_utf8(in source) {
+        Option::Some(text) => parsed(in text),
+        Option::None => parsed(in ""),
+    }
+}
+
+// The recorded report of one source.
+fn report(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    let mut c = parsed_bytes(in source);
+    if rejected(in c) {
+        add_text(inout o, "error ");
+        parse_error_text(in c, inout o);
+        add_text(inout o, "\n");
+        return o;
+    }
+    let n = role_count(in c);
+    add_text(inout o, "roles");
+    for r in 0..n {
+        add_text(inout o, " ");
+        role_text(in c, r, inout o);
+    }
+    add_text(inout o, "\n");
+    let mut locals = ChunkSeq::new[u64]();
+    for r in 0..n {
+        role_text(in c, r, inout o);
+        add_text(inout o, ": ");
+        let l = role_projection(inout c, r);
+        if unprojected(in c) {
+            projection_error_text(in c, inout o);
+        } else {
+            render_local(in c, l, inout o);
+            add_text(inout o, " | ");
+            summary_text(inout c, l, inout o);
+            locals.push(l);
+        }
+        add_text(inout o, "\n");
+    }
+    if locals.len() == n {
+        for i in 0..n {
+            for j in (i +% 1)..n {
+                let x = locals.try_get(i).unwrap_or(0);
+                let y = locals.try_get(j).unwrap_or(0);
+                if are_dual(inout c, i, x, j, y) {
+                    add_text(inout o, "dual ");
+                    role_text(in c, i, inout o);
+                    add_text(inout o, " ");
+                    role_text(in c, j, inout o);
+                    add_text(inout o, "\n");
+                }
+            }
+        }
+    }
+    explore_parsed(inout c, MAX_STATES, MAX_QUEUE);
+    explore_line(inout c, inout o);
+    o
+}
+
+fn golden() -> Str {
+    include_str("data/chorus-display.calls")
+}
+
+fn replay_rows() -> bool {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let rows = call_count(in ix);
+    let mut good = rows >= LEAST_ROWS;
+    for i in 0..rows {
+        let c = call(in ix, i);
+        let (a, b) = arg(in text, in ix, c, 0);
+        let source = decode_bytes(in text[a..b]);
+        let answer = report(in source.as_slice());
+        let mut token = ChunkSeq::new[u8]();
+        push_bytes(inout token, in answer.as_slice());
+        if !matches(in text, in ix, c, true, in token.as_slice()) {
+            good = false;
+        }
+    }
+    good
+}
+
+// The message `label` sent to or received from role `peer`, then `end`.
+fn message(inout c: C, send: bool, peer: u64, in label: Str) -> u64 {
+    let name = intern_str(inout c, label);
+    let payload = intern_str(inout c, "");
+    let end = end_local(in c);
+    l_msg(inout c, send, peer, name, payload, end)
+}
+
+fn explored_is(inout c: C, x: u64, y: u64, in want: Str) -> bool {
+    let mut locals = ChunkSeq::new[u64]();
+    locals.push(x);
+    locals.push(y);
+    explore_endpoints(inout c, in locals.as_slice(), DEFAULT_STATES, DEFAULT_QUEUE);
+    let mut got = ChunkSeq::new[u8]();
+    if rejected(in c) {
+        explore_error_text(in c, inout got);
+    }
+    is_text(in got, want)
+}
+
+// Endpoints written by hand, which skip projection's guarantees.
+fn endpoints() -> bool {
+    let mut c = parsed(in "roles A, B; A -> B: X(); B -> A: Y();");
+    let wait_y = message(inout c, false, 1, "Y");
+    let wait_x = message(inout c, false, 0, "X");
+    let send_z = message(inout c, true, 1, "Z");
+    let end = end_local(in c);
+    let deadlock = explored_is(
+        inout c,
+        wait_y,
+        wait_x,
+        "deadlock: role `A` is blocked at `receive Y from B`; role `B` is blocked at `receive X from A`",
+    );
+    let unexpected = explored_is(
+        inout c,
+        send_z,
+        wait_x,
+        "role `B` expects `X()` from `A` but receives `Z()`",
+    );
+    let orphan = explored_is(inout c, send_z, end, "undelivered messages: A->B.Z");
+    let both = role_index(in c, in "B".as_bytes()) == 1 && role_index(in c, in "Q".as_bytes()) == 2;
+    let _missing = role_projection(inout c, role_count(in c));
+    let mut why = ChunkSeq::new[u8]();
+    if unprojected(in c) {
+        projection_error_text(in c, inout why);
+    }
+    let undeclared = is_text(in why, "role index 2 is not declared");
+    deadlock && unexpected && orphan && both && undeclared
+}
+
+// The state budget, and a tree built without the parser.
+fn limits() -> bool {
+    let mut c = parsed(in "roles A, B; A -> B: X(); B -> A: Y();");
+    explore_parsed(inout c, DEFAULT_STATES, DEFAULT_QUEUE);
+    let whole = !rejected(in c)
+        && explored_states(in c) == 5
+        && explored_completed(in c) == 1
+        && !explored_cut(in c);
+    explore_parsed(inout c, 1, DEFAULT_QUEUE);
+    let mut got = ChunkSeq::new[u8]();
+    if rejected(in c) {
+        explore_error_text(in c, inout got);
+    }
+    let cut = is_text(in got, "state budget exceeded after 2 states");
+    // No roles and the tree `end`.
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
+    words.push(1);
+    words.push(GTag::End);
+    let empty = @vesper/chorus::check_chor(in words.as_slice(), in "".as_bytes());
+    let mut why = ChunkSeq::new[u8]();
+    if rejected(in empty) {
+        check_error_text(in empty, inout why);
+    }
+    whole && cut && is_text(in why, "a choreography needs at least one role")
+}
+
+fn source_error(in source: ChunkSeq[u8], in want: Str) -> bool {
+    let c = parsed_bytes(in source.as_slice());
+    let mut got = ChunkSeq::new[u8]();
+    if rejected(in c) {
+        parse_error_text(in c, inout got);
+    }
+    is_text(in got, want)
+}
+
+fn repeated(in head: Str, in part: Str, count: u64) -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::new[u8]();
+    add_text(inout s, head);
+    for _ in 0..count {
+        add_text(inout s, part);
+    }
+    s
+}
+
+// `count` messages that alternate between the two directions.
+fn alternating(count: u64) -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::new[u8]();
+    add_text(inout s, "roles A, B;\n");
+    for i in 0..count {
+        add_text(
+            inout s,
+            if i % 2 == 0 {
+                "A -> B: Ping(u64);\n"
+            } else {
+                "B -> A: Pong(u64);\n"
+            },
+        );
+    }
+    s
+}
+
+fn sizes() -> bool {
+    let big = repeated("", "x", OVERSIZE);
+    let oversize = source_error(in big, "1:1: source is 1048577 bytes (limit 1048576)");
+    let wide = repeated("roles A, B;\n", "A -> B { L() { } R() { } }\n", CHOICES);
+    let too_large = source_error(in wide, "26:1: choreography expands beyond 100000 nodes");
+    let deep = repeated("roles A, B;\n", "A -> B { L() {", OPEN_BLOCKS);
+    let too_deep = source_error(
+        in deep,
+        "2:463: nesting exceeds 64 braces or 256 sequential steps",
+    );
+    let long = alternating(MESSAGES_PAST);
+    let too_long = source_error(in long, "6:1: nesting exceeds 64 braces or 256 sequential steps");
+    let within_source = alternating(MESSAGES_WITHIN);
+    let within_parsed = parsed_bytes(in within_source.as_slice());
+    let within_ok = !rejected(in within_parsed);
+    oversize && too_large && too_deep && too_long && within_ok
+}
+
+// Whether the first two roles of `source` project to dual local types.
+fn first_two_dual(in source: Str) -> bool {
+    let mut c = parsed(in source);
+    if rejected(in c) {
+        return false;
+    }
+    let a = role_projection(inout c, 0);
+    let b = role_projection(inout c, 1);
+    !unprojected(in c) && are_dual(inout c, 0, a, 1, b)
+}
+
+// Whether role `name` of `source` projects to the local type written `want`.
+fn projects_to(in source: Str, in name: Str, in want: Str) -> bool {
+    let mut c = parsed(in source);
+    if rejected(in c) {
+        return false;
+    }
+    let r = role_index(in c, in name.as_bytes());
+    let l = role_projection(inout c, r);
+    if unprojected(in c) {
+        return false;
+    }
+    let mut got = ChunkSeq::new[u8]();
+    render_local(in c, l, inout got);
+    is_text(in got, want)
+}
+
+fn has_no_projection(in source: Str, in name: Str) -> bool {
+    let mut c = parsed(in source);
+    if rejected(in c) {
+        return false;
+    }
+    let r = role_index(in c, in name.as_bytes());
+    let _ = role_projection(inout c, r);
+    unprojected(in c)
+}
+
+// The projection examples of the Lean models under lean/ChorusQuorum: the
+// modelled exchanges are dual, a loop projects to dual recursive types, a
+// role that is told a choice later offers both labels, a role absent from a
+// loop ends, and a send that conflicts with a receive has no projection.
+// The exchanges the Raft cluster runs project as documented.
+fn documented() -> bool {
+    let vote = projects_to(
+        in VOTE_CHOREOGRAPHY,
+        in "Voter",
+        in "Candidate?RequestVote(VoteReq); select Candidate { Deny(VoteResp): end, Grant(VoteResp): end }",
+    );
+    let follower = projects_to(
+        in APPEND_CHOREOGRAPHY,
+        in "Follower",
+        in "Leader?AppendEntries(AppendBatch); do persist; select Leader { Accept(AppendAck): end, Reject(AppendAck): end }",
+    );
+    let leader = projects_to(
+        in APPEND_CHOREOGRAPHY,
+        in "Leader",
+        in "Follower!AppendEntries(AppendBatch); offer Follower { Accept(AppendAck): end, Reject(AppendAck): end }",
+    );
+    let snapshot_leader = projects_to(
+        in SNAPSHOT_CHOREOGRAPHY,
+        in "Leader",
+        in "Follower!InstallSnapshot(SnapshotImage); Follower?Installed(AppendAck); end",
+    );
+    let snapshot_follower = projects_to(
+        in SNAPSHOT_CHOREOGRAPHY,
+        in "Follower",
+        in "Leader?InstallSnapshot(SnapshotImage); do persist; Leader!Installed(AppendAck); end",
+    );
+    vote && follower && leader && snapshot_leader && snapshot_follower
+}
+
+fn models() -> bool {
+    let exchanges = documented()
+        && first_two_dual(in APPEND_CHOREOGRAPHY)
+        && first_two_dual(in VOTE_CHOREOGRAPHY)
+        && first_two_dual(in HEARTBEAT_LOOP);
+    let heartbeat = projects_to(
+        in HEARTBEAT_LOOP,
+        in "Leader",
+        in "rec Loop { select Follower { AppendEntries(): Follower?Accept(); continue Loop, Stop(): end } }",
+    );
+    let notify = projects_to(
+        in COMMIT_NOTIFY,
+        in "Client",
+        in "offer Replica { Aborted(): end, Committed(): end }",
+    );
+    let streaming = projects_to(
+        in STREAMING_LOOP,
+        in "Client",
+        in "rec Loop { offer Replica { Fin(): end, Item(): continue Loop } }",
+    );
+    let absent = projects_to(in ABSENT_LOOP, in "Client", in "Coordinator?Done(); end");
+    exchanges
+        && heartbeat
+        && notify
+        && streaming
+        && absent
+        && has_no_projection(in CONFLICT, in "Client")
+}
+
+pub fn main() -> u64 {
+    if !replay_rows() {
+        BAD_ROWS
+    } else if !endpoints() {
+        BAD_ENDPOINTS
+    } else if !limits() {
+        BAD_LIMITS
+    } else if !sizes() {
+        BAD_SIZES
+    } else if !models() {
+        BAD_MODELS
+    } else {
+        0
+    }
+}

@@ -1,0 +1,284 @@
+// The ids of seven fixed texts and 150 pseudo-random ones, one `encsample<n> <fnv>` line each, and
+// the decoding of each back to its text.
+use self::files::{tokenizer_file};
+use @vesper-std/fs::IoError;
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::num::u64_zero;
+use @vesper/tensor::tokenizer::{
+    Encoder,
+    MAX_PROMPT_BYTES,
+    Tokenizer,
+    encoder,
+    tokenizer_from_llama2c,
+};
+use self::support::check;
+
+const VOCABULARY: u64 = 512;
+const BOS_TOKEN: u32 = 1;
+const EOS_TOKEN: u32 = 2;
+// The byte fallback pieces of tok512 sit at this id plus the byte.
+const BYTE_IDS: u32 = 3;
+const GENERATED: u64 = 150;
+const LONGEST: u64 = 60;
+const FIXED: u64 = 7;
+const RNG_SEED: u64 = 99;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const LESS: u8 = 60;
+const ZERO_LETTER: u8 = 48;
+const X_LETTER: u8 = 120;
+const GREATER: u8 = 62;
+
+fn alphabet() -> Str {
+    "abcdefghijklmnopqrstuvwxyz        .,!?'\nLTS"
+}
+
+fn push_text(inout r#out: ChunkSeq[u8], text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+fn fixed_text(index: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if index == 0 {
+        push_text(inout text, "Once upon a time, there was a little girl named Lily.");
+    } else if index == 1 {
+        push_text(inout text, "She liked to play outside.  Tom said: \"Hi!\"\n\nThe end.");
+    } else if index == 2 {
+        push_text(inout text, "caf\u{e9} na\u{ef}ve \u{1f600} \u{4e2d}\u{6587}");
+    } else if index == 3 {
+        text.push(255);
+        text.push(254);
+        push_text(inout text, " stray ");
+        text.push(128);
+        text.push(128);
+        push_text(inout text, " bytes ");
+        text.push(226);
+        text.push(130);
+    } else if index == 4 {
+        push_text(inout text, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbb ab ba");
+    } else if index == 5 {
+        push_text(inout text, " ");
+    } else {
+        text.push(0);
+    }
+    text
+}
+
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn next(inout self) -> u64 {
+        self.state = self.state ^ (self.state << 13);
+        self.state = self.state ^ (self.state >> 7);
+        self.state = self.state ^ (self.state << 17);
+        self.state
+    }
+}
+
+fn generated_text(inout rng: Rng) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = rng.next() % LONGEST;
+    let mut text = ChunkSeq::new[u8]();
+    let mut letters = ChunkSeq::new[u8]();
+    push_text(inout letters, alphabet());
+    for i in u64_zero()..n {
+        let at = rng.next() % letters.len();
+        text.push(letters[at]);
+    }
+    if rng.next() % 4 == 0 {
+        push_text(inout text, "\u{e9}\u{2014}");
+    }
+    text
+}
+
+fn hash_ids(in ids: Slice[u32]) -> u64 eff [Fail[RuntimeError]] {
+    let mut hash = FNV_OFFSET;
+    for i in 0..ids.len() {
+        let mut word = ids[i];
+        for b in 0..4 {
+            hash = (hash ^ widen_u64(word & 255)) *% FNV_PRIME;
+            word = word >> 8;
+        }
+    }
+    hash
+}
+
+fn put_number(inout r#out: ChunkSeq[u8], value: u64) eff [Fail[ArithOverflow]] {
+    if value >= 10 {
+        put_number(inout r#out, value / 10);
+    }
+    r#out.push(wrapping_u8(48 + value % 10));
+}
+
+// Whether `piece` is `<0xHH>`, and then its byte.
+fn byte_piece(in piece: Slice[u8]) -> Option[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if piece.len() != 6
+        || piece[0] != LESS
+        || piece[1] != ZERO_LETTER
+        || piece[2] != X_LETTER
+        || piece[5] != GREATER
+    {
+        return None;
+    }
+    Some(hex_digit(piece[3]) * 16 + hex_digit(piece[4]))
+}
+
+fn hex_digit(byte: u8) -> u8 eff [Fail[ArithOverflow]] {
+    if byte <= 57 { byte - 48 } else { byte - 55 }
+}
+
+// Decodes `ids` after BOS, dropping the space of the first piece, and compares with `text`.
+fn decodes_to(in tokenizer: Tokenizer, in ids: Slice[u32], in text: Slice[u8]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut decoded = ChunkSeq::new[u8]();
+    let mut previous = BOS_TOKEN;
+    for i in u64_zero()..ids.len() {
+        if i > 0 {
+            let token = ids[i];
+            let piece = tokenizer.piece(token);
+            match byte_piece(in piece.as_slice()) {
+                Some(byte) => decoded.push(byte),
+                None => {
+                    let mut from: u64 = 0;
+                    if previous == BOS_TOKEN && piece.len() > 0 {
+                        if piece[0] == SPACE {
+                            from = 1;
+                        }
+                    }
+                    let end = piece.len();
+                    decoded.extend(in piece[from..end]);
+                }
+            }
+            previous = token;
+        }
+    }
+    let mut same = decoded.len() == text.len();
+    let mut at: u64 = 0;
+    while same && at < text.len() {
+        same = decoded[at] == text[at];
+        at = at + 1;
+    }
+    same
+}
+
+fn one_sample(
+    inout log: ChunkSeq[u8],
+    inout enc: Encoder,
+    in tokenizer: Tokenizer,
+    index: u64,
+    in text: Slice[u8],
+) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let ids = enc.encode(in text, true, false);
+    log.extend(in "encsample".as_bytes());
+    put_number(inout log, index);
+    log.push(SPACE);
+    put_number(inout log, hash_ids(in ids.as_slice()));
+    log.push(NEWLINE);
+    let mut has_zero = false;
+    for i in 0..text.len() {
+        if text[i] == 0 {
+            has_zero = true;
+        }
+    }
+    if text.len() == 0 || has_zero {
+        return true;
+    }
+    decodes_to(in tokenizer, in ids.as_slice(), in text)
+}
+
+// The ids of the empty text and every byte fallback piece.
+fn specials(inout enc: Encoder) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut bytes_found = true;
+    for b in u64_zero()..256 {
+        let mut piece = ChunkSeq::new[u8]();
+        piece.push(LESS);
+        piece.push(ZERO_LETTER);
+        piece.push(X_LETTER);
+        piece.push(upper_hex(b / 16));
+        piece.push(upper_hex(b % 16));
+        piece.push(GREATER);
+        match enc.id(in piece.as_slice()) {
+            Some(id) => {
+                if id != BYTE_IDS + wrapping_u32(b) {
+                    bytes_found = false;
+                }
+            }
+            None => {
+                bytes_found = false;
+            }
+        }
+    }
+    failed = failed + check(bytes_found, "byte fallback ids");
+    let empty = ChunkSeq::new[u8]();
+    let with_bos = enc.encode(in empty.as_slice(), true, false);
+    let with_both = enc.encode(in empty.as_slice(), true, true);
+    let neither = enc.encode(in empty.as_slice(), false, false);
+    failed = failed
+        + check(
+            with_bos.len() == 1 && with_both.len() == 2 && neither.len() == 0,
+            "the empty text",
+        );
+    if with_both.len() == 2 {
+        failed = failed
+            + check(with_both[0] == BOS_TOKEN && with_both[1] == EOS_TOKEN, "bos and eos");
+    }
+    failed
+}
+
+fn upper_hex(digit: u64) -> u8 eff [Fail[ArithOverflow]] {
+    if digit < 10 {
+        wrapping_u8(48 + digit)
+    } else {
+        wrapping_u8(55 + digit)
+    }
+}
+
+fn too_long(inout enc: Encoder) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = MAX_PROMPT_BYTES + 1;
+    let mut text = ChunkSeq::with_capacity[u8](n);
+    text.resize(n, 97);
+    handle Fail[TensorError] in {
+        let ids = enc.encode(in text.as_slice(), true, false);
+        false
+    } with {
+        return v => v,
+        raise(e, _) => true
+    }
+}
+
+pub fn sample_lines(inout log: ChunkSeq[u8]) -> u64
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError],
+        Fail[IoError],
+    ] {
+    let file = tokenizer_file();
+    let tokenizer = tokenizer_from_llama2c(in file.as_slice(), VOCABULARY);
+    let mut enc = encoder(in tokenizer);
+    let mut failed = specials(inout enc);
+    let mut round_trips = true;
+    for index in u64_zero()..FIXED {
+        let text = fixed_text(index);
+        if !one_sample(inout log, inout enc, in tokenizer, index, in text.as_slice()) {
+            round_trips = false;
+        }
+    }
+    let mut rng = Rng { state: RNG_SEED };
+    for index in u64_zero()..GENERATED {
+        let text = generated_text(inout rng);
+        if !one_sample(inout log, inout enc, in tokenizer, FIXED + index, in text.as_slice()) {
+            round_trips = false;
+        }
+    }
+    failed = failed + check(round_trips, "decoding restores the text");
+    failed = failed + check(too_long(inout enc), "a prompt past the byte limit");
+    failed
+}

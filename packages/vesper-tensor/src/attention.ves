@@ -1,0 +1,293 @@
+// Grouped-query decode attention over a paged K/V pool sequence.
+//
+// Query head `h` reads K/V head `h / (query_heads / kv_heads)`. Keys and
+// values are read page by page through validated page leases, so positions
+// past the sequence length are unreachable.
+//
+// Two schedules are provided:
+//
+// - `AttentionTwoPass` materializes all scores, applies `softmax`, then
+//   accumulates values, in the order of llama2.c `run.c`.
+// - `AttentionOnline` is a single pass with a running maximum and sum per
+//   head, merged one 16-token page at a time (the FlashDecoding recurrence).
+//   It needs no score buffer. It is mathematically equal to the two-pass
+//   schedule but rounds differently.
+//
+// The kernels here take the pool's tables and storage (see module pool);
+// `KvPool.attend` is the caller's view of them.
+use self::error::{TensorError};
+use self::math::expf;
+use self::matrix::{Kernel, lanes};
+use self::num::{is_finite, u64_zero};
+use self::ops::softmax;
+use self::pool::{
+    CFG_HEADS,
+    CFG_HEAD_DIM,
+    CFG_TOKEN_BYTES,
+    PAGE_TOKENS,
+    POOL_OK,
+    SPAN_AT,
+    SPAN_FIRST,
+    SPAN_TOKENS,
+    kv_read_page,
+};
+
+// The lanes of the eight-lane dot kernel.
+const DOT_LANES: u64 = 8;
+// Binary32 -Inf, and the shift from BF16 to binary32 bits.
+const F32_NEG_INFINITY: u32 = 4286578688;
+const BF16_SHIFT: u32 = 16;
+const BF16_BYTES: u64 = 2;
+const F32_WIDTH: u64 = 4;
+
+pub copy enum AttentionMode {
+    AttentionTwoPass,
+    AttentionOnline,
+}
+
+// Shape of one attention call.
+pub copy struct AttentionShape {
+    pub query_heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+}
+
+fn visible(stored: u64, left: u64) -> u64 {
+    if stored < left { stored } else { left }
+}
+
+// Element `i` of a K/V head at byte `at`: little-endian FP32 or BF16.
+fn element(in storage: Slice[u8], at: u64, i: u64, words: bool) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if words {
+        from_bits_f32(storage.read_u32_le(at + F32_WIDTH * i))
+    } else {
+        let lo = widen_u32(storage[at + BF16_BYTES * i]);
+        let hi = widen_u32(storage[at + BF16_BYTES * i + 1]);
+        from_bits_f32((lo | (hi << 8)) << BF16_SHIFT)
+    }
+}
+
+// The product of element `i` of the query head at `q0` and of the stored head
+// at `at`.
+fn term(in q: Slice[f32], q0: u64, in storage: Slice[u8], at: u64, i: u64, words: bool) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    q[q0 + i] * element(in storage, at, i, words)
+}
+
+// The dot product of `n` elements: the scalar kernel sums in element order;
+// the lane kernel sums eight lanes, then adds the tail.
+fn dot_at(
+    kernel: Kernel,
+    in q: Slice[f32],
+    q0: u64,
+    in storage: Slice[u8],
+    at: u64,
+    n: u64,
+    words: bool,
+) -> f32 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut done: u64 = 0;
+    let mut l0: f32 = 0.0;
+    let mut l1: f32 = 0.0;
+    let mut l2: f32 = 0.0;
+    let mut l3: f32 = 0.0;
+    let mut l4: f32 = 0.0;
+    let mut l5: f32 = 0.0;
+    let mut l6: f32 = 0.0;
+    let mut l7: f32 = 0.0;
+    if lanes(kernel) {
+        for g in u64_zero()..n / DOT_LANES {
+            let i = DOT_LANES * g;
+            l0 = l0 + term(in q, q0, in storage, at, i, words);
+            l1 = l1 + term(in q, q0, in storage, at, i + 1, words);
+            l2 = l2 + term(in q, q0, in storage, at, i + 2, words);
+            l3 = l3 + term(in q, q0, in storage, at, i + 3, words);
+            l4 = l4 + term(in q, q0, in storage, at, i + 4, words);
+            l5 = l5 + term(in q, q0, in storage, at, i + 5, words);
+            l6 = l6 + term(in q, q0, in storage, at, i + 6, words);
+            l7 = l7 + term(in q, q0, in storage, at, i + 7, words);
+        }
+        done = n / DOT_LANES * DOT_LANES;
+    }
+    let mut tail: f32 = 0.0;
+    for i in done..n {
+        tail = tail + term(in q, q0, in storage, at, i, words);
+    }
+    if lanes(kernel) {
+        l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7 + tail
+    } else {
+        tail
+    }
+}
+
+// `out[o0 + i] += alpha * stored[i]`. Each element is rounded once, so every
+// kernel gives the same bits.
+fn axpy_at(
+    inout r#out: Slice[f32],
+    o0: u64,
+    alpha: f32,
+    in storage: Slice[u8],
+    at: u64,
+    n: u64,
+    words: bool,
+) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    for i in u64_zero()..n {
+        r#out.set(o0 + i, r#out[o0 + i] + alpha * element(in storage, at, i, words));
+    }
+}
+
+// Attends `query` (`[query_heads, head_dim]`) over the first `tokens` tokens
+// of sequence `(slot, generation)`, writing `[query_heads, head_dim]` into
+// `out`. The caller has checked the shapes, the GQA ratio and `tokens`.
+// `scores` holds `query_heads * tokens` values for the two-pass schedule;
+// `block` holds one page of scores for the online one; `page` is `SPAN_WORDS`
+// words of scratch. Returns a pool code (see module pool); non-finite values raise
+// `NotFinite`.
+pub fn attend_tables(
+    in storage: Slice[u8],
+    in pages: Slice[u64],
+    in slots: Slice[u64],
+    in leases: Slice[u64],
+    in cfg: Slice[u64],
+    slot: u64,
+    generation: u64,
+    in query: Slice[f32],
+    inout scores: Slice[f32],
+    inout block: Slice[f32],
+    inout r#out: Slice[f32],
+    inout page: Slice[u64],
+    query_heads: u64,
+    tokens: u64,
+    online: bool,
+    words: bool,
+    kernel: Kernel,
+) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let kv_heads = cfg[(CFG_HEADS)];
+    let head_dim = cfg[(CFG_HEAD_DIM)];
+    let plane = PAGE_TOKENS * cfg[(CFG_TOKEN_BYTES)];
+    let width = if words { F32_WIDTH } else { BF16_BYTES };
+    let kv_stride = kv_heads * head_dim;
+    let group = query_heads / kv_heads;
+    let npages = if tokens == 0 {
+        0
+    } else {
+        1 + (tokens - 1) / PAGE_TOKENS
+    };
+    let scale = sqrt(nearest_f32(head_dim));
+    let neg_inf = from_bits_f32(F32_NEG_INFINITY);
+    for h in u64_zero()..query_heads {
+        let kv_head = h / group;
+        let q0 = h * head_dim;
+        let o0 = h * head_dim;
+        if !online {
+            let s0 = h * tokens;
+            for p in u64_zero()..npages {
+                let code = kv_read_page(
+                    in pages,
+                    in slots,
+                    in leases,
+                    in cfg,
+                    slot,
+                    generation,
+                    p,
+                    inout page,
+                );
+                if code != POOL_OK {
+                    return code;
+                }
+                let first = page[(SPAN_FIRST)];
+                let n = visible(page[(SPAN_TOKENS)], tokens - first);
+                for t in u64_zero()..n {
+                    let at = page[(SPAN_AT)] + (t * kv_stride + kv_head * head_dim) * width;
+                    let d = dot_at(kernel, in query, q0, in storage, at, head_dim, words) / scale;
+                    scores.set(s0 + first + t, d);
+                }
+            }
+            softmax(inout scores[s0..s0 + tokens]);
+            for i in u64_zero()..head_dim {
+                r#out.set(o0 + i, 0.0);
+            }
+            for p in u64_zero()..npages {
+                let code = kv_read_page(
+                    in pages,
+                    in slots,
+                    in leases,
+                    in cfg,
+                    slot,
+                    generation,
+                    p,
+                    inout page,
+                );
+                if code != POOL_OK {
+                    return code;
+                }
+                let first = page[(SPAN_FIRST)];
+                let n = visible(page[(SPAN_TOKENS)], tokens - first);
+                for t in u64_zero()..n {
+                    let a = scores[s0 + first + t];
+                    let at = page[(SPAN_AT)] + plane + (t * kv_stride + kv_head * head_dim) * width;
+                    axpy_at(inout r#out, o0, a, in storage, at, head_dim, words);
+                }
+            }
+        } else {
+            let mut max = neg_inf;
+            let mut sum: f32 = 0.0;
+            for i in u64_zero()..head_dim {
+                r#out.set(o0 + i, 0.0);
+            }
+            for p in u64_zero()..npages {
+                let code = kv_read_page(
+                    in pages,
+                    in slots,
+                    in leases,
+                    in cfg,
+                    slot,
+                    generation,
+                    p,
+                    inout page,
+                );
+                if code != POOL_OK {
+                    return code;
+                }
+                let first = page[(SPAN_FIRST)];
+                let n = visible(page[(SPAN_TOKENS)], tokens - first);
+                let mut block_max = neg_inf;
+                for t in u64_zero()..n {
+                    let at = page[(SPAN_AT)] + (t * kv_stride + kv_head * head_dim) * width;
+                    let d = dot_at(kernel, in query, q0, in storage, at, head_dim, words) / scale;
+                    block.set(t, d);
+                    if d > block_max {
+                        block_max = d;
+                    }
+                }
+                if !is_finite(block_max) {
+                    Fail::raise(TensorError::NotFinite);
+                }
+                if block_max > max {
+                    // exp(-inf) = 0 on the first page.
+                    let rescale = expf(max - block_max);
+                    sum = sum * rescale;
+                    for i in u64_zero()..head_dim {
+                        r#out.set(o0 + i, r#out[o0 + i] * rescale);
+                    }
+                    max = block_max;
+                }
+                for t in u64_zero()..n {
+                    let weight = expf(block[t] - max);
+                    sum = sum + weight;
+                    let at = page[(SPAN_AT)] + plane + (t * kv_stride + kv_head * head_dim) * width;
+                    axpy_at(inout r#out, o0, weight, in storage, at, head_dim, words);
+                }
+            }
+            for i in u64_zero()..head_dim {
+                r#out.set(o0 + i, r#out[o0 + i] / sum);
+            }
+        }
+    }
+    for i in u64_zero()..r#out.len() {
+        if !is_finite(r#out[i]) {
+            Fail::raise(TensorError::NotFinite);
+        }
+    }
+    POOL_OK
+}

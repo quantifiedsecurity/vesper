@@ -1,0 +1,474 @@
+// Decoder, container, sampler and tokenizer results on stories260K, one `name value` line each,
+// compared with data/model.golden.
+use @vesper/tensor::attention::{AttentionMode};
+use @vesper-std/fs::IoError;
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::gguf::parse;
+use @vesper/tensor::kv::KvFormat;
+use @vesper/tensor::matrix::{Kernel, WeightFormat};
+use @vesper/tensor::model::{Model, RunOptions, model_from_llama2c, scalar_options};
+use @vesper/tensor::model_gguf::{
+    model_from_gguf,
+    model_to_gguf,
+    model_to_gguf_with,
+    tokenizer_from_gguf,
+};
+use @vesper/tensor::model_hf::{
+    hf_config_from_metadata,
+    model_from_safetensors,
+    model_to_safetensors,
+};
+use @vesper/tensor::run::{Session, generate, generate_greedy, new_kv_cache};
+use @vesper/tensor::safetensors_file::read_safetensors;
+use @vesper/tensor::sampling::{SamplerConfig, new_sampler};
+use @vesper/tensor::tokenizer::{Tokenizer, encoder, tokenizer_from_llama2c};
+use self::files::{model_file, tokenizer_file};
+use self::samples::sample_lines;
+use self::support::check;
+
+const NO_INDEX: u64 = 18446744073709551615;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+
+fn fnv(h: u64, in bytes: Slice[u8]) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut x = h;
+    for i in 0..bytes.len() {
+        x = (x ^ widen_u64(bytes[i])) *% 1099511628211;
+    }
+    x
+}
+
+fn fnv_word(h: u64, value: u64, width: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut x = h;
+    for b in 0..8 {
+        if wrapping_u64(b) < width {
+            x = (x ^ (bit_shr(value, 8 *% wrapping_u64(b)) & 255)) *% 1099511628211;
+        }
+    }
+    x
+}
+
+fn seed() -> u64 { 14695981039346656037 }
+
+fn floats(h: u64, in v: Slice[f32]) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut x = h;
+    for i in 0..v.len() {
+        x = fnv_word(x, widen_u64(to_bits_f32(v[i])), 4);
+    }
+    x
+}
+
+fn tokens(in v: Slice[u32]) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut x = seed();
+    for i in 0..v.len() {
+        x = fnv_word(x, widen_u64(v[i]), 4);
+    }
+    x
+}
+
+fn number(inout r#out: ChunkSeq[u8], value: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if value >= 10 {
+        number(inout r#out, value / 10);
+    }
+    r#out.push(wrapping_u8(48 + value % 10));
+}
+
+fn line(inout log: ChunkSeq[u8], name: Str, index: u64, value: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    log.extend(in name.as_bytes());
+    if index != NO_INDEX {
+        number(inout log, index);
+    }
+    log.push(SPACE);
+    number(inout log, value);
+    log.push(NEWLINE);
+}
+
+fn steps(in model: Model, in file: Slice[u8], format: KvFormat, options: RunOptions, n: u64) -> u64
+    eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut cache = new_kv_cache(model.config(), format, 1);
+    let mut session = cache.begin();
+    let mut token: u32 = 1;
+    let mut h = seed();
+    for _i in 0..wrapping_i64(n) {
+        model.forward_with(in file, inout cache, inout session, token, options);
+        h = floats(h, in session.logits.as_slice());
+        let mut best: u64 = 0;
+        for i in 1..session.logits.len() {
+            if session.logits[i] > session.logits[best] {
+                best = i;
+            }
+        }
+        token = if best == 1 { 2 } else { wrapping_u32(best) };
+    }
+    let _ = cache.release(sink session);
+    h
+}
+
+fn simd_options() -> RunOptions {
+    RunOptions { attention: AttentionMode::AttentionTwoPass, kernel: Kernel::LaneKernel }
+}
+
+fn round_trips(inout log: ChunkSeq[u8], in model: Model, in file: Slice[u8], i: u64)
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError],
+        Fail[IoError]
+    ] {
+    let gguf: Option[ChunkSeq[u8]] = handle Fail[TensorError] in {
+        let bytes = model_to_gguf(in model, in file);
+        Some(bytes)
+    } with {
+        return v => v,
+        raise(_, _) => None
+    };
+    match gguf {
+        Some(bytes) => {
+            line(inout log, "gguf", i, fnv(seed(), in bytes.as_slice()));
+            let g = parse(in bytes.as_slice());
+            let back = model_from_gguf(in g, in bytes.as_slice());
+            line(
+                inout log,
+                "gguf_steps",
+                i,
+                steps(in back, in bytes.as_slice(), KvFormat::KvF32, scalar_options(), 12),
+            );
+        }
+        None => line(inout log, "gguf", i, 0),
+    }
+    let st: Option[ChunkSeq[u8]] = handle Fail[TensorError] in {
+        let bytes = model_to_safetensors(in model, in file);
+        Some(bytes)
+    } with {
+        return v => v,
+        raise(_, _) => None
+    };
+    match st {
+        Some(bytes) => {
+            line(inout log, "st", i, fnv(seed(), in bytes.as_slice()));
+            let t = read_safetensors(in bytes.as_slice());
+            let hf = hf_config_from_metadata(in t);
+            let back = model_from_safetensors(in t, in bytes.as_slice(), hf);
+            line(
+                inout log,
+                "st_steps",
+                i,
+                steps(in back, in bytes.as_slice(), KvFormat::KvF32, scalar_options(), 12),
+            );
+            let again = model_to_safetensors(in back, in bytes.as_slice());
+            line(inout log, "st_again", i, fnv(seed(), in again.as_slice()));
+        }
+        None => line(inout log, "st", i, 0),
+    }
+}
+
+fn quantized_format(inout log: ChunkSeq[u8], in model: Model, format: WeightFormat, i: u64)
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError],
+        Fail[IoError]
+    ] {
+    let empty = ChunkSeq::new[u8]();
+    let q = model.quantized(in empty.as_slice(), format);
+    line(inout log, "kept", i, q.kept);
+    line(inout log, "qbytes", i, q.model.weight_bytes());
+    line(
+        inout log,
+        "qsteps",
+        i,
+        steps(in q.model, in empty.as_slice(), KvFormat::KvF32, scalar_options(), 12),
+    );
+    line(
+        inout log,
+        "qsimd",
+        i,
+        steps(in q.model, in empty.as_slice(), KvFormat::KvF32, simd_options(), 12),
+    );
+    round_trips(inout log, in q.model, in empty.as_slice(), i);
+}
+
+fn batches(inout log: ChunkSeq[u8], in model: Model)
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError],
+        Fail[IoError]
+    ] {
+    let empty = ChunkSeq::new[u8]();
+    let mut cache = new_kv_cache(model.config(), KvFormat::KvBf16, 3);
+    let mut sessions = ChunkSeq::new[Session]();
+    for _i in 0..3 {
+        let s = cache.begin();
+        sessions.push(sink s);
+    }
+    let mut scratch = model.batch_scratch(32, 3);
+    let mut all = ChunkSeq::new[u32]();
+    for i in 0..15 {
+        all.push(wrapping_u32(3 + i * 7));
+    }
+    let options = RunOptions {
+        attention: AttentionMode::AttentionOnline,
+        kernel: Kernel::LaneKernel,
+    };
+    for round in 0..3 {
+        let x: u64 = if round == 0 {
+            5
+        } else if round == 1 {
+            1
+        } else {
+            9
+        };
+        let y: u64 = if round == 0 {
+            6
+        } else if round == 1 {
+            1
+        } else {
+            2
+        };
+        let mut input = ChunkSeq::new[u32]();
+        input.extend(in all[0..x + y]);
+        input.push(all[3]);
+        let mut counts = ChunkSeq::new[u64]();
+        counts.push(x);
+        counts.push(y);
+        counts.push(1);
+        model.forward_batch(
+            in empty.as_slice(),
+            inout cache,
+            inout sessions,
+            in input.as_slice(),
+            in counts.as_slice(),
+            inout scratch,
+            options,
+        );
+        let mut h = seed();
+        for s in 0..sessions.len() {
+            match sessions.try_get(s) {
+                Some(session) => {
+                    h = floats(h, in session.logits.as_slice());
+                }
+                None => {}
+            }
+        }
+        line(inout log, "batch", wrapping_u64(round), h);
+    }
+}
+
+fn sampled(
+    inout log: ChunkSeq[u8],
+    in model: Model,
+    in prompt: Slice[u32],
+    temperature: f32,
+    top_p: f32,
+    s: u64,
+    i: u64,
+)
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError],
+        Fail[IoError]
+    ] {
+    let empty = ChunkSeq::new[u8]();
+    let mut cache = new_kv_cache(model.config(), KvFormat::KvF32, 1);
+    let mut session = cache.begin();
+    let mut sampler = new_sampler(
+        model.config().vocab,
+        SamplerConfig { temperature, top_p, seed: s },
+    );
+    let r#out = generate(
+        in model,
+        in empty.as_slice(),
+        inout cache,
+        inout session,
+        in prompt,
+        60,
+        inout sampler,
+        scalar_options(),
+    );
+    line(inout log, "sample", i, tokens(in r#out.as_slice()));
+}
+
+fn encodes(inout log: ChunkSeq[u8], in tok: Tokenizer, in text: Slice[u8], i: u64)
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError], Fail[IoError]] {
+    let mut enc = encoder(in tok);
+    let mut h = seed();
+    for k in 0..4 {
+        let bos = k < 2;
+        let eos = k == 0 || k == 2;
+        let ids = enc.encode(in text, bos, eos);
+        h = fnv_word(h, tokens(in ids.as_slice()), 8);
+    }
+    line(inout log, "encode", i, h);
+}
+
+fn run(inout log: ChunkSeq[u8])
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError],
+        Fail[IoError]
+    ] {
+    let file = model_file();
+    let token_file = tokenizer_file();
+    let empty = ChunkSeq::new[u8]();
+    let model = model_from_llama2c(in file.as_slice());
+    let tok = tokenizer_from_llama2c(in token_file.as_slice(), model.config().vocab);
+    line(inout log, "weight_bytes", NO_INDEX, model.weight_bytes());
+    let mut index: u64 = 0;
+    for f in 0..2 {
+        for a in 0..2 {
+            for k in 0..2 {
+                let format = if f == 0 {
+                    KvFormat::KvF32
+                } else {
+                    KvFormat::KvBf16
+                };
+                let attention = if a == 0 {
+                    AttentionMode::AttentionTwoPass
+                } else {
+                    AttentionMode::AttentionOnline
+                };
+                let kernel = if k == 0 {
+                    Kernel::ScalarKernel
+                } else {
+                    Kernel::LaneKernel
+                };
+                line(
+                    inout log,
+                    "steps",
+                    index,
+                    steps(
+                        in model,
+                        in empty.as_slice(),
+                        format,
+                        RunOptions { attention, kernel },
+                        40,
+                    ),
+                );
+                index = index + 1;
+            }
+        }
+    }
+    let mut bos = ChunkSeq::new[u32]();
+    bos.push(1);
+    let mut cache = new_kv_cache(model.config(), KvFormat::KvBf16, 1);
+    let mut session = cache.begin();
+    let greedy = generate_greedy(
+        in model,
+        in empty.as_slice(),
+        inout cache,
+        inout session,
+        in bos.as_slice(),
+        200,
+        AttentionMode::AttentionOnline,
+    );
+    line(inout log, "greedy", NO_INDEX, tokens(in greedy.as_slice()));
+    let text = tok.decode_all(1, in greedy.as_slice());
+    line(inout log, "greedy_text", NO_INDEX, fnv(seed(), in text.as_slice()));
+    let mut enc = encoder(in tok);
+    let prompt = enc.encode(in "Once upon a time".as_bytes(), true, false);
+    line(inout log, "prompt", NO_INDEX, tokens(in prompt.as_slice()));
+    sampled(inout log, in model, in prompt.as_slice(), 0.8, 0.9, 42, 0);
+    sampled(inout log, in model, in prompt.as_slice(), 1.0, 1.0, 7, 1);
+    sampled(inout log, in model, in prompt.as_slice(), 0.0, 1.0, 1, 2);
+    batches(inout log, in model);
+    quantized_format(inout log, in model, WeightFormat::WeightF32, 0);
+    quantized_format(inout log, in model, WeightFormat::WeightF16, 1);
+    quantized_format(inout log, in model, WeightFormat::WeightBf16, 2);
+    quantized_format(inout log, in model, WeightFormat::WeightQ8, 3);
+    quantized_format(inout log, in model, WeightFormat::WeightQ4, 4);
+    quantized_format(inout log, in model, WeightFormat::WeightQ4K, 5);
+    quantized_format(inout log, in model, WeightFormat::WeightMxfp4, 6);
+    quantized_format(inout log, in model, WeightFormat::WeightE4M3, 7);
+    quantized_format(inout log, in model, WeightFormat::WeightE5M2, 8);
+    let tokd = model_to_gguf_with(in model, in empty.as_slice(), in tok);
+    line(inout log, "gguf_tok", NO_INDEX, fnv(seed(), in tokd.as_slice()));
+    let g = parse(in tokd.as_slice());
+    let back = tokenizer_from_gguf(in g);
+    let mut h = seed();
+    for id in 0..back.vocab() {
+        let piece = back.piece(wrapping_u32(id));
+        h = fnv(h, in piece.as_slice());
+        match back.score(wrapping_u32(id)) {
+            Some(s) => {
+                h = fnv_word(h, widen_u64(to_bits_f32(s)), 4);
+            }
+            None => {}
+        }
+    }
+    line(inout log, "gguf_pieces", NO_INDEX, h);
+    line(inout log, "gguf_longest", NO_INDEX, back.max_token_length());
+    encodes(inout log, in back, in "".as_bytes(), 0);
+    encodes(inout log, in back, in "Once upon a time".as_bytes(), 1);
+    encodes(inout log, in back, in " leading space".as_bytes(), 2);
+    encodes(inout log, in back, in "Lily said, \"Hi!\"\nTom ran.".as_bytes(), 3);
+    encodes(inout log, in back, in "caf\u{e9} \u{2581} 12345".as_bytes(), 4);
+    encodes(inout log, in back, in "zzzzqqqq    ".as_bytes(), 5);
+}
+
+// Whether the lines match; names the first that differs.
+fn compare(in expected: Slice[u8], in actual: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut same = expected.len() == actual.len();
+    let mut at: u64 = 0;
+    while same && at < actual.len() {
+        same = expected[at] == actual[at];
+        at = at + 1;
+    }
+    check(same, "recorded results")
+}
+
+fn run_differential(in expected: Slice[u8]) -> u64
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[TensorError],
+        Fail[IoError],
+    ] {
+    let mut log = ChunkSeq::new[u8]();
+    run(inout log);
+    let samples = sample_lines(inout log);
+    samples +% compare(in expected, in log.as_slice())
+}
+
+pub fn differential_checks(in expected: Slice[u8]) -> u64
+    eff [Ffi[TensorHost], Ffi[StdEnv], Ffi[StdFs]] {
+    handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[IoError] in {
+                handle Fail[TensorError] in {
+                    run_differential(in expected)
+                } with {
+                    return v => v,
+                    raise(e, k) => check(false, "model: tensor error")
+                }
+            } with {
+                return v => v,
+                raise(e, k) => check(false, "model: file error")
+            }
+        } with {
+            return v => v,
+            raise(e, k) => check(false, "model: runtime error")
+        }
+    } with {
+        return v => v,
+        raise(e, k) => check(false, "model: arithmetic overflow")
+    }
+}

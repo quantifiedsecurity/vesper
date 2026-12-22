@@ -1,0 +1,275 @@
+// Vocabularies and prompt encoding with the llama2.c / SentencePiece-BPE
+// algorithm.
+//
+// `Encoder.encode` reproduces llama2.c `run.c` `encode()`:
+//
+// 1. optional BOS (id 1);
+// 2. a dummy-prefix token for `" "` when the text is non-empty;
+// 3. one token per UTF-8 code point when that code point is a vocabulary
+//    piece, otherwise one byte-fallback token `<0xHH>` per byte (code points
+//    are cut after four bytes, and stray continuation bytes stand alone, as
+//    in `run.c`);
+// 4. repeatedly merge the adjacent pair whose concatenation is a vocabulary
+//    piece with the highest score (the leftmost pair on ties; scores at or
+//    below `-1e10` never merge), until no pair merges;
+// 5. optional EOS (id 2).
+//
+// Two deliberate differences from `run.c`: the BOS token never takes part
+// in merges (in `run.c` it could, if the vocabulary held a piece starting
+// with the BOS piece), and a missing `" "` or `<0xHH>` piece is a typed error
+// instead of an out-of-range id. Duplicate pieces resolve to the lowest id
+// (`run.c`'s binary search picks an unspecified one).
+//
+// Merging uses a priority queue with lazy invalidation, so the cost is
+// `O(n log n)` lookups instead of `run.c`'s `O(n^2)`; the chosen merge at
+// every step is the same.
+use self::{Fault};
+use self::error::{
+    BYTES_VOCABULARY_LACKS_A_BYTE_FALLBACK_PIECE,
+    BYTES_VOCABULARY_LACKS_THE_PIECE,
+    LIMIT_PROMPT_BYTES,
+    SHAPE_TOKEN_OUTSIDE_THE_VOCABULARY,
+    TensorError,
+};
+use self::gguf::{Strings, strings};
+use self::llama::{DECODE_BYTE, DECODE_PIECE, check_tokenizer, decode_piece, llama_failure};
+use self::num::u64_zero;
+use self::tokens::{build_table, encode, lookup};
+
+pub const BOS: u32 = 1;
+pub const EOS: u32 = 2;
+// The largest prompt `encode` accepts.
+pub const MAX_PROMPT_BYTES: u64 = 1048576;
+const MAX_VOCAB: u64 = 1048576;
+// `check_tokenizer`'s output: the maximum token length, then each piece's
+// score bits, offset and length.
+const HEADER_WORDS: u64 = 1;
+const ENTRY_WORDS: u64 = 3;
+// Output tokens beyond one per prompt byte: BOS, the dummy prefix and EOS.
+const EXTRA_TOKENS: u64 = 3;
+// Work words per prompt byte (plus one), and the fixed words after them.
+const WORK_WORDS_PER_BYTE: u64 = 15;
+const WORK_SLACK_WORDS: u64 = 4;
+// The merge key holds two adjacent pieces, and at least a `<0xHH>` piece.
+const KEY_PIECES: u64 = 2;
+const MIN_KEY_BYTES: u64 = 6;
+// Hash-table slots per piece, so that at most half the slots fill, and the
+// smallest table.
+const TABLE_SLOTS_PER_PIECE: u64 = 2;
+const MIN_TABLE_SLOTS: u64 = 2;
+// The words `decode_piece` writes.
+const DECODE_WORDS: u64 = 3;
+
+// A vocabulary: the pieces and their scores, by token id.
+pub struct Tokenizer {
+    pieces: Strings,
+    scores: ChunkSeq[f32],
+    max_token_length: u64,
+}
+
+// A vocabulary of `pieces` with one score each.
+pub fn new_tokenizer(
+    sink pieces: Strings,
+    sink scores: ChunkSeq[f32],
+    max_token_length: u64,
+) -> Tokenizer {
+    Tokenizer { pieces, scores, max_token_length }
+}
+
+// Parses a llama2.c `tokenizer.bin`: an `i32` maximum token length, then
+// `vocab` entries of an `f32` score, an `i32` length and that many bytes.
+pub fn tokenizer_from_llama2c(in bytes: Slice[u8], vocab: u64) -> Tokenizer
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let entries = if vocab < MAX_VOCAB { vocab } else { MAX_VOCAB };
+    let words = HEADER_WORDS + ENTRY_WORDS * entries;
+    let mut got = ChunkSeq::with_capacity[u64](words);
+    got.resize(words, 0);
+    let code = check_tokenizer(in bytes, vocab, inout got[0..words]);
+    if code != 0 {
+        Fail::raise(llama_failure(code));
+    }
+    let mut pieces = strings();
+    let mut scores = ChunkSeq::with_capacity[f32](entries);
+    for i in u64_zero()..entries {
+        let entry = HEADER_WORDS + ENTRY_WORDS * i;
+        scores.push(from_bits_f32(wrapping_u32(got[entry])));
+        let at = got[entry + 1];
+        let len = got[entry + 2];
+        pieces.add(in bytes[at..at + len]);
+    }
+    Tokenizer { pieces, scores, max_token_length: got[0] }
+}
+
+impl Tokenizer {
+    pub fn vocab(in self) -> u64 {
+        self.scores.len()
+    }
+
+    pub fn score(in self, token: u32) -> Option[f32] eff [Fail[RuntimeError]] {
+        let id = widen_u64(token);
+        if id >= self.scores.len() {
+            return None;
+        }
+        Some(self.scores[id])
+    }
+
+    pub fn max_token_length(in self) -> u64 {
+        self.max_token_length
+    }
+
+    fn check_token(in self, token: u32) eff [Fail[TensorError]] {
+        if widen_u64(token) >= self.scores.len() {
+            Fail::raise(TensorError::BadShape(SHAPE_TOKEN_OUTSIDE_THE_VOCABULARY));
+        }
+    }
+
+    // The bytes of `token`'s piece.
+    pub fn piece(in self, token: u32) -> ChunkSeq[u8]
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        self.check_token(token);
+        self.pieces.copy_at(widen_u64(token))
+    }
+
+    // Appends the bytes `run.c` prints for `token` after `previous`: a
+    // leading space is dropped after BOS, a `<0xHH>` piece becomes that byte,
+    // and a single byte that is neither graphic nor whitespace is dropped.
+    pub fn decode(in self, previous: u32, token: u32, inout r#out: ChunkSeq[u8])
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let piece = self.piece(token);
+        let mut got = ChunkSeq::with_capacity[u64](DECODE_WORDS);
+        got.resize(DECODE_WORDS, 0);
+        let kind = decode_piece(in piece.as_slice(), previous == BOS, inout got[0..DECODE_WORDS]);
+        if kind == DECODE_PIECE {
+            let from = got[1];
+            r#out.extend(in piece[from..from + got[2]]);
+        } else if kind == DECODE_BYTE {
+            r#out.push(wrapping_u8(got[1]));
+        }
+    }
+
+    // The concatenated `decode` output for a generation that started from
+    // `first` (normally BOS).
+    pub fn decode_all(in self, first: u32, in tokens: Slice[u32]) -> ChunkSeq[u8]
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let mut r#out = ChunkSeq::new[u8]();
+        let mut previous = first;
+        for i in u64_zero()..tokens.len() {
+            let token = tokens[i];
+            self.decode(previous, token, inout r#out);
+            previous = token;
+        }
+        r#out
+    }
+}
+
+// The vocabulary flattened for module tokens, with its hash table and the
+// buffers `encode` works in.
+pub struct Encoder {
+    bytes: ChunkSeq[u8],
+    offsets: ChunkSeq[u64],
+    scores: ChunkSeq[u32],
+    table: ChunkSeq[u32],
+    key: ChunkSeq[u8],
+    work: ChunkSeq[u64],
+}
+
+pub fn encoder(in tokenizer: Tokenizer) -> Encoder eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let vocab = tokenizer.scores.len();
+    let mut bytes = ChunkSeq::with_capacity[u8](tokenizer.pieces.bytes.len());
+    bytes.extend(in tokenizer.pieces.bytes.as_slice());
+    let mut offsets = ChunkSeq::with_capacity[u64](vocab + 1);
+    let mut scores = ChunkSeq::with_capacity[u32](vocab);
+    let mut longest: u64 = 0;
+    offsets.push(0);
+    for i in u64_zero()..vocab {
+        let end = tokenizer.pieces.end(i);
+        let len = end - tokenizer.pieces.start(i);
+        offsets.push(end);
+        scores.push(to_bits_f32(tokenizer.scores[i]));
+        if len > longest {
+            longest = len;
+        }
+    }
+    let mut slots: u64 = MIN_TABLE_SLOTS;
+    while slots < TABLE_SLOTS_PER_PIECE * vocab {
+        slots = slots * 2;
+    }
+    let mut table = ChunkSeq::with_capacity[u32](slots);
+    table.resize(slots, 0);
+    build_table(in bytes.as_slice(), in offsets.as_slice(), inout table[0..slots]);
+    let key_len = if KEY_PIECES * longest > MIN_KEY_BYTES {
+        KEY_PIECES * longest
+    } else {
+        MIN_KEY_BYTES
+    };
+    let mut key = ChunkSeq::with_capacity[u8](key_len);
+    key.resize(key_len, 0);
+    Encoder { bytes, offsets, scores, table, key, work: ChunkSeq::new[u64]() }
+}
+
+fn encode_failure(fault: Fault) -> TensorError {
+    match fault {
+        NoSpacePiece => TensorError::BadBytes(BYTES_VOCABULARY_LACKS_THE_PIECE),
+        NoBytePiece => TensorError::BadBytes(BYTES_VOCABULARY_LACKS_A_BYTE_FALLBACK_PIECE),
+        _ => TensorError::LimitExceeded(LIMIT_PROMPT_BYTES),
+    }
+}
+
+impl Encoder {
+    // The id of a vocabulary piece (the lowest id of duplicates).
+    pub fn id(in self, in piece: Slice[u8]) -> Option[u32]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let found = lookup(
+            in self.bytes.as_slice(),
+            in self.offsets.as_slice(),
+            in self.table.as_slice(),
+            in piece,
+            0,
+            piece.len(),
+        );
+        if found == 0 {
+            return None;
+        }
+        Some(found - 1)
+    }
+
+    // The tokens of `text` (see the module's description).
+    pub fn encode(inout self, in text: Slice[u8], bos: bool, eos: bool) -> ChunkSeq[u32]
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let len = text.len();
+        if len > MAX_PROMPT_BYTES {
+            Fail::raise(TensorError::LimitExceeded(LIMIT_PROMPT_BYTES));
+        }
+        let capacity = len + EXTRA_TOKENS;
+        let mut r#out = ChunkSeq::with_capacity[u32](capacity);
+        r#out.resize(capacity, 0);
+        let words = WORK_WORDS_PER_BYTE * (len + 1) + WORK_SLACK_WORDS;
+        // Every work word is written before it is read, so the buffer only
+        // grows.
+        if self.work.len() < words {
+            self.work.resize(words, 0);
+        }
+        let add_bos: u32 = if bos { 1 } else { 0 };
+        let add_eos: u32 = if eos { 1 } else { 0 };
+        let n: u64 = handle Fail[Fault] in {
+            let n = encode(
+                in text,
+                in self.bytes.as_slice(),
+                in self.offsets.as_slice(),
+                in self.scores.as_slice(),
+                in self.table.as_slice(),
+                add_bos,
+                add_eos,
+                inout r#out[0..capacity],
+                inout self.work[0..words],
+                inout self.key[0..self.key.len()],
+            );
+            n
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(encode_failure(e)),
+        };
+        r#out.truncate(n);
+        r#out
+    }
+}
