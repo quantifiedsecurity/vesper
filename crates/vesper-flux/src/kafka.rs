@@ -60,6 +60,7 @@ use super::wire::{
     ConnSettings, EARLIEST_TIMESTAMP, Fail, KResult, LATEST_TIMESTAMP, NO_GENERATION,
 };
 use super::{Circuit, EpochSource, TickInput};
+use crate::port::channel_binding as channel;
 #[cfg(test)]
 use crate::splitmix64 as mix;
 use crate::zset::Accumulator;
@@ -495,23 +496,6 @@ fn decode_value_ref(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader,
 // Durable epoch index
 // ----------------------------------------------------------------------
 
-const INDEX_MAGIC: &[u8; 8] = b"VFLUXKX1";
-const INDEX_VERSION: u16 = 1;
-/// The reserved u16 after the index's version.
-const INDEX_RESERVED: u16 = 0;
-const SUM: usize = DIGEST_BYTES;
-/// The index header's fixed part: the magic, version, reserved u16,
-/// binding count and fingerprint.
-const INDEX_FIXED_BYTES: usize =
-    INDEX_MAGIC.len() + 2 * size_of::<u16>() + size_of::<u32>() + DIGEST_BYTES;
-/// A frame's epoch number, and one binding's (end offset, next LSN).
-const FRAME_EPOCH_BYTES: usize = size_of::<u64>();
-const POSITION_BYTES: usize = size_of::<i64>() + size_of::<u64>();
-const OFFSET_BYTES: usize = size_of::<i64>();
-/// Checksum domains of the index header and frames.
-const INDEX_HEADER_DOMAIN: &[u8] = b"vesper.flux.kafka-index.header/1";
-const INDEX_FRAME_DOMAIN: &[u8] = b"vesper.flux.kafka-index.frame/1";
-
 /// Position of one binding at an epoch boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KafkaPosition {
@@ -523,53 +507,49 @@ pub struct KafkaPosition {
     pub next_lsn: u64,
 }
 
-/// Fixed-size frames: epoch, then (end offset, next LSN) per binding, then
-/// a BLAKE3 sum. Single writer; every append is synced.
-struct EpochIndex {
-    file: File,
-    count: usize,
-    header_len: u64,
-    initial: Vec<(i64, u64)>,
-    frames: Vec<Vec<(i64, u64)>>,
-}
+type SourceIndex = channel::vesper__flux_2client__SourceIndex;
+type Position = channel::repr::vesper__flux_2client__Position;
+
 fn io(_: std::io::Error) -> Error {
     Error::Storage("io")
 }
-fn index_sum(domain: &[u8], bytes: &[u8]) -> [u8; SUM] {
-    let mut h = blake3::Hasher::new();
-    h.update(domain);
-    h.update(bytes);
-    *h.finalize().as_bytes()
+
+fn index_error(e: channel::vesper__flux_2client__IndexError) -> Error {
+    use channel::vesper__flux_2client__IndexError as E;
+    match e {
+        E::IndexHeader => Error::Storage("kafka index header"),
+        E::IndexCorrupt => Error::Storage("corrupt kafka index"),
+        E::EpochLimit => Error::Limit("kafka epochs"),
+        E::BindingIndex => Error::InputCount,
+        E::OffsetExpired => Error::Kafka("offset out of range"),
+        E::LostAssignment => Error::Kafka("assignment lost unpublished epochs"),
+    }
+}
+
+fn positions(at: &[(i64, u64)]) -> Vec<Position> {
+    at.iter()
+        .map(|&(offset, lsn)| Position { offset, lsn })
+        .collect()
+}
+
+/// The durable epoch index file of a source: one frame an epoch with each
+/// binding's end offset and next LSN. `@vesper/flux-client` owns its format
+/// and recovery; this writes and syncs the file. Single writer.
+struct EpochIndex {
+    file: File,
+    count: usize,
+    log: SourceIndex,
 }
 impl EpochIndex {
-    fn frame_len(&self) -> u64 {
-        (FRAME_EPOCH_BYTES + POSITION_BYTES * self.count + SUM) as u64
-    }
-    fn header(fingerprint: &[u8; DIGEST_BYTES], initial: &[(i64, u64)]) -> Result<Vec<u8>, Error> {
-        let mut h = Vec::new();
-        h.extend_from_slice(INDEX_MAGIC);
-        h.extend_from_slice(&INDEX_VERSION.to_le_bytes());
-        h.extend_from_slice(&INDEX_RESERVED.to_le_bytes());
-        h.extend_from_slice(
-            &u32::try_from(initial.len())
-                .map_err(|_| Error::Overflow)?
-                .to_le_bytes(),
-        );
-        h.extend_from_slice(fingerprint);
-        for (o, l) in initial {
-            h.extend_from_slice(&o.to_le_bytes());
-            h.extend_from_slice(&l.to_le_bytes());
-        }
-        let sum = index_sum(INDEX_HEADER_DOMAIN, &h);
-        h.extend_from_slice(&sum);
-        Ok(h)
-    }
     fn create(
         path: &Path,
         fingerprint: &[u8; DIGEST_BYTES],
-        initial: Vec<(i64, u64)>,
+        initial: &[(i64, u64)],
+        max_epochs: u64,
     ) -> Result<Self, Error> {
-        let header = Self::header(fingerprint, &initial)?;
+        let count = initial.len();
+        let header =
+            channel::source_log_header(fingerprint, &positions(initial)).map_err(index_error)?;
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -579,13 +559,9 @@ impl EpochIndex {
         file.write_all(&header).map_err(io)?;
         file.sync_all().map_err(io)?;
         sync_dir(path)?;
-        Ok(Self {
-            file,
-            count: initial.len(),
-            header_len: header.len() as u64,
-            initial,
-            frames: Vec::new(),
-        })
+        let log = channel::source_log_open(&header, fingerprint, count as u64, max_epochs)
+            .map_err(index_error)?;
+        Ok(Self { file, count, log })
     }
     /// Returns the index and the bytes of a torn final append it cut off.
     fn open(
@@ -601,139 +577,47 @@ impl EpochIndex {
             .map_err(io)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(io)?;
-        let header_len = INDEX_FIXED_BYTES + POSITION_BYTES * count + SUM;
-        if bytes.len() < header_len {
-            return Err(Error::Storage("kafka index header"));
-        }
-        let mut initial = Vec::with_capacity(count);
-        for i in 0..count {
-            let at = INDEX_FIXED_BYTES + POSITION_BYTES * i;
-            initial.push((
-                i64::from_le_bytes(
-                    bytes[at..at + OFFSET_BYTES]
-                        .try_into()
-                        .map_err(|_| Error::Overflow)?,
-                ),
-                u64::from_le_bytes(
-                    bytes[at + OFFSET_BYTES..at + POSITION_BYTES]
-                        .try_into()
-                        .map_err(|_| Error::Overflow)?,
-                ),
-            ));
-        }
-        if Self::header(fingerprint, &initial)? != bytes[..header_len] {
-            return Err(Error::Storage("kafka index header"));
-        }
-        let mut index = Self {
-            file,
-            count,
-            header_len: header_len as u64,
-            initial,
-            frames: Vec::new(),
-        };
-        let frame_len = index.frame_len() as usize;
-        let body = &bytes[header_len..];
-        let full = body.len() / frame_len;
-        let mut keep = 0;
-        for i in 0..full {
-            let frame = &body[i * frame_len..(i + 1) * frame_len];
-            match index.parse_frame(frame, i as u64) {
-                Ok(f) => {
-                    if index.frames.len() as u64 >= max_epochs {
-                        return Err(Error::Limit("kafka epochs"));
-                    }
-                    index.frames.push(f);
-                    keep = i + 1;
-                }
-                // A final frame failing its checksum is a torn append; a bad
-                // frame before the end, or a checksummed frame with invalid
-                // contents, is corruption.
-                Err(Error::Storage("kafka index checksum"))
-                    if i + 1 == full && body.len() == full * frame_len =>
-                {
-                    break;
-                }
-                Err(Error::Storage("kafka index checksum")) => {
-                    return Err(Error::Storage("corrupt kafka index"));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let end = header_len + keep * frame_len;
-        let torn = (bytes.len() - end) as u64;
+        let log = channel::source_log_open(&bytes, fingerprint, count as u64, max_epochs)
+            .map_err(index_error)?;
+        let keep = channel::source_log_keep(&log);
+        let torn = (bytes.len() as u64).saturating_sub(keep);
         if torn > 0 {
-            index.file.set_len(end as u64).map_err(io)?;
-            index.file.sync_all().map_err(io)?;
+            file.set_len(keep).map_err(io)?;
+            file.sync_all().map_err(io)?;
         }
-        Ok((index, torn))
+        Ok((Self { file, count, log }, torn))
     }
-    fn parse_frame(&self, frame: &[u8], epoch: u64) -> Result<Vec<(i64, u64)>, Error> {
-        let (body, sum) = frame.split_at(frame.len() - SUM);
-        if index_sum(INDEX_FRAME_DOMAIN, body) != sum {
-            return Err(Error::Storage("kafka index checksum"));
-        }
-        if u64::from_le_bytes(
-            body[..FRAME_EPOCH_BYTES]
-                .try_into()
-                .map_err(|_| Error::Overflow)?,
-        ) != epoch
-        {
-            return Err(Error::Storage("corrupt kafka index"));
-        }
-        let previous = match epoch.checked_sub(1) {
-            None => &self.initial,
-            Some(p) => self
-                .frames
-                .get(usize::try_from(p).map_err(|_| Error::Overflow)?)
-                .ok_or(Error::Storage("corrupt kafka index"))?,
-        };
-        let mut out = Vec::with_capacity(self.count);
-        for (i, &(po, pl)) in previous.iter().enumerate().take(self.count) {
-            let at = FRAME_EPOCH_BYTES + POSITION_BYTES * i;
-            let o = i64::from_le_bytes(
-                body[at..at + OFFSET_BYTES]
-                    .try_into()
-                    .map_err(|_| Error::Overflow)?,
-            );
-            let l = u64::from_le_bytes(
-                body[at + OFFSET_BYTES..at + POSITION_BYTES]
-                    .try_into()
-                    .map_err(|_| Error::Overflow)?,
-            );
-            if o < po || l < pl {
-                return Err(Error::Storage("corrupt kafka index"));
-            }
-            out.push((o, l));
-        }
-        Ok(out)
+    fn epochs(&self) -> u64 {
+        channel::source_log_epochs(&self.log)
+    }
+    /// The ends of the next epoch, at most `cap` records past each binding;
+    /// empty when no partition has new records.
+    fn cut(&self, earliest: &[i64], latest: &[i64], cap: i64) -> Result<Vec<i64>, Error> {
+        Ok(channel::source_log_cut(&self.log, earliest, latest, cap)
+            .map_err(index_error)?
+            .iter()
+            .map(|p| p.offset)
+            .collect())
     }
     fn append(&mut self, ends: &[(i64, u64)]) -> Result<u64, Error> {
-        let epoch = self.frames.len() as u64;
-        let mut body = Vec::with_capacity(self.frame_len() as usize);
-        body.extend_from_slice(&epoch.to_le_bytes());
-        for (o, l) in ends {
-            body.extend_from_slice(&o.to_le_bytes());
-            body.extend_from_slice(&l.to_le_bytes());
-        }
-        let sum = index_sum(INDEX_FRAME_DOMAIN, &body);
-        body.extend_from_slice(&sum);
-        let at = self.header_len + epoch * self.frame_len();
+        let epoch = self.epochs();
+        let frame = channel::source_log_frame(&self.log, &positions(ends)).map_err(index_error)?;
+        let at = channel::source_log_keep(&self.log);
         self.file.seek(SeekFrom::Start(at)).map_err(io)?;
-        self.file.write_all(&body).map_err(io)?;
+        self.file.write_all(&frame).map_err(io)?;
         self.file.sync_all().map_err(io)?;
-        self.frames.push(ends.to_vec());
+        channel::source_log_accept(&mut self.log, &frame).map_err(index_error)?;
         Ok(epoch)
     }
     /// Positions before `epoch` (the end of `epoch - 1`).
-    fn start_of(&self, epoch: u64) -> Result<&[(i64, u64)], Error> {
-        match epoch.checked_sub(1) {
-            None => Ok(&self.initial),
-            Some(p) => self
-                .frames
-                .get(usize::try_from(p).map_err(|_| Error::Overflow)?)
-                .map(Vec::as_slice)
-                .ok_or(Error::InputCount),
-        }
+    fn start_of(&self, epoch: u64) -> Result<Vec<(i64, u64)>, Error> {
+        (0..self.count as u64)
+            .map(|binding| {
+                channel::source_log_position(&self.log, epoch, binding)
+                    .map(|p| (p.offset, p.lsn))
+                    .map_err(index_error)
+            })
+            .collect()
     }
 }
 #[cfg(unix)]
@@ -815,7 +699,7 @@ impl std::fmt::Debug for KafkaSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KafkaSource")
             .field("topics", &self.topics)
-            .field("epochs", &self.index.frames.len())
+            .field("epochs", &self.index.epochs())
             .finish_non_exhaustive()
     }
 }
@@ -887,7 +771,8 @@ impl KafkaSource {
                 let (earliest, _) = conn.offsets(&t.topic, t.partition)?;
                 initial.push((earliest, b.first_lsn));
             }
-            (EpochIndex::create(path, &fp, initial)?, 0)
+            let index = EpochIndex::create(path, &fp, &initial, source_limits.max_epochs)?;
+            (index, 0)
         };
         Ok((
             Self {
@@ -916,24 +801,21 @@ impl KafkaSource {
     /// no partition has new records. The epoch's records are decoded and
     /// validated, and its boundary is durable, before this returns.
     pub fn poll(&mut self) -> Result<Option<u64>, Error> {
-        let epoch = self.index.frames.len() as u64;
+        let epoch = self.index.epochs();
         if epoch >= self.source_limits.max_epochs {
             return Err(Error::Limit("kafka epochs"));
         }
-        let start = self.index.start_of(epoch)?.to_vec();
-        let mut ends = Vec::with_capacity(start.len());
-        let mut any = false;
-        let cap = self.source_limits.max_records_per_epoch as i64;
-        for (t, (from, _)) in self.topics.iter().zip(&start) {
-            let (earliest, latest) = self.conn.offsets(&t.topic, t.partition)?;
-            if earliest > *from {
-                return Err(Error::Kafka("offset out of range"));
-            }
-            let end = latest.min(from.saturating_add(cap));
-            any |= end > *from;
-            ends.push(end);
+        let start = self.index.start_of(epoch)?;
+        let mut earliest = Vec::with_capacity(start.len());
+        let mut latest = Vec::with_capacity(start.len());
+        for t in &self.topics {
+            let (first, next) = self.conn.offsets(&t.topic, t.partition)?;
+            earliest.push(first);
+            latest.push(next);
         }
-        if !any {
+        let cap = self.source_limits.max_records_per_epoch as i64;
+        let ends = self.index.cut(&earliest, &latest, cap)?;
+        if ends.is_empty() {
             return Ok(None);
         }
         let (input, lsns, dead) = self.decode(&start, &ends)?;
@@ -967,11 +849,11 @@ impl KafkaSource {
             .topics
             .iter()
             .zip(at)
-            .map(|(t, (o, l))| KafkaPosition {
+            .map(|(t, (offset, next_lsn))| KafkaPosition {
                 topic: t.topic.clone(),
                 partition: t.partition,
-                offset: *o,
-                next_lsn: *l,
+                offset,
+                next_lsn,
             })
             .collect())
     }
@@ -1074,13 +956,13 @@ fn dead_letter(t: &KafkaBinding, offset: i64, record: &KafkaRecord, e: &Error) -
 
 impl EpochSource for KafkaSource {
     fn epochs(&self) -> u64 {
-        self.index.frames.len() as u64
+        self.index.epochs()
     }
     fn read(&self, epoch: u64) -> Result<TickInput, Error> {
         if let Some(t) = self.cache.borrow().get(&epoch) {
             return Ok(t.clone());
         }
-        let start = self.index.start_of(epoch)?.to_vec();
+        let start = self.index.start_of(epoch)?;
         let end = self
             .index
             .start_of(epoch.checked_add(1).ok_or(Error::Overflow)?)?;
@@ -1886,16 +1768,17 @@ mod tests {
     fn index_round_trip_torn_tail_and_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("idx");
-        let mut idx = EpochIndex::create(&path, &fp(), vec![(5, 100), (0, 0)]).unwrap();
+        let mut idx = EpochIndex::create(&path, &fp(), &[(5, 100), (0, 0)], 10).unwrap();
+        let header = std::fs::metadata(&path).unwrap().len();
         assert_eq!(idx.append(&[(9, 104), (2, 2)]).unwrap(), 0);
+        let frame = std::fs::metadata(&path).unwrap().len() - header;
         assert_eq!(idx.append(&[(9, 104), (7, 7)]).unwrap(), 1);
         drop(idx);
         let (idx, torn) = EpochIndex::open(&path, &fp(), 2, 10).unwrap();
         assert_eq!(torn, 0);
-        assert_eq!(idx.start_of(0).unwrap(), &[(5, 100), (0, 0)]);
-        assert_eq!(idx.start_of(2).unwrap(), &[(9, 104), (7, 7)]);
+        assert_eq!(idx.start_of(0).unwrap(), [(5, 100), (0, 0)]);
+        assert_eq!(idx.start_of(2).unwrap(), [(9, 104), (7, 7)]);
         assert_eq!(idx.start_of(3).unwrap_err(), Error::InputCount);
-        let frame = idx.frame_len();
         drop(idx);
         // Wrong fingerprint or binding count.
         assert!(EpochIndex::open(&path, &[8; 32], 2, 10).is_err());
@@ -1907,7 +1790,7 @@ mod tests {
             bytes.truncate(good.len() - cut);
             std::fs::write(&path, &bytes).unwrap();
             let (idx, torn) = EpochIndex::open(&path, &fp(), 2, 10).unwrap();
-            assert_eq!(idx.frames.len(), 1, "cut {cut}");
+            assert_eq!(idx.epochs(), 1, "cut {cut}");
             assert_eq!(torn, frame - cut as u64);
         }
         // A damaged last frame is torn; a damaged middle frame is corruption.
@@ -1916,7 +1799,7 @@ mod tests {
         bytes[n - 40] ^= 1;
         std::fs::write(&path, &bytes).unwrap();
         let (idx, torn) = EpochIndex::open(&path, &fp(), 2, 10).unwrap();
-        assert_eq!((idx.frames.len(), torn), (1, frame));
+        assert_eq!((idx.epochs(), torn), (1, frame));
         let mut bytes = good.clone();
         bytes[n - frame as usize - 40] ^= 1;
         std::fs::write(&path, &bytes).unwrap();
@@ -1926,13 +1809,15 @@ mod tests {
         );
         // Offsets may never move backwards.
         std::fs::remove_file(&path).unwrap();
-        let mut idx = EpochIndex::create(&path, &fp(), vec![(5, 100), (0, 0)]).unwrap();
-        idx.append(&[(4, 100), (0, 0)]).unwrap();
+        let mut idx = EpochIndex::create(&path, &fp(), &[(5, 100), (0, 0)], 10).unwrap();
+        assert_eq!(
+            idx.append(&[(4, 100), (0, 0)]),
+            Err(Error::Storage("corrupt kafka index"))
+        );
         drop(idx);
-        assert!(EpochIndex::open(&path, &fp(), 2, 10).is_err());
         // The epoch limit.
         std::fs::remove_file(&path).unwrap();
-        let mut idx = EpochIndex::create(&path, &fp(), vec![(0, 0)]).unwrap();
+        let mut idx = EpochIndex::create(&path, &fp(), &[(0, 0)], 10).unwrap();
         idx.append(&[(1, 1)]).unwrap();
         idx.append(&[(2, 2)]).unwrap();
         drop(idx);
