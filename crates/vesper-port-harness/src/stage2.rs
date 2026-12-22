@@ -24,8 +24,6 @@ pub const WASMTIME_ENV: &str = "VESPER_PORT_WASMTIME";
 /// The variable the Stage 2 tasks and tests already name the CLI by.
 pub const WASMTIME_FALLBACK_ENV: &str = "WASMTIME_BIN";
 /// Interpreter for raw SH7 builders only. Composed commands still need Wasmtime.
-pub const SERIAL_ENV: &str = "VESPER_STAGE2_SERIAL";
-const SERIAL_VERSION: &str = "vesper-stage2-serial 0.1.0";
 /// Set to `1` to print, as a Cargo warning, why the builder declined.
 pub const VERBOSE_ENV: &str = "VESPER_PORT_BUILDER_VERBOSE";
 
@@ -197,63 +195,12 @@ pub fn wasmtime() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("wasmtime"))
 }
 
-fn serial_path(backend: Backend) -> Option<PathBuf> {
-    if backend == Backend::Sh7 {
-        std::env::var_os(SERIAL_ENV).map(PathBuf::from)
-    } else {
-        None
-    }
-}
-
-/// Select the host for builder requests separately from the composed CLI.
-pub fn builder_host() -> Result<PathBuf, String> {
-    Ok(serial_path(Backend::from_environment()?).unwrap_or_else(wasmtime))
-}
-
-fn check_serial_version(version: &[u8]) -> Result<(), String> {
-    let text = String::from_utf8_lossy(version);
-    if text.trim() != SERIAL_VERSION {
-        return Err(format!("expected {SERIAL_VERSION}, got {text:?}"));
-    }
-    Ok(())
-}
-
-/// Start each raw builder phase on the selected host. An explicit serial
-/// selection must never run another engine, even for an explicit Request.
-pub fn builder_command(runtime: &Path, backend: Backend) -> Result<Command, String> {
-    if let Some(serial) = serial_path(backend) {
-        let canonical = |path: &Path| {
-            path.canonicalize()
-                .map_err(|e| format!("{}: {e}", path.display()))
-        };
-        let runtime = canonical(runtime)?;
-        if runtime != canonical(&serial)? {
-            return Err(format!(
-                "{}: expected {SERIAL_ENV}={}",
-                runtime.display(),
-                serial.display()
-            ));
-        }
-        let version = Command::new(&runtime)
-            .arg("--version")
-            .output()
-            .map_err(|e| format!("{}: {e}", runtime.display()))?;
-        if !version.status.success() {
-            return Err(format!(
-                "{} --version failed ({})",
-                runtime.display(),
-                version.status
-            ));
-        }
-        check_serial_version(&version.stdout)?;
-        let mut command = Command::new(runtime);
-        command.arg("run");
-        return Ok(command);
-    }
+/// Start each raw builder phase on `runtime`.
+pub fn builder_command(runtime: &Path) -> Command {
     // Keep Wasmtime's reservation identical across compilation and execution.
     let mut command = Command::new(runtime);
     command.arg("run").args(memory_reservation_args());
-    Ok(command)
+    command
 }
 
 /// Run the builder on one port. `Ok` holds what it built or declined; an
@@ -353,7 +300,7 @@ fn run_prepared(
     let base = crate::common_ancestor(&dirs);
     let guest = |p: &Path| guest_path(&base, p);
     let command_with = |flag: &str| -> Result<Command, String> {
-        let mut command = builder_command(r.wasmtime, backend)?;
+        let mut command = builder_command(r.wasmtime);
         if precompiled {
             command.args(["-C", "cache=n", "--allow-precompiled"]);
         }
@@ -524,21 +471,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serial_builder_requires_the_exact_interpreter() {
-        check_serial_version(format!("{SERIAL_VERSION}\n").as_bytes()).unwrap();
-        for bad in [
-            "",
-            "wasmtime 51.0.1",
-            "vesper-stage2-serial 9.0.0",
-            "vesper-stage2-serial 0.1.0 extra",
-        ] {
-            assert!(check_serial_version(bad.as_bytes()).is_err());
-        }
-    }
-
-    #[test]
     fn reference_builder_keeps_its_memory_reservation() {
-        let cmd = builder_command(Path::new("wasmtime"), Backend::Cranelift).unwrap();
+        let cmd = builder_command(Path::new("wasmtime"));
         let mut args = cmd.get_args();
         assert_eq!(args.next(), Some(std::ffi::OsStr::new("run")));
         let reservation = memory_reservation_args();

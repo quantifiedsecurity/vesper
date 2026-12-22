@@ -1,0 +1,846 @@
+// Module rdma of @vesper/chorus (see lib.ves): a software model of one-sided
+// RDMA writes with linear leases (§25.1 item 3, §25.2 `InFlightRdmaWrite`).
+//
+// An `RdmaFabric` holds simulated RNICs, one per node. Registering bytes
+// yields a linear `RdmaRegion`; its copyable `RdmaLocalKey` and
+// `RemoteSlotGrant` name it in work requests the way an lkey and an rkey do.
+// Posting a write returns a linear `InFlightRdmaWrite` lease. While any lease
+// on a region is outstanding the host cannot write the region
+// (`RdmaRegionBusy`) or deregister it (`RdmaInFlight`). The simulated RNIC
+// copies the bytes when `rdma_progress` runs, which is after the post, so a
+// host write between post and completion would corrupt the transfer on real
+// hardware; here it is rejected.
+//
+// Keys carry a generation: a stale `RdmaLocalKey` is
+// `RdmaUseAfterDeregister` at post time, and a write to a deregistered (or
+// re-registered) remote region completes with `WcRemoteInvalidKey`. Keys are
+// identifiers, not secrets.
+//
+// A region and a lease are `linear`, so the compiler requires every path to
+// give them back. `rdma_abandon_write` and `rdma_abandon_region` are the only
+// other exits: they record a leak (`rdma_leaks`), and an abandoned write pins
+// its source region for the life of the fabric.
+//
+// A fabric is named by an id the caller assigns. Two fabrics in one program
+// take different ids, which is how each refuses the other's handles.
+//
+// No real RDMA NIC, ibverbs, RoCE or CXL device is used; this validates the
+// modelled ownership protocol only.
+
+pub const RDMA_MAX_REGIONS: u32 = 32768;
+
+// An rkey holds the region slot above this shift and the low bits of the
+// region generation below it.
+const RKEY_SLOT_SHIFT: u32 = 16;
+const RKEY_GENERATION_MASK: u32 = 65535;
+const MAX_IN_FLIGHT: u32 = 4294967295;
+// Marks the end of a queue of work requests or receive completions.
+const NO_ENTRY: u64 = 18446744073709551615;
+
+pub copy struct RdmaAccess {
+    pub remote_write: bool,
+}
+
+pub copy enum RdmaWcStatus {
+    WcSuccess,
+    // Remote key unknown: region deregistered or never registered.
+    WcRemoteInvalidKey,
+    // Remote region does not permit writes, or the range is out of bounds.
+    WcRemoteAccess,
+}
+
+pub copy enum RdmaError {
+    RdmaUnknownNode(u32),
+    // The local key names a region that was deregistered.
+    RdmaUseAfterDeregister,
+    // Host write to a region while this many writes from it are in flight.
+    RdmaRegionBusy(u32),
+    // Deregistration while this many writes are in flight.
+    RdmaInFlight(u32),
+    RdmaOutOfBounds {
+        offset: u64,
+        len: u64,
+        region_len: u64,
+    },
+    RdmaTooManyRegions,
+    // The region, key or grant belongs to another fabric.
+    RdmaForeignHandle,
+    // The work request completed with an error status.
+    RdmaCompletion(RdmaWcStatus),
+}
+
+pub copy struct RdmaLocalKey {
+    pub fabric: u64,
+    pub node: u32,
+    pub slot: u32,
+    pub generation: u32,
+}
+
+// What a remote peer needs to write into a region.
+pub copy struct RemoteSlotGrant {
+    pub fabric: u64,
+    pub node: u32,
+    pub rkey: u32,
+    pub len: u64,
+}
+
+// Completion seen by the writer.
+pub copy struct RdmaWorkCompletion {
+    pub wr_id: u64,
+    pub status: RdmaWcStatus,
+    pub bytes: u64,
+}
+
+// Completion seen by the target of an `RDMA_WRITE_WITH_IMM`.
+pub copy struct RdmaRecvCompletion {
+    pub from: u32,
+    pub imm: u32,
+    pub bytes: u64,
+}
+
+pub copy struct RdmaLeaks {
+    pub leases: u64,
+    pub regions: u64,
+}
+
+// A registered memory region. It exits through `rdma_deregister`.
+pub linear struct RdmaRegion {
+    key: RdmaLocalKey,
+    len: u64,
+}
+
+// Lease on an in-flight one-sided write. The source region stays pinned and
+// immutable until the lease is consumed by `rdma_await_wc` or by an
+// `rdma_poll_wc` that finds the write complete.
+pub linear struct InFlightRdmaWrite {
+    fabric: u64,
+    node: u32,
+    wr_id: u64,
+    // Where the fabric keeps the request.
+    entry: u64,
+}
+
+// The result of `rdma_deregister`: the bytes of the region, or the region
+// that was refused.
+pub linear enum RdmaDeregistered {
+    RdmaReturned(ChunkSeq[u8]),
+    RdmaKeptRegion(RdmaRegion, RdmaError),
+}
+
+// The result of `rdma_poll_wc` and `rdma_await_wc`.
+pub linear enum RdmaOutcome {
+    // The write succeeded and the lease is consumed.
+    RdmaDone(RdmaWorkCompletion),
+    // The write completed with an error status and the lease is consumed.
+    RdmaFailed(RdmaError),
+    // The write has not run yet; the lease is returned.
+    RdmaPending(InFlightRdmaWrite),
+    // The lease belongs to another fabric; it is returned.
+    RdmaForeign(InFlightRdmaWrite),
+}
+
+// The result of abandoning a handle: recorded as a leak, or handed back
+// because it belongs to another fabric.
+pub linear enum RdmaAbandonedWrite {
+    RdmaLeaseLeaked,
+    RdmaLeaseKept(InFlightRdmaWrite),
+}
+
+pub linear enum RdmaAbandonedRegion {
+    RdmaRegionLeaked,
+    RdmaRegionKept(RdmaRegion),
+}
+
+// One registered region. Its bytes are `bytes[off .. off + len]` of the
+// fabric's pool, which holds the live regions back to back.
+copy struct RegionRow {
+    live: bool,
+    node: u32,
+    slot: u32,
+    generation: u32,
+    remote_write: bool,
+    in_flight: u32,
+    off: u64,
+    len: u64,
+}
+
+// One RNIC: the slot and generation counters, and the ends of its send queue
+// and receive completion queue.
+copy struct Nic {
+    next_slot: u32,
+    generation: u32,
+    regions: u32,
+    send_head: u64,
+    send_tail: u64,
+    recv_head: u64,
+    recv_tail: u64,
+}
+
+// Where a posted work request is in its life.
+copy enum WrState {
+    WrQueued,
+    WrCompleted,
+    WrConsumed,
+}
+
+copy struct WorkRequest {
+    wr_id: u64,
+    state: WrState,
+    status: RdmaWcStatus,
+    src: RdmaLocalKey,
+    offset: u64,
+    len: u64,
+    remote: RemoteSlotGrant,
+    remote_offset: u64,
+    imm: u32,
+    // The next request on the same send queue.
+    next: u64,
+}
+
+copy struct RecvEntry {
+    completion: RdmaRecvCompletion,
+    next: u64,
+}
+
+// The simulated fabric.
+pub struct RdmaFabric {
+    id: u64,
+    node_count: u32,
+    nics: ChunkSeq[Nic],
+    // Row index plus one of the region at `slot * node_count + node`, or 0.
+    slot_rows: ChunkSeq[u64],
+    rows: ChunkSeq[RegionRow],
+    free_rows: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+    // Work requests and receive completions. An entry is reused once its
+    // request is consumed or its completion is polled.
+    requests: ChunkSeq[WorkRequest],
+    free_requests: ChunkSeq[u64],
+    next_wr: u64,
+    recvs: ChunkSeq[RecvEntry],
+    free_recvs: ChunkSeq[u64],
+    leaked_leases: u64,
+    leaked_regions: u64,
+}
+
+fn empty_row() -> RegionRow {
+    RegionRow {
+        live: false,
+        node: 0,
+        slot: 0,
+        generation: 0,
+        remote_write: false,
+        in_flight: 0,
+        off: 0,
+        len: 0,
+    }
+}
+
+// Element access. Every index the fabric passes is one it made, so the
+// fallbacks are never read; `try_get` keeps the module free of `Fail`.
+fn row_at(in f: RdmaFabric, i: u64) -> RegionRow {
+    match f.rows.try_get(i) {
+        Option::Some(row) => row,
+        Option::None => empty_row(),
+    }
+}
+
+fn set_row(inout f.{rows}: RdmaFabric, i: u64, row: RegionRow) {
+    let _ = f.rows.try_set(i, row);
+}
+
+fn empty_nic() -> Nic {
+    Nic {
+        next_slot: 0,
+        generation: 0,
+        regions: 0,
+        send_head: NO_ENTRY,
+        send_tail: NO_ENTRY,
+        recv_head: NO_ENTRY,
+        recv_tail: NO_ENTRY,
+    }
+}
+
+fn nic_at(in f: RdmaFabric, node: u32) -> Nic {
+    match f.nics.try_get(widen_u64(node)) {
+        Option::Some(nic) => nic,
+        Option::None => empty_nic(),
+    }
+}
+
+fn set_nic(inout f.{nics}: RdmaFabric, node: u32, nic: Nic) {
+    let _ = f.nics.try_set(widen_u64(node), nic);
+}
+
+fn empty_request() -> WorkRequest {
+    WorkRequest {
+        wr_id: 0,
+        state: WrState::WrConsumed,
+        status: RdmaWcStatus::WcSuccess,
+        src: RdmaLocalKey { fabric: 0, node: 0, slot: 0, generation: 0 },
+        offset: 0,
+        len: 0,
+        remote: RemoteSlotGrant { fabric: 0, node: 0, rkey: 0, len: 0 },
+        remote_offset: 0,
+        imm: 0,
+        next: NO_ENTRY,
+    }
+}
+
+fn request_at(in f: RdmaFabric, i: u64) -> WorkRequest {
+    match f.requests.try_get(i) {
+        Option::Some(request) => request,
+        Option::None => empty_request(),
+    }
+}
+
+fn set_request(inout f.{requests}: RdmaFabric, i: u64, request: WorkRequest) {
+    let _ = f.requests.try_set(i, request);
+}
+
+fn empty_recv() -> RecvEntry {
+    RecvEntry { completion: RdmaRecvCompletion { from: 0, imm: 0, bytes: 0 }, next: NO_ENTRY }
+}
+
+fn recv_at(in f: RdmaFabric, i: u64) -> RecvEntry {
+    match f.recvs.try_get(i) {
+        Option::Some(entry) => entry,
+        Option::None => empty_recv(),
+    }
+}
+
+fn set_recv(inout f.{recvs}: RdmaFabric, i: u64, entry: RecvEntry) {
+    let _ = f.recvs.try_set(i, entry);
+}
+
+pub fn rdma_fabric_new(id: u64, nodes: u32) -> RdmaFabric {
+    let mut nics: ChunkSeq[Nic] = ChunkSeq::new[Nic]();
+    nics.resize(widen_u64(nodes), empty_nic());
+    RdmaFabric {
+        id,
+        node_count: nodes,
+        nics,
+        slot_rows: ChunkSeq::new[u64](),
+        rows: ChunkSeq::new[RegionRow](),
+        free_rows: ChunkSeq::new[u64](),
+        bytes: ChunkSeq::new[u8](),
+        requests: ChunkSeq::new[WorkRequest](),
+        free_requests: ChunkSeq::new[u64](),
+        next_wr: 1,
+        recvs: ChunkSeq::new[RecvEntry](),
+        free_recvs: ChunkSeq::new[u64](),
+        leaked_leases: 0,
+        leaked_regions: 0,
+    }
+}
+
+pub fn rdma_local_key(in region: RdmaRegion) -> RdmaLocalKey {
+    region.key
+}
+
+fn rkey_of(slot: u32, generation: u32) -> u32 {
+    (slot << RKEY_SLOT_SHIFT) | (generation & RKEY_GENERATION_MASK)
+}
+
+pub fn rdma_grant(in region: RdmaRegion) -> RemoteSlotGrant {
+    RemoteSlotGrant {
+        fabric: region.key.fabric,
+        node: region.key.node,
+        rkey: rkey_of(region.key.slot, region.key.generation),
+        len: region.len,
+    }
+}
+
+pub fn rdma_region_len(in region: RdmaRegion) -> u64 {
+    region.len
+}
+
+pub fn rdma_region_is_empty(in region: RdmaRegion) -> bool {
+    region.len == 0
+}
+
+pub fn rdma_wr_id(in lease: InFlightRdmaWrite) -> u64 {
+    lease.wr_id
+}
+
+// The row of the live region at `slot` of `node`, plus one, or 0.
+fn row_plus_one(in f: RdmaFabric, node: u32, slot: u32) -> u64 {
+    let at = widen_u64(slot) *% widen_u64(f.node_count) +% widen_u64(node);
+    f.slot_rows.try_get(at).unwrap_or(0)
+}
+
+fn set_slot_row(inout f.{node_count, slot_rows}: RdmaFabric, node: u32, slot: u32, value: u64) {
+    let at = widen_u64(slot) *% widen_u64(f.node_count) +% widen_u64(node);
+    if at >= f.slot_rows.len() {
+        f.slot_rows.resize(at +% 1, 0);
+    }
+    let _ = f.slot_rows.try_set(at, value);
+}
+
+// The row a local key names.
+fn key_row(in f: RdmaFabric, key: RdmaLocalKey) -> Result[u64, RdmaError] {
+    if key.fabric != f.id {
+        return Result::Err(RdmaError::RdmaForeignHandle);
+    }
+    if key.node >= f.node_count {
+        return Result::Err(RdmaError::RdmaUnknownNode(key.node));
+    }
+    let found = row_plus_one(in f, key.node, key.slot);
+    if found == 0 || row_at(in f, found -% 1).generation != key.generation {
+        return Result::Err(RdmaError::RdmaUseAfterDeregister);
+    }
+    Result::Ok(found -% 1)
+}
+
+// The row a remote grant names, plus one, or 0.
+fn grant_row_plus_one(in f: RdmaFabric, node: u32, rkey: u32) -> u64 {
+    if node >= f.node_count {
+        return 0;
+    }
+    let found = row_plus_one(in f, node, rkey >> RKEY_SLOT_SHIFT);
+    if found == 0 {
+        return 0;
+    }
+    if (row_at(in f, found -% 1).generation & RKEY_GENERATION_MASK)
+        != (rkey & RKEY_GENERATION_MASK)
+    {
+        return 0;
+    }
+    found
+}
+
+fn copy_bytes(in f: RdmaFabric, off: u64, len: u64) -> ChunkSeq[u8] {
+    let mut copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](len);
+    for i in 0..len {
+        copy.push(f.bytes.try_get(off +% i).unwrap_or(0));
+    }
+    copy
+}
+
+fn put_bytes(inout f.{bytes}: RdmaFabric, off: u64, in data: Slice[u8]) {
+    for i in 0..data.len() {
+        let _ = f.bytes.try_set(off +% i, data.try_get(i).unwrap_or(0));
+    }
+}
+
+// Keep `request` in a consumed entry, or a new one. Returns the entry.
+fn store_request(inout f.{free_requests, requests}: RdmaFabric, request: WorkRequest) -> u64 {
+    let free = f.free_requests.len();
+    if free == 0 {
+        f.requests.push(request);
+        return f.requests.len() -% 1;
+    }
+    let entry = f.free_requests.try_get(free -% 1).unwrap_or(0);
+    f.free_requests.truncate(free -% 1);
+    set_request(inout f, entry, request);
+    entry
+}
+
+// Keep a receive completion in a polled entry, or a new one.
+fn store_recv(inout f.{free_recvs, recvs}: RdmaFabric, completion: RdmaRecvCompletion) -> u64 {
+    let added = RecvEntry { completion, next: NO_ENTRY };
+    let free = f.free_recvs.len();
+    if free == 0 {
+        f.recvs.push(added);
+        return f.recvs.len() -% 1;
+    }
+    let entry = f.free_recvs.try_get(free -% 1).unwrap_or(0);
+    f.free_recvs.truncate(free -% 1);
+    set_recv(inout f, entry, added);
+    entry
+}
+
+// A freed row, or a new one, with `len` bytes at the end of the pool.
+fn take_row(inout f.{bytes, free_rows, rows}: RdmaFabric, len: u64) -> u64 {
+    let off = f.bytes.len();
+    f.bytes.resize(off +% len, 0);
+    let mut added = empty_row();
+    added.off = off;
+    added.len = len;
+    let free = f.free_rows.len();
+    if free == 0 {
+        f.rows.push(added);
+        return f.rows.len() -% 1;
+    }
+    let row = f.free_rows.try_get(free -% 1).unwrap_or(0);
+    f.free_rows.truncate(free -% 1);
+    let _ = f.rows.try_set(row, added);
+    row
+}
+
+// Take `region`'s bytes out of the pool and close the gap.
+fn drop_bytes(inout f.{bytes, rows}: RdmaFabric, region: RegionRow) {
+    let end = f.bytes.len();
+    for i in region.off +% region.len..end {
+        let moved = f.bytes.try_get(i).unwrap_or(0);
+        let _ = f.bytes.try_set(i -% region.len, moved);
+    }
+    f.bytes.truncate(end -% region.len);
+    for i in 0..f.rows.len() {
+        let mut row = f.rows.try_get(i).unwrap_or(empty_row());
+        if row.live && row.off > region.off {
+            row.off = row.off -% region.len;
+            let _ = f.rows.try_set(i, row);
+        }
+    }
+}
+
+// Register a copy of `data` on `node`'s RNIC.
+pub fn rdma_register(
+    inout f: RdmaFabric,
+    node: u32,
+    in data: Slice[u8],
+    access: RdmaAccess,
+) -> Result[RdmaRegion, RdmaError] {
+    if node >= f.node_count {
+        return Result::Err(RdmaError::RdmaUnknownNode(node));
+    }
+    let mut nic = nic_at(in f, node);
+    if nic.regions >= RDMA_MAX_REGIONS {
+        return Result::Err(RdmaError::RdmaTooManyRegions);
+    }
+    let mut slot = nic.next_slot;
+    while row_plus_one(in f, node, slot) != 0 {
+        slot = (slot +% 1) % RDMA_MAX_REGIONS;
+    }
+    nic.next_slot = (slot +% 1) % RDMA_MAX_REGIONS;
+    nic.generation = nic.generation +% 1;
+    nic.regions = nic.regions +% 1;
+    set_nic(inout f, node, nic);
+    let len = data.len();
+    let row = take_row(inout f, len);
+    let mut region = row_at(in f, row);
+    region.live = true;
+    region.node = node;
+    region.slot = slot;
+    region.generation = nic.generation;
+    region.remote_write = access.remote_write;
+    region.in_flight = 0;
+    set_row(inout f, row, region);
+    put_bytes(inout f, region.off, in data);
+    set_slot_row(inout f, node, slot, row +% 1);
+    Result::Ok(
+        RdmaRegion {
+            key: RdmaLocalKey { fabric: f.id, node, slot, generation: nic.generation },
+            len,
+        },
+    )
+}
+
+fn release_region(inout f: RdmaFabric, row: u64) -> ChunkSeq[u8] {
+    let mut region = row_at(in f, row);
+    let data = copy_bytes(in f, region.off, region.len);
+    region.live = false;
+    set_row(inout f, row, region);
+    f.free_rows.push(row);
+    drop_bytes(inout f.{bytes, rows}, region);
+    set_slot_row(inout f, region.node, region.slot, 0);
+    let mut nic = nic_at(in f, region.node);
+    nic.regions = nic.regions -% 1;
+    set_nic(inout f, region.node, nic);
+    data
+}
+
+// Deregister and return the bytes. A refused region is handed back.
+pub fn rdma_deregister(inout f: RdmaFabric, sink region: RdmaRegion) -> RdmaDeregistered {
+    match key_row(in f, region.key) {
+        Result::Err(e) => RdmaDeregistered::RdmaKeptRegion(region, e),
+        Result::Ok(row) => {
+            let in_flight = row_at(in f, row).in_flight;
+            if in_flight > 0 {
+                return RdmaDeregistered::RdmaKeptRegion(region, RdmaError::RdmaInFlight(in_flight));
+            }
+            let RdmaRegion { key: _, len: _ } = region;
+            RdmaDeregistered::RdmaReturned(release_region(inout f, row))
+        },
+    }
+}
+
+// Host write into a region (for example filling the next batch). Returns the
+// number of bytes written.
+pub fn rdma_write_local(
+    inout f: RdmaFabric,
+    in region: RdmaRegion,
+    offset: u64,
+    in data: Slice[u8],
+) -> Result[u64, RdmaError] {
+    match key_row(in f, region.key) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(row) => {
+            let target = row_at(in f, row);
+            if target.in_flight > 0 {
+                return Result::Err(RdmaError::RdmaRegionBusy(target.in_flight));
+            }
+            let len = data.len();
+            if offset > target.len || len > target.len -% offset {
+                return Result::Err(
+                    RdmaError::RdmaOutOfBounds { offset, len, region_len: target.len },
+                );
+            }
+            put_bytes(inout f, target.off +% offset, in data);
+            Result::Ok(len)
+        },
+    }
+}
+
+// Host read of a region (always allowed: the RNIC only reads too).
+pub fn rdma_read_local(in f: RdmaFabric, in region: RdmaRegion) -> Result[ChunkSeq[u8], RdmaError] {
+    match key_row(in f, region.key) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(row) => {
+            let region = row_at(in f, row);
+            Result::Ok(copy_bytes(in f, region.off, region.len))
+        },
+    }
+}
+
+// Post `RDMA_WRITE_WITH_IMM` of `src[offset .. offset + len]` into
+// `remote[remote_offset ..]`.
+pub fn rdma_post_write_with_imm(
+    inout f: RdmaFabric,
+    src: RdmaLocalKey,
+    offset: u64,
+    len: u64,
+    remote: RemoteSlotGrant,
+    remote_offset: u64,
+    imm: u32,
+) -> Result[InFlightRdmaWrite, RdmaError] {
+    if remote.fabric != f.id {
+        return Result::Err(RdmaError::RdmaForeignHandle);
+    }
+    if remote.node >= f.node_count {
+        return Result::Err(RdmaError::RdmaUnknownNode(remote.node));
+    }
+    let row = match key_row(in f, src) {
+        Result::Err(e) => return Result::Err(e),
+        Result::Ok(row) => row,
+    };
+    let mut source = row_at(in f, row);
+    if offset > source.len || len > source.len -% offset {
+        return Result::Err(
+            RdmaError::RdmaOutOfBounds { offset, len, region_len: source.len },
+        );
+    }
+    if source.in_flight == MAX_IN_FLIGHT {
+        return Result::Err(RdmaError::RdmaRegionBusy(MAX_IN_FLIGHT));
+    }
+    source.in_flight = source.in_flight +% 1;
+    set_row(inout f, row, source);
+    let wr_id = f.next_wr;
+    f.next_wr = f.next_wr +% 1;
+    let index = store_request(
+        inout f,
+        WorkRequest {
+            wr_id,
+            state: WrState::WrQueued,
+            status: RdmaWcStatus::WcSuccess,
+            src,
+            offset,
+            len,
+            remote,
+            remote_offset,
+            imm,
+            next: NO_ENTRY,
+        },
+    );
+    let mut nic = nic_at(in f, src.node);
+    if nic.send_tail == NO_ENTRY {
+        nic.send_head = index;
+    } else {
+        let mut last = request_at(in f, nic.send_tail);
+        last.next = index;
+        set_request(inout f, nic.send_tail, last);
+    }
+    nic.send_tail = index;
+    set_nic(inout f, src.node, nic);
+    Result::Ok(InFlightRdmaWrite { fabric: f.id, node: src.node, wr_id, entry: index })
+}
+
+// Write `data` into the remote region of `request`.
+fn place(inout f: RdmaFabric, request: WorkRequest, in data: Slice[u8]) -> RdmaWcStatus {
+    let found = grant_row_plus_one(in f, request.remote.node, request.remote.rkey);
+    if found == 0 {
+        return RdmaWcStatus::WcRemoteInvalidKey;
+    }
+    let target = row_at(in f, found -% 1);
+    if !target.remote_write {
+        return RdmaWcStatus::WcRemoteAccess;
+    }
+    if request.remote_offset > target.len || request.len > target.len -% request.remote_offset {
+        return RdmaWcStatus::WcRemoteAccess;
+    }
+    put_bytes(inout f, target.off +% request.remote_offset, in data);
+    RdmaWcStatus::WcSuccess
+}
+
+fn push_recv(inout f: RdmaFabric, node: u32, completion: RdmaRecvCompletion) {
+    let index = store_recv(inout f, completion);
+    let mut nic = nic_at(in f, node);
+    if nic.recv_tail == NO_ENTRY {
+        nic.recv_head = index;
+    } else {
+        let mut last = recv_at(in f, nic.recv_tail);
+        last.next = index;
+        set_recv(inout f, nic.recv_tail, last);
+    }
+    nic.recv_tail = index;
+    set_nic(inout f, node, nic);
+}
+
+// Execute the request at the head of `node`'s send queue.
+fn run_head(inout f: RdmaFabric, node: u32) {
+    let mut nic = nic_at(in f, node);
+    let index = nic.send_head;
+    let mut request = request_at(in f, index);
+    nic.send_head = request.next;
+    if nic.send_head == NO_ENTRY {
+        nic.send_tail = NO_ENTRY;
+    }
+    set_nic(inout f, node, nic);
+    // The DMA read of the source happens now, not at post time. The source
+    // region is pinned by the lease, so its row is still live.
+    let source = row_at(in f, row_plus_one(in f, node, request.src.slot) -% 1);
+    let data = copy_bytes(in f, source.off +% request.offset, request.len);
+    request.status = place(inout f, request, in data[0..data.len()]);
+    request.state = WrState::WrCompleted;
+    set_request(inout f, index, request);
+    if request.status == RdmaWcStatus::WcSuccess {
+        push_recv(
+            inout f,
+            request.remote.node,
+            RdmaRecvCompletion { from: node, imm: request.imm, bytes: request.len },
+        );
+    }
+}
+
+// Let every RNIC execute up to `max` queued work requests, in node order.
+// Returns how many ran.
+pub fn rdma_progress(inout f: RdmaFabric, max: u64) -> u64 {
+    let mut done: u64 = 0;
+    for node in 0..f.node_count {
+        while done < max && nic_at(in f, node).send_head != NO_ENTRY {
+            run_head(inout f, node);
+            done = done +% 1;
+        }
+    }
+    done
+}
+
+// Whether the write of `lease` has completed and is not yet consumed.
+fn completed(in f: RdmaFabric, in lease: InFlightRdmaWrite) -> bool {
+    let request = request_at(in f, lease.entry);
+    request.wr_id == lease.wr_id && request.state == WrState::WrCompleted
+}
+
+// Consume a completed lease: unpin its source and report the completion.
+fn finish_lease(inout f: RdmaFabric, sink lease: InFlightRdmaWrite) -> RdmaOutcome {
+    let InFlightRdmaWrite { fabric: _, node: _, wr_id, entry } = lease;
+    let mut request = request_at(in f, entry);
+    request.state = WrState::WrConsumed;
+    set_request(inout f, entry, request);
+    f.free_requests.push(entry);
+    // The lease kept the source registered, so its row is still live.
+    let row = row_plus_one(in f, request.src.node, request.src.slot) -% 1;
+    let mut source = row_at(in f, row);
+    source.in_flight = source.in_flight -% 1;
+    set_row(inout f, row, source);
+    if request.status == RdmaWcStatus::WcSuccess {
+        RdmaOutcome::RdmaDone(
+            RdmaWorkCompletion { wr_id, status: request.status, bytes: request.len },
+        )
+    } else {
+        RdmaOutcome::RdmaFailed(RdmaError::RdmaCompletion(request.status))
+    }
+}
+
+// Non-blocking completion check.
+pub fn rdma_poll_wc(inout f: RdmaFabric, sink lease: InFlightRdmaWrite) -> RdmaOutcome {
+    if lease.fabric != f.id {
+        return RdmaOutcome::RdmaForeign(lease);
+    }
+    if completed(in f, in lease) {
+        finish_lease(inout f, sink lease)
+    } else {
+        RdmaOutcome::RdmaPending(lease)
+    }
+}
+
+// Drive the RNICs until `lease` completes, then consume it.
+pub fn rdma_await_wc(inout f: RdmaFabric, sink lease: InFlightRdmaWrite) -> RdmaOutcome {
+    if lease.fabric != f.id {
+        return RdmaOutcome::RdmaForeign(lease);
+    }
+    if !completed(in f, in lease) {
+        let _ran = rdma_progress(inout f, NO_ENTRY);
+    }
+    if completed(in f, in lease) {
+        finish_lease(inout f, sink lease)
+    } else {
+        // Only a lease of another fabric with the same id gets here.
+        RdmaOutcome::RdmaForeign(lease)
+    }
+}
+
+// Next receive completion (immediate data) on `node`.
+pub fn rdma_poll_recv(inout f: RdmaFabric, node: u32) -> Option[RdmaRecvCompletion] {
+    if node >= f.node_count {
+        return Option::None;
+    }
+    let mut nic = nic_at(in f, node);
+    if nic.recv_head == NO_ENTRY {
+        return Option::None;
+    }
+    let entry = recv_at(in f, nic.recv_head);
+    f.free_recvs.push(nic.recv_head);
+    nic.recv_head = entry.next;
+    if nic.recv_head == NO_ENTRY {
+        nic.recv_tail = NO_ENTRY;
+    }
+    set_nic(inout f, node, nic);
+    Option::Some(entry.completion)
+}
+
+// Give up on a write without waiting for it. Its source region stays pinned.
+pub fn rdma_abandon_write(
+    inout f.{id, leaked_leases}: RdmaFabric,
+    sink lease: InFlightRdmaWrite,
+) -> RdmaAbandonedWrite {
+    if lease.fabric != f.id {
+        return RdmaAbandonedWrite::RdmaLeaseKept(lease);
+    }
+    let InFlightRdmaWrite { fabric: _, node: _, wr_id: _, entry: _ } = lease;
+    f.leaked_leases = f.leaked_leases +% 1;
+    RdmaAbandonedWrite::RdmaLeaseLeaked
+}
+
+// Give up a region without deregistering it. It stays registered.
+pub fn rdma_abandon_region(
+    inout f.{id, leaked_regions}: RdmaFabric,
+    sink region: RdmaRegion,
+) -> RdmaAbandonedRegion {
+    if region.key.fabric != f.id {
+        return RdmaAbandonedRegion::RdmaRegionKept(region);
+    }
+    let RdmaRegion { key: _, len: _ } = region;
+    f.leaked_regions = f.leaked_regions +% 1;
+    RdmaAbandonedRegion::RdmaRegionLeaked
+}
+
+// Leases and regions abandoned without their consuming exit.
+pub fn rdma_leaks(in f: RdmaFabric) -> RdmaLeaks {
+    RdmaLeaks { leases: f.leaked_leases, regions: f.leaked_regions }
+}
+
+// Read a region by its remote grant (for tests standing in for the remote
+// host's own view of its memory).
+pub fn rdma_read_remote(in f: RdmaFabric, grant: RemoteSlotGrant) -> Option[ChunkSeq[u8]] {
+    if grant.fabric != f.id {
+        return Option::None;
+    }
+    let found = grant_row_plus_one(in f, grant.node, grant.rkey);
+    if found == 0 {
+        return Option::None;
+    }
+    let row = row_at(in f, found -% 1);
+    Option::Some(copy_bytes(in f, row.off, row.len))
+}

@@ -124,11 +124,11 @@ fn linked_rust_closure_has_only_seed_packages() {
              `<crate>-seed` package instead (docs/maintenance/porting-a-crate.md)"
         );
     }
-    // The guard sees ports at all: vesper-chorus, outside the
-    // closure, is port-backed and links the port-backed vesper-simpulse.
+    // The guard sees ports at all: vesper-aether, outside the
+    // closure, is port-backed and links the port-backed vesper-loom-cas.
     assert_eq!(
-        violations(&meta, "vesper-chorus"),
-        ["vesper-chorus", "vesper-simpulse"]
+        violations(&meta, "vesper-aether"),
+        ["vesper-aether", "vesper-loom-cas"]
     );
 }
 

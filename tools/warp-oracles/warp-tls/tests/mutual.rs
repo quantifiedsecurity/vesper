@@ -11,11 +11,11 @@ use vesper_warp_tls::{
 };
 
 const CLIENT_CA: &[u8] =
-    include_bytes!("../../../../crates/vesper-chorus/tests/fixtures/pki/chorus-ca.der");
+    include_bytes!("../../../../tests/executable/chorus-warp/data/pki/chorus-ca.der");
 const CLIENT_CERT: &[u8] =
-    include_bytes!("../../../../crates/vesper-chorus/tests/fixtures/pki/node0.der");
+    include_bytes!("../../../../tests/executable/chorus-warp/data/pki/node0.der");
 const CLIENT_KEY: &[u8] =
-    include_bytes!("../../../../crates/vesper-chorus/tests/fixtures/pki/node0.key.der");
+    include_bytes!("../../../../tests/executable/chorus-warp/data/pki/node0.key.der");
 const CLIENT_NAME: &[u8] = b"node0.chorus.test";
 const WRONG_NAME: &[u8] = b"node1.chorus.test";
 const AFTER_EXPIRY: u64 = 6_000_000_000;

@@ -542,7 +542,7 @@ pub const DRIVER_REFUSAL_EXIT: u64 = 1;
 pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 
 const QUARRY_PROBES: &str = "the vesper-quarry probe suite in crates/vesper-quarry";
-const CHORUS_PROBES: &str = "the durable and replica probes in crates/vesper-chorus";
+const CHORUS_WARP_REPLAY: &str = "tests/executable/chorus-warp in aspect acceptance test-goldens";
 const PRISM_PORTS: &str =
     "the Prism differential ports in vesper-port-harness/tests/support/ports.rs";
 const H3_BUILDS: &str = "the H3 package builds in crates/vesper-prism-h3";
@@ -575,13 +575,20 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-bench-layout",
         "tests/executable/bench-layout in aspect acceptance test-goldens",
     ),
-    ("vesper-chorus-durable", CHORUS_PROBES),
-    ("vesper-chorus-durable-probe", CHORUS_PROBES),
-    ("vesper-chorus-replica-probe", CHORUS_PROBES),
+    (
+        "vesper-chorus",
+        "tests/executable/chorus-* in aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-chorus-durable",
+        "tests/executable/chorus-sim-4 in aspect acceptance test-goldens",
+    ),
     (
         "vesper-chorus-sim",
         "tests/executable/chorus-sim-1 to chorus-sim-4",
     ),
+    ("vesper-chorus-warp", CHORUS_WARP_REPLAY),
+    ("vesper-chorus-warp-live", CHORUS_WARP_REPLAY),
     ("vesper-chrono-activation", CHRONO_TRACKED_HOST),
     ("vesper-chrono-activation-check", CHRONO_TRACKED_HOST),
     ("vesper-chrono-activation-watch", CHRONO_TRACKED_HOST),

@@ -243,44 +243,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-chorus": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-        struct(
-            name = "warp_package",
-            directory = "vesper/warp",
-            deps = [
-                "//crates/vesper-chorus:port_package",
-                "//packages/vesper-aegis:package",
-                "//packages/vesper-crypto:package",
-                "//packages/vesper-prism-h3-endpoint:package",
-                "//packages/vesper-prism-h3-warp:package",
-                "//packages/vesper-prism-h3:package",
-                "//packages/vesper-warp-crypto:package",
-                "//packages/vesper-warp-tls:package",
-                "//packages/vesper-warp-umem:package",
-                "//packages/vesper-warp-xdp-codec:package",
-                "//packages/vesper-warp:package",
-            ],
-        ),
-        struct(
-            name = "live_package",
-            directory = "vesper/warp/live",
-            deps = [
-                "//crates/vesper-chorus:port_package",
-                "//crates/vesper-chorus:warp_package",
-                "//packages/vesper-crypto:package",
-                "//packages/vesper-prism-h3-endpoint:package",
-                "//packages/vesper-prism-h3-warp:package",
-                "//packages/vesper-prism-h3:package",
-                "//packages/vesper-warp-crypto:package",
-                "//packages/vesper-warp-tls:package",
-                "//packages/vesper-warp:package",
-            ],
-        ),
-    ],
     "crates/vesper-chrono/vesper": [
         struct(
             name = "package",

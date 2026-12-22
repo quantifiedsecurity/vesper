@@ -50,4 +50,4 @@ Run the suites when you change the Vesper libraries they cover, and compare the 
 - Do not add this workspace to the root `Cargo.toml`, and do not give a crate here a Bazel target or
   a workflow.
 - Keep the fixture paths in the tests pointing at `vesper-warp-tls/tests`, `crates/vesper-prism-h3/tests`,
-  `crates/vesper-chorus/tests` and `crates/vesper-crypto-sys/tests`.
+  `tests/executable/chorus-warp/data/pki` and `crates/vesper-crypto-sys/tests`.

@@ -10,9 +10,6 @@ _FIBER_ABI = "vesper-fiber-abi"
 _SIMD_PACKAGE = "packages/vesper-simd-native"
 _SIMD_COMPONENT = "simd-native.wasm"
 _STAGE2_GATE = "vesper-stage2-gate"
-_SERIAL = "vesper-stage2-serial"
-_EXAMPLE = "examples/fibonacci.ves"
-_GUEST_OUT = "/out"
 _NATIVE_OBJECT_TEST = "stage2_native_objects"
 _HOSTED_SEQUENCE_TEST = "hosted_sequence_runtime_objects"
 _SIMD_ACCEPTANCE = ["test-simd-x86-64", "test-simd-aarch64"]
@@ -27,63 +24,6 @@ def _require_independent_crate(ctx: TaskContext, root: str, package: str, edges 
     found = [name for name in crates if is_cranelift(name)]
     if found:
         ctx.std.process.exit(1, "%s depends on %s" % (package, ", ".join(sorted(found))))
-
-def _serial_compiler(ctx, root):
-    stream = capture(ctx, "cargo", [
-        "build", "--locked", "--message-format=json", "-p", _SERIAL, "--bin", _SERIAL,
-    ], root)
-    for line in stream.splitlines():
-        event = json.decode(line)
-        if event["reason"] == "compiler-artifact" and event["target"]["name"] == _SERIAL and event.get("executable"):
-            return event["executable"]
-    fail("Cargo did not return the serial host executable")
-
-def _qualify_serial(ctx: TaskContext) -> int:
-    root = ctx.std.env.aspect_root_dir()
-    fetch_seed(ctx, root)
-    aspect = ctx.std.env.current_exe()
-    check(ctx, "cargo", ["test", "--locked", "-p", _SERIAL], root)
-    serial = _serial_compiler(ctx, root)
-    check(ctx, aspect, ["ci", "check-cranelift-artifact", "--", serial], root)
-    serial_env = {"VESPER_STAGE2_SERIAL": serial}
-    bootstrap = ["bootstrap", "stage2", "--"]
-    selected = capture(ctx, aspect, bootstrap + ["which-host"], root, serial_env).strip()
-    if selected != serial:
-        fail("Bootstrap selected the wrong Stage 2 host: " + selected)
-    reference = capture(ctx, aspect, bootstrap + ["which"], root, {"VESPER_ALLOW_UNPINNED_WASMTIME": "0"}).strip()
-    work = scratch_dir(ctx, "vesper-serial-")
-    for name, binary in [("component", reference), ("core", selected)]:
-        path = work + "/" + name
-        ctx.std.fs.create_dir_all(path + "/pkg/src")
-        ctx.std.fs.copy(root + "/" + _EXAMPLE, path + "/pkg/src/main.ves")
-        ctx.std.fs.write(path + "/pkg/Loom.toml", '[package]\nname = "probe"\nversion = "0.1.0"\n')
-        args = [
-            "run", "--dir", root + "::.", "--dir", path + "::" + _GUEST_OUT,
-            "--argv0", "stage2", SEED,
-        ]
-        if name == "core":
-            check(ctx, aspect, bootstrap + ["run", SEED, _GUEST_OUT + "/pkg", path + "/pkg.wasm"], root, serial_env)
-        else:
-            check(ctx, binary, args + [_GUEST_OUT + "/pkg", _GUEST_OUT + "/pkg.wasm", "main"], root)
-        # Invoke each engine directly to compare Stage 2's error diagnostic.
-        # The bootstrap task itself treats .err.txt as a command failure.
-        check(ctx, binary, args + [_GUEST_OUT + "/missing", _GUEST_OUT + "/missing.wasm", "main"], root)
-        if ctx.std.fs.exists(path + "/missing.wasm") or ctx.std.fs.exists(path + "/pkg.wasm.err.txt"):
-            fail("Unexpected seed output under " + name)
-    for output in ["pkg.wasm", "missing.wasm.err.txt"]:
-        expected = work + "/component/" + output
-        actual = work + "/core/" + output
-        if not ctx.std.fs.exists(expected) or not ctx.std.fs.metadata(expected).size:
-            fail("Missing or empty reference output: " + expected)
-        check(ctx, "cmp", [expected, actual], root)
-    return 0
-
-qualify_stage2_serial = task(
-    kind = "qualify-stage2-serial",
-    group = ["ci"],
-    summary = "Compare serial Wasmi seed output and diagnostics to the Wasmtime component",
-    implementation = _qualify_serial,
-)
 
 def _qualify(ctx: TaskContext) -> int:
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":

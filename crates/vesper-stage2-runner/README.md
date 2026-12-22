@@ -24,9 +24,7 @@ ways: identical.
 The runner links no Vesper native code generator: Stage 2 builders generate
 code with the SH7 backend inside the guest, and a module that imports
 `vesper:cranelift/vcl` fails to link. Wasmtime's own Cranelift backend
-executes the Wasm. The separate
-[`vesper-stage2-serial`](../vesper-stage2-serial/) interpreter runs the seed
-and serial builders without either Cranelift dependency.
+executes the Wasm.
 
 ## Threads
 
@@ -142,8 +140,8 @@ thread ([#9004](https://github.com/robot-head/vesper/issues/9004) tracks the
 exe builder limit behind this).
 
 `VESPER_STAGE2_RUNNER` selects a runner executable by path. When the
-runner is absent or `VESPER_STAGE2_SERIAL` is set, the command builds and
-checks ordinary components serially. Compilation failures, missing output
+runner is absent, the command builds and checks ordinary components
+serially. Compilation failures, missing output
 and mismatches fail the check. The worker path retains epoch interruption
 for trap handling.
 

@@ -4,9 +4,6 @@ load("@std//hash.axl", "sha256")
 load("./lib/process.axl", "check", "root_path")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
-_SERIAL = "serial-host"
-_SERIAL_PATH = "../bin/" + _SERIAL
-
 def _digest(data):
     hash = sha256()
     hash.update(data)
@@ -22,11 +19,7 @@ def mock_simd_tool(ctx, cwd, tool, argv):
         ctx.std.fs.write(root + "/scratch", output.rpartition("/")[0])
         ctx.std.fs.write(root_path(cwd, output), "scanner object")
         return 0
-    if tool == _SERIAL and argv == ["--version"]:
-        version = ctx.std.env.var("VESPER_TEST_SERIAL_VERSION") or "vesper-stage2-serial 0.1.0"
-        ctx.std.io.stdout.write(version + "\n")
-        return 0
-    if tool in ["wasmtime", _SERIAL]:
+    if tool == "wasmtime":
         equal(argv[:2], ["run", "--dir"])
         equal(argv[3:5], ["--argv0", "simd-native"])
         target, output = argv[6:]
@@ -94,17 +87,12 @@ def _test(ctx):
         CC = root + "/bin/cc")
     write_fixture(ctx, root + "/manifest", "//:simd_native bin/emit\n")
     write_fixture(ctx, cwd + "/candidate.wasm", "native emitter")
-    # The serial host selector verifies an executable file before invocation.
-    ctx.std.fs.hard_link(env["VESPER_FIXTURE_LAUNCHER"], root + "/bin/" + _SERIAL)
-    serial = dict(env, VESPER_STAGE2_SERIAL = _SERIAL_PATH)
     order = root + "/tool-order"
     native_args = ["--", "--native-component", "candidate.wasm"]
     for task, options, selected, order_expected in [
         ("test-simd-aarch64", [], env, ["emit"] + arm_tools),
         ("test-simd-aarch64", native_args, env, ["wasmtime"] + arm_tools),
         ("test-simd-x86-64", native_args, env, ["wasmtime", "cc", "scanner-x86-64"]),
-        ("test-simd-aarch64", native_args, serial, [_SERIAL, _SERIAL] + arm_tools),
-        ("test-simd-x86-64", native_args, serial, [_SERIAL, _SERIAL, "cc", "scanner-x86-64"]),
     ]:
         for status in [0, 7]:
             ctx.std.fs.write(order, "")
@@ -118,16 +106,11 @@ def _test(ctx):
     equal(ctx.std.fs.read_to_string(order).splitlines(), ["wasmtime"])
     equal(ctx.std.fs.exists(ctx.std.fs.read_to_string(root + "/scratch")), False)
 
-    # Serial selection or execution failures must never retry under Wasmtime.
+    # A failing host fails the task and leaves no scratch directory.
     ctx.std.fs.write(order, "")
-    invoke_fixture(ctx, ["acceptance", "test-simd-x86-64"] + native_args, cwd, 9, dict(serial, VESPER_TEST_HOST_STATUS = "9"))
-    equal(ctx.std.fs.read_to_string(order).splitlines(), [_SERIAL, _SERIAL])
+    invoke_fixture(ctx, ["acceptance", "test-simd-x86-64"] + native_args, cwd, 9, dict(env, VESPER_TEST_HOST_STATUS = "9"))
+    equal(ctx.std.fs.read_to_string(order).splitlines(), ["wasmtime"])
     equal(ctx.std.fs.exists(ctx.std.fs.read_to_string(root + "/scratch")), False)
-    ctx.std.fs.write(order, "")
-    invalid = dict(serial, VESPER_TEST_SERIAL_VERSION = "wasmtime 51.0.1")
-    refused = invoke_fixture(ctx, ["acceptance", "test-simd-x86-64"] + native_args, cwd, 1, invalid)
-    contains("Expected vesper-stage2-serial", refused.stderr)
-    equal(ctx.std.fs.read_to_string(order).splitlines(), [_SERIAL])
     return 0
 
 test_simd_fixture = task(

@@ -29,7 +29,6 @@ STAGE2_OBJECTS = [
     "port_build",
     "response",
     "target",
-    "chorus",
     "quarry",
     "stddriver",
     "connection",
