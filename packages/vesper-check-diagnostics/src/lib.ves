@@ -775,6 +775,9 @@ struct Diags {
     // chain would otherwise decline.
     defer_world: bool,
     world_pending: ChunkSeq[u8],
+    // The rows hold an ownership finding, so a world check that cannot vet
+    // the module leaves them as the answer.
+    world_optional: bool,
     // The module a clean front end typed last (at most one), for the post-checks
     // to run over: `checked_typed` leaves it when it answers "post-checks".
     clean: ChunkSeq[InjectedModule],
@@ -800,6 +803,7 @@ fn diags_new() -> Diags {
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
         world_pending: ChunkSeq::new[u8](),
+        world_optional: false,
         clean: ChunkSeq::new[InjectedModule](),
         tensor_lowered: false,
         markers: ChunkSeq::new[u64](),
@@ -7645,6 +7649,11 @@ fn checked_typed(
             return reason_text(in unported);
         }
         d.world_pending = reason_text(in unported);
+    } else if !unported.is_empty() && d.defer_world && !resolving && !second {
+        // An ownership finding stands without the world checks. Their rows
+        // still follow it where they can be produced.
+        d.world_pending = reason_text(in unported);
+        d.world_optional = true;
     }
     if d.unported {
         return reason_text(in REASON_MESSAGE);
@@ -7946,6 +7955,7 @@ pub enum DeferredFields {
     // The rows before the world checks (count and bytes, as `Fields`), and
     // the reason `checked_fields` declines with: the caller appends the rows
     // of `seq`, `strings`, `atomics` and `arrays` `check_world`, or declines.
+    // With an empty reason the rows are the answer where those cannot run.
     WorldPending(u64, ChunkSeq[u8], ChunkSeq[u8]),
     // The front end found nothing: the module it typed last, whose post-checks
     // decide (`checked_fields`' "post-checks" decline, with the module).
@@ -8230,6 +8240,22 @@ test {
             && starts_with_at(in source.as_bytes(), row.start, "false")
     }
 
+    fn test_loop_move_before_a_conditional_break_repeats() -> bool {
+        let source = "struct N { label: String }\nfn main() -> u64 { let base = N { label: String::new() }; let mut i = 0; loop { let x = base.label; i = i +% 1; if i > 2 { break; } } 0 }";
+        match checked_fields_deferred(in source) {
+            DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 1,
+            _ => false,
+        }
+    }
+
+    fn test_borrow_finding_leaves_world_checks_pending() -> bool {
+        let source = "fn f(in s: String) -> Str { s }";
+        match checked_fields_deferred(in source) {
+            DeferredFields::WorldPending(_, _, why) => why.len() == 0,
+            _ => false,
+        }
+    }
+
     fn test_element_projection_does_not_move_owned_field() -> bool {
         let source = "struct Item { log: ChunkSeq[u64] }\nfn take(in items: ChunkSeq[Item], i: u64) -> ChunkSeq[u64] eff [Fail[RuntimeError]] { items[i].log }";
         match checked_fields_deferred(in source) {
@@ -8250,7 +8276,12 @@ test {
 
 fn deferred_of(sink reason: ChunkSeq[u8], sink d: Diags) -> DeferredFields {
     let pending = !d.world_pending.is_empty();
-    let why = copy_text(in d.world_pending.as_slice());
+    // An empty reason says the rows stand without the world checks'.
+    let why = if d.world_optional {
+        ChunkSeq::new[u8]()
+    } else {
+        copy_text(in d.world_pending.as_slice())
+    };
     match fields_of(sink reason, in d) {
         CheckedFields::Fields(count, bytes) => {
             if pending {

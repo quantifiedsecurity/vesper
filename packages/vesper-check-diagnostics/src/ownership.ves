@@ -4856,18 +4856,47 @@ fn within_body(in ck: Ck, lp: Ex, moved: Ex) -> bool {
     body.start <= moved.start && moved.end <= body.end
 }
 
-// Whether the loop `lp` holds a `break`, `continue`, `return` or another
-// `loop` (which may never end): a move in it may not reach the back edge,
-// which is not followed here.
-fn has_exit(in ck: Ck, lp: Ex) -> bool {
+// Whether the move `moved` may not reach the back edge of the loop `lp`: the
+// loop holds another `loop` (which may never end), or a `break` or `return`
+// that is not skipped by an `if` without an `else` that leaves the move
+// outside its branch. A `continue` goes to the back edge itself.
+fn may_not_repeat(in ck: Ck, moved: Ex, lp: Ex) -> bool {
     for i in 0..ck.exs.len() {
         let inner = ck.ex(wrapping_u32(i));
-        if (inner.kind == E_BREAK
-            || inner.kind == E_CONTINUE
-            || inner.kind == E_RETURN
-            || (inner.kind == E_LOOP && inner.start > lp.start))
-            && inner.start >= lp.start
-            && inner.end <= lp.end
+        if inner.start < lp.start || inner.end > lp.end {
+            continue;
+        }
+        if inner.kind == E_LOOP && inner.start > lp.start {
+            return true;
+        }
+        if (inner.kind == E_BREAK || inner.kind == E_RETURN)
+            && !skipped_by_if(in ck, inner, moved, lp)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether an `if` without an `else` inside the loop `lp` holds `exit` in its
+// branch and not the move `moved`: the false condition is a path past it.
+fn skipped_by_if(in ck: Ck, exit: Ex, moved: Ex, lp: Ex) -> bool {
+    let mut next = ck.next_enclosing(0, exit.start, exit.end);
+    while next < ck.exs.len() {
+        let i = next;
+        next = ck.next_enclosing(i +% 1, exit.start, exit.end);
+        let around = ck.ex(wrapping_u32(i));
+        if around.kind != E_IF
+            || around.z != NONE32
+            || around.start < lp.start
+            || around.end > lp.end
+        {
+            continue;
+        }
+        let branch = ck.ex(around.y);
+        if branch.start <= exit.start
+            && exit.end <= branch.end
+            && (moved.start < branch.start || moved.end > branch.end)
         {
             return true;
         }
@@ -4903,7 +4932,7 @@ fn loop_move_finding(
         return false;
     }
     let around = ck.ex(loops.try_get(0).unwrap_or(NONE32));
-    if around.kind == E_CLOSURE || has_exit(in ck, around) {
+    if around.kind == E_CLOSURE || may_not_repeat(in ck, moved, around) {
         return false;
     }
     let (binding_start, binding_end) = binder_span(in ck, root, root_site(in ck, e));

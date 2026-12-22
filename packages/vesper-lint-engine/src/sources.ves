@@ -70,7 +70,7 @@ fn invalid(in reason: Str, json: bool) -> Output {
 
 fn join(in base: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
     let mut full = text(in base);
-    if !base.is_empty() {
+    if !base.is_empty() && base.len() != root_len(in base) {
         full.push(SEP);
     }
     full.extend(in name);
@@ -94,10 +94,13 @@ fn manifest(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 // Check every path component before using it. Normalize "." and repeated
 // separators so walking back up cannot skip the nearest manifest.
 fn normalize(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    if path.is_empty() || path.try_get(0).unwrap_or(0) == SEP {
+    if path.is_empty() {
         return Option::None;
     }
     let mut dir = ChunkSeq::new[u8]();
+    if absolute(in path) {
+        dir.push(SEP);
+    }
     let mut start: u64 = 0;
     for i in 0..(path.len() +% 1) {
         let c = path.try_get(i).unwrap_or(SEP);
@@ -111,7 +114,7 @@ fn normalize(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
             if same_text(in path, start, i, in "..".as_bytes()) {
                 return Option::None;
             }
-            if !dir.is_empty() {
+            if !dir.is_empty() && dir.len() != root_len(in dir.as_slice()) {
                 dir.push(SEP);
             }
             dir.extend(in path[start..i]);
@@ -128,12 +131,26 @@ fn normalize(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     Option::Some(dir)
 }
 
+fn absolute(in path: Slice[u8]) -> bool {
+    path.try_get(0).unwrap_or(0) == SEP
+}
+
+// The length of the root `path` starts with: 1 for `/`, else 0.
+fn root_len(in path: Slice[u8]) -> u64 {
+    if absolute(in path) { 1 } else { 0 }
+}
+
+// The directory above `dir`: `.` above a relative name, `/` above a root one.
 fn parent(inout dir: ChunkSeq[u8]) {
+    let root = root_len(in dir.as_slice());
     let mut n: u64 = 0;
     for i in 0..dir.len() {
         if dir.try_get(i).unwrap_or(0) == SEP {
             n = i;
         }
+    }
+    if n < root {
+        n = root;
     }
     dir.truncate(n);
     if n == 0 {
@@ -396,7 +413,7 @@ pub fn lint_path(
     let start = if has_path {
         match normalize(in path) {
             Option::Some(p) => p,
-            Option::None => return invalid(in "expected a regular relative lint path", json),
+            Option::None => return invalid(in "expected a regular lint path", json),
         }
     } else {
         text(in HERE.as_bytes())
@@ -411,7 +428,9 @@ pub fn lint_path(
             discovered = join(in dir.as_slice(), in MANIFEST.as_bytes());
             break;
         }
-        if same_text(in dir.as_slice(), 0, dir.len(), in HERE.as_bytes()) {
+        if same_text(in dir.as_slice(), 0, dir.len(), in HERE.as_bytes())
+            || dir.len() == root_len(in dir.as_slice())
+        {
             break;
         }
         parent(inout dir);
