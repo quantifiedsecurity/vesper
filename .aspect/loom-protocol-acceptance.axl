@@ -1,10 +1,9 @@
 """Compile the protocol guests in Stage 2 and run them through Loom."""
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/loom-step.axl", "build_loom_step")
 load("./lib/process.axl", "check", "command", "root_path", "scratch_dir")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
-
-LOOM_RUNNER = "//crates/vesper-loom-sandbox:bin/vesper-loom-step"
 
 _WASMTIME = "@wasmtime//:wasmtime"
 _FIXTURE = "/tests/fixtures/loom-protocol-codegen"
@@ -72,7 +71,18 @@ def _arguments(root: str, wasm: str, entry: str, filename: str, args: list[str],
         _GUEST_MOUNT + "/" + filename,
     ] + args
 
-def _case(ctx: TaskContext, root: str, scratch: str, runner: str, wasmtime: str, seed: str, case):
+# The step runner: the program named by VESPER_LOOM_ACCEPTANCE_RUNNER, or one built here.
+def _runner(ctx: TaskContext, root: str, scratch: str, compiler: str):
+    override = ctx.std.env.var("VESPER_LOOM_ACCEPTANCE_RUNNER")
+    if override:
+        return struct(program = root_path(root, override), environment = {})
+    work = scratch + "/runner"
+    ctx.std.fs.create_dir_all(work)
+    built = build_loom_step(ctx, compiler, root, work)
+    _require(ctx, built != None, "the step runner did not build")
+    return built
+
+def _case(ctx: TaskContext, root: str, scratch: str, runner, wasmtime: str, seed: str, case):
     work = scratch + "/" + case.package
     wasm = work + "/guest.wasm"
     package = root + "/packages/vesper-schema-" + case.package
@@ -91,8 +101,8 @@ def _case(ctx: TaskContext, root: str, scratch: str, runner: str, wasmtime: str,
     # step is deterministic instead of replaying a cached result.
     first = work + "/first"
     second = work + "/second"
-    check(ctx, runner, _arguments(root, wasm, case.entry, case.filename, case.args, first), root)
-    check(ctx, runner, _arguments(root, wasm, case.entry, case.filename, case.args, second), root)
+    check(ctx, runner.program, _arguments(root, wasm, case.entry, case.filename, case.args, first), root, runner.environment)
+    check(ctx, runner.program, _arguments(root, wasm, case.entry, case.filename, case.args, second), root, runner.environment)
     source = ctx.std.fs.read_to_string(first + "/" + _SOURCE)
     _require(ctx, case.declaration in source, case.package + ": expected generated protocol declaration")
     check(ctx, "cmp", [first + "/" + _SOURCE, second + "/" + _SOURCE], root)
@@ -102,7 +112,7 @@ def _case(ctx: TaskContext, root: str, scratch: str, runner: str, wasmtime: str,
         check(ctx, "cmp", [first + "/" + _MAP, second + "/" + _MAP], root)
 
     bad = work + "/rejected"
-    status = command(ctx, runner, _arguments(root, wasm, case.entry, case.bad_filename, case.bad_args, bad), root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    status = command(ctx, runner.program, _arguments(root, wasm, case.entry, case.bad_filename, case.bad_args, bad), root, runner.environment).stdout("piped").stderr("piped").spawn().wait_with_output()
     _require(ctx, not status.status.success and _GUEST_REJECTION in status.stderr, case.package + ": expected guest rejection\n" + status.stderr)
     for name in [_SOURCE, _MAP]:
         _require(ctx, not ctx.std.fs.exists(bad + "/" + name), case.package + ": rejected request published " + name)
@@ -116,9 +126,9 @@ def _acceptance(ctx: TaskContext) -> int:
         fetch_seed(ctx, root)
     seed = root_path(root, override or SEED)
     wasmtime = _tool(ctx, root, "WASMTIME_BIN", _WASMTIME)
-    runner = _tool(ctx, root, "VESPER_LOOM_ACCEPTANCE_RUNNER", LOOM_RUNNER)
     compiler = _tool(ctx, root, "VESPER_LOOM_ACCEPTANCE_COMPILER", VESPER)
     scratch = scratch_dir(ctx, "vesper-loom-protocols-")
+    runner = _runner(ctx, root, scratch, compiler)
     consumer = scratch + "/consumer"
     ctx.std.fs.create_dir_all(consumer + "/src/gen")
     for case in _CASES:

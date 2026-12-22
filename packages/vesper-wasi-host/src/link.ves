@@ -1,6 +1,12 @@
 // The linker's definitions. An interface that another one uses a resource of
 // declares that resource again, with the same type.
-use @vesper/wasmtime::{linker_instance};
+use @vesper/wasmtime::{
+    component_type,
+    delete_component_type,
+    import_count,
+    import_name,
+    linker_instance,
+};
 use self::answers::{
     DESCRIPTOR,
     DIRECTORY_STREAM,
@@ -89,6 +95,20 @@ use self::system::{
     wall_resolution,
 };
 
+// An interface's name ends with `@` and its version. The definitions describe
+// `DESCRIBED_VERSION` and serve a component that imports any release of its series.
+const VERSION_SEPARATOR: u8 = 64;
+const WASI_PREFIX: Str = "wasi:";
+const SERVED_SERIES: Str = "0.2.";
+const DESCRIBED_PATCH: u64 = 12;
+// What `served_patch` answers for an import it does not serve.
+const NOT_SERVED: u64 = 18446744073709551615;
+// Patch numbers longer than this are not releases of the series.
+const PATCH_DIGITS: u64 = 9;
+const DECIMAL: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+
 // Whether an addition to the linker worked. Deletes its error.
 fn kept(error: u64) -> bool eff [Ffi[Wasmtime]] {
     if error == 0 {
@@ -99,11 +119,97 @@ fn kept(error: u64) -> bool eff [Ffi[Wasmtime]] {
 }
 
 // The definitions of the interface `name`, or 0.
-fn interface(linker: u64, name: Str) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    match linker_instance(linker, name) {
-        Result::Ok(instance) => instance,
-        Result::Err(_) => 0,
+fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut scale: u64 = 1;
+    while value / DECIMAL >= scale {
+        scale = scale *% DECIMAL;
     }
+    let mut rest = value;
+    while scale != 0 {
+        r#out.push(DIGIT_ZERO +% wrapping_u8(rest / scale));
+        rest = rest % scale;
+        scale = scale / DECIMAL;
+    }
+}
+
+// The linker's instance of the interface `name` at release `patch` of the series, or 0.
+fn interface(linker: u64, patch: u64, name: Str) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut full = ChunkSeq::new[u8]();
+    full.extend(in name.as_bytes());
+    full.push(VERSION_SEPARATOR);
+    full.extend(in SERVED_SERIES.as_bytes());
+    push_decimal(inout full, patch);
+    match String::from_utf8(in full.as_slice()) {
+        Option::Some(text) => match linker_instance(linker, text.as_str()) {
+            Result::Ok(instance) => instance,
+            Result::Err(_) => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+// The patch number of the import `name` when it is a `wasi:` interface at a release of the
+// served series, else `NOT_SERVED`.
+fn served_patch(in name: Slice[u8]) -> u64 {
+    let prefix = WASI_PREFIX.as_bytes();
+    if name.len() < prefix.len() || !name[0..prefix.len()].eq(in prefix) {
+        return NOT_SERVED;
+    }
+    let mut start = name.len();
+    for i in 0..name.len() {
+        if name.try_get(i).unwrap_or(0) == VERSION_SEPARATOR {
+            start = i +% 1;
+        }
+    }
+    let series = SERVED_SERIES.as_bytes();
+    let first = start +% series.len();
+    if first >= name.len() || name.len() -% first > PATCH_DIGITS {
+        return NOT_SERVED;
+    }
+    if !name[start..first].eq(in series) {
+        return NOT_SERVED;
+    }
+    let mut patch: u64 = 0;
+    for i in first..name.len() {
+        let byte = name.try_get(i).unwrap_or(0);
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            return NOT_SERVED;
+        }
+        patch = patch *% DECIMAL +% widen_u64(byte -% DIGIT_ZERO);
+    }
+    patch
+}
+
+fn listed(in patches: Slice[u64], patch: u64) -> bool {
+    let mut found = false;
+    for i in 0..patches.len() {
+        if patches[i] == patch {
+            found = true;
+        }
+    }
+    found
+}
+
+// The releases under which `component` imports WASI, each once, or the described release when
+// it imports none. Wasmtime matches an import to a definition of a compatible version, but
+// stubbing an unknown import creates its exact name, so each imported release is defined.
+fn imported_patches(engine: u64, component: u64) -> ChunkSeq[u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let described = component_type(component);
+    let count = import_count(described, engine);
+    let mut patches = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let name = import_name(described, engine, i);
+        let patch = served_patch(in name.as_slice());
+        if patch != NOT_SERVED && !listed(in patches.as_slice(), patch) {
+            patches.push(patch);
+        }
+    }
+    delete_component_type(described);
+    if patches.is_empty() {
+        patches.push(DESCRIBED_PATCH);
+    }
+    patches
 }
 
 fn close(instance: u64) eff [Ffi[Wasmtime]] {
@@ -124,8 +230,8 @@ fn resource(instance: u64, name: Str, ty: u32, data: u64) -> bool eff [Ffi[Wasmt
     kept(error)
 }
 
-fn io(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let errors = interface(linker, "wasi:io/error@0.2.12");
+fn io(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let errors = interface(linker, patch, "wasi:io/error");
     if errors == 0 {
         return false;
     }
@@ -141,7 +247,7 @@ fn io(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     )
         && ok;
     close(errors);
-    let polls = interface(linker, "wasi:io/poll@0.2.12");
+    let polls = interface(linker, patch, "wasi:io/poll");
     if polls == 0 {
         return false;
     }
@@ -177,11 +283,11 @@ fn io(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     )
         && ok;
     close(polls);
-    streams(linker, data) && ok
+    streams(linker, patch, data) && ok
 }
 
-fn streams(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let api = interface(linker, "wasi:io/streams@0.2.12");
+fn streams(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let api = interface(linker, patch, "wasi:io/streams");
     if api == 0 {
         return false;
     }
@@ -343,8 +449,8 @@ fn streams(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemor
     ok
 }
 
-fn cli(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let environment = interface(linker, "wasi:cli/environment@0.2.12");
+fn cli(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let environment = interface(linker, patch, "wasi:cli/environment");
     if environment == 0 {
         return false;
     }
@@ -378,7 +484,7 @@ fn cli(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] 
     )
         && ok;
     close(environment);
-    let exits = interface(linker, "wasi:cli/exit@0.2.12");
+    let exits = interface(linker, patch, "wasi:cli/exit");
     if exits == 0 {
         return false;
     }
@@ -393,11 +499,12 @@ fn cli(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] 
     )
         && ok;
     close(exits);
-    standard_streams(linker, data) && terminals(linker, data) && ok
+    standard_streams(linker, patch, data) && terminals(linker, patch, data) && ok
 }
 
-fn standard_streams(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let stdin = interface(linker, "wasi:cli/stdin@0.2.12");
+fn standard_streams(linker: u64, patch: u64, data: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let stdin = interface(linker, patch, "wasi:cli/stdin");
     if stdin == 0 {
         return false;
     }
@@ -413,7 +520,7 @@ fn standard_streams(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[Wasm
     )
         && ok;
     close(stdin);
-    let stdout = interface(linker, "wasi:cli/stdout@0.2.12");
+    let stdout = interface(linker, patch, "wasi:cli/stdout");
     if stdout == 0 {
         return false;
     }
@@ -429,7 +536,7 @@ fn standard_streams(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[Wasm
     )
         && ok;
     close(stdout);
-    let stderr = interface(linker, "wasi:cli/stderr@0.2.12");
+    let stderr = interface(linker, patch, "wasi:cli/stderr");
     if stderr == 0 {
         return false;
     }
@@ -448,20 +555,20 @@ fn standard_streams(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[Wasm
     ok
 }
 
-fn terminals(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let input = interface(linker, "wasi:cli/terminal-input@0.2.12");
+fn terminals(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let input = interface(linker, patch, "wasi:cli/terminal-input");
     if input == 0 {
         return false;
     }
     let mut ok = resource(input, "terminal-input", TERMINAL_INPUT, data);
     close(input);
-    let output = interface(linker, "wasi:cli/terminal-output@0.2.12");
+    let output = interface(linker, patch, "wasi:cli/terminal-output");
     if output == 0 {
         return false;
     }
     ok = resource(output, "terminal-output", TERMINAL_OUTPUT, data) && ok;
     close(output);
-    let stdin = interface(linker, "wasi:cli/terminal-stdin@0.2.12");
+    let stdin = interface(linker, patch, "wasi:cli/terminal-stdin");
     if stdin == 0 {
         return false;
     }
@@ -477,7 +584,7 @@ fn terminals(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMem
     )
         && ok;
     close(stdin);
-    let stdout = interface(linker, "wasi:cli/terminal-stdout@0.2.12");
+    let stdout = interface(linker, patch, "wasi:cli/terminal-stdout");
     if stdout == 0 {
         return false;
     }
@@ -493,7 +600,7 @@ fn terminals(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMem
     )
         && ok;
     close(stdout);
-    let stderr = interface(linker, "wasi:cli/terminal-stderr@0.2.12");
+    let stderr = interface(linker, patch, "wasi:cli/terminal-stderr");
     if stderr == 0 {
         return false;
     }
@@ -512,8 +619,8 @@ fn terminals(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMem
     ok
 }
 
-fn clocks(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let monotonic = interface(linker, "wasi:clocks/monotonic-clock@0.2.12");
+fn clocks(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let monotonic = interface(linker, patch, "wasi:clocks/monotonic-clock");
     if monotonic == 0 {
         return false;
     }
@@ -559,7 +666,7 @@ fn clocks(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory
     )
         && ok;
     close(monotonic);
-    let wall = interface(linker, "wasi:clocks/wall-clock@0.2.12");
+    let wall = interface(linker, patch, "wasi:clocks/wall-clock");
     if wall == 0 {
         return false;
     }
@@ -587,8 +694,8 @@ fn clocks(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory
     ok
 }
 
-fn random(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let secure = interface(linker, "wasi:random/random@0.2.12");
+fn random(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let secure = interface(linker, patch, "wasi:random/random");
     if secure == 0 {
         return false;
     }
@@ -612,7 +719,7 @@ fn random(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory
     )
         && ok;
     close(secure);
-    let insecure = interface(linker, "wasi:random/insecure@0.2.12");
+    let insecure = interface(linker, patch, "wasi:random/insecure");
     if insecure == 0 {
         return false;
     }
@@ -637,7 +744,7 @@ fn random(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory
     )
         && ok;
     close(insecure);
-    let seed = interface(linker, "wasi:random/insecure-seed@0.2.12");
+    let seed = interface(linker, patch, "wasi:random/insecure-seed");
     if seed == 0 {
         return false;
     }
@@ -655,8 +762,9 @@ fn random(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory
     ok
 }
 
-fn directories(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let types = interface(linker, "wasi:filesystem/types@0.2.12");
+fn directories(linker: u64, patch: u64, data: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let types = interface(linker, patch, "wasi:filesystem/types");
     if types == 0 {
         return false;
     }
@@ -776,12 +884,12 @@ fn directories(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeM
     )
         && ok;
     close(types);
-    mutations(linker, data) && ok && preopened(linker, data)
+    mutations(linker, patch, data) && ok && preopened(linker, patch, data)
 }
 
 // The calls on a descriptor's own file.
-fn contents(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let types = interface(linker, "wasi:filesystem/types@0.2.12");
+fn contents(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let types = interface(linker, patch, "wasi:filesystem/types");
     if types == 0 {
         return false;
     }
@@ -891,8 +999,8 @@ fn contents(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemo
 }
 
 // The calls that change a directory.
-fn mutations(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let types = interface(linker, "wasi:filesystem/types@0.2.12");
+fn mutations(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let types = interface(linker, patch, "wasi:filesystem/types");
     if types == 0 {
         return false;
     }
@@ -978,12 +1086,12 @@ fn mutations(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMem
     )
         && ok;
     close(types);
-    ok && contents(linker, data)
+    ok && contents(linker, patch, data)
 }
 
-fn preopened(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn preopened(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let mut ok = true;
-    let preopens = interface(linker, "wasi:filesystem/preopens@0.2.12");
+    let preopens = interface(linker, patch, "wasi:filesystem/preopens");
     if preopens == 0 {
         return false;
     }
@@ -1003,9 +1111,9 @@ fn preopened(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMem
 }
 
 // An interface that only names the network.
-fn names_network(linker: u64, name: Str, data: u64) -> bool
+fn names_network(linker: u64, patch: u64, name: Str, data: u64) -> bool
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let api = interface(linker, name);
+    let api = interface(linker, patch, name);
     if api == 0 {
         return false;
     }
@@ -1014,11 +1122,11 @@ fn names_network(linker: u64, name: Str, data: u64) -> bool
     ok
 }
 
-fn sockets(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let mut ok = names_network(linker, "wasi:sockets/network@0.2.12", data)
-        && names_network(linker, "wasi:sockets/tcp@0.2.12", data)
-        && names_network(linker, "wasi:sockets/udp@0.2.12", data);
-    let given = interface(linker, "wasi:sockets/instance-network@0.2.12");
+fn sockets(linker: u64, patch: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut ok = names_network(linker, patch, "wasi:sockets/network", data)
+        && names_network(linker, patch, "wasi:sockets/tcp", data)
+        && names_network(linker, patch, "wasi:sockets/udp", data);
+    let given = interface(linker, patch, "wasi:sockets/instance-network");
     if given == 0 {
         return false;
     }
@@ -1034,7 +1142,7 @@ fn sockets(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemor
     )
         && ok;
     close(given);
-    let tcp = interface(linker, "wasi:sockets/tcp-create-socket@0.2.12");
+    let tcp = interface(linker, patch, "wasi:sockets/tcp-create-socket");
     if tcp == 0 {
         return false;
     }
@@ -1050,7 +1158,7 @@ fn sockets(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemor
     )
         && ok;
     close(tcp);
-    let udp = interface(linker, "wasi:sockets/udp-create-socket@0.2.12");
+    let udp = interface(linker, patch, "wasi:sockets/udp-create-socket");
     if udp == 0 {
         return false;
     }
@@ -1066,7 +1174,7 @@ fn sockets(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemor
     )
         && ok;
     close(udp);
-    let names = interface(linker, "wasi:sockets/ip-name-lookup@0.2.12");
+    let names = interface(linker, patch, "wasi:sockets/ip-name-lookup");
     if names == 0 {
         return false;
     }
@@ -1085,16 +1193,25 @@ fn sockets(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemor
     ok
 }
 
-// Defines WASI for `component` in `linker`, with the state `data` of
-// `new_wasi`. False when Wasmtime refuses a definition.
-pub fn define_wasi(linker: u64, component: u64, data: u64) -> bool
+fn define_release(linker: u64, patch: u64, data: u64) -> bool
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let ok = io(linker, data)
-        && cli(linker, data)
-        && clocks(linker, data)
-        && random(linker, data)
-        && directories(linker, data)
-        && sockets(linker, data);
+    io(linker, patch, data)
+        && cli(linker, patch, data)
+        && clocks(linker, patch, data)
+        && random(linker, patch, data)
+        && directories(linker, patch, data)
+        && sockets(linker, patch, data)
+}
+
+// Defines WASI for `component` of `engine` in `linker`, with the state `data` of
+// `new_wasi`. False when Wasmtime refuses a definition.
+pub fn define_wasi(linker: u64, engine: u64, component: u64, data: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let patches = imported_patches(engine, component);
+    let mut ok = true;
+    for i in 0..patches.len() {
+        ok = ok && define_release(linker, patches[i], data);
+    }
     ok
         && kept(
             Wasmtime::wasmtime_component_linker_define_unknown_imports_as_traps(linker, component),

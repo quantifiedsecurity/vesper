@@ -22,7 +22,8 @@ load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/loom-manifest.axl", "read_loom_manifest")
 load("./lib/process.axl", "capture", "command", "memory_capped_workers", "run_pool_spooled", "scratch_dir")
 load("./lib/warp-keys.axl", "WARP_KEYS_DIRECTORY", "build_warp_keys")
-load("./lib/wasmtime-c-api.axl", "c_api_golden_host", "c_api_libraries")
+load("./lib/loom-step.axl", "LOOM_STEP_PACKAGE", "build_loom_step")
+load("./lib/wasmtime-c-api.axl", "c_api_golden_host")
 
 _GOLDEN_EXTENSIONS = ["*.calls", "*.golden", "*.live"]
 _GOLDEN_DIRECTORY = "/data/"
@@ -77,10 +78,8 @@ _PULSE_RT_SOURCES = ["crates/vesper-fiber-abi", "crates/vesper-port-abi", "crate
 # program from, the package that program is built from, and the pins of the Wasmtime library it
 # links. A change to either runs the replay too: its Loom dependencies do not reach them.
 _SANDBOX_REPLAY = "tests/executable/forge-runner"
-_SANDBOX_PACKAGE = "packages/vesper-loom-step"
-_SANDBOX_PINS = ".aspect/lib/wasmtime-c-api.axl"
+_SANDBOX_PINS = [".aspect/lib/loom-step.axl", ".aspect/lib/wasmtime-c-api.axl"]
 _SANDBOX_VARIABLE = "VESPER_LOOM_STEP"
-_SANDBOX_EXECUTABLE = "/vesper-loom-step"
 _SANDBOX_SCRATCH_PREFIX = "vesper-goldens-sandbox-"
 # Replay packages that drive the compiler as a process. They need the host's
 # environment, files and processes, which `vesper test` does not give a unit
@@ -195,7 +194,7 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
         if package in _PULSE_RT_LINKED:
             directories = directories + _PULSE_RT_SOURCES
         if package == _SANDBOX_REPLAY:
-            directories = directories + _closure(ctx, root, _SANDBOX_PACKAGE) + [_SANDBOX_PINS]
+            directories = directories + _closure(ctx, root, LOOM_STEP_PACKAGE) + _SANDBOX_PINS
         if package.startswith(_WARP_KEYS_LINKED_PREFIXES):
             directories = directories + [WARP_KEYS_DIRECTORY]
         if package.startswith(_COMMAND_LINE_PREFIX) or any([path == directory or path.startswith(directory + "/") for path in changed for directory in directories]):
@@ -241,14 +240,12 @@ def _build_argv(package: str, output: str, crypto_dir: str, pulse_rt_dir: str, w
 # workspace compiler, and where the loader finds the Wasmtime library it links. None when the
 # sandbox package does not build.
 def _build_sandbox(ctx: TaskContext, vesper: str, root: str) -> dict | None:
-    work = scratch_dir(ctx, _SANDBOX_SCRATCH_PREFIX)
-    libraries = c_api_libraries(ctx, work)
-    program = work + _SANDBOX_EXECUTABLE
-    built = command(ctx, vesper, ["build", _SANDBOX_PACKAGE, "-o", program, _LINK_SEARCH_FLAG, libraries], root).stdout("piped").stderr("piped").spawn().wait_with_output()
-    if not built.status.success:
-        ctx.std.io.stderr.write(built.stderr)
+    built = build_loom_step(ctx, vesper, root, scratch_dir(ctx, _SANDBOX_SCRATCH_PREFIX))
+    if built == None:
         return None
-    return {_SANDBOX_VARIABLE: program, _LOADER_PATH_VARIABLE: libraries}
+    environment = {_SANDBOX_VARIABLE: built.program}
+    environment.update(built.environment)
+    return environment
 
 def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, sandbox: dict) -> dict:
     environment = {_COMPILER_VARIABLE: vesper, _REPOSITORY_VARIABLE: root}
@@ -428,7 +425,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     unit_packages = [p for p in unit_packages if p not in broken]
     sandbox = _build_sandbox(ctx, vesper, root) if _SANDBOX_REPLAY in exe_packages else {}
     if sandbox == None:
-        errors.append("%s: replay did not run, %s did not build" % (_SANDBOX_REPLAY, _SANDBOX_PACKAGE))
+        errors.append("%s: replay did not run, %s did not build" % (_SANDBOX_REPLAY, LOOM_STEP_PACKAGE))
         exe_packages = [p for p in exe_packages if p != _SANDBOX_REPLAY]
         sandbox = {}
     passed = {}

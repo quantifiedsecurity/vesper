@@ -1,0 +1,318 @@
+// `vesper-loom-step --component FILE ...`: runs one build-script step component
+// in the Loom sandbox.
+//
+// The step reads the declared inputs and writes a fresh directory beside
+// `--out`, which becomes `--out` only when the guest succeeds, so a refused
+// request leaves nothing behind. There is no derivation cache: every run
+// executes the step.
+use @vesper-std/env::{arg, arg_count};
+use @vesper-std/fmt::parse_u64;
+use @vesper-std/fs::{
+    IoError,
+    create_dir_all,
+    exists,
+    read_path,
+    remove_dir_all,
+    rename,
+    write_stderr,
+};
+use @vesper/loom-host::{
+    Determinism,
+    InputMount,
+    ResourceLimits,
+    StepConfig,
+    default_resource_limits,
+    run_step,
+};
+use @vesper/loom-transport::flat::{Diagnostic, Invocation, PROTOCOL_VERSION, StepKind, Token};
+
+// Separates the tool's flags from the step's own arguments.
+const ARGS_SEPARATOR: Str = "--";
+const COMPONENT_FLAG: Str = "--component";
+const ENTRY_FLAG: Str = "--entry";
+const OUT_FLAG: Str = "--out";
+const INPUT_FLAG: Str = "--input";
+const FUEL_FLAG: Str = "--fuel";
+const MAX_OUTPUT_BYTES_FLAG: Str = "--max-output-bytes";
+// Joins a guest path to its host directory in an `--input` value.
+const INPUT_SEPARATOR: u8 = 61;
+// Suffix of the scratch directory the step writes into.
+const STAGING_SUFFIX: Str = ".staging";
+// Printed before the guest's error diagnostics.
+const GUEST_FAILED: Str = "GuestFailed: ";
+const DIAGNOSTIC_SEPARATOR: Str = "; ";
+const PREFIX: Str = "vesper-loom-step: ";
+const USAGE: Str = "usage: vesper-loom-step serve\n       vesper-loom-step --component FILE --entry NAME --out DIR [--input GUEST=HOST]... [--fuel N] [--max-output-bytes N] [-- ARG...]";
+const NEWLINE: u8 = 10;
+const EXIT_OK: i32 = 0;
+const EXIT_FAILED: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+
+struct Request {
+    component: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
+    destination: ChunkSeq[u8],
+    inputs: ChunkSeq[InputMount],
+    args: ChunkSeq[ChunkSeq[u8]],
+    limits: ResourceLimits,
+    // Why the command line cannot be run, or empty.
+    error: ChunkSeq[u8],
+}
+
+fn bytes_of(text: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    bytes
+}
+
+fn message(before: Str, in text: Slice[u8], after: Str) -> ChunkSeq[u8] {
+    let mut r#out = bytes_of(before);
+    r#out.extend(in text);
+    r#out.extend(in after.as_bytes());
+    r#out
+}
+
+pub fn complain(in text: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line = bytes_of(PREFIX);
+    line.extend(in text);
+    line.push(NEWLINE);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return v => v,
+        raise(e, _) => {},
+    }
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn same(in bytes: Slice[u8], text: Str) -> bool {
+    bytes.eq(in text.as_bytes())
+}
+
+// The argument at `at` as bytes, or `error` says why there is none.
+fn argument(at: u64, inout error: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg(at) {
+        Option::Some(text) => copy_of(in text.as_str().as_bytes()),
+        Option::None => {
+            error = bytes_of("an argument is not UTF-8");
+            ChunkSeq::new[u8]()
+        },
+    }
+}
+
+fn number(in text: Slice[u8], in flag: Slice[u8], inout error: ChunkSeq[u8]) -> u64 {
+    match parse_u64(in text) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            let mut why = copy_of(in flag);
+            let found = message(" needs a number, found `", in text, "`");
+            why.extend(in found.as_slice());
+            error = why;
+            0
+        },
+    }
+}
+
+fn input_mount(in text: Slice[u8], inout error: ChunkSeq[u8]) -> InputMount {
+    let mut split = text.len();
+    for i in 0..text.len() {
+        if text[i] == INPUT_SEPARATOR && split == text.len() {
+            split = i;
+        }
+    }
+    if split == text.len() {
+        error = message("--input needs GUEST=HOST, found `", in text, "`");
+        return InputMount { host_path: ChunkSeq::new[u8](), guest_path: ChunkSeq::new[u8]() };
+    }
+    InputMount {
+        host_path: copy_of(in text[split +% 1..text.len()]),
+        guest_path: copy_of(in text[0..split]),
+    }
+}
+
+fn parse() -> Request eff [Ffi[StdEnv]] {
+    let mut component = ChunkSeq::new[u8]();
+    let mut entry = ChunkSeq::new[u8]();
+    let mut destination = ChunkSeq::new[u8]();
+    let mut inputs = ChunkSeq::new[InputMount]();
+    let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut limits = default_resource_limits();
+    let mut error = ChunkSeq::new[u8]();
+    let count = arg_count();
+    let mut at: u64 = 1;
+    let mut rest = false;
+    while at < count && error.is_empty() {
+        let flag = argument(at, inout error);
+        at = at +% 1;
+        if rest {
+            args.push(copy_of(in flag.as_slice()));
+            continue;
+        }
+        if same(in flag.as_slice(), ARGS_SEPARATOR) {
+            rest = true;
+            continue;
+        }
+        let known = same(in flag.as_slice(), COMPONENT_FLAG)
+            || same(in flag.as_slice(), ENTRY_FLAG)
+            || same(in flag.as_slice(), OUT_FLAG)
+            || same(in flag.as_slice(), INPUT_FLAG)
+            || same(in flag.as_slice(), FUEL_FLAG)
+            || same(in flag.as_slice(), MAX_OUTPUT_BYTES_FLAG);
+        if !known {
+            let mut why = message("unknown argument `", in flag.as_slice(), "`\n");
+            why.extend(in USAGE.as_bytes());
+            error = why;
+            continue;
+        }
+        if at == count {
+            let mut why = copy_of(in flag.as_slice());
+            why.extend(in " needs a value".as_bytes());
+            error = why;
+            continue;
+        }
+        let value = argument(at, inout error);
+        at = at +% 1;
+        if same(in flag.as_slice(), COMPONENT_FLAG) {
+            component = value;
+        } else if same(in flag.as_slice(), ENTRY_FLAG) {
+            entry = value;
+        } else if same(in flag.as_slice(), OUT_FLAG) {
+            destination = value;
+        } else if same(in flag.as_slice(), INPUT_FLAG) {
+            inputs.push(input_mount(in value.as_slice(), inout error));
+        } else if same(in flag.as_slice(), FUEL_FLAG) {
+            limits.fuel = number(in value.as_slice(), in flag.as_slice(), inout error);
+        } else {
+            limits.max_output_bytes = number(in value.as_slice(), in flag.as_slice(), inout error);
+        }
+    }
+    if error.is_empty() && (component.is_empty() || entry.is_empty() || destination.is_empty()) {
+        error = bytes_of(USAGE);
+    }
+    Request { component, entry, destination, inputs, args, limits, error }
+}
+
+fn add_message(inout r#out: ChunkSeq[u8], in diagnostic: Diagnostic) {
+    r#out.extend(in diagnostic.message.as_slice());
+}
+
+fn guest_failure(in diagnostics: Slice[Diagnostic]) -> ChunkSeq[u8] {
+    let mut r#out = bytes_of(GUEST_FAILED);
+    for i in 0..diagnostics.len() {
+        if i != 0 {
+            r#out.extend(in DIAGNOSTIC_SEPARATOR.as_bytes());
+        }
+        add_message(inout r#out, in diagnostics[i]);
+    }
+    r#out
+}
+
+fn copy_mount(in mount: InputMount) -> InputMount {
+    InputMount {
+        host_path: copy_of(in mount.host_path.as_slice()),
+        guest_path: copy_of(in mount.guest_path.as_slice()),
+    }
+}
+
+// Why the step did not produce output, or empty when it did.
+fn step(in component: Slice[u8], in request: Request, in scratch: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs]] {
+    let mut inputs = ChunkSeq::new[InputMount]();
+    for i in 0..request.inputs.len() {
+        inputs.push(copy_mount(in request.inputs[i]));
+    }
+    let config = StepConfig {
+        inputs,
+        output_dir: copy_of(in scratch),
+        limits: request.limits,
+        determinism: Determinism { wall_clock_ns: 0, monotonic_ns: 0, random_seed: 0 },
+    };
+    let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..request.args.len() {
+        args.push(copy_of(in request.args[i].as_slice()));
+    }
+    let invocation = Invocation {
+        protocol_version: PROTOCOL_VERSION,
+        step: StepKind::StepBuildScript,
+        entry: copy_of(in request.entry.as_slice()),
+        args,
+        tokens: ChunkSeq::new[Token](),
+    };
+    match run_step(in component, in config, in invocation) {
+        Result::Ok(report) => if report.ok {
+            ChunkSeq::new[u8]()
+        } else {
+            guest_failure(in report.outcome.diagnostics.as_slice())
+        },
+        Result::Err(failure) => copy_of(in failure.detail.as_slice()),
+    }
+}
+
+fn path_failure(in path: Str, why: Str) -> ChunkSeq[u8] {
+    message("", in path.as_bytes(), why)
+}
+
+// Why the request failed, or empty when `--out` holds the step's files.
+fn publish(
+    in request: Request,
+    in component_path: Str,
+    in destination: Str,
+    in scratch: Str,
+) -> ChunkSeq[u8] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs]] {
+    if exists(in destination) {
+        return path_failure(in destination, " already exists");
+    }
+    if exists(in scratch) {
+        return path_failure(in scratch, " already exists");
+    }
+    handle Fail[IoError] in {
+        let component = read_path(in component_path.as_bytes());
+        create_dir_all(in scratch);
+        let why = step(in component.as_slice(), in request, in scratch.as_bytes());
+        if why.is_empty() {
+            rename(in scratch, in destination);
+        } else {
+            remove_dir_all(in scratch);
+        }
+        why
+    } with {
+        return v => v,
+        raise(_, _) =>
+            path_failure(in component_path, ": cannot read the component or write its output"),
+    }
+}
+
+// Runs the command line that is not `serve`.
+pub fn run_command() -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdEnv]] {
+    let request = parse();
+    if !request.error.is_empty() {
+        complain(in request.error.as_slice());
+        return EXIT_USAGE;
+    }
+    let component = String::from_utf8(in request.component.as_slice());
+    let destination = String::from_utf8(in request.destination.as_slice());
+    let mut scratch_bytes = copy_of(in request.destination.as_slice());
+    scratch_bytes.extend(in STAGING_SUFFIX.as_bytes());
+    let scratch = String::from_utf8(in scratch_bytes.as_slice());
+    let why = match (component, destination, scratch) {
+        (Option::Some(component), Option::Some(destination), Option::Some(scratch)) => publish(
+            in request,
+            in component.as_str(),
+            in destination.as_str(),
+            in scratch.as_str(),
+        ),
+        _ => bytes_of("an argument is not UTF-8"),
+    };
+    if why.is_empty() {
+        EXIT_OK
+    } else {
+        complain(in why.as_slice());
+        EXIT_FAILED
+    }
+}
