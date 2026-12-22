@@ -3,6 +3,9 @@
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
 load("./lib/stage2_exe_builder.axl", "plan_from_guest")
 
+# The job of each workflow that calls ci-approval.yml.
+_APPROVAL_JOB = "approval"
+
 def _require(condition, detail = "Workflow invariant"):
     if not condition:
         fail(detail)
@@ -146,7 +149,7 @@ def _required_check_names_and_events_are_preserved(h):
 
 def _linux_checks_run_bazel_via_aspect(h):
     flow = h.workflow("linux-checks.yml")
-    jobs = flow["jobs"]
+    jobs = {key: job for key, job in flow["jobs"].items() if key != _APPROVAL_JOB}
     lanes = {
         "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-hybrid_tests",
         "Stage 2 gate tests": "--test_tag_filters=stage2_gate,-stage2_runner,-lean_replay",
@@ -248,7 +251,7 @@ def _bazel_setup_selects_native_configuration_by_host(h):
 def _bootstrap_workflows_invoke_native_tasks(h):
     stage1 = h.workflow("bootstrap-stage1.yml")["jobs"]
     stage2 = h.workflow("bootstrap-stage2.yml")["jobs"]["bootstrap"]
-    for job in stage1.values() + [stage2]:
+    for job in [job for key, job in stage1.items() if key != _APPROVAL_JOB] + [stage2]:
         _require(all(["\n" not in step.get("run", "") for step in job["steps"]]))
     _contains("aspect ci stage1-cross-backend", [step.get("run") for step in stage1["stage1"]["steps"]])
     # Bazel builds the recorder (`vesper-bootstrap`); the job installs no Rust toolchain.
@@ -429,6 +432,8 @@ def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
         _equal(flow["permissions"].get("actions"), "write", path)
         _equal(flow["permissions"].get("pull-requests"), "read", path)
         for name, job in flow["jobs"].items():
+            if name == _APPROVAL_JOB:
+                continue
             if "github.event_name != 'pull_request'" in job.get("if", ""):
                 continue
             checkout, setup, gate = job["steps"][:3]
@@ -447,10 +452,47 @@ def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
     _contains("website.yml:build", guarded)
     _require(len(guarded) >= 10)
 
+def _every_run_waits_for_manual_approval(h):
+    approval = h.workflow("ci-approval.yml")
+    _equal(sorted(approval["on"]), ["workflow_call"])
+    job = approval["jobs"]["approve"]
+    _equal(job["environment"]["name"], "ci-approval")
+    # The environment only gates; it records no deployment.
+    _equal(job["environment"]["deployment"], False)
+    _equal(job["steps"][-1]["run"], "aspect ci require-approval-rule")
+    # The gate only reports. Release validation is dispatched by hand and
+    # asks for approval where it calls Platforms.
+    exempt = ["ci-approval.yml", "ci-gate.yml", "platform-release.yml"]
+    for path in h.ctx.std.fs.read_dir(h.root + "/.github/workflows"):
+        name = path.path.rpartition("/")[2]
+        if name in exempt or not name.endswith(".yml"):
+            continue
+        flow = h.workflow(name)
+        jobs = flow["jobs"]
+        _contains(_APPROVAL_JOB, jobs, name)
+        _equal(jobs[_APPROVAL_JOB]["uses"], "./.github/workflows/ci-approval.yml", name)
+        for permission in ["actions", "contents"]:
+            _contains(permission, flow["permissions"], name)
+        for key, gated in jobs.items():
+            if key == _APPROVAL_JOB:
+                continue
+            needs = gated.get("needs", [])
+            needs = [needs] if type(needs) == "string" else needs
+            _require(bool(needs), "%s: %s starts without approval" % (name, key))
+            # Every chain of `needs` ends at the approval job, and a job that
+            # runs after a failed or skipped need must check for it.
+            if "always()" in gated.get("if", ""):
+                _require(any([
+                    ("needs.%s.result == 'success'" % need) in gated["if"] or
+                    ("needs.%s.result != 'skipped'" % need) in gated["if"]
+                    for need in needs
+                ]), "%s: %s runs when approval is rejected" % (name, key))
+
 def _linux_check_budgets_fit_a_github_runner(h):
     # On one runner the corpus differentials would push "Test all
     # targets" past the limit of its time, so they run as checks of their own.
     jobs = {job["name"]: job for job in h.workflow("linux-checks.yml")["jobs"].values()}
+    jobs.pop("Approval")
     command = lambda name: _unique([step["run"] for step in jobs[name]["steps"] if step.get("run", "").startswith("aspect ci bazel-tests -- ")])
     everything = command("Test all targets")
     # Building everything four actions at a time starves the runner.
@@ -514,7 +556,8 @@ def _ci_gate_sums_up_every_result_for_branch_protection(h):
     # Branch protection requires the one `CI gate` status instead of a
     # hand-kept list of check contexts.
     gate = h.workflow("ci-gate.yml")
-    _equal(sorted(gate["on"]), ["status", "workflow_run"])
+    # No `status` trigger: each outside commit status would start a run.
+    _equal(sorted(gate["on"]), ["workflow_run"])
     _equal(gate["on"]["workflow_run"]["types"], ["completed"])
     _equal(gate["permissions"]["statuses"], "write")
     # It waits on every workflow that checks a commit: each one with a
@@ -531,7 +574,7 @@ def _ci_gate_sums_up_every_result_for_branch_protection(h):
             checking.append(workflow["name"])
     _equal(sorted(gate["on"]["workflow_run"]["workflows"]), sorted({name: True for name in checking}.keys()))
     job = gate["jobs"]["gate"]
-    _contains("github.event.context != 'CI gate'", job["if"])
+    _contains("conclusion != 'cancelled'", job["if"])
     tools, aspect, post = job["steps"]
     # Main's task code runs; an older commit only supplies buildbuddy.yaml as
     # data. Main has no such file: no BuildBuddy action runs any check, and a
@@ -810,6 +853,7 @@ def _run(ctx):
         _interop_workflows_select_after_merge_gate,
         _linux_check_budgets_fit_a_github_runner,
         _ci_gate_sums_up_every_result_for_branch_protection,
+        _every_run_waits_for_manual_approval,
         _native_platform_checks_start_from_the_acceptance_job,
         _dedup_retains_distinct_features_and_moves_stdio_checks,
         _release_is_read_only_full_validation_before_ready,

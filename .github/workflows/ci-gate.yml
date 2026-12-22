@@ -5,15 +5,17 @@ name: CI gate
 # in #6781), so adding, splitting or removing a check never needs a ruleset
 # change.
 #
-# It runs from main's copy of this file on every commit status and every
-# finished run of the workflows below. `workflow_run` must name workflows, so
+# It runs from main's copy of this file on every finished run of the workflows
+# below that was not cancelled. It needs no manual approval: it only reports,
+# and a run that is waiting for one keeps the status pending. It does not run
+# on commit statuses, because every outside status (BuildBuddy posts hundreds
+# an hour) would start a run. `workflow_run` must name workflows, so
 # the list holds every workflow with a pull_request or push trigger, plus
 # Platforms, which native-checks.yml dispatches for a pull request head;
 # .aspect/workflow-policy-test.axl keeps the list in step with those triggers.
 # The status it posts uses the job token, which starts no further runs.
 
 on:
-  status:
   workflow_run:
     types: [completed]
     workflows:
@@ -43,21 +45,20 @@ permissions:
 
 # One evaluation at a time per commit, and a newer event waits for it instead
 # of cancelling it. With `cancel-in-progress` every new event for a commit
-# cancelled the run before it got a runner or finished, and on 2026-12-07 none
-# of the last 100 runs completed, so no PR had a gate status. GitHub keeps only
-# the newest waiting run, so a burst of events costs at most one more
-# evaluation. The gate's own status needs no evaluation, so it gets a group
-# of its own and cannot replace a waiting run. A `pending` status still
-# evaluates: BuildBuddy's transient "Disconnected" error is followed at once by
-# `pending`, which must clear a failure the error just posted.
+# cancelled the run before it got a runner or finished, and no gate run
+# completed. GitHub keeps only the newest waiting run, so a burst of events
+# costs at most one more evaluation. A cancelled run's event evaluates nothing,
+# so it gets a group of its own and cannot replace a waiting evaluation.
 concurrency:
-  group: ci-gate-${{ github.event_name == 'status' && github.event.context == 'CI gate' && github.run_id || github.event.sha || github.event.workflow_run.head_sha }}
+  group: ci-gate-${{ github.event.workflow_run.conclusion == 'cancelled' && github.run_id || github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 jobs:
   gate:
     name: Sum up CI for the commit
-    if: github.event_name != 'status' || github.event.context != 'CI gate'
+    # A cancelled run keeps the status it had: pending or failed, unless it was
+    # a rerun of a run that had already passed.
+    if: github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -76,6 +77,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.event.sha || github.event.workflow_run.head_sha }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: aspect ci gate

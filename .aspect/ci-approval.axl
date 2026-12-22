@@ -1,0 +1,40 @@
+"""Fail a CI run whose approval environment would not have held it.
+
+ci-approval.yml holds every run in the `ci-approval` GitHub environment. The
+hold comes from the environment's "Required reviewers" rule, a repository
+setting that no file in the tree carries, and GitHub creates a referenced
+environment without it. This task turns a missing rule into a failed run.
+"""
+
+load("./lib/process.axl", "command")
+
+APPROVAL_ENVIRONMENT = "ci-approval"
+
+_REVIEWERS_RULE = "required_reviewers"
+
+def requires_review(environment):
+    """Whether a GitHub environment holds its jobs until a reviewer approves."""
+    return any([
+        rule.get("type") == _REVIEWERS_RULE and bool(rule.get("reviewers"))
+        for rule in environment.get("protection_rules", [])
+    ])
+
+def _require_rule(ctx: TaskContext) -> int:
+    repo = ctx.std.env.var("REPO")
+    if not repo:
+        ctx.std.process.exit(2, "REPO is required")
+    path = "repos/%s/environments/%s" % (repo, APPROVAL_ENVIRONMENT)
+    output = command(ctx, "gh", ["api", path], ctx.std.env.aspect_root_dir()).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not output.status.success:
+        ctx.std.process.exit(1, "cannot read the %s environment: %s" % (APPROVAL_ENVIRONMENT, output.stderr))
+    if not requires_review(json.decode(output.stdout)):
+        ctx.std.process.exit(1, "the %s environment requires no reviewer: add one under https://github.com/%s/settings/environments" % (APPROVAL_ENVIRONMENT, repo))
+    ctx.std.io.stdout.write("The %s environment requires a reviewer\n" % APPROVAL_ENVIRONMENT)
+    return 0
+
+require_approval_rule = task(
+    kind = "require-approval-rule",
+    group = ["ci"],
+    summary = "Fail unless the CI approval environment requires a reviewer",
+    implementation = _require_rule,
+)

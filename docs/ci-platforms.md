@@ -14,6 +14,38 @@ Narrow integration workflows (Anvil, Kafka, Vulkan and GPU on lavapipe, Aura
 GTK under Xvfb, scalable vectors under QEMU, the website and others) run
 alongside them.
 
+Every workflow run that tests or builds anything [waits for a manual
+approval](#manual-approval) before it takes a runner.
+
+## Manual approval
+
+Each workflow starts with an `approval` job that calls
+`.github/workflows/ci-approval.yml`, and every other job needs it. That job
+belongs to the `ci-approval` GitHub environment, so GitHub holds the run,
+without a runner, until a reviewer approves it: open the run and choose
+**Review deployments**. One approval releases every job of the run. Each
+workflow is a run of its own, so a pull request push needs one approval per
+workflow it starts, and Platforms, which Linux checks start, needs another.
+
+Matt approves runs. Claude may approve the runs of a pull request that is ready
+to land, and no other run.
+
+The environment is a repository setting, under [Settings,
+Environments](https://github.com/robot-head/vesper/settings/environments):
+`ci-approval` with **Required reviewers** set and **Prevent self-review** off,
+since the reviewer also starts runs. The approval job reads the setting and
+fails the run when the environment requires no reviewer.
+
+- A run that nobody approves keeps `CI gate` pending, never passed. A rejected
+  run fails it. GitHub fails a run that waits 30 days.
+- Merging without CI takes the administrator bypass of the `main` ruleset
+  (`gh pr merge --admin`).
+- A newer push to a pull request cancels its waiting runs. On main, a waiting
+  run holds its workflow's concurrency group, where there is one, so later
+  runs queue behind it; cancel it to test a newer commit.
+- `CI gate` needs no approval, because it only reports. Release validation,
+  which is dispatched by hand, asks for approval where it calls Platforms.
+
 ## Linux checks
 
 Each job runs on an `ubuntu-24.04` runner (4 vCPUs, 16 GB). Its first steps
@@ -150,16 +182,17 @@ dispatch for a pull request branch cancels the older one.
 ## The CI gate
 
 The `CI gate` workflow (`aspect ci gate`, `.aspect/ci-gate.axl`) runs on every
-commit status and every finished run of a workflow that checks a pull request,
-and posts `CI gate` on the commit:
+finished run, unless it was cancelled, of a workflow that checks a pull
+request, and posts `CI gate` on the commit:
 
 - It waits for every GitHub Actions run of the commit started by a
   `pull_request` or `push` event, and for Platforms runs dispatched for it.
   Only the newest run of each workflow counts, so a rerun replaces a cancelled
   run.
 - It fails as soon as any of them fails, stays pending while any is
-  unfinished, and passes when all have passed. Its description names the
-  checks it is waiting for or that failed.
+  unfinished, waiting for approval or skipped as a whole (Linux checks on a
+  draft), and passes when all have passed. Its description names the checks it
+  is waiting for or that failed.
 
 `workflow_run` in `ci-gate.yml` must name every workflow it follows. Add a new
 workflow with a `pull_request` or `push` trigger to that list;
