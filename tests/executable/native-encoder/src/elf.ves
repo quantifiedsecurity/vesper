@@ -1,0 +1,251 @@
+//! A reader of little-endian ELF64 relocatable objects, kept apart from the
+//! writer under test.
+
+use self::tape::copy_of;
+
+pub const TYPE_RELOCATABLE: u64 = 1;
+pub const MACHINE_X86_64: u64 = 62;
+pub const MACHINE_AARCH64: u64 = 183;
+pub const MACHINE_RISCV: u64 = 243;
+pub const DATA_LITTLE_ENDIAN: u64 = 1;
+pub const CLASS_64: u64 = 2;
+pub const FLAG_ALLOC: u64 = 2;
+pub const FLAG_EXECUTE: u64 = 4;
+pub const BINDING_LOCAL: u64 = 0;
+pub const TYPE_NONE: u64 = 0;
+pub const TYPE_FUNCTION: u64 = 2;
+pub const TYPE_SECTION: u64 = 3;
+pub const UNDEFINED_SECTION: u64 = 0;
+
+const MAGIC: u64 = 0x464c457f;
+const IDENT_CLASS: u64 = 4;
+const IDENT_DATA: u64 = 5;
+const HEADER_TYPE: u64 = 0x10;
+const HEADER_MACHINE: u64 = 0x12;
+const HEADER_SECTIONS: u64 = 0x28;
+const HEADER_FLAGS: u64 = 0x30;
+const HEADER_SECTION_BYTES: u64 = 0x3a;
+const HEADER_SECTION_COUNT: u64 = 0x3c;
+const HEADER_NAMES_SECTION: u64 = 0x3e;
+const SECTION_NAME: u64 = 0;
+const SECTION_TYPE: u64 = 4;
+const SECTION_FLAGS: u64 = 8;
+const SECTION_OFFSET: u64 = 24;
+const SECTION_SIZE: u64 = 32;
+const SECTION_LINK: u64 = 40;
+const SECTION_INFO: u64 = 44;
+const SECTION_ALIGNMENT: u64 = 48;
+const KIND_SYMBOLS: u64 = 2;
+const KIND_RELOCATIONS: u64 = 4;
+const SYMBOL_BYTES: u64 = 24;
+const SYMBOL_NAME: u64 = 0;
+const SYMBOL_INFO: u64 = 4;
+const SYMBOL_SECTION: u64 = 6;
+const SYMBOL_VALUE: u64 = 8;
+const SYMBOL_SIZE: u64 = 16;
+const SYMBOL_BINDING_SHIFT: u32 = 4;
+const SYMBOL_TYPE_MASK: u64 = 15;
+const RELOCATION_BYTES: u64 = 24;
+const RELOCATION_OFFSET: u64 = 0;
+const RELOCATION_INFO: u64 = 8;
+const RELOCATION_ADDEND: u64 = 16;
+const RELOCATION_SYMBOL_SHIFT: u32 = 32;
+const RELOCATION_TYPE_MASK: u64 = 0xffffffff;
+
+/// A section by index; index 0 and a missing section have no bytes.
+pub copy struct Section {
+    index: u64,
+    kind: u64,
+    flags: u64,
+    offset: u64,
+    size: u64,
+    link: u64,
+    info: u64,
+    alignment: u64,
+    name: u64,
+}
+
+pub copy struct Symbol {
+    info: u64,
+    section: u64,
+    value: u64,
+    size: u64,
+    name: u64,
+}
+
+pub copy struct Relocation {
+    offset: u64,
+    kind: u64,
+    symbol: u64,
+    addend: u64,
+}
+
+fn read(in file: Slice[u8], at: u64, bytes: u64) -> u64 {
+    let mut value = 0u64;
+    for index in 0..bytes {
+        let byte = match file.try_get(at +% index) {
+            Option::Some(byte) => widen_u64(byte),
+            Option::None => 0,
+        };
+        value = value | wrapping_shl_u64(byte, wrapping_u32(index *% 8));
+    }
+    value
+}
+
+pub fn is_object(in file: Slice[u8]) -> bool {
+    read(in file, 0, 4) == MAGIC
+        && read(in file, IDENT_CLASS, 1) == CLASS_64
+        && read(in file, IDENT_DATA, 1) == DATA_LITTLE_ENDIAN
+        && read(in file, HEADER_TYPE, 2) == TYPE_RELOCATABLE
+}
+
+pub fn machine(in file: Slice[u8]) -> u64 {
+    read(in file, HEADER_MACHINE, 2)
+}
+
+pub fn file_flags(in file: Slice[u8]) -> u64 {
+    read(in file, HEADER_FLAGS, 4)
+}
+
+pub fn section_count(in file: Slice[u8]) -> u64 {
+    read(in file, HEADER_SECTION_COUNT, 2)
+}
+
+pub fn section(in file: Slice[u8], index: u64) -> Section {
+    let header = read(in file, HEADER_SECTIONS, 8)
+        +% index *% read(in file, HEADER_SECTION_BYTES, 2);
+    if index >= section_count(in file) {
+        return Section {
+            index: 0,
+            kind: 0,
+            flags: 0,
+            offset: 0,
+            size: 0,
+            link: 0,
+            info: 0,
+            alignment: 0,
+            name: 0,
+        };
+    }
+    Section {
+        index,
+        kind: read(in file, header +% SECTION_TYPE, 4),
+        flags: read(in file, header +% SECTION_FLAGS, 8),
+        offset: read(in file, header +% SECTION_OFFSET, 8),
+        size: read(in file, header +% SECTION_SIZE, 8),
+        link: read(in file, header +% SECTION_LINK, 4),
+        info: read(in file, header +% SECTION_INFO, 4),
+        alignment: read(in file, header +% SECTION_ALIGNMENT, 8),
+        name: read(in file, header +% SECTION_NAME, 4),
+    }
+}
+
+/// Whether the NUL-terminated string at `offset` of the string table `strings`
+/// is `text`.
+fn string_is(in file: Slice[u8], strings: Section, offset: u64, in text: Str) -> bool {
+    let bytes = text.as_bytes();
+    let start = strings.offset +% offset;
+    for index in 0..bytes.len() {
+        let expected = match bytes.try_get(index) {
+            Option::Some(byte) => widen_u64(byte),
+            Option::None => 0,
+        };
+        if read(in file, start +% index, 1) != expected {
+            return false;
+        }
+    }
+    read(in file, start +% bytes.len(), 1) == 0
+}
+
+pub fn section_named(in file: Slice[u8], in name: Str) -> Section {
+    let names = section(in file, read(in file, HEADER_NAMES_SECTION, 2));
+    for index in 1..section_count(in file) {
+        let candidate = section(in file, index);
+        if string_is(in file, names, candidate.name, in name) {
+            return candidate;
+        }
+    }
+    section(in file, section_count(in file))
+}
+
+pub fn section_is(in file: Slice[u8], index: u64, in name: Str) -> bool {
+    let names = section(in file, read(in file, HEADER_NAMES_SECTION, 2));
+    string_is(in file, names, section(in file, index).name, in name)
+}
+
+pub fn contents(in file: Slice[u8], part: Section) -> ChunkSeq[u8] {
+    if part.offset > file.len() || part.size > file.len() -% part.offset {
+        return ChunkSeq::new[u8]();
+    }
+    copy_of(in file, part.offset, part.size)
+}
+
+fn symbol_table(in file: Slice[u8]) -> Section {
+    for index in 1..section_count(in file) {
+        let candidate = section(in file, index);
+        if candidate.kind == KIND_SYMBOLS {
+            return candidate;
+        }
+    }
+    section(in file, section_count(in file))
+}
+
+pub fn symbol(in file: Slice[u8], index: u64) -> Symbol {
+    let at = symbol_table(in file).offset +% index *% SYMBOL_BYTES;
+    Symbol {
+        info: read(in file, at +% SYMBOL_INFO, 1),
+        section: read(in file, at +% SYMBOL_SECTION, 2),
+        value: read(in file, at +% SYMBOL_VALUE, 8),
+        size: read(in file, at +% SYMBOL_SIZE, 8),
+        name: read(in file, at +% SYMBOL_NAME, 4),
+    }
+}
+
+pub fn symbol_binding(value: Symbol) -> u64 {
+    value.info >> SYMBOL_BINDING_SHIFT
+}
+
+pub fn symbol_type(value: Symbol) -> u64 {
+    value.info & SYMBOL_TYPE_MASK
+}
+
+pub fn symbol_is(in file: Slice[u8], value: Symbol, in name: Str) -> bool {
+    let strings = section(in file, symbol_table(in file).link);
+    string_is(in file, strings, value.name, in name)
+}
+
+pub fn symbol_named(in file: Slice[u8], in name: Str) -> Symbol {
+    let count = symbol_table(in file).size / SYMBOL_BYTES;
+    for index in 1..count {
+        let candidate = symbol(in file, index);
+        if symbol_is(in file, candidate, in name) {
+            return candidate;
+        }
+    }
+    symbol(in file, 0)
+}
+
+fn relocation_section(in file: Slice[u8], target: Section) -> Section {
+    for index in 1..section_count(in file) {
+        let candidate = section(in file, index);
+        if candidate.kind == KIND_RELOCATIONS && candidate.info == target.index {
+            return candidate;
+        }
+    }
+    section(in file, section_count(in file))
+}
+
+pub fn relocation_count(in file: Slice[u8], target: Section) -> u64 {
+    relocation_section(in file, target).size / RELOCATION_BYTES
+}
+
+pub fn relocation(in file: Slice[u8], target: Section, index: u64) -> Relocation {
+    let at = relocation_section(in file, target).offset +% index *% RELOCATION_BYTES;
+    let info = read(in file, at +% RELOCATION_INFO, 8);
+    Relocation {
+        offset: read(in file, at +% RELOCATION_OFFSET, 8),
+        kind: info & RELOCATION_TYPE_MASK,
+        symbol: info >> RELOCATION_SYMBOL_SHIFT,
+        addend: read(in file, at +% RELOCATION_ADDEND, 8),
+    }
+}

@@ -1,0 +1,81 @@
+//! The block programs the encoders take: the argument count, the result
+//! value, then one (op, left, right, extra) record per value.
+
+pub const OP_ADD: u64 = 1;
+pub const OP_BRANCH_ZERO: u64 = 28;
+pub const OP_EARLY_RETURN: u64 = 29;
+pub const OP_STACK_SLOT: u64 = 30;
+pub const OP_STACK_LOAD: u64 = 32;
+pub const OP_STACK_STORE_QWORD: u64 = 36;
+pub const OP_RETURN_PAIR: u64 = 37;
+pub const OP_CALL: u64 = 38;
+pub const OP_CALL_VOID: u64 = 40;
+pub const OP_ADD_IMMEDIATE: u64 = 52;
+
+pub const WORD_BYTES: u64 = 8;
+pub const WORD_BITS: u64 = 64;
+/// Asks the x86-64 encoder for the Windows calling convention.
+pub const WINDOWS_ABI: u64 = 0x8000000000000000;
+/// The words of one call relocation record: offset, kind, symbol.
+pub const CALL_RECORD_WORDS: u64 = 3;
+
+pub fn record(inout words: ChunkSeq[u64], op: u64, left: u64, right: u64, extra: u64) {
+    words.push(op);
+    words.push(left);
+    words.push(right);
+    words.push(extra);
+}
+
+/// The `length`-prefixed field of an encoder packet that starts at `at`.
+pub fn field(in packet: Slice[u8], at: u64) -> (u64, u64) {
+    let length = match packet.try_read_u64_le(at) {
+        Option::Some(length) => length,
+        Option::None => 0,
+    };
+    let start = at +% WORD_BYTES;
+    if start > packet.len() || length > packet.len() -% start {
+        return (0, 0);
+    }
+    (start, length)
+}
+
+/// A copy of `bytes[start..start + length]`.
+pub fn copy_of(in bytes: Slice[u8], start: u64, length: u64) -> ChunkSeq[u8] {
+    let mut part = ChunkSeq::new[u8]();
+    part.extend(in bytes[start..start +% length]);
+    part
+}
+
+/// The code of a packet, empty when the encoder declined.
+pub fn packet_code(in packet: Slice[u8]) -> ChunkSeq[u8] {
+    let (start, length) = field(in packet, 0);
+    copy_of(in packet, start, length)
+}
+
+/// The call-frame program of an unwind packet.
+pub fn packet_program(in packet: Slice[u8]) -> ChunkSeq[u8] {
+    let (code_start, code_length) = field(in packet, 0);
+    let (start, length) = field(in packet, code_start +% code_length);
+    copy_of(in packet, start, length)
+}
+
+/// The call relocation records that follow the program of an unwind packet.
+pub fn packet_calls(in packet: Slice[u8]) -> ChunkSeq[u8] {
+    let (code_start, code_length) = field(in packet, 0);
+    let (start, length) = field(in packet, code_start +% code_length);
+    let at = start +% length;
+    if at > packet.len() {
+        return ChunkSeq::new[u8]();
+    }
+    copy_of(in packet, at, packet.len() -% at)
+}
+
+/// The relocation records that follow the code of a relocatable packet.
+pub fn block_calls(in packet: Slice[u8]) -> ChunkSeq[u8] {
+    let (start, length) = field(in packet, 0);
+    let at = start +% length;
+    if at > packet.len() {
+        return ChunkSeq::new[u8]();
+    }
+    copy_of(in packet, at, packet.len() -% at)
+}

@@ -1,0 +1,106 @@
+// @vesper/vm-sys on Windows: reservations of address space and the pages
+// committed in them.
+//
+// The calls add no policy. An address is an integer, and the caller owns the
+// range it names: `protect`, `decommit` and `release` must not reach memory
+// that anything still reads or writes. The `MEM_*` and `PAGE_*` values are the
+// constants of `VmSys`.
+//
+// A function that returns a `u32` returns `SUCCESS` or the `GetLastError`
+// code.
+
+pub const SUCCESS: u32 = 0;
+
+const BYTE_BITS: u64 = 8;
+const SHORT_BYTES: u64 = 2;
+const INT_BYTES: u64 = 4;
+const WORD_BYTES: u64 = 8;
+
+// What `VirtualQuery` says about the run of pages holding an address.
+pub struct Region {
+    pub base: u64,
+    pub allocation_base: u64,
+    pub allocation_protect: u32,
+    pub partition_id: u16,
+    pub size: u64,
+    pub page_state: u32,
+    pub protect: u32,
+    pub kind: u32,
+    // How much of `MEMORY_BASIC_INFORMATION` the call wrote.
+    pub bytes_written: u64,
+}
+
+fn mapping(address: u64, code: u32) -> Result[u64, u32] {
+    if address == 0 {
+        Result::Err(code)
+    } else {
+        Result::Ok(address)
+    }
+}
+
+fn status(result: i32, code: u32) -> u32 {
+    if result == 0 { code } else { SUCCESS }
+}
+
+// Reserves `len` bytes of address space, with no access, at an address the
+// system chooses.
+pub fn reserve(len: u64) -> Result[u64, u32] eff [Ffi[VmSys]] {
+    let (address, code) = VmSys::VirtualAlloc(0, len, VmSys::MEM_RESERVE, VmSys::PAGE_NOACCESS);
+    mapping(address, code)
+}
+
+// Commits pages of a reservation with the page protection `access`.
+pub fn commit(address: u64, len: u64, access: u32) -> Result[u64, u32] eff [Ffi[VmSys]] {
+    let (committed, code) = VmSys::VirtualAlloc(address, len, VmSys::MEM_COMMIT, access);
+    mapping(committed, code)
+}
+
+// Changes the protection of committed pages.
+pub fn protect(address: u64, len: u64, access: u32) -> u32 eff [Ffi[VmSys]] {
+    let mut previous: u32 = 0;
+    let (result, code) = VmSys::VirtualProtect(address, len, access, inout previous);
+    status(result, code)
+}
+
+// Returns committed pages to the reserved state and drops their contents.
+pub fn decommit(address: u64, len: u64) -> u32 eff [Ffi[VmSys]] {
+    let (result, code) = VmSys::VirtualFree(address, len, VmSys::MEM_DECOMMIT);
+    status(result, code)
+}
+
+// Releases the whole reservation that `reserve` returned at `address`.
+pub fn release(address: u64) -> u32 eff [Ffi[VmSys]] {
+    let (result, code) = VmSys::VirtualFree(address, VmSys::RELEASE_ALL_SIZE, VmSys::MEM_RELEASE);
+    status(result, code)
+}
+
+// The little-endian number in the `width` bytes of `bytes` from `at`.
+fn number(in bytes: Slice[u8], at: u64, width: u64) -> u64 {
+    let mut value = 0u64;
+    for index in 0..width {
+        let byte = widen_u64(bytes.try_get(at +% index).unwrap_or(0));
+        value = value | wrapping_shl_u64(byte, wrapping_u32(index *% BYTE_BITS));
+    }
+    value
+}
+
+pub fn query(address: u64) -> Result[Region, u32] eff [Ffi[VmSys]] {
+    let mut info = ChunkSeq::new[u8]();
+    info.resize(VmSys::INFO_BYTES, 0);
+    let (written, code) = VmSys::VirtualQuery(address, inout info[0..VmSys::INFO_BYTES]);
+    if written == 0 {
+        return Result::Err(code);
+    }
+    let bytes = info.as_slice();
+    Result::Ok(Region {
+        base: number(in bytes, VmSys::BASE_AT, WORD_BYTES),
+        allocation_base: number(in bytes, VmSys::ALLOCATION_BASE_AT, WORD_BYTES),
+        allocation_protect: wrapping_u32(number(in bytes, VmSys::ALLOCATION_PROTECT_AT, INT_BYTES)),
+        partition_id: wrapping_u16(number(in bytes, VmSys::PARTITION_ID_AT, SHORT_BYTES)),
+        size: number(in bytes, VmSys::REGION_SIZE_AT, WORD_BYTES),
+        page_state: wrapping_u32(number(in bytes, VmSys::STATE_AT, INT_BYTES)),
+        protect: wrapping_u32(number(in bytes, VmSys::PROTECT_AT, INT_BYTES)),
+        kind: wrapping_u32(number(in bytes, VmSys::TYPE_AT, INT_BYTES)),
+        bytes_written: written,
+    })
+}

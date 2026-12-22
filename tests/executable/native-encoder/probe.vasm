@@ -1,0 +1,91 @@
+//! The two ends of a probed call: the caller, which gives the callee-saved
+//! registers values the replay knows, and the function the generated code
+//! calls, which copies the live stack for the replay to read its unwind rows
+//! against.
+//!
+//! The snapshot is an array of words: how often the probe ran, how many words
+//! of stack to copy, the probe's return address, the stack pointer of the
+//! probe's caller, `rbx` and the return address of the call of the generated
+//! function, and from word 8 the stack copied from the probe's caller up.
+module @vesper/native_encoder_replay::probe;
+
+// `entry(argument)`, with 0x12..12 to 0x15..15 in r12 to r15.
+contract call_probed(in entry : u64, in argument : u64, in snapshot : u64) -> u64;
+// Records the call into the snapshot and answers 7. The generated code
+// reaches it through a thunk that loads the snapshot's address.
+contract probe(in snapshot : u64) -> u64;
+contract call_generated(in entry : u64, in argument : u64, in snapshot : u64) -> u64;
+
+address probe_address = probe;
+
+@target(arch = x86_64, abi = sysv)
+routine call_probed {
+    in entry : u64 = rdi
+    in argument : u64 = rsi
+    in snapshot : u64 = rdx
+    clobbers : [caller_saved]
+} {
+@start:
+ ~~ rsp                  <- lea.u64 [rsp - 40]
+    [rsp]                <= mov.u64 r12
+    [rsp + 8]            <= mov.u64 r13
+    [rsp + 16]           <= mov.u64 r14
+    [rsp + 24]           <= mov.u64 r15
+    [snapshot.rdx + 32]  <= mov.u64 rbx
+    r12                  <- mov.u64 0x1212121212121212
+    r13                  <- mov.u64 0x1313131313131313
+    r14                  <- mov.u64 0x1414141414141414
+    r15                  <- mov.u64 0x1515151515151515
+ >> caller_saved         <- call    call_generated
+    r12                  <- mov.u64 [rsp]
+    r13                  <- mov.u64 [rsp + 8]
+    r14                  <- mov.u64 [rsp + 16]
+    r15                  <- mov.u64 [rsp + 24]
+ ~~ rsp                  <- lea.u64 [rsp + 40]
+ >>                      -- ret
+}
+
+// Records where `call_probed` resumes, the return address of the generated
+// function, and jumps into it.
+@target(arch = x86_64, abi = sysv)
+routine call_generated {
+    in entry : u64 = rdi
+    in argument : u64 = rsi
+    in snapshot : u64 = rdx
+    clobbers : [caller_saved]
+} {
+@start:
+    rax                  <- mov.u64 [rsp]
+    [snapshot.rdx + 40]  <= mov.u64 rax
+    rax                  <- mov.u64 entry.rdi
+    rdi                  <- mov.u64 argument.rsi
+ >>                      -- jmp     rax
+}
+
+@target(arch = x86_64, abi = sysv)
+routine probe {
+    in snapshot : u64 = rdi
+    clobbers : [rax, rcx, rdx, rsi, flags]
+} {
+@start:
+    rax                  <- mov.u64 [rsp]
+    [snapshot.rdi + 16]  <= mov.u64 rax
+    rsi                  <- lea.u64 [rsp + 8]
+    [snapshot.rdi + 24]  <= mov.u64 rsi
+    rax                  <- mov.u64 [snapshot.rdi]
+    rax, flags           <- add.u64 rax, 1
+    [snapshot.rdi]       <= mov.u64 rax
+    rcx                  <- mov.u64 [snapshot.rdi + 8]
+    edx, flags           <- xor.u32 edx, edx
+    ?                       test.u64 rcx, rcx
+ >>                      -- j.z     @done
+@copy:
+    rax                  <- mov.u64 [rsi + rdx * 8]
+    [snapshot.rdi + rdx * 8 + 64] <= mov.u64 rax
+    rdx, flags           <- add.u64 rdx, 1
+    rcx, flags           <- sub.u64 rcx, 1
+ >>                      -- j.nz    @copy
+@done:
+    eax                  <- mov.u32 7
+ >>                      -- ret
+}

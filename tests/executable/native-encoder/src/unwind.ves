@@ -1,0 +1,436 @@
+//! The unwind rows of the encoders' own functions, against what their code
+//! does at each address.
+
+use @vesper/native-backend::{
+    aarch64_eh_frame,
+    aarch64_relocatable_block,
+    aarch64_system_v_function,
+    x86_64_eh_frame,
+    x86_64_system_v_function,
+    x86_64_windows_function,
+};
+use self::cfi::{
+    Found,
+    RULE_SAME_VALUE,
+    RULE_SAVED,
+    RULE_UNDEFINED,
+    Row,
+    cfa_offset,
+    cfa_register,
+    row_at,
+    rule,
+    saved_at,
+};
+use self::report::check;
+use self::tape::{
+    OP_ADD,
+    OP_BRANCH_ZERO,
+    OP_CALL,
+    OP_CALL_VOID,
+    OP_EARLY_RETURN,
+    OP_RETURN_PAIR,
+    OP_STACK_LOAD,
+    OP_STACK_SLOT,
+    OP_STACK_STORE_QWORD,
+    WINDOWS_ABI,
+    WORD_BITS,
+    WORD_BYTES,
+    block_calls,
+    packet_calls,
+    packet_code,
+    packet_program,
+    record,
+};
+
+const LENGTH: u64 = 32;
+const PROGRAM_BYTES: u64 = 3;
+const LARGEST: u64 = 0xffffffffffffffff;
+const PAGES: u64 = 2;
+
+const TEXT_BASE: u64 = 0x1000;
+const INSTRUCTION: u64 = 4;
+const STACK_ALIGNMENT: u64 = 16;
+const ARM_SP: u64 = 31;
+const ARM_LR: u64 = 30;
+const ARM_X19: u64 = 19;
+const ARM_X20: u64 = 20;
+const X86_RSP: u64 = 7;
+const RETURN_ADDRESS_BYTES: u64 = 8;
+
+// `stp x19, x20, [sp]`, the first paired store of the link-register frame.
+const ARM_STORE_PAIR: u64 = 0xa90053f3;
+const ARM_RET: u64 = 0xd65f03c0;
+const FRAME_BYTES: u64 = 160;
+const LINK_SLOT: u64 = 16;
+
+// The encoder probes a frame one page at a time: up to this many pages with
+// one store per page, past it with a loop (STACK_PROBE_UNROLL_LIMIT in
+// packages/vesper-native-backend/src/x86_64.ves).
+const UNROLLED_PROBE_LIMIT: u64 = 8;
+const PROBE_INTERVAL: u64 = 4096;
+// `mov [rsp - disp32], rax` and `sub rsp, imm32`, without their immediates.
+const STORE_RAX_BELOW_RSP: u64 = 0x24848948;
+const STORE_RAX_BYTES: u64 = 4;
+const SUB_RSP: u64 = 0xec8148;
+const SUB_RSP_BYTES: u64 = 3;
+const IMMEDIATE_BYTES: u64 = 4;
+const NEGATE_32: u64 = 0x100000000;
+const TOO_LARGE_FRAME: u64 = 0x7fffffff;
+
+// UNWIND_INFO: the header bytes, two bytes a code, and UWOP_ALLOC_LARGE,
+// which takes two codes: the operation and the size in words.
+const PROLOGUE_SIZE_BYTE: u64 = 1;
+const CODE_COUNT_BYTE: u64 = 2;
+const HEADER_BYTES: u64 = 4;
+const CODE_BYTES: u64 = 2;
+const ALLOC_LARGE_CODES: u64 = 2;
+const ALLOC_LARGE: u64 = 1;
+
+/// The `bytes`-byte little-endian number at `at`, 0 past the end.
+pub fn number(in bytes_of: Slice[u8], at: u64, bytes: u64) -> u64 {
+    let mut value = 0u64;
+    for index in 0..bytes {
+        let byte = match bytes_of.try_get(at +% index) {
+            Option::Some(byte) => widen_u64(byte),
+            Option::None => 0,
+        };
+        value = value | wrapping_shl_u64(byte, wrapping_u32(index *% 8));
+    }
+    value
+}
+
+/// The offset of the first aligned instruction `word` of `code`, or its length.
+pub fn instruction_at(in code: Slice[u8], word: u64) -> u64 {
+    let mut at = 0u64;
+    while at +% INSTRUCTION <= code.len() {
+        if number(in code, at, INSTRUCTION) == word {
+            return at;
+        }
+        at = at +% INSTRUCTION;
+    }
+    code.len()
+}
+
+/// The eh_frame of one function loaded at `TEXT_BASE`.
+pub fn frame_of(in packet: Slice[u8], aarch64: bool) -> ChunkSeq[u8] {
+    let code = packet_code(in packet);
+    let program = packet_program(in packet);
+    let mut functions = ChunkSeq::new[u64]();
+    functions.push(TEXT_BASE);
+    functions.push(code.len());
+    functions.push(0);
+    functions.push(program.len());
+    if aarch64 {
+        aarch64_eh_frame(in functions.as_slice(), in program.as_slice())
+    } else {
+        x86_64_eh_frame(in functions.as_slice(), in program.as_slice())
+    }
+}
+
+fn arm_row(in found: Found, offset: u64, link_saved: bool, pair_saved: bool) -> bool {
+    let link = if link_saved {
+        saved_at(in found.row, ARM_LR, FRAME_BYTES -% LINK_SLOT)
+    } else {
+        rule(in found.row, ARM_LR) == RULE_SAME_VALUE
+    };
+    let pair = if pair_saved {
+        saved_at(in found.row, ARM_X19, FRAME_BYTES)
+            && saved_at(in found.row, ARM_X20, FRAME_BYTES -% WORD_BYTES)
+    } else {
+        rule(in found.row, ARM_X19) == RULE_UNDEFINED
+            && rule(in found.row, ARM_X20) == RULE_UNDEFINED
+    };
+    cfa_register(in found.row) == ARM_SP && cfa_offset(in found.row) == offset && link && pair
+}
+
+fn arm_row_at(
+    in frame: Slice[u8],
+    at: u64,
+    offset: u64,
+    link_saved: bool,
+    pair_saved: bool,
+) -> bool {
+    match row_at(in frame, 0, TEXT_BASE +% at) {
+        Option::Some(found) =>
+            found.return_register == ARM_LR && arm_row(in found, offset, link_saved, pair_saved),
+        Option::None => false,
+    }
+}
+
+/// The two inputs survive both calls in callee-saved registers: the rows
+/// follow the frame's allocation, the link register and the paired store.
+fn link_register_frame(inout report: ChunkSeq[u8]) {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(2);
+    words.push(0);
+    record(inout words, OP_CALL_VOID, 17, 0, 0);
+    record(inout words, OP_CALL_VOID, 17, 0, 0);
+    record(inout words, OP_RETURN_PAIR, 1, 0, 0);
+    let packet = aarch64_system_v_function(in words.as_slice());
+    let code = packet_code(in packet.as_slice());
+    let plain = aarch64_relocatable_block(in words.as_slice());
+    let plain_code = packet_code(in plain.as_slice());
+    let plain_calls = block_calls(in plain.as_slice());
+    let calls = packet_calls(in packet.as_slice());
+    check(
+        inout report,
+        in "arm-relocatable-block-matches-function",
+        !code.is_empty()
+            && code.as_slice().eq(in plain_code.as_slice())
+            && calls.as_slice().eq(in plain_calls.as_slice()),
+    );
+    let pair_at = instruction_at(in code.as_slice(), ARM_STORE_PAIR);
+    let frame = frame_of(in packet.as_slice(), true);
+    check(inout report, in "arm-entry-row", arm_row_at(in frame.as_slice(), 0, 0, false, false));
+    check(
+        inout report,
+        in "arm-allocated-row",
+        arm_row_at(in frame.as_slice(), INSTRUCTION, FRAME_BYTES, false, false),
+    );
+    check(
+        inout report,
+        in "arm-link-saved-row",
+        pair_at < code.len() && arm_row_at(in frame.as_slice(), pair_at, FRAME_BYTES, true, false),
+    );
+    check(
+        inout report,
+        in "arm-pair-saved-row",
+        arm_row_at(in frame.as_slice(), pair_at +% INSTRUCTION, FRAME_BYTES, true, true),
+    );
+    check(
+        inout report,
+        in "arm-epilogue-row",
+        arm_row_at(in frame.as_slice(), code.len() -% INSTRUCTION, 0, false, false),
+    );
+}
+
+fn early_return_restores_the_frame(inout report: ChunkSeq[u8]) {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(2);
+    words.push(1);
+    record(inout words, OP_STACK_SLOT, STACK_ALIGNMENT, STACK_ALIGNMENT, 0);
+    record(inout words, OP_BRANCH_ZERO, 0, 0, 0);
+    record(inout words, OP_STACK_STORE_QWORD, 1, 0, WORD_BYTES);
+    record(inout words, OP_STACK_LOAD, 0, WORD_BYTES, WORD_BITS);
+    record(inout words, OP_EARLY_RETURN, 5, 0, 3);
+    let packet = aarch64_system_v_function(in words.as_slice());
+    let code = packet_code(in packet.as_slice());
+    let frame = frame_of(in packet.as_slice(), true);
+    let mut returns = 0u64;
+    let mut rows_hold = !code.is_empty();
+    let mut at = 0u64;
+    while at < code.len() {
+        let returning = number(in code.as_slice(), at, INSTRUCTION) == ARM_RET;
+        if returning {
+            returns = returns +% 1;
+        }
+        let offset = if at == 0 || returning {
+            0
+        } else {
+            STACK_ALIGNMENT
+        };
+        rows_hold = rows_hold && match row_at(in frame.as_slice(), 0, TEXT_BASE +% at) {
+            Option::Some(found) =>
+                cfa_register(in found.row) == ARM_SP && cfa_offset(in found.row) == offset,
+            Option::None => false,
+        };
+        at = at +% INSTRUCTION;
+    }
+    check(inout report, in "arm-early-return-rows", rows_hold);
+    check(inout report, in "arm-early-return-twice", returns == 2);
+}
+
+fn x86_cfa_at(in frame: Slice[u8], pc: u64, offset: u64) -> bool {
+    match row_at(in frame, 0, pc) {
+        Option::Some(found) =>
+            cfa_register(in found.row) == X86_RSP && cfa_offset(in found.row) == offset,
+        Option::None => false,
+    }
+}
+
+fn absolute_addresses(inout report: ChunkSeq[u8]) {
+    let mut program = ChunkSeq::new[u8]();
+    // advance_loc 4, def_cfa_offset 16.
+    program.push(0x44);
+    program.push(0x0e);
+    program.push(0x10);
+    let mut functions = ChunkSeq::new[u64]();
+    functions.push(TEXT_BASE);
+    functions.push(LENGTH);
+    functions.push(0);
+    functions.push(PROGRAM_BYTES);
+    functions.push(TEXT_BASE +% LENGTH);
+    functions.push(LENGTH);
+    functions.push(0);
+    functions.push(0);
+    let frame = x86_64_eh_frame(in functions.as_slice(), in program.as_slice());
+    check(inout report, in "cie-before-advance", x86_cfa_at(in frame.as_slice(), TEXT_BASE, 8));
+    check(
+        inout report,
+        in "cie-after-advance",
+        x86_cfa_at(in frame.as_slice(), TEXT_BASE +% 4, 16),
+    );
+    check(
+        inout report,
+        in "cie-second-function",
+        x86_cfa_at(in frame.as_slice(), TEXT_BASE +% LENGTH +% 1, 8),
+    );
+    let mut empty_range = ChunkSeq::new[u64]();
+    empty_range.push(TEXT_BASE);
+    empty_range.push(0);
+    empty_range.push(0);
+    empty_range.push(0);
+    let mut none = ChunkSeq::new[u8]();
+    let declined = x86_64_eh_frame(in empty_range.as_slice(), in none.as_slice());
+    check(inout report, in "empty-range-declines", declined.is_empty());
+}
+
+fn declines_range(start: u64, length: u64, offset: u64, size: u64) -> bool {
+    let mut functions = ChunkSeq::new[u64]();
+    functions.push(start);
+    functions.push(length);
+    functions.push(offset);
+    functions.push(size);
+    let mut program = ChunkSeq::new[u8]();
+    program.push(0);
+    let x86 = x86_64_eh_frame(in functions.as_slice(), in program.as_slice());
+    let arm = aarch64_eh_frame(in functions.as_slice(), in program.as_slice());
+    x86.is_empty() && arm.is_empty()
+}
+
+fn malformed_ranges(inout report: ChunkSeq[u8]) {
+    let mut partial = ChunkSeq::new[u64]();
+    partial.push(0);
+    partial.push(1);
+    partial.push(0);
+    let mut program = ChunkSeq::new[u8]();
+    program.push(0);
+    let x86 = x86_64_eh_frame(in partial.as_slice(), in program.as_slice());
+    let arm = aarch64_eh_frame(in partial.as_slice(), in program.as_slice());
+    check(inout report, in "partial-record-declines", x86.is_empty() && arm.is_empty());
+    let whole = !declines_range(0, 1, 0, 0);
+    check(inout report, in "program-past-the-end-declines", whole && declines_range(0, 1, 2, 0));
+    check(inout report, in "program-offset-overflow-declines", declines_range(0, 1, LARGEST, 1));
+    check(inout report, in "program-size-overflow-declines", declines_range(0, 1, 1, LARGEST));
+    check(inout report, in "address-overflow-declines", declines_range(LARGEST, 1, 0, 0));
+}
+
+/// The block program of a frame that keeps one value at its high end across a
+/// call.
+pub fn frame_tape(size: u64) -> ChunkSeq[u64] {
+    let offset = size -% WORD_BYTES;
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(5);
+    record(inout words, OP_STACK_SLOT, size, STACK_ALIGNMENT, 0);
+    record(inout words, OP_STACK_STORE_QWORD, 0, 0, offset);
+    record(inout words, OP_CALL, 0, 0, 0);
+    record(inout words, OP_STACK_LOAD, 0, offset, WORD_BITS);
+    record(inout words, OP_ADD, 3, 4, WORD_BITS);
+    words
+}
+
+/// The allocation of a frame probed one store per page, and where its
+/// prologue ends; (0, 0) when the prologue is another shape.
+fn unrolled_allocation(in code: Slice[u8], pages: u64) -> (u64, u64) {
+    let mut at = 0u64;
+    for page in 1..pages +% 1 {
+        if number(in code, at, STORE_RAX_BYTES) != STORE_RAX_BELOW_RSP {
+            return (0, 0);
+        }
+        let displacement = number(in code, at +% STORE_RAX_BYTES, IMMEDIATE_BYTES);
+        if displacement != NEGATE_32 -% page *% PROBE_INTERVAL {
+            return (0, 0);
+        }
+        at = at +% STORE_RAX_BYTES +% IMMEDIATE_BYTES;
+    }
+    if number(in code, at, SUB_RSP_BYTES) != SUB_RSP {
+        return (0, 0);
+    }
+    let allocation = number(in code, at +% SUB_RSP_BYTES, IMMEDIATE_BYTES);
+    (at +% SUB_RSP_BYTES +% IMMEDIATE_BYTES, allocation)
+}
+
+/// The immediate of the `sub rsp` that follows the probe loop.
+fn looped_allocation(in code: Slice[u8]) -> u64 {
+    let mut at = 0u64;
+    while at +% SUB_RSP_BYTES <= code.len() {
+        if number(in code, at, SUB_RSP_BYTES) == SUB_RSP {
+            return number(in code, at +% SUB_RSP_BYTES, IMMEDIATE_BYTES);
+        }
+        at = at +% 1;
+    }
+    0
+}
+
+/// Whether the frame of `pages` pages is probed, and its call site unwinds
+/// past the whole allocation.
+fn probed_frame(pages: u64) -> bool {
+    let words = frame_tape(pages *% PROBE_INTERVAL);
+    let packet = x86_64_system_v_function(in words.as_slice());
+    let code = packet_code(in packet.as_slice());
+    let allocation = if pages <= UNROLLED_PROBE_LIMIT {
+        let (_committed, allocation) = unrolled_allocation(in code.as_slice(), pages);
+        allocation
+    } else {
+        looped_allocation(in code.as_slice())
+    };
+    let calls = packet_calls(in packet.as_slice());
+    let call_at = number(in calls.as_slice(), 0, WORD_BYTES);
+    let frame = frame_of(in packet.as_slice(), false);
+    allocation >= pages *% PROBE_INTERVAL
+        && x86_cfa_at(
+            in frame.as_slice(),
+            TEXT_BASE +% call_at +% INSTRUCTION,
+            allocation +% RETURN_ADDRESS_BYTES,
+        )
+}
+
+fn stack_probes(inout report: ChunkSeq[u8]) {
+    check(inout report, in "probed-frame-1-page", probed_frame(1));
+    check(inout report, in "probed-frame-2-pages", probed_frame(2));
+    check(inout report, in "probed-frame-unrolled-limit", probed_frame(UNROLLED_PROBE_LIMIT));
+    check(inout report, in "probed-frame-first-loop", probed_frame(UNROLLED_PROBE_LIMIT +% 1));
+    check(inout report, in "probed-frame-loop", probed_frame(2 *% UNROLLED_PROBE_LIMIT));
+    let invalid = frame_tape(TOO_LARGE_FRAME);
+    let declined = x86_64_system_v_function(in invalid.as_slice());
+    check(inout report, in "frame-past-2-gib-declines", declined.is_empty());
+}
+
+fn windows_large_allocation(inout report: ChunkSeq[u8]) {
+    let mut words = frame_tape(PAGES *% PROBE_INTERVAL);
+    let _ = words.try_set(0, 1 | WINDOWS_ABI);
+    let packet = x86_64_windows_function(in words.as_slice());
+    let code = packet_code(in packet.as_slice());
+    let (committed, allocation) = unrolled_allocation(in code.as_slice(), PAGES);
+    let info = packet_program(in packet.as_slice());
+    check(inout report, in "win64-probed-prologue", committed > 0);
+    check(
+        inout report,
+        in "win64-prologue-covers-probes",
+        number(in info.as_slice(), PROLOGUE_SIZE_BYTE, 1) >= committed,
+    );
+    let codes = number(in info.as_slice(), CODE_COUNT_BYTE, 1);
+    let at = HEADER_BYTES +% (codes -% ALLOC_LARGE_CODES) *% CODE_BYTES;
+    check(
+        inout report,
+        in "win64-alloc-large-code",
+        codes >= ALLOC_LARGE_CODES
+            && number(in info.as_slice(), at, 1) == committed
+            && number(in info.as_slice(), at +% 1, 1) == ALLOC_LARGE,
+    );
+    check(
+        inout report,
+        in "win64-alloc-large-size",
+        number(in info.as_slice(), at +% CODE_BYTES, CODE_BYTES) *% WORD_BYTES == allocation,
+    );
+}
+
+pub fn checks(inout report: ChunkSeq[u8]) {
+    link_register_frame(inout report);
+    early_return_restores_the_frame(inout report);
+    absolute_addresses(inout report);
+    malformed_ranges(inout report);
+    stack_probes(inout report);
+    windows_large_allocation(inout report);
+}

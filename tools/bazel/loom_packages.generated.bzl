@@ -404,6 +404,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-verify-source/integration",
     "packages/vesper-verify-source/kernel-audit",
     "packages/vesper-vesperw",
+    "packages/vesper-vm-sys",
     "packages/vesper-vsys",
     "packages/vesper-warp",
     "packages/vesper-warp-bbr",

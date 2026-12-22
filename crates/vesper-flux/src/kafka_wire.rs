@@ -6,9 +6,9 @@
 //! transaction and group coordinator APIs.
 //!
 //! Every response is parsed with bounds checks; malformed or truncated bytes
-//! are typed errors, never panics. Only the API versions listed in
-//! [`VERSIONS`] are spoken; a broker that does not offer one of them fails
-//! the call with `Error::Kafka("unsupported api version")`.
+//! are typed errors, never panics. `@vesper/flux-channel` speaks one version
+//! of each API; a broker that does not offer it fails the call with
+//! `Error::Kafka("unsupported api version")`.
 #[cfg(test)]
 use super::codec;
 use crate::Error;
@@ -118,12 +118,6 @@ pub(crate) enum Fail {
     Local(Error),
 }
 impl Fail {
-    pub(crate) fn code(&self) -> Option<i16> {
-        match self {
-            Self::Code(c, _) => Some(*c),
-            _ => None,
-        }
-    }
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Code(c, what) => format!("{what}: {} ({c})", code_name(*c)),
@@ -293,68 +287,6 @@ pub(crate) const EARLIEST_TIMESTAMP: i64 = -2;
 pub(crate) const NO_GENERATION: i32 = -1;
 /// A null key, value or string length on the wire.
 pub(crate) const NULL_LENGTH: i64 = -1;
-
-// ----------------------------------------------------------------------
-// API keys and versions
-// ----------------------------------------------------------------------
-
-pub(crate) mod api {
-    pub const PRODUCE: i16 = 0;
-    pub const FETCH: i16 = 1;
-    pub const LIST_OFFSETS: i16 = 2;
-    pub const METADATA: i16 = 3;
-    pub const OFFSET_COMMIT: i16 = 8;
-    pub const OFFSET_FETCH: i16 = 9;
-    pub const FIND_COORDINATOR: i16 = 10;
-    pub const JOIN_GROUP: i16 = 11;
-    pub const HEARTBEAT: i16 = 12;
-    pub const LEAVE_GROUP: i16 = 13;
-    pub const SYNC_GROUP: i16 = 14;
-    pub const SASL_HANDSHAKE: i16 = 17;
-    pub const API_VERSIONS: i16 = 18;
-    pub const CREATE_TOPICS: i16 = 19;
-    pub const DELETE_RECORDS: i16 = 21;
-    pub const INIT_PRODUCER_ID: i16 = 22;
-    pub const ADD_PARTITIONS_TO_TXN: i16 = 24;
-    pub const ADD_OFFSETS_TO_TXN: i16 = 25;
-    pub const END_TXN: i16 = 26;
-    pub const TXN_OFFSET_COMMIT: i16 = 28;
-    pub const SASL_AUTHENTICATE: i16 = 36;
-}
-
-/// The (api key, version, flexible) this client speaks. Transactions use
-/// the KIP-98 / KIP-447 protocol (explicit AddPartitionsToTxn, EndTxn below
-/// v5), which brokers keep serving next to the KIP-890 one.
-pub(crate) const VERSIONS: &[(i16, i16, bool)] = &[
-    (api::PRODUCE, 8, false),
-    (api::FETCH, 11, false),
-    (api::LIST_OFFSETS, 5, false),
-    (api::METADATA, 8, false),
-    (api::OFFSET_COMMIT, 7, false),
-    (api::OFFSET_FETCH, 7, true),
-    (api::FIND_COORDINATOR, 2, false),
-    (api::JOIN_GROUP, 5, false),
-    (api::HEARTBEAT, 3, false),
-    (api::LEAVE_GROUP, 3, false),
-    (api::SYNC_GROUP, 3, false),
-    (api::SASL_HANDSHAKE, 1, false),
-    (api::API_VERSIONS, 0, false),
-    (api::CREATE_TOPICS, 4, false),
-    (api::DELETE_RECORDS, 1, false),
-    (api::INIT_PRODUCER_ID, 1, false),
-    (api::ADD_PARTITIONS_TO_TXN, 2, false),
-    (api::ADD_OFFSETS_TO_TXN, 2, false),
-    (api::END_TXN, 2, false),
-    (api::TXN_OFFSET_COMMIT, 3, true),
-    (api::SASL_AUTHENTICATE, 1, false),
-];
-pub(crate) fn version_of(key: i16) -> KResult<(i16, bool)> {
-    VERSIONS
-        .iter()
-        .find(|(k, _, _)| *k == key)
-        .map(|(_, v, f)| (*v, *f))
-        .ok_or(Fail::Proto("unknown api"))
-}
 
 // ----------------------------------------------------------------------
 // Connections
@@ -1051,7 +983,6 @@ mod compression_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::super::codec::reference::{R, W};
     use super::*;
 
     fn rec(i: u8) -> KafkaRecord {
@@ -1062,118 +993,6 @@ mod tests {
             value: Some(vec![i; usize::from(i) * 50]),
             headers,
             timestamp: 1_000 + i64::from(i),
-        }
-    }
-
-    /// A Rust record encoder, kept as the differential reference.
-    fn reference_record(out: &mut W, delta: i64, r: &KafkaRecord, base_ts: i64) -> KResult<()> {
-        let mut body = W::new(false);
-        body.i8(0);
-        body.varint(r.timestamp.saturating_sub(base_ts));
-        body.varint(delta);
-        match &r.key {
-            None => body.varint(-1),
-            Some(k) => {
-                body.varint(k.len() as i64);
-                body.buf.extend_from_slice(k);
-                &mut body
-            }
-        };
-        match &r.value {
-            None => body.varint(-1),
-            Some(v) => {
-                body.varint(v.len() as i64);
-                body.buf.extend_from_slice(v);
-                &mut body
-            }
-        };
-        body.varint(r.headers.len() as i64);
-        for (k, v) in &r.headers {
-            body.varint(k.len() as i64);
-            body.buf.extend_from_slice(k.as_bytes());
-            body.varint(v.len() as i64);
-            body.buf.extend_from_slice(v);
-        }
-        out.varint(body.buf.len() as i64);
-        out.buf.extend_from_slice(&body.buf);
-        Ok(())
-    }
-
-    fn reference_records(records: &[KafkaRecord], base_ts: i64) -> Vec<u8> {
-        let mut raw = W::new(false);
-        for (i, r) in records.iter().enumerate() {
-            reference_record(&mut raw, i as i64, r, base_ts).unwrap();
-        }
-        raw.buf
-    }
-
-    /// A deterministic pseudo-random record set: absent and empty keys,
-    /// values and header values, long fields (multi-byte varints) and
-    /// timestamps at both ends of i64 (saturating deltas).
-    fn random_records(seed: u64, n: usize) -> Vec<KafkaRecord> {
-        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-        let mut next = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let field = |next: &mut dyn FnMut() -> u64| -> Option<Vec<u8>> {
-            match next() % 6 {
-                0 => None,
-                1 => Some(Vec::new()),
-                2 => Some(vec![
-                    (next() & 0xff) as u8;
-                    200 + (next() % 20_000) as usize
-                ]),
-                _ => Some((0..(next() % 70)).map(|_| (next() & 0xff) as u8).collect()),
-            }
-        };
-        (0..n)
-            .map(|_| {
-                let key = field(&mut next);
-                let value = field(&mut next);
-                let mut headers = BTreeMap::new();
-                for h in 0..(next() % 5) {
-                    let v = field(&mut next).unwrap_or_default();
-                    headers.insert(format!("h{h}-{}", next() % 300), v);
-                }
-                let timestamp = match next() % 8 {
-                    0 => i64::MIN + (next() % 3) as i64,
-                    1 => i64::MAX - (next() % 3) as i64,
-                    2 => -((next() % 1_000_000) as i64),
-                    _ => 1_700_000_000_000 + (next() % 1_000_000) as i64,
-                };
-                KafkaRecord {
-                    key,
-                    value,
-                    headers,
-                    timestamp,
-                }
-            })
-            .collect()
-    }
-
-    #[test]
-    fn record_encoder_matches_the_rust_encoder() {
-        let mut cases = vec![vec![KafkaRecord::default()], (0..40).map(rec).collect()];
-        for seed in 0..200u64 {
-            cases.push(random_records(seed, 1 + (seed % 37) as usize));
-        }
-        cases.push(random_records(9_999, 3_000));
-        for (c, records) in cases.iter().enumerate() {
-            for base_ts in [
-                records.iter().map(|r| r.timestamp).min().unwrap(),
-                0,
-                i64::MIN,
-                i64::MAX,
-            ] {
-                assert_eq!(
-                    encode_records(records, base_ts).unwrap(),
-                    reference_records(records, base_ts),
-                    "case {c}, base_ts {base_ts}"
-                );
-            }
         }
     }
 
@@ -1315,16 +1134,6 @@ mod tests {
             }
             let _ = decode_batches(&b, 1 << 20);
         }
-        // Readers reject hostile lengths without allocating.
-        let mut r = R::new(&[0x7f, 0xff, 0xff, 0xff], false);
-        assert!(r.array().is_err());
-        let mut r = R::new(
-            &[
-                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1,
-            ],
-            true,
-        );
-        assert!(r.uvarint().is_err());
     }
 
     #[test]
@@ -1356,29 +1165,5 @@ mod tests {
         assert_eq!(end, Some(9));
         let (recs, _) = committed_records(batches, &[(1, 0)], false);
         assert_eq!(recs.len(), 6);
-    }
-
-    #[test]
-    fn varints_and_compact_strings_round_trip() {
-        let mut w = W::new(true);
-        for v in [0i64, 1, -1, 63, -64, 300, i64::MAX, i64::MIN] {
-            w.varint(v);
-        }
-        w.str("héllo")
-            .unwrap()
-            .nstr(None)
-            .unwrap()
-            .bytes(&[1, 2])
-            .unwrap()
-            .tags();
-        let mut r = R::new(&w.buf, true);
-        for v in [0i64, 1, -1, 63, -64, 300, i64::MAX, i64::MIN] {
-            assert_eq!(r.varint().unwrap(), v);
-        }
-        assert_eq!(r.str().unwrap(), "héllo");
-        assert_eq!(r.nstr().unwrap(), None);
-        assert_eq!(r.bytes().unwrap(), &[1, 2]);
-        r.tags().unwrap();
-        assert_eq!(r.rest(), 0);
     }
 }

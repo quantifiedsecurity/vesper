@@ -1,0 +1,224 @@
+//! `@vesper/vm-sys` on Linux and macOS. The exit status names the first check
+//! that does not hold.
+
+use @vesper/vm-sys::{
+    SUCCESS,
+    advise_dontneed,
+    advise_free,
+    advise_hugepage,
+    map_anon_rw,
+    page_size,
+    protect_none,
+    read_proc_self_smaps,
+    unmap,
+};
+
+const WORD_BYTES: u64 = 8;
+const FIRST_SENTINEL: u64 = 6510615555426900570;
+const SECOND_SENTINEL: u64 = 11936128518282651045;
+// The smallest page of any host.
+const MIN_PAGE_BYTES: u64 = 4096;
+const PAGE_COUNT: u64 = 2;
+const EINVAL: u32 = 22;
+// The `errno` of opening a file that does not exist.
+const ENOENT: u32 = 2;
+const ZERO_PATH: Str = "/dev/zero";
+// The stack's line in `/proc/self/smaps`, which comes after the mappings of
+// the program and its libraries, so finding it means the file was read on past
+// its first chunk.
+const STACK_NAME: Str = "[stack]";
+const SIZE_FIELD: Str = "AnonHugePages:";
+const NEWLINE: u8 = 10;
+const HEX_DIGIT_BITS: u64 = 4;
+const HEX_DIGIT_MASK: u64 = 15;
+const DECIMAL_DIGITS: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+const ASCII_LOWER_A: u64 = 97;
+const RANGE_DASH: u8 = 45;
+
+// The exit status of each check.
+const PASSED: u64 = 0;
+const CHECK_PAGE_SIZE: u64 = 1;
+const CHECK_MAP: u64 = 2;
+const CHECK_STORE: u64 = 3;
+const CHECK_SMAPS: u64 = 4;
+const CHECK_FREE: u64 = 5;
+const CHECK_DONTNEED: u64 = 6;
+const CHECK_HUGEPAGE: u64 = 7;
+const CHECK_PROTECT: u64 = 8;
+const CHECK_ERRORS: u64 = 9;
+const CHECK_UNMAP: u64 = 10;
+const RUN_FAILED: u64 = 11;
+
+fn is_linux() -> bool { Probe::IS_LINUX != 0 }
+
+fn store(address: u64, value: u64) eff [Ffi[Probe]] {
+    let _ = Probe::store_word(address, in value, WORD_BYTES);
+}
+
+fn load(address: u64) -> u64 eff [Ffi[Probe]] {
+    let mut word: u64 = 0;
+    Probe::load_word(address, inout word, WORD_BYTES);
+    word
+}
+
+// Whether the kernel may write a byte at `address`: reading `/dev/zero` into
+// it succeeds, or answers `EFAULT`.
+fn faults(address: u64) -> bool eff [Ffi[Probe]] {
+    let fd = match Probe::open(in ZERO_PATH.as_bytes(), Probe::O_RDONLY, 0) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return false,
+    };
+    let (count, code) = Probe::read(fd, address, 1);
+    let _ = Probe::close(fd);
+    count < 0 && code == Probe::EFAULT
+}
+
+fn contains(in bytes: Slice[u8], in wanted: Slice[u8]) -> bool eff [Fail[RuntimeError]] {
+    if wanted.len() > bytes.len() {
+        return false;
+    }
+    let mut found = false;
+    for start in 0..(bytes.len() -% wanted.len() +% 1) {
+        let mut same = true;
+        for at in 0..wanted.len() {
+            if bytes[start +% at] != wanted[at] {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            found = true;
+            break;
+        }
+    }
+    found
+}
+
+// The start of a mapping as `smaps` writes it: a newline, the address in
+// lowercase hexadecimal, and `-`.
+fn range_start(address: u64) -> ChunkSeq[u8] {
+    let mut digits = 1u64;
+    while wrapping_shr_u64(address, wrapping_u32(digits *% HEX_DIGIT_BITS)) != 0 {
+        digits = digits +% 1;
+    }
+    let mut line = ChunkSeq::new[u8]();
+    line.push(NEWLINE);
+    let mut left = digits;
+    while left != 0 {
+        left = left -% 1;
+        let digit = wrapping_shr_u64(address, wrapping_u32(left *% HEX_DIGIT_BITS))
+            & HEX_DIGIT_MASK;
+        let ascii = if digit < DECIMAL_DIGITS {
+            ASCII_ZERO +% digit
+        } else {
+            ASCII_LOWER_A +% (digit -% DECIMAL_DIGITS)
+        };
+        line.push(wrapping_u8(ascii));
+    }
+    line.push(RANGE_DASH);
+    line
+}
+
+// Linux lists the process's mappings, the new one among them. macOS has no
+// such file.
+fn smaps_holds(address: u64) -> bool eff [Ffi[VmSys], Fail[RuntimeError]] {
+    match read_proc_self_smaps() {
+        Result::Ok(bytes) => {
+            let line = range_start(address);
+            is_linux()
+                && contains(in bytes.as_slice(), in line.as_slice())
+                && contains(in bytes.as_slice(), in SIZE_FIELD.as_bytes())
+                && contains(in bytes.as_slice(), in STACK_NAME.as_bytes())
+        }
+        Result::Err(code) => !is_linux() && code == ENOENT,
+    }
+}
+
+// The checks on a mapping of `PAGE_COUNT` pages of `page` bytes at `base`.
+fn mapped_checks(base: u64, page: u64) -> u64 eff [Ffi[VmSys], Ffi[Probe], Fail[RuntimeError]] {
+    let len = page *% PAGE_COUNT;
+    let second = base +% page;
+    if load(base) != 0 || load(second) != 0 {
+        return CHECK_STORE;
+    }
+    store(base, FIRST_SENTINEL);
+    store(second, SECOND_SENTINEL);
+    if load(base) != FIRST_SENTINEL || load(second) != SECOND_SENTINEL {
+        return CHECK_STORE;
+    }
+    if !smaps_holds(base) {
+        return CHECK_SMAPS;
+    }
+    // Freed pages keep their contents until the system needs the memory, which
+    // a later store cancels.
+    if advise_free(base, page) != SUCCESS {
+        return CHECK_FREE;
+    }
+    store(base, SECOND_SENTINEL);
+    if load(base) != SECOND_SENTINEL {
+        return CHECK_FREE;
+    }
+    if advise_dontneed(base, page) != SUCCESS {
+        return CHECK_DONTNEED;
+    }
+    // Linux drops the page at once; macOS may keep it.
+    if is_linux() && load(base) != 0 {
+        return CHECK_DONTNEED;
+    }
+    let huge = advise_hugepage(base, len);
+    if is_linux() {
+        if huge != SUCCESS && huge != EINVAL {
+            return CHECK_HUGEPAGE;
+        }
+    } else if huge != EINVAL {
+        return CHECK_HUGEPAGE;
+    }
+    if faults(second) || protect_none(second, page) != SUCCESS || !faults(second) || faults(base) {
+        return CHECK_PROTECT;
+    }
+    PASSED
+}
+
+fn checks() -> u64 eff [Ffi[VmSys], Ffi[Probe], Fail[RuntimeError]] {
+    let page = match page_size() {
+        Result::Ok(page) => page,
+        Result::Err(_) => return CHECK_PAGE_SIZE,
+    };
+    if page < MIN_PAGE_BYTES || (page & (page -% 1)) != 0 {
+        return CHECK_PAGE_SIZE;
+    }
+    let len = page *% PAGE_COUNT;
+    let base = match map_anon_rw(len) {
+        Result::Ok(base) => base,
+        Result::Err(_) => return CHECK_MAP,
+    };
+    if base % page != 0 {
+        return CHECK_MAP;
+    }
+    let status = mapped_checks(base, page);
+    if status != PASSED {
+        return status;
+    }
+    // No mapping has no bytes, and `unmap` takes only a page boundary.
+    let empty = match map_anon_rw(0) {
+        Result::Ok(_) => false,
+        Result::Err(code) => code == EINVAL,
+    };
+    if !empty || unmap(base +% 1, page) != EINVAL {
+        return CHECK_ERRORS;
+    }
+    if unmap(base, len) != SUCCESS || !faults(base) {
+        return CHECK_UNMAP;
+    }
+    PASSED
+}
+
+pub fn main() -> u64 eff [Ffi[VmSys], Ffi[Probe]] {
+    handle Fail[RuntimeError] in {
+        checks()
+    } with {
+        return v => v,
+        raise(e, _) => RUN_FAILED,
+    }
+}

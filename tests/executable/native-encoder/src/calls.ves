@@ -1,0 +1,294 @@
+//! Unwind rows at every direct call of the fiber prototype's block programs
+//! (data/prototype-tapes.txt, one `name word...` line per function in
+//! hexadecimal), for each of the four unwinding targets.
+
+use @vesper/native-backend::{
+    aarch64_darwin_function,
+    aarch64_darwin_relocatable_block,
+    aarch64_system_v_function,
+    x86_64_system_v_function,
+    x86_64_windows_dwarf_function,
+    x86_64_windows_function,
+};
+use self::cfi::{Found, RULE_SAVED, cfa_offset, cfa_register, row_at, rule};
+use self::report::check;
+use self::tape::{
+    CALL_RECORD_WORDS,
+    WINDOWS_ABI,
+    WORD_BYTES,
+    block_calls,
+    packet_calls,
+    packet_code,
+    packet_program,
+};
+use self::unwind::{frame_of, number};
+
+const TEXT_BASE: u64 = 0x1000;
+const INSTRUCTION: u64 = 4;
+const CALL_BYTES: u64 = CALL_RECORD_WORDS * WORD_BYTES;
+const PARK: u64 = 0;
+const ENTRY: u64 = 1;
+const MID: u64 = 2;
+const NESTED: u64 = 4;
+const CLEANUP: u64 = 6;
+const PULSE: u64 = 7;
+const FUNCTIONS: u64 = 7;
+// The data-frame words that hold the values live across the calls of the
+// entry and the middle function.
+const ENTRY_SECRET: u64 = 6;
+const MID_SECRET: u64 = 7;
+
+const PLT_CALL: u64 = 0;
+const ARM64_CALL: u64 = 4;
+const WIN64_CALL: u64 = 11;
+
+const X86_SP: u64 = 7;
+const X86_RETURN_REGISTER: u64 = 16;
+const ARM_SP: u64 = 31;
+const ARM_LR: u64 = 30;
+const ARM_FP: u64 = 29;
+const UNWIND_VERSION: u64 = 1;
+const PROLOGUE_SIZE_BYTE: u64 = 1;
+
+// `ldr x, [x, #slot * 8]`, with the slot in bits 10 and up and the registers
+// below them.
+const LDR_X_UNSIGNED: u64 = 0xf9400000;
+const SLOT_SHIFT: u32 = 10;
+const OPERAND_REGISTERS: u64 = 0x3ff;
+const DESTINATION_REGISTER: u64 = 0x1f;
+const FIRST_CALLEE_SAVED: u64 = 19;
+const LAST_CALLEE_SAVED: u64 = 28;
+
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LETTER_A: u8 = 97;
+const DECIMAL_DIGITS: u64 = 10;
+const HEX_DIGIT_BITS: u32 = 4;
+
+copy enum Target {
+    X86,
+    Arm,
+    Win64,
+    Darwin,
+}
+
+/// The words of the tape of function `id`: line `id`, after its name.
+fn tape(id: u64) -> ChunkSeq[u64] {
+    let text = include_str("data/prototype-tapes.txt").as_bytes();
+    let mut words = ChunkSeq::new[u64]();
+    let mut line = ENTRY;
+    let mut field = 0u64;
+    let mut value = 0u64;
+    for index in 0..text.len() {
+        let byte = match text.try_get(index) {
+            Option::Some(byte) => byte,
+            Option::None => NEWLINE,
+        };
+        if byte == SPACE || byte == NEWLINE {
+            if line == id && field != 0 {
+                words.push(value);
+            }
+            value = 0;
+            field = field +% 1;
+            if byte == NEWLINE {
+                line = line +% 1;
+                field = 0;
+            }
+        } else if line == id && field != 0 {
+            let digit = if byte >= DIGIT_ZERO && byte <= DIGIT_NINE {
+                widen_u64(byte -% DIGIT_ZERO)
+            } else {
+                widen_u64(byte -% LETTER_A) +% DECIMAL_DIGITS
+            };
+            value = (value << HEX_DIGIT_BITS) | digit;
+        }
+    }
+    words
+}
+
+fn calls_expected(id: u64) -> u64 {
+    if id == NESTED || id == CLEANUP || id == PULSE {
+        2
+    } else {
+        1
+    }
+}
+
+fn callee(id: u64) -> u64 {
+    if id == ENTRY || id == MID {
+        id +% 1
+    } else {
+        PARK
+    }
+}
+
+fn word_at(in records: Slice[u8], call: u64, part: u64) -> u64 {
+    number(in records, call *% CALL_BYTES +% part *% WORD_BYTES, WORD_BYTES)
+}
+
+/// Whether the call records name the callee of function `id` with the
+/// relocation kind of a target.
+fn calls_name_callee(in records: Slice[u8], id: u64, kind: u64) -> bool {
+    let count = records.len() / CALL_BYTES;
+    let mut holds = records.len() % CALL_BYTES == 0 && count == calls_expected(id);
+    for call in 0..count {
+        holds = holds
+            && word_at(in records, call, 1) == kind
+            && word_at(in records, call, 2) == callee(id);
+    }
+    holds
+}
+
+/// The register the last load of data-frame word `slot` before `before`
+/// writes.
+fn secret_register(in code: Slice[u8], before: u64, slot: u64) -> Option[u64] {
+    let load = LDR_X_UNSIGNED | (slot << SLOT_SHIFT);
+    let mut found: Option[u64] = Option::None;
+    let mut at = 0u64;
+    while at +% INSTRUCTION <= before && at +% INSTRUCTION <= code.len() {
+        let word = number(in code, at, INSTRUCTION);
+        if (word & (0xffffffff ^ OPERAND_REGISTERS)) == load {
+            found = Option::Some(word & DESTINATION_REGISTER);
+        }
+        at = at +% INSTRUCTION;
+    }
+    found
+}
+
+fn saved(in found: Found, register: u64) -> bool {
+    rule(in found.row, register) == RULE_SAVED
+}
+
+/// Every call of one encoding has a frame, a saved return address and, where
+/// the value live across it is in a register, the save of that register.
+fn rows_at_calls(in packet: Slice[u8], id: u64, target: Target) -> bool {
+    let code = packet_code(in packet);
+    let program = packet_program(in packet);
+    let records = packet_calls(in packet);
+    let arm = match target {
+        Target::Arm => true,
+        Target::Darwin => true,
+        Target::X86 => false,
+        Target::Win64 => false,
+    };
+    let darwin = match target {
+        Target::Darwin => true,
+        Target::X86 => false,
+        Target::Arm => false,
+        Target::Win64 => false,
+    };
+    let frame = frame_of(in packet, arm);
+    let stack = if arm { ARM_SP } else { X86_SP };
+    let return_register = if arm { ARM_LR } else { X86_RETURN_REGISTER };
+    let count = records.len() / CALL_BYTES;
+    let mut holds = !code.is_empty() && !program.is_empty() && count != 0;
+    for call in 0..count {
+        // The relocation names the x86-64 displacement or the Arm `bl`: either
+        // way the return address is four bytes further on.
+        let offset = word_at(in records.as_slice(), call, 0);
+        let pc = TEXT_BASE +% offset +% INSTRUCTION;
+        holds = holds && match row_at(in frame.as_slice(), 0, pc) {
+            Option::Some(found) => {
+                let mut row_holds = cfa_register(in found.row) == stack
+                    && cfa_offset(in found.row) > 0
+                    && saved(in found, return_register);
+                if arm && (id == ENTRY || id == MID) {
+                    let slot = if id == ENTRY {
+                        ENTRY_SECRET
+                    } else {
+                        MID_SECRET
+                    };
+                    row_holds = row_holds
+                        && match secret_register(in code.as_slice(), offset, slot)
+                    {
+                        Option::Some(register) =>
+                            register >= FIRST_CALLEE_SAVED
+                                && register <= LAST_CALLEE_SAVED
+                                && saved(in found, register),
+                        Option::None => false,
+                    };
+                }
+                if darwin {
+                    row_holds = row_holds && saved(in found, ARM_FP);
+                }
+                row_holds
+            },
+            Option::None => false,
+        };
+    }
+    holds
+}
+
+fn function(id: u64) -> (bool, bool, bool, bool) {
+    let words = tape(id);
+    let mut windows_words = tape(id);
+    let first = match windows_words.try_get(0) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    let _ = windows_words.try_set(0, first | WINDOWS_ABI);
+
+    let windows = x86_64_windows_function(in windows_words.as_slice());
+    let windows_code = packet_code(in windows.as_slice());
+    let windows_calls = packet_calls(in windows.as_slice());
+    let info = packet_program(in windows.as_slice());
+    let prologue = number(in info.as_slice(), PROLOGUE_SIZE_BYTE, 1);
+    let mut win64 = number(in info.as_slice(), 0, 1) == UNWIND_VERSION
+        && prologue > 0
+        && prologue < windows_code.len()
+        && calls_name_callee(in windows_calls.as_slice(), id, WIN64_CALL);
+    for call in 0..(windows_calls.len() / CALL_BYTES) {
+        win64 = win64 && word_at(in windows_calls.as_slice(), call, 0) >= prologue;
+    }
+
+    let system_v = x86_64_system_v_function(in words.as_slice());
+    let system_v_calls = packet_calls(in system_v.as_slice());
+    let x86 = calls_name_callee(in system_v_calls.as_slice(), id, PLT_CALL)
+        && rows_at_calls(in system_v.as_slice(), id, Target::X86);
+
+    let dwarf = x86_64_windows_dwarf_function(in windows_words.as_slice());
+    let dwarf_code = packet_code(in dwarf.as_slice());
+    let dwarf_calls = packet_calls(in dwarf.as_slice());
+    win64 = win64
+        && dwarf_code.as_slice().eq(in windows_code.as_slice())
+        && dwarf_calls.as_slice().eq(in windows_calls.as_slice())
+        && rows_at_calls(in dwarf.as_slice(), id, Target::Win64);
+
+    let arm = aarch64_system_v_function(in words.as_slice());
+    let arm_calls = packet_calls(in arm.as_slice());
+    let aarch64 = calls_name_callee(in arm_calls.as_slice(), id, ARM64_CALL)
+        && rows_at_calls(in arm.as_slice(), id, Target::Arm);
+
+    let darwin = aarch64_darwin_function(in words.as_slice());
+    let darwin_code = packet_code(in darwin.as_slice());
+    let darwin_calls = packet_calls(in darwin.as_slice());
+    let plain = aarch64_darwin_relocatable_block(in words.as_slice());
+    let plain_code = packet_code(in plain.as_slice());
+    let plain_calls = block_calls(in plain.as_slice());
+    let apple = calls_name_callee(in darwin_calls.as_slice(), id, ARM64_CALL)
+        && darwin_code.as_slice().eq(in plain_code.as_slice())
+        && darwin_calls.as_slice().eq(in plain_calls.as_slice())
+        && rows_at_calls(in darwin.as_slice(), id, Target::Darwin);
+
+    (x86, win64, aarch64, apple)
+}
+
+pub fn checks(inout report: ChunkSeq[u8]) {
+    let mut x86 = true;
+    let mut win64 = true;
+    let mut aarch64 = true;
+    let mut darwin = true;
+    for id in ENTRY..FUNCTIONS +% 1 {
+        let (first, second, third, fourth) = function(id);
+        x86 = x86 && first;
+        win64 = win64 && second;
+        aarch64 = aarch64 && third;
+        darwin = darwin && fourth;
+    }
+    check(inout report, in "prototype-calls-unwind-x86-64-system-v", x86);
+    check(inout report, in "prototype-calls-unwind-win64", win64);
+    check(inout report, in "prototype-calls-unwind-aarch64-linux", aarch64);
+    check(inout report, in "prototype-calls-unwind-aarch64-darwin", darwin);
+}

@@ -1,0 +1,172 @@
+//! AArch64 functions whose conditional branch reaches past the 1 MiB of its
+//! 19-bit displacement: it is laid out as the opposite condition over an
+//! unconditional branch, and the unwind rows follow the longer code.
+
+use @vesper/native-backend::{aarch64_darwin_function, aarch64_system_v_function};
+use self::cfi::{cfa_offset, cfa_register, row_at};
+use self::report::check;
+use self::tape::{
+    OP_ADD_IMMEDIATE,
+    OP_BRANCH_ZERO,
+    OP_EARLY_RETURN,
+    OP_STACK_LOAD,
+    OP_STACK_SLOT,
+    OP_STACK_STORE_QWORD,
+    WORD_BITS,
+    WORD_BYTES,
+    packet_code,
+    record,
+};
+use self::unwind::{frame_of, number};
+
+const TEXT_BASE: u64 = 0x1000;
+const INSTRUCTION: u64 = 4;
+const STACK_ALIGNMENT: u64 = 16;
+const ARM_SP: u64 = 31;
+const ARM_RET: u64 = 0xd65f03c0;
+const CONDITIONAL_REACH: u64 = 0x100000;
+/// Additions of one instruction each, past the reach; and too few to need it.
+const FAR_ADDITIONS: u64 = 300000;
+const NEAR_ADDITIONS: u64 = 8;
+/// Records before the additions, after the two arguments.
+const SLOT_VALUE: u64 = 2;
+const BRANCH_VALUE: u64 = 4;
+
+// The top bytes of CBZ and CBNZ, 32 and 64 bits, and of B.cond.
+const CBZ_32: u64 = 0x34;
+const CBNZ_32: u64 = 0x35;
+const CBZ_64: u64 = 0xb4;
+const CBNZ_64: u64 = 0xb5;
+const B_CONDITION: u64 = 0x54;
+const TOP_BYTE_SHIFT: u32 = 24;
+const IMM19_SHIFT: u32 = 5;
+const IMM19_MASK: u64 = 0x7ffff;
+/// A conditional branch that skips one instruction.
+const SKIP_ONE: u64 = 2;
+const B_OPCODE: u64 = 0x14000000;
+const B_MASK: u64 = 0xfc000000;
+const IMM26_MASK: u64 = 0x3ffffff;
+
+/// `if first != 0 { return second + 1 + ... } ; return stored`, around
+/// `additions` instructions, with a frame that the stack slot needs.
+fn branch_tape(additions: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    let first_addition = BRANCH_VALUE +% 1;
+    let last_addition = BRANCH_VALUE +% additions;
+    words.push(2);
+    // The load after the early return.
+    words.push(last_addition +% 2);
+    record(inout words, OP_STACK_SLOT, STACK_ALIGNMENT, STACK_ALIGNMENT, 0);
+    record(inout words, OP_STACK_STORE_QWORD, 1, 0, WORD_BYTES);
+    record(inout words, OP_BRANCH_ZERO, 0, 0, 0);
+    record(inout words, OP_ADD_IMMEDIATE, 1, 1, WORD_BITS);
+    for value in first_addition..last_addition {
+        record(inout words, OP_ADD_IMMEDIATE, value, 1, WORD_BITS);
+    }
+    record(inout words, OP_EARLY_RETURN, last_addition, 0, BRANCH_VALUE);
+    record(inout words, OP_STACK_LOAD, 0, WORD_BYTES, WORD_BITS);
+    words
+}
+
+fn conditional(word: u64) -> bool {
+    let top = word >> TOP_BYTE_SHIFT;
+    top == CBZ_32 || top == CBNZ_32 || top == CBZ_64 || top == CBNZ_64 || top == B_CONDITION
+}
+
+/// The first conditional branch of `code`, or its length.
+fn first_conditional(in code: Slice[u8]) -> u64 {
+    let mut at = 0u64;
+    while at +% INSTRUCTION <= code.len() {
+        if conditional(number(in code, at, INSTRUCTION)) {
+            return at;
+        }
+        at = at +% INSTRUCTION;
+    }
+    code.len()
+}
+
+fn displacement(word: u64) -> u64 {
+    (word >> IMM19_SHIFT) & IMM19_MASK
+}
+
+fn row_offset(in frame: Slice[u8], at: u64) -> Option[u64] {
+    match row_at(in frame, 0, TEXT_BASE +% at) {
+        Option::Some(found) => if cfa_register(in found.row) == ARM_SP {
+            Option::Some(cfa_offset(in found.row))
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+/// The frame is live at the branch, gone at the early return and live again in
+/// the block the branch reaches.
+fn rows_follow(in packet: Slice[u8], branch: u64, target: u64) -> bool {
+    let code = packet_code(in packet);
+    let frame = frame_of(in packet, true);
+    let inside = match row_offset(in frame.as_slice(), branch) {
+        Option::Some(offset) => offset,
+        Option::None => 0,
+    };
+    let at_return = match row_offset(in frame.as_slice(), target -% INSTRUCTION) {
+        Option::Some(offset) => offset == 0,
+        Option::None => false,
+    };
+    let at_target = match row_offset(in frame.as_slice(), target) {
+        Option::Some(offset) => offset == inside,
+        Option::None => false,
+    };
+    let at_end = match row_offset(in frame.as_slice(), code.len() -% INSTRUCTION) {
+        Option::Some(offset) => offset == 0,
+        Option::None => false,
+    };
+    inside != 0 && at_return && at_target && at_end
+}
+
+/// A far branch: the condition skips the `b` that reaches past the block.
+fn long_form(in packet: Slice[u8]) -> bool {
+    let code = packet_code(in packet);
+    let branch = first_conditional(in code.as_slice());
+    if branch +% INSTRUCTION >= code.len() {
+        return false;
+    }
+    let first = number(in code.as_slice(), branch, INSTRUCTION);
+    let jump = branch +% INSTRUCTION;
+    let second = number(in code.as_slice(), jump, INSTRUCTION);
+    let target = jump +% (second & IMM26_MASK) *% INSTRUCTION;
+    displacement(first) == SKIP_ONE
+        && (second & B_MASK) == B_OPCODE
+        && target < code.len()
+        && target -% branch > CONDITIONAL_REACH
+        && number(in code.as_slice(), target -% INSTRUCTION, INSTRUCTION) == ARM_RET
+        && rows_follow(in packet, branch, target)
+}
+
+/// A near branch keeps the single instruction.
+fn short_form(in packet: Slice[u8]) -> bool {
+    let code = packet_code(in packet);
+    let branch = first_conditional(in code.as_slice());
+    if branch >= code.len() {
+        return false;
+    }
+    let first = number(in code.as_slice(), branch, INSTRUCTION);
+    let target = branch +% displacement(first) *% INSTRUCTION;
+    displacement(first) > SKIP_ONE
+        && target < code.len()
+        && number(in code.as_slice(), target -% INSTRUCTION, INSTRUCTION) == ARM_RET
+        && rows_follow(in packet, branch, target)
+}
+
+pub fn checks(inout report: ChunkSeq[u8]) {
+    let near = branch_tape(NEAR_ADDITIONS);
+    let near_linux = aarch64_system_v_function(in near.as_slice());
+    let near_darwin = aarch64_darwin_function(in near.as_slice());
+    check(inout report, in "arm-near-branch-linux", short_form(in near_linux.as_slice()));
+    check(inout report, in "arm-near-branch-darwin", short_form(in near_darwin.as_slice()));
+    let far = branch_tape(FAR_ADDITIONS);
+    let far_linux = aarch64_system_v_function(in far.as_slice());
+    let far_darwin = aarch64_darwin_function(in far.as_slice());
+    check(inout report, in "arm-far-branch-linux", long_form(in far_linux.as_slice()));
+    check(inout report, in "arm-far-branch-darwin", long_form(in far_darwin.as_slice()));
+}

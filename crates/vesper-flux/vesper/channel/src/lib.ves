@@ -118,14 +118,18 @@ use @vesper/flux-wire::kafka_api::{
     req_list_offsets,
     req_metadata,
     req_offset_fetch,
+    req_produce,
     req_replicated_topic,
+    req_txn_offset_commit,
     resp_api_versions,
     resp_code,
     resp_create_topic,
     resp_delete_records,
+    resp_fetch,
     resp_header,
     resp_list_offsets,
     resp_offset_fetch,
+    resp_produce,
 };
 
 const DISCOVERY_VERSION: i64 = 0;
@@ -2177,16 +2181,7 @@ fn split_address(in address: Slice[u8], inout host: ChunkSeq[u8]) -> u16 eff [Fa
 }
 
 // A new connection to `node` as `routes` advertises it.
-fn cluster_dial(in cluster: Cluster, in routes: Client, node: i64) -> Channel
-    eff [
-        Ffi[PulseSys],
-        Ffi[FluxTcp],
-        Ffi[FluxClock],
-        Ffi[Crypto],
-        Ffi[FluxResolve],
-        Ffi[FluxMemory],
-        Fail[ChannelError]
-    ] {
+fn cluster_dial(in cluster: Cluster, in routes: Client, node: i64) -> Channel eff [ClusterEff] {
     let mut advertised = ChunkSeq::new[u8]();
     let found: Result[i64, KwErr] = handle Fail[KwErr] in {
         client_endpoint(in routes, node, inout advertised)
@@ -2258,16 +2253,7 @@ fn cluster_dial(in cluster: Cluster, in routes: Client, node: i64) -> Channel
 
 // Connect `node` unless it is connected. A broker whose advertised address
 // changed is dialed again.
-pub fn cluster_connect(inout cluster: Cluster, inout routes: Client, node: i64)
-    eff [
-        Ffi[PulseSys],
-        Ffi[FluxTcp],
-        Ffi[FluxClock],
-        Ffi[Crypto],
-        Ffi[FluxResolve],
-        Ffi[FluxMemory],
-        Fail[ChannelError]
-    ] {
+pub fn cluster_connect(inout cluster: Cluster, inout routes: Client, node: i64) eff [ClusterEff] {
     let at = cluster_link(in cluster, node);
     if at < cluster.links.len() {
         if client_connected(in routes, node) {
@@ -2301,16 +2287,7 @@ pub fn cluster_connect(inout cluster: Cluster, inout routes: Client, node: i64)
 
 // The first candidate that connects: a connected broker, then the known
 // brokers, then the bootstrap list.
-pub fn cluster_any(inout cluster: Cluster, inout routes: Client) -> i64
-    eff [
-        Ffi[PulseSys],
-        Ffi[FluxTcp],
-        Ffi[FluxClock],
-        Ffi[Crypto],
-        Ffi[FluxResolve],
-        Ffi[FluxMemory],
-        Fail[ChannelError]
-    ] {
+pub fn cluster_any(inout cluster: Cluster, inout routes: Client) -> i64 eff [ClusterEff] {
     let candidates = client_candidates(in routes);
     let mut last = ChannelError::NoBroker;
     for i in 0..candidates.len() {
@@ -2333,15 +2310,7 @@ pub fn cluster_any(inout cluster: Cluster, inout routes: Client) -> i64
 
 // The correlation id of the next request to `node`, connecting it first.
 pub fn cluster_next_id(inout cluster: Cluster, inout routes: Client, node: i64) -> i64
-    eff [
-        Ffi[PulseSys],
-        Ffi[FluxTcp],
-        Ffi[FluxClock],
-        Ffi[Crypto],
-        Ffi[FluxResolve],
-        Ffi[FluxMemory],
-        Fail[ChannelError]
-    ] {
+    eff [ClusterEff] {
     cluster_connect(inout cluster, inout routes, node);
     let at = cluster_link(in cluster, node);
     match cluster.links.try_get(at) {
@@ -2363,15 +2332,7 @@ pub fn cluster_request(inout cluster: Cluster, node: i64, in request: Slice[u8])
 
 // The longest one socket wait on `node` may last from now on.
 pub fn cluster_set_timeout(inout cluster: Cluster, inout routes: Client, node: i64, timeout_ms: i32)
-    eff [
-        Ffi[PulseSys],
-        Ffi[FluxTcp],
-        Ffi[FluxClock],
-        Ffi[Crypto],
-        Ffi[FluxResolve],
-        Ffi[FluxMemory],
-        Fail[ChannelError]
-    ] {
+    eff [ClusterEff] {
     cluster_connect(inout cluster, inout routes, node);
     let at = cluster_link(in cluster, node);
     if let Option::Some(link) = cluster.links.try_get_mut(at) {
@@ -2379,31 +2340,124 @@ pub fn cluster_set_timeout(inout cluster: Cluster, inout routes: Client, node: i
     }
 }
 
-// The group protocol over the pool: one request to the coordinator at `node`
-// per call. The caller finds the coordinator and retries.
+// The group protocol over the pool, one request to the coordinator of the
+// member's group per attempt.
+
+fn clamped_timeout(ms: i64) -> i32 {
+    if ms > LARGEST_TIMEOUT_MS {
+        wrapping_i32(LARGEST_TIMEOUT_MS)
+    } else {
+        wrapping_i32(ms)
+    }
+}
+
+fn one_group_join(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout member: Member,
+    inout refusal: Refusal,
+) -> bool eff [ClusterEff] {
+    let group = copied(in member.group);
+    let node = cluster_coordinator(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in group.as_slice(),
+        inout refusal,
+    );
+    let budget = member.rebalance_ms +% JOIN_SLACK_MS;
+    cluster_set_timeout(inout cluster, inout routes, node, clamped_timeout(budget));
+    let corr = coordinator_next_id(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in group.as_slice(),
+        node,
+    );
+    handle Fail[KwErr] in {
+        let frame = group_join(inout member, corr, in cluster.client_id.as_slice());
+        let reply = coordinator_exchange(
+            inout cluster,
+            inout routes,
+            GROUP_COORDINATOR,
+            in group.as_slice(),
+            node,
+            in frame.as_slice(),
+        );
+        group_join_reply(inout member, in reply.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
 
 // JoinGroup once. True asks for another call: the broker wants the member to
-// join with the id it just gave, or it forgot the member.
+// join with the id it just gave, or it forgot the member. The reply may wait
+// for the whole rebalance.
 pub fn cluster_group_join(
     inout cluster: Cluster,
     inout routes: Client,
     inout member: Member,
-    node: i64,
-) -> bool
-    eff [
-        Ffi[PulseSys],
-        Ffi[FluxTcp],
-        Ffi[FluxClock],
-        Ffi[Crypto],
-        Ffi[FluxResolve],
-        Ffi[FluxMemory],
-        Fail[ChannelError]
-    ] {
-    let corr = cluster_next_id(inout cluster, inout routes, node);
+    inout refusal: Refusal,
+    retry_ms: u64,
+) -> bool eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[bool, ChannelError] = handle Fail[ChannelError] in {
+            one_group_join(inout cluster, inout routes, inout member, inout refusal)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_group_sync(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout member: Member,
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    let group = copied(in member.group);
+    let node = cluster_coordinator(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in group.as_slice(),
+        inout refusal,
+    );
+    let corr = coordinator_next_id(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in group.as_slice(),
+        node,
+    );
     handle Fail[KwErr] in {
-        let frame = group_join(inout member, corr, in cluster.client_id.as_slice());
-        let reply = cluster_request(inout cluster, node, in frame.as_slice());
-        group_join_reply(inout member, in reply.as_slice())
+        let frame = group_sync(inout member, corr, in cluster.client_id.as_slice());
+        let reply = coordinator_exchange(
+            inout cluster,
+            inout routes,
+            GROUP_COORDINATOR,
+            in group.as_slice(),
+            node,
+            in frame.as_slice(),
+        );
+        group_sync_reply(inout member, in reply.as_slice());
     } with {
         return value => value,
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
@@ -2416,48 +2470,138 @@ pub fn cluster_group_sync(
     inout cluster: Cluster,
     inout routes: Client,
     inout member: Member,
-    node: i64,
-)
-    eff [
-        Ffi[PulseSys],
-        Ffi[FluxTcp],
-        Ffi[FluxClock],
-        Ffi[Crypto],
-        Ffi[FluxResolve],
-        Ffi[FluxMemory],
-        Fail[ChannelError]
-    ] {
-    let corr = cluster_next_id(inout cluster, inout routes, node);
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_group_sync(inout cluster, inout routes, inout member, inout refusal)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_group_heartbeat(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout member: Member,
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    let group = copied(in member.group);
+    let node = cluster_coordinator(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in group.as_slice(),
+        inout refusal,
+    );
+    let corr = coordinator_next_id(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in group.as_slice(),
+        node,
+    );
     handle Fail[KwErr] in {
-        let frame = group_sync(inout member, corr, in cluster.client_id.as_slice());
-        let reply = cluster_request(inout cluster, node, in frame.as_slice());
-        group_sync_reply(inout member, in reply.as_slice());
+        let frame = group_heartbeat(in member, corr, in cluster.client_id.as_slice());
+        let reply = coordinator_exchange(
+            inout cluster,
+            inout routes,
+            GROUP_COORDINATOR,
+            in group.as_slice(),
+            node,
+            in frame.as_slice(),
+        );
+        group_heartbeat_ack(inout member, in reply.as_slice());
     } with {
         return value => value,
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
     }
 }
 
+// The broker's rebalance and lost-membership codes set the member's flags;
+// other codes fail.
 pub fn cluster_group_heartbeat(
     inout cluster: Cluster,
     inout routes: Client,
     inout member: Member,
-    node: i64,
-)
-    eff [
-        Ffi[PulseSys],
-        Ffi[FluxTcp],
-        Ffi[FluxClock],
-        Ffi[Crypto],
-        Ffi[FluxResolve],
-        Ffi[FluxMemory],
-        Fail[ChannelError]
-    ] {
-    let corr = cluster_next_id(inout cluster, inout routes, node);
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_group_heartbeat(inout cluster, inout routes, inout member, inout refusal)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_group_leave(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in member: Member,
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    let group = copied(in member.group);
+    let node = cluster_coordinator(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in group.as_slice(),
+        inout refusal,
+    );
+    let corr = coordinator_next_id(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in group.as_slice(),
+        node,
+    );
     handle Fail[KwErr] in {
-        let frame = group_heartbeat(in member, corr, in cluster.client_id.as_slice());
-        let reply = cluster_request(inout cluster, node, in frame.as_slice());
-        group_heartbeat_ack(inout member, in reply.as_slice());
+        let frame = group_leave(in member, corr, in cluster.client_id.as_slice());
+        let reply = coordinator_exchange(
+            inout cluster,
+            inout routes,
+            GROUP_COORDINATOR,
+            in group.as_slice(),
+            node,
+            in frame.as_slice(),
+        );
+        resp_code(in reply.as_slice());
     } with {
         return value => value,
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
@@ -2468,25 +2612,31 @@ pub fn cluster_group_leave(
     inout cluster: Cluster,
     inout routes: Client,
     in member: Member,
-    node: i64,
-)
-    eff [
-        Ffi[PulseSys],
-        Ffi[FluxTcp],
-        Ffi[FluxClock],
-        Ffi[Crypto],
-        Ffi[FluxResolve],
-        Ffi[FluxMemory],
-        Fail[ChannelError]
-    ] {
-    let corr = cluster_next_id(inout cluster, inout routes, node);
-    handle Fail[KwErr] in {
-        let frame = group_leave(in member, corr, in cluster.client_id.as_slice());
-        let reply = cluster_request(inout cluster, node, in frame.as_slice());
-        resp_code(in reply.as_slice());
-    } with {
-        return value => value,
-        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_group_leave(inout cluster, inout routes, in member, inout refusal)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
     }
 }
 
@@ -2591,4 +2741,1533 @@ pub fn group_log_publish(
     committed: Option[i64],
 ) -> Option[Position] eff [Fail[IndexError]] {
     group_publish_position(in index, epoch, binding, assigned, committed)
+}
+
+// The cluster client: routing, the requests and their retries. Every
+// operation that takes `retry_ms` retries while the failure allows, until
+// that much time has passed; 0 makes one attempt.
+
+// Everything a cluster operation can do: resolve, connect, wait and fail.
+effect alias ClusterEff = [
+    Ffi[PulseSys],
+    Ffi[FluxTcp],
+    Ffi[FluxClock],
+    Ffi[Crypto],
+    Ffi[FluxResolve],
+    Ffi[FluxMemory],
+    Fail[ChannelError],
+];
+
+// Which request of an operation failed, for the caller's message.
+pub copy enum ClusterStage {
+    Request,
+    Metadata,
+    Leader,
+    Partitions,
+    Leaders,
+    FindCoordinator,
+}
+
+// The failing stage and, when the broker sent one, its message.
+pub struct Refusal {
+    stage: ClusterStage,
+    message: ChunkSeq[u8],
+}
+
+pub fn refusal_new() -> Refusal {
+    Refusal { stage: ClusterStage::Request, message: ChunkSeq::new[u8]() }
+}
+
+const UNKNOWN_TOPIC_OR_PARTITION: i64 = 3;
+const DUPLICATE_SEQUENCE_NUMBER: i64 = 46;
+const PRODUCE_VERSION: i64 = 8;
+const TXN_OFFSET_COMMIT_VERSION: i64 = 3;
+// How much longer than the rebalance timeout a group join may block.
+const JOIN_SLACK_MS: i64 = 5000;
+const LARGEST_TIMEOUT_MS: i64 = 2147483647;
+const PRODUCE_FOUND: u64 = 0;
+const PRODUCE_CODE: u64 = 1;
+const PRODUCE_MESSAGE_AT: u64 = 3;
+const PRODUCE_MESSAGE_LEN: u64 = 4;
+const FETCH_ENTRY: i64 = 1;
+const FETCH_CODE: i64 = 2;
+const FETCH_CODE_AT: u64 = 1;
+const FETCH_ABORTS: u64 = 6;
+const FETCH_ENTRY_WORDS: u64 = 7;
+const FETCH_ABORT_WORDS: u64 = 2;
+
+// What a failure means to the retry loop: a transport failure, or a broker
+// code. Neither means the reply could not be used.
+copy struct FailureClass {
+    io: bool,
+    code: i64,
+}
+
+fn broker_code(error: KwErr) -> i64 {
+    match error {
+        KwErr::BrokerCode { code, at: _, len: _ } => code,
+        _ => 0,
+    }
+}
+
+fn classified(failure: ChannelError) -> FailureClass {
+    match failure {
+        ChannelError::ChannelWire { error } => FailureClass { io: false, code: broker_code(error) },
+        ChannelError::UnsupportedApiVersion { key: _, version: _ } =>
+            FailureClass { io: false, code: 0 },
+        ChannelError::ChannelAuth { error } => match error {
+            AuthError::BrokerError { error: refused } => match refused {
+                KwErr::BrokerCode { code, at: _, len: _ } => FailureClass { io: false, code },
+                _ => FailureClass { io: true, code: 0 },
+            },
+            _ => FailureClass { io: true, code: 0 },
+        },
+        ChannelError::ChannelTransport { error } => match error {
+            SocketError::BadResponse => FailureClass { io: false, code: 0 },
+            SocketError::OversizedResponse => FailureClass { io: false, code: 0 },
+            _ => FailureClass { io: true, code: 0 },
+        },
+        _ => FailureClass { io: true, code: 0 },
+    }
+}
+
+// A transport or protocol failure leaves the connection unusable.
+fn breaks_connection(failure: ChannelError) -> bool {
+    let class = classified(failure);
+    match failure {
+        ChannelError::UnsupportedApiVersion { key: _, version: _ } => false,
+        _ => class.io || class.code == 0,
+    }
+}
+
+// Wait before the next attempt, or raise `failure` when it is final.
+fn cluster_backoff(
+    inout cluster: Cluster,
+    inout routes: Client,
+    failure: ChannelError,
+    start: u64,
+    retry_ms: u64,
+    previous: u64,
+) -> u64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+    let class = classified(failure);
+    let expired = now_ms() -% start >= retry_ms;
+    let delay = client_retry(inout routes, class.io, class.code, expired, previous);
+    if delay == 0 {
+        Fail::raise(failure);
+    }
+    if class.io {
+        cluster_close(inout cluster);
+    }
+    let slept: Result[(), SocketError] = handle Fail[SocketError] in {
+        tcp_sleep_ms(delay)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match slept {
+        Result::Ok(_) => (),
+        Result::Err(error) => Fail::raise(lifted(error)),
+    }
+    delay
+}
+
+// Keep the broker's message from `body`, then raise the refusal.
+fn refused(inout refusal.{message}: Refusal, error: KwErr, in body: Slice[u8])
+    eff [Fail[ChannelError]] {
+    refusal.message.clear();
+    if let KwErr::BrokerCode {
+        code: _,
+        at,
+        len
+    } = error {
+        let size = wrapping_u64(len);
+        if len > 0 && at <= body.len() && size <= body.len() -% at {
+            refusal.message.extend(in body[at..at +% size]);
+        }
+    }
+    Fail::raise(ChannelError::ChannelWire { error })
+}
+
+fn refuse_code(code: i64) eff [Fail[ChannelError]] {
+    Fail::raise(ChannelError::ChannelWire { error: KwErr::BrokerCode { code, at: 0, len: 0 } })
+}
+
+// Send `request` to `node`; a failure that breaks the connection drops it.
+fn cluster_exchange(
+    inout cluster: Cluster,
+    inout routes: Client,
+    node: i64,
+    in request: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+    let result: Result[ChunkSeq[u8], ChannelError] = handle Fail[ChannelError] in {
+        cluster_request(inout cluster, node, in request)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(body) => body,
+        Result::Err(error) => {
+            if breaks_connection(error) {
+                cluster_disconnect(inout cluster, inout routes, node);
+            }
+            Fail::raise(error)
+        },
+    }
+}
+
+// The same on the coordinator of `key`, which is looked up again after a
+// failed exchange.
+fn coordinator_exchange(
+    inout cluster: Cluster,
+    inout routes: Client,
+    kind: i64,
+    in key: Slice[u8],
+    node: i64,
+    in request: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+    let result: Result[ChunkSeq[u8], ChannelError] = handle Fail[ChannelError] in {
+        cluster_exchange(inout cluster, inout routes, node, in request)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(body) => body,
+        Result::Err(error) => {
+            routes_forget_coordinator(inout routes, kind, in key);
+            Fail::raise(error)
+        },
+    }
+}
+
+// The next correlation id on the coordinator of `key`, which is looked up
+// again when it cannot be reached.
+fn coordinator_next_id(
+    inout cluster: Cluster,
+    inout routes: Client,
+    kind: i64,
+    in key: Slice[u8],
+    node: i64,
+) -> i64 eff [ClusterEff] {
+    let result: Result[i64, ChannelError] = handle Fail[ChannelError] in {
+        cluster_next_id(inout cluster, inout routes, node)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(corr) => corr,
+        Result::Err(error) => {
+            routes_forget_coordinator(inout routes, kind, in key);
+            Fail::raise(error)
+        },
+    }
+}
+
+fn cluster_refresh(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    refusal.stage = ClusterStage::Metadata;
+    refusal.message.clear();
+    let node = cluster_any(inout cluster, inout routes);
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let request = req_metadata(
+            METADATA_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            in topic,
+        );
+        let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
+        client_refresh(inout routes, in topic, in body.as_slice());
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+    refusal.stage = ClusterStage::Request;
+}
+
+fn cluster_leader(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    inout refusal: Refusal,
+) -> i64 eff [ClusterEff] {
+    refusal.stage = ClusterStage::Request;
+    refusal.message.clear();
+    let mut found = client_leader(in routes, in topic, partition);
+    if found == Option::None {
+        cluster_refresh(inout cluster, inout routes, in topic, inout refusal);
+        found = client_leader(in routes, in topic, partition);
+    }
+    match found {
+        Option::Some(node) => {
+            refusal.stage = ClusterStage::Request;
+            node
+        },
+        Option::None => {
+            refusal.stage = ClusterStage::Leader;
+            refuse_code(UNKNOWN_TOPIC_OR_PARTITION);
+            0
+        },
+    }
+}
+
+fn cluster_coordinator(
+    inout cluster: Cluster,
+    inout routes: Client,
+    kind: i64,
+    in key: Slice[u8],
+    inout refusal: Refusal,
+) -> i64 eff [ClusterEff] {
+    refusal.stage = ClusterStage::Request;
+    refusal.message.clear();
+    if let Option::Some(node) = client_coordinator(in routes, kind, in key) {
+        return node;
+    }
+    refusal.stage = ClusterStage::FindCoordinator;
+    refusal.message.clear();
+    let node = cluster_any(inout cluster, inout routes);
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    let found = handle Fail[KwErr] in {
+        let request = req_find_coordinator(
+            COORDINATOR_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            in key,
+            kind,
+        );
+        let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
+        let answer: Result[i64, KwErr] = handle Fail[KwErr] in {
+            client_found(inout routes, kind, in key, in body.as_slice())
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match answer {
+            Result::Ok(value) => value,
+            Result::Err(error) => {
+                refused(inout refusal, error, in body.as_slice());
+                0
+            },
+        }
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    };
+    refusal.stage = ClusterStage::Request;
+    found
+}
+
+fn check_fetch(in body: Slice[u8], partition: i64) eff [Fail[KwErr]] {
+    let words = resp_fetch(in body, partition);
+    let mut at: u64 = 0;
+    while words.try_get(at) == Option::Some(FETCH_ENTRY) {
+        let aborts = wrapping_u64(words.try_get(at +% FETCH_ABORTS).unwrap_or(0));
+        at = at +% FETCH_ENTRY_WORDS +% aborts *% FETCH_ABORT_WORDS;
+    }
+    if words.try_get(at) == Option::Some(FETCH_CODE) {
+        let code = words.try_get(at +% FETCH_CODE_AT).unwrap_or(0);
+        Fail::raise(KwErr::BrokerCode { code, at: 0, len: 0 });
+    }
+}
+
+fn check_produce(in body: Slice[u8], partition: i64, inout refusal.{message}: Refusal)
+    eff [Fail[KwErr], Fail[ChannelError]] {
+    let words = resp_produce(in body, partition);
+    let code = words.try_get(PRODUCE_CODE).unwrap_or(0);
+    if words.try_get(PRODUCE_FOUND).unwrap_or(0) == 0
+        || code == 0
+        || code == DUPLICATE_SEQUENCE_NUMBER
+    {
+        return;
+    }
+    let at = wrapping_u64(words.try_get(PRODUCE_MESSAGE_AT).unwrap_or(0));
+    let len = words.try_get(PRODUCE_MESSAGE_LEN).unwrap_or(0);
+    refused(inout refusal, KwErr::BrokerCode { code, at, len }, in body);
+}
+
+fn one_reachable(inout cluster: Cluster, inout routes: Client) eff [ClusterEff] {
+    let _ = cluster_any(inout cluster, inout routes);
+}
+
+// Connect to any broker.
+pub fn cluster_reachable(inout cluster: Cluster, inout routes: Client, retry_ms: u64)
+    eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_reachable(inout cluster, inout routes)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_partitions(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    inout refusal: Refusal,
+) -> u64 eff [ClusterEff] {
+    cluster_refresh(inout cluster, inout routes, in topic, inout refusal);
+    let count = client_partitions(in routes, in topic);
+    if count == 0 {
+        refusal.stage = ClusterStage::Partitions;
+        refuse_code(UNKNOWN_TOPIC_OR_PARTITION);
+    }
+    count
+}
+
+// The number of partitions of a topic.
+pub fn cluster_partitions(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    inout refusal: Refusal,
+    retry_ms: u64,
+) -> u64 eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[u64, ChannelError] = handle Fail[ChannelError] in {
+            one_partitions(inout cluster, inout routes, in topic, inout refusal)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_request_topic(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partitions: i64,
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    refusal.stage = ClusterStage::Request;
+    let node = cluster_any(inout cluster, inout routes);
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let request = req_replicated_topic(
+            CREATE_TOPIC_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            in topic,
+            partitions,
+            1,
+        );
+        let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
+        let answer: Result[(), KwErr] = handle Fail[KwErr] in {
+            resp_create_topic(in body.as_slice())
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        if let Result::Err(error) = answer {
+            refused(inout refusal, error, in body.as_slice());
+        }
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// CreateTopics with replication factor 1.
+pub fn cluster_request_topic(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partitions: i64,
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_request_topic(inout cluster, inout routes, in topic, partitions, inout refusal)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_leaders(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    expected: u64,
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    cluster_refresh(inout cluster, inout routes, in topic, inout refusal);
+    if client_partitions(in routes, in topic) < expected {
+        refusal.stage = ClusterStage::Leaders;
+        refuse_code(LEADER_NOT_AVAILABLE);
+    }
+}
+
+// Wait until `expected` partitions of a topic have leaders.
+pub fn cluster_leaders(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    expected: u64,
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_leaders(inout cluster, inout routes, in topic, expected, inout refusal)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_delete_records(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    let node = cluster_leader(inout cluster, inout routes, in topic, partition, inout refusal);
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let request = req_delete_records(
+            DELETE_RECORDS_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            in topic,
+            partition,
+            offset,
+        );
+        let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
+        resp_delete_records(in body.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// Delete every record below `offset`.
+pub fn cluster_delete_records(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_delete_records(
+                inout cluster,
+                inout routes,
+                in topic,
+                partition,
+                offset,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_list_offset(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    timestamp: i64,
+    committed: bool,
+    inout refusal: Refusal,
+) -> i64 eff [ClusterEff] {
+    let node = cluster_leader(inout cluster, inout routes, in topic, partition, inout refusal);
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let request = req_list_offsets(
+            LIST_OFFSETS_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            in topic,
+            partition,
+            timestamp,
+            committed,
+        );
+        let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
+        let pair = resp_list_offsets(in body.as_slice(), partition);
+        if pair.try_get(OFFSET_FOUND).unwrap_or(0) == 0 {
+            Fail::raise(KwErr::InvalidFrame);
+        }
+        pair.try_get(OFFSET_VALUE).unwrap_or(-1)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// The offset for a timestamp; the latest is the last stable one when
+// `committed`.
+pub fn cluster_list_offset(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    timestamp: i64,
+    committed: bool,
+    inout refusal: Refusal,
+    retry_ms: u64,
+) -> i64 eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[i64, ChannelError] = handle Fail[ChannelError] in {
+            one_list_offset(
+                inout cluster,
+                inout routes,
+                in topic,
+                partition,
+                timestamp,
+                committed,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_fetch(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+    max_bytes: i64,
+    committed: bool,
+    inout refusal: Refusal,
+) -> ChunkSeq[u8] eff [ClusterEff] {
+    let node = cluster_leader(inout cluster, inout routes, in topic, partition, inout refusal);
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let request = req_fetch(
+            FETCH_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            in topic,
+            partition,
+            offset,
+            max_bytes,
+            committed,
+        );
+        let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
+        check_fetch(in body.as_slice(), partition);
+        body
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// The Fetch reply, once the broker accepted it; the caller decodes it.
+pub fn cluster_fetch(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+    max_bytes: i64,
+    committed: bool,
+    inout refusal: Refusal,
+    retry_ms: u64,
+) -> ChunkSeq[u8] eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[ChunkSeq[u8], ChannelError] = handle Fail[ChannelError] in {
+            one_fetch(
+                inout cluster,
+                inout routes,
+                in topic,
+                partition,
+                offset,
+                max_bytes,
+                committed,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_produce(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    has_txn: bool,
+    in txn: Slice[u8],
+    in batch: Slice[u8],
+    inout refusal: Refusal,
+) -> ChunkSeq[u8] eff [ClusterEff] {
+    let node = cluster_leader(inout cluster, inout routes, in topic, partition, inout refusal);
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let request = req_produce(
+            PRODUCE_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            has_txn,
+            in txn,
+            in topic,
+            partition,
+            in batch,
+        );
+        let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
+        check_produce(in body.as_slice(), partition, inout refusal);
+        body
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// The Produce reply, once the broker took the batch (or had it already).
+pub fn cluster_produce(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    has_txn: bool,
+    in txn: Slice[u8],
+    in batch: Slice[u8],
+    inout refusal: Refusal,
+    retry_ms: u64,
+) -> ChunkSeq[u8] eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[ChunkSeq[u8], ChannelError] = handle Fail[ChannelError] in {
+            one_produce(
+                inout cluster,
+                inout routes,
+                in topic,
+                partition,
+                has_txn,
+                in txn,
+                in batch,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_offset_fetch(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in group: Slice[u8],
+    in topic: Slice[u8],
+    in partitions: Slice[i64],
+    inout refusal: Refusal,
+) -> ChunkSeq[u8] eff [ClusterEff] {
+    let node = cluster_coordinator(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in group,
+        inout refusal,
+    );
+    let corr = coordinator_next_id(inout cluster, inout routes, GROUP_COORDINATOR, in group, node);
+    handle Fail[KwErr] in {
+        let request = req_offset_fetch(
+            OFFSET_FETCH_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            in group,
+            in topic,
+            in partitions,
+        );
+        let body = coordinator_exchange(
+            inout cluster,
+            inout routes,
+            GROUP_COORDINATOR,
+            in group,
+            node,
+            in request.as_slice(),
+        );
+        let _ = resp_offset_fetch(in body.as_slice());
+        body
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// The OffsetFetch reply for a group's partitions of one topic.
+pub fn cluster_offset_fetch(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in group: Slice[u8],
+    in topic: Slice[u8],
+    in partitions: Slice[i64],
+    inout refusal: Refusal,
+    retry_ms: u64,
+) -> ChunkSeq[u8] eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[ChunkSeq[u8], ChannelError] = handle Fail[ChannelError] in {
+            one_offset_fetch(
+                inout cluster,
+                inout routes,
+                in group,
+                in topic,
+                in partitions,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_init_producer(
+    inout cluster: Cluster,
+    inout routes: Client,
+    has_txn: bool,
+    in txn: Slice[u8],
+    timeout_ms: i64,
+    inout refusal: Refusal,
+) -> Producer eff [ClusterEff] {
+    refusal.stage = ClusterStage::Request;
+    let node = if has_txn {
+        cluster_coordinator(
+            inout cluster,
+            inout routes,
+            TRANSACTION_COORDINATOR,
+            in txn,
+            inout refusal,
+        )
+    } else {
+        cluster_any(inout cluster, inout routes)
+    };
+    let corr = if has_txn {
+        coordinator_next_id(inout cluster, inout routes, TRANSACTION_COORDINATOR, in txn, node)
+    } else {
+        cluster_next_id(inout cluster, inout routes, node)
+    };
+    handle Fail[KwErr] in {
+        let request = req_init_producer(
+            INIT_PRODUCER_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            has_txn,
+            in txn,
+            timeout_ms,
+        );
+        let body = if has_txn {
+            coordinator_exchange(
+                inout cluster,
+                inout routes,
+                TRANSACTION_COORDINATOR,
+                in txn,
+                node,
+                in request.as_slice(),
+            )
+        } else {
+            cluster_exchange(inout cluster, inout routes, node, in request.as_slice())
+        };
+        producer_init(has_txn, in txn, in body.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// InitProducerId. A transactional id fences its earlier incarnations.
+pub fn cluster_init_producer(
+    inout cluster: Cluster,
+    inout routes: Client,
+    has_txn: bool,
+    in txn: Slice[u8],
+    timeout_ms: i64,
+    inout refusal: Refusal,
+    retry_ms: u64,
+) -> Producer eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[Producer, ChannelError] = handle Fail[ChannelError] in {
+            one_init_producer(
+                inout cluster,
+                inout routes,
+                has_txn,
+                in txn,
+                timeout_ms,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn partition_registered(in producer: Producer, in topic: Slice[u8], partition: i64) -> bool
+    eff [Fail[ChannelError]] {
+    let empty = ChunkSeq::new[u8]();
+    handle Fail[KwErr] in {
+        let frame = producer_add_partition(
+            in producer,
+            0,
+            in empty.as_slice(),
+            in topic,
+            partition,
+        );
+        frame.is_empty()
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+fn one_register_partition(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout producer: Producer,
+    in topic: Slice[u8],
+    partition: i64,
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    refusal.stage = ClusterStage::Request;
+    if partition_registered(in producer, in topic, partition) {
+        return;
+    }
+    let key = copied(in producer.txn.as_slice());
+    let node = cluster_coordinator(
+        inout cluster,
+        inout routes,
+        TRANSACTION_COORDINATOR,
+        in key.as_slice(),
+        inout refusal,
+    );
+    let corr = coordinator_next_id(
+        inout cluster,
+        inout routes,
+        TRANSACTION_COORDINATOR,
+        in key.as_slice(),
+        node,
+    );
+    handle Fail[KwErr] in {
+        let request = producer_add_partition(
+            in producer,
+            corr,
+            in cluster.client_id.as_slice(),
+            in topic,
+            partition,
+        );
+        let body = coordinator_exchange(
+            inout cluster,
+            inout routes,
+            TRANSACTION_COORDINATOR,
+            in key.as_slice(),
+            node,
+            in request.as_slice(),
+        );
+        producer_registered(inout producer, in topic, partition, in body.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+pub fn cluster_register_partition(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout producer: Producer,
+    in topic: Slice[u8],
+    partition: i64,
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_register_partition(
+                inout cluster,
+                inout routes,
+                inout producer,
+                in topic,
+                partition,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn group_registered(in producer: Producer, in group: Slice[u8]) -> bool eff [Fail[ChannelError]] {
+    let empty = ChunkSeq::new[u8]();
+    handle Fail[KwErr] in {
+        let frame = producer_add_offsets(in producer, 0, in empty.as_slice(), in group);
+        frame.is_empty()
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+fn one_register_offsets(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout producer: Producer,
+    in group: Slice[u8],
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    refusal.stage = ClusterStage::Request;
+    if group_registered(in producer, in group) {
+        return;
+    }
+    let key = copied(in producer.txn.as_slice());
+    let node = cluster_coordinator(
+        inout cluster,
+        inout routes,
+        TRANSACTION_COORDINATOR,
+        in key.as_slice(),
+        inout refusal,
+    );
+    let corr = coordinator_next_id(
+        inout cluster,
+        inout routes,
+        TRANSACTION_COORDINATOR,
+        in key.as_slice(),
+        node,
+    );
+    handle Fail[KwErr] in {
+        let request = producer_add_offsets(
+            in producer,
+            corr,
+            in cluster.client_id.as_slice(),
+            in group,
+        );
+        let body = coordinator_exchange(
+            inout cluster,
+            inout routes,
+            TRANSACTION_COORDINATOR,
+            in key.as_slice(),
+            node,
+            in request.as_slice(),
+        );
+        producer_registered(inout producer, in group, GROUP_REGISTRATION, in body.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+pub fn cluster_register_offsets(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout producer: Producer,
+    in group: Slice[u8],
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_register_offsets(
+                inout cluster,
+                inout routes,
+                inout producer,
+                in group,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_offset_commit(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout producer: Producer,
+    in group: Slice[u8],
+    generation: i64,
+    in member: Slice[u8],
+    has_instance: bool,
+    in instance: Slice[u8],
+    in data: Slice[u8],
+    in lengths: Slice[u64],
+    in numbers: Slice[i64],
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    let key = copied(in group);
+    let node = cluster_coordinator(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in key.as_slice(),
+        inout refusal,
+    );
+    let corr = coordinator_next_id(
+        inout cluster,
+        inout routes,
+        GROUP_COORDINATOR,
+        in key.as_slice(),
+        node,
+    );
+    handle Fail[KwErr] in {
+        let request = req_txn_offset_commit(
+            TXN_OFFSET_COMMIT_VERSION,
+            corr,
+            in cluster.client_id.as_slice(),
+            in producer.txn.as_slice(),
+            in group,
+            producer.id,
+            producer.epoch,
+            generation,
+            in member,
+            has_instance,
+            in instance,
+            in data,
+            in lengths,
+            in numbers,
+        );
+        let body = coordinator_exchange(
+            inout cluster,
+            inout routes,
+            GROUP_COORDINATOR,
+            in key.as_slice(),
+            node,
+            in request.as_slice(),
+        );
+        producer_complete(inout producer, in body.as_slice(), true)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// TxnOffsetCommit of a group's offsets inside the open transaction.
+pub fn cluster_offset_commit(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout producer: Producer,
+    in group: Slice[u8],
+    generation: i64,
+    in member: Slice[u8],
+    has_instance: bool,
+    in instance: Slice[u8],
+    in data: Slice[u8],
+    in lengths: Slice[u64],
+    in numbers: Slice[i64],
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_offset_commit(
+                inout cluster,
+                inout routes,
+                inout producer,
+                in group,
+                generation,
+                in member,
+                has_instance,
+                in instance,
+                in data,
+                in lengths,
+                in numbers,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn closed_locally(inout producer: Producer, commit: bool) -> bool eff [Fail[ChannelError]] {
+    let empty = ChunkSeq::new[u8]();
+    handle Fail[KwErr] in {
+        let frame = producer_end(inout producer, 0, in empty.as_slice(), commit);
+        frame.is_empty()
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+fn one_finish_transaction(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout producer: Producer,
+    commit: bool,
+    inout refusal: Refusal,
+) eff [ClusterEff] {
+    refusal.stage = ClusterStage::Request;
+    // With nothing registered the coordinator has no transaction, and this
+    // closes it here.
+    if closed_locally(inout producer, commit) {
+        return;
+    }
+    let key = copied(in producer.txn.as_slice());
+    let node = cluster_coordinator(
+        inout cluster,
+        inout routes,
+        TRANSACTION_COORDINATOR,
+        in key.as_slice(),
+        inout refusal,
+    );
+    let corr = coordinator_next_id(
+        inout cluster,
+        inout routes,
+        TRANSACTION_COORDINATOR,
+        in key.as_slice(),
+        node,
+    );
+    handle Fail[KwErr] in {
+        let request = producer_end(inout producer, corr, in cluster.client_id.as_slice(), commit);
+        let body = coordinator_exchange(
+            inout cluster,
+            inout routes,
+            TRANSACTION_COORDINATOR,
+            in key.as_slice(),
+            node,
+            in request.as_slice(),
+        );
+        producer_complete(inout producer, in body.as_slice(), false)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// EndTxn for an open transaction with registrations.
+pub fn cluster_finish_transaction(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout producer: Producer,
+    commit: bool,
+    inout refusal: Refusal,
+    retry_ms: u64,
+) eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            one_finish_transaction(
+                inout cluster,
+                inout routes,
+                inout producer,
+                commit,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(_) => return (),
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
+}
+
+fn one_deliver(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    inout producer: Producer,
+    in batch: Slice[u8],
+    inout refusal: Refusal,
+) -> i64 eff [ClusterEff] {
+    let node = cluster_leader(inout cluster, inout routes, in topic, partition, inout refusal);
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let request = producer_deliver(
+            in producer,
+            corr,
+            in cluster.client_id.as_slice(),
+            in topic,
+            partition,
+            in batch,
+        );
+        let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
+        let answer: Result[i64, KwErr] = handle Fail[KwErr] in {
+            producer_ack(inout producer, in body.as_slice(), partition)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match answer {
+            Result::Ok(value) => value,
+            Result::Err(error) => {
+                refused(inout refusal, error, in body.as_slice());
+                0
+            },
+        }
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// Deliver a prepared batch. The broker deduplicates a resent one.
+pub fn cluster_deliver(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in topic: Slice[u8],
+    partition: i64,
+    inout producer: Producer,
+    in batch: Slice[u8],
+    inout refusal: Refusal,
+    retry_ms: u64,
+) -> i64 eff [ClusterEff] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[i64, ChannelError] = handle Fail[ChannelError] in {
+            one_deliver(
+                inout cluster,
+                inout routes,
+                in topic,
+                partition,
+                inout producer,
+                in batch,
+                inout refusal,
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = cluster_backoff(
+                    inout cluster,
+                    inout routes,
+                    failure,
+                    start,
+                    retry_ms,
+                    delay,
+                );
+            },
+        }
+    }
 }

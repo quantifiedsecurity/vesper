@@ -1,0 +1,339 @@
+//! A reader of `.eh_frame`, kept apart from the writer under test: the
+//! unwind row at one address, from the CIE's instructions and then the FDE's.
+
+/// A register keeps no rule.
+pub const RULE_UNDEFINED: u64 = 0;
+/// A register keeps the caller's value.
+pub const RULE_SAME_VALUE: u64 = 1;
+/// A register is saved below the canonical frame address.
+pub const RULE_SAVED: u64 = 2;
+
+const REGISTERS: u64 = 33;
+const ROW_CFA_REGISTER: u64 = 0;
+const ROW_CFA_OFFSET: u64 = 1;
+const ROW_RULES: u64 = 2;
+const RULE_WORDS: u64 = 2;
+const ROW_WORDS: u64 = ROW_RULES + REGISTERS * RULE_WORDS;
+
+const LENGTH_BYTES: u64 = 4;
+const ID_BYTES: u64 = 4;
+const CIE_ID: u32 = 0;
+const CIE_VERSION: u8 = 1;
+// "zR": the augmentation data holds the encoding of FDE addresses.
+const AUGMENTATION_Z: u8 = 0x7a;
+const AUGMENTATION_R: u8 = 0x52;
+// The data alignment factor -8, as one signed LEB128 byte.
+const DATA_ALIGNMENT_MINUS_8: u8 = 0x78;
+const DATA_ALIGNMENT: u64 = 8;
+const ENCODING_ABSOLUTE: u8 = 0x00;
+const ENCODING_PC_RELATIVE_SDATA4: u8 = 0x1b;
+const ABSOLUTE_BYTES: u64 = 8;
+const RELATIVE_BYTES: u64 = 4;
+const SIGN_BIT_32: u64 = 0x80000000;
+const SIGN_EXTENSION_32: u64 = 0xffffffff00000000;
+
+const PRIMARY_MASK: u8 = 0xc0;
+const OPERAND_MASK: u8 = 0x3f;
+const ADVANCE_LOC: u8 = 0x40;
+const OFFSET: u8 = 0x80;
+const RESTORE: u8 = 0xc0;
+const NOP: u8 = 0x00;
+const ADVANCE_LOC1: u8 = 0x02;
+const ADVANCE_LOC2: u8 = 0x03;
+const ADVANCE_LOC4: u8 = 0x04;
+const SAME_VALUE: u8 = 0x08;
+const REMEMBER_STATE: u8 = 0x0a;
+const RESTORE_STATE: u8 = 0x0b;
+const DEF_CFA: u8 = 0x0c;
+const DEF_CFA_OFFSET: u8 = 0x0e;
+
+const LEB_PAYLOAD: u8 = 0x7f;
+const LEB_CONTINUE: u8 = 0x80;
+const LEB_SHIFT: u64 = 7;
+const LEB_LIMIT: u64 = 63;
+
+pub struct Row {
+    cells: ChunkSeq[u64],
+}
+
+/// The unwind row of one address and what its FDE and CIE declare.
+pub struct Found {
+    row: Row,
+    start: u64,
+    length: u64,
+    return_register: u64,
+}
+
+pub fn cfa_register(in row: Row) -> u64 {
+    cell(in row, ROW_CFA_REGISTER)
+}
+
+pub fn cfa_offset(in row: Row) -> u64 {
+    cell(in row, ROW_CFA_OFFSET)
+}
+
+/// The rule of `register`: one of the `RULE_` constants.
+pub fn rule(in row: Row, register: u64) -> u64 {
+    cell(in row, ROW_RULES +% register *% RULE_WORDS)
+}
+
+/// How far below the canonical frame address a saved register is.
+pub fn saved_below(in row: Row, register: u64) -> u64 {
+    cell(in row, ROW_RULES +% register *% RULE_WORDS +% 1)
+}
+
+/// Whether `register` is saved `below` bytes under the frame address.
+pub fn saved_at(in row: Row, register: u64, below: u64) -> bool {
+    rule(in row, register) == RULE_SAVED && saved_below(in row, register) == below
+}
+
+fn cell(in row: Row, at: u64) -> u64 {
+    match row.cells.try_get(at) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    }
+}
+
+fn set_rule(inout row: Row, register: u64, kind: u64, below: u64) -> bool {
+    if register >= REGISTERS {
+        return false;
+    }
+    let at = ROW_RULES +% register *% RULE_WORDS;
+    let _ = row.cells.try_set(at, kind);
+    let _ = row.cells.try_set(at +% 1, below);
+    true
+}
+
+struct Cursor {
+    at: u64,
+    end: u64,
+    bad: bool,
+}
+
+fn next_byte(inout cursor: Cursor, in frame: Slice[u8]) -> u8 {
+    if cursor.at >= cursor.end {
+        cursor.bad = true;
+        return 0;
+    }
+    let value = match frame.try_get(cursor.at) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    cursor.at = cursor.at +% 1;
+    value
+}
+
+fn next_le(inout cursor: Cursor, in frame: Slice[u8], bytes: u64) -> u64 {
+    let mut value = 0u64;
+    for index in 0..bytes {
+        let byte = widen_u64(next_byte(inout cursor, in frame));
+        value = value | wrapping_shl_u64(byte, wrapping_u32(index *% 8));
+    }
+    value
+}
+
+fn next_uleb(inout cursor: Cursor, in frame: Slice[u8]) -> u64 {
+    let mut value = 0u64;
+    let mut shift = 0u64;
+    loop {
+        let byte = next_byte(inout cursor, in frame);
+        value = value | wrapping_shl_u64(widen_u64(byte & LEB_PAYLOAD), wrapping_u32(shift));
+        if (byte & LEB_CONTINUE) == 0 || cursor.bad {
+            return value;
+        }
+        shift = shift +% LEB_SHIFT;
+        if shift > LEB_LIMIT {
+            cursor.bad = true;
+            return value;
+        }
+    }
+}
+
+fn copy_row(in row: Row) -> Row {
+    let mut cells = ChunkSeq::new[u64]();
+    cells.extend(in row.cells.as_slice());
+    Row { cells }
+}
+
+/// Runs instructions from `cursor` until they pass `address`. `location` is
+/// the address the row describes so far.
+fn execute(
+    in frame: Slice[u8],
+    inout cursor: Cursor,
+    inout row: Row,
+    in initial: Row,
+    location: u64,
+    address: u64,
+) -> bool {
+    let mut here = location;
+    let mut remembered = ChunkSeq::new[u64]();
+    while cursor.at < cursor.end {
+        let op = next_byte(inout cursor, in frame);
+        let primary = op & PRIMARY_MASK;
+        let operand = widen_u64(op & OPERAND_MASK);
+        let mut advance = 0u64;
+        if primary == ADVANCE_LOC {
+            advance = operand;
+        } else if primary == OFFSET {
+            let factored = next_uleb(inout cursor, in frame);
+            if !set_rule(inout row, operand, RULE_SAVED, factored *% DATA_ALIGNMENT) {
+                return false;
+            }
+        } else if primary == RESTORE {
+            let kind = rule(in initial, operand);
+            let below = saved_below(in initial, operand);
+            if !set_rule(inout row, operand, kind, below) {
+                return false;
+            }
+        } else if op == NOP {} else if op == ADVANCE_LOC1 {
+            advance = next_le(inout cursor, in frame, 1);
+        } else if op == ADVANCE_LOC2 {
+            advance = next_le(inout cursor, in frame, 2);
+        } else if op == ADVANCE_LOC4 {
+            advance = next_le(inout cursor, in frame, 4);
+        } else if op == SAME_VALUE {
+            let register = next_uleb(inout cursor, in frame);
+            if !set_rule(inout row, register, RULE_SAME_VALUE, 0) {
+                return false;
+            }
+        } else if op == REMEMBER_STATE {
+            remembered.extend(in row.cells.as_slice());
+        } else if op == RESTORE_STATE {
+            if remembered.len() < ROW_WORDS {
+                return false;
+            }
+            let base = remembered.len() -% ROW_WORDS;
+            for index in 0..ROW_WORDS {
+                let value = match remembered.try_get(base +% index) {
+                    Option::Some(value) => value,
+                    Option::None => 0,
+                };
+                let _ = row.cells.try_set(index, value);
+            }
+            remembered.resize(base, 0);
+        } else if op == DEF_CFA {
+            let register = next_uleb(inout cursor, in frame);
+            let offset = next_uleb(inout cursor, in frame);
+            let _ = row.cells.try_set(ROW_CFA_REGISTER, register);
+            let _ = row.cells.try_set(ROW_CFA_OFFSET, offset);
+        } else if op == DEF_CFA_OFFSET {
+            let offset = next_uleb(inout cursor, in frame);
+            let _ = row.cells.try_set(ROW_CFA_OFFSET, offset);
+        } else {
+            return false;
+        }
+        here = here +% advance;
+        if here > address {
+            return !cursor.bad;
+        }
+    }
+    !cursor.bad
+}
+
+struct Cie {
+    return_register: u64,
+    encoding: u8,
+    start: u64,
+    end: u64,
+}
+
+fn read_cie(in frame: Slice[u8], at: u64) -> Option[Cie] {
+    let mut cursor = Cursor { at, end: frame.len(), bad: false };
+    let length = next_le(inout cursor, in frame, LENGTH_BYTES);
+    let end = cursor.at +% length;
+    if next_le(inout cursor, in frame, ID_BYTES) != 0 {
+        return Option::None;
+    }
+    if next_byte(inout cursor, in frame) != CIE_VERSION
+        || next_byte(inout cursor, in frame) != AUGMENTATION_Z
+        || next_byte(inout cursor, in frame) != AUGMENTATION_R
+        || next_byte(inout cursor, in frame) != 0
+    {
+        return Option::None;
+    }
+    let code_alignment = next_uleb(inout cursor, in frame);
+    let data_alignment = next_byte(inout cursor, in frame);
+    if code_alignment != 1 || data_alignment != DATA_ALIGNMENT_MINUS_8 {
+        return Option::None;
+    }
+    let return_register = widen_u64(next_byte(inout cursor, in frame));
+    let augmentation = next_uleb(inout cursor, in frame);
+    if augmentation != 1 {
+        return Option::None;
+    }
+    let encoding = next_byte(inout cursor, in frame);
+    if cursor.bad || end > frame.len() {
+        return Option::None;
+    }
+    Option::Some(Cie { return_register, encoding, start: cursor.at, end })
+}
+
+/// The row at `address` of a frame section loaded at `base`.
+pub fn row_at(in frame: Slice[u8], base: u64, address: u64) -> Option[Found] {
+    let mut at = 0u64;
+    while at +% LENGTH_BYTES <= frame.len() {
+        let mut cursor = Cursor { at, end: frame.len(), bad: false };
+        let length = next_le(inout cursor, in frame, LENGTH_BYTES);
+        if length == 0 {
+            return Option::None;
+        }
+        let end = cursor.at +% length;
+        let id_at = cursor.at;
+        let id = next_le(inout cursor, in frame, ID_BYTES);
+        if cursor.bad || end > frame.len() || end <= at {
+            return Option::None;
+        }
+        at = end;
+        if id == widen_u64(CIE_ID) {
+            continue;
+        }
+        if id > id_at {
+            return Option::None;
+        }
+        let cie = match read_cie(in frame, id_at -% id) {
+            Option::Some(cie) => cie,
+            Option::None => return Option::None,
+        };
+        let mut start = 0u64;
+        let mut size = 0u64;
+        if cie.encoding == ENCODING_ABSOLUTE {
+            start = next_le(inout cursor, in frame, ABSOLUTE_BYTES);
+            size = next_le(inout cursor, in frame, ABSOLUTE_BYTES);
+        } else if cie.encoding == ENCODING_PC_RELATIVE_SDATA4 {
+            let field = base +% cursor.at;
+            let mut distance = next_le(inout cursor, in frame, RELATIVE_BYTES);
+            if (distance & SIGN_BIT_32) != 0 {
+                distance = distance | SIGN_EXTENSION_32;
+            }
+            start = field +% distance;
+            size = next_le(inout cursor, in frame, RELATIVE_BYTES);
+        } else {
+            return Option::None;
+        }
+        if address < start || address -% start >= size {
+            continue;
+        }
+        let augmentation = next_uleb(inout cursor, in frame);
+        cursor.at = cursor.at +% augmentation;
+        let mut cells = ChunkSeq::new[u64]();
+        cells.resize(ROW_WORDS, 0);
+        let mut row = Row { cells };
+        let empty = copy_row(in row);
+        let mut initial_cursor = Cursor { at: cie.start, end: cie.end, bad: false };
+        if !execute(in frame, inout initial_cursor, inout row, in empty, start, address) {
+            return Option::None;
+        }
+        let initial = copy_row(in row);
+        cursor.end = end;
+        if !execute(in frame, inout cursor, inout row, in initial, start, address) {
+            return Option::None;
+        }
+        return Option::Some(Found {
+            row,
+            start,
+            length: size,
+            return_register: cie.return_register,
+        });
+    }
+    Option::None
+}

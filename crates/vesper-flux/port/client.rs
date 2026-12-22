@@ -80,7 +80,7 @@ fn metadata_discovery_and_connection_replacement() {
 fn truncated_metadata_and_coordinator_never_publish_endpoints() {
     let mut state = client_new();
     let body = response(METADATA_REPLY);
-    // Like kafka_reference::metadata, the parser stops after topic
+    // The parser stops after topic
     // authorization. The trailing cluster authorization word is unused.
     const CLUSTER_AUTHORIZED_OPERATIONS: usize = size_of::<i32>();
     let required = body.len() - CLUSTER_AUTHORIZED_OPERATIONS;

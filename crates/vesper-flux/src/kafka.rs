@@ -254,7 +254,7 @@ impl KafkaConnection {
                 super::wire::ProducerStamp::NONE,
             )
         })?;
-        self.run(|c| c.retry(|c| c.produce_once(topic, partition, None, &batch)))
+        self.run(|c| c.produce(topic, partition, None, &batch))
     }
 
     /// Every record with offset in `from..to` that the configured isolation

@@ -1,0 +1,446 @@
+//! The ELF objects the encoders write: the unwind section of x86-64 and
+//! AArch64 objects, and the freestanding RV64 writer.
+
+use @vesper/native-backend::{
+    aarch64_system_v_function,
+    elf_object_with_unwind,
+    riscv64_elf_object,
+    x86_64_system_v_function,
+};
+use self::cfi::{Found, cfa_offset, cfa_register, row_at};
+use self::elf::{
+    BINDING_LOCAL,
+    FLAG_ALLOC,
+    FLAG_EXECUTE,
+    MACHINE_RISCV,
+    TYPE_FUNCTION,
+    TYPE_NONE,
+    TYPE_SECTION,
+    UNDEFINED_SECTION,
+    contents,
+    file_flags,
+    is_object,
+    machine,
+    relocation,
+    relocation_count,
+    section,
+    section_is,
+    section_named,
+    symbol,
+    symbol_binding,
+    symbol_is,
+    symbol_named,
+    symbol_type,
+};
+use self::report::check;
+use self::tape::{WORD_BYTES, packet_calls, packet_code, packet_program, record};
+
+const RET: u8 = 0xc3;
+const NOP: u8 = 0x90;
+const NAME_BYTES: u64 = 6;
+
+const TEXT_BASE: u64 = 0x1000;
+const EH_FRAME_BASE: u64 = 0x4000;
+const STACK_ALIGNMENT: u64 = 16;
+const X86_RSP: u64 = 7;
+const X86_RETURN_REGISTER: u64 = 16;
+const ARM_SP: u64 = 31;
+const ARM_LR: u64 = 30;
+const R_X86_64_PC32: u64 = 2;
+const R_AARCH64_PREL32: u64 = 261;
+const PREL32_BYTES: u64 = 4;
+const HAS_TEXT_SUBSECTIONS: u64 = 0x8000000000000000;
+// Relocated read-only data, data and BSS.
+const EMPTY_SECTIONS: u64 = 3;
+
+// The words of an object request: the symbol count, then a size and an
+// alignment for text, read-only data, relocated read-only data, data and BSS.
+fn object_words(symbols: u64, text: u64, text_alignment: u64, rodata: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(symbols);
+    words.push(text);
+    words.push(text_alignment);
+    words.push(rodata);
+    words.push(if rodata == 0 { 0 } else { WORD_BYTES });
+    for _ in 0..EMPTY_SECTIONS {
+        words.push(0);
+        words.push(0);
+    }
+    words
+}
+
+fn leaf(aarch64: bool) -> ChunkSeq[u8] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(0);
+    if aarch64 {
+        aarch64_system_v_function(in words.as_slice())
+    } else {
+        x86_64_system_v_function(in words.as_slice())
+    }
+}
+
+fn row_holds(in frame: Slice[u8], pc: u64, length: u64, aarch64: bool) -> bool {
+    let (register, offset, return_register) = if aarch64 {
+        (ARM_SP, 0u64, ARM_LR)
+    } else {
+        (X86_RSP, WORD_BYTES, X86_RETURN_REGISTER)
+    };
+    match row_at(in frame, EH_FRAME_BASE, pc) {
+        Option::Some(found) =>
+            found.start == pc
+                && found.length == length
+                && found.return_register == return_register
+                && cfa_register(in found.row) == register
+                && cfa_offset(in found.row) == offset,
+        Option::None => false,
+    }
+}
+
+/// Two leaf functions at distinct addresses: each FDE is relocated against
+/// the local section symbol of .text, the second with its length as addend.
+fn fdes_relocate_against_text(inout report: ChunkSeq[u8], aarch64: bool) {
+    let packet = leaf(aarch64);
+    let code = packet_code(in packet.as_slice());
+    let program = packet_program(in packet.as_slice());
+    let calls = packet_calls(in packet.as_slice());
+    let leaf_only = !code.is_empty() && program.is_empty() && calls.is_empty();
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in code.as_slice());
+    text.extend(in code.as_slice());
+    let length = code.len();
+    let words = object_words(0, text.len(), STACK_ALIGNMENT, 0);
+    let mut functions = ChunkSeq::new[u64]();
+    functions.push(0);
+    functions.push(length);
+    functions.push(0);
+    functions.push(0);
+    functions.push(length);
+    functions.push(length);
+    functions.push(0);
+    functions.push(0);
+    let mut none = ChunkSeq::new[u8]();
+    let bytes = elf_object_with_unwind(
+        in words.as_slice(),
+        in text.as_slice(),
+        aarch64,
+        in functions.as_slice(),
+        in none.as_slice(),
+    );
+    let file = bytes.as_slice();
+    let code_section = section_named(in file, in ".text");
+    let frame_section = section_named(in file, in ".eh_frame");
+    let mut data = contents(in file, frame_section);
+    let kind = if aarch64 {
+        R_AARCH64_PREL32
+    } else {
+        R_X86_64_PC32
+    };
+    let count = relocation_count(in file, frame_section);
+    let mut against_text = count == 2;
+    for index in 0..count {
+        let entry = relocation(in file, frame_section, index);
+        let target = symbol(in file, entry.symbol);
+        against_text = against_text
+            && entry.kind == kind
+            && symbol_type(target) == TYPE_SECTION
+            && symbol_binding(target) == BINDING_LOCAL
+            && target.section == code_section.index
+            && entry.addend == index *% length;
+        let distance = (TEXT_BASE +% entry.addend) -% (EH_FRAME_BASE +% entry.offset);
+        for at in 0..PREL32_BYTES {
+            let byte = wrapping_u8(wrapping_shr_u64(distance, wrapping_u32(at *% 8)));
+            let _ = data.try_set(entry.offset +% at, byte);
+        }
+    }
+    let rows = row_holds(in data.as_slice(), TEXT_BASE, length, aarch64)
+        && row_holds(in data.as_slice(), TEXT_BASE +% length, length, aarch64);
+    let mut outside = ChunkSeq::new[u64]();
+    outside.push(length);
+    outside.push(length +% 1);
+    outside.push(0);
+    outside.push(0);
+    let declined = elf_object_with_unwind(
+        in words.as_slice(),
+        in text.as_slice(),
+        aarch64,
+        in outside.as_slice(),
+        in none.as_slice(),
+    );
+    if aarch64 {
+        check(inout report, in "arm-leaf-has-no-program", leaf_only);
+        check(inout report, in "arm-fdes-relocate-against-text", against_text);
+        check(inout report, in "arm-relocated-fde-rows", rows);
+        check(inout report, in "arm-fde-outside-text-declines", declined.is_empty());
+    } else {
+        check(inout report, in "x86-leaf-has-no-program", leaf_only);
+        check(inout report, in "x86-fdes-relocate-against-text", against_text);
+        check(inout report, in "x86-relocated-fde-rows", rows);
+        check(inout report, in "x86-fde-outside-text-declines", declined.is_empty());
+    }
+}
+
+fn split_text_request() -> ChunkSeq[u64] {
+    let mut words = object_words(HAS_TEXT_SUBSECTIONS, 0, STACK_ALIGNMENT, 0);
+    // Two subsections, of one and of two bytes.
+    words.push(2);
+    words.push(1);
+    words.push(STACK_ALIGNMENT);
+    words.push(2);
+    words.push(STACK_ALIGNMENT);
+    words
+}
+
+fn declines_frames(in words: Slice[u64], in text: Slice[u8], in frames: Slice[u64]) -> bool {
+    let mut none = ChunkSeq::new[u8]();
+    let bytes = elf_object_with_unwind(in words, in text, false, in frames, in none.as_slice());
+    bytes.is_empty()
+}
+
+fn split_text_frames(inout report: ChunkSeq[u8]) {
+    let mut text = ChunkSeq::new[u8]();
+    text.push(RET);
+    text.push(NOP);
+    text.push(RET);
+    let words = split_text_request();
+    let mut frames = ChunkSeq::new[u64]();
+    frames.push(0);
+    frames.push(1);
+    frames.push(0);
+    frames.push(0);
+    frames.push(0);
+    frames.push(2);
+    frames.push(0);
+    frames.push(0);
+    let mut none = ChunkSeq::new[u8]();
+    let bytes = elf_object_with_unwind(
+        in words.as_slice(),
+        in text.as_slice(),
+        false,
+        in frames.as_slice(),
+        in none.as_slice(),
+    );
+    let file = bytes.as_slice();
+    let frame_section = section_named(in file, in ".eh_frame");
+    let count = relocation_count(in file, frame_section);
+    let mut own_sections = count == 2;
+    for index in 0..count {
+        let entry = relocation(in file, frame_section, index);
+        let target = symbol(in file, entry.symbol);
+        own_sections = own_sections
+            && symbol_type(target) == TYPE_SECTION
+            && section_is(in file, target.section, in ".text.subsection")
+            && section(in file, target.section).size == index +% 1
+            && entry.addend == 0;
+    }
+    check(inout report, in "split-text-frames-follow-their-sections", own_sections);
+    let partial = frames.as_slice();
+    check(
+        inout report,
+        in "split-text-partial-coverage-declines",
+        declines_frames(in words.as_slice(), in text.as_slice(), in partial[0..4]),
+    );
+    let mut spanning = ChunkSeq::new[u64]();
+    spanning.push(0);
+    spanning.push(2);
+    spanning.push(0);
+    spanning.push(0);
+    spanning.push(0);
+    spanning.push(1);
+    spanning.push(0);
+    spanning.push(0);
+    check(
+        inout report,
+        in "split-text-spanning-range-declines",
+        declines_frames(in words.as_slice(), in text.as_slice(), in spanning.as_slice()),
+    );
+}
+
+const RODATA: u64 = 1;
+const TEXT: u64 = 0;
+const EXPORTED: u64 = 1;
+const UNDEFINED: u64 = 2;
+const NO_SECTION: u64 = 0xffffffffffffffff;
+const INSTRUCTION: u64 = 4;
+const CALL_BYTES: u64 = 8;
+// `auipc ra, 0`, `jalr ra, 0(ra)` and `jalr ra, 0(t0)`.
+const AUIPC_RA: u64 = 0x00000097;
+const JALR_RA_RA: u64 = 0x000080e7;
+const JALR_RA_T0: u64 = 0x000280e7;
+const CALLER_ID: u64 = 0;
+const CALLEE_ID: u64 = 1;
+const R_RISCV_64: u64 = 2;
+const R_RISCV_CALL: u64 = 18;
+const R_RISCV_CALL_PLT: u64 = 19;
+const R_RISCV_PCREL_HI20: u64 = 23;
+/// The call pair, then an address literal.
+const CODE_BYTES: u64 = 16;
+const NEGATIVE_POINTER: u64 = 0xfffffffffffffff8;
+
+fn push_instruction(inout bytes: ChunkSeq[u8], value: u64) {
+    for index in 0..INSTRUCTION {
+        bytes.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(index *% 8))));
+    }
+}
+
+/// The payload: the call pair and the literal in text, eight zero bytes of
+/// read-only data, and the two symbol names.
+fn riscv_bytes(second: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    push_instruction(inout bytes, AUIPC_RA);
+    push_instruction(inout bytes, second);
+    for _ in 0..(CODE_BYTES -% CALL_BYTES +% WORD_BYTES) {
+        bytes.push(0);
+    }
+    bytes.extend(in "caller".as_bytes());
+    bytes.extend(in "callee".as_bytes());
+    bytes
+}
+
+fn riscv_words() -> ChunkSeq[u64] {
+    let mut words = object_words(2, CODE_BYTES, WORD_BYTES, WORD_BYTES);
+    let names = CODE_BYTES +% WORD_BYTES;
+    // Name offset, name length, value, size, kind, section.
+    words.push(names);
+    words.push(NAME_BYTES);
+    words.push(0);
+    words.push(CODE_BYTES);
+    words.push(EXPORTED);
+    words.push(TEXT);
+    words.push(names +% NAME_BYTES);
+    words.push(NAME_BYTES);
+    words.push(0);
+    words.push(0);
+    words.push(UNDEFINED);
+    words.push(NO_SECTION);
+    words
+}
+
+fn riscv_relocation_is(
+    in file: Slice[u8],
+    target: Str,
+    index: u64,
+    offset: u64,
+    kind: u64,
+    in name: Str,
+    addend: u64,
+) -> bool {
+    let entry = relocation(in file, section_named(in file, in target), index);
+    entry.offset == offset
+        && entry.kind == kind
+        && entry.addend == addend
+        && symbol_is(in file, symbol(in file, entry.symbol), in name)
+}
+
+/// The object of one call relocation kind: a call, an address literal after it
+/// and an address in read-only data with a signed addend.
+fn riscv_object_holds(call: u64) -> bool {
+    let mut words = riscv_words();
+    record(inout words, TEXT, 0, CALLEE_ID, call);
+    words.push(0);
+    record(inout words, TEXT, CALL_BYTES, CALLER_ID, R_RISCV_64);
+    words.push(INSTRUCTION);
+    record(inout words, RODATA, 0, CALLEE_ID, R_RISCV_64);
+    words.push(NEGATIVE_POINTER);
+    let bytes = riscv_bytes(JALR_RA_RA);
+    let object = riscv64_elf_object(in words.as_slice(), in bytes.as_slice());
+    let file = object.as_slice();
+    let text = section_named(in file, in ".text");
+    let rodata = section_named(in file, in ".rodata");
+    let code = contents(in file, text);
+    let data = contents(in file, rodata);
+    let mut zeros = ChunkSeq::new[u8]();
+    zeros.resize(WORD_BYTES, 0);
+    let payload = bytes.as_slice();
+    let caller = symbol_named(in file, in "caller");
+    let callee = symbol_named(in file, in "callee");
+    is_object(in file)
+        && machine(in file) == MACHINE_RISCV
+        && file_flags(in file) == 0
+        && code.as_slice().eq(in payload[0..CODE_BYTES])
+        && text.alignment == WORD_BYTES
+        && text.flags == (FLAG_ALLOC | FLAG_EXECUTE)
+        && data.as_slice().eq(in zeros.as_slice())
+        && rodata.alignment == WORD_BYTES
+        && rodata.flags == FLAG_ALLOC
+        && relocation_count(in file, text) == 2
+        && riscv_relocation_is(in file, ".text", 0, 0, call, in "callee", 0)
+        && riscv_relocation_is(
+            in file,
+            ".text",
+            1,
+            CALL_BYTES,
+            R_RISCV_64,
+            in "caller",
+            INSTRUCTION,
+        )
+        && relocation_count(in file, rodata) == 1
+        && riscv_relocation_is(in file, ".rodata", 0, 0, R_RISCV_64, in "callee", NEGATIVE_POINTER)
+        && symbol_is(in file, caller, in "caller")
+        && caller.section == text.index
+        && symbol_type(caller) == TYPE_FUNCTION
+        && caller.value == 0
+        && caller.size == CODE_BYTES
+        && symbol_is(in file, callee, in "callee")
+        && callee.section == UNDEFINED_SECTION
+        && symbol_type(callee) == TYPE_NONE
+        && callee.value == 0
+        && callee.size == 0
+}
+
+fn riscv_declines(section_index: u64, offset: u64, kind: u64, second: u64) -> bool {
+    let mut words = riscv_words();
+    record(inout words, section_index, offset, CALLEE_ID, kind);
+    words.push(0);
+    let bytes = riscv_bytes(second);
+    let object = riscv64_elf_object(in words.as_slice(), in bytes.as_slice());
+    object.is_empty()
+}
+
+fn riscv(inout report: ChunkSeq[u8]) {
+    check(inout report, in "riscv-call-object", riscv_object_holds(R_RISCV_CALL));
+    check(inout report, in "riscv-call-plt-object", riscv_object_holds(R_RISCV_CALL_PLT));
+    let call = R_RISCV_CALL_PLT;
+    check(
+        inout report,
+        in "riscv-call-off-the-auipc-declines",
+        riscv_declines(TEXT, INSTRUCTION, call, JALR_RA_RA),
+    );
+    check(
+        inout report,
+        in "riscv-truncated-pair-declines",
+        riscv_declines(TEXT, CALL_BYTES +% INSTRUCTION, call, JALR_RA_RA),
+    );
+    check(
+        inout report,
+        in "riscv-unaligned-call-declines",
+        riscv_declines(TEXT, 1, call, JALR_RA_RA),
+    );
+    check(
+        inout report,
+        in "riscv-call-in-data-declines",
+        riscv_declines(RODATA, 0, call, JALR_RA_RA),
+    );
+    check(
+        inout report,
+        in "riscv-unaligned-address-declines",
+        riscv_declines(RODATA, 1, R_RISCV_64, JALR_RA_RA),
+    );
+    check(
+        inout report,
+        in "riscv-unsupported-kind-declines",
+        riscv_declines(TEXT, 0, R_RISCV_PCREL_HI20, JALR_RA_RA),
+    );
+    check(
+        inout report,
+        in "riscv-mismatched-jalr-declines",
+        riscv_declines(TEXT, 0, call, JALR_RA_T0),
+    );
+}
+
+pub fn checks(inout report: ChunkSeq[u8]) {
+    fdes_relocate_against_text(inout report, false);
+    fdes_relocate_against_text(inout report, true);
+    split_text_frames(inout report);
+    riscv(inout report);
+}

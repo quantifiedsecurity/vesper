@@ -1,0 +1,127 @@
+// A reply string must be UTF-8, a request string must fit its length field,
+// and a timestamp delta saturates.
+
+test {
+    use @vesper/flux-wire::KwErr;
+    use @vesper/flux-wire::kafka_api::{req_metadata, resp_create_topic};
+    use @vesper/flux-records::kafka_wire::encode_records;
+
+    // The longest string an i16 length names.
+    const LONGEST_STRING: u64 = 32767;
+    const METADATA_VERSION: i64 = 8;
+    const EARLIEST: i64 = -9223372036854775808;
+    const LATEST: i64 = 9223372036854775807;
+    const ENCODE_ROOM: u64 = 64;
+    const DECIMAL_RADIX: u64 = 10;
+    const ASCII_ZERO: u8 = 48;
+
+    // A CreateTopics v4 reply for topic "t" without an error, whose message
+    // is the one byte `message`.
+    fn create_topic_reply(message: u8) -> ChunkSeq[u8] {
+        let mut reply = ChunkSeq::new[u8]();
+        // Throttle time, one topic, its name "t", no error, a one-byte message.
+        reply.push(0);
+        reply.push(0);
+        reply.push(0);
+        reply.push(0);
+        reply.push(0);
+        reply.push(0);
+        reply.push(0);
+        reply.push(1);
+        reply.push(0);
+        reply.push(1);
+        reply.push(b't');
+        reply.push(0);
+        reply.push(0);
+        reply.push(0);
+        reply.push(1);
+        reply.push(message);
+        reply
+    }
+
+    fn reply_accepted(message: u8) -> bool {
+        let reply = create_topic_reply(message);
+        handle Fail[KwErr] in {
+            resp_create_topic(in reply.as_slice());
+            true
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_reply_strings_are_utf8() -> bool {
+        reply_accepted(b'm') && !reply_accepted(255)
+    }
+
+    fn topic_accepted(length: u64) -> bool {
+        let mut topic = ChunkSeq::new[u8]();
+        for i in 0..length {
+            topic.push(b'a');
+        }
+        let client = "c".as_bytes();
+        handle Fail[KwErr] in {
+            let request = req_metadata(METADATA_VERSION, 1, in client, in topic.as_slice());
+            request.len() > length
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_request_strings_fit_their_length() -> bool {
+        topic_accepted(LONGEST_STRING) && !topic_accepted(LONGEST_STRING +% 1)
+    }
+
+    fn put_digits(inout r#out: ChunkSeq[u8], value: u64) {
+        if value >= DECIMAL_RADIX {
+            put_digits(inout r#out, value / DECIMAL_RADIX);
+        }
+        r#out.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL_RADIX));
+    }
+
+    // The bytes of one record without key, value or headers, stamped `stamp`
+    // in a batch that starts at `base`, as one decimal per line.
+    fn record_listing(stamp: i64, base: i64) -> ChunkSeq[u8] {
+        let data = ChunkSeq::new[u8]();
+        let mut meta = ChunkSeq::new[i64]();
+        // The stamp, no key, no value, no headers.
+        meta.push(stamp);
+        meta.push(-1);
+        meta.push(-1);
+        meta.push(0);
+        let headers = ChunkSeq::new[i64]();
+        let mut record = ChunkSeq::new[u8]();
+        for i in 0..ENCODE_ROOM {
+            record.push(0);
+        }
+        let written = encode_records(
+            in data.as_slice(),
+            in meta.as_slice(),
+            in headers.as_slice(),
+            1,
+            base,
+            inout record.as_slice_mut(),
+        );
+        let mut listing = ChunkSeq::new[u8]();
+        for i in 0..written {
+            put_digits(inout listing, widen_u64(record.as_slice().try_get(i).unwrap_or(0)));
+            listing.push(b'\n');
+        }
+        listing
+    }
+
+    fn test_timestamp_deltas_saturate() -> bool {
+        let listing = record_listing(LATEST, EARLIEST);
+        let expected = include_str("data/saturated.golden").as_bytes();
+        if listing.len() != expected.len() {
+            return false;
+        }
+        for i in 0..expected.len() {
+            if listing.as_slice().try_get(i) != expected.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+}

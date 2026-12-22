@@ -1,0 +1,130 @@
+//! `@vesper/vm-sys` on Windows. The exit status names the first check that
+//! does not hold.
+
+use @vesper/vm-sys::{SUCCESS, commit, decommit, protect, query, release, reserve};
+
+const WORD_BYTES: u64 = 8;
+const SENTINEL: u64 = 6510615555426900570;
+// The page of the Windows hosts Vesper targets, and two allocation units.
+const PAGE_BYTES: u64 = 4096;
+const RESERVED_BYTES: u64 = 131072;
+const PARTITION_NONE: u16 = 0;
+
+// The exit status of each check.
+const PASSED: u64 = 0;
+const CHECK_RESERVE: u64 = 1;
+const CHECK_COMMIT: u64 = 2;
+const CHECK_PROTECT: u64 = 3;
+const CHECK_DECOMMIT: u64 = 4;
+const CHECK_ERRORS: u64 = 5;
+const CHECK_RELEASE: u64 = 6;
+
+fn store(address: u64, value: u64) eff [Ffi[Probe]] {
+    Probe::store_word(address, in value, WORD_BYTES);
+}
+
+fn load(address: u64) -> u64 eff [Ffi[Probe]] {
+    let mut word: u64 = 0;
+    Probe::load_word(inout word, address, WORD_BYTES);
+    word
+}
+
+// Whether the word at `address` can be read.
+fn readable(address: u64) -> bool eff [Ffi[Probe]] {
+    Probe::IsBadReadPtr(address, WORD_BYTES) == 0
+}
+
+// Whether the run of pages at `address` has this state and protection.
+fn holds(address: u64, state: u32, access: u32, size: u64) -> bool eff [Ffi[VmSys]] {
+    match query(address) {
+        Result::Ok(region) => {
+            region.base == address
+                && region.page_state == state && region.protect == access
+                && region.size == size
+                && region.bytes_written == VmSys::INFO_BYTES
+        }
+        Result::Err(_) => false,
+    }
+}
+
+fn reserved_whole(base: u64) -> bool eff [Ffi[VmSys]] {
+    match query(base) {
+        Result::Ok(region) => {
+            region.allocation_base == base
+                && region.allocation_protect == VmSys::PAGE_NOACCESS
+                && region.partition_id == PARTITION_NONE
+                && region.size == RESERVED_BYTES
+                && region.page_state == VmSys::MEM_RESERVE
+                && region.kind != 0
+        }
+        Result::Err(_) => false,
+    }
+}
+
+// Whether the page at `address` is reserved and not committed. How far the run
+// of reserved pages reaches is not checked.
+fn is_reserved(address: u64) -> bool eff [Ffi[VmSys]] {
+    match query(address) {
+        Result::Ok(region) => region.base == address && region.page_state == VmSys::MEM_RESERVE,
+        Result::Err(_) => false,
+    }
+}
+
+fn committed_checks(base: u64) -> u64 eff [Ffi[VmSys], Ffi[Probe]] {
+    let committed = match commit(base, PAGE_BYTES, VmSys::PAGE_READWRITE) {
+        Result::Ok(address) => address == base,
+        Result::Err(_) => false,
+    };
+    if !committed || !holds(base, VmSys::MEM_COMMIT, VmSys::PAGE_READWRITE, PAGE_BYTES) {
+        return CHECK_COMMIT;
+    }
+    store(base, SENTINEL);
+    if load(base) != SENTINEL || !readable(base) {
+        return CHECK_COMMIT;
+    }
+    if protect(base, PAGE_BYTES, VmSys::PAGE_NOACCESS) != SUCCESS
+        || !holds(base, VmSys::MEM_COMMIT, VmSys::PAGE_NOACCESS, PAGE_BYTES)
+        || readable(base)
+        || protect(base, PAGE_BYTES, VmSys::PAGE_READWRITE) != SUCCESS
+        || !readable(base)
+    {
+        return CHECK_PROTECT;
+    }
+    if decommit(base, PAGE_BYTES) != SUCCESS || !is_reserved(base) || readable(base) {
+        return CHECK_DECOMMIT;
+    }
+    // Only a reservation's own base releases it.
+    if release(base +% PAGE_BYTES) == SUCCESS {
+        return CHECK_ERRORS;
+    }
+    PASSED
+}
+
+fn checks() -> u64 eff [Ffi[VmSys], Ffi[Probe]] {
+    let base = match reserve(RESERVED_BYTES) {
+        Result::Ok(base) => base,
+        Result::Err(_) => return CHECK_RESERVE,
+    };
+    if !reserved_whole(base) || readable(base) {
+        return CHECK_RESERVE;
+    }
+    let status = committed_checks(base);
+    if status != PASSED {
+        return status;
+    }
+    if release(base) != SUCCESS {
+        return CHECK_RELEASE;
+    }
+    match query(base) {
+        Result::Ok(region) => if region.page_state == VmSys::MEM_FREE {
+            PASSED
+        } else {
+            CHECK_RELEASE
+        },
+        Result::Err(_) => CHECK_RELEASE,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[VmSys], Ffi[Probe]] {
+    checks()
+}

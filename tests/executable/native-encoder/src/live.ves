@@ -1,0 +1,373 @@
+//! Runs functions of the x86-64 System V encoder, each calling a probe, and
+//! checks what a real unwinder would recover at that call: the frame address,
+//! the return address into the caller and every callee-saved register the
+//! function saved, against the values the caller held.
+//!
+//! The code is written to a fresh mapping, its calls pointed at a thunk after
+//! it: the probe is further off than a call reaches.
+
+use @vesper/native-backend::{x86_64_eh_frame, x86_64_system_v_function};
+use self::cfi::{RULE_SAVED, cfa_offset, cfa_register, row_at, rule, saved_below};
+use self::report::check;
+use self::tape::{
+    CALL_RECORD_WORDS,
+    OP_ADD,
+    OP_ADD_IMMEDIATE,
+    OP_BRANCH_ZERO,
+    OP_CALL,
+    OP_EARLY_RETURN,
+    WORD_BITS,
+    WORD_BYTES,
+    packet_calls,
+    packet_code,
+    packet_program,
+    record,
+};
+use self::unwind::{frame_tape, number};
+
+const PROBE_RESULT: u64 = 7;
+const PAGE_BYTES: u64 = 4096;
+const CODE_BYTES: u64 = 4 * PAGE_BYTES;
+// Room for the stack of the largest frame checked, 16 pages, and the header.
+const SNAPSHOT_BYTES: u64 = 32 * PAGE_BYTES;
+const NO_FD: i32 = -1;
+const CODE_ALIGNMENT: u64 = 16;
+const PLT_CALL: u64 = 0;
+const DISPLACEMENT_BYTES: u64 = 4;
+// `movabs rdi, imm64`, `movabs rax, imm64` and `jmp rax`, each opcode as the
+// little-endian value of its bytes.
+const MOVABS_RDI: u64 = 0xbf48;
+const MOVABS_RAX: u64 = 0xb848;
+const JUMP_RAX: u64 = 0xe0ff;
+const OPCODE_BYTES: u64 = 2;
+
+// Words of the snapshot (probe.vasm).
+const HITS: u64 = 0;
+const WINDOW_WORDS: u64 = 1;
+const RETURN_ADDRESS: u64 = 2;
+const CALLER_SP: u64 = 3;
+const CALLER_RBX: u64 = 4;
+const RESUME: u64 = 5;
+const WINDOW: u64 = 8;
+
+const RSP: u64 = 7;
+const RBX: u64 = 3;
+const R12: u64 = 12;
+const R13: u64 = 13;
+const R14: u64 = 14;
+const R15: u64 = 15;
+const SENTINEL_R12: u64 = 0x1212121212121212;
+const SENTINEL_R13: u64 = 0x1313131313131313;
+const SENTINEL_R14: u64 = 0x1414141414141414;
+const SENTINEL_R15: u64 = 0x1515151515151515;
+
+const SPILL_ARGUMENT: u64 = 100;
+const FRAME_ARGUMENT: u64 = 431;
+const CALLEE_ARGUMENT: u64 = 100;
+const BRANCH_ARGUMENT: u64 = 9;
+const LIVE_VALUES: u64 = 10;
+
+/// What one run did and what its probe found.
+struct Outcome {
+    result: u64,
+    hits: u64,
+    /// The frame address, return address and saved registers were right.
+    unwound: bool,
+    saved_r12: bool,
+    saved_any: bool,
+    cfa_offset: u64,
+}
+
+fn failed() -> Outcome {
+    Outcome {
+        result: 0,
+        hits: 0,
+        unwound: false,
+        saved_r12: false,
+        saved_any: false,
+        cfa_offset: 0,
+    }
+}
+
+fn read_word(address: u64) -> u64 eff [Ffi[Pages]] {
+    let mut word = 0u64;
+    let _ = Pages::load(inout word, address, WORD_BYTES);
+    word
+}
+
+fn write_bytes(address: u64, in value: u64, length: u64) eff [Ffi[Pages]] {
+    let _ = Pages::store(address, in value, length);
+}
+
+fn map(bytes: u64) -> u64 eff [Ffi[Pages]] {
+    let address = Pages::map(0, bytes, Pages::READ_WRITE, Pages::PRIVATE_ANONYMOUS, NO_FD, 0);
+    if address == Pages::MAP_FAILED {
+        0
+    } else {
+        address
+    }
+}
+
+/// The code in a new executable mapping, its calls reaching the probe with the
+/// snapshot's address; 0 when it could not be mapped.
+fn load_code(in code: Slice[u8], in calls: Slice[u8], snapshot: u64) -> u64
+    eff [Ffi[Pages], Ffi[Probe]] {
+    let entry = map(CODE_BYTES);
+    if entry == 0 {
+        return 0;
+    }
+    for index in 0..code.len() {
+        write_bytes(entry +% index, in number(in code, index, 1), 1);
+    }
+    let thunk = (code.len() +% CODE_ALIGNMENT -% 1) / CODE_ALIGNMENT *% CODE_ALIGNMENT;
+    let mut at = entry +% thunk;
+    write_bytes(at, in MOVABS_RDI, OPCODE_BYTES);
+    at = at +% OPCODE_BYTES;
+    write_bytes(at, in snapshot, WORD_BYTES);
+    at = at +% WORD_BYTES;
+    write_bytes(at, in MOVABS_RAX, OPCODE_BYTES);
+    at = at +% OPCODE_BYTES;
+    let probe: u64 = Probe::probe_address();
+    write_bytes(at, in probe, WORD_BYTES);
+    at = at +% WORD_BYTES;
+    write_bytes(at, in JUMP_RAX, OPCODE_BYTES);
+    let record_bytes = CALL_RECORD_WORDS *% WORD_BYTES;
+    for call in 0..(calls.len() / record_bytes) {
+        let offset = number(in calls, call *% record_bytes, WORD_BYTES);
+        if number(in calls, call *% record_bytes +% WORD_BYTES, WORD_BYTES) != PLT_CALL {
+            return 0;
+        }
+        let displacement = thunk -% (offset +% DISPLACEMENT_BYTES);
+        write_bytes(entry +% offset, in displacement, DISPLACEMENT_BYTES);
+    }
+    if Pages::protect(entry, CODE_BYTES, Pages::READ_EXECUTE) != 0 {
+        return 0;
+    }
+    entry
+}
+
+/// Whether the slot of `register`, when the function saved it, holds `value`.
+fn slot_holds(
+    in frame: Slice[u8],
+    pc: u64,
+    register: u64,
+    value: u64,
+    snapshot: u64,
+    cfa: u64,
+) -> bool eff [Ffi[Pages]] {
+    match row_at(in frame, 0, pc) {
+        Option::Some(found) => {
+            if rule(in found.row, register) != RULE_SAVED {
+                return true;
+            }
+            let slot = cfa -% saved_below(in found.row, register);
+            let index = (slot -% read_word(snapshot +% CALLER_SP *% WORD_BYTES)) / WORD_BYTES;
+            index < read_word(snapshot +% WINDOW_WORDS *% WORD_BYTES)
+                && read_word(snapshot +% (WINDOW +% index) *% WORD_BYTES) == value
+        },
+        Option::None => false,
+    }
+}
+
+fn saves(in frame: Slice[u8], pc: u64, register: u64) -> bool {
+    match row_at(in frame, 0, pc) {
+        Option::Some(found) => rule(in found.row, register) == RULE_SAVED,
+        Option::None => false,
+    }
+}
+
+/// The largest frame address offset of the rows at the calls, in words.
+fn window_words(in frame: Slice[u8], in calls: Slice[u8], entry: u64) -> u64 {
+    let record_bytes = CALL_RECORD_WORDS *% WORD_BYTES;
+    let mut words = 0u64;
+    for call in 0..(calls.len() / record_bytes) {
+        let offset = number(in calls, call *% record_bytes, WORD_BYTES);
+        match row_at(in frame, 0, entry +% offset +% DISPLACEMENT_BYTES) {
+            Option::Some(found) => {
+                let needed = cfa_offset(in found.row) / WORD_BYTES;
+                if needed > words {
+                    words = needed;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    words
+}
+
+/// Checks the row at the probed call against the snapshot.
+fn unwind(in frame: Slice[u8], length: u64, entry: u64, snapshot: u64, result: u64) -> Outcome
+    eff [Ffi[Pages]] {
+    let hits = read_word(snapshot +% HITS *% WORD_BYTES);
+    let mut outcome = failed();
+    outcome.result = result;
+    outcome.hits = hits;
+    if hits == 0 {
+        return outcome;
+    }
+    // A return address is one past the call instruction.
+    let pc = read_word(snapshot +% RETURN_ADDRESS *% WORD_BYTES) -% 1;
+    let caller_sp = read_word(snapshot +% CALLER_SP *% WORD_BYTES);
+    let found = match row_at(in frame, 0, pc) {
+        Option::Some(found) => found,
+        Option::None => return outcome,
+    };
+    let offset = cfa_offset(in found.row);
+    let cfa = caller_sp +% offset;
+    let words = read_word(snapshot +% WINDOW_WORDS *% WORD_BYTES);
+    let top = offset / WORD_BYTES;
+    if pc < entry
+        || pc >= entry +% length
+        || cfa_register(in found.row) != RSP
+        || top == 0
+        || top > words
+    {
+        return outcome;
+    }
+    let returns_to = read_word(snapshot +% (WINDOW +% top -% 1) *% WORD_BYTES);
+    let rbx = read_word(snapshot +% CALLER_RBX *% WORD_BYTES);
+    outcome.cfa_offset = offset;
+    outcome.unwound = returns_to == read_word(snapshot +% RESUME *% WORD_BYTES)
+        && slot_holds(in frame, pc, RBX, rbx, snapshot, cfa)
+        && slot_holds(in frame, pc, R12, SENTINEL_R12, snapshot, cfa)
+        && slot_holds(in frame, pc, R13, SENTINEL_R13, snapshot, cfa)
+        && slot_holds(in frame, pc, R14, SENTINEL_R14, snapshot, cfa)
+        && slot_holds(in frame, pc, R15, SENTINEL_R15, snapshot, cfa);
+    outcome.saved_r12 = saves(in frame, pc, R12);
+    outcome.saved_any = saves(in frame, pc, RBX)
+        || outcome.saved_r12
+        || saves(in frame, pc, R13)
+        || saves(in frame, pc, R14)
+        || saves(in frame, pc, R15);
+    outcome
+}
+
+fn run(in words: Slice[u64], argument: u64) -> Outcome eff [Ffi[Pages], Ffi[Probe]] {
+    let packet = x86_64_system_v_function(in words);
+    let code = packet_code(in packet.as_slice());
+    let calls = packet_calls(in packet.as_slice());
+    let program = packet_program(in packet.as_slice());
+    if code.is_empty() || code.len() > CODE_BYTES / 2 {
+        return failed();
+    }
+    let snapshot = map(SNAPSHOT_BYTES);
+    if snapshot == 0 {
+        return failed();
+    }
+    let entry = load_code(in code.as_slice(), in calls.as_slice(), snapshot);
+    if entry == 0 {
+        return failed();
+    }
+    let mut functions = ChunkSeq::new[u64]();
+    functions.push(entry);
+    functions.push(code.len());
+    functions.push(0);
+    functions.push(program.len());
+    let frame = x86_64_eh_frame(in functions.as_slice(), in program.as_slice());
+    let window = window_words(in frame.as_slice(), in calls.as_slice(), entry);
+    write_bytes(snapshot +% WINDOW_WORDS *% WORD_BYTES, in window, WORD_BYTES);
+    let result: u64 = Probe::call_probed(entry, argument, snapshot);
+    unwind(in frame.as_slice(), code.len(), entry, snapshot, result)
+}
+
+/// `x + probe()`, with `x` kept across the call.
+fn spill_across_a_call(inout report: ChunkSeq[u8]) eff [Ffi[Pages], Ffi[Probe]] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(2);
+    record(inout words, OP_CALL, 0, 0, 0);
+    record(inout words, OP_ADD, 0, 1, WORD_BITS);
+    let outcome = run(in words.as_slice(), SPILL_ARGUMENT);
+    check(
+        inout report,
+        in "live-spill-result",
+        outcome.result == SPILL_ARGUMENT +% PROBE_RESULT && outcome.hits == 1,
+    );
+    check(
+        inout report,
+        in "live-spill-unwinds",
+        outcome.unwound && !outcome.saved_any && outcome.cfa_offset > WORD_BYTES,
+    );
+}
+
+fn probed(pages: u64) -> bool eff [Ffi[Pages], Ffi[Probe]] {
+    let words = frame_tape(pages *% PAGE_BYTES);
+    let outcome = run(in words.as_slice(), FRAME_ARGUMENT);
+    outcome.result == FRAME_ARGUMENT +% PROBE_RESULT
+        && outcome.hits == 1
+        && outcome.unwound
+        && outcome.cfa_offset >= pages *% PAGE_BYTES
+}
+
+/// Frames probed one page at a time and by a loop keep their argument.
+fn large_frames(inout report: ChunkSeq[u8]) eff [Ffi[Pages], Ffi[Probe]] {
+    check(inout report, in "live-frame-1-page", probed(1));
+    check(inout report, in "live-frame-2-pages", probed(2));
+    check(inout report, in "live-frame-8-pages", probed(8));
+    check(inout report, in "live-frame-9-pages", probed(9));
+    check(inout report, in "live-frame-16-pages", probed(16));
+}
+
+/// Ten values stay live across the call, so the allocator uses the
+/// callee-saved registers and the prologue saves them.
+fn callee_saved(inout report: ChunkSeq[u8]) eff [Ffi[Pages], Ffi[Probe]] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(LIVE_VALUES *% 2 +% 1);
+    for addend in 1..LIVE_VALUES +% 1 {
+        record(inout words, OP_ADD_IMMEDIATE, 0, addend, WORD_BITS);
+    }
+    let call = LIVE_VALUES +% 1;
+    record(inout words, OP_CALL, 0, 0, 0);
+    record(inout words, OP_ADD, 1, 2, WORD_BITS);
+    for next in 3..LIVE_VALUES +% 1 {
+        record(inout words, OP_ADD, call +% next -% 2, next, WORD_BITS);
+    }
+    record(inout words, OP_ADD, LIVE_VALUES *% 2, call, WORD_BITS);
+    let outcome = run(in words.as_slice(), CALLEE_ARGUMENT);
+    let mut expected = PROBE_RESULT;
+    for addend in 1..LIVE_VALUES +% 1 {
+        expected = expected +% CALLEE_ARGUMENT +% addend;
+    }
+    check(
+        inout report,
+        in "live-callee-saved-result",
+        outcome.result == expected && outcome.hits == 1,
+    );
+    check(inout report, in "live-callee-saved-unwinds", outcome.unwound && outcome.saved_r12);
+}
+
+/// `if x != 0 { return probe() }; x + probe()`: the epilogue of the early
+/// return does not change the rows of the code after it.
+fn early_return(inout report: ChunkSeq[u8]) eff [Ffi[Pages], Ffi[Probe]] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(5);
+    record(inout words, OP_BRANCH_ZERO, 0, 0, 0);
+    record(inout words, OP_CALL, 0, 0, 0);
+    record(inout words, OP_EARLY_RETURN, 2, 0, 1);
+    record(inout words, OP_CALL, 0, 0, 0);
+    record(inout words, OP_ADD, 0, 4, WORD_BITS);
+    let taken = run(in words.as_slice(), BRANCH_ARGUMENT);
+    let skipped = run(in words.as_slice(), 0);
+    check(
+        inout report,
+        in "live-early-return-results",
+        taken.result == PROBE_RESULT
+            && taken.hits == 1
+            && skipped.result == PROBE_RESULT
+            && skipped.hits == 1,
+    );
+    check(
+        inout report,
+        in "live-early-return-unwinds",
+        taken.unwound && skipped.unwound && taken.cfa_offset == skipped.cfa_offset,
+    );
+}
+
+pub fn checks(inout report: ChunkSeq[u8]) eff [Ffi[Pages], Ffi[Probe]] {
+    spill_across_a_call(inout report);
+    large_frames(inout report);
+    callee_saved(inout report);
+    early_return(inout report);
+}

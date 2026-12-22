@@ -38,7 +38,7 @@ pub use circuit::{
     read_kafka_output, run_cluster, run_cluster_with,
 };
 #[doc(hidden)]
-pub use circuit::{circuit_plan_rounds, kafka_encode_batch, kafka_wire_rounds};
+pub use circuit::{circuit_plan_rounds, kafka_encode_batch};
 pub use frontier::{Frontier, FrontierTicket, TicketError};
 
 /// Live allocations of the Vesper port's runtime, for leak tests
@@ -119,9 +119,8 @@ pub(crate) const SPLITMIX_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
 pub(crate) const SPLITMIX_SHIFT_1: u32 = 30;
 pub(crate) const SPLITMIX_SHIFT_2: u32 = 27;
 pub(crate) const SPLITMIX_SHIFT_3: u32 = 31;
-/// The 64-bit FNV-1a prime and offset basis.
+/// The 64-bit FNV-1a prime.
 pub(crate) const FNV_PRIME: u64 = 0x100_0000_01b3;
-pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// One SplitMix64 step from `z`: the cluster's bin and link-delay hash and
 /// the Kafka sink's output partitioner.

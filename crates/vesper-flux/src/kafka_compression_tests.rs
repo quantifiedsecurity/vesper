@@ -350,45 +350,50 @@ const FETCH_BYTES: i32 = 1 << 20;
 const LATEST_OFFSET: i64 = -1;
 const LENGTH_BYTES: usize = size_of::<i32>();
 
+// The (api key version, flexible reply header) of each request in the trace.
+const API_VERSIONS: (i64, bool) = (0, false);
+const CREATE_TOPICS: (i64, bool) = (4, false);
+const METADATA: (i64, bool) = (8, false);
+const PRODUCE: (i64, bool) = (8, false);
+const FETCH: (i64, bool) = (11, false);
+const LIST_OFFSETS: (i64, bool) = (5, false);
+const REPLAY_LEADER: i64 = 1;
+
 /// Rebuild each request from its input and decode the captured reply.
 fn exercise_broker(mut exchange: impl FnMut(&[u8]) -> Vec<u8>) {
-    use super::{KafkaRecord, api, codec, encode_records, version_of};
-    use crate::circuit::codec::Head;
+    use super::{KafkaRecord, codec, encode_records};
+    use crate::port::channel_binding as channel;
+    let cid = REPLAY_CLIENT.as_bytes();
+    let topic = REPLAY_TOPIC.as_bytes();
+    let partition = i64::from(REPLAY_PARTITION);
     let mut correlation = 0;
-    let mut call = |key, encode: &dyn Fn(&Head) -> super::KResult<Vec<u8>>| {
+    let mut call = |(version, flexible): (i64, bool), encode: &dyn Fn(i64, i64) -> Vec<u8>| {
         correlation += 1;
-        let (version, flexible) = version_of(key).unwrap();
-        let header = Head {
-            version,
-            corr: correlation,
-            cid: REPLAY_CLIENT,
-        };
-        let request = encode(&header).unwrap();
+        let request = encode(version, correlation);
         let response = exchange(&request);
-        let bytes = response[LENGTH_BYTES..].to_vec();
-        let actual = codec::response_body(bytes.clone(), correlation, flexible).unwrap();
-        assert_eq!(
-            actual,
-            codec::reference::response_body(bytes, correlation, flexible).unwrap()
-        );
-        actual
+        let mut body = response[LENGTH_BYTES..].to_vec();
+        let at = binding::kw_resp_header(&body, correlation, flexible).unwrap();
+        body.drain(..usize::try_from(at).unwrap());
+        body
     };
-    let versions = call(api::API_VERSIONS, &codec::api_versions_request);
-    assert_eq!(
-        codec::api_versions(&versions).unwrap(),
-        codec::reference::api_versions(&versions).unwrap()
-    );
-    let created = call(api::CREATE_TOPICS, &|h| {
-        codec::create_topic_request(h, REPLAY_TOPIC, 1)
+    let versions = call(API_VERSIONS, &|v, c| {
+        binding::kw_req_api_versions(v, c, cid).unwrap()
     });
-    codec::create_topic(&created, REPLAY_TOPIC).unwrap();
-    let metadata = call(api::METADATA, &|h| codec::metadata_request(h, REPLAY_TOPIC));
-    let leaders = codec::metadata(&metadata, REPLAY_TOPIC);
-    leaders.status.unwrap();
-    assert_eq!(leaders.leaders, [(REPLAY_PARTITION, 1)]);
-    let expected = codec::reference::metadata(&metadata, REPLAY_TOPIC);
-    assert_eq!(leaders.brokers, expected.brokers);
-    assert_eq!(leaders.leaders, expected.leaders);
+    assert!(!binding::kw_resp_api_versions(&versions).unwrap().is_empty());
+    let created = call(CREATE_TOPICS, &|v, c| {
+        binding::kw_req_create_topic(v, c, cid, topic, 1).unwrap()
+    });
+    binding::kw_resp_create_topic(&created).unwrap();
+    let metadata = call(METADATA, &|v, c| {
+        binding::kw_req_metadata(v, c, cid, topic).unwrap()
+    });
+    let mut routes = channel::routes_new();
+    channel::routes_refresh(&mut routes, topic, &metadata).unwrap();
+    assert_eq!(channel::routes_partitions(&routes, topic), 1);
+    assert_eq!(
+        channel::routes_leader(&routes, topic, partition),
+        Some(REPLAY_LEADER)
+    );
     for (index, codec) in CODECS.iter().enumerate() {
         let offset = index as i64;
         let record = KafkaRecord {
@@ -410,41 +415,39 @@ fn exercise_broker(mut exchange: impl FnMut(&[u8]) -> Vec<u8>) {
             -1,
         )
         .unwrap();
-        let produced = call(api::PRODUCE, &|h| {
-            codec::produce_request(h, None, REPLAY_TOPIC, REPLAY_PARTITION, &batch)
+        let produced = call(PRODUCE, &|v, c| {
+            binding::kw_req_produce(v, c, cid, false, b"", topic, partition, &batch).unwrap()
         });
         assert_eq!(
             codec::produce(&produced, REPLAY_TOPIC, REPLAY_PARTITION).unwrap(),
             offset
         );
-        let fetched = call(api::FETCH, &|h| {
-            codec::fetch_request(
-                h,
-                REPLAY_TOPIC,
-                REPLAY_PARTITION,
+        let fetched = call(FETCH, &|v, c| {
+            binding::kw_req_fetch(
+                v,
+                c,
+                cid,
+                topic,
+                partition,
                 offset,
-                FETCH_BYTES,
+                i64::from(FETCH_BYTES),
                 false,
             )
+            .unwrap()
         });
         let records =
             codec::fetch(&fetched, REPLAY_PARTITION, FETCH_BYTES as usize, false).unwrap();
         assert_eq!(records.records, [(offset, record)]);
-        let reference =
-            codec::reference::fetch(&fetched, REPLAY_PARTITION, FETCH_BYTES as usize, false)
-                .unwrap();
-        assert_eq!(reference.records, records.records);
-        assert_eq!(reference.high_watermark, records.high_watermark);
         // The one-partition Fetch v11 reply ends with the record set.
         assert!(fetched.ends_with(&payload));
         let compressed = &fetched[fetched.len() - payload.len()..];
         assert_eq!((codec.decode)(compressed, raw.len() as u64).unwrap(), raw);
     }
-    let latest = call(api::LIST_OFFSETS, &|h| {
-        codec::list_offsets_request(h, REPLAY_TOPIC, REPLAY_PARTITION, LATEST_OFFSET, false)
+    let latest = call(LIST_OFFSETS, &|v, c| {
+        binding::kw_req_list_offsets(v, c, cid, topic, partition, LATEST_OFFSET, false).unwrap()
     });
     assert_eq!(
-        codec::list_offsets(&latest, REPLAY_PARTITION).unwrap(),
+        binding::kw_resp_list_offsets(&latest, partition).unwrap()[1],
         CODECS.len() as i64
     );
 }

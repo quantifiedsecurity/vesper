@@ -373,12 +373,8 @@ impl KafkaGroupSource {
     fn join_and_place(&self) -> Result<(), Error> {
         let g = &self.group;
         let mut m = self.member.borrow_mut();
-        while self
-            .conn
-            .run(|c| c.retry(|c| c.join_group(&g.group_id, g.rebalance_timeout, &mut m.group)))?
-        {
-        }
-        self.conn.run(|c| c.sync_group(&g.group_id, &mut m.group))?;
+        while self.conn.run(|c| c.join_group(&mut m.group))? {}
+        self.conn.run(|c| c.sync_group(&mut m.group))?;
         let owned: Vec<usize> = m
             .group
             .as_ref()
@@ -446,10 +442,7 @@ impl KafkaGroupSource {
         if m.last_heartbeat.elapsed() < self.group.heartbeat_interval {
             return Ok(());
         }
-        let g = &self.group;
-        let r = self
-            .conn
-            .raw(|c: &mut Client| c.retry(|c| c.heartbeat(&g.group_id, &mut m.group)));
+        let r = self.conn.raw(|c: &mut Client| c.heartbeat(&mut m.group));
         m.last_heartbeat = Instant::now();
         r.map_err(|e| e.error())
     }
@@ -537,8 +530,7 @@ impl KafkaGroupSource {
     /// Leave the group (other members take the partitions at once).
     pub fn leave(&self) -> Result<(), Error> {
         let m = self.member.borrow();
-        self.conn
-            .run(|c| c.leave_group(&self.group.group_id, &m.group))
+        self.conn.run(|c| c.leave_group(&m.group))
     }
 
     fn remember(&self, epoch: u64, input: TickInput) {
