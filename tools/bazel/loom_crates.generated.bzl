@@ -73,6 +73,18 @@ LOOM_CRATES = {
             deps = ["//packages/vesper-std/hash:package"],
         ),
         struct(
+            name = "durable_package",
+            directory = "vesper/durable",
+            deps = [
+                "//crates/vesper-flux:engine_package",
+                "//crates/vesper-flux:port_package",
+                "//packages/vesper-cas-store:package",
+                "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/hash/sys:package",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
             name = "engine_package",
             directory = "vesper/engine",
             deps = [

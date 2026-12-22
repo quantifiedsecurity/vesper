@@ -1,0 +1,676 @@
+// Durable checkpoints give each recorded case of changes, checkpoints,
+// restores and damaged or altered store objects its recorded answer: the same
+// manifests, reports and restored state.
+
+use @vesper-std/fs::{
+    IoError,
+    create_dir_all,
+    exists,
+    process_id,
+    read_path,
+    remove_dir_all,
+    remove_file,
+    set_permissions,
+    write_path,
+};
+use @vesper/cas-store::{is_ok, store_open, store_put_blob};
+use @vesper/cas-store::store::{ID_BYTES, object_path};
+use @vesper/flux-codec-text::{digest, next_line, put_word, same};
+use @vesper/flux-durable::{
+    DurableCheckpointer,
+    DurableError,
+    durable_checkpoint,
+    durable_checkpointer,
+    durable_restore,
+};
+use @vesper/flux-engine::{
+    AT_LEAST,
+    CdcPolicy,
+    CheckpointLimits,
+    Circuit,
+    CircuitBuilder,
+    CircuitNode,
+    EQUAL,
+    Executor,
+    FluxError,
+    Limits,
+    SourceBinding,
+    ZSet,
+    ZSets,
+    bind_sources,
+    cdc_bind,
+    cdc_policy,
+    checkpoint,
+    circuit_builder,
+    equijoin,
+    executor,
+    filter,
+    finish,
+    ingest_cdc,
+    input,
+    map,
+    materialized,
+    next_source_lsn,
+    restore_checkpoint,
+    ticks,
+    union,
+    zset_len,
+};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+const MAX_STATUS: u64 = 255;
+const DECIMAL: u64 = 10;
+// The operator kinds of a case.
+const FILTER: u8 = 0;
+const MAP: u8 = 1;
+const UNION: u8 = 2;
+const INPUTS: u64 = 2;
+// The steps.
+const BATCH: u8 = 0;
+const SAVE: u8 = 1;
+const RESTORE: u8 = 2;
+const FRESH: u8 = 3;
+const DELETE: u8 = 4;
+const CORRUPT: u8 = 5;
+const ALTERED: u8 = 7;
+// The store's domain for manifests.
+const ARTIFACT: u8 = 3;
+// The answer's tags.
+const ACCEPTED: u8 = 0;
+const REFUSED: u8 = 1;
+// The builder's origin.
+const ORIGIN: u64 = 1;
+// Permission bits that let a stored object be altered.
+const WRITABLE: u32 = 420;
+// A replay that could not set up its store.
+const BROKEN: u64 = 254;
+// The codes of the durable refusals that are not the engine's.
+const BLOB_BYTES: u8 = 30;
+
+// The bytes of a case, read in order.
+struct Reader {
+    at: u64,
+}
+
+fn byte(in case: Slice[u8], inout r: Reader) -> u8 {
+    let value = case.try_get(r.at).unwrap_or(0);
+    r.at = r.at +% 1;
+    value
+}
+
+fn word(in case: Slice[u8], inout r: Reader) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..WORD_BYTES {
+        value = value *% BYTE_VALUES +% widen_u64(byte(in case, inout r));
+    }
+    value
+}
+
+fn read_limits(in case: Slice[u8], inout r: Reader) -> Limits {
+    let max_columns = word(in case, inout r);
+    let max_input_entries = word(in case, inout r);
+    let max_rows = word(in case, inout r);
+    let max_nodes = word(in case, inout r);
+    let max_depth = word(in case, inout r);
+    let max_work = word(in case, inout r);
+    let max_product = word(in case, inout r);
+    let max_output = word(in case, inout r);
+    Limits {
+        max_columns,
+        max_input_entries,
+        max_rows,
+        max_nodes,
+        max_depth,
+        max_work,
+        max_product,
+        max_output,
+    }
+}
+
+fn read_cells(in case: Slice[u8], inout r: Reader, count: u64) -> ChunkSeq[i64] {
+    let mut cells = ChunkSeq::new[i64]();
+    for i in 0..count {
+        cells.push(wrapping_i64(word(in case, inout r)));
+    }
+    cells
+}
+
+fn read_set(in case: Slice[u8], inout r: Reader) -> ZSet {
+    let width = word(in case, inout r);
+    let rows = word(in case, inout r);
+    let cells = read_cells(in case, inout r, rows *% (width +% 1));
+    ZSet { width, cells }
+}
+
+// The code of a refusal in the recorded answers.
+fn state_code(error: FluxError) -> u8 {
+    match error {
+        FluxError::WorkLimit => 1,
+        FluxError::RowLimit => 2,
+        FluxError::SumOverflow => 3,
+        FluxError::ProductLimit => 4,
+        FluxError::ColumnLimit => 5,
+        FluxError::EntryLimit => 6,
+        FluxError::NodeLimit => 7,
+        FluxError::DepthLimit => 8,
+        FluxError::DiffNodeLimit => 9,
+        FluxError::DiffDepthLimit => 10,
+        FluxError::OutputLimit => 11,
+        FluxError::SchemaMismatch => 12,
+        FluxError::InputMismatch => 13,
+        FluxError::UnknownNode => 14,
+        FluxError::SourceMode => 15,
+        FluxError::CdcPolicyBounds => 16,
+        FluxError::CdcPartitionUnordered => 17,
+        FluxError::CdcEmptyBatch => 18,
+        FluxError::CdcByteLimit => 19,
+        FluxError::CdcRecordLimit => 20,
+        FluxError::CdcHeaderTruncated => 21,
+        FluxError::CdcRowTruncated => 22,
+        FluxError::CdcUnknownPartition => 23,
+        FluxError::CdcSchemaId => 24,
+        FluxError::CdcReservedFlags => 25,
+        FluxError::CdcBadWeight => 26,
+        FluxError::CdcSourceOffset => 27,
+        FluxError::ImageConfig => 28,
+        FluxError::ImageGraph => 29,
+        FluxError::ImageByteLimit => 30,
+        FluxError::ImageTruncated => 31,
+        FluxError::ImageChecksum => 32,
+        FluxError::ImageVersion => 33,
+        FluxError::ImageIdentity => 34,
+        FluxError::ImageSourceTag => 35,
+        FluxError::ImageSourceLimit => 36,
+        FluxError::ImageSourcePolicy => 37,
+        FluxError::ImageWeightPolicy => 38,
+        FluxError::ImageNodeCount => 39,
+        FluxError::ImageRowSchema => 40,
+        FluxError::ImageStateLimit => 41,
+        FluxError::ImageNoncanonical => 42,
+        FluxError::ImageTrailing => 43,
+        FluxError::ImageOffsetCount => 44,
+        FluxError::ImageOffsetRegression => 45,
+        FluxError::ImageOffsetTicks => 46,
+        FluxError::ImageInitialState => 47,
+        FluxError::ImageNodeSchema => 48,
+        FluxError::ImageInconsistent => 49,
+    }
+}
+
+fn code(error: DurableError) -> u8 {
+    match error {
+        DurableError::DurableState(state) => state_code(state),
+        DurableError::DurableCorruptObject => 60,
+        DurableError::DurableMissingObject => 61,
+        DurableError::DurableWrongObjectKind => 62,
+        DurableError::DurableDigestMismatch => 63,
+        DurableError::DurableStoreIo => 64,
+        DurableError::DurableStoreFailed => 65,
+        DurableError::DurableBlobByteLimit => BLOB_BYTES,
+        DurableError::DurableManifestVersion => 66,
+        DurableError::DurableBatchVersion => 67,
+        DurableError::DurableBatchIdentity => 68,
+        DurableError::DurableBatchHeader => 69,
+        DurableError::DurableSpineLevels => 70,
+        DurableError::DurableSpineRanges => 71,
+        DurableError::DurableBatchRows => 72,
+        DurableError::DurableNamedTwice => 73,
+        DurableError::DurableParentTag => 74,
+        DurableError::DurableSpineRowCount => 75,
+        DurableError::DurableChangedWithoutTicks => 76,
+    }
+}
+
+fn put_refusal(inout r#out: ChunkSeq[u8], error: FluxError) {
+    r#out.push(REFUSED);
+    r#out.push(state_code(error));
+}
+
+fn refusal(error: FluxError) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put_refusal(inout r#out, error);
+    r#out
+}
+
+fn durable_refusal(error: DurableError) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(REFUSED);
+    r#out.push(code(error));
+    r#out
+}
+
+fn accepted() -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(ACCEPTED);
+    r#out
+}
+
+fn put_set(inout r#out: ChunkSeq[u8], in set: ZSet) {
+    put_word(inout r#out, set.width);
+    put_word(inout r#out, zset_len(in set));
+    for i in 0..set.cells.len() {
+        put_word(inout r#out, wrapping_u64(set.cells.as_slice().try_get(i).unwrap_or(0)));
+    }
+}
+
+fn read_bytes(in case: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
+    let length = word(in case, inout r);
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    for i in 0..length {
+        bytes.push(byte(in case, inout r));
+    }
+    bytes
+}
+
+fn read_exact(in case: Slice[u8], inout r: Reader, length: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    for i in 0..length {
+        bytes.push(byte(in case, inout r));
+    }
+    bytes
+}
+
+// Add the case's two inputs and operators to `b`.
+fn build(in case: Slice[u8], inout r: Reader, inout b: CircuitBuilder) eff [Fail[FluxError]] {
+    let mut widths = ChunkSeq::new[u64]();
+    for i in 0..INPUTS {
+        let width = word(in case, inout r);
+        input(inout b, width);
+        widths.push(width);
+    }
+    let count = word(in case, inout r);
+    for n in 0..count {
+        let kind = byte(in case, inout r);
+        let x = word(in case, inout r);
+        let wx = widths.as_slice().try_get(x).unwrap_or(0);
+        let first = CircuitNode { origin: ORIGIN, index: x };
+        let width = if kind == FILTER {
+            let at_least = word(in case, inout r);
+            let column = word(in case, inout r);
+            let value = wrapping_i64(word(in case, inout r));
+            let predicate = if at_least == 1 { AT_LEAST } else { EQUAL };
+            filter(inout b, first, predicate, column, value);
+            wx
+        } else if kind == MAP {
+            let fields = word(in case, inout r);
+            let cells = read_cells(in case, inout r, fields +% fields);
+            map(inout b, first, in cells.as_slice());
+            fields
+        } else if kind == UNION {
+            let y = word(in case, inout r);
+            union(inout b, first, CircuitNode { origin: ORIGIN, index: y });
+            wx
+        } else {
+            let y = word(in case, inout r);
+            let ka = word(in case, inout r);
+            let kb = word(in case, inout r);
+            equijoin(inout b, first, CircuitNode { origin: ORIGIN, index: y }, ka, kb);
+            wx +% widths.as_slice().try_get(y).unwrap_or(0)
+        };
+        widths.push(width);
+    }
+}
+
+// The circuit of the case, from `at`.
+fn circuit(in case: Slice[u8], at: u64) -> Circuit eff [Fail[FluxError]] {
+    let mut r = Reader { at };
+    let limits = read_limits(in case, inout r);
+    let mut b = circuit_builder(ORIGIN, limits);
+    build(in case, inout r, inout b);
+    let output = word(in case, inout r);
+    finish(in b, CircuitNode { origin: ORIGIN, index: output })
+}
+
+// Move past the circuit of a case.
+fn skip_circuit(in case: Slice[u8], inout r: Reader) eff [Fail[FluxError]] {
+    let limits = read_limits(in case, inout r);
+    let mut b = circuit_builder(ORIGIN, limits);
+    build(in case, inout r, inout b);
+    word(in case, inout r);
+}
+
+fn read_policy(in case: Slice[u8], inout r: Reader) -> CdcPolicy {
+    let max_batch_bytes = word(in case, inout r);
+    let max_records = word(in case, inout r);
+    let mut policy = cdc_policy(max_batch_bytes, max_records);
+    let count = word(in case, inout r);
+    for i in 0..count {
+        let partition = word(in case, inout r);
+        let schema = word(in case, inout r);
+        let input = word(in case, inout r);
+        let first_lsn = word(in case, inout r);
+        let weights = word(in case, inout r);
+        cdc_bind(
+            inout policy,
+            SourceBinding {
+                partition_id: wrapping_u32(partition),
+                schema_id: wrapping_u16(schema),
+                input,
+                first_lsn,
+                weights,
+            },
+        );
+    }
+    policy
+}
+
+fn read_checkpoint_limits(in case: Slice[u8], inout r: Reader) -> CheckpointLimits {
+    let max_bytes = word(in case, inout r);
+    let max_total_rows = word(in case, inout r);
+    let max_total_cells = word(in case, inout r);
+    let max_nodes = word(in case, inout r);
+    let max_sources = word(in case, inout r);
+    let max_work = word(in case, inout r);
+    CheckpointLimits {
+        max_bytes,
+        max_total_rows,
+        max_total_cells,
+        max_nodes,
+        max_sources,
+        max_work,
+    }
+}
+
+// The tick count, the output integral and each partition's next offset.
+fn put_state(inout r#out: ChunkSeq[u8], in e: Executor, partitions: u64) {
+    put_word(inout r#out, ticks(in e));
+    let output = materialized(in e);
+    put_set(inout r#out, in output);
+    for i in 0..partitions {
+        let partition = wrapping_u32(i);
+        match next_source_lsn(in e, partition) {
+            Option::Some(next) => {
+                r#out.push(1);
+                put_word(inout r#out, next);
+            },
+            Option::None => r#out.push(0),
+        }
+    }
+}
+
+fn ingested(inout e: Executor, in bytes: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    handle Fail[FluxError] in {
+        let result = ingest_cdc(inout e, in bytes);
+        let mut r#out = accepted();
+        put_set(inout r#out, in result.delta);
+        put_word(inout r#out, result.records);
+        put_word(inout r#out, wrapping_u64(result.max_event_ts_ms));
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn saved(
+    inout c: DurableCheckpointer,
+    inout e: Executor,
+    in root: Slice[u8],
+    limits: CheckpointLimits,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    handle Fail[DurableError] in {
+        let report = durable_checkpoint(inout c, inout e, in root, false, limits);
+        let mut r#out = accepted();
+        r#out.extend(in report.manifest.as_slice());
+        put_word(inout r#out, report.ticks);
+        put_word(inout r#out, report.written);
+        put_word(inout r#out, report.reused);
+        put_word(inout r#out, report.merged);
+        put_word(inout r#out, report.rows_written);
+        put_word(inout r#out, report.bytes);
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => durable_refusal(error),
+    }
+}
+
+// A digest word as the eight bytes it was read from.
+fn push_le(inout r#out: ChunkSeq[u8], word: u64) {
+    for k in 0..WORD_BYTES {
+        r#out.push(wrapping_u8(wrapping_shr_u64(word, k *% WORD_BYTES) & 255));
+    }
+}
+
+fn restored(
+    inout c: DurableCheckpointer,
+    inout e: Executor,
+    in root: Slice[u8],
+    in manifest: Slice[u8],
+    limits: CheckpointLimits,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[Blake3]] {
+    handle Fail[DurableError] in {
+        let done = durable_restore(inout c, inout e, in root, in manifest, limits);
+        let mut r#out = accepted();
+        r#out.extend(in done.manifest.as_slice());
+        put_word(inout r#out, done.ticks);
+        r#out.extend(in done.parent.as_slice());
+        let spines = done.spines.as_slice();
+        let mut at: u64 = 0;
+        while at < spines.len() {
+            let batches = spines.try_get(at).unwrap_or(0);
+            put_word(inout r#out, batches);
+            at = at +% 1;
+            for k in 0..batches *% 4 {
+                push_le(inout r#out, spines.try_get(at +% k).unwrap_or(0));
+            }
+            at = at +% batches *% 4;
+        }
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => durable_refusal(error),
+    }
+}
+
+// The path of the store object `id`.
+fn path_of(in root: Slice[u8], in id: Slice[u8]) -> String {
+    let path = object_path(in root, in id);
+    match String::from_utf8(in path.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+// Delete or alter the object a step names.
+fn damage(kind: u8, in case: Slice[u8], inout r: Reader, in root: Slice[u8])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let id = read_exact(in case, inout r, ID_BYTES);
+    let path = path_of(in root, in id.as_slice());
+    if kind == DELETE {
+        remove_file(path.as_str());
+    } else {
+        let at = word(in case, inout r);
+        let mut bytes = read_path(in path.as_str().as_bytes());
+        let value = bytes.as_slice().try_get(at).unwrap_or(0);
+        bytes.try_set(at, value ^ 1);
+        set_permissions(path.as_str(), WRITABLE);
+        write_path(in path.as_str().as_bytes(), in bytes.as_slice());
+    }
+}
+
+fn damaged(kind: u8, in case: Slice[u8], inout r: Reader, in root: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        damage(kind, in case, inout r, in root);
+        accepted()
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// A plain image round trip, which starts a new state history.
+fn round_trip(inout e: Executor, limits: CheckpointLimits) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    handle Fail[FluxError] in {
+        let image = checkpoint(in e, limits);
+        restore_checkpoint(inout e, in image.as_slice(), limits);
+        accepted()
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// Everything that happens to one case, with its store at `root`.
+fn trace_of(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[FluxError]] {
+    let mut r = Reader { at: 0 };
+    let circuit_at = r.at;
+    skip_circuit(in case, inout r);
+    let policy = read_policy(in case, inout r);
+    let limits = read_checkpoint_limits(in case, inout r);
+    let partitions = word(in case, inout r);
+    let steps = word(in case, inout r);
+    let first = circuit(in case, circuit_at);
+    let mut exec = executor(sink first);
+    bind_sources(inout exec, in policy);
+    let mut c = durable_checkpointer();
+    let mut trace = ChunkSeq::new[u8]();
+    for i in 0..steps {
+        let kind = byte(in case, inout r);
+        let answer = if kind == BATCH {
+            let bytes = read_bytes(in case, inout r);
+            let mut result = ingested(inout exec, in bytes.as_slice());
+            if result.try_get(0).unwrap_or(0) == ACCEPTED {
+                result.truncate(1);
+            }
+            result
+        } else if kind == SAVE {
+            saved(inout c, inout exec, in root, limits)
+        } else if kind == RESTORE || kind == ALTERED {
+            if kind == ALTERED {
+                let blob = read_bytes(in case, inout r);
+                let _stored = store_put_blob(in root, false, ARTIFACT, in blob.as_slice());
+            }
+            let id = read_exact(in case, inout r, ID_BYTES);
+            restored(inout c, inout exec, in root, in id.as_slice(), limits)
+        } else if kind == FRESH {
+            if byte(in case, inout r) == 1 {
+                c = durable_checkpointer();
+            }
+            let again = circuit(in case, circuit_at);
+            exec = executor(sink again);
+            bind_sources(inout exec, in policy);
+            accepted()
+        } else if kind == DELETE || kind == CORRUPT {
+            damaged(kind, in case, inout r, in root)
+        } else {
+            round_trip(inout exec, limits)
+        };
+        trace.extend(in answer.as_slice());
+        put_state(inout trace, in exec, partitions);
+    }
+    trace
+}
+
+fn answer(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    handle Fail[FluxError] in {
+        let trace = trace_of(in case, in root);
+        digest(in trace.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// An empty store at `path`, and its canonical root.
+fn fresh_store(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Fail[IoError]] {
+    if exists(path) {
+        remove_dir_all(path);
+    }
+    create_dir_all(path);
+    let reply = store_open(in path.as_bytes(), false);
+    let mut root = ChunkSeq::new[u8]();
+    if is_ok(in reply.as_slice()) {
+        root.extend(in reply.as_slice()[0..(reply.len() -% 1)]);
+    }
+    root
+}
+
+fn prepared(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+    handle Fail[IoError] in {
+        fresh_store(path)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn discard(in path: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(path)
+    } with {
+        return value => value,
+        raise(_, _) => {},
+    }
+}
+
+// The number of the first case answered differently, or zero.
+fn replay(in path: Str, in text: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut at: u64 = 0;
+    let mut case_number: u64 = 0;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        case_number = case_number +% 1;
+        let case = next_line(in text, inout at);
+        let expected = next_line(in text, inout at);
+        let root = prepared(path);
+        if root.is_empty() {
+            return BROKEN;
+        }
+        let got = answer(in case.as_slice(), in root.as_slice());
+        if !same(in got.as_slice(), in expected.as_slice()) {
+            return case_number;
+        }
+    }
+    discard(path);
+    0
+}
+
+fn push_decimal(inout bytes: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    loop {
+        digits.push(b'0' +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        bytes.push(digits.try_get(k).unwrap_or(0));
+    }
+}
+
+// The exit status of the first mismatch: its case number, capped so that it
+// never wraps to a passing zero. The store is a directory of this process.
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in "/tmp/flux-durable-replay-".as_bytes());
+    push_decimal(inout name, widen_u64(process_id()));
+    let failed = match String::from_utf8(in name.as_slice()) {
+        Option::Some(path) => {
+            let recorded = include_str("data/durable.golden").as_bytes();
+            let folded = include_str("data/fold.golden").as_bytes();
+            let first = replay(path.as_str(), in recorded);
+            if first != 0 {
+                first
+            } else {
+                replay(path.as_str(), in folded)
+            }
+        },
+        Option::None => BROKEN,
+    };
+    if failed > MAX_STATUS {
+        MAX_STATUS
+    } else {
+        failed
+    }
+}

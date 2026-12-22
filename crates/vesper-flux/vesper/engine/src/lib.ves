@@ -834,15 +834,29 @@ pub struct Executor {
     prior: ZSets,
     ticks: u64,
     source: ChunkSeq[u64],
+    // Per node, the ticks that changed its integral.
+    versions: ChunkSeq[u64],
+    // What an incremental checkpointer last wrote of this state history, or
+    // empty. A restore of an image starts a new history.
+    stamp: ChunkSeq[u8],
 }
 
 pub fn executor(sink c: Circuit) -> Executor {
     let mut prior = zsets_new();
     let none = ChunkSeq::new[i64]();
+    let mut versions = ChunkSeq::new[u64]();
     for node in 0..node_count(in c) {
         append(inout prior, item(in c.widths.as_slice(), node), in none.as_slice());
+        versions.push(0);
     }
-    Executor { circuit: c, prior, ticks: 0, source: ChunkSeq::new[u64]() }
+    Executor {
+        circuit: c,
+        prior,
+        ticks: 0,
+        source: ChunkSeq::new[u64](),
+        versions,
+        stamp: ChunkSeq::new[u8](),
+    }
 }
 
 pub fn ticks(in e: Executor) -> u64 {
@@ -955,6 +969,12 @@ fn advance(inout e: Executor, in deltas: ZSets) -> ZSet eff [Fail[FluxError]] {
     let r#out = output_of(width_of(in values, change), in cells.as_slice(), limits);
     if rows_of(in next, output) > limits.max_output {
         Fail::raise(FluxError::OutputLimit);
+    }
+    for node in 0..node_count(in e.circuit) {
+        if rows_of(in values, item(in e.circuit.plan.as_slice(), node)) > 0 {
+            let version = item(in e.versions.as_slice(), node);
+            e.versions.try_set(node, version +% 1);
+        }
     }
     e.prior = next;
     e.ticks = e.ticks +% 1;
@@ -1722,4 +1742,125 @@ pub fn restore_checkpoint(inout e: Executor, in image: Slice[u8], limits: Checkp
     e.prior = prior;
     e.ticks = ticks;
     e.source = source;
+    e.stamp = ChunkSeq::new[u8]();
+}
+
+// ---------------------------------------------------------------------
+// state access for incremental checkpointers (@vesper/flux-durable). They
+// check what they read back with the same checks as `restore_checkpoint`.
+
+// The work a checkpoint or restore of `e` may charge, after checking
+// `limits`.
+pub fn checkpoint_budget(in e: Executor, limits: CheckpointLimits) -> u64 eff [Fail[FluxError]] {
+    check_limits(limits);
+    smaller(limits.max_work, e.circuit.limits.max_work)
+}
+
+// The identity digest of the executor's circuit and policy.
+pub fn checkpoint_identity(
+    in e: Executor,
+    limits: CheckpointLimits,
+    inout budget: u64,
+) -> ChunkSeq[u8] eff [Ffi[Blake3], Fail[FluxError]] {
+    identity(in e.circuit, in e.source.as_slice(), limits, inout budget)
+}
+
+// Check the live state as `checkpoint` does.
+pub fn check_state(in e: Executor, limits: CheckpointLimits, inout budget: u64)
+    eff [Fail[FluxError]] {
+    validate_state(
+        in e.circuit,
+        in e.prior,
+        e.ticks,
+        in e.source.as_slice(),
+        limits,
+        inout budget,
+    );
+}
+
+pub fn circuit_limits(in e: Executor) -> Limits {
+    e.circuit.limits
+}
+
+pub fn node_widths(in e: Executor) -> ChunkSeq[u64] {
+    words_of(in e.circuit.widths.as_slice())
+}
+
+// Every node's integral, in node order.
+pub fn integrals(in e: Executor) -> ZSets {
+    let mut sets = zsets_new();
+    for node in 0..zsets_count(in e.prior) {
+        let set = zsets_get(in e.prior, node);
+        zsets_push(inout sets, in set);
+    }
+    sets
+}
+
+pub fn node_versions(in e: Executor) -> ChunkSeq[u64] {
+    words_of(in e.versions.as_slice())
+}
+
+// The bound source as a checkpoint image holds it, or nothing.
+pub fn source_words(in e: Executor) -> ChunkSeq[u64] {
+    words_of(in e.source.as_slice())
+}
+
+pub fn state_stamp(in e: Executor) -> ChunkSeq[u8] {
+    let mut stamp = ChunkSeq::new[u8]();
+    stamp.extend(in e.stamp.as_slice());
+    stamp
+}
+
+pub fn set_state_stamp(inout e: Executor, in stamp: Slice[u8]) {
+    e.stamp = ChunkSeq::new[u8]();
+    e.stamp.extend(in stamp);
+}
+
+// The source words of a checked manifest's head (cursor, ticks, source tag
+// and a bound source), with its policy checked against the circuit.
+pub fn head_source(in e: Executor, in head: Slice[u64]) -> ChunkSeq[u64] eff [Fail[FluxError]] {
+    let mut source = ChunkSeq::new[u64]();
+    if item(in head, HEAD_TAG) != SOURCE_NONE {
+        let after_head = HEAD_SOURCE;
+        source.extend(in head[after_head..head.len()]);
+        let bindings = SOURCE_BINDINGS;
+        check_policy(
+            in e.circuit,
+            item(in source.as_slice(), SOURCE_MAX_BYTES),
+            item(in source.as_slice(), SOURCE_MAX_RECORDS),
+            in source.as_slice()[bindings..source.len()],
+            BINDING_WORDS,
+        );
+    }
+    source
+}
+
+// Whether the source's policy is the executor's.
+pub fn require_policy(in e: Executor, in source: Slice[u64]) eff [Fail[FluxError]] {
+    if !same_policy(in source, in e.source.as_slice()) {
+        Fail::raise(FluxError::ImageSourcePolicy);
+    }
+}
+
+// Replace the state with a restored one, after checking its totals and that
+// every derived integral follows from its operands. On an error nothing
+// changes.
+pub fn install_state(
+    inout e: Executor,
+    in prior: ZSets,
+    ticks: u64,
+    in source: Slice[u64],
+    limits: CheckpointLimits,
+    inout budget: u64,
+) eff [Fail[FluxError]] {
+    validate_state(in e.circuit, in prior, ticks, in source, limits, inout budget);
+    let mut kept = zsets_new();
+    for node in 0..zsets_count(in prior) {
+        let set = zsets_get(in prior, node);
+        zsets_push(inout kept, in set);
+    }
+    e.prior = kept;
+    e.ticks = ticks;
+    e.source = words_of(in source);
+    e.stamp = ChunkSeq::new[u8]();
 }

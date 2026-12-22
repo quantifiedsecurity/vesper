@@ -1,0 +1,1024 @@
+// @vesper/flux-durable: durable, incremental checkpoints of a Flux executor in
+// a content-addressed store (@vesper/cas-store), with every node's integral
+// kept as an LSM spine of immutable batches.
+//
+// A checkpoint is one manifest blob plus, per circuit node, an ordered spine
+// of batch blobs whose Z-set sum is that node's integral. Each batch covers a
+// half-open tick range; the ranges of one spine are disjoint and increasing. A
+// checkpoint appends one batch holding the change of a node's integral since
+// the previous checkpoint of the same state history, then merges the two
+// newest batches while the older is at most twice the newer's size or the
+// spine holds too many. An unchanged spine is referenced again, never
+// rewritten.
+//
+// A restore checks every blob the store gives back (the store rehashes it),
+// each blob's magic, version and circuit identity, each batch's node, width,
+// tick range and row count against the manifest, and that the restored
+// integrals are a consistent state of the circuit, before it changes the
+// executor. A hash proves what the bytes are, not who wrote them. The
+// checkpointer keeps a copy of the integrals it last wrote, to find what
+// changed.
+
+use @vesper-std/fs::{IoError, not_found, symlink_metadata_path};
+use @vesper-std/hash-sys::hash;
+use @vesper-std/hash::blake3::Digest;
+use @vesper/cas-store::{is_ok, store_contains, store_put_blob, store_read};
+use @vesper/cas-store::store::{ID_BYTES, object_path};
+use @vesper/flux::{
+    CpErr,
+    ZErr,
+    dur_accumulate,
+    dur_batch,
+    dur_batch_read,
+    dur_fold_node,
+    dur_head,
+    dur_manifest,
+    dur_merge_tail,
+    dur_nodes,
+    zacc_finish,
+    zacc_new,
+};
+use @vesper/flux-engine::{
+    CheckpointLimits,
+    Executor,
+    FluxError,
+    Limits,
+    ZSet,
+    ZSets,
+    check_state,
+    checkpoint_budget,
+    checkpoint_identity,
+    circuit_limits,
+    head_source,
+    install_state,
+    integrals,
+    node_versions,
+    node_widths,
+    require_policy,
+    set_state_stamp,
+    source_words,
+    state_stamp,
+    ticks,
+    zset_len,
+    zsets_count,
+    zsets_get,
+    zsets_new,
+    zsets_push,
+};
+
+// The most batches one node's spine holds after a checkpoint is the merge
+// rule's (`dur_merge_tail`); it merges the newest pair.
+const MERGE_BATCHES: u64 = 2;
+// A blob's object id: its domain (artifact) and kind (blob) tags, then the
+// digest.
+const DOMAIN_ARTIFACT: u8 = 3;
+const KIND_BLOB: u8 = 1;
+const DIGEST_AT: u64 = 2;
+const DIGEST_WORDS: u64 = 4;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// The store's reply codes that name what is wrong with an object.
+const E_CORRUPT: u8 = 2;
+const E_DIGEST_MISMATCH: u8 = 3;
+const E_SIZE_MISMATCH: u8 = 4;
+const E_NOT_FOUND: u8 = 5;
+const E_WRONG_KIND: u8 = 6;
+const E_DOMAIN_MISMATCH: u8 = 7;
+const E_IO: u8 = 1;
+
+// The words of one batch of a spine: its digest, the ticks it covers and its
+// rows. A manifest's spines are, per node, a batch count then the batches.
+const BATCH_LO: u64 = 4;
+const BATCH_HI: u64 = 5;
+const BATCH_ROWS: u64 = 6;
+const BATCH_WORDS: u64 = 7;
+// The manifest nodes as `dur_nodes` returns them: per node its width, rows and
+// batch count, then the batches; then the parent tag and, when present, the
+// parent's digest words.
+const NODE_WIDTH: u64 = 0;
+const NODE_ROWS: u64 = 1;
+const NODE_BATCHES: u64 = 2;
+const NODE_WORDS: u64 = 3;
+const PARENT_PRESENT: u64 = 1;
+// The head `dur_head` returns: the cursor after it, the ticks and the source.
+const HEAD_CURSOR: u64 = 0;
+const HEAD_TICKS: u64 = 1;
+
+pub copy enum DurableError {
+    // The engine refused the state, the limits or the policy.
+    DurableState(FluxError),
+    DurableCorruptObject,
+    DurableMissingObject,
+    DurableWrongObjectKind,
+    DurableDigestMismatch,
+    DurableStoreIo,
+    DurableStoreFailed,
+    DurableBlobByteLimit,
+    DurableManifestVersion,
+    DurableBatchVersion,
+    DurableBatchIdentity,
+    DurableBatchHeader,
+    DurableSpineLevels,
+    DurableSpineRanges,
+    DurableBatchRows,
+    DurableNamedTwice,
+    DurableParentTag,
+    DurableSpineRowCount,
+    DurableChangedWithoutTicks,
+}
+
+// What one checkpoint wrote.
+pub struct DurableReport {
+    // The manifest's object id, the handle of a restore.
+    pub manifest: ChunkSeq[u8],
+    pub ticks: u64,
+    // Batches written (appended and merged), batches referenced unchanged from
+    // the previous checkpoint, merges, and rows written.
+    pub written: u64,
+    pub reused: u64,
+    pub merged: u64,
+    pub rows_written: u64,
+    // Bytes of the manifest and written batches, deduplicated ones included.
+    pub bytes: u64,
+}
+
+// What one restore read.
+pub struct DurableRestore {
+    pub manifest: ChunkSeq[u8],
+    pub ticks: u64,
+    // The manifest this one was derived from, or empty.
+    pub parent: ChunkSeq[u8],
+    // Per node, its batch count then its batches' digest words, oldest first.
+    pub spines: ChunkSeq[u64],
+}
+
+// What a checkpointer last wrote or restored: empty until then.
+pub struct DurableCheckpointer {
+    root: ChunkSeq[u8],
+    fingerprint: ChunkSeq[u8],
+    versions: ChunkSeq[u64],
+    // Every node's spine, one after another, and where each ends.
+    spines: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    base: ZSets,
+    manifest: ChunkSeq[u8],
+}
+
+pub fn durable_checkpointer() -> DurableCheckpointer {
+    DurableCheckpointer {
+        root: ChunkSeq::new[u8](),
+        fingerprint: ChunkSeq::new[u8](),
+        versions: ChunkSeq::new[u64](),
+        spines: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        base: zsets_new(),
+        manifest: ChunkSeq::new[u8](),
+    }
+}
+
+// The manifest last written or restored through this value, or nothing.
+pub fn last_manifest(in c: DurableCheckpointer) -> ChunkSeq[u8] {
+    bytes_of(in c.manifest.as_slice())
+}
+
+fn item(in words: Slice[u64], index: u64) -> u64 {
+    words.try_get(index).unwrap_or(0)
+}
+
+fn bytes_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](bytes.len());
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn words_of(in words: Slice[u64]) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](words.len());
+    r#out.extend(in words);
+    r#out
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The engine's work charge and refusals.
+fn batch_error(error: CpErr) -> DurableError {
+    match error {
+        CpErr::Work => DurableError::DurableState(FluxError::WorkLimit),
+        CpErr::Overflow => DurableError::DurableState(FluxError::SumOverflow),
+        CpErr::Bytes => DurableError::DurableBlobByteLimit,
+        CpErr::Truncated => DurableError::DurableState(FluxError::ImageTruncated),
+        CpErr::Checksum => DurableError::DurableState(FluxError::ImageChecksum),
+        CpErr::Version => DurableError::DurableState(FluxError::ImageVersion),
+        CpErr::Identity => DurableError::DurableState(FluxError::ImageIdentity),
+        CpErr::SourceTag => DurableError::DurableState(FluxError::ImageSourceTag),
+        CpErr::Sources => DurableError::DurableState(FluxError::ImageSourceLimit),
+        CpErr::WeightPolicy => DurableError::DurableState(FluxError::ImageWeightPolicy),
+        CpErr::NodeCount => DurableError::DurableState(FluxError::ImageNodeCount),
+        CpErr::RowSchema => DurableError::DurableState(FluxError::ImageRowSchema),
+        CpErr::State => DurableError::DurableState(FluxError::ImageStateLimit),
+        CpErr::Noncanonical => DurableError::DurableState(FluxError::ImageNoncanonical),
+        CpErr::Trailing => DurableError::DurableState(FluxError::ImageTrailing),
+        CpErr::ManifestVersion => DurableError::DurableManifestVersion,
+        CpErr::BatchVersion => DurableError::DurableBatchVersion,
+        CpErr::BatchIdentity => DurableError::DurableBatchIdentity,
+        CpErr::BatchHeader => DurableError::DurableBatchHeader,
+        CpErr::SpineLevels => DurableError::DurableSpineLevels,
+        CpErr::SpineRanges => DurableError::DurableSpineRanges,
+        CpErr::BatchRows => DurableError::DurableBatchRows,
+        CpErr::NamedTwice => DurableError::DurableNamedTwice,
+        CpErr::ParentTag => DurableError::DurableParentTag,
+        CpErr::OffsetCount => DurableError::DurableState(FluxError::ImageOffsetCount),
+        CpErr::OffsetRegression => DurableError::DurableState(FluxError::ImageOffsetRegression),
+        CpErr::OffsetTickCount => DurableError::DurableState(FluxError::ImageOffsetTicks),
+    }
+}
+
+fn sum_error(error: ZErr) -> DurableError {
+    match error {
+        ZErr::Work => DurableError::DurableState(FluxError::WorkLimit),
+        ZErr::Rows => DurableError::DurableState(FluxError::RowLimit),
+        ZErr::Overflow => DurableError::DurableState(FluxError::SumOverflow),
+        ZErr::Product => DurableError::DurableState(FluxError::ProductLimit),
+        ZErr::Columns => DurableError::DurableState(FluxError::ColumnLimit),
+        ZErr::InputEntries => DurableError::DurableState(FluxError::EntryLimit),
+    }
+}
+
+// Why the store refused: the reply's last byte.
+fn store_error(in reply: Slice[u8]) -> DurableError {
+    let code = reply.try_get(reply.len() -% 1).unwrap_or(0);
+    if code == E_CORRUPT || code == E_SIZE_MISMATCH {
+        DurableError::DurableCorruptObject
+    } else if code == E_NOT_FOUND {
+        DurableError::DurableMissingObject
+    } else if code == E_WRONG_KIND || code == E_DOMAIN_MISMATCH {
+        DurableError::DurableWrongObjectKind
+    } else if code == E_DIGEST_MISMATCH {
+        DurableError::DurableDigestMismatch
+    } else if code == E_IO {
+        DurableError::DurableStoreIo
+    } else {
+        DurableError::DurableStoreFailed
+    }
+}
+
+// The object id of an artifact blob of these digest words.
+fn blob_id(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let mut id = ChunkSeq::with_capacity[u8](ID_BYTES);
+    id.push(DOMAIN_ARTIFACT);
+    id.push(KIND_BLOB);
+    for w in 0..DIGEST_WORDS {
+        let word = item(in words, w);
+        for k in 0..WORD_BYTES {
+            id.push(wrapping_u8(wrapping_shr_u64(word, k *% BYTE_BITS) & 255));
+        }
+    }
+    id
+}
+
+// The digest words of an object id.
+fn push_digest(inout words: ChunkSeq[u64], in id: Slice[u8]) {
+    for w in 0..DIGEST_WORDS {
+        let mut word: u64 = 0;
+        for k in 0..WORD_BYTES {
+            let byte = widen_u64(id.try_get(DIGEST_AT +% w *% WORD_BYTES +% k).unwrap_or(0));
+            word = word | wrapping_shl_u64(byte, k *% BYTE_BITS);
+        }
+        words.push(word);
+    }
+}
+
+fn digest_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let mut id = ChunkSeq::with_capacity[u8](ID_BYTES);
+    id.push(DOMAIN_ARTIFACT);
+    id.push(KIND_BLOB);
+    id.extend(in bytes);
+    let mut words = ChunkSeq::new[u64]();
+    push_digest(inout words, in id.as_slice());
+    words
+}
+
+// The size on disk of an object, which must be there.
+fn object_size(in root: Slice[u8], in id: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[DurableError]] {
+    let path = object_path(in root, in id);
+    handle Fail[IoError] in {
+        symlink_metadata_path(in path.as_slice()).size
+    } with {
+        return value => value,
+        raise(error, _) => {
+            if error.kind == not_found() {
+                Fail::raise(DurableError::DurableMissingObject);
+            }
+            Fail::raise(DurableError::DurableStoreIo)
+        },
+    }
+}
+
+// An artifact blob, hash checked by the store, of at most `max_bytes`.
+fn read_blob(in root: Slice[u8], in id: Slice[u8], max_bytes: u64) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[DurableError]] {
+    if object_size(in root, in id) > max_bytes {
+        Fail::raise(DurableError::DurableBlobByteLimit);
+    }
+    let reply = store_read(in root, in id, KIND_BLOB);
+    if !is_ok(in reply.as_slice()) {
+        Fail::raise(store_error(in reply.as_slice()));
+    }
+    let length = reply.len() -% 1;
+    if length > max_bytes {
+        Fail::raise(DurableError::DurableBlobByteLimit);
+    }
+    bytes_of(in reply.as_slice()[0..length])
+}
+
+// Store a blob: its object id then its size (8 bytes, little endian).
+fn put_blob(in root: Slice[u8], durable: bool, in blob: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[DurableError]] {
+    let reply = store_put_blob(in root, durable, DOMAIN_ARTIFACT, in blob);
+    if !is_ok(in reply.as_slice()) {
+        Fail::raise(store_error(in reply.as_slice()));
+    }
+    reply
+}
+
+fn stored_size(in reply: Slice[u8]) -> u64 {
+    let mut size: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let byte = widen_u64(reply.try_get(ID_BYTES +% k).unwrap_or(0));
+        size = size | wrapping_shl_u64(byte, k *% BYTE_BITS);
+    }
+    size
+}
+
+fn present(in root: Slice[u8], in id: Slice[u8]) -> bool eff [Ffi[StdFs], Fail[DurableError]] {
+    let reply = store_contains(in root, in id);
+    if !is_ok(in reply.as_slice()) {
+        Fail::raise(store_error(in reply.as_slice()));
+    }
+    reply.try_get(0).unwrap_or(0) == 1
+}
+
+// Where one checkpoint writes, and what it has written.
+struct Writer {
+    root: ChunkSeq[u8],
+    durable: bool,
+    fingerprint: ChunkSeq[u8],
+    max_bytes: u64,
+    written: u64,
+    rows_written: u64,
+    bytes: u64,
+}
+
+// Write the batch of `set` covering ticks `lo..hi` of `node`, and append its
+// words to `spine`.
+fn put_batch(
+    inout w: Writer,
+    node: u64,
+    lo: u64,
+    hi: u64,
+    in set: ZSet,
+    inout spine: ChunkSeq[u64],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[DurableError]] {
+    let rows = zset_len(in set);
+    let blob = handle Fail[CpErr] in {
+        dur_batch(
+            in w.fingerprint.as_slice(),
+            node,
+            set.width,
+            lo,
+            hi,
+            rows,
+            in set.cells.as_slice(),
+            w.max_bytes,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(batch_error(error)),
+    };
+    let reply = put_blob(in w.root.as_slice(), w.durable, in blob.as_slice());
+    let total = w.bytes +% stored_size(in reply.as_slice());
+    if total < w.bytes {
+        Fail::raise(DurableError::DurableState(FluxError::SumOverflow));
+    }
+    w.bytes = total;
+    w.rows_written = w.rows_written +% rows;
+    w.written = w.written +% 1;
+    push_digest(inout spine, in reply.as_slice()[0..ID_BYTES]);
+    spine.push(lo);
+    spine.push(hi);
+    spine.push(rows);
+}
+
+// A batch's cells, checked against its words in the manifest.
+fn read_batch(
+    in root: Slice[u8],
+    in words: Slice[u64],
+    in fingerprint: Slice[u8],
+    node: u64,
+    width: u64,
+    max_bytes: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Ffi[StdFs], Ffi[Blake3], Fail[DurableError]] {
+    let id = blob_id(in words);
+    let blob = read_blob(in root, in id.as_slice(), max_bytes);
+    handle Fail[CpErr] in {
+        dur_batch_read(
+            in blob.as_slice(),
+            in fingerprint,
+            node,
+            width,
+            item(in words, BATCH_LO),
+            item(in words, BATCH_HI),
+            item(in words, BATCH_ROWS),
+            inout budget,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(batch_error(error)),
+    }
+}
+
+// The checked sum of canonical batches: `first` plus, or minus, `second`.
+fn signed_sum(
+    width: u64,
+    in first: Slice[i64],
+    in second: Slice[i64],
+    subtract: bool,
+    limits: Limits,
+    in key: Slice[u64],
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[DurableError]] {
+    if width > limits.max_columns {
+        Fail::raise(DurableError::DurableState(FluxError::ColumnLimit));
+    }
+    let mut widths = ChunkSeq::new[u64]();
+    widths.push(width);
+    let mut sum = zacc_new(in widths.as_slice(), limits.max_rows, item(in key, 0), item(in key, 1));
+    handle Fail[ZErr] in {
+        dur_accumulate(inout sum, in first, false, inout budget);
+        dur_accumulate(inout sum, in second, subtract, inout budget);
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(sum_error(error)),
+    };
+    handle Fail[ZErr] in {
+        zacc_finish(in sum, 0)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(sum_error(error)),
+    }
+}
+
+// The limits of sums during a checkpoint or restore: the image's row ceiling
+// is allowed to exceed the circuit's.
+fn sum_limits(limits: Limits, image: CheckpointLimits) -> Limits {
+    let rows = if limits.max_rows > image.max_total_rows {
+        limits.max_rows
+    } else {
+        image.max_total_rows
+    };
+    Limits {
+        max_columns: limits.max_columns,
+        max_input_entries: limits.max_input_entries,
+        max_rows: rows,
+        max_nodes: limits.max_nodes,
+        max_depth: limits.max_depth,
+        max_work: limits.max_work,
+        max_product: limits.max_product,
+        max_output: limits.max_output,
+    }
+}
+
+// Where node `node`'s batches start in the spines.
+fn spine_start(in ends: Slice[u64], node: u64) -> u64 {
+    if node == 0 {
+        0
+    } else {
+        item(in ends, node -% 1)
+    }
+}
+
+// Whether every batch of the previous spine is still in the store.
+fn spine_present(in root: Slice[u8], in spine: Slice[u64]) -> bool
+    eff [Ffi[StdFs], Fail[DurableError]] {
+    let mut at: u64 = 0;
+    while at < spine.len() {
+        let id = blob_id(in spine[at..(at +% BATCH_WORDS)]);
+        if !present(in root, in id.as_slice()) {
+            return false;
+        }
+        at = at +% BATCH_WORDS;
+    }
+    true
+}
+
+// How many batches of `spine` the previous spine also has.
+fn reused_in(in spine: Slice[u64], in previous: Slice[u64]) -> u64 {
+    let mut reused: u64 = 0;
+    let mut at: u64 = 0;
+    while at < spine.len() {
+        let mut other: u64 = 0;
+        while other < previous.len() {
+            let mut equal = true;
+            for k in 0..BATCH_WORDS {
+                if item(in spine, at +% k) != item(in previous, other +% k) {
+                    equal = false;
+                }
+            }
+            if equal {
+                reused = reused +% 1;
+                break;
+            }
+            other = other +% BATCH_WORDS;
+        }
+        at = at +% BATCH_WORDS;
+    }
+    reused
+}
+
+fn count_batches(words: u64) -> u64 {
+    let mut count: u64 = 0;
+    let mut left = words;
+    while left >= BATCH_WORDS {
+        left = left -% BATCH_WORDS;
+        count = count +% 1;
+    }
+    count
+}
+
+// The node whose spine to rewrite whole so that the manifest restores within
+// the limits, plus one, or zero.
+fn fold_choice(
+    in sets: ZSets,
+    in spines: Slice[u64],
+    in ends: Slice[u64],
+    limits: Limits,
+    image: CheckpointLimits,
+) -> u64 {
+    let mut sizes = ChunkSeq::new[u64]();
+    for node in 0..zsets_count(in sets) {
+        let set = zsets_get(in sets, node);
+        let start = spine_start(in ends, node);
+        let end = item(in ends, node);
+        sizes.push(set.width);
+        sizes.push(zset_len(in set));
+        sizes.push(count_batches(end -% start));
+        let mut at = start;
+        while at < end {
+            sizes.push(item(in spines, at +% BATCH_ROWS));
+            at = at +% BATCH_WORDS;
+        }
+    }
+    dur_fold_node(in sizes.as_slice(), limits.max_rows, image.max_total_rows, image.max_total_cells)
+}
+
+// Replace node `node`'s spine in the spines.
+fn replace_spine(
+    inout spines: ChunkSeq[u64],
+    inout ends: ChunkSeq[u64],
+    node: u64,
+    in spine: Slice[u64],
+) {
+    let old = words_of(in spines.as_slice());
+    let old_ends = words_of(in ends.as_slice());
+    spines = ChunkSeq::new[u64]();
+    ends = ChunkSeq::new[u64]();
+    for n in 0..old_ends.len() {
+        if n == node {
+            spines.extend(in spine);
+        } else {
+            let start = spine_start(in old_ends.as_slice(), n);
+            let end = item(in old_ends.as_slice(), n);
+            spines.extend(in old.as_slice()[start..end]);
+        }
+        ends.push(spines.len());
+    }
+}
+
+// Durably checkpoint every integral, the tick count and the source offsets to
+// the store at `root` (as `store_open` answers it). Only the change of each
+// node's integral since this checkpointer's previous checkpoint of the same
+// state history is appended; a spine with a batch gone from the store is
+// rewritten whole. The state is checked first, as `checkpoint` does. On an
+// error the checkpointer is unchanged; blobs already stored stay unreferenced
+// until they are collected.
+pub fn durable_checkpoint(
+    inout c: DurableCheckpointer,
+    inout e: Executor,
+    in root: Slice[u8],
+    durable: bool,
+    limits: CheckpointLimits,
+) -> DurableReport eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[DurableError]] {
+    let mut budget = handle Fail[FluxError] in {
+        checkpoint_budget(in e, limits)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(DurableError::DurableState(error)),
+    };
+    let fingerprint = handle Fail[FluxError] in {
+        let id = checkpoint_identity(in e, limits, inout budget);
+        check_state(in e, limits, inout budget);
+        id
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(DurableError::DurableState(error)),
+    };
+    let stamp = state_stamp(in e);
+    let versions = node_versions(in e);
+    let sets = integrals(in e);
+    let nodes = zsets_count(in sets);
+    let reuse = !c.manifest.is_empty()
+        && same_bytes(in c.root.as_slice(), in root)
+        && same_bytes(in stamp.as_slice(), in c.manifest.as_slice())
+        && same_bytes(in c.fingerprint.as_slice(), in fingerprint.as_slice())
+        && c.versions.len() == versions.len();
+    let limits_of = circuit_limits(in e);
+    let sums = sum_limits(limits_of, limits);
+    let now = ticks(in e);
+    let key = digest_words(in fingerprint.as_slice());
+    let mut w = Writer {
+        root: bytes_of(in root),
+        durable,
+        fingerprint: bytes_of(in fingerprint.as_slice()),
+        max_bytes: limits.max_bytes,
+        written: 0,
+        rows_written: 0,
+        bytes: 0,
+    };
+    let mut reused: u64 = 0;
+    let mut merged: u64 = 0;
+    let mut spines = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    for node in 0..nodes {
+        let set = zsets_get(in sets, node);
+        let mut spine = ChunkSeq::new[u64]();
+        let start = spine_start(in c.ends.as_slice(), node);
+        let kept = if reuse {
+            let end = item(in c.ends.as_slice(), node);
+            spine_present(in root, in c.spines.as_slice()[start..end])
+        } else {
+            false
+        };
+        if !kept {
+            if zset_len(in set) > 0 {
+                put_batch(inout w, node, 0, now, in set, inout spine);
+            }
+        } else {
+            let end = item(in c.ends.as_slice(), node);
+            spine.extend(in c.spines.as_slice()[start..end]);
+            if item(in c.versions.as_slice(), node) != item(in versions.as_slice(), node) {
+                let base = zsets_get(in c.base, node);
+                let cells = signed_sum(
+                    set.width,
+                    in set.cells.as_slice(),
+                    in base.cells.as_slice(),
+                    true,
+                    sums,
+                    in key.as_slice(),
+                    inout budget,
+                );
+                if !cells.is_empty() {
+                    let lo = if spine.is_empty() {
+                        0
+                    } else {
+                        item(in spine.as_slice(), spine.len() -% BATCH_WORDS +% BATCH_HI)
+                    };
+                    if lo >= now {
+                        Fail::raise(DurableError::DurableChangedWithoutTicks);
+                    }
+                    let delta = ZSet { width: set.width, cells };
+                    put_batch(inout w, node, lo, now, in delta, inout spine);
+                }
+            }
+            // Geometric compaction of the newest batches.
+            loop {
+                let n = count_batches(spine.len());
+                if n < MERGE_BATCHES {
+                    break;
+                }
+                let newer_at = spine.len() -% BATCH_WORDS;
+                let older_at = newer_at -% BATCH_WORDS;
+                let older_rows = item(in spine.as_slice(), older_at +% BATCH_ROWS);
+                let newer_rows = item(in spine.as_slice(), newer_at +% BATCH_ROWS);
+                if !dur_merge_tail(n, older_rows, newer_rows) {
+                    break;
+                }
+                let older = words_of(in spine.as_slice()[older_at..newer_at]);
+                let newer = words_of(in spine.as_slice()[newer_at..spine.len()]);
+                let a = read_batch(
+                    in root,
+                    in older.as_slice(),
+                    in fingerprint.as_slice(),
+                    node,
+                    set.width,
+                    limits.max_bytes,
+                    inout budget,
+                );
+                let b = read_batch(
+                    in root,
+                    in newer.as_slice(),
+                    in fingerprint.as_slice(),
+                    node,
+                    set.width,
+                    limits.max_bytes,
+                    inout budget,
+                );
+                let cells = signed_sum(
+                    set.width,
+                    in a.as_slice(),
+                    in b.as_slice(),
+                    false,
+                    sums,
+                    in key.as_slice(),
+                    inout budget,
+                );
+                spine.truncate(older_at);
+                merged = merged +% 1;
+                if !cells.is_empty() {
+                    let lo = item(in older.as_slice(), BATCH_LO);
+                    let hi = item(in newer.as_slice(), BATCH_HI);
+                    let sum = ZSet { width: set.width, cells };
+                    put_batch(inout w, node, lo, hi, in sum, inout spine);
+                }
+            }
+        }
+        spines.extend(in spine.as_slice());
+        ends.push(spines.len());
+    }
+    // A restore bounds every referenced batch, not only the integrals: a kept
+    // base plus deltas can exceed what the integrals need. Fold the spines
+    // that cost the most extra rows into one batch each until the manifest
+    // parses under the same limits.
+    loop {
+        let choice = fold_choice(
+            in sets,
+            in spines.as_slice(),
+            in ends.as_slice(),
+            limits_of,
+            limits,
+        );
+        if choice == 0 {
+            break;
+        }
+        let node = choice -% 1;
+        let set = zsets_get(in sets, node);
+        let mut spine = ChunkSeq::new[u64]();
+        if zset_len(in set) > 0 {
+            put_batch(inout w, node, 0, now, in set, inout spine);
+        }
+        merged = merged +% 1;
+        replace_spine(inout spines, inout ends, node, in spine.as_slice());
+    }
+    if reuse {
+        for node in 0..nodes {
+            let start = spine_start(in ends.as_slice(), node);
+            let end = item(in ends.as_slice(), node);
+            let before = spine_start(in c.ends.as_slice(), node);
+            let after = item(in c.ends.as_slice(), node);
+            reused = reused
+                +% reused_in(
+                    in spines.as_slice()[start..end],
+                    in c.spines.as_slice()[before..after],
+                );
+        }
+    }
+    let manifest = manifest_of(
+        in e,
+        in fingerprint.as_slice(),
+        in sets,
+        in spines.as_slice(),
+        in ends.as_slice(),
+        in c.manifest.as_slice(),
+        limits.max_bytes,
+        inout budget,
+    );
+    let reply = put_blob(in root, durable, in manifest.as_slice());
+    let total = w.bytes +% stored_size(in reply.as_slice());
+    if total < w.bytes {
+        Fail::raise(DurableError::DurableState(FluxError::SumOverflow));
+    }
+    let id = bytes_of(in reply.as_slice()[0..ID_BYTES]);
+    set_state_stamp(inout e, in id.as_slice());
+    c.root = bytes_of(in root);
+    c.fingerprint = fingerprint;
+    c.versions = versions;
+    c.spines = spines;
+    c.ends = ends;
+    c.base = sets;
+    c.manifest = bytes_of(in id.as_slice());
+    DurableReport {
+        manifest: id,
+        ticks: now,
+        written: w.written,
+        reused,
+        merged,
+        rows_written: w.rows_written,
+        bytes: total,
+    }
+}
+
+// The manifest blob of the state over `spines`, naming `parent` (an object
+// id, or empty). It charges the restore's parse work, so what is written
+// restores under the same limits.
+fn manifest_of(
+    in e: Executor,
+    in fingerprint: Slice[u8],
+    in sets: ZSets,
+    in spines: Slice[u64],
+    in ends: Slice[u64],
+    in parent: Slice[u8],
+    max_bytes: u64,
+    inout budget: u64,
+) -> ChunkSeq[u8] eff [Fail[DurableError]] {
+    let widths = node_widths(in e);
+    let mut counts = ChunkSeq::new[u64]();
+    for node in 0..zsets_count(in sets) {
+        let set = zsets_get(in sets, node);
+        counts.push(zset_len(in set));
+    }
+    let mut flat = ChunkSeq::new[u64]();
+    for node in 0..ends.len() {
+        let start = spine_start(in ends, node);
+        let end = item(in ends, node);
+        flat.push(count_batches(end -% start));
+        flat.extend(in spines[start..end]);
+    }
+    let mut parent_words = ChunkSeq::new[u64]();
+    if parent.len() > 0 {
+        push_digest(inout parent_words, in parent);
+    }
+    let source = source_words(in e);
+    handle Fail[CpErr] in {
+        dur_manifest(
+            in fingerprint,
+            ticks(in e),
+            in source.as_slice(),
+            in widths.as_slice(),
+            in counts.as_slice(),
+            in flat.as_slice(),
+            in parent_words.as_slice(),
+            max_bytes,
+            inout budget,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(batch_error(error)),
+    }
+}
+
+// Restore `e` from the manifest `manifest` (an object id) in the store at
+// `root`, and continue its incremental chain. `e` must run the identical
+// circuit, limits and bound policy. On an error the executor and the
+// checkpointer are unchanged.
+pub fn durable_restore(
+    inout c: DurableCheckpointer,
+    inout e: Executor,
+    in root: Slice[u8],
+    in manifest: Slice[u8],
+    limits: CheckpointLimits,
+) -> DurableRestore eff [Ffi[StdFs], Ffi[Blake3], Fail[DurableError]] {
+    let mut budget = handle Fail[FluxError] in {
+        checkpoint_budget(in e, limits)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(DurableError::DurableState(error)),
+    };
+    let fingerprint = handle Fail[FluxError] in {
+        checkpoint_identity(in e, limits, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(DurableError::DurableState(error)),
+    };
+    if manifest.len() != ID_BYTES
+        || manifest.try_get(0).unwrap_or(0) != DOMAIN_ARTIFACT
+        || manifest.try_get(1).unwrap_or(0) != KIND_BLOB
+    {
+        Fail::raise(DurableError::DurableWrongObjectKind);
+    }
+    let image = read_blob(in root, in manifest, limits.max_bytes);
+    let head = handle Fail[CpErr] in {
+        dur_head(in image.as_slice(), in fingerprint.as_slice(), limits.max_sources, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(batch_error(error)),
+    };
+    let now = item(in head.as_slice(), HEAD_TICKS);
+    let source = handle Fail[FluxError] in {
+        head_source(in e, in head.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(DurableError::DurableState(error)),
+    };
+    let widths = node_widths(in e);
+    let limits_of = circuit_limits(in e);
+    // The key of the table that finds a batch named twice.
+    let key = hash(in image.as_slice());
+    let words = handle Fail[CpErr] in {
+        dur_nodes(
+            in image.as_slice(),
+            item(in head.as_slice(), HEAD_CURSOR),
+            in widths.as_slice(),
+            now,
+            limits_of.max_rows,
+            limits.max_nodes,
+            limits.max_total_rows,
+            limits.max_total_cells,
+            key.w0,
+            key.w1,
+            inout budget,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(batch_error(error)),
+    };
+    handle Fail[FluxError] in {
+        require_policy(in e, in source.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(DurableError::DurableState(error)),
+    };
+    let sums = sum_limits(limits_of, limits);
+    let key_words = digest_words(in fingerprint.as_slice());
+    let mut prior = zsets_new();
+    let mut spines = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut digests = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    for node in 0..widths.len() {
+        let width = item(in words.as_slice(), at +% NODE_WIDTH);
+        let rows = item(in words.as_slice(), at +% NODE_ROWS);
+        let batches = item(in words.as_slice(), at +% NODE_BATCHES);
+        at = at +% NODE_WORDS;
+        if width > sums.max_columns {
+            Fail::raise(DurableError::DurableState(FluxError::ColumnLimit));
+        }
+        let mut one = ChunkSeq::new[u64]();
+        one.push(width);
+        let mut sum = zacc_new(in one.as_slice(), sums.max_rows, key.w0, key.w1);
+        digests.push(batches);
+        for b in 0..batches {
+            let entry = words_of(in words.as_slice()[at..(at +% BATCH_WORDS)]);
+            let cells = read_batch(
+                in root,
+                in entry.as_slice(),
+                in fingerprint.as_slice(),
+                node,
+                width,
+                limits.max_bytes,
+                inout budget,
+            );
+            handle Fail[ZErr] in {
+                dur_accumulate(inout sum, in cells.as_slice(), false, inout budget)
+            } with {
+                return value => value,
+                raise(error, _) => Fail::raise(sum_error(error)),
+            };
+            spines.extend(in entry.as_slice());
+            for k in 0..DIGEST_WORDS {
+                digests.push(item(in entry.as_slice(), k));
+            }
+            at = at +% BATCH_WORDS;
+        }
+        ends.push(spines.len());
+        let cells = handle Fail[ZErr] in {
+            zacc_finish(in sum, 0)
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(sum_error(error)),
+        };
+        let set = ZSet { width, cells };
+        if zset_len(in set) != rows {
+            Fail::raise(DurableError::DurableSpineRowCount);
+        }
+        zsets_push(inout prior, in set);
+    }
+    let mut parent = ChunkSeq::new[u8]();
+    if item(in words.as_slice(), at) == PARENT_PRESENT {
+        let from = at +% 1;
+        parent = blob_id(in words.as_slice()[from..(from +% DIGEST_WORDS)]);
+    }
+    handle Fail[FluxError] in {
+        install_state(inout e, in prior, now, in source.as_slice(), limits, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(DurableError::DurableState(error)),
+    };
+    set_state_stamp(inout e, in manifest);
+    c.root = bytes_of(in root);
+    c.fingerprint = fingerprint;
+    c.versions = node_versions(in e);
+    c.spines = spines;
+    c.ends = ends;
+    c.base = integrals(in e);
+    c.manifest = bytes_of(in manifest);
+    DurableRestore { manifest: bytes_of(in manifest), ticks: now, parent, spines: digests }
+}
