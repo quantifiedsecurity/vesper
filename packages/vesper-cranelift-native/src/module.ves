@@ -170,6 +170,8 @@ const COFF_SCN_READ: u64 = 1073741824;
 const COFF_SCN_WRITE: u64 = 2147483648;
 const COFF_SCN_ALIGN_SHIFT: u32 = 20;
 const COFF_UNWIND_ALIGNMENT: u64 = 4;
+// The fixed part of an `UNWIND_INFO` record.
+const COFF_UNWIND_HEADER: u64 = 4;
 // Room the ELF request's names buffer reserves beyond the declared names: the
 // file and libcall symbols, and ".Lcode<N>" anchors (about this many bytes
 // each, a few per function).
@@ -272,6 +274,16 @@ copy struct FuncDecl {
 copy struct Anchor {
     function: u64,
     value: u64,
+}
+
+// The unwind record, at `info` in `Module::unwinds`, of the bytes
+// `begin..end` of a function: one row of a COFF object's `.pdata`.
+copy struct FrameRow {
+    function: u64,
+    begin: u64,
+    end: u64,
+    info: u64,
+    info_len: u64,
 }
 
 copy struct CoffReference {
@@ -377,6 +389,8 @@ pub struct Module {
     datas: ChunkSeq[DataDecl],
     code: ChunkSeq[u8],
     unwinds: ChunkSeq[u8],
+    // The rows of functions defined from bytes.
+    byte_frames: ChunkSeq[FrameRow],
     // (offset in its function, packet kind, target) per record.
     func_relocs: ChunkSeq[u64],
     supplied_relocs: ChunkSeq[u64],
@@ -503,6 +517,7 @@ pub fn copy_module(in m: Module) -> Module {
         datas,
         code: copy_seq(in m.code),
         unwinds: copy_seq(in m.unwinds),
+        byte_frames: copy_seq(in m.byte_frames),
         func_relocs: copy_seq(in m.func_relocs),
         supplied_relocs: copy_seq(in m.supplied_relocs),
         data_bytes: copy_seq(in m.data_bytes),
@@ -566,6 +581,7 @@ pub fn module_new_target(
         datas: ChunkSeq::new[DataDecl](),
         code: ChunkSeq::new[u8](),
         unwinds: ChunkSeq::new[u8](),
+        byte_frames: ChunkSeq::new[FrameRow](),
         func_relocs: ChunkSeq::new[u64](),
         supplied_relocs: ChunkSeq::new[u64](),
         data_bytes: ChunkSeq::new[u8](),
@@ -1645,6 +1661,46 @@ impl Module {
         true
     }
 
+    // Describe the bytes `begin..end` of a function defined from bytes with
+    // the Windows x64 `UNWIND_INFO` record `info`.
+    pub fn define_byte_frame(
+        inout self,
+        func: u32,
+        begin: u64,
+        end: u64,
+        in info: Slice[u8],
+    ) -> bool {
+        let decl = match self.funcs.try_get(w(func)) {
+            Option::Some(d) => d,
+            Option::None => {
+                self.fail("define_function_unwind: unknown function");
+                return false;
+            },
+        };
+        if self.format != FORMAT_COFF
+            || !decl.defined
+            || decl.unwind_len != 0
+            || begin >= end
+            || end > decl.code_len
+            || info.len() < COFF_UNWIND_HEADER
+            || (info.len() % COFF_UNWIND_ALIGNMENT) != 0
+        {
+            self.fail("define_function_unwind: invalid object format, range or record");
+            return false;
+        }
+        self.byte_frames.push(
+            FrameRow {
+                function: w(func),
+                begin,
+                end,
+                info: self.unwinds.len(),
+                info_len: info.len(),
+            },
+        );
+        self.unwinds.extend(in info);
+        true
+    }
+
     fn rv(in self) -> bool {
         self.bare == BareTarget::Rv64 || self.bare == BareTarget::Rv64Linux
     }
@@ -2340,31 +2396,47 @@ impl Module {
         let data_base = nfuncs;
 
         // One table row and one unwind record per function with unwind
-        // information; Windows unwinds a frameless leaf without a row.
+        // information, and per described stretch of a function defined from
+        // bytes; Windows unwinds a frameless leaf without a row.
         // Append both tables to the text payload. Section sizes are kept
         // separately and continue to describe only the original text.
-        let table_start = layout.text.len();
-        let mut info_size = 0;
+        let mut rows = ChunkSeq::new[FrameRow]();
+        let mut function_id = 0;
         for f in self.funcs.as_slice() {
             if f.linkage != LINKAGE_IMPORT && f.unwind_len != 0 {
-                let at = align_up(info_size, COFF_UNWIND_ALIGNMENT);
-                push_u32(inout layout.text, 0);
-                push_u32(inout layout.text, f.code_len);
-                push_u32(inout layout.text, at);
-                info_size = at +% f.unwind_len;
+                rows.push(
+                    FrameRow {
+                        function: function_id,
+                        begin: 0,
+                        end: f.code_len,
+                        info: f.unwind,
+                        info_len: f.unwind_len,
+                    },
+                );
             }
+            function_id = function_id +% 1;
+        }
+        for row in self.byte_frames.as_slice() {
+            rows.push(row);
+        }
+        let table_start = layout.text.len();
+        let mut info_size = 0;
+        for row in rows.as_slice() {
+            let at = align_up(info_size, COFF_UNWIND_ALIGNMENT);
+            push_u32(inout layout.text, row.begin);
+            push_u32(inout layout.text, row.end);
+            push_u32(inout layout.text, at);
+            info_size = at +% row.info_len;
         }
         let table_size = layout.text.len() -% table_start;
         let info_start = layout.text.len();
         let has_unwind = table_size != 0;
-        for f in self.funcs.as_slice() {
-            if f.linkage != LINKAGE_IMPORT && f.unwind_len != 0 {
-                let used = layout.text.len() -% info_start;
-                push_zeros(inout layout.text, align_up(used, COFF_UNWIND_ALIGNMENT) -% used);
-                let unwinds = self.unwinds.as_slice();
-                let to = f.unwind +% f.unwind_len;
-                layout.text.extend(in unwinds[f.unwind..to]);
-            }
+        for row in rows.as_slice() {
+            let used = layout.text.len() -% info_start;
+            push_zeros(inout layout.text, align_up(used, COFF_UNWIND_ALIGNMENT) -% used);
+            let unwinds = self.unwinds.as_slice();
+            let to = row.info +% row.info_len;
+            layout.text.extend(in unwinds[row.info..to]);
         }
 
         // A GOT load or indirect call addresses a pointer, not the first
@@ -2658,13 +2730,7 @@ impl Module {
         }
         let pdata_index = (sections.get(SECTION_TEXT) +% 1) -% 1;
         let mut row = 0;
-        let mut function_id = 0;
-        for f in self.funcs.as_slice() {
-            let fid = function_id;
-            function_id = function_id +% 1;
-            if f.linkage == LINKAGE_IMPORT || f.unwind_len == 0 {
-                continue;
-            }
+        for frame in rows.as_slice() {
             for cell in 0..COFF_PDATA_ROW_WORDS {
                 words.push(pdata_index);
                 words.push(((row *% COFF_PDATA_ROW_WORDS) +% cell) *% U32_BYTES);
@@ -2672,7 +2738,7 @@ impl Module {
                     if cell == (COFF_PDATA_ROW_WORDS -% 1) {
                         xdata_symbol
                     } else {
-                        fid
+                        frame.function
                     }
                 );
                 words.push(COFF_ADDR32NB);
@@ -3449,6 +3515,52 @@ test {
             && contains(in object.as_slice(), in ".xdata".as_bytes())
             && contains(in object.as_slice(), in "answer".as_bytes())
             && contains(in object.as_slice(), in "counter".as_bytes())
+    }
+
+    // A COFF object of one function defined from bytes, `push rbx; pop rbx;
+    // ret`, whose middle byte has an unwind record; empty when the module
+    // refuses the range `begin..end` for it.
+    fn coff_bytes_with_unwind(begin: u64, end: u64) -> ChunkSeq[u8] {
+        let mut m = match module_new_format(
+            in "raw".as_bytes(),
+            TARGET_X86 | TARGET_HARDWARE_FAULTS,
+            FORMAT_COFF,
+        ) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let sig = m.sig_new(CC_WINDOWS);
+        let raw = m.declare_function(in "opaque".as_bytes(), LINKAGE_EXPORT, sig);
+        let mut code = ChunkSeq::new[u8]();
+        code.push(0x53);
+        code.push(0x5b);
+        code.push(0xc3);
+        let relocs = ChunkSeq::new[u64]();
+        if !m.define_bytes(raw, X86_FUNCTION_ALIGNMENT, in code.as_slice(), in relocs.as_slice()) {
+            return ChunkSeq::new[u8]();
+        }
+        // Version 1, one slot: an allocation of eight bytes.
+        let mut info = ChunkSeq::new[u8]();
+        info.push(1);
+        info.push(0);
+        info.push(1);
+        info.push(0);
+        info.push(0);
+        info.push(2);
+        info.push(0);
+        info.push(0);
+        if !m.define_byte_frame(raw, begin, end, in info.as_slice()) {
+            return ChunkSeq::new[u8]();
+        }
+        m.finish()
+    }
+
+    fn test_a_coff_function_of_bytes_takes_unwind_records() -> bool {
+        let object = coff_bytes_with_unwind(1, 2);
+        contains(in object.as_slice(), in ".pdata".as_bytes())
+            && contains(in object.as_slice(), in ".xdata".as_bytes())
+            && coff_bytes_with_unwind(2, 2).is_empty()
+            && coff_bytes_with_unwind(1, 4).is_empty()
     }
 
     // More relocations than a COFF section header's 16-bit count holds.

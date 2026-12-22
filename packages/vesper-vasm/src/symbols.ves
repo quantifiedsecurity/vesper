@@ -32,6 +32,16 @@ pub copy struct Reference {
     pub line: u64,
 }
 
+// A stretch of a symbol's code, as offsets in it, that the Win64 unwinder
+// needs a record for: `Assembly.records[record_start..record_end]`.
+pub copy struct Unwind {
+    pub symbol: u64,
+    pub begin: u64,
+    pub end: u64,
+    pub record_start: u64,
+    pub record_end: u64,
+}
+
 // A function `extern NAME = self::path::to::function;` names. Both are ranges
 // of `Assembly.names`, the path without its `self::`.
 pub copy struct Import {
@@ -47,6 +57,8 @@ pub struct Assembly {
     pub code: ChunkSeq[u8],
     pub symbols: ChunkSeq[Symbol],
     pub references: ChunkSeq[Reference],
+    pub unwinds: ChunkSeq[Unwind],
+    pub records: ChunkSeq[u8],
 }
 
 pub fn new_assembly() -> Assembly {
@@ -56,6 +68,8 @@ pub fn new_assembly() -> Assembly {
         code: ChunkSeq::new[u8](),
         symbols: ChunkSeq::new[Symbol](),
         references: ChunkSeq::new[Reference](),
+        unwinds: ChunkSeq::new[Unwind](),
+        records: ChunkSeq::new[u8](),
     }
 }
 
@@ -159,6 +173,45 @@ pub fn add_symbol(
         },
     );
     assembly.symbols.len() -% 1
+}
+
+// Give the code `start..end` of `assembly.code` the unwind record `record`,
+// in each symbol it runs through.
+pub fn add_unwind(
+    inout assembly.{symbols, unwinds, records}: Assembly,
+    start: u64,
+    end: u64,
+    in record: Slice[u8],
+) {
+    let record_start = assembly.records.len();
+    assembly.records.extend(in record);
+    for i in 0..assembly.symbols.len() {
+        let symbol = match assembly.symbols.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        let from = if start > symbol.code_start {
+            start
+        } else {
+            symbol.code_start
+        };
+        let to = if end < symbol.code_end {
+            end
+        } else {
+            symbol.code_end
+        };
+        if from < to {
+            assembly.unwinds.push(
+                Unwind {
+                    symbol: i,
+                    begin: from -% symbol.code_start,
+                    end: to -% symbol.code_start,
+                    record_start,
+                    record_end: assembly.records.len(),
+                },
+            );
+        }
+    }
 }
 
 // Record the fixups of the bytes `from..to` of a routine, which are the code

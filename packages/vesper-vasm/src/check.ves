@@ -29,6 +29,8 @@ use @vesper/asm::{
     register_info,
     word_end,
 };
+use self::symbols::{Assembly, add_unwind};
+use self::unwind::{Save, unwind_info};
 
 // A location is a general register by its number (AArch64 `sp` is 31), a
 // vector register after those, or one of the named states below.
@@ -169,6 +171,8 @@ pub copy struct Routine {
     pub source_line: u64,
     pub first: u64,
     pub count: u64,
+    // Where its code ends in the file's code.
+    pub code_end: u64,
     pub outputs: Set,
     pub clobbers: Set,
     pub preserves: Set,
@@ -183,6 +187,8 @@ pub copy struct Routine {
 pub struct Program {
     pub routines: ChunkSeq[Routine],
     pub lines: ChunkSeq[Line],
+    // Where the code of each line starts in the file's code.
+    pub offsets: ChunkSeq[u64],
     pub text: ChunkSeq[u8],
 }
 
@@ -221,6 +227,7 @@ pub fn new_program() -> Program {
     Program {
         routines: ChunkSeq::new[Routine](),
         lines: ChunkSeq::new[Line](),
+        offsets: ChunkSeq::new[u64](),
         text: ChunkSeq::new[u8](),
     }
 }
@@ -872,6 +879,7 @@ fn routine_at(in program: Program, i: u64) -> Routine {
                 source_line: 0,
                 first: 0,
                 count: 0,
+                code_end: 0,
                 outputs: no_registers(),
                 clobbers: no_registers(),
                 preserves: no_registers(),
@@ -1459,8 +1467,8 @@ fn unseen(count: u64) -> Lines {
     lines
 }
 
-// Every line's state on entry, then the first exit or call that is wrong.
-fn check_flow(in program: Program, routine: Routine) -> Finding {
+// What holds on entry to each line of `routine`, on every path to it.
+fn entry_states(in program: Program, routine: Routine) -> Lines {
     let arch = arch_of(routine.target);
     let mut state = ChunkSeq::new[Cell]();
     for _ in 0..STRIDE {
@@ -1524,6 +1532,16 @@ fn check_flow(in program: Program, routine: Routine) -> Finding {
             break;
         }
     }
+    entry
+}
+
+// The first exit or call of `routine` that is wrong.
+fn check_flow(in program: Program, routine: Routine) -> Finding {
+    let entry = entry_states(in program, routine);
+    let mut state = ChunkSeq::new[Cell]();
+    for _ in 0..STRIDE {
+        state.push(unknown());
+    }
     for i in 0..routine.count {
         for k in 0..STRIDE {
             put(inout state, k, get(in entry.states.as_slice(), (i *% STRIDE) +% k));
@@ -1535,6 +1553,91 @@ fn check_flow(in program: Program, routine: Routine) -> Finding {
         }
     }
     finding(routine, 0, FINDING_NONE, no_registers())
+}
+
+// ------------------------------------------------------- unwind tables
+
+// The `UNWIND_INFO` of a Win64 routine's code where `state` holds, empty for
+// a frameless leaf. The stack pointer is followed from the routine's entry,
+// or from the label control last entered by.
+fn unwind_at(in state: Slice[Cell]) -> ChunkSeq[u8] {
+    let stack = value(in state, X86_RSP);
+    let depth = 0 -% stack.at;
+    if stack.kind != ENTRY || stack.reg != X86_RSP || depth >= SIGN_BIT {
+        return ChunkSeq::new[u8]();
+    }
+    let preserved = callee_saved(TARGET_WIN64);
+    let mut saves = ChunkSeq::new[Save]();
+    for location in 0..LOCATIONS {
+        if location == X86_RSP
+            || !has(preserved, location)
+            || same_cell(value(in state, location), entry_value(location))
+        {
+            continue;
+        }
+        let vector = location >= GENERAL;
+        let bytes = (if vector { BITS_128 } else { BITS_64 }) / BYTE_BITS;
+        for k in REGISTER_CELLS..STRIDE {
+            let slot = get(in state, k);
+            let offset = slot.address -% stack.at;
+            if slot.bytes == bytes
+                && slot.root == X86_RSP
+                && slot.kind == ENTRY
+                && slot.reg == location
+                && slot.at == 0
+                && offset < SIGN_BIT
+            {
+                let register = if vector {
+                    location -% GENERAL
+                } else {
+                    location
+                };
+                saves.push(Save { vector, register, offset });
+                break;
+            }
+        }
+    }
+    unwind_info(depth, in saves.as_slice())
+}
+
+// Give each stretch of a Win64 routine's code the unwind record that holds in
+// it. A `context_switch` routine moves between stacks, so it has none.
+pub fn add_windows_unwind(
+    inout assembly.{symbols, unwinds, records}: Assembly,
+    in program: Program,
+) {
+    for r in 0..program.routines.len() {
+        let routine = routine_at(in program, r);
+        if routine.target != TARGET_WIN64 || routine.frame == FRAME_SWITCH {
+            continue;
+        }
+        let entry = entry_states(in program, routine);
+        let mut state = ChunkSeq::new[Cell]();
+        for _ in 0..STRIDE {
+            state.push(unknown());
+        }
+        let mut open = ChunkSeq::new[u8]();
+        let mut start: u64 = 0;
+        for i in 0..routine.count {
+            for k in 0..STRIDE {
+                put(inout state, k, get(in entry.states.as_slice(), (i *% STRIDE) +% k));
+            }
+            let record = unwind_at(in state.as_slice());
+            if !record.as_slice().eq(in open.as_slice()) {
+                let offset = program.offsets
+                    .try_get(routine.first +% i)
+                    .unwrap_or(routine.code_end);
+                if !open.is_empty() && start < offset {
+                    add_unwind(inout assembly, start, offset, in open.as_slice());
+                }
+                open = record;
+                start = offset;
+            }
+        }
+        if !open.is_empty() && start < routine.code_end {
+            add_unwind(inout assembly, start, routine.code_end, in open.as_slice());
+        }
+    }
 }
 
 // ------------------------------------------------------- constant time

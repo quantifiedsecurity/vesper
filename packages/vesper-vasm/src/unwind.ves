@@ -1,0 +1,99 @@
+// The Win64 `UNWIND_INFO` record of a stretch of a routine's code whose stack
+// allocation and saved registers stay the same. It has no prolog: every code
+// applies at every address of the stretch.
+
+// The record's version, with no handler or chaining flags.
+const VERSION: u8 = 1;
+const PROLOG_BYTES: u8 = 0;
+const NO_FRAME_REGISTER: u8 = 0;
+// The unwind operations, the low half of a code's second byte; the high half
+// is the operation's register or size.
+const ALLOC_LARGE: u64 = 1;
+const ALLOC_SMALL: u64 = 2;
+const SAVE_NONVOL: u64 = 4;
+const SAVE_XMM128: u64 = 8;
+const INFO_SCALE: u64 = 16;
+const CODE_OFFSET: u8 = 0;
+// The unit of an allocation and of a general register's slot, and of an XMM
+// register's slot.
+const WORD_BYTES: u64 = 8;
+const XMM_BYTES: u64 = 16;
+// The largest allocation `ALLOC_SMALL` holds.
+const SMALL_ALLOCATION: u64 = 128;
+// The largest operand of the near forms, which count in units.
+const NEAR_UNITS: u64 = 65535;
+const CODE_BYTES: u64 = 2;
+const RECORD_ALIGN: u64 = 4;
+const BYTE_VALUES: u64 = 256;
+
+// A preserved register kept `offset` bytes above the stack pointer: a general
+// register by its number, or an XMM register by its number.
+pub copy struct Save {
+    pub vector: bool,
+    pub register: u64,
+    pub offset: u64,
+}
+
+fn put_code(inout codes: ChunkSeq[u8], operation: u64, info: u64) {
+    codes.push(CODE_OFFSET);
+    codes.push(wrapping_u8(info *% INFO_SCALE +% operation));
+}
+
+fn put_operand(inout codes: ChunkSeq[u8], units: u64) {
+    codes.push(wrapping_u8(units % BYTE_VALUES));
+    codes.push(wrapping_u8(units / BYTE_VALUES));
+}
+
+// The code of a register kept `units` of its size up; none when that has no
+// near form.
+fn put_save(inout codes: ChunkSeq[u8], operation: u64, register: u64, units: u64) {
+    if units <= NEAR_UNITS {
+        put_code(inout codes, operation, register);
+        put_operand(inout codes, units);
+    }
+}
+
+// The record of `depth` bytes allocated below the return address and the
+// registers `saves`. Empty when there is nothing to record, so the stretch is
+// a frameless leaf, or when the allocation has no near form.
+pub fn unwind_info(depth: u64, in saves: Slice[Save]) -> ChunkSeq[u8] {
+    let mut codes = ChunkSeq::new[u8]();
+    // The saves come first: the unwinder reads them from the stack pointer it
+    // starts with, before it gives the allocation back.
+    for i in 0..saves.len() {
+        let save = match saves.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        if save.vector {
+            if save.offset % XMM_BYTES == 0 {
+                put_save(inout codes, SAVE_XMM128, save.register, save.offset / XMM_BYTES);
+            }
+        } else if save.offset % WORD_BYTES == 0 {
+            put_save(inout codes, SAVE_NONVOL, save.register, save.offset / WORD_BYTES);
+        }
+    }
+    let words = depth / WORD_BYTES;
+    if depth % WORD_BYTES != 0 || words > NEAR_UNITS {
+        return ChunkSeq::new[u8]();
+    }
+    if depth > SMALL_ALLOCATION {
+        put_code(inout codes, ALLOC_LARGE, 0);
+        put_operand(inout codes, words);
+    } else if depth != 0 {
+        put_code(inout codes, ALLOC_SMALL, words -% 1);
+    }
+    let mut record = ChunkSeq::new[u8]();
+    if codes.is_empty() {
+        return record;
+    }
+    record.push(VERSION);
+    record.push(PROLOG_BYTES);
+    record.push(wrapping_u8(codes.len() / CODE_BYTES));
+    record.push(NO_FRAME_REGISTER);
+    record.extend(in codes.as_slice());
+    while (record.len() % RECORD_ALIGN) != 0 {
+        record.push(0);
+    }
+    record
+}

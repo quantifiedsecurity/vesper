@@ -128,6 +128,40 @@ test {
             && lowered.text[(lowered.text.len() -% want.len())..lowered.text.len()].eq(in want)
     }
 
+    // One line per stretch of code with an unwind record, `symbol begin end
+    // record`.
+    fn unwind_listing(in assembly: Assembly) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        for i in 0..assembly.unwinds.len() {
+            let unwind = match assembly.unwinds.try_get(i) {
+                Option::Some(u) => u,
+                Option::None => continue,
+            };
+            if let Option::Some(symbol) = assembly.symbols.try_get(unwind.symbol) {
+                put_name(inout r#out, in assembly, symbol.name_start, symbol.name_end);
+                r#out.extend(in " ".as_bytes());
+                put_digits(inout r#out, unwind.begin);
+                r#out.extend(in " ".as_bytes());
+                put_digits(inout r#out, unwind.end);
+                r#out.extend(in " ".as_bytes());
+                for k in unwind.record_start..unwind.record_end {
+                    put_hex(inout r#out, assembly.records.try_get(k).unwrap_or(0));
+                }
+                r#out.extend(in "\n".as_bytes());
+            }
+        }
+        r#out
+    }
+
+    // Only a Win64 routine has records, and none where its stack pointer is
+    // as the caller left it.
+    fn test_win64_unwind_records() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = win64)\nroutine f { preserves : [rbx, xmm6] clobbers : [flags] } {\n-- push rbx\n~~ rsp, flags <- sub.u64 rsp, 48\n[rsp + 32] <= movaps.u128 xmm6\nrbx <- mov.u64 1\nxmm6 <- movaps.u128 [rsp]\nxmm6 <- movaps.u128 [rsp + 32]\n~~ rsp, flags <- add.u64 rsp, 48\nrbx <- pop\n>> -- ret\nexport @second:\n~~ rsp, flags <- sub.u64 rsp, 136\n~~ rsp, flags <- add.u64 rsp, 136\n>> -- ret\n}\ncontract h() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine h {} {\n-- push rax\nrax <- pop\n>> -- ret\n}";
+        let file = assemble_file(in source.as_bytes());
+        let want = "f 1 5 0100010000020000\nf 5 17 0100010000620000\nf 17 21 010003000034060000620000\nf 21 26 01000500003406000068020000620000\nf 26 30 010003000034060000620000\nf 30 31 010003000034000000020000\nsecond 7 14 0100020000011100\n";
+        file.ok && unwind_listing(in file.assembly).as_slice().eq(in want.as_bytes())
+    }
+
     // Whether `source` is refused at `line` with `message`.
     fn refuses(in source: Str, line: u64, in message: Str) -> bool {
         let lowered = lower(in source.as_bytes());
