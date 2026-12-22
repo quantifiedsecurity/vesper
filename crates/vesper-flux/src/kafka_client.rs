@@ -232,7 +232,7 @@ impl Client {
         max_bytes: i32,
         committed: bool,
     ) -> KResult<Fetched> {
-        let body = channel::cluster_fetch(
+        let fetched = channel::cluster_fetch(
             &mut self.cluster,
             &mut self.routes,
             topic.as_bytes(),
@@ -240,11 +240,12 @@ impl Client {
             offset,
             i64::from(max_bytes),
             committed,
+            u64::try_from(self.max_decoded).unwrap_or(u64::MAX),
             &mut self.refusal,
             self.retry_ms,
         )
         .map_err(|e| self.refused(e, &format!("{topic}/{partition}"), |_| "fetch".to_string()))?;
-        codec::fetch(&body, partition, self.max_decoded, committed)
+        Ok(codec::fetched(&fetched))
     }
 
     /// Produce a batch: the base offset. A duplicate sequence number (an
@@ -279,7 +280,7 @@ impl Client {
         batch: &[u8],
         retry_ms: u64,
     ) -> KResult<i64> {
-        let body = channel::cluster_produce(
+        channel::cluster_produce(
             &mut self.cluster,
             &mut self.routes,
             topic.as_bytes(),
@@ -293,8 +294,7 @@ impl Client {
         .map_err(|e| {
             let subject = format!("{topic}/{partition}");
             self.refused(e, &subject, |m| format!("produce {subject}: {m}"))
-        })?;
-        codec::produce(&body, topic, partition)
+        })
     }
 
     // ------------------------------------------------------------------

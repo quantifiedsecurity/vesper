@@ -1,11 +1,8 @@
-//! The Kafka replies the client reads in Rust, decoded by the Vesper port
-//! (`vesper/src/kafka_api.ves`): Fetch, Produce and OffsetFetch, and the
-//! failures of the `@vesper/flux-channel` operations. The requests and the
-//! other replies are `@vesper/flux-channel`'s.
+//! What `@vesper/flux-channel` hands back that the client still builds in
+//! Rust: the records of a decoded Fetch, committed offsets, and the failures
+//! of the operations. The requests and replies are the Vesper libraries'.
 use super::client::{Committed, Fetched};
-use super::wire::{
-    Fail, KResult, MALFORMED, channel_fail, code, committed_records, decode_batches,
-};
+use super::wire::{Fail, KResult, KafkaRecord, MALFORMED, channel_fail};
 use crate::Error;
 use crate::port::binding::{self as port, KwErr};
 use crate::port::channel_binding as channel;
@@ -37,6 +34,49 @@ const NOT_TRANSACTIONAL: u64 = 11;
 const TRANSACTION_OPEN: u64 = 12;
 const NO_TRANSACTION: u64 = 13;
 const PRODUCE_RESPONSE: u64 = 15;
+
+/// Why a reply the broker accepted cannot be read, by the reasons the Vesper
+/// decoders raise.
+const CORRUPT_COMPRESSION: u64 = 20;
+const EXPANSION_LIMIT: u64 = 21;
+const UNKNOWN_CODEC: u64 = 22;
+const BATCH_LENGTH: u64 = 23;
+const LEGACY_FORMAT: u64 = 24;
+const BATCH_CHECKSUM: u64 = 25;
+const BATCH_HEADER: u64 = 26;
+const BATCH_OFFSET: u64 = 27;
+const NO_PARTITION: u64 = 28;
+const RECORD_LENGTH: u64 = 31;
+const RECORD_HEADERS: u64 = 32;
+const TRAILING_BYTES: u64 = 33;
+const RECORD_OFFSET: u64 = 34;
+const CONTROL_RECORD: u64 = 35;
+
+/// The failure of a reply that cannot be read.
+pub(crate) fn reply_fail(e: channel::vesper__flux_2wire__KwErr) -> Fail {
+    use channel::vesper__flux_2wire__KwErr as E;
+    let E::WireProtocol(why) = e else {
+        return MALFORMED;
+    };
+    Fail::Proto(match why {
+        PRODUCE_RESPONSE => "produce response",
+        CORRUPT_COMPRESSION => "corrupt compressed batch",
+        EXPANSION_LIMIT => "decompressed batch too large",
+        UNKNOWN_CODEC => "unknown compression codec",
+        BATCH_LENGTH => "batch length",
+        LEGACY_FORMAT => "legacy message format",
+        BATCH_CHECKSUM => "batch checksum",
+        BATCH_HEADER => "batch header",
+        BATCH_OFFSET => "batch offset",
+        NO_PARTITION => "fetch response",
+        RECORD_LENGTH => "record length",
+        RECORD_HEADERS => "record headers",
+        TRAILING_BYTES => "record trailing bytes",
+        RECORD_OFFSET => "record offset",
+        CONTROL_RECORD => "control record",
+        _ => return MALFORMED,
+    })
+}
 
 /// A producer operation's failure; `what` names the request a broker
 /// refused.
@@ -115,108 +155,61 @@ fn coded(e: KwErr, body: &[u8], what: impl FnOnce(String) -> String) -> Fail {
 // Responses
 // ----------------------------------------------------------------------
 
-// The response decoders' words. A span of the body is two words, its start
-// and its length.
+// The words of the decoders below.
 
-/// A status word of a decoder that reads entries: the end, one more entry,
-/// or a broker error code in the next word.
-const STATUS_END: i64 = 0;
-const STATUS_ENTRY: i64 = 1;
-const STATUS_CODE: i64 = 2;
-/// Words of a found flag and its value; a found flag of 0 is none.
-const NOT_FOUND: i64 = 0;
-/// Fetch: per entry its status, high watermark, last stable offset, log
-/// start, records span and aborted count, then (producer id, first offset)
-/// per aborted transaction; after the last entry the status and its code.
-mod fetch_w {
-    pub const HIGH_WATERMARK: usize = 1;
-    pub const LAST_STABLE: usize = 2;
-    pub const LOG_START: usize = 3;
-    pub const RECORDS_AT: usize = 4;
-    pub const RECORDS_LEN: usize = 5;
-    pub const ABORTED: usize = 6;
-    pub const ENTRY_WORDS: usize = 7;
-    pub const ABORTED_WORDS: usize = 2;
-    pub const CODE: usize = 1;
-}
-/// Produce: found, the error code, the base offset and the message span.
-mod produce_w {
-    pub const FOUND: usize = 0;
-    pub const CODE: usize = 1;
-    pub const BASE_OFFSET: usize = 2;
-    pub const MESSAGE_AT: usize = 3;
-    pub const MESSAGE_LEN: usize = 4;
-}
-/// The base offset Produce reports for a duplicate sequence.
-const DUPLICATE_OFFSET: i64 = -1;
 /// OffsetFetch: per partition its id, offset and metadata span.
 const OFFSET_FETCH_WORDS: usize = 4;
+/// Words per record of a decoded Fetch (offset, timestamp, key start and
+/// length, value start and length, header count) and per header (key start
+/// and length, value start and length), spanning its payload.
+const RECORD_WORDS: usize = 7;
+const HEADER_WORDS: usize = 4;
 
-/// Fetch: the last entry of `partition`; each entry's batches are decoded
-/// before the next is read, as the Rust client did.
-pub(crate) fn fetch(
-    body: &[u8],
-    partition: i32,
-    max_decoded: usize,
-    committed: bool,
-) -> KResult<Fetched> {
-    let w = port::kw_resp_fetch(body, i64::from(partition));
-    let mut out = None;
-    let mut i = 0;
-    while w[i] == STATUS_ENTRY {
-        let na = usize::try_from(w[i + fetch_w::ABORTED]).unwrap_or(0);
-        let next = i + fetch_w::ENTRY_WORDS + fetch_w::ABORTED_WORDS * na;
-        let aborted: Vec<(i64, i64)> = w[i + fetch_w::ENTRY_WORDS..next]
-            .as_chunks::<{ fetch_w::ABORTED_WORDS }>()
-            .0
-            .iter()
-            .map(|a| (a[0], a[1]))
-            .collect();
-        let batches = decode_batches(
-            span(
-                body,
-                w[i + fetch_w::RECORDS_AT],
-                w[i + fetch_w::RECORDS_LEN],
-            ),
-            max_decoded,
-        )?;
-        let (records, end) = committed_records(batches, &aborted, committed);
-        out = Some(Fetched {
-            high_watermark: w[i + fetch_w::HIGH_WATERMARK],
-            last_stable: w[i + fetch_w::LAST_STABLE],
-            log_start: w[i + fetch_w::LOG_START],
-            records,
-            end,
-        });
-        i = next;
-    }
-    match w[i] {
-        STATUS_END => {}
-        STATUS_CODE => {
-            return Err(Fail::Code(w[i + fetch_w::CODE] as i16, "fetch".to_string()));
-        }
-        _ => return Err(MALFORMED),
-    }
-    out.ok_or(Fail::Proto("fetch response"))
-}
-
-/// Produce: the base offset; a duplicate sequence (an idempotent retry the
-/// broker already appended) is offset -1.
-pub(crate) fn produce(body: &[u8], topic: &str, partition: i32) -> KResult<i64> {
-    let w = port::kw_resp_produce(body, i64::from(partition)).map_err(|e| fail(e, ""))?;
-    if w[produce_w::FOUND] == NOT_FOUND {
-        return Err(Fail::Proto("produce response"));
-    }
-    match w[produce_w::CODE] {
-        c if c == i64::from(code::NONE) => Ok(w[produce_w::BASE_OFFSET]),
-        c if c == i64::from(code::DUPLICATE_SEQUENCE_NUMBER) => Ok(DUPLICATE_OFFSET),
-        c => Err(Fail::Code(
-            c as i16,
-            format!(
-                "produce {topic}/{partition}: {}",
-                text(body, w[produce_w::MESSAGE_AT], w[produce_w::MESSAGE_LEN])
-            ),
-        )),
+/// The records of a Fetch the Vesper client decoded.
+pub(crate) fn fetched(reply: &channel::vesper__flux_2client__Fetched) -> Fetched {
+    let reply = reply.decode();
+    let body = reply.payload.as_slice();
+    let field = |at: i64, len: i64| (len >= 0).then(|| span(body, at, len).to_vec());
+    let mut headers = reply.headers.as_chunks::<HEADER_WORDS>().0.iter();
+    let records = reply
+        .records
+        .as_chunks::<RECORD_WORDS>()
+        .0
+        .iter()
+        .map(
+            |&[
+                offset,
+                timestamp,
+                key_at,
+                key_len,
+                value_at,
+                value_len,
+                count,
+            ]| {
+                let headers = headers
+                    .by_ref()
+                    .take(count as usize)
+                    .map(|&[key_at, key_len, value_at, value_len]| {
+                        let value = span(body, value_at as i64, value_len as i64);
+                        (text(body, key_at as i64, key_len as i64), value.to_vec())
+                    })
+                    .collect();
+                let record = KafkaRecord {
+                    key: field(key_at, key_len),
+                    value: field(value_at, value_len),
+                    headers,
+                    timestamp,
+                };
+                (offset, record)
+            },
+        )
+        .collect();
+    Fetched {
+        high_watermark: reply.high_watermark,
+        last_stable: reply.last_stable,
+        log_start: reply.log_start,
+        records,
+        end: reply.has_end.then_some(reply.end),
     }
 }
 

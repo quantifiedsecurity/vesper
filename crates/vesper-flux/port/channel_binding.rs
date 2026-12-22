@@ -33,6 +33,7 @@ pub enum ChannelError {
     NoBroker,
     DiscoveryRequired,
     ChannelWire { error: vesper__flux_2wire__KwErr },
+    ChannelReply { error: vesper__flux_2wire__KwErr },
     UnsupportedApiVersion { key: i64, version: i64 },
     ChannelAuth { error: vesper__flux_2auth__AuthError },
     ChannelTransport { error: vesper__flux_2pulse__SocketError },
@@ -67,25 +68,29 @@ impl Abi for ChannelError {
                 out[0] = 6;
                 Abi::put(f0, &mut out[1..]);
             }
-            ChannelError::UnsupportedApiVersion { key: f0, version: f1 } => {
+            ChannelError::ChannelReply { error: f0 } => {
                 out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+            }
+            ChannelError::UnsupportedApiVersion { key: f0, version: f1 } => {
+                out[0] = 8;
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
             }
             ChannelError::ChannelAuth { error: f0 } => {
-                out[0] = 8;
-                Abi::put(f0, &mut out[1..]);
-            }
-            ChannelError::ChannelTransport { error: f0 } => {
                 out[0] = 9;
                 Abi::put(f0, &mut out[1..]);
             }
-            ChannelError::ChannelTls { error: f0 } => {
+            ChannelError::ChannelTransport { error: f0 } => {
                 out[0] = 10;
                 Abi::put(f0, &mut out[1..]);
             }
-            ChannelError::SourceIndexError { error: f0 } => {
+            ChannelError::ChannelTls { error: f0 } => {
                 out[0] = 11;
+                Abi::put(f0, &mut out[1..]);
+            }
+            ChannelError::SourceIndexError { error: f0 } => {
+                out[0] = 12;
                 Abi::put(f0, &mut out[1..]);
             }
         }
@@ -99,11 +104,12 @@ impl Abi for ChannelError {
             4 => ChannelError::NoBroker,
             5 => ChannelError::DiscoveryRequired,
             6 => ChannelError::ChannelWire { error: Abi::get(&words[1..]) },
-            7 => ChannelError::UnsupportedApiVersion { key: Abi::get(&words[1..]), version: Abi::get(&words[2..]) },
-            8 => ChannelError::ChannelAuth { error: Abi::get(&words[1..]) },
-            9 => ChannelError::ChannelTransport { error: Abi::get(&words[1..]) },
-            10 => ChannelError::ChannelTls { error: Abi::get(&words[1..]) },
-            11 => ChannelError::SourceIndexError { error: Abi::get(&words[1..]) },
+            7 => ChannelError::ChannelReply { error: Abi::get(&words[1..]) },
+            8 => ChannelError::UnsupportedApiVersion { key: Abi::get(&words[1..]), version: Abi::get(&words[2..]) },
+            9 => ChannelError::ChannelAuth { error: Abi::get(&words[1..]) },
+            10 => ChannelError::ChannelTransport { error: Abi::get(&words[1..]) },
+            11 => ChannelError::ChannelTls { error: Abi::get(&words[1..]) },
+            12 => ChannelError::SourceIndexError { error: Abi::get(&words[1..]) },
             tag => panic!("invalid ChannelError tag {tag} from Vesper"),
         }
     }
@@ -3414,7 +3420,7 @@ unsafe extern "C" {
     fn vesper_flux_channel_cluster_delete_records(cluster: *mut u64, routes: *mut u64, topic: *mut u64, partition: i64, offset: i64, refusal: *mut u64, retry_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_cluster_deliver(cluster: *mut u64, routes: *mut u64, topic: *mut u64, partition: i64, producer: *mut u64, batch: *mut u64, refusal: *mut u64, retry_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_cluster_disconnect(cluster: *mut u64, routes: *mut u64, node: i64) -> i64;
-    fn vesper_flux_channel_cluster_fetch(cluster: *mut u64, routes: *mut u64, topic: *mut u64, partition: i64, offset: i64, max_bytes: i64, committed: i64, refusal: *mut u64, retry_ms: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_fetch(result: *mut u64, cluster: *mut u64, routes: *mut u64, topic: *mut u64, partition: i64, offset: i64, max_bytes: i64, committed: i64, max_decoded: i64, refusal: *mut u64, retry_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_cluster_finish_transaction(cluster: *mut u64, routes: *mut u64, producer: *mut u64, commit: i64, refusal: *mut u64, retry_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_cluster_group_heartbeat(cluster: *mut u64, routes: *mut u64, member: *mut u64, refusal: *mut u64, retry_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_cluster_group_join(cluster: *mut u64, routes: *mut u64, member: *mut u64, refusal: *mut u64, retry_ms: i64, fail: *mut u64) -> i64;
@@ -4105,14 +4111,15 @@ pub fn cluster_disconnect(cluster: &mut Cluster, routes: &mut vesper__flux_2clie
 }
 
 /// Calls `cluster_fetch` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_fetch`).
-pub fn cluster_fetch(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, topic: &[u8], partition: i64, offset: i64, max_bytes: i64, committed: bool, refusal: &mut Refusal, retry_ms: u64) -> Result<Vec<u8>, ChannelError> {
+pub fn cluster_fetch(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, topic: &[u8], partition: i64, offset: i64, max_bytes: i64, committed: bool, max_decoded: u64, refusal: &mut Refusal, retry_ms: u64) -> Result<vesper__flux_2client__Fetched, ChannelError> {
+    let mut result = [0u64; 8];
     let mut fail = [0u64; 7];
     // SAFETY: `vesper_flux_channel_cluster_fetch` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice(topic, |view_topic| unsafe { vesper_flux_channel_cluster_fetch(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), view_topic, partition as i64, offset as i64, max_bytes as i64, committed as i64, refusal.words.as_mut_ptr(), retry_ms as i64, fail.as_mut_ptr()) });
+    let raw = vesper_port_abi::with_slice(topic, |view_topic| unsafe { vesper_flux_channel_cluster_fetch(result.as_mut_ptr(), cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), view_topic, partition as i64, offset as i64, max_bytes as i64, committed as i64, max_decoded as i64, refusal.words.as_mut_ptr(), retry_ms as i64, fail.as_mut_ptr()) });
     match fail[0] {
-        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        0 => Ok(unsafe { vesper__flux_2client__Fetched::from_words(&result[0..]) }),
         1 => Err(<ChannelError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_fetch"),
     }
@@ -4300,14 +4307,14 @@ pub fn cluster_partitions(cluster: &mut Cluster, routes: &mut vesper__flux_2clie
 }
 
 /// Calls `cluster_produce` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_produce`).
-pub fn cluster_produce(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, topic: &[u8], partition: i64, has_txn: bool, txn: &[u8], batch: &[u8], refusal: &mut Refusal, retry_ms: u64) -> Result<Vec<u8>, ChannelError> {
+pub fn cluster_produce(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, topic: &[u8], partition: i64, has_txn: bool, txn: &[u8], batch: &[u8], refusal: &mut Refusal, retry_ms: u64) -> Result<i64, ChannelError> {
     let mut fail = [0u64; 7];
     // SAFETY: `vesper_flux_channel_cluster_produce` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(topic, |view_topic| vesper_port_abi::with_slice(txn, |view_txn| vesper_port_abi::with_slice(batch, |view_batch| unsafe { vesper_flux_channel_cluster_produce(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), view_topic, partition as i64, has_txn as i64, view_txn, view_batch, refusal.words.as_mut_ptr(), retry_ms as i64, fail.as_mut_ptr()) })));
     match fail[0] {
-        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        0 => Ok(raw),
         1 => Err(<ChannelError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_produce"),
     }
@@ -5244,8 +5251,8 @@ impl Cluster {
     }
 
     /// `cluster_fetch` (`vesper_flux_channel_cluster_fetch`).
-    pub fn fetch(&mut self, routes: &mut vesper__flux_2client__Client, topic: &[u8], partition: i64, offset: i64, max_bytes: i64, committed: bool, refusal: &mut Refusal, retry_ms: u64) -> Result<Vec<u8>, ChannelError> {
-        cluster_fetch(self, routes, topic, partition, offset, max_bytes, committed, refusal, retry_ms)
+    pub fn fetch(&mut self, routes: &mut vesper__flux_2client__Client, topic: &[u8], partition: i64, offset: i64, max_bytes: i64, committed: bool, max_decoded: u64, refusal: &mut Refusal, retry_ms: u64) -> Result<vesper__flux_2client__Fetched, ChannelError> {
+        cluster_fetch(self, routes, topic, partition, offset, max_bytes, committed, max_decoded, refusal, retry_ms)
     }
 
     /// `cluster_finish_transaction` (`vesper_flux_channel_cluster_finish_transaction`).
@@ -5314,7 +5321,7 @@ impl Cluster {
     }
 
     /// `cluster_produce` (`vesper_flux_channel_cluster_produce`).
-    pub fn produce(&mut self, routes: &mut vesper__flux_2client__Client, topic: &[u8], partition: i64, has_txn: bool, txn: &[u8], batch: &[u8], refusal: &mut Refusal, retry_ms: u64) -> Result<Vec<u8>, ChannelError> {
+    pub fn produce(&mut self, routes: &mut vesper__flux_2client__Client, topic: &[u8], partition: i64, has_txn: bool, txn: &[u8], batch: &[u8], refusal: &mut Refusal, retry_ms: u64) -> Result<i64, ChannelError> {
         cluster_produce(self, routes, topic, partition, has_txn, txn, batch, refusal, retry_ms)
     }
 

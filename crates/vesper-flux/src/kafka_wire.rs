@@ -9,8 +9,6 @@
 //! are typed errors, never panics. `@vesper/flux-channel` speaks one version
 //! of each API; a broker that does not offer it fails the call with
 //! `Error::Kafka("unsupported api version")`.
-#[cfg(test)]
-use super::codec;
 use crate::Error;
 use crate::port::channel_binding as channel;
 use std::collections::BTreeMap;
@@ -234,7 +232,6 @@ pub(crate) const MALFORMED: Fail = Fail::Proto("malformed response");
 
 /// Broker error codes.
 pub(crate) mod code {
-    pub const NONE: i16 = 0;
     pub const UNKNOWN_SERVER_ERROR: i16 = -1;
     pub const OFFSET_OUT_OF_RANGE: i16 = 1;
     pub const CORRUPT_MESSAGE: i16 = 2;
@@ -393,6 +390,7 @@ pub(crate) fn channel_fail(e: channel::ChannelError) -> Fail {
             Fail::Io(format!("resolve a broker name: resolver error {status}"))
         }
         E::ChannelWire { .. } => Fail::Proto("response"),
+        E::ChannelReply { error } => super::codec::reply_fail(error),
         // A length, size or correlation the broker got wrong is a protocol
         // failure, not a transport one: retrying cannot fix it.
         E::ChannelTransport {
@@ -417,79 +415,8 @@ const HEADER_OVERHEAD_BYTES: usize = 2 * MAX_VARINT_BYTES;
 /// length and header count.
 const META_WORDS: usize = 4;
 
-/// A batch's bytes before its body (base offset and length), and its
-/// header size.
-const BATCH_LOG_OVERHEAD: usize = 12;
-const BATCH_HEADER_BYTES: usize = 61;
-/// Attribute bits: the codec, a transactional batch, a control batch.
-const ATTR_CODEC_MASK: i64 = 0x7;
+/// The attribute bit of a transactional batch.
 const ATTR_TRANSACTIONAL: i16 = 1 << 4;
-const ATTR_CONTROL: i64 = 1 << 5;
-
-/// `kw_batch_head`'s words: the kind, then for a batch the base offset,
-/// body start and end, stored CRC, attributes, last offset delta, base
-/// timestamp, producer id, record count, the failure to raise after the
-/// CRC check, and the CRC-32C the port computed over the body.
-mod head {
-    pub const KIND: usize = 0;
-    pub const BASE_OFFSET: usize = 1;
-    pub const START: usize = 2;
-    pub const END: usize = 3;
-    pub const CRC: usize = 4;
-    pub const ATTRIBUTES: usize = 5;
-    pub const LAST_DELTA: usize = 6;
-    pub const BASE_TS: usize = 7;
-    pub const PRODUCER_ID: usize = 8;
-    pub const COUNT: usize = 9;
-    pub const FAILURE: usize = 10;
-    /// The CRC-32C of the body from the attributes on, to match `CRC`.
-    pub const CRC_COMPUTED: usize = 11;
-    /// Kinds: no whole batch left, a batch, a negative batch length, a
-    /// legacy magic.
-    pub const KIND_END: i64 = 0;
-    pub const KIND_BATCH: i64 = 1;
-    pub const KIND_BAD_LENGTH: i64 = 2;
-    pub const KIND_LEGACY: i64 = 4;
-    /// Failures: none, malformed.
-    pub const FAILURE_NONE: i64 = 0;
-    pub const FAILURE_MALFORMED: i64 = 1;
-}
-
-/// `kw_decode_records`' results: success, the failures, and a header
-/// buffer too short.
-mod decoded {
-    pub const OK: u64 = 0;
-    pub const RECORD_LENGTH: u64 = 1;
-    pub const RECORD_HEADERS: u64 = 2;
-    pub const TRAILING_BYTES: u64 = 3;
-    pub const RECORD_OFFSET: u64 = 4;
-    pub const CONTROL_RECORD: u64 = 5;
-    pub const HEADERS_FULL: u64 = 7;
-    /// Its cursor words.
-    pub const CURSOR_WORDS: usize = 3;
-    /// Words per record: offset, timestamp, key start and length, value
-    /// start and length, header count.
-    pub const RECORD_WORDS: usize = 7;
-    pub const OFFSET: usize = 0;
-    pub const TIMESTAMP: usize = 1;
-    pub const KEY_AT: usize = 2;
-    pub const KEY_LEN: usize = 3;
-    pub const VALUE_AT: usize = 4;
-    pub const VALUE_LEN: usize = 5;
-    pub const HEADERS: usize = 6;
-    /// Words per header: key start and length, value start and length.
-    pub const HEADER_WORDS: usize = 4;
-    pub const HEADER_KEY_AT: usize = 0;
-    pub const HEADER_KEY_LEN: usize = 1;
-    pub const HEADER_VALUE_AT: usize = 2;
-    pub const HEADER_VALUE_LEN: usize = 3;
-    /// Headers per record the header buffer first has room for, and its
-    /// most words per raw byte (a header takes two bytes at least).
-    pub const FIRST_HEADERS_PER_RECORD: usize = 4;
-    pub const HEADER_WORDS_PER_BYTE: usize = 2;
-    /// The control marker: a commit (else an abort; negative is none).
-    pub const COMMIT: i64 = 1;
-}
 
 /// Producer identity stamped on a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -589,192 +516,6 @@ pub(crate) fn encode_batch(
     .map_err(|_| Fail::Local(Error::Overflow))
 }
 
-/// One decoded batch.
-#[derive(Clone, Debug)]
-pub(crate) struct Batch {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) base_offset: i64,
-    pub(crate) last_offset: i64,
-    pub(crate) producer_id: i64,
-    pub(crate) transactional: bool,
-    /// `Some(commit)` for a control batch (commit or abort marker).
-    pub(crate) control: Option<bool>,
-    pub(crate) records: Vec<(i64, KafkaRecord)>,
-}
-
-/// Decode concatenated v2 batches; a truncated final batch (the broker cuts
-/// at the size limit) is dropped. Records are only decompressed and decoded
-/// for batches `keep` accepts (by base offset and producer id).
-pub(crate) fn decode_batches(bytes: &[u8], max_decoded: usize) -> KResult<Vec<Batch>> {
-    let mut out = Vec::new();
-    let mut at = 0u64;
-    loop {
-        // The header reads are the port's (`kw_batch_head`); see there for
-        // the words.
-        let h = crate::port::binding::kw_batch_head(bytes, at);
-        match h[head::KIND] {
-            head::KIND_END => break,
-            head::KIND_BATCH => {}
-            head::KIND_BAD_LENGTH => return Err(Fail::Proto("batch length")),
-            head::KIND_LEGACY => return Err(Fail::Proto("legacy message format")),
-            _ => return Err(MALFORMED),
-        }
-        let (start, end) = (h[head::START] as usize, h[head::END] as usize);
-        let body = &bytes[start..end];
-        if h[head::CRC_COMPUTED] != h[head::CRC] {
-            return Err(Fail::Proto("batch checksum"));
-        }
-        match h[head::FAILURE] {
-            head::FAILURE_NONE => {}
-            head::FAILURE_MALFORMED => return Err(MALFORMED),
-            _ => return Err(Fail::Proto("batch header")),
-        }
-        let (base_offset, attributes, last_delta) = (
-            h[head::BASE_OFFSET],
-            h[head::ATTRIBUTES],
-            h[head::LAST_DELTA],
-        );
-        let (base_ts, producer_id, count) = (
-            h[head::BASE_TS],
-            h[head::PRODUCER_ID],
-            h[head::COUNT] as i32,
-        );
-        let transactional = attributes & i64::from(ATTR_TRANSACTIONAL) != 0;
-        let is_control = attributes & ATTR_CONTROL != 0;
-        let codec = (attributes & ATTR_CODEC_MASK) as i16;
-        let raw = decompress(
-            codec,
-            &body[BATCH_HEADER_BYTES - BATCH_LOG_OVERHEAD..],
-            max_decoded,
-        )?;
-        let (control, records) = decode_records(&raw, count, base_offset, base_ts, is_control)?;
-        out.push(Batch {
-            base_offset,
-            last_offset: base_offset
-                .checked_add(last_delta)
-                .ok_or(Fail::Proto("batch offset"))?,
-            producer_id,
-            transactional,
-            control,
-            records,
-        });
-        at = end as u64;
-    }
-    Ok(out)
-}
-
-/// The records of one decompressed batch (`kw_decode_records`): the
-/// control marker (`Some(commit)`) of a control batch, else the records.
-#[allow(clippy::type_complexity)]
-pub(crate) fn decode_records(
-    raw: &[u8],
-    count: i32,
-    base_offset: i64,
-    base_ts: i64,
-    is_control: bool,
-) -> KResult<(Option<bool>, Vec<(i64, KafkaRecord)>)> {
-    let n_rec = count as usize;
-    if n_rec > raw.len() {
-        return Err(MALFORMED);
-    }
-    let mut cur = [0u64; decoded::CURSOR_WORDS];
-    let mut out_rec = vec![0i64; n_rec * decoded::RECORD_WORDS];
-    let max_hdr = raw.len() * decoded::HEADER_WORDS_PER_BYTE;
-    let mut out_hdr = vec![
-        0u64;
-        (n_rec * decoded::FIRST_HEADERS_PER_RECORD * decoded::HEADER_WORDS)
-            .min(max_hdr)
-    ];
-    let mut out_ctrl = [-1i64; 1];
-    let mut status = crate::port::binding::kw_decode_records(
-        raw,
-        n_rec as u64,
-        base_offset,
-        base_ts,
-        u32::from(is_control),
-        &mut cur,
-        &mut out_rec,
-        &mut out_hdr,
-        &mut out_ctrl,
-    );
-    if status == decoded::HEADERS_FULL {
-        out_hdr.resize(max_hdr, 0);
-        status = crate::port::binding::kw_decode_records(
-            raw,
-            n_rec as u64,
-            base_offset,
-            base_ts,
-            u32::from(is_control),
-            &mut cur,
-            &mut out_rec,
-            &mut out_hdr,
-            &mut out_ctrl,
-        );
-    }
-    match status {
-        decoded::OK => {}
-        decoded::RECORD_LENGTH => return Err(Fail::Proto("record length")),
-        decoded::RECORD_HEADERS => return Err(Fail::Proto("record headers")),
-        decoded::TRAILING_BYTES => return Err(Fail::Proto("record trailing bytes")),
-        decoded::RECORD_OFFSET => return Err(Fail::Proto("record offset")),
-        decoded::CONTROL_RECORD => return Err(Fail::Proto("control record")),
-        _ => return Err(MALFORMED),
-    }
-    let control = if is_control {
-        if out_ctrl[0] < 0 {
-            return Err(Fail::Proto("control record"));
-        }
-        Some(out_ctrl[0] == decoded::COMMIT)
-    } else {
-        None
-    };
-    let mut records = Vec::with_capacity(if is_control { 0 } else { n_rec });
-    if !is_control {
-        let mut h_idx = 0usize;
-        for i in 0..n_rec {
-            let rb = i * decoded::RECORD_WORDS;
-            let offset = out_rec[rb + decoded::OFFSET];
-            let timestamp = out_rec[rb + decoded::TIMESTAMP];
-            let key = if out_rec[rb + decoded::KEY_LEN] < 0 {
-                None
-            } else {
-                let s = out_rec[rb + decoded::KEY_AT] as usize;
-                Some(raw[s..s + out_rec[rb + decoded::KEY_LEN] as usize].to_vec())
-            };
-            let value = if out_rec[rb + decoded::VALUE_LEN] < 0 {
-                None
-            } else {
-                let s = out_rec[rb + decoded::VALUE_AT] as usize;
-                Some(raw[s..s + out_rec[rb + decoded::VALUE_LEN] as usize].to_vec())
-            };
-            let nh = out_rec[rb + decoded::HEADERS] as usize;
-            let mut headers = BTreeMap::new();
-            for _ in 0..nh {
-                let hb = h_idx * decoded::HEADER_WORDS;
-                let ks = out_hdr[hb + decoded::HEADER_KEY_AT] as usize;
-                let kl = out_hdr[hb + decoded::HEADER_KEY_LEN] as usize;
-                let k = std::str::from_utf8(&raw[ks..ks + kl])
-                    .map_err(|_| Fail::Proto("record headers"))?
-                    .to_string();
-                let vs = out_hdr[hb + decoded::HEADER_VALUE_AT] as usize;
-                let vl = out_hdr[hb + decoded::HEADER_VALUE_LEN] as usize;
-                headers.insert(k, raw[vs..vs + vl].to_vec());
-                h_idx += 1;
-            }
-            records.push((
-                offset,
-                KafkaRecord {
-                    key,
-                    value,
-                    headers,
-                    timestamp,
-                },
-            ));
-        }
-    }
-    Ok((control, records))
-}
-
 // ----------------------------------------------------------------------
 // Compression
 // ----------------------------------------------------------------------
@@ -792,68 +533,9 @@ pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> 
     })
 }
 
-pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<u8>> {
-    use crate::port::binding::{
-        self as port, vesper__flux_2compression__CompressionError as CodecError,
-    };
-    let limit = u64::try_from(max).map_err(|_| Fail::Local(Error::Overflow))?;
-    match codec {
-        codec_id::NONE => return Ok(payload.to_vec()),
-        codec_id::GZIP => port::kw_gzip_decode(payload, limit),
-        codec_id::SNAPPY => port::kw_snappy_decode(payload, limit),
-        codec_id::LZ4 => port::kw_lz4_decode(payload, limit),
-        codec_id::ZSTD => port::kw_zstd_decode(payload, limit),
-        _ => return Err(Fail::Proto("unknown compression codec")),
-    }
-    .map_err(|error| match error {
-        CodecError::ExpansionLimit => Fail::Proto("decompressed batch too large"),
-        CodecError::CorruptBatch => Fail::Proto("corrupt compressed batch"),
-        CodecError::TruncatedXerial => MALFORMED,
-    })
-}
-
 // ----------------------------------------------------------------------
 // Fetch filtering
 // ----------------------------------------------------------------------
-
-/// Data records of `batches` a read-committed consumer sees, given the
-/// fetch response's aborted transactions `(producer id, first offset)`, in
-/// offset order; and the offset after the last batch (control and aborted
-/// batches included), if any batch was returned.
-pub(crate) fn committed_records(
-    batches: Vec<Batch>,
-    aborted: &[(i64, i64)],
-    read_committed: bool,
-) -> (Vec<(i64, KafkaRecord)>, Option<i64>) {
-    let mut aborted: Vec<(i64, i64)> = aborted.to_vec();
-    aborted.sort_by_key(|(_, first)| *first);
-    let mut pending = aborted.into_iter().peekable();
-    let mut open: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    let mut end = None;
-    for batch in batches {
-        end = Some(batch.last_offset + 1);
-        while let Some(&(pid, first)) = pending.peek() {
-            if first <= batch.last_offset {
-                open.insert(pid);
-                pending.next();
-            } else {
-                break;
-            }
-        }
-        if let Some(commit) = batch.control {
-            if !commit {
-                open.remove(&batch.producer_id);
-            }
-            continue;
-        }
-        if read_committed && batch.transactional && open.contains(&batch.producer_id) {
-            continue;
-        }
-        out.extend(batch.records);
-    }
-    (out, end)
-}
 
 #[cfg(test)]
 #[path = "kafka_compression_tests.rs"]
@@ -874,8 +556,9 @@ mod tests {
         }
     }
 
-    /// Where a v2 batch's magic, stored CRC-32C and the attributes it
-    /// covers sit in the frame.
+    /// Where a v2 batch's length ends, and where its magic, stored CRC-32C
+    /// and the attributes it covers sit in the frame.
+    const BATCH_LOG_OVERHEAD: usize = 12;
     const TEST_MAGIC_AT: usize = 16;
     const TEST_CRC_AT: std::ops::Range<usize> = 17..21;
     const TEST_ATTRIBUTES_AT: usize = 21;
@@ -884,6 +567,12 @@ mod tests {
     const CRC_SHORT_LENGTHS: usize = 70;
     const CRC_LONG_CASES: u64 = 200;
     const CRC_LONG_MAX: u64 = 70_000;
+
+    /// `kw_batch_head`'s words for a whole batch: its kind, and the CRC-32C
+    /// computed over the body.
+    const HEAD_KIND: usize = 0;
+    const HEAD_CRC_COMPUTED: usize = 11;
+    const HEAD_KIND_BATCH: i64 = 1;
 
     /// A frame whose header reads as a v2 batch, with `tail` after the CRC.
     fn crc_frame(tail: &[u8]) -> Vec<u8> {
@@ -915,9 +604,9 @@ mod tests {
         for tail in &tails {
             let frame = crc_frame(tail);
             let h = crate::port::binding::kw_batch_head(&frame, 0);
-            assert_eq!(h[head::KIND], head::KIND_BATCH, "length {}", tail.len());
+            assert_eq!(h[HEAD_KIND], HEAD_KIND_BATCH, "length {}", tail.len());
             assert_eq!(
-                h[head::CRC_COMPUTED] as u32,
+                h[HEAD_CRC_COMPUTED] as u32,
                 crc32c::crc32c(&frame[TEST_ATTRIBUTES_AT..]),
                 "length {}",
                 tail.len()
@@ -926,122 +615,10 @@ mod tests {
     }
 
     #[test]
-    fn encoded_batches_carry_the_crc32c_and_a_flipped_byte_fails_it() {
+    fn encoded_batches_carry_the_crc32c() {
         let records: Vec<_> = (0..40).map(rec).collect();
         let batch = encode_batch(&records, KafkaCompression::None, ProducerStamp::NONE).unwrap();
         let stored = u32::from_be_bytes(batch[TEST_CRC_AT].try_into().unwrap());
         assert_eq!(stored, crc32c::crc32c(&batch[TEST_ATTRIBUTES_AT..]));
-        assert_eq!(decode_batches(&batch, usize::MAX).unwrap().len(), 1);
-        let mut bad = batch.clone();
-        let last = bad.len() - 1;
-        bad[last] ^= 1;
-        assert!(matches!(
-            decode_batches(&bad, usize::MAX),
-            Err(Fail::Proto("batch checksum"))
-        ));
-    }
-
-    #[test]
-    fn batches_round_trip_in_every_codec() {
-        let records: Vec<_> = (0..40).map(rec).collect();
-        for codec in [
-            KafkaCompression::None,
-            KafkaCompression::Gzip,
-            KafkaCompression::Snappy,
-            KafkaCompression::Lz4,
-            KafkaCompression::Zstd,
-        ] {
-            let stamp = ProducerStamp {
-                id: 7,
-                epoch: 2,
-                sequence: 11,
-                transactional: true,
-            };
-            let mut bytes = encode_batch(&records, codec, stamp).unwrap();
-            // Rebase to offset 100 as a broker would.
-            bytes[..8].copy_from_slice(&100i64.to_be_bytes());
-            let batches = decode_batches(&bytes, 1 << 20).unwrap();
-            assert_eq!(batches.len(), 1, "{codec:?}");
-            let b = &batches[0];
-            assert_eq!((b.base_offset, b.last_offset), (100, 139));
-            assert!(b.transactional && b.control.is_none());
-            assert_eq!(b.producer_id, 7);
-            let got: Vec<_> = b.records.iter().map(|(_, r)| r.clone()).collect();
-            assert_eq!(got, records, "{codec:?}");
-            assert_eq!(b.records[5].0, 105);
-            // A bounded decoder refuses an oversized expansion.
-            if codec != KafkaCompression::None {
-                assert!(decode_batches(&bytes, 100).is_err(), "{codec:?}");
-            }
-            // Any flipped payload byte fails the checksum.
-            let mut bad = bytes.clone();
-            let n = bad.len();
-            bad[n - 3] ^= 0x40;
-            assert!(decode_batches(&bad, 1 << 20).is_err(), "{codec:?}");
-            // A truncated tail batch is dropped, not an error.
-            let mut two = bytes.clone();
-            two.extend_from_slice(&bytes[..bytes.len() - 5]);
-            assert_eq!(decode_batches(&two, 1 << 20).unwrap().len(), 1);
-        }
-    }
-
-    #[test]
-    fn raw_snappy_blocks_decode_too() {
-        // Length five, the literal "a", then a copy of the four bytes after it.
-        let block = [5, 0, b'a', 15, 1, 0, 0, 0];
-        assert_eq!(decompress(2, &block, 4096).unwrap(), b"aaaaa");
-        assert!(decompress(2, &block, 4).is_err());
-        assert!(decompress(9, &block, 4096).is_err());
-    }
-
-    #[test]
-    fn malformed_bytes_are_errors_not_panics() {
-        let good = encode_batch(&[rec(3)], KafkaCompression::None, ProducerStamp::NONE).unwrap();
-        for cut in 0..good.len() {
-            let _ = decode_batches(&good[..cut], 1 << 20);
-        }
-        let mut x: u64 = 0x1234_5678;
-        for _ in 0..2000 {
-            let mut b = good.clone();
-            for _ in 0..3 {
-                x = x
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                let i = (x >> 33) as usize % b.len();
-                b[i] ^= (x >> 13) as u8;
-            }
-            let _ = decode_batches(&b, 1 << 20);
-        }
-    }
-
-    #[test]
-    fn aborted_transactions_are_filtered() {
-        let mk = |base: i64, pid: i64, txn: bool, control: Option<bool>, n: i64| Batch {
-            base_offset: base,
-            last_offset: base + n - 1,
-            producer_id: pid,
-            transactional: txn,
-            control,
-            records: if control.is_some() {
-                Vec::new()
-            } else {
-                (0..n).map(|i| (base + i, rec(i as u8))).collect()
-            },
-        };
-        let batches = vec![
-            mk(0, 1, true, None, 2),        // aborted
-            mk(2, 2, true, None, 2),        // committed
-            mk(4, 1, true, Some(false), 1), // abort marker for 1
-            mk(5, 2, true, Some(true), 1),  // commit marker for 2
-            mk(6, 1, true, None, 1),        // a later, committed txn of 1
-            mk(7, 1, true, Some(true), 1),
-            mk(8, -1, false, None, 1), // non-transactional
-        ];
-        let (recs, end) = committed_records(batches.clone(), &[(1, 0)], true);
-        let offsets: Vec<i64> = recs.iter().map(|(o, _)| *o).collect();
-        assert_eq!(offsets, vec![2, 3, 6, 8]);
-        assert_eq!(end, Some(9));
-        let (recs, _) = committed_records(batches, &[(1, 0)], false);
-        assert_eq!(recs.len(), 6);
     }
 }

@@ -96,12 +96,6 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "            if n == 0 || n > max_rows {\n",
         "            if n > max_rows {\n",
     ),
-    // kafka_wire (vesper/records/src/kafka_wire.ves): decoded record keys are dropped.
-    (
-        "kafka_wire",
-        "        si64(inout out_rec, rb +% 3, klen_i);\n",
-        "        si64(inout out_rec, rb +% 3, -1);\n",
-    ),
     // circuit (vesper/src/circuit.ves): a planned join is keyed by its
     // right column.
     (

@@ -1,5 +1,6 @@
-//! Records through the codecs and the Rust reply decoders. The codecs' own
-//! answers are replayed by tests/executable/flux-compression and flux-zstd.
+//! A recorded broker session through the request encoders. The codecs' and
+//! the reply decoders' answers are replayed by tests/executable/flux-compression,
+//! flux-zstd and flux-fetch.
 use super::KafkaCompression;
 use crate::port::binding::{self, vesper__flux_2compression__CompressionError as CompressionError};
 
@@ -35,48 +36,6 @@ const CODECS: &[Codec] = &[
 
 const BATCH: &[u8] = b"account=422\0Kafka record\x13epoch\x03revision\0";
 
-#[test]
-fn native_codecs_preserve_full_kafka_record_batches() {
-    use super::{
-        BATCH_HEADER_BYTES, KafkaRecord, ProducerStamp, decode_batches, encode_batch,
-        encode_records,
-    };
-    let records: Vec<_> = (0i64..2048)
-        .map(|i| KafkaRecord {
-            key: Some(i.to_le_bytes().to_vec()),
-            value: (i % 13 != 0).then(|| BATCH.repeat(3)),
-            headers: [("trace".into(), i.to_be_bytes().to_vec())].into(),
-            timestamp: i,
-        })
-        .collect();
-    let bytes = encode_records(&records, 0).unwrap();
-    for codec in CODECS {
-        let reference = encode_batch(&records, codec.kind, ProducerStamp::NONE).unwrap();
-        let raw = (codec.decode)(&reference[BATCH_HEADER_BYTES..], bytes.len() as u64).unwrap();
-        assert_eq!(raw, bytes, "{:?}", codec.kind);
-        let wire = binding::kw_batch_frame(
-            &(codec.encode)(&raw),
-            i64::from(codec.kind.code()),
-            records.len() as i64,
-            0,
-            records.last().unwrap().timestamp,
-            -1,
-            -1,
-            -1,
-        )
-        .unwrap();
-        let batches = decode_batches(&wire, bytes.len()).unwrap();
-        assert_eq!(batches.len(), 1);
-        assert!(
-            batches[0]
-                .records
-                .iter()
-                .map(|(_, record)| record)
-                .eq(&records)
-        );
-    }
-}
-
 const REPLAY_CLIENT: &str = "flux-replay";
 const REPLAY_TOPIC: &str = "flux-records";
 const REPLAY_PARTITION: i32 = 0;
@@ -84,6 +43,8 @@ const REPLAY_TIMESTAMP: i64 = 1_797_304_254_000;
 const FETCH_BYTES: i32 = 1 << 20;
 const LATEST_OFFSET: i64 = -1;
 const LENGTH_BYTES: usize = size_of::<i32>();
+/// The base offset among `kw_resp_produce`'s words.
+const PRODUCE_BASE_OFFSET: usize = 2;
 
 // The (api key version, flexible reply header) of each request in the trace.
 const API_VERSIONS: (i64, bool) = (0, false);
@@ -94,9 +55,9 @@ const FETCH: (i64, bool) = (11, false);
 const LIST_OFFSETS: (i64, bool) = (5, false);
 const REPLAY_LEADER: i64 = 1;
 
-/// Rebuild each request from its input and decode the captured reply.
+/// Rebuild each request from its input and read the captured reply.
 fn exercise_broker(mut exchange: impl FnMut(&[u8]) -> Vec<u8>) {
-    use super::{KafkaRecord, codec, encode_records};
+    use super::{KafkaRecord, encode_records};
     use crate::port::channel_binding as channel;
     let cid = REPLAY_CLIENT.as_bytes();
     let topic = REPLAY_TOPIC.as_bytes();
@@ -153,10 +114,8 @@ fn exercise_broker(mut exchange: impl FnMut(&[u8]) -> Vec<u8>) {
         let produced = call(PRODUCE, &|v, c| {
             binding::kw_req_produce(v, c, cid, false, b"", topic, partition, &batch).unwrap()
         });
-        assert_eq!(
-            codec::produce(&produced, REPLAY_TOPIC, REPLAY_PARTITION).unwrap(),
-            offset
-        );
+        let produced = binding::kw_resp_produce(&produced, partition).unwrap();
+        assert_eq!(produced[PRODUCE_BASE_OFFSET], offset);
         let fetched = call(FETCH, &|v, c| {
             binding::kw_req_fetch(
                 v,
@@ -170,9 +129,6 @@ fn exercise_broker(mut exchange: impl FnMut(&[u8]) -> Vec<u8>) {
             )
             .unwrap()
         });
-        let records =
-            codec::fetch(&fetched, REPLAY_PARTITION, FETCH_BYTES as usize, false).unwrap();
-        assert_eq!(records.records, [(offset, record)]);
         // The one-partition Fetch v11 reply ends with the record set.
         assert!(fetched.ends_with(&payload));
         let compressed = &fetched[fetched.len() - payload.len()..];
