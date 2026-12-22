@@ -1,0 +1,166 @@
+// The byte form of a parked fiber: a magic word, the header words, the data
+// frame's and saved stack's lengths, their bytes, and a keyed BLAKE3 of all of
+// it. An image holds absolute addresses, so only the process that made it can
+// restore it, which the seal's random key enforces.
+use @vesper-std/hash::blake3::{blake3_keyed, digest_byte};
+use @vesper/chrono::arena::{push_u64_le, read_u64_le};
+use @vesper/chrono::checkpoint::slice_copy;
+
+// `vesper_fiber_image` in ASCII, little-endian: the version of this layout.
+const IMAGE_MAGIC: u64 = 0x31474d4942494656;
+const WORD_BYTES: u64 = 8;
+// The magic, the fourteen header words and the two lengths.
+const PREFIX_WORDS: u64 = 17;
+const PREFIX_BYTES: u64 = PREFIX_WORDS *% WORD_BYTES;
+const SEAL_KEY_BYTES: u64 = 32;
+const SEAL_BYTES: u64 = 32;
+
+// Why bytes are not an image of this process.
+pub enum ImageFault {
+    ImageTruncated,
+    ImageBadMagic,
+    ImageBadSeal,
+}
+
+pub copy struct ImageHeader {
+    pub fiber_id: u64,
+    pub generation: u64,
+    pub parks: u64,
+    pub op: u64,
+    pub flags: u64,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub depth: u64,
+    pub entry: u64,
+    pub entry_arg: u64,
+    pub evidence_header: u64,
+    pub evidence_id: u64,
+    pub stack_base: u64,
+    pub stack_bytes: u64,
+}
+
+pub struct FiberImage {
+    pub header: ImageHeader,
+    pub data: ChunkSeq[u8],
+    // `[saved stack pointer, stack top)`, lowest address first.
+    pub stack: ChunkSeq[u8],
+}
+
+// The key of the images this process seals.
+pub struct ImageSeal {
+    key: ChunkSeq[u8],
+}
+
+pub fn seal_key_len() -> u64 { SEAL_KEY_BYTES }
+
+pub fn seal_of_key(sink key: ChunkSeq[u8]) -> ImageSeal {
+    ImageSeal { key }
+}
+
+fn push_all(inout into: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for i in 0..bytes.len() {
+        into.push(bytes.try_get(i).unwrap_or(0));
+    }
+}
+
+// The seal of `body`, or nothing for a key of the wrong length.
+fn tag_of(in seal: ImageSeal, in body: Slice[u8]) -> ChunkSeq[u8] {
+    let mut tag = ChunkSeq::new[u8]();
+    match blake3_keyed(in seal.key.as_slice(), in body) {
+        Option::Some(digest) => {
+            for i in 0..SEAL_BYTES {
+                tag.push(digest_byte(digest, i).unwrap_or(0));
+            }
+        },
+        Option::None => {},
+    }
+    tag
+}
+
+pub fn encode_image(in seal: ImageSeal, in image: FiberImage) -> ChunkSeq[u8] {
+    let h = image.header;
+    let mut bytes = ChunkSeq::new[u8]();
+    push_u64_le(inout bytes, IMAGE_MAGIC);
+    push_u64_le(inout bytes, h.fiber_id);
+    push_u64_le(inout bytes, h.generation);
+    push_u64_le(inout bytes, h.parks);
+    push_u64_le(inout bytes, h.op);
+    push_u64_le(inout bytes, h.flags);
+    push_u64_le(inout bytes, h.arg0);
+    push_u64_le(inout bytes, h.arg1);
+    push_u64_le(inout bytes, h.depth);
+    push_u64_le(inout bytes, h.entry);
+    push_u64_le(inout bytes, h.entry_arg);
+    push_u64_le(inout bytes, h.evidence_header);
+    push_u64_le(inout bytes, h.evidence_id);
+    push_u64_le(inout bytes, h.stack_base);
+    push_u64_le(inout bytes, h.stack_bytes);
+    push_u64_le(inout bytes, image.data.len());
+    push_u64_le(inout bytes, image.stack.len());
+    push_all(inout bytes, in image.data.as_slice());
+    push_all(inout bytes, in image.stack.as_slice());
+    let tag = tag_of(in seal, in bytes.as_slice());
+    push_all(inout bytes, in tag.as_slice());
+    bytes
+}
+
+fn header_word(in bytes: Slice[u8], index: u64) -> u64 {
+    read_u64_le(in bytes, index *% WORD_BYTES)
+}
+
+fn sealed(in seal: ImageSeal, in bytes: Slice[u8]) -> bool {
+    let body_len = bytes.len() -% SEAL_BYTES;
+    let body = slice_copy(in bytes, 0, body_len);
+    let tag = tag_of(in seal, in body.as_slice());
+    let mut same = tag.len() == SEAL_BYTES;
+    for i in 0..tag.len() {
+        if tag.try_get(i).unwrap_or(0) != bytes.try_get(body_len +% i).unwrap_or(0) {
+            same = false;
+        }
+    }
+    same
+}
+
+// Decode an image this process sealed, unmodified.
+pub fn decode_image(in seal: ImageSeal, in bytes: Slice[u8]) -> Result[FiberImage, ImageFault] {
+    let len = bytes.len();
+    if len < WORD_BYTES +% SEAL_BYTES {
+        return Result::Err(ImageFault::ImageTruncated);
+    }
+    if header_word(in bytes, 0) != IMAGE_MAGIC {
+        return Result::Err(ImageFault::ImageBadMagic);
+    }
+    if len < PREFIX_BYTES +% SEAL_BYTES {
+        return Result::Err(ImageFault::ImageTruncated);
+    }
+    if !sealed(in seal, in bytes) {
+        return Result::Err(ImageFault::ImageBadSeal);
+    }
+    let header = ImageHeader {
+        fiber_id: header_word(in bytes, 1),
+        generation: header_word(in bytes, 2),
+        parks: header_word(in bytes, 3),
+        op: header_word(in bytes, 4),
+        flags: header_word(in bytes, 5),
+        arg0: header_word(in bytes, 6),
+        arg1: header_word(in bytes, 7),
+        depth: header_word(in bytes, 8),
+        entry: header_word(in bytes, 9),
+        entry_arg: header_word(in bytes, 10),
+        evidence_header: header_word(in bytes, 11),
+        evidence_id: header_word(in bytes, 12),
+        stack_base: header_word(in bytes, 13),
+        stack_bytes: header_word(in bytes, 14),
+    };
+    let data_len = header_word(in bytes, 15);
+    let stack_len = header_word(in bytes, 16);
+    let rest = len -% PREFIX_BYTES -% SEAL_BYTES;
+    if data_len > rest || stack_len != rest -% data_len {
+        return Result::Err(ImageFault::ImageTruncated);
+    }
+    Result::Ok(FiberImage {
+        header,
+        data: slice_copy(in bytes, PREFIX_BYTES, data_len),
+        stack: slice_copy(in bytes, PREFIX_BYTES +% data_len, stack_len),
+    })
+}

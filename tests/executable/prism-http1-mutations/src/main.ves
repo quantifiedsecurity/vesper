@@ -1,0 +1,525 @@
+// Malformed and truncated input never traps: every byte string is a typed
+// error, an incomplete frame or a request. The inputs are deterministic
+// mutations of valid requests. The exit status is the number of the first
+// check that fails.
+
+use @vesper/prism-decoder::{Error, Limits};
+use @vesper/prism-http1::connection::{
+    Connection,
+    ConnectionError,
+    RequestEvent,
+    RequestId,
+    connection_advance,
+    connection_end_input,
+    connection_in_flight,
+    connection_new,
+    connection_pending_output,
+    connection_poll,
+    connection_receive,
+    connection_shutdown,
+    connection_submit,
+};
+use @vesper/prism-http1::decoder::{
+    Decoder,
+    NextRequest,
+    Request,
+    decoder_end_input,
+    decoder_new,
+    decoder_next,
+    decoder_push,
+    header_count,
+    header_name,
+    header_value,
+};
+use @vesper/prism-http1::defaults::{default_connection_limits, default_target_limits};
+use @vesper/prism-http1::query::{query_key, query_len, query_value};
+use @vesper/prism-http1::response::response_new;
+use @vesper/prism-http1::routing::{Parsing, parsed_request, target_segment};
+use @vesper/prism-target::{ParsedTarget, TargetError};
+
+const MUTATIONS: u64 = 3000;
+const MAX_EDITS: u64 = 4;
+const PIPELINE: u64 = 3;
+const CONNECTION_ROUNDS: u64 = 16;
+const QUEUED_REQUESTS: u64 = 1000;
+// xorshift64*, so the corpus is the same on every run.
+const SEED: u64 = 11400714819323198485;
+const MULTIPLIER: u64 = 2685821657736338717;
+// FNV-1a over the outcomes.
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// The outcome digest of every mutation: a change of any refusal or of any
+// decoded byte changes it.
+const DECODE_DIGEST: u64 = 6910129478010193057;
+// Returned when a check raised an error it did not expect.
+const UNEXPECTED_ERROR: u8 = 200;
+
+struct Rng {
+    state: u64,
+}
+
+fn below(inout rng: Rng, n: u64) -> u64 {
+    let mut x = rng.state;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    rng.state = x;
+    if n == 0 {
+        return 0;
+    }
+    (x *% MULTIPLIER) % n
+}
+
+fn add(inout bytes: ChunkSeq[u8], in s: Str) {
+    bytes.extend(in s.as_bytes());
+}
+
+fn copied(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in s);
+    bytes
+}
+
+fn seed_request(which: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if which == 0 {
+        add(
+            inout bytes,
+            "GET /a/b?x=1&y HTTP/1.1\r\nHost: [::1]:80\r\nConnection: keep-alive, close\r\n\r\n",
+        );
+    } else if which == 1 {
+        add(inout bytes, "POST /p%41 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\n\r\nabc");
+    } else if which == 2 {
+        add(inout bytes, "OPTIONS * HTTP/1.1\r\nHost: a.test.\r\nX: ");
+        bytes.push(128);
+        bytes.push(255);
+        add(inout bytes, "\r\n\r\n");
+    } else {
+        add(inout bytes, "HEAD /%C3%A9 HTTP/1.1\r\nhost: 0xcorp.example\r\n\r\n");
+    }
+    bytes
+}
+
+// The bytes an edit writes.
+fn alphabet_byte(i: u64) -> u8 {
+    let mut bytes = ChunkSeq::new[u8]();
+    add(inout bytes, "\r\n :%/?&=.[]0x\t\0\x7f");
+    bytes.push(255);
+    add(inout bytes, "A");
+    bytes.try_get(i).unwrap_or(0)
+}
+
+const ALPHABET_LEN: u64 = 19;
+const SEED_REQUESTS: u64 = 4;
+const EDIT_KINDS: u64 = 3;
+
+fn edited(in bytes: ChunkSeq[u8], at: u64, kind: u64, b: u8) -> ChunkSeq[u8] {
+    let end = bytes.len();
+    let mut r#out = copied(in bytes[0..at]);
+    if kind == 0 {
+        r#out.push(b);
+        r#out.extend(in bytes[(at +% 1)..end]);
+    } else if kind == 1 {
+        r#out.push(b);
+        r#out.extend(in bytes[at..end]);
+    } else {
+        r#out.extend(in bytes[(at +% 1)..end]);
+    }
+    r#out
+}
+
+fn mutation(inout rng: Rng) -> ChunkSeq[u8] {
+    let which = below(inout rng, SEED_REQUESTS);
+    let mut bytes = seed_request(which);
+    let edits = 1 +% below(inout rng, MAX_EDITS);
+    for i in 0..edits {
+        let at = below(inout rng, bytes.len());
+        let kind = below(inout rng, EDIT_KINDS);
+        let b = if kind < 2 {
+            let pick = below(inout rng, ALPHABET_LEN);
+            alphabet_byte(pick)
+        } else {
+            0
+        };
+        bytes = edited(in bytes, at, kind, b);
+    }
+    bytes
+}
+
+struct Digest {
+    value: u64,
+}
+
+fn mix(inout d: Digest, b: u8) {
+    d.value = (d.value ^ widen_u64(b)) *% FNV_PRIME;
+}
+
+fn mix_word(inout d: Digest, w: u64) {
+    let mut rest = w;
+    for i in 0..WORD_BYTES {
+        mix(inout d, narrow_u8(rest & 255));
+        rest = rest >> 8;
+    }
+}
+
+fn mix_bytes(inout d: Digest, in bytes: ChunkSeq[u8]) {
+    let end = bytes.len();
+    mix_word(inout d, end);
+    for i in 0..end {
+        mix(inout d, bytes.try_get(i).unwrap_or(0));
+    }
+}
+
+fn error_code(e: Error) -> u8 {
+    match e {
+        Error::InvalidLimits => 1,
+        Error::AllocationFailed => 2,
+        Error::BufferedLimit => 3,
+        Error::HeadLimit => 4,
+        Error::HeaderCountLimit => 5,
+        Error::BodyLimit => 6,
+        Error::InvalidLineEnding => 7,
+        Error::InvalidRequestLine => 8,
+        Error::UnsupportedVersion => 9,
+        Error::InvalidTarget => 10,
+        Error::UnsupportedMethod => 11,
+        Error::InvalidHeader => 12,
+        Error::InvalidHost => 13,
+        Error::MissingHost => 14,
+        Error::DuplicateHost => 15,
+        Error::DuplicateContentLength => 16,
+        Error::InvalidContentLength => 17,
+        Error::AmbiguousFraming => 18,
+        Error::UnsupportedTransferCoding => 19,
+        Error::UnsupportedUpgrade => 20,
+        Error::UnsupportedExpectation => 21,
+        Error::InvalidConnection => 22,
+        Error::UnexpectedEof => 23,
+        Error::InputEnded => 24,
+        Error::Poisoned => 25,
+    }
+}
+
+fn target_code(e: TargetError) -> u8 {
+    match e {
+        TargetError::TargetTooLong => 1,
+        TargetError::TooManySegments => 2,
+        TargetError::TooManyQueryEntries => 3,
+        TargetError::InvalidSyntax => 4,
+        TargetError::InvalidEscape => 5,
+        TargetError::EmptySegment => 6,
+        TargetError::DotSegment => 7,
+        TargetError::EncodedSlash => 8,
+        TargetError::EncodedBackslash => 9,
+        TargetError::EncodedNul => 10,
+        TargetError::InvalidUtf8 => 11,
+        TargetError::EmptyQueryEntry => 12,
+        TargetError::EmptyQueryKey => 13,
+        TargetError::TargetAllocationFailed => 14,
+    }
+}
+
+fn mix_parsed(inout d: Digest, in target: ParsedTarget) {
+    if target.asterisk {
+        mix(inout d, 2);
+        return;
+    }
+    mix(inout d, 3);
+    mix(inout d, if target.trailing_slash { 1 } else { 0 });
+    mix(inout d, if target.has_query { 1 } else { 0 });
+    mix_word(inout d, target.segments);
+    for i in 0..target.segments {
+        let segment = target_segment(in target, i);
+        mix_bytes(inout d, in segment);
+    }
+    let entries = query_len(in target);
+    mix_word(inout d, entries);
+    for i in 0..entries {
+        let key = query_key(in target, i);
+        mix_bytes(inout d, in key);
+        match query_value(in target, i) {
+            Option::None => mix(inout d, 0),
+            Option::Some(value) => {
+                mix(inout d, 1);
+                mix_bytes(inout d, in value);
+            },
+        }
+    }
+}
+
+fn mix_request(inout d: Digest, sink request: Request) {
+    mix(inout d, 2);
+    mix_bytes(inout d, in request.head.method);
+    mix_bytes(inout d, in request.head.target);
+    let fields = header_count(in request.head);
+    mix_word(inout d, fields);
+    for i in 0..fields {
+        let name = header_name(in request.head, i);
+        mix_bytes(inout d, in name);
+        let value = header_value(in request.head, i);
+        mix_bytes(inout d, in value);
+    }
+    mix_word(inout d, request.head.content_length);
+    mix_bytes(inout d, in request.body);
+    mix_word(inout d, request.consumed);
+    match parsed_request(sink request, default_target_limits()) {
+        Parsing::ParsedWell(parsed) => mix_parsed(inout d, in parsed.target),
+        Parsing::ParsedBadly(_, e) => {
+            mix(inout d, 1);
+            mix(inout d, target_code(e));
+        },
+    }
+}
+
+fn mix_step(inout d: Digest, inout decoder: Decoder) {
+    match decoder_next(inout decoder) {
+        NextRequest::RequestPending => mix(inout d, 0),
+        NextRequest::RequestRefused(e) => {
+            mix(inout d, 1);
+            mix(inout d, error_code(e));
+        },
+        NextRequest::RequestDecoded(request) => mix_request(inout d, sink request),
+    }
+}
+
+fn mix_push(inout d: Digest, inout decoder: Decoder, in bytes: Slice[u8]) {
+    match decoder_push(inout decoder, in bytes) {
+        Option::None => mix(inout d, 0),
+        Option::Some(e) => mix(inout d, error_code(e)),
+    }
+}
+
+fn mix_split(inout d: Digest, in bytes: ChunkSeq[u8], split: u64) eff [Fail[Error]] {
+    let end = bytes.len();
+    let mut decoder = decoder_new(Limits {
+        max_head_bytes: 256,
+        max_headers: 8,
+        max_body_bytes: 64,
+        max_buffered_bytes: 512,
+    });
+    mix_push(inout d, inout decoder, in bytes[0..split]);
+    mix_step(inout d, inout decoder);
+    mix_push(inout d, inout decoder, in bytes[split..end]);
+    decoder_end_input(inout decoder);
+    for i in 0..3 {
+        mix_step(inout d, inout decoder);
+    }
+}
+
+fn check_outcomes() -> bool eff [Fail[Error]] {
+    let mut rng = Rng { state: SEED };
+    let mut d = Digest { value: FNV_OFFSET };
+    for i in 0..MUTATIONS {
+        let bytes = mutation(inout rng);
+        let end = bytes.len();
+        mix_split(inout d, in bytes, 0);
+        mix_split(inout d, in bytes, end / 2);
+        mix_split(inout d, in bytes, end);
+    }
+    d.value == DECODE_DIGEST
+}
+
+// Issue every request that is ready, then answer them in reverse order.
+fn answer_ready(inout c: Connection) {
+    let mut issued: ChunkSeq[RequestId] = ChunkSeq::new[RequestId]();
+    loop {
+        match connection_poll(inout c) {
+            RequestEvent::RequestIssued(inbound) => issued.push(inbound.id),
+            RequestEvent::RequestFailed(_) => break,
+            RequestEvent::RequestNoMore => break,
+            RequestEvent::RequestNeedInput => break,
+            RequestEvent::RequestBlocked => break,
+        }
+    }
+    let count = issued.len();
+    for i in 0..count {
+        let body = "ok".as_bytes();
+        let ok = response_new(200, in body);
+        let at = count -% 1 -% i;
+        match issued.try_get(at) {
+            Option::Some(id) => {
+                let refused = connection_submit(inout c, id, in ok);
+            },
+            Option::None => (),
+        }
+    }
+}
+
+// Write everything pending, answering false when the connection refuses its own
+// pending length.
+fn drain(inout c: Connection) -> bool {
+    loop {
+        let pending = connection_pending_output(in c);
+        if pending.len() == 0 {
+            return true;
+        }
+        match connection_advance(inout c, pending.len()) {
+            Option::None => (),
+            Option::Some(_) => return false,
+        }
+    }
+    true
+}
+
+fn pipeline_case(in input: ChunkSeq[u8]) -> bool eff [Fail[ConnectionError]] {
+    let mut c = connection_new(1, default_connection_limits());
+    let end = input.len();
+    let mut at: u64 = 0;
+    for round in 0..CONNECTION_ROUNDS {
+        let accepted = match connection_receive(inout c, in input[at..end]) {
+            Result::Ok(n) => n,
+            Result::Err(_) => end -% at,
+        };
+        at = at +% accepted;
+        if at == end {
+            connection_end_input(inout c);
+        }
+        answer_ready(inout c);
+        if !drain(inout c) {
+            return false;
+        }
+        if at == end {
+            break;
+        }
+    }
+    let shutdown = connection_shutdown(sink c);
+    at <= end
+}
+
+fn check_pipelines() -> bool eff [Fail[ConnectionError]] {
+    let mut rng = Rng { state: SEED };
+    let chunks = MUTATIONS / PIPELINE;
+    for i in 0..chunks {
+        let mut input = mutation(inout rng);
+        for j in 1..PIPELINE {
+            let next = mutation(inout rng);
+            input.extend(in next.as_slice());
+        }
+        if !pipeline_case(in input) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ends_with(in bytes: ChunkSeq[u8], in tail: ChunkSeq[u8]) -> bool {
+    let end = bytes.len();
+    let count = tail.len();
+    if count > end {
+        return false;
+    }
+    bytes[(end -% count)..end].eq(in tail.as_slice())
+}
+
+fn decimal(value: u64) -> ChunkSeq[u8] {
+    let mut reversed = ChunkSeq::new[u8]();
+    let mut rest = value;
+    loop {
+        reversed.push(48 +% narrow_u8(rest % 10));
+        rest = rest / 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    let count = reversed.len();
+    for i in 0..count {
+        digits.push(reversed.try_get(count -% 1 -% i).unwrap_or(0));
+    }
+    digits
+}
+
+// The blank line and the body that end a response.
+fn tail_of(value: u64) -> ChunkSeq[u8] {
+    let mut tail = ChunkSeq::new[u8]();
+    add(inout tail, "\r\n\r\n");
+    let digits = decimal(value);
+    tail.extend(in digits.as_slice());
+    tail
+}
+
+// The wire queue never empties: one response stays queued while the one in
+// front of it is written, for many more requests than any internal batch.
+fn check_never_empty_queue() -> bool eff [Fail[ConnectionError]] {
+    let mut c = connection_new(1, default_connection_limits());
+    let mut request = ChunkSeq::new[u8]();
+    add(inout request, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n");
+    for i in 0..QUEUED_REQUESTS {
+        match connection_receive(inout c, in request.as_slice()) {
+            Result::Ok(_) => (),
+            Result::Err(_) => return false,
+        }
+        match connection_poll(inout c) {
+            RequestEvent::RequestIssued(inbound) => {
+                let body = decimal(i);
+                let response = response_new(200, in body.as_slice());
+                match connection_submit(inout c, inbound.id, in response) {
+                    Option::None => (),
+                    Option::Some(_) => return false,
+                }
+            },
+            RequestEvent::RequestFailed(_) => return false,
+            RequestEvent::RequestNoMore => return false,
+            RequestEvent::RequestNeedInput => return false,
+            RequestEvent::RequestBlocked => return false,
+        }
+        if i > 0 {
+            let front = connection_pending_output(in c);
+            let tail = tail_of(i -% 1);
+            if !ends_with(in front, in tail) {
+                return false;
+            }
+            match connection_advance(inout c, front.len()) {
+                Option::None => (),
+                Option::Some(_) => return false,
+            }
+        }
+        if connection_in_flight(in c) != 0 {
+            return false;
+        }
+    }
+    let last = connection_pending_output(in c);
+    let tail = tail_of(QUEUED_REQUESTS -% 1);
+    ends_with(in last, in tail)
+}
+
+fn run_decoder() -> u8 eff [Fail[Error]] {
+    if !check_outcomes() {
+        return 1;
+    }
+    0
+}
+
+fn run_connection() -> u8 eff [Fail[ConnectionError]] {
+    if !check_pipelines() {
+        return 2;
+    }
+    if !check_never_empty_queue() {
+        return 3;
+    }
+    0
+}
+
+fn connection_status() -> u8 {
+    handle Fail[ConnectionError] in {
+        run_connection()
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    }
+}
+
+fn main() -> u8 {
+    let decoder = handle Fail[Error] in {
+        run_decoder()
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    };
+    if decoder != 0 {
+        return decoder;
+    }
+    connection_status()
+}

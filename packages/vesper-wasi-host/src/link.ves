@@ -12,6 +12,27 @@ use self::answers::{
     TERMINAL_INPUT,
     TERMINAL_OUTPUT,
 };
+use self::changes::{
+    create_directory_at,
+    link_at,
+    readlink_at,
+    remove_directory_at,
+    rename,
+    set_times_at,
+    symlink_at,
+    unlink_file_at,
+};
+use self::contents::{
+    advise,
+    get_type,
+    is_same_object,
+    read,
+    set_size,
+    set_times,
+    sync_descriptor,
+    sync_descriptor_data,
+    write,
+};
 use self::files::{
     append_via_stream,
     get_directories,
@@ -26,12 +47,24 @@ use self::files::{
 };
 use self::io::{
     drop_resource,
+    error_to_debug_string,
+    filesystem_error_code,
+    input_blocking_read,
+    input_blocking_skip,
     input_read,
+    input_skip,
     output_blocking_flush,
+    output_blocking_splice,
+    output_blocking_write_and_flush,
+    output_blocking_write_zeroes_and_flush,
     output_check_write,
+    output_flush,
+    output_splice,
     output_write,
+    output_write_zeroes,
     poll_all,
     pollable_block,
+    pollable_is_ready,
     stream_subscribe,
 };
 use self::listing::{read_directory, read_directory_entry};
@@ -97,6 +130,16 @@ fn io(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
         return false;
     }
     let mut ok = resource(errors, "error", IO_ERROR, data);
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            errors,
+            in "[method]error.to-debug-string".as_bytes(),
+            error_to_debug_string,
+            data,
+            0,
+        ),
+    )
+        && ok;
     close(errors);
     let polls = interface(linker, "wasi:io/poll@0.2.12");
     if polls == 0 {
@@ -118,6 +161,16 @@ fn io(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
             polls,
             in "poll".as_bytes(),
             poll_all,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            polls,
+            in "[method]pollable.ready".as_bytes(),
+            pollable_is_ready,
             data,
             0,
         ),
@@ -191,6 +244,96 @@ fn streams(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemor
             api,
             in "[method]output-stream.subscribe".as_bytes(),
             stream_subscribe,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]input-stream.blocking-read".as_bytes(),
+            input_blocking_read,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]input-stream.skip".as_bytes(),
+            input_skip,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]input-stream.blocking-skip".as_bytes(),
+            input_blocking_skip,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.blocking-write-and-flush".as_bytes(),
+            output_blocking_write_and_flush,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.flush".as_bytes(),
+            output_flush,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.write-zeroes".as_bytes(),
+            output_write_zeroes,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.blocking-write-zeroes-and-flush".as_bytes(),
+            output_blocking_write_zeroes_and_flush,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.splice".as_bytes(),
+            output_splice,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.blocking-splice".as_bytes(),
+            output_blocking_splice,
             data,
             0,
         ),
@@ -633,6 +776,213 @@ fn directories(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeM
     )
         && ok;
     close(types);
+    mutations(linker, data) && ok && preopened(linker, data)
+}
+
+// The calls on a descriptor's own file.
+fn contents(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let types = interface(linker, "wasi:filesystem/types@0.2.12");
+    if types == 0 {
+        return false;
+    }
+    let mut ok = true;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.get-type".as_bytes(),
+            get_type,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.set-size".as_bytes(),
+            set_size,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.set-times".as_bytes(),
+            set_times,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.sync".as_bytes(),
+            sync_descriptor,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.sync-data".as_bytes(),
+            sync_descriptor_data,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.advise".as_bytes(),
+            advise,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.read".as_bytes(),
+            read,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.write".as_bytes(),
+            write,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.is-same-object".as_bytes(),
+            is_same_object,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "filesystem-error-code".as_bytes(),
+            filesystem_error_code,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(types);
+    ok
+}
+
+// The calls that change a directory.
+fn mutations(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let types = interface(linker, "wasi:filesystem/types@0.2.12");
+    if types == 0 {
+        return false;
+    }
+    let mut ok = true;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.create-directory-at".as_bytes(),
+            create_directory_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.remove-directory-at".as_bytes(),
+            remove_directory_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.unlink-file-at".as_bytes(),
+            unlink_file_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.rename-at".as_bytes(),
+            rename,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.link-at".as_bytes(),
+            link_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.symlink-at".as_bytes(),
+            symlink_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.readlink-at".as_bytes(),
+            readlink_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.set-times-at".as_bytes(),
+            set_times_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(types);
+    ok && contents(linker, data)
+}
+
+fn preopened(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut ok = true;
     let preopens = interface(linker, "wasi:filesystem/preopens@0.2.12");
     if preopens == 0 {
         return false;

@@ -1,0 +1,270 @@
+//! The runtime over the kernel's drivers. The exit status is 0 when every
+//! driver the host compiles passes.
+use @vesper/pulse::{DriverKind, Preference, driver_kind_compiled};
+use @vesper/fiber-abi::{
+    RESUME_VALUE,
+    entry_park,
+    entry_resume_value,
+    entry_set_result,
+    evidence_free,
+    evidence_new,
+    fiber_create,
+};
+use @vesper/pulse-native::{
+    CANCEL_DURING_IO,
+    EXIT_CANCELLED,
+    EXIT_COMPLETE,
+    KernelDriver,
+    NativeRuntime,
+    NoReaper,
+    OP_READ,
+    kernel_driver,
+    kernel_driver_close,
+    runtime_cancel,
+    runtime_close,
+    runtime_completed,
+    runtime_completed_count,
+    runtime_completed_data,
+    runtime_drain,
+    runtime_new,
+    runtime_record,
+    runtime_record_count,
+    runtime_spawn,
+    runtime_tick,
+};
+use @vesper/pulse::select::{DriverSelection, select_open};
+
+const FRAME: u64 = 16;
+const READ: u64 = 8;
+const PARKING_EFFECT: u32 = 7;
+/// Added to a failed check's number for each driver kind tried before.
+const KIND_STRIDE: u64 = 100;
+const NO_DRIVER: u64 = 98;
+const O_RDONLY: i32 = 0;
+const ENTRIES: u32 = 8;
+const BUDGET: u64 = 64;
+const TICKS: u64 = 4;
+
+const NULL_PATH: Str = "/dev/null";
+const PIPED: Str = "abc";
+/// The regular file the test writes and reads back.
+const DATA_PATH: Str = "/tmp/vesper-pulse-native-kernel.dat";
+const DATA: Str = "vesper kernel";
+/// Read and write for its owner.
+const DATA_MODE: i32 = 384;
+
+/// A fiber that reads once into its frame and completes with the count.
+fn program(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let kind = entry_park(ctx, 0, OP_READ, READ, 0);
+    let value = entry_resume_value(ctx);
+    entry_set_result(ctx, value);
+    if kind == RESUME_VALUE {
+        EXIT_COMPLETE
+    } else {
+        EXIT_CANCELLED
+    }
+}
+
+/// A reading fiber of `rt`, over one parking handler of its own.
+fn reader(inout rt: NativeRuntime) -> u64 {
+    let mut effects = ChunkSeq::new[u32]();
+    effects.push(PARKING_EFFECT);
+    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
+    let address = KernelHost::address_of(program);
+    let fiber = fiber_create(inout rt.fibers, address, 0, evidence, 0, FRAME, 0);
+    let _ = evidence_free(inout rt.fibers, evidence);
+    fiber
+}
+
+fn open_path(in path: Str) -> u64 {
+    match KernelHost::open(in path.as_bytes(), O_RDONLY, 0) {
+        Result::Ok((fd, _errno)) => if fd < 0 {
+            0
+        } else {
+            widen_u64(wrapping_u32(fd))
+        },
+        Result::Err(_) => 0,
+    }
+}
+
+/// Drain the one task spawned on `file` and check the result and the first two
+/// bytes it read.
+fn read_once(
+    inout rt: NativeRuntime,
+    inout driver: KernelDriver,
+    file: u64,
+    at: u64,
+    count: u64,
+    first: u8,
+    second: u8,
+) -> bool eff [Fail[RuntimeError]] {
+    let mut reaper = NoReaper {};
+    let fiber = reader(inout rt);
+    let _ = runtime_spawn(inout rt, fiber, Option::Some(file));
+    match runtime_drain(inout rt, inout driver, inout reaper, BUDGET, true) {
+        Result::Ok(_done) => {}
+        Result::Err(_why) => {
+            return false;
+        }
+    }
+    let done = match runtime_completed(in rt, at) {
+        Option::Some(done) => done,
+        Option::None => {
+            return false;
+        }
+    };
+    let data = runtime_completed_data(in rt, at);
+    done.result == count
+        && data.try_get(0).unwrap_or(0) == first
+        && data.try_get(1).unwrap_or(0) == second
+}
+
+/// A read of a pipe nobody writes to stays in the kernel until cancelled.
+fn cancel_read(inout rt: NativeRuntime, inout driver: KernelDriver, file: u64) -> u64
+    eff [Fail[RuntimeError]] {
+    let mut reaper = NoReaper {};
+    let fiber = reader(inout rt);
+    let id = runtime_spawn(inout rt, fiber, Option::Some(file));
+    for _n in 0..TICKS {
+        match runtime_tick(inout rt, inout driver, inout reaper, false) {
+            Result::Ok(_ran) => {}
+            Result::Err(_errno) => {
+                return 5;
+            }
+        }
+    }
+    if driver.pending() != 1 {
+        return 6;
+    }
+    if runtime_cancel(inout rt, inout driver) != 0 {
+        return 7;
+    }
+    match runtime_drain(inout rt, inout driver, inout reaper, BUDGET, true) {
+        Result::Ok(_done) => {}
+        Result::Err(_why) => {
+            return 8;
+        }
+    }
+    let last = runtime_record_count(in rt) -% 1;
+    let record = match runtime_record(in rt, last) {
+        Option::Some(record) => record,
+        Option::None => {
+            return 9;
+        }
+    };
+    if record.fiber_id != id
+        || record.cancelled != CANCEL_DURING_IO
+        || record.status != EXIT_CANCELLED
+    {
+        return 10;
+    }
+    if driver.pending() != 0 {
+        return 11;
+    }
+    0
+}
+
+fn checks(kind: DriverKind) -> u64 eff [Fail[RuntimeError]] {
+    let selection = match select_open(ENTRIES, Preference::Only(kind)) {
+        Result::Ok(selection) => selection,
+        Result::Err(_why) => {
+            return 1;
+        }
+    };
+    let DriverSelection { driver: any, kind: _kind, skipped: _skipped } = selection;
+    let mut driver = kernel_driver(sink any);
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => {
+            return 1;
+        }
+    };
+    let data = DATA.as_bytes();
+    let made = match KernelHost::creat(in DATA_PATH.as_bytes(), DATA_MODE) {
+        Result::Ok((fd, _errno)) => fd,
+        Result::Err(_) => -1,
+    };
+    let _ = KernelHost::write(made, in data);
+    let _ = KernelHost::close(made);
+    let file = open_path(in DATA_PATH);
+    let _ = KernelHost::unlink(in DATA_PATH.as_bytes());
+    if !read_once(
+        inout rt,
+        inout driver,
+        file,
+        0,
+        READ,
+        data.try_get(0).unwrap_or(0),
+        data.try_get(1).unwrap_or(0),
+    ) {
+        return 2;
+    }
+    // The null device reads as end of file.
+    let null = open_path(in NULL_PATH);
+    if !read_once(inout rt, inout driver, null, 1, 0, 0, 0) {
+        return 3;
+    }
+    let mut ends = ChunkSeq::new[u64]();
+    ends.push(0);
+    if KernelHost::pipe(inout ends.as_slice_mut()) != 0 {
+        return 4;
+    }
+    let pair = ends.try_get(0).unwrap_or(0);
+    let out_end = wrapping_i32(wrapping_u32(pair));
+    let in_end = wrapping_i32(wrapping_u32(pair >> 32));
+    let piped = widen_u64(wrapping_u32(out_end));
+    let _ = KernelHost::write(in_end, in PIPED.as_bytes());
+    let bytes = PIPED.as_bytes();
+    if !read_once(
+        inout rt,
+        inout driver,
+        piped,
+        2,
+        bytes.len(),
+        bytes.try_get(0).unwrap_or(0),
+        bytes.try_get(1).unwrap_or(0),
+    ) {
+        return 4;
+    }
+    let failed = cancel_read(inout rt, inout driver, piped);
+    runtime_close(sink rt);
+    let _ = KernelHost::close(in_end);
+    let _ = KernelHost::close(out_end);
+    if failed != 0 {
+        return failed;
+    }
+    if kernel_driver_close(sink driver) != 0 {
+        return 12;
+    }
+    0
+}
+
+/// Check each driver the host's kernel offers: 0, the number of the first check
+/// that failed plus 100 for every kind before it, or `NO_DRIVER`.
+fn every_kind() -> u64 eff [Fail[RuntimeError]] {
+    let mut kinds = ChunkSeq::new[DriverKind]();
+    kinds.push(DriverKind::IoUring);
+    kinds.push(DriverKind::Epoll);
+    kinds.push(DriverKind::Kqueue);
+    let mut checked = 0u64;
+    for i in 0..kinds.len() {
+        let kind = kinds.try_get(i).unwrap_or(DriverKind::Iocp);
+        if driver_kind_compiled(kind) {
+            let failed = checks(kind);
+            if failed != 0 {
+                return failed +% KIND_STRIDE *% i;
+            }
+            checked +%= 1;
+        }
+    }
+    if checked == 0 { NO_DRIVER } else { 0 }
+}
+
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in {
+        every_kind()
+    } with {
+        return v => v,
+        raise(e, k) => 99,
+    }
+}

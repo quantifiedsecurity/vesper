@@ -1,0 +1,102 @@
+// Chapter 8 §8.4: four-axis `ModeVec` (`[K-Adt]` field floors `E0105`),
+// ghost erasure (`E1597`), `LifoState` reverse-acquisition release (`E0315`),
+// `OutSliceCover` full initialization before return (`E1595`), and `resource_grades`
+// quarantine / reaper ceilings (`IoReap`, `RdmaReap`).
+// deps: @vesper/ast
+// deps: @vesper/check-diagnostics
+// expect: 42
+use @vesper/ast::lower::lower_source;
+use @vesper/check-diagnostics::{CheckedFields, checked_fields};
+use @vesper/check-diagnostics::modes_4axis::{has_ghost, has_modal};
+use @vesper/check-diagnostics::resource_grades::{custom_reaper_name, symbol};
+
+const EXPECTED_ANSWER: u64 = 42;
+const FAIL_MODAL_DETECT: u64 = 301;
+const FAIL_GHOST_DETECT: u64 = 302;
+const FAIL_REAPER_NAME: u64 = 303;
+const FAIL_K_ADT_FLOOR: u64 = 304;
+const FAIL_LIFO_ORDER: u64 = 305;
+const FAIL_OUT_UNINIT: u64 = 306;
+const FAIL_GHOST_LEAK: u64 = 307;
+
+fn slice_contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return false;
+    }
+    let limit = (hay.len() -% needle.len()) +% 1;
+    for i in 0..limit {
+        let mut matched = true;
+        for j in 0..needle.len() {
+            if hay.try_get(i +% j).unwrap_or(0) != needle.try_get(j).unwrap_or(1) {
+                matched = false;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn reports_code(in src: Str, in code: Str) -> bool {
+    match checked_fields(in src) {
+        CheckedFields::Fields(count, bytes) => {
+            count > 0 && slice_contains(in bytes.as_slice(), in code.as_bytes())
+        },
+        CheckedFields::Declined(_) => false,
+    }
+}
+
+pub fn main() -> u64 {
+    let modal_ast = lower_source(in "linear + lifo struct Guard { id: u64 }").ast;
+    if !has_modal(in modal_ast) {
+        return FAIL_MODAL_DETECT;
+    }
+
+    let ghost_ast = lower_source(in "fn audit(ghost token: u64) -> u64 { 0 }").ast;
+    if !has_ghost(in ghost_ast) {
+        return FAIL_GHOST_DETECT;
+    }
+
+    let reaper_ast = lower_source(in "fn check_names() { let a = 0; } struct IoReap {} struct RdmaReap {} struct PlainBox {}").ast;
+    if !custom_reaper_name(in reaper_ast, symbol(in reaper_ast, in "IoReap"))
+        || !custom_reaper_name(in reaper_ast, symbol(in reaper_ast, in "RdmaReap"))
+        || custom_reaper_name(in reaper_ast, symbol(in reaper_ast, in "PlainBox"))
+    {
+        return FAIL_REAPER_NAME;
+    }
+
+    // [K-Adt]: field modality override `@@ copy` cannot relax a linear field (`E0105`).
+    if !reports_code(
+        in "linear struct Ticket { id: u64 } copy struct Smuggled { inner: Ticket @@ copy } fn main() -> u64 { 0 }",
+        in "E0105",
+    ) {
+        return FAIL_K_ADT_FLOOR;
+    }
+
+    // `LifoState`: guards must release in strict reverse acquisition order (`E0315`).
+    if !reports_code(
+        in "linear + lifo struct IrqGuard { mask: u64 } fn close_guard(sink g: IrqGuard) { let IrqGuard { mask } = g; let _ = mask; } fn bad_lifo() { let first = IrqGuard { mask: 1 }; let second = IrqGuard { mask: 2 }; close_guard(sink first); close_guard(sink second); }",
+        in "E0315",
+    ) {
+        return FAIL_LIFO_ORDER;
+    }
+
+    // `OutSliceCover`: returning without initializing an `out` destination (`E1595`).
+    if !reports_code(
+        in "fn leave_uninit(out slot: u64) { }",
+        in "E1595",
+    ) {
+        return FAIL_OUT_UNINIT;
+    }
+
+    // Ghost erasure: runtime computation cannot return a `@0` ghost binding (`E1597`).
+    if !reports_code(
+        in "fn leak_ghost(ghost token: u64) -> u64 { token }",
+        in "E1597",
+    ) {
+        return FAIL_GHOST_LEAK;
+    }
+
+    EXPECTED_ANSWER
+}

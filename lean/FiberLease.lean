@@ -11,6 +11,23 @@ macro "set " x:ident " := " e:term : tactic => `(tactic| let $x := $e)
    is outstanding. A request identity includes its park generation.
    A cancellation acknowledgement is distinct from a physical completion.
    Each transition consumes the old state, including the cleanup state. -/
+/- The proofs below read the Vesper source they describe. Reify only the input
+   bytes between two markers, without comment lines: decoding a long string
+   literal inside the kernel exceeds the native auditor's memory budget. All
+   tokenization, parsing and evaluation still run in the kernel. -/
+open Lean Elab in
+elab "ves_bytes " path:str start:str stop:str : term => do
+  let .lit (.strVal text) ← Term.elabTerm (← `(include_str $path)) none
+    | throwError "expected a Vesper source literal"
+  let [_, rest] := text.splitOn start.getString
+    | throwError s!"start marker must appear once in {path.getString}: {start.getString}"
+  let body :: _ :: _ := rest.splitOn stop.getString
+    | throwError s!"stop marker not found after {start.getString}"
+  let slice := start.getString ++ body ++ stop.getString
+  let code := "\n".intercalate <| (slice.splitOn "\n").filter fun line =>
+    !line.trimAsciiStart.startsWith "//"
+  Meta.mkListLit (mkConst ``UInt8) (code.toUTF8.data.toList.map toExpr)
+
 namespace Vesper.FiberLease
 
 structure Lease where
@@ -220,21 +237,14 @@ end Vesper.FiberLease
 
 namespace Vesper.FiberLease.Worker
 
-/-! The ABI and standalone scheduler use the same Rust policy module.
-Read all three bodies, rejecting unsupported syntax, including extra code
-after a return. The interpreted fragment operates on booleans, unsigned
-comparisons, checked subtraction, and optional terminal results. -/
+/-! The pool's three decisions. Read all three bodies, rejecting unsupported
+syntax, including extra code after a result. The interpreted fragment operates
+on booleans, unsigned comparisons, a guarded subtraction, and optional terminal
+results. -/
 
--- Reify only the input bytes. Decoding a long string literal inside the
--- kernel exceeds the native auditor's memory budget. All tokenization,
--- parsing and evaluation still run in the kernel.
-open Lean Elab in
-local elab "rust_bytes " path:str : term => do
-  let .lit (.strVal text) ← Term.elabTerm (← `(include_str $path)) none
-    | throwError "expected a Rust source literal"
-  Meta.mkListLit (mkConst ``UInt8) (text.toUTF8.data.toList.map toExpr)
-
-def source : List UInt8 := rust_bytes "../crates/vesper-fiber-abi/src/escrow/policy.rs"
+def source : List UInt8 :=
+  ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+    "pub fn remaining_after(" "/// `a * b`"
 
 inductive Test where
   | current | admitted | vacant | finished | uncancelled | empty
@@ -272,26 +282,31 @@ def conjunction (words : List String) : Option (List Test) :=
   (words.splitOn "&&").mapM parseTest
 
 noncomputable def parse (src : List UInt8) : Option Policy := do
-  let [[], terminal, claim, poll] := (tokens src).splitOn "pub(super)" | none
-  let [["fn", "remaining_after(", "current:", "u64,", "issued:", "u64,", "index:", "usize,",
-       "count:", "usize,", "occupied:", "bool,", "remaining:", "usize,", ")", "->",
-       "Option<usize>"], "if" :: condition, [update, "}", "else"], ["None", "}", "}"]] :=
-    terminal.splitOn "{" | none
+  let [[], terminal, claim, poll] := (tokens src).splitOn "pub" | none
+  let [signature, "if" :: condition, ["if", "remaining", "==", "0"],
+       ["Option::None", "}", "else"], ["Option::Some(remaining", "-%", amount, "}", "}", "else"],
+       ["Option::None", "}", "}"]] := terminal.splitOn "{" | none
+  guard <| signature == ["fn", "remaining_after(", "current:", "u64,", "issued:", "u64,",
+    "index:", "u64,", "count:", "u64,", "occupied:", "bool,", "remaining:", "u64", ")", "->",
+    "Option[u64]"]
   let terminal ← conjunction condition
-  let decrement ← match update with
-    | "remaining.checked_sub(1)" => some 1
-    | "remaining.checked_sub(2)" => some 2
+  let decrement ← match amount with
+    | "1)" => some 1
+    | "2)" => some 2
     | _ => none
-  let [["fn", "can_claim(completed:", "bool,", "cancelled:", "bool,", "remaining:", "usize)",
+  let [["fn", "can_claim(completed:", "bool,", "cancelled:", "bool,", "remaining:", "u64)",
         "->", "bool"], body] := claim.splitOn "{" | none
   let [expression, []] := body.splitOn "}" | none
   let claim ← conjunction expression
-  let [["fn", "poll_argument(remaining:", "usize,", "first:", "Option<u64>)", "->", "Option<u64>"],
-       "if" :: barrier, [first, "}", "else"], ["None", "}", "}"]] := poll.splitOn "{" | none
+  let [["fn", "poll_argument(remaining:", "u64,", "first:", "Option[u64])", "->", "Option[u64]"],
+       "if" :: barrier, ["match", "first"],
+       ["Option::Some(value)", "=>", "Option::Some(value),", "Option::None", "=>", fallback,
+        "}", "}", "else"],
+       ["Option::None", "}", "}"]] := poll.splitOn "{" | none
   let poll ← conjunction barrier
-  let defaultResult ← match first with
-    | "Some(first.unwrap_or_default())" => some 0
-    | "Some(first.unwrap_or(1))" => some 1
+  let defaultResult ← match fallback with
+    | "Option::Some(0)," => some 0
+    | "Option::Some(1)," => some 1
     | _ => none
   return ⟨terminal, decrement, claim, poll, defaultResult⟩
 
@@ -747,11 +762,21 @@ theorem suffix_hidden (p : Policy) (production : parse source = some p)
     · simp [complete, Policy.remainingAfter, guards, Test.eval, view, live]
   · simp [poll_exact, view, first]
 
-/- The two method bodies run in both scheduler adapters. Interpret only
-the lease and cancellation effects. A matching state has an admitted task
-with a live escrow lease and a worker, as required by record_exit. -/
-def taskSource : List UInt8 := rust_bytes "../crates/vesper-fiber-abi/src/cleanup.rs"
-def finishSource : List UInt8 := rust_bytes "../crates/vesper-fiber-abi/src/escrow/finish.rs"
+/- What an exit does with a lease. Interpret only the lease and cancellation
+effects: whether a task takes a cancellation, what it hands the pool when it
+exits, and what the pool does with that. A matching state has an admitted task
+with a live escrow lease and a worker, as required by the recording branch. -/
+def taskSource : List UInt8 :=
+  ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+    "fn takes_cancel(" "/// Whether an event may resume"
+  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+    "let cancel = takes_cancel(" "owner.cancel = point;"
+  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+    "if ended.bound {" "if exit_completes("
+
+def finishSource : List UInt8 :=
+  ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+    "pub fn escrow_finish(" "/// How many cells are detached."
 
 structure Cleanup where
   either : Bool
@@ -765,61 +790,53 @@ structure Cleanup where
 def polarity (positive negative token : String) : Option Bool :=
   if positive == token then some true else if negative == token then some false else none
 
-def transfer : String → Option Action
-  | "shard.pool.claim(lease.0);" => some .claim
-  | "shard.detach(lease);" => some .detach
+def transfer : List String → Option Action
+  | ["pool.free.push(lease.cell);"] => some .claim
+  | ["ring_push(inout", "pool,", "lease.cell);"] => some .detach
   | _ => none
 
-noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool) := do
-  let [imports, cancel, test, install, record, bound, lease, forward, fields] :=
-    (tokens task).splitOn "{" | none
-  guard <| imports == ["use", "super::{CancelPoint,", "Exit,", "NativeTask,", "TaskRecord};", "impl", "NativeTask"]
-  guard <| cancel == ["pub(super)", "fn", "take_cancel(&mut", "self,", "requested:", "bool,", "at:", "CancelPoint)",
-        "->", "bool"]
-  let [_, _, join, _, _, first] := test | none
-  guard <| test == ["if", "(requested", join, "self.scope_cancelled())", "&&", first]
-  guard <| install == ["self.cancel", "=", "Some(at);", "true", "}", "else"]
-  guard <| record == ["false", "}", "}", "pub(super)", "fn", "record_exit(&mut", "self,", "e:", "&Exit)"]
-  guard <| bound == ["if", "let", "Some(scope)", "=", "&self.scope"]
-  guard <| lease == ["let", "mut", "scope", "=", "scope.borrow_mut();", "if", "let", "Some(lease)", "=",
-        "self.escrow.take()"]
-  let [_, _, _, _, _, _, _, sent, _, _, _] := forward | none
-  guard <| forward == ["let", "shard", "=", "scope.shard.as_ref().expect(\"admitted", "worker\");",
-        "shard.finish(lease,", "e.status,", sent, "}", "scope.live.remove(&e.fiber_id);",
-        "scope.records.push(TaskRecord"]
-  guard <| fields == ["fiber_id:", "e.fiber_id,", "status:", "e.status,", "result:", "e.result,", "cancelled:",
-        "self.cancel,", "parks:", "e.parks,", "});", "}", "}", "}"]
-  return (← polarity "||" "&&" join, ← polarity "self.cancel.is_none()" "self.cancel.is_some()" first,
-          ← polarity "self.cancel.is_some());" "self.cancel.is_none());" sent)
+noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool × Bool) := do
+  let "fn" :: "takes_cancel(requested:" :: "bool," :: "scoped:" :: "bool," :: "taken:" ::
+      "bool)" :: "->" :: "bool" :: "{" :: "(requested" :: join :: "scoped)" :: "&&" :: first ::
+      "}" :: "let" :: "cancel" :: "=" :: "takes_cancel(" :: "event.cancelled," :: "owner.bound" ::
+      "&&" :: "rt.cancelled," :: "owner.cancel" :: takenCmp :: "CANCEL_NONE" :: ");" :: "if" ::
+      "cancel" :: "{" :: "owner.cancel" :: "=" :: "point;" :: record := tokens task | none
+  let "if" :: "ended.bound" :: "{" :: "match" :: "take_held(inout" :: "rt," :: "task)" :: "{" ::
+      "Option::Some(entry)" :: "=>" :: "escrow_finish(" :: "inout" :: "rt.pool," :: "sink" ::
+      "entry.lease," :: "status" :: doneCmp :: "EXIT_COMPLETE," :: "ended.cancel" :: sentCmp ::
+      "CANCEL_NONE" :: rest := record | none
+  guard <| rest == ["),", "Option::None", "=>", "{}", "}", "rt.records.push(TaskRecord", "{",
+    "fiber_id:", "ended.fiber_id,", "status,", "result,", "cancelled:", "ended.cancel,", "parks",
+    "});", "}", "if", "exit_completes("]
+  -- A task refuses a second cancellation when `taken` is negated and the
+  -- caller passes whether one was taken.
+  let negated ← polarity "!taken" "taken" first
+  let recorded ← polarity "!=" "==" takenCmp
+  return (← polarity "||" "&&" join, negated == recorded, ← polarity "!=" "==" sentCmp,
+          ← polarity "==" "!=" doneCmp)
 
-noncomputable def parseFinish (finish : List UInt8) : Option (Bool × Action × Action) := do
-  let [worker, signature, decision, accept, reject] :=
-    (tokens finish).splitOn "{" | none
-  guard <| worker == ["use", "super::{NativeLease,", "SharedWorker,", "policy};", "impl", "SharedWorker"]
-  guard <| signature == ["///", "A", "return", "with", "outstanding", "tickets", "still", "owes",
-        "compensation.", "Failure,", "///", "cancellation", "and", "owner", "loss", "always",
-        "transfer", "the", "lease", "to", "the", "ring.",
-        "pub", "fn", "finish(&self,", "lease:", "NativeLease,", "status:", "u64,", "cancelled:", "bool)"]
-  let [_, _, _, _, _, _, _, _, cmp, _, _, _, _] := decision | none
-  guard <| decision == ["let", "mut", "shard", "=", "self.0.borrow_mut();", "if", "policy::can_claim(",
-        "status", cmp, "crate::abi::exit::COMPLETE,", "cancelled,",
-        "lease.0.state.slot.remaining.get(),", ")"]
-  let [yes, _, _] := accept | none
-  guard <| accept == [yes, "}", "else"]
-  let [no, _, _, _] := reject | none
-  guard <| reject == [no, "}", "}", "}"]
-  return (← polarity "==" "!=" cmp, ← transfer yes, ← transfer no)
+noncomputable def parseFinish (finish : List UInt8) : Option (Action × Action) := do
+  let [signature, owner, claim, accept, reject] := (tokens finish).splitOn "{" | none
+  guard <| signature == ["pub", "fn", "escrow_finish(", "inout", "pool:", "EscrowPool,", "sink",
+    "lease:", "Lease,", "completed:", "bool,", "cancelled:", "bool", ")", "eff",
+    "[Fail[RuntimeError]]"]
+  guard <| owner == ["if", "lease.pool", "!=", "pool.id"]
+  guard <| claim == ["Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "if",
+    "can_claim(completed,", "cancelled,", "lease_remaining(in", "pool,", "in", "lease))"]
+  let [yes, "}", "else"] := accept | none
+  let [first, second, third, "}", "}"] := reject | none
+  return (← transfer [yes], ← transfer [first, second, third])
 
 noncomputable def parseCleanup (task finish : List UInt8) : Option Cleanup := do
-  let (either, first, sent) ← parseTask task
-  let (equal, yes, no) ← parseFinish finish
+  let (either, first, sent, equal) ← parseTask task
+  let (yes, no) ← parseFinish finish
   return ⟨either, first, sent, equal, yes, no⟩
 
 def cleanup : Cleanup := ⟨true, true, true, true, .claim, .detach⟩
 
-theorem task_decoded : parseTask taskSource = some (true, true, true) := by decide +kernel
+theorem task_decoded : parseTask taskSource = some (true, true, true, true) := by decide +kernel
 
-theorem finish_decoded : parseFinish finishSource = some (true, .claim, .detach) := by decide +kernel
+theorem finish_decoded : parseFinish finishSource = some (.claim, .detach) := by decide +kernel
 
 theorem cleanup_decoded : parseCleanup taskSource finishSource = some cleanup := by
   rw [parseCleanup, task_decoded, finish_decoded]
@@ -851,36 +868,37 @@ def opTag : String → Option Operation
   | _ => none
 
 def pointTag : String → Option CancelPoint
-  | "CancelPoint::BeforeStart," => some .beforeStart
-  | "CancelPoint::AfterYield" => some .afterYield
-  | "CancelPoint::DuringIo," => some .duringIo
+  | "CANCEL_BEFORE_START);" => some .beforeStart
+  | "CANCEL_AFTER_YIELD);" => some .afterYield
+  | "CANCEL_DURING_IO)" => some .duringIo
   | _ => none
 
-def dispatchSource : List UInt8 := rust_bytes "../crates/vesper-fiber-abi/src/resume.rs"
+-- The rules, the flag a start is queued with, and the flag a cancel sets on a
+-- queued event.
+def dispatchSource : List UInt8 :=
+  ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+    "fn resume_point(" "/// Resume one queued task"
+  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+    "rt.ready.push(Event { task, kind: EVENT_START," "len: 0 });"
+  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+    "wrapped.cancelled = " ";"
 
 noncomputable def parseDispatch (src : List UInt8) : Option Dispatch := do
-  let [imports, signature, beginning, unwrap, fresh, parked] := (tokens src).splitOn "{" | none
-  guard <| imports == ["use", "super::{CancelPoint,", "Event,", "NativeTask,", "OP_READ,",
-      "OP_YIELD,", "State};", "impl", "NativeTask"]
-  guard <| signature == ["pub(super)", "fn", "validate_resume(", "&mut", "self,", "state:", "&State,",
-      "mut", "event:", "Event,", ")", "->", "Result<(Event,", "bool),", "&'static", "str>"]
-  let ["let", "mut", "requested", "=", initial, "while", "let", "Event::Cancelled(inner)",
-      "=", "event"] := beginning | none
-  let ["requested", "=", active, "event", "=", "*inner;", "}", "let", "point", "=", "match",
-      "(state,", "&event)"] := unwrap | none
-  let ["(State::Fresh(_),", "Event::Start)", "=>", before, "(State::Fresh(_),", "_)", "=>",
-      "return", "Err(\"resumed", "before", "start\"),", "(State::Parked(_),",
-      "Event::Start)", "=>", "return", "Err(\"started", "twice\"),", "(State::Parked(k),",
-      "Event::Yield)", "if", "k.request().op", yieldCmp, yieldOp, "=>"] := fresh | none
-  let after :: "}" :: "(State::Parked(k)," :: "Event::Io(_))" :: "if" :: "k.request().op" ::
-      readCmp :: readOp :: "=>" :: during :: rest := parked | none
-  guard <| rest == ["(_,", "Event::Yield)", "=>", "return", "Err(\"yield",
-      "delivered", "to", "a", "read\"),", "(_,", "Event::Io(_))", "=>", "return",
-      "Err(\"I/O", "delivered", "to", "a", "yield\"),", "(_,", "Event::Cancelled(_))", "=>",
-      "unreachable!(\"unwrapped", "above\"),", "};", "Ok((event,",
-      "self.take_cancel(requested,", "point)))", "}", "}"]
-  return ⟨← polarity "true;" "false;" initial, ← polarity "true;" "false;" active,
-    ← polarity "==" "!=" yieldCmp, ← opTag yieldOp, ← polarity "==" "!=" readCmp,
+  let "fn" :: "resume_point(created:" :: "bool," :: "kind:" :: "u64," :: "op:" :: "u64)" ::
+      "->" :: "(u64," :: "u64)" :: "{" :: "if" :: "created" :: "{" :: "if" :: "kind" :: "!=" ::
+      "EVENT_START" :: "{" :: "return" :: "(FAULT_BEFORE_START," :: "CANCEL_NONE);" :: "}" ::
+      "return" :: "(FAULT_NONE," :: before :: "}" :: "if" :: "kind" :: "==" :: "EVENT_START" ::
+      "{" :: "return" :: "(FAULT_STARTED_TWICE," :: "CANCEL_NONE);" :: "}" :: "if" :: "kind" ::
+      "==" :: "EVENT_YIELD" :: "{" :: "if" :: "op" :: yieldCmp :: yieldOp :: "{" :: "return" ::
+      "(FAULT_YIELD_TO_READ," :: "CANCEL_NONE);" :: "}" :: "return" :: "(FAULT_NONE," ::
+      after :: "}" :: "if" :: "op" :: readCmp :: readOp :: "{" :: "return" ::
+      "(FAULT_IO_TO_YIELD," :: "CANCEL_NONE);" :: "}" :: "(FAULT_NONE," :: during :: "}" ::
+      queued := tokens src | none
+  let ["rt.ready.push(Event", "{", "task,", "kind:", "EVENT_START,", "cancelled:", initial,
+       "errno:", "0,", "start:", "0,", "len:", "0", "});", "wrapped.cancelled", "=",
+       active] := queued | none
+  return ⟨← polarity "true," "false," initial, ← polarity "true;" "false;" active,
+    ← polarity "!=" "==" yieldCmp, ← opTag yieldOp, ← polarity "!=" "==" readCmp,
     ← opTag readOp, ← pointTag before, ← pointTag after, ← pointTag during⟩
 
 def dispatch : Dispatch :=
@@ -1552,16 +1570,24 @@ end Vesper.FiberLease.SchedulerBridge
 
 namespace Vesper.FiberLease.EscrowRuntime
 
-/-! Escrow pool cell disjointness (`escrow.rs`) and runtime cancellation /
-    drain completeness (`pulse.rs`). -/
+/-! Escrow pool cell disjointness (`escrow.ves`) and runtime cancellation /
+    drain completeness (`runtime.ves`). -/
 
 def escrowPoolSource : List UInt8 :=
-  rust_bytes_between "../crates/vesper-fiber-abi/src/escrow.rs"
-    "fn try_admit(" "self.reap_ring.push_back(entry);\n        }\n    }"
+  ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+    "fn stride_of(" "/// Admit a worker's pool"
+  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+    "fn payload_start(" "fn payload_write("
+  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+    "pub fn escrow_claim(" "fn ring_push("
+  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+    "pub fn escrow_detach(" "/// A fiber's return."
+  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+    "pub fn escrow_reap_done(" "pub fn escrow_reap_cell("
 
 def nativeRuntimeSource : List UInt8 :=
-  rust_bytes_between "../crates/vesper-fiber-abi/src/pulse.rs"
-    "pub fn take_retained(&mut self)" "Ok(Drained {"
+  ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+    "pub fn runtime_cancel[" "/// [`runtime_cancel`] then [`runtime_drain`]."
 
 structure EscrowPoolSpec where
   rejectsZeroOrOverLimit : Bool
@@ -1576,19 +1602,30 @@ structure EscrowPoolSpec where
 def parseEscrowPool (src : List UInt8) : Option EscrowPoolSpec := do
   let t := splitTokens src
   let rejectsZeroOrOverLimit :=
-    containsSublist t ["if", "bytes", "==", "0", "||", "fibers", "==", "0", "||", "bytes.checked_mul(fibers)?", ">", "limit"]
+    containsSublist t ["if", "bytes", "==", "0", "||", "fibers", "==", "0", "||", "max_tickets",
+      "==", "0", "{", "return", "Option::None;"] &&
+    containsSublist t ["if", "payload", ">", "limit", "{", "return", "Option::None;"]
   let computesCacheStride :=
-    containsSublist t ["let", "stride", "=", "bytes.checked_next_multiple_of(CACHE_LINE_BYTES)?;"]
+    containsSublist t ["Option::Some((bytes", "+%", "(CACHE_LINE_BYTES", "-%", "1))", "/",
+      "CACHE_LINE_BYTES", "*%", "CACHE_LINE_BYTES)"]
   let computesLineCount :=
-    containsSublist t ["let", "line_count", "=", "stride.checked_mul(fibers)?", "/", "CACHE_LINE_BYTES;"]
+    containsSublist t ["match", "product(stride,", "fibers)", "{", "Option::Some(total)", "=>",
+      "Option::Some((stride,", "total)),"]
   let computesFirstLine :=
-    containsSublist t ["first_line:", "index", "*", "(stride", "/", "CACHE_LINE_BYTES),"]
+    containsSublist t ["->", "u64", "{", "cell", "*%", "pool.stride", "}"]
   let checksOwnerOnClaim :=
-    containsSublist t ["pub", "fn", "claim(&mut", "self,", "cell:", "Box<EscrowCell<T>>)", "{", "assert!(Rc::ptr_eq(&cell.owner,", "&self.owner));"]
+    containsSublist t ["sink", "lease:", "Lease", ")", "->", "Option[Lease]", "eff",
+      "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
+      "Fail::raise(RuntimeError::IndexOutOfBounds);"]
   let checksOwnerOnDetach :=
-    containsSublist t ["pub", "fn", "detach(&mut", "self,", "cell:", "Box<EscrowCell<T>>,", "step:", "fn(&mut", "EscrowCell<T>)", "->", "Poll<()>)", "{", "assert!(Rc::ptr_eq(&cell.owner,", "&self.owner));"]
+    containsSublist t ["pub", "fn", "escrow_detach(", "inout", "pool.{id,", "ring,",
+      "ring_head,", "ring_len}:", "EscrowPool,", "sink", "lease:", "Lease", ")", "eff",
+      "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
+      "Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "ring_push(inout", "pool,",
+      "lease.cell);", "}"]
   let rotatesPendingInFinishPoll :=
-    containsSublist t ["if", "result.is_ready()", "{", "self.free.push(entry.cell);", "}", "else", "{", "self.reap_ring.push_back(entry);", "}"]
+    containsSublist t ["if", "done", "{", "pool.free.push(reap.cell);", "}", "else", "{",
+      "ring_push(inout", "pool,", "reap.cell);", "}"]
   return ⟨rejectsZeroOrOverLimit, computesCacheStride, computesLineCount,
           computesFirstLine, checksOwnerOnClaim, checksOwnerOnDetach,
           rotatesPendingInFinishPoll⟩
@@ -1600,7 +1637,7 @@ theorem escrow_pool_decoded : parseEscrowPool escrowPoolSource = some expectedEs
   decide +kernel
 
 theorem escrow_pool_mutation_rejected :
-    parseEscrowPool ("fn try_admit() { let stride = bytes; }".toUTF8.data.toList) ≠
+    parseEscrowPool ("fn slab_shape() { let stride = bytes; }".toUTF8.data.toList) ≠
       some expectedEscrowPool := by
   decide +kernel
 
@@ -1617,19 +1654,27 @@ structure NativeRuntimeSpec where
 def parseNativeRuntime (src : List UInt8) : Option NativeRuntimeSpec := do
   let t := splitTokens src
   let reattachesEscrowOnTakeRetained :=
-    containsSublist t ["if", "entry.task.escrow.is_some()", "{", "scope.live.insert(entry.task.fiber_id());", "entry.task.scope", "=", "Some(Rc::clone(&self.scope));", "}"]
+    containsSublist t ["if", "owner.leased", "{", "owner.bound", "=", "true;",
+      "set_task(inout", "rt,", "task,", "owner);", "}"]
   let cancelSetsScopeCancelled :=
-    containsSublist t ["self.scope.borrow_mut().cancelled", "=", "true;"]
+    containsSublist t ["rt.cancelled", "=", "true;", "if", "rt.driver_cancelled", "{",
+      "return", "0;", "}"]
   let cancelGuardsDriverCancelOnce :=
-    containsSublist t ["if", "!self.driver_cancelled", "{", "self.scheduler.cancel_all()?;", "self.driver_cancelled", "=", "true;", "}"]
+    containsSublist t ["let", "errno", "=", "driver.cancel_all();", "if", "errno", "==", "0",
+      "{", "rt.driver_cancelled", "=", "true;", "}"]
   let drainLoopsUntilIdleAndReapersZero :=
-    containsSublist t ["while", "!self.scheduler.is_idle()", "||", "self.pending_reapers()", "!=", "0"]
+    containsSublist t ["loop", "{", "if", "ready_is_empty(in", "rt)", "&&", "driver.pending()",
+      "==", "0", "&&", "runtime_pending_reapers(in", "rt)", "==", "0", "{", "break;", "}"]
   let drainRejectsDropped :=
-    containsSublist t ["if", "!dropped.is_empty()", "{", "return", "Err(self.incomplete(Incomplete::Lost", "{", "fiber_ids:", "dropped", "}));", "}"]
+    containsSublist t ["if", "!rt.dropped.is_empty()", "{", "let", "mut", "lost", "=",
+      "ChunkSeq::new[u64]();", "lost.extend(in", "rt.dropped.as_slice());", "return",
+      "incomplete(INCOMPLETE_LOST,", "0,", "sink", "lost);", "}"]
   let drainRejectsRetained :=
-    containsSublist t ["if", "!retained.is_empty()", "{", "return", "Err(self.incomplete(Incomplete::Retained", "{", "fiber_ids:", "retained,", "}));", "}"]
+    containsSublist t ["if", "!rt.retained.is_empty()", "{"] &&
+    containsSublist t ["return", "incomplete(INCOMPLETE_RETAINED,", "0,", "sink", "held);", "}"]
   let drainRejectsLive :=
-    containsSublist t ["if", "!live.is_empty()", "{", "return", "Err(self.incomplete(Incomplete::Stalled", "{", "pending:", "live", "}));", "}"]
+    containsSublist t ["if", "!live.is_empty()", "{", "return",
+      "incomplete(INCOMPLETE_STALLED,", "0,", "sink", "live);", "}"]
   return ⟨reattachesEscrowOnTakeRetained, cancelSetsScopeCancelled,
           cancelGuardsDriverCancelOnce, drainLoopsUntilIdleAndReapersZero,
           drainRejectsDropped, drainRejectsRetained, drainRejectsLive⟩
@@ -1642,7 +1687,7 @@ theorem native_runtime_decoded :
   decide +kernel
 
 theorem native_runtime_mutation_rejected :
-    parseNativeRuntime ("pub fn cancel(&mut self) { self.scheduler.cancel_all()?; }".toUTF8.data.toList) ≠
+    parseNativeRuntime ("pub fn runtime_cancel() { driver.cancel_all(); }".toUTF8.data.toList) ≠
       some expectedNativeRuntime := by
   decide +kernel
 

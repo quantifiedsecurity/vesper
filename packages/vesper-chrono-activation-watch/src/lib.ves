@@ -1,0 +1,175 @@
+// An activation whose stack pages are tracked: each collection names the pages
+// written since the start, an image restore or the previous collection.
+//
+// A kernel without the tracking still runs, checkpoints and restores the
+// activation; only the collection reports the error, never a clean epoch.
+use @vesper/chrono-activation::{
+    Activation,
+    ActivationError,
+    ActivationExit,
+    ActivationPlacement,
+    ActivationRestored,
+    ActivationStep,
+    ImageSeal,
+    activation_restore,
+    activation_restore_image,
+    activation_resume,
+    activation_stack_base,
+    activation_stack_top,
+    activation_start,
+    activation_discard,
+    fiber_stack_base,
+    fiber_stack_top,
+};
+use @vesper/chrono-watch::{WatchStart, watch_end, watch_start, watch_take};
+use @vesper/chrono::checkpoint::ActivationCheckpoint;
+use @vesper/fiber-abi::Fibers;
+
+// `EIO`: a fresh epoch that already had dirty pages.
+const STALE_EPOCH: u32 = 5;
+
+pub linear struct WatchedActivation {
+    watch: WatchStart,
+    pub activation: Activation,
+}
+
+pub linear enum WatchedStep {
+    WatchedParked(WatchedActivation),
+    WatchedExited(ActivationExit),
+    WatchedRejected(WatchedActivation),
+}
+
+pub linear struct WatchedRestored {
+    pub watched: WatchedActivation,
+    pub stack_displacement: u64,
+}
+
+// Watch `[base, top)`. A successful registration alone does not show that the
+// kernel can scan the pages, so a fresh epoch must collect clean.
+fn register(base: u64, top: u64) -> WatchStart eff [Ffi[WatchSys]] {
+    let started = watch_start(base, top -% base);
+    match started {
+        WatchStart::Ready(watch) => {
+            let (error, pages) = watch_take(in watch);
+            if error != 0 || !pages.is_empty() {
+                let _ = watch_end(in watch);
+                return WatchStart::Unavailable(if error != 0 { error } else { STALE_EPOCH });
+            }
+            started
+        },
+        _ => started,
+    }
+}
+
+fn unregister(watch: WatchStart) eff [Ffi[WatchSys]] {
+    match watch {
+        WatchStart::Ready(live) => {
+            let _ = watch_end(in live);
+        },
+        _ => {},
+    }
+}
+
+fn watched(watch: WatchStart, sink step: ActivationStep) -> WatchedStep eff [Ffi[WatchSys]] {
+    match step {
+        ActivationStep::StepParked(activation) =>
+            WatchedStep::WatchedParked(WatchedActivation { watch, activation }),
+        ActivationStep::StepRejected(activation) =>
+            WatchedStep::WatchedRejected(WatchedActivation { watch, activation }),
+        ActivationStep::StepExited(exit) => {
+            unregister(watch);
+            WatchedStep::WatchedExited(exit)
+        },
+    }
+}
+
+// `activation_start`, watching from before the fiber's first instruction.
+pub fn watched_start(inout fibers: Fibers, fiber: u64) -> Result[WatchedStep, ActivationError]
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let watch = register(fiber_stack_base(in fibers, fiber), fiber_stack_top(in fibers, fiber));
+    match activation_start(inout fibers, fiber) {
+        Result::Ok(step) => Result::Ok(watched(watch, sink step)),
+        Result::Err(error) => {
+            unregister(watch);
+            Result::Err(error)
+        },
+    }
+}
+
+pub fn watched_resume(
+    inout fibers: Fibers,
+    sink activation: WatchedActivation,
+    tag: u8,
+    value: u64,
+    depth: u32,
+) -> WatchedStep eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let WatchedActivation { watch, activation: live } = activation;
+    let step = activation_resume(inout fibers, sink live, tag, value, depth);
+    watched(watch, sink step)
+}
+
+pub fn watched_discard(inout fibers: Fibers, sink activation: WatchedActivation)
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let WatchedActivation { watch, activation: live } = activation;
+    unregister(watch);
+    activation_discard(inout fibers, sink live);
+}
+
+// The pages written in this epoch, ascending from the stack base, and a new
+// epoch. The error number of the kernel that cannot track them otherwise.
+pub fn watched_dirty_pages(in activation: WatchedActivation) -> Result[ChunkSeq[u64], u64]
+    eff [Ffi[WatchSys]] {
+    match activation.watch {
+        WatchStart::Ready(watch) => {
+            let (error, pages) = watch_take(in watch);
+            if error != 0 {
+                return Result::Err(widen_u64(error));
+            }
+            Result::Ok(pages)
+        },
+        WatchStart::Unavailable(code) => Result::Err(widen_u64(code)),
+        WatchStart::SetupFailed(code) => Result::Err(widen_u64(code)),
+    }
+}
+
+// `activation_restore_image`. The first epoch starts after the image is in
+// place, so it is clean.
+pub fn watched_restore_image(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    in saved: ActivationCheckpoint,
+    template: u64,
+) -> Result[WatchedActivation, ActivationError] eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let activation = activation_restore_image(inout fibers, in seal, in saved, template)?;
+    let watch = register(
+        activation_stack_base(in fibers, in activation),
+        activation_stack_top(in fibers, in activation),
+    );
+    Result::Ok(WatchedActivation { watch, activation })
+}
+
+// `activation_restore`, watching the replay.
+pub fn watched_restore(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    in saved: ActivationCheckpoint,
+    fresh: u64,
+    policy: ActivationPlacement,
+) -> Result[WatchedRestored, ActivationError] eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let watch = register(fiber_stack_base(in fibers, fresh), fiber_stack_top(in fibers, fresh));
+    match activation_restore(inout fibers, in seal, in saved, fresh, policy) {
+        Result::Ok(restored) => {
+            let ActivationRestored { activation, stack_displacement } = restored;
+            Result::Ok(
+                WatchedRestored {
+                    watched: WatchedActivation { watch, activation },
+                    stack_displacement,
+                },
+            )
+        },
+        Result::Err(error) => {
+            unregister(watch);
+            Result::Err(error)
+        },
+    }
+}

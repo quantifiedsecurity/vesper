@@ -1,7 +1,9 @@
 // `@vesper/vasm`: `.vasm` assembly files (manuscript §16.7).
 //
 // `lower` turns one file into the text of a foreign library named after the
-// last segment of its `module` line: each `layout` is a wire struct, each
+// last segment of its `module` line: each `layout` that a C struct has is a
+// wire struct (`check_wire` compares one pinned to a `wire struct` of the
+// package with it), each
 // `contract` an operation per `@target` of the routines of its name, and each
 // `address` an operation that answers the address of a routine or exported
 // label. `assemble_file` answers what the file's object defines, which the
@@ -64,6 +66,7 @@ pub use self::symbols::{
     symbol_named,
 };
 use self::lex::{TOKEN_END, TOKEN_NUMBER, TOKEN_PUNCT, TOKEN_WORD, Token, byte_at, tokens};
+use self::wire::{Pin, PinField, Pins, difference};
 
 const ERROR_SYNTAX: u64 = 1;
 const ERROR_UNSUPPORTED: u64 = 2;
@@ -89,6 +92,9 @@ const ERROR_ALIGNMENT: u64 = 21;
 const ERROR_FRAME: u64 = 22;
 // A routine whose registers or stack the checks refuse.
 const ERROR_CHECK: u64 = 23;
+const ERROR_WIRE_ALIGN: u64 = 24;
+// The alignment of every `wire struct` (manuscript §16.2).
+const WIRE_ALIGN: u64 = 1;
 
 // The scalar types of fields, parameters and results: unsigned then signed
 // integers, each in order of size, then `usize`.
@@ -181,6 +187,7 @@ const TRUE_WORD: Str = "true";
 const REGISTER_LISTS: Str = "clobbers preserves";
 
 const ASCII_COLON: u8 = 58;
+const ASCII_SLASH: u8 = 47;
 const ASCII_SPACE: u8 = 32;
 const ASCII_DOT: u8 = 46;
 const ASCII_ZERO: u8 = 48;
@@ -230,6 +237,11 @@ copy struct Layout {
     count: u64,
     align: u64,
     line: u64,
+    size: u64,
+    // The `self::..` path of `: wire`, empty for a layout without one.
+    wire: Range,
+    // Whether the offsets and size are those of a C struct.
+    c_shaped: bool,
 }
 
 copy struct Param {
@@ -426,6 +438,142 @@ pub fn triple_target(in triple: Slice[u8]) -> u64 {
     }
 }
 
+// ---------------------------------------------------------- wire pins
+
+// The layouts of `source` pinned to a wire struct, in file order. A file
+// that is refused has none here: `lower` answers why.
+fn pins_of(in source: Slice[u8]) -> Pins {
+    handle Fail[VasmError] in {
+        let file = read_file(in source);
+        let mut pins = ChunkSeq::new[Pin]();
+        let mut fields = ChunkSeq::new[PinField]();
+        for i in 0..file.layouts.len() {
+            match file.layouts.try_get(i) {
+                Option::Some(layout) => if layout.wire.end > layout.wire.start {
+                    let first = fields.len();
+                    for k in layout.first..(layout.first +% layout.count) {
+                        match file.fields.try_get(k) {
+                            Option::Some(field) => fields.push(PinField {
+                                name_start: field.name.start,
+                                name_end: field.name.end,
+                                offset: field.offset,
+                                bytes: scalar_bytes(field.scalar),
+                            }),
+                            Option::None => {},
+                        }
+                    }
+                    pins.push(Pin {
+                        name_start: layout.name.start,
+                        name_end: layout.name.end,
+                        path_start: layout.wire.start,
+                        path_end: layout.wire.end,
+                        size: layout.size,
+                        line: layout.line,
+                        first,
+                        count: layout.count,
+                    });
+                },
+                Option::None => {},
+            }
+        }
+        Pins { pins, fields }
+    } with {
+        return v => v,
+        raise(_e, _) => Pins { pins: ChunkSeq::new[Pin](), fields: ChunkSeq::new[PinField]() },
+    }
+}
+
+// The length of the `self::` that a `: wire` path begins with.
+const SELF_PREFIX_BYTES: u64 = 6;
+
+// The module of each pinned layout's wire struct, in the order `check_wire`
+// numbers them: "" for the root module, "a::b" for `self::a::b::Name`.
+pub fn wire_modules(in source: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let pins = pins_of(in source);
+    let mut r#out = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..pins.pins.len() {
+        match pins.pins.try_get(i) {
+            Option::Some(pin) => {
+                let from = pin.path_start +% SELF_PREFIX_BYTES;
+                let mut to = pin.path_end;
+                while to > from && byte_at(in source, to -% 1) != ASCII_COLON {
+                    to = to -% 1;
+                }
+                // Drop the `::` before the struct's name.
+                while to > from && byte_at(in source, to -% 1) == ASCII_COLON {
+                    to = to -% 1;
+                }
+                let mut segments = ChunkSeq::new[u8]();
+                for at in from..to {
+                    segments.push(byte_at(in source, at));
+                }
+                r#out.push(sink segments);
+            },
+            Option::None => {},
+        }
+    }
+    r#out
+}
+
+// The files of a package that may hold the root module.
+const ROOT_LIBRARY: Str = "src/lib.ves";
+const ROOT_PROGRAM: Str = "src/main.ves";
+const SOURCE_DIR: Str = "src";
+const SOURCE_SUFFIX: Str = ".ves";
+const DIRECTORY_MODULE: Str = "/mod.ves";
+
+// The files, relative to the package's directory, that may hold `module`.
+pub fn module_files(in segments: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut r#out = ChunkSeq::new[ChunkSeq[u8]]();
+    if segments.is_empty() {
+        let mut library = ChunkSeq::new[u8]();
+        put(inout library, in ROOT_LIBRARY);
+        r#out.push(sink library);
+        let mut program = ChunkSeq::new[u8]();
+        put(inout program, in ROOT_PROGRAM);
+        r#out.push(sink program);
+        return r#out;
+    }
+    let mut stem = ChunkSeq::new[u8]();
+    put(inout stem, in SOURCE_DIR);
+    stem.push(ASCII_SLASH);
+    let mut i: u64 = 0;
+    while i < segments.len() {
+        if byte_at(in segments, i) == ASCII_COLON {
+            stem.push(ASCII_SLASH);
+            // The second colon of the `::`.
+            i = i +% 1;
+        } else {
+            stem.push(byte_at(in segments, i));
+        }
+        i = i +% 1;
+    }
+    let mut flat = ChunkSeq::new[u8]();
+    flat.extend(in stem.as_slice());
+    put(inout flat, in SOURCE_SUFFIX);
+    r#out.push(sink flat);
+    put(inout stem, in DIRECTORY_MODULE);
+    r#out.push(sink stem);
+    r#out
+}
+
+// Compares the `index`th pinned layout of `source` with its wire struct in
+// `text`, the file of the struct's module, or nothing when the package has
+// no such module (`E0836`).
+pub fn check_wire(in source: Slice[u8], index: u64, in text: Slice[u8]) -> Lowered {
+    let pins = pins_of(in source);
+    let mut message = ChunkSeq::new[u8]();
+    let mut line: u64 = 0;
+    match pins.pins.try_get(index) {
+        Option::Some(pin) => {
+            message = difference(in source, pin, in pins, in text);
+            line = pin.line;
+        },
+        Option::None => {},
+    }
+    Lowered { ok: message.is_empty(), text: ChunkSeq::new[u8](), line, message }
+}
+
 // ---------------------------------------------------------- errors
 
 fn fail[T](code: u64, line: u64, at: Range) -> T eff [Fail[VasmError]] {
@@ -537,7 +685,15 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
             in "layout ",
             in source,
             at,
-            in " is passed by pointer, so every field of it must be 8 bytes",
+            in " is passed by pointer, so its fields must be 8 bytes each, with no gaps",
+        );
+    } else if e.code == ERROR_WIRE_ALIGN {
+        put_quoted(
+            inout m,
+            in "layout ",
+            in source,
+            at,
+            in " is pinned to a wire struct, whose alignment is 1 (E0836)",
         );
     } else if e.code == ERROR_TAG {
         put_quoted(inout m, in "", in source, at, in " has a width that is not supported");
@@ -853,13 +1009,34 @@ fn round_up(value: u64, to: u64) -> u64 {
     up
 }
 
+// The `self::..` path after `: wire`.
+fn parse_wire_path(inout file: File, in source: Slice[u8]) -> Range eff [Fail[VasmError]] {
+    expect(inout file, in source, in ":");
+    expect(inout file, in source, in "wire");
+    let first = peek(in file);
+    expect(inout file, in source, in "self");
+    let mut last = first;
+    loop {
+        expect(inout file, in source, in "::");
+        last = word(inout file);
+        if !is(in source, peek(in file), in "::") {
+            break;
+        }
+    }
+    Range { start: first.start, end: last.end }
+}
+
 // `layout Name (size = N, align = A) { field @ offset : type, .. }`, whose
-// offsets and size are those of the same C struct.
+// offsets and size are those of the same C struct, or with `: wire self::..`
+// before the `(`, those of that wire struct.
 fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     let name = word(inout file);
-    if is(in source, peek(in file), in ":") {
-        refuse_token(ERROR_UNSUPPORTED, peek(in file));
-    }
+    let pinned = is(in source, peek(in file), in ":");
+    let wire = if pinned {
+        parse_wire_path(inout file, in source)
+    } else {
+        Range { start: 0, end: 0 }
+    };
     if layout_named(in file, in source, range_of(name)) != NOT_FOUND {
         refuse_token(ERROR_DUPLICATE, name);
     }
@@ -871,11 +1048,15 @@ fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     expect(inout file, in source, in "align");
     expect(inout file, in source, in "=");
     let declared = number(inout file, in source);
+    if pinned && declared != WIRE_ALIGN {
+        refuse_token(ERROR_WIRE_ALIGN, name);
+    }
     expect(inout file, in source, in ")");
     expect(inout file, in source, in "{");
     let first = file.fields.len();
     let mut end: u64 = 0;
     let mut align: u64 = 1;
+    let mut c_shaped = true;
     loop {
         if eat(inout file, in source, in "}") {
             break;
@@ -891,7 +1072,7 @@ fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
         }
         let bytes = scalar_bytes(scalar);
         if offset != round_up(end, bytes) {
-            refuse_token(ERROR_LAYOUT, name);
+            c_shaped = false;
         }
         end = offset +% bytes;
         if bytes > align {
@@ -901,11 +1082,23 @@ fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
         let _ = eat(inout file, in source, in ",");
     }
     let count = file.fields.len() -% first;
-    if count == 0 || size != round_up(end, align) {
+    if size != round_up(end, align) {
+        c_shaped = false;
+    }
+    // A pinned layout answers to its wire struct instead of the C rules.
+    if count == 0 || (!c_shaped && !pinned) {
         refuse_token(ERROR_LAYOUT, name);
     }
-    file.layouts
-        .push(Layout { name: range_of(name), first, count, align: declared, line: name.line });
+    file.layouts.push(Layout {
+        name: range_of(name),
+        first,
+        count,
+        align: declared,
+        line: name.line,
+        size,
+        wire,
+        c_shaped,
+    });
 }
 
 fn declared_align(in file: File, layout: u64) -> u64 {
@@ -920,6 +1113,9 @@ fn declared_align(in file: File, layout: u64) -> u64 {
 fn lends_in_place(in file: File, layout: u64) -> bool {
     match file.layouts.try_get(layout) {
         Option::Some(row) => {
+            if !row.c_shaped {
+                return false;
+            }
             for i in row.first..(row.first +% row.count) {
                 match file.fields.try_get(i) {
                     Option::Some(field) => if scalar_bytes(field.scalar) != POINTER_FIELD_BYTES {
@@ -1823,7 +2019,8 @@ fn translate(in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VasmError]] {
     put(inout r#out, in " (target = \"@TARGET@\", abi = \"@ABI@\", link = \"asm\") {\n");
     for i in 0..file.layouts.len() {
         match file.layouts.try_get(i) {
-            Option::Some(layout) => {
+            // A pinned layout that no C struct has is only its offsets.
+            Option::Some(layout) => if layout.c_shaped {
                 put(inout r#out, in "    wire struct ");
                 put_range(inout r#out, in source, layout.name);
                 put(inout r#out, in " {\n");

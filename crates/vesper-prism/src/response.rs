@@ -45,19 +45,19 @@ pub enum ConnectionPolicy {
 pub enum ResponseError {
     UnsupportedStatus,
     UnsupportedConnect,
-    UnsupportedUpgrade,
-    UnsupportedTransferCoding,
+    ResponseUpgrade,
+    ResponseTransferCoding,
     ReservedHeader,
     InvalidHeaderName,
     InvalidHeaderValue,
     BodyForbidden,
     LengthMismatch { expected: usize, actual: usize },
     LengthOverflow,
-    HeadLimit,
-    HeaderCountLimit,
-    BodyLimit,
+    ResponseHeadLimit,
+    ResponseHeaderCountLimit,
+    ResponseBodyLimit,
     TotalLimit,
-    AllocationFailed,
+    ResponseAllocationFailed,
 }
 impl fmt::Display for ResponseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

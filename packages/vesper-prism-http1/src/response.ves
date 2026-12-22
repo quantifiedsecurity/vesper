@@ -1,0 +1,112 @@
+// An application's response before framing. The encoder writes the
+// `Connection` and `Content-Length` fields and leaves a `HEAD` response's
+// body out.
+
+use @vesper/prism-response::{
+    ConnectionPolicy,
+    ResponseContext,
+    ResponseError,
+    ResponseLimits,
+    response_plan_finish,
+    response_plan_header,
+    response_plan_new,
+};
+
+pub struct Response {
+    status: u64,
+    // Field `i` is `[ends[i - 1], ends[i])` of its buffer.
+    names: ChunkSeq[u8],
+    name_ends: ChunkSeq[u64],
+    values: ChunkSeq[u8],
+    value_ends: ChunkSeq[u64],
+    body: ChunkSeq[u8],
+    // Close the connection after this response.
+    close: bool,
+}
+
+pub enum Encoded {
+    EncodedBytes(ChunkSeq[u8]),
+    EncodeRefused(ResponseError),
+}
+
+pub fn response_new(status: u64, in body: Slice[u8]) -> Response {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in body);
+    Response {
+        status,
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        values: ChunkSeq::new[u8](),
+        value_ends: ChunkSeq::new[u64](),
+        body: copy,
+        close: false,
+    }
+}
+
+pub fn response_header(
+    inout r.{name_ends, names, value_ends, values}: Response,
+    in name: Slice[u8],
+    in value: Slice[u8],
+) {
+    r.names.extend(in name);
+    r.name_ends.push(r.names.len());
+    r.values.extend(in value);
+    r.value_ends.push(r.values.len());
+}
+
+pub fn response_close(inout r.{close}: Response) {
+    r.close = true;
+}
+
+fn field_start(in ends: Slice[u64], i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        ends.try_get(i -% 1).unwrap_or(0)
+    }
+}
+
+fn plan_and_finish(
+    in r: Response,
+    context: ResponseContext,
+    policy: ConnectionPolicy,
+    limits: ResponseLimits,
+) -> Encoded eff [Fail[ResponseError]] {
+    let mut plan = response_plan_new(r.status, context, policy, r.body.len(), limits);
+    for i in 0..r.name_ends.len() {
+        let name_lo = field_start(in r.name_ends.as_slice(), i);
+        let name_hi = r.name_ends.try_get(i).unwrap_or(0);
+        let value_lo = field_start(in r.value_ends.as_slice(), i);
+        let value_hi = r.value_ends.try_get(i).unwrap_or(0);
+        match response_plan_header(
+            inout plan,
+            in r.names[name_lo..name_hi],
+            in r.values[value_lo..value_hi],
+        ) {
+            Option::Some(refused) => return Encoded::EncodeRefused(refused),
+            Option::None => (),
+        }
+    }
+    Encoded::EncodedBytes(response_plan_finish(in plan, in r.body.as_slice()))
+}
+
+// The exact wire bytes of `r`, or why it cannot be framed. `close` adds
+// `Connection: close` even when `r` does not ask for it.
+pub fn response_encode(
+    in r: Response,
+    context: ResponseContext,
+    close: bool,
+    limits: ResponseLimits,
+) -> Encoded {
+    let policy = if close || r.close {
+        ConnectionPolicy::Close
+    } else {
+        ConnectionPolicy::KeepAlive
+    };
+    handle Fail[ResponseError] in {
+        plan_and_finish(in r, context, policy, limits)
+    } with {
+        return value => value,
+        raise(refused, _) => Encoded::EncodeRefused(refused),
+    }
+}

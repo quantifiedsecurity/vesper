@@ -1,6 +1,12 @@
 // What to execute: one macro component invocation with declared inputs,
 // deterministic settings and explicit budgets.
-use @vesper/loom-transport::flat::{TransportLimits, default_transport_limits};
+use @vesper/forge-runner-kernels::wire_codec::{
+    VFRX_DIAG_BYTES,
+    VFRX_HEADER_BYTES,
+    VFRX_SCOPE_BYTES,
+    VFRX_TEXT_SECTIONS,
+    VFRX_TOKEN_BYTES,
+};
 use @vesper/forge-runner-kernels::{
     forge_admits_metering,
     forge_guest_path_ok,
@@ -11,6 +17,24 @@ use @vesper/forge-runner-kernels::{
     forge_wall_clock_backstop_ok,
     forge_worst_case_record,
 };
+use @vesper/forge-runner-kernels::codes::{
+    META_ERR_COMPONENT_BYTES,
+    META_ERR_INPUT_COUNT,
+    PATH_IS_ROOT,
+    PATH_NOT_ABSOLUTE,
+    PATH_OK,
+    PREFLIGHT_ERR_ARG_COUNT,
+    STATUS_OK,
+};
+use @vesper/forge-runner-kernels::limits::{
+    ACCEPTED,
+    FIRST_EXCESS,
+    ZERO_BACKSTOP,
+    ZERO_FUEL,
+    ZERO_INSTANCES,
+    ZERO_MEMORY,
+};
+use @vesper/loom-transport::flat::{TransportLimits, default_transport_limits};
 use self::bytes::{copy_bytes, copy_strings, equal, lengths_of, text};
 use self::error::{ErrorKind, RequestReason, RunnerError, failure, mount_failure, request_failure};
 
@@ -22,7 +46,7 @@ pub const MAX_INPUT_PATH_BYTES: u64 = 4096;
 // The guest path of the one writable directory.
 pub const OUTPUT_GUEST_PATH: Str = "/out";
 
-const NANOS_PER_SECOND: u64 = 1000000000;
+pub const NANOS_PER_SECOND: u64 = 1000000000;
 
 // The sandbox's own defaults (`vesper_loom_sandbox::ResourceLimits`).
 const SANDBOX_FUEL: u64 = 50000000;
@@ -46,25 +70,48 @@ const CAP_RECORD_BYTES: u64 = 8388608;
 const CAP_FUEL: u64 = 2000000000;
 
 // Widths of a flat raw record's entries (see record.ves).
-pub const RECORD_HEADER_BYTES: u64 = 80;
-pub const RECORD_TOKEN_BYTES: u64 = 31;
-pub const RECORD_DIAGNOSTIC_BYTES: u64 = 18;
-pub const RECORD_SCOPE_BYTES: u64 = 4;
-pub const RECORD_TEXT_SECTIONS: u64 = 2;
 pub const RECORD_STDIO_STREAMS: u64 = 2;
 
 // Status codes of the request kernels.
-const META_OK: u8 = 0;
-const META_ERR_COMPONENT_BYTES: u8 = 1;
-const META_ERR_INPUT_COUNT: u8 = 2;
-const PREFLIGHT_OK: u8 = 0;
-const PREFLIGHT_ERR_ARG_COUNT: u8 = 1;
-const LIMITS_PER_CHECK: u64 = 7;
-const ZERO_FIELDS: u64 = 4;
-const LIMITS_ACCEPTED: u8 = 0;
-const PATH_OK: u8 = 0;
-const PATH_NOT_ABSOLUTE: u8 = 1;
-const PATH_IS_ROOT: u8 = 2;
+// The code of the first pair over its cap; the later pairs follow it.
+
+// A limit check takes this many pairs, each a value and then its cap.
+const LIMIT_PAIRS: u64 = 7;
+const PAIR_WORDS: u64 = 2;
+const PAIR_VALUE: u64 = 0;
+const PAIR_CAP: u64 = 1;
+const LIMIT_WORDS: u64 = LIMIT_PAIRS * PAIR_WORDS;
+
+// The two checks: the data the runner holds, then the execution.
+const BLOCK_HELD: u64 = 0;
+const BLOCK_EXECUTION: u64 = 1;
+
+// The pairs of the held block.
+const HELD_TOKENS: u64 = 0;
+const HELD_TEXT_BYTES: u64 = 1;
+const HELD_SCOPES_PER_TOKEN: u64 = 2;
+const HELD_TOTAL_SCOPES: u64 = 3;
+const HELD_DIAGNOSTICS: u64 = 4;
+const HELD_MEMORY_BYTES: u64 = 5;
+const HELD_STDIO_BYTES: u64 = 6;
+
+// The pairs of the execution block.
+const EXEC_FUEL: u64 = 0;
+const EXEC_TABLE_ELEMENTS: u64 = 1;
+const EXEC_INSTANCES: u64 = 2;
+const EXEC_MEMORIES: u64 = 3;
+const EXEC_TABLES: u64 = 4;
+const EXEC_OUTPUT_ENTRIES: u64 = 5;
+const EXEC_OUTPUT_BYTES: u64 = 6;
+
+// The pairs in the order the kernel takes them.
+const FIRST_PAIR: u64 = 0;
+const SECOND_PAIR: u64 = 1;
+const THIRD_PAIR: u64 = 2;
+const FOURTH_PAIR: u64 = 3;
+const FIFTH_PAIR: u64 = 4;
+const SIXTH_PAIR: u64 = 5;
+const SEVENTH_PAIR: u64 = 6;
 
 // The two macro step kinds. Build scripts are not macro executions.
 pub copy enum RunKind {
@@ -261,7 +308,7 @@ pub fn validate_metadata(in req: MacroRequest) eff [Fail[RunnerError]] {
             MAX_INPUTS,
         ));
     }
-    if code != META_OK {
+    if code != STATUS_OK {
         Fail::raise(request_failure(RequestReason::ReqBadEntry, in "entry", 0, 0));
     }
     for i in 0..req.inputs.len() {
@@ -307,7 +354,7 @@ pub fn preflight(caps: RunnerLimits, in req: MacroRequest) eff [Fail[RunnerError
             max_text,
         ));
     }
-    if code != PREFLIGHT_OK {
+    if code != STATUS_OK {
         Fail::raise(request_failure(
             RequestReason::ReqAboveCap,
             in "invocation_text_bytes",
@@ -319,46 +366,57 @@ pub fn preflight(caps: RunnerLimits, in req: MacroRequest) eff [Fail[RunnerError
 
 // The name of the field a limit check refused: `block` 0 bounds the data
 // the runner holds, block 1 the execution.
-fn limit_field(block: u64, index: u64) -> Str {
-    if block == 0 {
-        if index == 0 {
-            "transport.max_tokens"
-        } else if index == 1 {
-            "transport.max_text_bytes"
-        } else if index == 2 {
-            "transport.max_scopes_per_token"
-        } else if index == 3 {
-            "transport.max_total_scopes"
-        } else if index == 4 {
-            "transport.max_diagnostics"
-        } else if index == 5 {
-            "max_memory_bytes"
-        } else {
-            "max_stdio_bytes"
-        }
-    } else if index == 0 {
+fn held_field(field: u64) -> Str {
+    if field == HELD_TOKENS {
+        "transport.max_tokens"
+    } else if field == HELD_TEXT_BYTES {
+        "transport.max_text_bytes"
+    } else if field == HELD_SCOPES_PER_TOKEN {
+        "transport.max_scopes_per_token"
+    } else if field == HELD_TOTAL_SCOPES {
+        "transport.max_total_scopes"
+    } else if field == HELD_DIAGNOSTICS {
+        "transport.max_diagnostics"
+    } else if field == HELD_MEMORY_BYTES {
+        "max_memory_bytes"
+    } else {
+        "max_stdio_bytes"
+    }
+}
+
+fn execution_field(field: u64) -> Str {
+    if field == EXEC_FUEL {
         "fuel"
-    } else if index == 1 {
+    } else if field == EXEC_TABLE_ELEMENTS {
         "max_table_elements"
-    } else if index == 2 {
+    } else if field == EXEC_INSTANCES {
         "max_instances"
-    } else if index == 3 {
+    } else if field == EXEC_MEMORIES {
         "max_memories"
-    } else if index == 4 {
+    } else if field == EXEC_TABLES {
         "max_tables"
-    } else if index == 5 {
+    } else if field == EXEC_OUTPUT_ENTRIES {
         "max_output_entries"
     } else {
         "max_output_bytes"
     }
 }
 
-fn zero_field(index: u64) -> Str {
-    if index == 0 {
+// The name of the field a limit check refused.
+fn limit_field(block: u64, field: u64) -> Str {
+    if block == BLOCK_HELD {
+        held_field(field)
+    } else {
+        execution_field(field)
+    }
+}
+
+fn zero_field(code: u8) -> Str {
+    if code == ZERO_FUEL {
         "fuel"
-    } else if index == 1 {
+    } else if code == ZERO_MEMORY {
         "max_memory_bytes"
-    } else if index == 2 {
+    } else if code == ZERO_INSTANCES {
         "max_instances"
     } else {
         "wall_clock_backstop"
@@ -369,64 +427,62 @@ fn word(in pairs: Slice[u64], i: u64) -> u64 {
     pairs.try_get(i).unwrap_or(0)
 }
 
-const LIMIT_PAIR_STRIDE: u64 = 2;
-const LIMIT_VALUE_OFFSET: u64 = 0;
-const LIMIT_CAP_OFFSET: u64 = 1;
-const LIMIT_FIELD_0: u64 = 0;
-const LIMIT_FIELD_1: u64 = 1;
-const LIMIT_FIELD_2: u64 = 2;
-const LIMIT_FIELD_3: u64 = 3;
-const LIMIT_FIELD_4: u64 = 4;
-const LIMIT_FIELD_5: u64 = 5;
-const LIMIT_FIELD_6: u64 = 6;
-
-fn pair_value(in pairs: Slice[u64], field: u64) -> u64 {
-    word(in pairs, field *% LIMIT_PAIR_STRIDE +% LIMIT_VALUE_OFFSET)
+fn bound_value(in pairs: Slice[u64], field: u64) -> u64 {
+    word(in pairs, field *% PAIR_WORDS +% PAIR_VALUE)
 }
 
-fn pair_cap(in pairs: Slice[u64], field: u64) -> u64 {
-    word(in pairs, field *% LIMIT_PAIR_STRIDE +% LIMIT_CAP_OFFSET)
+fn bound_cap(in pairs: Slice[u64], field: u64) -> u64 {
+    word(in pairs, field *% PAIR_WORDS +% PAIR_CAP)
 }
 
-// `block` of seven (value, cap) pairs.
+fn set_bound(inout pairs: Slice[u64], field: u64, value: u64, cap: u64) {
+    pairs.try_set(field *% PAIR_WORDS +% PAIR_VALUE, value);
+    pairs.try_set(field *% PAIR_WORDS +% PAIR_CAP, cap);
+}
+
+// Checks one block of pairs.
 fn check_limits(limits: ResourceLimits, block: u64, in pairs: Slice[u64]) eff [Fail[RunnerError]] {
     let code = forge_request_limits_check(
         limits.fuel == 0,
         limits.max_memory_bytes == 0,
         limits.max_instances == 0,
         limits.wall_clock_backstop_ns == 0,
-        pair_value(in pairs, LIMIT_FIELD_0),
-        pair_cap(in pairs, LIMIT_FIELD_0),
-        pair_value(in pairs, LIMIT_FIELD_1),
-        pair_cap(in pairs, LIMIT_FIELD_1),
-        pair_value(in pairs, LIMIT_FIELD_2),
-        pair_cap(in pairs, LIMIT_FIELD_2),
-        pair_value(in pairs, LIMIT_FIELD_3),
-        pair_cap(in pairs, LIMIT_FIELD_3),
-        pair_value(in pairs, LIMIT_FIELD_4),
-        pair_cap(in pairs, LIMIT_FIELD_4),
-        pair_value(in pairs, LIMIT_FIELD_5),
-        pair_cap(in pairs, LIMIT_FIELD_5),
-        pair_value(in pairs, LIMIT_FIELD_6),
-        pair_cap(in pairs, LIMIT_FIELD_6),
+        bound_value(in pairs, FIRST_PAIR),
+        bound_cap(in pairs, FIRST_PAIR),
+        bound_value(in pairs, SECOND_PAIR),
+        bound_cap(in pairs, SECOND_PAIR),
+        bound_value(in pairs, THIRD_PAIR),
+        bound_cap(in pairs, THIRD_PAIR),
+        bound_value(in pairs, FOURTH_PAIR),
+        bound_cap(in pairs, FOURTH_PAIR),
+        bound_value(in pairs, FIFTH_PAIR),
+        bound_cap(in pairs, FIFTH_PAIR),
+        bound_value(in pairs, SIXTH_PAIR),
+        bound_cap(in pairs, SIXTH_PAIR),
+        bound_value(in pairs, SEVENTH_PAIR),
+        bound_cap(in pairs, SEVENTH_PAIR),
     );
-    if code == LIMITS_ACCEPTED {
+    if code == ACCEPTED {
         return;
     }
-    let index = widen_u64(code) -% 1;
-    if index < ZERO_FIELDS {
-        Fail::raise(request_failure(RequestReason::ReqZeroLimit, in zero_field(index), 0, 0));
+    if code < ZERO_FUEL || code > ZERO_BACKSTOP {
+        let field = widen_u64(code -% FIRST_EXCESS);
+        if field >= LIMIT_PAIRS {
+            Fail::raise(request_failure(
+                RequestReason::ReqAboveCap,
+                in "limits",
+                widen_u64(code),
+                0,
+            ));
+        }
+        Fail::raise(request_failure(
+            RequestReason::ReqAboveCap,
+            in limit_field(block, field),
+            bound_value(in pairs, field),
+            bound_cap(in pairs, field),
+        ));
     }
-    let field = index -% ZERO_FIELDS;
-    if field >= LIMITS_PER_CHECK {
-        Fail::raise(request_failure(RequestReason::ReqAboveCap, in "limits", widen_u64(code), 0));
-    }
-    Fail::raise(request_failure(
-        RequestReason::ReqAboveCap,
-        in limit_field(block, field),
-        pair_value(in pairs, field),
-        pair_cap(in pairs, field),
-    ));
+    Fail::raise(request_failure(RequestReason::ReqZeroLimit, in zero_field(code), 0, 0));
 }
 
 // Guest paths are absolute, normalized and apart from the output mount and
@@ -491,11 +547,11 @@ pub fn worst_case_record(transport: TransportLimits, max_stdio_bytes: u64) -> Op
     let mut worst: ChunkSeq[u64] = ChunkSeq::new[u64]();
     worst.push(0);
     if forge_worst_case_record(
-        RECORD_HEADER_BYTES,
-        RECORD_TOKEN_BYTES,
-        RECORD_DIAGNOSTIC_BYTES,
-        RECORD_SCOPE_BYTES,
-        RECORD_TEXT_SECTIONS,
+        VFRX_HEADER_BYTES,
+        VFRX_TOKEN_BYTES,
+        VFRX_DIAG_BYTES,
+        VFRX_SCOPE_BYTES,
+        VFRX_TEXT_SECTIONS,
         RECORD_STDIO_STREAMS,
         transport.max_tokens,
         transport.max_diagnostics,
@@ -519,40 +575,61 @@ pub fn validate_request(caps: RunnerLimits, in req: MacroRequest) eff [Fail[Runn
     let t = l.transport;
     let c = caps.transport;
     // Each requested budget beside its cap.
-    let held = [
-        t.max_tokens,
-        c.max_tokens,
-        t.max_text_bytes,
-        c.max_text_bytes,
+    let mut held: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    held.resize(LIMIT_WORDS, 0);
+    set_bound(inout held[0..LIMIT_WORDS], HELD_TOKENS, t.max_tokens, c.max_tokens);
+    set_bound(inout held[0..LIMIT_WORDS], HELD_TEXT_BYTES, t.max_text_bytes, c.max_text_bytes);
+    set_bound(
+        inout held[0..LIMIT_WORDS],
+        HELD_SCOPES_PER_TOKEN,
         t.max_scopes_per_token,
         c.max_scopes_per_token,
+    );
+    set_bound(
+        inout held[0..LIMIT_WORDS],
+        HELD_TOTAL_SCOPES,
         t.max_total_scopes,
         c.max_total_scopes,
-        t.max_diagnostics,
-        c.max_diagnostics,
+    );
+    set_bound(inout held[0..LIMIT_WORDS], HELD_DIAGNOSTICS, t.max_diagnostics, c.max_diagnostics);
+    set_bound(
+        inout held[0..LIMIT_WORDS],
+        HELD_MEMORY_BYTES,
         l.max_memory_bytes,
         caps.max_memory_bytes,
+    );
+    set_bound(
+        inout held[0..LIMIT_WORDS],
+        HELD_STDIO_BYTES,
         l.max_stdio_bytes,
         caps.max_stdio_bytes,
-    ];
-    let execution = [
-        l.fuel,
-        caps.max_fuel,
+    );
+    let mut execution: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    execution.resize(LIMIT_WORDS, 0);
+    set_bound(inout execution[0..LIMIT_WORDS], EXEC_FUEL, l.fuel, caps.max_fuel);
+    set_bound(
+        inout execution[0..LIMIT_WORDS],
+        EXEC_TABLE_ELEMENTS,
         l.max_table_elements,
         caps.max_table_elements,
-        l.max_instances,
-        caps.max_instances,
-        l.max_memories,
-        caps.max_memories,
-        l.max_tables,
-        caps.max_tables,
+    );
+    set_bound(inout execution[0..LIMIT_WORDS], EXEC_INSTANCES, l.max_instances, caps.max_instances);
+    set_bound(inout execution[0..LIMIT_WORDS], EXEC_MEMORIES, l.max_memories, caps.max_memories);
+    set_bound(inout execution[0..LIMIT_WORDS], EXEC_TABLES, l.max_tables, caps.max_tables);
+    set_bound(
+        inout execution[0..LIMIT_WORDS],
+        EXEC_OUTPUT_ENTRIES,
         l.max_output_entries,
         caps.max_output_entries,
+    );
+    set_bound(
+        inout execution[0..LIMIT_WORDS],
+        EXEC_OUTPUT_BYTES,
         l.max_output_bytes,
         caps.max_output_bytes,
-    ];
-    check_limits(l, 0, in held[0..held.len()]);
-    check_limits(l, 1, in execution[0..execution.len()]);
+    );
+    check_limits(l, BLOCK_HELD, in held[0..LIMIT_WORDS]);
+    check_limits(l, BLOCK_EXECUTION, in execution[0..LIMIT_WORDS]);
     if !forge_wall_clock_backstop_ok(
         l.wall_clock_backstop_ns / NANOS_PER_SECOND,
         l.wall_clock_backstop_ns % NANOS_PER_SECOND,

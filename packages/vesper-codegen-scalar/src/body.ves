@@ -49,7 +49,7 @@ use @vesper/check-data::types::{
     vars_new,
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
-use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, layout_of};
+use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
 use @vesper/codegen-seq::{
@@ -735,6 +735,11 @@ const SHIFT_WRAPPING: u64 = 2;
 
 // A raise descriptor's absence, and the tag word of a product (no tag).
 pub const NO_RAISE: u64 = 18446744073709551615;
+// Whether a layout kind is an enum's, tagged or packed.
+fn enum_kind(kind: u8) -> bool {
+    kind == L_ENUM || kind == L_NICHE || kind == L_SENTINEL
+}
+
 const NO_TAG: u64 = 18446744073709551614;
 pub const INST_ICONST: u64 = 16;
 pub const INST_F64CONST: u64 = 17;
@@ -1114,6 +1119,11 @@ pub const PNODE_NICHE: u64 = 10;
 // A scalar name of a `match inout` arm (§4.3): the local, then its lane. The
 // local names the scrutinee's own field, so reads load it and writes store it.
 pub const PNODE_PLACE: u64 = 11;
+// The payload variant of a packed sentinel enum (`L_SENTINEL`): the count of
+// sentinel words and the words, then the field count and the fields as
+// `PNODE_FIELDS` has them. The condition reads the one word, which differs
+// from every sentinel. A sentinel variant is a `PNODE_TAG` of its word.
+pub const PNODE_PAYLOAD: u64 = 12;
 // Set in the lane word of a field (or of a box) whose binding is a place: the
 // emitter hands the binding the field's address rather than its value.
 pub const LANE_PLACE: u64 = 256;
@@ -1700,9 +1710,7 @@ impl Gen {
     // LANE_PRODUCT for a struct or tuple whose fields are all scalars
     // (`Layout::of` a product with no aggregate field), else 0.
     fn body_product_layout_ok(inout self, l: u32) -> bool {
-        if l != NONE32
-            && (self.layouts.node(l).kind == L_ENUM || self.layouts.node(l).kind == L_NICHE)
-        {
+        if l != NONE32 && enum_kind(self.layouts.node(l).kind) {
             return self.body_enum_layout_ok(l);
         }
         if l == NONE32 || self.layouts.node(l).kind != L_PRODUCT {
@@ -1730,7 +1738,7 @@ impl Gen {
                 let field = self.layouts.lfield(add(widen_u64(v.fa), j));
                 let fine = if self.layouts.aggregate(field.layout) {
                     let kind = self.layouts.node(field.layout).kind;
-                    if kind == L_ENUM || kind == L_NICHE {
+                    if enum_kind(kind) {
                         // An enum payload that is itself an enum kept in
                         // memory (the diagnostics port's `Failure::FailBudget(Res)`,
                         // #2657), copied by words like a product.
@@ -1815,7 +1823,7 @@ impl Gen {
         let mut tag = NO_TAG;
         let mut field_base = widen_u64(node.a);
         let mut field_count = widen_u64(node.n);
-        if node.kind == L_ENUM || node.kind == L_NICHE {
+        if enum_kind(node.kind) {
             let variant = if data {
                 self.body_variant(l, n32(self.program.op(i.a)))
             } else {
@@ -1827,9 +1835,13 @@ impl Gen {
             }
             let v = self.layouts.lvariant(add(widen_u64(node.a), variant));
             // A niche enum stores no tag: `Some` is its payload word and
-            // `None` is the zeroed word, so both build as products.
-            tag = if node.kind == L_NICHE {
+            // `None` is the zeroed word, so both build as products. A
+            // packed sentinel is its word where an enum's tag goes, and its
+            // payload variant builds as a product.
+            tag = if node.kind == L_NICHE || (node.kind == L_SENTINEL && v.fc != 0) {
                 NO_TAG
+            } else if node.kind == L_SENTINEL {
+                v.sentinel
             } else {
                 variant
             };
@@ -4122,6 +4134,13 @@ impl Gen {
                     tag = k;
                 }
             }
+        } else if node.kind == L_SENTINEL {
+            for k in 0..widen_u64(node.n) {
+                let v = self.layouts.lvariant(add(variants, k));
+                if v.name == variant && v.fc == 0 {
+                    tag = v.sentinel;
+                }
+            }
         } else if node.kind == L_PRODUCT && node.n == 0 {
             tag = NO_TAG;
         }
@@ -4600,7 +4619,7 @@ impl Gen {
         let node = self.layouts.node(l);
         let mut field_base = widen_u64(node.a);
         let mut field_count = widen_u64(node.n);
-        if node.kind == L_ENUM || node.kind == L_NICHE {
+        if enum_kind(node.kind) {
             // An enum constructor (#2654): its variant's fields, tested
             // against its tag first when it is an arm's condition.
             let variant = if tuple {
@@ -4620,6 +4639,18 @@ impl Gen {
             } else if node.kind == L_NICHE {
                 o.push(PNODE_NICHE);
                 o.push(if v.fc == 0 { 0 } else { 1 });
+            } else if node.kind == L_SENTINEL && v.fc == 0 {
+                o.push(PNODE_TAG);
+                o.push(v.sentinel);
+            } else if node.kind == L_SENTINEL {
+                o.push(PNODE_PAYLOAD);
+                o.push(widen_u64(node.n) -% 1);
+                for k in 0..widen_u64(node.n) {
+                    let other = self.layouts.lvariant(add(widen_u64(node.a), k));
+                    if other.fc == 0 {
+                        o.push(other.sentinel);
+                    }
+                }
             } else {
                 o.push(PNODE_TAG);
                 o.push(variant);
@@ -9972,9 +10003,10 @@ impl Gen {
             extra.push(widen_u64(node.n));
             return self.body_equal_fields(widen_u64(node.a), widen_u64(node.n), inout extra);
         }
-        if node.kind == L_NICHE {
-            // The packed enum is one word whose inactive state is zero, so
-            // two values are equal exactly when their payload words are.
+        if node.kind == L_NICHE || node.kind == L_SENTINEL {
+            // A packed enum is one word whose other states are values its
+            // payload never takes (zero, or the sentinels), so two values are
+            // equal exactly when their payload words are.
             for k in 0..widen_u64(node.n) {
                 let v = self.layouts.lvariant(add(widen_u64(node.a), k));
                 if v.fc != 0 {

@@ -84,9 +84,11 @@ heap graph is open. Clock quotients: source elaboration and binding
 certificates to implementation bodies are open.
 
 **Linear exhaustion.** Stage 2 tracks declared linear types through records,
-projections, closures and branches. General container indices, latent effects
-and the typing and execution evidence needed to apply exhaustion to compiled
-programs are open.
+projections, closures and branches, and `LinearExhaustionBridge` models
+indexed container extraction, latent closure/effect discharge, and a
+PlaceIR-to-unified-trace bridge under explicit correspondence hypotheses.
+Proving general container index analyses and discharging those execution
+hypotheses for compiled binaries remain open.
 
 **Grammar (Chapter 2).** The LL(2) checker and Lean parser proofs cover the
 encoded productions. The full parser, general diagnostic formatting and
@@ -95,12 +97,20 @@ grammar tables through export and execution, and equivalence over the full
 grammar including error recovery and contextual tokens, are open. Not every
 manuscript example has a parser test.
 
-**Generators (Chapter 5).** General correspondence for all generator bodies
-is open. In standalone Stage 2, arbitrary linear captures and items beyond
-copy-bounded ADTs, full type inference, combining generators with `dyn`
-streams in a single module, `ChunkSeq` lowering in `verified-codegen`,
-suspension in remaining expression positions, and general iterator loops
-remain open.
+**Generators (Chapters 5 and 8).** `GeneratorStateSafety`,
+`GeneratorDelegation`, `GeneratorEffectTrace`, and `GeneratorOwnedPlaceIR`
+prove frame fusion, slot and continuation clearing, delegation cursor
+preservation, lawful-monad poll correspondence, and local root preservation
+for their admitted fragments; general correspondence for all generator bodies
+is open. Standalone Stage 2 lowers copy, affine, and linear item and capture
+ADTs (`Option`, `Result`, `Box`, `[K-Adt]` field-floor records, and generic
+`struct`/`enum` ADTs instantiated with copy, affine, or linear type
+arguments), lowers deferred generator shells alongside `dyn Stream[T]`,
+`Box[dyn Stream[T]]`, and Pact traits in one module, and lowers scalar
+`ChunkSeq` operations in `verified-codegen`. Full type inference across
+arbitrary unannotated generator bodies, non-scalar `ChunkSeq` lowering in
+`verified-codegen`, suspension in remaining expression positions, and general
+iterator loops remain open.
 
 **Continuation fission (Chapter 6).** This chapter is a proposed extension.
 `lean/ContinuationFission.lean` assumes installed loans and a correct terminal
@@ -116,6 +126,16 @@ macros, zero-authority editor invocations, and runtime execution, while
 Macro provenance and FFI authority need further evidence.
 
 ## Part II: compiler, verification and packages (Chapters 8–12)
+
+**Compiler pipeline and PlaceIR analyses (Chapter 8).** The shipped compiler
+and tools (`//:vesper_shipped`, `@vesper/cli`) build and run without linking
+`vesper-cranelift-sys` (which lives only in the manual oracle workspace
+`tools/cranelift-oracles/cranelift-sys`). `OrderedContexts`,
+`ResourceGrades`, `LinearExhaustionBridge`, and the generator proof modules
+certify their modeled stack, grade, exhaustion, and poll-CFG fragments;
+proving end-to-end refinement from the production `vesper-check-*` and
+`vesper-place-ir` implementations to `HasType`, `CallProjValid`, `FrameSafe`,
+and emitted machine code remains open.
 
 **Extraction and proof admission (Chapter 9).** `ArenaCorrespondence`
 compares extracted and modeled monads; relating general extractor output to

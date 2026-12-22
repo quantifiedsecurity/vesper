@@ -3,7 +3,27 @@
 //
 // @export abi 4 options
 
+use self::codes::{
+    BUDGET_ERR_INVOCATION,
+    BUDGET_ERR_WORK,
+    BUDGET_OK,
+    META_ERR_BAD_ENTRY,
+    META_ERR_COMPONENT_BYTES,
+    META_ERR_INPUT_COUNT,
+    PATH_IS_ROOT,
+    PATH_NOT_ABSOLUTE,
+    PATH_NOT_NORMALIZED,
+    PATH_OK,
+    PREFLIGHT_ERR_ARG_COUNT,
+    PREFLIGHT_ERR_TEXT_BYTES,
+    STATUS_OK,
+    WORK_OK,
+    WORK_OVERFLOW,
+    WORK_OVER_BUDGET,
+};
 use self::key_inputs::{
+    BYTE_BACKSLASH,
+    BYTE_LAST_C0_CONTROL,
     base_option_key,
     format_mount_input,
     input_name,
@@ -20,6 +40,9 @@ use self::key_options::{
 };
 use self::limits::request_limits;
 use self::wire_codec::{
+    U64_MAX,
+    WORK_PER_NODE,
+    WORK_PER_RECORD_BYTE,
     tag_kind_id,
     tag_severity_id,
     vfqi_write_header,
@@ -35,23 +58,12 @@ use self::wire_codec::{
     vfrx_write_header,
 };
 
-const BYTE_LAST_C0_CONTROL: u8 = 31;
 const BYTE_DEL: u8 = 127;
 const UTF8_C2: u8 = 194;
 const UTF8_C1_FIRST: u8 = 128;
 const UTF8_C1_LAST: u8 = 159;
 
-const U64_MAX: u64 = 18446744073709551615;
 const WORK_PER_INVOCATION_BYTE: u64 = 3;
-const WORK_PER_RECORD_BYTE: u64 = 4;
-const WORK_PER_NODE: u64 = 2;
-
-const STATUS_OK: u8 = 0;
-const META_ERR_COMPONENT_BYTES: u8 = 1;
-const META_ERR_INPUT_COUNT: u8 = 2;
-const META_ERR_BAD_ENTRY: u8 = 3;
-const PREFLIGHT_ERR_ARG_COUNT: u8 = 1;
-const PREFLIGHT_ERR_TEXT_BYTES: u8 = 2;
 
 fn str_byte(in s: Str, i: u64) -> u8 {
     let bytes = s.as_bytes();
@@ -182,36 +194,36 @@ pub fn forge_record_encoded_len(
 pub fn forge_quote_preflight_work(bytes: u64, nodes: u64, max_work: u64) -> u8 {
     let b_work = match safe_mul_u64(bytes, WORK_PER_RECORD_BYTE) {
         Some(v) => v,
-        None => return 1
+        None => return WORK_OVERFLOW
     };
     let n_work = match safe_mul_u64(nodes, WORK_PER_NODE) {
         Some(v) => v,
-        None => return 1
+        None => return WORK_OVERFLOW
     };
     let total = match safe_add_u64(b_work, n_work) {
         Some(v) => v,
-        None => return 1
+        None => return WORK_OVERFLOW
     };
     if total > max_work {
-        return 2;
+        return WORK_OVER_BUDGET;
     }
-    0
+    WORK_OK
 }
 
 // Mirrors `quote_key::canonical_invocation` budget check.
 // Returns 0 = ok, 1 = invocation budget exceeded, 2 = work budget exceeded.
 pub fn forge_quote_invocation_budget_ok(len: u64, max_invocation_bytes: u64, max_work: u64) -> u8 {
     if len > max_invocation_bytes {
-        return 1;
+        return BUDGET_ERR_INVOCATION;
     }
     let work = match safe_mul_u64(len, WORK_PER_INVOCATION_BYTE) {
         Some(v) => v,
-        None => return 2
+        None => return BUDGET_ERR_WORK
     };
     if work > max_work {
-        return 2;
+        return BUDGET_ERR_WORK;
     }
-    0
+    BUDGET_OK
 }
 
 // Mirrors `record.rs` `RawRecord::decode` exact expected-length calculation with overflow checks.
@@ -273,20 +285,19 @@ pub fn forge_tag_severity_id(tag: u8) -> u8 {
 const BYTE_NUL: u8 = 0;
 const BYTE_DOT: u8 = 46;
 const BYTE_SLASH: u8 = 47;
-const BYTE_BACKSLASH: u8 = 92;
 
 // Mirrors `request::guest_components` validation.
 // Returns 0 = ok, 1 = "not absolute", 2 = "is the root", 3 = "not normalized".
 pub fn forge_guest_path_ok(in path: Str) -> u8 {
     let n = path.len();
     if n == 0 || str_byte(path, 0) != BYTE_SLASH {
-        return 1;
+        return PATH_NOT_ABSOLUTE;
     }
     if n == 1 {
-        return 2;
+        return PATH_IS_ROOT;
     }
     if str_byte(path, n -% 1) == BYTE_SLASH {
-        return 3;
+        return PATH_NOT_NORMALIZED;
     }
     let mut i: u64 = 1;
     let mut seg_len: u64 = 0;
@@ -295,13 +306,13 @@ pub fn forge_guest_path_ok(in path: Str) -> u8 {
         let b = str_byte(path, i);
         if b == BYTE_SLASH {
             if seg_len == 0 || (dot_count == seg_len && (seg_len == 1 || seg_len == 2)) {
-                return 3;
+                return PATH_NOT_NORMALIZED;
             }
             seg_len = 0;
             dot_count = 0;
         } else {
             if b == BYTE_BACKSLASH || b == BYTE_NUL {
-                return 3;
+                return PATH_NOT_NORMALIZED;
             }
             if b == BYTE_DOT {
                 dot_count = dot_count +% 1;
@@ -311,9 +322,9 @@ pub fn forge_guest_path_ok(in path: Str) -> u8 {
         i = i +% 1;
     }
     if seg_len == 0 || (dot_count == seg_len && (seg_len == 1 || seg_len == 2)) {
-        return 3;
+        return PATH_NOT_NORMALIZED;
     }
-    0
+    PATH_OK
 }
 
 // Mirrors `MacroRequest::validate` zero-limit and cap checks.

@@ -1,0 +1,890 @@
+// Request framing of @vesper/prism-http1: the incremental decoder, its limits
+// and every refusal. Each check returns whether it holds; the exit status is
+// the number of the first one that does not.
+
+use @vesper/prism-decoder::{DecoderCore, Error, Limits, Step, decoder_core_new, decoder_core_next};
+use @vesper/prism-http1::decoder::{
+    Decoder,
+    NextRequest,
+    Request,
+    decoder_buffered,
+    decoder_end_input,
+    decoder_new,
+    decoder_next,
+    decoder_push,
+    decoder_queued,
+    header_count,
+    header_find,
+    header_name,
+    header_value,
+};
+
+// The first byte of every non-ASCII byte string below.
+const OBS_TEXT_LOW: u8 = 128;
+const OBS_TEXT_HIGH: u8 = 255;
+// One past the largest body byte: the binary body holds every byte once.
+const BYTE_VALUES: u64 = 256;
+// How often the sustained pipeline refills the queue.
+const SUSTAINED_ROUNDS: u64 = 1000;
+// Requests kept queued in the sustained pipeline.
+const PIPELINE_DEPTH: u64 = 3;
+// Returned when a check raised a decoder error it did not expect.
+const UNEXPECTED_ERROR: u8 = 200;
+
+fn limits() -> Limits {
+    Limits { max_head_bytes: 512, max_headers: 16, max_body_bytes: 256, max_buffered_bytes: 2048 }
+}
+
+fn add(inout bytes: ChunkSeq[u8], in s: Str) {
+    bytes.extend(in s.as_bytes());
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    add(inout bytes, s);
+    bytes
+}
+
+fn text3(in a: Str, in b: Str, in c: Str) -> ChunkSeq[u8] {
+    let mut bytes = text(a);
+    add(inout bytes, b);
+    add(inout bytes, c);
+    bytes
+}
+
+fn copied(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in s);
+    bytes
+}
+
+fn joined(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut bytes = copied(in a.as_slice());
+    bytes.extend(in b.as_slice());
+    bytes
+}
+
+fn is(in bytes: ChunkSeq[u8], in s: Str) -> bool {
+    bytes.as_slice().eq(in s.as_bytes())
+}
+
+fn same(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    a.as_slice().eq(in b.as_slice())
+}
+
+// A request with the two fields every case starts from, then `extra`.
+fn request(in extra: Str) -> ChunkSeq[u8] {
+    text3("POST /events HTTP/1.1\r\nHost: example.test\r\n", extra, "\r\n")
+}
+
+fn push(inout d: Decoder, in bytes: ChunkSeq[u8]) -> bool {
+    match decoder_push(inout d, in bytes.as_slice()) {
+        Option::None => true,
+        Option::Some(_) => false,
+    }
+}
+
+fn push_refused(inout d: Decoder, in bytes: ChunkSeq[u8], e: Error) -> bool {
+    match decoder_push(inout d, in bytes.as_slice()) {
+        Option::Some(refused) => refused == e,
+        Option::None => false,
+    }
+}
+
+// Push everything, end the input and take the first step.
+fn parse(in bytes: ChunkSeq[u8]) -> NextRequest eff [Fail[Error]] {
+    let mut d = decoder_new(limits());
+    match decoder_push(inout d, in bytes.as_slice()) {
+        Option::Some(refused) => NextRequest::RequestRefused(refused),
+        Option::None => {
+            decoder_end_input(inout d);
+            decoder_next(inout d)
+        },
+    }
+}
+
+fn refused(sink next: NextRequest, e: Error) -> bool {
+    match next {
+        NextRequest::RequestRefused(x) => x == e,
+        NextRequest::RequestPending => false,
+        NextRequest::RequestDecoded(_) => false,
+    }
+}
+
+fn pending(sink next: NextRequest) -> bool {
+    match next {
+        NextRequest::RequestPending => true,
+        NextRequest::RequestRefused(_) => false,
+        NextRequest::RequestDecoded(_) => false,
+    }
+}
+
+fn accepted(sink next: NextRequest) -> bool {
+    match next {
+        NextRequest::RequestDecoded(_) => true,
+        NextRequest::RequestPending => false,
+        NextRequest::RequestRefused(_) => false,
+    }
+}
+
+// Whether `extra` makes the standard request fail with `e`.
+fn extra_refused(in extra: Str, e: Error) -> bool eff [Fail[Error]] {
+    let bytes = request(extra);
+    refused(parse(in bytes), e)
+}
+
+fn raw_refused(in wire: Str, e: Error) -> bool eff [Fail[Error]] {
+    let bytes = text(wire);
+    refused(parse(in bytes), e)
+}
+
+fn words_equal(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_request(in a: Request, in b: Request) -> bool {
+    same(in a.head.method, in b.head.method)
+        && same(in a.head.target, in b.head.target)
+        && same(in a.head.names, in b.head.names)
+        && words_equal(in a.head.name_ends, in b.head.name_ends)
+        && same(in a.head.values, in b.head.values)
+        && words_equal(in a.head.value_ends, in b.head.value_ends)
+        && a.head.content_length == b.head.content_length
+        && a.head.is_head == b.head.is_head
+        && a.head.close == b.head.close
+        && same(in a.body, in b.body)
+        && a.consumed == b.consumed
+}
+
+fn decodes_as(sink next: NextRequest, in expected: Request) -> bool {
+    match next {
+        NextRequest::RequestDecoded(request) => same_request(in request, in expected),
+        NextRequest::RequestPending => false,
+        NextRequest::RequestRefused(_) => false,
+    }
+}
+
+fn check_binary_request() -> bool eff [Fail[Error]] {
+    let mut bytes = text(
+        "POST /events HTTP/1.1\r\nHost: example.test\r\nContent-Length: 256\r\nX-Bytes: \t",
+    );
+    bytes.push(OBS_TEXT_LOW);
+    bytes.push(OBS_TEXT_HIGH);
+    add(inout bytes, " a\tb \t\r\n\r\n");
+    let head_len = bytes.len();
+    let mut body = ChunkSeq::new[u8]();
+    for i in 0..BYTE_VALUES {
+        body.push(narrow_u8(i));
+    }
+    bytes.extend(in body.as_slice());
+    let mut value = ChunkSeq::new[u8]();
+    value.push(OBS_TEXT_LOW);
+    value.push(OBS_TEXT_HIGH);
+    add(inout value, " a\tb");
+
+    let mut d = decoder_new(limits());
+    if !push(inout d, in bytes) {
+        return false;
+    }
+    match decoder_next(inout d) {
+        NextRequest::RequestDecoded(request) => {
+            let name = "x-BYTES".as_bytes();
+            let at = match header_find(in request.head, in name, 0) {
+                Option::Some(at) => at,
+                Option::None => return false,
+            };
+            let found = header_value(in request.head, at);
+            let again = match header_find(in request.head, in name, at +% 1) {
+                Option::Some(_) => true,
+                Option::None => false,
+            };
+            let lowered = header_name(in request.head, at);
+            request.consumed == head_len +% BYTE_VALUES
+                && is(in request.head.method, "POST")
+                && is(in request.head.target, "/events")
+                && request.head.content_length == BYTE_VALUES
+                && same(in found, in value)
+                && !again
+                && is(in lowered, "x-bytes")
+                && header_count(in request.head) == 3
+                && same(in request.body, in body)
+                && decoder_buffered(in d) == 0
+                && pending(decoder_next(inout d))
+        },
+        NextRequest::RequestPending => false,
+        NextRequest::RequestRefused(_) => false,
+    }
+}
+
+fn split_case(in bytes: ChunkSeq[u8], in expected: Request, split: u64) -> bool eff [Fail[Error]] {
+    let end = bytes.len();
+    let mut d = decoder_new(limits());
+    let first_part = copied(in bytes[0..split]);
+    let second_part = copied(in bytes[split..end]);
+    if !push(inout d, in first_part) {
+        return false;
+    }
+    if split == end {
+        if !decodes_as(decoder_next(inout d), in expected) {
+            return false;
+        }
+    } else {
+        if !pending(decoder_next(inout d)) || !push(inout d, in second_part) {
+            return false;
+        }
+        if !decodes_as(decoder_next(inout d), in expected) {
+            return false;
+        }
+    }
+    pending(decoder_next(inout d))
+}
+
+fn byte_feed(in bytes: ChunkSeq[u8], in expected: Request) -> bool eff [Fail[Error]] {
+    let mut d = decoder_new(limits());
+    let end = bytes.len();
+    for i in 0..end {
+        let mut one = ChunkSeq::new[u8]();
+        one.push(bytes.try_get(i).unwrap_or(0));
+        if !push(inout d, in one) {
+            return false;
+        }
+        if i +% 1 == end {
+            if !decodes_as(decoder_next(inout d), in expected) {
+                return false;
+            }
+        } else {
+            if !pending(decoder_next(inout d)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_every_split() -> bool eff [Fail[Error]] {
+    let mut bytes = request("Content-Length: 8\r\nX-Value: text\r\n");
+    add(inout bytes, "a\0\r\n\r\n");
+    bytes.push(OBS_TEXT_HIGH);
+    add(inout bytes, "z");
+    match parse(in bytes) {
+        NextRequest::RequestDecoded(expected) => {
+            let cuts = bytes.len() +% 1;
+            for split in 0..cuts {
+                if !split_case(in bytes, in expected, split) {
+                    return false;
+                }
+            }
+            byte_feed(in bytes, in expected)
+        },
+        NextRequest::RequestPending => false,
+        NextRequest::RequestRefused(_) => false,
+    }
+}
+
+// The next request has `target` and `body` and took `consumed` bytes, leaving
+// `rest` queued.
+fn takes(
+    inout d: Decoder,
+    in target: Str,
+    in body: ChunkSeq[u8],
+    consumed: u64,
+    in rest: ChunkSeq[u8],
+) -> bool {
+    match decoder_next(inout d) {
+        NextRequest::RequestDecoded(request) => {
+            let queued = decoder_queued(in d);
+            is(in request.head.target, target)
+                && same(in request.body, in body)
+                && request.consumed == consumed
+                && same(in queued, in rest)
+        },
+        NextRequest::RequestPending => false,
+        NextRequest::RequestRefused(_) => false,
+    }
+}
+
+fn check_pipeline() -> bool eff [Fail[Error]] {
+    let fake = text("GET /in-body HTTP/1.1\r\nHost: fake.test\r\n\r\n");
+    // The length of `fake`.
+    let mut first = request("Content-Length: 42\r\n");
+    first.extend(in fake.as_slice());
+    let second = text("GET /second HTTP/1.1\r\nHost: second.test\r\n\r\n");
+    let third = text("GET /unfinished HTTP/1.1\r\n");
+    let after_first = joined(in second, in third);
+    let all = joined(in first, in after_first);
+    let empty = ChunkSeq::new[u8]();
+    let mut d = decoder_new(limits());
+    if !push(inout d, in all) {
+        return false;
+    }
+    if !takes(inout d, "/events", in fake, first.len(), in after_first) {
+        return false;
+    }
+    if !takes(inout d, "/second", in empty, second.len(), in third) {
+        return false;
+    }
+    if !pending(decoder_next(inout d)) {
+        return false;
+    }
+    let queued = decoder_queued(in d);
+    same(in queued, in third)
+}
+
+fn check_sustained_pipeline() -> bool eff [Fail[Error]] {
+    let one = text("GET / HTTP/1.1\r\nHost: a.test\r\n\r\n");
+    let mut all = ChunkSeq::new[u8]();
+    for i in 0..PIPELINE_DEPTH {
+        all.extend(in one.as_slice());
+    }
+    let mut d = decoder_new(Limits {
+        max_head_bytes: 64,
+        max_headers: 2,
+        max_body_bytes: 0,
+        max_buffered_bytes: 128,
+    });
+    if !push(inout d, in all) {
+        return false;
+    }
+    for round in 0..SUSTAINED_ROUNDS {
+        match decoder_next(inout d) {
+            NextRequest::RequestDecoded(request) => {
+                if request.consumed != one.len() || !is(in request.head.target, "/") {
+                    return false;
+                }
+            },
+            NextRequest::RequestPending => return false,
+            NextRequest::RequestRefused(_) => return false,
+        }
+        if !push(inout d, in one) {
+            return false;
+        }
+        let queued = decoder_queued(in d);
+        if !same(in queued, in all) {
+            return false;
+        }
+    }
+    decoder_end_input(inout d);
+    for i in 0..PIPELINE_DEPTH {
+        if !accepted(decoder_next(inout d)) {
+            return false;
+        }
+    }
+    pending(decoder_next(inout d))
+}
+
+// The core takes its queue as two slices: the split between them never
+// changes what it reads.
+fn wrap_case(in bytes: ChunkSeq[u8], head_bytes: u64, split: u64) -> bool eff [Fail[Error]] {
+    let end = bytes.len();
+    let mut core = decoder_core_new(limits());
+    match decoder_core_next(inout core, in bytes[0..split], in bytes[split..end]) {
+        Step::Ready { head_bytes: found, consumed } =>
+            found == head_bytes && consumed == end && is(in copy_method(in core), "POST"),
+        Step::Incomplete => false,
+        Step::Failed(_) => false,
+    }
+}
+
+fn copy_method(in core: DecoderCore) -> ChunkSeq[u8] {
+    copied(in core.head.method.as_slice())
+}
+
+fn check_wrapped_queue() -> bool eff [Fail[Error]] {
+    let mut bytes = request("Content-Length: 2\r\n");
+    let head_bytes = bytes.len();
+    add(inout bytes, "ok");
+    let cuts = bytes.len() +% 1;
+    for split in 0..cuts {
+        if !wrap_case(in bytes, head_bytes, split) {
+            return false;
+        }
+    }
+    true
+}
+
+fn length_refused(in value: Str) -> bool eff [Fail[Error]] {
+    let bytes = text3(
+        "POST /events HTTP/1.1\r\nHost: example.test\r\nContent-Length: ",
+        value,
+        "\r\n\r\n",
+    );
+    refused(parse(in bytes), Error::InvalidContentLength)
+}
+
+fn check_content_length() -> bool eff [Fail[Error]] {
+    let padded = request("Content-Length: \t000\t \r\n");
+    let zero = match parse(in padded) {
+        NextRequest::RequestDecoded(request) => request.head.content_length == 0,
+        NextRequest::RequestPending => false,
+        NextRequest::RequestRefused(_) => false,
+    };
+    length_refused("")
+        && length_refused("+1")
+        && length_refused("-1")
+        && length_refused("1,1")
+        && length_refused("1, 1")
+        && length_refused("0x1")
+        && length_refused("1 0")
+        && length_refused("1\t0")
+        && length_refused("18446744073709551616000000")
+        && extra_refused(
+            "Content-Length: 0\r\nContent-Length: 0\r\n",
+            Error::DuplicateContentLength,
+        )
+        && extra_refused(
+            "CONTENT-LENGTH: 0\r\ncOnTeNt-LeNgTh: 1\r\n",
+            Error::DuplicateContentLength,
+        )
+        && zero
+}
+
+fn check_unsupported() -> bool eff [Fail[Error]] {
+    extra_refused("Transfer-Encoding: chunked\r\n", Error::UnsupportedTransferCoding)
+        && extra_refused("Transfer-Encoding: identity\r\n", Error::UnsupportedTransferCoding)
+        && extra_refused("Transfer-Encoding: gzip, chunked\r\n", Error::UnsupportedTransferCoding)
+        && extra_refused("Transfer-Encoding:\r\n", Error::UnsupportedTransferCoding)
+        && extra_refused(
+            "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n",
+            Error::AmbiguousFraming,
+        )
+        && extra_refused(
+            "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n",
+            Error::AmbiguousFraming,
+        )
+        && extra_refused("Upgrade: websocket\r\n", Error::UnsupportedUpgrade)
+        && extra_refused("Connection: keep-alive, UpGrAdE\r\n", Error::UnsupportedUpgrade)
+        && extra_refused("Expect: 100-continue\r\n", Error::UnsupportedExpectation)
+        && raw_refused(
+            "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            Error::UnsupportedMethod,
+        )
+        && raw_refused(
+            "connect example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            Error::UnsupportedMethod,
+        )
+}
+
+fn host_refused(in host: Str) -> bool eff [Fail[Error]] {
+    let bytes = text3("GET / HTTP/1.1\r\nHost: ", host, "\r\n\r\n");
+    refused(parse(in bytes), Error::InvalidHost)
+}
+
+fn host_accepted(in host: Str) -> bool eff [Fail[Error]] {
+    let bytes = text3("GET / HTTP/1.1\r\nhOsT: ", host, "\r\n\r\n");
+    accepted(parse(in bytes))
+}
+
+fn check_host() -> bool eff [Fail[Error]] {
+    raw_refused("GET / HTTP/1.1\r\n\r\n", Error::MissingHost)
+        && extra_refused("HOST: example.test\r\n", Error::DuplicateHost)
+        && host_refused("")
+        && host_refused("a,b")
+        && host_refused("a b")
+        && host_refused("a\tb")
+        && host_refused("user@host")
+        && host_refused("a:65536")
+        && host_refused("a:-1")
+        && host_refused("a:")
+        && host_refused("a::80")
+        && host_refused("a..b")
+        && host_refused("-a.test")
+        && host_refused("a-.test")
+        && host_refused(".")
+        && host_refused("[::gg]")
+        && host_refused("[::1")
+        && host_refused("::1")
+        && host_refused("[::1]x")
+        && host_refused("[::1]:")
+        && host_refused("a%2eb")
+        && host_refused("127.1")
+        && host_refused("2130706433")
+        && host_refused("127.0.0.01")
+        && host_refused("127.0.0.1.")
+        && host_refused("0x7f000001")
+        && host_refused("0X7F000001")
+        && host_refused("0x7f000001.")
+        && host_refused("0x7f.0.0.1")
+        && host_refused("0177.0.0.0x1")
+        && host_accepted("localhost")
+        && host_accepted("EXAMPLE.test")
+        && host_accepted("0xcorp.example")
+        && host_accepted("a.test.")
+        && host_accepted("127.0.0.1:80")
+        && host_accepted("[::1]")
+        && host_accepted("[2001:db8::1]:443")
+}
+
+// A refused head poisons the decoder however the bytes arrive.
+fn poisons_at(in bytes: ChunkSeq[u8], split: u64, e: Error) -> bool eff [Fail[Error]] {
+    let end = bytes.len();
+    let mut d = decoder_new(limits());
+    let first_part = copied(in bytes[0..split]);
+    let second_part = copied(in bytes[split..end]);
+    if !push(inout d, in first_part) {
+        return false;
+    }
+    let first = decoder_next(inout d);
+    if split == end {
+        if !refused(sink first, e) {
+            return false;
+        }
+    } else {
+        match first {
+            NextRequest::RequestPending => {
+                if !push(inout d, in second_part) {
+                    return false;
+                }
+                if !refused(decoder_next(inout d), e) {
+                    return false;
+                }
+            },
+            // The malformed byte may already be in the first part.
+            NextRequest::RequestRefused(x) => {
+                if x != e {
+                    return false;
+                }
+            },
+            NextRequest::RequestDecoded(_) => return false,
+        }
+    }
+    let later = request("");
+    push_refused(inout d, in later, Error::Poisoned)
+        && refused(decoder_next(inout d), Error::Poisoned)
+}
+
+fn poisons_every_split(in wire: Str, e: Error) -> bool eff [Fail[Error]] {
+    let bytes = text(wire);
+    let cuts = bytes.len() +% 1;
+    for split in 0..cuts {
+        if !poisons_at(in bytes, split, e) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_numeric_host_splits() -> bool eff [Fail[Error]] {
+    poisons_every_split("GET / HTTP/1.1\r\nHost: 0x7f000001\r\n\r\n", Error::InvalidHost)
+        && poisons_every_split("GET / HTTP/1.1\r\nHost: 0X7F000001\r\n\r\n", Error::InvalidHost)
+        && poisons_every_split("GET / HTTP/1.1\r\nHost: 0x7f.0.0.1\r\n\r\n", Error::InvalidHost)
+        && poisons_every_split("GET / HTTP/1.1\r\nHost: 0177.0.0.0x1\r\n\r\n", Error::InvalidHost)
+}
+
+fn check_line_ending_splits() -> bool eff [Fail[Error]] {
+    poisons_every_split("GET / HTTP/1.1\rXHost: a.test\r\n\r\n", Error::InvalidLineEnding)
+        && poisons_every_split(
+            "GET / HTTP/1.1\r\nHost: a.test\r\r\n\r\n",
+            Error::InvalidLineEnding,
+        )
+        && poisons_every_split("GET / HTTP/1.1\r\nHost: a.test\n\r\n", Error::InvalidLineEnding)
+}
+
+fn check_header_grammar() -> bool eff [Fail[Error]] {
+    let mut glued = text("GET / HTTP/1.1\n");
+    let next = request("");
+    glued.extend(in next.as_slice());
+    let mut d = decoder_new(limits());
+    let poisoned = push(inout d, in glued)
+        && refused(decoder_next(inout d), Error::InvalidLineEnding)
+        && refused(decoder_next(inout d), Error::Poisoned);
+    let more = text("anything");
+    extra_refused("Content-Length : 0\r\n", Error::InvalidHeader)
+        && extra_refused(" Host: evil.test\r\n", Error::InvalidHeader)
+        && extra_refused("X: ok\r\n\tcontinued\r\n", Error::InvalidHeader)
+        && extra_refused("Bad(Name): value\r\n", Error::InvalidHeader)
+        && extra_refused(": empty\r\n", Error::InvalidHeader)
+        && extra_refused("X: \0\r\n", Error::InvalidHeader)
+        && extra_refused("X: \x7f\r\n", Error::InvalidHeader)
+        && extra_refused("X: \x0b\r\n", Error::InvalidHeader)
+        && extra_refused("X: \x0c\r\n", Error::InvalidHeader)
+        && raw_refused("GET / HTTP/1.1\nHost: a.test\n\n", Error::InvalidLineEnding)
+        && raw_refused("GET / HTTP/1.1\rHost: a.test\r\n\r\n", Error::InvalidLineEnding)
+        && raw_refused("GET / HTTP/1.1\r\nHost: a.test\n\r\n", Error::InvalidLineEnding)
+        && raw_refused(
+            "GET / HTTP/1.1\r\nX: a\rb\r\nHost: a.test\r\n\r\n",
+            Error::InvalidLineEnding,
+        )
+        && poisoned
+        && push_refused(inout d, in more, Error::Poisoned)
+}
+
+fn line_refused(in line: Str, e: Error) -> bool eff [Fail[Error]] {
+    let bytes = text3("", line, "\r\nHost: a.test\r\n\r\n");
+    refused(parse(in bytes), e)
+}
+
+fn target_refused(in target: Str) -> bool eff [Fail[Error]] {
+    let bytes = text3("GET ", target, " HTTP/1.1\r\nHost: a.test\r\n\r\n");
+    refused(parse(in bytes), Error::InvalidTarget)
+}
+
+fn parses_as(in wire: Str, in method: Str, in target: Str) -> bool eff [Fail[Error]] {
+    let bytes = text(wire);
+    match parse(in bytes) {
+        NextRequest::RequestDecoded(request) =>
+            is(in request.head.method, method) && is(in request.head.target, target),
+        NextRequest::RequestPending => false,
+        NextRequest::RequestRefused(_) => false,
+    }
+}
+
+fn check_request_line() -> bool eff [Fail[Error]] {
+    line_refused("GET  / HTTP/1.1", Error::InvalidRequestLine)
+        && line_refused(" GET / HTTP/1.1", Error::InvalidRequestLine)
+        && line_refused("GET / HTTP/1.1 ", Error::InvalidRequestLine)
+        && line_refused("GE(T / HTTP/1.1", Error::InvalidRequestLine)
+        && line_refused("GET\t/ HTTP/1.1", Error::InvalidRequestLine)
+        && line_refused("GET /", Error::InvalidRequestLine)
+        && line_refused("", Error::InvalidRequestLine)
+        && line_refused("GET / HTTP/1.0", Error::UnsupportedVersion)
+        && line_refused("GET / HTTP/2.0", Error::UnsupportedVersion)
+        && line_refused("GET / http/1.1", Error::UnsupportedVersion)
+        && line_refused("GET / HTTP/1.10", Error::UnsupportedVersion)
+        && target_refused("http://a.test/x")
+        && target_refused("//a.test/x")
+        && target_refused("*")
+        && target_refused("relative")
+        && target_refused("/#fragment")
+        && target_refused("/bad%")
+        && target_refused("/bad%0g")
+        && target_refused("/back\\slash")
+        && target_refused("/raw[bracket]")
+        && target_refused("/\x7f")
+        && parses_as("OPTIONS * HTTP/1.1\r\nHost: a.test\r\n\r\n", "OPTIONS", "*")
+        && parses_as(
+            "get /a%2fb?q=%00&x=1 HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "get",
+            "/a%2fb?q=%00&x=1",
+        )
+}
+
+fn option_refused(in value: Str) -> bool eff [Fail[Error]] {
+    let bytes = text3(
+        "POST /events HTTP/1.1\r\nHost: example.test\r\nConnection: ",
+        value,
+        "\r\n\r\n",
+    );
+    refused(parse(in bytes), Error::InvalidConnection)
+}
+
+fn check_connection_options() -> bool eff [Fail[Error]] {
+    let allowed = request("Connection: keep-alive, close\r\n");
+    option_refused("")
+        && option_refused(",")
+        && option_refused("close,")
+        && option_refused("bad token")
+        && option_refused("Host")
+        && option_refused("content-length")
+        && option_refused("TRANSFER-ENCODING")
+        && accepted(parse(in allowed))
+}
+
+// The first step of a decoder with `limits` given `bytes`.
+fn first_step(limits: Limits, in bytes: ChunkSeq[u8]) -> NextRequest eff [Fail[Error]] {
+    let mut d = decoder_new(limits);
+    match decoder_push(inout d, in bytes.as_slice()) {
+        Option::Some(e) => NextRequest::RequestRefused(e),
+        Option::None => decoder_next(inout d),
+    }
+}
+
+fn check_exact_limits() -> bool eff [Fail[Error]] {
+    let bytes = text("GET / HTTP/1.1\r\nHost: a.test\r\n\r\n");
+    let end = bytes.len();
+    let exact = Limits {
+        max_head_bytes: end,
+        max_headers: 1,
+        max_body_bytes: 0,
+        max_buffered_bytes: end,
+    };
+    let short = Limits {
+        max_head_bytes: end -% 1,
+        max_headers: 1,
+        max_body_bytes: 0,
+        max_buffered_bytes: end,
+    };
+    let one_header = Limits {
+        max_head_bytes: 512,
+        max_headers: 1,
+        max_body_bytes: 256,
+        max_buffered_bytes: 2048,
+    };
+    let small_body = Limits {
+        max_head_bytes: 512,
+        max_headers: 16,
+        max_body_bytes: 2,
+        max_buffered_bytes: 2048,
+    };
+    let extra_field = request("X: 1\r\n");
+    let long_body = request("Content-Length: 3\r\n");
+    let mut buffered = decoder_new(Limits {
+        max_head_bytes: 32,
+        max_headers: 1,
+        max_body_bytes: 0,
+        max_buffered_bytes: 64,
+    });
+    let mut full = ChunkSeq::new[u8]();
+    for i in 0..64 {
+        add(inout full, "x");
+    }
+    let one = text("y");
+    let none = ChunkSeq::new[u8]();
+    accepted(first_step(exact, in bytes))
+        && refused(first_step(short, in bytes), Error::HeadLimit)
+        && refused(first_step(one_header, in extra_field), Error::HeaderCountLimit)
+        && refused(first_step(small_body, in long_body), Error::BodyLimit)
+        && push(inout buffered, in full)
+        && push_refused(inout buffered, in one, Error::BufferedLimit)
+        && decoder_buffered(in buffered) == 64
+        && push_refused(inout buffered, in none, Error::Poisoned)
+}
+
+fn truncated(in partial: ChunkSeq[u8]) -> bool eff [Fail[Error]] {
+    let mut d = decoder_new(limits());
+    if !push(inout d, in partial) || !pending(decoder_next(inout d)) {
+        return false;
+    }
+    decoder_end_input(inout d);
+    refused(decoder_next(inout d), Error::UnexpectedEof)
+        && refused(decoder_next(inout d), Error::Poisoned)
+}
+
+fn check_end_of_input() -> bool eff [Fail[Error]] {
+    let bytes = request("Content-Length: 2\r\n");
+    let end = bytes.len();
+    let short = copied(in bytes[0..(end -% 1)]);
+    let mut with_one = copied(in bytes.as_slice());
+    add(inout with_one, "a");
+    let single = request("");
+    let pair = joined(in single, in single);
+    let mut d = decoder_new(limits());
+    if !push(inout d, in pair) {
+        return false;
+    }
+    decoder_end_input(inout d);
+    let none = ChunkSeq::new[u8]();
+    let mut idle = decoder_new(limits());
+    decoder_end_input(inout idle);
+    truncated(in short)
+        && truncated(in bytes)
+        && truncated(in with_one)
+        && accepted(decoder_next(inout d))
+        && accepted(decoder_next(inout d))
+        && pending(decoder_next(inout d))
+        && push_refused(inout d, in none, Error::InputEnded)
+        && pending(decoder_next(inout idle))
+}
+
+fn refused_limits(limits: Limits) -> bool {
+    handle Fail[Error] in {
+        let d = decoder_new(limits);
+        decoder_buffered(in d) != 0
+    } with {
+        return value => value,
+        raise(e, _) => e == Error::InvalidLimits,
+    }
+}
+
+fn check_invalid_limits() -> bool {
+    // The largest u64.
+    let unbounded: u64 = 18446744073709551615;
+    refused_limits(Limits {
+        max_head_bytes: 3,
+        max_headers: 16,
+        max_body_bytes: 256,
+        max_buffered_bytes: 2048,
+    })
+        && refused_limits(
+            Limits {
+                max_head_bytes: 512,
+                max_headers: 0,
+                max_body_bytes: 256,
+                max_buffered_bytes: 2048,
+            }
+        )
+        && refused_limits(
+            Limits {
+                max_head_bytes: 512,
+                max_headers: 16,
+                max_body_bytes: 256,
+                max_buffered_bytes: 1,
+            }
+        )
+        && refused_limits(
+            Limits {
+                max_head_bytes: unbounded,
+                max_headers: 16,
+                max_body_bytes: 1,
+                max_buffered_bytes: unbounded,
+            }
+        )
+}
+
+fn run() -> u8 eff [Fail[Error]] {
+    if !check_binary_request() {
+        return 1;
+    }
+    if !check_every_split() {
+        return 2;
+    }
+    if !check_pipeline() {
+        return 3;
+    }
+    if !check_sustained_pipeline() {
+        return 4;
+    }
+    if !check_wrapped_queue() {
+        return 5;
+    }
+    if !check_content_length() {
+        return 6;
+    }
+    if !check_unsupported() {
+        return 7;
+    }
+    if !check_host() {
+        return 8;
+    }
+    if !check_numeric_host_splits() {
+        return 9;
+    }
+    if !check_header_grammar() {
+        return 10;
+    }
+    if !check_request_line() {
+        return 11;
+    }
+    if !check_connection_options() {
+        return 12;
+    }
+    if !check_exact_limits() {
+        return 13;
+    }
+    if !check_end_of_input() {
+        return 14;
+    }
+    if !check_invalid_limits() {
+        return 15;
+    }
+    if !check_line_ending_splits() {
+        return 16;
+    }
+    0
+}
+
+fn main() -> u8 {
+    handle Fail[Error] in {
+        run()
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    }
+}

@@ -1,0 +1,75 @@
+// Chapter 8 §8.3: `FieldTree` sibling projection disjointness (`inout broker.{index, metrics}`
+// alongside `in broker.config`) and lexical effect-row resumption floor `res(epsilon)`
+// preserving a live linear `Ticket` across tail-resumptive `linear effect` operations.
+// expect: 42
+copy struct Config {
+    scale: u64,
+}
+
+copy struct Index {
+    next_slot: u64,
+}
+
+copy struct Metrics {
+    writes: u64,
+}
+
+copy struct Broker {
+    config: Config,
+    index: Index,
+    metrics: Metrics,
+}
+
+linear struct Ticket {
+    amount: u64,
+}
+
+impl Ticket {
+    fn settle(sink self) -> u64 {
+        let Ticket { amount } = self;
+        amount
+    }
+}
+
+linear effect Audit {
+    fn record(delta: u64);
+}
+
+const INITIAL_SLOT: u64 = 10;
+const CONFIG_SCALE: u64 = 5;
+const BATCH_ENTRIES: u64 = 4;
+const TICKET_AMOUNT: u64 = 11;
+
+fn commit_entry(
+    inout broker.{index, metrics}: Broker,
+    in cfg: Config,
+    entries: u64,
+) eff [Audit] {
+    let delta = entries *% cfg.scale;
+    broker.index.next_slot = broker.index.next_slot +% delta;
+    broker.metrics.writes = broker.metrics.writes +% 1;
+    Audit::record(delta);
+}
+
+fn run_session() -> u64 eff [Audit] {
+    let mut broker = Broker {
+        config: Config { scale: CONFIG_SCALE },
+        index: Index { next_slot: INITIAL_SLOT },
+        metrics: Metrics { writes: 0 },
+    };
+    let ticket = Ticket { amount: TICKET_AMOUNT };
+    commit_entry(inout broker, in broker.config, BATCH_ENTRIES);
+    broker.index.next_slot +% broker.metrics.writes +% ticket.settle()
+}
+
+pub fn main() -> u64 {
+    handle Audit in {
+        run_session()
+    } with {
+        return v => v,
+        record(delta, k) => {
+            let _ = delta;
+            k(())
+        },
+    }
+}

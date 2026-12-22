@@ -1,0 +1,266 @@
+// Routing over a decoded target, and a bounded middleware chain in front of
+// it. The target is decoded once, into a `ParsedRequest`; middleware and the
+// router both read that value, so a guard and the route it protects cannot
+// disagree about what the path meant.
+
+use @vesper/prism-router::{
+    RouteFault,
+    RouterCore,
+    RouterLimits,
+    pattern_params,
+    router_core_insert,
+    router_core_len,
+    router_core_new,
+    router_core_resolve,
+};
+use @vesper/prism-router::matching::allow_header;
+use @vesper/prism-target::{ParsedTarget, TargetError, TargetLimits, target_parse};
+use self::decoder::Request;
+use self::records::{Records, record_at, record_bytes, records_len, records_new, records_push};
+use self::response::{Response, response_header, response_new};
+
+// What `router_core_resolve` answers in `Resolved::kind`.
+const RESOLVED_MATCH: u64 = 0;
+const RESOLVED_METHOD_NOT_ALLOWED: u64 = 1;
+const METHOD_NOT_ALLOWED_STATUS: u64 = 405;
+
+pub struct Router {
+    core: RouterCore,
+    // The parameter names of every route, each with its route id.
+    names: Records,
+}
+
+pub struct RouteMatch {
+    route: u64,
+    // A `HEAD` request served by the path's `GET` route.
+    head_fallback: bool,
+    // The captured parameters, names and decoded segments in route order.
+    names: Records,
+    values: Records,
+}
+
+pub enum Routed {
+    RoutedTo(RouteMatch),
+    // The `Allow` field of the path's methods.
+    RoutedDisallowed(ChunkSeq[u8]),
+    RoutedNowhere,
+}
+
+pub fn router_new(limits: RouterLimits) -> Router eff [Fail[RouteFault]] {
+    Router { core: router_core_new(limits), names: records_new() }
+}
+
+pub fn router_len(in r: Router) -> u64 {
+    router_core_len(in r.core)
+}
+
+// Register a route and answer its id. The router is unchanged on every error.
+pub fn router_insert(
+    inout r: Router,
+    in method: Slice[u8],
+    in pattern: Slice[u8],
+) -> Result[u64, RouteFault] {
+    let inserted = router_core_insert(inout r.core, in method, in pattern);
+    match inserted {
+        Result::Ok(route) => {
+            let ranges = pattern_params(in pattern);
+            let mut i: u64 = 0;
+            while i +% 1 < ranges.len() {
+                let lo = ranges.try_get(i).unwrap_or(0);
+                let hi = ranges.try_get(i +% 1).unwrap_or(0);
+                records_push(inout r.names, true, route, in pattern[lo..hi]);
+                i = i +% 2;
+            }
+        },
+        Result::Err(_) => (),
+    }
+    inserted
+}
+
+// The two parameter names of an `AmbiguousParameter` refusal.
+pub struct NameConflict {
+    existing: ChunkSeq[u8],
+    new: ChunkSeq[u8],
+}
+
+// The names behind `fault`, which inserting `pattern` into `r` answered.
+pub fn router_name_conflict(
+    in r: Router,
+    in pattern: Slice[u8],
+    fault: RouteFault,
+) -> Option[NameConflict] {
+    match fault {
+        RouteFault::AmbiguousParameter { existing_lo, existing_hi, new_lo, new_hi } => {
+            let mut existing = ChunkSeq::new[u8]();
+            existing.extend(in r.core.names[existing_lo..existing_hi]);
+            let mut new = ChunkSeq::new[u8]();
+            new.extend(in pattern[new_lo..new_hi]);
+            Option::Some(NameConflict { existing, new })
+        },
+        _ => Option::None,
+    }
+}
+
+// The bytes of decoded segment `i` of an origin target.
+pub fn target_segment(in target: ParsedTarget, i: u64) -> ChunkSeq[u8] {
+    let lo = if i == 0 {
+        0
+    } else {
+        target.ends.try_get(i -% 1).unwrap_or(0)
+    };
+    let hi = target.ends.try_get(i).unwrap_or(0);
+    let mut segment = ChunkSeq::new[u8]();
+    if i < target.segments && lo <= hi && hi <= target.bytes.len() {
+        segment.extend(in target.bytes[lo..hi]);
+    }
+    segment
+}
+
+// Resolve a decoded target. `OPTIONS *` never matches. Exhausting the work
+// budget is an error, never a not-found result.
+pub fn router_resolve(in r: Router, in method: Slice[u8], in target: ParsedTarget) -> Routed
+    eff [Fail[RouteFault]] {
+    let count = target.segments;
+    let length = if count == 0 {
+        0
+    } else {
+        target.ends.try_get(count -% 1).unwrap_or(0)
+    };
+    let resolved = router_core_resolve(
+        in r.core,
+        in method,
+        target.asterisk,
+        in target.bytes[0..length],
+        in target.ends[0..count],
+        target.trailing_slash,
+    );
+    if resolved.kind == RESOLVED_METHOD_NOT_ALLOWED {
+        return Routed::RoutedDisallowed(allow_header(in r.core, in resolved));
+    }
+    if resolved.kind != RESOLVED_MATCH {
+        return Routed::RoutedNowhere;
+    }
+    let mut names = records_new();
+    let mut values = records_new();
+    let mut captured: u64 = 0;
+    for i in 0..records_len(in r.names) {
+        if record_at(in r.names, i).sequence == resolved.route {
+            let name = record_bytes(in r.names, i);
+            records_push(inout names, true, captured, in name.as_slice());
+            let at = resolved.captured.try_get(captured).unwrap_or(0);
+            let value = target_segment(in target, at);
+            records_push(inout values, true, captured, in value.as_slice());
+            captured = captured +% 1;
+        }
+    }
+    Routed::RoutedTo(
+        RouteMatch { route: resolved.route, head_fallback: resolved.head_fallback, names, values },
+    )
+}
+
+// The decoded segment captured by `:name`.
+pub fn route_param(in found: RouteMatch, in name: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    for i in 0..records_len(in found.names) {
+        let candidate = record_bytes(in found.names, i);
+        if candidate.as_slice().eq(in name) {
+            return Option::Some(record_bytes(in found.values, i));
+        }
+    }
+    Option::None
+}
+
+// A 405 with an `Allow` field listing `allow`.
+pub fn method_not_allowed(in allow: Slice[u8]) -> Response {
+    let empty = ChunkSeq::new[u8]();
+    let mut response = response_new(METHOD_NOT_ALLOWED_STATUS, in empty.as_slice());
+    response_header(inout response, in "Allow".as_bytes(), in allow);
+    response
+}
+
+// A request with its single decoded target.
+pub struct ParsedRequest {
+    request: Request,
+    target: ParsedTarget,
+}
+
+pub enum Parsing {
+    ParsedWell(ParsedRequest),
+    // The request goes back to its owner.
+    ParsedBadly(Request, TargetError),
+}
+
+pub fn parsed_request(sink request: Request, limits: TargetLimits) -> Parsing {
+    let parsed = handle Fail[TargetError] in {
+        target_parse(in request.head.target.as_slice(), limits)
+    } with {
+        return target => Result::Ok(target),
+        raise(error, _) => Result::Err(error),
+    };
+    match parsed {
+        Result::Ok(target) => Parsing::ParsedWell(ParsedRequest { request, target }),
+        Result::Err(error) => Parsing::ParsedBadly(request, error),
+    }
+}
+
+pub enum Verdict {
+    VerdictPass,
+    // Answer with this response; later middleware and routing are skipped.
+    VerdictAnswer(Response),
+}
+
+pub trait Middleware {
+    fn inspect(in self, in parsed: ParsedRequest) -> Verdict;
+}
+
+// A router behind a bounded ordered middleware chain.
+pub struct Service[M] {
+    router: Router,
+    middleware: ChunkSeq[M],
+    max_middleware: u64,
+}
+
+pub enum Dispatch {
+    DispatchAnswered {
+        index: u64,
+        response: Response,
+    },
+    DispatchRoute(RouteMatch),
+    DispatchDisallowed(ChunkSeq[u8]),
+    DispatchNowhere,
+}
+
+pub fn service_new[M: Middleware](sink router: Router, max_middleware: u64) -> Service[M] {
+    Service { router, middleware: ChunkSeq::new[M](), max_middleware }
+}
+
+// Add `middleware` to the end of the chain. A full chain hands it back.
+pub fn service_push[M: Middleware](
+    inout s.{middleware, max_middleware}: Service[M],
+    sink middleware: M,
+) -> Option[M] {
+    if s.middleware.len() >= s.max_middleware {
+        return Option::Some(middleware);
+    }
+    s.middleware.push(sink middleware);
+    Option::None
+}
+
+// Run the middleware in order, then route, all over the same decoded target.
+pub fn service_dispatch[M: Middleware](in s: Service[M], in parsed: ParsedRequest) -> Dispatch
+    eff [Fail[RouteFault]] {
+    for index in 0..s.middleware.len() {
+        match s.middleware.try_get(index) {
+            Option::Some(middleware) => match middleware.inspect(in parsed) {
+                Verdict::VerdictAnswer(response) =>
+                    return Dispatch::DispatchAnswered { index, response },
+                Verdict::VerdictPass => (),
+            },
+            Option::None => (),
+        }
+    }
+    match router_resolve(in s.router, in parsed.request.head.method.as_slice(), in parsed.target) {
+        Routed::RoutedTo(found) => Dispatch::DispatchRoute(found),
+        Routed::RoutedDisallowed(allow) => Dispatch::DispatchDisallowed(allow),
+        Routed::RoutedNowhere => Dispatch::DispatchNowhere,
+    }
+}

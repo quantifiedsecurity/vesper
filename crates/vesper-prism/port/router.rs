@@ -9,7 +9,7 @@ impl Abi for crate::forward::router::abi::RouteFault {
     const WORDS: usize = 5;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::forward::router::abi::RouteFault::InvalidLimits => {
+            crate::forward::router::abi::RouteFault::InvalidRouterLimits => {
                 out[0] = 0;
             }
             crate::forward::router::abi::RouteFault::InvalidMethod => {
@@ -43,14 +43,14 @@ impl Abi for crate::forward::router::abi::RouteFault {
             crate::forward::router::abi::RouteFault::WorkLimit => {
                 out[0] = 9;
             }
-            crate::forward::router::abi::RouteFault::AllocationFailed => {
+            crate::forward::router::abi::RouteFault::RouteAllocationFailed => {
                 out[0] = 10;
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::forward::router::abi::RouteFault::InvalidLimits,
+            0 => crate::forward::router::abi::RouteFault::InvalidRouterLimits,
             1 => crate::forward::router::abi::RouteFault::InvalidMethod,
             2 => crate::forward::router::abi::RouteFault::InvalidPattern,
             3 => crate::forward::router::abi::RouteFault::InvalidParameterName,
@@ -60,7 +60,7 @@ impl Abi for crate::forward::router::abi::RouteFault {
             7 => crate::forward::router::abi::RouteFault::DuplicateRoute,
             8 => crate::forward::router::abi::RouteFault::AmbiguousParameter { existing_lo: Abi::get(&words[1..]), existing_hi: Abi::get(&words[2..]), new_lo: Abi::get(&words[3..]), new_hi: Abi::get(&words[4..]) },
             9 => crate::forward::router::abi::RouteFault::WorkLimit,
-            10 => crate::forward::router::abi::RouteFault::AllocationFailed,
+            10 => crate::forward::router::abi::RouteFault::RouteAllocationFailed,
             tag => panic!("invalid RouteFault tag {tag} from Vesper"),
         }
     }

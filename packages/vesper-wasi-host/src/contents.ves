@@ -1,0 +1,374 @@
+// The calls of `wasi:filesystem` on an open descriptor's own file: its type,
+// size, times and bytes, with the checks `wasmtime-wasi` makes. A call that
+// takes a file answers `bad-descriptor` for a directory.
+use @vesper/wasmtime::{
+    ValueKind,
+    allocate,
+    boxed,
+    byte_at,
+    element_of,
+    length_of,
+    new_list,
+    new_tuple,
+    new_values,
+    release,
+    scalar_of,
+    set_bytes,
+    set_result,
+    set_scalar,
+    string_of,
+    value_at,
+    word_at,
+};
+use self::answers::{answer_error, answer_ok_u64, answer_status, bytes_of_list, set_number};
+use self::changes::{TIMES_WORDS, times_of};
+use self::files::{descriptor, is_named, not_a_descriptor, type_name};
+use self::os::{
+    BAD_DESCRIPTOR,
+    MODE_DIRECTORY,
+    NOT_PERMITTED,
+    NO_MEMORY,
+    advise_file,
+    errno_of,
+    error_code,
+    failed,
+    read_at,
+    set_open_times,
+    stat_of,
+    sync_all,
+    sync_data,
+    truncate,
+    write_at,
+};
+use self::state::{DESCRIPTOR_FILE, DESCRIPTOR_KIND, DESCRIPTOR_WRITABLE, KIND_DIRECTORY, WORD};
+use self::streams::MOST_BYTES;
+
+// `posix_fadvise`'s advice.
+const ADVICE_NORMAL: u64 = 0;
+const ADVICE_RANDOM: u64 = 1;
+const ADVICE_SEQUENTIAL: u64 = 2;
+const ADVICE_WILL_NEED: u64 = 3;
+const ADVICE_DONT_NEED: u64 = 4;
+const ADVICE_NO_REUSE: u64 = 5;
+
+// Where arguments lie; the descriptor is first.
+const SIZE: u64 = 1;
+const ACCESS_TIME: u64 = 1;
+const ADVISE_OFFSET: u64 = 1;
+const ADVISE_LENGTH: u64 = 2;
+const ADVISE_ADVICE: u64 = 3;
+const READ_LENGTH: u64 = 1;
+const READ_OFFSET: u64 = 2;
+const WRITE_BYTES: u64 = 1;
+const WRITE_OFFSET: u64 = 2;
+const OTHER: u64 = 1;
+
+// Why a call on a file may not act on the descriptor at `entry`, or 0.
+fn not_a_file(entry: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    if word_at(entry +% DESCRIPTOR_KIND) == KIND_DIRECTORY {
+        BAD_DESCRIPTOR
+    } else {
+        0
+    }
+}
+
+// Why the guest may not change what `entry` names, or 0.
+fn read_only(entry: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    if word_at(entry +% DESCRIPTOR_WRITABLE) == 0 {
+        NOT_PERMITTED
+    } else {
+        0
+    }
+}
+
+pub fn get_type(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    let kind = if word_at(entry +% DESCRIPTOR_KIND) == KIND_DIRECTORY {
+        Option::Some(MODE_DIRECTORY)
+    } else {
+        match stat_of(word_at(entry +% DESCRIPTOR_FILE)) {
+            Option::Some(found) => Option::Some(found.kind),
+            Option::None => Option::None,
+        }
+    };
+    match kind {
+        Option::Some(mode) => {
+            let scratch = new_values(1);
+            let name = type_name(mode);
+            set_bytes(scratch, in ValueKind::Enum, in name.as_bytes());
+            set_result(results, true, boxed(scratch));
+            release(scratch);
+        },
+        Option::None => {
+            answer_error(results, "io");
+        },
+    }
+    0
+}
+
+pub fn set_size(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    let mut refusal = not_a_file(entry);
+    if refusal == 0 {
+        refusal = read_only(entry);
+    }
+    if refusal != 0 {
+        answer_error(results, error_code(refusal));
+        return 0;
+    }
+    let size = scalar_of(value_at(args, SIZE));
+    answer_status(results, truncate(word_at(entry +% DESCRIPTOR_FILE), size));
+    0
+}
+
+pub fn set_times(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    let times = allocate(TIMES_WORDS, WORD);
+    if times == 0 {
+        answer_error(results, error_code(NO_MEMORY));
+        return 0;
+    }
+    let mut refusal = times_of(args, ACCESS_TIME, times);
+    if refusal == 0 {
+        refusal = read_only(entry);
+    }
+    if refusal != 0 {
+        answer_error(results, error_code(refusal));
+    } else {
+        answer_status(results, set_open_times(word_at(entry +% DESCRIPTOR_FILE), times));
+    }
+    release(times);
+    0
+}
+
+pub fn sync_descriptor(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    answer_status(results, sync_all(word_at(entry +% DESCRIPTOR_FILE)));
+    0
+}
+
+pub fn sync_descriptor_data(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    answer_status(results, sync_data(word_at(entry +% DESCRIPTOR_FILE)));
+    0
+}
+
+fn advice_of(value: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let case = string_of(value);
+    if is_named(in case, "random") {
+        ADVICE_RANDOM
+    } else if is_named(in case, "sequential") {
+        ADVICE_SEQUENTIAL
+    } else if is_named(in case, "will-need") {
+        ADVICE_WILL_NEED
+    } else if is_named(in case, "dont-need") {
+        ADVICE_DONT_NEED
+    } else if is_named(in case, "no-reuse") {
+        ADVICE_NO_REUSE
+    } else {
+        ADVICE_NORMAL
+    }
+}
+
+pub fn advise(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    let refusal = not_a_file(entry);
+    if refusal != 0 {
+        answer_error(results, error_code(refusal));
+        return 0;
+    }
+    let result = advise_file(
+        word_at(entry +% DESCRIPTOR_FILE),
+        scalar_of(value_at(args, ADVISE_OFFSET)),
+        scalar_of(value_at(args, ADVISE_LENGTH)),
+        advice_of(value_at(args, ADVISE_ADVICE)),
+    );
+    answer_status(results, result);
+    0
+}
+
+// `ok((bytes, end))`, of the `count` bytes at `address`.
+fn answer_read(address: u64, count: u64, results: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let pair = new_values(1);
+    new_tuple(pair, 2);
+    let list = element_of(pair, 0);
+    new_list(list, count);
+    for i in 0..count {
+        set_number(list, i, in ValueKind::U8, widen_u64(byte_at(address +% i)));
+    }
+    let ended: u64 = if count == 0 { 1 } else { 0 };
+    set_scalar(element_of(pair, 1), in ValueKind::Bool, ended);
+    set_result(results, true, boxed(pair));
+    release(pair);
+}
+
+pub fn read(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    let refusal = not_a_file(entry);
+    if refusal != 0 {
+        answer_error(results, error_code(refusal));
+        return 0;
+    }
+    let asked = scalar_of(value_at(args, READ_LENGTH));
+    let length = if asked < MOST_BYTES {
+        asked
+    } else {
+        MOST_BYTES
+    };
+    let buffer = allocate(length +% 1, 1);
+    if buffer == 0 {
+        answer_error(results, error_code(NO_MEMORY));
+        return 0;
+    }
+    let offset = scalar_of(value_at(args, READ_OFFSET));
+    let count = read_at(word_at(entry +% DESCRIPTOR_FILE), buffer, length, offset);
+    if failed(count) {
+        answer_error(results, error_code(errno_of(count)));
+    } else {
+        answer_read(buffer, count, results);
+    }
+    release(buffer);
+    0
+}
+
+pub fn write(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    let mut refusal = not_a_file(entry);
+    if refusal == 0 {
+        refusal = read_only(entry);
+    }
+    if refusal != 0 {
+        answer_error(results, error_code(refusal));
+        return 0;
+    }
+    let bytes = value_at(args, WRITE_BYTES);
+    let count = length_of(bytes);
+    let buffer = bytes_of_list(bytes);
+    if buffer == 0 {
+        answer_error(results, error_code(NO_MEMORY));
+        return 0;
+    }
+    let offset = scalar_of(value_at(args, WRITE_OFFSET));
+    let written = write_at(word_at(entry +% DESCRIPTOR_FILE), buffer, count, offset);
+    release(buffer);
+    if failed(written) {
+        answer_error(results, error_code(errno_of(written)));
+    } else {
+        answer_ok_u64(results, written);
+    }
+    0
+}
+
+pub fn is_same_object(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    let other = descriptor(data, context, value_at(args, OTHER));
+    if entry == 0 || other == 0 {
+        return not_a_descriptor();
+    }
+    let same = match stat_of(word_at(entry +% DESCRIPTOR_FILE)) {
+        Option::Some(first) => match stat_of(word_at(other +% DESCRIPTOR_FILE)) {
+            Option::Some(second) => first.device == second.device && first.inode == second.inode,
+            Option::None => false,
+        },
+        Option::None => false,
+    };
+    let answer: u64 = if same { 1 } else { 0 };
+    set_scalar(results, in ValueKind::Bool, answer);
+    0
+}

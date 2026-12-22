@@ -47,6 +47,11 @@ pub const L_ENUM: u8 = 2;
 // `L_ENUM` is false for this kind, so one that has not learned the packing
 // declines instead of reading a tag word that is not there.
 pub const L_NICHE: u8 = 3;
+// A closed enum with `@sentinel` variants packed into its payload's one word
+// (manuscript 2.2): a sentinel variant is its value, and every other word is
+// the payload variant. Its fields are laid out as a niche enum's, and it is
+// likewise unknown to a consumer that only matches `L_ENUM`.
+pub const L_SENTINEL: u8 = 4;
 // Whether `Option[NonZeroU64]` is laid out as `L_NICHE`. On: the scalar body
 // hook, the aggregate field reader and the native-lib walk read the packing,
 // and every other consumer of an enum layout tests for `L_ENUM`, so it declines
@@ -77,6 +82,8 @@ pub copy struct LVariant {
     name: u32,
     fa: u32,
     fc: u32,
+    // The stored word of an `L_SENTINEL` enum's sentinel variant, else 0.
+    sentinel: u64,
 }
 
 pub struct Layouts {
@@ -130,7 +137,7 @@ impl Layouts {
     pub fn lvariant(in self, i: u64) -> LVariant {
         match self.variants.try_get(i) {
             Option::Some(v) => v,
-            Option::None => LVariant { name: 0, fa: 0, fc: 0 },
+            Option::None => LVariant { name: 0, fa: 0, fc: 0, sentinel: 0 },
         }
     }
 
@@ -447,6 +454,12 @@ fn build(
     }
     let niche = NICHE_PACKING != 0
         && packs_in_niche(inout ls, inout t, inout names, in wd, ty, a.is_enum);
+    let mut packed = false;
+    for vi in 0..w(a.vn) {
+        if wd.sentinel(add(w(a.va), vi)) != Option::None {
+            packed = true;
+        }
+    }
     ls.seen.push(ty);
     let vars = wd.vars_of(in t, a, ty);
     let mut size: u32 = WORD_SIZE;
@@ -454,7 +467,7 @@ fn build(
     let mut all: ChunkSeq[LField] = ChunkSeq::new[LField]();
     for vi in 0..w(a.vn) {
         let v = wd.variant(add(w(a.va), vi));
-        let mut offset: i32 = if a.is_enum && !niche {
+        let mut offset: i32 = if a.is_enum && !niche && !packed {
             wrapping_i32(WORD_SIZE)
         } else {
             0
@@ -475,7 +488,8 @@ fn build(
             offset = wrapping_i32(next);
         }
         size = max_u32(size, wrapping_u32(offset));
-        vs.push(LVariant { name: v.name, fa, fc: v.fc });
+        let sentinel = wd.sentinel(add(w(a.va), vi)).unwrap_or(0);
+        vs.push(LVariant { name: v.name, fa, fc: v.fc, sentinel });
     }
     let last = ls.seen.len() -% 1;
     ls.note_peak();
@@ -491,19 +505,29 @@ fn build(
         let va = n32(ls.variants.len());
         for i in 0..vs.len() {
             match vs.try_get(i) {
-                Option::Some(v) =>
-                    ls.variants.push(LVariant { name: v.name, fa: v.fa +% base, fc: v.fc }),
+                Option::Some(v) => ls.variants.push(LVariant {
+                    name: v.name,
+                    fa: v.fa +% base,
+                    fc: v.fc,
+                    sentinel: v.sentinel,
+                }),
                 Option::None => {}
             }
         }
         let id = n32(ls.nodes.len());
-        let kind = if niche { L_NICHE } else { L_ENUM };
+        let kind = if niche {
+            L_NICHE
+        } else if packed {
+            L_SENTINEL
+        } else {
+            L_ENUM
+        };
         ls.nodes.push(LNode { ty, size, kind, a: va, n: n32(vs.len()) });
         id
     } else {
         let first = match vs.try_get(0) {
             Option::Some(v) => v,
-            Option::None => LVariant { name: 0, fa: 0, fc: 0 },
+            Option::None => LVariant { name: 0, fa: 0, fc: 0, sentinel: 0 },
         };
         let id = n32(ls.nodes.len());
         ls.nodes.push(LNode { ty, size, kind: L_PRODUCT, a: first.fa +% base, n: first.fc });
@@ -530,7 +554,8 @@ fn build(
 //            types), then tail + 1 or 0
 //   layout   pre-order: type, size, kind; then a product's field count and
 //            per field (name, type, offset, layout), or an enum's variant
-//            count and per variant (name, field count, fields)
+//            count and per variant (name, field count, fields), a packed
+//            sentinel enum's variants with their sentinel after the name
 //
 // A failed layout is `0`, the message's byte length, then its bytes.
 
@@ -797,12 +822,15 @@ impl Out {
         if n.kind == L_PRODUCT {
             self.fields(in ls, in t, in names, w(n.a), w(n.n));
         }
-        if n.kind == L_ENUM || n.kind == L_NICHE {
+        if n.kind == L_ENUM || n.kind == L_NICHE || n.kind == L_SENTINEL {
             self.body.push(w(n.n));
             for i in 0..w(n.n) {
                 let v = ls.lvariant(add(w(n.a), i));
                 let vname = self.name(in names, v.name);
                 self.body.push(vname);
+                if n.kind == L_SENTINEL {
+                    self.body.push(v.sentinel);
+                }
                 self.fields(in ls, in t, in names, w(v.fa), w(v.fc));
             }
         }

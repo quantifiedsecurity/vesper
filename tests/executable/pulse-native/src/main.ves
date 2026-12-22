@@ -1,0 +1,1063 @@
+//! Each line of the trace is one seeded session: what its driver, its
+//! runtime calls and its final report showed, then its compensation steps.
+//! The replay runs the same session and compares number by number. A replay
+//! that observes anything else exits nonzero.
+use @vesper/pulse-native::{
+    Completion,
+    Completions,
+    Driver,
+    EscrowPool,
+    Incomplete,
+    NativeRuntime,
+    Reap,
+    ReapToken,
+    Reaper,
+    Request,
+    Retained,
+    escrow_admit,
+    escrow_reap_read,
+    escrow_reap_write,
+    runtime_cancel,
+    runtime_close,
+    runtime_complete_at,
+    runtime_completed,
+    runtime_completed_count,
+    runtime_completed_data,
+    runtime_discard,
+    runtime_drain,
+    runtime_failure,
+    runtime_failure_count,
+    runtime_into_owner,
+    runtime_live,
+    runtime_new,
+    runtime_payload_write,
+    runtime_pending_reapers,
+    runtime_record,
+    runtime_record_count,
+    runtime_reserve,
+    runtime_shutdown,
+    runtime_spawn,
+    runtime_spawn_fallible,
+    runtime_spawn_leased,
+    runtime_spawn_unscoped,
+    runtime_take_retained,
+    runtime_tick,
+    runtime_with_escrow,
+    FAILURE_FAULT,
+    FAULT_IO_TO_YIELD,
+    FAULT_NO_FIBER,
+    INCOMPLETE_DRIVER,
+    INCOMPLETE_LOST,
+    INCOMPLETE_RETAINED,
+    INCOMPLETE_STALLED,
+    NoReaper,
+};
+use @vesper/fiber-abi::{
+    EXIT_ABI_VIOLATION,
+    EXIT_CANCELLED,
+    EXIT_COMPLETE,
+    EXIT_FAILED,
+    Fibers,
+    RESUME_CANCELLED,
+    RESUME_ERROR,
+    RESUME_VALUE,
+    WORD_FIBER_ID,
+    entry_data_read,
+    entry_data_write,
+    entry_park,
+    entry_resume_value,
+    entry_set_result,
+    evidence_free,
+    evidence_new,
+    fiber_create,
+    fiber_destroy,
+    fiber_word,
+};
+
+// What an entry of the trace starts with.
+const SAW_POLL: u64 = 1;
+const SAW_SUBMIT: u64 = 2;
+const SAW_CANCEL_ALL: u64 = 3;
+const SAW_REAP: u64 = 4;
+const SAW_TICK: u64 = 5;
+const SAW_SPAWN: u64 = 6;
+const SAW_REFUSED: u64 = 7;
+const SAW_TICKET: u64 = 8;
+const SAW_CANCEL: u64 = 9;
+const SAW_DRAIN: u64 = 10;
+const SAW_DONE: u64 = 11;
+const SAW_FAILURE: u64 = 12;
+const SAW_RECORD: u64 = 13;
+const SAW_END: u64 = 14;
+
+/// The reason a drain reports when every task has ended.
+const DRAINED: u64 = 0;
+
+const SESSIONS: u64 = 700;
+/// Bytes of each task's data frame.
+const FRAME: u64 = 32;
+const MAX_TASKS: u64 = 8;
+const EAGER_BUDGET: u64 = 10000;
+const EAGER_DRAINS: u64 = 4;
+
+// The session's choices.
+const SEED_MIX: u64 = 0x9e3779b97f4a7c15;
+const DRIVER_SEED: u64 = 0xabcdef;
+const ACTIONS: u64 = 12;
+const ACTION_CANCEL: u64 = 0;
+const ACTION_SPAWN: u64 = 1;
+const ACTION_TICKET: u64 = 2;
+const KIND_FALLIBLE: u64 = 1;
+const KIND_UNSCOPED: u64 = 2;
+const KIND_LEASED: u64 = 3;
+
+// The escrow pool of a session that has one.
+const POOL_ID: u64 = 1;
+const PAYLOAD_BYTES: u64 = 8;
+const STEP_COUNTING: u64 = 1;
+const REAP_STATE_BYTES: u64 = 2;
+
+// A fiber program is its argument: three bits an operation in the low bits,
+// and what it does with a cancellation in the top four.
+const OPERATION_BITS: u64 = 3;
+const OPERATION_MASK: u64 = 7;
+const PROGRAM_MASK: u64 = 0x0fffffffffffffff;
+const BEHAVIOR_SHIFT: u64 = 60;
+const PROGRAM_COMPLETES: u64 = 0;
+const PROGRAM_YIELDS: u64 = 1;
+const PROGRAM_READS: u64 = 2;
+const PROGRAM_READS_TOO_MUCH: u64 = 3;
+const PROGRAM_READS_PAST_FRAME: u64 = 4;
+const PROGRAM_UNKNOWN_PARK: u64 = 5;
+const PROGRAM_FAILS: u64 = 6;
+/// On a cancellation, yield or read once more before exiting.
+const BEHAVIOR_YIELDS_AGAIN: u64 = 1;
+/// On a cancellation, carry on with the program.
+const BEHAVIOR_IGNORES: u64 = 3;
+
+const OP_YIELD: u64 = 2;
+const OP_READ: u64 = 3;
+const OP_UNKNOWN: u64 = 9;
+const SHORT_READ: u64 = 4;
+const SHORT_READ_AT: u64 = 8;
+const OVERSIZE_READ: u64 = 5000;
+const PAST_FRAME_READ: u64 = 8;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+const HASH_FACTOR: u64 = 31;
+const HASH_ERROR: u64 = 1000;
+const HASH_IGNORED: u64 = 2;
+
+// The driver.
+const EIO: u32 = 5;
+const EAGAIN: u32 = 11;
+const ECANCELED: u32 = 125;
+const REFUSE_ONE_IN: u64 = 8;
+const IDLE_ONE_IN: u64 = 3;
+const FAIL_POLL_ONE_IN: u64 = 15;
+const RESULTS: u64 = 10;
+const RESULT_ERROR: u64 = 0;
+const RESULT_TOO_LONG: u64 = 1;
+const TASK_BYTE_STRIDE: u64 = 7;
+
+const PARKING_EFFECT: u32 = 7;
+const O_RDONLY: i32 = 0;
+
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_NEWLINE: u8 = 10;
+
+// A regular file and a character device.
+const PROGRAM_PATH: Str = "/proc/self/exe";
+const NULL_PATH: Str = "/dev/null";
+
+const EXIT_MATCH: u64 = 0;
+const EXIT_MISMATCH: u64 = 1;
+
+fn golden() -> Str {
+    include_str("data/runtime.golden")
+}
+
+copy struct Rng {
+    state: u64,
+}
+
+fn rng_new(seed: u64) -> Rng {
+    Rng { state: (seed *% SEED_MIX) | 1 }
+}
+
+fn next(inout rng: Rng) -> u64 {
+    let mut x = rng.state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    rng.state = x;
+    x
+}
+
+fn below(inout rng: Rng, n: u64) -> u64 {
+    let x = next(inout rng);
+    if n > 0 { x % n } else { 0 }
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    h *% HASH_FACTOR +% x
+}
+
+/// A fiber that runs the program in its argument.
+fn program(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let mut rest = arg & PROGRAM_MASK;
+    let behavior = arg >> BEHAVIOR_SHIFT;
+    let mut h: u64 = 0;
+    loop {
+        let d = rest & OPERATION_MASK;
+        rest = rest >> OPERATION_BITS;
+        if d == PROGRAM_COMPLETES || d >= PROGRAM_FAILS {
+            entry_set_result(ctx, h);
+            if d == PROGRAM_COMPLETES {
+                let mut bytes = ChunkSeq::new[u8]();
+                let mut left = h;
+                for _i in 0..WORD_BYTES {
+                    bytes.push(wrapping_u8(left & BYTE_MASK));
+                    left = left >> BYTE_BITS;
+                }
+                let _ = entry_data_write(ctx, 0, in bytes.as_slice());
+                return EXIT_COMPLETE;
+            }
+            if d == PROGRAM_FAILS {
+                return EXIT_FAILED;
+            }
+            return EXIT_ABI_VIOLATION;
+        }
+        let mut op = OP_UNKNOWN;
+        let mut len: u64 = 0;
+        let mut at: u64 = 0;
+        if d == PROGRAM_YIELDS {
+            op = OP_YIELD;
+        } else if d == PROGRAM_READS {
+            op = OP_READ;
+            len = SHORT_READ;
+            at = SHORT_READ_AT;
+        } else if d == PROGRAM_READS_TOO_MUCH {
+            op = OP_READ;
+            len = OVERSIZE_READ;
+        } else if d == PROGRAM_READS_PAST_FRAME {
+            op = OP_READ;
+            len = PAST_FRAME_READ;
+            at = FRAME - 4;
+        }
+        let kind = entry_park(ctx, 0, op, len, at);
+        let value = entry_resume_value(ctx);
+        if kind == RESUME_VALUE {
+            h = mix(h, value +% 1);
+            if d == PROGRAM_READS {
+                let count = if value < SHORT_READ {
+                    value
+                } else {
+                    SHORT_READ
+                };
+                for i in 0..count {
+                    let mut byte = ChunkSeq::new[u8]();
+                    byte.push(0);
+                    let _ = entry_data_read(ctx, SHORT_READ_AT +% i, inout byte.as_slice_mut());
+                    h = mix(h, widen_u64(byte.try_get(0).unwrap_or(0)));
+                }
+            }
+        } else if kind == RESUME_ERROR {
+            h = mix(h, HASH_ERROR +% value);
+        } else if kind == RESUME_CANCELLED {
+            if behavior == BEHAVIOR_IGNORES {
+                h = mix(h, HASH_IGNORED);
+                continue;
+            }
+            if behavior != 0 {
+                let again = if behavior == BEHAVIOR_YIELDS_AGAIN {
+                    entry_park(ctx, 0, OP_YIELD, 0, 0)
+                } else {
+                    entry_park(ctx, 0, OP_READ, SHORT_READ, SHORT_READ_AT)
+                };
+                let last = entry_resume_value(ctx);
+                h = mix(mix(h, again), last);
+            }
+            entry_set_result(ctx, h);
+            return EXIT_CANCELLED;
+        } else {
+            return EXIT_ABI_VIOLATION;
+        }
+    }
+}
+
+fn push3(inout log: ChunkSeq[u64], a: u64, b: u64, c: u64) {
+    log.push(a);
+    log.push(b);
+    log.push(c);
+}
+
+struct Fixture {
+    rng: Rng,
+    queued: ChunkSeq[Request],
+    cancelled: bool,
+    eager: bool,
+    /// The fiber id of each task, in the order the runtime numbers them.
+    ids: ChunkSeq[u64],
+    log: ChunkSeq[u64],
+}
+
+/// Remove one queued request, keeping the others in order.
+fn take_queued(inout driver.{queued}: Fixture, pick: u64) -> Request {
+    let mut taken = Request { task: 0, file: 0, offset: 0, len: 0 };
+    let mut kept = ChunkSeq::new[Request]();
+    for i in 0..driver.queued.len() {
+        match driver.queued.try_get(i) {
+            Option::Some(request) => {
+                if i == pick {
+                    taken = request;
+                } else {
+                    kept.push(request);
+                }
+            }
+            Option::None => {}
+        }
+    }
+    driver.queued.clear();
+    driver.queued.extend(in kept.as_slice());
+    taken
+}
+
+/// Answer one request: an error, too many bytes, or some of what it asked.
+fn finish_request(inout driver: Fixture, request: Request, inout done: Completions) {
+    let start = done.data.len();
+    let mut item = Completion { task: request.task, errno: 0, start, len: 0 };
+    let cancelled = driver.cancelled && below(inout driver.rng, IDLE_ONE_IN) != 0;
+    if cancelled {
+        item.errno = ECANCELED;
+    } else {
+        let choice = below(inout driver.rng, RESULTS);
+        if choice == RESULT_ERROR {
+            item.errno = EIO;
+        } else if choice == RESULT_TOO_LONG {
+            item.len = request.len +% 1;
+        } else {
+            let count = below(inout driver.rng, request.len +% 1);
+            for i in 0..count {
+                let value = request.offset +% i +% TASK_BYTE_STRIDE *% request.task;
+                done.data.push(wrapping_u8(value & BYTE_MASK));
+            }
+            item.len = count;
+        }
+    }
+    done.items.push(item);
+}
+
+impl Driver for Fixture {
+    fn submit(inout self, request: Request) -> u32 {
+        let mut refused: u32 = 0;
+        if !self.eager {
+            if below(inout self.rng, REFUSE_ONE_IN) == 0 {
+                refused = EAGAIN;
+            }
+        }
+        push3(inout self.log, SAW_SUBMIT, request.task, request.offset);
+        self.log.push(request.len);
+        self.log.push(widen_u64(refused));
+        if refused == 0 {
+            self.queued.push(request);
+        }
+        refused
+    }
+
+    fn poll(inout self, wait: bool, inout done: Completions) -> u32 {
+        self.log.push(SAW_POLL);
+        self.log.push(if wait { 1 } else { 0 });
+        let eager = self.eager;
+        let mut ready = eager;
+        if !ready {
+            ready = below(inout self.rng, IDLE_ONE_IN) != 0;
+        }
+        if ready {
+            let held = self.queued.len();
+            let count = if eager || held == 0 {
+                held
+            } else {
+                1 +% below(inout self.rng, held)
+            };
+            for _n in 0..count {
+                let pick = below(inout self.rng, self.queued.len());
+                let request = take_queued(inout self, pick);
+                finish_request(inout self, request, inout done);
+            }
+        }
+        if !eager {
+            if below(inout self.rng, FAIL_POLL_ONE_IN) == 0 {
+                return EIO;
+            }
+        }
+        0
+    }
+
+    fn pending(in self) -> u64 {
+        self.queued.len()
+    }
+
+    fn cancel_all(inout self) -> u32 {
+        let mut errno: u32 = 0;
+        if !self.eager {
+            if below(inout self.rng, IDLE_ONE_IN) == 0 {
+                errno = EIO;
+            }
+        }
+        self.log.push(SAW_CANCEL_ALL);
+        self.log.push(widen_u64(errno));
+        if errno == 0 {
+            self.cancelled = true;
+        }
+        errno
+    }
+}
+
+struct Compensation {
+    log: ChunkSeq[u64],
+}
+
+impl Reaper for Compensation {
+    fn reap(inout self, inout pool: EscrowPool, in reap: Reap) -> bool {
+        let mut state = match escrow_reap_read(in pool, in reap, 0, REAP_STATE_BYTES) {
+            Option::Some(bytes) => bytes,
+            Option::None => ChunkSeq::new[u8](),
+        };
+        let first = state.try_get(0).unwrap_or(0);
+        let goal = state.try_get(1).unwrap_or(0);
+        let counting = reap.step == STEP_COUNTING;
+        let stored = if counting {
+            first +% 1
+        } else {
+            wrapping_u8(reap.argument & BYTE_MASK)
+        };
+        let _ = state.try_set(0, stored);
+        let _ = escrow_reap_write(inout pool, in reap, 0, in state.as_slice());
+        push3(inout self.log, SAW_REAP, if counting { 1 } else { 2 }, reap.argument);
+        self.log.push(widen_u64(if counting { stored } else { first }));
+        !counting || stored >= goal
+    }
+}
+
+struct Session {
+    rng: Rng,
+    evidence: u64,
+    with_escrow: bool,
+    tickets: u64,
+    tokens: ChunkSeq[ReapToken],
+    regular: u64,
+    special: u64,
+}
+
+fn spawn_one(inout s: Session, inout rt: NativeRuntime, inout driver: Fixture)
+    eff [Fail[RuntimeError]] {
+    let digits = 1 +% below(inout s.rng, OPERATION_MASK +% 1);
+    let mut arg: u64 = 0;
+    let mut place: u64 = 1;
+    for _i in 0..digits {
+        arg = arg | (below(inout s.rng, OPERATION_MASK +% 1) *% place);
+        place = place *% (OPERATION_MASK +% 1);
+    }
+    arg = arg | (below(inout s.rng, 4) << BEHAVIOR_SHIFT);
+    let which = below(inout s.rng, 4);
+    let mut file: Option[u64] = Option::None;
+    if which == 1 {
+        file = Option::Some(s.special);
+    } else if which >= 2 {
+        file = Option::Some(s.regular);
+    }
+    let kind = below(inout s.rng, 4);
+    let fiber = fiber_create(
+        inout rt.fibers,
+        ReplayHost::address_of(program),
+        arg,
+        s.evidence,
+        0,
+        FRAME,
+        0,
+    );
+    let index = driver.ids.len();
+    let id = fiber_word(in rt.fibers, fiber, WORD_FIBER_ID);
+    if kind == KIND_LEASED && s.with_escrow {
+        let step = 1 +% below(inout s.rng, 2);
+        let goal = wrapping_u8(below(inout s.rng, 4));
+        match runtime_reserve(inout rt, step, s.tickets) {
+            Option::Some(reservation) => {
+                driver.ids.push(id);
+                let mut state = ChunkSeq::new[u8]();
+                state.push(0);
+                state.push(goal);
+                let _ = runtime_payload_write(inout rt, in reservation, 0, in state.as_slice());
+                let (_id, token) = runtime_spawn_leased(
+                    inout rt,
+                    sink reservation,
+                    fiber,
+                    file,
+                    s.tickets,
+                );
+                s.tokens.push(token);
+                push3(inout driver.log, SAW_SPAWN, index, kind);
+            }
+            Option::None => {
+                let _ = fiber_destroy(inout rt.fibers, fiber);
+                driver.log.push(SAW_REFUSED);
+                driver.log.push(index);
+            }
+        }
+        return;
+    }
+    driver.ids.push(id);
+    push3(inout driver.log, SAW_SPAWN, index, kind);
+    if kind == KIND_FALLIBLE {
+        let _ = runtime_spawn_fallible(inout rt, fiber, file);
+    } else if kind == KIND_UNSCOPED {
+        let _ = runtime_spawn_unscoped(inout rt, fiber, file);
+    } else {
+        let _ = runtime_spawn(inout rt, fiber, file);
+    }
+}
+
+fn index_of(in ids: ChunkSeq[u64], id: u64) -> u64 {
+    for i in 0..ids.len() {
+        if ids.try_get(i).unwrap_or(0) == id {
+            return i;
+        }
+    }
+    ids.len()
+}
+
+fn log_incomplete(inout driver: Fixture, in reason: Incomplete) {
+    driver.log.push(SAW_DRAIN);
+    driver.log.push(reason.reason);
+    if reason.reason == INCOMPLETE_DRIVER {
+        driver.log.push(widen_u64(reason.errno));
+        return;
+    }
+    driver.log.push(reason.fibers.len());
+    for i in 0..reason.fibers.len() {
+        let index = index_of(in driver.ids, reason.fibers.try_get(i).unwrap_or(0));
+        driver.log.push(index);
+    }
+}
+
+/// The report of a runtime whose every task has ended.
+fn report(in rt: NativeRuntime, inout driver: Fixture) {
+    driver.log.push(SAW_DRAIN);
+    driver.log.push(DRAINED);
+    for i in 0..runtime_completed_count(in rt) {
+        match runtime_completed(in rt, i) {
+            Option::Some(done) => {
+                push3(inout driver.log, SAW_DONE, done.status, done.result);
+                driver.log.push(done.len);
+                let data = runtime_completed_data(in rt, i);
+                for k in 0..data.len() {
+                    driver.log.push(widen_u64(data.try_get(k).unwrap_or(0)));
+                }
+            }
+            Option::None => {}
+        }
+    }
+    for i in 0..runtime_failure_count(in rt) {
+        match runtime_failure(in rt, i) {
+            Option::Some(failed) => {
+                let index = index_of(in driver.ids, failed.fiber_id);
+                push3(inout driver.log, SAW_FAILURE, index, failed.kind);
+                driver.log.push(failed.code);
+            }
+            Option::None => {}
+        }
+    }
+    for i in 0..runtime_record_count(in rt) {
+        match runtime_record(in rt, i) {
+            Option::Some(record) => {
+                let index = index_of(in driver.ids, record.fiber_id);
+                push3(inout driver.log, SAW_RECORD, index, record.status);
+                push3(inout driver.log, record.result, record.cancelled, record.parks);
+            }
+            Option::None => {}
+        }
+    }
+    driver.log.push(SAW_END);
+}
+
+/// Run one session. Answers false when it never drains.
+fn run(
+    inout s: Session,
+    inout rt: NativeRuntime,
+    inout driver: Fixture,
+    inout reaper: Compensation,
+) -> bool eff [Fail[RuntimeError]] {
+    let initial = 1 +% below(inout s.rng, 4);
+    for _n in 0..initial {
+        spawn_one(inout s, inout rt, inout driver);
+    }
+    let steps = 5 +% below(inout s.rng, 40);
+    let mut spawned = initial;
+    for _step in 0..steps {
+        let action = below(inout s.rng, ACTIONS);
+        if action == ACTION_CANCEL {
+            let errno = runtime_cancel(inout rt, inout driver);
+            driver.log.push(SAW_CANCEL);
+            driver.log.push(widen_u64(errno));
+        } else if action == ACTION_SPAWN && spawned < MAX_TASKS {
+            spawned = spawned +% 1;
+            spawn_one(inout s, inout rt, inout driver);
+        } else if action == ACTION_TICKET && s.tokens.len() != 0 {
+            let i = below(inout s.rng, s.tokens.len());
+            let index = below(inout s.rng, s.tickets +% 1);
+            let result = below(inout s.rng, 100);
+            match s.tokens.try_get(i) {
+                Option::Some(token) => {
+                    let ok = runtime_complete_at(inout rt, token, index, result);
+                    driver.log.push(SAW_TICKET);
+                    driver.log.push(if ok { 1 } else { 0 });
+                }
+                Option::None => {}
+            }
+        } else {
+            let wait = below(inout s.rng, 2) == 1;
+            let (ok, value) = match runtime_tick(inout rt, inout driver, inout reaper, wait) {
+                Result::Ok(ran) => (1, if ran { 1 } else { 0 }),
+                Result::Err(errno) => (0, widen_u64(errno)),
+            };
+            push3(inout driver.log, SAW_TICK, ok, value);
+            driver.log.push(runtime_pending_reapers(in rt));
+            let live = runtime_live(in rt);
+            driver.log.push(live.len());
+        }
+    }
+    let budget = below(inout s.rng, 6);
+    let shutdown = below(inout s.rng, 3) == 0;
+    let first = if shutdown {
+        runtime_shutdown(inout rt, inout driver, inout reaper, budget, false)
+    } else {
+        runtime_drain(inout rt, inout driver, inout reaper, budget, false)
+    };
+    match first {
+        Result::Ok(_done) => {
+            report(in rt, inout driver);
+            return true;
+        }
+        Result::Err(reason) => {
+            log_incomplete(inout driver, in reason);
+        }
+    }
+    for i in 0..s.tokens.len() {
+        match s.tokens.try_get(i) {
+            Option::Some(token) => {
+                for index in 0..s.tickets {
+                    let ok = runtime_complete_at(inout rt, token, index, index);
+                    driver.log.push(SAW_TICKET);
+                    driver.log.push(if ok { 1 } else { 0 });
+                }
+            }
+            Option::None => {}
+        }
+    }
+    driver.eager = true;
+    for _n in 0..EAGER_DRAINS {
+        match runtime_drain(inout rt, inout driver, inout reaper, EAGER_BUDGET, true) {
+            Result::Ok(_done) => {
+                report(in rt, inout driver);
+                return true;
+            }
+            Result::Err(reason) => {
+                log_incomplete(inout driver, in reason);
+            }
+        }
+    }
+    false
+}
+
+/// Everything session `seed` observed, or `None` if it could not run.
+fn session(seed: u64, regular: u64, special: u64) -> Option[ChunkSeq[u64]]
+    eff [Fail[RuntimeError]] {
+    let mut rng = rng_new(seed);
+    let with_escrow = below(inout rng, 3) == 0;
+    let mut fibers: u64 = 0;
+    let mut tickets: u64 = 0;
+    if with_escrow {
+        fibers = 1 +% below(inout rng, 3);
+        tickets = 1 +% below(inout rng, 2);
+    }
+    let made = if with_escrow {
+        match escrow_admit(POOL_ID, PAYLOAD_BYTES, fibers, PAYLOAD_BYTES *% fibers, tickets) {
+            Option::Some(pool) => Option::Some(runtime_with_escrow(sink pool)),
+            Option::None => Option::None,
+        }
+    } else {
+        runtime_new()
+    };
+    let mut rt = match made {
+        Option::Some(rt) => rt,
+        Option::None => {
+            return Option::None;
+        }
+    };
+    let mut effects = ChunkSeq::new[u32]();
+    effects.push(PARKING_EFFECT);
+    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
+    let mut driver = Fixture {
+        rng: rng_new(seed ^ DRIVER_SEED),
+        queued: ChunkSeq::new[Request](),
+        cancelled: false,
+        eager: false,
+        ids: ChunkSeq::new[u64](),
+        log: ChunkSeq::new[u64](),
+    };
+    let mut reaper = Compensation { log: ChunkSeq::new[u64]() };
+    let mut s = Session {
+        rng,
+        evidence,
+        with_escrow,
+        tickets,
+        tokens: ChunkSeq::new[ReapToken](),
+        regular,
+        special,
+    };
+    let drained = run(inout s, inout rt, inout driver, inout reaper);
+    let _ = evidence_free(inout rt.fibers, evidence);
+    runtime_close(sink rt);
+    if !drained {
+        return Option::None;
+    }
+    let mut log = ChunkSeq::new[u64]();
+    log.extend(in driver.log.as_slice());
+    log.extend(in reaper.log.as_slice());
+    Option::Some(log)
+}
+
+/// The numbers of one line.
+fn read_line(in text: Slice[u8], inout at: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    let mut value: u64 = 0;
+    let mut digits = false;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        let byte = text.try_get(at).unwrap_or(0);
+        at = at +% 1;
+        if byte >= ASCII_ZERO && byte <= ASCII_NINE {
+            value = value *% 10 +% widen_u64(byte -% ASCII_ZERO);
+            digits = true;
+        } else {
+            if digits {
+                words.push(value);
+            }
+            value = 0;
+            digits = false;
+            if byte == ASCII_NEWLINE {
+                break;
+            }
+        }
+    }
+    words
+}
+
+fn same(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i).unwrap_or(0) != right.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Open a path for reading, or 0.
+fn open_path(in path: Str) -> u64 {
+    match ReplayHost::open(in path.as_bytes(), O_RDONLY, 0) {
+        Result::Ok((fd, _errno)) => if fd < 0 {
+            0
+        } else {
+            widen_u64(wrapping_u32(fd))
+        },
+        Result::Err(_) => 0,
+    }
+}
+
+// The scripted faults: what the recorded sessions never do, a driver that
+// answers for a task that is not waiting, or that forgets a request.
+
+/// A task number no scenario spawns.
+const FOREIGN_TASK: u64 = 7;
+const SCENARIO_BUDGET: u64 = 100;
+const YIELDS_ONCE: u64 = PROGRAM_YIELDS;
+const READS_ONCE: u64 = PROGRAM_READS;
+
+struct Scripted {
+    /// The task each poll still has to answer for, if any.
+    inject: Option[u64],
+    accepted: u64,
+}
+
+impl Driver for Scripted {
+    fn submit(inout self, request: Request) -> u32 {
+        self.accepted = self.accepted +% 1;
+        0
+    }
+
+    fn poll(inout self, wait: bool, inout done: Completions) -> u32 {
+        match self.inject {
+            Option::Some(task) => {
+                done.items.push(Completion { task, errno: 0, start: 0, len: 0 });
+            }
+            Option::None => {}
+        }
+        self.inject = Option::None;
+        0
+    }
+
+    fn pending(in self) -> u64 {
+        0
+    }
+
+    fn cancel_all(inout self) -> u32 {
+        0
+    }
+}
+
+/// A fiber of `rt` running `code`, over one parking handler of its own.
+fn scripted_fiber(inout rt: NativeRuntime, code: u64) -> u64 {
+    let mut effects = ChunkSeq::new[u32]();
+    effects.push(PARKING_EFFECT);
+    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
+    let address = ReplayHost::address_of(program);
+    let fiber = fiber_create(inout rt.fibers, address, code, evidence, 0, FRAME, 0);
+    let _ = evidence_free(inout rt.fibers, evidence);
+    fiber
+}
+
+/// Why a drain stopped, or 0 when every task ended.
+fn drain_reason[R: Reaper](
+    inout rt: NativeRuntime,
+    inout driver: Scripted,
+    inout reaper: R,
+) -> (u64, u64) eff [Fail[RuntimeError]] {
+    match runtime_drain(inout rt, inout driver, inout reaper, SCENARIO_BUDGET, false) {
+        Result::Ok(_done) => (DRAINED, 0),
+        Result::Err(stopped) => (stopped.reason, stopped.fibers.len()),
+    }
+}
+
+fn saw_fault(in rt: NativeRuntime, reason: u64, retained: bool) -> bool {
+    match runtime_failure(in rt, 0) {
+        Option::Some(failed) =>
+            failed.kind == FAILURE_FAULT && failed.code == reason && failed.retained == retained,
+        Option::None => false,
+    }
+}
+
+fn first_retained(in taken: ChunkSeq[Retained]) -> u64 {
+    match taken.try_get(0) {
+        Option::Some(entry) => entry.fiber_id,
+        Option::None => 0,
+    }
+}
+
+/// A read completion for a task parked on a yield faults it. The task is
+/// retained, leaves the live set, and its owner can be taken once.
+fn retained_fault() -> bool eff [Fail[RuntimeError]] {
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => {
+            return false;
+        }
+    };
+    let mut driver = Scripted { inject: Option::Some(0), accepted: 0 };
+    let mut reaper = NoReaper {};
+    let fiber = scripted_fiber(inout rt, YIELDS_ONCE);
+    let id = runtime_spawn(inout rt, fiber, Option::None);
+    let early = runtime_into_owner(inout rt, id);
+    let discarded = runtime_discard(inout rt, id);
+    let (reason, count) = drain_reason(inout rt, inout driver, inout reaper);
+    let live = runtime_live(in rt);
+    let mut ok = !discarded && reason == INCOMPLETE_RETAINED && count == 1 && live.len() == 0;
+    match early {
+        Option::Some(_owner) => {
+            ok = false;
+        }
+        Option::None => {}
+    }
+    ok = ok && saw_fault(in rt, FAULT_IO_TO_YIELD, true);
+    let taken = runtime_take_retained(inout rt);
+    ok = ok && taken.len() == 1 && first_retained(in taken) == id;
+    match runtime_into_owner(inout rt, id) {
+        Option::Some((owned, file)) => {
+            ok = ok && owned == fiber;
+            match file {
+                Option::Some(_word) => {
+                    ok = false;
+                }
+                Option::None => {}
+            }
+            let _ = fiber_destroy(inout rt.fibers, owned);
+        }
+        Option::None => {
+            ok = false;
+        }
+    }
+    match runtime_into_owner(inout rt, id) {
+        Option::Some(_owner) => {
+            ok = false;
+        }
+        Option::None => {}
+    }
+    let (after, _left) = drain_reason(inout rt, inout driver, inout reaper);
+    runtime_close(sink rt);
+    ok && after == DRAINED
+}
+
+/// The same fault on a task outside the scope destroys it.
+fn unscoped_fault() -> bool eff [Fail[RuntimeError]] {
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => {
+            return false;
+        }
+    };
+    let mut driver = Scripted { inject: Option::Some(0), accepted: 0 };
+    let mut reaper = NoReaper {};
+    let fiber = scripted_fiber(inout rt, YIELDS_ONCE);
+    let _ = runtime_spawn_unscoped(inout rt, fiber, Option::None);
+    let (reason, _count) = drain_reason(inout rt, inout driver, inout reaper);
+    let taken = runtime_take_retained(inout rt);
+    // The fault is reported before the yield still queued for the task, which
+    // then finds no fiber.
+    let ok = reason == DRAINED && taken.len() == 0 && saw_fault(in rt, FAULT_IO_TO_YIELD, false);
+    runtime_close(sink rt);
+    ok
+}
+
+/// A completion for a task that never existed is a fault of its own.
+fn foreign_completion() -> bool eff [Fail[RuntimeError]] {
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => {
+            return false;
+        }
+    };
+    let mut driver = Scripted { inject: Option::Some(FOREIGN_TASK), accepted: 0 };
+    let mut reaper = NoReaper {};
+    let fiber = scripted_fiber(inout rt, YIELDS_ONCE);
+    let _ = runtime_spawn(inout rt, fiber, Option::None);
+    let (reason, _count) = drain_reason(inout rt, inout driver, inout reaper);
+    let ok = reason == DRAINED
+        && saw_fault(in rt, FAULT_NO_FIBER, false)
+        && runtime_completed_count(in rt) == 1;
+    runtime_close(sink rt);
+    ok
+}
+
+/// A faulted task with a lease cannot leave the runtime. Discarding it hands
+/// its cell to the reaper, and the drain reports it lost.
+fn leased_fault() -> bool eff [Fail[RuntimeError]] {
+    let pool = match escrow_admit(POOL_ID, PAYLOAD_BYTES, 1, PAYLOAD_BYTES, 1) {
+        Option::Some(pool) => pool,
+        Option::None => {
+            return false;
+        }
+    };
+    let mut rt = runtime_with_escrow(sink pool);
+    let mut driver = Scripted { inject: Option::Some(0), accepted: 0 };
+    let mut reaper = Compensation { log: ChunkSeq::new[u64]() };
+    let reservation = match runtime_reserve(inout rt, STEP_COUNTING, 1) {
+        Option::Some(reservation) => reservation,
+        Option::None => {
+            return false;
+        }
+    };
+    let mut state = ChunkSeq::new[u8]();
+    state.push(0);
+    state.push(1);
+    let _ = runtime_payload_write(inout rt, in reservation, 0, in state.as_slice());
+    let fiber = scripted_fiber(inout rt, YIELDS_ONCE);
+    let (id, token) = runtime_spawn_leased(inout rt, sink reservation, fiber, Option::None, 1);
+    let (reason, _count) = drain_reason(inout rt, inout driver, inout reaper);
+    let taken = runtime_take_retained(inout rt);
+    let live = runtime_live(in rt);
+    let mut ok = reason == INCOMPLETE_RETAINED && taken.len() == 1 && live.len() == 1;
+    match runtime_into_owner(inout rt, id) {
+        Option::Some(_owner) => {
+            ok = false;
+        }
+        Option::None => {}
+    }
+    ok = ok && runtime_complete_at(inout rt, token, 0, 0);
+    ok = ok && runtime_discard(inout rt, id) && runtime_pending_reapers(in rt) == 1;
+    let (lost, count) = drain_reason(inout rt, inout driver, inout reaper);
+    ok = ok && lost == INCOMPLETE_LOST && count == 1;
+    ok = ok && runtime_pending_reapers(in rt) == 0 && reaper.log.len() != 0;
+    runtime_close(sink rt);
+    ok
+}
+
+/// A request the driver accepts and forgets leaves its task stalled.
+fn forgotten_request(file: u64) -> bool eff [Fail[RuntimeError]] {
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => {
+            return false;
+        }
+    };
+    let mut driver = Scripted { inject: Option::None, accepted: 0 };
+    let mut reaper = NoReaper {};
+    let fiber = scripted_fiber(inout rt, READS_ONCE);
+    let id = runtime_spawn(inout rt, fiber, Option::Some(file));
+    let (reason, count) = drain_reason(inout rt, inout driver, inout reaper);
+    let live = runtime_live(in rt);
+    let ok = reason == INCOMPLETE_STALLED
+        && count == 1
+        && driver.accepted == 1
+        && live.try_get(0).unwrap_or(0) == id;
+    runtime_close(sink rt);
+    ok
+}
+
+fn scripted_faults(regular: u64) -> bool eff [Fail[RuntimeError]] {
+    retained_fault()
+        && unscoped_fault()
+        && foreign_completion()
+        && leased_fault()
+        && forgotten_request(regular)
+}
+
+pub fn main() -> u64 {
+    let text = golden().as_bytes();
+    let regular = open_path(in PROGRAM_PATH);
+    let special = open_path(in NULL_PATH);
+    let faults = handle Fail[RuntimeError] in {
+        scripted_faults(regular)
+    } with {
+        return v => v,
+        raise(e, k) => false,
+    };
+    if !faults {
+        return EXIT_MISMATCH;
+    }
+    let mut at: u64 = 0;
+    for n in 0..SESSIONS {
+        let expected = read_line(in text, inout at);
+        let seed = n +% 1;
+        let matched = handle Fail[RuntimeError] in {
+            match session(seed, regular, special) {
+                Option::Some(log) => same(in log, in expected),
+                Option::None => false,
+            }
+        } with {
+            return v => v,
+            raise(e, k) => false,
+        };
+        if !matched {
+            return EXIT_MISMATCH;
+        }
+    }
+    EXIT_MATCH
+}

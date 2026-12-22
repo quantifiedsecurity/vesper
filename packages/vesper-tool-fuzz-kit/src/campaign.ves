@@ -37,14 +37,29 @@ use @vesper/crucible::{
 use @vesper/tool-kit::{byte_at, push_decimal};
 use self::carrier::{Value, draw_args, push_call_args, push_debug_args, report_literals};
 use self::compiler::Compiler;
-use self::service::{Call, CallStatus, CoverageRun, Outcome, coverage_run, eval, feed, native};
+use self::service::{
+    Call,
+    CallStatus,
+    CoverageRun,
+    Outcome,
+    TapeStatus,
+    coverage_run,
+    eval,
+    feed,
+    native,
+    tape_case,
+};
 use self::source::{
     DEFAULT_MAX_DRAWS,
     MAX_TAPE_LEN,
     Source,
     probe_edge,
     probe_features,
+    source_is_random,
+    source_prefix,
     source_random,
+    source_record,
+    source_seed,
     source_strict,
 };
 
@@ -82,6 +97,8 @@ pub enum Invalid: _ {
 // Everything a run needs besides the source: what the campaign targets.
 pub struct Plan {
     pub mode: u64,
+    // The target draws from a `ChoiceTape` and takes no carriers.
+    pub tape: bool,
     pub name: ChunkSeq[u8],
     pub carriers: ChunkSeq[u64],
     // `--native`: also run each input through the JIT.
@@ -744,6 +761,34 @@ fn contract_native(
     }
 }
 
+// One run of a tape target: the compiler draws the choices and answers how
+// the case ended. The number of choices stands for coverage, which the
+// evaluator does not report.
+fn tape_property(inout c: Compiler, in plan: Plan, inout src: Source, inout fate: Fate)
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let prefix = source_prefix(in src);
+    let answer = tape_case(
+        inout c,
+        in plan.name.as_slice(),
+        in prefix.as_slice(),
+        source_seed(in src),
+        source_is_random(in src),
+        false,
+    );
+    if answer.status == TapeStatus::Broken {
+        set_panic(inout fate, in answer.message.as_slice());
+        return;
+    }
+    source_record(inout src, in answer.words.as_slice(), in answer.maxes.as_slice());
+    probe_edge(inout src.probe, answer.words.len(), 1);
+    if answer.status == TapeStatus::Discarded {
+        set_invalid(inout fate, Invalid::Rejected);
+    } else if answer.status == TapeStatus::Failed {
+        let kind = error_kind(KIND_EVALUATOR, in answer.message.as_slice());
+        set_fail(inout fate, in kind.as_slice(), in answer.message.as_slice());
+    }
+}
+
 // Run the property once on `src` (`execute`).
 pub fn execute(
     inout c: Compiler,
@@ -753,7 +798,9 @@ pub fn execute(
 ) -> Run eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut src = src;
     let mut fate = fate_new();
-    if plan.mode == Mode::Fuzz {
+    if plan.tape {
+        tape_property(inout c, in plan, inout src, inout fate);
+    } else if plan.mode == Mode::Fuzz {
         fuzz_property(inout c, in plan, inout src, inout fate);
     } else {
         let mut holds = true;

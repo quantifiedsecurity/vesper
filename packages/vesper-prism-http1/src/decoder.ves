@@ -1,0 +1,180 @@
+// The incremental request decoder with its bounded byte queue. `push` takes
+// all of its bytes or none, and `next_request` reports a request only once its
+// whole fixed-length body is queued.
+
+use @vesper/prism-decoder::{
+    DecoderCore,
+    Error,
+    Limits,
+    Step,
+    decoder_core_admit,
+    decoder_core_end_input,
+    decoder_core_new,
+    decoder_core_next,
+};
+
+// The queue drops its consumed prefix once it is at least this long and
+// outnumbers the queued bytes.
+const MIN_COMPACT_PREFIX: u64 = 4096;
+
+pub struct Decoder {
+    core: DecoderCore,
+    buffer: ChunkSeq[u8],
+    start: u64,
+}
+
+// A decoded request head. Field `i` has its lowercase name and its trimmed
+// value at `[ends[i - 1], ends[i])` of `names` and `values`.
+pub struct RequestHead {
+    method: ChunkSeq[u8],
+    target: ChunkSeq[u8],
+    names: ChunkSeq[u8],
+    name_ends: ChunkSeq[u64],
+    values: ChunkSeq[u8],
+    value_ends: ChunkSeq[u64],
+    content_length: u64,
+    // Whether the method is `HEAD`.
+    is_head: bool,
+    // Whether the request asked for `Connection: close`.
+    close: bool,
+}
+
+pub struct Request {
+    head: RequestHead,
+    body: ChunkSeq[u8],
+    // Wire bytes this request took from the queue.
+    consumed: u64,
+}
+
+pub enum NextRequest {
+    RequestPending,
+    RequestDecoded(Request),
+    RequestRefused(Error),
+}
+
+pub fn decoder_new(limits: Limits) -> Decoder eff [Fail[Error]] {
+    Decoder { core: decoder_core_new(limits), buffer: ChunkSeq::new[u8](), start: 0 }
+}
+
+pub fn decoder_buffered(in d: Decoder) -> u64 {
+    d.buffer.len() -% d.start
+}
+
+// The queued bytes no request has taken yet.
+pub fn decoder_queued(in d: Decoder) -> ChunkSeq[u8] {
+    let mut queued = ChunkSeq::new[u8]();
+    let start = d.start;
+    let end = d.buffer.len();
+    queued.extend(in d.buffer[start..end]);
+    queued
+}
+
+pub fn decoder_push(inout d: Decoder, in bytes: Slice[u8]) -> Option[Error] {
+    let buffered = decoder_buffered(in d);
+    match decoder_core_admit(inout d.core, buffered, bytes.len()) {
+        Option::Some(refused) => Option::Some(refused),
+        Option::None => {
+            d.buffer.extend(in bytes);
+            Option::None
+        },
+    }
+}
+
+pub fn decoder_end_input(inout d.{core.ended}: Decoder) {
+    decoder_core_end_input(inout d.core);
+}
+
+fn copied(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn words(in values: Slice[u64]) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..values.len() {
+        r#out.push(values.try_get(i).unwrap_or(0));
+    }
+    r#out
+}
+
+fn head_of(in core: DecoderCore) -> RequestHead {
+    RequestHead {
+        method: copied(in core.head.method.as_slice()),
+        target: copied(in core.head.target.as_slice()),
+        names: copied(in core.head.names.as_slice()),
+        name_ends: words(in core.head.name_ends.as_slice()),
+        values: copied(in core.head.values.as_slice()),
+        value_ends: words(in core.head.value_ends.as_slice()),
+        content_length: core.head.content_length,
+        is_head: core.head.is_head,
+        close: core.head.close,
+    }
+}
+
+fn consume(inout d: Decoder, count: u64) {
+    d.start = d.start +% count;
+    if d.start == d.buffer.len() {
+        d.buffer.clear();
+        d.start = 0;
+    } else if d.start >= MIN_COMPACT_PREFIX && d.start >= decoder_buffered(in d) {
+        d.buffer = decoder_queued(in d);
+        d.start = 0;
+    }
+}
+
+pub fn decoder_next(inout d: Decoder) -> NextRequest {
+    let start = d.start;
+    let end = d.buffer.len();
+    let empty = ChunkSeq::new[u8]();
+    let step = decoder_core_next(inout d.core, in d.buffer[start..end], in empty.as_slice());
+    match step {
+        Step::Incomplete => NextRequest::RequestPending,
+        Step::Failed(error) => NextRequest::RequestRefused(error),
+        Step::Ready { head_bytes, consumed } => {
+            let head = head_of(in d.core);
+            let body_start = start +% head_bytes;
+            let body_end = start +% consumed;
+            let body = copied(in d.buffer[body_start..body_end]);
+            consume(inout d, consumed);
+            NextRequest::RequestDecoded(Request { head, body, consumed })
+        },
+    }
+}
+
+pub fn header_count(in head: RequestHead) -> u64 {
+    head.name_ends.len()
+}
+
+fn part(in bytes: Slice[u8], in ends: Slice[u64], i: u64) -> ChunkSeq[u8] {
+    let lo = if i == 0 {
+        0
+    } else {
+        ends.try_get(i -% 1).unwrap_or(0)
+    };
+    let hi = ends.try_get(i).unwrap_or(0);
+    let mut r#out = ChunkSeq::new[u8]();
+    if lo <= hi && hi <= bytes.len() {
+        r#out.extend(in bytes[lo..hi]);
+    }
+    r#out
+}
+
+pub fn header_name(in head: RequestHead, i: u64) -> ChunkSeq[u8] {
+    part(in head.names.as_slice(), in head.name_ends.as_slice(), i)
+}
+
+pub fn header_value(in head: RequestHead, i: u64) -> ChunkSeq[u8] {
+    part(in head.values.as_slice(), in head.value_ends.as_slice(), i)
+}
+
+// The first field at or after `from` named `name`, compared without ASCII case.
+pub fn header_find(in head: RequestHead, in name: Slice[u8], from: u64) -> Option[u64] {
+    for i in from..header_count(in head) {
+        let found = header_name(in head, i);
+        if found.as_slice().eq_ignore_ascii_case(in name) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}

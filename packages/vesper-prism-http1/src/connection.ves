@@ -1,0 +1,464 @@
+// One HTTP/1.1 connection without its socket. The caller feeds received bytes
+// to `connection_receive`, takes requests from `connection_poll`, answers each
+// with `connection_submit` in any order, and writes
+// `connection_pending_output` to the transport, reporting what was taken to
+// `connection_advance`. Responses reach the wire in request order.
+
+use @vesper/prism-connection::{
+    Action,
+    Advance,
+    Check,
+    ConnectionCore,
+    ConnectionState,
+    Gate,
+    Intake,
+    Owner,
+    Refusal,
+    connection_core_advance,
+    connection_core_check,
+    connection_core_end_input,
+    connection_core_fail,
+    connection_core_fits,
+    connection_core_idle,
+    connection_core_intake,
+    connection_core_issue,
+    connection_core_new,
+    connection_core_owners,
+    connection_core_poll,
+    connection_core_record_failure,
+    connection_core_state,
+    connection_core_submit,
+    connection_limits_valid,
+};
+use @vesper/prism-decoder::{Error, Limits, decoder_error_status};
+use @vesper/prism-response::{ResponseContext, ResponseError, ResponseLimits};
+use self::decoder::{
+    Decoder,
+    NextRequest,
+    Request,
+    decoder_buffered,
+    decoder_end_input,
+    decoder_new,
+    decoder_next,
+    decoder_push,
+    decoder_queued,
+};
+use self::records::{
+    Records,
+    record_at,
+    record_bytes,
+    records_find,
+    records_len,
+    records_new,
+    records_push,
+    records_without,
+};
+use self::response::{Encoded, Response, response_encode, response_new};
+
+// The written prefix of the wire queue is dropped once it holds at least this
+// many responses and outnumbers the queued ones.
+const MIN_COMPACT_PREFIX: u64 = 64;
+
+pub copy struct ConnectionLimits {
+    request: Limits,
+    response: ResponseLimits,
+    // Issued requests whose responses have not yet moved to the wire queue.
+    max_in_flight: u64,
+    // Encoded bytes held for the connection: unsent wire output plus
+    // completed responses waiting for earlier ones. It admits one maximal
+    // response.
+    max_outbound_bytes: u64,
+}
+
+// Names one request of one connection.
+pub copy struct RequestId {
+    connection: u64,
+    sequence: u64,
+}
+
+pub copy enum ConnectionError {
+    ConnectionLimitsInvalid,
+    ConnectionDecoder(Error),
+    ConnectionInputEnded,
+    // `connection_advance` was told more bytes than were pending.
+    ConnectionOverrun {
+        pending: u64,
+        advanced: u64,
+    },
+}
+
+pub enum RequestEvent {
+    RequestNeedInput,
+    RequestNoMore,
+    RequestBlocked,
+    RequestIssued(Inbound),
+    RequestFailed(Error),
+}
+
+pub struct Inbound {
+    id: RequestId,
+    request: Request,
+}
+
+pub copy enum SubmitError {
+    SubmitRefused(Refusal),
+    SubmitUnencodable(ResponseError),
+    SubmitOverBudget,
+}
+
+pub struct Connection {
+    core: ConnectionCore,
+    id: u64,
+    limits: ConnectionLimits,
+    decoder: Decoder,
+    // Encoded responses not yet on the wire.
+    ready: Records,
+    // The wire queue from record `wire_head` on; the core tracks the written
+    // prefix of the front one.
+    wire: Records,
+    wire_head: u64,
+    failure: Option[Error],
+    abandoned: Records,
+}
+
+// What a connection still held when it was shut down.
+pub struct Shutdown {
+    // Wire queue entries; `written` bytes of the first one were taken.
+    unsent: Records,
+    written: u64,
+    // Completed responses waiting behind an earlier request.
+    blocked: Records,
+    // Sequences of issued requests with no response.
+    awaiting: ChunkSeq[u64],
+    abandoned: Records,
+    // Received bytes never issued as requests.
+    unprocessed_input: ChunkSeq[u8],
+    // Bytes received after the connection stopped issuing requests.
+    discarded_input: u64,
+    failure: Option[Error],
+}
+
+// A connection named `id`, which the caller keeps distinct between the
+// connections whose request ids it mixes.
+pub fn connection_new(id: u64, limits: ConnectionLimits) -> Connection eff [Fail[ConnectionError]] {
+    if !connection_limits_valid(
+        limits.max_in_flight,
+        limits.max_outbound_bytes,
+        limits.response.max_total_bytes,
+    ) {
+        Fail::raise(ConnectionError::ConnectionLimitsInvalid);
+    }
+    let decoder = handle Fail[Error] in {
+        decoder_new(limits.request)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ConnectionError::ConnectionDecoder(error)),
+    };
+    let core = connection_core_new(
+        id,
+        limits.max_in_flight,
+        limits.max_outbound_bytes,
+        limits.response.max_total_bytes,
+    );
+    Connection {
+        core,
+        id,
+        limits,
+        decoder,
+        ready: records_new(),
+        wire: records_new(),
+        wire_head: 0,
+        failure: Option::None,
+        abandoned: records_new(),
+    }
+}
+
+// Take the prefix of `bytes` that fits the input queue and answer its length.
+// The caller keeps the rest: 0 of a non-empty input is backpressure. Once no
+// more requests can be issued, input is counted and discarded.
+pub fn connection_receive(
+    inout c.{
+        core.discarded_input,
+        core.input_ended,
+        core.stop_issuing,
+        decoder,
+        limits.request.max_buffered_bytes
+    }: Connection,
+    in bytes: Slice[u8],
+) -> Result[u64, ConnectionError] {
+    let buffered = decoder_buffered(in c.decoder);
+    let intake = connection_core_intake(
+        inout c.core,
+        buffered,
+        c.limits.request.max_buffered_bytes,
+        bytes.len(),
+    );
+    match intake {
+        Intake::Ended => Result::Err(ConnectionError::ConnectionInputEnded),
+        Intake::Discard => Result::Ok(bytes.len()),
+        Intake::Accept(accepted) => match decoder_push(inout c.decoder, in bytes[0..accepted]) {
+            Option::Some(error) => Result::Err(ConnectionError::ConnectionDecoder(error)),
+            Option::None => Result::Ok(accepted),
+        },
+    }
+}
+
+// The peer sent its last byte. Complete queued requests can still be issued.
+pub fn connection_end_input(inout c.{core.input_ended, decoder.core.ended}: Connection) {
+    connection_core_end_input(inout c.core);
+    decoder_end_input(inout c.decoder);
+}
+
+// The status response and close that a refused request earns, if it has one.
+fn error_response(error: Error, limits: ResponseLimits) -> Encoded {
+    let status = decoder_error_status(error);
+    let empty = ChunkSeq::new[u8]();
+    let response = response_new(status, in empty.as_slice());
+    response_encode(in response, ResponseContext::Ordinary, true, limits)
+}
+
+fn apply(inout c.{abandoned, ready, wire}: Connection, in plan: Slice[Action]) {
+    for i in 0..plan.len() {
+        match plan.try_get(i) {
+            Option::Some(action) => apply_one(inout c, action),
+            Option::None => (),
+        }
+    }
+}
+
+// Remove the ready response of `sequence`, answering whether there was one.
+fn take_ready(inout c.{ready}: Connection, sequence: u64, inout bytes: ChunkSeq[u8]) -> bool {
+    match records_find(in c.ready, sequence) {
+        Option::Some(i) => {
+            let held = record_bytes(in c.ready, i);
+            bytes.extend(in held.as_slice());
+            c.ready = records_without(in c.ready, 0, i);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn apply_one(inout c.{abandoned, ready, wire}: Connection, action: Action) {
+    let mut bytes = ChunkSeq::new[u8]();
+    match action {
+        Action::Promote { sequence, id } => {
+            take_ready(inout c, sequence, inout bytes);
+            records_push(inout c.wire, id, sequence, in bytes.as_slice());
+        },
+        Action::Abandon { sequence } => {
+            let present = take_ready(inout c, sequence, inout bytes);
+            records_push(inout c.abandoned, present, sequence, in bytes.as_slice());
+        },
+        Action::Discard { sequence } => {
+            take_ready(inout c, sequence, inout bytes);
+        },
+    }
+}
+
+fn refuse(
+    inout c.{abandoned, core, failure, limits.response, ready, wire}: Connection,
+    error: Error,
+) -> RequestEvent {
+    c.failure = Option::Some(error);
+    let sequence = connection_core_fail(inout c.core);
+    let mut generated = false;
+    let mut length: u64 = 0;
+    if decoder_error_status(error) != 0 {
+        match error_response(error, c.limits.response) {
+            Encoded::EncodedBytes(bytes) => {
+                generated = true;
+                length = bytes.len();
+                records_push(inout c.ready, false, sequence, in bytes.as_slice());
+            },
+            Encoded::EncodeRefused(_) => (),
+        }
+    }
+    let plan = connection_core_record_failure(inout c.core, sequence, generated, length);
+    apply(inout c, in plan.as_slice());
+    RequestEvent::RequestFailed(error)
+}
+
+// Issue at most one request, taking one decoder step. A decoder failure is
+// reported once.
+pub fn connection_poll(
+    inout c.{abandoned, core, decoder, failure, id, limits.response, ready, wire}: Connection
+) -> RequestEvent {
+    match connection_core_poll(inout c.core) {
+        Gate::GateFailed => match c.failure {
+            Option::Some(error) => RequestEvent::RequestFailed(error),
+            Option::None => RequestEvent::RequestNoMore,
+        },
+        Gate::NoMore => RequestEvent::RequestNoMore,
+        Gate::Backpressure => RequestEvent::RequestBlocked,
+        Gate::Decode => match decoder_next(inout c.decoder) {
+            NextRequest::RequestDecoded(request) => {
+                let sequence = connection_core_issue(
+                    inout c.core,
+                    request.head.is_head,
+                    request.head.close,
+                );
+                RequestEvent::RequestIssued(
+                    Inbound { id: RequestId { connection: c.id, sequence }, request },
+                )
+            },
+            NextRequest::RequestPending => if connection_core_idle(inout c.core) {
+                RequestEvent::RequestNoMore
+            } else {
+                RequestEvent::RequestNeedInput
+            },
+            NextRequest::RequestRefused(error) => refuse(inout c, error),
+        },
+    }
+}
+
+// Answer request `id`. On a refusal the wire queue is unchanged and the
+// caller still has its response.
+pub fn connection_submit(
+    inout c.{abandoned, core, limits.response, ready, wire}: Connection,
+    id: RequestId,
+    in response: Response,
+) -> Option[SubmitError] {
+    match connection_core_check(in c.core, id.connection, id.sequence) {
+        Check::Refuse(refusal) => Option::Some(SubmitError::SubmitRefused(refusal)),
+        Check::Accept { head, close } => {
+            let context = if head {
+                ResponseContext::Head
+            } else {
+                ResponseContext::Ordinary
+            };
+            let closing = response.close || close;
+            match response_encode(in response, context, closing, c.limits.response) {
+                Encoded::EncodeRefused(refused) =>
+                    Option::Some(SubmitError::SubmitUnencodable(refused)),
+                Encoded::EncodedBytes(bytes) => {
+                    let length = bytes.len();
+                    if !connection_core_fits(in c.core, id.sequence, length) {
+                        return Option::Some(SubmitError::SubmitOverBudget);
+                    }
+                    records_push(inout c.ready, true, id.sequence, in bytes.as_slice());
+                    let plan = connection_core_submit(inout c.core, id.sequence, length, closing);
+                    apply(inout c, in plan.as_slice());
+                    Option::None
+                },
+            }
+        },
+    }
+}
+
+// The unwritten remainder of the front response; empty if none.
+pub fn connection_pending_output(in c: Connection) -> ChunkSeq[u8] {
+    let mut pending = ChunkSeq::new[u8]();
+    if c.wire_head < records_len(in c.wire) {
+        let front = record_bytes(in c.wire, c.wire_head);
+        let cursor = c.core.cursor;
+        let end = front.len();
+        if cursor <= end {
+            pending.extend(in front[cursor..end]);
+        }
+    }
+    pending
+}
+
+// The unwritten bytes already in wire order.
+pub fn connection_pending_len(in c: Connection) -> u64 {
+    let mut total: u64 = 0;
+    for i in c.wire_head..records_len(in c.wire) {
+        let record = record_at(in c.wire, i);
+        total = total +% (record.hi -% record.lo);
+    }
+    total -% c.core.cursor
+}
+
+// The transport took `written` bytes of the pending output. An overrun
+// changes nothing.
+pub fn connection_advance(
+    inout c.{core, wire, wire_head}: Connection,
+    written: u64,
+) -> Option[ConnectionError] {
+    match connection_core_advance(inout c.core, written) {
+        Advance::Overrun { pending, advanced } =>
+            Option::Some(ConnectionError::ConnectionOverrun { pending, advanced }),
+        Advance::Advanced { popped } => {
+            if popped {
+                c.wire_head = c.wire_head +% 1;
+                let queued = records_len(in c.wire) -% c.wire_head;
+                if queued == 0 {
+                    c.wire = records_new();
+                    c.wire_head = 0;
+                } else if c.wire_head >= MIN_COMPACT_PREFIX && c.wire_head >= queued {
+                    c.wire = records_without(in c.wire, c.wire_head, records_len(in c.wire));
+                    c.wire_head = 0;
+                }
+            }
+            Option::None
+        },
+    }
+}
+
+// The responses that an earlier closing response cut off since the last call.
+pub fn connection_take_abandoned(inout c.{abandoned}: Connection) -> Records {
+    let taken = records_without(in c.abandoned, 0, records_len(in c.abandoned));
+    c.abandoned = records_new();
+    taken
+}
+
+pub fn connection_state(in c: Connection) -> ConnectionState {
+    connection_core_state(in c.core)
+}
+
+pub fn connection_in_flight(in c: Connection) -> u64 {
+    c.core.slots.len()
+}
+
+pub fn connection_retained_bytes(in c: Connection) -> u64 {
+    c.core.retained
+}
+
+pub fn connection_buffered_input(in c: Connection) -> u64 {
+    decoder_buffered(in c.decoder)
+}
+
+pub fn connection_failure(in c: Connection) -> Option[Error] {
+    c.failure
+}
+
+// End the connection, handing back everything it still holds.
+pub fn connection_shutdown(sink c: Connection) -> Shutdown {
+    let mut blocked = records_new();
+    let mut unsent = records_without(in c.wire, c.wire_head, records_len(in c.wire));
+    let mut awaiting: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let owners = connection_core_owners(in c.core);
+    for i in 0..owners.len() {
+        match owners.try_get(i) {
+            Option::Some(owner) => match owner {
+                Owner::Blocked(sequence) => match records_find(in c.ready, sequence) {
+                    Option::Some(at) => {
+                        let bytes = record_bytes(in c.ready, at);
+                        records_push(inout blocked, true, sequence, in bytes.as_slice());
+                    },
+                    Option::None => (),
+                },
+                Owner::Awaiting(sequence) => awaiting.push(sequence),
+                Owner::Unsent(sequence) => match records_find(in c.ready, sequence) {
+                    Option::Some(at) => {
+                        let bytes = record_bytes(in c.ready, at);
+                        records_push(inout unsent, false, sequence, in bytes.as_slice());
+                    },
+                    Option::None => (),
+                },
+            },
+            Option::None => (),
+        }
+    }
+    Shutdown {
+        unsent,
+        written: c.core.cursor,
+        blocked,
+        awaiting,
+        abandoned: records_without(in c.abandoned, 0, records_len(in c.abandoned)),
+        unprocessed_input: decoder_queued(in c.decoder),
+        discarded_input: c.core.discarded_input,
+        failure: c.failure,
+    }
+}

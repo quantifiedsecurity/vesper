@@ -1,0 +1,373 @@
+// The live checks of the watched activation: each collection names the stack
+// pages written since the one before, alone for its own fiber.
+use @vesper/chrono-activation::{
+    ANSWER_VALUE,
+    ActivationPlacement,
+    ImageSeal,
+    activation_checkpoint,
+    fiber_stack_base,
+    fiber_stack_top,
+    image_seal_new,
+};
+use @vesper/chrono-activation-watch::{
+    WatchedActivation,
+    WatchedRestored,
+    WatchedStep,
+    watched_dirty_pages,
+    watched_discard,
+    watched_restore,
+    watched_restore_image,
+    watched_resume,
+    watched_start,
+};
+use @vesper/chrono::checkpoint::ActivationCheckpoint;
+use @vesper/fiber-abi::{
+    Fibers,
+    entry_park,
+    entry_set_result,
+    evidence_new,
+    fiber_create,
+    fiber_destroy,
+    fiber_free_fixed_base,
+    fibers_new,
+};
+
+const STDOUT: i32 = 1;
+const PASSED: Str = "watched activation checkpoint checks passed\n";
+const SKIP: u64 = 77;
+
+const EFFECT_ASYNC: u32 = 2;
+const EFFECT_NET: u32 = 3;
+const YIELD_DEPTH: u32 = 0;
+const READ_DEPTH: u32 = 1;
+const OP_YIELD: u64 = 2;
+const OP_READ: u64 = 3;
+// No handler sits at this depth.
+const WRONG_DEPTH: u32 = 2;
+
+const SEED: u64 = 17;
+const ANSWER: u64 = 8;
+const FRAME_BYTES: u64 = 16;
+const STACK_DEFAULT: u64 = 0;
+const FLOATING: u64 = 0;
+
+// Yield, read, and report the seed plus both answers.
+fn entry(ctx: u64, seed: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let first = entry_park(ctx, widen_u64(YIELD_DEPTH), OP_YIELD, 0, 0);
+    if first != 0 {
+        return 1;
+    }
+    let second = entry_park(ctx, widen_u64(READ_DEPTH), OP_READ, 0, 0);
+    if second != 0 {
+        return 1;
+    }
+    entry_set_result(ctx, seed +% ANSWER);
+    0
+}
+
+// The evidence vector's effects, outermost first.
+fn effect_numbers() -> ChunkSeq[u32] {
+    let mut effects = ChunkSeq::new[u32]();
+    effects.push(EFFECT_ASYNC);
+    effects.push(EFFECT_NET);
+    effects
+}
+
+fn evidence(inout fibers: Fibers) -> u64 eff [Ffi[FiberSys]] {
+    let effects = effect_numbers();
+    evidence_new(inout fibers, in effects.as_slice())
+}
+
+fn spawn(inout fibers: Fibers, evidence: u64, base: u64) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    fiber_create(
+        inout fibers,
+        CheckSys::address_of(entry),
+        SEED,
+        evidence,
+        STACK_DEFAULT,
+        FRAME_BYTES,
+        base,
+    )
+}
+
+fn parked(inout fibers: Fibers, sink step: WatchedStep) -> Result[WatchedActivation, u64]
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    match step {
+        WatchedStep::WatchedParked(activation) => Result::Ok(activation),
+        WatchedStep::WatchedExited(exit) => Result::Err(exit.status +% 1),
+        WatchedStep::WatchedRejected(activation) => {
+            watched_discard(inout fibers, sink activation);
+            Result::Err(1)
+        },
+    }
+}
+
+fn started(inout fibers: Fibers, fiber: u64) -> Result[WatchedActivation, u64]
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    match watched_start(inout fibers, fiber) {
+        Result::Ok(step) => parked(inout fibers, sink step),
+        Result::Err(_) => Result::Err(1),
+    }
+}
+
+// The number of pages collected, or `NONE` when the collection fails.
+const NONE: u64 = 0xffffffffffffffff;
+
+fn collected(in activation: WatchedActivation) -> u64 eff [Ffi[WatchSys]] {
+    match watched_dirty_pages(in activation) {
+        Result::Ok(pages) => pages.len(),
+        Result::Err(_) => NONE,
+    }
+}
+
+// Every page is one of the stack's `pages`, and the top one is among them.
+fn first_epoch(in activation: WatchedActivation, pages: u64) -> bool eff [Ffi[WatchSys]] {
+    match watched_dirty_pages(in activation) {
+        Result::Ok(dirty) => {
+            let mut top = false;
+            for i in 0..dirty.len() {
+                let page = dirty.try_get(i).unwrap_or(pages);
+                if page >= pages {
+                    return false;
+                }
+                if page +% 1 == pages {
+                    top = true;
+                }
+            }
+            top
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Answer the last park: the result, or 0 when the fiber did not complete.
+fn answered(inout fibers: Fibers, sink activation: WatchedActivation) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    match watched_resume(inout fibers, sink activation, ANSWER_VALUE, 0, READ_DEPTH) {
+        WatchedStep::WatchedExited(exit) => exit.result,
+        WatchedStep::WatchedParked(more) => {
+            watched_discard(inout fibers, sink more);
+            0
+        },
+        WatchedStep::WatchedRejected(same) => {
+            watched_discard(inout fibers, sink same);
+            0
+        },
+    }
+}
+
+fn past_yield(
+    inout fibers: Fibers,
+    sink activation: WatchedActivation,
+) -> Result[WatchedActivation, u64] eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let step = watched_resume(inout fibers, sink activation, ANSWER_VALUE, 0, YIELD_DEPTH);
+    parked(inout fibers, sink step)
+}
+
+// Two activations, watched apart. A rejected answer keeps the registration.
+fn epochs(inout fibers: Fibers, evidence: u64, pages: u64) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let fiber_1 = spawn(inout fibers, evidence, FLOATING);
+    let first = match started(inout fibers, fiber_1) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 1,
+    };
+    let fiber_2 = spawn(inout fibers, evidence, FLOATING);
+    let other = match started(inout fibers, fiber_2) {
+        Result::Ok(a) => a,
+        Result::Err(_) => {
+            watched_discard(inout fibers, sink first);
+            return 2;
+        },
+    };
+    let status = if collected(in first) == NONE { SKIP } else { 0 };
+    if status != 0 {
+        // Without tracking both report the error, never a clean epoch.
+        let both = collected(in other) == NONE;
+        watched_discard(inout fibers, sink first);
+        watched_discard(inout fibers, sink other);
+        return if both { status } else { 3 };
+    }
+    watched_discard(inout fibers, sink first);
+    let fiber_3 = spawn(inout fibers, evidence, FLOATING);
+    let again = match started(inout fibers, fiber_3) {
+        Result::Ok(a) => a,
+        Result::Err(_) => {
+            watched_discard(inout fibers, sink other);
+            return 4;
+        },
+    };
+    apart(inout fibers, sink again, sink other, pages)
+}
+
+fn apart(
+    inout fibers: Fibers,
+    sink first: WatchedActivation,
+    sink other: WatchedActivation,
+    pages: u64,
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let initial = first_epoch(in first, pages)
+        && collected(in first) == 0
+        && collected(in other) != 0;
+    let kept = match watched_resume(inout fibers, sink first, ANSWER_VALUE, 0, WRONG_DEPTH) {
+        WatchedStep::WatchedRejected(same) => same,
+        WatchedStep::WatchedParked(more) => {
+            watched_discard(inout fibers, sink more);
+            watched_discard(inout fibers, sink other);
+            return 10;
+        },
+        WatchedStep::WatchedExited(_) => {
+            watched_discard(inout fibers, sink other);
+            return 10;
+        },
+    };
+    let unchanged = collected(in kept) == 0;
+    let next = match past_yield(inout fibers, sink kept) {
+        Result::Ok(a) => a,
+        Result::Err(_) => {
+            watched_discard(inout fibers, sink other);
+            return 11;
+        },
+    };
+    let resumed = collected(in next) != 0 && collected(in other) == 0;
+    let result = answered(inout fibers, sink next);
+    let second = match past_yield(inout fibers, sink other) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 12,
+    };
+    let other_resumed = collected(in second) != 0;
+    if answered(inout fibers, sink second) != result || result != SEED +% ANSWER {
+        return 13;
+    }
+    if !initial {
+        return 14;
+    }
+    if !unchanged {
+        return 15;
+    }
+    if !resumed || !other_resumed {
+        return 16;
+    }
+    0
+}
+
+fn image_epoch(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    in checkpoint: ActivationCheckpoint,
+    template: u64,
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let restored = match watched_restore_image(inout fibers, in seal, in checkpoint, template) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 20,
+    };
+    let clean = collected(in restored) == 0;
+    let next = match past_yield(inout fibers, sink restored) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 21,
+    };
+    let dirty = collected(in next) != 0;
+    if answered(inout fibers, sink next) != SEED +% ANSWER {
+        return 22;
+    }
+    if !clean || !dirty {
+        return 23;
+    }
+    0
+}
+
+fn replay_epoch(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    in checkpoint: ActivationCheckpoint,
+    fiber: u64,
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    match watched_restore(
+        inout fibers,
+        in seal,
+        in checkpoint,
+        fiber,
+        ActivationPlacement::ActivationReexecuted,
+    ) {
+        Result::Ok(restored) => {
+            let WatchedRestored { watched, stack_displacement: _ } = restored;
+            let dirty = collected(in watched) != 0;
+            let quiet = collected(in watched) == 0;
+            let next = match past_yield(inout fibers, sink watched) {
+                Result::Ok(a) => a,
+                Result::Err(_) => return 30,
+            };
+            if answered(inout fibers, sink next) != SEED +% ANSWER {
+                return 31;
+            }
+            if !dirty || !quiet {
+                return 32;
+            }
+            0
+        },
+        Result::Err(_) => 33,
+    }
+}
+
+// Restores are watched too: a replay dirties its stack, an image does not.
+fn restores(inout fibers: Fibers, in seal: ImageSeal, evidence: u64) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let base = fiber_free_fixed_base(inout fibers, STACK_DEFAULT);
+    let fiber_4 = spawn(inout fibers, evidence, base);
+    let live = match started(inout fibers, fiber_4) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 40,
+    };
+    let taken = activation_checkpoint(in fibers, in seal, in live.activation);
+    watched_discard(inout fibers, sink live);
+    let checkpoint = match taken {
+        Result::Ok(c) => c,
+        Result::Err(_) => return 41,
+    };
+    let fiber_5 = spawn(inout fibers, evidence, base);
+    let status = image_epoch(inout fibers, in seal, in checkpoint, fiber_5);
+    if status != 0 {
+        return status;
+    }
+    let fiber_6 = spawn(inout fibers, evidence, FLOATING);
+    replay_epoch(inout fibers, in seal, in checkpoint, fiber_6)
+}
+
+fn run(inout fibers: Fibers, in seal: ImageSeal) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let page = wrapping_u64(widen_i64(CheckSys::getpagesize()));
+    let vector = evidence(inout fibers);
+    let probe = spawn(inout fibers, vector, FLOATING);
+    let base = fiber_stack_base(in fibers, probe);
+    let top = fiber_stack_top(in fibers, probe);
+    let _ = fiber_destroy(inout fibers, probe);
+    let status = epochs(
+        inout fibers,
+        vector,
+        wrapping_shr_u64(top -% base, trailing_zeros_u64(page)),
+    );
+    if status != 0 {
+        return status;
+    }
+    restores(inout fibers, in seal, vector)
+}
+
+fn main() -> i64
+    eff [Ffi[ActivationSys], Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch], Ffi[WatchSys]] {
+    let seal = match image_seal_new() {
+        Result::Ok(found) => found,
+        Result::Err(_) => return 90,
+    };
+    let mut fibers = fibers_new();
+    let status = run(inout fibers, in seal);
+    if status != 0 {
+        return wrapping_i64(status);
+    }
+    let (written, _) = CheckSys::write(STDOUT, in PASSED.as_bytes());
+    if written == wrapping_i64(PASSED.len()) {
+        0
+    } else {
+        99
+    }
+}

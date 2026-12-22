@@ -1,0 +1,473 @@
+diff --git a/crates/vesper-fiber-abi/tests/record_runtime.rs b/crates/vesper-fiber-abi/tests/record_runtime.rs
+new file mode 100644
+index 000000000..601a42e05
+--- /dev/null
++++ b/crates/vesper-fiber-abi/tests/record_runtime.rs
+@@ -0,0 +1,467 @@
++//! Records scripted runs of the native runtime for the Vesper replay in
++//! tests/executable/pulse-native. The replay generates the same scripts from
++//! the same seeds and compares what it observes.
++#![cfg(vesper_direct_fibers)]
++use std::cell::RefCell;
++use std::fmt::Write as _;
++use std::fs::File;
++use std::io;
++use std::rc::Rc;
++use std::task::Poll;
++use vesper_fiber_abi::abi::{FiberContext, exit};
++use vesper_fiber_abi::c_api::*;
++use vesper_fiber_abi::escrow::{PulseWorkerShard, ReapStep, ReapToken};
++use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector, Installation};
++use vesper_fiber_abi::pulse::{CancelPoint, Incomplete, NativeRuntime, NativeTask};
++use vesper_fiber_abi::{Fiber, FiberConfig};
++use vesper_pulse::io_driver::Request;
++use vesper_pulse::scheduler::{Driver, Finished, PollError};
++
++const SESSIONS: u64 = 700;
++const FRAME: u64 = 32;
++const MAX_TASKS: usize = 8;
++const EAGER_BUDGET: usize = 10_000;
++
++struct Rng(u64);
++
++impl Rng {
++    fn new(seed: u64) -> Self {
++        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
++    }
++    fn next(&mut self) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        self.0
++    }
++    fn below(&mut self, n: u64) -> u64 {
++        self.next() % n
++    }
++}
++
++thread_local! {
++    static LOG: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
++    static IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
++    static REAPS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
++}
++
++fn log_reap(values: &[u64]) {
++    REAPS.with(|l| l.borrow_mut().extend_from_slice(values));
++}
++
++fn log(values: &[u64]) {
++    LOG.with(|l| l.borrow_mut().extend_from_slice(values));
++}
++
++fn index_of(id: u64) -> u64 {
++    IDS.with(|ids| ids.borrow().iter().position(|&x| x == id).unwrap() as u64)
++}
++
++const O_POLL: u64 = 1;
++const O_SUBMIT: u64 = 2;
++const O_CANCEL_ALL: u64 = 3;
++const O_REAP: u64 = 4;
++const O_TICK: u64 = 5;
++const O_SPAWN: u64 = 6;
++const O_REFUSED: u64 = 7;
++const O_TICKET: u64 = 8;
++const O_CANCEL: u64 = 9;
++const O_DRAIN: u64 = 10;
++const O_DONE: u64 = 11;
++const O_FAILURE: u64 = 12;
++const O_RECORD: u64 = 13;
++const O_END: u64 = 14;
++
++/// A fiber that runs the program in its argument: three bits an operation.
++unsafe extern "C" fn program(ctx: *mut FiberContext, arg: u64) -> u64 {
++    // SAFETY: `ctx` is this fiber's own and every buffer is local.
++    unsafe {
++        let mut rest = arg & ((1 << 60) - 1);
++        let behavior = arg >> 60;
++        let mut h: u64 = 0;
++        let mix = |h: u64, x: u64| h.wrapping_mul(31).wrapping_add(x);
++        loop {
++            let d = rest & 7;
++            rest >>= 3;
++            let (op, len, at) = match d {
++                1 => (2, 0, 0),
++                2 => (3, 4, 8),
++                3 => (3, 5000, 0),
++                4 => (3, 8, FRAME - 4),
++                5 => (9, 0, 0),
++                _ => {
++                    vesper_fiber_entry_set_result(ctx, h);
++                    if d == 0 {
++                        let bytes = h.to_le_bytes();
++                        vesper_fiber_entry_data_write(ctx, 0, bytes.as_ptr(), 8);
++                        return exit::COMPLETE;
++                    }
++                    return if d == 6 { exit::FAILED } else { exit::ABI_VIOLATION };
++                }
++            };
++            let kind = vesper_fiber_entry_park(ctx, 0, op, len, at);
++            let value = vesper_fiber_entry_resume_value(ctx);
++            if kind == RESUME_VALUE {
++                h = mix(h, value + 1);
++                if d == 2 {
++                    for i in 0..value.min(4) {
++                        let mut byte = [0u8; 1];
++                        vesper_fiber_entry_data_read(ctx, 8 + i, byte.as_mut_ptr(), 1);
++                        h = mix(h, u64::from(byte[0]));
++                    }
++                }
++            } else if kind == RESUME_ERROR {
++                h = mix(h, 1000 + value);
++            } else if kind == RESUME_CANCELLED {
++                if behavior == 3 {
++                    h = mix(h, 2);
++                    continue;
++                }
++                if behavior != 0 {
++                    let (op, len, at) = if behavior == 1 { (2, 0, 0) } else { (3, 4, 8) };
++                    let again = vesper_fiber_entry_park(ctx, 0, op, len, at);
++                    let value = vesper_fiber_entry_resume_value(ctx);
++                    h = mix(mix(h, again), value);
++                }
++                vesper_fiber_entry_set_result(ctx, h);
++                return exit::CANCELLED;
++            } else {
++                return exit::ABI_VIOLATION;
++            }
++        }
++    }
++}
++
++struct Fixture {
++    rng: Rng,
++    queued: Vec<Request<NativeTask>>,
++    cancelled: bool,
++    eager: Rc<std::cell::Cell<bool>>,
++}
++
++impl Driver<NativeTask> for Fixture {
++    fn submit(
++        &mut self,
++        request: Request<NativeTask>,
++    ) -> Result<(), (io::Error, Request<NativeTask>)> {
++        let task = index_of(request.continuation.fiber_id());
++        let refused = if !self.eager.get() && self.rng.below(8) == 0 { 11 } else { 0 };
++        log(&[O_SUBMIT, task, request.offset, request.buffer.len() as u64, refused]);
++        if refused != 0 {
++            return Err((io::Error::from_raw_os_error(refused as i32), request));
++        }
++        self.queued.push(request);
++        Ok(())
++    }
++    fn poll(&mut self, wait: bool) -> Result<Vec<Finished<NativeTask>>, PollError<NativeTask>> {
++        log(&[O_POLL, u64::from(wait)]);
++        let eager = self.eager.get();
++        let mut done = vec![];
++        if eager || self.rng.below(3) != 0 {
++            let count = if eager || self.queued.is_empty() {
++                self.queued.len() as u64
++            } else {
++                1 + self.rng.below(self.queued.len() as u64)
++            };
++            for _ in 0..count {
++                let pick = self.rng.below(self.queued.len() as u64) as usize;
++                let mut request = self.queued.remove(pick);
++                let task = index_of(request.continuation.fiber_id());
++                let want = request.buffer.len() as u64;
++                let result = if self.cancelled && self.rng.below(3) != 0 {
++                    Err(io::Error::from_raw_os_error(125))
++                } else {
++                    match self.rng.below(10) {
++                        0 => Err(io::Error::from_raw_os_error(5)),
++                        1 => Ok(want as usize + 1),
++                        _ => {
++                            let n = self.rng.below(want + 1) as usize;
++                            for (i, byte) in request.buffer[..n].iter_mut().enumerate() {
++                                *byte = (request.offset + i as u64 + 7 * task) as u8;
++                            }
++                            Ok(n)
++                        }
++                    }
++                };
++                done.push(Finished { request, result });
++            }
++        }
++        if !eager && self.rng.below(15) == 0 {
++            return Err(PollError { error: io::Error::from_raw_os_error(5), completed: done });
++        }
++        Ok(done)
++    }
++    fn pending(&self) -> usize {
++        self.queued.len()
++    }
++    fn cancel_all(&mut self) -> io::Result<()> {
++        let errno = if !self.eager.get() && self.rng.below(3) == 0 { 5 } else { 0 };
++        log(&[O_CANCEL_ALL, errno]);
++        if errno != 0 {
++            return Err(io::Error::from_raw_os_error(errno as i32));
++        }
++        self.cancelled = true;
++        Ok(())
++    }
++}
++
++fn counting(bytes: &mut [u8], argument: u64) -> Poll<()> {
++    bytes[0] = bytes[0].wrapping_add(1);
++    let done = bytes[0] >= bytes[1];
++    log_reap(&[O_REAP, 1, argument, u64::from(bytes[0])]);
++    if done { Poll::Ready(()) } else { Poll::Pending }
++}
++
++fn immediate(bytes: &mut [u8], argument: u64) -> Poll<()> {
++    let before = bytes[0];
++    bytes[0] = argument as u8;
++    log_reap(&[O_REAP, 2, argument, u64::from(before)]);
++    Poll::Ready(())
++}
++
++struct Session {
++    rng: Rng,
++    evidence: Rc<EvidenceVector>,
++    with_escrow: bool,
++    tickets: u64,
++    tokens: Vec<ReapToken>,
++}
++
++impl Session {
++    fn spawn(&mut self, runtime: &mut NativeRuntime<Fixture>) {
++        let rng = &mut self.rng;
++        let digits = 1 + rng.below(8);
++        let mut arg = 0;
++        for i in 0..digits {
++            arg |= rng.below(8) << (3 * i);
++        }
++        arg |= rng.below(4) << 60;
++        let file = match rng.below(4) {
++            0 => None,
++            1 => Some(File::open("/dev/null").unwrap()),
++            _ => Some(File::open("/proc/self/exe").unwrap()),
++        };
++        let kind = rng.below(4);
++        let config = FiberConfig {
++            data_bytes: FRAME as usize,
++            ..Default::default()
++        };
++        // SAFETY: the static entry follows the fiber ABI.
++        let fiber = unsafe {
++            Fiber::new(program, arg, self.evidence.clone(), Rc::new(()), config).unwrap()
++        };
++        let index = IDS.with(|ids| ids.borrow().len() as u64);
++        let id = fiber.id();
++        if kind == 3 && self.with_escrow {
++            let step = 1 + self.rng.below(2);
++            let goal = self.rng.below(4) as u8;
++            let run: ReapStep = if step == 1 { counting } else { immediate };
++            let mut owner = Some((fiber, file));
++            IDS.with(|ids| ids.borrow_mut().push(id));
++            match runtime.spawn_with_escrow_batch(
++                &mut owner,
++                self.tickets as usize,
++                run,
++                |_, payload| {
++                    payload[0] = 0;
++                    payload[1] = goal;
++                },
++            ) {
++                Some((_, token)) => {
++                    self.tokens.push(token);
++                    log(&[O_SPAWN, index, kind]);
++                }
++                None => {
++                    IDS.with(|ids| ids.borrow_mut().pop());
++                    log(&[O_REFUSED, index]);
++                }
++            }
++            return;
++        }
++        IDS.with(|ids| ids.borrow_mut().push(id));
++        log(&[O_SPAWN, index, kind]);
++        match kind {
++            1 => {
++                runtime.spawn_fallible(fiber, file);
++            }
++            2 => {
++                runtime.scheduler().spawn(NativeTask::new(fiber, file));
++            }
++            _ => {
++                runtime.spawn(fiber, file);
++            }
++        }
++    }
++}
++
++fn log_incomplete(reason: &Incomplete) {
++    let list = |code: u64, ids: &[u64]| {
++        log(&[O_DRAIN, code, ids.len() as u64]);
++        for &id in ids {
++            log(&[index_of(id)]);
++        }
++    };
++    match reason {
++        Incomplete::BudgetExhausted { pending } => list(1, pending),
++        Incomplete::Driver(e) => log(&[O_DRAIN, 2, e.raw_os_error().unwrap() as u64]),
++        Incomplete::Retained { fiber_ids } => list(3, fiber_ids),
++        Incomplete::Stalled { pending } => list(4, pending),
++        Incomplete::Lost { fiber_ids } => list(5, fiber_ids),
++    }
++}
++
++/// `native fiber {id} failed with code {r}` or `... violated the ABI (status
++/// {s})` as `(task, kind, code)`.
++fn failure(text: &str) -> [u64; 3] {
++    let words: Vec<&str> = text.split(' ').collect();
++    let id: u64 = words[2].parse().unwrap();
++    let last: u64 = words.last().unwrap().trim_end_matches(')').parse().unwrap();
++    let kind = if text.contains("failed with code") { 1 } else { 2 };
++    assert!(kind == 1 || text.contains("violated the ABI"), "{text}");
++    [index_of(id), kind, last]
++}
++
++fn finish(drained: vesper_fiber_abi::pulse::Drained<Fixture>) {
++    log(&[O_DRAIN, 0]);
++    for done in &drained.completed {
++        log(&[O_DONE, done.status, done.result, done.data.len() as u64]);
++        for &byte in &done.data {
++            log(&[u64::from(byte)]);
++        }
++    }
++    for text in &drained.failures {
++        let [task, kind, code] = failure(text);
++        // The unscoped scheduler and the runtime share one failure list.
++        log(&[O_FAILURE, task, kind, code]);
++    }
++    for r in &drained.records {
++        let point = match r.cancelled {
++            None => 0,
++            Some(CancelPoint::BeforeStart) => 1,
++            Some(CancelPoint::AfterYield) => 2,
++            Some(CancelPoint::DuringIo) => 3,
++        };
++        log(&[O_RECORD, index_of(r.fiber_id), r.status, r.result, point, r.parks]);
++    }
++    log(&[O_END]);
++}
++
++fn session(seed: u64) {
++    let mut rng = Rng::new(seed);
++    let eager = Rc::new(std::cell::Cell::new(false));
++    let driver = Fixture {
++        rng: Rng::new(seed ^ 0xabcdef),
++        queued: vec![],
++        cancelled: false,
++        eager: eager.clone(),
++    };
++    let with_escrow = rng.below(3) == 0;
++    let (mut fibers, mut tickets) = (0, 0);
++    if with_escrow {
++        fibers = 1 + rng.below(3);
++        tickets = 1 + rng.below(2);
++    }
++    let mut runtime = if with_escrow {
++        let shard =
++            PulseWorkerShard::admit_batch(8, fibers as usize, 8 * fibers as usize, tickets as usize)
++                .unwrap();
++        NativeRuntime::with_escrow(driver, shard)
++    } else {
++        NativeRuntime::new(driver)
++    };
++    let evidence = Rc::new(
++        EvidenceVector::install(&mut EvidenceRegistry::new(), &[Installation::parking(7)]).unwrap(),
++    );
++    let initial = 1 + rng.below(4);
++    let mut s = Session { rng, evidence, with_escrow, tickets, tokens: vec![] };
++    for _ in 0..initial {
++        s.spawn(&mut runtime);
++    }
++    let steps = 5 + s.rng.below(40);
++    let mut spawned = initial as usize;
++    for _ in 0..steps {
++        let action = s.rng.below(12);
++        if action == 0 {
++            let errno = runtime.cancel().err().map_or(0, |e| e.raw_os_error().unwrap() as u64);
++            log(&[O_CANCEL, errno]);
++        } else if action == 1 && spawned < MAX_TASKS {
++            spawned += 1;
++            s.spawn(&mut runtime);
++        } else if action == 2 && !s.tokens.is_empty() {
++            let i = s.rng.below(s.tokens.len() as u64) as usize;
++            let index = s.rng.below(s.tickets + 1);
++            let result = s.rng.below(100);
++            let ok = s.tokens[i].complete_at(index as usize, result);
++            log(&[O_TICKET, u64::from(ok)]);
++        } else {
++            let wait = s.rng.below(2) == 1;
++            let (ok, value) = match runtime.tick(wait) {
++                Ok(ran) => (1, u64::from(ran)),
++                Err(e) => (0, e.raw_os_error().unwrap() as u64),
++            };
++            log(&[
++                O_TICK,
++                ok,
++                value,
++                runtime.pending_reapers() as u64,
++                runtime.live().len() as u64,
++            ]);
++        }
++    }
++    let budget = s.rng.below(6) as usize;
++    let shutdown = s.rng.below(3) == 0;
++    let first = if shutdown {
++        runtime.shutdown(budget, false)
++    } else {
++        runtime.drain(budget, false)
++    };
++    let mut runtime = match first {
++        Ok(drained) => return finish(drained),
++        Err(incomplete) => {
++            log_incomplete(&incomplete.reason);
++            incomplete.runtime
++        }
++    };
++    for token in &s.tokens {
++        for index in 0..s.tickets {
++            let ok = token.complete_at(index as usize, index);
++            log(&[O_TICKET, u64::from(ok)]);
++        }
++    }
++    eager.set(true);
++    for _ in 0..4 {
++        match runtime.drain(EAGER_BUDGET, true) {
++            Ok(drained) => return finish(drained),
++            Err(incomplete) => {
++                log_incomplete(&incomplete.reason);
++                runtime = incomplete.runtime;
++            }
++        }
++    }
++    panic!("session {seed} never drained");
++}
++
++#[test]
++fn record_runtime() {
++    let Ok(path) = std::env::var("RUNTIME_OUT") else {
++        return;
++    };
++    let mut out = String::new();
++    for seed in 1..=SESSIONS {
++        LOG.with(|l| l.borrow_mut().clear());
++        IDS.with(|i| i.borrow_mut().clear());
++        session(seed);
++        // Compensation steps are compared on their own: the replay's reaper
++        // and driver do not share a log.
++        let reaps = REAPS.with(|l| std::mem::take(&mut *l.borrow_mut()));
++        log(&reaps);
++        LOG.with(|l| {
++            for (i, v) in l.borrow().iter().enumerate() {
++                let sep = if i == 0 { "" } else { " " };
++                write!(out, "{sep}{v}").unwrap();
++            }
++        });
++        out.push('\n');
++    }
++    std::fs::write(path, out).unwrap();
++}

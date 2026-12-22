@@ -29,7 +29,7 @@ pub(crate) mod abi {
     /// What `poll_request` does next.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Gate {
-        Failed,
+        GateFailed,
         NoMore,
         Backpressure,
         Decode,
@@ -183,7 +183,7 @@ impl Connection {
     /// Issue at most one request. Performs one bounded decoder step.
     pub fn poll_request(&mut self) -> RequestEvent {
         match self.core.poll() {
-            Gate::Failed => match self.failure {
+            Gate::GateFailed => match self.failure {
                 Some(error) => RequestEvent::Failed(error),
                 None => RequestEvent::NoMoreRequests,
             },

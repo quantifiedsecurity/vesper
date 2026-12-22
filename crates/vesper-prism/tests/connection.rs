@@ -471,11 +471,11 @@ fn encode_errors_and_outbound_limit_return_the_response_and_keep_the_slot() {
         ),
         (
             Response::new(200, Vec::new()).header("Transfer-Encoding", b"chunked"),
-            SubmitErrorKind::Encode(ResponseError::UnsupportedTransferCoding),
+            SubmitErrorKind::Encode(ResponseError::ResponseTransferCoding),
         ),
         (
             Response::new(200, vec![0; 65]),
-            SubmitErrorKind::Encode(ResponseError::BodyLimit),
+            SubmitErrorKind::Encode(ResponseError::ResponseBodyLimit),
         ),
     ] {
         let error = connection

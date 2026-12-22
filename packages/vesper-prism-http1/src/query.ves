@@ -1,0 +1,103 @@
+// The query entries of a decoded target, in wire order. A repeated key is
+// reported rather than resolved to its first or last entry.
+
+use @vesper/prism-target::ParsedTarget;
+
+// The words `ParsedTarget::ends` holds for each query entry: the end of its
+// key and the end of its value.
+const ENTRY_WORDS: u64 = 2;
+// The value end of an entry written without `=`.
+const NO_VALUE: u64 = 18446744073709551615;
+
+pub copy enum QueryLookup {
+    QueryAbsent,
+    QueryAt(u64),
+    QueryRepeated,
+}
+
+pub fn query_len(in target: ParsedTarget) -> u64 {
+    let segments = target.segments;
+    let words = target.ends.len();
+    if words < segments {
+        return 0;
+    }
+    (words -% segments) / ENTRY_WORDS
+}
+
+// The word of `ends` holding the key end of entry `i`.
+fn key_word(in target: ParsedTarget, i: u64) -> u64 {
+    target.segments +% (i *% ENTRY_WORDS)
+}
+
+fn end_at(in target: ParsedTarget, word: u64) -> u64 {
+    target.ends.try_get(word).unwrap_or(0)
+}
+
+// Where the key of entry `i` starts in `bytes`: after the previous entry, or
+// after the last segment.
+fn entry_start(in target: ParsedTarget, i: u64) -> u64 {
+    if i == 0 {
+        let segments = target.segments;
+        if segments == 0 {
+            return 0;
+        }
+        return end_at(in target, segments -% 1);
+    }
+    let value_word = key_word(in target, i) -% 1;
+    let value_end = end_at(in target, value_word);
+    if value_end == NO_VALUE {
+        end_at(in target, value_word -% 1)
+    } else {
+        value_end
+    }
+}
+
+fn copied(in target: ParsedTarget, lo: u64, hi: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if lo <= hi && hi <= target.bytes.len() {
+        bytes.extend(in target.bytes[lo..hi]);
+    }
+    bytes
+}
+
+pub fn query_key(in target: ParsedTarget, i: u64) -> ChunkSeq[u8] {
+    if i >= query_len(in target) {
+        return ChunkSeq::new[u8]();
+    }
+    copied(in target, entry_start(in target, i), end_at(in target, key_word(in target, i)))
+}
+
+// `None` for `?flag`, an empty value for `?flag=`.
+pub fn query_value(in target: ParsedTarget, i: u64) -> Option[ChunkSeq[u8]] {
+    if i >= query_len(in target) {
+        return Option::None;
+    }
+    let word = key_word(in target, i);
+    let value_end = end_at(in target, word +% 1);
+    if value_end == NO_VALUE {
+        return Option::None;
+    }
+    Option::Some(copied(in target, end_at(in target, word), value_end))
+}
+
+// The first entry at or after `from` with the decoded key `key`.
+pub fn query_find(in target: ParsedTarget, in key: Slice[u8], from: u64) -> Option[u64] {
+    for i in from..query_len(in target) {
+        let found = query_key(in target, i);
+        if found.as_slice().eq(in key) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// The single entry for `key`.
+pub fn query_unique(in target: ParsedTarget, in key: Slice[u8]) -> QueryLookup {
+    match query_find(in target, in key, 0) {
+        Option::None => QueryLookup::QueryAbsent,
+        Option::Some(first) => match query_find(in target, in key, first +% 1) {
+            Option::Some(_) => QueryLookup::QueryRepeated,
+            Option::None => QueryLookup::QueryAt(first),
+        },
+    }
+}

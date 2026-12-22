@@ -48,6 +48,7 @@ use self::service::{
     returns_bool,
     same_signature,
     signature_tail,
+    tape_case,
     target,
 };
 use self::source::{MAX_TAPE_LEN, source_strict};
@@ -258,6 +259,30 @@ fn settle(
             runs: 1,
         }
     }
+}
+
+// Whether the options suit a target that draws from a `ChoiceTape`; false,
+// with the error, when one takes a target with scalar parameters.
+fn tape_options(in o: Options, inout error: ChunkSeq[u8]) -> bool {
+    let flag = if o.mpk {
+        "--mpk"
+    } else if o.native_coverage {
+        "--native-coverage"
+    } else if o.native {
+        "--native"
+    } else if o.has_differential {
+        "--differential"
+    } else if o.has_regressions {
+        "--regressions"
+    } else {
+        return true;
+    };
+    error.push(39);
+    put_bytes(inout error, in o.target.as_slice());
+    put(inout error, in "' draws from a ChoiceTape; ");
+    put(inout error, in flag);
+    put(inout error, in " takes a target with scalar parameters");
+    false
 }
 
 // Regenerate the arguments a tape encodes (strict replay).
@@ -590,6 +615,9 @@ fn fuzz_session(
             return setup_failed(in f, inout error);
         },
     };
+    if t.tape && !tape_options(in o, inout error) {
+        return EXIT_FAILED;
+    }
     if o.mpk {
         match carrier_of(in t.result.as_slice()) {
             Option::Some(_) => (),
@@ -706,6 +734,7 @@ fn fuzz_session(
     };
     let plan = Plan {
         mode: Mode::Fuzz,
+        tape: t.tape,
         name: copy_bytes(in o.target.as_slice()),
         carriers: copy_words(in t.carriers.as_slice()),
         native: o.native,
@@ -820,9 +849,26 @@ fn fuzz_session(
     put_bytes(inout r#out, in found.at.as_slice());
     put(inout r#out, in "): ");
     put_bytes(inout r#out, in o.target.as_slice());
-    r#out.push(40);
-    push_call_args(inout r#out, in args.as_slice());
-    put(inout r#out, in ")\nfailure [");
+    if t.tape {
+        let replayed_case = tape_case(
+            inout c,
+            in o.target.as_slice(),
+            in found.tape.as_slice(),
+            0,
+            false,
+            true,
+        );
+        if replayed_case.shown.is_empty() {
+            put(inout r#out, in "()");
+        } else {
+            put_bytes(inout r#out, in replayed_case.shown.as_slice());
+        }
+    } else {
+        r#out.push(40);
+        push_call_args(inout r#out, in args.as_slice());
+        r#out.push(41);
+    }
+    put(inout r#out, in "\nfailure [");
     put_bytes(inout r#out, in found.kind.as_slice());
     put(inout r#out, in "]: ");
     put_bytes(inout r#out, in found.detail.as_slice());
@@ -943,6 +989,12 @@ fn refute_session(
             return setup_failed(in f, inout error);
         },
     };
+    if contract.tape {
+        put(inout error, in "contract '");
+        put_bytes(inout error, in o.target.as_slice());
+        put(inout error, in "' draws from a ChoiceTape; verify --refute takes scalar parameters");
+        return EXIT_FAILED;
+    }
     if !returns_bool(in contract) {
         put(inout error, in "contract '");
         put_bytes(inout error, in o.target.as_slice());
@@ -957,7 +1009,7 @@ fn refute_session(
                 return setup_failed(in f, inout error);
             },
         };
-        if !same_carriers(in p, in contract) || !returns_bool(in p) {
+        if p.tape || !same_carriers(in p, in contract) || !returns_bool(in p) {
             put(inout error, in "precondition '");
             put_bytes(inout error, in o.requires.as_slice());
             put(inout error, in "' must take the contract's parameters and return bool");
@@ -985,6 +1037,7 @@ fn refute_session(
     }
     let plan = Plan {
         mode: Mode::Refute,
+        tape: false,
         name: copy_bytes(in o.target.as_slice()),
         carriers: copy_words(in contract.carriers.as_slice()),
         native: false,

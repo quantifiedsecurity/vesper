@@ -1,33 +1,36 @@
-// The streams over files. `wasmtime-wasi` reads and writes on another thread,
-// so a guest sees a read answer nothing until it has waited on the stream, and
-// a write take no more until it has. These streams keep that shape: a guest
-// takes the same steps, and burns the same fuel, under either host.
+// The streams over files and the three standard streams. `wasmtime-wasi` reads
+// and writes files on another thread, so a guest sees a read answer nothing
+// until it has waited on the stream, and a write take no more until it has.
+// These streams keep that shape: a guest takes the same steps, and burns the
+// same fuel, under either host. Standard input has ended. Standard output and
+// error are kept in memory, and a full one reads as closed.
 use @vesper/wasmtime::{
     ValueKind,
     allocate,
     boxed,
     byte_at,
-    element_of,
-    host_error,
-    length_of,
     new_list,
     new_values,
     release,
-    scalar_of,
     set_result,
     word_at,
     write_byte,
     write_word,
 };
-use self::answers::{answer_closed, answer_done, answer_ok_u64, answer_stream_failed, set_number};
-use self::os::{errno_of, failed, read_at, write_at, write_at_end};
+use self::answers::{answer_closed, answer_stream_failed, set_number};
+use self::os::{NO_MEMORY, errno_of, failed, read_at, write_at, write_at_end};
+use self::reps::{STDERR_STREAM, STDOUT_STREAM, STREAM_REPS, slot_of};
 use self::state::{
+    STDERR,
+    STDIO_CAPACITY,
+    STDOUT,
     STREAMS,
     STREAM_BUFFER,
     STREAM_BYTES,
     STREAM_FILE,
     STREAM_FILLED,
     STREAM_KIND,
+    STREAM_LENGTH,
     STREAM_POSITION,
     STREAM_STATE,
     STREAM_TAKEN,
@@ -39,7 +42,7 @@ pub const READING: u64 = 1;
 pub const WRITING: u64 = 2;
 pub const APPENDING: u64 = 3;
 
-// A stream's state.
+// A file stream's state.
 pub const IDLE: u64 = 0;
 const WAITING: u64 = 1;
 const HOLDING: u64 = 2;
@@ -47,14 +50,82 @@ const CLOSED: u64 = 3;
 const FAILED: u64 = 4;
 
 // The most bytes one operation moves, as `wasmtime-wasi` allows.
-const MOST_BYTES: u64 = 65536;
+pub const MOST_BYTES: u64 = 65536;
+// The bytes read for a guest that waits on a stream it has not read.
+const WAITED_BYTES: u64 = 4096;
+
+// How an operation on a stream ended.
+pub const STREAM_OK: u64 = 0;
+pub const STREAM_CLOSED: u64 = 1;
+pub const STREAM_FAILED: u64 = 2;
+// The guest broke the stream's rules, which traps it.
+pub const WRITE_NOT_PERMITTED: u64 = 3;
+pub const WRITE_OVER_BUDGET: u64 = 4;
+pub const WRITE_OVER_CAPACITY: u64 = 5;
+
+pub copy struct Flow {
+    // One of the outcomes above.
+    status: u64,
+    // The bytes moved or permitted.
+    count: u64,
+    // Where bytes that were read lie.
+    address: u64,
+    // Of a failure.
+    errno: u64,
+}
+
+fn ended(status: u64) -> Flow {
+    Flow { status, count: 0, address: 0, errno: 0 }
+}
+
+fn moved(count: u64) -> Flow {
+    Flow { status: STREAM_OK, count, address: 0, errno: 0 }
+}
+
+fn broken(errno: u64) -> Flow {
+    Flow { status: STREAM_FAILED, count: 0, address: 0, errno }
+}
 
 pub fn stream_at(data: u64, slot: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
     word_at(data +% STREAMS) +% slot *% STREAM_BYTES
 }
 
+// The file stream that `rep` names, or 0 for a standard stream and any other.
+pub fn file_stream(data: u64, rep: u32) -> u64 eff [Ffi[WasmtimeMemory]] {
+    match slot_of(rep, STREAM_REPS) {
+        Option::Some(slot) => stream_at(data, slot),
+        Option::None => 0,
+    }
+}
+
+// The state's offset of the standard output `rep` names, or 0.
+pub fn standard_output(rep: u32) -> u64 {
+    if rep == STDOUT_STREAM {
+        STDOUT
+    } else if rep == STDERR_STREAM {
+        STDERR
+    } else {
+        0
+    }
+}
+
+fn fail(stream: u64, errno: u64) eff [Ffi[WasmtimeMemory]] {
+    write_word(stream +% STREAM_WANTED, errno);
+    write_word(stream +% STREAM_STATE, FAILED);
+}
+
+fn start_read(stream: u64, length: u64) eff [Ffi[WasmtimeMemory]] {
+    let wanted = if length < MOST_BYTES {
+        length
+    } else {
+        MOST_BYTES
+    };
+    write_word(stream +% STREAM_WANTED, wanted);
+    write_word(stream +% STREAM_STATE, WAITING);
+}
+
 // Finishes what the stream is waiting on.
-pub fn stream_ready(stream: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+fn finish(stream: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
     if word_at(stream +% STREAM_STATE) != WAITING {
         return;
     }
@@ -69,7 +140,7 @@ pub fn stream_ready(stream: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
         write_word(stream +% STREAM_BUFFER, buffer);
     }
     if buffer == 0 {
-        write_word(stream +% STREAM_STATE, FAILED);
+        fail(stream, NO_MEMORY);
         return;
     }
     let read = read_at(
@@ -79,7 +150,7 @@ pub fn stream_ready(stream: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
         word_at(stream +% STREAM_POSITION),
     );
     if failed(read) {
-        write_word(stream +% STREAM_STATE, FAILED);
+        fail(stream, errno_of(read));
     } else if read == 0 {
         write_word(stream +% STREAM_STATE, CLOSED);
     } else {
@@ -89,105 +160,99 @@ pub fn stream_ready(stream: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
     }
 }
 
-// `err` for a stream that has failed, which closes it, or has closed.
-fn answer_ended(context: u64, stream: u64, results: u64) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+// What waiting on the stream does: it finishes what was asked, and starts a
+// read for a guest that has asked for none.
+pub fn stream_ready(stream: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    if word_at(stream +% STREAM_KIND) == READING && word_at(stream +% STREAM_STATE) == IDLE {
+        start_read(stream, WAITED_BYTES);
+    }
+    finish(stream);
+}
+
+// The end of a stream that has failed, which closes it, or has closed.
+fn end_of(stream: u64) -> Flow eff [Ffi[WasmtimeMemory]] {
     if word_at(stream +% STREAM_STATE) == FAILED {
         write_word(stream +% STREAM_STATE, CLOSED);
-        return answer_stream_failed(context, results);
+        return broken(word_at(stream +% STREAM_WANTED));
     }
-    answer_closed(results);
-    0
+    ended(STREAM_CLOSED)
 }
 
-// `ok(list)` of the `count` bytes at `address`.
-fn answer_bytes(address: u64, count: u64, results: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let list = new_values(1);
-    new_list(list, count);
-    for i in 0..count {
-        set_number(list, i, in ValueKind::U8, widen_u64(byte_at(address +% i)));
+// Takes up to `length` of the bytes the stream holds, starting a read when it
+// holds none. A `stream` of 0 is standard input, which has ended.
+pub fn take(stream: u64, length: u64) -> Flow eff [Ffi[WasmtimeMemory]] {
+    if stream == 0 {
+        return ended(STREAM_CLOSED);
     }
-    set_result(results, true, boxed(list));
-    release(list);
-}
-
-pub fn file_read(context: u64, stream: u64, length: u64, results: u64) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let state = word_at(stream +% STREAM_STATE);
     if state == IDLE || state == WAITING {
         if state == IDLE && length != 0 {
-            let wanted = if length < MOST_BYTES {
-                length
-            } else {
-                MOST_BYTES
-            };
-            write_word(stream +% STREAM_WANTED, wanted);
-            write_word(stream +% STREAM_STATE, WAITING);
+            start_read(stream, length);
         }
-        answer_bytes(0, 0, results);
-        return 0;
+        return moved(0);
     }
     if state != HOLDING {
-        return answer_ended(context, stream, results);
+        return end_of(stream);
     }
     let filled = word_at(stream +% STREAM_FILLED);
     let taken = word_at(stream +% STREAM_TAKEN);
     let left = filled -% taken;
     let count = if length < left { length } else { left };
-    answer_bytes(word_at(stream +% STREAM_BUFFER) +% taken, count, results);
     write_word(stream +% STREAM_TAKEN, taken +% count);
     write_word(stream +% STREAM_POSITION, word_at(stream +% STREAM_POSITION) +% count);
     if taken +% count == filled {
         write_word(stream +% STREAM_STATE, IDLE);
     }
-    0
+    Flow { status: STREAM_OK, count, address: word_at(stream +% STREAM_BUFFER) +% taken, errno: 0 }
 }
 
-pub fn file_check_write(context: u64, stream: u64, results: u64) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+// `take`, waiting for the bytes first.
+pub fn take_waiting(stream: u64, length: u64) -> Flow eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    if stream != 0 && length != 0 {
+        finish(stream);
+        if word_at(stream +% STREAM_STATE) == IDLE {
+            start_read(stream, length);
+            finish(stream);
+        }
+    }
+    take(stream, length)
+}
+
+// The room left in the standard output at `offset`.
+fn room(data: u64, offset: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let used = word_at(data +% offset +% STREAM_LENGTH);
+    let capacity = word_at(data +% STDIO_CAPACITY);
+    if used < capacity { capacity -% used } else { 0 }
+}
+
+// The bytes the output stream `rep` takes now.
+pub fn permit(data: u64, rep: u32) -> Flow eff [Ffi[WasmtimeMemory]] {
+    let stream = file_stream(data, rep);
+    if stream == 0 {
+        let left = room(data, standard_output(rep));
+        return if left == 0 {
+            ended(STREAM_CLOSED)
+        } else {
+            moved(left)
+        };
+    }
     let state = word_at(stream +% STREAM_STATE);
     if state == IDLE {
-        answer_ok_u64(results, MOST_BYTES);
+        moved(MOST_BYTES)
     } else if state == WAITING {
-        answer_ok_u64(results, 0);
+        moved(0)
     } else {
-        return answer_ended(context, stream, results);
+        end_of(stream)
     }
-    0
 }
 
-// Writes the list `bytes` to the stream's file.
-pub fn file_write(context: u64, stream: u64, bytes: u64, results: u64) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
-    let state = word_at(stream +% STREAM_STATE);
-    let count = length_of(bytes);
-    if state == CLOSED {
-        answer_closed(results);
-        return 0;
+// `permit`, after finishing a pending write.
+pub fn permit_waiting(data: u64, rep: u32) -> Flow eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let stream = file_stream(data, rep);
+    if stream != 0 {
+        finish(stream);
     }
-    if state == WAITING && count == 0 {
-        answer_done(results);
-        return 0;
-    }
-    if state != IDLE {
-        return host_error("write not permitted: check_write not called first");
-    }
-    if count > MOST_BYTES {
-        return host_error("write exceeded budget");
-    }
-    let buffer = allocate(count +% 1, 1);
-    if buffer == 0 {
-        return host_error("no memory for a write");
-    }
-    for i in 0..count {
-        write_byte(buffer +% i, wrapping_u8(scalar_of(element_of(bytes, i))));
-    }
-    let errno = write_out(stream, buffer, count);
-    release(buffer);
-    write_word(stream +% STREAM_WANTED, errno);
-    write_word(stream +% STREAM_STATE, WAITING);
-    answer_done(results);
-    0
+    permit(data, rep)
 }
 
 // Writes all `count` bytes and answers 0, or the errno that stopped it.
@@ -212,14 +277,110 @@ fn write_out(stream: u64, buffer: u64, count: u64) -> u64
     0
 }
 
-// `blocking-flush` also waits out a pending write, so the next `check-write`
-// grants a permit at once.
-pub fn file_blocking_flush(context: u64, stream: u64, results: u64) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
-    stream_ready(stream);
-    if word_at(stream +% STREAM_STATE) == IDLE {
-        answer_done(results);
-        return 0;
+fn keep_output(data: u64, offset: u64, buffer: u64, count: u64) eff [Ffi[WasmtimeMemory]] {
+    let used = word_at(data +% offset +% STREAM_LENGTH);
+    let kept = word_at(data +% offset);
+    for i in 0..count {
+        write_byte(kept +% used +% i, byte_at(buffer +% i));
     }
-    answer_ended(context, stream, results)
+    write_word(data +% offset +% STREAM_LENGTH, used +% count);
+}
+
+// Writes the `count` bytes at `buffer` without waiting: a file's outcome shows
+// once the stream has been waited on.
+pub fn put(data: u64, rep: u32, buffer: u64, count: u64) -> Flow
+    eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let stream = file_stream(data, rep);
+    if stream == 0 {
+        let offset = standard_output(rep);
+        if count > room(data, offset) {
+            return ended(WRITE_OVER_CAPACITY);
+        }
+        keep_output(data, offset, buffer, count);
+        return moved(count);
+    }
+    let state = word_at(stream +% STREAM_STATE);
+    if state == CLOSED {
+        return ended(STREAM_CLOSED);
+    }
+    if state == WAITING && count == 0 {
+        return moved(0);
+    }
+    if state != IDLE {
+        return ended(WRITE_NOT_PERMITTED);
+    }
+    if count > MOST_BYTES {
+        return ended(WRITE_OVER_BUDGET);
+    }
+    let errno = write_out(stream, buffer, count);
+    write_word(stream +% STREAM_WANTED, errno);
+    write_word(stream +% STREAM_STATE, WAITING);
+    moved(count)
+}
+
+// Writes all `count` bytes and waits for them.
+pub fn put_all(data: u64, rep: u32, buffer: u64, count: u64) -> Flow
+    eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let stream = file_stream(data, rep);
+    if stream == 0 {
+        // What fits is kept, and the rest finds the stream closed.
+        let offset = standard_output(rep);
+        let left = room(data, offset);
+        if left == 0 {
+            return ended(STREAM_CLOSED);
+        }
+        let fits = if count < left { count } else { left };
+        keep_output(data, offset, buffer, fits);
+        return if fits == count {
+            moved(count)
+        } else {
+            ended(STREAM_CLOSED)
+        };
+    }
+    finish(stream);
+    if word_at(stream +% STREAM_STATE) != IDLE {
+        return end_of(stream);
+    }
+    let errno = write_out(stream, buffer, count);
+    if errno != 0 {
+        write_word(stream +% STREAM_STATE, CLOSED);
+        return broken(errno);
+    }
+    moved(count)
+}
+
+// `flush`, which has nothing to push out but reports a stream that has ended.
+pub fn flush_stream(data: u64, rep: u32) -> Flow eff [Ffi[WasmtimeMemory]] {
+    let stream = file_stream(data, rep);
+    if stream == 0 {
+        return moved(0);
+    }
+    let state = word_at(stream +% STREAM_STATE);
+    if state == IDLE || state == WAITING {
+        moved(0)
+    } else {
+        end_of(stream)
+    }
+}
+
+// Answers the `stream-error` of `flow`, and the error of doing so.
+pub fn answer_ended(context: u64, in flow: Flow, results: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if flow.status == STREAM_FAILED {
+        return answer_stream_failed(context, results, flow.errno);
+    }
+    answer_closed(results);
+    0
+}
+
+// `ok(list)` of the `count` bytes at `address`.
+pub fn answer_bytes(address: u64, count: u64, results: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let list = new_values(1);
+    new_list(list, count);
+    for i in 0..count {
+        set_number(list, i, in ValueKind::U8, widen_u64(byte_at(address +% i)));
+    }
+    set_result(results, true, boxed(list));
+    release(list);
 }

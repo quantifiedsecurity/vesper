@@ -1,0 +1,397 @@
+// A `layout` pinned to a Vesper `wire struct` (`: wire self::..`) must have
+// the struct's size and put each of its fields at the struct's offset and
+// width (`E0836`). The struct is read from the text of its module's file:
+// wire structs have no padding, so each field starts where the one before it
+// ends.
+
+use self::lex::{TOKEN_NUMBER, TOKEN_WORD, Token, byte_at, tokens};
+
+// A pinned layout: the bytes of its name and of its `self::..` path, the
+// size it declares, its line and its run of `PinField`s.
+pub copy struct Pin {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub path_start: u64,
+    pub path_end: u64,
+    pub size: u64,
+    pub line: u64,
+    pub first: u64,
+    pub count: u64,
+}
+
+// A field of a pinned layout: the bytes of its name, its offset and width.
+pub copy struct PinField {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+pub struct Pins {
+    pub pins: ChunkSeq[Pin],
+    pub fields: ChunkSeq[PinField],
+}
+
+// The field widths of a wire struct by the type's name.
+const TYPES_1: Str = "u8 i8 WireFlag8";
+const TYPES_2: Str = "u16 i16 u16le u16be i16le i16be WireTag16";
+const TYPES_4: Str = "u32 i32 u32le u32be i32le i32be";
+const TYPES_8: Str = "u64 i64 usize isize u64le u64be i64le i64be";
+const WIDTH_1: u64 = 1;
+const WIDTH_2: u64 = 2;
+const WIDTH_4: u64 = 4;
+const WIDTH_8: u64 = 8;
+// The types that take a byte count, `ByteArray[N]` and `ZeroPad[N]`.
+const COUNTED_TYPES: Str = "ByteArray ZeroPad";
+// How deep wire structs may nest.
+const MAX_DEPTH: u64 = 8;
+const NOT_FOUND: u64 = 18446744073709551615;
+// The code of the refusal.
+const CODE: Str = " (E0836)";
+
+const ASCII_SPACE: u8 = 32;
+const ASCII_ZERO: u8 = 48;
+const ASCII_STAR: u8 = 42;
+const ASCII_SLASH: u8 = 47;
+const ASCII_COLON: u8 = 58;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_X: u8 = 120;
+const ASCII_UNDERSCORE: u8 = 95;
+const DECIMAL: u64 = 10;
+const HEX: u64 = 16;
+// The letters of a hexadecimal digit stand for ten and up.
+const HEX_LETTER_BASE: u64 = 10;
+
+fn text_of(in text: Slice[u8], in toks: ChunkSeq[Token], at: u64) -> Slice[u8] {
+    match toks.try_get(at) {
+        Option::Some(t) => text[t.start..t.end],
+        Option::None => text[0..0],
+    }
+}
+
+fn spells(in bytes: Slice[u8], in word: Str) -> bool {
+    let want = word.as_bytes();
+    if bytes.len() != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if byte_at(in bytes, i) != byte_at(in want, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `name` is one of the words of the space-separated `list`.
+fn listed(in name: Slice[u8], in list: Str) -> bool {
+    let all = list.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..(all.len() +% 1) {
+        if i == all.len() || byte_at(in all, i) == ASCII_SPACE {
+            if same(in name, in all[start..i]) {
+                return true;
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
+
+fn integer_width(in name: Slice[u8]) -> u64 {
+    if listed(in name, in TYPES_1) {
+        WIDTH_1
+    } else if listed(in name, in TYPES_2) {
+        WIDTH_2
+    } else if listed(in name, in TYPES_4) {
+        WIDTH_4
+    } else if listed(in name, in TYPES_8) {
+        WIDTH_8
+    } else {
+        0
+    }
+}
+
+// The value of a decimal or `0x` literal, or `NOT_FOUND`.
+fn literal(in bytes: Slice[u8]) -> u64 {
+    let hex = bytes.len() > 2
+        && byte_at(in bytes, 0) == ASCII_ZERO
+        && byte_at(in bytes, 1) == ASCII_LOWER_X;
+    let base = if hex { HEX } else { DECIMAL };
+    let from = if hex { 2 } else { 0 };
+    let mut value: u64 = 0;
+    for i in from..bytes.len() {
+        let c = byte_at(in bytes, i);
+        if c == ASCII_UNDERSCORE {
+            continue;
+        }
+        let digit = if c >= ASCII_LOWER_A {
+            widen_u64(c -% ASCII_LOWER_A) +% HEX_LETTER_BASE
+        } else {
+            widen_u64(c -% ASCII_ZERO)
+        };
+        if digit >= base {
+            return NOT_FOUND;
+        }
+        value = (value *% base) +% digit;
+    }
+    value
+}
+
+// Whether the punctuation at `at` and the one touching it spell `first`
+// then `second`.
+fn pair_at(in text: Slice[u8], in toks: ChunkSeq[Token], at: u64, first: u8, second: u8) -> bool {
+    match toks.try_get(at) {
+        Option::Some(t) =>
+            t.end == t.start +% 1
+                && byte_at(in text, t.start) == first
+                && byte_at(in text, t.end) == second,
+        Option::None => false,
+    }
+}
+
+// The token after the `{` of `wire struct name`, outside block comments.
+fn struct_body(in text: Slice[u8], in toks: ChunkSeq[Token], in name: Slice[u8]) -> u64 {
+    let mut comment: u64 = 0;
+    for at in 0..toks.len() {
+        if pair_at(in text, in toks, at, ASCII_SLASH, ASCII_STAR) {
+            comment = comment +% 1;
+        } else if comment > 0 {
+            if pair_at(in text, in toks, at, ASCII_STAR, ASCII_SLASH) {
+                comment = comment -% 1;
+            }
+        } else if spells(in text_of(in text, in toks, at), in "wire")
+            && spells(in text_of(in text, in toks, at +% 1), in "struct")
+            && same(in text_of(in text, in toks, at +% 2), in name)
+            && spells(in text_of(in text, in toks, at +% 3), in "{")
+        {
+            return at +% 4;
+        }
+    }
+    NOT_FOUND
+}
+
+// The value of `const name: .. = N;`, or `NOT_FOUND`.
+fn constant(in text: Slice[u8], in toks: ChunkSeq[Token], in name: Slice[u8]) -> u64 {
+    for at in 0..toks.len() {
+        if spells(in text_of(in text, in toks, at), in "const")
+            && same(in text_of(in text, in toks, at +% 1), in name)
+            && spells(in text_of(in text, in toks, at +% 4), in "=")
+        {
+            return literal(in text_of(in text, in toks, at +% 5));
+        }
+    }
+    NOT_FOUND
+}
+
+// What a walk of one wire struct found: whether it was read to its end, its
+// size, and where and how wide the wanted field is.
+copy struct Walk {
+    ok: bool,
+    size: u64,
+    found: bool,
+    offset: u64,
+    width: u64,
+}
+
+fn unread() -> Walk {
+    Walk { ok: false, size: 0, found: false, offset: 0, width: 0 }
+}
+
+// Walks the wire struct `name` of `text`, looking for the field `wanted`.
+// An unread type is left in `strange`.
+fn walk(
+    in text: Slice[u8],
+    in toks: ChunkSeq[Token],
+    in name: Slice[u8],
+    in wanted: Slice[u8],
+    depth: u64,
+    inout strange: ChunkSeq[u8],
+) -> Walk {
+    let mut at = struct_body(in text, in toks, in name);
+    if at == NOT_FOUND || depth >= MAX_DEPTH {
+        if strange.is_empty() {
+            strange.extend(in name);
+        }
+        return unread();
+    }
+    let mut r#out = Walk { ok: true, size: 0, found: false, offset: 0, width: 0 };
+    loop {
+        if spells(in text_of(in text, in toks, at), in "pub") {
+            at = at +% 1;
+        }
+        if spells(in text_of(in text, in toks, at), in "}") {
+            return r#out;
+        }
+        let field = text_of(in text, in toks, at);
+        if !spells(in text_of(in text, in toks, at +% 1), in ":") {
+            strange.extend(in field);
+            return unread();
+        }
+        let ty = text_of(in text, in toks, at +% 2);
+        at = at +% 3;
+        let mut width = integer_width(in ty);
+        if listed(in ty, in COUNTED_TYPES) {
+            let count = text_of(in text, in toks, at +% 1);
+            width = match toks.try_get(at +% 1) {
+                Option::Some(t) => if t.kind == TOKEN_NUMBER {
+                    literal(in count)
+                } else {
+                    constant(in text, in toks, in count)
+                },
+                Option::None => NOT_FOUND,
+            };
+            // The `[`, the count and the `]`.
+            at = at +% 3;
+            if width == NOT_FOUND {
+                strange.extend(in count);
+                return unread();
+            }
+        } else if width == 0 {
+            let nested = walk(in text, in toks, in ty, in ty, depth +% 1, inout strange);
+            if !nested.ok {
+                return unread();
+            }
+            width = nested.size;
+        }
+        if same(in field, in wanted) {
+            r#out.found = true;
+            r#out.offset = r#out.size;
+            r#out.width = width;
+        }
+        r#out.size = r#out.size +% width;
+        if spells(in text_of(in text, in toks, at), in ",") {
+            at = at +% 1;
+        }
+    }
+    unread()
+}
+
+fn put(inout r#out: ChunkSeq[u8], in word: Str) {
+    r#out.extend(in word.as_bytes());
+}
+
+fn put_name(inout r#out: ChunkSeq[u8], in name: Slice[u8]) {
+    put(inout r#out, in "`");
+    r#out.extend(in name);
+    put(inout r#out, in "`");
+}
+
+fn put_number(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        put_number(inout r#out, value / DECIMAL);
+    }
+    r#out.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+fn put_hex_digits(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= HEX {
+        put_hex_digits(inout r#out, value / HEX);
+    }
+    let digit = value % HEX;
+    if digit < HEX_LETTER_BASE {
+        r#out.push(ASCII_ZERO +% wrapping_u8(digit));
+    } else {
+        r#out.push(ASCII_LOWER_A +% wrapping_u8(digit -% HEX_LETTER_BASE));
+    }
+}
+
+fn put_offset(inout r#out: ChunkSeq[u8], value: u64) {
+    put(inout r#out, in "0x");
+    put_hex_digits(inout r#out, value);
+}
+
+// The last segment of `self::a::Name`.
+fn struct_name(in path: Slice[u8]) -> Slice[u8] {
+    let mut from: u64 = 0;
+    for i in 0..path.len() {
+        if byte_at(in path, i) == ASCII_COLON {
+            from = i +% 1;
+        }
+    }
+    path[from..path.len()]
+}
+
+// Why the pinned layout `pin` of `source` differs from its wire struct in
+// `text`, the file of the struct's module; empty when the two agree.
+pub fn difference(
+    in source: Slice[u8],
+    pin: Pin,
+    in pins: Pins,
+    in text: Slice[u8],
+) -> ChunkSeq[u8] {
+    let path = source[pin.path_start..pin.path_end];
+    let name = struct_name(in path);
+    let toks = tokens(in text);
+    let mut head = ChunkSeq::new[u8]();
+    put(inout head, in "layout ");
+    put_name(inout head, in source[pin.name_start..pin.name_end]);
+    put(inout head, in " does not match ");
+    put_name(inout head, in path);
+    put(inout head, in ": ");
+    let mut strange = ChunkSeq::new[u8]();
+    if struct_body(in text, in toks, in name) == NOT_FOUND {
+        put(inout head, in "the module has no such wire struct");
+        put(inout head, in CODE);
+        return head;
+    }
+    let whole = walk(in text, in toks, in name, in name[0..0], 0, inout strange);
+    if !whole.ok {
+        put(inout head, in "the assembler does not read ");
+        put_name(inout head, in strange.as_slice());
+        put(inout head, in " in it");
+        put(inout head, in CODE);
+        return head;
+    }
+    for i in pin.first..(pin.first +% pin.count) {
+        match pins.fields.try_get(i) {
+            Option::Some(field) => {
+                let wanted = source[field.name_start..field.name_end];
+                let seen = walk(in text, in toks, in name, in wanted, 0, inout strange);
+                if !seen.found {
+                    put(inout head, in "it has no field ");
+                    put_name(inout head, in wanted);
+                    put(inout head, in CODE);
+                    return head;
+                }
+                if seen.offset != field.offset {
+                    put(inout head, in "field ");
+                    put_name(inout head, in wanted);
+                    put(inout head, in " is at ");
+                    put_offset(inout head, seen.offset);
+                    put(inout head, in " there");
+                    put(inout head, in CODE);
+                    return head;
+                }
+                if seen.width != field.bytes {
+                    put(inout head, in "field ");
+                    put_name(inout head, in wanted);
+                    put(inout head, in " is ");
+                    put_number(inout head, seen.width);
+                    put(inout head, in " bytes wide there");
+                    put(inout head, in CODE);
+                    return head;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if whole.size != pin.size {
+        put(inout head, in "the struct has size ");
+        put_number(inout head, whole.size);
+        put(inout head, in CODE);
+        return head;
+    }
+    ChunkSeq::new[u8]()
+}

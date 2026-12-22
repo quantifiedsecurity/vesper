@@ -8,6 +8,7 @@ use @vesper/silicon-host::irq::{
     HeldLock,
     IrqError,
     IrqGuard,
+    IsrCtx,
     IsrHeldLock,
     IsrLocked,
     IsrSpinLock,
@@ -121,15 +122,15 @@ fn unlocked(inout lock: IsrSpinLock, sink held: HeldLock) -> IrqGuard {
     }
 }
 
-fn unlock_in_isr(inout lock: IsrSpinLock, sink held: IsrHeldLock) {
+fn unlock_in_isr(inout lock: IsrSpinLock, sink held: IsrHeldLock) -> IsrCtx {
     match lock.unlock_from_isr(sink held) {
-        IsrUnlocked::IsrLockReleased => {},
+        IsrUnlocked::IsrLockReleased(ctx) => ctx,
         IsrUnlocked::IsrLockOther(kept) => unlock_in_isr(inout lock, sink kept),
     }
 }
 
 impl IntcHandlers for Service {
-    fn service(inout self, inout intc: IntcHandle, in event: IrqEvent) {
+    fn service(inout self, inout intc: IntcHandle, sink ctx: IsrCtx, in event: IrqEvent) -> IsrCtx {
         word(inout self.lines, "H");
         num(inout self.lines, event.token);
         num(inout self.lines, event.hart);
@@ -139,7 +140,7 @@ impl IntcHandlers for Service {
         let kind = event.token % BEHAVIOURS;
         let place = position(in self.hart_ids, event.hart);
         if kind == 0 {
-            match self.lock.lock_from_isr(in event.ctx) {
+            return match self.lock.lock_from_isr(sink ctx) {
                 IsrLocked::IsrLockTaken(held) => {
                     let value = match self.lock.value_from_isr(in held) {
                         Option::Some(v) => v,
@@ -150,14 +151,16 @@ impl IntcHandlers for Service {
                     num(inout self.lines, value +% 1);
                     flag(inout self.lines, stored);
                     end(inout self.lines);
-                    unlock_in_isr(inout self.lock, sink held);
+                    unlock_in_isr(inout self.lock, sink held)
                 },
-                IsrLocked::IsrLockDenied(error) => {
+                IsrLocked::IsrLockDenied { ctx: unused, error } => {
                     word(inout self.lines, "denied");
                     end(inout self.lines);
+                    unused
                 },
-            }
-        } else if kind == 1 {
+            };
+        }
+        if kind == 1 {
             let r = handle Fail[IntcError] in {
                 intc.set_line(event.source, false);
                 Result::Ok[u64, IntcError](0)
@@ -220,6 +223,7 @@ impl IntcHandlers for Service {
             number_answer(inout self.lines, sink s);
             end(inout self.lines);
         }
+        ctx
     }
 }
 

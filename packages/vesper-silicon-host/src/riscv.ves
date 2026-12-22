@@ -197,8 +197,6 @@ copy struct RegisterWrite {
 
 // What a service routine is given.
 pub struct IrqEvent {
-    // The proof that it runs as an interrupt, for `lock_from_isr`.
-    pub ctx: IsrCtx,
     pub hart: u64,
     pub cause: u64,
     // The claimed PLIC or APLIC source of an external interrupt (the IMSIC
@@ -209,8 +207,10 @@ pub struct IrqEvent {
     pub token: u64,
 }
 
+// `ctx` is the proof that the routine runs as an interrupt, for
+// `lock_from_isr`, and the routine hands it back when it returns.
 pub trait IntcHandlers {
-    fn service(inout self, inout intc: IntcHandle, in event: IrqEvent);
+    fn service(inout self, inout intc: IntcHandle, sink ctx: IsrCtx, in event: IrqEvent) -> IsrCtx;
 }
 
 // The routine of a claimed source or identity of a controller.
@@ -2072,17 +2072,18 @@ impl RiscvIntc {
             };
             match next {
                 NextIrq::NoIrq => break,
-                NextIrq::NextService(servicing) => {
-                    self.run(hart, servicing.context(), inout handlers);
+                NextIrq::NextService(ctx) => {
+                    let done = self.run(hart, sink ctx, inout handlers);
                     match self.cpus.try_get_mut(index) {
-                        Option::Some(cpu) => match cpu.finish_irq(sink servicing) {
+                        Option::Some(cpu) => match cpu.finish_irq(sink done) {
                             Finished::IrqFinished => {},
-                            // `next_irq` of this core made it, and a service
-                            // routine cannot mask.
-                            Finished::IrqOtherCpu(_) => {},
-                            Finished::IrqStillMasked(_) => {},
+                            // Only a routine that runs a core of its own can
+                            // hand back another context. This core then stays
+                            // masked.
+                            Finished::IrqOtherCpu(other) => other.abandon(),
+                            Finished::IrqStillMasked(other) => other.abandon(),
                         },
-                        Option::None => {},
+                        Option::None => done.abandon(),
                     }
                 },
             }
@@ -2090,7 +2091,7 @@ impl RiscvIntc {
     }
 
     // Runs what is enabled for the interrupt's cause on `hart`.
-    fn run[H: IntcHandlers](inout self, hart: u64, sink ctx: IsrCtx, inout handlers: H) {
+    fn run[H: IntcHandlers](inout self, hart: u64, sink ctx: IsrCtx, inout handlers: H) -> IsrCtx {
         let cause = ctx.irq();
         let mut kind = NO_INDEX;
         let mut token: u64 = 0;
@@ -2100,14 +2101,16 @@ impl RiscvIntc {
                 token = e.token;
             }
         }
-        let mut event = IrqEvent { ctx, hart, cause, source: cause, token };
-        if kind == RUN_EXTERNAL {
-            self.run_external(inout event, inout handlers);
+        let mut event = IrqEvent { hart, cause, source: cause, token };
+        let done = if kind == RUN_EXTERNAL {
+            self.run_external(sink ctx, inout event, inout handlers, 0)
         } else if kind == RUN_LOCAL {
-            self.run_local(in event, inout handlers);
+            self.run_local(sink ctx, in event, inout handlers, 0)
         } else if kind == RUN_GUEST {
-            self.run_guests(inout event, inout handlers);
-        }
+            self.run_guests(sink ctx, inout event, inout handlers, 0)
+        } else {
+            ctx
+        };
         let mut still: ChunkSeq[HartCause] = ChunkSeq::new();
         for a in self.intc.asserted.as_slice() {
             if a.hart != hart || a.cause != cause {
@@ -2115,6 +2118,7 @@ impl RiscvIntc {
             }
         }
         self.intc.asserted = still;
+        done
     }
 
     // The APLIC source that forwards identity `id` of file `(b, k)`.
@@ -2180,137 +2184,158 @@ impl RiscvIntc {
         }
     }
 
-    // Claims, runs and completes until nothing is left.
-    fn run_external[H: IntcHandlers](inout self, inout event: IrqEvent, inout handlers: H) {
+    // Claims, runs and completes until nothing is left. Each call takes one
+    // claim, after `runs` routines, and recurs: the context is linear, so no
+    // loop can carry it.
+    fn run_external[H: IntcHandlers](
+        inout self,
+        sink ctx: IsrCtx,
+        inout event: IrqEvent,
+        inout handlers: H,
+        runs: u64,
+    ) -> IsrCtx {
         let hart = event.hart;
         let cause = event.cause;
-        let mut runs: u64 = 0;
-        loop {
-            let claimed = fabric_claim_external(inout self.intc.fabric, hart, cause);
-            // A claim of 0 is an APLIC `iforce` delivery with nothing pending.
-            if !claimed.found || claimed.number == 0 {
-                if runs == 0 {
-                    self.intc.count_spurious();
-                }
-                break;
+        let claimed = fabric_claim_external(inout self.intc.fabric, hart, cause);
+        // A claim of 0 is an APLIC `iforce` delivery with nothing pending.
+        if !claimed.found || claimed.number == 0 {
+            if runs == 0 {
+                self.intc.count_spurious();
             }
-            let number = claimed.number;
-            let ctl = if claimed.kind == FABRIC_PLIC {
-                Ctl::LinePlic(claimed.a)
-            } else if claimed.kind == FABRIC_APLIC {
-                Ctl::LineAplic(claimed.a)
-            } else {
-                Ctl::LineImsic { imsic: claimed.a, file: claimed.b }
-            };
-            if runs == STORM_BUDGET {
-                // Complete it so the gateway can forward it again, but stop
-                // delivering.
-                self.complete_claim(hart, cause, ctl, number);
-                self.intc.count_storm();
-                break;
-            }
-            runs = runs +% 1;
-            let forwarded = match ctl {
-                Ctl::LineImsic { imsic, file } => match self.forward_of(imsic, file, number) {
-                    Option::Some(f) => Option::Some(f.source),
-                    Option::None => Option::None,
-                },
-                _ => Option::None,
-            };
-            let source = match forwarded {
-                Option::Some(s) => s,
-                Option::None => number,
-            };
-            self.intc.log.push(Delivery { hart, cause, source });
-            let controller = self.controller_path(ctl);
-            self.intc
-                .ext_log
-                .push(ExternalDelivery { hart, cause, controller, number, source: forwarded });
-            match self.route_of(ctl, number) {
-                Option::Some(token) => {
-                    event.source = source;
-                    event.token = token;
-                    handlers.service(inout self.intc, in event);
-                },
-                Option::None => self.intc.count_unhandled(),
-            }
+            return ctx;
+        }
+        let number = claimed.number;
+        let ctl = if claimed.kind == FABRIC_PLIC {
+            Ctl::LinePlic(claimed.a)
+        } else if claimed.kind == FABRIC_APLIC {
+            Ctl::LineAplic(claimed.a)
+        } else {
+            Ctl::LineImsic { imsic: claimed.a, file: claimed.b }
+        };
+        if runs == STORM_BUDGET {
+            // Complete it so the gateway can forward it again, but stop
+            // delivering.
             self.complete_claim(hart, cause, ctl, number);
+            self.intc.count_storm();
+            return ctx;
         }
+        let forwarded = match ctl {
+            Ctl::LineImsic { imsic, file } => match self.forward_of(imsic, file, number) {
+                Option::Some(f) => Option::Some(f.source),
+                Option::None => Option::None,
+            },
+            _ => Option::None,
+        };
+        let source = match forwarded {
+            Option::Some(s) => s,
+            Option::None => number,
+        };
+        self.intc.log.push(Delivery { hart, cause, source });
+        let controller = self.controller_path(ctl);
+        self.intc
+            .ext_log
+            .push(ExternalDelivery { hart, cause, controller, number, source: forwarded });
+        let done = match self.route_of(ctl, number) {
+            Option::Some(token) => {
+                event.source = source;
+                event.token = token;
+                handlers.service(inout self.intc, sink ctx, in event)
+            },
+            Option::None => {
+                self.intc.count_unhandled();
+                ctx
+            },
+        };
+        self.complete_claim(hart, cause, ctl, number);
+        self.run_external(sink done, inout event, inout handlers, runs +% 1)
     }
 
-    // Runs the routine while the level stays high.
-    fn run_local[H: IntcHandlers](inout self.{intc}, in event: IrqEvent, inout handlers: H) {
+    // Runs the routine while the level stays high, after `runs` runs.
+    fn run_local[H: IntcHandlers](
+        inout self.{intc},
+        sink ctx: IsrCtx,
+        in event: IrqEvent,
+        inout handlers: H,
+        runs: u64,
+    ) -> IsrCtx {
         let hart = event.hart;
         let cause = event.cause;
-        let mut runs: u64 = 0;
-        while fabric_level(in self.intc.fabric, hart, cause) {
-            if runs == STORM_BUDGET {
-                self.intc.count_storm();
-                break;
+        if !fabric_level(in self.intc.fabric, hart, cause) {
+            if runs == 0 {
+                self.intc.count_spurious();
             }
-            runs = runs +% 1;
-            self.intc.log.push(Delivery { hart, cause, source: cause });
-            handlers.service(inout self.intc, in event);
+            return ctx;
         }
-        if runs == 0 {
-            self.intc.count_spurious();
+        if runs == STORM_BUDGET {
+            self.intc.count_storm();
+            return ctx;
         }
+        self.intc.log.push(Delivery { hart, cause, source: cause });
+        let done = handlers.service(inout self.intc, sink ctx, in event);
+        self.run_local(sink done, in event, inout handlers, runs +% 1)
     }
 
-    // The SGEIP loop: each live guest claims through `vstopei`.
-    fn run_guests[H: IntcHandlers](inout self, inout event: IrqEvent, inout handlers: H) {
+    // The SGEIP loop: each live guest claims through `vstopei`, after `runs`
+    // claims.
+    fn run_guests[H: IntcHandlers](
+        inout self,
+        sink ctx: IsrCtx,
+        inout event: IrqEvent,
+        inout handlers: H,
+        runs: u64,
+    ) -> IsrCtx {
         let hart = event.hart;
-        let mut runs: u64 = 0;
-        loop {
-            let live = self.intc.hgeip(hart) & self.intc.hgeie(hart);
-            if live == 0 {
-                if runs == 0 {
-                    self.intc.count_spurious();
-                }
-                break;
+        let live = self.intc.hgeip(hart) & self.intc.hgeie(hart);
+        if live == 0 {
+            if runs == 0 {
+                self.intc.count_spurious();
             }
-            if runs == STORM_BUDGET {
-                self.intc.count_storm();
-                break;
-            }
-            runs = runs +% 1;
-            let mut guest: u64 = 0;
-            while (live & (1u64 <<% wrapping_u32(guest))) == 0 {
-                guest = guest +% 1;
-            }
-            // The hypervisor switches to the guest's virtual hart; the guest
-            // claims through `vstopei` (its `stopei`).
-            let saved = self.intc.vgein(hart);
-            self.intc.set_vgein(hart, guest);
-            let top = handle Fail[IntcError] in {
-                self.intc.claim_vstopei(hart)
-            } with {
-                return v => v,
-                raise(e, _) => 0,
-            };
-            let id = top >> TOP_ID_SHIFT;
-            if id == 0 {
-                self.intc.set_vgein(hart, saved);
-                break;
-            }
-            self.intc.guest_log.push(GuestDelivery { hart, guest, id });
-            let mut found: Option[u64] = Option::None;
-            for r in self.guest_routes.as_slice() {
-                if r.hart == hart && r.guest == guest && r.id == id {
-                    found = Option::Some(r.token);
-                }
-            }
-            match found {
-                Option::Some(token) => {
-                    event.cause = VSEIP;
-                    event.source = id;
-                    event.token = token;
-                    handlers.service(inout self.intc, in event);
-                },
-                Option::None => self.intc.count_unhandled(),
-            }
-            self.intc.set_vgein(hart, saved);
+            return ctx;
         }
+        if runs == STORM_BUDGET {
+            self.intc.count_storm();
+            return ctx;
+        }
+        let mut guest: u64 = 0;
+        while (live & (1u64 <<% wrapping_u32(guest))) == 0 {
+            guest = guest +% 1;
+        }
+        // The hypervisor switches to the guest's virtual hart; the guest
+        // claims through `vstopei` (its `stopei`).
+        let saved = self.intc.vgein(hart);
+        self.intc.set_vgein(hart, guest);
+        let top = handle Fail[IntcError] in {
+            self.intc.claim_vstopei(hart)
+        } with {
+            return v => v,
+            raise(e, _) => 0,
+        };
+        let id = top >> TOP_ID_SHIFT;
+        if id == 0 {
+            self.intc.set_vgein(hart, saved);
+            return ctx;
+        }
+        self.intc.guest_log.push(GuestDelivery { hart, guest, id });
+        let mut found: Option[u64] = Option::None;
+        for r in self.guest_routes.as_slice() {
+            if r.hart == hart && r.guest == guest && r.id == id {
+                found = Option::Some(r.token);
+            }
+        }
+        let done = match found {
+            Option::Some(token) => {
+                event.cause = VSEIP;
+                event.source = id;
+                event.token = token;
+                handlers.service(inout self.intc, sink ctx, in event)
+            },
+            Option::None => {
+                self.intc.count_unhandled();
+                ctx
+            },
+        };
+        self.intc.set_vgein(hart, saved);
+        self.run_guests(sink done, inout event, inout handlers, runs +% 1)
     }
 }
 

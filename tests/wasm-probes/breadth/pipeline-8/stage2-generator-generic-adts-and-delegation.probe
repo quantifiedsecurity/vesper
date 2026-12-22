@@ -1,0 +1,119 @@
+// Chapter 8 §8.6: stackless generator lowering over generic linear and affine ADTs
+// (`Result[Ticket, u64]`, `Box[Ticket]`, `Envelope[Ticket]`, `Packet[Ticket]`, `Holder[Lease]`)
+// and affine `yield from` delegation with early loop `break`.
+// expect: 42
+linear struct Ticket {
+    code: u64,
+}
+
+impl Ticket {
+    fn redeem(sink self) -> u64 {
+        let Ticket { code } = self;
+        code
+    }
+}
+
+affine struct Lease {
+    weight: u64,
+}
+
+linear struct Envelope[T: mod linear] {
+    payload: T,
+    tag: u64,
+}
+
+linear enum Packet[T: mod linear] {
+    Live(T),
+    Tag(u64),
+}
+
+affine struct Holder[T: mod affine] {
+    inner: T,
+}
+
+const OK_FIRST: u64 = 5;
+const ERR_MIDDLE: u64 = 2;
+const OK_SECOND: u64 = 3;
+const BOX_FIRST: u64 = 4;
+const BOX_SECOND: u64 = 6;
+const ENV_PAYLOAD: u64 = 5;
+const ENV_TAG: u64 = 2;
+const PKT_LIVE: u64 = 3;
+const LEASE_FIRST: u64 = 4;
+const LEASE_SECOND: u64 = 5;
+const LEASE_SKIPPED: u64 = 99;
+const HELD_WEIGHT: u64 = 2;
+const STOP_AFTER: u64 = 2;
+
+gen fn result_tickets() -> Result[Ticket, u64] {
+    yield Result::Ok(Ticket { code: OK_FIRST });
+    yield Result::Err(ERR_MIDDLE);
+    yield Result::Ok(Ticket { code: OK_SECOND });
+}
+
+gen fn boxed_tickets() -> Box[Ticket] {
+    yield Box::new(Ticket { code: BOX_FIRST });
+    yield Box::new(Ticket { code: BOX_SECOND });
+}
+
+gen fn envelope_tickets() -> Envelope[Ticket] {
+    yield Envelope { payload: Ticket { code: ENV_PAYLOAD }, tag: ENV_TAG };
+}
+
+gen fn packet_tickets() -> Packet[Ticket] {
+    yield Packet::Live(Ticket { code: PKT_LIVE });
+    yield Packet::Tag(1);
+}
+
+affine gen fn base_leases() -> Lease {
+    yield Lease { weight: LEASE_FIRST };
+    yield Lease { weight: LEASE_SECOND };
+    yield Lease { weight: LEASE_SKIPPED };
+}
+
+affine gen fn delegated_leases() -> Lease {
+    yield from base_leases();
+}
+
+affine gen fn held_leases() -> Holder[Lease] {
+    yield Holder { inner: Lease { weight: HELD_WEIGHT } };
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for r in result_tickets() {
+        match r {
+            Result::Ok(t) => { total = total +% t.redeem(); },
+            Result::Err(e) => { total = total +% e; },
+        }
+    }
+    for b in boxed_tickets() {
+        let Box(t) = b;
+        total = total +% t.redeem();
+    }
+    for env in envelope_tickets() {
+        let Envelope { payload, tag } = env;
+        total = total +% payload.redeem() +% tag;
+    }
+    for pkt in packet_tickets() {
+        match pkt {
+            Packet::Live(t) => { total = total +% t.redeem(); },
+            Packet::Tag(v) => { total = total +% v; },
+        }
+    }
+    let mut seen: u64 = 0;
+    for l in delegated_leases() {
+        let Lease { weight } = l;
+        total = total +% weight;
+        seen = seen +% 1;
+        if seen == STOP_AFTER {
+            break;
+        }
+    }
+    for h in held_leases() {
+        let Holder { inner } = h;
+        let Lease { weight } = inner;
+        total = total +% weight;
+    }
+    total
+}

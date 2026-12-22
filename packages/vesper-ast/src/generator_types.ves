@@ -194,37 +194,202 @@ pub fn generator_local_mode(in ast: Ast, generics: u32, id: u32) -> u8 {
     item_component_mode(in ast, generics, id, inout enclosing).unwrap_or(NO_AST_MODE)
 }
 
+const BOX_WRAPPER_TYPE: Str = "Box";
+const RESULT_TYPE_ARGUMENTS: u64 = 2;
+
 fn item_component_mode(
     in ast: Ast,
     generics: u32,
     id: u32,
     inout enclosing: ChunkSeq[bool],
 ) -> Option[u8] {
-    if generator_copy_capture(in ast, generics, id) {
+    let empty_params = ChunkSeq::new[u32]();
+    let empty_modes = ChunkSeq::new[u8]();
+    item_component_mode_with_bindings(
+        in ast,
+        generics,
+        in empty_params.as_slice(),
+        in empty_modes.as_slice(),
+        id,
+        inout enclosing,
+    )
+}
+
+fn lookup_bound_mode(
+    in bound_params: Slice[u32],
+    in bound_modes: Slice[u8],
+    name: u32,
+) -> Option[u8] {
+    for i in 0..bound_params.len() {
+        if bound_params.try_get(i) == Option::Some(name) {
+            return bound_modes.try_get(i);
+        }
+    }
+    Option::None
+}
+
+fn lookup_generic_mode(in ast: Ast, generics: u32, name: u32) -> Option[Option[u8]] {
+    for i in 0..list_len(in ast, generics) {
+        if let Option::Some(g) = ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
+        {
+            if g.name == name {
+                if g.row {
+                    return Option::Some(Option::None);
+                }
+                if g.bound == COPY_AST_MODE {
+                    return Option::Some(Option::Some(COPY_AST_MODE));
+                }
+                if g.bound == AFFINE_AST_MODE {
+                    return Option::Some(Option::Some(AFFINE_AST_MODE));
+                }
+                return Option::Some(Option::None);
+            }
+        }
+    }
+    Option::None
+}
+
+fn item_component_mode_with_bindings(
+    in ast: Ast,
+    generics: u32,
+    in bound_params: Slice[u32],
+    in bound_modes: Slice[u8],
+    id: u32,
+    inout enclosing: ChunkSeq[bool],
+) -> Option[u8] {
+    let ty = type_at(in ast, id);
+    if ty.kind == TYPE_NAMED && ty.b == 0 {
+        if let Option::Some(bound_mode) = lookup_bound_mode(in bound_params, in bound_modes, ty.a) {
+            return Option::Some(bound_mode);
+        }
+        if generics != 0 {
+            if let Option::Some(resolved) = lookup_generic_mode(in ast, generics, ty.a) {
+                return resolved;
+            }
+        }
+        if generator_copy_capture(in ast, 0, id) {
+            return Option::Some(COPY_AST_MODE);
+        }
+        if generator_string_type(in ast, id) {
+            return Option::Some(AFFINE_AST_MODE);
+        }
+    }
+    if bound_params.is_empty() && generator_copy_capture(in ast, generics, id) {
         return Option::Some(COPY_AST_MODE);
     }
     // Generated frame fields wrap a moved owner in a prelude Option.
     // Its mode follows its payload, including an affine nested frame.
     let payload = single_argument(in ast, id, in OPTION_SUM_TYPE);
-    if payload != none() && !declared_adt(in ast, type_at(in ast, id).a) {
-        return item_component_mode(in ast, generics, payload, inout enclosing);
+    if payload != none() && !declared_adt(in ast, ty.a) {
+        return item_component_mode_with_bindings(
+            in ast,
+            generics,
+            in bound_params,
+            in bound_modes,
+            payload,
+            inout enclosing,
+        );
+    }
+    if ty.kind == TYPE_NAMED
+        && list_len(in ast, ty.b) == RESULT_TYPE_ARGUMENTS
+        && !declared_adt(in ast, ty.a)
+        && ast.names.symbol_eq(symbol_from_id(ty.a), in RESULT_SUM_TYPE)
+    {
+        let ok_mode = match item_component_mode_with_bindings(
+            in ast,
+            generics,
+            in bound_params,
+            in bound_modes,
+            list_at(in ast, ty.b, 0),
+            inout enclosing,
+        ) {
+            Option::Some(m) => m,
+            Option::None => return Option::None,
+        };
+        let err_mode = match item_component_mode_with_bindings(
+            in ast,
+            generics,
+            in bound_params,
+            in bound_modes,
+            list_at(in ast, ty.b, 1),
+            inout enclosing,
+        ) {
+            Option::Some(m) => m,
+            Option::None => return Option::None,
+        };
+        return Option::Some(
+            if ok_mode > err_mode {
+                ok_mode
+            } else {
+                err_mode
+            }
+        );
     }
     if boxed_stream_item(in ast, id) != none() {
         return Option::Some(AFFINE_AST_MODE);
     }
-    if generator_slot_owner_type(in ast, id) {
-        return if generator_owned_capture(in ast, generics, id) {
+    let boxed_payload = single_argument(in ast, id, in BOX_WRAPPER_TYPE);
+    if boxed_payload != none() && !declared_adt(in ast, ty.a) {
+        let inner_mode = match item_component_mode_with_bindings(
+            in ast,
+            generics,
+            in bound_params,
+            in bound_modes,
+            boxed_payload,
+            inout enclosing,
+        ) {
+            Option::Some(m) => m,
+            Option::None => return Option::None,
+        };
+        return Option::Some(
+            if inner_mode > AFFINE_AST_MODE {
+                inner_mode
+            } else {
+                AFFINE_AST_MODE
+            }
+        );
+    }
+    if generator_sequence_type(in ast, id) {
+        let elem_mode = match item_component_mode_with_bindings(
+            in ast,
+            generics,
+            in bound_params,
+            in bound_modes,
+            list_at(in ast, ty.b, 0),
+            inout enclosing,
+        ) {
+            Option::Some(m) => m,
+            Option::None => return Option::None,
+        };
+        return if elem_mode == COPY_AST_MODE {
             Option::Some(AFFINE_AST_MODE)
         } else {
             Option::None
         };
     }
-    let ty = type_at(in ast, id);
+    if generator_string_type(in ast, id) {
+        return Option::Some(AFFINE_AST_MODE);
+    }
+    if ty.kind == TYPE_FUNCTION {
+        return if ty.d == COPY_FUNCTION_MODE {
+            Option::Some(COPY_AST_MODE)
+        } else {
+            Option::None
+        };
+    }
     if ty.kind == TYPE_TUPLE {
         let mut mode = COPY_AST_MODE;
         for i in 0..list_len(in ast, ty.a) {
             let part = list_at(in ast, ty.a, i);
-            match item_component_mode(in ast, generics, part, inout enclosing) {
+            match item_component_mode_with_bindings(
+                in ast,
+                generics,
+                in bound_params,
+                in bound_modes,
+                part,
+                inout enclosing,
+            ) {
                 Option::Some(m) => {
                     if m > mode {
                         mode = m;
@@ -239,24 +404,50 @@ fn item_component_mode(
         return Option::None;
     }
     let arguments = list_len(in ast, ty.b);
-    for i in 0..arguments {
-        if !generator_copy_capture(in ast, generics, list_at(in ast, ty.b, i)) {
-            return Option::None;
-        }
-    }
 
     for i in 0..ast.adts.len() {
         if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
             if adt.name == ty.a && enclosing.try_get(i) == Option::Some(true) {
                 return Option::None;
             }
-            if adt.name == ty.a
-                && !adt.tiled
-                && list_len(in ast, adt.generics) == arguments
-                && generator_copy_generics(in ast, adt.generics, false)
-            {
+            if adt.name == ty.a && !adt.tiled && list_len(in ast, adt.generics) == arguments {
+                let mut adt_params = ChunkSeq::new[u32]();
+                let mut adt_modes = ChunkSeq::new[u8]();
+                for k in 0..arguments {
+                    let g = match ast.generics
+                        .get(idx_from_raw[GenericNode](list_at(in ast, adt.generics, k)))
+                    {
+                        Option::Some(g) => g,
+                        Option::None => return Option::None,
+                    };
+                    if g.row {
+                        return Option::None;
+                    }
+                    let arg_mode = match item_component_mode_with_bindings(
+                        in ast,
+                        generics,
+                        in bound_params,
+                        in bound_modes,
+                        list_at(in ast, ty.b, k),
+                        inout enclosing,
+                    ) {
+                        Option::Some(m) => m,
+                        Option::None => return Option::None,
+                    };
+                    if arg_mode > g.bound {
+                        return Option::None;
+                    }
+                    adt_params.push(g.name);
+                    adt_modes.push(arg_mode);
+                }
                 let _ = enclosing.try_set(i, true);
-                let mode = item_record_mode(in ast, adt, inout enclosing);
+                let mode = item_record_mode_with_bindings(
+                    in ast,
+                    adt,
+                    in adt_params.as_slice(),
+                    in adt_modes.as_slice(),
+                    inout enclosing,
+                );
                 let _ = enclosing.try_set(i, false);
                 return mode;
             }
@@ -265,7 +456,13 @@ fn item_component_mode(
     Option::None
 }
 
-fn item_record_mode(in ast: Ast, adt: AdtNode, inout enclosing: ChunkSeq[bool]) -> Option[u8] {
+fn item_record_mode_with_bindings(
+    in ast: Ast,
+    adt: AdtNode,
+    in bound_params: Slice[u32],
+    in bound_modes: Slice[u8],
+    inout enclosing: ChunkSeq[bool],
+) -> Option[u8] {
     let mut mode = adt.mode;
     for i in 0..list_len(in ast, adt.variants) {
         let variant = match ast.variants
@@ -281,20 +478,27 @@ fn item_record_mode(in ast: Ast, adt: AdtNode, inout enclosing: ChunkSeq[bool]) 
                 Option::Some(field) => field,
                 Option::None => return Option::None,
             };
-            let field_mode = match item_component_mode(
+            let field_mode = match item_component_mode_with_bindings(
                 in ast,
-                adt.generics,
+                0,
+                in bound_params,
+                in bound_modes,
                 field.ty,
                 inout enclosing,
             ) {
                 Option::Some(field_mode) => field_mode,
                 Option::None => return Option::None,
             };
-            if field.modality != NO_AST_MODE && field.modality != field_mode {
+            if field.modality != NO_AST_MODE && field.modality < field_mode {
                 return Option::None;
             }
-            if field_mode > mode {
-                mode = field_mode;
+            let effective_field_mode = if field.modality != NO_AST_MODE {
+                field.modality
+            } else {
+                field_mode
+            };
+            if effective_field_mode > mode {
+                mode = effective_field_mode;
             }
         }
     }

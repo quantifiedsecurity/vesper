@@ -146,7 +146,8 @@ hand (`AGENTS.md`); leave hand dispatches to a maintainer.
 | Vesper ports (Linux n/N) | The port harness (`aspect acceptance test-port-harness`), sharded by `scripts/port-harness-plan.json` |
 | Platform validation complete | Requires the jobs above, accepting the ones the plan skipped |
 
-The native jobs run only host-specific coverage, with Cargo:
+The native jobs run only host-specific coverage, with Cargo and the linked
+`vesper`:
 
 - macOS: the direct-fiber ABI tests, the Pulse runtime and its kqueue
   host-driver and pool tests, the host replay of `@vesper/loom-tuf` (snapshots
@@ -156,6 +157,8 @@ The native jobs run only host-specific coverage, with Cargo:
 - Windows: the direct-fiber and IOCP suites, the Pulse runtime and its IOCP
   host-driver and pool tests, and COFF
   executables linked with MSVC (`scripts/windows/test-native-executables.ps1`).
+- Both: the `@vesper/mapfile` file mappings (`tests/platform/mapfile`), built
+  and run with the linked `vesper`.
 - Both: the export ABI tier from `scripts/port-abi-plan.json`, which links
   Vesper-compiled Mach-O or COFF objects into Rust, so it depends on the
   host's object format and calling convention.

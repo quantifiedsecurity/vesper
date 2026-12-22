@@ -1,0 +1,826 @@
+// The one decoding of a request target, the routes it matches and the
+// middleware in front of them. The exit status is the number of the first
+// check that fails.
+
+use @vesper/prism-decoder::Error;
+use @vesper/prism-http1::connection::{
+    Connection,
+    ConnectionError,
+    RequestEvent,
+    connection_advance,
+    connection_new,
+    connection_pending_output,
+    connection_poll,
+    connection_receive,
+    connection_submit,
+};
+use @vesper/prism-http1::decoder::{NextRequest, Request, decoder_new, decoder_next, decoder_push};
+use @vesper/prism-http1::defaults::{
+    default_connection_limits,
+    default_request_limits,
+    default_router_limits,
+    default_target_limits,
+};
+use @vesper/prism-http1::query::{
+    QueryLookup,
+    query_find,
+    query_key,
+    query_len,
+    query_unique,
+    query_value,
+};
+use @vesper/prism-http1::response::{Response, response_new};
+use @vesper/prism-http1::routing::{
+    Dispatch,
+    Middleware,
+    NameConflict,
+    ParsedRequest,
+    Parsing,
+    Routed,
+    Router,
+    Service,
+    Verdict,
+    method_not_allowed,
+    parsed_request,
+    route_param,
+    router_insert,
+    router_len,
+    router_name_conflict,
+    router_new,
+    router_resolve,
+    service_dispatch,
+    service_new,
+    service_push,
+    target_segment,
+};
+use @vesper/prism-router::{RouteFault, RouterLimits};
+use @vesper/prism-target::{ParsedTarget, TargetError, TargetLimits, Utf8Policy, target_parse};
+
+// The route id of a resolution that matched nothing.
+const UNROUTED: u64 = 18446744073709551615;
+// Returned when a check raised an error it did not expect.
+const UNEXPECTED_ERROR: u8 = 200;
+
+fn add(inout bytes: ChunkSeq[u8], in s: Str) {
+    bytes.extend(in s.as_bytes());
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    add(inout bytes, s);
+    bytes
+}
+
+fn is(in bytes: ChunkSeq[u8], in s: Str) -> bool {
+    bytes.as_slice().eq(in s.as_bytes())
+}
+
+fn parse_with(in raw: Slice[u8], limits: TargetLimits) -> Result[ParsedTarget, TargetError] {
+    handle Fail[TargetError] in {
+        target_parse(in raw, limits)
+    } with {
+        return target => Result::Ok(target),
+        raise(e, _) => Result::Err(e),
+    }
+}
+
+fn parse(in raw: Str) -> Result[ParsedTarget, TargetError] {
+    parse_with(in raw.as_bytes(), default_target_limits())
+}
+
+fn refused(in raw: Str, e: TargetError) -> bool {
+    match parse(raw) {
+        Result::Ok(_) => false,
+        Result::Err(found) => found == e,
+    }
+}
+
+// The decoded segments joined with `|`.
+fn segments_of(in target: ParsedTarget) -> ChunkSeq[u8] {
+    let mut joined = ChunkSeq::new[u8]();
+    for i in 0..target.segments {
+        if i > 0 {
+            add(inout joined, "|");
+        }
+        let segment = target_segment(in target, i);
+        joined.extend(in segment.as_slice());
+    }
+    joined
+}
+
+fn segments(in raw: Str, in expected: Str, trailing: bool) -> bool {
+    match parse(raw) {
+        Result::Ok(target) => {
+            let joined = segments_of(in target);
+            !target.asterisk && target.trailing_slash == trailing && is(in joined, expected)
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// The query entries as `key` or `key=value`, joined with `|`.
+fn entries_of(in target: ParsedTarget) -> ChunkSeq[u8] {
+    let mut joined = ChunkSeq::new[u8]();
+    for i in 0..query_len(in target) {
+        if i > 0 {
+            add(inout joined, "|");
+        }
+        let key = query_key(in target, i);
+        joined.extend(in key.as_slice());
+        match query_value(in target, i) {
+            Option::None => (),
+            Option::Some(value) => {
+                add(inout joined, "=");
+                joined.extend(in value.as_slice());
+            },
+        }
+    }
+    joined
+}
+
+fn entries(in raw: Str, in expected: Str) -> bool {
+    match parse(raw) {
+        Result::Ok(target) => {
+            let joined = entries_of(in target);
+            target.has_query && is(in joined, expected)
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn check_paths() -> bool {
+    let root = match parse("/") {
+        Result::Ok(target) => target.segments == 0 && !target.trailing_slash && !target.has_query,
+        Result::Err(_) => false,
+    };
+    let asterisk = match parse("*") {
+        Result::Ok(target) => target.asterisk,
+        Result::Err(_) => false,
+    };
+    root
+        && asterisk
+        && segments("/a/b+c", "a|b+c", false)
+        && segments("/a/", "a", true)
+        // Escapes of unreserved bytes are the same data as the literal byte.
+    && segments("/%61%2Bb", "a+b", false)
+        && segments("/caf%C3%A9", "caf\u{e9}", false)
+        // Encoded `?` and `#` are segment data, not delimiters.
+    && segments("/a%3Fb%23c", "a?b#c", false)
+}
+
+fn check_rejected_segments() -> bool {
+    refused("/a%2Fb", TargetError::EncodedSlash)
+        && refused("/a%2fb", TargetError::EncodedSlash)
+        && refused("/a%5Cb", TargetError::EncodedBackslash)
+        && refused("/a%00b", TargetError::EncodedNul)
+        && refused("/a?k=%00", TargetError::EncodedNul)
+        && refused("/a?%00=v", TargetError::EncodedNul)
+        && refused("/.", TargetError::DotSegment)
+        && refused("/a/../b", TargetError::DotSegment)
+        && refused("/%2e", TargetError::DotSegment)
+        && refused("/a/%2E%2e/b", TargetError::DotSegment)
+        && refused("/.%2e/", TargetError::DotSegment)
+        && refused("/a//b", TargetError::EmptySegment)
+        && refused("/a//", TargetError::EmptySegment)
+        && refused("//a", TargetError::InvalidSyntax)
+        && refused("/a\\b", TargetError::InvalidSyntax)
+        && refused("/a#frag", TargetError::InvalidSyntax)
+        && refused("/\u{e9}", TargetError::InvalidSyntax)
+        && refused("a", TargetError::InvalidSyntax)
+        && refused("/%zz", TargetError::InvalidEscape)
+        && refused("/%4", TargetError::InvalidEscape)
+        && refused("/a?b=%g0", TargetError::InvalidEscape)
+        // Dots that are not whole segments are ordinary data.
+    && segments("/a.b/.../..c", "a.b|...|..c", false)
+}
+
+fn check_utf8_policy() -> bool {
+    let bytes = TargetLimits {
+        max_target_bytes: 8192,
+        max_segments: 32,
+        max_query_entries: 64,
+        utf8: Utf8Policy::AllowBytes,
+    };
+    let nul = match parse_with(in "/%FF%00ok".as_bytes(), bytes) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == TargetError::EncodedNul,
+    };
+    let mut segment = ChunkSeq::new[u8]();
+    segment.push(255);
+    add(inout segment, "ok");
+    let mut value = ChunkSeq::new[u8]();
+    value.push(254);
+    let raw = match parse_with(in "/%FFok?k=%FE".as_bytes(), bytes) {
+        Result::Ok(target) => {
+            let first = target_segment(in target, 0);
+            match query_value(in target, 0) {
+                Option::Some(found) =>
+                    first.as_slice().eq(in segment.as_slice())
+                        && found.as_slice().eq(in value.as_slice()),
+                Option::None => false,
+            }
+        },
+        Result::Err(_) => false,
+    };
+    refused("/%FF", TargetError::InvalidUtf8)
+        && refused("/a?k=%C3", TargetError::InvalidUtf8)
+        // An overlong `/`.
+    && refused("/%C0%AF", TargetError::InvalidUtf8) && nul && raw
+}
+
+// The single value of `key` in the query of `raw`.
+fn unique_value(in raw: Str, in key: Str, in expected: Str) -> bool {
+    match parse(raw) {
+        Result::Ok(target) => match query_unique(in target, in key.as_bytes()) {
+            QueryLookup::QueryAt(i) => match query_value(in target, i) {
+                Option::Some(value) => is(in value, expected),
+                Option::None => false,
+            },
+            QueryLookup::QueryAbsent => false,
+            QueryLookup::QueryRepeated => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn check_query_lookup() -> bool {
+    match parse("/s?q=a+b%2Bc&flag&empty=&q=second&k%3D=v%26w") {
+        Result::Ok(target) => {
+            let q = "q".as_bytes();
+            let flag = "flag".as_bytes();
+            let second = match query_find(in target, in q, 0) {
+                Option::Some(first) => query_find(in target, in q, first +% 1),
+                Option::None => Option::None,
+            };
+            let third = match second {
+                Option::Some(at) => query_find(in target, in q, at +% 1),
+                Option::None => Option::Some(0),
+            };
+            let lone = match query_unique(in target, in flag) {
+                QueryLookup::QueryAt(i) => match query_value(in target, i) {
+                    Option::None => true,
+                    Option::Some(_) => false,
+                },
+                QueryLookup::QueryAbsent => false,
+                QueryLookup::QueryRepeated => false,
+            };
+            query_unique(in target, in q) == QueryLookup::QueryRepeated
+                && second == Option::Some(3)
+                && third == Option::None
+                && lone
+                && query_unique(in target, in "missing".as_bytes()) == QueryLookup::QueryAbsent
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn check_query_entries() -> bool {
+    let empty = match parse("/s?") {
+        Result::Ok(target) => target.has_query && query_len(in target) == 0,
+        Result::Err(_) => false,
+    };
+    entries("/s?q=a+b%2Bc&flag&empty=&q=second&k%3D=v%26w", "q=a b+c|flag|empty=|q=second|k==v&w")
+        && empty
+        && check_query_lookup()
+        && refused("/s?a&&b", TargetError::EmptyQueryEntry)
+        && refused("/s?a&", TargetError::EmptyQueryEntry)
+        && refused("/s?&a", TargetError::EmptyQueryEntry)
+        && refused("/s?=v", TargetError::EmptyQueryKey)
+        // `=` after the first one is value data.
+    && unique_value("/s?a=b=c", "a", "b=c")
+}
+
+fn small_limits() -> TargetLimits {
+    TargetLimits {
+        max_target_bytes: 16,
+        max_segments: 3,
+        max_query_entries: 2,
+        utf8: Utf8Policy::Require,
+    }
+}
+
+fn limit_answer(in raw: Str) -> Option[TargetError] {
+    match parse_with(in raw.as_bytes(), small_limits()) {
+        Result::Ok(_) => Option::None,
+        Result::Err(e) => Option::Some(e),
+    }
+}
+
+fn check_target_limits() -> bool {
+    limit_answer("/a/b/c") == Option::None
+        && limit_answer("/a/b/c/") == Option::None
+        && limit_answer("/a/b/c/d") == Option::Some(TargetError::TooManySegments)
+        && limit_answer("/?a&b") == Option::None
+        && limit_answer("/?a&b&c") == Option::Some(TargetError::TooManyQueryEntries)
+        && limit_answer("/aaaaaaaaaaaaaaaa") == Option::Some(TargetError::TargetTooLong)
+}
+
+fn insert(inout r: Router, in method: Str, in pattern: Str) -> Option[RouteFault] {
+    match router_insert(inout r, in method.as_bytes(), in pattern.as_bytes()) {
+        Result::Ok(_) => Option::None,
+        Result::Err(fault) => Option::Some(fault),
+    }
+}
+
+fn get(inout r: Router, in pattern: Str) -> bool {
+    insert(inout r, "GET", pattern) == Option::None
+}
+
+// The route `method` and `raw` match, or `UNROUTED`.
+fn route_of(in r: Router, in method: Str, in raw: Str) -> u64 eff [Fail[RouteFault]] {
+    match parse(raw) {
+        Result::Ok(target) => match router_resolve(in r, in method.as_bytes(), in target) {
+            Routed::RoutedTo(found) => found.route,
+            Routed::RoutedDisallowed(_) => UNROUTED,
+            Routed::RoutedNowhere => UNROUTED,
+        },
+        Result::Err(_) => UNROUTED,
+    }
+}
+
+// The match has route `route` and captures `value` as `name`.
+fn captures(in r: Router, in raw: Str, route: u64, in name: Str, in value: Str) -> bool
+    eff [Fail[RouteFault]] {
+    match parse(raw) {
+        Result::Ok(target) => match router_resolve(in r, in "GET".as_bytes(), in target) {
+            Routed::RoutedTo(found) => match route_param(in found, in name.as_bytes()) {
+                Option::Some(captured) => found.route == route && is(in captured, value),
+                Option::None => false,
+            },
+            Routed::RoutedDisallowed(_) => false,
+            Routed::RoutedNowhere => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn check_double_decode() -> bool eff [Fail[RouteFault]] {
+    let mut r = router_new(default_router_limits());
+    if !get(inout r, "/a") || !get(inout r, "/:p") {
+        return false;
+    }
+    let mut strict = router_new(default_router_limits());
+    // `%252e%252e` is the literal text `%2e%2e`, never a dot segment.
+    segments("/files/%252e%252e/etc", "files|%2e%2e|etc", false)
+        && segments("/%252F", "%2F", false)
+        && unique_value("/?next=%2541", "next", "%41")
+        // Routing compares the singly decoded bytes: `%2561` is `%61`.
+    && route_of(in r, "GET", "/%61") == 0
+        && captures(in r, "/%2561", 1, "p", "%61")
+        // A literal route may not be written with escapes.
+    && insert(inout strict, "GET", "/%61") == Option::Some(RouteFault::InvalidPattern)
+}
+
+fn precedence(in r: Router, new: u64, id: u64, posts: u64, new_posts: u64) -> bool
+    eff [Fail[RouteFault]] {
+    route_of(in r, "GET", "/users/new") == new
+        && captures(in r, "/users/42", id, "id", "42")
+        && route_of(in r, "GET", "/users/new/posts") == new_posts
+        && route_of(in r, "GET", "/users/42/posts") == posts
+        && route_of(in r, "GET", "/users/%6Eew") == new
+        && route_of(in r, "GET", "/users") == UNROUTED
+        && route_of(in r, "GET", "/users/42/") == UNROUTED
+}
+
+fn check_static_precedence() -> bool eff [Fail[RouteFault]] {
+    let mut forward = router_new(default_router_limits());
+    let mut reverse = router_new(default_router_limits());
+    get(inout forward, "/users/new")
+        && get(inout forward, "/users/:id")
+        && get(inout forward, "/users/:id/posts")
+        && get(inout forward, "/users/new/posts")
+        && get(inout reverse, "/users/new/posts")
+        && get(inout reverse, "/users/:id/posts")
+        && get(inout reverse, "/users/:id")
+        && get(inout reverse, "/users/new")
+        && precedence(in forward, 0, 1, 2, 3)
+        && precedence(in reverse, 3, 2, 1, 0)
+}
+
+fn check_backtracking() -> bool eff [Fail[RouteFault]] {
+    let mut r = router_new(default_router_limits());
+    get(inout r, "/a/b/d")
+        && get(inout r, "/a/:x/c")
+        && get(inout r, "/:y/b/c/")
+        && captures(in r, "/a/b/c", 1, "x", "b")
+        // A trailing slash is significant: only the third route has one.
+    && captures(in r, "/a/b/c/", 2, "y", "a")
+}
+
+fn rejected(inout r: Router, in pattern: Str) -> bool {
+    insert(inout r, "GET", pattern) != Option::None
+}
+
+fn ambiguous(inout r: Router) -> bool {
+    let pattern = "/users/:name/posts".as_bytes();
+    match router_insert(inout r, in "GET".as_bytes(), in pattern) {
+        Result::Ok(_) => false,
+        Result::Err(fault) => match router_name_conflict(in r, in pattern, fault) {
+            Option::Some(names) => is(in names.existing, "id") && is(in names.new, "name"),
+            Option::None => false,
+        },
+    }
+}
+
+fn check_rejected_routes() -> bool eff [Fail[RouteFault]] {
+    let mut r = router_new(default_router_limits());
+    if !get(inout r, "/users/:id") || !ambiguous(inout r) {
+        return false;
+    }
+    let duplicate = insert(inout r, "GET", "/users/:id")
+        == Option::Some(RouteFault::DuplicateRoute);
+    let repeated = insert(inout r, "GET", "/a/:x/:x")
+        == Option::Some(RouteFault::DuplicateParameterName);
+    let malformed = rejected(inout r, "")
+        && rejected(inout r, "users")
+        && rejected(inout r, "//")
+        && rejected(inout r, "/a//b")
+        && rejected(inout r, "/a/./b")
+        && rejected(inout r, "/..")
+        && rejected(inout r, "/a%2Fb")
+        && rejected(inout r, "/a?b")
+        && rejected(inout r, "/:")
+        && rejected(inout r, "/:1x")
+        && rejected(inout r, "/:a-b")
+        && rejected(inout r, "/a\\b");
+    let method = insert(inout r, "GE T", "/x") == Option::Some(RouteFault::InvalidMethod);
+    // Failed inserts left no partial nodes: the same shape registers cleanly.
+    duplicate
+        && repeated
+        && malformed
+        && method
+        && router_len(in r) == 1
+        && insert(inout r, "POST", "/users/:id") == Option::None
+        && get(inout r, "/users/:id/")
+        && router_len(in r) == 3
+}
+
+fn allowed(in r: Router, in method: Str, in raw: Str, in list: Str) -> bool eff [Fail[RouteFault]] {
+    match parse(raw) {
+        Result::Ok(target) => match router_resolve(in r, in method.as_bytes(), in target) {
+            Routed::RoutedDisallowed(found) => is(in found, list),
+            Routed::RoutedTo(_) => false,
+            Routed::RoutedNowhere => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn head_match(in r: Router, in raw: Str, route: u64, fallback: bool) -> bool
+    eff [Fail[RouteFault]] {
+    match parse(raw) {
+        Result::Ok(target) => match router_resolve(in r, in "HEAD".as_bytes(), in target) {
+            Routed::RoutedTo(found) => found.route == route && found.head_fallback == fallback,
+            Routed::RoutedDisallowed(_) => false,
+            Routed::RoutedNowhere => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn not_allowed_response() -> bool {
+    let response = method_not_allowed(in "DELETE, GET".as_bytes());
+    response.status == 405
+        && is(in response.names, "Allow")
+        && is(in response.values, "DELETE, GET")
+}
+
+fn check_methods() -> bool eff [Fail[RouteFault]] {
+    let mut r = router_new(default_router_limits());
+    let registered = insert(inout r, "POST", "/items") == Option::None
+        && get(inout r, "/items")
+        && insert(inout r, "DELETE", "/items") == Option::None
+        && insert(inout r, "HEAD", "/h") == Option::None
+        && get(inout r, "/h");
+    let mut other = router_new(default_router_limits());
+    registered
+        && head_match(in r, "/items", 1, true)
+        && head_match(in r, "/h", 3, false)
+        && allowed(in r, "PUT", "/items", "DELETE, GET, HEAD, POST")
+        && not_allowed_response()
+        // Methods are case-sensitive tokens.
+    && allowed(in r, "get", "/items", "DELETE, GET, HEAD, POST")
+        && get(inout other, "/u/new")
+        && insert(inout other, "POST", "/u/:id")
+            == Option::None
+            // A higher-precedence path is not abandoned for another route's method.
+    && allowed(in other, "POST", "/u/new", "GET, HEAD") && route_of(in r, "GET", "*") == UNROUTED
+}
+
+fn work_exhausted_at(in r: Router, in raw: Str) -> bool {
+    handle Fail[RouteFault] in {
+        let found = route_of(in r, "GET", raw);
+        false
+    } with {
+        return value => value,
+        raise(fault, _) => fault == RouteFault::WorkLimit,
+    }
+}
+
+fn zero_routes_refused() -> bool {
+    handle Fail[RouteFault] in {
+        let r = router_new(
+            RouterLimits { max_routes: 0, max_route_segments: 3, max_match_work: 5 },
+        );
+        router_len(in r) != 0
+    } with {
+        return value => value,
+        raise(fault, _) => fault == RouteFault::InvalidRouterLimits,
+    }
+}
+
+fn check_route_limits() -> bool eff [Fail[RouteFault]] {
+    let mut r = router_new(
+        RouterLimits { max_routes: 2, max_route_segments: 3, max_match_work: 5 },
+    );
+    if insert(inout r, "GET", "/a/b/c/d") != Option::Some(RouteFault::SegmentLimit) {
+        return false;
+    }
+    // Static prefixes that all dead-end force backtracking through each param.
+    if !get(inout r, "/a/a/x") || !get(inout r, "/:p/:q/:r") {
+        return false;
+    }
+    insert(inout r, "GET", "/z") == Option::Some(RouteFault::RouteLimit)
+        && route_of(in r, "GET", "/b/c/d") == 1
+        && work_exhausted_at(in r, "/a/a/y")
+        && zero_routes_refused()
+}
+
+copy struct DenyAdmin {
+    // The status the guard answers with.
+    status: u64,
+}
+
+impl Middleware for DenyAdmin {
+    fn inspect(in self, in parsed: ParsedRequest) -> Verdict {
+        if parsed.target.segments > 0 {
+            let first = target_segment(in parsed.target, 0);
+            if is(in first, "admin") {
+                let empty = ChunkSeq::new[u8]();
+                return Verdict::VerdictAnswer(response_new(self.status, in empty.as_slice()));
+            }
+        }
+        Verdict::VerdictPass
+    }
+}
+
+fn guard() -> DenyAdmin {
+    DenyAdmin { status: 403 }
+}
+
+fn push_guard(inout s: Service[DenyAdmin]) -> bool {
+    let next = guard();
+    match service_push(inout s, sink next) {
+        Option::None => true,
+        Option::Some(_) => false,
+    }
+}
+
+// The request `wire` decodes to, parsed.
+fn parsing(in wire: Str) -> Option[Parsing] eff [Fail[Error]] {
+    let mut d = decoder_new(default_request_limits());
+    let bytes = text(wire);
+    match decoder_push(inout d, in bytes.as_slice()) {
+        Option::Some(_) => return Option::None,
+        Option::None => (),
+    }
+    match decoder_next(inout d) {
+        NextRequest::RequestDecoded(request) => Option::Some(
+            parsed_request(sink request, default_target_limits()),
+        ),
+        NextRequest::RequestPending => Option::None,
+        NextRequest::RequestRefused(_) => Option::None,
+    }
+}
+
+fn guarded(in s: Service[DenyAdmin], in wire: Str, in target: Str) -> bool
+    eff [Fail[Error], Fail[RouteFault]] {
+    match parsing(wire) {
+        Option::Some(Parsing::ParsedWell(parsed)) => match service_dispatch(in s, in parsed) {
+            Dispatch::DispatchAnswered { index, response } =>
+                index == 0
+                    && response.status
+                        == 403
+                        // The raw target is preserved.
+            && is(in parsed.request.head.target, target),
+            Dispatch::DispatchRoute(_) => false,
+            Dispatch::DispatchDisallowed(_) => false,
+            Dispatch::DispatchNowhere => false,
+        },
+        Option::Some(Parsing::ParsedBadly(_, _)) => false,
+        Option::None => false,
+    }
+}
+
+fn check_middleware() -> bool eff [Fail[Error], Fail[RouteFault]] {
+    let mut r = router_new(default_router_limits());
+    if !get(inout r, "/admin/panel") || !get(inout r, "/:page") {
+        return false;
+    }
+    let mut s: Service[DenyAdmin] = service_new[DenyAdmin](sink r, 2);
+    if !push_guard(inout s) || !push_guard(inout s) || push_guard(inout s) {
+        return false;
+    }
+    // An escaped spelling cannot bypass the guard: both see the same `admin`.
+    let plain = guarded(in s, "GET /admin/panel HTTP/1.1\r\nHost: x\r\n\r\n", "/admin/panel");
+    let one = guarded(in s, "GET /%61dmin/panel HTTP/1.1\r\nHost: x\r\n\r\n", "/%61dmin/panel");
+    let all = guarded(
+        in s,
+        "GET /%61%64%6D%69%6E/panel HTTP/1.1\r\nHost: x\r\n\r\n",
+        "/%61%64%6D%69%6E/panel",
+    );
+    // A singly decoded `%2561dmin` is the data `%61dmin`, which is not guarded.
+    let literal = match parsing("GET /%2561dmin HTTP/1.1\r\nHost: x\r\n\r\n") {
+        Option::Some(Parsing::ParsedWell(parsed)) => match service_dispatch(in s, in parsed) {
+            Dispatch::DispatchRoute(found) => match route_param(in found, in "page".as_bytes()) {
+                Option::Some(page) => is(in page, "%61dmin"),
+                Option::None => false,
+            },
+            Dispatch::DispatchAnswered { index, response } => false,
+            Dispatch::DispatchDisallowed(_) => false,
+            Dispatch::DispatchNowhere => false,
+        },
+        Option::Some(Parsing::ParsedBadly(_, _)) => false,
+        Option::None => false,
+    };
+    // Invalid targets hand the request back.
+    let bad = match parsing("GET /a%2Fb HTTP/1.1\r\nHost: x\r\n\r\n") {
+        Option::Some(Parsing::ParsedBadly(request, error)) =>
+            error == TargetError::EncodedSlash && is(in request.head.target, "/a%2Fb"),
+        Option::Some(Parsing::ParsedWell(_)) => false,
+        Option::None => false,
+    };
+    plain && one && all && literal && bad
+}
+
+fn answer_for(in s: Service[DenyAdmin], in parsed: ParsedRequest) -> Response
+    eff [Fail[RouteFault]] {
+    match service_dispatch(in s, in parsed) {
+        Dispatch::DispatchRoute(_) => response_new(200, in "body".as_bytes()),
+        Dispatch::DispatchDisallowed(list) => method_not_allowed(in list.as_slice()),
+        Dispatch::DispatchNowhere => response_new(404, in "".as_bytes()),
+        Dispatch::DispatchAnswered { index, response } => response,
+    }
+}
+
+// Poll and answer every request, answering how many there were.
+fn serve(inout c: Connection, in s: Service[DenyAdmin]) -> u64 eff [Fail[RouteFault]] {
+    let mut served: u64 = 0;
+    loop {
+        match connection_poll(inout c) {
+            RequestEvent::RequestIssued(inbound) => {
+                let id = inbound.id;
+                let request = inbound.request;
+                match parsed_request(sink request, default_target_limits()) {
+                    Parsing::ParsedWell(parsed) => {
+                        let response = answer_for(in s, in parsed);
+                        match connection_submit(inout c, id, in response) {
+                            Option::None => (),
+                            Option::Some(_) => return 0,
+                        }
+                    },
+                    Parsing::ParsedBadly(_, _) => return 0,
+                }
+                served = served +% 1;
+            },
+            RequestEvent::RequestNeedInput => break,
+            RequestEvent::RequestNoMore => break,
+            RequestEvent::RequestBlocked => break,
+            RequestEvent::RequestFailed(_) => break,
+        }
+    }
+    served
+}
+
+fn check_routed_head() -> bool eff [Fail[ConnectionError], Fail[RouteFault]] {
+    let mut r = router_new(default_router_limits());
+    if !get(inout r, "/doc") {
+        return false;
+    }
+    let s: Service[DenyAdmin] = service_new[DenyAdmin](sink r, 0);
+    let mut c = connection_new(1, default_connection_limits());
+    let input = text(
+        "HEAD /doc HTTP/1.1\r\nHost: x\r\n\r\nGET /doc HTTP/1.1\r\nHost: x\r\n\r\nPUT /doc HTTP/1.1\r\nHost: x\r\n\r\nGET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    match connection_receive(inout c, in input.as_slice()) {
+        Result::Ok(accepted) => {
+            if accepted != input.len() {
+                return false;
+            }
+        },
+        Result::Err(_) => return false,
+    }
+    if serve(inout c, in s) != 4 {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    loop {
+        let pending = connection_pending_output(in c);
+        if pending.len() == 0 {
+            break;
+        }
+        wire.extend(in pending.as_slice());
+        match connection_advance(inout c, pending.len()) {
+            Option::None => (),
+            Option::Some(_) => return false,
+        }
+    }
+    let expected = text(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbodyHTTP/1.1 405 Method Not Allowed\r\nallow: GET, HEAD\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    wire.as_slice().eq(in expected.as_slice())
+}
+
+fn run_routes() -> u8 eff [Fail[RouteFault]] {
+    if !check_double_decode() {
+        return 6;
+    }
+    if !check_static_precedence() {
+        return 7;
+    }
+    if !check_backtracking() {
+        return 8;
+    }
+    if !check_rejected_routes() {
+        return 9;
+    }
+    if !check_methods() {
+        return 10;
+    }
+    if !check_route_limits() {
+        return 11;
+    }
+    0
+}
+
+fn run_targets() -> u8 {
+    if !check_paths() {
+        return 1;
+    }
+    if !check_rejected_segments() {
+        return 2;
+    }
+    if !check_utf8_policy() {
+        return 3;
+    }
+    if !check_query_entries() {
+        return 4;
+    }
+    if !check_target_limits() {
+        return 5;
+    }
+    0
+}
+
+fn routes_status() -> u8 {
+    handle Fail[RouteFault] in {
+        run_routes()
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    }
+}
+
+fn middleware_status() -> u8 {
+    handle Fail[RouteFault] in {
+        handle Fail[Error] in {
+            if check_middleware() { 0 } else { 12 }
+        } with {
+            return value => value,
+            raise(_, _) => UNEXPECTED_ERROR,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    }
+}
+
+fn head_status() -> u8 {
+    handle Fail[RouteFault] in {
+        handle Fail[ConnectionError] in {
+            if check_routed_head() { 0 } else { 13 }
+        } with {
+            return value => value,
+            raise(_, _) => UNEXPECTED_ERROR,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    }
+}
+
+fn main() -> u8 {
+    let targets = run_targets();
+    if targets != 0 {
+        return targets;
+    }
+    let routes = routes_status();
+    if routes != 0 {
+        return routes;
+    }
+    let middleware = middleware_status();
+    if middleware != 0 {
+        return middleware;
+    }
+    head_status()
+}

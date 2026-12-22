@@ -1245,73 +1245,95 @@ structure Handler where
   deriving DecidableEq
 
 def parseRoute : String → Option Route
-  | "Step::Complete(encode_exit(&e))," => some .complete
-  | "Step::Failed(format!(" => some .failed
+  | "keep_completion(inout" => some .complete
+  | "record_failure(inout" => some .failed
   | _ => none
 
+-- Which statuses are completions, where `exited` sends each, how a resume
+-- picks its fiber call, what a step does with a park, and the cancellation of
+-- an unstarted fiber.
 def parseHandler (bodies : List (List String)) : Option Handler := do
-  let [step, resume, scope, forward, cancel] := bodies | none
-  guard (resume == ["mut", "self,", "event:", "Event)", "->", "Step<Self>", "{", "let", "Some(state)", "=",
-    "self.state.take()", "else", "{", "return", "Step::Failed(\"native", "task", "resumed",
-    "without", "a", "fiber\".into());", "};", "let", "(event,", "cancel)", "=", "match",
-    "self.validate_resume(&state,", "event)", "{", "Ok(pair)", "=>", "pair,", "Err(reason)",
-    "=>", "return", "self.fault(state,", "reason.into()),", "};", "match", "(state,", "event)",
-    "{", "(State::Fresh(fiber),", "Event::Start)", "if", "cancel", "=>", "{",
-    "self.step(Outcome::Exited(fiber.cancel()))", "}", "(State::Fresh(fiber),",
-    "Event::Start)", "=>", "{", "let", "outcome", "=", "fiber.start();", "self.step(outcome)",
-    "}", "(State::Parked(k),", "Event::Yield)", "if", "cancel", "=>", "{", "let", "outcome",
-    "=", "k.cancel();", "self.step(outcome)", "}", "(State::Parked(k),", "Event::Yield)", "=>",
-    "{", "let", "r", "=", "Resumption::value(k.request().evidence,", "0);",
-    "self.resume_or_fault(k,", "r)", "}", "(State::Parked(k),", "Event::Io(io))", "if",
-    "cancel", "=>", "{", "self.file", "=", "Some(io.file);", "drop(io.buffer);", "let",
-    "outcome", "=", "k.cancel();", "self.step(outcome)", "}", "(State::Parked(mut", "k),",
-    "Event::Io(io))", "=>", "{", "let", "r", "=", "self.io_resumption(&mut", "k,", "io);",
-    "self.resume_or_fault(k,", "r)", "}", "_", "=>", "unreachable!(\"validate_resume",
-    "returned", "a", "mismatched", "event\"),", "}"])
-  guard (scope == ["&self)", "->", "bool", "{", "self.scope.as_ref().is_some_and(|s|", "s.borrow().cancelled)"])
-  guard (forward == ["self,", "k:", "Parked,", "r:", "Resumption)", "->", "Step<Self>", "{", "match",
-    "k.resume(r)", "{", "Ok(outcome)", "=>", "self.step(outcome),", "Err(rejected)", "=>", "{",
-    "let", "reason", "=", "format!(\"native", "resume", "rejected:", "{}\",",
-    "rejected.error);", "self.fault(State::Parked(rejected.continuation),", "reason)", "}", "}"])
-  guard (cancel == ["{", "debug_assert_eq!(self.state(),", "FiberState::Created);", "Exit", "{", "fiber_id:",
+  let [completes, exited, resume, step, cancel] := bodies | none
+  guard (completes == [
+    "status:", "u64,", "typed_failures:", "bool)", "->", "bool", "{", "status", "==",
+    "EXIT_COMPLETE", "||", "status", "==", "EXIT_CANCELLED", "||", "(status", "==", "EXIT_FAILED",
+    "&&", "typed_failures)"])
+  guard (resume == [
+    "D:", "Driver](inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "event:", "Event)",
+    "eff", "[Fail[RuntimeError],", "Ffi[FiberSys],", "Ffi[Switch],", "Ffi[PulseSys]]", "{", "let",
+    "task", "=", "event.task;", "let", "mut", "owner", "=", "task_at(in", "rt,", "task);", "if",
+    "owner.phase", "!=", "TASK_LIVE", "{", "record_failure(inout", "rt,", "owner.fiber_id,",
+    "FAILURE_FAULT,", "FAULT_NO_FIBER,", "false);", "return;", "}", "let", "fiber", "=",
+    "owner.fiber;", "let", "created", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_STATE)",
+    "==", "STATE_CREATED;", "let", "op", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_OP);",
+    "let", "(reason,", "point)", "=", "resume_point(created,", "event.kind,", "op);", "if",
+    "reason", "!=", "FAULT_NONE", "{", "fault(inout", "rt,", "task,", "reason);", "return;", "}",
+    "let", "cancel", "=", "takes_cancel(", "event.cancelled,", "owner.bound", "&&", "rt.cancelled,",
+    "owner.cancel", "!=", "CANCEL_NONE,", ");", "if", "cancel", "{", "owner.cancel", "=", "point;",
+    "set_task(inout", "rt,", "task,", "owner);", "}", "let", "kind", "=", "if", "cancel", "{",
+    "fiber_cancel(inout", "rt.fibers,", "fiber)", "}", "else", "if", "created", "{",
+    "fiber_begin(inout", "rt.fibers,", "fiber)", "}", "else", "if", "event.kind", "==",
+    "EVENT_YIELD", "{", "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_VALUE,", "0,",
+    "NONE)", "}", "else", "{", "deliver_read(inout", "rt,", "task,", "event)", "};", "step(inout",
+    "rt,", "inout", "driver,", "task,", "kind);"])
+  guard (step == [
+    "D:", "Driver](inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "task:", "u64,",
+    "sink", "kind:", "u64)", "eff", "[Fail[RuntimeError],", "Ffi[FiberSys],", "Ffi[Switch],",
+    "Ffi[PulseSys]]", "{", "let", "fiber", "=", "task_at(in", "rt,", "task).fiber;", "loop", "{",
+    "if", "kind", "==", "KIND_FAULT", "{", "fault(inout", "rt,", "task,", "FAULT_REJECTED_RESUME);",
+    "return;", "}", "if", "kind", "==", "KIND_EXITED", "{", "exited(inout", "rt,", "task);",
+    "return;", "}", "let", "op", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_OP);", "let",
+    "want", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_ARG0);", "let", "dest", "=",
+    "fiber_word(in", "rt.fibers,", "fiber,", "WORD_ARG1);", "let", "owner", "=", "task_at(in",
+    "rt,", "task);", "let", "mut", "errno", "=", "ENOSYS;", "if", "op", "==", "OP_YIELD", "{",
+    "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_YIELD,", "cancelled:", "false,", "errno:",
+    "0,", "start:", "0,", "len:", "0,", "});", "return;", "}", "if", "op", "==", "OP_READ", "{",
+    "if", "want", ">", "MAX_READ", "{", "errno", "=", "EINVAL;", "}", "else", "if",
+    "!owner.has_file", "{", "errno", "=", "EBADF;", "}", "else", "{", "let", "frame", "=",
+    "fiber_word(in", "rt.fibers,", "fiber,", "WORD_DATA_LEN);", "if", "dest", ">", "frame", "||",
+    "want", ">", "frame", "-%", "dest", "{", "errno", "=", "EFAULT;", "}", "else", "{", "let",
+    "refused", "=", "driver.submit(Request", "{", "task,", "file:", "owner.file,", "offset:",
+    "owner.read_offset,", "len:", "want,", "});", "if", "refused", "!=", "0", "{",
+    "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_IO,", "cancelled:", "false,", "errno:",
+    "refused,", "start:", "0,", "len:", "0,", "});", "}", "return;", "}", "}", "}", "kind", "=",
+    "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_ERROR,", "errno,", "NONE);", "}"])
+  guard (cancel == [
+    "{", "debug_assert_eq!(self.state(),", "FiberState::Created);", "Exit", "{", "fiber_id:",
     "self.id(),", "status:", "exit::CANCELLED,", "result:", "0,", "data:",
-    "self.data.bytes().to_vec(),", "parks:", "0,", "data_relocations:",
-    "self.data.relocations(),", "}"])
-  let "mut" :: "self," :: "mut" :: "outcome:" :: "Outcome)" :: "->" :: "Step<Self>" :: "{" ::
-    "loop" :: "{" :: "let" :: "k" :: "=" :: "match" :: "outcome" :: "{" ::
-    "Outcome::Exited(e)" :: "=>" :: "{" :: "self.record_exit(&e);" :: "return" :: "match" ::
-    "e.status" :: "{" :: "exit::COMPLETE" :: "|" :: "exit::CANCELLED" :: "=>" :: normal ::
-    "exit::FAILED" :: "if" :: "self.typed_failures" :: "=>" :: typed :: "exit::FAILED" ::
-    "=>" :: untyped :: "\"native" :: "fiber" :: "{}" :: "failed" :: "with" :: "code" ::
-    "{}\"," :: "e.fiber_id," :: "e.result" :: "))," :: "other" :: "=>" :: unknown :: rest := step | none
-  guard (rest == ["\"native", "fiber", "{}", "violated", "the", "ABI", "(status", "{other})\",",
-    "e.fiber_id", ")),", "};", "}", "Outcome::Parked(k)", "=>", "k,", "};", "let", "request",
-    "=", "k.request();", "let", "immediate", "=", "match", "request.op", "{", "OP_YIELD", "=>",
-    "{", "self.state", "=", "Some(State::Parked(k));", "return", "Step::Yield(self);", "}",
-    "OP_READ", "if", "request.arg0", ">", "MAX_READ", "=>",
-    "Resumption::error(request.evidence,", "EINVAL),", "OP_READ", "=>", "match",
-    "self.file.take()", "{", "Some(file)", "=>", "{", "let", "len", "=", "request.arg0", "as",
-    "usize;", "if", "let", "Err(code)", "=", "destination(&k,", "len)", "{", "self.file", "=",
-    "Some(file);", "Resumption::error(request.evidence,", "code)", "}", "else", "{", "let",
-    "offset", "=", "self.read_offset;", "self.state", "=", "Some(State::Parked(k));", "return",
-    "Step::Io(Request", "{", "file,", "buffer:", "vec![0;", "len],", "continuation:", "self,",
-    "operation:", "Operation::Read,", "offset,", "});", "}", "}", "None", "=>",
-    "Resumption::error(request.evidence,", "EBADF),", "},", "_", "=>",
-    "Resumption::error(request.evidence,", "ENOSYS),", "};", "outcome", "=", "match",
-    "k.resume(immediate)", "{", "Ok(o)", "=>", "o,", "Err(rejected)", "=>", "{", "let",
-    "reason", "=", "format!(\"native", "resume", "rejected:", "{}\",", "rejected.error);",
-    "return", "self.fault(State::Parked(rejected.continuation),", "reason);", "}", "};", "}"])
-  return ⟨← parseRoute normal, ← parseRoute typed, ← parseRoute untyped, ← parseRoute unknown⟩
+    "self.data.bytes().to_vec(),", "parks:", "0,", "data_relocations:", "self.data.relocations(),",
+    "}"])
+  let "inout" :: "rt:" :: "NativeRuntime," :: "task:" :: "u64)" :: "eff" ::
+    "[Fail[RuntimeError]," :: "Ffi[FiberSys]," :: "Ffi[Switch]]" :: "{" :: "let" :: "mut" ::
+    "ended" :: "=" :: "task_at(in" :: "rt," :: "task);" :: "let" :: "fiber" :: "=" ::
+    "ended.fiber;" :: "let" :: "status" :: "=" :: "fiber_word(in" :: "rt.fibers," :: "fiber," ::
+    "WORD_EXIT_STATUS);" :: "let" :: "result" :: "=" :: "fiber_word(in" :: "rt.fibers," ::
+    "fiber," :: "WORD_RESULT);" :: "let" :: "parks" :: "=" :: "fiber_word(in" :: "rt.fibers," ::
+    "fiber," :: "WORD_PARKS);" :: "if" :: "ended.bound" :: "{" :: "match" :: "take_held(inout" ::
+    "rt," :: "task)" :: "{" :: "Option::Some(entry)" :: "=>" :: "escrow_finish(" :: "inout" ::
+    "rt.pool," :: "sink" :: "entry.lease," :: "status" :: "==" :: "EXIT_COMPLETE," ::
+    "ended.cancel" :: "!=" :: "CANCEL_NONE," :: ")," :: "Option::None" :: "=>" :: "{}" :: "}" ::
+    "rt.records.push(TaskRecord" :: "{" :: "fiber_id:" :: "ended.fiber_id," :: "status," ::
+    "result," :: "cancelled:" :: "ended.cancel," :: "parks," :: "});" :: "}" :: "if" ::
+    "exit_completes(status," :: "ended.typed_failures)" :: "{" :: normal :: "rt," :: "fiber," ::
+    "status," :: "result);" :: "}" :: "else" :: "if" :: "status" :: "==" :: "EXIT_FAILED" :: "{" ::
+    untyped :: "rt," :: "ended.fiber_id," :: "FAILURE_EXIT," :: "result," :: "false);" :: "}" ::
+    "else" :: "{" :: unknown ::
+    rest := exited | none
+  guard (rest == [
+    "rt,", "ended.fiber_id,", "FAILURE_ABI,", "status,", "false);", "}", "ended.phase", "=",
+    "TASK_ENDED;", "ended.bound", "=", "false;", "ended.leased", "=", "false;", "set_task(inout",
+    "rt,", "task,", "ended);", "let", "_", "=", "fiber_destroy(inout", "rt.fibers,", "fiber);"])
+  return ⟨← parseRoute normal, ← parseRoute normal, ← parseRoute untyped, ← parseRoute unknown⟩
 
 def handler : Handler := ⟨.complete, .complete, .failed, .failed⟩
 
 theorem handler_decoded : parseHandler taskBodies = some handler := by decide +kernel
 
 theorem missing_record :
-    parseHandler (taskBodies.map (·.erase "self.record_exit(&e);")) = none := by decide +kernel
+    parseHandler (taskBodies.map (·.erase "rt.records.push(TaskRecord")) = none := by decide +kernel
 
 theorem missing_cancel :
-    parseHandler (taskBodies.map (·.erase "self.step(Outcome::Exited(fiber.cancel()))")) = none := by
+    parseHandler (taskBodies.map (·.erase "fiber_cancel(inout")) = none := by
   decide +kernel
 
 def Handler.route (h : Handler) (typed : Bool) (status : UInt64) : Route :=

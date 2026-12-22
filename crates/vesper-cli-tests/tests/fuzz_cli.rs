@@ -208,6 +208,30 @@ fn fuzz_finds_shrinks_and_writes_an_overflow_regression() {
     assert!(written.contains("fn midpoint_regression_2()"), "{written}");
 }
 
+// A `@fuzz_prop` draws its `Arbitrary` argument from the fuzzer's tape, and
+// the failure shrinks to the smallest value.
+#[test]
+fn fuzz_shrinks_a_property_over_arbitrary_values() {
+    const SOURCE: &str = r#"@derive(Arbitrary)
+enum Record {
+    Put(u8),
+    Commit,
+}
+
+@fuzz_prop
+fn prop_log_stays_empty(in log: ChunkSeq[Record]) -> bool {
+    log.len() == 0
+}
+"#;
+    let temp = Temp::new();
+    let file = temp.path("log.ves");
+    fs::write(&file, SOURCE).unwrap();
+    let o = vesper(&["fuzz", &file, "--target", "prop_log_stays_empty"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("prop_log_stays_empty([Put(0)])"), "{t}");
+}
+
 #[test]
 fn fuzz_reports_no_failure_within_budget_deterministically() {
     let file = fixture();

@@ -50,22 +50,22 @@ fn release(inout lock: IsrSpinLock, sink held: HeldLock) -> IrqGuard {
     }
 }
 
-fn release_from_isr(inout lock: IsrSpinLock, sink held: IsrHeldLock) {
+fn release_from_isr(inout lock: IsrSpinLock, sink held: IsrHeldLock) -> IsrCtx {
     match lock.unlock_from_isr(sink held) {
-        IsrUnlocked::IsrLockReleased => {},
+        IsrUnlocked::IsrLockReleased(ctx) => ctx,
         IsrUnlocked::IsrLockOther(kept) => release_from_isr(inout lock, sink kept),
     }
 }
 
 impl IsrHandlers for Service {
-    fn service(inout self, in ctx: IsrCtx) {
+    fn service(inout self, sink ctx: IsrCtx) -> IsrCtx {
         let irq = ctx.irq();
         if irq == UNSERVICED_IRQ {
-            return;
+            return ctx;
         }
         word(inout self.log, "isr");
         num(inout self.log, irq);
-        match self.lock.lock_from_isr(in ctx) {
+        let done = match self.lock.lock_from_isr(sink ctx) {
             IsrLocked::IsrLockTaken(held) => {
                 let value = match self.lock.value_from_isr(in held) {
                     Option::Some(v) => v,
@@ -75,14 +75,16 @@ impl IsrHandlers for Service {
                 word(inout self.log, "took");
                 num(inout self.log, value +% irq +% 1);
                 flag(inout self.log, stored);
-                release_from_isr(inout self.lock, sink held);
+                release_from_isr(inout self.lock, sink held)
             },
-            IsrLocked::IsrLockDenied(error) => {
+            IsrLocked::IsrLockDenied { ctx: unused, error } => {
                 word(inout self.log, "denied");
                 lock_error(inout self.log, in error);
+                unused
             },
-        }
+        };
         end(inout self.log);
+        done
     }
 }
 
@@ -395,8 +397,9 @@ struct Silent {
 }
 
 impl IsrHandlers for Silent {
-    fn service(inout self, in ctx: IsrCtx) {
+    fn service(inout self, sink ctx: IsrCtx) -> IsrCtx {
         self.calls = self.calls +% 1;
+        ctx
     }
 }
 
@@ -448,17 +451,26 @@ pub fn other_cpu_refused() -> bool {
     let guard = second.disable_local_save(inout ledger);
     let refused = match first.next_irq() {
         NextIrq::NoIrq => false,
-        NextIrq::NextService(servicing) => match second.finish_irq(sink servicing) {
+        NextIrq::NextService(ctx) => match second.finish_irq(sink ctx) {
             Finished::IrqFinished => false,
             Finished::IrqOtherCpu(back) => {
                 let untouched = !second.interrupts_enabled() && second.delivered().len() == 0;
                 match first.finish_irq(sink back) {
                     Finished::IrqFinished => untouched && first.interrupts_enabled(),
-                    Finished::IrqOtherCpu(_) => false,
-                    Finished::IrqStillMasked(_) => false,
+                    Finished::IrqOtherCpu(other) => {
+                        other.abandon();
+                        false
+                    },
+                    Finished::IrqStillMasked(other) => {
+                        other.abandon();
+                        false
+                    },
                 }
             },
-            Finished::IrqStillMasked(_) => false,
+            Finished::IrqStillMasked(other) => {
+                other.abandon();
+                false
+            },
         },
     };
     restored(inout second, inout ledger, sink guard, refused)
@@ -472,18 +484,27 @@ pub fn masked_finish_refused() -> bool {
     cpu.post_irq(0);
     match cpu.next_irq() {
         NextIrq::NoIrq => false,
-        NextIrq::NextService(servicing) => {
+        NextIrq::NextService(ctx) => {
             let guard = cpu.disable_local_save(inout ledger);
-            match cpu.finish_irq(sink servicing) {
+            match cpu.finish_irq(sink ctx) {
                 Finished::IrqFinished => restored(inout cpu, inout ledger, sink guard, false),
-                Finished::IrqOtherCpu(_) => restored(inout cpu, inout ledger, sink guard, false),
+                Finished::IrqOtherCpu(other) => {
+                    other.abandon();
+                    restored(inout cpu, inout ledger, sink guard, false)
+                },
                 Finished::IrqStillMasked(back) => {
                     let held = !cpu.interrupts_enabled() && cpu.delivered().len() == 0;
                     let kept = restored(inout cpu, inout ledger, sink guard, held);
                     match cpu.finish_irq(sink back) {
                         Finished::IrqFinished => kept && cpu.interrupts_enabled(),
-                        Finished::IrqOtherCpu(_) => false,
-                        Finished::IrqStillMasked(_) => false,
+                        Finished::IrqOtherCpu(other) => {
+                            other.abandon();
+                            false
+                        },
+                        Finished::IrqStillMasked(other) => {
+                            other.abandon();
+                            false
+                        },
                     }
                 },
             }
@@ -501,7 +522,10 @@ pub fn masked_entry_refused() -> bool {
     cpu.post_irq(1);
     let under_guard = match cpu.next_irq() {
         NextIrq::NoIrq => cpu.pending() == 2,
-        NextIrq::NextService(_) => false,
+        NextIrq::NextService(other) => {
+            other.abandon();
+            false
+        },
     };
     if !restored(inout cpu, inout ledger, sink guard, under_guard) {
         return false;
@@ -514,12 +538,21 @@ pub fn masked_entry_refused() -> bool {
         NextIrq::NextService(first) => {
             let nested = match cpu.next_irq() {
                 NextIrq::NoIrq => cpu.pending() == 1,
-                NextIrq::NextService(_) => false,
+                NextIrq::NextService(other) => {
+                    other.abandon();
+                    false
+                },
             };
             match cpu.finish_irq(sink first) {
                 Finished::IrqFinished => nested,
-                Finished::IrqOtherCpu(_) => false,
-                Finished::IrqStillMasked(_) => false,
+                Finished::IrqOtherCpu(other) => {
+                    other.abandon();
+                    false
+                },
+                Finished::IrqStillMasked(other) => {
+                    other.abandon();
+                    false
+                },
             }
         },
     }

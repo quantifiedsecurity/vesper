@@ -1,0 +1,76 @@
+//! The runtime's driver over the host's completion I/O: a driver that
+//! `@vesper/pulse` selected, so epoll or io_uring on Linux, kqueue on macOS
+//! and IOCP on Windows. The driver holds each read's buffer and knows a task
+//! only by the token it was submitted with.
+
+use @vesper/pulse::Operation;
+use @vesper/pulse::select::{
+    AnyDriver,
+    any_driver_cancel_all,
+    any_driver_close,
+    any_driver_pending,
+    any_driver_poll,
+    any_driver_submit,
+    host_file,
+};
+
+use self::runtime::{Completion, Completions, Driver, Request};
+
+pub struct KernelDriver {
+    any: AnyDriver,
+}
+
+pub fn kernel_driver(sink any: AnyDriver) -> KernelDriver {
+    KernelDriver { any }
+}
+
+/// Close the driver: the number of requests it abandoned.
+pub fn kernel_driver_close(sink driver: KernelDriver) -> u64 eff [Ffi[PulseSys]] {
+    let KernelDriver { any } = driver;
+    any_driver_close(sink any)
+}
+
+impl Driver for KernelDriver {
+    fn submit(inout self, request: Request) -> u32 eff [Ffi[PulseSys]] {
+        let mut buffer = ChunkSeq::with_capacity[u8](request.len);
+        buffer.resize(request.len, 0);
+        match any_driver_submit(
+            inout self.any,
+            host_file(request.file),
+            Operation::Read,
+            in buffer.as_slice(),
+            request.offset,
+            request.task,
+        ) {
+            Result::Ok(_id) => 0,
+            Result::Err(errno) => errno,
+        }
+    }
+
+    fn poll(inout self, wait: bool, inout done: Completions) -> u32 eff [Ffi[PulseSys]] {
+        let polled = any_driver_poll(inout self.any, wait);
+        for i in 0..polled.completions.len() {
+            match polled.completions.try_get(i) {
+                Option::Some(completed) => {
+                    let start = done.data.len();
+                    let len = if completed.ok { completed.len } else { 0 };
+                    for k in 0..len {
+                        done.data.push(polled.data.try_get(completed.start +% k).unwrap_or(0));
+                    }
+                    let errno = if completed.ok { 0 } else { completed.errno };
+                    done.items.push(Completion { task: completed.token, errno, start, len });
+                }
+                Option::None => {}
+            }
+        }
+        polled.error
+    }
+
+    fn pending(in self) -> u64 {
+        any_driver_pending(in self.any)
+    }
+
+    fn cancel_all(inout self) -> u32 eff [Ffi[PulseSys]] {
+        any_driver_cancel_all(inout self.any)
+    }
+}

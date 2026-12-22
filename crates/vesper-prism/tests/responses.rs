@@ -128,7 +128,7 @@ fn status_is_numeric_final_and_reason_is_never_caller_text() {
             ResponseLimits::default()
         )
         .unwrap_err(),
-        ResponseError::UnsupportedUpgrade
+        ResponseError::ResponseUpgrade
     );
     assert_eq!(
         encode(404, ResponseContext::Ordinary, b""),
@@ -175,7 +175,7 @@ fn encoder_exclusively_owns_framing_and_connection_fields() {
             plan(200, ResponseContext::Ordinary, 0)
                 .header(name, b"chunked")
                 .unwrap_err(),
-            ResponseError::UnsupportedTransferCoding,
+            ResponseError::ResponseTransferCoding,
             "{name}"
         );
     }
@@ -183,7 +183,7 @@ fn encoder_exclusively_owns_framing_and_connection_fields() {
         plan(200, ResponseContext::Ordinary, 0)
             .header("UpGrAdE", b"websocket")
             .unwrap_err(),
-        ResponseError::UnsupportedUpgrade
+        ResponseError::ResponseUpgrade
     );
 }
 
@@ -317,7 +317,7 @@ fn independent_head_body_total_and_header_count_limits_are_exact() {
             }
         )
         .unwrap_err(),
-        ResponseError::HeadLimit
+        ResponseError::ResponseHeadLimit
     );
     assert_eq!(
         ResponseBuilder::new(
@@ -331,7 +331,7 @@ fn independent_head_body_total_and_header_count_limits_are_exact() {
             }
         )
         .unwrap_err(),
-        ResponseError::HeaderCountLimit
+        ResponseError::ResponseHeaderCountLimit
     );
     assert_eq!(
         ResponseBuilder::new(
@@ -345,7 +345,7 @@ fn independent_head_body_total_and_header_count_limits_are_exact() {
             }
         )
         .unwrap_err(),
-        ResponseError::BodyLimit
+        ResponseError::ResponseBodyLimit
     );
     assert_eq!(
         ResponseBuilder::new(
@@ -387,7 +387,7 @@ fn independent_head_body_total_and_header_count_limits_are_exact() {
             head_limits
         )
         .unwrap_err(),
-        ResponseError::BodyLimit
+        ResponseError::ResponseBodyLimit
     );
     // 204/304 have one generated header rather than two.
     assert!(
@@ -445,7 +445,7 @@ fn added_fields_are_size_checked_before_retaining_copies() {
         })
         .header("X", b"ab")
         .unwrap_err(),
-        ResponseError::HeadLimit
+        ResponseError::ResponseHeadLimit
     );
     assert_eq!(
         create(ResponseLimits {
@@ -454,7 +454,7 @@ fn added_fields_are_size_checked_before_retaining_copies() {
         })
         .header("X", b"ab")
         .unwrap_err(),
-        ResponseError::HeaderCountLimit
+        ResponseError::ResponseHeaderCountLimit
     );
     assert_eq!(
         create(ResponseLimits {

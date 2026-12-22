@@ -68,7 +68,7 @@ use @vesper/front::lex::{
     max_tokens,
     token_end,
 };
-use @vesper/vasm::lower;
+use @vesper/vasm::{Lowered, check_wire, lower, module_files, wire_modules};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use @vesper/verify-source::boolean_contract::{
     Preparation,
@@ -523,17 +523,50 @@ fn path_error(
     manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
 }
 
+// The first pinned layout of the `.vasm` file `source` that differs from its
+// wire struct in the package at `dir`, or nothing refused.
+fn wire_check(inout l: Ld, in dir: Slice[u8], in source: Slice[u8]) -> Lowered eff [Ffi[StdFs]] {
+    let modules = wire_modules(in source);
+    for i in 0..modules.len() {
+        let mut body = ChunkSeq::new[u8]();
+        match modules.try_get(i) {
+            Option::Some(segments) => {
+                let files = module_files(in segments.as_slice());
+                for k in 0..files.len() {
+                    match files.try_get(k) {
+                        Option::Some(name) => {
+                            let file = join(in dir, in name.as_slice(), l.windows);
+                            if is_file_path(in file.as_slice()) {
+                                body = read_text(inout l, in file.as_slice());
+                                break;
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+        let checked = check_wire(in source, i, in body.as_slice());
+        if !checked.ok {
+            return checked;
+        }
+    }
+    Lowered { ok: true, text: ChunkSeq::new[u8](), line: 0, message: ChunkSeq::new[u8]() }
+}
+
 // The text of one library file as @vesper/vsys reads it: a `.vasm` file
 // lowered, a `.vsys` file as it is. False, with the manifest error recorded,
 // for a file that is refused.
 fn library_text(
     inout l: Ld,
+    in dir: Slice[u8],
     in shown: Slice[u8],
     in field: Str,
     in written: Slice[u8],
     assembly: bool,
     inout text: ChunkSeq[u8],
-) -> bool {
+) -> bool eff [Ffi[StdFs]] {
     if !assembly {
         if declares_assembly(in text.as_slice()) {
             path_error(inout l, in shown, field, in written, HAND_ASSEMBLY);
@@ -541,7 +574,13 @@ fn library_text(
         }
         return true;
     }
-    let lowered = lower(in text.as_slice());
+    let mut lowered = lower(in text.as_slice());
+    if lowered.ok {
+        let wires = wire_check(inout l, in dir, in text.as_slice());
+        if !wires.ok {
+            lowered = wires;
+        }
+    }
     if !lowered.ok {
         let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
         why.extend(in "line ".as_bytes());
@@ -2192,7 +2231,15 @@ fn package_with_buffers(
                 if l.failed {
                     return 0;
                 }
-                if !library_text(inout l, in shown, field, in written, assembly, inout ttext) {
+                if !library_text(
+                    inout l,
+                    in dir,
+                    in shown,
+                    field,
+                    in written,
+                    assembly,
+                    inout ttext,
+                ) {
                     refused = true;
                     break;
                 }
@@ -2245,7 +2292,7 @@ fn package_with_buffers(
             if l.failed {
                 return 0;
             }
-            if !library_text(inout l, in shown, field, in written, assembly, inout text) {
+            if !library_text(inout l, in dir, in shown, field, in written, assembly, inout text) {
                 continue;
             }
             if l.host != no_target() {

@@ -61,10 +61,10 @@ impl Abi for crate::forward::response::abi::ResponseError {
             crate::forward::response::abi::ResponseError::UnsupportedConnect => {
                 out[0] = 1;
             }
-            crate::forward::response::abi::ResponseError::UnsupportedUpgrade => {
+            crate::forward::response::abi::ResponseError::ResponseUpgrade => {
                 out[0] = 2;
             }
-            crate::forward::response::abi::ResponseError::UnsupportedTransferCoding => {
+            crate::forward::response::abi::ResponseError::ResponseTransferCoding => {
                 out[0] = 3;
             }
             crate::forward::response::abi::ResponseError::ReservedHeader => {
@@ -87,19 +87,19 @@ impl Abi for crate::forward::response::abi::ResponseError {
             crate::forward::response::abi::ResponseError::LengthOverflow => {
                 out[0] = 9;
             }
-            crate::forward::response::abi::ResponseError::HeadLimit => {
+            crate::forward::response::abi::ResponseError::ResponseHeadLimit => {
                 out[0] = 10;
             }
-            crate::forward::response::abi::ResponseError::HeaderCountLimit => {
+            crate::forward::response::abi::ResponseError::ResponseHeaderCountLimit => {
                 out[0] = 11;
             }
-            crate::forward::response::abi::ResponseError::BodyLimit => {
+            crate::forward::response::abi::ResponseError::ResponseBodyLimit => {
                 out[0] = 12;
             }
             crate::forward::response::abi::ResponseError::TotalLimit => {
                 out[0] = 13;
             }
-            crate::forward::response::abi::ResponseError::AllocationFailed => {
+            crate::forward::response::abi::ResponseError::ResponseAllocationFailed => {
                 out[0] = 14;
             }
         }
@@ -108,19 +108,19 @@ impl Abi for crate::forward::response::abi::ResponseError {
         match words[0] {
             0 => crate::forward::response::abi::ResponseError::UnsupportedStatus,
             1 => crate::forward::response::abi::ResponseError::UnsupportedConnect,
-            2 => crate::forward::response::abi::ResponseError::UnsupportedUpgrade,
-            3 => crate::forward::response::abi::ResponseError::UnsupportedTransferCoding,
+            2 => crate::forward::response::abi::ResponseError::ResponseUpgrade,
+            3 => crate::forward::response::abi::ResponseError::ResponseTransferCoding,
             4 => crate::forward::response::abi::ResponseError::ReservedHeader,
             5 => crate::forward::response::abi::ResponseError::InvalidHeaderName,
             6 => crate::forward::response::abi::ResponseError::InvalidHeaderValue,
             7 => crate::forward::response::abi::ResponseError::BodyForbidden,
             8 => crate::forward::response::abi::ResponseError::LengthMismatch { expected: Abi::get(&words[1..]), actual: Abi::get(&words[2..]) },
             9 => crate::forward::response::abi::ResponseError::LengthOverflow,
-            10 => crate::forward::response::abi::ResponseError::HeadLimit,
-            11 => crate::forward::response::abi::ResponseError::HeaderCountLimit,
-            12 => crate::forward::response::abi::ResponseError::BodyLimit,
+            10 => crate::forward::response::abi::ResponseError::ResponseHeadLimit,
+            11 => crate::forward::response::abi::ResponseError::ResponseHeaderCountLimit,
+            12 => crate::forward::response::abi::ResponseError::ResponseBodyLimit,
             13 => crate::forward::response::abi::ResponseError::TotalLimit,
-            14 => crate::forward::response::abi::ResponseError::AllocationFailed,
+            14 => crate::forward::response::abi::ResponseError::ResponseAllocationFailed,
             tag => panic!("invalid ResponseError tag {tag} from Vesper"),
         }
     }

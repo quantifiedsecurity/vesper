@@ -55,7 +55,7 @@ use @vesper/ast::generators::{
     lower_deferred_generators,
 };
 use @vesper/ast::lower::{lower_source, lower_source_with_limit};
-use @vesper/check-collect::name_text;
+use @vesper/check-collect::{name_text, plain_conformance_module};
 use @vesper/check-core-typing::exprs::{
     Ck,
     FROZEN_UNTYPED_CALLEE,
@@ -78,8 +78,10 @@ use @vesper/check-data::names::{
 };
 use @vesper/check-data::types::{TyKind, TyPass, Types};
 use @vesper/check-data::util::{n32, u32_at, u64_at, w};
-use @vesper/check-world::probe_typing_input_words_of;
+use @vesper/check-world::{probe_frontend_typing_input_words_of, probe_typing_input_words_of};
+use self::dyn_lower::{DynStage, lower_dyn_module};
 use self::linear::{DRAIN_METHOD, ex_type, method_fn, param_pass_of};
+use self::pact_ast::{NO_BUILTINS, pact_pass1_ast};
 use self::unknown_types::fn_node;
 
 // The status word of the typing input: 1 when it built the stream.
@@ -342,6 +344,40 @@ fn probe_oracle(in ast: Ast, in ck: Ck, in shells: ChunkSeq[GeneratorShell]) -> 
     oracle
 }
 
+fn frontend_probe_words_of(in source: Str, in candidate: Ast) -> ChunkSeq[u64] {
+    match plain_conformance_module(in source, in candidate) {
+        Option::Some(plain) => {
+            let words = probe_frontend_typing_input_words_of(in source, in plain);
+            if u64_at(in words, 0) == STREAM_BUILT {
+                return words;
+            }
+        },
+        Option::None => {},
+    }
+    match pact_pass1_ast(in source, in candidate, NO_BUILTINS) {
+        Option::Some(first) => {
+            let words = probe_frontend_typing_input_words_of(in source, in first);
+            if u64_at(in words, 0) == STREAM_BUILT {
+                return words;
+            }
+        },
+        Option::None => {},
+    }
+    probe_typing_input_words_of(in source, in candidate)
+}
+
+fn shell_probe_words(in source: Str, in ast: Ast) -> ChunkSeq[u64] {
+    let words = probe_typing_input_words_of(in source, in ast);
+    if u64_at(in words, 0) == STREAM_BUILT {
+        return words;
+    }
+    match lower_dyn_module(in ast) {
+        DynStage::DynNone => frontend_probe_words_of(in source, in ast),
+        DynStage::DynRejected(_) => words,
+        DynStage::DynLoweredModule(lowered) => frontend_probe_words_of(in source, in lowered.ast),
+    }
+}
+
 // The module `ast` with its deferred generator shells lowered, as Stage 2
 // lowers them (`lower_deferred_shells`), or why not. `source` is the text
 // the module's spans index.
@@ -369,7 +405,7 @@ pub fn lower_shells(in source: Str, sink ast: Ast) -> ShellLowering {
         }
     }
     let shells = generator_shells(in ast);
-    let words = probe_typing_input_words_of(in source, in ast);
+    let words = shell_probe_words(in source, in ast);
     if u64_at(in words, 0) != STREAM_BUILT {
         return ShellLowering::Refused(ShellRefusal::Frontend);
     }

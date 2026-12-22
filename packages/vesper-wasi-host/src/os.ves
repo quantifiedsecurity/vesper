@@ -1,7 +1,7 @@
 // Linux x86-64 system calls. A call answers its result, or `0 -% errno`, which
 // `failed` tells apart.
 use self::state::{WORD};
-use @vesper/wasmtime::{allocate, byte_at, release, word_at, write_bytes, write_word};
+use @vesper/wasmtime::{allocate, byte_at, release, word_at, write_byte, write_bytes, write_word};
 
 // System call numbers.
 const SYS_PREAD: u64 = 17;
@@ -13,6 +13,25 @@ const SYS_LSEEK: u64 = 8;
 const SYS_DUP: u64 = 32;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_OPENAT2: u64 = 437;
+const SYS_FSYNC: u64 = 74;
+const SYS_FDATASYNC: u64 = 75;
+const SYS_FTRUNCATE: u64 = 77;
+const SYS_FADVISE64: u64 = 221;
+const SYS_MKDIRAT: u64 = 258;
+const SYS_UNLINKAT: u64 = 263;
+const SYS_RENAMEAT: u64 = 264;
+const SYS_LINKAT: u64 = 265;
+const SYS_SYMLINKAT: u64 = 266;
+const SYS_READLINKAT: u64 = 267;
+const SYS_UTIMENSAT: u64 = 280;
+// The permissions of a directory a guest creates, before the umask: 0o777.
+const DIRECTORY_MODE: u64 = 511;
+// `utimensat`'s flag to set the times of a link itself.
+const AT_SYMLINK_NOFOLLOW: u64 = 256;
+const OPEN_FILES: Str = "/proc/self/fd/";
+// The decimal digits of the largest `u64`.
+const MOST_DIGITS: u64 = 20;
+const DIGIT_ZERO: u8 = 48;
 // `openat2`'s directory for a path relative to the working directory, -100.
 const AT_WORKING_DIRECTORY: u64 = 18446744073709551516;
 
@@ -49,8 +68,18 @@ const MOST_ERRNO: u64 = 4095;
 const C_FAILURE: u64 = 18446744073709551615;
 const ERRNO_MASK: u64 = 4294967295;
 const AGAIN: u64 = 11;
-pub const INVALID_ARGUMENT: u64 = 22;
+// Errno values the host names, or answers without asking the kernel.
+pub const NOT_PERMITTED: u64 = 1;
+pub const NO_ENTRY: u64 = 2;
+pub const BAD_DESCRIPTOR: u64 = 9;
 pub const NO_MEMORY: u64 = 12;
+pub const NOT_DIRECTORY: u64 = 20;
+pub const INVALID_ARGUMENT: u64 = 22;
+pub const OVERFLOW: u64 = 75;
+
+pub const DOT: u8 = 46;
+// `.` and the NUL that ends it.
+const DOT_PATH_BYTES: u64 = 2;
 
 // `struct stat` of x86-64.
 pub const STAT_BYTES: u64 = 144;
@@ -87,7 +116,11 @@ pub fn errno_of(result: u64) -> u64 {
 
 fn system(number: u64, first: u64, second: u64, third: u64, fourth: u64) -> u64
     eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
-    let result = WasiSystem::syscall(number, first, second, third, fourth);
+    outcome(WasiSystem::syscall(number, first, second, third, fourth))
+}
+
+// A call's result, or `0 -% errno`.
+fn outcome(result: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
     if result != C_FAILURE {
         return result;
     }
@@ -114,6 +147,15 @@ fn holds_nul(data: u64, length: u64) -> bool eff [Ffi[WasmtimeMemory]] {
         }
     }
     false
+}
+
+// The path `.`, 0 when C has no memory. Released by the caller.
+pub fn dot_path() -> u64 eff [Ffi[WasmtimeMemory]] {
+    let path = allocate(DOT_PATH_BYTES, 1);
+    if path != 0 {
+        write_byte(path, DOT);
+    }
+    path
 }
 
 // Opens the NUL-terminated `path` beneath the directory `directory`. The kernel
@@ -177,6 +219,91 @@ pub fn duplicate(file: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
 
 fn two_bytes(address: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
     word_at(address) & ERRNO_MASK
+}
+
+pub fn make_directory(directory: u64, name: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_MKDIRAT, directory, name, DIRECTORY_MODE, 0)
+}
+
+pub fn remove_at(directory: u64, name: u64, flags: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_UNLINKAT, directory, name, flags, 0)
+}
+
+pub fn rename_at(old_directory: u64, old_name: u64, new_directory: u64, new_name: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_RENAMEAT, old_directory, old_name, new_directory, new_name)
+}
+
+pub fn hard_link(old_directory: u64, old_name: u64, new_directory: u64, new_name: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    outcome(
+        WasiSystem::syscall_five(SYS_LINKAT, old_directory, old_name, new_directory, new_name, 0),
+    )
+}
+
+pub fn make_symlink(target: u64, directory: u64, name: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_SYMLINKAT, target, directory, name, 0)
+}
+
+pub fn read_link(directory: u64, name: u64, buffer: u64, length: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_READLINKAT, directory, name, buffer, length)
+}
+
+// Sets the times of `name` in `directory`, of a link itself.
+pub fn set_file_times(directory: u64, name: u64, times: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_UTIMENSAT, directory, name, times, AT_SYMLINK_NOFOLLOW)
+}
+
+// `utimensat` takes no `O_PATH` descriptor, so such a file is named by its
+// entry under `/proc`.
+pub fn set_times_beneath(file: u64, times: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let prefix = OPEN_FILES.as_bytes();
+    let path = allocate(prefix.len() +% MOST_DIGITS +% 1, 1);
+    if path == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    write_bytes(path, in prefix);
+    let mut digits: u64 = 1;
+    let mut rest = file / 10;
+    while rest != 0 {
+        digits = digits +% 1;
+        rest = rest / 10;
+    }
+    let mut number = file;
+    for i in 0..digits {
+        let at = path +% prefix.len() +% (digits -% 1 -% i);
+        write_byte(at, DIGIT_ZERO +% wrapping_u8(number % 10));
+        number = number / 10;
+    }
+    let result = system(SYS_UTIMENSAT, AT_WORKING_DIRECTORY, path, times, 0);
+    release(path);
+    result
+}
+
+// Sets the times of an open file.
+pub fn set_open_times(file: u64, times: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_UTIMENSAT, file, 0, times, 0)
+}
+
+pub fn truncate(file: u64, size: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_FTRUNCATE, file, size, 0, 0)
+}
+
+pub fn sync_all(file: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_FSYNC, file, 0, 0, 0)
+}
+
+pub fn sync_data(file: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_FDATASYNC, file, 0, 0, 0)
+}
+
+pub fn advise_file(file: u64, offset: u64, length: u64, advice: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_FADVISE64, file, offset, length, advice)
 }
 
 // The metadata of an open file, `O_PATH` ones too. `None` when it cannot be

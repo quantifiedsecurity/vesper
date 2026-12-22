@@ -4,7 +4,16 @@
 // first error.
 
 test {
-    use self::{Assembly, Lowered, assemble_file, lower, name_of};
+    use self::{
+        Assembly,
+        Lowered,
+        assemble_file,
+        check_wire,
+        lower,
+        module_files,
+        name_of,
+        wire_modules,
+    };
 
     fn switch_source() -> Str {
         include_str("data/switch.vasm")
@@ -125,6 +134,99 @@ test {
         !lowered.ok && lowered.line == line && lowered.message.as_slice().eq(in message.as_bytes())
     }
 
+    // A layout pinned to a struct of another module.
+    fn pinned_source() -> Str {
+        "module a::m;\nlayout Frame : wire self::core::frames::Frame (size = 24, align = 1) {\n    g0 @ 0x00 : u64\n    g1 @ 0x08 : u64\n}\n"
+    }
+
+    // Whether the struct in `text` is that of `pinned_source`.
+    fn wire_agrees(in text: Str) -> bool {
+        check_wire(in pinned_source().as_bytes(), 0, in text.as_bytes()).ok
+    }
+
+    // Whether `text` is refused for `pinned_source`, at its layout, for `why`.
+    fn wire_differs(in text: Str, in why: Str) -> bool {
+        let checked = check_wire(in pinned_source().as_bytes(), 0, in text.as_bytes());
+        let mut want = ChunkSeq::new[u8]();
+        want.extend(
+            in "layout `Frame` does not match `self::core::frames::Frame`: ".as_bytes(),
+        );
+        want.extend(in why.as_bytes());
+        want.extend(in " (E0836)".as_bytes());
+        !checked.ok && checked.line == 2 && checked.message.as_slice().eq(in want.as_slice())
+    }
+
+    fn test_wire_layout_agrees_with_its_struct() -> bool {
+        wire_agrees(
+            in "const WORD: u64 = 8;\npub wire struct Frame {\n    pub g0: u64le, // first\n    g1: ByteArray[WORD],\n    tail: ZeroPad[8],\n}\n",
+        )
+            && wire_agrees(
+                in "wire struct Pair { low: u32le, high: u32be }\nwire struct Frame { g0: Pair, g1: i64, tail: ZeroPad[0x8], }\n",
+            )
+    }
+
+    fn test_wire_layout_differs_from_its_struct() -> bool {
+        wire_differs(
+            in "wire struct Frame { g0: u64le, extra: u32le, g1: u64le, tail: ZeroPad[4], }",
+            in "field `g1` is at 0xc there",
+        )
+            && wire_differs(
+                in "wire struct Frame { g0: u64le, g1: u64le, }",
+                in "the struct has size 16",
+            )
+            && wire_differs(
+                in "wire struct Frame { g0: u64le, other: u64le, tail: ZeroPad[8], }",
+                in "it has no field `g1`",
+            )
+            && wire_differs(
+                in "wire struct Frame { g0: u32le, pad: u32le, g1: u64le, tail: ZeroPad[8], }",
+                in "field `g0` is 4 bytes wide there",
+            )
+            && wire_differs(
+                in "/* wire struct Frame { g0: u64le, } */ struct Frame { g0: u64 }",
+                in "the module has no such wire struct",
+            )
+            && wire_differs(
+                in "wire struct Frame { g0: Word, g1: u64le, }",
+                in "the assembler does not read `Word` in it",
+            )
+    }
+
+    fn test_wire_module_names_its_files() -> bool {
+        let modules = wire_modules(in pinned_source().as_bytes());
+        let named = match modules.try_get(0) {
+            Option::Some(found) => found.as_slice().eq(in "core::frames".as_bytes()),
+            Option::None => false,
+        };
+        let files = module_files(in "core::frames".as_bytes());
+        let flat = match files.try_get(0) {
+            Option::Some(file) => file.as_slice().eq(in "src/core/frames.ves".as_bytes()),
+            Option::None => false,
+        };
+        let directory = match files.try_get(1) {
+            Option::Some(file) => file.as_slice().eq(in "src/core/frames/mod.ves".as_bytes()),
+            Option::None => false,
+        };
+        let root = wire_modules(
+            in "module a::m;\nlayout P : wire self::P (size = 8, align = 1) { a @ 0 : u64 }"
+                .as_bytes(),
+        );
+        let rooted = match root.try_get(0) {
+            Option::Some(found) => found.is_empty(),
+            Option::None => false,
+        };
+        modules.len() == 1 && named && flat && directory && rooted
+    }
+
+    // A pinned layout that no C struct has is declared only by its offsets.
+    fn test_wire_layout_without_a_c_struct() -> bool {
+        let lowered = lower(in pinned_source().as_bytes());
+        let want = "link = \"asm\") {\n}\n".as_bytes();
+        lowered.ok
+            && lowered.text.len() > want.len()
+            && lowered.text[(lowered.text.len() -% want.len())..lowered.text.len()].eq(in want)
+    }
+
     fn test_switch_matches_golden() -> bool {
         let lowered = lower(in switch_source().as_bytes());
         lowered.ok && lowered.text.as_slice().eq(in switch_library().as_bytes())
@@ -132,7 +234,10 @@ test {
 
     // @case no_module("layout P (size = 8, align = 8) { a @ 0 : u64 }", 1, "a file starts with `module package::name;`")
     // @case offset("module a::m;\nlayout P (size = 16, align = 8) { a @ 0 : u64, b @ 12 : u32 }", 2, "layout `P` does not match its C layout")
-    // @case narrow_pointer("module a::m;\nlayout P (size = 4, align = 4) { a @ 0 : u32 }\ncontract f(p : ptr[P]) -> Unit;", 3, "layout `P` is passed by pointer, so every field of it must be 8 bytes")
+    // @case narrow_pointer("module a::m;\nlayout P (size = 4, align = 4) { a @ 0 : u32 }\ncontract f(p : ptr[P]) -> Unit;", 3, "layout `P` is passed by pointer, so its fields must be 8 bytes each, with no gaps")
+    // @case pinned_align("module a::m;\nlayout P : wire self::P (size = 8, align = 8) { a @ 0 : u64 }", 2, "layout `P` is pinned to a wire struct, whose alignment is 1 (E0836)")
+    // @case pinned_gap_pointer("module a::m;\nlayout P : wire self::P (size = 16, align = 1) { a @ 8 : u64 }\ncontract f(p : ptr[P]) -> Unit;", 3, "layout `P` is passed by pointer, so its fields must be 8 bytes each, with no gaps")
+    // @case pinned_outside("module a::m;\nlayout P : wire other::P (size = 8, align = 1) { a @ 0 : u64 }", 2, "unexpected `other`")
     // @case no_routine("module a::m;\ncontract f() -> Unit;", 2, "contract `f` has no routine")
     // @case no_contract("module a::m;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\n}", 3, "routine `f` has no contract")
     // @case binding("module a::m;\ncontract f(a : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { in a : u64 = rsi } {\n>> -- ret\n}", 2, "parameter `a` is not bound to its argument register")

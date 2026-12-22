@@ -2,19 +2,25 @@
 use @vesper/wasmtime::{
     HostResource,
     ValueKind,
+    allocate,
     boxed,
     element_of,
+    length_of,
     take_host_resource,
     new_list,
     new_values,
     release,
+    scalar_of,
     set_bytes,
     set_host_resource,
     set_option,
     set_result,
     set_scalar,
     set_variant,
+    write_byte,
 };
+
+use self::os::{errno_of, error_code, failed};
 
 // The host's numbers for the resource types.
 pub const IO_ERROR: u32 = 1;
@@ -86,6 +92,28 @@ pub fn answer_ok_u64(value: u64, bits: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemo
     release(scratch);
 }
 
+// A copy of the list of bytes in `list`, 0 when C has no memory. Released by
+// the caller.
+pub fn bytes_of_list(list: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let count = length_of(list);
+    let buffer = allocate(count +% 1, 1);
+    if buffer != 0 {
+        for i in 0..count {
+            write_byte(buffer +% i, wrapping_u8(scalar_of(element_of(list, i))));
+        }
+    }
+    buffer
+}
+
+// The `result<_, error-code>` of the system call that returned `result`.
+pub fn answer_status(value: u64, result: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if failed(result) {
+        answer_error(value, error_code(errno_of(result)));
+    } else {
+        answer_done(value);
+    }
+}
+
 // The element `index` of a list of numbers.
 pub fn set_number(list: u64, index: u64, in kind: ValueKind, bits: u64) eff [Ffi[WasmtimeMemory]] {
     set_scalar(element_of(list, index), in kind, bits);
@@ -113,10 +141,11 @@ pub fn give_ok(context: u64, value: u64, ty: u32, rep: u32) -> u64
 }
 
 // `err(last-operation-failed(error))`, as a stream whose file failed answers.
-pub fn answer_stream_failed(context: u64, value: u64) -> u64
+// The error's rep is the errno of the failure.
+pub fn answer_stream_failed(context: u64, value: u64, errno: u64) -> u64
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let inner = new_values(1);
-    let error = give(context, inner, IO_ERROR, READY);
+    let error = give(context, inner, IO_ERROR, wrapping_u32(errno));
     if error == 0 {
         let scratch = new_values(1);
         set_variant(scratch, in "last-operation-failed".as_bytes(), boxed(inner));

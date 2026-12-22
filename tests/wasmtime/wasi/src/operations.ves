@@ -1,0 +1,218 @@
+// The file and stream calls of `data/operations.wat`. The logs are those
+// wasmtime-wasi 51 gives the same guest, except where a preopen is read-only,
+// which its command line cannot express: there they follow the permissions
+// its host checks. Checks are numbered from 50.
+use self::support::{below, holds, is, read_file, say};
+use @vesper/wasi-host::{WasiConfig, define_wasi, delete_wasi, new_wasi, preopen};
+use @vesper/wasmtime::{
+    ComponentFunction,
+    EngineSettings,
+    StoreLimits,
+    ValueKind,
+    call,
+    compile_component,
+    delete_values,
+    error_message,
+    exported_function,
+    instantiate,
+    new_engine,
+    new_store,
+    new_values,
+    set_fuel,
+    set_scalar,
+    string_of,
+};
+
+const GUEST: Str = "tests/wasmtime/wasi/data/operations.wat";
+const FUEL: u64 = 1000000000;
+const STACK_BYTES: u64 = 1048576;
+const MEMORY_BYTES: i64 = 16777216;
+const TABLE_ELEMENTS: i64 = 1000;
+const INSTANCES: i64 = 16;
+const TABLES: i64 = 16;
+const MEMORIES: i64 = 16;
+const STDIO_BYTES: u64 = 1024;
+
+const NAMES_AND_FILES: Str = "\nA:.h.uFFuhhFhF.y\nB:.hF.Fu<g><../../outside>muyF<../outside/created>Ffg0\nC:.hFmuuyFg0\nD:.uyy.mmoyFFe\nE:ouy..FzyyummF.yy.u\nF:..52(heXYo)()$()$(eX)ddgd\nG:.(he).(he____)d..........d\nH:..E...uyFF.E\nI:.dm101(he____).\nJ:..65536,.0,.r....65536,(abcdefghij_____kl)\nK:.[][abc]0,r2,1,[][]r[g][h][ij_____kl]xxxxx.r[efghij_____kl]\nL:...0,r4,0,r0,7,6,xxx(abcdefghij_____kl)..(abcdefghij_____kl!!)\nM:..ydmxxxx..rydmx...ydm";
+const DENIED: Str = "\nN:FFFFFFFFFF<schema.txt>\nO:FFF.FFFFFF..(alpha)";
+
+// What a trapping call's error says, by the guest's number for it.
+const TRAPS: u32 = 5;
+
+fn trap_says(which: u32) -> Str {
+    if which == 0 {
+        "empty poll list"
+    } else if which == 1 || which == 3 {
+        "a blocking write and flush takes at most 4096 bytes"
+    } else if which == 2 {
+        "cannot write more zeroes than `check_write` allows"
+    } else {
+        "write not permitted: check_write not called first"
+    }
+}
+
+copy struct Guest {
+    engine: u64,
+    component: u64,
+}
+
+// What a call of the guest's answered: its log, or the error it trapped with.
+struct Answer {
+    trapped: bool,
+    text: ChunkSeq[u8],
+}
+
+fn failure(in text: Slice[u8]) -> Answer {
+    let mut kept: ChunkSeq[u8] = ChunkSeq::new();
+    kept.extend(in text);
+    Answer { trapped: true, text: kept }
+}
+
+fn called(context: u64, in function: ComponentFunction, which: Option[u32]) -> Answer
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let args = new_values(1);
+    let results = new_values(1);
+    let mut count: u64 = 0;
+    match which {
+        Option::Some(number) => {
+            set_scalar(args, in ValueKind::U32, widen_u64(number));
+            count = 1;
+        },
+        Option::None => {},
+    }
+    let error = call(context, in function, args, count, results, 1);
+    let answer = if error == 0 {
+        Answer { trapped: false, text: string_of(results) }
+    } else {
+        let message = error_message(error);
+        failure(in message)
+    };
+    delete_values(args, 1);
+    delete_values(results, 1);
+    answer
+}
+
+fn run_in(
+    in guest: Guest,
+    context: u64,
+    linker: u64,
+    wasi: u64,
+    name: Str,
+    which: Option[u32],
+) -> Answer eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if set_fuel(context, FUEL) != 0 || !define_wasi(linker, guest.component, wasi) {
+        return failure(in "the host cannot be set up".as_bytes());
+    }
+    let instance = match instantiate(linker, context, guest.component) {
+        Result::Ok(made) => made,
+        Result::Err(message) => {
+            return failure(in message);
+        },
+    };
+    match exported_function(context, in instance, "", name) {
+        Option::Some(function) => called(context, in function, which),
+        Option::None => failure(in "no such export".as_bytes()),
+    }
+}
+
+// Calls the export `name` in a store of its own, with `in` to read and `ops`
+// to change.
+fn answer_of(in guest: Guest, in root: Slice[u8], name: Str, which: Option[u32]) -> Answer
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let limits = StoreLimits {
+        memory_bytes: MEMORY_BYTES,
+        table_elements: TABLE_ELEMENTS,
+        instances: INSTANCES,
+        tables: TABLES,
+        memories: MEMORIES,
+    };
+    let config = WasiConfig {
+        wall_clock_ns: 1700000000123456789,
+        monotonic_ns: 42,
+        random_seed: 7,
+        max_stdio_bytes: STDIO_BYTES,
+        max_sleep_ns: 0,
+    };
+    let store = new_store(guest.engine, in limits);
+    let linker = Wasmtime::wasmtime_component_linker_new(guest.engine);
+    let wasi = new_wasi(in config);
+    let input = below(in root, "/in");
+    let output = below(in root, "/ops");
+    let answer = if preopen(wasi, in input, in "/in".as_bytes(), false)
+        && preopen(wasi, in output, in "/out".as_bytes(), true)
+    {
+        let context = Wasmtime::wasmtime_store_context(store);
+        run_in(in guest, context, linker, wasi, name, which)
+    } else {
+        failure(in "a directory cannot be opened".as_bytes())
+    };
+    Wasmtime::wasmtime_component_linker_delete(linker);
+    Wasmtime::wasmtime_store_delete(store);
+    delete_wasi(wasi);
+    answer
+}
+
+fn logs(in guest: Guest, in root: Slice[u8], name: Str, expected: Str) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    let answer = answer_of(in guest, in root, name, Option::None);
+    let ok = !answer.trapped && is(in answer.text, in expected.as_bytes());
+    if !ok {
+        say(in name.as_bytes());
+        say(in ": ".as_bytes());
+        say(in answer.text);
+        say(in "\n".as_bytes());
+    }
+    ok
+}
+
+fn traps(in guest: Guest, in root: Slice[u8], which: u32) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    let answer = answer_of(in guest, in root, "trap", Option::Some(which));
+    let ok = answer.trapped && holds(in answer.text, in trap_says(which).as_bytes());
+    if !ok {
+        say(in answer.text);
+        say(in "\n".as_bytes());
+    }
+    ok
+}
+
+fn check(in guest: Guest, in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    if !logs(in guest, in root, "run", NAMES_AND_FILES) {
+        return 50;
+    }
+    if !logs(in guest, in root, "denied", DENIED) {
+        return 51;
+    }
+    for which in 0..TRAPS {
+        if !traps(in guest, in root, which) {
+            return 52;
+        }
+    }
+    0
+}
+
+pub fn operations(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    let settings = EngineSettings {
+        consume_fuel: true,
+        epoch_interruption: false,
+        max_wasm_stack_bytes: STACK_BYTES,
+    };
+    let engine = new_engine(in settings);
+    let bytes = read_file(in GUEST.as_bytes());
+    let failed = match compile_component(engine, in bytes) {
+        Result::Ok(component) => {
+            let guest = Guest { engine, component };
+            let outcome = check(in guest, in root);
+            Wasmtime::wasmtime_component_delete(component);
+            outcome
+        },
+        Result::Err(message) => {
+            say(in message);
+            53
+        },
+    };
+    Wasmtime::wasm_engine_delete(engine);
+    failed
+}

@@ -516,7 +516,9 @@ _BRACKET_MODULE = "BracketExtracted"
 _BRACKET = "Vesper.BracketCorrespondence."
 _QUEUE_MODULE = "QueueExtracted"
 _ABI_ROOT = "crates/vesper-fiber-abi/src/"
-_PULSE_ADAPTER = _ABI_ROOT + "pulse.rs"
+_PULSE_NATIVE = "crates/vesper-fiber-abi/vesper/src/"
+_RUNTIME_SOURCE = _PULSE_NATIVE + "runtime.ves"
+_ESCROW_SOURCE = _PULSE_NATIVE + "escrow.ves"
 _FIBER_SOURCE = _ABI_ROOT + "fiber.rs"
 _ABI_SOURCE = _ABI_ROOT + "abi.rs"
 _TASK_EXIT = "Vesper.TaskExit."
@@ -2633,12 +2635,12 @@ def _rust_words(source):
     return [word for line in source.splitlines() if not line.strip().startswith("//") for word in line.split()]
 
 def _task_exit_sources(ctx, root):
-    adapter = ctx.std.fs.read_to_string(root + "/" + _PULSE_ADAPTER)
+    runtime = ctx.std.fs.read_to_string(root + "/" + _RUNTIME_SOURCE)
     fiber = ctx.std.fs.read_to_string(root + "/" + _FIBER_SOURCE)
     abi = ctx.std.fs.read_to_string(root + "/" + _ABI_SOURCE)
     method_end = "\n    }"
-    bodies = [_rust_words(_rust_body(adapter, "    fn " + name + "(", method_end))
-              for name in ["step", "resume", "scope_cancelled", "resume_or_fault"]]
+    bodies = [_rust_words(_rust_body(runtime, "fn " + head, "\n}"))
+              for head in ["exit_completes(", "exited(", "resume_task[", "step["]]
     bodies.append(_rust_words(_rust_body(fiber, "    pub fn cancel(self) -> Exit", method_end)))
     parts = ["def " + _TASK_EXIT + "taskBodies : List (List String) := " + json.encode(bodies)]
     lifecycle = [
@@ -2656,6 +2658,7 @@ def _task_exit_sources(ctx, root):
     for name in ["COMPLETE", "FAILED", "CANCELLED"]:
         code = _rust_body(exits, "    pub const " + name + ": u64 = ", ";")
         _require(code.isdigit() and int(code) < (1 << _EXIT_CODE_BITS), "Invalid exit code " + name)
+        _require("const EXIT_%s: u64 = %s;" % (name, code) in runtime, "The runtime and the ABI disagree on exit code " + name)
         parts.append("def " + _TASK_EXIT + name.lower() + "Code : UInt64 := " + code)
     return parts
 
@@ -13408,32 +13411,32 @@ def _report_controls():
     _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
     _report_checks(_ELEMENT_LOOPS, _ELEMENT_TOTALITY, _write_proof_report, [_SLOT_EMPTY], fused = _ELEMENT_FUSED)
 
-_RESUME_RULES = _ABI_ROOT + "resume.rs"
-_RESUME_CALL = "self.validate_resume(&state, event)"
-_RESUME_PREFIX = """impl Resume for NativeTask {
-    fn resume(mut self, event: Event) -> Step<Self> {
-        let Some(state) = self.state.take() else {
-            return Step::Failed("native task resumed without a fiber".into());
-        };
-        let (event, cancel) = match %s {
-            Ok(pair) => pair,
-            Err(reason) => return self.fault(state, reason.into()),
-        };
-        match (state, event) {""" % _RESUME_CALL
+# What `resume_task` does with a queued event before it calls into the fiber.
+_RESUME_PREFIX = """    let (reason, point) = resume_point(created, event.kind, op);
+    if reason != FAULT_NONE {
+        fault(inout rt, task, reason);
+        return;
+    }
+    let cancel = takes_cancel("""
+_RESUME_HEAD = "fn resume_task["
+_FIBER_CALLS = ["fiber_begin(", "fiber_resume(", "fiber_cancel(", "deliver_read("]
 
 def _resume_bound(source):
-    lines = [line for line in source.splitlines() if not line.strip().startswith("//")]
-    code = "\n".join(lines)
+    code = "\n".join([line for line in source.splitlines() if not line.strip().startswith("//")])
+    if code.count(_RESUME_HEAD) != 1:
+        return False
+    body = code.partition(_RESUME_HEAD)[2].partition("\n}")[0]
+    before, found, _ = body.partition(_RESUME_PREFIX)
     return (
-        '#[path = "resume.rs"]\nmod resume;' in code and
-        code.count(_RESUME_CALL) == 1 and
-        _RESUME_PREFIX in code
+        found != "" and
+        body.count("resume_point(") == 1 and
+        not any([call in before for call in _FIBER_CALLS])
     )
 
 def _check_resume(ctx, root):
-    adapter = ctx.std.fs.read_to_string(root + "/" + _PULSE_ADAPTER)
-    _require(_resume_bound(adapter), "NativeTask must validate the interrupted event before delivery")
-    return adapter
+    runtime = ctx.std.fs.read_to_string(root + "/" + _RUNTIME_SOURCE)
+    _require(_resume_bound(runtime), "The runtime must validate an event before it reaches the fiber")
+    return runtime
 
 def _test_resume(ctx, root):
     cfg = ctx.std.fs.read_to_string(root + "/" + _FRAME_CFG)
@@ -13458,14 +13461,14 @@ def _test_resume(ctx, root):
     ]:
         error, _ = catch(_park_call_path, mutation)
         _require(error, "Accepted a changed park caller")
-    adapter = _check_resume(ctx, root)
+    runtime = _check_resume(ctx, root)
     for mutation in [
-        adapter.replace(_RESUME_CALL, "Ok((event, false))"),
-        adapter.replace("let (event, cancel)", "self.file = None; let (event, cancel)"),
-        adapter.replace("return self.fault(state, reason.into())", "panic!()"),
-        adapter.replace("mod resume;", "mod alternate;"),
+        runtime.replace("resume_point(created, event.kind, op)", "(FAULT_NONE, CANCEL_NONE)"),
+        runtime.replace("    let (reason, point)", "    let _ = fiber_begin(inout rt.fibers, fiber);\n    let (reason, point)"),
+        runtime.replace("fault(inout rt, task, reason);\n        return;", "fault(inout rt, task, reason);"),
+        runtime.replace(_RESUME_HEAD, "fn resume_other["),
     ]:
-        _require(not _resume_bound(mutation), "Accepted a changed resume path")
+        _require(mutation != runtime and not _resume_bound(mutation), "Accepted a changed resume path")
 
 def _test(ctx):
     resolver = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _MODAL_RESOLVER)
@@ -25074,12 +25077,10 @@ def _bootstrap_evidence(ctx):
     for name, spec in _GENERATED.items():
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
         if name == _QUEUE_PROOF:
-            sources += _QUEUE_RUST.values() + ["lean/FiberLease.lean", _RESUME_RULES, _PULSE_ADAPTER,
+            sources += _QUEUE_RUST.values() + ["lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE,
                                                _FIBER_SOURCE, _ABI_SOURCE]
         if spec.source == FISSION_SOURCE:
-            sources += [FISSION_DRIVER, FISSION_VIEWS, "lean/FiberLease.lean", "crates/vesper-fiber-abi/src/escrow/policy.rs",
-                        "crates/vesper-fiber-abi/src/cleanup.rs", "crates/vesper-fiber-abi/src/escrow/finish.rs",
-                        _RESUME_RULES, _PULSE_ADAPTER]
+            sources += [FISSION_DRIVER, FISSION_VIEWS, "lean/FiberLease.lean", _ESCROW_SOURCE, _RUNTIME_SOURCE]
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, ARENA_CLIF_SYNTAX, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES + LOOP_INPUTS + _PARSER_INPUTS + [_BRACKET_WORD_SOURCE]
             sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL, _SESSION_CONTROL,

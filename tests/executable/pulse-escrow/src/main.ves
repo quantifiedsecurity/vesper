@@ -1,0 +1,300 @@
+//! Each line of the trace is an operation code and its numbers, ending with
+//! what the recorded pool answered. A replay that answers anything else
+//! exits nonzero.
+use @vesper/pulse-native::{
+    EscrowPool,
+    Lease,
+    ReapToken,
+    Tick,
+    escrow_admit,
+    escrow_claim,
+    escrow_complete,
+    escrow_complete_at,
+    escrow_detach,
+    escrow_finish,
+    escrow_lease_offset,
+    escrow_pending,
+    escrow_prepare,
+    escrow_reap_done,
+    escrow_reap_read,
+    escrow_reap_write,
+    escrow_reservation_write,
+    escrow_reserve,
+    escrow_tick,
+    CACHE_LINE_BYTES,
+};
+
+const OP_ADMIT: u64 = 1;
+const OP_POOL: u64 = 2;
+const OP_PREPARE: u64 = 3;
+const OP_CLAIM: u64 = 4;
+const OP_DETACH: u64 = 5;
+const OP_FINISH: u64 = 6;
+const OP_COMPLETE_AT: u64 = 7;
+const OP_COMPLETE: u64 = 8;
+const OP_TICK: u64 = 9;
+const OP_PENDING: u64 = 10;
+
+// What a tick answered.
+const TICK_IDLE: u64 = 0;
+const TICK_PENDING: u64 = 1;
+const TICK_READY: u64 = 2;
+
+// The compensation steps: one counts the payload's first byte up to its
+// second, the other finishes at once and keeps the argument's low byte.
+const STEP_NONE: u64 = 0;
+const STEP_COUNTING: u64 = 1;
+
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_NEWLINE: u8 = 10;
+const BYTE_MASK: u64 = 255;
+
+// The fewest operations of each kind a whole trace holds.
+const LEAST_OPERATIONS: u64 = 60000;
+
+const EXIT_MISMATCH: u64 = 1;
+
+fn golden() -> Str {
+    include_str("data/escrow.golden")
+}
+
+/// The numbers of one line.
+fn read_line(in text: Slice[u8], inout at: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    let mut value: u64 = 0;
+    let mut digits = false;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        let byte = text.try_get(at).unwrap_or(0);
+        at = at +% 1;
+        if byte >= ASCII_ZERO && byte <= ASCII_NINE {
+            value = value *% 10 +% widen_u64(byte -% ASCII_ZERO);
+            digits = true;
+        } else {
+            if digits {
+                words.push(value);
+            }
+            value = 0;
+            digits = false;
+            if byte == ASCII_NEWLINE {
+                return words;
+            }
+        }
+    }
+    if digits {
+        words.push(value);
+    }
+    words
+}
+
+fn word(in line: ChunkSeq[u64], i: u64) -> u64 {
+    line.as_slice().try_get(i).unwrap_or(0)
+}
+
+fn flag(value: bool) -> u64 {
+    if value { 1 } else { 0 }
+}
+
+/// Remove element `i`, keeping the others in order.
+fn take_lease(inout leases: ChunkSeq[Lease], i: u64) -> Option[Lease] {
+    if i >= leases.len() {
+        return Option::None;
+    }
+    let mut later = ChunkSeq::new[Lease]();
+    let after = leases.len() -% i -% 1;
+    for _n in 0..after {
+        match leases.pop() {
+            Option::Some(lease) => later.push(sink lease),
+            Option::None => {}
+        }
+    }
+    let taken = leases.pop();
+    for _n in 0..after {
+        match later.pop() {
+            Option::Some(lease) => leases.push(sink lease),
+            Option::None => {}
+        }
+    }
+    taken
+}
+
+fn token_at(in tokens: ChunkSeq[ReapToken], i: u64) -> ReapToken {
+    tokens.as_slice()
+        .try_get(i)
+        .unwrap_or(ReapToken { pool: 0, cell: 0, generation: 0, operations: 0 })
+}
+
+/// Run one tick and its compensation step, answering (kind, step, argument,
+/// what the step saw).
+fn tick(inout pool: EscrowPool) -> (u64, u64, u64, u64) eff [Fail[RuntimeError]] {
+    match escrow_tick(inout pool) {
+        Tick::Idle => (TICK_IDLE, STEP_NONE, 0, 0),
+        Tick::Pending => (TICK_PENDING, STEP_NONE, 0, 0),
+        Tick::Run(reap) => {
+            let step = reap.step;
+            let argument = reap.argument;
+            let held = match escrow_reap_read(in pool, in reap, 0, 2) {
+                Option::Some(bytes) => bytes,
+                Option::None => ChunkSeq::new[u8](),
+            };
+            let first = held.as_slice().try_get(0).unwrap_or(0);
+            let goal = held.as_slice().try_get(1).unwrap_or(0);
+            let mut bytes = ChunkSeq::new[u8]();
+            let seen = if step == STEP_COUNTING {
+                let next = first +% 1;
+                bytes.push(next);
+                widen_u64(next)
+            } else {
+                bytes.push(wrapping_u8(argument & BYTE_MASK));
+                widen_u64(first)
+            };
+            let _ = escrow_reap_write(inout pool, in reap, 0, in bytes.as_slice());
+            let done = step != STEP_COUNTING || first +% 1 >= goal;
+            escrow_reap_done(inout pool, sink reap, done);
+            (if done { TICK_READY } else { TICK_PENDING }, step, argument, seen)
+        }
+    }
+}
+
+/// Replay the whole trace; the number of the first line that differs, or 0.
+fn replay() -> u64 eff [Fail[RuntimeError]] {
+    let text = golden().as_bytes();
+    let mut at: u64 = 0;
+    let mut number: u64 = 0;
+    let mut pools: u64 = 0;
+    let mut operations: u64 = 0;
+    let mut pool = match escrow_admit(0, 1, 1, 1, 1) {
+        Option::Some(first) => first,
+        Option::None => {
+            return 1;
+        }
+    };
+    let mut stride: u64 = CACHE_LINE_BYTES;
+    let mut leases = ChunkSeq::new[Lease]();
+    let mut tokens = ChunkSeq::new[ReapToken]();
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        let line = read_line(in text, inout at);
+        number = number +% 1;
+        let op = word(in line, 0);
+        operations = operations +% 1;
+        let same = if op == OP_ADMIT {
+            let admitted = match escrow_admit(
+                0,
+                word(in line, 1),
+                word(in line, 2),
+                word(in line, 3),
+                word(in line, 4),
+            ) {
+                Option::Some(made) => true,
+                Option::None => false,
+            };
+            flag(admitted) == word(in line, 5)
+        } else if op == OP_POOL {
+            let bytes = word(in line, 1);
+            let fibers = word(in line, 2);
+            pools = pools +% 1;
+            leases = ChunkSeq::new[Lease]();
+            tokens = ChunkSeq::new[ReapToken]();
+            stride = (bytes +% (CACHE_LINE_BYTES -% 1)) / CACHE_LINE_BYTES *% CACHE_LINE_BYTES;
+            match escrow_admit(pools, bytes, fibers, bytes *% fibers, word(in line, 3)) {
+                Option::Some(made) => {
+                    pool = made;
+                    true
+                }
+                Option::None => false,
+            }
+        } else if op == OP_PREPARE {
+            let asked = word(in line, 2);
+            match escrow_reserve(inout pool, word(in line, 1), asked) {
+                Option::Some(reservation) => {
+                    let mut bytes = ChunkSeq::new[u8]();
+                    bytes.push(0);
+                    bytes.push(wrapping_u8(word(in line, 3)));
+                    let _ = escrow_reservation_write(
+                        inout pool,
+                        in reservation,
+                        0,
+                        in bytes.as_slice(),
+                    );
+                    let (lease, token) = escrow_prepare(inout pool, sink reservation, asked);
+                    let start = escrow_lease_offset(in pool, in lease);
+                    let cell = word(in line, 5);
+                    leases.push(sink lease);
+                    tokens.push(token);
+                    word(in line, 4) == 1 && start == cell *% stride
+                }
+                Option::None => word(in line, 4) == 0,
+            }
+        } else if op == OP_CLAIM {
+            match take_lease(inout leases, word(in line, 1)) {
+                Option::Some(lease) => match escrow_claim(inout pool, sink lease) {
+                    Option::Some(back) => {
+                        leases.push(sink back);
+                        word(in line, 2) == 1
+                    }
+                    Option::None => word(in line, 2) == 0,
+                },
+                Option::None => false,
+            }
+        } else if op == OP_DETACH {
+            match take_lease(inout leases, word(in line, 1)) {
+                Option::Some(lease) => {
+                    escrow_detach(inout pool, sink lease);
+                    true
+                }
+                Option::None => false,
+            }
+        } else if op == OP_FINISH {
+            match take_lease(inout leases, word(in line, 1)) {
+                Option::Some(lease) => {
+                    escrow_finish(
+                        inout pool,
+                        sink lease,
+                        word(in line, 2) == 1,
+                        word(in line, 3) == 1,
+                    );
+                    true
+                }
+                Option::None => false,
+            }
+        } else if op == OP_COMPLETE_AT {
+            let token = token_at(in tokens, word(in line, 1));
+            flag(escrow_complete_at(inout pool, token, word(in line, 2), word(in line, 3)))
+                == word(in line, 4)
+        } else if op == OP_COMPLETE {
+            let token = token_at(in tokens, word(in line, 1));
+            flag(escrow_complete(inout pool, token, word(in line, 2))) == word(in line, 3)
+        } else if op == OP_TICK {
+            let (kind, step, argument, seen) = tick(inout pool);
+            kind == word(in line, 1)
+                && step == word(in line, 2)
+                && argument == word(in line, 3)
+                && seen == word(in line, 4)
+        } else {
+            op == OP_PENDING && escrow_pending(in pool) == word(in line, 1)
+        };
+        if !same {
+            return number;
+        }
+    }
+    if operations < LEAST_OPERATIONS {
+        return 1;
+    }
+    0
+}
+
+pub fn main() -> u64 {
+    let failed = handle Fail[RuntimeError] in {
+        replay()
+    } with {
+        return v => v,
+        raise(e, k) => 1,
+    };
+    if failed == 0 { 0 } else { EXIT_MISMATCH }
+}

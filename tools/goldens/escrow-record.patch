@@ -1,0 +1,189 @@
+diff --git a/crates/vesper-fiber-abi/src/escrow.rs b/crates/vesper-fiber-abi/src/escrow.rs
+index 760580880..670da966d 100644
+--- a/crates/vesper-fiber-abi/src/escrow.rs
++++ b/crates/vesper-fiber-abi/src/escrow.rs
+@@ -3,6 +3,8 @@
+ // lean/FiberLease.lean checks the pool of vesper/src/escrow.ves, not this one.
+ mod finish;
+ mod policy;
++#[cfg(test)]
++mod record;
+ 
+ use std::{
+     cell::{Cell, RefCell, UnsafeCell},
+diff --git a/crates/vesper-fiber-abi/src/escrow/record.rs b/crates/vesper-fiber-abi/src/escrow/record.rs
+new file mode 100644
+index 000000000..6ea8dc1db
+--- /dev/null
++++ b/crates/vesper-fiber-abi/src/escrow/record.rs
+@@ -0,0 +1,170 @@
++//! Records random operation scripts against the escrow pool for the Vesper
++//! replay in tests/executable/pulse-escrow.
++use super::*;
++use std::fmt::Write as _;
++
++struct Rng(u64);
++
++impl Rng {
++    fn next(&mut self) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        self.0
++    }
++    fn below(&mut self, n: u64) -> u64 {
++        self.next() % n
++    }
++    fn edge(&mut self, small: u64) -> u64 {
++        match self.below(8) {
++            0 => u64::MAX,
++            1 => u64::MAX / 2,
++            2 => 0,
++            3 => 1 << 62,
++            _ => self.below(small),
++        }
++    }
++}
++
++thread_local! {
++    static LAST: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
++}
++
++/// Count the payload's first byte up to its second.
++fn counting(bytes: &mut [u8], argument: u64) -> Poll<()> {
++    bytes[0] = bytes[0].wrapping_add(1);
++    let done = bytes[0] >= bytes[1];
++    LAST.set((1, argument, u64::from(bytes[0])));
++    if done { Poll::Ready(()) } else { Poll::Pending }
++}
++
++/// Finish at once, leaving the argument's low byte behind.
++fn immediate(bytes: &mut [u8], argument: u64) -> Poll<()> {
++    let before = bytes[0];
++    bytes[0] = argument as u8;
++    LAST.set((2, argument, u64::from(before)));
++    Poll::Ready(())
++}
++
++fn cell_of(lease: &NativeLease, bytes: usize) -> usize {
++    lease.0.first_line / (bytes.next_multiple_of(CACHE_LINE_BYTES) / CACHE_LINE_BYTES)
++}
++
++#[test]
++fn record_escrow() {
++    let Ok(path) = std::env::var("ESCROW_OUT") else {
++        return;
++    };
++    let mut out = String::new();
++    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
++    // Admission alone, with sizes at the overflow edges.
++    for _ in 0..600 {
++        let (bytes, fibers, limit, tickets) =
++            (rng.edge(200), rng.edge(5), rng.edge(2000), rng.edge(5));
++        // Skip what would only fail by allocating more than the host has.
++        let big = bytes.saturating_mul(fibers).max(tickets.saturating_mul(fibers));
++        if big <= limit && big > 1 << 20 {
++            continue;
++        }
++        let ok = PulseWorkerShard::admit_batch(
++            bytes as usize,
++            fibers as usize,
++            limit as usize,
++            tickets as usize,
++        )
++        .is_some();
++        writeln!(out, "1 {bytes} {fibers} {limit} {tickets} {}", u64::from(ok)).unwrap();
++    }
++    for _ in 0..400 {
++        let bytes = 2 + rng.below(150) as usize;
++        let fibers = 1 + rng.below(4) as usize;
++        let tickets = 1 + rng.below(3) as usize;
++        let worker = SharedWorker::new(
++            PulseWorkerShard::admit_batch(bytes, fibers, bytes * fibers, tickets).unwrap(),
++        );
++        writeln!(out, "2 {bytes} {fibers} {tickets}").unwrap();
++        let mut leases: Vec<NativeLease> = vec![];
++        let mut tokens: Vec<ReapToken> = vec![];
++        for _ in 0..80 {
++            match rng.below(12) {
++                0 | 1 => {
++                    let step = 1 + rng.below(2);
++                    let asked = rng.below(tickets as u64 + 2) as usize;
++                    let goal = rng.below(4) as u8;
++                    let run: ReapStep = if step == 1 { counting } else { immediate };
++                    let made = worker.prepare_batch(asked, run, |payload| {
++                        payload[0] = 0;
++                        payload[1] = goal;
++                    });
++                    match made {
++                        Some((lease, token)) => {
++                            let cell = cell_of(&lease, bytes);
++                            writeln!(out, "3 {step} {asked} {goal} 1 {cell}").unwrap();
++                            leases.push(lease);
++                            tokens.push(token);
++                        }
++                        None => writeln!(out, "3 {step} {asked} {goal} 0 0").unwrap(),
++                    }
++                }
++                2 if !leases.is_empty() => {
++                    let i = rng.below(leases.len() as u64) as usize;
++                    let lease = leases.remove(i);
++                    let back = worker.0.borrow_mut().claim(lease);
++                    let refused = back.is_err();
++                    if let Err(lease) = back {
++                        leases.push(lease);
++                    }
++                    writeln!(out, "4 {i} {}", u64::from(refused)).unwrap();
++                }
++                3 if !leases.is_empty() => {
++                    let i = rng.below(leases.len() as u64) as usize;
++                    worker.detach(leases.remove(i));
++                    writeln!(out, "5 {i}").unwrap();
++                }
++                4 if !leases.is_empty() => {
++                    let i = rng.below(leases.len() as u64) as usize;
++                    let completed = rng.below(3) != 0;
++                    let cancelled = rng.below(4) == 0;
++                    let status = if completed {
++                        crate::abi::exit::COMPLETE
++                    } else {
++                        crate::abi::exit::FAILED
++                    };
++                    worker.finish(leases.remove(i), status, cancelled);
++                    writeln!(out, "6 {i} {} {}", u64::from(completed), u64::from(cancelled)).unwrap();
++                }
++                5 | 6 | 7 if !tokens.is_empty() => {
++                    // Mostly recent tokens, sometimes stale ones.
++                    let back = if rng.below(4) == 0 {
++                        rng.below(tokens.len() as u64)
++                    } else {
++                        rng.below(tokens.len().min(fibers) as u64)
++                    };
++                    let i = tokens.len() - 1 - back as usize;
++                    let result = rng.below(1000);
++                    if rng.below(3) == 0 {
++                        let ok = tokens[i].complete(result);
++                        writeln!(out, "8 {i} {result} {}", u64::from(ok)).unwrap();
++                    } else {
++                        let index = rng.below(tickets as u64 + 2);
++                        let ok = tokens[i].complete_at(index as usize, result);
++                        writeln!(out, "7 {i} {index} {result} {}", u64::from(ok)).unwrap();
++                    }
++                }
++                _ => {
++                    LAST.set((0, 0, 0));
++                    let tick = worker.poll_one();
++                    let kind = match tick {
++                        None => 0,
++                        Some(Poll::Pending) => 1,
++                        Some(Poll::Ready(())) => 2,
++                    };
++                    let (step, argument, seen) = LAST.get();
++                    writeln!(out, "9 {kind} {step} {argument} {seen}").unwrap();
++                }
++            }
++            writeln!(out, "10 {}", worker.pending()).unwrap();
++        }
++    }
++    std::fs::write(path, out).unwrap();
++}

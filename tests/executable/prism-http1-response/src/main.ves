@@ -1,0 +1,615 @@
+// The fixed-length HTTP/1.1 response encoder: exact wire bytes, the fields it
+// owns, header injection and independent size limits. The exit status is the
+// number of the first check that fails.
+
+use @vesper/prism-http1::defaults::default_response_limits;
+use @vesper/prism-http1::response::{Encoded, response_encode, response_header, response_new};
+use @vesper/prism-response::{
+    ConnectionPolicy,
+    ResponseContext,
+    ResponseError,
+    ResponseLimits,
+    response_plan_finish,
+    response_plan_header,
+    response_plan_new,
+};
+
+// The bytes above ASCII that a field value or body may carry.
+const OBS_TEXT_LOW: u8 = 128;
+const OBS_TEXT_HIGH: u8 = 255;
+// The largest u64.
+const UNBOUNDED: u64 = 18446744073709551615;
+// Returned when a check raised an error it did not expect.
+const UNEXPECTED_ERROR: u8 = 200;
+
+enum Made {
+    MadeBytes(ChunkSeq[u8]),
+    MadeRefused(ResponseError),
+}
+
+fn add(inout bytes: ChunkSeq[u8], in s: Str) {
+    bytes.extend(in s.as_bytes());
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    add(inout bytes, s);
+    bytes
+}
+
+fn same(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    a.as_slice().eq(in b.as_slice())
+}
+
+fn contains(in bytes: ChunkSeq[u8], in part: Str) -> bool {
+    let wanted = part.as_bytes();
+    let count = wanted.len();
+    let end = bytes.len();
+    if count > end {
+        return false;
+    }
+    let last = end -% count +% 1;
+    for at in 0..last {
+        if bytes[at..(at +% count)].eq(in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+// Plan a close-policy response of `length` bytes and finish it with `body`.
+fn built(
+    status: u64,
+    context: ResponseContext,
+    policy: ConnectionPolicy,
+    length: u64,
+    limits: ResponseLimits,
+    in body: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[ResponseError]] {
+    let plan = response_plan_new(status, context, policy, length, limits);
+    response_plan_finish(in plan, in body)
+}
+
+fn finish(
+    status: u64,
+    context: ResponseContext,
+    policy: ConnectionPolicy,
+    length: u64,
+    limits: ResponseLimits,
+    in body: Slice[u8],
+) -> Made {
+    handle Fail[ResponseError] in {
+        let bytes = built(status, context, policy, length, limits, in body);
+        Made::MadeBytes(bytes)
+    } with {
+        return value => value,
+        raise(e, _) => Made::MadeRefused(e),
+    }
+}
+
+// A close-policy response of `body` under the default limits.
+fn encode(status: u64, context: ResponseContext, in body: Str) -> Made {
+    finish(
+        status,
+        context,
+        ConnectionPolicy::Close,
+        body.len(),
+        default_response_limits(),
+        in body.as_bytes(),
+    )
+}
+
+fn bytes_are(sink made: Made, in expected: Str) -> bool {
+    match made {
+        Made::MadeBytes(bytes) => bytes.as_slice().eq(in expected.as_bytes()),
+        Made::MadeRefused(_) => false,
+    }
+}
+
+fn refused(sink made: Made, e: ResponseError) -> bool {
+    match made {
+        Made::MadeRefused(found) => found == e,
+        Made::MadeBytes(_) => false,
+    }
+}
+
+fn mismatched(sink made: Made, wanted: u64, found: u64) -> bool {
+    match made {
+        Made::MadeRefused(e) => match e {
+            ResponseError::LengthMismatch { expected, actual } =>
+                expected == wanted && actual == found,
+            _ => false,
+        },
+        Made::MadeBytes(_) => false,
+    }
+}
+
+// The answer to adding one field to an empty plan.
+fn field_answer(
+    in name: Slice[u8],
+    in value: Slice[u8],
+    limits: ResponseLimits,
+) -> Option[ResponseError] eff [Fail[ResponseError]] {
+    let mut plan = response_plan_new(
+        200,
+        ResponseContext::Ordinary,
+        ConnectionPolicy::Close,
+        0,
+        limits,
+    );
+    response_plan_header(inout plan, in name, in value)
+}
+
+fn field_refused(in name: Str, in value: Str, e: ResponseError) -> bool eff [Fail[ResponseError]] {
+    match field_answer(in name.as_bytes(), in value.as_bytes(), default_response_limits()) {
+        Option::Some(found) => found == e,
+        Option::None => false,
+    }
+}
+
+fn reserved(in name: Str) -> bool eff [Fail[ResponseError]] {
+    field_refused(name, "0", ResponseError::ReservedHeader)
+}
+
+fn coding(in name: Str) -> bool eff [Fail[ResponseError]] {
+    field_refused(name, "chunked", ResponseError::ResponseTransferCoding)
+}
+
+fn bad_name(in name: Str) -> bool eff [Fail[ResponseError]] {
+    field_refused(name, "value", ResponseError::InvalidHeaderName)
+}
+
+fn bad_value(in value: Str) -> bool eff [Fail[ResponseError]] {
+    field_refused("X-Test", value, ResponseError::InvalidHeaderValue)
+}
+
+fn check_binary_response() -> bool eff [Fail[ResponseError]] {
+    let mut plan = response_plan_new(
+        200,
+        ResponseContext::Ordinary,
+        ConnectionPolicy::Close,
+        4,
+        default_response_limits(),
+    );
+    let mut opaque = ChunkSeq::new[u8]();
+    opaque.push(OBS_TEXT_LOW);
+    opaque.push(OBS_TEXT_HIGH);
+    let first = response_plan_header(
+        inout plan,
+        in "Content-Type".as_bytes(),
+        in "application/octet-stream".as_bytes(),
+    );
+    let second = response_plan_header(
+        inout plan,
+        in "Set-Cookie".as_bytes(),
+        in "a=1; Path=/".as_bytes(),
+    );
+    let third = response_plan_header(
+        inout plan,
+        in "set-COOKIE".as_bytes(),
+        in "b=2; HttpOnly".as_bytes(),
+    );
+    let fourth = response_plan_header(inout plan, in "X-Opaque".as_bytes(), in opaque.as_slice());
+    let mut body = ChunkSeq::new[u8]();
+    body.push(0);
+    body.push(OBS_TEXT_LOW);
+    body.push(OBS_TEXT_HIGH);
+    add(inout body, "\n");
+    let bytes = response_plan_finish(in plan, in body.as_slice());
+    let mut expected = text(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\nset-cookie: a=1; Path=/\r\nset-cookie: b=2; HttpOnly\r\nx-opaque: ",
+    );
+    expected.extend(in opaque.as_slice());
+    add(inout expected, "\r\nContent-Length: 4\r\nConnection: close\r\n\r\n");
+    expected.extend(in body.as_slice());
+    first == Option::None
+        && second == Option::None
+        && third == Option::None
+        && fourth == Option::None
+        && same(in bytes, in expected)
+}
+
+fn check_head_length() -> bool {
+    bytes_are(
+        encode(200, ResponseContext::Head, "abc\0z"),
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+    )
+        && bytes_are(
+            encode(200, ResponseContext::Ordinary, "abc\0z"),
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nabc\0z",
+        )
+        && mismatched(
+            finish(
+                200,
+                ResponseContext::Head,
+                ConnectionPolicy::Close,
+                5,
+                default_response_limits(),
+                in "".as_bytes(),
+            ),
+            5,
+            0,
+        )
+}
+
+// A status that carries no body refuses a declared length and a payload.
+fn forbids_body(status: u64, context: ResponseContext) -> bool {
+    refused(
+        finish(
+            status,
+            context,
+            ConnectionPolicy::Close,
+            1,
+            default_response_limits(),
+            in "".as_bytes(),
+        ),
+        ResponseError::BodyForbidden,
+    )
+        && refused(
+            finish(
+                status,
+                context,
+                ConnectionPolicy::Close,
+                0,
+                default_response_limits(),
+                in "x".as_bytes(),
+            ),
+            ResponseError::BodyForbidden,
+        )
+}
+
+fn check_body_forbidden() -> bool {
+    bytes_are(
+        encode(204, ResponseContext::Ordinary, ""),
+        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+    )
+        && bytes_are(
+            encode(204, ResponseContext::Head, ""),
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        )
+        && bytes_are(
+            encode(304, ResponseContext::Ordinary, ""),
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+        )
+        && bytes_are(
+            encode(304, ResponseContext::Head, ""),
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+        )
+        && forbids_body(204, ResponseContext::Ordinary)
+        && forbids_body(204, ResponseContext::Head)
+        && forbids_body(304, ResponseContext::Ordinary)
+        && forbids_body(304, ResponseContext::Head)
+        && bytes_are(
+            encode(205, ResponseContext::Ordinary, ""),
+            "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        && forbids_body(205, ResponseContext::Ordinary)
+}
+
+fn status_refused(status: u64) -> bool {
+    refused(encode(status, ResponseContext::Ordinary, ""), ResponseError::UnsupportedStatus)
+}
+
+fn check_statuses() -> bool {
+    status_refused(0)
+        && status_refused(99)
+        && status_refused(100)
+        && status_refused(101)
+        && status_refused(199)
+        && status_refused(600)
+        && status_refused(1000)
+        && status_refused(65535)
+        && refused(encode(426, ResponseContext::Ordinary, ""), ResponseError::ResponseUpgrade)
+        && bytes_are(
+            encode(404, ResponseContext::Ordinary, ""),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        && bytes_are(
+            encode(299, ResponseContext::Ordinary, ""),
+            "HTTP/1.1 299 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        && bytes_are(
+            encode(599, ResponseContext::Ordinary, ""),
+            "HTTP/1.1 599 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        && refused(encode(200, ResponseContext::Connect, ""), ResponseError::UnsupportedConnect)
+}
+
+fn check_reserved_fields() -> bool eff [Fail[ResponseError]] {
+    reserved("Content-Length")
+        && reserved("content-LENGTH")
+        && reserved("Connection")
+        && reserved("CONNECTION")
+        && reserved("Keep-Alive")
+        && reserved("Proxy-Connection")
+        && coding("Transfer-Encoding")
+        && coding("TRANSFER-encoding")
+        && coding("Trailer")
+        && coding("TE")
+        && field_refused("UpGrAdE", "websocket", ResponseError::ResponseUpgrade)
+}
+
+fn check_injection() -> bool eff [Fail[ResponseError]] {
+    let mut plan = response_plan_new(
+        200,
+        ResponseContext::Ordinary,
+        ConnectionPolicy::Close,
+        0,
+        default_response_limits(),
+    );
+    let tokens = response_plan_header(
+        inout plan,
+        in "!#$%&'*+-.^_`|~".as_bytes(),
+        in " leading and trailing ".as_bytes(),
+    );
+    let bytes = response_plan_finish(in plan, in "".as_bytes());
+    bad_name("")
+        && bad_name("Bad Name")
+        && bad_name("Name:")
+        && bad_name("Name\r\nX")
+        && bad_name("\tName")
+        && bad_name("N\u{e1}me")
+        && bad_name("Bad(Name)")
+        && bad_value("a\r\nContent-Length: 0")
+        && bad_value("a\nX: b")
+        && bad_value("\0")
+        && bad_value("\t")
+        && bad_value("\x0b")
+        && bad_value("\x0c")
+        && bad_value("\x1f")
+        && bad_value("\x7f")
+        && tokens == Option::None
+        && contains(in bytes, ":  leading and trailing \r\n")
+}
+
+fn exact_length(context: ResponseContext) -> bool {
+    mismatched(
+        finish(
+            200,
+            context,
+            ConnectionPolicy::Close,
+            3,
+            default_response_limits(),
+            in "ab".as_bytes(),
+        ),
+        3,
+        2,
+    )
+        && mismatched(
+            finish(
+                200,
+                context,
+                ConnectionPolicy::Close,
+                3,
+                default_response_limits(),
+                in "abcd".as_bytes(),
+            ),
+            3,
+            4,
+        )
+}
+
+fn check_representation_length() -> bool {
+    exact_length(ResponseContext::Ordinary)
+        && exact_length(ResponseContext::Head)
+        && bytes_are(
+            encode(200, ResponseContext::Ordinary, "abc"),
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+        )
+        && bytes_are(
+            encode(200, ResponseContext::Head, "abc"),
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n",
+        )
+}
+
+fn created() -> Made {
+    finish(
+        201,
+        ResponseContext::Ordinary,
+        ConnectionPolicy::KeepAlive,
+        0,
+        default_response_limits(),
+        in "".as_bytes(),
+    )
+}
+
+fn check_keep_alive() -> bool {
+    let wire = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+    bytes_are(created(), wire) && bytes_are(created(), wire)
+}
+
+fn limited(head: u64, headers: u64, body: u64, total: u64) -> ResponseLimits {
+    ResponseLimits {
+        max_head_bytes: head,
+        max_headers: headers,
+        max_body_bytes: body,
+        max_total_bytes: total,
+    }
+}
+
+fn check_limits() -> bool {
+    let baseline = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+    let total = baseline.len();
+    let head = total -% 3;
+    let body = "abc".as_bytes();
+    let exact = limited(head, 2, 3, total);
+    let short_head = limited(head -% 1, 2, 3, total);
+    let one_header = limited(head, 1, 3, total);
+    let small_body = limited(head, 2, 2, total);
+    let small_total = limited(head, 2, 3, total -% 1);
+    // A HEAD body is still bounded on its own, but does not count as wire
+    // bytes.
+    let head_only = limited(head, 2, 3, head);
+    let ordinary = ResponseContext::Ordinary;
+    let close = ConnectionPolicy::Close;
+    bytes_are(finish(200, ordinary, close, 3, exact, in body), baseline)
+        && refused(
+            finish(200, ordinary, close, 3, short_head, in body),
+            ResponseError::ResponseHeadLimit,
+        )
+        && refused(
+            finish(200, ordinary, close, 3, one_header, in body),
+            ResponseError::ResponseHeaderCountLimit,
+        )
+        && refused(
+            finish(200, ordinary, close, 3, small_body, in body),
+            ResponseError::ResponseBodyLimit,
+        )
+        && refused(finish(200, ordinary, close, 3, small_total, in body), ResponseError::TotalLimit)
+        && bytes_are(
+            finish(200, ResponseContext::Head, close, 3, head_only, in body),
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n",
+        )
+        && refused(
+            finish(200, ResponseContext::Head, close, 4, head_only, in body),
+            ResponseError::ResponseBodyLimit,
+        )
+}
+
+// 204 and 304 have one generated field rather than two.
+fn check_one_generated_field() -> bool {
+    let limits = limited(16384, 1, 1048576, 2097152);
+    bytes_are(
+        finish(
+            204,
+            ResponseContext::Ordinary,
+            ConnectionPolicy::Close,
+            0,
+            limits,
+            in "".as_bytes(),
+        ),
+        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+    )
+}
+
+fn check_field_limits() -> bool eff [Fail[ResponseError]] {
+    let wire = "HTTP/1.1 200 OK\r\nx: ab\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let total = wire.len();
+    let name = "X".as_bytes();
+    let value = "ab".as_bytes();
+    let exact = limited(total, 3, 0, total);
+    let mut plan = response_plan_new(
+        200,
+        ResponseContext::Ordinary,
+        ConnectionPolicy::Close,
+        0,
+        exact,
+    );
+    let added = response_plan_header(inout plan, in name, in value);
+    let bytes = response_plan_finish(in plan, in "".as_bytes());
+    let short_head = field_answer(in name, in value, limited(total -% 1, 3, 0, total));
+    let few_headers = field_answer(in name, in value, limited(total, 2, 0, total));
+    let short_total = field_answer(in name, in value, limited(total, 3, 0, total -% 1));
+    added == Option::None
+        && bytes.as_slice().eq(in wire.as_bytes())
+        && short_head == Option::Some(ResponseError::ResponseHeadLimit)
+        && few_headers == Option::Some(ResponseError::ResponseHeaderCountLimit)
+        && short_total == Option::Some(ResponseError::TotalLimit)
+}
+
+fn check_overflow() -> bool {
+    let unbounded = limited(UNBOUNDED, UNBOUNDED, UNBOUNDED, UNBOUNDED);
+    let ordinary = finish(
+        200,
+        ResponseContext::Ordinary,
+        ConnectionPolicy::Close,
+        UNBOUNDED,
+        unbounded,
+        in "".as_bytes(),
+    );
+    // HEAD can represent the number without a body, but finishing still needs
+    // the representation itself.
+    let head = finish(
+        200,
+        ResponseContext::Head,
+        ConnectionPolicy::Close,
+        UNBOUNDED,
+        unbounded,
+        in "".as_bytes(),
+    );
+    refused(sink ordinary, ResponseError::LengthOverflow) && mismatched(sink head, UNBOUNDED, 0)
+}
+
+// The connection's own encoder frames the application's response.
+fn check_application_response() -> bool {
+    let mut response = response_new(200, in "ok".as_bytes());
+    response_header(inout response, in "X-A".as_bytes(), in "1".as_bytes());
+    let answered = match response_encode(
+        in response,
+        ResponseContext::Ordinary,
+        true,
+        default_response_limits(),
+    ) {
+        Encoded::EncodedBytes(bytes) =>
+            bytes.as_slice()
+                .eq(
+                    in "HTTP/1.1 200 OK\r\nx-a: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .as_bytes(),
+                ),
+        Encoded::EncodeRefused(_) => false,
+    };
+    let mut reserved_field = response_new(200, in "".as_bytes());
+    response_header(inout reserved_field, in "Connection".as_bytes(), in "close".as_bytes());
+    let rejected = match response_encode(
+        in reserved_field,
+        ResponseContext::Ordinary,
+        false,
+        default_response_limits(),
+    ) {
+        Encoded::EncodeRefused(e) => e == ResponseError::ReservedHeader,
+        Encoded::EncodedBytes(_) => false,
+    };
+    answered && rejected
+}
+
+fn run() -> u8 eff [Fail[ResponseError]] {
+    if !check_binary_response() {
+        return 1;
+    }
+    if !check_head_length() {
+        return 2;
+    }
+    if !check_body_forbidden() {
+        return 3;
+    }
+    if !check_statuses() {
+        return 4;
+    }
+    if !check_reserved_fields() {
+        return 5;
+    }
+    if !check_injection() {
+        return 6;
+    }
+    if !check_representation_length() {
+        return 7;
+    }
+    if !check_keep_alive() {
+        return 8;
+    }
+    if !check_limits() {
+        return 9;
+    }
+    if !check_one_generated_field() {
+        return 10;
+    }
+    if !check_field_limits() {
+        return 11;
+    }
+    if !check_overflow() {
+        return 12;
+    }
+    if !check_application_response() {
+        return 13;
+    }
+    0
+}
+
+fn main() -> u8 {
+    handle Fail[ResponseError] in {
+        run()
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    }
+}

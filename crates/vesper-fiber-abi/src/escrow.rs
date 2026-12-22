@@ -1,6 +1,6 @@
 //! Chapter 6 split frame ABI. Only the worker owns the free list and
 //! completion ring. The allocation made during admission never moves.
-// The production guards and updates are parsed by lean/FiberLease.lean.
+// lean/FiberLease.lean checks the pool of vesper/src/escrow.ves, not this one.
 mod finish;
 mod policy;
 

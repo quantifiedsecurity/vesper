@@ -10,17 +10,19 @@ use @vesper/tool-answer::{
     as_bool,
     as_string,
     as_u64,
+    close_array,
     element_count,
     first_element,
     is_string,
     member,
     next_element,
+    open_array,
     push_bool,
     push_comma,
     push_key,
     push_number,
 };
-use @vesper/tool-kit::{byte_at, json_string};
+use @vesper/tool-kit::{byte_at, json_string, same};
 use self::carrier::{Carrier, Value, carrier_of, push_wire};
 use self::compiler::{Answer, Compiler, Reply, ask, error_of, text_of};
 use self::source::{CmpKind, Probe, probe_cmp, probe_edge};
@@ -34,6 +36,8 @@ const FAILED: Str = "failed";
 const EDGE_EVENT_FIELDS: u64 = 2;
 const CMP_EVENT_FIELDS: u64 = 4;
 const BOOL_TYPE: Str = "bool";
+const STATUS_PASS: Str = "pass";
+const STATUS_FAIL: Str = "fail";
 const OP_COVERAGE: Str = "coverage";
 const OP_COVERAGE_PROTECTED: Str = "coverage_protected";
 // `}`: what ends every request object the client writes.
@@ -70,6 +74,9 @@ pub struct Target {
     pub carriers: ChunkSeq[u64],
     pub result: ChunkSeq[u8],
     pub effectful: bool,
+    // The function draws from a `ChoiceTape`: it takes no carriers, and one
+    // case of it is `tape_case`.
+    pub tape: bool,
 }
 
 pub fn same_signature(in a: Target, in b: Target) -> bool {
@@ -172,6 +179,10 @@ pub fn target(inout c: Compiler, in name: Slice[u8], in role: Str) -> Result[Tar
         },
         Option::None => false,
     };
+    let tape = match member(in line, "tape") {
+        Option::Some(s) => as_bool(in line, s) == Option::Some(true),
+        Option::None => false,
+    };
     let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
     copy.extend(in name);
     Result::Ok(Target {
@@ -179,7 +190,116 @@ pub fn target(inout c: Compiler, in name: Slice[u8], in role: Str) -> Result[Tar
         carriers,
         result: string_member(in line, in "result"),
         effectful,
+        tape,
     })
+}
+
+// How the compiler answered one case of a tape target.
+pub enum TapeStatus: _ {
+    Passed,
+    Failed,
+    // `assume_guard(false)`, or the fuel limit.
+    Discarded,
+    // No answer: `message` is the compiler's error or panic text.
+    Broken,
+}
+
+pub struct TapeAnswer {
+    pub status: u64,
+    pub message: ChunkSeq[u8],
+    // The tape the case drew, and the bound of each word.
+    pub words: ChunkSeq[u64],
+    pub maxes: ChunkSeq[u64],
+    // The drawn arguments as `(a, b)`, of a failure asked to show them.
+    pub shown: ChunkSeq[u8],
+}
+
+fn number_list(in line: Slice[u8], in key: Str) -> ChunkSeq[u64] {
+    let mut numbers = ChunkSeq::new[u64]();
+    let list = match member(in line, in key) {
+        Option::Some(s) => s,
+        Option::None => return numbers,
+    };
+    let mut item = first_element(in line, list);
+    loop {
+        match item {
+            Option::Some(s) => {
+                numbers.push(as_u64(in line, s).unwrap_or(0));
+                item = next_element(in line, s, list.end);
+            },
+            Option::None => break,
+        }
+    }
+    numbers
+}
+
+fn broken_case(sink message: ChunkSeq[u8]) -> TapeAnswer {
+    TapeAnswer {
+        status: TapeStatus::Broken,
+        message,
+        words: ChunkSeq::new[u64](),
+        maxes: ChunkSeq::new[u64](),
+        shown: ChunkSeq::new[u8](),
+    }
+}
+
+fn push_flag(inout request: ChunkSeq[u8], in key: Str, value: bool) {
+    push_key(inout request, in key, false);
+    push_number(inout request, if value { 1 } else { 0 });
+}
+
+// Runs one case of the tape target `name` on `words`, drawing further choices
+// from `seed` when `random` and 0 otherwise.
+pub fn tape_case(
+    inout c: Compiler,
+    in name: Slice[u8],
+    in words: Slice[u64],
+    seed: u64,
+    random: bool,
+    show: bool,
+) -> TapeAnswer eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request = replace(inout c.request, ChunkSeq::new[u8]());
+    request.clear();
+    request.extend(in "{\"op\":\"tape\",\"name\":".as_bytes());
+    json_string(inout request, in name);
+    push_key(inout request, in "words", false);
+    open_array(inout request);
+    for i in 0..words.len() {
+        if i != 0 {
+            push_comma(inout request);
+        }
+        push_number(inout request, words.try_get(i).unwrap_or(0));
+    }
+    close_array(inout request);
+    push_key(inout request, in "seed", false);
+    push_number(inout request, seed);
+    push_flag(inout request, in "random", random);
+    push_flag(inout request, in "show", show);
+    request.push(CLOSE_BRACE);
+    let answer = ask(inout c, in request.as_slice());
+    c.request = request;
+    if answer.kind != Reply::Answered {
+        return broken_case(sink answer.text);
+    }
+    let line = answer.text.as_slice();
+    if let Option::Some(message) = error_of(in line) {
+        return broken_case(sink message);
+    }
+    let status = string_member(in line, in "status");
+    let code = if same(in status.as_slice(), in STATUS_PASS.as_bytes()) {
+        TapeStatus::Passed
+    } else if same(in status.as_slice(), in STATUS_FAIL.as_bytes()) {
+        TapeStatus::Failed
+    } else {
+        TapeStatus::Discarded
+    };
+    TapeAnswer {
+        status: code,
+        message: string_member(in line, in "message"),
+        words: number_list(in line, in "words"),
+        maxes: number_list(in line, in "maxes"),
+        shown: string_member(in line, in "shown"),
+    }
 }
 
 // The signature text after the parameter list (`-> T eff [...]`), taken from

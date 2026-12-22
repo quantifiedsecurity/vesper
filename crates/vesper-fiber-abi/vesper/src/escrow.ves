@@ -1,0 +1,548 @@
+//! The split-frame escrow pool (Chapter 6.4). One worker admits a slab of
+//! cache-line strides before its first fiber runs, and nothing grows after
+//! that. A cell is free, reserved, leased or queued for reaping.
+//!
+//! A lease is not copyable. A normal return claims it once every operation it
+//! submitted has a terminal completion; otherwise it is detached, and the
+//! worker's ring holds the cell, payload included, until those completions
+//! arrive and the compensation step says it is done. A completion token names
+//! one submission of one cell, so a stale or repeated completion changes
+//! nothing.
+//!
+//! `lean/FiberLease.lean` checks the guards and updates of this file.
+
+/// The alignment of each cell's stride within the slab.
+pub const CACHE_LINE_BYTES: u64 = 64;
+
+/// What one completion word and its flag take, for the admission overflow
+/// check.
+const TERMINAL_BYTES: u64 = 16;
+
+const MAX_U64: u64 = 18446744073709551615;
+
+copy struct Terminal {
+    set: bool,
+    value: u64,
+}
+
+copy struct CellState {
+    generation: u64,
+    remaining: u64,
+    step: u64,
+}
+
+pub struct EscrowPool {
+    id: u64,
+    bytes: u64,
+    stride: u64,
+    max_tickets: u64,
+    slab: ChunkSeq[u8],
+    cells: ChunkSeq[CellState],
+    terminal: ChunkSeq[Terminal],
+    free: ChunkSeq[u64],
+    ring: ChunkSeq[u64],
+    ring_head: u64,
+    ring_len: u64,
+}
+
+/// A cell taken from the free list whose submission has not been prepared:
+/// only this may fill the payload before the completion token exists.
+pub struct Reservation {
+    pool: u64,
+    cell: u64,
+}
+
+/// The exclusive right to a cell's payload while its fiber runs.
+pub struct Lease {
+    pool: u64,
+    cell: u64,
+}
+
+/// A detached cell whose operations have all completed, taken from the ring
+/// to run its compensation step. Give it back with [`escrow_reap_done`].
+pub struct Reap {
+    pool: u64,
+    cell: u64,
+    /// The step the reservation named.
+    pub step: u64,
+    /// The first operation's result, or 0 when there were none.
+    pub argument: u64,
+}
+
+/// One submission of one cell, carried by the driver.
+pub copy struct ReapToken {
+    pub pool: u64,
+    pub cell: u64,
+    pub generation: u64,
+    /// The number of operations the submission waits for.
+    pub operations: u64,
+}
+
+/// What one nonblocking worker tick found.
+pub enum Tick {
+    /// Nothing is detached.
+    Idle,
+    /// The oldest detached cell still waits for completions; it moved to the
+    /// back of the ring.
+    Pending,
+    /// The oldest detached cell is complete.
+    Run(Reap),
+}
+
+/// The completions still missing after accepting one for ticket `index` of a
+/// submission of `count`, or `None` for a stale, repeated or unknown ticket.
+pub fn remaining_after(
+    current: u64,
+    issued: u64,
+    index: u64,
+    count: u64,
+    occupied: bool,
+    remaining: u64,
+) -> Option[u64] {
+    if current == issued && index < count && !occupied {
+        if remaining == 0 {
+            Option::None
+        } else {
+            Option::Some(remaining -% 1)
+        }
+    } else {
+        Option::None
+    }
+}
+
+/// A return claims its cell only when the fiber completed, nothing cancelled
+/// it and no operation is outstanding.
+pub fn can_claim(completed: bool, cancelled: bool, remaining: u64) -> bool {
+    completed && !cancelled && remaining == 0
+}
+
+/// The argument a compensation step runs with, once nothing is outstanding.
+pub fn poll_argument(remaining: u64, first: Option[u64]) -> Option[u64] {
+    if remaining == 0 {
+        match first {
+            Option::Some(value) => Option::Some(value),
+            Option::None => Option::Some(0),
+        }
+    } else {
+        Option::None
+    }
+}
+
+/// `a * b`, or `None` when it does not fit.
+fn product(a: u64, b: u64) -> Option[u64] {
+    if b > 0 {
+        if a > MAX_U64 / b {
+            return Option::None;
+        }
+    }
+    Option::Some(a *% b)
+}
+
+/// `bytes` rounded up to whole cache lines, or `None` when it does not fit.
+fn stride_of(bytes: u64) -> Option[u64] {
+    if bytes > MAX_U64 -% (CACHE_LINE_BYTES -% 1) {
+        Option::None
+    } else {
+        Option::Some((bytes +% (CACHE_LINE_BYTES -% 1)) / CACHE_LINE_BYTES *% CACHE_LINE_BYTES)
+    }
+}
+
+/// The stride of each cell and the slab for `fibers` cells of `bytes` payload,
+/// or `None` when the request is refused: nothing to hold, more payload than `limit`, no
+/// tickets, or a size that does not fit.
+fn slab_shape(bytes: u64, fibers: u64, limit: u64, max_tickets: u64) -> Option[(u64, u64)] {
+    if bytes == 0 || fibers == 0 || max_tickets == 0 {
+        return Option::None;
+    }
+    let payload = match product(bytes, fibers) {
+        Option::Some(payload) => payload,
+        Option::None => {
+            return Option::None;
+        }
+    };
+    if payload > limit {
+        return Option::None;
+    }
+    let tickets = match product(max_tickets, fibers) {
+        Option::Some(tickets) => tickets,
+        Option::None => {
+            return Option::None;
+        }
+    };
+    if product(tickets, TERMINAL_BYTES) == Option::None {
+        return Option::None;
+    }
+    let stride = match stride_of(bytes) {
+        Option::Some(stride) => stride,
+        Option::None => {
+            return Option::None;
+        }
+    };
+    match product(stride, fibers) {
+        Option::Some(total) => Option::Some((stride, total)),
+        Option::None => Option::None,
+    }
+}
+
+/// Admit a worker's pool: `fibers` cells of `bytes` payload each, at most
+/// `limit` payload bytes in all, and room for `max_tickets` completions per
+/// submission. `id` distinguishes this pool's leases and tokens from
+/// another's. A refused admission allocates nothing.
+pub fn escrow_admit(
+    id: u64,
+    bytes: u64,
+    fibers: u64,
+    limit: u64,
+    max_tickets: u64,
+) -> Option[EscrowPool] {
+    let (stride, total) = match slab_shape(bytes, fibers, limit, max_tickets) {
+        Option::Some(shape) => shape,
+        Option::None => {
+            return Option::None;
+        }
+    };
+    let mut pool = EscrowPool {
+        id,
+        bytes,
+        stride,
+        max_tickets,
+        slab: ChunkSeq::with_capacity[u8](total),
+        cells: ChunkSeq::with_capacity[CellState](fibers),
+        terminal: ChunkSeq::with_capacity[Terminal](max_tickets *% fibers),
+        free: ChunkSeq::with_capacity[u64](fibers),
+        ring: ChunkSeq::with_capacity[u64](fibers),
+        ring_head: 0,
+        ring_len: 0,
+    };
+    pool.slab.resize(total, 0);
+    pool.cells.resize(fibers, CellState { generation: 0, remaining: 0, step: 0 });
+    pool.terminal.resize(max_tickets *% fibers, Terminal { set: false, value: 0 });
+    pool.ring.resize(fibers, 0);
+    for cell in 0..fibers {
+        pool.free.push(cell);
+    }
+    Option::Some(pool)
+}
+
+fn cell_state(in pool: EscrowPool, cell: u64) -> CellState {
+    match pool.cells.try_get(cell) {
+        Option::Some(state) => state,
+        Option::None => CellState { generation: 0, remaining: 0, step: 0 },
+    }
+}
+
+fn set_cell_state(inout pool.{cells}: EscrowPool, cell: u64, state: CellState) {
+    let _ = pool.cells.try_set(cell, state);
+}
+
+fn terminal_at(in pool: EscrowPool, cell: u64, index: u64) -> Terminal {
+    match pool.terminal.try_get(cell *% pool.max_tickets +% index) {
+        Option::Some(word) => word,
+        Option::None => Terminal { set: false, value: 0 },
+    }
+}
+
+/// The widest submission the pool admits.
+pub fn escrow_max_tickets(in pool: EscrowPool) -> u64 {
+    pool.max_tickets
+}
+
+/// Take a free cell for a submission whose compensation is `step`, or `None`
+/// when every cell is in use or `tickets` is more than the pool admits.
+pub fn escrow_reserve(inout pool: EscrowPool, step: u64, tickets: u64) -> Option[Reservation] {
+    if tickets > pool.max_tickets {
+        return Option::None;
+    }
+    let cell = match pool.free.pop() {
+        Option::Some(cell) => cell,
+        Option::None => {
+            return Option::None;
+        }
+    };
+    let state = cell_state(in pool, cell);
+    if state.generation == MAX_U64 {
+        pool.free.push(cell);
+        return Option::None;
+    }
+    set_cell_state(
+        inout pool,
+        cell,
+        CellState { generation: state.generation +% 1, remaining: state.remaining, step },
+    );
+    Option::Some(Reservation { pool: pool.id, cell })
+}
+
+/// Issue the token for `operations` operations of a reservation. More than the
+/// pool admits is a broken caller and faults.
+pub fn escrow_prepare(
+    inout pool: EscrowPool,
+    sink reservation: Reservation,
+    operations: u64,
+) -> (Lease, ReapToken) eff [Fail[RuntimeError]] {
+    if reservation.pool != pool.id || operations > pool.max_tickets {
+        Fail::raise(RuntimeError::IndexOutOfBounds);
+    }
+    let cell = reservation.cell;
+    let state = cell_state(in pool, cell);
+    set_cell_state(
+        inout pool,
+        cell,
+        CellState { generation: state.generation, remaining: operations, step: state.step },
+    );
+    let cleared = if operations == 0 { 1 } else { operations };
+    for index in 0..cleared {
+        let _ = pool.terminal
+            .try_set(cell *% pool.max_tickets +% index, Terminal { set: false, value: 0 });
+    }
+    let token = ReapToken { pool: pool.id, cell, generation: state.generation, operations };
+    (Lease { pool: pool.id, cell }, token)
+}
+
+/// Accept the terminal completion of one ticket. A cancellation request or an
+/// acknowledgement is not one. An old, repeated or out-of-range ticket changes
+/// nothing and answers `false`.
+pub fn escrow_complete_at(
+    inout pool: EscrowPool,
+    token: ReapToken,
+    index: u64,
+    result: u64,
+) -> bool {
+    if token.pool != pool.id || index >= pool.max_tickets {
+        return false;
+    }
+    let state = cell_state(in pool, token.cell);
+    let word = terminal_at(in pool, token.cell, index);
+    match remaining_after(
+        state.generation,
+        token.generation,
+        index,
+        token.operations,
+        word.set,
+        state.remaining,
+    ) {
+        Option::Some(remaining) => {
+            let _ = pool.terminal.try_set(
+                token.cell *% pool.max_tickets +% index,
+                Terminal { set: true, value: result },
+            );
+            set_cell_state(
+                inout pool,
+                token.cell,
+                CellState { generation: state.generation, remaining, step: state.step },
+            );
+            true
+        }
+        Option::None => false,
+    }
+}
+
+/// [`escrow_complete_at`] for a submission of one operation.
+pub fn escrow_complete(inout pool: EscrowPool, token: ReapToken, result: u64) -> bool {
+    token.operations == 1 && escrow_complete_at(inout pool, token, 0, result)
+}
+
+fn lease_remaining(in pool: EscrowPool, in lease: Lease) -> u64 {
+    cell_state(in pool, lease.cell).remaining
+}
+
+/// Return a lease to the free list when nothing is outstanding. A premature
+/// claim hands the lease back, so it can still be detached.
+pub fn escrow_claim(inout pool: EscrowPool, sink lease: Lease) -> Option[Lease]
+    eff [Fail[RuntimeError]] {
+    if lease.pool != pool.id {
+        Fail::raise(RuntimeError::IndexOutOfBounds);
+    }
+    if !can_claim(true, false, lease_remaining(in pool, in lease)) {
+        return Option::Some(lease);
+    }
+    pool.free.push(lease.cell);
+    Option::None
+}
+
+fn ring_push(inout pool.{ring, ring_head, ring_len}: EscrowPool, cell: u64) {
+    let size = pool.ring.len();
+    let mut slot = pool.ring_head +% pool.ring_len;
+    if slot >= size {
+        slot = slot -% size;
+    }
+    let _ = pool.ring.try_set(slot, cell);
+    pool.ring_len = pool.ring_len +% 1;
+}
+
+/// Queue a lease's cell for reaping. The worker can no longer reach the
+/// payload except through the [`Reap`] the ring hands out.
+pub fn escrow_detach(inout pool.{id, ring, ring_head, ring_len}: EscrowPool, sink lease: Lease)
+    eff [Fail[RuntimeError]] {
+    if lease.pool != pool.id {
+        Fail::raise(RuntimeError::IndexOutOfBounds);
+    }
+    ring_push(inout pool, lease.cell);
+}
+
+/// A fiber's return. A completed, uncancelled fiber with nothing outstanding
+/// gives its cell back; any other exit owes compensation.
+pub fn escrow_finish(inout pool: EscrowPool, sink lease: Lease, completed: bool, cancelled: bool)
+    eff [Fail[RuntimeError]] {
+    if lease.pool != pool.id {
+        Fail::raise(RuntimeError::IndexOutOfBounds);
+    }
+    if can_claim(completed, cancelled, lease_remaining(in pool, in lease)) {
+        pool.free.push(lease.cell);
+    } else {
+        ring_push(inout pool, lease.cell);
+    }
+}
+
+/// How many cells are detached.
+pub fn escrow_pending(in pool: EscrowPool) -> u64 {
+    pool.ring_len
+}
+
+/// The oldest detached cell's number, or `None` when the ring is empty.
+pub fn escrow_front_cell(in pool: EscrowPool) -> Option[u64] {
+    if pool.ring_len == 0 {
+        Option::None
+    } else {
+        pool.ring.try_get(pool.ring_head)
+    }
+}
+
+fn ring_pop(inout pool.{ring_head, ring_len}: EscrowPool, size: u64) {
+    let next = pool.ring_head +% 1;
+    pool.ring_head = if next < size { next } else { 0 };
+    pool.ring_len = pool.ring_len -% 1;
+}
+
+/// One nonblocking worker tick. A cell that still waits moves to the back, so
+/// a delayed completion does not hold up the others.
+pub fn escrow_tick(inout pool: EscrowPool) -> Tick {
+    let cell = match escrow_front_cell(in pool) {
+        Option::Some(cell) => cell,
+        Option::None => {
+            return Tick::Idle;
+        }
+    };
+    let size = pool.ring.len();
+    ring_pop(inout pool, size);
+    let state = cell_state(in pool, cell);
+    let word = terminal_at(in pool, cell, 0);
+    let first = if word.set {
+        Option::Some(word.value)
+    } else {
+        Option::None
+    };
+    match poll_argument(state.remaining, first) {
+        Option::Some(argument) =>
+            Tick::Run(Reap { pool: pool.id, cell, step: state.step, argument }),
+        Option::None => {
+            ring_push(inout pool, cell);
+            Tick::Pending
+        }
+    }
+}
+
+/// End a compensation step: a finished one frees the cell, an unfinished one
+/// queues it again.
+pub fn escrow_reap_done(
+    inout pool.{free, id, ring, ring_head, ring_len}: EscrowPool,
+    sink reap: Reap,
+    done: bool,
+) eff [Fail[RuntimeError]] {
+    if reap.pool != pool.id {
+        Fail::raise(RuntimeError::IndexOutOfBounds);
+    }
+    if done {
+        pool.free.push(reap.cell);
+    } else {
+        ring_push(inout pool, reap.cell);
+    }
+}
+
+/// The number of the cell a reap holds, for state the caller keeps per cell.
+pub fn escrow_reap_cell(in reap: Reap) -> u64 {
+    reap.cell
+}
+
+/// Where a cell's payload starts in the slab.
+fn payload_start(in pool: EscrowPool, cell: u64) -> u64 {
+    cell *% pool.stride
+}
+
+fn payload_write(inout pool: EscrowPool, cell: u64, offset: u64, in bytes: Slice[u8]) -> bool {
+    if offset > pool.bytes || bytes.len() > pool.bytes -% offset {
+        return false;
+    }
+    let start = payload_start(in pool, cell) +% offset;
+    for i in 0..bytes.len() {
+        let _ = pool.slab.try_set(start +% i, bytes.try_get(i).unwrap_or(0));
+    }
+    true
+}
+
+fn payload_read(in pool: EscrowPool, cell: u64, offset: u64, len: u64) -> Option[ChunkSeq[u8]] {
+    if offset > pool.bytes || len > pool.bytes -% offset {
+        return Option::None;
+    }
+    let start = payload_start(in pool, cell) +% offset;
+    let mut bytes = ChunkSeq::with_capacity[u8](len);
+    for i in 0..len {
+        bytes.push(pool.slab.try_get(start +% i).unwrap_or(0));
+    }
+    Option::Some(bytes)
+}
+
+pub fn escrow_reservation_write(
+    inout pool: EscrowPool,
+    in reservation: Reservation,
+    offset: u64,
+    in bytes: Slice[u8],
+) -> bool {
+    reservation.pool == pool.id && payload_write(inout pool, reservation.cell, offset, in bytes)
+}
+
+pub fn escrow_lease_write(
+    inout pool: EscrowPool,
+    in lease: Lease,
+    offset: u64,
+    in bytes: Slice[u8],
+) -> bool {
+    lease.pool == pool.id && payload_write(inout pool, lease.cell, offset, in bytes)
+}
+
+pub fn escrow_lease_read(
+    in pool: EscrowPool,
+    in lease: Lease,
+    offset: u64,
+    len: u64,
+) -> Option[ChunkSeq[u8]] {
+    if lease.pool != pool.id {
+        return Option::None;
+    }
+    payload_read(in pool, lease.cell, offset, len)
+}
+
+pub fn escrow_reap_write(
+    inout pool: EscrowPool,
+    in reap: Reap,
+    offset: u64,
+    in bytes: Slice[u8],
+) -> bool {
+    reap.pool == pool.id && payload_write(inout pool, reap.cell, offset, in bytes)
+}
+
+pub fn escrow_reap_read(
+    in pool: EscrowPool,
+    in reap: Reap,
+    offset: u64,
+    len: u64,
+) -> Option[ChunkSeq[u8]] {
+    if reap.pool != pool.id {
+        return Option::None;
+    }
+    payload_read(in pool, reap.cell, offset, len)
+}
+
+/// Where a lease's payload starts in the slab: a multiple of the cache line.
+pub fn escrow_lease_offset(in pool: EscrowPool, in lease: Lease) -> u64 {
+    payload_start(in pool, lease.cell)
+}

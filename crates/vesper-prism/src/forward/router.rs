@@ -22,7 +22,7 @@ pub(crate) mod abi {
     /// existing name in the router, the new one in the pattern.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum RouteFault {
-        InvalidLimits,
+        InvalidRouterLimits,
         InvalidMethod,
         InvalidPattern,
         InvalidParameterName,
@@ -37,7 +37,7 @@ pub(crate) mod abi {
             new_hi: u64,
         },
         WorkLimit,
-        AllocationFailed,
+        RouteAllocationFailed,
     }
 }
 
@@ -181,7 +181,7 @@ impl<T> Router<T> {
 
 fn route_error(fault: RouteFault, names: &[u8], pattern: &str) -> RouteError {
     match fault {
-        RouteFault::InvalidLimits => RouteError::InvalidLimits,
+        RouteFault::InvalidRouterLimits => RouteError::InvalidLimits,
         RouteFault::InvalidMethod => RouteError::InvalidMethod,
         RouteFault::InvalidPattern => RouteError::InvalidPattern,
         RouteFault::InvalidParameterName => RouteError::InvalidParameterName,
@@ -200,6 +200,6 @@ fn route_error(fault: RouteFault, names: &[u8], pattern: &str) -> RouteError {
             new: pattern[new_lo as usize..new_hi as usize].to_owned(),
         },
         RouteFault::WorkLimit => RouteError::WorkLimit,
-        RouteFault::AllocationFailed => RouteError::AllocationFailed,
+        RouteFault::RouteAllocationFailed => RouteError::AllocationFailed,
     }
 }

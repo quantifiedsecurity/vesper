@@ -34,6 +34,7 @@ use @vesper/ast::{
     is_bracket_row_arg_type,
     list_at,
     list_len,
+    lit_at,
     none as ast_none,
     type_at,
 };
@@ -110,6 +111,8 @@ use @vesper/check-data::world::{
     Generic,
     ISA_PROFILE_BOUND,
     Known,
+    SENTINEL_UNPACKABLE,
+    SentinelRow,
     Variant,
     World,
     known_new,
@@ -624,6 +627,88 @@ pub fn program_needs(in mods: ChunkSeq[AssembledModule]) -> u64 {
     }
     stage2_heap_reset(mark);
     found
+}
+
+// The bits of a representation's byte, and of a whole word.
+const BYTE_BITS: u64 = 8;
+const WORD_REPR_BYTES: u64 = 8;
+
+// The bytes of a `repr` type whose values one word holds, else 0.
+fn repr_bytes(k: Known, sym: u32) -> u64 {
+    if sym == k.u8_ || sym == k.i8_ {
+        1
+    } else if sym == k.u16_ || sym == k.i16_ {
+        2
+    } else if sym == k.u32_ || sym == k.i32_ {
+        4
+    } else if sym == k.u64_ || sym == k.i64_ || sym == k.usize_ || sym == k.isize_ {
+        WORD_REPR_BYTES
+    } else {
+        0
+    }
+}
+
+// The stored words of the `@sentinel` variants of enum `a`, in variant order,
+// when the enum packs into its payload's word: one variant with one field, the
+// rest sentinels of a representation of at most a word. Empty otherwise.
+// Lowering records each sentinel as a constant inside the declaration, in
+// variant order, where source cannot write one.
+fn sentinel_words(
+    in ast: Ast,
+    a: AdtNode,
+    k: Known,
+    inout names: Names,
+    inout cache: ChunkSeq[u32],
+    inout tmp: String,
+) -> ChunkSeq[u64] {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !a.is_enum || a.end == 0 {
+        return words;
+    }
+    let mut payloads: u64 = 0;
+    let mut units: u64 = 0;
+    for i in 0..list_len(in ast, a.variants) {
+        let id = list_at(in ast, a.variants, i);
+        if let Option::Some(v) = ast.variants.get(idx_from_raw[VariantNode](id)) {
+            let fields = list_len(in ast, v.fields);
+            if fields == 0 {
+                units = units +% 1;
+            } else if fields == 1 {
+                payloads = payloads +% 1;
+            } else {
+                return words;
+            }
+        }
+    }
+    if payloads != 1 || units == 0 {
+        return words;
+    }
+    for i in 0..ast.constants.len() {
+        if let Option::Some(c) = ast.constants.try_get(i) {
+            if a.start <= c.start && c.end <= a.end {
+                let repr = type_at(in ast, c.ty).a;
+                let bytes = repr_bytes(
+                    k,
+                    translate_sym(in ast, repr, inout names, inout cache, inout tmp),
+                );
+                let lit = lit_at(in ast, c.literal);
+                let raw = if lit.neg { 0 -% lit.bits } else { lit.bits };
+                let value = if bytes < WORD_REPR_BYTES {
+                    raw & ((1 << (bytes *% BYTE_BITS)) -% 1)
+                } else {
+                    raw
+                };
+                if bytes == 0 || value == SENTINEL_UNPACKABLE {
+                    return ChunkSeq::new[u64]();
+                }
+                words.push(value);
+            }
+        }
+    }
+    if words.len() != units {
+        return ChunkSeq::new[u64]();
+    }
+    words
 }
 
 pub fn translate_sym(
@@ -1283,6 +1368,15 @@ pub fn collect_declarations(
                         );
                         let va = n32(world.variants.len());
                         let vn = n32(list_len(in m.ast, a.variants));
+                        let sentinels = sentinel_words(
+                            in m.ast,
+                            a,
+                            world.k,
+                            inout names,
+                            inout cache,
+                            inout tmp,
+                        );
+                        let mut units: u64 = 0;
                         for vi in 0..w(vn) {
                             let vid = list_at(in m.ast, a.variants, vi);
                             let v = match m.ast.variants.get(idx_from_raw[VariantNode](vid)) {
@@ -1326,6 +1420,13 @@ pub fn collect_declarations(
                                 };
                                 world.fields
                                     .push(Field { name: fname, ty: fty, modality: mod_val });
+                            }
+                            if fc == 0 {
+                                if let Option::Some(value) = sentinels.try_get(units) {
+                                    let variant = n32(world.variants.len());
+                                    world.sentinels.push(SentinelRow { variant, value });
+                                }
+                                units = units +% 1;
                             }
                             world.variants.push(Variant { name: vname, fa, fc, named: v.named });
                         }

@@ -11,6 +11,7 @@ use self::world::{
     EffectRow,
     Field,
     Generic,
+    SentinelRow,
     SpanRow,
     Variant,
     World,
@@ -28,6 +29,10 @@ const SLOTS_PER_NAME: u64 = 4;
 const WORD_BYTES: u64 = 8;
 // The type word of an integer literal past 64 bits: sign, low and high magnitude words.
 const WIDE_LITERAL_KIND: u64 = 6;
+// The bits of a world section's first word: `box_active`, and whether each
+// variant carries a packed sentinel.
+const WORLD_BOX_ACTIVE: u64 = 1;
+const WORLD_SENTINELS: u64 = 2;
 
 pub struct Reader {
     pos: u64,
@@ -245,7 +250,9 @@ fn read_world(
     in nmap: ChunkSeq[u32],
     in tmap: ChunkSeq[u32],
 ) {
-    world.box_active = next_word(inout pos, in bytes) != 0;
+    let flags = next_word(inout pos, in bytes);
+    world.box_active = (flags & WORLD_BOX_ACTIVE) != 0;
+    let sentinels = (flags & WORLD_SENTINELS) != 0;
     let count = next_word(inout pos, in bytes);
     for i in 0..count {
         let name = sym(in nmap, next_word(inout pos, in bytes));
@@ -266,6 +273,13 @@ fn read_world(
         for j in 0..variant_count {
             let vname = sym(in nmap, next_word(inout pos, in bytes));
             let named = next_word(inout pos, in bytes) != 0;
+            if sentinels {
+                let packed = next_word(inout pos, in bytes) != 0;
+                let value = next_word(inout pos, in bytes);
+                if packed {
+                    world.sentinels.push(SentinelRow { variant: n32(world.variants.len()), value });
+                }
+            }
             let field_count = next_word(inout pos, in bytes);
             let field_start = n32(world.fields.len());
             for k in 0..field_count {
@@ -536,7 +550,16 @@ pub fn put_world(in world: World, inout o: ChunkSeq[u64]) {
 
 // The shared portion of the world wire, before its three span tables.
 pub fn put_world_declarations(in world: World, inout o: ChunkSeq[u64]) {
-    o.push(if world.box_active { 1 } else { 0 });
+    // Each variant carries its sentinel only when some enum is packed, so
+    // other worlds are written as before.
+    let sentinels = !world.sentinels.is_empty();
+    let box_flag: u64 = if world.box_active {
+        WORLD_BOX_ACTIVE
+    } else {
+        0
+    };
+    let sentinel_flag: u64 = if sentinels { WORLD_SENTINELS } else { 0 };
+    o.push(box_flag | sentinel_flag);
     o.push(world.adts.len());
     for i in 0..world.adts.len() {
         let adt = match world.adts.try_get(i) {
@@ -566,6 +589,11 @@ pub fn put_world_declarations(in world: World, inout o: ChunkSeq[u64]) {
             };
             o.push(widen_u64(v.name));
             o.push(if v.named { 1 } else { 0 });
+            if sentinels {
+                let row = world.sentinel(widen_u64(adt.va) +% j);
+                o.push(if row != Option::None { 1 } else { 0 });
+                o.push(row.unwrap_or(0));
+            }
             o.push(widen_u64(v.fc));
             for k in 0..widen_u64(v.fc) {
                 let f = match world.fields.try_get(widen_u64(v.fa) +% k) {

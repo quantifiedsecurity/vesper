@@ -582,6 +582,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-chorus-sim",
         "tests/executable/chorus-sim-1 to chorus-sim-4",
     ),
+    ("vesper-chrono-activation", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-activation-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-activation-watch", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-activation-watch-check", CHRONO_TRACKED_HOST),
     ("vesper-chrono-region", CHRONO_TRACKED_HOST),
     ("vesper-chrono-region-check", CHRONO_TRACKED_HOST),
     ("vesper-chrono-tracked", CHRONO_TRACKED_HOST),
@@ -595,6 +599,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-fiber-abi",
         "native fiber stack switching in packages/vesper-fiber-abi",
+    ),
+    (
+        "vesper-fiber-stack",
+        "native fiber runtime in packages/vesper-fiber-stack",
     ),
     (
         "vesper-forge-runner",
@@ -634,6 +642,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-prism-hpack",
         "the Beacon gRPC package imports the HPACK codec",
+    ),
+    (
+        "vesper-prism-http1",
+        "tests/executable/prism-http1-* in aspect acceptance test-goldens",
     ),
     (
         "vesper-prism-http2",

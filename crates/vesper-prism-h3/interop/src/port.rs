@@ -121,7 +121,7 @@ impl Abi for vesper__prism_2h3_2warp__streams__WarpError {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum vesper__prism_2router__RouteFault {
-    InvalidLimits,
+    InvalidRouterLimits,
     InvalidMethod,
     InvalidPattern,
     InvalidParameterName,
@@ -131,14 +131,14 @@ pub enum vesper__prism_2router__RouteFault {
     DuplicateRoute,
     AmbiguousParameter { existing_lo: u64, existing_hi: u64, new_lo: u64, new_hi: u64 },
     WorkLimit,
-    AllocationFailed,
+    RouteAllocationFailed,
 }
 
 impl Abi for vesper__prism_2router__RouteFault {
     const WORDS: usize = 5;
     fn put(&self, out: &mut [u64]) {
         match self {
-            vesper__prism_2router__RouteFault::InvalidLimits => {
+            vesper__prism_2router__RouteFault::InvalidRouterLimits => {
                 out[0] = 0;
             }
             vesper__prism_2router__RouteFault::InvalidMethod => {
@@ -172,14 +172,14 @@ impl Abi for vesper__prism_2router__RouteFault {
             vesper__prism_2router__RouteFault::WorkLimit => {
                 out[0] = 9;
             }
-            vesper__prism_2router__RouteFault::AllocationFailed => {
+            vesper__prism_2router__RouteFault::RouteAllocationFailed => {
                 out[0] = 10;
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => vesper__prism_2router__RouteFault::InvalidLimits,
+            0 => vesper__prism_2router__RouteFault::InvalidRouterLimits,
             1 => vesper__prism_2router__RouteFault::InvalidMethod,
             2 => vesper__prism_2router__RouteFault::InvalidPattern,
             3 => vesper__prism_2router__RouteFault::InvalidParameterName,
@@ -189,7 +189,7 @@ impl Abi for vesper__prism_2router__RouteFault {
             7 => vesper__prism_2router__RouteFault::DuplicateRoute,
             8 => vesper__prism_2router__RouteFault::AmbiguousParameter { existing_lo: Abi::get(&words[1..]), existing_hi: Abi::get(&words[2..]), new_lo: Abi::get(&words[3..]), new_hi: Abi::get(&words[4..]) },
             9 => vesper__prism_2router__RouteFault::WorkLimit,
-            10 => vesper__prism_2router__RouteFault::AllocationFailed,
+            10 => vesper__prism_2router__RouteFault::RouteAllocationFailed,
             tag => panic!("invalid vesper__prism_2router__RouteFault tag {tag} from Vesper"),
         }
     }

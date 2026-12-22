@@ -1,0 +1,1446 @@
+// The Warp transport of Chorus (@vesper/chorus-warp) driven end to end: two to seven hosts joined
+// by mutually authenticated QUIC over a simulated network with loss, running the scenarios of
+// @vesper-test/chorus-warp. The test certificates and keys are in $VESPER_REPO.
+//
+// The exit status is 0 when every case holds, the number of the first failed case otherwise, and
+// CASE_RAISED plus the position of the error type in `main` when a case raises.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-test/chorus-warp::{
+    Check,
+    Injected,
+    LogSummary,
+    abandoned_session,
+    accepts_log_config,
+    binding_shapes,
+    buyers,
+    close_session,
+    cluster_links,
+    enrollment_check,
+    exercise,
+    four_hosts,
+    injected_stream,
+    kv_session,
+    placed_session,
+    replicate_slots,
+    replicated_log,
+};
+use @vesper/chorus-warp::enrollment::{EnrollmentStatus, Report};
+use @vesper/chorus-warp::handshake::Identity;
+use @vesper/chorus-warp::link::LinkError;
+use @vesper/chorus-warp::mail::MailError;
+use @vesper/chorus-warp::network::NetworkError;
+use @vesper/chorus-warp::replica::ReplicaError;
+use @vesper/chorus-warp::wire::ConfigError;
+use @vesper/chorus::wire::WireErr;
+use @vesper/crypto::CryptoError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::wire::WireError;
+
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const PKI_DIRECTORY: Str = "/crates/vesper-chorus/tests/fixtures/pki/";
+
+const CASE_NAMES: u64 = 1;
+const CASE_ENROLLMENT: u64 = 2;
+const CASE_VCS1: u64 = 3;
+const CASE_CREDIT: u64 = 4;
+const CASE_MALFORMED_RECORDS: u64 = 5;
+const CASE_FOUR_HOSTS: u64 = 6;
+const CASE_CLOSURE: u64 = 7;
+const CASE_PLACEMENT: u64 = 8;
+const CASE_ABANDONED: u64 = 9;
+const CASE_KV: u64 = 10;
+const CASE_FAN_OUT: u64 = 11;
+const CASE_TWO_BUYER: u64 = 12;
+const CASE_BINDING: u64 = 13;
+const CASE_INJECTED: u64 = 14;
+const CASE_CLUSTER_LINKS: u64 = 15;
+const CASE_LOG_CONVERGES: u64 = 16;
+const CASE_LOG_RECORDED: u64 = 17;
+const CASE_LOG_DETERMINISM: u64 = 18;
+const CASE_LOG_CONFIG: u64 = 19;
+const CASE_RAISED: u64 = 100;
+
+// The VCS1 stream header and records.
+const HEADER: Str = "5643533100000000000004d200000001";
+const FRAME: Str = "010000000000000000036d736705627974657300000003616263";
+const ABANDON: Str = "02";
+const FRAME_BODY: Str = "616263";
+
+// The stream header of the key-value session.
+const KV_HEADER: Str = "56435331000000000000000500000001";
+
+// ASCII codes of the hexadecimal digits.
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LETTER_A: u8 = 97;
+const RADIX: u8 = 16;
+
+const CREDIT_BODY_LEN: u64 = 4096;
+const CREDIT_BODY_BYTE: u8 = 90;
+
+// Trust anchors and host credentials of the test PKI.
+copy enum Host {
+    Ca,
+    OtherCa,
+    Client,
+    Server,
+    Two,
+    Three,
+    Four,
+    Five,
+    Six,
+    Rogue,
+    NoHost,
+}
+
+fn certificate_file(h: Host) -> Str {
+    match h {
+        Host::Ca => "chorus-ca.der",
+        Host::OtherCa => "rogue-ca.der",
+        Host::Client => "node0.der",
+        Host::Server => "node1.der",
+        Host::Two => "node2.der",
+        Host::Three => "node3.der",
+        Host::Four => "node4.der",
+        Host::Five => "node5.der",
+        Host::Six => "node6.der",
+        Host::Rogue => "rogue-node1.der",
+        Host::NoHost => "",
+    }
+}
+
+fn key_file(h: Host) -> Str {
+    match h {
+        Host::Ca => "",
+        Host::OtherCa => "",
+        Host::Client => "node0.key.der",
+        Host::Server => "node1.key.der",
+        Host::Two => "node2.key.der",
+        Host::Three => "node3.key.der",
+        Host::Four => "node4.key.der",
+        Host::Five => "node5.key.der",
+        Host::Six => "node6.key.der",
+        Host::Rogue => "rogue-node1.key.der",
+        Host::NoHost => "",
+    }
+}
+
+// The file of the fixture directory, or nothing for the empty name.
+fn load(in repo: String, name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    if name.as_bytes().len() == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in repo.as_bytes());
+    path.extend(in PKI_DIRECTORY.as_bytes());
+    path.extend(in name.as_bytes());
+    read_path(in path.as_slice())
+}
+
+fn cert(in repo: String, h: Host) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    load(in repo, certificate_file(h))
+}
+
+fn key(in repo: String, h: Host) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    load(in repo, key_file(h))
+}
+
+fn nibble(c: u8) -> u8 {
+    if c <= DIGIT_NINE {
+        c -% DIGIT_ZERO
+    } else {
+        c -% LETTER_A +% 10
+    }
+}
+
+fn push_hex(inout bytes_out: ChunkSeq[u8], in digits: Str) {
+    let raw = digits.as_bytes();
+    let mut high: u8 = 0;
+    let mut second = false;
+    for i in 0..raw.len() {
+        let digit = nibble(raw[i]);
+        if second {
+            bytes_out.push(high *% RADIX +% digit);
+        } else {
+            high = digit;
+        }
+        second = !second;
+    }
+}
+
+fn hex(in digits: Str) -> ChunkSeq[u8] {
+    let mut bytes_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_hex(inout bytes_out, in digits);
+    bytes_out
+}
+
+fn hex2(in first: Str, in second: Str) -> ChunkSeq[u8] {
+    let mut bytes_out = hex(in first);
+    push_hex(inout bytes_out, in second);
+    bytes_out
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn untrusted(e: HandshakeError) -> bool {
+    match e {
+        HandshakeError::UntrustedCertificate => true,
+        _ => false,
+    }
+}
+
+// Whether the handshake between `client` and `server` under `root` fails as untrusted.
+fn refused(in repo: String, root: Host, client: Host, server: Host) -> bool
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let anchor = cert(in repo, root);
+    let client_cert = cert(in repo, client);
+    let client_key = key(in repo, client);
+    let server_cert = cert(in repo, server);
+    let server_key = key(in repo, server);
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    handle Fail[HandshakeError] in {
+        let _ = exercise(
+            in anchor.as_slice(),
+            in client_cert.as_slice(),
+            in client_key.as_slice(),
+            in server_cert.as_slice(),
+            in server_key.as_slice(),
+            in none.as_slice(),
+            in none.as_slice(),
+            in none.as_slice(),
+            true,
+        );
+        false
+    } with {
+        return v => v,
+        raise(e, _k) => untrusted(e),
+    }
+}
+
+// One session of VCS1 over two hosts: `body` is delivered, the stream bytes are `expected` where it
+// is not empty, and `malformed` is what a hostile peer writes first.
+fn exchange(
+    in repo: String,
+    in body: Slice[u8],
+    in expected: Slice[u8],
+    in malformed: Slice[u8],
+    send_fin: bool,
+) -> bool
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let anchor = cert(in repo, Host::Ca);
+    let client_cert = cert(in repo, Host::Client);
+    let client_key = key(in repo, Host::Client);
+    let server_cert = cert(in repo, Host::Server);
+    let server_key = key(in repo, Host::Server);
+    exercise(
+        in anchor.as_slice(),
+        in client_cert.as_slice(),
+        in client_key.as_slice(),
+        in server_cert.as_slice(),
+        in server_key.as_slice(),
+        in body,
+        in expected,
+        in malformed,
+        send_fin,
+    )
+}
+
+// A stream that starts with `prefix` or with the header and `record`.
+fn rejects(in repo: String, in prefix: Str, in record: Str, send_fin: bool) -> bool
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let bytes = hex2(in prefix, in record);
+    exchange(in repo, in none.as_slice(), in none.as_slice(), in bytes.as_slice(), send_fin)
+}
+
+fn status_code(s: EnrollmentStatus) -> u64 {
+    match s {
+        EnrollmentStatus::MissingHosts => 0,
+        EnrollmentStatus::MissingRoots => 1,
+        EnrollmentStatus::InvalidAnchor => 2,
+        EnrollmentStatus::InvalidName => 3,
+        EnrollmentStatus::InvalidPair => 4,
+        EnrollmentStatus::ReadyToAuthenticate => 5,
+        EnrollmentStatus::HandshakeTimeout => 6,
+        EnrollmentStatus::Rejected => 7,
+        EnrollmentStatus::Authenticated => 8,
+    }
+}
+
+const NOW: u64 = 1893456000;
+// Two hundred years after NOW, when every certificate has expired.
+const EXPIRED: u64 = 8200656000;
+const BUDGET: u32 = 300;
+const NO_LOSS: u64 = 0;
+const LOSS_PPM: u64 = 999999;
+const SERVER_NAME: Str = "node1.chorus.test";
+const INVALID_NAME: Str = "not a dns name!";
+const NOT_A_CERTIFICATE: Str = "not a certificate";
+
+copy struct Trial {
+    client: Host,
+    server: Host,
+    third: Host,
+    bad_name: bool,
+    now: u64,
+    loss: u64,
+    pair_client: u32,
+    pair_server: u32,
+    status: EnrollmentStatus,
+}
+
+fn good(status: EnrollmentStatus) -> Trial {
+    Trial {
+        client: Host::Client,
+        server: Host::Server,
+        third: Host::Two,
+        bad_name: false,
+        now: NOW,
+        loss: NO_LOSS,
+        pair_client: 0,
+        pair_server: 1,
+        status,
+    }
+}
+
+// Whether enrollment under the anchor bytes `roots` reports the pair and status of `t`.
+fn enrolls(in repo: String, in roots: Slice[u8], t: Trial) -> bool
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let cert0 = cert(in repo, t.client);
+    let key0 = key(in repo, t.client);
+    let cert1 = cert(in repo, t.server);
+    let key1 = key(in repo, t.server);
+    let cert2 = cert(in repo, t.third);
+    let key2 = key(in repo, t.third);
+    let name = if t.bad_name {
+        INVALID_NAME
+    } else {
+        SERVER_NAME
+    };
+    let report = enrollment_check(
+        in roots,
+        in cert0.as_slice(),
+        in key0.as_slice(),
+        in cert1.as_slice(),
+        in key1.as_slice(),
+        in cert2.as_slice(),
+        in key2.as_slice(),
+        name,
+        t.now,
+        t.loss,
+        BUDGET,
+    );
+    report.client == t.pair_client
+        && report.server == t.pair_server
+        && status_code(report.status) == status_code(t.status)
+        && (t.loss != LOSS_PPM || report.elapsed == widen_u64(BUDGET))
+}
+
+fn enrollment_cases(in repo: String) -> bool
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let ca = cert(in repo, Host::Ca);
+    let other_ca = cert(in repo, Host::OtherCa);
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut junk: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    junk.extend(in NOT_A_CERTIFICATE.as_bytes());
+
+    let mut passed = true;
+    let mut t = good(EnrollmentStatus::Authenticated);
+    t.pair_client = 1;
+    t.pair_server = 2;
+    passed = enrolls(in repo, in ca.as_slice(), t) && passed;
+    t = good(EnrollmentStatus::Rejected);
+    t.client = Host::Rogue;
+    passed = enrolls(in repo, in ca.as_slice(), t) && passed;
+    t = good(EnrollmentStatus::Rejected);
+    t.server = Host::Rogue;
+    passed = enrolls(in repo, in ca.as_slice(), t) && passed;
+    // The third host presents the server's name, after the first pair has succeeded.
+    t = good(EnrollmentStatus::Rejected);
+    t.third = Host::Server;
+    t.pair_server = 2;
+    passed = enrolls(in repo, in ca.as_slice(), t) && passed;
+    t = good(EnrollmentStatus::Rejected);
+    t.client = Host::Server;
+    passed = enrolls(in repo, in ca.as_slice(), t) && passed;
+    passed = enrolls(in repo, in other_ca.as_slice(), good(EnrollmentStatus::Rejected)) && passed;
+    t = good(EnrollmentStatus::Rejected);
+    t.now = EXPIRED;
+    passed = enrolls(in repo, in ca.as_slice(), t) && passed;
+    t = good(EnrollmentStatus::HandshakeTimeout);
+    t.loss = LOSS_PPM;
+    passed = enrolls(in repo, in ca.as_slice(), t) && passed;
+    t = good(EnrollmentStatus::MissingHosts);
+    t.third = Host::NoHost;
+    t.pair_server = 0;
+    passed = enrolls(in repo, in ca.as_slice(), t) && passed;
+    t = good(EnrollmentStatus::MissingRoots);
+    t.pair_server = 0;
+    passed = enrolls(in repo, in none.as_slice(), t) && passed;
+    t = good(EnrollmentStatus::InvalidAnchor);
+    t.pair_server = 0;
+    passed = enrolls(in repo, in junk.as_slice(), t) && passed;
+    t = good(EnrollmentStatus::InvalidName);
+    t.bad_name = true;
+    passed = enrolls(in repo, in ca.as_slice(), t) && passed;
+    passed
+}
+
+// The credentials a mesh of up to four hosts is built from.
+struct Four {
+    ca: ChunkSeq[u8],
+    cert0: ChunkSeq[u8],
+    key0: ChunkSeq[u8],
+    cert1: ChunkSeq[u8],
+    key1: ChunkSeq[u8],
+    cert2: ChunkSeq[u8],
+    key2: ChunkSeq[u8],
+    cert3: ChunkSeq[u8],
+    key3: ChunkSeq[u8],
+}
+
+fn four(in repo: String) -> Four eff [Ffi[StdFs], Fail[IoError]] {
+    Four {
+        ca: cert(in repo, Host::Ca),
+        cert0: cert(in repo, Host::Client),
+        key0: key(in repo, Host::Client),
+        cert1: cert(in repo, Host::Server),
+        key1: key(in repo, Host::Server),
+        cert2: cert(in repo, Host::Two),
+        key2: key(in repo, Host::Two),
+        cert3: cert(in repo, Host::Three),
+        key3: key(in repo, Host::Three),
+    }
+}
+
+// The credentials of the three further hosts of a seven-host mesh.
+struct Three {
+    cert4: ChunkSeq[u8],
+    key4: ChunkSeq[u8],
+    cert5: ChunkSeq[u8],
+    key5: ChunkSeq[u8],
+    cert6: ChunkSeq[u8],
+    key6: ChunkSeq[u8],
+}
+
+fn three(in repo: String) -> Three eff [Ffi[StdFs], Fail[IoError]] {
+    Three {
+        cert4: cert(in repo, Host::Four),
+        key4: key(in repo, Host::Four),
+        cert5: cert(in repo, Host::Five),
+        key5: key(in repo, Host::Five),
+        cert6: cert(in repo, Host::Six),
+        key6: key(in repo, Host::Six),
+    }
+}
+
+// Every link of a four-host mesh, then the sessions that need two to four hosts.
+fn session_cases(in repo: String) -> u64
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let h = four(in repo);
+    for seed in 1_u64..4_u64 {
+        if !four_hosts(
+            in h.ca.as_slice(),
+            in h.cert0.as_slice(),
+            in h.key0.as_slice(),
+            in h.cert1.as_slice(),
+            in h.key1.as_slice(),
+            in h.cert2.as_slice(),
+            in h.key2.as_slice(),
+            in h.cert3.as_slice(),
+            in h.key3.as_slice(),
+            seed,
+        ) {
+            return CASE_FOUR_HOSTS;
+        }
+    }
+    if !close_session(
+        in h.ca.as_slice(),
+        in h.cert0.as_slice(),
+        in h.key0.as_slice(),
+        in h.cert1.as_slice(),
+        in h.key1.as_slice(),
+        in h.cert2.as_slice(),
+        in h.key2.as_slice(),
+    ) {
+        return CASE_CLOSURE;
+    }
+    // The sending host of the request: the wrong one, then the role's own.
+    for turn in 0_u32..2_u32 {
+        let sender: u32 = if turn == 0 { 2 } else { 0 };
+        if !placed_session(
+            sender,
+            in h.ca.as_slice(),
+            in h.cert0.as_slice(),
+            in h.key0.as_slice(),
+            in h.cert1.as_slice(),
+            in h.key1.as_slice(),
+            in h.cert2.as_slice(),
+            in h.key2.as_slice(),
+        ) {
+            return CASE_PLACEMENT;
+        }
+    }
+    if !abandoned_session(
+        in h.ca.as_slice(),
+        in h.cert0.as_slice(),
+        in h.key0.as_slice(),
+        in h.cert1.as_slice(),
+        in h.key1.as_slice(),
+    ) {
+        return CASE_ABANDONED;
+    }
+    let answers = kv_session(
+        in h.ca.as_slice(),
+        in h.cert0.as_slice(),
+        in h.key0.as_slice(),
+        in h.cert1.as_slice(),
+        in h.key1.as_slice(),
+    );
+    let expected = hex(in KV_ANSWERS);
+    if !same_bytes(in answers.as_slice(), in expected.as_slice()) {
+        return CASE_KV;
+    }
+    if !replicate_slots(
+        in h.ca.as_slice(),
+        in h.cert0.as_slice(),
+        in h.key0.as_slice(),
+        in h.cert1.as_slice(),
+        in h.key1.as_slice(),
+        in h.cert2.as_slice(),
+        in h.key2.as_slice(),
+        in h.cert3.as_slice(),
+        in h.key3.as_slice(),
+    ) {
+        return CASE_FAN_OUT;
+    }
+    // A purchase within budget, a cancellation and a purchase at exactly the budget.
+    let bought = buyers(
+        in h.ca.as_slice(),
+        in h.cert0.as_slice(),
+        in h.key0.as_slice(),
+        in h.cert1.as_slice(),
+        in h.key1.as_slice(),
+        in h.cert2.as_slice(),
+        in h.key2.as_slice(),
+        1,
+        100,
+        60,
+        true,
+    )
+        && buyers(
+            in h.ca.as_slice(),
+            in h.cert0.as_slice(),
+            in h.key0.as_slice(),
+            in h.cert1.as_slice(),
+            in h.key1.as_slice(),
+            in h.cert2.as_slice(),
+            in h.key2.as_slice(),
+            2,
+            100,
+            10,
+            false,
+        )
+        && buyers(
+            in h.ca.as_slice(),
+            in h.cert0.as_slice(),
+            in h.key0.as_slice(),
+            in h.cert1.as_slice(),
+            in h.key1.as_slice(),
+            in h.cert2.as_slice(),
+            in h.key2.as_slice(),
+            3,
+            80,
+            40,
+            true,
+        );
+    if !bought {
+        return CASE_TWO_BUYER;
+    }
+    if !binding_shapes() {
+        return CASE_BINDING;
+    }
+    0
+}
+
+// The answers to the 20 gets of the seed-7 key-value loop of 60 operations.
+const KV_ANSWERS: Str = "0000000000000000010000000000000000010101";
+
+fn injected_code(i: Injected) -> u64 {
+    match i {
+        Injected::RecordMalformed => 0,
+        Injected::WrongBranch => 1,
+        Injected::WrongEncoding => 2,
+        Injected::HeaderDropped => 3,
+        Injected::UnexpectedInput => 4,
+    }
+}
+
+// What the server makes of the bytes `first` then `second` written into its stream.
+fn injected(in repo: String, in first: Str, in second: Str, seed: u64, want: Injected) -> bool
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let anchor = cert(in repo, Host::Ca);
+    let cert0 = cert(in repo, Host::Client);
+    let key0 = key(in repo, Host::Client);
+    let cert1 = cert(in repo, Host::Server);
+    let key1 = key(in repo, Host::Server);
+    let raw = hex2(in first, in second);
+    let got = injected_stream(
+        in anchor.as_slice(),
+        in cert0.as_slice(),
+        in key0.as_slice(),
+        in cert1.as_slice(),
+        in key1.as_slice(),
+        in raw.as_slice(),
+        seed,
+    );
+    injected_code(got) == injected_code(want)
+}
+
+fn links(in repo: String, nodes: u32, seed: u64) -> u64
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let h = four(in repo);
+    let t = three(in repo);
+    cluster_links(
+        in h.ca.as_slice(),
+        in h.cert0.as_slice(),
+        in h.key0.as_slice(),
+        in h.cert1.as_slice(),
+        in h.key1.as_slice(),
+        in h.cert2.as_slice(),
+        in h.key2.as_slice(),
+        in h.cert3.as_slice(),
+        in h.key3.as_slice(),
+        in t.cert4.as_slice(),
+        in t.key4.as_slice(),
+        in t.cert5.as_slice(),
+        in t.key5.as_slice(),
+        in t.cert6.as_slice(),
+        in t.key6.as_slice(),
+        nodes,
+        seed,
+    )
+}
+
+fn run_log(in repo: String, nodes: u32, seed: u64) -> LogSummary
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let h = four(in repo);
+    let t = three(in repo);
+    replicated_log(
+        in h.ca.as_slice(),
+        in h.cert0.as_slice(),
+        in h.key0.as_slice(),
+        in h.cert1.as_slice(),
+        in h.key1.as_slice(),
+        in h.cert2.as_slice(),
+        in h.key2.as_slice(),
+        in h.cert3.as_slice(),
+        in h.key3.as_slice(),
+        in t.cert4.as_slice(),
+        in t.key4.as_slice(),
+        in t.cert5.as_slice(),
+        in t.key5.as_slice(),
+        in t.cert6.as_slice(),
+        in t.key6.as_slice(),
+        nodes,
+        seed,
+    )
+}
+
+fn log_converges(in repo: String) -> bool
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let mut passed = true;
+    let mut faults: u64 = 0;
+    let mut rejected: u64 = 0;
+    let mut dropped: u64 = 0;
+    let mut retransmitted: u64 = 0;
+    for seed in 1_u64..7_u64 {
+        let nodes: u32 = match seed {
+            3 => 3,
+            4 => 7,
+            6 => 3,
+            _ => 5,
+        };
+        let r = run_log(in repo, nodes, seed);
+        passed = passed
+            && r.checked
+            && r.checks > 0
+            && r.leaders > 0
+            && r.committed > 0
+            && r.settled
+            && r.open_streams == 0
+            && r.streams_opened == r.streams_received
+            && r.events_dropped == 0
+            && r.faults == r.session_errors;
+        faults = faults +% r.faults;
+        rejected = rejected +% r.rejected;
+        dropped = dropped +% r.dropped;
+        retransmitted = retransmitted +% r.stream_bytes_retransmitted;
+    }
+    passed && faults > 0 && rejected > 0 && dropped > 0 && retransmitted > 0
+}
+
+// Outcomes of replicated-log runs recorded from an independent driver over the same consensus
+// kernel, on the default network (5% loss, 150 per mille partitions). The schedule of terms, votes,
+// appends and partitions follows the kernel, so the counts match whenever the packet schedule leaves
+// the same terms won. Which requests a lost packet faults depends on the packet schedule, so faults,
+// rejections and datagram counts are not compared.
+copy struct Recorded {
+    nodes: u32,
+    seed: u64,
+    elections: u64,
+    leaders: u64,
+    granted: u64,
+    appends: u64,
+    proposals: u64,
+    partitioned_links: u64,
+    committed: u64,
+}
+
+// Every proposal commits once the network heals.
+fn all_committed(r: LogSummary) -> bool {
+    r.checked && r.settled && r.committed == r.proposals && r.committed > 0 && r.leaders > 0
+}
+
+fn matches(r: LogSummary, want: Recorded) -> bool {
+    all_committed(r)
+        && r.elections == want.elections
+        && r.leaders == want.leaders
+        && r.granted == want.granted
+        && r.appends == want.appends
+        && r.proposals == want.proposals
+        && r.partitioned_links == want.partitioned_links
+        && r.committed == want.committed
+}
+
+fn log_recorded(in repo: String) -> bool
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    let five = Recorded {
+        nodes: 5,
+        seed: 1,
+        elections: 7,
+        leaders: 6,
+        granted: 19,
+        appends: 180,
+        proposals: 42,
+        partitioned_links: 22,
+        committed: 42,
+    };
+    let seven = Recorded {
+        nodes: 7,
+        seed: 3,
+        elections: 8,
+        leaders: 5,
+        granted: 27,
+        appends: 246,
+        proposals: 34,
+        partitioned_links: 31,
+        committed: 34,
+    };
+    let a = run_log(in repo, five.nodes, five.seed);
+    let b = run_log(in repo, seven.nodes, seven.seed);
+    // This packet schedule hands different terms to different candidates than the recorded run.
+    let c = run_log(in repo, 5, 7);
+    matches(a, five) && matches(b, seven) && all_committed(c)
+}
+
+fn same_run(a: LogSummary, b: LogSummary) -> bool {
+    a.checked == b.checked
+        && a.settled == b.settled
+        && a.open_streams == b.open_streams
+        && a.streams_opened == b.streams_opened
+        && a.streams_received == b.streams_received
+        && a.events_dropped == b.events_dropped
+        && a.digest == b.digest
+        && a.checks == b.checks
+        && a.committed == b.committed
+        && a.leaders == b.leaders
+        && a.elections == b.elections
+        && a.granted == b.granted
+        && a.denied == b.denied
+        && a.appends == b.appends
+        && a.accepted == b.accepted
+        && a.rejected == b.rejected
+        && a.faults == b.faults
+        && a.proposals == b.proposals
+        && a.partitioned_links == b.partitioned_links
+        && a.sessions == b.sessions
+        && a.session_errors == b.session_errors
+        && a.steps == b.steps
+        && a.datagrams == b.datagrams
+        && a.dropped == b.dropped
+        && a.duplicated == b.duplicated
+        && a.reordered == b.reordered
+        && a.partitioned == b.partitioned
+        && a.stream_bytes_retransmitted == b.stream_bytes_retransmitted
+        && a.nic_dropped == b.nic_dropped
+}
+
+fn suite(in repo: String) -> u64
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[ReplicaError],
+        Fail[WireErr],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    if !(refused(in repo, Host::Ca, Host::Server, Host::Server)
+        && refused(in repo, Host::Ca, Host::Client, Host::Client)
+        && refused(in repo, Host::Ca, Host::Client, Host::Rogue)
+        && refused(in repo, Host::OtherCa, Host::Client, Host::Server))
+    {
+        return CASE_NAMES;
+    }
+    if !enrollment_cases(in repo) {
+        return CASE_ENROLLMENT;
+    }
+
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let abc = hex(in FRAME_BODY);
+    let mut golden = hex2(in HEADER, in FRAME);
+    push_hex(inout golden, in ABANDON);
+    if !(exchange(in repo, in abc.as_slice(), in golden.as_slice(), in none.as_slice(), true)
+        && exchange(in repo, in none.as_slice(), in none.as_slice(), in none.as_slice(), true))
+    {
+        return CASE_VCS1;
+    }
+    let mut large: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    large.resize(CREDIT_BODY_LEN, CREDIT_BODY_BYTE);
+    // The frame waits for credit, and the initial and a stream packet are lost.
+    if !exchange(in repo, in large.as_slice(), in none.as_slice(), in none.as_slice(), true) {
+        return CASE_CREDIT;
+    }
+
+    // Bad headers, then records with a bad tag, label or length, and truncated records.
+    let mut rejected = rejects(in repo, "58", "", false)
+        && rejects(in repo, "56435331000000000000000000000000", "", false);
+    rejected = rejected && rejects(in repo, HEADER, "ff", false);
+    rejected = rejected && rejects(in repo, HEADER, "01000000000000000041", false);
+    rejected = rejected && rejects(in repo, HEADER, "01000000000000000001ff", false);
+    rejected = rejected && rejects(in repo, HEADER, "010000000000000000000000002001", false);
+    rejected = rejected && rejects(in repo, HEADER, "0100000000000000000041", false);
+    rejected = rejected && rejects(in repo, HEADER, "0100000000000000000001ff", false);
+    rejected = rejected && rejects(in repo, "564353", "", true);
+    rejected = rejected && rejects(in repo, HEADER, "01000000000000000000000000000261", true);
+    let mut after_frame = hex2(in HEADER, in FRAME);
+    after_frame.push(255);
+    if !(rejected
+        && exchange(
+            in repo,
+            in abc.as_slice(),
+            in none.as_slice(),
+            in after_frame.as_slice(),
+            false
+        ))
+    {
+        return CASE_MALFORMED_RECORDS;
+    }
+
+    let sessions = session_cases(in repo);
+    if sessions != 0 {
+        return sessions;
+    }
+
+    // A bad tag, label length, label bytes, body length and a truncated record; then a record of the
+    // wrong branch and one whose payload is too short; then bytes that are no header.
+    let mut typed = injected(in repo, KV_HEADER, "090909", 100, Injected::RecordMalformed);
+    typed = injected(in repo, KV_HEADER, "010000000000000000c8", 101, Injected::RecordMalformed)
+        && typed;
+    typed = injected(in repo, KV_HEADER, "01000000000000000002fffe", 102, Injected::RecordMalformed)
+        && typed;
+    typed = injected(
+        in repo,
+        KV_HEADER,
+        "0100000000000000000347657403753634ffffffff",
+        103,
+        Injected::RecordMalformed,
+    )
+        && typed;
+    typed = injected(in repo, KV_HEADER, "010000", 104, Injected::RecordMalformed) && typed;
+    typed = injected(
+        in repo,
+        KV_HEADER,
+        "0100000000000000000556616c756503753634000000080000000000000000",
+        105,
+        Injected::WrongBranch,
+    )
+        && typed;
+    typed = injected(
+        in repo,
+        KV_HEADER,
+        "0100000000000000000347657403753634000000020000",
+        106,
+        Injected::WrongEncoding,
+    )
+        && typed;
+    typed = injected(
+        in repo,
+        "5858585820616e64207468656e20736f6d65",
+        "",
+        1,
+        Injected::HeaderDropped,
+    )
+        && typed;
+    if !typed {
+        return CASE_INJECTED;
+    }
+
+    if !(links(in repo, 3, 3) == 3 && links(in repo, 5, 1) == 10 && links(in repo, 7, 4) == 21) {
+        return CASE_CLUSTER_LINKS;
+    }
+    if !log_converges(in repo) {
+        return CASE_LOG_CONVERGES;
+    }
+    if !log_recorded(in repo) {
+        return CASE_LOG_RECORDED;
+    }
+    let first = run_log(in repo, 5, 42);
+    let again = run_log(in repo, 5, 42);
+    let other = run_log(in repo, 5, 43);
+    if !(first.checked && same_run(first, again) && first.digest != other.digest) {
+        return CASE_LOG_DETERMINISM;
+    }
+    if accepts_log_config(2, 32)
+        || accepts_log_config(8, 32)
+        || accepts_log_config(3, 0)
+        || !accepts_log_config(5, 32)
+    {
+        return CASE_LOG_CONFIG;
+    }
+    0
+}
+
+// The guards run the suite and turn a raised error into the exit status that names its type, a
+// few error types each.
+fn guard_1(in repo: String) -> u64
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ReceiveError],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    handle Fail[ReplicaError] in {
+        handle Fail[WireErr] in {
+            handle Fail[CryptoError] in {
+                handle Fail[WcErr] in {
+                    handle Fail[SpaceError] in {
+                        handle Fail[FrameErr] in {
+                            handle Fail[HdrErr] in {
+                                handle Fail[AckErr] in {
+                                    suite(in repo)
+                                } with {
+                                    return v => v,
+                                    raise(_, _) => CASE_RAISED +% 7,
+                                }
+                            } with {
+                                return v => v,
+                                raise(_, _) => CASE_RAISED +% 6,
+                            }
+                        } with {
+                            return v => v,
+                            raise(_, _) => CASE_RAISED +% 5,
+                        }
+                    } with {
+                        return v => v,
+                        raise(_, _) => CASE_RAISED +% 4,
+                    }
+                } with {
+                    return v => v,
+                    raise(_, _) => CASE_RAISED +% 3,
+                }
+            } with {
+                return v => v,
+                raise(_, _) => CASE_RAISED +% 2,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => CASE_RAISED +% 1,
+        }
+    } with {
+        return v => v,
+        raise(_, _) => CASE_RAISED +% 0,
+    }
+}
+
+fn guard_2(in repo: String) -> u64
+    eff [
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Fail[WarpError],
+        Fail[TransportError],
+        Fail[LinkError],
+        Fail[Check],
+        Fail[ConfigError],
+        Fail[MailError],
+        Fail[NetworkError],
+        Fail[TransportParameterError],
+        Fail[IoError]
+    ] {
+    handle Fail[RecoveryError] in {
+        handle Fail[WireError] in {
+            handle Fail[HandshakeError] in {
+                handle Fail[ReceiveError] in {
+                    handle Fail[RecvErr] in {
+                        handle Fail[BufferError] in {
+                            handle Fail[ChannelError] in {
+                                handle Fail[RouteError] in {
+                                    guard_1(in repo)
+                                } with {
+                                    return v => v,
+                                    raise(_, _) => CASE_RAISED +% 15,
+                                }
+                            } with {
+                                return v => v,
+                                raise(_, _) => CASE_RAISED +% 14,
+                            }
+                        } with {
+                            return v => v,
+                            raise(_, _) => CASE_RAISED +% 13,
+                        }
+                    } with {
+                        return v => v,
+                        raise(_, _) => CASE_RAISED +% 12,
+                    }
+                } with {
+                    return v => v,
+                    raise(_, _) => CASE_RAISED +% 11,
+                }
+            } with {
+                return v => v,
+                raise(_, _) => CASE_RAISED +% 10,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => CASE_RAISED +% 9,
+        }
+    } with {
+        return v => v,
+        raise(_, _) => CASE_RAISED +% 8,
+    }
+}
+
+fn guard_3(in repo: String) -> u64 eff [Ffi[Crypto], Ffi[StdFs], Fail[IoError]] {
+    handle Fail[WarpError] in {
+        handle Fail[TransportError] in {
+            handle Fail[LinkError] in {
+                handle Fail[Check] in {
+                    handle Fail[ConfigError] in {
+                        handle Fail[MailError] in {
+                            handle Fail[NetworkError] in {
+                                handle Fail[TransportParameterError] in {
+                                    guard_2(in repo)
+                                } with {
+                                    return v => v,
+                                    raise(_, _) => CASE_RAISED +% 23,
+                                }
+                            } with {
+                                return v => v,
+                                raise(_, _) => CASE_RAISED +% 22,
+                            }
+                        } with {
+                            return v => v,
+                            raise(_, _) => CASE_RAISED +% 21,
+                        }
+                    } with {
+                        return v => v,
+                        raise(_, _) => CASE_RAISED +% 20,
+                    }
+                } with {
+                    return v => v,
+                    raise(_, _) => CASE_RAISED +% 19,
+                }
+            } with {
+                return v => v,
+                raise(_, _) => CASE_RAISED +% 18,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => CASE_RAISED +% 17,
+        }
+    } with {
+        return v => v,
+        raise(_, _) => CASE_RAISED +% 16,
+    }
+}
+
+fn guard_4(in repo: String) -> u64 eff [Ffi[Crypto], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        guard_3(in repo)
+    } with {
+        return v => v,
+        raise(_, _) => CASE_RAISED +% 24,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Crypto]] {
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(r) => r,
+        Option::None => String::new(),
+    };
+    guard_4(in repo)
+}

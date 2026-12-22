@@ -1,0 +1,71 @@
+// Chapter 8 §8.6: combining deferred generator shells (`eff [Fail[u64]]` and tuple
+// pattern bindings), borrowed `dyn Stream[u64]`, and owned `Box[dyn Stream[u64]]` in
+// one module, plus standalone `lowered_standalone` over `dyn` + Pact + shell modules.
+// deps: @vesper-std/stream
+// deps: @vesper/check-diagnostics
+// expect: 42
+use @vesper-std/stream::Stream;
+use @vesper/check-diagnostics::generators::{ShellLowering, lowered_standalone};
+
+const SEED_CONCRETE: u64 = 10;
+const SEED_BOXED: u64 = 8;
+const SEED_EFFECT: u64 = 5;
+const PAIR_SCALE: u64 = 2;
+const EFFECT_BONUS: u64 = 1;
+const FAIL_STANDALONE_STREAM: u64 = 201;
+const FAIL_STANDALONE_PACT: u64 = 202;
+
+gen fn deferred_pairs(seed: u64) -> u64 {
+    let (base, factor) = (seed, PAIR_SCALE);
+    yield base *% factor;
+}
+
+gen fn deferred_effect(seed: u64) -> u64 eff [Fail[u64]] {
+    yield seed +% EFFECT_BONUS;
+}
+
+fn first_from_dyn(inout s: dyn Stream[u64]) -> u64 {
+    for v in inout s {
+        return v;
+    }
+    0
+}
+
+fn boxed_stream(seed: u64) -> Box[dyn Stream[u64]] {
+    Box::new(deferred_pairs(seed))
+}
+
+fn lowers_ok(in src: Str) -> bool {
+    match lowered_standalone(in src) {
+        ShellLowering::Lowered(_) => true,
+        ShellLowering::Refused(_) => false,
+    }
+}
+
+pub fn main() -> u64 {
+    let standalone_stream = "trait Stream[linear Item] { fn next(inout self) -> Option[Item]; } effect Fail[E] { fn fail(e: E) -> Never; } gen fn counts() -> u64 eff [Fail[u64]] { let x = 21; yield x * 2; } fn pull(inout s: dyn Stream[u64]) -> Option[u64] { s.next() }";
+    if !lowers_ok(in standalone_stream) {
+        return FAIL_STANDALONE_STREAM;
+    }
+    let standalone_pact = "trait Mapper { fn scale(in self, v: u64) -> u64; } copy struct Twice {} impl Mapper for Twice { fn scale(in self, v: u64) -> u64 { v * 2 } } effect Fail[E] { fn fail(e: E) -> Never; } gen fn mapped() -> u64 eff [Fail[u64]] { let base = 21; yield base * 2; } fn apply(in m: dyn Mapper, x: u64) -> u64 { m.scale(x) }";
+    if !lowers_ok(in standalone_pact) {
+        return FAIL_STANDALONE_PACT;
+    }
+
+    let mut concrete = deferred_pairs(SEED_CONCRETE);
+    let mut total = first_from_dyn(inout concrete);
+    for v in boxed_stream(SEED_BOXED) {
+        total = total +% v;
+    }
+    let eff_part = handle Fail[u64] in {
+        let mut acc: u64 = 0;
+        for v in deferred_effect(SEED_EFFECT) {
+            acc = acc +% v;
+        }
+        acc
+    } with {
+        return v => v,
+        raise(e, k) => e,
+    };
+    total +% eff_part
+}

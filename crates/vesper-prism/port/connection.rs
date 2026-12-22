@@ -123,7 +123,7 @@ impl Abi for crate::forward::connection::abi::Gate {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::forward::connection::abi::Gate::Failed => {
+            crate::forward::connection::abi::Gate::GateFailed => {
                 out[0] = 0;
             }
             crate::forward::connection::abi::Gate::NoMore => {
@@ -139,7 +139,7 @@ impl Abi for crate::forward::connection::abi::Gate {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::forward::connection::abi::Gate::Failed,
+            0 => crate::forward::connection::abi::Gate::GateFailed,
             1 => crate::forward::connection::abi::Gate::NoMore,
             2 => crate::forward::connection::abi::Gate::Backpressure,
             3 => crate::forward::connection::abi::Gate::Decode,

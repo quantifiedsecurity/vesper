@@ -1,0 +1,1261 @@
+// The connection of @vesper/prism-http1: responses leave in request order
+// however the bytes arrive and however the transport takes them, and every
+// request and byte is accounted for on close. The exit status is the number
+// of the first check that fails.
+
+use @vesper/prism-connection::{ConnectionState, Refusal};
+use @vesper/prism-decoder::{Error, Limits};
+use @vesper/prism-http1::connection::{
+    Connection,
+    ConnectionError,
+    ConnectionLimits,
+    RequestEvent,
+    RequestId,
+    Shutdown,
+    SubmitError,
+    connection_advance,
+    connection_end_input,
+    connection_failure,
+    connection_in_flight,
+    connection_new,
+    connection_pending_len,
+    connection_pending_output,
+    connection_poll,
+    connection_receive,
+    connection_retained_bytes,
+    connection_shutdown,
+    connection_state,
+    connection_submit,
+    connection_take_abandoned,
+};
+use @vesper/prism-http1::decoder::Request;
+use @vesper/prism-http1::records::{record_at, record_bytes, records_len};
+use @vesper/prism-http1::response::{Response, response_close, response_header, response_new};
+use @vesper/prism-response::{ResponseError, ResponseLimits};
+
+// Which of the fixture requests was issued.
+const GET_A: u64 = 0;
+const HEAD_A: u64 = 1;
+const POST_B: u64 = 2;
+const GET_C: u64 = 3;
+const UNEXPECTED_REQUEST: u64 = 4;
+// The first byte of every non-ASCII byte string.
+const HIGH_BYTE: u8 = 255;
+// The largest write of the split sweep.
+const MAX_WRITE_SWEEP: u64 = 48;
+// Larger than any response of these checks.
+const UNBOUNDED_WRITE: u64 = 1000000;
+// Returned when a check raised an error it did not expect.
+const UNEXPECTED_ERROR: u8 = 200;
+
+// One issued request: its id and which fixture it is.
+copy struct Issued {
+    id: RequestId,
+    kind: u64,
+}
+
+fn base_limits() -> ConnectionLimits {
+    ConnectionLimits {
+        request: Limits {
+            max_head_bytes: 256,
+            max_headers: 8,
+            max_body_bytes: 64,
+            max_buffered_bytes: 512,
+        },
+        response: ResponseLimits {
+            max_head_bytes: 256,
+            max_headers: 8,
+            max_body_bytes: 64,
+            max_total_bytes: 512,
+        },
+        max_in_flight: 8,
+        max_outbound_bytes: 2048,
+    }
+}
+
+fn open() -> Connection eff [Fail[ConnectionError]] {
+    connection_new(1, base_limits())
+}
+
+fn add(inout bytes: ChunkSeq[u8], in s: Str) {
+    bytes.extend(in s.as_bytes());
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    add(inout bytes, s);
+    bytes
+}
+
+fn copied(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in s);
+    bytes
+}
+
+fn append(inout bytes: ChunkSeq[u8], in more: ChunkSeq[u8]) {
+    bytes.extend(in more.as_slice());
+}
+
+fn joined(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut bytes = copied(in a.as_slice());
+    append(inout bytes, in b);
+    bytes
+}
+
+fn same(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    a.as_slice().eq(in b.as_slice())
+}
+
+fn repeated(b: u8, count: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..count {
+        bytes.push(b);
+    }
+    bytes
+}
+
+fn a() -> ChunkSeq[u8] {
+    text("GET /a HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+fn b() -> ChunkSeq[u8] {
+    text("HEAD /a HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+// The body is a CRLFCRLF probe: it must never be read as a request boundary.
+fn c() -> ChunkSeq[u8] {
+    text("POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n\r\n\r\n")
+}
+
+fn d_close() -> ChunkSeq[u8] {
+    text("GET /c HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, close\r\n\r\n")
+}
+
+fn never() -> ChunkSeq[u8] {
+    text("GET /never HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+fn binary_body() -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(0);
+    bytes.push(HIGH_BYTE);
+    add(inout bytes, "A");
+    bytes
+}
+
+fn ra() -> ChunkSeq[u8] {
+    let mut bytes = text(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\n",
+    );
+    let body = binary_body();
+    append(inout bytes, in body);
+    bytes
+}
+
+fn rb() -> ChunkSeq[u8] {
+    text("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n")
+}
+
+fn rc() -> ChunkSeq[u8] {
+    text("HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+}
+
+fn rd() -> ChunkSeq[u8] {
+    text("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbye")
+}
+
+fn three_responses() -> ChunkSeq[u8] {
+    let mut bytes = ra();
+    let second = rb();
+    let third = rc();
+    append(inout bytes, in second);
+    append(inout bytes, in third);
+    bytes
+}
+
+fn answer(status: u64, in body: Str) -> Response {
+    response_new(status, in body.as_bytes())
+}
+
+fn answer_bytes(status: u64, in body: ChunkSeq[u8]) -> Response {
+    response_new(status, in body.as_slice())
+}
+
+fn response_for(kind: u64) -> Response {
+    if kind == GET_A {
+        let body = binary_body();
+        let mut response = answer_bytes(200, in body);
+        response_header(
+            inout response,
+            in "Content-Type".as_bytes(),
+            in "application/octet-stream".as_bytes(),
+        );
+        response
+    } else if kind == HEAD_A {
+        answer(200, "hello")
+    } else if kind == POST_B {
+        answer(204, "")
+    } else {
+        answer(200, "bye")
+    }
+}
+
+fn is_text(in bytes: ChunkSeq[u8], in s: Str) -> bool {
+    bytes.as_slice().eq(in s.as_bytes())
+}
+
+fn kind_of(in request: Request) -> u64 {
+    let get = is_text(in request.head.method, "GET");
+    let head = is_text(in request.head.method, "HEAD");
+    let post = is_text(in request.head.method, "POST");
+    if get && is_text(in request.head.target, "/a") {
+        GET_A
+    } else if head && is_text(in request.head.target, "/a") {
+        HEAD_A
+    } else if post && is_text(in request.head.target, "/b") {
+        // The probe body came through whole.
+        if is_text(in request.body, "\r\n\r\n") {
+            POST_B
+        } else {
+            UNEXPECTED_REQUEST
+        }
+    } else if get && is_text(in request.head.target, "/c") {
+        GET_C
+    } else {
+        UNEXPECTED_REQUEST
+    }
+}
+
+fn poll_all(inout c: Connection, inout issued: ChunkSeq[Issued]) {
+    loop {
+        match connection_poll(inout c) {
+            RequestEvent::RequestIssued(inbound) => {
+                let kind = kind_of(in inbound.request);
+                issued.push(Issued { id: inbound.id, kind });
+            },
+            RequestEvent::RequestNeedInput => break,
+            RequestEvent::RequestNoMore => break,
+            RequestEvent::RequestBlocked => break,
+            RequestEvent::RequestFailed(_) => break,
+        }
+    }
+}
+
+fn receive(inout c: Connection, in bytes: Slice[u8]) -> u64 {
+    match connection_receive(inout c, in bytes) {
+        Result::Ok(accepted) => accepted,
+        Result::Err(_) => 0,
+    }
+}
+
+// Offer all of `bytes`, taking requests between the offers.
+fn feed(inout c: Connection, in bytes: ChunkSeq[u8], inout issued: ChunkSeq[Issued]) -> bool {
+    let end = bytes.len();
+    let mut at: u64 = 0;
+    while at < end {
+        let accepted = receive(inout c, in bytes[at..end]);
+        at = at +% accepted;
+        let before = issued.len();
+        poll_all(inout c, inout issued);
+        if accepted == 0 && issued.len() == before {
+            return false;
+        }
+    }
+    poll_all(inout c, inout issued);
+    true
+}
+
+fn issued_at(in issued: ChunkSeq[Issued], i: u64) -> Issued {
+    issued.try_get(i)
+        .unwrap_or(
+            Issued { id: RequestId { connection: 0, sequence: 0 }, kind: UNEXPECTED_REQUEST },
+        )
+}
+
+// Submit `response`, answering whether it was accepted.
+fn submit(inout c: Connection, id: RequestId, in response: Response) -> bool {
+    match connection_submit(inout c, id, in response) {
+        Option::None => true,
+        Option::Some(_) => false,
+    }
+}
+
+// Submit the fixture response of issued request `i`.
+fn serve(inout c: Connection, in issued: ChunkSeq[Issued], i: u64) -> bool {
+    let request = issued_at(in issued, i);
+    let response = response_for(request.kind);
+    submit(inout c, request.id, in response)
+}
+
+fn refusal(inout c: Connection, id: RequestId, in response: Response, why: Refusal) -> bool {
+    match connection_submit(inout c, id, in response) {
+        Option::Some(SubmitError::SubmitRefused(found)) => found == why,
+        Option::Some(SubmitError::SubmitUnencodable(_)) => false,
+        Option::Some(SubmitError::SubmitOverBudget) => false,
+        Option::None => false,
+    }
+}
+
+fn unencodable(
+    inout c: Connection,
+    id: RequestId,
+    in response: Response,
+    why: ResponseError,
+) -> bool {
+    match connection_submit(inout c, id, in response) {
+        Option::Some(SubmitError::SubmitUnencodable(found)) => found == why,
+        Option::Some(SubmitError::SubmitRefused(_)) => false,
+        Option::Some(SubmitError::SubmitOverBudget) => false,
+        Option::None => false,
+    }
+}
+
+fn over_budget(inout c: Connection, id: RequestId, in response: Response) -> bool {
+    match connection_submit(inout c, id, in response) {
+        Option::Some(SubmitError::SubmitOverBudget) => true,
+        Option::Some(SubmitError::SubmitRefused(_)) => false,
+        Option::Some(SubmitError::SubmitUnencodable(_)) => false,
+        Option::None => false,
+    }
+}
+
+// The transport takes at most `limit` bytes of the pending output.
+fn write_once(inout c: Connection, inout wire: ChunkSeq[u8], limit: u64) -> bool {
+    let pending = connection_pending_output(in c);
+    let count = if pending.len() < limit {
+        pending.len()
+    } else {
+        limit
+    };
+    wire.extend(in pending[0..count]);
+    match connection_advance(inout c, count) {
+        Option::None => true,
+        Option::Some(_) => false,
+    }
+}
+
+fn pending_empty(in c: Connection) -> bool {
+    let pending = connection_pending_output(in c);
+    pending.len() == 0
+}
+
+fn drain(inout c: Connection, inout wire: ChunkSeq[u8], limit: u64) -> bool {
+    loop {
+        if pending_empty(in c) {
+            break;
+        }
+        if !write_once(inout c, inout wire, limit) {
+            return false;
+        }
+    }
+    true
+}
+
+fn nothing_unsent(in s: Shutdown) -> bool {
+    records_len(in s.unsent) == 0 && s.awaiting.len() == 0
+}
+
+// The request after `Connection: close` is never issued. Bytes that arrived
+// before the close was seen are kept; later ones are counted as discarded.
+// Together they are exactly the suffix.
+fn suffix_accounted(in s: Shutdown) -> bool {
+    let suffix = never();
+    let kept = s.unprocessed_input.len();
+    kept <= suffix.len()
+        && suffix[0..kept].eq(in s.unprocessed_input.as_slice())
+        && kept +% s.discarded_input == suffix.len()
+}
+
+fn split_case(
+    in input: ChunkSeq[u8],
+    in expected: ChunkSeq[u8],
+    split: u64,
+    write_size: u64,
+) -> bool eff [Fail[ConnectionError]] {
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    let end = input.len();
+    let first = copied(in input[0..split]);
+    let second = copied(in input[split..end]);
+    if !feed(inout conn, in first, inout issued) || !feed(inout conn, in second, inout issued) {
+        return false;
+    }
+    if issued.len() != 4 || connection_state(in conn) != ConnectionState::Closing {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    // Complete out of order, writing between each submission.
+    for i in 0..4 {
+        if !serve(inout conn, in issued, 3 -% i) {
+            return false;
+        }
+        if !pending_empty(in conn) && !write_once(inout conn, inout wire, write_size) {
+            return false;
+        }
+    }
+    if !drain(inout conn, inout wire, write_size) || !same(in wire, in expected) {
+        return false;
+    }
+    if connection_state(in conn) != ConnectionState::Closed
+        || connection_retained_bytes(in conn) != 0
+    {
+        return false;
+    }
+    let shutdown = connection_shutdown(sink conn);
+    nothing_unsent(in shutdown) && suffix_accounted(in shutdown)
+}
+
+fn check_every_split_and_write_size() -> bool eff [Fail[ConnectionError]] {
+    let mut input = a();
+    let head = b();
+    let post = c();
+    let close = d_close();
+    let tail = never();
+    append(inout input, in head);
+    append(inout input, in post);
+    append(inout input, in close);
+    append(inout input, in tail);
+    let mut expected = three_responses();
+    let last = rd();
+    append(inout expected, in last);
+    let cuts = input.len() +% 1;
+    for split in 0..cuts {
+        for write_size in 1..(MAX_WRITE_SWEEP +% 1) {
+            if !split_case(in input, in expected, split, write_size) {
+                return false;
+            }
+        }
+        if !split_case(in input, in expected, split, expected.len()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn three_requests() -> ChunkSeq[u8] {
+    let mut bytes = a();
+    let second = b();
+    let third = c();
+    append(inout bytes, in second);
+    append(inout bytes, in third);
+    bytes
+}
+
+fn check_single_byte_feed() -> bool eff [Fail[ConnectionError]] {
+    let input = three_requests();
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    let end = input.len();
+    for i in 0..end {
+        let one = copied(in input[i..(i +% 1)]);
+        if !feed(inout conn, in one, inout issued) {
+            return false;
+        }
+    }
+    let first = issued_at(in issued, 0);
+    let second = issued_at(in issued, 1);
+    let third = issued_at(in issued, 2);
+    issued.len() == 3
+        && first.id.sequence == 0
+        && second.id.sequence == 1
+        && third.id.sequence == 2
+        && connection_state(in conn) == ConnectionState::Open
+}
+
+fn check_out_of_order() -> bool eff [Fail[ConnectionError]] {
+    let input = three_requests();
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in input, inout issued) {
+        return false;
+    }
+    if !serve(inout conn, in issued, 2) || !serve(inout conn, in issued, 1) {
+        return false;
+    }
+    let second = rb();
+    let third = rc();
+    if !pending_empty(in conn)
+        || connection_retained_bytes(in conn) != second.len() +% third.len()
+    {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    if !serve(inout conn, in issued, 0) || !drain(inout conn, inout wire, UNBOUNDED_WRITE) {
+        return false;
+    }
+    let expected = three_responses();
+    same(in wire, in expected) && connection_state(in conn) == ConnectionState::Open
+}
+
+fn probe() -> Response {
+    let mut response = answer(200, "probe");
+    response_header(inout response, in "X-Probe".as_bytes(), in "1".as_bytes());
+    response
+}
+
+fn check_refused_submissions() -> bool eff [Fail[ConnectionError]] {
+    let input = three_requests();
+    let mut conn = open();
+    let mut other = connection_new(2, base_limits());
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    let mut foreign: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    let one = a();
+    if !feed(inout conn, in input, inout issued) || !feed(inout other, in one, inout foreign) {
+        return false;
+    }
+    let stranger = issued_at(in foreign, 0);
+    let first = issued_at(in issued, 0);
+    let second = issued_at(in issued, 1);
+    let third = issued_at(in issued, 2);
+    let response = probe();
+    if !refusal(inout conn, stranger.id, in response, Refusal::Foreign) {
+        return false;
+    }
+    if !serve(inout conn, in issued, 2) {
+        return false;
+    }
+    let retained = connection_retained_bytes(in conn);
+    if !refusal(inout conn, third.id, in response, Refusal::Duplicate)
+        || connection_retained_bytes(in conn) != retained
+    {
+        return false;
+    }
+    if !serve(inout conn, in issued, 0)
+        || !refusal(inout conn, first.id, in response, Refusal::Stale)
+    {
+        return false;
+    }
+    if !serve(inout conn, in issued, 1)
+        || !refusal(inout conn, second.id, in response, Refusal::Stale)
+    {
+        return false;
+    }
+    // A request never issued is unknown.
+    let unissued = RequestId { connection: 1, sequence: 9 };
+    if !refusal(inout conn, unissued, in response, Refusal::Unknown) {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    if !drain(inout conn, inout wire, 7) {
+        return false;
+    }
+    let expected = three_responses();
+    // The other connection is untouched by the foreign attempt.
+    same(in wire, in expected) && connection_in_flight(in other) == 1
+}
+
+fn check_unknown_on_new_connection() -> bool eff [Fail[ConnectionError]] {
+    let mut conn = open();
+    let response = answer(200, "x");
+    refusal(inout conn, RequestId { connection: 1, sequence: 0 }, in response, Refusal::Unknown)
+        && pending_empty(in conn)
+}
+
+fn check_application_close() -> bool eff [Fail[ConnectionError]] {
+    let mut input = a();
+    let one = a();
+    append(inout input, in one);
+    append(inout input, in one);
+    append(inout input, in one);
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in input, inout issued) || issued.len() != 4 {
+        return false;
+    }
+    let first = issued_at(in issued, 0);
+    let second = issued_at(in issued, 1);
+    let third = issued_at(in issued, 2);
+    let fourth = issued_at(in issued, 3);
+    // The fourth completes before the close and the third after; both are cut
+    // off.
+    let late = answer(200, "late");
+    if !submit(inout conn, fourth.id, in late) {
+        return false;
+    }
+    let mut closing = answer(503, "");
+    response_close(inout closing);
+    if !submit(inout conn, second.id, in closing)
+        || connection_state(in conn) != ConnectionState::Closing
+    {
+        return false;
+    }
+    let abandoned = connection_take_abandoned(inout conn);
+    if records_len(in abandoned) != 2 {
+        return false;
+    }
+    let cut_third = record_at(in abandoned, 0);
+    let cut_fourth = record_at(in abandoned, 1);
+    let kept = record_bytes(in abandoned, 1);
+    if cut_third.sequence != third.id.sequence || cut_third.present {
+        return false;
+    }
+    if cut_fourth.sequence != fourth.id.sequence || !cut_fourth.present || kept.len() <= 4 {
+        return false;
+    }
+    let nothing = answer(200, "");
+    if !refusal(inout conn, third.id, in nothing, Refusal::Abandoned) {
+        return false;
+    }
+    // Later input is discarded, never decoded.
+    if receive(inout conn, in one.as_slice()) != one.len() {
+        return false;
+    }
+    match connection_poll(inout conn) {
+        RequestEvent::RequestNoMore => (),
+        RequestEvent::RequestNeedInput => return false,
+        RequestEvent::RequestBlocked => return false,
+        RequestEvent::RequestIssued(_) => return false,
+        RequestEvent::RequestFailed(_) => return false,
+    }
+    let ok = answer(200, "ok");
+    let mut wire = ChunkSeq::new[u8]();
+    if !submit(inout conn, first.id, in ok) || !drain(inout conn, inout wire, 3) {
+        return false;
+    }
+    let expected = text(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nokHTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    if !same(in wire, in expected) || connection_state(in conn) != ConnectionState::Closed {
+        return false;
+    }
+    let shutdown = connection_shutdown(sink conn);
+    shutdown.discarded_input == one.len()
+        && nothing_unsent(in shutdown)
+        && records_len(in shutdown.blocked) == 0
+        && records_len(in shutdown.abandoned) == 0
+}
+
+fn failed_with(in c: Option[Error], e: Error) -> bool {
+    match c {
+        Option::Some(found) => found == e,
+        Option::None => false,
+    }
+}
+
+// A malformed second request is answered after the first, and nothing past it
+// is read as a request.
+fn malformed_case(in bad: ChunkSeq[u8], e: Error, in error_response: Str) -> bool
+    eff [Fail[ConnectionError]] {
+    let smuggled = text("GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n");
+    let mut input = a();
+    append(inout input, in bad);
+    append(inout input, in smuggled);
+    let mut conn = open();
+    if receive(inout conn, in input.as_slice()) != input.len() {
+        return false;
+    }
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    match connection_poll(inout conn) {
+        RequestEvent::RequestIssued(inbound) => {
+            let kind = kind_of(in inbound.request);
+            issued.push(Issued { id: inbound.id, kind });
+        },
+        RequestEvent::RequestNeedInput => return false,
+        RequestEvent::RequestNoMore => return false,
+        RequestEvent::RequestBlocked => return false,
+        RequestEvent::RequestFailed(_) => return false,
+    }
+    match connection_poll(inout conn) {
+        RequestEvent::RequestFailed(found) => {
+            if found != e {
+                return false;
+            }
+        },
+        RequestEvent::RequestNeedInput => return false,
+        RequestEvent::RequestNoMore => return false,
+        RequestEvent::RequestBlocked => return false,
+        RequestEvent::RequestIssued(_) => return false,
+    }
+    match connection_poll(inout conn) {
+        RequestEvent::RequestNoMore => (),
+        RequestEvent::RequestNeedInput => return false,
+        RequestEvent::RequestBlocked => return false,
+        RequestEvent::RequestIssued(_) => return false,
+        RequestEvent::RequestFailed(_) => return false,
+    }
+    // The error response waits behind the outstanding first response.
+    if !failed_with(in connection_failure(in conn), e) || !pending_empty(in conn) {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    if !serve(inout conn, in issued, 0) || !drain(inout conn, inout wire, 5) {
+        return false;
+    }
+    let mut expected = ra();
+    add(inout expected, error_response);
+    if !same(in wire, in expected) || connection_state(in conn) != ConnectionState::Closed {
+        return false;
+    }
+    let shutdown = connection_shutdown(sink conn);
+    let end = shutdown.unprocessed_input.len();
+    let count = smuggled.len();
+    failed_with(in shutdown.failure, e)
+        && count <= end
+        && shutdown.unprocessed_input[(end -% count)..end].eq(in smuggled.as_slice())
+}
+
+fn check_malformed_later_request() -> bool eff [Fail[ConnectionError]] {
+    let duplicate = text(
+        "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nX",
+    );
+    let ambiguous = text(
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n",
+    );
+    let chunked = text("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+    let old = text("GET / HTTP/1.0\r\nHost: x\r\n\r\n");
+    let long = text("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 65\r\n\r\n");
+    let bad_request = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    malformed_case(in duplicate, Error::DuplicateContentLength, bad_request)
+        && malformed_case(in ambiguous, Error::AmbiguousFraming, bad_request)
+        && malformed_case(
+            in chunked,
+            Error::UnsupportedTransferCoding,
+            "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        && malformed_case(
+            in old,
+            Error::UnsupportedVersion,
+            "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        && malformed_case(
+            in long,
+            Error::BodyLimit,
+            "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+}
+
+fn no_more(inout c: Connection) -> bool {
+    match connection_poll(inout c) {
+        RequestEvent::RequestNoMore => true,
+        RequestEvent::RequestNeedInput => false,
+        RequestEvent::RequestBlocked => false,
+        RequestEvent::RequestIssued(_) => false,
+        RequestEvent::RequestFailed(_) => false,
+    }
+}
+
+// End of input after two complete requests: the final response closes.
+fn clean_end() -> bool eff [Fail[ConnectionError]] {
+    let mut input = a();
+    let head = b();
+    append(inout input, in head);
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in input, inout issued) {
+        return false;
+    }
+    connection_end_input(inout conn);
+    if !no_more(inout conn) {
+        return false;
+    }
+    let one = a();
+    match connection_receive(inout conn, in one.as_slice()) {
+        Result::Ok(_) => return false,
+        Result::Err(e) => match e {
+            ConnectionError::ConnectionInputEnded => (),
+            ConnectionError::ConnectionLimitsInvalid => return false,
+            ConnectionError::ConnectionDecoder(_) => return false,
+            ConnectionError::ConnectionOverrun { pending, advanced } => return false,
+        },
+    }
+    let second = issued_at(in issued, 1);
+    let hello = answer(200, "hello");
+    let mut wire = ChunkSeq::new[u8]();
+    if !submit(inout conn, second.id, in hello)
+        || !serve(inout conn, in issued, 0)
+        || !drain(inout conn, inout wire, 9)
+    {
+        return false;
+    }
+    let mut expected = ra();
+    add(inout expected, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
+    same(in wire, in expected) && connection_state(in conn) == ConnectionState::Closed
+}
+
+// End of input inside a frame: earlier responses still go out, with no error
+// body.
+fn truncated_end() -> bool eff [Fail[ConnectionError]] {
+    let post = c();
+    let cut = copied(in post[0..(post.len() -% 1)]);
+    let mut input = a();
+    append(inout input, in cut);
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in input, inout issued) || issued.len() != 1 {
+        return false;
+    }
+    connection_end_input(inout conn);
+    match connection_poll(inout conn) {
+        RequestEvent::RequestFailed(e) => {
+            if e != Error::UnexpectedEof {
+                return false;
+            }
+        },
+        RequestEvent::RequestNeedInput => return false,
+        RequestEvent::RequestNoMore => return false,
+        RequestEvent::RequestBlocked => return false,
+        RequestEvent::RequestIssued(_) => return false,
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    if !serve(inout conn, in issued, 0) || !drain(inout conn, inout wire, 1) {
+        return false;
+    }
+    let expected = ra();
+    if !same(in wire, in expected) || connection_state(in conn) != ConnectionState::Closed {
+        return false;
+    }
+    let shutdown = connection_shutdown(sink conn);
+    same(in shutdown.unprocessed_input, in cut)
+}
+
+fn idle_end() -> bool eff [Fail[ConnectionError]] {
+    let mut conn = open();
+    connection_end_input(inout conn);
+    no_more(inout conn) && connection_state(in conn) == ConnectionState::Closed
+}
+
+fn check_end_of_input() -> bool eff [Fail[ConnectionError]] {
+    clean_end() && truncated_end() && idle_end()
+}
+
+// The bytes the transport took plus the unsent ones are every response once.
+fn reconstructs(in s: Shutdown, in wire: ChunkSeq[u8], in expected: ChunkSeq[u8]) -> bool {
+    let mut rebuilt = copied(in wire.as_slice());
+    let count = records_len(in s.unsent);
+    for i in 0..count {
+        let bytes = record_bytes(in s.unsent, i);
+        let written = if i == 0 { s.written } else { 0 };
+        let end = bytes.len();
+        if written > end || written > wire.len() {
+            return false;
+        }
+        // The written part of the first one is the end of what the transport
+        // took.
+        if i == 0 {
+            let from = wire.len() -% written;
+            if !bytes[0..written].eq(in wire[from..wire.len()]) {
+                return false;
+            }
+        }
+        rebuilt.extend(in bytes[written..end]);
+    }
+    same(in rebuilt, in expected)
+}
+
+fn failure_case(fail_after: u64) -> bool eff [Fail[ConnectionError]] {
+    let mut input = three_requests();
+    let one = a();
+    append(inout input, in one);
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in input, inout issued) {
+        return false;
+    }
+    for i in 0..3 {
+        if !serve(inout conn, in issued, i) {
+            return false;
+        }
+    }
+    // The transport takes four bytes at a time and fails after `fail_after`.
+    let mut wire = ChunkSeq::new[u8]();
+    while wire.len() < fail_after {
+        let left = fail_after -% wire.len();
+        if !write_once(inout conn, inout wire, if left < 4 { left } else { 4 }) {
+            return false;
+        }
+    }
+    let fourth = issued_at(in issued, 3);
+    let shutdown = connection_shutdown(sink conn);
+    let expected = three_responses();
+    shutdown.awaiting.len() == 1
+        && shutdown.awaiting.try_get(0).unwrap_or(0) == fourth.id.sequence
+        && reconstructs(in shutdown, in wire, in expected)
+}
+
+fn check_write_failure() -> bool eff [Fail[ConnectionError]] {
+    let expected = three_responses();
+    for fail_after in 0..expected.len() {
+        if !failure_case(fail_after) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_shutdown_keeps_blocked() -> bool eff [Fail[ConnectionError]] {
+    let input = three_requests();
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in input, inout issued) || !serve(inout conn, in issued, 2) {
+        return false;
+    }
+    let first = issued_at(in issued, 0);
+    let second = issued_at(in issued, 1);
+    let third = issued_at(in issued, 2);
+    let shutdown = connection_shutdown(sink conn);
+    let blocked = record_bytes(in shutdown.blocked, 0);
+    let expected = rc();
+    let held = record_at(in shutdown.blocked, 0);
+    shutdown.awaiting.len() == 2
+        && shutdown.awaiting.try_get(0).unwrap_or(0) == first.id.sequence
+        && shutdown.awaiting.try_get(1).unwrap_or(0) == second.id.sequence
+        && records_len(in shutdown.blocked) == 1
+        && held.sequence == third.id.sequence
+        && same(in blocked, in expected)
+}
+
+fn padded() -> Response {
+    let body = repeated(7, 64);
+    let mut response = answer_bytes(200, in body);
+    let pad = repeated(112, 150);
+    response_header(inout response, in "X-Pad".as_bytes(), in pad.as_slice());
+    response
+}
+
+fn check_encode_errors_and_budget() -> bool eff [Fail[ConnectionError]] {
+    let mut limits = base_limits();
+    limits.max_outbound_bytes = limits.response.max_total_bytes;
+    let mut conn = connection_new(1, limits);
+    let mut input = a();
+    let second = a();
+    let third = b();
+    append(inout input, in second);
+    append(inout input, in third);
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in input, inout issued) {
+        return false;
+    }
+    let first = issued_at(in issued, 0);
+    let middle = issued_at(in issued, 1);
+    let last = issued_at(in issued, 2);
+    let forbidden = answer(204, "x");
+    let unsupported = answer(101, "");
+    let mut reserved = answer(200, "");
+    response_header(inout reserved, in "Content-Length".as_bytes(), in "0".as_bytes());
+    let mut coded = answer(200, "");
+    response_header(inout coded, in "Transfer-Encoding".as_bytes(), in "chunked".as_bytes());
+    let long = repeated(0, 65);
+    let oversized = answer_bytes(200, in long);
+    if !unencodable(inout conn, first.id, in forbidden, ResponseError::BodyForbidden)
+        || !unencodable(inout conn, first.id, in unsupported, ResponseError::UnsupportedStatus)
+        || !unencodable(inout conn, first.id, in reserved, ResponseError::ReservedHeader)
+        || !unencodable(inout conn, first.id, in coded, ResponseError::ResponseTransferCoding)
+        || !unencodable(inout conn, first.id, in oversized, ResponseError::ResponseBodyLimit)
+    {
+        return false;
+    }
+    // With the outbound limit at one maximal response there is no room for an
+    // out-of-order completion, so that the front response always fits.
+    let big = padded();
+    if !over_budget(inout conn, middle.id, in big) || connection_retained_bytes(in conn) != 0 {
+        return false;
+    }
+    if !submit(inout conn, first.id, in big) {
+        return false;
+    }
+    // The front response is on the wire; the next waits for a write.
+    if !over_budget(inout conn, middle.id, in big) {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    if !drain(inout conn, inout wire, UNBOUNDED_WRITE) || connection_retained_bytes(in conn) != 0 {
+        return false;
+    }
+    if !submit(inout conn, middle.id, in big) || !drain(inout conn, inout wire, UNBOUNDED_WRITE) {
+        return false;
+    }
+    if !submit(inout conn, last.id, in big) || !drain(inout conn, inout wire, UNBOUNDED_WRITE) {
+        return false;
+    }
+    let start = text("HTTP/1.1 200 OK\r\nx-pad: ");
+    // HEAD left out the third response's body but kept its length.
+    let ending = text("Content-Length: 64\r\nConnection: keep-alive\r\n\r\n");
+    let end = wire.len();
+    wire[0..start.len()].eq(in start.as_slice())
+        && wire[(end -% ending.len())..end].eq(in ending.as_slice())
+}
+
+fn check_head_and_forbidden_statuses() -> bool eff [Fail[ConnectionError]] {
+    let mut input = b();
+    let second = b();
+    let third = a();
+    append(inout input, in second);
+    append(inout input, in third);
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in input, inout issued) {
+        return false;
+    }
+    let first = issued_at(in issued, 0);
+    let middle = issued_at(in issued, 1);
+    let last = issued_at(in issued, 2);
+    let unchanged = answer(304, "");
+    let missing = answer(404, "missing");
+    // The same 404 representation on GET is sent in full.
+    if !submit(inout conn, first.id, in unchanged)
+        || !submit(inout conn, middle.id, in missing)
+        || !submit(inout conn, last.id, in missing)
+    {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    if !drain(inout conn, inout wire, UNBOUNDED_WRITE) {
+        return false;
+    }
+    let expected = text(
+        "HTTP/1.1 304 Not Modified\r\nConnection: keep-alive\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\nmissing",
+    );
+    same(in wire, in expected)
+}
+
+fn blocked(inout c: Connection) -> bool {
+    match connection_poll(inout c) {
+        RequestEvent::RequestBlocked => true,
+        RequestEvent::RequestNeedInput => false,
+        RequestEvent::RequestNoMore => false,
+        RequestEvent::RequestIssued(_) => false,
+        RequestEvent::RequestFailed(_) => false,
+    }
+}
+
+fn take_one(inout c: Connection, inout issued: ChunkSeq[Issued]) -> bool {
+    match connection_poll(inout c) {
+        RequestEvent::RequestIssued(inbound) => {
+            let kind = kind_of(in inbound.request);
+            issued.push(Issued { id: inbound.id, kind });
+            true
+        },
+        RequestEvent::RequestNeedInput => false,
+        RequestEvent::RequestNoMore => false,
+        RequestEvent::RequestBlocked => false,
+        RequestEvent::RequestFailed(_) => false,
+    }
+}
+
+fn check_backpressure() -> bool eff [Fail[ConnectionError]] {
+    let mut limits = base_limits();
+    limits.max_in_flight = 2;
+    let mut conn = connection_new(1, limits);
+    let one = a();
+    let mut input = ChunkSeq::new[u8]();
+    for i in 0..30 {
+        append(inout input, in one);
+    }
+    let end = input.len();
+    // Only the configured queue capacity is accepted; the rest stays with the
+    // caller.
+    let accepted = receive(inout conn, in input.as_slice());
+    if accepted != limits.request.max_buffered_bytes
+        || receive(inout conn, in input[accepted..end]) != 0
+    {
+        return false;
+    }
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !take_one(inout conn, inout issued)
+        || !take_one(inout conn, inout issued)
+        || !blocked(inout conn)
+    {
+        return false;
+    }
+    // Draining two requests freed exactly their bytes of input capacity.
+    if receive(inout conn, in input[accepted..end]) != 2 *% one.len() {
+        return false;
+    }
+    let first = issued_at(in issued, 0);
+    let empty = answer(200, "");
+    submit(inout conn, first.id, in empty)
+        && take_one(inout conn, inout issued)
+        && blocked(inout conn)
+        && connection_state(in conn) == ConnectionState::Open
+}
+
+fn check_overrun() -> bool eff [Fail[ConnectionError]] {
+    let one = a();
+    let mut conn = open();
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in one, inout issued) || !serve(inout conn, in issued, 0) {
+        return false;
+    }
+    let pending = connection_pending_output(in conn);
+    let count = pending.len();
+    match connection_advance(inout conn, count +% 1) {
+        Option::Some(ConnectionError::ConnectionOverrun { pending, advanced }) => {
+            if pending != count || advanced != count +% 1 {
+                return false;
+            }
+        },
+        Option::Some(ConnectionError::ConnectionLimitsInvalid) => return false,
+        Option::Some(ConnectionError::ConnectionDecoder(_)) => return false,
+        Option::Some(ConnectionError::ConnectionInputEnded) => return false,
+        Option::None => return false,
+    }
+    match connection_advance(inout conn, 10) {
+        Option::None => (),
+        Option::Some(_) => return false,
+    }
+    let expected = ra();
+    let rest = connection_pending_output(in conn);
+    let total = expected.len();
+    if !rest.as_slice().eq(in expected[10..total])
+        || connection_pending_len(in conn) != total -% 10
+    {
+        return false;
+    }
+    match connection_advance(inout conn, total -% 10) {
+        Option::None => (),
+        Option::Some(_) => return false,
+    }
+    if !pending_empty(in conn) {
+        return false;
+    }
+    match connection_advance(inout conn, 0) {
+        Option::None => true,
+        Option::Some(_) => false,
+    }
+}
+
+fn refused_limits(limits: ConnectionLimits, expected: u8) -> bool {
+    let found = handle Fail[ConnectionError] in {
+        let conn = connection_new(1, limits);
+        3
+    } with {
+        return value => value,
+        raise(e, _) => match e {
+            ConnectionError::ConnectionLimitsInvalid => 1,
+            ConnectionError::ConnectionDecoder(refused) => if refused == Error::InvalidLimits {
+                2
+            } else {
+                0
+            },
+            ConnectionError::ConnectionInputEnded => 0,
+            ConnectionError::ConnectionOverrun { pending, advanced } => 0,
+        },
+    };
+    found == expected
+}
+
+fn check_invalid_limits() -> bool {
+    let mut none_in_flight = base_limits();
+    none_in_flight.max_in_flight = 0;
+    let mut small_outbound = base_limits();
+    small_outbound.max_outbound_bytes = small_outbound.response.max_total_bytes -% 1;
+    let mut small_buffer = base_limits();
+    small_buffer.request.max_buffered_bytes = 1;
+    refused_limits(none_in_flight, 1)
+        && refused_limits(small_outbound, 1)
+        && refused_limits(small_buffer, 2)
+}
+
+fn check_earliest_response_fits() -> bool eff [Fail[ConnectionError]] {
+    let mut limits = base_limits();
+    limits.response.max_total_bytes = 128;
+    limits.max_outbound_bytes = 300;
+    let mut conn = connection_new(1, limits);
+    let one = a();
+    let mut input = ChunkSeq::new[u8]();
+    for i in 0..4 {
+        append(inout input, in one);
+    }
+    let mut issued: ChunkSeq[Issued] = ChunkSeq::new[Issued]();
+    if !feed(inout conn, in input, inout issued) {
+        return false;
+    }
+    let first = issued_at(in issued, 0);
+    let second = issued_at(in issued, 1);
+    let third = issued_at(in issued, 2);
+    let fourth = issued_at(in issued, 3);
+    // Each response is about 127 bytes: one is admitted out of order, leaving
+    // room for the earliest, and a further one is refused.
+    let body = repeated(122, 64);
+    let late = answer_bytes(200, in body);
+    if !submit(inout conn, second.id, in late)
+        || !over_budget(inout conn, third.id, in late)
+        || !pending_empty(in conn)
+    {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    if !submit(inout conn, first.id, in late) || !drain(inout conn, inout wire, 13) {
+        return false;
+    }
+    if !submit(inout conn, third.id, in late)
+        || !submit(inout conn, fourth.id, in late)
+        || !drain(inout conn, inout wire, 13)
+    {
+        return false;
+    }
+    let mut single = text(
+        "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: keep-alive\r\n\r\n",
+    );
+    append(inout single, in body);
+    if single.len() > limits.response.max_total_bytes {
+        return false;
+    }
+    let mut expected = ChunkSeq::new[u8]();
+    for i in 0..4 {
+        append(inout expected, in single);
+    }
+    same(in wire, in expected)
+}
+
+fn run() -> u8 eff [Fail[ConnectionError]] {
+    if !check_every_split_and_write_size() {
+        return 1;
+    }
+    if !check_single_byte_feed() {
+        return 2;
+    }
+    if !check_out_of_order() {
+        return 3;
+    }
+    if !check_refused_submissions() {
+        return 4;
+    }
+    if !check_application_close() {
+        return 5;
+    }
+    if !check_malformed_later_request() {
+        return 6;
+    }
+    if !check_end_of_input() {
+        return 7;
+    }
+    if !check_write_failure() {
+        return 8;
+    }
+    if !check_shutdown_keeps_blocked() {
+        return 9;
+    }
+    if !check_encode_errors_and_budget() {
+        return 10;
+    }
+    if !check_head_and_forbidden_statuses() {
+        return 11;
+    }
+    if !check_backpressure() {
+        return 12;
+    }
+    if !check_overrun() {
+        return 13;
+    }
+    if !check_invalid_limits() {
+        return 14;
+    }
+    if !check_earliest_response_fits() {
+        return 15;
+    }
+    if !check_unknown_on_new_connection() {
+        return 16;
+    }
+    0
+}
+
+fn main() -> u8 {
+    handle Fail[ConnectionError] in {
+        run()
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    }
+}

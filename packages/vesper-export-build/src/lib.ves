@@ -71,7 +71,15 @@ use @vesper/stage2::{
     sugar_policy_exports_valid,
 };
 use @vesper/stage2::collect::{CollectedProgram, ConstInfo, FnInfo, ParamInfo, collect_program};
-use @vesper/vasm::{assemble_file, is_assembly_path, lower, name_of};
+use @vesper/vasm::{
+    assemble_file,
+    check_wire,
+    is_assembly_path,
+    lower,
+    module_files,
+    name_of,
+    wire_modules,
+};
 use @vesper/vsys::parse_and_encode;
 use @vesper/vsys::lexer::VsysError;
 pub use @vesper/stage2::{LibraryFront, Lowered, optimize_library_front, stage2_lower_library_front};
@@ -1389,18 +1397,87 @@ fn put_import_as(
     }
 }
 
-// The file at `path`; a `.vasm` file as the library it lowers to.
-fn read_file(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    let text = handle Fail[IoError] in {
+// The manifest that marks a package's directory.
+const PACKAGE_MANIFEST: Str = "Loom.toml";
+const PATH_SLASH: u8 = 47;
+const PATH_BACKSLASH: u8 = 92;
+
+// The bytes of the file at `path`, if it reads.
+fn try_read(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
         Option::Some(read_path(in path))
     } with {
         return v => v,
         raise(_e, _k) => Option::None,
-    };
+    }
+}
+
+// The length of the path's prefix, ending in a separator or empty, that names
+// the nearest directory above `path` holding a package manifest.
+fn package_prefix(in path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut end = path.len();
+    while end > 0 {
+        let byte = path[end -% 1..end].try_get(0).unwrap_or(0);
+        if byte == PATH_SLASH || byte == PATH_BACKSLASH {
+            let mut manifest = ChunkSeq::new[u8]();
+            manifest.extend(in path[0..end]);
+            manifest.extend(in PACKAGE_MANIFEST.as_bytes());
+            if is_file_path(in manifest.as_slice()) {
+                return end;
+            }
+        }
+        end = end -% 1;
+    }
+    0
+}
+
+// Whether each pinned layout of the `.vasm` file at `path` matches its wire
+// struct in the file's package (manuscript §16.7, `E0836`).
+fn wire_layouts_match(in path: Slice[u8], in source: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let modules = wire_modules(in source);
+    if modules.is_empty() {
+        return true;
+    }
+    let root = package_prefix(in path);
+    for i in 0..modules.len() {
+        let mut body = ChunkSeq::new[u8]();
+        match modules.try_get(i) {
+            Option::Some(segments) => {
+                let files = module_files(in segments.as_slice());
+                for k in 0..files.len() {
+                    match files.try_get(k) {
+                        Option::Some(name) => {
+                            let mut file = ChunkSeq::new[u8]();
+                            file.extend(in path[0..root]);
+                            file.extend(in name.as_slice());
+                            match try_read(in file.as_slice()) {
+                                Option::Some(text) => {
+                                    body = text;
+                                    break;
+                                },
+                                Option::None => {},
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+        if !check_wire(in source, i, in body.as_slice()).ok {
+            return false;
+        }
+    }
+    true
+}
+
+// The file at `path`; a `.vasm` file as the library it lowers to.
+fn read_file(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let text = try_read(in path);
     match text {
         Option::Some(source) => if is_assembly_path(in path) {
             let lowered = lower(in source.as_slice());
-            if lowered.ok {
+            if lowered.ok && wire_layouts_match(in path, in source.as_slice()) {
                 Option::Some(lowered.text)
             } else {
                 Option::None

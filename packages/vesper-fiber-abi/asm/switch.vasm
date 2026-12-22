@@ -46,6 +46,46 @@ layout ArmFrame (size = 192, align = 16) {
     spare_low @ 0xB0 : u64, spare_high @ 0xB8 : u64,
 }
 
+// The saved frame of a parked Windows x86-64 context, at its saved stack
+// pointer, and the four words above it that are zero in a new fiber's frame. A
+// parked context saves the first 288 bytes: the Microsoft convention also has a
+// callee preserve rdi, rsi and xmm6 to xmm15, and a Windows stack owns four
+// fields of the thread's environment block, which go with it.
+layout WinFrame (size = 320, align = 16) {
+    mxcsr        @ 0x000 : u32,
+    fcw          @ 0x004 : u16,
+    pad          @ 0x006 : u16,
+    guaranteed   @ 0x008 : u64,
+    deallocation @ 0x010 : u64,
+    limit        @ 0x018 : u64,
+    base         @ 0x020 : u64,
+    spare        @ 0x028 : u64,
+    xmm6  @ 0x030 : u64, xmm6_high  @ 0x038 : u64,
+    xmm7  @ 0x040 : u64, xmm7_high  @ 0x048 : u64,
+    xmm8  @ 0x050 : u64, xmm8_high  @ 0x058 : u64,
+    xmm9  @ 0x060 : u64, xmm9_high  @ 0x068 : u64,
+    xmm10 @ 0x070 : u64, xmm10_high @ 0x078 : u64,
+    xmm11 @ 0x080 : u64, xmm11_high @ 0x088 : u64,
+    xmm12 @ 0x090 : u64, xmm12_high @ 0x098 : u64,
+    xmm13 @ 0x0A0 : u64, xmm13_high @ 0x0A8 : u64,
+    xmm14 @ 0x0B0 : u64, xmm14_high @ 0x0B8 : u64,
+    xmm15 @ 0x0C0 : u64, xmm15_high @ 0x0C8 : u64,
+    spare_xmm    @ 0x0D0 : u64,
+    r15          @ 0x0D8 : u64,
+    r14          @ 0x0E0 : u64,
+    r13          @ 0x0E8 : u64,
+    r12          @ 0x0F0 : u64,
+    rsi          @ 0x0F8 : u64,
+    rdi          @ 0x100 : u64,
+    rbx          @ 0x108 : u64,
+    rbp          @ 0x110 : u64,
+    ret          @ 0x118 : u64,
+    end_first    @ 0x120 : u64,
+    end_second   @ 0x128 : u64,
+    end_third    @ 0x130 : u64,
+    end_fourth   @ 0x138 : u64,
+}
+
 // A fiber's context (fiber ABI v2), which generated code, the resumer and the
 // routines here share. `magic_version` holds the magic `VFIB` (0x42494656)
 // and, above it, the ABI version 2. `state` is 1 while the fiber runs, 2
@@ -89,7 +129,9 @@ contract swap_stacks(in save_sp : u64, in load_sp : u64, in arg : u64) -> u64
 // Write the first frame of a fiber on the stack whose 16-byte aligned top is
 // `top`, and return its stack pointer: the first switch to it calls
 // `main(context, arg)` there, which must not return. The fiber starts with the
-// default floating-point environment.
+// default floating-point environment. On Windows the word at `context` +
+// `Context.stack_base` is the stack's lowest usable address and `context` is the
+// start of the stack's reservation: the thread's environment block gets both.
 contract first_frame(in top : u64, in context : u64, in main : u64) -> u64;
 // Park the running fiber of the context at `ctx`, which holds the park
 // request, and return the address of its resume signal once it is resumed.
@@ -136,6 +178,81 @@ routine swap_stacks {
     rbp                          <- mov.u64 [rsp + X86Frame.rbp]
     rax                          <- mov.u64 arg.rdx
  ~~ rsp                          <- lea.u64 [rsp + X86Frame.ret]
+ >>                              -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine swap_stacks {
+    in save_sp : u64 = rcx
+    in load_sp : u64 = rdx
+    in arg : u64 = r8
+    clobbers  : [rax]
+    preserves : [rbx, rbp, rdi, rsi, r12..r15, xmm6..xmm15, mxcsr, fcw]
+    frame     : context_switch
+} {
+@save_current:
+ ~~ rsp                          <- lea.u64 [rsp - WinFrame.ret]
+    [rsp + WinFrame.mxcsr]       <= stmxcsr.u32
+    [rsp + WinFrame.fcw]         <= fnstcw.u16
+    eax                          <- mov.u32 gs:[0x1748]
+    [rsp + WinFrame.guaranteed]  <= mov.u64 rax
+    rax                          <- mov.u64 gs:[0x1478]
+    [rsp + WinFrame.deallocation] <= mov.u64 rax
+    rax                          <- mov.u64 gs:[0x10]
+    [rsp + WinFrame.limit]       <= mov.u64 rax
+    rax                          <- mov.u64 gs:[0x08]
+    [rsp + WinFrame.base]        <= mov.u64 rax
+    [rsp + WinFrame.xmm6]        <= movaps.u128 xmm6
+    [rsp + WinFrame.xmm7]        <= movaps.u128 xmm7
+    [rsp + WinFrame.xmm8]        <= movaps.u128 xmm8
+    [rsp + WinFrame.xmm9]        <= movaps.u128 xmm9
+    [rsp + WinFrame.xmm10]       <= movaps.u128 xmm10
+    [rsp + WinFrame.xmm11]       <= movaps.u128 xmm11
+    [rsp + WinFrame.xmm12]       <= movaps.u128 xmm12
+    [rsp + WinFrame.xmm13]       <= movaps.u128 xmm13
+    [rsp + WinFrame.xmm14]       <= movaps.u128 xmm14
+    [rsp + WinFrame.xmm15]       <= movaps.u128 xmm15
+    [rsp + WinFrame.r15]         <= mov.u64 r15
+    [rsp + WinFrame.r14]         <= mov.u64 r14
+    [rsp + WinFrame.r13]         <= mov.u64 r13
+    [rsp + WinFrame.r12]         <= mov.u64 r12
+    [rsp + WinFrame.rsi]         <= mov.u64 rsi
+    [rsp + WinFrame.rdi]         <= mov.u64 rdi
+    [rsp + WinFrame.rbx]         <= mov.u64 rbx
+    [rsp + WinFrame.rbp]         <= mov.u64 rbp
+    [save_sp.rcx]                <= mov.u64 rsp
+@restore_target:
+ ~~ rsp                          <- mov.u64 load_sp.rdx
+    mxcsr                        <- ldmxcsr.u32 [rsp + WinFrame.mxcsr]
+    fcw                          <- fldcw.u16 [rsp + WinFrame.fcw]
+    rax                          <- mov.u64 [rsp + WinFrame.guaranteed]
+    gs:[0x1748]                  <= mov.u32 eax
+    rax                          <- mov.u64 [rsp + WinFrame.deallocation]
+    gs:[0x1478]                  <= mov.u64 rax
+    rax                          <- mov.u64 [rsp + WinFrame.limit]
+    gs:[0x10]                    <= mov.u64 rax
+    rax                          <- mov.u64 [rsp + WinFrame.base]
+    gs:[0x08]                    <= mov.u64 rax
+    xmm6                         <- movaps.u128 [rsp + WinFrame.xmm6]
+    xmm7                         <- movaps.u128 [rsp + WinFrame.xmm7]
+    xmm8                         <- movaps.u128 [rsp + WinFrame.xmm8]
+    xmm9                         <- movaps.u128 [rsp + WinFrame.xmm9]
+    xmm10                        <- movaps.u128 [rsp + WinFrame.xmm10]
+    xmm11                        <- movaps.u128 [rsp + WinFrame.xmm11]
+    xmm12                        <- movaps.u128 [rsp + WinFrame.xmm12]
+    xmm13                        <- movaps.u128 [rsp + WinFrame.xmm13]
+    xmm14                        <- movaps.u128 [rsp + WinFrame.xmm14]
+    xmm15                        <- movaps.u128 [rsp + WinFrame.xmm15]
+    r15                          <- mov.u64 [rsp + WinFrame.r15]
+    r14                          <- mov.u64 [rsp + WinFrame.r14]
+    r13                          <- mov.u64 [rsp + WinFrame.r13]
+    r12                          <- mov.u64 [rsp + WinFrame.r12]
+    rsi                          <- mov.u64 [rsp + WinFrame.rsi]
+    rdi                          <- mov.u64 [rsp + WinFrame.rdi]
+    rbx                          <- mov.u64 [rsp + WinFrame.rbx]
+    rbp                          <- mov.u64 [rsp + WinFrame.rbp]
+    rax                          <- mov.u64 arg.r8
+ ~~ rsp                          <- lea.u64 [rsp + WinFrame.ret]
  >>                              -- ret
 }
 
@@ -220,6 +337,73 @@ routine first_frame {
  !!                              -- ud2
 }
 
+// As on System V, with the thread environment block's fields of the new stack:
+// its top, its lowest usable address and the start of its reservation, which is
+// the context's page. The frame's first word holds the default MXCSR and, in its
+// high half, the x87 control word Windows starts a thread with (0x027F, double
+// precision). `enter` leaves 32 bytes of shadow space below the zero words.
+@target(arch = x86_64, abi = win64)
+routine first_frame {
+    in top : u64 = rcx
+    in context : u64 = rdx
+    in main : u64 = r8
+    clobbers  : [rax, r9]
+} {
+@build:
+    rax                          <- lea.u64 [top.rcx - 320]
+    r9                           <- mov.u64 0x027f00001f80
+    [rax]                        <= mov.u64 r9
+    [rax + WinFrame.guaranteed]  <= mov.u64 0
+    [rax + WinFrame.deallocation] <= mov.u64 context.rdx
+    r9                           <- mov.u64 [context.rdx + Context.stack_base]
+    [rax + WinFrame.limit]       <= mov.u64 r9
+    [rax + WinFrame.base]        <= mov.u64 top.rcx
+    [rax + WinFrame.spare]       <= mov.u64 0
+    [rax + WinFrame.xmm6]        <= mov.u64 0
+    [rax + WinFrame.xmm6_high]   <= mov.u64 0
+    [rax + WinFrame.xmm7]        <= mov.u64 0
+    [rax + WinFrame.xmm7_high]   <= mov.u64 0
+    [rax + WinFrame.xmm8]        <= mov.u64 0
+    [rax + WinFrame.xmm8_high]   <= mov.u64 0
+    [rax + WinFrame.xmm9]        <= mov.u64 0
+    [rax + WinFrame.xmm9_high]   <= mov.u64 0
+    [rax + WinFrame.xmm10]       <= mov.u64 0
+    [rax + WinFrame.xmm10_high]  <= mov.u64 0
+    [rax + WinFrame.xmm11]       <= mov.u64 0
+    [rax + WinFrame.xmm11_high]  <= mov.u64 0
+    [rax + WinFrame.xmm12]       <= mov.u64 0
+    [rax + WinFrame.xmm12_high]  <= mov.u64 0
+    [rax + WinFrame.xmm13]       <= mov.u64 0
+    [rax + WinFrame.xmm13_high]  <= mov.u64 0
+    [rax + WinFrame.xmm14]       <= mov.u64 0
+    [rax + WinFrame.xmm14_high]  <= mov.u64 0
+    [rax + WinFrame.xmm15]       <= mov.u64 0
+    [rax + WinFrame.xmm15_high]  <= mov.u64 0
+    [rax + WinFrame.spare_xmm]   <= mov.u64 0
+    [rax + WinFrame.r15]         <= mov.u64 0
+    [rax + WinFrame.r14]         <= mov.u64 0
+    [rax + WinFrame.r13]         <= mov.u64 0
+    [rax + WinFrame.r12]         <= mov.u64 context.rdx
+    [rax + WinFrame.rsi]         <= mov.u64 0
+    [rax + WinFrame.rdi]         <= mov.u64 0
+    [rax + WinFrame.rbx]         <= mov.u64 main.r8
+    [rax + WinFrame.rbp]         <= mov.u64 0
+    r9                           <- lea.u64 [rip + enter]
+    [rax + WinFrame.ret]         <= mov.u64 r9
+    [rax + WinFrame.end_first]   <= mov.u64 0
+    [rax + WinFrame.end_second]  <= mov.u64 0
+    [rax + WinFrame.end_third]   <= mov.u64 0
+    [rax + WinFrame.end_fourth]  <= mov.u64 0
+ >>                              -- ret
+@enter:
+ ~~ rsp, flags                   <- sub.u64 rsp, 32
+    rcx                          <- mov.u64 r12
+    rdx                          <- mov.u64 rax
+ >> caller_saved         <- call rbx
+@returned:
+ !!                              -- ud2
+}
+
 // The first switch into the frame returns to `enter` with `main` in x19, the
 // context in x20 and the switch's argument in x0. A zero FPCR is the default
 // environment.
@@ -282,6 +466,35 @@ routine vesper_fiber_park {
     rsi                  <- mov.u64 [ctx.rdi + Context.scheduler_sp]
     rdi                  <- lea.u64 [ctx.rdi + Context.saved_sp]
     edx, flags           <- xor.u32 edx, edx
+ >>                      -- jmp     swap_stacks
+@refuse:
+    eax, flags           <- xor.u32 eax, eax
+ >>                      -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+@export
+routine vesper_fiber_park {
+    in ctx : u64 = rcx
+    clobbers : [rax, rcx, rdx, r8, flags]
+} {
+@check:
+    ?                       test.u64 ctx.rcx, ctx.rcx
+ >>                      -- j.z     @refuse
+    rax                  <- mov.u64 0x0000000242494656
+    ?                       cmp.u64 [ctx.rcx + Context.magic_version], rax
+ >>                      -- j.nz    @refuse
+    eax                  <- mov.u32 [ctx.rcx + Context.state]
+    ?                       cmp.u32 eax, 1
+ >>                      -- j.nz    @refuse
+    rax                  <- mov.u64 [ctx.rcx + Context.generation]
+    rax, flags           <- add.u64 rax, 1
+ >>                      -- j.z     @refuse
+    [ctx.rcx + Context.generation] <= mov.u64 rax
+    [ctx.rcx + Context.state]      <= mov.u32 2
+    rdx                  <- mov.u64 [ctx.rcx + Context.scheduler_sp]
+    rcx                  <- lea.u64 [ctx.rcx + Context.saved_sp]
+    r8d, flags           <- xor.u32 r8d, r8d
  >>                      -- jmp     swap_stacks
 @refuse:
     eax, flags           <- xor.u32 eax, eax
@@ -366,4 +579,29 @@ routine fiber_main {
  >> caller_saved         <- bl      swap_stacks
 @returned:
  !!                      -- brk     #0
+}
+
+// Windows has a caller leave 32 bytes of shadow space, and the word above them
+// takes the dead stack pointer. These frames carry no unwind data, so an
+// unwinder does not walk past them.
+@target(arch = x86_64, abi = win64)
+routine fiber_main {
+    in ctx : u64 = rcx
+    in arg : u64 = rdx
+    clobbers : [rax, r8, r12, flags]
+} {
+@start:
+    r12                  <- mov.u64 ctx.rcx
+ ~~ rsp, flags           <- sub.u64 rsp, 40
+    rdx                  <- mov.u64 [r12 + Context.entry_arg]
+    rax                  <- mov.u64 [r12 + Context.entry]
+ >> caller_saved         <- call    rax
+    [r12 + Context.exit_status] <= mov.u64 rax
+    [r12 + Context.state]       <= mov.u32 3
+    rcx                  <- lea.u64 [rsp + 32]
+    rdx                  <- mov.u64 [r12 + Context.scheduler_sp]
+    r8d, flags           <- xor.u32 r8d, r8d
+ >> caller_saved         <- call    swap_stacks
+@returned:
+ !!                      -- ud2
 }

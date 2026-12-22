@@ -1,0 +1,59 @@
+//! The memory of a native fiber on Linux and macOS. A reservation is, from low
+//! to high, one page for the context, a guard page and the stack.
+
+/// What `reserve` reports: the reservation was made, the requested address is
+/// taken, or the system has no memory for it.
+pub const RESERVED: u64 = 0;
+pub const ADDRESS_IN_USE: u64 = 1;
+pub const NO_MEMORY: u64 = 2;
+
+pub fn page_bytes() -> u64 eff [Ffi[FiberSys]] {
+    FiberSys::sysconf(FiberSys::PAGE_SIZE_NAME)
+}
+
+/// Reserve `map_len` bytes, at `at` unless it is 0, and make the first `page`
+/// and the `len` bytes above the second writable. Answers the reservation's
+/// address, which is 0 unless the second word is `RESERVED`.
+pub fn reserve(at: u64, map_len: u64, page: u64, len: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
+    let exact = if at == 0 {
+        0i32
+    } else {
+        FiberSys::MAP_EXACT_FLAG
+    };
+    let (map, errno) = FiberSys::mmap(
+        at,
+        map_len,
+        FiberSys::PROT_NONE,
+        FiberSys::MAP_STACK_FLAGS | exact,
+        FiberSys::NO_FD,
+        0,
+    );
+    if map == FiberSys::MAP_FAILED {
+        let failure = if widen_u64(errno) == FiberSys::EEXIST {
+            ADDRESS_IN_USE
+        } else {
+            NO_MEMORY
+        };
+        return (0, failure);
+    }
+    if at != 0 && map != at {
+        release(map, map_len);
+        return (0, ADDRESS_IN_USE);
+    }
+    let (context_page, _) = FiberSys::mprotect(map, page, FiberSys::PROT_READ_WRITE);
+    let (usable, _) = FiberSys::mprotect(map +% page +% page, len, FiberSys::PROT_READ_WRITE);
+    if context_page != 0 || usable != 0 {
+        release(map, map_len);
+        return (0, NO_MEMORY);
+    }
+    (map, RESERVED)
+}
+
+pub fn release(map: u64, map_len: u64) eff [Ffi[FiberSys]] {
+    let _ = FiberSys::munmap(map, map_len);
+}
+
+/// Copy the `bytes.len()` bytes at `address` into `bytes`.
+pub fn copy_out(address: u64, inout bytes: Slice[u8]) eff [Ffi[FiberSys]] {
+    let _ = FiberSys::copy_out(address, inout bytes);
+}

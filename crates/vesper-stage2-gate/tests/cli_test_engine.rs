@@ -193,7 +193,8 @@ test {
         stderr: "vesper: 1 test(s) failed (0 file error(s))\n",
     },
     // A legacy `test_*` property, a parameter only a derived type mentions, a
-    // failure that takes no choices, and an explicitly borrowed scalar.
+    // failure that takes no choices, an explicitly borrowed scalar, and a
+    // returned `Err` without a draw.
     ArbitraryCase {
         target: "arbitrary_edges.ves",
         files: &[(
@@ -231,11 +232,37 @@ test {
     fn borrowed(in x: u64) -> bool {
         x == x
     }
+
+    @fuzz_prop
+    fn rejects() -> Result[bool, u64] {
+        Result::Err(1)
+    }
 }
 "#,
         )],
-        stdout: "arbitrary_edges.ves:15:1: FAIL test_draws (property 'test_draws' returned false; choices=[]) [crucible]\n  replay capsule: target/anvil/test_draws.vchrono\narbitrary_edges.ves:20:5: FAIL marked (property 'marked' returned false; counterexample=(Tagged { marker: Marker { flag: true } })) [crucible]\n  replay capsule: target/anvil/marked.vchrono\narbitrary_edges.ves:25:5: FAIL fails (property 'fails' returned false; counterexample=()) [crucible]\n  pin regression: @test_case()\n  replay capsule: target/anvil/fails.vchrono\narbitrary_edges.ves:30:5: PASS borrowed (ok (64 case(s))) [crucible]\ntests: 1 passed, 3 failed (0 file error(s))\n",
-        stderr: "vesper: 3 test(s) failed (0 file error(s))\n",
+        stdout: "arbitrary_edges.ves:15:1: FAIL test_draws (property 'test_draws' returned false; choices=[]) [crucible]\n  replay capsule: target/anvil/test_draws.vchrono\narbitrary_edges.ves:20:5: FAIL marked (property 'marked' returned false; counterexample=(Tagged { marker: Marker { flag: true } })) [crucible]\n  replay capsule: target/anvil/marked.vchrono\narbitrary_edges.ves:25:5: FAIL fails (property 'fails' returned false; counterexample=()) [crucible]\n  pin regression: @test_case()\n  replay capsule: target/anvil/fails.vchrono\narbitrary_edges.ves:30:5: PASS borrowed (ok (64 case(s))) [crucible]\narbitrary_edges.ves:35:5: FAIL rejects (property 'rejects' returned Err(1); counterexample=()) [crucible]\n  pin regression: @test_case()\n  replay capsule: target/anvil/rejects.vchrono\ntests: 1 passed, 4 failed (0 file error(s))\n",
+        stderr: "vesper: 4 test(s) failed (0 file error(s))\n",
+    },
+    // A tape longer than the recorder's default payload still leaves a capsule.
+    ArbitraryCase {
+        target: "arbitrary_wide.ves",
+        files: &[(
+            "arbitrary_wide.ves",
+            r#"test {
+    @test(cases = 1)
+    fn wide() -> bool eff [FuzzSource] {
+        let mut drawn: u64 = 0;
+        while drawn < 130 {
+            let _ = FuzzSource::draw_u64_bounded(0);
+            drawn = drawn +% 1;
+        }
+        false
+    }
+}
+"#,
+        )],
+        stdout: "arbitrary_wide.ves:2:5: FAIL wide (property 'wide' returned false; choices=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) [crucible]\n  replay capsule: target/anvil/wide.vchrono\ntests: 0 passed, 1 failed (0 file error(s))\n",
+        stderr: "vesper: 1 test(s) failed (0 file error(s))\n",
     },
     ArbitraryCase {
         target: "arbitrary_rejected.ves",

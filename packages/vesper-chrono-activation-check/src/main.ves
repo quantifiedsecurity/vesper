@@ -1,0 +1,1393 @@
+// The live checks of the activation checkpoints. The fiber entry reads a clock
+// it advances directly (a counter outside every fiber's stack), keeps scalars
+// on its stack across a yield and a read, and reports a result made of all of
+// them.
+use @vesper/chrono-activation::{
+    ANSWER_CANCELLED,
+    ANSWER_VALUE,
+    IMAGE_ADDRESS_MISMATCH,
+    IMAGE_ARGUMENT_MISMATCH,
+    IMAGE_BAD_MAGIC,
+    IMAGE_BAD_SEAL,
+    IMAGE_DATA_SIZE,
+    IMAGE_ENTRY_MISMATCH,
+    IMAGE_EVIDENCE_MISMATCH,
+    IMAGE_NOT_FIXED_ADDRESS,
+    IMAGE_STACK_SIZE,
+    IMAGE_TRUNCATED,
+    Activation,
+    ActivationError,
+    ActivationPlacement,
+    ActivationRestored,
+    ActivationStep,
+    activation_checkpoint,
+    activation_data,
+    activation_deliver,
+    activation_discard,
+    activation_generation,
+    activation_park_point,
+    activation_restore,
+    activation_restore_image,
+    activation_resume,
+    activation_start,
+    image_seal_new,
+    ImageSeal,
+};
+use @vesper/chrono::{ImageMismatch, RestoreFault};
+use @vesper/chrono::bundle::{Bundle, capture_bundle};
+use @vesper/chrono::checkpoint::{
+    ActivationCheckpoint,
+    JournalEntry,
+    ParkPoint,
+    capture_epoch,
+    checkpoint_from_bundle,
+    decode_checked,
+    default_checkpoint_limits,
+    encode_checkpoint,
+    slice_copy,
+};
+use @vesper/chrono::redact::new_policy;
+use @vesper/chrono::ring::{new_recorder, record_effect, small_config};
+use @vesper/fiber-abi::{
+    Fibers,
+    WORD_PARK_COUNT,
+    entry_data_read,
+    entry_park,
+    entry_set_result,
+    evidence_new,
+    fiber_create,
+    fiber_data_write,
+    fiber_destroy,
+    fiber_free_fixed_base,
+    fiber_word,
+    fibers_new,
+};
+
+const STDOUT: i32 = 1;
+const PASSED: Str = "activation checkpoint checks passed\n";
+
+// The frame: the clock's address, then the inbox the read fills.
+const CLOCK_AT: u64 = 0;
+const INBOX_AT: u64 = 16;
+const INBOX_BYTES: u64 = 8;
+const FRAME_BYTES: u64 = 48;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+
+// The evidence vector's effects, and the depths the entry parks at.
+const EFFECT_ASYNC: u32 = 2;
+const EFFECT_NET: u32 = 3;
+const YIELD_DEPTH: u32 = 0;
+const READ_DEPTH: u32 = 1;
+const OP_YIELD: u64 = 2;
+const OP_READ: u64 = 3;
+
+// What the entry computes: `seed * SCALE + 1`, plus the clock's answer, which
+// is `CLOCK_START` plus the number of ticks, plus the bytes delivered.
+const SCALE: u64 = 3;
+const CLOCK_START: u64 = 1000;
+const OTHER_BONUS: u64 = 1;
+const KEPT_WORDS: u64 = 2;
+
+const EXIT_COMPLETE: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const EXIT_CANCELLED: u64 = 2;
+const RESUMED_CANCELLED: u64 = 2;
+
+const SEED: u64 = 17;
+const STACK_DEFAULT: u64 = 0;
+const HALF_STACK: u64 = 131072;
+const FLOATING: u64 = 0;
+const SNAPSHOT_BYTES: u64 = 1048576;
+// How often the fiber has parked at the yield and at the read.
+const PARKS_AT_YIELD: u64 = 1;
+const PARKS_AT_READ: u64 = 2;
+
+fn read_word(in bytes: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..WORD_BYTES {
+        let byte = widen_u64(bytes.try_get(i).unwrap_or(0));
+        value = value | wrapping_shl_u64(byte, wrapping_u32(i) *% BYTE_BITS);
+    }
+    value
+}
+
+fn word_bytes(value: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..WORD_BYTES {
+        bytes.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i) *% BYTE_BITS)));
+    }
+    bytes
+}
+
+fn zeros(len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](len);
+    bytes.resize(len, 0);
+    bytes
+}
+
+fn clock_value(clock: u64) -> u64 eff [Ffi[CheckSys]] {
+    let mut value: u64 = 0;
+    let _ = CheckSys::load(inout value, clock, WORD_BYTES);
+    value
+}
+
+// The entry's direct effect: it advances a counter that is not on the fiber's
+// stack, so replay runs it again and an image restore does not.
+fn tick(ctx: u64) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys]] {
+    let mut address = zeros(WORD_BYTES);
+    let _ = entry_data_read(ctx, CLOCK_AT, inout address.as_slice_mut());
+    let clock = read_word(in address.as_slice());
+    let calls = clock_value(clock) +% 1;
+    let _ = CheckSys::store(clock, in calls, WORD_BYTES);
+    CLOCK_START +% calls
+}
+
+fn inbox_sum(ctx: u64) -> u64 eff [Ffi[FiberSys]] {
+    let mut inbox = zeros(INBOX_BYTES);
+    let _ = entry_data_read(ctx, INBOX_AT, inout inbox.as_slice_mut());
+    let mut sum: u64 = 0;
+    for i in 0..INBOX_BYTES {
+        sum = sum +% widen_u64(inbox.try_get(i).unwrap_or(0));
+    }
+    sum
+}
+
+fn refused_park(kind: u64) -> u64 {
+    if kind == RESUMED_CANCELLED {
+        EXIT_CANCELLED
+    } else {
+        EXIT_FAILED
+    }
+}
+
+// The entry's values live in an array its callee writes, so the stack holds a
+// pointer into itself across both parks.
+fn parks(ctx: u64, inout kept: [u64; KEPT_WORDS]) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let yielded = entry_park(ctx, widen_u64(YIELD_DEPTH), OP_YIELD, 0, 0);
+    if yielded != 0 {
+        return yielded;
+    }
+    let read = entry_park(ctx, widen_u64(READ_DEPTH), OP_READ, INBOX_BYTES, INBOX_AT);
+    kept[1] = inbox_sum(ctx);
+    read
+}
+
+fn entry_body(ctx: u64, seed: u64, bonus: u64) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let now = tick(ctx);
+    let mut kept: [u64; KEPT_WORDS] = [0, 0];
+    kept[0] = seed *% SCALE +% 1;
+    let refused = parks(ctx, inout kept);
+    if refused != 0 {
+        return refused_park(refused);
+    }
+    entry_set_result(ctx, kept[0] +% kept[1] +% now +% bonus);
+    EXIT_COMPLETE
+}
+
+fn pulse_read(ctx: u64, seed: u64) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    entry_body(ctx, seed, 0)
+}
+
+// Other code: the same shape with another answer.
+fn other_read(ctx: u64, seed: u64) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    entry_body(ctx, seed, OTHER_BONUS)
+}
+
+copy struct Layout {
+    stack_bytes: u64,
+    data_bytes: u64,
+    base: u64,
+}
+
+copy struct World {
+    clock: u64,
+    evidence: u64,
+}
+
+fn floating() -> Layout {
+    Layout { stack_bytes: STACK_DEFAULT, data_bytes: FRAME_BYTES, base: FLOATING }
+}
+
+fn fixed(inout fibers: Fibers) -> Layout eff [Ffi[FiberSys]] {
+    Layout {
+        stack_bytes: STACK_DEFAULT,
+        data_bytes: FRAME_BYTES,
+        base: fiber_free_fixed_base(inout fibers, STACK_DEFAULT),
+    }
+}
+
+// The evidence vector's effects, outermost first.
+fn effect_numbers() -> ChunkSeq[u32] {
+    let mut effects = ChunkSeq::new[u32]();
+    effects.push(EFFECT_ASYNC);
+    effects.push(EFFECT_NET);
+    effects
+}
+
+fn evidence(inout fibers: Fibers) -> u64 eff [Ffi[FiberSys]] {
+    let effects = effect_numbers();
+    evidence_new(inout fibers, in effects.as_slice())
+}
+
+// Make a fiber for `entry` and tell it where the clock is.
+fn make(inout fibers: Fibers, world: World, entry: u64, seed: u64, layout: Layout) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    let fiber = fiber_create(
+        inout fibers,
+        entry,
+        seed,
+        world.evidence,
+        layout.stack_bytes,
+        layout.data_bytes,
+        layout.base,
+    );
+    let address = word_bytes(world.clock);
+    let _ = fiber_data_write(in fibers, fiber, CLOCK_AT, in address.as_slice());
+    fiber
+}
+
+fn spawn(inout fibers: Fibers, world: World, seed: u64, layout: Layout) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    make(inout fibers, world, CheckSys::address_of(pulse_read), seed, layout)
+}
+
+fn spawn_other(inout fibers: Fibers, world: World, seed: u64, layout: Layout) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    make(inout fibers, world, CheckSys::address_of(other_read), seed, layout)
+}
+
+fn new_world(inout fibers: Fibers) -> World eff [Ffi[CheckSys], Ffi[FiberSys]] {
+    World { clock: CheckSys::calloc(1, WORD_BYTES), evidence: evidence(inout fibers) }
+}
+
+fn inbox() -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(3);
+    bytes.push(1);
+    bytes.push(4);
+    bytes.push(1);
+    bytes.push(5);
+    bytes.push(9);
+    bytes.push(2);
+    bytes.push(6);
+    bytes
+}
+
+fn expected(seed: u64, ticks: u64) -> u64 {
+    let bytes = inbox();
+    let mut sum: u64 = 0;
+    for i in 0..bytes.len() {
+        sum = sum +% widen_u64(bytes.try_get(i).unwrap_or(0));
+    }
+    seed *% SCALE +% 1 +% CLOCK_START +% ticks +% sum
+}
+
+fn parked(inout fibers: Fibers, sink step: ActivationStep) -> Result[Activation, u64]
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    match step {
+        ActivationStep::StepParked(activation) => Result::Ok(activation),
+        ActivationStep::StepExited(exit) => Result::Err(exit.status),
+        ActivationStep::StepRejected(activation) => {
+            activation_discard(inout fibers, sink activation);
+            Result::Err(EXIT_FAILED)
+        },
+    }
+}
+
+fn started(inout fibers: Fibers, fiber: u64) -> Result[Activation, u64]
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    match activation_start(inout fibers, fiber) {
+        Result::Ok(step) => parked(inout fibers, sink step),
+        Result::Err(_) => Result::Err(EXIT_FAILED),
+    }
+}
+
+// Answer the yield.
+fn past_yield(inout fibers: Fibers, sink activation: Activation) -> Result[Activation, u64]
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    let step = activation_resume(inout fibers, sink activation, ANSWER_VALUE, 0, YIELD_DEPTH);
+    parked(inout fibers, sink step)
+}
+
+// Run a started activation to its read park.
+fn at_read(inout fibers: Fibers, fiber: u64) -> Result[Activation, u64]
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    let first = started(inout fibers, fiber)?;
+    past_yield(inout fibers, sink first)
+}
+
+// Answer the read and return the result, or 0 when it did not complete.
+fn answered(inout fibers: Fibers, sink activation: Activation) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    match activation_resume(inout fibers, sink activation, ANSWER_VALUE, INBOX_BYTES, READ_DEPTH) {
+        ActivationStep::StepExited(exit) => {
+            if exit.status == EXIT_COMPLETE {
+                exit.result
+            } else {
+                0
+            }
+        },
+        ActivationStep::StepParked(more) => {
+            activation_discard(inout fibers, sink more);
+            0
+        },
+        ActivationStep::StepRejected(same) => {
+            activation_discard(inout fibers, sink same);
+            0
+        },
+    }
+}
+
+fn deliver(in fibers: Fibers, in activation: Activation) -> bool eff [Ffi[FiberSys]] {
+    let bytes = inbox();
+    match activation_deliver(in fibers, in activation, INBOX_AT, in bytes.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn finish_read(inout fibers: Fibers, sink activation: Activation) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    let mut live = activation;
+    if !deliver(in fibers, in live) {
+        activation_discard(inout fibers, sink live);
+        return 0;
+    }
+    answered(inout fibers, sink live)
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// A checkpoint of the current park that went through its encoding.
+fn saved(
+    in fibers: Fibers,
+    in seal: ImageSeal,
+    in activation: Activation,
+) -> Result[ActivationCheckpoint, u64] eff [Ffi[FiberSys]] {
+    match activation_checkpoint(in fibers, in seal, in activation) {
+        Result::Ok(checkpoint) => copied(in checkpoint),
+        Result::Err(_) => Result::Err(EXIT_FAILED),
+    }
+}
+
+fn copied(in checkpoint: ActivationCheckpoint) -> Result[ActivationCheckpoint, u64] {
+    let bytes = encode_checkpoint(in checkpoint);
+    match decode_checked(in bytes.as_slice(), default_checkpoint_limits()) {
+        Result::Ok(back) => Result::Ok(back),
+        Result::Err(_) => Result::Err(EXIT_FAILED),
+    }
+}
+
+fn replayed(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    in checkpoint: ActivationCheckpoint,
+    fiber: u64,
+) -> Result[ActivationRestored, ActivationError] eff [Ffi[FiberSys], Ffi[Switch]] {
+    activation_restore(
+        inout fibers,
+        in seal,
+        in checkpoint,
+        fiber,
+        ActivationPlacement::ActivationReexecuted,
+    )
+}
+
+fn replayed_result(inout fibers: Fibers, sink restored: ActivationRestored) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    let ActivationRestored { activation, stack_displacement: _ } = restored;
+    finish_read(inout fibers, sink activation)
+}
+
+// Restore by replaying the journal: same park, same data, same result.
+fn replay_checks(inout fibers: Fibers, in seal: ImageSeal, world: World) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let before = clock_value(world.clock);
+    let fiber_1 = spawn(inout fibers, world, SEED, floating());
+    let first = match started(inout fibers, fiber_1) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 1,
+    };
+    let c1 = match saved(in fibers, in seal, in first) {
+        Result::Ok(c) => c,
+        Result::Err(_) => {
+            activation_discard(inout fibers, sink first);
+            return 2;
+        },
+    };
+    let mut live = match past_yield(inout fibers, sink first) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 3,
+    };
+    let status = live_checks(inout fibers, in seal, world, in live, in c1);
+    let result = finish_read(inout fibers, sink live);
+    if status != 0 {
+        return status;
+    }
+    if result != expected(SEED, before +% 1) {
+        return 4;
+    }
+    0
+}
+
+fn live_checks(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    world: World,
+    in live: Activation,
+    in c1: ActivationCheckpoint,
+) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let c2 = match saved(in fibers, in seal, in live) {
+        Result::Ok(c) => c,
+        Result::Err(_) => return 5,
+    };
+    if c2.journal.len() != 1 || !c2.has_stack || c2.stack.words.is_empty() || c2.has_image {
+        return 6;
+    }
+    // The original is live, so a fresh stack is elsewhere.
+    let fiber_2 = spawn(inout fibers, world, SEED, floating());
+    match activation_restore(
+        inout fibers,
+        in seal,
+        in c2,
+        fiber_2,
+        ActivationPlacement::ActivationSameAddress,
+    ) {
+        Result::Ok(restored) => {
+            let _ = replayed_result(inout fibers, sink restored);
+            return 7;
+        },
+        Result::Err(error) => match error {
+            ActivationError::ActivationRestore(fault) => match fault {
+                RestoreFault::Relocated { captured: _, restored: _ } => {},
+                _ => return 8,
+            },
+            _ => return 9,
+        },
+    }
+    let ticks = clock_value(world.clock);
+    let fiber_3 = spawn(inout fibers, world, SEED, floating());
+    let restored = match replayed(inout fibers, in seal, in c2, fiber_3) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return 10,
+    };
+    if restored.stack_displacement == 0 || clock_value(world.clock) != ticks +% 1 {
+        let _ = replayed_result(inout fibers, sink restored);
+        return 11;
+    }
+    if replayed_result(inout fibers, sink restored) != expected(SEED, ticks +% 1) {
+        return 12;
+    }
+    // From the first park, replaying only the start.
+    let fiber_4 = spawn(inout fibers, world, SEED, floating());
+    let ActivationRestored { activation, stack_displacement: _ } = match replayed(
+        inout fibers,
+        in seal,
+        in c1,
+        fiber_4,
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return 13,
+    };
+    let second = match past_yield(inout fibers, sink activation) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 14,
+    };
+    if finish_read(inout fibers, sink second) != expected(SEED, clock_value(world.clock)) {
+        return 15;
+    }
+    0
+}
+
+// The fault replay reports, or 0 when it restores.
+const RESTORED: u64 = 0;
+const DIVERGED: u64 = 1;
+const FRAME_SIZE: u64 = 2;
+const GENERATION: u64 = 3;
+const FRAME: u64 = 4;
+const SHAPE: u64 = 5;
+const EXITED_EARLY: u64 = 6;
+const OTHER: u64 = 7;
+
+fn replay_outcome(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    world: World,
+    in checkpoint: ActivationCheckpoint,
+) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let fiber_5 = spawn(inout fibers, world, SEED, floating());
+    match replayed(inout fibers, in seal, in checkpoint, fiber_5) {
+        Result::Ok(restored) => {
+            let _ = replayed_result(inout fibers, sink restored);
+            RESTORED
+        },
+        Result::Err(error) => match error {
+            ActivationError::ActivationRestore(fault) => match fault {
+                RestoreFault::Diverged { index, expected: _, found: _ } =>
+                    if index == 0 { DIVERGED } else { OTHER },
+                RestoreFault::FrameSize { expected: _, found: _ } => FRAME_SIZE,
+                RestoreFault::GenerationMismatch => GENERATION,
+                RestoreFault::FrameMismatch => FRAME,
+                RestoreFault::ShapeMismatch => SHAPE,
+                _ => OTHER,
+            },
+            ActivationError::ActivationExitedEarly { park_index, status: _ } =>
+                if park_index == 2 { EXITED_EARLY } else { OTHER },
+            _ => OTHER,
+        },
+    }
+}
+
+fn entry_at(
+    in journal: Slice[JournalEntry],
+    index: u64,
+    park: ParkPoint,
+    value: u64,
+) -> JournalEntry {
+    match journal.try_get(index) {
+        Option::Some(entry) => JournalEntry {
+            park,
+            data: slice_copy(in entry.data.as_slice(), 0, entry.data.len()),
+            tag: entry.tag,
+            value,
+        },
+        Option::None => JournalEntry { park, data: ChunkSeq::new[u8](), tag: 0, value },
+    }
+}
+
+fn first_park(in journal: Slice[JournalEntry], fallback: ParkPoint) -> ParkPoint {
+    let mut park = fallback;
+    match journal.try_get(0) {
+        Option::Some(entry) => {
+            park = entry.park;
+        },
+        Option::None => {},
+    }
+    park
+}
+
+// `checkpoint` with its one journal entry replaced.
+fn with_entry(
+    in checkpoint: ActivationCheckpoint,
+    sink entry: JournalEntry,
+) -> Result[ActivationCheckpoint, u64] {
+    let mut changed = copied(in checkpoint)?;
+    let mut journal = ChunkSeq::new[JournalEntry]();
+    journal.push(sink entry);
+    changed.journal = journal;
+    Result::Ok(changed)
+}
+
+fn divergence_checks(inout fibers: Fibers, in seal: ImageSeal, world: World) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let fiber_6 = spawn(inout fibers, world, SEED, floating());
+    let live = match at_read(inout fibers, fiber_6) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 20,
+    };
+    let status = match saved(in fibers, in seal, in live) {
+        Result::Ok(c) => diverged(inout fibers, in seal, world, in c),
+        Result::Err(_) => 21,
+    };
+    activation_discard(inout fibers, sink live);
+    status
+}
+
+fn diverged(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    world: World,
+    in c: ActivationCheckpoint,
+) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    if replay_outcome(inout fibers, in seal, world, in c) != RESTORED {
+        return 22;
+    }
+    let journal = c.journal.as_slice();
+    let mut park = first_park(in journal, c.park);
+    park.op = park.op ^ 255;
+    match with_entry(in c, entry_at(in journal, 0, park, 0)) {
+        Result::Ok(wrong) => if replay_outcome(inout fibers, in seal, world, in wrong) != DIVERGED {
+            return 23;
+        },
+        Result::Err(_) => return 24,
+    }
+    let mut longer = entry_at(in journal, 0, first_park(in journal, c.park), 0);
+    longer.data.push(1);
+    match with_entry(in c, sink longer) {
+        Result::Ok(wrong) =>
+            if replay_outcome(inout fibers, in seal, world, in wrong) != FRAME_SIZE
+        {
+            return 25;
+        },
+        Result::Err(_) => return 24,
+    }
+    // A depth the fresh vector does not have.
+    let mut deep = first_park(in journal, c.park);
+    deep.evidence_depth = 9;
+    match with_entry(in c, entry_at(in journal, 0, deep, 0)) {
+        Result::Ok(wrong) => if replay_outcome(inout fibers, in seal, world, in wrong) != DIVERGED {
+            return 26;
+        },
+        Result::Err(_) => return 24,
+    }
+    changed_state(inout fibers, in seal, world, in c)
+}
+
+fn changed_state(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    world: World,
+    in c: ActivationCheckpoint,
+) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let mut wrong = match copied(in c) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 27,
+    };
+    wrong.generation = c.generation ^ 1;
+    if replay_outcome(inout fibers, in seal, world, in wrong) != GENERATION {
+        return 28;
+    }
+    wrong.generation = c.generation;
+    wrong.data_at_park = flipped(in c.data_at_park.as_slice(), 0);
+    if replay_outcome(inout fibers, in seal, world, in wrong) != FRAME {
+        return 29;
+    }
+    wrong.data_at_park = slice_copy(in c.data_at_park.as_slice(), 0, c.data_at_park.len());
+    wrong.stack.words.truncate(0);
+    if replay_outcome(inout fibers, in seal, world, in wrong) != SHAPE {
+        return 30;
+    }
+    // A journal longer than the run: the fiber exits first.
+    let mut long = match copied(in c) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 27,
+    };
+    for _ in 0..2 {
+        long.journal.push(entry_at(in c.journal.as_slice(), 0, c.park, INBOX_BYTES));
+    }
+    if replay_outcome(inout fibers, in seal, world, in long) != EXITED_EARLY {
+        return 31;
+    }
+    // The argument lives in registers and words that point nowhere, so replay
+    // onto another argument is not detected: it computes another result.
+    let fiber_7 = spawn(inout fibers, world, SEED +% 1, floating());
+    match replayed(inout fibers, in seal, in c, fiber_7) {
+        Result::Ok(restored) => {
+            if replayed_result(inout fibers, sink restored)
+                != expected(SEED +% 1, clock_value(world.clock))
+            {
+                return 32;
+            }
+        },
+        Result::Err(_) => return 33,
+    }
+    0
+}
+
+fn flipped(in bytes: Slice[u8], at: u64) -> ChunkSeq[u8] {
+    let mut changed = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        let value = bytes.try_get(i).unwrap_or(0);
+        changed.push(if i == at { value ^ 1 } else { value });
+    }
+    changed
+}
+
+// What was delivered before the capture is there after either restore, and a
+// rejected or cancelled answer behaves as on the live fiber.
+fn delivery_checks(inout fibers: Fibers, in seal: ImageSeal, world: World) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let fiber_8 = spawn(inout fibers, world, SEED, floating());
+    let mut live = match at_read(inout fibers, fiber_8) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 40,
+    };
+    let status = delivered(inout fibers, in seal, world, in live);
+    if status != 0 {
+        activation_discard(inout fibers, sink live);
+        return status;
+    }
+    match activation_resume(inout fibers, sink live, ANSWER_CANCELLED, 0, READ_DEPTH) {
+        ActivationStep::StepExited(exit) => if exit.status == EXIT_CANCELLED { 0 } else { 41 },
+        ActivationStep::StepParked(more) => {
+            activation_discard(inout fibers, sink more);
+            42
+        },
+        ActivationStep::StepRejected(same) => {
+            activation_discard(inout fibers, sink same);
+            43
+        },
+    }
+}
+
+fn delivered(inout fibers: Fibers, in seal: ImageSeal, world: World, in live: Activation) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    if !deliver(in fibers, in live) {
+        return 44;
+    }
+    let c = match saved(in fibers, in seal, in live) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 45,
+    };
+    if same_bytes(in c.data.as_slice(), in c.data_at_park.as_slice()) {
+        return 46;
+    }
+    let fiber_9 = spawn(inout fibers, world, SEED, floating());
+    let restored = match replayed(inout fibers, in seal, in c, fiber_9) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 47,
+    };
+    let ActivationRestored { activation, stack_displacement: _ } = restored;
+    let data = activation_data(in fibers, in activation);
+    if !same_bytes(in data.as_slice(), in c.data.as_slice()) {
+        activation_discard(inout fibers, sink activation);
+        return 48;
+    }
+    if answered(inout fibers, sink activation) != expected(SEED, clock_value(world.clock)) {
+        return 49;
+    }
+    0
+}
+
+// What a restore from the byte image reports: 0, or why it was refused.
+const NO_IMAGE: u64 = 100;
+const WRONG_FIBER: u64 = 101;
+const WRONG_GENERATION: u64 = 102;
+const WRONG_FRAME: u64 = 103;
+const WRONG_PARK: u64 = 104;
+const UNEXPECTED: u64 = 200;
+// Where an image refusal's numbers must be the captured and template seeds.
+const BAD_NUMBERS: u64 = 201;
+
+fn refusal(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    in c: ActivationCheckpoint,
+    template: u64,
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    match activation_restore_image(inout fibers, in seal, in c, template) {
+        Result::Ok(activation) => {
+            activation_discard(inout fibers, sink activation);
+            RESTORED
+        },
+        Result::Err(error) => match error {
+            ActivationError::ActivationNoImage => NO_IMAGE,
+            ActivationError::ActivationImageMismatch(mismatch) => match mismatch {
+                ImageMismatch::FiberId => WRONG_FIBER,
+                ImageMismatch::Generation => WRONG_GENERATION,
+                ImageMismatch::Data => WRONG_FRAME,
+            },
+            ActivationError::ActivationParkMismatch => WRONG_PARK,
+            ActivationError::ActivationImage { code, captured, template } =>
+                if code == IMAGE_ARGUMENT_MISMATCH && (captured != SEED || template != SEED +% 1)
+            {
+                BAD_NUMBERS
+            } else {
+                code
+            },
+            _ => UNEXPECTED,
+        },
+    }
+}
+
+// Restore from the image and finish, or return 0.
+fn restored_result(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    in c: ActivationCheckpoint,
+    template: u64,
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    match activation_restore_image(inout fibers, in seal, in c, template) {
+        Result::Ok(activation) => finish_read(inout fibers, sink activation),
+        Result::Err(_) => 0,
+    }
+}
+
+// An image restore runs nothing again, from either park, and carries the
+// journal and the data over.
+fn image_checks(inout fibers: Fibers, in seal: ImageSeal, world: World) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let layout = fixed(inout fibers);
+    let before = clock_value(world.clock);
+    let want = expected(SEED, before +% 1);
+    let fiber_10 = spawn(inout fibers, world, SEED, layout);
+    let first = match started(inout fibers, fiber_10) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 50,
+    };
+    let c1 = match saved(in fibers, in seal, in first) {
+        Result::Ok(c) => c,
+        Result::Err(_) => {
+            activation_discard(inout fibers, sink first);
+            return 51;
+        },
+    };
+    let live = match past_yield(inout fibers, sink first) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 52,
+    };
+    let c2 = match saved(in fibers, in seal, in live) {
+        Result::Ok(c) => c,
+        Result::Err(_) => {
+            activation_discard(inout fibers, sink live);
+            return 53;
+        },
+    };
+    if finish_read(inout fibers, sink live) != want || !c1.has_image || !c2.has_image {
+        return 54;
+    }
+    let fiber_11 = spawn(inout fibers, world, SEED, layout);
+    match activation_restore_image(inout fibers, in seal, in c2, fiber_11) {
+        Result::Ok(activation) => {
+            if fiber_word(in fibers, fiber_11, WORD_PARK_COUNT) != PARKS_AT_READ
+                || activation_generation(in fibers, in activation) != c2.generation
+            {
+                activation_discard(inout fibers, sink activation);
+                return 62;
+            }
+            let data = activation_data(in fibers, in activation);
+            let same = activation.journal.len() == c2.journal.len()
+                && same_bytes(in data.as_slice(), in c2.data.as_slice());
+            if finish_read(inout fibers, sink activation) != want || !same {
+                return 55;
+            }
+        },
+        Result::Err(_) => return 56,
+    }
+    let fiber_12 = spawn(inout fibers, world, SEED, layout);
+    let restored = match activation_restore_image(inout fibers, in seal, in c1, fiber_12) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 57,
+    };
+    if fiber_word(in fibers, fiber_12, WORD_PARK_COUNT) != PARKS_AT_YIELD
+        || activation_generation(in fibers, in restored) != c1.generation
+    {
+        activation_discard(inout fibers, sink restored);
+        return 63;
+    }
+    let second = match past_yield(inout fibers, sink restored) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 58,
+    };
+    if finish_read(inout fibers, sink second) != want || clock_value(world.clock) != before +% 1 {
+        return 59;
+    }
+    // Replaying the same checkpoint runs the direct effect again.
+    let fiber_13 = spawn(inout fibers, world, SEED, floating());
+    let again = match replayed(inout fibers, in seal, in c2, fiber_13) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return 60,
+    };
+    if replayed_result(inout fibers, sink again) == want
+        || clock_value(world.clock) != before +% 2
+    {
+        return 61;
+    }
+    0
+}
+
+// Another argument, entry, evidence vector or address is detected, as are a
+// changed image and another park's checkpoint. Each refusal releases the
+// fixed address for the next template.
+fn template_checks(inout fibers: Fibers, in seal: ImageSeal, world: World) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let layout = fixed(inout fibers);
+    let fiber_14 = spawn(inout fibers, world, SEED, layout);
+    let live = match at_read(inout fibers, fiber_14) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 70,
+    };
+    let c = match saved(in fibers, in seal, in live) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            activation_discard(inout fibers, sink live);
+            return 71;
+        },
+    };
+    let want = finish_read(inout fibers, sink live);
+    let fiber_15 = spawn(inout fibers, world, SEED +% 1, layout);
+    if refusal(inout fibers, in seal, in c, fiber_15) != IMAGE_ARGUMENT_MISMATCH {
+        return 72;
+    }
+    let fiber_16 = spawn_other(inout fibers, world, SEED, layout);
+    if refusal(inout fibers, in seal, in c, fiber_16) != IMAGE_ENTRY_MISMATCH {
+        return 73;
+    }
+    let others = World { clock: world.clock, evidence: evidence(inout fibers) };
+    let fiber_17 = spawn(inout fibers, others, SEED, layout);
+    if refusal(inout fibers, in seal, in c, fiber_17) != IMAGE_EVIDENCE_MISMATCH {
+        return 74;
+    }
+    // Hold the captured range so that the other base is elsewhere.
+    let holder = spawn(inout fibers, world, SEED, layout);
+    let elsewhere = fixed(inout fibers);
+    let _ = fiber_destroy(inout fibers, holder);
+    let fiber_18 = spawn(inout fibers, world, SEED, elsewhere);
+    if refusal(inout fibers, in seal, in c, fiber_18) != IMAGE_ADDRESS_MISMATCH {
+        return 75;
+    }
+    let mut tampered = match copied(in c) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 76,
+    };
+    tampered.image = flipped(in c.image.as_slice(), c.image.len() / 2);
+    let fiber_19 = spawn(inout fibers, world, SEED, layout);
+    if refusal(inout fibers, in seal, in tampered, fiber_19) != IMAGE_BAD_SEAL {
+        return 77;
+    }
+    tampered.image = slice_copy(in c.image.as_slice(), 0, c.image.len());
+    tampered.generation = c.generation +% 2;
+    let fiber_20 = spawn(inout fibers, world, SEED, layout);
+    if refusal(inout fibers, in seal, in tampered, fiber_20) != WRONG_GENERATION {
+        return 78;
+    }
+    let fiber_21 = spawn(inout fibers, world, SEED, layout);
+    if restored_result(inout fibers, in seal, in c, fiber_21) != want {
+        return 79;
+    }
+    floating_has_no_image(inout fibers, in seal, world, layout)
+}
+
+fn floating_has_no_image(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    world: World,
+    layout: Layout,
+) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let template = spawn(inout fibers, world, SEED, layout);
+    let fiber_22 = spawn(inout fibers, world, SEED, floating());
+    let live = match started(inout fibers, fiber_22) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 80,
+    };
+    let status = match saved(in fibers, in seal, in live) {
+        Result::Ok(c) => if c.has_image || !c.image.is_empty() {
+            81
+        } else if refusal(inout fibers, in seal, in c, template) != NO_IMAGE {
+            82
+        } else {
+            0
+        },
+        Result::Err(_) => 83,
+    };
+    activation_discard(inout fibers, sink live);
+    status
+}
+
+// The checks run in this order: an image at all, its encoding, its identity
+// and delivered data, the template, and last the park it restored to.
+fn rejection_checks(inout fibers: Fibers, in seal: ImageSeal, world: World) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let layout = fixed(inout fibers);
+    let fiber_23 = spawn(inout fibers, world, SEED, layout);
+    let mut live = match at_read(inout fibers, fiber_23) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 110,
+    };
+    if !deliver(in fibers, in live) {
+        activation_discard(inout fibers, sink live);
+        return 111;
+    }
+    let c = match saved(in fibers, in seal, in live) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            activation_discard(inout fibers, sink live);
+            return 112;
+        },
+    };
+    let want = answered(inout fibers, sink live);
+    let mut broken = match copied(in c) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 113,
+    };
+    broken.fiber_id = c.fiber_id ^ 1;
+    broken.generation = c.generation ^ 1;
+    broken.data = flipped(in c.data.as_slice(), INBOX_AT);
+    broken.park.op = c.park.op ^ 1;
+    broken.has_image = false;
+    let fiber_24 = spawn(inout fibers, world, SEED +% 1, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_24) != NO_IMAGE {
+        return 114;
+    }
+    broken.has_image = true;
+    broken.image = ChunkSeq::new[u8]();
+    let fiber_25 = spawn(inout fibers, world, SEED +% 1, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_25) != IMAGE_TRUNCATED {
+        return 115;
+    }
+    broken.image = flipped(in c.image.as_slice(), 0);
+    let fiber_26 = spawn(inout fibers, world, SEED +% 1, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_26) != IMAGE_BAD_MAGIC {
+        return 116;
+    }
+    broken.image = slice_copy(in c.image.as_slice(), 0, c.image.len());
+    let fiber_27 = spawn(inout fibers, world, SEED +% 1, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_27) != WRONG_FIBER {
+        return 117;
+    }
+    broken.fiber_id = c.fiber_id;
+    let fiber_28 = spawn(inout fibers, world, SEED +% 1, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_28) != WRONG_GENERATION {
+        return 118;
+    }
+    broken.generation = c.generation;
+    let fiber_29 = spawn(inout fibers, world, SEED +% 1, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_29) != WRONG_FRAME {
+        return 119;
+    }
+    let status = frame_rejections(inout fibers, in seal, world, layout, inout broken, in c);
+    if status != 0 {
+        return status;
+    }
+    let status = template_rejections(inout fibers, in seal, world, layout, inout broken, in c);
+    if status != 0 {
+        return status;
+    }
+    let fiber_30 = spawn(inout fibers, world, SEED, layout);
+    let restored = match activation_restore_image(inout fibers, in seal, in c, fiber_30) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 130,
+    };
+    let data = activation_data(in fibers, in restored);
+    let same = same_bytes(in data.as_slice(), in c.data.as_slice());
+    if answered(inout fibers, sink restored) != want || !same {
+        return 131;
+    }
+    0
+}
+
+// Every changed, missing or extra byte of the delivered frame is refused.
+fn frame_rejections(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    world: World,
+    layout: Layout,
+    inout broken: ActivationCheckpoint,
+    in c: ActivationCheckpoint,
+) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    for i in 0..c.data.len() {
+        broken.data = flipped(in c.data.as_slice(), i);
+        let fiber_31 = spawn(inout fibers, world, SEED +% 1, layout);
+        if refusal(inout fibers, in seal, in broken, fiber_31) != WRONG_FRAME {
+            return 120;
+        }
+    }
+    for len in 0..c.data.len() {
+        broken.data = slice_copy(in c.data.as_slice(), 0, len);
+        let fiber_32 = spawn(inout fibers, world, SEED +% 1, layout);
+        if refusal(inout fibers, in seal, in broken, fiber_32) != WRONG_FRAME {
+            return 121;
+        }
+    }
+    broken.data = slice_copy(in c.data.as_slice(), 0, c.data.len());
+    broken.data.push(0);
+    let fiber_33 = spawn(inout fibers, world, SEED +% 1, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_33) != WRONG_FRAME {
+        return 122;
+    }
+    broken.data = slice_copy(in c.data.as_slice(), 0, c.data.len());
+    0
+}
+
+fn template_rejections(
+    inout fibers: Fibers,
+    in seal: ImageSeal,
+    world: World,
+    layout: Layout,
+    inout broken: ActivationCheckpoint,
+    in c: ActivationCheckpoint,
+) -> u64 eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let fiber_34 = spawn(inout fibers, world, SEED +% 1, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_34) != IMAGE_ARGUMENT_MISMATCH {
+        return 123;
+    }
+    let larger = Layout {
+        stack_bytes: layout.stack_bytes,
+        data_bytes: layout.data_bytes +% 1,
+        base: layout.base,
+    };
+    let fiber_35 = spawn(inout fibers, world, SEED, larger);
+    if refusal(inout fibers, in seal, in broken, fiber_35) != IMAGE_DATA_SIZE {
+        return 124;
+    }
+    let shorter = Layout {
+        stack_bytes: HALF_STACK,
+        data_bytes: layout.data_bytes,
+        base: layout.base,
+    };
+    let fiber_36 = spawn(inout fibers, world, SEED, shorter);
+    if refusal(inout fibers, in seal, in broken, fiber_36) != IMAGE_STACK_SIZE {
+        return 125;
+    }
+    let fiber_37 = spawn(inout fibers, world, SEED, floating());
+    if refusal(inout fibers, in seal, in broken, fiber_37) != IMAGE_NOT_FIXED_ADDRESS {
+        return 126;
+    }
+    // A wrong park is found after installation, and cancels the fiber.
+    let park = c.park;
+    broken.park.evidence_depth = park.evidence_depth ^ 1;
+    let fiber_38 = spawn(inout fibers, world, SEED, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_38) != WRONG_PARK {
+        return 127;
+    }
+    broken.park = park;
+    broken.park.op = park.op ^ 1;
+    let fiber_39 = spawn(inout fibers, world, SEED, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_39) != WRONG_PARK {
+        return 127;
+    }
+    broken.park = park;
+    broken.park.flags = park.flags ^ 1;
+    let fiber_40 = spawn(inout fibers, world, SEED, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_40) != WRONG_PARK {
+        return 127;
+    }
+    broken.park = park;
+    broken.park.arg0 = park.arg0 ^ 1;
+    let fiber_41 = spawn(inout fibers, world, SEED, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_41) != WRONG_PARK {
+        return 127;
+    }
+    broken.park = park;
+    broken.park.arg1 = park.arg1 ^ 1;
+    let fiber_42 = spawn(inout fibers, world, SEED, layout);
+    if refusal(inout fibers, in seal, in broken, fiber_42) != WRONG_PARK {
+        return 127;
+    }
+    0
+}
+
+// A checkpoint recorded as a snapshot epoch comes back and restores.
+fn epoch_checks(inout fibers: Fibers, in seal: ImageSeal, world: World) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let mut config = small_config();
+    config.snapshot_image_bytes = SNAPSHOT_BYTES;
+    let mut recorder = match new_recorder(config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 140,
+    };
+    let layout = fixed(inout fibers);
+    let fiber_43 = spawn(inout fibers, world, SEED, layout);
+    let live = match at_read(inout fibers, fiber_43) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 141,
+    };
+    let c = match saved(in fibers, in seal, in live) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            activation_discard(inout fibers, sink live);
+            return 142;
+        },
+    };
+    let want = finish_read(inout fibers, sink live);
+    let epoch = match capture_epoch(inout recorder, 5, in c) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 143,
+    };
+    let policy = new_policy();
+    let bundle = capture_bundle(in recorder, in policy, in "".as_bytes());
+    let mut start: u64 = 0;
+    let back = match checkpoint_from_bundle(
+        in bundle,
+        epoch,
+        default_checkpoint_limits(),
+        inout start,
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 144,
+    };
+    let before = encode_checkpoint(in c);
+    let after = encode_checkpoint(in back);
+    if !same_bytes(in before.as_slice(), in after.as_slice()) {
+        return 145;
+    }
+    let fiber_44 = spawn(inout fibers, world, SEED, layout);
+    if restored_result(inout fibers, in seal, in back, fiber_44) != want {
+        return 146;
+    }
+    0
+}
+
+// The effects a recorded run logs for the yield and the read.
+const LOGGED_YIELD: u16 = 1;
+const LOGGED_READ: u16 = 2;
+
+// Record a run in a flight log, keep the read park as a snapshot epoch, then
+// restore from the epoch and feed it the log's suffix: the live result.
+fn suffix_checks(inout fibers: Fibers, in seal: ImageSeal, world: World) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let mut config = small_config();
+    config.snapshot_image_bytes = SNAPSHOT_BYTES;
+    let mut recorder = match new_recorder(config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 150,
+    };
+    let before = clock_value(world.clock);
+    let fiber_45 = spawn(inout fibers, world, SEED, floating());
+    let first = match started(inout fibers, fiber_45) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 151,
+    };
+    let nothing = word_bytes(0);
+    match record_effect(inout recorder, 1, 10, LOGGED_YIELD, 0, in nothing.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {
+            activation_discard(inout fibers, sink first);
+            return 152;
+        },
+    }
+    let mut live = match past_yield(inout fibers, sink first) {
+        Result::Ok(a) => a,
+        Result::Err(_) => return 153,
+    };
+    let epoch = match saved(in fibers, in seal, in live) {
+        Result::Ok(c) => match capture_epoch(inout recorder, 20, in c) {
+            Result::Ok(value) => value,
+            Result::Err(_) => {
+                activation_discard(inout fibers, sink live);
+                return 154;
+            },
+        },
+        Result::Err(_) => {
+            activation_discard(inout fibers, sink live);
+            return 154;
+        },
+    };
+    let delivered = inbox();
+    match record_effect(inout recorder, 1, 30, LOGGED_READ, 0, in delivered.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {
+            activation_discard(inout fibers, sink live);
+            return 155;
+        },
+    }
+    let want = finish_read(inout fibers, sink live);
+    let policy = new_policy();
+    let bundle = capture_bundle(in recorder, in policy, in "".as_bytes());
+    let mut start: u64 = 0;
+    let back = match checkpoint_from_bundle(
+        in bundle,
+        epoch,
+        default_checkpoint_limits(),
+        inout start,
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 156,
+    };
+    // Replay reads the clock as the recorded run did.
+    let replay_world = new_world(inout fibers);
+    let _ = CheckSys::store(replay_world.clock, in before, WORD_BYTES);
+    let fiber_46 = spawn(inout fibers, replay_world, SEED, floating());
+    let restored = match replayed(inout fibers, in seal, in back, fiber_46) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 157,
+    };
+    let ActivationRestored { activation, stack_displacement: _ } = restored;
+    suffix(inout fibers, in bundle, start, sink activation, want)
+}
+
+fn suffix(
+    inout fibers: Fibers,
+    in bundle: Bundle,
+    start: u64,
+    sink activation: Activation,
+    want: u64,
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let mut live = activation;
+    let mut found: u64 = 0;
+    let records = bundle.records.as_slice();
+    for i in 0..records.len() {
+        match records.try_get(i) {
+            Option::Some(event) => {
+                if event.lamport_seq > start {
+                    found = found +% 1;
+                    match activation_deliver(
+                        in fibers,
+                        in live,
+                        INBOX_AT,
+                        in event.payload.as_slice(),
+                    ) {
+                        Result::Ok(_) => {},
+                        Result::Err(_) => {
+                            activation_discard(inout fibers, sink live);
+                            return 158;
+                        },
+                    }
+                }
+            },
+            Option::None => break,
+        }
+    }
+    let result = answered(inout fibers, sink live);
+    if found != 1 || result != want {
+        return 159;
+    }
+    0
+}
+
+fn run(inout fibers: Fibers, in seal: ImageSeal) -> u64
+    eff [Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let world = new_world(inout fibers);
+    if world.clock == 0 {
+        return 90;
+    }
+    let status = replay_checks(inout fibers, in seal, world);
+    if status != 0 {
+        return status;
+    }
+    let status = divergence_checks(inout fibers, in seal, world);
+    if status != 0 {
+        return status;
+    }
+    let status = delivery_checks(inout fibers, in seal, world);
+    if status != 0 {
+        return status;
+    }
+    let status = image_checks(inout fibers, in seal, world);
+    if status != 0 {
+        return status;
+    }
+    let status = template_checks(inout fibers, in seal, world);
+    if status != 0 {
+        return status;
+    }
+    let status = rejection_checks(inout fibers, in seal, world);
+    if status != 0 {
+        return status;
+    }
+    let status = epoch_checks(inout fibers, in seal, world);
+    if status != 0 {
+        return status;
+    }
+    suffix_checks(inout fibers, in seal, world)
+}
+
+fn main() -> i64 eff [Ffi[ActivationSys], Ffi[CheckSys], Ffi[FiberSys], Ffi[Switch]] {
+    let seal = match image_seal_new() {
+        Result::Ok(found) => found,
+        Result::Err(_) => return 91,
+    };
+    let mut fibers = fibers_new();
+    let status = run(inout fibers, in seal);
+    if status != 0 {
+        return wrapping_i64(status);
+    }
+    let (written, _) = CheckSys::write(STDOUT, in PASSED.as_bytes());
+    if written == wrapping_i64(PASSED.len()) {
+        0
+    } else {
+        99
+    }
+}

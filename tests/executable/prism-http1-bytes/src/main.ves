@@ -1,0 +1,255 @@
+// Every byte at every position of the word-at-a-time scans: field names
+// (`tchar`), field values (controls) and request targets, checked against the
+// RFC grammars written out here. The scans read eight bytes at a time, so the
+// positions cover the first two words, the tail after them and both sides of
+// each word boundary. The exit status is the number of the first check that
+// fails.
+
+use @vesper/prism-decoder::Error;
+use @vesper/prism-http1::decoder::{
+    NextRequest,
+    decoder_end_input,
+    decoder_new,
+    decoder_next,
+    decoder_push,
+};
+use @vesper/prism-http1::defaults::{
+    default_request_limits,
+    default_response_limits,
+    default_target_limits,
+};
+use @vesper/prism-response::{
+    ConnectionPolicy,
+    ResponseContext,
+    ResponseError,
+    response_plan_header,
+    response_plan_new,
+};
+use @vesper/prism-target::{TargetError, target_parse};
+
+// Field lengths: one byte, both sides of the first word, and past the second.
+const LENGTHS: [u64; 6] = [1, 7, 8, 9, 16, 21];
+const BYTE_VALUES: u64 = 256;
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const PERCENT: u8 = 37;
+const SLASH: u8 = 47;
+const COLON: u8 = 58;
+const DELETE: u8 = 127;
+// Returned when a check raised an error it did not expect.
+const UNEXPECTED_ERROR: u8 = 200;
+
+fn member(in set: Str, b: u8) -> bool {
+    match set.as_bytes().find_byte(b) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn alphanumeric(b: u8) -> bool {
+    member("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", b)
+}
+
+fn tchar(b: u8) -> bool {
+    alphanumeric(b) || member("!#$%&'*+-.^_`|~", b)
+}
+
+// RFC 3986 origin-form bytes besides `%` escapes.
+fn target_char(b: u8) -> bool {
+    alphanumeric(b) || member("-._~!$&'()*+,;=:@/?", b)
+}
+
+fn control(b: u8) -> bool {
+    b < SPACE || b == DELETE
+}
+
+// `len` copies of `fill` with `b` at `at`.
+fn field(len: u64, at: u64, fill: u8, b: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..len {
+        bytes.push(if i == at { b } else { fill });
+    }
+    bytes
+}
+
+fn add(inout bytes: ChunkSeq[u8], in s: Str) {
+    bytes.extend(in s.as_bytes());
+}
+
+fn header_answer(in name: ChunkSeq[u8], in value: ChunkSeq[u8]) -> Option[ResponseError]
+    eff [Fail[ResponseError]] {
+    let mut plan = response_plan_new(
+        200,
+        ResponseContext::Ordinary,
+        ConnectionPolicy::KeepAlive,
+        0,
+        default_response_limits(),
+    );
+    response_plan_header(inout plan, in name.as_slice(), in value.as_slice())
+}
+
+fn name_case(len: u64, at: u64, b: u8) -> bool eff [Fail[ResponseError]] {
+    let name = field(len, at, 120, b);
+    let value = field(1, 0, 118, 118);
+    match header_answer(in name, in value) {
+        Option::None => tchar(b),
+        Option::Some(refused) => !tchar(b) && refused == ResponseError::InvalidHeaderName,
+    }
+}
+
+fn value_case(len: u64, at: u64, b: u8) -> bool eff [Fail[ResponseError]] {
+    let mut name = ChunkSeq::new[u8]();
+    add(inout name, "x-test");
+    let value = field(len, at, 118, b);
+    match header_answer(in name, in value) {
+        Option::None => !control(b),
+        Option::Some(refused) => control(b) && refused == ResponseError::InvalidHeaderValue,
+    }
+}
+
+// Whether a whole head decodes as one request.
+fn decodes(in head: ChunkSeq[u8]) -> bool eff [Fail[Error]] {
+    let mut d = decoder_new(default_request_limits());
+    match decoder_push(inout d, in head.as_slice()) {
+        Option::Some(_) => false,
+        Option::None => {
+            decoder_end_input(inout d);
+            match decoder_next(inout d) {
+                NextRequest::RequestDecoded(_) => true,
+                NextRequest::RequestPending => false,
+                NextRequest::RequestRefused(_) => false,
+            }
+        },
+    }
+}
+
+fn request_name_case(len: u64, at: u64, b: u8) -> bool eff [Fail[Error]] {
+    let mut head = ChunkSeq::new[u8]();
+    add(inout head, "GET / HTTP/1.1\r\nHost: example.test\r\n");
+    let name = field(len, at, 120, b);
+    head.extend(in name.as_slice());
+    add(inout head, ": v\r\n\r\n");
+    // A colon past the first byte ends the name early: the rest is a valid
+    // value.
+    let colon = b == COLON && at > 0;
+    decodes(in head) == (tchar(b) || colon)
+}
+
+fn request_value_case(len: u64, at: u64, b: u8) -> bool eff [Fail[Error]] {
+    let mut head = ChunkSeq::new[u8]();
+    add(inout head, "GET / HTTP/1.1\r\nHost: example.test\r\nX-Test: ");
+    let value = field(len, at, 118, b);
+    head.extend(in value.as_slice());
+    add(inout head, "\r\n\r\n");
+    // CR and LF end the line instead. A value may hold a tab and obs-text but
+    // no other control.
+    let allowed = if b == CARRIAGE_RETURN || b == LINE_FEED {
+        false
+    } else {
+        b == TAB || !control(b)
+    };
+    decodes(in head) == allowed
+}
+
+fn target_answer(in raw: ChunkSeq[u8]) -> Option[TargetError] {
+    handle Fail[TargetError] in {
+        let parsed = target_parse(in raw.as_slice(), default_target_limits());
+        if parsed.asterisk {
+            Option::Some(TargetError::InvalidSyntax)
+        } else {
+            Option::None
+        }
+    } with {
+        return value => value,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn target_case(len: u64, at: u64, b: u8) -> bool {
+    // `%` starts an escape, and a leading `//` is refused by the grammar
+    // itself.
+    if b == PERCENT || (b == SLASH && at == 0) {
+        return true;
+    }
+    let mut raw = ChunkSeq::new[u8]();
+    raw.push(SLASH);
+    let rest = field(len, at, 112, b);
+    raw.extend(in rest.as_slice());
+    let answer = target_answer(in raw);
+    if target_char(b) {
+        // A `?`, `/` or `.` can still fail a later rule, but never as a syntax
+        // error.
+        match answer {
+            Option::None => true,
+            Option::Some(e) => e != TargetError::InvalidSyntax && e != TargetError::InvalidEscape,
+        }
+    } else {
+        match answer {
+            Option::None => false,
+            Option::Some(e) => e == TargetError::InvalidSyntax,
+        }
+    }
+}
+
+fn run_response() -> u8 eff [Fail[ResponseError]] {
+    for i in 0..LENGTHS.len() {
+        let len = LENGTHS[i];
+        for at in 0..len {
+            for code in 0..BYTE_VALUES {
+                let b = narrow_u8(code);
+                if !name_case(len, at, b) {
+                    return 1;
+                }
+                if !value_case(len, at, b) {
+                    return 2;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn run_request() -> u8 eff [Fail[Error]] {
+    for i in 0..LENGTHS.len() {
+        let len = LENGTHS[i];
+        for at in 0..len {
+            for code in 0..BYTE_VALUES {
+                let b = narrow_u8(code);
+                if !request_name_case(len, at, b) {
+                    return 3;
+                }
+                if !request_value_case(len, at, b) {
+                    return 4;
+                }
+                if !target_case(len, at, b) {
+                    return 5;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn response_status() -> u8 {
+    handle Fail[ResponseError] in {
+        run_response()
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    }
+}
+
+fn main() -> u8 {
+    let response = response_status();
+    if response != 0 {
+        return response;
+    }
+    handle Fail[Error] in {
+        run_request()
+    } with {
+        return value => value,
+        raise(_, _) => UNEXPECTED_ERROR,
+    }
+}

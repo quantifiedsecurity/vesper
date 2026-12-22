@@ -1,0 +1,114 @@
+//! `@vesper/mapfile` on the host: a mapping holds the file's bytes, and the
+//! limit, empty-file and missing-file answers hold. The exit status names the
+//! first check that does not. It writes its files under `target/` of the
+//! working directory.
+
+use @vesper-std/fs::{IoError, write};
+use @vesper/mapfile::{MapOutcome, map_file, unmap_file};
+
+const DATA_PATH: Str = "target/mapfile-check.bin";
+// A name outside ASCII, which Windows takes as UTF-16.
+const WIDE_PATH: Str = "target/mapfile-check-é€𝄞.bin";
+const EMPTY_PATH: Str = "target/mapfile-check-empty.bin";
+const MISSING_PATH: Str = "target/mapfile-check-missing.bin";
+// More than a Windows allocation unit (64 KiB), and not a whole number of
+// pages.
+const DATA_BYTES: u64 = 200003;
+// A prime, so that the pattern does not repeat from page to page.
+const PATTERN_PERIOD: u64 = 251;
+
+// What `map_file` answered.
+const ANSWER_SAME: u64 = 0;
+const ANSWER_DIFFERENT: u64 = 1;
+const ANSWER_EMPTY: u64 = 2;
+const ANSWER_NO_OPEN: u64 = 3;
+const ANSWER_NO_LENGTH: u64 = 4;
+const ANSWER_TOO_LARGE: u64 = 5;
+const ANSWER_REFUSED: u64 = 6;
+
+// The exit status of each check.
+const PASSED: u64 = 0;
+const CHECK_CONTENTS: u64 = 1;
+const CHECK_OVER_LIMIT: u64 = 2;
+const CHECK_WIDE_NAME: u64 = 3;
+const CHECK_EMPTY: u64 = 4;
+const CHECK_MISSING: u64 = 5;
+const FILE_NOT_WRITTEN: u64 = 6;
+const RUN_FAILED: u64 = 7;
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool eff [Fail[RuntimeError]] {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut same = true;
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            same = false;
+        }
+    }
+    same
+}
+
+fn answer(in path: Slice[u8], max_bytes: u64, in expected: Slice[u8]) -> u64
+    eff [Ffi[MapFile], Fail[RuntimeError]] {
+    match map_file(in path, max_bytes) {
+        MapOpened(map) => {
+            let same = same_bytes(in map.data, in expected);
+            unmap_file(sink map);
+            if same { ANSWER_SAME } else { ANSWER_DIFFERENT }
+        }
+        MapEmpty => ANSWER_EMPTY,
+        MapNoOpen => ANSWER_NO_OPEN,
+        MapNoLength => ANSWER_NO_LENGTH,
+        MapTooLarge => ANSWER_TOO_LARGE,
+        MapRefused => ANSWER_REFUSED,
+    }
+}
+
+fn checks() -> u64 eff [Ffi[MapFile], Ffi[StdFs], Fail[IoError], Fail[RuntimeError]] {
+    let mut data = ChunkSeq::with_capacity[u8](DATA_BYTES);
+    for i in 0..DATA_BYTES {
+        data.push(wrapping_u8(i % PATTERN_PERIOD));
+    }
+    let empty = ChunkSeq::new[u8]();
+    write(in DATA_PATH, in data.as_slice());
+    write(in WIDE_PATH, in data.as_slice());
+    write(in EMPTY_PATH, in empty.as_slice());
+
+    let path = DATA_PATH.as_bytes();
+    // A limit equal to the length still maps the file.
+    if answer(in path, DATA_BYTES, in data.as_slice()) != ANSWER_SAME {
+        return CHECK_CONTENTS;
+    }
+    if answer(in path, DATA_BYTES - 1, in data.as_slice()) != ANSWER_TOO_LARGE {
+        return CHECK_OVER_LIMIT;
+    }
+    if answer(in WIDE_PATH.as_bytes(), DATA_BYTES, in data.as_slice()) != ANSWER_SAME {
+        return CHECK_WIDE_NAME;
+    }
+    if answer(in EMPTY_PATH.as_bytes(), DATA_BYTES, in empty.as_slice()) != ANSWER_EMPTY {
+        return CHECK_EMPTY;
+    }
+    if answer(in MISSING_PATH.as_bytes(), DATA_BYTES, in empty.as_slice()) != ANSWER_NO_OPEN {
+        return CHECK_MISSING;
+    }
+    PASSED
+}
+
+fn guard_bounds() -> u64 eff [Ffi[MapFile], Ffi[StdFs], Fail[IoError]] {
+    handle Fail[RuntimeError] in {
+        checks()
+    } with {
+        return v => v,
+        raise(e, _) => RUN_FAILED,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[MapFile], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        guard_bounds()
+    } with {
+        return v => v,
+        raise(e, _) => FILE_NOT_WRITTEN,
+    }
+}
